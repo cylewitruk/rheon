@@ -1,0 +1,442 @@
+//! Block-level step IR.
+//!
+//! Architectures emit it, plan passes rewrite it and backends lower it once per shape. Stages name the
+//! values they read and write, so dependencies (and what may overlap) follow from def-use. The IR is an
+//! `enum` interpreted by `match`, never a trait object.
+
+use std::marker::PhantomData;
+
+use crate::{Backend, Error, Picks, Result, Routing};
+
+/// The shape a plan is built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StepShape {
+    /// A prompt chunk of `tokens` for one sequence.
+    Prefill {
+        /// Tokens in the chunk.
+        tokens: usize,
+    },
+    /// One token for each of `sequences` sequences.
+    Decode {
+        /// Sequences in the batch.
+        sequences: usize,
+    },
+    /// Speculative verification of `draft` tokens for one sequence.
+    Verify {
+        /// Draft tokens checked.
+        draft: usize,
+    },
+}
+
+/// Where a stage runs. Lanes are joined by completions, never by host waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lane {
+    /// GPU command queue.
+    Gpu,
+    /// Expert I/O pool.
+    Io,
+    /// Network transport.
+    Nic,
+    /// Host CPU.
+    Cpu,
+}
+
+/// A value flowing between stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ValueId(u32);
+
+/// What a value holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ValueKind {
+    /// Token ids.
+    Tokens,
+    /// Hidden states or logits.
+    Activation,
+    /// Router output: expert ids and weights per pick.
+    Route,
+    /// A subset of picks, e.g. those one rank owns.
+    Picks,
+    /// Expert outputs per pick, before combination.
+    Partial,
+}
+
+/// A coarse block of work.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Block {
+    /// Token embedding.
+    Embed,
+    /// Norm plus residual add.
+    NormResidual {
+        /// Layer index.
+        layer: u16,
+    },
+    /// Attention for the step's tokens.
+    Attention {
+        /// Layer index.
+        layer: u16,
+    },
+    /// MoE router: activation to route.
+    Router {
+        /// Layer index.
+        layer: u16,
+    },
+    /// Routed experts and combine, on one rank.
+    Moe {
+        /// Layer index.
+        layer: u16,
+    },
+    /// Splits a route into `parts` sets of picks (local first, then one per peer).
+    Dispatch {
+        /// Layer index.
+        layer: u16,
+        /// Number of pick sets.
+        parts: u16,
+    },
+    /// This rank's experts, producing per-pick outputs.
+    MoeLocal {
+        /// Layer index.
+        layer: u16,
+    },
+    /// Sends picks to a peer and receives its per-pick outputs.
+    Exchange {
+        /// Layer index.
+        layer: u16,
+        /// Peer rank.
+        peer: u16,
+    },
+    /// Restores `parts` sets of per-pick outputs to pick order and combines them.
+    Combine {
+        /// Layer index.
+        layer: u16,
+        /// Number of (picks, outputs) pairs.
+        parts: u16,
+    },
+    /// Final norm and LM head.
+    Head,
+}
+
+impl Block {
+    /// The block's name, for errors.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Embed => "embed",
+            Self::NormResidual { .. } => "norm-residual",
+            Self::Attention { .. } => "attention",
+            Self::Router { .. } => "router",
+            Self::Moe { .. } => "moe",
+            Self::Dispatch { .. } => "dispatch",
+            Self::MoeLocal { .. } => "moe-local",
+            Self::Exchange { .. } => "exchange",
+            Self::Combine { .. } => "combine",
+            Self::Head => "head",
+        }
+    }
+
+    /// Kinds of the values the block reads and writes, in operand order.
+    pub fn signature(&self) -> Signature {
+        use ValueKind::{Activation, Partial, Picks, Route, Tokens};
+        let (inputs, outputs) = match *self {
+            Self::Embed => (vec![Tokens], vec![Activation]),
+            Self::NormResidual { .. } => (vec![Activation, Activation], vec![Activation]),
+            Self::Attention { .. } | Self::Head => (vec![Activation], vec![Activation]),
+            Self::Router { .. } => (vec![Activation], vec![Route]),
+            Self::Moe { .. } => (vec![Activation, Route], vec![Activation]),
+            Self::Dispatch { parts, .. } => (vec![Route], vec![Picks; usize::from(parts)]),
+            Self::MoeLocal { .. } | Self::Exchange { .. } => {
+                (vec![Activation, Picks], vec![Partial])
+            }
+            Self::Combine { parts, .. } => {
+                let mut inputs = vec![Route];
+                for _ in 0..parts {
+                    inputs.extend([Picks, Partial]);
+                }
+                (inputs, vec![Activation])
+            }
+        };
+        Signature { inputs, outputs }
+    }
+}
+
+/// Operand and result kinds of a block.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Signature {
+    /// Kinds read, in order.
+    pub inputs: Vec<ValueKind>,
+    /// Kinds written, in order.
+    pub outputs: Vec<ValueKind>,
+}
+
+/// A block bound to a lane, with the values it reads and writes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Stage {
+    /// The work.
+    pub block: Block,
+    /// Where it runs.
+    pub lane: Lane,
+    /// Values read.
+    pub inputs: Vec<ValueId>,
+    /// Values written. Each value is written by exactly one stage.
+    pub outputs: Vec<ValueId>,
+}
+
+/// The stages of one step, for backend `B`, in a valid execution order.
+#[derive(Debug)]
+pub struct StepPlan<B: Backend> {
+    shape: StepShape,
+    values: Vec<ValueKind>,
+    inputs: Vec<ValueId>,
+    stages: Vec<Stage>,
+    backend: PhantomData<fn() -> B>,
+}
+
+impl<B: Backend> StepPlan<B> {
+    /// Creates an empty plan for `shape`.
+    pub fn new(shape: StepShape) -> Self {
+        Self {
+            shape,
+            values: Vec::new(),
+            inputs: Vec::new(),
+            stages: Vec::new(),
+            backend: PhantomData,
+        }
+    }
+
+    /// The shape the plan is built for.
+    pub const fn shape(&self) -> StepShape {
+        self.shape
+    }
+
+    /// Declares a value supplied from outside the plan.
+    pub fn input(&mut self, kind: ValueKind) -> ValueId {
+        let id = self.value(kind);
+        self.inputs.push(id);
+        id
+    }
+
+    /// Declares a value to be written by a stage.
+    ///
+    /// # Panics
+    ///
+    /// If the plan already has 2^32 values.
+    pub fn value(&mut self, kind: ValueKind) -> ValueId {
+        let id = ValueId(u32::try_from(self.values.len()).expect("fewer than 2^32 values"));
+        self.values.push(kind);
+        id
+    }
+
+    /// What `value` holds.
+    pub fn kind(&self, value: ValueId) -> Option<ValueKind> {
+        self.values.get(value.0 as usize).copied()
+    }
+
+    /// Appends a stage and returns its index.
+    pub fn push(
+        &mut self,
+        block: Block,
+        lane: Lane,
+        inputs: impl Into<Vec<ValueId>>,
+        outputs: impl Into<Vec<ValueId>>,
+    ) -> usize {
+        self.stages.push(Stage {
+            block,
+            lane,
+            inputs: inputs.into(),
+            outputs: outputs.into(),
+        });
+        self.stages.len() - 1
+    }
+
+    /// The stages, in execution order.
+    pub fn stages(&self) -> &[Stage] {
+        &self.stages
+    }
+
+    /// The stages, for rewriting by plan passes. Run [`validate`](Self::validate) afterwards.
+    pub fn stages_mut(&mut self) -> &mut Vec<Stage> {
+        &mut self.stages
+    }
+
+    /// Index of the stage that writes `value`; `None` for plan inputs.
+    pub fn producer(&self, value: ValueId) -> Option<usize> {
+        self.stages.iter().position(|s| s.outputs.contains(&value))
+    }
+
+    /// Whether stage `stage` transitively reads anything stage `other` writes.
+    pub fn depends_on(&self, stage: usize, other: usize) -> bool {
+        let mut pending = vec![stage];
+        let mut seen = vec![false; self.stages.len()];
+        while let Some(at) = pending.pop() {
+            for &input in &self.stages[at].inputs {
+                if let Some(p) = self.producer(input) {
+                    if p == other {
+                        return true;
+                    }
+                    if !seen[p] {
+                        seen[p] = true;
+                        pending.push(p);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Number of declared values.
+    pub const fn value_count(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Values supplied from outside the plan.
+    pub fn inputs(&self) -> &[ValueId] {
+        &self.inputs
+    }
+
+    /// Checks that every stage's operands match its block's [`Signature`], that every value is written
+    /// once, and that every stage reads only plan inputs or values written by earlier stages.
+    pub fn validate(&self) -> Result<()> {
+        let mut defined = vec![false; self.values.len()];
+        for &input in &self.inputs {
+            defined[input.0 as usize] = true;
+        }
+        for (at, stage) in self.stages.iter().enumerate() {
+            let sig = stage.block.signature();
+            let kinds =
+                |values: &[ValueId]| values.iter().map(|&v| self.kind(v)).collect::<Vec<_>>();
+            let expected = |want: &[ValueKind]| want.iter().copied().map(Some).collect::<Vec<_>>();
+            if kinds(&stage.inputs) != expected(&sig.inputs)
+                || kinds(&stage.outputs) != expected(&sig.outputs)
+            {
+                return Err(invalid(
+                    at,
+                    stage,
+                    "has operands that don't match its signature",
+                ));
+            }
+            for value in &stage.inputs {
+                if !defined.get(value.0 as usize).copied().unwrap_or(false) {
+                    return Err(invalid(at, stage, "reads a value no earlier stage writes"));
+                }
+            }
+            for value in &stage.outputs {
+                match defined.get_mut(value.0 as usize) {
+                    Some(slot @ false) => *slot = true,
+                    Some(true) => return Err(invalid(at, stage, "writes a value already written")),
+                    None => return Err(invalid(at, stage, "writes an undeclared value")),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn invalid(at: usize, stage: &Stage, what: &str) -> Error {
+    Error::InvalidConfig(format!("plan stage {at} ({:?}) {what}", stage.block))
+}
+
+/// A value bound for lowering.
+#[derive(Debug)]
+pub enum Bound<B: Backend> {
+    /// Device memory: activations, per-pick outputs.
+    Buffer(B::Buffer),
+    /// A route known on the host.
+    Route(Routing),
+    /// A subset of a route's picks.
+    Picks(Picks),
+}
+
+/// Values bound while lowering one plan, indexed by [`ValueId`]. Shared by every lowerer.
+#[derive(Debug)]
+pub struct Bindings<B: Backend> {
+    values: Vec<Option<Bound<B>>>,
+}
+
+impl<B: Backend> Bindings<B> {
+    /// An empty table for `plan`'s values.
+    pub fn new(plan: &StepPlan<B>) -> Self {
+        Self {
+            values: (0..plan.value_count()).map(|_| None).collect(),
+        }
+    }
+
+    /// Binds `value`, replacing any earlier binding.
+    pub fn bind(&mut self, value: ValueId, bound: Bound<B>) -> Result<()> {
+        let slot = self
+            .values
+            .get_mut(value.0 as usize)
+            .ok_or_else(|| unbound(value, "is not declared"))?;
+        *slot = Some(bound);
+        Ok(())
+    }
+
+    /// Removes and returns `value`'s binding, e.g. to pass an output buffer as `&mut`.
+    pub fn take(&mut self, value: ValueId) -> Result<Bound<B>> {
+        self.values
+            .get_mut(value.0 as usize)
+            .and_then(Option::take)
+            .ok_or_else(|| unbound(value, "is not bound"))
+    }
+
+    /// Removes and returns `value`'s buffer.
+    pub fn take_buffer(&mut self, value: ValueId) -> Result<B::Buffer> {
+        match self.take(value)? {
+            Bound::Buffer(buffer) => Ok(buffer),
+            other => {
+                self.bind(value, other)?;
+                Err(unbound(value, "is not a buffer"))
+            }
+        }
+    }
+
+    /// `value`'s buffer.
+    pub fn buffer(&self, value: ValueId) -> Result<&B::Buffer> {
+        match self.get(value)? {
+            Bound::Buffer(buffer) => Ok(buffer),
+            _ => Err(unbound(value, "is not a buffer")),
+        }
+    }
+
+    /// `value`'s route.
+    pub fn route(&self, value: ValueId) -> Result<&Routing> {
+        match self.get(value)? {
+            Bound::Route(route) => Ok(route),
+            _ => Err(unbound(value, "is not a route")),
+        }
+    }
+
+    /// `value`'s picks.
+    pub fn picks(&self, value: ValueId) -> Result<&Picks> {
+        match self.get(value)? {
+            Bound::Picks(picks) => Ok(picks),
+            _ => Err(unbound(value, "is not a pick set")),
+        }
+    }
+
+    fn get(&self, value: ValueId) -> Result<&Bound<B>> {
+        self.values
+            .get(value.0 as usize)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| unbound(value, "is not bound"))
+    }
+}
+
+fn unbound(value: ValueId, what: &str) -> Error {
+    Error::InvalidConfig(format!("value {} {what}", value.0))
+}
+
+/// Context available to an architecture while it builds its plan.
+#[derive(Debug)]
+pub struct PlanCtx<'b, B: Backend> {
+    backend: &'b B,
+}
+
+impl<'b, B: Backend> PlanCtx<'b, B> {
+    /// Creates a context over `backend`.
+    pub const fn new(backend: &'b B) -> Self {
+        Self { backend }
+    }
+
+    /// The backend the plan targets.
+    pub const fn backend(&self) -> &'b B {
+        self.backend
+    }
+}

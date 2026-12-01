@@ -1,0 +1,31 @@
+//! Core types and traits for rheon.
+//!
+//! Dispatch is static throughout: backends, op families, architectures and expert stores are generic
+//! parameters, never trait objects. [`EngineApi`] is the one object-safe trait, so a `rheon-dyn` adapter can
+//! box any engine without changing this crate.
+
+#![forbid(unsafe_code)]
+
+pub mod arch;
+pub mod backend;
+pub mod dtype;
+pub mod engine;
+pub mod error;
+pub mod experts;
+pub mod ir;
+pub mod lower;
+pub mod ops;
+pub mod quant;
+pub mod sequence;
+pub mod tensor;
+
+pub use arch::{Architecture, Commit, SequenceState};
+pub use backend::{Backend, Batch, BatchId, Completion, DeviceBuffer, Queue, Signal};
+pub use dtype::DType;
+pub use engine::{EngineApi, TokenId};
+pub use error::{Error, Result};
+pub use experts::{ExpertKey, ExpertStore, Fill, Lease, Priority, Slot};
+pub use ops::{MoeBlock, MoeCombine, MoeExperts, PickRows, Picks, Routing};
+pub use quant::{Dense, QuantFormat};
+pub use sequence::{Sequence, Staged, Step, StepSequence, Submitted};
+pub use tensor::TensorDesc;

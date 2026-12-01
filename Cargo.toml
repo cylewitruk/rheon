@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/cylewitruk/rheon"
+
+[workspace.dependencies]
+rheon-core = { path = "crates/rheon-core" }
+rheon-plan = { path = "crates/rheon-plan" }
+rheon-backend-cpu = { path = "crates/rheon-backend-cpu" }
+
+serde = { version = "1", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+unused_imports = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+undocumented_unsafe_blocks = "warn"
+unused_trait_names = "deny"
+unwrap_in_result = "warn"
+empty_loop = "deny"

@@ -1,0 +1,64 @@
+//! Static pass composition.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rheon_backend_cpu::Backend;
+use rheon_core::{
+    Result,
+    ir::{Block, Lane, StepPlan, StepShape, ValueKind},
+};
+use rheon_plan::Pass;
+
+/// Appends a router stage for `layer`.
+struct AddRouter(u16);
+impl<B: rheon_core::Backend> Pass<B> for AddRouter {
+    fn run(&self, plan: &mut StepPlan<B>) -> Result<()> {
+        let x = plan.input(ValueKind::Activation);
+        let route = plan.value(ValueKind::Route);
+        plan.push(Block::Router { layer: self.0 }, Lane::Gpu, [x], [route]);
+        Ok(())
+    }
+}
+
+/// Counts runs.
+struct Count<'a>(&'a AtomicUsize);
+impl<B: rheon_core::Backend> Pass<B> for Count<'_> {
+    fn run(&self, _: &mut StepPlan<B>) -> Result<()> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+fn decode() -> StepPlan<Backend> {
+    StepPlan::new(StepShape::Decode { sequences: 1 })
+}
+
+#[test]
+fn unit_pass_is_identity() {
+    let mut plan = decode();
+    let tokens = plan.input(ValueKind::Tokens);
+    let h = plan.value(ValueKind::Activation);
+    plan.push(Block::Embed, Lane::Gpu, [tokens], [h]);
+    ().run(&mut plan).unwrap();
+    assert_eq!(plan.stages().len(), 1);
+}
+
+#[test]
+fn tuple_runs_passes_in_order() {
+    let runs = AtomicUsize::new(0);
+    let mut plan = decode();
+    (AddRouter(0), Count(&runs), AddRouter(1))
+        .run(&mut plan)
+        .unwrap();
+    let layers: Vec<_> = plan
+        .stages()
+        .iter()
+        .map(|s| match s.block {
+            Block::Router { layer } => layer,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(layers, [0, 1]);
+    assert_eq!(runs.load(Ordering::Relaxed), 1);
+    plan.validate().unwrap();
+}

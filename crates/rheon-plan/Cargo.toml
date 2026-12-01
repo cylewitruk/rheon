@@ -1,0 +1,16 @@
+[package]
+name = "rheon-plan"
+description = "Plan passes over rheon's block-level step IR."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+
+[dev-dependencies]
+rheon-backend-cpu.workspace = true
+
+[lints]
+workspace = true

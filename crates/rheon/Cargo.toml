@@ -1,0 +1,19 @@
+[package]
+name = "rheon"
+description = "Modular, statically dispatched LLM inference engine. Facade over the rheon-* crates."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+plan = ["dep:rheon-plan"]
+cpu = ["dep:rheon-backend-cpu"]
+
+[dependencies]
+rheon-core.workspace = true
+rheon-plan = { workspace = true, optional = true }
+rheon-backend-cpu = { workspace = true, optional = true }
+
+[lints]
+workspace = true
