@@ -19,7 +19,9 @@ capability traits) in place; nothing beyond it yet.
   dispatch is an opt-in adapter crate, added later (see [Dispatch boundaries](#dispatch-boundaries)).
 - Bit-exact mode: deterministic, batch-invariant execution as a config switch, enforced by a shared
   conformance suite across backends. In exact mode every valid composition produces the same outputs.
-- Memory safety: `unsafe` lives only in FFI and backend crates, each block with its invariant written down.
+- Memory safety: `unsafe` lives only in FFI and backend crates, each block with its invariant written down. The
+  one exception is mapping a weights file, an `unsafe fn` whose caller promises the file won't change; reading
+  the file instead is safe.
   `rheon-core`, `rheon-plan` and the facade currently `#![forbid(unsafe_code)]`; that is a default, to be lifted
   if a measured optimization needs it.
 
@@ -218,7 +220,7 @@ All crates are named `rheon-*`. The `rheon` facade re-exports them behind cargo 
 | Core | `core` (dtypes, tensor descriptors, errors, block-level step IR, all traits), `plan` (plan passes only) | No heavy dependencies. The IR lives in core because `Architecture::plan` returns it |
 | Backends | `backend-cpu` (reference and tests), `backend-metal` (objc2-metal, vendored MLX kernels plus our own fused kernels, `MTLSharedEvent`; see [Metal backend](#metal-backend)), `backend-cuda` (cudarc; Phase 6) | No `backend-mlx`: MLX's runtime stays out of rheon |
 | Quantization | `quant-mlx` (affine, mxfp), `quant-gguf`, `quant-nvfp4` | |
-| Weights | `weights-safetensors` (memmap2), `weights-gguf`, `repack` (aligned expert records) | |
+| Weights | `weights-safetensors` (read or memory-mapped with memmap2), `weights-gguf`, `repack` (aligned expert records) | |
 | Layers | `layers-attn` (GQA, MLA, DSA), `layers-ssm` (KDA, GDN, Mamba), `layers-moe` (router variants, combine), `layers-mtp` | Default compositions per op family |
 | Architectures | `arch-glm5`, `arch-qwen3`, `arch-nemotron-h`, … | Depend only on `core`, `plan` and `layers-*` |
 | Experts | `experts` (tier combinators, expert subsets; the store trait, `Slot` and `Lease` are in core), `experts-ssd` (pread pool over one or more devices, chunking, slots, pins), `cache-policy` (LRU, phase LFU, Least-Stale), `predict` (router lookahead, local or from another rank; previous token) | |

@@ -1,0 +1,16 @@
+[package]
+name = "rheon-weights-safetensors"
+description = "Safetensors checkpoints for rheon, read or memory-mapped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+memmap2.workspace = true
+rheon-core.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

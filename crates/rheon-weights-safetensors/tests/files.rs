@@ -1,0 +1,305 @@
+//! Reading, mapping, validating and writing safetensors files.
+
+use std::{
+    assert_matches,
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use rheon_core::{DType, Error, TensorDesc, TensorView};
+use rheon_weights_safetensors::{Checkpoint, Safetensors, write};
+
+/// A file with `header` (JSON) and `data`, framed as safetensors.
+fn raw(header: &str, data: &[u8]) -> Vec<u8> {
+    let mut out = (header.len() as u64).to_le_bytes().to_vec();
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+fn view(dtype: DType, shape: &[usize], bytes: &'static [u8]) -> TensorView<'static> {
+    TensorView::new(TensorDesc::new(dtype, shape), bytes).unwrap()
+}
+
+/// A file holding the one-byte tensor `name`.
+fn one_byte(name: &str, byte: u8) -> Vec<u8> {
+    let bytes = [byte];
+    let tensor = TensorView::new(TensorDesc::new(DType::U8, [1]), &bytes).unwrap();
+    write([(name, tensor)], &BTreeMap::new()).unwrap()
+}
+
+/// The message of the error from parsing a file with `header` and `data`.
+fn rejected(header: &str, data: &[u8]) -> String {
+    match Safetensors::parse(raw(header, data)) {
+        Err(Error::InvalidConfig(message)) => message,
+        other => panic!("expected InvalidConfig, got {other:?}"),
+    }
+}
+
+/// [`rejected`] for a file with a single tensor `t`.
+fn rejected_tensor(dtype: &str, shape: &str, offsets: &str, data: &[u8]) -> String {
+    rejected(
+        &format!(r#"{{"t":{{"dtype":"{dtype}","shape":{shape},"data_offsets":{offsets}}}}}"#),
+        data,
+    )
+}
+
+#[test]
+fn written_tensors_read_back() {
+    let metadata = BTreeMap::from([("format".to_owned(), "test".to_owned())]);
+    let bytes = write(
+        [
+            ("small", view(DType::U8, &[3], &[7, 8, 9])),
+            ("wide", view(DType::U32, &[1], &[1, 0, 0, 0])),
+            ("scalar", view(DType::BF16, &[], &[0x80, 0x3F])),
+            ("empty", view(DType::F32, &[0, 4], &[])),
+        ],
+        &metadata,
+    )
+    .unwrap();
+    let file = Safetensors::parse(bytes).unwrap();
+    assert_eq!(
+        file.names().collect::<Vec<_>>(),
+        ["empty", "scalar", "small", "wide"]
+    );
+    assert_eq!(file.get("small").unwrap().bytes(), [7, 8, 9]);
+    assert_eq!(file.get("wide").unwrap().bytes(), [1, 0, 0, 0]);
+    assert_eq!(file.get("scalar").unwrap().desc().shape, [0usize; 0]);
+    assert_eq!(file.get("empty").unwrap().desc().shape, [0, 4]);
+    assert!(file.get("missing").is_none());
+    assert_eq!(file.metadata(), &metadata);
+}
+
+#[test]
+fn written_data_starts_aligned_with_wide_elements_first() {
+    let bytes = write(
+        [
+            ("a", view(DType::U8, &[1], &[9])),
+            ("b", view(DType::U32, &[1], &[1, 2, 3, 4])),
+        ],
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let header = usize::try_from(u64::from_le_bytes(bytes[..8].try_into().unwrap())).unwrap();
+    assert!(header.is_multiple_of(8));
+    assert_eq!(bytes[8 + header..], [1, 2, 3, 4, 9]);
+}
+
+#[test]
+fn writer_refuses_repeated_and_reserved_names() {
+    let tensor = || view(DType::U8, &[1], &[1]);
+    for names in [["x", "x"], ["x", "__metadata__"]] {
+        let written = write(names.map(|name| (name, tensor())), &BTreeMap::new());
+        assert_matches!(written, Err(Error::InvalidConfig(_)));
+    }
+}
+
+#[test]
+fn writer_refuses_a_header_its_reader_would_refuse() {
+    let metadata = BTreeMap::from([("notes".to_owned(), "x".repeat(100_000_000))]);
+    assert_matches!(write([], &metadata), Err(Error::InvalidConfig(_)));
+}
+
+#[test]
+fn malformed_headers_are_rejected() {
+    assert_matches!(
+        Safetensors::parse(vec![1, 2, 3]),
+        Err(Error::InvalidConfig(_))
+    );
+    let mut past_end = raw("{}", &[]);
+    past_end[0] = 200;
+    assert_matches!(Safetensors::parse(past_end), Err(Error::InvalidConfig(_)));
+    let mut huge = raw("{}", &[]);
+    huge[..8].fill(0xFF);
+    assert_matches!(Safetensors::parse(huge), Err(Error::InvalidConfig(_)));
+
+    assert!(rejected(" {}", &[]).contains("start"));
+    assert!(rejected("[1]", &[]).contains("start"));
+    assert!(rejected("{oops", &[]).contains("JSON"));
+    // Entries are objects, not arrays of the same fields.
+    assert!(rejected(r#"{"t":["U8",[1],[0,1]]}"#, &[0]).contains("object"));
+}
+
+#[test]
+fn repeated_keys_are_rejected() {
+    let t = r#""t":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}"#;
+    assert!(rejected(&format!("{{{t},{t}}}"), &[0]).contains("repeated"));
+    let m = r#""__metadata__":{}"#;
+    assert!(rejected(&format!("{{{m},{m}}}"), &[]).contains("repeated"));
+    assert!(rejected(r#"{"__metadata__":{"a":"1","a":"2"}}"#, &[]).contains("repeated"));
+}
+
+#[test]
+fn bad_tensor_entries_are_rejected() {
+    assert!(rejected_tensor("I64", "[1]", "[0,8]", &[0; 8]).contains("I64"));
+    assert!(rejected_tensor("F32", "[2]", "[0,4]", &[0; 4]).contains("bytes for"));
+    assert!(rejected_tensor("F32", "[1]", "[0,4]", &[0; 2]).contains("outside"));
+    assert!(rejected_tensor("F32", "[1]", "[4,0]", &[0; 4]).contains("outside"));
+    assert!(rejected_tensor("F32", "[-1]", "[0,4]", &[0; 4]).contains("JSON"));
+    // Sizes and offsets that would overflow if they were multiplied or added unchecked.
+    let max = usize::MAX;
+    assert!(rejected_tensor("F32", &format!("[{max},2]"), "[0,4]", &[0; 4]).contains("bytes for"));
+    assert!(
+        rejected_tensor("U8", "[1]", &format!("[{},{max}]", max - 1), &[0]).contains("outside")
+    );
+}
+
+#[test]
+fn tensors_must_cover_the_data_exactly() {
+    let two = |a: &str, b: &str, data: &[u8]| {
+        rejected(
+            &format!(
+                r#"{{"a":{{"dtype":"U8","shape":[2],"data_offsets":{a}}},
+                    "b":{{"dtype":"U8","shape":[2],"data_offsets":{b}}}}}"#
+            ),
+            data,
+        )
+    };
+    assert!(two("[0,2]", "[1,3]", &[0; 3]).contains("overlaps"));
+    assert!(two("[0,2]", "[3,5]", &[0; 5]).contains("gap"));
+    assert!(two("[1,3]", "[3,5]", &[0; 5]).contains("gap"));
+    assert!(two("[0,2]", "[2,4]", &[0; 5]).contains("past its last"));
+    // An empty tensor inside another one.
+    let inside = r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},
+                    "e":{"dtype":"U8","shape":[0],"data_offsets":[1,1]}}"#;
+    assert!(rejected(inside, &[0; 2]).contains("overlaps"));
+}
+
+/// A fresh directory for one test, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rheon-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// Writes the index, sending each tensor to a shard.
+    fn index(&self, weight_map: &[(&str, &str)]) {
+        let map: Vec<String> = weight_map
+            .iter()
+            .map(|(name, file)| format!(r#""{name}":"{file}""#))
+            .collect();
+        self.put(
+            "model.safetensors.index.json",
+            format!(r#"{{"weight_map":{{{}}}}}"#, map.join(",")).as_bytes(),
+        );
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The message of the error from reading this directory as a checkpoint.
+    fn rejected(&self) -> String {
+        match Checkpoint::read(self.path()) {
+            Err(Error::InvalidConfig(message)) => message,
+            other => panic!("expected InvalidConfig, got {other:?}"),
+        }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn reading_and_mapping_agree() {
+    let dir = TempDir::new("agree");
+    let path = dir.put("one.safetensors", &one_byte("x", 5));
+    let read = Safetensors::read(&path).unwrap();
+    // SAFETY: the file belongs to this test, which doesn't change it.
+    let mapped = unsafe { Safetensors::map(&path) }.unwrap();
+    assert_eq!(read.get("x"), mapped.get("x"));
+    // SAFETY: as above.
+    let checkpoint = unsafe { Checkpoint::map(dir.path()) }.unwrap();
+    assert_eq!(checkpoint.get("x"), read.get("x"));
+}
+
+#[test]
+fn errors_name_the_file() {
+    let dir = TempDir::new("named");
+    let path = dir.put("broken.safetensors", &raw("{oops", &[]));
+    assert_matches!(
+        Safetensors::read(&path),
+        Err(Error::InvalidConfig(m)) if m.contains("broken.safetensors")
+    );
+}
+
+#[test]
+fn checkpoint_follows_the_index() {
+    let dir = TempDir::new("index");
+    dir.put("one.safetensors", &one_byte("x", 1));
+    dir.put("two.safetensors", &one_byte("y", 2));
+    dir.put("unlisted.safetensors", &one_byte("z", 3));
+    dir.index(&[("x", "one.safetensors"), ("y", "two.safetensors")]);
+    let checkpoint = Checkpoint::read(dir.path()).unwrap();
+    assert_eq!(checkpoint.len(), 2);
+    assert_eq!(checkpoint.get("x").unwrap().bytes(), [1]);
+    assert_eq!(checkpoint.get("y").unwrap().bytes(), [2]);
+    assert!(checkpoint.get("z").is_none());
+}
+
+#[test]
+fn checkpoint_without_an_index_reads_every_shard() {
+    let dir = TempDir::new("no-index");
+    dir.put("a.safetensors", &one_byte("x", 1));
+    dir.put("b.safetensors", &one_byte("y", 2));
+    dir.put("notes.txt", b"ignored");
+    let checkpoint = Checkpoint::read(dir.path()).unwrap();
+    let mut names: Vec<_> = checkpoint.names().collect();
+    names.sort_unstable();
+    assert_eq!(names, ["x", "y"]);
+}
+
+#[test]
+fn inconsistent_checkpoints_are_rejected() {
+    let dir = TempDir::new("twice");
+    dir.put("a.safetensors", &one_byte("x", 1));
+    dir.put("b.safetensors", &one_byte("x", 2));
+    assert!(dir.rejected().contains("both"));
+
+    let dir = TempDir::new("absent");
+    dir.put("a.safetensors", &one_byte("x", 1));
+    dir.index(&[("x", "a.safetensors"), ("missing", "a.safetensors")]);
+    assert!(dir.rejected().contains("missing"));
+}
+
+#[test]
+fn an_index_cannot_reach_outside_its_directory() {
+    let outside = TempDir::new("outside");
+    let target = outside.put("secret.safetensors", &one_byte("x", 1));
+    let dir = TempDir::new("inside");
+    for shard in [
+        target.to_str().unwrap(),
+        "../secret.safetensors",
+        "sub/secret.safetensors",
+        "secret.safetensors/",
+        "..",
+        "",
+    ] {
+        dir.index(&[("x", shard)]);
+        assert!(dir.rejected().contains("plain file name"), "{shard:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_shard_may_be_a_symlink() {
+    let store = TempDir::new("store");
+    let target = store.put("blob", &one_byte("x", 4));
+    let dir = TempDir::new("links");
+    std::os::unix::fs::symlink(target, dir.path().join("model.safetensors")).unwrap();
+    let checkpoint = Checkpoint::read(dir.path()).unwrap();
+    assert_eq!(checkpoint.get("x").unwrap().bytes(), [4]);
+}

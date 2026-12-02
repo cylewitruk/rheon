@@ -1,0 +1,17 @@
+[package]
+name = "rheon-quant-mlx"
+description = "MLX affine weight quantization for rheon: format, validation, dequantization and a reference matrix-vector product."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+half.workspace = true
+rheon-core.workspace = true
+
+[dev-dependencies]
+rheon-weights-safetensors.workspace = true
+
+[lints]
+workspace = true

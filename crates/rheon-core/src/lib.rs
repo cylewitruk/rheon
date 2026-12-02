@@ -29,4 +29,4 @@ pub use experts::{ExpertKey, ExpertStore, Fill, Lease, Priority, Slot, SlotStatu
 pub use ops::{CombineOrder, MoeBlock, MoeCombine, MoeExperts, PickRows, Picks, Routing};
 pub use quant::{Dense, QuantFormat};
 pub use sequence::{Sequence, Staged, Step, StepSequence, Submitted};
-pub use tensor::TensorDesc;
+pub use tensor::{TensorDesc, TensorView};

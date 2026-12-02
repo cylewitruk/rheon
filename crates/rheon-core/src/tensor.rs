@@ -1,6 +1,6 @@
-//! Tensor descriptors.
+//! Tensor descriptors and host views.
 
-use crate::DType;
+use crate::{DType, Error, Result};
 
 /// Element type and shape of a tensor, without storage.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -22,6 +22,9 @@ impl TensorDesc {
 
     /// Number of elements.
     pub fn numel(&self) -> usize {
+        if self.shape.contains(&0) {
+            return 0;
+        }
         self.shape.iter().product()
     }
 
@@ -29,10 +32,67 @@ impl TensorDesc {
     pub fn byte_len(&self) -> usize {
         self.numel() * self.dtype.size_bytes()
     }
+
+    /// Size of the tensor's storage in bytes, or `None` if it overflows. For shapes that come from outside,
+    /// such as a file header.
+    pub fn checked_byte_len(&self) -> Option<usize> {
+        if self.shape.contains(&0) {
+            return Some(0);
+        }
+        self.shape
+            .iter()
+            .try_fold(self.dtype.size_bytes(), |len, &dim| len.checked_mul(dim))
+    }
+}
+
+/// A tensor's descriptor and its bytes in host memory, little-endian and row-major, borrowed from wherever
+/// they live (a mapped checkpoint, a staging buffer). The bytes always match the descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensorView<'a> {
+    desc: TensorDesc,
+    bytes: &'a [u8],
+}
+
+impl<'a> TensorView<'a> {
+    /// A view of `bytes` as `desc`. Fails unless there are exactly as many bytes as `desc` needs.
+    pub fn new(desc: TensorDesc, bytes: &'a [u8]) -> Result<Self> {
+        if desc.checked_byte_len() == Some(bytes.len()) {
+            Ok(Self { desc, bytes })
+        } else {
+            Err(Error::Shape(format!("{} bytes for {desc:?}", bytes.len())))
+        }
+    }
+
+    /// Element type and shape.
+    pub const fn desc(&self) -> &TensorDesc {
+        &self.desc
+    }
+
+    /// The tensor's bytes.
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Entry `i` along the first dimension, without copying: one expert of a stacked `[experts, …]` tensor.
+    pub fn index(&self, i: usize) -> Result<Self> {
+        let Some((&n, rest)) = self.desc.shape.split_first() else {
+            return Err(Error::Shape("can't index a scalar".into()));
+        };
+        if i >= n {
+            return Err(Error::Shape(format!("index {i} of {n} entries")));
+        }
+        let len = self.bytes.len() / n;
+        Self::new(
+            TensorDesc::new(self.desc.dtype, rest),
+            &self.bytes[i * len..(i + 1) * len],
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -40,10 +100,51 @@ mod tests {
         let desc = TensorDesc::new(DType::BF16, [2, 3, 4]);
         assert_eq!(desc.numel(), 24);
         assert_eq!(desc.byte_len(), 48);
+        assert_eq!(desc.checked_byte_len(), Some(48));
     }
 
     #[test]
     fn scalar_has_one_element() {
         assert_eq!(TensorDesc::new(DType::F32, []).byte_len(), 4);
+    }
+
+    #[test]
+    fn overflowing_shapes_have_no_byte_len() {
+        assert_eq!(
+            TensorDesc::new(DType::F32, [usize::MAX, 2]).checked_byte_len(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_zero_dimension_means_no_bytes() {
+        let desc = TensorDesc::new(DType::F32, [usize::MAX, 2, 0]);
+        assert_eq!(desc.numel(), 0);
+        assert_eq!(desc.byte_len(), 0);
+        assert_eq!(desc.checked_byte_len(), Some(0));
+        let view = TensorView::new(desc, &[]).unwrap();
+        assert_eq!(view.index(usize::MAX - 1).unwrap().desc().shape, [2, 0]);
+    }
+
+    #[test]
+    fn view_needs_exactly_the_bytes_its_shape_takes() {
+        let desc = TensorDesc::new(DType::U8, [2, 2]);
+        assert_matches!(TensorView::new(desc.clone(), &[0; 3]), Err(Error::Shape(_)));
+        assert_matches!(TensorView::new(desc.clone(), &[0; 5]), Err(Error::Shape(_)));
+        assert_eq!(
+            TensorView::new(desc, &[1, 2, 3, 4]).unwrap().bytes().len(),
+            4
+        );
+    }
+
+    #[test]
+    fn index_selects_along_the_first_dimension() {
+        let view =
+            TensorView::new(TensorDesc::new(DType::U8, [2, 3]), &[1, 2, 3, 4, 5, 6]).unwrap();
+        let second = view.index(1).unwrap();
+        assert_eq!(second.desc().shape, [3]);
+        assert_eq!(second.bytes(), [4, 5, 6]);
+        assert_matches!(view.index(2), Err(Error::Shape(_)));
+        assert_matches!(second.index(0).unwrap().index(0), Err(Error::Shape(_)));
     }
 }
