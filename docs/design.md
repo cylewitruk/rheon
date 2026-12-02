@@ -224,7 +224,7 @@ All crates are named `rheon-*`. The `rheon` facade re-exports them behind cargo 
 | Weights | `weights-safetensors` (read or memory-mapped with memmap2), `weights-gguf`, `repack` (aligned expert records) | |
 | Layers | `layers-base` (matrices, embedding, norms), `layers-attn` (GQA, MLA, DSA), `layers-ssm` (KDA, GDN, Mamba), `layers-ffn` (dense feed-forward), `layers-moe` (router variants, experts, combine), `layers-residual` (plain residuals, hyper-connections), `layers-mtp` | Op-family traits and their default compositions. See [Layer and model crates](#layer-and-model-crates) |
 | Architectures | `arch-glm5`, `arch-qwen3`, `arch-nemotron-h`, … | One per model family. Depend only on `core`, `plan` and `layers-*` |
-| Experts | `experts` (tier combinators, expert subsets; the store trait, `Slot` and `Lease` are in core), `experts-ssd` (pread pool over one or more devices, chunking, slots, pins), `cache-policy` (LRU, phase LFU, Least-Stale), `predict` (router lookahead, local or from another rank; previous token) | |
+| Experts | `experts` (readers, the synchronous on-demand store, tier combinators, expert subsets; the store trait, `Slot` and `Lease` are in core), `experts-ssd` (pread pool over one or more devices, chunking, slots, pins), `cache-policy` (LRU, phase LFU, Least-Stale), `predict` (router lookahead, local or from another rank; previous token) | |
 | Cluster | `topology` (hosts, memory budgets, storage devices, links; placement), `transport` (trait), `transport-jaccl` (adapter over `jaccl-rs`), `transport-tcp`, `transport-inproc` (emulated ranks for CPU tests, on `jaccl-rs`'s `fake` links where possible), `parallel-expert`, `parallel-data` (attention data-parallel by sequence), `parallel-pipeline`, `parallel-tensor` | Parallelism crates are plan passes |
 | KV | `kv-contiguous`, `kv-paged`, `kv-quant`, `kv-spill` | Composable as tiers |
 | Scheduling | `sched-single` (latency), `sched-batch` (lockstep and continuous batching, pipelining), `spec-mtp`, `spec-ngram` | |
@@ -396,6 +396,62 @@ last `taps - 1` projected rows, in `T`, and an `[H, value, key]` state in `f32`.
 
 A rejected draft replays from the checkpoint (`Commit::Replay`).
 
+**Quantized weights on the CPU (`quant-mlx`, `backend-cpu`).** `Linear<Affine>` uses the same `Matrix` type as `Dense`,
+so a family built from matrices has one implementation, generic over `Q` where the backend's matrix is that type. A
+checkpoint may mix the two. Quantized values stay packed in memory.
+
+- *Product.* `T(Σ_groups (scale · Σ q·x + bias · Σ x))`, everything in `f32`, rounded once.
+- *Transposed product.* `T(Σ_rows x · (scale · q + bias))`, in `f32`.
+- *Embedding.* An element is `E(scale · q + bias)`, then rounded to `T`. `E` is the scales' type, or `f32` if that is
+  `f16`. The expression has no rounding inside it; whether a backend fuses it is settled by fixtures.
+- The order of the sums isn't part of the contract. A GPU's wide-batch kernels may also round dequantized weights before
+  they accumulate, so wide and one-row results may differ by more than order. Fixtures cover one row in both directions.
+
+`Affine` reads a config's quantization block: a default of bits and group size, per-matrix entries, and `false` for a
+matrix left unquantized. Modes other than `affine`, and bits or groups the format doesn't read, are errors that name the
+entry. Resolving a matrix checks the descriptors of its tensors and reads no values.
+
+**Expert catalog and records (`core`).** A `Lease` is one buffer, so an expert is one record.
+
+- `QuantFormat::Layout` describes how a matrix is stored, without data: an element type for `Dense`; bits, group size and
+  the scales' type for `Affine`, or `Dense`. `Layout::parts(rows, cols)` lists its tensors' descriptors, in order.
+- `RecordLayout<L>` is a list of matrices, each with its rows, columns and layout. A record is all their tensors, in
+  order, with the checkpoint's bytes unchanged, each starting at a multiple of 16 bytes. It gives each tensor's range
+  and the record's size, from checked arithmetic. The alignment of records in a repacked file and of a backend's
+  allocations are separate. Core doesn't know what the matrices mean: `layers-moe` reads a SwiGLU's record as gate, up
+  and down.
+- `ExpertCatalog<Q>` holds one `RecordLayout` per layer and, for each expert, its tensors' names. It is built from
+  descriptors alone, before any store or model exists, and checks the dtype and shape of every tensor of every expert: a
+  layer whose experts differ, or a matrix on its side, is refused.
+- The store's reader, the model and expert parallelism share one catalog. `Architecture::experts()` returns it, `None` by
+  default. `rheon_plan::lowerer(&passes, &model)` borrows both, and `Pass::lowerer::<Q>(experts)` gets that view: passes
+  that need none ignore it and tuples forward it. `MoeExperts` and `MoeBlock` take the layer's `RecordLayout` beside
+  `SwigluParams`. `request` and `MoeCombine` don't depend on the format.
+
+**On-demand experts (`experts`).** `Reader: Send + Sync` gives an expert's tensors and where they go in its record; it
+doesn't depend on the format once a catalog is built. `SourceReader` takes them from a `TensorSource` (a mapped
+checkpoint), by the catalog's names. `OnDemand<B, R>` is an `ExpertStore` over a fixed number
+of slots, each as large as the largest record.
+
+- Under one lock, a request pins every match that is resident **or loading**, reserves a slot for each distinct miss
+  (free, or the least recently used that isn't busy), and makes leases in the order of the ids, repeated ids included.
+  If a miss gets no slot it fails with `Error::Pinned` and gives up what it reserved.
+- Reads happen after the lock is released, by the request that reserved the slot. Others get leases that wait on that
+  load's completion, so nothing needs a wakeup protocol.
+- A fill must write every part of the record exactly; a short or failed read fails the load's completion. The request
+  still succeeds, and its readers see the failure. A failed slot serves no one, stays pinned while a lease or command
+  holds it, and can be loaded again once none does. A retry meanwhile uses another slot or fails with `Error::Pinned`.
+- A slot may be larger than its record, so families check each tensor's range, not the buffer's length.
+
+`DeviceBuffer::Writer` gets `write(offset, bytes)`, bounds-checked. It serves copying readers; a direct read from storage
+needs a destination that the backend owns until the read completes, which comes later.
+
+**Loading GLM-5.** `rheon_arch_glm5::catalog(config, format, source)` builds the catalog. One source, behind an `Arc`,
+serves the model and the reader. `Glm5::load` takes it, and the store, and
+doesn't read experts. Stacked experts, other checkpoint layouts, repacked records and asynchronous reads come later. The
+first comparison is a short text-only run, from token ids to logits, with enough slots for the experts of one routed
+request and few enough that experts are evicted and reloaded.
+
 **GLM-5 (`arch-glm5`).** Two sublayers per layer (attention, then feed-forward or MoE), each with its own
 `HyperConnections`; attention is delta or latent by layer. `Glm5<B, Q, S>` holds the weights and an expert store `S`.
 `State<B>` holds each layer's window and state, or its cache segments. Weight names are the first checkpoint layout's.
@@ -439,23 +495,25 @@ pub trait Batch<B: Backend> {
 pub struct ExpertRows<B: Backend> { lease: Lease<B>, picks: Vec<PickId> } // the (row, position) picks it serves
 
 pub trait MoeExperts<Q: QuantFormat>: Backend { // out row i = the i-th pick, counting through `experts` in order
-    fn moe_experts(&self, batch: &mut Self::Batch, params: &ExpertParams, x: &Self::Buffer,
-                   experts: Vec<ExpertRows<Self>>, out: &mut Self::Buffer) -> Result<()>;
+    fn moe_experts(&self, batch: &mut Self::Batch, params: &SwigluParams, record: &RecordLayout<Q::Layout>,
+                   x: &Self::Buffer, experts: Vec<ExpertRows<Self>>, out: &mut Self::Buffer) -> Result<()>;
 }
 pub trait MoeCombine: Backend { // per row, restore to pick order, then combine in the order `route` carries
-    fn moe_combine(&self, batch: &mut Self::Batch, params: &ExpertParams, route: &Routing,
+    fn moe_combine(&self, batch: &mut Self::Batch, params: &SwigluParams, route: &Routing,
                    parts: &[PickRows<'_, Self>], out: &mut Self::Buffer) -> Result<()>;
 }
 /// Composite family; the default is experts into scratch, then combine. Backends override with fused kernels.
 pub trait MoeBlock<Q: QuantFormat>: MoeExperts<Q> + MoeCombine {
-    fn moe_block(&self, batch: &mut Self::Batch, params: &ExpertParams, x: &Self::Buffer, route: &Routing,
-                 experts: Vec<ExpertRows<Self>>, out: &mut Self::Buffer) -> Result<()> { /* default */ }
+    fn moe_block(&self, batch: &mut Self::Batch, params: &SwigluParams, record: &RecordLayout<Q::Layout>,
+                 x: &Self::Buffer, route: &Routing, experts: Vec<ExpertRows<Self>>,
+                 out: &mut Self::Buffer) -> Result<()> { /* default */ }
 }
 
 pub trait Architecture<B: Backend>: Sized {
     type Config: DeserializeOwned;
     type State: SequenceState;
     type Quant: QuantFormat;
+    fn experts(&self) -> Option<&ExpertCatalog<Self::Quant>> { None }
     fn plan(cfg: &Self::Config, shape: StepShape, ctx: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>>;
     fn owns(&self, block: &Block) -> bool;
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<()>; // owned blocks only

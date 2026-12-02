@@ -1,6 +1,7 @@
 //! Delta attention.
 
-use rheon_core::{DType, Dense, Error, Result, TensorDesc, backend::DeviceBuffer as _};
+use rheon_core::{DType, Error, QuantFormat, Result, TensorDesc, backend::DeviceBuffer as _};
+use rheon_layers_base::Linear;
 use rheon_layers_ssm::{
     DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
 };
@@ -141,7 +142,10 @@ impl Op {
     }
 }
 
-impl DeltaAttention<Dense> for Backend {
+impl<Q: QuantFormat> DeltaAttention<Q> for Backend
+where
+    Self: Linear<Q, Matrix = Matrix>,
+{
     fn delta_attention(
         &self,
         batch: &mut Batch,
@@ -221,4 +225,4 @@ impl DeltaAttention<Dense> for Backend {
 }
 
 /// Rows are computed one at a time, in order.
-impl ExactDeltaAttention<Dense> for Backend {}
+impl<Q: QuantFormat> ExactDeltaAttention<Q> for Backend where Self: Linear<Q, Matrix = Matrix> {}

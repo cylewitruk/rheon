@@ -10,5 +10,5 @@ mod model;
 mod state;
 
 pub use config::{AttentionKind, Config, FeedForwardKind};
-pub use model::{Glm5, RouteBoundary};
+pub use model::{Glm5, RouteBoundary, catalog};
 pub use state::{LayerView, State, StateCheckpoint};

@@ -1,9 +1,10 @@
 //! Dense feed-forward layers.
 
-use rheon_core::{Dense, Result, backend::DeviceBuffer as _};
+use rheon_core::{QuantFormat, Result, backend::DeviceBuffer as _};
+use rheon_layers_base::Linear;
 use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluActivation, SwigluParams};
 
-use crate::{Backend, Batch, Buffer, Command, element::Element, math::swiglu};
+use crate::{Backend, Batch, Buffer, Command, base::Matrix, element::Element, math::swiglu};
 
 /// The activation, elementwise.
 pub struct Op {
@@ -51,7 +52,7 @@ impl SwigluActivation for Backend {
 }
 
 /// Uses the default composition.
-impl FeedForward<Dense> for Backend {}
+impl<Q: QuantFormat> FeedForward<Q> for Backend where Self: Linear<Q, Matrix = Matrix> {}
 
 /// Every row is computed on its own, in a fixed order.
-impl ExactFeedForward<Dense> for Backend {}
+impl<Q: QuantFormat> ExactFeedForward<Q> for Backend where Self: Linear<Q, Matrix = Matrix> {}

@@ -3,10 +3,13 @@
 use std::sync::Arc;
 
 use rheon_core::{
-    DType, Dense, DenseMatrix, Error, HostMatrix as _, Result, TensorDesc,
-    backend::DeviceBuffer as _,
+    DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _, Layout, QuantFormat, Result,
+    TensorDesc, TensorView, backend::DeviceBuffer as _,
 };
 use rheon_layers_base::{Add, Embedding, ExactLinear, Linear, NormParams, RmsNorm};
+
+#[cfg(feature = "quant-mlx")]
+use rheon_quant_mlx::{Affine, AffineLayout, AffineTensors, AffineWeight};
 
 use crate::{
     Backend, Batch, Buffer, Command,
@@ -14,32 +17,98 @@ use crate::{
     math::{dot, rms_norm},
 };
 
-/// A matrix of `f32`, row-major.
+/// A matrix in host memory, in any format this backend reads.
 #[derive(Clone, Debug)]
 pub struct Matrix {
-    values: Arc<[f32]>,
+    values: Values,
     rows: usize,
     cols: usize,
 }
 
+#[derive(Clone, Debug)]
+enum Values {
+    /// `f32`, row-major.
+    Dense(Arc<[f32]>),
+    #[cfg(feature = "quant-mlx")]
+    Affine(Arc<AffineWeight<'static>>),
+}
+
 impl Matrix {
+    /// A matrix of `rows × cols` values, row-major.
+    fn dense(values: Vec<f32>, [rows, cols]: [usize; 2]) -> Result<Self> {
+        if rows == 0 || cols == 0 || Some(values.len()) != rows.checked_mul(cols) {
+            return Err(Error::Shape(format!(
+                "{} values for a [{rows}, {cols}] matrix",
+                values.len()
+            )));
+        }
+        Ok(Self {
+            values: Values::Dense(values.into()),
+            rows,
+            cols,
+        })
+    }
+
+    #[cfg(feature = "quant-mlx")]
+    fn affine(weight: AffineWeight<'_>) -> Self {
+        Self {
+            rows: weight.rows(),
+            cols: weight.cols(),
+            values: Values::Affine(Arc::new(weight.into_owned())),
+        }
+    }
+
     /// `T(x · matrixᵀ)` for one row.
+    ///
+    /// # Panics
+    ///
+    /// If `x` isn't as wide as the matrix.
     pub fn product(&self, t: Element, x: &[f32]) -> Vec<f32> {
-        self.values
-            .chunks_exact(self.cols)
-            .map(|row| t.round(dot(row, x)))
-            .collect()
+        assert_eq!(x.len(), self.cols, "checked when encoded");
+        let out: Vec<f32> = match &self.values {
+            Values::Dense(values) => values
+                .chunks_exact(self.cols)
+                .map(|row| dot(row, x))
+                .collect(),
+            #[cfg(feature = "quant-mlx")]
+            Values::Affine(weight) => weight.matvec(x).expect("as wide as the matrix"),
+        };
+        out.into_iter().map(|v| t.round(v)).collect()
     }
 
     /// `T(x · matrix)` for one row.
+    ///
+    /// # Panics
+    ///
+    /// If `x` isn't as wide as the matrix is tall.
     pub fn transposed_product(&self, t: Element, x: &[f32]) -> Vec<f32> {
-        let mut out = vec![0.0_f32; self.cols];
-        for (x, row) in x.iter().zip(self.values.chunks_exact(self.cols)) {
-            for (o, w) in out.iter_mut().zip(row) {
-                *o += x * w;
+        assert_eq!(x.len(), self.rows, "checked when encoded");
+        let out = match &self.values {
+            Values::Dense(values) => {
+                let mut out = vec![0.0_f32; self.cols];
+                for (x, row) in x.iter().zip(values.chunks_exact(self.cols)) {
+                    for (o, w) in out.iter_mut().zip(row) {
+                        *o += x * w;
+                    }
+                }
+                out
             }
+            #[cfg(feature = "quant-mlx")]
+            Values::Affine(weight) => weight.vecmat(x).expect("as wide as the matrix is tall"),
+        };
+        out.into_iter().map(|v| t.round(v)).collect()
+    }
+
+    /// Row `row`, as an embedding. Fails if there is none.
+    fn embedding(&self, row: usize) -> Result<Vec<f32>> {
+        if row >= self.rows {
+            return Err(Error::Shape(format!("token {row} of {}", self.rows)));
         }
-        out.iter().map(|&v| t.round(v)).collect()
+        Ok(match &self.values {
+            Values::Dense(values) => values[row * self.cols..][..self.cols].to_vec(),
+            #[cfg(feature = "quant-mlx")]
+            Values::Affine(weight) => weight.embedding(row),
+        })
     }
 
     /// Outputs.
@@ -121,12 +190,7 @@ impl Op {
             } => {
                 let mut values = Vec::new();
                 for token in decode(&tokens.lock(), u32::from_le_bytes) {
-                    let row = matrix
-                        .values
-                        .chunks_exact(matrix.cols)
-                        .nth(token as usize)
-                        .ok_or_else(|| Error::Shape(format!("token {token} of {}", matrix.rows)))?;
-                    values.extend_from_slice(row);
+                    values.extend(matrix.embedding(token as usize)?);
                 }
                 t.write(&out, &values)
             }
@@ -158,42 +222,141 @@ impl Op {
     }
 }
 
-impl Linear<Dense> for Backend {
-    type Matrix = Matrix;
+/// A layout of matrices this backend reads.
+pub trait Stored: Layout {
+    /// The matrix of `rows × cols` whose tensors, in the order of the layout's parts, are `parts`.
+    fn matrix(&self, shape: [usize; 2], parts: &[TensorView<'_>]) -> Result<Matrix>;
+    /// A function that does this, for a queued command, which can't name the layout.
+    fn loader(&self) -> Loader;
+}
 
-    fn matrix(&self, tensors: &DenseMatrix<'_>) -> Result<Matrix> {
-        let [rows, cols] = tensors.shape();
-        if rows == 0 || cols == 0 {
-            return Err(Error::Shape(format!("an empty [{rows}, {cols}] matrix")));
+/// A layout of matrices, held by a queued command.
+#[derive(Clone, Copy, Debug)]
+pub enum Loader {
+    /// Unquantized.
+    Dense(DenseLayout),
+    /// In MLX's affine format.
+    #[cfg(feature = "quant-mlx")]
+    Affine(AffineLayout),
+}
+
+impl Loader {
+    /// The matrix of `rows × cols` whose tensors are `parts`.
+    pub fn matrix(self, shape: [usize; 2], parts: &[TensorView<'_>]) -> Result<Matrix> {
+        match self {
+            Self::Dense(layout) => layout.matrix(shape, parts),
+            #[cfg(feature = "quant-mlx")]
+            Self::Affine(layout) => layout.matrix(shape, parts),
         }
-        Ok(Matrix {
-            values: tensors.view().to_f32s()?.into(),
-            rows,
-            cols,
-        })
+    }
+}
+
+impl Stored for DenseLayout {
+    fn matrix(&self, shape: [usize; 2], parts: &[TensorView<'_>]) -> Result<Matrix> {
+        let [weight] = parts else {
+            return Err(Error::Shape("an unquantized matrix is one tensor".into()));
+        };
+        Matrix::dense(weight.to_f32s()?, shape)
     }
 
-    fn matmul(
-        &self,
-        batch: &mut Batch,
-        dtype: DType,
-        matrix: &Matrix,
-        x: &Buffer,
-        out: &mut Buffer,
-    ) -> Result<()> {
-        product(batch, dtype, false, matrix, x, out)
+    fn loader(&self) -> Loader {
+        Loader::Dense(*self)
+    }
+}
+
+#[cfg(feature = "quant-mlx")]
+impl Stored for AffineLayout {
+    fn matrix(&self, shape: [usize; 2], parts: &[TensorView<'_>]) -> Result<Matrix> {
+        match (self, parts) {
+            (Self::Dense(layout), _) => layout.matrix(shape, parts),
+            (Self::Quantized { params, .. }, [weight, scales, biases]) => {
+                let matrix = Matrix::affine(AffineWeight::new(weight, scales, biases, *params)?);
+                matrix.check(shape[0], shape[1])?;
+                Ok(matrix)
+            }
+            _ => Err(Error::Shape("a quantized matrix is three tensors".into())),
+        }
     }
 
-    fn matmul_transposed(
-        &self,
-        batch: &mut Batch,
-        dtype: DType,
-        matrix: &Matrix,
-        x: &Buffer,
-        out: &mut Buffer,
-    ) -> Result<()> {
-        product(batch, dtype, true, matrix, x, out)
+    fn loader(&self) -> Loader {
+        Loader::Affine(*self)
     }
+}
+
+/// Implements the matrix families for a format whose matrices are [`Matrix`].
+macro_rules! matrix_families {
+    ($(#[$cfg:meta])* $format:ty, |$tensors:ident| $matrix:expr) => {
+        $(#[$cfg])*
+        impl Linear<$format> for Backend {
+            type Matrix = Matrix;
+
+            fn matrix(&self, $tensors: &<$format as QuantFormat>::Tensors<'_>) -> Result<Matrix> {
+                $matrix
+            }
+
+            fn matmul(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                matrix: &Matrix,
+                x: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                product(batch, dtype, false, matrix, x, out)
+            }
+
+            fn matmul_transposed(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                matrix: &Matrix,
+                x: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                product(batch, dtype, true, matrix, x, out)
+            }
+        }
+
+        /// Every row is computed on its own, in a fixed order.
+        $(#[$cfg])*
+        impl ExactLinear<$format> for Backend {}
+
+        $(#[$cfg])*
+        impl Embedding<$format> for Backend {
+            fn embed(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                matrix: &Matrix,
+                tokens: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                embed(batch, dtype, matrix, tokens, out)
+            }
+        }
+    };
+}
+
+matrix_families!(Dense, |tensors| dense(tensors));
+matrix_families!(
+    #[cfg(feature = "quant-mlx")]
+    Affine,
+    |tensors| match tensors {
+        AffineTensors::Dense(matrix) => dense(matrix),
+        AffineTensors::Quantized {
+            weight,
+            scales,
+            biases,
+            params,
+            ..
+        } => Ok(Matrix::affine(AffineWeight::new(
+            weight, scales, biases, *params
+        )?)),
+    }
+);
+
+fn dense(tensors: &DenseMatrix<'_>) -> Result<Matrix> {
+    Matrix::dense(tensors.view().to_f32s()?, tensors.shape())
 }
 
 fn product(
@@ -222,29 +385,23 @@ fn product(
     Ok(())
 }
 
-/// Every row is computed on its own, in a fixed order.
-impl ExactLinear<Dense> for Backend {}
-
-impl Embedding<Dense> for Backend {
-    fn embed(
-        &self,
-        batch: &mut Batch,
-        dtype: DType,
-        matrix: &Matrix,
-        tokens: &Buffer,
-        out: &mut Buffer,
-    ) -> Result<()> {
-        let t = Element::new(dtype)?;
-        let rows = Element::F32.rows(tokens, 1)?;
-        TensorDesc::new(dtype, [rows, matrix.cols]).check_bytes(out.byte_len())?;
-        batch.run(Command::Base(Op::Embed {
-            t,
-            matrix: matrix.clone(),
-            tokens: tokens.alias(),
-            out: out.alias(),
-        }));
-        Ok(())
-    }
+fn embed(
+    batch: &mut Batch,
+    dtype: DType,
+    matrix: &Matrix,
+    tokens: &Buffer,
+    out: &Buffer,
+) -> Result<()> {
+    let t = Element::new(dtype)?;
+    let rows = Element::F32.rows(tokens, 1)?;
+    TensorDesc::new(dtype, [rows, matrix.cols]).check_bytes(out.byte_len())?;
+    batch.run(Command::Base(Op::Embed {
+        t,
+        matrix: matrix.clone(),
+        tokens: tokens.alias(),
+        out: out.alias(),
+    }));
+    Ok(())
 }
 
 impl Add for Backend {

@@ -7,9 +7,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+half.workspace = true
 rheon-core.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
+serde_json.workspace = true
 rheon-weights-safetensors.workspace = true
 
 [lints]

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    QuantFormat, Result,
+    ExpertCatalog, QuantFormat, Result,
     ir::{Block, Lane, StepPlan, StepShape, ValueKind},
 };
 use rheon_plan::Pass;
@@ -14,7 +14,11 @@ struct AddRouter(u16);
 impl<B: rheon_core::Backend> Pass<B> for AddRouter {
     type Lower<'a, Q: QuantFormat> = ();
 
-    fn lowerer<Q: QuantFormat>(&self) -> Self::Lower<'_, Q> {}
+    fn lowerer<'a, Q: QuantFormat>(
+        &'a self,
+        _: Option<&'a ExpertCatalog<Q>>,
+    ) -> Self::Lower<'a, Q> {
+    }
 
     fn run(&self, plan: &mut StepPlan<B>) -> Result<()> {
         let x = plan.input(ValueKind::Activation);
@@ -32,7 +36,11 @@ impl<B: rheon_core::Backend> Pass<B> for Count<'_> {
     where
         Self: 'a;
 
-    fn lowerer<Q: QuantFormat>(&self) -> Self::Lower<'_, Q> {}
+    fn lowerer<'a, Q: QuantFormat>(
+        &'a self,
+        _: Option<&'a ExpertCatalog<Q>>,
+    ) -> Self::Lower<'a, Q> {
+    }
 
     fn run(&self, _: &mut StepPlan<B>) -> Result<()> {
         self.0.fetch_add(1, Ordering::Relaxed);

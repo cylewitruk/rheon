@@ -10,7 +10,7 @@ use rheon_core::{
     Backend as _, Completion as _, DType, Dense, Error, Queue as _, TensorDesc, ir::Mix,
 };
 use rheon_layers_base::{Embedding, Linear, NormParams, RmsNorm as _};
-use rheon_layers_ffn::{ExactFeedForward, FeedForward as _, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
 use rheon_layers_residual::{
     ExactResidual, HyperConnections, HyperParams, HyperWeights, Plain, PlainParams, PlainWeights,
     Residual, Streams as _,
@@ -120,7 +120,16 @@ fn a_feed_forward_layer_rounds_each_projection_and_the_activation() {
             };
             let x = values(t, 4, 9);
             let mut out = empty(&params.rows(2));
-            run(|b, batch| b.feed_forward(batch, &params, &weights(), &buffer(t, &x), &mut out));
+            run(|b, batch| {
+                FeedForward::<Dense>::feed_forward(
+                    b,
+                    batch,
+                    &params,
+                    &weights(),
+                    &buffer(t, &x),
+                    &mut out,
+                )
+            });
 
             let (gate, up, down) = (
                 values(DType::F32, 6, 6),

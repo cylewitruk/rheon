@@ -9,8 +9,10 @@
 //! | `glm5` | [`glm5`] | `rheon-arch-glm5` |
 //! | `attn` | [`attn`] | `rheon-layers-attn` |
 //! | `base` | [`base`] | `rheon-layers-base` |
+//! | `experts` | [`experts_store`] | `rheon-experts` |
 //! | `ffn` | [`ffn`] | `rheon-layers-ffn` |
 //! | `moe` | [`moe`] | `rheon-layers-moe` |
+//! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx` |
 //! | `residual` | [`residual`] | `rheon-layers-residual` |
 //! | `ssm` | [`ssm`] | `rheon-layers-ssm` |
 //!
@@ -24,6 +26,8 @@ pub use rheon_core::*;
 pub use rheon_arch_glm5 as glm5;
 #[cfg(feature = "cpu")]
 pub use rheon_backend_cpu as cpu;
+#[cfg(feature = "experts")]
+pub use rheon_experts as experts_store;
 #[cfg(feature = "attn")]
 pub use rheon_layers_attn as attn;
 #[cfg(feature = "base")]
@@ -38,3 +42,5 @@ pub use rheon_layers_residual as residual;
 pub use rheon_layers_ssm as ssm;
 #[cfg(feature = "plan")]
 pub use rheon_plan as plan;
+#[cfg(feature = "quant-mlx")]
+pub use rheon_quant_mlx as quant_mlx;

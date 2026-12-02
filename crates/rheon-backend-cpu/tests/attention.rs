@@ -11,13 +11,13 @@ use std::assert_matches;
 
 use common::{TYPES, bits, buffer, close, dot, empty, matrix, read, round, run, sigmoid, values};
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
-use rheon_core::{Backend as _, DType, Error, Queue as _, TensorDesc};
+use rheon_core::{Backend as _, DType, Dense, Error, Queue as _, TensorDesc};
 use rheon_layers_attn::{
-    CacheRows, Chunk, ExactLatentAttention, IndexState, IndexWeights, LatentAttention as _,
+    CacheRows, Chunk, ExactLatentAttention, IndexState, IndexWeights, LatentAttention,
     LatentParams, LatentState, LatentWeights, PooledIndex, Rounding,
 };
 use rheon_layers_ssm::{
-    DeltaAttention as _, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
+    DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
 };
 
 const HIDDEN: usize = 4;
@@ -83,7 +83,8 @@ impl Memory {
                 next_window: &mut next.0,
                 next_state: &mut next.1,
             }];
-            b.delta_attention(
+            DeltaAttention::<Dense>::delta_attention(
+                b,
                 batch,
                 &p,
                 &delta_weights(),
@@ -171,7 +172,7 @@ fn delta_attention_follows_its_definition() {
 
 #[test]
 fn delta_attention_does_not_depend_on_how_rows_are_split() {
-    fn exact<B: ExactDeltaAttention<rheon_core::Dense>>(_: &B) {}
+    fn exact<B: ExactDeltaAttention<Dense>>(_: &B) {}
     exact(&Backend::new());
 
     for t in TYPES {
@@ -215,7 +216,15 @@ fn delta_attention_keeps_sequences_apart() {
             },
         ];
         let x = buffer(t, &[&a[..], &b].concat());
-        backend.delta_attention(batch, &p, &delta_weights(), &x, &mut sequences, &mut out)
+        DeltaAttention::<Dense>::delta_attention(
+            backend,
+            batch,
+            &p,
+            &delta_weights(),
+            &x,
+            &mut sequences,
+            &mut out,
+        )
     });
     let (alone_a, memory_a) = start.step(t, &a);
     let (alone_b, memory_b) = fresh.step(t, &b);
@@ -244,7 +253,8 @@ fn delta_attention_rejects_sizes_that_do_not_fit() {
         }];
         let x = buffer(t, &vec![0.0; x]);
         let mut out = empty(&p.rows(2));
-        backend.delta_attention(
+        DeltaAttention::<Dense>::delta_attention(
+            &backend,
             &mut batch,
             &p,
             &delta_weights(),
@@ -360,7 +370,15 @@ impl Cache {
                 }),
             }];
             let weights = latent_weights(p.index.is_some());
-            b.latent_attention(batch, p, &weights, &buffer(t, x), &mut sequences, &mut out)
+            LatentAttention::<Dense>::latent_attention(
+                b,
+                batch,
+                p,
+                &weights,
+                &buffer(t, x),
+                &mut sequences,
+                &mut out,
+            )
         });
         self.latents.push((latents, rows));
         self.keys.push((next_keys, rows));
@@ -588,7 +606,7 @@ fn without_a_tail_the_unfinished_block_is_not_read() {
 
 #[test]
 fn latent_attention_does_not_depend_on_how_rows_are_split() {
-    fn exact<B: ExactLatentAttention<rheon_core::Dense>>(_: &B) {}
+    fn exact<B: ExactLatentAttention<Dense>>(_: &B) {}
     exact(&Backend::new());
 
     for t in TYPES {
@@ -675,7 +693,8 @@ fn latent_attention_rejects_a_cache_that_does_not_fit() {
             }),
         }];
         let mut out = empty(&p.rows(2));
-        backend.latent_attention(
+        LatentAttention::<Dense>::latent_attention(
+            &backend,
             &mut batch,
             &p,
             &latent_weights(true),

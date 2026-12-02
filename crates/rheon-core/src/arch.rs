@@ -4,7 +4,7 @@
 use serde::de::DeserializeOwned;
 
 use crate::{
-    Backend, QuantFormat, Result,
+    Backend, ExpertCatalog, QuantFormat, Result,
     ir::{Block, PlanCtx, Stage, StepPlan, StepShape},
     lower::LowerCx,
 };
@@ -22,6 +22,11 @@ pub trait Architecture<B: Backend>: Sized + Send + Sync {
     type State: SequenceState;
     /// Format of the weights. Passes that lower this architecture's blocks use the same one.
     type Quant: QuantFormat;
+
+    /// The model's experts, if it has any. Passes that lower expert blocks read the same catalog.
+    fn experts(&self) -> Option<&ExpertCatalog<Self::Quant>> {
+        None
+    }
 
     /// Builds the plan for `shape`.
     fn plan(cfg: &Self::Config, shape: StepShape, ctx: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>>;

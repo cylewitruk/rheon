@@ -8,7 +8,9 @@
 
 pub use rheon_core::ir;
 
-use rheon_core::{Architecture, Backend, QuantFormat, Result, ir::StepPlan, lower::Lower};
+use rheon_core::{
+    Architecture, Backend, ExpertCatalog, QuantFormat, Result, ir::StepPlan, lower::Lower,
+};
 
 /// A rewrite of a step plan.
 pub trait Pass<B: Backend> {
@@ -23,7 +25,10 @@ pub trait Pass<B: Backend> {
 
     /// The lowerer for the blocks this pass inserts. Engines call [`lowerer`], which takes the format from
     /// the architecture.
-    fn lowerer<Q: QuantFormat>(&self) -> Self::Lower<'_, Q>;
+    fn lowerer<'a, Q: QuantFormat>(
+        &'a self,
+        experts: Option<&'a ExpertCatalog<Q>>,
+    ) -> Self::Lower<'a, Q>;
 }
 
 /// A pass's lowerer that takes weights in format `Q`. One that takes any format implements it for every `Q`.
@@ -44,7 +49,7 @@ impl<Q: QuantFormat, L: Takes<Q> + ?Sized> Takes<Q> for &L {}
 /// Here the pass always lowers dense weights, but the architecture's are in another format:
 ///
 /// ```compile_fail
-/// use rheon_core::{Architecture, Backend, Dense, DenseMatrix, QuantFormat, Result, SequenceState, TensorSource};
+/// use rheon_core::{Architecture, Backend, Dense, DenseLayout, DenseMatrix, ExpertCatalog, QuantFormat, Result, SequenceState, TensorSource};
 /// use rheon_core::{ir::*, lower::{Lower, LowerCx}};
 /// use rheon_plan::{Pass, Takes};
 /// use std::marker::PhantomData;
@@ -59,27 +64,29 @@ impl<Q: QuantFormat, L: Takes<Q> + ?Sized> Takes<Q> for &L {}
 /// impl<B: Backend> Pass<B> for DenseOnly {
 ///     type Lower<'a, Q: QuantFormat> = Lowerer<Dense>;
 ///     fn run(&self, _: &mut StepPlan<B>) -> Result<()> { Ok(()) }
-///     fn lowerer<Q: QuantFormat>(&self) -> Lowerer<Dense> { Lowerer(PhantomData) }
+///     fn lowerer<'a, Q: QuantFormat>(&'a self, _: Option<&'a ExpertCatalog<Q>>) -> Lowerer<Dense> { Lowerer(PhantomData) }
 /// }
 /// struct Other;
 /// impl QuantFormat for Other {
 ///     const NAME: &'static str = "other";
+///     type Layout = DenseLayout;
 ///     type Tensors<'a> = DenseMatrix<'a>;
+///     fn part_names(layout: &DenseLayout, name: &str) -> Vec<String> { Dense::part_names(layout, name) }
 ///     fn unquantized(matrix: DenseMatrix<'_>) -> DenseMatrix<'_> { matrix }
 ///     fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<DenseMatrix<'a>> {
 ///         Dense.matrix(source, name)
 ///     }
 /// }
 ///
-/// fn register<B: Backend, A: Architecture<B, Quant = Other>>() {
-///     rheon_plan::lowerer::<B, A, _>(&DenseOnly);
+/// fn register<B: Backend, A: Architecture<B, Quant = Other>>(model: &A) {
+///     rheon_plan::lowerer::<B, A, _>(&DenseOnly, model);
 /// }
 /// ```
 ///
 /// The same pass registers with an architecture whose weights are dense:
 ///
 /// ```
-/// # use rheon_core::{Architecture, Backend, Dense, QuantFormat, Result, SequenceState};
+/// # use rheon_core::{Architecture, Backend, Dense, ExpertCatalog, QuantFormat, Result, SequenceState};
 /// # use rheon_core::{ir::*, lower::{Lower, LowerCx}};
 /// # use rheon_plan::{Pass, Takes};
 /// # use std::marker::PhantomData;
@@ -93,19 +100,20 @@ impl<Q: QuantFormat, L: Takes<Q> + ?Sized> Takes<Q> for &L {}
 /// # impl<B: Backend> Pass<B> for DenseOnly {
 /// #     type Lower<'a, Q: QuantFormat> = Lowerer<Dense>;
 /// #     fn run(&self, _: &mut StepPlan<B>) -> Result<()> { Ok(()) }
-/// #     fn lowerer<Q: QuantFormat>(&self) -> Lowerer<Dense> { Lowerer(PhantomData) }
+/// #     fn lowerer<'a, Q: QuantFormat>(&'a self, _: Option<&'a ExpertCatalog<Q>>) -> Lowerer<Dense> { Lowerer(PhantomData) }
 /// # }
-/// fn register<B: Backend, A: Architecture<B, Quant = Dense>>() {
-///     rheon_plan::lowerer::<B, A, _>(&DenseOnly);
+/// fn register<B: Backend, A: Architecture<B, Quant = Dense>>(model: &A) {
+///     rheon_plan::lowerer::<B, A, _>(&DenseOnly, model);
 /// }
 /// ```
 pub fn lowerer<'a, B: Backend, A: Architecture<B>, P: Pass<B>>(
     passes: &'a P,
+    model: &'a A,
 ) -> P::Lower<'a, A::Quant>
 where
     P::Lower<'a, A::Quant>: Lower<B, A::State> + Takes<A::Quant>,
 {
-    passes.lowerer::<A::Quant>()
+    passes.lowerer::<A::Quant>(model.experts())
 }
 
 impl<B: Backend> Pass<B> for () {
@@ -115,7 +123,11 @@ impl<B: Backend> Pass<B> for () {
         Ok(())
     }
 
-    fn lowerer<Q: QuantFormat>(&self) -> Self::Lower<'_, Q> {}
+    fn lowerer<'a, Q: QuantFormat>(
+        &'a self,
+        _: Option<&'a ExpertCatalog<Q>>,
+    ) -> Self::Lower<'a, Q> {
+    }
 }
 
 macro_rules! impl_pass_tuple {
@@ -133,9 +145,12 @@ macro_rules! impl_pass_tuple {
             }
 
             #[allow(non_snake_case)]
-            fn lowerer<Q: QuantFormat>(&self) -> Self::Lower<'_, Q> {
+            fn lowerer<'a, Q: QuantFormat>(
+                &'a self,
+                experts: Option<&'a ExpertCatalog<Q>>,
+            ) -> Self::Lower<'a, Q> {
                 let ($($p,)+) = self;
-                ($($p.lowerer::<Q>(),)+)
+                ($($p.lowerer::<Q>(experts),)+)
             }
         }
     };

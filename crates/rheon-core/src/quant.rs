@@ -1,26 +1,44 @@
 //! Weight quantization formats.
 
-use std::ops::Range;
+use std::{fmt, ops::Range};
 
-use crate::{Error, Result, TensorSource, TensorView};
+use crate::{DType, Error, Result, TensorDesc, TensorSource, TensorView};
 
 /// A weight quantization format. Op families are generic over it, so a backend opts into each format. A value of
 /// the type states how one checkpoint uses the format, e.g. which tensors it leaves unquantized.
 pub trait QuantFormat: Send + Sync + 'static {
     /// Short name, for diagnostics.
     const NAME: &'static str;
+    /// How a matrix in this format is stored.
+    type Layout: Layout;
     /// The host tensors of one matrix in this format.
-    type Tensors<'a>: HostMatrix;
+    type Tensors<'a>: HostMatrix<Layout = Self::Layout>;
 
     /// A matrix that isn't quantized, as this format holds it.
     fn unquantized(matrix: DenseMatrix<'_>) -> Self::Tensors<'_>;
 
-    /// The matrix `source` stores as `name`, which is its tensors' name without a final `.weight` or the like.
+    /// Names of the tensors of a matrix called `name` in layout `layout`, in the order of its
+    /// [parts](Layout::parts).
+    fn part_names(layout: &Self::Layout, name: &str) -> Vec<String>;
+
+    /// The matrix `source` stores as `name`, which is its tensors' name without a final `.weight` or the like. Checks
+    /// the tensors' descriptors and reads no values.
     fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<Self::Tensors<'a>>;
+}
+
+/// How a matrix is stored, without its data.
+pub trait Layout: Clone + fmt::Debug + PartialEq + Send + Sync + 'static {
+    /// Descriptors of the tensors of a matrix of `rows × cols`, in order. Fails if the layout can't hold it.
+    fn parts(&self, rows: usize, cols: usize) -> Result<Vec<TensorDesc>>;
 }
 
 /// A matrix in host memory.
 pub trait HostMatrix: Sized {
+    /// How it is stored.
+    type Layout: Layout;
+
+    /// How it is stored.
+    fn layout(&self) -> Self::Layout;
     /// Rows (outputs) and columns (inputs).
     fn shape(&self) -> [usize; 2];
     /// The matrix made of rows `range`, without copying.
@@ -33,14 +51,29 @@ pub struct Dense;
 
 impl QuantFormat for Dense {
     const NAME: &'static str = "dense";
+    type Layout = DenseLayout;
     type Tensors<'a> = DenseMatrix<'a>;
 
     fn unquantized(matrix: DenseMatrix<'_>) -> DenseMatrix<'_> {
         matrix
     }
 
+    fn part_names(_: &DenseLayout, name: &str) -> Vec<String> {
+        vec![format!("{name}.weight")]
+    }
+
     fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<DenseMatrix<'a>> {
         DenseMatrix::new(source.require(&format!("{name}.weight"))?)
+    }
+}
+
+/// An unquantized matrix, row-major, with elements of one type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenseLayout(pub DType);
+
+impl Layout for DenseLayout {
+    fn parts(&self, rows: usize, cols: usize) -> Result<Vec<TensorDesc>> {
+        Ok(vec![TensorDesc::new(self.0, [rows, cols])])
     }
 }
 
@@ -70,6 +103,12 @@ impl<'a> DenseMatrix<'a> {
 }
 
 impl HostMatrix for DenseMatrix<'_> {
+    type Layout = DenseLayout;
+
+    fn layout(&self) -> DenseLayout {
+        DenseLayout(self.view.desc().dtype)
+    }
+
     fn shape(&self) -> [usize; 2] {
         self.shape
     }

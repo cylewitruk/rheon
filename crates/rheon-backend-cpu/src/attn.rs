@@ -1,10 +1,11 @@
 //! Latent attention.
 
-use rheon_core::{DType, Dense, Error, Result, TensorDesc, backend::DeviceBuffer as _};
+use rheon_core::{DType, Error, QuantFormat, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers_attn::{
     CacheRows, Chunk, ExactLatentAttention, IndexState, LatentAttention, LatentParams, LatentState,
     LatentWeights, PooledIndex, Rounding,
 };
+use rheon_layers_base::Linear;
 
 use crate::{
     Backend, Batch, Buffer, Command,
@@ -419,7 +420,10 @@ fn check_index(
     }
 }
 
-impl LatentAttention<Dense> for Backend {
+impl<Q: QuantFormat> LatentAttention<Q> for Backend
+where
+    Self: Linear<Q, Matrix = Matrix>,
+{
     fn latent_attention(
         &self,
         batch: &mut Batch,
@@ -503,7 +507,7 @@ impl LatentAttention<Dense> for Backend {
 }
 
 /// Rows are computed one at a time, in order.
-impl ExactLatentAttention<Dense> for Backend {}
+impl<Q: QuantFormat> ExactLatentAttention<Q> for Backend where Self: Linear<Q, Matrix = Matrix> {}
 
 #[cfg(test)]
 mod tests {

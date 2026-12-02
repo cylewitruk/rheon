@@ -10,6 +10,7 @@ repository.workspace = true
 attn = ["base", "dep:rheon-layers-attn"]
 base = ["dep:rheon-layers-base"]
 ffn = ["base", "dep:rheon-layers-ffn"]
+quant-mlx = ["base", "dep:rheon-quant-mlx"]
 moe = ["ffn", "dep:rheon-layers-moe"]
 residual = ["base", "dep:rheon-layers-residual"]
 ssm = ["base", "dep:rheon-layers-ssm"]
@@ -23,9 +24,11 @@ rheon-layers-ffn = { workspace = true, optional = true }
 rheon-layers-moe = { workspace = true, optional = true }
 rheon-layers-residual = { workspace = true, optional = true }
 rheon-layers-ssm = { workspace = true, optional = true }
+rheon-quant-mlx = { workspace = true, optional = true }
 
 [dev-dependencies]
 half.workspace = true
+rheon-experts.workspace = true
 
 [[test]]
 name = "leases"
@@ -38,6 +41,10 @@ required-features = ["moe"]
 [[test]]
 name = "attention"
 required-features = ["attn", "ssm"]
+
+[[test]]
+name = "affine"
+required-features = ["attn", "ffn", "moe", "quant-mlx", "ssm"]
 
 [[test]]
 name = "layers"

@@ -46,7 +46,7 @@ pub trait Backend: Send + Sync + Sized + 'static {
 /// [`in_use`](Self::in_use) reports it.
 pub trait DeviceBuffer: fmt::Debug + Send + Sync + 'static {
     /// Write access detached from the borrow, for loads that complete on another thread.
-    type Writer: fmt::Debug + Send + 'static;
+    type Writer: BufferWriter;
 
     /// Size in bytes.
     fn byte_len(&self) -> usize;
@@ -55,6 +55,12 @@ pub trait DeviceBuffer: fmt::Debug + Send + Sync + 'static {
     /// Whether a writer or an encoded command that hasn't finished still references the memory. Owners
     /// that recycle memory (expert slots, KV page pools) must not reuse it while this is true.
     fn in_use(&self) -> bool;
+}
+
+/// Write access to a buffer, from [`DeviceBuffer::writer`].
+pub trait BufferWriter: fmt::Debug + Send + 'static {
+    /// Overwrites the bytes from `offset` on with `bytes`. Fails, writing nothing, if they don't fit.
+    fn write(&self, offset: usize, bytes: &[u8]) -> Result<()>;
 }
 
 /// An in-order command queue. Batches run in commit order; committing never blocks the caller.

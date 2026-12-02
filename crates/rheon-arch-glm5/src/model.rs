@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rheon_core::{
-    Architecture, Backend, Completion as _, DType, DenseMatrix, Error, ExpertStore,
+    Architecture, Backend, Completion as _, DType, DenseMatrix, Error, ExpertCatalog, ExpertStore,
     HostMatrix as _, Picks, Priority, QuantFormat, Result, TensorDesc, TensorSource, TensorView,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueId, ValueKind},
@@ -14,7 +14,9 @@ use rheon_layers_attn::{
 };
 use rheon_layers_base::{Add, Embedding, ExactLinear, Linear};
 use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
-use rheon_layers_moe::{ExactMoe, MoeBlock, MoeRouter, RouterWeights, request};
+use rheon_layers_moe::{
+    ExactMoe, MoeBlock, MoeRouter, RouterWeights, request, swiglu_record, swiglu_shapes,
+};
 use rheon_layers_residual::{
     ExactResidual, HyperConnections, HyperWeights, Residual, Streams as _,
 };
@@ -50,6 +52,7 @@ pub struct Glm5<B: Linear<Q>, Q: QuantFormat, S> {
     layers: Vec<Layer<B::Matrix, B>>,
     norm: B::Buffer,
     head: B::Matrix,
+    catalog: Arc<ExpertCatalog<Q>>,
     experts: S,
 }
 
@@ -252,17 +255,55 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
     }
 }
 
+/// The routed experts of a checkpoint. Reads only its tensors' descriptors.
+pub fn catalog<Q: QuantFormat>(
+    config: &Config,
+    format: &Q,
+    source: &impl TensorSource,
+) -> Result<ExpertCatalog<Q>> {
+    config.validate()?;
+    let shapes = swiglu_shapes(&config.swiglu(config.expert_intermediate));
+    let mut catalog = ExpertCatalog::default();
+    for (layer, (_, kind)) in (0..).zip(&config.layers) {
+        if *kind == FeedForwardKind::Experts {
+            let expert = |expert: usize| {
+                let name = format!("{PREFIX}layers.{layer}.mlp.experts.{expert}");
+                ["gate", "up", "down"]
+                    .map(|p| format!("{name}.{p}_proj"))
+                    .into()
+            };
+            let names: Vec<_> = (0..config.router.experts).map(expert).collect();
+            catalog.add(format, source, layer, &shapes, &names)?;
+        }
+    }
+    Ok(catalog)
+}
+
 impl<B: Linear<Q>, Q: QuantFormat, S> Glm5<B, Q, S> {
     /// Loads the model's weights from `source`, which uses `format` as it states. Routed experts come from `experts`,
-    /// whose keys are layer and expert numbers.
+    /// which holds the records of `catalog`; none is read here.
     pub fn load(
         backend: Arc<B>,
         config: Config,
         format: &Q,
         source: &impl TensorSource,
+        catalog: Arc<ExpertCatalog<Q>>,
         experts: S,
     ) -> Result<Self> {
         config.validate()?;
+        let swiglu = config.swiglu(config.expert_intermediate);
+        for (layer, (_, kind)) in (0..).zip(&config.layers) {
+            if *kind == FeedForwardKind::Experts {
+                swiglu_record(&swiglu, catalog.layout(layer)?)?;
+                if catalog.experts(layer)? != config.router.experts {
+                    return Err(Error::InvalidConfig(format!(
+                        "layer {layer} has {} of {} experts",
+                        catalog.experts(layer)?,
+                        config.router.experts
+                    )));
+                }
+            }
+        }
         let loader = Loader {
             backend: &*backend,
             format,
@@ -281,6 +322,7 @@ impl<B: Linear<Q>, Q: QuantFormat, S> Glm5<B, Q, S> {
             layers,
             norm,
             head,
+            catalog,
             experts,
             backend,
         })
@@ -349,6 +391,10 @@ where
     type Config = Config;
     type State = State<B>;
     type Quant = Q;
+
+    fn experts(&self) -> Option<&ExpertCatalog<Q>> {
+        Some(&self.catalog)
+    }
 
     fn plan(config: &Config, shape: StepShape, _: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>> {
         config.validate()?;
@@ -495,6 +541,7 @@ where
                 b.moe_block(
                     cx.batch,
                     &params,
+                    self.catalog.layout(layer)?,
                     cx.values.buffer(input(0))?,
                     route,
                     experts,

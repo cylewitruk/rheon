@@ -12,6 +12,8 @@ cpu = ["dep:rheon-backend-cpu"]
 glm5 = ["attn", "ffn", "moe", "residual", "ssm", "dep:rheon-arch-glm5"]
 attn = ["base", "dep:rheon-layers-attn", "rheon-backend-cpu?/attn"]
 base = ["dep:rheon-layers-base", "rheon-backend-cpu?/base"]
+experts = ["dep:rheon-experts"]
+quant-mlx = ["base", "dep:rheon-quant-mlx", "rheon-backend-cpu?/quant-mlx"]
 ffn = ["base", "dep:rheon-layers-ffn", "rheon-backend-cpu?/ffn"]
 moe = ["ffn", "dep:rheon-layers-moe", "rheon-backend-cpu?/moe"]
 residual = ["base", "dep:rheon-layers-residual", "rheon-backend-cpu?/residual"]
@@ -22,7 +24,9 @@ rheon-core.workspace = true
 rheon-plan = { workspace = true, optional = true }
 rheon-backend-cpu = { workspace = true, optional = true }
 rheon-arch-glm5 = { workspace = true, optional = true }
+rheon-experts = { workspace = true, optional = true }
 rheon-layers-attn = { workspace = true, optional = true }
+rheon-quant-mlx = { workspace = true, optional = true }
 rheon-layers-base = { workspace = true, optional = true }
 rheon-layers-ffn = { workspace = true, optional = true }
 rheon-layers-moe = { workspace = true, optional = true }

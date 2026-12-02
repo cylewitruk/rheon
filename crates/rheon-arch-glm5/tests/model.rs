@@ -3,16 +3,18 @@
 use std::{assert_matches, cell::RefCell, collections::HashMap, sync::Arc};
 
 use rheon_arch_glm5::{AttentionKind, Config, FeedForwardKind, Glm5, LayerView, State};
-use rheon_backend_cpu::{Backend, Buffer, ResidentStore, Writer};
+use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
-    Architecture as _, Backend as _, Commit, DType, Dense, DeviceBuffer as _, Error, ExpertKey,
+    Architecture as _, Backend as _, Commit, DType, Dense, DeviceBuffer as _, Error, ExpertCatalog,
     Result, Sequence, SequenceState as _, Step, TensorDesc, TensorSource, TensorView,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
 };
+use rheon_experts::{OnDemand, SourceReader};
 
-type Model = Glm5<Backend, Dense, ResidentStore>;
+type Store = OnDemand<Backend, SourceReader<Dense, Weights>>;
+type Model = Glm5<Backend, Dense, Store>;
 
 const HIDDEN: usize = 8;
 const VOCAB: usize = 11;
@@ -141,32 +143,44 @@ impl Weights {
                     &format!("{l}.mlp.gate.e_score_correction_bias"),
                     &[usize::from(EXPERTS)],
                 );
+                for expert in 0..EXPERTS {
+                    let name = format!("{l}.mlp.experts.{expert}");
+                    w.add(&format!("{name}.gate_proj.weight"), &[3, HIDDEN]);
+                    w.add(&format!("{name}.up_proj.weight"), &[3, HIDDEN]);
+                    w.add(&format!("{name}.down_proj.weight"), &[HIDDEN, 3]);
+                }
             }
         }
         w
     }
 }
 
-fn experts() -> ResidentStore {
-    let keys = (1..3).flat_map(|layer| (0..EXPERTS).map(move |expert| ExpertKey { layer, expert }));
-    let params = keys.map(|key| {
-        let mut w = Weights::default();
-        w.add(
-            &format!("expert {} {}", key.layer, key.expert),
-            &[3 * 3 * HIDDEN],
-        );
-        let (_, (desc, bytes)) = w.0.into_iter().next().unwrap();
-        (
-            key,
-            TensorView::new(desc, &bytes).unwrap().to_f32s().unwrap(),
-        )
-    });
-    ResidentStore::new(2 * u32::from(EXPERTS), params).unwrap()
+fn catalog() -> Arc<ExpertCatalog<Dense>> {
+    Arc::new(rheon_arch_glm5::catalog(&config(DType::F32), &Dense, &Weights::new()).unwrap())
+}
+
+/// A store with room for one layer's experts and a half, so some are evicted.
+fn experts() -> Store {
+    let slots = u32::from(EXPERTS) * 3 / 2;
+    OnDemand::new(
+        Arc::new(Backend::new()),
+        slots,
+        SourceReader::new(catalog(), Weights::new()),
+    )
+    .unwrap()
 }
 
 fn model(t: DType) -> Model {
     let backend = Arc::new(Backend::new());
-    Glm5::load(backend, config(t), &Dense, &Weights::new(), experts()).unwrap()
+    Glm5::load(
+        backend,
+        config(t),
+        &Dense,
+        &Weights::new(),
+        catalog(),
+        experts(),
+    )
+    .unwrap()
 }
 
 fn plan(model: &Model, shape: StepShape) -> StepPlan<Backend> {
@@ -379,7 +393,14 @@ fn a_missing_weight_is_named() {
         .0
         .remove("model.language_model.layers.1.self_attn.q_a_proj.weight");
     let backend = Arc::new(Backend::new());
-    let loaded = Model::load(backend, config(DType::F32), &Dense, &weights, experts());
+    let loaded = Model::load(
+        backend,
+        config(DType::F32),
+        &Dense,
+        &weights,
+        catalog(),
+        experts(),
+    );
     assert_matches!(loaded.err(), Some(Error::InvalidConfig(e)) if e.contains("layers.1.self_attn.q_a_proj"));
 }
 
@@ -473,14 +494,28 @@ fn weights_with_swapped_axes_are_refused() {
         let name = format!("model.language_model.layers.1.{name}");
         weights.add(&name, &shape);
         let backend = Arc::new(Backend::new());
-        let loaded = Model::load(backend, config(DType::F32), &Dense, &weights, experts());
+        let loaded = Model::load(
+            backend,
+            config(DType::F32),
+            &Dense,
+            &weights,
+            catalog(),
+            experts(),
+        );
         assert_matches!(loaded.err(), Some(Error::Shape(e)) if e.contains(name.trim_end_matches(".weight")), "{name}");
     }
     let mut weights = Weights::new();
     let name = "model.language_model.layers.0.self_attn.q_conv1d.weight";
     weights.add(name, &[3, 1, 6]);
     let backend = Arc::new(Backend::new());
-    let loaded = Model::load(backend, config(DType::F32), &Dense, &weights, experts());
+    let loaded = Model::load(
+        backend,
+        config(DType::F32),
+        &Dense,
+        &weights,
+        catalog(),
+        experts(),
+    );
     assert_matches!(loaded.err(), Some(Error::Shape(_)));
 }
 
@@ -496,14 +531,29 @@ fn a_decay_offset_may_be_flat_or_by_head() {
                 .insert(name, (TensorDesc::new(DType::F32, shape), bytes));
         }
         let backend = Arc::new(Backend::new());
-        let model = Model::load(backend, config(DType::F32), &Dense, &weights, experts()).unwrap();
+        let model = Model::load(
+            backend,
+            config(DType::F32),
+            &Dense,
+            &weights,
+            catalog(),
+            experts(),
+        )
+        .unwrap();
         decode(&model, &mut sequence(&model), &TOKENS)
     };
     assert_eq!(decoded(&[6]), decoded(&[2, 3]));
     let mut weights = Weights::new();
     weights.add("model.language_model.layers.0.self_attn.dt_bias", &[3, 2]);
     let backend = Arc::new(Backend::new());
-    let loaded = Model::load(backend, config(DType::F32), &Dense, &weights, experts());
+    let loaded = Model::load(
+        backend,
+        config(DType::F32),
+        &Dense,
+        &weights,
+        catalog(),
+        experts(),
+    );
     assert_matches!(loaded.err(), Some(Error::Shape(_)));
 }
 
@@ -517,6 +567,7 @@ fn settings_changed_after_parsing_are_checked_when_loading() {
             config,
             &Dense,
             &Weights::new(),
+            catalog(),
             experts(),
         )
         .err()
@@ -550,6 +601,7 @@ fn a_matrix_on_its_side_is_refused_even_with_one_row() {
             narrow(),
             &Dense,
             &weights,
+            catalog(),
             experts(),
         )
         .err()
@@ -659,4 +711,365 @@ fn a_step_with_a_writer_left_does_not_publish() {
     };
     assert_matches!(run(true), (Err(Error::Pinned), 0));
     assert_matches!(run(false), (Ok(_), 1));
+}
+
+mod quantized {
+    //! The same model in 4 bits. A group is 32 values, so every matrix's rows are 32 or 64 wide.
+
+    use std::{
+        borrow::Cow,
+        ops::Range,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use rheon_core::ExpertKey;
+    use rheon_experts::Reader;
+    use rheon_quant_mlx::Affine;
+
+    use super::*;
+
+    const WIDE: usize = 64;
+    const GROUP: usize = 32;
+
+    type Quantized = Glm5<Backend, Affine, OnDemand<Backend, Counted>>;
+
+    /// Counts the records read, from a source it shares with the model.
+    struct Counted {
+        reader: SourceReader<Affine, Arc<Weights>>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl Reader for Counted {
+        fn size(&self) -> usize {
+            self.reader.size()
+        }
+
+        fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
+            self.reader.parts(key)
+        }
+
+        fn read(&self, key: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>> {
+            self.reads
+                .fetch_add(usize::from(part == 0), Ordering::SeqCst);
+            self.reader.read(key, part)
+        }
+    }
+
+    fn document() -> String {
+        r#"{
+            "hidden_size": 64, "num_hidden_layers": 2, "vocab_size": 11, "rms_norm_eps": 1e-5,
+            "layer_types": ["linear_attention", "sparse_attention"], "mlp_layer_types": ["dense", "sparse"],
+            "num_attention_heads": 2, "q_lora_rank": 32, "kv_lora_rank": 32, "qk_nope_head_dim": 4, "v_head_dim": 16,
+            "index_n_heads": 2, "index_head_dim": 3, "index_topk": 4, "index_kpool": 2,
+            "linear_attn_config": {"num_heads": 2, "head_dim": 16, "short_conv_kernel_size": 3},
+            "n_routed_experts": 5, "num_experts_per_tok": 2, "moe_intermediate_size": 32, "intermediate_size": 32,
+            "n_shared_experts": 1, "routed_scaling_factor": 1.5, "swiglu_limit": 2.0, "hc_mult": 3
+        }"#
+        .into()
+    }
+
+    fn format() -> Affine {
+        serde_json::from_str(r#"{"bits": 4, "group_size": 32, "mode": "affine"}"#).unwrap()
+    }
+
+    impl Weights {
+        /// A 4-bit matrix.
+        fn add_quantized(&mut self, name: &str, rows: usize, cols: usize) {
+            let seed: usize = name.bytes().map(usize::from).sum();
+            let words = (0..rows * cols / 8).flat_map(|i| {
+                let word = u32::try_from((seed + i * 7919) % 65_537)
+                    .unwrap()
+                    .wrapping_mul(0x9E37_79B9);
+                word.to_le_bytes()
+            });
+            let weight = TensorDesc::new(DType::U32, [rows, cols / 8]);
+            self.0
+                .insert(format!("{name}.weight"), (weight, words.collect()));
+            for (part, spread, base) in [("scales", 400.0, 0.002), ("biases", -300.0, -0.1)] {
+                let n = rows * cols / GROUP;
+                let values = (0..n).map(|i| {
+                    let v = f32::from(u16::try_from((seed + i * 31) % 23).unwrap());
+                    half::bf16::from_f32(base + v / spread / 23.0)
+                });
+                let desc = TensorDesc::new(DType::BF16, [rows, cols / GROUP]);
+                self.0.insert(
+                    format!("{name}.{part}"),
+                    (desc, values.flat_map(half::bf16::to_le_bytes).collect()),
+                );
+            }
+        }
+
+        #[expect(clippy::type_complexity, reason = "a table of names and shapes")]
+        fn quantized() -> Self {
+            let mut w = Self::default();
+            let p = "model.language_model.";
+            w.add_quantized(&format!("{p}embed_tokens"), VOCAB, WIDE);
+            w.add_quantized("lm_head", VOCAB, WIDE);
+            w.add(&format!("{p}norm.weight"), &[WIDE]);
+            for layer in 0..2 {
+                let l = format!("{p}layers.{layer}");
+                for norm in ["input_layernorm", "post_attention_layernorm"] {
+                    w.add(&format!("{l}.{norm}.weight"), &[WIDE]);
+                }
+                for part in ["attn", "ffn"] {
+                    w.add(&format!("{l}.hc_{part}_fn"), &[15, 3 * WIDE]);
+                    w.add(&format!("{l}.hc_{part}_base"), &[15]);
+                    w.add(&format!("{l}.hc_{part}_scale"), &[3]);
+                }
+                let a = format!("{l}.self_attn");
+                let (matrices, tensors): (&[(&str, usize, usize)], &[(&str, &[usize])]) =
+                    if layer == 0 {
+                        (
+                            &[
+                                ("q_proj", 32, WIDE),
+                                ("k_proj", 32, WIDE),
+                                ("v_proj", 32, WIDE),
+                                ("f_a_proj", 32, WIDE),
+                                ("f_b_proj", 32, 32),
+                                ("g_a_proj", 32, WIDE),
+                                ("g_b_proj", 32, 32),
+                                ("b_proj", 2, WIDE),
+                                ("o_proj", WIDE, 32),
+                            ],
+                            &[
+                                ("q_conv1d.weight", &[32, 1, 3]),
+                                ("k_conv1d.weight", &[32, 1, 3]),
+                                ("v_conv1d.weight", &[32, 1, 3]),
+                                ("A_log", &[2]),
+                                ("dt_bias", &[32]),
+                                ("o_norm.weight", &[16]),
+                            ],
+                        )
+                    } else {
+                        (
+                            &[
+                                ("q_a_proj", 32, WIDE),
+                                ("q_b_proj", 8, 32),
+                                ("kv_a_proj_with_mqa", 32, WIDE),
+                                ("kv_b_proj", 40, 32),
+                                ("o_proj", WIDE, 32),
+                                ("indexer.wq_b", 6, 32),
+                                ("indexer.wk", 3, WIDE),
+                                ("indexer.weights_proj", 2, WIDE),
+                            ],
+                            &[
+                                ("q_a_layernorm.weight", &[32]),
+                                ("kv_a_layernorm.weight", &[32]),
+                                ("indexer.k_norm.weight", &[3]),
+                                ("indexer.k_norm.bias", &[3]),
+                                ("indexer.index_kpool_compress_gate", &[3, WIDE]),
+                                ("indexer.index_kpool_compress_ape", &[2, 3]),
+                            ],
+                        )
+                    };
+                for (name, rows, cols) in matrices {
+                    w.add_quantized(&format!("{a}.{name}"), *rows, *cols);
+                }
+                for (name, shape) in tensors {
+                    w.add(&format!("{a}.{name}"), shape);
+                }
+                let mut swiglu = |name: &str| {
+                    w.add_quantized(&format!("{name}.gate_proj"), 32, WIDE);
+                    w.add_quantized(&format!("{name}.up_proj"), 32, WIDE);
+                    w.add_quantized(&format!("{name}.down_proj"), WIDE, 32);
+                };
+                if layer == 0 {
+                    swiglu(&format!("{l}.mlp"));
+                } else {
+                    swiglu(&format!("{l}.mlp.shared_experts"));
+                    (0..EXPERTS).for_each(|expert| swiglu(&format!("{l}.mlp.experts.{expert}")));
+                    w.add(
+                        &format!("{l}.mlp.gate.weight"),
+                        &[usize::from(EXPERTS), WIDE],
+                    );
+                    let bias = format!("{l}.mlp.gate.e_score_correction_bias");
+                    let desc = TensorDesc::new(DType::F32, [usize::from(EXPERTS)]);
+                    let zeros = vec![0; desc.byte_len()];
+                    w.0.insert(bias, (desc, zeros));
+                }
+            }
+            w
+        }
+    }
+
+    fn config(t: DType) -> Config {
+        serde_json::from_str::<Config>(&document())
+            .unwrap()
+            .with_dtype(t)
+    }
+
+    /// The model with `format` weights from `weights`, room for `slots` experts, and a count of the records it reads.
+    fn load(
+        t: DType,
+        format: &Affine,
+        weights: Weights,
+        slots: u32,
+    ) -> (Quantized, Arc<AtomicUsize>) {
+        let (backend, weights) = (Arc::new(Backend::new()), Arc::new(weights));
+        let catalog = Arc::new(rheon_arch_glm5::catalog(&config(t), format, &weights).unwrap());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = Counted {
+            reader: SourceReader::new(Arc::clone(&catalog), Arc::clone(&weights)),
+            reads: Arc::clone(&reads),
+        };
+        let store = OnDemand::new(Arc::clone(&backend), slots, reader).unwrap();
+        let model = Glm5::load(backend, config(t), format, &weights, catalog, store).unwrap();
+        // Loading the model reads no experts, and the reader keeps the source alive.
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        drop(weights);
+        (model, reads)
+    }
+
+    fn model(t: DType, slots: u32) -> (Quantized, Arc<AtomicUsize>) {
+        load(t, &format(), Weights::quantized(), slots)
+    }
+
+    /// Decodes `tokens` one by one, and returns all their logits.
+    fn decode(model: &Quantized, tokens: &[u32]) -> Vec<u8> {
+        let queue = Backend::new().new_queue().unwrap();
+        let backend = Backend::new();
+        let shape = StepShape::Decode { sequences: 1 };
+        let plan = Quantized::plan(model.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
+        let mut sequence = Sequence::<_, Backend>::new(model.state().unwrap());
+        let mut logits = Vec::new();
+        for token in tokens {
+            let mut values = Bindings::new(&plan);
+            let token = Buffer::from_bytes(token.to_le_bytes().to_vec());
+            values.bind(plan.inputs()[0], Bound::Buffer(token)).unwrap();
+            let mut step = Step::new(&queue);
+            step.stage(&mut sequence, 1).unwrap();
+            let boundaries = Quantized::boundaries(&plan);
+            let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
+            let mut routes = boundaries.iter();
+            step.encode_segmented(
+                &queue,
+                &plan,
+                &(Arch(model),),
+                &mut values,
+                &[&sequence],
+                &stages,
+                |done, values| {
+                    model.land(
+                        done,
+                        routes.next().expect("a boundary per route").route,
+                        values,
+                    )
+                },
+            )
+            .unwrap();
+            step.submit(&queue)
+                .unwrap()
+                .finish(&mut [&mut sequence], &[1])
+                .unwrap();
+            logits.extend(
+                values
+                    .buffer(plan.stages().last().unwrap().outputs[0])
+                    .unwrap()
+                    .to_bytes(),
+            );
+        }
+        logits
+    }
+
+    #[test]
+    fn a_four_bit_model_runs_and_eviction_changes_nothing() {
+        for t in [DType::F32, DType::BF16] {
+            // Room for every expert, and for one row's picks only, so experts are evicted and read again.
+            let (roomy, once) = model(t, u32::from(EXPERTS));
+            let (tight, again) = model(t, 2);
+            let all = decode(&roomy, &TOKENS);
+            assert_eq!(all, decode(&tight, &TOKENS), "{t:?}");
+            let (once, again) = (once.load(Ordering::SeqCst), again.load(Ordering::SeqCst));
+            assert!(
+                once <= usize::from(EXPERTS) && again > once,
+                "{once} {again}"
+            );
+            let last = &all[all.len() - 4..];
+            assert_ne!(last, [0; 4]);
+        }
+    }
+
+    #[test]
+    fn a_four_bit_model_matches_its_dequantized_copy_closely() {
+        // The same weights, written out in full: the products add up in another order, so the match isn't exact.
+        let mut full = Weights::default();
+        let quantized = Weights::quantized();
+        for (name, (desc, bytes)) in &quantized.0 {
+            let Some(matrix) = name
+                .strip_suffix(".weight")
+                .filter(|_| desc.dtype == DType::U32)
+            else {
+                if !name.ends_with(".scales") && !name.ends_with(".biases") {
+                    full.0.insert(name.clone(), (desc.clone(), bytes.clone()));
+                }
+                continue;
+            };
+            let part = |part: &str| quantized.require(&format!("{matrix}.{part}")).unwrap();
+            let params = rheon_quant_mlx::AffineParams::new(4, GROUP).unwrap();
+            let weight = rheon_quant_mlx::AffineWeight::new(
+                &part("weight"),
+                &part("scales"),
+                &part("biases"),
+                params,
+            )
+            .unwrap();
+            let values = if matrix.ends_with("embed_tokens") {
+                (0..weight.rows())
+                    .flat_map(|row| weight.embedding(row))
+                    .collect()
+            } else {
+                weight.dequantize()
+            };
+            let desc = TensorDesc::new(DType::F32, [weight.rows(), weight.cols()]);
+            full.0.insert(
+                name.clone(),
+                (
+                    desc,
+                    values.into_iter().flat_map(f32::to_le_bytes).collect(),
+                ),
+            );
+        }
+        let t = DType::F32;
+        let plain = Affine {
+            default: None,
+            ..format()
+        };
+        let (dense, _) = load(t, &plain, full, 5);
+        let floats = |bytes: Vec<u8>| -> Vec<f32> {
+            bytes
+                .as_chunks()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect()
+        };
+        let (a, b) = (
+            floats(decode(&model(t, 5).0, &TOKENS)),
+            floats(decode(&dense, &TOKENS)),
+        );
+        for (a, b) in a.iter().zip(&b) {
+            assert!((a - b).abs() <= 2e-2 * b.abs().max(1.0), "{a} {b}");
+        }
+    }
+
+    #[test]
+    fn an_expert_on_its_side_or_in_another_format_is_refused() {
+        let refused = |change: fn(&mut Weights)| {
+            let mut weights = Weights::quantized();
+            change(&mut weights);
+            rheon_arch_glm5::catalog(&config(DType::F32), &format(), &weights).unwrap_err()
+        };
+        let name = "model.language_model.layers.1.mlp.experts.3";
+        assert_eq!(name, EXPERT);
+        let sideways = refused(|w| w.add_quantized(&format!("{EXPERT}.gate_proj"), WIDE, 32));
+        assert_matches!(sideways, Error::Shape(_));
+        let other = refused(|w| w.add(&format!("{EXPERT}.up_proj.scales"), &[32, 2]));
+        assert_matches!(other, Error::Shape(_));
+        let missing = refused(|w| {
+            w.0.remove(&format!("{EXPERT}.down_proj.biases"));
+        });
+        assert_matches!(missing, Error::InvalidConfig(_));
+    }
+
+    const EXPERT: &str = "model.language_model.layers.1.mlp.experts.3";
 }

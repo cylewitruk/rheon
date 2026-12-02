@@ -3,19 +3,28 @@
 //! matches the single-rank plan bit for bit. The real pass lives in `rheon-parallel-expert` (Phase 2b); the
 //! peer is simulated in-process here.
 
-use std::{assert_matches, marker::PhantomData};
+use std::{
+    assert_matches,
+    borrow::Cow,
+    collections::{BTreeSet, HashMap},
+    ops::Range,
+    sync::Arc,
+};
 
-use rheon_backend_cpu::{Backend, Buffer, ResidentStore};
+use half::f16;
+use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Architecture, Backend as _, CombineOrder, DType, Dense, DeviceBuffer as _, Error, ExpertKey,
-    Picks, Priority, QuantFormat, Result, RouteRow, Routing, Sequence, SequenceState, Step,
+    Architecture, Backend as _, CombineOrder, DType, Dense, DeviceBuffer as _, Error,
+    ExpertCatalog, ExpertKey, Picks, Priority, QuantFormat, RecordLayout, Result, RouteRow,
+    Routing, Sequence, SequenceState, Step, TensorDesc, TensorSource, TensorView,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueKind},
     lower::{Arch, Lower, LowerCx},
 };
+use rheon_experts::{OnDemand, Reader, SourceReader};
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
-    ExactMoe, MoeBlock, MoeCombine as _, MoeExperts, PickRows, pick_order, request,
+    ExactMoe, MoeBlock, MoeCombine as _, MoeExperts, PickRows, pick_order, request, swiglu_shapes,
 };
 use rheon_plan::{Pass, Takes};
 
@@ -42,9 +51,105 @@ fn weights(layer: u16, expert: u16) -> Vec<f32> {
         .collect()
 }
 
-fn store(ids: impl Iterator<Item = u16>) -> ResidentStore {
-    let keys = ids.flat_map(|expert| [0, 1].map(|layer| ExpertKey { layer, expert }));
-    ResidentStore::new(16, keys.map(|k| (k, weights(k.layer, k.expert)))).unwrap()
+type Store = OnDemand<Backend, Owned>;
+
+/// Reads only the experts that a rank owns.
+struct Owned {
+    reader: SourceReader<Dense, Weights>,
+    ids: BTreeSet<u16>,
+}
+
+impl Reader for Owned {
+    fn size(&self) -> usize {
+        self.reader.size()
+    }
+
+    fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
+        if !self.ids.contains(&key.expert) {
+            return Err(Error::InvalidConfig(format!(
+                "{key:?} belongs to another rank"
+            )));
+        }
+        self.reader.parts(key)
+    }
+
+    fn read(&self, key: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>> {
+        self.reader.read(key, part)
+    }
+}
+
+/// The layers' experts, layer 1's in `f16`, so the two layers have different layouts.
+struct Weights(HashMap<String, (TensorDesc, Vec<u8>)>);
+
+impl Weights {
+    fn new() -> Self {
+        let mut tensors = HashMap::new();
+        for layer in 0..2 {
+            for expert in 0..8 {
+                let values = weights(layer, expert);
+                for (part, values) in ["gate", "up", "down"]
+                    .into_iter()
+                    .zip(values.chunks(INTER * HIDDEN))
+                {
+                    let shape = if part == "down" {
+                        [HIDDEN, INTER]
+                    } else {
+                        [INTER, HIDDEN]
+                    };
+                    let (dtype, bytes) = match layer {
+                        0 => (
+                            DType::F32,
+                            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        ),
+                        _ => (
+                            DType::F16,
+                            values
+                                .iter()
+                                .flat_map(|&v| f16::from_f32(v).to_le_bytes())
+                                .collect(),
+                        ),
+                    };
+                    let desc = TensorDesc::new(dtype, shape);
+                    tensors.insert(format!("{layer}.{expert}.{part}.weight"), (desc, bytes));
+                }
+            }
+        }
+        Self(tensors)
+    }
+}
+
+impl TensorSource for Weights {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        let (desc, bytes) = self.0.get(name)?;
+        TensorView::new(desc.clone(), bytes).ok()
+    }
+}
+
+fn catalog_layer(catalog: &mut ExpertCatalog<Dense>, weights: &Weights, layer: u16) {
+    let shapes = swiglu_shapes(&params()[usize::from(layer)]);
+    let names: Vec<Vec<String>> = (0..8)
+        .map(|e| {
+            ["gate", "up", "down"]
+                .map(|p| format!("{layer}.{e}.{p}"))
+                .into()
+        })
+        .collect();
+    catalog
+        .add(&Dense, weights, layer, &shapes, &names)
+        .unwrap();
+}
+
+fn store(ids: impl Iterator<Item = u16>) -> Store {
+    let weights = Weights::new();
+    let mut catalog = ExpertCatalog::default();
+    for layer in 0..2 {
+        catalog_layer(&mut catalog, &weights, layer);
+    }
+    let reader = Owned {
+        reader: SourceReader::new(Arc::new(catalog), weights),
+        ids: ids.collect(),
+    };
+    OnDemand::new(Arc::new(Backend::new()), 16, reader).unwrap()
 }
 
 fn zeroed(bytes: usize) -> Buffer {
@@ -52,10 +157,10 @@ fn zeroed(bytes: usize) -> Buffer {
 }
 
 /// Two MoE layers with weights in format `Q`: x, route of each layer → y.
-struct Model<Q = Dense> {
+struct Model<Q: QuantFormat = Dense> {
     params: [SwigluParams; 2],
-    experts: ResidentStore,
-    quant: PhantomData<Q>,
+    catalog: Arc<ExpertCatalog<Q>>,
+    experts: Store,
 }
 
 /// The model's crate claims exactness wherever the families it uses are exact.
@@ -68,6 +173,10 @@ where
     type Config = ();
     type State = ();
     type Quant = Q;
+
+    fn experts(&self) -> Option<&ExpertCatalog<Q>> {
+        Some(&self.catalog)
+    }
 
     fn plan(&(): &(), shape: StepShape, _: &mut PlanCtx<'_, Backend>) -> Result<StepPlan<Backend>> {
         let mut plan = StepPlan::new(shape);
@@ -97,7 +206,8 @@ where
         let x = cx.values.buffer(x)?;
         let mut out = zeroed(x.byte_len());
         let params = &self.params[usize::from(layer)];
-        Backend.moe_block(cx.batch, params, x, route, experts, &mut out)?;
+        let record = self.catalog.layout(layer)?;
+        Backend.moe_block(cx.batch, params, record, x, route, experts, &mut out)?;
         cx.values.bind(stage.outputs[0], Bound::Buffer(out))
     }
 }
@@ -107,17 +217,20 @@ where
 struct ExpertParallel {
     peer: u16,
     params: [SwigluParams; 2],
-    local: ResidentStore,
-    remote: ResidentStore,
+    local: Store,
+    remote: Store,
 }
 
 impl<B: rheon_core::Backend> Pass<B> for ExpertParallel {
     type Lower<'a, Q: QuantFormat> = Lowerer<'a, Q>;
 
-    fn lowerer<Q: QuantFormat>(&self) -> Lowerer<'_, Q> {
+    fn lowerer<'a, Q: QuantFormat>(
+        &'a self,
+        experts: Option<&'a ExpertCatalog<Q>>,
+    ) -> Lowerer<'a, Q> {
         Lowerer {
             pass: self,
-            quant: PhantomData,
+            experts,
         }
     }
 
@@ -173,16 +286,26 @@ impl<B: rheon_core::Backend> Pass<B> for ExpertParallel {
 }
 
 /// Lowers the blocks [`ExpertParallel`] inserts, with weights in format `Q`.
-struct Lowerer<'a, Q> {
+struct Lowerer<'a, Q: QuantFormat> {
     pass: &'a ExpertParallel,
-    quant: PhantomData<Q>,
+    experts: Option<&'a ExpertCatalog<Q>>,
+}
+
+impl<Q: QuantFormat> Lowerer<'_, Q> {
+    fn record(&self, layer: u16) -> Result<&RecordLayout<Q::Layout>> {
+        let experts = self
+            .experts
+            .ok_or(Error::Unsupported("a model without experts"))?;
+        experts.layout(layer)
+    }
 }
 
 impl<Q: QuantFormat> Takes<Q> for Lowerer<'_, Q> {}
 
 /// Runs `store`'s experts on `x` for a pick set, binding their per-pick rows to the stage's output.
 fn run_experts<Q: QuantFormat, S: SequenceState>(
-    store: &ResidentStore,
+    store: &Store,
+    record: &RecordLayout<Q::Layout>,
     params: &SwigluParams,
     layer: u16,
     stage: &Stage,
@@ -199,7 +322,7 @@ where
     let mut rows = Backend.alloc(&params.rows(picks.picks.len()))?;
     let x = cx.values.buffer(x)?;
     params.rows(picks.rows).check_bytes(x.byte_len())?;
-    Backend.moe_experts(cx.batch, params, x, experts, &mut rows)?;
+    Backend.moe_experts(cx.batch, params, record, x, experts, &mut rows)?;
     cx.values.bind(stage.outputs[0], Bound::Buffer(rows))
 }
 
@@ -228,11 +351,25 @@ where
             }
             Block::MoeLocal { layer } => {
                 let params = &self.pass.params[usize::from(layer)];
-                run_experts::<Q, S>(&self.pass.local, params, layer, stage, cx)?;
+                run_experts::<Q, S>(
+                    &self.pass.local,
+                    self.record(layer)?,
+                    params,
+                    layer,
+                    stage,
+                    cx,
+                )?;
             }
             Block::Exchange { layer, .. } => {
                 let params = &self.pass.params[usize::from(layer)];
-                run_experts::<Q, S>(&self.pass.remote, params, layer, stage, cx)?;
+                run_experts::<Q, S>(
+                    &self.pass.remote,
+                    self.record(layer)?,
+                    params,
+                    layer,
+                    stage,
+                    cx,
+                )?;
             }
             Block::Combine { layer, .. } => {
                 let [route, local, local_rows, remote, remote_rows] = stage.inputs[..] else {
@@ -268,10 +405,15 @@ fn served(picks: &Picks) -> Vec<rheon_core::PickId> {
 }
 
 fn model() -> Model {
+    let weights = Weights::new();
+    let mut catalog = ExpertCatalog::default();
+    for layer in 0..2 {
+        catalog_layer(&mut catalog, &weights, layer);
+    }
     Model {
         params: params(),
+        catalog: Arc::new(catalog),
         experts: store(0..8),
-        quant: PhantomData,
     }
 }
 
@@ -371,8 +513,9 @@ fn run_split(rows: &[f32]) -> Result<Vec<f32>> {
     let passes = ((), expert_parallel());
     let mut plan = decode_plan();
     passes.run(&mut plan)?;
-    let lowerer = rheon_plan::lowerer::<Backend, Model, _>(&passes);
-    run(&plan, &(Arch(&model()), lowerer), rows)
+    let model = model();
+    let lowerer = rheon_plan::lowerer::<Backend, Model, _>(&passes, &model);
+    run(&plan, &(Arch(&model), lowerer), rows)
 }
 
 #[test]

@@ -3,11 +3,13 @@
 
 use std::{assert_matches, sync::Arc};
 
-use rheon_backend_cpu::{Backend, Buffer, ResidentStore};
+use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Backend as _, Batch as _, Completion as _, DType, Error, ExpertKey, ExpertStore as _, PickId,
-    Priority, Queue as _, RouteRow, Routing, Signal as _, Slot, SlotStatus, TensorDesc,
+    Backend as _, Batch as _, BufferWriter as _, Completion as _, DType, DenseLayout, Error,
+    ExpertKey, ExpertStore as _, PickId, Priority, Queue as _, RecordLayout, RouteRow, Routing,
+    Signal as _, Slot, SlotStatus, TensorDesc,
 };
+use rheon_experts::{MemoryReader, OnDemand};
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{MoeCombine as _, PickRows};
 
@@ -30,8 +32,16 @@ fn load(slot: &mut Arc<Slot<Backend>>, expert: u16) {
         .finish(Ok(()));
 }
 
-fn store(slots: u32, experts: u16) -> ResidentStore {
-    ResidentStore::new(slots, (0..experts).map(|e| (key(e), vec![f32::from(e); 3]))).unwrap()
+fn bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn store(slots: u32, experts: u16) -> OnDemand<Backend, MemoryReader> {
+    let layout = RecordLayout::new([(1, 3, DenseLayout(DType::F32))]).unwrap();
+    let mut reader = MemoryReader::new();
+    let records = (0..experts).map(|e| (e, bytes(&[f32::from(e); 3])));
+    reader.add(0, &layout, records).unwrap();
+    OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap()
 }
 
 #[test]
@@ -44,7 +54,7 @@ fn outstanding_fill_pins_its_slot() {
         Slot::assign(&mut slot, key(2), &backend),
         Err(Error::Pinned)
     );
-    fill.writer().write_f32s(&[1.0, 2.0]).unwrap();
+    fill.writer().write(0, &bytes(&[1.0, 2.0])).unwrap();
     fill.finish(Ok(()));
     load(&mut slot, 2);
 }
@@ -117,7 +127,7 @@ fn readers_see_the_filled_weights() {
     let fill = Slot::assign(&mut slot, key(1), &Backend::new()).unwrap();
     let lease = Slot::lease(&slot).unwrap();
     assert!(lease.loaded().poll().is_none());
-    fill.writer().write_f32s(&[3.0, 4.0]).unwrap();
+    fill.writer().write(0, &bytes(&[3.0, 4.0])).unwrap();
     fill.finish(Ok(()));
     lease.loaded().wait_host().unwrap();
     assert_eq!(lease.buffer().to_f32s(), [3.0, 4.0]);

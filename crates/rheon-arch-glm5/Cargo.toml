@@ -17,7 +17,10 @@ rheon-layers-ssm.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
-rheon-backend-cpu = { workspace = true, features = ["attn", "ffn", "moe", "residual", "ssm"] }
+half.workspace = true
+rheon-backend-cpu = { workspace = true, features = ["attn", "ffn", "moe", "quant-mlx", "residual", "ssm"] }
+rheon-experts.workspace = true
+rheon-quant-mlx.workspace = true
 serde_json.workspace = true
 
 [lints]

@@ -15,15 +15,13 @@
 #[cfg(feature = "base")]
 use std::sync::RwLockReadGuard;
 use std::{
-    collections::HashMap,
     panic::{self, AssertUnwindSafe},
     sync::{Arc, Condvar, Mutex, PoisonError, RwLock, mpsc},
     thread,
 };
 
 use rheon_core::{
-    BatchId, DType, Error, ExpertKey, ExpertStore, Lease, Priority, Result, Slot, TensorDesc,
-    TensorView,
+    BatchId, Error, Lease, Result, TensorDesc, TensorView,
     backend::{self, DeviceBuffer as _},
 };
 
@@ -45,7 +43,7 @@ mod residual;
 mod ssm;
 
 #[cfg(feature = "base")]
-pub use base::Matrix;
+pub use base::{Matrix, Stored};
 
 /// The CPU backend.
 #[derive(Clone, Copy, Debug, Default)]
@@ -171,10 +169,16 @@ impl backend::DeviceBuffer for Buffer {
 #[derive(Debug)]
 pub struct Writer(Bytes);
 
-impl Writer {
-    /// Overwrites the contents with `values`, which must fill the buffer exactly.
-    pub fn write_f32s(&self, values: &[f32]) -> Result<()> {
-        write_f32s(&self.0, values)
+impl backend::BufferWriter for Writer {
+    fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
+        let mut to = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let len = to.len();
+        let range = offset.checked_add(bytes.len()).map(|end| offset..end);
+        let to = range
+            .and_then(|range| to.get_mut(range))
+            .ok_or_else(|| Error::Shape(format!("{} bytes at {offset} of {len}", bytes.len())))?;
+        to.copy_from_slice(bytes);
+        Ok(())
     }
 }
 
@@ -302,7 +306,7 @@ enum Command {
     #[cfg(feature = "ffn")]
     Ffn(ffn::Op),
     #[cfg(feature = "moe")]
-    Moe(moe::Op),
+    Moe(Box<moe::Op>),
     #[cfg(feature = "residual")]
     Residual(residual::Op),
     #[cfg(feature = "ssm")]
@@ -433,68 +437,6 @@ impl backend::Queue<Backend> for Queue {
         // If the worker is gone, the returned batch and its signal drop here and fail `done`.
         drop(self.submit.send((batch, signal)));
         done
-    }
-}
-
-/// Reference resident store: every expert's `f32` weights are supplied up front and loaded on demand into
-/// a fixed set of slots.
-#[derive(Debug)]
-pub struct ResidentStore {
-    backend: Backend,
-    params: HashMap<ExpertKey, Vec<f32>>,
-    slots: Mutex<Vec<Arc<Slot<Backend>>>>,
-}
-
-impl ResidentStore {
-    /// A store with `slots` slots over `params`. All experts must have the same size.
-    pub fn new(
-        slots: u32,
-        params: impl IntoIterator<Item = (ExpertKey, Vec<f32>)>,
-    ) -> Result<Self> {
-        let params: HashMap<_, _> = params.into_iter().collect();
-        let mut lens = params.values().map(Vec::len);
-        let len = lens.next().unwrap_or(0);
-        if lens.any(|l| l != len) {
-            return Err(Error::Shape("experts differ in size".into()));
-        }
-        let backend = Backend;
-        let desc = TensorDesc::new(DType::F32, [len]);
-        let slots = (0..slots)
-            .map(|i| Slot::new(&backend, i, &desc))
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            backend,
-            params,
-            slots: Mutex::new(slots),
-        })
-    }
-}
-
-impl ExpertStore<Backend> for ResidentStore {
-    fn request(&self, layer: u16, ids: &[u16], _prio: Priority) -> Result<Vec<Lease<Backend>>> {
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut leases = Vec::with_capacity(ids.len());
-        for &expert in ids {
-            let key = ExpertKey { layer, expert };
-            if let Some(hit) = Slot::serving(&slots, key) {
-                leases.push(Slot::lease(hit)?);
-                continue;
-            }
-            let params = self
-                .params
-                .get(&key)
-                .ok_or_else(|| Error::InvalidConfig(format!("no weights for {key:?}")))?;
-            // Leases taken earlier in this request keep their slots busy, so each pick gets its own slot.
-            let free = slots
-                .iter_mut()
-                .find(|s| !Slot::is_busy(s))
-                .ok_or(Error::Pinned)?;
-            let fill = Slot::assign(free, key, &self.backend)?;
-            let outcome = fill.writer().write_f32s(params);
-            fill.finish(outcome);
-            leases.push(Slot::lease(free)?);
-        }
-        Ok(leases)
     }
 }
 

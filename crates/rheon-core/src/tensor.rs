@@ -1,6 +1,6 @@
 //! Tensor descriptors and host views.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use half::{bf16, f16};
 
@@ -138,6 +138,13 @@ pub trait TensorSource {
     fn require(&self, name: &str) -> Result<TensorView<'_>> {
         self.tensor(name)
             .ok_or_else(|| Error::InvalidConfig(format!("no tensor named {name}")))
+    }
+}
+
+/// A shared source, e.g. one mapped checkpoint that both a model and an expert reader use.
+impl<T: TensorSource + ?Sized> TensorSource for Arc<T> {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        (**self).tensor(name)
     }
 }
 

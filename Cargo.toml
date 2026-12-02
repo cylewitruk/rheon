@@ -13,6 +13,8 @@ rheon-core = { path = "crates/rheon-core" }
 rheon-plan = { path = "crates/rheon-plan" }
 rheon-arch-glm5 = { path = "crates/rheon-arch-glm5" }
 rheon-backend-cpu = { path = "crates/rheon-backend-cpu" }
+rheon-quant-mlx = { path = "crates/rheon-quant-mlx" }
+rheon-experts = { path = "crates/rheon-experts" }
 rheon-layers-attn = { path = "crates/rheon-layers-attn" }
 rheon-layers-base = { path = "crates/rheon-layers-base" }
 rheon-layers-ffn = { path = "crates/rheon-layers-ffn" }

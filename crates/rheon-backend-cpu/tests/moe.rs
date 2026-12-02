@@ -1,18 +1,19 @@
 //! The CPU backend's MoE op families, called through their bounds.
 
-use std::assert_matches;
+use std::{assert_matches, sync::Arc};
 
 use half::bf16;
-use rheon_backend_cpu::{Backend, Buffer, ResidentStore};
+use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Backend as _, Batch as _, CombineOrder, Completion as _, DType, Dense, Error, ExpertKey,
-    ExpertStore as _, PickId, Picks, Priority, Queue as _, Result, RouteRow, Routing, Signal as _,
-    Slot, TensorDesc,
+    Backend as _, Batch as _, BufferWriter as _, CombineOrder, Completion as _, DType, Dense,
+    DenseLayout, Error, ExpertKey, ExpertStore as _, PickId, Picks, Priority, Queue as _,
+    RecordLayout, Result, RouteRow, Routing, Signal as _, Slot, TensorDesc,
 };
+use rheon_experts::{MemoryReader, OnDemand};
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
-    ExactMoe, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts as _, MoeRouter as _, PickRows,
-    RouterParams, RouterWeights, pick_order, request,
+    ExactMoe, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouter as _, PickRows,
+    RouterParams, RouterWeights, pick_order, request, swiglu_shapes,
 };
 
 const PARAMS: SwigluParams = SwigluParams {
@@ -41,16 +42,39 @@ fn row(ids: &[u16], weights: &[f32]) -> RouteRow {
     }
 }
 
+type Store = OnDemand<Backend, MemoryReader>;
+
+fn stored(slots: u32, experts: impl IntoIterator<Item = (ExpertKey, Vec<f32>)>) -> Store {
+    let records = experts
+        .into_iter()
+        .map(|(key, weights)| (key.expert, dense_record(&PARAMS, &weights)));
+    let mut reader = MemoryReader::new();
+    reader.add(0, &dense_layout(&PARAMS), records).unwrap();
+    OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap()
+}
+
 /// Experts 3 and 5, each `gate [1×2]`, `up [1×2]`, `down [2×1]`.
-fn store() -> ResidentStore {
-    ResidentStore::new(
+fn store() -> Store {
+    stored(
         4,
         [
             (key(5), vec![0.5, 0.25, 1.0, 0.0, 1.0, 2.0]),
             (key(3), vec![-1.0, 1.0, 0.0, 0.5, 3.0, -1.0]),
         ],
     )
-    .unwrap()
+}
+
+/// A dense `f32` expert's record layout.
+fn dense_layout(params: &SwigluParams) -> RecordLayout<DenseLayout> {
+    let shapes = swiglu_shapes(params);
+    RecordLayout::new(shapes.map(|[rows, cols]| (rows, cols, DenseLayout(DType::F32)))).unwrap()
+}
+
+/// A dense `f32` expert's record: gate, up and down, one after the other in `weights`.
+fn dense_record(params: &SwigluParams, weights: &[f32]) -> Vec<u8> {
+    let bytes: Vec<u8> = weights.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let size = params.hidden * params.intermediate * 4;
+    dense_layout(params).pack(bytes.chunks(size)).unwrap()
 }
 
 /// Two rows: the first picks both experts, the second only expert 3.
@@ -63,7 +87,7 @@ fn route() -> Routing {
 
 const X: [f32; 4] = [1.0, 2.0, -0.5, 3.0];
 
-fn experts(store: &ResidentStore, picks: &Picks) -> Vec<ExpertRows<Backend>> {
+fn experts(store: &Store, picks: &Picks) -> Vec<ExpertRows<Backend>> {
     request(store, 0, picks, Priority::Demand).unwrap()
 }
 
@@ -77,7 +101,7 @@ fn encode<B: MoeBlock<Dense>>(
     experts: Vec<ExpertRows<B>>,
     out: &mut B::Buffer,
 ) -> Result<()> {
-    backend.moe_block(batch, params, x, route, experts, out)
+    backend.moe_block(batch, params, &dense_layout(params), x, route, experts, out)
 }
 
 /// Runs the whole block on `x` and returns its output.
@@ -193,9 +217,16 @@ fn combine_restores_split_picks_to_their_rows() {
             let experts = experts(&store, &Picks::select(&route, |e| e == id));
             let picks = pick_order(&experts);
             let mut rows = Buffer::from_f32s(&vec![0.0; picks.len() * 2]);
-            backend
-                .moe_experts(&mut batch, &PARAMS, &x, experts, &mut rows)
-                .unwrap();
+            MoeExperts::<Dense>::moe_experts(
+                &backend,
+                &mut batch,
+                &PARAMS,
+                &dense_layout(&PARAMS),
+                &x,
+                experts,
+                &mut rows,
+            )
+            .unwrap();
             (picks, rows)
         })
         .collect();
@@ -264,9 +295,11 @@ fn combine_rejects_missing_repeated_and_unknown_picks() {
 fn block(route: &Routing, leased: &Picks, x: usize, out: usize) -> Result<()> {
     let backend = Backend::new();
     let mut batch = backend.new_queue()?.batch();
-    backend.moe_block(
+    MoeBlock::<Dense>::moe_block(
+        &backend,
         &mut batch,
         &PARAMS,
+        &dense_layout(&PARAMS),
         &Buffer::from_f32s(&vec![1.0; x]),
         route,
         experts(&store(), leased),
@@ -325,22 +358,23 @@ fn a_batch_keeps_its_experts_after_their_command_has_run() {
     let queue = backend.new_queue().unwrap();
     let (gate, opened) = backend.host_completion().unwrap();
     let weights = [(key(3), vec![1.0; 6]), (key(5), vec![2.0; 6])];
-    let store = ResidentStore::new(1, weights).unwrap();
+    let store = stored(1, weights);
     let route = Routing {
         rows: vec![row(&[3], &[1.0])],
         ..Routing::default()
     };
     let mut out = Buffer::from_f32s(&[0.0; 2]);
     let mut batch = queue.batch();
-    backend
-        .moe_experts(
-            &mut batch,
-            &PARAMS,
-            &Buffer::from_f32s(&[1.0, 2.0]),
-            experts(&store, &Picks::all(&route)),
-            &mut out,
-        )
-        .unwrap();
+    MoeExperts::<Dense>::moe_experts(
+        &backend,
+        &mut batch,
+        &PARAMS,
+        &dense_layout(&PARAMS),
+        &Buffer::from_f32s(&[1.0, 2.0]),
+        experts(&store, &Picks::all(&route)),
+        &mut out,
+    )
+    .unwrap();
     batch.wait(&opened);
     let done = queue.commit(batch);
 
@@ -359,7 +393,7 @@ fn a_batch_keeps_its_experts_after_their_command_has_run() {
 fn an_expert_that_fails_to_load_leaves_the_output_untouched() {
     let backend = Backend::new();
     let queue = backend.new_queue().unwrap();
-    let desc = TensorDesc::new(DType::F32, [6]);
+    let desc = TensorDesc::new(DType::U8, [dense_layout(&PARAMS).size()]);
     let mut slot = Slot::new(&backend, 0, &desc).unwrap();
     let fill = Slot::assign(&mut slot, key(3), &backend).unwrap();
     let experts = vec![ExpertRows {
@@ -369,11 +403,20 @@ fn an_expert_that_fails_to_load_leaves_the_output_untouched() {
     let mut out = Buffer::from_f32s(&[7.0; 2]);
     let x = Buffer::from_f32s(&[1.0, 2.0]);
     let mut batch = queue.batch();
-    backend
-        .moe_experts(&mut batch, &PARAMS, &x, experts, &mut out)
-        .unwrap();
+    MoeExperts::<Dense>::moe_experts(
+        &backend,
+        &mut batch,
+        &PARAMS,
+        &dense_layout(&PARAMS),
+        &x,
+        experts,
+        &mut out,
+    )
+    .unwrap();
     let done = queue.commit(batch);
-    fill.writer().write_f32s(&[1.0; 6]).unwrap();
+    fill.writer()
+        .write(0, &dense_record(&PARAMS, &[1.0; 6]))
+        .unwrap();
     fill.finish(Err(Error::Backend("read failed".into())));
     assert_matches!(done.wait_host(), Err(Error::Upstream(_)));
     assert_eq!(out.to_f32s(), [7.0; 2]);
@@ -404,11 +447,21 @@ fn sizes_that_overflow_are_rejected() {
     ] {
         let x = Buffer::from_f32s(&X);
         let mut out = Buffer::from_f32s(&[0.0; 4]);
-        let got = backend.moe_experts(&mut batch, &params, &x, experts(&store, &picks), &mut out);
-        assert_matches!(got, Err(Error::Shape(_)), "{params:?}");
-        let got = backend.moe_block(
+        let got = MoeExperts::<Dense>::moe_experts(
+            &backend,
             &mut batch,
             &params,
+            &dense_layout(&PARAMS),
+            &x,
+            experts(&store, &picks),
+            &mut out,
+        );
+        assert_matches!(got, Err(Error::Shape(_)), "{params:?}");
+        let got = MoeBlock::<Dense>::moe_block(
+            &backend,
+            &mut batch,
+            &params,
+            &dense_layout(&PARAMS),
             &x,
             &route(),
             experts(&store, &picks),
@@ -518,9 +571,17 @@ fn bf16_rounds_projections_activation_products_and_sums() {
     let mut batch = queue.batch();
     let experts = experts(&store, &Picks::all(&route));
     let input = Buffer::from_bytes(encode(&x));
-    backend
-        .moe_block(&mut batch, &params, &input, &route, experts, &mut out)
-        .unwrap();
+    MoeBlock::<Dense>::moe_block(
+        &backend,
+        &mut batch,
+        &params,
+        &dense_layout(&params),
+        &input,
+        &route,
+        experts,
+        &mut out,
+    )
+    .unwrap();
     queue.commit(batch).wait_host().unwrap();
 
     let expert = |w: [f32; 6], x: &[f32]| {
@@ -555,7 +616,15 @@ fn other_element_types_are_unsupported() {
     let experts = experts(&store(), &Picks::all(&route));
     let picks = pick_order(&experts);
     assert_matches!(
-        backend.moe_experts(&mut batch, &params, &x, experts, &mut rows),
+        MoeExperts::<Dense>::moe_experts(
+            &backend,
+            &mut batch,
+            &params,
+            &dense_layout(&params),
+            &x,
+            experts,
+            &mut rows
+        ),
         Err(Error::Unsupported(_))
     );
 
@@ -600,9 +669,11 @@ fn experts_reject_sizes_that_do_not_fit() {
     let store = store();
     let picks = Picks::all(&route());
     let mut run = |params: SwigluParams, x: &[f32], out: usize| {
-        backend.moe_experts(
+        MoeExperts::<Dense>::moe_experts(
+            &backend,
             &mut batch,
             &params,
+            &dense_layout(&PARAMS),
             &Buffer::from_f32s(x),
             experts(&store, &picks),
             &mut Buffer::from_f32s(&vec![0.0; out]),

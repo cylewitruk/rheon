@@ -12,8 +12,8 @@
 #![forbid(unsafe_code)]
 
 use rheon_core::{
-    Backend, CombineOrder, DType, DeviceBuffer as _, Error, ExpertStore, Lease, PickId, Picks,
-    Priority, QuantFormat, Result, Routing, TensorDesc,
+    Backend, CombineOrder, DType, DeviceBuffer as _, Error, ExpertStore, Layout, Lease, PickId,
+    Picks, Priority, QuantFormat, RecordLayout, RecordMatrix, Result, Routing, TensorDesc,
 };
 use rheon_layers_ffn::SwigluParams;
 
@@ -131,14 +131,34 @@ pub fn check_block<B: Backend>(
     Ok(())
 }
 
+/// Shapes of the matrices of a SwiGLU expert, in the order of its record: gate, up and down.
+pub const fn swiglu_shapes(params: &SwigluParams) -> [[usize; 2]; 3] {
+    let (hidden, inner) = (params.hidden, params.intermediate);
+    [[inner, hidden], [inner, hidden], [hidden, inner]]
+}
+
+/// The gate, up and down matrices of `record`, which must have the shapes that `params` give.
+pub fn swiglu_record<'a, L: Layout>(
+    params: &SwigluParams,
+    record: &'a RecordLayout<L>,
+) -> Result<&'a [RecordMatrix<L>; 3]> {
+    let matrices = <&[_; 3]>::try_from(record.matrices()).ok();
+    let shapes = swiglu_shapes(params);
+    matrices
+        .filter(|m| m.each_ref().map(|m| [m.rows, m.cols]) == shapes)
+        .ok_or_else(|| Error::Shape(format!("a record that isn't a SwiGLU of {params:?}")))
+}
+
 /// Outputs of routed experts, one per pick, unweighted.
 pub trait MoeExperts<Q: QuantFormat>: Backend {
     /// Encodes `experts` on the rows of `x` into `batch`. `out` gets one row per pick, as wide as a row of
-    /// `x`, in [`pick_order`]. The batch waits for each expert's load and keeps its lease until it completes.
+    /// `x`, in [`pick_order`]. `record` says where an expert's gate, up and down matrices are in its lease, which may
+    /// be larger than the record. The batch waits for each expert's load and keeps its lease until it completes.
     fn moe_experts(
         &self,
         batch: &mut Self::Batch,
         params: &SwigluParams,
+        record: &RecordLayout<Q::Layout>,
         x: &Self::Buffer,
         experts: Vec<ExpertRows<Self>>,
         out: &mut Self::Buffer,
@@ -157,8 +177,8 @@ pub struct PickRows<'a, B: Backend> {
 /// Restores per-pick outputs to their places in the route and combines them.
 pub trait MoeCombine: Backend {
     /// Encodes the weighted combination of `parts` into `out`, one row per row of `route`: each output times its
-    /// weight, rounded to `T`, then added in `T` in [`Routing::combine_order`]. Together the parts must cover every pick exactly once. Outputs and
-    /// parts are rows of activations, as `params` describes them.
+    /// weight, rounded to `T`, then added in `T` in [`Routing::combine_order`]. Together the parts must cover every
+    /// pick exactly once. Outputs and parts are rows of activations, as `params` describes them.
     fn moe_combine(
         &self,
         batch: &mut Self::Batch,
@@ -177,10 +197,12 @@ pub trait MoeBlock<Q: QuantFormat>: MoeExperts<Q> + MoeCombine {
     /// The default runs [`check_block`], then [`MoeExperts`] into scratch, then [`MoeCombine`]. Backends
     /// override it with a fused kernel, after the same check. Like [`MoeExperts`], an override makes the batch
     /// wait for each expert's load and keep its lease until it completes.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a block")]
     fn moe_block(
         &self,
         batch: &mut Self::Batch,
         params: &SwigluParams,
+        record: &RecordLayout<Q::Layout>,
         x: &Self::Buffer,
         route: &Routing,
         experts: Vec<ExpertRows<Self>>,
@@ -189,7 +211,7 @@ pub trait MoeBlock<Q: QuantFormat>: MoeExperts<Q> + MoeCombine {
         check_block(params, x, route, &experts, out)?;
         let picks = pick_order(&experts);
         let mut rows = self.alloc(&params.rows(picks.len()))?;
-        self.moe_experts(batch, params, x, experts, &mut rows)?;
+        self.moe_experts(batch, params, record, x, experts, &mut rows)?;
         self.moe_combine(
             batch,
             params,

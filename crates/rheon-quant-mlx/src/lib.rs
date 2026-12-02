@@ -12,14 +12,19 @@
 
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{borrow::Cow, collections::BTreeMap, iter, ops::Range};
+
+use half::bf16;
 
 use rheon_core::{
-    DType, Dense, DenseMatrix, Error, HostMatrix, QuantFormat, Result, TensorSource, TensorView,
+    DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix, Layout, QuantFormat, Result,
+    TensorDesc, TensorSource, TensorView,
 };
+use serde::Deserialize;
 
 /// The MLX affine format, as an op-family parameter: how one checkpoint quantizes its matrices.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "BTreeMap<String, Entry>")]
 pub struct Affine {
     /// Parameters of the matrices without an entry of their own. `None` leaves them unquantized.
     pub default: Option<AffineParams>,
@@ -27,12 +32,102 @@ pub struct Affine {
     pub overrides: BTreeMap<String, Option<AffineParams>>,
 }
 
+/// One entry of a config's quantization block.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Entry {
+    /// Whether a matrix is quantized, by the defaults if so.
+    Flag(bool),
+    Number(u64),
+    Text(String),
+    Matrix {
+        bits: u64,
+        group_size: u64,
+        #[serde(default)]
+        mode: Option<String>,
+    },
+}
+
+/// Reads a config's quantization block: `bits`, `group_size` and `mode`, then entries for individual matrices, by the
+/// name of their tensors without the last part: their own parameters, or `false` if they aren't quantized.
+impl TryFrom<BTreeMap<String, Entry>> for Affine {
+    type Error = Error;
+
+    fn try_from(block: BTreeMap<String, Entry>) -> Result<Self> {
+        let affine = |name: &str, mode: Option<&str>| match mode {
+            None | Some("affine") => Ok(()),
+            Some(mode) => Err(Error::InvalidConfig(format!(
+                "{name} is in mode {mode}, not affine"
+            ))),
+        };
+        let params = |name: &str, bits: u64, group: u64| {
+            u8::try_from(bits)
+                .ok()
+                .zip(usize::try_from(group).ok())
+                .and_then(|(bits, group)| AffineParams::new(bits, group).ok())
+                .ok_or_else(|| {
+                    Error::InvalidConfig(format!("{name} has {bits} bits in groups of {group}"))
+                })
+        };
+        let (mut bits, mut group) = (None, None);
+        let mut overrides = BTreeMap::new();
+        for (name, entry) in block {
+            match (name.as_str(), entry) {
+                ("bits", Entry::Number(n)) => bits = Some(n),
+                ("group_size", Entry::Number(n)) => group = Some(n),
+                ("mode", Entry::Text(mode)) => affine("the default", Some(&mode))?,
+                (_, Entry::Flag(true)) => {}
+                (_, Entry::Flag(false)) => {
+                    overrides.insert(name, None);
+                }
+                (
+                    _,
+                    Entry::Matrix {
+                        bits,
+                        group_size,
+                        mode,
+                    },
+                ) => {
+                    affine(&name, mode.as_deref())?;
+                    let params = params(&name, bits, group_size)?;
+                    overrides.insert(name, Some(params));
+                }
+                (_, Entry::Number(_) | Entry::Text(_)) => {
+                    return Err(Error::InvalidConfig(format!("quantization entry {name}")));
+                }
+            }
+        }
+        let default = match (bits, group) {
+            (Some(bits), Some(group)) => params("the default", bits, group)?,
+            _ => {
+                return Err(Error::InvalidConfig(
+                    "quantization without bits and group_size".into(),
+                ));
+            }
+        };
+        Ok(Self {
+            default: Some(default),
+            overrides,
+        })
+    }
+}
+
 impl QuantFormat for Affine {
     const NAME: &'static str = "mlx-affine";
+    type Layout = AffineLayout;
     type Tensors<'a> = AffineTensors<'a>;
 
     fn unquantized(matrix: DenseMatrix<'_>) -> AffineTensors<'_> {
         AffineTensors::Dense(matrix)
+    }
+
+    fn part_names(layout: &AffineLayout, name: &str) -> Vec<String> {
+        match layout {
+            AffineLayout::Dense(layout) => Dense::part_names(layout, name),
+            AffineLayout::Quantized { .. } => ["weight", "scales", "biases"]
+                .map(|part| format!("{name}.{part}"))
+                .into(),
+        }
     }
 
     fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<AffineTensors<'a>> {
@@ -41,14 +136,47 @@ impl QuantFormat for Affine {
             Some(params) => {
                 let part = |part| source.require(&format!("{name}.{part}"));
                 let (weight, scales, biases) = (part("weight")?, part("scales")?, part("biases")?);
-                let matrix = AffineWeight::new(&weight, &scales, &biases, params)?;
+                let shape = params.shape(weight.desc(), scales.desc(), biases.desc())?;
                 Ok(AffineTensors::Quantized {
-                    shape: [matrix.rows(), matrix.cols()],
+                    shape,
                     weight,
                     scales,
                     biases,
                     params,
                 })
+            }
+        }
+    }
+}
+
+/// How one matrix of a checkpoint with [`Affine`] weights is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AffineLayout {
+    /// Quantized: packed values, then scales, then biases.
+    Quantized {
+        /// Bits and group size.
+        params: AffineParams,
+        /// Type of the scales and biases.
+        scales: DType,
+    },
+    /// Left unquantized.
+    Dense(DenseLayout),
+}
+
+impl Layout for AffineLayout {
+    fn parts(&self, rows: usize, cols: usize) -> Result<Vec<TensorDesc>> {
+        match self {
+            Self::Dense(layout) => layout.parts(rows, cols),
+            Self::Quantized { params, scales } => {
+                if !cols.is_multiple_of(params.group_size) {
+                    return Err(Error::Shape(format!(
+                        "{cols} columns aren't whole groups of {}",
+                        params.group_size
+                    )));
+                }
+                let groups = TensorDesc::new(*scales, [rows, cols / params.group_size]);
+                let words = TensorDesc::new(DType::U32, [rows, cols / params.per_word()]);
+                Ok(vec![words, groups.clone(), groups])
             }
         }
     }
@@ -75,6 +203,18 @@ pub enum AffineTensors<'a> {
 }
 
 impl HostMatrix for AffineTensors<'_> {
+    type Layout = AffineLayout;
+
+    fn layout(&self) -> AffineLayout {
+        match self {
+            Self::Quantized { scales, params, .. } => AffineLayout::Quantized {
+                params: *params,
+                scales: scales.desc().dtype,
+            },
+            Self::Dense(matrix) => AffineLayout::Dense(matrix.layout()),
+        }
+    }
+
     fn shape(&self) -> [usize; 2] {
         match self {
             Self::Quantized { shape, .. } => *shape,
@@ -136,6 +276,54 @@ impl AffineParams {
         self.group_size
     }
 
+    /// Rows and columns of the matrix that tensors with these descriptors hold. Fails unless they fit each other.
+    pub fn shape(
+        self,
+        weight: &TensorDesc,
+        scales: &TensorDesc,
+        biases: &TensorDesc,
+    ) -> Result<[usize; 2]> {
+        let (DType::U32, &[rows, words]) = (weight.dtype, weight.shape.as_slice()) else {
+            return Err(Error::Shape(format!(
+                "quantized weight must be U32 [rows, words], not {weight:?}"
+            )));
+        };
+        let cols = words
+            .checked_mul(self.per_word())
+            .filter(|cols| cols.is_multiple_of(self.group_size))
+            .ok_or_else(|| {
+                Error::Shape(format!(
+                    "{words} words per row aren't whole groups of {}",
+                    self.group_size
+                ))
+            })?;
+        if rows == 0 || cols == 0 {
+            return Err(Error::Shape(format!(
+                "quantized weight {:?} is empty",
+                weight.shape
+            )));
+        }
+        let groups = [rows, cols / self.group_size];
+        for (what, desc) in [("scales", scales), ("biases", biases)] {
+            if desc.shape != groups {
+                return Err(Error::Shape(format!(
+                    "{what} must be {groups:?}, not {:?}",
+                    desc.shape
+                )));
+            }
+            if !matches!(desc.dtype, DType::F32 | DType::F16 | DType::BF16) {
+                return Err(Error::Shape(format!("{what} of type {:?}", desc.dtype)));
+            }
+        }
+        if scales.dtype != biases.dtype {
+            return Err(Error::Shape(format!(
+                "scales are {:?} but biases are {:?}",
+                scales.dtype, biases.dtype
+            )));
+        }
+        Ok([rows, cols])
+    }
+
     /// Elements packed in one `u32` word.
     const fn per_word(self) -> usize {
         32 / self.bits as usize
@@ -149,7 +337,8 @@ impl AffineParams {
 /// A quantized weight matrix borrowed from its tensors, with scales and biases decoded to `f32`.
 #[derive(Clone, Debug)]
 pub struct AffineWeight<'a> {
-    packed: &'a [u8],
+    packed: Cow<'a, [u8]>,
+    scale_dtype: DType,
     scales: Vec<f32>,
     biases: Vec<f32>,
     rows: usize,
@@ -165,52 +354,29 @@ impl<'a> AffineWeight<'a> {
         biases: &TensorView<'_>,
         params: AffineParams,
     ) -> Result<Self> {
-        let (DType::U32, &[rows, words]) = (weight.desc().dtype, weight.desc().shape.as_slice())
-        else {
-            return Err(Error::Shape(format!(
-                "quantized weight must be U32 [rows, words], not {:?}",
-                weight.desc()
-            )));
-        };
-        let cols = words
-            .checked_mul(params.per_word())
-            .filter(|cols| cols.is_multiple_of(params.group_size))
-            .ok_or_else(|| {
-                Error::Shape(format!(
-                    "{words} words per row aren't whole groups of {}",
-                    params.group_size
-                ))
-            })?;
-        if rows == 0 || cols == 0 {
-            return Err(Error::Shape(format!(
-                "quantized weight {:?} is empty",
-                weight.desc().shape
-            )));
-        }
-        let groups = [rows, cols / params.group_size];
-        for (what, view) in [("scales", scales), ("biases", biases)] {
-            if view.desc().shape != groups {
-                return Err(Error::Shape(format!(
-                    "{what} must be {groups:?}, not {:?}",
-                    view.desc().shape
-                )));
-            }
-        }
-        if scales.desc().dtype != biases.desc().dtype {
-            return Err(Error::Shape(format!(
-                "scales are {:?} but biases are {:?}",
-                scales.desc().dtype,
-                biases.desc().dtype
-            )));
-        }
+        let [rows, cols] = params.shape(weight.desc(), scales.desc(), biases.desc())?;
         Ok(Self {
-            packed: weight.bytes(),
+            packed: Cow::Borrowed(weight.bytes()),
+            scale_dtype: scales.desc().dtype,
             scales: scales.to_f32s()?,
             biases: biases.to_f32s()?,
             rows,
             cols,
             params,
         })
+    }
+
+    /// The same matrix, owning its packed values.
+    pub fn into_owned(self) -> AffineWeight<'static> {
+        AffineWeight {
+            packed: Cow::Owned(self.packed.into_owned()),
+            scale_dtype: self.scale_dtype,
+            scales: self.scales,
+            biases: self.biases,
+            rows: self.rows,
+            cols: self.cols,
+            params: self.params,
+        }
     }
 
     /// Matrix `expert` of a stack: all three tensors carry a leading `[experts]` dimension. Only that expert's
@@ -284,20 +450,52 @@ impl<'a> AffineWeight<'a> {
             .zip(self.biases[range].iter().copied())
     }
 
-    /// The whole matrix, dequantized, row-major.
-    pub fn dequantize(&self) -> Vec<f32> {
-        let mut out = Vec::with_capacity(self.rows * self.cols);
-        for row in 0..self.rows {
-            let mut q = self.quantized_row(row);
-            for (scale, bias) in self.groups(row) {
-                out.extend(
-                    q.by_ref()
-                        .take(self.params.group_size)
-                        .map(|q| scale * q + bias),
-                );
+    /// Row `row`, dequantized as an embedding: each element `scale · q + bias` in the scales' own type, or in `f32` if
+    /// that is `f16`.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such row.
+    pub fn embedding(&self, row: usize) -> Vec<f32> {
+        let round = |v: f32| match self.scale_dtype {
+            DType::BF16 => bf16::from_f32(v).to_f32(),
+            _ => v,
+        };
+        self.dequantized_row(row).map(round).collect()
+    }
+
+    /// Row `row`, dequantized in `f32`.
+    fn dequantized_row(&self, row: usize) -> impl Iterator<Item = f32> {
+        let groups = self.groups(row);
+        let repeated = groups.flat_map(|g| iter::repeat_n(g, self.params.group_size));
+        self.quantized_row(row)
+            .zip(repeated)
+            .map(|(q, (scale, bias))| scale * q + bias)
+    }
+
+    /// `x · W`, in `f32`: each output sums its column over the rows.
+    pub fn vecmat(&self, x: &[f32]) -> Result<Vec<f32>> {
+        if x.len() != self.rows {
+            return Err(Error::Shape(format!(
+                "{} inputs for {} rows",
+                x.len(),
+                self.rows
+            )));
+        }
+        let mut out = vec![0.0_f32; self.cols];
+        for (row, x) in x.iter().enumerate() {
+            for (o, w) in out.iter_mut().zip(self.dequantized_row(row)) {
+                *o += x * w;
             }
         }
-        out
+        Ok(out)
+    }
+
+    /// The whole matrix, dequantized, row-major.
+    pub fn dequantize(&self) -> Vec<f32> {
+        (0..self.rows)
+            .flat_map(|row| self.dequantized_row(row))
+            .collect()
     }
 
     /// `W · x`, factored per group as MLX's quantized matrix-vector kernel does: `scale × Σ q·x + bias × Σ x`.
