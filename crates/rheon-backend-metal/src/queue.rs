@@ -38,7 +38,7 @@ pub type Leases = Vec<Lease<Backend>>;
 /// A recorded command.
 pub enum Command {
     /// A kernel launch.
-    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
+    #[cfg_attr(not(feature = "base"), allow(dead_code))]
     Dispatch(Dispatch),
     /// Copies one allocation to another of the same size.
     Copy {
@@ -99,8 +99,44 @@ fn encode(part: &[Command], commands: &ProtocolObject<dyn MTLCommandBuffer>) -> 
     Ok(())
 }
 
+/// Checks tokens on the host and copies them, for a kernel that can't reject any.
+pub struct Check {
+    tokens: Arc<Allocation>,
+    checked: Arc<Allocation>,
+    /// What every token has to be below.
+    limit: usize,
+}
+
+impl Check {
+    #[cfg_attr(not(feature = "base"), allow(dead_code))]
+    /// Checks that `tokens`, which are `u32`, are below `limit`, and copies them to `checked`, which is as long.
+    pub const fn new(tokens: Arc<Allocation>, checked: Arc<Allocation>, limit: usize) -> Self {
+        Self {
+            tokens,
+            checked,
+            limit,
+        }
+    }
+
+    /// Checks and copies the tokens.
+    pub fn run(&self) -> Result<()> {
+        let bytes = self.tokens.read();
+        for token in bytes.as_chunks().0 {
+            let token = u32::from_le_bytes(*token);
+            if usize::try_from(token).is_ok_and(|token| token < self.limit) {
+                continue;
+            }
+            return Err(Error::Shape(format!("token {token} of {}", self.limit)));
+        }
+        self.checked.write(0, &bytes)
+    }
+}
+
 /// A step of a batch of commands `C`.
 pub enum Step<C> {
+    /// Checks tokens, once the commands before it have succeeded.
+    #[cfg_attr(not(feature = "base"), allow(dead_code))]
+    Check(Check),
     /// Waits for a completion.
     Wait(Completion),
     /// Runs a command.
@@ -209,7 +245,15 @@ struct Worker {
     user: User,
 }
 
-/// Passes the commands between waits to `submit`, stopping at the first failure. Commands that aren't submitted drop here.
+/// Submits `part`, if there is any, and waits until it has succeeded.
+fn settle<C>(part: &mut Vec<C>, mut submit: impl FnMut(Vec<C>) -> Result<Completion>) -> Outcome {
+    if part.is_empty() {
+        return Ok(());
+    }
+    submit(mem::take(part))?.wait_outcome()
+}
+
+/// Passes the commands between waits and checks to `submit`, stopping at the first failure. Commands that aren't submitted drop here.
 fn run<C>(steps: Vec<Step<C>>, mut submit: impl FnMut(Vec<C>) -> Result<Completion>) -> Outcome {
     let mut part = Vec::new();
     for step in steps {
@@ -217,10 +261,12 @@ fn run<C>(steps: Vec<Step<C>>, mut submit: impl FnMut(Vec<C>) -> Result<Completi
             Step::Run(command) => part.push(command),
             Step::Wait(completion) => {
                 // First, so that a part's failure isn't held up by something that has yet to resolve.
-                if !part.is_empty() {
-                    submit(mem::take(&mut part))?.wait_outcome()?;
-                }
+                settle(&mut part, &mut submit)?;
                 completion.wait_outcome()?;
+            }
+            Step::Check(check) => {
+                settle(&mut part, &mut submit)?;
+                check.run()?;
             }
         }
     }

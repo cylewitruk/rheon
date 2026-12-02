@@ -16,13 +16,16 @@
 #![cfg(target_os = "macos")]
 
 mod access;
+#[cfg(feature = "base")]
+#[macro_use]
+mod base;
 #[cfg(feature = "quant-mlx")]
 mod affine;
-#[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
+#[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod dispatch;
-#[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
+#[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod kernels;
-#[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
+#[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod memory;
 mod order;
 mod queue;
@@ -37,8 +40,8 @@ use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 use queue::{Command, Leases, Step};
 use rheon_core::{BatchId, Error, Result, TensorDesc, TensorView, backend};
 
-#[cfg(feature = "quant-mlx")]
-pub use affine::Matrix;
+#[cfg(feature = "base")]
+pub use base::Matrix;
 pub use queue::Queue;
 pub use rheon_core::host::{Completion, Signal};
 
@@ -50,7 +53,7 @@ unsafe extern "C" {}
 #[derive(Clone, Debug)]
 pub struct Backend {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
-    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
+    #[cfg_attr(not(feature = "base"), allow(dead_code))]
     kernels: Arc<Kernels>,
 }
 

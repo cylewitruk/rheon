@@ -37,6 +37,7 @@ const HEADERS: &[(&str, &str)] = headers![
     "bf16_math.h",
     "complex.h",
     "defines.h",
+    "gemv.h",
     "logging.h",
     "quantized.h",
     "quantized_utils.h",
@@ -53,7 +54,7 @@ const HEADERS: &[(&str, &str)] = headers![
     "utils.h",
 ];
 
-/// A change to a header, where MLX's code isn't defined. Neither changes an answer.
+/// A change to a header, where MLX's code isn't defined. None changes an answer.
 struct Patch {
     path: &'static str,
     old: &'static str,
@@ -87,6 +88,89 @@ const PATCHES: &[Patch] = &[
         old: "  thread vec_w w_local;\n",
         new: "  thread vec_w w_local = {};\n",
     },
+    // Both vector kernels move the last tile back over outputs that others write too.
+    Patch {
+        path: "gemv.h",
+        old: "    out_row = out_row + TM <= out_vec_size ? out_row : out_vec_size - TM;
+
+    // Advance matrix
+    mat += size_t(out_row) * matrix_ld;
+
+    constexpr const uniform<int> loop_stride = make_uniform(blockN);",
+        new: "    const int first_row = out_row;
+    out_row = out_row + TM <= out_vec_size ? out_row : out_vec_size - TM;
+
+    // Advance matrix
+    mat += size_t(out_row) * matrix_ld;
+
+    constexpr const uniform<int> loop_stride = make_uniform(blockN);",
+    },
+    Patch {
+        path: "gemv.h",
+        old: "        } else {
+          out_vec[out_row + tm] = static_cast<T>(result[tm]);
+        }",
+        new: "        } else if (out_row + tm >= first_row) {
+          out_vec[out_row + tm] = static_cast<T>(result[tm]);
+        }",
+    },
+    Patch {
+        path: "gemv.h",
+        old: "    int out_col = tid.x * blockN + bn;
+
+    constexpr const uniform<int> loop_stride = make_uniform(blockM);",
+        new: "    int out_col = tid.x * blockN + bn;
+    const int first_col = out_col;
+
+    constexpr const uniform<int> loop_stride = make_uniform(blockM);",
+    },
+    Patch {
+        path: "gemv.h",
+        old: "        } else {
+          out_vec[out_col + j] = static_cast<T>(result[j]);
+        }",
+        new: "        } else if (out_col + j >= first_col) {
+          out_vec[out_col + j] = static_cast<T>(result[j]);
+        }",
+    },
+    // A barrier that only some threads reach, and that doesn't cover the memory they share.
+    Patch {
+        path: "gemv.h",
+        old: "          tgp_results[tm] = result[tm];
+        }
+
+        threadgroup_barrier(mem_flags::mem_none);
+
+        if (sgN == 0) {
+          MLX_MTL_PRAGMA_UNROLL
+          for (int sgn = 1; sgn < BN; sgn++) {",
+        new: "          tgp_results[tm] = result[tm];
+        }
+      }
+
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (thrN == 0) {
+        if (sgN == 0) {
+          MLX_MTL_PRAGMA_UNROLL
+          for (int sgn = 1; sgn < BN; sgn++) {",
+    },
+    // A barrier for speed alone, that only some threads reach.
+    Patch {
+        path: "gemv.h",
+        old: "        // Adding a threadgroup_barrier improves performance slightly
+        // This is possibly it may help exploit cache better
+        threadgroup_barrier(mem_flags::mem_none);
+
+        MLX_MTL_PRAGMA_UNROLL
+        for (int tm = 0; tm < TM; tm++) {
+          v_coeff[tm] = static_cast<AccT>(in_vec[bm + tm]);
+        }",
+        new: "        MLX_MTL_PRAGMA_UNROLL
+        for (int tm = 0; tm < TM; tm++) {
+          v_coeff[tm] = static_cast<AccT>(in_vec[bm + tm]);
+        }",
+    },
 ];
 
 /// Where MLX's headers include each other from.
@@ -96,14 +180,25 @@ const PREFIX: &str = "#include \"mlx/backend/metal/kernels/";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family {
     /// Quantized products.
+    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     Quantized,
     /// The sum of a product's parts.
+    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     SplitSum,
+    /// Dense products of one row.
+    Vector,
+    /// rheon's embeddings and sums.
+    Elementwise,
+    /// rheon's norms, after MLX's.
+    Norm,
 }
 
 impl Family {
+    /// MLX's headers.
     const fn roots(self) -> &'static [&'static str] {
         match self {
+            Self::Vector => &["gemv.h"],
+            Self::Elementwise | Self::Norm => &[],
             Self::Quantized => &[
                 "utils.h",
                 "steel/gemm/gemm.h",
@@ -115,6 +210,25 @@ impl Family {
                 "steel/gemm/gemm.h",
                 "steel/gemm/kernels/steel_gemm_splitk.h",
             ],
+        }
+    }
+}
+
+impl Family {
+    /// rheon's own source.
+    const fn own(self) -> &'static str {
+        match self {
+            Self::Elementwise => include_str!("../kernels/elementwise.metal"),
+            Self::Norm => include_str!("../kernels/rms_norm.metal"),
+            Self::Quantized | Self::SplitSum | Self::Vector => "",
+        }
+    }
+
+    /// Whether the kernels divide their work by the width of a SIMD group.
+    const fn needs_simd(self) -> bool {
+        match self {
+            Self::Quantized | Self::SplitSum | Self::Vector | Self::Norm => true,
+            Self::Elementwise => false,
         }
     }
 }
@@ -144,6 +258,7 @@ impl Kernel {
         for root in self.family.roots() {
             include(root, &mut included, &mut source)?;
         }
+        source.push_str(self.family.own());
         writeln!(
             source,
             "\ntemplate [[host_name(\"{NAME}\")]] [[kernel]] decltype({self}) {self};"
@@ -241,8 +356,7 @@ impl Kernels {
             .device
             .newComputePipelineStateWithFunction_error(&function)
             .map_err(|e| failed(&e.localizedDescription()))?;
-        // MLX's kernels divide their work by this width.
-        if pipeline.threadExecutionWidth() != SIMD {
+        if kernel.family.needs_simd() && pipeline.threadExecutionWidth() != SIMD {
             return Err(Error::Unsupported("GPUs whose SIMD groups aren't 32 wide"));
         }
         Ok(pipeline)
@@ -253,7 +367,7 @@ impl Kernels {
 mod tests {
     use std::process::Command;
 
-    use super::{Family, HEADERS, Kernel, PATCHES};
+    use super::{Family, HEADERS, Kernel};
 
     #[test]
     fn vendored_files_match_their_checksums() {
@@ -288,11 +402,18 @@ mod tests {
         ] {
             assert_eq!(source.matches(fixed).count(), 1, "{fixed}");
         }
-        for patch in PATCHES {
-            assert_ne!(patch.old, patch.new);
-            assert_eq!(source.matches(patch.old).count(), 0, "{}", patch.old);
-            assert_eq!(source.matches(patch.new).count(), 1, "{}", patch.new);
+        let kernel = Kernel::new(Family::Vector, "some_kernel", &["float".into()]);
+        let source = kernel.source().unwrap();
+        for fixed in [
+            "const int first_row = out_row;\n    out_row = ",
+            "} else if (out_row + tm >= first_row) {\n          out_vec[out_row + tm] =",
+            "const int first_col = out_col;\n",
+            "} else if (out_col + j >= first_col) {\n          out_vec[out_col + j] =",
+            "      threadgroup_barrier(mem_flags::mem_threadgroup);\n\n      if (thrN == 0) {\n        if (sgN == 0)",
+        ] {
+            assert_eq!(source.matches(fixed).count(), 1, "{fixed}");
         }
+        assert!(!source.contains("Adding a threadgroup_barrier improves"));
     }
 
     #[test]

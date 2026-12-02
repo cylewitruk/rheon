@@ -5,17 +5,14 @@
 
 use std::{fmt, sync::Arc};
 
-use rheon_core::{
-    DType, Error, HostMatrix as _, Result, TensorDesc, TensorView, WeightArithmetic,
-    backend::DeviceBuffer as _,
-};
-use rheon_layers_base::Linear;
+use rheon_core::{DType, Error, HostMatrix as _, Result, TensorDesc, TensorView, WeightArithmetic};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
 
 use crate::{
     Backend, Batch, Buffer,
     access::Use,
-    dispatch::{Dispatch, Grid},
+    base::{self, Launch, Matrix, Scalar, Size, constant, view},
+    dispatch::{Arguments, Dispatch, Grid},
     kernels::{Family, Kernel},
     memory::{Allocation, View},
     queue::{Command, Step},
@@ -23,7 +20,7 @@ use crate::{
 
 /// A quantized matrix on the device.
 #[derive(Debug)]
-pub struct Matrix {
+pub struct Quantized {
     weight: View,
     scales: View,
     biases: View,
@@ -37,51 +34,6 @@ struct Shape {
     cols: usize,
     params: AffineParams,
     scalar: Scalar,
-}
-
-/// The type of scales and activations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Scalar {
-    F32,
-    Bf16,
-}
-
-impl Scalar {
-    fn new(dtype: DType) -> Result<Self> {
-        match dtype {
-            DType::F32 => Ok(Self::F32),
-            DType::BF16 => Ok(Self::Bf16),
-            _ => Err(Error::Unsupported(
-                "scales or activations other than f32 and bf16 on Metal",
-            )),
-        }
-    }
-}
-
-/// The type's name in Metal.
-impl fmt::Display for Scalar {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::F32 => "float",
-            Self::Bf16 => "bfloat16_t",
-        })
-    }
-}
-
-/// Inputs and outputs of a product, and how many rows it has.
-#[derive(Clone, Copy, Debug)]
-struct Size {
-    rows: usize,
-    inputs: usize,
-    outputs: usize,
-}
-
-/// A kernel and how it is launched.
-#[derive(Debug, PartialEq, Eq)]
-struct Launch {
-    kernel: Kernel,
-    groups: [usize; 3],
-    group: [usize; 3],
 }
 
 /// How a rounded forward product is computed.
@@ -142,7 +94,7 @@ impl Shape {
         if self.is_quad() {
             return Launch {
                 kernel: self.kernel("affine_qmv_quad", [&self.cols, &false]),
-                groups: [rows, outputs.div_ceil(QUAD), 1],
+                grid: Grid::Groups([rows, outputs.div_ceil(QUAD), 1]),
                 group: [32, 1, 1],
             };
         }
@@ -153,7 +105,7 @@ impl Shape {
         };
         Launch {
             kernel: self.kernel(template, [&false, &partial]),
-            groups: [rows, outputs.div_ceil(8), 1],
+            grid: Grid::Groups([rows, outputs.div_ceil(8), 1]),
             group: [32, 2, 1],
         }
     }
@@ -162,7 +114,7 @@ impl Shape {
     fn transposed_stored(&self, rows: usize) -> Launch {
         Launch {
             kernel: self.kernel("affine_qvm", [&false]),
-            groups: [rows, self.cols.div_ceil(64), 1],
+            grid: Grid::Groups([rows, self.cols.div_ceil(64), 1]),
             group: [32, 2, 1],
         }
     }
@@ -173,7 +125,7 @@ impl Shape {
         let aligned = self.rows.is_multiple_of(32);
         let launch = |kernel, parts| Launch {
             kernel,
-            groups: [tiles[0], tiles[1], parts],
+            grid: Grid::Groups([tiles[0], tiles[1], parts]),
             group: [32, 2, 2],
         };
         match parts(tiles, self.cols, self.params.group_size()) {
@@ -189,31 +141,15 @@ impl Shape {
     fn transposed_rounded(&self, rows: usize) -> Launch {
         Launch {
             kernel: self.kernel("affine_qmm_n", [&false]),
-            groups: [self.cols.div_ceil(32), rows.div_ceil(32), 1],
+            grid: Grid::Groups([self.cols.div_ceil(32), rows.div_ceil(32), 1]),
             group: [32, 2, 2],
         }
     }
 
-    /// Checks that the offsets that kernels compute in 32 bits fit: into the packed weights, the widest of the matrix's
-    /// tensors, and into the inputs and outputs, each up to a kernel's next block.
+    /// Checks that the offsets that kernels compute in 32 bits fit.
     fn check_offsets(&self, size: Size) -> Result<()> {
-        let bits = [
-            (self.rows, self.cols, usize::from(self.params.bits())),
-            (size.rows, size.inputs, 8),
-            (size.rows, size.outputs, 8),
-        ];
-        for (rows, width, bits) in bits {
-            let end = rows
-                .checked_next_multiple_of(QUAD)
-                .and_then(|rows| rows.checked_mul(width))
-                .and_then(|values| values.checked_mul(bits));
-            if end.is_none_or(|end| i32::try_from(end / 8).is_err()) {
-                return Err(Error::Unsupported(
-                    "products past 2^31 bytes of weights, or values, on Metal",
-                ));
-            }
-        }
-        Ok(())
+        let bits = self.cols.checked_mul(usize::from(self.params.bits()));
+        size.check_offsets(self.rows, bits)
     }
 
     /// Checks that this backend can use the weights that `arithmetic` names, with activations of type `dtype`.
@@ -243,244 +179,265 @@ fn parts([across, down]: [usize; 2], inputs: usize, group_size: usize) -> usize 
         .unwrap_or(1)
 }
 
-impl Backend {
-    fn quantized(
-        &self,
-        tensors: [&TensorView<'_>; 3],
-        params: AffineParams,
-        claimed: [usize; 2],
-    ) -> Result<Matrix> {
-        let [weight, scales, biases] = tensors;
-        let [rows, cols] = params.shape(weight.desc(), scales.desc(), biases.desc())?;
-        if [rows, cols] != claimed {
-            return Err(Error::Shape(format!(
-                "the tensors of a [{rows}, {cols}] matrix, as {claimed:?}"
-            )));
-        }
-        let shape = Shape {
-            rows,
-            cols,
-            params,
-            scalar: Scalar::new(scales.desc().dtype)?,
-        };
-        let padding = shape.padding() * (scales.desc().byte_len() / rows);
-        let copy = |tensor: &TensorView<'_>, padding: usize| -> Result<View> {
-            let bytes = tensor.bytes();
-            let allocation = Allocation::new(&self.device, bytes.len() + padding)?;
-            allocation.write(0, bytes)?;
-            Ok(View::from(Arc::new(allocation)))
-        };
-        Ok(Matrix {
-            weight: copy(weight, 0)?,
-            scales: copy(scales, padding)?,
-            biases: copy(biases, padding)?,
-            shape,
-        })
+fn quantized(
+    backend: &Backend,
+    tensors: [&TensorView<'_>; 3],
+    params: AffineParams,
+    claimed: [usize; 2],
+) -> Result<Quantized> {
+    let [weight, scales, biases] = tensors;
+    let [rows, cols] = params.shape(weight.desc(), scales.desc(), biases.desc())?;
+    if [rows, cols] != claimed {
+        return Err(Error::Shape(format!(
+            "the tensors of a [{rows}, {cols}] matrix, as {claimed:?}"
+        )));
     }
-}
-
-impl Linear<Affine> for Backend {
-    type Matrix = Matrix;
-
-    fn matrix(&self, tensors: &AffineTensors<'_>) -> Result<Matrix> {
-        match tensors {
-            AffineTensors::Quantized {
-                weight,
-                scales,
-                biases,
-                params,
-                ..
-            } => self.quantized([weight, scales, biases], *params, tensors.shape()),
-            AffineTensors::Dense(_) => Err(Error::Unsupported(
-                "matrices that aren't quantized on Metal",
-            )),
-        }
-    }
-
-    fn matmul(
-        &self,
-        batch: &mut Batch,
-        dtype: DType,
-        arithmetic: WeightArithmetic,
-        matrix: &Matrix,
-        x: &Buffer,
-        out: &mut Buffer,
-    ) -> Result<()> {
-        let shape = &matrix.shape;
-        let size = size(dtype, [shape.cols, shape.rows], x, out)?;
-        shape.check(dtype, arithmetic)?;
-        shape.check_offsets(size)?;
-        match arithmetic {
-            WeightArithmetic::Stored => {
-                let launch = shape.forward_stored(size.rows);
-                self.vectors(batch, &launch, matrix, x, out, size)
-            }
-            WeightArithmetic::Rounded => match shape.forward_rounded(size.rows) {
-                Rounded::Whole(launch) => self.rows(batch, &launch, matrix, x, out, size),
-                Rounded::Split { parts, count } => {
-                    self.split(batch, &parts, count, matrix, x, out, size)
-                }
-            },
-        }
-    }
-
-    fn matmul_transposed(
-        &self,
-        batch: &mut Batch,
-        dtype: DType,
-        arithmetic: WeightArithmetic,
-        matrix: &Matrix,
-        x: &Buffer,
-        out: &mut Buffer,
-    ) -> Result<()> {
-        let shape = &matrix.shape;
-        let size = size(dtype, [shape.rows, shape.cols], x, out)?;
-        shape.check(dtype, arithmetic)?;
-        shape.check_offsets(size)?;
-        match arithmetic {
-            WeightArithmetic::Stored => {
-                let launch = shape.transposed_stored(size.rows);
-                self.vectors(batch, &launch, matrix, x, out, size)
-            }
-            WeightArithmetic::Rounded => {
-                let launch = shape.transposed_rounded(size.rows);
-                self.rows(batch, &launch, matrix, x, out, size)
-            }
-        }
-    }
-}
-
-/// The size of a product of `[inputs, outputs]` from `x` to `out`. Fails unless both buffers hold as many rows.
-fn size(dtype: DType, [inputs, outputs]: [usize; 2], x: &Buffer, out: &Buffer) -> Result<Size> {
-    let rows = TensorDesc::count_rows(dtype, inputs, x.byte_len())?;
-    TensorDesc::new(dtype, [rows, outputs]).check_bytes(out.byte_len())?;
-    Ok(Size {
+    let shape = Shape {
         rows,
-        inputs,
-        outputs,
+        cols,
+        params,
+        scalar: Scalar::new(scales.desc().dtype)?,
+    };
+    let padding = shape.padding() * (scales.desc().byte_len() / rows);
+    Ok(Quantized {
+        weight: base::copy(backend, weight, 0)?,
+        scales: base::copy(backend, scales, padding)?,
+        biases: base::copy(backend, biases, padding)?,
+        shape,
     })
 }
 
-fn constant(value: usize) -> Result<i32> {
-    i32::try_from(value).map_err(|_| Error::Shape(format!("{value} is too large for a kernel")))
+matrix_families!(
+    Affine,
+    |backend, tensors| match tensors {
+        AffineTensors::Quantized {
+            weight,
+            scales,
+            biases,
+            params,
+            ..
+        } => {
+            let matrix = quantized(backend, [weight, scales, biases], *params, tensors.shape())?;
+            Ok(Matrix::from(matrix))
+        }
+        AffineTensors::Dense(matrix) => base::dense(backend, matrix),
+    },
+    |_matrix| Ok::<(), Error>(())
+);
+
+/// A product with a quantized matrix.
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
+pub fn product(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    transposed: bool,
+    matrix: &Quantized,
+    x: &Buffer,
+    out: &Buffer,
+) -> Result<()> {
+    let shape = &matrix.shape;
+    let ends = if transposed {
+        [shape.rows, shape.cols]
+    } else {
+        [shape.cols, shape.rows]
+    };
+    let size = Size::new(dtype, ends, x, out)?;
+    shape.check(dtype, arithmetic)?;
+    shape.check_offsets(size)?;
+    match (transposed, arithmetic) {
+        (false, WeightArithmetic::Stored) => {
+            let launch = shape.forward_stored(size.rows);
+            vectors(backend, batch, &launch, matrix, x, out, size)
+        }
+        (false, WeightArithmetic::Rounded) => match shape.forward_rounded(size.rows) {
+            Rounded::Whole(launch) => rows(backend, batch, &launch, matrix, x, out, size),
+            Rounded::Split { parts, count } => {
+                split(backend, batch, &parts, count, matrix, x, out, size)
+            }
+        },
+        (true, WeightArithmetic::Stored) => {
+            let launch = shape.transposed_stored(size.rows);
+            vectors(backend, batch, &launch, matrix, x, out, size)
+        }
+        (true, WeightArithmetic::Rounded) => {
+            let launch = shape.transposed_rounded(size.rows);
+            rows(backend, batch, &launch, matrix, x, out, size)
+        }
+    }
 }
 
-impl Matrix {
+/// An embedding from a quantized matrix.
+pub fn embed(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    matrix: &Quantized,
+    tokens: &Buffer,
+    out: &Buffer,
+) -> Result<()> {
+    let Shape {
+        rows,
+        cols,
+        params,
+        scalar,
+    } = matrix.shape;
+    let kernel = Kernel::new(
+        Family::Elementwise,
+        "embed_affine",
+        &[
+            scalar.to_string(),
+            Scalar::new(dtype)?.to_string(),
+            params.group_size().to_string(),
+            params.bits().to_string(),
+        ],
+    );
+    let arguments = |tokens, out, width| {
+        Arguments::in_order(
+            [
+                (matrix.weight.clone(), Use::Read),
+                (matrix.scales.clone(), Use::Read),
+                (matrix.biases.clone(), Use::Read),
+                (tokens, Use::Read),
+                (out, Use::Write),
+            ],
+            [width],
+        )
+    };
+    // SAFETY: the kernel reads row `token` of the matrix, and writes the rows of `out`, whose size is checked.
+    unsafe {
+        base::embedding(
+            backend,
+            batch,
+            dtype,
+            [rows, cols],
+            kernel,
+            tokens,
+            out,
+            arguments,
+        )
+    }
+}
+
+impl Quantized {
     /// The buffers that every kernel takes.
     fn buffers(&self, x: &Buffer, out: View) -> [(View, Use); 5] {
         [
             (self.weight.clone(), Use::Read),
             (self.scales.clone(), Use::Read),
             (self.biases.clone(), Use::Read),
-            (View::from(Arc::clone(&x.0)), Use::Read),
+            (view(x), Use::Read),
             (out, Use::Write),
         ]
     }
 }
 
-impl Backend {
-    /// A kernel that takes the inputs and outputs of a row.
-    fn vectors(
-        &self,
-        batch: &mut Batch,
-        launch: &Launch,
-        matrix: &Matrix,
-        x: &Buffer,
-        out: &Buffer,
-        size: Size,
-    ) -> Result<()> {
-        let constants = [constant(size.inputs)?, constant(size.outputs)?];
-        let buffers = matrix.buffers(x, View::from(Arc::clone(&out.0)));
-        self.launch(batch, launch, buffers, constants)
-    }
+/// A kernel that takes the inputs and outputs of a row.
+fn vectors(
+    backend: &Backend,
+    batch: &mut Batch,
+    launch: &Launch,
+    matrix: &Quantized,
+    x: &Buffer,
+    out: &Buffer,
+    size: Size,
+) -> Result<()> {
+    let constants = [constant(size.inputs)?, constant(size.outputs)?];
+    run(
+        backend,
+        batch,
+        launch,
+        matrix.buffers(x, view(out)),
+        constants,
+    )
+}
 
-    /// A kernel that also takes the number of rows.
-    fn rows(
-        &self,
-        batch: &mut Batch,
-        launch: &Launch,
-        matrix: &Matrix,
-        x: &Buffer,
-        out: &Buffer,
-        size: Size,
-    ) -> Result<()> {
-        let constants = [
-            constant(size.inputs)?,
-            constant(size.outputs)?,
-            constant(size.rows)?,
-        ];
-        let buffers = matrix.buffers(x, View::from(Arc::clone(&out.0)));
-        self.launch(batch, launch, buffers, constants)
-    }
+/// A kernel that also takes the number of rows.
+fn rows(
+    backend: &Backend,
+    batch: &mut Batch,
+    launch: &Launch,
+    matrix: &Quantized,
+    x: &Buffer,
+    out: &Buffer,
+    size: Size,
+) -> Result<()> {
+    let constants = [
+        constant(size.inputs)?,
+        constant(size.outputs)?,
+        constant(size.rows)?,
+    ];
+    run(
+        backend,
+        batch,
+        launch,
+        matrix.buffers(x, view(out)),
+        constants,
+    )
+}
 
-    /// A product in `count` parts, added in `f32` and rounded once.
-    #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
-    fn split(
-        &self,
-        batch: &mut Batch,
-        launch: &Launch,
-        count: usize,
-        matrix: &Matrix,
-        x: &Buffer,
-        out: &Buffer,
-        size: Size,
-    ) -> Result<()> {
-        let values = size.rows * size.outputs;
-        let desc = TensorDesc::new(DType::F32, [count, values]);
-        let sums = View::from(Arc::new(Allocation::for_desc(&self.device, &desc)?));
-        let [stride, outputs, parts] = [values, size.outputs, count].map(constant);
-        let (stride, outputs, parts) = (stride?, outputs?, parts?);
-        let constants = [
-            constant(size.inputs)?,
-            outputs,
-            constant(size.rows)?,
-            constant(size.inputs / count)?,
-            stride,
-        ];
-        let sum = self.kernels.get(Kernel::new(
-            Family::SplitSum,
-            "gemm_splitk_accum",
-            &[Scalar::F32, matrix.shape.scalar].map(|scalar| scalar.to_string()),
-        ))?;
-        self.launch(batch, launch, matrix.buffers(x, sums.clone()), constants)?;
-        // SAFETY: the kernel reads `count` values and writes one per thread of the grid, within both buffers.
-        let dispatch = unsafe {
-            Dispatch::new(
-                sum,
-                [
-                    (sums, Use::Read),
-                    (View::from(Arc::clone(&out.0)), Use::Write),
-                ],
-                [parts, stride, outputs],
-                Grid::Threads([size.outputs, size.rows, 1]),
-                [size.outputs.min(32), 1, 1],
-            )
-        };
-        batch.steps.push(Step::Run(Command::Dispatch(dispatch)));
-        Ok(())
-    }
+/// A product in `count` parts, added in `f32` and rounded once.
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
+fn split(
+    backend: &Backend,
+    batch: &mut Batch,
+    launch: &Launch,
+    count: usize,
+    matrix: &Quantized,
+    x: &Buffer,
+    out: &Buffer,
+    size: Size,
+) -> Result<()> {
+    let values = size.rows * size.outputs;
+    let desc = TensorDesc::new(DType::F32, [count, values]);
+    let sums = View::from(Arc::new(Allocation::for_desc(&backend.device, &desc)?));
+    let [stride, outputs, parts] = [values, size.outputs, count].map(constant);
+    let (stride, outputs, parts) = (stride?, outputs?, parts?);
+    let constants = [
+        constant(size.inputs)?,
+        outputs,
+        constant(size.rows)?,
+        constant(size.inputs / count)?,
+        stride,
+    ];
+    let sum = backend.kernels.get(Kernel::new(
+        Family::SplitSum,
+        "gemm_splitk_accum",
+        &[Scalar::F32, matrix.shape.scalar].map(|scalar| scalar.to_string()),
+    ))?;
+    let buffers = [(sums.clone(), Use::Read), (view(out), Use::Write)];
+    // SAFETY: the kernel reads `count` values and writes one per thread of the grid, within both buffers.
+    let dispatch = unsafe {
+        Dispatch::new(
+            sum,
+            Arguments::in_order(buffers, [parts, stride, outputs]),
+            Grid::Threads([size.outputs, size.rows, 1]),
+            [size.outputs.min(32), 1, 1],
+        )
+    }?;
+    // Last, so that a failure leaves the batch as it was.
+    run(backend, batch, launch, matrix.buffers(x, sums), constants)?;
+    batch.steps.push(Step::Run(Command::Dispatch(dispatch)));
+    Ok(())
+}
 
-    fn launch<const N: usize>(
-        &self,
-        batch: &mut Batch,
-        launch: &Launch,
-        buffers: [(View, Use); 5],
-        constants: [i32; N],
-    ) -> Result<()> {
-        let pipeline = self.kernels.get(launch.kernel.clone())?;
-        // SAFETY: the callers size `x` and the output for the product, `Backend::quantized` pads the matrix for the one
-        // kernel that reads past it, and these kernels only write their last buffer.
-        let dispatch = unsafe {
-            Dispatch::new(
-                pipeline,
-                buffers,
-                constants,
-                Grid::Groups(launch.groups),
-                launch.group,
-            )
-        };
-        batch.steps.push(Step::Run(Command::Dispatch(dispatch)));
-        Ok(())
+fn run<const N: usize>(
+    backend: &Backend,
+    batch: &mut Batch,
+    launch: &Launch,
+    buffers: [(View, Use); 5],
+    constants: [i32; N],
+) -> Result<()> {
+    // SAFETY: the callers size `x` and the output for the product, `Backend::quantized` pads the matrix for the one
+    // kernel that reads past it, and these kernels only write their last buffer.
+    unsafe {
+        base::launch(
+            backend,
+            batch,
+            launch,
+            Arguments::in_order(buffers, constants),
+        )
     }
 }
 
@@ -493,37 +450,31 @@ mod tests {
         WeightArithmetic::{self, Rounded as RoundedWeights, Stored as StoredWeights},
         backend::DeviceBuffer as _,
     };
-    use rheon_layers_base::Linear as _;
 
     use super::{
-        Affine, AffineParams, AffineTensors, Backend, Buffer, Command, Error, Matrix, Result,
-        Rounded, Scalar, Shape, Size, Step, Use, View, parts,
+        AffineParams, Backend, Batch, Buffer, Command, Error, Grid, Quantized, Result, Rounded,
+        Scalar, Shape, Size, Step, Use, View, parts, product, quantized,
     };
-    use crate::Batch;
 
     /// A `bf16` matrix of zeros, at 4 bits in groups of 64.
-    fn zeros(backend: &Backend, [rows, cols]: [usize; 2]) -> Matrix {
+    fn zeros(backend: &Backend, [rows, cols]: [usize; 2]) -> Quantized {
         let (words, groups) = (vec![0; rows * cols / 2], vec![0; rows * cols / 32]);
         let view = |dtype, width, bytes| {
             TensorView::new(TensorDesc::new(dtype, [rows, width]), bytes).unwrap()
         };
-        <Backend as rheon_layers_base::Linear<Affine>>::matrix(
-            backend,
-            &AffineTensors::Quantized {
-                shape: [rows, cols],
-                weight: view(DType::U32, cols / 8, words.as_slice()),
-                scales: view(DType::BF16, cols / 64, groups.as_slice()),
-                biases: view(DType::BF16, cols / 64, groups.as_slice()),
-                params: AffineParams::new(4, 64).unwrap(),
-            },
-        )
-        .unwrap()
+        let (weight, scales, biases) = (
+            view(DType::U32, cols / 8, words.as_slice()),
+            view(DType::BF16, cols / 64, groups.as_slice()),
+            view(DType::BF16, cols / 64, groups.as_slice()),
+        );
+        let params = AffineParams::new(4, 64).unwrap();
+        quantized(backend, [&weight, &scales, &biases], params, [rows, cols]).unwrap()
     }
 
     /// Records a product of `rows` rows, and returns what it recorded with its buffers.
     fn record(
         backend: &Backend,
-        matrix: &Matrix,
+        matrix: &Quantized,
         forward: bool,
         arithmetic: WeightArithmetic,
         rows: usize,
@@ -538,18 +489,22 @@ mod tests {
             backend.alloc(&desc).unwrap()
         };
         let (wide, narrow) = (buffer(inputs), buffer(outputs));
-        let (x, mut out) = if forward {
+        let (x, out) = if forward {
             (wide, narrow)
         } else {
             (narrow, wide)
         };
         let mut batch = backend.new_queue().unwrap().batch();
-        let dtype = DType::BF16;
-        let done = if forward {
-            backend.matmul(&mut batch, dtype, arithmetic, matrix, &x, &mut out)
-        } else {
-            backend.matmul_transposed(&mut batch, dtype, arithmetic, matrix, &x, &mut out)
-        };
+        let done = product(
+            backend,
+            &mut batch,
+            DType::BF16,
+            arithmetic,
+            !forward,
+            matrix,
+            &x,
+            &out,
+        );
         (done, batch, x, out)
     }
 
@@ -705,23 +660,22 @@ mod tests {
         let groups = |[rows, cols]: [usize; 2], calls: usize| {
             let shape = shape([rows, cols], 4);
             let whole = match shape.forward_rounded(calls) {
-                Rounded::Whole(launch) | Rounded::Split { parts: launch, .. } => launch.groups,
+                Rounded::Whole(launch) | Rounded::Split { parts: launch, .. } => launch,
             };
-            [
-                shape.forward_stored(calls).groups,
-                shape.transposed_stored(calls).groups,
-                [whole[0], whole[1], 1],
-                shape.transposed_rounded(calls).groups,
-            ]
+            let launches = [
+                shape.forward_stored(calls),
+                shape.transposed_stored(calls),
+                whole,
+                shape.transposed_rounded(calls),
+            ];
+            // The last of a split product's three is its parts.
+            launches.map(|launch| match launch.grid {
+                Grid::Groups([across, down, _]) => [across, down],
+                Grid::Threads(_) => panic!("{launch:?}"),
+            })
         };
-        assert_eq!(
-            groups([65, 128], 33),
-            [[33, 2, 1], [33, 2, 1], [3, 2, 1], [4, 2, 1]]
-        );
-        assert_eq!(
-            groups([65, 96], 32),
-            [[32, 9, 1], [32, 2, 1], [3, 1, 1], [3, 1, 1]]
-        );
+        assert_eq!(groups([65, 128], 33), [[33, 2], [33, 2], [3, 2], [4, 2]]);
+        assert_eq!(groups([65, 96], 32), [[32, 9], [32, 2], [3, 1], [3, 1]]);
     }
 
     #[test]

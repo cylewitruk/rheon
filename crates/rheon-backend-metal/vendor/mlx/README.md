@@ -7,10 +7,17 @@ Headers from [MLX](https://github.com/ml-explore/mlx) 0.32.4, commit `36969c0943
 To update, copy the same files from another release, update the version, commit and checksums here, and run the byte
 fixtures again.
 
-rheon applies two small patches when it loads `quantized.h` (`PATCHES` in `src/kernels.rs`), where the code isn't defined.
-Neither changes an answer:
+rheon applies small patches when it loads these headers (`PATCHES` in `src/kernels.rs`), where the code isn't defined. None
+changes an answer. In `quantized.h`:
 
 - `qmv_impl`, with outputs that aren't a multiple of 4, has two SIMD groups write the same values to the same places. Now
   each output has one writer.
 - `qvm_impl`, with inputs that aren't a multiple of 32, gives lanes without an input uninitialized weights, then multiplies
   them by zero. Now they start at zero.
+
+In `gemv.h`:
+
+- Both kernels move a partial tile of outputs back and store all of it. Now each output has one writer.
+- `GEMVKernel` adds across SIMD groups after a barrier that only some threads reach, and that doesn't cover the memory they
+  share. Now all threads reach it, and it does.
+- `GEMVTKernel` has a barrier in its loop, for speed, that a partial group skips. Now it has none.

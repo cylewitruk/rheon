@@ -10,7 +10,7 @@ use rheon_core::{
     TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
-use rheon_layers_base::Linear as _;
+use rheon_layers_base::Linear;
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
 
@@ -80,7 +80,7 @@ fn case<'a>(file: &'a File, name: &str) -> AffineTensors<'a> {
 }
 
 fn matrix(backend: &Backend, tensors: &AffineTensors<'_>) -> Matrix {
-    <Backend as rheon_layers_base::Linear<Affine>>::matrix(backend, tensors).unwrap()
+    Linear::<Affine>::matrix(backend, tensors).unwrap()
 }
 
 /// A product of the rows `x`, whose type is the activations'.
@@ -105,8 +105,12 @@ fn product(
     let mut batch = queue.batch();
     let (batch_, matrix_, out_) = (&mut batch, &matrix, &mut out);
     match direction {
-        Forward => backend.matmul(batch_, dtype, arithmetic, matrix_, &input, out_),
-        Transposed => backend.matmul_transposed(batch_, dtype, arithmetic, matrix_, &input, out_),
+        Forward => {
+            Linear::<Affine>::matmul(backend, batch_, dtype, arithmetic, matrix_, &input, out_)
+        }
+        Transposed => Linear::<Affine>::matmul_transposed(
+            backend, batch_, dtype, arithmetic, matrix_, &input, out_,
+        ),
     }
     .unwrap();
     queue.commit(batch).wait_host().unwrap();
@@ -340,9 +344,7 @@ fn matrices_must_be_as_claimed() {
     let backend = Backend::new().unwrap();
     let file = open(MLX);
     let name = "24x512.4.64.bf16";
-    let upload = |tensors: &AffineTensors<'_>| {
-        <Backend as rheon_layers_base::Linear<Affine>>::matrix(&backend, tensors)
-    };
+    let upload = |tensors: &AffineTensors<'_>| Linear::<Affine>::matrix(&backend, tensors);
     let get = |part: &str| file.get(&format!("{name}.{part}")).unwrap();
     let with = |shape, weight, scales, biases| AffineTensors::Quantized {
         shape,
@@ -444,25 +446,44 @@ fn unsupported_products_fail_and_record_nothing() {
         (&f32, DType::F32, Rounded),
     ] {
         let (wide, mut narrow) = (buffer(dtype, 512), buffer(dtype, 24));
-        let got = backend.matmul(&mut batch, dtype, arithmetic, matrix, &wide, &mut narrow);
+        let got = Linear::<Affine>::matmul(
+            &backend,
+            &mut batch,
+            dtype,
+            arithmetic,
+            matrix,
+            &wide,
+            &mut narrow,
+        );
         assert_matches!(got, Err(Error::Unsupported(_)));
         assert!(!rheon_core::DeviceBuffer::in_use(&narrow));
         let (narrow, mut wide) = (buffer(dtype, 24), buffer(dtype, 512));
-        let got =
-            backend.matmul_transposed(&mut batch, dtype, arithmetic, matrix, &narrow, &mut wide);
+        let got = Linear::<Affine>::matmul_transposed(
+            &backend, &mut batch, dtype, arithmetic, matrix, &narrow, &mut wide,
+        );
         assert_matches!(got, Err(Error::Unsupported(_)));
     }
     // Buffers that don't fit, in both directions.
     let (x, mut out) = (buffer(DType::BF16, 512), buffer(DType::BF16, 23));
-    let got = backend.matmul(&mut batch, DType::BF16, Stored, &bf16, &x, &mut out);
+    let got = Linear::<Affine>::matmul(
+        &backend,
+        &mut batch,
+        DType::BF16,
+        Stored,
+        &bf16,
+        &x,
+        &mut out,
+    );
     assert_matches!(got, Err(Error::Shape(_)));
     let (x, mut out) = (buffer(DType::BF16, 23), buffer(DType::BF16, 512));
-    let got = backend.matmul_transposed(&mut batch, DType::BF16, Stored, &bf16, &x, &mut out);
+    let got = Linear::<Affine>::matmul_transposed(
+        &backend,
+        &mut batch,
+        DType::BF16,
+        Stored,
+        &bf16,
+        &x,
+        &mut out,
+    );
     assert_matches!(got, Err(Error::Shape(_)));
-
-    let values = [0; 8];
-    let dense = TensorView::new(TensorDesc::new(DType::BF16, [2, 2]), &values).unwrap();
-    let dense = AffineTensors::Dense(rheon_core::DenseMatrix::new(dense).unwrap());
-    let got = <Backend as rheon_layers_base::Linear<Affine>>::matrix(&backend, &dense);
-    assert_matches!(got, Err(Error::Unsupported(_)));
 }

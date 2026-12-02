@@ -7,7 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-quant-mlx = ["dep:rheon-layers-base", "dep:rheon-quant-mlx"]
+base = ["dep:rheon-layers-base"]
+quant-mlx = ["base", "dep:rheon-quant-mlx"]
 
 [dependencies]
 rheon-core.workspace = true
@@ -39,6 +40,10 @@ objc2-metal = { workspace = true, features = [
 half.workspace = true
 rheon-experts.workspace = true
 rheon-weights-safetensors.workspace = true
+
+[[test]]
+name = "base"
+required-features = ["quant-mlx"]
 
 [[test]]
 name = "affine"

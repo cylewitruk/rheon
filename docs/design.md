@@ -4,7 +4,7 @@ Status: draft, revised 2026-12-02: rheon is a hardware- and model-agnostic engin
 verified against a reference prototype by comparing outputs for the same inputs. Phase 0 (workspace scaffold) is
 implemented. Phase 2 is under way: the core contracts, the layer families, `arch-glm5`, on-demand experts and the CPU
 backend are in place, tested on small made-up models. A real checkpoint hasn't been run yet. The Metal
-backend has its memory, queues and quantized products (pieces 1 and 2 of its [build order](#build-order)).
+backend has its memory, queues and the `base` families (pieces 1 to 3 of its [build order](#build-order)).
 
 ## Goals
 
@@ -1038,6 +1038,59 @@ Each piece ends with fixtures that its outputs must match, then review. Later pi
 - *Where they run.* Kernel selection, checksums, argument checks and completions from the host need no GPU. The rest do, and
   fail rather than skip without one. Byte fixtures were made on one GPU generation, so a host of another may need its own;
   CI's runner hasn't been tried.
+
+### Piece 3: the rest of `base`
+
+The `base` feature holds these families; `quant-mlx` turns it on.
+
+- **Unquantized matrices.** `Matrix` holds either kind, and `Linear<Dense>` uses the same type. Weights are `bf16` or `f32`,
+  and activations have the same type; other mixes are unsupported for now. `WeightArithmetic` makes no difference.
+- **Dense products** run MLX's vector kernels (`gemv.h`, vendored like the others), chosen as MLX chooses for one row:
+
+| Direction | Kernel | Blocks |
+| ---- | ---- | ---- |
+| Forward, `x · Wᵀ` | `gemv` | Up to 64 inputs; at least 16 inputs per output; other, with twice the blocks from 4096 outputs |
+| Transposed, `x · W` | `gemv_t` | By outputs (512, 2048), and for 8192 inputs with 2048 outputs |
+
+  Fewer than 4 outputs take the kernels' narrow form. Several rows are the kernel's batch, with the matrix shared, so each
+  row gets its one-row bits. `ExactLinear<Dense>` is claimed once a test shows that for each kernel form. With one output MLX
+  uses another kernel (`dot`). rheon keeps `gemv`: its rows are independent, but its bytes aren't MLX's.
+- **Patches to `gemv.h`**, as in piece 2, checked on the assembled source itself and not by the patch list:
+  - Both kernels move a partial tile of outputs back and store all of it. Each output gets one writer, its original one.
+  - Where the forward kernel adds across SIMD groups, its barrier sits in a branch that only some threads take, and doesn't
+    cover the memory they share. It becomes one that all threads reach, over threadgroup memory.
+  - The transposed kernel has a barrier in its loop, only for speed, in a branch that a partial group skips. It goes.
+- **Layout.** This matches MLX for a matrix stored as `[out, in]`. A reference that stores one the other way round runs the
+  other kernel on it, which adds in another order. The family that has such a matrix (GLM-5's pooled gate, in attention) fixes
+  that in its own piece.
+- **Our own kernels.** Embedding, addition and the norm are small kernels of rheon's, in `kernels/`, compiled with the same
+  settings.
+  - *Embedding.* Row `token` of the matrix. Quantized: an explicit `f32` `fma(scale, q, bias)`, rounded to the scales' type,
+    then to `T`. Scales are `bf16` or `f32`; `f16` ones stay unsupported on Metal. Unquantized: the stored values, rounded to `T`.
+  - *Addition.* Metal's own `a + b` in `T`, elementwise, as MLX has it.
+  - *RMS norm.* `T(weight · T(x · inverse RMS))` with `f32` weights, so a product of `bf16` values rounds once. The reduction is
+    MLX's, from `rms_norm.metal`: one pass up to 4096 values, and above that a loop over threadgroups. The sum depends on the
+    threadgroup's size, which MLX takes from its own pipeline, so rheon uses a fixed 1024, and fixtures show whether the
+    answers are the same. A pipeline that can't hold it is unsupported. The file carries MLX's notice and says what differs.
+  - *Oracles for the norm.* With `f32` weights and `bf16` rows, MLX converts everything to `f32` first, which isn't this
+    contract. So fixtures use MLX's norm with `bf16` weights, whose widened values are what a checkpoint gives. For other
+    `f32` weights, they compute the stages apart: MLX's norm without weights in `bf16`, then the product in `f32`, rounded.
+- **Tokens are checked** as [Piece 1](#piece-1-device-and-queues) says. `embed` records a check and a snapshot. The worker
+  waits for the part before it, copies the tokens, and fails the batch if one isn't a row of the matrix. The kernel reads the
+  snapshot.
+- **Launches.** `Dispatch` takes its arguments with their indices, as bytes of any size, since these kernels leave gaps and take
+  `f32` and 64-bit values. Offsets are 64-bit in rheon's kernels; `gemv`'s 32-bit ones are checked as in piece 2, over all rows
+  of the call.
+
+**Tests.**
+
+- *Bytes* against MLX on the same GPU: dense products in both directions, at each choice of blocks and just past it (so at 4095 and
+  4096 outputs), with 5 outputs, whose tiles overlap, and fewer than 4; `bf16` and `f32`; embeddings at 1, 2, 4 and 8 bits, with every group size, at halfway points, and with `f32` scales; sums; norms of 1
+  to over 4096 values, on and off a multiple of 4 and 128. Several rows are compared with one-row answers, put together.
+- *Against the CPU*, within its tolerance.
+- *Checks.* An unknown token fails its batch, and nothing after it runs. Tokens written earlier, by the same batch or the one
+  before it, are checked after that write. A token changed after its check isn't used.
+- *Rows* alone and together. *Recorded commands* say what they read and write. *Planted mistakes* for each choice above.
 
 ## Execution model
 
