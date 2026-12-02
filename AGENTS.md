@@ -1,0 +1,63 @@
+# Agent guide: rheon
+
+rheon is a hardware- and model-agnostic inference engine for large MoE models, built from composable
+capabilities. [`docs/design.md`](docs/design.md) is the source of truth; read the relevant sections before
+changing the design or the code.
+
+## Agnostic by construction
+
+- **Hardware is data.** Hosts, memory budgets, storage devices and links come from a runtime `Topology`. Never
+  hard-code the number of hosts, their roles, memory or pool sizes, ownership ratios or device names.
+- **Use role-neutral terms.** Say "the routing rank", "the owning peer", "the serving rank", not machine names or
+  fixed rank numbers. When citing a measurement, describe the hardware by public class (for example "an Apple
+  silicon host"), never by a private machine's identity.
+- **Models are crates.** No model is assumed. Architecture-specific rules (such as an MoE combine order) belong to
+  that architecture's crate and its arithmetic contract.
+- **Platform specifics stay behind portable contracts.** Metal, macOS and RDMA details live in backend and
+  transport crates; core traits don't know about them.
+- **Test beyond the first target.** Parallelism and placement tests use emulated ranks with varying counts and
+  uneven budgets, not only the configuration at hand.
+
+## Capabilities and composition
+
+- Every feature, strategy or optimization is its own crate, exporting types that plug into a slot of `Engine<…>`.
+- Structural requirements are trait bounds, with `#[diagnostic::on_unimplemented]` messages; each documented
+  invalid combination gets a compile-fail test. What depends on the actual model, hardware or configuration is
+  checked when the engine is built. Numerical claims are proven by fixtures, never by types alone.
+- Full static dispatch: no `dyn` in core, backend or tier traits.
+- In exact mode, under a fixed model, expert mask and settings, every capability must leave outputs bitwise
+  equal to the plain engine (composition invariance).
+
+## Reference implementations are evidence, not specs
+
+Other engines and prototypes inform rheon in three ways: which capabilities are worth building (from measured
+effects), reference outputs for the same inputs, and performance baselines.
+
+- **Don't couple to them.** No ported structure, no shared wire protocols, file or checkpoint formats, and no
+  interfaces shaped after another engine's quirks or hardware.
+- **Verify before you use.** Docs, briefs and other agents' summaries are claims. Check numbers against primary
+  sources (measurement logs, code) before relying on them, and record each number with its workload and source
+  revision.
+- **Translate into generic terms.** "Host A waits for host B" becomes "the routing rank waits for the owning peer";
+  "host B's cache is N GiB" becomes "expert-cache budgets are unequal". Keep the finding, drop the shape.
+- **Adopt proven capabilities only.** A capability is built once a reference has shown it exact and measured its
+  effect.
+- **Keep private details out of this repository.** It is public: don't name private projects, machines, paths,
+  run names or workloads in code, docs or commit messages.
+
+## Exactness
+
+- Bitwise equal to a frozen reference run for the same model, weights, expert mask, inputs and settings.
+- Each architecture's arithmetic contract (its reduction order, and rules such as fixed kernel shapes, no
+  reductions split across hosts, or tensor parallelism only by output columns) is what exact mode must preserve;
+  see [`docs/design.md`](docs/design.md#exactness).
+
+## Working in this repo
+
+- Toolchain pinned in `rust-toolchain.toml`. Run tests with `cargo nextest run`; CI also runs `cargo fmt --check`,
+  `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test --doc` (doctests hold the
+  compile-fail checks).
+- Design changes go into `docs/design.md` first and are reviewed until clean before implementation.
+- Hardware runs need exclusive use of the hosts and links: coordinate first, verify the live path early, and abort
+  fast on a wrong one.
+- Commits: single-line conventional commits; pull requests are squash-merged. No AI attribution lines.

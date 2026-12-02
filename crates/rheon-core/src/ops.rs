@@ -11,7 +11,7 @@ use crate::{Backend, DType, DeviceBuffer as _, Error, Lease, QuantFormat, Result
 /// Top-k routing for one token, in pick order.
 ///
 /// Combination order is fixed for exactness: contributions are added in ascending expert id, ties by pick
-/// position, matching `dmlx-engine`'s combine kernel. The router breaks score ties by lower expert id.
+/// position, as GLM-5's arithmetic contract requires. The router breaks score ties by lower expert id.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Routing {
     /// Selected expert ids.
