@@ -4,7 +4,7 @@
 use serde::de::DeserializeOwned;
 
 use crate::{
-    Backend, Result,
+    Backend, QuantFormat, Result,
     ir::{Block, PlanCtx, Stage, StepPlan, StepShape},
     lower::LowerCx,
 };
@@ -20,6 +20,8 @@ pub trait Architecture<B: Backend>: Sized + Send + Sync {
     type Config: DeserializeOwned;
     /// Per-sequence KV and recurrent state.
     type State: SequenceState;
+    /// Format of the weights. Passes that lower this architecture's blocks use the same one.
+    type Quant: QuantFormat;
 
     /// Builds the plan for `shape`.
     fn plan(cfg: &Self::Config, shape: StepShape, ctx: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>>;

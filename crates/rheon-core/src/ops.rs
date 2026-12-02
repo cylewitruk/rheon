@@ -1,15 +1,14 @@
-//! Op families.
+//! Values that mixture-of-experts plan stages pass to each other.
 //!
-//! Each family is an opt-in trait with [`Backend`] as its supertrait, so a model that needs a family the
-//! backend lacks fails to compile. Composite families have default methods built from primitive ones;
-//! backends override them with fused kernels.
-//!
-//! Outputs are taken as `&mut`, so a leased expert buffer (shared, read-only) can never be an output.
+//! The op families that use them live in `rheon-layers-moe`; these are in core because the plan's
+//! [`Bound`](crate::ir::Bound) holds them.
 
-use crate::{Backend, DType, DeviceBuffer as _, Error, Lease, QuantFormat, Result, TensorDesc};
+use std::collections::BTreeMap;
 
-/// The order in which [`MoeCombine`] adds per-pick contributions. Part of an architecture's arithmetic
-/// contract: changing it changes floating-point association.
+use crate::{Error, Result};
+
+/// The order in which a row's picks are added up. Part of an architecture's arithmetic contract: changing it
+/// changes floating-point association.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CombineOrder {
     /// Ascending expert id, ties by pick position (GLM-5's contract).
@@ -19,170 +18,219 @@ pub enum CombineOrder {
     Pick,
 }
 
-/// Top-k routing for one token, in pick order, with the combine order its architecture requires.
+/// One row's picked experts, in pick order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RouteRow {
+    /// Expert ids.
+    pub ids: Vec<u16>,
+    /// Combine weight of each pick.
+    pub weights: Vec<f32>,
+}
+
+/// Top-k routing for a step: one row per token, with the combine order its architecture requires.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Routing {
-    /// Selected expert ids.
-    pub ids: Vec<u16>,
-    /// Combine weight per pick.
-    pub weights: Vec<f32>,
-    /// Order in which contributions are added; set by the architecture that produced the route.
+    /// Picks of each row.
+    pub rows: Vec<RouteRow>,
+    /// Order in which each row's picks are added; set by the architecture that produced the route.
     pub order: CombineOrder,
 }
 
 impl Routing {
-    /// Number of picks.
-    pub fn picks(&self) -> usize {
-        self.ids.len()
-    }
-
-    /// Pick positions in [combination order](Self::order).
-    pub fn combine_order(&self) -> Vec<usize> {
-        let mut order: Vec<usize> = (0..self.picks()).collect();
+    /// Pick positions of row `row` in [combine order](Self::order).
+    pub fn combine_order(&self, row: usize) -> Vec<usize> {
+        let ids = &self.rows[row].ids;
+        let mut order: Vec<usize> = (0..ids.len()).collect();
         match self.order {
-            CombineOrder::ExpertId => order.sort_by_key(|&i| (self.ids[i], i)),
+            CombineOrder::ExpertId => order.sort_by_key(|&i| (ids[i], i)),
             CombineOrder::Pick => {}
         }
         order
     }
 
-    /// Checks that ids and weights pair up.
+    /// Where each pick of the route is in `picks`, by row, then position. Fails unless `picks` holds every pick
+    /// of the route exactly once, and no others.
+    pub fn locate(&self, picks: impl IntoIterator<Item = PickId>) -> Result<Vec<Vec<usize>>> {
+        let mut found: Vec<Vec<Option<usize>>> =
+            self.rows.iter().map(|r| vec![None; r.ids.len()]).collect();
+        for (at, pick) in picks.into_iter().enumerate() {
+            let place = found
+                .get_mut(pick.row)
+                .and_then(|row| row.get_mut(pick.position));
+            match place {
+                Some(place @ None) => *place = Some(at),
+                _ => {
+                    return Err(Error::Shape(format!(
+                        "{pick:?} is not in the route, or is repeated"
+                    )));
+                }
+            }
+        }
+        found
+            .into_iter()
+            .map(|row| row.into_iter().collect())
+            .collect::<Option<_>>()
+            .ok_or_else(|| Error::Shape("not every pick of the route is covered".into()))
+    }
+
+    /// Checks that every row's ids and weights pair up.
     pub fn validate(&self) -> Result<()> {
-        if self.weights.len() == self.ids.len() {
-            Ok(())
-        } else {
-            Err(Error::Shape(format!(
+        match self.rows.iter().find(|r| r.ids.len() != r.weights.len()) {
+            None => Ok(()),
+            Some(r) => Err(Error::Shape(format!(
                 "{} route ids, {} weights",
-                self.ids.len(),
-                self.weights.len()
-            )))
+                r.ids.len(),
+                r.weights.len()
+            ))),
         }
     }
 }
 
-/// A subset of a route's picks, e.g. those one rank owns.
+/// One pick of a route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PickId {
+    /// Row of the route.
+    pub row: usize,
+    /// Position within that row's picks.
+    pub position: usize,
+}
+
+/// A subset of a route's picks with their experts, e.g. those one rank owns, by row, then position.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Picks {
-    /// Pick positions within the route.
-    pub positions: Vec<usize>,
-    /// Expert id of each pick.
-    pub ids: Vec<u16>,
+    /// Rows in the route they come from.
+    pub rows: usize,
+    /// Each pick and the expert it names.
+    pub picks: Vec<(PickId, u16)>,
 }
 
 impl Picks {
-    /// The picks of `route` whose expert ids satisfy `keep`, in pick order.
+    /// Every pick of `route`.
+    pub fn all(route: &Routing) -> Self {
+        Self::select(route, |_| true)
+    }
+
+    /// The picks of `route` whose expert ids satisfy `keep`.
     pub fn select(route: &Routing, mut keep: impl FnMut(u16) -> bool) -> Self {
-        let (positions, ids) = route
-            .ids
+        let picks = route
+            .rows
             .iter()
             .enumerate()
-            .filter(|&(_, &id)| keep(id))
-            .map(|(p, &id)| (p, id))
-            .unzip();
-        Self { positions, ids }
-    }
-}
-
-/// Per-pick outputs of routed experts, unweighted.
-pub trait MoeExperts<Q: QuantFormat>: Backend {
-    /// Encodes `experts` on `x` into `batch`. Row `i` of `out` (`experts.len()` rows, each the size of `x`)
-    /// receives expert `i`'s output. The batch waits for each expert's load and keeps its lease until the
-    /// batch completes.
-    fn moe_experts(
-        &self,
-        batch: &mut Self::Batch,
-        x: &Self::Buffer,
-        experts: Vec<Lease<Self>>,
-        out: &mut Self::Buffer,
-    ) -> Result<()>;
-}
-
-/// One set of per-pick outputs for [`MoeCombine`]: row `j` of `rows` is the output for pick `positions[j]`.
-pub struct PickRows<'a, B: Backend> {
-    /// Pick positions within the route.
-    pub positions: &'a [usize],
-    /// Per-pick outputs, one row per position.
-    pub rows: &'a B::Buffer,
-}
-
-/// Restores per-pick outputs to pick order and combines them.
-pub trait MoeCombine: Backend {
-    /// Encodes the weighted combination of `parts` into `out`, in [`Routing::combine_order`]. Together the
-    /// parts must cover every pick exactly once.
-    fn moe_combine(
-        &self,
-        batch: &mut Self::Batch,
-        route: &Routing,
-        parts: &[PickRows<'_, Self>],
-        out: &mut Self::Buffer,
-    ) -> Result<()>;
-}
-
-/// Mixture-of-experts block for weights in format `Q`: routed experts and their combination on one rank.
-pub trait MoeBlock<Q: QuantFormat>: MoeExperts<Q> + MoeCombine {
-    /// Encodes the routed experts on `x` into `batch`, writing their weighted combination to `out`.
-    /// `experts[i]` serves pick `i` of `route`.
-    ///
-    /// The default runs [`MoeExperts`] into scratch, then [`MoeCombine`]. Backends override it with a fused
-    /// kernel.
-    fn moe_block(
-        &self,
-        batch: &mut Self::Batch,
-        x: &Self::Buffer,
-        route: &Routing,
-        experts: Vec<Lease<Self>>,
-        out: &mut Self::Buffer,
-    ) -> Result<()> {
-        route.validate()?;
-        if experts.len() != route.picks() {
-            return Err(Error::Shape(format!(
-                "{} route picks, {} experts",
-                route.picks(),
-                experts.len()
-            )));
+            .flat_map(|(row, r)| {
+                let ids = r.ids.iter().enumerate();
+                ids.map(move |(position, &id)| (PickId { row, position }, id))
+            })
+            .filter(|&(_, id)| keep(id))
+            .collect();
+        Self {
+            rows: route.rows.len(),
+            picks,
         }
-        let all: Vec<usize> = (0..route.picks()).collect();
-        let mut rows = self.alloc(&TensorDesc::new(
-            DType::U8,
-            [route.picks() * out.byte_len()],
-        ))?;
-        self.moe_experts(batch, x, experts, &mut rows)?;
-        self.moe_combine(
-            batch,
-            route,
-            &[PickRows {
-                positions: &all,
-                rows: &rows,
-            }],
-            out,
-        )
+    }
+
+    /// The picks each expert serves, by ascending expert id.
+    pub fn by_expert(&self) -> BTreeMap<u16, Vec<PickId>> {
+        let mut experts = BTreeMap::<_, Vec<_>>::new();
+        for &(pick, expert) in &self.picks {
+            experts.entry(expert).or_default().push(pick);
+        }
+        experts
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn route(order: CombineOrder) -> Routing {
+        let row = |ids: &[u16]| RouteRow {
+            ids: ids.to_vec(),
+            weights: vec![0.25; ids.len()],
+        };
         Routing {
-            ids: vec![7, 2, 7, 1],
-            weights: vec![0.25; 4],
+            rows: vec![row(&[7, 2, 7, 1]), row(&[2, 9])],
             order,
         }
     }
 
+    const fn pick(row: usize, position: usize) -> PickId {
+        PickId { row, position }
+    }
+
     #[test]
     fn expert_id_order_sorts_by_id_then_pick() {
-        assert_eq!(route(CombineOrder::ExpertId).combine_order(), [3, 1, 0, 2]);
+        let route = route(CombineOrder::ExpertId);
+        assert_eq!(route.combine_order(0), [3, 1, 0, 2]);
+        assert_eq!(route.combine_order(1), [0, 1]);
     }
 
     #[test]
     fn pick_order_keeps_picks_as_routed() {
-        assert_eq!(route(CombineOrder::Pick).combine_order(), [0, 1, 2, 3]);
+        assert_eq!(route(CombineOrder::Pick).combine_order(0), [0, 1, 2, 3]);
     }
 
     #[test]
     fn default_order_is_expert_id() {
         assert_eq!(Routing::default().order, CombineOrder::ExpertId);
+    }
+
+    #[test]
+    fn an_expert_serves_picks_in_several_rows() {
+        let picks = Picks::select(&route(CombineOrder::Pick), |id| id != 1);
+        assert_eq!((picks.rows, picks.picks.len()), (2, 5));
+        assert_eq!(
+            picks.by_expert().into_iter().collect::<Vec<_>>(),
+            [
+                (2, vec![pick(0, 1), pick(1, 0)]),
+                (7, vec![pick(0, 0), pick(0, 2)]),
+                (9, vec![pick(1, 1)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn picks_are_located_by_row_and_position() {
+        let route = Routing {
+            rows: vec![
+                RouteRow {
+                    ids: vec![4, 1],
+                    weights: vec![0.5; 2],
+                },
+                RouteRow::default(),
+                RouteRow {
+                    ids: vec![4],
+                    weights: vec![1.0],
+                },
+            ],
+            ..Routing::default()
+        };
+        let (a, b, c) = (pick(0, 0), pick(0, 1), pick(2, 0));
+        assert_eq!(
+            route.locate([c, b, a]).unwrap(),
+            [vec![2, 1], vec![], vec![0]]
+        );
+        for picks in [
+            &[a, b][..],
+            &[a, b, b],
+            &[a, b, c, c],
+            &[a, b, pick(1, 0)],
+            &[a, b, c, pick(3, 0)],
+        ] {
+            assert_matches!(
+                route.locate(picks.iter().copied()),
+                Err(Error::Shape(_)),
+                "{picks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn any_row_with_unpaired_weights_is_invalid() {
+        let mut route = route(CombineOrder::Pick);
+        route.validate().unwrap();
+        route.rows[1].weights.pop();
+        assert_matches!(route.validate(), Err(Error::Shape(_)));
     }
 }

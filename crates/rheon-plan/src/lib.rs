@@ -8,64 +8,115 @@
 
 pub use rheon_core::ir;
 
-use rheon_core::{Backend, Result, SequenceState, ir::StepPlan, lower::Lower};
+use rheon_core::{Architecture, Backend, QuantFormat, Result, ir::StepPlan, lower::Lower};
 
 /// A rewrite of a step plan.
 pub trait Pass<B: Backend> {
     /// Lowers the blocks this pass inserts (a [`Lower`](rheon_core::lower::Lower) for the engine's
-    /// sequence state); `()` for a pass that inserts none it must lower itself.
-    type Lower<'a>
+    /// sequence state), with weights in format `Q`; `()` for a pass that inserts none it must lower itself.
+    type Lower<'a, Q: QuantFormat>
     where
         Self: 'a;
 
     /// Rewrites `plan` in place.
     fn run(&self, plan: &mut StepPlan<B>) -> Result<()>;
 
-    /// The lowerer for the blocks this pass inserts.
-    fn lowerer(&self) -> Self::Lower<'_>;
+    /// The lowerer for the blocks this pass inserts. Engines call [`lowerer`], which takes the format from
+    /// the architecture.
+    fn lowerer<Q: QuantFormat>(&self) -> Self::Lower<'_, Q>;
 }
 
-/// The lowerer for the blocks `passes` insert, checked to lower for sequence state `S`. This is where a pass
-/// is registered with an engine, so a pass whose lowerer doesn't fit fails to compile here.
+/// A pass's lowerer that takes weights in format `Q`. One that takes any format implements it for every `Q`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` doesn't lower weights in format `{Q}`",
+    label = "this doesn't implement `Takes<{Q}>`"
+)]
+pub trait Takes<Q: QuantFormat> {}
+
+impl<Q: QuantFormat> Takes<Q> for () {}
+
+impl<Q: QuantFormat, L: Takes<Q> + ?Sized> Takes<Q> for &L {}
+
+/// Registers `passes` with architecture `A`: the lowerer for the blocks they insert, for `A`'s sequence state and
+/// weight format, so a pass can't lower a model's blocks in another format. A pass whose lowerer doesn't fit
+/// fails to compile here.
+///
+/// Here the pass always lowers dense weights, but the architecture's are in another format:
 ///
 /// ```compile_fail
-/// use rheon_backend_cpu::Backend;
-/// use rheon_core::{Result, ir::StepPlan};
-/// use rheon_plan::Pass;
+/// use rheon_core::{Architecture, Backend, Dense, QuantFormat, Result, SequenceState};
+/// use rheon_core::{ir::*, lower::{Lower, LowerCx}};
+/// use rheon_plan::{Pass, Takes};
+/// use std::marker::PhantomData;
 ///
-/// struct NoLowerer;
-/// impl Pass<Backend> for NoLowerer {
-///     type Lower<'a> = usize;
-///     fn run(&self, _plan: &mut StepPlan<Backend>) -> Result<()> {
-///         Ok(())
-///     }
-///     fn lowerer(&self) -> usize {
-///         0
-///     }
+/// struct DenseOnly;
+/// struct Lowerer<Q>(PhantomData<Q>);
+/// impl<Q: QuantFormat> Takes<Q> for Lowerer<Q> {}
+/// impl<B: Backend, S: SequenceState, Q: QuantFormat> Lower<B, S> for Lowerer<Q> {
+///     fn owns(&self, _: &Block) -> bool { false }
+///     fn lower(&self, _: &Stage, _: &mut LowerCx<'_, B, S>) -> Result<()> { Ok(()) }
 /// }
-/// let _ = rheon_plan::lowerer::<Backend, (), _>(&NoLowerer);
+/// impl<B: Backend> Pass<B> for DenseOnly {
+///     type Lower<'a, Q: QuantFormat> = Lowerer<Dense>;
+///     fn run(&self, _: &mut StepPlan<B>) -> Result<()> { Ok(()) }
+///     fn lowerer<Q: QuantFormat>(&self) -> Lowerer<Dense> { Lowerer(PhantomData) }
+/// }
+/// struct Other;
+/// impl QuantFormat for Other { const NAME: &'static str = "other"; }
+///
+/// fn register<B: Backend, A: Architecture<B, Quant = Other>>() {
+///     rheon_plan::lowerer::<B, A, _>(&DenseOnly);
+/// }
 /// ```
-pub fn lowerer<'a, B: Backend, S: SequenceState, P: Pass<B>>(passes: &'a P) -> P::Lower<'a>
+///
+/// The same pass registers with an architecture whose weights are dense:
+///
+/// ```
+/// # use rheon_core::{Architecture, Backend, Dense, QuantFormat, Result, SequenceState};
+/// # use rheon_core::{ir::*, lower::{Lower, LowerCx}};
+/// # use rheon_plan::{Pass, Takes};
+/// # use std::marker::PhantomData;
+/// # struct DenseOnly;
+/// # struct Lowerer<Q>(PhantomData<Q>);
+/// # impl<Q: QuantFormat> Takes<Q> for Lowerer<Q> {}
+/// # impl<B: Backend, S: SequenceState, Q: QuantFormat> Lower<B, S> for Lowerer<Q> {
+/// #     fn owns(&self, _: &Block) -> bool { false }
+/// #     fn lower(&self, _: &Stage, _: &mut LowerCx<'_, B, S>) -> Result<()> { Ok(()) }
+/// # }
+/// # impl<B: Backend> Pass<B> for DenseOnly {
+/// #     type Lower<'a, Q: QuantFormat> = Lowerer<Dense>;
+/// #     fn run(&self, _: &mut StepPlan<B>) -> Result<()> { Ok(()) }
+/// #     fn lowerer<Q: QuantFormat>(&self) -> Lowerer<Dense> { Lowerer(PhantomData) }
+/// # }
+/// fn register<B: Backend, A: Architecture<B, Quant = Dense>>() {
+///     rheon_plan::lowerer::<B, A, _>(&DenseOnly);
+/// }
+/// ```
+pub fn lowerer<'a, B: Backend, A: Architecture<B>, P: Pass<B>>(
+    passes: &'a P,
+) -> P::Lower<'a, A::Quant>
 where
-    P::Lower<'a>: Lower<B, S>,
+    P::Lower<'a, A::Quant>: Lower<B, A::State> + Takes<A::Quant>,
 {
-    passes.lowerer()
+    passes.lowerer::<A::Quant>()
 }
 
 impl<B: Backend> Pass<B> for () {
-    type Lower<'a> = ();
+    type Lower<'a, Q: QuantFormat> = ();
 
     fn run(&self, _plan: &mut StepPlan<B>) -> Result<()> {
         Ok(())
     }
 
-    fn lowerer(&self) -> Self::Lower<'_> {}
+    fn lowerer<Q: QuantFormat>(&self) -> Self::Lower<'_, Q> {}
 }
 
 macro_rules! impl_pass_tuple {
     ($($p:ident),+) => {
+        impl<Q: QuantFormat, $($p: Takes<Q>),+> Takes<Q> for ($($p,)+) {}
+
         impl<B: Backend, $($p: Pass<B>),+> Pass<B> for ($($p,)+) {
-            type Lower<'a> = ($($p::Lower<'a>,)+) where Self: 'a;
+            type Lower<'a, Q: QuantFormat> = ($($p::Lower<'a, Q>,)+) where Self: 'a;
 
             #[allow(non_snake_case)]
             fn run(&self, plan: &mut StepPlan<B>) -> Result<()> {
@@ -75,9 +126,9 @@ macro_rules! impl_pass_tuple {
             }
 
             #[allow(non_snake_case)]
-            fn lowerer(&self) -> Self::Lower<'_> {
+            fn lowerer<Q: QuantFormat>(&self) -> Self::Lower<'_, Q> {
                 let ($($p,)+) = self;
-                ($($p.lowerer(),)+)
+                ($($p.lowerer::<Q>(),)+)
             }
         }
     };

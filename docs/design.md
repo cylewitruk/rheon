@@ -250,22 +250,25 @@ model needs a new role in the plan (see [Step IR](#step-ir)).
   a missing one is a compile error.
 - **The model carries its quantization.** `Glm5<Q>` implements `Architecture<B>` with `type Quant = Q`, where
   `B: MoeBlock<Q>` and so on. A pass has no format of its own: registering it with an architecture builds its
-  lowerer for `A::Quant`, so the two can't disagree, even on a backend that supports several formats. A
-  compile-fail test covers a lowerer for another format.
+  lowerer for `A::Quant`, and the lowerer must say that it takes that format (`Takes<Q>`), so the two can't
+  disagree, even on a backend that supports several formats. A compile-fail test covers a pass that always lowers
+  another format.
 - **Exactness is claimed by the model.** Each `layers-*` crate has an exact form of its family (a marker that the
   implementation is deterministic and independent of batch width). `arch-glm5` implements `ExactOn<B>` for
   `Glm5<Q>` where `B` has those. Neither the backend nor the layer crate names the model, and Rust's orphan rules
-  allow it. It replaces the scaffold's `ExactKernels<A, Q>`. Fixtures still prove it.
+  allow it. Fixtures still prove it.
 - **A backend never names a model.** A fused kernel that one model needs is an override of a family's default
   method. If it spans families, the composite trait lives in one of their `layers-*` crates, with a default built
   from the parts.
 - **Values stay in core.** `Routing`, `Picks` and `CombineOrder` are what plan stages pass to each other, so they
-  stay; `MoeExperts`, `MoeCombine`, `MoeBlock` and `PickRows` move to `layers-moe`. `ops.rs` keeps only values.
-- **The MoE family handles many rows.** The scaffold's `Routing` is one token's. The move makes a route a list of
-  rows, each with its own picks, and `Picks` names them by row and position. `MoeExperts` then takes, per expert,
-  its lease and the picks it serves (an expert may serve several rows), plus the layer's `ExpertParams` (sizes,
-  activation and its clamp), which expert parallelism carries through its rewrite. `PickRows` identifies each
-  result by row and pick position.
+  stay; `MoeExperts`, `MoeCombine`, `MoeBlock` and `PickRows` are in `layers-moe`.
+- **The MoE family handles many rows.** A route is a list of rows, each with its own picks, and `Picks` names them
+  by row and position. `MoeExperts` takes, per expert, its lease and the picks it serves (an expert may serve
+  several rows), plus the layer's `ExpertParams` (element type, sizes, activation and its clamp), which expert
+  parallelism carries through its rewrite. `PickRows` identifies each result by row and pick position. Every
+  `MoeBlock`, fused or not, starts with `check_block`: one input and output row per route row, and each pick served
+  once by the expert the route names. `Picks` carries the route's row count, so a pass that splits the block checks
+  its input rows too.
 - **Exactness stays with the model.** Where orders or roundings differ between models, the family takes them as
   a value (as `CombineOrder` does), and the architecture supplies it.
 
@@ -287,8 +290,7 @@ intermediate rounding. Embedding fans out into the streams; that is the architec
 
 ## Core traits (sketch)
 
-In `rheon-core`, except the MoE op families, which Phase 0 scaffolded there and which move to `layers-moe` before
-the first layer is written (signatures abridged):
+In `rheon-core`, except the MoE op families, which are in `layers-moe` (signatures abridged):
 
 ```rust
 pub trait Backend: Send + Sync + Sized + 'static {
@@ -321,20 +323,20 @@ pub trait Batch<B: Backend> {
 }
 
 /// Op families (in `layers-moe`); outputs are `&mut`, so a leased (shared) expert buffer is never an output.
-pub struct ExpertRows<'a, B: Backend> { lease: Lease<B>, picks: &'a [PickId] } // the (row, position) picks it serves
+pub struct ExpertRows<B: Backend> { lease: Lease<B>, picks: Vec<PickId> } // the (row, position) picks it serves
 
 pub trait MoeExperts<Q: QuantFormat>: Backend { // out row i = the i-th pick, counting through `experts` in order
     fn moe_experts(&self, batch: &mut Self::Batch, params: &ExpertParams, x: &Self::Buffer,
-                   experts: Vec<ExpertRows<'_, Self>>, out: &mut Self::Buffer) -> Result<()>;
+                   experts: Vec<ExpertRows<Self>>, out: &mut Self::Buffer) -> Result<()>;
 }
 pub trait MoeCombine: Backend { // per row, restore to pick order, then combine in the order `route` carries
-    fn moe_combine(&self, batch: &mut Self::Batch, route: &Routing, parts: &[PickRows<'_, Self>],
-                   out: &mut Self::Buffer) -> Result<()>;
+    fn moe_combine(&self, batch: &mut Self::Batch, params: &ExpertParams, route: &Routing,
+                   parts: &[PickRows<'_, Self>], out: &mut Self::Buffer) -> Result<()>;
 }
 /// Composite family; the default is experts into scratch, then combine. Backends override with fused kernels.
 pub trait MoeBlock<Q: QuantFormat>: MoeExperts<Q> + MoeCombine {
     fn moe_block(&self, batch: &mut Self::Batch, params: &ExpertParams, x: &Self::Buffer, route: &Routing,
-                 experts: Vec<ExpertRows<'_, Self>>, out: &mut Self::Buffer) -> Result<()> { /* default */ }
+                 experts: Vec<ExpertRows<Self>>, out: &mut Self::Buffer) -> Result<()> { /* default */ }
 }
 
 pub trait Architecture<B: Backend>: Sized {
@@ -445,8 +447,8 @@ tuples (`(A, B)` runs `A` then `B`; `()` is the identity).
   are both `ResidualStep`. The architecture that lowers the block knows which one it is, so a new algorithm
   doesn't extend the enum. A genuinely new role does, and that is a change to core. Blocks that belong to a
   sublayer name it by the architecture's sublayer index.
-- **Residual blocks** replace the scaffold's `NormResidual`, which can't carry the coefficients a hyper-connection
-  computes before a sublayer and uses after it. `ResidualEnter` reads `[streams]` and writes `[input, mix]`;
+- **Residual blocks** carry the coefficients a hyper-connection computes before a sublayer and uses after it.
+  `ResidualEnter` reads `[streams]` and writes `[input, mix]`;
   `ResidualStep` names the sublayer it enters, reads `[streams, output, mix]` and writes `[streams, input, mix]`;
   `ResidualExit` reads `[streams, output, mix]` and writes `[streams]`. Mix is a value kind of its own.
 - **The final row is a value.** `ResidualMerge` reads `[streams]` and writes the normalized row; `Head` reads it and

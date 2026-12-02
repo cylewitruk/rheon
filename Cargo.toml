@@ -12,6 +12,7 @@ repository = "https://github.com/cylewitruk/rheon"
 rheon-core = { path = "crates/rheon-core" }
 rheon-plan = { path = "crates/rheon-plan" }
 rheon-backend-cpu = { path = "crates/rheon-backend-cpu" }
+rheon-layers-moe = { path = "crates/rheon-layers-moe" }
 rheon-weights-safetensors = { path = "crates/rheon-weights-safetensors" }
 
 half = "2.7"

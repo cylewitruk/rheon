@@ -10,7 +10,8 @@ repository.workspace = true
 rheon-core.workspace = true
 
 [dev-dependencies]
-rheon-backend-cpu.workspace = true
+rheon-backend-cpu = { workspace = true, features = ["moe"] }
+rheon-layers-moe.workspace = true
 
 [lints]
 workspace = true

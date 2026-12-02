@@ -14,8 +14,8 @@ use crate::{Lease, Result, TensorDesc};
 
 /// A compute backend, used as a generic parameter. There is no `dyn Backend`.
 ///
-/// Op families ([`MoeBlock`](crate::MoeBlock), …) are separate traits with `Backend` as a supertrait, so a
-/// model that needs an op the backend lacks fails to compile.
+/// Op families are separate traits with `Backend` as a supertrait, in the `rheon-layers-*` crates, so a model
+/// that needs an op the backend lacks fails to compile.
 pub trait Backend: Send + Sync + Sized + 'static {
     /// Handle to device memory. Contents are read and written when batches run, not when they are encoded.
     type Buffer: DeviceBuffer;

@@ -5,7 +5,7 @@
 //! that a crate claims a property; fixtures prove it. What depends on the actual model, hardware or
 //! configuration is checked when the engine is built.
 
-use crate::{Architecture, Backend, ExpertStore, QuantFormat, Result, SequenceState};
+use crate::{Architecture, Backend, ExpertStore, Result, SequenceState};
 
 /// An architecture with a multi-token-prediction head, which speculative MTP decoding drafts with. Its state
 /// must roll back, which every [`SequenceState`] can through its checkpoints.
@@ -51,22 +51,25 @@ pub trait Persist: SequenceState {
     fn load(bytes: &[u8]) -> Result<Self::Checkpoint>;
 }
 
-/// A backend whose kernels for architecture `A` with weights in format `Q` are deterministic and
-/// independent of batch width and composition, as exact mode requires.
+/// An architecture that is exact on backend `B`: every kernel it uses there is deterministic and independent
+/// of batch width and composition, as exact mode requires.
+///
+/// The architecture's crate implements it where `B` has the exact form of each op family the architecture
+/// uses, so neither the backend nor the family names the model.
 ///
 /// ```compile_fail
-/// use rheon_core::{Backend, QuantFormat, capability::ExactKernels};
+/// use rheon_core::{Architecture, Backend, capability::ExactOn};
 ///
-/// fn exact<B: ExactKernels<A, Q>, A, Q: QuantFormat>() {}
-/// fn any_backend<B: Backend, A, Q: QuantFormat>() {
-///     exact::<B, A, Q>();
+/// fn exact<B: Backend, A: ExactOn<B>>() {}
+/// fn any_architecture<B: Backend, A: Architecture<B>>() {
+///     exact::<B, A>();
 /// }
 /// ```
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` has no exact kernels for architecture `{A}` with weights `{Q}`",
-    label = "exact mode needs `ExactKernels` for this model and quantization"
+    message = "`{Self}` isn't exact on backend `{B}`",
+    label = "exact mode needs `ExactOn` for this model, its quantization and this backend"
 )]
-pub trait ExactKernels<A, Q: QuantFormat>: Backend {}
+pub trait ExactOn<B: Backend>: Architecture<B> {}
 
 /// An expert store that accepts prefetch hints, which a predictor such as router lookahead needs.
 ///

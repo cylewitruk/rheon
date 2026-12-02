@@ -2,7 +2,7 @@
 //!
 //! Each [`Queue`] runs its batches in commit order on a worker thread. Committing never blocks, so a batch
 //! may wait on a completion whose producer is committed or signalled later. Commands are a closed `enum`;
-//! the execution path has no trait objects.
+//! the execution path has no trait objects. Each op family is behind a cargo feature: `moe`.
 //!
 //! Buffers can't be cloned outside this crate, so a reference borrowed from a [`Lease`] can't outlive it:
 //!
@@ -19,10 +19,12 @@ use std::{
 };
 
 use rheon_core::{
-    BatchId, DType, Dense, Error, ExpertKey, ExpertStore, Lease, MoeBlock, MoeCombine, MoeExperts,
-    PickRows, Priority, Result, Routing, Slot, TensorDesc,
+    BatchId, DType, Error, ExpertKey, ExpertStore, Lease, Priority, Result, Slot, TensorDesc,
     backend::{self, DeviceBuffer as _},
 };
+
+#[cfg(feature = "moe")]
+mod moe;
 
 /// The CPU backend.
 #[derive(Clone, Copy, Debug, Default)]
@@ -43,7 +45,15 @@ impl backend::Backend for Backend {
     type Signal = Signal;
 
     fn alloc(&self, desc: &TensorDesc) -> Result<Buffer> {
-        Ok(Buffer::from_bytes(vec![0; desc.byte_len()]))
+        let len = desc
+            .checked_byte_len()
+            .ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|e| Error::Backend(format!("can't allocate {desc:?}: {e}")))?;
+        bytes.resize(len, 0);
+        Ok(Buffer::from_bytes(bytes))
     }
 
     fn new_queue(&self) -> Result<Queue> {
@@ -232,18 +242,10 @@ impl Drop for Signal {
 enum Command {
     /// Overwrites `dst`.
     Write { dst: Buffer, values: Vec<f32> },
-    /// Row `i` of `out` gets expert `i`'s SwiGLU output on `x`.
-    Experts {
-        x: Buffer,
-        experts: Vec<Lease<Backend>>,
-        out: Buffer,
-    },
-    /// Weighted sum of per-pick rows, in combine order.
-    Combine {
-        route: Routing,
-        parts: Vec<(Vec<usize>, Buffer)>,
-        out: Buffer,
-    },
+    #[cfg(feature = "moe")]
+    Experts(moe::Experts),
+    #[cfg(feature = "moe")]
+    Combine(moe::Combine),
     #[cfg(test)]
     Panic,
 }
@@ -252,32 +254,10 @@ impl Command {
     fn run(self) -> Result<()> {
         match self {
             Self::Write { dst, values } => write_f32s(&dst.0, &values),
-            Self::Experts { x, experts, out } => {
-                let x = x.to_f32s();
-                let mut rows = Vec::with_capacity(experts.len() * x.len());
-                for expert in &experts {
-                    rows.extend(swiglu(&x, &expert.buffer().to_f32s())?);
-                }
-                write_f32s(&out.0, &rows)
-            }
-            Self::Combine { route, parts, out } => {
-                let hidden = out.byte_len() / 4;
-                let mut rows: Vec<&[f32]> = vec![&[]; route.picks()];
-                let parts: Vec<(Vec<usize>, Vec<f32>)> =
-                    parts.into_iter().map(|(p, b)| (p, b.to_f32s())).collect();
-                for (positions, values) in &parts {
-                    for (&pick, row) in positions.iter().zip(values.chunks_exact(hidden)) {
-                        rows[pick] = row;
-                    }
-                }
-                let mut acc = vec![0.0_f32; hidden];
-                for pick in route.combine_order() {
-                    for (a, v) in acc.iter_mut().zip(rows[pick]) {
-                        *a += route.weights[pick] * v;
-                    }
-                }
-                write_f32s(&out.0, &acc)
-            }
+            #[cfg(feature = "moe")]
+            Self::Experts(experts) => experts.run(),
+            #[cfg(feature = "moe")]
+            Self::Combine(combine) => combine.run(),
             #[cfg(test)]
             Self::Panic => panic!("test command"),
         }
@@ -313,11 +293,12 @@ impl Batch {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "moe"))]
     fn run(&mut self, command: Command) {
         self.steps.push(Step::Run(command));
     }
 
-    /// Runs the steps in order, stopping at the first failure. Unrun commands (and their leases) drop here.
+    /// Runs the steps in order, stopping at the first failure. Unrun commands drop here.
     fn execute(steps: Vec<Step>) -> Outcome {
         for step in steps {
             match step {
@@ -386,6 +367,7 @@ impl backend::Queue<Backend> for Queue {
     }
 }
 
+#[cfg(feature = "moe")]
 /// Floats in `buffer`, which must be a non-empty whole number of `f32`s.
 fn f32_len(buffer: &Buffer, what: &str) -> Result<usize> {
     let bytes = buffer.byte_len();
@@ -395,121 +377,6 @@ fn f32_len(buffer: &Buffer, what: &str) -> Result<usize> {
         )));
     }
     Ok(bytes / 4)
-}
-
-/// Dense SwiGLU experts in `f32`.
-///
-/// Each expert buffer is `gate [I×H]`, `up [I×H]`, `down [H×I]`, row-major, where `H` is the length of `x`
-/// and `I ≥ 1`.
-impl MoeExperts<Dense> for Backend {
-    fn moe_experts(
-        &self,
-        batch: &mut Batch,
-        x: &Buffer,
-        experts: Vec<Lease<Self>>,
-        out: &mut Buffer,
-    ) -> Result<()> {
-        let hidden = f32_len(x, "x")?;
-        for expert in &experts {
-            let params = f32_len(expert.buffer(), "expert")?;
-            if !params.is_multiple_of(3 * hidden) {
-                return Err(Error::Shape(format!(
-                    "expert of {params} f32 for hidden size {hidden}"
-                )));
-            }
-        }
-        if out.byte_len() != experts.len() * hidden * 4 {
-            return Err(Error::Shape(format!(
-                "{} experts × {hidden} f32 into a {}-byte buffer",
-                experts.len(),
-                out.byte_len()
-            )));
-        }
-        for expert in &experts {
-            backend::Batch::wait(batch, expert.loaded());
-        }
-        batch.run(Command::Experts {
-            x: x.alias(),
-            experts,
-            out: out.alias(),
-        });
-        Ok(())
-    }
-}
-
-impl MoeCombine for Backend {
-    fn moe_combine(
-        &self,
-        batch: &mut Batch,
-        route: &Routing,
-        parts: &[PickRows<'_, Self>],
-        out: &mut Buffer,
-    ) -> Result<()> {
-        route.validate()?;
-        let hidden = f32_len(out, "out")?;
-        let mut covered = vec![false; route.picks()];
-        for part in parts {
-            if part.rows.byte_len() != part.positions.len() * hidden * 4 {
-                return Err(Error::Shape(format!(
-                    "{} picks × {hidden} f32 in a {}-byte buffer",
-                    part.positions.len(),
-                    part.rows.byte_len()
-                )));
-            }
-            for &pick in part.positions {
-                match covered.get_mut(pick) {
-                    Some(seen @ false) => *seen = true,
-                    _ => {
-                        return Err(Error::Shape(format!(
-                            "pick {pick} missing from the route or repeated"
-                        )));
-                    }
-                }
-            }
-        }
-        if covered.contains(&false) {
-            return Err(Error::Shape("parts don't cover every pick".into()));
-        }
-        batch.run(Command::Combine {
-            route: route.clone(),
-            parts: parts
-                .iter()
-                .map(|p| (p.positions.to_vec(), p.rows.alias()))
-                .collect(),
-            out: out.alias(),
-        });
-        Ok(())
-    }
-}
-
-/// Uses the default composition: experts into scratch, then combine.
-impl MoeBlock<Dense> for Backend {}
-
-fn swiglu(x: &[f32], params: &[f32]) -> Result<Vec<f32>> {
-    let hidden = x.len();
-    if hidden == 0 || params.is_empty() || !params.len().is_multiple_of(3 * hidden) {
-        return Err(Error::Shape(format!(
-            "expert of {} f32 for hidden size {hidden}",
-            params.len()
-        )));
-    }
-    let inter = params.len() / (3 * hidden);
-    let (gate, rest) = params.split_at(inter * hidden);
-    let (up, down) = rest.split_at(inter * hidden);
-    let act: Vec<f32> = gate
-        .chunks_exact(hidden)
-        .zip(up.chunks_exact(hidden))
-        .map(|(g, u)| silu(dot(g, x)) * dot(u, x))
-        .collect();
-    Ok(down.chunks_exact(inter).map(|row| dot(row, &act)).collect())
-}
-
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
-fn silu(v: f32) -> f32 {
-    v / (1.0 + (-v).exp())
 }
 
 /// Reference resident store: every expert's `f32` weights are supplied up front and loaded on demand into

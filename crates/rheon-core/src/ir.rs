@@ -50,8 +50,10 @@ pub struct ValueId(u32);
 pub enum ValueKind {
     /// Token ids.
     Tokens,
-    /// Hidden states or logits.
+    /// Hidden states, the streams of a residual, or logits.
     Activation,
+    /// What a residual computes before a sublayer and needs to write the sublayer's output back.
+    Mix,
     /// Router output: expert ids and weights per pick.
     Route,
     /// A subset of picks, e.g. those one rank owns.
@@ -65,16 +67,35 @@ pub enum ValueKind {
 pub enum Block {
     /// Token embedding.
     Embed,
-    /// Norm plus residual add.
-    NormResidual {
-        /// Layer index.
-        layer: u16,
+    /// Reads the streams into a sublayer's normalized input, and its mix.
+    ResidualEnter {
+        /// Sublayer entered.
+        sublayer: u16,
     },
-    /// Attention for the step's tokens.
+    /// Writes a sublayer's output back to the streams with its mix, then enters the next sublayer.
+    ResidualStep {
+        /// Sublayer entered.
+        next: u16,
+    },
+    /// Writes a sublayer's output back to the streams with its mix.
+    ResidualExit,
+    /// Merges the streams and normalizes them into the row an output head reads.
+    ResidualMerge {
+        /// The architecture's index of the norm.
+        norm: u16,
+    },
+    /// Attention (or a recurrent mixer in its place) for the step's tokens.
     Attention {
-        /// Layer index.
-        layer: u16,
+        /// Sublayer index.
+        sublayer: u16,
     },
+    /// Dense feed-forward: a layer without experts, or the shared experts beside routed ones.
+    FeedForward {
+        /// Sublayer index.
+        sublayer: u16,
+    },
+    /// Adds two activations, first operand first.
+    Add,
     /// MoE router: activation to route.
     Router {
         /// Layer index.
@@ -111,7 +132,14 @@ pub enum Block {
         /// Number of (picks, outputs) pairs.
         parts: u16,
     },
-    /// Final norm and LM head.
+    /// Routed experts, then the shared experts' output added, fused on one rank.
+    MoeShared {
+        /// Layer index.
+        layer: u16,
+    },
+    /// Joins a final row with the next token's embedding, as a draft's input.
+    DraftInput,
+    /// LM head: a final row to logits.
     Head,
 }
 
@@ -120,27 +148,45 @@ impl Block {
     pub const fn name(&self) -> &'static str {
         match self {
             Self::Embed => "embed",
-            Self::NormResidual { .. } => "norm-residual",
+            Self::ResidualEnter { .. } => "residual-enter",
+            Self::ResidualStep { .. } => "residual-step",
+            Self::ResidualExit => "residual-exit",
+            Self::ResidualMerge { .. } => "residual-merge",
             Self::Attention { .. } => "attention",
+            Self::FeedForward { .. } => "feed-forward",
+            Self::Add => "add",
             Self::Router { .. } => "router",
             Self::Moe { .. } => "moe",
             Self::Dispatch { .. } => "dispatch",
             Self::MoeLocal { .. } => "moe-local",
             Self::Exchange { .. } => "exchange",
             Self::Combine { .. } => "combine",
+            Self::MoeShared { .. } => "moe-shared",
+            Self::DraftInput => "draft-input",
             Self::Head => "head",
         }
     }
 
     /// Kinds of the values the block reads and writes, in operand order.
     pub fn signature(&self) -> Signature {
-        use ValueKind::{Activation, Partial, Picks, Route, Tokens};
+        use ValueKind::{Activation, Mix, Partial, Picks, Route, Tokens};
         let (inputs, outputs) = match *self {
             Self::Embed => (vec![Tokens], vec![Activation]),
-            Self::NormResidual { .. } => (vec![Activation, Activation], vec![Activation]),
-            Self::Attention { .. } | Self::Head => (vec![Activation], vec![Activation]),
+            Self::ResidualEnter { .. } => (vec![Activation], vec![Activation, Mix]),
+            Self::ResidualStep { .. } => (
+                vec![Activation, Activation, Mix],
+                vec![Activation, Activation, Mix],
+            ),
+            Self::ResidualExit => (vec![Activation, Activation, Mix], vec![Activation]),
+            Self::Attention { .. }
+            | Self::FeedForward { .. }
+            | Self::ResidualMerge { .. }
+            | Self::Head => (vec![Activation], vec![Activation]),
+            Self::Add | Self::DraftInput => (vec![Activation, Activation], vec![Activation]),
             Self::Router { .. } => (vec![Activation], vec![Route]),
-            Self::Moe { .. } => (vec![Activation, Route], vec![Activation]),
+            Self::Moe { .. } | Self::MoeShared { .. } => {
+                (vec![Activation, Route], vec![Activation])
+            }
             Self::Dispatch { parts, .. } => (vec![Route], vec![Picks; usize::from(parts)]),
             Self::MoeLocal { .. } | Self::Exchange { .. } => {
                 (vec![Activation, Picks], vec![Partial])
@@ -333,11 +379,22 @@ fn invalid(at: usize, stage: &Stage, what: &str) -> Error {
     Error::InvalidConfig(format!("plan stage {at} ({:?}) {what}", stage.block))
 }
 
+/// A residual's mix.
+#[derive(Debug)]
+pub enum Mix<B: Backend> {
+    /// A plain residual's: there is nothing to keep.
+    Unit,
+    /// Device memory, e.g. the write-back weights and stream mixing matrix of a hyper-connection.
+    Buffers(Vec<B::Buffer>),
+}
+
 /// A value bound for lowering.
 #[derive(Debug)]
 pub enum Bound<B: Backend> {
     /// Device memory: activations, per-pick outputs.
     Buffer(B::Buffer),
+    /// A residual's mix.
+    Mix(Mix<B>),
     /// A route known on the host.
     Route(Routing),
     /// A subset of a route's picks.
@@ -392,6 +449,14 @@ impl<B: Backend> Bindings<B> {
         match self.get(value)? {
             Bound::Buffer(buffer) => Ok(buffer),
             _ => Err(unbound(value, "is not a buffer")),
+        }
+    }
+
+    /// `value`'s mix.
+    pub fn mix(&self, value: ValueId) -> Result<&Mix<B>> {
+        match self.get(value)? {
+            Bound::Mix(mix) => Ok(mix),
+            _ => Err(unbound(value, "is not a mix")),
         }
     }
 

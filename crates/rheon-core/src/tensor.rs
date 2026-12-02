@@ -43,6 +43,15 @@ impl TensorDesc {
             .iter()
             .try_fold(self.dtype.size_bytes(), |len, &dim| len.checked_mul(dim))
     }
+
+    /// Checks that storage of `len` bytes fits the tensor exactly.
+    pub fn check_bytes(&self, len: usize) -> Result<()> {
+        if self.checked_byte_len() == Some(len) {
+            Ok(())
+        } else {
+            Err(Error::Shape(format!("{len} bytes for {self:?}")))
+        }
+    }
 }
 
 /// A tensor's descriptor and its bytes in host memory, little-endian and row-major, borrowed from wherever
@@ -56,11 +65,8 @@ pub struct TensorView<'a> {
 impl<'a> TensorView<'a> {
     /// A view of `bytes` as `desc`. Fails unless there are exactly as many bytes as `desc` needs.
     pub fn new(desc: TensorDesc, bytes: &'a [u8]) -> Result<Self> {
-        if desc.checked_byte_len() == Some(bytes.len()) {
-            Ok(Self { desc, bytes })
-        } else {
-            Err(Error::Shape(format!("{} bytes for {desc:?}", bytes.len())))
-        }
+        desc.check_bytes(bytes.len())?;
+        Ok(Self { desc, bytes })
     }
 
     /// Element type and shape.

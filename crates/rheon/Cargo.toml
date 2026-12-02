@@ -9,11 +9,13 @@ repository.workspace = true
 [features]
 plan = ["dep:rheon-plan"]
 cpu = ["dep:rheon-backend-cpu"]
+moe = ["dep:rheon-layers-moe", "rheon-backend-cpu?/moe"]
 
 [dependencies]
 rheon-core.workspace = true
 rheon-plan = { workspace = true, optional = true }
 rheon-backend-cpu = { workspace = true, optional = true }
+rheon-layers-moe = { workspace = true, optional = true }
 
 [lints]
 workspace = true

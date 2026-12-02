@@ -6,8 +6,20 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+moe = ["dep:rheon-layers-moe"]
+
 [dependencies]
 rheon-core.workspace = true
+rheon-layers-moe = { workspace = true, optional = true }
+
+[[test]]
+name = "leases"
+required-features = ["moe"]
+
+[[test]]
+name = "moe"
+required-features = ["moe"]
 
 [lints]
 workspace = true

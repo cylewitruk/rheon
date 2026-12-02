@@ -76,6 +76,7 @@ version = "0.1.0"
 dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
+ "rheon-layers-moe",
  "rheon-plan",
 ]
 
@@ -84,6 +85,7 @@ name = "rheon-backend-cpu"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "rheon-layers-moe",
 ]
 
 [[package]]
@@ -94,11 +96,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-layers-moe"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+]
+
+[[package]]
 name = "rheon-plan"
 version = "0.1.0"
 dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
+ "rheon-layers-moe",
 ]
 
 [[package]]

@@ -4,8 +4,20 @@ use std::assert_matches;
 
 use rheon_backend_cpu::{Backend, Buffer, ResidentStore};
 use rheon_core::{
-    Backend as _, CombineOrder, Completion as _, Dense, Error, ExpertKey, ExpertStore as _, Lease,
-    MoeBlock, MoeCombine as _, MoeExperts as _, PickRows, Priority, Queue as _, Routing,
+    Backend as _, Batch as _, CombineOrder, Completion as _, DType, Dense, Error, ExpertKey,
+    ExpertStore as _, PickId, Picks, Priority, Queue as _, Result, RouteRow, Routing, Signal as _,
+    Slot, TensorDesc,
+};
+use rheon_layers_moe::{
+    ExactMoe, ExpertParams, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts as _, PickRows,
+    pick_order, request,
+};
+
+const PARAMS: ExpertParams = ExpertParams {
+    dtype: DType::F32,
+    hidden: 2,
+    intermediate: 1,
+    clamp: None,
 };
 
 fn silu(v: f32) -> f32 {
@@ -14,6 +26,17 @@ fn silu(v: f32) -> f32 {
 
 const fn key(expert: u16) -> ExpertKey {
     ExpertKey { layer: 0, expert }
+}
+
+const fn pick(row: usize, position: usize) -> PickId {
+    PickId { row, position }
+}
+
+fn row(ids: &[u16], weights: &[f32]) -> RouteRow {
+    RouteRow {
+        ids: ids.to_vec(),
+        weights: weights.to_vec(),
+    }
 }
 
 /// Experts 3 and 5, each `gate [1×2]`, `up [1×2]`, `down [2×1]`.
@@ -28,111 +51,162 @@ fn store() -> ResidentStore {
     .unwrap()
 }
 
-fn leases(store: &ResidentStore, ids: &[u16]) -> Vec<Lease<Backend>> {
-    store.request(0, ids, Priority::Demand).unwrap()
+/// Two rows: the first picks both experts, the second only expert 3.
+fn route() -> Routing {
+    Routing {
+        rows: vec![row(&[5, 3], &[0.25, 0.75]), row(&[3], &[0.5])],
+        order: CombineOrder::ExpertId,
+    }
+}
+
+const X: [f32; 4] = [1.0, 2.0, -0.5, 3.0];
+
+fn experts(store: &ResidentStore, picks: &Picks) -> Vec<ExpertRows<Backend>> {
+    request(store, 0, picks, Priority::Demand).unwrap()
 }
 
 /// Encodes through the op-family bound, as an architecture's lowering would.
 fn encode<B: MoeBlock<Dense>>(
     backend: &B,
     batch: &mut B::Batch,
+    params: &ExpertParams,
     x: &B::Buffer,
     route: &Routing,
-    experts: Vec<Lease<B>>,
+    experts: Vec<ExpertRows<B>>,
     out: &mut B::Buffer,
-) -> rheon_core::Result<()> {
-    backend.moe_block(batch, x, route, experts, out)
+) -> Result<()> {
+    backend.moe_block(batch, params, x, route, experts, out)
 }
 
-const X: [f32; 2] = [1.0, 2.0];
-
-fn route() -> Routing {
-    Routing {
-        ids: vec![5, 3],
-        weights: vec![0.25, 0.75],
-        ..Routing::default()
-    }
-}
-
-#[test]
-fn combines_weighted_swiglu_experts() {
+/// Runs the whole block on `x` and returns its output.
+fn run(params: &ExpertParams, x: &[f32], route: &Routing) -> Vec<f32> {
     let backend = Backend::new();
     let queue = backend.new_queue().unwrap();
     let store = store();
-    let mut out = Buffer::from_f32s(&[0.0, 0.0]);
-
+    let mut out = Buffer::from_f32s(&vec![0.0; x.len()]);
     let mut batch = queue.batch();
     encode(
         &backend,
         &mut batch,
-        &Buffer::from_f32s(&X),
-        &route(),
-        leases(&store, &[5, 3]),
+        params,
+        &Buffer::from_f32s(x),
+        route,
+        experts(&store, &Picks::all(route)),
         &mut out,
     )
     .unwrap();
     queue.commit(batch).wait_host().unwrap();
+    out.to_f32s()
+}
 
-    let a = 0.25 * silu(0.5 + 0.5) * 1.0;
-    let b = 0.75 * silu(-1.0 + 2.0) * 1.0;
-    let expected = [b * 3.0 + a * 1.0, -b + a * 2.0];
-    let got = out.to_f32s();
-    for (g, e) in got.iter().zip(expected) {
-        assert!((g - e).abs() < 1e-6, "{got:?} != {expected:?}");
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
+/// What expert 3 makes of `x`.
+fn expert3(x: [f32; 2]) -> [f32; 2] {
+    let act = silu(x[1] - x[0]) * (0.5 * x[1]);
+    [3.0 * act, -act]
+}
+
+#[test]
+fn each_row_combines_its_own_weighted_experts() {
+    let five = silu(0.5 + 0.5) * 1.0;
+    let three = expert3([1.0, 2.0]);
+    let other = expert3([-0.5, 3.0]);
+    let want = [
+        0.75 * three[0] + 0.25 * five,
+        0.75 * three[1] + 0.25 * five * 2.0,
+        0.5 * other[0],
+        0.5 * other[1],
+    ];
+    let got = run(&PARAMS, &X, &route());
+    for (g, w) in got.iter().zip(want) {
+        assert!((g - w).abs() < 1e-6, "{got:?} instead of {want:?}");
     }
 }
 
 #[test]
-fn combine_restores_split_rows_to_pick_order() {
+fn a_row_does_not_depend_on_the_others() {
+    fn exact<B: ExactMoe<Dense>>(_: &B) {}
+    exact(&Backend::new());
+
+    let route = route();
+    let both = run(&PARAMS, &X, &route);
+    for (i, row) in route.rows.iter().enumerate() {
+        let alone = Routing {
+            rows: vec![row.clone()],
+            ..route.clone()
+        };
+        let x = &X[i * 2..][..2];
+        assert_eq!(bits(&run(&PARAMS, x, &alone)), bits(&both[i * 2..][..2]));
+    }
+}
+
+#[test]
+fn the_clamp_limits_both_halves_of_the_activation() {
+    let route = Routing {
+        rows: vec![row(&[3], &[1.0])],
+        ..Routing::default()
+    };
+    let clamped = |clamp, x: [f32; 2]| run(&ExpertParams { clamp, ..PARAMS }, &x, &route);
+
+    // gate = 5, up = 4: both capped at 2.
+    let act = silu(2.0) * 2.0;
+    assert_eq!(clamped(Some(2.0), [3.0, 8.0]), [3.0 * act, -act]);
+    // gate = -5 isn't raised (only its top is capped), up = -4 becomes -2.
+    let act = silu(-5.0) * -2.0;
+    assert_eq!(clamped(Some(2.0), [-3.0, -8.0]), [3.0 * act, -act]);
+    assert_ne!(clamped(None, [3.0, 8.0]), clamped(Some(2.0), [3.0, 8.0]));
+}
+
+#[test]
+fn an_expert_is_leased_once_for_all_its_rows() {
+    let store = store();
+    let experts = experts(&store, &Picks::all(&route()));
+    let served: Vec<_> = experts
+        .iter()
+        .map(|e| (e.lease.key().expert, e.picks.clone()))
+        .collect();
+    assert_eq!(
+        served,
+        [(3, vec![pick(0, 1), pick(1, 0)]), (5, vec![pick(0, 0)]),]
+    );
+    assert_eq!(pick_order(&experts), [pick(0, 1), pick(1, 0), pick(0, 0)]);
+}
+
+#[test]
+fn combine_restores_split_picks_to_their_rows() {
     let backend = Backend::new();
     let queue = backend.new_queue().unwrap();
     let store = store();
     let x = Buffer::from_f32s(&X);
     let route = route();
 
-    // Fused: all picks at once.
-    let mut fused = Buffer::from_f32s(&[0.0, 0.0]);
+    // Each expert computed separately, as two ranks would, then combined.
     let mut batch = queue.batch();
-    encode(
-        &backend,
-        &mut batch,
-        &x,
-        &route,
-        leases(&store, &[5, 3]),
-        &mut fused,
-    )
-    .unwrap();
-    queue.commit(batch).wait_host().unwrap();
-
-    // Split: pick 1 and pick 0 computed separately, then combined.
-    let (mut rows1, mut rows0) = (Buffer::from_f32s(&[0.0; 2]), Buffer::from_f32s(&[0.0; 2]));
-    let mut out = Buffer::from_f32s(&[0.0, 0.0]);
-    let mut batch = queue.batch();
+    let parts: Vec<(Vec<PickId>, Buffer)> = [5, 3]
+        .into_iter()
+        .map(|id| {
+            let experts = experts(&store, &Picks::select(&route, |e| e == id));
+            let picks = pick_order(&experts);
+            let mut rows = Buffer::from_f32s(&vec![0.0; picks.len() * 2]);
+            backend
+                .moe_experts(&mut batch, &PARAMS, &x, experts, &mut rows)
+                .unwrap();
+            (picks, rows)
+        })
+        .collect();
+    let parts: Vec<_> = parts
+        .iter()
+        .map(|(picks, rows)| PickRows { picks, rows })
+        .collect();
+    let mut out = Buffer::from_f32s(&[0.0; 4]);
     backend
-        .moe_experts(&mut batch, &x, leases(&store, &[3]), &mut rows1)
-        .unwrap();
-    backend
-        .moe_experts(&mut batch, &x, leases(&store, &[5]), &mut rows0)
-        .unwrap();
-    let parts = [
-        PickRows {
-            positions: &[1],
-            rows: &rows1,
-        },
-        PickRows {
-            positions: &[0],
-            rows: &rows0,
-        },
-    ];
-    backend
-        .moe_combine(&mut batch, &route, &parts, &mut out)
+        .moe_combine(&mut batch, &PARAMS, &route, &parts, &mut out)
         .unwrap();
     queue.commit(batch).wait_host().unwrap();
-    assert_eq!(
-        out.to_f32s().map_bits(),
-        fused.to_f32s().map_bits(),
-        "split combine must be bitwise equal"
-    );
+    assert_eq!(bits(&out.to_f32s()), bits(&run(&PARAMS, &X, &route)));
 }
 
 #[test]
@@ -142,19 +216,22 @@ fn combine_follows_the_route_order() {
         let backend = Backend::new();
         let queue = backend.new_queue().unwrap();
         let route = Routing {
-            ids: vec![2, 3, 1],
-            weights: vec![1.0; 3],
+            rows: vec![row(&[2, 3, 1], &[1.0; 3])],
             order,
         };
         let rows = Buffer::from_f32s(&[1e8, -1e8, 1.0]);
         let mut out = Buffer::from_f32s(&[0.0]);
         let mut batch = queue.batch();
         let parts = [PickRows {
-            positions: &[0, 1, 2],
+            picks: &[pick(0, 0), pick(0, 1), pick(0, 2)],
             rows: &rows,
         }];
+        let params = ExpertParams {
+            hidden: 1,
+            ..PARAMS
+        };
         backend
-            .moe_combine(&mut batch, &route, &parts, &mut out)
+            .moe_combine(&mut batch, &params, &route, &parts, &mut out)
             .unwrap();
         queue.commit(batch).wait_host().unwrap();
         out.to_f32s()
@@ -164,83 +241,268 @@ fn combine_follows_the_route_order() {
     assert_eq!(combine(CombineOrder::ExpertId), [0.0]);
 }
 
-trait Bits {
-    fn map_bits(self) -> Vec<u32>;
+#[test]
+fn combine_rejects_missing_repeated_and_unknown_picks() {
+    let backend = Backend::new();
+    let mut batch = backend.new_queue().unwrap().batch();
+    let mut combine = |picks: &[PickId]| {
+        let rows = Buffer::from_f32s(&vec![0.0; picks.len() * 2]);
+        let mut out = Buffer::from_f32s(&[0.0; 4]);
+        let parts = [PickRows { picks, rows: &rows }];
+        backend.moe_combine(&mut batch, &PARAMS, &route(), &parts, &mut out)
+    };
+    let (a, b, c) = (pick(0, 0), pick(0, 1), pick(1, 0));
+    combine(&[a, b, c]).unwrap();
+    for picks in [&[a, b][..], &[a, b, b], &[a, b, pick(2, 0)]] {
+        assert_matches!(combine(picks), Err(Error::Shape(_)), "{picks:?}");
+    }
 }
 
-impl Bits for Vec<f32> {
-    fn map_bits(self) -> Vec<u32> {
-        self.into_iter().map(f32::to_bits).collect()
+/// Encodes a block for `route` on experts leased for `leased`, with `x` and `out` floats in and out.
+fn block(route: &Routing, leased: &Picks, x: usize, out: usize) -> Result<()> {
+    let backend = Backend::new();
+    let mut batch = backend.new_queue()?.batch();
+    backend.moe_block(
+        &mut batch,
+        &PARAMS,
+        &Buffer::from_f32s(&vec![1.0; x]),
+        route,
+        experts(&store(), leased),
+        &mut Buffer::from_f32s(&vec![0.0; out]),
+    )
+}
+
+#[test]
+fn block_rejects_picks_no_expert_serves() {
+    let route = route();
+    let some = Picks::select(&route, |e| e == 5);
+    assert_matches!(block(&route, &some, 4, 4), Err(Error::Shape(_)));
+}
+
+#[test]
+fn block_rejects_experts_leased_for_another_route() {
+    let one = |ids: &[u16]| Routing {
+        rows: vec![row(ids, &[0.5, 0.5])],
+        ..Routing::default()
+    };
+    let leased = Picks::all(&one(&[3, 5]));
+    block(&one(&[3, 5]), &leased, 2, 2).unwrap();
+    assert_matches!(block(&one(&[5, 3]), &leased, 2, 2), Err(Error::Shape(_)));
+}
+
+#[test]
+fn block_needs_a_row_in_and_out_per_row_of_the_route() {
+    let route = route();
+    let picks = Picks::all(&route);
+    block(&route, &picks, 4, 4).unwrap();
+    for (x, out) in [(6, 4), (2, 4), (4, 6), (4, 2), (6, 6)] {
+        assert_matches!(block(&route, &picks, x, out), Err(Error::Shape(_)));
+    }
+    assert_matches!(
+        block(&Routing::default(), &Picks::default(), 4, 4),
+        Err(Error::Shape(_))
+    );
+}
+
+#[test]
+fn a_route_without_picks_gives_zeros_of_the_right_width() {
+    let none = Routing {
+        rows: vec![RouteRow::default(); 2],
+        ..Routing::default()
+    };
+    assert_eq!(run(&PARAMS, &X, &none), [0.0; 4]);
+    for (x, out) in [(4, 2), (4, 8), (8, 8)] {
+        let got = block(&none, &Picks::default(), x, out);
+        assert_matches!(got, Err(Error::Shape(_)), "{x} in, {out} out");
     }
 }
 
 #[test]
-fn combine_rejects_uncovered_or_repeated_picks() {
+fn a_batch_keeps_its_experts_after_their_command_has_run() {
+    let backend = Backend::new();
+    let queue = backend.new_queue().unwrap();
+    let (gate, opened) = backend.host_completion().unwrap();
+    let weights = [(key(3), vec![1.0; 6]), (key(5), vec![2.0; 6])];
+    let store = ResidentStore::new(1, weights).unwrap();
+    let route = Routing {
+        rows: vec![row(&[3], &[1.0])],
+        ..Routing::default()
+    };
+    let mut out = Buffer::from_f32s(&[0.0; 2]);
+    let mut batch = queue.batch();
+    backend
+        .moe_experts(
+            &mut batch,
+            &PARAMS,
+            &Buffer::from_f32s(&[1.0, 2.0]),
+            experts(&store, &Picks::all(&route)),
+            &mut out,
+        )
+        .unwrap();
+    batch.wait(&opened);
+    let done = queue.commit(batch);
+
+    // The command has run and let go of its buffers, but the batch hasn't completed.
+    while out.to_f32s() == [0.0; 2] || rheon_core::DeviceBuffer::in_use(&out) {
+        std::thread::yield_now();
+    }
+    assert_matches!(store.request(0, &[5], Priority::Demand), Err(Error::Pinned));
+
+    gate.complete(Ok(()));
+    done.wait_host().unwrap();
+    store.request(0, &[5], Priority::Demand).unwrap();
+}
+
+#[test]
+fn an_expert_that_fails_to_load_leaves_the_output_untouched() {
+    let backend = Backend::new();
+    let queue = backend.new_queue().unwrap();
+    let desc = TensorDesc::new(DType::F32, [6]);
+    let mut slot = Slot::new(&backend, 0, &desc).unwrap();
+    let fill = Slot::assign(&mut slot, key(3), &backend).unwrap();
+    let experts = vec![ExpertRows {
+        lease: Slot::lease(&slot).unwrap(),
+        picks: vec![pick(0, 0)],
+    }];
+    let mut out = Buffer::from_f32s(&[7.0; 2]);
+    let x = Buffer::from_f32s(&[1.0, 2.0]);
+    let mut batch = queue.batch();
+    backend
+        .moe_experts(&mut batch, &PARAMS, &x, experts, &mut out)
+        .unwrap();
+    let done = queue.commit(batch);
+    fill.writer().write_f32s(&[1.0; 6]).unwrap();
+    fill.finish(Err(Error::Backend("read failed".into())));
+    assert_matches!(done.wait_host(), Err(Error::Upstream(_)));
+    assert_eq!(out.to_f32s(), [7.0; 2]);
+    assert!(!Slot::is_busy(&slot));
+}
+
+#[test]
+fn sizes_that_overflow_are_rejected() {
+    let backend = Backend::new();
+    let huge = TensorDesc::new(DType::F32, [usize::MAX, 2]);
+    assert_matches!(backend.alloc(&huge), Err(Error::Shape(_)));
+    // Fits a size, but not an allocation.
+    let huge = TensorDesc::new(DType::U8, [usize::MAX]);
+    assert_matches!(backend.alloc(&huge), Err(Error::Backend(_)));
+
+    let mut batch = backend.new_queue().unwrap().batch();
+    let store = store();
+    let picks = Picks::all(&route());
+    let wide = |hidden, intermediate| ExpertParams {
+        hidden,
+        intermediate,
+        ..PARAMS
+    };
+    for params in [
+        wide(1, usize::MAX),
+        wide(2, usize::MAX),
+        wide(usize::MAX, 1),
+    ] {
+        let x = Buffer::from_f32s(&X);
+        let mut out = Buffer::from_f32s(&[0.0; 4]);
+        let got = backend.moe_experts(&mut batch, &params, &x, experts(&store, &picks), &mut out);
+        assert_matches!(got, Err(Error::Shape(_)), "{params:?}");
+        let got = backend.moe_block(
+            &mut batch,
+            &params,
+            &x,
+            &route(),
+            experts(&store, &picks),
+            &mut out,
+        );
+        assert_matches!(got, Err(Error::Shape(_)), "{params:?}");
+    }
+}
+
+#[test]
+fn other_element_types_are_unsupported() {
     let backend = Backend::new();
     let mut batch = backend.new_queue().unwrap().batch();
-    let rows = Buffer::from_f32s(&[0.0; 2]);
-    let mut out = Buffer::from_f32s(&[0.0; 2]);
-    let one = |positions| {
-        [PickRows {
-            positions,
-            rows: &rows,
-        }]
+    // Four bf16 values take as many bytes as two f32 values.
+    let params = ExpertParams {
+        dtype: DType::BF16,
+        hidden: 4,
+        ..PARAMS
     };
+    let x = Buffer::from_f32s(&X);
+    let mut rows = Buffer::from_f32s(&[0.0; 6]);
+    let route = route();
+    let experts = experts(&store(), &Picks::all(&route));
+    let picks = pick_order(&experts);
     assert_matches!(
-        backend.moe_combine(&mut batch, &route(), &one(&[0]), &mut out),
-        Err(Error::Shape(_))
+        backend.moe_experts(&mut batch, &params, &x, experts, &mut rows),
+        Err(Error::Unsupported(_))
     );
-    let twice = [
-        PickRows {
-            positions: &[0],
-            rows: &rows,
-        },
-        PickRows {
-            positions: &[0],
-            rows: &rows,
-        },
-    ];
+
+    let mut out = Buffer::from_f32s(&[0.0; 4]);
+    let parts = [PickRows {
+        picks: &picks,
+        rows: &rows,
+    }];
     assert_matches!(
-        backend.moe_combine(&mut batch, &route(), &twice, &mut out),
-        Err(Error::Shape(_))
+        backend.moe_combine(&mut batch, &params, &route, &parts, &mut out),
+        Err(Error::Unsupported(_))
     );
 }
 
 #[test]
-fn rejects_route_and_expert_count_mismatch() {
+fn combine_rejects_rows_of_another_width() {
+    let backend = Backend::new();
+    let mut batch = backend.new_queue().unwrap().batch();
+    let route = Routing {
+        rows: vec![row(&[3], &[1.0])],
+        ..Routing::default()
+    };
+    let mut combine = |rows: usize, out: usize| {
+        let rows = Buffer::from_f32s(&vec![0.0; rows]);
+        let parts = [PickRows {
+            picks: &[pick(0, 0)],
+            rows: &rows,
+        }];
+        let mut out = Buffer::from_f32s(&vec![0.0; out]);
+        backend.moe_combine(&mut batch, &PARAMS, &route, &parts, &mut out)
+    };
+    combine(2, 2).unwrap();
+    for (rows, out) in [(4, 4), (1, 2), (2, 4), (2, 0)] {
+        assert_matches!(combine(rows, out), Err(Error::Shape(_)), "{rows}, {out}");
+    }
+}
+
+#[test]
+fn experts_reject_sizes_that_do_not_fit() {
     let backend = Backend::new();
     let mut batch = backend.new_queue().unwrap().batch();
     let store = store();
-    let x = Buffer::from_f32s(&X);
-    let mut out = Buffer::from_f32s(&[0.0; 2]);
-    assert_matches!(
-        backend.moe_block(&mut batch, &x, &route(), leases(&store, &[5]), &mut out),
-        Err(Error::Shape(_))
-    );
-}
-
-#[test]
-fn rejects_zero_width_input_and_expert_at_encode() {
-    let backend = Backend::new();
-    let mut batch = backend.new_queue().unwrap().batch();
-    let empty = ResidentStore::new(1, [(key(0), Vec::new())]).unwrap();
-    let mut out = Buffer::from_f32s(&[0.0; 2]);
-    assert_matches!(
+    let picks = Picks::all(&route());
+    let mut run = |params: ExpertParams, x: &[f32], out: usize| {
         backend.moe_experts(
             &mut batch,
-            &Buffer::from_f32s(&X),
-            leases(&empty, &[0]),
-            &mut out
-        ),
-        Err(Error::Shape(_))
-    );
-    assert_matches!(
-        backend.moe_experts(
-            &mut batch,
-            &Buffer::default(),
-            leases(&store(), &[5]),
-            &mut out
-        ),
-        Err(Error::Shape(_))
-    );
+            &params,
+            &Buffer::from_f32s(x),
+            experts(&store, &picks),
+            &mut Buffer::from_f32s(&vec![0.0; out]),
+        )
+    };
+    run(PARAMS, &X, 6).unwrap();
+    let zero = ExpertParams {
+        hidden: 0,
+        ..PARAMS
+    };
+    let wide = ExpertParams {
+        intermediate: 2,
+        ..PARAMS
+    };
+    // No width, experts of another size, no input, part of a row, a missing row, and a short output.
+    for (params, x, out) in [
+        (zero, &X[..], 6),
+        (wide, &X[..], 6),
+        (PARAMS, &[][..], 6),
+        (PARAMS, &X[..3], 6),
+        (PARAMS, &X[..2], 6),
+        (PARAMS, &X[..], 4),
+    ] {
+        assert_matches!(run(params, x, out), Err(Error::Shape(_)), "{params:?}");
+    }
 }

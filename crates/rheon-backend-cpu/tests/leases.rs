@@ -5,10 +5,10 @@ use std::{assert_matches, sync::Arc};
 
 use rheon_backend_cpu::{Backend, Buffer, ResidentStore};
 use rheon_core::{
-    Backend as _, Batch as _, Completion as _, DType, Error, ExpertKey, ExpertStore as _,
-    MoeCombine as _, PickRows, Priority, Queue as _, Routing, Signal as _, Slot, SlotStatus,
-    TensorDesc,
+    Backend as _, Batch as _, Completion as _, DType, Error, ExpertKey, ExpertStore as _, PickId,
+    Priority, Queue as _, RouteRow, Routing, Signal as _, Slot, SlotStatus, TensorDesc,
 };
+use rheon_layers_moe::{ExpertParams, MoeCombine as _, PickRows};
 
 const fn key(expert: u16) -> ExpertKey {
     ExpertKey { layer: 0, expert }
@@ -74,17 +74,28 @@ fn queued_reader_pins_the_slot_after_its_lease_drops() {
     let mut out = Buffer::from_f32s(&[0.0, 0.0]);
     let mut batch = queue.batch();
     batch.wait(&opened);
+    let params = ExpertParams {
+        dtype: DType::F32,
+        hidden: 2,
+        intermediate: 1,
+        clamp: None,
+    };
     let route = Routing {
-        ids: vec![1],
-        weights: vec![1.0],
+        rows: vec![RouteRow {
+            ids: vec![1],
+            weights: vec![1.0],
+        }],
         ..Routing::default()
     };
     let rows = [PickRows {
-        positions: &[0],
+        picks: &[PickId {
+            row: 0,
+            position: 0,
+        }],
         rows: lease.buffer(),
     }];
     backend
-        .moe_combine(&mut batch, &route, &rows, &mut out)
+        .moe_combine(&mut batch, &params, &route, &rows, &mut out)
         .unwrap();
     drop(lease);
     let done = queue.commit(batch);
