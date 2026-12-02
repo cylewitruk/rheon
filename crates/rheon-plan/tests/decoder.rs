@@ -5,7 +5,7 @@ use std::assert_matches;
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    Error,
+    Error, RecordArithmetic,
     ir::{Bindings, Block, Bound, Lane, Mix, StepPlan, StepShape, ValueId, ValueKind},
 };
 
@@ -80,15 +80,28 @@ fn backbone() -> (StepPlan<Backend>, ValueId) {
     });
     let attention = b.sublayer(Block::Attention { sublayer: 0 });
     b.step(attention, 1);
-    let dense = b.sublayer(Block::FeedForward { sublayer: 1 });
+    let dense = b.sublayer(Block::FeedForward {
+        sublayer: 1,
+        arithmetic: RecordArithmetic::default(),
+    });
     b.step(dense, 2);
     let attention = b.sublayer(Block::Attention { sublayer: 2 });
     b.step(attention, 3);
 
     let route = b.sublayer(Block::Router { layer: 0 });
     let input = b.input;
-    let [routed] = push(&mut b.plan, Block::Moe { layer: 0 }, &[input, route]);
-    let shared = b.sublayer(Block::FeedForward { sublayer: 3 });
+    let [routed] = push(
+        &mut b.plan,
+        Block::Moe {
+            layer: 0,
+            arithmetic: RecordArithmetic::default(),
+        },
+        &[input, route],
+    );
+    let shared = b.sublayer(Block::FeedForward {
+        sublayer: 3,
+        arithmetic: RecordArithmetic::default(),
+    });
     let [sum] = push(&mut b.plan, Block::Add, &[routed, shared]);
     b.finish(sum, 0)
 }
@@ -106,8 +119,20 @@ fn a_decoder_with_dense_and_expert_layers_is_valid() {
     plan.validate().unwrap();
 
     // Routed and shared experts can overlap; their sum needs both.
-    let routed = index(&plan, &Block::Moe { layer: 0 });
-    let shared = index(&plan, &Block::FeedForward { sublayer: 3 });
+    let routed = index(
+        &plan,
+        &Block::Moe {
+            layer: 0,
+            arithmetic: RecordArithmetic::default(),
+        },
+    );
+    let shared = index(
+        &plan,
+        &Block::FeedForward {
+            sublayer: 3,
+            arithmetic: RecordArithmetic::default(),
+        },
+    );
     let add = index(&plan, &Block::Add);
     assert!(!plan.depends_on(routed, shared) && !plan.depends_on(shared, routed));
     assert!(plan.depends_on(add, routed) && plan.depends_on(add, shared));
@@ -129,7 +154,10 @@ fn a_draft_starts_from_the_final_row_and_has_its_own_norm() {
     });
     let attention = b.sublayer(Block::Attention { sublayer: 0 });
     b.step(attention, 1);
-    let dense = b.sublayer(Block::FeedForward { sublayer: 1 });
+    let dense = b.sublayer(Block::FeedForward {
+        sublayer: 1,
+        arithmetic: RecordArithmetic::default(),
+    });
     let (plan, _) = b.finish(dense, 1);
     plan.validate().unwrap();
     assert!(
@@ -141,7 +169,17 @@ fn a_draft_starts_from_the_final_row_and_has_its_own_norm() {
 
 #[test]
 fn fused_shared_experts_take_the_place_of_the_routed_block() {
-    let (moe, fused) = (Block::Moe { layer: 0 }, Block::MoeShared { layer: 0 });
+    let (moe, fused) = (
+        Block::Moe {
+            layer: 0,
+            arithmetic: RecordArithmetic::default(),
+        },
+        Block::MoeShared {
+            layer: 0,
+            routed: RecordArithmetic::default(),
+            shared: RecordArithmetic::default(),
+        },
+    );
     assert_eq!(moe.signature(), fused.signature());
 }
 

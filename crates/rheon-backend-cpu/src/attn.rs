@@ -2,8 +2,8 @@
 
 use rheon_core::{DType, Error, QuantFormat, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers_attn::{
-    CacheRows, Chunk, ExactLatentAttention, IndexState, LatentAttention, LatentParams, LatentState,
-    LatentWeights, PooledIndex, Rounding,
+    CacheRows, Chunk, ExactLatentAttention, IndexState, LatentArithmetic, LatentAttention,
+    LatentParams, LatentState, LatentWeights, PooledIndex, Rounding,
 };
 use rheon_layers_base::Linear;
 
@@ -18,6 +18,7 @@ pub struct Op {
     t: Element,
     params: LatentParams,
     weights: Weights,
+    arithmetic: LatentArithmetic,
     x: Buffer,
     sequences: Vec<State>,
     out: Buffer,
@@ -94,7 +95,14 @@ impl Op {
         let kv_norm = w.kv_norm.to_f32s();
         let next: Vec<f32> = rows
             .iter()
-            .flat_map(|x| rms_norm(t, &w.kv_a.product(t, x), &kv_norm, self.params.norm_eps))
+            .flat_map(|x| {
+                rms_norm(
+                    t,
+                    &w.kv_a.product(t, self.arithmetic.kv_a, x),
+                    &kv_norm,
+                    self.params.norm_eps,
+                )
+            })
             .collect();
         t.write(&state.next_latents, &next)?;
         let mut latents = read(t, &state.latents, self.params.latent);
@@ -121,7 +129,7 @@ impl Op {
                 let n = start + r + 1;
                 let chosen = self.choose(&query, &pooled, n);
                 let out = self.attend(&query, &latents, &chosen, rounding);
-                w.o.product(t, &out)
+                w.o.product(t, self.arithmetic.o, &out)
             })
             .collect())
     }
@@ -140,9 +148,13 @@ impl Op {
         let mut next_keys = Vec::new();
         let mut next_gates = Vec::new();
         for x in rows {
-            let key = layer_norm(&weights.key.product(t, x), &norm, &bias);
+            let key = layer_norm(
+                &weights.key.product(t, self.arithmetic.key, x),
+                &norm,
+                &bias,
+            );
             next_keys.extend(key.into_iter().map(|v| t.round(v)));
-            next_gates.extend(weights.gate.product(t, x));
+            next_gates.extend(weights.gate.product(t, self.arithmetic.gate, x));
         }
         t.write(&index.next_keys, &next_keys)?;
         t.write(&index.next_gates, &next_gates)?;
@@ -182,18 +194,19 @@ impl Op {
 
     fn query(&self, x: &[f32], q_norm: &[f32]) -> Query {
         let (t, p, w) = (self.t, &self.params, &self.weights);
-        let low = rms_norm(t, &w.q_a.product(t, x), q_norm, p.norm_eps);
+        let choices = &self.arithmetic;
+        let low = rms_norm(t, &w.q_a.product(t, choices.q_a, x), q_norm, p.norm_eps);
         let latent = w
             .q_b
-            .product(t, &low)
+            .product(t, choices.q_b, &low)
             .chunks_exact(p.query)
             .zip(&w.keys)
-            .map(|(q, key)| key.transposed_product(t, q))
+            .map(|(q, key)| key.transposed_product(t, choices.keys, q))
             .collect();
         let (index, weights) = match (&p.index, &w.index) {
             (Some(params), Some(index)) => {
-                let weights = head_weights(t, params, &index.weight.product(t, x));
-                (index.query.product(t, &low), weights)
+                let weights = head_weights(t, params, &index.weight.product(t, choices.weight, x));
+                (index.query.product(t, choices.query, &low), weights)
             }
             _ => (Vec::new(), Vec::new()),
         };
@@ -274,7 +287,7 @@ impl Op {
                     }
                 }
                 let out: Vec<f32> = out.iter().map(|&v| t.round(v)).collect();
-                value.product(t, &out)
+                value.product(t, self.arithmetic.values, &out)
             })
             .collect()
     }
@@ -384,6 +397,36 @@ fn check_weights(p: &LatentParams, w: &LatentWeights<Matrix, Backend>) -> Result
     }
 }
 
+/// Checks that every matrix can use the weights chosen for it.
+fn check_arithmetic(
+    t: Element,
+    w: &LatentWeights<Matrix, Backend>,
+    a: &LatentArithmetic,
+) -> Result<()> {
+    let heads = [(&w.keys, a.keys), (&w.values, a.values)];
+    let heads = heads
+        .into_iter()
+        .flat_map(|(matrices, choice)| matrices.iter().map(move |m| (m, choice)));
+    let index = w.index.iter().flat_map(|w| {
+        [
+            (&w.query, a.query),
+            (&w.key, a.key),
+            (&w.weight, a.weight),
+            (&w.gate, a.gate),
+        ]
+    });
+    [
+        (&w.q_a, a.q_a),
+        (&w.q_b, a.q_b),
+        (&w.kv_a, a.kv_a),
+        (&w.o, a.o),
+    ]
+    .into_iter()
+    .chain(heads)
+    .chain(index)
+    .try_for_each(|(matrix, choice)| matrix.check_arithmetic(t, choice))
+}
+
 /// Checks one sequence's index against its position and rows.
 fn check_index(
     t: Element,
@@ -429,12 +472,14 @@ where
         batch: &mut Batch,
         params: &LatentParams,
         weights: &LatentWeights<Matrix, Self>,
+        arithmetic: &LatentArithmetic,
         x: &Buffer,
         sequences: &mut [LatentState<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
         check_weights(params, weights)?;
+        check_arithmetic(t, weights, arithmetic)?;
         let rows = t.rows(x, params.hidden)?;
         params.rows(rows).check_bytes(out.byte_len())?;
         let mut total = 0;
@@ -483,6 +528,7 @@ where
                     offsets: w.offsets.alias(),
                 }),
             },
+            arithmetic: *arithmetic,
             x: x.alias(),
             sequences: sequences
                 .iter()

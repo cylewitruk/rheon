@@ -7,7 +7,8 @@ use std::assert_matches;
 use common::{TYPES, bits, buffer, close, dot, empty, matrix, read, round, run, sigmoid, values};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Backend as _, Completion as _, DType, Dense, Error, Queue as _, TensorDesc, ir::Mix,
+    Backend as _, Completion as _, DType, Dense, Error, Queue as _, TensorDesc, WeightArithmetic,
+    ir::Mix,
 };
 use rheon_layers_base::{Embedding, Linear, NormParams, RmsNorm as _};
 use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
@@ -24,8 +25,24 @@ fn a_product_rounds_each_output_once() {
         let mut out = empty(&TensorDesc::new(t, [2, 3]));
         let mut back = empty(&TensorDesc::new(t, [2, 2]));
         run(|b, batch| {
-            Linear::<Dense>::matmul(b, batch, t, &m, &buffer(t, &x), &mut out)?;
-            Linear::<Dense>::matmul_transposed(b, batch, t, &m, &out, &mut back)
+            Linear::<Dense>::matmul(
+                b,
+                batch,
+                t,
+                WeightArithmetic::Stored,
+                &m,
+                &buffer(t, &x),
+                &mut out,
+            )?;
+            Linear::<Dense>::matmul_transposed(
+                b,
+                batch,
+                t,
+                WeightArithmetic::Stored,
+                &m,
+                &out,
+                &mut back,
+            )
         });
         let want: Vec<f32> = x
             .chunks(2)
@@ -126,6 +143,7 @@ fn a_feed_forward_layer_rounds_each_projection_and_the_activation() {
                     batch,
                     &params,
                     &weights(),
+                    &SwigluWeights::default(),
                     &buffer(t, &x),
                     &mut out,
                 )
@@ -446,7 +464,15 @@ fn layers_reject_sizes_that_do_not_fit() {
     let m = matrix(3, 2, &[0.0; 6]);
     let x = |n: usize| buffer(t, &vec![0.0; n]);
     for (from, to) in [(3, 3), (4, 5), (0, 0)] {
-        let got = Linear::<Dense>::matmul(&backend, &mut batch, t, &m, &x(from), &mut x(to));
+        let got = Linear::<Dense>::matmul(
+            &backend,
+            &mut batch,
+            t,
+            WeightArithmetic::Stored,
+            &m,
+            &x(from),
+            &mut x(to),
+        );
         assert_matches!(got, Err(Error::Shape(_)), "{from} {to}");
     }
     let params = hyper(t);

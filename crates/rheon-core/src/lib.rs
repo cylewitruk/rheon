@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arch;
+pub mod arithmetic;
 pub mod backend;
 pub mod capability;
 pub mod dtype;
@@ -22,6 +23,7 @@ pub mod sequence;
 pub mod tensor;
 
 pub use arch::{Architecture, Commit, SequenceState};
+pub use arithmetic::{RecordArithmetic, WeightArithmetic};
 pub use backend::{Backend, Batch, BatchId, BufferWriter, Completion, DeviceBuffer, Queue, Signal};
 pub use dtype::DType;
 pub use engine::{EngineApi, TokenId};

@@ -8,14 +8,15 @@ use common::{TYPES, bits, buffer, empty, read, round, run, values};
 use half::{bf16, f16};
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
-    DType, Dense, DenseMatrix, Error, ExpertCatalog, HostMatrix as _, Picks, Priority,
-    QuantFormat as _, Result, RouteRow, Routing, TensorDesc, TensorSource, TensorView,
+    Backend as _, DType, Dense, DenseMatrix, Error, ExpertCatalog, HostMatrix as _, Picks,
+    Priority, QuantFormat as _, Queue as _, RecordArithmetic, Result, RouteRow, Routing,
+    TensorDesc, TensorSource, TensorView, WeightArithmetic,
 };
 use rheon_experts::{OnDemand, SourceReader};
 use rheon_layers_attn::{ExactLatentAttention, LatentAttention};
 use rheon_layers_base::{Embedding, ExactLinear, Linear};
 use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
-use rheon_layers_moe::{MoeBlock, request, swiglu_shapes};
+use rheon_layers_moe::{MoeBlock, MoeExperts, request, swiglu_shapes};
 use rheon_layers_ssm::{DeltaAttention, ExactDeltaAttention};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
 
@@ -111,8 +112,24 @@ fn products_are_rounded_once_and_rows_stay_apart() {
         let mut out = empty(&TensorDesc::new(t, [2, 3]));
         let mut back = empty(&TensorDesc::new(t, [2, COLS]));
         run(|b, batch| {
-            Linear::<Affine>::matmul(b, batch, t, &m, &buffer(t, &x), &mut out)?;
-            Linear::<Affine>::matmul_transposed(b, batch, t, &m, &buffer(t, &y), &mut back)
+            Linear::<Affine>::matmul(
+                b,
+                batch,
+                t,
+                WeightArithmetic::Stored,
+                &m,
+                &buffer(t, &x),
+                &mut out,
+            )?;
+            Linear::<Affine>::matmul_transposed(
+                b,
+                batch,
+                t,
+                WeightArithmetic::Stored,
+                &m,
+                &buffer(t, &y),
+                &mut back,
+            )
         });
         let want: Vec<f32> = x
             .chunks(COLS)
@@ -188,7 +205,9 @@ fn a_checkpoint_may_leave_a_matrix_unquantized() {
     let x = buffer(t, &values(t, COLS, 8));
     let product = |m: &Matrix| {
         let mut out = empty(&TensorDesc::new(t, [1, 2]));
-        run(|b, batch| Linear::<Affine>::matmul(b, batch, t, m, &x, &mut out));
+        run(|b, batch| {
+            Linear::<Affine>::matmul(b, batch, t, WeightArithmetic::Stored, m, &x, &mut out)
+        });
         out.to_bytes()
     };
     assert_eq!(product(&m), product(&dense));
@@ -205,7 +224,17 @@ fn rows_of_a_quantized_matrix_can_be_taken() {
     let t = DType::F32;
     let x = values(t, COLS, 10);
     let mut out = empty(&TensorDesc::new(t, [1, 2]));
-    run(|b, batch| Linear::<Affine>::matmul(b, batch, t, &m, &buffer(t, &x), &mut out));
+    run(|b, batch| {
+        Linear::<Affine>::matmul(
+            b,
+            batch,
+            t,
+            WeightArithmetic::Stored,
+            &m,
+            &buffer(t, &x),
+            &mut out,
+        )
+    });
     assert_eq!(
         read(t, &out),
         weight(&source, "m").matvec(&x).unwrap()[1..3]
@@ -282,6 +311,7 @@ fn layers_take_quantized_matrices() {
                 batch,
                 &params,
                 &weights,
+                &SwigluWeights::default(),
                 &buffer(t, &x),
                 &mut out,
             )
@@ -360,6 +390,7 @@ fn experts_run_from_quantized_records() {
             batch,
             &params,
             record,
+            &RecordArithmetic::default(),
             &buffer(t, &x),
             &route,
             experts,
@@ -392,4 +423,188 @@ fn experts_run_from_quantized_records() {
         .map(|(a, b)| round(t, round(t, 0.25 * a) + round(t, 0.75 * b)))
         .collect();
     assert_eq!(bits(&read(t, &out)), bits(&want));
+}
+
+/// What a SwiGLU with quantized matrices `names` (gate, up, down) and `choices` gives for one row of `bf16`.
+fn swiglu(
+    source: &Source,
+    names: [&str; 3],
+    choices: SwigluWeights<WeightArithmetic>,
+    x: &[f32],
+) -> Vec<f32> {
+    let t = DType::BF16;
+    let product = |name: &str, choice: WeightArithmetic, x: &[f32]| -> Vec<f32> {
+        let weight = weight(source, name);
+        let out = match choice {
+            WeightArithmetic::Stored => weight.matvec(x),
+            WeightArithmetic::Rounded => {
+                let x: Vec<bf16> = x.iter().map(|&v| bf16::from_f32(v)).collect();
+                weight.matvec_rounded(&x)
+            }
+        };
+        out.unwrap().iter().map(|&v| round(t, v)).collect()
+    };
+    let act: Vec<f32> = product(names[0], choices.gate, x)
+        .iter()
+        .zip(product(names[1], choices.up, x))
+        .map(|(gate, up)| {
+            let (gate, up) = (gate.min(1.5), up.clamp(-1.5, 1.5));
+            let silu = gate * (1.0 / (1.0 + (-gate).exp()));
+            round(t, round(t, silu) * up)
+        })
+        .collect();
+    product(names[2], choices.down, &act)
+}
+
+/// No matrix rounded, then each alone.
+fn one_at_a_time() -> [SwigluWeights<WeightArithmetic>; 4] {
+    let rounded = WeightArithmetic::Rounded;
+    let stored = SwigluWeights::default();
+    [
+        stored,
+        SwigluWeights {
+            gate: rounded,
+            ..stored
+        },
+        SwigluWeights {
+            up: rounded,
+            ..stored
+        },
+        SwigluWeights {
+            down: rounded,
+            ..stored
+        },
+    ]
+}
+
+const SWIGLU: SwigluParams = SwigluParams {
+    dtype: DType::BF16,
+    hidden: COLS,
+    intermediate: COLS,
+    clamp: Some(1.5),
+};
+
+#[test]
+fn each_projection_of_a_feed_forward_layer_uses_its_own_choice() {
+    let mut source = Source::default();
+    let names = ["gate", "up", "down"];
+    for (name, seed) in names.into_iter().zip([40, 43, 46]) {
+        source.quantized(name, COLS, DType::BF16, seed);
+    }
+    let [gate, up, down] = names.map(|name| matrix(&source, name));
+    let weights = SwigluWeights { gate, up, down };
+    let x = values(DType::BF16, 2 * COLS, 23);
+    let results = one_at_a_time().map(|choices| {
+        let mut out = empty(&SWIGLU.rows(2));
+        run(|b, batch| {
+            let x = buffer(DType::BF16, &x);
+            FeedForward::<Affine>::feed_forward(b, batch, &SWIGLU, &weights, &choices, &x, &mut out)
+        });
+        let got = read(DType::BF16, &out);
+        let want: Vec<f32> = x
+            .chunks(COLS)
+            .flat_map(|x| swiglu(&source, names, choices, x))
+            .collect();
+        assert_eq!(bits(&got), bits(&want), "{choices:?}");
+        bits(&got)
+    });
+    assert!((1..4).all(|at| results[at] != results[0]));
+}
+
+#[test]
+fn experts_use_their_choices_however_their_picks_are_split() {
+    let mut source = Source::default();
+    let names: Vec<Vec<String>> = (0..2)
+        .map(|e| ["gate", "up", "down"].map(|p| format!("{e}.{p}")).into())
+        .collect();
+    for (seed, name) in (50..).step_by(3).zip(names.iter().flatten()) {
+        source.quantized(name, COLS, DType::BF16, seed);
+    }
+    let mut catalog = ExpertCatalog::default();
+    let shapes = swiglu_shapes(&SWIGLU);
+    catalog.add(&affine(), &source, 0, &shapes, &names).unwrap();
+    let catalog = Arc::new(catalog);
+    let reader = SourceReader::new(Arc::clone(&catalog), Source(source.0.clone()));
+    let store = OnDemand::new(Arc::new(Backend::new()), 2, reader).unwrap();
+    let route = Routing {
+        rows: vec![
+            RouteRow {
+                ids: vec![1, 0],
+                weights: vec![0.75, 0.25],
+            };
+            3
+        ],
+        ..Routing::default()
+    };
+    let x = values(DType::BF16, 3 * COLS, 24);
+    // The rows of `picks`, expert by expert.
+    let rows = |picks: &Picks, choices: SwigluWeights<WeightArithmetic>| {
+        let mut out = empty(&SWIGLU.rows(picks.picks.len()));
+        run(|b, batch| {
+            let experts = request(&store, 0, picks, Priority::Demand)?;
+            MoeExperts::<Affine>::moe_experts(
+                b,
+                batch,
+                &SWIGLU,
+                catalog.layout(0)?,
+                &choices.into(),
+                &buffer(DType::BF16, &x),
+                experts,
+                &mut out,
+            )
+        });
+        read(DType::BF16, &out)
+    };
+    let results = one_at_a_time().map(|choices| {
+        let whole = rows(&Picks::all(&route), choices);
+        let want: Vec<f32> = names
+            .iter()
+            .flat_map(|names| {
+                let names = [&*names[0], &*names[1], &*names[2]];
+                let source = &source;
+                x.chunks(COLS)
+                    .flat_map(move |x| swiglu(source, names, choices, x))
+            })
+            .collect();
+        assert_eq!(bits(&whole), bits(&want), "{choices:?}");
+        let parts = [0, 1].map(|rank| rows(&Picks::select(&route, |id| id == rank), choices));
+        assert_eq!(bits(&parts.concat()), bits(&whole), "{choices:?}");
+        bits(&whole)
+    });
+    assert!((1..4).all(|at| results[at] != results[0]));
+}
+
+#[test]
+fn rounded_experts_need_bf16_scales_and_activations() {
+    for (scales, t) in [(DType::F32, DType::BF16), (DType::BF16, DType::F32)] {
+        let mut source = Source::default();
+        let names: Vec<String> = ["gate", "up", "down"].map(String::from).into();
+        for (seed, name) in (70..).step_by(3).zip(&names) {
+            source.quantized(name, COLS, scales, seed);
+        }
+        let params = SwigluParams { dtype: t, ..SWIGLU };
+        let shapes = swiglu_shapes(&params);
+        let mut catalog = ExpertCatalog::default();
+        catalog
+            .add(&affine(), &source, 0, &shapes, &[names])
+            .unwrap();
+        let (backend, x) = (Backend::new(), empty(&params.rows(1)));
+        for choices in one_at_a_time() {
+            let mut batch = backend.new_queue().unwrap().batch();
+            let got = MoeExperts::<Affine>::moe_experts(
+                &backend,
+                &mut batch,
+                &params,
+                catalog.layout(0).unwrap(),
+                &choices.into(),
+                &x,
+                Vec::new(),
+                &mut empty(&params.rows(0)),
+            );
+            match got {
+                Ok(()) => assert_eq!(choices, SwigluWeights::default()),
+                got => assert_matches!(got, Err(Error::Unsupported(_))),
+            }
+        }
+    }
 }

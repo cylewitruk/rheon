@@ -5,9 +5,9 @@
 
 #![forbid(unsafe_code)]
 
-use rheon_core::{Backend, DType, QuantFormat, Result, TensorDesc};
+use rheon_core::{Backend, DType, QuantFormat, Result, TensorDesc, WeightArithmetic};
 
-/// Products with matrices in format `Q`.
+/// Products with matrices in format `Q`. Each call says which weights it uses; one the backend can't compute fails.
 pub trait Linear<Q: QuantFormat>: Backend {
     /// A matrix in this backend's layout. One type covers every matrix of a checkpoint in this format, including
     /// those it leaves unquantized.
@@ -21,6 +21,7 @@ pub trait Linear<Q: QuantFormat>: Backend {
         &self,
         batch: &mut Self::Batch,
         dtype: DType,
+        arithmetic: WeightArithmetic,
         matrix: &Self::Matrix,
         x: &Self::Buffer,
         out: &mut Self::Buffer,
@@ -31,6 +32,7 @@ pub trait Linear<Q: QuantFormat>: Backend {
         &self,
         batch: &mut Self::Batch,
         dtype: DType,
+        arithmetic: WeightArithmetic,
         matrix: &Self::Matrix,
         x: &Self::Buffer,
         out: &mut Self::Buffer,

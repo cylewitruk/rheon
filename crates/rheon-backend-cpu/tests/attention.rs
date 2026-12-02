@@ -13,11 +13,11 @@ use common::{TYPES, bits, buffer, close, dot, empty, matrix, read, round, run, s
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{Backend as _, DType, Dense, Error, Queue as _, TensorDesc};
 use rheon_layers_attn::{
-    CacheRows, Chunk, ExactLatentAttention, IndexState, IndexWeights, LatentAttention,
-    LatentParams, LatentState, LatentWeights, PooledIndex, Rounding,
+    CacheRows, Chunk, ExactLatentAttention, IndexState, IndexWeights, LatentArithmetic,
+    LatentAttention, LatentParams, LatentState, LatentWeights, PooledIndex, Rounding,
 };
 use rheon_layers_ssm::{
-    DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
+    DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
 };
 
 const HIDDEN: usize = 4;
@@ -88,6 +88,7 @@ impl Memory {
                 batch,
                 &p,
                 &delta_weights(),
+                &DeltaArithmetic::default(),
                 &buffer(t, x),
                 &mut sequences,
                 &mut out,
@@ -221,6 +222,7 @@ fn delta_attention_keeps_sequences_apart() {
             batch,
             &p,
             &delta_weights(),
+            &DeltaArithmetic::default(),
             &x,
             &mut sequences,
             &mut out,
@@ -258,6 +260,7 @@ fn delta_attention_rejects_sizes_that_do_not_fit() {
             &mut batch,
             &p,
             &delta_weights(),
+            &DeltaArithmetic::default(),
             &x,
             &mut sequences,
             &mut out,
@@ -375,6 +378,7 @@ impl Cache {
                 batch,
                 p,
                 &weights,
+                &LatentArithmetic::default(),
                 &buffer(t, x),
                 &mut sequences,
                 &mut out,
@@ -698,6 +702,7 @@ fn latent_attention_rejects_a_cache_that_does_not_fit() {
             &mut batch,
             &p,
             &latent_weights(true),
+            &LatentArithmetic::default(),
             &x,
             &mut sequences,
             &mut out,

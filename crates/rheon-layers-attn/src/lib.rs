@@ -18,7 +18,7 @@
 
 #![forbid(unsafe_code)]
 
-use rheon_core::{Backend, DType, QuantFormat, Result, TensorDesc};
+use rheon_core::{Backend, DType, QuantFormat, Result, TensorDesc, WeightArithmetic};
 use rheon_layers_base::Linear;
 
 /// Sizes and settings of a latent-attention layer.
@@ -123,6 +123,32 @@ pub struct IndexWeights<M, B: Backend> {
     pub offsets: B::Buffer,
 }
 
+/// Which weights each product of a latent-attention layer uses, named as in [`LatentWeights`] and [`IndexWeights`]. One
+/// choice serves all heads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LatentArithmetic {
+    /// Query down.
+    pub q_a: WeightArithmetic,
+    /// Query up.
+    pub q_b: WeightArithmetic,
+    /// Latent.
+    pub kv_a: WeightArithmetic,
+    /// Key matrices, used transposed.
+    pub keys: WeightArithmetic,
+    /// Value matrices.
+    pub values: WeightArithmetic,
+    /// Output projection.
+    pub o: WeightArithmetic,
+    /// Index query.
+    pub query: WeightArithmetic,
+    /// Index key.
+    pub key: WeightArithmetic,
+    /// Head weights of the index.
+    pub weight: WeightArithmetic,
+    /// Gate of the index.
+    pub gate: WeightArithmetic,
+}
+
 /// Rows `start..start + rows` of a cache buffer.
 #[derive(Debug)]
 pub struct CacheRows<'a, B: Backend> {
@@ -185,11 +211,13 @@ pub struct IndexState<'a, B: Backend> {
 /// Latent attention with weights in format `Q`.
 pub trait LatentAttention<Q: QuantFormat>: Linear<Q> {
     /// Encodes the layer on the rows of `x`: those of `sequences[0]` first, each sequence's in order.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a layer")]
     fn latent_attention(
         &self,
         batch: &mut Self::Batch,
         params: &LatentParams,
         weights: &LatentWeights<Self::Matrix, Self>,
+        arithmetic: &LatentArithmetic,
         x: &Self::Buffer,
         sequences: &mut [LatentState<'_, Self>],
         out: &mut Self::Buffer,

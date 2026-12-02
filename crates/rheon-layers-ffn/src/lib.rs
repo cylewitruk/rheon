@@ -2,7 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use rheon_core::{Backend, DType, DeviceBuffer as _, QuantFormat, Result, TensorDesc};
+use rheon_core::{
+    Backend, DType, DeviceBuffer as _, QuantFormat, RecordArithmetic, Result, TensorDesc,
+    WeightArithmetic,
+};
 use rheon_layers_base::Linear;
 
 /// Sizes and activation of a SwiGLU.
@@ -37,8 +40,8 @@ impl SwigluParams {
     }
 }
 
-/// The projections of a SwiGLU.
-#[derive(Clone, Debug)]
+/// The projections of a SwiGLU, or something for each of them, such as the weights its product uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SwigluWeights<M> {
     /// `[intermediate, hidden]`.
     pub gate: M,
@@ -46,6 +49,23 @@ pub struct SwigluWeights<M> {
     pub up: M,
     /// `[hidden, intermediate]`.
     pub down: M,
+}
+
+/// In the order of an expert's record: gate, up, down.
+impl From<SwigluWeights<WeightArithmetic>> for RecordArithmetic {
+    fn from(choices: SwigluWeights<WeightArithmetic>) -> Self {
+        Self::from([choices.gate, choices.up, choices.down])
+    }
+}
+
+impl From<&RecordArithmetic> for SwigluWeights<WeightArithmetic> {
+    fn from(record: &RecordArithmetic) -> Self {
+        Self {
+            gate: record.at(0),
+            up: record.at(1),
+            down: record.at(2),
+        }
+    }
 }
 
 /// The activation of a SwiGLU.
@@ -70,6 +90,7 @@ pub trait FeedForward<Q: QuantFormat>: Linear<Q> + SwigluActivation {
         batch: &mut Self::Batch,
         params: &SwigluParams,
         weights: &SwigluWeights<Self::Matrix>,
+        arithmetic: &SwigluWeights<WeightArithmetic>,
         x: &Self::Buffer,
         out: &mut Self::Buffer,
     ) -> Result<()> {
@@ -82,10 +103,24 @@ pub trait FeedForward<Q: QuantFormat>: Linear<Q> + SwigluActivation {
             self.alloc(&inner)?,
             self.alloc(&inner)?,
         ];
-        self.matmul(batch, params.dtype, &weights.gate, x, &mut gate)?;
-        self.matmul(batch, params.dtype, &weights.up, x, &mut up)?;
+        self.matmul(
+            batch,
+            params.dtype,
+            arithmetic.gate,
+            &weights.gate,
+            x,
+            &mut gate,
+        )?;
+        self.matmul(batch, params.dtype, arithmetic.up, &weights.up, x, &mut up)?;
         self.swiglu(batch, params, &gate, &up, &mut act)?;
-        self.matmul(batch, params.dtype, &weights.down, &act, out)
+        self.matmul(
+            batch,
+            params.dtype,
+            arithmetic.down,
+            &weights.down,
+            &act,
+            out,
+        )
     }
 }
 

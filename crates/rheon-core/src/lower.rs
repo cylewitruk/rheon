@@ -39,6 +39,11 @@ impl<B: Backend, S: SequenceState> LowerCx<'_, B, S> {
 pub trait Lower<B: Backend, S: SequenceState> {
     /// Whether this lowerer encodes `block`. Checked for every stage before anything is encoded.
     fn owns(&self, block: &Block) -> bool;
+    /// Whether `plan` was made with this lowerer's settings. Checked before anything is encoded.
+    fn accepts(&self, plan: &StepPlan<B>) -> Result<()> {
+        let _ = plan;
+        Ok(())
+    }
     /// Encodes `stage`. Only called for a block this lowerer [owns](Self::owns).
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, S>) -> Result<()>;
 }
@@ -58,6 +63,10 @@ impl<B: Backend, S: SequenceState, L: Lower<B, S> + ?Sized> Lower<B, S> for &L {
         (**self).owns(block)
     }
 
+    fn accepts(&self, plan: &StepPlan<B>) -> Result<()> {
+        (**self).accepts(plan)
+    }
+
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, S>) -> Result<()> {
         (**self).lower(stage, cx)
     }
@@ -69,6 +78,10 @@ pub struct Arch<'a, A>(pub &'a A);
 impl<B: Backend, A: Architecture<B>> Lower<B, A::State> for Arch<'_, A> {
     fn owns(&self, block: &Block) -> bool {
         self.0.owns(block)
+    }
+
+    fn accepts(&self, plan: &StepPlan<B>) -> Result<()> {
+        self.0.accepts(plan)
     }
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, A::State>) -> Result<()> {
@@ -83,6 +96,13 @@ macro_rules! impl_lower_tuple {
             fn owns(&self, block: &Block) -> bool {
                 let ($($l,)+) = self;
                 $($l.owns(block))||+
+            }
+
+            #[allow(non_snake_case)]
+            fn accepts(&self, plan: &StepPlan<B>) -> Result<()> {
+                let ($($l,)+) = self;
+                $($l.accepts(plan)?;)+
+                Ok(())
             }
 
             /// Dispatches to the first lowerer that owns the stage's block, the same decision
@@ -108,7 +128,7 @@ impl_lower_tuple!(L1, L2, L3, L4, L5, L6);
 impl_lower_tuple!(L1, L2, L3, L4, L5, L6, L7);
 impl_lower_tuple!(L1, L2, L3, L4, L5, L6, L7, L8);
 
-/// Validates `plan` and checks that `lowerers` own every stage's block, without encoding anything.
+/// Validates `plan` and checks that `lowerers` accept it and own every stage's block, without encoding anything.
 pub fn check<B: Backend, S: SequenceState>(
     plan: &StepPlan<B>,
     lowerers: &impl Lower<B, S>,
@@ -116,7 +136,7 @@ pub fn check<B: Backend, S: SequenceState>(
     plan.validate()?;
     match plan.stages().iter().find(|s| !lowerers.owns(&s.block)) {
         Some(stage) => Err(Error::Unsupported(stage.block.name())),
-        None => Ok(()),
+        None => lowerers.accepts(plan),
     }
 }
 

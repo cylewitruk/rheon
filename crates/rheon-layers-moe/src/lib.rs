@@ -13,7 +13,8 @@
 
 use rheon_core::{
     Backend, CombineOrder, DType, DeviceBuffer as _, Error, ExpertStore, Layout, Lease, PickId,
-    Picks, Priority, QuantFormat, RecordLayout, RecordMatrix, Result, Routing, TensorDesc,
+    Picks, Priority, QuantFormat, RecordArithmetic, RecordLayout, RecordMatrix, Result, Routing,
+    TensorDesc,
 };
 use rheon_layers_ffn::SwigluParams;
 
@@ -153,12 +154,15 @@ pub fn swiglu_record<'a, L: Layout>(
 pub trait MoeExperts<Q: QuantFormat>: Backend {
     /// Encodes `experts` on the rows of `x` into `batch`. `out` gets one row per pick, as wide as a row of
     /// `x`, in [`pick_order`]. `record` says where an expert's gate, up and down matrices are in its lease, which may
-    /// be larger than the record. The batch waits for each expert's load and keeps its lease until it completes.
+    /// be larger than the record. `arithmetic` holds for every pick. The batch waits for each expert's load and keeps its
+    /// lease until it completes.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a block")]
     fn moe_experts(
         &self,
         batch: &mut Self::Batch,
         params: &SwigluParams,
         record: &RecordLayout<Q::Layout>,
+        arithmetic: &RecordArithmetic,
         x: &Self::Buffer,
         experts: Vec<ExpertRows<Self>>,
         out: &mut Self::Buffer,
@@ -203,6 +207,7 @@ pub trait MoeBlock<Q: QuantFormat>: MoeExperts<Q> + MoeCombine {
         batch: &mut Self::Batch,
         params: &SwigluParams,
         record: &RecordLayout<Q::Layout>,
+        arithmetic: &RecordArithmetic,
         x: &Self::Buffer,
         route: &Routing,
         experts: Vec<ExpertRows<Self>>,
@@ -211,7 +216,7 @@ pub trait MoeBlock<Q: QuantFormat>: MoeExperts<Q> + MoeCombine {
         check_block(params, x, route, &experts, out)?;
         let picks = pick_order(&experts);
         let mut rows = self.alloc(&params.rows(picks.len()))?;
-        self.moe_experts(batch, params, record, x, experts, &mut rows)?;
+        self.moe_experts(batch, params, record, arithmetic, x, experts, &mut rows)?;
         self.moe_combine(
             batch,
             params,

@@ -1,11 +1,11 @@
 //! Mixture-of-experts kernels. An expert's buffer holds its record: its gate, up and down matrices.
 
 use rheon_core::{
-    DType, Error, PickId, QuantFormat, RecordLayout, RecordMatrix, RecordPart, Result, RouteRow,
-    Routing, TensorDesc, TensorView,
+    DType, Error, PickId, QuantFormat, RecordArithmetic, RecordLayout, RecordMatrix, RecordPart,
+    Result, RouteRow, Routing, TensorDesc, TensorView, WeightArithmetic,
     backend::{Batch as _, DeviceBuffer as _},
 };
-use rheon_layers_ffn::SwigluParams;
+use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
     ExactMoe, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouter, PickRows, RouterParams,
     RouterWeights, swiglu_record,
@@ -82,6 +82,7 @@ pub struct Experts {
     params: SwigluParams,
     /// Gate, up and down, in an expert's record.
     record: [Stored; 3],
+    arithmetic: SwigluWeights<WeightArithmetic>,
     x: Buffer,
     /// Each expert's record and the picks it serves. The batch holds the leases.
     served: Vec<(Buffer, Vec<PickId>)>,
@@ -121,7 +122,7 @@ impl Stored {
 
 impl Experts {
     fn run(self) -> Result<()> {
-        let t = self.t;
+        let (t, a) = (self.t, &self.arithmetic);
         let rows = t.read(&self.x);
         let rows: Vec<_> = rows.chunks_exact(self.params.hidden).collect();
         let mut out = Vec::new();
@@ -134,12 +135,12 @@ impl Experts {
             for pick in picks {
                 let x = rows[pick.row];
                 let act: Vec<f32> = gate
-                    .product(t, x)
+                    .product(t, a.gate, x)
                     .into_iter()
-                    .zip(up.product(t, x))
+                    .zip(up.product(t, a.up, x))
                     .map(|(gate, up)| swiglu(t, gate, up, self.params.clamp))
                     .collect();
-                out.extend(down.product(t, &act));
+                out.extend(down.product(t, a.down, &act));
             }
         }
         t.write(&self.out, &out)
@@ -238,6 +239,7 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeExperts<Q> for Backend {
         batch: &mut Batch,
         params: &SwigluParams,
         record: &RecordLayout<Q::Layout>,
+        arithmetic: &RecordArithmetic,
         x: &Buffer,
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
@@ -248,6 +250,10 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeExperts<Q> for Backend {
             return Err(Error::Shape(format!("experts of {params:?}")));
         }
         let matrices = swiglu_record(params, record)?;
+        for (at, matrix) in matrices.iter().enumerate() {
+            let rounds = base::Stored::rounds(&matrix.layout);
+            base::check_rounded(t, arithmetic.at(at), rounds)?;
+        }
         let mut picks = 0;
         for expert in &experts {
             let held = expert.lease.buffer().byte_len();
@@ -276,6 +282,7 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeExperts<Q> for Backend {
             t,
             params: *params,
             record: matrices.each_ref().map(Stored::new),
+            arithmetic: SwigluWeights::from(arithmetic),
             x: x.alias(),
             served,
             out: out.alias(),

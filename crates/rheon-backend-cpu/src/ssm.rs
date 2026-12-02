@@ -1,9 +1,11 @@
 //! Delta attention.
 
+use std::array;
+
 use rheon_core::{DType, Error, QuantFormat, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers_base::Linear;
 use rheon_layers_ssm::{
-    DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
+    DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
 };
 
 use crate::{
@@ -17,6 +19,7 @@ pub struct Op {
     t: Element,
     params: DeltaParams,
     weights: Weights,
+    arithmetic: DeltaArithmetic,
     x: Buffer,
     sequences: Vec<Sequence>,
     out: Buffer,
@@ -75,9 +78,11 @@ impl Op {
     /// One row through the layer, advancing its sequence's window and state.
     #[expect(clippy::many_single_char_names, reason = "the names in the definition")]
     fn row(&self, w: &Loaded, x: &[f32], window: &mut Vec<f32>, state: &mut [f32]) -> Vec<f32> {
-        let (t, p) = (self.t, &self.params);
+        let (t, p, a) = (self.t, &self.params, &self.arithmetic);
         let width = p.width();
-        let [q, k, v, f_a, g_a, b] = self.weights.inputs.each_ref().map(|m| m.product(t, x));
+        let choices = [a.q, a.k, a.v, a.f_a, a.g_a, a.b];
+        let [q, k, v, f_a, g_a, b] =
+            array::from_fn(|at| self.weights.inputs[at].product(t, choices[at], x));
 
         // The window, then this row, through the convolution in tap order.
         window.extend([q, k, v].concat());
@@ -91,8 +96,8 @@ impl Op {
             .collect();
         window.drain(..3 * width);
 
-        let decays = self.weights.f_b.product(t, &f_a);
-        let gates = self.weights.g_b.product(t, &g_a);
+        let decays = self.weights.f_b.product(t, a.f_b, &f_a);
+        let gates = self.weights.g_b.product(t, a.g_b, &g_a);
         #[expect(clippy::cast_precision_loss, reason = "head widths are far below 2^24")]
         let dim = p.dim as f32;
         let mut out = Vec::with_capacity(width);
@@ -109,8 +114,8 @@ impl Op {
             );
             let decay: Vec<f32> = (0..p.dim)
                 .map(|i| {
-                    let a = decays[h * p.dim + i] + w.bias[h * p.dim + i];
-                    (p.bound * sigmoid(w.decay[h] * a)).exp()
+                    let sum = decays[h * p.dim + i] + w.bias[h * p.dim + i];
+                    (p.bound * sigmoid(w.decay[h] * sum)).exp()
                 })
                 .collect();
             let beta = t.round(sigmoid(b[h]));
@@ -138,7 +143,7 @@ impl Op {
                 t.round((w.norm[i] * (y * inverse)) * sigmoid(gates[h * p.dim + i]))
             }));
         }
-        self.weights.o.product(t, &out)
+        self.weights.o.product(t, a.o, &out)
     }
 }
 
@@ -151,6 +156,7 @@ where
         batch: &mut Batch,
         params: &DeltaParams,
         weights: &DeltaWeights<Matrix, Self>,
+        arithmetic: &DeltaArithmetic,
         x: &Buffer,
         sequences: &mut [DeltaState<'_, Self>],
         out: &mut Buffer,
@@ -177,6 +183,20 @@ where
             let rank = a.rows();
             a.check(rank, hidden)?;
             b.check(width, rank)?;
+        }
+        let a = arithmetic;
+        for (m, choice) in [
+            (&w.q, a.q),
+            (&w.k, a.k),
+            (&w.v, a.v),
+            (&w.f_a, a.f_a),
+            (&w.f_b, a.f_b),
+            (&w.g_a, a.g_a),
+            (&w.g_b, a.g_b),
+            (&w.b, a.b),
+            (&w.o, a.o),
+        ] {
+            m.check_arithmetic(t, choice)?;
         }
         for (buffer, len) in [
             (&w.conv, params.taps * 3 * width),
@@ -207,6 +227,7 @@ where
                 bias: w.bias.alias(),
                 norm: w.norm.alias(),
             },
+            arithmetic: *arithmetic,
             x: x.alias(),
             sequences: sequences
                 .iter()

@@ -34,6 +34,12 @@ pub trait Architecture<B: Backend>: Sized + Send + Sync {
     /// Whether `block` is one of this architecture's blocks.
     fn owns(&self, block: &Block) -> bool;
 
+    /// Whether `plan` was made with this model's settings, even if passes rewrote it since.
+    fn accepts(&self, plan: &StepPlan<B>) -> Result<()> {
+        let _ = plan;
+        Ok(())
+    }
+
     /// Encodes `stage`. Only called for a block this architecture [owns](Self::owns).
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<()>;
 }

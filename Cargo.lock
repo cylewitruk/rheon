@@ -195,6 +195,7 @@ dependencies = [
  "rheon-experts",
  "rheon-layers-ffn",
  "rheon-layers-moe",
+ "rheon-quant-mlx",
 ]
 
 [[package]]

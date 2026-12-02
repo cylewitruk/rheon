@@ -8,6 +8,8 @@ use rheon_layers_residual::HyperParams;
 use rheon_layers_ssm::DeltaParams;
 use serde::Deserialize;
 
+use crate::ProductLimits;
+
 /// A layer's attention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttentionKind {
@@ -60,6 +62,8 @@ pub struct Config {
     pub delta: DeltaParams,
     /// Latent attention.
     pub latent: LatentParams,
+    /// When the weights of a product are rounded first. A checkpoint doesn't say; without limits they never are.
+    pub limits: Option<ProductLimits>,
 }
 
 impl Config {
@@ -271,6 +275,7 @@ impl TryFrom<Document> for Config {
                     tail: t.index_kpool_always_select_tail,
                 }),
             },
+            limits: None,
         };
         config.validate()?;
         Ok(config)
@@ -352,7 +357,7 @@ impl Config {
 
     /// The same model with activations of type `dtype`.
     #[must_use]
-    pub const fn with_dtype(mut self, dtype: DType) -> Self {
+    pub fn with_dtype(mut self, dtype: DType) -> Self {
         self.dtype = dtype;
         self.router.dtype = dtype;
         self.delta.dtype = dtype;

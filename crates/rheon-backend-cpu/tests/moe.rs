@@ -7,7 +7,7 @@ use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Backend as _, Batch as _, BufferWriter as _, CombineOrder, Completion as _, DType, Dense,
     DenseLayout, Error, ExpertKey, ExpertStore as _, PickId, Picks, Priority, Queue as _,
-    RecordLayout, Result, RouteRow, Routing, Signal as _, Slot, TensorDesc,
+    RecordArithmetic, RecordLayout, Result, RouteRow, Routing, Signal as _, Slot, TensorDesc,
 };
 use rheon_experts::{MemoryReader, OnDemand};
 use rheon_layers_ffn::SwigluParams;
@@ -101,7 +101,16 @@ fn encode<B: MoeBlock<Dense>>(
     experts: Vec<ExpertRows<B>>,
     out: &mut B::Buffer,
 ) -> Result<()> {
-    backend.moe_block(batch, params, &dense_layout(params), x, route, experts, out)
+    backend.moe_block(
+        batch,
+        params,
+        &dense_layout(params),
+        &RecordArithmetic::default(),
+        x,
+        route,
+        experts,
+        out,
+    )
 }
 
 /// Runs the whole block on `x` and returns its output.
@@ -222,6 +231,7 @@ fn combine_restores_split_picks_to_their_rows() {
                 &mut batch,
                 &PARAMS,
                 &dense_layout(&PARAMS),
+                &RecordArithmetic::default(),
                 &x,
                 experts,
                 &mut rows,
@@ -300,6 +310,7 @@ fn block(route: &Routing, leased: &Picks, x: usize, out: usize) -> Result<()> {
         &mut batch,
         &PARAMS,
         &dense_layout(&PARAMS),
+        &RecordArithmetic::default(),
         &Buffer::from_f32s(&vec![1.0; x]),
         route,
         experts(&store(), leased),
@@ -370,6 +381,7 @@ fn a_batch_keeps_its_experts_after_their_command_has_run() {
         &mut batch,
         &PARAMS,
         &dense_layout(&PARAMS),
+        &RecordArithmetic::default(),
         &Buffer::from_f32s(&[1.0, 2.0]),
         experts(&store, &Picks::all(&route)),
         &mut out,
@@ -408,6 +420,7 @@ fn an_expert_that_fails_to_load_leaves_the_output_untouched() {
         &mut batch,
         &PARAMS,
         &dense_layout(&PARAMS),
+        &RecordArithmetic::default(),
         &x,
         experts,
         &mut out,
@@ -452,6 +465,7 @@ fn sizes_that_overflow_are_rejected() {
             &mut batch,
             &params,
             &dense_layout(&PARAMS),
+            &RecordArithmetic::default(),
             &x,
             experts(&store, &picks),
             &mut out,
@@ -462,6 +476,7 @@ fn sizes_that_overflow_are_rejected() {
             &mut batch,
             &params,
             &dense_layout(&PARAMS),
+            &RecordArithmetic::default(),
             &x,
             &route(),
             experts(&store, &picks),
@@ -576,6 +591,7 @@ fn bf16_rounds_projections_activation_products_and_sums() {
         &mut batch,
         &params,
         &dense_layout(&params),
+        &RecordArithmetic::default(),
         &input,
         &route,
         experts,
@@ -621,6 +637,7 @@ fn other_element_types_are_unsupported() {
             &mut batch,
             &params,
             &dense_layout(&params),
+            &RecordArithmetic::default(),
             &x,
             experts,
             &mut rows
@@ -674,6 +691,7 @@ fn experts_reject_sizes_that_do_not_fit() {
             &mut batch,
             &params,
             &dense_layout(&PARAMS),
+            &RecordArithmetic::default(),
             &Buffer::from_f32s(x),
             experts(&store, &picks),
             &mut Buffer::from_f32s(&vec![0.0; out]),

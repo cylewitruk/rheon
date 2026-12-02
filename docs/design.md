@@ -322,7 +322,8 @@ reduction order or its `exp`, which aren't portable, so it matches a GPU within 
   rows. `QuantFormat` is a value: it resolves a name to `Tensors`, including a checkpoint's
   per-tensor exceptions (another bit width, or unquantized). The architecture selects and slices; `Linear<Q>::matrix`
   prepares a `Matrix` from the result. `Dense` is built first.
-- `Linear<Q>` computes `x · Wᵀ` (`matmul`) and `x · W` (`matmul_transposed`), each row of `x` on its own.
+- `Linear<Q>` computes `x · Wᵀ` (`matmul`) and `x · W` (`matmul_transposed`), each row of `x` on its own. See
+  [Product arithmetic](#product-arithmetic) for what decides a row's bits.
   `Embedding<Q>` looks rows up in a `Matrix`. `Add` and `RmsNorm` are families of their own.
 - Which projections a backend stacks into one kernel call is its business: a family passes all its matrices.
 
@@ -406,19 +407,151 @@ checkpoint may mix the two. Quantized values stay packed in memory.
   to `E`, the scales' type, or `f32` if that is `f16`.
 - The CPU reference is matched within tolerance, so it doesn't fix the order of the sums. Exact mode has to: the order
   decides the final bits of a value next to a tie.
-- A GPU may round the dequantized weights to `E`, as for embeddings, before it accumulates many rows at once, and that
-  changes the results. The architecture declares the arithmetic it requires per logical projection and chunk; lowering
-  keeps it when sequences are batched or picks regrouped, and a backend may use any kernel that satisfies it. The CPU
-  backend has only the one-row form so far.
+- A GPU may round the dequantized weights to the product's promoted type before it accumulates many rows at once, and
+  that changes the results. [Product arithmetic](#product-arithmetic) says how that is declared.
 - *Evidence.* MLX 0.32.4 on the one GPU tested. Embeddings: equal on every element, halfway points included. Products,
   4-bit in groups of 64, four shapes up to 64 × 512: of one `bf16` row, in both directions, equal once rounded; of 32
   rows, forward only, equal with the weights rounded to `bf16` first and sums in `f64` (one of 3,328 values differs with
-  sums in `f32`), and about 60% equal with the weights unrounded. Not measured: where the GPU changes form, gathered
-  experts, the transposed form of many rows, other bits, real widths, and products that MLX splits.
+  sums in `f32`), and about 60% equal with the weights unrounded. [Measured switches](#product-arithmetic) covers more rows, sizes and
+  kinds of product.
 
 `Affine` reads a config's quantization block: a default of bits and group size, per-matrix entries, and `false` for a
 matrix left unquantized. Modes other than `affine`, and bits or groups the format doesn't read, are errors that name the
 entry. Resolving a matrix checks the descriptors of its tensors and reads no values.
+
+#### Product arithmetic
+
+Two separate things decide the bits of a product's row:
+
+- *Weight arithmetic*: whether each weight is rounded before it is used, and to which type. The type is the product's own,
+  after its operands are promoted: with `bf16` scales and `f32` activations it is `f32`. An embedding is a lookup with a
+  contract of its own, so the two rules agree only when the types do.
+- *Reduction*: how the terms are grouped and added, which includes whether scale and bias are factored out of a group,
+  and whether partial sums are rounded, as where a product is split.
+
+The CPU reference fixes the first and matches the second within tolerance. Exact replay needs both, and a row is
+independent of the others in its call only once both are fixed. Dense products, such as the router's and the
+hyper-connections', have no weight arithmetic but need their reduction fixed too.
+
+**Declared per logical product and chunk.** A logical chunk is consecutive rows of one sequence that the architecture
+treats as one: a prompt chunk, or a single decoded or verified row. The architecture resolves the arithmetic of each
+distinct logical product of a chunk on its own: a stacked gate and up, its down, each MLA projection as that path
+applies it, each per-head map in its direction, the head for the rows it projects. Products share a choice only where
+their equivalence is established. Batching sequences, or moving work to another rank, keeps each chunk's choices. A
+backend may use any kernel that gives the declared bits, and one it lacks is an unsupported operation, never a
+substitute.
+
+**Experts.** A reference may choose an expert product's arithmetic from the whole gather: whether the pairs are sorted,
+how many there are per expert, and the eligibility of gate, up and down separately. The choices are resolved against the
+intact logical chunk, before anything is partitioned, and each expert's rows keep a reference to them through every
+split. Running a chunk in several physical steps is valid only where that context is already known.
+
+**Recorded, not derived.** The rules are data: a versioned profile of the reference that produced a capture, independent
+of the device that runs. A run in exact mode uses the recorded profile; a product it doesn't cover is unsupported there.
+A baseline run may use the unrounded weights for it. Runs with different profiles are different settings.
+
+**On the CPU.** `quant-mlx` has the rounded products in both directions, for matrices with `bf16` scales and `bf16` rows. They
+take every layout the crate reads. GPU fixtures cover groups of 64, within the CPU's tolerance: forward and gathered at 4
+bits, transposed at 4 and 8.
+
+**Measured switches.** MLX 0.32.4 on one M4 Max: random tables, groups of 64, `bf16`. At least 99.7% of `bf16` values
+equal exact sums with the weights that this table names. With the other weights, 50–67% do.
+
+| Product | Weights are rounded from | Measured on |
+| ---- | ---- | ---- |
+| Forward, both widths ≤ 2048 | 13 rows | two per-head shapes, 4-bit |
+| Forward, both ≤ 4096, one > 2048 | 15 rows | eight shapes at 4 bits, three at 8 |
+| Forward, a width > 4096 | 13 rows | seven shapes, 4-bit |
+| Transposed | 4 rows | six shapes and two per-head at 4 bits, one at 8 |
+| Gathered, one row a pick, sorted | 4 picks per stacked expert | stacks of 4 and 8, 4-bit |
+| Gathered, one row a pick, unsorted | never, up to 64 picks | the same |
+| Gathered, several rows an expert | the forward limits | the same |
+
+- Forward products were compared on their first 512 outputs. "Unsorted" means that the call said so; the picks were the
+  same, in order.
+- MLX's code also asks for 16 sorted picks in all. The stacks measured can't tell that limit from the other.
+- MLX splits some forward products of many rows along their inputs, where its formula says. Forward calls of 2 to 12 rows
+  also add in another order than one row. Each changes under 0.1% of `bf16` values, and the weights stay the same.
+- One exception to the table: transposed calls under 4 rows, with at least 1024 inputs. They match neither kind of weight
+  as a single sum. MLX adds them in 8 parts up to 8192 inputs, and in 32 above, and rounds each part to `bf16`. How it adds
+  the parts depends on the shape. GLM-5 has no such product.
+
+Not measured: other chips, other group sizes, real weights.
+
+**Carrying the choice.** This covers weight arithmetic only. Reductions stay within the CPU's tolerance.
+
+- `core` gets `WeightArithmetic { Stored, Rounded }`. `Rounded` rounds each weight to the product's type before using it.
+  An unquantized matrix gives the same product either way.
+- `Linear::matmul` and `matmul_transposed` take one, for all rows of the call.
+- A family with several products takes one for each: `SwigluWeights<WeightArithmetic>`, since that struct is generic, and
+  new `LatentArithmetic` and `DeltaArithmetic`.
+- `core` gets `RecordArithmetic`: a choice for each matrix of a record, in the record's order. Core still doesn't know
+  what the matrices mean. The blocks that run routed experts (`Moe`, `MoeLocal`, `Exchange`) hold one, and `moe_experts`
+  and `moe_block` take it for all picks of the call. `FeedForward` holds one too, for gate, up and down. `MoeShared` holds
+  both, the routed and the shared: they can differ, as in a 17-row chunk under the gather limit.
+- A backend that can't do what is asked fails when the product is encoded. On the CPU that is `Rounded` with a quantized
+  matrix, where the scales or the rows aren't `bf16`.
+
+**Choices are made before work is split or fused.** GLM-5's `plan` knows the step's shape, so it puts the choices for the
+intact chunk in those blocks. A pass that splits or fuses a block copies them, and each rank uses them as they are. No pick
+carries anything, and a pass's lowerer needs nothing new.
+
+**A plan and its model agree.** Attention takes its choices from the model, and other blocks from the plan. `Lower::accepts`
+and `Architecture::accepts` check a plan before anything is encoded. GLM-5 compares every choice in the plan, also in blocks
+that passes put there, with its own. A plan whose choices differ is an error, whether it was made with other limits or
+lost a choice. Other limits that choose the same for its shape pass.
+
+**The limits.** `ProductLimits`, in `arch-glm5`, holds the table as data: the row limits by width, the transposed
+limit, and for gathers the picks from which the reference sorts and the pick limits. It answers `forward(rows, [out, in])`,
+`transposed(rows)` and `experts(picks, experts)`; the stack's size is the model's number of experts. `Config` has an
+`Option` of it, outside what a checkpoint's config says. `None` is the baseline: `Stored` everywhere, which is today's
+behaviour.
+
+Limits apply only to what was measured, and `Glm5::load` checks that:
+
+- It takes a `Coverage`: the layouts measured for each kind of product, forward, transposed and gathered. With limits, every quantized
+  matrix must have a layout covered for each kind it is used in, and the activations must be `bf16`. So 8-bit matrices
+  pass as forward ones, and are refused as routed experts until a gather of them is measured. Unquantized matrices always
+  pass.
+- Products that the reference stacks (delta attention's inputs; gate and up) must share a layout. Then one choice, made
+  for the stack's size, serves them all.
+- A reference that stacks its slots instead of a layer's experts can give two ranks different choices for the same chunk.
+  No limits describe that, so it isn't covered.
+
+**How GLM-5 chooses.**
+
+- Decode, verify, and prompt chunks of up to 16 rows use `Stored`: the reference gives each row its one-row bits.
+- In a longer chunk, each product asks the limits with the chunk's rows. Key maps are transposed and value maps forward.
+  The shared expert asks as a dense feed-forward layer does. Routed experts ask with how many picks there are, which is
+  all that matters.
+- `Choices::new(config, shape)` gives a named choice for each logical product of a step. `plan` and `lower` read them from
+  there. Attention layers pass the ranks of their weights, which the config doesn't say.
+- A chunk of over 16 rows has to be accepted whole. Running part of it again after a checkpoint is another chunk, so it may
+  give other bits. The reference only ever keeps part of a step of up to 16 rows. This isn't checked.
+- The head asks with the rows that the reference projects. After a prompt that is the last row, so `Stored`.
+
+One choice per product is enough for a step, which holds one prompt chunk or rows that are chunks of their own. A step
+that runs several prompt chunks at once has to choose for each, and run products that differ in separate calls.
+
+**Tests.**
+
+- *Choices.* Checked by name for every logical product at 16 and 17 rows, at and next to each limit, and with limits that
+  round only up to one width, so that each product must ask with its own sizes. `plan`'s blocks are checked against them.
+- *Products.* Checked against the GPU fixtures within the CPU's tolerance. At least one output of each fixture is further
+  from the other choice than that tolerance, so the wrong choice fails.
+- *Families.* Both rounded products add in the order that the CPU uses for an unquantized matrix. So rounding one matrix of a
+  layer has to equal replacing it by an unquantized copy of its rounded weights, and has to change the output.
+- *Model.* The same for each stack, and for one projection of every expert, at 17 rows; at 16 the copies change the logits.
+  The index's matrices only choose keys, so the family tests check those instead.
+- *Expert parallelism.* A step of 4-bit experts over the limit, whose two parts are under it, gives the same bits split and
+  unsplit, and with copies of the rounded weights. If either part loses the choice, the result changes.
+- *Plans.* A plan whose choices differ, from other limits or because one was lost, is refused before anything is encoded.
+- *Load.* A layout that isn't covered for its kind of product, `f32` activations, and stacked products with two layouts are
+  errors. All of them load without limits.
+
+No pass fuses shared experts yet. One that does needs a test of fused against unfused with the two choices different.
+
+**Deferred.** Declared reductions, which exact replay also needs, and reading limits from a capture.
 
 **Expert catalog and records (`core`).** A `Lease` is one buffer, so an expert is one record.
 

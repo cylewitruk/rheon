@@ -6,7 +6,7 @@
 use std::{
     assert_matches,
     borrow::Cow,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     sync::Arc,
 };
@@ -15,8 +15,9 @@ use half::f16;
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture, Backend as _, CombineOrder, DType, Dense, DeviceBuffer as _, Error,
-    ExpertCatalog, ExpertKey, Picks, Priority, QuantFormat, RecordLayout, Result, RouteRow,
-    Routing, Sequence, SequenceState, Step, TensorDesc, TensorSource, TensorView,
+    ExpertCatalog, ExpertKey, ExpertStore, Picks, Priority, QuantFormat, RecordArithmetic,
+    RecordLayout, Result, RouteRow, Routing, Sequence, SequenceState, Step, TensorDesc,
+    TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueKind},
     lower::{Arch, Lower, LowerCx},
@@ -51,15 +52,15 @@ fn weights(layer: u16, expert: u16) -> Vec<f32> {
         .collect()
 }
 
-type Store = OnDemand<Backend, Owned>;
+type Store<Q = Dense> = OnDemand<Backend, Owned<Q>>;
 
 /// Reads only the experts that a rank owns.
-struct Owned {
-    reader: SourceReader<Dense, Weights>,
+struct Owned<Q: QuantFormat = Dense> {
+    reader: SourceReader<Q, Weights>,
     ids: BTreeSet<u16>,
 }
 
-impl Reader for Owned {
+impl<Q: QuantFormat> Reader for Owned<Q> {
     fn size(&self) -> usize {
         self.reader.size()
     }
@@ -156,11 +157,21 @@ fn zeroed(bytes: usize) -> Buffer {
     Buffer::from_bytes(vec![0; bytes])
 }
 
+/// What layer `layer` chooses for a step of `picks` picks. Layer 1 rounds its weights from 8 picks on, which a whole step of
+/// two rows has, but neither rank does.
+fn arithmetic(layer: u16, picks: usize) -> RecordArithmetic {
+    if layer == 1 && picks >= 8 {
+        RecordArithmetic::from([WeightArithmetic::Rounded; 3])
+    } else {
+        RecordArithmetic::default()
+    }
+}
+
 /// Two MoE layers with weights in format `Q`: x, route of each layer → y.
 struct Model<Q: QuantFormat = Dense> {
     params: [SwigluParams; 2],
     catalog: Arc<ExpertCatalog<Q>>,
-    experts: Store,
+    experts: Store<Q>,
 }
 
 /// The model's crate claims exactness wherever the families it uses are exact.
@@ -184,7 +195,11 @@ where
         for layer in 0..2 {
             let route = plan.input(ValueKind::Route);
             let y = plan.value(ValueKind::Activation);
-            plan.push(Block::Moe { layer }, Lane::Gpu, [x, route], [y]);
+            let StepShape::Decode { sequences } = shape else {
+                return Err(Error::Unsupported("steps other than decode"));
+            };
+            let arithmetic = arithmetic(layer, 4 * sequences);
+            plan.push(Block::Moe { layer, arithmetic }, Lane::Gpu, [x, route], [y]);
             x = y;
         }
         Ok(plan)
@@ -195,9 +210,10 @@ where
     }
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, ()>) -> Result<()> {
-        let Block::Moe { layer } = stage.block else {
+        let Block::Moe { layer, arithmetic } = &stage.block else {
             unreachable!("owns only Moe");
         };
+        let layer = *layer;
         let [x, route] = stage.inputs[..] else {
             unreachable!("validated");
         };
@@ -207,27 +223,29 @@ where
         let mut out = zeroed(x.byte_len());
         let params = &self.params[usize::from(layer)];
         let record = self.catalog.layout(layer)?;
-        Backend.moe_block(cx.batch, params, record, x, route, experts, &mut out)?;
+        Backend.moe_block(
+            cx.batch, params, record, arithmetic, x, route, experts, &mut out,
+        )?;
         cx.values.bind(stage.outputs[0], Bound::Buffer(out))
     }
 }
 
 /// Rewrites each `Moe` stage into dispatch → local experts ∥ exchange with `peer` → combine. Even expert ids
 /// are local; odd ones belong to the peer.
-struct ExpertParallel {
+struct ExpertParallel<F: QuantFormat = Dense> {
     peer: u16,
     params: [SwigluParams; 2],
-    local: Store,
-    remote: Store,
+    local: Store<F>,
+    remote: Store<F>,
 }
 
-impl<B: rheon_core::Backend> Pass<B> for ExpertParallel {
-    type Lower<'a, Q: QuantFormat> = Lowerer<'a, Q>;
+impl<B: rheon_core::Backend, F: QuantFormat> Pass<B> for ExpertParallel<F> {
+    type Lower<'a, Q: QuantFormat> = Lowerer<'a, Q, F>;
 
     fn lowerer<'a, Q: QuantFormat>(
         &'a self,
         experts: Option<&'a ExpertCatalog<Q>>,
-    ) -> Lowerer<'a, Q> {
+    ) -> Lowerer<'a, Q, F> {
         Lowerer {
             pass: self,
             experts,
@@ -237,7 +255,7 @@ impl<B: rheon_core::Backend> Pass<B> for ExpertParallel {
     fn run(&self, plan: &mut StepPlan<B>) -> Result<()> {
         let mut at = 0;
         while at < plan.stages().len() {
-            let Block::Moe { layer } = plan.stages()[at].block else {
+            let Block::Moe { layer, arithmetic } = plan.stages()[at].block.clone() else {
                 at += 1;
                 continue;
             };
@@ -256,6 +274,7 @@ impl<B: rheon_core::Backend> Pass<B> for ExpertParallel {
             let exchange = Block::Exchange {
                 layer,
                 peer: self.peer,
+                arithmetic: arithmetic.clone(),
             };
             let rewritten = [
                 stage(
@@ -265,7 +284,7 @@ impl<B: rheon_core::Backend> Pass<B> for ExpertParallel {
                     &[local, remote],
                 ),
                 stage(
-                    Block::MoeLocal { layer },
+                    Block::MoeLocal { layer, arithmetic },
                     Lane::Gpu,
                     &[x, local],
                     &[local_out],
@@ -286,12 +305,12 @@ impl<B: rheon_core::Backend> Pass<B> for ExpertParallel {
 }
 
 /// Lowers the blocks [`ExpertParallel`] inserts, with weights in format `Q`.
-struct Lowerer<'a, Q: QuantFormat> {
-    pass: &'a ExpertParallel,
+struct Lowerer<'a, Q: QuantFormat, F: QuantFormat> {
+    pass: &'a ExpertParallel<F>,
     experts: Option<&'a ExpertCatalog<Q>>,
 }
 
-impl<Q: QuantFormat> Lowerer<'_, Q> {
+impl<Q: QuantFormat, F: QuantFormat> Lowerer<'_, Q, F> {
     fn record(&self, layer: u16) -> Result<&RecordLayout<Q::Layout>> {
         let experts = self
             .experts
@@ -300,13 +319,16 @@ impl<Q: QuantFormat> Lowerer<'_, Q> {
     }
 }
 
-impl<Q: QuantFormat> Takes<Q> for Lowerer<'_, Q> {}
+/// The stores hold records in the model's format.
+#[expect(clippy::mismatching_type_param_order, reason = "one format for both")]
+impl<Q: QuantFormat> Takes<Q> for Lowerer<'_, Q, Q> {}
 
 /// Runs `store`'s experts on `x` for a pick set, binding their per-pick rows to the stage's output.
 fn run_experts<Q: QuantFormat, S: SequenceState>(
-    store: &Store,
+    store: &impl ExpertStore<Backend>,
     record: &RecordLayout<Q::Layout>,
     params: &SwigluParams,
+    arithmetic: &RecordArithmetic,
     layer: u16,
     stage: &Stage,
     cx: &mut LowerCx<'_, Backend, S>,
@@ -322,11 +344,11 @@ where
     let mut rows = Backend.alloc(&params.rows(picks.picks.len()))?;
     let x = cx.values.buffer(x)?;
     params.rows(picks.rows).check_bytes(x.byte_len())?;
-    Backend.moe_experts(cx.batch, params, record, x, experts, &mut rows)?;
+    Backend.moe_experts(cx.batch, params, record, arithmetic, x, experts, &mut rows)?;
     cx.values.bind(stage.outputs[0], Bound::Buffer(rows))
 }
 
-impl<Q: QuantFormat, S: SequenceState> Lower<Backend, S> for Lowerer<'_, Q>
+impl<Q: QuantFormat, F: QuantFormat, S: SequenceState> Lower<Backend, S> for Lowerer<'_, Q, F>
 where
     Backend: MoeExperts<Q>,
 {
@@ -341,7 +363,7 @@ where
     }
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, S>) -> Result<()> {
-        match stage.block {
+        match &stage.block {
             Block::Dispatch { .. } => {
                 let route = cx.values.route(stage.inputs[0])?;
                 let local = Picks::select(route, |id| id % 2 == 0);
@@ -349,24 +371,28 @@ where
                 cx.values.bind(stage.outputs[0], Bound::Picks(local))?;
                 cx.values.bind(stage.outputs[1], Bound::Picks(remote))?;
             }
-            Block::MoeLocal { layer } => {
-                let params = &self.pass.params[usize::from(layer)];
+            Block::MoeLocal { layer, arithmetic } => {
+                let params = &self.pass.params[usize::from(*layer)];
                 run_experts::<Q, S>(
                     &self.pass.local,
-                    self.record(layer)?,
+                    self.record(*layer)?,
                     params,
-                    layer,
+                    arithmetic,
+                    *layer,
                     stage,
                     cx,
                 )?;
             }
-            Block::Exchange { layer, .. } => {
-                let params = &self.pass.params[usize::from(layer)];
+            Block::Exchange {
+                layer, arithmetic, ..
+            } => {
+                let params = &self.pass.params[usize::from(*layer)];
                 run_experts::<Q, S>(
                     &self.pass.remote,
-                    self.record(layer)?,
+                    self.record(*layer)?,
                     params,
-                    layer,
+                    arithmetic,
+                    *layer,
                     stage,
                     cx,
                 )?;
@@ -388,7 +414,7 @@ where
                         rows: v.buffer(remote_rows)?,
                     },
                 ];
-                let params = &self.pass.params[usize::from(layer)];
+                let params = &self.pass.params[usize::from(*layer)];
                 let mut out = Backend.alloc(&params.rows(route.rows.len()))?;
                 Backend.moe_combine(cx.batch, params, route, &parts, &mut out)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(out))?;
@@ -436,13 +462,22 @@ fn run(
     lowerers: &impl Lower<Backend, ()>,
     rows: &[f32],
 ) -> Result<Vec<f32>> {
+    run_on(plan, lowerers, Buffer::from_f32s(rows)).map(|y| y.to_f32s())
+}
+
+/// The same for rows of any activation type.
+fn run_on(
+    plan: &StepPlan<Backend>,
+    lowerers: &impl Lower<Backend, ()>,
+    rows: Buffer,
+) -> Result<Buffer> {
     let backend = Backend::new();
     let queue = backend.new_queue()?;
     let mut values = Bindings::new(plan);
     let [x, first, second] = plan.inputs()[..] else {
         unreachable!("three inputs");
     };
-    values.bind(x, Bound::Buffer(Buffer::from_f32s(rows)))?;
+    values.bind(x, Bound::Buffer(rows))?;
     let picks = [
         [[6, 1, 3, 4], [3, 0, 7, 6]], // each row's picks in the first layer
         [[2, 5, 4, 0], [1, 2, 6, 5]], // and in the second
@@ -468,7 +503,7 @@ fn run(
     step.submit(&queue)?
         .finish(&mut [&mut a, &mut b], &[1, 1])?;
     let y = plan.stages().last().unwrap().outputs[0];
-    Ok(values.buffer(y)?.to_f32s())
+    Ok(Buffer::from_bytes(values.buffer(y)?.to_bytes()))
 }
 
 fn expert_parallel() -> ExpertParallel {
@@ -590,4 +625,161 @@ fn validate_rejects_reads_before_writes() {
         },
     );
     assert_matches!(plan.validate(), Err(Error::InvalidConfig(_)));
+}
+
+mod quantized {
+    //! The same rewrite with 4-bit experts. Layer 1 rounds its weights, as the choice was made for the whole step.
+
+    use half::bf16;
+    use rheon_quant_mlx::{Affine, AffineParams, AffineWeight};
+
+    use super::*;
+
+    /// Width of a row, and between an expert's projections.
+    const WIDE: usize = 32;
+
+    fn params() -> [SwigluParams; 2] {
+        [Some(0.5), None].map(|clamp| SwigluParams {
+            dtype: DType::BF16,
+            hidden: WIDE,
+            intermediate: WIDE,
+            clamp,
+        })
+    }
+
+    fn name(layer: u16, expert: u16, part: &str) -> String {
+        format!("{layer}.{expert}.{part}")
+    }
+
+    /// The experts of both layers. If `copied`, those of layer 1 are unquantized copies of their rounded weights.
+    fn weights(copied: bool) -> (Affine, Weights) {
+        let mut tensors = HashMap::new();
+        let mut format = Affine {
+            default: Some(AffineParams::new(4, WIDE).unwrap()),
+            overrides: BTreeMap::new(),
+        };
+        for (layer, expert) in (0..2).flat_map(|layer| (0..8).map(move |expert| (layer, expert))) {
+            for (at, part) in (0..).zip(["gate", "up", "down"]) {
+                let name = name(layer, expert, part);
+                let seed = u32::from(layer * 100 + expert * 10) + at;
+                let words: Vec<u8> = (0..u32::try_from(WIDE * WIDE / 8).unwrap())
+                    .flat_map(|i| (i.wrapping_mul(0x9E37_79B9) ^ (seed * 7919)).to_le_bytes())
+                    .collect();
+                let scale = |i: usize| {
+                    let v = u16::try_from((i * 37 + seed as usize * 13) % 97).unwrap();
+                    f32::from(v) / 4000.0 + 0.008
+                };
+                let part = |factor: f32| -> Vec<u8> {
+                    let values = (0..WIDE).map(|i| bf16::from_f32(scale(i) * factor));
+                    values.flat_map(bf16::to_le_bytes).collect()
+                };
+                let group = TensorDesc::new(DType::BF16, [WIDE, 1]);
+                let parts = [
+                    (TensorDesc::new(DType::U32, [WIDE, WIDE / 8]), words),
+                    (group.clone(), part(1.0)),
+                    (group, part(-7.4)),
+                ];
+                if layer == 1 && copied {
+                    let [weight, scales, biases] = parts
+                        .each_ref()
+                        .map(|(desc, bytes)| TensorView::new(desc.clone(), bytes).unwrap());
+                    let params = AffineParams::new(4, WIDE).unwrap();
+                    let matrix = AffineWeight::new(&weight, &scales, &biases, params).unwrap();
+                    let values = (0..WIDE).flat_map(|row| matrix.embedding(row));
+                    let bytes = values
+                        .flat_map(|v| bf16::from_f32(v).to_le_bytes())
+                        .collect();
+                    let desc = TensorDesc::new(DType::BF16, [WIDE, WIDE]);
+                    tensors.insert(format!("{name}.weight"), (desc, bytes));
+                    format.overrides.insert(name, None);
+                } else {
+                    let names = ["weight", "scales", "biases"].map(|p| format!("{name}.{p}"));
+                    tensors.extend(names.into_iter().zip(parts));
+                }
+            }
+        }
+        (format, Weights(tensors))
+    }
+
+    /// The catalog of the two layers.
+    fn catalog(copied: bool) -> (Arc<ExpertCatalog<Affine>>, Weights) {
+        let (format, weights) = weights(copied);
+        let mut catalog = ExpertCatalog::default();
+        for layer in 0..2 {
+            let names: Vec<Vec<String>> = (0..8)
+                .map(|e| ["gate", "up", "down"].map(|p| name(layer, e, p)).into())
+                .collect();
+            let shapes = swiglu_shapes(&params()[usize::from(layer)]);
+            catalog
+                .add(&format, &weights, layer, &shapes, &names)
+                .unwrap();
+        }
+        (Arc::new(catalog), weights)
+    }
+
+    fn store(copied: bool, ids: impl Iterator<Item = u16>) -> Store<Affine> {
+        let (catalog, weights) = catalog(copied);
+        let reader = Owned {
+            reader: SourceReader::new(catalog, weights),
+            ids: ids.collect(),
+        };
+        OnDemand::new(Arc::new(Backend::new()), 16, reader).unwrap()
+    }
+
+    fn model(copied: bool) -> Model<Affine> {
+        Model {
+            params: params(),
+            catalog: catalog(copied).0,
+            experts: store(copied, 0..8),
+        }
+    }
+
+    fn rows() -> Buffer {
+        let values = (0..2 * WIDE).map(|i| {
+            let v = u16::try_from((i * 29 + i * i * 3) % 89).unwrap();
+            bf16::from_f32(f32::from(v) / 40.0 - 1.1)
+        });
+        Buffer::from_bytes(values.flat_map(bf16::to_le_bytes).collect())
+    }
+
+    /// What the single-rank plan gives, and the rewritten one after `change`.
+    fn run_split(copied: bool, change: impl Fn(&mut StepPlan<Backend>)) -> [Vec<u8>; 2] {
+        let model = model(copied);
+        let mut plan = decode_plan();
+        let single = run_on(&plan, &(Arch(&model),), rows()).unwrap();
+        let pass = ExpertParallel {
+            peer: 1,
+            params: params(),
+            local: store(copied, (0..8).filter(|e| e % 2 == 0)),
+            remote: store(copied, (0..8).filter(|e| e % 2 == 1)),
+        };
+        pass.run(&mut plan).unwrap();
+        change(&mut plan);
+        let lowerer = rheon_plan::lowerer::<Backend, Model<Affine>, _>(&pass, &model);
+        let split = run_on(&plan, &(Arch(&model), lowerer), rows()).unwrap();
+        [single, split].map(|y| y.to_bytes())
+    }
+
+    #[test]
+    fn both_ranks_use_the_choice_made_for_the_whole_step() {
+        let [single, split] = run_split(false, |_| ());
+        assert_eq!(single, split);
+        // The choice is to round: with rounded copies of layer 1's weights, nothing changes.
+        assert_eq!(run_split(true, |_| ()), [single.clone(), single.clone()]);
+        // It reaches each rank: where one loses it, the result changes.
+        for lost in ["moe-local", "exchange"] {
+            let [_, changed] = run_split(false, |plan| {
+                for stage in plan.stages_mut() {
+                    let found = stage.block.name() == lost;
+                    if let Block::MoeLocal { arithmetic, .. } | Block::Exchange { arithmetic, .. } =
+                        &mut stage.block
+                        && found
+                    {
+                        *arithmetic = RecordArithmetic::default();
+                    }
+                }
+            });
+            assert_ne!(changed, single, "{lost}");
+        }
+    }
 }

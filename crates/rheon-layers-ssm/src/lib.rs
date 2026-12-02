@@ -14,7 +14,7 @@
 
 #![forbid(unsafe_code)]
 
-use rheon_core::{Backend, DType, QuantFormat, Result, TensorDesc};
+use rheon_core::{Backend, DType, QuantFormat, Result, TensorDesc, WeightArithmetic};
 use rheon_layers_base::Linear;
 
 /// Sizes and settings of a delta-attention layer.
@@ -89,6 +89,29 @@ pub struct DeltaWeights<M, B: Backend> {
     pub norm: B::Buffer,
 }
 
+/// Which weights each product of a delta-attention layer uses, named as in [`DeltaWeights`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeltaArithmetic {
+    /// `q` projection.
+    pub q: WeightArithmetic,
+    /// `k` projection.
+    pub k: WeightArithmetic,
+    /// `v` projection.
+    pub v: WeightArithmetic,
+    /// Low-rank decay input.
+    pub f_a: WeightArithmetic,
+    /// Decay.
+    pub f_b: WeightArithmetic,
+    /// Low-rank output gate input.
+    pub g_a: WeightArithmetic,
+    /// Output gate.
+    pub g_b: WeightArithmetic,
+    /// Write strengths.
+    pub b: WeightArithmetic,
+    /// Output projection.
+    pub o: WeightArithmetic,
+}
+
 /// One sequence's part of a step: its rows, its committed window and state, and where the step's go.
 #[derive(Debug)]
 pub struct DeltaState<'a, B: Backend> {
@@ -107,11 +130,13 @@ pub struct DeltaState<'a, B: Backend> {
 /// Delta attention with weights in format `Q`.
 pub trait DeltaAttention<Q: QuantFormat>: Linear<Q> {
     /// Encodes the layer on the rows of `x`: those of `sequences[0]` first, each sequence's in order.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a layer")]
     fn delta_attention(
         &self,
         batch: &mut Self::Batch,
         params: &DeltaParams,
         weights: &DeltaWeights<Self::Matrix, Self>,
+        arithmetic: &DeltaArithmetic,
         x: &Self::Buffer,
         sequences: &mut [DeltaState<'_, Self>],
         out: &mut Self::Buffer,
