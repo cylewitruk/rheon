@@ -2,8 +2,9 @@
 
 Status: draft, revised 2026-12-02: rheon is a hardware- and model-agnostic engine of composable capabilities,
 verified against a reference prototype by comparing outputs for the same inputs. Phase 0 (workspace scaffold) is
-implemented, with the core contracts below (combine order, slot status, segmented steps, pass lowerers and
-capability traits) in place; nothing beyond it yet.
+implemented. Phase 2 is under way: the core contracts, the layer families, `arch-glm5`, on-demand experts and the CPU
+backend are in place, tested on small made-up models. A real checkpoint hasn't been run yet. The Metal
+backend has its memory and queues (piece 1 of its [build order](#build-order)), and no kernels yet.
 
 ## Goals
 
@@ -27,7 +28,7 @@ capability traits) in place; nothing beyond it yet.
 
 ## Non-goals (for now)
 
-- Training or autograd.
+- Automatic differentiation. Training comes later ([Pruning and training](#pruning-and-training)).
 - A general graph compiler. The plan IR stays coarse (blocks, not ops).
 - Backends other than CPU and Metal before Phase 6.
 - Compatibility with the reference prototype's wire protocols, file formats, checkpoints or code structure.
@@ -45,7 +46,8 @@ takes from it:
 - **performance baselines**: the same capability set on the same hardware and workload.
 
 rheon reimplements each capability from its idea and its reference outputs, not by porting the prototype's
-structure, and adopts one only once the prototype has shown it exact and its effect measured.
+structure, and adopts one only once the prototype has shown it exact and its effect measured. Training is the exception,
+as the prototype has none: it is checked against numerical gradients instead.
 
 ### Capabilities proven there
 
@@ -503,7 +505,8 @@ lost a choice. Other limits that choose the same for its shape pass.
 
 **The limits.** `ProductLimits`, in `arch-glm5`, holds the table as data: the row limits by width, the transposed
 limit, and for gathers the picks from which the reference sorts and the pick limits. It answers `forward(rows, [out, in])`,
-`transposed(rows)` and `experts(picks, experts)`; the stack's size is the model's number of experts. `Config` has an
+`transposed(rows)` and `experts(picks, experts)`; the stack's size is the model's number of experts
+(for pruned checkpoints, see [Pruned models](#pruned-models)). `Config` has an
 `Option` of it, outside what a checkpoint's config says. `None` is the baseline: `Stored` everywhere, which is today's
 behaviour.
 
@@ -912,6 +915,126 @@ actual dispatch and arithmetic:
 - **Notices.** MLX's MIT notice ships in source and binary distributions. Ported kernels keep their own notices,
   checked per file (including generated headers); a modified Apache-2.0 file is marked as modified.
 
+### Build order
+
+Each piece ends with fixtures that its outputs must match, then review. Later pieces are designed when they are reached.
+
+| Piece | Scope | Gate |
+| ---- | ---- | ---- |
+| 1 | Device, buffers, queues, batches, completions | The CPU backend's completion and lease tests, with a GPU copy as the command |
+| 2 | `Linear<Affine>` for quantized matrices, both directions, stored and rounded weights | Raw output bytes equal MLX's on the same GPU |
+| 3 | Unquantized matrices, embedding, addition, RMS norm (the rest of `base`) | The same |
+| 4 | `ffn` and `moe` | The same; split and fused routes agree bitwise |
+| 5 | `ssm` and `attn` | Outputs and states equal the reference's |
+| 6 | `residual`, then a small made-up GLM-5 | Runs to logits, within tolerance of the CPU backend |
+
+### Piece 1: device and queues
+
+- **Dependencies.** `objc2-metal`, with the `objc2`, `objc2-foundation` and `block2` crates it builds on. The crate compiles
+  to nothing outside macOS. It is the one place in the workspace with Objective-C calls; each `unsafe` block states why it
+  holds.
+- **Backend.** `Backend::new()` takes the system's default device and fails if there is none.
+- **Buffers.** Shared memory that both sides address, zeroed when allocated. The handle isn't `Clone`. Recorded commands and
+  writers hold an internal alias, which a command drops once the GPU has finished with it, so `in_use` means what it does
+  on the CPU. Metal has no empty buffers and copies whole words, so it gets padded ones; `byte_len` is the tensor's.
+- **Host access.** Each allocation counts who is using it: host readers, a host writer, and each queue's submitted reads and
+  writes. A host write waits until no one else uses the buffer, and a host read until no one writes it. Both check their range
+  against the buffer's logical length first. Without this, a kept `Writer` could change memory under a running kernel from
+  safe code. Raw pointers never leave the module.
+- **GPU access.** A queue's worker takes its access just before it submits a part, after the part's waits, so a queued reader
+  can't block the fill it waits for. Uses by the same queue never conflict, as Metal orders them. A conflicting use by another
+  queue or the host is waited for. Workers can't deadlock on each other: a part asks once per buffer, for the strongest use it
+  makes of it, in order of the buffers' ids. Each part's own GPU completion ends its access and wakes the waiters, without the
+  worker's help.
+- **Threads.** The bindings make devices, queues and pipelines `Send + Sync`, but not buffers, command buffers or encoders.
+  Encoders stay on the worker. The one wrapper that crosses threads holds a buffer's handle, and says why that is sound.
+- **Batches.** A batch is a list of recorded commands: a pipeline, its buffers with offsets, its constants, its grid, and
+  which buffers it writes. Nothing is encoded for Metal until the batch runs, so recording is cheap and a list could later
+  be replayed.
+- **Queues.** Each queue has a Metal command queue and a worker thread. The worker splits a batch at its waits. For each part
+  it waits on the host for the awaited completion, encodes one command buffer, and commits it. It doesn't wait for the GPU
+  after a batch's last part, so batches without waits run back to back.
+- **Order.** One serial compute encoder per part, over tracked resources: Metal runs commands in order where they share
+  buffers. Concurrent encoding with explicit barriers is a later, measured change.
+- **Failure.** A failed wait skips the rest of the batch. Before a wait the worker waits for the part it just
+  submitted, so a GPU error fails the batch at once, whatever the wait is for. Metal reports an error for a whole command
+  buffer, and what it already wrote stays written.
+- **Completions.** Each batch has one shared owner. The worker and every submitted part hold a reference to it, and the batch
+  is finished when the last one lets go. So an empty batch, a failed wait, an encoding error, a panic or a dead worker all
+  finish it, once, and never before its submitted work has. Completions and signals themselves need no GPU: `core` gets them
+  from the CPU backend (`rheon_core::host`), and both backends use them.
+- **Leases and aliases.** A batch's leases stay in its queue's list until just before the batch resolves, so a lease isn't freed
+  while an earlier batch holds its own completion back. A command's aliases pass to its part's GPU access when it is encoded.
+- **In order.** Finished batches resolve in the order they were committed, with their own first error. Metal may finish
+  independent work early, and an empty batch has no GPU work at all; neither resolves before an earlier batch does. An
+  earlier batch's error isn't inherited. Leases and errors are dropped outside the queue's locks, and a panic there stays
+  with its own batch. Nothing unwinds into Metal.
+- **Dropping a queue** lets its committed batches run and resolve. A worker waiting on a signal that is held forever waits too;
+  an explicit stop isn't offered.
+- **Why host waits.** This is the gate by submission that [Completion points](#completion-points) allows. GPU-side events
+  come in Phase 3, with the rest of the work that keeps the GPU fed.
+- **Checks.** A command that can reject values, such as an embedding of an unknown token, can't fail on a GPU as it does on
+  the CPU. A batch can hold a check that the worker runs on the host before it submits what follows. The check copies the
+  values, with read access, and the commands after it use the copy, so nothing can change a value once it has passed. A check
+  ends the part before it. When the values come from the host, as prompts do, that costs no GPU round trip. Checks are built
+  with embeddings, in piece 3.
+
+### Piece 2: quantized products
+
+- **Sources.** The MLX 0.32.4 headers that these kernels need, unmodified, in a directory of their own with MLX's license and
+  a file that records the version and each file's checksum. A test checks the checksums. The headers are joined in the order
+  MLX includes them, and the kernel's own template is instantiated by name.
+- **Compiling.** At run time, for each kernel when first used, then cached for the backend's lifetime. The settings are fixed:
+  Metal 3.2, safe math mode, precise math functions, and invariance as Metal defaults it. No kernel here uses a math
+  function. MLX compiles the same sources ahead of time without fast math, so equal bytes are the evidence that the
+  difference doesn't matter. Each qualification records the generated source, template arguments, function constants, GPU
+  family and OS build. Compiling ahead of time is still an open question.
+- **Bounds.** `qmv_quad` loads the scale and bias of outputs past the end, up to a multiple of 64, and doesn't use them. The
+  matrix's scales and biases get that much padding. `qmm_n` writes whole 32-column tiles; group sizes of 32 and up make
+  outputs whole tiles. `qmm_t_splitk` needs each part to be a multiple of 32 and of the group size, as MLX's formula makes
+  it. Tests run with Metal's shader validation on, over allocations of exact length.
+- **Which kernel.** The call's `WeightArithmetic` decides, never the number of rows or the GPU:
+
+| Direction | Weights | Kernel |
+| ---- | ---- | ---- |
+| Forward | Stored | As MLX picks for one row: `qmv_quad` for 128 inputs, or 64 unless 1-bit; else `qmv_fast` where the inputs are whole blocks for the bits, for partial outputs too; else `qmv` |
+| Forward | Rounded | `qmm_t_splitk` with the parts from MLX's formula, then the sum; `qmm_t` where it gives one part |
+| Transposed | Stored | `qvm` |
+| Transposed | Rounded | `qmm_n` |
+
+- **Rows.** The stored kernels take any number of rows and compute each as they would alone. From 2 rows, MLX uses another
+  kernel on newer GPUs (`qmv_wide`), except at `qmv_quad`'s widths; rheon doesn't, because GLM-5's contract gives decoded rows
+  their one-row bits.
+- **Split sums.** The rounded forward kernel follows MLX's formula for a single product of the call's size: `f32` parts, summed
+  by MLX's own kernel, then rounded. Such a call matches MLX when its product stands alone. Batched products (a matrix per
+  head) and stacked ones (gate and up in one) choose their parts for the whole, so they belong to the families of pieces 4
+  and 5, which record their own recipe. Splitting a chunk across calls changes bits until reductions are declared (see
+  [Product arithmetic](#product-arithmetic)).
+- **Long transposed rows.** From 1024 inputs, MLX sums stored weights in rounded parts. `Stored` means one sum, so rheon uses
+  `qvm` there too and doesn't match MLX. GLM-5 has no such product.
+- **Types.** Scales and activations both `bf16`, or both `f32`. Other mixes are unsupported for now, though the CPU takes them.
+  `Rounded` needs `bf16`, as on the CPU.
+- **No claim yet.** `ExactLinear` waits until a test shows rows independent for every kernel above, at widths on both sides of
+  each selection rule. The marker covers all of a format's products, so `Affine` doesn't get it while a rounded product's
+  parts depend on the number of rows. Other GPUs, and the newer ones' extra kernels, aren't covered.
+
+**Tests.**
+
+- *Bytes.* Every product in the existing GPU fixtures that these kernels cover, plus new fixtures: inputs that each kernel
+  selection rule sends somewhere else, outputs that aren't a multiple of a block, 1, 2, 4 and 8 bits, and chunks whose sum
+  splits and doesn't. They are raw bytes, not tolerances. Stored calls of several rows are compared with MLX's one-row
+  answers, put together.
+- *Rows.* Each row of a stored call equals the same row alone.
+- *Against the CPU.* The same products within the CPU's tolerance, so that a mistake shared with the fixtures still shows.
+- *Planted mistakes.* Swapping the weights, the direction, an offset or the selection must fail a test.
+- *Memory.* A writer kept past a submission waits for the GPU; a reader on one queue and a writer on another never overlap;
+  two queues that both read and write one buffer don't deadlock; an empty batch resolves after the work before it, not with
+  its error, and keeps its leases pinned until then; each way out of a batch resolves it once, after its leases are free. In
+  piece 3: a value changed after its check isn't used.
+- *Where they run.* Kernel selection, checksums, argument checks and completions from the host need no GPU. The rest do, and
+  fail rather than skip without one. Byte fixtures were made on one GPU generation, so a host of another may need its own;
+  CI's runner hasn't been tried.
+
 ## Execution model
 
 - **Plan reuse.** Plans are built and validated once per shape. How much lowering can be replayed per token is
@@ -974,9 +1097,22 @@ GLM-5's MLX-quantized experts on macOS and Metal:
 - **Reads.** `F_NOCACHE` + `pread` from a fixed pool of reader threads, in 512 KiB–2 MiB chunks (to be swept).
   Direct storage-to-GPU reads (Metal's `MTLIOCommandQueue`), which complete as GPU-visible events, are the
   alternative to measure against it.
-  Two priority lanes, demand before prefetch, with in-flight dedup. `F_NOCACHE` only bypasses the file cache.
+  Two priority lanes, demand before prefetch, with in-flight dedup. `F_NOCACHE` keeps reads out of the file cache,
+  but pages already there may still be used.
   A host may have several devices holding copies or shards of the records; each read goes to the device with
   the least in flight that holds it.
+- **Mapped files or direct reads.** Start with direct reads for streamed experts. Mapping suits start-up, and models that
+  fit in memory.
+  - *Control.* The store knows the current picks, predicts later ones and decides what stays. The OS knows none of that.
+  - *Memory.* Copying an expert out of a mapped file can leave a second copy in the file cache, beside the slot's.
+  - *Timing.* A mapped page that isn't in memory is read when it is first touched, which stalls whoever touched it.
+  - *Errors.* Creating a mapping can fail with an ordinary error. A failed page read later can end the process (`SIGBUS`),
+    while a failed direct read fails only its load.
+  - *The simple baseline.* `SourceReader` borrows bytes from any `TensorSource`, which may be a mapped checkpoint, and
+    `OnDemand` copies them into slots.
+  - *Measure both.* Phase 3 compares them under memory pressure on the same traces. Both start from the same cache state,
+    with the same slots and record layout. It records stall time, bytes physically read, page-ins and memory. Mapped reads
+    may only ship as a streaming path if they also pass the failed-read gate.
 - **Slots.** Free → Loading → Ready. Pins are `Lease`s (see
   [Expert slots and leases](#expert-slots-and-leases)). Optional per-layer partitioning. `mlock` of the slot
   pool is optional and subject to the wired-memory limit.
@@ -985,9 +1121,121 @@ GLM-5's MLX-quantized experts on macOS and Metal:
 - **Policies and predictors.** LRU, phase LFU and Least-Stale; router lookahead (local, or hints from the rank
   that routes) and previous-token predictors. All are type parameters of the store.
 - **Subsets.** An expert mask (for example from pruning) removes experts from routing and storage. It composes
-  with any store and changes the model, so outputs are compared against a reference run with the same mask.
+  with any store and changes the model, so outputs are compared against a reference run with the same mask. Checkpoints
+  without the pruned experts are in [Pruning and training](#pruning-and-training).
 - **Accounting.** `proc_pid_rusage` disk-read bytes against requested bytes, to detect read amplification.
   This is exposed through `rheon-observe`.
+
+## Pruning and training
+
+None of this is built. It lists what the rest of the design must leave room for.
+
+### Pruned models
+
+- **Layers may have different numbers of experts.** A mask hides experts. A pruned checkpoint leaves them out. Today
+  `Glm5::load` refuses a layer whose count isn't the config's, and that check goes.
+- **An expert has two numbers.** Its *id* is the one it had before pruning. Its *index* is where the checkpoint keeps it.
+  Routes, leases and placement use ids. The catalog maps ids to indices, and the router maps its rows to ids before it
+  chooses. An architecture whose ties go to the lower id, as GLM-5's do, needs that: mapping later would be too late. Without
+  a map, the two are the same.
+- **Combine order** stays the architecture's. Where it goes by expert (`CombineOrder::ExpertId`), it goes by id.
+- **Product limits** use the number of experts that the reference stacked. A reference may keep the full stack under a mask.
+  So a compact checkpoint records that number per layer, and `Choices` reads it there instead of from the config.
+- **Choosing what to prune** takes scores and output sizes from a calibration run. An observer reads them and changes no
+  output.
+
+### What can be trained
+
+| Mode | What changes |
+| ---- | ---- |
+| Adapters, one layer at a time | Adapters. Each layer learns to match a target, alone |
+| Adapters, the whole model | Adapters. Gradients walk back through all layers |
+| Direct | Base weights, in either of those ways |
+
+**Adapters** are kept apart from base weights, in memory and on disk. A product takes an optional one beside its matrix, as
+it takes its weight arithmetic. The contract says where its term is added and rounded. Without adapters, outputs equal the
+plain engine's bit for bit.
+
+**Backward passes** are optional, like exact forms. A backend without them still runs the model, and an engine that trains
+on it doesn't compile. A family's backward pass gives two things:
+
+- *Input gradients.* For `Y = X·Wᵀ` this is `dX = dY·W`, with the weights that the forward pass used. `matmul_transposed`
+  computes it.
+- *Parameter gradients.* This is `dW = dYᵀ·X`, added up over every use. Nothing computes it yet. Adapters need the same, also
+  inside fused expert calls.
+
+**A layer can run alone.** Today GLM-5's plan starts at the embedding, and a stage that ends one sublayer also enters the
+next. A plan also has to cover one layer, or a range. A layer run alone is given, and owns or pins until it ends:
+
+- its residual streams, position, and the cache or recurrent state it starts from;
+- the chunk's choices of weights and, for a replay, its picks.
+
+A fresh run, for example after an update, makes its own route. A replay keeps the picks, but not as constants: their
+weights depend on the router's input through its scores and their normalization. For pick `i`, the gradient of its weight is
+`dot(dY, output_i)`, and it flows on through the router, even if the router isn't trained.
+
+The layer returns its output streams and the gradients asked for. Values kept in `Bindings` aren't enough, since they can be
+replaced and don't hold state.
+
+**Expert leases are taken again for the backward pass,** so a long walk can evict experts in between. Its picks are known, so
+its reads can be planned. A step can keep values and commit nothing to its sequence.
+
+**Order.** A training configuration supports the walk it offers: backward, one layer, or a range. Demand reads are right in
+any order. A predictor may give no hints.
+
+**Across ranks,** the rank that owns a pick gets its weighted output gradient, and returns its input gradient. `Exchange`
+only carries rows forward, and only a test implements it.
+
+### Model identity
+
+State and caches depend on the model that made them. Today that is checked by whether two `Arc`s are the same, so only within
+one process, and an expert's key is its layer and number. Each version of a model gets an identity that lasts, covering its
+architecture and config, weights, expert map, mask, adapters and product limits.
+
+- Saved state with another identity is refused, and expert stores keep identities apart.
+- A version never changes. A training step makes a new one.
+- A forward pass, its recomputation and its backward pass all hold one version. So weights can't change between them.
+
+### Writing base weights
+
+Base weights are read-only unless the user asks for direct training.
+
+- **Direct training saves a new checkpoint.** The save creates its directory and fails if there is one, so it can't land on
+  the source, whatever path names it.
+- **Overwriting the original is a separate, explicit call:** `.enable_base_weight_modification()` on the builder. No
+  default, config file, environment variable or other mode turns it on. Only the builder and engine types that it returns
+  have a method that replaces a checkpoint. A type can't tell whether two paths are the same file, which is why a plain
+  save only creates.
+- **A checkpoint becomes current all at once.** One manifest names its weight files, config and expert map, by name, size
+  and checksum. All files are written under new names and synced, then their directory. The new manifest is then renamed
+  over the old one on the same filesystem, and the directory is synced again. Until then the old version is the current
+  one, and after that the new one.
+- **A reader takes one version,** when it opens the manifest. The old files stay until no reader can still be opening them.
+  Mapped files stay valid, as files are replaced and never edited.
+- **A save that isn't finished is never loadable.** Today's reader takes every shard it finds in a directory without an
+  index. So a new version's files are written where that search doesn't look. A first save creates its directory, marks it
+  unfinished and syncs both the mark and the parent directory before it writes any weights. A marked directory is refused,
+  and the mark goes after the manifest is in place. The directory is synced once more before the save reports success, so
+  that a crash can't bring the mark back.
+- **Copies elsewhere,** such as repacked records or another device's, name the identity they were made from. One that
+  doesn't match is made again.
+
+How weights are held while they train is open: few-bit weights are usually too coarse for small updates, so a save may have
+to quantize again, and what doesn't fit in memory may have to be streamed.
+
+### Checks
+
+- Gradients against numerical ones, in `f32` on the CPU. For an adapter `B·A` with `B` zero and `A` not,
+  outputs don't change and the gradient of `B` isn't zero. One case has several picks and no ties, and checks the gradient
+  that flows through the router.
+- A pruned checkpoint, renumbered or not, equals the full one under the same mask. One case has a tie whose order
+  renumbering would change, and one has a chunk whose arithmetic the smaller count would change.
+- A layer run alone from saved inputs equals its part of the full run, also after its experts were evicted.
+- State of another identity is refused. A first save that stops early leaves no checkpoint or a whole one. A replacement that
+  stops early leaves the old or the new one, also where the source had no index. A reader that opened the old manifest before a
+  replacement gets the old one.
+- Without `.enable_base_weight_modification()`, replacing doesn't compile, and saving to the source under another name for
+  it fails and changes nothing.
 
 ## Cluster
 

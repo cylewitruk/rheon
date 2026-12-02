@@ -42,7 +42,8 @@ effects), reference outputs for the same inputs, and performance baselines.
 - **Translate into generic terms.** "Host A waits for host B" becomes "the routing rank waits for the owning peer";
   "host B's cache is N GiB" becomes "expert-cache budgets are unequal". Keep the finding, drop the shape.
 - **Adopt proven capabilities only.** A capability is built once a reference has shown it exact and measured its
-  effect.
+  effect. Training is the exception, as no reference has it: gradients are checked against numerical ones
+  (see [`docs/design.md`](docs/design.md#pruning-and-training)).
 - **Keep private details out of this repository.** It is public: don't name private projects, machines, paths,
   run names or workloads in code, docs or commit messages.
 
