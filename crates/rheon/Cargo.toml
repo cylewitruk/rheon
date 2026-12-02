@@ -9,6 +9,7 @@ repository.workspace = true
 [features]
 plan = ["dep:rheon-plan"]
 cpu = ["dep:rheon-backend-cpu"]
+metal = ["dep:rheon-backend-metal"]
 glm5 = ["attn", "ffn", "moe", "residual", "ssm", "dep:rheon-arch-glm5"]
 attn = ["base", "dep:rheon-layers-attn", "rheon-backend-cpu?/attn"]
 base = ["dep:rheon-layers-base", "rheon-backend-cpu?/base"]
@@ -23,6 +24,7 @@ ssm = ["base", "dep:rheon-layers-ssm", "rheon-backend-cpu?/ssm"]
 rheon-core.workspace = true
 rheon-plan = { workspace = true, optional = true }
 rheon-backend-cpu = { workspace = true, optional = true }
+rheon-backend-metal = { workspace = true, optional = true }
 rheon-arch-glm5 = { workspace = true, optional = true }
 rheon-experts = { workspace = true, optional = true }
 rheon-layers-attn = { workspace = true, optional = true }

@@ -1,0 +1,132 @@
+//! Metal backend, for macOS. The crate is empty elsewhere.
+//!
+//! Each [`Queue`] has a Metal command queue and a worker thread. Committing never blocks: the worker waits for
+//! what a batch waits on, then encodes and submits the commands that follow. Buffers are in shared memory, and
+//! each one tracks who uses it, so the host never reads or writes memory that the GPU is using.
+//!
+//! Buffers can't be cloned outside this crate, so a reference borrowed from a [`Lease`](rheon_core::Lease)
+//! can't outlive it:
+//!
+//! ```compile_fail
+//! fn alias(buffer: &rheon_backend_metal::Buffer) -> rheon_backend_metal::Buffer {
+//!     buffer.clone()
+//! }
+//! ```
+
+#![cfg(target_os = "macos")]
+
+mod access;
+mod memory;
+mod order;
+mod queue;
+mod unwind;
+
+use std::sync::Arc;
+
+use memory::Allocation;
+use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
+use rheon_core::{Error, Result, TensorDesc, TensorView, backend};
+
+pub use queue::{Batch, Queue};
+pub use rheon_core::host::{Completion, Signal};
+
+// `MTLCreateSystemDefaultDevice` needs it.
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {}
+
+/// The Metal backend, on one device.
+#[derive(Clone, Debug)]
+pub struct Backend {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+}
+
+impl Backend {
+    /// Creates the backend on the system's default device. Fails if there is none.
+    pub fn new() -> Result<Self> {
+        let device = MTLCreateSystemDefaultDevice()
+            .ok_or_else(|| Error::Backend("no Metal device".into()))?;
+        Ok(Self { device })
+    }
+}
+
+impl backend::Backend for Backend {
+    type Buffer = Buffer;
+    type Queue = Queue;
+    type Batch = Batch;
+    type Completion = Completion;
+    type Signal = Signal;
+
+    fn alloc(&self, desc: &TensorDesc) -> Result<Buffer> {
+        let len = desc
+            .checked_byte_len()
+            .ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))?;
+        Ok(Buffer(Arc::new(Allocation::new(&self.device, len)?)))
+    }
+
+    fn upload(&self, tensor: &TensorView<'_>) -> Result<Buffer> {
+        let mut buffer = self.alloc(tensor.desc())?;
+        buffer.overwrite(tensor.bytes())?;
+        Ok(buffer)
+    }
+
+    fn new_queue(&self) -> Result<Queue> {
+        queue::spawn(&self.device)
+    }
+
+    fn host_completion(&self) -> Result<(Signal, Completion)> {
+        Ok(Signal::new())
+    }
+}
+
+/// Device memory in shared storage. Not `Clone`: aliases exist only inside this crate, for recorded commands and
+/// submitted work.
+#[derive(Debug)]
+pub struct Buffer(Arc<Allocation>);
+
+impl Buffer {
+    /// The contents, once no submitted work writes them.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.0.read()
+    }
+
+    /// Overwrites the contents with `bytes`, once nothing uses them. Fails unless `bytes` fill the buffer exactly.
+    pub fn overwrite(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() != self.0.len() {
+            return Err(Error::Shape(format!(
+                "{} bytes into a {}-byte buffer",
+                bytes.len(),
+                self.0.len()
+            )));
+        }
+        self.0.write(0, bytes)
+    }
+}
+
+impl backend::DeviceBuffer for Buffer {
+    type Writer = Writer;
+
+    fn byte_len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn writer(&mut self) -> Writer {
+        Writer(Arc::clone(&self.0))
+    }
+
+    /// Writers, recorded commands and submitted work each hold an alias.
+    fn in_use(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+}
+
+/// Write access to a [`Buffer`], from [`DeviceBuffer::writer`](backend::DeviceBuffer::writer). A write waits until
+/// nothing uses the buffer.
+#[derive(Debug)]
+pub struct Writer(Arc<Allocation>);
+
+impl backend::BufferWriter for Writer {
+    fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.0.write(offset, bytes)
+    }
+}

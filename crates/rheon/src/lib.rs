@@ -6,6 +6,7 @@
 //! | ---- | ---- | ---- |
 //! | `plan` | [`plan`] | `rheon-plan` |
 //! | `cpu` | [`cpu`] | `rheon-backend-cpu` |
+//! | `metal` | [`metal`] (macOS) | `rheon-backend-metal` |
 //! | `glm5` | [`glm5`] | `rheon-arch-glm5` |
 //! | `attn` | [`attn`] | `rheon-layers-attn` |
 //! | `base` | [`base`] | `rheon-layers-base` |
@@ -26,6 +27,8 @@ pub use rheon_core::*;
 pub use rheon_arch_glm5 as glm5;
 #[cfg(feature = "cpu")]
 pub use rheon_backend_cpu as cpu;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub use rheon_backend_metal as metal;
 #[cfg(feature = "experts")]
 pub use rheon_experts as experts_store;
 #[cfg(feature = "attn")]

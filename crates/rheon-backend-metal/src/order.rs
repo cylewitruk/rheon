@@ -1,0 +1,332 @@
+//! Resolves batches in the order they were committed, whatever order they finish in.
+
+use std::{
+    collections::VecDeque,
+    mem,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use rheon_core::{
+    Error,
+    host::{Outcome, Signal},
+};
+
+use crate::unwind;
+
+/// A queue's unresolved batches. Each holds `P` until just before it resolves: the leases it pins.
+#[derive(Debug)]
+pub struct Order<P>(Mutex<Pending<P>>);
+
+#[derive(Debug)]
+struct Pending<P> {
+    /// Number of the first entry.
+    first: u64,
+    entries: VecDeque<Entry<P>>,
+    /// Whether a thread is resolving entries. It takes on those that finish meanwhile.
+    publishing: bool,
+}
+
+#[derive(Debug)]
+struct Entry<P> {
+    signal: Signal,
+    pinned: P,
+    finished: Option<Outcome>,
+}
+
+impl<P> Order<P> {
+    /// An order without batches.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Pending {
+            first: 0,
+            entries: VecDeque::new(),
+            publishing: false,
+        })))
+    }
+
+    /// Adds a batch, and passes its owner to `send` before another can be added. Returns what `send` returns, which
+    /// may hold the owner: it must not be dropped while the order is locked.
+    pub fn add<R>(
+        self: &Arc<Self>,
+        signal: Signal,
+        pinned: P,
+        send: impl FnOnce(Owner<P>) -> R,
+    ) -> R {
+        let mut order = self.lock();
+        let number = order.first + order.entries.len() as u64;
+        order.entries.push_back(Entry {
+            signal,
+            pinned,
+            finished: None,
+        });
+        send(Owner(Arc::new(Finish {
+            order: Arc::clone(self),
+            number,
+            state: Mutex::default(),
+        })))
+    }
+
+    fn finish(&self, number: u64, outcome: Outcome) {
+        let mut order = self.lock();
+        let at = number
+            .checked_sub(order.first)
+            .and_then(|at| usize::try_from(at).ok());
+        if let Some(entry) = at.and_then(|at| order.entries.get_mut(at)) {
+            entry.finished = Some(outcome);
+        }
+        if mem::replace(&mut order.publishing, true) {
+            return;
+        }
+        while let Some(entry) = order.entries.pop_front_if(|e| e.finished.is_some()) {
+            order.first += 1;
+            // Dropping pins and errors may run code that uses this order.
+            drop(order);
+            // So that the entries behind one that panics still resolve.
+            unwind::contain(|| entry.publish());
+            order = self.lock();
+        }
+        order.publishing = false;
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Pending<P>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<P> Entry<P> {
+    /// Unpins, then resolves, so that observers of the completion see the slots free. A panic while unpinning fails a
+    /// batch that hadn't failed already.
+    fn publish(self) {
+        let Self {
+            signal,
+            pinned,
+            finished,
+        } = self;
+        let unpinned = unwind::contain(|| drop(pinned));
+        let outcome = finished.unwrap_or_else(abandoned);
+        signal.resolve(outcome.and_then(|()| {
+            unpinned
+                .ok_or_else(|| Arc::new(Error::Backend("a batch panicked while unpinning".into())))
+        }));
+    }
+}
+
+fn abandoned() -> Outcome {
+    Err(Arc::new(Error::Abandoned))
+}
+
+/// A share in a batch that hasn't finished. The batch finishes when the last one is dropped: successfully if it was
+/// marked as [run](Self::ran) and nothing [failed](Self::fail).
+#[derive(Debug)]
+pub struct Owner<P>(Arc<Finish<P>>);
+
+impl<P> Owner<P> {
+    /// Marks every command of the batch as submitted.
+    pub fn ran(&self) {
+        self.0.lock().ran = true;
+    }
+
+    /// Fails the batch. Its first error counts.
+    pub fn fail(&self, error: Arc<Error>) {
+        self.0.lock().error.get_or_insert(error);
+    }
+}
+
+impl<P> Clone for Owner<P> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+#[derive(Debug)]
+struct Finish<P> {
+    order: Arc<Order<P>>,
+    number: u64,
+    state: Mutex<State>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    ran: bool,
+    error: Option<Arc<Error>>,
+}
+
+impl<P> Finish<P> {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<P> Drop for Finish<P> {
+    fn drop(&mut self) {
+        let state = mem::take(&mut *self.lock());
+        let outcome = match state.error {
+            Some(error) => Err(error),
+            None if state.ran => Ok(()),
+            None => abandoned(),
+        };
+        self.order.finish(self.number, outcome);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{assert_matches, error, fmt, io};
+
+    use rheon_core::{Completion as _, host::Completion};
+
+    use super::{Arc, Error, Order, Owner, Signal};
+
+    /// Runs a function when dropped.
+    struct OnDrop<F: FnMut()>(F);
+
+    impl<F: FnMut()> Drop for OnDrop<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+
+    type Pin = Arc<()>;
+    type AnyPin = Box<dyn Send>;
+
+    fn add(order: &Arc<Order<Pin>>) -> (Owner<Pin>, Completion, Pin) {
+        let (signal, done) = Signal::new();
+        let pin = Pin::default();
+        let owner = order.add(signal, Arc::clone(&pin), |owner| owner);
+        (owner, done, pin)
+    }
+
+    #[test]
+    fn batches_resolve_in_order_and_stay_pinned_until_they_do() {
+        let order = Order::new();
+        let (first, first_done, _) = add(&order);
+        let (second, second_done, pin) = add(&order);
+        second.ran();
+        drop(second);
+        assert!(second_done.poll().is_none());
+        assert_eq!(Arc::strong_count(&pin), 2);
+
+        first.fail(Arc::new(Error::Backend("first".into())));
+        drop(first);
+        assert_matches!(first_done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Backend(_)));
+        // The second one isn't the first one's failure.
+        assert_matches!(second_done.poll(), Some(Ok(())));
+        assert_eq!(Arc::strong_count(&pin), 1);
+    }
+
+    #[test]
+    fn a_batch_finishes_once_every_share_is_dropped_with_its_first_error() {
+        let order = Order::new();
+        let (owner, done, _) = add(&order);
+        let part = owner.clone();
+        owner.ran();
+        drop(owner);
+        assert!(done.poll().is_none());
+        part.fail(Arc::new(Error::Unassigned));
+        part.fail(Arc::new(Error::Pinned));
+        drop(part);
+        assert_matches!(done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Unassigned));
+    }
+
+    #[test]
+    fn a_batch_that_never_ran_is_abandoned() {
+        let order = Order::new();
+        let (owner, done, _) = add(&order);
+        drop(owner);
+        assert_matches!(done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Abandoned));
+        let (owner, done, _) = add(&order);
+        owner.ran();
+        drop(owner);
+        assert_matches!(done.poll(), Some(Ok(())));
+    }
+
+    #[test]
+    fn a_batch_whose_worker_is_gone_unpins_and_is_abandoned() {
+        let order = Order::new();
+        let (signal, done) = Signal::new();
+        let pin = Pin::default();
+        let sent = order.add(signal, Arc::clone(&pin), Err::<(), Owner<Pin>>);
+        assert_eq!(Arc::strong_count(&pin), 2);
+        drop(sent);
+        assert_matches!(done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Abandoned));
+        assert_eq!(Arc::strong_count(&pin), 1);
+    }
+
+    /// Adds a batch and finishes it.
+    fn finished(order: &Arc<Order<AnyPin>>, signal: Signal, pin: impl Send + 'static) {
+        let owner = order.add(signal, Box::new(pin) as AnyPin, |owner| owner);
+        owner.ran();
+    }
+
+    #[test]
+    fn a_pin_may_add_and_finish_a_batch_when_it_drops() {
+        let order = Order::new();
+        let (signal, done) = Signal::new();
+        let (inner_signal, inner_done) = Signal::new();
+        let (weak, mut inner_signal) = (Arc::downgrade(&order), Some(inner_signal));
+        let pin = OnDrop(move || {
+            if let (Some(order), Some(signal)) = (weak.upgrade(), inner_signal.take()) {
+                finished(&order, signal, ());
+            }
+        });
+        finished(&order, signal, pin);
+        assert_matches!(done.poll(), Some(Ok(())));
+        assert_matches!(inner_done.poll(), Some(Ok(())));
+    }
+
+    #[test]
+    fn a_pin_that_panics_does_not_replace_its_batchs_error() {
+        let order = Order::new();
+        let (signal, done) = Signal::new();
+        let pin = OnDrop(|| panic!("test pin"));
+        let first = order.add(signal, Box::new(pin) as AnyPin, |owner| owner);
+        let (signal, next_done) = Signal::new();
+        finished(&order, signal, ());
+        first.fail(Arc::new(Error::Unassigned));
+        drop(first);
+        assert_matches!(done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Unassigned));
+        assert_matches!(next_done.poll(), Some(Ok(())));
+    }
+
+    /// An error whose last handle is the batch's own is dropped while resolving.
+    #[test]
+    fn an_error_that_panics_when_dropped_stops_only_its_own_batch() {
+        #[derive(Debug)]
+        struct PanicsOnDrop;
+        impl fmt::Display for PanicsOnDrop {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("test error")
+            }
+        }
+        impl error::Error for PanicsOnDrop {}
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("test error");
+            }
+        }
+
+        let order = Order::new();
+        let (signal, done) = Signal::new();
+        let first = order.add(signal, Box::new(()) as AnyPin, |owner| owner);
+        let (signal, next_done) = Signal::new();
+        finished(&order, signal, ());
+        first.fail(Arc::new(Error::Io(io::Error::other(PanicsOnDrop))));
+        drop(done);
+        drop(first);
+        assert_matches!(next_done.poll(), Some(Ok(())));
+    }
+
+    #[test]
+    fn a_pin_that_panics_fails_only_its_own_batch() {
+        let order = Order::new();
+        let (signal, done) = Signal::new();
+        let pin = OnDrop(|| panic!("test pin"));
+        let first = order.add(signal, Box::new(pin) as AnyPin, |owner| owner);
+        let (signal, next_done) = Signal::new();
+        finished(&order, signal, ());
+        assert!(next_done.poll().is_none());
+        first.ran();
+        drop(first);
+        assert_matches!(done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Backend(_)));
+        assert_matches!(next_done.poll(), Some(Ok(())));
+    }
+}

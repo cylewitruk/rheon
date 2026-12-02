@@ -14,6 +14,7 @@ pub mod dtype;
 pub mod engine;
 pub mod error;
 pub mod experts;
+pub mod host;
 pub mod ir;
 pub mod lower;
 pub mod ops;

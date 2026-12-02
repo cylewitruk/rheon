@@ -1,0 +1,33 @@
+[package]
+name = "rheon-backend-metal"
+description = "Metal backend for rheon."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSError", "NSString"] }
+objc2-metal = { workspace = true, features = [
+    "MTLAllocation",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLResource",
+    "block2",
+    "std",
+] }
+
+[dev-dependencies]
+rheon-experts.workspace = true
+
+[lints]
+workspace = true
