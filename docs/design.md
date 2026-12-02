@@ -109,12 +109,13 @@ These are the first configuration rheon is tested on, not assumptions in its des
 ## Design principles
 
 1. **Architectures describe a plan; backends compile and run it.** A model crate never launches kernels. It
-   emits a step plan of coarse blocks (attention decode, MoE block, norm + residual), which the backend lowers
-   to fused executables.
+   emits a step plan of coarse blocks (attention, MoE, residual boundary), which are lowered to the backend's
+   fused executables.
 2. **Op families are opt-in traits, checked at compile time.** If a backend lacks an op a model needs, the
    build fails. Composite families have defaults built from primitive ones (`MoeBlock` = `MoeExperts` then
    `MoeCombine`), so a new backend works on day one and gets fast by overriding blocks with fused kernels.
-   Primitive methods are required, so a backend can't claim a family it doesn't implement.
+   Primitive methods are required, so a backend can't claim a family it doesn't implement. Families live in
+   `layers-*` crates, not in core ([Layer and model crates](#layer-and-model-crates)).
 3. **Parallelism and offloading are plan passes, not model code.** Expert parallelism rewrites a MoE stage into
    dispatch → local experts ∥ remote exchange → combine. The combine restores per-pick outputs to pick order
    (see [Exactness](#exactness)). Pipeline parallelism splits the plan into ranges. Model crates know nothing
@@ -147,7 +148,7 @@ the engine is built, and numerical promises are proven by fixtures, not by types
 | `RouterLookahead` | an architecture that exposes a router proxy, and a store that accepts hints (`S: Hinted`) | |
 | `spec::Mtp` | an architecture with an MTP head (`A: MtpHead`) whose state can roll back (`A::State: Checkpoint`) | the checkpoint has MTP head weights; draft length supported by the plan shapes |
 | `checkpoint::Durable` | sequence state with a versioned codec (`A::State: Persist`); an in-memory `Checkpoint` isn't enough | the storage location is writable and its format version matches |
-| `Exact` mode | exact kernels for this architecture and quantization (`B: ExactKernels<A, Q>`): deterministic, and independent of batch width and composition | the plan's shapes are ones those kernels cover |
+| `Exact` mode | the architecture is exact on this backend (`A: ExactOn<B>`), which its crate implements where `B` has the exact form of every family it uses: deterministic, and independent of batch width and composition | the plan's shapes are ones those kernels cover |
 | `sched::Batch` with `spec::Mtp` | batched verification (`Verify` with row-to-sequence mapping and per-sequence draft lengths, Phase 5), or the serial verification fallback | |
 | Any plan pass | the pass names its lowerer (`Pass<B>::Lower`), which joins the lowerer tuple, so a pass's lowerer is always registered | each generated plan is checked for coverage (every stage claimed by a lowerer) before its first submission; an unclaimed stage stays an error |
 
@@ -177,7 +178,7 @@ Everything is static by default:
 | ---- | ---- |
 | `Backend` | Generic parameter with associated types. No `dyn Backend` |
 | Op families | Trait bounds on the backend, so fused overrides inline |
-| `Architecture<B>` | Generic parameter, set with `.with_model::<Glm5Next>()` |
+| `Architecture<B>` | Generic parameter that carries its quantization, set with `.with_model::<Glm5Next<Affine>>()` |
 | Expert and KV tiers | Combinator types, e.g. `Then<Resident, Ssd<PhaseLfu, RouterLookahead>>` |
 | Transport, parallelism, scheduler, speculation | Type parameters of `Engine<…>`. No boxing |
 | Observer | Generic. `()` is the no-op implementation, so a disabled profiler compiles to nothing |
@@ -208,7 +209,7 @@ Rules:
   use it.
 - **Keep generic code thin.** Cold paths such as loading, validation and config parsing go in non-generic inner
   functions, so they compile once rather than per instantiation. Binaries name concrete engines with type
-  aliases (`type Glm5Metal = Engine<Glm5Next, metal::Backend, …>`).
+  aliases (`type Glm5Metal = Engine<Glm5Next<Affine>, metal::Backend, …>`).
 
 ## Crate layout
 
@@ -217,12 +218,12 @@ All crates are named `rheon-*`. The `rheon` facade re-exports them behind cargo 
 
 | Layer | Crates | Notes |
 | ---- | ---- | ---- |
-| Core | `core` (dtypes, tensor descriptors, errors, block-level step IR, all traits), `plan` (plan passes only) | No heavy dependencies. The IR lives in core because `Architecture::plan` returns it |
+| Core | `core` (dtypes, tensor descriptors, errors, block-level step IR and its value types, backend, store, sequence, architecture and capability traits), `plan` (plan passes only) | No heavy dependencies and no op families. The IR lives in core because `Architecture::plan` returns it |
 | Backends | `backend-cpu` (reference and tests), `backend-metal` (objc2-metal, vendored MLX kernels plus our own fused kernels, `MTLSharedEvent`; see [Metal backend](#metal-backend)), `backend-cuda` (cudarc; Phase 6) | No `backend-mlx`: MLX's runtime stays out of rheon |
 | Quantization | `quant-mlx` (affine, mxfp), `quant-gguf`, `quant-nvfp4` | |
 | Weights | `weights-safetensors` (read or memory-mapped with memmap2), `weights-gguf`, `repack` (aligned expert records) | |
-| Layers | `layers-attn` (GQA, MLA, DSA), `layers-ssm` (KDA, GDN, Mamba), `layers-moe` (router variants, combine), `layers-mtp` | Default compositions per op family |
-| Architectures | `arch-glm5`, `arch-qwen3`, `arch-nemotron-h`, … | Depend only on `core`, `plan` and `layers-*` |
+| Layers | `layers-attn` (GQA, MLA, DSA), `layers-ssm` (KDA, GDN, Mamba), `layers-ffn` (dense feed-forward), `layers-moe` (router variants, experts, combine), `layers-residual` (plain residuals, hyper-connections), `layers-mtp` | Op-family traits and their default compositions. See [Layer and model crates](#layer-and-model-crates) |
+| Architectures | `arch-glm5`, `arch-qwen3`, `arch-nemotron-h`, … | One per model family. Depend only on `core`, `plan` and `layers-*` |
 | Experts | `experts` (tier combinators, expert subsets; the store trait, `Slot` and `Lease` are in core), `experts-ssd` (pread pool over one or more devices, chunking, slots, pins), `cache-policy` (LRU, phase LFU, Least-Stale), `predict` (router lookahead, local or from another rank; previous token) | |
 | Cluster | `topology` (hosts, memory budgets, storage devices, links; placement), `transport` (trait), `transport-jaccl` (adapter over `jaccl-rs`), `transport-tcp`, `transport-inproc` (emulated ranks for CPU tests, on `jaccl-rs`'s `fake` links where possible), `parallel-expert`, `parallel-data` (attention data-parallel by sequence), `parallel-pipeline`, `parallel-tensor` | Parallelism crates are plan passes |
 | KV | `kv-contiguous`, `kv-paged`, `kv-quant`, `kv-spill` | Composable as tiers |
@@ -231,9 +232,63 @@ All crates are named `rheon-*`. The `rheon` facade re-exports them behind cargo 
 | Optional | `dyn` (runtime selection adapter) | Later, on demand |
 | Facade | `rheon` | Cargo features only |
 
+### Layer and model crates
+
+A new model is a new `arch-*` crate plus any layer that doesn't exist yet. Core doesn't change for it unless the
+model needs a new role in the plan (see [Step IR](#step-ir)).
+
+| Crate | Holds | Depends on |
+| ---- | ---- | ---- |
+| `core` | What every engine needs: backends, buffers and completions, the plan and its values (`Routing`, `Picks`, `CombineOrder`), leases and stores, sequence state, `Architecture` | nothing in rheon |
+| `layers-*` | Op-family traits (with `Backend` as supertrait), their default compositions, and the weight, state and shape descriptions they take. No kernels, no model names | `core`, and other `layers-*` for a family that spans them, without cycles |
+| `backend-*` | Kernels: an implementation of each family it supports, for each quantization it supports | `core`; each `layers-*` and `quant-*` behind a cargo feature |
+| `arch-*` | One model family: config, weight names, layer order, sequence state, lowering of its own blocks, and its arithmetic contract | `core`, `plan`, `layers-*`. Never a backend or a concrete quantization |
+| Passes (`parallel-*`) | A rewrite of the plan and the lowering of the blocks it inserts | `core`, `plan`, and the `layers-*` whose families it calls |
+
+- **A backend opts in per family and format.** `backend-metal` implements `layers-moe`'s traits for `Affine` when
+  both its `moe` and `quant-mlx` features are on. An architecture's impl names the families it needs as bounds, so
+  a missing one is a compile error.
+- **The model carries its quantization.** `Glm5<Q>` implements `Architecture<B>` with `type Quant = Q`, where
+  `B: MoeBlock<Q>` and so on. A pass has no format of its own: registering it with an architecture builds its
+  lowerer for `A::Quant`, so the two can't disagree, even on a backend that supports several formats. A
+  compile-fail test covers a lowerer for another format.
+- **Exactness is claimed by the model.** Each `layers-*` crate has an exact form of its family (a marker that the
+  implementation is deterministic and independent of batch width). `arch-glm5` implements `ExactOn<B>` for
+  `Glm5<Q>` where `B` has those. Neither the backend nor the layer crate names the model, and Rust's orphan rules
+  allow it. It replaces the scaffold's `ExactKernels<A, Q>`. Fixtures still prove it.
+- **A backend never names a model.** A fused kernel that one model needs is an override of a family's default
+  method. If it spans families, the composite trait lives in one of their `layers-*` crates, with a default built
+  from the parts.
+- **Values stay in core.** `Routing`, `Picks` and `CombineOrder` are what plan stages pass to each other, so they
+  stay; `MoeExperts`, `MoeCombine`, `MoeBlock` and `PickRows` move to `layers-moe`. `ops.rs` keeps only values.
+- **The MoE family handles many rows.** The scaffold's `Routing` is one token's. The move makes a route a list of
+  rows, each with its own picks, and `Picks` names them by row and position. `MoeExperts` then takes, per expert,
+  its lease and the picks it serves (an expert may serve several rows), plus the layer's `ExpertParams` (sizes,
+  activation and its clamp), which expert parallelism carries through its rewrite. `PickRows` identifies each
+  result by row and pick position.
+- **Exactness stays with the model.** Where orders or roundings differ between models, the family takes them as
+  a value (as `CombineOrder` does), and the architecture supplies it.
+
+**Residuals (`layers-residual`).** The streams between layers are one activation value, whatever its shape: one
+stream for a plain residual, several for hyper-connections. Each sublayer of a model has its own residual, and the
+architecture numbers its sublayers. (GLM-5 has two per layer: attention, then feed-forward or MoE.) The family has
+four operations:
+
+- `enter(sublayer)`: reads the streams; returns that sublayer's normalized input and its mix;
+- `exit`: writes a sublayer's output back into the streams, using that sublayer's mix;
+- `step(next)`: an `exit` with the previous sublayer's mix, then `enter(next)` with the next sublayer's weights. A
+  backend overrides it with a fused kernel; the default runs the two;
+- `merge`: the streams' ordered sum or mean, then a norm whose weights the architecture selects: the row that an
+  output head reads.
+
+A mix is a unit value for a plain residual, or device buffers for hyper-connections (the write-back weights and the
+matrix that mixes the streams). A fused `step` gives the same bits as `exit` then `enter`, including every
+intermediate rounding. Embedding fans out into the streams; that is the architecture's.
+
 ## Core traits (sketch)
 
-All in `rheon-core`, as scaffolded in Phase 0 (signatures abridged):
+In `rheon-core`, except the MoE op families, which Phase 0 scaffolded there and which move to `layers-moe` before
+the first layer is written (signatures abridged):
 
 ```rust
 pub trait Backend: Send + Sync + Sized + 'static {
@@ -265,24 +320,27 @@ pub trait Batch<B: Backend> {
     fn retain(&mut self, lease: Lease<B>); // pinned until this batch completes
 }
 
-/// Primitive op families; outputs are `&mut`, so a leased (shared) expert buffer is never an output.
-pub trait MoeExperts<Q: QuantFormat>: Backend {
-    fn moe_experts(&self, batch: &mut Self::Batch, x: &Self::Buffer, experts: Vec<Lease<Self>>,
-                   out: &mut Self::Buffer) -> Result<()>; // row i = expert i's output
+/// Op families (in `layers-moe`); outputs are `&mut`, so a leased (shared) expert buffer is never an output.
+pub struct ExpertRows<'a, B: Backend> { lease: Lease<B>, picks: &'a [PickId] } // the (row, position) picks it serves
+
+pub trait MoeExperts<Q: QuantFormat>: Backend { // out row i = the i-th pick, counting through `experts` in order
+    fn moe_experts(&self, batch: &mut Self::Batch, params: &ExpertParams, x: &Self::Buffer,
+                   experts: Vec<ExpertRows<'_, Self>>, out: &mut Self::Buffer) -> Result<()>;
 }
-pub trait MoeCombine: Backend {
+pub trait MoeCombine: Backend { // per row, restore to pick order, then combine in the order `route` carries
     fn moe_combine(&self, batch: &mut Self::Batch, route: &Routing, parts: &[PickRows<'_, Self>],
-                   out: &mut Self::Buffer) -> Result<()>; // restore to pick order, then combine
-} // in the order `route` carries: the architecture's combine order (see below)
+                   out: &mut Self::Buffer) -> Result<()>;
+}
 /// Composite family; the default is experts into scratch, then combine. Backends override with fused kernels.
 pub trait MoeBlock<Q: QuantFormat>: MoeExperts<Q> + MoeCombine {
-    fn moe_block(&self, batch: &mut Self::Batch, x: &Self::Buffer, route: &Routing,
-                 experts: Vec<Lease<Self>>, out: &mut Self::Buffer) -> Result<()> { /* default */ }
+    fn moe_block(&self, batch: &mut Self::Batch, params: &ExpertParams, x: &Self::Buffer, route: &Routing,
+                 experts: Vec<ExpertRows<'_, Self>>, out: &mut Self::Buffer) -> Result<()> { /* default */ }
 }
 
 pub trait Architecture<B: Backend>: Sized {
     type Config: DeserializeOwned;
     type State: SequenceState;
+    type Quant: QuantFormat;
     fn plan(cfg: &Self::Config, shape: StepShape, ctx: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>>;
     fn owns(&self, block: &Block) -> bool;
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<()>; // owned blocks only
@@ -292,7 +350,7 @@ pub trait ExpertStore<B: Backend>: Send + Sync {
     fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>>; // pinned
 }
 /// Capability traits (`rheon_core::capability`): `Hinted` (a store that takes prefetch hints), `MtpHead`,
-/// `Persist` (durable checkpoints) and `ExactKernels<A, Q>`.
+/// `Persist` (durable checkpoints) and, on an architecture, `ExactOn<B>`.
 pub trait Hinted<B: Backend>: ExpertStore<B> {
     fn hint(&self, layer: u16, ids: &[u16]); // predictions, low priority
 }
@@ -378,13 +436,35 @@ internally while encoding are retained until the batch completes.
 
 The step IR (`rheon_core::ir`) lives in core because `Architecture::plan` returns it. A `StepPlan<B>` is built
 for one `StepShape` (prefill chunk, decode batch or speculative verify). It holds stages (block + lane), and
-each stage lists the `ValueId`s it reads and writes. The block types are embed, attention, router, MoE,
-dispatch, local experts, exchange, combine, norm/residual and head. `rheon-plan` holds only the passes: a
-`Pass<B>` trait, composed statically as tuples (`(A, B)` runs `A` then `B`; `()` is the identity).
+each stage lists the `ValueId`s it reads and writes. The block types are embed, residual enter, step, exit and
+merge, attention, feed-forward, router, MoE, dispatch, local experts, exchange, combine, add, MoE with shared
+experts, draft input and head. `rheon-plan` holds only the passes: a `Pass<B>` trait, composed statically as
+tuples (`(A, B)` runs `A` then `B`; `()` is the identity).
+
+- **Blocks are roles, not algorithms.** KDA and MLA are both `Attention`; a plain residual and hyper-connections
+  are both `ResidualStep`. The architecture that lowers the block knows which one it is, so a new algorithm
+  doesn't extend the enum. A genuinely new role does, and that is a change to core. Blocks that belong to a
+  sublayer name it by the architecture's sublayer index.
+- **Residual blocks** replace the scaffold's `NormResidual`, which can't carry the coefficients a hyper-connection
+  computes before a sublayer and uses after it. `ResidualEnter` reads `[streams]` and writes `[input, mix]`;
+  `ResidualStep` names the sublayer it enters, reads `[streams, output, mix]` and writes `[streams, input, mix]`;
+  `ResidualExit` reads `[streams, output, mix]` and writes `[streams]`. Mix is a value kind of its own.
+- **The final row is a value.** `ResidualMerge` reads `[streams]` and writes the normalized row; `Head` reads it and
+  writes logits. An MTP draft reads the same row: its plan (Phase 5, its own `StepShape`) joins that row with the
+  next token's embedding in a `DraftInput` block, runs the draft layer against its own cache, merges with the
+  draft's own norm in a `ResidualMerge` and ends in the shared `Head`, without running the backbone again.
+- **Shared experts** are a `FeedForward` stage beside the routed experts, joined by `Add` (`[routed, shared]` to
+  one activation) after the combine, so the shared output is added once, after the ordered and rounded routed sum.
+  Expert parallelism rewrites only `Moe`, so it needn't know about them.
+- **Fusing sibling stages is a pass.** An override of `MoeBlock` can't reach the shared expert beside it. After
+  placement, a fusion pass may rewrite `Moe`, `FeedForward` and `Add` into one `MoeShared` block where no peer is
+  involved. `layers-moe` gives it a default built from the parts, and a backend overrides that. The rounding
+  between the routed sum and the shared output stays.
 
 - **Signatures.** Each block has a fixed operand signature: value kinds read and written, in order (e.g. `Moe`
   reads `[Activation, Route]`). `validate` rejects a stage whose operands don't match, such as swapped inputs.
-  Values are tokens, activations, routes, pick sets (positions and expert ids) and per-pick outputs.
+  Values are tokens, activations, residual mixes, routes, pick sets (positions and expert ids) and per-pick
+  outputs.
 - **Lowering.** `lower::check` validates the plan and confirms that a lowerer owns every stage; then
   `lower::encode` hands each stage to the first owner in a tuple of `Lower<B, S>` implementations, the
   architecture first and then each pass's lowerer. They share a `Bindings` table mapping `ValueId`s to buffers,
@@ -466,7 +546,7 @@ What remains, with Phase 3 replacing the host wait with independent lanes:
 let topology = Topology::from_file(&cluster_toml)?; // hosts, memory budgets, storage devices, links
 let engine = rheon::Engine::builder()
     .with_backend(metal::Backend::new()?)
-    .with_model::<glm5::Glm5Next>(&model_dir)?
+    .with_model::<glm5::Glm5Next<quant_mlx::Affine>>(&model_dir)?
     .with_experts(|s| s
         .subset(ExpertMask::load(&mask_path)?) // optional, e.g. a pruning mask
         .resident(gib(16))
@@ -736,7 +816,7 @@ one, and a measured toggle must exercise the code path the runs actually use. No
 | ---- | ---- | ---- | ---- |
 | 0 | Workspace scaffold: workspace, lints, CI, skeletons for `core`, `plan`, `backend-cpu` and the facade | ~1–2k | CI green. Done (`aaac95f`) |
 | 1 | Reference runs and profile from the prototype (plus fixes to its capture tooling); `conformance` loading of captured tensors | ~1–2k | Captures of emitted ids and logits, and of per-layer tensors, routes and cache state at fixed positions, for the runs Phase 2 debugs against, with inputs, settings and prototype revision recorded; two captures bitwise equal. A critical-path profile (non-overlapping intervals, ≥ 90% of p50 step time attributed) plus paired on/off runs that rank capabilities by the time they remove |
-| 2 | The plain engine: one host, one sequence, resident experts plus a synchronous on-demand reader behind a synchronous router boundary ([Step IR](#step-ir)). `core`, `plan`, `backend-cpu`, `backend-metal` (vendored MLX kernels), `quant-mlx`, `weights-safetensors`, `layers-*`, `arch-glm5`, `sched-single`, `kv-contiguous` | ~25–35k | (a) Bit-exact full-width per-layer fixtures for every layer type (dense, KDA, DSA/MLA, MoE, MTP head). (b) Full-model run bitwise equal to the reference (emitted ids, logits). (c) Per-op tolerance bounds for the CPU reference fixed and passing ([Exactness](#exactness)). (d) `arch-glm5` sets GLM-5's combine order (`CombineOrder::ExpertId`) on every route it produces. (e) Diagnostic: host time per expert call with every expert resident, and GPU time per layer against its weight traffic, against the recorded baseline; p95 CPU time per layer per token for encoding and commit, and what replay or re-encoding costs. (f) `observe` marks from the start: sampled per-layer marks on one clock across host threads (route ready, loads done, outputs ready; send and reply marks defined here and validated in Phase 4), GPU gaps and clock state, thread placement (performance or efficiency cores), pool counters |
+| 2 | The plain engine: one host, one sequence, resident experts plus a synchronous on-demand reader behind a synchronous router boundary ([Step IR](#step-ir)). `core`, `plan`, `backend-cpu`, `backend-metal` (vendored MLX kernels), `quant-mlx`, `weights-safetensors`, `layers-*`, `arch-glm5`, `sched-single`, `kv-contiguous` | ~25–35k | (a) Bit-exact full-width per-layer fixtures for every layer type (dense, KDA, DSA/MLA, MoE, MTP head). (b) Full-model run bitwise equal to the reference (emitted ids, logits). (c) Per-op tolerance bounds for the CPU reference fixed and passing ([Exactness](#exactness)). (d) `arch-glm5` sets GLM-5's combine order (`CombineOrder::ExpertId`) on every route it produces; two rows picking different experts, with a clamp that changes the result, match the reference; a fused residual step equals exit then enter bitwise; split, fused and (from Phase 4) expert-parallel outputs agree bitwise with a nonzero shared expert. (e) Diagnostic: host time per expert call with every expert resident, and GPU time per layer against its weight traffic, against the recorded baseline; p95 CPU time per layer per token for encoding and commit, and what replay or re-encoding costs. (f) `observe` marks from the start: sampled per-layer marks on one clock across host threads (route ready, loads done, outputs ready; send and reply marks defined here and validated in Phase 4), GPU gaps and clock state, thread placement (performance or efficiency cores), pool counters |
 | 3 | Single-host capabilities: `experts-ssd` (one or more devices), `cache-policy`, `predict`, `repack`, expert subsets, `checkpoint`, `resources`; independent lanes replace Phase 2's host wait at the router ([Step IR](#step-ir)) | ~10–15k | Composition invariance for every supported combination. Replaying recorded demand and prefetch traces, with the workload, starting cache state and metric fixed in the decision record: exposed demand-stall time per token ≤ 50% of the baseline's on the same traces: a matched prototype replay whenever one is feasible, otherwise rheon's synchronous on-demand reader. Zero-copy refill under an existing GPU view. A failed read, and a cancellation, on each shipped read path (including direct storage-to-GPU reads if shipped) leave the layer output untouched and resolve every waiter; a failed fill followed by a request for the same expert starts a new load that succeeds, while the old lease still observes the failure. Checkpoint → restore → decode bitwise. A child forked from a shared-prefix checkpoint continues bitwise equal to a run that prefilled its whole prompt. Admission refuses a configuration that doesn't fit. Masked runs equal masked reference runs. On qualification runs, complete `observe` counters show at most one routing readback per streamed MoE layer and zero queue drains (a structural check; speed is judged by the timed comparisons). Admission counts the peak live buffers of local overlapped work, tested with budgets just below and above the required peak |
 | 4 | Multi-host: `topology`, `transport`, `transport-jaccl`, `transport-inproc`, `parallel-expert`, `parallel-data` | ~8–12k | Composition invariance with 1–4 emulated ranks and uneven budgets, with a changing, device-produced route each step on independently progressing lanes, joined through a `transport-inproc` peer. With three emulated ranks: an idle rank, a rank with no exchange channel (pure data parallelism), and a link failing while another exchange is outstanding; every member, including the one with no exchange channel, fails within the deadline. On hardware, outputs equal the single-host engine. Bounded failure: a link unplugged with a receive outstanding, and a live peer that never answers, each fail active and queued jobs on every rank within the job deadline plus a stated teardown bound, with no buffer reused while the NIC or GPU may still access it. A requester cancelling during an in-flight exchange, and a serving rank rejecting a request, each fail only that work and are followed by a successful exchange in the same group. Send and reply marks validated, paired across hosts with a per-link clock-offset estimate: peer compute is attributed separately, and wire time and wake-up are reported as one residual with its uncertainty, unless independent transport and scheduler timestamps support splitting them. Executed pick rows are counted by owner, in prefill and decode, including a rank that owns none of a step's picks: no rank computes experts it doesn't own. Admission covers exchange buffers, tested with budgets just below and above the required peak |
 | 5 | Batching, speculation and prefill: `sched-batch` (lockstep, then continuous and pipelined), chunk-overlapped prefill, `spec-mtp` (within a sequence, then batched verification with row-to-sequence mapping and per-sequence draft lengths), `kv-paged`, the decode window as a plan parameter | ~8–12k | Every sequence in a batch equals its solo run, with batches of changing membership. `spec-mtp`: rejection at the first token, an interior prefix and full acceptance, each followed by checkpoint → restore → ordinary decode, bitwise equal to serial greedy decode including the correction token and continued state; speed measured as wall time per committed token on realistic continuations; an EOS drafted and confirmed by the target commits EOS, and a restore after it produces no tokens and runs no forward pass; a drafted EOS rejected in favour of a non-EOS target token emits that correction and continues bitwise equal to solo decode. Chunk-overlapped prefill, including a short final chunk, is bitwise equal to serial prefill, and its profile shows the overlap actually happening; admission covers its peak buffers, tested just below and above. A step of several sequences exactly filling the decode window runs as one forward; one row over splits into two forwards, with outputs unchanged. Separately, a single sequence whose drafter proposes W or more tokens has its draft capped at W − 1 at staging, and its verify step fits one forward |
