@@ -1,0 +1,662 @@
+//! A tiny GLM-5 on the CPU backend, end to end.
+
+use std::{assert_matches, cell::RefCell, collections::HashMap, sync::Arc};
+
+use rheon_arch_glm5::{AttentionKind, Config, FeedForwardKind, Glm5, LayerView, State};
+use rheon_backend_cpu::{Backend, Buffer, ResidentStore, Writer};
+use rheon_core::{
+    Architecture as _, Backend as _, Commit, DType, Dense, DeviceBuffer as _, Error, ExpertKey,
+    Result, Sequence, SequenceState as _, Step, TensorDesc, TensorSource, TensorView,
+    capability::ExactOn,
+    ir::{Bindings, Block, Bound, PlanCtx, Stage, StepPlan, StepShape},
+    lower::{Arch, Lower, LowerCx},
+};
+
+type Model = Glm5<Backend, Dense, ResidentStore>;
+
+const HIDDEN: usize = 8;
+const VOCAB: usize = 11;
+const EXPERTS: u16 = 5;
+
+/// Delta attention and a dense layer, then both kinds of attention with experts.
+fn document() -> String {
+    r#"{
+        "text_config": {
+            "hidden_size": 8, "num_hidden_layers": 3, "vocab_size": 11, "rms_norm_eps": 1e-5,
+            "layer_types": ["linear_attention", "sparse_attention", "linear_attention", "sparse_attention"],
+            "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"],
+            "num_attention_heads": 2, "q_lora_rank": 3, "kv_lora_rank": 5, "qk_nope_head_dim": 4, "v_head_dim": 3,
+            "index_n_heads": 2, "index_head_dim": 3, "index_topk": 4, "index_kpool": 2,
+            "linear_attn_config": {"num_heads": 2, "head_dim": 3, "short_conv_kernel_size": 3},
+            "n_routed_experts": 5, "num_experts_per_tok": 2, "moe_intermediate_size": 3, "intermediate_size": 6,
+            "n_shared_experts": 2, "routed_scaling_factor": 1.5, "swiglu_limit": 2.0, "hc_mult": 3
+        },
+        "vision_config": {}
+    }"#
+    .into()
+}
+
+fn config(t: DType) -> Config {
+    serde_json::from_str::<Config>(&document())
+        .unwrap()
+        .with_dtype(t)
+}
+
+/// Made-up weights under the names a checkpoint has.
+#[derive(Default)]
+struct Weights(HashMap<String, (TensorDesc, Vec<u8>)>);
+
+impl TensorSource for Weights {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        let (desc, bytes) = self.0.get(name)?;
+        TensorView::new(desc.clone(), bytes).ok()
+    }
+}
+
+impl Weights {
+    fn add(&mut self, name: &str, shape: &[usize]) {
+        let seed: usize = name.bytes().map(usize::from).sum();
+        let values = (0..shape.iter().product::<usize>()).map(|i| {
+            let v = u16::try_from((seed * 13 + i * 37 + i * i * 7) % 97).unwrap();
+            f32::from(v) / 60.0 - 0.8
+        });
+        let bytes = values.flat_map(f32::to_le_bytes).collect();
+        self.0
+            .insert(name.into(), (TensorDesc::new(DType::F32, shape), bytes));
+    }
+
+    fn new() -> Self {
+        let mut w = Self::default();
+        let p = "model.language_model.";
+        w.add(&format!("{p}embed_tokens.weight"), &[VOCAB, HIDDEN]);
+        w.add(&format!("{p}norm.weight"), &[HIDDEN]);
+        w.add("lm_head.weight", &[VOCAB, HIDDEN]);
+        for layer in 0..3 {
+            let l = format!("{p}layers.{layer}");
+            for norm in ["input_layernorm", "post_attention_layernorm"] {
+                w.add(&format!("{l}.{norm}.weight"), &[HIDDEN]);
+            }
+            for part in ["attn", "ffn"] {
+                w.add(&format!("{l}.hc_{part}_fn"), &[15, 3 * HIDDEN]);
+                w.add(&format!("{l}.hc_{part}_base"), &[15]);
+                w.add(&format!("{l}.hc_{part}_scale"), &[3]);
+            }
+            let a = format!("{l}.self_attn");
+            let parts: &[(&str, &[usize])] = if layer == 1 {
+                &[
+                    ("q_a_proj.weight", &[3, HIDDEN]),
+                    ("q_a_layernorm.weight", &[3]),
+                    ("q_b_proj.weight", &[8, 3]),
+                    ("kv_a_proj_with_mqa.weight", &[5, HIDDEN]),
+                    ("kv_a_layernorm.weight", &[5]),
+                    ("kv_b_proj.weight", &[14, 5]),
+                    ("o_proj.weight", &[HIDDEN, 6]),
+                    ("indexer.wq_b.weight", &[6, 3]),
+                    ("indexer.wk.weight", &[3, HIDDEN]),
+                    ("indexer.k_norm.weight", &[3]),
+                    ("indexer.k_norm.bias", &[3]),
+                    ("indexer.weights_proj.weight", &[2, HIDDEN]),
+                    ("indexer.index_kpool_compress_gate", &[3, HIDDEN]),
+                    ("indexer.index_kpool_compress_ape", &[2, 3]),
+                ]
+            } else {
+                &[
+                    ("q_proj.weight", &[6, HIDDEN]),
+                    ("k_proj.weight", &[6, HIDDEN]),
+                    ("v_proj.weight", &[6, HIDDEN]),
+                    ("f_a_proj.weight", &[2, HIDDEN]),
+                    ("f_b_proj.weight", &[6, 2]),
+                    ("g_a_proj.weight", &[2, HIDDEN]),
+                    ("g_b_proj.weight", &[6, 2]),
+                    ("b_proj.weight", &[2, HIDDEN]),
+                    ("o_proj.weight", &[HIDDEN, 6]),
+                    ("q_conv1d.weight", &[6, 1, 3]),
+                    ("k_conv1d.weight", &[6, 1, 3]),
+                    ("v_conv1d.weight", &[6, 1, 3]),
+                    ("A_log", &[2]),
+                    ("dt_bias", &[6]),
+                    ("o_norm.weight", &[3]),
+                ]
+            };
+            for (name, shape) in parts {
+                w.add(&format!("{a}.{name}"), shape);
+            }
+            let (mlp, width) = match layer {
+                0 => (format!("{l}.mlp"), 6),
+                _ => (format!("{l}.mlp.shared_experts"), 6),
+            };
+            for (proj, shape) in [
+                ("gate", [width, HIDDEN]),
+                ("up", [width, HIDDEN]),
+                ("down", [HIDDEN, width]),
+            ] {
+                w.add(&format!("{mlp}.{proj}_proj.weight"), &shape);
+            }
+            if layer > 0 {
+                w.add(
+                    &format!("{l}.mlp.gate.weight"),
+                    &[usize::from(EXPERTS), HIDDEN],
+                );
+                w.add(
+                    &format!("{l}.mlp.gate.e_score_correction_bias"),
+                    &[usize::from(EXPERTS)],
+                );
+            }
+        }
+        w
+    }
+}
+
+fn experts() -> ResidentStore {
+    let keys = (1..3).flat_map(|layer| (0..EXPERTS).map(move |expert| ExpertKey { layer, expert }));
+    let params = keys.map(|key| {
+        let mut w = Weights::default();
+        w.add(
+            &format!("expert {} {}", key.layer, key.expert),
+            &[3 * 3 * HIDDEN],
+        );
+        let (_, (desc, bytes)) = w.0.into_iter().next().unwrap();
+        (
+            key,
+            TensorView::new(desc, &bytes).unwrap().to_f32s().unwrap(),
+        )
+    });
+    ResidentStore::new(2 * u32::from(EXPERTS), params).unwrap()
+}
+
+fn model(t: DType) -> Model {
+    let backend = Arc::new(Backend::new());
+    Glm5::load(backend, config(t), &Dense, &Weights::new(), experts()).unwrap()
+}
+
+fn plan(model: &Model, shape: StepShape) -> StepPlan<Backend> {
+    let backend = Backend::new();
+    Model::plan(model.config(), shape, &mut PlanCtx::new(&backend)).unwrap()
+}
+
+type Seq = Sequence<State<Backend>, Backend>;
+
+/// Runs a step of `tokens`, which holds `each[i]` tokens for sequence `i`. Returns the logits' bytes, and how the
+/// step kept its first `accepted` tokens.
+fn step(
+    model: &Model,
+    shape: StepShape,
+    tokens: &[u32],
+    sequences: &mut [&mut Seq],
+    each: &[usize],
+    accepted: &[usize],
+) -> Result<(Vec<u8>, Vec<Commit>)> {
+    let queue = Backend::new().new_queue()?;
+    let plan = plan(model, shape);
+    let mut values = Bindings::new(&plan);
+    let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+    values.bind(plan.inputs()[0], Bound::Buffer(Buffer::from_bytes(bytes)))?;
+    let mut step = Step::new(&queue);
+    for (sequence, &tokens) in sequences.iter_mut().zip(each) {
+        step.stage(sequence, tokens)?;
+    }
+    let boundaries = Model::boundaries(&plan);
+    let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
+    let mut routes = boundaries.iter();
+    let members: Vec<&Seq> = sequences.iter().map(|s| &**s).collect();
+    step.encode_segmented(
+        &queue,
+        &plan,
+        &(Arch(model),),
+        &mut values,
+        &members,
+        &stages,
+        |done, values| {
+            let route = routes.next().expect("a boundary per route").route;
+            model.land(done, route, values)
+        },
+    )?;
+    drop(members);
+    let commits = step.submit(&queue)?.finish(sequences, accepted)?;
+    let logits = plan.stages().last().unwrap().outputs[0];
+    Ok((values.buffer(logits)?.to_bytes(), commits))
+}
+
+/// Decodes `tokens` one by one, and returns all their logits.
+fn decode(model: &Model, sequence: &mut Seq, tokens: &[u32]) -> Vec<u8> {
+    tokens
+        .iter()
+        .flat_map(|&token| {
+            let shape = StepShape::Decode { sequences: 1 };
+            step(model, shape, &[token], &mut [&mut *sequence], &[1], &[1])
+                .unwrap()
+                .0
+        })
+        .collect()
+}
+
+fn sequence(model: &Model) -> Seq {
+    Sequence::new(model.state().unwrap())
+}
+
+const TOKENS: [u32; 9] = [3, 1, 4, 1, 5, 9, 2, 6, 10];
+
+#[test]
+fn config_reads_a_checkpoints_document() {
+    let c = config(DType::BF16);
+    assert_eq!(
+        c.layers,
+        [
+            (AttentionKind::Delta, FeedForwardKind::Dense),
+            (AttentionKind::Latent, FeedForwardKind::Experts),
+            (AttentionKind::Delta, FeedForwardKind::Experts),
+        ]
+    );
+    assert_eq!(
+        (c.clamp, c.streams, c.rounds, c.mix_eps),
+        (Some(2.0), 3, 20, 1e-6)
+    );
+    assert_eq!(
+        (c.delta.bound, c.router.normalize, c.router.scale),
+        (-5.0, true, 1.5)
+    );
+
+    let refused = document().replace("\"v_head_dim\"", "\"qk_rope_head_dim\": 4, \"v_head_dim\"");
+    assert!(serde_json::from_str::<Config>(&refused).is_err());
+    let none = document().replace("\"swiglu_limit\": 2.0", "\"swiglu_limit\": 0.0");
+    assert_eq!(serde_json::from_str::<Config>(&none).unwrap().clamp, None);
+}
+
+#[test]
+fn the_plan_is_valid_and_ends_a_segment_after_each_router() {
+    let model = model(DType::F32);
+    let plan = plan(&model, StepShape::Decode { sequences: 1 });
+    plan.validate().unwrap();
+    let boundaries = Model::boundaries(&plan);
+    assert_eq!(boundaries.len(), 2);
+    for b in boundaries {
+        assert_matches!(plan.stages()[b.stage - 1].block, Block::Router { .. });
+    }
+    // Shared experts run beside the routed ones, and are added after them.
+    let adds = plan.stages().iter().filter(|s| s.block == Block::Add);
+    for add in adds {
+        let routed = plan.producer(add.inputs[0]).unwrap();
+        assert_matches!(plan.stages()[routed].block, Block::Moe { .. });
+    }
+}
+
+#[test]
+fn a_prompt_matches_decoding_it_token_by_token() {
+    fn exact<A: ExactOn<Backend>>(_: &A) {}
+    for t in [DType::F32, DType::BF16] {
+        let model = model(t);
+        exact(&model);
+        let mut whole = sequence(&model);
+        let shape = StepShape::Prefill { tokens: 9 };
+        let (prompt, _) = step(&model, shape, &TOKENS, &mut [&mut whole], &[9], &[9]).unwrap();
+        let mut pieces = sequence(&model);
+        assert_eq!(prompt, decode(&model, &mut pieces, &TOKENS), "{t:?}");
+        assert_eq!((whole.position(), pieces.position()), (9, 9));
+        // Both continue the same way.
+        assert_eq!(
+            decode(&model, &mut whole, &[7, 8]),
+            decode(&model, &mut pieces, &[7, 8])
+        );
+    }
+}
+
+#[test]
+fn logits_depend_on_earlier_tokens() {
+    let model = model(DType::F32);
+    let last =
+        |tokens: &[u32]| decode(&model, &mut sequence(&model), tokens).split_off(8 * VOCAB * 4);
+    let mut other = TOKENS;
+    other[0] = 0;
+    assert_ne!(last(&TOKENS), last(&other));
+}
+
+#[test]
+fn sequences_in_one_step_equal_their_solo_runs() {
+    let model = model(DType::BF16);
+    let (mut a, mut b) = (sequence(&model), sequence(&model));
+    decode(&model, &mut a, &TOKENS[..6]);
+    decode(&model, &mut b, &TOKENS[6..8]);
+    let shape = StepShape::Decode { sequences: 2 };
+    let (together, _) = step(
+        &model,
+        shape,
+        &[7, 2],
+        &mut [&mut a, &mut b],
+        &[1, 1],
+        &[1, 1],
+    )
+    .unwrap();
+
+    let (mut c, mut d) = (sequence(&model), sequence(&model));
+    decode(&model, &mut c, &TOKENS[..6]);
+    decode(&model, &mut d, &TOKENS[6..8]);
+    let alone = [decode(&model, &mut c, &[7]), decode(&model, &mut d, &[2])].concat();
+    assert_eq!(together, alone);
+    assert_eq!(decode(&model, &mut a, &[3]), decode(&model, &mut c, &[3]));
+}
+
+#[test]
+fn a_rejected_draft_replays_from_the_checkpoint() {
+    let model = model(DType::BF16);
+    let mut draft = sequence(&model);
+    decode(&model, &mut draft, &TOKENS[..5]);
+    let checkpoint = draft.checkpoint();
+    let shape = StepShape::Verify { draft: 3 };
+    let (_, commits) = step(&model, shape, &[9, 2, 0], &mut [&mut draft], &[3], &[2]).unwrap();
+    assert_eq!((commits, draft.position()), (vec![Commit::Replay], 5));
+    draft.restore(checkpoint).unwrap();
+    decode(&model, &mut draft, &[9, 2]);
+
+    let mut plain = sequence(&model);
+    decode(&model, &mut plain, &[&TOKENS[..5], &[9, 2]].concat());
+    assert_eq!(
+        decode(&model, &mut draft, &[4, 6]),
+        decode(&model, &mut plain, &[4, 6])
+    );
+}
+
+#[test]
+fn a_fork_does_not_change_the_sequence_it_came_from() {
+    let model = model(DType::BF16);
+    let mut parent = sequence(&model);
+    decode(&model, &mut parent, &TOKENS[..5]);
+    let mut child = sequence(&model);
+    child.restore(parent.checkpoint()).unwrap();
+    // The child completes a block that the parent began, with other tokens.
+    decode(&model, &mut child, &[8, 8, 8]);
+    let mut plain = sequence(&model);
+    decode(&model, &mut plain, &TOKENS[..5]);
+    assert_eq!(
+        decode(&model, &mut parent, &TOKENS[5..]),
+        decode(&model, &mut plain, &TOKENS[5..])
+    );
+}
+
+#[test]
+fn a_missing_weight_is_named() {
+    let mut weights = Weights::new();
+    weights
+        .0
+        .remove("model.language_model.layers.1.self_attn.q_a_proj.weight");
+    let backend = Arc::new(Backend::new());
+    let loaded = Model::load(backend, config(DType::F32), &Dense, &weights, experts());
+    assert_matches!(loaded.err(), Some(Error::InvalidConfig(e)) if e.contains("layers.1.self_attn.q_a_proj"));
+}
+
+#[test]
+fn a_sequence_does_not_depend_on_how_many_share_its_step() {
+    let model = model(DType::BF16);
+    // Past `topk`, where the index chooses keys.
+    let start = |seed: u32| {
+        let mut s = sequence(&model);
+        let tokens: Vec<u32> = (0..7).map(|i| (seed * 3 + i * 5) % 11).collect();
+        decode(&model, &mut s, &tokens);
+        s
+    };
+    let mut solo = start(0);
+    let alone = decode(&model, &mut solo, &[4]);
+    let next = decode(&model, &mut solo, &[6]);
+    for width in [2, 16, 17] {
+        let mut all: Vec<Seq> = (0..width).map(start).collect();
+        let mut members: Vec<&mut Seq> = all.iter_mut().collect();
+        let n = members.len();
+        let (shape, tokens) = (StepShape::Decode { sequences: n }, vec![4; n]);
+        let (logits, _) = step(
+            &model,
+            shape,
+            &tokens,
+            &mut members,
+            &vec![1; n],
+            &vec![1; n],
+        )
+        .unwrap();
+        assert_eq!(logits[..alone.len()], alone, "{width}");
+        assert_eq!(decode(&model, &mut all[0], &[6]), next, "{width}");
+    }
+}
+
+#[test]
+fn a_long_prompt_chunk_rounds_in_stages() {
+    // Longer than the rows that keep decode's arithmetic, so it differs from decoding in bf16 only.
+    let tokens: Vec<u32> = (0..20).map(|i| (i * 7 + 2) % 11).collect();
+    for (t, same) in [(DType::F32, true), (DType::BF16, false)] {
+        let model = model(t);
+        let shape = StepShape::Prefill { tokens: 20 };
+        let mut whole = sequence(&model);
+        let (prompt, _) = step(&model, shape, &tokens, &mut [&mut whole], &[20], &[20]).unwrap();
+        assert_eq!(
+            prompt == decode(&model, &mut sequence(&model), &tokens),
+            same,
+            "{t:?}"
+        );
+    }
+}
+
+#[test]
+fn a_checkpoint_of_another_model_is_refused() {
+    let (one, other) = (model(DType::F32), model(DType::F32));
+    let mut from = sequence(&one);
+    decode(&one, &mut from, &TOKENS[..3]);
+    let mut into = sequence(&other);
+    let refused = into.restore(from.checkpoint()).unwrap_err();
+    assert_eq!(into.position(), 0);
+    // Nor does the state itself take it, so it can't be wrapped in a sequence of the other model.
+    let refused = other.state().unwrap().restore(refused).unwrap_err();
+    // The same model takes it.
+    let mut fork = sequence(&one);
+    fork.restore(refused).unwrap();
+    assert_eq!(fork.position(), 3);
+}
+
+#[test]
+fn a_sequence_of_another_model_is_refused() {
+    let (one, other) = (model(DType::F32), model(DType::F32));
+    let mut foreign = sequence(&other);
+    let shape = StepShape::Decode { sequences: 1 };
+    let got = step(&one, shape, &[1], &mut [&mut foreign], &[1], &[1]);
+    assert_matches!(got, Err(Error::InvalidConfig(_)));
+    assert_eq!(foreign.position(), 0);
+}
+
+#[test]
+fn weights_with_swapped_axes_are_refused() {
+    for (name, shape) in [
+        ("mlp.gate.weight", [HIDDEN, usize::from(EXPERTS)]),
+        ("self_attn.kv_b_proj.weight", [5, 14]),
+        ("hc_attn_fn", [3 * HIDDEN, 15]),
+        ("self_attn.indexer.index_kpool_compress_ape", [3, 2]),
+        ("self_attn.indexer.index_kpool_compress_gate", [HIDDEN, 3]),
+        ("mlp.shared_experts.gate_proj.weight", [3, 4]),
+        ("mlp.shared_experts.down_proj.weight", [6, HIDDEN]),
+    ] {
+        let mut weights = Weights::new();
+        let name = format!("model.language_model.layers.1.{name}");
+        weights.add(&name, &shape);
+        let backend = Arc::new(Backend::new());
+        let loaded = Model::load(backend, config(DType::F32), &Dense, &weights, experts());
+        assert_matches!(loaded.err(), Some(Error::Shape(e)) if e.contains(name.trim_end_matches(".weight")), "{name}");
+    }
+    let mut weights = Weights::new();
+    let name = "model.language_model.layers.0.self_attn.q_conv1d.weight";
+    weights.add(name, &[3, 1, 6]);
+    let backend = Arc::new(Backend::new());
+    let loaded = Model::load(backend, config(DType::F32), &Dense, &weights, experts());
+    assert_matches!(loaded.err(), Some(Error::Shape(_)));
+}
+
+#[test]
+fn a_decay_offset_may_be_flat_or_by_head() {
+    let decoded = |shape: &[usize]| {
+        let mut weights = Weights::new();
+        for layer in [0, 2] {
+            let name = format!("model.language_model.layers.{layer}.self_attn.dt_bias");
+            let (_, bytes) = weights.0[&name].clone();
+            weights
+                .0
+                .insert(name, (TensorDesc::new(DType::F32, shape), bytes));
+        }
+        let backend = Arc::new(Backend::new());
+        let model = Model::load(backend, config(DType::F32), &Dense, &weights, experts()).unwrap();
+        decode(&model, &mut sequence(&model), &TOKENS)
+    };
+    assert_eq!(decoded(&[6]), decoded(&[2, 3]));
+    let mut weights = Weights::new();
+    weights.add("model.language_model.layers.0.self_attn.dt_bias", &[3, 2]);
+    let backend = Arc::new(Backend::new());
+    let loaded = Model::load(backend, config(DType::F32), &Dense, &weights, experts());
+    assert_matches!(loaded.err(), Some(Error::Shape(_)));
+}
+
+#[test]
+fn settings_changed_after_parsing_are_checked_when_loading() {
+    let load = |change: fn(&mut Config)| {
+        let mut config = config(DType::F32);
+        change(&mut config);
+        Model::load(
+            Arc::new(Backend::new()),
+            config,
+            &Dense,
+            &Weights::new(),
+            experts(),
+        )
+        .err()
+    };
+    for change in [
+        (|c| c.latent.index.as_mut().unwrap().block = 0) as fn(&mut Config),
+        |c| c.latent.index = None,
+        |c| c.delta.hidden = 4,
+        |c| c.router.dtype = DType::BF16,
+        |c| c.router.top = 0,
+    ] {
+        assert_matches!(load(change), Some(Error::InvalidConfig(_)));
+    }
+}
+
+#[test]
+fn a_matrix_on_its_side_is_refused_even_with_one_row() {
+    let narrow = || {
+        let mut config = config(DType::F32);
+        config.intermediate = 1;
+        config
+    };
+    let load = |gate: [usize; 2]| {
+        let mut weights = Weights::new();
+        let mlp = "model.language_model.layers.0.mlp";
+        weights.add(&format!("{mlp}.gate_proj.weight"), &gate);
+        weights.add(&format!("{mlp}.up_proj.weight"), &[1, HIDDEN]);
+        weights.add(&format!("{mlp}.down_proj.weight"), &[HIDDEN, 1]);
+        Model::load(
+            Arc::new(Backend::new()),
+            narrow(),
+            &Dense,
+            &weights,
+            experts(),
+        )
+        .err()
+    };
+    assert!(load([1, HIDDEN]).is_none());
+    assert_matches!(load([HIDDEN, 1]), Some(Error::Shape(_)));
+}
+
+#[test]
+fn states_and_plans_check_the_settings_they_are_given() {
+    let mut no_block = config(DType::F32);
+    no_block.latent.index.as_mut().unwrap().block = 0;
+    let state = State::new(Arc::new(Backend::new()), Arc::new(no_block));
+    assert_matches!(state.err(), Some(Error::InvalidConfig(_)));
+
+    let mut deep = config(DType::F32);
+    deep.layers = vec![deep.layers[0]; (1 << 15) + 1];
+    let backend = Backend::new();
+    let shape = StepShape::Decode { sequences: 1 };
+    let plan = Model::plan(&deep, shape, &mut PlanCtx::new(&backend));
+    assert_matches!(plan.err(), Some(Error::InvalidConfig(_)));
+}
+
+#[test]
+fn sizes_that_make_no_sense_are_refused() {
+    for (from, to) in [
+        ("\"index_kpool\": 2", "\"index_kpool\": 0"),
+        ("\"index_kpool\": 2", "\"index_kpool\": 3"),
+        ("\"hidden_size\": 8", "\"hidden_size\": 0"),
+        (
+            "\"hidden_size\": 8",
+            "\"hidden_size\": 18446744073709551615",
+        ),
+        ("\"num_experts_per_tok\": 2", "\"num_experts_per_tok\": 6"),
+        ("\"num_hidden_layers\": 3", "\"num_hidden_layers\": 9"),
+        (
+            "\"short_conv_kernel_size\": 3",
+            "\"short_conv_kernel_size\": 0",
+        ),
+    ] {
+        let document = document();
+        assert!(document.contains(from), "{from}");
+        let got = serde_json::from_str::<Config>(&document.replace(from, to));
+        assert!(got.is_err(), "{to}");
+    }
+}
+
+/// Lowers as the model does, but keeps a writer to the first layer's next state.
+struct Keeping<'a>(&'a Model, RefCell<Option<Writer>>);
+
+impl Lower<Backend, State<Backend>> for Keeping<'_> {
+    fn owns(&self, block: &Block) -> bool {
+        self.0.owns(block)
+    }
+
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, State<Backend>>) -> Result<()> {
+        if stage.block == (Block::Attention { sublayer: 0 }) {
+            let LayerView::Delta(own) = cx.sequences.layers(0)?.remove(0) else {
+                unreachable!("layer 0 is recurrent");
+            };
+            *self.1.borrow_mut() = Some(own.next_state.writer());
+        }
+        self.0.lower(stage, cx)
+    }
+}
+
+#[test]
+fn a_step_with_a_writer_left_does_not_publish() {
+    let model = model(DType::F32);
+    let queue = Backend::new().new_queue().unwrap();
+    let plan = plan(&model, StepShape::Decode { sequences: 1 });
+    let run = |keep: bool| {
+        let mut sequence = sequence(&model);
+        let mut values = Bindings::new(&plan);
+        let token = Buffer::from_bytes(1_u32.to_le_bytes().to_vec());
+        values.bind(plan.inputs()[0], Bound::Buffer(token)).unwrap();
+        let mut step = Step::new(&queue);
+        step.stage(&mut sequence, 1).unwrap();
+        let boundaries = Model::boundaries(&plan);
+        let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
+        let mut routes = boundaries.iter();
+        let keeping = Keeping(&model, RefCell::new(None));
+        step.encode_segmented(
+            &queue,
+            &plan,
+            &keeping,
+            &mut values,
+            &[&sequence],
+            &stages,
+            |done, values| {
+                model.land(
+                    done,
+                    routes.next().expect("a boundary per route").route,
+                    values,
+                )
+            },
+        )
+        .unwrap();
+        if !keep {
+            keeping.1.borrow_mut().take();
+        }
+        let got = step
+            .submit(&queue)
+            .unwrap()
+            .finish(&mut [&mut sequence], &[1]);
+        (got, sequence.position())
+    };
+    assert_matches!(run(true), (Err(Error::Pinned), 0));
+    assert_matches!(run(false), (Ok(_), 1));
+}

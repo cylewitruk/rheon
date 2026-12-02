@@ -12,15 +12,94 @@
 
 #![forbid(unsafe_code)]
 
-use half::{bf16, f16};
-use rheon_core::{DType, Error, QuantFormat, Result, TensorView};
+use std::{collections::BTreeMap, ops::Range};
 
-/// The MLX affine format, as an op-family parameter.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Affine;
+use rheon_core::{
+    DType, Dense, DenseMatrix, Error, HostMatrix, QuantFormat, Result, TensorSource, TensorView,
+};
+
+/// The MLX affine format, as an op-family parameter: how one checkpoint quantizes its matrices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Affine {
+    /// Parameters of the matrices without an entry of their own. `None` leaves them unquantized.
+    pub default: Option<AffineParams>,
+    /// Parameters of individual matrices, by name.
+    pub overrides: BTreeMap<String, Option<AffineParams>>,
+}
 
 impl QuantFormat for Affine {
     const NAME: &'static str = "mlx-affine";
+    type Tensors<'a> = AffineTensors<'a>;
+
+    fn unquantized(matrix: DenseMatrix<'_>) -> AffineTensors<'_> {
+        AffineTensors::Dense(matrix)
+    }
+
+    fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<AffineTensors<'a>> {
+        match self.overrides.get(name).copied().unwrap_or(self.default) {
+            None => Ok(AffineTensors::Dense(Dense.matrix(source, name)?)),
+            Some(params) => {
+                let part = |part| source.require(&format!("{name}.{part}"));
+                let (weight, scales, biases) = (part("weight")?, part("scales")?, part("biases")?);
+                let matrix = AffineWeight::new(&weight, &scales, &biases, params)?;
+                Ok(AffineTensors::Quantized {
+                    shape: [matrix.rows(), matrix.cols()],
+                    weight,
+                    scales,
+                    biases,
+                    params,
+                })
+            }
+        }
+    }
+}
+
+/// The host tensors of one matrix in a checkpoint with [`Affine`] weights.
+#[derive(Clone, Debug)]
+pub enum AffineTensors<'a> {
+    /// Quantized: the three tensors fit each other and `params`.
+    Quantized {
+        /// Rows and columns of the matrix.
+        shape: [usize; 2],
+        /// Packed values.
+        weight: TensorView<'a>,
+        /// Scale of each group.
+        scales: TensorView<'a>,
+        /// Bias of each group.
+        biases: TensorView<'a>,
+        /// The layout's parameters.
+        params: AffineParams,
+    },
+    /// Left unquantized.
+    Dense(DenseMatrix<'a>),
+}
+
+impl HostMatrix for AffineTensors<'_> {
+    fn shape(&self) -> [usize; 2] {
+        match self {
+            Self::Quantized { shape, .. } => *shape,
+            Self::Dense(matrix) => matrix.shape(),
+        }
+    }
+
+    fn rows(&self, range: Range<usize>) -> Result<Self> {
+        Ok(match self {
+            Self::Quantized {
+                shape,
+                weight,
+                scales,
+                biases,
+                params,
+            } => Self::Quantized {
+                shape: [range.len(), shape[1]],
+                weight: weight.slice(range.clone())?,
+                scales: scales.slice(range.clone())?,
+                biases: biases.slice(range)?,
+                params: *params,
+            },
+            Self::Dense(matrix) => Self::Dense(matrix.rows(range)?),
+        })
+    }
 }
 
 /// Bits per element and elements per group, restricted to layouts this crate reads.
@@ -126,8 +205,8 @@ impl<'a> AffineWeight<'a> {
         }
         Ok(Self {
             packed: weight.bytes(),
-            scales: decode_f32(scales)?,
-            biases: decode_f32(biases)?,
+            scales: scales.to_f32s()?,
+            biases: biases.to_f32s()?,
             rows,
             cols,
             params,
@@ -244,24 +323,4 @@ impl<'a> AffineWeight<'a> {
             })
             .collect())
     }
-}
-
-/// Decodes an `f32`, `f16` or `bf16` tensor to `f32`, exactly.
-pub fn decode_f32(view: &TensorView<'_>) -> Result<Vec<f32>> {
-    let bytes = view.bytes();
-    Ok(match view.desc().dtype {
-        DType::F32 => decode(bytes, f32::from_le_bytes),
-        DType::F16 => decode(bytes, |b| f16::from_le_bytes(b).to_f32()),
-        DType::BF16 => decode(bytes, |b| bf16::from_le_bytes(b).to_f32()),
-        dtype => {
-            return Err(Error::Shape(format!(
-                "expected f32, f16 or bf16, not {dtype:?}"
-            )));
-        }
-    })
-}
-
-/// Decodes each `N`-byte element.
-fn decode<const N: usize>(bytes: &[u8], element: impl Fn([u8; N]) -> f32) -> Vec<f32> {
-    bytes.as_chunks().0.iter().map(|&b| element(b)).collect()
 }

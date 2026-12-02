@@ -1,0 +1,729 @@
+//! Weights, step plans and their lowering.
+
+use std::sync::Arc;
+
+use rheon_core::{
+    Architecture, Backend, Completion as _, DType, DenseMatrix, Error, ExpertStore,
+    HostMatrix as _, Picks, Priority, QuantFormat, Result, TensorDesc, TensorSource, TensorView,
+    capability::ExactOn,
+    ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueId, ValueKind},
+    lower::LowerCx,
+};
+use rheon_layers_attn::{
+    Chunk, ExactLatentAttention, IndexWeights, LatentAttention, LatentWeights, Rounding,
+};
+use rheon_layers_base::{Add, Embedding, ExactLinear, Linear};
+use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
+use rheon_layers_moe::{ExactMoe, MoeBlock, MoeRouter, RouterWeights, request};
+use rheon_layers_residual::{
+    ExactResidual, HyperConnections, HyperWeights, Residual, Streams as _,
+};
+use rheon_layers_ssm::{DeltaAttention, DeltaWeights, ExactDeltaAttention};
+
+use crate::{AttentionKind, Config, FeedForwardKind, LayerView, State};
+
+/// Tokens of a prompt chunk up to which each row keeps the arithmetic of a decode step.
+const DECODE_ROWS: usize = 16;
+
+/// Prefix of the text model's tensors.
+const PREFIX: &str = "model.language_model.";
+
+enum Attention<M, B: Backend> {
+    Delta(DeltaWeights<M, B>),
+    Latent(LatentWeights<M, B>),
+}
+
+struct Layer<M, B: Backend> {
+    attention: Attention<M, B>,
+    /// The dense layer, or the shared experts.
+    feed_forward: Option<SwigluWeights<M>>,
+    router: Option<RouterWeights<B>>,
+    /// Of the attention sublayer, then of the other.
+    residuals: [HyperWeights<B>; 2],
+}
+
+/// The model, with weights in format `Q` and routed experts from store `S`.
+pub struct Glm5<B: Linear<Q>, Q: QuantFormat, S> {
+    backend: Arc<B>,
+    config: Arc<Config>,
+    embed: B::Matrix,
+    layers: Vec<Layer<B::Matrix, B>>,
+    norm: B::Buffer,
+    head: B::Matrix,
+    experts: S,
+}
+
+/// A plan stage after which a segment ends, because the stages that follow need a route on the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteBoundary {
+    /// Index of the first stage after the router.
+    pub stage: usize,
+    /// The route.
+    pub route: ValueId,
+}
+
+/// Reads a checkpoint's tensors onto a backend.
+struct Loader<'a, B, Q, T> {
+    backend: &'a B,
+    format: &'a Q,
+    source: &'a T,
+}
+
+impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
+    /// Matrix `name`, which must be `[rows, cols]`.
+    fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<B::Matrix> {
+        let tensors = self.format.matrix(self.source, name)?;
+        check_matrix(name, tensors.shape(), [rows, cols])?;
+        self.backend.matrix(&tensors)
+    }
+
+    /// Rows of matrix `name`.
+    fn rank(&self, name: &str) -> Result<usize> {
+        Ok(self.format.matrix(self.source, name)?.shape()[0])
+    }
+
+    /// `values` as a buffer of `f32`.
+    fn f32s(&self, values: &[f32]) -> Result<B::Buffer> {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let desc = TensorDesc::new(DType::F32, [values.len()]);
+        self.backend.upload(&TensorView::new(desc, &bytes)?)
+    }
+
+    /// The values of float tensor `name`, which must be `shape`, apart from dimensions of one.
+    fn values(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+        let view = self.source.require(name)?;
+        check_shape(name, &view.desc().shape, shape)?;
+        view.to_f32s()
+    }
+
+    /// Float tensor `name`, which must be `shape`, as a buffer of `f32`.
+    fn tensor(&self, name: &str, shape: &[usize]) -> Result<B::Buffer> {
+        self.f32s(&self.values(name, shape)?)
+    }
+
+    fn swiglu(&self, name: &str, params: &SwigluParams) -> Result<SwigluWeights<B::Matrix>> {
+        let (hidden, inner) = (params.hidden, params.intermediate);
+        Ok(SwigluWeights {
+            gate: self.matrix(&format!("{name}.gate_proj"), inner, hidden)?,
+            up: self.matrix(&format!("{name}.up_proj"), inner, hidden)?,
+            down: self.matrix(&format!("{name}.down_proj"), hidden, inner)?,
+        })
+    }
+
+    fn residual(&self, p: &Config, layer: &str, part: &str, norm: &str) -> Result<HyperWeights<B>> {
+        let mixes = p.hyper().mixes();
+        let width = p.streams * p.hidden;
+        Ok(HyperWeights {
+            norm: self.tensor(&format!("{layer}.{norm}.weight"), &[p.hidden])?,
+            mix: self.tensor(&format!("{layer}.hc_{part}_fn"), &[mixes, width])?,
+            base: self.tensor(&format!("{layer}.hc_{part}_base"), &[mixes])?,
+            scale: self.tensor(&format!("{layer}.hc_{part}_scale"), &[3])?,
+        })
+    }
+
+    fn delta(&self, p: &Config, name: &str) -> Result<DeltaWeights<B::Matrix, B>> {
+        let m = |part: &str, rows, cols| self.matrix(&format!("{name}.{part}"), rows, cols);
+        let (heads, dim) = (p.delta.heads, p.delta.dim);
+        // The convolutions of `q`, `k` and `v`, stored channel by channel, become rows of one tap each.
+        let (taps, width) = (p.delta.taps, p.delta.width());
+        let mut channels = Vec::new();
+        for part in ["q", "k", "v"] {
+            let name = format!("{name}.{part}_conv1d.weight");
+            channels.extend(self.values(&name, &[width, taps])?);
+        }
+        let conv: Vec<f32> = (0..taps)
+            .flat_map(|tap| channels.iter().skip(tap).step_by(taps))
+            .copied()
+            .collect();
+        let decay = self.values(&format!("{name}.A_log"), &[heads])?;
+        let decay: Vec<f32> = decay.iter().map(|a| a.exp()).collect();
+        // Head by head, flat or not.
+        let bias = format!("{name}.dt_bias");
+        let bias = self
+            .values(&bias, &[width])
+            .or_else(|_| self.values(&bias, &[heads, dim]))?;
+        let rank = |part: &str| self.rank(&format!("{name}.{part}"));
+        let (f, g) = (rank("f_a_proj")?, rank("g_a_proj")?);
+        Ok(DeltaWeights {
+            q: m("q_proj", width, p.hidden)?,
+            k: m("k_proj", width, p.hidden)?,
+            v: m("v_proj", width, p.hidden)?,
+            f_a: m("f_a_proj", f, p.hidden)?,
+            f_b: m("f_b_proj", width, f)?,
+            g_a: m("g_a_proj", g, p.hidden)?,
+            g_b: m("g_b_proj", width, g)?,
+            b: m("b_proj", heads, p.hidden)?,
+            o: m("o_proj", p.hidden, width)?,
+            conv: self.f32s(&conv)?,
+            decay: self.f32s(&decay)?,
+            bias: self.f32s(&bias)?,
+            norm: self.tensor(&format!("{name}.o_norm.weight"), &[dim])?,
+        })
+    }
+
+    fn latent(&self, p: &Config, name: &str) -> Result<LatentWeights<B::Matrix, B>> {
+        let m = |part: &str, rows, cols| self.matrix(&format!("{name}.{part}"), rows, cols);
+        let t = |part: &str, shape: &[usize]| self.tensor(&format!("{name}.{part}"), shape);
+        let index = p
+            .latent
+            .index
+            .ok_or_else(|| Error::InvalidConfig("no index".into()))?;
+        // Each head's rows are its key matrix, then its value matrix.
+        let kv_name = format!("{name}.kv_b_proj");
+        let kv = self.format.matrix(self.source, &kv_name)?;
+        let (query, value) = (p.latent.query, p.latent.value);
+        let per = query + value;
+        check_matrix(
+            &kv_name,
+            kv.shape(),
+            [p.latent.heads * per, p.latent.latent],
+        )?;
+        let (mut keys, mut values) = (Vec::new(), Vec::new());
+        for head in 0..p.latent.heads {
+            let at = head * per;
+            keys.push(self.backend.matrix(&kv.rows(at..at + query)?)?);
+            values.push(self.backend.matrix(&kv.rows(at + query..at + per)?)?);
+        }
+        let gate_name = format!("{name}.indexer.index_kpool_compress_gate");
+        let gate = self.source.require(&gate_name)?;
+        let gate = DenseMatrix::new(gate)?;
+        check_matrix(&gate_name, gate.shape(), [index.dim, p.hidden])?;
+        let rank = self.rank(&format!("{name}.q_a_proj"))?;
+        let (heads, latent) = (p.latent.heads, p.latent.latent);
+        Ok(LatentWeights {
+            q_a: m("q_a_proj", rank, p.hidden)?,
+            q_norm: t("q_a_layernorm.weight", &[rank])?,
+            q_b: m("q_b_proj", heads * query, rank)?,
+            kv_a: m("kv_a_proj_with_mqa", latent, p.hidden)?,
+            kv_norm: t("kv_a_layernorm.weight", &[latent])?,
+            keys,
+            values,
+            o: m("o_proj", p.hidden, heads * value)?,
+            index: Some(IndexWeights {
+                query: m("indexer.wq_b", index.heads * index.dim, rank)?,
+                key: m("indexer.wk", index.dim, p.hidden)?,
+                key_norm: t("indexer.k_norm.weight", &[index.dim])?,
+                key_bias: t("indexer.k_norm.bias", &[index.dim])?,
+                weight: m("indexer.weights_proj", index.heads, p.hidden)?,
+                gate: self.backend.matrix(&Q::unquantized(gate))?,
+                offsets: t(
+                    "indexer.index_kpool_compress_ape",
+                    &[index.block, index.dim],
+                )?,
+            }),
+        })
+    }
+
+    fn layer(&self, p: &Config, layer: usize) -> Result<Layer<B::Matrix, B>> {
+        let name = format!("{PREFIX}layers.{layer}");
+        let attention = format!("{name}.self_attn");
+        let (kind, mlp) = p.layers[layer];
+        let experts = mlp == FeedForwardKind::Experts;
+        let swiglu = p.feed_forward(layer);
+        let feed_forward = match (experts, p.shared_experts) {
+            (false, _) => Some(self.swiglu(&format!("{name}.mlp"), &swiglu)?),
+            (true, 0) => None,
+            (true, _) => Some(self.swiglu(&format!("{name}.mlp.shared_experts"), &swiglu)?),
+        };
+        let router = experts.then(|| {
+            Ok::<_, Error>(RouterWeights {
+                matrix: self.tensor(
+                    &format!("{name}.mlp.gate.weight"),
+                    &[p.router.experts, p.hidden],
+                )?,
+                bias: self.tensor(
+                    &format!("{name}.mlp.gate.e_score_correction_bias"),
+                    &[p.router.experts],
+                )?,
+            })
+        });
+        Ok(Layer {
+            attention: match kind {
+                AttentionKind::Delta => Attention::Delta(self.delta(p, &attention)?),
+                AttentionKind::Latent => Attention::Latent(self.latent(p, &attention)?),
+            },
+            feed_forward,
+            router: router.transpose()?,
+            residuals: [
+                self.residual(p, &name, "attn", "input_layernorm")?,
+                self.residual(p, &name, "ffn", "post_attention_layernorm")?,
+            ],
+        })
+    }
+}
+
+impl<B: Linear<Q>, Q: QuantFormat, S> Glm5<B, Q, S> {
+    /// Loads the model's weights from `source`, which uses `format` as it states. Routed experts come from `experts`,
+    /// whose keys are layer and expert numbers.
+    pub fn load(
+        backend: Arc<B>,
+        config: Config,
+        format: &Q,
+        source: &impl TensorSource,
+        experts: S,
+    ) -> Result<Self> {
+        config.validate()?;
+        let loader = Loader {
+            backend: &*backend,
+            format,
+            source,
+        };
+        let layers = (0..config.layers.len())
+            .map(|layer| loader.layer(&config, layer))
+            .collect::<Result<_>>()?;
+        let (vocab, hidden) = (config.vocab, config.hidden);
+        let embed = loader.matrix(&format!("{PREFIX}embed_tokens"), vocab, hidden)?;
+        let head = loader.matrix("lm_head", vocab, hidden)?;
+        let norm = loader.tensor(&format!("{PREFIX}norm.weight"), &[config.hidden])?;
+        Ok(Self {
+            config: Arc::new(config),
+            embed,
+            layers,
+            norm,
+            head,
+            experts,
+            backend,
+        })
+    }
+
+    /// The model's settings.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The state of an empty sequence.
+    pub fn state(&self) -> Result<State<B>> {
+        State::new(Arc::clone(&self.backend), Arc::clone(&self.config))
+    }
+
+    fn at(&self, layer: u16) -> Result<&Layer<B::Matrix, B>> {
+        self.layers
+            .get(usize::from(layer))
+            .ok_or_else(|| Error::InvalidConfig(format!("no layer {layer}")))
+    }
+}
+
+impl<B: Linear<Q> + MoeRouter, Q: QuantFormat, S> Glm5<B, Q, S> {
+    /// Where to end segments of `plan`, as [`encode_segmented`](rheon_core::Step::encode_segmented) takes them: after
+    /// each router. At each one, [`land`](Self::land) the route.
+    pub fn boundaries(plan: &StepPlan<B>) -> Vec<RouteBoundary> {
+        plan.stages()
+            .iter()
+            .enumerate()
+            .filter(|(_, stage)| matches!(stage.block, Block::Router { .. }))
+            .map(|(at, stage)| RouteBoundary {
+                stage: at + 1,
+                route: stage.outputs[0],
+            })
+            .collect()
+    }
+
+    /// Waits for the segment that wrote `route`, and binds the route on the host in place of its buffer.
+    pub fn land(
+        &self,
+        done: &B::Completion,
+        route: ValueId,
+        values: &mut Bindings<B>,
+    ) -> Result<()> {
+        done.wait_host()?;
+        let landed = self
+            .backend
+            .read_route(&self.config.router, values.buffer(route)?)?;
+        values.bind(route, Bound::Route(landed))
+    }
+}
+
+impl<B, Q, S> Architecture<B> for Glm5<B, Q, S>
+where
+    Q: QuantFormat,
+    S: ExpertStore<B>,
+    B: Add
+        + Embedding<Q>
+        + FeedForward<Q>
+        + DeltaAttention<Q>
+        + LatentAttention<Q>
+        + MoeRouter
+        + MoeBlock<Q>
+        + Residual<HyperConnections>,
+{
+    type Config = Config;
+    type State = State<B>;
+    type Quant = Q;
+
+    fn plan(config: &Config, shape: StepShape, _: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>> {
+        config.validate()?;
+        let mut plan = StepPlan::new(shape);
+        let tokens = plan.input(ValueKind::Tokens);
+        let [mut streams] = push(&mut plan, Block::Embed, &[tokens]);
+        // The sublayer before: its output and mix.
+        let mut pending: Option<(ValueId, ValueId)> = None;
+        for layer in 0..config.layers.len() {
+            let layer =
+                u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
+            for (part, kind) in [None, Some(config.layers[usize::from(layer)].1)]
+                .into_iter()
+                .enumerate()
+            {
+                let sublayer = 2 * layer + u16::from(part == 1);
+                let (input, mix);
+                match pending {
+                    None => {
+                        [input, mix] =
+                            push(&mut plan, Block::ResidualEnter { sublayer }, &[streams]);
+                    }
+                    Some((output, before)) => {
+                        let step = Block::ResidualStep { next: sublayer };
+                        [streams, input, mix] = push(&mut plan, step, &[streams, output, before]);
+                    }
+                }
+                let output = match kind {
+                    None => push(&mut plan, Block::Attention { sublayer }, &[input]),
+                    Some(FeedForwardKind::Dense) => {
+                        push(&mut plan, Block::FeedForward { sublayer }, &[input])
+                    }
+                    Some(FeedForwardKind::Experts) => {
+                        let [route] = push(&mut plan, Block::Router { layer }, &[input]);
+                        let routed: [_; 1] = push(&mut plan, Block::Moe { layer }, &[input, route]);
+                        if config.shared_experts == 0 {
+                            routed
+                        } else {
+                            let [shared] =
+                                push(&mut plan, Block::FeedForward { sublayer }, &[input]);
+                            push(&mut plan, Block::Add, &[routed[0], shared])
+                        }
+                    }
+                };
+                pending = Some((output[0], mix));
+            }
+        }
+        if let Some((output, mix)) = pending {
+            [streams] = push(&mut plan, Block::ResidualExit, &[streams, output, mix]);
+        }
+        let [row] = push(&mut plan, Block::ResidualMerge { norm: 0 }, &[streams]);
+        let [_logits] = push(&mut plan, Block::Head, &[row]);
+        Ok(plan)
+    }
+
+    fn owns(&self, block: &Block) -> bool {
+        matches!(
+            block,
+            Block::Embed
+                | Block::ResidualEnter { .. }
+                | Block::ResidualStep { .. }
+                | Block::ResidualExit
+                | Block::ResidualMerge { norm: 0 }
+                | Block::Attention { .. }
+                | Block::FeedForward { .. }
+                | Block::Add
+                | Block::Router { .. }
+                | Block::Moe { .. }
+                | Block::Head
+        )
+    }
+
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, State<B>>) -> Result<()> {
+        let (b, c, hyper) = (&*self.backend, &*self.config, self.config.hyper());
+        let rows = cx.sequences.tokens();
+        let row = hyper.rows(rows);
+        if !cx
+            .sequences
+            .iter()
+            .all(|s| s.state().belongs_to(&self.config))
+        {
+            return Err(Error::InvalidConfig("a sequence of another model".into()));
+        }
+        let input = |at: usize| stage.inputs[at];
+        let output = |at: usize| stage.outputs[at];
+        match stage.block {
+            Block::Embed => {
+                let mut embedded = b.alloc(&row)?;
+                let tokens = cx.values.buffer(input(0))?;
+                b.embed(cx.batch, c.dtype, &self.embed, tokens, &mut embedded)?;
+                let mut streams = b.alloc(&hyper.streams(rows))?;
+                Residual::<HyperConnections>::start(b, cx.batch, &hyper, &embedded, &mut streams)?;
+                cx.values.bind(output(0), Bound::Buffer(streams))
+            }
+            Block::ResidualEnter { .. }
+            | Block::ResidualStep { .. }
+            | Block::ResidualExit
+            | Block::ResidualMerge { .. } => self.residual(rows, stage, cx),
+            Block::Attention { sublayer } => self.attention(sublayer / 2, rows, stage, cx),
+            Block::FeedForward { sublayer } => {
+                let layer = sublayer / 2;
+                let weights = self.at(layer)?.feed_forward.as_ref();
+                let weights = weights.ok_or_else(|| {
+                    Error::InvalidConfig(format!("layer {layer} has no feed-forward layer"))
+                })?;
+                let mut out = b.alloc(&row)?;
+                let x = cx.values.buffer(input(0))?;
+                let params = c.feed_forward(usize::from(layer));
+                b.feed_forward(cx.batch, &params, weights, x, &mut out)?;
+                cx.values.bind(output(0), Bound::Buffer(out))
+            }
+            Block::Add => {
+                let mut out = b.alloc(&row)?;
+                let v = &*cx.values;
+                b.add(
+                    cx.batch,
+                    c.dtype,
+                    v.buffer(input(0))?,
+                    v.buffer(input(1))?,
+                    &mut out,
+                )?;
+                cx.values.bind(output(0), Bound::Buffer(out))
+            }
+            Block::Router { layer } => {
+                let weights = self.at(layer)?.router.as_ref();
+                let weights = weights
+                    .ok_or_else(|| Error::InvalidConfig(format!("layer {layer} has no router")))?;
+                let mut route = b.alloc(&c.router.route(rows))?;
+                b.route(
+                    cx.batch,
+                    &c.router,
+                    weights,
+                    cx.values.buffer(input(0))?,
+                    &mut route,
+                )?;
+                // Until `land` reads it, the route is the buffer it will be read from.
+                cx.values.bind(output(0), Bound::Buffer(route))
+            }
+            Block::Moe { layer } => {
+                let route = cx.values.route(input(1))?;
+                let experts = request(&self.experts, layer, &Picks::all(route), Priority::Demand)?;
+                let params = c.swiglu(c.expert_intermediate);
+                let mut out = b.alloc(&row)?;
+                b.moe_block(
+                    cx.batch,
+                    &params,
+                    cx.values.buffer(input(0))?,
+                    route,
+                    experts,
+                    &mut out,
+                )?;
+                cx.values.bind(output(0), Bound::Buffer(out))
+            }
+            Block::Head => {
+                let mut logits = b.alloc(&TensorDesc::new(c.dtype, [rows, c.vocab]))?;
+                b.matmul(
+                    cx.batch,
+                    c.dtype,
+                    &self.head,
+                    cx.values.buffer(input(0))?,
+                    &mut logits,
+                )?;
+                cx.values.bind(output(0), Bound::Buffer(logits))
+            }
+            _ => Err(Error::Unsupported(stage.block.name())),
+        }
+    }
+}
+
+impl<B, Q, S> Glm5<B, Q, S>
+where
+    Q: QuantFormat,
+    B: Linear<Q> + DeltaAttention<Q> + LatentAttention<Q>,
+{
+    fn attention(
+        &self,
+        layer: u16,
+        rows: usize,
+        stage: &Stage,
+        cx: &mut LowerCx<'_, B, State<B>>,
+    ) -> Result<()> {
+        let (b, c) = (&*self.backend, &*self.config);
+        let weights = &self.at(layer)?.attention;
+        let mut out = b.alloc(&c.latent.rows(rows))?;
+        let shape = cx.shape();
+        let views = cx.sequences.layers(layer)?;
+        let x = cx.values.buffer(stage.inputs[0])?;
+        match weights {
+            Attention::Delta(weights) => {
+                let mut sequences = views
+                    .into_iter()
+                    .map(|view| match view {
+                        LayerView::Delta(own) => Ok(own),
+                        LayerView::Latent { .. } => Err(mismatch(layer)),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                b.delta_attention(cx.batch, &c.delta, weights, x, &mut sequences, &mut out)?;
+            }
+            Attention::Latent(weights) => {
+                let mut sequences = views
+                    .into_iter()
+                    .map(|view| match view {
+                        LayerView::Latent {
+                            state: mut own,
+                            start,
+                            rows,
+                        } => {
+                            own.chunks = chunks(c, shape, start, rows);
+                            Ok(own)
+                        }
+                        LayerView::Delta(_) => Err(mismatch(layer)),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                b.latent_attention(cx.batch, &c.latent, weights, x, &mut sequences, &mut out)?;
+            }
+        }
+        cx.values.bind(stage.outputs[0], Bound::Buffer(out))
+    }
+}
+
+impl<B, Q, S> Glm5<B, Q, S>
+where
+    Q: QuantFormat,
+    B: Linear<Q> + Residual<HyperConnections>,
+{
+    fn residual(
+        &self,
+        rows: usize,
+        stage: &Stage,
+        cx: &mut LowerCx<'_, B, State<B>>,
+    ) -> Result<()> {
+        let (b, hyper) = (&*self.backend, self.config.hyper());
+        let row = hyper.rows(rows);
+        let input = |at: usize| stage.inputs[at];
+        let output = |at: usize| stage.outputs[at];
+        match stage.block {
+            Block::ResidualEnter { sublayer } => {
+                let weights = &self.at(sublayer / 2)?.residuals[usize::from(sublayer % 2)];
+                let mut entered = b.alloc(&row)?;
+                let streams = cx.values.buffer(input(0))?;
+                let mix = Residual::<HyperConnections>::enter(
+                    b,
+                    cx.batch,
+                    &hyper,
+                    weights,
+                    streams,
+                    &mut entered,
+                )?;
+                cx.values.bind(output(0), Bound::Buffer(entered))?;
+                cx.values.bind(output(1), Bound::Mix(mix))
+            }
+            Block::ResidualStep { next } => {
+                let weights = &self.at(next / 2)?.residuals[usize::from(next % 2)];
+                let (mut streams, mut entered) = (b.alloc(&hyper.streams(rows))?, b.alloc(&row)?);
+                let v = &*cx.values;
+                let mix = Residual::<HyperConnections>::step(
+                    b,
+                    cx.batch,
+                    &hyper,
+                    weights,
+                    v.buffer(input(0))?,
+                    v.buffer(input(1))?,
+                    v.mix(input(2))?,
+                    &mut streams,
+                    &mut entered,
+                )?;
+                cx.values.bind(output(0), Bound::Buffer(streams))?;
+                cx.values.bind(output(1), Bound::Buffer(entered))?;
+                cx.values.bind(output(2), Bound::Mix(mix))
+            }
+            Block::ResidualExit => {
+                let mut streams = b.alloc(&hyper.streams(rows))?;
+                let v = &*cx.values;
+                let (old, out, mix) = (v.buffer(input(0))?, v.buffer(input(1))?, v.mix(input(2))?);
+                Residual::<HyperConnections>::exit(
+                    b,
+                    cx.batch,
+                    &hyper,
+                    old,
+                    out,
+                    mix,
+                    &mut streams,
+                )?;
+                cx.values.bind(output(0), Bound::Buffer(streams))
+            }
+            Block::ResidualMerge { .. } => {
+                let mut merged = b.alloc(&row)?;
+                let streams = cx.values.buffer(input(0))?;
+                Residual::<HyperConnections>::merge(
+                    b,
+                    cx.batch,
+                    &hyper,
+                    &self.norm,
+                    streams,
+                    &mut merged,
+                )?;
+                cx.values.bind(output(0), Bound::Buffer(merged))
+            }
+            _ => Err(Error::Unsupported(stage.block.name())),
+        }
+    }
+}
+
+/// Checks a matrix's rows and columns.
+fn check_matrix(name: &str, got: [usize; 2], want: [usize; 2]) -> Result<()> {
+    if got == want {
+        Ok(())
+    } else {
+        Err(Error::Shape(format!("{name} is {got:?}, not {want:?}")))
+    }
+}
+
+/// Checks the shape of a tensor that will be flattened, apart from dimensions of one.
+fn check_shape(name: &str, got: &[usize], want: &[usize]) -> Result<()> {
+    let squeeze =
+        |shape: &[usize]| -> Vec<usize> { shape.iter().copied().filter(|&n| n != 1).collect() };
+    if squeeze(got) == squeeze(want) {
+        Ok(())
+    } else {
+        Err(Error::Shape(format!("{name} is {got:?}, not {want:?}")))
+    }
+}
+
+/// Where a sequence's `rows` rows after position `start` round, in a step of `shape`. How many sequences share the step
+/// doesn't matter.
+///
+/// A decoded or verified row, or one of a short prompt chunk, rounds once if its keys are chosen by the index.
+/// Everything else, dense rows and longer prompt chunks, rounds in stages.
+fn chunks(config: &Config, shape: StepShape, start: usize, rows: usize) -> Vec<Chunk> {
+    if matches!(shape, StepShape::Prefill { tokens } if tokens > DECODE_ROWS) {
+        return vec![Chunk {
+            rows,
+            rounding: Rounding::Staged,
+        }];
+    }
+    (0..rows)
+        .map(|r| {
+            let sparse = config.latent.index.is_some_and(|i| start + r + 1 > i.topk);
+            Chunk {
+                rows: 1,
+                rounding: if sparse {
+                    Rounding::Once
+                } else {
+                    Rounding::Staged
+                },
+            }
+        })
+        .collect()
+}
+
+fn mismatch(layer: u16) -> Error {
+    Error::InvalidConfig(format!("layer {layer}'s state isn't for its attention"))
+}
+
+/// Appends `block` with fresh outputs.
+fn push<B: Backend, const N: usize>(
+    plan: &mut StepPlan<B>,
+    block: Block,
+    inputs: &[ValueId],
+) -> [ValueId; N] {
+    let kinds = block.signature().outputs;
+    let outputs: Vec<_> = kinds.into_iter().map(|kind| plan.value(kind)).collect();
+    plan.push(block, Lane::Gpu, inputs, outputs.as_slice());
+    outputs.try_into().expect("the block's outputs")
+}
+
+impl<B, Q, S> ExactOn<B> for Glm5<B, Q, S>
+where
+    Self: Architecture<B>,
+    Q: QuantFormat,
+    B: ExactLinear<Q>
+        + ExactFeedForward<Q>
+        + ExactDeltaAttention<Q>
+        + ExactLatentAttention<Q>
+        + ExactMoe<Q>
+        + ExactResidual<HyperConnections>,
+{
+}

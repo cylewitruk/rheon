@@ -222,7 +222,7 @@ All crates are named `rheon-*`. The `rheon` facade re-exports them behind cargo 
 | Backends | `backend-cpu` (reference and tests), `backend-metal` (objc2-metal, vendored MLX kernels plus our own fused kernels, `MTLSharedEvent`; see [Metal backend](#metal-backend)), `backend-cuda` (cudarc; Phase 6) | No `backend-mlx`: MLX's runtime stays out of rheon |
 | Quantization | `quant-mlx` (affine, mxfp), `quant-gguf`, `quant-nvfp4` | |
 | Weights | `weights-safetensors` (read or memory-mapped with memmap2), `weights-gguf`, `repack` (aligned expert records) | |
-| Layers | `layers-attn` (GQA, MLA, DSA), `layers-ssm` (KDA, GDN, Mamba), `layers-ffn` (dense feed-forward), `layers-moe` (router variants, experts, combine), `layers-residual` (plain residuals, hyper-connections), `layers-mtp` | Op-family traits and their default compositions. See [Layer and model crates](#layer-and-model-crates) |
+| Layers | `layers-base` (matrices, embedding, norms), `layers-attn` (GQA, MLA, DSA), `layers-ssm` (KDA, GDN, Mamba), `layers-ffn` (dense feed-forward), `layers-moe` (router variants, experts, combine), `layers-residual` (plain residuals, hyper-connections), `layers-mtp` | Op-family traits and their default compositions. See [Layer and model crates](#layer-and-model-crates) |
 | Architectures | `arch-glm5`, `arch-qwen3`, `arch-nemotron-h`, … | One per model family. Depend only on `core`, `plan` and `layers-*` |
 | Experts | `experts` (tier combinators, expert subsets; the store trait, `Slot` and `Lease` are in core), `experts-ssd` (pread pool over one or more devices, chunking, slots, pins), `cache-policy` (LRU, phase LFU, Least-Stale), `predict` (router lookahead, local or from another rank; previous token) | |
 | Cluster | `topology` (hosts, memory budgets, storage devices, links; placement), `transport` (trait), `transport-jaccl` (adapter over `jaccl-rs`), `transport-tcp`, `transport-inproc` (emulated ranks for CPU tests, on `jaccl-rs`'s `fake` links where possible), `parallel-expert`, `parallel-data` (attention data-parallel by sequence), `parallel-pipeline`, `parallel-tensor` | Parallelism crates are plan passes |
@@ -286,7 +286,120 @@ four operations:
 
 A mix is a unit value for a plain residual, or device buffers for hyper-connections (the write-back weights and the
 matrix that mixes the streams). A fused `step` gives the same bits as `exit` then `enter`, including every
-intermediate rounding. Embedding fans out into the streams; that is the architecture's.
+intermediate rounding. A fifth operation, `start`, fans an embedding out into the streams.
+
+The kind of residual is a type parameter: `Residual<K>: Backend`, where `K` is `Plain` or `HyperConnections` and names
+its sublayer weights and its settings (number of streams, epsilons, balancing rounds). An architecture names the one
+it needs as a bound.
+
+For `HyperConnections`, with `S` streams, width `D`, `norm_eps` and a separate `hc_eps`:
+
+- *Split.* RMS-normalize a row's `S·D` values without weights (`norm_eps`) and project them to `(2 + S)·S` mixes, each
+  part scaled and offset. `pre = sigmoid + hc_eps`; `post = 2·sigmoid`; `comb = row softmax + hc_eps`. Then divide
+  `comb` by `column sum + hc_eps` once, followed by `max(rounds - 1, 0)` pairs of a row and a column division, each by
+  `sum + hc_eps`.
+- *Input.* `T(Σ pre[s] · stream[s])`, then the sublayer's RMSNorm. The order of the sum is the exact form's contract.
+- *Write-back.* From the old streams: `T(T(T(post[s]) · output) + T(Σ_t T(comb[t][s]) · stream[t]))`.
+- *Merge.* `T(Σ stream[s] · (1/S))`, the sum in stream order, then the selected RMSNorm.
+
+### Layer families
+
+What the first architecture needs beyond MoE and residuals. Formats and kernels for the Metal backend, other
+checkpoint layouts, paged caches and stage fusion come later.
+
+**Element types.** `T` is the activation type: `bf16` or `f32`. `T(…)` marks a rounding to it, part of the family's
+contract; everything else is `f32`. A matrix product accumulates in `f32` and rounds each output once. A weighted
+RMSNorm is `T(weight · T(x · inverse RMS))`; a family that keeps one in `f32` says so. The CPU backend
+implements both types, the existing MoE kernels included, with the same rounding points. It doesn't copy a GPU kernel's
+reduction order or its `exp`, which aren't portable, so it matches a GPU within per-op tolerances
+([Exactness](#exactness)). Bit equality is proven between a backend and its reference on the same device.
+
+**Weights (`layers-base`, `core`).**
+
+- `core::TensorSource` finds a host `TensorView` by name; a checkpoint implements it. `Backend::upload(&TensorView)`
+  returns an owned buffer that is ready, so the source may drop.
+- `QuantFormat` gains `Tensors<'a>`: one host matrix `[out, in]` in that format, which can be narrowed to a range of
+  rows. `QuantFormat` is a value: it resolves a name to `Tensors`, including a checkpoint's
+  per-tensor exceptions (another bit width, or unquantized). The architecture selects and slices; `Linear<Q>::matrix`
+  prepares a `Matrix` from the result. `Dense` is built first.
+- `Linear<Q>` computes `x · Wᵀ` (`matmul`) and `x · W` (`matmul_transposed`), each row of `x` on its own.
+  `Embedding<Q>` looks rows up in a `Matrix`. `Add` and `RmsNorm` are families of their own.
+- Which projections a backend stacks into one kernel call is its business: a family passes all its matrices.
+
+**SwiGLU (`layers-ffn`).** `SwigluParams` is today's `ExpertParams`, moved here and reused by `layers-moe`.
+`FeedForward<Q>: Linear<Q>` is the dense layers and the shared experts. With a limit, rounded to `T`: the gate is capped
+at it and `up` kept between its negative and itself. Then `T(silu(gate))`, computed in `f32`, times `up` in `T`, then
+`down`. A configured limit of zero means none.
+
+**Router (`layers-moe`).** `MoeRouter: Backend` writes a route buffer. In `f32`: scores are `sigmoid(W · x)`; the top `k`
+by `score + bias` are picked, ties to the lower id; weights are the unbiased scores of the picks, divided by
+`sum + 1e-20` if the architecture normalizes them and `k > 1`, times its scale. `read` returns the host `Routing`, and
+needs the batch that wrote the buffer to have completed.
+
+**Router boundary.** The router's lowering binds its value to the route buffer. `encode_segmented` ends a segment after
+each router. Its callback waits for the segment, and only if that succeeds has the architecture read the buffer and
+bind the host route in its place, so the `Moe` lowering that follows requests experts from a real route. A failed
+wait, read or bind is the callback's error and poisons the step, as today. The expert store is given to the model,
+so a pass can share its slots and budget.
+
+**Sequence state in lowering (`core`).** A sublayer reads committed state and writes the staged step's buffers, and ops
+take outputs as `&mut`. `LowerCx::sequences` becomes `StepSequences`, whose order lowering can't change, and
+`StepSequences::layers(i)` returns `SequenceState::Layer<'_>` for each sequence: that layer's committed buffers as `&`
+and its staged ones as `&mut`. The state defines that view; lowering never gets `&mut Pending`, so two sequences' staged
+steps can't be swapped. Buffers are never written once their step publishes (`finish` refuses a step whose buffers
+someone can still write), so checkpoints and forks share them. A checkpoint is accepted only by states of its own model.
+`LowerCx::shape()` says what the step does, and lowering can't change it; arithmetic may depend on it, but never on how
+many sequences share the step.
+A step that completes a block begun earlier reads the old rows and writes a new pooled one.
+
+**Cache rows (`layers-attn`).** Attention reads its keys as a list of row ranges, `CacheRows { buffer, start, rows }`,
+oldest first, and writes the step's rows into one buffer of the staged step. Truncation shortens the list. A step's rows
+are one segment until `kv-contiguous` exists.
+
+**Latent attention (`layers-attn`).** `LatentAttention<Q>: Linear<Q>`: MLA without positions, whose keys and values are
+one latent of width `R`. A row's query goes down (`q_a`), through an RMSNorm and up (`q_b`) to `H` heads of `N`, then by
+the per-head key matrix into latent space. Its latent is the RMSNorm of `kv_a · x`. The step's latents join the cache
+first; the row at zero-based position `i` then reads the first `n = i + 1` keys, or the sparse choice. The scale is
+`N^-1/2`, and the result goes through the per-head value matrix and the output projection. A step holds the rows of
+several sequences, each with its own cache.
+
+Rounding differs by path, so the architecture passes it per dispatched chunk, for all of the chunk's rows: `Once`
+(softmax and sum in `f32`, one `T` at the end) or `Staged` (`T(T(T(scale) · q) · key)` scores, `T(softmax)` weights,
+`T(weights · keys)`). A prompt chunk that crosses `topk` takes one mode even for its dense rows. Which path takes which
+mode is the architecture's contract, and fixtures cover a crossing chunk and the dense path.
+
+`Option<PooledIndex>` makes it sparse (DSA) for rows with `n > topk`, over blocks of `p` positions:
+
+- Each position stores an index key, `T(LayerNorm)` with `eps` `1e-6`, and a gate. A completed block's pooled key, in
+  `T`, is the softmax over the block (gate plus a learned offset per position) of its index keys, computed in `f32`.
+- The row's index query is `T(iq · RmsNorm(q_a · x))`; its head weights are
+  `T(T(iw · x) · T((index heads · index dim)^-1/2))`.
+  A block's score is `T(Σ_h T(w_h · relu(T(q_h · pooled))))`, the sum in `f32`.
+- The row reads the best `topk / p` of its `⌊n / p⌋` complete blocks, plus the unfinished tail of `n mod p` positions
+  when configured.
+- Which of two tied blocks wins and the order the chosen keys are summed in aren't part of the family's contract yet;
+  the CPU backend takes the lower block and reads ascending positions. Fixtures settle both before an exact form claims
+  them.
+
+**Delta attention (`layers-ssm`).** `DeltaAttention<Q>: Linear<Q>`: KDA. Per sequence, starting at zero: a window of the
+last `taps - 1` projected rows, in `T`, and an `[H, value, key]` state in `f32`. For each row, in sequence order:
+
+- Project to `q`, `k`, `v`, two low-rank inputs (`f_a`, `g_a`) and `b`. A causal depthwise convolution over the window
+  sums in `f32` in tap order, then `T(silu)`.
+- `q` and `k` are RMS-normalized without weights with epsilon `1e-6 / D` (not the norms' own), times `1/D` and `D^-1/2`,
+  then rounded to `T`.
+- `g = exp(bound · sigmoid(A · (T(f_b · f_a) + bias)))` stays in `f32`, one value per head and key position.
+  `beta = T(sigmoid(b))`, one value per head.
+- `state ·= g` along the key axis; `error = (v - state · k) · beta`; `state += error ⊗ k`; `y = T(state · q)`.
+- The output is `T(RmsNorm(y) · sigmoid(T(g_b · g_a)))`, then the output projection. Here the weighted norm is `f32`
+  throughout: `weight · (y · inverse RMS)`.
+
+A rejected draft replays from the checkpoint (`Commit::Replay`).
+
+**GLM-5 (`arch-glm5`).** Two sublayers per layer (attention, then feed-forward or MoE), each with its own
+`HyperConnections`; attention is delta or latent by layer. `Glm5<B, Q, S>` holds the weights and an expert store `S`.
+`State<B>` holds each layer's window and state, or its cache segments. Weight names are the first checkpoint layout's.
+Routes carry `CombineOrder::ExpertId`. The draft blocks come with Phase 5.
 
 ## Core traits (sketch)
 
@@ -365,7 +478,8 @@ pub trait EngineApi: Send {
 }
 ```
 
-**Combine order is the architecture's.** `MoeCombine` combines in the order the route carries:
+**Combine order is the architecture's.** `MoeCombine` rounds each weighted output to `T` and adds in `T`, in the order
+the route carries:
 `Routing::order` is a `CombineOrder` (expert-id order, the default and GLM-5's, or pick order) that the
 architecture sets when it produces the route, so another architecture's exact contract can use the same op
 family.

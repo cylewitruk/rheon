@@ -1,0 +1,201 @@
+//! Attention: latent attention (MLA) without positions, dense or sparse.
+//!
+//! `T` is the activation type; `T(…)` rounds to it and everything else is `f32`. Keys and values are one latent per
+//! position, shared by all heads. For a row at zero-based position `i` of its sequence:
+//!
+//! - The query goes down, through an RMSNorm and up to `H` heads of `N`, then by each head's key matrix into latent
+//!   space. The row's own latent is `RMSNorm(kv · x)`. A step's latents join the cache before any of its rows attend.
+//! - It reads the first `n = i + 1` keys, or a choice of them ([`PooledIndex`]) when there are more than `topk`.
+//! - Scores are scaled by `N^-1/2`. [`Rounding`] says where the attention rounds.
+//! - The result goes through each head's value matrix, then the output projection.
+//!
+//! With a pooled index, each position also stores an index key `T(LayerNorm(index key · x))` and a gate
+//! `T(gate · x)`. When a block of `p` positions completes, its pooled key is the softmax over the block (gate plus a
+//! learned offset per position, each channel on its own) of its index keys, rounded to `T`. A block's score for a row
+//! is `T(Σ_h T(w_h · relu(T(q_h · pooled))))`, where `w = T(T(weight · x) · T((heads · dim)^-1/2))`. The row reads its best `topk / p` complete blocks, and the positions of
+//! its unfinished block if the index says so. Which of two tied blocks wins, and the order in which keys are added up,
+//! aren't part of the contract yet.
+
+#![forbid(unsafe_code)]
+
+use rheon_core::{Backend, DType, QuantFormat, Result, TensorDesc};
+use rheon_layers_base::Linear;
+
+/// Sizes and settings of a latent-attention layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LatentParams {
+    /// Activation type, `T`.
+    pub dtype: DType,
+    /// Width of a row of activations.
+    pub hidden: usize,
+    /// Heads, `H`.
+    pub heads: usize,
+    /// Width of a head's query, `N`.
+    pub query: usize,
+    /// Width of a head's value.
+    pub value: usize,
+    /// Width of a latent.
+    pub latent: usize,
+    /// Epsilon of the RMS norms.
+    pub norm_eps: f32,
+    /// Makes the attention sparse.
+    pub index: Option<PooledIndex>,
+}
+
+impl LatentParams {
+    /// Descriptor of `n` rows of activations.
+    pub fn rows(&self, n: usize) -> TensorDesc {
+        TensorDesc::new(self.dtype, [n, self.hidden])
+    }
+
+    /// Descriptor of the latents of `n` positions.
+    pub fn latents(&self, n: usize) -> TensorDesc {
+        TensorDesc::new(self.dtype, [n, self.latent])
+    }
+}
+
+/// Chooses which keys a row reads, by scoring blocks of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PooledIndex {
+    /// Heads of the index query.
+    pub heads: usize,
+    /// Width of an index key.
+    pub dim: usize,
+    /// Keys a row reads at most, besides its unfinished block's. A multiple of `block`.
+    pub topk: usize,
+    /// Positions per block, `p`.
+    pub block: usize,
+    /// Whether a row always reads its unfinished block.
+    pub tail: bool,
+}
+
+impl PooledIndex {
+    /// Descriptor of `n` index keys, gates or pooled keys.
+    pub fn keys(&self, dtype: DType, n: usize) -> TensorDesc {
+        TensorDesc::new(dtype, [n, self.dim])
+    }
+
+    /// Blocks that positions `start..start + rows` complete.
+    pub const fn completed(&self, start: usize, rows: usize) -> usize {
+        (start + rows) / self.block - start / self.block
+    }
+}
+
+/// Weights of a latent-attention layer. Matrices are `M`, the rest `f32` buffers.
+#[derive(Debug)]
+pub struct LatentWeights<M, B: Backend> {
+    /// Query down, `[q rank, hidden]`.
+    pub q_a: M,
+    /// Weight of the query norm, `[q rank]`.
+    pub q_norm: B::Buffer,
+    /// Query up, `[heads · query, q rank]`.
+    pub q_b: M,
+    /// Latent, `[latent, hidden]`.
+    pub kv_a: M,
+    /// Weight of the latent norm, `[latent]`.
+    pub kv_norm: B::Buffer,
+    /// Each head's key matrix, `[query, latent]`.
+    pub keys: Vec<M>,
+    /// Each head's value matrix, `[value, latent]`.
+    pub values: Vec<M>,
+    /// Output projection, `[hidden, heads · value]`.
+    pub o: M,
+    /// Weights of the index, if there is one.
+    pub index: Option<IndexWeights<M, B>>,
+}
+
+/// Weights of a [`PooledIndex`].
+#[derive(Debug)]
+pub struct IndexWeights<M, B: Backend> {
+    /// Index query from the normalized low-rank query, `[heads · dim, q rank]`.
+    pub query: M,
+    /// Index key, `[dim, hidden]`.
+    pub key: M,
+    /// Weight of the index key's layer norm, `[dim]`.
+    pub key_norm: B::Buffer,
+    /// Offset of the index key's layer norm, `[dim]`.
+    pub key_bias: B::Buffer,
+    /// Head weights, `[heads, hidden]`.
+    pub weight: M,
+    /// Gate, `[dim, hidden]`.
+    pub gate: M,
+    /// Offset of each position in a block, `[block, dim]`.
+    pub offsets: B::Buffer,
+}
+
+/// Rows `start..start + rows` of a cache buffer.
+#[derive(Debug)]
+pub struct CacheRows<'a, B: Backend> {
+    /// The buffer.
+    pub buffer: &'a B::Buffer,
+    /// First row used.
+    pub start: usize,
+    /// Rows used.
+    pub rows: usize,
+}
+
+/// Where attention rounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rounding {
+    /// Softmax and weighted sum in `f32`, then `T`.
+    Once,
+    /// Scores `T(T(T(scale) · q) · key)`, weights `T(softmax)`, then `T(weights · keys)`.
+    Staged,
+}
+
+/// Consecutive rows of a step that attend together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    /// Number of rows.
+    pub rows: usize,
+    /// Where all of them round, including those that read all their keys.
+    pub rounding: Rounding,
+}
+
+/// One sequence's part of a step: its rows and its cache.
+#[derive(Debug)]
+pub struct LatentState<'a, B: Backend> {
+    /// The step's rows, in order.
+    pub chunks: Vec<Chunk>,
+    /// Committed latents, oldest first; their rows are the sequence's position.
+    pub latents: Vec<CacheRows<'a, B>>,
+    /// The step's latents, one per row.
+    pub next_latents: &'a mut B::Buffer,
+    /// The index's part, if there is one.
+    pub index: Option<IndexState<'a, B>>,
+}
+
+/// One sequence's index, and the step's part of it.
+#[derive(Debug)]
+pub struct IndexState<'a, B: Backend> {
+    /// Committed index keys, from the first position of the unfinished block at the latest.
+    pub keys: Vec<CacheRows<'a, B>>,
+    /// Committed gates, as `keys`.
+    pub gates: Vec<CacheRows<'a, B>>,
+    /// Committed pooled keys of every complete block.
+    pub pooled: Vec<CacheRows<'a, B>>,
+    /// The step's index keys, one per row.
+    pub next_keys: &'a mut B::Buffer,
+    /// The step's gates, one per row.
+    pub next_gates: &'a mut B::Buffer,
+    /// Pooled keys of the blocks the step completes; `None` if it completes none.
+    pub next_pooled: Option<&'a mut B::Buffer>,
+}
+
+/// Latent attention with weights in format `Q`.
+pub trait LatentAttention<Q: QuantFormat>: Linear<Q> {
+    /// Encodes the layer on the rows of `x`: those of `sequences[0]` first, each sequence's in order.
+    fn latent_attention(
+        &self,
+        batch: &mut Self::Batch,
+        params: &LatentParams,
+        weights: &LatentWeights<Self::Matrix, Self>,
+        x: &Self::Buffer,
+        sequences: &mut [LatentState<'_, Self>],
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// [`LatentAttention`] whose sequences don't depend on each other, nor on how a sequence's rows are split into steps
+/// (with the same rounding), as exact mode requires.
+pub trait ExactLatentAttention<Q: QuantFormat>: LatentAttention<Q> {}

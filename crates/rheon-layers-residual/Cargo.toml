@@ -1,0 +1,13 @@
+[package]
+name = "rheon-layers-residual"
+description = "Residual op families for rheon: plain residuals and hyper-connections."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+
+[lints]
+workspace = true

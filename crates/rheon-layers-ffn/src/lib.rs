@@ -1,0 +1,93 @@
+//! Dense feed-forward layers: SwiGLU, `down · (silu(gate · x) × (up · x))`.
+
+#![forbid(unsafe_code)]
+
+use rheon_core::{Backend, DType, DeviceBuffer as _, QuantFormat, Result, TensorDesc};
+use rheon_layers_base::Linear;
+
+/// Sizes and activation of a SwiGLU.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwigluParams {
+    /// Element type of activations, `T`.
+    pub dtype: DType,
+    /// Width of a row of activations.
+    pub hidden: usize,
+    /// Width between the projections.
+    pub intermediate: usize,
+    /// Limit on the activation's inputs, rounded to `T`, if any: the gate is capped at it, and the up projection is
+    /// kept between its negative and itself. A config that writes "no limit" as zero maps it to `None`.
+    pub clamp: Option<f32>,
+}
+
+impl SwigluParams {
+    /// Descriptor of `n` rows of activations.
+    pub fn rows(&self, n: usize) -> TensorDesc {
+        TensorDesc::new(self.dtype, [n, self.hidden])
+    }
+
+    /// Descriptor of `n` rows between the projections.
+    pub fn inner(&self, n: usize) -> TensorDesc {
+        TensorDesc::new(self.dtype, [n, self.intermediate])
+    }
+
+    /// Rows of activations in `buffer`.
+    pub fn count<B: Backend>(&self, buffer: &B::Buffer) -> usize {
+        let row = self.rows(1).checked_byte_len().unwrap_or(0);
+        buffer.byte_len().checked_div(row).unwrap_or(0)
+    }
+}
+
+/// The projections of a SwiGLU.
+#[derive(Clone, Debug)]
+pub struct SwigluWeights<M> {
+    /// `[intermediate, hidden]`.
+    pub gate: M,
+    /// `[intermediate, hidden]`.
+    pub up: M,
+    /// `[hidden, intermediate]`.
+    pub down: M,
+}
+
+/// The activation of a SwiGLU.
+pub trait SwigluActivation: Backend {
+    /// Encodes `out = T(T(silu(gate)) × up)` elementwise, after the clamp; SiLU is computed in `f32`.
+    fn swiglu(
+        &self,
+        batch: &mut Self::Batch,
+        params: &SwigluParams,
+        gate: &Self::Buffer,
+        up: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// A dense SwiGLU layer, with weights in format `Q`.
+pub trait FeedForward<Q: QuantFormat>: Linear<Q> + SwigluActivation {
+    /// Encodes the layer on the rows of `x`. The default runs the projections and the activation one by one;
+    /// backends override it with a fused kernel with the same roundings.
+    fn feed_forward(
+        &self,
+        batch: &mut Self::Batch,
+        params: &SwigluParams,
+        weights: &SwigluWeights<Self::Matrix>,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()> {
+        let rows = params.count::<Self>(x);
+        params.rows(rows).check_bytes(x.byte_len())?;
+        params.rows(rows).check_bytes(out.byte_len())?;
+        let inner = params.inner(rows);
+        let [mut gate, mut up, mut act] = [
+            self.alloc(&inner)?,
+            self.alloc(&inner)?,
+            self.alloc(&inner)?,
+        ];
+        self.matmul(batch, params.dtype, &weights.gate, x, &mut gate)?;
+        self.matmul(batch, params.dtype, &weights.up, x, &mut up)?;
+        self.swiglu(batch, params, &gate, &up, &mut act)?;
+        self.matmul(batch, params.dtype, &weights.down, &act, out)
+    }
+}
+
+/// A [`FeedForward`] whose rows don't depend on the other rows of the call, as exact mode requires.
+pub trait ExactFeedForward<Q: QuantFormat>: FeedForward<Q> {}

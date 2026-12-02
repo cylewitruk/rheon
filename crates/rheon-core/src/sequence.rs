@@ -18,6 +18,7 @@
 
 use std::{
     fmt,
+    ops::Range,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -27,7 +28,7 @@ use std::{
 use crate::{
     Backend, Batch as _, BatchId, Commit, Completion, Error, Queue, Result, SequenceState,
     ir::{Bindings, StepPlan, StepShape},
-    lower::{self, Lower, LowerCx},
+    lower::{self, Lower},
 };
 
 /// Shared between a sequence and its outstanding step.
@@ -99,14 +100,13 @@ impl<S: SequenceState, B: Backend> Sequence<S, B> {
         self.state.checkpoint()
     }
 
-    /// Returns to `checkpoint`. While the sequence [is busy](Self::is_busy), refuses and hands
-    /// `checkpoint` back.
+    /// Returns to `checkpoint`. While the sequence [is busy](Self::is_busy), or if `checkpoint` doesn't fit its
+    /// state, refuses and hands `checkpoint` back.
     pub fn restore(&mut self, checkpoint: S::Checkpoint) -> std::result::Result<(), S::Checkpoint> {
         if self.is_busy() {
             return Err(checkpoint);
         }
-        self.state.restore(checkpoint);
-        Ok(())
+        self.state.restore(checkpoint)
     }
 
     fn owns(&self, staged: &Staged<S, B>) -> bool {
@@ -132,11 +132,6 @@ impl<S: SequenceState, B: Backend> Drop for Release<S, B> {
 }
 
 impl<S: SequenceState, B: Backend> Staged<S, B> {
-    /// The step's uncommitted work, for lowering.
-    pub const fn step(&self) -> &S::Pending {
-        &self.step
-    }
-
     /// Tokens in the step.
     pub const fn tokens(&self) -> usize {
         self.tokens
@@ -151,12 +146,47 @@ impl<S: SequenceState, B: Backend> fmt::Debug for Staged<S, B> {
     }
 }
 
-/// One sequence taking part in a step: its committed state (read-only) and its staged step.
+/// One sequence taking part in a step: its committed state (read-only) and its staged step, reached one layer at a
+/// time.
 pub struct StepSequence<'a, S: SequenceState, B: Backend> {
+    state: &'a S,
+    staged: &'a mut Staged<S, B>,
+}
+
+impl<S: SequenceState, B: Backend> StepSequence<'_, S, B> {
     /// Committed state.
-    pub state: &'a S,
-    /// The step being encoded.
-    pub staged: &'a Staged<S, B>,
+    pub const fn state(&self) -> &S {
+        self.state
+    }
+
+    /// Tokens in the step.
+    pub const fn tokens(&self) -> usize {
+        self.staged.tokens
+    }
+
+    fn layer(&mut self, layer: u16) -> Result<S::Layer<'_>> {
+        self.state.layer(&mut self.staged.step, layer)
+    }
+}
+
+/// The sequences of a step, in batch order, which lowering can't change.
+pub struct StepSequences<'a, S: SequenceState, B: Backend>(Vec<StepSequence<'a, S, B>>);
+
+impl<'a, S: SequenceState, B: Backend> StepSequences<'a, S, B> {
+    /// Tokens of all sequences: the rows of the step.
+    pub fn tokens(&self) -> usize {
+        self.iter().map(StepSequence::tokens).sum()
+    }
+
+    /// The sequences.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &StepSequence<'a, S, B>> {
+        self.0.iter()
+    }
+
+    /// Layer `layer` of each sequence: its committed state, and the step's part of it.
+    pub fn layers(&mut self, layer: u16) -> Result<Vec<S::Layer<'_>>> {
+        self.0.iter_mut().map(|s| s.layer(layer)).collect()
+    }
 }
 
 /// The batches being encoded and the sequences they advance.
@@ -352,30 +382,23 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
     fn lower_stages(
         &mut self,
         plan: &StepPlan<B>,
-        stages: std::ops::Range<usize>,
+        stages: Range<usize>,
         lowerers: &impl Lower<B, S>,
         values: &mut Bindings<B>,
         sequences: &[&Sequence<S, B>],
     ) -> Result<()> {
-        let members: Vec<_> = sequences
-            .iter()
-            .zip(&self.staged)
-            .map(|(seq, staged)| StepSequence {
-                state: &seq.state,
-                staged,
-            })
-            .collect();
+        let mut members = StepSequences(
+            sequences
+                .iter()
+                .zip(&mut self.staged)
+                .map(|(seq, staged)| StepSequence {
+                    state: &seq.state,
+                    staged,
+                })
+                .collect(),
+        );
         let batch = own_batch::<B>(&mut self.batch, self.id)?;
-        lower::encode(
-            plan,
-            stages,
-            lowerers,
-            &mut LowerCx {
-                values,
-                batch,
-                sequences: &members,
-            },
-        )?;
+        lower::encode(plan, stages, lowerers, values, batch, &mut members)?;
         own_batch::<B>(&mut self.batch, self.id).map(|_| ())
     }
 
@@ -437,6 +460,24 @@ fn own_batch<B: Backend>(batch: &mut Option<B::Batch>, id: BatchId) -> Result<&m
         Some(_) => Err(Error::InvalidConfig("step's batch was replaced".into())),
         None => Err(Error::InvalidConfig("step has no batch".into())),
     }
+}
+
+/// [Encodes](lower::encode) a plan that uses no sequences, outside a step. Call [`lower::check`] on it first.
+pub fn encode_stateless<B: Backend, S: SequenceState>(
+    plan: &StepPlan<B>,
+    stages: Range<usize>,
+    lowerers: &impl Lower<B, S>,
+    values: &mut Bindings<B>,
+    batch: &mut B::Batch,
+) -> Result<()> {
+    lower::encode(
+        plan,
+        stages,
+        lowerers,
+        values,
+        batch,
+        &mut StepSequences(Vec::new()),
+    )
 }
 
 /// Discards `staged`, or hands each step to its sequence's retirement list while any of `pending` is
@@ -546,7 +587,8 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
 
     /// Waits for every segment. On success of all, publishes each sequence's first `accepted[i]` tokens and
     /// returns how each was committed. On any failure, discards every step and returns the first failure;
-    /// committed state is unchanged. `sequences` and `accepted` follow staging order.
+    /// committed state is unchanged. Fails with [`Error::Pinned`] if a step isn't
+    /// [settled](SequenceState::settled). `sequences` and `accepted` follow staging order.
     pub fn finish(
         mut self,
         sequences: &mut [&mut Sequence<S, B>],
@@ -576,6 +618,9 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
             )));
         }
         outcome?;
+        if !self.staged.iter().all(|s| S::settled(&s.step)) {
+            return Err(Error::Pinned);
+        }
         let mut commits = Vec::with_capacity(accepted.len());
         for ((Staged { step, guard, .. }, seq), &n) in self
             .staged

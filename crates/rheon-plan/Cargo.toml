@@ -11,6 +11,7 @@ rheon-core.workspace = true
 
 [dev-dependencies]
 rheon-backend-cpu = { workspace = true, features = ["moe"] }
+rheon-layers-ffn.workspace = true
 rheon-layers-moe.workspace = true
 
 [lints]

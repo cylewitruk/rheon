@@ -8,7 +8,8 @@ use rheon_core::{
     Backend as _, Batch as _, Completion as _, DType, Error, ExpertKey, ExpertStore as _, PickId,
     Priority, Queue as _, RouteRow, Routing, Signal as _, Slot, SlotStatus, TensorDesc,
 };
-use rheon_layers_moe::{ExpertParams, MoeCombine as _, PickRows};
+use rheon_layers_ffn::SwigluParams;
+use rheon_layers_moe::{MoeCombine as _, PickRows};
 
 const fn key(expert: u16) -> ExpertKey {
     ExpertKey { layer: 0, expert }
@@ -74,7 +75,7 @@ fn queued_reader_pins_the_slot_after_its_lease_drops() {
     let mut out = Buffer::from_f32s(&[0.0, 0.0]);
     let mut batch = queue.batch();
     batch.wait(&opened);
-    let params = ExpertParams {
+    let params = SwigluParams {
         dtype: DType::F32,
         hidden: 2,
         intermediate: 1,

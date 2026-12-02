@@ -7,7 +7,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-half.workspace = true
 rheon-core.workspace = true
 
 [dev-dependencies]

@@ -6,15 +6,35 @@
 //! | ---- | ---- | ---- |
 //! | `plan` | [`plan`] | `rheon-plan` |
 //! | `cpu` | [`cpu`] | `rheon-backend-cpu` |
-//! | `moe` | [`moe`] | `rheon-layers-moe`, and the enabled backends' kernels for it |
+//! | `glm5` | [`glm5`] | `rheon-arch-glm5` |
+//! | `attn` | [`attn`] | `rheon-layers-attn` |
+//! | `base` | [`base`] | `rheon-layers-base` |
+//! | `ffn` | [`ffn`] | `rheon-layers-ffn` |
+//! | `moe` | [`moe`] | `rheon-layers-moe` |
+//! | `residual` | [`residual`] | `rheon-layers-residual` |
+//! | `ssm` | [`ssm`] | `rheon-layers-ssm` |
+//!
+//! A feature for a crate of op families also turns on the enabled backends' kernels for it.
 
 #![forbid(unsafe_code)]
 
 pub use rheon_core::*;
 
+#[cfg(feature = "glm5")]
+pub use rheon_arch_glm5 as glm5;
 #[cfg(feature = "cpu")]
 pub use rheon_backend_cpu as cpu;
+#[cfg(feature = "attn")]
+pub use rheon_layers_attn as attn;
+#[cfg(feature = "base")]
+pub use rheon_layers_base as base;
+#[cfg(feature = "ffn")]
+pub use rheon_layers_ffn as ffn;
 #[cfg(feature = "moe")]
 pub use rheon_layers_moe as moe;
+#[cfg(feature = "residual")]
+pub use rheon_layers_residual as residual;
+#[cfg(feature = "ssm")]
+pub use rheon_layers_ssm as ssm;
 #[cfg(feature = "plan")]
 pub use rheon_plan as plan;

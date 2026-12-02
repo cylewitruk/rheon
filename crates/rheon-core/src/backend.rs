@@ -10,7 +10,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{Lease, Result, TensorDesc};
+use crate::{Lease, Result, TensorDesc, TensorView};
 
 /// A compute backend, used as a generic parameter. There is no `dyn Backend`.
 ///
@@ -30,6 +30,8 @@ pub trait Backend: Send + Sync + Sized + 'static {
 
     /// Allocates a zeroed buffer large enough for `desc`.
     fn alloc(&self, desc: &TensorDesc) -> Result<Self::Buffer>;
+    /// A buffer holding a copy of `tensor`, ready to use.
+    fn upload(&self, tensor: &TensorView<'_>) -> Result<Self::Buffer>;
     /// Creates a command queue.
     fn new_queue(&self) -> Result<Self::Queue>;
     /// Creates a completion resolved from the host, with its single producer.

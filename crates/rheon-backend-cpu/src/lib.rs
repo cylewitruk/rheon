@@ -2,7 +2,8 @@
 //!
 //! Each [`Queue`] runs its batches in commit order on a worker thread. Committing never blocks, so a batch
 //! may wait on a completion whose producer is committed or signalled later. Commands are a closed `enum`;
-//! the execution path has no trait objects. Each op family is behind a cargo feature: `moe`.
+//! the execution path has no trait objects. Each crate of op families is behind a cargo feature: `attn`,
+//! `base`, `ffn`, `moe`, `residual` and `ssm`. Activations are `bf16` or `f32`; buffers are little-endian.
 //!
 //! Buffers can't be cloned outside this crate, so a reference borrowed from a [`Lease`] can't outlive it:
 //!
@@ -11,6 +12,8 @@
 //! let alias = buffer.clone();
 //! ```
 
+#[cfg(feature = "base")]
+use std::sync::RwLockReadGuard;
 use std::{
     collections::HashMap,
     panic::{self, AssertUnwindSafe},
@@ -20,11 +23,29 @@ use std::{
 
 use rheon_core::{
     BatchId, DType, Error, ExpertKey, ExpertStore, Lease, Priority, Result, Slot, TensorDesc,
+    TensorView,
     backend::{self, DeviceBuffer as _},
 };
 
+#[cfg(feature = "attn")]
+mod attn;
+#[cfg(feature = "base")]
+mod base;
+#[cfg(feature = "base")]
+mod element;
+#[cfg(feature = "ffn")]
+mod ffn;
+#[cfg(feature = "base")]
+mod math;
 #[cfg(feature = "moe")]
 mod moe;
+#[cfg(feature = "residual")]
+mod residual;
+#[cfg(feature = "ssm")]
+mod ssm;
+
+#[cfg(feature = "base")]
+pub use base::Matrix;
 
 /// The CPU backend.
 #[derive(Clone, Copy, Debug, Default)]
@@ -56,6 +77,10 @@ impl backend::Backend for Backend {
         Ok(Buffer::from_bytes(bytes))
     }
 
+    fn upload(&self, tensor: &TensorView<'_>) -> Result<Buffer> {
+        Ok(Buffer::from_bytes(tensor.bytes().to_vec()))
+    }
+
     fn new_queue(&self) -> Result<Queue> {
         Queue::spawn()
     }
@@ -77,19 +102,47 @@ impl Buffer {
         Self(Arc::new(RwLock::new(bytes)))
     }
 
-    /// A buffer holding `values` as native-endian `f32`.
+    /// A buffer holding `values`.
     pub fn from_f32s(values: &[f32]) -> Self {
-        Self::from_bytes(values.iter().flat_map(|v| v.to_ne_bytes()).collect())
+        Self::from_bytes(values.iter().flat_map(|v| v.to_le_bytes()).collect())
     }
 
-    /// The contents as native-endian `f32`. Trailing bytes short of a whole value are ignored.
+    /// The contents as `f32`. Trailing bytes short of a whole value are ignored.
     pub fn to_f32s(&self) -> Vec<f32> {
         read_f32s(&self.0)
+    }
+
+    /// The contents.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Overwrites the contents with `values`, which must fill the buffer exactly.
     pub fn write_f32s(&mut self, values: &[f32]) -> Result<()> {
         write_f32s(&self.0, values)
+    }
+
+    #[cfg(feature = "base")]
+    fn lock(&self) -> RwLockReadGuard<'_, Vec<u8>> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Overwrites the contents with `bytes`, which must fill the buffer exactly.
+    #[cfg(feature = "base")]
+    fn overwrite(&self, bytes: &[u8]) -> Result<()> {
+        let mut to = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if to.len() != bytes.len() {
+            return Err(Error::Shape(format!(
+                "{} bytes into a {}-byte buffer",
+                bytes.len(),
+                to.len()
+            )));
+        }
+        to.copy_from_slice(bytes);
+        Ok(())
     }
 
     fn alias(&self) -> Self {
@@ -131,7 +184,7 @@ fn read_f32s(bytes: &Bytes) -> Vec<f32> {
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|c| f32::from_ne_bytes(*c))
+        .map(|c| f32::from_le_bytes(*c))
         .collect()
 }
 
@@ -145,7 +198,7 @@ fn write_f32s(bytes: &Bytes, values: &[f32]) -> Result<()> {
         )));
     }
     for (dst, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-        *dst = v.to_ne_bytes();
+        *dst = v.to_le_bytes();
     }
     Ok(())
 }
@@ -242,10 +295,18 @@ impl Drop for Signal {
 enum Command {
     /// Overwrites `dst`.
     Write { dst: Buffer, values: Vec<f32> },
+    #[cfg(feature = "attn")]
+    Attn(Box<attn::Op>),
+    #[cfg(feature = "base")]
+    Base(base::Op),
+    #[cfg(feature = "ffn")]
+    Ffn(ffn::Op),
     #[cfg(feature = "moe")]
-    Experts(moe::Experts),
-    #[cfg(feature = "moe")]
-    Combine(moe::Combine),
+    Moe(moe::Op),
+    #[cfg(feature = "residual")]
+    Residual(residual::Op),
+    #[cfg(feature = "ssm")]
+    Ssm(Box<ssm::Op>),
     #[cfg(test)]
     Panic,
 }
@@ -254,10 +315,18 @@ impl Command {
     fn run(self) -> Result<()> {
         match self {
             Self::Write { dst, values } => write_f32s(&dst.0, &values),
+            #[cfg(feature = "attn")]
+            Self::Attn(op) => op.run(),
+            #[cfg(feature = "base")]
+            Self::Base(op) => op.run(),
+            #[cfg(feature = "ffn")]
+            Self::Ffn(op) => op.run(),
             #[cfg(feature = "moe")]
-            Self::Experts(experts) => experts.run(),
-            #[cfg(feature = "moe")]
-            Self::Combine(combine) => combine.run(),
+            Self::Moe(op) => op.run(),
+            #[cfg(feature = "residual")]
+            Self::Residual(op) => op.run(),
+            #[cfg(feature = "ssm")]
+            Self::Ssm(op) => op.run(),
             #[cfg(test)]
             Self::Panic => panic!("test command"),
         }
@@ -266,7 +335,7 @@ impl Command {
 
 enum Step {
     Wait(Completion),
-    Run(Command),
+    Run(Box<Command>),
 }
 
 /// Commands for one commit.
@@ -286,16 +355,16 @@ impl Batch {
                 dst.byte_len()
             )));
         }
-        self.steps.push(Step::Run(Command::Write {
+        self.steps.push(Step::Run(Box::new(Command::Write {
             dst: dst.alias(),
             values,
-        }));
+        })));
         Ok(())
     }
 
-    #[cfg(any(test, feature = "moe"))]
+    #[cfg(any(test, feature = "base"))]
     fn run(&mut self, command: Command) {
-        self.steps.push(Step::Run(command));
+        self.steps.push(Step::Run(Box::new(command)));
     }
 
     /// Runs the steps in order, stopping at the first failure. Unrun commands drop here.
@@ -365,18 +434,6 @@ impl backend::Queue<Backend> for Queue {
         drop(self.submit.send((batch, signal)));
         done
     }
-}
-
-#[cfg(feature = "moe")]
-/// Floats in `buffer`, which must be a non-empty whole number of `f32`s.
-fn f32_len(buffer: &Buffer, what: &str) -> Result<usize> {
-    let bytes = buffer.byte_len();
-    if bytes == 0 || !bytes.is_multiple_of(4) {
-        return Err(Error::Shape(format!(
-            "{what} of {bytes} bytes is not a non-empty f32 vector"
-        )));
-    }
-    Ok(bytes / 4)
 }
 
 /// Reference resident store: every expert's `f32` weights are supplied up front and loaded on demand into

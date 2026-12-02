@@ -1,0 +1,232 @@
+//! Residuals: how a sublayer reads the streams between layers, and how its output goes back into them.
+//!
+//! The streams are one activation value. A [`Plain`] residual has one stream per row; [`HyperConnections`] have
+//! several, which a sublayer mixes with weights computed from the streams themselves. What a sublayer computes on
+//! entry and needs to write its output back is its [`Mix`].
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+
+use rheon_core::{Backend, DType, DeviceBuffer, Result, TensorDesc, ir::Mix};
+
+/// A kind of residual.
+pub trait ResidualKind: 'static {
+    /// Settings shared by a model's sublayers.
+    type Params: Streams;
+    /// Weights of one sublayer.
+    type Weights<B: Backend>: Send + Sync;
+}
+
+/// Shape of the streams.
+pub trait Streams: fmt::Debug + Send + Sync + 'static {
+    /// Activation type, `T`.
+    fn dtype(&self) -> DType;
+    /// Width of a row of activations.
+    fn hidden(&self) -> usize;
+    /// Streams per row.
+    fn count(&self) -> usize;
+
+    /// Descriptor of `n` rows of activations.
+    fn rows(&self, n: usize) -> TensorDesc {
+        TensorDesc::new(self.dtype(), [n, self.hidden()])
+    }
+
+    /// Descriptor of the streams of `n` rows.
+    fn streams(&self, n: usize) -> TensorDesc {
+        TensorDesc::new(self.dtype(), [n, self.count(), self.hidden()])
+    }
+
+    /// Rows whose streams `buffer` holds. Fails unless they fill it.
+    fn stream_rows(&self, buffer: &impl DeviceBuffer) -> Result<usize> {
+        let row = self.streams(1).checked_byte_len().unwrap_or(0);
+        let rows = buffer.byte_len().checked_div(row).unwrap_or(0);
+        self.streams(rows).check_bytes(buffer.byte_len())?;
+        Ok(rows)
+    }
+}
+
+/// One stream: the sublayer reads its norm, and its output is added.
+#[derive(Clone, Copy, Debug)]
+pub struct Plain;
+
+/// Settings of [`Plain`] residuals.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlainParams {
+    /// Activation type, `T`.
+    pub dtype: DType,
+    /// Width of a row.
+    pub hidden: usize,
+    /// Epsilon of the norms.
+    pub norm_eps: f32,
+}
+
+impl Streams for PlainParams {
+    fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    fn count(&self) -> usize {
+        1
+    }
+}
+
+/// Weights of one [`Plain`] sublayer.
+#[derive(Debug)]
+pub struct PlainWeights<B: Backend> {
+    /// Weight of the sublayer's input norm, `f32`.
+    pub norm: B::Buffer,
+}
+
+impl ResidualKind for Plain {
+    type Params = PlainParams;
+    type Weights<B: Backend> = PlainWeights<B>;
+}
+
+/// Several streams, mixed into each sublayer's input and back by weights computed from them.
+///
+/// For `S` streams of width `D`, where `T(…)` rounds to the activation type and everything else is `f32`:
+///
+/// - *Split.* The `S·D` values of a row, RMS-normalized without weights, times the sublayer's mixing matrix give
+///   `(2 + S)·S` mixes, each part scaled and offset. `pre = sigmoid + eps`, `post = 2·sigmoid`, and
+///   `comb = row softmax + eps`, then `comb` is divided by `column sum + eps` once and, `rounds - 1` times, by
+///   `row sum + eps` and by `column sum + eps`.
+/// - *Input.* `T(Σ pre[s] · stream[s])`, then the sublayer's RMSNorm.
+/// - *Write-back.* `T(T(T(post[s]) · output) + T(Σ_t T(comb[t][s]) · stream[t]))`, all from the old streams.
+/// - *Merge.* `T(Σ stream[s] · (1/S))`, summed in stream order, then the selected RMSNorm.
+#[derive(Clone, Copy, Debug)]
+pub struct HyperConnections;
+
+/// Settings of [`HyperConnections`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HyperParams {
+    /// Activation type, `T`.
+    pub dtype: DType,
+    /// Width of a stream.
+    pub hidden: usize,
+    /// Number of streams.
+    pub streams: usize,
+    /// Epsilon of every RMSNorm.
+    pub norm_eps: f32,
+    /// Epsilon of the mix.
+    pub mix_eps: f32,
+    /// Rounds of balancing.
+    pub rounds: usize,
+}
+
+impl HyperParams {
+    /// Mixes per row: `pre`, `post` and `comb`.
+    pub const fn mixes(&self) -> usize {
+        (2 + self.streams) * self.streams
+    }
+
+    /// Descriptor of the write-back weights of `n` rows.
+    pub fn post(&self, n: usize) -> TensorDesc {
+        TensorDesc::new(DType::F32, [n, self.streams])
+    }
+
+    /// Descriptor of the stream-mixing matrices of `n` rows.
+    pub fn comb(&self, n: usize) -> TensorDesc {
+        TensorDesc::new(DType::F32, [n, self.streams, self.streams])
+    }
+}
+
+impl Streams for HyperParams {
+    fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    fn count(&self) -> usize {
+        self.streams
+    }
+}
+
+/// Weights of one [`HyperConnections`] sublayer, all `f32`.
+#[derive(Debug)]
+pub struct HyperWeights<B: Backend> {
+    /// Weight of the sublayer's input norm, `[hidden]`.
+    pub norm: B::Buffer,
+    /// Mixing matrix, `[mixes, streams · hidden]`.
+    pub mix: B::Buffer,
+    /// Offset of each mix, `[mixes]`.
+    pub base: B::Buffer,
+    /// Scales of `pre`, `post` and `comb`, `[3]`.
+    pub scale: B::Buffer,
+}
+
+impl ResidualKind for HyperConnections {
+    type Params = HyperParams;
+    type Weights<B: Backend> = HyperWeights<B>;
+}
+
+/// Residuals of kind `K`.
+pub trait Residual<K: ResidualKind>: Backend {
+    /// Encodes the first streams: every stream of a row starts as that row of `x`.
+    fn start(
+        &self,
+        batch: &mut Self::Batch,
+        params: &K::Params,
+        x: &Self::Buffer,
+        streams: &mut Self::Buffer,
+    ) -> Result<()>;
+
+    /// Encodes a sublayer's normalized input, and returns its mix.
+    fn enter(
+        &self,
+        batch: &mut Self::Batch,
+        params: &K::Params,
+        weights: &K::Weights<Self>,
+        streams: &Self::Buffer,
+        input: &mut Self::Buffer,
+    ) -> Result<Mix<Self>>;
+
+    /// Encodes the streams after a sublayer, from its output and the mix [`enter`](Self::enter) returned.
+    fn exit(
+        &self,
+        batch: &mut Self::Batch,
+        params: &K::Params,
+        streams: &Self::Buffer,
+        output: &Self::Buffer,
+        mix: &Mix<Self>,
+        next: &mut Self::Buffer,
+    ) -> Result<()>;
+
+    /// [`exit`](Self::exit) of one sublayer, then [`enter`](Self::enter) of the next, with its `weights`. Backends
+    /// override it with a fused kernel with the same bits.
+    #[expect(clippy::too_many_arguments, reason = "the operands of two operations")]
+    fn step(
+        &self,
+        batch: &mut Self::Batch,
+        params: &K::Params,
+        weights: &K::Weights<Self>,
+        streams: &Self::Buffer,
+        output: &Self::Buffer,
+        mix: &Mix<Self>,
+        next: &mut Self::Buffer,
+        input: &mut Self::Buffer,
+    ) -> Result<Mix<Self>> {
+        self.exit(batch, params, streams, output, mix, next)?;
+        self.enter(batch, params, weights, next, input)
+    }
+
+    /// Encodes the merged and normalized rows, with the `f32` weight of the norm that the architecture selects.
+    fn merge(
+        &self,
+        batch: &mut Self::Batch,
+        params: &K::Params,
+        norm: &Self::Buffer,
+        streams: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// A [`Residual`] whose rows don't depend on the other rows of the call, as exact mode requires.
+pub trait ExactResidual<K: ResidualKind>: Residual<K> {}

@@ -12,29 +12,62 @@
 #![forbid(unsafe_code)]
 
 use rheon_core::{
-    Backend, DType, DeviceBuffer as _, Error, ExpertStore, Lease, PickId, Picks, Priority,
-    QuantFormat, Result, Routing, TensorDesc,
+    Backend, CombineOrder, DType, DeviceBuffer as _, Error, ExpertStore, Lease, PickId, Picks,
+    Priority, QuantFormat, Result, Routing, TensorDesc,
 };
+use rheon_layers_ffn::SwigluParams;
 
-/// Sizes and activation of a layer's experts: SwiGLU, `down · (silu(gate · x) × (up · x))`.
+/// How a router turns scores into picks and weights.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ExpertParams {
-    /// Element type of activations.
+pub struct RouterParams {
+    /// Activation type of the rows routed.
     pub dtype: DType,
     /// Width of a row of activations.
     pub hidden: usize,
-    /// Width between the projections.
-    pub intermediate: usize,
-    /// Limit on the activation's inputs, if any: the gate is capped at it, and the up projection is kept
-    /// between its negative and itself. A config that writes "no limit" as zero maps it to `None`.
-    pub clamp: Option<f32>,
+    /// Experts to choose from.
+    pub experts: usize,
+    /// Experts picked per row.
+    pub top: usize,
+    /// Whether the weights of a row are divided by their sum, when it picks more than one expert.
+    pub normalize: bool,
+    /// Multiplies the weights.
+    pub scale: f32,
+    /// Order in which a row's picks are added up; the architecture's contract.
+    pub order: CombineOrder,
 }
 
-impl ExpertParams {
-    /// Descriptor of `n` rows of activations.
-    pub fn rows(&self, n: usize) -> TensorDesc {
-        TensorDesc::new(self.dtype, [n, self.hidden])
+impl RouterParams {
+    /// Descriptor of the route of `n` rows: for each row its picks' ids, as `u32`, then their weights, as `f32`.
+    pub fn route(&self, n: usize) -> TensorDesc {
+        TensorDesc::new(DType::U32, [n, 2, self.top])
     }
+}
+
+/// Weights of a router, `f32`.
+#[derive(Debug)]
+pub struct RouterWeights<B: Backend> {
+    /// `[experts, hidden]`.
+    pub matrix: B::Buffer,
+    /// Added to the scores when choosing, `[experts]`.
+    pub bias: B::Buffer,
+}
+
+/// Routes rows to experts, in `f32`: the scores of a row are `sigmoid(matrix · x)`. Its picks are the `top` experts with
+/// the highest `score + bias`, the lower id first among equals, in that order. Their weights are their scores without
+/// bias, divided by `sum + 1e-20` if [normalized](RouterParams::normalize), times the scale.
+pub trait MoeRouter: Backend {
+    /// Encodes the route of the rows of `x` into `out`, as [`RouterParams::route`] describes it.
+    fn route(
+        &self,
+        batch: &mut Self::Batch,
+        params: &RouterParams,
+        weights: &RouterWeights<Self>,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+
+    /// The route in a buffer that [`route`](Self::route) wrote. The batch that wrote it must have completed.
+    fn read_route(&self, params: &RouterParams, route: &Self::Buffer) -> Result<Routing>;
 }
 
 /// One leased expert and the picks it serves.
@@ -73,7 +106,7 @@ pub fn pick_order<B: Backend>(experts: &[ExpertRows<B>]) -> Vec<PickId> {
 /// Checks a [`MoeBlock`] call before anything is encoded: `x` and `out` have one row per row of `route`, and
 /// `experts` serve each of its picks exactly once, with the expert the route names.
 pub fn check_block<B: Backend>(
-    params: &ExpertParams,
+    params: &SwigluParams,
     x: &B::Buffer,
     route: &Routing,
     experts: &[ExpertRows<B>],
@@ -105,7 +138,7 @@ pub trait MoeExperts<Q: QuantFormat>: Backend {
     fn moe_experts(
         &self,
         batch: &mut Self::Batch,
-        params: &ExpertParams,
+        params: &SwigluParams,
         x: &Self::Buffer,
         experts: Vec<ExpertRows<Self>>,
         out: &mut Self::Buffer,
@@ -123,13 +156,13 @@ pub struct PickRows<'a, B: Backend> {
 
 /// Restores per-pick outputs to their places in the route and combines them.
 pub trait MoeCombine: Backend {
-    /// Encodes the weighted combination of `parts` into `out`, one row per row of `route`, adding each row's
-    /// picks in [`Routing::combine_order`]. Together the parts must cover every pick exactly once. Outputs and
+    /// Encodes the weighted combination of `parts` into `out`, one row per row of `route`: each output times its
+    /// weight, rounded to `T`, then added in `T` in [`Routing::combine_order`]. Together the parts must cover every pick exactly once. Outputs and
     /// parts are rows of activations, as `params` describes them.
     fn moe_combine(
         &self,
         batch: &mut Self::Batch,
-        params: &ExpertParams,
+        params: &SwigluParams,
         route: &Routing,
         parts: &[PickRows<'_, Self>],
         out: &mut Self::Buffer,
@@ -147,7 +180,7 @@ pub trait MoeBlock<Q: QuantFormat>: MoeExperts<Q> + MoeCombine {
     fn moe_block(
         &self,
         batch: &mut Self::Batch,
-        params: &ExpertParams,
+        params: &SwigluParams,
         x: &Self::Buffer,
         route: &Routing,
         experts: Vec<ExpertRows<Self>>,

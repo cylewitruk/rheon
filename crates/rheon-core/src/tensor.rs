@@ -1,5 +1,9 @@
 //! Tensor descriptors and host views.
 
+use std::ops::Range;
+
+use half::{bf16, f16};
+
 use crate::{DType, Error, Result};
 
 /// Element type and shape of a tensor, without storage.
@@ -79,6 +83,36 @@ impl<'a> TensorView<'a> {
         self.bytes
     }
 
+    /// The values of an `f32`, `f16` or `bf16` tensor, exactly.
+    pub fn to_f32s(&self) -> Result<Vec<f32>> {
+        Ok(match self.desc.dtype {
+            DType::F32 => decode(self.bytes, f32::from_le_bytes),
+            DType::F16 => decode(self.bytes, |b| f16::from_le_bytes(b).to_f32()),
+            DType::BF16 => decode(self.bytes, |b| bf16::from_le_bytes(b).to_f32()),
+            dtype => {
+                return Err(Error::Shape(format!(
+                    "expected f32, f16 or bf16, not {dtype:?}"
+                )));
+            }
+        })
+    }
+
+    /// Entries `range` along the first dimension, without copying.
+    pub fn slice(&self, range: Range<usize>) -> Result<Self> {
+        let Some((&n, rest)) = self.desc.shape.split_first() else {
+            return Err(Error::Shape("can't slice a scalar".into()));
+        };
+        if range.start > range.end || range.end > n {
+            return Err(Error::Shape(format!("entries {range:?} of {n}")));
+        }
+        let len = self.bytes.len().checked_div(n).unwrap_or(0);
+        let shape = [&[range.len()], rest].concat();
+        Self::new(
+            TensorDesc::new(self.desc.dtype, shape),
+            &self.bytes[range.start * len..range.end * len],
+        )
+    }
+
     /// Entry `i` along the first dimension, without copying: one expert of a stacked `[experts, …]` tensor.
     pub fn index(&self, i: usize) -> Result<Self> {
         let Some((&n, rest)) = self.desc.shape.split_first() else {
@@ -93,6 +127,23 @@ impl<'a> TensorView<'a> {
             &self.bytes[i * len..(i + 1) * len],
         )
     }
+}
+
+/// Host tensors by name: a checkpoint, or tensors made up in memory.
+pub trait TensorSource {
+    /// The tensor named `name`, if there is one.
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>>;
+
+    /// The tensor named `name`. Fails if there is none.
+    fn require(&self, name: &str) -> Result<TensorView<'_>> {
+        self.tensor(name)
+            .ok_or_else(|| Error::InvalidConfig(format!("no tensor named {name}")))
+    }
+}
+
+/// Decodes each `N`-byte element.
+fn decode<const N: usize>(bytes: &[u8], element: impl Fn([u8; N]) -> f32) -> Vec<f32> {
+    bytes.as_chunks().0.iter().map(|&b| element(b)).collect()
 }
 
 #[cfg(test)]
@@ -141,6 +192,28 @@ mod tests {
             TensorView::new(desc, &[1, 2, 3, 4]).unwrap().bytes().len(),
             4
         );
+    }
+
+    #[test]
+    fn slice_narrows_the_first_dimension() {
+        let view =
+            TensorView::new(TensorDesc::new(DType::U8, [3, 2]), &[1, 2, 3, 4, 5, 6]).unwrap();
+        let last = view.slice(1..3).unwrap();
+        assert_eq!(last.desc().shape, [2, 2]);
+        assert_eq!(last.bytes(), [3, 4, 5, 6]);
+        assert_eq!(view.slice(3..3).unwrap().desc().shape, [0, 2]);
+        assert_matches!(view.slice(2..4), Err(Error::Shape(_)));
+        assert_matches!(view.index(0).unwrap().slice(0..3), Err(Error::Shape(_)));
+    }
+
+    #[test]
+    fn floats_decode_exactly() {
+        let bytes = bf16::from_f32(1.5).to_le_bytes();
+        let view = TensorView::new(TensorDesc::new(DType::BF16, [1]), &bytes).unwrap();
+        assert_eq!(view.to_f32s().unwrap(), [1.5]);
+        let bytes = [0; 4];
+        let view = TensorView::new(TensorDesc::new(DType::U32, [1]), &bytes).unwrap();
+        assert_matches!(view.to_f32s(), Err(Error::Shape(_)));
     }
 
     #[test]

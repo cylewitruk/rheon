@@ -44,7 +44,7 @@ impl<Q: QuantFormat, L: Takes<Q> + ?Sized> Takes<Q> for &L {}
 /// Here the pass always lowers dense weights, but the architecture's are in another format:
 ///
 /// ```compile_fail
-/// use rheon_core::{Architecture, Backend, Dense, QuantFormat, Result, SequenceState};
+/// use rheon_core::{Architecture, Backend, Dense, DenseMatrix, QuantFormat, Result, SequenceState, TensorSource};
 /// use rheon_core::{ir::*, lower::{Lower, LowerCx}};
 /// use rheon_plan::{Pass, Takes};
 /// use std::marker::PhantomData;
@@ -62,7 +62,14 @@ impl<Q: QuantFormat, L: Takes<Q> + ?Sized> Takes<Q> for &L {}
 ///     fn lowerer<Q: QuantFormat>(&self) -> Lowerer<Dense> { Lowerer(PhantomData) }
 /// }
 /// struct Other;
-/// impl QuantFormat for Other { const NAME: &'static str = "other"; }
+/// impl QuantFormat for Other {
+///     const NAME: &'static str = "other";
+///     type Tensors<'a> = DenseMatrix<'a>;
+///     fn unquantized(matrix: DenseMatrix<'_>) -> DenseMatrix<'_> { matrix }
+///     fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<DenseMatrix<'a>> {
+///         Dense.matrix(source, name)
+///     }
+/// }
 ///
 /// fn register<B: Backend, A: Architecture<B, Quant = Other>>() {
 ///     rheon_plan::lowerer::<B, A, _>(&DenseOnly);

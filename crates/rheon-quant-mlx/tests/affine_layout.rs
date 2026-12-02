@@ -3,7 +3,7 @@
 use std::assert_matches;
 
 use rheon_core::{DType, Error, TensorDesc, TensorView};
-use rheon_quant_mlx::{AffineParams, AffineWeight, decode_f32};
+use rheon_quant_mlx::{AffineParams, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
 
 fn params(bits: u8, group_size: usize) -> AffineParams {
@@ -71,7 +71,7 @@ fn stacked_experts_agree_with_mlx() {
     let file =
         Safetensors::parse(include_bytes!("fixtures/mlx_affine.safetensors").as_slice()).unwrap();
     let get = |name| file.get(name).unwrap();
-    let x = decode_f32(&get("x")).unwrap();
+    let x = get("x").to_f32s().unwrap();
     let products: Vec<_> = (0..2)
         .map(|expert| {
             let weight = AffineWeight::expert(
@@ -83,9 +83,9 @@ fn stacked_experts_agree_with_mlx() {
             )
             .unwrap();
             assert_eq!((weight.rows(), weight.cols()), (4, 128));
-            let dense = decode_f32(&get("dense").index(expert).unwrap()).unwrap();
+            let dense = get("dense").index(expert).unwrap().to_f32s().unwrap();
             assert_close(&weight.dequantize(), &dense, 1e-6);
-            let product = decode_f32(&get("products").index(expert).unwrap()).unwrap();
+            let product = get("products").index(expert).unwrap().to_f32s().unwrap();
             assert_close(&weight.matvec(&x).unwrap(), &product, 1e-5);
             product
         })
@@ -159,7 +159,9 @@ fn each_group_has_its_own_scale_and_bias() {
 #[test]
 fn floats_decode_exactly() {
     let one = |dtype, bytes: &[u8]| {
-        decode_f32(&TensorView::new(TensorDesc::new(dtype, [1]), bytes).unwrap())
+        TensorView::new(TensorDesc::new(dtype, [1]), bytes)
+            .unwrap()
+            .to_f32s()
     };
     assert_eq!(one(DType::F32, &0.1f32.to_le_bytes()).unwrap(), [0.1]);
     assert_eq!(one(DType::BF16, &0x3F00u16.to_le_bytes()).unwrap(), [0.5]);

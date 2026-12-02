@@ -17,6 +17,7 @@ use rheon_core::{
     Signal as _, Step,
     ir::{Bindings, Block, Lane, Stage, StepPlan, StepShape, ValueKind},
     lower::{Lower, LowerCx},
+    sequence,
 };
 
 type Sequence = rheon_core::Sequence<Kv, Backend>;
@@ -35,6 +36,7 @@ struct Page(#[expect(dead_code, reason = "held for its drop")] Arc<()>);
 impl SequenceState for Kv {
     type Checkpoint = usize;
     type Pending = (usize, Vec<Page>);
+    type Layer<'a> = &'a [Page];
 
     fn position(&self) -> usize {
         self.position
@@ -44,8 +46,9 @@ impl SequenceState for Kv {
         self.position
     }
 
-    fn restore(&mut self, checkpoint: usize) {
+    fn restore(&mut self, checkpoint: usize) -> Result<(), usize> {
         self.position = checkpoint;
+        Ok(())
     }
 
     fn stage(&mut self, tokens: usize) -> Result<Self::Pending> {
@@ -53,6 +56,10 @@ impl SequenceState for Kv {
             .map(|_| Page(Arc::clone(&self.live_pages)))
             .collect();
         Ok((tokens, pages))
+    }
+
+    fn layer<'a>(&'a self, step: &'a mut Self::Pending, _layer: u16) -> Result<&'a [Page]> {
+        Ok(&step.1)
     }
 
     fn publish(&mut self, (tokens, _pages): Self::Pending, accepted: usize) -> Commit {
@@ -672,4 +679,39 @@ fn a_step_never_holds_two_open_batches() {
         .finish(&mut [&mut seq], &[1])
         .unwrap();
     assert_eq!(seq.position(), 1);
+}
+
+/// Records the shape it lowers for, and that there are no sequences.
+struct Stateless<'a>(&'a Cell<Option<StepShape>>);
+
+impl Lower<Backend, ()> for Stateless<'_> {
+    fn owns(&self, _: &Block) -> bool {
+        true
+    }
+
+    fn lower(&self, _: &Stage, cx: &mut LowerCx<'_, Backend, ()>) -> Result<()> {
+        assert_eq!(
+            (cx.sequences.tokens(), cx.sequences.layers(0)?.len()),
+            (0, 0)
+        );
+        self.0.set(Some(cx.shape()));
+        Ok(())
+    }
+}
+
+#[test]
+fn a_plan_without_sequences_lowers_outside_a_step() {
+    let plan = plan(1);
+    let seen = Cell::new(None);
+    let mut batch = queue().batch();
+    let stages = 0..plan.stages().len();
+    sequence::encode_stateless(
+        &plan,
+        stages,
+        &Stateless(&seen),
+        &mut Bindings::new(&plan),
+        &mut batch,
+    )
+    .unwrap();
+    assert_eq!(seen.get(), Some(StepShape::Decode { sequences: 1 }));
 }

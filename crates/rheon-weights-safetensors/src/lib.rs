@@ -20,7 +20,7 @@ use std::{
 };
 
 use memmap2::Mmap;
-use rheon_core::{DType, Error, Result, TensorDesc, TensorView};
+use rheon_core::{DType, Error, Result, TensorDesc, TensorSource, TensorView};
 use serde::{
     Deserialize, Deserializer,
     de::{Error as _, MapAccess, Visitor, value::MapAccessDeserializer},
@@ -116,6 +116,18 @@ impl<S: AsRef<[u8]>> Safetensors<S> {
     /// The header's free-form metadata.
     pub const fn metadata(&self) -> &BTreeMap<String, String> {
         &self.metadata
+    }
+}
+
+impl<S: AsRef<[u8]>> TensorSource for Safetensors<S> {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        self.get(name)
+    }
+}
+
+impl<S: AsRef<[u8]>> TensorSource for Checkpoint<S> {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        self.get(name)
     }
 }
 

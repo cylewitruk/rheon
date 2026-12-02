@@ -1,0 +1,24 @@
+[package]
+name = "rheon-arch-glm5"
+description = "GLM-5 for rheon: config, weights, sequence state, step plans and their lowering."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+rheon-layers-attn.workspace = true
+rheon-layers-base.workspace = true
+rheon-layers-ffn.workspace = true
+rheon-layers-moe.workspace = true
+rheon-layers-residual.workspace = true
+rheon-layers-ssm.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+
+[dev-dependencies]
+rheon-backend-cpu = { workspace = true, features = ["attn", "ffn", "moe", "residual", "ssm"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

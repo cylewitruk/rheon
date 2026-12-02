@@ -53,15 +53,30 @@ pub trait SequenceState: Send {
     /// One step's uncommitted work: the positions it reserves and the pages it writes, kept alive until
     /// the step is published or discarded. Dropping it discards the step.
     type Pending: Send;
+    /// What lowering sees of one layer: its committed state, and the step's part of it, to be written.
+    type Layer<'a>
+    where
+        Self: 'a;
 
     /// Tokens committed so far.
     fn position(&self) -> usize;
     /// Snapshots the committed state.
     fn checkpoint(&self) -> Self::Checkpoint;
-    /// Returns to `checkpoint`, discarding everything after it.
-    fn restore(&mut self, checkpoint: Self::Checkpoint);
+    /// Returns to `checkpoint`, discarding everything after it. A checkpoint that doesn't fit this state, e.g. of
+    /// another model, is handed back and changes nothing.
+    fn restore(&mut self, checkpoint: Self::Checkpoint) -> Result<(), Self::Checkpoint>;
     /// Reserves room for a step of `tokens` tokens. The committed state doesn't change.
     fn stage(&mut self, tokens: usize) -> Result<Self::Pending>;
+    /// Layer `layer` of this state and of `step`. Lowering reaches a staged step only this way, so it can't swap
+    /// the steps of two sequences.
+    fn layer<'a>(&'a self, step: &'a mut Self::Pending, layer: u16) -> Result<Self::Layer<'a>>;
+    /// Whether nothing can write `step`'s buffers any more. Asked once its work has completed: a buffer still
+    /// [in use](crate::DeviceBuffer::in_use) then may have a writer that someone kept. Work outside the step must not
+    /// read them before they publish, as that also counts as use.
+    fn settled(step: &Self::Pending) -> bool {
+        let _ = step;
+        true
+    }
     /// Publishes a step whose work completed, keeping its first `accepted` tokens.
     fn publish(&mut self, step: Self::Pending, accepted: usize) -> Commit;
 }
@@ -70,6 +85,7 @@ pub trait SequenceState: Send {
 impl SequenceState for () {
     type Checkpoint = ();
     type Pending = ();
+    type Layer<'a> = ();
 
     fn position(&self) -> usize {
         0
@@ -77,9 +93,15 @@ impl SequenceState for () {
 
     fn checkpoint(&self) {}
 
-    fn restore(&mut self, (): ()) {}
+    fn restore(&mut self, (): ()) -> Result<(), ()> {
+        Ok(())
+    }
 
     fn stage(&mut self, _tokens: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn layer<'a>(&'a self, (): &'a mut (), _layer: u16) -> Result<()> {
         Ok(())
     }
 

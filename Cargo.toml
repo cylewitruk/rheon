@@ -11,8 +11,14 @@ repository = "https://github.com/cylewitruk/rheon"
 [workspace.dependencies]
 rheon-core = { path = "crates/rheon-core" }
 rheon-plan = { path = "crates/rheon-plan" }
+rheon-arch-glm5 = { path = "crates/rheon-arch-glm5" }
 rheon-backend-cpu = { path = "crates/rheon-backend-cpu" }
+rheon-layers-attn = { path = "crates/rheon-layers-attn" }
+rheon-layers-base = { path = "crates/rheon-layers-base" }
+rheon-layers-ffn = { path = "crates/rheon-layers-ffn" }
 rheon-layers-moe = { path = "crates/rheon-layers-moe" }
+rheon-layers-residual = { path = "crates/rheon-layers-residual" }
+rheon-layers-ssm = { path = "crates/rheon-layers-ssm" }
 rheon-weights-safetensors = { path = "crates/rheon-weights-safetensors" }
 
 half = "2.7"

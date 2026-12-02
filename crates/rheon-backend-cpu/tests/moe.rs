@@ -2,18 +2,20 @@
 
 use std::assert_matches;
 
+use half::bf16;
 use rheon_backend_cpu::{Backend, Buffer, ResidentStore};
 use rheon_core::{
     Backend as _, Batch as _, CombineOrder, Completion as _, DType, Dense, Error, ExpertKey,
     ExpertStore as _, PickId, Picks, Priority, Queue as _, Result, RouteRow, Routing, Signal as _,
     Slot, TensorDesc,
 };
+use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
-    ExactMoe, ExpertParams, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts as _, PickRows,
-    pick_order, request,
+    ExactMoe, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts as _, MoeRouter as _, PickRows,
+    RouterParams, RouterWeights, pick_order, request,
 };
 
-const PARAMS: ExpertParams = ExpertParams {
+const PARAMS: SwigluParams = SwigluParams {
     dtype: DType::F32,
     hidden: 2,
     intermediate: 1,
@@ -21,7 +23,7 @@ const PARAMS: ExpertParams = ExpertParams {
 };
 
 fn silu(v: f32) -> f32 {
-    v / (1.0 + (-v).exp())
+    v * (1.0 / (1.0 + (-v).exp()))
 }
 
 const fn key(expert: u16) -> ExpertKey {
@@ -69,7 +71,7 @@ fn experts(store: &ResidentStore, picks: &Picks) -> Vec<ExpertRows<Backend>> {
 fn encode<B: MoeBlock<Dense>>(
     backend: &B,
     batch: &mut B::Batch,
-    params: &ExpertParams,
+    params: &SwigluParams,
     x: &B::Buffer,
     route: &Routing,
     experts: Vec<ExpertRows<B>>,
@@ -79,7 +81,7 @@ fn encode<B: MoeBlock<Dense>>(
 }
 
 /// Runs the whole block on `x` and returns its output.
-fn run(params: &ExpertParams, x: &[f32], route: &Routing) -> Vec<f32> {
+fn run(params: &SwigluParams, x: &[f32], route: &Routing) -> Vec<f32> {
     let backend = Backend::new();
     let queue = backend.new_queue().unwrap();
     let store = store();
@@ -149,7 +151,7 @@ fn the_clamp_limits_both_halves_of_the_activation() {
         rows: vec![row(&[3], &[1.0])],
         ..Routing::default()
     };
-    let clamped = |clamp, x: [f32; 2]| run(&ExpertParams { clamp, ..PARAMS }, &x, &route);
+    let clamped = |clamp, x: [f32; 2]| run(&SwigluParams { clamp, ..PARAMS }, &x, &route);
 
     // gate = 5, up = 4: both capped at 2.
     let act = silu(2.0) * 2.0;
@@ -226,7 +228,7 @@ fn combine_follows_the_route_order() {
             picks: &[pick(0, 0), pick(0, 1), pick(0, 2)],
             rows: &rows,
         }];
-        let params = ExpertParams {
+        let params = SwigluParams {
             hidden: 1,
             ..PARAMS
         };
@@ -390,7 +392,7 @@ fn sizes_that_overflow_are_rejected() {
     let mut batch = backend.new_queue().unwrap().batch();
     let store = store();
     let picks = Picks::all(&route());
-    let wide = |hidden, intermediate| ExpertParams {
+    let wide = |hidden, intermediate| SwigluParams {
         hidden,
         intermediate,
         ..PARAMS
@@ -416,13 +418,134 @@ fn sizes_that_overflow_are_rejected() {
     }
 }
 
+fn routed(params: &RouterParams, matrix: &[f32], bias: &[f32], x: &[f32]) -> Routing {
+    let backend = Backend::new();
+    let queue = backend.new_queue().unwrap();
+    let mut out = backend.alloc(&params.route(x.len() / 2)).unwrap();
+    let weights = RouterWeights {
+        matrix: Buffer::from_f32s(matrix),
+        bias: Buffer::from_f32s(bias),
+    };
+    let mut batch = queue.batch();
+    backend
+        .route(
+            &mut batch,
+            params,
+            &weights,
+            &Buffer::from_f32s(x),
+            &mut out,
+        )
+        .unwrap();
+    queue.commit(batch).wait_host().unwrap();
+    backend.read_route(params, &out).unwrap()
+}
+
+const ROUTER: RouterParams = RouterParams {
+    dtype: DType::F32,
+    hidden: 2,
+    experts: 4,
+    top: 2,
+    normalize: true,
+    scale: 2.5,
+    order: CombineOrder::ExpertId,
+};
+
+#[test]
+fn a_router_picks_by_biased_score_and_weighs_by_plain_score() {
+    let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
+    // Scores of row 0: sigmoid of 1, 2, 3, 0. The bias lifts expert 3 above the others.
+    let matrix = [1.0, 0.0, 2.0, 0.0, 3.0, 0.0, 0.0, 1.0];
+    let got = routed(
+        &ROUTER,
+        &matrix,
+        &[0.0, 0.0, 0.0, 1.0],
+        &[1.0, 0.0, 0.0, 4.0],
+    );
+    assert_eq!(got.order, CombineOrder::ExpertId);
+    assert_eq!(got.rows[0].ids, [3, 2]);
+    let (a, b) = (sigmoid(0.0), sigmoid(3.0));
+    let sum = a + b + 1e-20;
+    assert_eq!(got.rows[0].weights, [a / sum * 2.5, b / sum * 2.5]);
+    // Row 1: experts 0 to 2 tie at sigmoid(0); the lowest id comes first.
+    assert_eq!(got.rows[1].ids, [3, 0]);
+}
+
+#[test]
+fn a_single_pick_is_not_normalized() {
+    let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
+    let params = RouterParams { top: 1, ..ROUTER };
+    let got = routed(
+        &params,
+        &[1.0, 0.0, 2.0, 0.0, 0.5, 0.0, 0.0, 0.0],
+        &[0.0; 4],
+        &[1.0, 0.0],
+    );
+    assert_eq!(got.rows[0], row(&[1], &[sigmoid(2.0) * 2.5]));
+    let params = RouterParams {
+        normalize: false,
+        ..ROUTER
+    };
+    let got = routed(
+        &params,
+        &[1.0, 0.0, 2.0, 0.0, 0.5, 0.0, 0.0, 0.0],
+        &[0.0; 4],
+        &[1.0, 0.0],
+    );
+    assert_eq!(got.rows[0].weights[0], sigmoid(2.0) * 2.5);
+}
+
+#[test]
+fn bf16_rounds_projections_activation_products_and_sums() {
+    let t = |v: f32| bf16::from_f32(v).to_f32();
+    let encode = |v: &[f32]| -> Vec<u8> {
+        v.iter()
+            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+            .collect()
+    };
+    let params = SwigluParams {
+        dtype: DType::BF16,
+        ..PARAMS
+    };
+    let x = [1.0, 2.0, -0.5, 3.0];
+    let route = Routing {
+        rows: vec![row(&[5, 3], &[0.3, 0.7]), row(&[3], &[0.6])],
+        order: CombineOrder::ExpertId,
+    };
+    let backend = Backend::new();
+    let queue = backend.new_queue().unwrap();
+    let store = store();
+    let mut out = backend.alloc(&params.rows(2)).unwrap();
+    let mut batch = queue.batch();
+    let experts = experts(&store, &Picks::all(&route));
+    let input = Buffer::from_bytes(encode(&x));
+    backend
+        .moe_block(&mut batch, &params, &input, &route, experts, &mut out)
+        .unwrap();
+    queue.commit(batch).wait_host().unwrap();
+
+    let expert = |w: [f32; 6], x: &[f32]| {
+        let gate = t(w[0] * x[0] + w[1] * x[1]);
+        let up = t(w[2] * x[0] + w[3] * x[1]);
+        let act = t(t(silu(gate)) * up);
+        [t(w[4] * act), t(w[5] * act)]
+    };
+    let five = expert([0.5, 0.25, 1.0, 0.0, 1.0, 2.0], &x[..2]);
+    let three = expert([-1.0, 1.0, 0.0, 0.5, 3.0, -1.0], &x[..2]);
+    let other = expert([-1.0, 1.0, 0.0, 0.5, 3.0, -1.0], &x[2..]);
+    let want: Vec<f32> = (0..2)
+        .map(|i| t(t(0.7 * three[i]) + t(0.3 * five[i])))
+        .chain((0..2).map(|i| t(0.6 * other[i])))
+        .collect();
+    assert_eq!(out.to_bytes(), encode(&want));
+}
+
 #[test]
 fn other_element_types_are_unsupported() {
     let backend = Backend::new();
     let mut batch = backend.new_queue().unwrap().batch();
-    // Four bf16 values take as many bytes as two f32 values.
-    let params = ExpertParams {
-        dtype: DType::BF16,
+    // Four f16 values take as many bytes as two f32 values.
+    let params = SwigluParams {
+        dtype: DType::F16,
         hidden: 4,
         ..PARAMS
     };
@@ -476,7 +599,7 @@ fn experts_reject_sizes_that_do_not_fit() {
     let mut batch = backend.new_queue().unwrap().batch();
     let store = store();
     let picks = Picks::all(&route());
-    let mut run = |params: ExpertParams, x: &[f32], out: usize| {
+    let mut run = |params: SwigluParams, x: &[f32], out: usize| {
         backend.moe_experts(
             &mut batch,
             &params,
@@ -486,11 +609,11 @@ fn experts_reject_sizes_that_do_not_fit() {
         )
     };
     run(PARAMS, &X, 6).unwrap();
-    let zero = ExpertParams {
+    let zero = SwigluParams {
         hidden: 0,
         ..PARAMS
     };
-    let wide = ExpertParams {
+    let wide = SwigluParams {
         intermediate: 2,
         ..PARAMS
     };

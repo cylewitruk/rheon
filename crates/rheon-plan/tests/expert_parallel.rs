@@ -13,8 +13,9 @@ use rheon_core::{
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueKind},
     lower::{Arch, Lower, LowerCx},
 };
+use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
-    ExactMoe, ExpertParams, MoeBlock, MoeCombine as _, MoeExperts, PickRows, pick_order, request,
+    ExactMoe, MoeBlock, MoeCombine as _, MoeExperts, PickRows, pick_order, request,
 };
 use rheon_plan::{Pass, Takes};
 
@@ -22,8 +23,8 @@ const HIDDEN: usize = 4;
 const INTER: usize = 2;
 
 /// Parameters of each layer. The clamp is low enough that it changes the result.
-fn params() -> [ExpertParams; 2] {
-    [Some(0.5), None].map(|clamp| ExpertParams {
+fn params() -> [SwigluParams; 2] {
+    [Some(0.5), None].map(|clamp| SwigluParams {
         dtype: DType::F32,
         hidden: HIDDEN,
         intermediate: INTER,
@@ -52,7 +53,7 @@ fn zeroed(bytes: usize) -> Buffer {
 
 /// Two MoE layers with weights in format `Q`: x, route of each layer → y.
 struct Model<Q = Dense> {
-    params: [ExpertParams; 2],
+    params: [SwigluParams; 2],
     experts: ResidentStore,
     quant: PhantomData<Q>,
 }
@@ -105,7 +106,7 @@ where
 /// are local; odd ones belong to the peer.
 struct ExpertParallel {
     peer: u16,
-    params: [ExpertParams; 2],
+    params: [SwigluParams; 2],
     local: ResidentStore,
     remote: ResidentStore,
 }
@@ -182,7 +183,7 @@ impl<Q: QuantFormat> Takes<Q> for Lowerer<'_, Q> {}
 /// Runs `store`'s experts on `x` for a pick set, binding their per-pick rows to the stage's output.
 fn run_experts<Q: QuantFormat, S: SequenceState>(
     store: &ResidentStore,
-    params: &ExpertParams,
+    params: &SwigluParams,
     layer: u16,
     stage: &Stage,
     cx: &mut LowerCx<'_, Backend, S>,

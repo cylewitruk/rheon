@@ -1,0 +1,14 @@
+[package]
+name = "rheon-layers-attn"
+description = "Attention op families for rheon: latent attention, dense or sparse."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+rheon-layers-base.workspace = true
+
+[lints]
+workspace = true

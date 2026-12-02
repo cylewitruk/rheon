@@ -7,11 +7,25 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-moe = ["dep:rheon-layers-moe"]
+attn = ["base", "dep:rheon-layers-attn"]
+base = ["dep:rheon-layers-base"]
+ffn = ["base", "dep:rheon-layers-ffn"]
+moe = ["ffn", "dep:rheon-layers-moe"]
+residual = ["base", "dep:rheon-layers-residual"]
+ssm = ["base", "dep:rheon-layers-ssm"]
 
 [dependencies]
+half.workspace = true
 rheon-core.workspace = true
+rheon-layers-attn = { workspace = true, optional = true }
+rheon-layers-base = { workspace = true, optional = true }
+rheon-layers-ffn = { workspace = true, optional = true }
 rheon-layers-moe = { workspace = true, optional = true }
+rheon-layers-residual = { workspace = true, optional = true }
+rheon-layers-ssm = { workspace = true, optional = true }
+
+[dev-dependencies]
+half.workspace = true
 
 [[test]]
 name = "leases"
@@ -20,6 +34,14 @@ required-features = ["moe"]
 [[test]]
 name = "moe"
 required-features = ["moe"]
+
+[[test]]
+name = "attention"
+required-features = ["attn", "ssm"]
+
+[[test]]
+name = "layers"
+required-features = ["ffn", "residual"]
 
 [lints]
 workspace = true

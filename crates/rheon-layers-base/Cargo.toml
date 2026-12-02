@@ -1,0 +1,13 @@
+[package]
+name = "rheon-layers-base"
+description = "Matrix, embedding and norm op families for rheon."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+
+[lints]
+workspace = true
