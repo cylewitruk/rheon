@@ -2,7 +2,8 @@
 
 Status: draft, revised 2026-12-02: rheon is a hardware- and model-agnostic engine of composable capabilities,
 verified against a reference prototype by comparing outputs for the same inputs. Phase 0 (workspace scaffold) is
-implemented; nothing beyond it yet.
+implemented, with the core contracts below (combine order, slot status, segmented steps, pass lowerers and
+capability traits) in place; nothing beyond it yet.
 
 ## Goals
 
@@ -188,8 +189,12 @@ Rules:
   operand kinds against its block's signature.
 - **Lowering is statically bounded.** A generic lowerer can't recover `B: MoeBlock<Q>` from `Block::Moe`, so
   each architecture lowers its own blocks (`Architecture::lower`), with the op-family bounds on its impl.
-  Blocks inserted by a pass (dispatch, exchange, combine) are lowered by that pass's crate. Lowerers implement
-  `Lower<B, S>` and compose as tuples tried in order, sharing one `Bindings` table.
+  Blocks inserted by a pass (dispatch, exchange, combine) are lowered by that pass's crate: each `Pass<B>`
+  names its lowerer (`Pass::Lower`), so composing passes composes their lowerers, and registering passes
+  (`rheon_plan::lowerer`) checks at compile time that the lowerer fits the engine. Lowerers implement
+  `Lower<B, S>` (the architecture through `lower::Arch`) and compose as tuples, sharing one `Bindings` table.
+  Ownership decides everything: `lower::check` confirms that some lowerer owns every stage before anything is
+  encoded, and each stage is lowered by the first lowerer that owns it.
 - **The CPU reference backend has no trait objects either.** Its queued commands are a closed `enum`.
 - **Replay is unproven.** A `MTLCommandBuffer` commits once, so replay means indirect command buffers or cheap
   re-encoding. Slots, KV positions and completion values still change every token. Phase 2 measures this
@@ -266,7 +271,7 @@ pub trait MoeExperts<Q: QuantFormat>: Backend {
 pub trait MoeCombine: Backend {
     fn moe_combine(&self, batch: &mut Self::Batch, route: &Routing, parts: &[PickRows<'_, Self>],
                    out: &mut Self::Buffer) -> Result<()>; // restore to pick order, then combine
-} // in the order `route` carries: the architecture's combine order (Phase 0 fixes GLM-5's; see below)
+} // in the order `route` carries: the architecture's combine order (see below)
 /// Composite family; the default is experts into scratch, then combine. Backends override with fused kernels.
 pub trait MoeBlock<Q: QuantFormat>: MoeExperts<Q> + MoeCombine {
     fn moe_block(&self, batch: &mut Self::Batch, x: &Self::Buffer, route: &Routing,
@@ -277,11 +282,16 @@ pub trait Architecture<B: Backend>: Sized {
     type Config: DeserializeOwned;
     type State: SequenceState;
     fn plan(cfg: &Self::Config, shape: StepShape, ctx: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>>;
-    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<bool>; // false: not mine
+    fn owns(&self, block: &Block) -> bool;
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<()>; // owned blocks only
 }
 
 pub trait ExpertStore<B: Backend>: Send + Sync {
     fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>>; // pinned
+}
+/// Capability traits (`rheon_core::capability`): `Hinted` (a store that takes prefetch hints), `MtpHead`,
+/// `Persist` (durable checkpoints) and `ExactKernels<A, Q>`.
+pub trait Hinted<B: Backend>: ExpertStore<B> {
     fn hint(&self, layer: u16, ids: &[u16]); // predictions, low priority
 }
 
@@ -293,10 +303,10 @@ pub trait EngineApi: Send {
 }
 ```
 
-**Combine order is the architecture's.** `MoeCombine` combines in the order the route carries. In Phase 0,
-`Routing::combine_order` hard-codes GLM-5's (ascending expert id, ties by pick position). Phase 2 makes it a
-value the architecture supplies on the route (for example expert-id order or pick order), with GLM-5 keeping its
-current order, so another architecture's exact contract can use the same op family.
+**Combine order is the architecture's.** `MoeCombine` combines in the order the route carries:
+`Routing::order` is a `CombineOrder` (expert-id order, the default and GLM-5's, or pick order) that the
+architecture sets when it produces the route, so another architecture's exact contract can use the same op
+family.
 
 ### Completion points
 
@@ -343,8 +353,8 @@ Mappings:
   completion; it isn't a hit. A slot counts as resident (to lookups, policies and health reports) only once its
   load has succeeded. A failed load removes the key, so the next request for that expert starts a new load,
   while leases already taken keep observing the failure. The slot's memory is reused only once no lease or
-  queued command references it. (The Phase 0 scaffold installs the key before I/O and treats any key match as a
-  hit; Phase 3 changes that.)
+  queued command references it. `Slot::status` reports free, loading, resident or failed, and stores find a
+  slot with `Slot::serving`, which skips failed loads.
 - **Lease.** `ExpertStore::request` returns leases, pinned from the moment of the request, so picks in one
   request each get their own slot and nothing goes stale between request and use. The buffer is exposed
   read-only and borrowed from the lease. Backends must not offer a public way to clone buffer handles (the
@@ -373,9 +383,10 @@ dispatch, local experts, exchange, combine, norm/residual and head. `rheon-plan`
 - **Signatures.** Each block has a fixed operand signature: value kinds read and written, in order (e.g. `Moe`
   reads `[Activation, Route]`). `validate` rejects a stage whose operands don't match, such as swapped inputs.
   Values are tokens, activations, routes, pick sets (positions and expert ids) and per-pick outputs.
-- **Lowering.** `lower::encode` validates the plan, then hands each stage to a tuple of `Lower<B, S>`
-  implementations, the architecture first and then each pass's lowerer. They share a `Bindings` table mapping
-  `ValueId`s to buffers, routes and pick sets. A stage that no lowerer owns is an error.
+- **Lowering.** `lower::check` validates the plan and confirms that a lowerer owns every stage; then
+  `lower::encode` hands each stage to the first owner in a tuple of `Lower<B, S>` implementations, the
+  architecture first and then each pass's lowerer. They share a `Bindings` table mapping `ValueId`s to buffers,
+  routes and pick sets.
 
 A prototype two-rank expert-parallel pass (`rheon-plan/tests/expert_parallel.rs`) rewrites `Moe` into dispatch
 → local experts ∥ exchange → combine, and lowers those blocks on the CPU backend with an in-process peer. The
@@ -386,10 +397,11 @@ and that the rewritten plan's output is bitwise equal to the single-rank plan's.
 the prototype injects the route before encoding, and both ranks run in one batch. In a real decode, the
 router produces the route on the GPU during the step, so it can't drive expert requests while that step is
 being encoded. Phase 2 needs this already, since even a synchronous on-demand reader needs the actual expert
-ids before it loads weights. So Phase 2 adds a synchronous path: a `Step` encodes up to the router and
-commits; the host waits, reads the route, loads the experts and encodes the rest as a continuation batch of
-the same step; publication waits for every batch of the step. Phase 3 replaces the host wait with independent
-lanes:
+ids before it loads weights. The synchronous path is in place: `Step::encode_segmented` encodes up to the
+router and commits that segment; at the boundary the host waits on it, reads the route and loads the experts,
+then the rest is encoded in a continuation batch of the same step that waits on the segment before it. The
+plan, lowerers and bindings stay the same across segments, and publication waits for every segment.
+What remains, with Phase 3 replacing the host wait with independent lanes:
 
 - a device-produced route binding;
 - a submission boundary at router completion: the host reads the route, then issues demand reads, any peer
@@ -403,9 +415,8 @@ lanes:
 - **`SequenceState`.** Beneath the facade, each sequence owns its state: KV pages, recurrent state and its
   committed position. It provides `checkpoint`, `restore`, `stage(tokens)` and `publish(step, accepted)`.
 - **Submission boundary** (`rheon_core::sequence`). A `Step<S, B>` owns its batches and every sequence it
-  advances, so staged state can't be separated from the batches that encode it. Phase 0 implements the
-  single-batch form below. From Phase 2 a step may commit several segments in order (up to the router, then a
-  continuation; [Step IR](#step-ir)):
+  advances, so staged state can't be separated from the batches that encode it. A step may commit several
+  segments in order (up to the router, then a continuation; [Step IR](#step-ir)):
   1. `Step::stage(&mut seq, tokens)` reserves a step: its `Pending` value holds positions and the pages it
      writes, while the committed state doesn't change. A sequence has at most one step outstanding, so its
      steps publish in order.
@@ -423,9 +434,10 @@ lanes:
   - Membership is frozen once a plan is encoded, and a plan is encoded at most once.
   - Staged token counts must fit the plan's `StepShape`: one token per sequence for decode, or one sequence
     with the declared prefill or verify length.
-  - A failed encode poisons the step, so it can't be submitted.
-  - Every batch carries a backend-assigned `BatchId`. `submit` refuses a batch that was swapped out through
-    `batch_mut` or `LowerCx::batch`.
+  - A plan rejected before anything is encoded (shape, coverage, segment boundaries) leaves the step
+    retryable but unsubmittable; a failure once encoding has started poisons it, so it can't be submitted.
+  - Every batch carries a backend-assigned `BatchId`. Encoding and committing refuse a batch that was swapped
+    out through `batch_mut` or `LowerCx::batch`, checked before and after each lowering.
 
   Cancellation never blocks. Dropping a `Submitted` whose batch hasn't resolved hands each step's pages to
   its sequence's retirement list; the sequence stays busy, so `stage` and `restore` are refused, until the
@@ -691,7 +703,7 @@ one, and a measured toggle must exercise the code path the runs actually use. No
 | ---- | ---- | ---- | ---- |
 | 0 | Workspace scaffold: workspace, lints, CI, skeletons for `core`, `plan`, `backend-cpu` and the facade | ~1–2k | CI green. Done (`aaac95f`) |
 | 1 | Reference runs and profile from the prototype (plus fixes to its capture tooling); `conformance` loading of captured tensors | ~1–2k | Captures of emitted ids and logits, and of per-layer tensors, routes and cache state at fixed positions, for the runs Phase 2 debugs against, with inputs, settings and prototype revision recorded; two captures bitwise equal. A critical-path profile (non-overlapping intervals, ≥ 90% of p50 step time attributed) plus paired on/off runs that rank capabilities by the time they remove |
-| 2 | The plain engine: one host, one sequence, resident experts plus a synchronous on-demand reader behind a synchronous router boundary ([Step IR](#step-ir)). `core`, `plan`, `backend-cpu`, `backend-metal` (vendored MLX kernels), `quant-mlx`, `weights-safetensors`, `layers-*`, `arch-glm5`, `sched-single`, `kv-contiguous` | ~25–35k | (a) Bit-exact full-width per-layer fixtures for every layer type (dense, KDA, DSA/MLA, MoE, MTP head). (b) Full-model run bitwise equal to the reference (emitted ids, logits). (c) Per-op tolerance bounds for the CPU reference fixed and passing ([Exactness](#exactness)). (d) `MoeCombine` takes the combine order from the route, GLM-5's unchanged. (e) Diagnostic: host time per expert call with every expert resident, and GPU time per layer against its weight traffic, against the recorded baseline; p95 CPU time per layer per token for encoding and commit, and what replay or re-encoding costs. (f) `observe` marks from the start: sampled per-layer marks on one clock across host threads (route ready, loads done, outputs ready; send and reply marks defined here and validated in Phase 4), GPU gaps and clock state, thread placement (performance or efficiency cores), pool counters |
+| 2 | The plain engine: one host, one sequence, resident experts plus a synchronous on-demand reader behind a synchronous router boundary ([Step IR](#step-ir)). `core`, `plan`, `backend-cpu`, `backend-metal` (vendored MLX kernels), `quant-mlx`, `weights-safetensors`, `layers-*`, `arch-glm5`, `sched-single`, `kv-contiguous` | ~25–35k | (a) Bit-exact full-width per-layer fixtures for every layer type (dense, KDA, DSA/MLA, MoE, MTP head). (b) Full-model run bitwise equal to the reference (emitted ids, logits). (c) Per-op tolerance bounds for the CPU reference fixed and passing ([Exactness](#exactness)). (d) `arch-glm5` sets GLM-5's combine order (`CombineOrder::ExpertId`) on every route it produces. (e) Diagnostic: host time per expert call with every expert resident, and GPU time per layer against its weight traffic, against the recorded baseline; p95 CPU time per layer per token for encoding and commit, and what replay or re-encoding costs. (f) `observe` marks from the start: sampled per-layer marks on one clock across host threads (route ready, loads done, outputs ready; send and reply marks defined here and validated in Phase 4), GPU gaps and clock state, thread placement (performance or efficiency cores), pool counters |
 | 3 | Single-host capabilities: `experts-ssd` (one or more devices), `cache-policy`, `predict`, `repack`, expert subsets, `checkpoint`, `resources`; independent lanes replace Phase 2's host wait at the router ([Step IR](#step-ir)) | ~10–15k | Composition invariance for every supported combination. Replaying recorded demand and prefetch traces, with the workload, starting cache state and metric fixed in the decision record: exposed demand-stall time per token ≤ 50% of the baseline's on the same traces: a matched prototype replay whenever one is feasible, otherwise rheon's synchronous on-demand reader. Zero-copy refill under an existing GPU view. A failed read, and a cancellation, on each shipped read path (including direct storage-to-GPU reads if shipped) leave the layer output untouched and resolve every waiter; a failed fill followed by a request for the same expert starts a new load that succeeds, while the old lease still observes the failure. Checkpoint → restore → decode bitwise. A child forked from a shared-prefix checkpoint continues bitwise equal to a run that prefilled its whole prompt. Admission refuses a configuration that doesn't fit. Masked runs equal masked reference runs. On qualification runs, complete `observe` counters show at most one routing readback per streamed MoE layer and zero queue drains (a structural check; speed is judged by the timed comparisons). Admission counts the peak live buffers of local overlapped work, tested with budgets just below and above the required peak |
 | 4 | Multi-host: `topology`, `transport`, `transport-jaccl`, `transport-inproc`, `parallel-expert`, `parallel-data` | ~8–12k | Composition invariance with 1–4 emulated ranks and uneven budgets, with a changing, device-produced route each step on independently progressing lanes, joined through a `transport-inproc` peer. With three emulated ranks: an idle rank, a rank with no exchange channel (pure data parallelism), and a link failing while another exchange is outstanding; every member, including the one with no exchange channel, fails within the deadline. On hardware, outputs equal the single-host engine. Bounded failure: a link unplugged with a receive outstanding, and a live peer that never answers, each fail active and queued jobs on every rank within the job deadline plus a stated teardown bound, with no buffer reused while the NIC or GPU may still access it. A requester cancelling during an in-flight exchange, and a serving rank rejecting a request, each fail only that work and are followed by a successful exchange in the same group. Send and reply marks validated, paired across hosts with a per-link clock-offset estimate: peer compute is attributed separately, and wire time and wake-up are reported as one residual with its uncertainty, unless independent transport and scheduler timestamps support splitting them. Executed pick rows are counted by owner, in prefill and decode, including a rank that owns none of a step's picks: no rank computes experts it doesn't own. Admission covers exchange buffers, tested with budgets just below and above the required peak |
 | 5 | Batching, speculation and prefill: `sched-batch` (lockstep, then continuous and pipelined), chunk-overlapped prefill, `spec-mtp` (within a sequence, then batched verification with row-to-sequence mapping and per-sequence draft lengths), `kv-paged`, the decode window as a plan parameter | ~8–12k | Every sequence in a batch equals its solo run, with batches of changing membership. `spec-mtp`: rejection at the first token, an interior prefix and full acceptance, each followed by checkpoint → restore → ordinary decode, bitwise equal to serial greedy decode including the correction token and continued state; speed measured as wall time per committed token on realistic continuations; an EOS drafted and confirmed by the target commits EOS, and a restore after it produces no tokens and runs no forward pass; a drafted EOS rejected in favour of a non-EOS target token emits that correction and continues bitwise equal to solo decode. Chunk-overlapped prefill, including a short final chunk, is bitwise equal to serial prefill, and its profile shows the overlap actually happening; admission covers its peak buffers, tested just below and above. A step of several sequences exactly filling the decode window runs as one forward; one row over splits into two forwards, with outputs unchanged. Separately, a single sequence whose drafter proposes W or more tokens has its draft capped at W − 1 at staging, and its verify step fits one forward |

@@ -4,8 +4,8 @@ use std::assert_matches;
 
 use rheon_backend_cpu::{Backend, Buffer, ResidentStore};
 use rheon_core::{
-    Backend as _, Completion as _, Dense, Error, ExpertKey, ExpertStore as _, Lease, MoeBlock,
-    MoeCombine as _, MoeExperts as _, PickRows, Priority, Queue as _, Routing,
+    Backend as _, CombineOrder, Completion as _, Dense, Error, ExpertKey, ExpertStore as _, Lease,
+    MoeBlock, MoeCombine as _, MoeExperts as _, PickRows, Priority, Queue as _, Routing,
 };
 
 fn silu(v: f32) -> f32 {
@@ -50,6 +50,7 @@ fn route() -> Routing {
     Routing {
         ids: vec![5, 3],
         weights: vec![0.25, 0.75],
+        ..Routing::default()
     }
 }
 
@@ -132,6 +133,35 @@ fn combine_restores_split_rows_to_pick_order() {
         fused.to_f32s().map_bits(),
         "split combine must be bitwise equal"
     );
+}
+
+#[test]
+fn combine_follows_the_route_order() {
+    // Rows chosen so that f32 association matters: 1e8 + 1 rounds back to 1e8.
+    let combine = |order| {
+        let backend = Backend::new();
+        let queue = backend.new_queue().unwrap();
+        let route = Routing {
+            ids: vec![2, 3, 1],
+            weights: vec![1.0; 3],
+            order,
+        };
+        let rows = Buffer::from_f32s(&[1e8, -1e8, 1.0]);
+        let mut out = Buffer::from_f32s(&[0.0]);
+        let mut batch = queue.batch();
+        let parts = [PickRows {
+            positions: &[0, 1, 2],
+            rows: &rows,
+        }];
+        backend
+            .moe_combine(&mut batch, &route, &parts, &mut out)
+            .unwrap();
+        queue.commit(batch).wait_host().unwrap();
+        out.to_f32s()
+    };
+    // Pick order: (1e8 - 1e8) + 1. Expert-id order (picks 2, 0, 1): (1 + 1e8) - 1e8.
+    assert_eq!(combine(CombineOrder::Pick), [1.0]);
+    assert_eq!(combine(CombineOrder::ExpertId), [0.0]);
 }
 
 trait Bits {

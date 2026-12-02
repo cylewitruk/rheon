@@ -1,18 +1,20 @@
 //! The submission boundary around sequence state.
 //!
-//! State changes only through a [`Step`]: one batch and the sequences it advances.
+//! State changes only through a [`Step`]: its batches and the sequences it advances.
 //!
 //! 1. [`Step::stage`] reserves a step for a sequence. A sequence has at most one step outstanding, so its
 //!    steps publish in order.
-//! 2. [`Step::encode`] lowers a plan into the step's own batch. Lowering sees each sequence's committed
-//!    state read-only, plus its staged step.
-//! 3. [`Step::submit`] commits that batch. The staged steps can't be separated from it.
-//! 4. [`Submitted::finish`] waits for the batch. Only success publishes, for every sequence at once;
-//!    failure discards them all.
+//! 2. [`Step::encode`] lowers a plan into the step's batch. Lowering sees each sequence's committed state
+//!    read-only, plus its staged step. [`Step::encode_segmented`] instead commits the plan in segments; at
+//!    each boundary the host can wait on the segment (for example to read a route) before the rest is
+//!    encoded, in a batch that waits on it.
+//! 3. [`Step::submit`] commits the last batch. The staged steps can't be separated from the step's batches.
+//! 4. [`Submitted::finish`] waits for every segment. Only success of all of them publishes, for every
+//!    sequence at once; any failure discards them all.
 //!
-//! Nothing blocks on cancellation. Dropping a [`Submitted`] whose batch hasn't resolved hands each step to
-//! its sequence's retirement list, and the sequence stays busy until the batch resolves. Dropping a
-//! [`Step`] before submission discards its steps; its batch was never committed.
+//! Nothing blocks on cancellation. Dropping a [`Submitted`], or a [`Step`] that has committed segments,
+//! while any of them is unresolved hands each step to its sequence's retirement list, and the sequence
+//! stays busy until they resolve. Dropping a [`Step`] that committed nothing discards its steps.
 
 use std::{
     fmt,
@@ -23,7 +25,7 @@ use std::{
 };
 
 use crate::{
-    Backend, Batch as _, BatchId, Commit, Completion as _, Error, Queue, Result, SequenceState,
+    Backend, Batch as _, BatchId, Commit, Completion, Error, Queue, Result, SequenceState,
     ir::{Bindings, StepPlan, StepShape},
     lower::{self, Lower, LowerCx},
 };
@@ -31,8 +33,14 @@ use crate::{
 /// Shared between a sequence and its outstanding step.
 struct Inner<S: SequenceState, B: Backend> {
     staged: AtomicBool,
-    /// Steps whose batch was abandoned unresolved, kept until it resolves.
-    retiring: Mutex<Vec<(B::Completion, S::Pending)>>,
+    /// Steps abandoned while some of their batches were unresolved, kept until all of them resolve.
+    retiring: Mutex<Vec<Retired<S, B>>>,
+}
+
+/// A step kept alive behind the batches that may still use its pages.
+struct Retired<S: SequenceState, B: Backend> {
+    pending: Vec<B::Completion>,
+    _step: S::Pending,
 }
 
 /// A sequence's state with its submission boundary enforced.
@@ -82,7 +90,7 @@ impl<S: SequenceState, B: Backend> Sequence<S, B> {
             .retiring
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        retiring.retain(|(done, _)| done.poll().is_none());
+        retiring.retain(|r| r.pending.iter().any(|c| c.poll().is_none()));
         !retiring.is_empty()
     }
 
@@ -151,22 +159,33 @@ pub struct StepSequence<'a, S: SequenceState, B: Backend> {
     pub staged: &'a Staged<S, B>,
 }
 
-/// A batch being encoded and the sequences it advances.
+/// The batches being encoded and the sequences they advance.
 ///
-/// Membership is frozen once a plan is encoded, and a failed encode poisons the step, so it can only be
-/// dropped. The batch is checked by id at submission, so one swapped out through [`batch_mut`](Self::batch_mut)
-/// or [`LowerCx::batch`] is refused.
+/// Membership is frozen once encoding starts, and a failed encode poisons the step, so it can only be
+/// dropped. Every batch is checked by id when it is committed, so one swapped out through
+/// [`batch_mut`](Self::batch_mut) or [`LowerCx::batch`] is refused. (A batch smuggled out that way and
+/// committed elsewhere publishes nothing; the pages it touches stay protected by the
+/// [`in_use`](crate::DeviceBuffer::in_use) rule.)
 pub struct Step<S: SequenceState, B: Backend> {
-    batch: B::Batch,
+    /// The batch being encoded. `None` only while a segment is being committed, before its continuation
+    /// opens, so a backend with a single batch slot is never asked for a second one.
+    batch: Option<B::Batch>,
     id: BatchId,
     state: StepState,
     staged: Vec<Staged<S, B>>,
+    /// Completions of the segments committed so far.
+    segments: Vec<B::Completion>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StepState {
+    /// Nothing encoded yet.
     Staging,
+    /// A plan was rejected before anything was encoded. Encoding may be retried; submission is refused.
+    Rejected,
+    /// The whole plan is encoded.
     Encoded,
+    /// Encoding failed after it started.
     Poisoned,
 }
 
@@ -174,7 +193,14 @@ impl<S: SequenceState, B: Backend> fmt::Debug for Step<S, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Step")
             .field("staged", &self.staged)
+            .field("segments", &self.segments.len())
             .finish_non_exhaustive()
+    }
+}
+
+impl<S: SequenceState, B: Backend> Drop for Step<S, B> {
+    fn drop(&mut self) {
+        retire(&mut self.staged, &self.segments);
     }
 }
 
@@ -184,23 +210,28 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         let batch = queue.batch();
         Self {
             id: batch.id(),
-            batch,
+            batch: Some(batch),
             state: StepState::Staging,
             staged: Vec::new(),
+            segments: Vec::new(),
         }
     }
 
-    /// The batch, for encoding work outside a plan.
-    pub const fn batch_mut(&mut self) -> &mut B::Batch {
-        &mut self.batch
+    /// The batch, for encoding work outside a plan. Replacing it makes encoding and submission fail. Fails
+    /// only on a step poisoned at a segment boundary (a failed segment commit, or an `at_boundary` callback
+    /// that returned an error), which has no batch left.
+    pub fn batch_mut(&mut self) -> Result<&mut B::Batch> {
+        self.batch
+            .as_mut()
+            .ok_or_else(|| Error::InvalidConfig("step has no batch".into()))
     }
 
     /// Reserves a step of `tokens` tokens for `sequence`. Fails with [`Error::Pinned`] while the sequence
-    /// [is busy](Sequence::is_busy), and with [`Error::InvalidConfig`] once a plan has been encoded.
+    /// [is busy](Sequence::is_busy), and with [`Error::InvalidConfig`] once encoding has started.
     pub fn stage(&mut self, sequence: &mut Sequence<S, B>, tokens: usize) -> Result<()> {
-        if self.state != StepState::Staging {
+        if !matches!(self.state, StepState::Staging | StepState::Rejected) {
             return Err(Error::InvalidConfig(
-                "step membership is frozen once encoded".into(),
+                "step membership is frozen once encoding starts".into(),
             ));
         }
         if sequence.is_busy() || sequence.inner.staged.swap(true, Ordering::AcqRel) {
@@ -216,8 +247,12 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         Ok(())
     }
 
-    /// Lowers `plan` into this step's batch, once. `sequences` are the staged sequences, in staging order,
-    /// and must match the plan's [`StepShape`]. If lowering fails partway, the step is poisoned.
+    /// Lowers all of `plan` into the step's batch, once. `sequences` are the staged sequences, in staging
+    /// order, and must match the plan's [`StepShape`].
+    ///
+    /// The plan is first validated and checked against `lowerers`; if that fails, nothing is encoded, the
+    /// error is returned and encoding may be retried, but the step can't be submitted until it succeeds.
+    /// If lowering fails partway, the step is poisoned.
     pub fn encode(
         &mut self,
         plan: &StepPlan<B>,
@@ -225,12 +260,103 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         values: &mut Bindings<B>,
         sequences: &[&Sequence<S, B>],
     ) -> Result<()> {
-        if self.state != StepState::Staging {
-            return Err(Error::InvalidConfig("step already encoded".into()));
-        }
-        check_members(&self.staged, sequences.iter().copied())?;
-        check_shape(plan.shape(), &self.staged)?;
+        self.preflight(plan, lowerers, sequences, &[])?;
         self.state = StepState::Poisoned;
+        self.lower_stages(plan, 0..plan.stages().len(), lowerers, values, sequences)?;
+        self.state = StepState::Encoded;
+        Ok(())
+    }
+
+    /// Lowers all of `plan` in segments, committing to `queue` at each of `boundaries` (strictly increasing
+    /// stage indices inside the plan). After each segment is committed, `at_boundary` gets its completion
+    /// and the bindings: the host may wait on it, read results (a route) and bind values for the rest.
+    /// Each continuation waits on the segment before it, so it never runs before, or after the failure of,
+    /// the work it follows. Publication waits for every segment. Preflight and failures behave as in
+    /// [`encode`](Self::encode); a failure after the first commit poisons the step, whose committed
+    /// segments then keep the staged pages alive until they resolve.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call keeps plan, lowerers and bindings together"
+    )]
+    pub fn encode_segmented<Q: Queue<B>>(
+        &mut self,
+        queue: &Q,
+        plan: &StepPlan<B>,
+        lowerers: &impl Lower<B, S>,
+        values: &mut Bindings<B>,
+        sequences: &[&Sequence<S, B>],
+        boundaries: &[usize],
+        mut at_boundary: impl FnMut(&B::Completion, &mut Bindings<B>) -> Result<()>,
+    ) -> Result<()> {
+        self.preflight(plan, lowerers, sequences, boundaries)?;
+        self.state = StepState::Poisoned;
+        let mut start = 0;
+        for &end in boundaries {
+            self.lower_stages(plan, start..end, lowerers, values, sequences)?;
+            let done = self.commit_segment(queue)?;
+            // No batch is open while the host works at the boundary, so it can use the queue itself.
+            at_boundary(&done, values)?;
+            self.continue_after(queue, &done);
+            start = end;
+        }
+        self.lower_stages(
+            plan,
+            start..plan.stages().len(),
+            lowerers,
+            values,
+            sequences,
+        )?;
+        self.state = StepState::Encoded;
+        Ok(())
+    }
+
+    /// Checks everything that can be checked before encoding. Leaves the step retryable but unsubmittable
+    /// on failure.
+    fn preflight(
+        &mut self,
+        plan: &StepPlan<B>,
+        lowerers: &impl Lower<B, S>,
+        sequences: &[&Sequence<S, B>],
+        boundaries: &[usize],
+    ) -> Result<()> {
+        match self.state {
+            StepState::Staging | StepState::Rejected => {}
+            StepState::Encoded => return Err(Error::InvalidConfig("step already encoded".into())),
+            StepState::Poisoned => {
+                return Err(Error::InvalidConfig("step failed to encode".into()));
+            }
+        }
+        let len = plan.stages().len();
+        let outcome = check_members(&self.staged, sequences.iter().copied())
+            .and_then(|()| check_shape(plan.shape(), &self.staged))
+            .and_then(|()| lower::check(plan, lowerers))
+            .and_then(|()| {
+                let increasing = boundaries.windows(2).all(|w| w[0] < w[1]);
+                let inside = boundaries.iter().all(|&b| 0 < b && b < len);
+                if increasing && inside {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidConfig(format!(
+                        "segment boundaries {boundaries:?} don't split a {len}-stage plan"
+                    )))
+                }
+            });
+        if outcome.is_err() {
+            self.state = StepState::Rejected;
+        }
+        outcome
+    }
+
+    /// Lowers `stages` of `plan` into the current batch, refusing a batch that isn't the step's own, before
+    /// and after lowering.
+    fn lower_stages(
+        &mut self,
+        plan: &StepPlan<B>,
+        stages: std::ops::Range<usize>,
+        lowerers: &impl Lower<B, S>,
+        values: &mut Bindings<B>,
+        sequences: &[&Sequence<S, B>],
+    ) -> Result<()> {
         let members: Vec<_> = sequences
             .iter()
             .zip(&self.staged)
@@ -239,38 +365,103 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
                 staged,
             })
             .collect();
+        let batch = own_batch::<B>(&mut self.batch, self.id)?;
         lower::encode(
             plan,
+            stages,
             lowerers,
             &mut LowerCx {
                 values,
-                batch: &mut self.batch,
+                batch,
                 sequences: &members,
             },
         )?;
-        self.state = StepState::Encoded;
-        Ok(())
+        own_batch::<B>(&mut self.batch, self.id).map(|_| ())
     }
 
-    /// Commits the batch. The staged steps stay bound to its completion. Fails, without committing, if the
-    /// step is poisoned or its batch was swapped out; the staged steps are then discarded.
-    pub fn submit<Q: Queue<B>>(self, queue: &Q) -> Result<Submitted<S, B>> {
-        let Self {
-            batch,
-            id,
-            state,
-            staged,
-        } = self;
-        if state == StepState::Poisoned {
-            return Err(Error::InvalidConfig("step failed to encode".into()));
+    /// Commits the current batch as a segment. The step has no batch until [`continue_after`] opens one.
+    ///
+    /// [`continue_after`]: Self::continue_after
+    fn commit_segment<Q: Queue<B>>(&mut self, queue: &Q) -> Result<B::Completion> {
+        let batch = self.take_batch()?;
+        let done = queue.commit(batch);
+        self.segments.push(done.clone());
+        Ok(done)
+    }
+
+    /// Opens the batch that continues the step after segment `done`, waiting on it.
+    fn continue_after<Q: Queue<B>>(&mut self, queue: &Q, done: &B::Completion) {
+        let mut next = queue.batch();
+        next.wait(done);
+        self.id = next.id();
+        self.batch = Some(next);
+    }
+
+    /// Commits the last batch. The staged steps stay bound to the step's completions. Fails, without
+    /// committing, if a plan was rejected or failed to encode, or the batch was swapped out; the staged steps
+    /// are then discarded, or retired behind segments already committed.
+    pub fn submit<Q: Queue<B>>(mut self, queue: &Q) -> Result<Submitted<S, B>> {
+        match self.state {
+            StepState::Rejected => {
+                return Err(Error::InvalidConfig("step's plan was rejected".into()));
+            }
+            StepState::Poisoned => {
+                return Err(Error::InvalidConfig("step failed to encode".into()));
+            }
+            StepState::Staging | StepState::Encoded => {}
         }
-        if batch.id() != id {
-            return Err(Error::InvalidConfig("step's batch was replaced".into()));
-        }
+        let batch = self.take_batch()?;
+        // Commit before taking the earlier segments: if committing unwinds, dropping the step still
+        // retires the staged pages behind them.
+        let done = queue.commit(batch);
         Ok(Submitted {
-            done: queue.commit(batch),
-            staged,
+            segments: std::mem::take(&mut self.segments),
+            done,
+            staged: std::mem::take(&mut self.staged),
         })
+    }
+
+    /// Takes the current batch for committing. Fails if it isn't the step's own.
+    fn take_batch(&mut self) -> Result<B::Batch> {
+        own_batch::<B>(&mut self.batch, self.id)?;
+        self.batch
+            .take()
+            .ok_or_else(|| Error::InvalidConfig("step has no batch".into()))
+    }
+}
+
+/// The step's batch, if it is still the one with `id`.
+fn own_batch<B: Backend>(batch: &mut Option<B::Batch>, id: BatchId) -> Result<&mut B::Batch> {
+    match batch {
+        Some(batch) if batch.id() == id => Ok(batch),
+        Some(_) => Err(Error::InvalidConfig("step's batch was replaced".into())),
+        None => Err(Error::InvalidConfig("step has no batch".into())),
+    }
+}
+
+/// Discards `staged`, or hands each step to its sequence's retirement list while any of `pending` is
+/// unresolved.
+fn retire<S: SequenceState, B: Backend>(staged: &mut Vec<Staged<S, B>>, pending: &[B::Completion]) {
+    let unresolved: Vec<_> = pending
+        .iter()
+        .filter(|c| c.poll().is_none())
+        .cloned()
+        .collect();
+    for Staged { step, guard, .. } in staged.drain(..) {
+        if unresolved.is_empty() {
+            drop(step);
+        } else {
+            guard
+                .0
+                .retiring
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Retired {
+                    pending: unresolved.clone(),
+                    _step: step,
+                });
+        }
+        drop(guard);
     }
 }
 
@@ -316,9 +507,11 @@ fn check_members<'s, S: SequenceState + 's, B: Backend>(
     }
 }
 
-/// A committed step. Dropping it unfinished never blocks: steps whose batch hasn't resolved retire to
-/// their sequences.
+/// A committed step. Dropping it unfinished never blocks: steps whose batches haven't all resolved retire
+/// to their sequences.
 pub struct Submitted<S: SequenceState, B: Backend> {
+    /// Completions of the segments committed before the last batch.
+    segments: Vec<B::Completion>,
     done: B::Completion,
     staged: Vec<Staged<S, B>>,
 }
@@ -326,6 +519,7 @@ pub struct Submitted<S: SequenceState, B: Backend> {
 impl<S: SequenceState, B: Backend> fmt::Debug for Submitted<S, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Submitted")
+            .field("segments", &self.segments)
             .field("done", &self.done)
             .field("staged", &self.staged)
             .finish()
@@ -334,38 +528,34 @@ impl<S: SequenceState, B: Backend> fmt::Debug for Submitted<S, B> {
 
 impl<S: SequenceState, B: Backend> Drop for Submitted<S, B> {
     fn drop(&mut self) {
-        let resolved = self.done.poll().is_some();
-        for Staged { step, guard, .. } in self.staged.drain(..) {
-            if resolved {
-                drop(step);
-            } else {
-                guard
-                    .0
-                    .retiring
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((self.done.clone(), step));
-            }
-            drop(guard);
-        }
+        let pending: Vec<_> = self.completions().cloned().collect();
+        retire(&mut self.staged, &pending);
     }
 }
 
 impl<S: SequenceState, B: Backend> Submitted<S, B> {
-    /// The batch's completion.
+    /// The last batch's completion.
     pub const fn done(&self) -> &B::Completion {
         &self.done
     }
 
-    /// Waits for the batch. On success, publishes each sequence's first `accepted[i]` tokens and returns
-    /// how each was committed. On failure, discards every step and returns the failure; committed state
-    /// is unchanged. `sequences` and `accepted` follow staging order.
+    /// Completions of every segment, the last batch last.
+    pub fn completions(&self) -> impl Iterator<Item = &B::Completion> {
+        self.segments.iter().chain([&self.done])
+    }
+
+    /// Waits for every segment. On success of all, publishes each sequence's first `accepted[i]` tokens and
+    /// returns how each was committed. On any failure, discards every step and returns the first failure;
+    /// committed state is unchanged. `sequences` and `accepted` follow staging order.
     pub fn finish(
         mut self,
         sequences: &mut [&mut Sequence<S, B>],
         accepted: &[usize],
     ) -> Result<Vec<Commit>> {
-        let outcome = self.done.wait_host();
+        let outcome = self
+            .completions()
+            .map(Completion::wait_host)
+            .fold(Ok(()), Result::and);
         check_members(&self.staged, sequences.iter().map(|s| &**s))?;
         if accepted.len() != self.staged.len() {
             return Err(Error::InvalidConfig(format!(

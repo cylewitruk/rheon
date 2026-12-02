@@ -8,6 +8,7 @@
 
 pub mod arch;
 pub mod backend;
+pub mod capability;
 pub mod dtype;
 pub mod engine;
 pub mod error;
@@ -24,8 +25,8 @@ pub use backend::{Backend, Batch, BatchId, Completion, DeviceBuffer, Queue, Sign
 pub use dtype::DType;
 pub use engine::{EngineApi, TokenId};
 pub use error::{Error, Result};
-pub use experts::{ExpertKey, ExpertStore, Fill, Lease, Priority, Slot};
-pub use ops::{MoeBlock, MoeCombine, MoeExperts, PickRows, Picks, Routing};
+pub use experts::{ExpertKey, ExpertStore, Fill, Lease, Priority, Slot, SlotStatus};
+pub use ops::{CombineOrder, MoeBlock, MoeCombine, MoeExperts, PickRows, Picks, Routing};
 pub use quant::{Dense, QuantFormat};
 pub use sequence::{Sequence, Staged, Step, StepSequence, Submitted};
 pub use tensor::TensorDesc;

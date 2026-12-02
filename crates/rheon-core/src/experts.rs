@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use crate::{Backend, DeviceBuffer, Error, Result, Signal as _, TensorDesc};
+use crate::{Backend, Completion as _, DeviceBuffer, Error, Result, Signal as _, TensorDesc};
 
 /// Identifies one expert of one MoE layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -35,6 +35,19 @@ pub enum Priority {
     Demand,
     /// Predicted; served after demand reads.
     Prefetch,
+}
+
+/// What a [`Slot`] holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SlotStatus {
+    /// Never assigned.
+    Free,
+    /// Assigned; its load hasn't finished. A lease on it waits for the load.
+    Loading(ExpertKey),
+    /// Assigned and loaded.
+    Resident(ExpertKey),
+    /// Its load failed. It serves no one and can be reassigned once nothing uses it.
+    Failed(ExpertKey),
 }
 
 #[derive(Debug)]
@@ -67,9 +80,31 @@ impl<B: Backend> Slot<B> {
         self.index
     }
 
-    /// The expert currently assigned.
+    /// The expert currently assigned, whatever the state of its load.
     pub fn key(&self) -> Option<ExpertKey> {
         self.assignment.as_ref().map(|a| a.key)
+    }
+
+    /// What the slot holds. Only a successful load makes it [`Resident`](SlotStatus::Resident).
+    pub fn status(&self) -> SlotStatus {
+        match &self.assignment {
+            None => SlotStatus::Free,
+            Some(a) => match a.loaded.poll() {
+                None => SlotStatus::Loading(a.key),
+                Some(Ok(())) => SlotStatus::Resident(a.key),
+                Some(Err(_)) => SlotStatus::Failed(a.key),
+            },
+        }
+    }
+
+    /// The slot among `slots` that serves `key`: one resident with it, or one still loading it (a lease
+    /// then waits on that load). A slot whose load of `key` failed doesn't serve it, so the next request
+    /// starts a new load while earlier leases keep observing the failure.
+    pub fn serving(slots: &[Arc<Self>], key: ExpertKey) -> Option<&Arc<Self>> {
+        slots.iter().find(|s| match s.status() {
+            SlotStatus::Loading(k) | SlotStatus::Resident(k) => k == key,
+            SlotStatus::Free | SlotStatus::Failed(_) => false,
+        })
     }
 
     /// Whether a fill, a lease or a queued command still uses the slot, so it can't be reassigned.
@@ -169,11 +204,10 @@ impl<B: Backend> Lease<B> {
     }
 }
 
-/// A source of expert weights. Tiers (resident, SSD, remote peer) compose as combinator types.
+/// A source of expert weights. Tiers (resident, SSD, remote peer) compose as combinator types. A store
+/// that also takes prefetch hints implements [`Hinted`](crate::capability::Hinted).
 pub trait ExpertStore<B: Backend>: Send + Sync {
     /// Pins experts `ids` of `layer`, in the same order, starting their loads where needed. Wait on each
     /// lease's [`loaded`](Lease::loaded) completion before reading it.
     fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>>;
-    /// Hints at likely future requests, at low priority.
-    fn hint(&self, layer: u16, ids: &[u16]);
 }

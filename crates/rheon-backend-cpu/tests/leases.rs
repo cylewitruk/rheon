@@ -6,7 +6,8 @@ use std::{assert_matches, sync::Arc};
 use rheon_backend_cpu::{Backend, Buffer, ResidentStore};
 use rheon_core::{
     Backend as _, Batch as _, Completion as _, DType, Error, ExpertKey, ExpertStore as _,
-    MoeCombine as _, PickRows, Priority, Queue as _, Routing, Signal as _, Slot, TensorDesc,
+    MoeCombine as _, PickRows, Priority, Queue as _, Routing, Signal as _, Slot, SlotStatus,
+    TensorDesc,
 };
 
 const fn key(expert: u16) -> ExpertKey {
@@ -14,7 +15,11 @@ const fn key(expert: u16) -> ExpertKey {
 }
 
 fn slot() -> Arc<Slot<Backend>> {
-    Slot::new(&Backend::new(), 0, &TensorDesc::new(DType::F32, [2])).unwrap()
+    slot_at(0)
+}
+
+fn slot_at(index: u32) -> Arc<Slot<Backend>> {
+    Slot::new(&Backend::new(), index, &TensorDesc::new(DType::F32, [2])).unwrap()
 }
 
 /// Assigns `slot` to `expert` and finishes the load at once.
@@ -72,6 +77,7 @@ fn queued_reader_pins_the_slot_after_its_lease_drops() {
     let route = Routing {
         ids: vec![1],
         weights: vec![1.0],
+        ..Routing::default()
     };
     let rows = [PickRows {
         positions: &[0],
@@ -191,4 +197,45 @@ fn failed_load_fails_its_reader_and_still_unpins() {
     fill.finish(Err(Error::Backend("checksum mismatch".into())));
     assert_matches!(done.wait_host(), Err(Error::Upstream(_)));
     assert!(!Slot::is_busy(&slot));
+}
+
+#[test]
+fn loading_slot_serves_a_waiting_lease_but_is_not_resident() {
+    let mut slots = vec![slot_at(0)];
+    let fill = Slot::assign(&mut slots[0], key(1), &Backend::new()).unwrap();
+    assert_eq!(slots[0].status(), SlotStatus::Loading(key(1)));
+
+    let lease = Slot::lease(Slot::serving(&slots, key(1)).unwrap()).unwrap();
+    assert!(lease.loaded().poll().is_none());
+
+    fill.finish(Ok(()));
+    assert_eq!(slots[0].status(), SlotStatus::Resident(key(1)));
+    lease.loaded().wait_host().unwrap();
+}
+
+#[test]
+fn failed_load_serves_no_one_and_a_retry_loads_afresh() {
+    let backend = Backend::new();
+    let mut slots = vec![slot_at(0), slot_at(1)];
+    let fill = Slot::assign(&mut slots[0], key(1), &backend).unwrap();
+    let early = Slot::lease(&slots[0]).unwrap();
+    fill.finish(Err(Error::Backend("read failed".into())));
+
+    assert_eq!(slots[0].status(), SlotStatus::Failed(key(1)));
+    assert!(Slot::serving(&slots, key(1)).is_none());
+
+    // The early lease still pins slot 0, so the retry takes slot 1 and succeeds.
+    assert_matches!(
+        Slot::assign(&mut slots[0], key(1), &backend),
+        Err(Error::Pinned)
+    );
+    load(&mut slots[1], 1);
+    let retry = Slot::lease(Slot::serving(&slots, key(1)).unwrap()).unwrap();
+    retry.loaded().wait_host().unwrap();
+    assert_matches!(early.loaded().wait_host(), Err(Error::Upstream(_)));
+
+    // Once nothing uses it, the failed slot is free to take another expert.
+    drop(early);
+    load(&mut slots[0], 2);
+    assert_eq!(slots[0].status(), SlotStatus::Resident(key(2)));
 }

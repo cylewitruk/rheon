@@ -12,6 +12,10 @@ use rheon_plan::Pass;
 /// Appends a router stage for `layer`.
 struct AddRouter(u16);
 impl<B: rheon_core::Backend> Pass<B> for AddRouter {
+    type Lower<'a> = ();
+
+    fn lowerer(&self) -> Self::Lower<'_> {}
+
     fn run(&self, plan: &mut StepPlan<B>) -> Result<()> {
         let x = plan.input(ValueKind::Activation);
         let route = plan.value(ValueKind::Route);
@@ -23,6 +27,13 @@ impl<B: rheon_core::Backend> Pass<B> for AddRouter {
 /// Counts runs.
 struct Count<'a>(&'a AtomicUsize);
 impl<B: rheon_core::Backend> Pass<B> for Count<'_> {
+    type Lower<'a>
+        = ()
+    where
+        Self: 'a;
+
+    fn lowerer(&self) -> Self::Lower<'_> {}
+
     fn run(&self, _: &mut StepPlan<B>) -> Result<()> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Ok(())

@@ -1,9 +1,17 @@
 //! Sequence submission boundary: a step's state is bound to the batch that encodes it, publishes only when
 //! that batch succeeds, never blocks on cancellation, and runs one at a time per sequence.
 
-use std::{assert_matches, sync::Arc};
+use std::{
+    assert_matches,
+    cell::Cell,
+    panic::{self, AssertUnwindSafe},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    },
+};
 
-use rheon_backend_cpu::{Backend, Buffer, Queue};
+use rheon_backend_cpu::{Backend, Buffer, Completion, Queue};
 use rheon_core::{
     Backend as _, Batch as _, Commit, Completion as _, Error, Queue as _, Result, SequenceState,
     Signal as _, Step,
@@ -72,7 +80,7 @@ fn gated(
 ) -> (rheon_backend_cpu::Signal, Step<Kv, Backend>) {
     let (signal, gate) = Backend::new().host_completion().unwrap();
     let mut step = Step::new(queue);
-    step.batch_mut().wait(&gate);
+    step.batch_mut().unwrap().wait(&gate);
     step.stage(seq, tokens).unwrap();
     (signal, step)
 }
@@ -130,7 +138,10 @@ fn cancelling_does_not_block_and_keeps_pages_until_the_batch_resolves() {
     let mut seq = Sequence::new(Kv::default());
     let (signal, mut step) = gated(&queue, &mut seq, 2);
     let mut out = Buffer::from_f32s(&[0.0]);
-    step.batch_mut().write_f32s(&mut out, vec![1.0]).unwrap();
+    step.batch_mut()
+        .unwrap()
+        .write_f32s(&mut out, vec![1.0])
+        .unwrap();
     let submitted = step.submit(&queue).unwrap();
     let done = submitted.done().clone();
 
@@ -235,23 +246,29 @@ struct Recorder {
 }
 
 impl Lower<Backend, Kv> for Recorder {
-    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, Kv>) -> Result<bool> {
-        if stage.block != Block::Embed {
-            return Ok(false);
-        }
+    fn owns(&self, block: &Block) -> bool {
+        *block == Block::Embed
+    }
+
+    fn lower(&self, _stage: &Stage, cx: &mut LowerCx<'_, Backend, Kv>) -> Result<()> {
         let mut out = Buffer::from_f32s(&[0.0]);
         cx.batch.write_f32s(&mut out, vec![1.0])?;
         if self.fail {
             return Err(Error::Backend("lowering failed".into()));
         }
-        Ok(true)
+        Ok(())
     }
 }
 
 /// A decode plan for `sequences` sequences with two embed stages.
 fn plan(sequences: usize) -> StepPlan<Backend> {
+    plan_with(sequences, 2)
+}
+
+/// A decode plan for `sequences` sequences with `stages` embed stages.
+fn plan_with(sequences: usize, stages: usize) -> StepPlan<Backend> {
     let mut plan = StepPlan::new(StepShape::Decode { sequences });
-    for _ in 0..2 {
+    for _ in 0..stages {
         let tokens = plan.input(ValueKind::Tokens);
         let h = plan.value(ValueKind::Activation);
         plan.push(Block::Embed, Lane::Gpu, [tokens], [h]);
@@ -276,7 +293,7 @@ fn swapped_out_batch_is_refused_and_nothing_publishes() {
     let mut step = Step::new(&queue);
     step.stage(&mut seq, 1).unwrap();
     encode(&mut step, &[&seq], 1, false).unwrap();
-    let real = std::mem::replace(step.batch_mut(), queue.batch());
+    let real = std::mem::replace(step.batch_mut().unwrap(), queue.batch());
     assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
     drop(real);
     assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
@@ -323,4 +340,336 @@ fn failed_encode_poisons_the_step() {
     assert_matches!(encode(&mut step, &[&seq], 1, true), Err(Error::Backend(_)));
     assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
     assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
+}
+
+#[test]
+fn missing_lowerer_is_found_before_anything_is_encoded() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let mut step = Step::new(&queue);
+    step.stage(&mut seq, 1).unwrap();
+    let plan = plan(1);
+    assert_matches!(
+        step.encode(&plan, &(), &mut Bindings::new(&plan), &[&seq]),
+        Err(Error::Unsupported("embed"))
+    );
+    // Nothing was encoded, so the step isn't poisoned.
+    encode(&mut step, &[&seq], 1, false).unwrap();
+    step.submit(&queue)
+        .unwrap()
+        .finish(&mut [&mut seq], &[1])
+        .unwrap();
+}
+
+/// Lowers `Embed` stages like [`Recorder`], making the `n`th stage it lowers wait on `gates[n]` first.
+struct Gates {
+    gates: Vec<Completion>,
+    next: Cell<usize>,
+}
+
+impl Gates {
+    fn new(gates: impl IntoIterator<Item = Completion>) -> Self {
+        Self {
+            gates: gates.into_iter().collect(),
+            next: Cell::new(0),
+        }
+    }
+}
+
+impl Lower<Backend, Kv> for Gates {
+    fn owns(&self, block: &Block) -> bool {
+        *block == Block::Embed
+    }
+
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, Kv>) -> Result<()> {
+        let n = self.next.replace(self.next.get() + 1);
+        if let Some(gate) = self.gates.get(n) {
+            cx.batch.wait(gate);
+        }
+        Recorder { fail: false }.lower(stage, cx)
+    }
+}
+
+/// A host completion, with its signal.
+fn gate() -> (rheon_backend_cpu::Signal, Completion) {
+    Backend::new().host_completion().unwrap()
+}
+
+/// Encodes `plan` for `seq` (one token) in segments at `boundaries`, the stages gated as `lowerer` says,
+/// returning the step and each committed segment's completion.
+fn segmented<Q: rheon_core::Queue<Backend>>(
+    queue: &Q,
+    seq: &mut Sequence,
+    plan: &StepPlan<Backend>,
+    lowerer: &Gates,
+    boundaries: &[usize],
+) -> (Step<Kv, Backend>, Vec<Completion>) {
+    let mut step = Step::new(queue);
+    step.stage(seq, 1).unwrap();
+    let mut segments = Vec::new();
+    step.encode_segmented(
+        queue,
+        plan,
+        lowerer,
+        &mut Bindings::new(plan),
+        &[&*seq],
+        boundaries,
+        |done, _values| {
+            segments.push(done.clone());
+            Ok(())
+        },
+    )
+    .unwrap();
+    (step, segments)
+}
+
+#[test]
+fn segments_publish_only_after_the_last_one() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let (signal, gate) = gate();
+    let plan = plan(1);
+    let (step, segments) = segmented(&queue, &mut seq, &plan, &Gates::new([gate]), &[1]);
+    assert_eq!(segments.len(), 1);
+    assert!(segments[0].poll().is_none());
+
+    let submitted = step.submit(&queue).unwrap();
+    assert_eq!(submitted.completions().count(), 2);
+    assert_eq!(seq.position(), 0);
+
+    signal.complete(Ok(()));
+    assert_eq!(
+        submitted.finish(&mut [&mut seq], &[1]).unwrap(),
+        [Commit::Truncated]
+    );
+    assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (1, false, 0));
+}
+
+#[test]
+fn continuation_never_runs_after_a_failed_segment_even_on_another_queue() {
+    let (first, second) = (queue(), queue());
+    let mut seq = Sequence::new(Kv::default());
+    let (signal, gate) = gate();
+    let plan = plan(1);
+    let (mut step, _) = segmented(&first, &mut seq, &plan, &Gates::new([gate]), &[1]);
+    let mut sentinel = Buffer::from_f32s(&[0.0]);
+    step.batch_mut()
+        .unwrap()
+        .write_f32s(&mut sentinel, vec![1.0])
+        .unwrap();
+    let submitted = step.submit(&second).unwrap();
+
+    signal.complete(Err(Error::Backend("route read failed".into())));
+    assert_matches!(
+        submitted.finish(&mut [&mut seq], &[1]),
+        Err(Error::Upstream(_))
+    );
+    assert_eq!(sentinel.to_f32s(), [0.0]);
+    assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
+}
+
+#[test]
+fn step_dropped_between_segments_keeps_pages_until_every_segment_resolves() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let ((first_signal, first_gate), (second_signal, second_gate)) = (gate(), gate());
+    let plan = plan_with(1, 3);
+    let lowerer = Gates::new([first_gate, second_gate]);
+    let (step, segments) = segmented(&queue, &mut seq, &plan, &lowerer, &[1, 2]);
+    assert_eq!(segments.len(), 2);
+
+    // Cancelled between segments: dropping must not wait for the committed ones.
+    drop(step);
+    assert!(seq.is_busy());
+    assert_matches!(Step::new(&queue).stage(&mut seq, 1), Err(Error::Pinned));
+
+    first_signal.complete(Ok(()));
+    segments[0].wait_host().unwrap();
+    assert!(seq.is_busy());
+    assert_eq!(pages(&seq), 1);
+
+    second_signal.complete(Ok(()));
+    segments[1].wait_host().unwrap();
+    assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
+}
+
+#[test]
+fn rejected_plan_can_be_retried_but_not_submitted() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let plan = plan(1);
+
+    let mut step = Step::new(&queue);
+    step.stage(&mut seq, 1).unwrap();
+    assert_matches!(
+        step.encode(&plan, &(), &mut Bindings::new(&plan), &[&seq]),
+        Err(Error::Unsupported("embed"))
+    );
+    assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
+    assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
+
+    let mut step = Step::new(&queue);
+    step.stage(&mut seq, 1).unwrap();
+    for boundaries in [&[0][..], &[2], &[1, 1]] {
+        assert_matches!(
+            step.encode_segmented(
+                &queue,
+                &plan,
+                &Recorder { fail: false },
+                &mut Bindings::new(&plan),
+                &[&seq],
+                boundaries,
+                |_, _| Ok(()),
+            ),
+            Err(Error::InvalidConfig(_))
+        );
+    }
+    encode(&mut step, &[&seq], 1, false).unwrap();
+    step.submit(&queue)
+        .unwrap()
+        .finish(&mut [&mut seq], &[1])
+        .unwrap();
+}
+
+/// Owns nothing; lowering anything is a bug.
+struct NotMine;
+
+impl Lower<Backend, Kv> for NotMine {
+    fn owns(&self, _block: &Block) -> bool {
+        false
+    }
+
+    fn lower(&self, _stage: &Stage, _cx: &mut LowerCx<'_, Backend, Kv>) -> Result<()> {
+        unreachable!("only owners are asked to lower")
+    }
+}
+
+#[test]
+fn only_the_owner_lowers_a_stage() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let plan = plan(1);
+    let mut step = Step::new(&queue);
+    step.stage(&mut seq, 1).unwrap();
+    step.encode(
+        &plan,
+        &(NotMine, Recorder { fail: false }),
+        &mut Bindings::new(&plan),
+        &[&seq],
+    )
+    .unwrap();
+    step.submit(&queue)
+        .unwrap()
+        .finish(&mut [&mut seq], &[1])
+        .unwrap();
+}
+
+/// A queue whose commits panic after the first `allowed`.
+struct PanicsOnCommit {
+    inner: Queue,
+    allowed: usize,
+    commits: AtomicUsize,
+}
+
+impl rheon_core::Queue<Backend> for PanicsOnCommit {
+    fn batch(&self) -> rheon_backend_cpu::Batch {
+        self.inner.batch()
+    }
+
+    fn commit(&self, batch: rheon_backend_cpu::Batch) -> Completion {
+        assert!(
+            self.commits.fetch_add(1, AtomicOrdering::Relaxed) < self.allowed,
+            "commit failed"
+        );
+        self.inner.commit(batch)
+    }
+}
+
+#[test]
+fn a_final_commit_that_panics_keeps_pages_behind_earlier_segments() {
+    let queue = PanicsOnCommit {
+        inner: queue(),
+        allowed: 1,
+        commits: AtomicUsize::new(0),
+    };
+    let mut seq = Sequence::new(Kv::default());
+    let (signal, gate) = gate();
+    let plan = plan(1);
+    let (step, segments) = segmented(&queue, &mut seq, &plan, &Gates::new([gate]), &[1]);
+
+    let submitted = panic::catch_unwind(AssertUnwindSafe(|| step.submit(&queue)));
+    assert!(submitted.is_err());
+    assert!(seq.is_busy());
+    assert_eq!(pages(&seq), 1);
+
+    signal.complete(Ok(()));
+    segments[0].wait_host().unwrap();
+    assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
+}
+
+#[test]
+fn encoding_into_a_swapped_batch_is_refused_even_if_swapped_back() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let mut step = Step::new(&queue);
+    step.stage(&mut seq, 1).unwrap();
+    let original = std::mem::replace(step.batch_mut().unwrap(), queue.batch());
+    assert_matches!(
+        encode(&mut step, &[&seq], 1, false),
+        Err(Error::InvalidConfig(_))
+    );
+    // Restoring the empty original doesn't make the step submittable: nothing was encoded into it.
+    *step.batch_mut().unwrap() = original;
+    assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
+    assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
+}
+
+/// A queue with a single batch slot: asking for a batch while one is open would block, so it panics.
+struct OneSlot {
+    inner: Queue,
+    open: AtomicUsize,
+}
+
+impl rheon_core::Queue<Backend> for OneSlot {
+    fn batch(&self) -> rheon_backend_cpu::Batch {
+        assert_eq!(
+            self.open.fetch_add(1, AtomicOrdering::Relaxed),
+            0,
+            "a second open batch would block"
+        );
+        self.inner.batch()
+    }
+
+    fn commit(&self, batch: rheon_backend_cpu::Batch) -> Completion {
+        self.open.fetch_sub(1, AtomicOrdering::Relaxed);
+        self.inner.commit(batch)
+    }
+}
+
+#[test]
+fn a_step_never_holds_two_open_batches() {
+    let queue = OneSlot {
+        inner: queue(),
+        open: AtomicUsize::new(0),
+    };
+    let mut seq = Sequence::new(Kv::default());
+    let plan = plan_with(1, 3);
+    let mut step = Step::new(&queue);
+    step.stage(&mut seq, 1).unwrap();
+    step.encode_segmented(
+        &queue,
+        &plan,
+        &Recorder { fail: false },
+        &mut Bindings::new(&plan),
+        &[&seq],
+        &[1, 2],
+        // The host uses the queue itself at each boundary, as an expert upload would.
+        |_, _| queue.commit(queue.batch()).wait_host(),
+    )
+    .unwrap();
+    step.submit(&queue)
+        .unwrap()
+        .finish(&mut [&mut seq], &[1])
+        .unwrap();
+    assert_eq!(seq.position(), 1);
 }

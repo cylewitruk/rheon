@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 
 use crate::{
     Backend, Result,
-    ir::{PlanCtx, Stage, StepPlan, StepShape},
+    ir::{Block, PlanCtx, Stage, StepPlan, StepShape},
     lower::LowerCx,
 };
 
@@ -14,7 +14,7 @@ use crate::{
 /// Op-family bounds go on the impl (`impl<B: MoeBlock<Q>> Architecture<B> for Glm5Next`), so lowering is
 /// statically bounded and an unsupported backend fails to compile. Blocks inserted by plan passes
 /// (dispatch, exchange, combine) are lowered by the crates that own those passes; see
-/// [`Lower`](crate::lower::Lower).
+/// [`Lower`](crate::lower::Lower) and [`Arch`](crate::lower::Arch).
 pub trait Architecture<B: Backend>: Sized + Send + Sync {
     /// Model configuration, as found in the model directory.
     type Config: DeserializeOwned;
@@ -24,8 +24,11 @@ pub trait Architecture<B: Backend>: Sized + Send + Sync {
     /// Builds the plan for `shape`.
     fn plan(cfg: &Self::Config, shape: StepShape, ctx: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>>;
 
-    /// Encodes `stage` if it is one of this architecture's blocks; returns `false` otherwise.
-    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<bool>;
+    /// Whether `block` is one of this architecture's blocks.
+    fn owns(&self, block: &Block) -> bool;
+
+    /// Encodes `stage`. Only called for a block this architecture [owns](Self::owns).
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<()>;
 }
 
 /// How a published step kept its accepted tokens.

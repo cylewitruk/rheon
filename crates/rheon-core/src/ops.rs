@@ -8,16 +8,26 @@
 
 use crate::{Backend, DType, DeviceBuffer as _, Error, Lease, QuantFormat, Result, TensorDesc};
 
-/// Top-k routing for one token, in pick order.
-///
-/// Combination order is fixed for exactness: contributions are added in ascending expert id, ties by pick
-/// position, as GLM-5's arithmetic contract requires. The router breaks score ties by lower expert id.
+/// The order in which [`MoeCombine`] adds per-pick contributions. Part of an architecture's arithmetic
+/// contract: changing it changes floating-point association.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CombineOrder {
+    /// Ascending expert id, ties by pick position (GLM-5's contract).
+    #[default]
+    ExpertId,
+    /// Pick order.
+    Pick,
+}
+
+/// Top-k routing for one token, in pick order, with the combine order its architecture requires.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Routing {
     /// Selected expert ids.
     pub ids: Vec<u16>,
     /// Combine weight per pick.
     pub weights: Vec<f32>,
+    /// Order in which contributions are added; set by the architecture that produced the route.
+    pub order: CombineOrder,
 }
 
 impl Routing {
@@ -26,10 +36,13 @@ impl Routing {
         self.ids.len()
     }
 
-    /// Pick positions in combination order: ascending expert id, ties by position.
+    /// Pick positions in [combination order](Self::order).
     pub fn combine_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.picks()).collect();
-        order.sort_by_key(|&i| (self.ids[i], i));
+        match self.order {
+            CombineOrder::ExpertId => order.sort_by_key(|&i| (self.ids[i], i)),
+            CombineOrder::Pick => {}
+        }
         order
     }
 
@@ -143,5 +156,33 @@ pub trait MoeBlock<Q: QuantFormat>: MoeExperts<Q> + MoeCombine {
             }],
             out,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route(order: CombineOrder) -> Routing {
+        Routing {
+            ids: vec![7, 2, 7, 1],
+            weights: vec![0.25; 4],
+            order,
+        }
+    }
+
+    #[test]
+    fn expert_id_order_sorts_by_id_then_pick() {
+        assert_eq!(route(CombineOrder::ExpertId).combine_order(), [3, 1, 0, 2]);
+    }
+
+    #[test]
+    fn pick_order_keeps_picks_as_routed() {
+        assert_eq!(route(CombineOrder::Pick).combine_order(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn default_order_is_expert_id() {
+        assert_eq!(Routing::default().order, CombineOrder::ExpertId);
     }
 }

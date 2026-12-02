@@ -11,7 +11,7 @@ use rheon_core::{
     MoeBlock as _, MoeCombine as _, MoeExperts as _, PickRows, Picks, Priority, Result, Routing,
     Sequence, SequenceState, Step,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueKind},
-    lower::{Lower, LowerCx},
+    lower::{Arch, Lower, LowerCx},
 };
 use rheon_plan::Pass;
 
@@ -65,9 +65,13 @@ impl Architecture<Backend> for Model {
         Ok(plan)
     }
 
-    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, ()>) -> Result<bool> {
+    fn owns(&self, block: &Block) -> bool {
+        matches!(block, Block::Moe { .. })
+    }
+
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, ()>) -> Result<()> {
         let Block::Moe { layer } = stage.block else {
-            return Ok(false);
+            unreachable!("owns only Moe");
         };
         let [x, route] = stage.inputs[..] else {
             unreachable!("validated");
@@ -77,8 +81,7 @@ impl Architecture<Backend> for Model {
         let x = cx.values.buffer(x)?;
         let mut out = zeroed(x.byte_len());
         Backend.moe_block(cx.batch, x, route, leases, &mut out)?;
-        cx.values.bind(stage.outputs[0], Bound::Buffer(out))?;
-        Ok(true)
+        cx.values.bind(stage.outputs[0], Bound::Buffer(out))
     }
 }
 
@@ -91,6 +94,12 @@ struct ExpertParallel {
 }
 
 impl<B: rheon_core::Backend> Pass<B> for ExpertParallel {
+    type Lower<'a> = &'a Self;
+
+    fn lowerer(&self) -> Self::Lower<'_> {
+        self
+    }
+
     fn run(&self, plan: &mut StepPlan<B>) -> Result<()> {
         let mut at = 0;
         while at < plan.stages().len() {
@@ -160,7 +169,17 @@ fn run_experts<S: SequenceState>(
 }
 
 impl<S: SequenceState> Lower<Backend, S> for ExpertParallel {
-    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, S>) -> Result<bool> {
+    fn owns(&self, block: &Block) -> bool {
+        matches!(
+            block,
+            Block::Dispatch { .. }
+                | Block::MoeLocal { .. }
+                | Block::Exchange { .. }
+                | Block::Combine { .. }
+        )
+    }
+
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, S>) -> Result<()> {
         match stage.block {
             Block::Dispatch { .. } => {
                 let route = cx.values.route(stage.inputs[0])?;
@@ -193,9 +212,9 @@ impl<S: SequenceState> Lower<Backend, S> for ExpertParallel {
                 Backend.moe_combine(cx.batch, route, &parts, &mut out)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(out))?;
             }
-            _ => return Ok(false),
+            _ => unreachable!("owns only the blocks it inserts"),
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -229,6 +248,7 @@ fn run(plan: &StepPlan<Backend>, lowerers: &impl Lower<Backend, ()>) -> Result<V
         Bound::Route(Routing {
             ids: vec![6, 1, 3, 4],
             weights: vec![0.4, 0.3, 0.2, 0.1],
+            ..Routing::default()
         }),
     )?;
     let mut sequence = Sequence::<(), Backend>::new(());
@@ -275,12 +295,17 @@ fn two_rank_rewrite_overlaps_local_experts_with_exchange() {
 #[test]
 fn two_rank_plan_matches_single_rank_bitwise() {
     let model = model();
-    let single = run(&decode_plan(), &(&model,)).unwrap();
+    let single = run(&decode_plan(), &(Arch(&model),)).unwrap();
 
-    let ep = expert_parallel();
+    // Composing passes composes the lowerers for the blocks they insert.
+    let passes = ((), expert_parallel());
     let mut plan = decode_plan();
-    ep.run(&mut plan).unwrap();
-    let split = run(&plan, &(&model, ep)).unwrap();
+    passes.run(&mut plan).unwrap();
+    let split = run(
+        &plan,
+        &(Arch(&model), rheon_plan::lowerer::<Backend, (), _>(&passes)),
+    )
+    .unwrap();
 
     assert!(single.iter().any(|v| *v != 0.0));
     assert_eq!(
@@ -294,7 +319,7 @@ fn stage_without_a_lowerer_is_rejected() {
     let mut plan = decode_plan();
     expert_parallel().run(&mut plan).unwrap();
     assert_matches!(
-        run(&plan, &(&model(),)),
+        run(&plan, &(Arch(&model()),)),
         Err(Error::Unsupported("dispatch"))
     );
 }

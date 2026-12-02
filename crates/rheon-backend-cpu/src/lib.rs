@@ -552,7 +552,7 @@ impl ExpertStore<Backend> for ResidentStore {
         let mut leases = Vec::with_capacity(ids.len());
         for &expert in ids {
             let key = ExpertKey { layer, expert };
-            if let Some(hit) = slots.iter().find(|s| s.key() == Some(key)) {
+            if let Some(hit) = Slot::serving(&slots, key) {
                 leases.push(Slot::lease(hit)?);
                 continue;
             }
@@ -572,8 +572,6 @@ impl ExpertStore<Backend> for ResidentStore {
         }
         Ok(leases)
     }
-
-    fn hint(&self, _layer: u16, _ids: &[u16]) {}
 }
 
 #[cfg(test)]
