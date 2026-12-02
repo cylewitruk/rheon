@@ -216,7 +216,7 @@ All crates are named `rheon-*`. The `rheon` facade re-exports them behind cargo 
 | Layer | Crates | Notes |
 | ---- | ---- | ---- |
 | Core | `core` (dtypes, tensor descriptors, errors, block-level step IR, all traits), `plan` (plan passes only) | No heavy dependencies. The IR lives in core because `Architecture::plan` returns it |
-| Backends | `backend-cpu` (reference and tests), `backend-metal` (objc2-metal, vendored MLX kernels plus our own fused kernels, `MTLSharedEvent`), `backend-cuda` (cudarc; Phase 6) | A `backend-mlx` bootstrap path is an open question |
+| Backends | `backend-cpu` (reference and tests), `backend-metal` (objc2-metal, vendored MLX kernels plus our own fused kernels, `MTLSharedEvent`; see [Metal backend](#metal-backend)), `backend-cuda` (cudarc; Phase 6) | No `backend-mlx`: MLX's runtime stays out of rheon |
 | Quantization | `quant-mlx` (affine, mxfp), `quant-gguf`, `quant-nvfp4` | |
 | Weights | `weights-safetensors` (memmap2), `weights-gguf`, `repack` (aligned expert records) | |
 | Layers | `layers-attn` (GQA, MLA, DSA), `layers-ssm` (KDA, GDN, Mamba), `layers-moe` (router variants, combine), `layers-mtp` | Default compositions per op family |
@@ -483,6 +483,37 @@ let engine = rheon::Engine::builder()
 
 The same code runs on one host (a one-host `Topology` and `transport-inproc` or no cluster at all) or many.
 
+## Metal backend
+
+`backend-metal` binds Metal through `objc2-metal` and runs MLX's kernels, vendored, plus the reference's custom
+kernels, ported. A binding brings no numerical advantage; bitwise parity comes from reproducing the reference's
+actual dispatch and arithmetic:
+
+- **Pin the dispatch recipe with the shaders.** For each kernel: the upstream MLX commit (starting from the
+  version the reference pins), headers, generated entry point, template arguments, typed function constants,
+  grid and threadgroup sizes, dtypes, strides and offsets. MLX's choice between kernel variants (for example
+  quantized matrix-vector versus matrix-matrix, and an extra reduction dispatch on some paths) depends on GPU
+  architecture and dimensions; where the reference deliberately keeps single-row arithmetic across several rows,
+  rheon follows the reference, not MLX's selector for the physical batch width.
+- **Port custom kernels with their launch contract.** A custom kernel's source is only its body: the helpers MLX
+  prepends, the shape and stride arguments it supplies, contiguous copies, output initialization and a grid
+  measured in threads are part of it. Fusion boundaries, BF16 rounding points, precise intrinsics and
+  fused-multiply-add behavior are preserved.
+- **Match the compilation path.** MLX compiles its kernels offline without fast math; runtime compilation picks
+  math mode and language version by OS. Each qualification records the Metal compiler, SDK, deployment target,
+  OS build and GPU family, and checks offline (`.metallib`) and runtime-compiled kernels separately against raw
+  output bytes. A `.metallib` is still compiled again for the device.
+- **Oracles.** The reference prototype, run out of process at its pinned versions, is the test oracle; no
+  `backend-mlx` is built. A first A/B can load the reference build's own `.metallib` where it exports the needed
+  function, which separates Rust dispatch errors from compiler differences.
+- **Tracking upstream.** Vendored MLX sources are updated by explicit commit-to-commit diffs, each followed by a
+  fixture rerun.
+- **Other crates.** `mlx-native` (Metal compute in Rust, with shaders derived from MLX, candle and llama.cpp) is a
+  reference for ideas and possibly for individual kernels, not a dependency: its routing, fusion and precision
+  choices would each need qualifying.
+- **Notices.** MLX's MIT notice ships in source and binary distributions. Ported kernels keep their own notices,
+  checked per file (including generated headers); a modified Apache-2.0 file is marked as modified.
+
 ## Execution model
 
 - **Plan reuse.** Plans are built and validated once per shape. How much lowering can be replayed per token is
@@ -731,8 +762,8 @@ came from.
 1. **Abstraction against fusion.** Speed comes from fusing across module boundaries. Keep plan blocks coarse
    and resist turning the IR into a general compiler.
 2. **Bit parity without MLX's runtime.** `backend-metal`'s vendored MLX kernels must reproduce the reference's
-   dispatch, tiling and reduction order exactly. Per-layer fixtures find drift early; a `backend-mlx` bootstrap
-   path is the fallback ([Open questions](#open-questions)).
+   dispatch, tiling, reduction order and compilation exactly ([Metal backend](#metal-backend)). Per-layer
+   fixtures and the out-of-process oracle find drift early.
 3. **Metal kernel engineering** for MLA/DSA, KDA and quantized MoE is the largest single effort.
 4. **RDMA is a dependency.** Verbs bindings and the channel belong to `librdma-rs` and `jaccl-rs`, and rheon
    pins their released versions. Apple RDMA offers UC queue pairs with `IBV_WR_SEND` only; that constraint lives
@@ -751,10 +782,9 @@ came from.
 
 ## Open questions
 
-- A `backend-mlx` bootstrap path for early parity, or vendored MLX kernels in `backend-metal` from the start?
 - Placement: derive expert ownership and sequence assignment from the `Topology`'s measured rates, or take them as
   given at first?
-- MLX version pin, and how `backend-metal` vendors MLX kernels without falling behind upstream.
+- Offline `.metallib` or runtime compilation as the shipped path, once both are qualified.
 - Repacked record format: alignment, manifest schema, checksum algorithm.
 - Checkpoint format and its versioning.
 - Async runtime for `serve` (tokio is the assumption), kept out of the data plane.
