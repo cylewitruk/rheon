@@ -1,7 +1,7 @@
 //! Activation element types.
 
 use half::bf16;
-use rheon_core::{DType, Error, Result, backend::DeviceBuffer as _};
+use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 
 use crate::Buffer;
 
@@ -21,10 +21,10 @@ impl Element {
         }
     }
 
-    const fn size(self) -> usize {
+    const fn dtype(self) -> DType {
         match self {
-            Self::F32 => 4,
-            Self::Bf16 => 2,
+            Self::F32 => DType::F32,
+            Self::Bf16 => DType::BF16,
         }
     }
 
@@ -56,14 +56,7 @@ impl Element {
 
     /// Rows of `width` values in `buffer`. Fails unless they fill it and there is at least one.
     pub fn rows(self, buffer: &Buffer, width: usize) -> Result<usize> {
-        let len = buffer.byte_len();
-        let row = width.checked_mul(self.size()).unwrap_or(0);
-        match len.checked_div(row) {
-            Some(rows) if rows > 0 && rows * row == len => Ok(rows),
-            _ => Err(Error::Shape(format!(
-                "{len} bytes don't hold rows of {width} {self:?}"
-            ))),
-        }
+        TensorDesc::count_rows(self.dtype(), width, buffer.byte_len())
     }
 }
 

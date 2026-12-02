@@ -1,0 +1,16 @@
+# MLX kernels
+
+Headers from [MLX](https://github.com/ml-explore/mlx) 0.32.4, commit `36969c094354086e15d2a327a9c50feb20b9cf11`, directory
+`mlx/backend/metal/kernels`. The files are unmodified; `SHA256SUMS` lists them, and a test checks it. MLX's license is in
+`LICENSE`. It is part of every shader source that rheon compiles, so it also ships in binaries.
+
+To update, copy the same files from another release, update the version, commit and checksums here, and run the byte
+fixtures again.
+
+rheon applies two small patches when it loads `quantized.h` (`PATCHES` in `src/kernels.rs`), where the code isn't defined.
+Neither changes an answer:
+
+- `qmv_impl`, with outputs that aren't a multiple of 4, has two SIMD groups write the same values to the same places. Now
+  each output has one writer.
+- `qvm_impl`, with inputs that aren't a multiple of 32, gives lanes without an input uninitialized weights, then multiplies
+  them by zero. Now they start at zero.

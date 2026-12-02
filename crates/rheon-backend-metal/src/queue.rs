@@ -24,18 +24,22 @@ use rheon_core::{
 };
 
 use crate::{
-    Backend, Buffer, Completion, Signal,
+    Backend, Batch, Buffer, Completion, Signal,
     access::{self, Use, User},
+    dispatch::Dispatch,
     memory::{Allocation, Grant},
     order::{Order, Owner},
     unwind,
 };
 
 /// The batch's leases, pinned until it resolves.
-type Leases = Vec<Lease<Backend>>;
+pub type Leases = Vec<Lease<Backend>>;
 
 /// A recorded command.
-enum Command {
+pub enum Command {
+    /// A kernel launch.
+    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
+    Dispatch(Dispatch),
     /// Copies one allocation to another of the same size.
     Copy {
         from: Arc<Allocation>,
@@ -49,20 +53,34 @@ impl Command {
     /// The allocations that the command uses.
     fn uses(&self) -> Vec<(&Arc<Allocation>, Use)> {
         match self {
+            Self::Dispatch(dispatch) => dispatch.uses(),
             Self::Copy { from, to } => vec![(from, Use::Read), (to, Use::Write)],
             #[cfg(test)]
             Self::Panic => panic!("test command"),
         }
     }
+}
 
-    fn encode(&self, commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
-        match self {
-            Self::Copy { from, to } => {
-                let encoder = commands
-                    .blitCommandEncoder()
-                    .ok_or_else(|| Error::Backend("no Metal blit encoder".into()))?;
-                // SAFETY: both buffers are as long as the copy, and the part's grants keep other users out until
-                // the GPU has finished.
+/// Encodes `part`, with one serial compute encoder for launches in a row.
+fn encode(part: &[Command], commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
+    let missing = || Error::Backend("no Metal command encoder".into());
+    let mut part = part.iter().peekable();
+    while let Some(command) = part.next() {
+        match command {
+            Command::Dispatch(first) => {
+                let encoder = commands.computeCommandEncoder().ok_or_else(missing)?;
+                first.encode(&encoder);
+                while let Some(Command::Dispatch(next)) =
+                    part.next_if(|next| matches!(next, Command::Dispatch(_)))
+                {
+                    next.encode(&encoder);
+                }
+                encoder.endEncoding();
+            }
+            Command::Copy { from, to } => {
+                let encoder = commands.blitCommandEncoder().ok_or_else(missing)?;
+                // SAFETY: both buffers are as long as the copy, and the part's grants keep other users out until the GPU
+                // has finished.
                 unsafe {
                     encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                         from.metal(),
@@ -73,25 +91,20 @@ impl Command {
                     );
                 }
                 encoder.endEncoding();
-                Ok(())
             }
             #[cfg(test)]
-            Self::Panic => Ok(()),
+            Command::Panic => {}
         }
     }
+    Ok(())
 }
 
 /// A step of a batch of commands `C`.
-enum Step<C> {
+pub enum Step<C> {
+    /// Waits for a completion.
     Wait(Completion),
+    /// Runs a command.
     Run(C),
-}
-
-/// Commands for one commit.
-pub struct Batch {
-    id: BatchId,
-    steps: Vec<Step<Command>>,
-    leases: Leases,
 }
 
 impl Batch {
@@ -229,9 +242,7 @@ impl Worker {
             .metal
             .commandBuffer()
             .ok_or_else(|| Error::Backend("no Metal command buffer".into()))?;
-        for command in part {
-            command.encode(&commands)?;
-        }
+        encode(part, &commands)?;
         let (signal, done) = Signal::new();
         on_completed(&commands, grants, signal, owner.clone());
         commands.commit();

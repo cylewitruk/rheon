@@ -16,6 +16,13 @@
 #![cfg(target_os = "macos")]
 
 mod access;
+#[cfg(feature = "quant-mlx")]
+mod affine;
+#[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
+mod dispatch;
+#[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
+mod kernels;
+#[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
 mod memory;
 mod order;
 mod queue;
@@ -23,12 +30,16 @@ mod unwind;
 
 use std::sync::Arc;
 
+use kernels::Kernels;
 use memory::Allocation;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
-use rheon_core::{Error, Result, TensorDesc, TensorView, backend};
+use queue::{Command, Leases, Step};
+use rheon_core::{BatchId, Error, Result, TensorDesc, TensorView, backend};
 
-pub use queue::{Batch, Queue};
+#[cfg(feature = "quant-mlx")]
+pub use affine::Matrix;
+pub use queue::Queue;
 pub use rheon_core::host::{Completion, Signal};
 
 // `MTLCreateSystemDefaultDevice` needs it.
@@ -39,6 +50,8 @@ unsafe extern "C" {}
 #[derive(Clone, Debug)]
 pub struct Backend {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
+    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
+    kernels: Arc<Kernels>,
 }
 
 impl Backend {
@@ -46,7 +59,10 @@ impl Backend {
     pub fn new() -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice()
             .ok_or_else(|| Error::Backend("no Metal device".into()))?;
-        Ok(Self { device })
+        Ok(Self {
+            kernels: Arc::new(Kernels::new(device.clone())),
+            device,
+        })
     }
 }
 
@@ -58,10 +74,7 @@ impl backend::Backend for Backend {
     type Signal = Signal;
 
     fn alloc(&self, desc: &TensorDesc) -> Result<Buffer> {
-        let len = desc
-            .checked_byte_len()
-            .ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))?;
-        Ok(Buffer(Arc::new(Allocation::new(&self.device, len)?)))
+        Ok(Buffer(Arc::new(Allocation::for_desc(&self.device, desc)?)))
     }
 
     fn upload(&self, tensor: &TensorView<'_>) -> Result<Buffer> {
@@ -77,6 +90,13 @@ impl backend::Backend for Backend {
     fn host_completion(&self) -> Result<(Signal, Completion)> {
         Ok(Signal::new())
     }
+}
+
+/// Commands for one commit.
+pub struct Batch {
+    id: BatchId,
+    steps: Vec<Step<Command>>,
+    leases: Leases,
 }
 
 /// Device memory in shared storage. Not `Clone`: aliases exist only inside this crate, for recorded commands and

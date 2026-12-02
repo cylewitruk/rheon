@@ -4,7 +4,7 @@ Status: draft, revised 2026-12-02: rheon is a hardware- and model-agnostic engin
 verified against a reference prototype by comparing outputs for the same inputs. Phase 0 (workspace scaffold) is
 implemented. Phase 2 is under way: the core contracts, the layer families, `arch-glm5`, on-demand experts and the CPU
 backend are in place, tested on small made-up models. A real checkpoint hasn't been run yet. The Metal
-backend has its memory and queues (piece 1 of its [build order](#build-order)), and no kernels yet.
+backend has its memory, queues and quantized products (pieces 1 and 2 of its [build order](#build-order)).
 
 ## Goals
 
@@ -983,16 +983,20 @@ Each piece ends with fixtures that its outputs must match, then review. Later pi
 
 - **Sources.** The MLX 0.32.4 headers that these kernels need, unmodified, in a directory of their own with MLX's license and
   a file that records the version and each file's checksum. A test checks the checksums. The headers are joined in the order
-  MLX includes them, and the kernel's own template is instantiated by name.
+  MLX includes them, with small patches where their code isn't defined, which change no answer. The kernel's own template
+  is instantiated by name.
 - **Compiling.** At run time, for each kernel when first used, then cached for the backend's lifetime. The settings are fixed:
   Metal 3.2, safe math mode, precise math functions, and invariance as Metal defaults it. No kernel here uses a math
   function. MLX compiles the same sources ahead of time without fast math, so equal bytes are the evidence that the
   difference doesn't matter. Each qualification records the generated source, template arguments, function constants, GPU
-  family and OS build. Compiling ahead of time is still an open question.
+  family and OS build. Kernels need macOS 15 and SIMD groups of 32 threads; without them they are unsupported. Compiling
+  ahead of time is still an open question.
 - **Bounds.** `qmv_quad` loads the scale and bias of outputs past the end, up to a multiple of 64, and doesn't use them. The
   matrix's scales and biases get that much padding. `qmm_n` writes whole 32-column tiles; group sizes of 32 and up make
   outputs whole tiles. `qmm_t_splitk` needs each part to be a multiple of 32 and of the group size, as MLX's formula makes
-  it. Tests run with Metal's shader validation on, over allocations of exact length.
+  it. Sizes whose offsets don't fit the kernels' 32 bits
+  are unsupported. A matrix's shape is taken from its tensors. Metal's shader validation didn't report the `qmv_quad` loads
+  without the padding, so tests check the padding itself.
 - **Which kernel.** The call's `WeightArithmetic` decides, never the number of rows or the GPU:
 
 | Direction | Weights | Kernel |

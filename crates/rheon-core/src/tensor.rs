@@ -48,6 +48,17 @@ impl TensorDesc {
             .try_fold(self.dtype.size_bytes(), |len, &dim| len.checked_mul(dim))
     }
 
+    /// Rows of `width` values of type `dtype` in `len` bytes. Fails unless they fill them and there is at least one.
+    pub fn count_rows(dtype: DType, width: usize, len: usize) -> Result<usize> {
+        let row = width.checked_mul(dtype.size_bytes()).unwrap_or(0);
+        match len.checked_div(row) {
+            Some(rows) if rows > 0 && rows * row == len => Ok(rows),
+            _ => Err(Error::Shape(format!(
+                "{len} bytes don't hold rows of {width} {dtype:?}"
+            ))),
+        }
+    }
+
     /// Checks that storage of `len` bytes fits the tensor exactly.
     pub fn check_bytes(&self, len: usize) -> Result<()> {
         if self.checked_byte_len() == Some(len) {
@@ -165,6 +176,17 @@ mod tests {
         assert_eq!(desc.numel(), 24);
         assert_eq!(desc.byte_len(), 48);
         assert_eq!(desc.checked_byte_len(), Some(48));
+    }
+
+    #[test]
+    fn rows_fill_their_bytes() {
+        assert_eq!(TensorDesc::count_rows(DType::BF16, 3, 12).unwrap(), 2);
+        for (width, len) in [(3, 0), (3, 11), (0, 12), (usize::MAX, 12)] {
+            assert_matches!(
+                TensorDesc::count_rows(DType::BF16, width, len),
+                Err(Error::Shape(_))
+            );
+        }
     }
 
     #[test]

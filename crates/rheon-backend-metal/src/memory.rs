@@ -4,7 +4,7 @@ use std::{ptr, slice, sync::Arc};
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
-use rheon_core::{Error, Result};
+use rheon_core::{Error, Result, TensorDesc};
 
 use crate::access::{self, Access, Use, User};
 
@@ -38,6 +38,14 @@ impl Allocation {
         // SAFETY: shared memory of `padded` bytes, which no one else has yet.
         unsafe { ptr::write_bytes(start.as_ptr(), 0, padded) };
         Ok(allocation)
+    }
+
+    /// Allocates a zeroed tensor.
+    pub fn for_desc(device: &ProtocolObject<dyn MTLDevice>, desc: &TensorDesc) -> Result<Self> {
+        let len = desc
+            .checked_byte_len()
+            .ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))?;
+        Self::new(device, len)
     }
 
     /// Orders allocations, so that several can be taken without deadlock.
@@ -88,6 +96,35 @@ impl Allocation {
             ptr::copy_nonoverlapping(bytes.as_ptr(), start.add(offset).as_ptr(), bytes.len());
         }
         Ok(())
+    }
+}
+
+/// An allocation from an offset on.
+#[derive(Clone, Debug)]
+pub struct View {
+    allocation: Arc<Allocation>,
+    offset: usize,
+}
+
+impl View {
+    /// The allocation.
+    pub const fn allocation(&self) -> &Arc<Allocation> {
+        &self.allocation
+    }
+
+    /// Bytes before the view.
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+}
+
+/// The whole allocation.
+impl From<Arc<Allocation>> for View {
+    fn from(allocation: Arc<Allocation>) -> Self {
+        Self {
+            allocation,
+            offset: 0,
+        }
     }
 }
 

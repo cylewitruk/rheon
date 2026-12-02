@@ -181,11 +181,15 @@ name = "rheon-backend-metal"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "half",
  "objc2",
  "objc2-foundation",
  "objc2-metal",
  "rheon-core",
  "rheon-experts",
+ "rheon-layers-base",
+ "rheon-quant-mlx",
+ "rheon-weights-safetensors",
 ]
 
 [[package]]

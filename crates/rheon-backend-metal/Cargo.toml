@@ -6,8 +6,13 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+quant-mlx = ["dep:rheon-layers-base", "dep:rheon-quant-mlx"]
+
 [dependencies]
 rheon-core.workspace = true
+rheon-layers-base = { workspace = true, optional = true }
+rheon-quant-mlx = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true
@@ -20,14 +25,24 @@ objc2-metal = { workspace = true, features = [
     "MTLCommandBuffer",
     "MTLCommandEncoder",
     "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
     "MTLDevice",
+    "MTLLibrary",
     "MTLResource",
+    "MTLTypes",
     "block2",
     "std",
 ] }
 
 [dev-dependencies]
+half.workspace = true
 rheon-experts.workspace = true
+rheon-weights-safetensors.workspace = true
+
+[[test]]
+name = "affine"
+required-features = ["quant-mlx"]
 
 [lints]
 workspace = true
