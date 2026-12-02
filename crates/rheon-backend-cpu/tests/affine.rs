@@ -148,7 +148,7 @@ fn both_products_agree_with_the_dequantized_matrix() {
 }
 
 #[test]
-fn an_embedding_rounds_in_the_scales_type_first() {
+fn an_embedding_is_the_formats_row_rounded_to_the_activation_type() {
     for (scales, t) in [
         (DType::BF16, DType::F32),
         (DType::BF16, DType::BF16),
@@ -161,20 +161,10 @@ fn an_embedding_rounds_in_the_scales_type_first() {
         let tokens = Buffer::from_bytes([2_u32, 0].iter().flat_map(|t| t.to_le_bytes()).collect());
         let mut out = empty(&TensorDesc::new(t, [2, COLS]));
         run(|b, batch| Embedding::<Affine>::embed(b, batch, t, &m, &tokens, &mut out));
-        // `f16` scales are used as `f32`, so only `bf16` rounds before the activation type does.
-        let first = if scales == DType::BF16 {
-            DType::BF16
-        } else {
-            DType::F32
-        };
-        let full = w.dequantize();
         let want: Vec<f32> = [2, 0]
             .iter()
-            .flat_map(|r| {
-                full[r * COLS..][..COLS]
-                    .iter()
-                    .map(|&v| round(t, round(first, v)))
-            })
+            .flat_map(|&row| w.embedding(row))
+            .map(|v| round(t, v))
             .collect();
         assert_eq!(bits(&read(t, &out)), bits(&want), "{scales:?} {t:?}");
     }

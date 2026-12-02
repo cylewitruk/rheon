@@ -1,0 +1,118 @@
+//! Against what MLX computes on a GPU, in `bf16`; see `fixtures/generate_gpu.py`.
+
+use half::bf16;
+use rheon_quant_mlx::{AffineParams, AffineWeight};
+use rheon_weights_safetensors::Safetensors;
+
+const SIZES: [(usize, usize); 4] = [(8, 64), (8, 128), (24, 512), (64, 512)];
+
+fn file() -> Safetensors<&'static [u8]> {
+    Safetensors::parse(include_bytes!("fixtures/mlx_affine_gpu.safetensors").as_slice()).unwrap()
+}
+
+fn weight<'a>(
+    file: &'a Safetensors<&'static [u8]>,
+    name: &str,
+    group_size: usize,
+) -> AffineWeight<'a> {
+    let get = |part: &str| file.get(&format!("{name}.{part}")).unwrap();
+    let params = AffineParams::new(4, group_size).unwrap();
+    AffineWeight::new(&get("weight"), &get("scales"), &get("biases"), params).unwrap()
+}
+
+/// Calls `check` with each matrix, its name and size, and a way to get its other tensors.
+fn each(check: impl Fn(&str, [usize; 2], &AffineWeight<'_>, &dyn Fn(&str) -> Vec<f32>)) {
+    let file = file();
+    for (rows, cols) in SIZES {
+        let name = format!("{rows}x{cols}");
+        let get = |part: &str| {
+            let tensor = file.get(&format!("{name}.{part}")).unwrap();
+            tensor.to_f32s().unwrap()
+        };
+        check(&name, [rows, cols], &weight(&file, &name, 64), &get);
+    }
+}
+
+/// The bits of `values`, rounded to `bf16`.
+fn rounded(values: &[f32]) -> Vec<u16> {
+    values
+        .iter()
+        .map(|&v| bf16::from_f32(v).to_bits())
+        .collect()
+}
+
+/// Checks `got` against `want`, relative to the largest value.
+#[track_caller]
+fn close(name: &str, got: &[f32], want: &[f32]) {
+    assert_eq!(got.len(), want.len());
+    let scale = want.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+    for (g, w) in got.iter().zip(want) {
+        assert!((g - w).abs() <= 1e-6 * scale, "{name}: {g} instead of {w}");
+    }
+}
+
+#[test]
+fn embeddings_equal_the_gpu_at_halfway_points() {
+    let file = file();
+    let weight = weight(&file, "tie", 32);
+    let want = file.get("tie.embedding").unwrap().to_f32s().unwrap();
+    let got: Vec<f32> = (0..weight.rows())
+        .flat_map(|row| weight.embedding(row))
+        .collect();
+    let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    assert_eq!(bits(&got), bits(&want));
+
+    // The cases tell rounding by way of `f32` from rounding straight to `bf16`: here the bias is too small for `f32`,
+    // so the sum is halfway, though the exact value is below it.
+    let (scales, biases) = (
+        file.get("tie.scales").unwrap(),
+        file.get("tie.biases").unwrap(),
+    );
+    let (scales, biases) = (scales.to_f32s().unwrap(), biases.to_f32s().unwrap());
+    let tiny = -(2.0_f32.powi(-25));
+    let row = (0..scales.len())
+        .find(|&i| {
+            scales[i].to_bits() == 1.007_812_5_f32.to_bits()
+                && biases[i].to_bits() == tiny.to_bits()
+        })
+        .expect("the midpoint case");
+    assert_eq!(weight.embedding(row)[0].to_bits(), 3.031_25_f32.to_bits());
+}
+
+#[test]
+fn products_of_one_row_equal_the_gpu_once_rounded() {
+    each(|name, [rows, cols], weight, get| {
+        let x = &get("x")[..cols];
+        let product = weight.matvec(x).unwrap();
+        close(name, &product, &get("one_f32"));
+        assert_eq!(rounded(&product), rounded(&get("one")), "{name}");
+        let back = weight.vecmat(&get("y")[..rows]).unwrap();
+        close(name, &back, &get("back_f32"));
+        assert_eq!(rounded(&back), rounded(&get("back")), "{name}, transposed");
+    });
+}
+
+/// With many rows at once, MLX's GPU rounds the weights to `bf16` before it adds, as it does for embeddings, so its
+/// products differ from those of one row. The sums here are in `f64`, as an order of adding in `f32` can tip a value
+/// that is almost halfway.
+#[test]
+fn products_of_many_rows_use_rounded_weights() {
+    each(|name, [rows, cols], weight, get| {
+        let many = get("many");
+        let matrix: Vec<Vec<f32>> = (0..rows).map(|row| weight.embedding(row)).collect();
+        let (x, mut got) = (get("x"), Vec::new());
+        for x in x.chunks_exact(cols) {
+            let dot = |w: &Vec<f32>| {
+                let terms = w.iter().zip(x);
+                terms
+                    .map(|(w, x)| f64::from(*w) * f64::from(*x))
+                    .sum::<f64>()
+            };
+            #[expect(clippy::cast_possible_truncation, reason = "rounded to f32")]
+            got.extend(matrix.iter().map(dot).map(|v| v as f32));
+        }
+        assert_eq!(rounded(&got), rounded(&many), "{name}");
+        // The GPU's own answer for the first row alone isn't the one it gives among many.
+        assert_ne!(rounded(&get("one")), rounded(&many[..rows]), "{name}");
+    });
+}

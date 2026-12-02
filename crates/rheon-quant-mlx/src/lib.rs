@@ -450,8 +450,8 @@ impl<'a> AffineWeight<'a> {
             .zip(self.biases[range].iter().copied())
     }
 
-    /// Row `row`, dequantized as an embedding: each element `scale · q + bias` in the scales' own type, or in `f32` if
-    /// that is `f16`.
+    /// Row `row`, dequantized as an embedding: each element is an `f32` fused multiply-add of scale, value and bias,
+    /// rounded to the scales' own type, or kept in `f32` if that is `f16`. The fixtures of MLX's GPU answers pin it.
     ///
     /// # Panics
     ///
@@ -461,16 +461,23 @@ impl<'a> AffineWeight<'a> {
             DType::BF16 => bf16::from_f32(v).to_f32(),
             _ => v,
         };
-        self.dequantized_row(row).map(round).collect()
+        self.elements(row)
+            .map(|(q, scale, bias)| round(scale.mul_add(q, bias)))
+            .collect()
     }
 
     /// Row `row`, dequantized in `f32`.
     fn dequantized_row(&self, row: usize) -> impl Iterator<Item = f32> {
+        self.elements(row).map(|(q, scale, bias)| scale * q + bias)
+    }
+
+    /// The quantized value, scale and bias of each element of row `row`.
+    fn elements(&self, row: usize) -> impl Iterator<Item = (f32, f32, f32)> {
         let groups = self.groups(row);
         let repeated = groups.flat_map(|g| iter::repeat_n(g, self.params.group_size));
         self.quantized_row(row)
             .zip(repeated)
-            .map(|(q, (scale, bias))| scale * q + bias)
+            .map(|(q, (scale, bias))| (q, scale, bias))
     }
 
     /// `x · W`, in `f32`: each output sums its column over the rows.

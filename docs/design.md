@@ -402,10 +402,19 @@ checkpoint may mix the two. Quantized values stay packed in memory.
 
 - *Product.* `T(Σ_groups (scale · Σ q·x + bias · Σ x))`, everything in `f32`, rounded once.
 - *Transposed product.* `T(Σ_rows x · (scale · q + bias))`, in `f32`.
-- *Embedding.* An element is `E(scale · q + bias)`, then rounded to `T`. `E` is the scales' type, or `f32` if that is
-  `f16`. The expression has no rounding inside it; whether a backend fuses it is settled by fixtures.
-- The order of the sums isn't part of the contract. A GPU's wide-batch kernels may also round dequantized weights before
-  they accumulate, so wide and one-row results may differ by more than order. Fixtures cover one row in both directions.
+- *Embedding.* An element is `E(fma(scale, q, bias))`, then rounded to `T`: an `f32` fused multiply-add, then a rounding
+  to `E`, the scales' type, or `f32` if that is `f16`.
+- The CPU reference is matched within tolerance, so it doesn't fix the order of the sums. Exact mode has to: the order
+  decides the final bits of a value next to a tie.
+- A GPU may round the dequantized weights to `E`, as for embeddings, before it accumulates many rows at once, and that
+  changes the results. The architecture declares the arithmetic it requires per logical projection and chunk; lowering
+  keeps it when sequences are batched or picks regrouped, and a backend may use any kernel that satisfies it. The CPU
+  backend has only the one-row form so far.
+- *Evidence.* MLX 0.32.4 on the one GPU tested. Embeddings: equal on every element, halfway points included. Products,
+  4-bit in groups of 64, four shapes up to 64 × 512: of one `bf16` row, in both directions, equal once rounded; of 32
+  rows, forward only, equal with the weights rounded to `bf16` first and sums in `f64` (one of 3,328 values differs with
+  sums in `f32`), and about 60% equal with the weights unrounded. Not measured: where the GPU changes form, gathered
+  experts, the transposed form of many rows, other bits, real widths, and products that MLX splits.
 
 `Affine` reads a config's quantization block: a default of bits and group size, per-matrix entries, and `false` for a
 matrix left unquantized. Modes other than `affine`, and bits or groups the format doesn't read, are errors that name the
