@@ -1,0 +1,179 @@
+//! Expert store trait, slots, fills and leases.
+//!
+//! A [`Slot`] holds one expert's buffer, which it allocates itself, so no writer to it exists outside the
+//! slot. A store keeps exactly one `Arc<Slot>` per slot. Every [`Fill`] (an in-flight load) and every
+//! [`Lease`] (a reader) holds another. [`Slot::assign`] needs the store's `Arc` to be the only one, and the
+//! buffer not to be [in use](DeviceBuffer::in_use) by any queued command. So a slot can't be reassigned
+//! while a load is still writing it or any reader (a lease, or a command that read the buffer through one)
+//! still uses it, and a late write can never land in a newer expert.
+//!
+//! Writes go only through a fill's [`Writer`](DeviceBuffer::Writer). The fill's completion is created by
+//! [`Slot::assign`] itself, so readers always wait on the load that writes the slot.
+//!
+//! Submitted work keeps its leases until its batch completes ([`Batch::retain`], or by moving them into
+//! an op), so a slot stays pinned until its last reader is done.
+//!
+//! [`Batch::retain`]: crate::Batch::retain
+
+use std::sync::Arc;
+
+use crate::{Backend, DeviceBuffer, Error, Result, Signal as _, TensorDesc};
+
+/// Identifies one expert of one MoE layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ExpertKey {
+    /// MoE layer index.
+    pub layer: u16,
+    /// Expert index within the layer.
+    pub expert: u16,
+}
+
+/// Request priority. Demand reads are served before prefetches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Priority {
+    /// Needed by the current step.
+    Demand,
+    /// Predicted; served after demand reads.
+    Prefetch,
+}
+
+#[derive(Debug)]
+struct Assignment<B: Backend> {
+    key: ExpertKey,
+    loaded: B::Completion,
+}
+
+/// One store slot: an expert-sized buffer and its current assignment.
+#[derive(Debug)]
+pub struct Slot<B: Backend> {
+    index: u32,
+    assignment: Option<Assignment<B>>,
+    buffer: B::Buffer,
+}
+
+impl<B: Backend> Slot<B> {
+    /// Creates an unassigned slot with storage for `desc`. The store must keep the returned `Arc` as its
+    /// only reference.
+    pub fn new(backend: &B, index: u32, desc: &TensorDesc) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            index,
+            assignment: None,
+            buffer: backend.alloc(desc)?,
+        }))
+    }
+
+    /// Index of the slot within its store.
+    pub const fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// The expert currently assigned.
+    pub fn key(&self) -> Option<ExpertKey> {
+        self.assignment.as_ref().map(|a| a.key)
+    }
+
+    /// Whether a fill, a lease or a queued command still uses the slot, so it can't be reassigned.
+    pub fn is_busy(slot: &Arc<Self>) -> bool {
+        Arc::strong_count(slot) > 1 || slot.buffer.in_use()
+    }
+
+    /// Reassigns the slot to `key` and returns the fill that loads it. Readers wait on the fill's load
+    /// completion, created here.
+    ///
+    /// Fails with [`Error::Pinned`] while the slot [is busy](Self::is_busy).
+    pub fn assign(slot: &mut Arc<Self>, key: ExpertKey, backend: &B) -> Result<Fill<B>> {
+        let this = Arc::get_mut(slot)
+            .filter(|s| !s.buffer.in_use())
+            .ok_or(Error::Pinned)?;
+        let (signal, loaded) = backend.host_completion()?;
+        this.assignment = Some(Assignment { key, loaded });
+        let writer = this.buffer.writer();
+        Ok(Fill {
+            key,
+            writer,
+            slot: Arc::clone(slot),
+            signal,
+        })
+    }
+
+    /// Pins the slot's current expert. Fails with [`Error::Unassigned`] if the slot has none.
+    pub fn lease(slot: &Arc<Self>) -> Result<Lease<B>> {
+        let assignment = slot.assignment.as_ref().ok_or(Error::Unassigned)?;
+        Ok(Lease {
+            key: assignment.key,
+            loaded: assignment.loaded.clone(),
+            slot: Arc::clone(slot),
+        })
+    }
+}
+
+/// An in-flight load into one slot: the only write access to it. The slot stays pinned until the fill is
+/// finished or dropped. Dropping it unfinished fails the load with [`Error::Abandoned`].
+#[derive(Debug)]
+pub struct Fill<B: Backend> {
+    key: ExpertKey,
+    // Field order is drop order: stop writing, unpin, then resolve the load.
+    writer: <B::Buffer as DeviceBuffer>::Writer,
+    slot: Arc<Slot<B>>,
+    signal: B::Signal,
+}
+
+impl<B: Backend> Fill<B> {
+    /// The expert being loaded.
+    pub const fn key(&self) -> ExpertKey {
+        self.key
+    }
+
+    /// Write access to the slot's memory, valid while the fill lives.
+    pub const fn writer(&self) -> &<B::Buffer as DeviceBuffer>::Writer {
+        &self.writer
+    }
+
+    /// Ends the load. Readers waiting on it start (on success) or fail.
+    pub fn finish(self, outcome: Result<()>) {
+        let Self {
+            writer,
+            slot,
+            signal,
+            ..
+        } = self;
+        drop(writer);
+        drop(slot);
+        signal.complete(outcome);
+    }
+}
+
+/// A pinned expert. Dropping it unpins the slot.
+#[derive(Debug)]
+pub struct Lease<B: Backend> {
+    key: ExpertKey,
+    loaded: B::Completion,
+    slot: Arc<Slot<B>>,
+}
+
+impl<B: Backend> Lease<B> {
+    /// The expert held.
+    pub const fn key(&self) -> ExpertKey {
+        self.key
+    }
+
+    /// Resolves when the expert's data has loaded, or failed to.
+    pub const fn loaded(&self) -> &B::Completion {
+        &self.loaded
+    }
+
+    /// The expert's weights, read-only and borrowed from the lease. Valid once [`loaded`](Self::loaded)
+    /// succeeds.
+    pub fn buffer(&self) -> &B::Buffer {
+        &self.slot.buffer
+    }
+}
+
+/// A source of expert weights. Tiers (resident, SSD, remote peer) compose as combinator types.
+pub trait ExpertStore<B: Backend>: Send + Sync {
+    /// Pins experts `ids` of `layer`, in the same order, starting their loads where needed. Wait on each
+    /// lease's [`loaded`](Lease::loaded) completion before reading it.
+    fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>>;
+    /// Hints at likely future requests, at low priority.
+    fn hint(&self, layer: u16, ids: &[u16]);
+}

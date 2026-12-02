@@ -1,0 +1,104 @@
+//! Backend traits: device memory, queues, batches and completion points.
+//!
+//! Lanes are joined by [`Completion`]s. Each completion has exactly one producer: a committed [`Batch`] or a
+//! host [`Signal`] (I/O, network). It resolves once, to success or failure, and failure propagates to every
+//! batch that waits on it. Independent producers never share a completion, so an out-of-order finish can't
+//! satisfy a wait for unfinished work.
+
+use std::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use crate::{Lease, Result, TensorDesc};
+
+/// A compute backend, used as a generic parameter. There is no `dyn Backend`.
+///
+/// Op families ([`MoeBlock`](crate::MoeBlock), …) are separate traits with `Backend` as a supertrait, so a
+/// model that needs an op the backend lacks fails to compile.
+pub trait Backend: Send + Sync + Sized + 'static {
+    /// Handle to device memory. Contents are read and written when batches run, not when they are encoded.
+    type Buffer: DeviceBuffer;
+    /// In-order command queue.
+    type Queue: Queue<Self>;
+    /// Commands being encoded for one commit.
+    type Batch: Batch<Self>;
+    /// One-shot completion point.
+    type Completion: Completion;
+    /// Producer side of a host-signalled completion.
+    type Signal: Signal;
+
+    /// Allocates a zeroed buffer large enough for `desc`.
+    fn alloc(&self, desc: &TensorDesc) -> Result<Self::Buffer>;
+    /// Creates a command queue.
+    fn new_queue(&self) -> Result<Self::Queue>;
+    /// Creates a completion resolved from the host, with its single producer.
+    fn host_completion(&self) -> Result<(Self::Signal, Self::Completion)>;
+}
+
+/// Device memory owned by a backend.
+///
+/// Write access follows Rust's borrow rules: ops take outputs as `&mut`, and a [`Writer`](Self::Writer) can
+/// only be created from `&mut`. Shared references (such as a [`Lease`]'s) are read-only. Implementations
+/// must not offer a public way to clone a handle; aliasing during encoding stays inside the backend, and
+/// [`in_use`](Self::in_use) reports it.
+pub trait DeviceBuffer: fmt::Debug + Send + Sync + 'static {
+    /// Write access detached from the borrow, for loads that complete on another thread.
+    type Writer: fmt::Debug + Send + 'static;
+
+    /// Size in bytes.
+    fn byte_len(&self) -> usize;
+    /// Write access to this buffer.
+    fn writer(&mut self) -> Self::Writer;
+    /// Whether a writer or an encoded command that hasn't finished still references the memory. Owners
+    /// that recycle memory (expert slots, KV page pools) must not reuse it while this is true.
+    fn in_use(&self) -> bool;
+}
+
+/// An in-order command queue. Batches run in commit order; committing never blocks the caller.
+pub trait Queue<B: Backend>: Send + Sync {
+    /// Opens an empty batch.
+    fn batch(&self) -> B::Batch;
+    /// Commits `batch`. The returned completion fails if an awaited completion or a command failed, in which
+    /// case the batch's remaining commands are skipped and their outputs are left untouched. It also fails,
+    /// rather than staying unresolved, if the queue stops or a command panics.
+    fn commit(&self, batch: B::Batch) -> B::Completion;
+}
+
+/// Identity of one batch, assigned by the backend when the batch is opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BatchId(u64);
+
+impl BatchId {
+    /// A fresh id, distinct from every other in this process. Backends call this in [`Queue::batch`].
+    pub fn unique() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Commands encoded for one commit. Batches are only opened by [`Queue::batch`].
+pub trait Batch<B: Backend>: Send + 'static {
+    /// This batch's identity.
+    fn id(&self) -> BatchId;
+    /// Later commands in this batch start once `completion` has succeeded.
+    fn wait(&mut self, completion: &B::Completion);
+    /// Keeps `lease` pinned until this batch's completion resolves.
+    fn retain(&mut self, lease: Lease<B>);
+}
+
+/// A one-shot completion point. Clones observe the same outcome. Completions are only created with their
+/// producer ([`Queue::commit`], [`Backend::host_completion`]), so every completion resolves.
+pub trait Completion: fmt::Debug + Clone + Send + Sync + 'static {
+    /// The outcome, if resolved.
+    fn poll(&self) -> Option<Result<()>>;
+    /// Blocks the calling thread until resolved. Control plane only.
+    fn wait_host(&self) -> Result<()>;
+}
+
+/// The single producer of a host completion. Dropping it unresolved fails the completion with
+/// [`Error::Abandoned`](crate::Error::Abandoned).
+pub trait Signal: Send + 'static {
+    /// Resolves the completion.
+    fn complete(self, outcome: Result<()>);
+}
