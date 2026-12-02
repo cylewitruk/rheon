@@ -47,7 +47,7 @@ effects), reference outputs for the same inputs, and performance baselines.
 
 ## Exactness
 
-- Bitwise equal to a frozen reference run for the same model, weights, expert mask, inputs and settings.
+- Bitwise equal to a reference run for the same model, weights, expert mask, inputs and settings.
 - Each architecture's arithmetic contract (its reduction order, and rules such as fixed kernel shapes, no
   reductions split across hosts, or tensor parallelism only by output columns) is what exact mode must preserve;
   see [`docs/design.md`](docs/design.md#exactness).

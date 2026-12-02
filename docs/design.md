@@ -33,17 +33,16 @@ implemented; nothing beyond it yet.
 ## Reference prototype
 
 A Python + MLX prototype is where features, strategies and optimizations were tried first. It is experimental
-and will be retired. rheon takes from it, once:
+and no longer developed, but stays available, so rheon runs comparisons against it whenever it needs them. rheon
+takes from it:
 
 - **which capabilities are worth building**, from measured effects;
 - **reference outputs**: for the same model, weights, inputs and settings, rheon's outputs must equal the
   prototype's ([Exactness](#exactness));
 - **performance baselines**: the same capability set on the same hardware and workload.
 
-Because the prototype will be retired, its reference runs and baselines are captured completely in Phase 1 and
-frozen; nothing can be re-captured later. rheon reimplements each capability from its idea and its reference
-outputs, not by porting the prototype's structure, and adopts one only once the prototype has shown it exact and
-its effect measured.
+rheon reimplements each capability from its idea and its reference outputs, not by porting the prototype's
+structure, and adopts one only once the prototype has shown it exact and its effect measured.
 
 ### Capabilities proven there
 
@@ -616,14 +615,9 @@ GLM-5's MLX-quantized experts on macOS and Metal:
   modes, and reference runs: model, weights, inputs, settings and capability set, with the outputs they
   produced. Sources: the prototype's reference runs (emitted ids and logits; per-layer tensors, routes and cache
   state at fixed positions for debugging), and Metrale's Python golden generators (DSA, KDA, MoE, MTP).
-- Reference runs are captured once, in Phase 1, and then frozen: the prototype will be retired, so nothing can
-  be re-captured. Two captures of the same run must be bitwise equal before a capture is kept. Large captures
-  (tensors derived from model weights) live outside this repository and are fetched by hash; the repository
-  keeps public manifests (model and mask identities, settings, hashes), never private prompts, paths or source
-  provenance, which are recorded privately.
-- **The archive must stand alone.** Before the prototype is retired, every comparison in Phases 2–5 is mapped to
-  a frozen artifact or to an explicit rheon-only control, and the conformance loader is run against the archive
-  from a clean checkout. Later decision records choose workloads and noise rules from what the archive holds.
+- Reference runs come from the prototype at a recorded revision, taken when a phase needs them. A capture is
+  used once two captures of the same run are bitwise equal. Captured tensors stay out of this repository (they
+  derive from model weights and inputs that aren't public).
 - The CPU backend is the reference for op fixtures. Every backend must pass the same suite.
 - Composition invariance ([Capabilities and composition](#capabilities-and-composition)) is tested per
   capability: on the CPU backend with emulated ranks for every supported combination, and on hardware for the
@@ -637,7 +631,7 @@ GLM-5's MLX-quantized experts on macOS and Metal:
 ## Exactness
 
 Exact mode means: for the same model, weights, inputs, settings and expert mask, rheon's emitted ids and
-logits are bitwise equal to a frozen reference run, through prefill, decode and continuation from a
+logits are bitwise equal to a reference run of the prototype, through prefill, decode and continuation from a
 checkpoint, and every valid composition of capabilities gives the same bits
 ([Composition invariance](#capabilities-and-composition)). Each architecture defines its arithmetic
 contract: its canonical reduction order and the rules below. GLM-5's is the prototype's MLX + custom-kernel
@@ -680,8 +674,8 @@ Sizes count authored code. Vendored or imported code (for example MLX kernels) i
 dominate LoC while saying little about numerical debugging or multi-host integration. Sizes from Phase 2 on are
 budgets, not schedules, re-estimated as each phase lands.
 
-**Performance baseline.** Where Phase 1 recorded a matched prototype run (same capability set, hardware,
-workload, cache state and configuration), a phase compares with that recording. Where it didn't (single-host
+**Performance baseline.** Where the prototype can run a matched configuration (same capability set, hardware,
+workload, cache state and configuration), a phase compares with it on the same hardware. Where it can't (single-host
 runs of a model the prototype only ran on two hosts, combinations it never built), the baseline is rheon's own
 plain engine from Phase 2, and capabilities are judged by paired runs with the capability on and off. Where turning a
 capability off makes the run infeasible (no streaming means the model doesn't fit), the control is the nearest
@@ -696,9 +690,9 @@ one, and a measured toggle must exercise the code path the runs actually use. No
 | Phase | Scope | Size (authored LoC) | Gate |
 | ---- | ---- | ---- | ---- |
 | 0 | Workspace scaffold: workspace, lints, CI, skeletons for `core`, `plan`, `backend-cpu` and the facade | ~1–2k | CI green. Done (`aaac95f`) |
-| 1 | Reference runs, baselines and profile, captured from the prototype before it is retired (plus fixes to its capture tooling); `conformance` loaders | ~2–4k | Everything Phases 2–5 compare against, captured and frozen: reference runs for each capability rheon will build, inputs, settings, capability set, configuration and source hash recorded with the outputs; emitted ids and logits for every run, durable or not; per-layer tensors, routes and cache state at fixed positions for the runs Phase 2 debugs against; per-op operands with reference outputs per dtype, for tolerance calibration; timestamped demand and prefetch traces with their starting cache state; time to first token after appending to an already-cached context; repeated raw timings of each baseline run, for the noise rule; model and mask identities; two captures bitwise equal. Every Phase 2–5 comparison mapped to an artifact or a rheon-only control, and the loader exercised from a clean checkout, before the prototype is retired. A critical-path profile (non-overlapping intervals, ≥ 90% of p50 step time attributed) plus paired on/off runs that rank capabilities by the time they remove |
+| 1 | Reference runs and profile from the prototype (plus fixes to its capture tooling); `conformance` loading of captured tensors | ~1–2k | Captures of emitted ids and logits, and of per-layer tensors, routes and cache state at fixed positions, for the runs Phase 2 debugs against, with inputs, settings and prototype revision recorded; two captures bitwise equal. A critical-path profile (non-overlapping intervals, ≥ 90% of p50 step time attributed) plus paired on/off runs that rank capabilities by the time they remove |
 | 2 | The plain engine: one host, one sequence, resident experts plus a synchronous on-demand reader behind a synchronous router boundary ([Step IR](#step-ir)). `core`, `plan`, `backend-cpu`, `backend-metal` (vendored MLX kernels), `quant-mlx`, `weights-safetensors`, `layers-*`, `arch-glm5`, `sched-single`, `kv-contiguous` | ~25–35k | (a) Bit-exact full-width per-layer fixtures for every layer type (dense, KDA, DSA/MLA, MoE, MTP head). (b) Full-model run bitwise equal to the reference (emitted ids, logits). (c) Per-op tolerance bounds for the CPU reference fixed and passing ([Exactness](#exactness)). (d) `MoeCombine` takes the combine order from the route, GLM-5's unchanged. (e) Diagnostic: host time per expert call with every expert resident, and GPU time per layer against its weight traffic, against the recorded baseline; p95 CPU time per layer per token for encoding and commit, and what replay or re-encoding costs. (f) `observe` marks from the start: sampled per-layer marks on one clock across host threads (route ready, loads done, outputs ready; send and reply marks defined here and validated in Phase 4), GPU gaps and clock state, thread placement (performance or efficiency cores), pool counters |
-| 3 | Single-host capabilities: `experts-ssd` (one or more devices), `cache-policy`, `predict`, `repack`, expert subsets, `checkpoint`, `resources`; independent lanes replace Phase 2's host wait at the router ([Step IR](#step-ir)) | ~10–15k | Composition invariance for every supported combination. Replaying recorded demand and prefetch traces, with the workload, starting cache state and metric fixed in the decision record: exposed demand-stall time per token ≤ 50% of the baseline's on the same traces: a recorded prototype replay where one exists, otherwise rheon's synchronous on-demand reader. Zero-copy refill under an existing GPU view. A failed read, and a cancellation, on each shipped read path (including direct storage-to-GPU reads if shipped) leave the layer output untouched and resolve every waiter; a failed fill followed by a request for the same expert starts a new load that succeeds, while the old lease still observes the failure. Checkpoint → restore → decode bitwise. A child forked from a shared-prefix checkpoint continues bitwise equal to a run that prefilled its whole prompt. Admission refuses a configuration that doesn't fit. Masked runs equal masked reference runs. On qualification runs, complete `observe` counters show at most one routing readback per streamed MoE layer and zero queue drains (a structural check; speed is judged by the timed comparisons). Admission counts the peak live buffers of local overlapped work, tested with budgets just below and above the required peak |
+| 3 | Single-host capabilities: `experts-ssd` (one or more devices), `cache-policy`, `predict`, `repack`, expert subsets, `checkpoint`, `resources`; independent lanes replace Phase 2's host wait at the router ([Step IR](#step-ir)) | ~10–15k | Composition invariance for every supported combination. Replaying recorded demand and prefetch traces, with the workload, starting cache state and metric fixed in the decision record: exposed demand-stall time per token ≤ 50% of the baseline's on the same traces: a matched prototype replay whenever one is feasible, otherwise rheon's synchronous on-demand reader. Zero-copy refill under an existing GPU view. A failed read, and a cancellation, on each shipped read path (including direct storage-to-GPU reads if shipped) leave the layer output untouched and resolve every waiter; a failed fill followed by a request for the same expert starts a new load that succeeds, while the old lease still observes the failure. Checkpoint → restore → decode bitwise. A child forked from a shared-prefix checkpoint continues bitwise equal to a run that prefilled its whole prompt. Admission refuses a configuration that doesn't fit. Masked runs equal masked reference runs. On qualification runs, complete `observe` counters show at most one routing readback per streamed MoE layer and zero queue drains (a structural check; speed is judged by the timed comparisons). Admission counts the peak live buffers of local overlapped work, tested with budgets just below and above the required peak |
 | 4 | Multi-host: `topology`, `transport`, `transport-jaccl`, `transport-inproc`, `parallel-expert`, `parallel-data` | ~8–12k | Composition invariance with 1–4 emulated ranks and uneven budgets, with a changing, device-produced route each step on independently progressing lanes, joined through a `transport-inproc` peer. With three emulated ranks: an idle rank, a rank with no exchange channel (pure data parallelism), and a link failing while another exchange is outstanding; every member, including the one with no exchange channel, fails within the deadline. On hardware, outputs equal the single-host engine. Bounded failure: a link unplugged with a receive outstanding, and a live peer that never answers, each fail active and queued jobs on every rank within the job deadline plus a stated teardown bound, with no buffer reused while the NIC or GPU may still access it. A requester cancelling during an in-flight exchange, and a serving rank rejecting a request, each fail only that work and are followed by a successful exchange in the same group. Send and reply marks validated, paired across hosts with a per-link clock-offset estimate: peer compute is attributed separately, and wire time and wake-up are reported as one residual with its uncertainty, unless independent transport and scheduler timestamps support splitting them. Executed pick rows are counted by owner, in prefill and decode, including a rank that owns none of a step's picks: no rank computes experts it doesn't own. Admission covers exchange buffers, tested with budgets just below and above the required peak |
 | 5 | Batching, speculation and prefill: `sched-batch` (lockstep, then continuous and pipelined), chunk-overlapped prefill, `spec-mtp` (within a sequence, then batched verification with row-to-sequence mapping and per-sequence draft lengths), `kv-paged`, the decode window as a plan parameter | ~8–12k | Every sequence in a batch equals its solo run, with batches of changing membership. `spec-mtp`: rejection at the first token, an interior prefix and full acceptance, each followed by checkpoint → restore → ordinary decode, bitwise equal to serial greedy decode including the correction token and continued state; speed measured as wall time per committed token on realistic continuations; an EOS drafted and confirmed by the target commits EOS, and a restore after it produces no tokens and runs no forward pass; a drafted EOS rejected in favour of a non-EOS target token emits that correction and continues bitwise equal to solo decode. Chunk-overlapped prefill, including a short final chunk, is bitwise equal to serial prefill, and its profile shows the overlap actually happening; admission covers its peak buffers, tested just below and above. A step of several sequences exactly filling the decode window runs as one forward; one row over splits into two forwards, with outputs unchanged. Separately, a single sequence whose drafter proposes W or more tokens has its draft capped at W − 1 at staging, and its verify step fits one forward |
 | 6 | More architectures, `backend-cuda`, `dyn`, `serve` | ~30k+ | Per feature, with the same composition-invariance rule |
@@ -736,10 +730,9 @@ came from.
    combination is tested against.
 6. **Compile times** from deep monomorphization. Mitigated by thin generics and only the combinations enabled
    by features.
-7. **A retiring reference.** The prototype is experimental and will be retired. Everything rheon compares
-   against is captured in Phase 1 and frozen; whatever Phase 1 misses can't be captured later, so its scope is
-   checked against Phases 2–5 before the prototype goes. A capability enters rheon only once the prototype has
-   shown it exact and measured its effect.
+7. **A messy reference.** The prototype is experimental and no longer developed. Comparisons record the
+   revision they ran against, and a capability enters rheon only once the prototype has shown it exact and
+   measured its effect.
 8. **Memory.** The full model never fits; parity, tests and benchmarks all depend on streamed experts.
 9. **Agnosticism without a second target.** All hardware tests run on one cluster at first. Emulated ranks with
    uneven budgets and `Topology` fixtures for other shapes keep the code honest until a second target exists.
