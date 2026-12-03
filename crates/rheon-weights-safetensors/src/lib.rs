@@ -373,19 +373,20 @@ impl<'de> Deserialize<'de> for Header {
                 mut access: A,
             ) -> std::result::Result<Self::Value, A::Error> {
                 let (mut metadata, mut tensors) = (None, BTreeMap::new());
+                // MLX writes `null` if it has none.
                 while let Some(key) = access.next_key::<String>()? {
                     if key != METADATA_KEY {
                         let info = access.next_value::<Object<TensorInfo>>()?.0;
                         insert_unique(&mut tensors, key, info)?;
                     } else if metadata
-                        .replace(access.next_value::<Unique<String>>()?.0)
+                        .replace(access.next_value::<Option<Unique<String>>>()?)
                         .is_some()
                     {
                         return Err(A::Error::custom("repeated key __metadata__"));
                     }
                 }
                 Ok(Header {
-                    metadata: metadata.unwrap_or_default(),
+                    metadata: metadata.flatten().map_or_else(BTreeMap::new, |m| m.0),
                     tensors,
                 })
             }
