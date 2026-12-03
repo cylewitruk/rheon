@@ -15,8 +15,9 @@ use objc2::{
 };
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLCompileOptions, MTLComputePipelineState, MTLDataType, MTLDevice, MTLFunctionConstantValues,
-    MTLLanguageVersion, MTLLibrary as _, MTLMathFloatingPointFunctions, MTLMathMode,
+    MTLArgumentBuffersTier, MTLCompileOptions, MTLComputePipelineState, MTLDataType, MTLDevice,
+    MTLFunctionConstantValues, MTLLanguageVersion, MTLLibrary as _, MTLMathFloatingPointFunctions,
+    MTLMathMode,
 };
 use rheon_core::{Error, Result};
 
@@ -461,6 +462,9 @@ pub enum Family {
     /// Quantized products.
     #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     Quantized,
+    /// Quantized products of rows that each have a matrix of their own.
+    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
+    Picked,
     /// The sum of a product's parts.
     #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     SplitSum,
@@ -505,7 +509,7 @@ impl Family {
                 "steel/gemm/gemm.h",
                 "steel/gemm/kernels/steel_gemm_fused.h",
             ],
-            Self::Quantized => &[
+            Self::Quantized | Self::Picked => &[
                 "utils.h",
                 "steel/gemm/gemm.h",
                 "quantized_utils.h",
@@ -540,6 +544,7 @@ impl Family {
             Self::Moe => own!("moe"),
             Self::Ssm => own!("ssm"),
             Self::Attn => own!("attn"),
+            Self::Picked => include_str!("../kernels/picked.metal"),
             Self::Quantized
             | Self::SplitSum
             | Self::Vector
@@ -553,6 +558,7 @@ impl Family {
     const fn needs_simd(self) -> bool {
         match self {
             Self::Quantized
+            | Self::Picked
             | Self::SplitSum
             | Self::Vector
             | Self::Exchanged
@@ -721,6 +727,10 @@ impl Kernels {
         if !available!(macos = 15.0) {
             return Err(Error::Unsupported("Metal kernels before macOS 15"));
         }
+        let addresses = self.device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2;
+        if kernel.family == Family::Picked && !addresses {
+            return Err(Error::Unsupported("GPUs that read nothing by address"));
+        }
         let options = MTLCompileOptions::new();
         options.setLanguageVersion(MTLLanguageVersion::Version3_2);
         options.setMathMode(MTLMathMode::Safe);
@@ -851,7 +861,7 @@ mod tests {
 
     #[test]
     fn sources_hold_each_header_once_and_the_instance() {
-        for family in [Family::Quantized, Family::SplitSum] {
+        for family in [Family::Quantized, Family::Picked, Family::SplitSum] {
             let kernel = Kernel::new(
                 family,
                 "some_kernel",

@@ -1,16 +1,24 @@
 //! Recorded kernel launches.
 
-use std::{ptr::NonNull, sync::Arc};
+use std::{collections::BTreeMap, ptr::NonNull, sync::Arc};
 
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLComputeCommandEncoder, MTLComputePipelineState as _, MTLSize};
+use objc2_metal::{
+    MTLComputeCommandEncoder, MTLComputePipelineState as _, MTLResourceUsage, MTLSize,
+};
 use rheon_core::{Error, Result};
 
 use crate::{
+    Backend,
     access::Use,
+    barrier::Span,
     kernels::Pipeline,
     memory::{Allocation, View},
 };
+
+/// The most bytes that Metal takes with a launch.
+#[cfg_attr(not(feature = "moe"), allow(dead_code))]
+const INLINE: usize = 4096;
 
 /// The size of a launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +47,8 @@ fn check(grid: Grid, group: [usize; 3], most: usize) -> Result<()> {
 #[derive(Debug, Default)]
 pub struct Arguments {
     buffers: Vec<(usize, View, Use)>,
+    /// What kernels read by address.
+    reached: Vec<View>,
     constants: Vec<(usize, Vec<u8>)>,
 }
 
@@ -62,6 +72,24 @@ impl Arguments {
     pub fn buffer(mut self, index: usize, view: View, mode: Use) -> Self {
         self.buffers.push((index, view, mode));
         self
+    }
+
+    /// Adds what the kernel reads by an address that is in another argument.
+    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
+    pub fn reached(mut self, view: View) -> Self {
+        self.reached.push(view);
+        self
+    }
+
+    /// Adds a table that the kernel reads, as its bytes: with the launch if Metal takes it there, else as a buffer.
+    #[cfg_attr(not(feature = "moe"), allow(dead_code))]
+    pub fn table(self, backend: &Backend, index: usize, bytes: Vec<u8>) -> Result<Self> {
+        if (1..=INLINE).contains(&bytes.len()) {
+            return Ok(self.bytes(index, bytes));
+        }
+        let allocation = Allocation::new(backend, bytes.len())?;
+        allocation.write(0, &bytes)?;
+        Ok(self.buffer(index, View::from(Arc::new(allocation)), Use::Read))
     }
 
     /// Adds a constant, as its bytes.
@@ -90,8 +118,9 @@ impl Dispatch {
     ///
     /// # Safety
     ///
-    /// The arguments must be what the kernel declares. It must only write the buffers given as [`Use::Write`], and stay
-    /// within every buffer's allocation.
+    /// The arguments must be what the kernel declares, and all that it reads by address must be among them. It must only write
+    /// the buffers given as [`Use::Write`], and stay within [what each view may use](View::bytes): its part, or its whole
+    /// allocation.
     pub unsafe fn new(
         pipeline: Pipeline,
         arguments: Arguments,
@@ -107,17 +136,61 @@ impl Dispatch {
         })
     }
 
+    /// What the launch uses.
+    fn views(&self) -> impl Iterator<Item = (&View, Use)> {
+        let Arguments {
+            buffers, reached, ..
+        } = &self.arguments;
+        let bound = buffers.iter().map(|(_, view, mode)| (view, *mode));
+        bound.chain(reached.iter().map(|view| (view, Use::Read)))
+    }
+
     /// The allocations that the launch uses.
     pub fn uses(&self) -> Vec<(&Arc<Allocation>, Use)> {
-        self.arguments
-            .buffers
-            .iter()
-            .map(|(_, view, mode)| (view.allocation(), *mode))
+        let views = self.views();
+        views
+            .map(|(view, mode)| (view.allocation(), mode))
             .collect()
     }
 
+    /// The bytes that the launch uses.
+    pub fn spans(&self) -> Vec<Span> {
+        self.views()
+            .map(|(view, mode)| Span {
+                allocation: view.allocation().id(),
+                bytes: view.bytes(),
+                mode,
+            })
+            .collect()
+    }
+
+    /// Whether a part of an allocation is all that some argument uses.
+    pub fn has_parts(&self) -> bool {
+        self.views().any(|(view, _)| view.is_part())
+    }
+
+    /// Encodes launches in a row, after `before` of each.
+    pub fn encode_all(
+        dispatches: &[&Self],
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+        mut before: impl FnMut(&Self),
+    ) {
+        let reached = dispatches.iter().flat_map(|d| &d.arguments.reached);
+        let reached: BTreeMap<_, _> = reached
+            .map(|view| (view.allocation().id(), view.allocation()))
+            .collect();
+        for allocation in reached.values() {
+            let buffer = ProtocolObject::from_ref(allocation.metal());
+            encoder.useResource_usage(buffer, MTLResourceUsage::Read);
+        }
+        for dispatch in dispatches {
+            before(dispatch);
+            dispatch.encode(encoder);
+        }
+    }
+
     /// Encodes the launch.
-    pub fn encode(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+    fn encode(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
         encoder.setComputePipelineState(&self.pipeline);
         for (index, view, _) in &self.arguments.buffers {
             // SAFETY: the view's offset is within its buffer, the part's grants keep other users out until the GPU has

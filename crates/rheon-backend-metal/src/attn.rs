@@ -609,7 +609,7 @@ impl Layer<'_> {
             .chunks
             .iter()
             .flat_map(|chunk| std::iter::repeat_n(chunk.rounding, chunk.rows));
-        let none = View::from(Arc::new(Allocation::new(&self.backend.device, 4)?));
+        let none = View::from(Arc::new(Allocation::new(self.backend, 4)?));
         for (row, rounding) in roundings.enumerate() {
             let at = first + row;
             let choice = Choice::new(p.index.as_ref(), sequence.start + row + 1);
