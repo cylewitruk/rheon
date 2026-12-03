@@ -1,0 +1,238 @@
+//! The comparison, for a reader, from a run's files.
+
+use std::{
+    collections::BTreeSet,
+    fmt::{self, Write as _},
+    fs,
+    path::Path,
+};
+
+use serde_json::Value;
+
+use crate::{
+    Error, Result,
+    driver::{Entered, Half, InCase, Run, Standing},
+    protocol::Ran,
+    stats::{Answer, Block, Draws, answer, pooled, quantile, ratio},
+};
+
+/// Version of a run's files.
+pub const VERSION: u32 = 1;
+
+/// Reads a run's files, whatever else is in `folder`.
+fn read(folder: &Path) -> Result<(Run, Vec<Half>)> {
+    let bytes = fs::read(folder.join("run.json"))?;
+    let version = serde_json::from_slice::<Value>(&bytes)?;
+    if version["version"] != VERSION {
+        return Err(Error::new(format!(
+            "files of version {}, not {VERSION}",
+            version["version"]
+        )));
+    }
+    let halves = fs::read_to_string(folder.join("blocks.jsonl"))?;
+    let halves: Result<_, _> = halves.lines().map(serde_json::from_str).collect();
+    Ok((serde_json::from_slice(&bytes)?, halves?))
+}
+
+/// The report of the run in `folder`, in Markdown.
+pub fn report(folder: &Path) -> Result<String> {
+    let (run, halves) = read(folder)?;
+    let mut out = String::new();
+    write(&mut out, &run, &halves).map_err(|e| Error::new(e.to_string()))?;
+    Ok(out)
+}
+
+/// The timed samples of `ran`, in milliseconds.
+fn timed(entry: &InCase, ran: &Ran) -> Vec<f64> {
+    let timed = ran.samples.iter().skip(entry.case.samples.warm_up);
+    timed.map(|s| s.elapsed_ns as f64 / 1e6).collect()
+}
+
+/// A pair's whole blocks, and how many aren't.
+fn blocks(entry: &InCase, halves: &[&Half], count: usize) -> (Vec<Block>, usize) {
+    let side = |block, side| {
+        let half = halves.iter().find(|h| h.block == block && h.side == side)?;
+        Some(timed(entry, half.ran.as_ref()?))
+    };
+    let whole: Vec<Block> = (0..count)
+        .filter_map(|block| Some((side(block, 0)?, side(block, 1)?)))
+        .collect();
+    let lost = count - whole.len();
+    (whole, lost)
+}
+
+/// A p95 in milliseconds, with its range.
+fn tail(of: Option<(f64, Option<[f64; 2]>)>) -> String {
+    match of {
+        Some((p95, Some([low, high]))) => format!("{p95:.3} ({low:.3} to {high:.3})"),
+        Some((p95, None)) => format!("{p95:.3}"),
+        None => "–".into(),
+    }
+}
+
+const fn said(answer: Answer) -> &'static str {
+    match answer {
+        Answer::Faster => "Faster, by enough to be worth it",
+        Answer::FasterSomewhat => "Faster. Not known whether by enough",
+        Answer::Same => "No difference that is worth anything",
+        Answer::SlowerSomewhat => "Slower. Not known whether by enough to matter",
+        Answer::Slower => "Slower, by enough to matter",
+        Answer::Unknown => "Not known yet",
+    }
+}
+
+fn write(out: &mut String, run: &Run, halves: &[Half]) -> fmt::Result {
+    writeln!(out, "# Benchmark\n")?;
+    let code = run.code.as_deref().unwrap_or("unknown");
+    let worth = run.settings.run.worth * 100.0;
+    writeln!(out, "| | |\n| ---- | ---- |")?;
+    writeln!(out, "| Code | `{code}` |")?;
+    for (name, what) in run.host.first().into_iter().flatten() {
+        if ["system", "power", "memory_pressure"].contains(&name.as_str()) {
+            writeln!(out, "| Host: {name} | {} |", cell(what))?;
+        }
+    }
+    writeln!(out, "| Worth it | {worth}% of the time |")?;
+    if !run.unread.is_empty() {
+        writeln!(
+            out,
+            "| Settings that nobody read | {} |",
+            cell(&run.unread.join(", "))
+        )?;
+    }
+    for (case, entry) in run.cases.iter().enumerate() {
+        writeln!(out, "\n## {}\n", entry.case.name)?;
+        engines(out, entry)?;
+        let lines = run.settings.compare.iter().enumerate();
+        writeln!(
+            out,
+            "\n| Compared | Time | Blocks | Says |\n| ---- | ---- | ---- | ---- |"
+        )?;
+        for (pair, names) in lines {
+            let own: Vec<&Half> = halves
+                .iter()
+                .filter(|h| (h.case, h.pair) == (case, pair))
+                .collect();
+            compared(out, run, entry, names, &own)?;
+        }
+    }
+    Ok(())
+}
+
+/// `text` in one cell of a table.
+fn cell(text: &str) -> String {
+    text.replace('|', "\\|").replace('\n', "<br>")
+}
+
+fn engines(out: &mut String, entry: &InCase) -> fmt::Result {
+    writeln!(
+        out,
+        "| Engine | Is | Runs | Result |\n| ---- | ---- | ---- | ---- |"
+    )?;
+    for (
+        name,
+        Entered {
+            hello,
+            prepared,
+            standing,
+        },
+    ) in &entry.engines
+    {
+        let is = hello.as_ref().map_or_else(String::new, |hello| {
+            let versions = hello.versions.iter().map(|(k, v)| format!("{k} {v}"));
+            let versions: Vec<_> = [hello.device.clone()].into_iter().chain(versions).collect();
+            versions.join(", ")
+        });
+        let runs = prepared.as_ref().map(|p| &p.what).filter(|w| !w.is_null());
+        let runs = runs.map_or_else(String::new, |what| format!("`{what}`"));
+        let stands = match standing {
+            Standing::Right { verdict } => {
+                let distance = verdict
+                    .distance
+                    .map_or_else(String::new, |d| format!(", {d:.3e} from exact"));
+                format!("Right{distance} {}", verdict.notes)
+            }
+            Standing::Wrong { verdict } => format!("**Wrong** {}", verdict.notes),
+            Standing::Unchecked => "Not checked".into(),
+            Standing::NotRun { why } => format!("Not run: {why}"),
+            Standing::Failed { why } => format!("**Failed**: {why}"),
+        };
+        writeln!(
+            out,
+            "| {name} | {} | {} | {} |",
+            cell(&is),
+            cell(&runs),
+            cell(stands.trim())
+        )?;
+    }
+    Ok(())
+}
+
+fn compared(
+    out: &mut String,
+    run: &Run,
+    entry: &InCase,
+    [first, second]: &[String; 2],
+    halves: &[&Half],
+) -> fmt::Result {
+    let names = format!("{second} against {first}");
+    let counts = [first, second].map(|name| entry.engines[name].standing.counts());
+    if counts != [true; 2] {
+        return writeln!(out, "| {names} | – | – | No comparison |");
+    }
+    let (whole, lost) = blocks(entry, halves, run.settings.run.blocks);
+    let mut draws = Draws::new(run.settings.run.seed);
+    let mut times = |name: &str, side: usize, of: &dyn Fn(&Block) -> Vec<f64>| {
+        let own: Vec<Vec<f64>> = whole.iter().map(of).collect();
+        let medians: Vec<f64> = own.iter().filter_map(|b| quantile(b, 0.5)).collect();
+        let p95 = tail(pooled(&own, 0.95, &mut draws));
+        let median = quantile(&medians, 0.5);
+        let median = median.map_or_else(|| "–".into(), |v| format!("{v:.3} ms"));
+        let gap = gap(entry, halves, side);
+        let gap = gap.map_or_else(String::new, |g| format!(", gap {g:.3}"));
+        format!("{name} {median}, p95 {p95}{gap}")
+    };
+    let a = times(first, 0, &|b| b.0.clone());
+    let b = times(second, 1, &|b| b.1.clone());
+    let engines = [first, second].map(|name| &run.settings.engines[name]);
+    let barred = if engines.iter().any(|e| e.diagnostic) {
+        Some("No comparison: one measures more than time".into())
+    } else if !run.finished {
+        Some("No verdict: the run isn't finished".into())
+    } else if lost > 0 {
+        let why: BTreeSet<&str> = halves.iter().filter_map(|h| h.failed.as_deref()).collect();
+        let why: Vec<_> = why.into_iter().collect();
+        Some(format!(
+            "No verdict: {lost} lost. {}",
+            cell(&why.join(". "))
+        ))
+    } else {
+        None
+    };
+    let ratio = ratio(&whole).filter(|_| barred.is_none());
+    let share = ratio.map_or_else(
+        || "–".into(),
+        |r| format!("**{:.3}** ({:.3} to {:.3})", r.estimate, r.low, r.high),
+    );
+    let says = barred.unwrap_or_else(|| {
+        let says = ratio.map(|r| said(answer(r, run.settings.run.worth)));
+        says.unwrap_or("Not known yet").into()
+    });
+    writeln!(
+        out,
+        "| {names} | {share}<br>{b}<br>{a} | {} | {says} |",
+        whole.len(),
+    )
+}
+
+/// The middle one of the gaps before an engine's timed samples, in milliseconds, as they really were.
+fn gap(entry: &InCase, halves: &[&Half], side: usize) -> Option<f64> {
+    let gaps: Vec<f64> = halves
+        .iter()
+        .filter(|h| h.side == side)
+        .filter_map(|h| h.ran.as_ref())
+        .flat_map(|ran| ran.samples.iter().skip(entry.case.samples.warm_up))
+        .filter_map(|s| Some(s.gap_ns? as f64 / 1e6))
+        .collect();
+    quantile(&gaps, 0.5)
+}

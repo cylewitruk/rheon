@@ -1,0 +1,23 @@
+[package]
+name = "rheon-bench"
+description = "Times parts of models on any engine that takes part, checks them, and compares them."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+ctrlc = { version = "3.5", features = ["termination"] }
+config = { version = "0.15.27", default-features = false, features = ["json", "toml"] }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_ignored = "0.1.14"
+serde_json.workspace = true
+serde_path_to_error = "0.1.20"
+sha2 = "0.10.9"
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true

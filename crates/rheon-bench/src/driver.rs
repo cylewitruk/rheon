@@ -1,0 +1,503 @@
+//! Runs what the settings say.
+
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    fs::{self, File},
+    io::{BufWriter, ErrorKind, Read as _, Write as _},
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::{
+    CaseSettings, Error, Result, Settings, VERSION, host,
+    process::{self, Running},
+    protocol::{Case, Hello, Prepared, Ran, Reply, Request, Verdict},
+    report,
+    stats::{Draws, orders},
+};
+
+/// How a run is started.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// The folder for the results, which mustn't exist.
+    pub to: PathBuf,
+    /// Whether to run on a busy host.
+    pub busy: bool,
+}
+
+/// How an engine did on a case.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "snake_case")]
+pub enum Standing {
+    /// Its results are within the limits.
+    Right {
+        /// What the checker said.
+        verdict: Verdict,
+    },
+    /// Its results aren't. Its times count for nothing.
+    Wrong {
+        /// What the checker said.
+        verdict: Verdict,
+    },
+    /// Nobody checks this kind.
+    Unchecked,
+    /// It can't run the case.
+    NotRun {
+        /// Why.
+        why: String,
+    },
+    /// It didn't work.
+    Failed {
+        /// Why.
+        why: String,
+    },
+}
+
+impl Standing {
+    /// Whether there are times that count.
+    pub const fn counts(&self) -> bool {
+        matches!(self, Self::Right { .. } | Self::Unchecked)
+    }
+
+    /// Whether it makes sense to time it. Wrong results are timed too, and shown in no comparison.
+    const fn runs(&self) -> bool {
+        self.counts() || matches!(self, Self::Wrong { .. })
+    }
+}
+
+/// What is known about an engine on a case.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entered {
+    /// Who it is.
+    pub hello: Option<Hello>,
+    /// What it runs.
+    pub prepared: Option<Prepared>,
+    /// How it did.
+    pub standing: Standing,
+}
+
+/// A case, its inputs, and who runs it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InCase {
+    /// The case.
+    pub case: CaseSettings,
+    /// SHA-256 of each input file.
+    pub inputs: BTreeMap<String, String>,
+    /// Its engines, by name.
+    pub engines: BTreeMap<String, Entered>,
+}
+
+/// `run.json`: everything but the times.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Run {
+    /// Version of the files.
+    pub version: u32,
+    /// What was asked for.
+    pub settings: Settings,
+    /// Settings that nobody read.
+    pub unread: Vec<String>,
+    /// The commit of the code.
+    pub code: Option<String>,
+    /// The host, at the start and at the end.
+    pub host: Vec<BTreeMap<String, String>>,
+    /// The cases.
+    pub cases: Vec<InCase>,
+    /// Whether every block was tried.
+    pub finished: bool,
+}
+
+/// A line of `blocks.jsonl`: one engine's half of a block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Half {
+    /// Index of the case.
+    pub case: usize,
+    /// Index of the pair.
+    pub pair: usize,
+    /// Which block of the pair.
+    pub block: usize,
+    /// Which of the pair: 0 or 1.
+    pub side: usize,
+    /// Whether it went first.
+    pub first: bool,
+    /// Who it was.
+    pub hello: Option<Hello>,
+    /// What it ran.
+    pub prepared: Option<Prepared>,
+    /// What it did, unless it failed.
+    pub ran: Option<Ran>,
+    /// Why it failed.
+    pub failed: Option<String>,
+    /// The host, before.
+    pub host: BTreeMap<String, String>,
+}
+
+struct Driver<'a> {
+    settings: &'a Settings,
+    to: &'a Path,
+}
+
+impl Driver<'_> {
+    const fn timeout(&self) -> Duration {
+        Duration::from_secs(self.settings.run.timeout_s)
+    }
+
+    fn start(&self, engine: &str) -> Result<Running> {
+        let engine = &self.settings.engines[engine];
+        Running::start(&engine.command, &engine.env, self.timeout())
+    }
+
+    /// Starts `engine` and gets it ready for `case`. `Err` is how it stands then.
+    fn ready(&self, engine: &str, case: &Case) -> Result<(Running, Hello, Prepared), Standing> {
+        let failed = |error: Error| Standing::Failed {
+            why: error.to_string(),
+        };
+        let mut running = self.start(engine).map_err(failed)?;
+        let hello = match running.ask(&Request::Hello).map_err(failed)? {
+            Reply::Hello(hello) => hello,
+            other => return Err(failed(unexpected(&other))),
+        };
+        let case = case.clone();
+        match running.ask(&Request::Prepare { case }).map_err(failed)? {
+            Reply::Prepared(prepared) => Ok((running, hello, prepared)),
+            Reply::NotRun(not_run) => Err(Standing::NotRun { why: not_run.why }),
+            other => Err(failed(unexpected(&other))),
+        }
+    }
+
+    /// Checks `engine` on `case`, in a process of its own.
+    fn enter(&self, engine: &str, at: usize, settings: &CaseSettings, case: &Case) -> Entered {
+        let (mut running, hello, prepared) = match self.ready(engine, case) {
+            Ok(ready) => ready,
+            Err(standing) => {
+                return Entered {
+                    hello: None,
+                    prepared: None,
+                    standing,
+                };
+            }
+        };
+        let standing = self
+            .checked(&mut running, engine, at, settings, case)
+            .and_then(|standing| running.end().map(|()| standing))
+            .unwrap_or_else(|error| Standing::Failed {
+                why: error.to_string(),
+            });
+        Entered {
+            hello: Some(hello),
+            prepared: Some(prepared),
+            standing,
+        }
+    }
+
+    fn checked(
+        &self,
+        running: &mut Running,
+        engine: &str,
+        at: usize,
+        settings: &CaseSettings,
+        case: &Case,
+    ) -> Result<Standing> {
+        let kind = self.settings.kinds.get(&case.kind);
+        let Some(check) = kind.and_then(|k| k.check.as_ref()) else {
+            return Ok(Standing::Unchecked);
+        };
+        let keep = self.settings.keep(settings);
+        // A name may have anything in it, so folders have numbers. What the engine writes is apart from what it's checked with.
+        let number = self.settings.engines.keys().position(|name| name == engine);
+        let folder = format!("{at}-{}", number.unwrap_or_default());
+        let folder = self.to.join("outputs").join(folder);
+        let kept = folder.join("kept");
+        fs::create_dir_all(&kept)?;
+        let request = Request::Check {
+            samples: settings.samples,
+            keep: keep.clone(),
+            to: fs::canonicalize(&kept)?,
+        };
+        let outputs = match running.ask(&request)? {
+            Reply::Checked { outputs } => outputs,
+            other => return Err(unexpected(&other)),
+        };
+        let mut ids: Vec<usize> = outputs.iter().map(|o| o.id).collect();
+        ids.sort_unstable();
+        let mut asked = keep;
+        asked.sort_unstable();
+        if ids != asked {
+            return Err(Error::new(format!(
+                "outputs of samples {ids:?}, not {asked:?}"
+            )));
+        }
+        if let Some(lost) = outputs.iter().find(|o| !o.file.is_file()) {
+            let file = lost.file.display();
+            return Err(Error::new(format!("no output in {file}")));
+        }
+        let file = folder.join("case.json");
+        fs::write(&file, serde_json::to_vec_pretty(case)?)?;
+        let list = folder.join("outputs.json");
+        fs::write(&list, serde_json::to_vec_pretty(&outputs)?)?;
+        let said = process::output(check, &[&file, &list], self.timeout())?;
+        let verdict: Verdict = serde_json::from_slice(&said)
+            .map_err(|e| Error::from(e).during("a verdict that can't be read"))?;
+        Ok(if verdict.right {
+            Standing::Right { verdict }
+        } else {
+            Standing::Wrong { verdict }
+        })
+    }
+
+    /// One engine's samples, in a process of its own, which `half` is told about.
+    fn run_half(
+        &self,
+        engine: &str,
+        entered: &InCase,
+        case: &Case,
+        half: &mut Half,
+    ) -> Result<Ran> {
+        let (mut running, hello, prepared) = self.ready(engine, case).map_err(|standing| {
+            Error::new(match standing {
+                Standing::NotRun { why } | Standing::Failed { why } => why,
+                other => format!("{other:?}"),
+            })
+        })?;
+        half.hello = Some(hello);
+        half.prepared = Some(prepared);
+        let checked = &entered.engines[engine];
+        if (&half.hello, &half.prepared) != (&checked.hello, &checked.prepared) {
+            return Err(Error::new("it isn't, or doesn't run, what was checked"));
+        }
+        let samples = entered.case.samples;
+        let ran = match running.ask(&Request::Run { samples })? {
+            Reply::Ran(ran) => ran,
+            other => return Err(unexpected(&other)),
+        };
+        if !ran.samples.iter().map(|s| s.id).eq(0..samples.total()) {
+            return Err(Error::new(format!(
+                "{} samples that aren't the {} asked for",
+                ran.samples.len(),
+                samples.total()
+            )));
+        }
+        running.end()?;
+        Ok(ran)
+    }
+}
+
+fn unexpected(reply: &Reply) -> Error {
+    Error::new(format!("an unexpected answer: {reply:?}"))
+}
+
+/// SHA-256 of `file`'s bytes.
+fn hash(file: &Path) -> Result<String> {
+    let mut file = File::open(file)?;
+    let (mut hash, mut bytes) = (Sha256::new(), vec![0; 1 << 20]);
+    loop {
+        match file.read(&mut bytes)? {
+            0 => break,
+            read => hash.update(&bytes[..read]),
+        }
+    }
+    Ok(hex(&hash.finalize()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let digits = bytes.iter().flat_map(|b| [b >> 4, b & 15]);
+    digits.map(|d| char::from(DIGITS[usize::from(d)])).collect()
+}
+
+/// Hashes of the files in `folder`, and in those in it, by their path. Not of its manifest.
+fn hashes(folder: &Path) -> Result<BTreeMap<String, String>> {
+    let mut found = BTreeMap::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(at) = folders.pop() {
+        for file in fs::read_dir(&at)? {
+            let file = file?.path();
+            if file.is_dir() {
+                folders.push(file);
+                continue;
+            }
+            let path = file.strip_prefix(folder).unwrap_or(&file);
+            if path != Path::new(MANIFEST) {
+                found.insert(path.to_string_lossy().into_owned(), hash(&file)?);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The file with the hashes of the others.
+const MANIFEST: &str = "manifest.json";
+
+/// The hashes of the inputs in `folder`, which have to be what they were.
+fn unchanged(folder: &Path) -> Result<BTreeMap<String, String>> {
+    let known: BTreeMap<String, String> =
+        serde_json::from_slice(&fs::read(folder.join(MANIFEST))?)?;
+    if hashes(folder)? == known {
+        Ok(known)
+    } else {
+        let folder = folder.display();
+        Err(Error::new(format!("the inputs in {folder} have changed")))
+    }
+}
+
+/// The inputs of `case`, made unless they are there, and each file's hash.
+fn inputs(
+    settings: &Settings,
+    case: &CaseSettings,
+) -> Result<(Option<PathBuf>, BTreeMap<String, String>)> {
+    let kind = settings.kinds.get(&case.kind);
+    let Some(generate) = kind.and_then(|k| k.generate.as_ref()) else {
+        return Ok((None, BTreeMap::new()));
+    };
+    // Whatever decides the inputs is in their folder's name. The case's own name doesn't.
+    let decides = serde_json::to_vec(&(&case.kind, &case.with, case.samples.total(), generate))?;
+    let name = hex(&Sha256::digest(decides));
+    let folder = settings.run.inputs.join(&name);
+    if !folder.exists() {
+        // Made apart, and put in place whole. If another run was faster, its are used.
+        fs::create_dir_all(&settings.run.inputs)?;
+        let own = private(&settings.run.inputs, &name)?;
+        let made = make(settings, case, generate, &own);
+        let placed = made.and_then(|()| Ok(fs::rename(&own, &folder)?));
+        if let Err(error) = placed {
+            // Only here is the folder still this call's.
+            fs::remove_dir_all(&own)?;
+            if !folder.exists() {
+                return Err(error);
+            }
+        }
+    }
+    let known = unchanged(&folder)?;
+    Ok((Some(fs::canonicalize(&folder)?), known))
+}
+
+/// A new folder in `parent`, for this call alone, called after `name`.
+fn private(parent: &Path, name: &str) -> Result<PathBuf> {
+    for count in 0_u64.. {
+        let folder = parent.join(format!("{name}.{count}.making"));
+        match fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(Error::new("no folder is free"))
+}
+
+/// Makes the inputs of `case` in `folder`.
+fn make(
+    settings: &Settings,
+    case: &CaseSettings,
+    generate: &[String],
+    folder: &Path,
+) -> Result<()> {
+    let file = folder.join("case.json");
+    let case = Case {
+        name: String::new(),
+        kind: case.kind.clone(),
+        with: serde_json::json!({ "with": case.with, "samples": case.samples.total() }),
+        inputs: None,
+    };
+    write_json(&file, &case)?;
+    let time = Duration::from_secs(settings.run.timeout_s);
+    process::output(generate, &[&file, folder], time)?;
+    write_json(&folder.join(MANIFEST), &hashes(folder)?)
+}
+
+fn write_json(file: &Path, value: &impl Serialize) -> Result<()> {
+    Ok(fs::write(file, serde_json::to_vec_pretty(value)?)?)
+}
+
+/// Runs everything in `settings`, and writes the results. Settings that nobody read are noted with them.
+pub fn drive(settings: &Settings, unread: &[String], options: &Options) -> Result<()> {
+    let before = host::state();
+    if !options.busy {
+        host::check(&settings.host, &before)?;
+    }
+    let all = settings.all_cases()?;
+    fs::create_dir(&options.to)
+        .map_err(|e| Error::from(e).during(format!("folder {}", options.to.display())))?;
+    let driver = Driver {
+        settings,
+        to: &options.to,
+    };
+    let sampler = settings.host.sampler.as_ref();
+    let _sampler = sampler
+        .map(|command| host::Sampler::start(command, &options.to.join("sampler.log")))
+        .transpose()?;
+    let mut run = Run {
+        version: VERSION,
+        settings: settings.clone(),
+        unread: unread.into(),
+        code: host::code(),
+        host: vec![before],
+        cases: Vec::new(),
+        finished: false,
+    };
+    let mut cases = Vec::new();
+    for (at, case) in all.into_iter().enumerate() {
+        let (folder, hashes) = inputs(settings, &case)?;
+        let told = Case {
+            name: case.name.clone(),
+            kind: case.kind.clone(),
+            with: case.with.clone(),
+            inputs: folder,
+        };
+        let mut engines = BTreeMap::new();
+        for name in settings.compare.iter().flatten() {
+            if let Entry::Vacant(entry) = engines.entry(name.clone()) {
+                entry.insert(driver.enter(name, at, &case, &told));
+            }
+        }
+        cases.push(told);
+        run.cases.push(InCase {
+            case,
+            inputs: hashes,
+            engines,
+        });
+    }
+    write_json(&options.to.join("run.json"), &run)?;
+    let mut lines = BufWriter::new(File::create(options.to.join("blocks.jsonl"))?);
+    for (case, entered) in run.cases.iter().enumerate() {
+        for (pair, names) in settings.compare.iter().enumerate() {
+            let runs = |name: &String| entered.engines[name].standing.runs();
+            if !names.iter().all(runs) {
+                continue;
+            }
+            let seed = settings.run.seed ^ ((case as u64) << 32) ^ (pair as u64);
+            let swapped = orders(settings.run.blocks, &mut Draws::new(seed));
+            for (block, swapped) in swapped.into_iter().enumerate() {
+                let sides = if swapped { [1, 0] } else { [0, 1] };
+                for (place, side) in sides.into_iter().enumerate() {
+                    thread::sleep(Duration::from_millis(settings.run.settle_ms));
+                    let mut half = Half {
+                        case,
+                        pair,
+                        block,
+                        side,
+                        first: place == 0,
+                        hello: None,
+                        prepared: None,
+                        ran: None,
+                        failed: None,
+                        host: host::state(),
+                    };
+                    match driver.run_half(&names[side], entered, &cases[case], &mut half) {
+                        Ok(ran) => half.ran = Some(ran),
+                        Err(error) => half.failed = Some(error.to_string()),
+                    }
+                    writeln!(lines, "{}", serde_json::to_string(&half)?)?;
+                    lines.flush()?;
+                }
+            }
+        }
+    }
+    run.host.push(host::state());
+    run.finished = true;
+    write_json(&options.to.join("run.json"), &run)?;
+    fs::write(options.to.join("report.md"), report(&options.to)?)?;
+    Ok(())
+}
