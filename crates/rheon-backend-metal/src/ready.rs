@@ -61,7 +61,7 @@ impl Ready {
         let Some(set) = self.set() else {
             return;
         };
-        let (mut changed, mut added) = (false, false);
+        let (mut any, mut added) = (false, false);
         for (buffer, is, wanted) in changes {
             // Only changed while the set is locked.
             if is.swap(wanted, Ordering::Relaxed) == wanted {
@@ -73,10 +73,10 @@ impl Ready {
             } else {
                 set.0.removeAllocation(buffer);
             }
-            changed = true;
+            any = true;
             added |= wanted;
         }
-        if changed {
+        if any {
             set.0.commit();
         }
         if added {

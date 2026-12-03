@@ -125,6 +125,11 @@ The last comes after the others.
 
 `Backend::keep_ready` asks for a buffer's memory to stay where the device can use it. It's a hint: no answer depends on it. On Metal, it is a *residency set* that every queue knows. The buffer leaves it when it is freed. Which experts are worth it is the store's [rule](06-loading-experts.md#what-to-keep-10-and-guesses-9).
 
+| As built, 8 pairs, time ÷ time without it | Back to back | After a pause |
+| ---- | ---- | ---- |
+| All 288 experts ready | 0.997 (0.983 to 1.011) | 0.981 (0.967 to 0.995), p95 of all samples 2.92 to 2.34 ms |
+| None, next to a build that has no residency set | 1.007 (1.000 to 1.015) | 1.006 (0.992 to 1.021) |
+
 The system limits how much memory can be held like this, and what is held is missing elsewhere. So nothing is, unless it is asked for.
 
 ## Not decided
