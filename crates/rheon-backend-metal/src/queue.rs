@@ -21,7 +21,7 @@ use objc2_metal::{
 };
 use rheon_core::{
     BatchId, Error, Lease, Result,
-    backend::{self, DeviceBuffer as _},
+    backend::{self, Completion as _, DeviceBuffer as _},
     host::Outcome,
 };
 
@@ -317,11 +317,13 @@ fn settle<C>(part: &mut Vec<C>, mut submit: impl FnMut(Vec<C>) -> Result<Complet
 }
 
 /// Passes the commands between waits and checks to `submit`, stopping at the first failure. Commands that aren't submitted drop here.
+/// Waits for what has already succeeded cut nothing: otherwise the GPU would stop there.
 fn run<C>(steps: Vec<Step<C>>, mut submit: impl FnMut(Vec<C>) -> Result<Completion>) -> Outcome {
     let mut part = Vec::new();
     for step in steps {
         match step {
             Step::Run(command) => part.push(command),
+            Step::Wait(completion) if matches!(completion.poll(), Some(Ok(()))) => {}
             Step::Wait(completion) => {
                 // First, so that a part's failure isn't held up by something that has yet to resolve.
                 settle(&mut part, &mut submit)?;
@@ -450,7 +452,7 @@ fn outcome(commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
+    use std::{assert_matches, collections::VecDeque};
 
     use rheon_core::{
         Backend as _, Batch as _, Completion as _, DType, Error, Queue as _, Signal as _,
@@ -480,22 +482,77 @@ mod tests {
         assert_eq!(parts, [[1, 2]]);
     }
 
+    /// What each wait is for is done once the part before it has been submitted.
     #[test]
     fn parts_are_the_commands_between_waits() {
+        let mut signals = VecDeque::new();
         let steps = [vec![], vec![1], vec![], vec![2, 3], vec![4]]
             .into_iter()
             .flat_map(|part| {
+                let (signal, done) = Signal::new();
+                let signal = if part.is_empty() {
+                    signal.resolve(Ok(()));
+                    None
+                } else {
+                    Some(signal)
+                };
+                signals.extend(signal);
                 let commands = part.into_iter().map(Step::Run);
-                commands.chain([Step::Wait(resolved(Ok(())))])
+                commands.chain([Step::Wait(done)]).collect::<Vec<_>>()
             })
-            .chain([Step::Run(5)]);
+            .chain([Step::Run(5)])
+            .collect();
         let mut parts = Vec::new();
-        run(steps.collect(), |part| {
+        run(steps, |part| {
             parts.push(part);
+            if let Some(signal) = signals.pop_front() {
+                signal.resolve(Ok(()));
+            }
             Ok(resolved(Ok(())))
         })
         .unwrap();
         assert_eq!(parts, [vec![1], vec![2, 3], vec![4], vec![5]]);
+    }
+
+    #[test]
+    fn waits_for_what_is_done_cut_nothing() {
+        let done = || Step::Wait(resolved(Ok(())));
+        let (signal, later) = Signal::new();
+        let mut signal = Some(signal);
+        let steps = vec![
+            done(),
+            Step::Run(1),
+            done(),
+            Step::Run(2),
+            Step::Wait(later),
+            done(),
+            Step::Run(3),
+            done(),
+        ];
+        let mut parts = Vec::new();
+        run(steps, |part| {
+            parts.push(part);
+            if let Some(signal) = signal.take() {
+                signal.resolve(Ok(()));
+            }
+            Ok(resolved(Ok(())))
+        })
+        .unwrap();
+        assert_eq!(parts, [vec![1, 2], vec![3]]);
+    }
+
+    /// What was recorded before it is submitted, and what comes after it isn't.
+    #[test]
+    fn a_wait_for_what_failed_fails_the_batch() {
+        let failed = resolved(Err(Arc::new(Error::Unassigned)));
+        let steps = vec![Step::Run(1), Step::Wait(failed), Step::Run(2)];
+        let mut parts = Vec::new();
+        let outcome = run(steps, |part| {
+            parts.push(part);
+            Ok(resolved(Ok(())))
+        });
+        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned));
+        assert_eq!(parts, [[1]]);
     }
 
     #[test]
