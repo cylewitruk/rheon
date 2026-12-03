@@ -71,7 +71,7 @@ Optional, as [`keep_ready`](../../crates/rheon-core/src/backend.rs) is. A backen
 
 ## Who uses it
 
-`Grown`, in `rheon-states`: the rows of one tensor, with the rules above. `Rows` and GLM-5's state both use it.
+`Grown`, in `rheon-states`: the rows of one tensor, with the rules above. GLM-5's state uses it, and `Rows` will.
 
 - **Windows.** Rows before the window aren't read any more, and their bytes stay until the memory is full. Then only what is needed moves. So a window of 16 rows in a memory of 256 moves once in 240 tokens. A memory more than twice as large as a new one would be is given up at the next step.
 - **Room.** A new memory has room for the larger of a given number and five quarters of what's needed, in steps of 256 rows. Appending alone copies fewer than 5 rows per row.
@@ -102,8 +102,8 @@ Optional, as [`keep_ready`](../../crates/rheon-core/src/backend.rs) is. A backen
 | 2 | The backend's part, on the CPU | Done |
 | 3 | `Grown`; GLM-5's latents and pooled keys | Done |
 | 4 | The same on Metal; `together` | Done |
-| 5 | `Rows`, with windows | CPU |
-| 6 | Time per token against its length, before and after | A free host |
+| 5 | `Rows`, with windows | Attention on Metal that reads `Rows`: until then, only the CPU runs it |
+| 6 | Time per token against its length, before and after | Done for one layer |
 
 ## Not decided
 
