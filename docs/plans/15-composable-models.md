@@ -103,6 +103,28 @@ let engine = Engine::builder()
 - **Model identity** covers every choice, adapter (its contents, targets and order) and hook that can change answers. Saved states and caches of another are refused.
 - **A program that doesn't know its model in advance** picks among the presets that were compiled in. That is a `match` on the config, in one place, or the later `rheon-dyn`.
 
+## Settings
+
+All settings are read in one way, with the `config` crate: a model's `config.json`, and rheon's own.
+
+| Step | What happens |
+| ---- | ---- |
+| 1 | **Layers:** defaults, files (JSON, TOML), the environment, code. A later one wins |
+| 2 | **Nothing is converted.** The result is taken as it is, as a `serde_json::Value`. `config` by itself would turn 2.7 experts into 3 |
+| 3 | **Strictly into structs,** with `serde`. A wrong value is an error that names the setting (`serde_path_to_error`) |
+| 4 | **What nobody read** is listed (`serde_ignored`). It isn't refused: a model's file has many settings that don't matter here |
+
+| Rule | Why |
+| ---- | ---- |
+| A model's crate has only structs. Reading is the facade's, behind a feature | Anyone can bring settings from elsewhere, and a program without files needs no `config` |
+| Layers for a model are given on purpose: `.config_layer(…)`. The environment is read only if the program asks for it, under a prefix of its own | A stray variable shouldn't change a model |
+| Names in the environment are in lower case, so a setting with a capital letter can't be set there. It shows in the list of what nobody read | That is how `config` reads them |
+| Changed settings are part of the model's identity | They make another model |
+| A setting that is there twice in one file: the last one counts | As in Python, which wrote most of these files |
+| No `untagged` enum around a whole document, as GLM-5's has today | It hides which setting was wrong, and what nobody read |
+
+**Names and defaults of a model's settings** come from the authors' code, as there is no official schema that we found. `generate.py` writes theirs down, with the default values, and a test compares them with ours. Each is on one of three lists: read, refused, or doesn't matter here. So a new one is noticed when the version of their code changes.
+
 ## Kernels: composed, too
 
 A GPU is fast when several steps happen in one kernel, with no waiting and no scratch memory in between. Composing only in Rust would lose that. So kernels are composed as well.
@@ -223,7 +245,7 @@ Someone with an idea nobody thought of must be able to build it on rheon *withou
 | | What | Shown by |
 | ---- | ---- | ---- |
 | 0 | [Roadmap step 1](../roadmap.md#order), the baseline, beside this | |
-| 1 | **First slice, on the CPU, end to end.** GLM-5 as a preset, bytes unchanged. A token table that picks, with weights from activations. An expert from another crate, local and on an emulated second host. Experts of two layouts and sizes in one layer, and two versions of one expert in one step, across the split. Two hooks that don't commute, and one at experts across the split | Public code (DeepSeek-V4's table), today's tests, a crate outside the workspace in CI |
+| 1 | **First slice, on the CPU, end to end.** GLM-5 as a preset, bytes unchanged, with its settings read in layers. A token table that picks, with weights from activations. An expert from another crate, local and on an emulated second host. Experts of two layouts and sizes in one layer, and two versions of one expert in one step, across the split. Two hooks that don't commute, and one at experts across the split | Public code (DeepSeek-V4's table), today's tests, a crate outside the workspace in CI |
 | 2 | **Second slice: state.** A window, a cache shared by layers, shared key heads, rotation. A small Llama, which is [step 2b](../roadmap.md#order) | Llama's and Gemma 3n's ways, against public code. Guesses taken back |
 | 3 | **Composed kernels, on Metal:** one template, three pieces, against the hand-written kernel | Bytes and speed, when the GPU is free. *If pieces are slower, this plan changes* |
 | 4 | **The rest of the slots,** as the slices showed: gpt-oss's and Nemotron-H's experts, Gemma's norms, parts side by side, a made-up Mamba layer | Public code |
@@ -233,7 +255,7 @@ Roadmap step 2's builder isn't fixed before slice 1 is done.
 
 ## Tried out
 
-Two throwaway programs, each of two crates, on the compiler alone:
+Throwaway programs. Two of them, each of two crates, on the compiler alone:
 
 | Works | Not tried |
 | ---- | ---- |
@@ -241,6 +263,7 @@ Two throwaway programs, each of two crates, on the compiler alone:
 | A foreign kernel that borrows a layer's state for one call; a step that is taken back | Views of several sequences |
 | A foreign expert that keeps its type when experts are split over emulated hosts, with the same results; wrong records are refused | A real pass, leases, packed weights |
 | Hooks that run in the order they were added | Hooks in plans; composed kernels |
+| Settings in layers (`config` 0.15.27), taken strictly: wrong values are refused and named, unread ones listed, a file and the environment change one | A whole model's file |
 
 ## Not decided
 
