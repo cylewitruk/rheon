@@ -11,6 +11,8 @@ use rheon_core::{
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors};
 
+#[cfg(feature = "moe")]
+use crate::dispatch::Found;
 use crate::{
     Backend, Batch, Buffer,
     access::Use,
@@ -53,6 +55,10 @@ enum Rounded {
 #[cfg(feature = "moe")]
 const PICKED: usize = 32;
 
+/// Bytes of an entry of a table of [`Places`].
+#[cfg(feature = "moe")]
+const PLACE: usize = 24;
+
 /// Outputs that `qmv_quad` computes at once.
 const QUAD: usize = 64;
 
@@ -86,11 +92,11 @@ impl Shape {
     }
 
     /// The same of another family.
-    fn kernel_of<const N: usize>(
+    fn kernel_of<'a>(
         &self,
         family: Family,
         template: &'static str,
-        rest: [&dyn fmt::Display; N],
+        rest: impl IntoIterator<Item = &'a dyn fmt::Display>,
     ) -> Kernel {
         let Self { params, scalar, .. } = self;
         let mut arguments = vec![
@@ -98,7 +104,7 @@ impl Shape {
             params.group_size().to_string(),
             params.bits().to_string(),
         ];
-        arguments.extend(rest.map(ToString::to_string));
+        arguments.extend(rest.into_iter().map(ToString::to_string));
         Kernel::new(family, template, &arguments)
     }
 
@@ -157,9 +163,26 @@ impl Shape {
     /// `x · Wᵀ` with the stored weights, for picks of a gather.
     #[cfg(feature = "moe")]
     fn gathered_stored(&self, rows: usize) -> Launch {
+        self.picks_stored(rows, "picked_qmv", [])
+    }
+
+    /// The same for picks that the kernel looks up.
+    #[cfg(feature = "moe")]
+    fn routed_stored(&self, rows: usize, own: bool) -> Launch {
+        self.picks_stored(rows, "routed_qmv", [&own])
+    }
+
+    #[cfg(feature = "moe")]
+    fn picks_stored<const N: usize>(
+        &self,
+        rows: usize,
+        template: &'static str,
+        rest: [&dyn fmt::Display; N],
+    ) -> Launch {
         let whole = self.rows.is_multiple_of(8) && self.cols.is_multiple_of(self.fast_block());
+        let arguments = [&whole as &dyn fmt::Display].into_iter().chain(rest);
         Launch {
-            kernel: self.kernel_of(Family::Picked, "picked_qmv", [&whole]),
+            kernel: self.kernel_of(Family::Picked, template, arguments),
             grid: Grid::Groups([rows, self.rows.div_ceil(8), 1]),
             group: [32, 2, 1],
         }
@@ -425,6 +448,105 @@ pub unsafe fn picked(
         .constant(4, constant(size.outputs)?.to_ne_bytes());
     let launch = shape.gathered_stored(size.rows);
     // SAFETY: as for this function: the table has an entry per row, whose addresses are of matrices among the arguments.
+    unsafe { base::launch(backend, batch, &launch, arguments) }
+}
+
+/// Where a matrix of each of a layer's experts is: the addresses of its parts, or zeros. All are [alike](Quantized::is_like).
+#[cfg(feature = "moe")]
+#[derive(Debug)]
+pub struct Places {
+    shape: Shape,
+    count: usize,
+    table: View,
+}
+
+#[cfg(feature = "moe")]
+impl Places {
+    /// Where `matrices` are. `None` if there are none, or if one isn't quantized, like the others, and for activations of type `dtype`.
+    pub fn new(
+        backend: &Backend,
+        dtype: DType,
+        matrices: &[Option<&Matrix>],
+    ) -> Result<Option<Self>> {
+        let quantized = matrices.iter().map(|matrix| matrix.map(Matrix::quantized));
+        let matrices: Vec<_> = quantized.collect();
+        let Some(first) = matrices.iter().flatten().copied().flatten().next() else {
+            return Ok(None);
+        };
+        let like = |matrix: Option<&Quantized>| matrix.is_some_and(|m| first.is_like(m));
+        let alike = matrices.iter().flatten().copied().all(like);
+        if !alike || first.shape.check(dtype, WeightArithmetic::Stored).is_err() {
+            return Ok(None);
+        }
+        let parts = |matrix: &Quantized| matrix.parts().map(View::address);
+        let addresses = matrices.iter().map(|m| m.flatten().map_or([0; 3], parts));
+        let bytes: Vec<u8> = addresses.flatten().flat_map(u64::to_ne_bytes).collect();
+        let table = Allocation::new(backend, matrices.len() * PLACE)?;
+        table.write(0, &bytes)?;
+        Ok(Some(Self {
+            shape: first.shape,
+            count: matrices.len(),
+            table: View::from(Arc::new(table)),
+        }))
+    }
+
+    /// Outputs and inputs of each.
+    pub const fn shape(&self) -> [usize; 2] {
+        [self.shape.rows, self.shape.cols]
+    }
+
+    /// A table of three words per expert, the first of which is zero if it isn't there; and how many there are.
+    pub const fn table(&self) -> (&View, usize) {
+        (&self.table, self.count)
+    }
+}
+
+/// A route on the device, as `route` of `moe.metal` writes it.
+#[cfg(feature = "moe")]
+#[derive(Clone, Debug)]
+pub struct Picks {
+    /// For each row, its picks' ids and then their weights.
+    pub route: View,
+    /// Picks of a row.
+    pub top: usize,
+}
+
+/// Forward products with the stored weights of experts that the kernel finds in `places`, one for each pick. An expert that isn't there
+/// gives zeros. The rows of `x` are picks if `own`, and those that pick otherwise.
+///
+/// # Safety
+///
+/// `x`, `out` and the route must hold their rows, as many as `size` has picks, and `found` all that `places` says.
+#[cfg(feature = "moe")]
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
+pub unsafe fn routed(
+    backend: &Backend,
+    batch: &mut Batch,
+    places: &Places,
+    found: &Arc<Found>,
+    picks: &Picks,
+    own: bool,
+    [x, out]: [View; 2],
+    size: Size,
+) -> Result<()> {
+    let shape = &places.shape;
+    // The kernel finds a row's place in 64 bits.
+    shape.check_offsets(Size { rows: 1, ..size })?;
+    let arguments = Arguments::in_order(
+        [
+            (places.table.clone(), Use::Read),
+            (x, Use::Read),
+            (out, Use::Write),
+        ],
+        [constant(size.inputs)?, constant(size.outputs)?],
+    );
+    let arguments = arguments
+        .buffer(5, picks.route.clone(), Use::Read)
+        .constant(6, constant(picks.top)?.to_ne_bytes())
+        .constant(7, constant(places.count)?.to_ne_bytes())
+        .found(Arc::clone(found));
+    let launch = shape.routed_stored(size.rows, own);
+    // SAFETY: as for this function: the kernel uses no address but those in the table.
     unsafe { base::launch(backend, batch, &launch, arguments) }
 }
 

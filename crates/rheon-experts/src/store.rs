@@ -152,23 +152,27 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
         }
         Ok((leases, loads))
     }
+}
 
-    /// Reads every part of a record into its slot.
-    fn read(&self, load: &Load<B>) -> Result<()> {
-        for (part, range) in load.parts.iter().enumerate() {
-            let bytes = self.reader.read(load.fill.key(), part)?;
-            if bytes.len() != range.len() {
-                return Err(Error::Shape(format!(
-                    "{} bytes for part {part} of {:?}, {} long",
-                    bytes.len(),
-                    load.fill.key(),
-                    range.len()
-                )));
-            }
-            load.fill.writer().write(range.start, &bytes)?;
+/// Reads every part of a record into its slot. `parts` says where each goes.
+pub fn fill<B: Backend>(
+    reader: &impl Reader,
+    fill: &Fill<B>,
+    parts: &[Range<usize>],
+) -> Result<()> {
+    for (part, range) in parts.iter().enumerate() {
+        let bytes = reader.read(fill.key(), part)?;
+        if bytes.len() != range.len() {
+            return Err(Error::Shape(format!(
+                "{} bytes for part {part} of {:?}, {} long",
+                bytes.len(),
+                fill.key(),
+                range.len()
+            )));
         }
-        Ok(())
+        fill.writer().write(range.start, &bytes)?;
     }
+    Ok(())
 }
 
 impl<B: Backend, K: Keep> Pool<B, K> {
@@ -239,7 +243,7 @@ impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
         };
         let mut failed = false;
         for load in loads {
-            let outcome = self.read(&load);
+            let outcome = fill(&self.reader, &load.fill, &load.parts);
             failed |= outcome.is_err();
             load.fill.finish(outcome);
         }

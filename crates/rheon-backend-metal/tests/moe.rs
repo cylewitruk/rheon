@@ -10,16 +10,17 @@ use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_metal::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
     Backend as _, Batch as _, CombineOrder, Completion as _, DType, Dense, DenseLayout,
-    DenseMatrix, DeviceBuffer as _, Error, ExpertKey, PickId, Picks, Priority, Queue as _,
-    RecordArithmetic, RecordLayout, Records, RouteRow, Routing, Signal as _, Slot, TensorView,
+    DenseMatrix, DeviceBuffer as _, Error, ExpertKey, ExpertStore as _, Lease, PickId, Picks,
+    Priority, Queue as _, RecordArithmetic, RecordLayout, Records, RouteRow, Routing, Signal as _,
+    Slot, TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
-use rheon_experts::{MemoryReader, OnDemand};
+use rheon_experts::{MemoryReader, OnDemand, Resident};
 use rheon_layers_base::Linear;
 use rheon_layers_ffn::{FeedForward, SwigluActivation as _, SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
-    ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouter as _, Normalize, PickRows,
-    RouterParams, RouterWeights, Swiglu, pick_order, request, swiglu_shapes,
+    ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouted, MoeRouter as _, Normalize,
+    PickRows, RouterParams, RouterWeights, Swiglu, pick_order, request, swiglu_shapes,
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
@@ -1810,4 +1811,373 @@ fn queued_experts_hold_their_leases() {
     drop(rest);
     gate.complete(Ok(()));
     done.wait_host().unwrap();
+}
+
+type List = <Backend as MoeRouted<Swiglu, Affine>>::List;
+
+impl Stack {
+    /// The experts of `ids`, all loaded.
+    fn resident(&self, backend: &Backend, ids: &[u16]) -> Resident<Backend> {
+        let mut reader = MemoryReader::new();
+        let records = (0..).zip(self.records.iter().cloned());
+        reader.add(0, &self.layout, records).unwrap();
+        Resident::load(backend, &reader, ids.iter().copied().map(key)).unwrap()
+    }
+
+    /// A list of them.
+    fn list(&self, backend: &Backend, leases: Vec<Lease<Backend>>) -> Arc<List> {
+        let count = self.records.len();
+        let list =
+            MoeRouted::<Swiglu, Affine>::list(backend, &self.params, &self.layout, count, leases);
+        Arc::new(list.unwrap())
+    }
+
+    /// A router to the experts that picks `top` per row.
+    fn router(&self, top: usize, order: CombineOrder) -> RouterParams {
+        RouterParams {
+            dtype: self.params.dtype,
+            hidden: self.params.hidden,
+            experts: self.records.len(),
+            top,
+            normalize: Normalize::Several,
+            scale: 1.0,
+            order,
+        }
+    }
+
+    fn routed(
+        &self,
+        backend: &Backend,
+        batch: &mut Batch,
+        list: &Arc<List>,
+        router: &RouterParams,
+        [picks, x]: [&Buffer; 2],
+        out: &mut Buffer,
+    ) -> rheon_core::Result<()> {
+        let arithmetic = RecordArithmetic::default();
+        MoeRouted::<Swiglu, Affine>::moe_routed(
+            backend,
+            batch,
+            &self.params,
+            list,
+            &arithmetic,
+            router,
+            picks,
+            x,
+            out,
+        )
+    }
+
+    /// `rows` rows of made-up values.
+    fn inputs(&self, rows: usize) -> Vec<u8> {
+        let values = (0..rows * self.params.hidden).map(|at| u16::try_from(at * 7919 % 1009));
+        let values = values.map(|v| (f32::from(v.unwrap()) - 504.0) / 300.0);
+        bytes(self.params.dtype, &values.collect::<Vec<_>>())
+    }
+}
+
+/// A route as a router writes it.
+fn written(backend: &Backend, route: &Routing) -> Buffer {
+    let rows = route.rows.iter().flat_map(|row| {
+        let ids = row.ids.iter().flat_map(|&id| u32::from(id).to_le_bytes());
+        ids.chain(row.weights.iter().flat_map(|w| w.to_le_bytes()))
+    });
+    let rows: Vec<u8> = rows.collect();
+    backend
+        .upload(&view(DType::U32, route.rows.len(), &rows))
+        .unwrap()
+}
+
+/// Rows of three picks: some rows have an expert twice, and all have each.
+fn three_each(rows: usize, order: CombineOrder) -> Routing {
+    let row = |at: usize| {
+        let ids = [at * 7 + 3, at * 5 + 1, at / 3].map(|id| u16::try_from(id % 4).unwrap());
+        let weights = [3, 5, 7].map(|by| f32::from(u16::try_from((at * by + 1) % 11).unwrap()));
+        RouteRow {
+            ids: ids.into(),
+            weights: weights.map(|w| (w - 4.0) / 3.0).into(),
+        }
+    };
+    Routing {
+        rows: (0..rows).map(row).collect(),
+        order,
+    }
+}
+
+const ORDERS: [CombineOrder; 2] = [CombineOrder::ExpertId, CombineOrder::Pick];
+
+#[test]
+fn experts_that_the_gpu_finds_are_those_of_a_route_on_the_host() {
+    let backend = Backend::new().unwrap();
+    let file = open();
+    let mut stacks: Vec<_> = (0..4).map(|case| Stack::open(&file, case)).collect();
+    for (bits, group) in [(1, 64), (2, 64), (4, 32), (4, 64), (4, 128), (8, 32)] {
+        stacks.extend([DType::BF16, DType::F32].map(|scales| Stack::made(bits, group, scales)));
+    }
+    for (at, stack) in stacks.iter().enumerate() {
+        let store = stack.resident(&backend, &[0, 1, 2, 3]);
+        let list = stack.list(&backend, store.stay(0).unwrap());
+        for rows in [1, 5, 130] {
+            let x = stack.inputs(rows);
+            let x = view(stack.params.dtype, rows, &x);
+            let answers = ORDERS.map(|order| {
+                let mut route = three_each(rows, order);
+                if rows > 100 {
+                    route.rows[7].weights[1] = f32::NAN;
+                    route.rows[8].weights[0] = f32::INFINITY;
+                }
+                let (picks, x_) = (written(&backend, &route), backend.upload(&x).unwrap());
+                let router = stack.router(3, order);
+                let got = run(&backend, &stack.params.rows(rows), 0xee, |batch, out| {
+                    stack.routed(&backend, batch, &list, &router, [&picks, &x_], out)
+                });
+                let want = block_on(&backend, stack, Stored, &x, &route, Buffer::to_bytes);
+                let name = format!("{at}, {rows}, {order:?}");
+                same(&name, &got, &want, stack.params.dtype);
+                got
+            });
+            assert!(rows == 1 || answers[0] != answers[1], "{at}, {rows}");
+        }
+    }
+}
+
+/// The router, the experts and what reads them are in one batch.
+#[test]
+fn experts_can_follow_their_router_in_a_batch() {
+    let backend = Backend::new().unwrap();
+    let stack = Stack::made(4, 64, DType::BF16);
+    let store = stack.resident(&backend, &[0, 1, 2, 3]);
+    let list = stack.list(&backend, store.stay(0).unwrap());
+    let (rows, hidden) = (9, stack.params.hidden);
+    let router = stack.router(2, CombineOrder::Pick);
+    let matrix = (0..4 * hidden).map(|at| f32::from(u16::try_from(at * 31 % 97).unwrap()) / 97.0);
+    let matrix = bytes(DType::F32, &matrix.map(|v| v - 0.5).collect::<Vec<_>>());
+    let weights = RouterWeights {
+        matrix: backend.upload(&view(DType::F32, 4, &matrix)).unwrap(),
+        bias: backend.upload(&view(DType::F32, 4, &[0; 16])).unwrap(),
+    };
+    let x = stack.inputs(rows);
+    let x = view(DType::BF16, rows, &x);
+    let x_ = backend.upload(&x).unwrap();
+    let mut picks = backend.alloc(&router.route(rows)).unwrap();
+    let mut first = backend.alloc(&stack.params.rows(rows)).unwrap();
+    let got = run(&backend, &stack.params.rows(rows), 0xee, |batch, out| {
+        backend.route(batch, &router, &weights, &x_, &mut picks)?;
+        stack.routed(&backend, batch, &list, &router, [&picks, &x_], &mut first)?;
+        // Again, from its own answer, and with the same route.
+        stack.routed(&backend, batch, &list, &router, [&picks, &first], out)
+    });
+    let route = backend.read_route(&router, &picks).unwrap();
+    let mut seen: Vec<_> = route.rows.iter().flat_map(|row| row.ids.clone()).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    assert!(seen.len() > 2, "{seen:?}");
+    let first = block_on(&backend, &stack, Stored, &x, &route, Buffer::to_bytes);
+    let first = view(DType::BF16, rows, &first);
+    let want = block_on(&backend, &stack, Stored, &first, &route, Buffer::to_bytes);
+    same("twice", &got, &want, DType::BF16);
+}
+
+/// One that isn't on the list, and ids that aren't experts. The batch fails, and what comes after it works.
+#[test]
+fn picks_of_experts_that_are_not_listed_fail_their_batch() {
+    let backend = Backend::new().unwrap();
+    let stack = Stack::made(4, 64, DType::BF16);
+    let store = stack.resident(&backend, &[0, 1, 3]);
+    let list = stack.list(&backend, store.stay(0).unwrap());
+    let x = stack.inputs(3);
+    let x = backend.upload(&view(DType::BF16, 3, &x)).unwrap();
+    let queue = backend.new_queue().unwrap();
+    let commit = |ids: [[u32; 2]; 3]| {
+        let route: Vec<u8> = ids
+            .iter()
+            .flat_map(|ids| ids.iter().flat_map(|id| id.to_le_bytes()))
+            .collect();
+        let rows = route
+            .chunks(8)
+            .flat_map(|ids| [ids, &[0, 0, 128, 63, 0, 0, 128, 63]].concat());
+        let rows: Vec<u8> = rows.collect();
+        let picks = backend.upload(&view(DType::U32, 3, &rows)).unwrap();
+        let mut out = backend.alloc(&stack.params.rows(3)).unwrap();
+        let mut batch = queue.batch();
+        let router = stack.router(2, CombineOrder::ExpertId);
+        stack
+            .routed(&backend, &mut batch, &list, &router, [&picks, &x], &mut out)
+            .unwrap();
+        (queue.commit(batch), out)
+    };
+    let good = [[0, 1], [3, 3], [1, 0]];
+    let (done, want) = commit(good);
+    done.wait_host().unwrap();
+    for wrong in [2, 4, 65_536 + 1, 1 << 31, u32::MAX] {
+        for at in 0..3 {
+            let mut ids = good;
+            ids[at][at % 2] = wrong;
+            let (failed, _out) = commit(ids);
+            let (done, out) = commit(good);
+            assert_matches!(failed.wait_host(), Err(Error::Upstream(_)), "{wrong}");
+            done.wait_host().unwrap();
+            assert_eq!(out.to_bytes(), want.to_bytes());
+        }
+    }
+}
+
+/// Also with other work after it in the same batch.
+#[test]
+fn a_batch_with_a_missing_pick_fails_whatever_follows() {
+    let backend = Backend::new().unwrap();
+    let stack = Stack::made(4, 64, DType::BF16);
+    let store = stack.resident(&backend, &[0, 1]);
+    let list = stack.list(&backend, store.stay(0).unwrap());
+    let x = stack.inputs(1);
+    let x = backend.upload(&view(DType::BF16, 1, &x)).unwrap();
+    let queue = backend.new_queue().unwrap();
+    for (id, fails) in [(2, true), (1, false)] {
+        let picks = written(&backend, &one_each(&[id]));
+        let [mut out, mut copy] = [(); 2].map(|()| backend.alloc(&stack.params.rows(1)).unwrap());
+        let mut batch = queue.batch();
+        let router = stack.router(1, CombineOrder::Pick);
+        stack
+            .routed(&backend, &mut batch, &list, &router, [&picks, &x], &mut out)
+            .unwrap();
+        batch.copy(&out, &mut copy).unwrap();
+        assert_eq!(queue.commit(batch).wait_host().is_err(), fails);
+    }
+}
+
+/// Two queues read a list's experts, which stay until both are done.
+#[test]
+fn a_list_in_two_queues_holds_its_experts_for_both() {
+    let backend = Backend::new().unwrap();
+    let stack = Stack::made(4, 64, DType::BF16);
+    let mut reader = MemoryReader::new();
+    let records = (0..).zip(stack.records.iter().cloned());
+    reader.add(0, &stack.layout, records).unwrap();
+    let store = OnDemand::new(Arc::new(backend.clone()), 2, reader).unwrap();
+    let ask = |ids: &[u16]| store.request(0, ids, Priority::Demand);
+    let list = stack.list(&backend, ask(&[0, 1]).unwrap());
+    let x = stack.inputs(1);
+    let x = backend.upload(&view(DType::BF16, 1, &x)).unwrap();
+    let picks = written(&backend, &one_each(&[1]));
+    let router = stack.router(1, CombineOrder::Pick);
+    let queues = [(); 2].map(|()| backend.new_queue().unwrap());
+    let runs = queues.each_ref().map(|queue| {
+        let (gate, opened) = backend.host_completion().unwrap();
+        let mut out = backend.alloc(&stack.params.rows(1)).unwrap();
+        let mut batch = queue.batch();
+        batch.wait(&opened);
+        stack
+            .routed(&backend, &mut batch, &list, &router, [&picks, &x], &mut out)
+            .unwrap();
+        (gate, queue.commit(batch), out)
+    });
+    drop(list);
+    let mut outs = Vec::new();
+    for (gate, done, out) in runs {
+        assert_matches!(ask(&[2]), Err(Error::Pinned));
+        gate.complete(Ok(()));
+        done.wait_host().unwrap();
+        outs.push(out.to_bytes());
+    }
+    assert_eq!(outs[0], outs[1]);
+    ask(&[2, 3]).unwrap();
+}
+
+/// A layer runs by a route on the host if an expert, picked or not, isn't one that the GPU can find.
+#[test]
+fn an_expert_that_is_not_supported_leaves_its_layer_to_the_host() {
+    let backend = Backend::new().unwrap();
+    let params = params(DType::BF16, 128, 256, None);
+    let quantized = |scales| AffineLayout::Quantized {
+        params: AffineParams::new(4, 64).unwrap(),
+        scales,
+    };
+    let layout = |scales| {
+        let shapes = swiglu_shapes(&params);
+        RecordLayout::new(shapes.map(|[r, c]| (r, c, quantized(scales)))).unwrap()
+    };
+    // The same size, so one store's slots hold both.
+    let [own, other] = [DType::BF16, DType::F16].map(layout);
+    let mut reader = MemoryReader::new();
+    reader.add(0, &other, [(0, vec![0; other.size()])]).unwrap();
+    let store = Resident::load(&backend, &reader, [key(0)]).unwrap();
+    let list = |records: &RecordLayout<AffineLayout>| {
+        let leases = store.stay(0).unwrap();
+        let list = MoeRouted::<Swiglu, Affine>::list(&backend, &params, records, 1, leases);
+        MoeRouted::<Swiglu, Affine>::takes(&backend, &list.unwrap(), &choices(Stored))
+    };
+    assert!(list(&own));
+    assert!(!list(&other));
+}
+
+/// Until the GPU is done, though the list is gone.
+#[test]
+fn lists_hold_their_experts_until_the_gpu_is_done() {
+    let backend = Backend::new().unwrap();
+    let stack = Stack::made(4, 64, DType::BF16);
+    let mut reader = MemoryReader::new();
+    let records = (0..).zip(stack.records.iter().cloned());
+    reader.add(0, &stack.layout, records).unwrap();
+    let store = OnDemand::new(Arc::new(backend.clone()), 2, reader).unwrap();
+    let ask = |ids: &[u16]| store.request(0, ids, Priority::Demand);
+    let list = stack.list(&backend, ask(&[0, 1]).unwrap());
+    let x = stack.inputs(1);
+    let x = backend.upload(&view(DType::BF16, 1, &x)).unwrap();
+    let route = Routing {
+        rows: vec![RouteRow {
+            ids: vec![0, 1],
+            weights: vec![1.0; 2],
+        }],
+        order: CombineOrder::Pick,
+    };
+    let picks = written(&backend, &route);
+    let mut out = backend.alloc(&stack.params.rows(1)).unwrap();
+    let queue = backend.new_queue().unwrap();
+    let (gate, opened) = backend.host_completion().unwrap();
+    let mut batch = queue.batch();
+    batch.wait(&opened);
+    let router = stack.router(2, CombineOrder::Pick);
+    stack
+        .routed(&backend, &mut batch, &list, &router, [&picks, &x], &mut out)
+        .unwrap();
+    let done = queue.commit(batch);
+    drop(list);
+    assert_matches!(ask(&[2]), Err(Error::Pinned));
+    gate.complete(Ok(()));
+    done.wait_host().unwrap();
+    ask(&[2, 3]).unwrap();
+}
+
+#[test]
+fn experts_that_the_gpu_cannot_find_are_not_taken() {
+    let backend = Backend::new().unwrap();
+    let file = open();
+    let takes = |stack: &Stack, arithmetic| {
+        let store = stack.resident(&backend, &[0, 1, 2, 3]);
+        let list = stack.list(&backend, store.stay(0).unwrap());
+        MoeRouted::<Swiglu, Affine>::takes(&backend, &list, &choices(arithmetic))
+    };
+    let quantized = Stack::made(4, 64, DType::BF16);
+    assert!(takes(&quantized, Stored));
+    assert!(!takes(&quantized, Rounded));
+    // Some of its matrices are unquantized.
+    let uneven = Stack::open(&file, 4);
+    assert!(!takes(&uneven, Stored));
+    // Nothing is there.
+    let none = quantized.list(&backend, Vec::new());
+    assert!(!MoeRouted::<Swiglu, Affine>::takes(
+        &backend,
+        &none,
+        &choices(Stored)
+    ));
+    // What isn't taken is refused, and records nothing.
+    let store = uneven.resident(&backend, &[0]);
+    let list = uneven.list(&backend, store.stay(0).unwrap());
+    let x = backend.alloc(&uneven.params.rows(1)).unwrap();
+    let mut out = backend.alloc(&uneven.params.rows(1)).unwrap();
+    let picks = written(&backend, &one_each(&[0]));
+    let mut batch = backend.new_queue().unwrap().batch();
+    let router = uneven.router(1, CombineOrder::Pick);
+    let got = uneven.routed(&backend, &mut batch, &list, &router, [&picks, &x], &mut out);
+    assert_matches!(got, Err(Error::Unsupported(_)));
 }

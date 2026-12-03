@@ -4,7 +4,7 @@ use std::{assert_matches, cell::RefCell, mem, num::NonZeroUsize, ops::Range, syn
 
 use rheon_backend_cpu::{Backend, Batch, Buffer, Queue, Writer};
 use rheon_core::{
-    Backend as _, CacheRows, Commit, DType, DeviceBuffer as _, Error, Queue as _, Result,
+    Backend as _, CacheRows, Commit, Cut, DType, DeviceBuffer as _, Error, Queue as _, Result,
     SequenceState, Step, TensorDesc,
     ir::{Bindings, Block, Bound, Effect, Lane, Stage, StateUse, StepPlan, StepShape, ValueKind},
     lower::{Lower, LowerCx},
@@ -769,7 +769,7 @@ fn a_segment_that_fails_between_writer_and_reader_keeps_nothing() {
             &toy,
             &mut values,
             &[&sequence],
-            &[1, 3],
+            &[Cut::Land(1), Cut::Land(3)],
             |_, _| {
                 if fails {
                     Err(Error::Backend("stopped".into()))
@@ -986,7 +986,7 @@ fn a_state_that_isnt_there_is_noticed_before_anything_is_committed() {
         &toy,
         &mut values,
         &[&sequence],
-        &[1],
+        &[Cut::Land(1)],
         |_, _| {
             committed += 1;
             Ok(())

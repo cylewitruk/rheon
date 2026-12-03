@@ -4,17 +4,20 @@
 use std::{
     assert_matches,
     cell::Cell,
+    num::NonZeroUsize,
     panic::{self, AssertUnwindSafe},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
     },
+    thread,
+    time::Duration,
 };
 
 use rheon_backend_cpu::{Backend, Buffer, Completion, Queue};
 use rheon_core::{
-    Backend as _, Batch as _, Commit, Completion as _, Error, Queue as _, Result, SequenceState,
-    Signal as _, Step,
+    Backend as _, Batch as _, Commit, Completion as _, Cut, Error, Queue as _, QueueId, Result,
+    SequenceState, Signal as _, Step,
     ir::{Bindings, Block, Lane, Stage, StateUse, StepPlan, StepShape, ValueKind},
     lower::{Lower, LowerCx},
     sequence,
@@ -416,6 +419,7 @@ fn segmented<Q: rheon_core::Queue<Backend>>(
     lowerer: &Gates,
     boundaries: &[usize],
 ) -> (Step<Kv, Backend>, Vec<Completion>) {
+    let cuts: Vec<_> = boundaries.iter().map(|&stage| Cut::Land(stage)).collect();
     let mut step = Step::new(queue);
     step.stage(seq, 1).unwrap();
     let mut segments = Vec::new();
@@ -425,7 +429,7 @@ fn segmented<Q: rheon_core::Queue<Backend>>(
         lowerer,
         &mut Bindings::new(plan),
         &[&*seq],
-        boundaries,
+        &cuts,
         |done, _values| {
             segments.push(done.clone());
             Ok(())
@@ -433,6 +437,165 @@ fn segmented<Q: rheon_core::Queue<Backend>>(
     )
     .unwrap();
     (step, segments)
+}
+
+/// Encodes `plan` for `seq` with a cut that nothing waits at before its second stage.
+fn submitted(
+    queue: &rheon_backend_cpu::Queue,
+    seq: &mut Sequence,
+    plan: &StepPlan<Backend>,
+    lowerer: &Gates,
+) -> Step<Kv, Backend> {
+    let mut step = Step::new(queue);
+    step.stage(seq, 1).unwrap();
+    step.encode_segmented(
+        queue,
+        plan,
+        lowerer,
+        &mut Bindings::new(plan),
+        &[&*seq],
+        &[Cut::Submit(1)],
+        |_, _| panic!("nobody lands here"),
+    )
+    .unwrap();
+    step
+}
+
+/// The whole step is recorded while its first segment still waits. It publishes once all have ended.
+#[test]
+fn a_step_that_goes_on_is_recorded_before_its_first_segment_ends() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let plan = plan(1);
+    let (signal, gate) = gate();
+    let step = submitted(&queue, &mut seq, &plan, &Gates::new([gate]));
+    let running = step.submit(&queue).unwrap();
+    signal.complete(Ok(()));
+    running.finish(&mut [&mut seq], &[1]).unwrap();
+    assert_eq!((seq.position(), pages(&seq)), (1, 0));
+}
+
+/// The first segment fails. The second one runs, and succeeds, all the same. Nothing is published, and the next step works.
+#[test]
+fn a_step_that_goes_on_fails_if_any_segment_does() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let plan = plan(1);
+    let (signal, gate) = gate();
+    let step = submitted(&queue, &mut seq, &plan, &Gates::new([gate]));
+    signal.complete(Err(Error::Backend("first".into())));
+    let running = step.submit(&queue).unwrap();
+    assert_matches!(
+        running.finish(&mut [&mut seq], &[1]),
+        Err(Error::Upstream(_))
+    );
+    assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
+    let mut step = Step::new(&queue);
+    step.stage(&mut seq, 1).unwrap();
+    encode(&mut step, &[&seq], 1, false).unwrap();
+    let running = step.submit(&queue).unwrap();
+    running.finish(&mut [&mut seq], &[1]).unwrap();
+    assert_eq!(seq.position(), 1);
+}
+
+/// What goes on without a wait depends on the queue's order.
+#[test]
+fn a_step_that_goes_on_stays_in_its_queue() {
+    let (first, second) = (queue(), queue());
+    let mut seq = Sequence::new(Kv::default());
+    let plan = plan(1);
+    let (signal, gate) = gate();
+    let step = submitted(&first, &mut seq, &plan, &Gates::new([gate]));
+    assert_matches!(step.submit(&second), Err(Error::InvalidConfig(_)));
+    signal.complete(Ok(()));
+    while seq.is_busy() {
+        thread::yield_now();
+    }
+    assert_eq!((seq.position(), pages(&seq)), (0, 0));
+}
+
+/// The host sees nothing of a segment that succeeds after one that fails.
+#[test]
+fn nobody_lands_after_a_segment_that_failed() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let plan = plan_with(1, 3);
+    let (signal, failed) = gate();
+    signal.complete(Err(Error::Backend("first".into())));
+    let (second, waits) = gate();
+    let mut step = Step::new(&queue);
+    step.stage(&mut seq, 1).unwrap();
+    let outcome = step.encode_segmented(
+        &queue,
+        &plan,
+        &Gates::new([failed, waits]),
+        &mut Bindings::new(&plan),
+        &[&seq],
+        &[Cut::Submit(1), Cut::Land(2)],
+        |_, _| panic!("nobody lands"),
+    );
+    assert_matches!(outcome, Err(Error::Upstream(_)));
+    assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
+    // The second one is still under way.
+    assert!(seq.is_busy());
+    second.complete(Ok(()));
+    while seq.is_busy() {
+        thread::yield_now();
+    }
+    assert_eq!((seq.position(), pages(&seq)), (0, 0));
+}
+
+/// The host waits for the oldest segment once as many are under way as may be.
+#[test]
+fn a_step_goes_on_only_so_far_ahead() {
+    for (most, ends) in [(1, 3), (2, 2), (3, 1), (4, 0)] {
+        let queue = queue();
+        let mut seq = Sequence::new(Kv::default());
+        let plan = plan_with(1, 4);
+        let (signals, gates): (Vec<_>, Vec<_>) = (0..4).map(|_| gate()).unzip();
+        let resolved = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for signal in signals {
+                    thread::sleep(Duration::from_millis(20));
+                    resolved.fetch_add(1, AtomicOrdering::SeqCst);
+                    signal.complete(Ok(()));
+                }
+            });
+            let mut step = Step::new(&queue);
+            step.run_ahead(NonZeroUsize::new(most).unwrap());
+            step.stage(&mut seq, 1).unwrap();
+            step.encode_segmented(
+                &queue,
+                &plan,
+                &Gates::new(gates),
+                &mut Bindings::new(&plan),
+                &[&seq],
+                &[1, 2, 3].map(Cut::Submit),
+                |_, _| panic!("nobody lands here"),
+            )
+            .unwrap();
+            assert!(resolved.load(AtomicOrdering::SeqCst) >= ends, "{most}");
+            let running = step.submit(&queue).unwrap();
+            running.finish(&mut [&mut seq], &[1]).unwrap();
+        });
+    }
+}
+
+/// What was committed keeps the step's pages, also if the step is dropped.
+#[test]
+fn a_dropped_step_that_goes_on_stays_busy_until_its_segments_end() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let plan = plan(1);
+    let (signal, gate) = gate();
+    drop(submitted(&queue, &mut seq, &plan, &Gates::new([gate])));
+    assert!(seq.is_busy());
+    signal.complete(Ok(()));
+    while seq.is_busy() {
+        thread::yield_now();
+    }
+    assert_eq!((seq.position(), pages(&seq)), (0, 0));
 }
 
 #[test]
@@ -522,7 +685,11 @@ fn rejected_plan_can_be_retried_but_not_submitted() {
 
     let mut step = Step::new(&queue);
     step.stage(&mut seq, 1).unwrap();
-    for boundaries in [&[0][..], &[2], &[1, 1]] {
+    for cuts in [
+        &[Cut::Land(0)][..],
+        &[Cut::Submit(2)],
+        &[Cut::Land(1), Cut::Submit(1)],
+    ] {
         assert_matches!(
             step.encode_segmented(
                 &queue,
@@ -530,7 +697,7 @@ fn rejected_plan_can_be_retried_but_not_submitted() {
                 &Recorder { fail: false },
                 &mut Bindings::new(&plan),
                 &[&seq],
-                boundaries,
+                cuts,
                 |_, _| Ok(()),
             ),
             Err(Error::InvalidConfig(_))
@@ -584,6 +751,10 @@ struct PanicsOnCommit {
 }
 
 impl rheon_core::Queue<Backend> for PanicsOnCommit {
+    fn id(&self) -> QueueId {
+        self.inner.id()
+    }
+
     fn batch(&self) -> rheon_backend_cpu::Batch {
         self.inner.batch()
     }
@@ -643,6 +814,10 @@ struct OneSlot {
 }
 
 impl rheon_core::Queue<Backend> for OneSlot {
+    fn id(&self) -> QueueId {
+        self.inner.id()
+    }
+
     fn batch(&self) -> rheon_backend_cpu::Batch {
         assert_eq!(
             self.open.fetch_add(1, AtomicOrdering::Relaxed),
@@ -674,7 +849,7 @@ fn a_step_never_holds_two_open_batches() {
         &Recorder { fail: false },
         &mut Bindings::new(&plan),
         &[&seq],
-        &[1, 2],
+        &[Cut::Land(1), Cut::Submit(2)],
         // The host uses the queue itself at each boundary, as an expert upload would.
         |_, _| queue.commit(queue.batch()).wait_host(),
     )

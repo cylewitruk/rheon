@@ -7,7 +7,7 @@ use std::{cell::RefCell, collections::HashMap, path::Path, sync::Arc};
 use rheon_arch_glm5::{AttentionKind, Config, Coverage, Glm5, Parts, Preset, State, catalog};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Architecture as _, Backend as _, DType, Dense, ExpertCatalog, Profile, Result, RouteRow,
+    Architecture as _, Backend as _, Cut, DType, Dense, ExpertCatalog, Profile, Result, RouteRow,
     Routing, Sequence, Step, TensorDesc, TensorSource, TensorView,
     ir::{Bindings, Block, Bound, Mix, PlanCtx, Stage, StateUse, StepPlan, StepShape, ValueId},
     lower::{Lower, LowerCx},
@@ -227,7 +227,7 @@ fn steps(run: &Run, force: bool) -> Vec<HashMap<String, Bound<Backend>>> {
             let tokens = Bound::Buffer(run.buffer(step, "tokens"));
             values.bind(plan.inputs()[0], tokens).unwrap();
             let boundaries = Model::boundaries(&plan);
-            let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
+            let stages: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
             let mut routes = boundaries.iter();
             let mut pass = Step::new(&queue);
             pass.stage(&mut sequence, rows).unwrap();

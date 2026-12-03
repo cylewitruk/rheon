@@ -140,6 +140,19 @@ impl<B: MoeRouter> Routes<B> for Fused {
     }
 }
 
+/// A way to route whose route on the device is what [`MoeRouter::route`] writes, and which [lands](Routes::land) what that says: the same
+/// experts, weights and order.
+pub trait DeviceRoutes<B: Backend>: Routes<B> {
+    /// The settings of that.
+    fn router(params: &Self::Params) -> &RouterParams;
+}
+
+impl<B: MoeRouter> DeviceRoutes<B> for Fused {
+    fn router(params: &RouterParams) -> &RouterParams {
+        params
+    }
+}
+
 /// What a [`Parted`] route needs of a backend. The same row and weights always give the same logits, whatever else is in the batch.
 pub trait RouteSteps: Backend {
     /// Encodes `out = x · matrixᵀ + bias` for the rows of `x`, of `hidden` values of the first type, and an `f32` matrix of

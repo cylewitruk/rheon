@@ -264,7 +264,7 @@ impl Drop for Held<'_> {
     }
 }
 
-/// A queue's use of an allocation, held until the GPU has finished with it.
+/// A use of an allocation, held until it has ended: a queue's, when the GPU has finished.
 #[derive(Debug)]
 pub struct Grant {
     allocation: Arc<Allocation>,
@@ -281,6 +281,13 @@ impl Grant {
             user,
             mode,
         }
+    }
+}
+
+impl Grant {
+    /// The allocation.
+    pub const fn allocation(&self) -> &Arc<Allocation> {
+        &self.allocation
     }
 }
 

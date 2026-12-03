@@ -44,6 +44,10 @@ name = "moe"
 required-features = ["moe"]
 
 [[test]]
+name = "routed"
+required-features = ["moe"]
+
+[[test]]
 name = "attention"
 required-features = ["attn", "ssm"]
 

@@ -6,7 +6,7 @@ use foreign_expert::{Mine, MyParts, Squared, SquaredParams, experts_of};
 use rheon_arch_glm5::{Config, Coverage, Glm5};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Activations, Architecture as _, Backend as _, CombineOrder, Completion as _, DType, Dense,
+    Activations, Architecture as _, Backend as _, CombineOrder, Completion as _, Cut, DType, Dense,
     Expert as _, ExpertCatalog, ExpertKey, Picks, Priority, Queue as _, RecordArithmetic,
     Records as _, RouteRow, Routing, Sequence, Step, TensorDesc, TensorSource, TensorView,
     ir::{Bindings, Block, Bound, PlanCtx, StepShape, ValueKind},
@@ -329,7 +329,7 @@ fn a_whole_model_runs_with_the_crates_own_parts() {
         }
         let views: Vec<_> = sequences.iter().map(|s| &**s).collect();
         let boundaries = Model::boundaries(&plan);
-        let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
+        let stages: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
         let mut routes = boundaries.iter();
         let mut picked = Vec::new();
         step.encode_segmented(

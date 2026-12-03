@@ -27,7 +27,7 @@ pub use arch::{Architecture, Commit, SequenceState};
 pub use arithmetic::{Profile, RecordArithmetic, WeightArithmetic};
 pub use backend::{
     Backend, Batch, BatchId, BufferId, BufferWriter, CacheRows, Completion, DeviceBuffer, Queue,
-    Signal,
+    QueueId, Signal,
 };
 pub use dtype::DType;
 pub use engine::{EngineApi, TokenId};
@@ -39,5 +39,5 @@ pub use records::{
     Activations, Expert, ExpertCatalog, ExpertLayout, ExpertParams, Experts, LayerExperts,
     NoExpert, RecordLayout, RecordMatrix, RecordPart, Records, Set,
 };
-pub use sequence::{Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
+pub use sequence::{Cut, Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
 pub use tensor::{TensorDesc, TensorSource, TensorView};

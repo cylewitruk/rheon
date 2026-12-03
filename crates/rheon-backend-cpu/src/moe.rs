@@ -1,14 +1,17 @@
 //! Mixture-of-experts kernels. An expert's buffer holds its record: its gate, up and down matrices.
 
+use std::sync::Arc;
+
 use rheon_core::{
-    Activations, Error, PickId, QuantFormat, RecordArithmetic, RecordMatrix, RecordPart, Records,
-    Result, Routing, TensorView, WeightArithmetic,
+    Activations, Error, Lease, PickId, QuantFormat, RecordArithmetic, RecordMatrix, RecordPart,
+    Records, Result, Routing, TensorView, WeightArithmetic,
     backend::{Batch as _, DeviceBuffer as _},
 };
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
-    ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouter, PickRows,
-    RouterParams, RouterWeights, Swiglu, check_experts, check_router, swiglu_record,
+    ExactMoe, ExactMoeRouted, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouted,
+    MoeRouter, PickRows, RouterParams, RouterWeights, Swiglu, check_experts, check_list,
+    check_routed, check_router, swiglu_record,
 };
 
 use crate::{
@@ -22,6 +25,7 @@ pub enum Op {
     Route(Route),
     Experts(Experts),
     Combine(Combine),
+    Routed(Routed),
 }
 
 impl Op {
@@ -30,6 +34,7 @@ impl Op {
             Self::Route(route) => route.run(),
             Self::Experts(experts) => experts.run(),
             Self::Combine(combine) => combine.run(),
+            Self::Routed(routed) => routed.run(),
         }
     }
 }
@@ -126,7 +131,7 @@ impl Stored {
 
 impl Experts {
     fn run(self) -> Result<()> {
-        let (t, a) = (self.t, &self.arithmetic);
+        let (t, a) = (self.t, self.arithmetic);
         let rows = t.read(&self.x);
         let rows: Vec<_> = rows.chunks_exact(self.params.hidden).collect();
         let mut out = Vec::new();
@@ -137,17 +142,163 @@ impl Experts {
                 [gate?, up?, down?]
             };
             for pick in picks {
-                let x = rows[pick.row];
-                let act: Vec<f32> = gate
-                    .product(t, a.gate, x)
-                    .into_iter()
-                    .zip(up.product(t, a.up, x))
-                    .map(|(gate, up)| swiglu(t, gate, up, self.params.clamp))
-                    .collect();
-                out.extend(down.product(t, a.down, &act));
+                let matrices = [&gate, &up, &down];
+                out.extend(output(t, &self.params, a, matrices, rows[pick.row]));
             }
         }
         t.write(&self.out, &out)
+    }
+}
+
+/// An expert's output for a row: of its gate, up and down matrices.
+fn output(
+    t: Element,
+    params: &SwigluParams,
+    arithmetic: SwigluWeights<WeightArithmetic>,
+    [gate, up, down]: [&Matrix; 3],
+    x: &[f32],
+) -> Vec<f32> {
+    let gate = gate.product(t, arithmetic.gate, x).into_iter();
+    let both = gate.zip(up.product(t, arithmetic.up, x));
+    let act: Vec<f32> = both
+        .map(|(gate, up)| swiglu(t, gate, up, params.clamp))
+        .collect();
+    down.product(t, arithmetic.down, &act)
+}
+
+/// Adds the outputs of a row's picks, `hidden` wide, in order: each product and each sum rounded.
+fn add_up<'a>(
+    t: Element,
+    hidden: usize,
+    picks: impl Iterator<Item = (f32, &'a [f32])>,
+) -> Vec<f32> {
+    let mut acc = vec![0.0_f32; hidden];
+    for (weight, values) in picks {
+        for (a, v) in acc.iter_mut().zip(values) {
+            *a = t.round(*a + t.round(weight * v));
+        }
+    }
+    acc
+}
+
+/// Where a layer's experts are: each one's lease, and its gate, up and down in its record. It holds the leases.
+pub struct List {
+    params: SwigluParams,
+    experts: Vec<Option<(Lease<Backend>, [Stored; 3])>>,
+    /// Whether each of their matrices rounds its weights, if that is asked for.
+    rounds: Vec<[Option<bool>; 3]>,
+}
+
+/// Experts of a route that is read when they run.
+pub struct Routed {
+    t: Element,
+    arithmetic: SwigluWeights<WeightArithmetic>,
+    list: Arc<List>,
+    router: RouterParams,
+    picks: Buffer,
+    x: Buffer,
+    out: Buffer,
+}
+
+impl Routed {
+    fn run(self) -> Result<()> {
+        let (t, params) = (self.t, &self.list.params);
+        let route = self.router.decode(&self.picks.lock())?;
+        let rows = t.read(&self.x);
+        let mut out = Vec::with_capacity(rows.len());
+        for (at, x) in rows.chunks_exact(params.hidden).enumerate() {
+            let picked = &route.rows[at];
+            let outputs = picked.ids.iter().map(|&id| {
+                let expert = self.list.experts.get(usize::from(id));
+                let (lease, matrices) = expert
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| Error::Backend(format!("a pick of expert {id}, not listed")))?;
+                let record = lease.buffer().lock();
+                let [gate, up, down] = matrices.each_ref().map(|m| m.load(&record));
+                let matrices = [&gate?, &up?, &down?];
+                Ok(output(t, params, self.arithmetic, matrices, x))
+            });
+            let outputs = outputs.collect::<Result<Vec<_>>>()?;
+            let order = route.combine_order(at).into_iter();
+            let picks = order.map(|place| (picked.weights[place], &outputs[place][..]));
+            out.extend(add_up(t, params.hidden, picks));
+        }
+        t.write(&self.out, &out)
+    }
+}
+
+impl<Q: QuantFormat<Layout: base::Stored>> ExactMoeRouted<Swiglu, Q> for Backend where
+    Self: ExactMoe<Swiglu, Q>
+{
+}
+
+impl<Q: QuantFormat<Layout: base::Stored>> MoeRouted<Swiglu, Q> for Backend {
+    type List = List;
+
+    fn list(
+        &self,
+        params: &SwigluParams,
+        records: &impl Records<Q::Layout>,
+        count: usize,
+        experts: Vec<Lease<Self>>,
+    ) -> Result<List> {
+        Element::new(params.dtype)?;
+        let mut rounds = Vec::new();
+        let experts = check_list(records, count, experts)?.into_iter();
+        let experts = experts.map(|lease| {
+            let Some(lease) = lease else { return Ok(None) };
+            let record = swiglu_record(params, records.of(lease.key())?)?;
+            let each = record.each_ref();
+            rounds.push(each.map(|matrix| base::Stored::rounds(&matrix.layout)));
+            Ok(Some((lease, record.each_ref().map(Stored::new))))
+        });
+        Ok(List {
+            params: *params,
+            experts: experts.collect::<Result<_>>()?,
+            rounds,
+        })
+    }
+
+    fn takes(&self, list: &List, arithmetic: &RecordArithmetic) -> bool {
+        let Ok(t) = Element::new(list.params.dtype) else {
+            return false;
+        };
+        list.rounds.iter().all(|matrices| {
+            let mut matrices = matrices.iter().enumerate();
+            matrices.all(|(at, rounds)| base::check_rounded(t, arithmetic.at(at), *rounds).is_ok())
+        })
+    }
+
+    fn moe_routed(
+        &self,
+        batch: &mut Batch,
+        params: &SwigluParams,
+        list: &Arc<List>,
+        arithmetic: &RecordArithmetic,
+        router: &RouterParams,
+        picks: &Buffer,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(params.dtype)?;
+        check_routed::<Self>(router, list.experts.len(), picks, x, out)?;
+        let own = (router.dtype, router.hidden) == (params.dtype, params.hidden);
+        if list.params != *params || !own {
+            return Err(Error::InvalidConfig("a list of other experts".into()));
+        }
+        if !MoeRouted::<Swiglu, Q>::takes(self, list, arithmetic) {
+            return Err(Error::Unsupported("rounded weights of these experts"));
+        }
+        batch.run(Command::Moe(Box::new(Op::Routed(Routed {
+            t,
+            arithmetic: SwigluWeights::from(arithmetic),
+            list: Arc::clone(list),
+            router: *router,
+            picks: picks.alias(),
+            x: x.alias(),
+            out: out.alias(),
+        }))));
+        Ok(())
     }
 }
 
@@ -168,14 +319,12 @@ impl Combine {
         let outputs: Vec<_> = self.parts.iter().flat_map(|p| t.read(p)).collect();
         let mut out = Vec::with_capacity(self.route.rows.len() * hidden);
         for (row, (route, sources)) in self.route.rows.iter().zip(&self.sources).enumerate() {
-            let mut acc = vec![0.0_f32; hidden];
-            for position in self.route.combine_order(row) {
+            let order = self.route.combine_order(row).into_iter();
+            let picks = order.map(|position| {
                 let values = &outputs[sources[position] * hidden..][..hidden];
-                for (a, v) in acc.iter_mut().zip(values) {
-                    *a = t.round(*a + t.round(route.weights[position] * v));
-                }
-            }
-            out.extend(acc);
+                (route.weights[position], values)
+            });
+            out.extend(add_up(t, hidden, picks));
         }
         t.write(&self.out, &out)
     }

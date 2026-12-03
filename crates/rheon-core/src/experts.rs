@@ -219,4 +219,11 @@ pub trait ExpertStore<B: Backend>: Send + Sync {
     /// Pins experts `ids` of `layer`, in the same order, starting their loads where needed. Wait on each
     /// lease's [`loaded`](Lease::loaded) completion before reading it.
     fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>>;
+
+    /// Pins the experts of `layer` that are loaded and stay so, by ascending number. Others still come by request. Only a store
+    /// that has room for what is asked of it besides may name any.
+    fn stay(&self, layer: u16) -> Result<Vec<Lease<B>>> {
+        let _ = layer;
+        Ok(Vec::new())
+    }
 }
