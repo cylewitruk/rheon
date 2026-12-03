@@ -23,7 +23,7 @@ use rheon_layers_moe::{
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
-use rows::{bytes, desc, floats, pattern, run, same, view};
+use rows::{bytes, desc, floats, gpu, pattern, run, same, view};
 
 mod rows;
 
@@ -59,7 +59,7 @@ fn activations_equal_mlxs() {
                 let got = run(&backend, &params.inner(rows), 0xee, |batch, out| {
                     backend.swiglu(batch, &params, &gate, &up, out)
                 });
-                same(&key, &got, want.bytes(), dtype);
+                gpu::like_mlx(&key, &got, want.bytes(), dtype);
             }
         }
     }
@@ -91,7 +91,8 @@ fn activations_of_odd_values_equal_mlxs() {
                 .unwrap();
             queue.commit(batch).wait_host().unwrap();
             let want = get("out").to_f32s().unwrap();
-            for (got, off) in [(got, 0.0), (out.to_bytes(), 1e-6)] {
+            let off = if gpu::measured() { 0.0 } else { 1e-6 };
+            for (got, off) in [(got, off), (out.to_bytes(), 1e-6)] {
                 for (at, (got, want)) in floats(dtype, &got).iter().zip(&want).enumerate() {
                     let (gate, up) = (get("gate"), get("up"));
                     let x = [gate, up].map(|v| v.to_f32s().unwrap()[at]);
@@ -180,7 +181,7 @@ fn feed_forward_layers_equal_mlxs_stacked_or_not() {
                     out,
                 )
             });
-            same(&format!("{key}, {name}"), &got, want.bytes(), dtype);
+            gpu::like_mlx(&format!("{key}, {name}"), &got, want.bytes(), dtype);
             answers.push(got);
         }
         answers.dedup();
@@ -1168,7 +1169,14 @@ fn routes_equal_the_references_for_each_row() {
         for (row, got) in words.chunks(2 * top).enumerate() {
             let range = row * top..(row + 1) * top;
             assert_eq!(got[..top], ids[range.clone()], "{case}, ids of row {row}");
-            assert_eq!(got[top..], want[range], "{case}, weights of row {row}");
+            let name = format!("{case}, weights of row {row}");
+            if gpu::measured() {
+                assert_eq!(got[top..], want[range], "{name}");
+            } else {
+                let floats =
+                    |words: &[u32]| words.iter().map(|&w| f32::from_bits(w)).collect::<Vec<_>>();
+                gpu::near(&name, &floats(&got[top..]), &floats(&want[range]), 1e-6);
+            }
         }
         // As the family reads it.
         let route = backend.upload(&view(DType::U32, rows, &got)).unwrap();

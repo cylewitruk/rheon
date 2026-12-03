@@ -19,7 +19,7 @@ use rheon_layers_attn::{
 use rheon_layers_base::Linear;
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
 use rheon_weights_safetensors::Safetensors;
-use rows::{desc, floats, same, view};
+use rows::{desc, floats, gpu, view};
 
 mod rows;
 
@@ -412,12 +412,12 @@ fn layers_equal_the_references_however_their_rows_are_split() {
         for sizes in splits {
             let name = format!("{}, {sizes:?}", case.name);
             let (out, cache) = replay(&backend, &case, sizes);
-            same(&name, &out, case.get("out").unwrap().bytes(), dtype);
+            gpu::like_mlx(&name, &out, case.get("out").unwrap().bytes(), dtype);
             let got = cache.rows(wide);
             let parts = ["latents", "index_keys", "gates", "pooled"];
             for (got, part) in got.iter().zip(parts) {
                 let want = case.get(part).map_or(&[][..], |t| t.bytes());
-                same(&format!("{name}, {part}"), got, want, dtype);
+                gpu::like_mlx(&format!("{name}, {part}"), got, want, dtype);
             }
         }
     }
@@ -437,7 +437,7 @@ fn how_a_cache_is_cut_changes_nothing() {
             let rows = n..case.rows;
             let (want, next) = metal(&backend, &case, &[step(&case, rows.clone(), whole.clone())]);
             let all = case.get("out").unwrap();
-            same(case.name, &want, &all.bytes()[n * row..], case.params.dtype);
+            gpu::like_mlx(case.name, &want, &all.bytes()[n * row..], case.params.dtype);
             // Single rows, in buffers that hold two others.
             let mut part = 0;
             let cut = Cache(whole.rows(wide).map(|bytes| {
@@ -987,7 +987,7 @@ fn dense_layers_are_exact() {
         let all = run(&backend, &case, &weights, &steps, Buffer::to_bytes);
         assert_eq!(rows, all, "{}", case.name);
         let want = case.get("out").unwrap();
-        same(case.name, &all, want.bytes(), case.params.dtype);
+        gpu::like_mlx(case.name, &all, want.bytes(), case.params.dtype);
     }
 }
 

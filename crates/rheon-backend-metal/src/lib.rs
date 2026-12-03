@@ -29,6 +29,9 @@ mod dispatch;
 mod ffn;
 #[cfg(feature = "attn")]
 mod gemm;
+#[cfg(all(test, feature = "attn"))]
+#[path = "../tests/rows/gpu.rs"]
+mod gpu;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod kernels;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]

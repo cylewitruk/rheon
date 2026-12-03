@@ -21,7 +21,7 @@ inline float square_sum(const threadgroup float* x, uint lane) {
 // A threadgroup of 32 SIMD groups per head runs a sequence's rows in order. A lane has `KEYS` of the state's columns, and a SIMD
 // group every 32nd of its rows; either may have fewer. Elements of a head are shared out over all threads.
 template <typename T, int D>
-[[kernel]] void delta(
+[[kernel, max_total_threads_per_threadgroup(1024)]] void delta(
     const device T* q [[buffer(0)]],
     const device T* k [[buffer(1)]],
     const device T* v [[buffer(2)]],

@@ -867,7 +867,7 @@ mod tests {
     use rheon_layers_attn::{Chunk, IndexWeights};
     use rheon_weights_safetensors::Safetensors;
 
-    use crate::buffer;
+    use crate::{buffer, gpu};
 
     use super::{
         Arguments, Backend, Batch, Buffer, CHUNK, CacheRows, Choice, DType, Dense, Error,
@@ -968,7 +968,7 @@ mod tests {
                 // SAFETY: both hold the rows.
                 unsafe { base::launch(layer.backend, batch, &launch, arguments) }
             });
-            same(&name, &got, &want);
+            gpu::like_mlx(&name, &got, want.bytes(), params.dtype);
         }
     }
 
@@ -1007,7 +1007,7 @@ mod tests {
                 // SAFETY: the buffers hold five blocks of four positions.
                 unsafe { layer.pool_blocks(batch, &index, 5, [keys, gates, offsets, view(out)]) }
             });
-            same(&name, &got, &get("out"));
+            gpu::like_mlx(&name, &got, get("out").bytes(), params.dtype);
         }
     }
 
@@ -1096,7 +1096,7 @@ mod tests {
                 // SAFETY: the buffers hold the heads and every key.
                 unsafe { layer.once(batch, &Choice::new(None, keys), views) }
             });
-            same(&name, &got, &get("out"));
+            gpu::like_mlx(&name, &got, get("out").bytes(), params.dtype);
         }
     }
 

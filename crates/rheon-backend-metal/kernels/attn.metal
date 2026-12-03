@@ -238,7 +238,7 @@ template <typename T>
 // Attention in `f32` over the keys that a row reads, after MLX's one-pass vector attention. A threadgroup of 32 SIMD groups per
 // head: a lane has the next values of a latent, and a SIMD group every 32nd key.
 template <typename T, int D>
-[[kernel]] void attend_once(
+[[kernel, max_total_threads_per_threadgroup(1024)]] void attend_once(
     const device T* queries [[buffer(0)]],
     const device T* keys [[buffer(1)]],
     const device uint* ids [[buffer(2)]],

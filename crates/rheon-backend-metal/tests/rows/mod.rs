@@ -2,6 +2,8 @@
 
 #![allow(dead_code, reason = "each test uses some of it")]
 
+pub mod gpu;
+
 use half::bf16;
 use rheon_backend_metal::{Backend, Batch, Buffer};
 use rheon_core::{

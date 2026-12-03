@@ -17,7 +17,7 @@ use rheon_layers_ssm::{
 };
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
 use rheon_weights_safetensors::Safetensors;
-use rows::{desc, floats, same, view};
+use rows::{desc, floats, gpu, same, view};
 
 mod rows;
 
@@ -239,11 +239,11 @@ fn layers_equal_the_references_in_one_step_or_a_row_at_a_time() {
         let case = Case::new(&file, at);
         let dtype = case.params.dtype;
         let (out, left) = metal(&backend, &case, &[(case.x(0..case.rows), case.start())]);
-        same(case.name, &out, &case.bytes("out"), dtype);
+        gpu::like_mlx(case.name, &out, &case.bytes("out"), dtype);
         let name = format!("{}, window", case.name);
         same(&name, &left[0].window, &case.bytes("next_window"), dtype);
         let name = format!("{}, state", case.name);
-        same(&name, &left[0].state, &case.bytes("next_state"), DType::F32);
+        gpu::like_mlx(&name, &left[0].state, &case.bytes("next_state"), DType::F32);
 
         // Every way of splitting the rows in two steps, and one row a step.
         for at in 1..case.rows {
@@ -261,7 +261,7 @@ fn layers_equal_the_references_in_one_step_or_a_row_at_a_time() {
             rows.extend(out);
             memory = next[0].clone();
             let want = states.index(row).unwrap();
-            same(case.name, &memory.state, want.bytes(), DType::F32);
+            gpu::like_mlx(case.name, &memory.state, want.bytes(), DType::F32);
         }
         assert_eq!(rows, out, "{}", case.name);
         assert_eq!(memory, left[0], "{}", case.name);
@@ -682,7 +682,7 @@ fn dense_layers_are_exact() {
         let sequence = (case.x(0..case.rows), case.start());
         let (out, left) = run(&backend, &case, &weights, sequence, Buffer::to_bytes);
         assert_eq!((rows, memory), (out.clone(), left), "{}", case.name);
-        same(case.name, &out, &case.bytes("out"), case.params.dtype);
+        gpu::like_mlx(case.name, &out, &case.bytes("out"), case.params.dtype);
     }
 }
 
