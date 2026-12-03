@@ -14,6 +14,7 @@ rheon-layers-ffn.workspace = true
 rheon-layers-moe.workspace = true
 rheon-layers-residual.workspace = true
 rheon-layers-ssm.workspace = true
+rheon-states.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]

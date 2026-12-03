@@ -6,10 +6,12 @@
 #![forbid(unsafe_code)]
 
 mod either;
+mod grown;
 mod rows;
 mod states;
 
 pub use either::{Either, Or};
+pub use grown::{Grown, GrownStep};
 pub use rows::{KeptRows, RowTensor, Rows, RowsParams, RowsStep};
 pub use states::{Pending, States, StatesCheckpoint};
 

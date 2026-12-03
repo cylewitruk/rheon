@@ -18,7 +18,7 @@ use rheon_layers_attn::{
     Chunk, ExactLatentAttention, IndexWeights, LatentAttention, LatentWeights, Rounding,
 };
 use rheon_layers_base::{
-    Add, Embedding, ExactLinear, Linear,
+    Add, CopyRows, Embedding, ExactLinear, Linear,
     load::{self, check_matrix, f32s, values},
 };
 use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
@@ -775,6 +775,7 @@ where
     S: ExpertStore<B>,
     D: RunsRouted<B, P::Experts, P::Route>,
     B: Add
+        + CopyRows
         + Embedding<Quant<P>>
         + FeedForward<Quant<P>>
         + DeltaAttention<Quant<P>>
@@ -1078,7 +1079,7 @@ where
 impl<B, P, S, D> Glm5<B, P, S, D>
 where
     P: Parts<Route: Routes<B>>,
-    B: Linear<Quant<P>> + DeltaAttention<Quant<P>> + LatentAttention<Quant<P>>,
+    B: Linear<Quant<P>> + DeltaAttention<Quant<P>> + LatentAttention<Quant<P>> + CopyRows,
 {
     fn attention(
         &self,
@@ -1100,7 +1101,7 @@ where
                     .into_iter()
                     .map(|view| match view {
                         LayerView::Delta(own) => Ok(own),
-                        LayerView::Latent { .. } => Err(mismatch(layer)),
+                        LayerView::Latent(_) => Err(mismatch(layer)),
                     })
                     .collect::<Result<Vec<_>>>()?;
                 b.delta_attention(
@@ -1118,12 +1119,10 @@ where
                 let mut sequences = views
                     .into_iter()
                     .map(|view| match view {
-                        LayerView::Latent {
-                            state: mut own,
-                            start,
-                            rows,
-                        } => {
-                            own.chunks = chunks(c, shape, start, rows);
+                        LayerView::Latent(view) => {
+                            let chunks = chunks(c, shape, view.start, view.rows);
+                            let mut own = view.record(b, cx.batch)?;
+                            own.chunks = chunks;
                             Ok(own)
                         }
                         LayerView::Delta(_) => Err(mismatch(layer)),

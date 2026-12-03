@@ -13,4 +13,4 @@ mod state;
 pub use config::{AttentionKind, Config, FeedForwardKind};
 pub use limits::{Choices, Coverage, ExpertLimits, ProductLimits};
 pub use model::{Glm5, GlmExperts, GlmRoute, Parts, Preset, RouteBoundary, RoutedBlock, catalog};
-pub use state::{LayerView, State, StateCheckpoint};
+pub use state::{LatentView, LayerView, State, StateCheckpoint};

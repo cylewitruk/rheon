@@ -450,6 +450,7 @@ dependencies = [
  "rheon-layers-residual",
  "rheon-layers-ssm",
  "rheon-quant-mlx",
+ "rheon-states",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",

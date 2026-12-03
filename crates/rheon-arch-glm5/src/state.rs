@@ -10,7 +10,9 @@ use rheon_core::{
     ir::{Effect, StateUse},
 };
 use rheon_layers_attn::{CacheRows, IndexState, LatentState, PooledIndex};
+use rheon_layers_base::CopyRows;
 use rheon_layers_ssm::DeltaState;
+use rheon_states::{Grown, GrownStep, RowTensor};
 
 use crate::{AttentionKind, Config};
 
@@ -49,12 +51,27 @@ enum Layer<B: Backend> {
         window: Arc<B::Buffer>,
         state: Arc<B::Buffer>,
     },
-    Latent {
-        latents: Vec<Segment<B>>,
-        keys: Vec<Segment<B>>,
-        gates: Vec<Segment<B>>,
-        pooled: Vec<Segment<B>>,
-    },
+    Latent(Caches<B>),
+}
+
+/// The caches of a layer of latent attention.
+#[derive(Debug)]
+struct Caches<B: Backend> {
+    latents: Grown<B>,
+    keys: Vec<Segment<B>>,
+    gates: Vec<Segment<B>>,
+    pooled: Grown<B>,
+}
+
+impl<B: Backend> Clone for Caches<B> {
+    fn clone(&self) -> Self {
+        Self {
+            latents: self.latents.clone(),
+            keys: self.keys.clone(),
+            gates: self.gates.clone(),
+            pooled: self.pooled.clone(),
+        }
+    }
 }
 
 impl<B: Backend> Clone for Layer<B> {
@@ -64,17 +81,7 @@ impl<B: Backend> Clone for Layer<B> {
                 window: Arc::clone(window),
                 state: Arc::clone(state),
             },
-            Self::Latent {
-                latents,
-                keys,
-                gates,
-                pooled,
-            } => Self::Latent {
-                latents: latents.clone(),
-                keys: keys.clone(),
-                gates: gates.clone(),
-                pooled: pooled.clone(),
-            },
+            Self::Latent(caches) => Self::Latent(caches.clone()),
         }
     }
 }
@@ -82,16 +89,22 @@ impl<B: Backend> Clone for Layer<B> {
 /// What a step writes of one layer.
 #[derive(Debug)]
 enum PendingLayer<B: Backend> {
-    Delta {
-        window: B::Buffer,
-        state: B::Buffer,
-    },
-    Latent {
-        latents: B::Buffer,
-        keys: B::Buffer,
-        gates: B::Buffer,
-        pooled: Option<B::Buffer>,
-    },
+    Delta { window: B::Buffer, state: B::Buffer },
+    Latent(PendingCaches<B>),
+}
+
+#[derive(Debug)]
+struct PendingCaches<B: Backend> {
+    latents: GrownStep<B>,
+    keys: B::Buffer,
+    gates: B::Buffer,
+    pooled: Option<GrownStep<B>>,
+}
+
+impl<B: Backend> PendingCaches<B> {
+    fn grown(&self) -> impl Iterator<Item = &GrownStep<B>> {
+        [&self.latents].into_iter().chain(&self.pooled)
+    }
 }
 
 /// A step's uncommitted work.
@@ -103,18 +116,17 @@ pub struct Pending<B: Backend> {
 
 impl<B: Backend> Pending<B> {
     fn buffers(&self) -> impl Iterator<Item = &B::Buffer> {
-        self.layers
-            .iter()
-            .flat_map(|layer| match layer {
-                PendingLayer::Delta { window, state } => [Some(window), Some(state), None, None],
-                PendingLayer::Latent {
-                    latents,
-                    keys,
-                    gates,
-                    pooled,
-                } => [Some(latents), Some(keys), Some(gates), pooled.as_ref()],
-            })
-            .flatten()
+        self.layers.iter().flat_map(|layer| {
+            let mut buffers = Vec::new();
+            match layer {
+                PendingLayer::Delta { window, state } => buffers.extend([window, state]),
+                PendingLayer::Latent(step) => {
+                    buffers.extend(step.grown().flat_map(GrownStep::buffers));
+                    buffers.extend([&step.keys, &step.gates]);
+                }
+            }
+            buffers
+        })
     }
 }
 
@@ -158,15 +170,47 @@ impl<B: Backend> Clone for StateCheckpoint<B> {
 pub enum LayerView<'a, B: Backend> {
     /// Delta attention.
     Delta(DeltaState<'a, B>),
-    /// Latent attention. Its chunks are left to the model.
-    Latent {
-        /// The sequence's cache, and the step's part of it.
-        state: LatentState<'a, B>,
-        /// The sequence's committed position.
-        start: usize,
-        /// Rows of the step that belong to the sequence.
-        rows: usize,
-    },
+    /// Latent attention.
+    Latent(LatentView<'a, B>),
+}
+
+/// A layer of latent attention of a sequence's state.
+#[derive(Debug)]
+pub struct LatentView<'a, B: Backend> {
+    kept: &'a Caches<B>,
+    step: &'a mut PendingCaches<B>,
+    /// The sequence's committed position.
+    pub start: usize,
+    /// Rows of the step that belong to the sequence.
+    pub rows: usize,
+}
+
+impl<'a, B: CopyRows> LatentView<'a, B> {
+    /// The sequence's cache, and the step's part of it. Records the moves of what moves. Chunks are left to the model.
+    pub fn record(self, backend: &B, batch: &mut B::Batch) -> Result<LatentState<'a, B>> {
+        let Self { kept, step, .. } = self;
+        let (latents, next_latents) = step.latents.record(&kept.latents, backend, batch)?;
+        let (pooled, next_pooled) = match &mut step.pooled {
+            Some(step) => {
+                let (pooled, next) = step.record(&kept.pooled, backend, batch)?;
+                (pooled, Some(next))
+            }
+            None => (kept.pooled.cached(), None),
+        };
+        Ok(LatentState {
+            chunks: Vec::new(),
+            latents,
+            next_latents,
+            index: Some(IndexState {
+                keys: cached(&kept.keys),
+                gates: cached(&kept.gates),
+                pooled,
+                next_keys: &mut step.keys,
+                next_gates: &mut step.gates,
+                next_pooled,
+            }),
+        })
+    }
 }
 
 impl<B: Backend> State<B> {
@@ -181,12 +225,18 @@ impl<B: Backend> State<B> {
                     window: Arc::new(backend.alloc(&config.delta.window())?),
                     state: Arc::new(backend.alloc(&config.delta.state())?),
                 }),
-                AttentionKind::Latent => Ok(Layer::Latent {
-                    latents: Vec::new(),
-                    keys: Vec::new(),
-                    gates: Vec::new(),
-                    pooled: Vec::new(),
-                }),
+                AttentionKind::Latent => {
+                    let rows = |width| {
+                        let dtype = config.dtype;
+                        Grown::new(RowTensor { dtype, width })
+                    };
+                    Ok(Layer::Latent(Caches {
+                        latents: rows(config.latent.latent),
+                        keys: Vec::new(),
+                        gates: Vec::new(),
+                        pooled: rows(index(&config)?.dim),
+                    }))
+                }
             })
             .collect::<Result<_>>()?;
         Ok(Self {
@@ -202,23 +252,24 @@ impl<B: Backend> State<B> {
         Arc::ptr_eq(&self.config, config)
     }
 
-    fn pending(&self, kind: AttentionKind, tokens: usize) -> Result<PendingLayer<B>> {
-        let (b, c) = (&self.backend, &self.config);
-        match kind {
-            AttentionKind::Delta => Ok(PendingLayer::Delta {
+    fn pending(&self, layer: &Layer<B>, tokens: usize) -> Result<PendingLayer<B>> {
+        let (b, c) = (&*self.backend, &self.config);
+        match layer {
+            Layer::Delta { .. } => Ok(PendingLayer::Delta {
                 window: b.alloc(&c.delta.window())?,
                 state: b.alloc(&c.delta.state())?,
             }),
-            AttentionKind::Latent => {
+            Layer::Latent(caches) => {
                 let index = index(c)?;
-                let keys = |n| b.alloc(&index.keys(c.dtype, n));
+                let keys = || b.alloc(&index.keys(c.dtype, tokens));
                 let completed = index.completed(self.position, tokens);
-                Ok(PendingLayer::Latent {
-                    latents: b.alloc(&c.latent.latents(tokens))?,
-                    keys: keys(tokens)?,
-                    gates: keys(tokens)?,
-                    pooled: (completed > 0).then(|| keys(completed)).transpose()?,
-                })
+                let pooled = || caches.pooled.stage(b, completed);
+                Ok(PendingLayer::Latent(PendingCaches {
+                    latents: caches.latents.stage(b, tokens)?,
+                    keys: keys()?,
+                    gates: keys()?,
+                    pooled: (completed > 0).then(pooled).transpose()?,
+                }))
             }
         }
     }
@@ -283,12 +334,11 @@ impl<B: Backend> SequenceState for State<B> {
     }
 
     fn stage(&mut self, tokens: usize) -> Result<Pending<B>> {
-        let layers = self.config.layers.iter();
+        let layers = self.layers.iter();
+        let layers = layers.map(|layer| self.pending(layer, tokens));
         Ok(Pending {
             tokens,
-            layers: layers
-                .map(|(attention, _)| self.pending(*attention, tokens))
-                .collect::<Result<_>>()?,
+            layers: layers.collect::<Result<_>>()?,
         })
     }
 
@@ -320,36 +370,14 @@ impl<B: Backend> SequenceState for State<B> {
                 next_window,
                 next_state,
             })),
-            (
-                Some(Layer::Latent {
-                    latents,
-                    keys,
-                    gates,
-                    pooled,
-                }),
-                Some(PendingLayer::Latent {
-                    latents: next_latents,
-                    keys: next_keys,
-                    gates: next_gates,
-                    pooled: next_pooled,
-                }),
-            ) => Ok(LayerView::Latent {
-                state: LatentState {
-                    chunks: Vec::new(),
-                    latents: cached(latents),
-                    next_latents,
-                    index: Some(IndexState {
-                        keys: cached(keys),
-                        gates: cached(gates),
-                        pooled: cached(pooled),
-                        next_keys,
-                        next_gates,
-                        next_pooled: next_pooled.as_mut(),
-                    }),
-                },
-                start: self.position,
-                rows,
-            }),
+            (Some(Layer::Latent(kept)), Some(PendingLayer::Latent(step))) => {
+                Ok(LayerView::Latent(LatentView {
+                    kept,
+                    step,
+                    start: self.position,
+                    rows,
+                }))
+            }
             _ => Err(Error::InvalidConfig(format!(
                 "no layer {layer} in the state"
             ))),
@@ -357,7 +385,11 @@ impl<B: Backend> SequenceState for State<B> {
     }
 
     fn settled(step: &Pending<B>) -> bool {
-        !step.buffers().any(B::Buffer::in_use)
+        let recorded = step.layers.iter().all(|layer| match layer {
+            PendingLayer::Delta { .. } => true,
+            PendingLayer::Latent(step) => step.grown().all(GrownStep::is_recorded),
+        });
+        recorded && !step.buffers().any(B::Buffer::in_use)
     }
 
     fn buffers(step: &Pending<B>) -> Vec<BufferId> {
@@ -386,35 +418,24 @@ impl<B: Backend> SequenceState for State<B> {
                     *window = Arc::new(next_window);
                     *state = Arc::new(next_state);
                 }
-                (
-                    Layer::Latent {
-                        latents,
-                        keys,
-                        gates,
-                        pooled,
-                    },
-                    PendingLayer::Latent {
-                        latents: next_latents,
-                        keys: next_keys,
-                        gates: next_gates,
-                        pooled: next_pooled,
-                    },
-                ) => {
+                (Layer::Latent(caches), PendingLayer::Latent(step)) => {
+                    caches
+                        .latents
+                        .publish(&self.backend, step.latents, accepted);
                     if accepted > 0 {
-                        latents.push(Segment::new(next_latents, accepted));
-                        keys.push(Segment::new(next_keys, accepted));
-                        gates.push(Segment::new(next_gates, accepted));
+                        caches.keys.push(Segment::new(step.keys, accepted));
+                        caches.gates.push(Segment::new(step.gates, accepted));
                     }
                     let index = self.config.latent.index;
                     let completed = index.map_or(0, |i| i.completed(self.position, accepted));
                     if let Some(index) = index {
                         // Only those of the unfinished block are read again.
                         let begun = (self.position + accepted) % index.block;
-                        keep_last(keys, begun);
-                        keep_last(gates, begun);
+                        keep_last(&mut caches.keys, begun);
+                        keep_last(&mut caches.gates, begun);
                     }
-                    if let Some(next) = next_pooled.filter(|_| completed > 0) {
-                        pooled.push(Segment::new(next, completed));
+                    if let Some(pooled) = step.pooled {
+                        caches.pooled.publish(&self.backend, pooled, completed);
                     }
                 }
                 _ => unreachable!("a step is staged from the same layers"),

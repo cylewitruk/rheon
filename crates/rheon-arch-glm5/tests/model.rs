@@ -858,9 +858,10 @@ impl Lower<Backend, State<Backend>> for Copying<'_> {
                 LayerView::Delta(own) => {
                     held.extend([own.window.to_bytes(), own.state.to_bytes()]);
                 }
-                LayerView::Latent { state, .. } => {
-                    let index = state.index.unwrap();
-                    held.push(rows(&state.latents));
+                LayerView::Latent(view) => {
+                    let cache = view.record(&Backend::new(), cx.batch)?;
+                    let index = cache.index.unwrap();
+                    held.push(rows(&cache.latents));
                     held.extend([&index.keys, &index.gates, &index.pooled].map(|s| rows(s)));
                 }
             }
@@ -883,9 +884,10 @@ impl Lower<Backend, State<Backend>> for IndexRows<'_> {
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, State<Backend>>) -> Result<()> {
         if let Block::Attention { sublayer } = stage.block
-            && let LayerView::Latent { state, .. } = cx.sequences.held(sublayer / 2)?.remove(0)
+            && let LayerView::Latent(view) = cx.sequences.held(sublayer / 2)?.remove(0)
         {
-            let index = state.index.unwrap();
+            let cache = view.record(&Backend::new(), cx.batch)?;
+            let index = cache.index.unwrap();
             for rows in [&index.keys, &index.gates] {
                 let held = rows.iter().map(|r| r.rows).sum();
                 self.1.borrow_mut().push([held, rows.len()]);
