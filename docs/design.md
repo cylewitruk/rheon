@@ -17,7 +17,7 @@ backend has its memory, queues, and the `base`, `ffn`, `moe`, `ssm` and `attn` f
   (the libp2p model). A build compiles only what it uses, and the compiler rejects combinations that can't work
   ([Capabilities and composition](#capabilities-and-composition)).
 - **Agnostic.** No assumption about the number of hosts, their memory, storage or links, or the model. Hardware is
-  described as data; architectures are crates.
+  described as data; architectures are crates. Models of any family are the goal, and [Model families](families.md) says what they need.
 - **Full static dispatch.** The engine is monomorphized from the builder down to the kernel launch. Dynamic
   dispatch is an opt-in adapter crate, added later (see [Dispatch boundaries](#dispatch-boundaries)).
 - **Right, and the same every time.** Close to the model's public reference code, within published limits. On qualified
@@ -175,6 +175,8 @@ Rules:
   compared with the plain engine under the same mask.
 
 ## Dispatch boundaries
+
+*Direction:* [Composable models](plans/15-composable-models.md) takes models apart. This section, [Layer and model crates](#layer-and-model-crates), [Step IR](#step-ir) and [Builder](#builder) describe what is built. Where that plan differs, it says what comes: owners that are resolved when a plan is made, one open role, one type that lowers every composed model, and overrides before weights are loaded.
 
 Everything is static by default:
 
@@ -1669,7 +1671,7 @@ only carries rows forward, and only a test implements it.
 
 State and caches depend on the model that made them. Today that is checked by whether two `Arc`s are the same, so only within
 one process, and an expert's key is its layer and number. Each version of a model gets an identity that lasts, covering its
-architecture and config, weights, expert map, mask, adapters and product limits.
+architecture, its choices and config, weights, expert map, mask, adapters, hooks that change answers (with their order) and product limits.
 
 - Saved state with another identity is refused, and expert stores keep identities apart.
 - A version never changes. A training step makes a new one.
