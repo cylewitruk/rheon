@@ -287,7 +287,9 @@ fn layer_in<Q: QuantFormat, B: LatentAttention<Q>>(
                 .enumerate()
                 .map(|(part, (parts, width))| {
                     if !in_place || part == 1 || part == 2 {
-                        let own = parts.iter().map(|h| Frozen::new(upload(width, &h.bytes)));
+                        let own = parts
+                            .iter()
+                            .map(|h| Frozen::new(upload(width, &h.bytes)).unwrap());
                         return own.collect();
                     }
                     let row = width * size;

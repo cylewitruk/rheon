@@ -169,7 +169,7 @@ impl backend::Backend for Backend {
         }
         let before = before.map(|before| &*before.0);
         match Allocation::joined(before, &buffer.0, bytes) {
-            Some(joined) => Ok(Frozen::new(Buffer(Arc::new(joined)))),
+            Some(joined) => Frozen::new(Buffer(Arc::new(joined))),
             None => Err(buffer),
         }
     }

@@ -12,9 +12,13 @@ use rheon_states::{Grown, GrownStep, RowTensor};
 const WIDTH: usize = 3;
 
 fn empty() -> Grown<Backend> {
+    empty_of(WIDTH)
+}
+
+fn empty_of(width: usize) -> Grown<Backend> {
     Grown::new(RowTensor {
         dtype: DType::F32,
-        width: WIDTH,
+        width,
     })
 }
 
@@ -205,6 +209,22 @@ fn steps_that_do_not_fit_are_refused() {
         let _writer = next.writer();
         grown.clone().publish(&backend, step, 1);
     }));
+    // Rows of another width, though both have none.
+    let wide = empty_of(WIDTH + 1);
+    assert!(panics(&|| {
+        let step = empty().stage(&backend, 1).unwrap();
+        wide.clone().publish(&backend, step, 1);
+    }));
+    // A buffer that was exchanged for another.
+    assert!(panics(&|| {
+        let mut step = grown.stage(&backend, 1).unwrap();
+        let mut batch = queue.batch();
+        let (_, next) = step.record(&grown, &backend, &mut batch).unwrap();
+        *next = Buffer::from_bytes(row(1));
+        drop(batch);
+        grown.clone().publish(&backend, step, 1);
+    }));
+    assert!(empty_of(usize::MAX).stage(&backend, 1).is_err());
     // None of either is kept without a check.
     fork.clone().publish(&backend, step, 0);
     check(&grown, &want);

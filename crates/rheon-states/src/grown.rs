@@ -66,12 +66,17 @@ pub struct GrownStep<B: Backend> {
     room: usize,
     /// What the step adds to.
     from: Source,
-    /// How many rows it adds.
+    /// How many rows it adds, and in which buffer.
     rows: usize,
+    staged: BufferId,
 }
 
-/// Tells rows from others: their buffers, and which of their rows.
-type Source = Vec<(BufferId, usize, usize)>;
+/// Tells rows from others: what they're of, their buffers, and which of their rows.
+#[derive(PartialEq, Eq)]
+struct Source {
+    tensor: RowTensor,
+    parts: Vec<(BufferId, usize, usize)>,
+}
 
 impl<B: Backend> fmt::Debug for GrownStep<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -128,13 +133,18 @@ impl<B: Backend> Grown<B> {
 
     fn source(&self) -> Source {
         let parts = self.parts.iter();
-        parts
-            .map(|part| (part.buffer.id(), part.start, part.rows))
-            .collect()
+        let parts = parts.map(|part| (part.buffer.id(), part.start, part.rows));
+        Source {
+            tensor: self.tensor,
+            parts: parts.collect(),
+        }
     }
 
-    const fn row_bytes(&self) -> usize {
-        self.tensor.width * self.tensor.dtype.size_bytes()
+    /// Bytes of a row. Fails if there are too many.
+    fn row_bytes(&self) -> Result<usize> {
+        let RowTensor { dtype, width } = self.tensor;
+        let bytes = width.checked_mul(dtype.size_bytes());
+        bytes.ok_or_else(|| Error::Shape(format!("rows of {:?}", self.tensor)))
     }
 
     fn desc(&self, rows: usize) -> TensorDesc {
@@ -143,8 +153,9 @@ impl<B: Backend> Grown<B> {
 
     /// Room for `rows` more rows.
     pub fn stage(&self, backend: &B, rows: usize) -> Result<GrownStep<B>> {
-        let (next, row, kept) = (self.desc(rows), self.row_bytes(), self.rows());
-        let step = |next, moved, room| GrownStep {
+        let (next, row, kept) = (self.desc(rows), self.row_bytes()?, self.rows());
+        let step = |next: B::Buffer, moved, room| GrownStep {
+            staged: next.id(),
             next,
             moved,
             recorded: false,
@@ -180,7 +191,8 @@ impl<B: Backend> Grown<B> {
     ///
     /// # Panics
     ///
-    /// If it wasn't, if it hasn't as many rows, or if any are added of one that isn't [settled](GrownStep::is_settled).
+    /// If it wasn't, if it hasn't as many rows, or if any are added of one that isn't [settled](GrownStep::is_settled), or whose buffer was
+    /// exchanged for another.
     pub fn publish(&mut self, backend: &B, step: GrownStep<B>, accepted: usize) {
         assert!(step.from == self.source(), "a step of other rows");
         assert!(accepted <= step.rows, "{accepted} rows of {}", step.rows);
@@ -188,7 +200,11 @@ impl<B: Backend> Grown<B> {
             return;
         }
         assert!(step.is_settled(), "a step that isn't settled");
-        let row = self.row_bytes();
+        assert!(
+            step.next.id() == step.staged,
+            "a step whose buffer was exchanged"
+        );
+        let row = self.row_bytes().expect("checked when it was staged");
         if let Some(moved) = step.moved {
             let rows = self.rows();
             self.parts.clear();
@@ -215,7 +231,7 @@ impl<B: Backend> Grown<B> {
             }
             // They're in a buffer of their own.
             Err(next) => self.parts.push(Part {
-                buffer: Arc::new(Frozen::new(next)),
+                buffer: Arc::new(Frozen::new(next).expect("it's settled")),
                 start: 0,
                 rows: accepted,
             }),
@@ -225,9 +241,8 @@ impl<B: Backend> Grown<B> {
 
 /// The whole buffer, frozen.
 fn frozen<B: Backend>(backend: &B, buffer: B::Buffer, bytes: usize) -> Frozen<B::Buffer> {
-    backend
-        .freeze(None, buffer, bytes)
-        .unwrap_or_else(Frozen::new)
+    let all = backend.freeze(None, buffer, bytes);
+    all.or_else(Frozen::new).expect("it's settled")
 }
 
 impl<B: Backend> GrownStep<B> {
@@ -243,7 +258,7 @@ impl<B: Backend> GrownStep<B> {
             return Err(Error::InvalidConfig("a step of other rows".into()));
         }
         if let Some(moved) = &mut self.moved {
-            backend.move_rows(batch, kept.row_bytes(), &kept.cached(), moved)?;
+            backend.move_rows(batch, kept.row_bytes()?, &kept.cached(), moved)?;
         }
         self.recorded = true;
         let rows = match &self.moved {

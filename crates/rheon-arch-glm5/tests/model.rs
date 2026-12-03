@@ -577,7 +577,12 @@ fn a_conversation_that_outgrows_its_memory_goes_on_the_same() {
     assert!(got == logits(0, 200));
     assert!(decode(&model, &mut pieces, &tokens[200..256]) == *logits(200, 256));
     let checkpoint = pieces.checkpoint();
-    // The next row moves, and isn't kept. Then the rows move.
+    // A step that writes nothing, where one that did would move. Then one that moves, and isn't kept, and one that is.
+    let queue = Backend::new().new_queue().unwrap();
+    let mut nothing = Step::new(&queue);
+    nothing.stage(&mut pieces, 1).unwrap();
+    let running = nothing.submit(&queue).unwrap();
+    running.finish(&mut [&mut pieces], &[0]).unwrap();
     let (_, commits) = step(&model, shape(1), &[3], &mut [&mut pieces], &[1], &[0]).unwrap();
     assert_eq!((commits, pieces.position()), (vec![Commit::Truncated], 256));
     assert!(decode(&model, &mut pieces, &tokens[256..262]) == *logits(256, 262));

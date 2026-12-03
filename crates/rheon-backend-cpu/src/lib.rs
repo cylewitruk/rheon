@@ -141,10 +141,10 @@ impl backend::Backend for Backend {
         let end = part.range.start + bytes;
         // Before the buffer gives up its own.
         part.memory.reach.add(end);
-        Ok(Frozen::new(Buffer::of(Part {
+        Frozen::new(Buffer::of(Part {
             memory: Arc::clone(&part.memory),
             range: start..end,
-        })))
+        }))
     }
 
     #[cfg(feature = "base")]

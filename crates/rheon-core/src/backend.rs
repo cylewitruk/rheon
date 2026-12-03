@@ -67,8 +67,8 @@ pub trait Backend: Send + Sync + Sized + 'static {
         buffer: Self::Buffer,
         bytes: usize,
     ) -> Result<Frozen<Self::Buffer>, Self::Buffer> {
-        if before.is_none() && bytes == buffer.byte_len() && !buffer.in_use() {
-            Ok(Frozen::new(buffer))
+        if before.is_none() && bytes == buffer.byte_len() {
+            Frozen::new(buffer)
         } else {
             Err(buffer)
         }
@@ -90,10 +90,14 @@ pub trait Backend: Send + Sync + Sized + 'static {
 #[derive(Debug)]
 pub struct Frozen<T>(T);
 
-impl<T> Frozen<T> {
-    /// Gives up writing `buffer` for good.
-    pub const fn new(buffer: T) -> Self {
-        Self(buffer)
+impl<T: DeviceBuffer> Frozen<T> {
+    /// Gives up writing `buffer` for good. Hands it back if it [is in use](DeviceBuffer::in_use): somebody may write it.
+    pub fn new(buffer: T) -> Result<Self, T> {
+        if buffer.in_use() {
+            Err(buffer)
+        } else {
+            Ok(Self(buffer))
+        }
     }
 }
 

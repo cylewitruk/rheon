@@ -148,6 +148,7 @@ fn freezing_what_is_not_there_hands_it_back() {
     let mut c = c;
     let writer = c.writer();
     let c = backend.freeze(None, c, 2).unwrap_err();
+    let c = Frozen::new(c).unwrap_err();
     drop(writer);
     let c = backend.freeze(None, c, 2).unwrap();
     // What was handed back still holds its bytes.
