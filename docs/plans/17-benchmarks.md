@@ -236,7 +236,19 @@ Neither is in a build that doesn't ask for it.
 
 ## First results
 
-They are in [plan 19](19-metal-launches.md#what-was-measured), which came of them. What they taught about measuring:
+As the case has it, on an Apple M4 Pro, display off, 10 paired blocks. All answers were within the limit.
+
+| Time ÷ MLX's (`mlx-graph`) | Back to back | After a pause |
+| ---- | ---- | ---- |
+| `rheon` | 1.108 (1.101 to 1.114) | 1.128 (1.092 to 1.166) |
+| `rheon-kept` | **1.064** (1.057 to 1.072) | 1.013 (0.996 to 1.031) |
+| Each engine against itself | 1.000, 1.001 | 1.005, 1.003 |
+
+`rheon` next to `mlx-host` is 1.106 and 1.122: that engine is as fast as `mlx-graph` here.
+
+**What this leaves out:** picks are given before the clock starts. So no engine waits for a router that runs on the GPU. In a model, rheon does, once per layer, and `mlx-graph` doesn't. A chain of layers is the case to come for that.
+
+More are in [plan 19](19-metal-launches.md#what-was-measured), which came of earlier ones. What they taught about measuring:
 
 | | |
 | ---- | ---- |
