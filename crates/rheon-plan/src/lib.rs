@@ -9,133 +9,138 @@
 pub use rheon_core::ir;
 
 use rheon_core::{
-    Architecture, Backend, ExpertCatalog, QuantFormat, Result, ir::StepPlan, lower::Lower,
+    Architecture, Backend, ExpertCatalog, Experts, Result, ir::StepPlan, lower::Lower,
 };
 
 /// A rewrite of a step plan.
 pub trait Pass<B: Backend> {
     /// Lowers the blocks this pass inserts (a [`Lower`](rheon_core::lower::Lower) for the engine's
-    /// sequence state), with weights in format `Q`; `()` for a pass that inserts none it must lower itself.
-    type Lower<'a, Q: QuantFormat>
+    /// sequence state), for experts `X`; `()` for a pass that inserts none it must lower itself.
+    type Lower<'a, X: Experts>
     where
         Self: 'a;
 
     /// Rewrites `plan` in place.
     fn run(&self, plan: &mut StepPlan<B>) -> Result<()>;
 
-    /// The lowerer for the blocks this pass inserts. Engines call [`lowerer`], which takes the format from
+    /// The lowerer for the blocks this pass inserts. Engines call [`lowerer`], which takes the experts from
     /// the architecture.
-    fn lowerer<'a, Q: QuantFormat>(
+    fn lowerer<'a, X: Experts>(
         &'a self,
-        experts: Option<&'a ExpertCatalog<Q>>,
-    ) -> Self::Lower<'a, Q>;
+        experts: Option<&'a ExpertCatalog<X>>,
+    ) -> Self::Lower<'a, X>;
 }
 
-/// A pass's lowerer that takes weights in format `Q`. One that takes any format implements it for every `Q`.
+/// A pass's lowerer that takes experts `X`. One that takes any implements it for every `X`.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` doesn't lower weights in format `{Q}`",
-    label = "this doesn't implement `Takes<{Q}>`"
+    message = "`{Self}` doesn't lower experts `{X}`",
+    label = "this doesn't implement `Takes<{X}>`"
 )]
-pub trait Takes<Q: QuantFormat> {}
+pub trait Takes<X: Experts> {}
 
-impl<Q: QuantFormat> Takes<Q> for () {}
+impl<X: Experts> Takes<X> for () {}
 
-impl<Q: QuantFormat, L: Takes<Q> + ?Sized> Takes<Q> for &L {}
+impl<X: Experts, L: Takes<X> + ?Sized> Takes<X> for &L {}
 
 /// Registers `passes` with architecture `A`: the lowerer for the blocks they insert, for `A`'s sequence state and
-/// weight format, so a pass can't lower a model's blocks in another format. A pass whose lowerer doesn't fit
-/// fails to compile here.
+/// experts, so a pass can't lower a model's blocks with another kind of expert, or another format. A pass whose lowerer doesn't
+/// fit fails to compile here.
 ///
-/// Here the pass always lowers dense weights, but the architecture's are in another format:
+/// Here the pass always lowers one kind of expert, but the architecture's are another:
 ///
-/// ```compile_fail
-/// use rheon_core::{Architecture, Backend, Dense, DenseLayout, DenseMatrix, ExpertCatalog, QuantFormat, Result, SequenceState, TensorSource};
+/// ```compile_fail,E0277
+/// use rheon_core::{Activations, Architecture, Backend, DType, Dense, Expert, ExpertCatalog, Experts, Result, SequenceState, Set};
 /// use rheon_core::{ir::*, lower::{Lower, LowerCx}};
 /// use rheon_plan::{Pass, Takes};
 /// use std::marker::PhantomData;
 ///
-/// struct DenseOnly;
-/// struct Lowerer<Q>(PhantomData<Q>);
-/// impl<Q: QuantFormat> Takes<Q> for Lowerer<Q> {}
-/// impl<B: Backend, S: SequenceState, Q: QuantFormat> Lower<B, S> for Lowerer<Q> {
+/// struct Mine;
+/// struct Lowerer<X>(PhantomData<X>);
+/// impl Expert for Mine {
+///     type Params = usize;
+///     fn shapes(n: &usize) -> Vec<[usize; 2]> { vec![[*n, *n]] }
+///     fn activations(n: &usize) -> Activations { Activations { dtype: DType::F32, width: *n } }
+/// }
+/// impl<X: Experts> Takes<X> for Lowerer<X> {}
+/// impl<B: Backend, S: SequenceState, X: Experts> Lower<B, S> for Lowerer<X> {
 ///     fn owns(&self, _: &Block) -> bool { false }
 ///     fn lower(&self, _: &Stage, _: &mut LowerCx<'_, B, S>) -> Result<()> { Ok(()) }
 /// }
-/// impl<B: Backend> Pass<B> for DenseOnly {
-///     type Lower<'a, Q: QuantFormat> = Lowerer<Dense>;
+/// struct OnlyMine;
+/// type MyExperts = Set<Mine, Dense, ()>;
+/// impl<B: Backend> Pass<B> for OnlyMine {
+///     type Lower<'a, X: Experts> = Lowerer<MyExperts>;
 ///     fn run(&self, _: &mut StepPlan<B>) -> Result<()> { Ok(()) }
-///     fn lowerer<'a, Q: QuantFormat>(&'a self, _: Option<&'a ExpertCatalog<Q>>) -> Lowerer<Dense> { Lowerer(PhantomData) }
+///     fn lowerer<'a, X: Experts>(&'a self, _: Option<&'a ExpertCatalog<X>>) -> Lowerer<MyExperts> { Lowerer(PhantomData) }
 /// }
 /// struct Other;
-/// impl QuantFormat for Other {
-///     const NAME: &'static str = "other";
-///     type Layout = DenseLayout;
-///     type Tensors<'a> = DenseMatrix<'a>;
-///     fn part_names(layout: &DenseLayout, name: &str) -> Vec<String> { Dense::part_names(layout, name) }
-///     fn unquantized(matrix: DenseMatrix<'_>) -> DenseMatrix<'_> { matrix }
-///     fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<DenseMatrix<'a>> {
-///         Dense.matrix(source, name)
-///     }
+/// impl Expert for Other {
+///     type Params = usize;
+///     fn shapes(n: &usize) -> Vec<[usize; 2]> { vec![[*n, *n]] }
+///     fn activations(n: &usize) -> Activations { Activations { dtype: DType::F32, width: *n } }
 /// }
-///
-/// fn register<B: Backend, A: Architecture<B, Quant = Other>>(model: &A) {
-///     rheon_plan::lowerer::<B, A, _>(&DenseOnly, model);
+/// fn register<B: Backend, A: Architecture<B, Experts = Set<Other, Dense, ()>>>(model: &A) {
+///     rheon_plan::lowerer::<B, A, _>(&OnlyMine, model);
 /// }
 /// ```
 ///
-/// The same pass registers with an architecture whose weights are dense:
+/// The same pass registers with an architecture that has the kind:
 ///
 /// ```
-/// # use rheon_core::{Architecture, Backend, Dense, ExpertCatalog, QuantFormat, Result, SequenceState};
+/// # use rheon_core::{Activations, Architecture, Backend, DType, Dense, Expert, ExpertCatalog, Experts, Result, SequenceState, Set};
 /// # use rheon_core::{ir::*, lower::{Lower, LowerCx}};
 /// # use rheon_plan::{Pass, Takes};
 /// # use std::marker::PhantomData;
-/// # struct DenseOnly;
-/// # struct Lowerer<Q>(PhantomData<Q>);
-/// # impl<Q: QuantFormat> Takes<Q> for Lowerer<Q> {}
-/// # impl<B: Backend, S: SequenceState, Q: QuantFormat> Lower<B, S> for Lowerer<Q> {
+///
+/// # struct Mine;
+/// # struct Lowerer<X>(PhantomData<X>);
+/// # impl Expert for Mine {
+/// #     type Params = usize;
+/// #     fn shapes(n: &usize) -> Vec<[usize; 2]> { vec![[*n, *n]] }
+/// #     fn activations(n: &usize) -> Activations { Activations { dtype: DType::F32, width: *n } }
+/// # }
+/// # impl<X: Experts> Takes<X> for Lowerer<X> {}
+/// # impl<B: Backend, S: SequenceState, X: Experts> Lower<B, S> for Lowerer<X> {
 /// #     fn owns(&self, _: &Block) -> bool { false }
 /// #     fn lower(&self, _: &Stage, _: &mut LowerCx<'_, B, S>) -> Result<()> { Ok(()) }
 /// # }
-/// # impl<B: Backend> Pass<B> for DenseOnly {
-/// #     type Lower<'a, Q: QuantFormat> = Lowerer<Dense>;
+/// # struct OnlyMine;
+/// # type MyExperts = Set<Mine, Dense, ()>;
+/// # impl<B: Backend> Pass<B> for OnlyMine {
+/// #     type Lower<'a, X: Experts> = Lowerer<MyExperts>;
 /// #     fn run(&self, _: &mut StepPlan<B>) -> Result<()> { Ok(()) }
-/// #     fn lowerer<'a, Q: QuantFormat>(&'a self, _: Option<&'a ExpertCatalog<Q>>) -> Lowerer<Dense> { Lowerer(PhantomData) }
+/// #     fn lowerer<'a, X: Experts>(&'a self, _: Option<&'a ExpertCatalog<X>>) -> Lowerer<MyExperts> { Lowerer(PhantomData) }
 /// # }
-/// fn register<B: Backend, A: Architecture<B, Quant = Dense>>(model: &A) {
-///     rheon_plan::lowerer::<B, A, _>(&DenseOnly, model);
+/// fn register<B: Backend, A: Architecture<B, Experts = MyExperts>>(model: &A) {
+///     rheon_plan::lowerer::<B, A, _>(&OnlyMine, model);
 /// }
 /// ```
 pub fn lowerer<'a, B: Backend, A: Architecture<B>, P: Pass<B>>(
     passes: &'a P,
     model: &'a A,
-) -> P::Lower<'a, A::Quant>
+) -> P::Lower<'a, A::Experts>
 where
-    P::Lower<'a, A::Quant>: Lower<B, A::State> + Takes<A::Quant>,
+    P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
 {
-    passes.lowerer::<A::Quant>(model.experts())
+    passes.lowerer::<A::Experts>(model.experts())
 }
 
 impl<B: Backend> Pass<B> for () {
-    type Lower<'a, Q: QuantFormat> = ();
+    type Lower<'a, X: Experts> = ();
 
     fn run(&self, _plan: &mut StepPlan<B>) -> Result<()> {
         Ok(())
     }
 
-    fn lowerer<'a, Q: QuantFormat>(
-        &'a self,
-        _: Option<&'a ExpertCatalog<Q>>,
-    ) -> Self::Lower<'a, Q> {
-    }
+    fn lowerer<'a, X: Experts>(&'a self, _: Option<&'a ExpertCatalog<X>>) -> Self::Lower<'a, X> {}
 }
 
 macro_rules! impl_pass_tuple {
     ($($p:ident),+) => {
-        impl<Q: QuantFormat, $($p: Takes<Q>),+> Takes<Q> for ($($p,)+) {}
+        impl<X: Experts, $($p: Takes<X>),+> Takes<X> for ($($p,)+) {}
 
         impl<B: Backend, $($p: Pass<B>),+> Pass<B> for ($($p,)+) {
-            type Lower<'a, Q: QuantFormat> = ($($p::Lower<'a, Q>,)+) where Self: 'a;
+            type Lower<'a, X: Experts> = ($($p::Lower<'a, X>,)+) where Self: 'a;
 
             #[allow(non_snake_case)]
             fn run(&self, plan: &mut StepPlan<B>) -> Result<()> {
@@ -145,12 +150,12 @@ macro_rules! impl_pass_tuple {
             }
 
             #[allow(non_snake_case)]
-            fn lowerer<'a, Q: QuantFormat>(
+            fn lowerer<'a, X: Experts>(
                 &'a self,
-                experts: Option<&'a ExpertCatalog<Q>>,
-            ) -> Self::Lower<'a, Q> {
+                experts: Option<&'a ExpertCatalog<X>>,
+            ) -> Self::Lower<'a, X> {
                 let ($($p,)+) = self;
-                ($($p.lowerer::<Q>(experts),)+)
+                ($($p.lowerer::<X>(experts),)+)
             }
         }
     };

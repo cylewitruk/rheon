@@ -31,3 +31,10 @@ jobs:
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo nextest run --all-features --no-fail-fast
       - run: cargo test --workspace --all-features --doc
+      # A crate outside the workspace.
+      - run: cargo fmt --check
+        working-directory: examples/foreign-expert
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: examples/foreign-expert
+      - run: cargo nextest run
+        working-directory: examples/foreign-expert

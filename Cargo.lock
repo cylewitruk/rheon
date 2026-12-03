@@ -175,6 +175,7 @@ dependencies = [
  "rheon-layers-residual",
  "rheon-layers-ssm",
  "rheon-quant-mlx",
+ "rheon-weights-safetensors",
 ]
 
 [[package]]
@@ -241,6 +242,7 @@ dependencies = [
 name = "rheon-layers-moe"
 version = "0.1.0"
 dependencies = [
+ "half",
  "rheon-core",
  "rheon-layers-ffn",
 ]

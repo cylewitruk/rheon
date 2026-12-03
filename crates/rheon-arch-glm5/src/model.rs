@@ -1,11 +1,12 @@
 //! Weights, step plans and their lowering.
 
-use std::sync::Arc;
+use std::{marker::PhantomData, sync::Arc};
 
 use rheon_core::{
-    Architecture, Backend, Completion as _, DType, DenseMatrix, Error, ExpertCatalog, ExpertStore,
-    HostMatrix as _, Layout as _, Picks, Priority, Profile, QuantFormat, RecordArithmetic, Result,
-    TensorDesc, TensorSource, TensorView,
+    Architecture, Backend, Completion as _, DType, DenseMatrix, Error, ExpertCatalog, ExpertLayout,
+    ExpertParams, ExpertStore, Experts, HostMatrix as _, Layout as _, Picks, Priority, Profile,
+    QuantFormat, RecordArithmetic, RecordLayout, Records as _, Result, Set, TensorDesc,
+    TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueId, ValueKind},
     lower::LowerCx,
@@ -16,7 +17,9 @@ use rheon_layers_attn::{
 use rheon_layers_base::{Add, Embedding, ExactLinear, Linear};
 use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
-    ExactMoe, MoeBlock, MoeRouter, RouterWeights, request, swiglu_record, swiglu_shapes,
+    Best, ExactExperts, ExactRoutes, Fused, MoeCombine, MoeRouter, OfScores, OfScoresParams, Own,
+    Parted, PartedParams, PartedWeights, RouteSteps, RouterParams, RouterWeights, Routes,
+    RunsExperts, Sigmoid, Swiglu, request,
 };
 use rheon_layers_residual::{
     ExactResidual, HyperConnections, HyperWeights, Residual, Streams as _,
@@ -38,24 +41,161 @@ enum Attention<M, B: Backend> {
     Latent(LatentWeights<M, B>, usize),
 }
 
-struct Layer<M, B: Backend> {
+struct Layer<M, B: Backend, R> {
     attention: Attention<M, B>,
     /// The dense layer, or the shared experts, with its settings.
     feed_forward: Option<(SwigluParams, SwigluWeights<M>)>,
-    router: Option<RouterWeights<B>>,
+    router: Option<R>,
     /// Of the attention sublayer, then of the other.
     residuals: [HyperWeights<B>; 2],
 }
 
-/// The model, with weights in format `Q` and routed experts from store `S`.
-pub struct Glm5<B: Linear<Q>, Q: QuantFormat, S> {
+/// The parts of a GLM-5 that can be replaced.
+pub trait Parts: Send + Sync + 'static {
+    /// Its routed experts. The other weights are stored in the same format.
+    type Experts: GlmExperts;
+    /// How rows are routed to them: a [`GlmRoute`].
+    type Route: 'static;
+}
+
+/// A way to route that a GLM-5 can have on backend `B`: what it has to know about it to load it.
+pub trait GlmRoute<B: Backend>: Routes<B> {
+    /// Its settings.
+    fn params(config: &Config) -> Result<Self::Params>;
+
+    /// The weights of the router that a checkpoint calls `name`.
+    fn load(
+        backend: &B,
+        config: &Config,
+        source: &impl TensorSource,
+        name: &str,
+    ) -> Result<Self::Weights>;
+}
+
+/// The model's own routing.
+impl<B: MoeRouter> GlmRoute<B> for Fused {
+    fn params(config: &Config) -> Result<RouterParams> {
+        Ok(config.router)
+    }
+
+    fn load(
+        backend: &B,
+        config: &Config,
+        source: &impl TensorSource,
+        name: &str,
+    ) -> Result<RouterWeights<B>> {
+        let experts = config.router.experts;
+        let tensor = |part: &str, shape: &[usize]| {
+            f32s(backend, &values(source, &format!("{name}.{part}"), shape)?)
+        };
+        Ok(RouterWeights {
+            matrix: tensor("weight", &[experts, config.hidden])?,
+            bias: tensor("e_score_correction_bias", &[experts])?,
+        })
+    }
+}
+
+/// Experts that a GLM-5 can have: what it has to know about them to load them.
+pub trait GlmExperts: Experts {
+    /// The settings of layer `layer`'s.
+    fn params(config: &Config, layer: usize) -> Result<ExpertParams<Self>>
+    where
+        Self: Sized;
+
+    /// What the matrices of the expert that a checkpoint calls `name` are called, in the order of its record.
+    fn names(name: &str) -> Vec<String>;
+
+    /// The choice for each matrix of a record, from those for the products of the model's own experts, which limits give in
+    /// replays.
+    fn arithmetic(choices: SwigluWeights<WeightArithmetic>) -> RecordArithmetic;
+}
+
+/// The model's own experts.
+impl<Q: QuantFormat, V: 'static> GlmExperts for Set<Swiglu, Q, V> {
+    fn params(config: &Config, _: usize) -> Result<SwigluParams> {
+        Ok(config.swiglu(config.expert_intermediate))
+    }
+
+    fn names(name: &str) -> Vec<String> {
+        ["gate", "up", "down"]
+            .map(|p| format!("{name}.{p}_proj"))
+            .into()
+    }
+
+    fn arithmetic(choices: SwigluWeights<WeightArithmetic>) -> RecordArithmetic {
+        choices.into()
+    }
+}
+
+/// The same in parts, with the same bytes.
+impl<B: RouteSteps> GlmRoute<B> for Parted<Sigmoid, Best, OfScores> {
+    fn params(config: &Config) -> Result<Self::Params> {
+        let p = &config.router;
+        Ok(PartedParams {
+            dtype: p.dtype,
+            logits: DType::F32,
+            hidden: p.hidden,
+            experts: p.experts,
+            top: p.top,
+            weigh: OfScoresParams {
+                normalize: p.normalize,
+                epsilon: 1e-20,
+                scale: p.scale,
+                to: None,
+            },
+            order: p.order,
+        })
+    }
+
+    fn load(
+        backend: &B,
+        config: &Config,
+        source: &impl TensorSource,
+        name: &str,
+    ) -> Result<Self::Weights> {
+        let experts = config.router.experts;
+        let tensor = |part: &str, shape: &[usize]| values(source, &format!("{name}.{part}"), shape);
+        Ok(PartedWeights {
+            matrix: f32s(backend, &tensor("weight", &[experts, config.hidden])?)?,
+            bias: None,
+            pick: tensor("e_score_correction_bias", &[experts])?,
+            eligible: Vec::new(),
+        })
+    }
+}
+
+/// The model's own parts, with weights in format `Q`.
+#[derive(Debug)]
+pub struct Preset<Q>(PhantomData<fn() -> Q>);
+
+impl<Q: QuantFormat> Parts for Preset<Q> {
+    type Experts = Set<Swiglu, Q, Own>;
+    type Route = Fused;
+}
+
+/// The format of a model's weights.
+type Quant<P> = <<P as Parts>::Experts as Experts>::Quant;
+
+/// How a model's experts are run.
+type By<P> = <<P as Parts>::Experts as Experts>::By;
+
+/// What a router of a model keeps.
+type RouteWeights<P, B> = <<P as Parts>::Route as Routes<B>>::Weights;
+
+/// The model, made of parts `P`, with routed experts from store `S`.
+pub struct Glm5<B, P, S>
+where
+    P: Parts<Route: Routes<B>>,
+    B: Linear<Quant<P>>,
+{
     backend: Arc<B>,
     config: Arc<Config>,
     embed: B::Matrix,
-    layers: Vec<Layer<B::Matrix, B>>,
+    layers: Vec<Layer<B::Matrix, B, RouteWeights<P, B>>>,
+    route: <P::Route as Routes<B>>::Params,
     norm: B::Buffer,
     head: B::Matrix,
-    catalog: Arc<ExpertCatalog<Q>>,
+    catalog: Arc<ExpertCatalog<P::Experts>>,
     experts: S,
 }
 
@@ -64,6 +204,10 @@ pub struct Glm5<B: Linear<Q>, Q: QuantFormat, S> {
 pub struct RouteBoundary {
     /// Index of the first stage after the router.
     pub stage: usize,
+    /// The router's layer.
+    pub layer: u16,
+    /// The tokens that the router reads, if it does.
+    pub tokens: Option<ValueId>,
     /// The route.
     pub route: ValueId,
 }
@@ -90,16 +234,12 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
 
     /// `values` as a buffer of `f32`.
     fn f32s(&self, values: &[f32]) -> Result<B::Buffer> {
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let desc = TensorDesc::new(DType::F32, [values.len()]);
-        self.backend.upload(&TensorView::new(desc, &bytes)?)
+        f32s(self.backend, values)
     }
 
     /// The values of float tensor `name`, which must be `shape`, apart from dimensions of one.
     fn values(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-        let view = self.source.require(name)?;
-        check_shape(name, &view.desc().shape, shape)?;
-        view.to_f32s()
+        values(self.source, name, shape)
     }
 
     /// Float tensor `name`, which must be `shape`, as a buffer of `f32`.
@@ -130,10 +270,10 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
 
     /// Checks that the limits in `p` were measured for the checkpoint's matrices, and that products which the reference
     /// stacks have one layout.
-    fn covered(
+    fn covered<X: Experts<Quant = Q>>(
         &self,
         p: &Config,
-        catalog: &ExpertCatalog<Q>,
+        catalog: &ExpertCatalog<X>,
         coverage: &Coverage<Q::Layout>,
     ) -> Result<()> {
         if p.dtype != DType::BF16 {
@@ -211,8 +351,8 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
                 forward(&format!("{name}.{parent}.down_proj"))?;
             }
             if *mlp == FeedForwardKind::Experts {
-                let record = catalog.layout(layer)?;
-                for matrix in record.matrices() {
+                let layouts = catalog.layer(layer)?.layouts();
+                for matrix in layouts.iter().flat_map(RecordLayout::matrices) {
                     check(
                         &format!("{name}.mlp.experts"),
                         &matrix.layout,
@@ -335,7 +475,11 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         Ok(Attention::Latent(weights, rank))
     }
 
-    fn layer(&self, p: &Config, layer: usize) -> Result<Layer<B::Matrix, B>> {
+    fn layer<R: GlmRoute<B>>(
+        &self,
+        p: &Config,
+        layer: usize,
+    ) -> Result<Layer<B::Matrix, B, R::Weights>> {
         let name = format!("{PREFIX}layers.{layer}");
         let attention = format!("{name}.self_attn");
         let (kind, mlp) = p.layers[layer];
@@ -346,18 +490,8 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
             (true, 0) => None,
             (true, _) => Some(self.swiglu(&format!("{name}.mlp.shared_experts"), swiglu)?),
         };
-        let router = experts.then(|| {
-            Ok::<_, Error>(RouterWeights {
-                matrix: self.tensor(
-                    &format!("{name}.mlp.gate.weight"),
-                    &[p.router.experts, p.hidden],
-                )?,
-                bias: self.tensor(
-                    &format!("{name}.mlp.gate.e_score_correction_bias"),
-                    &[p.router.experts],
-                )?,
-            })
-        });
+        let router =
+            experts.then(|| R::load(self.backend, p, self.source, &format!("{name}.mlp.gate")));
         Ok(Layer {
             attention: match kind {
                 AttentionKind::Delta => self.delta(p, &attention)?,
@@ -373,52 +507,73 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
     }
 }
 
+/// `values` as a buffer of `f32`.
+fn f32s<B: Backend>(backend: &B, values: &[f32]) -> Result<B::Buffer> {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let desc = TensorDesc::new(DType::F32, [values.len()]);
+    backend.upload(&TensorView::new(desc, &bytes)?)
+}
+
+/// The values of float tensor `name`, which must be `shape`, apart from dimensions of one.
+fn values(source: &impl TensorSource, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+    let view = source.require(name)?;
+    check_shape(name, &view.desc().shape, shape)?;
+    view.to_f32s()
+}
+
 /// The routed experts of a checkpoint. Reads only its tensors' descriptors.
-pub fn catalog<Q: QuantFormat>(
+pub fn catalog<X: GlmExperts>(
     config: &Config,
-    format: &Q,
+    format: &X::Quant,
     source: &impl TensorSource,
-) -> Result<ExpertCatalog<Q>> {
+) -> Result<ExpertCatalog<X>> {
     config.validate()?;
-    let shapes = swiglu_shapes(&config.swiglu(config.expert_intermediate));
     let mut catalog = ExpertCatalog::default();
-    for (layer, (_, kind)) in (0..).zip(&config.layers) {
+    for (layer, (_, kind)) in config.layers.iter().enumerate() {
         if *kind == FeedForwardKind::Experts {
-            let expert = |expert: usize| {
-                let name = format!("{PREFIX}layers.{layer}.mlp.experts.{expert}");
-                ["gate", "up", "down"]
-                    .map(|p| format!("{name}.{p}_proj"))
-                    .into()
-            };
-            let names: Vec<_> = (0..config.router.experts).map(expert).collect();
-            catalog.add(format, source, layer, &shapes, &names)?;
+            let at =
+                u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
+            let names = (0..config.router.experts)
+                .map(|e| X::names(&format!("{PREFIX}layers.{layer}.mlp.experts.{e}")))
+                .collect::<Vec<_>>();
+            catalog.add(format, source, at, X::params(config, layer)?, &names)?;
         }
     }
     Ok(catalog)
 }
 
-impl<B: Linear<Q>, Q: QuantFormat, S> Glm5<B, Q, S> {
+impl<B, P, S> Glm5<B, P, S>
+where
+    P: Parts<Route: GlmRoute<B>>,
+    B: Linear<Quant<P>>,
+{
     /// Loads the model's weights from `source`, which uses `format` as it states. Routed experts come from `experts`,
     /// which holds the records of `catalog`; none is read here. If `config` has limits, `coverage` says which layouts
     /// they were measured for, and a checkpoint with others is refused.
     pub fn load(
         backend: Arc<B>,
         config: Config,
-        format: &Q,
+        format: &Quant<P>,
         source: &impl TensorSource,
-        catalog: Arc<ExpertCatalog<Q>>,
+        catalog: Arc<ExpertCatalog<P::Experts>>,
         experts: S,
-        coverage: &Coverage<Q::Layout>,
+        coverage: &Coverage<ExpertLayout<P::Experts>>,
     ) -> Result<Self> {
         config.validate()?;
-        let swiglu = config.swiglu(config.expert_intermediate);
-        for (layer, (_, kind)) in (0..).zip(&config.layers) {
+        for (layer, (at, (_, kind))) in (0..).zip(config.layers.iter().enumerate()) {
             if *kind == FeedForwardKind::Experts {
-                swiglu_record(&swiglu, catalog.layout(layer)?)?;
-                if catalog.experts(layer)? != config.router.experts {
+                let experts = catalog.layer(layer)?;
+                let params = P::Experts::params(&config, at)?;
+                if *experts.params() != params {
+                    return Err(Error::InvalidConfig(format!(
+                        "layer {layer}'s experts are {:?}, not {params:?}",
+                        experts.params()
+                    )));
+                }
+                if experts.count() != config.router.experts {
                     return Err(Error::InvalidConfig(format!(
                         "layer {layer} has {} of {} experts",
-                        catalog.experts(layer)?,
+                        experts.count(),
                         config.router.experts
                     )));
                 }
@@ -433,9 +588,10 @@ impl<B: Linear<Q>, Q: QuantFormat, S> Glm5<B, Q, S> {
             loader.covered(&config, &catalog, coverage)?;
         }
         let layers = (0..config.layers.len())
-            .map(|layer| loader.layer(&config, layer))
+            .map(|layer| loader.layer::<P::Route>(&config, layer))
             .collect::<Result<_>>()?;
         let (vocab, hidden) = (config.vocab, config.hidden);
+        let route = P::Route::params(&config)?;
         let embed = loader.matrix(&format!("{PREFIX}embed_tokens"), vocab, hidden)?;
         let head = loader.matrix("lm_head", vocab, hidden)?;
         let norm = loader.tensor(&format!("{PREFIX}norm.weight"), &[config.hidden])?;
@@ -443,6 +599,7 @@ impl<B: Linear<Q>, Q: QuantFormat, S> Glm5<B, Q, S> {
             config: Arc::new(config),
             embed,
             layers,
+            route,
             norm,
             head,
             catalog,
@@ -450,7 +607,13 @@ impl<B: Linear<Q>, Q: QuantFormat, S> Glm5<B, Q, S> {
             backend,
         })
     }
+}
 
+impl<B, P, S> Glm5<B, P, S>
+where
+    P: Parts<Route: Routes<B>>,
+    B: Linear<Quant<P>>,
+{
     /// The model's settings.
     pub fn config(&self) -> &Config {
         &self.config
@@ -467,61 +630,72 @@ impl<B: Linear<Q>, Q: QuantFormat, S> Glm5<B, Q, S> {
         State::new(Arc::clone(&self.backend), Arc::clone(&self.config))
     }
 
-    fn at(&self, layer: u16) -> Result<&Layer<B::Matrix, B>> {
+    fn at(&self, layer: u16) -> Result<&Layer<B::Matrix, B, RouteWeights<P, B>>> {
         self.layers
             .get(usize::from(layer))
             .ok_or_else(|| Error::InvalidConfig(format!("no layer {layer}")))
     }
 }
 
-impl<B: Linear<Q> + MoeRouter, Q: QuantFormat, S> Glm5<B, Q, S> {
+impl<B, P, S> Glm5<B, P, S>
+where
+    P: Parts<Route: Routes<B>>,
+    B: Linear<Quant<P>>,
+{
     /// Where to end segments of `plan`, as [`encode_segmented`](rheon_core::Step::encode_segmented) takes them: after
     /// each router. At each one, [`land`](Self::land) the route.
     pub fn boundaries(plan: &StepPlan<B>) -> Vec<RouteBoundary> {
-        plan.stages()
-            .iter()
-            .enumerate()
-            .filter(|(_, stage)| matches!(stage.block, Block::Router { .. }))
-            .map(|(at, stage)| RouteBoundary {
-                stage: at + 1,
-                route: stage.outputs[0],
+        let stages = plan.stages().iter().enumerate();
+        stages
+            .filter_map(|(at, stage)| match stage.block {
+                Block::Router { layer, .. } => Some(RouteBoundary {
+                    stage: at + 1,
+                    layer,
+                    tokens: stage.inputs.get(1).copied(),
+                    route: stage.outputs[0],
+                }),
+                _ => None,
             })
             .collect()
     }
 
-    /// Waits for the segment that wrote `route`, and binds the route on the host in place of its buffer.
+    /// Waits for the segment that wrote the route of `boundary`, and binds the route on the host in place of its buffer.
     pub fn land(
         &self,
         done: &B::Completion,
-        route: ValueId,
+        boundary: &RouteBoundary,
         values: &mut Bindings<B>,
     ) -> Result<()> {
         done.wait_host()?;
-        let landed = self
-            .backend
-            .read_route(&self.config.router, values.buffer(route)?)?;
-        values.bind(route, Bound::Route(landed))
+        let weights = self.at(boundary.layer)?.router.as_ref();
+        let weights = weights.ok_or_else(|| {
+            Error::InvalidConfig(format!("layer {} has no router", boundary.layer))
+        })?;
+        let tokens = boundary.tokens.map(|t| values.buffer(t)).transpose()?;
+        let route = values.buffer(boundary.route)?;
+        let landed = P::Route::land(&self.backend, &self.route, weights, route, tokens)?;
+        values.bind(boundary.route, Bound::Route(landed))
     }
 }
 
-impl<B, Q, S> Architecture<B> for Glm5<B, Q, S>
+impl<B, P, S> Architecture<B> for Glm5<B, P, S>
 where
-    Q: QuantFormat,
+    P: Parts<Route: Routes<B>>,
     S: ExpertStore<B>,
     B: Add
-        + Embedding<Q>
-        + FeedForward<Q>
-        + DeltaAttention<Q>
-        + LatentAttention<Q>
-        + MoeRouter
-        + MoeBlock<Q>
+        + Embedding<Quant<P>>
+        + FeedForward<Quant<P>>
+        + DeltaAttention<Quant<P>>
+        + LatentAttention<Quant<P>>
+        + MoeCombine
         + Residual<HyperConnections>,
+    By<P>: RunsExperts<B, P::Experts>,
 {
     type Config = Config;
     type State = State<B>;
-    type Quant = Q;
+    type Experts = P::Experts;
 
-    fn experts(&self) -> Option<&ExpertCatalog<Q>> {
+    fn experts(&self) -> Option<&ExpertCatalog<P::Experts>> {
         Some(&self.catalog)
     }
 
@@ -560,10 +734,20 @@ where
                     None => push(&mut plan, Block::Attention { sublayer }, &[input]),
                     Some(FeedForwardKind::Dense) => push(&mut plan, feed_forward(), &[input]),
                     Some(FeedForwardKind::Experts) => {
-                        let [route] = push(&mut plan, Block::Router { layer }, &[input]);
+                        let picks = Block::Router {
+                            layer,
+                            tokens: P::Route::TOKENS,
+                        };
+                        let reads = [input, tokens];
+                        let reads = if P::Route::TOKENS {
+                            &reads[..]
+                        } else {
+                            &reads[..1]
+                        };
+                        let [route] = push(&mut plan, picks, reads);
                         let moe = Block::Moe {
                             layer,
-                            arithmetic: choices.experts().into(),
+                            arithmetic: P::Experts::arithmetic(choices.experts()),
                         };
                         let routed: [_; 1] = push(&mut plan, moe, &[input, route]);
                         if config.shared_experts == 0 {
@@ -606,7 +790,7 @@ where
     /// to come from the same limits.
     fn accepts(&self, plan: &StepPlan<B>) -> Result<()> {
         let choices = Choices::new(&self.config, plan.shape());
-        let experts = RecordArithmetic::from(choices.experts());
+        let experts = P::Experts::arithmetic(choices.experts());
         let feed_forward = |layer: u16| {
             let layer = usize::from(layer);
             let known = self.config.layers.get(layer);
@@ -689,30 +873,17 @@ where
                 )?;
                 cx.values.bind(output(0), Bound::Buffer(out))
             }
-            Block::Router { layer } => {
-                let weights = self.at(*layer)?.router.as_ref();
-                let weights = weights
-                    .ok_or_else(|| Error::InvalidConfig(format!("layer {layer} has no router")))?;
-                let mut route = b.alloc(&c.router.route(rows))?;
-                b.route(
-                    cx.batch,
-                    &c.router,
-                    weights,
-                    cx.values.buffer(input(0))?,
-                    &mut route,
-                )?;
-                // Until `land` reads it, the route is the buffer it will be read from.
-                cx.values.bind(output(0), Bound::Buffer(route))
-            }
+            Block::Router { layer, .. } => self.router(*layer, rows, stage, cx),
             Block::Moe { layer, arithmetic } => {
                 let route = cx.values.route(input(1))?;
                 let experts = request(&self.experts, *layer, &Picks::all(route), Priority::Demand)?;
-                let params = c.swiglu(c.expert_intermediate);
+                let records = self.catalog.layer(*layer)?;
                 let mut out = b.alloc(&row)?;
-                b.moe_block(
+                By::<P>::block(
+                    b,
                     cx.batch,
-                    &params,
-                    self.catalog.layout(*layer)?,
+                    records.params(),
+                    records,
                     arithmetic,
                     cx.values.buffer(input(0))?,
                     route,
@@ -738,10 +909,36 @@ where
     }
 }
 
-impl<B, Q, S> Glm5<B, Q, S>
+impl<B, P, S> Glm5<B, P, S>
 where
-    Q: QuantFormat,
-    B: Linear<Q> + DeltaAttention<Q> + LatentAttention<Q>,
+    P: Parts<Route: Routes<B>>,
+    B: Linear<Quant<P>>,
+{
+    /// Until [`land`](Self::land) reads it, the route is the buffer it will be read from.
+    fn router(
+        &self,
+        layer: u16,
+        rows: usize,
+        stage: &Stage,
+        cx: &mut LowerCx<'_, B, State<B>>,
+    ) -> Result<()> {
+        let weights = self.at(layer)?.router.as_ref();
+        let weights =
+            weights.ok_or_else(|| Error::InvalidConfig(format!("layer {layer} has no router")))?;
+        let x = cx.values.buffer(stage.inputs[0])?;
+        let tokens = stage.inputs.get(1);
+        let tokens = tokens.map(|&t| cx.values.buffer(t)).transpose()?;
+        let mut route = self.backend.alloc(&P::Route::route(&self.route, rows))?;
+        let (b, params) = (&*self.backend, &self.route);
+        P::Route::encode(b, cx.batch, params, weights, x, tokens, &mut route)?;
+        cx.values.bind(stage.outputs[0], Bound::Buffer(route))
+    }
+}
+
+impl<B, P, S> Glm5<B, P, S>
+where
+    P: Parts<Route: Routes<B>>,
+    B: Linear<Quant<P>> + DeltaAttention<Quant<P>> + LatentAttention<Quant<P>>,
 {
     fn attention(
         &self,
@@ -807,10 +1004,10 @@ where
     }
 }
 
-impl<B, Q, S> Glm5<B, Q, S>
+impl<B, P, S> Glm5<B, P, S>
 where
-    Q: QuantFormat,
-    B: Linear<Q> + Residual<HyperConnections>,
+    P: Parts<Route: Routes<B>>,
+    B: Linear<Quant<P>> + Residual<HyperConnections>,
 {
     fn residual(
         &self,
@@ -959,15 +1156,61 @@ fn push<B: Backend, const N: usize>(
     outputs.try_into().expect("the block's outputs")
 }
 
-impl<B, Q, S> ExactOn<B> for Glm5<B, Q, S>
+/// Where its parts are:
+///
+/// ```
+/// use rheon_arch_glm5::{Glm5, Preset};
+/// use rheon_backend_cpu::Backend;
+/// use rheon_core::{Dense, ExpertStore, capability::ExactOn};
+///
+/// fn exact<A: ExactOn<Backend>>() {}
+/// fn check<S: ExpertStore<Backend>>() {
+///     exact::<Glm5<Backend, Preset<Dense>, S>>();
+/// }
+/// ```
+///
+/// A pick that doesn't claim it, with the model's own experts:
+///
+/// ```compile_fail,E0277
+/// use rheon_arch_glm5::{Glm5, Parts, Preset};
+/// use rheon_backend_cpu::Backend;
+/// use rheon_core::{Dense, ExpertStore, Result, capability::ExactOn};
+/// use rheon_layers_moe::{OfScores, Parted, Pick, Sigmoid};
+///
+/// struct Mine;
+///
+/// impl Pick for Mine {
+///     type Weights = ();
+///     const TOKENS: bool = false;
+///     fn pick(
+///         (): &(), _: usize, _: &[f32], _: impl Fn(usize) -> bool, _: Option<u32>,
+///     ) -> Result<Vec<usize>> {
+///         Ok(vec![0])
+///     }
+/// }
+///
+/// struct MyParts;
+///
+/// impl Parts for MyParts {
+///     type Experts = <Preset<Dense> as Parts>::Experts;
+///     type Route = Parted<Sigmoid, Mine, OfScores>;
+/// }
+///
+/// fn exact<A: ExactOn<Backend>>() {}
+/// fn check<S: ExpertStore<Backend>>() {
+///     exact::<Glm5<Backend, MyParts, S>>();
+/// }
+/// ```
+impl<B, P, S> ExactOn<B> for Glm5<B, P, S>
 where
     Self: Architecture<B>,
-    Q: QuantFormat,
-    B: ExactLinear<Q>
-        + ExactFeedForward<Q>
-        + ExactDeltaAttention<Q>
-        + ExactLatentAttention<Q>
-        + ExactMoe<Q>
+    P: Parts<Route: ExactRoutes<B>>,
+    B: ExactLinear<Quant<P>>
+        + ExactFeedForward<Quant<P>>
+        + ExactDeltaAttention<Quant<P>>
+        + ExactLatentAttention<Quant<P>>
+        + MoeCombine
         + ExactResidual<HyperConnections>,
+    By<P>: ExactExperts<B, P::Experts>,
 {
 }

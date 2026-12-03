@@ -4,7 +4,7 @@
 
 use std::{cell::RefCell, collections::HashMap, path::Path, sync::Arc};
 
-use rheon_arch_glm5::{AttentionKind, Config, Coverage, Glm5, State, catalog};
+use rheon_arch_glm5::{AttentionKind, Config, Coverage, Glm5, Parts, Preset, State, catalog};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture as _, Backend as _, DType, Dense, ExpertCatalog, Profile, Result, RouteRow,
@@ -16,8 +16,9 @@ use rheon_experts::{OnDemand, SourceReader};
 use rheon_weights_safetensors::Safetensors;
 
 type File = Safetensors<Vec<u8>>;
-type Store = OnDemand<Backend, SourceReader<Dense, Checkpoint>>;
-type Model = Glm5<Backend, Dense, Store>;
+type Routed = <Preset<Dense> as Parts>::Experts;
+type Store = OnDemand<Backend, SourceReader<Routed, Checkpoint>>;
+type Model = Glm5<Backend, Preset<Dense>, Store>;
 
 /// The checkpoint in a recorded file.
 #[derive(Clone)]
@@ -100,7 +101,7 @@ impl Run {
 
     fn model(&self) -> Model {
         let checkpoint = Checkpoint(Arc::clone(&self.file));
-        let catalog: Arc<ExpertCatalog<Dense>> =
+        let catalog: Arc<ExpertCatalog<Routed>> =
             Arc::new(catalog(&self.config, &Dense, &checkpoint).unwrap());
         let reader = SourceReader::new(Arc::clone(&catalog), checkpoint.clone());
         let slots = u32::try_from(self.config.router.experts).unwrap();
@@ -233,7 +234,7 @@ fn steps(run: &Run, force: bool) -> Vec<HashMap<String, Bound<Backend>>> {
                 &mut values,
                 &[&sequence],
                 &stages,
-                |done, values| model.land(done, routes.next().unwrap().route, values),
+                |done, values| model.land(done, routes.next().unwrap(), values),
             )
             .unwrap();
             let submitted = pass.submit(&queue).unwrap();

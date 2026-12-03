@@ -1,6 +1,6 @@
 //! Delta attention.
 
-use rheon_core::{Dense, Error, Profile, Result, TensorDesc, backend::Backend as _};
+use rheon_core::{Batch as _, Dense, Error, Profile, Result, TensorDesc, backend::Backend as _};
 use rheon_layers_base::Linear;
 use rheon_layers_ssm::{
     DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,

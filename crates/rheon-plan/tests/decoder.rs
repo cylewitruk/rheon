@@ -88,7 +88,10 @@ fn backbone() -> (StepPlan<Backend>, ValueId) {
     let attention = b.sublayer(Block::Attention { sublayer: 2 });
     b.step(attention, 3);
 
-    let route = b.sublayer(Block::Router { layer: 0 });
+    let route = b.sublayer(Block::Router {
+        layer: 0,
+        tokens: false,
+    });
     let input = b.input;
     let [routed] = push(
         &mut b.plan,

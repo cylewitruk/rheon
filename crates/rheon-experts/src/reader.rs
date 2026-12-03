@@ -3,7 +3,7 @@
 use std::{borrow::Cow, collections::HashMap, fmt, ops::Range, sync::Arc};
 
 use rheon_core::{
-    Error, ExpertCatalog, ExpertKey, Layout, QuantFormat, RecordLayout, Result, TensorSource,
+    Error, ExpertCatalog, ExpertKey, Experts, Layout, RecordLayout, Result, TensorSource,
 };
 
 /// Reads the parts of experts' records.
@@ -17,12 +17,12 @@ pub trait Reader: Send + Sync {
 }
 
 /// Reads experts' tensors from a checkpoint, as a catalog names them.
-pub struct SourceReader<Q: QuantFormat, T> {
-    catalog: Arc<ExpertCatalog<Q>>,
+pub struct SourceReader<X: Experts, T> {
+    catalog: Arc<ExpertCatalog<X>>,
     source: T,
 }
 
-impl<Q: QuantFormat, T> fmt::Debug for SourceReader<Q, T> {
+impl<X: Experts, T> fmt::Debug for SourceReader<X, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SourceReader")
             .field("catalog", &self.catalog)
@@ -30,28 +30,27 @@ impl<Q: QuantFormat, T> fmt::Debug for SourceReader<Q, T> {
     }
 }
 
-impl<Q: QuantFormat, T: TensorSource> SourceReader<Q, T> {
+impl<X: Experts, T: TensorSource> SourceReader<X, T> {
     /// Reads the experts of `catalog` from `source`.
-    pub const fn new(catalog: Arc<ExpertCatalog<Q>>, source: T) -> Self {
+    pub const fn new(catalog: Arc<ExpertCatalog<X>>, source: T) -> Self {
         Self { catalog, source }
     }
 }
 
-impl<Q: QuantFormat, T: TensorSource + Send + Sync> Reader for SourceReader<Q, T> {
+impl<X: Experts, T: TensorSource + Send + Sync> Reader for SourceReader<X, T> {
     fn size(&self) -> usize {
         self.catalog.size()
     }
 
     fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
-        self.catalog.tensors(key)?;
-        let layout = self.catalog.layout(key.layer)?;
+        let layout = self.catalog.layout(key)?;
         Ok(layout.parts().map(|p| p.range.clone()).collect())
     }
 
     fn read(&self, key: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>> {
         let missing = || Error::InvalidConfig(format!("no part {part} of {key:?}"));
         let name = self.catalog.tensors(key)?.get(part).ok_or_else(missing)?;
-        let layout = self.catalog.layout(key.layer)?;
+        let layout = self.catalog.layout(key)?;
         let stored = layout.parts().nth(part).ok_or_else(missing)?;
         let tensor = self.source.require(name)?;
         if *tensor.desc() != stored.desc {

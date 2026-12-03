@@ -21,7 +21,8 @@ impl Element {
         }
     }
 
-    const fn dtype(self) -> DType {
+    /// This type.
+    pub const fn dtype(self) -> DType {
         match self {
             Self::F32 => DType::F32,
             Self::Bf16 => DType::BF16,

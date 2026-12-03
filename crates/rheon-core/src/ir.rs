@@ -102,6 +102,8 @@ pub enum Block {
     Router {
         /// Layer index.
         layer: u16,
+        /// Whether it reads the rows' tokens as well.
+        tokens: bool,
     },
     /// Routed experts and combine, on one rank.
     Moe {
@@ -195,7 +197,8 @@ impl Block {
             | Self::ResidualMerge { .. }
             | Self::Head => (vec![Activation], vec![Activation]),
             Self::Add | Self::DraftInput => (vec![Activation, Activation], vec![Activation]),
-            Self::Router { .. } => (vec![Activation], vec![Route]),
+            Self::Router { tokens: false, .. } => (vec![Activation], vec![Route]),
+            Self::Router { tokens: true, .. } => (vec![Activation, Tokens], vec![Route]),
             Self::Moe { .. } | Self::MoeShared { .. } => {
                 (vec![Activation, Route], vec![Activation])
             }

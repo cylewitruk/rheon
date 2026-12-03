@@ -32,6 +32,9 @@ pub use error::{Error, Result};
 pub use experts::{ExpertKey, ExpertStore, Fill, Lease, Priority, Slot, SlotStatus};
 pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing};
 pub use quant::{Dense, DenseLayout, DenseMatrix, HostMatrix, Layout, QuantFormat};
-pub use records::{ExpertCatalog, RecordLayout, RecordMatrix, RecordPart};
+pub use records::{
+    Activations, Expert, ExpertCatalog, ExpertLayout, ExpertParams, Experts, LayerExperts,
+    NoExpert, RecordLayout, RecordMatrix, RecordPart, Records, Set,
+};
 pub use sequence::{Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
 pub use tensor::{TensorDesc, TensorSource, TensorView};

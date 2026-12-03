@@ -13,7 +13,7 @@ use rheon_experts::{MemoryReader, OnDemand};
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
     ExactMoe, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouter as _, Normalize,
-    PickRows, RouterParams, RouterWeights, pick_order, request, swiglu_shapes,
+    PickRows, RouterParams, RouterWeights, Swiglu, pick_order, request, swiglu_shapes,
 };
 
 const PARAMS: SwigluParams = SwigluParams {
@@ -93,7 +93,7 @@ fn experts(store: &Store, picks: &Picks) -> Vec<ExpertRows<Backend>> {
 }
 
 /// Encodes through the op-family bound, as an architecture's lowering would.
-fn encode<B: MoeBlock<Dense>>(
+fn encode<B: MoeBlock<Swiglu, Dense>>(
     backend: &B,
     batch: &mut B::Batch,
     params: &SwigluParams,
@@ -164,7 +164,7 @@ fn each_row_combines_its_own_weighted_experts() {
 
 #[test]
 fn a_row_does_not_depend_on_the_others() {
-    fn exact<B: ExactMoe<Dense>>(_: &B) {}
+    fn exact<B: ExactMoe<Swiglu, Dense>>(_: &B) {}
     exact(&Backend::new());
 
     let route = route();
@@ -227,7 +227,7 @@ fn combine_restores_split_picks_to_their_rows() {
             let experts = experts(&store, &Picks::select(&route, |e| e == id));
             let picks = pick_order(&experts);
             let mut rows = Buffer::from_f32s(&vec![0.0; picks.len() * 2]);
-            MoeExperts::<Dense>::moe_experts(
+            MoeExperts::<Swiglu, Dense>::moe_experts(
                 &backend,
                 &mut batch,
                 &PARAMS,
@@ -247,7 +247,7 @@ fn combine_restores_split_picks_to_their_rows() {
         .collect();
     let mut out = Buffer::from_f32s(&[0.0; 4]);
     backend
-        .moe_combine(&mut batch, &PARAMS, &route, &parts, &mut out)
+        .moe_combine(&mut batch, &PARAMS.activations(), &route, &parts, &mut out)
         .unwrap();
     queue.commit(batch).wait_host().unwrap();
     assert_eq!(bits(&out.to_f32s()), bits(&run(&PARAMS, &X, &route)));
@@ -275,7 +275,7 @@ fn combine_follows_the_route_order() {
             ..PARAMS
         };
         backend
-            .moe_combine(&mut batch, &params, &route, &parts, &mut out)
+            .moe_combine(&mut batch, &params.activations(), &route, &parts, &mut out)
             .unwrap();
         queue.commit(batch).wait_host().unwrap();
         out.to_f32s()
@@ -293,7 +293,13 @@ fn combine_rejects_missing_repeated_and_unknown_picks() {
         let rows = Buffer::from_f32s(&vec![0.0; picks.len() * 2]);
         let mut out = Buffer::from_f32s(&[0.0; 4]);
         let parts = [PickRows { picks, rows: &rows }];
-        backend.moe_combine(&mut batch, &PARAMS, &route(), &parts, &mut out)
+        backend.moe_combine(
+            &mut batch,
+            &PARAMS.activations(),
+            &route(),
+            &parts,
+            &mut out,
+        )
     };
     let (a, b, c) = (pick(0, 0), pick(0, 1), pick(1, 0));
     combine(&[a, b, c]).unwrap();
@@ -306,7 +312,7 @@ fn combine_rejects_missing_repeated_and_unknown_picks() {
 fn block(route: &Routing, leased: &Picks, x: usize, out: usize) -> Result<()> {
     let backend = Backend::new();
     let mut batch = backend.new_queue()?.batch();
-    MoeBlock::<Dense>::moe_block(
+    MoeBlock::<Swiglu, Dense>::moe_block(
         &backend,
         &mut batch,
         &PARAMS,
@@ -377,7 +383,7 @@ fn a_batch_keeps_its_experts_after_their_command_has_run() {
     };
     let mut out = Buffer::from_f32s(&[0.0; 2]);
     let mut batch = queue.batch();
-    MoeExperts::<Dense>::moe_experts(
+    MoeExperts::<Swiglu, Dense>::moe_experts(
         &backend,
         &mut batch,
         &PARAMS,
@@ -416,7 +422,7 @@ fn an_expert_that_fails_to_load_leaves_the_output_untouched() {
     let mut out = Buffer::from_f32s(&[7.0; 2]);
     let x = Buffer::from_f32s(&[1.0, 2.0]);
     let mut batch = queue.batch();
-    MoeExperts::<Dense>::moe_experts(
+    MoeExperts::<Swiglu, Dense>::moe_experts(
         &backend,
         &mut batch,
         &PARAMS,
@@ -461,7 +467,7 @@ fn sizes_that_overflow_are_rejected() {
     ] {
         let x = Buffer::from_f32s(&X);
         let mut out = Buffer::from_f32s(&[0.0; 4]);
-        let got = MoeExperts::<Dense>::moe_experts(
+        let got = MoeExperts::<Swiglu, Dense>::moe_experts(
             &backend,
             &mut batch,
             &params,
@@ -472,7 +478,7 @@ fn sizes_that_overflow_are_rejected() {
             &mut out,
         );
         assert_matches!(got, Err(Error::Shape(_)), "{params:?}");
-        let got = MoeBlock::<Dense>::moe_block(
+        let got = MoeBlock::<Swiglu, Dense>::moe_block(
             &backend,
             &mut batch,
             &params,
@@ -599,7 +605,7 @@ fn bf16_rounds_projections_activation_products_and_sums() {
     let mut batch = queue.batch();
     let experts = experts(&store, &Picks::all(&route));
     let input = Buffer::from_bytes(encode(&x));
-    MoeBlock::<Dense>::moe_block(
+    MoeBlock::<Swiglu, Dense>::moe_block(
         &backend,
         &mut batch,
         &params,
@@ -645,7 +651,7 @@ fn other_element_types_are_unsupported() {
     let experts = experts(&store(), &Picks::all(&route));
     let picks = pick_order(&experts);
     assert_matches!(
-        MoeExperts::<Dense>::moe_experts(
+        MoeExperts::<Swiglu, Dense>::moe_experts(
             &backend,
             &mut batch,
             &params,
@@ -664,7 +670,7 @@ fn other_element_types_are_unsupported() {
         rows: &rows,
     }];
     assert_matches!(
-        backend.moe_combine(&mut batch, &params, &route, &parts, &mut out),
+        backend.moe_combine(&mut batch, &params.activations(), &route, &parts, &mut out),
         Err(Error::Unsupported(_))
     );
 }
@@ -684,7 +690,7 @@ fn combine_rejects_rows_of_another_width() {
             rows: &rows,
         }];
         let mut out = Buffer::from_f32s(&vec![0.0; out]);
-        backend.moe_combine(&mut batch, &PARAMS, &route, &parts, &mut out)
+        backend.moe_combine(&mut batch, &PARAMS.activations(), &route, &parts, &mut out)
     };
     combine(2, 2).unwrap();
     for (rows, out) in [(4, 4), (1, 2), (2, 4), (2, 0)] {
@@ -699,7 +705,7 @@ fn experts_reject_sizes_that_do_not_fit() {
     let store = store();
     let picks = Picks::all(&route());
     let mut run = |params: SwigluParams, x: &[f32], out: usize| {
-        MoeExperts::<Dense>::moe_experts(
+        MoeExperts::<Swiglu, Dense>::moe_experts(
             &backend,
             &mut batch,
             &params,

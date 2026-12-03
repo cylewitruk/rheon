@@ -1,0 +1,601 @@
+//! Ways to route rows to experts.
+
+use std::{cmp::Ordering, fmt, marker::PhantomData};
+
+use half::{bf16, f16};
+use rheon_core::{
+    Backend, CombineOrder, DType, Error, Result, RouteRow, Routing, TensorDesc, TensorView,
+};
+
+use crate::{MoeRouter, Normalize, RouterParams, RouterWeights};
+
+/// A way to route rows on backend `B`: what it records, and how its result is read on the host.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't route on `{B}`",
+    label = "this doesn't implement `Routes<{B}>`"
+)]
+pub trait Routes<B: Backend>: 'static {
+    /// Sizes and settings.
+    type Params: Clone + fmt::Debug + PartialEq + Send + Sync;
+    /// What a layer's router keeps.
+    type Weights: Send + Sync;
+
+    /// Whether it reads the rows' tokens.
+    const TOKENS: bool;
+
+    /// Descriptor of what it writes for `n` rows.
+    fn route(params: &Self::Params, n: usize) -> TensorDesc;
+
+    /// Encodes what the host needs to know for the rows of `x` into `out`. `tokens` are the rows' (`u32`), if it reads them.
+    fn encode(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        x: &B::Buffer,
+        tokens: Option<&B::Buffer>,
+        out: &mut B::Buffer,
+    ) -> Result<()>;
+
+    /// The route in a buffer that [`encode`](Self::encode) wrote, for rows with these tokens, if it reads them. The batch that
+    /// wrote it must have completed.
+    fn land(
+        backend: &B,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        route: &B::Buffer,
+        tokens: Option<&B::Buffer>,
+    ) -> Result<Routing>;
+}
+
+/// The claim that a way to route is deterministic, and that a row's route doesn't depend on which other rows, or how many, are in
+/// the batch, as exact mode requires. Tests prove it; the trait records it.
+///
+/// A backend's own kernel needs the backend's claim ([`ExactRouter`]):
+///
+/// ```
+/// use rheon_layers_moe::{ExactRouter, ExactRoutes, Fused};
+///
+/// fn exact<B: ExactRouter>() -> impl ExactRoutes<B> {
+///     Fused
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use rheon_layers_moe::{ExactRoutes, Fused, MoeRouter};
+///
+/// fn exact<B: MoeRouter>() -> impl ExactRoutes<B> {
+///     Fused
+/// }
+/// ```
+pub trait ExactRoutes<B: Backend>: Routes<B> {}
+
+impl<B: ExactRouter> ExactRoutes<B> for Fused {}
+
+/// The same claim, for a backend's [`MoeRouter`].
+pub trait ExactRouter: MoeRouter {}
+
+/// The same claim, for a part of a [`Parted`] route.
+pub trait ExactPart: 'static {}
+
+impl<B, S, P, W> ExactRoutes<B> for Parted<S, P, W>
+where
+    B: RouteSteps,
+    S: Score + ExactPart,
+    P: Pick + ExactPart,
+    W: Weigh + ExactPart,
+{
+}
+
+macro_rules! exact_parts {
+    ($($part:ty),*) => { $(impl ExactPart for $part {})* };
+}
+
+exact_parts!(
+    Raw,
+    Sigmoid,
+    SqrtSoftplus,
+    Softmax,
+    Best,
+    Table,
+    OfScores,
+    SoftmaxOfPicks
+);
+
+/// The backend's own kernel ([`MoeRouter`]), which reads no scores back.
+#[derive(Clone, Copy, Debug)]
+pub struct Fused;
+
+impl<B: MoeRouter> Routes<B> for Fused {
+    type Params = RouterParams;
+    type Weights = RouterWeights<B>;
+
+    const TOKENS: bool = false;
+
+    fn route(params: &RouterParams, n: usize) -> TensorDesc {
+        params.route(n)
+    }
+
+    fn encode(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &RouterParams,
+        weights: &RouterWeights<B>,
+        x: &B::Buffer,
+        _: Option<&B::Buffer>,
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        backend.route(batch, params, weights, x, out)
+    }
+
+    fn land(
+        backend: &B,
+        params: &RouterParams,
+        _: &RouterWeights<B>,
+        route: &B::Buffer,
+        _: Option<&B::Buffer>,
+    ) -> Result<Routing> {
+        backend.read_route(params, route)
+    }
+}
+
+/// What a [`Parted`] route needs of a backend. The same row and weights always give the same logits, whatever else is in the batch.
+pub trait RouteSteps: Backend {
+    /// Encodes `out = x · matrixᵀ + bias` for the rows of `x`, of `hidden` values of the first type, and an `f32` matrix of
+    /// `[experts, hidden]`, accumulated in `f32`, with an `f32` bias for each expert if there is one, and rounded once, to the second
+    /// type.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a product")]
+    fn logits(
+        &self,
+        batch: &mut Self::Batch,
+        types: [DType; 2],
+        hidden: usize,
+        matrix: &Self::Buffer,
+        bias: Option<&Self::Buffer>,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+
+    /// The bytes of a buffer that nothing writes any more.
+    fn bytes(&self, buffer: &Self::Buffer) -> Result<Vec<u8>>;
+}
+
+/// `value` rounded to type `t`, `f32`, `f16` or `bf16`.
+fn round(t: DType, value: f32) -> f32 {
+    match t {
+        DType::BF16 => bf16::from_f32(value).to_f32(),
+        DType::F16 => f16::from_f32(value).to_f32(),
+        _ => value,
+    }
+}
+
+/// How logits become scores. `t` is the logits' type.
+pub trait Score: 'static {
+    /// Turns a row's logits into its scores, and returns the scores' type.
+    fn score(t: DType, logits: &mut [f32]) -> DType;
+}
+
+/// The logits themselves.
+#[derive(Clone, Copy, Debug)]
+pub struct Raw;
+
+impl Score for Raw {
+    fn score(t: DType, _: &mut [f32]) -> DType {
+        t
+    }
+}
+
+/// `1 / (1 + exp(-v))`, in the logits' type.
+#[derive(Clone, Copy, Debug)]
+pub struct Sigmoid;
+
+impl Score for Sigmoid {
+    fn score(t: DType, logits: &mut [f32]) -> DType {
+        for v in logits {
+            *v = round(t, 1.0 / (1.0 + (-*v).exp()));
+        }
+        t
+    }
+}
+
+/// `sqrt(softplus(v))`, both in the logits' type.
+#[derive(Clone, Copy, Debug)]
+pub struct SqrtSoftplus;
+
+impl Score for SqrtSoftplus {
+    fn score(t: DType, logits: &mut [f32]) -> DType {
+        for v in logits {
+            *v = round(t, round(t, softplus(*v)).sqrt());
+        }
+        t
+    }
+}
+
+/// `ln(1 + exp(v))`, and `v` from where that is the same.
+fn softplus(v: f32) -> f32 {
+    if v > 20.0 { v } else { v.exp().ln_1p() }
+}
+
+/// A softmax over all experts, in `f32`.
+#[derive(Clone, Copy, Debug)]
+pub struct Softmax;
+
+impl Score for Softmax {
+    fn score(_: DType, logits: &mut [f32]) -> DType {
+        softmax(logits);
+        DType::F32
+    }
+}
+
+fn softmax(values: &mut [f32]) {
+    let top = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    for v in &mut *values {
+        *v = (*v - top).exp();
+    }
+    let total: f32 = values.iter().sum();
+    for v in values {
+        *v /= total;
+    }
+}
+
+/// Which experts a row picks.
+pub trait Pick: 'static {
+    /// What a layer's picks depend on.
+    type Weights: fmt::Debug + Send + Sync;
+
+    /// Whether they depend on the row's token.
+    const TOKENS: bool;
+
+    /// The picks of a row with these scores, best or first first. An expert that isn't `eligible` is never picked.
+    fn pick(
+        weights: &Self::Weights,
+        top: usize,
+        scores: &[f32],
+        eligible: impl Fn(usize) -> bool,
+        token: Option<u32>,
+    ) -> Result<Vec<usize>>;
+}
+
+/// The experts with the best scores, the lower one first among equals. NaN is worst.
+#[derive(Clone, Copy, Debug)]
+pub struct Best;
+
+impl Pick for Best {
+    /// Added to the scores for the choice alone, one per expert; or nothing.
+    type Weights = Vec<f32>;
+
+    const TOKENS: bool = false;
+
+    fn pick(
+        bias: &Vec<f32>,
+        top: usize,
+        scores: &[f32],
+        eligible: impl Fn(usize) -> bool,
+        _: Option<u32>,
+    ) -> Result<Vec<usize>> {
+        if !bias.is_empty() && bias.len() != scores.len() {
+            return Err(Error::Shape(format!(
+                "{} of {} biases",
+                bias.len(),
+                scores.len()
+            )));
+        }
+        let score = |e: usize| scores[e] + bias.get(e).copied().unwrap_or(0.0);
+        let mut ids: Vec<usize> = (0..scores.len()).filter(|&e| eligible(e)).collect();
+        ids.sort_by(|&a, &b| {
+            let (x, y) = (score(a), score(b));
+            let nan = x.is_nan().cmp(&y.is_nan());
+            nan.then_with(|| y.partial_cmp(&x).unwrap_or(Ordering::Equal))
+                .then(a.cmp(&b))
+        });
+        ids.truncate(top);
+        Ok(ids)
+    }
+}
+
+/// The experts that a table gives for the row's token, in its order. One that isn't eligible is left out.
+#[derive(Clone, Copy, Debug)]
+pub struct Table;
+
+impl Pick for Table {
+    /// `top` experts for each token.
+    type Weights = Vec<u16>;
+
+    const TOKENS: bool = true;
+
+    fn pick(
+        table: &Vec<u16>,
+        top: usize,
+        scores: &[f32],
+        eligible: impl Fn(usize) -> bool,
+        token: Option<u32>,
+    ) -> Result<Vec<usize>> {
+        let missing = || Error::Shape(format!("token {token:?} isn't in the table"));
+        let start = token
+            .and_then(|t| usize::try_from(t).ok()?.checked_mul(top))
+            .ok_or_else(missing)?;
+        let row = table.get(start..).and_then(|rest| rest.get(..top));
+        let ids = row.ok_or_else(missing)?.iter().map(|&e| usize::from(e));
+        let ids: Vec<usize> = ids.collect();
+        match ids.iter().find(|e| **e >= scores.len()) {
+            Some(e) => Err(Error::Shape(format!("expert {e} of {}", scores.len()))),
+            None => Ok(ids.into_iter().filter(|&e| eligible(e)).collect()),
+        }
+    }
+}
+
+/// How much each pick counts.
+pub trait Weigh: 'static {
+    /// Its settings.
+    type Params: Clone + fmt::Debug + PartialEq + Send + Sync;
+
+    /// Turns the scores of a row's picks, of type `t`, into their weights.
+    fn weigh(params: &Self::Params, t: DType, scores: &mut [f32]) -> Result<()>;
+}
+
+/// The scores, divided by their sum or not, and scaled. Every result is rounded to the scores' type, then to another if one is
+/// given.
+#[derive(Clone, Copy, Debug)]
+pub struct OfScores;
+
+/// Settings of [`OfScores`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OfScoresParams {
+    /// When they are divided by their sum.
+    pub normalize: Normalize,
+    /// Added to the sum.
+    pub epsilon: f32,
+    /// Multiplies them.
+    pub scale: f32,
+    /// The type of the weights, if it isn't the scores'.
+    pub to: Option<DType>,
+}
+
+impl Weigh for OfScores {
+    type Params = OfScoresParams;
+
+    fn weigh(params: &OfScoresParams, t: DType, scores: &mut [f32]) -> Result<()> {
+        let to = params.to.unwrap_or(t);
+        if !matches!(to, DType::F32 | DType::F16 | DType::BF16) {
+            return Err(Error::Unsupported("weights that aren't floats"));
+        }
+        if params.normalize.applies(scores.len()) {
+            let sum = scores.iter().copied().reduce(|a, b| a + b).unwrap_or(0.0);
+            let sum = round(t, round(t, sum) + params.epsilon);
+            for w in &mut *scores {
+                *w = round(t, *w / sum);
+            }
+        }
+        for w in scores {
+            *w = round(to, round(t, *w * params.scale));
+        }
+        Ok(())
+    }
+}
+
+/// A softmax over the picks, rounded to the scores' type.
+#[derive(Clone, Copy, Debug)]
+pub struct SoftmaxOfPicks;
+
+impl Weigh for SoftmaxOfPicks {
+    type Params = ();
+
+    fn weigh((): &(), t: DType, scores: &mut [f32]) -> Result<()> {
+        softmax(scores);
+        for w in scores {
+            *w = round(t, *w);
+        }
+        Ok(())
+    }
+}
+
+/// Logits on the device, and the rest on the host, in parts: how logits become scores, which experts are picked, and how much each
+/// counts. It reads all logits back, so it isn't for speed.
+pub struct Parted<S, P, W>(PhantomData<(S, P, W)>);
+
+/// Sizes and settings of a [`Parted`] route.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartedParams<W> {
+    /// Type of the rows routed.
+    pub dtype: DType,
+    /// Type of the logits.
+    pub logits: DType,
+    /// Width of a row.
+    pub hidden: usize,
+    /// Experts to choose from.
+    pub experts: usize,
+    /// Experts picked per row, at most.
+    pub top: usize,
+    /// How much each counts.
+    pub weigh: W,
+    /// Order in which a row's picks are added up.
+    pub order: CombineOrder,
+}
+
+/// What a layer's [`Parted`] route keeps.
+#[derive(Debug)]
+pub struct PartedWeights<B: Backend, P> {
+    /// `[experts, hidden]`, in `f32`.
+    pub matrix: B::Buffer,
+    /// Added to the logits, one per expert, in `f32`, before they are rounded.
+    pub bias: Option<B::Buffer>,
+    /// What the picks depend on.
+    pub pick: P,
+    /// Which experts may be picked, one per expert; or nothing, for all. Scores and weights don't depend on it.
+    pub eligible: Vec<bool>,
+}
+
+impl<B, S, P, W> Routes<B> for Parted<S, P, W>
+where
+    B: RouteSteps,
+    S: Score,
+    P: Pick,
+    W: Weigh,
+{
+    type Params = PartedParams<W::Params>;
+    type Weights = PartedWeights<B, P::Weights>;
+
+    const TOKENS: bool = P::TOKENS;
+
+    fn route(params: &Self::Params, n: usize) -> TensorDesc {
+        TensorDesc::new(params.logits, [n, params.experts])
+    }
+
+    fn encode(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        x: &B::Buffer,
+        _: Option<&B::Buffer>,
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        if params.top == 0 || params.experts == 0 || params.experts > 1 << 16 {
+            return Err(Error::Shape(format!("a route of {params:?}")));
+        }
+        let eligible = weights.eligible.len();
+        if eligible != 0 && eligible != params.experts {
+            return Err(Error::Shape(format!(
+                "{eligible} eligible experts of {}",
+                params.experts
+            )));
+        }
+        let types = [params.dtype, params.logits];
+        let (matrix, bias) = (&weights.matrix, weights.bias.as_ref());
+        backend.logits(batch, types, params.hidden, matrix, bias, x, out)
+    }
+
+    fn land(
+        backend: &B,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        route: &B::Buffer,
+        tokens: Option<&B::Buffer>,
+    ) -> Result<Routing> {
+        let tokens = tokens.map(|t| backend.bytes(t)).transpose()?;
+        let t = params.logits;
+        let bytes = backend.bytes(route)?;
+        let rows = TensorDesc::count_rows(t, params.experts, bytes.len())?;
+        if P::TOKENS {
+            let held = tokens.as_deref().unwrap_or_default().len();
+            TensorDesc::new(DType::U32, [rows]).check_bytes(held)?;
+        }
+        let words = tokens.as_deref().unwrap_or_default().as_chunks().0.iter();
+        let tokens: Vec<u32> = words.map(|&word| u32::from_le_bytes(word)).collect();
+        let desc = TensorDesc::new(t, [rows, params.experts]);
+        let mut logits = TensorView::new(desc, &bytes)?.to_f32s()?;
+        let eligible = |e: usize| weights.eligible.get(e).copied().unwrap_or(true);
+        let rows = logits
+            .chunks_exact_mut(params.experts)
+            .enumerate()
+            .map(|(row, scores)| {
+                let t = S::score(t, scores);
+                let token = tokens.get(row).copied();
+                let picks = P::pick(&weights.pick, params.top, scores, eligible, token)?;
+                let picked = picks.into_iter().map(|e| {
+                    let (id, score) = (u16::try_from(e).ok(), scores.get(e).copied());
+                    id.zip(score)
+                        .ok_or_else(|| Error::Shape(format!("expert {e} of {}", scores.len())))
+                });
+                let picked: Vec<(u16, f32)> = picked.collect::<Result<_>>()?;
+                let (ids, mut weights): (_, Vec<f32>) = picked.into_iter().unzip();
+                W::weigh(&params.weigh, t, &mut weights)?;
+                Ok(RouteRow { ids, weights })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Routing {
+            rows,
+            order: params.order,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+
+    const ALL: fn(usize) -> bool = |_| true;
+
+    #[test]
+    fn the_best_come_first_and_the_lower_of_equals() {
+        let best = |bias: &[f32], eligible: fn(usize) -> bool| {
+            Best::pick(
+                &bias.to_vec(),
+                2,
+                &[1.0, 3.0, 3.0, f32::NAN],
+                eligible,
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(best(&[], ALL), [1, 2]);
+        assert_eq!(best(&[4.0, 0.0, 0.0, 0.0], ALL), [0, 1]);
+        assert_eq!(best(&[], |e| e != 1), [2, 0]);
+        assert_eq!(best(&[], |e| e == 3), [3]);
+        assert_matches!(
+            Best::pick(&vec![0.0], 1, &[1.0, 2.0], ALL, None),
+            Err(Error::Shape(_))
+        );
+    }
+
+    #[test]
+    fn a_table_picks_by_token_in_its_order() {
+        let table = vec![2, 0, 1, 2, 0, 1];
+        let pick =
+            |eligible: fn(usize) -> bool, token| Table::pick(&table, 2, &[0.0; 3], eligible, token);
+        assert_eq!(pick(ALL, Some(0)).unwrap(), [2, 0]);
+        assert_eq!(pick(ALL, Some(2)).unwrap(), [0, 1]);
+        assert_eq!(pick(|e| e != 2, Some(1)).unwrap(), [1]);
+        assert_matches!(pick(ALL, Some(3)), Err(Error::Shape(_)));
+        assert_matches!(pick(ALL, None), Err(Error::Shape(_)));
+        assert_matches!(
+            Table::pick(&vec![9], 1, &[0.0; 3], ALL, Some(0)),
+            Err(Error::Shape(_))
+        );
+    }
+
+    #[test]
+    fn weights_are_divided_scaled_and_rounded_where_asked() {
+        let weigh = |normalize, t, scores: &[f32]| {
+            let mut scores = scores.to_vec();
+            let params = OfScoresParams {
+                normalize,
+                epsilon: 0.0,
+                scale: 2.0,
+                to: None,
+            };
+            OfScores::weigh(&params, t, &mut scores).unwrap();
+            scores
+        };
+        assert_eq!(
+            weigh(Normalize::Always, DType::F32, &[1.0, 3.0]),
+            [0.5, 1.5]
+        );
+        assert_eq!(weigh(Normalize::Several, DType::F32, &[3.0]), [6.0]);
+        assert_eq!(weigh(Normalize::Never, DType::F32, &[1.0, 3.0]), [2.0, 6.0]);
+        let third = bf16::from_f32(1.0 / 3.0).to_f32() * 2.0;
+        let got = weigh(Normalize::Always, DType::BF16, &[1.0, 2.0]);
+        assert_eq!(got[0], third);
+        let mut picks = [0.0, 0.0];
+        SoftmaxOfPicks::weigh(&(), DType::F32, &mut picks).unwrap();
+        assert_eq!(picks, [0.5, 0.5]);
+
+        // To another type at the end.
+        let to = |to| {
+            let params = OfScoresParams {
+                normalize: Normalize::Never,
+                epsilon: 0.0,
+                scale: 1.0,
+                to: Some(to),
+            };
+            let mut scores = [0.1];
+            OfScores::weigh(&params, DType::F32, &mut scores).map(|()| scores[0])
+        };
+        assert_eq!(to(DType::F16).unwrap(), f16::from_f32(0.1).to_f32());
+        assert_eq!(to(DType::BF16).unwrap(), bf16::from_f32(0.1).to_f32());
+        assert_eq!(to(DType::F32).unwrap(), 0.1);
+        assert_matches!(to(DType::U8), Err(Error::Unsupported(_)));
+    }
+}
