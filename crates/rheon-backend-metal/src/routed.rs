@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use rheon_core::{
-    Batch as _, CombineOrder, Dense, Error, Lease, QuantFormat, RecordArithmetic, Records, Result,
-    WeightArithmetic, backend::Backend as _,
+    Batch as _, CombineOrder, DType, Dense, Error, Lease, QuantFormat, RecordArithmetic, Records,
+    Result, TensorDesc, WeightArithmetic, backend::Backend as _,
 };
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
@@ -96,6 +96,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        let scalar = Scalar::new(params.dtype)?;
         let rows = check_routed::<Self>(router, list.count, picks, x, out)?;
         let own = (router.dtype, router.hidden) == (params.dtype, params.hidden);
         if list.params != *params || !own {
@@ -118,7 +119,28 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
         let (hidden, inner) = (params.hidden, params.intermediate);
         let [gate, up, act] = [gate?, up?, act?].map(|buffer| whole(&buffer, inner));
         let outputs = whole(&outputs?, hidden);
+        // For each pick in the order they're added up: where its output is, and its weight; and where each row's picks start.
+        let tables = self.alloc(&TensorDesc::new(DType::U32, [2 * total + rows + 1]))?;
+        let table = |at, count| view(&tables).part(DType::U32, at, count);
+        let (sources, weights) = (table(0, total), table(total, total));
+        let starts = table(2 * total, rows + 1);
         batch.atomically(|batch| {
+            let (table, count) = gates.table();
+            let order = Arguments::in_order(
+                [
+                    (picks.route.clone(), Use::Read),
+                    (table.clone(), Use::Read),
+                    (sources.clone(), Use::Write),
+                    (weights.clone(), Use::Write),
+                    (starts.clone(), Use::Write),
+                ],
+                [constant(router.top)?, constant(count)?],
+            );
+            let order = order.flag(self, 7, "a pick of an expert that isn't listed")?;
+            let by_id = router.order == CombineOrder::ExpertId;
+            let kernel = Kernel::new(Family::Moe, "order_route", &[by_id.to_string()]);
+            // SAFETY: the route holds its rows, the table an entry per expert, and the tables what `combine` needs for them.
+            unsafe { base::values(self, batch, kernel, [rows, 1], order) }?;
             let product = |batch: &mut Batch, places: &Places, own, views| {
                 let [outputs, inputs] = places.shape();
                 let size = Size {
@@ -137,22 +159,16 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
             // SAFETY: all three hold `inner` values per pick.
             unsafe { ffn::activation(self, batch, params, total * inner, views) }?;
             product(batch, downs, true, [act, outputs.clone()])?;
-            let (table, count) = gates.table();
-            let buffers = [
-                (outputs, Use::Read),
-                (picks.route.clone(), Use::Read),
-                (table.clone(), Use::Read),
-                (view(out), Use::Write),
-            ];
-            let constants = [hidden, router.top, count].map(constant);
-            let [hidden_, top, count] = constants;
-            let arguments = Arguments::in_order(buffers, [hidden_?, top?, count?]);
-            let arguments = arguments.flag(self, 7, "a pick of an expert that isn't listed")?;
-            let by_id = router.order == CombineOrder::ExpertId;
-            let kinds = [Scalar::new(params.dtype)?.to_string(), by_id.to_string()];
-            let kernel = Kernel::new(Family::Moe, "combine_routed", &kinds);
-            // SAFETY: `outputs` holds a row per pick, the route and `out` hold their rows, and the table an entry per expert.
-            unsafe { base::values(self, batch, kernel, [hidden, rows], arguments) }
+            let combine = Arguments::default().buffer(0, outputs, Use::Read);
+            let combine = combine
+                .buffer(1, sources, Use::Read)
+                .buffer(2, weights, Use::Read)
+                .buffer(3, starts, Use::Read)
+                .buffer(4, view(out), Use::Write)
+                .constant(5, constant(hidden)?.to_ne_bytes());
+            let kernel = Kernel::new(Family::Moe, "combine", &[scalar.to_string()]);
+            // SAFETY: every source is an output, `starts` has an entry per row and one more, and `out` holds the rows.
+            unsafe { base::values(self, batch, kernel, [hidden, rows], combine) }
         })
     }
 }

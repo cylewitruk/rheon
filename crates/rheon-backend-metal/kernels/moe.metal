@@ -78,32 +78,31 @@ template <typename T>
   out[size_t(at.y) * width + at.x] = sum;
 }
 
-// The same for a route, all of whose picks follow each other. By id, and equal ones as they are, or as they are. Says if one isn't in
-// `places`, three words for each expert.
-template <typename T, bool by_id>
-[[kernel]] void combine_routed(
-    const device T* outputs [[buffer(0)]],
-    const device uint* route [[buffer(1)]],
-    const device ulong* places [[buffer(2)]],
-    device T* out [[buffer(3)]],
-    const constant int& width [[buffer(4)]],
+// What `combine` needs for a route whose picks' outputs follow each other: by id, and equal ones as they are, or as they are. Says if one
+// isn't in `places`, three words for each expert.
+template <bool by_id>
+[[kernel]] void order_route(
+    const device uint* route [[buffer(0)]],
+    const device ulong* places [[buffer(1)]],
+    device uint* sources [[buffer(2)]],
+    device float* weights [[buffer(3)]],
+    device uint* starts [[buffer(4)]],
     const constant int& top [[buffer(5)]],
     const constant int& experts [[buffer(6)]],
     device atomic_uint* missing [[buffer(7)]],
-    uint2 at [[thread_position_in_grid]]) {
-  const device uint* ids = route + size_t(at.y) * 2 * top;
-  const device float* weights = (const device float*)(ids + top);
-  outputs += size_t(at.y) * top * width + at.x;
-  if (at.x == 0) {
-    for (int k = 0; k < top; k++) {
-      if (ids[k] >= uint(experts) || places[size_t(ids[k]) * 3] == 0) {
-        atomic_store_explicit(missing, 1, memory_order_relaxed);
-      }
-    }
+    uint row [[thread_position_in_grid]]) {
+  const device uint* ids = route + size_t(row) * 2 * top;
+  const device float* from = (const device float*)(ids + top);
+  const uint first = row * uint(top);
+  if (row == 0) {
+    starts[0] = 0;
   }
-  T sum = T(0);
+  starts[row + 1] = first + uint(top);
   int last = -1;
   for (int k = 0; k < top; k++) {
+    if (ids[k] >= uint(experts) || places[size_t(ids[k]) * 3] == 0) {
+      atomic_store_explicit(missing, 1, memory_order_relaxed);
+    }
     int next = k;
     if (by_id) {
       next = -1;
@@ -115,8 +114,7 @@ template <typename T, bool by_id>
       }
       last = next;
     }
-    const float value = outputs[size_t(next) * width];
-    sum = static_cast<T>(float(sum) + float(static_cast<T>(weights[next] * value)));
+    sources[first + k] = first + uint(next);
+    weights[first + k] = from[next];
   }
-  out[size_t(at.y) * width + at.x] = sum;
 }

@@ -37,6 +37,23 @@ A chain of 8 layers: a live router, 8 of 288 experts, a sum, and the next layer,
 - **With loads:** where the others take 2.4 ms to come, starting early on 4 of 8 takes 0.884 (0.867 to 0.902) times as long as today with the same wait (49.35 ms), and on 6 of 8 0.850 (0.845 to 0.855). Waits were sleeps, without a disk. This is from before the next point.
 - **A hidden stop was found and taken out** for these numbers: a batch that waits for a load that is done already still makes Metal's thread wait for all that came before. With it, "no stops" took 0.935 of today's time. Skipping such waits is right by itself, and comes first.
 
+### Way 1, as built
+
+The same chain, with all experts loaded. 12 rounds, four in each of three processes, in turns. All of rheon's ways gave the same bytes.
+
+| | ms | Time ÷ MLX's |
+| ---- | ---- | ---- |
+| rheon today | 6.17 | 1.41 |
+| MLX, one graph | **4.37** | 1 |
+| **The GPU finds the experts,** a submission ends after each router | **4.47** | 1.022 (±0.001) |
+| The same, after each layer | 4.57 | 1.05 |
+| No stops, with known picks | 4.30 | 0.98 |
+
+- **Done:** at most 1.05 was asked for.
+- **Not like the last row:** there, experts didn't wait for their router, which takes 80 µs by itself.
+- **Ordering picks once per row,** not for each value, took off 9 µs per layer.
+- **Telling the GPU of 288 buffers per submission** costs nothing that shows: with the buffers kept ready instead, it took as long. So a table of addresses is what is used, not slots in large buffers.
+
 ### Metal's loading queue
 
 One record of 14.2 MB from a file that nothing had read, scattered places, three runs of 60, right bytes:
@@ -114,7 +131,7 @@ If measuring says that bound buffers with slot numbers aren't faster than a tabl
 ## A pick that isn't there
 
 - **Way 1 can't have one,** unless something is wrong. The kernel still checks each id, in 32 bits, before it looks it up. An id that isn't an expert, or has no slot, reads nothing. Its output is zeros, and the submission's *error word* is set.
-- **A submission has an error word of its own,** zeroed before. What ended it is read before anything is reported, landed or published. The first failure of a step counts, also if later submissions succeed.
+- **A launch has an error word of its own,** zeroed before. What follows in the same batch may still run, on zeros. What ended it is read before anything is reported, landed or published. The first failure of a step counts, also if later submissions succeed.
 - **In way 2** both sides go by the same snapshot. What isn't on it is an ordinary miss, for the CPU. Each side writes its outputs by row and pick, so each pick is run once, by one of them. They are added up once, after both have succeeded.
 - **In way 2 the CPU sees the router's end early.** The router is submitted by itself, the experts on the list right behind it. The CPU lands the route while those run. Today, the work behind a boundary is opened only afterwards.
 - **If anything fails,** what was submitted is waited for before leases go back. What ran ahead wrote only the step's own memory.
@@ -141,7 +158,7 @@ Each pick runs the same function on the same row and the same weights. A row's p
 | `backend-metal` | A kernel that looks up slots, and one that adds up in order. Step ends that look at error words |
 | `arch-glm5` | Segments end only at routers whose layer needs the CPU |
 
-**No hidden stop.** Today, work that continues a step makes Metal's thread wait for what came before. Submissions of one step on one queue don't need that, as Metal keeps their order. So a step may have several submissions and one completion. How many may be on the way is bounded by scratch memory, number and time, so a long prompt doesn't fill the queue.
+**No hidden stop.** Today, work that continues a step makes Metal's thread wait for what came before. Submissions of one step on one queue don't need that, as Metal keeps their order. So a step may have several submissions and one completion. Three may be on the way, unless the step says otherwise, so a long prompt doesn't fill the memory with scratch. The host sees nothing of a step after a segment that failed.
 
 ## Loading for what is missing
 
@@ -177,8 +194,8 @@ Planted mistakes, **on hosted CI only**: the bound of an id is left out, a list 
 | ---- | ---- | ---- |
 | 0 | Measured, as above | Done |
 | 0b | Batches don't wait for what is done | CPU, then a free GPU |
-| 1 | Slots in large buffers; lists; `Resident`; `RunsRouted` on the CPU; failure tests | CPU |
-| 2 | Way 1 on Metal, and GLM-5 | A free GPU |
+| 1 | Lists; `Resident`; `RunsRouted` on the CPU; failure tests | Done |
+| 2 | Way 1 on Metal, and GLM-5 | Done |
 | 3 | Way 2, with lists from the kept group | A free GPU |
 | 4 | The chain again: layers per submission, long prompts, missing experts | A free host |
 | 5 | Going on before it's known, only after its own numbers | A free host |
@@ -189,7 +206,7 @@ Both ways pass what was asked of them: 20 µs per layer for way 1, and a gain wi
 
 | | Choices |
 | ---- | ---- |
-| How many layers per submission | One was best here (4.30 ms), then 2, 4 and all (4.41 to 4.51) |
+| How many layers per submission | One is best |
 | Long prompts | Each pick reads its expert's weights on its own, as today. From some number of picks on, sorting them by expert is faster |
 | Who is on the list besides the group | All that is loaded, if it can be taken off again in time |
 | Afterwards | Sampling on the GPU (one more stop per token), and recorded commands used again |
