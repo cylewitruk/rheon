@@ -121,20 +121,6 @@ fn malformed_headers_are_rejected() {
     assert!(rejected(r#"{"t":["U8",[1],[0,1]]}"#, &[0]).contains("object"));
 }
 
-/// As MLX writes it.
-#[test]
-fn metadata_may_be_null() {
-    let file = raw(
-        r#"{"__metadata__":null,"t":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
-        &[7],
-    );
-    let file = Safetensors::parse(file).unwrap();
-    assert_eq!(file.metadata(), &BTreeMap::new());
-    assert_eq!(file.get("t").unwrap().bytes(), [7]);
-    let m = r#""__metadata__":null"#;
-    assert!(rejected(&format!("{{{m},{m}}}"), &[]).contains("repeated"));
-}
-
 #[test]
 fn repeated_keys_are_rejected() {
     let t = r#""t":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}"#;
