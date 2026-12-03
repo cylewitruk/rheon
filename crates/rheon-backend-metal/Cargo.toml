@@ -11,6 +11,7 @@ attn = ["base", "dep:rheon-layers-attn"]
 base = ["dep:rheon-layers-base"]
 ffn = ["base", "dep:rheon-layers-ffn"]
 moe = ["ffn", "dep:rheon-layers-moe"]
+residual = ["base", "dep:rheon-layers-residual"]
 ssm = ["base", "dep:rheon-layers-ssm"]
 quant-mlx = ["base", "dep:rheon-quant-mlx"]
 
@@ -20,6 +21,7 @@ rheon-layers-attn = { workspace = true, optional = true }
 rheon-layers-base = { workspace = true, optional = true }
 rheon-layers-ffn = { workspace = true, optional = true }
 rheon-layers-moe = { workspace = true, optional = true }
+rheon-layers-residual = { workspace = true, optional = true }
 rheon-layers-ssm = { workspace = true, optional = true }
 rheon-quant-mlx = { workspace = true, optional = true }
 
@@ -49,13 +51,19 @@ objc2-metal = { workspace = true, features = [
 
 [dev-dependencies]
 half.workspace = true
-rheon-backend-cpu = { workspace = true, features = ["attn", "moe", "quant-mlx", "ssm"] }
+rheon-arch-glm5.workspace = true
+rheon-backend-cpu = { workspace = true, features = ["attn", "moe", "quant-mlx", "residual", "ssm"] }
 rheon-experts.workspace = true
 rheon-weights-safetensors.workspace = true
+serde_json.workspace = true
 
 [[test]]
 name = "base"
 required-features = ["quant-mlx"]
+
+[[test]]
+name = "residual"
+required-features = ["residual"]
 
 [[test]]
 name = "ssm"
@@ -64,6 +72,10 @@ required-features = ["ssm", "quant-mlx"]
 [[test]]
 name = "attn"
 required-features = ["attn", "quant-mlx"]
+
+[[test]]
+name = "model"
+required-features = ["attn", "moe", "quant-mlx", "residual", "ssm"]
 
 [[test]]
 name = "moe"

@@ -1,6 +1,6 @@
 //! Delta attention.
 
-use rheon_core::{Batch as _, Dense, Error, Profile, Result, TensorDesc, backend::Backend as _};
+use rheon_core::{Batch as _, Dense, Profile, Result, TensorDesc, backend::Backend as _};
 use rheon_layers_base::Linear;
 use rheon_layers_ssm::{
     DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
@@ -37,10 +37,15 @@ unsafe fn sequence(
     batch: &mut Batch,
     params: &DeltaParams,
     weights: &DeltaWeights<Matrix, Backend>,
+    profile: Profile,
     state: &DeltaState<'_, Backend>,
     rows: Rows,
 ) -> Result<()> {
     let scalar = Scalar::new(params.dtype)?;
+    let unit = match profile {
+        Profile::Native => Scalar::F32,
+        Profile::Replay => scalar,
+    };
     let (heads, dim, taps) = (params.heads, params.dim, params.taps);
     let width = params.width();
     #[expect(clippy::cast_precision_loss, reason = "head widths are far below 2^52")]
@@ -50,7 +55,11 @@ unsafe fn sequence(
     let [heads_, rows_, taps_, width_] = [heads, state.rows, taps, width].map(constant);
     let (heads_, rows_, taps_, width_) = (heads_?, rows_?, taps_?, width_?);
     let delta = Launch {
-        kernel: Kernel::new(Family::Ssm, "delta", &[scalar.to_string(), dim.to_string()]),
+        kernel: Kernel::new(
+            Family::Ssm,
+            "delta",
+            &[scalar.to_string(), unit.to_string(), dim.to_string()],
+        ),
         grid: Grid::Groups([heads, 1, 1]),
         group: [32, 32, 1],
     };
@@ -124,9 +133,6 @@ where
         let dtype = params.dtype;
         Scalar::new(dtype)?;
         let rows = check_delta(params, weights, x, sequences, out)?;
-        if arithmetic.profile == Profile::Native {
-            return Err(Error::Unsupported("native delta attention on Metal"));
-        }
         let w = weights;
         for matrix in [&w.q, &w.k, &w.v, &w.f_a, &w.f_b, &w.g_a, &w.g_b, &w.b, &w.o] {
             Q::check(matrix)?;
@@ -171,7 +177,7 @@ where
                     out: part(&y, width),
                 };
                 // SAFETY: the buffers hold the rows of all sequences, and the call is checked.
-                unsafe { sequence(self, batch, params, weights, state, rows) }?;
+                unsafe { sequence(self, batch, params, weights, a.profile, state, rows) }?;
                 at += state.rows;
             }
             product(batch, &w.o, a.o, &y, &*out, [params.hidden, width])

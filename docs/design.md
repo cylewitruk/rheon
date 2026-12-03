@@ -1406,7 +1406,20 @@ rows. Whether to reuse it is decided when it is measured. The CPU reference read
 
 ### Piece 7: `residual` and a small GLM-5
 
-Two steps, each with its own review: the family, then a made-up model that runs from tokens to logits on the GPU.
+The family, the native profile of both kinds of attention, and then a made-up model that runs from tokens to logits on the GPU.
+
+**What is built, where it differs from the text below.** Metal follows the CPU's order and its divisions, so that both read as one definition:
+
+| Part | Arithmetic |
+| ---- | ---- |
+| Mixes | `mix · scale`, then `+ base`, each rounded to `f32`. One thread per row makes `pre`, `post` and `comb`, for at most 32 streams |
+| `pre`, `post` | `sigmoid + eps` and `2 · sigmoid`, with a precise `exp` |
+| Row softmax, balance | As the CPU has them: divided by `sum + eps`, sums in order |
+| Input, write-back, merge | Products rounded to `f32`, then added in order. No `fma` |
+| Native delta attention | The unit vectors of queries and keys stay in `f32` |
+| Native latent attention | Head weights `T(weight · x) · heads^-1/2` in `f32`. A block's score is `Σ_h w_h · relu((q_h · pooled) · dim^-1/2)`, all in `f32`: products of a head over 32 lanes, then heads in order. Every row rounds `Once` |
+
+Nothing is claimed in bytes between Metal and the CPU: their `exp`, and the order of long sums, differ. A row's bytes don't depend on the rows beside it.
 
 **The contract.** The formulas are the public code's. The order of sums, reciprocals instead of divisions, and joined products and sums are rheon's choice, for speed, and are written out so that they are the same every time. `R(…)` is a rounding to `f32`, and there are
 `S` streams. (The prototype chose much the same, and its bytes are what *Replay* would claim.)

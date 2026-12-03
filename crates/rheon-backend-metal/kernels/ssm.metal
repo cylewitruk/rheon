@@ -19,8 +19,9 @@ inline float square_sum(const threadgroup float* x, uint lane) {
 }
 
 // A threadgroup of 32 SIMD groups per head runs a sequence's rows in order. A lane has `KEYS` of the state's columns, and a SIMD
-// group every 32nd of its rows; either may have fewer. Elements of a head are shared out over all threads.
-template <typename T, int D>
+// group every 32nd of its rows; either may have fewer. Elements of a head are shared out over all threads. `U` is what unit vectors
+// are rounded to.
+template <typename T, typename U, int D>
 [[kernel, max_total_threads_per_threadgroup(1024)]] void delta(
     const device T* q [[buffer(0)]],
     const device T* k [[buffer(1)]],
@@ -100,8 +101,8 @@ template <typename T, int D>
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (int d = int(thread_id); d < D; d += THREADS) {
-      part[0][d] = float(static_cast<T>((part[0][d] * shared[0]) * query_scale));
-      part[1][d] = float(static_cast<T>(part[1][d] * shared[1]));
+      part[0][d] = float(static_cast<U>((part[0][d] * shared[0]) * query_scale));
+      part[1][d] = float(static_cast<U>(part[1][d] * shared[1]));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

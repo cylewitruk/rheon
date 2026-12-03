@@ -1,0 +1,523 @@
+//! A GLM-5 of four small layers with made-up weights, and steps of it on either backend.
+
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use rheon_arch_glm5::{Config, Coverage, Glm5, Parts, Preset, State, catalog};
+use rheon_core::{
+    Architecture, Backend, Commit, Cut, DType, Error, ExpertCatalog, ExpertKey, ExpertStore,
+    Priority, Result, Sequence, Step, TensorDesc, TensorSource, TensorView,
+    ir::{Bindings, Block, Bound, PlanCtx, StepPlan, StepShape},
+    lower::Arch,
+};
+use rheon_experts::{Keep, OnDemand, Reader, SourceReader};
+use rheon_layers_base::Linear;
+use rheon_layers_moe::{Fused, MoeRouter, OnHost, RunsRouted};
+use rheon_quant_mlx::{Affine, AffineParams};
+
+use crate::rows::bytes;
+
+pub const LAYERS: usize = 4;
+pub const VOCAB: usize = 37;
+const HIDDEN: usize = 64;
+const EXPERTS: u16 = 6;
+const GROUP: usize = 32;
+const PREFIX: &str = "model.language_model.";
+
+/// Delta attention and a dense layer, then both kinds of attention with experts.
+pub fn config(dtype: DType) -> Config {
+    let document = r#"{
+        "hidden_size": 64, "num_hidden_layers": 4, "vocab_size": 37, "rms_norm_eps": 1e-5,
+        "layer_types": ["linear_attention", "deepseek_sparse_attention", "linear_attention", "deepseek_sparse_attention"],
+        "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"],
+        "num_attention_heads": 2, "q_lora_rank": 32, "kv_lora_rank": 32, "qk_nope_head_dim": 4, "v_head_dim": 16,
+        "index_n_heads": 2, "index_head_dim": 4, "index_topk": 4, "index_kpool": 2,
+        "linear_attn_config": {"num_heads": 2, "head_dim": 16, "short_conv_kernel_size": 3},
+        "n_routed_experts": 6, "num_experts_per_tok": 2, "moe_intermediate_size": 32, "intermediate_size": 64,
+        "n_shared_experts": 1, "routed_scaling_factor": 1.5, "swiglu_limit": 4.0, "hc_mult": 4
+    }"#;
+    let config: Config = serde_json::from_str(document).unwrap();
+    config.with_dtype(dtype)
+}
+
+/// How a model's matrices are stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Dense,
+    FourBit,
+}
+
+impl Format {
+    fn affine(self) -> Affine {
+        let default = match self {
+            Self::Dense => None,
+            Self::FourBit => Some(AffineParams::new(4, GROUP).unwrap()),
+        };
+        Affine {
+            default,
+            overrides: BTreeMap::new(),
+        }
+    }
+}
+
+/// Made-up numbers, the same for a name.
+struct Numbers(u64);
+
+impl Numbers {
+    fn new(name: &str) -> Self {
+        let mixed = name
+            .bytes()
+            .fold(7_u64, |all, b| all.wrapping_mul(131) + u64::from(b));
+        Self(mixed)
+    }
+
+    fn next(&mut self) -> u16 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 48) as u16
+    }
+
+    /// Around zero, up to `most`.
+    fn near(&mut self, most: f32) -> f32 {
+        (f32::from(self.next()) / 32_768.0 - 1.0) * most
+    }
+}
+
+/// Weights under the names a checkpoint has. Matrices have the type of activations, and are stored in `format`.
+pub struct Made {
+    dtype: DType,
+    format: Format,
+    tensors: Arc<Tensors>,
+}
+
+pub struct Tensors(HashMap<String, (TensorDesc, Vec<u8>)>);
+
+impl TensorSource for Tensors {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        let (desc, bytes) = self.0.get(name)?;
+        TensorView::new(desc.clone(), bytes).ok()
+    }
+}
+
+impl Made {
+    pub fn new(dtype: DType, format: Format) -> Self {
+        let mut made = Writer {
+            dtype,
+            format,
+            tensors: HashMap::new(),
+        };
+        made.all();
+        Self {
+            dtype,
+            format,
+            tensors: Arc::new(Tensors(made.tensors)),
+        }
+    }
+
+    fn catalog(&self, config: &Config) -> Arc<ExpertCatalog<Packed>> {
+        assert_eq!(config.dtype, self.dtype);
+        Arc::new(catalog(config, &self.format.affine(), &self.tensors).unwrap())
+    }
+
+    pub fn reader(&self, config: &Config) -> Source {
+        SourceReader::new(self.catalog(config), Arc::clone(&self.tensors))
+    }
+
+    /// A store of `slots` experts that means to keep those below a number.
+    pub fn keeping<B: Backend>(
+        &self,
+        backend: Arc<B>,
+        config: &Config,
+        below: u16,
+        slots: u32,
+    ) -> OnDemand<B, Source, Below> {
+        OnDemand::with_rule(backend, slots, self.reader(config), Below(below)).unwrap()
+    }
+
+    /// A store whose loads fail while `fails` says so.
+    pub fn failing<B: Backend>(
+        &self,
+        backend: Arc<B>,
+        config: &Config,
+        slots: u32,
+        fails: Arc<AtomicBool>,
+    ) -> OnDemand<B, Failing> {
+        let reader = Failing(self.reader(config), fails);
+        OnDemand::new(backend, slots, reader).unwrap()
+    }
+}
+
+type Packed = <Preset<Affine> as Parts>::Experts;
+pub type Source = SourceReader<Packed, Arc<Tensors>>;
+pub type OnDemandStore<B> = OnDemand<B, Source>;
+
+/// Means to keep experts below a number.
+pub struct Below(u16);
+
+impl Keep for Below {
+    fn used(&mut self, _: u16, _: &[u16], _: Priority) -> bool {
+        false
+    }
+
+    fn next_to_drop(&mut self, _: &[ExpertKey]) -> usize {
+        0
+    }
+
+    fn stays(&self, key: ExpertKey) -> bool {
+        key.expert < self.0
+    }
+}
+
+/// Fails to read when it's told to.
+pub struct Failing(Source, Arc<AtomicBool>);
+
+impl Reader for Failing {
+    fn size(&self) -> usize {
+        self.0.size()
+    }
+
+    fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
+        self.0.parts(key)
+    }
+
+    fn read(&self, key: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>> {
+        if self.1.load(Ordering::SeqCst) {
+            return Err(Error::Backend("a read that fails".into()));
+        }
+        self.0.read(key, part)
+    }
+}
+
+/// Writes a model's weights.
+struct Writer {
+    dtype: DType,
+    format: Format,
+    tensors: HashMap<String, (TensorDesc, Vec<u8>)>,
+}
+
+impl Writer {
+    /// Values around `center`, up to `most` from it, of type `dtype`.
+    fn values(&mut self, name: &str, dtype: DType, shape: &[usize], [center, most]: [f32; 2]) {
+        let mut numbers = Numbers::new(name);
+        let values: Vec<f32> = (0..shape.iter().product::<usize>())
+            .map(|_| center + numbers.near(most))
+            .collect();
+        let tensor = (TensorDesc::new(dtype, shape), bytes(dtype, &values));
+        self.tensors.insert(name.into(), tensor);
+    }
+
+    /// What a family keeps in `f32`.
+    fn wide(&mut self, name: &str, shape: &[usize], range: [f32; 2]) {
+        self.values(name, DType::F32, shape, range);
+    }
+
+    /// A matrix that is never quantized.
+    fn plain(&mut self, name: &str, shape: &[usize]) {
+        self.values(name, self.dtype, shape, [0.0, Self::most(shape[1])]);
+    }
+
+    /// Products of rows of about 1 are of about 1.
+    fn most(cols: usize) -> f32 {
+        1.7 / f32::from(u16::try_from(cols).unwrap()).sqrt()
+    }
+
+    fn matrix(&mut self, name: &str, [rows, cols]: [usize; 2]) {
+        let weight = format!("{name}.weight");
+        if self.format == Format::Dense {
+            return self.plain(&weight, &[rows, cols]);
+        }
+        let mut numbers = Numbers::new(name);
+        let words = (0..rows * cols / 4).flat_map(|_| numbers.next().to_le_bytes());
+        let tensor = (
+            TensorDesc::new(DType::U32, [rows, cols / 8]),
+            words.collect(),
+        );
+        self.tensors.insert(weight, tensor);
+        let groups = [rows, cols / GROUP];
+        let step = Self::most(cols) / 7.5;
+        for (part, middle) in [("scales", step), ("biases", -7.5 * step)] {
+            let name = format!("{name}.{part}");
+            self.values(&name, self.dtype, &groups, [middle, middle.abs() / 8.0]);
+        }
+    }
+
+    fn swiglu(&mut self, name: &str, inner: usize) {
+        self.matrix(&format!("{name}.gate_proj"), [inner, HIDDEN]);
+        self.matrix(&format!("{name}.up_proj"), [inner, HIDDEN]);
+        self.matrix(&format!("{name}.down_proj"), [HIDDEN, inner]);
+    }
+
+    fn delta(&mut self, name: &str) {
+        for (part, shape) in [
+            ("q_proj", [32, HIDDEN]),
+            ("k_proj", [32, HIDDEN]),
+            ("v_proj", [32, HIDDEN]),
+            ("f_a_proj", [32, HIDDEN]),
+            ("f_b_proj", [32, 32]),
+            ("g_a_proj", [32, HIDDEN]),
+            ("g_b_proj", [32, 32]),
+            ("b_proj", [2, HIDDEN]),
+            ("o_proj", [HIDDEN, 32]),
+        ] {
+            self.matrix(&format!("{name}.{part}"), shape);
+        }
+        for part in ["q", "k", "v"] {
+            self.wide(
+                &format!("{name}.{part}_conv1d.weight"),
+                &[32, 1, 3],
+                [0.3, 0.6],
+            );
+        }
+        self.wide(&format!("{name}.A_log"), &[2], [0.0, 0.5]);
+        self.wide(&format!("{name}.dt_bias"), &[32], [-1.0, 1.0]);
+        self.wide(&format!("{name}.o_norm.weight"), &[16], [1.0, 0.2]);
+    }
+
+    fn latent(&mut self, name: &str) {
+        for (part, shape) in [
+            ("q_a_proj", [32, HIDDEN]),
+            ("q_b_proj", [8, 32]),
+            ("kv_a_proj_with_mqa", [32, HIDDEN]),
+            ("kv_b_proj", [40, 32]),
+            ("o_proj", [HIDDEN, 32]),
+            ("indexer.wq_b", [8, 32]),
+            ("indexer.wk", [4, HIDDEN]),
+            ("indexer.weights_proj", [2, HIDDEN]),
+        ] {
+            self.matrix(&format!("{name}.{part}"), shape);
+        }
+        for part in ["q_a_layernorm", "kv_a_layernorm"] {
+            self.wide(&format!("{name}.{part}.weight"), &[32], [1.0, 0.2]);
+        }
+        let index = format!("{name}.indexer");
+        self.wide(&format!("{index}.k_norm.weight"), &[4], [1.0, 0.2]);
+        self.wide(&format!("{index}.k_norm.bias"), &[4], [0.0, 0.2]);
+        self.wide(
+            &format!("{index}.index_kpool_compress_ape"),
+            &[2, 4],
+            [0.0, 0.3],
+        );
+        self.plain(&format!("{index}.index_kpool_compress_gate"), &[4, HIDDEN]);
+    }
+
+    fn all(&mut self) {
+        self.matrix(&format!("{PREFIX}embed_tokens"), [VOCAB, HIDDEN]);
+        self.matrix("lm_head", [VOCAB, HIDDEN]);
+        self.wide(&format!("{PREFIX}norm.weight"), &[HIDDEN], [1.0, 0.2]);
+        for layer in 0..LAYERS {
+            let l = format!("{PREFIX}layers.{layer}");
+            for norm in ["input_layernorm", "post_attention_layernorm"] {
+                self.wide(&format!("{l}.{norm}.weight"), &[HIDDEN], [1.0, 0.2]);
+            }
+            for part in ["attn", "ffn"] {
+                let width = 4 * HIDDEN;
+                let most = Self::most(width);
+                self.wide(&format!("{l}.hc_{part}_fn"), &[24, width], [0.0, most]);
+                self.wide(&format!("{l}.hc_{part}_base"), &[24], [0.0, 1.0]);
+                self.wide(&format!("{l}.hc_{part}_scale"), &[3], [0.3, 0.2]);
+            }
+            let attention = format!("{l}.self_attn");
+            if layer.is_multiple_of(2) {
+                self.delta(&attention);
+            } else {
+                self.latent(&attention);
+            }
+            if layer == 0 {
+                self.swiglu(&format!("{l}.mlp"), 64);
+                continue;
+            }
+            self.swiglu(&format!("{l}.mlp.shared_experts"), 32);
+            for expert in 0..EXPERTS {
+                self.swiglu(&format!("{l}.mlp.experts.{expert}"), 32);
+            }
+            let gate = format!("{l}.mlp.gate");
+            let experts = usize::from(EXPERTS);
+            self.wide(&format!("{gate}.weight"), &[experts, HIDDEN], [0.0, 0.4]);
+            let bias = format!("{gate}.e_score_correction_bias");
+            self.wide(&bias, &[experts], [0.0, 0.05]);
+        }
+    }
+}
+
+/// Every routed expert.
+pub fn experts_of(config: &Config) -> impl Iterator<Item = ExpertKey> + use<> {
+    let layers = u16::try_from(config.layers.len()).unwrap();
+    (1..layers).flat_map(|layer| (0..EXPERTS).map(move |expert| ExpertKey { layer, expert }))
+}
+
+/// A prompt of `tokens`, or one decoded.
+pub const fn shape(tokens: usize) -> StepShape {
+    match tokens {
+        1 => StepShape::Decode { sequences: 1 },
+        tokens => StepShape::Prefill { tokens },
+    }
+}
+
+/// A backend whose buffers can be read.
+pub trait Readable: Backend {
+    fn read(buffer: &Self::Buffer) -> Vec<u8>;
+}
+
+impl Readable for rheon_backend_metal::Backend {
+    fn read(buffer: &rheon_backend_metal::Buffer) -> Vec<u8> {
+        buffer.to_bytes()
+    }
+}
+
+impl Readable for rheon_backend_cpu::Backend {
+    fn read(buffer: &rheon_backend_cpu::Buffer) -> Vec<u8> {
+        buffer.to_bytes()
+    }
+}
+
+type Model<B, S, D> = Glm5<B, Preset<Affine>, S, D>;
+pub type Seq<B> = Sequence<State<B>, B>;
+
+/// A model, and a queue that its steps run on.
+pub struct Engine<B: Linear<Affine> + MoeRouter, S, D> {
+    backend: Arc<B>,
+    queue: B::Queue,
+    model: Model<B, S, D>,
+}
+
+/// What a step gives.
+pub struct Ran {
+    pub logits: Vec<u8>,
+    pub commits: Vec<Commit>,
+    /// Batches that it committed.
+    pub segments: usize,
+}
+
+impl<B: Linear<Affine> + MoeRouter> Engine<B, OnDemandStore<B>, OnHost> {
+    /// The model with a store of `slots` experts.
+    pub fn on_demand(backend: Arc<B>, config: Config, made: &Made, slots: u32) -> Self {
+        let reader = made.reader(&config);
+        let store = OnDemand::new(Arc::clone(&backend), slots, reader).unwrap();
+        Self::new(backend, config, made, store, |_, _, _| Ok(OnHost))
+    }
+}
+
+impl<B: Linear<Affine> + MoeRouter, S, D> Engine<B, S, D> {
+    pub fn new(
+        backend: Arc<B>,
+        config: Config,
+        made: &Made,
+        store: S,
+        routed: impl FnOnce(&B, &ExpertCatalog<Packed>, &S) -> Result<D>,
+    ) -> Self {
+        let catalog = made.catalog(&config);
+        let model = Glm5::load(
+            Arc::clone(&backend),
+            config,
+            &made.format.affine(),
+            &made.tensors,
+            catalog,
+            store,
+            &Coverage::default(),
+        );
+        Self {
+            queue: backend.new_queue().unwrap(),
+            model: model.unwrap().with_routed(routed).unwrap(),
+            backend,
+        }
+    }
+
+    pub fn start(&self) -> Seq<B> {
+        Sequence::new(self.model.state().unwrap())
+    }
+}
+
+impl<B, S, D> Engine<B, S, D>
+where
+    B: Linear<Affine> + MoeRouter + Readable,
+    S: ExpertStore<B>,
+    D: RunsRouted<B, Packed, Fused>,
+    Model<B, S, D>: Architecture<B, Config = Config, State = State<B>>,
+{
+    fn plan(&self, shape: StepShape) -> StepPlan<B> {
+        let mut cx = PlanCtx::new(&*self.backend);
+        Model::<B, S, D>::plan(self.model.config(), shape, &mut cx).unwrap()
+    }
+
+    /// Where a plan is cut, and the layers whose routes come to the host.
+    pub fn cuts(&self, shape: StepShape) -> (Vec<Cut>, Vec<u16>) {
+        let (cuts, lands) = self.model.cuts(&self.plan(shape));
+        (cuts, lands.iter().map(|land| land.layer).collect())
+    }
+
+    pub fn blocks(&self, shape: StepShape) -> Vec<Block> {
+        let plan = self.plan(shape);
+        plan.stages().iter().map(|s| s.block.clone()).collect()
+    }
+
+    /// Runs a step of each sequence's tokens, of which it keeps the first `accepted`.
+    pub fn step(
+        &self,
+        shape: StepShape,
+        sequences: &mut [&mut Seq<B>],
+        tokens: &[&[u32]],
+        accepted: &[usize],
+    ) -> Result<Ran> {
+        let plan = self.plan(shape);
+        let mut values = Bindings::new(&plan);
+        let all: Vec<u8> = tokens
+            .iter()
+            .flat_map(|tokens| tokens.iter().flat_map(|t| t.to_le_bytes()))
+            .collect();
+        let desc = TensorDesc::new(DType::U32, [all.len() / 4]);
+        let input = self.backend.upload(&TensorView::new(desc, &all)?)?;
+        values.bind(plan.inputs()[0], Bound::Buffer(input))?;
+        let mut step = Step::new(&self.queue);
+        for (sequence, tokens) in sequences.iter_mut().zip(tokens) {
+            step.stage(sequence, tokens.len())?;
+        }
+        let (cuts, lands) = self.model.cuts(&plan);
+        let mut landed = lands.iter();
+        let members: Vec<&Seq<B>> = sequences.iter().map(|s| &**s).collect();
+        step.encode_segmented(
+            &self.queue,
+            &plan,
+            &(Arch(&self.model),),
+            &mut values,
+            &members,
+            &cuts,
+            |at, values| {
+                let land = landed.next().expect("a boundary per route that lands");
+                self.model.land(at, land, values)
+            },
+        )?;
+        drop(members);
+        let running = step.submit(&self.queue)?;
+        let segments = running.completions().count();
+        let commits = running.finish(sequences, accepted)?;
+        let logits = plan.stages().last().unwrap().outputs[0];
+        Ok(Ran {
+            logits: B::read(values.buffer(logits)?),
+            commits,
+            segments,
+        })
+    }
+
+    /// The logits of a step of one sequence, which keeps all its tokens.
+    pub fn run(&self, shape: StepShape, sequence: &mut Seq<B>, tokens: &[u32]) -> Result<Vec<u8>> {
+        let ran = self.step(shape, &mut [sequence], &[tokens], &[tokens.len()]);
+        Ok(ran?.logits)
+    }
+
+    /// Decodes `tokens` one by one, and returns all their logits.
+    pub fn decode(&self, sequence: &mut Seq<B>, tokens: &[u32]) -> Vec<u8> {
+        tokens
+            .iter()
+            .flat_map(|token| self.run(shape(1), sequence, &[*token]).unwrap())
+            .collect()
+    }
+}

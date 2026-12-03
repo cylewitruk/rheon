@@ -392,6 +392,30 @@ pub unsafe fn by_inputs(
     unsafe { launch(backend, batch, &chosen, arguments) }
 }
 
+/// The product `x · matrixᵀ` of a matrix of `[outputs, inputs]`, row by row.
+///
+/// # Safety
+///
+/// `x` and `out` must hold the rows of `size`, and the matrix its values, all of whose offsets fit.
+#[cfg(feature = "residual")]
+pub unsafe fn by_outputs(
+    backend: &Backend,
+    batch: &mut Batch,
+    scalar: Scalar,
+    [matrix, x, out]: [View; 3],
+    size: Size,
+) -> Result<()> {
+    let shape = Shape {
+        rows: size.outputs,
+        cols: size.inputs,
+        scalar,
+    };
+    let chosen = shape.launch(Family::Vector, false, size);
+    let arguments = vector_arguments(matrix, x, out, size, size.inputs)?;
+    // SAFETY: as for this function. Unused arguments are as for `dense_product`.
+    unsafe { launch(backend, batch, &chosen, arguments) }
+}
+
 /// A product as [`by_inputs`] has it, of an unquantized matrix, and an ordinary one of any other.
 #[cfg(feature = "attn")]
 #[cfg_attr(
@@ -533,7 +557,7 @@ pub unsafe fn launch(
 /// # Safety
 ///
 /// As for [`launch`].
-#[cfg(any(feature = "moe", feature = "attn"))]
+#[cfg(any(feature = "moe", feature = "attn", feature = "residual"))]
 pub unsafe fn values(
     backend: &Backend,
     batch: &mut Batch,
@@ -923,6 +947,17 @@ fn norm(scalar: Scalar, width: usize, rows: usize) -> Launch {
         kernel: Kernel::new(Family::Norm, template, &[scalar.to_string()]),
         grid: Grid::Groups([rows, 1, 1]),
         group: [group, 1, 1],
+    }
+}
+
+/// The kernel of the norm, in `f32` and without weights, of `rows` rows of `width` values.
+#[cfg(feature = "residual")]
+pub fn flat_norm(scalar: Scalar, width: usize, rows: usize) -> Launch {
+    let threads = width.div_ceil(4).next_multiple_of(32);
+    Launch {
+        kernel: Kernel::new(Family::Norm, "rms_flat", &[scalar.to_string()]),
+        grid: Grid::Groups([rows, 1, 1]),
+        group: [threads.min(LOOPED_GROUP), 1, 1],
     }
 }
 

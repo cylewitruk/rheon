@@ -35,16 +35,16 @@ The one list of what is done, in progress, waiting and dropped. The [roadmap](ro
 | ---- | ---- |
 | 1 to 5: queues, products, `base`, `ffn`, `moe`, `ssm`, `attn` | Done |
 | 6: rows in place | Done, by [plan 22](plans/22-rows-in-place.md). Caches with windows wait for attention on Metal that uses them |
-| 7: hyper-connections, then a small GLM-5 | **Not started.** Until then, no whole GLM-5 runs on Metal, and none can be timed |
+| 7: hyper-connections, then a small GLM-5 | **In progress.** Until then, no whole GLM-5 runs on Metal, and none can be timed |
 | 8: prompt chunks | Not started. Prompts run row by row |
 
 ## Now and next
 
 | | What |
 | ---- | ---- |
-| **In progress** | Fewer launches in latent attention ([microseconds](plans/21-microseconds.md), 3) |
-| **Next there** | Less zeroing (4), the router (6), joined experts' launches (6b, 6c), ranking (3b) |
-| **Blocks whole-model numbers** | Metal piece 7, and native latent attention on Metal |
+| **In progress** | Metal piece 7: hyper-connections, the native profile, and a small whole GLM-5 on Metal |
+| **Next** | Time that model. Then, by what it shows: fewer launches in latent attention ([microseconds](plans/21-microseconds.md), 3), less zeroing (4), the router (6), joined experts' launches (6b, 6c), ranking (3b) |
+| **Blocks whole-model numbers** | What is in progress |
 | **Waits for a decision** | What the main speed number is; how much quality loss is acceptable; which tasks test it ([plan 1](plans/01-baseline.md#for-the-maintainer-to-decide)) |
 
 ## Measured, and kept

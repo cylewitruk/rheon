@@ -492,6 +492,9 @@ pub enum Family {
     /// rheon's attention.
     #[cfg_attr(not(feature = "attn"), allow(dead_code))]
     Attn,
+    /// rheon's residuals.
+    #[cfg_attr(not(feature = "residual"), allow(dead_code))]
+    Residual,
     /// rheon's recurrences.
     #[cfg_attr(not(feature = "ssm"), allow(dead_code))]
     Ssm,
@@ -502,7 +505,13 @@ impl Family {
     const fn roots(self) -> &'static [&'static str] {
         match self {
             Self::Vector | Self::Exchanged => &["gemv.h"],
-            Self::Elementwise | Self::Norm | Self::Ffn | Self::Moe | Self::Attn | Self::Ssm => &[],
+            Self::Elementwise
+            | Self::Norm
+            | Self::Ffn
+            | Self::Moe
+            | Self::Attn
+            | Self::Residual
+            | Self::Ssm => &[],
             Self::Softmax => &["defines.h", "utils.h", "softmax.h"],
             Self::Matrix => &[
                 "utils.h",
@@ -542,6 +551,7 @@ impl Family {
             Self::Norm => include_str!("../kernels/rms_norm.metal"),
             Self::Ffn => own!("ffn"),
             Self::Moe => own!("moe"),
+            Self::Residual => own!("residual"),
             Self::Ssm => own!("ssm"),
             Self::Attn => own!("attn"),
             Self::Picked => include_str!("../kernels/picked.metal"),
@@ -568,7 +578,7 @@ impl Family {
             | Self::Softmax
             | Self::Attn
             | Self::Ssm => true,
-            Self::Elementwise | Self::Ffn => false,
+            Self::Elementwise | Self::Ffn | Self::Residual => false,
         }
     }
 }

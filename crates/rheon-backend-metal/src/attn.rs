@@ -7,7 +7,7 @@ use rheon_core::{
 };
 use rheon_layers_attn::{
     CacheRows, ExactLatentAttention, IndexState, LatentArithmetic, LatentAttention, LatentParams,
-    LatentState, LatentWeights, PooledIndex, Rounding, check_latent,
+    LatentState, LatentWeights, PooledIndex, Rounding, check_latent, check_rounding,
 };
 use rheon_layers_base::{Linear, NormParams, RmsNorm as _};
 
@@ -31,6 +31,7 @@ const ONE_PASS: usize = 4096;
 struct Layer<'a> {
     backend: &'a Backend,
     params: &'a LatentParams,
+    profile: Profile,
     scalar: Scalar,
 }
 
@@ -85,7 +86,7 @@ struct Scratch {
     gathered: View,
     /// Partial sums of products, in `f32`.
     sums: View,
-    /// Scores of blocks, `[index heads, blocks]` and `[blocks]`.
+    /// Scores of blocks, `[index heads, blocks]` in *Replay*, and `[blocks]`.
     heads: View,
     blocks: View,
     /// Lists of blocks.
@@ -103,7 +104,7 @@ struct Sequence {
 struct Rows {
     /// Latent queries, `[rows, heads, latent]`.
     queries: Buffer,
-    /// Index queries, `[rows, heads, dim]`, and head weights, `[rows, heads]`.
+    /// Index queries, `[rows, heads, dim]`, and head weights, `[rows, heads]`, of the type of scores.
     index: Option<(Buffer, Buffer)>,
     /// What attention gives, `[rows, heads, latent]`.
     attended: Buffer,
@@ -121,6 +122,14 @@ impl Layer<'_> {
 
     fn kernel(&self, template: &'static str) -> Kernel {
         Kernel::new(Family::Attn, template, &[self.scalar.to_string()])
+    }
+
+    /// The type of blocks' scores and of head weights.
+    const fn scores(&self) -> (DType, Scalar) {
+        match self.profile {
+            Profile::Native => (DType::F32, Scalar::F32),
+            Profile::Replay => (self.params.dtype, self.scalar),
+        }
     }
 
     /// Records a copy of `[rows, width]` values to the start of `to`.
@@ -205,7 +214,7 @@ impl Layer<'_> {
         unsafe { base::launch(self.backend, batch, &launch, arguments) }
     }
 
-    /// Records `values` values of `x` times a rounded scale.
+    /// Records `values` values of `x` times a scale, both rounded to type `to`.
     ///
     /// # Safety
     ///
@@ -214,12 +223,13 @@ impl Layer<'_> {
         &self,
         batch: &mut Batch,
         values: usize,
-        scale: f32,
+        (scale, to): (f32, Scalar),
         x: View,
         out: View,
     ) -> Result<()> {
+        let kinds = [self.scalar, to].map(|kind| kind.to_string());
         let launch = Launch {
-            kernel: self.kernel("scaled"),
+            kernel: Kernel::new(Family::Attn, "scaled", &kinds),
             grid: Grid::Threads([values, 1, 1]),
             group: [values.min(32), 1, 1],
         };
@@ -339,15 +349,53 @@ impl Layer<'_> {
         [query, weights, pooled]: [View; 3],
     ) -> Result<View> {
         let (heads, scores) = (&scratch.heads, &scratch.blocks);
-        let product = self.head_scores(index, blocks);
-        let views = [query, pooled, heads.clone()];
         // SAFETY: as for this function, and the scratch holds a score per head and block, and one per block.
         unsafe {
-            product.record(self.backend, batch, views, &scratch.sums)?;
-            let views = [heads.clone(), weights, scores.clone()];
-            self.block_scores(batch, [index.heads, blocks], views)?;
+            match self.profile {
+                Profile::Native => {
+                    let views = [query, pooled, weights, scores.clone()];
+                    self.native_scores(batch, index, blocks, views)?;
+                }
+                Profile::Replay => {
+                    let product = self.head_scores(index, blocks);
+                    let views = [query, pooled, heads.clone()];
+                    product.record(self.backend, batch, views, &scratch.sums)?;
+                    let views = [heads.clone(), weights, scores.clone()];
+                    self.block_scores(batch, [index.heads, blocks], views)?;
+                }
+            }
             self.best(batch, [blocks, keep], scores, &scratch.ids)
         }
+    }
+
+    /// Records the scores of blocks in `f32`.
+    ///
+    /// # Safety
+    ///
+    /// The views must hold a row's index query, the blocks' pooled keys, a weight per head, and a score per block.
+    unsafe fn native_scores(
+        &self,
+        batch: &mut Batch,
+        index: &PooledIndex,
+        blocks: usize,
+        [query, pooled, weights, out]: [View; 4],
+    ) -> Result<()> {
+        let launch = Launch {
+            kernel: self.kernel("native_scores"),
+            grid: Grid::Groups([blocks, 1, 1]),
+            group: [32, 1, 1],
+        };
+        let buffers = [
+            (query, Use::Read),
+            (pooled, Use::Read),
+            (weights, Use::Read),
+            (out, Use::Write),
+        ];
+        let [_, scale] = index.scales();
+        let sizes = [constant(index.heads)?, constant(index.dim)?];
+        let arguments = Arguments::in_order(buffers, sizes).constant(6, scale.to_ne_bytes());
+        // SAFETY: as for this function.
+        unsafe { base::launch(self.backend, batch, &launch, arguments) }
     }
 
     /// Records the scores of blocks, from those of `heads` heads.
@@ -387,10 +435,12 @@ impl Layer<'_> {
         let [blocks_, keep_, chunk_] = [blocks, keep, CHUNK].map(constant);
         let (blocks_, keep_, chunk_) = (blocks_?, keep_?, chunk_?);
         let [mut lists, mut merged] = ids.clone();
+        let (_, scalar) = self.scores();
+        let kernel = |template| Kernel::new(Family::Attn, template, &[scalar.to_string()]);
         let grid = Grid::Threads([blocks, 1, 1]);
         let group = [blocks.min(32), 1, 1];
         let rank = Launch {
-            kernel: self.kernel("rank_blocks"),
+            kernel: kernel("rank_blocks"),
             grid,
             group,
         };
@@ -401,7 +451,7 @@ impl Layer<'_> {
         let mut span = CHUNK;
         while span < blocks {
             let merge = Launch {
-                kernel: self.kernel("merge_blocks"),
+                kernel: kernel("merge_blocks"),
                 grid,
                 group,
             };
@@ -492,7 +542,7 @@ impl Layer<'_> {
             [(scores.clone(), Use::Read), (weights.clone(), Use::Write)],
             [constant(read)?],
         );
-        let scale = self.params.scale();
+        let scale = (self.params.scale(), self.scalar);
         // SAFETY: as for this function: the scratch holds a latent per head, or a value per head and key.
         unsafe {
             self.scaled(batch, heads * latent, scale, queries, scaled.clone())?;
@@ -547,7 +597,9 @@ impl Layer<'_> {
                     if let (Some(index), true) = (&p.index, choice.blocks > 0) {
                         let complete = n / index.block;
                         blocks = blocks.max(complete);
-                        sums = sums.max(self.head_scores(index, complete).partial_values());
+                        if self.profile == Profile::Replay {
+                            sums = sums.max(self.head_scores(index, complete).partial_values());
+                        }
                     }
                     if chunk.rounding == Rounding::Staged {
                         keys = keys.max(choice.keys);
@@ -561,7 +613,11 @@ impl Layer<'_> {
                 }
             }
         }
-        let heads = p.index.map_or(0, |index| index.heads);
+        let heads = match self.profile {
+            Profile::Native => 0,
+            Profile::Replay => p.index.map_or(0, |index| index.heads),
+        };
+        let (scores, _) = self.scores();
         let wide = |dtype, shape: [usize; 2]| {
             let buffer = self.backend.alloc(&TensorDesc::new(dtype, shape))?;
             Ok::<_, Error>(view(&buffer))
@@ -575,7 +631,7 @@ impl Layer<'_> {
             gathered: wide(p.dtype, [gathered, p.latent])?,
             sums: wide(DType::F32, [sums, 1])?,
             heads: wide(p.dtype, [heads, blocks])?,
-            blocks: wide(p.dtype, [blocks, 1])?,
+            blocks: wide(scores, [blocks, 1])?,
             ids: [ids()?, ids()?],
         })
     }
@@ -624,7 +680,7 @@ impl Layer<'_> {
                 (Some(index), Some((query, weights)), Some(pooled)) if choice.blocks > 0 => {
                     let complete = (sequence.start + row + 1) / index.block;
                     let query = view(query).skip(dtype, at * index.heads * index.dim);
-                    let weights = view(weights).skip(dtype, at * index.heads);
+                    let weights = view(weights).skip(self.scores().0, at * index.heads);
                     let views = [query, weights, pooled.clone()];
                     // SAFETY: as for this function.
                     unsafe { self.choose(batch, scratch, index, [complete, choice.blocks], views) }?
@@ -691,13 +747,12 @@ where
         let layer = Layer {
             backend: self,
             params,
+            profile: a.profile,
             scalar: Scalar::new(dtype)?,
         };
         let rank = w.q_a.shape()[0];
         let total = check_latent(params, weights, rank, x, sequences, out)?;
-        if a.profile == Profile::Native {
-            return Err(Error::Unsupported("native latent attention on Metal"));
-        }
+        check_rounding(a.profile, sequences)?;
         let matrices = [&w.q_a, &w.q_b, &w.kv_a, &w.o];
         let index_matrices = w.index.iter();
         let index_matrices = index_matrices.flat_map(|i| [&i.query, &i.key, &i.weight, &i.gate]);
@@ -773,7 +828,12 @@ where
                     layer.values(total, index.heads * index.dim)?,
                     layer.values(total, index.heads)?,
                 );
-                let head_weights = layer.values(total, index.heads)?;
+                let (wide, scalar) = layer.scores();
+                let head_weights = self.alloc(&TensorDesc::new(wide, [total, index.heads]))?;
+                let scale = match a.profile {
+                    Profile::Native => index.scales()[0],
+                    Profile::Replay => index.scale(),
+                };
                 let [raw, keys, gates] = [(); 3].map(|()| layer.values(total, index.dim));
                 let (raw, keys, gates) = (raw?, keys?, gates?);
                 let shape = [index.heads * index.dim, rank];
@@ -794,7 +854,7 @@ where
                 // SAFETY: the buffers hold a weight per head and row, and an index key per row.
                 unsafe {
                     let [from, to] = views;
-                    layer.scaled(batch, count, index.scale(), from, to)?;
+                    layer.scaled(batch, count, (scale, scalar), from, to)?;
                     let buffers = [&raw, &i.key_norm, &i.key_bias, &keys];
                     layer.layer_norm(batch, [total, index.dim], buffers)?;
                 }
@@ -875,6 +935,7 @@ impl ExactLatentAttention<Dense> for Backend {}
 mod tests {
     use std::assert_matches;
 
+    use half::bf16;
     use rheon_core::{Backend as _, Completion as _, DenseMatrix, Queue as _, TensorView};
     use rheon_layers_attn::{Chunk, IndexWeights};
     use rheon_weights_safetensors::Safetensors;
@@ -884,8 +945,8 @@ mod tests {
     use super::{
         Arguments, Backend, Batch, Buffer, CHUNK, CacheRows, Choice, DType, Dense, Error,
         IndexState, LatentArithmetic, LatentAttention, LatentParams, LatentState, LatentWeights,
-        Launch, Layer, Linear, Matrix, PooledIndex, Result, Rounding, Scalar, TensorDesc, Use,
-        View, base, constant, view,
+        Launch, Layer, Linear, Matrix, PooledIndex, Profile, Result, Rounding, Scalar, TensorDesc,
+        Use, View, base, constant, view,
     };
 
     type File = Safetensors<&'static [u8]>;
@@ -934,6 +995,7 @@ mod tests {
         let layer = Layer {
             backend: &backend,
             params,
+            profile: Profile::Replay,
             scalar: Scalar::new(params.dtype).unwrap(),
         };
         let out = buffer(&backend, params.dtype, [values]);
@@ -1066,6 +1128,7 @@ mod tests {
             let layer = Layer {
                 backend: &backend,
                 params: &typed,
+                profile: Profile::Replay,
                 scalar: Scalar::Bf16,
             };
             let scores = view(&backend.upload(&get("scores")).unwrap());
@@ -1296,6 +1359,7 @@ mod tests {
         let layer = Layer {
             backend: &backend,
             params: &params,
+            profile: Profile::Replay,
             scalar: Scalar::Bf16,
         };
         let held = buffer(&backend, DType::BF16, [1]);
@@ -1334,6 +1398,173 @@ mod tests {
         assert_ne!(picks[0], picks[1]);
     }
 
+    /// Values above zero.
+    fn made(count: usize, step: usize) -> Vec<bf16> {
+        let values = (0..count).map(|i| u8::try_from((i * step + i / 13) % 101).unwrap());
+        values
+            .map(|v| bf16::from_f32((f32::from(v) + 1.0) / 64.0))
+            .collect()
+    }
+
+    fn floats(bytes: &[u8]) -> Vec<f32> {
+        let values = bytes.as_chunks::<4>().0.iter();
+        values.map(|b| f32::from_le_bytes(*b)).collect()
+    }
+
+    /// The scores of blocks, written out from the definition.
+    fn native_scores(query: &[bf16], pooled: &[bf16], weights: &[f32], scale: f32) -> Vec<f32> {
+        let dim = query.len() / weights.len();
+        let score = |key: &[bf16]| {
+            let heads = query.chunks(dim).zip(weights);
+            let terms = heads.map(|(query, weight)| {
+                let products = query.iter().zip(key).map(|(a, b)| a.to_f64() * b.to_f64());
+                f64::from(*weight) * (products.sum::<f64>() * f64::from(scale)).max(0.0)
+            });
+            #[expect(clippy::cast_possible_truncation, reason = "rounded to f32")]
+            let score = terms.sum::<f64>() as f32;
+            score
+        };
+        pooled.chunks(dim).map(score).collect()
+    }
+
+    /// Head weights and scores keep what `bf16` would lose, and blocks are ranked by it, also across merged lists. Each of two rows
+    /// has weights of its own.
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one step's buffers and launches")]
+    fn native_rows_pick_by_scores_that_are_not_rounded() {
+        let (heads, dim, blocks, keep) = (3, 70, 2500, 6);
+        let index = PooledIndex {
+            heads,
+            dim,
+            topk: keep * 2,
+            block: 2,
+            tail: false,
+        };
+        let backend = Backend::new().unwrap();
+        let params = LatentParams {
+            index: Some(index),
+            ..params(DType::BF16, 1, 1, 1)
+        };
+        let layer = Layer {
+            backend: &backend,
+            params: &params,
+            profile: Profile::Native,
+            scalar: Scalar::Bf16,
+        };
+        let (queries, projected) = (made(2 * heads * dim, 29), made(2 * heads, 17));
+        // Blocks differ by less than `bf16` tells apart, in a few of their channels.
+        let mut pooled: Vec<bf16> = made(dim, 7).repeat(blocks);
+        for (block, key) in pooled.chunks_mut(dim).enumerate() {
+            for (at, value) in key[..8].iter_mut().enumerate() {
+                let small = u16::try_from(block * (1009 + 38 * at) % (251 - 11 * at)).unwrap();
+                *value = bf16::from_f32(f32::from(small) / 65536.0);
+            }
+        }
+        let upload = |values: &[bf16]| {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let desc = TensorDesc::new(DType::BF16, [values.len()]);
+            backend
+                .upload(&TensorView::new(desc, &bytes).unwrap())
+                .unwrap()
+        };
+        let weights = buffer(&backend, DType::F32, [2 * heads]);
+        let scores = [(); 2].map(|()| view(&buffer(&backend, DType::F32, [blocks])));
+        let held = buffer(&backend, DType::BF16, [1]);
+        let mut next = buffer(&backend, DType::BF16, [1]);
+        let state = LatentState {
+            chunks: vec![Chunk {
+                rows: 1,
+                rounding: Rounding::Once,
+            }],
+            latents: vec![CacheRows {
+                buffer: &held,
+                start: 0,
+                rows: 2 * blocks - 1,
+            }],
+            next_latents: &mut next,
+            index: None,
+        };
+        let scratch = layer.reserve(&[state]).unwrap();
+        let (q, p, x) = (upload(&queries), upload(&pooled), upload(&projected));
+        let queue = backend.new_queue().unwrap();
+        let mut batch = queue.batch();
+        let [weight_scale, scale] = index.scales();
+        // SAFETY: the buffers hold two rows' head weights.
+        unsafe {
+            let scale = (weight_scale, Scalar::F32);
+            layer.scaled(&mut batch, 2 * heads, scale, view(&x), view(&weights))
+        }
+        .unwrap();
+        let mut picks = Vec::new();
+        for (row, out) in scores.iter().enumerate() {
+            let views = [
+                view(&q).skip(DType::BF16, row * heads * dim),
+                view(&p),
+                view(&weights).skip(DType::F32, row * heads),
+            ];
+            let [query, pool, weight] = views;
+            // SAFETY: the buffers hold two rows and the blocks, and a score per block.
+            let ids = unsafe {
+                let views = [query.clone(), pool.clone(), weight.clone(), out.clone()];
+                layer
+                    .native_scores(&mut batch, &index, blocks, views)
+                    .unwrap();
+                layer.choose(
+                    &mut batch,
+                    &scratch,
+                    &index,
+                    [blocks, keep],
+                    [query, weight, pool],
+                )
+            };
+            // The next row uses the same scratch.
+            let kept = buffer(&backend, DType::U32, [keep]);
+            // SAFETY: both hold the ids.
+            unsafe {
+                let kinds = [Scalar::F32; 2];
+                let views = [ids.unwrap(), view(&kept)];
+                base::convert(&backend, &mut batch, kinds, keep, views)
+            }
+            .unwrap();
+            picks.push(kept);
+        }
+        queue.commit(batch).wait_host().unwrap();
+        let weights = floats(&weights.to_bytes());
+        for (got, x) in weights.iter().zip(&projected) {
+            assert_eq!(got.to_bits(), (x.to_f32() * weight_scale).to_bits());
+        }
+        let mut rows = Vec::new();
+        for row in 0..2 {
+            let query = &queries[row * heads * dim..][..heads * dim];
+            let weights = &weights[row * heads..][..heads];
+            let got = floats(&scores[row].allocation().read()[..blocks * 4]);
+            gpu::near(
+                "scores",
+                &got,
+                &native_scores(query, &pooled, weights, scale),
+                1e-6,
+            );
+            let best = |scores: &[f32]| {
+                let mut order: Vec<usize> = (0..blocks).collect();
+                order.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]).then(a.cmp(b)));
+                order.truncate(keep);
+                order
+            };
+            let rounded: Vec<f32> = got.iter().map(|v| bf16::from_f32(*v).to_f32()).collect();
+            assert_ne!(best(&got), best(&rounded), "{row}");
+            let ids: Vec<usize> = picks[row]
+                .to_bytes()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|id| u32::from_le_bytes(*id) as usize)
+                .collect();
+            assert_eq!(ids, best(&got), "{row}");
+            rows.push(ids);
+        }
+        assert_ne!(rows[0], rows[1]);
+    }
+
     /// Scratch doesn't grow with the rows of a call that read as many keys.
     #[test]
     fn rows_share_their_scratch() {
@@ -1352,6 +1583,7 @@ mod tests {
         let layer = Layer {
             backend: &backend,
             params: &params,
+            profile: Profile::Replay,
             scalar: Scalar::F32,
         };
         let sizes = |rows: usize, rounding| {
