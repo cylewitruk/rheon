@@ -628,7 +628,7 @@ where
             .collect()
     }
 
-    /// Waits for the segment that wrote the route of `boundary`, and binds the route on the host in place of its buffer.
+    /// Waits for the segment that wrote the route of `boundary`, and binds the route on the host in place of the one on the device.
     pub fn land(
         &self,
         done: &B::Completion,
@@ -641,7 +641,7 @@ where
             Error::InvalidConfig(format!("layer {} has no router", boundary.layer))
         })?;
         let tokens = boundary.tokens.map(|t| values.buffer(t)).transpose()?;
-        let route = values.buffer(boundary.route)?;
+        let route = values.device_route(boundary.route)?;
         let landed = P::Route::land(&self.backend, &self.route, weights, route, tokens)?;
         values.bind(boundary.route, Bound::Route(landed))
     }
@@ -887,7 +887,7 @@ where
     P: Parts<Route: Routes<B>>,
     B: Linear<Quant<P>>,
 {
-    /// Until [`land`](Self::land) reads it, the route is the buffer it will be read from.
+    /// Until [`land`](Self::land) reads it, the route is on the device.
     fn router(
         &self,
         layer: u16,
@@ -904,7 +904,7 @@ where
         let mut route = self.backend.alloc(&P::Route::route(&self.route, rows))?;
         let (b, params) = (&*self.backend, &self.route);
         P::Route::encode(b, cx.batch, params, weights, x, tokens, &mut route)?;
-        cx.values.bind(stage.outputs[0], Bound::Buffer(route))
+        cx.values.bind(stage.outputs[0], Bound::DeviceRoute(route))
     }
 }
 

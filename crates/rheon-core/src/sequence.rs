@@ -17,7 +17,7 @@
 //! stays busy until they resolve. Dropping a [`Step`] that committed nothing discards its steps.
 
 use std::{
-    fmt,
+    fmt, mem,
     ops::Range,
     sync::{
         Arc, Mutex, PoisonError,
@@ -229,6 +229,26 @@ enum StepState {
     Poisoned,
 }
 
+/// Where a step ends a segment, by the stage that the next one begins with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cut {
+    /// The host takes part. What follows waits on the segment, so it never runs before, or after the failure of,
+    /// the work it follows.
+    Land(usize),
+    /// The next segment follows at once, in the queue's order. It runs also if this one fails, on whatever it left
+    /// behind. So it may write only what nobody sees unless the step is published: the step's own buffers.
+    Submit(usize),
+}
+
+impl Cut {
+    /// The stage that the next segment begins with.
+    pub const fn stage(self) -> usize {
+        match self {
+            Self::Land(stage) | Self::Submit(stage) => stage,
+        }
+    }
+}
+
 impl<S: SequenceState, B: Backend> fmt::Debug for Step<S, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Step")
@@ -310,13 +330,14 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         Ok(())
     }
 
-    /// Lowers all of `plan` in segments, committing to `queue` at each of `boundaries` (strictly increasing
-    /// stage indices inside the plan). After each segment is committed, `at_boundary` gets its completion
-    /// and the bindings: the host may wait on it, read results (a route) and bind values for the rest.
-    /// Each continuation waits on the segment before it, so it never runs before, or after the failure of,
-    /// the work it follows. Publication waits for every segment. Preflight and failures behave as in
-    /// [`encode`](Self::encode); a failure after the first commit poisons the step, whose committed
-    /// segments then keep the staged pages alive until they resolve.
+    /// Lowers all of `plan` in segments, committing to `queue` at each of `cuts`, whose stages (strictly
+    /// increasing, inside the plan) begin the next segment. After a [`Cut::Land`], `at_boundary` gets the
+    /// segment's completion and the bindings: the host may wait on it, read results (a route) and bind
+    /// values for the rest. Publication waits for every segment, and for none of them to have failed.
+    /// Preflight and failures behave as in [`encode`](Self::encode); a failure after the first commit
+    /// poisons the step, whose committed segments then keep the staged pages alive until they resolve.
+    ///
+    /// All segments have to go to the same queue, also the last one, which [`submit`](Self::submit) commits.
     #[expect(
         clippy::too_many_arguments,
         reason = "one call keeps plan, lowerers and bindings together"
@@ -328,18 +349,24 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         lowerers: &impl Lower<B, S>,
         values: &mut Bindings<B>,
         sequences: &[&Sequence<S, B>],
-        boundaries: &[usize],
+        cuts: &[Cut],
         mut at_boundary: impl FnMut(&B::Completion, &mut Bindings<B>) -> Result<()>,
     ) -> Result<()> {
-        self.preflight(plan, lowerers, sequences, boundaries)?;
+        self.preflight(plan, lowerers, sequences, cuts)?;
         self.state = StepState::Poisoned;
         let mut start = 0;
-        for &end in boundaries {
+        for &cut in cuts {
+            let end = cut.stage();
             self.lower_stages(plan, start..end, lowerers, values, sequences)?;
             let done = self.commit_segment(queue)?;
-            // No batch is open while the host works at the boundary, so it can use the queue itself.
-            at_boundary(&done, values)?;
-            self.continue_after(queue, &done);
+            match cut {
+                Cut::Land(_) => {
+                    // No batch is open while the host works at the boundary, so it can use the queue itself.
+                    at_boundary(&done, values)?;
+                    self.continue_after(queue, Some(&done));
+                }
+                Cut::Submit(_) => self.continue_after(queue, None),
+            }
             start = end;
         }
         self.lower_stages(
@@ -361,7 +388,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         plan: &StepPlan<B>,
         lowerers: &impl Lower<B, S>,
         sequences: &[&Sequence<S, B>],
-        boundaries: &[usize],
+        cuts: &[Cut],
     ) -> Result<()> {
         match self.state {
             StepState::Staging | StepState::Rejected => {}
@@ -376,13 +403,15 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             .and_then(|()| lower::check(plan, lowerers))
             .and_then(|()| check_used(plan, sequences))
             .and_then(|()| {
-                let increasing = boundaries.windows(2).all(|w| w[0] < w[1]);
-                let inside = boundaries.iter().all(|&b| 0 < b && b < len);
+                let mut stages = cuts.iter().map(|cut| cut.stage());
+                let inside = stages.clone().all(|stage| 0 < stage && stage < len);
+                let mut last = 0;
+                let increasing = stages.all(|stage| mem::replace(&mut last, stage) < stage);
                 if increasing && inside {
                     Ok(())
                 } else {
                     Err(Error::InvalidConfig(format!(
-                        "segment boundaries {boundaries:?} don't split a {len}-stage plan"
+                        "{cuts:?} don't split a {len}-stage plan"
                     )))
                 }
             });
@@ -427,10 +456,12 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         Ok(done)
     }
 
-    /// Opens the batch that continues the step after segment `done`, waiting on it.
-    fn continue_after<Q: Queue<B>>(&mut self, queue: &Q, done: &B::Completion) {
+    /// Opens the batch that continues the step, waiting on segment `done` if there is one.
+    fn continue_after<Q: Queue<B>>(&mut self, queue: &Q, done: Option<&B::Completion>) {
         let mut next = queue.batch();
-        next.wait(done);
+        if let Some(done) = done {
+            next.wait(done);
+        }
         self.id = next.id();
         self.batch = Some(next);
     }
@@ -453,10 +484,10 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         // retires the staged pages behind them.
         let done = queue.commit(batch);
         Ok(Submitted {
-            segments: std::mem::take(&mut self.segments),
+            segments: mem::take(&mut self.segments),
             writes: self.writes,
             done,
-            staged: std::mem::take(&mut self.staged),
+            staged: mem::take(&mut self.staged),
         })
     }
 

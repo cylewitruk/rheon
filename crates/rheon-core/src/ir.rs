@@ -474,6 +474,8 @@ pub enum Bound<B: Backend> {
     Buffer(B::Buffer),
     /// A residual's mix.
     Mix(Mix<B>),
+    /// A route that is in device memory, as the router wrote it.
+    DeviceRoute(B::Buffer),
     /// A route known on the host.
     Route(Routing),
     /// A subset of a route's picks.
@@ -536,6 +538,14 @@ impl<B: Backend> Bindings<B> {
         match self.get(value)? {
             Bound::Mix(mix) => Ok(mix),
             _ => Err(unbound(value, "is not a mix")),
+        }
+    }
+
+    /// `value`'s route in device memory.
+    pub fn device_route(&self, value: ValueId) -> Result<&B::Buffer> {
+        match self.get(value)? {
+            Bound::DeviceRoute(route) => Ok(route),
+            _ => Err(unbound(value, "is not a route on the device")),
         }
     }
 

@@ -39,5 +39,5 @@ pub use records::{
     Activations, Expert, ExpertCatalog, ExpertLayout, ExpertParams, Experts, LayerExperts,
     NoExpert, RecordLayout, RecordMatrix, RecordPart, Records, Set,
 };
-pub use sequence::{Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
+pub use sequence::{Cut, Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
 pub use tensor::{TensorDesc, TensorSource, TensorView};

@@ -8,9 +8,9 @@ use rheon_arch_glm5::{
 };
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
-    Architecture as _, Backend as _, Commit, DType, Dense, DeviceBuffer as _, Error, ExpertCatalog,
-    Experts, Profile, RecordArithmetic, Result, Sequence, SequenceState as _, Set, Step,
-    TensorDesc, TensorSource, TensorView, WeightArithmetic,
+    Architecture as _, Backend as _, Commit, Cut, DType, Dense, DeviceBuffer as _, Error,
+    ExpertCatalog, Experts, Profile, RecordArithmetic, Result, Sequence, SequenceState as _, Set,
+    Step, TensorDesc, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
@@ -228,7 +228,7 @@ fn step(
         step.stage(sequence, tokens)?;
     }
     let boundaries = Model::boundaries(&plan);
-    let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
+    let stages: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
     let mut routes = boundaries.iter();
     let members: Vec<&Seq> = sequences.iter().map(|s| &**s).collect();
     step.encode_segmented(
@@ -379,7 +379,7 @@ fn parts_give_what_the_kernels_give() {
         let mut pass = Step::new(&queue);
         pass.stage(&mut sequence, 9).unwrap();
         let boundaries = Slow::boundaries(&plan);
-        let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
+        let stages: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
         let mut routes = boundaries.iter();
         pass.encode_segmented(
             &queue,
@@ -587,7 +587,7 @@ fn held(model: &Model, sequence: &mut Seq) -> Vec<Vec<u8>> {
     let mut step = Step::new(&queue);
     step.stage(sequence, 1).unwrap();
     let boundaries = Model::boundaries(&plan);
-    let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
+    let stages: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
     let mut routes = boundaries.iter();
     let copying = Copying(model, RefCell::default());
     step.encode_segmented(
@@ -1166,7 +1166,7 @@ fn a_step_with_a_writer_left_does_not_publish() {
         let mut step = Step::new(&queue);
         step.stage(&mut sequence, 1).unwrap();
         let boundaries = Model::boundaries(&plan);
-        let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
+        let stages: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
         let mut routes = boundaries.iter();
         let keeping = Keeping(&model, RefCell::new(None));
         step.encode_segmented(
@@ -1428,7 +1428,7 @@ mod quantized {
         let mut step = Step::new(&queue);
         step.stage(sequence, tokens.len())?;
         let boundaries = Quantized::boundaries(&plan);
-        let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
+        let stages: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
         let mut routes = boundaries.iter();
         step.encode_segmented(
             &queue,
