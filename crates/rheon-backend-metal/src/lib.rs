@@ -54,14 +54,16 @@ use std::sync::Arc;
 
 use freed::Freed;
 use kernels::Kernels;
-use memory::{Allocation, Raw};
+use memory::{Allocation, Raw, WORD};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 use queue::{Command, Leases, Step};
 use ready::Ready;
+#[cfg(feature = "base")]
+use rheon_core::CacheRows;
 #[cfg(all(test, feature = "base"))]
 use rheon_core::DType;
-use rheon_core::{BatchId, Error, Result, TensorDesc, TensorView, backend};
+use rheon_core::{BatchId, Error, Frozen, Result, TensorDesc, TensorView, backend};
 
 #[cfg(feature = "base")]
 pub use base::{Format, Matrix, Stored};
@@ -141,6 +143,52 @@ impl backend::Backend for Backend {
     fn host_completion(&self) -> Result<(Signal, Completion)> {
         Ok(Signal::new())
     }
+
+    fn row_align(&self) -> Option<usize> {
+        cfg!(feature = "base").then_some(WORD)
+    }
+
+    fn alloc_with_room(&self, desc: &TensorDesc, room: usize) -> Result<Buffer> {
+        let len = byte_len(desc)?;
+        Ok(Buffer(Arc::new(Allocation::with_room(self, len, room)?)))
+    }
+
+    fn alloc_after(&self, before: &Buffer, desc: &TensorDesc) -> Result<Option<Buffer>> {
+        let next = before.0.after(byte_len(desc)?);
+        Ok(next.map(|next| Buffer(Arc::new(next))))
+    }
+
+    fn freeze(
+        &self,
+        before: Option<&Frozen<Buffer>>,
+        buffer: Buffer,
+        bytes: usize,
+    ) -> Result<Frozen<Buffer>, Buffer> {
+        if backend::DeviceBuffer::in_use(&buffer) {
+            return Err(buffer);
+        }
+        let before = before.map(|before| &*before.0);
+        match Allocation::joined(before, &buffer.0, bytes) {
+            Some(joined) => Frozen::new(Buffer(Arc::new(joined))),
+            None => Err(buffer),
+        }
+    }
+
+    #[cfg(feature = "base")]
+    fn move_rows(
+        &self,
+        batch: &mut Batch,
+        width: usize,
+        from: &[CacheRows<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        rheon_layers_base::CopyRows::copy_rows(self, batch, width, from, out)
+    }
+}
+
+fn byte_len(desc: &TensorDesc) -> Result<usize> {
+    let len = desc.checked_byte_len();
+    len.ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))
 }
 
 /// Commands for one commit.

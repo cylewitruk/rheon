@@ -1,24 +1,27 @@
-//! Who is using an allocation.
+//! Who is using a memory.
 
-use std::sync::{
-    Condvar, Mutex, MutexGuard, PoisonError,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    ops::Range,
+    sync::{
+        Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
-/// A number that no other allocation or queue of this process has.
+/// A number that no other memory, allocation or queue of this process has.
 pub fn unique_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// What a user does with an allocation.
+/// What a user does with bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Use {
     Read,
     Write,
 }
 
-/// Who uses an allocation. Uses by the same queue don't conflict: Metal runs them in order.
+/// Who uses bytes. Uses by the same queue don't conflict: Metal runs them in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum User {
     /// A host thread.
@@ -27,38 +30,59 @@ pub enum User {
     Queue(u64),
 }
 
-/// The current uses of one allocation.
+/// A use of some bytes of a memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    /// Whose it is.
+    pub user: User,
+    /// What they do.
+    pub mode: Use,
+    /// The bytes.
+    pub bytes: Range<usize>,
+}
+
+impl Claim {
+    /// Whether one of two users has to wait for the other.
+    fn conflicts(&self, other: &Self) -> bool {
+        let start = self.bytes.start.max(other.bytes.start);
+        let overlaps = start < self.bytes.end.min(other.bytes.end);
+        let apart = self.user == User::Host || other.user != self.user;
+        apart && overlaps && self.mode.max(other.mode) == Use::Write
+    }
+}
+
+/// The current uses of one memory.
 #[derive(Debug, Default)]
 pub struct Access {
-    uses: Mutex<Vec<(User, Use)>>,
+    uses: Mutex<Vec<Claim>>,
     ended: Condvar,
 }
 
 impl Access {
-    /// Waits until `user` can use the allocation as `mode`, and records that it does.
-    pub fn begin(&self, user: User, mode: Use) {
-        let conflicts = |uses: &mut Vec<(User, Use)>| {
-            uses.iter().any(|&(other, other_mode)| {
-                (user == User::Host || other != user) && mode.max(other_mode) == Use::Write
-            })
+    /// Waits until all of `claims`, which don't wait for each other, can be used, and records that they are. All at once: who holds some
+    /// of a memory never waits for more of it here.
+    pub fn begin(&self, claims: &[Claim]) {
+        let conflicts = |uses: &mut Vec<Claim>| {
+            let mut uses = uses.iter();
+            uses.any(|held| claims.iter().any(|claim| claim.conflicts(held)))
         };
         let mut held = self
             .ended
             .wait_while(self.lock(), conflicts)
             .unwrap_or_else(PoisonError::into_inner);
-        held.push((user, mode));
+        held.extend_from_slice(claims);
     }
 
-    /// Ends a use that [`begin`](Self::begin) recorded.
-    pub fn end(&self, user: User, mode: Use) {
+    /// Ends a use that [`begin`](Self::begin) recorded, and no other: equal ones are as good as each other.
+    pub fn end(&self, claim: &Claim) {
         let mut held = self.lock();
-        if let Some(at) = held.iter().position(|&h| h == (user, mode)) {
+        if let Some(at) = held.iter().position(|held| held == claim) {
             held.swap_remove(at);
         }
         self.ended.notify_all();
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<(User, Use)>> {
+    fn lock(&self) -> MutexGuard<'_, Vec<Claim>> {
         self.uses.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -66,30 +90,40 @@ impl Access {
 #[cfg(test)]
 mod tests {
     use std::{
+        slice,
         sync::{Arc, mpsc},
         thread,
         time::Duration,
     };
 
     use super::{
-        Access,
+        Access, Claim,
         Use::{self, Read, Write},
         User, unique_id,
     };
 
+    const fn claim(user: User, mode: Use, start: usize, end: usize) -> Claim {
+        let bytes = start..end;
+        Claim { user, mode, bytes }
+    }
+
     /// Whether `user` can begin while `held` is in use, and that it can once that has ended.
-    fn passes(held: (User, Use), (user, mode): (User, Use)) -> bool {
+    fn passes((held, held_mode): (User, Use), (user, mode): (User, Use)) -> bool {
+        passes_at(&claim(held, held_mode, 0, 8), claim(user, mode, 0, 8))
+    }
+
+    fn passes_at(held: &Claim, asked: Claim) -> bool {
         let access = Arc::new(Access::default());
-        access.begin(held.0, held.1);
+        access.begin(slice::from_ref(held));
         let (tell, told) = mpsc::channel();
         let other = Arc::clone(&access);
         let waiter = thread::spawn(move || {
-            other.begin(user, mode);
+            other.begin(slice::from_ref(&asked));
             tell.send(()).unwrap();
-            other.end(user, mode);
+            other.end(&asked);
         });
         let passed = told.recv_timeout(Duration::from_millis(50)).is_ok();
-        access.end(held.0, held.1);
+        access.end(held);
         waiter.join().unwrap();
         assert!(access.lock().is_empty());
         passed
@@ -117,19 +151,72 @@ mod tests {
     #[test]
     fn a_use_lasts_until_it_has_ended_as_often_as_it_began() {
         let access = Arc::new(Access::default());
-        let queue = User::Queue(unique_id());
-        access.begin(queue, Read);
-        access.begin(queue, Read);
-        access.end(queue, Read);
+        let held = claim(User::Queue(unique_id()), Read, 0, 8);
+        access.begin(slice::from_ref(&held));
+        access.begin(slice::from_ref(&held));
+        access.end(&held);
         let (tell, told) = mpsc::channel();
         let other = Arc::clone(&access);
         let writer = thread::spawn(move || {
-            other.begin(User::Host, Write);
+            other.begin(&[claim(User::Host, Write, 0, 8)]);
             tell.send(()).unwrap();
         });
         assert!(told.recv_timeout(Duration::from_millis(50)).is_err());
-        access.end(queue, Read);
+        access.end(&held);
         writer.join().unwrap();
         told.recv().unwrap();
+    }
+
+    /// Only bytes that both use count.
+    #[test]
+    fn uses_of_other_bytes_do_not_wait() {
+        let queues = [(); 2].map(|()| User::Queue(unique_id()));
+        for other in [queues[1], User::Host] {
+            let held = claim(queues[0], Write, 4, 8);
+            for (start, end) in [(0, 4), (8, 12), (5, 5)] {
+                assert!(passes_at(&held, claim(other, Write, start, end)));
+            }
+            for (start, end) in [(0, 5), (7, 12), (5, 6), (0, 12)] {
+                assert!(!passes_at(&held, claim(other, Read, start, end)));
+            }
+        }
+    }
+
+    /// Two that ask for the same ranges in opposite order don't wait for each other.
+    #[test]
+    fn ranges_are_taken_at_once() {
+        let access = Arc::new(Access::default());
+        let threads = [false, true].map(|backwards| {
+            let access = Arc::clone(&access);
+            thread::spawn(move || {
+                let user = User::Queue(unique_id());
+                let mut claims = [claim(user, Write, 0, 4), claim(user, Write, 4, 8)];
+                if backwards {
+                    claims.reverse();
+                }
+                for _ in 0..200 {
+                    access.begin(&claims);
+                    for claim in &claims {
+                        access.end(claim);
+                    }
+                }
+            })
+        });
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert!(access.lock().is_empty());
+    }
+
+    /// Of two uses by one queue, ending one leaves the other.
+    #[test]
+    fn a_use_that_ends_leaves_the_others() {
+        let access = Access::default();
+        let queue = User::Queue(unique_id());
+        let (one, two) = (claim(queue, Write, 0, 4), claim(queue, Write, 2, 6));
+        access.begin(slice::from_ref(&one));
+        access.begin(slice::from_ref(&two));
+        access.end(&one);
+        assert_eq!(*access.lock(), [two]);
     }
 }

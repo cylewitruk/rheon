@@ -67,12 +67,10 @@ impl Found {
     /// The buffers of `leases`, which are loaded.
     #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
     pub fn new(leases: Vec<Lease<Backend>>) -> Self {
-        let held = leases.iter().map(|lease| {
-            let allocation = Arc::clone(&lease.buffer().0);
-            Grant::new(allocation, User::Host, Use::Read)
-        });
+        let held = leases.iter();
+        let held = held.map(|lease| (Arc::clone(&lease.buffer().0), Use::Read));
         Self {
-            held: held.collect(),
+            held: Grant::all(User::Host, held.collect()),
             _leases: leases,
         }
     }
@@ -238,7 +236,7 @@ impl Dispatch {
     pub fn uses(&self) -> Vec<(&Arc<Allocation>, Use)> {
         let views = self.views();
         views
-            .map(|(view, mode)| (view.allocation(), mode))
+            .flat_map(|(view, mode)| view.allocations().map(move |of| (of, mode)))
             .collect()
     }
 
@@ -251,7 +249,7 @@ impl Dispatch {
     pub fn spans(&self) -> Vec<Span> {
         self.views()
             .map(|(view, mode)| Span {
-                allocation: view.allocation().id(),
+                memory: view.allocation().memory_id(),
                 bytes: view.bytes(),
                 mode,
             })
@@ -271,7 +269,7 @@ impl Dispatch {
     ) {
         let reached = dispatches.iter().flat_map(|d| &d.arguments.reached);
         let reached: BTreeMap<_, _> = reached
-            .map(|view| (view.allocation().id(), view.allocation()))
+            .map(|view| (view.allocation().memory_id(), view.allocation()))
             .collect();
         for allocation in reached.values() {
             let buffer = ProtocolObject::from_ref(allocation.metal());

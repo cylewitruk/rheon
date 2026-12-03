@@ -8,23 +8,26 @@ use std::{
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLBuffer, MTLDevice as _, MTLResource as _, MTLResourceOptions};
-use rheon_core::{DType, Error, Result, TensorDesc};
+use rheon_core::{DType, Error, Result, TensorDesc, host::Reach};
 
 use crate::{
     Backend,
-    access::{self, Access, Use, User},
+    access::{self, Access, Claim, Use, User},
+    byte_len,
     freed::Freed,
     ready::Ready,
 };
 
+/// What Metal copies, and binds, whole.
+pub const WORD: usize = 4;
+
 /// One Metal buffer and who uses it.
 #[derive(Debug)]
-pub struct Allocation {
+struct Memory {
     id: u64,
-    /// Bytes asked for. The Metal buffer may be longer; see [`padded`](Self::padded).
-    len: usize,
     raw: Raw,
     access: Access,
+    reach: Reach,
     /// Where the buffer goes.
     freed: Arc<Freed<Raw>>,
     ready: Arc<Ready>,
@@ -32,47 +35,142 @@ pub struct Allocation {
     is_ready: AtomicBool,
 }
 
-impl Allocation {
-    /// Allocates `len` zeroed bytes.
-    pub fn new(backend: &Backend, len: usize) -> Result<Self> {
+impl Memory {
+    /// A memory of `len` bytes, the first of which are `zeroed`.
+    fn new(backend: &Backend, len: usize, zeroed: usize) -> Result<Self> {
         let device = &backend.device;
         let failed = || Error::Backend(format!("can't allocate {len} bytes"));
-        let padded = padded(len)
-            .filter(|&padded| padded <= device.maxBufferLength())
-            .ok_or_else(failed)?;
-        let raw = if let Some(raw) = backend.freed.take(padded) {
+        if len > device.maxBufferLength() {
+            return Err(failed());
+        }
+        let raw = if let Some(raw) = backend.freed.take(len) {
             raw
         } else {
             let options = MTLResourceOptions::StorageModeShared;
-            let raw = device.newBufferWithLength_options(padded, options);
+            let raw = device.newBufferWithLength_options(len, options);
             Raw(raw.ok_or_else(failed)?)
         };
-        let allocation = Self {
+        let start = raw.0.contents().cast::<u8>();
+        // SAFETY: shared memory of `len` bytes, which no one else has yet.
+        unsafe { ptr::write_bytes(start.as_ptr(), 0, zeroed.min(len)) };
+        Ok(Self {
             id: access::unique_id(),
-            len,
             raw,
             access: Access::default(),
+            reach: Reach::new(len),
             freed: Arc::clone(&backend.freed),
             ready: Arc::clone(&backend.ready),
             is_ready: AtomicBool::default(),
+        })
+    }
+
+    fn keep_ready(changes: &[(&Self, bool)]) {
+        for of_one in changes.chunk_by(|(a, _), (b, _)| Arc::ptr_eq(&a.ready, &b.ready)) {
+            let changes = of_one.iter();
+            let changes = changes.map(|(of, wanted)| (&*of.raw.0, &of.is_ready, *wanted));
+            of_one[0].0.ready.change(changes);
+        }
+    }
+}
+
+/// Neither a handle nor a [`Grant`] is left, so nothing uses the memory any more.
+impl Drop for Memory {
+    fn drop(&mut self) {
+        Self::keep_ready(&[(&*self, false)]);
+        let cost = self.raw.0.allocatedSize();
+        self.freed.keep(self.raw.0.length(), cost, self.raw.clone());
+    }
+}
+
+/// Bytes of a memory: all, or a part that has others beside it.
+#[derive(Debug)]
+pub struct Allocation {
+    id: u64,
+    memory: Arc<Memory>,
+    start: usize,
+    /// Bytes asked for. There may be more; see [`padded`](Self::padded).
+    len: usize,
+}
+
+impl Allocation {
+    /// Allocates `len` zeroed bytes, in a memory of their own.
+    pub fn new(backend: &Backend, len: usize) -> Result<Self> {
+        Self::with_room(backend, len, 0)
+    }
+
+    /// The same, with room for `room` more bytes behind them, which hold anything.
+    pub fn with_room(backend: &Backend, len: usize, room: usize) -> Result<Self> {
+        let failed = || Error::Backend(format!("can't allocate {len} and {room} bytes"));
+        let own = padded(len).ok_or_else(failed)?;
+        let all = own.checked_add(room).and_then(padded).ok_or_else(failed)?;
+        let memory = Memory::new(backend, all, own)?;
+        memory.reach.add(own);
+        Ok(Self {
+            id: access::unique_id(),
+            memory: Arc::new(memory),
+            start: 0,
+            len,
+        })
+    }
+
+    /// `len` bytes right behind these, if nothing else is there. They hold anything. Only whole words can be.
+    pub fn after(&self, len: usize) -> Option<Self> {
+        if !self.len.is_multiple_of(WORD) || !len.is_multiple_of(WORD) {
+            return None;
+        }
+        let start = self.start + self.len;
+        // Metal's empty buffers have a word.
+        (self.len > 0 && len > 0).then_some(())?;
+        self.memory.reach.add_after(start, len)?;
+        Some(Self {
+            id: access::unique_id(),
+            memory: Arc::clone(&self.memory),
+            start,
+            len,
+        })
+    }
+
+    /// The first `bytes` of `last`, with what `before` has before it, as one. `None` if they aren't next to each other, or can't be cut
+    /// there.
+    pub fn joined(before: Option<&Self>, last: &Self, bytes: usize) -> Option<Self> {
+        let whole = bytes == last.len;
+        if bytes > last.len || (!whole && !bytes.is_multiple_of(WORD)) || bytes == 0 {
+            return None;
+        }
+        let start = match before {
+            Some(before) if !before.precedes(last) => return None,
+            Some(before) => before.start,
+            None => last.start,
         };
-        let start = allocation.raw.0.contents().cast::<u8>();
-        // SAFETY: shared memory of `padded` bytes, which no one else has yet.
-        unsafe { ptr::write_bytes(start.as_ptr(), 0, padded) };
-        Ok(allocation)
+        let len = last.start + bytes - start;
+        let joined = Self {
+            id: access::unique_id(),
+            memory: Arc::clone(&last.memory),
+            start,
+            len,
+        };
+        joined.memory.reach.add(joined.end());
+        Some(joined)
+    }
+
+    /// Whether `next` is right behind these bytes.
+    pub fn precedes(&self, next: &Self) -> bool {
+        Arc::ptr_eq(&self.memory, &next.memory) && self.start + self.len == next.start
     }
 
     /// Allocates a zeroed tensor.
     pub fn for_desc(backend: &Backend, desc: &TensorDesc) -> Result<Self> {
-        let len = desc
-            .checked_byte_len()
-            .ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))?;
-        Self::new(backend, len)
+        Self::new(backend, byte_len(desc)?)
     }
 
-    /// Orders allocations, so that several can be taken without deadlock.
+    /// Tells these bytes from others.
     pub const fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Tells the memory from others, and orders them, so that several can be taken without deadlock.
+    pub fn memory_id(&self) -> u64 {
+        self.memory.id
     }
 
     /// Size in bytes.
@@ -80,37 +178,57 @@ impl Allocation {
         self.len
     }
 
-    /// Size of the Metal buffer in bytes.
+    /// Where they start in the Metal buffer.
+    pub const fn start(&self) -> usize {
+        self.start
+    }
+
+    /// Bytes that are theirs alone.
     pub fn padded(&self) -> usize {
-        self.raw.0.length()
+        self.len.max(1).next_multiple_of(WORD)
+    }
+
+    fn end(&self) -> usize {
+        self.start + self.padded()
     }
 
     /// The Metal buffer, for encoding. Its contents may only be used by work that holds a [`Grant`].
     pub fn metal(&self) -> &ProtocolObject<dyn MTLBuffer> {
-        &self.raw.0
+        &self.memory.raw.0
     }
 
-    /// Keeps buffers ready for the GPU, or no longer: each with whether, one after another.
+    /// Keeps the memories of buffers ready for the GPU, or no longer: each with whether, one after another.
     pub fn keep_ready(changes: &[(&Self, bool)]) {
-        for of_one in changes.chunk_by(|(a, _), (b, _)| Arc::ptr_eq(&a.ready, &b.ready)) {
-            let changes = of_one.iter();
-            let changes = changes.map(|(of, wanted)| (of.metal(), &of.is_ready, *wanted));
-            of_one[0].0.ready.change(changes);
-        }
+        let changes: Vec<_> = changes
+            .iter()
+            .map(|(of, wanted)| (&*of.memory, *wanted))
+            .collect();
+        Memory::keep_ready(&changes);
     }
 
     /// Where the GPU has the buffer, for launches that [reach](crate::dispatch::Arguments::reached) it.
     #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
     pub fn address(&self) -> u64 {
-        self.raw.0.gpuAddress()
+        self.memory.raw.0.gpuAddress() + self.start as u64
+    }
+
+    /// The use of all of them by `user`.
+    pub fn claim(&self, user: User, mode: Use) -> Claim {
+        let bytes = self.start..self.end();
+        Claim { user, mode, bytes }
+    }
+
+    fn contents(&self) -> ptr::NonNull<u8> {
+        let start = self.memory.raw.0.contents().cast::<u8>();
+        // SAFETY: the bytes are within the Metal buffer.
+        unsafe { start.add(self.start) }
     }
 
     /// The contents, once no submitted work writes them.
     pub fn read(&self) -> Vec<u8> {
         let _held = Held::new(self, Use::Read);
-        let start = self.raw.0.contents().cast::<u8>();
         // SAFETY: shared memory of at least `len` initialized bytes, and the host's read access keeps writers out.
-        unsafe { slice::from_raw_parts(start.as_ptr(), self.len) }.to_vec()
+        unsafe { slice::from_raw_parts(self.contents().as_ptr(), self.len) }.to_vec()
     }
 
     /// Overwrites the bytes from `offset` on, once nothing uses the allocation. Fails, writing nothing, if they don't fit.
@@ -126,22 +244,20 @@ impl Allocation {
             )));
         }
         let _held = Held::new(self, Use::Write);
-        let start = self.raw.0.contents().cast::<u8>();
         // SAFETY: the range is within the buffer's shared memory, and the host's write access keeps everyone else out.
         // `bytes` can't overlap it: no reference to the memory leaves this type.
         unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), start.add(offset).as_ptr(), bytes.len());
+            let to = self.contents().add(offset);
+            ptr::copy_nonoverlapping(bytes.as_ptr(), to.as_ptr(), bytes.len());
         }
         Ok(())
     }
 }
 
-/// Neither a handle nor a [`Grant`] is left, so nothing uses the memory any more.
+/// Nothing uses them any more. What is behind them may be given out.
 impl Drop for Allocation {
     fn drop(&mut self) {
-        Self::keep_ready(&[(&*self, false)]);
-        let cost = self.raw.0.allocatedSize();
-        self.freed.keep(self.padded(), cost, self.raw.clone());
+        self.memory.reach.release(self.end());
     }
 }
 
@@ -149,6 +265,9 @@ impl Drop for Allocation {
 #[derive(Clone, Debug)]
 pub struct View {
     allocation: Arc<Allocation>,
+    /// What is read beyond it, if anything: it's right behind it.
+    next: Option<Arc<Allocation>>,
+    /// From the allocation's start.
     offset: usize,
     /// How many bytes are used, if that is known.
     len: Option<usize>,
@@ -160,6 +279,31 @@ impl View {
         &self.allocation
     }
 
+    /// What the view may use: its allocation, and the one behind it, if it reads that.
+    pub fn allocations(&self) -> impl Iterator<Item = &Arc<Allocation>> {
+        [&self.allocation].into_iter().chain(&self.next)
+    }
+
+    /// Bytes that are the view's, from its allocation's start.
+    fn held(&self) -> usize {
+        let next = self.next.as_ref().map_or(0, |next| next.len());
+        self.allocation.len() + next
+    }
+
+    /// `bytes` bytes of the view, and then `more` bytes of `next`, if those are right behind.
+    #[cfg_attr(not(feature = "attn"), allow(dead_code))]
+    pub fn joined(&self, bytes: usize, next: &Self, more: usize) -> Option<Self> {
+        let all = self.offset + bytes == self.allocation.len();
+        let follows = self.allocation.precedes(&next.allocation) && next.offset == 0;
+        let alone = self.next.is_none() && next.next.is_none();
+        (all && follows && alone && more <= next.allocation.len()).then(|| Self {
+            allocation: Arc::clone(&self.allocation),
+            next: Some(Arc::clone(&next.allocation)),
+            offset: self.offset,
+            len: Some(bytes + more),
+        })
+    }
+
     /// The view without its first `values` values of type `dtype`.
     ///
     /// # Panics
@@ -168,10 +312,7 @@ impl View {
     #[cfg_attr(not(feature = "moe"), allow(dead_code))]
     pub fn skip(mut self, dtype: DType, values: usize) -> Self {
         self.offset += values * dtype.size_bytes();
-        assert!(
-            self.offset <= self.allocation.len(),
-            "checked when recorded"
-        );
+        assert!(self.offset <= self.held(), "checked when recorded");
         // It may have been less.
         self.len = None;
         self
@@ -186,10 +327,7 @@ impl View {
     pub fn part(self, dtype: DType, skipped: usize, values: usize) -> Self {
         let mut part = self.skip(dtype, skipped);
         let len = values * dtype.size_bytes();
-        assert!(
-            len <= part.allocation.len() - part.offset,
-            "checked when recorded"
-        );
+        assert!(len <= part.held() - part.offset, "checked when recorded");
         part.len = Some(len);
         part
     }
@@ -199,22 +337,25 @@ impl View {
         self.len.is_some()
     }
 
-    /// The bytes of the allocation that may be used: all, if it isn't known.
+    /// The bytes of the memory that may be used: all of the view's, if it isn't known.
     pub fn bytes(&self) -> Range<usize> {
-        match self.len {
-            Some(len) => self.offset..self.offset + len,
-            None => 0..self.allocation.padded(),
+        let start = self.allocation.start();
+        match (self.len, &self.next) {
+            (Some(len), _) => self.offset()..self.offset() + len,
+            (None, Some(next)) => start..next.end(),
+            (None, None) => start..self.allocation.end(),
         }
     }
 
     /// Bytes `range` of the view on. Fails unless it holds them.
     pub fn range(&self, range: &Range<usize>) -> Result<Self> {
-        let held = self.allocation.len() - self.offset;
+        let held = self.held() - self.offset;
         if range.start > range.end || range.end > held {
             return Err(Error::Shape(format!("bytes {range:?} of {held}")));
         }
         Ok(Self {
             allocation: Arc::clone(&self.allocation),
+            next: self.next.clone(),
             offset: self.offset + range.start,
             len: None,
         })
@@ -226,9 +367,9 @@ impl View {
         self.allocation.address() + self.offset as u64
     }
 
-    /// Bytes before the view.
-    pub const fn offset(&self) -> usize {
-        self.offset
+    /// Bytes of the Metal buffer before the view.
+    pub fn offset(&self) -> usize {
+        self.allocation.start() + self.offset
     }
 }
 
@@ -237,6 +378,7 @@ impl From<Arc<Allocation>> for View {
     fn from(allocation: Arc<Allocation>) -> Self {
         Self {
             allocation,
+            next: None,
             offset: 0,
             len: None,
         }
@@ -245,22 +387,23 @@ impl From<Arc<Allocation>> for View {
 
 /// Size of the Metal buffer for `len` bytes, if it doesn't overflow: Metal has no empty buffers, and copies whole words.
 fn padded(len: usize) -> Option<usize> {
-    len.max(1).checked_next_multiple_of(4)
+    len.max(1).checked_next_multiple_of(WORD)
 }
 
 /// A host use of an allocation.
-struct Held<'a>(&'a Allocation, Use);
+struct Held<'a>(&'a Allocation, Claim);
 
 impl<'a> Held<'a> {
     fn new(allocation: &'a Allocation, mode: Use) -> Self {
-        allocation.access.begin(User::Host, mode);
-        Self(allocation, mode)
+        let claim = allocation.claim(User::Host, mode);
+        allocation.memory.access.begin(slice::from_ref(&claim));
+        Self(allocation, claim)
     }
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        self.0.access.end(User::Host, self.1);
+        self.0.memory.access.end(&self.1);
     }
 }
 
@@ -268,23 +411,29 @@ impl Drop for Held<'_> {
 #[derive(Debug)]
 pub struct Grant {
     allocation: Arc<Allocation>,
-    user: User,
-    mode: Use,
+    claim: Claim,
 }
 
 impl Grant {
-    /// Waits until `user` can use `allocation` as `mode`.
-    pub fn new(allocation: Arc<Allocation>, user: User, mode: Use) -> Self {
-        allocation.access.begin(user, mode);
-        Self {
-            allocation,
-            user,
-            mode,
+    /// Waits until `user` can use the allocations, each once, with its use. Those of a memory are taken at once, and memories in order.
+    pub fn all(user: User, wanted: Vec<(Arc<Allocation>, Use)>) -> Vec<Self> {
+        let grants = wanted.into_iter().map(|(allocation, mode)| {
+            let claim = allocation.claim(user, mode);
+            Self { allocation, claim }
+        });
+        let mut grants: Vec<_> = grants.collect();
+        grants.sort_by_key(|grant| grant.allocation.memory_id());
+        for of_one in grants.chunk_by(|a, b| a.allocation.memory_id() == b.allocation.memory_id()) {
+            let access = &of_one[0].allocation.memory.access;
+            if let [one] = of_one {
+                access.begin(slice::from_ref(&one.claim));
+            } else {
+                let claims: Vec<_> = of_one.iter().map(|grant| grant.claim.clone()).collect();
+                access.begin(&claims);
+            }
         }
+        grants
     }
-}
-
-impl Grant {
     /// The allocation.
     pub const fn allocation(&self) -> &Arc<Allocation> {
         &self.allocation
@@ -293,7 +442,7 @@ impl Grant {
 
 impl Drop for Grant {
     fn drop(&mut self) {
-        self.allocation.access.end(self.user, self.mode);
+        self.allocation.memory.access.end(&self.claim);
     }
 }
 
@@ -372,7 +521,7 @@ mod tests {
         let backend = Backend::new().unwrap();
         let new = |len| Allocation::new(&backend, len).unwrap();
         let first = new(64);
-        let cost = first.raw.0.allocatedSize();
+        let cost = first.metal().allocatedSize();
         drop(new(64));
         assert_eq!(backend.kept_bytes(), 0);
         backend.keep_freed(cost);

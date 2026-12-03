@@ -1100,7 +1100,7 @@ where
                     .into_iter()
                     .map(|view| match view {
                         LayerView::Delta(own) => Ok(own),
-                        LayerView::Latent { .. } => Err(mismatch(layer)),
+                        LayerView::Latent(_) => Err(mismatch(layer)),
                     })
                     .collect::<Result<Vec<_>>>()?;
                 b.delta_attention(
@@ -1118,12 +1118,10 @@ where
                 let mut sequences = views
                     .into_iter()
                     .map(|view| match view {
-                        LayerView::Latent {
-                            state: mut own,
-                            start,
-                            rows,
-                        } => {
-                            own.chunks = chunks(c, shape, start, rows);
+                        LayerView::Latent(view) => {
+                            let chunks = chunks(c, shape, view.start, view.rows);
+                            let mut own = view.record(b, cx.batch)?;
+                            own.chunks = chunks;
                             Ok(own)
                         }
                         LayerView::Delta(_) => Err(mismatch(layer)),

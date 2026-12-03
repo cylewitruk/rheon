@@ -79,6 +79,7 @@ dependencies = [
  "rheon-layers-moe",
  "rheon-layers-residual",
  "rheon-layers-ssm",
+ "rheon-states",
  "serde",
 ]
 
@@ -153,6 +154,14 @@ dependencies = [
 
 [[package]]
 name = "rheon-layers-ssm"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-layers-base",
+]
+
+[[package]]
+name = "rheon-states"
 version = "0.1.0"
 dependencies = [
  "rheon-core",

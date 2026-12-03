@@ -1,5 +1,8 @@
 //! Activation element types.
 
+#[cfg(feature = "attn")]
+use std::ops::Range;
+
 use half::bf16;
 use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 
@@ -48,10 +51,20 @@ impl Element {
 
     /// The values in `buffer`.
     pub fn read(self, buffer: &Buffer) -> Vec<f32> {
-        let bytes = buffer.lock();
+        self.decode(&buffer.lock())
+    }
+
+    /// The values `range` of those in `buffer`.
+    #[cfg(feature = "attn")]
+    pub fn read_part(self, buffer: &Buffer, range: Range<usize>) -> Vec<f32> {
+        let size = self.dtype().size_bytes();
+        self.decode(&buffer.lock()[range.start * size..range.end * size])
+    }
+
+    fn decode(self, bytes: &[u8]) -> Vec<f32> {
         match self {
-            Self::F32 => decode(&bytes, f32::from_le_bytes),
-            Self::Bf16 => decode(&bytes, |b| bf16::from_le_bytes(b).to_f32()),
+            Self::F32 => decode(bytes, f32::from_le_bytes),
+            Self::Bf16 => decode(bytes, |b| bf16::from_le_bytes(b).to_f32()),
         }
     }
 

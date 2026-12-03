@@ -160,7 +160,7 @@ impl<B: Backend, S: State<B>> SequenceState for States<B, S> {
         })
     }
 
-    fn settled(step: &Self::Pending) -> bool {
+    fn settled(step: &Self::Pending, _: usize) -> bool {
         !step.buffers().any(B::Buffer::in_use)
     }
 

@@ -3,10 +3,10 @@
 use std::{fmt, sync::Arc};
 
 use rheon_core::{
-    DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _, Layout, QuantFormat,
+    CacheRows, DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _, Layout, QuantFormat,
     RecordPart, Result, TensorDesc, TensorView, WeightArithmetic, backend::DeviceBuffer as _,
 };
-use rheon_layers_base::{Add, ExactLinear, NormParams, RmsNorm};
+use rheon_layers_base::{Add, CopyRows, ExactLinear, NormParams, RmsNorm};
 
 #[cfg(feature = "quant-mlx")]
 use crate::affine::{self, Quantized};
@@ -15,7 +15,7 @@ use crate::{
     access::Use,
     dispatch::{Arguments, Dispatch, Grid},
     kernels::{Family, Kernel},
-    memory::{Allocation, View},
+    memory::{Allocation, View, WORD},
     queue::{Check, Command, Step},
 };
 
@@ -668,6 +668,48 @@ pub fn embed_rows(
         }
         #[cfg(feature = "quant-mlx")]
         Kind::Quantized(matrix) => affine::embed(backend, batch, dtype, matrix, tokens, out),
+    }
+}
+
+/// Of rows of whole words.
+impl CopyRows for Backend {
+    fn copy_rows(
+        &self,
+        batch: &mut Batch,
+        width: usize,
+        from: &[CacheRows<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        if !width.is_multiple_of(WORD) {
+            return Err(Error::Unsupported("copies of rows of odd sizes on Metal"));
+        }
+        let mut copies = Vec::with_capacity(from.len());
+        let mut at = 0_usize;
+        for rows in from.iter().filter(|rows| rows.rows > 0) {
+            let held = rows.buffer.byte_len();
+            let range = rows
+                .start
+                .checked_mul(width)
+                .zip(rows.rows.checked_mul(width));
+            let range =
+                range.filter(|(start, len)| start.checked_add(*len).is_some_and(|end| end <= held));
+            let (start, len) = range.ok_or_else(|| {
+                Error::Shape(format!("rows {} + {} of a buffer", rows.start, rows.rows))
+            })?;
+            copies.push(Step::Run(Command::Copy {
+                from: Arc::clone(&rows.buffer.0),
+                from_at: start,
+                to: Arc::clone(&out.0),
+                to_at: at,
+                len,
+            }));
+            at = at.saturating_add(len);
+        }
+        if at != out.byte_len() {
+            return Err(Error::Shape(format!("{at} bytes into {}", out.byte_len())));
+        }
+        batch.steps.extend(copies);
+        Ok(())
     }
 }
 
