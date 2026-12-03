@@ -32,6 +32,7 @@ use crate::{
     dispatch::Dispatch,
     memory::{Allocation, Grant},
     order::{Order, Owner},
+    ready::Ready,
     unwind,
 };
 
@@ -243,11 +244,13 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Opens a command queue on `device` and starts its worker. If `notes`, it notes when the GPU runs what it's given.
-pub fn spawn(device: &ProtocolObject<dyn MTLDevice>, notes: bool) -> Result<Queue> {
+/// Opens a command queue on `device`, which what is `ready` is kept ready for, and starts its worker. If `notes`, it notes when the GPU
+/// runs what it's given.
+pub fn spawn(device: &ProtocolObject<dyn MTLDevice>, ready: &Ready, notes: bool) -> Result<Queue> {
     let metal = device
         .newCommandQueue()
         .ok_or_else(|| Error::Backend("no Metal command queue".into()))?;
+    ready.tell(&metal);
     let times = notes.then(Times::default);
     let worker = Worker {
         metal,

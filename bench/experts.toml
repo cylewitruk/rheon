@@ -6,7 +6,7 @@
 # It uses the GPU, and makes 3.8 GiB of inputs (`run.inputs` says where). Nothing else should use the machine, and the display should
 # be off: a screen saver counts as well. A pilot comes first: each engine against itself, with a few blocks.
 #
-#     --set run.blocks=4 --set 'compare=[["rheon","rheon"],["mlx-graph","mlx-graph"],["mlx-host","mlx-host"]]'
+#     --set run.blocks=4 --set 'compare=[["rheon","rheon"],["rheon-kept","rheon-kept"],["mlx-graph","mlx-graph"],["mlx-host","mlx-host"]]'
 
 compare = [["rheon", "rheon"], ["mlx-graph", "mlx-graph"], ["mlx-graph", "rheon"], ["mlx-graph", "rheon-kept"], ["mlx-host", "rheon"]]
 

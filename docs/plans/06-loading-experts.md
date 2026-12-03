@@ -81,7 +81,28 @@ A large chunk may use most experts of a layer. How many is measured. If it is mo
 
 ### What to keep (10), and guesses (9)
 
-- A rule is told what was used and loaded, and names the next expert to drop among those nothing uses. Same input, same answer. Three are known: least recently used, most used in this phase, least stale.
+- A rule is told what was used, and names the next expert to drop among those nothing uses. Same input, same answer. Three are known: least recently used, most used in this phase, least stale. A store takes any (`Keep`).
+- **Built:**
+
+  | Rule | Drops |
+  | ---- | ---- |
+  | `Recent` | The least recently used |
+  | `Faded` | The least used, as uses fade. There are two counts, a fast one and a slow one, and their weighted mean counts |
+  | `Popular`, around either | As that one, but a group stays: the most used experts of all layers, chosen now and then, up to a number or bytes. A newcomer has to be clearly more popular to take a place. One of the group goes only if nothing else can. If that is set, the group's memory is [kept ready](19-metal-launches.md#memory-that-is-kept-ready) |
+
+  A step of a layer is a request of it that isn't a guess. A store can't tell the parts of a prompt that takes several requests of a layer, so there uses fade faster.
+
+- **Replayed** on one session of 698 tokens, three topics, decoding only, with room for 13 to 48% of the experts that were used. Settings were chosen before the third topic, which is what counts here.
+
+  | Rule | Loads, next to least recently used |
+  | ---- | ---- |
+  | `Faded`, half after 3 and 24 steps, the slow count times ½ | **5 to 12% fewer**, but 1% more with room for 48% on a host that owns less than half |
+  | `Popular` around `Faded`, up to half the room | As many as without the group, to a tenth of a percent |
+  | `Popular` around `Recent`, three quarters of the room | 3 to 10% fewer, nothing with room for 48% |
+  | Learned from how often experts came back, by age and count | 6 to 13% fewer, and worse at first. Not built |
+  | Knowing the future | 48 to 60% fewer |
+
+  A long memory, or a group of nearly all the room, can load more than least recently used. Nothing is a default yet: one session isn't enough, and loads aren't waits.
 - Guesses start simple: the last token's experts, and the model's own router on an earlier state. Making a guess costs time too, and that is counted. A trained guesser is built only if replay says it would pay.
 - How many guesses may be on the way goes down when they are wrong.
 

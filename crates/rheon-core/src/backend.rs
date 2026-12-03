@@ -34,6 +34,9 @@ pub trait Backend: Send + Sync + Sized + 'static {
     fn upload(&self, tensor: &TensorView<'_>) -> Result<Self::Buffer>;
     /// Creates a command queue.
     fn new_queue(&self) -> Result<Self::Queue>;
+    /// Asks for buffers' memory to be kept where the device can use it at once, or no longer: each with whether. Only a hint: it
+    /// never changes an answer, and a backend without such memory does nothing.
+    fn keep_ready(&self, _changes: &[(&Self::Buffer, bool)]) {}
     /// Creates a completion resolved from the host, with its single producer.
     fn host_completion(&self) -> Result<(Self::Signal, Self::Completion)>;
 }
