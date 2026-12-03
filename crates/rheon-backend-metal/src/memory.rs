@@ -393,33 +393,37 @@ mod tests {
     fn memory_is_ready_while_it_is_wanted() {
         let backend = Backend::new().unwrap();
         backend.keep_freed(1 << 20);
-        let count = || backend.ready.count();
+        // A virtual GPU has no set, and asking does nothing there.
+        let has = backend.ready.count().is_some();
+        let of = |backend: &Backend| backend.ready.count().unwrap_or(0);
+        let count = || of(&backend);
+        let want = |ready: usize| if has { ready } else { 0 };
         let [one, two] = [64, 64].map(|len| Allocation::new(&backend, len).unwrap());
-        assert_eq!(count(), 0);
+        assert_eq!(count(), want(0));
         let keep = Allocation::keep_ready;
         keep(&[(&one, true), (&one, true), (&two, true)]);
-        assert_eq!(count(), 2);
+        assert_eq!(count(), want(2));
         keep(&[(&one, true), (&two, false)]);
         keep(&[(&two, false)]);
-        assert_eq!(count(), 1);
+        assert_eq!(count(), want(1));
         drop(one);
-        assert_eq!(count(), 0);
+        assert_eq!(count(), want(0));
         let again = Allocation::new(&backend, 64).unwrap();
-        assert_eq!(count(), 0);
+        assert_eq!(count(), want(0));
         keep(&[(&again, true)]);
-        assert_eq!(count(), 1);
+        assert_eq!(count(), want(1));
         // The last one counts.
         keep(&[(&again, false), (&again, true), (&two, true), (&two, false)]);
-        assert_eq!(count(), 1);
+        assert_eq!(count(), want(1));
         keep(&[(&again, true), (&again, false)]);
-        assert_eq!(count(), 0);
+        assert_eq!(count(), want(0));
         // Each backend has its own.
         let other = Backend::new().unwrap();
         let theirs = Allocation::new(&other, 64).unwrap();
         keep(&[(&again, true), (&theirs, true), (&two, true)]);
-        assert_eq!((count(), other.ready.count()), (2, 1));
+        assert_eq!((count(), of(&other)), (want(2), want(1)));
         drop((theirs, again));
-        assert_eq!((count(), other.ready.count()), (1, 0));
+        assert_eq!((count(), of(&other)), (want(1), want(0)));
     }
 
     /// Whoever comes last decides, and a buffer that is gone isn't in the set.
@@ -437,11 +441,13 @@ mod tests {
                 });
             }
         });
-        assert!(backend.ready.count() < 2);
+        // Unless it's a virtual GPU, which has no set.
+        let count = || backend.ready.count();
+        assert!(count().is_none_or(|ready| ready < 2));
         Allocation::keep_ready(&[(&one, true)]);
-        assert_eq!(backend.ready.count(), 1);
+        assert!(count().is_none_or(|ready| ready == 1), "{:?}", count());
         drop(one);
-        assert_eq!(backend.ready.count(), 0);
+        assert!(count().is_none_or(|ready| ready == 0), "{:?}", count());
     }
 
     #[test]

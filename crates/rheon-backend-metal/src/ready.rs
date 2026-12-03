@@ -84,9 +84,9 @@ impl Ready {
         }
     }
 
-    /// How many buffers are kept ready.
+    /// How many buffers are kept ready, where any can be.
     #[cfg(test)]
-    pub fn count(&self) -> usize {
-        self.set().map_or(0, |set| set.0.allocationCount())
+    pub fn count(&self) -> Option<usize> {
+        self.set().map(|set| set.0.allocationCount())
     }
 }
