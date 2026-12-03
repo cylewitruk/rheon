@@ -39,6 +39,7 @@ fn params() -> [SwigluParams; 2] {
         hidden: HIDDEN,
         intermediate: INTER,
         clamp,
+        stacked: false,
     })
 }
 
@@ -644,6 +645,7 @@ mod quantized {
             hidden: WIDE,
             intermediate: WIDE,
             clamp,
+            stacked: false,
         })
     }
 

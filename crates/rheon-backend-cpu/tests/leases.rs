@@ -90,6 +90,7 @@ fn queued_reader_pins_the_slot_after_its_lease_drops() {
         hidden: 2,
         intermediate: 1,
         clamp: None,
+        stacked: false,
     };
     let route = Routing {
         rows: vec![RouteRow {

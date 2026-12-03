@@ -15,9 +15,22 @@ changes an answer. In `quantized.h`:
 - `qvm_impl`, with inputs that aren't a multiple of 32, gives lanes without an input uninitialized weights, then multiplies
   them by zero. Now they start at zero.
 
+- `qmv_impl` and `qmv_fast_impl` form pointers past the data, for lanes without an input and after the last. Now lanes keep their row's pointers,
+  and add their place where they read (`LANES` in `src/kernels.rs`).
+
 In `gemv.h`:
 
 - Both kernels move a partial tile of outputs back and store all of it. Now each output has one writer.
 - `GEMVKernel` adds across SIMD groups after a barrier that only some threads reach, and that doesn't cover the memory they
   share. Now all threads reach it, and it does.
 - `GEMVTKernel` has a barrier in its loop, for speed, that a partial group skips. Now it has none.
+
+In `loader.h`, `quantized.h` and `mma.h`:
+
+- `BlockLoader`, `QuantizedBlockLoader` and `store_result_safe` form pointers past the data in a short tile, for lanes that then
+  do nothing. Now they keep the base pointer and an index, and use it in range.
+
+In `steel_gemm_fused.h`, the arguments for adding to another matrix are only read where they exist.
+
+The router's scores, and the gate of a pooled index, use `gemv_t` with its matrix's rows and columns exchanged (`exchange` in `src/kernels.rs`): the same terms
+in the same order, from other addresses.

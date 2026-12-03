@@ -65,8 +65,13 @@ impl Arguments {
     }
 
     /// Adds a constant, as its bytes.
-    pub fn constant<const N: usize>(mut self, index: usize, bytes: [u8; N]) -> Self {
-        self.constants.push((index, bytes.into()));
+    pub fn constant<const N: usize>(self, index: usize, bytes: [u8; N]) -> Self {
+        self.bytes(index, bytes.into())
+    }
+
+    /// Adds a constant of any size, as its bytes.
+    pub fn bytes(mut self, index: usize, bytes: Vec<u8>) -> Self {
+        self.constants.push((index, bytes));
         self
     }
 }

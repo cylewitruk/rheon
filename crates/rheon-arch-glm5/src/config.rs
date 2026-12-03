@@ -79,13 +79,14 @@ impl Config {
         }
     }
 
-    /// A SwiGLU of the model, `intermediate` wide between its projections.
+    /// A SwiGLU of the model, `intermediate` wide between its projections, whose gate and up are separate products.
     pub const fn swiglu(&self, intermediate: usize) -> SwigluParams {
         SwigluParams {
             dtype: self.dtype,
             hidden: self.hidden,
             intermediate,
             clamp: self.clamp,
+            stacked: false,
         }
     }
 

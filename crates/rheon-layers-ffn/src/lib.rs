@@ -20,6 +20,9 @@ pub struct SwigluParams {
     /// Limit on the activation's inputs, rounded to `T`, if any: the gate is capped at it, and the up projection is
     /// kept between its negative and itself. A config that writes "no limit" as zero maps it to `None`.
     pub clamp: Option<f32>,
+    /// Whether gate and up are one product of both widths, as a reference may compute them. How a backend groups a product's
+    /// terms may depend on it.
+    pub stacked: bool,
 }
 
 impl SwigluParams {

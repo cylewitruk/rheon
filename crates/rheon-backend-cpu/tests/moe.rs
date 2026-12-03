@@ -21,6 +21,7 @@ const PARAMS: SwigluParams = SwigluParams {
     hidden: 2,
     intermediate: 1,
     clamp: None,
+    stacked: false,
 };
 
 fn silu(v: f32) -> f32 {

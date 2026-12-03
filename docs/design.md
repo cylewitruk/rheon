@@ -4,7 +4,7 @@ Status: draft, revised 2026-12-02: rheon is a hardware- and model-agnostic engin
 verified against a reference prototype by comparing outputs for the same inputs. Phase 0 (workspace scaffold) is
 implemented. Phase 2 is under way: the core contracts, the layer families, `arch-glm5`, on-demand experts and the CPU
 backend are in place, tested on small made-up models. A real checkpoint hasn't been run yet. The Metal
-backend has its memory, queues and the `base` families (pieces 1 to 3 of its [build order](#build-order)).
+backend has its memory, queues, and the `base`, `ffn`, `moe`, `ssm` and `attn` families (pieces 1 to 5 of its [build order](#build-order)).
 
 ## Goals
 
@@ -377,20 +377,23 @@ mode is the architecture's contract, and fixtures cover a crossing chunk and the
   `T`, is the softmax over the block (gate plus a learned offset per position) of its index keys, computed in `f32`.
 - The row's index query is `T(iq · RmsNorm(q_a · x))`; its head weights are
   `T(T(iw · x) · T((index heads · index dim)^-1/2))`.
-  A block's score is `T(Σ_h T(w_h · relu(T(q_h · pooled))))`, the sum in `f32`.
+  A block's score is `Σ_h T(w_h · relu(T(q_h · pooled)))`, in an order that is part of the
+  contract. Heads are added in lanes, 8 (or all, if fewer) under 32 heads and 32 from there: lane `l` adds heads `l`, `l + 8` (or 32)
+  and so on, and every partial sum is rounded to `T`. Then 8 lanes are added one after another, rounded each time, and 32 as one sum in `f32`,
+  neighbours first, rounded once. `relu` keeps NaN.
 - The row reads the best `topk / p` of its `⌊n / p⌋` complete blocks, plus the unfinished tail of `n mod p` positions
   when configured.
-- Which of two tied blocks wins and the order the chosen keys are summed in aren't part of the family's contract yet;
-  the CPU backend takes the lower block and reads ascending positions. Fixtures settle both before an exact form claims
-  them.
+- A better block has a higher score, and the lower block wins a tie. Both zeros are equal, and NaN is worse than every number. The
+  chosen keys are read best block first, each block's positions ascending, then the tail. MLX's `argpartition` gives this order on the GPU
+  tested: it sorts negated scores, and equal ones keep their order.
 
 **Delta attention (`layers-ssm`).** `DeltaAttention<Q>: Linear<Q>`: KDA. Per sequence, starting at zero: a window of the
 last `taps - 1` projected rows, in `T`, and an `[H, value, key]` state in `f32`. For each row, in sequence order:
 
 - Project to `q`, `k`, `v`, two low-rank inputs (`f_a`, `g_a`) and `b`. A causal depthwise convolution over the window
   sums in `f32` in tap order, then `T(silu)`.
-- `q` and `k` are RMS-normalized without weights with epsilon `1e-6 / D` (not the norms' own), times `1/D` and `D^-1/2`,
-  then rounded to `T`.
+- `q` and `k` are divided by their length: `k = T(k · r)` and `q = T((q · r) · D^-1/2)`, for `r = (Σ x² + 1e-6)^-1/2`. A reference
+  may compute the same with an RMS norm, in prompt chunks for example. That isn't declared yet.
 - `g = exp(bound · sigmoid(A · (T(f_b · f_a) + bias)))` stays in `f32`, one value per head and key position.
   `beta = T(sigmoid(b))`, one value per head.
 - `state ·= g` along the key axis; `error = (v - state · k) · beta`; `state += error ⊗ k`; `y = T(state · q)`.
@@ -925,7 +928,7 @@ Each piece ends with fixtures that its outputs must match, then review. Later pi
 | 2 | `Linear<Affine>` for quantized matrices, both directions, stored and rounded weights | Raw output bytes equal MLX's on the same GPU |
 | 3 | Unquantized matrices, embedding, addition, RMS norm (the rest of `base`) | The same |
 | 4 | `ffn` and `moe` | The same; split and fused routes agree bitwise |
-| 5 | `ssm` and `attn` | Outputs and states equal the reference's |
+| 5 | `ssm` and `attn` | Outputs and states of decoded and verified rows equal the reference's; prompt chunks within the CPU's tolerance |
 | 6 | `residual`, then a small made-up GLM-5 | Runs to logits, within tolerance of the CPU backend |
 
 ### Piece 1: device and queues
@@ -1091,6 +1094,178 @@ The `base` feature holds these families; `quant-mlx` turns it on.
 - *Checks.* An unknown token fails its batch, and nothing after it runs. Tokens written earlier, by the same batch or the one
   before it, are checked after that write. A token changed after its check isn't used.
 - *Rows* alone and together. *Recorded commands* say what they read and write. *Planted mistakes* for each choice above.
+
+### Piece 4: `ffn` and `moe`
+
+Each family is several launches. Fused kernels come later, once measured, and have to give the same bytes.
+
+- **SwiGLU** is a kernel of rheon's: with `l` the limit in `T`, `T(T(g · sigmoid(g)) × u)`, for `g` the gate capped at `l` and
+  `u` the up projection kept within `±l`. The sigmoid is MLX's, in `f32` with a precise `exp`: `y = 1 / (1 + exp(|x|))`,
+  then `y` or `1 - y` by sign. NaN passes through a limit, as in MLX, and on the CPU too.
+- **Feed-forward.** Gate, up, activation, down, each with its own weight arithmetic. How a product's terms are grouped can
+  depend on its outputs, so it matters whether a reference computes gate and up as one product. Only the architecture knows,
+  so `SwigluParams` gets `stacked`: gate and up are one product of both widths.
+  - *GLM-5* sets it for dense layers and shared experts, not for routed experts. It looks at the loaded pair: matrices of
+    different layouts aren't stacked, as in the reference. With limits they always share one; without limits they may not.
+  - *Metal* still runs two launches, as each output's terms are its own. The width of both together decides how terms are grouped
+    and how many parts a product has. Each matrix's own width decides everything about memory: alignment, narrow tiles,
+    bounds and grid.
+  - The CPU's answers don't depend on it. `down` stands alone.
+- **Router.** One launch scores and one picks, with one recipe for every row:
+  - *Scores.* In `f32`, added in the order of MLX's `x @ W` for one row and a matrix stored by inputs (`gemv_t`), which is how
+    a reference holds it. rheon's matrix is `[experts, hidden]`, so a variant of that kernel, another patch to `gemv.h`, reads
+    it with rows and columns exchanged, in its loop and in its tail: the same terms, in the same order, from other addresses.
+  - *Picks.* Sigmoid, then the top `k` by `score + bias`, the lower id among equals, in descending order. Weights are the
+    unbiased scores, divided by their sum in pick order plus `1e-20` if normalized and `k > 1`, then scaled. Our own kernel.
+    NaN is picked last, as on the CPU and in MLX's sort.
+    The reference's weights of one pick, and of more than 64, are computed in another way, so they aren't claimed.
+  - `read_route` copies the buffer, and refuses an id that isn't an expert, as on the CPU.
+  - *Prompts aren't exact yet.* This is the reference's recipe for decoded rows. It scores a prompt chunk in one matrix product,
+    picks without sorting, and adds the weights in that order, so its picks can differ near a tie, and its weights in their
+    last bits. That recipe has to be declared per chunk, like a product's, before a prompt can match. It is a later piece.
+- **Experts.** Each lease is one record, so there is no stack to gather from, and a launch serves one expert.
+  - The rows of all picks are first copied next to each other, in the order the outputs have. Gate and up then take each
+    expert's range of them, one activation covers all picks, and down takes the ranges again.
+  - *Stored* weights use the kernel that MLX's unsorted gather is built on: `qmv_fast` for whole blocks of inputs and outputs in
+    eights, else `qmv`, and never `qmv_quad`, which reads past a record. So this choice isn't `Linear`'s.
+  - *Rounded* weights use the sorted gather's kernel, `gather_qmm_rhs`, as a stack of one. Its tiles never mix experts, so
+    a pick's bits depend on its own row and not on how many picks there are. One offset, zero, is all its schedule reads.
+  - *Unquantized* records use `gemv`.
+  - The batch waits for each load and holds each lease, as the family says. The records' parts are views into the leases.
+- **Combine** is a kernel of rheon's. The route is known when it is recorded, so each row's picks become a list in combine
+  order: where the output is, and its weight. From `T(0)`, each step is `T(acc + T(weight · output))`. Several parts are
+  first copied next to each other. Rows may have different numbers of picks, or none. The compiler may not join a product and
+  a sum into one rounding, as it does in `f32` even in safe math.
+- **Patches to MLX's loaders.** In a short tile, `BlockLoader`, `QuantizedBlockLoader` and `store_result_safe` form pointers
+  past the data for lanes that then do nothing. They keep the base pointer and an index instead, and only use it in range.
+  `qmm_t` and `qmm_n` from piece 2 use them too, and their fixtures have to match still. Their 32-bit products are checked for
+  records as for `Linear`'s matrices.
+- **Tables** of picks and weights are buffers of any size, never inline arguments. A view's range is checked against its record
+  part and the lease when it is recorded.
+- **Views.** Products take views of rows, so that experts can use ranges. `Dispatch` checks nothing about sizes; each family
+  does before it records.
+- **Function constants.** `gather_qmm_rhs` takes two. A kernel's identity includes them.
+- **Not claimed.** `ExactFeedForward`, as a rounded product's parts depend on the number of rows. `ExactMoe` is claimed for
+  `Dense` and `Affine` once tests show a pick's bytes don't change with the rows, picks and experts around it, with either
+  kind of weight, and that combining doesn't either.
+
+**Tests.**
+
+- *Bytes* against MLX on the same GPU: SwiGLU, with and without a limit, over values up to where `exp` overflows, in both
+  types; dense layers as a stack and as separate products, at sizes where their bytes differ, and with
+  stacks whose halves aren't whole tiles (48 outputs each when rounded, and 2 each when unquantized); a mixed pair, quantized
+  and not, where the width of both would change the answer; stored gathers, and the full sorted
+  gather against groups of 1, 15, 16 and 17 picks, with outputs on and off a block, and a record that ends where its slot
+  does; scores, ids and weights of decoded rows, with near-ties at the last pick; and combination in MLX operations.
+- *Routes:* ties, also across SIMD lanes and at the last pick; `k` of 1; unnormalized; fewer experts than a lane group and not a
+  multiple of 32; several rows against one at a time. Compared with the CPU's picks, and its weights within tolerance.
+- *Whole blocks:* split over several ranks' parts, in any order, against unsplit; a row alone against with others; experts
+  shared by several rows; rows without picks, and a route without any, over an output that isn't zero. Slots larger than a
+  record. Against the CPU, within its tolerance.
+- *Leases:* pinned until the batch resolves; a failed load, also of the last expert, fails the batch before any output is
+  written. *Recorded commands* say what they read and write. Records that are too short, or routes that don't match, record
+  nothing.
+- *Planted mistakes* for each choice above.
+
+### Piece 5: `ssm` and `attn`
+
+Two steps, each with its own fixtures and review: delta attention, then latent attention. Rows have the recipe of decoded and
+verified rows. A reference does some things differently in a prompt chunk: it normalizes `q` and `k` another way, tiles stacked products by the stack's
+width, and masks keys instead of leaving them out. Those recipes are a later piece, so long chunks are only within tolerance here.
+
+Bytes are claimed on the class of GPU that was measured (`s`), and for these parts:
+
+| Bytes are claimed for | Elsewhere |
+| ---- | ---- |
+| Stored or dense products | Rounded ones have their own recipe, from piece 2 |
+| Heads of delta attention whose width is a multiple of 32 | The same kernel, defined by rheon |
+| `Once`, in `bf16`, at latents that are a multiple of 32 | The same kernel |
+| Stored transposed products of 4 rows or more in the key maps, or under 1024 inputs | Piece 2's exception |
+| `Staged`, with 16 heads or more, or in `f32` | With 2 to 15 heads in `bf16`, MLX has a product of its own (`gemv_wide`), which isn't reproduced |
+| Index scores with 16 to 256 index heads and more blocks than an index key is wide | With fewer blocks MLX may split the product, differently when several rows share it; with one block or more heads it adds heads another way |
+| Index keys of up to 6656 values | Above, MLX's layer norm is another loop |
+| Products of more than one output | Piece 3's exception |
+
+A layer's bytes are claimed where every part's are, and where its reference uses these parts: for delta attention that is one whose fused
+kernel normalizes by length (widths 64 and 128). Where a reference uses an RMS norm instead, the bytes were equal in every row measured, but that isn't claimed.
+
+**Both.**
+
+- Products use `base::product`, row by row where a product is stored. Stacking quantized matrices doesn't change a stored row's bits, and a
+  reference that stacks only quantized ones needs no more. So no stack widths are carried.
+- Each head's matrix is a product of its own, so rows are copied between `[rows, heads]` and `[heads, rows]` order, and a head's
+  rows are a view.
+- A sequence's launches use views of its own rows, and nothing of another sequence.
+- Cached rows are lists of segments. They are copied next to each other into scratch. One segment with nothing to add is read where it is.
+  *This doesn't scale:* a decoded token costs a copy of the cache and a launch per segment, and there is a segment per step.
+  `kv-contiguous` is what makes it usable for long contexts, and comes before any timing.
+- The step's caches are outputs of the batch like `out`. Later launches of the same batch read them.
+- Everything is checked before anything is recorded, for every sequence, with checks the CPU shares. A call that fails records nothing.
+- *Scratch* is allocated per call and kept until the batch resolves: a sequence's caches (`n` latents, `n / p` pooled keys), one row's
+  head scores (index heads by `n / p`), block scores, and merged lists of scores and block ids (`n / p` each); for a `Staged` row of `L` keys its scores and weights
+  (heads by `L`), its keys if sparse, and a split product's partial sums (parts by rows by outputs, `f32`). Position ids are never stored: a kernel expands blocks. Each size is checked like any other. It is reused only by launches that
+  come later in the same encoder order.
+- *Not claimed:* the exact forms for `Affine`, as a rounded product's parts depend on the number of rows. For `Dense`, once tests
+  show that sequences, and the rows of a sequence split over steps, don't change each other.
+
+**Delta attention.** Nine products (six inputs, `f_b`, `g_b`, the output) and one kernel of rheon's per sequence, which runs its rows
+in order, as each needs the state before it.
+
+- *Threads.* A threadgroup per head, of 32 SIMD groups. A lane has the next `⌈D / 32⌉` of the head's key positions, fewer or none at
+  the end, and a SIMD group every 32nd of its value positions. Positions a thread doesn't have are neither read nor written, and add zero.
+  Every thread reaches every barrier.
+- *Convolution.* From the first tap's product, adding one rounded product after another. Then `T(x · sigmoid(x))`.
+- *Lengths.* Squares, each rounded before it is added, in lanes: in blocks of 128 positions, 4 per lane,
+  then the rest in the same way, then `simd_sum`. MLX adds a long row so; up to 64 values it adds one after another, which the reference's recurrence doesn't. The output's mean square is added likewise. `rsqrt` and `exp` are precise.
+- *Recurrence.* Three places add a product: the state times the key, the key times the error into the state, and the new state times the query.
+  Whether each is joined into one rounding (`fma`) is settled by fixtures that cancel, on the `f32` state as well as on the output, and is written
+  out in the kernel, so that a compiler can't choose.
+- *The window* after the step is a launch of its own: the last `taps - 1` of the committed and new rows. A sequence without
+  rows gets copies of its window and state.
+
+**Latent attention.**
+
+| Part | How |
+| ---- | ---- |
+| Query | `q_a`, the RMS norm, `q_b`, then each head's key matrix, transposed |
+| Latents | `kv_a`, the RMS norm, then copied to each sequence's `next_latents` |
+| Index key | Product, then a layer norm of rheon's: the mean, then the mean square of the differences, each added 8 values a thread and over the SIMD groups as MLX does; `T` at the end |
+| Gate | A dense gate is added as a matrix stored by inputs, with piece 4's exchanged `gemv_t`, for either type. A quantized one is an ordinary product |
+| Pooled keys | A kernel of rheon's, in `f32`, position by position: the maximum, `exp` of the differences, their sum, then each weight times its key, added in order without joining. `T` at the end. It pools the last `start mod p` committed keys and gates, then the step's: their segments may hold more, and may be cut differently |
+| Head weights | `T(T(weight · x) · T(scale))` |
+| Block scores | Per row, over exactly the blocks that are complete for it, so a later row's blocks can't change its scores: `T(q_h · pooled)` is a matrix product, then a kernel adds over heads as the contract says |
+| Choice | Sorting kernels of rheon's, below |
+| Output | Each head's value matrix, then `o` |
+
+- *Matrix products.* `base` gets the product of a dense `[M, K]` and a dense matrix on the device, in the cases and tiles of MLX's selector for the class of GPU that was
+  measured (`s`; others split at another size, or take tiles that add a product's last inputs first): one row or one output runs `gemv` or `gemv_t`; `K ≥ 128` and `K ≥ max(M, N)`, for up to 2048 tiles of 16 by 16, is
+  split along `K` and added in `f32` (`steel_gemm_splitk`); the rest is `steel_gemm_fused`. MLX turns heads that share keys into the rows of one
+  product, so a `Staged` row is one product of `[heads, latent]` by the keys, and one of `[heads, keys]` by the latents.
+- *Choosing.* Blocks are ranked in chunks of 1024, each by how many come before it. Every chunk keeps its best `topk / p`. Sorted lists are then
+  merged in pairs by binary search, keeping the best, until one is left. The order is total, so it doesn't depend on the chunks.
+- *`Once`.* A kernel of rheon's with the arithmetic of MLX's one-pass vector attention, over any list of keys: 32 SIMD groups
+  each take every 32nd key, scale the query in `f32`, keep a running maximum, and rescale with `fast::exp`. At the end they rescale to the common
+  maximum, and add the sums and each output with `simd_sum` across the groups. A sum of zero gives zeros. Rows that read every key list them in order. MLX's two-pass kernel isn't reproduced.
+- *`Staged`.* `T(T(scale) · q)`, the product with the keys, MLX's `softmax` with `f32` sums (one pass up to 4096 keys, else its loop;
+  fast `exp`, times the reciprocal of the sum, `T`), and the product with the keys again. The number of keys a row reads is known when it is recorded. A sparse row's keys
+  are first copied in their order.
+- *Which applies.* MLX has vector kernels for some widths, up to 32 query rows per key head. At 512 they need 8 heads per key head and at
+  least 1024 keys. With 64 heads they never apply, so dense rows are `Staged`: measured at 40 to 4096 keys. A model with other heads declares it.
+
+**On the CPU** the sums over heads, the order of blocks and of keys, and `q` and `k` change as above.
+
+**Tests.**
+
+- *Bytes* against MLX on the same GPU, from MLX operations and, for the recurrence, `mlx-lm`'s kernel: single parts and
+  whole layers, stored and dense weights, in `bf16` and `f32`; convolutions of 1 to 4 taps, with fewer rows than taps; heads of 32, 64 and 128; caches of 1 to 5000 keys around 16, 128, 512,
+  1024, 2048 and 4096; 1023 to 1025 and over 3072 blocks, with more than 1024 kept; ids themselves, with ties across chunks, at the last pick, signed zeros, infinities and NaN, with and
+  without a tail; sums over 1, 7, 8, 9, 31, 32, 33 and 64 heads, with one that cancels, whose winning block depends on the last sum's type; index keys of 6656 values; steps that complete no block, one, or several. Scores, ids, weights, states and caches are compared, not only outputs.
+- *Splits.* One step of several rows against one row at a time, also from a window and state in the middle, and with rows that choose different blocks, one of which is complete only for later rows;
+  accepting none, some or all rows of a verified step, then another token; rows that share a block count, at a near-tie; several sequences of unequal length against each alone; a cache in one segment against many, with offsets and older rows.
+- *Against the CPU*, within its tolerance, at every size above and at widths of 100, prompt chunks included.
+- *Edges.* Sequences without rows, whose destinations hold other values; a step that fills a block begun earlier; odd widths, where a write could reach a neighbour; an invalid last
+  sequence, which records nothing.
+- *Recorded commands* say what they read and write; *planted mistakes* for each choice.
 
 ## Execution model
 

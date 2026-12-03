@@ -1,6 +1,8 @@
 //! Scalar math shared by the kernels, in `f32`.
 #![allow(dead_code, reason = "each set of features uses a part of it")]
 
+use std::cmp::Ordering;
+
 use crate::element::Element;
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -39,10 +41,29 @@ pub fn softmax(x: &[f32]) -> Vec<f32> {
     e.iter().map(|v| v / total).collect()
 }
 
+/// The lower of two values, or NaN if either is.
+pub fn minimum(x: f32, y: f32) -> f32 {
+    if x.is_nan() || x < y { x } else { y }
+}
+
+/// The higher of two values, or NaN if either is.
+pub fn maximum(x: f32, y: f32) -> f32 {
+    if x.is_nan() || x > y { x } else { y }
+}
+
+/// How two scored things are ordered: the higher score first, NaN last, and the lower id of two equal ones.
+pub fn order<I: Ord>(a: &(f32, I), b: &(f32, I)) -> Ordering {
+    let scores = match (a.0.is_nan(), b.0.is_nan()) {
+        (false, false) => b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal),
+        (a, b) => a.cmp(&b),
+    };
+    scores.then_with(|| a.1.cmp(&b.1))
+}
+
 /// SwiGLU's activation, `T(T(silu(gate)) × up)`, with the inputs clamped to a limit in `T`.
 pub fn swiglu(t: Element, gate: f32, up: f32, clamp: Option<f32>) -> f32 {
     let (gate, up) = match clamp.map(|limit| t.round(limit)) {
-        Some(limit) => (gate.min(limit), up.min(limit).max(-limit)),
+        Some(limit) => (minimum(gate, limit), minimum(maximum(up, -limit), limit)),
         None => (gate, up),
     };
     t.round(t.round(silu(gate)) * up)

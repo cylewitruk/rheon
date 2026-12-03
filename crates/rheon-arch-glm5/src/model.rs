@@ -40,8 +40,8 @@ enum Attention<M, B: Backend> {
 
 struct Layer<M, B: Backend> {
     attention: Attention<M, B>,
-    /// The dense layer, or the shared experts.
-    feed_forward: Option<SwigluWeights<M>>,
+    /// The dense layer, or the shared experts, with its settings.
+    feed_forward: Option<(SwigluParams, SwigluWeights<M>)>,
     router: Option<RouterWeights<B>>,
     /// Of the attention sublayer, then of the other.
     residuals: [HyperWeights<B>; 2],
@@ -107,13 +107,25 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         self.f32s(&self.values(name, shape)?)
     }
 
-    fn swiglu(&self, name: &str, params: &SwigluParams) -> Result<SwigluWeights<B::Matrix>> {
+    /// A feed-forward layer. The reference stacks its gate and up into one matrix, if they have one layout.
+    fn swiglu(
+        &self,
+        name: &str,
+        params: SwigluParams,
+    ) -> Result<(SwigluParams, SwigluWeights<B::Matrix>)> {
         let (hidden, inner) = (params.hidden, params.intermediate);
-        Ok(SwigluWeights {
-            gate: self.matrix(&format!("{name}.gate_proj"), inner, hidden)?,
-            up: self.matrix(&format!("{name}.up_proj"), inner, hidden)?,
-            down: self.matrix(&format!("{name}.down_proj"), hidden, inner)?,
-        })
+        let [gate, up, down] = ["gate", "up", "down"].map(|part| format!("{name}.{part}_proj"));
+        let layout = |name: &str| Ok::<_, Error>(self.format.matrix(self.source, name)?.layout());
+        let params = SwigluParams {
+            stacked: layout(&gate)? == layout(&up)?,
+            ..params
+        };
+        let weights = SwigluWeights {
+            gate: self.matrix(&gate, inner, hidden)?,
+            up: self.matrix(&up, inner, hidden)?,
+            down: self.matrix(&down, hidden, inner)?,
+        };
+        Ok((params, weights))
     }
 
     /// Checks that the limits in `p` were measured for the checkpoint's matrices, and that products which the reference
@@ -325,9 +337,9 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         let experts = mlp == FeedForwardKind::Experts;
         let swiglu = p.feed_forward(layer);
         let feed_forward = match (experts, p.shared_experts) {
-            (false, _) => Some(self.swiglu(&format!("{name}.mlp"), &swiglu)?),
+            (false, _) => Some(self.swiglu(&format!("{name}.mlp"), swiglu)?),
             (true, 0) => None,
-            (true, _) => Some(self.swiglu(&format!("{name}.mlp.shared_experts"), &swiglu)?),
+            (true, _) => Some(self.swiglu(&format!("{name}.mlp.shared_experts"), swiglu)?),
         };
         let router = experts.then(|| {
             Ok::<_, Error>(RouterWeights {
@@ -437,6 +449,12 @@ impl<B: Linear<Q>, Q: QuantFormat, S> Glm5<B, Q, S> {
     /// The model's settings.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Settings of the dense layer or shared experts of `layer`, if it has either.
+    pub fn feed_forward(&self, layer: u16) -> Option<SwigluParams> {
+        let loaded = self.layers.get(usize::from(layer))?;
+        loaded.feed_forward.as_ref().map(|(params, _)| *params)
     }
 
     /// The state of an empty sequence.
@@ -645,14 +663,13 @@ where
                 arithmetic,
             } => {
                 let layer = sublayer / 2;
-                let weights = self.at(layer)?.feed_forward.as_ref();
-                let weights = weights.ok_or_else(|| {
+                let loaded = self.at(layer)?.feed_forward.as_ref();
+                let (params, weights) = loaded.ok_or_else(|| {
                     Error::InvalidConfig(format!("layer {layer} has no feed-forward layer"))
                 })?;
                 let mut out = b.alloc(&row)?;
                 let x = cx.values.buffer(input(0))?;
-                let params = c.feed_forward(usize::from(layer));
-                b.feed_forward(cx.batch, &params, weights, &arithmetic.into(), x, &mut out)?;
+                b.feed_forward(cx.batch, params, weights, &arithmetic.into(), x, &mut out)?;
                 cx.values.bind(output(0), Bound::Buffer(out))
             }
             Block::Add => {

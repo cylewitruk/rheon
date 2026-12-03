@@ -1,9 +1,9 @@
 //! Latent attention.
 
-use rheon_core::{DType, Error, QuantFormat, Result, TensorDesc, backend::DeviceBuffer as _};
+use rheon_core::{QuantFormat, Result};
 use rheon_layers_attn::{
-    CacheRows, Chunk, ExactLatentAttention, IndexState, LatentArithmetic, LatentAttention,
-    LatentParams, LatentState, LatentWeights, PooledIndex, Rounding,
+    CacheRows, Chunk, ExactLatentAttention, LatentArithmetic, LatentAttention, LatentParams,
+    LatentState, LatentWeights, PooledIndex, Rounding, check_latent,
 };
 use rheon_layers_base::Linear;
 
@@ -11,7 +11,7 @@ use crate::{
     Backend, Batch, Buffer, Command,
     base::Matrix,
     element::Element,
-    math::{dot, rms_norm, softmax},
+    math::{self, dot, rms_norm, softmax},
 };
 
 pub struct Op {
@@ -229,17 +229,19 @@ impl Op {
             .take(blocks)
             .map(|key| {
                 let heads = query.index.chunks_exact(index.dim).zip(&query.weights);
-                let sum: f32 = heads
-                    .map(|(q, w)| t.round(w * t.round(dot(q, key)).max(0.0)))
-                    .sum();
-                t.round(sum)
+                let terms: Vec<f32> = heads
+                    .map(|(q, w)| {
+                        let score = t.round(dot(q, key));
+                        t.round(w * math::maximum(score, 0.0))
+                    })
+                    .collect();
+                head_sum(t, &terms)
             })
             .zip(0..)
             .collect();
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.sort_by(math::order);
         scored.truncate(index.topk / index.block);
-        let mut blocks: Vec<usize> = scored.into_iter().map(|(_, block)| block).collect();
-        blocks.sort_unstable();
+        let blocks: Vec<usize> = scored.into_iter().map(|(_, block)| block).collect();
         let mut keys: Vec<usize> = blocks
             .into_iter()
             .flat_map(|block| block * index.block..(block + 1) * index.block)
@@ -259,7 +261,7 @@ impl Op {
         rounding: Rounding,
     ) -> Vec<f32> {
         let (t, p) = (self.t, &self.params);
-        let scale = reciprocal_root(&[p.query]);
+        let scale = p.scale();
         let scale = match rounding {
             Rounding::Once => scale,
             Rounding::Staged => t.round(scale),
@@ -293,19 +295,28 @@ impl Op {
     }
 }
 
-/// An index's head weights, from their projection.
-fn head_weights(t: Element, index: &PooledIndex, projected: &[f32]) -> Vec<f32> {
-    let scale = t.round(reciprocal_root(&[index.heads, index.dim]));
-    projected.iter().map(|w| t.round(w * scale)).collect()
+/// A block's score from its heads' terms: lanes of heads, each sum rounded, then over the lanes.
+fn head_sum(t: Element, terms: &[f32]) -> f32 {
+    let lanes = if terms.len() < 32 { 8 } else { 32 };
+    let sum = |terms: &mut dyn Iterator<Item = f32>| terms.fold(0.0, |all, v| t.round(v + all));
+    let lanes: Vec<f32> = (0..lanes.min(terms.len()))
+        .map(|lane| sum(&mut terms.iter().skip(lane).step_by(lanes).copied()))
+        .collect();
+    if lanes.len() < 32 {
+        return sum(&mut lanes.into_iter());
+    }
+    // As a SIMD group adds its lanes: neighbours first.
+    let mut lanes = lanes;
+    while lanes.len() > 1 {
+        lanes = lanes.chunks(2).map(|pair| pair[0] + pair[1]).collect();
+    }
+    t.round(lanes[0])
 }
 
-/// The product of `n^-1/2` for each size, computed in `f64`.
-fn reciprocal_root(sizes: &[usize]) -> f32 {
-    #[expect(clippy::cast_precision_loss, reason = "head sizes are far below 2^53")]
-    let product: f64 = sizes.iter().map(|&n| (n as f64).sqrt().recip()).product();
-    #[expect(clippy::cast_possible_truncation, reason = "rounded to f32")]
-    let product = product as f32;
-    product
+/// An index's head weights, from their projection.
+fn head_weights(t: Element, index: &PooledIndex, projected: &[f32]) -> Vec<f32> {
+    let scale = t.round(index.scale());
+    projected.iter().map(|w| t.round(w * scale)).collect()
 }
 
 /// Layer normalization, in `f32`, with epsilon `1e-6`.
@@ -329,22 +340,6 @@ fn read(t: Element, rows: &[Segment], width: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Checks cached rows of `width` against their buffers, and returns how many there are.
-fn check_rows(t: Element, rows: &[CacheRows<'_, Backend>], width: usize) -> Result<usize> {
-    let mut total = 0;
-    for r in rows.iter().filter(|r| r.rows > 0) {
-        let held = t.rows(r.buffer, width)?;
-        if r.start.checked_add(r.rows).is_none_or(|end| end > held) {
-            return Err(Error::Shape(format!(
-                "rows {} + {} of {held}",
-                r.start, r.rows
-            )));
-        }
-        total += r.rows;
-    }
-    Ok(total)
-}
-
 fn alias(rows: &[CacheRows<'_, Backend>]) -> Vec<Segment> {
     rows.iter()
         .filter(|r| r.rows > 0)
@@ -356,45 +351,23 @@ fn alias(rows: &[CacheRows<'_, Backend>]) -> Vec<Segment> {
         .collect()
 }
 
-fn check_weights(p: &LatentParams, w: &LatentWeights<Matrix, Backend>) -> Result<()> {
+fn check_matrices(p: &LatentParams, w: &LatentWeights<Matrix, Backend>) -> Result<()> {
     let rank = w.q_a.rows();
-    let f32s = |buffer: &Buffer, len: usize| {
-        TensorDesc::new(DType::F32, [len]).check_bytes(buffer.byte_len())
-    };
     w.q_a.check(rank, p.hidden)?;
-    f32s(&w.q_norm, rank)?;
     w.q_b.check(p.heads * p.query, rank)?;
     w.kv_a.check(p.latent, p.hidden)?;
-    f32s(&w.kv_norm, p.latent)?;
-    if [w.keys.len(), w.values.len()] != [p.heads; 2] {
-        return Err(Error::Shape(format!(
-            "a key and a value matrix for each of {} heads",
-            p.heads
-        )));
-    }
     w.keys.iter().try_for_each(|m| m.check(p.query, p.latent))?;
     w.values
         .iter()
         .try_for_each(|m| m.check(p.value, p.latent))?;
     w.o.check(p.hidden, p.heads * p.value)?;
-    match (&p.index, &w.index) {
-        (None, None) => Ok(()),
-        (Some(i), Some(w)) => {
-            if i.block == 0 || i.topk == 0 || !i.topk.is_multiple_of(i.block) {
-                return Err(Error::Shape(format!("an index of {i:?}")));
-            }
-            w.query.check(i.heads * i.dim, rank)?;
-            w.key.check(i.dim, p.hidden)?;
-            w.weight.check(i.heads, p.hidden)?;
-            w.gate.check(i.dim, p.hidden)?;
-            f32s(&w.key_norm, i.dim)?;
-            f32s(&w.key_bias, i.dim)?;
-            f32s(&w.offsets, i.block * i.dim)
-        }
-        _ => Err(Error::Shape(
-            "an index needs weights, and weights an index".into(),
-        )),
+    if let (Some(i), Some(w)) = (&p.index, &w.index) {
+        w.query.check(i.heads * i.dim, rank)?;
+        w.key.check(i.dim, p.hidden)?;
+        w.weight.check(i.heads, p.hidden)?;
+        w.gate.check(i.dim, p.hidden)?;
     }
+    Ok(())
 }
 
 /// Checks that every matrix can use the weights chosen for it.
@@ -427,42 +400,6 @@ fn check_arithmetic(
     .try_for_each(|(matrix, choice)| matrix.check_arithmetic(t, choice))
 }
 
-/// Checks one sequence's index against its position and rows.
-fn check_index(
-    t: Element,
-    p: &LatentParams,
-    index: &PooledIndex,
-    state: &IndexState<'_, Backend>,
-    start: usize,
-    rows: usize,
-) -> Result<()> {
-    let begun = start % index.block;
-    for rows in [&state.keys, &state.gates] {
-        if check_rows(t, rows, index.dim)? < begun {
-            return Err(Error::Shape("the unfinished block isn't cached".into()));
-        }
-    }
-    let blocks = check_rows(t, &state.pooled, index.dim)?;
-    if blocks != start / index.block {
-        return Err(Error::Shape(format!(
-            "{blocks} pooled blocks for {start} positions"
-        )));
-    }
-    for buffer in [&*state.next_keys, &*state.next_gates] {
-        index.keys(p.dtype, rows).check_bytes(buffer.byte_len())?;
-    }
-    let completed = index.completed(start, rows);
-    match &state.next_pooled {
-        Some(buffer) => index
-            .keys(p.dtype, completed)
-            .check_bytes(buffer.byte_len()),
-        None if completed == 0 => Ok(()),
-        None => Err(Error::Shape(format!(
-            "nowhere to write {completed} pooled blocks"
-        ))),
-    }
-}
-
 impl<Q: QuantFormat> LatentAttention<Q> for Backend
 where
     Self: Linear<Q, Matrix = Matrix>,
@@ -478,33 +415,9 @@ where
         out: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
-        check_weights(params, weights)?;
+        check_latent(params, weights, weights.q_a.rows(), x, sequences, out)?;
+        check_matrices(params, weights)?;
         check_arithmetic(t, weights, arithmetic)?;
-        let rows = t.rows(x, params.hidden)?;
-        params.rows(rows).check_bytes(out.byte_len())?;
-        let mut total = 0;
-        for s in &*sequences {
-            let rows = s.chunks.iter().map(|c| c.rows).sum();
-            let start = check_rows(t, &s.latents, params.latent)?;
-            params
-                .latents(rows)
-                .check_bytes(s.next_latents.byte_len())?;
-            match (&params.index, &s.index) {
-                (None, None) => {}
-                (Some(index), Some(state)) => check_index(t, params, index, state, start, rows)?,
-                _ => {
-                    return Err(Error::Shape(
-                        "an index needs its cache, and a cache its index".into(),
-                    ));
-                }
-            }
-            total += rows;
-        }
-        if total != rows {
-            return Err(Error::Shape(format!(
-                "{total} rows of sequences for {rows} rows"
-            )));
-        }
         let w = weights;
         batch.run(Command::Attn(Box::new(Op {
             t,
@@ -558,6 +471,21 @@ impl<Q: QuantFormat> ExactLatentAttention<Q> for Backend where Self: Linear<Q, M
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the GPU gives for the same lanes.
+    #[test]
+    fn lanes_are_added_neighbours_first() {
+        let mut terms = vec![0.0; 32];
+        terms[..4].copy_from_slice(&[1e8, 1.0, -1e8, 1.0]);
+        assert_eq!(head_sum(Element::F32, &terms).to_bits(), 0.0_f32.to_bits());
+        // Further apart, they don't cancel.
+        terms[..4].copy_from_slice(&[1e8, -1e8, 1.0, 1.0]);
+        assert_eq!(head_sum(Element::F32, &terms).to_bits(), 2.0_f32.to_bits());
+        // Under 32 heads, every eighth first, one after another.
+        let mut terms = vec![0.0; 9];
+        (terms[0], terms[1], terms[8]) = (256.0, 1.0, -256.0);
+        assert_eq!(head_sum(Element::Bf16, &terms).to_bits(), 1.0_f32.to_bits());
+    }
 
     #[test]
     fn head_weights_use_a_rounded_scale() {

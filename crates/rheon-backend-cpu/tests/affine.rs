@@ -302,6 +302,7 @@ fn layers_take_quantized_matrices() {
             hidden: COLS,
             intermediate: COLS,
             clamp: Some(1.5),
+            stacked: false,
         };
         let x = values(t, 2 * COLS, 21);
         let mut out = empty(&params.rows(2));
@@ -366,6 +367,7 @@ fn experts_run_from_quantized_records() {
         hidden: COLS,
         intermediate: COLS,
         clamp: Some(1.5),
+        stacked: false,
     };
     let mut catalog = ExpertCatalog::default();
     let shapes = swiglu_shapes(&params);
@@ -482,6 +484,7 @@ const SWIGLU: SwigluParams = SwigluParams {
     hidden: COLS,
     intermediate: COLS,
     clamp: Some(1.5),
+    stacked: false,
 };
 
 #[test]

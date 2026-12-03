@@ -1,11 +1,5 @@
 // Embeddings and sums.
 
-#include <metal_stdlib>
-
-using namespace metal;
-
-typedef bfloat bfloat16_t;
-
 // A row of a quantized matrix, rounded to the scales' type `E`, then to `T`.
 template <typename E, typename T, int group_size, int bits>
 [[kernel]] void embed_affine(
@@ -43,4 +37,13 @@ template <typename T>
     device T* out [[buffer(2)]],
     uint at [[thread_position_in_grid]]) {
   out[at] = a[at] + b[at];
+}
+
+// Values as another type.
+template <typename T, typename U>
+[[kernel]] void convert(
+    const device T* x [[buffer(0)]],
+    device U* out [[buffer(1)]],
+    uint at [[thread_position_in_grid]]) {
+  out[at] = static_cast<U>(x[at]);
 }

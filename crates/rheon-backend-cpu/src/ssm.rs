@@ -2,17 +2,18 @@
 
 use std::array;
 
-use rheon_core::{DType, Error, QuantFormat, Result, TensorDesc, backend::DeviceBuffer as _};
+use rheon_core::{QuantFormat, Result};
 use rheon_layers_base::Linear;
 use rheon_layers_ssm::{
     DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
+    check_delta,
 };
 
 use crate::{
     Backend, Batch, Buffer, Command,
     base::Matrix,
     element::Element,
-    math::{inverse_rms, sigmoid, silu},
+    math::{dot, inverse_rms, sigmoid, silu},
 };
 
 pub struct Op {
@@ -104,12 +105,12 @@ impl Op {
         for h in 0..p.heads {
             let head = |part: usize| &mixed[part * width + h * p.dim..][..p.dim];
             let unit = |x: &[f32], scale: f32| -> Vec<f32> {
-                let inverse = inverse_rms(x, 1e-6 / dim);
+                let inverse = (dot(x, x) + 1e-6).sqrt().recip();
                 x.iter().map(|x| t.round((x * inverse) * scale)).collect()
             };
             let (q, k, v) = (
-                unit(head(0), 1.0 / dim),
-                unit(head(1), dim.sqrt().recip()),
+                unit(head(0), dim.sqrt().recip()),
+                unit(head(1), 1.0),
                 head(2),
             );
             let decay: Vec<f32> = (0..p.dim)
@@ -162,17 +163,8 @@ where
         out: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
-        let (hidden, heads, dim, width) = (params.hidden, params.heads, params.dim, params.width());
-        if width == 0 || params.taps == 0 {
-            return Err(Error::Shape(format!("delta attention of {params:?}")));
-        }
-        let rows = t.rows(x, hidden)?;
-        params.rows(rows).check_bytes(out.byte_len())?;
-        if sequences.iter().map(|s| s.rows).sum::<usize>() != rows {
-            return Err(Error::Shape(format!(
-                "sequences don't have {rows} rows in all"
-            )));
-        }
+        check_delta(params, weights, x, sequences, out)?;
+        let (hidden, heads, width) = (params.hidden, params.heads, params.width());
         let w = weights;
         for m in [&w.q, &w.k, &w.v] {
             m.check(width, hidden)?;
@@ -197,22 +189,6 @@ where
             (&w.o, a.o),
         ] {
             m.check_arithmetic(t, choice)?;
-        }
-        for (buffer, len) in [
-            (&w.conv, params.taps * 3 * width),
-            (&w.decay, heads),
-            (&w.bias, width),
-            (&w.norm, dim),
-        ] {
-            TensorDesc::new(DType::F32, [len]).check_bytes(buffer.byte_len())?;
-        }
-        for s in &*sequences {
-            for buffer in [s.window, &*s.next_window] {
-                params.window().check_bytes(buffer.byte_len())?;
-            }
-            for buffer in [s.state, &*s.next_state] {
-                params.state().check_bytes(buffer.byte_len())?;
-            }
         }
         batch.run(Command::Ssm(Box::new(Op {
             t,

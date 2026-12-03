@@ -16,6 +16,8 @@
 #![cfg(target_os = "macos")]
 
 mod access;
+#[cfg(feature = "attn")]
+mod attn;
 #[cfg(feature = "base")]
 #[macro_use]
 mod base;
@@ -23,12 +25,20 @@ mod base;
 mod affine;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod dispatch;
+#[cfg(feature = "ffn")]
+mod ffn;
+#[cfg(feature = "attn")]
+mod gemm;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod kernels;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod memory;
+#[cfg(feature = "moe")]
+mod moe;
 mod order;
 mod queue;
+#[cfg(feature = "ssm")]
+mod ssm;
 mod unwind;
 
 use std::sync::Arc;
@@ -38,10 +48,12 @@ use memory::Allocation;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 use queue::{Command, Leases, Step};
+#[cfg(all(test, feature = "base"))]
+use rheon_core::DType;
 use rheon_core::{BatchId, Error, Result, TensorDesc, TensorView, backend};
 
 #[cfg(feature = "base")]
-pub use base::Matrix;
+pub use base::{Format, Matrix, Stored};
 pub use queue::Queue;
 pub use rheon_core::host::{Completion, Signal};
 
@@ -100,6 +112,54 @@ pub struct Batch {
     id: BatchId,
     steps: Vec<Step<Command>>,
     leases: Leases,
+}
+
+#[cfg_attr(
+    not(any(
+        feature = "attn",
+        feature = "ffn",
+        feature = "quant-mlx",
+        feature = "ssm"
+    )),
+    allow(dead_code)
+)]
+impl Batch {
+    /// Runs `record`, and takes back what it recorded if it fails.
+    fn atomically<T>(&mut self, record: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let (steps, leases) = (self.steps.len(), self.leases.len());
+        let done = record(self);
+        if done.is_err() {
+            self.steps.truncate(steps);
+            self.leases.truncate(leases);
+        }
+        done
+    }
+}
+
+#[cfg(all(test, feature = "base"))]
+impl Batch {
+    /// The allocations that each launch uses, and how, with how many checks come before it.
+    fn launches(&self) -> Vec<(usize, Vec<(u64, access::Use)>)> {
+        let mut checks = 0;
+        let mut launches = Vec::new();
+        for step in &self.steps {
+            match step {
+                Step::Check(_) => checks += 1,
+                Step::Run(Command::Dispatch(dispatch)) => {
+                    let uses = dispatch.uses().into_iter();
+                    launches.push((checks, uses.map(|(a, mode)| (a.id(), mode)).collect()));
+                }
+                _ => {}
+            }
+        }
+        launches
+    }
+}
+
+/// A buffer of values, for a test.
+#[cfg(all(test, feature = "base"))]
+fn buffer<const N: usize>(backend: &Backend, dtype: DType, shape: [usize; N]) -> Buffer {
+    backend::Backend::alloc(backend, &TensorDesc::new(dtype, shape)).unwrap()
 }
 
 /// Device memory in shared storage. Not `Clone`: aliases exist only inside this crate, for recorded commands and

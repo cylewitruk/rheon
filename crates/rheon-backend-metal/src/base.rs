@@ -3,8 +3,8 @@
 use std::{fmt, sync::Arc};
 
 use rheon_core::{
-    DType, Dense, DenseMatrix, Error, HostMatrix as _, Result, TensorDesc, TensorView,
-    WeightArithmetic, backend::DeviceBuffer as _,
+    DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _, Layout, QuantFormat,
+    RecordPart, Result, TensorDesc, TensorView, WeightArithmetic, backend::DeviceBuffer as _,
 };
 use rheon_layers_base::{Add, ExactLinear, NormParams, RmsNorm};
 
@@ -31,6 +31,41 @@ enum Kind {
 }
 
 impl Matrix {
+    /// Rows (outputs) and columns (inputs).
+    pub const fn shape(&self) -> [usize; 2] {
+        match &self.0 {
+            Kind::Dense(matrix) => [matrix.shape.rows, matrix.shape.cols],
+            #[cfg(feature = "quant-mlx")]
+            Kind::Quantized(matrix) => matrix.shape(),
+        }
+    }
+
+    /// Fails unless the matrix is `shape`.
+    #[cfg_attr(not(feature = "ssm"), allow(dead_code))]
+    pub fn check_shape(&self, shape: [usize; 2]) -> Result<()> {
+        if self.shape() == shape {
+            return Ok(());
+        }
+        let held = self.shape();
+        Err(Error::Shape(format!("a {held:?} matrix as {shape:?}")))
+    }
+
+    /// Checks that the matrix has the inputs and outputs of `size`.
+    fn check_size(&self, transposed: bool, size: Size) -> Result<()> {
+        let mut ends = self.shape();
+        if transposed {
+            ends.reverse();
+        }
+        if ends == [size.outputs, size.inputs] {
+            Ok(())
+        } else {
+            Err(Error::Shape(format!(
+                "a product of {size:?} with a {:?} matrix",
+                self.shape()
+            )))
+        }
+    }
+
     /// Fails if the matrix is quantized: the rows of such a product may depend on each other, which [`ExactLinear<Dense>`]
     /// rules out.
     #[cfg_attr(
@@ -62,10 +97,10 @@ struct Unquantized {
 
 /// What a dense product's kernel depends on, besides the call.
 #[derive(Clone, Copy, Debug)]
-struct Shape {
-    rows: usize,
-    cols: usize,
-    scalar: Scalar,
+pub struct Shape {
+    pub rows: usize,
+    pub cols: usize,
+    pub scalar: Scalar,
 }
 
 /// The type of scales and activations.
@@ -109,6 +144,9 @@ pub struct Size {
     pub inputs: usize,
     /// Width of a row of outputs.
     pub outputs: usize,
+    /// Outputs of the logical product this is a part of, which decide how its terms are grouped. Memory goes by
+    /// [`outputs`](Self::outputs).
+    pub together: usize,
 }
 
 impl Size {
@@ -125,6 +163,7 @@ impl Size {
             rows,
             inputs,
             outputs,
+            together: outputs,
         })
     }
 
@@ -186,9 +225,204 @@ pub fn dense(backend: &Backend, tensors: &DenseMatrix<'_>) -> Result<Matrix> {
     })))
 }
 
-/// A product with a matrix of either kind.
+/// A product of `[inputs, outputs]` with `matrix`, from `x` to `out`.
+///
+/// # Safety
+///
+/// `x` and `out` must hold the rows of `size`, and the matrix must not be a record's.
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
-pub fn product(
+#[cfg_attr(
+    not(feature = "quant-mlx"),
+    expect(
+        unused_variables,
+        reason = "unquantized matrices have one kind of weights"
+    )
+)]
+pub unsafe fn product(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    transposed: bool,
+    matrix: &Matrix,
+    x: View,
+    out: View,
+    size: Size,
+) -> Result<()> {
+    matrix.check_size(transposed, size)?;
+    match &matrix.0 {
+        Kind::Dense(matrix) => {
+            // SAFETY: as for this function, and the size is checked.
+            unsafe { dense_product(backend, batch, dtype, transposed, matrix, x, out, size) }
+        }
+        #[cfg(feature = "quant-mlx")]
+        Kind::Quantized(matrix) => {
+            // SAFETY: as for this function, and the size is checked.
+            unsafe {
+                affine::product(
+                    backend, batch, dtype, arithmetic, transposed, matrix, x, out, size,
+                )
+            }
+        }
+    }
+}
+
+/// A forward product with an expert's matrix, whose rows are picks: with the kernels that MLX's gathers use.
+///
+/// # Safety
+///
+/// `x` and `out` must hold the rows of `size`.
+#[cfg(feature = "moe")]
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
+#[cfg_attr(
+    not(feature = "quant-mlx"),
+    expect(
+        unused_variables,
+        reason = "unquantized matrices have one kind of weights"
+    )
+)]
+pub unsafe fn gathered(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    matrix: &Matrix,
+    x: View,
+    out: View,
+    size: Size,
+) -> Result<()> {
+    matrix.check_size(false, size)?;
+    match &matrix.0 {
+        Kind::Dense(matrix) => {
+            // SAFETY: as for this function, and the size is checked.
+            unsafe { dense_product(backend, batch, dtype, false, matrix, x, out, size) }
+        }
+        #[cfg(feature = "quant-mlx")]
+        Kind::Quantized(matrix) => {
+            // SAFETY: as for this function, and the size is checked.
+            unsafe { affine::gathered(backend, batch, dtype, arithmetic, matrix, x, out, size) }
+        }
+    }
+}
+
+/// The product `x · matrixᵀ` of a matrix of `[outputs, inputs]`, whose terms are added in the order of MLX's product with the
+/// matrix stored by inputs.
+///
+/// # Safety
+///
+/// `x` and `out` must hold the rows of `size`, and the matrix its values, all of whose offsets fit.
+#[cfg(any(feature = "moe", feature = "attn"))]
+pub unsafe fn by_inputs(
+    backend: &Backend,
+    batch: &mut Batch,
+    scalar: Scalar,
+    [matrix, x, out]: [View; 3],
+    size: Size,
+) -> Result<()> {
+    let shape = Shape {
+        rows: size.inputs,
+        cols: size.outputs,
+        scalar,
+    };
+    let chosen = shape.launch(Family::Exchanged, true, size);
+    let arguments = vector_arguments(matrix, x, out, size, size.inputs)?;
+    // SAFETY: as for this function, and the kernel reads the matrix by outputs. Unused arguments are as for `dense_product`.
+    unsafe { launch(backend, batch, &chosen, arguments) }
+}
+
+/// A product as [`by_inputs`] has it, of an unquantized matrix, and an ordinary one of any other.
+#[cfg(feature = "attn")]
+#[cfg_attr(
+    not(feature = "quant-mlx"),
+    expect(
+        unused_variables,
+        reason = "unquantized matrices have one kind of weights"
+    )
+)]
+pub fn exchanged(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    matrix: &Matrix,
+    x: &Buffer,
+    out: &Buffer,
+) -> Result<()> {
+    match &matrix.0 {
+        Kind::Dense(dense) => {
+            let Shape { rows, cols, scalar } = dense.shape;
+            if Scalar::new(dtype)? != scalar {
+                return Err(Error::Unsupported(
+                    "activations of another type than the weights on Metal",
+                ));
+            }
+            let size = Size::new(dtype, [cols, rows], x, out)?;
+            size.check_offsets(rows, cols.checked_mul(8))?;
+            let views = [dense.weight.clone(), view(x), view(out)];
+            // SAFETY: the buffers hold the rows of `size`, whose offsets are checked.
+            unsafe { by_inputs(backend, batch, scalar, views, size) }
+        }
+        #[cfg(feature = "quant-mlx")]
+        Kind::Quantized(_) => {
+            whole_product(backend, batch, dtype, arithmetic, false, matrix, x, out)
+        }
+    }
+}
+
+/// The arguments of a vector kernel, for a matrix whose rows are `stride` values apart.
+pub fn vector_arguments(
+    matrix: View,
+    x: View,
+    out: View,
+    size: Size,
+    stride: usize,
+) -> Result<Arguments> {
+    let (inputs, outputs) = (constant(size.inputs)?, constant(size.outputs)?);
+    Ok(Arguments::default()
+        .buffer(0, matrix, Use::Read)
+        .buffer(1, x, Use::Read)
+        .buffer(3, out, Use::Write)
+        .constant(4, inputs.to_ne_bytes())
+        .constant(5, outputs.to_ne_bytes())
+        .constant(6, constant(stride)?.to_ne_bytes())
+        // Each row is a batch of its own, with the same matrix.
+        .constant(11, i64::from(inputs).to_ne_bytes())
+        .constant(12, 0_i64.to_ne_bytes()))
+}
+
+/// Both kinds of weight arithmetic give the same product.
+///
+/// # Safety
+///
+/// `x` and `out` must hold the rows of `size`, which must fit the matrix.
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
+unsafe fn dense_product(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    transposed: bool,
+    matrix: &Unquantized,
+    x: View,
+    out: View,
+    size: Size,
+) -> Result<()> {
+    let Shape { rows, cols, scalar } = matrix.shape;
+    if Scalar::new(dtype)? != scalar {
+        return Err(Error::Unsupported(
+            "activations of another type than the weights on Metal",
+        ));
+    }
+    size.check_offsets(rows, cols.checked_mul(8))?;
+    let chosen = matrix.shape.launch(Family::Vector, transposed, size);
+    let arguments = vector_arguments(matrix.weight.clone(), x, out, size, cols)?;
+    // SAFETY: the matrix holds `rows × cols` values, `x` and `out` hold the rows of `size`, which fits the matrix, the kernel
+    // writes `out` alone, and its arguments without an index here are for batches and sums that this instance doesn't have.
+    unsafe { launch(backend, batch, &chosen, arguments) }
+}
+
+/// A product whose `x` and `out` are whole buffers.
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
+pub fn whole_product(
     backend: &Backend,
     batch: &mut Batch,
     dtype: DType,
@@ -198,58 +432,20 @@ pub fn product(
     x: &Buffer,
     out: &Buffer,
 ) -> Result<()> {
-    match &matrix.0 {
-        Kind::Dense(matrix) => dense_product(
-            backend, batch, dtype, arithmetic, transposed, matrix, x, out,
-        ),
-        #[cfg(feature = "quant-mlx")]
-        Kind::Quantized(matrix) => affine::product(
-            backend, batch, dtype, arithmetic, transposed, matrix, x, out,
-        ),
-    }
-}
-
-/// Both kinds of weight arithmetic give the same product.
-#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
-fn dense_product(
-    backend: &Backend,
-    batch: &mut Batch,
-    dtype: DType,
-    _: WeightArithmetic,
-    transposed: bool,
-    matrix: &Unquantized,
-    x: &Buffer,
-    out: &Buffer,
-) -> Result<()> {
-    let Shape { rows, cols, scalar } = matrix.shape;
+    let [rows, cols] = matrix.shape();
     let ends = if transposed {
         [rows, cols]
     } else {
         [cols, rows]
     };
     let size = Size::new(dtype, ends, x, out)?;
-    if Scalar::new(dtype)? != scalar {
-        return Err(Error::Unsupported(
-            "activations of another type than the weights on Metal",
-        ));
+    let (x, out) = (view(x), view(out));
+    // SAFETY: `size` is what both hold, and matrices of records don't leave this crate.
+    unsafe {
+        product(
+            backend, batch, dtype, arithmetic, transposed, matrix, x, out, size,
+        )
     }
-    size.check_offsets(rows, cols.checked_mul(8))?;
-    let chosen = matrix.shape.launch(transposed, size.rows);
-    let (inputs, outputs) = (constant(size.inputs)?, constant(size.outputs)?);
-    let stride = i64::from(inputs);
-    let arguments = Arguments::default()
-        .buffer(0, matrix.weight.clone(), Use::Read)
-        .buffer(1, view(x), Use::Read)
-        .buffer(3, view(out), Use::Write)
-        .constant(4, inputs.to_ne_bytes())
-        .constant(5, outputs.to_ne_bytes())
-        .constant(6, constant(cols)?.to_ne_bytes())
-        // Each row is a batch of its own, with the same matrix.
-        .constant(11, stride.to_ne_bytes())
-        .constant(12, 0_i64.to_ne_bytes());
-    // SAFETY: the matrix holds `rows × cols` values, `x` and `out` have the sizes checked above, the kernel writes `out`
-    // alone, and its arguments without an index here are for batches and sums that this instance doesn't have.
-    unsafe { launch(backend, batch, &chosen, arguments) }
 }
 
 /// Records `launch`.
@@ -268,6 +464,79 @@ pub unsafe fn launch(
     let dispatch = unsafe { Dispatch::new(pipeline, arguments, launch.grid, launch.group) }?;
     batch.steps.push(Step::Run(Command::Dispatch(dispatch)));
     Ok(())
+}
+
+/// Records a launch of a kernel with a thread per value of `grid`.
+///
+/// # Safety
+///
+/// As for [`launch`].
+#[cfg(any(feature = "moe", feature = "attn"))]
+pub unsafe fn values(
+    backend: &Backend,
+    batch: &mut Batch,
+    kernel: Kernel,
+    grid: [usize; 2],
+    arguments: Arguments,
+) -> Result<()> {
+    let launched = Launch {
+        kernel,
+        grid: Grid::Threads([grid[0], grid[1], 1]),
+        group: [grid[0].min(32), 1, 1],
+    };
+    // SAFETY: as for this function.
+    unsafe { launch(backend, batch, &launched, arguments) }
+}
+
+/// Records a copy of `count` values as another type.
+///
+/// # Safety
+///
+/// Both buffers must hold that many.
+#[cfg(any(feature = "moe", feature = "attn"))]
+pub unsafe fn convert(
+    backend: &Backend,
+    batch: &mut Batch,
+    kinds: [Scalar; 2],
+    count: usize,
+    [x, out]: [View; 2],
+) -> Result<()> {
+    let kernel = Kernel::new(
+        Family::Elementwise,
+        "convert",
+        &kinds.map(|kind| kind.to_string()),
+    );
+    let arguments = Arguments::in_order([(x, Use::Read), (out, Use::Write)], []);
+    // SAFETY: the kernel uses one value of each buffer per thread.
+    unsafe { values(backend, batch, kernel, [count, 1], arguments) }
+}
+
+/// Records the sum of `parts` partial products of `[rows, outputs]` values.
+///
+/// # Safety
+///
+/// `sums` must hold the parts, in `f32`, and `out` the outputs.
+#[cfg(any(feature = "quant-mlx", feature = "attn"))]
+pub unsafe fn add_parts(
+    backend: &Backend,
+    batch: &mut Batch,
+    scalar: Scalar,
+    parts: usize,
+    [rows, outputs]: [usize; 2],
+    [sums, out]: [View; 2],
+) -> Result<()> {
+    let kinds = [Scalar::F32, scalar].map(|scalar| scalar.to_string());
+    let sum = Launch {
+        kernel: Kernel::new(Family::SplitSum, "gemm_splitk_accum", &kinds),
+        grid: Grid::Threads([outputs, rows, 1]),
+        group: [outputs.min(32), 1, 1],
+    };
+    let buffers = [(sums, Use::Read), (out, Use::Write)];
+    let constants = [parts, rows * outputs, outputs].map(constant);
+    let [parts, stride, outputs] = constants;
+    let arguments = Arguments::in_order(buffers, [parts?, stride?, outputs?]);
+    // SAFETY: the kernel reads a value of every part and writes one, per thread.
+    unsafe { launch(backend, batch, &sum, arguments) }
 }
 
 /// Records an embedding of `tokens` from a matrix of `[rows, cols]`: a check of the tokens, then the launch that
@@ -352,22 +621,23 @@ pub struct Launch {
 }
 
 impl Shape {
-    /// The kernel that MLX picks for one row, with a batch of `rows`.
-    fn launch(&self, transposed: bool, rows: usize) -> Launch {
-        let (inputs, outputs) = if transposed {
-            (self.rows, self.cols)
-        } else {
-            (self.cols, self.rows)
-        };
+    /// The kernel that MLX picks for one row of the logical product, for the rows of `size`.
+    pub fn launch(&self, family: Family, transposed: bool, size: Size) -> Launch {
+        let Size {
+            rows,
+            inputs,
+            outputs,
+            together,
+        } = size;
         // Outputs that a thread has, or one if there are fewer.
         let tile = if outputs < 4 { 1 } else { 4 };
         let (template, blocks, per_group) = if transposed {
-            let (sm, sn) = if inputs >= 8192 && outputs >= 2048 {
+            let (sm, sn) = if inputs >= 8192 && together >= 2048 {
                 (4, 8)
             } else {
                 (8, 4)
             };
-            let bn = match outputs {
+            let bn = match together {
                 2048.. => 16,
                 512.. => 4,
                 _ => 2,
@@ -376,10 +646,10 @@ impl Shape {
         } else {
             let [bm, bn, sm, sn] = if inputs <= 64 {
                 [1, 1, 8, 4]
-            } else if inputs >= 16 * outputs {
+            } else if inputs >= together.saturating_mul(16) {
                 [1, 8, 1, 32]
             } else {
-                [if outputs >= 4096 { 8 } else { 4 }, 1, 1, 32]
+                [if together >= 4096 { 8 } else { 4 }, 1, 1, 32]
             };
             ("gemv", [bm, bn, sm, sn, tile, 4], bm * sm * tile)
         };
@@ -389,17 +659,56 @@ impl Shape {
         // Neither an irregular batch, nor added to something.
         arguments.extend([false; 2].map(|flag| flag.to_string()));
         Launch {
-            kernel: Kernel::new(Family::Vector, template, &arguments),
+            kernel: Kernel::new(family, template, &arguments),
             grid: Grid::Groups([outputs.div_ceil(per_group), 1, rows]),
             group: [32, bn, bm],
         }
     }
 }
 
-/// Implements the matrix families for a format whose matrices are [`Matrix`], given how it makes one and whether a matrix is
-/// one of its own.
+/// A layout of matrices this backend reads from a record.
+pub trait Stored: Layout {
+    /// The matrix of `rows × cols` whose tensors are `parts` of `record`.
+    fn matrix(
+        &self,
+        shape: [usize; 2],
+        parts: &[RecordPart],
+        record: &Arc<Allocation>,
+    ) -> Result<Matrix>;
+}
+
+impl Stored for DenseLayout {
+    fn matrix(
+        &self,
+        [rows, cols]: [usize; 2],
+        parts: &[RecordPart],
+        record: &Arc<Allocation>,
+    ) -> Result<Matrix> {
+        let [weight] = parts else {
+            return Err(Error::Shape("an unquantized matrix is one tensor".into()));
+        };
+        weight.desc.check_bytes(weight.range.len())?;
+        TensorDesc::new(self.0, [rows, cols]).check_bytes(weight.range.len())?;
+        Ok(Matrix(Kind::Dense(Unquantized {
+            weight: View::from(Arc::clone(record)).range(&weight.range)?,
+            shape: Shape {
+                rows,
+                cols,
+                scalar: Scalar::new(self.0)?,
+            },
+        })))
+    }
+}
+
+/// A format whose matrices are [`Matrix`].
+pub trait Format: QuantFormat {
+    /// Fails unless the matrix is one of the format's.
+    fn check(matrix: &Matrix) -> Result<()>;
+}
+
+/// Implements the matrix families for a [`Format`], given how it makes a matrix.
 macro_rules! matrix_families {
-    ($format:ty, |$backend:ident, $tensors:ident| $matrix:expr, |$own:ident| $check:expr) => {
+    ($format:ty, |$backend:ident, $tensors:ident| $matrix:expr) => {
         impl rheon_layers_base::Linear<$format> for $crate::Backend {
             type Matrix = $crate::base::Matrix;
 
@@ -420,9 +729,8 @@ macro_rules! matrix_families {
                 x: &$crate::Buffer,
                 out: &mut $crate::Buffer,
             ) -> rheon_core::Result<()> {
-                let $own = matrix;
-                $check?;
-                $crate::base::product(self, batch, dtype, arithmetic, false, matrix, x, out)
+                <$format as $crate::base::Format>::check(matrix)?;
+                $crate::base::whole_product(self, batch, dtype, arithmetic, false, matrix, x, out)
             }
 
             fn matmul_transposed(
@@ -434,9 +742,8 @@ macro_rules! matrix_families {
                 x: &$crate::Buffer,
                 out: &mut $crate::Buffer,
             ) -> rheon_core::Result<()> {
-                let $own = matrix;
-                $check?;
-                $crate::base::product(self, batch, dtype, arithmetic, true, matrix, x, out)
+                <$format as $crate::base::Format>::check(matrix)?;
+                $crate::base::whole_product(self, batch, dtype, arithmetic, true, matrix, x, out)
             }
         }
 
@@ -449,18 +756,19 @@ macro_rules! matrix_families {
                 tokens: &$crate::Buffer,
                 out: &mut $crate::Buffer,
             ) -> rheon_core::Result<()> {
-                let $own = matrix;
-                $check?;
+                <$format as $crate::base::Format>::check(matrix)?;
                 $crate::base::embed_rows(self, batch, dtype, matrix, tokens, out)
             }
         }
     };
 }
-matrix_families!(
-    Dense,
-    |backend, tensors| dense(backend, tensors),
-    |matrix| matrix.unquantized()
-);
+matrix_families!(Dense, |backend, tensors| dense(backend, tensors));
+
+impl Format for Dense {
+    fn check(matrix: &Matrix) -> Result<()> {
+        matrix.unquantized()
+    }
+}
 
 /// Every row is a batch of its own.
 impl ExactLinear<Dense> for Backend {}
@@ -545,9 +853,11 @@ mod tests {
     use rheon_core::{Backend as _, Completion as _, Dense, Queue as _, WeightArithmetic::Stored};
     use rheon_layers_base::{Add as _, Embedding, Linear, NormParams, RmsNorm as _};
 
+    use crate::buffer;
+
     use super::{
-        Backend, Batch, Buffer, Command, DType, DenseMatrix, Error, Grid, Kind, Result, Scalar,
-        Shape, Size, Step, TensorDesc, TensorView, Unquantized, Use, dense_product, norm,
+        Backend, Batch, DType, DenseMatrix, Error, Family, Grid, Kind, Result, Scalar, Shape, Size,
+        Step, TensorDesc, TensorView, Unquantized, Use, dense_product, norm,
     };
 
     fn shape([rows, cols]: [usize; 2]) -> Shape {
@@ -560,7 +870,14 @@ mod tests {
 
     /// Kernel and threadgroups of a product of `rows` rows, without the arguments that all share.
     fn choice(transposed: bool, size: [usize; 2], rows: usize) -> (String, Grid, [usize; 3]) {
-        let launch = shape(size).launch(transposed, rows);
+        let [outputs, inputs] = if transposed { [size[1], size[0]] } else { size };
+        let call = Size {
+            rows,
+            inputs,
+            outputs,
+            together: outputs,
+        };
+        let launch = shape(size).launch(Family::Vector, transposed, call);
         let name = launch.kernel.to_string();
         let name = name
             .replace("bfloat16_t, ", "")
@@ -586,6 +903,39 @@ mod tests {
                 (want.into(), grid, group),
                 "{size:?}"
             );
+        }
+    }
+
+    /// The width of a stack decides how terms are grouped, and the matrix's own width which outputs there are.
+    #[test]
+    fn parts_of_a_stack_keep_their_own_tiles_and_groups() {
+        let launch = |outputs, together| {
+            let size = Size {
+                rows: 7,
+                inputs: 320,
+                outputs,
+                together,
+            };
+            let launch = shape([outputs, 320]).launch(Family::Vector, false, size);
+            (launch.kernel.to_string(), launch.grid)
+        };
+        for (outputs, together, want, groups) in [
+            (
+                20,
+                20,
+                "gemv<bfloat16_t, 1, 8, 1, 32, 4, 4, false, false>",
+                5,
+            ),
+            (
+                20,
+                40,
+                "gemv<bfloat16_t, 4, 1, 1, 32, 4, 4, false, false>",
+                2,
+            ),
+            (3, 6, "gemv<bfloat16_t, 1, 8, 1, 32, 1, 4, false, false>", 3),
+        ] {
+            let grid = Grid::Groups([groups, 1, 7]);
+            assert_eq!(launch(outputs, together), (want.into(), grid));
         }
     }
 
@@ -634,6 +984,7 @@ mod tests {
                 rows,
                 inputs,
                 outputs,
+                together: outputs,
             };
             size.check_offsets(matrix.0, Some(matrix.1 * 8))
         };
@@ -655,30 +1006,14 @@ mod tests {
         }
     }
 
-    fn buffer(backend: &Backend, dtype: DType, len: usize) -> Buffer {
-        backend.alloc(&TensorDesc::new(dtype, [len])).unwrap()
-    }
-
-    /// What `record` records: the allocations of each launch, with their uses, and how many checks come before it.
+    /// The launches that `record` records.
     fn recorded(
         backend: &Backend,
         record: impl FnOnce(&mut Batch) -> Result<()>,
     ) -> Vec<(usize, Vec<(u64, Use)>)> {
         let mut batch = backend.new_queue().unwrap().batch();
         record(&mut batch).unwrap();
-        let mut checks = 0;
-        let mut launches = Vec::new();
-        for step in &batch.steps {
-            match step {
-                Step::Check(_) => checks += 1,
-                Step::Run(Command::Dispatch(dispatch)) => {
-                    let uses = dispatch.uses().into_iter();
-                    launches.push((checks, uses.map(|(a, mode)| (a.id(), mode)).collect()));
-                }
-                _ => panic!("not a launch"),
-            }
-        }
-        launches
+        batch.launches()
     }
 
     #[test]
@@ -694,8 +1029,8 @@ mod tests {
             Kind::Quantized(_) => panic!("{matrix:?}"),
         };
         let (wide, mut narrow) = (
-            buffer(&backend, DType::BF16, 4),
-            buffer(&backend, DType::BF16, 2),
+            buffer(&backend, DType::BF16, [4]),
+            buffer(&backend, DType::BF16, [2]),
         );
         let (wide_id, narrow_id) = (wide.0.id(), narrow.0.id());
         let got = recorded(&backend, |batch| {
@@ -716,8 +1051,8 @@ mod tests {
         ];
         assert_eq!(got, [(0, want)]);
 
-        let ids = buffer(&backend, DType::U32, 1);
-        let mut out = buffer(&backend, DType::BF16, 4);
+        let ids = buffer(&backend, DType::U32, [1]);
+        let mut out = buffer(&backend, DType::BF16, [4]);
         let (ids_id, out_id) = (ids.0.id(), out.0.id());
         let got = recorded(&backend, |batch| {
             Embedding::<Dense>::embed(&backend, batch, DType::BF16, &matrix, &ids, &mut out)
@@ -742,7 +1077,7 @@ mod tests {
         ];
         assert_eq!(got, [(0, want)]);
 
-        let norm = buffer(&backend, DType::F32, 4);
+        let norm = buffer(&backend, DType::F32, [4]);
         let norm_id = norm.0.id();
         let params = NormParams {
             dtype: DType::BF16,
@@ -769,8 +1104,8 @@ mod tests {
         let view = TensorView::new(TensorDesc::new(DType::F32, [4, 1]), &values).unwrap();
         let matrix = DenseMatrix::new(view).unwrap();
         let matrix = Linear::<Dense>::matrix(&backend, &matrix).unwrap();
-        let mut ids = buffer(&backend, DType::U32, 2);
-        let mut out = buffer(&backend, DType::F32, 2);
+        let mut ids = buffer(&backend, DType::U32, [2]);
+        let mut out = buffer(&backend, DType::F32, [2]);
         ids.overwrite(&[3, 0, 0, 0, 1, 0, 0, 0]).unwrap();
         let mut batch = queue.batch();
         Embedding::<Dense>::embed(&backend, &mut batch, DType::F32, &matrix, &ids, &mut out)
@@ -788,24 +1123,27 @@ mod tests {
     #[test]
     fn products_whose_offsets_do_not_fit_record_nothing() {
         let backend = Backend::new().unwrap();
-        let small = buffer(&backend, DType::BF16, 1);
+        let small = buffer(&backend, DType::BF16, [1]);
         let matrix = Unquantized {
             weight: super::view(&small),
             shape: shape([65_536, 65_536]),
         };
-        let x = buffer(&backend, DType::BF16, 65_536);
+        let x = buffer(&backend, DType::BF16, [65_536]);
         for transposed in [false, true] {
             let mut batch = backend.new_queue().unwrap().batch();
-            let got = dense_product(
-                &backend,
-                &mut batch,
-                DType::BF16,
-                Stored,
-                transposed,
-                &matrix,
-                &x,
-                &x,
-            );
+            let view = || super::view(&x);
+            let size = Size {
+                rows: 1,
+                inputs: 65_536,
+                outputs: 65_536,
+                together: 65_536,
+            };
+            let dtype = DType::BF16;
+            let (batch_, x, out) = (&mut batch, view(), view());
+            // SAFETY: nothing is committed.
+            let got = unsafe {
+                dense_product(&backend, batch_, dtype, transposed, &matrix, x, out, size)
+            };
             assert_matches!(got, Err(Error::Unsupported(_)));
             assert!(batch.steps.is_empty());
         }

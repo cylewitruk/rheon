@@ -131,11 +131,11 @@ fn delta_attention_follows_its_definition() {
             let mut y = Vec::new();
             for h in 0..2 {
                 let unit = |x: &[f32], scale: f32| -> Vec<f32> {
-                    let inverse = (dot(x, x) / 3.0 + 1e-6 / 3.0).sqrt().recip();
+                    let inverse = (dot(x, x) + 1e-6).sqrt().recip();
                     x.iter().map(|x| round(t, (x * inverse) * scale)).collect()
                 };
-                let q = unit(&mixed[h * 3..][..3], 1.0 / 3.0);
-                let k = unit(&mixed[6 + h * 3..][..3], 3.0_f32.sqrt().recip());
+                let q = unit(&mixed[h * 3..][..3], 3.0_f32.sqrt().recip());
+                let k = unit(&mixed[6 + h * 3..][..3], 1.0);
                 let v = &mixed[12 + h * 3..][..3];
                 let g: Vec<f32> = (0..3)
                     .map(|i| {
@@ -561,8 +561,7 @@ fn choice(t: DType, xs: &[f32]) -> Vec<usize> {
         })
         .collect();
     scores.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    let mut blocks: Vec<usize> = scores[..2].iter().map(|s| s.1).collect();
-    blocks.sort_unstable();
+    let blocks: Vec<usize> = scores[..2].iter().map(|s| s.1).collect();
     let mut keys: Vec<usize> = blocks.iter().flat_map(|b| [b * 2, b * 2 + 1]).collect();
     if n % 2 == 1 {
         keys.push(n - 1);

@@ -134,6 +134,7 @@ fn a_feed_forward_layer_rounds_each_projection_and_the_activation() {
                 hidden: 2,
                 intermediate: 3,
                 clamp,
+                stacked: false,
             };
             let x = values(t, 4, 9);
             let mut out = empty(&params.rows(2));

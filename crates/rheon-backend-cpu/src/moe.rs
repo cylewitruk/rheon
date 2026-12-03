@@ -1,21 +1,21 @@
 //! Mixture-of-experts kernels. An expert's buffer holds its record: its gate, up and down matrices.
 
 use rheon_core::{
-    DType, Error, PickId, QuantFormat, RecordArithmetic, RecordLayout, RecordMatrix, RecordPart,
-    Result, RouteRow, Routing, TensorDesc, TensorView, WeightArithmetic,
+    Error, PickId, QuantFormat, RecordArithmetic, RecordLayout, RecordMatrix, RecordPart, Result,
+    Routing, TensorView, WeightArithmetic,
     backend::{Batch as _, DeviceBuffer as _},
 };
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
     ExactMoe, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouter, PickRows, RouterParams,
-    RouterWeights, swiglu_record,
+    RouterWeights, check_experts, check_router, swiglu_record,
 };
 
 use crate::{
     Backend, Batch, Buffer, Command,
     base::{self, Loader, Matrix},
-    element::{Element, decode},
-    math::{dot, sigmoid, swiglu},
+    element::Element,
+    math::{self, dot, sigmoid, swiglu},
 };
 
 pub enum Op {
@@ -60,7 +60,7 @@ impl Route {
                 .map(|(s, b)| s + b)
                 .zip(0..)
                 .collect();
-            ids.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+            ids.sort_by(math::order);
             ids.truncate(p.top);
             let mut weights: Vec<f32> = ids.iter().map(|&(_, id)| scores[id as usize]).collect();
             if p.normalize && p.top > 1 {
@@ -187,14 +187,7 @@ impl MoeRouter for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
-        let rows = t.rows(x, params.hidden)?;
-        if params.top == 0 || params.top > params.experts || params.experts > 1 << 16 {
-            return Err(Error::Shape(format!("a router of {params:?}")));
-        }
-        TensorDesc::new(DType::F32, [params.experts, params.hidden])
-            .check_bytes(weights.matrix.byte_len())?;
-        TensorDesc::new(DType::F32, [params.experts]).check_bytes(weights.bias.byte_len())?;
-        params.route(rows).check_bytes(out.byte_len())?;
+        check_router(params, weights, x, out)?;
         batch.run(Command::Moe(Box::new(Op::Route(Route {
             t,
             params: *params,
@@ -207,29 +200,7 @@ impl MoeRouter for Backend {
     }
 
     fn read_route(&self, params: &RouterParams, route: &Buffer) -> Result<Routing> {
-        let rows = Element::F32.rows(route, 2 * params.top)?;
-        let words = decode(&route.lock(), u32::from_le_bytes);
-        let rows = words
-            .chunks_exact(2 * params.top)
-            .take(rows)
-            .map(|row| {
-                let (ids, weights) = row.split_at(params.top);
-                let ids = ids.iter().map(|&id| {
-                    u16::try_from(id)
-                        .ok()
-                        .filter(|id| usize::from(*id) < params.experts)
-                        .ok_or_else(|| Error::Backend(format!("a route to expert {id}")))
-                });
-                Ok(RouteRow {
-                    ids: ids.collect::<Result<_>>()?,
-                    weights: weights.iter().map(|&w| f32::from_bits(w)).collect(),
-                })
-            })
-            .collect::<Result<_>>()?;
-        Ok(Routing {
-            rows,
-            order: params.order,
-        })
+        params.decode(&route.lock())
     }
 }
 
@@ -246,28 +217,12 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeExperts<Q> for Backend {
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
         let rows = t.rows(x, params.hidden)?;
-        if params.intermediate == 0 {
-            return Err(Error::Shape(format!("experts of {params:?}")));
-        }
         let matrices = swiglu_record(params, record)?;
         for (at, matrix) in matrices.iter().enumerate() {
             let rounds = base::Stored::rounds(&matrix.layout);
             base::check_rounded(t, arithmetic.at(at), rounds)?;
         }
-        let mut picks = 0;
-        for expert in &experts {
-            let held = expert.lease.buffer().byte_len();
-            if held < record.size() {
-                return Err(Error::Shape(format!(
-                    "a {}-byte record in {held} bytes",
-                    record.size()
-                )));
-            }
-            if let Some(pick) = expert.picks.iter().find(|p| p.row >= rows) {
-                return Err(Error::Shape(format!("{pick:?} of {rows} rows")));
-            }
-            picks += expert.picks.len();
-        }
+        let picks = check_experts(params, record, rows, &experts)?;
         params.rows(picks).check_bytes(out.byte_len())?;
         let served = experts
             .into_iter()

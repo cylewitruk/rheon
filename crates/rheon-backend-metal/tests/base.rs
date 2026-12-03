@@ -8,12 +8,15 @@ use half::bf16;
 use rheon_backend_metal::{Backend, Buffer};
 use rheon_core::{
     Backend as _, Batch as _, Completion as _, DType, Dense, DenseMatrix, DeviceBuffer as _, Error,
-    Queue as _, Result, TensorDesc, TensorView,
+    Queue as _, TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
 use rheon_layers_base::{Add as _, Embedding, Linear, NormParams, RmsNorm as _};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
+use rows::{desc, floats, pattern, run, same, view};
+
+mod rows;
 
 type File = Safetensors<&'static [u8]>;
 
@@ -33,49 +36,6 @@ fn cases(file: &File, prefix: &str, part: &str) -> Vec<String> {
     cases
 }
 
-fn desc(dtype: DType, rows: usize, width: usize) -> TensorDesc {
-    TensorDesc::new(dtype, [rows, width])
-}
-
-fn view(dtype: DType, rows: usize, bytes: &[u8]) -> TensorView<'_> {
-    let width = bytes.len() / dtype.size_bytes() / rows;
-    TensorView::new(desc(dtype, rows, width), bytes).unwrap()
-}
-
-/// Runs what `record` records, and returns the bytes of its output.
-fn run(
-    backend: &Backend,
-    out: &TensorDesc,
-    record: impl FnOnce(&mut rheon_backend_metal::Batch, &mut Buffer) -> Result<()>,
-) -> Vec<u8> {
-    let queue = backend.new_queue().unwrap();
-    let mut out = backend.alloc(out).unwrap();
-    let mut batch = queue.batch();
-    record(&mut batch, &mut out).unwrap();
-    queue.commit(batch).wait_host().unwrap();
-    out.to_bytes()
-}
-
-/// Checks that `got` is `want`, and says where they differ.
-#[track_caller]
-fn same(name: &str, got: &[u8], want: &[u8], dtype: DType) {
-    assert_eq!(got.len(), want.len(), "{name}");
-    let size = dtype.size_bytes();
-    let wrong: Vec<_> = got
-        .chunks(size)
-        .zip(want.chunks(size))
-        .enumerate()
-        .filter(|(_, (got, want))| got != want)
-        .collect();
-    assert!(
-        wrong.is_empty(),
-        "{name}: {} of {} differ, first {:?}",
-        wrong.len(),
-        got.len() / size,
-        wrong[0]
-    );
-}
-
 fn dense_product(
     backend: &Backend,
     weight: &TensorView<'_>,
@@ -91,7 +51,7 @@ fn dense_product(
     let (dtype, rows) = (x.desc().dtype, x.desc().shape[0]);
     let input = backend.upload(x).unwrap();
     let width = if transposed { inputs } else { outputs };
-    run(backend, &desc(dtype, rows, width), |batch, out| {
+    run(backend, &desc(dtype, rows, width), 0xee, |batch, out| {
         if transposed {
             let (m, x) = (&matrix, &input);
             Linear::<Dense>::matmul_transposed(backend, batch, dtype, arithmetic, m, x, out)
@@ -99,15 +59,6 @@ fn dense_product(
             Linear::<Dense>::matmul(backend, batch, dtype, arithmetic, &matrix, &input, out)
         }
     })
-}
-
-/// The matrix of a large case, from its table.
-fn large(table: &TensorView<'_>, outputs: usize, inputs: usize) -> Vec<u8> {
-    let table = table.bytes().as_chunks::<2>().0;
-    (0..outputs)
-        .flat_map(|row| (0..inputs).map(move |col| (row * 7 + col * 13) % 256))
-        .flat_map(|at| table[at])
-        .collect()
 }
 
 fn sizes(case: &str) -> [usize; 2] {
@@ -150,7 +101,7 @@ fn large_dense_products_equal_mlxs() {
     for case in cases {
         let get = |part: &str| file.get(&format!("{case}.{part}")).unwrap();
         let [outputs, inputs] = sizes(&case);
-        let bytes = large(&get("table"), outputs, inputs);
+        let bytes = pattern(get("table").bytes(), 2, outputs, inputs);
         let weight = view(DType::BF16, outputs, &bytes);
         let got = dense_product(&backend, &weight, false, Stored, &get("x"));
         same(
@@ -206,10 +157,6 @@ fn dense_rows_are_independent() {
             assert_eq!(all, rows, "[{outputs}, {inputs}], {transposed}");
         }
     }
-}
-
-fn floats(dtype: DType, bytes: &[u8]) -> Vec<f32> {
-    view(dtype, 1, bytes).to_f32s().unwrap()
 }
 
 #[track_caller]
@@ -275,7 +222,7 @@ fn embed(
 ) -> Vec<u8> {
     let matrix = Linear::<Affine>::matrix(backend, tensors).unwrap();
     let count = tokens.byte_len() / 4;
-    run(backend, &desc(dtype, count, cols), |batch, out| {
+    run(backend, &desc(dtype, count, cols), 0xee, |batch, out| {
         Embedding::<Affine>::embed(backend, batch, dtype, &matrix, tokens, out)
     })
 }
@@ -374,7 +321,7 @@ fn unquantized_embeddings_are_the_stored_rows() {
     let ids = tokens(&backend, &[1, 0, 1]);
     let rows = [&values[4..], &values[..4], &values[4..]].concat();
     for dtype in [DType::F32, DType::BF16] {
-        let got = run(&backend, &desc(dtype, 3, 4), |batch, out| {
+        let got = run(&backend, &desc(dtype, 3, 4), 0xee, |batch, out| {
             Embedding::<Dense>::embed(&backend, batch, dtype, &matrix, &ids, out)
         });
         let want: Vec<u8> = rows
@@ -495,7 +442,7 @@ fn sums_equal_mlxs() {
     for (case, dtype) in [("sum.bf16", DType::BF16), ("sum.f32", DType::F32)] {
         let get = |part: &str| file.get(&format!("{case}.{part}")).unwrap();
         let [a, b] = ["a", "b"].map(|part| backend.upload(&get(part)).unwrap());
-        let got = run(&backend, get("sum").desc(), |batch, out| {
+        let got = run(&backend, get("sum").desc(), 0xee, |batch, out| {
             backend.add(batch, dtype, &a, &b, out)
         });
         same(case, &got, get("sum").bytes(), dtype);
@@ -511,7 +458,7 @@ fn norm(backend: &Backend, x: &TensorView<'_>, weight: &TensorView<'_>) -> Vec<u
         eps: EPS,
     };
     let [x_, weight] = [x, weight].map(|tensor| backend.upload(tensor).unwrap());
-    run(backend, x.desc(), |batch, out| {
+    run(backend, x.desc(), 0xee, |batch, out| {
         backend.rms_norm(batch, &params, &weight, &x_, out)
     })
 }

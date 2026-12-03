@@ -5,17 +5,18 @@
 
 use std::{fmt, sync::Arc};
 
-use rheon_core::{DType, Error, HostMatrix as _, Result, TensorDesc, TensorView, WeightArithmetic};
-use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
+use rheon_core::{
+    DType, Error, HostMatrix as _, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic,
+};
+use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors};
 
 use crate::{
     Backend, Batch, Buffer,
     access::Use,
-    base::{self, Launch, Matrix, Scalar, Size, constant, view},
-    dispatch::{Arguments, Dispatch, Grid},
+    base::{self, Format, Launch, Matrix, Scalar, Size, Stored, constant},
+    dispatch::{Arguments, Grid},
     kernels::{Family, Kernel},
     memory::{Allocation, View},
-    queue::{Command, Step},
 };
 
 /// A quantized matrix on the device.
@@ -49,6 +50,13 @@ enum Rounded {
 
 /// Outputs that `qmv_quad` computes at once.
 const QUAD: usize = 64;
+
+impl Quantized {
+    /// Rows (outputs) and columns (inputs).
+    pub const fn shape(&self) -> [usize; 2] {
+        [self.shape.rows, self.shape.cols]
+    }
+}
 
 impl Shape {
     /// A kernel with `rest` after the template arguments that all start with.
@@ -119,8 +127,41 @@ impl Shape {
         }
     }
 
-    /// `x · Wᵀ` with rounded weights.
-    fn forward_rounded(&self, rows: usize) -> Rounded {
+    /// `x · Wᵀ` with the stored weights, for picks of a gather.
+    #[cfg(feature = "moe")]
+    fn gathered_stored(&self, rows: usize) -> Launch {
+        let whole = self.rows.is_multiple_of(8) && self.cols.is_multiple_of(self.fast_block());
+        let template = if whole {
+            "affine_qmv_fast"
+        } else {
+            "affine_qmv"
+        };
+        Launch {
+            kernel: self.kernel(template, [&false, &false]),
+            grid: Grid::Groups([rows, self.rows.div_ceil(8), 1]),
+            group: [32, 2, 1],
+        }
+    }
+
+    /// `x · Wᵀ` with rounded weights, for picks of a sorted gather.
+    #[cfg(feature = "moe")]
+    fn gathered_rounded(&self, rows: usize) -> Launch {
+        let sizes: [&dyn fmt::Display; 6] = [&16, &32, &32, &1, &2, &true];
+        let aligned = [
+            (201, self.rows.is_multiple_of(32)),
+            (202, self.cols.is_multiple_of(32)),
+        ];
+        Launch {
+            kernel: self
+                .kernel("affine_gather_qmm_rhs", sizes)
+                .with_constants(&aligned),
+            grid: Grid::Groups([self.rows.div_ceil(32), rows.div_ceil(16), 1]),
+            group: [32, 2, 1],
+        }
+    }
+
+    /// `x · Wᵀ` with rounded weights, for `rows` rows of a logical product of `together` outputs.
+    fn forward_rounded(&self, rows: usize, together: usize) -> Rounded {
         let tiles = [self.rows.div_ceil(32), rows.div_ceil(32)];
         let aligned = self.rows.is_multiple_of(32);
         let launch = |kernel, parts| Launch {
@@ -128,7 +169,8 @@ impl Shape {
             grid: Grid::Groups([tiles[0], tiles[1], parts]),
             group: [32, 2, 2],
         };
-        match parts(tiles, self.cols, self.params.group_size()) {
+        let all = [together.div_ceil(32), tiles[1]];
+        match parts(all, self.cols, self.params.group_size()) {
             1 => Rounded::Whole(launch(self.kernel("affine_qmm_t", [&aligned, &false]), 1)),
             count => Rounded::Split {
                 parts: launch(self.kernel("affine_qmm_t_splitk", [&aligned]), count),
@@ -207,63 +249,164 @@ fn quantized(
     })
 }
 
-matrix_families!(
-    Affine,
-    |backend, tensors| match tensors {
-        AffineTensors::Quantized {
-            weight,
-            scales,
-            biases,
-            params,
-            ..
-        } => {
-            let matrix = quantized(backend, [weight, scales, biases], *params, tensors.shape())?;
-            Ok(Matrix::from(matrix))
+/// Quantized matrices in a record have no padding, so only `gathered` products may use them.
+impl Stored for AffineLayout {
+    fn matrix(
+        &self,
+        shape: [usize; 2],
+        parts: &[RecordPart],
+        record: &Arc<Allocation>,
+    ) -> Result<Matrix> {
+        let (params, weight, scales, biases) = match (self, parts) {
+            (Self::Dense(layout), _) => return Stored::matrix(layout, shape, parts, record),
+            (Self::Quantized { params, .. }, [weight, scales, biases]) => {
+                (*params, weight, scales, biases)
+            }
+            _ => return Err(Error::Shape("a quantized matrix is three tensors".into())),
+        };
+        if params.shape(&weight.desc, &scales.desc, &biases.desc)? != shape {
+            return Err(Error::Shape(format!(
+                "parts that aren't a {shape:?} matrix"
+            )));
         }
-        AffineTensors::Dense(matrix) => base::dense(backend, matrix),
-    },
-    |_matrix| Ok::<(), Error>(())
-);
+        let view = |part: &RecordPart| {
+            part.desc.check_bytes(part.range.len())?;
+            View::from(Arc::clone(record)).range(&part.range)
+        };
+        let [rows, cols] = shape;
+        Ok(Matrix::from(Quantized {
+            weight: view(weight)?,
+            scales: view(scales)?,
+            biases: view(biases)?,
+            shape: Shape {
+                rows,
+                cols,
+                params,
+                scalar: Scalar::new(scales.desc.dtype)?,
+            },
+        }))
+    }
+}
 
-/// A product with a quantized matrix.
+matrix_families!(Affine, |backend, tensors| match tensors {
+    AffineTensors::Quantized {
+        weight,
+        scales,
+        biases,
+        params,
+        ..
+    } => {
+        let matrix = quantized(backend, [weight, scales, biases], *params, tensors.shape())?;
+        Ok(Matrix::from(matrix))
+    }
+    AffineTensors::Dense(matrix) => base::dense(backend, matrix),
+});
+
+impl Format for Affine {
+    fn check(_matrix: &Matrix) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A product of `size` with a quantized matrix of that size, from `x` to `out`.
+///
+/// # Safety
+///
+/// `x` and `out` must hold the rows of `size`, and the matrix must not be a record's: one kernel reads past it.
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
-pub fn product(
+pub unsafe fn product(
     backend: &Backend,
     batch: &mut Batch,
     dtype: DType,
     arithmetic: WeightArithmetic,
     transposed: bool,
     matrix: &Quantized,
-    x: &Buffer,
-    out: &Buffer,
+    x: View,
+    out: View,
+    size: Size,
 ) -> Result<()> {
     let shape = &matrix.shape;
-    let ends = if transposed {
-        [shape.rows, shape.cols]
-    } else {
-        [shape.cols, shape.rows]
-    };
-    let size = Size::new(dtype, ends, x, out)?;
     shape.check(dtype, arithmetic)?;
     shape.check_offsets(size)?;
     match (transposed, arithmetic) {
         (false, WeightArithmetic::Stored) => {
             let launch = shape.forward_stored(size.rows);
-            vectors(backend, batch, &launch, matrix, x, out, size)
+            // SAFETY: as for this function, and the offsets are checked.
+            unsafe { vectors(backend, batch, &launch, matrix, x, out, size) }
         }
-        (false, WeightArithmetic::Rounded) => match shape.forward_rounded(size.rows) {
-            Rounded::Whole(launch) => rows(backend, batch, &launch, matrix, x, out, size),
-            Rounded::Split { parts, count } => {
-                split(backend, batch, &parts, count, matrix, x, out, size)
+        (false, WeightArithmetic::Rounded) => {
+            match shape.forward_rounded(size.rows, size.together) {
+                Rounded::Whole(launch) => {
+                    // SAFETY: as for this function, and the offsets are checked.
+                    unsafe { rows(backend, batch, &launch, matrix, x, out, size) }
+                }
+                Rounded::Split { parts, count } => {
+                    // SAFETY: as for this function, and the offsets are checked.
+                    unsafe { split(backend, batch, &parts, count, matrix, x, out, size) }
+                }
             }
-        },
+        }
         (true, WeightArithmetic::Stored) => {
             let launch = shape.transposed_stored(size.rows);
-            vectors(backend, batch, &launch, matrix, x, out, size)
+            // SAFETY: as for this function, and the offsets are checked.
+            unsafe { vectors(backend, batch, &launch, matrix, x, out, size) }
         }
         (true, WeightArithmetic::Rounded) => {
             let launch = shape.transposed_rounded(size.rows);
-            rows(backend, batch, &launch, matrix, x, out, size)
+            // SAFETY: as for this function, and the offsets are checked.
+            unsafe { rows(backend, batch, &launch, matrix, x, out, size) }
+        }
+    }
+}
+
+/// A forward product of `size` for an expert's picks, with the kernels of MLX's gathers.
+///
+/// # Safety
+///
+/// `x` and `out` must hold the rows of `size`, which must fit the matrix.
+#[cfg(feature = "moe")]
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
+pub unsafe fn gathered(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    matrix: &Quantized,
+    x: View,
+    out: View,
+    size: Size,
+) -> Result<()> {
+    let shape = &matrix.shape;
+    shape.check(dtype, arithmetic)?;
+    shape.check_offsets(size)?;
+    match arithmetic {
+        WeightArithmetic::Stored => {
+            let launch = shape.gathered_stored(size.rows);
+            // SAFETY: as for this function, and the offsets are checked.
+            unsafe { vectors(backend, batch, &launch, matrix, x, out, size) }
+        }
+        WeightArithmetic::Rounded => {
+            // A stack of one, whose picks start at the first row.
+            let start = Allocation::new(&backend.device, size_of::<i32>())?;
+            let launch = shape.gathered_rounded(size.rows);
+            let arguments = Arguments::in_order(
+                [
+                    (x, Use::Read),
+                    (matrix.weight.clone(), Use::Read),
+                    (matrix.scales.clone(), Use::Read),
+                    (matrix.biases.clone(), Use::Read),
+                    (View::from(Arc::new(start)), Use::Read),
+                    (out, Use::Write),
+                ],
+                [
+                    constant(size.rows)?,
+                    constant(size.outputs)?,
+                    constant(size.inputs)?,
+                    1,
+                ],
+            );
+            // SAFETY: as for this function: the one offset is zero, and the kernel writes `out` alone.
+            unsafe { base::launch(backend, batch, &launch, arguments) }
         }
     }
 }
@@ -322,45 +465,48 @@ pub fn embed(
 
 impl Quantized {
     /// The buffers that every kernel takes.
-    fn buffers(&self, x: &Buffer, out: View) -> [(View, Use); 5] {
+    fn buffers(&self, x: View, out: View) -> [(View, Use); 5] {
         [
             (self.weight.clone(), Use::Read),
             (self.scales.clone(), Use::Read),
             (self.biases.clone(), Use::Read),
-            (view(x), Use::Read),
+            (x, Use::Read),
             (out, Use::Write),
         ]
     }
 }
 
 /// A kernel that takes the inputs and outputs of a row.
-fn vectors(
+///
+/// # Safety
+///
+/// As for [`base::launch`], with `x` and `out` of the rows of `size`.
+unsafe fn vectors(
     backend: &Backend,
     batch: &mut Batch,
     launch: &Launch,
     matrix: &Quantized,
-    x: &Buffer,
-    out: &Buffer,
+    x: View,
+    out: View,
     size: Size,
 ) -> Result<()> {
     let constants = [constant(size.inputs)?, constant(size.outputs)?];
-    run(
-        backend,
-        batch,
-        launch,
-        matrix.buffers(x, view(out)),
-        constants,
-    )
+    // SAFETY: as for this function: these kernels only write their last buffer.
+    unsafe { run(backend, batch, launch, matrix.buffers(x, out), constants) }
 }
 
 /// A kernel that also takes the number of rows.
-fn rows(
+///
+/// # Safety
+///
+/// As for [`base::launch`], with `x` and `out` of the rows of `size`.
+unsafe fn rows(
     backend: &Backend,
     batch: &mut Batch,
     launch: &Launch,
     matrix: &Quantized,
-    x: &Buffer,
-    out: &Buffer,
+    x: View,
+    out: View,
     size: Size,
 ) -> Result<()> {
     let constants = [
@@ -368,32 +514,30 @@ fn rows(
         constant(size.outputs)?,
         constant(size.rows)?,
     ];
-    run(
-        backend,
-        batch,
-        launch,
-        matrix.buffers(x, view(out)),
-        constants,
-    )
+    // SAFETY: as for this function: these kernels only write their last buffer.
+    unsafe { run(backend, batch, launch, matrix.buffers(x, out), constants) }
 }
 
 /// A product in `count` parts, added in `f32` and rounded once.
+///
+/// # Safety
+///
+/// As for [`base::launch`], with `x` and `out` of the rows of `size`.
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
-fn split(
+unsafe fn split(
     backend: &Backend,
     batch: &mut Batch,
     launch: &Launch,
     count: usize,
     matrix: &Quantized,
-    x: &Buffer,
-    out: &Buffer,
+    x: View,
+    out: View,
     size: Size,
 ) -> Result<()> {
     let values = size.rows * size.outputs;
     let desc = TensorDesc::new(DType::F32, [count, values]);
     let sums = View::from(Arc::new(Allocation::for_desc(&backend.device, &desc)?));
-    let [stride, outputs, parts] = [values, size.outputs, count].map(constant);
-    let (stride, outputs, parts) = (stride?, outputs?, parts?);
+    let (stride, outputs) = (constant(values)?, constant(size.outputs)?);
     let constants = [
         constant(size.inputs)?,
         outputs,
@@ -401,44 +545,42 @@ fn split(
         constant(size.inputs / count)?,
         stride,
     ];
-    let sum = backend.kernels.get(Kernel::new(
-        Family::SplitSum,
-        "gemm_splitk_accum",
-        &[Scalar::F32, matrix.shape.scalar].map(|scalar| scalar.to_string()),
-    ))?;
-    let buffers = [(sums.clone(), Use::Read), (view(out), Use::Write)];
-    // SAFETY: the kernel reads `count` values and writes one per thread of the grid, within both buffers.
-    let dispatch = unsafe {
-        Dispatch::new(
-            sum,
-            Arguments::in_order(buffers, [parts, stride, outputs]),
-            Grid::Threads([size.outputs, size.rows, 1]),
-            [size.outputs.min(32), 1, 1],
-        )
-    }?;
-    // Last, so that a failure leaves the batch as it was.
-    run(backend, batch, launch, matrix.buffers(x, sums), constants)?;
-    batch.steps.push(Step::Run(Command::Dispatch(dispatch)));
-    Ok(())
+    let shape = [size.rows, size.outputs];
+    batch.atomically(|batch| {
+        // SAFETY: as for this function, and `sums` holds the rows of every part.
+        unsafe {
+            run(
+                backend,
+                batch,
+                launch,
+                matrix.buffers(x, sums.clone()),
+                constants,
+            )?;
+            base::add_parts(
+                backend,
+                batch,
+                matrix.shape.scalar,
+                count,
+                shape,
+                [sums, out],
+            )
+        }
+    })
 }
 
-fn run<const N: usize>(
+/// # Safety
+///
+/// As for [`base::launch`].
+unsafe fn run<const N: usize>(
     backend: &Backend,
     batch: &mut Batch,
     launch: &Launch,
     buffers: [(View, Use); 5],
     constants: [i32; N],
 ) -> Result<()> {
-    // SAFETY: the callers size `x` and the output for the product, `Backend::quantized` pads the matrix for the one
-    // kernel that reads past it, and these kernels only write their last buffer.
-    unsafe {
-        base::launch(
-            backend,
-            batch,
-            launch,
-            Arguments::in_order(buffers, constants),
-        )
-    }
+    let arguments = Arguments::in_order(buffers, constants);
+    // SAFETY: as for this function.
+    unsafe { base::launch(backend, batch, launch, arguments) }
 }
 
 #[cfg(test)]
@@ -451,9 +593,11 @@ mod tests {
         backend::DeviceBuffer as _,
     };
 
+    use crate::base::view as all_of;
+
     use super::{
-        AffineParams, Backend, Batch, Buffer, Command, Error, Grid, Quantized, Result, Rounded,
-        Scalar, Shape, Size, Step, Use, View, parts, product, quantized,
+        AffineParams, Backend, Batch, Buffer, Error, Grid, Quantized, Result, Rounded, Scalar,
+        Shape, Size, Use, View, parts, product, quantized,
     };
 
     /// A `bf16` matrix of zeros, at 4 bits in groups of 64.
@@ -495,16 +639,31 @@ mod tests {
             (narrow, wide)
         };
         let mut batch = backend.new_queue().unwrap().batch();
-        let done = product(
-            backend,
-            &mut batch,
-            DType::BF16,
-            arithmetic,
-            !forward,
-            matrix,
-            &x,
-            &out,
-        );
+        let (inputs, outputs) = if forward {
+            (inputs, outputs)
+        } else {
+            (outputs, inputs)
+        };
+        let size = Size {
+            rows,
+            inputs,
+            outputs,
+            together: outputs,
+        };
+        // SAFETY: nothing is committed.
+        let done = unsafe {
+            product(
+                backend,
+                &mut batch,
+                DType::BF16,
+                arithmetic,
+                !forward,
+                matrix,
+                all_of(&x),
+                all_of(&out),
+                size,
+            )
+        };
         (done, batch, x, out)
     }
 
@@ -520,18 +679,7 @@ mod tests {
         ] {
             let (done, batch, x, out) = record(&backend, &matrix, forward, arithmetic, 14);
             done.unwrap();
-            let uses: Vec<Vec<_>> = batch
-                .steps
-                .iter()
-                .map(|step| match step {
-                    Step::Run(Command::Dispatch(dispatch)) => dispatch
-                        .uses()
-                        .into_iter()
-                        .map(|(allocation, mode)| (allocation.id(), mode))
-                        .collect(),
-                    _ => panic!("not a launch"),
-                })
-                .collect();
+            let uses: Vec<_> = batch.launches().into_iter().map(|(_, uses)| uses).collect();
             assert_eq!(uses.len(), launches);
             let read = |view: &View| (view.allocation().id(), Use::Read);
             let (x, out) = (x.0.id(), out.0.id());
@@ -641,17 +789,40 @@ mod tests {
     /// The flag for aligned outputs doesn't change answers: it decides whether the kernel may read past the matrix.
     #[test]
     fn rounded_forward_kernels_are_told_whether_outputs_are_whole_tiles() {
-        let name = |size, rows| match shape(size, 4).forward_rounded(rows) {
+        let name = |size: [usize; 2], together| match shape(size, 4).forward_rounded(14, together) {
             Rounded::Whole(launch) => launch.kernel.to_string(),
             Rounded::Split { parts, .. } => parts.kernel.to_string(),
         };
-        for (size, want) in [
-            ([64, 32], "affine_qmm_t<bfloat16_t, 32, 4, true, false>"),
-            ([65, 32], "affine_qmm_t<bfloat16_t, 32, 4, false, false>"),
-            ([64, 512], "affine_qmm_t_splitk<bfloat16_t, 32, 4, true>"),
-            ([65, 512], "affine_qmm_t_splitk<bfloat16_t, 32, 4, false>"),
+        for (size, together, want) in [
+            ([64, 32], 64, "affine_qmm_t<bfloat16_t, 32, 4, true, false>"),
+            (
+                [65, 32],
+                65,
+                "affine_qmm_t<bfloat16_t, 32, 4, false, false>",
+            ),
+            (
+                [64, 512],
+                64,
+                "affine_qmm_t_splitk<bfloat16_t, 32, 4, true>",
+            ),
+            (
+                [65, 512],
+                65,
+                "affine_qmm_t_splitk<bfloat16_t, 32, 4, false>",
+            ),
+            // Half of a stack that is whole tiles.
+            (
+                [48, 32],
+                96,
+                "affine_qmm_t<bfloat16_t, 32, 4, false, false>",
+            ),
+            (
+                [48, 512],
+                96,
+                "affine_qmm_t_splitk<bfloat16_t, 32, 4, false>",
+            ),
         ] {
-            assert_eq!(name(size, 14), want, "{size:?}");
+            assert_eq!(name(size, together), want, "{size:?} of {together}");
         }
     }
 
@@ -659,7 +830,7 @@ mod tests {
     fn launches_cover_every_row_and_output() {
         let groups = |[rows, cols]: [usize; 2], calls: usize| {
             let shape = shape([rows, cols], 4);
-            let whole = match shape.forward_rounded(calls) {
+            let whole = match shape.forward_rounded(calls, rows) {
                 Rounded::Whole(launch) | Rounded::Split { parts: launch, .. } => launch,
             };
             let launches = [
@@ -700,6 +871,7 @@ mod tests {
                 rows: calls,
                 inputs: cols,
                 outputs: rows,
+                together: rows,
             };
             shape([rows, cols], bits).check_offsets(size)
         };
@@ -740,5 +912,114 @@ mod tests {
         f32.check(DType::F32, Stored).unwrap();
         f32.check(DType::F32, Rounded).unwrap_err();
         f32.check(DType::BF16, Stored).unwrap_err();
+    }
+
+    #[cfg(feature = "moe")]
+    mod gathers {
+        use crate::{affine::gathered, buffer};
+
+        use super::{
+            Backend, Batch, DType, Error, Grid, Quantized, Result, RoundedWeights, Shape, Size,
+            StoredWeights, WeightArithmetic, all_of, assert_matches, shape, zeros,
+        };
+        use rheon_core::{Backend as _, Queue as _};
+
+        #[test]
+        fn gathers_never_use_the_kernel_that_reads_past_a_record() {
+            for (size, bits, want) in [
+                ([8, 64], 4, "affine_qmv<bfloat16_t, 32, 4, false, false>"),
+                ([8, 128], 4, "affine_qmv<bfloat16_t, 32, 4, false, false>"),
+                (
+                    [8, 512],
+                    4,
+                    "affine_qmv_fast<bfloat16_t, 32, 4, false, false>",
+                ),
+                ([9, 512], 4, "affine_qmv<bfloat16_t, 32, 4, false, false>"),
+                (
+                    [16, 256],
+                    8,
+                    "affine_qmv_fast<bfloat16_t, 32, 8, false, false>",
+                ),
+                ([16, 256], 4, "affine_qmv<bfloat16_t, 32, 4, false, false>"),
+            ] {
+                let launch = shape(size, bits).gathered_stored(3);
+                assert_eq!(launch.kernel.to_string(), want, "{size:?} at {bits} bits");
+                let groups = [3, size[0].div_ceil(8), 1];
+                assert_eq!(launch.grid, Grid::Groups(groups), "{size:?}");
+            }
+        }
+
+        /// The flags for whole tiles don't change answers: they decide whether the kernel may go past them.
+        #[test]
+        fn rounded_gathers_are_told_whether_their_ends_are_whole_tiles() {
+            for (size, rows, groups, whole) in [
+                ([64, 96], 1, [2, 1, 1], [true, true]),
+                ([48, 96], 16, [2, 1, 1], [false, true]),
+                ([65, 80], 17, [3, 2, 1], [false, false]),
+            ] {
+                let launch = shape(size, 4).gathered_rounded(rows);
+                assert_eq!(launch.grid, Grid::Groups(groups), "{size:?}");
+                let constants = [(201, whole[0]), (202, whole[1])];
+                let want = launch.kernel.clone().with_constants(&constants);
+                assert_eq!(launch.kernel, want, "{size:?}");
+            }
+        }
+
+        /// A forward gather of one row, with what it recorded and the names of its kernels.
+        fn gather(
+            matrix: &Quantized,
+            backend: &Backend,
+            arithmetic: WeightArithmetic,
+        ) -> (Result<()>, Batch) {
+            let [outputs, inputs] = [matrix.shape.rows, matrix.shape.cols];
+            let [x, out] = [inputs, outputs].map(|n| buffer(backend, DType::BF16, [1, n]));
+            let mut batch = backend.new_queue().unwrap().batch();
+            let size = Size {
+                rows: 1,
+                inputs,
+                outputs,
+                together: outputs,
+            };
+            let (x, out) = (all_of(&x), all_of(&out));
+            let dtype = DType::BF16;
+            // SAFETY: nothing is committed.
+            let done =
+                unsafe { gathered(backend, &mut batch, dtype, arithmetic, matrix, x, out, size) };
+            (done, batch)
+        }
+
+        #[test]
+        fn gathers_use_their_own_kernels() {
+            // Where `Linear` would use `affine_qmv_quad`.
+            for (arithmetic, want) in [
+                (StoredWeights, "affine_qmv<bfloat16_t, 64, 4, false, false>"),
+                (
+                    RoundedWeights,
+                    "affine_gather_qmm_rhs<bfloat16_t, 64, 4, 16, 32, 32, 1, 2, true>",
+                ),
+            ] {
+                let backend = Backend::new().unwrap();
+                let (done, batch) = gather(&zeros(&backend, [8, 128]), &backend, arithmetic);
+                done.unwrap();
+                assert_eq!(batch.steps.len(), 1);
+                assert_eq!(backend.kernels.names(), [want]);
+            }
+        }
+
+        #[test]
+        fn gathers_whose_offsets_do_not_fit_record_nothing() {
+            let backend = Backend::new().unwrap();
+            let mut matrix = zeros(&backend, [8, 64]);
+            matrix.shape = Shape {
+                rows: 65_536,
+                cols: 65_536,
+                ..matrix.shape
+            };
+            for arithmetic in [StoredWeights, RoundedWeights] {
+                let (done, batch) = gather(&matrix, &backend, arithmetic);
+                assert_matches!(done, Err(Error::Unsupported(_)));
+                assert!(batch.steps.is_empty());
+            }
+        }
     }
 }

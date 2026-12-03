@@ -1079,6 +1079,28 @@ mod quantized {
         }
     }
 
+    /// Dense layers and shared experts are stacked where their gate and up have one layout. Routed experts never are.
+    #[test]
+    fn gates_and_ups_of_one_layout_are_stacked() {
+        let stacked = |format: &Affine, weights| {
+            let config = config(DType::F32);
+            let (model, _) = load(config, &Coverage::default(), format, weights, 5).unwrap();
+            assert_eq!(model.feed_forward(2), None);
+            [0, 1].map(|layer| model.feed_forward(layer).unwrap().stacked)
+        };
+        assert_eq!(stacked(&format(), Weights::quantized()), [true, true]);
+        for (layer, name) in [(0, "0.mlp"), (1, "1.mlp.shared_experts")] {
+            let name = format!("model.language_model.layers.{name}.up_proj");
+            let mut weights = Weights::quantized();
+            weights.add(&format!("{name}.weight"), &[32, WIDE]);
+            let mut format = format();
+            format.overrides.insert(name, None);
+            let mut want = [true, true];
+            want[layer] = false;
+            assert_eq!(stacked(&format, weights), want);
+        }
+    }
+
     #[test]
     fn an_expert_on_its_side_or_in_another_format_is_refused() {
         let refused = |change: fn(&mut Weights)| {

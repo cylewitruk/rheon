@@ -1,10 +1,10 @@
 //! Shared memory and the uses of it.
 
-use std::{ptr, slice, sync::Arc};
+use std::{ops::Range, ptr, slice, sync::Arc};
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
-use rheon_core::{Error, Result, TensorDesc};
+use rheon_core::{DType, Error, Result, TensorDesc};
 
 use crate::access::{self, Access, Use, User};
 
@@ -112,6 +112,33 @@ impl View {
         &self.allocation
     }
 
+    /// The view without its first `values` values of type `dtype`.
+    ///
+    /// # Panics
+    ///
+    /// If it has fewer.
+    #[cfg_attr(not(feature = "moe"), allow(dead_code))]
+    pub fn skip(mut self, dtype: DType, values: usize) -> Self {
+        self.offset += values * dtype.size_bytes();
+        assert!(
+            self.offset <= self.allocation.len(),
+            "checked when recorded"
+        );
+        self
+    }
+
+    /// Bytes `range` of the view on. Fails unless it holds them.
+    pub fn range(&self, range: &Range<usize>) -> Result<Self> {
+        let held = self.allocation.len() - self.offset;
+        if range.start > range.end || range.end > held {
+            return Err(Error::Shape(format!("bytes {range:?} of {held}")));
+        }
+        Ok(Self {
+            allocation: Arc::clone(&self.allocation),
+            offset: self.offset + range.start,
+        })
+    }
+
     /// Bytes before the view.
     pub const fn offset(&self) -> usize {
         self.offset
@@ -186,7 +213,26 @@ unsafe impl Sync for Raw {}
 
 #[cfg(test)]
 mod tests {
-    use super::padded;
+    use std::{assert_matches, sync::Arc};
+
+    use rheon_core::Error;
+
+    use crate::Backend;
+
+    use super::{Allocation, View, padded};
+
+    #[test]
+    fn views_stay_within_their_allocation() {
+        let backend = Backend::new().unwrap();
+        let view = View::from(Arc::new(Allocation::new(&backend.device, 16).unwrap()));
+        let part = view.range(&(4..12)).unwrap();
+        assert_eq!(part.offset(), 4);
+        assert_eq!(part.range(&(2..12)).unwrap().offset(), 6);
+        #[expect(clippy::reversed_empty_ranges, reason = "refused")]
+        for range in [0..13, 13..13, 3..2] {
+            assert_matches!(part.range(&range), Err(Error::Shape(_)), "{range:?}");
+        }
+    }
 
     #[test]
     fn buffers_are_whole_words() {

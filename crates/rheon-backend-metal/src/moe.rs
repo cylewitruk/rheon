@@ -1,0 +1,650 @@
+//! Mixture-of-experts kernels. An expert's buffer holds its record: its gate, up and down matrices.
+
+use std::{ops::Range, sync::Arc};
+
+use rheon_core::{
+    Batch as _, DType, Dense, DeviceBuffer as _, QuantFormat, RecordArithmetic, RecordLayout,
+    Result, Routing, TensorDesc, backend::Backend as _,
+};
+use rheon_layers_ffn::SwigluParams;
+use rheon_layers_moe::{
+    ExactMoe, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouter, PickRows, RouterParams,
+    RouterWeights, check_experts, check_router, experts_then_combine, pick_order, swiglu_record,
+};
+#[cfg(feature = "quant-mlx")]
+use rheon_quant_mlx::Affine;
+
+use crate::{
+    Backend, Batch, Buffer,
+    access::Use,
+    base::{self, Launch, Scalar, Size, Stored, constant, view},
+    dispatch::{Arguments, Grid},
+    ffn,
+    kernels::{Family, Kernel},
+    memory::{Allocation, View},
+};
+
+/// A buffer of `values`, for a kernel to read.
+fn table<const N: usize>(backend: &Backend, values: impl Iterator<Item = [u8; N]>) -> Result<View> {
+    let bytes: Vec<u8> = values.flatten().collect();
+    let allocation = Allocation::new(&backend.device, bytes.len())?;
+    allocation.write(0, &bytes)?;
+    Ok(View::from(Arc::new(allocation)))
+}
+
+/// `value`, as tables hold counts.
+fn count(value: usize) -> Result<[u8; 4]> {
+    constant(value).map(i32::to_ne_bytes)
+}
+
+impl MoeRouter for Backend {
+    fn route(
+        &self,
+        batch: &mut Batch,
+        params: &RouterParams,
+        weights: &RouterWeights<Self>,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let scalar = Scalar::new(params.dtype)?;
+        let rows = check_router(params, weights, x, out)?;
+        let (hidden, experts) = (params.hidden, params.experts);
+        let size = Size {
+            rows,
+            inputs: hidden,
+            outputs: experts,
+            together: experts,
+        };
+        size.check_offsets(experts, hidden.checked_mul(8))?;
+        let logits = self.alloc(&TensorDesc::new(DType::F32, [rows, experts]))?;
+        let wide = match scalar {
+            Scalar::F32 => None,
+            Scalar::Bf16 => Some(self.alloc(&TensorDesc::new(DType::F32, [rows, hidden]))?),
+        };
+        let normalized = params.normalize && params.top > 1;
+        let pick = Launch {
+            kernel: Kernel::new(
+                Family::Moe,
+                "route",
+                &[if normalized { "0" } else { "1" }.into()],
+            ),
+            grid: Grid::Groups([rows, 1, 1]),
+            group: [32, 1, 1],
+        };
+        let picks = Arguments::default()
+            .buffer(0, view(&logits), Use::Read)
+            .buffer(1, view(&weights.bias), Use::Read)
+            .buffer(2, view(out), Use::Write)
+            .constant(3, constant(experts)?.to_ne_bytes())
+            .constant(4, constant(params.top)?.to_ne_bytes())
+            .constant(5, params.scale.to_ne_bytes());
+        batch.atomically(|batch| {
+            if let Some(wide) = &wide {
+                let (grid, buffers) = (rows * hidden, [view(x), view(wide)]);
+                // SAFETY: both buffers hold `rows × hidden` values.
+                unsafe { base::convert(self, batch, [scalar, Scalar::F32], grid, buffers) }?;
+            }
+            let x = view(wide.as_ref().unwrap_or(x));
+            let (matrix, logits) = (view(&weights.matrix), view(&logits));
+            // SAFETY: the buffers are checked, and `logits` holds a value per expert and row.
+            unsafe { base::by_inputs(self, batch, Scalar::F32, [matrix, x, logits], size) }?;
+            // SAFETY: `logits` and `bias` hold a value per expert, for each row and once, and `out` the route of `rows`.
+            unsafe { base::launch(self, batch, &pick, picks) }
+        })
+    }
+
+    fn read_route(&self, params: &RouterParams, route: &Buffer) -> Result<Routing> {
+        params.decode(&route.to_bytes())
+    }
+}
+
+impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Q> for Backend {
+    fn moe_experts(
+        &self,
+        batch: &mut Batch,
+        params: &SwigluParams,
+        record: &RecordLayout<Q::Layout>,
+        arithmetic: &RecordArithmetic,
+        x: &Buffer,
+        experts: Vec<ExpertRows<Self>>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let scalar = Scalar::new(params.dtype)?;
+        let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
+        let matrices = swiglu_record(params, record)?;
+        let total = check_experts(params, record, rows, &experts)?;
+        params.rows(total).check_bytes(out.byte_len())?;
+        let (hidden, inner) = (params.hidden, params.intermediate);
+
+        // Each expert's matrices, as views into its record, and its range of the picks.
+        let mut served = Vec::with_capacity(experts.len());
+        let mut at = 0;
+        for expert in &experts {
+            let lease = &expert.lease.buffer().0;
+            let [gate, up, down] = matrices
+                .each_ref()
+                .map(|m| m.layout.matrix([m.rows, m.cols], &m.parts, lease));
+            let picks = at..at + expert.picks.len();
+            at = picks.end;
+            served.push(([gate?, up?, down?], picks));
+        }
+        let taken = table(
+            self,
+            pick_order(&experts)
+                .iter()
+                .map(|pick| count(pick.row))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter(),
+        )?;
+        let (wide, narrow) = (params.rows(total), params.inner(total));
+        let (inputs, gate, up, act) = (
+            self.alloc(&wide)?,
+            self.alloc(&narrow)?,
+            self.alloc(&narrow)?,
+            self.alloc(&narrow)?,
+        );
+        let size = |picks: &Range<usize>, inputs, outputs| Size {
+            rows: picks.len(),
+            inputs,
+            outputs,
+            together: outputs,
+        };
+        let row = |buffer: &Buffer, width: usize, picks: &Range<usize>| {
+            view(buffer).skip(params.dtype, picks.start * width)
+        };
+        batch.atomically(|batch| {
+            for expert in &experts {
+                batch.wait(expert.lease.loaded());
+            }
+            if total == 0 {
+                return Ok(());
+            }
+            let arguments = Arguments::in_order(
+                [
+                    (view(x), Use::Read),
+                    (taken, Use::Read),
+                    (view(&inputs), Use::Write),
+                ],
+                [constant(hidden)?],
+            );
+            let kinds = [scalar, scalar].map(|scalar| scalar.to_string());
+            let take = Kernel::new(Family::Elementwise, "embed_dense", &kinds);
+            // SAFETY: every row taken is one of `x`, and `inputs` holds a row per pick.
+            unsafe { base::values(self, batch, take, [hidden, total], arguments) }?;
+            let product = |batch: &mut Batch, at: usize, matrix, x, out, size| {
+                let (dtype, arithmetic) = (params.dtype, arithmetic.at(at));
+                // SAFETY: the buffers hold a row per pick, and the views begin at the expert's first.
+                unsafe { base::gathered(self, batch, dtype, arithmetic, matrix, x, out, size) }
+            };
+            for (matrices, picks) in served.iter().filter(|(_, picks)| !picks.is_empty()) {
+                let size = size(picks, hidden, inner);
+                for (at, to) in [(0, &gate), (1, &up)] {
+                    let (x, out) = (row(&inputs, hidden, picks), row(to, inner, picks));
+                    product(batch, at, &matrices[at], x, out, size)?;
+                }
+            }
+            let views = [view(&gate), view(&up), view(&act)];
+            // SAFETY: all three hold `inner` values per pick.
+            unsafe { ffn::activation(self, batch, params, total * inner, views) }?;
+            for (matrices, picks) in served.iter().filter(|(_, picks)| !picks.is_empty()) {
+                let (x, out) = (row(&act, inner, picks), row(out, hidden, picks));
+                product(batch, 2, &matrices[2], x, out, size(picks, inner, hidden))?;
+            }
+            Ok(())
+        })?;
+        for expert in experts {
+            batch.retain(expert.lease);
+        }
+        Ok(())
+    }
+}
+
+impl MoeCombine for Backend {
+    fn moe_combine(
+        &self,
+        batch: &mut Batch,
+        params: &SwigluParams,
+        route: &Routing,
+        parts: &[PickRows<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        route.validate()?;
+        let scalar = Scalar::new(params.dtype)?;
+        let hidden = params.hidden;
+        let rows = TensorDesc::count_rows(params.dtype, hidden, out.byte_len())?;
+        params.rows(route.rows.len()).check_bytes(out.byte_len())?;
+        for part in parts {
+            let held = params.rows(part.picks.len());
+            held.check_bytes(part.rows.byte_len())?;
+        }
+        let found = route.locate(parts.iter().flat_map(|p| p.picks.iter().copied()))?;
+
+        // For each row, in combine order: where its picks' outputs are, and their weights.
+        let (mut sources, mut weights, mut starts) = (Vec::new(), Vec::new(), vec![count(0)?]);
+        for (row, (picks, found)) in route.rows.iter().zip(&found).enumerate() {
+            for position in route.combine_order(row) {
+                sources.push(count(found[position])?);
+                weights.push(picks.weights[position].to_ne_bytes());
+            }
+            starts.push(count(sources.len())?);
+        }
+        let total = sources.len();
+        let [sources, weights, starts] =
+            [sources, weights, starts].map(|values| table(self, values.into_iter()));
+        let tables = [sources?, weights?, starts?].map(|table| (table, Use::Read));
+
+        let filled: Vec<_> = parts.iter().filter(|part| !part.picks.is_empty()).collect();
+        let joined = self.alloc(&params.rows(if filled.len() == 1 { 0 } else { total }))?;
+        batch.atomically(|batch| {
+            let outputs = if let [part] = filled[..] {
+                view(part.rows)
+            } else {
+                let mut at = 0;
+                for part in &filled {
+                    let grid = part.picks.len() * hidden;
+                    let to = view(&joined).skip(params.dtype, at * hidden);
+                    let buffers = [view(part.rows), to];
+                    // SAFETY: the part holds that many values, and so does its place in `joined`.
+                    unsafe { base::convert(self, batch, [scalar; 2], grid, buffers) }?;
+                    at += part.picks.len();
+                }
+                view(&joined)
+            };
+            let [sources, weights, starts] = tables;
+            let buffers = [
+                (outputs, Use::Read),
+                sources,
+                weights,
+                starts,
+                (view(out), Use::Write),
+            ];
+            let arguments = Arguments::in_order(buffers, [constant(hidden)?]);
+            let kernel = Kernel::new(Family::Moe, "combine", &[scalar.to_string()]);
+            // SAFETY: every source is an output, `starts` has an entry per row and one more, and `out` holds the rows.
+            unsafe { base::values(self, batch, kernel, [hidden, rows], arguments) }
+        })
+    }
+}
+
+/// Experts into scratch, then combine, or nothing.
+impl<Q: QuantFormat<Layout: Stored>> MoeBlock<Q> for Backend {
+    fn moe_block(
+        &self,
+        batch: &mut Batch,
+        params: &SwigluParams,
+        record: &RecordLayout<Q::Layout>,
+        arithmetic: &RecordArithmetic,
+        x: &Buffer,
+        route: &Routing,
+        experts: Vec<ExpertRows<Self>>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        batch.atomically(|batch| {
+            experts_then_combine::<Q, _>(
+                self, batch, params, record, arithmetic, x, route, experts, out,
+            )
+        })
+    }
+}
+
+/// A pick's bytes depend on its own row and expert, and a row's on its own picks.
+impl ExactMoe<Dense> for Backend {}
+
+/// As for [`Dense`].
+#[cfg(feature = "quant-mlx")]
+impl ExactMoe<Affine> for Backend {}
+
+#[cfg(test)]
+mod tests {
+    use std::{assert_matches, sync::Arc};
+
+    use rheon_core::{
+        Backend as _, CombineOrder, Completion as _, DenseLayout, Error, ExpertKey, PickId,
+        Queue as _, RouteRow, Slot, TensorView,
+    };
+    use rheon_layers_moe::swiglu_shapes;
+    use rheon_weights_safetensors::Safetensors;
+
+    use crate::{buffer, queue::Step};
+
+    use super::{
+        Backend, Batch, Buffer, DType, Dense, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts,
+        MoeRouter as _, PickRows, RecordArithmetic, RecordLayout, RouterParams, RouterWeights,
+        Routing, Scalar, Size, SwigluParams, TensorDesc, Use, base, view,
+    };
+
+    fn batch(backend: &Backend) -> Batch {
+        backend.new_queue().unwrap().batch()
+    }
+
+    /// The allocations that each launch reads, then those that it writes.
+    fn recorded(batch: &Batch) -> Vec<[Vec<u64>; 2]> {
+        let only = |uses: &[(u64, Use)], mode| {
+            let uses = uses.iter().filter(|(_, m)| *m == mode);
+            uses.map(|(id, _)| *id).collect()
+        };
+        let launches = batch.launches().into_iter();
+        launches
+            .map(|(_, uses)| [Use::Read, Use::Write].map(|mode| only(&uses, mode)))
+            .collect()
+    }
+
+    fn params(dtype: DType) -> SwigluParams {
+        SwigluParams {
+            dtype,
+            hidden: 4,
+            intermediate: 2,
+            clamp: None,
+            stacked: false,
+        }
+    }
+
+    #[test]
+    fn routes_say_what_they_read_and_write() {
+        let backend = Backend::new().unwrap();
+        for dtype in [DType::F32, DType::BF16] {
+            let params = RouterParams {
+                dtype,
+                hidden: 4,
+                experts: 5,
+                top: 2,
+                normalize: true,
+                scale: 1.0,
+                order: CombineOrder::default(),
+            };
+            let weights = RouterWeights {
+                matrix: buffer(&backend, DType::F32, [5, 4]),
+                bias: buffer(&backend, DType::F32, [5, 1]),
+            };
+            let x = buffer(&backend, dtype, [3, 4]);
+            let mut out = backend.alloc(&params.route(3)).unwrap();
+            let mut batch = batch(&backend);
+            backend
+                .route(&mut batch, &params, &weights, &x, &mut out)
+                .unwrap();
+            let launches = recorded(&batch);
+            let [first @ .., scores, pick] = &launches[..] else {
+                panic!("{launches:?}")
+            };
+            let from = match (dtype, first) {
+                (DType::BF16, [[read, written]]) => {
+                    assert_eq!(*read, [x.0.id()]);
+                    written[0]
+                }
+                (_, rest) => {
+                    assert_eq!(rest.len(), 0);
+                    x.0.id()
+                }
+            };
+            let read = [weights.matrix.0.id(), from];
+            assert!(scores[0].len() == 2 && read.iter().all(|id| scores[0].contains(id)));
+            assert_eq!(pick[0], [scores[1][0], weights.bias.0.id()]);
+            assert_eq!(pick[1], [out.0.id()]);
+        }
+    }
+
+    /// Two experts' records in slots, and their picks.
+    fn experts(
+        backend: &Backend,
+        layout: &RecordLayout<DenseLayout>,
+    ) -> (Vec<Arc<Slot<Backend>>>, Vec<ExpertRows<Backend>>) {
+        let size = TensorDesc::new(DType::U8, [layout.size()]);
+        (0..2_u16)
+            .map(|expert| {
+                let mut slot = Slot::new(backend, u32::from(expert), &size).unwrap();
+                let key = ExpertKey { layer: 0, expert };
+                let fill = Slot::assign(&mut slot, key, backend).unwrap();
+                fill.finish(Ok(()));
+                let position = usize::from(expert);
+                let rows = ExpertRows {
+                    lease: Slot::lease(&slot).unwrap(),
+                    picks: vec![PickId { row: 1, position }],
+                };
+                (slot, rows)
+            })
+            .unzip()
+    }
+
+    fn layout(dtype: DType) -> RecordLayout<DenseLayout> {
+        let shapes = swiglu_shapes(&params(dtype));
+        RecordLayout::new(shapes.map(|[r, c]| (r, c, DenseLayout(dtype)))).unwrap()
+    }
+
+    #[test]
+    fn experts_say_what_they_read_and_write() {
+        let backend = Backend::new().unwrap();
+        let dtype = DType::BF16;
+        let layout = layout(dtype);
+        let (_slots, experts) = experts(&backend, &layout);
+        let records: Vec<u64> = experts.iter().map(|e| e.lease.buffer().0.id()).collect();
+        let x = buffer(&backend, dtype, [3, 4]);
+        let mut out = buffer(&backend, dtype, [2, 4]);
+        let mut batch = batch(&backend);
+        MoeExperts::<Dense>::moe_experts(
+            &backend,
+            &mut batch,
+            &params(dtype),
+            &layout,
+            &RecordArithmetic::default(),
+            &x,
+            experts,
+            &mut out,
+        )
+        .unwrap();
+        // The loads come first.
+        assert!(
+            batch.steps[..2]
+                .iter()
+                .all(|step| matches!(step, Step::Wait(_)))
+        );
+        let launches = recorded(&batch);
+        let [take, gate_a, up_a, gate_b, up_b, act, downs @ ..] = &launches[..] else {
+            panic!("{launches:?}")
+        };
+        assert_eq!(take[0][0], x.0.id());
+        let inputs = take[1][0];
+        let (gate, up) = (gate_a[1][0], up_a[1][0]);
+        assert_ne!(gate, up);
+        for (at, [read, written]) in [gate_a, up_a, gate_b, up_b].into_iter().enumerate() {
+            assert_eq!(*read, [records[at / 2], inputs]);
+            assert_eq!(*written, [[gate, up][at % 2]]);
+        }
+        assert_eq!(act[0], [gate, up]);
+        assert_eq!(downs.len(), 2);
+        for ([read, written], record) in downs.iter().zip(&records) {
+            assert_eq!(*read, [*record, act[1][0]]);
+            assert_eq!(*written, [out.0.id()]);
+        }
+    }
+
+    /// Also when it is a product that fails, after the waits and the rows.
+    #[test]
+    fn experts_that_fail_record_nothing() {
+        let backend = Backend::new().unwrap();
+        let layout = layout(DType::BF16);
+        let (slots, experts) = experts(&backend, &layout);
+        let x = buffer(&backend, DType::F32, [3, 4]);
+        let mut out = buffer(&backend, DType::F32, [2, 4]);
+        let mut batch = batch(&backend);
+        let got = MoeExperts::<Dense>::moe_experts(
+            &backend,
+            &mut batch,
+            &params(DType::F32),
+            &layout,
+            &RecordArithmetic::default(),
+            &x,
+            experts,
+            &mut out,
+        );
+        assert_matches!(got, Err(Error::Unsupported(_)));
+        assert!(batch.steps.is_empty());
+        assert!(!slots.iter().any(Slot::is_busy));
+    }
+
+    /// What a batch held before stays, and the leases of what is undone are dropped.
+    #[test]
+    fn what_fails_later_undoes_the_experts_and_their_leases() {
+        let backend = Backend::new().unwrap();
+        let dtype = DType::BF16;
+        let layout = layout(dtype);
+        let x = buffer(&backend, dtype, [3, 4]);
+        let mut batch = batch(&backend);
+        let call = |batch: &mut Batch, fails: bool| {
+            let (slots, experts) = experts(&backend, &layout);
+            let mut out = buffer(&backend, dtype, [2, 4]);
+            let done = batch.atomically(|batch| {
+                MoeExperts::<Dense>::moe_experts(
+                    &backend,
+                    batch,
+                    &params(dtype),
+                    &layout,
+                    &RecordArithmetic::default(),
+                    &x,
+                    experts,
+                    &mut out,
+                )?;
+                if fails {
+                    return Err(Error::Backend("later".into()));
+                }
+                Ok(())
+            });
+            assert_eq!(done.is_err(), fails);
+            slots
+        };
+        let kept = call(&mut batch, false);
+        let steps = batch.steps.len();
+        let undone = call(&mut batch, true);
+        assert_eq!((batch.steps.len(), batch.leases.len()), (steps, 2));
+        assert!(kept.iter().all(Slot::is_busy) && !undone.iter().any(Slot::is_busy));
+    }
+
+    #[test]
+    fn combinations_say_what_they_read_and_write() {
+        let backend = Backend::new().unwrap();
+        let row = |ids: &[u16]| RouteRow {
+            ids: ids.to_vec(),
+            weights: vec![0.5; ids.len()],
+        };
+        let route = Routing {
+            rows: vec![row(&[3, 1]), row(&[2])],
+            ..Routing::default()
+        };
+        let picks = [(0, 0), (0, 1), (1, 0)].map(|(row, position)| PickId { row, position });
+        let rows = |count| buffer(&backend, DType::F32, [count, 4]);
+        let (all, some, rest, mut out) = (rows(3), rows(1), rows(2), rows(2));
+        let out_id = out.0.id();
+        let mut combine = |parts: &[(&[PickId], &Buffer)]| {
+            let parts: Vec<_> = parts
+                .iter()
+                .map(|&(picks, rows)| PickRows { picks, rows })
+                .collect();
+            let mut batch = batch(&backend);
+            backend
+                .moe_combine(&mut batch, &params(DType::F32), &route, &parts, &mut out)
+                .unwrap();
+            recorded(&batch)
+        };
+        // One part is read where it is.
+        let launches = combine(&[(&picks, &all)]);
+        let [[read, written]] = &launches[..] else {
+            panic!("{launches:?}")
+        };
+        assert_eq!((read[0], &written[..]), (all.0.id(), &[out_id][..]));
+        // Two are copied next to each other.
+        let launches = combine(&[(&picks[..1], &some), (&picks[1..], &rest)]);
+        let [first, second, last] = &launches[..] else {
+            panic!("{launches:?}")
+        };
+        assert_eq!([first[0][0], second[0][0]], [some.0.id(), rest.0.id()]);
+        assert_eq!(first[1], second[1]);
+        assert_eq!((last[0][0], &last[1][..]), (first[1][0], &[out_id][..]));
+    }
+
+    /// All logits, also those of experts that aren't picked.
+    #[test]
+    fn logits_equal_mlxs() {
+        let file = include_bytes!("../tests/fixtures/mlx_moe.safetensors");
+        let file = Safetensors::parse(file.as_slice()).unwrap();
+        let backend = Backend::new().unwrap();
+        for case in ["small", "one", "many", "raw", "wide"] {
+            let get = |part: &str| file.get(&format!("route.{case}.{part}")).unwrap();
+            let (matrix, x, want) = (get("matrix"), get("x"), get("logits"));
+            let [experts, hidden] = matrix.desc().shape[..] else {
+                panic!("not a matrix")
+            };
+            let rows = x.desc().shape[0];
+            let wide: Vec<u8> = x
+                .to_f32s()
+                .unwrap()
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let desc = TensorDesc::new(DType::F32, [rows, hidden]);
+            let x = backend
+                .upload(&TensorView::new(desc, &wide).unwrap())
+                .unwrap();
+            let matrix = backend.upload(&matrix).unwrap();
+            let out = buffer(&backend, DType::F32, [rows, experts]);
+            let queue = backend.new_queue().unwrap();
+            let mut batch = queue.batch();
+            let size = Size {
+                rows,
+                inputs: hidden,
+                outputs: experts,
+                together: experts,
+            };
+            let views = [view(&matrix), view(&x), view(&out)];
+            // SAFETY: the buffers hold the matrix and the rows.
+            unsafe { base::by_inputs(&backend, &mut batch, Scalar::F32, views, size) }.unwrap();
+            queue.commit(batch).wait_host().unwrap();
+            assert_eq!(out.to_bytes(), want.bytes(), "{case}");
+        }
+    }
+
+    /// A block whose combination fails leaves nothing, and what the batch held before runs.
+    #[test]
+    fn a_block_that_fails_midway_records_nothing() {
+        let backend = Backend::new().unwrap();
+        let dtype = DType::BF16;
+        let layout = layout(dtype);
+        let x = buffer(&backend, dtype, [2, 4]);
+        let route = Routing {
+            rows: vec![
+                RouteRow::default(),
+                RouteRow {
+                    ids: vec![0, 1],
+                    weights: vec![0.5; 2],
+                },
+            ],
+            ..Routing::default()
+        };
+        let queue = backend.new_queue().unwrap();
+        let mut batch = queue.batch();
+        let call = |batch: &mut Batch| {
+            let (slots, experts) = experts(&backend, &layout);
+            let mut out = buffer(&backend, dtype, [2, 4]);
+            let done = MoeBlock::<Dense>::moe_block(
+                &backend,
+                batch,
+                &params(dtype),
+                &layout,
+                &RecordArithmetic::default(),
+                &x,
+                &route,
+                experts,
+                &mut out,
+            );
+            (done, slots)
+        };
+        let (done, kept) = call(&mut batch);
+        done.unwrap();
+        let held = (batch.steps.len(), batch.leases.len());
+        backend.kernels.break_template("combine");
+        let (done, undone) = call(&mut batch);
+        assert_matches!(done, Err(Error::Backend(_)));
+        assert_eq!((batch.steps.len(), batch.leases.len()), held);
+        assert!(!undone.iter().any(Slot::is_busy));
+        queue.commit(batch).wait_host().unwrap();
+        assert!(!kept.iter().any(Slot::is_busy));
+    }
+}
