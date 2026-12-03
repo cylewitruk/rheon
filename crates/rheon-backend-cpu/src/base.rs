@@ -1,13 +1,13 @@
 //! Matrices, embeddings and norms.
 
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use rheon_core::{
-    DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _, Layout, QuantFormat, Result,
-    TensorDesc, TensorView, WeightArithmetic, backend::DeviceBuffer as _,
+    CacheRows, DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _, Layout, QuantFormat,
+    Result, TensorDesc, TensorView, WeightArithmetic, backend::DeviceBuffer as _,
 };
 use rheon_layers_base::{
-    Add, BiasedLinear, Embedding, ExactLinear, Linear, NormParams, RmsNorm, RmsNormOnce,
+    Add, BiasedLinear, CopyRows, Embedding, ExactLinear, Linear, NormParams, RmsNorm, RmsNormOnce,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -206,6 +206,11 @@ pub enum Op {
         tokens: Buffer,
         out: Buffer,
     },
+    /// Parts of buffers, in bytes.
+    Copy {
+        from: Vec<(Buffer, Range<usize>)>,
+        out: Buffer,
+    },
     Add {
         t: Element,
         a: Buffer,
@@ -284,6 +289,7 @@ impl Op {
                 }
                 t.write(&out, &values)
             }
+            Self::Copy { from, out } => copied(from, &out),
             Self::Add { t, a, b, out } => {
                 let values: Vec<f32> = t
                     .read(&a)
@@ -329,6 +335,15 @@ impl Op {
             }
         }
     }
+}
+
+/// Overwrites `out` with the parts `from`, one after another.
+fn copied(from: Vec<(Buffer, Range<usize>)>, out: &Buffer) -> Result<()> {
+    let mut bytes = Vec::with_capacity(out.byte_len());
+    for (buffer, part) in from {
+        bytes.extend(&buffer.lock()[part]);
+    }
+    out.overwrite(&bytes)
 }
 
 /// A layout of matrices this backend reads.
@@ -569,6 +584,43 @@ fn embed(
         out: out.alias(),
     }));
     Ok(())
+}
+
+impl CopyRows for Backend {
+    fn copy_rows(
+        &self,
+        batch: &mut Batch,
+        width: usize,
+        from: &[CacheRows<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let mut total = 0_usize;
+        let from = from
+            .iter()
+            .map(|r| {
+                let end = r.start.checked_add(r.rows);
+                let part =
+                    end.and_then(|end| Some(r.start.checked_mul(width)?..end.checked_mul(width)?));
+                let part = part.filter(|part| part.end <= r.buffer.byte_len());
+                let part = part.ok_or_else(|| {
+                    Error::Shape(format!("rows {} + {} of a buffer", r.start, r.rows))
+                })?;
+                total = total.saturating_add(part.len());
+                Ok((r.buffer.alias(), part))
+            })
+            .collect::<Result<_>>()?;
+        if total != out.byte_len() {
+            return Err(Error::Shape(format!(
+                "{total} bytes into {}",
+                out.byte_len()
+            )));
+        }
+        batch.run(Command::Base(Op::Copy {
+            from,
+            out: out.alias(),
+        }));
+        Ok(())
+    }
 }
 
 impl Add for Backend {

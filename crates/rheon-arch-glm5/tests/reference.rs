@@ -9,7 +9,7 @@ use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture as _, Backend as _, DType, Dense, ExpertCatalog, Profile, Result, RouteRow,
     Routing, Sequence, Step, TensorDesc, TensorSource, TensorView,
-    ir::{Bindings, Block, Bound, Mix, PlanCtx, Stage, StepPlan, StepShape, ValueId},
+    ir::{Bindings, Block, Bound, Mix, PlanCtx, Stage, StateUse, StepPlan, StepShape, ValueId},
     lower::{Lower, LowerCx},
 };
 use rheon_experts::{OnDemand, SourceReader};
@@ -177,6 +177,10 @@ impl Forced<'_> {
 impl Lower<Backend, State<Backend>> for Forced<'_> {
     fn owns(&self, block: &Block) -> bool {
         self.model.owns(block)
+    }
+
+    fn states(&self, block: &Block) -> Vec<StateUse> {
+        self.model.states(block)
     }
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, State<Backend>>) -> Result<()> {

@@ -1,0 +1,99 @@
+//! What layers keep of a sequence.
+//!
+//! A [`State`] says what is kept and what a step makes of it. A model lists its states. Each has one stage that writes it, and any
+//! number that read it. [`States`] keeps all of them for a sequence, and publishes all or nothing.
+
+#![forbid(unsafe_code)]
+
+mod either;
+mod rows;
+mod states;
+
+pub use either::{Either, Or};
+pub use rows::{KeptRows, RowTensor, Rows, RowsParams, RowsStep};
+pub use states::{Pending, States, StatesCheckpoint};
+
+use std::fmt;
+
+use rheon_core::{Backend, Result};
+
+/// A sequence's part of a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// Rows that are kept.
+    pub start: usize,
+    /// Rows of the step.
+    pub rows: usize,
+}
+
+/// What is kept of one sequence. It is shared by checkpoints and forks, and never written.
+pub trait State<B: Backend>: 'static {
+    /// Sizes and settings.
+    type Params: Clone + fmt::Debug + PartialEq + Send + Sync;
+    /// What is kept.
+    type Kept: Clone + Send + Sync;
+    /// What a step makes.
+    type Step: Send;
+
+    /// What is kept of no rows.
+    fn empty(backend: &B, params: &Self::Params) -> Result<Self::Kept>;
+
+    /// Room for a step.
+    fn stage(
+        backend: &B,
+        params: &Self::Params,
+        kept: &Self::Kept,
+        at: Place,
+    ) -> Result<Self::Step>;
+
+    /// The buffers of `step` that are kept, or may be. They also tell one sequence's step from another's, so whatever is kept belongs
+    /// in buffers. Until nothing can write them any more, and unless they are still those that
+    /// were staged, the step isn't published.
+    fn buffers(step: &Self::Step) -> Vec<&B::Buffer>;
+
+    /// Whether the first `accepted` rows, at least one, can be kept without the rest.
+    fn can_keep(params: &Self::Params, step: &Self::Step, at: Place, accepted: usize) -> bool;
+
+    /// What is kept then, of `kept` and the step. It can't fail.
+    fn kept(
+        params: &Self::Params,
+        kept: Self::Kept,
+        step: Self::Step,
+        at: Place,
+        accepted: usize,
+    ) -> Self::Kept;
+}
+
+/// The step's part of a state, as far as a stage may use it.
+#[derive(Debug)]
+pub enum Access<'a, T> {
+    /// Not at all.
+    None,
+    /// To read, as another stage wrote it.
+    Read(&'a T),
+    /// To write, and to read then.
+    Write(&'a mut T),
+}
+
+impl<T> Access<'_, T> {
+    /// The step's part, if it may be used.
+    pub fn get(&self) -> Option<&T> {
+        match self {
+            Self::None => None,
+            Self::Read(step) => Some(step),
+            Self::Write(step) => Some(step),
+        }
+    }
+}
+
+/// A state of one sequence, as a stage has it.
+pub struct Held<'a, B: Backend, S: State<B>> {
+    /// Sizes and settings.
+    pub params: &'a S::Params,
+    /// What is kept.
+    pub kept: &'a S::Kept,
+    /// The step's part.
+    pub step: Access<'a, S::Step>,
+    /// Where the sequence is.
+    pub at: Place,
+}

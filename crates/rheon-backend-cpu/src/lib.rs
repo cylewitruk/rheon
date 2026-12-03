@@ -16,7 +16,11 @@
 use std::sync::RwLockReadGuard;
 use std::{
     panic::{self, AssertUnwindSafe},
-    sync::{Arc, PoisonError, RwLock, mpsc},
+    sync::{
+        Arc, PoisonError, RwLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
 };
 
@@ -98,13 +102,21 @@ impl backend::Backend for Backend {
 type Bytes = Arc<RwLock<Vec<u8>>>;
 
 /// Host memory. Not `Clone`: aliases exist only inside this crate, for queued commands.
-#[derive(Debug, Default)]
-pub struct Buffer(Bytes);
+#[derive(Debug)]
+pub struct Buffer(Bytes, backend::BufferId);
+
+impl Default for Buffer {
+    fn default() -> Self {
+        Self::from_bytes(Vec::new())
+    }
+}
 
 impl Buffer {
     /// Wraps `bytes`.
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
-        Self(Arc::new(RwLock::new(bytes)))
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::new(RwLock::new(bytes)), backend::BufferId::new(id))
     }
 
     /// A buffer holding `values`.
@@ -151,7 +163,7 @@ impl Buffer {
     }
 
     fn alias(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self(Arc::clone(&self.0), self.1)
     }
 }
 
@@ -160,6 +172,10 @@ impl backend::DeviceBuffer for Buffer {
 
     fn byte_len(&self) -> usize {
         self.0.read().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    fn id(&self) -> backend::BufferId {
+        self.1
     }
 
     fn writer(&mut self) -> Writer {

@@ -50,11 +50,24 @@ pub trait DeviceBuffer: fmt::Debug + Send + Sync + 'static {
 
     /// Size in bytes.
     fn byte_len(&self) -> usize;
+    /// Tells this memory from all other, also from what was freed.
+    fn id(&self) -> BufferId;
     /// Write access to this buffer.
     fn writer(&mut self) -> Self::Writer;
     /// Whether a writer or an encoded command that hasn't finished still references the memory. Owners
     /// that recycle memory (expert slots, KV page pools) must not reuse it while this is true.
     fn in_use(&self) -> bool;
+}
+
+/// Tells device memory from all other of its backend, also from what was freed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BufferId(u64);
+
+impl BufferId {
+    /// The id that a backend gives to one allocation, and to no other.
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
 }
 
 /// Write access to a buffer, from [`DeviceBuffer::writer`].
@@ -114,4 +127,15 @@ pub trait Completion: fmt::Debug + Clone + Send + Sync + 'static {
 pub trait Signal: Send + 'static {
     /// Resolves the completion.
     fn complete(self, outcome: Result<()>);
+}
+
+/// Rows `start..start + rows` of a cache buffer.
+#[derive(Debug)]
+pub struct CacheRows<'a, B: Backend> {
+    /// The buffer.
+    pub buffer: &'a B::Buffer,
+    /// First row used.
+    pub start: usize,
+    /// Rows used.
+    pub rows: usize,
 }

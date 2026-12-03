@@ -8,7 +8,10 @@ use rheon_core::{
     QuantFormat, RecordArithmetic, RecordLayout, Records as _, Result, Set, TensorDesc,
     TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
-    ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueId, ValueKind},
+    ir::{
+        Bindings, Block, Bound, Effect, Lane, PlanCtx, Stage, StateUse, StepPlan, StepShape,
+        ValueId, ValueKind,
+    },
     lower::LowerCx,
 };
 use rheon_layers_attn::{
@@ -786,6 +789,10 @@ where
         )
     }
 
+    fn states(&self, block: &Block) -> Vec<StateUse> {
+        states(block)
+    }
+
     /// Attention gets its choices of weights from the model, and the other blocks have them from the plan, so both have
     /// to come from the same limits.
     fn accepts(&self, plan: &StepPlan<B>) -> Result<()> {
@@ -827,7 +834,7 @@ where
         if !cx
             .sequences
             .iter()
-            .all(|s| s.state().belongs_to(&self.config))
+            .all(|s| Arc::ptr_eq(s.model(), &self.config))
         {
             return Err(Error::InvalidConfig("a sequence of another model".into()));
         }
@@ -951,7 +958,7 @@ where
         let weights = &self.at(layer)?.attention;
         let mut out = b.alloc(&c.latent.rows(rows))?;
         let shape = cx.shape();
-        let views = cx.sequences.layers(layer)?;
+        let views = cx.sequences.held(layer)?;
         let x = cx.values.buffer(stage.inputs[0])?;
         match weights {
             Attention::Delta(weights, [decay, gate]) => {
@@ -1145,6 +1152,17 @@ fn mismatch(layer: u16) -> Error {
 }
 
 /// Appends `block` with fresh outputs.
+/// Each layer's attention writes its own state.
+fn states(block: &Block) -> Vec<StateUse> {
+    match block {
+        Block::Attention { sublayer } => vec![StateUse {
+            state: sublayer / 2,
+            effect: Effect::Writes,
+        }],
+        _ => Vec::new(),
+    }
+}
+
 fn push<B: Backend, const N: usize>(
     plan: &mut StepPlan<B>,
     block: Block,
@@ -1152,7 +1170,8 @@ fn push<B: Backend, const N: usize>(
 ) -> [ValueId; N] {
     let kinds = block.signature().outputs;
     let outputs: Vec<_> = kinds.into_iter().map(|kind| plan.value(kind)).collect();
-    plan.push(block, Lane::Gpu, inputs, outputs.as_slice());
+    let states = states(&block);
+    plan.push_stateful(block, Lane::Gpu, inputs, outputs.as_slice(), states);
     outputs.try_into().expect("the block's outputs")
 }
 

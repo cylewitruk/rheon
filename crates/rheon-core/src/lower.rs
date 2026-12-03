@@ -9,8 +9,8 @@ use std::ops::Range;
 
 use crate::{
     Architecture, Backend, Error, Result, SequenceState,
-    ir::{Bindings, Block, Stage, StepPlan, StepShape},
-    sequence::StepSequences,
+    ir::{Bindings, Block, Stage, StateUse, StepPlan, StepShape},
+    sequence::{StepSequence, StepSequences},
 };
 
 /// What a lowerer works with.
@@ -21,7 +21,33 @@ pub struct LowerCx<'a, B: Backend, S: SequenceState> {
     /// The batch being encoded. Lowerers encode into it and must not replace it; the step checks.
     pub batch: &'a mut B::Batch,
     /// Sequences in the step.
-    pub sequences: &'a mut StepSequences<'a, S, B>,
+    pub sequences: StageSequences<'a, B, S>,
+}
+
+/// The sequences of a step, as far as the stage that is lowered may use them.
+pub struct StageSequences<'a, B: Backend, S: SequenceState> {
+    uses: Vec<StateUse>,
+    all: &'a mut StepSequences<'a, S, B>,
+}
+
+impl<'a, B: Backend, S: SequenceState> StageSequences<'a, B, S> {
+    /// Tokens of all sequences: the rows of the step.
+    pub fn tokens(&self) -> usize {
+        self.all.tokens()
+    }
+
+    /// The sequences.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &StepSequence<'a, S, B>> {
+        self.all.iter()
+    }
+
+    /// State `id` of each sequence, which the stage must use.
+    pub fn held(&mut self, id: u16) -> Result<Vec<S::Held<'_>>> {
+        let used = self.uses.iter().find(|used| used.state == id);
+        let used =
+            used.ok_or_else(|| Error::InvalidConfig(format!("a stage doesn't use state {id}")))?;
+        self.all.held(*used)
+    }
 }
 
 impl<B: Backend, S: SequenceState> LowerCx<'_, B, S> {
@@ -43,6 +69,11 @@ pub trait Lower<B: Backend, S: SequenceState> {
     fn accepts(&self, plan: &StepPlan<B>) -> Result<()> {
         let _ = plan;
         Ok(())
+    }
+    /// States that `block`, which this lowerer [owns](Self::owns), uses. Compared with the plan's before anything is encoded.
+    fn states(&self, block: &Block) -> Vec<StateUse> {
+        let _ = block;
+        Vec::new()
     }
     /// Encodes `stage`. Only called for a block this lowerer [owns](Self::owns).
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, S>) -> Result<()>;
@@ -67,6 +98,10 @@ impl<B: Backend, S: SequenceState, L: Lower<B, S> + ?Sized> Lower<B, S> for &L {
         (**self).accepts(plan)
     }
 
+    fn states(&self, block: &Block) -> Vec<StateUse> {
+        (**self).states(block)
+    }
+
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, S>) -> Result<()> {
         (**self).lower(stage, cx)
     }
@@ -82,6 +117,10 @@ impl<B: Backend, A: Architecture<B>> Lower<B, A::State> for Arch<'_, A> {
 
     fn accepts(&self, plan: &StepPlan<B>) -> Result<()> {
         self.0.accepts(plan)
+    }
+
+    fn states(&self, block: &Block) -> Vec<StateUse> {
+        self.0.states(block)
     }
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, A::State>) -> Result<()> {
@@ -103,6 +142,16 @@ macro_rules! impl_lower_tuple {
                 let ($($l,)+) = self;
                 $($l.accepts(plan)?;)+
                 Ok(())
+            }
+
+            /// Those of the first lowerer that owns the block.
+            #[allow(non_snake_case)]
+            fn states(&self, block: &Block) -> Vec<StateUse> {
+                let ($($l,)+) = self;
+                $(if $l.owns(block) {
+                    return $l.states(block);
+                })+
+                Vec::new()
             }
 
             /// Dispatches to the first lowerer that owns the stage's block, the same decision
@@ -128,16 +177,26 @@ impl_lower_tuple!(L1, L2, L3, L4, L5, L6);
 impl_lower_tuple!(L1, L2, L3, L4, L5, L6, L7);
 impl_lower_tuple!(L1, L2, L3, L4, L5, L6, L7, L8);
 
-/// Validates `plan` and checks that `lowerers` accept it and own every stage's block, without encoding anything.
+/// Validates `plan` and checks that `lowerers` accept it, own every stage's block and know the states it uses, without encoding
+/// anything.
 pub fn check<B: Backend, S: SequenceState>(
     plan: &StepPlan<B>,
     lowerers: &impl Lower<B, S>,
 ) -> Result<()> {
     plan.validate()?;
-    match plan.stages().iter().find(|s| !lowerers.owns(&s.block)) {
-        Some(stage) => Err(Error::Unsupported(stage.block.name())),
-        None => lowerers.accepts(plan),
+    for (at, stage) in plan.stages().iter().enumerate() {
+        if !lowerers.owns(&stage.block) {
+            return Err(Error::Unsupported(stage.block.name()));
+        }
+        let states = lowerers.states(&stage.block);
+        if stage.states != states {
+            return Err(Error::InvalidConfig(format!(
+                "plan stage {at} ({:?}) uses states {:?} and not {states:?}",
+                stage.block, stage.states
+            )));
+        }
     }
+    lowerers.accepts(plan)
 }
 
 /// Encodes stages `stages` of `plan` with `lowerers` for `sequences`, each by the lowerer that owns its block. Call
@@ -157,12 +216,16 @@ pub fn encode<'a, B: Backend, S: SequenceState>(
         shape: plan.shape(),
         values,
         batch,
-        sequences,
+        sequences: StageSequences {
+            uses: Vec::new(),
+            all: sequences,
+        },
     };
     for stage in stages {
         if !lowerers.owns(&stage.block) {
             return Err(Error::Unsupported(stage.block.name()));
         }
+        cx.sequences.uses.clone_from(&stage.states);
         lowerers.lower(stage, cx)?;
     }
     Ok(())

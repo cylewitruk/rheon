@@ -61,11 +61,12 @@ pub trait State<B: Backend>: 'static {
 
     fn empty(b: &B, p: &Self::Params) -> Result<Self::Kept>;
     fn stage(b: &B, p: &Self::Params, kept: &Self::Kept, at: Place) -> Result<Self::Step>;
-    fn settled(step: &Self::Step) -> bool;
+    /// Those that are kept, or may be.
+    fn buffers(step: &Self::Step) -> Vec<&B::Buffer>;
     /// Whether the first `accepted` rows can be kept without the rest. A step may hold points that it can go back to.
     fn can_keep(p: &Self::Params, step: &Self::Step, at: Place, accepted: usize) -> bool;
     /// What is kept then. Can't fail, and changes nothing.
-    fn kept(p: &Self::Params, kept: &Self::Kept, step: Self::Step, at: Place, accepted: usize) -> Self::Kept;
+    fn kept(p: &Self::Params, kept: Self::Kept, step: Self::Step, at: Place, accepted: usize) -> Self::Kept;
 }
 
 /// A state, as one operation has it.
@@ -92,7 +93,8 @@ pub trait Mixer<B: Backend, Q: QuantFormat>: 'static {
 | Somebody's own | | As they say |
 
 - **Write, then read.** A writer fills the step's part, gives up that borrow, and reads it with the kept ones. Others get the step's part to read, or not at all. Commands keep buffers, so nothing queued borrows a state.
-- **A state has one writer per step, and any number of readers.** The model lists its states. Each layer names one, and whether it writes it. `StepSequences::layers` takes the state's number instead of the layer's.
+- **A state has one writer per step, and any number of readers.** The model lists its states. Each layer names one, and whether it writes it. Lowering asks for a state by its number instead of a layer by its, and gets no more than its stage declared. That is bound where the stage is dispatched.
+- **What was staged is what publishes.** A step's buffers have identities. If they were exchanged for others, such as another sequence's, or may still be written, nothing is published. Nor is it if no plan wrote the states.
 - **All or nothing.** Every state of a sequence is asked whether it can keep the accepted rows. Only then are new ones made, and put in place together. Nothing accepted: nothing kept. One that can't: all are replayed.
 - **A checkpoint** has the model's own identity, the position, and each state once.
 
@@ -105,8 +107,8 @@ pub trait Mixer<B: Backend, Q: QuantFormat>: 'static {
 | **Kept** | Only when a step is published, and measured from its *accepted* end: what the longest window needs for the next row |
 | **In a step** | All kept rows, and all of the step's, until its last reader. So a check of more rows than the window, of which one is accepted, has all it needs |
 | **Read** | Which rows a layer may read is its *sources*, not what happens to be kept. A full cache can serve a layer with a window |
-| **Memory** | Publishing only picks ranges of buffers, and can't fail. If what this branch keeps is more than twice what it needs, the *next* step also moves the needed rows into a buffer of their own, and publishes that. The state's writer records the move before anything reads |
-| **Bounds** | *Kept after a step that published:* at most twice the needed rows, and what that step brought. A step that keeps nothing leaves it as it was. *While a step runs:* the old buffers, the new one and the step's rows as well. A checkpoint or a fork keeps what it has on its own account, for as long as it lives. Each is tested, counting every buffer once: undoing again and again, one large cut and then a step of one row that is undone, a move that is cancelled, a live fork |
+| **Memory** | Publishing only picks ranges of buffers, and can't fail. If what this branch keeps is more than twice what it needs, the *next* step also moves the needed rows into a buffer of their own, and publishes that. The state's writer records the copy. The step itself still reads the old buffers |
+| **Bounds** | Of the buffers that states hold, without what a backend needs for a copy. *Kept after a step that published:* at most twice the needed rows, and what that step brought. A step that keeps nothing leaves it as it was. *While a step runs:* the old buffers, the new one and the step's rows as well. A checkpoint or a fork keeps what it has on its own account, for as long as it lives. Each is tested, counting every buffer once: undoing again and again, one large cut and then a step of one row that is undone, a move that is cancelled, a live fork |
 
 ### States in plans
 
@@ -114,6 +116,7 @@ A stage says what it does with which state: `Writes`, `ReadsStep` (what this ste
 
 - `depends_on` follows them.
 - The model says which a block of which layer has. `validate` compares each stage with that, so a lost or another cache is found, even one of the same shape. Two writers of one step, and a `ReadsStep` before its writer, are refused.
+- A plan uses only states that are there. It writes all of them, or none: then it advances nothing.
 - A rewrite gives each effect to the one new stage that has it. Copying it to several makes several writers, and is refused.
 - The whole plan is checked before any segment is committed.
 
@@ -288,5 +291,7 @@ A throwaway program of two crates, with an invented backend:
 | | Choices |
 | ---- | ---- |
 | Whether `Either` and `Same` are enough, or a sum of any number | Nested, until a preset has four kinds |
+| A stage that uses two states at once | Not until a model needs it. Each is asked for on its own |
+| States that don't all advance together, as a draft head's | With the first such model. Until then a sequence has one position |
 | Who turns a sequence's place into positions, if a model has its own | `Positions`, with one choice for now |
 | Whether biases are part of a matrix or beside it | Beside it: `Linear` stays as it is |

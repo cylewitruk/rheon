@@ -11,13 +11,16 @@ use std::{
 use common::{Case, NAMED_TYPES, TYPES, bits, buffer, empty, matrix, read, run, values};
 use rheon_backend_cpu::{Backend, Batch, Buffer};
 use rheon_core::{
-    Backend as _, DType, Dense, Error, Queue as _, Result, TensorDesc, WeightArithmetic,
+    Backend as _, Completion as _, DType, Dense, Error, Queue as _, Result, TensorDesc,
+    WeightArithmetic,
 };
 use rheon_layers_attn::{
     Attend, AttendParams, CacheRows, Combine as _, Combining, Frequencies, KeyedRows, Rotate as _,
     RotateParams, Scaling, ScoreStep, Sink, Softmax, Sources, Span, sources,
 };
-use rheon_layers_base::{BiasedLinear, NormParams, RmsNorm as _, RmsNormOnce as _, Unary};
+use rheon_layers_base::{
+    BiasedLinear, CopyRows as _, NormParams, RmsNorm as _, RmsNormOnce as _, Unary,
+};
 
 /// A case of attention's steps.
 struct Step(Case);
@@ -860,5 +863,42 @@ fn reads_at_no_place_and_heads_without_a_value_are_refused() {
             Err(Error::Shape(_)),
             "{start} {rows} {combining:?}"
         );
+    }
+}
+
+#[test]
+fn rows_are_copied_in_order_and_only_those_that_are_there() {
+    let t = DType::F32;
+    let [a, b] =
+        [0.0, 10.0].map(|from| buffer(t, &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0].map(|v| v + from)));
+    // Rows of two values.
+    let copied = |width, parts: &[(&Buffer, usize, usize)], values: usize| {
+        let from: Vec<_> = parts
+            .iter()
+            .map(|&(buffer, start, rows)| CacheRows {
+                buffer,
+                start,
+                rows,
+            })
+            .collect();
+        let mut out = empty(&TensorDesc::new(t, [values]));
+        let backend = Backend::new();
+        let queue = backend.new_queue()?;
+        let mut batch = queue.batch();
+        backend.copy_rows(&mut batch, width, &from, &mut out)?;
+        queue.commit(batch).wait_host()?;
+        Result::Ok(read(t, &out))
+    };
+    let got = copied(8, &[(&b, 1, 2), (&a, 0, 1), (&b, 2, 0)], 6).unwrap();
+    assert_eq!(bits(&got), bits(&[12.0, 13.0, 14.0, 15.0, 0.0, 1.0]));
+    for (width, parts, values) in [
+        (8, [(&a, 2, 2)], 4),
+        (8, [(&a, 0, 2)], 5),
+        (8, [(&a, 0, 2)], 3),
+        (8, [(&a, usize::MAX, 1)], 2),
+        (usize::MAX, [(&a, 1, 1)], 2),
+    ] {
+        let refused = copied(width, &parts, values);
+        assert_matches!(refused, Err(Error::Shape(_)), "{width} {values}");
     }
 }

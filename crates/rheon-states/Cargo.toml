@@ -1,0 +1,18 @@
+[package]
+name = "rheon-states"
+description = "What layers keep of a sequence: states that several layers may share, and that other crates may bring."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+rheon-layers-base.workspace = true
+
+[dev-dependencies]
+rheon-backend-cpu = { workspace = true, features = ["attn"] }
+rheon-layers-attn.workspace = true
+
+[lints]
+workspace = true

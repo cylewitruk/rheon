@@ -12,7 +12,7 @@ use rheon_core::{
     Experts, Profile, RecordArithmetic, Result, Sequence, SequenceState as _, Set, Step,
     TensorDesc, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
-    ir::{Bindings, Block, Bound, PlanCtx, Stage, StepPlan, StepShape},
+    ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
 };
 use rheon_experts::{OnDemand, SourceReader};
@@ -551,6 +551,10 @@ impl Lower<Backend, State<Backend>> for Copying<'_> {
         self.0.owns(block)
     }
 
+    fn states(&self, block: &Block) -> Vec<StateUse> {
+        self.0.states(block)
+    }
+
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, State<Backend>>) -> Result<()> {
         if let Block::Attention { sublayer } = stage.block {
             let rows = |segments: &[CacheRows<'_, Backend>]| -> Vec<u8> {
@@ -558,7 +562,7 @@ impl Lower<Backend, State<Backend>> for Copying<'_> {
                 copies.flatten().collect()
             };
             let mut held = self.1.borrow_mut();
-            match cx.sequences.layers(sublayer / 2)?.remove(0) {
+            match cx.sequences.held(sublayer / 2)?.remove(0) {
                 LayerView::Delta(own) => {
                     held.extend([own.window.to_bytes(), own.state.to_bytes()]);
                 }
@@ -1134,9 +1138,13 @@ impl Lower<Backend, State<Backend>> for Keeping<'_> {
         self.0.owns(block)
     }
 
+    fn states(&self, block: &Block) -> Vec<StateUse> {
+        self.0.states(block)
+    }
+
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, State<Backend>>) -> Result<()> {
         if stage.block == (Block::Attention { sublayer: 0 }) {
-            let LayerView::Delta(own) = cx.sequences.layers(0)?.remove(0) else {
+            let LayerView::Delta(own) = cx.sequences.held(0)?.remove(0) else {
                 unreachable!("layer 0 is recurrent");
             };
             *self.1.borrow_mut() = Some(own.next_state.writer());

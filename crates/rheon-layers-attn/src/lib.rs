@@ -36,6 +36,8 @@ use rheon_core::{
 };
 use rheon_layers_base::Linear;
 
+pub use rheon_core::CacheRows;
+
 pub use attend::{
     Attend, AttendParams, Combine, Combining, KeyedRows, ScoreStep, Sink, Softmax, check_attend,
 };
@@ -185,17 +187,6 @@ pub struct LatentArithmetic {
     pub weight: WeightArithmetic,
     /// Gate of the index.
     pub gate: WeightArithmetic,
-}
-
-/// Rows `start..start + rows` of a cache buffer.
-#[derive(Debug)]
-pub struct CacheRows<'a, B: Backend> {
-    /// The buffer.
-    pub buffer: &'a B::Buffer,
-    /// First row used.
-    pub start: usize,
-    /// Rows used.
-    pub rows: usize,
 }
 
 /// Where attention rounds.

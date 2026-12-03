@@ -281,6 +281,7 @@ impl<B: rheon_core::Backend, F: Experts> Pass<B> for ExpertParallel<F> {
                 lane,
                 inputs: inputs.to_vec(),
                 outputs: outputs.to_vec(),
+                states: Vec::new(),
             };
             let exchange = Block::Exchange {
                 layer,
@@ -632,6 +633,7 @@ fn validate_rejects_reads_before_writes() {
             lane: Lane::Gpu,
             inputs: vec![y],
             outputs: vec![logits],
+            states: Vec::new(),
         },
     );
     assert_matches!(plan.validate(), Err(Error::InvalidConfig(_)));
