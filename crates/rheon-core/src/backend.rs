@@ -11,7 +11,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{Lease, Result, TensorDesc, TensorView};
+use crate::{Error, Lease, Result, TensorDesc, TensorView};
 
 /// A compute backend, used as a generic parameter. There is no `dyn Backend`.
 ///
@@ -72,6 +72,17 @@ pub trait Backend: Send + Sync + Sized + 'static {
         } else {
             Err(buffer)
         }
+    }
+    /// Encodes the rows of `from`, each `width` bytes, one after another into `out`, which they fill. A backend that puts buffers behind
+    /// each other has to have this.
+    fn move_rows(
+        &self,
+        _batch: &mut Self::Batch,
+        _width: usize,
+        _from: &[CacheRows<'_, Self>],
+        _out: &mut Self::Buffer,
+    ) -> Result<()> {
+        Err(Error::Unsupported("rows that move"))
     }
 }
 

@@ -1,7 +1,8 @@
 use std::{fmt, sync::Arc};
 
-use rheon_core::{Backend, CacheRows, Error, Frozen, Result, TensorDesc};
-use rheon_layers_base::CopyRows;
+use rheon_core::{
+    Backend, BufferId, CacheRows, DeviceBuffer as _, Error, Frozen, Result, TensorDesc,
+};
 
 use crate::RowTensor;
 
@@ -63,7 +64,14 @@ pub struct GrownStep<B: Backend> {
     /// Whether that has been recorded.
     recorded: bool,
     room: usize,
+    /// What the step adds to.
+    from: Source,
+    /// How many rows it adds.
+    rows: usize,
 }
+
+/// Tells rows from others: their buffers, and which of their rows.
+type Source = Vec<(BufferId, usize, usize)>;
 
 impl<B: Backend> fmt::Debug for GrownStep<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -118,6 +126,13 @@ impl<B: Backend> Grown<B> {
         });
     }
 
+    fn source(&self) -> Source {
+        let parts = self.parts.iter();
+        parts
+            .map(|part| (part.buffer.id(), part.start, part.rows))
+            .collect()
+    }
+
     const fn row_bytes(&self) -> usize {
         self.tensor.width * self.tensor.dtype.size_bytes()
     }
@@ -134,6 +149,8 @@ impl<B: Backend> Grown<B> {
             moved,
             recorded: false,
             room,
+            from: self.source(),
+            rows,
         };
         let aligned = |align: usize| row > 0 && row.is_multiple_of(align);
         if rows == 0 || !backend.row_align().is_some_and(aligned) {
@@ -141,8 +158,9 @@ impl<B: Backend> Grown<B> {
         }
         let too_many = || Error::Shape(format!("{kept} and {rows} rows"));
         let wanted = room_for(kept.checked_add(rows).ok_or_else(too_many)?)?;
-        // A memory much larger than that is given up.
+        // A memory much larger than that is given up. What isn't kept may be behind what is.
         if let ([all], true) = (&self.parts[..], self.room / 2 <= wanted)
+            && (all.start + all.rows) * row == all.buffer.byte_len()
             && let Some(next) = backend.alloc_after(&all.buffer, &next)?
         {
             return Ok(step(next, None, self.room));
@@ -158,11 +176,18 @@ impl<B: Backend> Grown<B> {
         Ok(step(next, Some(moved), wanted))
     }
 
-    /// Adds the first `accepted` rows of a step that has [been recorded](GrownStep::is_recorded), and that nothing uses any more.
+    /// Adds the first `accepted` rows of a step that was [staged](Self::stage) from these.
+    ///
+    /// # Panics
+    ///
+    /// If it wasn't, if it hasn't as many rows, or if any are added of one that isn't [settled](GrownStep::is_settled).
     pub fn publish(&mut self, backend: &B, step: GrownStep<B>, accepted: usize) {
+        assert!(step.from == self.source(), "a step of other rows");
+        assert!(accepted <= step.rows, "{accepted} rows of {}", step.rows);
         if accepted == 0 {
             return;
         }
+        assert!(step.is_settled(), "a step that isn't settled");
         let row = self.row_bytes();
         if let Some(moved) = step.moved {
             let rows = self.rows();
@@ -213,12 +238,12 @@ impl<B: Backend> GrownStep<B> {
         kept: &'a Grown<B>,
         backend: &B,
         batch: &mut B::Batch,
-    ) -> Result<(Vec<CacheRows<'a, B>>, &'a mut B::Buffer)>
-    where
-        B: CopyRows,
-    {
+    ) -> Result<(Vec<CacheRows<'a, B>>, &'a mut B::Buffer)> {
+        if self.from != kept.source() {
+            return Err(Error::InvalidConfig("a step of other rows".into()));
+        }
         if let Some(moved) = &mut self.moved {
-            backend.copy_rows(batch, kept.row_bytes(), &kept.cached(), moved)?;
+            backend.move_rows(batch, kept.row_bytes(), &kept.cached(), moved)?;
         }
         self.recorded = true;
         let rows = match &self.moved {
@@ -237,13 +262,19 @@ impl<B: Backend> GrownStep<B> {
         self.moved.is_some()
     }
 
-    /// Whether the move has been [recorded](Self::record), or there is none. Otherwise the step mustn't be published.
+    /// Whether the move has been [recorded](Self::record), or there is none.
     pub const fn is_recorded(&self) -> bool {
         self.recorded || self.moved.is_none()
     }
 
+    /// Whether that is so, and nothing uses the step's buffers any more. Otherwise none of its rows may be kept.
+    pub fn is_settled(&self) -> bool {
+        let mut buffers = self.buffers().into_iter().flatten();
+        self.is_recorded() && !buffers.any(B::Buffer::in_use)
+    }
+
     /// The buffers that the step writes.
-    pub fn buffers(&self) -> impl Iterator<Item = &B::Buffer> {
-        [&self.next].into_iter().chain(&self.moved)
+    pub const fn buffers(&self) -> [Option<&B::Buffer>; 2] {
+        [Some(&self.next), self.moved.as_ref()]
     }
 }

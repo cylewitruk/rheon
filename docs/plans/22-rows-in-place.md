@@ -58,13 +58,14 @@ Optional, as [`keep_ready`](../../crates/rheon-core/src/backend.rs) is. A backen
 | | |
 | ---- | ---- |
 | `row_bytes_align` | What a row's bytes have to be a multiple of. By default there's nothing like this |
+| `move_rows(batch, width, from, out)` | Copies rows one after another |
 | `alloc_with_room(desc, room)` | A buffer at the start of a memory with more room |
 | `alloc_after(before, desc)` | A buffer right behind `before`, or nothing. It holds anything |
 | `freeze(before, buffer, bytes)` | Keeps the buffer's first bytes: one read-only handle over `before` and those. Or the buffer back: if it doesn't follow, can't be cut there, or is in use |
 
 `Frozen<Buffer>` derefs to `&Buffer`, and never gives `&mut`. Whether there's room is asked, and the room is taken, under one lock. A joined handle counts before the one it's made of goes. Every handle has an identity and a count of users of its own, so `in_use`, and the check that a step's buffers weren't exchanged, stay exact.
 
-**Metal.** An `Allocation` becomes a range of a `Memory`: the Metal buffer, who uses it, and the ends of its live handles. Uses have ranges, so a queue that writes a step's rows doesn't keep others from reading the committed ones. All ranges of one memory are taken at once, and memories in order. Barriers go by the memory and its bytes, as they do for parts of an allocation today. Copies use absolute offsets. Memory goes back to the pool, or is zeroed, once as a whole.
+**Metal.** An `Allocation` becomes a range of a `Memory`: the Metal buffer, who uses it, and the ends of its live handles. Uses have ranges, so a queue that writes a step's rows doesn't keep others from reading the committed ones. All ranges of one memory are taken at once, and memories in order. Barriers go by the memory and its bytes, as they do for parts of an allocation today. Copies use absolute offsets. Memory goes back to the pool once, as a whole. A new memory's first buffer is zeroed. Its room holds anything.
 
 **CPU.** A range of the same locked bytes.
 
@@ -97,10 +98,10 @@ Optional, as [`keep_ready`](../../crates/rheon-core/src/backend.rs) is. A backen
 
 | | What | Needs |
 | ---- | ---- | ---- |
-| 1 | Index keys and gates of finished blocks are dropped | CPU |
-| 2 | The backend's part, on the CPU | CPU |
-| 3 | `Grown`; GLM-5's latents and pooled keys | CPU |
-| 4 | The same on Metal, with `CopyRows`; `together` | A free GPU |
+| 1 | Index keys and gates of finished blocks are dropped | Done |
+| 2 | The backend's part, on the CPU | Done |
+| 3 | `Grown`; GLM-5's latents and pooled keys | Done |
+| 4 | The same on Metal; `together` | Done |
 | 5 | `Rows`, with windows | CPU |
 | 6 | Time per token against its length, before and after | A free host |
 

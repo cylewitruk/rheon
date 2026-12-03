@@ -10,7 +10,6 @@ use rheon_core::{
     ir::{Effect, StateUse},
 };
 use rheon_layers_attn::{CacheRows, IndexState, LatentState, PooledIndex};
-use rheon_layers_base::CopyRows;
 use rheon_layers_ssm::DeltaState;
 use rheon_states::{Grown, GrownStep, RowTensor};
 
@@ -101,6 +100,26 @@ struct PendingCaches<B: Backend> {
     pooled: Option<GrownStep<B>>,
 }
 
+impl<B: Backend> PendingLayer<B> {
+    fn buffers(&self) -> [Option<&B::Buffer>; 6] {
+        match self {
+            Self::Delta { window, state } => [Some(window), Some(state), None, None, None, None],
+            Self::Latent(step) => {
+                let [latents, moved] = step.latents.buffers();
+                let [pooled, also] = step.pooled.as_ref().map_or([None; 2], GrownStep::buffers);
+                [
+                    latents,
+                    moved,
+                    Some(&step.keys),
+                    Some(&step.gates),
+                    pooled,
+                    also,
+                ]
+            }
+        }
+    }
+}
+
 impl<B: Backend> PendingCaches<B> {
     fn grown(&self) -> impl Iterator<Item = &GrownStep<B>> {
         [&self.latents].into_iter().chain(&self.pooled)
@@ -116,17 +135,8 @@ pub struct Pending<B: Backend> {
 
 impl<B: Backend> Pending<B> {
     fn buffers(&self) -> impl Iterator<Item = &B::Buffer> {
-        self.layers.iter().flat_map(|layer| {
-            let mut buffers = Vec::new();
-            match layer {
-                PendingLayer::Delta { window, state } => buffers.extend([window, state]),
-                PendingLayer::Latent(step) => {
-                    buffers.extend(step.grown().flat_map(GrownStep::buffers));
-                    buffers.extend([&step.keys, &step.gates]);
-                }
-            }
-            buffers
-        })
+        let layers = self.layers.iter();
+        layers.flat_map(PendingLayer::buffers).flatten()
     }
 }
 
@@ -185,7 +195,7 @@ pub struct LatentView<'a, B: Backend> {
     pub rows: usize,
 }
 
-impl<'a, B: CopyRows> LatentView<'a, B> {
+impl<'a, B: Backend> LatentView<'a, B> {
     /// The sequence's cache, and the step's part of it. Records the moves of what moves. Chunks are left to the model.
     pub fn record(self, backend: &B, batch: &mut B::Batch) -> Result<LatentState<'a, B>> {
         let Self { kept, step, .. } = self;
@@ -384,11 +394,12 @@ impl<B: Backend> SequenceState for State<B> {
         }
     }
 
-    fn settled(step: &Pending<B>) -> bool {
-        let recorded = step.layers.iter().all(|layer| match layer {
-            PendingLayer::Delta { .. } => true,
-            PendingLayer::Latent(step) => step.grown().all(GrownStep::is_recorded),
-        });
+    fn settled(step: &Pending<B>, accepted: usize) -> bool {
+        let recorded = accepted == 0
+            || step.layers.iter().all(|layer| match layer {
+                PendingLayer::Delta { .. } => true,
+                PendingLayer::Latent(step) => step.grown().all(GrownStep::is_recorded),
+            });
         recorded && !step.buffers().any(B::Buffer::in_use)
     }
 

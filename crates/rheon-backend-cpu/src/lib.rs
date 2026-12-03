@@ -13,6 +13,7 @@
 //! ```
 
 use std::{
+    fmt,
     ops::{Deref, Range},
     panic::{self, AssertUnwindSafe},
     sync::{
@@ -23,6 +24,8 @@ use std::{
     thread,
 };
 
+#[cfg(feature = "base")]
+use rheon_core::CacheRows;
 use rheon_core::{
     BatchId, Error, Frozen, Lease, QueueId, Result, TensorDesc, TensorView,
     backend::{self, DeviceBuffer as _},
@@ -93,7 +96,7 @@ impl backend::Backend for Backend {
     }
 
     fn row_align(&self) -> Option<usize> {
-        Some(1)
+        cfg!(feature = "base").then_some(1)
     }
 
     fn alloc_with_room(&self, desc: &TensorDesc, room: usize) -> Result<Buffer> {
@@ -143,6 +146,17 @@ impl backend::Backend for Backend {
             range: start..end,
         })))
     }
+
+    #[cfg(feature = "base")]
+    fn move_rows(
+        &self,
+        batch: &mut Batch,
+        width: usize,
+        from: &[CacheRows<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        rheon_layers_base::CopyRows::copy_rows(self, batch, width, from, out)
+    }
 }
 
 /// `len` zeros, if there are that many.
@@ -156,17 +170,22 @@ fn zeros(len: usize) -> Result<Vec<u8>> {
 }
 
 /// Host memory that buffers are parts of.
-#[derive(Debug)]
 struct Memory {
     bytes: RwLock<Vec<u8>>,
     reach: Reach,
 }
 
 /// Bytes of a memory. No command holds a lock on one part while it takes another's, which may be of the same memory.
-#[derive(Debug)]
 struct Part {
     memory: Arc<Memory>,
     range: Range<usize>,
+}
+
+/// Not the bytes, which others may be beside.
+impl fmt::Debug for Part {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Part").field(&self.range).finish()
+    }
 }
 
 impl Part {

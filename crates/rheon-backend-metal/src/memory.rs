@@ -424,8 +424,13 @@ impl Grant {
         let mut grants: Vec<_> = grants.collect();
         grants.sort_by_key(|grant| grant.allocation.memory_id());
         for of_one in grants.chunk_by(|a, b| a.allocation.memory_id() == b.allocation.memory_id()) {
-            let claims: Vec<_> = of_one.iter().map(|grant| grant.claim.clone()).collect();
-            of_one[0].allocation.memory.access.begin(&claims);
+            let access = &of_one[0].allocation.memory.access;
+            if let [one] = of_one {
+                access.begin(slice::from_ref(&one.claim));
+            } else {
+                let claims: Vec<_> = of_one.iter().map(|grant| grant.claim.clone()).collect();
+                access.begin(&claims);
+            }
         }
         grants
     }

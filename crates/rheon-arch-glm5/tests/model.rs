@@ -546,6 +546,57 @@ fn a_block_starts_early_with_its_own_experts_once_its_rows_are_there() {
     assert_eq!(blocks(&plan), [None, None]);
 }
 
+/// Past the rows that a memory has room for at first: decoding, a fork, and going back give the same as a prompt. A step that keeps nothing
+/// may be one that would have moved.
+#[test]
+fn a_conversation_that_outgrows_its_memory_goes_on_the_same() {
+    let model = model(DType::F32);
+    let tokens: Vec<u32> = (0..530).map(|i| (i * 7 + i / 5) % 11).collect();
+    let shape = |tokens| StepShape::Prefill { tokens };
+    let mut whole = sequence(&model);
+    let (all, _) = step(
+        &model,
+        shape(530),
+        &tokens,
+        &mut [&mut whole],
+        &[530],
+        &[530],
+    )
+    .unwrap();
+    let logits = |from: usize, to: usize| &all[from * VOCAB * 4..to * VOCAB * 4];
+    let mut pieces = sequence(&model);
+    let (got, _) = step(
+        &model,
+        shape(200),
+        &tokens[..200],
+        &mut [&mut pieces],
+        &[200],
+        &[200],
+    )
+    .unwrap();
+    assert!(got == logits(0, 200));
+    assert!(decode(&model, &mut pieces, &tokens[200..256]) == *logits(200, 256));
+    let checkpoint = pieces.checkpoint();
+    // The next row moves, and isn't kept. Then the rows move.
+    let (_, commits) = step(&model, shape(1), &[3], &mut [&mut pieces], &[1], &[0]).unwrap();
+    assert_eq!((commits, pieces.position()), (vec![Commit::Truncated], 256));
+    assert!(decode(&model, &mut pieces, &tokens[256..262]) == *logits(256, 262));
+    let mut fork = sequence(&model);
+    fork.restore(checkpoint).unwrap();
+    assert!(decode(&model, &mut fork, &tokens[256..259]) == *logits(256, 259));
+    let (got, _) = step(
+        &model,
+        shape(268),
+        &tokens[262..],
+        &mut [&mut pieces],
+        &[268],
+        &[268],
+    )
+    .unwrap();
+    assert!(got == *logits(262, 530));
+    assert!(decode(&model, &mut fork, &tokens[259..262]) == *logits(259, 262));
+}
+
 /// Some layers go on and others stop, in one step.
 #[test]
 fn layers_that_stop_and_those_that_go_on_mix() {
@@ -849,9 +900,13 @@ impl Lower<Backend, State<Backend>> for Copying<'_> {
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, State<Backend>>) -> Result<()> {
         if let Block::Attention { sublayer } = stage.block {
-            let rows = |segments: &[CacheRows<'_, Backend>]| -> Vec<u8> {
-                let copies = segments.iter().map(|s| s.buffer.to_bytes());
-                copies.flatten().collect()
+            let size = self.0.config().dtype.size_bytes();
+            let rows = |segments: &[CacheRows<'_, Backend>], width: usize| -> Vec<u8> {
+                let row = width * size;
+                let held = |s: &CacheRows<'_, Backend>| {
+                    s.buffer.to_bytes()[s.start * row..(s.start + s.rows) * row].to_vec()
+                };
+                segments.iter().flat_map(held).collect()
             };
             let mut held = self.1.borrow_mut();
             match cx.sequences.held(sublayer / 2)?.remove(0) {
@@ -861,8 +916,8 @@ impl Lower<Backend, State<Backend>> for Copying<'_> {
                 LayerView::Latent(view) => {
                     let cache = view.record(&Backend::new(), cx.batch)?;
                     let index = cache.index.unwrap();
-                    held.push(rows(&cache.latents));
-                    held.extend([&index.keys, &index.gates, &index.pooled].map(|s| rows(s)));
+                    held.push(rows(&cache.latents, 5));
+                    held.extend([&index.keys, &index.gates, &index.pooled].map(|s| rows(s, 3)));
                 }
             }
         }

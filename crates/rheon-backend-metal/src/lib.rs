@@ -59,6 +59,8 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 use queue::{Command, Leases, Step};
 use ready::Ready;
+#[cfg(feature = "base")]
+use rheon_core::CacheRows;
 #[cfg(all(test, feature = "base"))]
 use rheon_core::DType;
 use rheon_core::{BatchId, Error, Frozen, Result, TensorDesc, TensorView, backend};
@@ -143,7 +145,7 @@ impl backend::Backend for Backend {
     }
 
     fn row_align(&self) -> Option<usize> {
-        Some(WORD)
+        cfg!(feature = "base").then_some(WORD)
     }
 
     fn alloc_with_room(&self, desc: &TensorDesc, room: usize) -> Result<Buffer> {
@@ -170,6 +172,17 @@ impl backend::Backend for Backend {
             Some(joined) => Ok(Frozen::new(Buffer(Arc::new(joined)))),
             None => Err(buffer),
         }
+    }
+
+    #[cfg(feature = "base")]
+    fn move_rows(
+        &self,
+        batch: &mut Batch,
+        width: usize,
+        from: &[CacheRows<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        rheon_layers_base::CopyRows::copy_rows(self, batch, width, from, out)
     }
 }
 

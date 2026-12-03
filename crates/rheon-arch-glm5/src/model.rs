@@ -18,7 +18,7 @@ use rheon_layers_attn::{
     Chunk, ExactLatentAttention, IndexWeights, LatentAttention, LatentWeights, Rounding,
 };
 use rheon_layers_base::{
-    Add, CopyRows, Embedding, ExactLinear, Linear,
+    Add, Embedding, ExactLinear, Linear,
     load::{self, check_matrix, f32s, values},
 };
 use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
@@ -775,7 +775,6 @@ where
     S: ExpertStore<B>,
     D: RunsRouted<B, P::Experts, P::Route>,
     B: Add
-        + CopyRows
         + Embedding<Quant<P>>
         + FeedForward<Quant<P>>
         + DeltaAttention<Quant<P>>
@@ -1079,7 +1078,7 @@ where
 impl<B, P, S, D> Glm5<B, P, S, D>
 where
     P: Parts<Route: Routes<B>>,
-    B: Linear<Quant<P>> + DeltaAttention<Quant<P>> + LatentAttention<Quant<P>> + CopyRows,
+    B: Linear<Quant<P>> + DeltaAttention<Quant<P>> + LatentAttention<Quant<P>>,
 {
     fn attention(
         &self,

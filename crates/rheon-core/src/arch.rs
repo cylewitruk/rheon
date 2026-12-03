@@ -97,9 +97,10 @@ pub trait SequenceState: Send {
     fn held<'a>(&'a self, step: &'a mut Self::Pending, used: StateUse) -> Result<Self::Held<'a>>;
     /// Whether nothing can write `step`'s buffers any more. Asked once its work has completed: a buffer still
     /// [in use](crate::DeviceBuffer::in_use) then may have a writer that someone kept. Work outside the step must not
-    /// read them before they publish, as that also counts as use.
-    fn settled(step: &Self::Pending) -> bool {
-        let _ = step;
+    /// read them before they publish, as that also counts as use. Also, if any of its rows are `accepted`, whether all that makes them
+    /// complete has been recorded.
+    fn settled(step: &Self::Pending, accepted: usize) -> bool {
+        let _ = (step, accepted);
         true
     }
     /// The buffers that `step` writes, in an order that depends only on its sizes. A step whose buffers changed since it was staged

@@ -1,5 +1,7 @@
 //! Rows that grow, against a plain list of them.
 
+use std::panic::{self, AssertUnwindSafe};
+
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Backend as _, BufferWriter as _, CacheRows, Completion as _, DType, DeviceBuffer as _,
@@ -59,7 +61,7 @@ fn append(
     let mut step = grown.stage(&backend, rows.len()).unwrap();
     let moves = step.moves();
     run(grown, &mut step, rows, want);
-    assert!(step.buffers().all(|buffer| !buffer.in_use()));
+    assert!(step.is_settled());
     grown.publish(&backend, step, accepted);
     want.extend(&rows[..accepted]);
     moves
@@ -168,26 +170,58 @@ fn one_of_two_forks_moves() {
     check(&other, &others);
 }
 
-/// What still uses a step's rows keeps them apart: nothing is lost, and the next step moves.
+/// A step is only added to the rows that it was staged from, as many as it has, and when nothing uses it any more.
 #[test]
-fn rows_that_are_in_use_stay_apart_until_the_next_step() {
+fn steps_that_do_not_fit_are_refused() {
     let backend = Backend::new();
     let (mut grown, mut want) = (empty(), Vec::new());
     append(&mut grown, &mut want, &[1, 2], 2);
-    let mut step = grown.stage(&backend, 2).unwrap();
-    run(&grown, &mut step, &[3, 4], &want);
+    let fork = grown.clone();
+    append(&mut grown, &mut want, &[3], 1);
     let queue = backend.new_queue().unwrap();
-    let mut batch = queue.batch();
-    let (_, next) = step.record(&grown, &backend, &mut batch).unwrap();
-    let writer = next.writer();
-    grown.publish(&backend, step, 1);
-    want.push(3);
+    let panics = |change: &dyn Fn()| panic::catch_unwind(AssertUnwindSafe(change)).is_err();
+    // Staged from others.
+    let mut step = fork.stage(&backend, 1).unwrap();
+    assert!(step.record(&grown, &backend, &mut queue.batch()).is_err());
+    assert!(panics(&|| {
+        let step = fork.stage(&backend, 1).unwrap();
+        grown.clone().publish(&backend, step, 0);
+    }));
+    // More rows than it has.
+    assert!(panics(&|| {
+        let step = grown.stage(&backend, 2).unwrap();
+        grown.clone().publish(&backend, step, 3);
+    }));
+    // A move that isn't recorded, and rows that somebody still writes.
+    assert!(step.moves());
+    assert!(panics(&|| {
+        let step = fork.stage(&backend, 1).unwrap();
+        fork.clone().publish(&backend, step, 1);
+    }));
+    assert!(panics(&|| {
+        let mut step = grown.stage(&backend, 1).unwrap();
+        let mut batch = queue.batch();
+        let (_, next) = step.record(&grown, &backend, &mut batch).unwrap();
+        let _writer = next.writer();
+        grown.clone().publish(&backend, step, 1);
+    }));
+    // None of either is kept without a check.
+    fork.clone().publish(&backend, step, 0);
     check(&grown, &want);
-    assert_eq!(grown.cached().len(), 2);
-    drop(writer);
-    assert!(append(&mut grown, &mut want, &[5], 1));
+    append(&mut grown, &mut want, &[4], 1);
     check(&grown, &want);
-    assert_eq!(grown.cached().len(), 1);
+}
+
+/// What a first step doesn't keep isn't between the rows.
+#[test]
+fn rejected_rows_are_never_read() {
+    let (mut grown, mut want) = (empty(), Vec::new());
+    append(&mut grown, &mut want, &[1, 2, 3, 4], 2);
+    check(&grown, &want);
+    assert!(!append(&mut grown, &mut want, &[5, 6], 1));
+    assert!(!append(&mut grown, &mut want, &[7], 1));
+    assert_eq!(want, [1, 2, 5, 7]);
+    check(&grown, &want);
 }
 
 /// A step that moves, and whose move isn't recorded, says so.
@@ -205,7 +239,7 @@ fn a_move_has_to_be_recorded() {
         .unwrap();
     let step = grown.stage(&backend, 1).unwrap();
     assert!(step.moves() && !step.is_recorded());
-    assert_eq!(step.buffers().count(), 2);
+    assert!(step.buffers().iter().all(Option::is_some) && !step.is_settled());
     drop(held);
     assert!(grown.stage(&backend, 1).unwrap().is_recorded());
 }

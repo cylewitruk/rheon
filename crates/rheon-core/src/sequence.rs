@@ -839,7 +839,8 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
             ));
         }
         outcome?;
-        if !self.staged.iter().all(|s| S::settled(&s.step)) {
+        let mut steps = self.staged.iter().zip(accepted);
+        if !steps.all(|(s, &n)| S::settled(&s.step, n)) {
             return Err(Error::Pinned);
         }
         if self.staged.iter().any(|s| S::buffers(&s.step) != s.ids) {
