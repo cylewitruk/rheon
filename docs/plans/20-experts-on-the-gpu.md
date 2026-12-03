@@ -110,7 +110,15 @@ Each pick runs the same function on the same row and the same weights. A row's p
 
 ## Loading for what is missing
 
-The GPU can't ask for a file: the CPU says what to read. Metal's [loading queue](https://developer.apple.com/documentation/metal/resource-loading) can put bytes into a buffer, and then signal an event that the GPU waits for. So the CPU wouldn't have to wake up once more after a load.
+The GPU can't ask for a file. A kernel can't start a read, or choose one: the CPU says which bytes go where. But between that and the experts' launch, Metal's [loading queue](https://developer.apple.com/documentation/metal/resource-loading) needs no CPU:
+
+| What it has | What it would be for |
+| ---- | ---- |
+| Loads from a file into a buffer, many at a time, in three priorities, which can be cancelled | Needed experts before guesses. A guess that turns out wrong is cancelled |
+| Signals an event when it's done | The GPU waits for it. The CPU doesn't have to wake up after each load |
+| Writes how it ended into a buffer | The kernel sees by itself whether the record is whole, and runs nothing if it isn't |
+| Waits for an event before it begins | A load that is prepared early, begun at the right time |
+| Reads compressed files | Fewer bytes from the disk, if weights can be packed at all, which 4-bit ones rarely can |
 
 | To find out, with a small program first ([idea 13](06-loading-experts.md#the-ideas)) | |
 | ---- | ---- |
