@@ -23,6 +23,69 @@ use crate::{
     memory::View,
 };
 
+/// For each row, in combine order: where its picks' outputs are, and their weights; and where each row's picks start.
+pub struct Sums {
+    /// How many picks there are.
+    pub picks: usize,
+    rows: usize,
+    sources: Vec<u8>,
+    weights: Vec<u8>,
+    starts: Vec<u8>,
+}
+
+impl Sums {
+    /// The sums of `route`, each of whose picks' outputs is where `found` says.
+    pub fn new(route: &Routing, found: &[Vec<usize>]) -> Result<Self> {
+        let (mut sources, mut weights, mut starts) = (Vec::new(), Vec::new(), vec![0]);
+        for (row, (picks, found)) in route.rows.iter().zip(found).enumerate() {
+            for position in route.combine_order(row) {
+                sources.push(found[position]);
+                weights.push(picks.weights[position].to_ne_bytes());
+            }
+            starts.push(sources.len());
+        }
+        Ok(Self {
+            picks: sources.len(),
+            rows: route.rows.len(),
+            sources: counts(&sources)?,
+            weights: weights.concat(),
+            starts: counts(&starts)?,
+        })
+    }
+
+    /// Records the sums of outputs of `hidden` values, to `out`. From a number of sources on, they are of other outputs, if there are.
+    ///
+    /// # Safety
+    ///
+    /// The outputs must hold what the sums are of, and `out` a row for each.
+    pub unsafe fn record(
+        self,
+        backend: &Backend,
+        batch: &mut Batch,
+        (scalar, hidden): (Scalar, usize),
+        [outputs, out]: [View; 2],
+        rest: Option<(usize, View)>,
+    ) -> Result<()> {
+        let mut arguments = Arguments::default()
+            .buffer(0, outputs, Use::Read)
+            .table(backend, 1, self.sources)?
+            .table(backend, 2, self.weights)?
+            .table(backend, 3, self.starts)?
+            .buffer(4, out, Use::Write)
+            .constant(5, constant(hidden)?.to_ne_bytes());
+        let mut template = "combine";
+        if let Some((split, rest)) = rest {
+            template = "combine_both";
+            arguments = arguments
+                .buffer(6, rest, Use::Read)
+                .constant(7, constant(split)?.to_ne_bytes());
+        }
+        let kernel = Kernel::new(Family::Moe, template, &[scalar.to_string()]);
+        // SAFETY: as for this function, and `starts` has an entry per row and one more.
+        unsafe { base::values(backend, batch, kernel, [hidden, self.rows], arguments) }
+    }
+}
+
 /// `values`, as tables hold counts.
 fn counts(values: &[usize]) -> Result<Vec<u8>> {
     let values = values.iter().map(|&value| constant(value));
@@ -187,7 +250,7 @@ impl MoeCombine for Backend {
         route.validate()?;
         let (dtype, hidden) = (activations.dtype, activations.width);
         let scalar = Scalar::new(dtype)?;
-        let rows = TensorDesc::count_rows(dtype, hidden, out.byte_len())?;
+        TensorDesc::count_rows(dtype, hidden, out.byte_len())?;
         activations
             .rows(route.rows.len())
             .check_bytes(out.byte_len())?;
@@ -197,18 +260,8 @@ impl MoeCombine for Backend {
         }
         let found = route.locate(parts.iter().flat_map(|p| p.picks.iter().copied()))?;
 
-        // For each row, in combine order: where its picks' outputs are, and their weights.
-        let (mut sources, mut weights, mut starts) = (Vec::new(), Vec::new(), vec![0]);
-        for (row, (picks, found)) in route.rows.iter().zip(&found).enumerate() {
-            for position in route.combine_order(row) {
-                sources.push(found[position]);
-                weights.push(picks.weights[position].to_ne_bytes());
-            }
-            starts.push(sources.len());
-        }
-        let total = sources.len();
-        let tables = [counts(&sources)?, weights.concat(), counts(&starts)?];
-
+        let sums = Sums::new(route, &found)?;
+        let total = sums.picks;
         let filled: Vec<_> = parts.iter().filter(|part| !part.picks.is_empty()).collect();
         let joined = self.alloc(&activations.rows(if filled.len() == 1 { 0 } else { total }))?;
         batch.atomically(|batch| {
@@ -226,17 +279,8 @@ impl MoeCombine for Backend {
                 }
                 view(&joined)
             };
-            let [sources, weights, starts] = tables;
-            let arguments = Arguments::default()
-                .buffer(0, outputs, Use::Read)
-                .table(self, 1, sources)?
-                .table(self, 2, weights)?
-                .table(self, 3, starts)?
-                .buffer(4, view(out), Use::Write)
-                .constant(5, constant(hidden)?.to_ne_bytes());
-            let kernel = Kernel::new(Family::Moe, "combine", &[scalar.to_string()]);
-            // SAFETY: every source is an output, `starts` has an entry per row and one more, and `out` holds the rows.
-            unsafe { base::values(self, batch, kernel, [hidden, rows], arguments) }
+            // SAFETY: every source is an output, and `out` holds the rows.
+            unsafe { sums.record(self, batch, (scalar, hidden), [outputs, view(out)], None) }
         })
     }
 }
