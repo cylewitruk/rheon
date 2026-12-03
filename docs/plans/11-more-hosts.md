@@ -71,7 +71,7 @@ Every host leads some conversations and computes experts for all. In the prototy
 | Question | Why |
 | ---- | ---- |
 | Two hosts that wait for each other | Each could hold its last slot, or its place in line, while it waits. So slots are given back when computing ends. A combine is submitted only when its replies are there. Answers always have room |
-| When two hosts' work may share a launch | Same model, layer, layout, limits and choices of weights, and only if both are ready |
+| When two hosts' work may share a launch | Same model, layer, layout and arithmetic, and only if both are ready |
 | A cancel in a shared launch | One part is thrown away, and the other goes on |
 | Memory for both roles | Weights, states and messages, on each host |
 | A host that leads but has no experts | It still needs a link to those that do. Only a host that neither asks nor answers for experts needs none |

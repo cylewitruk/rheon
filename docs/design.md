@@ -1,15 +1,17 @@
 # rheon: design and plan
 
 Status: draft, revised 2026-12-02: rheon is a hardware- and model-agnostic engine of composable capabilities,
-verified against a reference prototype by comparing outputs for the same inputs. Phase 0 (workspace scaffold) is
+made to be fast, with models that fit in memory and with models that don't. What is right is decided by each model's
+public reference code ([Numbers and speed](plans/00-numbers-and-speed.md), which this document follows where the two differ). Phase 0 (workspace scaffold) is
 implemented. Phase 2 is under way: the core contracts, the layer families, `arch-glm5`, on-demand experts and the CPU
 backend are in place, tested on small made-up models. A real checkpoint hasn't been run yet. The Metal
 backend has its memory, queues, and the `base`, `ffn`, `moe`, `ssm` and `attn` families (pieces 1 to 5 of its [build order](#build-order)).
 
 ## Goals
 
-- Fastest possible decode for large MoE models, on one host and across a cluster, by keeping storage, CPU,
-  accelerator and network busy at the same time rather than taking turns. Apple silicon first.
+- **Fast** inference of language models, on one host and across several: those that are fully in memory, and those that
+  aren't, for which storage, CPU, accelerator and network are kept busy at the same time rather than taking turns. What a
+  model doesn't need (streaming, a network) costs it nothing. Apple silicon first.
 - **Composable capabilities.** Every feature, strategy and optimization (expert streaming, a cache policy,
   expert parallelism, batching, speculative decoding, …) is its own crate, assembled through a typestate builder
   (the libp2p model). A build compiles only what it uses, and the compiler rejects combinations that can't work
@@ -18,8 +20,8 @@ backend has its memory, queues, and the `base`, `ffn`, `moe`, `ssm` and `attn` f
   described as data; architectures are crates.
 - **Full static dispatch.** The engine is monomorphized from the builder down to the kernel launch. Dynamic
   dispatch is an opt-in adapter crate, added later (see [Dispatch boundaries](#dispatch-boundaries)).
-- Bit-exact mode: deterministic, batch-invariant execution as a config switch, enforced by a shared
-  conformance suite across backends. In exact mode every valid composition produces the same outputs.
+- **Right, and the same every time.** Close to the model's public reference code, within published limits. On qualified
+  paths, how a prompt is cut, who shares a step and which host computes a part changes no byte ([Numbers](#numbers)).
 - Memory safety: `unsafe` lives only in FFI and backend crates, each block with its invariant written down. The
   one exception is mapping a weights file, an `unsafe fn` whose caller promises the file won't change; reading
   the file instead is safe.
@@ -41,12 +43,12 @@ and no longer developed, but stays available, so rheon runs comparisons against 
 takes from it:
 
 - **which capabilities are worth building**, from measured effects;
-- **reference outputs**: for the same model, weights, inputs and settings, rheon's outputs must equal the
-  prototype's ([Exactness](#exactness));
+- **Replay outputs**: a recorded run that the *Replay* profile reproduces byte for byte. It is a test tool and a known
+  baseline, and not what decides what is right ([Numbers](#numbers));
 - **performance baselines**: the same capability set on the same hardware and workload.
 
-rheon reimplements each capability from its idea and its reference outputs, not by porting the prototype's
-structure, and adopts one only once the prototype has shown it exact and its effect measured. Training is the exception,
+rheon reimplements each capability from its idea, not by porting the prototype's
+structure, and keeps one only if its effect is measured in rheon. Training is the exception,
 as the prototype has none: it is checked against numerical gradients instead.
 
 ### Capabilities proven there
@@ -120,14 +122,14 @@ These are the first configuration rheon is tested on, not assumptions in its des
    `layers-*` crates, not in core ([Layer and model crates](#layer-and-model-crates)).
 3. **Parallelism and offloading are plan passes, not model code.** Expert parallelism rewrites a MoE stage into
    dispatch → local experts ∥ remote exchange → combine. The combine restores per-pick outputs to pick order
-   (see [Exactness](#exactness)). Pipeline parallelism splits the plan into ranges. Model crates know nothing
+   (see [Numbers](#numbers)). Pipeline parallelism splits the plan into ranges. Model crates know nothing
    about clusters.
 4. **Storage tiers compose.** Expert and KV stores chain tiers (resident → SSD → remote peer) as combinator
    types, the way libp2p chains transports.
 5. **Control plane and data plane are separate.** Builder, config and serving may allocate and use async. The
    per-token path is monomorphized code on dedicated threads, lock-free queues and GPU events.
-6. **Exactness is a mode, not an afterthought.** Deterministic kernels behind a switch, with golden fixtures
-   replayed on every backend.
+6. **The same every time, by default.** Kernels are repeatable, and built so that a row doesn't depend on its neighbours ([Numbers](#numbers)).
+   What is claimed is what tests have shown, for named paths and hardware.
 7. **Capabilities, not configurations.** A feature is a type that states what it needs from the rest of the
    engine. The compiler checks a composition; runtime configuration only sizes it.
 8. **Hardware is data.** Hosts, memory budgets, storage devices and links are described at runtime
@@ -164,8 +166,8 @@ Rules:
 - **Sizes and counts are runtime data.** The number of ranks, ownership weights, pool and cache sizes, storage
   devices, batch width and draft length come from configuration and the `Topology`, validated when the engine is
   built (for example, admission refuses a configuration that doesn't fit a host's memory budget).
-- **Composition invariance.** Under a fixed model, expert mask and arithmetic contract, in exact mode, a
-  capability that doesn't change the model's arithmetic (streaming, policies, prediction, transport, expert or
+- **Composition invariance.** Under a fixed model, expert mask and [arithmetic profile](#numbers), on paths and hosts that
+  are qualified for it, a capability that doesn't change the model's arithmetic (streaming, policies, prediction, transport, expert or
   data parallelism, batching, checkpointing) leaves every committed output unchanged: each sequence's emitted ids
   and target logits equal its solo run on the plain engine (one host, one sequence, resident or on-demand
   experts). Speculative decoding with greedy acceptance is held to the same rule, including the correction token
@@ -314,7 +316,7 @@ contract; everything else is `f32`. A matrix product accumulates in `f32` and ro
 RMSNorm is `T(weight · T(x · inverse RMS))`; a family that keeps one in `f32` says so. The CPU backend
 implements both types, the existing MoE kernels included, with the same rounding points. It doesn't copy a GPU kernel's
 reduction order or its `exp`, which aren't portable, so it matches a GPU within per-op tolerances
-([Exactness](#exactness)). Bit equality is proven between a backend and its reference on the same device.
+([Numbers](#numbers)). Bit equality is proven between a backend and its reference on the same device.
 
 **Weights (`layers-base`, `core`).**
 
@@ -336,7 +338,7 @@ at it and `up` kept between its negative and itself. Then `T(silu(gate))`, compu
 
 **Router (`layers-moe`).** `MoeRouter: Backend` writes a route buffer. In `f32`: scores are `sigmoid(W · x)`; the top `k`
 by `score + bias` are picked, ties to the lower id; weights are the unbiased scores of the picks, divided by
-`sum + 1e-20` if the architecture normalizes them and `k > 1`, times its scale. `read` returns the host `Routing`, and
+`sum + 1e-20` if the architecture normalizes them (in *Replay*, only if `k > 1`), times its scale. `read` returns the host `Routing`, and
 needs the batch that wrote the buffer to have completed.
 
 **Router boundary.** The router's lowering binds its value to the route buffer. `encode_segmented` ends a segment after
@@ -366,7 +368,8 @@ first; the row at zero-based position `i` then reads the first `n = i + 1` keys,
 `N^-1/2`, and the result goes through the per-head value matrix and the output projection. A step holds the rows of
 several sequences, each with its own cache.
 
-Rounding differs by path, so the architecture passes it per dispatched chunk, for all of the chunk's rows: `Once`
+By default, every row is computed in one way, chosen by the keys that *it* sees ([Numbers](#numbers)), as in the public code: scores `T(scale · T(query · key))`, so two roundings, then
+the softmax in `f32`, weights rounded to `T`, then the sum. Two other ways exist for *Replay*, where rounding differs by path and the architecture passes it per dispatched chunk, for all of the chunk's rows: `Once`
 (softmax and sum in `f32`, one `T` at the end) or `Staged` (`T(T(T(scale) · q) · key)` scores, `T(softmax)` weights,
 `T(weights · keys)`). A prompt chunk that crosses `topk` takes one mode even for its dense rows. Which path takes which
 mode is the architecture's contract, and fixtures cover a crossing chunk and the dense path.
@@ -375,6 +378,7 @@ mode is the architecture's contract, and fixtures cover a crossing chunk and the
 
 - Each position stores an index key, `T(LayerNorm)` with `eps` `1e-6`, and a gate. A completed block's pooled key, in
   `T`, is the softmax over the block (gate plus a learned offset per position) of its index keys, computed in `f32`.
+- *By default*, a block's score is computed in `f32` up to the choice, as in the public code: `Σ_h w_h · relu(scale · (q_h · pooled))`. The next two points are *Replay*'s.
 - The row's index query is `T(iq · RmsNorm(q_a · x))`; its head weights are
   `T(T(iw · x) · T((index heads · index dim)^-1/2))`.
   A block's score is `Σ_h T(w_h · relu(T(q_h · pooled)))`, in an order that is part of the
@@ -410,7 +414,7 @@ checkpoint may mix the two. Quantized values stay packed in memory.
 - *Transposed product.* `T(Σ_rows x · (scale · q + bias))`, in `f32`.
 - *Embedding.* An element is `E(fma(scale, q, bias))`, then rounded to `T`: an `f32` fused multiply-add, then a rounding
   to `E`, the scales' type, or `f32` if that is `f16`.
-- The CPU reference is matched within tolerance, so it doesn't fix the order of the sums. Exact mode has to: the order
+- The CPU reference is matched within tolerance, so it doesn't fix the order of the sums. Promise 3 and *Replay* have to: the order
   decides the final bits of a value next to a tie.
 - A GPU may round the dequantized weights to the product's promoted type before it accumulates many rows at once, and
   that changes the results. [Product arithmetic](#product-arithmetic) says how that is declared.
@@ -425,6 +429,9 @@ matrix left unquantized. Modes other than `affine`, and bits or groups the forma
 entry. Resolving a matrix checks the descriptors of its tensors and reads no values.
 
 #### Product arithmetic
+
+*This section describes the Replay profile:* how MLX and the prototype choose, so that their runs can be reproduced. In normal use, a row of a product
+is computed alike whatever number of rows the call has, and nothing here is needed ([Numbers](#numbers)).
 
 Two separate things decide the bits of a product's row:
 
@@ -452,7 +459,7 @@ intact logical chunk, before anything is partitioned, and each expert's rows kee
 split. Running a chunk in several physical steps is valid only where that context is already known.
 
 **Recorded, not derived.** The rules are data: a versioned profile of the reference that produced a capture, independent
-of the device that runs. A run in exact mode uses the recorded profile; a product it doesn't cover is unsupported there.
+of the device that runs. A *Replay* run uses the recorded profile; a product it doesn't cover is unsupported there.
 A baseline run may use the unrounded weights for it. Runs with different profiles are different settings.
 
 **On the CPU.** `quant-mlx` has the rounded products in both directions, for matrices with `bf16` scales and `bf16` rows. They
@@ -889,9 +896,9 @@ The same code runs on one host (a one-host `Topology` and `transport-inproc` or 
 
 ## Metal backend
 
-`backend-metal` binds Metal through `objc2-metal` and runs MLX's kernels, vendored, plus the reference's custom
-kernels, ported. A binding brings no numerical advantage; bitwise parity comes from reproducing the reference's
-actual dispatch and arithmetic:
+`backend-metal` binds Metal through `objc2-metal`. It began with MLX's kernels, vendored, and small kernels of rheon's. They are the *Replay* profile and
+the baseline that new kernels have to beat, one by one ([Numbers and speed](plans/00-numbers-and-speed.md)). The rules below are for Replay, which reproduces
+another engine's dispatch and arithmetic:
 
 - **Pin the dispatch recipe with the shaders.** For each kernel: the upstream MLX commit (starting from the
   version the reference pins), headers, generated entry point, template arguments, typed function constants,
@@ -920,7 +927,8 @@ actual dispatch and arithmetic:
 
 ### Build order
 
-Each piece ends with fixtures that its outputs must match, then review. Later pieces are designed when they are reached.
+Each piece ends with fixtures that its outputs must match, then review. Later pieces are designed when they are reached. Pieces 2 to 5 were built for byte parity: what they
+say about bytes is the *Replay* profile, on the kind of GPU that was measured.
 
 | Piece | Scope | Gate |
 | ---- | ---- | ---- |
@@ -930,8 +938,8 @@ Each piece ends with fixtures that its outputs must match, then review. Later pi
 | 4 | `ffn` and `moe` | The same; split and fused routes agree bitwise |
 | 5 | `ssm` and `attn` | Outputs and states of decoded and verified rows equal the reference's; prompt chunks within the CPU's tolerance |
 | 6 | `kv-contiguous` | Bytes don't change; the work that moves cached rows doesn't grow with a conversation, on average |
-| 7 | `residual`, then a small made-up GLM-5 | Runs to logits, within tolerance of the CPU backend |
-| 8 | Prompt chunks | Outputs and states of whole prompt chunks equal the reference's; launches don't grow with a chunk's rows, except by batches of them |
+| 7 | `residual`, then a small made-up GLM-5 | Runs to logits, within the accuracy limits |
+| 8 | Prompt chunks | Each row's bytes equal those of the same row decoded alone; launches don't grow with a chunk's rows, except by batches of them |
 
 ### Piece 1: device and queues
 
@@ -1394,8 +1402,8 @@ rows. Whether to reuse it is decided when it is measured. The CPU reference read
 
 Two steps, each with its own review: the family, then a made-up model that runs from tokens to logits on the GPU.
 
-**The contract, made exact.** Today's text leaves open what a GPU needs: divisions or reciprocals, the order of sums, and where a product and a sum are joined. With `R(…)` for a rounding to `f32`, and
-`S` streams:
+**The contract.** The formulas are the public code's. The order of sums, reciprocals instead of divisions, and joined products and sums are rheon's choice, for speed, and are written out so that they are the same every time. `R(…)` is a rounding to `f32`, and there are
+`S` streams. (The prototype chose much the same, and its bytes are what *Replay* would claim.)
 
 | Part | Arithmetic |
 | ---- | ---- |
@@ -1405,16 +1413,16 @@ Two steps, each with its own review: the family, then a made-up model that runs 
 | `pre`, `post` | `1 / (1 + exp(-v)) + eps`, and `2 / (1 + exp(-v))`, with a fast `exp` |
 | Row softmax | `e = exp(v - max)`, fast; `e · (1 / Σ e) + eps`, the sum in order |
 | Balance | Columns: times `1 / (Σ + eps)`, the sum over rows as a SIMD group adds its lanes. Then `rounds - 1` times: rows, times `1 / (Σ + eps)`, the sum and `eps` in order; and columns again |
-| `eps` in all of these | `f32(n · f32(1e-9))`, for the config's number rounded to `n` billionths in `f64` (nearest, ties to even), before it is an `f32`. That isn't always `f32(eps)`, so the config keeps `n` |
+| `eps` in all of these | `f32(eps)`. (*Replay*: `f32(n · f32(1e-9))`, for the config's number rounded to `n` billionths in `f64`, nearest, ties to even) |
 | Input | `T` of one nested sum in `f32`, from the last stream inwards: `fma(pre[0], x[0], fma(pre[1], x[1], … pre[S-1] · x[S-1]))`. Then `base`'s RMS norm |
 | Write-back | `T(T(T(post[s]) · output) + T(mixed))`, where `mixed` starts as `T(comb[0][s]) · x[0]` and adds each next stream's `T(comb[t][s]) · x[t]` with `fma` |
 | Merge | Streams added in order in `f32`, times `R(1/S)`, `T`. Then `base`'s RMS norm |
 
-- Whether `mix · scale + base`, `e · reciprocal + eps` and `1 / (…) + eps` are joined into one rounding, and in which order the balance's column sums add, is settled by captures (below) that cancel, and is written out in the kernels, so that a
+- Whether `mix · scale + base`, `e · reciprocal + eps` and `1 / (…) + eps` are joined into one rounding is decided for speed, and written out in the kernels, so that a
   compiler can't choose.
 - The CPU follows the same order and reciprocals, with its own `exp`.
 - `balance` runs a lane per stream, so more than 32 streams are `Unsupported` on Metal. Any width `D` works.
-- *Bytes are claimed* for `S = 4` and a `D` that is a multiple of 4. A reference computes other shapes in another way (divisions, the setting's own `eps`, a sum from the first stream on), which isn't reproduced: there rheon's answer is this contract's.
+- *Claimed* for every shape: accuracy within the limits, and the same bytes for a row alone, among others, split and fused. *Replay*'s bytes are claimed only for `S = 4` and a `D` that is a multiple of 4.
 - *Sizes.* `S · D`, `(2 + S) · S`, the matrix's length and the kernels' 32-bit positions are checked before anything is recorded, on both backends. A call without rows is fine; a width or a count of zero isn't.
 
 **On Metal.** `start` is a kernel that copies a row into each stream. `merge` is a kernel, then the norm. `enter` is five launches: the flat norm (a kernel of `base` that reads `T` and writes `f32`), the product, the mixes to `pre`, `post` and `comb`, the input, and the norm.
@@ -1422,100 +1430,53 @@ Two steps, each with its own review: the family, then a made-up model that runs 
 checked before anything is recorded, with checks that the CPU shares, and a call that fails records nothing. Rows are independent: `ExactResidual` is claimed for both kinds
 once tests show it.
 
-**Fixtures for the balance.** MLX's operations don't give its bytes. A generator of rheon's computes the formula above in a small kernel of its own, for made-up rows, and those fixtures run always. What they can't show is that the formula is the
-reference's. So the same rows also go through the reference, once, and what comes out is compared; inputs and outputs of that stay out of this repository, like all captures. The byte claim for the balance, and so for `enter`, is made
-once that comparison has passed, and says so here. The flat norm, the product, the nested sums and the write-back (in MLX a product of `[S, S]` by `[S, D]`) have MLX fixtures.
+**Fixtures.** The public code gives every step's numbers for made-up rows, in `f32`; a script makes them, and they are compared within the limits. The same rows run twice, alone and together, and must be the same bytes. The flat norm, the product, the nested sums and the
+write-back also have MLX fixtures, for *Replay*, on the kind of GPU they come from.
 
 **The small GLM-5.** The tests of `arch-glm5` make a model of a few layers of each kind, with made-up weights. They become generic over the backend, and run on the CPU (as now) and on Metal (macOS), each with the same
 weights, plan, store and caches. Today's weights don't fit that: matrices become `bf16` for `bf16` activations (and quantized scales `f32` for `f32` ones), what a family keeps in `f32` stays so, and index keys and latents get an even width, so that their rows are whole words. `ExactOn` isn't claimed on Metal: `FeedForward`'s exact form isn't.
 
-- *Compared with the CPU:* logits after a prompt, after decoded tokens, and after verified rows; every layer's activations where they differ, so that a mistake is found at its layer. Tolerance is per layer type, measured over seeds
-  before it is fixed, and a planted mistake in each family has to exceed it. Route ids and their order are equal, with weights whose scores have margins; route weights are within tolerance.
+- *Compared with the public code and the CPU:* logits after a prompt, after decoded tokens, and after verified rows; every layer's activations where they differ, so that a mistake is found at its layer. Tolerance is per layer type, measured over seeds
+  before it is fixed, and a planted mistake in each family has to exceed it. Against the public code, the *set* of route ids is equal, with scores that have margins, and weights are compared by id, as its order isn't sorted. Against the CPU the same rule holds, with its margin at the cut-off. Against itself, on qualified paths, ids and their order are equal, even at a tie.
 - *Compared with itself, bytes:* a step of several sequences against each alone; decoding again after a restore; a rejected draft replayed; two forks; experts evicted and loaded again; the same steps on two queues.
 - *With `kv-contiguous`*, across a real growth of a slab, and in `bf16` and `f32`, with 4-bit and unquantized weights, stacked and not.
 - *Failures:* a failed expert load, a token that isn't in the vocabulary, a step that is cancelled between segments: no state changes, and the next step is as if it hadn't been.
 
 **Tests of the family.**
 
-- *Bytes:* the first streams; `eps` at half a billionth and on both sides of it; the flat norm at 16 to 16,384 values; mixes of 1 to 6 streams (as `gemv`'s cases change); the input sum, with terms that cancel so that its order and joins show; the write-back, the same; merges; the
+- *Accuracy,* within the limits and, for *Replay*, bytes: the first streams; the flat norm at 16 to 16,384 values; mixes of 1 to 6 streams (as `gemv`'s cases change); the input sum, with terms that cancel so that its order and joins show; the write-back, the same; merges; the
   balance at 1 to 20 rounds, large and small mixes, equal ones, and where `exp` saturates; whole `enter` and `exit` at `S = 4`, `D = 4096`. `bf16` and `f32`.
 - *Rows:* several rows against each alone; odd widths, where a write could reach a neighbour; an `exit` into other memory than it reads; `step` against `exit` and `enter`; a `step` whose `enter` fails, on a batch that already has work, which stays.
 - *Against the CPU* within tolerance. *Recorded commands* say what they read and write. *Planted mistakes* for each choice in the table.
 
 ### Piece 8: prompt chunks
 
-Today a prompt chunk is computed as if its rows were decoded, and latent attention records every row's launches one after another: about
-15 launches a row, 7,700 for 512 rows of one layer. The bits differ from the reference's too, because it computes a chunk
-of over 16 rows with products of all its rows. This piece gives both: the reference's bits, and few launches. They go
-together, as a product of many rows is what makes a chunk fast.
+Today a prompt chunk is computed row by row: about 15 launches a row in latent attention, 7,700 for 512 rows of one layer. This piece makes chunks fast. **Every row still gets the bytes that it would get
+if it were decoded alone,** so cuts are a question of speed only ([Numbers](#numbers)). The prototype and MLX compute long chunks in another way; that stays with *Replay* and isn't built here.
 
-**What differs in a chunk.** The arithmetic of everything else stays the same, whether it reads one row (SwiGLU, layer norm, head weights, combination, embedding) or earlier ones too
-(convolution, recurrence, pooling). The output norm of delta attention has another form in the reference, whose bits are the same.
+**One way for each row.**
 
-| Part | Decoded row | Prompt chunk of `R` rows |
-| ---- | ---- | ---- |
-| Quantized products | Stored, each row alone | By the limits, as today; delta attention's six input products are tiled as one stack, if they share a layout |
-| Key and value maps of the heads | One row | One batch of all heads over the whole chunk. MLX splits a rounded forward product only if it isn't in a batch, so these are never split, though a head alone might be |
-| `q` and `k` of delta attention | `T((x · r) · D^-1/2)` and `T(x · r)`, `r = (Σ x² + 1e-6)^-1/2` | `T((x · m) · D^-1)` and `T((x · m) · D^-1/2)`, `m = (Σ x² / D + 1e-6 / D)^-1/2` |
-| Index gate, router logits, mixes of hyper-connections | `gemv` of one row | One matrix product of `R` rows, in the case MLX's selector gives |
-| Route weights | Unbiased scores in pick order, divided by their sum plus `1e-20` if normalized and `k > 1`, then scaled | The same for up to 64 picks, if fixtures say so |
-| Head | One row | By how many rows are projected: `Stored` for the last row alone, the limits for more |
-| Latent attention | One row at a time, over the keys it reads | In groups of up to 512 rows, below |
+| Part | Rule |
+| ---- | ---- |
+| Products with the model's matrices | One way to add, for one row and for thousands. Rows that run together share each read of the weights. Which way is fastest is [experiment A](plans/00-numbers-and-speed.md#experiments-against-mlx-for-speed-and-accuracy) |
+| Attention | Chosen by the keys that *this row* sees, with the [default's](#layer-families) roundings. A fixture has numbers for which one rounding of a score and two differ |
+| A row with fewer keys than its neighbours | Its keys come first and in order. Places after them have no weight, and don't change how its own numbers are added, at any width |
+| Choosing blocks | Scores in `f32`, over this row's complete blocks only |
+| Recurrence | Rows in order. Only the products before and after it are shared |
+| Router, gate, mixes | As for one row |
 
-**Grouping (`core`).** A dense product's reduction depends on how many rows the logical product has, and not on how many the call has:
+**Pieces and memory.** Rows of a chunk run in batches that fit a budget of scratch. No launch is recorded per row, and bytes don't depend on the budget: a test changes it.
 
-```rust
-/// How a product with a dense matrix adds its terms.
-pub enum Grouping {
-    /// As a product of one row.
-    Row,
-    /// As a product of this many rows, which is at least how many the call has.
-    Rows(NonZeroUsize),
-}
-```
-
-- *The logical product decides once*: its shape, layout and batch choose the case, the parts along `K` and the width of keys. A slice of its rows keeps all of that. So one row of a group isn't a group
-  of one row: alone, 64 heads by 2,051 keys split along `K`, and in a batch they don't.
-
-- `MoeRouter::route`, `Residual::enter` and `step`, and `LatentArithmetic` (for the gate) take one. The architecture resolves it from the step's shape,
-  as it does weight arithmetic. Expert parallelism doesn't split any of these.
-- `DeltaArithmetic` gains `norms: Lengths` (`Length` or `MeanSquare`, the two rows of the table) and `stacked: bool`, as in `SwigluParams`.
-- A backend picks the *case* (`gemv`, split along `K`, or whole) and the number of parts from the grouping, and runs the rows it was given in it. Within one
-  case, rows don't change each other, so a chunk can be computed in pieces. Tests prove that against the same rows of one unsliced call of MLX, not against a row alone.
-- `Size` in `base` gains whether the product is in a batch. The head maps set it, and stay outside the groups below: they are products of the whole chunk.
-- *Rounded quantized products* (feed-forward layers, projections) get all rows of their logical chunk in one call, as a step has them. That is part of the families' contract, so their rows are the grouping. `ExactFeedForward` is claimed for it.
-- *The exact forms* are claims at a fixed grouping: the same rows, in the same logical chunks and groups, give the same bits however they are scheduled. The traits say so.
-- The CPU ignores groupings, and follows the two forms of `q` and `k`.
-- Products with *unquantized* matrices in a chunk stay row by row: no checkpoint we run has them outside the parts above. Not claimed.
-
-**Latent attention.** `Chunk` gains `together: bool`. Rows that attend together are `Staged`, and are computed as the reference computes a group:
-
-- *Every row reads all its keys* (the group's last row has at most `topk`, or there is no index): MLX's fallback for attention. `T(T(scale) · q)`; one product of `[rows · heads, latent]` with the group's
-  `last` keys, where `last` is how many the last row has; scores of later keys are set to the least finite value of `T`; MLX's softmax over `last`; one product with the keys. Both products' case is that of `rows · heads` rows.
-  Claimed for heads and widths that take the fallback, as 64 heads by 512 do.
-- *Otherwise* each row has `topk + block - 1` places (`topk` without a tail), also an early row that reads all its keys: those in order. Other rows have their best blocks' keys, best first, then the tail. Empty places come last. They gather key
-  zero, as in the reference (so if that key isn't a number, neither is the row), and their scores are `-1e30` in `T`. Products are one per row, in a batch, so they aren't split along `K` unless the group has one row.
-- *Blocks.* The group's scores are one product of `[rows · index heads, dim]` with the pooled keys of all blocks that the group's last row completes; then each head's term is rounded to `T`, and 32 heads are added in `f32`, neighbours first, as
-  for decoded rows. A row only ranks its own complete blocks. (A reference sets the others to `-1e30` and drops any that it picks. That is the same unless a block scores NaN or less than that, which isn't claimed.)
-
-`GLM-5` makes groups of 512 rows from the chunk's start. The size is part of the profile (`ProductLimits`), since it decides bits at the edges; 512 without one.
-
-**Pieces and memory.** A group is run in batches of rows that fit a budget of scratch, in the group's case. For 512 rows of 64 heads over 2,051 keys, all at once would take 1.1 GB for gathered keys and 270 MB for
-scores and weights. No launch is recorded per row. Bytes don't depend on the budget, and a test changes it.
-
-- *A row's workspace* is 2.6 MB for its keys, scores and weights, and grows with blocks: at 25,000 it adds 1.6 MB of index-head scores (the product is run in ranges of blocks if that is too much) and 0.3 MB of scores and ids; partial sums besides,
-  where products split. A batch has as many rows as fit 64 MiB (a constant), and at least one: at 100,000 tokens that is 14 rows, so 37 batches a group.
-- *One workspace per call*, sized for the largest batch and used by one batch after another in the same encoder, as scratch is today. So it doesn't grow with the number of groups.
-- *The chunk's own buffers* aren't in the budget. A chunk of 2,048 rows has four of `[2048, 64, 512]`, 134 MB each, and the plan holds its activations besides. Two of the four go when rows are copied to head order in place of both
-  orders being kept. What a chunk needs is reported before it runs, so that a caller can pick its size.
-- *Choosing in batches.* Ranking and merging take `[rows, blocks]` scores and each row's count. The chunk that ranks compares each block with every other of its 1,024, so 25,000 blocks and 512 rows are 13 billion comparisons a
-  layer. The order is total, so how it is found doesn't change the answer. Smaller chunks with more merges, and a sort of tiles with a merge of the best, are timed against it before one is kept.
-- *Batched products.* `Gemm` gains a batch of matrices (MLX's `gemm` takes one in its grid), and the logical rows, outputs and batch that choose the case. So a last range of one block isn't taken for a product of one output.
-- *Keys* are read where the cache has them ([Piece 6](#piece-6-kv-contiguous)), and gathered per batch.
-- *Scratch comes from a pool.* Zeroing the chunk's own buffers on the host would take longer than the attention. `Backend` keeps
+- *A row's workspace* for 64 heads over 2,051 keys of 512 is 2.6 MB for its keys, scores and weights, and grows with blocks: at 25,000 it adds 3.2 MB of index-head scores in `f32` (the product is run in ranges of blocks if that is too much) and 0.3 MB of scores and ids.
+  A batch has as many rows as fit a constant (64 MiB to begin with), and at least one. At 100,000 tokens that is 10 rows.
+- *One workspace per call*, sized for the largest batch and used by one batch after another, so it doesn't grow with the chunk.
+- *The chunk's own buffers* aren't in the budget. A chunk of 2,048 rows has several of `[2048, 64, 512]`, 134 MB each, and the plan holds its activations besides. What a chunk needs is reported before it runs, so that a caller can pick its size.
+- *Choosing in batches.* Ranking and merging take `[rows, blocks]` scores and each row's count. Comparing each block with every other of its 1,024 takes 13 billion comparisons a layer for 25,000 blocks and 512 rows. The order is total, so how it is found doesn't change the answer:
+  smaller chunks with more merges, and a sort of tiles with a merge of the best, are timed against it before one is kept.
+- *Keys* are read where the cache has them ([Piece 6](#piece-6-kv-contiguous)). Whether to gather them or to read them through a list is timed.
+- *Scratch comes from a pool.* Zeroing large buffers on the host takes longer than the attention. `Backend` keeps
   allocations that a batch has finished with, by size, and hands them out again without zeroing: up to a limit, the rest is freed. A family may only read what its own launches wrote. Tests fill the pool with
   NaN and 0xFF first. Buffers that `alloc` returns stay zeroed.
-- *The step's own buffers* (`[R, heads · latent]` and the like) are pool scratch too.
 
 **Experts.** A layer's step takes every expert that the chunk touches at once, and fails if there are more than the store has slots: a chunk of a few hundred tokens may touch most of the 288. So a long prompt doesn't run at all today
 unless the store holds a whole layer. Waves fix that:
@@ -1524,35 +1485,33 @@ unless the store holds a whole layer. Waves fix that:
 - The architecture's callback at the router's boundary reads the route, as today. If all experts fit, nothing changes. Otherwise it takes a wave, records `moe_experts` for its picks in a batch of its own on the same queue, waits for it, drops the
   leases, and goes on with the rest. Only the picks that the plan gives this rank are computed, so a pass that splits a block keeps its ownership.
 - *Where results go.* All waves write one buffer of the layer, `[picks, hidden]`, cut into [parts](#piece-6-kv-contiguous) of a wave each, and joined when the last is done. It is bound with its picks' rows and positions as a value that the `Moe` block
-  takes, combines in the route's order, and drops. So nothing is copied together. Where the buffer can't be cut (an odd number of odd `bf16` rows isn't whole words), each wave has a buffer of its own, and the combine takes several parts, as it can today: it copies them together, so both are counted. For 2,048 rows of 8 picks of 4,096 `bf16` values it is 128 MiB, which the report of what a chunk needs includes.
+  takes, combines in the route's order, and drops. Where the buffer can't be cut (an odd number of odd `bf16` rows isn't whole words), each wave has a buffer of its own, and the combine takes several parts, as it can today: it copies them together, so both are counted.
+  For 2,048 rows of 8 picks of 4,096 `bf16` values it is 128 MiB, which the report of what a chunk needs includes.
 - A wave that fails, or finds no slot, is the callback's error: it poisons the step, as a failed read does today, and nothing publishes. Every wave before it has completed, so no slot stays pinned.
 - Slots that others pin shrink a wave, and don't stop it unless none is left.
-- No bits change: a pick's don't depend on the other picks (`ExactMoe`), and the chunk's choice of weights is made once.
+- No bits change: a pick's don't depend on the other picks (`ExactMoe`).
 
-The host still waits at each router and for each wave (Phase 3 removes that), and each expert is three launches, about 900 a layer. Host time for routes, loads and recording, and GPU time, are measured apart.
+A model whose experts are all in memory has no waves and no boundary for them. The host still waits at each router of a streamed model, and each expert is three launches, about 900 a layer. Both are [plan 5](plans/05-routed-layer.md).
 
-**Logits.** A prompt needs its last row's only. The plan says which rows its `Head` projects, the last or all, and `ResidualMerge` and `Head` run on those; today every row is projected. `Choices` gives the head's arithmetic for that many rows.
+**Logits.** A prompt needs its last row's only. The plan says which rows its `Head` projects, the last or all, and `ResidualMerge` and `Head` run on those; today every row is projected.
 
-**Order of work.** The waves come first, as a prompt needs them. The fixtures are next, as they can still change the plan: each line of the first table; the order of `argpartition` with masked scores, over `[rows, blocks]`; the sum of route weights; groups of 1, 2, 8, 16, 17, 31, 512, 513 (a group of one row) and 520 rows, each against slices of it, down to one row; value maps at a shape where a head alone would split. Then delta attention, the router, the pool, latent attention, and last the mixes of piece 7.
-
-**Claimed** on the class of GPU that was measured, for 4- and 8-bit matrices in groups of 64 with `bf16` scales, and the limits' coverage: whole prompt chunks of over 16 rows, accepted whole: every hidden row, every state and cache after it, and the logits that are asked for (the last row's, or all).
+**Order of work.** The waves come first, as a long prompt needs them. Then the [cut test](plans/00-numbers-and-speed.md#it-isnt-true-yet), attention by a row's own keys, the pool, batches, and the products once experiment A is done.
 
 **Tests.**
 
-- *Bytes* against MLX on the same GPU: each part, then whole layers over chunks of 17 rows up to several groups; a chunk that crosses `topk` in the middle of a group, at a group's edge, and one that starts past it; chunks that start in the middle of a block, over a cache; with and without a tail;
-  fewer and more blocks than 1,024; `rows · heads` on both sides of each case of the selector; router logits on both sides of 2,048 tiles; `q` and `k` whose two forms differ.
-- *Batches of any size* give the same bytes: budgets of one row, two, all; ranges of blocks with one block left over, and near-cutoff picks; a real group of one row against a batch of one; rows out of two chunks of two sequences aren't grouped.
-- *Padding:* ids, scores, picks and outputs across `topk`, over a cache, with poisoned scratch and a key zero that isn't a number.
-- *Whole:* a made-up model of four streams, with matrices in groups of 64 and layouts that its limits cover, over 513 rows, with the last row's logits and with all, and a decoded token from each cache. *State:* a chunk from a window and state that aren't zero, and the decoded token after it. Route weights for one pick, unnormalized, and at a near tie.
+- *Rows:* each equals the same row decoded alone, byte for byte: results, chosen ids, states, caches, and the next token. Chunks of 1, 2, 15 to 17, 31, 512, 513 and 520 rows; past `topk`, across it and at block edges; over a cache; with and without a tail; every size at which a kernel changes, on both sides.
+- *Batches of any size* give the same bytes: budgets of one row, two, all; ranges of blocks with one block left over.
+- *Accuracy:* within the limits of the public code, with near ties at the last pick.
+- *Padding:* a key that isn't a number, or poisoned scratch, in a place that a row doesn't see, changes nothing.
+- *Whole:* a made-up model over 513 rows, with the last row's logits and with all, and a decoded token after it.
 - *Waves:* fewer slots than a chunk's experts, one slot, slots that another caller pins, picks of one row in several waves; a wave that ends inside a word, with its peak of live bytes; parts that are gone once their layer has completed; a block that a pass has split; a failed load in the last wave; the same bytes as all at once.
 - *The pool:* poisoned memory everywhere; nothing is handed out while a batch, recorded or submitted, still holds it; a failed recording returns it; the limit.
-- *Against the CPU* within tolerance, and short prompts (16 rows or fewer) unchanged.
-- *Cost, as recorded work:* launches of a group don't depend on its rows but for batches; live bytes of several groups in one unfinished batch stay in the budget, and a row over the budget runs alone.
+- *Cost, as recorded work:* launches don't depend on rows but for batches; live bytes stay in the budget, and a row over the budget runs alone.
 - *Planted mistakes* for each choice.
 
-*Measured once the GPU is free:* time per prompt token at several context lengths, and where it goes.
+*Measured once the GPU is free:* time per prompt token at several context lengths, and where it goes, for the [scoreboard](plans/00-numbers-and-speed.md#measure-first-then-experiment).
 
-*Not in this piece.* Chunks that overlap, or run layer by layer (Phase 5); fewer launches for experts, which are measured first; attending together in verified rows.
+*Not in this piece.* Windows of chunks ([plan 8](plans/08-prompt-windows.md)); fewer launches for experts; rows together in checked guesses.
 
 ## Execution model
 
@@ -1820,52 +1779,37 @@ to quantize again, and what doesn't fit in memory may have to be streamed.
 
 ## Testing and conformance
 
-- `rheon-conformance` holds golden fixtures per op family and per architecture, with exact and tolerance
-  modes, and reference runs: model, weights, inputs, settings and capability set, with the outputs they
-  produced. Sources: the prototype's reference runs (emitted ids and logits; per-layer tensors, routes and cache
-  state at fixed positions for debugging), and Metrale's Python golden generators (DSA, KDA, MoE, MTP).
-- Reference runs come from the prototype at a recorded revision, taken when a phase needs them. A capture is
+- **Right:** made-up models run through the model's public code and rheon's CPU, in `f32` and `bf16`; each operation against a more exact answer. In public CI, on whatever GPU is there.
+- **Independent:** every schedule against the same conversation in rheon, read one token at a time. On the CPU with emulated ranks, and on hardware for what ships.
+- **Replay:** golden fixtures and captured runs, compared byte for byte, only on the GPU they come from; elsewhere that comparison is shown as skipped. A capture is
   used once two captures of the same run are bitwise equal. Captured tensors stay out of this repository (they
   derive from model weights and inputs that aren't public).
-- The CPU backend is the reference for op fixtures. Every backend must pass the same suite.
+- The CPU backend is the byte reference for the Portable profile, and an accuracy reference for the others. Every backend passes the same suite.
 - Composition invariance ([Capabilities and composition](#capabilities-and-composition)) is tested per
   capability: on the CPU backend with emulated ranks for every supported combination, and on hardware for the
   combinations each phase ships.
-- Full-model parity needs streamed experts: the routed experts alone are ≈159.5 GiB. The model-parity gates
-  therefore use per-layer fixtures and a full-model run with a minimal synchronous on-demand expert reader.
+- Whole-model checks of the first large checkpoint need streamed experts: its routed experts alone are ≈159.5 GiB. They
+  use per-layer fixtures and a full-model run with a minimal synchronous on-demand expert reader.
 - Tests run with `cargo nextest`.
 - Hardware benchmarks need exclusive access to the hosts and links under test, and must be coordinated with
   anything else using them. Every run verifies its live path early and aborts fast on a wrong one.
 
-## Exactness
+## Numbers
 
-Exact mode means: for the same model, weights, inputs, settings and expert mask, rheon's emitted ids and
-logits are bitwise equal to a reference run of the prototype, through prefill, decode and continuation from a
-checkpoint, and every valid composition of capabilities gives the same bits
-([Composition invariance](#capabilities-and-composition)). Each architecture defines its arithmetic
-contract: its canonical reduction order and the rules below. GLM-5's is the prototype's MLX + custom-kernel
-path, which fixes the MoE combine:
+[Numbers and speed](plans/00-numbers-and-speed.md) has the promises, the limits and the order of work. In short:
 
-- Expert outputs are BF16 per pick. Under expert parallelism, each rank's per-pick outputs are restored to
-  their original pick positions before combining. Ranks never pre-sum partials, since that changes
-  floating-point association; this is what makes expert parallelism invariant.
-- Contributions accumulate in ascending expert id, ties by pick position. Each contribution is
-  `bf16(weight_f32 × f32(y_bf16))`, and the accumulator is rounded to BF16 after every add. The shared expert
-  is added after the routed sum.
-- The router breaks equal scores by lower expert id, as the reference's fused router does.
+| | Compared with | How closely |
+| ---- | ---- | ---- |
+| **Right** | The model's public reference code, at a fixed version | Within published limits |
+| **Independent** | The same conversation in rheon, read one token at a time, on one host | Every byte, on qualified paths and hosts |
+| **Portable** (an option) | rheon's CPU | Every byte |
+| **Replay** (a test tool) | A recorded run of MLX or the prototype | Every byte, on the GPU it was recorded on |
 
-For any architecture, exact mode rules out changes to its contract's association order or kernel choice. For
-GLM-5 that means, as validated on the prototype: stable per-chunk and per-row shapes, no reduction split across
-hosts (no split-K, no all-reduce of partial sums), and tensor parallelism, if ever added, only by output columns
-joined with gathers. Expert parallelism is exact because each expert's output is computed whole on one host and
-combined in the contract's order. MLA's latent cache is shared across heads, so it can't be partitioned by
-head.
-
-The CPU reference and fused Metal kernels use per-op tolerances in `rheon-conformance` until exact kernels
-exist. The numeric bounds (per op, per dtype) are set when each op's first fixtures are cut, from the measured
-spread of the reference against itself and an f32 recomputation, and gate that op's CPU reference.
-Determinism (identical bits across runs) and batch invariance (results independent of batch composition)
-are tested separately. The CPU backend already combines in the same expert-id order.
+- **An arithmetic profile** says where numbers are rounded and in which order they are added. It has a version. Plans, saved states and measurements name it.
+- **The exact traits** (`ExactOn`, `ExactMoe`, …) say that a backend's kernels are built to be independent. Tests decide for which shapes, widths and hosts that is *qualified*. A host is qualified per operation:
+  being qualified for experts doesn't allow moving a whole conversation there.
+- **Independence needs:** expert outputs kept per pick and combined in the order of the route, rounded at fixed points (GLM-5: ascending expert id, the shared expert last); ties decided by the lower number; no reduction split across hosts;
+  a row's arithmetic chosen by its own keys and sizes, and never by how many rows share a call.
 
 ## Toolchain and lints
 
@@ -1883,7 +1827,7 @@ Sizes count authored code. Vendored or imported code (for example MLX kernels) i
 dominate LoC while saying little about numerical debugging or multi-host integration. Sizes from Phase 2 on are
 budgets, not schedules, re-estimated as each phase lands.
 
-**Performance baseline.** Where the prototype can run a matched configuration (same capability set, hardware,
+**Performance baseline.** For models that fit in memory, MLX on the same machine ([scoreboard](plans/00-numbers-and-speed.md#measure-first-then-experiment)). For the rest: where the prototype can run a matched configuration (same capability set, hardware,
 workload, cache state and configuration), a phase compares with it on the same hardware. Where it can't (single-host
 runs of a model the prototype only ran on two hosts, combinations it never built), the baseline is rheon's own
 plain engine from Phase 2, and capabilities are judged by paired runs with the capability on and off. Where turning a
@@ -1894,13 +1838,13 @@ record fixes its target, the workload, the cache state, the metric and the noise
 identical runs). Removable time is measured with those paired toggles; profiles attribute non-overlapping
 critical-path intervals, never sums of per-rank medians, and attribute each parallel branch per layer: a layer
 takes as long as its slowest branch, so a branch's gain is what it removes from the layers where it is the slower
-one, and a measured toggle must exercise the code path the runs actually use. No phase ships slower than its baseline.
+one, and a measured toggle must exercise the code path the runs actually use. No phase ships slower than its baseline, unless a larger gain elsewhere on the scoreboard is documented with it.
 
 | Phase | Scope | Size (authored LoC) | Gate |
 | ---- | ---- | ---- | ---- |
 | 0 | Workspace scaffold: workspace, lints, CI, skeletons for `core`, `plan`, `backend-cpu` and the facade | ~1–2k | CI green. Done (`aaac95f`) |
-| 1 | Reference runs and profile from the prototype (plus fixes to its capture tooling); `conformance` loading of captured tensors | ~1–2k | Captures of emitted ids and logits, and of per-layer tensors, routes and cache state at fixed positions, for the runs Phase 2 debugs against, with inputs, settings and prototype revision recorded; two captures bitwise equal. A critical-path profile (non-overlapping intervals, ≥ 90% of p50 step time attributed) plus paired on/off runs that rank capabilities by the time they remove |
-| 2 | The plain engine: one host, one sequence, resident experts plus a synchronous on-demand reader behind a synchronous router boundary ([Step IR](#step-ir)). `core`, `plan`, `backend-cpu`, `backend-metal` (vendored MLX kernels), `quant-mlx`, `weights-safetensors`, `layers-*`, `arch-glm5`, `sched-single`, `kv-contiguous` | ~25–35k | (a) Bit-exact full-width per-layer fixtures for every layer type (dense, KDA, DSA/MLA, MoE, MTP head). (b) Full-model run bitwise equal to the reference (emitted ids, logits). (c) Per-op tolerance bounds for the CPU reference fixed and passing ([Exactness](#exactness)). (d) `arch-glm5` sets GLM-5's combine order (`CombineOrder::ExpertId`) on every route it produces; two rows picking different experts, with a clamp that changes the result, match the reference; a fused residual step equals exit then enter bitwise; split, fused and (from Phase 4) expert-parallel outputs agree bitwise with a nonzero shared expert. (e) Diagnostic: host time per expert call with every expert resident, and GPU time per layer against its weight traffic, against the recorded baseline; p95 CPU time per layer per token for encoding and commit, and what replay or re-encoding costs. (f) `observe` marks from the start: sampled per-layer marks on one clock across host threads (route ready, loads done, outputs ready; send and reply marks defined here and validated in Phase 4), GPU gaps and clock state, thread placement (performance or efficiency cores), pool counters |
+| 1 | [Numbers and speed](plans/00-numbers-and-speed.md): checks against the public code, first rows of the scoreboard. Replay runs and a profile from the prototype; `conformance` loading of captured tensors | ~1–2k | Captures of emitted ids and logits, and of per-layer tensors, routes and cache state at fixed positions, for the runs Phase 2 debugs against, with inputs, settings and prototype revision recorded; two captures bitwise equal. A critical-path profile (non-overlapping intervals, ≥ 90% of p50 step time attributed) plus paired on/off runs that rank capabilities by the time they remove |
+| 2 | The plain engine: one host, one sequence, resident experts plus a synchronous on-demand reader behind a synchronous router boundary ([Step IR](#step-ir)). `core`, `plan`, `backend-cpu`, `backend-metal` (vendored MLX kernels), `quant-mlx`, `weights-safetensors`, `layers-*`, `arch-glm5`, `sched-single`, `kv-contiguous` | ~25–35k | (a) Per-layer fixtures for every layer type (dense, KDA, DSA/MLA, MoE, MTP head) within the accuracy limits of the public code; in Replay, bytes. The public code has no MTP head, so that layer has no such comparison until another source is named; its parts do. (b) Full-model run: logits on fixed tokens within limits of the public code, where it can run; in Replay, bitwise equal to a capture, on the paths that Replay covers (not long prompt chunks). (c) Per-op accuracy limits fixed and passing ([Numbers](#numbers)). (d) `arch-glm5` sets GLM-5's combine order (`CombineOrder::ExpertId`) on every route it produces; two rows picking different experts, with a clamp that changes the result, are within the limits; a fused residual step equals exit then enter bitwise; split, fused and (from Phase 4) expert-parallel outputs agree bitwise with a nonzero shared expert. (e) Diagnostic: host time per expert call with every expert resident, and GPU time per layer against its weight traffic, against the recorded baseline; p95 CPU time per layer per token for encoding and commit, and what replay or re-encoding costs. (f) `observe` marks from the start: sampled per-layer marks on one clock across host threads (route ready, loads done, outputs ready; send and reply marks defined here and validated in Phase 4), GPU gaps and clock state, thread placement (performance or efficiency cores), pool counters |
 | 3 | Single-host capabilities: `experts-ssd` (one or more devices), `cache-policy`, `predict`, `repack`, expert subsets, `checkpoint`, `resources`; independent lanes replace Phase 2's host wait at the router ([Step IR](#step-ir)) | ~10–15k | Composition invariance for every supported combination. Replaying recorded demand and prefetch traces, with the workload, starting cache state and metric fixed in the decision record: exposed demand-stall time per token ≤ 50% of the baseline's on the same traces: a matched prototype replay whenever one is feasible, otherwise rheon's synchronous on-demand reader. Zero-copy refill under an existing GPU view. A failed read, and a cancellation, on each shipped read path (including direct storage-to-GPU reads if shipped) leave the layer output untouched and resolve every waiter; a failed fill followed by a request for the same expert starts a new load that succeeds, while the old lease still observes the failure. Checkpoint → restore → decode bitwise. A child forked from a shared-prefix checkpoint continues bitwise equal to a run that prefilled its whole prompt. Admission refuses a configuration that doesn't fit. Masked runs equal masked reference runs. On qualification runs, complete `observe` counters show at most one routing readback per streamed MoE layer and zero queue drains (a structural check; speed is judged by the timed comparisons). Admission counts the peak live buffers of local overlapped work, tested with budgets just below and above the required peak |
 | 4 | Multi-host: `topology`, `transport`, `transport-jaccl`, `transport-inproc`, `parallel-expert`, `parallel-data` | ~8–12k | Composition invariance with 1–4 emulated ranks and uneven budgets, with a changing, device-produced route each step on independently progressing lanes, joined through a `transport-inproc` peer. With three emulated ranks: an idle rank, a rank with no exchange channel (pure data parallelism), and a link failing while another exchange is outstanding; every member, including the one with no exchange channel, fails within the deadline. On hardware, outputs equal the single-host engine. Bounded failure: a link unplugged with a receive outstanding, and a live peer that never answers, each fail active and queued jobs on every rank within the job deadline plus a stated teardown bound, with no buffer reused while the NIC or GPU may still access it. A requester cancelling during an in-flight exchange, and a serving rank rejecting a request, each fail only that work and are followed by a successful exchange in the same group. Send and reply marks validated, paired across hosts with a per-link clock-offset estimate: peer compute is attributed separately, and wire time and wake-up are reported as one residual with its uncertainty, unless independent transport and scheduler timestamps support splitting them. Executed pick rows are counted by owner, in prefill and decode, including a rank that owns none of a step's picks: no rank computes experts it doesn't own. Admission covers exchange buffers, tested with budgets just below and above the required peak |
 | 5 | Batching, speculation and prefill: `sched-batch` (lockstep, then continuous and pipelined), chunk-overlapped prefill, `spec-mtp` (within a sequence, then batched verification with row-to-sequence mapping and per-sequence draft lengths), `kv-paged`, the decode window as a plan parameter | ~8–12k | Every sequence in a batch equals its solo run, with batches of changing membership. `spec-mtp`: rejection at the first token, an interior prefix and full acceptance, each followed by checkpoint → restore → ordinary decode, bitwise equal to serial greedy decode including the correction token and continued state; speed measured as wall time per committed token on realistic continuations; an EOS drafted and confirmed by the target commits EOS, and a restore after it produces no tokens and runs no forward pass; a drafted EOS rejected in favour of a non-EOS target token emits that correction and continues bitwise equal to solo decode. Prompt windows equal serial prefill bitwise, a short chunk included. If overlap or `spec-mtp` isn't shipped because it doesn't pay, its gates are closed by the recorded measurement. Chunk-overlapped prefill, if shipped, is bitwise equal to serial prefill, and its profile shows the overlap actually happening; admission covers its peak buffers, tested just below and above. A step of several sequences exactly filling the decode window runs as one forward; one row over splits into two forwards, with outputs unchanged. Separately, a single sequence whose drafter proposes W or more tokens has its draft capped at W − 1 at staging, and its verify step fits one forward |
@@ -1939,9 +1883,8 @@ came from.
    combination is tested against.
 6. **Compile times** from deep monomorphization. Mitigated by thin generics and only the combinations enabled
    by features.
-7. **A messy reference.** The prototype is experimental and no longer developed. Comparisons record the
-   revision they ran against, and a capability enters rheon only once the prototype has shown it exact and
-   measured its effect.
+7. **References that differ.** The public code of a model has several paths, and its versions change. Comparisons fix the version and path. The prototype
+   is experimental and no longer developed; runs against it are Replay, at a recorded revision.
 8. **Memory.** The full model never fits; parity, tests and benchmarks all depend on streamed experts.
 9. **Agnosticism without a second target.** All hardware tests run on one cluster at first. Emulated ranks with
    uneven budgets and `Topology` fixtures for other shapes keep the code honest until a second target exists.

@@ -25,14 +25,14 @@ A chunk picks 16,384 times per layer, but could use anywhere from 8 to all 288 e
 ## Why the answer stays the same
 
 - A chunk in a layer needs its own result of the layer before, and what earlier chunks left in *this* layer. Both are there.
-- Chunks keep their size, their place, and their choice of kernels and weights. Only the order of work changes.
+- A row's numbers don't depend on [cuts or neighbours](00-numbers-and-speed.md#promises). Only the order of work changes.
 - An expert's result for a pick doesn't depend on the other picks.
 
 ## One layer
 
 1. **Attention and router,** chunk after chunk. Each chunk sees what was there before the window and what *earlier* chunks of it added, and nothing later. That goes for recurrent states and their windows, cached rows, and unfinished blocks.
 2. **All routes** are read at once, after the last router.
-3. **Experts in waves.** Each owner takes all the experts that any chunk needs. While one is loaded, it serves every chunk, once for each choice of weights.
+3. **Experts in waves.** Each owner takes all the experts that any chunk needs. While one is loaded, it serves every chunk.
 4. **Combine,** chunk by chunk, in the route's order. The shared expert is added once.
 
 Every result keeps its chunk, row and place, also between hosts. An expert's work may be split over several messages. Each message holds the expert only while it runs. If it is still there for the next one, good; if not, it is loaded again.
@@ -42,8 +42,7 @@ Every result keeps its chunk, row and place, also between hosts. An expert's wor
 | Kept simple | Why |
 | ---- | ---- |
 | Two chunks per window | Shows whether it works and how much experts are shared |
-| *Any* chunk of 16 tokens or fewer goes alone, the usual way | It is another kind of step. It can also be the first one (a held token) or in the middle |
-| A window ends at the end of a chunk, also early if a [saved point](04-turns-and-prefixes.md) is wanted there | No states in the middle to put together. A point that is wanted *inside* a chunk waits for a request that has a cut there: saving must never make a new cut |
+| A window ends at the end of a chunk, also early if a [saved point](04-turns-and-prefixes.md) is wanted there | No states in the middle to put together. A chunk may be cut where a point is wanted, as cuts don't matter. (In Replay they do, so there a point waits for a cut.) |
 | One stop at the CPU per layer | As today |
 
 Then the window grows as far as memory allows and pays.
@@ -80,7 +79,7 @@ While one chunk's experts are computed, the next one's attention could run. In t
 
 | Crate | What changes |
 | ---- | ---- |
-| `rheon-core` | A prefill step may hold several chunks. Each stage knows its chunk's place, length and choices |
+| `rheon-core` | A prefill step may hold several chunks. Each stage knows its chunk's place and length |
 | `rheon-kv-contiguous`, `rheon-arch-glm5` | A staged window that gives each chunk its exact view. A cache moves once per window |
 | `rheon-layers-moe` | Waves over several routes |
 | `rheon-parallel-expert` | Requests over several chunks |
@@ -88,9 +87,9 @@ While one chunk's experts are computed, the next one's attention could run. In t
 
 ## Tests
 
-- *Same as one chunk at a time:* ids, scores, states, caches, and the token after. Windows of 1 to 5 chunks; a start in the middle of a block, and not at zero; mixed choices of weights; chunks that cross `topk`; a cache that moves; short tails; 1 to 3 hosts.
+- *Same as one chunk at a time:* ids, scores, states, caches, and the token after. Windows of 1 to 5 chunks; a start in the middle of a block, and not at zero; chunks that cross `topk`; a cache that moves; short tails; 1 to 3 hosts.
 - *Loads:* each expert once per layer and window, if slots and messages allow; one slot; an expert in several messages; a cancel between two of them.
-- *Short chunks* at the start, in the middle and at the end.
+- *Short chunks* at the start, in the middle and at the end, in the same window.
 - *Running sum:* the lowest expert number comes last, from a slow host, with room for one result.
 - *Failing:* in each layer and wave, on each host; in the second window, after the first one read a held token. Then going on gives the same scores.
 - *Memory:* peaks against bounds on each host; adding up as results come, against waiting.

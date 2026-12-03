@@ -4,32 +4,30 @@ Step 4 of the [roadmap](../roadmap.md). A coding agent sends its whole conversat
 
 **Needs first:** the [plain engine](02-plain-engine.md).
 
-## Two kinds of request
+## What may be reused
 
-How tokens were read changes the last bits of the result: in which chunks, or one by one while they were written. So the same tokens can belong to two different states, and tokens alone can't say which one is meant. The request says it:
+**A saved point may be used for any request that starts with the same tokens,** if the configuration is proven [independent](00-numbers-and-speed.md#promises). How the tokens were read then changes no byte. So it doesn't matter whether they were a prompt, were written, or were guessed.
 
-| Request | What it reuses | Promise |
+Until that is proven, or in Replay, only two things are allowed: going on with a **branch** by its name, and forking it. A prompt without a name is then read from the start.
+
+| Request | With independence | Without |
 | ---- | ---- | ---- |
-| **Go on with a conversation** (for agents) | That conversation's own state. It is named by a handle | The answer of that conversation, as it happened |
-| **A whole prompt** (no handle) | A saved point that was read exactly as this prompt would be, from its start | The answer of reading the prompt from scratch |
+| Goes on with a named branch | Yes | Yes |
+| A whole prompt | From the longest saved point with the same tokens | From the start |
+| A fork | Yes | Yes, of a named branch |
 
-A conversation is called a **branch**. A fork is a new branch that has its parent's past.
-
-Neither promise depends on what is in memory. If something was dropped, it is read again in the same way, so only time is lost. (That is why an edit doesn't make new cuts where its saved point happens to be.)
+A conversation is called a **branch**. A fork is a new branch that has its parent's past. If something was dropped, it is read again, so only time is lost.
 
 ## What a branch remembers
 
 | Part | Why |
 | ---- | ---- |
-| Its **past**: tokens, and each step's kind, cuts and how much was accepted | To read it again in the same way after its state was dropped |
-| The **model**: weights, mask, adapters, limits | A state of another model is never used |
+| Its **tokens** | To find it, and to read it again |
+| The **model** (weights, mask, adapters) and the **arithmetic** with its hardware profile | A state of another one is never used |
 | How many tokens have been **read** | May be one fewer than in the transcript: the last picked token isn't read yet |
 | What the engine **holds**: nothing, scores, a picked token, the end | Saved together with the read count |
 | A **revision** number | An old retry can't change a branch that was edited since |
-
-The past is small (a few bytes per token), and stays when states are dropped.
-
-How a step was run inside, such as in waves, isn't part of the past: it doesn't change bits.
+| In Replay, or without independence: each step's kind and cuts, and for a checked guess the guess itself and how much was accepted | Only there do they decide bytes |
 
 ## When a request comes in
 
@@ -39,11 +37,9 @@ For a branch, its tokens are compared with the request's, from the start:
 | ---- | ---- |
 | Adds tokens | The held token is read once (it is in the request, too), alone or with the new ones as the [chunk setting](02-plain-engine.md#chunks) says |
 | Ends before the held token, or changes it | The held token is thrown away |
-| Changes something earlier | The branch goes back to its closest saved point before that. Whole steps that didn't change are read again *as they were*, up to the step that did. New cuts start there |
+| Changes something earlier | The branch goes back to its closest saved point before that, and reads on from there. (Without independence: whole steps that didn't change are read again *as they were*.) |
 | Is what was read, exactly | The saved scores are used, if that point has them. Else it goes back a little and reads again |
 | Adds a tool's output after the end token | The end token is read first |
-
-For a whole prompt, the cuts are worked out *first*. A saved point is used only if its cuts are the first ones of those. A cut that only exists because something was saved there would change the answer, so shared starts are cut only where the request itself says so.
 
 The report says how far a request matched. A client that changes an early token each time (a date, say) can then be fixed.
 
@@ -109,12 +105,12 @@ Branches take turns. Running helpers at the same time is step 9, and saving to d
 
 ## Tests
 
-- *Whole prompts:* generated requests with and without saved points, against reading from scratch: ids, scores, states.
+- *Whole prompts:* generated requests with and without saved points, against reading from scratch one token at a time: ids, scores, states. Without independence, no point is used.
 - *Branches:* generated turns, edits, retries, forks and drops, against the branch replayed as it happened.
-- *Two branches with the same tokens and other cuts,* before and after one is dropped.
+- *The same tokens read in other ways* (cuts, written, guessed): the same states.
 - *Each line of the request table*, with each thing the engine may hold; a retry with an old revision; a cancel between chunks.
 - *Rejected guesses:* points after a replay; several accepted at once.
-- *The same edit* inside a chunk of 17, with a nearer point there, and dropped.
+- *The same edit* inside a chunk of 17, with a nearer point there, and dropped: the same answer.
 - *Other model:* each thing in its identity.
 - *Memory:* peaks of a first write, a move and a growth, one byte below and at the budget; shared allocations; the last user; a full budget where nothing can go.
 - *For prompts:* same picks and answers; slots replaced are counted; one usable slot; loaded experts are used wherever they are.

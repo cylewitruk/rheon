@@ -4,21 +4,31 @@ Step 1 of the [roadmap](../roadmap.md). Before we make anything faster, we need 
 
 | Question | How it is answered |
 | ---- | ---- |
-| **Is it right?** | [Reference runs](#reference-runs): same input, compare every result byte for byte |
+| **Is it right?** | Three comparisons, [below](#three-comparisons) |
 | **How fast is it, and where does the time go?** | [Workloads](#workloads) and [marks](#where-the-time-goes) |
 | **Is the model still as good?** | A [quality test](#quality-test), for changes that may alter answers |
 
+## Three comparisons
+
+| | With | How closely | For |
+| ---- | ---- | ---- | ---- |
+| **Right** | The model's public code, at a fixed version and path | Within [published limits](00-numbers-and-speed.md#checking-right) | Everyone, in public CI |
+| **Independent** | rheon itself, reading the same conversation one token at a time | Every byte | Each way of scheduling work |
+| **Replay** | A recorded run of another engine | Every byte, on the GPU it was recorded on | Finding the first difference |
+
+The first uses small made-up models and scripts, and needs no private files. The second needs only rheon. The rest of this section is about recorded runs. They serve both: a recorded run of *rheon* is what a new schedule is compared with.
+
 ## Reference runs
 
-A **case** is the input. A **capture** is what the reference made of it. Both are files.
+A **case** is the input. A **capture** is what the engine that is compared with made of it. Both are files.
 
 ### What a case says
 
 | Part | Why |
 | ---- | ---- |
 | Which weights and config (names, sizes, SHA-256) | Another checkpoint is refused |
-| The reference's revision and settings, the kind of GPU, and the [product limits](../design.md#product-arithmetic) | Bytes are only promised for those |
-| The **given** steps: prompt tokens with their chunk sizes, drafts, checkpoints, restores, forks | Chunk sizes decide the last bits |
+| The engine's revision, settings and arithmetic, the kind of GPU, and for other engines the [product limits](../design.md#product-arithmetic) they used | Bytes are only promised for those |
+| The **given** steps: prompt tokens with their chunk sizes, drafts, checkpoints, restores, forks | A run can be repeated. In Replay, chunk sizes also decide the last bits |
 | Which rows the head scored, and in what groups | Scoring all rows instead of the last is another computation |
 | The **expected** results: each picked token, how many drafts were accepted, the correction token, the end | The engine has to find these itself. They are never fed in, or a broken check would go unseen |
 | The expert mask and combine order, if any | |
@@ -69,7 +79,7 @@ The outward API has no checkpoints, verified drafts or chunk sizes, so cases run
 
 ## Workloads
 
-A workload is a list of requests, with their tokens, when each arrives, and how many tokens it writes. Picks are greedy, so every run does the same work. If a run's ids differ from the recorded ones, its time doesn't count. An engine that may change answers is timed on the recorded tokens instead, fed in.
+A workload is a list of requests, with their tokens, when each arrives, and how many tokens it writes. Picks are greedy. Two runs with the same arithmetic must pick the same tokens, or the time doesn't count. Engines with *different* arithmetic (MLX and rheon, say) are timed on the same recorded tokens, fed in, so that they do the same work. How good their own answers are is the quality test's question.
 
 | Workload | Requests |
 | ---- | ---- |
@@ -100,7 +110,7 @@ A text that ends early is written again from a point where it doesn't, so that e
 
 ### Hosts
 
-Every run records CPU, GPU clock and power, disk, memory pressure, swap and file cache of every host. It doesn't start while something else uses them, unless told to. Early on, it checks that the path it means to measure is the one that runs, and when the first token is out, that it is the recorded one. If not, it stops. (A cold prompt of 100,000 tokens may take minutes, so the first check can't wait for a token.)
+Every run records CPU, GPU clock and power, disk, memory pressure, swap and file cache of every host. It doesn't start while something else uses them, unless told to. Early on, it checks that the path it means to measure is the one that runs, and when the first token is out, that it is the recorded one (only between runs with the same arithmetic). If not, it stops. (A cold prompt of 100,000 tokens may take minutes, so the first check can't wait for a token.)
 
 ## Where the time goes
 
@@ -117,7 +127,7 @@ Marks for several hosts come with [step 3](../roadmap.md#order). The reference's
 
 ## Quality test
 
-For steps 13 and 14 of the roadmap. Its baseline is taken with the unmodified model.
+For steps 13 and 14 of the roadmap, and for a new arithmetic before it becomes the default. Its baseline is taken with the unmodified model.
 
 - **Tasks:** coding problems that are checked by running tests. No one tunes on them. Calibration data never shares files or repositories with them.
 - **Three sets:** one to try things on, one to choose between candidates, and a fresh one to confirm the winner, used once.

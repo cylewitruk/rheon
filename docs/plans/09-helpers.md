@@ -58,9 +58,9 @@ Built and measured by itself. The engine reads the first parts while the tool st
 
 | Problem | Rule |
 | ---- | ---- |
-| Cuts in other places change the last bits | Only chunks whose cuts can't change any more are read. A chunk setting that needs to see everything says so, and then nothing is read early |
+| Cuts in other places | Change nothing, with [independence](00-numbers-and-speed.md#promises). Without it, nothing is read early |
 | Words may change when more text comes | The caller adds only tokens that are final |
-| The last token needs scores | One complete chunk is always kept back until the end is known |
+| The last token needs scores | One token is always kept back until the end is known |
 | The tool may be cancelled | Early reading happens on a private fork. It becomes the branch when the output is complete and the branch hasn't changed since. Otherwise it is dropped, after its running work has ended |
 
 ## Memory
@@ -88,7 +88,7 @@ Caches made of pages (`kv-paged`) come here too, for conversations that outgrow 
 - *Failing:* a shared step fails; everyone tries again.
 - *The goal:* on a fake clock with invented times, misses and late helpers.
 - *Prompts in between:* on one and two hosts. If pausing is built: each layer, one slot, a late answer from another host, a cancel.
-- *Early:* pieces of every size against everything at once; an end exactly at a cut; withdrawn at each point; an edit of the branch meanwhile; a held token.
+- *Early:* pieces of every size against everything at once; an end after any number of tokens; withdrawn at each point; an edit of the branch meanwhile; a held token.
 - *Memory:* one byte below and at the peak of every mix, on each host; waiting, passing, refusing.
 
 ## Measured

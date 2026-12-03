@@ -5,7 +5,8 @@ Numbers like (3) point to the [ideas](#ideas) at the end.
 
 ## How the order was chosen
 
-The main user is one coding agent: one long conversation at a time, plus two to four small helpers now and then. So:
+rheon is a general engine, for models that fit in memory and models that don't. The *first* workload it is tried on is one coding agent with a very large model: one long conversation at a time, plus two to four small helpers now and then.
+That decides the order here, and nothing in the design. So:
 
 1. **Nothing works without it.** A real model has to run, and be measured, before anything is made faster.
 2. **Waiting that a person notices** comes first: reading a long prompt, and the time per token.
@@ -14,12 +15,14 @@ The main user is one coding agent: one long conversation at a time, plus two to 
 
 ## Order
 
-Pieces 6 to 8 of the [build order](design.md#build-order) are designed. After them:
+Pieces 6 to 8 of the [build order](design.md#build-order) are designed. [Numbers and speed](plans/00-numbers-and-speed.md) comes before and beside them.
 
 | Step | Design | What it settles | Ideas |
 | ---- | ---- | ---- | ---- |
+| 0 | **[Numbers and speed](plans/00-numbers-and-speed.md)** | What is right, what stays the same, what is measured. Checks against the models' public code, a scoreboard, and experiments for rheon's own arithmetic and kernels | 26 |
 | 1 | **Baseline and checks** | Which reference run, prompts, chunk boundaries and cache states everything is compared with. How time is measured, and how noisy it may be: a cold prompt, a short follow-up, time per committed token, alone and with helpers. The coding quality test, whose baseline is taken with the unmodified model | |
 | 2 | **Plain engine and memory admission** | From token ids to prompt, greedy choice, end of text and continuation, on one host. What memory is split into, and what is refused. A conversation stays in memory between turns | 21 |
+| 2b | **A second model that fits in memory** | A small, common family, dense first: Llama, with a checkpoint of a few hundred million weights. It has grouped query heads, positions by rotation and shared embeddings, none of which the first model has. Shows that nothing is tied to one model, and that a resident model pays nothing for streaming. Its scores are compared with its public code, and its speed with MLX on the same machine. A dense model can't show that resident *experts* are free; a small expert model follows. Needs its own plan | |
 | 3 | **Smallest expert parallelism** | Two unequal hosts, one link, explicit ownership. Each host computes only its own experts, in prompts and in decoding. Ordered combining, cancelling, deadlines | |
 | 4 | **Turns, shared prefixes and forks** | Which part of an earlier conversation may be reused without changing bytes, what is kept and dropped, and helpers' share of memory | 11, 28 |
 | 5 | **One routed layer, from router to result** | Measuring its parts. Cheaper bookkeeping, fewer launches, and the next work prepared early. GPU-side lookup and recorded commands only if measurements ask for them | 22, 23, 26, 27 |
@@ -35,14 +38,14 @@ Pieces 6 to 8 of the [build order](design.md#build-order) are designed. After th
 
 | Phase | Steps that meet its gates |
 | ---- | ---- |
-| 1 | 1 |
+| 1 | 0 and 1 |
 | 2 | Pieces 6 to 8, 1 and 2 |
 | 3 | 2 (memory admission), 4 (checkpoints in memory, shared prefixes), 5 (lanes), 6 (with masked runs that equal masked reference runs, and the repacked records' manifest and checksum, if files are repacked), 10 (checkpoints on disk) |
 | 4 | 3 (expert parallelism), 11 (splitting sequences, and the rest) |
 | 5 | 7, 8, 9 and 12. Lossless paged caches are part of 9. What isn't shipped because it doesn't pay is closed by its measurement |
-| 6 | Deferred |
+| 6 | 2b begins it; the rest is deferred |
 
-**Step 8 is tried right after step 3,** beside step 4 and before 6 and 7. Steps 4 and 5 can be built side by side. Steps 6 and 7 are tried side by side, and measurements order them again. Step 12 doesn't need step 11.
+**Step 2b can be built beside step 3.** **Step 8 is tried right after step 3,** beside step 4 and before 6 and 7. Steps 4 and 5 can be built side by side. Steps 6 and 7 are tried side by side, and measurements order them again. Step 12 doesn't need step 11.
 
 **Deferred:** shipped shader libraries, a minimum Rust version, the serving runtime, more architectures and backends. Their [open questions](design.md#open-questions) stay open.
 **Not rheon's:** trimming context (32) is the client's choice of what to send.

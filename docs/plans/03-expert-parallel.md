@@ -31,17 +31,17 @@ A helper has two threads too: one for the link, which always hears a stop, and o
 
 - A pick's result doesn't depend on which others are computed with it.
 - Helpers send *raw* results, one per pick. The lead applies weights and order.
-- The choice of weights (which can differ for gate, up and down) is made once, for the whole step, and travels as it is.
+- Every host uses the same arithmetic, by name and version. (In Replay, the choice of weights, which can differ for gate, up and down, is made once for the whole step and travels.)
 - Each result says which row and which pick of that row it is for. Before combining, every pick has to be there exactly once.
 
-**Checked first, on every host:** the expert fixtures, at the layouts, sizes and choices that will be used. All hosts must give the *same* bytes. Kinds of GPU may differ; results may not.
+**Checked first, on every host:** experts' results, at the layouts and sizes that will be used. Hosts that give the *same* bytes are [qualified](00-numbers-and-speed.md#promises) for experts, and for nothing else. Kinds of GPU may differ; results may not. If they do, the portable arithmetic is used, or ownership stays fixed and the promise is only made for that split.
 
 ## What is sent
 
 | Message | Contains |
 | ---- | ---- |
-| **Hello** | Must be equal: protocol, model, config, limits, mask, ownership. Agreed for each direction: largest message, how many at once. Told: kind of GPU |
-| **Request** | Ticket; who asks; layer; choices of weights; each needed row once; for each expert, its picks by row and place |
+| **Hello** | Must be equal: protocol, model, config, arithmetic, mask, ownership. Agreed for each direction: largest message, how many at once. Told: kind of GPU |
+| **Request** | Ticket; who asks; layer; each needed row once; for each expert, its picks by row and place |
 | **Reply** | Ticket; one result per pick, in the request's order |
 | **Refusal** | Ticket and reason |
 | **Stop** | Everyone gives up |
@@ -96,7 +96,7 @@ Queued, sent, arrived, loads done, compute begin and end, reply sent, reply clai
 
 On the CPU with 1 to 4 ranks in one process:
 
-- *Same answer* as the plain engine: ids, states, caches and each pick's bytes. Uneven budgets; a host that owns nothing; all picks with one owner; waves; mixed choices of weights; shared experts; fragments in any order.
+- *Same answer* as the plain engine: ids, states, caches and each pick's bytes. Uneven budgets; a host that owns nothing; all picks with one owner; waves; shared experts; fragments in any order.
 - *Only owners compute:* counted by host.
 - *Progress:* one message at a time; a reply before the lead's own part starts; the lead waiting at the next router; a helper waiting for its GPU when a stop comes; ranks of random speed.
 - *Every ending* in the table, at each point, with another ticket out: a helper that is silent but alive, a cut link, a helper that died, a refusal, a cancel. Then a step that works. And the lead's own death: helpers stop, and nothing claims that the conversation is there.

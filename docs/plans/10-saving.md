@@ -18,8 +18,8 @@ Each file stands alone and never changes. The engine saves only when it is told 
 | Part | Details |
 | ---- | ---- |
 | **Model** | Its [lasting identity](../design.md#model-identity): weights, config, expert map, mask, adapters, limits |
-| **Arithmetic** | Its version, the activation type and the kind of GPU |
-| **Branch** | Name and version; the past (tokens, kinds of steps, cuts, accepted counts); tokens read |
+| **Arithmetic** | Its name and version, the activation type and the hardware profile |
+| **Branch** | Name and version; its tokens; tokens read. Also, unless its [independence](00-numbers-and-speed.md#promises) is proven: the kinds of steps, cuts, drafts and accepted counts, as [plan 4](04-turns-and-prefixes.md#what-a-branch-remembers) keeps them |
 | **What is held** | Nothing, scores, a picked token, or the end |
 | **Recurrent layers** | State and window |
 | **Attention layers** | Keys, finished blocks, and the unfinished block's parts |
@@ -36,7 +36,7 @@ Only rows in use are saved, so a file can be loaded into another kind of cache.
 
 | The file | Result |
 | ---- | ---- |
-| Same model, and arithmetic that was shown to give the same bytes | Goes on exactly |
+| Same model, and the same arithmetic on hardware that is [qualified](00-numbers-and-speed.md#promises) for it (portable arithmetic: any qualified hardware) | Goes on exactly |
 | Same model, other arithmetic | Not loaded. `rebuild(file)` reads the recorded words again instead, also where this arithmetic would have picked another, and works out new scores. The caller has to ask for it, because later words may differ |
 | Other model | Refused |
 | Newer format | Refused, with its version in the error |
@@ -88,7 +88,7 @@ Saving pins the point. If the conversation grows meanwhile, its cache may have t
 - *Two processes:* the same final name; deleting while the other reads.
 - *Damage:* each byte of a small file; cut off; huge sizes in the list.
 - *Identity:* each thing that can differ.
-- *`rebuild`:* a damaged list; damaged states; a past whose picks this arithmetic wouldn't make.
+- *`rebuild`:* a damaged list; damaged states; a past whose picks this arithmetic wouldn't make; save, rebuild and go on where independence isn't proven.
 - *Budget:* loading and saving, one byte below and at the peak, with a cache that moves.
 - *Disk:* full, slow, gone.
 - *Privacy:* rights of every file, also half-written ones.

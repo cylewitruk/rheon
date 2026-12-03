@@ -1,7 +1,7 @@
 # Agent guide: rheon
 
-rheon is a hardware- and model-agnostic inference engine for large MoE models, built from composable
-capabilities. [`docs/design.md`](docs/design.md) is the source of truth; read the relevant sections before
+rheon is a fast, hardware- and model-agnostic inference engine for language models, whether they fit in memory
+or not, built from composable capabilities. [`docs/design.md`](docs/design.md) is the source of truth; read the relevant sections before
 changing the design or the code.
 
 ## Agnostic by construction
@@ -26,13 +26,13 @@ changing the design or the code.
   invalid combination gets a compile-fail test. What depends on the actual model, hardware or configuration is
   checked when the engine is built. Numerical claims are proven by fixtures, never by types alone.
 - Full static dispatch: no `dyn` in core, backend or tier traits.
-- In exact mode, under a fixed model, expert mask and settings, every capability must leave outputs bitwise
-  equal to the plain engine (composition invariance).
+- Under a fixed model, expert mask, settings and arithmetic, on qualified paths, every capability must leave outputs
+  bitwise equal to the plain engine (composition invariance).
 
 ## Reference implementations are evidence, not specs
 
-Other engines and prototypes inform rheon in three ways: which capabilities are worth building (from measured
-effects), reference outputs for the same inputs, and performance baselines.
+A model's public reference code decides what is right. Other engines and prototypes inform rheon in three ways: which
+capabilities are worth building (from measured effects), outputs to replay, and performance to beat.
 
 - **Don't couple to them.** No ported structure, no shared wire protocols, file or checkpoint formats, and no
   interfaces shaped after another engine's quirks or hardware.
@@ -41,18 +41,18 @@ effects), reference outputs for the same inputs, and performance baselines.
   revision.
 - **Translate into generic terms.** "Host A waits for host B" becomes "the routing rank waits for the owning peer";
   "host B's cache is N GiB" becomes "expert-cache budgets are unequal". Keep the finding, drop the shape.
-- **Adopt proven capabilities only.** A capability is built once a reference has shown it exact and measured its
-  effect. Training is the exception, as no reference has it: gradients are checked against numerical ones
+- **Keep what pays.** A capability stays if its effect is measured in rheon and it changes no answer, or is off unless
+  asked for. Training is checked against numerical gradients
   (see [`docs/design.md`](docs/design.md#pruning-and-training)).
 - **Keep private details out of this repository.** It is public: don't name private projects, machines, paths,
   run names or workloads in code, docs or commit messages.
 
-## Exactness
+## Numbers
 
-- Bitwise equal to a reference run for the same model, weights, expert mask, inputs and settings.
-- Each architecture's arithmetic contract (its reduction order, and rules such as fixed kernel shapes, no
-  reductions split across hosts, or tensor parallelism only by output columns) is what exact mode must preserve;
-  see [`docs/design.md`](docs/design.md#exactness).
+- *Right:* close to the model's public reference code, within published limits.
+- *Independent:* cuts, batches, hosts and memory change no byte, on paths and hosts that tests have qualified.
+- Bytes of other engines are a test tool (*Replay*), never the goal. See [`docs/design.md`](docs/design.md#numbers) and
+  [Numbers and speed](docs/plans/00-numbers-and-speed.md).
 
 ## Working in this repo
 

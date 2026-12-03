@@ -33,10 +33,10 @@ The engine holds `t`: picked, but not read yet. A guesser offers `d1 d2 d3`. (Ch
 
 ### The text must stay the same
 
-A checked row has to give the bits of a row decoded alone: the same choice of kernels, weights, keys and head. That is so by design, but it isn't assumed:
+A checked row has to give the bits of a row decoded alone. That is [independence](00-numbers-and-speed.md#promises), and it isn't assumed:
 
 - A width is allowed only after a test on this model and GPU. Scores, states and caches are compared with decoding one by one, also after a rejection.
-- Widths above 16 are another kind of step in the reference. They are tested apart, and stay off until they pass (25).
+- There is no fixed limit on widths (25). Each one is off until it has passed. (In Replay, steps of over 16 rows are another kind.)
 
 ## Undoing wrong guesses
 

@@ -42,7 +42,7 @@ It is compared with writing together *without* guessing, and with guessing one a
 | Guesser | A recording of the words is enough? |
 | ---- | ---- |
 | Copying | Yes |
-| A small draft model | Yes, if it reads the same text in the same way: prompt cuts, turns, and what was written word by word. Or if it was shown that this doesn't change its picks |
+| A small draft model | Yes, if it runs with proven [independence](00-numbers-and-speed.md#promises). Otherwise it must read the text in the same way: cuts, turns, and what was written word by word |
 | The model's own, or a trained one | No. They also need the big model's inner rows, recorded at the right places |
 | Trees | Partly. It shows which path would have been right, and not what the other paths would have cost |
 

@@ -48,11 +48,9 @@ Both change the router, which then works like this:
 | 1 | Experts that the mask hides are left out, before anything is ranked |
 | 2 | The best ones by score *with* bias are picked. Ties go to the lower original number |
 | 3 | Weights are the scores *without* bias, in the order of picking |
-| 4 | If the model says so, and more than one is picked, they are divided by their sum plus `1e-20`. Then they are scaled |
+| 4 | If the model says so, they are divided by their sum plus `1e-20`, also when only one is picked, as in the public code. Then they are scaled |
 
-The [choice of kernels](../design.md#product-arithmetic) for a prompt is worked out again for the new number of picks. It still uses the number of experts that the reference kept together.
-
-**The router's own product** must not change either. Its size decides how terms are added: with 2,048 prompt rows, 288 experts are added in one way and 144 in another. So a checkpoint without the removed experts says how many there were, and the router computes as if they were still there. Scores, picks and weights are compared with the full router under the same mask, at that size.
+**A checkpoint without the removed experts** must give what the full one gives under the same mask: scores, picks and weights, byte for byte. A row's scores don't depend on how many other experts there are, as long as each is a product of its own. (In Replay they do: there, the size decides how terms are added, so such a checkpoint says how many experts there were.)
 
 ## Fewer bits for rare experts (35)
 

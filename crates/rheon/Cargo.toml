@@ -1,6 +1,6 @@
 [package]
 name = "rheon"
-description = "Modular, statically dispatched LLM inference engine. Facade over the rheon-* crates."
+description = "A fast, modular LLM inference engine. Facade over the rheon-* crates."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

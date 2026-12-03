@@ -1,6 +1,6 @@
 # Plain engine and memory admission
 
-Step 2 of the [roadmap](../roadmap.md). Today a test drives each step by hand. This plan gives an engine that loads a real checkpoint on one host, reads a prompt, writes tokens, and keeps its own memory within a limit.
+Step 2 of the [roadmap](../roadmap.md). Today a test drives each step by hand. This plan gives an engine that loads a real checkpoint on one host, with all of it in memory or with experts loaded from disk, reads a prompt, writes tokens, and keeps its own memory within a limit.
 
 It is the simple, correct baseline: one conversation, one host, experts loaded when asked for. Speed comes later.
 
@@ -42,16 +42,16 @@ If `prefill` fails or is cancelled in the middle:
 
 - Chunks that finished stay read.
 - The error says **how many of the caller's new tokens were read**. The picked token from before isn't counted. The caller goes on with the rest, so nothing is read twice.
-- The error also carries **the cuts that were left**. `resume` goes on with those, so the rest is grouped as it would have been. A new `prefill` with the rest makes new cuts, which is another run.
+- The error also carries **the cuts that were left**. `resume` goes on with those. Where cuts don't matter, a new `prefill` with the rest is the same; in Replay it is another run.
 - The engine holds *nothing*, so `decode` waits until the rest is read. If no chunk finished, it holds what it held.
 
 Cancelling is looked at between chunks and between a step's segments. A cancelled segment that is still running keeps the sequence busy until it ends, as today.
 
 ### Chunks
 
-Where chunks start and end decides the last bits, so it is a setting, and is recorded with a run. A `Chunks` policy gets the position, the token that is held (if any) and the new tokens, and returns the cuts. It decides whether the held token is read alone or at the head of the first chunk.
+A `Chunks` setting cuts a prompt. It is about speed and memory, as [a row's numbers don't depend on cuts](00-numbers-and-speed.md#promises) where that has been proven. It gets the position, the held token (if any) and the new tokens.
 
-Two come with the engine: *fixed size from where reading starts*, and *recorded cuts*, for comparing with a reference.
+Two come with the engine: *a fixed size*, and *recorded cuts*. The second is for Replay, where cuts do decide last bits. It is also how a run whose independence isn't proven yet is repeated exactly.
 
 Only the last chunk of a `prefill` is scored.
 
@@ -71,7 +71,7 @@ The user says how much memory rheon may use on this host. Nothing is guessed.
 | Checkpoints, forks, steps that are ending | The slabs and buffers they keep alive |
 | One step | The plan's buffers for the largest chunk, wave results, network buffers later |
 | Scratch | What is in use and what the pool keeps. It grows with the context |
-| Expert slots | A number of slots, or what is left after everything above. At least one |
+| Experts, if the model has any | All of them, if they fit; else a number of slots, or what is left after everything above, but at least one |
 
 Every family and cache gives a bound for its part, next to the code that allocates. A test checks that bounds are never too low; how much too high they are is reported for typical work.
 
@@ -93,11 +93,11 @@ Swap and memory pressure are recorded by the observer. Stopping on them is a set
 
 ## Loading a model
 
-1. Read the config and headers, and build the expert catalog.
-2. **Check what exactness needs:** product limits that cover every layout in the checkpoint, and the layouts themselves. Without them, exact mode is refused. (A checkpoint doesn't say its limits; they come from a profile file.)
+1. Read the config and headers. If the model has experts, build their catalog.
+2. **Check the arithmetic:** the profile that was asked for has kernels for every layout in the checkpoint, and is qualified for this hardware if independence is asked for. Otherwise it is refused, with what is missing. (Replay also needs the other engine's product limits, from a file.)
 3. Add up memory. Refuse here if it doesn't fit.
 4. Upload weights one tensor at a time.
-5. Make the expert store, from the same catalog and files.
+5. If it has experts, make their store, from the same catalog and files.
 
 Files are read with bounded reads. Mapping them is a choice of the caller, who promises that they won't change, as today.
 
@@ -106,15 +106,15 @@ Files are read with bounded reads. Mapping them is a choice of the caller, who p
 ```rust
 let engine = Engine::builder()
     .with_backend(metal::Backend::new()?)
-    .with_model::<Glm5<Affine>>(&model_dir, &profile)?
-    .with_experts(OnDemand::remaining())
+    .with_model::<Glm5<Affine>>(&model_dir)?
+    .with_experts(OnDemand::remaining()) // only for a model that has experts
     .with_kv(Contiguous::reserve(100_000))
     .with_budget(gib(40))
     .with_chunks(Fixed::of(2048))
     .build()?;
 ```
 
-`build` does the steps above in order, so the model and the store can't come from different files. Each slot is a type parameter, and leaving out a required one doesn't compile. Later steps add slots.
+`build` does the steps above in order, so the model and the store can't come from different files. Each slot is a type parameter, and leaving out a required one doesn't compile. A model without experts has no expert slot to fill, and one that is given anyway doesn't compile. Later steps add slots.
 
 | Crate | New | Holds |
 | ---- | ---- | ---- |
@@ -128,20 +128,21 @@ The step driver (stage, encode, waves, submit, publish) is below the engine, so 
 
 Text in and out is the caller's. An example reads ids from a file and prints ids.
 
-## Exactness that is still missing
+## Promises that are still missing
 
-- **`ExactFeedForward` on Metal.** A rounded product's parts depend on its rows. So the contract says that a call has all rows of its logical chunk, as it does in a step, and the claim is at that grouping. It is tested where the choice of kernel changes.
+- **Independence of whole models,** with the [cut test](00-numbers-and-speed.md#it-isnt-true-yet) and those around it. It includes `ExactFeedForward` on Metal, which isn't claimed yet, as Replay's rounded products add differently for other numbers of rows.
 - **The draft layer's fixture** (a Phase 2 gate): one step of its parts. Guessing with it is step 7.
 
 ## Tests
 
 - *Engine against steps by hand:* ids, states and caches, on the CPU and on Metal.
 - *The table of what is held:* every call in every row, ties, scores that aren't numbers, several end tokens.
-- *Cut off at every point:* a failure or cancel after the held token, after the first chunk, in a segment, while it ends, while scores are read. Then the caller goes on with the count and cuts it got: same result as without the failure, also when 16 or 17 tokens are left.
-- *Chunks:* recorded cuts; a held token with 15 and 16 new ones, where reading it alone or with them changes the recipe.
+- *Cut off at every point:* a failure or cancel after the held token, after the first chunk, in a segment, while it ends, while scores are read. Then the caller goes on with the count and cuts it got: same result as without the failure.
+- *Chunks:* any cuts give the same bytes on qualified paths; recorded cuts in Replay; a held token with 15 and 16 new ones.
 - *Budgets:* one byte below and at what is needed, for each part; growth with no reserve; pinned slabs; loading; a device that refuses.
 - *Charges:* made before, ended once, also on every error path.
-- *Building:* each missing slot (compile-fail); a store of another layout, missing limits, an uncovered layout (errors).
+- *Without experts:* a made-up dense model goes from tokens to scores with no catalog or store.
+- *Building:* each missing slot (compile-fail); a store of another layout, a layout without kernels, hardware that isn't qualified (errors).
 - *Drafts that are given:* none, some and all right; an end in them; a failure while undoing.
 - *Reference cases* of [step 1](01-baseline.md).
 

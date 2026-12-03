@@ -1,4 +1,8 @@
-//! Comparisons with answers that depend on the kind of GPU: `exp` doesn't round alike on all of them.
+//! Comparisons with MLX's stored answers that differ on other kinds of GPU. The kernels on these paths use `exp`; what differs
+//! isn't isolated yet.
+//!
+//! Elsewhere, the limits are provisional. They are relative to the largest value, so they catch regressions and say little about
+//! small values. Accuracy tests replace them.
 
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
 use rheon_core::{DType, TensorDesc, TensorView};
@@ -24,7 +28,7 @@ pub fn near(name: &str, got: &[f32], want: &[f32], part: f32) {
     }
 }
 
-/// Checks that `got` is MLX's answer `want`: every byte on the kind of GPU that `want` comes from, and closely elsewhere.
+/// Checks that `got` is MLX's answer `want`: every byte on the kind of GPU that `want` comes from, and near it elsewhere.
 #[track_caller]
 pub fn like_mlx(name: &str, got: &[u8], want: &[u8], dtype: DType) {
     assert_eq!(got.len(), want.len(), "{name}");
