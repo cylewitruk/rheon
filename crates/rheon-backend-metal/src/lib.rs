@@ -93,6 +93,11 @@ impl Backend {
         })
     }
 
+    /// A queue that notes when the GPU runs what it's given: [`Queue::take_times`].
+    pub fn new_timed_queue(&self) -> Result<Queue> {
+        queue::spawn(&self.device, &self.ready, true)
+    }
+
     /// Keeps memory that is freed, to be used for buffers of the same size: at most `most` bytes, as Metal counts them, for this
     /// backend and its clones. At first, none is kept.
     pub fn keep_freed(&self, most: usize) {
@@ -123,7 +128,7 @@ impl backend::Backend for Backend {
     }
 
     fn new_queue(&self) -> Result<Queue> {
-        queue::spawn(&self.device, &self.ready)
+        queue::spawn(&self.device, &self.ready, false)
     }
 
     fn keep_ready(&self, changes: &[(&Buffer, bool)]) {

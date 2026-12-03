@@ -1,0 +1,57 @@
+# One layer's experts for one token, at real sizes: rheon against MLX, when everything is loaded.
+#
+#     cargo build --release --manifest-path bench/Cargo.toml
+#     cargo run --release -p rheon-bench -- run bench/experts.toml --to <folder>
+#
+# It uses the GPU, and makes 3.8 GiB of inputs (`run.inputs` says where). Nothing else should use the machine, and the display should
+# be off: a screen saver counts as well. A pilot comes first: each engine against itself, with a few blocks.
+#
+#     --set run.blocks=4 --set 'compare=[["rheon","rheon"],["rheon-kept","rheon-kept"],["mlx-graph","mlx-graph"],["mlx-host","mlx-host"]]'
+
+compare = [["rheon", "rheon"], ["mlx-graph", "mlx-graph"], ["mlx-graph", "rheon"], ["mlx-graph", "rheon-kept"], ["mlx-host", "rheon"]]
+
+[engine.rheon]
+command = ["bench/target/release/engine", "metal"]
+
+# Keeps 1 GiB of freed memory, to use it again.
+[engine.rheon-kept]
+command = ["bench/target/release/engine", "metal", "1073741824"]
+
+[engine.rheon-times]
+command = ["bench/target/release/engine", "metal-times"]
+diagnostic = true
+
+[engine.mlx-graph]
+command = ["uv", "run", "--quiet", "--script", "bench/mlx_experts.py", "graph"]
+
+[engine.mlx-host]
+command = ["uv", "run", "--quiet", "--script", "bench/mlx_experts.py", "host"]
+
+[kind.routed-experts]
+generate = ["bench/target/release/experts", "generate"]
+check = ["bench/target/release/experts", "check", "0.03"]
+
+[run]
+blocks = 10
+settle_ms = 2000
+
+[[case]]
+name = "experts-1"
+kind = "routed-experts"
+# The GPU's clock settles within about 160 samples.
+samples = { warm_up = 160, timed = 160, gap_us = 0 }
+
+[case.with]
+sizes = { hidden = 4096, inner = 2048, experts = 288, top = 8, rows = 1 }
+formula = "swiglu-1"
+# Low enough to change some values, which are about 1.
+clamp = 1.5
+activations = "bf16"
+weights = { bits = 4, group = 64, scales = "bf16" }
+weight_rounding = "stored"
+combine = "by-id-1"
+picks = "any"
+seed = 1
+
+[case.sweep]
+"samples.gap_us" = [0, 3000]

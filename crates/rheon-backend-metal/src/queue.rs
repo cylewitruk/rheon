@@ -1,15 +1,16 @@
 //! Command queues and the batches they run.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     mem,
     ptr::NonNull,
-    sync::{Arc, Mutex, PoisonError, mpsc},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
 };
 
 use block2::RcBlock;
 use objc2::{
+    msg_send,
     rc::{Retained, autoreleasepool},
     runtime::ProtocolObject,
 };
@@ -213,32 +214,56 @@ impl backend::Batch<Backend> for Batch {
     }
 }
 
-type Job = (Vec<Step<Command>>, Owner<Leases>);
+type Job = (BatchId, Vec<Step<Command>>, Owner<Leases>);
+
+/// When the GPU ran each batch's command buffers: their starts and ends, in seconds. A buffer that failed, or whose times the
+/// device doesn't tell, has none.
+type Times = Arc<Mutex<HashMap<BatchId, Vec<Option<[f64; 2]>>>>>;
 
 /// In-order queue: a Metal command queue, and a worker thread that submits to it.
 #[derive(Debug)]
 pub struct Queue {
     submit: mpsc::Sender<Job>,
     order: Arc<Order<Leases>>,
+    times: Option<Times>,
 }
 
-/// Opens a command queue on `device`, which what is `ready` is kept ready for, and starts its worker.
-pub fn spawn(device: &ProtocolObject<dyn MTLDevice>, ready: &Ready) -> Result<Queue> {
+impl Queue {
+    /// When the GPU ran the command buffers of the batch that `id` is of, in the order they ended: start and end in seconds. `None`
+    /// for one whose times aren't known. Once the batch has completed, and once only: before, some may be missing. What nobody takes is
+    /// kept as long as the queue. Nothing unless the queue is a
+    /// [timed](Backend::new_timed_queue) one.
+    pub fn take_times(&self, id: BatchId) -> Vec<Option<[f64; 2]>> {
+        let times = self.times.as_ref();
+        let taken = times.and_then(|times| lock(times).remove(&id));
+        taken.unwrap_or_default()
+    }
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Opens a command queue on `device`, which what is `ready` is kept ready for, and starts its worker. If `notes`, it notes when the GPU
+/// runs what it's given.
+pub fn spawn(device: &ProtocolObject<dyn MTLDevice>, ready: &Ready, notes: bool) -> Result<Queue> {
     let metal = device
         .newCommandQueue()
         .ok_or_else(|| Error::Backend("no Metal command queue".into()))?;
     ready.tell(&metal);
+    let times = notes.then(Times::default);
     let worker = Worker {
         metal,
         user: User::Queue(access::unique_id()),
+        times: times.clone(),
     };
     let (submit, jobs) = mpsc::channel::<Job>();
     thread::Builder::new()
         .name("rheon-metal-queue".into())
         .spawn(move || {
-            for (steps, owner) in jobs {
-                let outcome = unwind::contain(|| run(steps, |part| worker.submit(&part, &owner)))
-                    .unwrap_or_else(panicked);
+            for (id, steps, owner) in jobs {
+                let submit = |part: Vec<Command>| worker.submit(&part, id, &owner);
+                let outcome = unwind::contain(|| run(steps, submit)).unwrap_or_else(panicked);
                 match outcome {
                     Ok(()) => owner.ran(),
                     Err(error) => owner.fail(error),
@@ -248,6 +273,7 @@ pub fn spawn(device: &ProtocolObject<dyn MTLDevice>, ready: &Ready) -> Result<Qu
     Ok(Queue {
         submit,
         order: Order::new(),
+        times,
     })
 }
 
@@ -261,11 +287,11 @@ impl backend::Queue<Backend> for Queue {
     }
 
     fn commit(&self, batch: Batch) -> Completion {
-        let Batch { steps, leases, .. } = batch;
+        let Batch { id, steps, leases } = batch;
         let (signal, done) = Signal::new();
         let sent = self
             .order
-            .add(signal, leases, |owner| self.submit.send((steps, owner)));
+            .add(signal, leases, |owner| self.submit.send((id, steps, owner)));
         // If the worker is gone, the batch comes back, and dropping its owner fails `done`.
         drop(sent);
         done
@@ -279,6 +305,7 @@ fn panicked() -> Outcome {
 struct Worker {
     metal: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     user: User,
+    times: Option<Times>,
 }
 
 /// Submits `part`, if there is any, and waits until it has succeeded.
@@ -314,11 +341,11 @@ fn run<C>(steps: Vec<Step<C>>, mut submit: impl FnMut(Vec<C>) -> Result<Completi
 
 impl Worker {
     /// Encodes and commits one command buffer, and returns its completion.
-    fn submit(&self, part: &[Command], owner: &Owner<Leases>) -> Result<Completion> {
-        autoreleasepool(|_| self.encode(part, owner))
+    fn submit(&self, part: &[Command], id: BatchId, owner: &Owner<Leases>) -> Result<Completion> {
+        autoreleasepool(|_| self.encode(part, id, owner))
     }
 
-    fn encode(&self, part: &[Command], owner: &Owner<Leases>) -> Result<Completion> {
+    fn encode(&self, part: &[Command], id: BatchId, owner: &Owner<Leases>) -> Result<Completion> {
         let grants = self.grants(part);
         let commands = self
             .metal
@@ -326,7 +353,8 @@ impl Worker {
             .ok_or_else(|| Error::Backend("no Metal command buffer".into()))?;
         encode(part, &commands)?;
         let (signal, done) = Signal::new();
-        on_completed(&commands, grants, signal, owner.clone());
+        let times = self.times.clone().map(|times| (times, id));
+        on_completed(&commands, grants, times, signal, owner.clone());
         commands.commit();
         Ok(done)
     }
@@ -354,21 +382,27 @@ fn strongest<T>(uses: impl Iterator<Item = (u64, T, Use)>) -> impl Iterator<Item
 fn on_completed(
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
     grants: Vec<Grant>,
+    times: Option<(Times, BatchId)>,
     signal: Signal,
     owner: Owner<Leases>,
 ) {
-    let held = Mutex::new(Some((grants, signal, owner)));
+    let held = Mutex::new(Some((grants, times, signal, owner)));
     let block = RcBlock::new(sendable(
         move |commands: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-            let taken = held.lock().unwrap_or_else(PoisonError::into_inner).take();
-            let Some((grants, signal, owner)) = taken else {
+            let Some((grants, times, signal, owner)) = lock(&held).take() else {
                 return;
             };
             // Nothing may unwind into Metal.
             let outcome = unwind::contain(|| {
                 drop(grants);
                 // SAFETY: Metal passes the command buffer that completed.
-                outcome(unsafe { commands.as_ref() })
+                let commands = unsafe { commands.as_ref() };
+                let outcome = outcome(commands);
+                if let Some((times, id)) = times {
+                    let ran = outcome.is_ok().then(|| ran(commands)).flatten();
+                    lock(&times).entry(id).or_default().push(ran);
+                }
+                outcome
             })
             .unwrap_or_else(panicked);
             if let Err(error) = &outcome {
@@ -387,6 +421,18 @@ where
     F: Fn(NonNull<ProtocolObject<dyn MTLCommandBuffer>>) + Send + 'static,
 {
     handler
+}
+
+/// When the GPU started and ended `commands`, which have completed, if it says.
+fn ran(commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<[f64; 2]> {
+    // SAFETY: both are properties of every command buffer, in seconds, as `f64`.
+    let [start, end]: [f64; 2] = unsafe {
+        [
+            msg_send![commands, GPUStartTime],
+            msg_send![commands, GPUEndTime],
+        ]
+    };
+    (start > 0.0 && end >= start).then_some([start, end])
 }
 
 fn outcome(commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Outcome {

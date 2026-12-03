@@ -42,7 +42,7 @@ check = ["bench/target/release/experts", "check"]
 [[case]]
 name = "experts-1"
 kind = "routed-experts"
-samples = { warm_up = 64, timed = 256, gap_us = 0 }
+samples = { warm_up = 160, timed = 160, gap_us = 0 }
 
 [case.with]
 sizes = { hidden = 4096, inner = 2048, experts = 288, top = 8, rows = 1 }
@@ -92,7 +92,8 @@ An engine that can't do exactly that says what it does instead. It's compared, w
 | *The engine stops* | |
 | Reading the rows, messages, the gap before the next sample | After |
 
-- The result is **made anew** for every sample. A lazy engine that has made it already would time nothing.
+- The result is **made anew** for every sample, as a lazy engine that has made it already would time nothing. The one before is cleared away outside the timer. Named pieces are taken only in the diagnostic run, as they cost time.
+- Both start from the same `f32` weights of picks. MLX adds up in `f32`, in the order of picks; rheon as the case says. Python's collector is off while MLX runs.
 - Nothing is loaded while timing, and an engine shows that. What it *is* about is an expert call in which every expert is there. It doesn't measure loading.
 - Picks are given, so routers aren't timed. A router is another case.
 
@@ -102,7 +103,7 @@ An engine that can't do exactly that says what it does instead. It's compared, w
 | `mlx-host` | Reads the route on the CPU and maps experts to places in a pool, then the same | What it costs when the CPU has to look |
 | `rheon` | Reads the route, finds the experts, records, submits, with any `RunsExperts` | What we have |
 
-**MLX gets its normal path:** pinned versions of MLX and MLX-LM, compiled and fused as they do it, sorted from 64 picks on, its grouped kernel wherever it chooses that (with 288 experts and 8 picks, from 144 rows in version 0.32.4). `prepare` says which path ran. Stacks are made once, before. Sorting and mapping are part of a sample.
+**MLX gets its normal path:** a pinned version of MLX, and what MLX-LM's expert layer does, without its other parts: compiled and fused as it does it, sorted from 64 picks on, its grouped kernel wherever it chooses that (with 288 experts and 8 picks, from 144 rows in version 0.32.4). `prepare` says which path ran. Stacks are made once, before. Sorting and mapping are part of a sample.
 
 The two MLX engines are always shown together. Neither is the prototype, whose 2 ms had more in it. MLX is called from Python and rheon from Rust. Elapsed has both in it, and the report says so.
 
@@ -118,9 +119,9 @@ The two MLX engines are always shown together. Neither is the prototype, whose 2
 | **The gap** | From the end of one sample to the start of the next, as it really was. `gap_us` is only what was asked for |
 
 - **Elapsed is the only number that engines are compared by,** from runs without GPU times. A second, paired run has them, and explains.
-- For rheon on Metal, GPU times are read in the existing completion handler, before the completion is published, and kept under the batch's id. A batch can have several buffers. This stays in the Metal crate.
+- For rheon on Metal, a queue may note GPU times (`new_timed_queue`). They are read in the existing completion handler, before the completion is published, and kept under the batch's id. A batch can have several buffers. `engine metal-times` has them.
 - Results with and without GPU times are the same bytes, and their cost is measured.
-- **Also recorded:** different experts and bytes that were touched, how often they come again, peak memory, loads while timing (which must be none).
+- **Also recorded:** different experts and bytes that were touched, how often they come again, MLX's peak memory. A load while timing is a failure.
 
 A layer has 3.8 GiB of weights, and eight different experts are 108 MiB of it. How often experts come again decides how much may come from a cache. Neither number says what really did.
 
@@ -132,7 +133,7 @@ Checked in a pass of its own, without timing. It starts as a block does and runs
 
 | | |
 | ---- | ---- |
-| **Exact answer** | `f64`, by a program of its own, from the same unpacked weights, for chosen rows |
+| **Exact answer** | `f64`, by a program of its own, from the same weights. It shares only the reading of files with rheon's engine |
 | **Limit** | For a whole expert and its combination, with a small absolute floor. Set on other inputs than those it is used on |
 | **Also** | Right number of rows, all finite, the rows in their places |
 
@@ -207,7 +208,7 @@ The driver needs only what an engine answers. So a made-up kind works, and so do
 | Crate | Holds |
 | ---- | ---- |
 | `rheon-bench` | Settings, messages, `serve`, comparing, reports, the driver. Depends on no backend |
-| `bench/` (outside the workspace) | The kind's generator and checker; `rheon`'s engine for Metal and the CPU; `mlx.py`, with pinned versions |
+| `bench/` (outside the workspace) | The kind's generator and checker (`experts`); rheon's engine for Metal and the CPU (`engine`); `mlx_experts.py`, with pinned versions; `experts.toml`, the first case |
 
 Neither is in a build that doesn't ask for it.
 
@@ -233,10 +234,32 @@ Neither is in a build that doesn't ask for it.
 
 **Later, each on its own:** more rows, bits and mixed storage, routers, attention before the experts, gaps as in decoding, recorded picks, real weights, one product, one long prompt, loading from disk, two hosts, workloads, marks in the engine, energy, history and alarms.
 
+## First results
+
+As the case has it, on an Apple M4 Pro, display off, 10 paired blocks. All answers were within the limit.
+
+| Time ÷ MLX's (`mlx-graph`) | Back to back | After a pause |
+| ---- | ---- | ---- |
+| `rheon` | 1.108 (1.101 to 1.114) | 1.128 (1.092 to 1.166) |
+| `rheon-kept` | **1.064** (1.057 to 1.072) | 1.013 (0.996 to 1.031) |
+| Each engine against itself | 1.000, 1.001 | 1.005, 1.003 |
+
+`rheon` next to `mlx-host` is 1.106 and 1.122: that engine is as fast as `mlx-graph` here.
+
+**What this leaves out:** picks are given before the clock starts. So no engine waits for a router that runs on the GPU. In a model, rheon does, once per layer, and `mlx-graph` doesn't. A chain of layers is the case to come for that.
+
+More are in [plan 19](19-metal-launches.md#what-was-measured), which came of earlier ones. What they taught about measuring:
+
+| | |
+| ---- | ---- |
+| **Warm-up** | 64 samples were too few. The GPU's clock settles within about 160, so that many aren't timed |
+| **Display** | Off. An animated screen saver was on during the first run. That and the short warm-up made rheon look 8 to 10% slower next to MLX than it was |
+| **Limit** | 0.03 was set before. rheon is 0.0079 from the exact answer here, MLX 0.0052 |
+
 ## Not decided
 
 | | Choices |
 | ---- | ---- |
 | What gain counts as worth it | 5% in elapsed, to begin with |
-| How many blocks and warm-up samples | After each engine against itself |
+| How many blocks | After each engine against itself |
 | How far a result may be from the exact answer | From other inputs, before the case is run |

@@ -38,3 +38,10 @@ jobs:
         working-directory: examples/foreign-expert
       - run: cargo nextest run
         working-directory: examples/foreign-expert
+      # The benchmark's programs, on the CPU.
+      - run: cargo fmt --check
+        working-directory: bench
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: bench
+      - run: cargo nextest run
+        working-directory: bench
