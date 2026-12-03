@@ -6,7 +6,7 @@
 
 use std::marker::PhantomData;
 
-use crate::{Backend, Error, Picks, RecordArithmetic, Result, Routing};
+use crate::{Backend, Error, Lease, Picks, RecordArithmetic, Result, Routing};
 
 /// The shape a plan is built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -480,6 +480,21 @@ pub enum Bound<B: Backend> {
     Route(Routing),
     /// A subset of a route's picks.
     Picks(Picks),
+    /// A part of a block that started early, until the block's output takes its place.
+    Early(Early<B>),
+}
+
+/// The part of a block of experts that started before its route was known on the host.
+#[derive(Debug)]
+pub struct Early<B: Backend> {
+    /// Each pick's output, by row and then place. Those of experts that aren't listed hold anything.
+    pub outputs: B::Buffer,
+    /// For each expert, whether it's listed.
+    pub listed: Vec<bool>,
+    /// The listed experts' leases, so that none is dropped, and loaded again, before the block has asked for all.
+    pub pins: Vec<Lease<B>>,
+    /// The work that writes the outputs.
+    pub done: B::Completion,
 }
 
 /// Values bound while lowering one plan, indexed by [`ValueId`]. Shared by every lowerer.
@@ -562,6 +577,27 @@ impl<B: Backend> Bindings<B> {
         match self.get(value)? {
             Bound::Picks(picks) => Ok(picks),
             _ => Err(unbound(value, "is not a pick set")),
+        }
+    }
+
+    /// Drops all that started early, and with it the leases. Steps do so when they have been encoded, or have failed to be.
+    pub fn drop_early(&mut self) {
+        for slot in &mut self.values {
+            if matches!(slot, Some(Bound::Early(_))) {
+                *slot = None;
+            }
+        }
+    }
+
+    /// Removes and returns what started early for `value`, if something did.
+    pub fn take_early(&mut self, value: ValueId) -> Option<Early<B>> {
+        let slot = self.values.get_mut(value.0 as usize)?;
+        match slot.take() {
+            Some(Bound::Early(early)) => Some(early),
+            other => {
+                *slot = other;
+                None
+            }
         }
     }
 

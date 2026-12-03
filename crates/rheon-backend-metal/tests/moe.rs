@@ -19,8 +19,8 @@ use rheon_experts::{MemoryReader, OnDemand, Resident};
 use rheon_layers_base::Linear;
 use rheon_layers_ffn::{FeedForward, SwigluActivation as _, SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
-    ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouted, MoeRouter as _, Normalize,
-    PickRows, RouterParams, RouterWeights, Swiglu, pick_order, request, swiglu_shapes,
+    ExpertRows, MoeBlock, MoeCombine as _, MoeEarly, MoeExperts, MoeRouted, MoeRouter as _,
+    Normalize, PickRows, RouterParams, RouterWeights, Swiglu, pick_order, request, swiglu_shapes,
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
@@ -1827,8 +1827,14 @@ impl Stack {
     /// A list of them.
     fn list(&self, backend: &Backend, leases: Vec<Lease<Backend>>) -> Arc<List> {
         let count = self.records.len();
-        let list =
-            MoeRouted::<Swiglu, Affine>::list(backend, &self.params, &self.layout, count, leases);
+        let list = MoeRouted::<Swiglu, Affine>::list(
+            backend,
+            &self.params,
+            &self.layout,
+            count,
+            leases,
+            None,
+        );
         Arc::new(list.unwrap())
     }
 
@@ -2103,7 +2109,7 @@ fn an_expert_that_is_not_supported_leaves_its_layer_to_the_host() {
     let store = Resident::load(&backend, &reader, [key(0)]).unwrap();
     let list = |records: &RecordLayout<AffineLayout>| {
         let leases = store.stay(0).unwrap();
-        let list = MoeRouted::<Swiglu, Affine>::list(&backend, &params, records, 1, leases);
+        let list = MoeRouted::<Swiglu, Affine>::list(&backend, &params, records, 1, leases, None);
         MoeRouted::<Swiglu, Affine>::takes(&backend, &list.unwrap(), &choices(Stored))
     };
     assert!(list(&own));
@@ -2180,4 +2186,124 @@ fn experts_that_the_gpu_cannot_find_are_not_taken() {
     let router = uneven.router(1, CombineOrder::Pick);
     let got = uneven.routed(&backend, &mut batch, &list, &router, [&picks, &x], &mut out);
     assert_matches!(got, Err(Error::Unsupported(_)));
+}
+
+impl Stack {
+    /// A block in two halves: the picks of `listed` start early, and `rest` are the others. In between, the listed may go.
+    fn halves(&self, backend: &Backend, x: &Buffer, route: &Routing, listed: &[u16]) -> Vec<u8> {
+        let (rows, top) = (route.rows.len(), route.rows[0].ids.len());
+        let store = self.resident(backend, &[0, 1, 2, 3]);
+        let leases = store.request(0, listed, Priority::Demand).unwrap();
+        let list = self.list(backend, leases);
+        let picks = written(backend, route);
+        let stored = RecordArithmetic::default();
+        let mut outputs = backend.alloc(&self.params.rows(rows * top)).unwrap();
+        let queue = backend.new_queue().unwrap();
+        let mut batch = queue.batch();
+        MoeEarly::<Swiglu, Affine>::moe_early(
+            backend,
+            &mut batch,
+            &self.params,
+            &list,
+            &stored,
+            &self.router(top, route.order),
+            &picks,
+            x,
+            &mut outputs,
+        )
+        .unwrap();
+        queue.commit(batch).wait_host().unwrap();
+        // Others' experts come to where the listed were.
+        drop((list, store));
+        let store = self.resident(backend, &[3, 2, 1, 0]);
+        let rest = Picks::select(route, |id| !listed.contains(&id));
+        let rest = request(&store, 0, &rest, Priority::Demand).unwrap();
+        let mut out = backend.alloc(&self.params.rows(rows)).unwrap();
+        let mut batch = queue.batch();
+        MoeEarly::<Swiglu, Affine>::moe_rest(
+            backend,
+            &mut batch,
+            &self.params,
+            &self.layout,
+            &stored,
+            x,
+            route,
+            &outputs,
+            rest,
+            &mut out,
+        )
+        .unwrap();
+        queue.commit(batch).wait_host().unwrap();
+        out.to_bytes()
+    }
+}
+
+/// The same bytes for every split of the experts, few and many rows, both orders, and weights that aren't numbers.
+#[test]
+fn early_picks_and_the_rest_are_a_block() {
+    let backend = Backend::new().unwrap();
+    for (bits, scales) in [(4, DType::BF16), (8, DType::F32)] {
+        let stack = Stack::made(bits, 64, scales);
+        for (rows, order) in [1, 5, 130].into_iter().flat_map(|n| ORDERS.map(|o| (n, o))) {
+            let mut route = three_each(rows, order);
+            if rows > 100 {
+                route.rows[7].weights[1] = f32::NAN;
+            }
+            let x = stack.inputs(rows);
+            let x = view(scales, rows, &x);
+            let want = block_on(&backend, &stack, Stored, &x, &route, Buffer::to_bytes);
+            let x = backend.upload(&x).unwrap();
+            for split in 0..16_u16 {
+                let listed: Vec<u16> = (0..4).filter(|id| split >> id & 1 == 1).collect();
+                // A list of none isn't taken.
+                if listed.is_empty() {
+                    continue;
+                }
+                let got = stack.halves(&backend, &x, &route, &listed);
+                same(
+                    &format!("{bits}, {rows}, {order:?}, {split:b}"),
+                    &got,
+                    &want,
+                    scales,
+                );
+            }
+        }
+    }
+}
+
+/// An id that isn't an expert fails the early half; an expert that isn't listed doesn't.
+#[test]
+fn early_picks_have_to_be_experts() {
+    let backend = Backend::new().unwrap();
+    let stack = Stack::made(4, 64, DType::BF16);
+    let store = stack.resident(&backend, &[1]);
+    let list = stack.list(&backend, store.stay(0).unwrap());
+    let x = stack.inputs(1);
+    let x = backend.upload(&view(DType::BF16, 1, &x)).unwrap();
+    let queue = backend.new_queue().unwrap();
+    for (id, fails) in [
+        (1_u32, false),
+        (3, false),
+        (4, true),
+        (1 << 31, true),
+        (u32::MAX, true),
+    ] {
+        let route = [id.to_le_bytes(), 1.0_f32.to_le_bytes()].concat();
+        let picks = backend.upload(&view(DType::U32, 1, &route)).unwrap();
+        let mut outputs = backend.alloc(&stack.params.rows(1)).unwrap();
+        let mut batch = queue.batch();
+        MoeEarly::<Swiglu, Affine>::moe_early(
+            &backend,
+            &mut batch,
+            &stack.params,
+            &list,
+            &RecordArithmetic::default(),
+            &stack.router(1, CombineOrder::Pick),
+            &picks,
+            &x,
+            &mut outputs,
+        )
+        .unwrap();
+        assert_eq!(queue.commit(batch).wait_host().is_err(), fails, "{id}");
+    }
 }

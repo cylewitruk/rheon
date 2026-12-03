@@ -3,13 +3,13 @@
 use std::{marker::PhantomData, ops::Deref, sync::Arc};
 
 use rheon_core::{
-    Architecture, Backend, Completion as _, Cut, DType, DenseMatrix, Error, ExpertCatalog,
-    ExpertLayout, ExpertParams, ExpertStore, Experts, HostMatrix as _, Layout as _, Picks,
-    Priority, Profile, QuantFormat, RecordArithmetic, RecordLayout, Records as _, Result, Set,
-    TensorDesc, TensorSource, WeightArithmetic,
+    Architecture, Backend, Boundary, Completion as _, Cut, DType, DenseMatrix, DeviceBuffer as _,
+    Error, ExpertCatalog, ExpertLayout, ExpertParams, ExpertStore, Experts, HostMatrix as _,
+    Layout as _, Lease, Picks, Priority, Profile, QuantFormat, Queue, RecordArithmetic,
+    RecordLayout, Records as _, Result, Set, TensorDesc, TensorSource, WeightArithmetic,
     capability::ExactOn,
     ir::{
-        Bindings, Block, Bound, Effect, Lane, PlanCtx, Stage, StateUse, StepPlan, StepShape,
+        Bindings, Block, Bound, Early, Effect, Lane, PlanCtx, Stage, StateUse, StepPlan, StepShape,
         ValueId, ValueKind,
     },
     lower::LowerCx,
@@ -207,7 +207,7 @@ where
 }
 
 /// A plan stage after which a segment ends: unless the route stays on the device, the stages that follow need it on the host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteBoundary {
     /// Index of the first stage after the router.
     pub stage: usize,
@@ -217,6 +217,23 @@ pub struct RouteBoundary {
     pub tokens: Option<ValueId>,
     /// The route.
     pub route: ValueId,
+    /// The block of experts that reads it, if nothing else does.
+    pub block: Option<RoutedBlock>,
+}
+
+/// A block of experts that is the only reader of a route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoutedBlock {
+    /// Its experts' layer.
+    pub layer: u16,
+    /// Its inputs.
+    pub input: ValueId,
+    /// What it writes.
+    pub output: ValueId,
+    /// Whether they're there when the route is.
+    pub is_next: bool,
+    /// Which weights its products use.
+    pub arithmetic: RecordArithmetic,
 }
 
 /// Reads a checkpoint's tensors onto a backend.
@@ -645,6 +662,7 @@ where
                     layer,
                     tokens: stage.inputs.get(1).copied(),
                     route: stage.outputs[0],
+                    block: only_reader(plan, at, stage.outputs[0]),
                 }),
                 _ => None,
             })
@@ -658,14 +676,10 @@ where
         D: RunsRouted<B, P::Experts, P::Route>,
     {
         let stays = |boundary: &RouteBoundary| {
-            let readers = plan.stages().iter();
-            let mut readers = readers.filter(|stage| stage.inputs.contains(&boundary.route));
-            readers.all(|stage| match &stage.block {
-                Block::Moe { layer, arithmetic } => {
-                    self.routed.takes(&self.backend, *layer, arithmetic)
-                }
-                _ => false,
-            })
+            let takes = |block: &RoutedBlock| {
+                (self.routed).takes(&self.backend, block.layer, &block.arithmetic)
+            };
+            boundary.block.as_ref().is_some_and(takes)
         };
         let mut lands = Vec::new();
         let cuts = Self::boundaries(plan).into_iter().map(|boundary| {
@@ -680,14 +694,22 @@ where
         (cuts.collect(), lands)
     }
 
-    /// Waits for the segment that wrote the route of `boundary`, and binds the route on the host in place of the one on the device.
-    pub fn land(
+    /// Starts the layer early, if it can. Then waits for the segment that wrote the route of `boundary`, and binds the route on the host
+    /// in place of the one on the device.
+    pub fn land<Q: Queue<B>>(
         &self,
-        done: &B::Completion,
+        at: &mut Boundary<'_, B, Q>,
         boundary: &RouteBoundary,
         values: &mut Bindings<B>,
-    ) -> Result<()> {
-        done.wait_host()?;
+    ) -> Result<()>
+    where
+        S: ExpertStore<B>,
+        D: RunsRouted<B, P::Experts, P::Route>,
+    {
+        if let Some(block) = boundary.block.as_ref().filter(|block| block.is_next) {
+            self.start(at, boundary, block, values)?;
+        }
+        at.wait()?;
         let weights = self.at(boundary.layer)?.router.as_ref();
         let weights = weights.ok_or_else(|| {
             Error::InvalidConfig(format!("layer {} has no router", boundary.layer))
@@ -696,6 +718,54 @@ where
         let route = values.device_route(boundary.route)?;
         let landed = P::Route::land(&self.backend, &self.route, weights, route, tokens)?;
         values.bind(boundary.route, Bound::Route(landed))
+    }
+
+    /// Commits what can be of a block before its route is on the host.
+    fn start<Q: Queue<B>>(
+        &self,
+        at: &mut Boundary<'_, B, Q>,
+        boundary: &RouteBoundary,
+        block: &RoutedBlock,
+        values: &mut Bindings<B>,
+    ) -> Result<()>
+    where
+        S: ExpertStore<B>,
+        D: RunsRouted<B, P::Experts, P::Route>,
+    {
+        let (b, layer) = (&*self.backend, block.layer);
+        let records = self.catalog.layer(layer)?;
+        let picks = values.device_route(boundary.route)?;
+        let rows = picks.byte_len() / P::Route::route(&self.route, 1).byte_len().max(1);
+        let arithmetic = &block.arithmetic;
+        let start = (self.routed).start(
+            b,
+            &self.experts,
+            layer,
+            records,
+            arithmetic,
+            &self.route,
+            rows,
+        )?;
+        let Some(start) = start else { return Ok(()) };
+        let x = values.buffer(block.input)?;
+        let mut started = None;
+        let done = at.early(|batch| {
+            let params = records.params();
+            let early =
+                (self.routed).early(start, b, batch, params, arithmetic, &self.route, picks, x)?;
+            started = Some(early);
+            Ok(())
+        })?;
+        let Some(started) = started else {
+            return Ok(());
+        };
+        let early = Early {
+            outputs: started.outputs,
+            listed: started.listed,
+            pins: started.pins,
+            done,
+        };
+        values.bind(block.output, Bound::Early(early))
     }
 }
 
@@ -900,38 +970,7 @@ where
                 cx.values.bind(output(0), Bound::Buffer(out))
             }
             Block::Router { layer, .. } => self.router(*layer, rows, stage, cx),
-            Block::Moe { layer, arithmetic } => {
-                let records = self.catalog.layer(*layer)?;
-                let mut out = b.alloc(&row)?;
-                if let Ok(picks) = cx.values.device_route(input(1)) {
-                    self.routed.block(
-                        b,
-                        cx.batch,
-                        *layer,
-                        records.params(),
-                        arithmetic,
-                        &self.route,
-                        picks,
-                        cx.values.buffer(input(0))?,
-                        &mut out,
-                    )?;
-                    return cx.values.bind(output(0), Bound::Buffer(out));
-                }
-                let route = cx.values.route(input(1))?;
-                let experts = request(&self.experts, *layer, &Picks::all(route), Priority::Demand)?;
-                By::<P>::block(
-                    b,
-                    cx.batch,
-                    records.params(),
-                    records,
-                    arithmetic,
-                    cx.values.buffer(input(0))?,
-                    route,
-                    experts,
-                    &mut out,
-                )?;
-                cx.values.bind(output(0), Bound::Buffer(out))
-            }
+            Block::Moe { layer, arithmetic } => self.moe(*layer, arithmetic, rows, stage, cx),
             Block::Head => {
                 let mut logits = b.alloc(&TensorDesc::new(c.dtype, [rows, c.vocab]))?;
                 b.matmul(
@@ -946,6 +985,67 @@ where
             }
             _ => Err(Error::Unsupported(stage.block.name())),
         }
+    }
+}
+
+impl<B, P, S, D> Glm5<B, P, S, D>
+where
+    P: Parts<Route: Routes<B>>,
+    S: ExpertStore<B>,
+    D: RunsRouted<B, P::Experts, P::Route>,
+    B: Linear<Quant<P>> + MoeCombine,
+    By<P>: RunsExperts<B, P::Experts>,
+{
+    /// From a route on the device, the rest of what started early, or all from a route on the host.
+    fn moe(
+        &self,
+        layer: u16,
+        arithmetic: &RecordArithmetic,
+        rows: usize,
+        stage: &Stage,
+        cx: &mut LowerCx<'_, B, State<B>>,
+    ) -> Result<()> {
+        let (b, output) = (&*self.backend, stage.outputs[0]);
+        let records = self.catalog.layer(layer)?;
+        let mut out = b.alloc(&self.config.hyper().rows(rows))?;
+        let mut early = cx.values.take_early(output);
+        let x = cx.values.buffer(stage.inputs[0])?;
+        if let Ok(picks) = cx.values.device_route(stage.inputs[1]) {
+            let (params, route) = (records.params(), &self.route);
+            (self.routed).block(
+                b, cx.batch, layer, params, arithmetic, route, picks, x, &mut out,
+            )?;
+            return cx.values.bind(output, Bound::Buffer(out));
+        }
+        let route = cx.values.route(stage.inputs[1])?;
+        let picks = Picks::all(route);
+        let ask = || request(&self.experts, layer, &picks, Priority::Demand);
+        let mut experts = ask();
+        if let (Err(Error::Pinned), Some(early)) = (&experts, &mut early) {
+            // What started early gives its pins back, but for those that were picked, which would only be loaded again.
+            let picked =
+                |lease: &Lease<B>| picks.picks.iter().any(|(_, id)| *id == lease.key().expert);
+            early.pins.retain(picked);
+            early.done.wait_host()?;
+            experts = ask();
+        }
+        let mut experts = experts?;
+        if let Some(early) = early {
+            experts.retain(|rows| {
+                let listed = early.listed.get(usize::from(rows.lease.key().expert));
+                listed != Some(&true)
+            });
+            let outputs = &early.outputs;
+            (self.routed).rest(
+                b, cx.batch, records, arithmetic, x, route, outputs, experts, &mut out,
+            )?;
+        } else {
+            let params = records.params();
+            By::<P>::block(
+                b, cx.batch, params, records, arithmetic, x, route, experts, &mut out,
+            )?;
+        }
+        cx.values.bind(output, Bound::Buffer(out))
     }
 }
 
@@ -1162,6 +1262,31 @@ fn chunks(config: &Config, shape: StepShape, start: usize, rows: usize) -> Vec<C
 
 fn mismatch(layer: u16) -> Error {
     Error::InvalidConfig(format!("layer {layer}'s state isn't for its attention"))
+}
+
+/// The block of experts that reads `route`, which stage `router` writes, if nothing else does.
+fn only_reader<B: Backend>(
+    plan: &StepPlan<B>,
+    router: usize,
+    route: ValueId,
+) -> Option<RoutedBlock> {
+    let readers = plan.stages().iter();
+    let mut readers = readers.filter(|stage| stage.inputs.contains(&route));
+    let (Some(stage), None) = (readers.next(), readers.next()) else {
+        return None;
+    };
+    let Block::Moe { layer, arithmetic } = &stage.block else {
+        return None;
+    };
+    let input = stage.inputs[0];
+    let made = plan.producer(input);
+    Some(RoutedBlock {
+        layer: *layer,
+        input,
+        is_next: made.is_none_or(|made| made <= router),
+        output: stage.outputs[0],
+        arithmetic: arithmetic.clone(),
+    })
 }
 
 /// Each layer's attention writes its own state.

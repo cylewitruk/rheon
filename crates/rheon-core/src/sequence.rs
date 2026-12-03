@@ -214,8 +214,10 @@ pub struct Step<S: SequenceState, B: Backend> {
     staged: Vec<Staged<S, B>>,
     /// Completions of the segments committed so far.
     segments: Vec<B::Completion>,
-    /// How many of them nothing has waited for, all in this queue.
-    ahead: (usize, Option<QueueId>),
+    /// How many of them, from the first, are known to have succeeded, or are waited for by what follows.
+    waited: usize,
+    /// The queue that the others are in, if what follows goes by its order.
+    bound: Option<QueueId>,
     /// The most that may be.
     most_ahead: usize,
     /// Whether a plan that writes states was encoded.
@@ -282,14 +284,15 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             state: StepState::Staging,
             staged: Vec::new(),
             segments: Vec::new(),
-            ahead: (0, None),
+            waited: 0,
+            bound: None,
             most_ahead: MOST_AHEAD,
             writes: false,
         }
     }
 
     /// How many segments that follow each other by a [`Cut::Submit`] may be under way, with the one that's recorded: 3, unless this says
-    /// otherwise. Each keeps its scratch memory. The host waits for the oldest before it records another, so nothing that they wait for may
+    /// otherwise. [Early](Boundary::early) work counts, and what follows a [`Cut::Land`] doesn't. Each keeps its scratch memory. The host waits for the oldest before it records another, so nothing that they wait for may
     /// need this thread.
     pub const fn run_ahead(&mut self, most: NonZeroUsize) {
         self.most_ahead = most.get();
@@ -349,12 +352,12 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
 
     /// Lowers all of `plan` in segments, committing to `queue` at each of `cuts`, whose stages (strictly
     /// increasing, inside the plan) begin the next segment. After a [`Cut::Land`], `at_boundary` gets the
-    /// segment's completion and the bindings: the host may wait on it, read results (a route) and bind
+    /// [`Boundary`] and the bindings: the host may start work early, wait for the segment, read results (a route) and bind
     /// values for the rest. Publication waits for every segment, and for none of them to have failed.
     /// Preflight and failures behave as in [`encode`](Self::encode); a failure after the first commit
     /// poisons the step, whose committed segments then keep the staged pages alive until they resolve.
     ///
-    /// After a [`Cut::Submit`], the rest has to go to the same queue, also the last segment, which [`submit`](Self::submit) commits.
+    /// After a [`Cut::Submit`] or [early](Boundary::early) work, the rest has to go to the same queue, also the last segment, which [`submit`](Self::submit) commits.
     #[expect(
         clippy::too_many_arguments,
         reason = "one call keeps plan, lowerers and bindings together"
@@ -367,9 +370,27 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         values: &mut Bindings<B>,
         sequences: &[&Sequence<S, B>],
         cuts: &[Cut],
-        mut at_boundary: impl FnMut(&B::Completion, &mut Bindings<B>) -> Result<()>,
+        at_boundary: impl FnMut(&mut Boundary<'_, B, Q>, &mut Bindings<B>) -> Result<()>,
     ) -> Result<()> {
         self.preflight(plan, lowerers, sequences, cuts)?;
+        // Nothing of an earlier step is taken for this one's, and nothing of this one stays behind.
+        values.drop_early();
+        let encoded = self.encode_cuts(queue, plan, lowerers, values, sequences, cuts, at_boundary);
+        values.drop_early();
+        encoded
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "those of one call")]
+    fn encode_cuts<Q: Queue<B>>(
+        &mut self,
+        queue: &Q,
+        plan: &StepPlan<B>,
+        lowerers: &impl Lower<B, S>,
+        values: &mut Bindings<B>,
+        sequences: &[&Sequence<S, B>],
+        cuts: &[Cut],
+        mut at_boundary: impl FnMut(&mut Boundary<'_, B, Q>, &mut Bindings<B>) -> Result<()>,
+    ) -> Result<()> {
         self.state = StepState::Poisoned;
         let mut start = 0;
         for &cut in cuts {
@@ -379,16 +400,25 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             let done = self.commit_segment(queue)?;
             match cut {
                 Cut::Land(_) => {
-                    // It may have succeeded on what a segment before it left behind.
-                    self.wait_ahead(1)?;
+                    let at = self.segments.len() - 1;
                     // No batch is open while the host works at the boundary, so it can use the queue itself.
-                    at_boundary(&done, values)?;
+                    let mut boundary = Boundary {
+                        queue,
+                        segments: &mut self.segments,
+                        waited: &mut self.waited,
+                        most: self.most_ahead,
+                        at,
+                    };
+                    at_boundary(&mut boundary, values)?;
+                    // The segment may have succeeded on what one before it left behind.
+                    self.wait_for(at)?;
                     self.continue_after(queue, Some(&done));
-                    self.ahead = (0, None);
+                    self.waited = self.waited.max(at + 1);
+                    self.bound = (self.segments.len() > at + 1).then(|| queue.id());
                 }
                 Cut::Submit(_) => {
                     self.continue_after(queue, None);
-                    self.ahead.1 = Some(queue.id());
+                    self.bound = Some(queue.id());
                 }
             }
             start = end;
@@ -478,17 +508,17 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         let batch = self.take_batch()?;
         let done = queue.commit(batch);
         self.segments.push(done.clone());
-        self.ahead.0 += 1;
         Ok(done)
     }
 
     /// Waits until all but the last `most` segments have succeeded.
     fn wait_ahead(&mut self, most: usize) -> Result<()> {
-        while self.ahead.0 > most {
-            self.segments[self.segments.len() - self.ahead.0].wait_host()?;
-            self.ahead.0 -= 1;
-        }
-        Ok(())
+        self.wait_for(self.segments.len().saturating_sub(most))
+    }
+
+    /// Waits until the first `count` segments have succeeded.
+    fn wait_for(&mut self, count: usize) -> Result<()> {
+        wait_for(&self.segments, &mut self.waited, count)
     }
 
     /// Opens the batch that continues the step, waiting on segment `done` if there is one.
@@ -499,6 +529,11 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         }
         self.id = next.id();
         self.batch = Some(next);
+    }
+
+    /// Completions of the segments committed so far. One may succeed though one before it has failed.
+    pub fn completions(&self) -> impl Iterator<Item = &B::Completion> {
+        self.segments.iter()
     }
 
     /// Commits the last batch. The staged steps stay bound to the step's completions. Fails, without
@@ -514,7 +549,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             }
             StepState::Staging | StepState::Encoded => {}
         }
-        if self.ahead.1.is_some_and(|id| id != queue.id()) {
+        if self.bound.is_some_and(|id| id != queue.id()) {
             return Err(Error::InvalidConfig(
                 "a segment in another queue than the one it follows".into(),
             ));
@@ -537,6 +572,66 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         self.batch
             .take()
             .ok_or_else(|| Error::InvalidConfig("step has no batch".into()))
+    }
+}
+
+/// Waits until the first `count` of `segments` have succeeded. `waited` of them are known to have.
+fn wait_for<C: Completion>(segments: &[C], waited: &mut usize, count: usize) -> Result<()> {
+    while *waited < count {
+        segments[*waited].wait_host()?;
+        *waited += 1;
+    }
+    Ok(())
+}
+
+/// Where the host takes part in a step, at a [`Cut::Land`]: a segment has been committed, and the next one isn't open.
+pub struct Boundary<'a, B: Backend, Q> {
+    queue: &'a Q,
+    segments: &'a mut Vec<B::Completion>,
+    waited: &'a mut usize,
+    most: usize,
+    /// The segment.
+    at: usize,
+}
+
+impl<B: Backend, Q> fmt::Debug for Boundary<'_, B, Q> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Boundary")
+            .field("segment", &self.at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend, Q: Queue<B>> Boundary<'_, B, Q> {
+    /// Whether the segment, and all before it, have succeeded, if that is known.
+    pub fn poll(&self) -> Option<Result<()>> {
+        let mut all = self.segments[..=self.at].iter().map(Completion::poll);
+        all.find(|done| !matches!(done, Some(Ok(()))))
+            .unwrap_or(Some(Ok(())))
+    }
+
+    /// Waits until the segment, and all before it, have succeeded.
+    pub fn wait(&mut self) -> Result<()> {
+        wait_for(self.segments, self.waited, self.at + 1)
+    }
+
+    /// Commits what `record` records, as a segment of the step that follows in the queue's order, and that nothing waits for. It counts
+    /// among those that [may be under way](Step::run_ahead). It may write only what nobody sees unless the step is published.
+    pub fn early(
+        &mut self,
+        record: impl FnOnce(&mut B::Batch) -> Result<()>,
+    ) -> Result<B::Completion> {
+        let count = (self.segments.len() + 1).saturating_sub(self.most);
+        wait_for(self.segments, self.waited, count)?;
+        let mut batch = self.queue.batch();
+        let id = batch.id();
+        record(&mut batch)?;
+        if batch.id() != id {
+            return Err(Error::InvalidConfig("early batch was replaced".into()));
+        }
+        let done = self.queue.commit(batch);
+        self.segments.push(done.clone());
+        Ok(done)
     }
 }
 

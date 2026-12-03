@@ -49,10 +49,27 @@ The same chain, with all experts loaded. 12 rounds, four in each of three proces
 | The same, after each layer | 4.57 | 1.05 |
 | No stops, with known picks | 4.30 | 0.98 |
 
-- **Done, for this chain:** at most 1.05 was asked for. It submits without the [limit](#in-the-code) of three. With it, it's to be measured.
+- **Done, for this chain:** at most 1.05 was asked for. With at most three submissions under way, it takes as long (4.48 and 4.48 ms).
 - **Not like the last row:** there, experts didn't wait for their router, which takes 80 µs by itself.
 - **Ordering picks once per row,** not for each value, took off about 11 µs per layer.
 - **Telling the GPU of 288 buffers per submission** costs nothing that shows: with the buffers kept ready instead, it took as long. So a table of addresses is what is used, not slots in large buffers.
+
+### Way 2, as built
+
+The same chain, rounds and answers. Each layer has a list of 120 other experts, and of as many of the 8 picked ones as the first column says. Lists' tables were made before. The second half has a sleep of 2.4 ms in each layer with a missing expert, as a stand-in for a load.
+
+| Picked ones on the list | ms | Time ÷ today's | With waits, ms | Time ÷ today's |
+| ---- | ---- | ---- | ---- | ---- |
+| Today | 6.13 | 1 | 49.11 | 1 |
+| None | 6.17 | 0.999 (0.982 to 1.016) | 49.00 | 1.003 (0.994 to 1.012) |
+| 2 | 4.64 | 0.756 (0.752 to 0.760) | | |
+| 4 | 4.64 | 0.756 (0.753 to 0.759) | 42.54 | 0.871 (0.857 to 0.884) |
+| 6 | 4.61 | 0.752 (0.750 to 0.754) | 40.48 | 0.826 (0.816 to 0.836) |
+| All 8 | 4.44 | 0.733 (0.724 to 0.742) | | |
+
+- **Nothing is lost that shows** if none of the picked ones are on the list.
+- **Two on the list are worth nearly as much as all,** without loads: the GPU is kept busy.
+- **Not measured:** real loads, long prompts, what `OnDemand::kept` costs, and whole models.
 
 ### Metal's loading queue
 
@@ -128,11 +145,44 @@ Placing slots together is something a backend *may* do (`alloc_many`, with the m
 
 A store with room for everything has one list, for good. That is `Resident`, the simplest store, and it's built first.
 
+## Way 2 in steps
+
+```text
+host   │ router ends a segment │ commit "early" │ wait for router │ read picks, load the missing │ commit "rest"
+queue  │ router ──────────────▶│ early: picks on the list ─────────────────────▶│ rest: the missing, add up │
+```
+
+**1. Who is on the list.** Pins last as long as the step's work on that layer, not longer. What lasts is the table of addresses, which pins nothing.
+
+| | |
+| ---- | ---- |
+| Who wants to be | `Keep::stays(key)`: by default nobody. `Popular` says its group |
+| `ExpertStore::kept(layer, need)` | Pins those that want to be, and are loaded, while `need` slots stay that nothing pins. `need` is the most experts that the call can ask for: the smaller of rows × picks and the layer's experts |
+| The table | Made when it's first needed. It's used again if the same slots hold the same experts. The check compares slots, not only experts |
+| A request that finds no slot | Happens only if others took the room meanwhile. Then the host waits until the early work has ended, which gives its pins back, and asks again. So for one step at a time, what works today still works. With several steps on one store, one may find the room taken that another holds early, where it wouldn't today |
+| The pins | Are held until the block has asked for all its experts, so that none is dropped and loaded again |
+
+**2. Which layers.** Those whose route has one reader, a `Moe` that can run like this, and whose rows are there when the route is. Its own layer counts, not the router's. Such a layer always lands its route, also if all its picks are listed, so the store's rule sees them. Way 1 is for stores whose experts never leave.
+
+**3. The boundary.** At `Cut::Land`, the callback gets a `Boundary`. It can commit work that starts *early*, as a segment of the step in the same queue, and then wait for the router. That wait is for all that came before, to have succeeded. Early work counts among the three that may be under way. What continues goes by the queue's order. If early work fails, the step does, and nothing lands or is published after it.
+
+**4. Two halves of a block** (`MoeEarly`).
+
+| | |
+| ---- | ---- |
+| `early` | From the device route: each pick's output, at its row and place. Nothing that counts for one that isn't on the list. An id that isn't an expert fails the batch |
+| `rest` | From the landed route: the picks that aren't on the list, into memory of their own, as many as there are. Then the sum of all, each pick once, in the same order as ever. With nothing missing, only the sum |
+| Between them | The early outputs and who was listed, bound to the block's own output value: `Bound::Early`. The block's output takes its place, so it's freed then |
+
+**5. What the rule sees.** The host requests *all* of the landed picks, listed or not. Listed ones are there, and their leases go back at once. A rule counts every pick once per call, as today. It may still choose others to drop, as pins take candidates away. That changes reads, and no answer.
+
+**6. When it's worth it** is measured, with real loads: no pick on the list, some, all; one row and long prompts; and against way 3 with the same routes. An engine chooses by that. Nothing runs early unless it's asked for.
+
 ## A pick that isn't there
 
 - **Way 1 can't have one,** unless something is wrong. The kernel still checks each id, in 32 bits, before it looks it up. An id that isn't an expert, or has no slot, reads nothing. That pick's output is zeros, the launch's *error word* is set, and the row it's added to holds anything.
 - **A launch has an error word of its own,** zeroed before. What follows in the same batch may still run. What ended it is read before anything is reported, landed or published. The first failure of a step counts, also if later submissions succeed.
-- **In way 2** both sides go by the same snapshot. What isn't on it is an ordinary miss, for the CPU. Each side writes its outputs by row and pick, so each pick is run once, by one of them. They are added up once, after both have succeeded.
+- **In way 2** both sides go by the same list. What isn't on it is an ordinary miss, for the CPU. Each side writes its outputs by row and pick, so each pick is run once, by one of them. They are added up once, after both have succeeded.
 - **In way 2 the CPU sees the router's end early.** The router is submitted by itself, the experts on the list right behind it. The CPU lands the route while those run. Today, the work behind a boundary is opened only afterwards.
 - **If anything fails,** what was submitted is waited for before leases go back. What ran ahead wrote only the step's own memory.
 
@@ -147,7 +197,7 @@ Each pick runs the same function on the same row and the same weights. A row's p
 - **The plan stays as it is.** `Router` and `Moe` are what they are. Passes that need picks on the host, as the one for several hosts, still get them.
 - **A route that stays on the device is a value of its own kind** when a step is recorded, so it can't be taken for activations. It is chosen only if the router can make it, the way to run experts can take it, and *nobody else* asks for the picks.
 - **Reading picks back** is for whoever wants them: rules of what to keep, traces, tests. If nobody does, it isn't done.
-- **Rules of what to keep see every pick, once per call,** however a call is split. Today a request tells them. If only misses were asked for, the most useful experts would look unused, and be dropped. So observing and reserving are two calls.
+- **Rules of what to keep see every pick, once per call,** however a call is split: the landed picks are all requested.
 
 | Crate | New |
 | ---- | ---- |
@@ -181,7 +231,7 @@ The GPU goes on into the next layer although a pick was missing, and what follow
 | Routed against today's, byte by byte, on the CPU and Metal: 1 to 300 rows, the same expert twice in a row and in all rows, all experts, both orders, equal ids | The same answers |
 | Every split of a call between the list and the CPU, from none to all | The same answers, each pick once. What rules counted, and chose, is the same for every split |
 | The largest id, one that isn't an expert, one without a slot; an early submission that fails and a later one that succeeds; two steps at once | Nothing outside is read, the step fails, the next one works |
-| A list made while an expert loads, fails to load, or is asked for by others; a list dropped or replaced while a step runs; a slot that is wanted for another expert; a full store with two steps, each with a list of its own | Never read before it's loaded, never written while it may be read, no waiting in a circle, always room for a miss |
+| A list made while an expert loads, fails to load, or is asked for by others; a list dropped or replaced while a step runs; a slot that is wanted for another expert; a full store with two steps, each with a list of its own | Never read before it's loaded, never written while it may be read, no waiting in a circle. For one step at a time, always room for a miss |
 | A write to one slot while the GPU reads its neighbor in the same buffer, and the other way round | Neither waits, and no byte is mixed |
 | A step that is cancelled, dropped, or fails in its middle | Nothing is published, leases go back once the GPU has ended |
 | A small model, all three ways, mixed | The same bytes. Stops and submissions are counted |
@@ -196,7 +246,7 @@ Planted mistakes, **on hosted CI only**: the bound of an id is left out, a list 
 | 0b | Batches don't wait for what is done | CPU, then a free GPU |
 | 1 | Lists; `Resident`; `RunsRouted` on the CPU; failure tests | Done |
 | 2 | Way 1 on Metal, and GLM-5 | Done |
-| 3 | Way 2, with lists from the kept group | A free GPU |
+| 3 | Way 2, with lists from the kept group | Done |
 | 4 | The chain again: layers per submission, long prompts, missing experts | A free host |
 | 5 | Going on before it's known, only after its own numbers | A free host |
 

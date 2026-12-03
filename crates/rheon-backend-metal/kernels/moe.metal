@@ -59,6 +59,12 @@ template <int N>
   }
 }
 
+// Adds a pick: the product and the sum are rounded.
+template <typename T>
+inline T add_pick(T sum, float weight, float value) {
+  return static_cast<T>(float(sum) + float(static_cast<T>(weight * value)));
+}
+
 // Adds each row's picks, in order: each product and each sum is rounded to `T`. Row `r` has picks `starts[r]` to
 // `starts[r + 1]`.
 template <typename T>
@@ -73,9 +79,48 @@ template <typename T>
   T sum = T(0);
   for (uint pick = starts[at.y]; pick < starts[at.y + 1]; pick++) {
     const float value = outputs[size_t(sources[pick]) * width + at.x];
-    sum = static_cast<T>(float(sum) + float(static_cast<T>(weights[pick] * value)));
+    sum = add_pick(sum, weights[pick], value);
   }
   out[size_t(at.y) * width + at.x] = sum;
+}
+
+// The same for outputs in two places: from `split` on, sources are of `rest`.
+template <typename T>
+[[kernel]] void combine_both(
+    const device T* outputs [[buffer(0)]],
+    const device uint* sources [[buffer(1)]],
+    const device float* weights [[buffer(2)]],
+    const device uint* starts [[buffer(3)]],
+    device T* out [[buffer(4)]],
+    const constant int& width [[buffer(5)]],
+    const device T* rest [[buffer(6)]],
+    const constant int& split [[buffer(7)]],
+    uint2 at [[thread_position_in_grid]]) {
+  T sum = T(0);
+  for (uint pick = starts[at.y]; pick < starts[at.y + 1]; pick++) {
+    const uint source = sources[pick];
+    const bool early = source < uint(split);
+    const device T* from = early ? outputs : rest;
+    const size_t row = early ? source : source - uint(split);
+    sum = add_pick(sum, weights[pick], float(from[row * width + at.x]));
+  }
+  out[size_t(at.y) * width + at.x] = sum;
+}
+
+// Says if a pick isn't an expert. A pick has `words` words: its id, and its weight.
+template <int words>
+[[kernel]] void check_route(
+    const device uint* route [[buffer(0)]],
+    const constant int& top [[buffer(1)]],
+    const constant int& experts [[buffer(2)]],
+    device atomic_uint* wrong [[buffer(3)]],
+    uint row [[thread_position_in_grid]]) {
+  const device uint* ids = route + size_t(row) * words * top;
+  for (int k = 0; k < top; k++) {
+    if (ids[k] >= uint(experts)) {
+      atomic_store_explicit(wrong, 1, memory_order_relaxed);
+    }
+  }
 }
 
 // What `combine` needs for a route whose picks' outputs follow each other: by id, and equal ones as they are, or as they are. Says if one

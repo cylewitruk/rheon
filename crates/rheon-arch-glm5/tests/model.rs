@@ -1,6 +1,11 @@
 //! A tiny GLM-5 on the CPU backend, end to end.
 
-use std::{assert_matches, cell::RefCell, collections::HashMap, sync::Arc};
+use std::{
+    assert_matches,
+    cell::RefCell,
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use rheon_arch_glm5::{
     AttentionKind, Choices, Config, Coverage, ExpertLimits, FeedForwardKind, Glm5, GlmExperts,
@@ -9,17 +14,17 @@ use rheon_arch_glm5::{
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
     Architecture as _, Backend as _, Commit, Cut, DType, Dense, DeviceBuffer as _, Error,
-    ExpertCatalog, ExpertKey, Experts, Profile, RecordArithmetic, Result, Sequence,
+    ExpertCatalog, ExpertKey, Experts, Priority, Profile, RecordArithmetic, Result, Sequence,
     SequenceState as _, Set, Step, TensorDesc, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
 };
-use rheon_experts::{OnDemand, Resident, SourceReader};
+use rheon_experts::{Keep, OnDemand, Resident, SourceReader};
 use rheon_layers_attn::CacheRows;
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
-    Best, ByParts, Fused, Lists, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu,
+    Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu,
 };
 
 type Routed = <Preset<Dense> as Parts>::Experts;
@@ -413,6 +418,132 @@ fn layers_whose_experts_stay_go_on() {
             }
         }
     }
+}
+
+/// Each call's layer and experts.
+type Told = Vec<(u16, Vec<u16>)>;
+
+/// Means to keep experts below a number, and notes what it's told.
+struct Noting(u16, Arc<Mutex<Told>>);
+
+impl Keep for Noting {
+    fn used(&mut self, layer: u16, ids: &[u16], _: Priority) -> bool {
+        self.1.lock().unwrap().push((layer, ids.to_vec()));
+        false
+    }
+
+    fn next_to_drop(&mut self, _: &[ExpertKey]) -> usize {
+        0
+    }
+
+    fn stays(&self, key: ExpertKey) -> bool {
+        key.expert < self.0
+    }
+}
+
+/// Layers start early with the experts that are kept. Their answers, and what the store's rule is told, are the same for any of them, also
+/// where a request needs the room of those that are kept.
+#[test]
+fn layers_that_start_early_give_the_same() {
+    type Early = Glm5<
+        Backend,
+        Preset<Dense>,
+        OnDemand<Backend, SourceReader<Routed, Weights>, Noting>,
+        Kept<Backend, Routed>,
+    >;
+    fn exact<A: ExactOn<Backend>>(_: &A) {}
+    let backend = Backend::new();
+    for t in [DType::F32, DType::BF16] {
+        let mut answers = Vec::new();
+        for (below, slots) in [(0, 5), (1, 8), (3, 10), (5, 10), (5, 12), (5, 5)] {
+            let config = config(t);
+            let catalog = catalog_of(&config);
+            let reader = SourceReader::new(Arc::clone(&catalog), Weights::new());
+            let told = Arc::default();
+            let rule = Noting(below, Arc::clone(&told));
+            let shared = Arc::new(backend);
+            let store = OnDemand::with_rule(Arc::clone(&shared), slots, reader, rule).unwrap();
+            let coverage = Coverage::default();
+            let weights = Weights::new();
+            let model = Glm5::load(shared, config, &Dense, &weights, catalog, store, &coverage);
+            let model: Early = model.unwrap().with_routed(Kept::new).unwrap();
+            exact(&model);
+            let queue = backend.new_queue().unwrap();
+            let mut sequence = Sequence::new(model.state().unwrap());
+            let (mut logits, mut started) = (Vec::new(), 0);
+            for tokens in [&TOKENS[..3], &TOKENS[3..4], &TOKENS[4..5], &TOKENS[5..]] {
+                let shape = match tokens.len() {
+                    1 => StepShape::Decode { sequences: 1 },
+                    tokens => StepShape::Prefill { tokens },
+                };
+                let plan = Early::plan(model.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
+                let mut values = Bindings::new(&plan);
+                let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+                let input = Bound::Buffer(Buffer::from_bytes(bytes));
+                values.bind(plan.inputs()[0], input).unwrap();
+                let mut step = Step::new(&queue);
+                step.stage(&mut sequence, tokens.len()).unwrap();
+                let (cuts, lands) = model.cuts(&plan);
+                assert_eq!(lands.len(), 2);
+                let mut landed = lands.iter();
+                step.encode_segmented(
+                    &queue,
+                    &plan,
+                    &(Arch(&model),),
+                    &mut values,
+                    &[&sequence],
+                    &cuts,
+                    |at, values| model.land(at, landed.next().unwrap(), values),
+                )
+                .unwrap();
+                let running = step.submit(&queue).unwrap();
+                started += running.completions().count() - 3;
+                running
+                    .finish(&mut [&mut sequence], &[tokens.len()])
+                    .unwrap();
+                let last = plan.stages().last().unwrap().outputs[0];
+                logits.extend(values.buffer(last).unwrap().to_bytes());
+            }
+            assert_eq!(started == 0, below == 0, "{below} {slots}");
+            let told: Vec<_> = told.lock().unwrap().clone();
+            answers.push((logits, told));
+        }
+        for answer in &answers[1..] {
+            assert!(*answer == answers[0], "{t:?}");
+        }
+    }
+}
+
+/// Only the block's own layer and activations count, not the router's.
+#[test]
+fn a_block_starts_early_with_its_own_experts_once_its_rows_are_there() {
+    let model = model(DType::F32);
+    let mut plan = plan(&model, StepShape::Decode { sequences: 1 });
+    let blocks = |plan: &StepPlan<Backend>| -> Vec<_> {
+        let boundaries = Model::boundaries(plan).into_iter();
+        boundaries
+            .map(|b| b.block.map(|block| (block.layer, block.is_next)))
+            .collect()
+    };
+    assert_eq!(blocks(&plan), [Some((1, true)), Some((2, true))]);
+    let at = |plan: &StepPlan<Backend>, wanted: u16| {
+        let mut stages = plan.stages().iter();
+        stages.position(|s| matches!(s.block, Block::Moe { layer, .. } if layer == wanted))
+    };
+    let (first, second) = (at(&plan, 1).unwrap(), at(&plan, 2).unwrap());
+    // The first router's picks, of the second layer's experts.
+    if let Block::Moe { layer, .. } = &mut plan.stages_mut()[first].block {
+        *layer = 2;
+    }
+    assert_eq!(blocks(&plan), [Some((2, true)), Some((2, true))]);
+    // Rows that the route's readers make, after the route.
+    let later = plan.stages()[second].inputs[0];
+    plan.stages_mut()[first].inputs[0] = later;
+    assert_eq!(blocks(&plan)[0], Some((2, false)));
+    // Two readers.
+    let route = plan.stages()[first].inputs[1];
+    plan.stages_mut()[second].inputs[1] = route;
+    assert_eq!(blocks(&plan), [None, None]);
 }
 
 /// Some layers go on and others stop, in one step.

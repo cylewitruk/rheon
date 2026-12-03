@@ -187,12 +187,22 @@ impl<B: Backend> Fill<B> {
     }
 }
 
-/// A pinned expert. Dropping it unpins the slot.
+/// A pinned expert. Dropping it, and its clones, unpins the slot.
 #[derive(Debug)]
 pub struct Lease<B: Backend> {
     key: ExpertKey,
     loaded: B::Completion,
     slot: Arc<Slot<B>>,
+}
+
+impl<B: Backend> Clone for Lease<B> {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key,
+            loaded: self.loaded.clone(),
+            slot: Arc::clone(&self.slot),
+        }
+    }
 }
 
 impl<B: Backend> Lease<B> {
@@ -224,6 +234,13 @@ pub trait ExpertStore<B: Backend>: Send + Sync {
     /// that has room for what is asked of it besides may name any.
     fn stay(&self, layer: u16) -> Result<Vec<Lease<B>>> {
         let _ = layer;
+        Ok(Vec::new())
+    }
+
+    /// Pins the experts of `layer` that the store means to keep, and that are loaded, by ascending number: while at least `need` of its
+    /// rooms are left that nothing pins. By default none. Others may still take those rooms before they're asked for.
+    fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
+        let _ = (layer, need);
         Ok(Vec::new())
     }
 }
