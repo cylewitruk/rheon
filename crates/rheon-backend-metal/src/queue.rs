@@ -44,10 +44,13 @@ pub enum Command {
     /// A kernel launch.
     #[cfg_attr(not(feature = "base"), allow(dead_code))]
     Dispatch(Dispatch),
-    /// Copies one allocation to another of the same size.
+    /// Copies whole words of one allocation, from a place on, to a place in another.
     Copy {
         from: Arc<Allocation>,
+        from_at: usize,
         to: Arc<Allocation>,
+        to_at: usize,
+        len: usize,
     },
     #[cfg(test)]
     Panic,
@@ -68,7 +71,7 @@ impl Command {
     fn uses(&self) -> Vec<(&Arc<Allocation>, Use)> {
         match self {
             Self::Dispatch(dispatch) => dispatch.uses(),
-            Self::Copy { from, to } => vec![(from, Use::Read), (to, Use::Write)],
+            Self::Copy { from, to, .. } => vec![(from, Use::Read), (to, Use::Write)],
             #[cfg(test)]
             Self::Panic => panic!("test command"),
         }
@@ -113,17 +116,23 @@ fn encode(part: &[Command], commands: &ProtocolObject<dyn MTLCommandBuffer>) -> 
                 }
                 launch(&dispatches, commands)?;
             }
-            Command::Copy { from, to } => {
+            Command::Copy {
+                from,
+                from_at,
+                to,
+                to_at,
+                len,
+            } => {
                 let encoder = commands.blitCommandEncoder().ok_or_else(missing)?;
                 // SAFETY: both buffers are as long as the copy, and the part's grants keep other users out until the GPU
                 // has finished.
                 unsafe {
                     encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
                         from.metal(),
-                        0,
+                        from.start() + from_at,
                         to.metal(),
-                        0,
-                        from.padded(),
+                        to.start() + to_at,
+                        *len,
                     );
                 }
                 encoder.endEncoding();
@@ -193,7 +202,10 @@ impl Batch {
         if from.byte_len() > 0 {
             self.steps.push(Step::Run(Command::Copy {
                 from: Arc::clone(&from.0),
+                from_at: 0,
                 to: Arc::clone(&to.0),
+                to_at: 0,
+                len: from.0.padded(),
             }));
         }
         Ok(())
@@ -377,12 +389,12 @@ impl Worker {
         Ok(done)
     }
 
-    /// Access to every allocation the part uses, once for its strongest use, in order of their ids.
+    /// Access to every allocation the part uses, once for its strongest use.
     fn grants(&self, part: &[Command]) -> Vec<Grant> {
         let uses = part.iter().flat_map(Command::uses);
-        strongest(uses.map(|(allocation, mode)| (allocation.id(), allocation, mode)))
-            .map(|(allocation, mode)| Grant::new(Arc::clone(allocation), self.user, mode))
-            .collect()
+        let uses = strongest(uses.map(|(allocation, mode)| (allocation.id(), allocation, mode)));
+        let uses = uses.map(|(allocation, mode)| (Arc::clone(allocation), mode));
+        Grant::all(self.user, uses.collect())
     }
 }
 

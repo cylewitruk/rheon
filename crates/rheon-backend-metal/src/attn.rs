@@ -160,8 +160,15 @@ impl Layer<'_> {
             })
             .chain((rows > 0).then_some((next, rows)))
             .collect();
-        if let [(only, _)] = &parts[..] {
-            return Ok(only.clone());
+        match &parts[..] {
+            [(only, _)] => return Ok(only.clone()),
+            [(first, rows), (second, more)] => {
+                let [bytes, more] = [rows, more].map(|rows| rows * width * dtype.size_bytes());
+                if let Some(both) = first.joined(bytes, second, more) {
+                    return Ok(both);
+                }
+            }
+            _ => {}
         }
         let total: usize = parts.iter().map(|(_, rows)| rows).sum();
         let all = self.scratch(total * width)?;

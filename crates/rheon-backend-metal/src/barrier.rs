@@ -4,11 +4,11 @@ use std::ops::Range;
 
 use crate::access::Use;
 
-/// Bytes of an allocation that a launch uses.
+/// Bytes of a memory that a launch uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Span {
-    /// The allocation's id.
-    pub allocation: u64,
+    /// The memory's id.
+    pub memory: u64,
     /// The bytes. A kernel stays within them.
     pub bytes: Range<usize>,
     /// What it does with them.
@@ -20,7 +20,7 @@ impl Span {
     fn conflicts(&self, other: &Self) -> bool {
         let start = self.bytes.start.max(other.bytes.start);
         let overlaps = start < self.bytes.end.min(other.bytes.end);
-        self.allocation == other.allocation && overlaps && self.mode.max(other.mode) == Use::Write
+        self.memory == other.memory && overlaps && self.mode.max(other.mode) == Use::Write
     }
 }
 
@@ -49,9 +49,9 @@ mod tests {
         Use::{self, Read, Write},
     };
 
-    fn span(allocation: u64, bytes: Range<usize>, mode: Use) -> Span {
+    fn span(memory: u64, bytes: Range<usize>, mode: Use) -> Span {
         Span {
-            allocation,
+            memory,
             bytes,
             mode,
         }
@@ -163,9 +163,7 @@ mod tests {
                         .flat_map(|a| launches[at].iter().map(move |b| (a, b)))
                         .any(|(a, b)| {
                             let common = a.bytes.clone().any(|byte| b.bytes.contains(&byte));
-                            a.allocation == b.allocation
-                                && common
-                                && (a.mode, b.mode) != (Read, Read)
+                            a.memory == b.memory && common && (a.mode, b.mode) != (Read, Read)
                         });
                     assert!(!depends, "{before} and {at} of {launches:?}");
                 }

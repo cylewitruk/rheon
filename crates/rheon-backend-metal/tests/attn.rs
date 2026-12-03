@@ -7,8 +7,8 @@ use std::{assert_matches, ops::Range};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_metal::{Backend, Buffer, Matrix};
 use rheon_core::{
-    Backend as _, Completion as _, DType, Dense, DenseMatrix, Error, QuantFormat, Queue as _,
-    TensorDesc, TensorView,
+    Backend as _, BufferWriter as _, Completion as _, DType, Dense, DenseMatrix, DeviceBuffer as _,
+    Error, Frozen, QuantFormat, Queue as _, TensorDesc, TensorView,
     WeightArithmetic::{self, Rounded},
 };
 use rheon_layers_attn::{
@@ -254,6 +254,20 @@ fn layer<Q: QuantFormat, B: LatentAttention<Q>>(
     steps: &[Step],
     read: impl Fn(&B::Buffer) -> Vec<u8>,
 ) -> Result<(Vec<u8>, Vec<[Held; 4]>), Error> {
+    layer_in(backend, params, weights, arithmetic, steps, read, false)
+}
+
+/// The same, where a sequence's latents, and its pooled keys, are in one memory, and the step's are behind them.
+#[expect(clippy::too_many_lines, reason = "a call's operands in order")]
+fn layer_in<Q: QuantFormat, B: LatentAttention<Q>>(
+    backend: &B,
+    params: &LatentParams,
+    weights: &LatentWeights<B::Matrix, B>,
+    arithmetic: &LatentArithmetic,
+    steps: &[Step],
+    read: impl Fn(&B::Buffer) -> Vec<u8>,
+    in_place: bool,
+) -> Result<(Vec<u8>, Vec<[Held; 4]>), Error> {
     let (dtype, size) = (params.dtype, params.dtype.size_bytes());
     let dim = params.index.map_or(1, |index| index.dim);
     let widths = [params.latent, dim, dim, dim];
@@ -270,34 +284,70 @@ fn layer<Q: QuantFormat, B: LatentAttention<Q>>(
         .map(|step| {
             let parts = step.cache.0.iter().zip(widths);
             parts
-                .map(|(parts, width)| parts.iter().map(|h| upload(width, &h.bytes)).collect())
+                .enumerate()
+                .map(|(part, (parts, width))| {
+                    if !in_place || part == 1 || part == 2 {
+                        let own = parts.iter().map(|h| Frozen::new(upload(width, &h.bytes)));
+                        return own.collect();
+                    }
+                    let row = width * size;
+                    let rows = parts
+                        .iter()
+                        .map(|h| &h.bytes[h.start * row..(h.start + h.rows) * row]);
+                    let rows = rows.collect::<Vec<_>>().concat();
+                    if rows.is_empty() {
+                        return Vec::new();
+                    }
+                    let desc = TensorDesc::new(DType::U8, [rows.len()]);
+                    let mut all = backend.alloc_with_room(&desc, 100 * row).unwrap();
+                    all.writer().write(0, &rows).unwrap();
+                    vec![backend.freeze(None, all, rows.len()).unwrap()]
+                })
                 .collect()
         })
         .collect();
     let mut sizes = Vec::new();
     let mut next = Vec::new();
-    for step in steps {
+    for (at, step) in steps.iter().enumerate() {
         let rows: usize = step.chunks.iter().map(|chunk| chunk.rows).sum();
         let start: usize = step.cache.0[0].iter().map(|held| held.rows).sum();
         let completed = params.index.map_or(0, |index| index.completed(start, rows));
         sizes.push([rows, rows, rows, completed]);
+        let behind = |part: usize, width: usize, rows: usize| match &held[at][part][..] {
+            [before] if in_place && rows > 0 => {
+                let desc = TensorDesc::new(dtype, [rows, width]);
+                let next = backend.alloc_after(before, &desc).unwrap();
+                let mut next = next.expect("room, for rows of whole words");
+                let bytes = vec![0xee; desc.byte_len()];
+                next.writer().write(0, &bytes).unwrap();
+                next
+            }
+            _ => noise(width, rows),
+        };
         next.push([
-            noise(widths[0], rows),
+            behind(0, widths[0], rows),
             noise(dim, rows),
             noise(dim, rows),
-            noise(dim, completed),
+            behind(3, dim, completed),
         ]);
     }
     let cached = |step: usize, part: usize| -> Vec<CacheRows<'_, B>> {
-        held[step][part]
-            .iter()
-            .zip(&steps[step].cache.0[part])
-            .map(|(buffer, held)| CacheRows {
-                buffer,
-                start: held.start,
-                rows: held.rows,
-            })
-            .collect()
+        let parts = &steps[step].cache.0[part];
+        if let ([all], true) = (&held[step][part][..], in_place && (part == 0 || part == 3)) {
+            let rows = parts.iter().map(|held| held.rows).sum();
+            return vec![CacheRows {
+                buffer: all,
+                start: 0,
+                rows,
+            }];
+        }
+        let buffers = held[step][part].iter().zip(parts);
+        let rows = buffers.map(|(buffer, held)| CacheRows {
+            buffer: &**buffer,
+            start: held.start,
+            rows: held.rows,
+        });
+        rows.collect()
     };
     let mut states: Vec<_> = next
         .iter_mut()
@@ -463,6 +513,39 @@ fn how_a_cache_is_cut_changes_nothing() {
                 }
                 let (got, left) = metal(&backend, &case, &[step(&case, rows, fewer)]);
                 assert_eq!((&got, &left), (&want, &next), "{}, {n}", case.name);
+            }
+        }
+    }
+}
+
+/// The same bytes where a sequence's rows are together, and the step's behind them, as where they're copied next to each other.
+#[test]
+fn rows_that_stay_where_they_are_change_nothing() {
+    let backend = Backend::new().unwrap();
+    let file = open();
+    for at in 0..LAYERS.len() {
+        let case = Layer::new(&file, at);
+        let weights = case.weights(&backend);
+        let arithmetic = LatentArithmetic::default();
+        let row = case.params.latent * case.params.dtype.size_bytes();
+        for n in [1, 3, case.rows / 2, case.rows - 1] {
+            for rows in [1, case.rows - n] {
+                let steps = [step(&case, n..n + rows, case.cached(n))];
+                let run = |in_place| {
+                    let read = Buffer::to_bytes;
+                    layer_in::<Affine, _>(
+                        &backend,
+                        &case.params,
+                        &weights,
+                        &arithmetic,
+                        &steps,
+                        read,
+                        in_place,
+                    )
+                    .unwrap()
+                };
+                assert!(row.is_multiple_of(4));
+                assert!(run(true) == run(false), "{}, {n}, {rows}", case.name);
             }
         }
     }
