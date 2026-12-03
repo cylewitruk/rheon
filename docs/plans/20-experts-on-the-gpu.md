@@ -49,10 +49,27 @@ The same chain, with all experts loaded. 12 rounds, four in each of three proces
 | The same, after each layer | 4.57 | 1.05 |
 | No stops, with known picks | 4.30 | 0.98 |
 
-- **Done, for this chain:** at most 1.05 was asked for. It submits without the [limit](#in-the-code) of three. With it, it's to be measured.
+- **Done, for this chain:** at most 1.05 was asked for. With at most three submissions under way, it takes as long (4.48 and 4.48 ms).
 - **Not like the last row:** there, experts didn't wait for their router, which takes 80 µs by itself.
 - **Ordering picks once per row,** not for each value, took off about 11 µs per layer.
 - **Telling the GPU of 288 buffers per submission** costs nothing that shows: with the buffers kept ready instead, it took as long. So a table of addresses is what is used, not slots in large buffers.
+
+### Way 2, as built
+
+The same chain, rounds and answers. Each layer has a list of 120 other experts, and of as many of the 8 picked ones as the first column says. Lists' tables were made before. The second half has a sleep of 2.4 ms in each layer with a missing expert, as a stand-in for a load.
+
+| Picked ones on the list | ms | Time ÷ today's | With waits, ms | Time ÷ today's |
+| ---- | ---- | ---- | ---- | ---- |
+| Today | 6.13 | 1 | 49.11 | 1 |
+| None | 6.17 | 0.999 (0.982 to 1.016) | 49.00 | 1.003 (0.994 to 1.012) |
+| 2 | 4.64 | 0.756 (0.752 to 0.760) | | |
+| 4 | 4.64 | 0.756 (0.753 to 0.759) | 42.54 | 0.871 (0.857 to 0.884) |
+| 6 | 4.61 | 0.752 (0.750 to 0.754) | 40.48 | 0.826 (0.816 to 0.836) |
+| All 8 | 4.44 | 0.733 (0.724 to 0.742) | | |
+
+- **Nothing is lost that shows** if none of the picked ones are on the list.
+- **Two on the list are worth nearly as much as all,** without loads: the GPU is kept busy.
+- **Not measured:** real loads, long prompts, what `OnDemand::kept` costs, and whole models.
 
 ### Metal's loading queue
 
@@ -229,7 +246,7 @@ Planted mistakes, **on hosted CI only**: the bound of an id is left out, a list 
 | 0b | Batches don't wait for what is done | CPU, then a free GPU |
 | 1 | Lists; `Resident`; `RunsRouted` on the CPU; failure tests | Done |
 | 2 | Way 1 on Metal, and GLM-5 | Done |
-| 3 | Way 2, with lists from the kept group | A free GPU |
+| 3 | Way 2, with lists from the kept group | Done |
 | 4 | The chain again: layers per submission, long prompts, missing experts | A free host |
 | 5 | Going on before it's known, only after its own numbers | A free host |
 
