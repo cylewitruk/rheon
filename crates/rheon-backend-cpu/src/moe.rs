@@ -9,9 +9,9 @@ use rheon_core::{
 };
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
-    ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouted, MoeRouter,
-    PickRows, RouterParams, RouterWeights, Swiglu, check_experts, check_list, check_routed,
-    check_router, swiglu_record,
+    ExactMoe, ExactMoeRouted, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouted,
+    MoeRouter, PickRows, RouterParams, RouterWeights, Swiglu, check_experts, check_list,
+    check_routed, check_router, swiglu_record,
 };
 
 use crate::{
@@ -225,6 +225,11 @@ impl Routed {
         }
         t.write(&self.out, &out)
     }
+}
+
+impl<Q: QuantFormat<Layout: base::Stored>> ExactMoeRouted<Swiglu, Q> for Backend where
+    Self: ExactMoe<Swiglu, Q>
+{
 }
 
 impl<Q: QuantFormat<Layout: base::Stored>> MoeRouted<Swiglu, Q> for Backend {

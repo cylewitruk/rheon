@@ -4,16 +4,19 @@
 use std::{
     assert_matches,
     cell::Cell,
+    num::NonZeroUsize,
     panic::{self, AssertUnwindSafe},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
     },
+    thread,
+    time::Duration,
 };
 
 use rheon_backend_cpu::{Backend, Buffer, Completion, Queue};
 use rheon_core::{
-    Backend as _, Batch as _, Commit, Completion as _, Cut, Error, Queue as _, Result,
+    Backend as _, Batch as _, Commit, Completion as _, Cut, Error, Queue as _, QueueId, Result,
     SequenceState, Signal as _, Step,
     ir::{Bindings, Block, Lane, Stage, StateUse, StepPlan, StepShape, ValueKind},
     lower::{Lower, LowerCx},
@@ -495,6 +498,83 @@ fn a_step_that_goes_on_fails_if_any_segment_does() {
     assert_eq!(seq.position(), 1);
 }
 
+/// What goes on without a wait depends on the queue's order.
+#[test]
+fn a_step_that_goes_on_stays_in_its_queue() {
+    let (first, second) = (queue(), queue());
+    let mut seq = Sequence::new(Kv::default());
+    let plan = plan(1);
+    let (signal, gate) = gate();
+    let step = submitted(&first, &mut seq, &plan, &Gates::new([gate]));
+    assert_matches!(step.submit(&second), Err(Error::InvalidConfig(_)));
+    signal.complete(Ok(()));
+    while seq.is_busy() {
+        thread::yield_now();
+    }
+    assert_eq!((seq.position(), pages(&seq)), (0, 0));
+}
+
+/// The host sees nothing of a segment that succeeds after one that fails.
+#[test]
+fn nobody_lands_after_a_segment_that_failed() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let plan = plan_with(1, 3);
+    let (signal, gate) = gate();
+    signal.complete(Err(Error::Backend("first".into())));
+    let mut step = Step::new(&queue);
+    step.stage(&mut seq, 1).unwrap();
+    let outcome = step.encode_segmented(
+        &queue,
+        &plan,
+        &Gates::new([gate]),
+        &mut Bindings::new(&plan),
+        &[&seq],
+        &[Cut::Submit(1), Cut::Land(2)],
+        |_, _| panic!("nobody lands"),
+    );
+    assert_matches!(outcome, Err(Error::Upstream(_)));
+    assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
+    assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
+}
+
+/// The host waits for the oldest segment once as many are under way as may be.
+#[test]
+fn a_step_goes_on_only_so_far_ahead() {
+    for (most, ends) in [(1, 2), (2, 1), (3, 0)] {
+        let queue = queue();
+        let mut seq = Sequence::new(Kv::default());
+        let plan = plan_with(1, 4);
+        let (signals, gates): (Vec<_>, Vec<_>) = (0..4).map(|_| gate()).unzip();
+        let resolved = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for signal in signals {
+                    thread::sleep(Duration::from_millis(20));
+                    resolved.fetch_add(1, AtomicOrdering::SeqCst);
+                    signal.complete(Ok(()));
+                }
+            });
+            let mut step = Step::new(&queue);
+            step.run_ahead(NonZeroUsize::new(most).unwrap());
+            step.stage(&mut seq, 1).unwrap();
+            step.encode_segmented(
+                &queue,
+                &plan,
+                &Gates::new(gates),
+                &mut Bindings::new(&plan),
+                &[&seq],
+                &[1, 2, 3].map(Cut::Submit),
+                |_, _| panic!("nobody lands here"),
+            )
+            .unwrap();
+            assert!(resolved.load(AtomicOrdering::SeqCst) >= ends, "{most}");
+            let running = step.submit(&queue).unwrap();
+            running.finish(&mut [&mut seq], &[1]).unwrap();
+        });
+    }
+}
+
 /// What was committed keeps the step's pages, also if the step is dropped.
 #[test]
 fn a_dropped_step_that_goes_on_stays_busy_until_its_segments_end() {
@@ -506,7 +586,7 @@ fn a_dropped_step_that_goes_on_stays_busy_until_its_segments_end() {
     assert!(seq.is_busy());
     signal.complete(Ok(()));
     while seq.is_busy() {
-        std::thread::yield_now();
+        thread::yield_now();
     }
     assert_eq!((seq.position(), pages(&seq)), (0, 0));
 }
@@ -664,6 +744,10 @@ struct PanicsOnCommit {
 }
 
 impl rheon_core::Queue<Backend> for PanicsOnCommit {
+    fn id(&self) -> QueueId {
+        self.inner.id()
+    }
+
     fn batch(&self) -> rheon_backend_cpu::Batch {
         self.inner.batch()
     }
@@ -723,6 +807,10 @@ struct OneSlot {
 }
 
 impl rheon_core::Queue<Backend> for OneSlot {
+    fn id(&self) -> QueueId {
+        self.inner.id()
+    }
+
     fn batch(&self) -> rheon_backend_cpu::Batch {
         assert_eq!(
             self.open.fetch_add(1, AtomicOrdering::Relaxed),

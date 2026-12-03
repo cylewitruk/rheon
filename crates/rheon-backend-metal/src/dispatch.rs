@@ -83,10 +83,13 @@ impl Found {
         let mut resources: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = held
             .map(|grant| NonNull::from(ProtocolObject::from_ref(grant.allocation().metal())))
             .collect();
-        let Some(first) = resources.first_mut() else {
+        if resources.is_empty() {
+            return;
+        }
+        // All of them, not only the first.
+        let Some(first) = NonNull::new(resources.as_mut_ptr()) else {
             return;
         };
-        let first = NonNull::from(first);
         // SAFETY: as many resources as are counted, which the grants keep.
         unsafe {
             encoder.useResources_count_usage(first, self.held.len(), MTLResourceUsage::Read);

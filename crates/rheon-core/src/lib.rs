@@ -27,7 +27,7 @@ pub use arch::{Architecture, Commit, SequenceState};
 pub use arithmetic::{Profile, RecordArithmetic, WeightArithmetic};
 pub use backend::{
     Backend, Batch, BatchId, BufferId, BufferWriter, CacheRows, Completion, DeviceBuffer, Queue,
-    Signal,
+    QueueId, Signal,
 };
 pub use dtype::DType;
 pub use engine::{EngineApi, TokenId};

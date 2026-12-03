@@ -16,7 +16,7 @@ pub trait MoeRouted<K: Expert, Q: QuantFormat>: MoeCombine {
     type List: Send + Sync + 'static;
 
     /// A list of a layer's loaded experts, of `count` that there are. An expert without a lease isn't on it. Fails if one isn't
-    /// loaded.
+    /// loaded, but not if one isn't [taken](Self::takes).
     fn list(
         &self,
         params: &K::Params,
@@ -30,7 +30,8 @@ pub trait MoeRouted<K: Expert, Q: QuantFormat>: MoeCombine {
 
     /// Encodes what [`MoeBlock::moe_block`](crate::MoeBlock::moe_block) does, with the same bytes, for the route that
     /// [`MoeRouter::route`](crate::MoeRouter::route) wrote to `picks` with `router`. The batch holds `list`. It fails if a pick isn't on
-    /// the list, and then `out` holds anything.
+    /// the list. Then `out` holds anything, and commands after this may have run on it: they may write only what nobody reads if the batch
+    /// fails.
     #[expect(clippy::too_many_arguments, reason = "the operands of a block")]
     fn moe_routed(
         &self,
@@ -44,6 +45,10 @@ pub trait MoeRouted<K: Expert, Q: QuantFormat>: MoeCombine {
         out: &mut Self::Buffer,
     ) -> Result<()>;
 }
+
+/// The claim that a backend's [`MoeRouted`] gives what its [`MoeBlock`](crate::MoeBlock) does, byte for byte, for which it claims
+/// [`ExactMoe`]. Tests prove it; the trait records it.
+pub trait ExactMoeRouted<K: Expert, Q: QuantFormat>: MoeRouted<K, Q> + ExactMoe<K, Q> {}
 
 /// Checks the experts of a [`MoeRouted::list`] call, and returns them by their number: they are of one layer, each once, loaded, and
 /// their leases hold their records.
@@ -214,7 +219,7 @@ where
 
 impl<B, X, R> ExactRouted<B, X, R> for Lists<B, X>
 where
-    B: MoeRouted<X::Kind, X::Quant> + ExactMoe<X::Kind, X::Quant>,
+    B: ExactMoeRouted<X::Kind, X::Quant>,
     X: Experts<By = Own>,
     R: DeviceRoutes<B>,
 {

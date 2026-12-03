@@ -1921,7 +1921,11 @@ fn experts_that_the_gpu_finds_are_those_of_a_route_on_the_host() {
             let x = stack.inputs(rows);
             let x = view(stack.params.dtype, rows, &x);
             let answers = ORDERS.map(|order| {
-                let route = three_each(rows, order);
+                let mut route = three_each(rows, order);
+                if rows > 100 {
+                    route.rows[7].weights[1] = f32::NAN;
+                    route.rows[8].weights[0] = f32::INFINITY;
+                }
                 let (picks, x_) = (written(&backend, &route), backend.upload(&x).unwrap());
                 let router = stack.router(3, order);
                 let got = run(&backend, &stack.params.rows(rows), 0xee, |batch, out| {
@@ -2016,6 +2020,94 @@ fn picks_of_experts_that_are_not_listed_fail_their_batch() {
             assert_eq!(out.to_bytes(), want.to_bytes());
         }
     }
+}
+
+/// Also with other work after it in the same batch.
+#[test]
+fn a_batch_with_a_missing_pick_fails_whatever_follows() {
+    let backend = Backend::new().unwrap();
+    let stack = Stack::made(4, 64, DType::BF16);
+    let store = stack.resident(&backend, &[0, 1]);
+    let list = stack.list(&backend, store.stay(0).unwrap());
+    let x = stack.inputs(1);
+    let x = backend.upload(&view(DType::BF16, 1, &x)).unwrap();
+    let queue = backend.new_queue().unwrap();
+    for (id, fails) in [(2, true), (1, false)] {
+        let picks = written(&backend, &one_each(&[id]));
+        let [mut out, mut copy] = [(); 2].map(|()| backend.alloc(&stack.params.rows(1)).unwrap());
+        let mut batch = queue.batch();
+        let router = stack.router(1, CombineOrder::Pick);
+        stack
+            .routed(&backend, &mut batch, &list, &router, [&picks, &x], &mut out)
+            .unwrap();
+        batch.copy(&out, &mut copy).unwrap();
+        assert_eq!(queue.commit(batch).wait_host().is_err(), fails);
+    }
+}
+
+/// Two queues read a list's experts, which stay until both are done.
+#[test]
+fn a_list_in_two_queues_holds_its_experts_for_both() {
+    let backend = Backend::new().unwrap();
+    let stack = Stack::made(4, 64, DType::BF16);
+    let mut reader = MemoryReader::new();
+    let records = (0..).zip(stack.records.iter().cloned());
+    reader.add(0, &stack.layout, records).unwrap();
+    let store = OnDemand::new(Arc::new(backend.clone()), 2, reader).unwrap();
+    let ask = |ids: &[u16]| store.request(0, ids, Priority::Demand);
+    let list = stack.list(&backend, ask(&[0, 1]).unwrap());
+    let x = stack.inputs(1);
+    let x = backend.upload(&view(DType::BF16, 1, &x)).unwrap();
+    let picks = written(&backend, &one_each(&[1]));
+    let router = stack.router(1, CombineOrder::Pick);
+    let queues = [(); 2].map(|()| backend.new_queue().unwrap());
+    let runs = queues.each_ref().map(|queue| {
+        let (gate, opened) = backend.host_completion().unwrap();
+        let mut out = backend.alloc(&stack.params.rows(1)).unwrap();
+        let mut batch = queue.batch();
+        batch.wait(&opened);
+        stack
+            .routed(&backend, &mut batch, &list, &router, [&picks, &x], &mut out)
+            .unwrap();
+        (gate, queue.commit(batch), out)
+    });
+    drop(list);
+    let mut outs = Vec::new();
+    for (gate, done, out) in runs {
+        assert_matches!(ask(&[2]), Err(Error::Pinned));
+        gate.complete(Ok(()));
+        done.wait_host().unwrap();
+        outs.push(out.to_bytes());
+    }
+    assert_eq!(outs[0], outs[1]);
+    ask(&[2, 3]).unwrap();
+}
+
+/// A layer runs by a route on the host if an expert, picked or not, isn't one that the GPU can find.
+#[test]
+fn an_expert_that_is_not_supported_leaves_its_layer_to_the_host() {
+    let backend = Backend::new().unwrap();
+    let params = params(DType::BF16, 128, 256, None);
+    let quantized = |scales| AffineLayout::Quantized {
+        params: AffineParams::new(4, 64).unwrap(),
+        scales,
+    };
+    let layout = |scales| {
+        let shapes = swiglu_shapes(&params);
+        RecordLayout::new(shapes.map(|[r, c]| (r, c, quantized(scales)))).unwrap()
+    };
+    // The same size, so one store's slots hold both.
+    let [own, other] = [DType::BF16, DType::F16].map(layout);
+    let mut reader = MemoryReader::new();
+    reader.add(0, &other, [(0, vec![0; other.size()])]).unwrap();
+    let store = Resident::load(&backend, &reader, [key(0)]).unwrap();
+    let list = |records: &RecordLayout<AffineLayout>| {
+        let leases = store.stay(0).unwrap();
+        let list = MoeRouted::<Swiglu, Affine>::list(&backend, &params, records, 1, leases);
+        MoeRouted::<Swiglu, Affine>::takes(&backend, &list.unwrap(), &choices(Stored))
+    };
+    assert!(list(&own));
+    assert!(!list(&other));
 }
 
 /// Until the GPU is done, though the list is gone.

@@ -25,7 +25,7 @@ use std::{
 };
 
 use rheon_core::{
-    BatchId, Error, Lease, Result, TensorDesc, TensorView,
+    BatchId, Error, Lease, QueueId, Result, TensorDesc, TensorView,
     backend::{self, DeviceBuffer as _},
     host::Outcome,
 };
@@ -353,6 +353,7 @@ impl backend::Batch<Backend> for Batch {
 /// In-order queue backed by a worker thread.
 #[derive(Debug)]
 pub struct Queue {
+    id: QueueId,
     submit: mpsc::Sender<(Batch, Signal)>,
 }
 
@@ -372,11 +373,18 @@ impl Queue {
                     done.resolve(outcome);
                 }
             })?;
-        Ok(Self { submit })
+        Ok(Self {
+            id: QueueId::unique(),
+            submit,
+        })
     }
 }
 
 impl backend::Queue<Backend> for Queue {
+    fn id(&self) -> QueueId {
+        self.id
+    }
+
     fn batch(&self) -> Batch {
         Batch {
             id: BatchId::unique(),

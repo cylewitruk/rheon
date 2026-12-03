@@ -140,7 +140,8 @@ impl<B: MoeRouter> Routes<B> for Fused {
     }
 }
 
-/// A way to route whose route on the device is what [`MoeRouter::route`] writes.
+/// A way to route whose route on the device is what [`MoeRouter::route`] writes, and which [lands](Routes::land) what that says: the same
+/// experts, weights and order.
 pub trait DeviceRoutes<B: Backend>: Routes<B> {
     /// The settings of that.
     fn router(params: &Self::Params) -> &RouterParams;

@@ -23,7 +23,9 @@ pub use route::{
     Parted, PartedParams, PartedWeights, Pick, Raw, RouteSteps, Routes, Score, Sigmoid, Softmax,
     SoftmaxOfPicks, SqrtSoftplus, Table, Weigh,
 };
-pub use routed::{ExactRouted, Lists, MoeRouted, OnHost, RunsRouted, check_list, check_routed};
+pub use routed::{
+    ExactMoeRouted, ExactRouted, Lists, MoeRouted, OnHost, RunsRouted, check_list, check_routed,
+};
 
 use rheon_core::{
     Activations, Backend, Batch as _, CombineOrder, DType, DeviceBuffer as _, Error, Expert,

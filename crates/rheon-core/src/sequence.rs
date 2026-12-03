@@ -18,6 +18,7 @@
 
 use std::{
     fmt, mem,
+    num::NonZeroUsize,
     ops::Range,
     sync::{
         Arc, Mutex, PoisonError,
@@ -26,7 +27,7 @@ use std::{
 };
 
 use crate::{
-    Backend, Batch as _, BatchId, BufferId, Commit, Completion, Error, Queue, Result,
+    Backend, Batch as _, BatchId, BufferId, Commit, Completion, Error, Queue, QueueId, Result,
     SequenceState,
     ir::{Bindings, Effect, StateUse, StepPlan, StepShape},
     lower::{self, Lower},
@@ -213,6 +214,10 @@ pub struct Step<S: SequenceState, B: Backend> {
     staged: Vec<Staged<S, B>>,
     /// Completions of the segments committed so far.
     segments: Vec<B::Completion>,
+    /// How many of them nothing has waited for, all in this queue.
+    ahead: (usize, Option<QueueId>),
+    /// The most that may be.
+    most_ahead: usize,
     /// Whether a plan that writes states was encoded.
     writes: bool,
 }
@@ -228,6 +233,9 @@ enum StepState {
     /// Encoding failed after it started.
     Poisoned,
 }
+
+/// How many segments may follow each other without the host, unless a step says otherwise: enough to keep a device busy.
+const MOST_AHEAD: usize = 3;
 
 /// Where a step ends a segment, by the stage that the next one begins with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -274,8 +282,15 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             state: StepState::Staging,
             staged: Vec::new(),
             segments: Vec::new(),
+            ahead: (0, None),
+            most_ahead: MOST_AHEAD,
             writes: false,
         }
+    }
+
+    /// How many segments that end in a [`Cut::Submit`] may be under way: 3, unless this says otherwise. Each keeps its scratch memory.
+    pub const fn run_ahead(&mut self, most: NonZeroUsize) {
+        self.most_ahead = most.get();
     }
 
     /// The batch, for encoding work outside a plan. Replacing it makes encoding and submission fail. Fails
@@ -337,7 +352,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
     /// Preflight and failures behave as in [`encode`](Self::encode); a failure after the first commit
     /// poisons the step, whose committed segments then keep the staged pages alive until they resolve.
     ///
-    /// All segments have to go to the same queue, also the last one, which [`submit`](Self::submit) commits.
+    /// After a [`Cut::Submit`], the rest has to go to the same queue, also the last segment, which [`submit`](Self::submit) commits.
     #[expect(
         clippy::too_many_arguments,
         reason = "one call keeps plan, lowerers and bindings together"
@@ -361,11 +376,18 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             let done = self.commit_segment(queue)?;
             match cut {
                 Cut::Land(_) => {
+                    // It may have succeeded on what a segment before it left behind.
+                    self.wait_ahead(1)?;
                     // No batch is open while the host works at the boundary, so it can use the queue itself.
                     at_boundary(&done, values)?;
                     self.continue_after(queue, Some(&done));
+                    self.ahead = (0, None);
                 }
-                Cut::Submit(_) => self.continue_after(queue, None),
+                Cut::Submit(_) => {
+                    self.wait_ahead(self.most_ahead)?;
+                    self.continue_after(queue, None);
+                    self.ahead.1 = Some(queue.id());
+                }
             }
             start = end;
         }
@@ -453,7 +475,17 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         let batch = self.take_batch()?;
         let done = queue.commit(batch);
         self.segments.push(done.clone());
+        self.ahead.0 += 1;
         Ok(done)
+    }
+
+    /// Waits until all but the last `most` segments have succeeded.
+    fn wait_ahead(&mut self, most: usize) -> Result<()> {
+        while self.ahead.0 > most {
+            self.segments[self.segments.len() - self.ahead.0].wait_host()?;
+            self.ahead.0 -= 1;
+        }
+        Ok(())
     }
 
     /// Opens the batch that continues the step, waiting on segment `done` if there is one.
@@ -478,6 +510,11 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
                 return Err(Error::InvalidConfig("step failed to encode".into()));
             }
             StepState::Staging | StepState::Encoded => {}
+        }
+        if self.ahead.1.is_some_and(|id| id != queue.id()) {
+            return Err(Error::InvalidConfig(
+                "a segment in another queue than the one it follows".into(),
+            ));
         }
         let batch = self.take_batch()?;
         // Commit before taking the earlier segments: if committing unwinds, dropping the step still

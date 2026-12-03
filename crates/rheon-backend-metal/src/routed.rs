@@ -3,11 +3,14 @@
 use std::sync::Arc;
 
 use rheon_core::{
-    Batch as _, CombineOrder, Error, Lease, QuantFormat, RecordArithmetic, Records, Result,
+    Batch as _, CombineOrder, Dense, Error, Lease, QuantFormat, RecordArithmetic, Records, Result,
     WeightArithmetic, backend::Backend as _,
 };
 use rheon_layers_ffn::SwigluParams;
-use rheon_layers_moe::{MoeRouted, RouterParams, Swiglu, check_list, check_routed, swiglu_record};
+use rheon_layers_moe::{
+    ExactMoeRouted, MoeRouted, RouterParams, Swiglu, check_list, check_routed, swiglu_record,
+};
+use rheon_quant_mlx::Affine;
 
 use crate::{
     Backend, Batch, Buffer,
@@ -29,6 +32,10 @@ pub struct List {
     found: Arc<Found>,
 }
 
+impl ExactMoeRouted<Swiglu, Dense> for Backend {}
+
+impl ExactMoeRouted<Swiglu, Affine> for Backend {}
+
 /// With the stored weights of quantized matrices that are alike.
 impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
     type List = List;
@@ -49,7 +56,11 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
                 .map(|m| (m.layout).matrix([m.rows, m.cols], &m.parts, &lease.buffer().0));
             Ok(Some([gate?, up?, down?]))
         });
-        let matrices = matrices.collect::<Result<Vec<_>>>()?;
+        // What isn't supported runs, or fails, by a route on the host, if it's picked at all.
+        let matrices = match matrices.collect::<Result<Vec<_>>>() {
+            Err(Error::Unsupported(_)) => Vec::new(),
+            matrices => matrices?,
+        };
         let places = [0, 1, 2].map(|at| {
             let of = matrices
                 .iter()
@@ -94,9 +105,6 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
         let Some([gates, ups, downs]) = list.places.as_ref().filter(|_| taken) else {
             return Err(Error::Unsupported("these experts by a route on the GPU"));
         };
-        if rows == 0 {
-            return Ok(());
-        }
         let too_large = || Error::Unsupported("as many picks on Metal");
         let total = rows.checked_mul(router.top).ok_or_else(too_large)?;
         let picks = Picks {

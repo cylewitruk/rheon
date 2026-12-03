@@ -81,12 +81,26 @@ pub trait BufferWriter: fmt::Debug + Send + 'static {
 
 /// An in-order command queue. Batches run in commit order; committing never blocks the caller.
 pub trait Queue<B: Backend>: Send + Sync {
+    /// This queue's identity.
+    fn id(&self) -> QueueId;
     /// Opens an empty batch.
     fn batch(&self) -> B::Batch;
     /// Commits `batch`. The returned completion fails if an awaited completion or a command failed, in which
-    /// case the batch's remaining commands are skipped and their outputs are left untouched. It also fails,
+    /// case the batch's remaining commands are skipped and their outputs are left untouched, unless the operation says otherwise. It also fails,
     /// rather than staying unresolved, if the queue stops or a command panics.
     fn commit(&self, batch: B::Batch) -> B::Completion;
+}
+
+/// Identity of one queue, assigned by the backend when the queue is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QueueId(u64);
+
+impl QueueId {
+    /// A fresh id, distinct from every other in this process.
+    pub fn unique() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 /// Identity of one batch, assigned by the backend when the batch is opened.

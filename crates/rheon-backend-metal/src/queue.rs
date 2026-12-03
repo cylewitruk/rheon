@@ -20,7 +20,7 @@ use objc2_metal::{
     MTLDispatchType,
 };
 use rheon_core::{
-    BatchId, Error, Lease, Result,
+    BatchId, Error, Lease, QueueId, Result,
     backend::{self, Completion as _, DeviceBuffer as _},
     host::Outcome,
 };
@@ -233,6 +233,7 @@ type Times = Arc<Mutex<HashMap<BatchId, Vec<Option<[f64; 2]>>>>>;
 /// In-order queue: a Metal command queue, and a worker thread that submits to it.
 #[derive(Debug)]
 pub struct Queue {
+    id: QueueId,
     submit: mpsc::Sender<Job>,
     order: Arc<Order<Leases>>,
     times: Option<Times>,
@@ -281,6 +282,7 @@ pub fn spawn(device: &ProtocolObject<dyn MTLDevice>, ready: &Ready, notes: bool)
             }
         })?;
     Ok(Queue {
+        id: QueueId::unique(),
         submit,
         order: Order::new(),
         times,
@@ -288,6 +290,10 @@ pub fn spawn(device: &ProtocolObject<dyn MTLDevice>, ready: &Ready, notes: bool)
 }
 
 impl backend::Queue<Backend> for Queue {
+    fn id(&self) -> QueueId {
+        self.id
+    }
+
     fn batch(&self) -> Batch {
         Batch {
             id: BatchId::unique(),
@@ -399,12 +405,25 @@ struct Held {
 
 impl Held {
     fn new(part: &[Command], grants: Vec<Grant>) -> Self {
-        let launches = part.iter().filter_map(Command::dispatch);
-        let (found, flags): (Vec<_>, Vec<_>) = launches.map(Dispatch::after).unzip();
+        let (mut all_found, mut flags) = (Vec::<Arc<Found>>::new(), Vec::new());
+        for (found, flag) in part
+            .iter()
+            .filter_map(Command::dispatch)
+            .map(Dispatch::after)
+        {
+            // A layer's launches follow each other.
+            let is_last = |found: &Arc<Found>| {
+                all_found
+                    .last()
+                    .is_some_and(|last| Arc::ptr_eq(last, found))
+            };
+            all_found.extend(found.filter(|found| !is_last(found)).cloned());
+            flags.extend(flag.cloned());
+        }
         Self {
             grants,
-            found: found.into_iter().flatten().cloned().collect(),
-            flags: flags.into_iter().flatten().cloned().collect(),
+            found: all_found,
+            flags,
         }
     }
 
