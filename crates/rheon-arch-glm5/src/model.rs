@@ -1,12 +1,12 @@
 //! Weights, step plans and their lowering.
 
-use std::{marker::PhantomData, sync::Arc};
+use std::{marker::PhantomData, ops::Deref, sync::Arc};
 
 use rheon_core::{
     Architecture, Backend, Completion as _, DType, DenseMatrix, Error, ExpertCatalog, ExpertLayout,
     ExpertParams, ExpertStore, Experts, HostMatrix as _, Layout as _, Picks, Priority, Profile,
     QuantFormat, RecordArithmetic, RecordLayout, Records as _, Result, Set, TensorDesc,
-    TensorSource, TensorView, WeightArithmetic,
+    TensorSource, WeightArithmetic,
     capability::ExactOn,
     ir::{
         Bindings, Block, Bound, Effect, Lane, PlanCtx, Stage, StateUse, StepPlan, StepShape,
@@ -17,7 +17,10 @@ use rheon_core::{
 use rheon_layers_attn::{
     Chunk, ExactLatentAttention, IndexWeights, LatentAttention, LatentWeights, Rounding,
 };
-use rheon_layers_base::{Add, Embedding, ExactLinear, Linear};
+use rheon_layers_base::{
+    Add, Embedding, ExactLinear, Linear,
+    load::{self, check_matrix, f32s, values},
+};
 use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
     Best, ExactExperts, ExactRoutes, Fused, MoeCombine, MoeRouter, OfScores, OfScoresParams, Own,
@@ -216,40 +219,17 @@ pub struct RouteBoundary {
 }
 
 /// Reads a checkpoint's tensors onto a backend.
-struct Loader<'a, B, Q, T> {
-    backend: &'a B,
-    format: &'a Q,
-    source: &'a T,
+struct Loader<'a, B, Q, T>(load::Loader<'a, B, Q, T>);
+
+impl<'a, B, Q, T> Deref for Loader<'a, B, Q, T> {
+    type Target = load::Loader<'a, B, Q, T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
-    /// Matrix `name`, which must be `[rows, cols]`.
-    fn matrix(&self, name: &str, rows: usize, cols: usize) -> Result<B::Matrix> {
-        let tensors = self.format.matrix(self.source, name)?;
-        check_matrix(name, tensors.shape(), [rows, cols])?;
-        self.backend.matrix(&tensors)
-    }
-
-    /// Rows of matrix `name`.
-    fn rank(&self, name: &str) -> Result<usize> {
-        Ok(self.format.matrix(self.source, name)?.shape()[0])
-    }
-
-    /// `values` as a buffer of `f32`.
-    fn f32s(&self, values: &[f32]) -> Result<B::Buffer> {
-        f32s(self.backend, values)
-    }
-
-    /// The values of float tensor `name`, which must be `shape`, apart from dimensions of one.
-    fn values(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-        values(self.source, name, shape)
-    }
-
-    /// Float tensor `name`, which must be `shape`, as a buffer of `f32`.
-    fn tensor(&self, name: &str, shape: &[usize]) -> Result<B::Buffer> {
-        self.f32s(&self.values(name, shape)?)
-    }
-
     /// A feed-forward layer. The reference stacks its gate and up into one matrix, if they have one layout.
     fn swiglu(
         &self,
@@ -510,20 +490,6 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
     }
 }
 
-/// `values` as a buffer of `f32`.
-fn f32s<B: Backend>(backend: &B, values: &[f32]) -> Result<B::Buffer> {
-    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let desc = TensorDesc::new(DType::F32, [values.len()]);
-    backend.upload(&TensorView::new(desc, &bytes)?)
-}
-
-/// The values of float tensor `name`, which must be `shape`, apart from dimensions of one.
-fn values(source: &impl TensorSource, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-    let view = source.require(name)?;
-    check_shape(name, &view.desc().shape, shape)?;
-    view.to_f32s()
-}
-
 /// The routed experts of a checkpoint. Reads only its tensors' descriptors.
 pub fn catalog<X: GlmExperts>(
     config: &Config,
@@ -582,11 +548,11 @@ where
                 }
             }
         }
-        let loader = Loader {
+        let loader = Loader(load::Loader {
             backend: &*backend,
             format,
             source,
-        };
+        });
         if config.limits.is_some() {
             loader.covered(&config, &catalog, coverage)?;
         }
@@ -1094,26 +1060,6 @@ where
     }
 }
 
-/// Checks a matrix's rows and columns.
-fn check_matrix(name: &str, got: [usize; 2], want: [usize; 2]) -> Result<()> {
-    if got == want {
-        Ok(())
-    } else {
-        Err(Error::Shape(format!("{name} is {got:?}, not {want:?}")))
-    }
-}
-
-/// Checks the shape of a tensor that will be flattened, apart from dimensions of one.
-fn check_shape(name: &str, got: &[usize], want: &[usize]) -> Result<()> {
-    let squeeze =
-        |shape: &[usize]| -> Vec<usize> { shape.iter().copied().filter(|&n| n != 1).collect() };
-    if squeeze(got) == squeeze(want) {
-        Ok(())
-    } else {
-        Err(Error::Shape(format!("{name} is {got:?}, not {want:?}")))
-    }
-}
-
 /// Where a sequence's `rows` rows after position `start` round, in a step of `shape`. How many sequences share the step
 /// doesn't matter.
 ///
@@ -1151,7 +1097,6 @@ fn mismatch(layer: u16) -> Error {
     Error::InvalidConfig(format!("layer {layer}'s state isn't for its attention"))
 }
 
-/// Appends `block` with fresh outputs.
 /// Each layer's attention writes its own state.
 fn states(block: &Block) -> Vec<StateUse> {
     match block {
@@ -1163,6 +1108,7 @@ fn states(block: &Block) -> Vec<StateUse> {
     }
 }
 
+/// Appends `block` with fresh outputs.
 fn push<B: Backend, const N: usize>(
     plan: &mut StepPlan<B>,
     block: Block,

@@ -9,6 +9,12 @@ pub trait Sources: 'static {
 
     /// Adds the places that the row at `place` reads to `out`, in the order in which it reads them. There is a place after `place`.
     fn reads(params: &Self::Params, place: usize, out: &mut Vec<Range<usize>>);
+
+    /// How many rows through itself a row reads at most, counted from the first one; `None` if there is no limit.
+    fn window(params: &Self::Params) -> Option<NonZeroUsize>;
+
+    /// Whether any row reads itself, or another of its step.
+    fn read_the_step(params: &Self::Params) -> bool;
 }
 
 /// Every row through itself.
@@ -20,6 +26,14 @@ impl Sources for All {
 
     fn reads((): &(), place: usize, out: &mut Vec<Range<usize>>) {
         out.push(0..place + 1);
+    }
+
+    fn window((): &()) -> Option<NonZeroUsize> {
+        None
+    }
+
+    fn read_the_step((): &()) -> bool {
+        true
     }
 }
 
@@ -33,6 +47,15 @@ impl Sources for Window {
     fn reads(&window: &usize, place: usize, out: &mut Vec<Range<usize>>) {
         out.push((place + 1).saturating_sub(window)..place + 1);
     }
+
+    fn window(&window: &usize) -> Option<NonZeroUsize> {
+        // One that reads nothing needs no row either.
+        NonZeroUsize::new(window.max(1))
+    }
+
+    fn read_the_step(&window: &usize) -> bool {
+        window > 0
+    }
 }
 
 /// The rows of its own chunk through itself. A sequence is cut into chunks of one length.
@@ -44,6 +67,14 @@ impl Sources for Chunk {
 
     fn reads(&length: &NonZeroUsize, place: usize, out: &mut Vec<Range<usize>>) {
         out.push(place - place % length..place + 1);
+    }
+
+    fn window(&length: &NonZeroUsize) -> Option<NonZeroUsize> {
+        Some(length)
+    }
+
+    fn read_the_step(_: &NonZeroUsize) -> bool {
+        true
     }
 }
 
@@ -71,5 +102,14 @@ mod tests {
         assert_eq!(places::<Chunk>(&THREE, 2), [0, 1, 2]);
         assert_eq!(places::<Chunk>(&THREE, 3), [3]);
         assert_eq!(places::<Chunk>(&THREE, 7), [6, 7]);
+        assert_eq!(
+            (All::window(&()), Chunk::window(&THREE)),
+            (None, Some(THREE))
+        );
+        assert_eq!(Window::window(&3), Some(THREE));
+        assert_eq!(Window::window(&0), Some(NonZeroUsize::MIN));
+        let own = [0, 1].map(|window| Window::read_the_step(&window));
+        assert_eq!(own, [false, true]);
+        assert!(All::read_the_step(&()) && Chunk::read_the_step(&THREE));
     }
 }

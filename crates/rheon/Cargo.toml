@@ -11,7 +11,9 @@ plan = ["dep:rheon-plan"]
 cpu = ["dep:rheon-backend-cpu"]
 metal = ["dep:rheon-backend-metal"]
 glm5 = ["attn", "ffn", "moe", "residual", "ssm", "dep:rheon-arch-glm5"]
-llama = ["attn", "dep:rheon-arch-llama"]
+llama = ["attn", "decoder", "ffn", "residual", "dep:rheon-arch-llama"]
+decoder = ["mixers", "ffn", "residual", "dep:rheon-decoder"]
+mixers = ["attn", "states", "dep:rheon-mixers"]
 attn = ["base", "dep:rheon-layers-attn", "rheon-backend-cpu?/attn", "rheon-backend-metal?/attn"]
 base = ["dep:rheon-layers-base", "rheon-backend-cpu?/base", "rheon-backend-metal?/base"]
 experts = ["dep:rheon-experts"]
@@ -38,6 +40,8 @@ rheon-layers-ffn = { workspace = true, optional = true }
 rheon-layers-moe = { workspace = true, optional = true }
 rheon-layers-residual = { workspace = true, optional = true }
 rheon-layers-ssm = { workspace = true, optional = true }
+rheon-decoder = { workspace = true, optional = true }
+rheon-mixers = { workspace = true, optional = true }
 rheon-settings = { workspace = true, optional = true }
 rheon-states = { workspace = true, optional = true }
 

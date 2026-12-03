@@ -1,0 +1,23 @@
+[package]
+name = "rheon-decoder"
+description = "A decoder that is made of choices: what reads the past, what else a layer does, how it joins the stream, and the ends."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+rheon-layers-base.workspace = true
+rheon-layers-ffn.workspace = true
+rheon-layers-residual.workspace = true
+rheon-mixers.workspace = true
+rheon-states.workspace = true
+serde = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+rheon-backend-cpu = { workspace = true, features = ["attn", "ffn", "residual"] }
+rheon-layers-attn.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,674 @@
+//! A made-up model of two kinds of attention, which share a state or don't, and a part of one's own.
+
+use std::{assert_matches, num::NonZeroUsize, sync::Arc};
+
+use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
+use rheon_core::{
+    Architecture as _, Backend as _, CacheRows, Completion as _, DType, Dense, DenseMatrix,
+    DeviceBuffer as _, Error, RecordArithmetic, Result, Step, TensorDesc, TensorView,
+    WeightArithmetic,
+    ir::{Bindings, Block, Bound, Effect, PlanCtx, StateUse, StepShape},
+    lower::Arch,
+};
+use rheon_decoder::{
+    Decoder, Feed, Layout, Loaded, Model, Part, Table, TableParams, TableWeights, Work, WorkOf,
+};
+use rheon_layers_attn::{AttendParams, Frequencies, Scaling, Softmax, sources::Window};
+use rheon_layers_base::{CopyRows as _, Linear, Product};
+use rheon_layers_residual::{Plain, PlainParams, PlainWeights};
+use rheon_mixers::{
+    Attention, AttentionParams, AttentionWeights, Grouped, GroupedWeights, Mixer, NoNorms,
+    NoRotation, Or, Same,
+};
+use rheon_states::RowsParams;
+
+const T: DType = DType::F32;
+const HIDDEN: usize = 8;
+const VOCAB: usize = 12;
+
+type First = Attention;
+type Second = Attention<Grouped, Window>;
+type Third = Attention<Grouped, Window, Softmax, NoNorms, NoRotation>;
+
+struct Tiny;
+
+/// The state that each layer has, and whether it writes it, or none.
+type Config = Vec<Option<(u16, bool)>>;
+
+impl Model for Tiny {
+    type Config = Config;
+    type Quant = Dense;
+    type Mixer = Same<First, Same<Second, Third>>;
+    type Feed = Echo;
+    type Shortcut = Plain;
+    type Ends = Table;
+
+    fn layout(config: &Config) -> Result<Layout> {
+        let used = |&work: &Option<(u16, bool)>| match work {
+            None => Work::Feed(()),
+            Some((state, writes)) => Work::Mixer(StateUse {
+                state,
+                effect: if writes {
+                    Effect::Writes
+                } else {
+                    Effect::ReadsStep
+                },
+            }),
+        };
+        Ok(config.iter().map(used).collect())
+    }
+}
+
+/// A part of one's own: its input.
+struct Echo;
+
+impl Feed<Backend, Dense> for Echo {
+    type Params = ();
+    type Weights = ();
+
+    fn encode(
+        b: &Backend,
+        batch: &mut Batch,
+        (): &(),
+        (): &(),
+        arithmetic: &RecordArithmetic,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let all = CacheRows {
+            buffer: x,
+            start: 0,
+            rows: x.byte_len() / 4,
+        };
+        if arithmetic.at(0) == WeightArithmetic::Rounded {
+            return Err(Error::Unsupported("rounded"));
+        }
+        b.copy_rows(batch, 4, &[all], out)
+    }
+}
+
+/// Made-up values. A matrix called `seed` is always the same.
+fn values(n: usize, seed: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            let v = (i * 37 + seed * 101 + i * i * 7) % 97;
+            f32::from(u16::try_from(v).unwrap()) / 97.0 - 0.45
+        })
+        .collect()
+}
+
+fn matrix(rows: usize, cols: usize, values: &[f32]) -> Matrix {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let view = TensorView::new(TensorDesc::new(T, [rows, cols]), &bytes).unwrap();
+    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap()
+}
+
+fn product(seed: usize) -> Product<Matrix, Backend> {
+    Product {
+        matrix: matrix(HIDDEN, HIDDEN, &values(HIDDEN * HIDDEN, seed)),
+        bias: None,
+    }
+}
+
+const ATTEND: AttendParams = AttendParams {
+    dtype: T,
+    heads: 2,
+    key_heads: 2,
+    key: 4,
+    value: 4,
+    scale: 0.5,
+};
+
+fn keys(seed: usize, keyed: bool, output: Option<usize>) -> GroupedWeights<Matrix, Backend> {
+    let zero = Product {
+        matrix: matrix(HIDDEN, HIDDEN, &[0.0; HIDDEN * HIDDEN]),
+        bias: None,
+    };
+    GroupedWeights {
+        queries: product(seed),
+        keyed: keyed.then(|| [product(50), product(51)]),
+        output: output.map_or(zero, product),
+    }
+}
+
+fn params<A>(sources: A) -> AttentionParams<A, (), (), ()> {
+    AttentionParams {
+        hidden: HIDDEN,
+        attend: ATTEND,
+        sources,
+        combine: (),
+        norms: (),
+        rotation: (),
+    }
+}
+
+/// The table that layers share.
+fn table() -> Arc<Buffer> {
+    let frequencies = Frequencies {
+        dim: 4,
+        theta: 100.0,
+        scaling: Scaling::None,
+    };
+    Arc::new(Buffer::from_f32s(&frequencies.table()))
+}
+
+type Tied = WorkOf<Tiny, Backend>;
+
+fn used(state: u16, writes: bool) -> StateUse {
+    let effect = if writes {
+        Effect::Writes
+    } else {
+        Effect::ReadsStep
+    };
+    StateUse { state, effect }
+}
+
+/// Full attention.
+fn full(used: StateUse, keys: GroupedWeights<Matrix, Backend>) -> Tied {
+    let weights = AttentionWeights {
+        keys,
+        combine: (),
+        norms: (),
+        rotation: table(),
+    };
+    Work::Mixer((used, Or::First(params(())), Or::First(weights)))
+}
+
+/// Attention over the last `window` rows, which rotates or doesn't.
+fn sliding(
+    used: StateUse,
+    window: usize,
+    keys: GroupedWeights<Matrix, Backend>,
+    rotates: bool,
+) -> Tied {
+    let params = params(window);
+    if rotates {
+        let weights = AttentionWeights {
+            keys,
+            combine: (),
+            norms: (),
+            rotation: table(),
+        };
+        return Work::Mixer((
+            used,
+            Or::Second(Or::First(params)),
+            Or::Second(Or::First(weights)),
+        ));
+    }
+    let weights = AttentionWeights {
+        keys,
+        combine: (),
+        norms: (),
+        rotation: (),
+    };
+    Work::Mixer((
+        used,
+        Or::Second(Or::Second(params)),
+        Or::Second(Or::Second(weights)),
+    ))
+}
+
+type Toy = Decoder<Tiny, Backend>;
+
+fn decoder(config: Config, states: usize, works: Vec<Tied>) -> Result<Toy> {
+    with_states(config, vec![Grouped::state(&ATTEND, None)?; states], works)
+}
+
+fn with_states(config: Config, states: Vec<RowsParams>, works: Vec<Tied>) -> Result<Toy> {
+    let ones = || Buffer::from_f32s(&[1.0; HIDDEN]);
+    let parts = works.into_iter().map(|work| Part {
+        work,
+        shortcut: PlainWeights { norm: ones() },
+    });
+    let embedding = Arc::new(matrix(VOCAB, HIDDEN, &values(VOCAB * HIDDEN, 7)));
+    let model = Loaded {
+        states,
+        parts: parts.collect(),
+        shortcut: PlainParams {
+            dtype: T,
+            hidden: HIDDEN,
+            norm_eps: 1e-6,
+        },
+        norm: ones(),
+        ends: (
+            TableParams {
+                dtype: T,
+                vocab: VOCAB,
+            },
+            TableWeights {
+                head: Arc::clone(&embedding),
+                embedding,
+            },
+        ),
+    };
+    Decoder::new(Arc::new(Backend::new()), config, model)
+}
+
+/// The scores of `tokens`, in one step or row by row.
+fn scores(toy: &Toy, tokens: &[u32], apart: bool) -> Result<Vec<f32>> {
+    let mut sequence = rheon_core::Sequence::new(toy.state()?);
+    let chunks = tokens.chunks(if apart { 1 } else { tokens.len() });
+    let mut all = Vec::new();
+    for tokens in chunks {
+        let shape = StepShape::Prefill {
+            tokens: tokens.len(),
+        };
+        let plan = Toy::plan(toy.config(), shape, &mut PlanCtx::new(&Backend::new()))?;
+        let queue = Backend::new().new_queue()?;
+        let mut step = Step::new(&queue);
+        step.stage(&mut sequence, tokens.len())?;
+        let mut values = Bindings::new(&plan);
+        let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        values.bind(plan.inputs()[0], Bound::Buffer(Buffer::from_bytes(bytes)))?;
+        step.encode(&plan, &Arch(toy), &mut values, &[&sequence])?;
+        let done = step.submit(&queue)?;
+        done.done().wait_host()?;
+        done.finish(&mut [&mut sequence], &[tokens.len()])?;
+        let last = plan.stages().last().unwrap().outputs[0];
+        all.extend(values.buffer(last)?.to_f32s());
+    }
+    Ok(all)
+}
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
+const TOKENS: [u32; 9] = [3, 1, 4, 1, 5, 9, 2, 6, 5];
+
+/// A model whose first layer writes and adds nothing, so that the second one has the same input.
+fn second(work: Tied, config: Option<(u16, bool)>, states: usize) -> Toy {
+    let first = full(used(0, true), keys(1, true, None));
+    let config = vec![Some((0, true)), config];
+    decoder(config, states, vec![first, work]).unwrap()
+}
+
+#[test]
+fn a_layer_reads_what_an_earlier_one_wrote() {
+    let window = 3;
+    for kind in 0..3 {
+        let work = |used: StateUse| {
+            let keys = keys(2, used.effect == Effect::Writes, Some(3));
+            match kind {
+                0 => full(used, keys),
+                1 => sliding(used, window, keys, true),
+                _ => sliding(used, window, keys, false),
+            }
+        };
+        let own = second(work(used(1, true)), Some((1, true)), 2);
+        let shared = second(work(used(0, false)), Some((0, false)), 1);
+        let [own, shared] = [own, shared].map(|toy| scores(&toy, &TOKENS, false).unwrap());
+        // One that doesn't rotate asks keys that were rotated.
+        assert_eq!(bits(&own) == bits(&shared), kind < 2, "{kind}");
+        let toy = second(work(used(0, false)), Some((0, false)), 1);
+        assert_eq!(bits(&scores(&toy, &TOKENS, true).unwrap()), bits(&shared));
+    }
+}
+
+#[test]
+fn choices_of_attention_matter() {
+    let of = |work| {
+        let toy = second(work, Some((1, true)), 2);
+        bits(&scores(&toy, &TOKENS, false).unwrap())
+    };
+    let keys = || keys(2, true, Some(3));
+    let own = used(1, true);
+    let all = of(full(own, keys()));
+    assert_eq!(of(sliding(own, 99, keys(), true)), all);
+    assert_ne!(of(sliding(own, 3, keys(), true)), all);
+    assert_ne!(of(sliding(own, 99, keys(), false)), all);
+    // Without a first row to tell apart, nothing differs.
+    let first = |work| {
+        let toy = second(work, Some((1, true)), 2);
+        bits(&scores(&toy, &TOKENS[..1], false).unwrap())
+    };
+    assert_eq!(
+        first(sliding(own, 1, keys(), false)),
+        first(full(own, keys()))
+    );
+}
+
+#[test]
+fn a_part_of_ones_own_is_run() {
+    let toy = |works, config| decoder(config, 0, works).unwrap();
+    let none = toy(Vec::new(), Vec::new());
+    let one = toy(vec![Work::Feed(((), ()))], vec![None]);
+    let [none, one] = [none, one].map(|toy| scores(&toy, &TOKENS, false).unwrap());
+    assert_ne!(bits(&none), bits(&one));
+    // A stream and its norm point the same way, so what is merged does as well, up to its scale's eps.
+    let close = none.iter().zip(&one).all(|(a, b)| (a - b).abs() < 1e-4);
+    assert!(close, "{none:?} {one:?}");
+}
+
+#[test]
+fn parts_that_arent_those_of_the_settings_are_refused() {
+    let writer = || full(used(0, true), keys(1, true, None));
+    let feed = || Work::Feed(((), ()));
+    let mixer = Some((0, true));
+    assert!(decoder(vec![mixer, None], 1, vec![writer(), feed()]).is_ok());
+    for (config, states, works) in [
+        (vec![mixer], 1, vec![writer(), feed()]),
+        (vec![mixer, None], 1, vec![feed(), writer()]),
+        (vec![mixer, None], 1, vec![writer()]),
+        (vec![Some((1, true))], 2, vec![writer()]),
+        (vec![Some((0, false))], 1, vec![writer()]),
+        (vec![mixer], 0, vec![writer()]),
+    ] {
+        let refused = decoder(config, states, works).err();
+        assert_matches!(refused, Some(Error::InvalidConfig(_)));
+    }
+}
+
+/// Two layers of which the second one reads what the first one wrote.
+fn pair(first: Tied, second: Tied, states: Vec<RowsParams>) -> Result<Toy> {
+    let config = vec![Some((0, true)), Some((0, false))];
+    with_states(config, states, vec![first, second])
+}
+
+#[test]
+fn layers_whose_settings_weights_or_effects_dont_fit_are_refused() {
+    let state = |window| Grouped::state(&ATTEND, window).unwrap();
+    let writer = || full(used(0, true), keys(1, true, None));
+    let reader = || full(used(0, false), keys(2, false, Some(3)));
+    assert!(pair(writer(), reader(), vec![state(None)]).is_ok());
+    let refused = |toy: Result<Toy>| assert_matches!(toy.err(), Some(Error::InvalidConfig(_)));
+    // A layer that writes without keys.
+    refused(decoder(
+        vec![Some((0, true))],
+        1,
+        vec![full(used(0, true), keys(2, false, Some(3)))],
+    ));
+    // Settings of one kind and weights of another.
+    let Work::Mixer((own, _, weights)) = writer() else {
+        unreachable!("a mixer");
+    };
+    let mixed = Work::Mixer((own, Or::Second(Or::First(params(3))), weights));
+    refused(decoder(vec![Some((0, true))], 1, vec![mixed]));
+    // A reader before its writer, two writers, and a state that nobody writes.
+    refused(decoder(
+        vec![Some((0, false)), Some((0, true))],
+        1,
+        vec![reader(), writer()],
+    ));
+    refused(decoder(
+        vec![Some((0, true)); 2],
+        1,
+        vec![writer(), writer()],
+    ));
+    refused(decoder(vec![Some((0, true))], 2, vec![writer()]));
+    // A state with rows of other widths, of as many bytes in all, of another type, and one that keeps too few.
+    let other = |change: &dyn Fn(&mut RowsParams)| {
+        let mut state = state(None);
+        change(&mut state);
+        state
+    };
+    for state in [
+        other(&|s| s.tensors[0].width /= 2),
+        other(&|s| s.tensors[1].width *= 2),
+        other(&|s| s.tensors[0].dtype = DType::BF16),
+        other(&|s| s.tensors.truncate(1)),
+        state(NonZeroUsize::new(5)),
+    ] {
+        refused(pair(writer(), reader(), vec![state]));
+    }
+    // Sizes of heads that don't fit, and a reader of the kept rows alone that reads its own.
+    let sized = |change: &dyn Fn(&mut AttendParams)| {
+        let Work::Mixer((own, Or::First(mut params), weights)) = writer() else {
+            unreachable!("full attention");
+        };
+        change(&mut params.attend);
+        Work::Mixer((own, Or::First(params), weights))
+    };
+    for change in [
+        &(|a: &mut AttendParams| a.heads = 3) as &dyn Fn(&mut AttendParams),
+        &|a| a.heads = usize::MAX - 1,
+        &|a| a.key_heads = 0,
+        &|a| a.value = 0,
+    ] {
+        let toy = decoder(vec![Some((0, true))], 1, vec![sized(change)]);
+        assert!(toy.is_err());
+    }
+    let Work::Mixer((_, params, weights)) = reader() else {
+        unreachable!("a mixer");
+    };
+    let state_of = state(None);
+    let check = |effect| {
+        <<Tiny as Model>::Mixer as Mixer<Backend, Dense>>::check(
+            &params, &weights, &state_of, effect,
+        )
+    };
+    assert!(check(Effect::ReadsStep).is_ok());
+    assert_matches!(check(Effect::ReadsKept), Err(Error::InvalidConfig(_)));
+    let slides = |window, writes: bool| {
+        let keys = keys(2, writes, Some(3));
+        sliding(used(0, writes), window, keys, true)
+    };
+    let kept = || vec![state(NonZeroUsize::new(5))];
+    assert!(pair(slides(5, true), slides(4, false), kept()).is_ok());
+    refused(pair(slides(5, true), slides(6, false), kept()));
+    refused(pair(slides(6, true), slides(5, false), kept()));
+}
+
+/// A window of no rows reads nothing, at the first place too, and needs no rows of its step.
+#[test]
+fn a_layer_may_read_nothing() {
+    let of = |window| {
+        let state = Grouped::state(&ATTEND, NonZeroUsize::new(4)).unwrap();
+        let writer = sliding(used(0, true), 4, keys(1, true, Some(3)), true);
+        let reader = sliding(used(0, false), window, keys(2, false, Some(3)), true);
+        let toy = pair(writer, reader, vec![state]).unwrap();
+        let [whole, apart] = [false, true].map(|apart| scores(&toy, &TOKENS, apart).unwrap());
+        assert_eq!(bits(&whole), bits(&apart), "{window}");
+        assert!(whole.iter().all(|score| score.is_finite()));
+        whole
+    };
+    assert_ne!(bits(&of(0)), bits(&of(4)));
+    let state = Grouped::state(&ATTEND, NonZeroUsize::new(4)).unwrap();
+    for (window, fits) in [(0, true), (1, false)] {
+        let Work::Mixer((_, params, weights)) =
+            sliding(used(0, false), window, keys(2, false, Some(3)), true)
+        else {
+            unreachable!("a mixer");
+        };
+        let got = <<Tiny as Model>::Mixer as Mixer<Backend, Dense>>::check(
+            &params,
+            &weights,
+            &state,
+            Effect::ReadsKept,
+        );
+        assert_eq!(got.is_ok(), fits, "{window}");
+    }
+}
+
+#[test]
+fn a_window_is_the_same_whether_the_state_keeps_more() {
+    let toy = |kept: Option<usize>| {
+        let kept = kept.and_then(NonZeroUsize::new);
+        let state = Grouped::state(&ATTEND, kept).unwrap();
+        let keys = |keyed| keys(2, keyed, Some(3));
+        let writer = sliding(used(0, true), 4, keys(true), true);
+        let reader = sliding(used(0, false), 2, keys(false), true);
+        pair(writer, reader, vec![state]).unwrap()
+    };
+    let whole = scores(&toy(None), &TOKENS, false).unwrap();
+    for kept in [4, 6] {
+        for apart in [false, true] {
+            let own = scores(&toy(Some(kept)), &TOKENS, apart).unwrap();
+            assert_eq!(bits(&own), bits(&whole), "{kept}");
+        }
+    }
+}
+
+#[test]
+fn a_plans_choice_of_weights_is_used() {
+    let toy = decoder(vec![None], 0, vec![Work::Feed(((), ()))]).unwrap();
+    let shape = StepShape::Prefill { tokens: 1 };
+    let mut plan = Toy::plan(toy.config(), shape, &mut PlanCtx::new(&Backend::new())).unwrap();
+    for rounded in [false, true] {
+        if rounded {
+            let rounded = [WeightArithmetic::Rounded];
+            let feed = plan.stages_mut().iter_mut();
+            for stage in feed {
+                if let Block::FeedForward { arithmetic, .. } = &mut stage.block {
+                    *arithmetic = RecordArithmetic::from(rounded);
+                }
+            }
+        }
+        let queue = Backend::new().new_queue().unwrap();
+        let mut sequence = rheon_core::Sequence::new(toy.state().unwrap());
+        let mut step = Step::new(&queue);
+        step.stage(&mut sequence, 1).unwrap();
+        let mut values = Bindings::new(&plan);
+        let tokens = Bound::Buffer(Buffer::from_bytes(vec![0; 4]));
+        values.bind(plan.inputs()[0], tokens).unwrap();
+        let outcome = step.encode(&plan, &Arch(&toy), &mut values, &[&sequence]);
+        assert_eq!(outcome.is_err(), rounded);
+    }
+}
+
+mod either {
+    //! Attention, and a sum of one's own, which keeps its own.
+
+    use rheon_mixers::Either;
+    use rheon_states::{Held, Rows, RowsParams};
+
+    use super::*;
+
+    struct Echoes;
+
+    impl Mixer<Backend, Dense> for Echoes {
+        type Params = ();
+        type State = Rows;
+        type Weights = ();
+
+        fn check((): &(), (): &(), _: &RowsParams, _: Effect) -> Result<()> {
+            Ok(())
+        }
+
+        fn encode(
+            b: &Backend,
+            batch: &mut Batch,
+            (): &(),
+            (): &(),
+            _: StepShape,
+            x: &Buffer,
+            states: &mut [Held<'_, Backend, Rows>],
+            out: &mut Buffer,
+        ) -> Result<()> {
+            for held in states {
+                held.write(b, batch)?;
+            }
+            Echo::encode(b, batch, &(), &(), &RecordArithmetic::default(), x, out)
+        }
+    }
+
+    struct Two;
+
+    impl Model for Two {
+        type Config = Config;
+        type Quant = Dense;
+        type Mixer = Either<Echoes, First>;
+        type Feed = Echo;
+        type Shortcut = Plain;
+        type Ends = Table;
+
+        fn layout(config: &Config) -> Result<Layout> {
+            Tiny::layout(config)
+        }
+    }
+
+    fn model(kinds: &[bool], states: &[bool]) -> Result<Decoder<Two, Backend>> {
+        let ones = || Buffer::from_f32s(&[1.0; HIDDEN]);
+        let state = || Grouped::state(&ATTEND, None).unwrap();
+        let embedding = Arc::new(matrix(VOCAB, HIDDEN, &values(VOCAB * HIDDEN, 7)));
+        let config = (0..kinds.len()).map(|at| Some((u16::try_from(at).unwrap(), true)));
+        let config: Config = config.collect();
+        let parts = kinds.iter().enumerate().map(|(at, &attends)| {
+            let used = used(u16::try_from(at).unwrap(), true);
+            let weights = AttentionWeights {
+                keys: keys(2, true, Some(3)),
+                combine: (),
+                norms: (),
+                rotation: table(),
+            };
+            let work = if attends {
+                Work::Mixer((used, Or::Second(params(())), Or::Second(weights)))
+            } else {
+                Work::Mixer((used, Or::First(()), Or::First(())))
+            };
+            Part {
+                work,
+                shortcut: PlainWeights { norm: ones() },
+            }
+        });
+        let model = Loaded {
+            states: states
+                .iter()
+                .map(|&attends| {
+                    if attends {
+                        Or::Second(state())
+                    } else {
+                        Or::First(state())
+                    }
+                })
+                .collect(),
+            parts: parts.collect(),
+            shortcut: PlainParams {
+                dtype: T,
+                hidden: HIDDEN,
+                norm_eps: 1e-6,
+            },
+            norm: ones(),
+            ends: (
+                TableParams {
+                    dtype: T,
+                    vocab: VOCAB,
+                },
+                TableWeights {
+                    head: Arc::clone(&embedding),
+                    embedding,
+                },
+            ),
+        };
+        Decoder::new(Arc::new(Backend::new()), config, model)
+    }
+
+    #[test]
+    fn unlike_mixers_are_in_one_model() {
+        let score = |kinds: &[bool]| {
+            let toy = model(kinds, kinds).unwrap();
+            let mut sequence = rheon_core::Sequence::new(toy.state().unwrap());
+            let shape = StepShape::Prefill {
+                tokens: TOKENS.len(),
+            };
+            let backend = Backend::new();
+            let mut ctx = PlanCtx::new(&backend);
+            let plan = Decoder::<Two, Backend>::plan(toy.config(), shape, &mut ctx).unwrap();
+            let queue = Backend::new().new_queue().unwrap();
+            let mut step = Step::new(&queue);
+            step.stage(&mut sequence, TOKENS.len()).unwrap();
+            let mut values = Bindings::new(&plan);
+            let bytes = TOKENS.iter().flat_map(|t| t.to_le_bytes()).collect();
+            let tokens = Bound::Buffer(Buffer::from_bytes(bytes));
+            values.bind(plan.inputs()[0], tokens).unwrap();
+            step.encode(&plan, &Arch(&toy), &mut values, &[&sequence])
+                .unwrap();
+            let done = step.submit(&queue).unwrap();
+            done.finish(&mut [&mut sequence], &[TOKENS.len()]).unwrap();
+            let last = plan.stages().last().unwrap().outputs[0];
+            bits(&values.buffer(last).unwrap().to_f32s())
+        };
+        let [both, other, echoes] =
+            [&[false, true][..], &[true, false], &[false, false]].map(score);
+        assert!(both != other && both != echoes && other != echoes);
+    }
+
+    #[test]
+    fn a_state_of_the_other_kind_is_refused() {
+        assert!(model(&[true], &[true]).is_ok());
+        for (kinds, states) in [([true], [false]), ([false], [true])] {
+            let refused = model(&kinds, &states).err();
+            assert_matches!(refused, Some(Error::InvalidConfig(_)));
+        }
+    }
+}
