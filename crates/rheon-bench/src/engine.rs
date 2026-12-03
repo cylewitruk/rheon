@@ -1,0 +1,139 @@
+//! An engine written in Rust.
+
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, Write},
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    Error, Result,
+    protocol::{
+        Case, Device, Hello, NotRun, Output, Prepared, Ran, Reply, Request, Sample, Samples,
+    },
+};
+
+/// One engine. Its program calls [`serve`].
+pub trait Engine {
+    /// Who it is.
+    fn hello(&self) -> Hello;
+
+    /// Gets ready for `case`: everything that isn't part of a sample.
+    fn prepare(&mut self, case: &Case) -> Result<Prepared, NotRun>;
+
+    /// Runs sample `id`, and returns once its result is there. All of it is timed.
+    fn sample(&mut self, id: usize, times: &mut Times) -> Result<()>;
+
+    /// Writes what sample `id`, the last one, made to file `to`.
+    fn output(&mut self, id: usize, to: &Path) -> Result<()>;
+
+    /// What was counted since it got ready.
+    fn counters(&self) -> BTreeMap<String, f64> {
+        BTreeMap::new()
+    }
+}
+
+/// A sample's named pieces.
+#[derive(Debug, Default)]
+pub struct Times {
+    parts: BTreeMap<String, u64>,
+    device: Device,
+}
+
+impl Times {
+    /// Runs `work` as part of piece `name`. Pieces of one name are added up.
+    pub fn part<T>(&mut self, name: &str, work: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let done = work();
+        let spent = nanos(start.elapsed());
+        match self.parts.get_mut(name) {
+            Some(part) => *part += spent,
+            None => drop(self.parts.insert(name.into(), spent)),
+        }
+        done
+    }
+
+    /// What the device says.
+    pub const fn device(&mut self, device: Device) {
+        self.device = device;
+    }
+}
+
+fn nanos(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Runs `samples` of `engine`, with `after` each.
+fn run<E: Engine>(
+    engine: &mut E,
+    samples: Samples,
+    mut after: impl FnMut(&mut E, usize) -> Result<()>,
+) -> Result<Vec<Sample>> {
+    let mut made = Vec::with_capacity(samples.total());
+    let mut ended: Option<Instant> = None;
+    for id in 0..samples.total() {
+        let mut times = Times::default();
+        let start = Instant::now();
+        engine.sample(id, &mut times)?;
+        let end = Instant::now();
+        made.push(Sample {
+            id,
+            elapsed_ns: nanos(end - start),
+            gap_ns: ended.map(|ended| nanos(start - ended)),
+            parts: times.parts,
+            device: times.device,
+        });
+        ended = Some(end);
+        after(engine, id)?;
+        if samples.gap_us > 0 {
+            thread::sleep(Duration::from_micros(samples.gap_us));
+        }
+    }
+    Ok(made)
+}
+
+fn answer<E: Engine>(engine: &mut E, request: Request) -> Result<Reply> {
+    Ok(match request {
+        Request::Hello => Reply::Hello(engine.hello()),
+        Request::Prepare { case } => match engine.prepare(&case) {
+            Ok(prepared) => Reply::Prepared(prepared),
+            Err(not_run) => Reply::NotRun(not_run),
+        },
+        Request::Run { samples } => Reply::Ran(Ran {
+            samples: run(engine, samples, |_, _| Ok(()))?,
+            counters: engine.counters(),
+        }),
+        Request::Check { samples, keep, to } => {
+            let mut outputs = Vec::new();
+            run(engine, samples, |engine, id| {
+                if keep.contains(&id) {
+                    let file = to.join(format!("{id}.output"));
+                    engine.output(id, &file)?;
+                    outputs.push(Output { id, file });
+                }
+                Ok(())
+            })?;
+            Reply::Checked { outputs }
+        }
+        Request::Bye => Reply::Bye,
+    })
+}
+
+/// Answers the requests of `input` on `output`, until the driver says goodbye or is gone.
+pub fn serve(engine: &mut impl Engine, input: impl BufRead, mut output: impl Write) -> Result<()> {
+    for line in input.lines() {
+        let request: Request = serde_json::from_str(&line?)?;
+        let last = request == Request::Bye;
+        let reply = answer(engine, request).unwrap_or_else(|error: Error| Reply::Failed {
+            why: error.to_string(),
+        });
+        writeln!(output, "{}", serde_json::to_string(&reply)?)?;
+        output.flush()?;
+        if last {
+            break;
+        }
+    }
+    Ok(())
+}
