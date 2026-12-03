@@ -580,6 +580,15 @@ impl<B: Backend> Bindings<B> {
         }
     }
 
+    /// Drops all that started early, and with it the leases. Steps do so when they have been encoded, or have failed to be.
+    pub fn drop_early(&mut self) {
+        for slot in &mut self.values {
+            if matches!(slot, Some(Bound::Early(_))) {
+                *slot = None;
+            }
+        }
+    }
+
     /// Removes and returns what started early for `value`, if something did.
     pub fn take_early(&mut self, value: ValueId) -> Option<Early<B>> {
         let slot = self.values.get_mut(value.0 as usize)?;

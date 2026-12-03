@@ -5,8 +5,8 @@ use std::{marker::PhantomData, ops::Deref, sync::Arc};
 use rheon_core::{
     Architecture, Backend, Boundary, Completion as _, Cut, DType, DenseMatrix, DeviceBuffer as _,
     Error, ExpertCatalog, ExpertLayout, ExpertParams, ExpertStore, Experts, HostMatrix as _,
-    Layout as _, Picks, Priority, Profile, QuantFormat, Queue, RecordArithmetic, RecordLayout,
-    Records as _, Result, Set, TensorDesc, TensorSource, WeightArithmetic,
+    Layout as _, Lease, Picks, Priority, Profile, QuantFormat, Queue, RecordArithmetic,
+    RecordLayout, Records as _, Result, Set, TensorDesc, TensorSource, WeightArithmetic,
     capability::ExactOn,
     ir::{
         Bindings, Block, Bound, Early, Effect, Lane, PlanCtx, Stage, StateUse, StepPlan, StepShape,
@@ -1022,8 +1022,10 @@ where
         let ask = || request(&self.experts, layer, &picks, Priority::Demand);
         let mut experts = ask();
         if let (Err(Error::Pinned), Some(early)) = (&experts, &mut early) {
-            // What started early gives its pins back.
-            early.pins.clear();
+            // What started early gives its pins back, but for those that were picked, which would only be loaded again.
+            let picked =
+                |lease: &Lease<B>| picks.picks.iter().any(|(_, id)| *id == lease.key().expert);
+            early.pins.retain(picked);
             early.done.wait_host()?;
             experts = ask();
         }

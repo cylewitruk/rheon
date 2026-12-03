@@ -18,7 +18,7 @@ use rheon_backend_cpu::{Backend, Buffer, Completion, Queue};
 use rheon_core::{
     Backend as _, Batch as _, Commit, Completion as _, Cut, Error, Queue as _, QueueId, Result,
     SequenceState, Signal as _, Step,
-    ir::{Bindings, Block, Lane, Stage, StateUse, StepPlan, StepShape, ValueKind},
+    ir::{Bindings, Block, Bound, Early, Lane, Stage, StateUse, StepPlan, StepShape, ValueKind},
     lower::{Lower, LowerCx},
     sequence,
 };
@@ -582,6 +582,44 @@ fn early_work_that_fails_stops_the_step() {
             thread::yield_now();
         }
         assert_eq!((seq.position(), pages(&seq)), (0, 0));
+    }
+}
+
+/// Bindings keep nothing that started early, whether the step could be encoded or not.
+#[test]
+fn bindings_keep_nothing_that_started_early() {
+    for fails in [true, false] {
+        let queue = queue();
+        let mut seq = Sequence::new(Kv::default());
+        let plan = plan(1);
+        let mut values = Bindings::new(&plan);
+        let output = plan.stages()[1].outputs[0];
+        let mut step = Step::new(&queue);
+        step.stage(&mut seq, 1).unwrap();
+        let outcome = step.encode_segmented(
+            &queue,
+            &plan,
+            &Recorder { fail: false },
+            &mut values,
+            &[&seq],
+            &[Cut::Land(1)],
+            |at, values| {
+                let early = Early {
+                    outputs: Buffer::from_f32s(&[0.0]),
+                    listed: Vec::new(),
+                    pins: Vec::new(),
+                    done: at.early(|_| Ok(()))?,
+                };
+                values.bind(output, Bound::Early(early))?;
+                if fails {
+                    Err(Error::Unassigned)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(outcome.is_err(), fails);
+        assert!(values.take_early(output).is_none());
     }
 }
 

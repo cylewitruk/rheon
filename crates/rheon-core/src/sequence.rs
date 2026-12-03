@@ -370,9 +370,27 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         values: &mut Bindings<B>,
         sequences: &[&Sequence<S, B>],
         cuts: &[Cut],
-        mut at_boundary: impl FnMut(&mut Boundary<'_, B, Q>, &mut Bindings<B>) -> Result<()>,
+        at_boundary: impl FnMut(&mut Boundary<'_, B, Q>, &mut Bindings<B>) -> Result<()>,
     ) -> Result<()> {
         self.preflight(plan, lowerers, sequences, cuts)?;
+        // Nothing of an earlier step is taken for this one's, and nothing of this one stays behind.
+        values.drop_early();
+        let encoded = self.encode_cuts(queue, plan, lowerers, values, sequences, cuts, at_boundary);
+        values.drop_early();
+        encoded
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "those of one call")]
+    fn encode_cuts<Q: Queue<B>>(
+        &mut self,
+        queue: &Q,
+        plan: &StepPlan<B>,
+        lowerers: &impl Lower<B, S>,
+        values: &mut Bindings<B>,
+        sequences: &[&Sequence<S, B>],
+        cuts: &[Cut],
+        mut at_boundary: impl FnMut(&mut Boundary<'_, B, Q>, &mut Bindings<B>) -> Result<()>,
+    ) -> Result<()> {
         self.state = StepState::Poisoned;
         let mut start = 0;
         for &cut in cuts {

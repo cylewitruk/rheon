@@ -214,7 +214,7 @@ The GPU goes on into the next layer although a pick was missing, and what follow
 | Routed against today's, byte by byte, on the CPU and Metal: 1 to 300 rows, the same expert twice in a row and in all rows, all experts, both orders, equal ids | The same answers |
 | Every split of a call between the list and the CPU, from none to all | The same answers, each pick once. What rules counted, and chose, is the same for every split |
 | The largest id, one that isn't an expert, one without a slot; an early submission that fails and a later one that succeeds; two steps at once | Nothing outside is read, the step fails, the next one works |
-| A list made while an expert loads, fails to load, or is asked for by others; a list dropped or replaced while a step runs; a slot that is wanted for another expert; a full store with two steps, each with a list of its own | Never read before it's loaded, never written while it may be read, no waiting in a circle, always room for a miss |
+| A list made while an expert loads, fails to load, or is asked for by others; a list dropped or replaced while a step runs; a slot that is wanted for another expert; a full store with two steps, each with a list of its own | Never read before it's loaded, never written while it may be read, no waiting in a circle. For one step at a time, always room for a miss |
 | A write to one slot while the GPU reads its neighbor in the same buffer, and the other way round | Neither waits, and no byte is mixed |
 | A step that is cancelled, dropped, or fails in its middle | Nothing is published, leases go back once the GPU has ended |
 | A small model, all three ways, mixed | The same bytes. Stops and submissions are counted |
