@@ -13,9 +13,23 @@ Attention reads the rows of earlier tokens. Today each step's rows are in a buff
 | Latents read and written again, 1 KB each | 33 MB | 131 MB |
 | Scratch that is zeroed for them | The same | The same |
 | Launches, one for each earlier step | Up to 32,000 | Up to 128,000 |
-| All layers, if 400 GB/s were the only limit and nothing were zeroed, estimated | 2.7 ms | 10.8 ms |
+| All layers, if 400 GB/s were the only limit, estimated | 1.8 ms, and 0.9 ms to zero scratch | 7.2 ms, and 3.6 ms |
 
 What scoring, choosing and reading of rows costs, stays: it's the model's own work.
+
+## What was measured
+
+One layer of latent attention for one token, with made-up `bf16` weights: latents of 512, 64 heads, 2,048 keys chosen in blocks of 16. Apple M4 Pro, display off. 12 rounds, four in each of three processes, in turns; each is the median of 40 samples (16 for steps). All ways gave the same bytes.
+
+| Rows | Today, rows from one prompt | Today, a buffer for each row | Rows in place |
+| ---- | ---- | ---- | ---- |
+| 4,096 | 1.77 ms | 9.80 ms | **1.74 ms** |
+| 32,768 | 2.72 ms | Not measured | **1.78 ms** |
+| 128,000 | 5.55 ms | Not measured | **1.83 ms** |
+
+- **More than the estimate:** a copy costs its launch, its scratch and its zeros, not only its bytes.
+- **Rows that came one by one were the worst:** each is a copy of its own.
+- **Not measured:** whole models, and moves when a memory is full.
 
 ## How it works
 
@@ -46,12 +60,11 @@ Optional, as [`keep_ready`](../../crates/rheon-core/src/backend.rs) is. A backen
 | `row_bytes_align` | What a row's bytes have to be a multiple of. By default there's nothing like this |
 | `alloc_with_room(desc, room)` | A buffer at the start of a memory with more room |
 | `alloc_after(before, desc)` | A buffer right behind `before`, or nothing. It holds anything |
-| `shorten(buffer, bytes)` | Keeps its first bytes. Fails if it's in use |
-| `freeze(before, buffer)` | One read-only handle over both, or the buffer back: if it doesn't follow, or is in use |
+| `freeze(before, buffer, bytes)` | Keeps the buffer's first bytes: one read-only handle over `before` and those. Or the buffer back: if it doesn't follow, can't be cut there, or is in use |
 
-`Frozen<Buffer>` derefs to `&Buffer`, and never gives `&mut`. Every handle has an identity and a count of users of its own, so `in_use`, and the check that a step's buffers weren't exchanged, stay exact.
+`Frozen<Buffer>` derefs to `&Buffer`, and never gives `&mut`. Whether there's room is asked, and the room is taken, under one lock. A joined handle counts before the one it's made of goes. Every handle has an identity and a count of users of its own, so `in_use`, and the check that a step's buffers weren't exchanged, stay exact.
 
-**Metal.** An `Allocation` becomes a range of a `Memory`: the Metal buffer, who uses it, and the ends of its live handles. Uses have ranges, so a queue that writes a step's rows doesn't keep others from reading the committed ones. Barriers go by the memory and its bytes, as they do for parts of an allocation today. Copies use absolute offsets. Memory goes back to the pool, or is zeroed, once as a whole.
+**Metal.** An `Allocation` becomes a range of a `Memory`: the Metal buffer, who uses it, and the ends of its live handles. Uses have ranges, so a queue that writes a step's rows doesn't keep others from reading the committed ones. All ranges of one memory are taken at once, and memories in order. Barriers go by the memory and its bytes, as they do for parts of an allocation today. Copies use absolute offsets. Memory goes back to the pool, or is zeroed, once as a whole.
 
 **CPU.** A range of the same locked bytes.
 
@@ -59,7 +72,7 @@ Optional, as [`keep_ready`](../../crates/rheon-core/src/backend.rs) is. A backen
 
 `Grown`, in `rheon-states`: the rows of one tensor, with the rules above. `Rows` and GLM-5's state both use it.
 
-- **Windows.** Rows before the window aren't read any more, and their bytes stay until the memory is full. Then only what is needed moves. So a window of 16 rows in a memory of 256 moves once in 240 tokens.
+- **Windows.** Rows before the window aren't read any more, and their bytes stay until the memory is full. Then only what is needed moves. So a window of 16 rows in a memory of 256 moves once in 240 tokens. A memory more than twice as large as a new one would be is given up at the next step.
 - **Room.** A new memory has room for the larger of a given number and five quarters of what's needed, in steps of 256 rows. Appending alone copies fewer than 5 rows per row.
 - **A move** is recorded by the stage that writes the state, into its own batch. Stages that read what is kept read the old rows; the writer reads the new ones. The old memory stays until the step is published.
 - **Where rows can't be cut** (their bytes don't fit the alignment), or a backend offers nothing, it's a buffer for each step.
