@@ -1,6 +1,10 @@
 //! Shared memory and the uses of it.
 
-use std::{ops::Range, ptr, slice, sync::Arc};
+use std::{
+    ops::Range,
+    ptr, slice,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLBuffer, MTLDevice as _, MTLResource as _, MTLResourceOptions};
@@ -10,6 +14,7 @@ use crate::{
     Backend,
     access::{self, Access, Use, User},
     freed::Freed,
+    ready::Ready,
 };
 
 /// One Metal buffer and who uses it.
@@ -22,6 +27,9 @@ pub struct Allocation {
     access: Access,
     /// Where the buffer goes.
     freed: Arc<Freed<Raw>>,
+    ready: Arc<Ready>,
+    /// Whether it is among those.
+    is_ready: AtomicBool,
 }
 
 impl Allocation {
@@ -45,6 +53,8 @@ impl Allocation {
             raw,
             access: Access::default(),
             freed: Arc::clone(&backend.freed),
+            ready: Arc::clone(&backend.ready),
+            is_ready: AtomicBool::default(),
         };
         let start = allocation.raw.0.contents().cast::<u8>();
         // SAFETY: shared memory of `padded` bytes, which no one else has yet.
@@ -78,6 +88,15 @@ impl Allocation {
     /// The Metal buffer, for encoding. Its contents may only be used by work that holds a [`Grant`].
     pub fn metal(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.raw.0
+    }
+
+    /// Keeps buffers ready for the GPU, or no longer: each with whether, one after another.
+    pub fn keep_ready(changes: &[(&Self, bool)]) {
+        for of_one in changes.chunk_by(|(a, _), (b, _)| Arc::ptr_eq(&a.ready, &b.ready)) {
+            let changes = of_one.iter();
+            let changes = changes.map(|(of, wanted)| (of.metal(), &of.is_ready, *wanted));
+            of_one[0].0.ready.change(changes);
+        }
     }
 
     /// Where the GPU has the buffer, for launches that [reach](crate::dispatch::Arguments::reached) it.
@@ -120,6 +139,7 @@ impl Allocation {
 /// Neither a handle nor a [`Grant`] is left, so nothing uses the memory any more.
 impl Drop for Allocation {
     fn drop(&mut self) {
+        Self::keep_ready(&[(&*self, false)]);
         let cost = self.raw.0.allocatedSize();
         self.freed.keep(self.padded(), cost, self.raw.clone());
     }
@@ -286,6 +306,7 @@ mod tests {
         assert_matches,
         panic::{self, AssertUnwindSafe},
         sync::Arc,
+        thread,
     };
 
     use objc2_metal::MTLResource as _;
@@ -365,6 +386,68 @@ mod tests {
         assert_eq!(backend.kept_bytes(), 0);
         drop(again);
         assert_eq!(backend.kept_bytes(), 0);
+    }
+
+    /// Until it's said otherwise, or the memory is freed. Freed memory that is used again isn't ready.
+    #[test]
+    fn memory_is_ready_while_it_is_wanted() {
+        let backend = Backend::new().unwrap();
+        backend.keep_freed(1 << 20);
+        // A virtual GPU has no set, and asking does nothing there.
+        let has = backend.ready.count().is_some();
+        let of = |backend: &Backend| backend.ready.count().unwrap_or(0);
+        let count = || of(&backend);
+        let want = |ready: usize| if has { ready } else { 0 };
+        let [one, two] = [64, 64].map(|len| Allocation::new(&backend, len).unwrap());
+        assert_eq!(count(), want(0));
+        let keep = Allocation::keep_ready;
+        keep(&[(&one, true), (&one, true), (&two, true)]);
+        assert_eq!(count(), want(2));
+        keep(&[(&one, true), (&two, false)]);
+        keep(&[(&two, false)]);
+        assert_eq!(count(), want(1));
+        drop(one);
+        assert_eq!(count(), want(0));
+        let again = Allocation::new(&backend, 64).unwrap();
+        assert_eq!(count(), want(0));
+        keep(&[(&again, true)]);
+        assert_eq!(count(), want(1));
+        // The last one counts.
+        keep(&[(&again, false), (&again, true), (&two, true), (&two, false)]);
+        assert_eq!(count(), want(1));
+        keep(&[(&again, true), (&again, false)]);
+        assert_eq!(count(), want(0));
+        // Each backend has its own.
+        let other = Backend::new().unwrap();
+        let theirs = Allocation::new(&other, 64).unwrap();
+        keep(&[(&again, true), (&theirs, true), (&two, true)]);
+        assert_eq!((count(), of(&other)), (want(2), want(1)));
+        drop((theirs, again));
+        assert_eq!((count(), of(&other)), (want(1), want(0)));
+    }
+
+    /// Whoever comes last decides, and a buffer that is gone isn't in the set.
+    #[test]
+    fn threads_that_disagree_leave_no_buffer_behind() {
+        let backend = Backend::new().unwrap();
+        let one = Allocation::new(&backend, 64).unwrap();
+        thread::scope(|scope| {
+            for ready in [true, false, true, false] {
+                let one = &one;
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        Allocation::keep_ready(&[(one, ready)]);
+                    }
+                });
+            }
+        });
+        // Unless it's a virtual GPU, which has no set.
+        let count = || backend.ready.count();
+        assert!(count().is_none_or(|ready| ready < 2));
+        Allocation::keep_ready(&[(&one, true)]);
+        assert!(count().is_none_or(|ready| ready == 1), "{:?}", count());
+        drop(one);
+        assert!(count().is_none_or(|ready| ready == 0), "{:?}", count());
     }
 
     #[test]

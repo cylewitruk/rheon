@@ -85,6 +85,15 @@ impl<B: Backend> Slot<B> {
         self.assignment.as_ref().map(|a| a.key)
     }
 
+    /// Asks for slots' memory to be [kept ready](Backend::keep_ready), or no longer: each with whether.
+    pub fn keep_ready(backend: &B, changes: &[(&Arc<Self>, bool)]) {
+        let changes: Vec<_> = changes
+            .iter()
+            .map(|(s, ready)| (&s.buffer, *ready))
+            .collect();
+        backend.keep_ready(&changes);
+    }
+
     /// What the slot holds. Only a successful load makes it [`Resident`](SlotStatus::Resident).
     pub fn status(&self) -> SlotStatus {
         match &self.assignment {

@@ -31,6 +31,7 @@ use crate::{
     dispatch::Dispatch,
     memory::{Allocation, Grant},
     order::{Order, Owner},
+    ready::Ready,
     unwind,
 };
 
@@ -221,11 +222,12 @@ pub struct Queue {
     order: Arc<Order<Leases>>,
 }
 
-/// Opens a command queue on `device` and starts its worker.
-pub fn spawn(device: &ProtocolObject<dyn MTLDevice>) -> Result<Queue> {
+/// Opens a command queue on `device`, which what is `ready` is kept ready for, and starts its worker.
+pub fn spawn(device: &ProtocolObject<dyn MTLDevice>, ready: &Ready) -> Result<Queue> {
     let metal = device
         .newCommandQueue()
         .ok_or_else(|| Error::Backend("no Metal command queue".into()))?;
+    ready.tell(&metal);
     let worker = Worker {
         metal,
         user: User::Queue(access::unique_id()),
