@@ -1,19 +1,24 @@
 //! Recorded kernel launches.
 
-use std::{collections::BTreeMap, ptr::NonNull, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    ptr::{self, NonNull},
+    sync::Arc,
+};
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLComputeCommandEncoder, MTLComputePipelineState as _, MTLResourceUsage, MTLSize,
+    MTLComputeCommandEncoder, MTLComputePipelineState as _, MTLResource, MTLResourceUsage, MTLSize,
 };
-use rheon_core::{Error, Result};
+use rheon_core::{Error, Lease, Result};
 
 use crate::{
     Backend,
-    access::Use,
+    access::{Use, User},
     barrier::Span,
     kernels::Pipeline,
-    memory::{Allocation, View},
+    memory::{Allocation, Grant, View},
 };
 
 /// The most bytes that Metal takes with a launch.
@@ -43,6 +48,68 @@ fn check(grid: Grid, group: [usize; 3], most: usize) -> Result<()> {
     }
 }
 
+/// Leased memory that launches find by themselves. While this is there, nobody writes it.
+pub struct Found {
+    held: Vec<Grant>,
+    /// Their owners may have them back after that.
+    _leases: Vec<Lease<Backend>>,
+}
+
+impl fmt::Debug for Found {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Found")
+            .field("held", &self.held.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Found {
+    /// The buffers of `leases`, which are loaded.
+    pub fn new(leases: Vec<Lease<Backend>>) -> Self {
+        let held = leases.iter().map(|lease| {
+            let allocation = Arc::clone(&lease.buffer().0);
+            Grant::new(allocation, User::Host, Use::Read)
+        });
+        Self {
+            held: held.collect(),
+            _leases: leases,
+        }
+    }
+
+    /// Tells an encoder that its launches use the memory.
+    fn tell(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
+        let held = self.held.iter();
+        let mut resources: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = held
+            .map(|grant| NonNull::from(ProtocolObject::from_ref(grant.allocation().metal())))
+            .collect();
+        let Some(first) = resources.first_mut() else {
+            return;
+        };
+        let first = NonNull::from(first);
+        // SAFETY: as many resources as are counted, which the grants keep.
+        unsafe {
+            encoder.useResources_count_usage(first, self.held.len(), MTLResourceUsage::Read);
+        }
+    }
+}
+
+/// A word that a launch sets if something is wrong.
+#[derive(Clone, Debug)]
+pub struct Flag {
+    word: Arc<Allocation>,
+    means: &'static str,
+}
+
+impl Flag {
+    /// Fails if it's set. Only once the launch has ended.
+    pub fn check(&self) -> Result<()> {
+        if self.word.read().iter().any(|byte| *byte != 0) {
+            return Err(Error::Backend(self.means.into()));
+        }
+        Ok(())
+    }
+}
+
 /// A launch's arguments, with their indices.
 #[derive(Debug, Default)]
 pub struct Arguments {
@@ -50,6 +117,8 @@ pub struct Arguments {
     /// What kernels read by address.
     reached: Vec<View>,
     constants: Vec<(usize, Vec<u8>)>,
+    found: Option<Arc<Found>>,
+    flag: Option<Flag>,
 }
 
 impl Arguments {
@@ -79,6 +148,22 @@ impl Arguments {
     pub fn reached(mut self, view: View) -> Self {
         self.reached.push(view);
         self
+    }
+
+    /// Adds what the kernel finds by itself.
+    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
+    pub fn found(mut self, found: Arc<Found>) -> Self {
+        self.found = Some(found);
+        self
+    }
+
+    /// Adds a word that the kernel sets if what it `means` has happened. Then its batch fails.
+    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
+    pub fn flag(mut self, backend: &Backend, index: usize, means: &'static str) -> Result<Self> {
+        let word = Arc::new(Allocation::new(backend, size_of::<u32>())?);
+        let view = View::from(Arc::clone(&word));
+        self.flag = Some(Flag { word, means });
+        Ok(self.buffer(index, view, Use::Write))
     }
 
     /// Adds a table that the kernel reads, as its bytes: with the launch if Metal takes it there, else as a buffer.
@@ -118,7 +203,7 @@ impl Dispatch {
     ///
     /// # Safety
     ///
-    /// The arguments must be what the kernel declares, and all that it reads by address must be among them. It must only write
+    /// The arguments must be what the kernel declares, and all that it reads by address must be among them, or [found](Arguments::found). It must only write
     /// the buffers given as [`Use::Write`], and stay within [what each view may use](View::bytes): its part, or its whole
     /// allocation.
     pub unsafe fn new(
@@ -153,6 +238,11 @@ impl Dispatch {
             .collect()
     }
 
+    /// What has to be kept until the launch has ended, and then looked at.
+    pub fn after(&self) -> (Option<&Arc<Found>>, Option<&Flag>) {
+        (self.arguments.found.as_ref(), self.arguments.flag.as_ref())
+    }
+
     /// The bytes that the launch uses.
     pub fn spans(&self) -> Vec<Span> {
         self.views()
@@ -182,6 +272,13 @@ impl Dispatch {
         for allocation in reached.values() {
             let buffer = ProtocolObject::from_ref(allocation.metal());
             encoder.useResource_usage(buffer, MTLResourceUsage::Read);
+        }
+        let found = dispatches
+            .iter()
+            .filter_map(|d| d.arguments.found.as_deref());
+        let found: BTreeMap<_, _> = found.map(|found| (ptr::from_ref(found), found)).collect();
+        for found in found.values() {
+            found.tell(encoder);
         }
         for dispatch in dispatches {
             before(dispatch);

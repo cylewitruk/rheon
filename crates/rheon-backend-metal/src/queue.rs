@@ -29,7 +29,7 @@ use crate::{
     Backend, Batch, Buffer, Completion, Signal,
     access::{self, Use, User},
     barrier::Running,
-    dispatch::Dispatch,
+    dispatch::{Dispatch, Flag, Found},
     memory::{Allocation, Grant},
     order::{Order, Owner},
     ready::Ready,
@@ -54,6 +54,16 @@ pub enum Command {
 }
 
 impl Command {
+    /// The launch, if it is one.
+    const fn dispatch(&self) -> Option<&Dispatch> {
+        match self {
+            Self::Dispatch(dispatch) => Some(dispatch),
+            Self::Copy { .. } => None,
+            #[cfg(test)]
+            Self::Panic => None,
+        }
+    }
+
     /// The allocations that the command uses.
     fn uses(&self) -> Vec<(&Arc<Allocation>, Use)> {
         match self {
@@ -348,7 +358,7 @@ impl Worker {
     }
 
     fn encode(&self, part: &[Command], id: BatchId, owner: &Owner<Leases>) -> Result<Completion> {
-        let grants = self.grants(part);
+        let held = Held::new(part, self.grants(part));
         let commands = self
             .metal
             .commandBuffer()
@@ -356,7 +366,7 @@ impl Worker {
         encode(part, &commands)?;
         let (signal, done) = Signal::new();
         let times = self.times.clone().map(|times| (times, id));
-        on_completed(&commands, grants, times, signal, owner.clone());
+        on_completed(&commands, held, times, signal, owner.clone());
         commands.commit();
         Ok(done)
     }
@@ -380,26 +390,56 @@ fn strongest<T>(uses: impl Iterator<Item = (u64, T, Use)>) -> impl Iterator<Item
     merged.into_values()
 }
 
+/// What a part holds until the GPU has finished with it.
+struct Held {
+    grants: Vec<Grant>,
+    found: Vec<Arc<Found>>,
+    flags: Vec<Flag>,
+}
+
+impl Held {
+    fn new(part: &[Command], grants: Vec<Grant>) -> Self {
+        let launches = part.iter().filter_map(Command::dispatch);
+        let (found, flags): (Vec<_>, Vec<_>) = launches.map(Dispatch::after).unzip();
+        Self {
+            grants,
+            found: found.into_iter().flatten().cloned().collect(),
+            flags: flags.into_iter().flatten().cloned().collect(),
+        }
+    }
+
+    /// Lets go of all, and fails if a launch has set its flag.
+    fn end(self) -> Result<()> {
+        let Self {
+            grants,
+            found,
+            flags,
+        } = self;
+        drop((grants, found));
+        flags.iter().try_for_each(Flag::check)
+    }
+}
+
 /// When `commands` complete: ends their access, resolves `signal`, and drops the share in the batch, in that order.
 fn on_completed(
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
-    grants: Vec<Grant>,
+    held: Held,
     times: Option<(Times, BatchId)>,
     signal: Signal,
     owner: Owner<Leases>,
 ) {
-    let held = Mutex::new(Some((grants, times, signal, owner)));
+    let held = Mutex::new(Some((held, times, signal, owner)));
     let block = RcBlock::new(sendable(
         move |commands: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-            let Some((grants, times, signal, owner)) = lock(&held).take() else {
+            let Some((held, times, signal, owner)) = lock(&held).take() else {
                 return;
             };
             // Nothing may unwind into Metal.
             let outcome = unwind::contain(|| {
-                drop(grants);
+                let flagged = held.end();
                 // SAFETY: Metal passes the command buffer that completed.
                 let commands = unsafe { commands.as_ref() };
-                let outcome = outcome(commands);
+                let outcome = outcome(commands).and_then(|()| flagged.map_err(Arc::new));
                 if let Some((times, id)) = times {
                     let ran = outcome.is_ok().then(|| ran(commands)).flatten();
                     lock(&times).entry(id).or_default().push(ran);

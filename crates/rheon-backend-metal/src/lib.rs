@@ -44,6 +44,8 @@ mod moe;
 mod order;
 mod queue;
 mod ready;
+#[cfg(all(feature = "moe", feature = "quant-mlx"))]
+mod routed;
 #[cfg(feature = "ssm")]
 mod ssm;
 mod unwind;

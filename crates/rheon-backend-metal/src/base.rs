@@ -82,6 +82,15 @@ impl Matrix {
         }
     }
 
+    /// The matrix, if it's quantized.
+    #[cfg(all(feature = "moe", feature = "quant-mlx"))]
+    pub const fn quantized(&self) -> Option<&Quantized> {
+        match &self.0 {
+            Kind::Quantized(matrix) => Some(matrix),
+            Kind::Dense(_) => None,
+        }
+    }
+
     /// Fails if the matrix is quantized: the rows of such a product may depend on each other, which [`ExactLinear<Dense>`]
     /// rules out.
     #[cfg_attr(

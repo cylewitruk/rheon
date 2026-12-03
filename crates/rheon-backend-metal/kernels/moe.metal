@@ -77,3 +77,46 @@ template <typename T>
   }
   out[size_t(at.y) * width + at.x] = sum;
 }
+
+// The same for a route, all of whose picks follow each other. By id, and equal ones as they are, or as they are. Says if one isn't in
+// `places`, three words for each expert.
+template <typename T, bool by_id>
+[[kernel]] void combine_routed(
+    const device T* outputs [[buffer(0)]],
+    const device uint* route [[buffer(1)]],
+    const device ulong* places [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    const constant int& width [[buffer(4)]],
+    const constant int& top [[buffer(5)]],
+    const constant int& experts [[buffer(6)]],
+    device atomic_uint* missing [[buffer(7)]],
+    uint2 at [[thread_position_in_grid]]) {
+  const device uint* ids = route + size_t(at.y) * 2 * top;
+  const device float* weights = (const device float*)(ids + top);
+  outputs += size_t(at.y) * top * width + at.x;
+  if (at.x == 0) {
+    for (int k = 0; k < top; k++) {
+      if (ids[k] >= uint(experts) || places[size_t(ids[k]) * 3] == 0) {
+        atomic_store_explicit(missing, 1, memory_order_relaxed);
+      }
+    }
+  }
+  T sum = T(0);
+  int last = -1;
+  for (int k = 0; k < top; k++) {
+    int next = k;
+    if (by_id) {
+      next = -1;
+      for (int other = 0; other < top; other++) {
+        const bool after = last < 0 || ids[other] > ids[last] || (ids[other] == ids[last] && other > last);
+        if (after && (next < 0 || ids[other] < ids[next])) {
+          next = other;
+        }
+      }
+      last = next;
+    }
+    const float value = outputs[size_t(next) * width];
+    sum = static_cast<T>(float(sum) + float(static_cast<T>(weights[next] * value)));
+  }
+  out[size_t(at.y) * width + at.x] = sum;
+}
