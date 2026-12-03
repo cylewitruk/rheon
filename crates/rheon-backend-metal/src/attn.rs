@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use rheon_core::{DType, Dense, Error, Profile, Result, TensorDesc, backend::Backend as _};
+use rheon_core::{
+    Batch as _, DType, Dense, Error, Profile, Result, TensorDesc, backend::Backend as _,
+};
 use rheon_layers_attn::{
     CacheRows, ExactLatentAttention, IndexState, LatentArithmetic, LatentAttention, LatentParams,
     LatentState, LatentWeights, PooledIndex, Rounding, check_latent,

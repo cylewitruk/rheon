@@ -38,9 +38,9 @@ Names are examples, from the public code. Variants of a family differ.
 | Gated, SiLU | Most | Built |
 | Gated, GELU | Gemma | Open |
 | No gate, squared ReLU | Nemotron | Open |
-| Experts picked by softmax of all scores | Mixtral, Qwen3 | Open: routers use sigmoid |
-| Experts picked by score, then softmax of the picks | gpt-oss | Open |
-| Experts picked by the token itself | DeepSeek-V4 | Open: routers see activations only |
+| Experts picked by softmax of all scores | Mixtral, Qwen3 | Built on the CPU |
+| Experts picked by score, then softmax of the picks | gpt-oss | Built on the CPU |
+| Experts picked by the token itself | DeepSeek-V4 | Built on the CPU |
 | Experts picked by sigmoid | DeepSeek-V3, GLM-5, MiniMax-M2 | Built |
 | Shared experts | DeepSeek, GLM-5, Kimi | Built |
 | **Around the layers** | | |
@@ -55,11 +55,11 @@ The first two would be expensive to change late, so they are settled when plan i
 
 | Lean | What would fix it |
 | ---- | ---- |
-| **A router's only input is activations** | Tokens and positions as plan inputs that any stage may read |
+| **Only the embedding and routers read tokens, and nothing reads positions** | Tokens and positions as plan inputs that any stage may read |
 | **A layer owns its own cache** | Caches named by the model, which layers refer to. One may have dropped rows that another layer still needs |
-| All experts of a layer have one layout, and a store's slots the size of its largest record | [Mixed experts](plans/15-composable-models.md#mixed-experts) |
-| A router's contract has sigmoid scores and a bias | Scoring and weighing as separate choices, with the second family of experts |
-| An expert is a gate, an up and a down matrix | A record is a list of matrices already; the `moe` family's calls aren't yet |
+| A store's slots have the size of its largest record | [Mixed experts](plans/15-composable-models.md#mixed-experts) |
+| Metal has one way to route | [Experts as parts](plans/16-expert-parts.md) has the others, on the CPU |
+| Metal runs one kind of expert | [Experts as parts](plans/16-expert-parts.md): on the CPU, any that can be written in steps, or that brings what runs it. Nemotron-H's projection around its experts, and what it adds up in, are later |
 | A residual has one norm, before | A second, optional one, with the first model that has it |
 | Attention has no positions | Positions are part of a step's input from step 2b on |
 | Nearly every test's model is a GLM-5 | The second family's tests, and toy models for core: one without attention, one with parts side by side |

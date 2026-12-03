@@ -176,6 +176,16 @@ impl backend::Batch<Backend> for Batch {
     fn retain(&mut self, lease: Lease<Backend>) {
         self.leases.push(lease);
     }
+
+    fn atomically<T>(&mut self, record: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let (steps, leases) = (self.steps.len(), self.leases.len());
+        let done = record(self);
+        if done.is_err() {
+            self.steps.truncate(steps);
+            self.leases.truncate(leases);
+        }
+        done
+    }
 }
 
 type Job = (Vec<Step<Command>>, Owner<Leases>);

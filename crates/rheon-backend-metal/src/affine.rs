@@ -6,7 +6,8 @@
 use std::{fmt, sync::Arc};
 
 use rheon_core::{
-    DType, Error, HostMatrix as _, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic,
+    Batch as _, DType, Error, HostMatrix as _, RecordPart, Result, TensorDesc, TensorView,
+    WeightArithmetic,
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors};
 

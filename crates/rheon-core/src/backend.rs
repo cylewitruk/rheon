@@ -93,6 +93,11 @@ pub trait Batch<B: Backend>: Send + 'static {
     fn wait(&mut self, completion: &B::Completion);
     /// Keeps `lease` pinned until this batch's completion resolves.
     fn retain(&mut self, lease: Lease<B>);
+    /// Runs `record`. If it returns an error, takes back everything that it recorded, waited for and retained, also in calls
+    /// inside it that succeeded.
+    fn atomically<T>(&mut self, record: impl FnOnce(&mut Self) -> Result<T>) -> Result<T>
+    where
+        Self: Sized;
 }
 
 /// A one-shot completion point. Clones observe the same outcome. Completions are only created with their

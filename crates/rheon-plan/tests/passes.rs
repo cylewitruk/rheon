@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    ExpertCatalog, QuantFormat, Result,
+    ExpertCatalog, Experts, Result,
     ir::{Block, Lane, StepPlan, StepShape, ValueKind},
 };
 use rheon_plan::Pass;
@@ -12,18 +12,22 @@ use rheon_plan::Pass;
 /// Appends a router stage for `layer`.
 struct AddRouter(u16);
 impl<B: rheon_core::Backend> Pass<B> for AddRouter {
-    type Lower<'a, Q: QuantFormat> = ();
+    type Lower<'a, X: Experts> = ();
 
-    fn lowerer<'a, Q: QuantFormat>(
-        &'a self,
-        _: Option<&'a ExpertCatalog<Q>>,
-    ) -> Self::Lower<'a, Q> {
-    }
+    fn lowerer<'a, X: Experts>(&'a self, _: Option<&'a ExpertCatalog<X>>) -> Self::Lower<'a, X> {}
 
     fn run(&self, plan: &mut StepPlan<B>) -> Result<()> {
         let x = plan.input(ValueKind::Activation);
         let route = plan.value(ValueKind::Route);
-        plan.push(Block::Router { layer: self.0 }, Lane::Gpu, [x], [route]);
+        plan.push(
+            Block::Router {
+                layer: self.0,
+                tokens: false,
+            },
+            Lane::Gpu,
+            [x],
+            [route],
+        );
         Ok(())
     }
 }
@@ -31,16 +35,12 @@ impl<B: rheon_core::Backend> Pass<B> for AddRouter {
 /// Counts runs.
 struct Count<'a>(&'a AtomicUsize);
 impl<B: rheon_core::Backend> Pass<B> for Count<'_> {
-    type Lower<'a, Q: QuantFormat>
+    type Lower<'a, X: Experts>
         = ()
     where
         Self: 'a;
 
-    fn lowerer<'a, Q: QuantFormat>(
-        &'a self,
-        _: Option<&'a ExpertCatalog<Q>>,
-    ) -> Self::Lower<'a, Q> {
-    }
+    fn lowerer<'a, X: Experts>(&'a self, _: Option<&'a ExpertCatalog<X>>) -> Self::Lower<'a, X> {}
 
     fn run(&self, _: &mut StepPlan<B>) -> Result<()> {
         self.0.fetch_add(1, Ordering::Relaxed);
@@ -73,7 +73,7 @@ fn tuple_runs_passes_in_order() {
         .stages()
         .iter()
         .map(|s| match s.block {
-            Block::Router { layer } => layer,
+            Block::Router { layer, .. } => layer,
             _ => unreachable!(),
         })
         .collect();

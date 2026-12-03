@@ -3,23 +3,26 @@
 use std::{assert_matches, cell::RefCell, collections::HashMap, sync::Arc};
 
 use rheon_arch_glm5::{
-    AttentionKind, Choices, Config, Coverage, ExpertLimits, FeedForwardKind, Glm5, LayerView,
-    ProductLimits, State,
+    AttentionKind, Choices, Config, Coverage, ExpertLimits, FeedForwardKind, Glm5, GlmExperts,
+    LayerView, Parts, Preset, ProductLimits, State,
 };
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
     Architecture as _, Backend as _, Commit, DType, Dense, DeviceBuffer as _, Error, ExpertCatalog,
-    Profile, Result, Sequence, SequenceState as _, Step, TensorDesc, TensorSource, TensorView,
+    Experts, Profile, RecordArithmetic, Result, Sequence, SequenceState as _, Set, Step,
+    TensorDesc, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
 };
 use rheon_experts::{OnDemand, SourceReader};
 use rheon_layers_attn::CacheRows;
-use rheon_layers_moe::Normalize;
+use rheon_layers_ffn::{SwigluParams, SwigluWeights};
+use rheon_layers_moe::{Best, ByParts, Fused, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu};
 
-type Store = OnDemand<Backend, SourceReader<Dense, Weights>>;
-type Model = Glm5<Backend, Dense, Store>;
+type Routed = <Preset<Dense> as Parts>::Experts;
+type Store = OnDemand<Backend, SourceReader<Routed, Weights>>;
+type Model = Glm5<Backend, Preset<Dense>, Store>;
 
 const HIDDEN: usize = 8;
 const VOCAB: usize = 11;
@@ -160,8 +163,12 @@ impl Weights {
     }
 }
 
-fn catalog() -> Arc<ExpertCatalog<Dense>> {
-    Arc::new(rheon_arch_glm5::catalog(&config(DType::F32), &Dense, &Weights::new()).unwrap())
+fn catalog() -> Arc<ExpertCatalog<Routed>> {
+    catalog_of(&config(DType::F32))
+}
+
+fn catalog_of(config: &Config) -> Arc<ExpertCatalog<Routed>> {
+    Arc::new(rheon_arch_glm5::catalog(config, &Dense, &Weights::new()).unwrap())
 }
 
 /// A store with room for one layer's experts and a half, so some are evicted.
@@ -181,12 +188,13 @@ fn model(t: DType) -> Model {
 
 fn model_of(config: Config) -> Model {
     let backend = Arc::new(Backend::new());
+    let catalog = catalog_of(&config);
     Glm5::load(
         backend,
         config,
         &Dense,
         &Weights::new(),
-        catalog(),
+        catalog,
         experts(),
         &Coverage::default(),
     )
@@ -231,7 +239,7 @@ fn step(
         &members,
         &stages,
         |done, values| {
-            let route = routes.next().expect("a boundary per route").route;
+            let route = routes.next().expect("a boundary per route");
             model.land(done, route, values)
         },
     )?;
@@ -319,6 +327,79 @@ fn a_prompt_matches_decoding_it_token_by_token() {
             decode(&model, &mut whole, &[7, 8]),
             decode(&model, &mut pieces, &[7, 8])
         );
+    }
+}
+
+/// The model's own parts, but experts and routing step by step.
+struct Stepwise;
+
+impl Parts for Stepwise {
+    type Experts = Set<Swiglu, Dense, ByParts>;
+    type Route = Parted<Sigmoid, Best, OfScores>;
+}
+
+/// The same bytes as the kernels, in both profiles, for prompts and decoded tokens.
+#[test]
+fn parts_give_what_the_kernels_give() {
+    type Mine = <Stepwise as Parts>::Experts;
+    type Slow = Glm5<Backend, Stepwise, OnDemand<Backend, SourceReader<Mine, Weights>>>;
+    for (t, profile) in [
+        (DType::F32, Profile::Native),
+        (DType::BF16, Profile::Native),
+        (DType::BF16, Profile::Replay),
+    ] {
+        let config = config(t).with_profile(profile);
+        let catalog: Arc<ExpertCatalog<Mine>> =
+            Arc::new(rheon_arch_glm5::catalog(&config, &Dense, &Weights::new()).unwrap());
+        let reader = SourceReader::new(Arc::clone(&catalog), Weights::new());
+        let store = OnDemand::new(Arc::new(Backend::new()), 7, reader).unwrap();
+        let slow: Slow = Glm5::load(
+            Arc::new(Backend::new()),
+            config.clone(),
+            &Dense,
+            &Weights::new(),
+            catalog,
+            store,
+            &Coverage::default(),
+        )
+        .unwrap();
+        let fast = model_of(config);
+        let shape = StepShape::Prefill { tokens: 9 };
+        let tokens = TOKENS
+            .iter()
+            .flat_map(|t| t.to_le_bytes())
+            .collect::<Vec<_>>();
+        let queue = Backend::new().new_queue().unwrap();
+        let backend = Backend::new();
+        let plan = Slow::plan(slow.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
+        let mut values = Bindings::new(&plan);
+        let input = Bound::Buffer(Buffer::from_bytes(tokens));
+        values.bind(plan.inputs()[0], input).unwrap();
+        let mut sequence = Sequence::new(slow.state().unwrap());
+        let mut pass = Step::new(&queue);
+        pass.stage(&mut sequence, 9).unwrap();
+        let boundaries = Slow::boundaries(&plan);
+        let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
+        let mut routes = boundaries.iter();
+        pass.encode_segmented(
+            &queue,
+            &plan,
+            &(Arch(&slow),),
+            &mut values,
+            &[&sequence],
+            &stages,
+            |done, values| slow.land(done, routes.next().unwrap(), values),
+        )
+        .unwrap();
+        pass.submit(&queue)
+            .unwrap()
+            .finish(&mut [&mut sequence], &[9])
+            .unwrap();
+        let logits = plan.stages().last().unwrap().outputs[0];
+        let got = values.buffer(logits).unwrap().to_bytes();
+        let mut one = self::sequence(&fast);
+        let (want, _) = step(&fast, shape, &TOKENS, &mut [&mut one], &[9], &[9]).unwrap();
+        assert!(got == want, "{t:?} {profile:?}");
     }
 }
 
@@ -512,7 +593,7 @@ fn held(model: &Model, sequence: &mut Seq) -> Vec<Vec<u8>> {
         &mut values,
         &[&*sequence],
         &stages,
-        |done, values| model.land(done, routes.next().unwrap().route, values),
+        |done, values| model.land(done, routes.next().unwrap(), values),
     )
     .unwrap();
     step.submit(&queue)
@@ -612,6 +693,113 @@ fn settings_that_are_not_built_are_refused() {
     }
     let unknown = document().replace("indexed_attention", "window_attention");
     assert!(serde_json::from_str::<Config>(&unknown).is_err());
+}
+
+#[test]
+fn a_catalog_made_for_other_settings_is_refused() {
+    let load = |config: Config| {
+        Model::load(
+            Arc::new(Backend::new()),
+            config,
+            &Dense,
+            &Weights::new(),
+            catalog_of(&self::config(DType::F32)),
+            experts(),
+            &Coverage::default(),
+        )
+        .map(|_| ())
+    };
+    load(config(DType::F32)).unwrap();
+    assert_matches!(load(config(DType::BF16)), Err(Error::InvalidConfig(_)));
+    let mut other = config(DType::F32);
+    other.clamp = Some(1.0);
+    assert_matches!(load(other), Err(Error::InvalidConfig(_)));
+    // A setting that isn't a number is still the same setting.
+    let mut strange = config(DType::F32);
+    strange.clamp = Some(f32::NAN);
+    model_of(strange);
+}
+
+/// The model's experts, whose record has a vector between its matrices.
+struct Longer;
+
+impl Experts for Longer {
+    type Kind = Swiglu;
+    type Quant = Dense;
+    type By = Own;
+}
+
+impl GlmExperts for Longer {
+    fn params(config: &Config, layer: usize) -> Result<SwigluParams> {
+        Routed::params(config, layer)
+    }
+
+    fn names(name: &str) -> Vec<String> {
+        Routed::names(name)
+    }
+
+    fn arithmetic(choices: SwigluWeights<WeightArithmetic>) -> RecordArithmetic {
+        let stored = WeightArithmetic::Stored;
+        [choices.gate, stored, choices.up, stored, choices.down].into()
+    }
+}
+
+struct LongerParts;
+
+impl Parts for LongerParts {
+    type Experts = Longer;
+    type Route = Fused;
+}
+
+/// A replaced expert says which of its matrices the model's choices are for, in the plan and where a plan is checked.
+#[test]
+fn choices_reach_the_matrices_that_the_expert_names() {
+    type Mine = Glm5<Backend, LongerParts, OnDemand<Backend, SourceReader<Longer, Weights>>>;
+    let mut config = config(DType::BF16);
+    config.limits = Some(ProductLimits {
+        forward: Vec::new(),
+        wide: 13,
+        transposed: 4,
+        experts: ExpertLimits {
+            sorted: 2,
+            picks: 2,
+            per_expert: 1,
+        },
+    });
+    let catalog: Arc<ExpertCatalog<Longer>> =
+        Arc::new(rheon_arch_glm5::catalog(&config, &Dense, &Weights::new()).unwrap());
+    let reader = SourceReader::new(Arc::clone(&catalog), Weights::new());
+    let model = Mine::load(
+        Arc::new(Backend::new()),
+        config.clone(),
+        &Dense,
+        &Weights::new(),
+        catalog,
+        OnDemand::new(Arc::new(Backend::new()), 1, reader).unwrap(),
+        &Coverage::default(),
+    )
+    .unwrap();
+    let backend = Backend::new();
+    let shape = StepShape::Prefill { tokens: 40 };
+    let mut plan = Mine::plan(&config, shape, &mut PlanCtx::new(&backend)).unwrap();
+    let (rounded, stored) = (WeightArithmetic::Rounded, WeightArithmetic::Stored);
+    let mut found = 0;
+    for stage in plan.stages() {
+        if let Block::Moe { arithmetic, .. } = &stage.block {
+            let choices = [0, 1, 2, 3, 4].map(|matrix| arithmetic.at(matrix));
+            assert_eq!(choices, [rounded, stored, rounded, stored, rounded]);
+            found += 1;
+        }
+    }
+    assert!(found > 0);
+    model.accepts(&plan).unwrap();
+    // The model's own experts' choices are for others.
+    for stage in plan.stages_mut() {
+        if let Block::Moe { arithmetic, .. } = &mut stage.block {
+            *arithmetic = [rounded; 3].into();
+        }
+    }
+    assert_matches!(model.accepts(&plan), Err(Error::InvalidConfig(_)));
 }
 
 #[test]
@@ -980,13 +1168,7 @@ fn a_step_with_a_writer_left_does_not_publish() {
             &mut values,
             &[&sequence],
             &stages,
-            |done, values| {
-                model.land(
-                    done,
-                    routes.next().expect("a boundary per route").route,
-                    values,
-                )
-            },
+            |done, values| model.land(done, routes.next().expect("a boundary per route"), values),
         )
         .unwrap();
         if !keep {
@@ -1021,11 +1203,12 @@ mod quantized {
     const WIDE: usize = 64;
     const GROUP: usize = 32;
 
-    type Quantized = Glm5<Backend, Affine, OnDemand<Backend, Counted>>;
+    type Packed = <Preset<Affine> as Parts>::Experts;
+    type Quantized = Glm5<Backend, Preset<Affine>, OnDemand<Backend, Counted>>;
 
     /// Counts the records read, from a source it shares with the model.
     struct Counted {
-        reader: SourceReader<Affine, Arc<Weights>>,
+        reader: SourceReader<Packed, Arc<Weights>>,
         reads: Arc<AtomicUsize>,
     }
 
@@ -1247,7 +1430,7 @@ mod quantized {
             &[&*sequence],
             &stages,
             |done, values| {
-                let route = routes.next().expect("a boundary per route").route;
+                let route = routes.next().expect("a boundary per route");
                 model.land(done, route, values)
             },
         )?;
@@ -1384,7 +1567,8 @@ mod quantized {
         let refused = |change: fn(&mut Weights)| {
             let mut weights = Weights::quantized();
             change(&mut weights);
-            rheon_arch_glm5::catalog(&config(DType::F32), &format(), &weights).unwrap_err()
+            let config = config(DType::F32);
+            rheon_arch_glm5::catalog::<Packed>(&config, &format(), &weights).unwrap_err()
         };
         let name = "model.language_model.layers.1.mlp.experts.3";
         assert_eq!(name, EXPERT);

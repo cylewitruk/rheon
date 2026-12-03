@@ -1,14 +1,14 @@
 //! Mixture-of-experts kernels. An expert's buffer holds its record: its gate, up and down matrices.
 
 use rheon_core::{
-    Error, PickId, QuantFormat, RecordArithmetic, RecordLayout, RecordMatrix, RecordPart, Result,
-    Routing, TensorView, WeightArithmetic,
+    Activations, Error, PickId, QuantFormat, RecordArithmetic, RecordMatrix, RecordPart, Records,
+    Result, Routing, TensorView, WeightArithmetic,
     backend::{Batch as _, DeviceBuffer as _},
 };
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
-    ExactMoe, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouter, PickRows, RouterParams,
-    RouterWeights, check_experts, check_router, swiglu_record,
+    ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouter, PickRows,
+    RouterParams, RouterWeights, Swiglu, check_experts, check_router, swiglu_record,
 };
 
 use crate::{
@@ -80,24 +80,22 @@ impl Route {
 pub struct Experts {
     t: Element,
     params: SwigluParams,
-    /// Gate, up and down, in an expert's record.
-    record: [Stored; 3],
     arithmetic: SwigluWeights<WeightArithmetic>,
     x: Buffer,
-    /// Each expert's record and the picks it serves. The batch holds the leases.
-    served: Vec<(Buffer, Vec<PickId>)>,
+    /// Each expert's record, its gate, up and down in it, and the picks it serves. The batch holds the leases.
+    served: Vec<(Buffer, [Stored; 3], Vec<PickId>)>,
     out: Buffer,
 }
 
 /// One matrix of a record.
-struct Stored {
+pub struct Stored {
     loader: Loader,
     shape: [usize; 2],
     parts: Vec<RecordPart>,
 }
 
 impl Stored {
-    fn new<L: base::Stored>(matrix: &RecordMatrix<L>) -> Self {
+    pub fn new<L: base::Stored>(matrix: &RecordMatrix<L>) -> Self {
         Self {
             loader: matrix.layout.loader(),
             shape: [matrix.rows, matrix.cols],
@@ -105,7 +103,13 @@ impl Stored {
         }
     }
 
-    fn load(&self, record: &[u8]) -> Result<Matrix> {
+    /// Its outputs and inputs.
+    pub const fn shape(&self) -> [usize; 2] {
+        self.shape
+    }
+
+    /// The matrix in the bytes of a record.
+    pub fn load(&self, record: &[u8]) -> Result<Matrix> {
         let parts = self
             .parts
             .iter()
@@ -126,10 +130,10 @@ impl Experts {
         let rows = t.read(&self.x);
         let rows: Vec<_> = rows.chunks_exact(self.params.hidden).collect();
         let mut out = Vec::new();
-        for (record, picks) in &self.served {
+        for (record, matrices, picks) in &self.served {
             let [gate, up, down] = {
                 let record = record.lock();
-                let [gate, up, down] = self.record.each_ref().map(|m| m.load(&record));
+                let [gate, up, down] = matrices.each_ref().map(|m| m.load(&record));
                 [gate?, up?, down?]
             };
             for pick in picks {
@@ -204,12 +208,12 @@ impl MoeRouter for Backend {
     }
 }
 
-impl<Q: QuantFormat<Layout: base::Stored>> MoeExperts<Q> for Backend {
+impl<Q: QuantFormat<Layout: base::Stored>> MoeExperts<Swiglu, Q> for Backend {
     fn moe_experts(
         &self,
         batch: &mut Batch,
         params: &SwigluParams,
-        record: &RecordLayout<Q::Layout>,
+        records: &impl Records<Q::Layout>,
         arithmetic: &RecordArithmetic,
         x: &Buffer,
         experts: Vec<ExpertRows<Self>>,
@@ -217,26 +221,34 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeExperts<Q> for Backend {
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
         let rows = t.rows(x, params.hidden)?;
-        let matrices = swiglu_record(params, record)?;
-        for (at, matrix) in matrices.iter().enumerate() {
-            let rounds = base::Stored::rounds(&matrix.layout);
-            base::check_rounded(t, arithmetic.at(at), rounds)?;
+        for layout in records.layouts() {
+            swiglu_record(params, layout)?;
         }
-        let picks = check_experts(params, record, rows, &experts)?;
+        let picks = check_experts(records, rows, &experts)?;
         params.rows(picks).check_bytes(out.byte_len())?;
         let served = experts
             .into_iter()
             .map(|ExpertRows { lease, picks }| {
+                let record = swiglu_record(params, records.of(lease.key())?)?;
+                // Without picks, nothing is read.
+                for (at, matrix) in record.iter().enumerate().filter(|_| !picks.is_empty()) {
+                    let rounds = base::Stored::rounds(&matrix.layout);
+                    base::check_rounded(t, arithmetic.at(at), rounds)?;
+                }
+                Ok((lease, record.each_ref().map(Stored::new), picks))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter_map(|(lease, matrices, picks)| {
                 let weights = lease.buffer().alias();
                 batch.wait(lease.loaded());
                 batch.retain(lease);
-                (weights, picks)
+                (!picks.is_empty()).then_some((weights, matrices, picks))
             })
             .collect();
         batch.run(Command::Moe(Box::new(Op::Experts(Experts {
             t,
             params: *params,
-            record: matrices.each_ref().map(Stored::new),
             arithmetic: SwigluWeights::from(arithmetic),
             x: x.alias(),
             served,
@@ -250,24 +262,26 @@ impl MoeCombine for Backend {
     fn moe_combine(
         &self,
         batch: &mut Batch,
-        params: &SwigluParams,
+        activations: &Activations,
         route: &Routing,
         parts: &[PickRows<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
         route.validate()?;
-        let t = Element::new(params.dtype)?;
-        t.rows(out, params.hidden)?;
-        params.rows(route.rows.len()).check_bytes(out.byte_len())?;
+        let t = Element::new(activations.dtype)?;
+        t.rows(out, activations.width)?;
+        activations
+            .rows(route.rows.len())
+            .check_bytes(out.byte_len())?;
         for part in parts {
-            params
+            activations
                 .rows(part.picks.len())
                 .check_bytes(part.rows.byte_len())?;
         }
         let sources = route.locate(parts.iter().flat_map(|p| p.picks.iter().copied()))?;
         batch.run(Command::Moe(Box::new(Op::Combine(Combine {
             t,
-            hidden: params.hidden,
+            hidden: activations.width,
             route: route.clone(),
             sources,
             parts: parts.iter().map(|p| p.rows.alias()).collect(),
@@ -278,7 +292,9 @@ impl MoeCombine for Backend {
 }
 
 /// Uses the default composition: experts into scratch, then combine.
-impl<Q: QuantFormat<Layout: base::Stored>> MoeBlock<Q> for Backend {}
+impl<Q: QuantFormat<Layout: base::Stored>> MoeBlock<Swiglu, Q> for Backend {}
 
 /// Every row is computed on its own, in a fixed order.
-impl<Q: QuantFormat<Layout: base::Stored>> ExactMoe<Q> for Backend {}
+impl<Q: QuantFormat<Layout: base::Stored>> ExactMoe<Swiglu, Q> for Backend {}
+
+impl ExactRouter for Backend {}

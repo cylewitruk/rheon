@@ -107,7 +107,7 @@ fn queued_reader_pins_the_slot_after_its_lease_drops() {
         rows: lease.buffer(),
     }];
     backend
-        .moe_combine(&mut batch, &params, &route, &rows, &mut out)
+        .moe_combine(&mut batch, &params.activations(), &route, &rows, &mut out)
         .unwrap();
     drop(lease);
     let done = queue.commit(batch);

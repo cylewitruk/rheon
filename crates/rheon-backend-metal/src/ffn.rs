@@ -1,6 +1,8 @@
 //! Dense feed-forward layers.
 
-use rheon_core::{DeviceBuffer as _, Result, TensorDesc, WeightArithmetic, backend::Backend as _};
+use rheon_core::{
+    Batch as _, DeviceBuffer as _, Result, TensorDesc, WeightArithmetic, backend::Backend as _,
+};
 use rheon_layers_base::Linear;
 use rheon_layers_ffn::{FeedForward, SwigluActivation, SwigluParams, SwigluWeights};
 

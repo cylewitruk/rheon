@@ -184,6 +184,8 @@ The right column is a floor: steps that must follow each other make it longer. T
 | F | **Reading the weights early enough** that loads are hidden |
 | G | **What the GPU waits for** between kernels |
 | H | **Newer GPUs' matrix hardware,** when there is one |
+| I | **Relaxed math,** per kernel: Metal may join and reorder sums there. Everything is compiled in safe mode today. Strict and relaxed builds of the same kernels, with their other choices kept (`fast::exp`, contraction), for speed and for how far they are from the exact answer. A relaxed kernel is another arithmetic, with its own checks, for backward passes too |
+| J | **Keeping memory in place:** residency sets, `mlock` of the slots, and neither, with the same slots, budget and recorded accesses, larger than memory and under pressure. What was really locked, page-ins and p95 gaps are recorded, as the system may put residency off. The system's limit on wired memory stays as the user set it |
 
 A to D come before version 1 of the contract. A result counts only at real sizes, with weights larger than the GPU's caches, and at the clock that real decoding has.
 

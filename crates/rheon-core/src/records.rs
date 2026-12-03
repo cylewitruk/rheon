@@ -3,11 +3,13 @@
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fmt,
+    marker::PhantomData,
     ops::Range,
+    slice,
 };
 
 use crate::{
-    Error, ExpertKey, HostMatrix as _, Layout, QuantFormat, Result, TensorDesc, TensorSource,
+    DType, Error, ExpertKey, HostMatrix as _, Layout, QuantFormat, Result, TensorDesc, TensorSource,
 };
 
 /// Every tensor of a record starts at a multiple of this many bytes.
@@ -115,20 +117,154 @@ impl<L: Layout> RecordLayout<L> {
     }
 }
 
+/// Rows of activations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Activations {
+    /// Element type.
+    pub dtype: DType,
+    /// Values per row.
+    pub width: usize,
+}
+
+impl Activations {
+    /// Descriptor of `n` rows.
+    pub fn rows(&self, n: usize) -> TensorDesc {
+        TensorDesc::new(self.dtype, [n, self.width])
+    }
+}
+
+/// A kind of expert: what its record holds, and what it reads and makes. Kernels for it are elsewhere.
+pub trait Expert: 'static {
+    /// Sizes and settings of a layer's experts. They are equal if they mean the same, so a NaN setting equals itself.
+    type Params: Clone + fmt::Debug + PartialEq + Send + Sync;
+
+    /// Rows and columns of an expert's matrices, in the order of its record. A vector has one column.
+    fn shapes(params: &Self::Params) -> Vec<[usize; 2]>;
+
+    /// The rows it reads and makes.
+    fn activations(params: &Self::Params) -> Activations;
+}
+
+/// Everything that goes with a model's experts wherever they go: into the catalog, to what runs them, and to the hosts that run
+/// them for others.
+pub trait Experts: 'static {
+    /// What an expert is.
+    type Kind: Expert;
+    /// The format that its matrices are stored in.
+    type Quant: QuantFormat;
+    /// How experts are run. What that has to be able to do is up to the families that run them.
+    type By: 'static;
+}
+
+/// Sizes and settings of a layer's experts.
+pub type ExpertParams<X> = <<X as Experts>::Kind as Expert>::Params;
+
+/// How a matrix of an expert is stored.
+pub type ExpertLayout<X> = <<X as Experts>::Quant as QuantFormat>::Layout;
+
+/// Experts of kind `K`, stored in format `Q` and run by `V`.
+pub struct Set<K, Q, V>(PhantomData<(K, Q, V)>);
+
+impl<K: Expert, Q: QuantFormat, V: 'static> Experts for Set<K, Q, V> {
+    type Kind = K;
+    type Quant = Q;
+    type By = V;
+}
+
+/// The kind of a model that has no experts.
+#[derive(Clone, Copy, Debug)]
+pub struct NoExpert;
+
+impl Expert for NoExpert {
+    type Params = ();
+
+    fn shapes((): &()) -> Vec<[usize; 2]> {
+        Vec::new()
+    }
+
+    fn activations((): &()) -> Activations {
+        Activations {
+            dtype: DType::F32,
+            width: 0,
+        }
+    }
+}
+
+/// The records of a layer's experts.
+pub trait Records<L> {
+    /// Where the matrices of expert `key` are in its record. Fails if it isn't one of these.
+    fn of(&self, key: ExpertKey) -> Result<&RecordLayout<L>>;
+
+    /// Every layout there is.
+    fn layouts(&self) -> &[RecordLayout<L>];
+}
+
+/// The same layout for every expert of every layer.
+impl<L> Records<L> for RecordLayout<L> {
+    fn of(&self, _: ExpertKey) -> Result<&Self> {
+        Ok(self)
+    }
+
+    fn layouts(&self) -> &[Self] {
+        slice::from_ref(self)
+    }
+}
+
 /// The experts of one layer.
-#[derive(Clone, Debug)]
-struct LayerExperts<L> {
-    layout: RecordLayout<L>,
-    /// Tensor names of each expert, in the order of the layout's parts.
-    experts: Vec<Vec<String>>,
+pub struct LayerExperts<X: Experts> {
+    layer: u16,
+    params: ExpertParams<X>,
+    /// Each layout once.
+    layouts: Vec<RecordLayout<ExpertLayout<X>>>,
+    /// Each expert's layout, and the names of its tensors, in the order of the layout's parts.
+    experts: Vec<(usize, Vec<String>)>,
 }
 
-/// A model's experts: how each layer's are laid out, and which tensors they are. Built from descriptors alone.
-pub struct ExpertCatalog<Q: QuantFormat> {
-    layers: BTreeMap<u16, LayerExperts<Q::Layout>>,
+impl<X: Experts> fmt::Debug for LayerExperts<X> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LayerExperts")
+            .field("layer", &self.layer)
+            .field("params", &self.params)
+            .finish_non_exhaustive()
+    }
 }
 
-impl<Q: QuantFormat> fmt::Debug for ExpertCatalog<Q> {
+impl<X: Experts> LayerExperts<X> {
+    /// Their sizes and settings.
+    pub const fn params(&self) -> &ExpertParams<X> {
+        &self.params
+    }
+
+    /// How many there are.
+    pub const fn count(&self) -> usize {
+        self.experts.len()
+    }
+
+    fn expert(&self, key: ExpertKey) -> Result<&(usize, Vec<String>)> {
+        let layer = self.layer;
+        let own = self.experts.get(usize::from(key.expert));
+        own.filter(|_| key.layer == layer)
+            .ok_or_else(|| Error::InvalidConfig(format!("no {key:?} in layer {layer}")))
+    }
+}
+
+/// Each expert's own.
+impl<X: Experts> Records<ExpertLayout<X>> for LayerExperts<X> {
+    fn of(&self, key: ExpertKey) -> Result<&RecordLayout<ExpertLayout<X>>> {
+        Ok(&self.layouts[self.expert(key)?.0])
+    }
+
+    fn layouts(&self) -> &[RecordLayout<ExpertLayout<X>>] {
+        &self.layouts
+    }
+}
+
+/// A model's experts: how each is laid out, and which tensors it is. Built from descriptors alone.
+pub struct ExpertCatalog<X: Experts> {
+    layers: BTreeMap<u16, LayerExperts<X>>,
+}
+
+impl<X: Experts> fmt::Debug for ExpertCatalog<X> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExpertCatalog")
             .field("layers", &self.layers.keys())
@@ -136,7 +272,7 @@ impl<Q: QuantFormat> fmt::Debug for ExpertCatalog<Q> {
     }
 }
 
-impl<Q: QuantFormat> Default for ExpertCatalog<Q> {
+impl<X: Experts> Default for ExpertCatalog<X> {
     fn default() -> Self {
         Self {
             layers: BTreeMap::new(),
@@ -144,114 +280,119 @@ impl<Q: QuantFormat> Default for ExpertCatalog<Q> {
     }
 }
 
-impl<Q: QuantFormat> ExpertCatalog<Q> {
-    /// Adds layer `layer`, whose experts each have matrices of `shapes`, called `names[expert]`. Fails if a matrix isn't
-    /// in `source` as its shape and the layout of expert 0 say. Reads no values.
+impl<X: Experts> ExpertCatalog<X> {
+    /// Adds layer `layer`, whose experts have matrices called `names[expert]`. Fails if one isn't in `source` with the shape
+    /// that the kind and `params` give. Each may be stored in its own way. Reads no values.
     pub fn add(
         &mut self,
-        format: &Q,
+        format: &X::Quant,
         source: &impl TensorSource,
         layer: u16,
-        shapes: &[[usize; 2]],
+        params: ExpertParams<X>,
         names: &[Vec<String>],
     ) -> Result<()> {
-        let Some(first) = names.first() else {
+        if names.is_empty() {
             return Err(Error::InvalidConfig(format!(
                 "layer {layer} has no experts"
             )));
-        };
-        let matrices = first
-            .iter()
-            .zip(shapes)
-            .map(|(name, &[rows, cols])| Ok((rows, cols, format.matrix(source, name)?.layout())))
-            .collect::<Result<Vec<_>>>()?;
-        let layout = RecordLayout::new(matrices)?;
+        }
+        let shapes = X::Kind::shapes(&params);
+        let mut layouts: Vec<RecordLayout<_>> = Vec::new();
         let mut experts = Vec::with_capacity(names.len());
         for names in names {
-            if names.len() != shapes.len() {
-                return Err(Error::InvalidConfig(format!(
-                    "{} of {} matrices",
-                    names.len(),
-                    shapes.len()
-                )));
-            }
-            let mut tensors = Vec::new();
-            for (name, matrix) in names.iter().zip(layout.matrices()) {
-                let stored = format.matrix(source, name)?;
-                if stored.shape() != [matrix.rows, matrix.cols] || stored.layout() != matrix.layout
-                {
-                    return Err(Error::Shape(format!(
-                        "{name} is {:?} in {:?}, not [{}, {}] in {:?}",
-                        stored.shape(),
-                        stored.layout(),
-                        matrix.rows,
-                        matrix.cols,
-                        matrix.layout
-                    )));
-                }
-                let parts = Q::part_names(&matrix.layout, name);
-                if parts.len() != matrix.parts.len() {
-                    return Err(Error::InvalidConfig(format!(
-                        "{} names for the {} tensors of {name}",
-                        parts.len(),
-                        matrix.parts.len()
-                    )));
-                }
-                for (part, name) in matrix.parts.iter().zip(&parts) {
-                    let desc = source.require(name)?.desc().clone();
-                    if desc != part.desc {
-                        return Err(Error::Shape(format!(
-                            "{name} is {desc:?}, not {:?}",
-                            part.desc
-                        )));
-                    }
-                }
-                tensors.extend(parts);
-            }
-            experts.push(tensors);
+            let (layout, tensors) = expert(format, source, &shapes, names)?;
+            let at = layouts.iter().position(|known| *known == layout);
+            let at = at.unwrap_or_else(|| {
+                layouts.push(layout);
+                layouts.len() - 1
+            });
+            experts.push((at, tensors));
         }
         match self.layers.entry(layer) {
             Entry::Vacant(entry) => {
-                entry.insert(LayerExperts { layout, experts });
+                entry.insert(LayerExperts {
+                    layer,
+                    params,
+                    layouts,
+                    experts,
+                });
                 Ok(())
             }
             Entry::Occupied(_) => Err(Error::InvalidConfig(format!("layer {layer} added twice"))),
         }
     }
 
-    /// The layout of layer `layer`'s records.
-    pub fn layout(&self, layer: u16) -> Result<&RecordLayout<Q::Layout>> {
-        Ok(&self.layer(layer)?.layout)
-    }
-
-    /// Experts of layer `layer`.
-    pub fn experts(&self, layer: u16) -> Result<usize> {
-        Ok(self.layer(layer)?.experts.len())
-    }
-
-    /// Bytes of the largest record.
-    pub fn size(&self) -> usize {
-        self.layers
-            .values()
-            .map(|l| l.layout.size())
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Names of expert `key`'s tensors, in the order of its layout's parts.
-    pub fn tensors(&self, key: ExpertKey) -> Result<&[String]> {
-        self.layer(key.layer)?
-            .experts
-            .get(usize::from(key.expert))
-            .map(Vec::as_slice)
-            .ok_or_else(|| Error::InvalidConfig(format!("no expert {key:?}")))
-    }
-
-    fn layer(&self, layer: u16) -> Result<&LayerExperts<Q::Layout>> {
+    /// The experts of layer `layer`.
+    pub fn layer(&self, layer: u16) -> Result<&LayerExperts<X>> {
         self.layers
             .get(&layer)
             .ok_or_else(|| Error::InvalidConfig(format!("layer {layer} has no experts")))
     }
+
+    /// Where the matrices of expert `key` are in its record.
+    pub fn layout(&self, key: ExpertKey) -> Result<&RecordLayout<ExpertLayout<X>>> {
+        self.layer(key.layer)?.of(key)
+    }
+
+    /// Bytes of the largest record.
+    pub fn size(&self) -> usize {
+        let layouts = self.layers.values().flat_map(|l| &l.layouts);
+        layouts.map(RecordLayout::size).max().unwrap_or(0)
+    }
+
+    /// Names of expert `key`'s tensors, in the order of its layout's parts.
+    pub fn tensors(&self, key: ExpertKey) -> Result<&[String]> {
+        Ok(&self.layer(key.layer)?.expert(key)?.1)
+    }
+}
+
+/// The layout of an expert whose matrices of `shapes` are called `names`, and the names of its tensors.
+fn expert<Q: QuantFormat>(
+    format: &Q,
+    source: &impl TensorSource,
+    shapes: &[[usize; 2]],
+    names: &[String],
+) -> Result<(RecordLayout<Q::Layout>, Vec<String>)> {
+    if names.len() != shapes.len() {
+        return Err(Error::InvalidConfig(format!(
+            "{} of {} matrices",
+            names.len(),
+            shapes.len()
+        )));
+    }
+    let matrices = names.iter().zip(shapes).map(|(name, &[rows, cols])| {
+        let stored = format.matrix(source, name)?;
+        if stored.shape() != [rows, cols] {
+            return Err(Error::Shape(format!(
+                "{name} is {:?}, not [{rows}, {cols}]",
+                stored.shape()
+            )));
+        }
+        Ok((rows, cols, stored.layout()))
+    });
+    let layout = RecordLayout::new(matrices.collect::<Result<Vec<_>>>()?)?;
+    let mut tensors = Vec::new();
+    for (name, matrix) in names.iter().zip(layout.matrices()) {
+        let parts = Q::part_names(&matrix.layout, name);
+        if parts.len() != matrix.parts.len() {
+            return Err(Error::InvalidConfig(format!(
+                "{} names for the {} tensors of {name}",
+                parts.len(),
+                matrix.parts.len()
+            )));
+        }
+        for (part, name) in matrix.parts.iter().zip(&parts) {
+            let desc = source.require(name)?.desc().clone();
+            if desc != part.desc {
+                return Err(Error::Shape(format!(
+                    "{name} is {desc:?}, not {:?}",
+                    part.desc
+                )));
+            }
+        }
+        tensors.extend(parts);
+    }
+    Ok((layout, tensors))
 }
 
 #[cfg(test)]
@@ -259,7 +400,27 @@ mod tests {
     use std::{assert_matches, collections::HashMap};
 
     use super::*;
-    use crate::{DType, Dense, DenseLayout, TensorView};
+    use crate::{Dense, DenseLayout, TensorView};
+
+    /// Matrices of any shapes.
+    struct Shapes;
+
+    impl Expert for Shapes {
+        type Params = Vec<[usize; 2]>;
+
+        fn shapes(params: &Self::Params) -> Vec<[usize; 2]> {
+            params.clone()
+        }
+
+        fn activations(_: &Self::Params) -> Activations {
+            Activations {
+                dtype: DType::U8,
+                width: 3,
+            }
+        }
+    }
+
+    type Plain = Set<Shapes, Dense, ()>;
 
     fn layout() -> RecordLayout<DenseLayout> {
         let byte = DenseLayout(DType::U8);
@@ -341,16 +502,19 @@ mod tests {
             .collect()
     }
 
-    fn catalog(source: &Source) -> Result<ExpertCatalog<Dense>> {
+    fn catalog(source: &Source) -> Result<ExpertCatalog<Plain>> {
         let mut catalog = ExpertCatalog::default();
-        catalog.add(&Dense, source, 4, &[[2, 3], [3, 2]], &names())?;
+        catalog.add(&Dense, source, 4, vec![[2, 3], [3, 2]], &names())?;
         Ok(catalog)
     }
 
     #[test]
     fn a_catalog_knows_each_experts_tensors() {
         let catalog = catalog(&source()).unwrap();
-        assert_eq!((catalog.experts(4).unwrap(), catalog.size()), (2, 22));
+        let layer = catalog.layer(4).unwrap();
+        assert_eq!((layer.count(), catalog.size()), (2, 22));
+        assert_eq!(*layer.params(), [[2, 3], [3, 2]]);
+        assert_eq!(layer.layouts().len(), 1);
         let key = ExpertKey {
             layer: 4,
             expert: 1,
@@ -371,21 +535,13 @@ mod tests {
     }
 
     #[test]
-    fn experts_that_differ_are_refused() {
-        for (dtype, shape) in [
-            (DType::U8, [2, 3]),
-            (DType::U8, [6, 1]),
-            (DType::F16, [3, 2]),
-        ] {
+    fn experts_of_other_shapes_are_refused() {
+        for shape in [[2, 3], [6, 1]] {
             let mut source = source();
-            let desc = TensorDesc::new(dtype, shape);
+            let desc = TensorDesc::new(DType::U8, shape);
             let bytes = vec![0; desc.byte_len()];
             source.0.insert("1.b.weight".into(), (desc, bytes));
-            assert_matches!(
-                catalog(&source),
-                Err(Error::Shape(_)),
-                "{dtype:?} {shape:?}"
-            );
+            assert_matches!(catalog(&source), Err(Error::Shape(_)), "{shape:?}");
         }
         let mut missing = source();
         missing.0.remove("1.a.weight");
@@ -393,11 +549,32 @@ mod tests {
     }
 
     #[test]
+    fn each_expert_has_its_own_layout() {
+        let mut source = source();
+        let desc = TensorDesc::new(DType::F16, [3, 2]);
+        let bytes = vec![0; desc.byte_len()];
+        source.0.insert("1.b.weight".into(), (desc, bytes));
+        let catalog = catalog(&source).unwrap();
+        let layer = catalog.layer(4).unwrap();
+        assert_eq!(layer.layouts().len(), 2);
+        let key = |layer, expert| ExpertKey { layer, expert };
+        let sizes = [0, 1].map(|e| layer.of(key(4, e)).unwrap().size());
+        assert_eq!((sizes, catalog.size()), ([22, 28], 28));
+        assert_eq!(
+            catalog.layout(key(4, 1)).unwrap(),
+            layer.of(key(4, 1)).unwrap()
+        );
+        for other in [key(4, 2), key(3, 1)] {
+            assert_matches!(layer.of(other), Err(Error::InvalidConfig(_)));
+        }
+    }
+
+    #[test]
     fn a_layer_is_added_once() {
         let mut catalog = catalog(&source()).unwrap();
         // Other experts for the same layer, valid in themselves.
         let swapped: Vec<Vec<String>> = names().into_iter().rev().collect();
-        let again = catalog.add(&Dense, &source(), 4, &[[2, 3], [3, 2]], &swapped);
+        let again = catalog.add(&Dense, &source(), 4, vec![[2, 3], [3, 2]], &swapped);
         assert_matches!(again, Err(Error::InvalidConfig(_)));
         for expert in 0..2 {
             let key = ExpertKey { layer: 4, expert };
@@ -405,7 +582,7 @@ mod tests {
             assert_eq!(catalog.tensors(key).unwrap(), want);
         }
         assert_matches!(
-            catalog.add(&Dense, &source(), 5, &[], &[]),
+            catalog.add(&Dense, &source(), 5, Vec::new(), &[]),
             Err(Error::InvalidConfig(_))
         );
     }

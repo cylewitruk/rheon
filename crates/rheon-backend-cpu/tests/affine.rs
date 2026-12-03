@@ -2,21 +2,25 @@
 
 mod common;
 
-use std::{assert_matches, collections::HashMap, sync::Arc};
+use std::{assert_matches, collections::HashMap, slice, sync::Arc};
 
 use common::{TYPES, bits, buffer, empty, read, round, run, values};
 use half::{bf16, f16};
-use rheon_backend_cpu::{Backend, Buffer, Matrix};
+use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
-    Backend as _, DType, Dense, DenseMatrix, Error, ExpertCatalog, HostMatrix as _, Picks,
-    Priority, QuantFormat as _, Queue as _, RecordArithmetic, Result, RouteRow, Routing,
-    TensorDesc, TensorSource, TensorView, WeightArithmetic,
+    Activations, Backend as _, DType, Dense, DenseMatrix, Error, Expert, ExpertCatalog,
+    ExpertStore as _, HostMatrix as _, LayerExperts, Picks, Priority, QuantFormat, Queue as _,
+    RecordArithmetic, Records, Result, RouteRow, Routing, Set, TensorDesc, TensorSource,
+    TensorView, WeightArithmetic,
 };
 use rheon_experts::{OnDemand, SourceReader};
 use rheon_layers_attn::{ExactLatentAttention, LatentAttention};
 use rheon_layers_base::{Embedding, ExactLinear, Linear};
 use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
-use rheon_layers_moe::{MoeBlock, MoeExperts, request, swiglu_shapes};
+use rheon_layers_moe::{
+    ByParts, ExpertRows, ExpertSteps, Formula, MoeBlock, MoeExperts, Own, RunsExperts, Steps,
+    Swiglu, Values, request,
+};
 use rheon_layers_ssm::{DeltaAttention, ExactDeltaAttention};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
 
@@ -56,7 +60,12 @@ impl Source {
 
     /// A 4-bit matrix with scales and biases of type `t`.
     fn quantized(&mut self, name: &str, rows: usize, t: DType, seed: u16) {
-        let words: Vec<u8> = (0..rows * COLS / 8)
+        self.packed(name, rows, t, seed, 4);
+    }
+
+    /// The same with `bits` per weight.
+    fn packed(&mut self, name: &str, rows: usize, t: DType, seed: u16, bits: usize) {
+        let words: Vec<u8> = (0..rows * COLS * bits / 32)
             .flat_map(|i| {
                 let word = u32::try_from(i).unwrap().wrapping_mul(0x9E37_79B9) ^ u32::from(seed);
                 word.to_le_bytes()
@@ -65,7 +74,7 @@ impl Source {
         self.put(
             &format!("{name}.weight"),
             DType::U32,
-            &[rows, COLS / 8],
+            &[rows, COLS * bits / 32],
             words,
         );
         for (part, seed) in [("scales", seed + 1), ("biases", seed + 2)] {
@@ -352,6 +361,9 @@ fn an_unquantized_matrix_is_held_as_is() {
     assert_matches!(held, AffineTensors::Dense(_));
 }
 
+/// Quantized experts, run by the backend's kernels.
+type Stored4 = Set<Swiglu, Affine, Own>;
+
 #[test]
 fn experts_run_from_quantized_records() {
     let mut source = Source::default();
@@ -369,9 +381,8 @@ fn experts_run_from_quantized_records() {
         clamp: Some(1.5),
         stacked: false,
     };
-    let mut catalog = ExpertCatalog::default();
-    let shapes = swiglu_shapes(&params);
-    catalog.add(&affine(), &source, 0, &shapes, &names).unwrap();
+    let mut catalog = ExpertCatalog::<Stored4>::default();
+    catalog.add(&affine(), &source, 0, params, &names).unwrap();
     let catalog = Arc::new(catalog);
     let reader = SourceReader::new(Arc::clone(&catalog), Source(source.0.clone()));
     let store = OnDemand::new(Arc::new(Backend::new()), 2, reader).unwrap();
@@ -386,8 +397,8 @@ fn experts_run_from_quantized_records() {
     let mut out = empty(&params.rows(1));
     run(|b, batch| {
         let experts = request(&store, 0, &Picks::all(&route), Priority::Demand)?;
-        let record = catalog.layout(0)?;
-        MoeBlock::<Affine>::moe_block(
+        let record = catalog.layer(0)?;
+        MoeBlock::<Swiglu, Affine>::moe_block(
             b,
             batch,
             &params,
@@ -523,9 +534,8 @@ fn experts_use_their_choices_however_their_picks_are_split() {
     for (seed, name) in (50..).step_by(3).zip(names.iter().flatten()) {
         source.quantized(name, COLS, DType::BF16, seed);
     }
-    let mut catalog = ExpertCatalog::default();
-    let shapes = swiglu_shapes(&SWIGLU);
-    catalog.add(&affine(), &source, 0, &shapes, &names).unwrap();
+    let mut catalog = ExpertCatalog::<Stored4>::default();
+    catalog.add(&affine(), &source, 0, SWIGLU, &names).unwrap();
     let catalog = Arc::new(catalog);
     let reader = SourceReader::new(Arc::clone(&catalog), Source(source.0.clone()));
     let store = OnDemand::new(Arc::new(Backend::new()), 2, reader).unwrap();
@@ -545,11 +555,11 @@ fn experts_use_their_choices_however_their_picks_are_split() {
         let mut out = empty(&SWIGLU.rows(picks.picks.len()));
         run(|b, batch| {
             let experts = request(&store, 0, picks, Priority::Demand)?;
-            MoeExperts::<Affine>::moe_experts(
+            MoeExperts::<Swiglu, Affine>::moe_experts(
                 b,
                 batch,
                 &SWIGLU,
-                catalog.layout(0)?,
+                catalog.layer(0)?,
                 &choices.into(),
                 &buffer(DType::BF16, &x),
                 experts,
@@ -570,11 +580,330 @@ fn experts_use_their_choices_however_their_picks_are_split() {
             })
             .collect();
         assert_eq!(bits(&whole), bits(&want), "{choices:?}");
+        // Step by step, too.
+        let picks = Picks::all(&route);
+        let mut out = empty(&SWIGLU.rows(picks.picks.len()));
+        run(|b, batch| {
+            let experts = request(&store, 0, &picks, Priority::Demand)?;
+            <ByParts as RunsExperts<Backend, Stored4>>::experts(
+                b,
+                batch,
+                &SWIGLU,
+                catalog.layer(0)?,
+                &choices.into(),
+                &buffer(DType::BF16, &x),
+                experts,
+                &mut out,
+            )
+        });
+        let steps = read(DType::BF16, &out);
+        assert_eq!(bits(&steps), bits(&whole), "{choices:?}");
         let parts = [0, 1].map(|rank| rows(&Picks::select(&route, |id| id == rank), choices));
         assert_eq!(bits(&parts.concat()), bits(&whole), "{choices:?}");
         bits(&whole)
     });
     assert!((1..4).all(|at| results[at] != results[0]));
+}
+
+/// Five matrices, one after another.
+struct Chain;
+
+impl Expert for Chain {
+    type Params = ();
+
+    fn shapes((): &()) -> Vec<[usize; 2]> {
+        vec![[COLS, COLS]; 5]
+    }
+
+    fn activations((): &()) -> Activations {
+        SWIGLU.activations()
+    }
+}
+
+impl Formula for Chain {
+    fn encode<B: ExpertSteps<Q>, Q: QuantFormat, R: Records<Q::Layout>>(
+        steps: &mut Steps<'_, B, Q, R>,
+        (): &(),
+        x: &Values<B>,
+    ) -> Result<Values<B>> {
+        let first = steps.product(0, x)?;
+        (1..5).try_fold(first, |x, matrix| steps.product(matrix, &x))
+    }
+}
+
+/// Each matrix of a longer record uses the choice at its place.
+#[test]
+fn every_matrix_of_a_record_has_its_own_choice() {
+    type Mine = Set<Chain, Affine, ByParts>;
+    let t = DType::BF16;
+    let mut source = Source::default();
+    let names: Vec<String> = (0..5).map(|m| format!("m{m}")).collect();
+    for (seed, name) in (60..).step_by(3).zip(&names) {
+        source.quantized(name, COLS, t, seed);
+    }
+    let mut catalog = ExpertCatalog::<Mine>::default();
+    catalog
+        .add(&affine(), &source, 0, (), slice::from_ref(&names))
+        .unwrap();
+    let catalog = Arc::new(catalog);
+    let reader = SourceReader::new(Arc::clone(&catalog), Source(source.0.clone()));
+    let store = OnDemand::new(Arc::new(Backend::new()), 1, reader).unwrap();
+    let route = Routing {
+        rows: vec![RouteRow {
+            ids: vec![0],
+            weights: vec![1.0],
+        }],
+        ..Routing::default()
+    };
+    let x = buffer(t, &values(t, COLS, 26));
+    let results = [None, Some(0), Some(1), Some(2), Some(3), Some(4)].map(|rounded| {
+        let choices = [0, 1, 2, 3, 4].map(|matrix| {
+            if rounded == Some(matrix) {
+                WeightArithmetic::Rounded
+            } else {
+                WeightArithmetic::Stored
+            }
+        });
+        let mut out = empty(&SWIGLU.rows(1));
+        run(|b, batch| {
+            <ByParts as RunsExperts<Backend, Mine>>::experts(
+                b,
+                batch,
+                &(),
+                catalog.layer(0)?,
+                &choices.into(),
+                &x,
+                request(&store, 0, &Picks::all(&route), Priority::Demand)?,
+                &mut out,
+            )
+        });
+        // The same products on their own.
+        let mut want = buffer(t, &values(t, COLS, 26));
+        for (name, choice) in names.iter().zip(choices) {
+            let mut next = empty(&SWIGLU.rows(1));
+            run(|b, batch| {
+                let m = matrix(&source, name);
+                Linear::<Affine>::matmul(b, batch, t, choice, &m, &want, &mut next)
+            });
+            want = next;
+        }
+        assert_eq!(bits(&read(t, &out)), bits(&read(t, &want)), "{rounded:?}");
+        bits(&read(t, &out))
+    });
+    assert!(results[1..].iter().any(|r| *r != results[0]));
+    assert_ne!(results[5], results[0]);
+}
+
+/// A way to run a block of experts.
+type Way = fn(
+    &Backend,
+    &mut Batch,
+    &SwigluParams,
+    &LayerExperts<Stored4>,
+    &RecordArithmetic,
+    &Buffer,
+    &Routing,
+    Vec<ExpertRows<Backend>>,
+    &mut Buffer,
+) -> Result<()>;
+
+/// Experts of 4 and 8 bits, an unquantized one, and one of 4 bits with `f32` scales.
+fn mixed() -> (Source, Affine, Vec<Vec<String>>) {
+    let t = DType::BF16;
+    let kinds: [(&str, Option<(u8, DType)>); 4] = [
+        ("four", Some((4, DType::BF16))),
+        ("eight", Some((8, DType::BF16))),
+        ("plain", None),
+        ("wide", Some((4, DType::F32))),
+    ];
+    let mut source = Source::default();
+    let mut format = affine();
+    let mut names: Vec<Vec<String>> = Vec::new();
+    for (at, (kind, stored)) in (0..).zip(kinds) {
+        let own = ["gate", "up", "down"].map(|part| format!("{kind}.{part}"));
+        for (part, name) in (0..).zip(&own) {
+            let seed = 90 + at * 11 + part * 3;
+            if let Some((bits, scales)) = stored {
+                source.packed(name, COLS, scales, seed, usize::from(bits));
+                let params = AffineParams::new(bits, GROUP).unwrap();
+                format.overrides.insert(name.clone(), Some(params));
+            } else {
+                let weights = values(t, COLS * COLS, seed);
+                let weights: Vec<f32> = weights.iter().map(|w| w / 9.0).collect();
+                let tensor = format!("{name}.weight");
+                source.put(&tensor, t, &[COLS, COLS], encode(t, &weights));
+                format.overrides.insert(name.clone(), None);
+            }
+        }
+        names.push(own.into());
+    }
+    (source, format, names)
+}
+
+/// An expert that isn't picked, and whose weights can't be rounded, doesn't stop one whose can.
+#[test]
+fn only_served_experts_decide_what_a_call_may_do() {
+    let t = DType::BF16;
+    let (mut source, mut format, mut names) = mixed();
+    // One that can't be multiplied with at all.
+    let odd = ["gate", "up", "down"].map(|part| format!("odd.{part}"));
+    for name in &odd {
+        let bytes = vec![0; COLS * COLS * 4];
+        source.put(&format!("{name}.weight"), DType::U32, &[COLS, COLS], bytes);
+        format.overrides.insert(name.clone(), None);
+    }
+    names.push(odd.into());
+    let x = values(t, 2 * COLS, 25);
+    let mut catalog = ExpertCatalog::<Stored4>::default();
+    catalog.add(&format, &source, 0, SWIGLU, &names).unwrap();
+    let catalog = Arc::new(catalog);
+    let reader = SourceReader::new(Arc::clone(&catalog), Source(source.0.clone()));
+    let store = OnDemand::new(Arc::new(Backend::new()), 1, reader).unwrap();
+    for (way, expert) in [0, 3].into_iter().flat_map(|e| [(0, e), (1, e)]) {
+        let route = Routing {
+            rows: vec![RouteRow {
+                ids: vec![expert],
+                weights: vec![1.0],
+            }],
+            ..Routing::default()
+        };
+        let ways: [Way; 2] = [
+            <Own as RunsExperts<Backend, Stored4>>::block,
+            <ByParts as RunsExperts<Backend, Stored4>>::block,
+        ];
+        let backend = Backend::new();
+        let got = ways[way](
+            &backend,
+            &mut backend.new_queue().unwrap().batch(),
+            &SWIGLU,
+            catalog.layer(0).unwrap(),
+            &RecordArithmetic::from([WeightArithmetic::Rounded; 3]),
+            &buffer(t, &x[..COLS]),
+            &route,
+            request(&store, 0, &Picks::all(&route), Priority::Demand).unwrap(),
+            &mut empty(&SWIGLU.rows(1)),
+        );
+        match expert {
+            0 => got.unwrap(),
+            _ => assert_matches!(got, Err(Error::Unsupported(_))),
+        }
+        // Nor does one that comes without picks, when it is run either.
+        if expert == 0 {
+            let reader = SourceReader::new(Arc::clone(&catalog), Source(source.0.clone()));
+            let store = OnDemand::new(Arc::new(Backend::new()), 2, reader).unwrap();
+            let made = [None, Some(3), Some(4)].map(|idle| {
+                let mut out = empty(&SWIGLU.rows(1));
+                run(|b, batch| {
+                    let mut experts = request(&store, 0, &Picks::all(&route), Priority::Demand)?;
+                    for lease in store.request(0, idle.as_slice(), Priority::Demand)? {
+                        let picks = Vec::new();
+                        experts.push(ExpertRows { lease, picks });
+                    }
+                    ways[way](
+                        b,
+                        batch,
+                        &SWIGLU,
+                        catalog.layer(0)?,
+                        &RecordArithmetic::from([WeightArithmetic::Rounded; 3]),
+                        &buffer(t, &x[..COLS]),
+                        &route,
+                        experts,
+                        &mut out,
+                    )
+                });
+                bits(&read(t, &out))
+            });
+            assert!(made[1..].iter().all(|m| *m == made[0]));
+        }
+        // An expert of another layer isn't one of these, whatever its number.
+        let mut other = ExpertCatalog::<Stored4>::default();
+        other.add(&format, &source, 1, SWIGLU, &names).unwrap();
+        let got = ways[way](
+            &backend,
+            &mut backend.new_queue().unwrap().batch(),
+            &SWIGLU,
+            other.layer(1).unwrap(),
+            &RecordArithmetic::default(),
+            &buffer(t, &x[..COLS]),
+            &route,
+            request(&store, 0, &Picks::all(&route), Priority::Demand).unwrap(),
+            &mut empty(&SWIGLU.rows(1)),
+        );
+        assert_matches!(got, Err(Error::InvalidConfig(_)));
+    }
+}
+
+/// Experts of 4 and 8 bits and unquantized ones, with scales of two types, in one layer. Each gives what it gives in a layer of its
+/// own, whichever is picked with it.
+#[test]
+fn experts_of_one_layer_may_be_stored_differently() {
+    let t = DType::BF16;
+    let (source, format, names) = mixed();
+    let x = values(t, 2 * COLS, 25);
+    // What the layer of `names` makes of `route`.
+    let outputs = |names: &[Vec<String>], route: &Routing| {
+        let mut catalog = ExpertCatalog::<Stored4>::default();
+        catalog.add(&format, &source, 0, SWIGLU, names).unwrap();
+        let catalog = Arc::new(catalog);
+        let layouts = catalog.layer(0).unwrap().layouts().len();
+        let reader = SourceReader::new(Arc::clone(&catalog), Source(source.0.clone()));
+        // Fewer slots than experts, so that each is also loaded over another kind.
+        let store = OnDemand::new(Arc::new(Backend::new()), 2, reader).unwrap();
+        let rows = route.rows.len();
+        // By the backend's kernels, and step by step.
+        let ways: [Way; 2] = [
+            <Own as RunsExperts<Backend, Stored4>>::block,
+            <ByParts as RunsExperts<Backend, Stored4>>::block,
+        ];
+        let [own, parts] = ways.map(|way| {
+            let mut out = empty(&SWIGLU.rows(rows));
+            run(|b, batch| {
+                let experts = request(&store, 0, &Picks::all(route), Priority::Demand)?;
+                way(
+                    b,
+                    batch,
+                    &SWIGLU,
+                    catalog.layer(0)?,
+                    &RecordArithmetic::default(),
+                    &buffer(t, &x[..rows * COLS]),
+                    route,
+                    experts,
+                    &mut out,
+                )
+            });
+            bits(&read(t, &out))
+        });
+        assert_eq!(own, parts);
+        (layouts, own)
+    };
+    let alone = |expert: u16| Routing {
+        rows: vec![RouteRow {
+            ids: vec![expert],
+            weights: vec![1.0],
+        }],
+        ..Routing::default()
+    };
+    let each: Vec<Vec<u32>> = (0..4)
+        .map(|e| outputs(&names[e..=e], &alone(0)).1)
+        .collect();
+    assert!((1..4).all(|e| each[e] != each[0]));
+    for (expert, want) in (0..).zip(&each) {
+        let (layouts, got) = outputs(&names, &alone(expert));
+        assert_eq!((layouts, &got), (4, want), "{expert}");
+    }
+    // Two kinds in one row, in both orders of their picks, and other ones in the next row.
+    for pair in [[0, 2], [2, 0], [1, 3], [3, 1]] {
+        let row = |ids: [u16; 2]| RouteRow {
+            ids: ids.into(),
+            weights: vec![1.0, 0.0],
+        };
+        let route = Routing {
+            rows: vec![row(pair), row(pair)],
+            ..Routing::default()
+        };
+        let (_, got) = outputs(&names, &route);
+        assert_eq!(got[..COLS], each[usize::from(pair[0])], "{pair:?}");
+    }
 }
 
 #[test]
@@ -586,23 +915,33 @@ fn rounded_experts_need_bf16_scales_and_activations() {
             source.quantized(name, COLS, scales, seed);
         }
         let params = SwigluParams { dtype: t, ..SWIGLU };
-        let shapes = swiglu_shapes(&params);
-        let mut catalog = ExpertCatalog::default();
+        let mut catalog = ExpertCatalog::<Stored4>::default();
         catalog
-            .add(&affine(), &source, 0, &shapes, &[names])
+            .add(&affine(), &source, 0, params, &[names])
             .unwrap();
+        let catalog = Arc::new(catalog);
+        let reader = SourceReader::new(Arc::clone(&catalog), source);
+        let store = OnDemand::new(Arc::new(Backend::new()), 1, reader).unwrap();
         let (backend, x) = (Backend::new(), empty(&params.rows(1)));
+        let route = Routing {
+            rows: vec![RouteRow {
+                ids: vec![0],
+                weights: vec![1.0],
+            }],
+            ..Routing::default()
+        };
         for choices in one_at_a_time() {
             let mut batch = backend.new_queue().unwrap().batch();
-            let got = MoeExperts::<Affine>::moe_experts(
+            let experts = request(&store, 0, &Picks::all(&route), Priority::Demand).unwrap();
+            let got = MoeExperts::<Swiglu, Affine>::moe_experts(
                 &backend,
                 &mut batch,
                 &params,
-                catalog.layout(0).unwrap(),
+                catalog.layer(0).unwrap(),
                 &choices.into(),
                 &x,
-                Vec::new(),
-                &mut empty(&params.rows(0)),
+                experts,
+                &mut empty(&params.rows(1)),
             );
             match got {
                 Ok(()) => assert_eq!(choices, SwigluWeights::default()),

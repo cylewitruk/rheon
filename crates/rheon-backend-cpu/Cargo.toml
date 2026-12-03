@@ -29,6 +29,11 @@ rheon-quant-mlx = { workspace = true, optional = true }
 [dev-dependencies]
 half.workspace = true
 rheon-experts.workspace = true
+rheon-weights-safetensors.workspace = true
+
+[[test]]
+name = "parts"
+required-features = ["moe"]
 
 [[test]]
 name = "leases"

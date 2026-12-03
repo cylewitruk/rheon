@@ -14,9 +14,9 @@ use std::{
 use half::f16;
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Architecture, Backend as _, CombineOrder, DType, Dense, DeviceBuffer as _, Error,
-    ExpertCatalog, ExpertKey, ExpertStore, Picks, Priority, QuantFormat, RecordArithmetic,
-    RecordLayout, Result, RouteRow, Routing, Sequence, SequenceState, Step, TensorDesc,
+    Architecture, Backend as _, CombineOrder, DType, Dense, DeviceBuffer as _, Error, Expert,
+    ExpertCatalog, ExpertKey, ExpertStore, Experts, LayerExperts, Picks, Priority,
+    RecordArithmetic, Result, RouteRow, Routing, Sequence, SequenceState, Set, Step, TensorDesc,
     TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueKind},
@@ -25,7 +25,7 @@ use rheon_core::{
 use rheon_experts::{OnDemand, Reader, SourceReader};
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
-    ExactMoe, MoeBlock, MoeCombine as _, MoeExperts, PickRows, pick_order, request, swiglu_shapes,
+    ExactExperts, MoeCombine as _, Own, PickRows, RunsExperts, Swiglu, pick_order, request,
 };
 use rheon_plan::{Pass, Takes};
 
@@ -53,15 +53,18 @@ fn weights(layer: u16, expert: u16) -> Vec<f32> {
         .collect()
 }
 
-type Store<Q = Dense> = OnDemand<Backend, Owned<Q>>;
+type Store<X = Plain> = OnDemand<Backend, Owned<X>>;
+
+/// Unquantized experts, run by the backend's kernels.
+type Plain = Set<Swiglu, Dense, Own>;
 
 /// Reads only the experts that a rank owns.
-struct Owned<Q: QuantFormat = Dense> {
-    reader: SourceReader<Q, Weights>,
+struct Owned<X: Experts = Plain> {
+    reader: SourceReader<X, Weights>,
     ids: BTreeSet<u16>,
 }
 
-impl<Q: QuantFormat> Reader for Owned<Q> {
+impl<X: Experts> Reader for Owned<X> {
     fn size(&self) -> usize {
         self.reader.size()
     }
@@ -85,6 +88,11 @@ struct Weights(HashMap<String, (TensorDesc, Vec<u8>)>);
 
 impl Weights {
     fn new() -> Self {
+        Self::stored(|layer, _| [DType::F32, DType::F16][usize::from(layer)])
+    }
+
+    /// The same with each expert in the type that `dtype` gives for its layer and id.
+    fn stored(dtype: impl Fn(u16, u16) -> DType) -> Self {
         let mut tensors = HashMap::new();
         for layer in 0..2 {
             for expert in 0..8 {
@@ -98,18 +106,12 @@ impl Weights {
                     } else {
                         [INTER, HIDDEN]
                     };
-                    let (dtype, bytes) = match layer {
-                        0 => (
-                            DType::F32,
-                            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                        ),
-                        _ => (
-                            DType::F16,
-                            values
-                                .iter()
-                                .flat_map(|&v| f16::from_f32(v).to_le_bytes())
-                                .collect(),
-                        ),
+                    let dtype = dtype(layer, expert);
+                    let bytes = if dtype == DType::F16 {
+                        let halves = values.iter().map(|&v| f16::from_f32(v));
+                        halves.flat_map(f16::to_le_bytes).collect()
+                    } else {
+                        values.iter().flat_map(|v| v.to_le_bytes()).collect()
                     };
                     let desc = TensorDesc::new(dtype, shape);
                     tensors.insert(format!("{layer}.{expert}.{part}.weight"), (desc, bytes));
@@ -127,8 +129,13 @@ impl TensorSource for Weights {
     }
 }
 
-fn catalog_layer(catalog: &mut ExpertCatalog<Dense>, weights: &Weights, layer: u16) {
-    let shapes = swiglu_shapes(&params()[usize::from(layer)]);
+/// Unquantized experts with a SwiGLU's matrices.
+trait OfSwigluShape: Experts<Kind: Expert<Params = SwigluParams>, Quant = Dense> {}
+
+impl<X: Experts<Kind: Expert<Params = SwigluParams>, Quant = Dense>> OfSwigluShape for X {}
+
+fn catalog_layer<X: OfSwigluShape>(catalog: &mut ExpertCatalog<X>, weights: &Weights, layer: u16) {
+    let params = params()[usize::from(layer)];
     let names: Vec<Vec<String>> = (0..8)
         .map(|e| {
             ["gate", "up", "down"]
@@ -136,9 +143,7 @@ fn catalog_layer(catalog: &mut ExpertCatalog<Dense>, weights: &Weights, layer: u
                 .into()
         })
         .collect();
-    catalog
-        .add(&Dense, weights, layer, &shapes, &names)
-        .unwrap();
+    catalog.add(&Dense, weights, layer, params, &names).unwrap();
 }
 
 fn store(ids: impl Iterator<Item = u16>) -> Store {
@@ -168,25 +173,24 @@ fn arithmetic(layer: u16, picks: usize) -> RecordArithmetic {
     }
 }
 
-/// Two MoE layers with weights in format `Q`: x, route of each layer → y.
-struct Model<Q: QuantFormat = Dense> {
-    params: [SwigluParams; 2],
-    catalog: Arc<ExpertCatalog<Q>>,
-    experts: Store<Q>,
+/// Two MoE layers of experts `X`: x, route of each layer → y.
+struct Model<X: Experts = Plain> {
+    catalog: Arc<ExpertCatalog<X>>,
+    experts: Store<X>,
 }
 
 /// The model's crate claims exactness wherever the families it uses are exact.
-impl<Q: QuantFormat> ExactOn<Backend> for Model<Q> where Backend: ExactMoe<Q> {}
+impl<X: Experts> ExactOn<Backend> for Model<X> where X::By: ExactExperts<Backend, X> {}
 
-impl<Q: QuantFormat> Architecture<Backend> for Model<Q>
+impl<X: Experts> Architecture<Backend> for Model<X>
 where
-    Backend: MoeBlock<Q>,
+    X::By: RunsExperts<Backend, X>,
 {
     type Config = ();
     type State = ();
-    type Quant = Q;
+    type Experts = X;
 
-    fn experts(&self) -> Option<&ExpertCatalog<Q>> {
+    fn experts(&self) -> Option<&ExpertCatalog<X>> {
         Some(&self.catalog)
     }
 
@@ -222,10 +226,17 @@ where
         let experts = request(&self.experts, layer, &Picks::all(route), Priority::Demand)?;
         let x = cx.values.buffer(x)?;
         let mut out = zeroed(x.byte_len());
-        let params = &self.params[usize::from(layer)];
-        let record = self.catalog.layout(layer)?;
-        Backend.moe_block(
-            cx.batch, params, record, arithmetic, x, route, experts, &mut out,
+        let records = self.catalog.layer(layer)?;
+        X::By::block(
+            &Backend,
+            cx.batch,
+            records.params(),
+            records,
+            arithmetic,
+            x,
+            route,
+            experts,
+            &mut out,
         )?;
         cx.values.bind(stage.outputs[0], Bound::Buffer(out))
     }
@@ -233,20 +244,19 @@ where
 
 /// Rewrites each `Moe` stage into dispatch → local experts ∥ exchange with `peer` → combine. Even expert ids
 /// are local; odd ones belong to the peer.
-struct ExpertParallel<F: QuantFormat = Dense> {
+struct ExpertParallel<F: Experts = Plain> {
     peer: u16,
-    params: [SwigluParams; 2],
     local: Store<F>,
     remote: Store<F>,
 }
 
-impl<B: rheon_core::Backend, F: QuantFormat> Pass<B> for ExpertParallel<F> {
-    type Lower<'a, Q: QuantFormat> = Lowerer<'a, Q, F>;
+impl<B: rheon_core::Backend, F: Experts> Pass<B> for ExpertParallel<F> {
+    type Lower<'a, X: Experts> = Lowerer<'a, X, F>;
 
-    fn lowerer<'a, Q: QuantFormat>(
+    fn lowerer<'a, X: Experts>(
         &'a self,
-        experts: Option<&'a ExpertCatalog<Q>>,
-    ) -> Lowerer<'a, Q, F> {
+        experts: Option<&'a ExpertCatalog<X>>,
+    ) -> Lowerer<'a, X, F> {
         Lowerer {
             pass: self,
             experts,
@@ -305,53 +315,56 @@ impl<B: rheon_core::Backend, F: QuantFormat> Pass<B> for ExpertParallel<F> {
     }
 }
 
-/// Lowers the blocks [`ExpertParallel`] inserts, with weights in format `Q`.
-struct Lowerer<'a, Q: QuantFormat, F: QuantFormat> {
+/// Lowers the blocks [`ExpertParallel`] inserts, for experts `X`.
+struct Lowerer<'a, X: Experts, F: Experts> {
     pass: &'a ExpertParallel<F>,
-    experts: Option<&'a ExpertCatalog<Q>>,
+    experts: Option<&'a ExpertCatalog<X>>,
 }
 
-impl<Q: QuantFormat, F: QuantFormat> Lowerer<'_, Q, F> {
-    fn record(&self, layer: u16) -> Result<&RecordLayout<Q::Layout>> {
+impl<X: Experts, F: Experts> Lowerer<'_, X, F> {
+    fn layer(&self, layer: u16) -> Result<&LayerExperts<X>> {
         let experts = self
             .experts
             .ok_or(Error::Unsupported("a model without experts"))?;
-        experts.layout(layer)
+        experts.layer(layer)
     }
 }
 
-/// The stores hold records in the model's format.
-#[expect(clippy::mismatching_type_param_order, reason = "one format for both")]
-impl<Q: QuantFormat> Takes<Q> for Lowerer<'_, Q, Q> {}
+/// The stores hold the model's experts.
+#[expect(clippy::mismatching_type_param_order, reason = "the same for both")]
+impl<X: Experts> Takes<X> for Lowerer<'_, X, X> {}
 
 /// Runs `store`'s experts on `x` for a pick set, binding their per-pick rows to the stage's output.
-fn run_experts<Q: QuantFormat, S: SequenceState>(
+fn run_experts<X: Experts, S: SequenceState>(
     store: &impl ExpertStore<Backend>,
-    record: &RecordLayout<Q::Layout>,
-    params: &SwigluParams,
+    records: &LayerExperts<X>,
     arithmetic: &RecordArithmetic,
     layer: u16,
     stage: &Stage,
     cx: &mut LowerCx<'_, Backend, S>,
 ) -> Result<()>
 where
-    Backend: MoeExperts<Q>,
+    X::By: RunsExperts<Backend, X>,
 {
     let [x, picks] = stage.inputs[..] else {
         unreachable!("validated");
     };
     let picks = cx.values.picks(picks)?;
     let experts = request(store, layer, picks, Priority::Demand)?;
-    let mut rows = Backend.alloc(&params.rows(picks.picks.len()))?;
+    let params = records.params();
+    let activations = X::Kind::activations(params);
+    let mut rows = Backend.alloc(&activations.rows(picks.picks.len()))?;
     let x = cx.values.buffer(x)?;
-    params.rows(picks.rows).check_bytes(x.byte_len())?;
-    Backend.moe_experts(cx.batch, params, record, arithmetic, x, experts, &mut rows)?;
+    activations.rows(picks.rows).check_bytes(x.byte_len())?;
+    X::By::experts(
+        &Backend, cx.batch, params, records, arithmetic, x, experts, &mut rows,
+    )?;
     cx.values.bind(stage.outputs[0], Bound::Buffer(rows))
 }
 
-impl<Q: QuantFormat, F: QuantFormat, S: SequenceState> Lower<Backend, S> for Lowerer<'_, Q, F>
+impl<X: Experts, F: Experts, S: SequenceState> Lower<Backend, S> for Lowerer<'_, X, F>
 where
-    Backend: MoeExperts<Q>,
+    X::By: RunsExperts<Backend, X>,
 {
     fn owns(&self, block: &Block) -> bool {
         matches!(
@@ -373,11 +386,9 @@ where
                 cx.values.bind(stage.outputs[1], Bound::Picks(remote))?;
             }
             Block::MoeLocal { layer, arithmetic } => {
-                let params = &self.pass.params[usize::from(*layer)];
-                run_experts::<Q, S>(
+                run_experts::<X, S>(
                     &self.pass.local,
-                    self.record(*layer)?,
-                    params,
+                    self.layer(*layer)?,
                     arithmetic,
                     *layer,
                     stage,
@@ -387,11 +398,9 @@ where
             Block::Exchange {
                 layer, arithmetic, ..
             } => {
-                let params = &self.pass.params[usize::from(*layer)];
-                run_experts::<Q, S>(
+                run_experts::<X, S>(
                     &self.pass.remote,
-                    self.record(*layer)?,
-                    params,
+                    self.layer(*layer)?,
                     arithmetic,
                     *layer,
                     stage,
@@ -415,9 +424,9 @@ where
                         rows: v.buffer(remote_rows)?,
                     },
                 ];
-                let params = &self.pass.params[usize::from(*layer)];
-                let mut out = Backend.alloc(&params.rows(route.rows.len()))?;
-                Backend.moe_combine(cx.batch, params, route, &parts, &mut out)?;
+                let activations = X::Kind::activations(self.layer(*layer)?.params());
+                let mut out = Backend.alloc(&activations.rows(route.rows.len()))?;
+                Backend.moe_combine(cx.batch, &activations, route, &parts, &mut out)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(out))?;
             }
             _ => unreachable!("owns only the blocks it inserts"),
@@ -438,7 +447,6 @@ fn model() -> Model {
         catalog_layer(&mut catalog, &weights, layer);
     }
     Model {
-        params: params(),
         catalog: Arc::new(catalog),
         experts: store(0..8),
     }
@@ -446,7 +454,7 @@ fn model() -> Model {
 
 fn decode_plan() -> StepPlan<Backend> {
     let backend = Backend::new();
-    Model::<Dense>::plan(
+    Model::<Plain>::plan(
         &(),
         StepShape::Decode { sequences: 2 },
         &mut PlanCtx::new(&backend),
@@ -456,6 +464,12 @@ fn decode_plan() -> StepPlan<Backend> {
 
 /// One row per sequence.
 const X: [f32; 2 * HIDDEN] = [0.5, -1.0, 0.25, 2.0, -0.75, 1.5, 3.0, -2.0];
+
+/// Each row's picks in the first layer, and in the second.
+const PICKS: [[[u16; 4]; 2]; 2] = [[[6, 1, 3, 4], [3, 0, 7, 6]], [[2, 5, 4, 0], [1, 2, 6, 5]]];
+
+/// Their weights.
+const WEIGHTS: [f32; 4] = [0.4, 0.3, 0.2, 0.1];
 
 /// Lowers `plan` with `lowerers`, runs it on `rows` and returns `y`.
 fn run(
@@ -479,14 +493,10 @@ fn run_on(
         unreachable!("three inputs");
     };
     values.bind(x, Bound::Buffer(rows))?;
-    let picks = [
-        [[6, 1, 3, 4], [3, 0, 7, 6]], // each row's picks in the first layer
-        [[2, 5, 4, 0], [1, 2, 6, 5]], // and in the second
-    ];
-    for (route, picks) in [first, second].into_iter().zip(picks) {
+    for (route, picks) in [first, second].into_iter().zip(PICKS) {
         let rows = picks.map(|ids| RouteRow {
             ids: ids.into(),
-            weights: vec![0.4, 0.3, 0.2, 0.1],
+            weights: WEIGHTS.into(),
         });
         values.bind(
             route,
@@ -510,7 +520,6 @@ fn run_on(
 fn expert_parallel() -> ExpertParallel {
     ExpertParallel {
         peer: 1,
-        params: params(),
         local: store((0..8).filter(|e| e % 2 == 0)),
         remote: store((0..8).filter(|e| e % 2 == 1)),
     }
@@ -636,6 +645,9 @@ mod quantized {
 
     use super::*;
 
+    /// Quantized experts, run by the backend's kernels.
+    type Packed = Set<Swiglu, Affine, Own>;
+
     /// Width of a row, and between an expert's projections.
     const WIDE: usize = 32;
 
@@ -704,22 +716,22 @@ mod quantized {
     }
 
     /// The catalog of the two layers.
-    fn catalog(copied: bool) -> (Arc<ExpertCatalog<Affine>>, Weights) {
+    fn catalog(copied: bool) -> (Arc<ExpertCatalog<Packed>>, Weights) {
         let (format, weights) = weights(copied);
         let mut catalog = ExpertCatalog::default();
         for layer in 0..2 {
             let names: Vec<Vec<String>> = (0..8)
                 .map(|e| ["gate", "up", "down"].map(|p| name(layer, e, p)).into())
                 .collect();
-            let shapes = swiglu_shapes(&params()[usize::from(layer)]);
+            let params = params()[usize::from(layer)];
             catalog
-                .add(&format, &weights, layer, &shapes, &names)
+                .add(&format, &weights, layer, params, &names)
                 .unwrap();
         }
         (Arc::new(catalog), weights)
     }
 
-    fn store(copied: bool, ids: impl Iterator<Item = u16>) -> Store<Affine> {
+    fn store(copied: bool, ids: impl Iterator<Item = u16>) -> Store<Packed> {
         let (catalog, weights) = catalog(copied);
         let reader = Owned {
             reader: SourceReader::new(catalog, weights),
@@ -728,9 +740,8 @@ mod quantized {
         OnDemand::new(Arc::new(Backend::new()), 16, reader).unwrap()
     }
 
-    fn model(copied: bool) -> Model<Affine> {
+    fn model(copied: bool) -> Model<Packed> {
         Model {
-            params: params(),
             catalog: catalog(copied).0,
             experts: store(copied, 0..8),
         }
@@ -751,13 +762,12 @@ mod quantized {
         let single = run_on(&plan, &(Arch(&model),), rows()).unwrap();
         let pass = ExpertParallel {
             peer: 1,
-            params: params(),
             local: store(copied, (0..8).filter(|e| e % 2 == 0)),
             remote: store(copied, (0..8).filter(|e| e % 2 == 1)),
         };
         pass.run(&mut plan).unwrap();
         change(&mut plan);
-        let lowerer = rheon_plan::lowerer::<Backend, Model<Affine>, _>(&pass, &model);
+        let lowerer = rheon_plan::lowerer::<Backend, Model<Packed>, _>(&pass, &model);
         let split = run_on(&plan, &(Arch(&model), lowerer), rows()).unwrap();
         [single, split].map(|y| y.to_bytes())
     }
@@ -782,6 +792,144 @@ mod quantized {
                 }
             });
             assert_ne!(changed, single, "{lost}");
+        }
+    }
+}
+
+mod mixed {
+    //! The same rewrite with experts of one layer stored in two ways, run in steps instead of by the backend's kernels.
+
+    use rheon_core::{Activations, QuantFormat, Records};
+    use rheon_layers_moe::{Binary, ByParts, ExpertSteps, Formula, Steps, Unary, Values};
+
+    use super::*;
+
+    type Stepped = Set<Swiglu, Dense, ByParts>;
+
+    /// Both ranks have experts of both types.
+    fn weights() -> Weights {
+        Weights::stored(|_, expert| [DType::F32, DType::F32, DType::F16][usize::from(expert % 3)])
+    }
+
+    fn catalog<X: OfSwigluShape>() -> Arc<ExpertCatalog<X>> {
+        let mut catalog = ExpertCatalog::default();
+        for layer in 0..2 {
+            catalog_layer(&mut catalog, &weights(), layer);
+        }
+        Arc::new(catalog)
+    }
+
+    fn store<X: OfSwigluShape>(ids: impl Iterator<Item = u16>) -> Store<X> {
+        let reader = Owned {
+            reader: SourceReader::new(catalog(), weights()),
+            ids: ids.collect(),
+        };
+        OnDemand::new(Arc::new(Backend::new()), 16, reader).unwrap()
+    }
+
+    fn model<X: OfSwigluShape>() -> Model<X> {
+        Model {
+            catalog: catalog(),
+            experts: store(0..8),
+        }
+    }
+
+    /// What one rank and two ranks make of the same rows.
+    fn on_one_and_two<X: OfSwigluShape>() -> [Vec<u32>; 2]
+    where
+        X::By: RunsExperts<Backend, X>,
+    {
+        let mut plan = decode_plan();
+        let model = model::<X>();
+        let single = run(&plan, &(Arch(&model),), &super::X).unwrap();
+        let pass = ExpertParallel::<X> {
+            peer: 1,
+            local: store((0..8).filter(|e| e % 2 == 0)),
+            remote: store((0..8).filter(|e| e % 2 == 1)),
+        };
+        pass.run(&mut plan).unwrap();
+        let lowerer = rheon_plan::lowerer::<Backend, Model<X>, _>(&pass, &model);
+        let split = run(&plan, &(Arch(&model), lowerer), &super::X).unwrap();
+        [single, split].map(|v| v.into_iter().map(f32::to_bits).collect())
+    }
+
+    #[test]
+    fn two_ranks_give_what_one_does_and_what_the_kernels_do() {
+        let layouts = |layer| catalog::<Plain>().layer(layer).unwrap().layouts().len();
+        assert_eq!([0, 1].map(layouts), [2, 2]);
+        let kernels = on_one_and_two::<Plain>();
+        assert_eq!(kernels[0], kernels[1]);
+        assert_eq!(on_one_and_two::<Stepped>(), kernels);
+    }
+
+    /// An expert that no crate of rheon has: `down · (relu(gate · x) + up · x)`.
+    struct Foreign;
+
+    impl Expert for Foreign {
+        type Params = SwigluParams;
+
+        fn shapes(params: &SwigluParams) -> Vec<[usize; 2]> {
+            Swiglu::shapes(params)
+        }
+
+        fn activations(params: &SwigluParams) -> Activations {
+            Swiglu::activations(params)
+        }
+    }
+
+    impl Formula for Foreign {
+        fn encode<B: ExpertSteps<Q>, Q: QuantFormat, R: Records<Q::Layout>>(
+            steps: &mut Steps<'_, B, Q, R>,
+            _: &SwigluParams,
+            x: &Values<B>,
+        ) -> Result<Values<B>> {
+            let (gate, up) = (steps.product(0, x)?, steps.product(1, x)?);
+            let gate = steps.unary(Unary::Relu, &gate)?;
+            let sum = steps.binary(Binary::Add, &gate, &up)?;
+            steps.product(2, &sum)
+        }
+    }
+
+    /// Each rank's store has only its own experts, so each runs the foreign kind on them.
+    #[test]
+    fn a_foreign_kind_stays_itself_on_both_ranks() {
+        let [single, split] = on_one_and_two::<Set<Foreign, Dense, ByParts>>();
+        assert_eq!(single, split);
+        // As its definition says.
+        let product = |m: &[f32], x: &[f32]| -> Vec<f32> {
+            let rows = m.chunks(x.len());
+            rows.map(|m| m.iter().zip(x).map(|(m, x)| m * x).sum())
+                .collect()
+        };
+        let mut x = super::X.to_vec();
+        for (layer, picks) in (0..).zip(super::PICKS) {
+            let rows = x.chunks(HIDDEN).zip(picks);
+            x = rows
+                .flat_map(|(x, ids)| {
+                    let mut sum = vec![0.0_f32; HIDDEN];
+                    for (expert, weight) in ids.into_iter().zip(super::WEIGHTS) {
+                        let values = super::weights(layer, expert);
+                        let half = |v: f32| match expert % 3 {
+                            2 => f16::from_f32(v).to_f32(),
+                            _ => v,
+                        };
+                        let values: Vec<f32> = values.into_iter().map(half).collect();
+                        let [gate, up, down] =
+                            [0, 1, 2].map(|i| &values[i * INTER * HIDDEN..][..INTER * HIDDEN]);
+                        let (gate, up) = (product(gate, x), product(up, x));
+                        let act = gate.iter().zip(&up).map(|(g, u)| g.max(0.0) + u);
+                        let made = product(down, &act.collect::<Vec<_>>());
+                        sum.iter_mut().zip(made).for_each(|(s, m)| *s += weight * m);
+                    }
+                    sum
+                })
+                .collect();
+        }
+        for (got, want) in single.into_iter().map(f32::from_bits).zip(&x) {
+            assert!(
+                (got - want).abs() <= 1e-5 * want.abs().max(1.0),
+                "{got} {want}"
+            );
         }
     }
 }

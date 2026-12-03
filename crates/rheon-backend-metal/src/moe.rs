@@ -3,13 +3,14 @@
 use std::{ops::Range, sync::Arc};
 
 use rheon_core::{
-    Batch as _, DType, Dense, DeviceBuffer as _, Error, QuantFormat, RecordArithmetic,
-    RecordLayout, Result, Routing, TensorDesc, backend::Backend as _,
+    Activations, Batch as _, DType, Dense, DeviceBuffer as _, Error, QuantFormat, RecordArithmetic,
+    Records, Result, Routing, TensorDesc, backend::Backend as _,
 };
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
-    ExactMoe, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouter, PickRows, RouterParams,
-    RouterWeights, check_experts, check_router, experts_then_combine, pick_order, swiglu_record,
+    ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouter, PickRows,
+    RouterParams, RouterWeights, Swiglu, check_experts, check_router, experts_then_combine,
+    pick_order, swiglu_record,
 };
 #[cfg(feature = "quant-mlx")]
 use rheon_quant_mlx::Affine;
@@ -100,12 +101,12 @@ impl MoeRouter for Backend {
     }
 }
 
-impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Q> for Backend {
+impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
     fn moe_experts(
         &self,
         batch: &mut Batch,
         params: &SwigluParams,
-        record: &RecordLayout<Q::Layout>,
+        records: &impl Records<Q::Layout>,
         arithmetic: &RecordArithmetic,
         x: &Buffer,
         experts: Vec<ExpertRows<Self>>,
@@ -113,17 +114,20 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Q> for Backend {
     ) -> Result<()> {
         let scalar = Scalar::new(params.dtype)?;
         let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
-        let matrices = swiglu_record(params, record)?;
-        let total = check_experts(params, record, rows, &experts)?;
+        for layout in records.layouts() {
+            swiglu_record(params, layout)?;
+        }
+        let total = check_experts(records, rows, &experts)?;
         params.rows(total).check_bytes(out.byte_len())?;
         let (hidden, inner) = (params.hidden, params.intermediate);
 
-        // Each expert's matrices, as views into its record, and its range of the picks.
+        // Each expert's matrices, as views into its record, and its range of the picks. Without picks, nothing is read.
         let mut served = Vec::with_capacity(experts.len());
         let mut at = 0;
-        for expert in &experts {
+        for expert in experts.iter().filter(|e| !e.picks.is_empty()) {
             let lease = &expert.lease.buffer().0;
-            let [gate, up, down] = matrices
+            let record = records.of(expert.lease.key())?;
+            let [gate, up, down] = swiglu_record(params, record)?
                 .each_ref()
                 .map(|m| m.layout.matrix([m.rows, m.cols], &m.parts, lease));
             let picks = at..at + expert.picks.len();
@@ -178,7 +182,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Q> for Backend {
                 // SAFETY: the buffers hold a row per pick, and the views begin at the expert's first.
                 unsafe { base::gathered(self, batch, dtype, arithmetic, matrix, x, out, size) }
             };
-            for (matrices, picks) in served.iter().filter(|(_, picks)| !picks.is_empty()) {
+            for (matrices, picks) in &served {
                 let size = size(picks, hidden, inner);
                 for (at, to) in [(0, &gate), (1, &up)] {
                     let (x, out) = (row(&inputs, hidden, picks), row(to, inner, picks));
@@ -188,7 +192,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Q> for Backend {
             let views = [view(&gate), view(&up), view(&act)];
             // SAFETY: all three hold `inner` values per pick.
             unsafe { ffn::activation(self, batch, params, total * inner, views) }?;
-            for (matrices, picks) in served.iter().filter(|(_, picks)| !picks.is_empty()) {
+            for (matrices, picks) in &served {
                 let (x, out) = (row(&act, inner, picks), row(out, hidden, picks));
                 product(batch, 2, &matrices[2], x, out, size(picks, inner, hidden))?;
             }
@@ -205,18 +209,20 @@ impl MoeCombine for Backend {
     fn moe_combine(
         &self,
         batch: &mut Batch,
-        params: &SwigluParams,
+        activations: &Activations,
         route: &Routing,
         parts: &[PickRows<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
         route.validate()?;
-        let scalar = Scalar::new(params.dtype)?;
-        let hidden = params.hidden;
-        let rows = TensorDesc::count_rows(params.dtype, hidden, out.byte_len())?;
-        params.rows(route.rows.len()).check_bytes(out.byte_len())?;
+        let (dtype, hidden) = (activations.dtype, activations.width);
+        let scalar = Scalar::new(dtype)?;
+        let rows = TensorDesc::count_rows(dtype, hidden, out.byte_len())?;
+        activations
+            .rows(route.rows.len())
+            .check_bytes(out.byte_len())?;
         for part in parts {
-            let held = params.rows(part.picks.len());
+            let held = activations.rows(part.picks.len());
             held.check_bytes(part.rows.byte_len())?;
         }
         let found = route.locate(parts.iter().flat_map(|p| p.picks.iter().copied()))?;
@@ -236,7 +242,7 @@ impl MoeCombine for Backend {
         let tables = [sources?, weights?, starts?].map(|table| (table, Use::Read));
 
         let filled: Vec<_> = parts.iter().filter(|part| !part.picks.is_empty()).collect();
-        let joined = self.alloc(&params.rows(if filled.len() == 1 { 0 } else { total }))?;
+        let joined = self.alloc(&activations.rows(if filled.len() == 1 { 0 } else { total }))?;
         batch.atomically(|batch| {
             let outputs = if let [part] = filled[..] {
                 view(part.rows)
@@ -244,7 +250,7 @@ impl MoeCombine for Backend {
                 let mut at = 0;
                 for part in &filled {
                     let grid = part.picks.len() * hidden;
-                    let to = view(&joined).skip(params.dtype, at * hidden);
+                    let to = view(&joined).skip(dtype, at * hidden);
                     let buffers = [view(part.rows), to];
                     // SAFETY: the part holds that many values, and so does its place in `joined`.
                     unsafe { base::convert(self, batch, [scalar; 2], grid, buffers) }?;
@@ -269,12 +275,12 @@ impl MoeCombine for Backend {
 }
 
 /// Experts into scratch, then combine, or nothing.
-impl<Q: QuantFormat<Layout: Stored>> MoeBlock<Q> for Backend {
+impl<Q: QuantFormat<Layout: Stored>> MoeBlock<Swiglu, Q> for Backend {
     fn moe_block(
         &self,
         batch: &mut Batch,
         params: &SwigluParams,
-        record: &RecordLayout<Q::Layout>,
+        records: &impl Records<Q::Layout>,
         arithmetic: &RecordArithmetic,
         x: &Buffer,
         route: &Routing,
@@ -282,37 +288,52 @@ impl<Q: QuantFormat<Layout: Stored>> MoeBlock<Q> for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         batch.atomically(|batch| {
-            experts_then_combine::<Q, _>(
-                self, batch, params, record, arithmetic, x, route, experts, out,
+            let activations = params.activations();
+            experts_then_combine(
+                self,
+                batch,
+                &activations,
+                x,
+                route,
+                experts,
+                out,
+                |batch, experts, rows| {
+                    MoeExperts::<Swiglu, Q>::moe_experts(
+                        self, batch, params, records, arithmetic, x, experts, rows,
+                    )
+                },
             )
         })
     }
 }
 
 /// A pick's bytes depend on its own row and expert, and a row's on its own picks.
-impl ExactMoe<Dense> for Backend {}
+impl ExactMoe<Swiglu, Dense> for Backend {}
+
+/// Every row goes through the same launches' arithmetic, whatever is beside it.
+impl ExactRouter for Backend {}
 
 /// As for [`Dense`].
 #[cfg(feature = "quant-mlx")]
-impl ExactMoe<Affine> for Backend {}
+impl ExactMoe<Swiglu, Affine> for Backend {}
 
 #[cfg(test)]
 mod tests {
     use std::{assert_matches, sync::Arc};
 
     use rheon_core::{
-        Backend as _, CombineOrder, Completion as _, DenseLayout, Error, ExpertKey, PickId,
-        Queue as _, RouteRow, Slot, TensorView,
+        Backend as _, Batch as _, CombineOrder, Completion as _, DenseLayout, Error, ExpertKey,
+        PickId, Queue as _, RecordLayout, RouteRow, Slot, TensorView,
     };
-    use rheon_layers_moe::{Normalize, swiglu_shapes};
+    use rheon_layers_moe::{Normalize, Swiglu, swiglu_shapes};
     use rheon_weights_safetensors::Safetensors;
 
     use crate::{buffer, queue::Step};
 
     use super::{
         Backend, Batch, Buffer, DType, Dense, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts,
-        MoeRouter as _, PickRows, RecordArithmetic, RecordLayout, RouterParams, RouterWeights,
-        Routing, Scalar, Size, SwigluParams, TensorDesc, Use, base, view,
+        MoeRouter as _, PickRows, RecordArithmetic, RouterParams, RouterWeights, Routing, Scalar,
+        Size, SwigluParams, TensorDesc, Use, base, view,
     };
 
     fn batch(backend: &Backend) -> Batch {
@@ -422,7 +443,7 @@ mod tests {
         let x = buffer(&backend, dtype, [3, 4]);
         let mut out = buffer(&backend, dtype, [2, 4]);
         let mut batch = batch(&backend);
-        MoeExperts::<Dense>::moe_experts(
+        MoeExperts::<Swiglu, Dense>::moe_experts(
             &backend,
             &mut batch,
             &params(dtype),
@@ -468,7 +489,7 @@ mod tests {
         let x = buffer(&backend, DType::F32, [3, 4]);
         let mut out = buffer(&backend, DType::F32, [2, 4]);
         let mut batch = batch(&backend);
-        let got = MoeExperts::<Dense>::moe_experts(
+        let got = MoeExperts::<Swiglu, Dense>::moe_experts(
             &backend,
             &mut batch,
             &params(DType::F32),
@@ -495,7 +516,7 @@ mod tests {
             let (slots, experts) = experts(&backend, &layout);
             let mut out = buffer(&backend, dtype, [2, 4]);
             let done = batch.atomically(|batch| {
-                MoeExperts::<Dense>::moe_experts(
+                MoeExperts::<Swiglu, Dense>::moe_experts(
                     &backend,
                     batch,
                     &params(dtype),
@@ -542,7 +563,13 @@ mod tests {
                 .collect();
             let mut batch = batch(&backend);
             backend
-                .moe_combine(&mut batch, &params(DType::F32), &route, &parts, &mut out)
+                .moe_combine(
+                    &mut batch,
+                    &params(DType::F32).activations(),
+                    &route,
+                    &parts,
+                    &mut out,
+                )
                 .unwrap();
             recorded(&batch)
         };
@@ -625,7 +652,7 @@ mod tests {
         let call = |batch: &mut Batch| {
             let (slots, experts) = experts(&backend, &layout);
             let mut out = buffer(&backend, dtype, [2, 4]);
-            let done = MoeBlock::<Dense>::moe_block(
+            let done = MoeBlock::<Swiglu, Dense>::moe_block(
                 &backend,
                 batch,
                 &params(dtype),

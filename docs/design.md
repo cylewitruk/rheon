@@ -196,7 +196,7 @@ Rules:
   and plan passes need the IR to rewrite. Stages name the values they read and write, so dependencies and
   possible overlap follow from def-use. `StepPlan::validate` checks every rewrite, including each stage's
   operand kinds against its block's signature.
-- **Lowering is statically bounded.** A generic lowerer can't recover `B: MoeBlock<Q>` from `Block::Moe`, so
+- **Lowering is statically bounded.** A generic lowerer can't recover `B: MoeBlock<K, Q>` from `Block::Moe`, so
   each architecture lowers its own blocks (`Architecture::lower`), with the op-family bounds on its impl.
   Blocks inserted by a pass (dispatch, exchange, combine) are lowered by that pass's crate: each `Pass<B>`
   names its lowerer (`Pass::Lower`), so composing passes composes their lowerers, and registering passes
@@ -254,14 +254,15 @@ model needs a new role in the plan (see [Step IR](#step-ir)).
 - **A backend opts in per family and format.** `backend-metal` implements `layers-moe`'s traits for `Affine` when
   both its `moe` and `quant-mlx` features are on. An architecture's impl names the families it needs as bounds, so
   a missing one is a compile error.
-- **The model carries its quantization.** `Glm5<Q>` implements `Architecture<B>` with `type Quant = Q`, where
-  `B: MoeBlock<Q>` and so on. A pass has no format of its own: registering it with an architecture builds its
-  lowerer for `A::Quant`, and the lowerer must say that it takes that format (`Takes<Q>`), so the two can't
-  disagree, even on a backend that supports several formats. A compile-fail test covers a pass that always lowers
-  another format.
+- **The model carries its experts.** `Architecture::Experts` says what an expert is, how its matrices are stored, and how
+  it is run ([Experts as parts](plans/16-expert-parts.md)). `Glm5<B, P, S>` takes them from its `P: Parts`, where
+  `<P::Experts as Experts>::By: RunsExperts<B, P::Experts>`. A pass has no experts of its own: registering it with an
+  architecture builds its lowerer for `A::Experts`, and the lowerer must say that it takes them (`Takes<X>`), so the two
+  can't disagree, even on a backend that supports several formats. Settings come with the catalog, so there is one copy.
+  A compile-fail test covers a pass that always lowers other experts.
 - **Exactness is claimed by the model.** Each `layers-*` crate has an exact form of its family (a marker that the
   implementation is deterministic and independent of batch width). `arch-glm5` implements `ExactOn<B>` for
-  `Glm5<Q>` where `B` has those. Neither the backend nor the layer crate names the model, and Rust's orphan rules
+  its model where `B` and the parts have those. Neither the backend nor the layer crate names the model, and Rust's orphan rules
   allow it. Fixtures still prove it.
 - **A backend never names a model.** A fused kernel that one model needs is an override of a family's default
   method. If it spans families, the composite trait lives in one of their `layers-*` crates, with a default built
@@ -270,8 +271,7 @@ model needs a new role in the plan (see [Step IR](#step-ir)).
   stay; `MoeExperts`, `MoeCombine`, `MoeBlock` and `PickRows` are in `layers-moe`.
 - **The MoE family handles many rows.** A route is a list of rows, each with its own picks, and `Picks` names them
   by row and position. `MoeExperts` takes, per expert, its lease and the picks it serves (an expert may serve
-  several rows), plus the layer's `ExpertParams` (element type, sizes, activation and its clamp), which expert
-  parallelism carries through its rewrite. `PickRows` identifies each result by row and pick position. Every
+  several rows), plus the settings of the layer's experts, which the catalog has. `PickRows` identifies each result by row and pick position. Every
   `MoeBlock`, fused or not, starts with `check_block`: one input and output row per route row, and each pick served
   once by the expert the route names. `Picks` carries the route's row count, so a pass that splits the block checks
   its input rows too.
@@ -342,6 +342,8 @@ at it and `up` kept between its negative and itself. Then `T(silu(gate))`, compu
 by `score + bias` are picked, ties to the lower id; weights are the unbiased scores of the picks, divided by
 `sum + 1e-20` if the architecture normalizes them (in *Replay*, only if `k > 1`), times its scale. `read` returns the host `Routing`, and
 needs the batch that wrote the buffer to have completed.
+A model takes its way to route from its parts (`Routes<B>`): this kernel (`Fused`), or logits on the device and the rest on
+the host in exchangeable parts (`Parted`), which may depend on the row's token.
 
 **Router boundary.** The router's lowering binds its value to the route buffer. `encode_segmented` ends a segment after
 each router. Its callback waits for the segment, and only if that succeeds has the architecture read the buffer and
@@ -575,15 +577,16 @@ No pass fuses shared experts yet. One that does needs a test of fused against un
 - `RecordLayout<L>` is a list of matrices, each with its rows, columns and layout. A record is all their tensors, in
   order, with the checkpoint's bytes unchanged, each starting at a multiple of 16 bytes. It gives each tensor's range
   and the record's size, from checked arithmetic. The alignment of records in a repacked file and of a backend's
-  allocations are separate. Core doesn't know what the matrices mean: `layers-moe` reads a SwiGLU's record as gate, up
-  and down.
-- `ExpertCatalog<Q>` holds one `RecordLayout` per layer and, for each expert, its tensors' names. It is built from
-  descriptors alone, before any store or model exists, and checks the dtype and shape of every tensor of every expert: a
-  layer whose experts differ, or a matrix on its side, is refused.
+  allocations are separate. Core doesn't know what the matrices mean. An `Expert` gives
+  their shapes and the rows that it reads and makes, and `layers-moe` reads a SwiGLU's record as gate, up and down.
+- `ExpertCatalog<X>` holds, per layer, the settings of its experts, and for each expert its `RecordLayout`, kept once per
+  distinct one, and its tensors' names. It is built from descriptors alone, before any store or model exists, and checks
+  the dtype and shape of every tensor of every expert: one whose matrices don't have the kind's shapes, or are on their
+  side, is refused. Experts of one layer may be stored differently.
 - The store's reader, the model and expert parallelism share one catalog. `Architecture::experts()` returns it, `None` by
-  default. `rheon_plan::lowerer(&passes, &model)` borrows both, and `Pass::lowerer::<Q>(experts)` gets that view: passes
-  that need none ignore it and tuples forward it. `MoeExperts` and `MoeBlock` take the layer's `RecordLayout` beside
-  `SwigluParams`. `request` and `MoeCombine` don't depend on the format.
+  default. `rheon_plan::lowerer(&passes, &model)` borrows both, and `Pass::lowerer::<X>(experts)` gets that view: passes
+  that need none ignore it and tuples forward it. `MoeExperts` and `MoeBlock` take the layer's `Records` beside the kind's
+  settings, and find each expert's layout by its lease's whole key, so a lease of another layer is refused. `request` and `MoeCombine` don't depend on the format.
 
 **On-demand experts (`experts`).** `Reader: Send + Sync` gives an expert's tensors and where they go in its record; it
 doesn't depend on the format once a catalog is built. `SourceReader` takes them from a `TensorSource` (a mapped
@@ -651,26 +654,26 @@ pub trait Batch<B: Backend> {
 /// Op families (in `layers-moe`); outputs are `&mut`, so a leased (shared) expert buffer is never an output.
 pub struct ExpertRows<B: Backend> { lease: Lease<B>, picks: Vec<PickId> } // the (row, position) picks it serves
 
-pub trait MoeExperts<Q: QuantFormat>: Backend { // out row i = the i-th pick, counting through `experts` in order
-    fn moe_experts(&self, batch: &mut Self::Batch, params: &SwigluParams, record: &RecordLayout<Q::Layout>,
-                   x: &Self::Buffer, experts: Vec<ExpertRows<Self>>, out: &mut Self::Buffer) -> Result<()>;
+pub trait MoeExperts<K: Expert, Q: QuantFormat>: Backend { // out row i = the i-th pick, counting through `experts` in order
+    fn moe_experts(&self, batch: &mut Self::Batch, params: &K::Params, records: &impl Records<Q::Layout>,
+                   arithmetic: &RecordArithmetic, x: &Self::Buffer, experts: Vec<ExpertRows<Self>>, out: &mut Self::Buffer) -> Result<()>;
 }
 pub trait MoeCombine: Backend { // per row, restore to pick order, then combine in the order `route` carries
-    fn moe_combine(&self, batch: &mut Self::Batch, params: &SwigluParams, route: &Routing,
+    fn moe_combine(&self, batch: &mut Self::Batch, activations: &Activations, route: &Routing,
                    parts: &[PickRows<'_, Self>], out: &mut Self::Buffer) -> Result<()>;
 }
 /// Composite family; the default is experts into scratch, then combine. Backends override with fused kernels.
-pub trait MoeBlock<Q: QuantFormat>: MoeExperts<Q> + MoeCombine {
-    fn moe_block(&self, batch: &mut Self::Batch, params: &SwigluParams, record: &RecordLayout<Q::Layout>,
-                 x: &Self::Buffer, route: &Routing, experts: Vec<ExpertRows<Self>>,
+pub trait MoeBlock<K: Expert, Q: QuantFormat>: MoeExperts<K, Q> + MoeCombine {
+    fn moe_block(&self, batch: &mut Self::Batch, params: &K::Params, records: &impl Records<Q::Layout>,
+                 arithmetic: &RecordArithmetic, x: &Self::Buffer, route: &Routing, experts: Vec<ExpertRows<Self>>,
                  out: &mut Self::Buffer) -> Result<()> { /* default */ }
 }
 
 pub trait Architecture<B: Backend>: Sized {
     type Config: DeserializeOwned;
     type State: SequenceState;
-    type Quant: QuantFormat;
-    fn experts(&self) -> Option<&ExpertCatalog<Self::Quant>> { None }
+    type Experts: Experts;
+    fn experts(&self) -> Option<&ExpertCatalog<Self::Experts>> { None }
     fn plan(cfg: &Self::Config, shape: StepShape, ctx: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>>;
     fn owns(&self, block: &Block) -> bool;
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<()>; // owned blocks only

@@ -3,13 +3,13 @@
 #![forbid(unsafe_code)]
 
 use rheon_core::{
-    Backend, DType, DeviceBuffer as _, QuantFormat, RecordArithmetic, Result, TensorDesc,
-    WeightArithmetic,
+    Activations, Backend, DType, DeviceBuffer as _, QuantFormat, RecordArithmetic, Result,
+    TensorDesc, WeightArithmetic,
 };
 use rheon_layers_base::Linear;
 
 /// Sizes and activation of a SwiGLU.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct SwigluParams {
     /// Element type of activations, `T`.
     pub dtype: DType,
@@ -25,10 +25,31 @@ pub struct SwigluParams {
     pub stacked: bool,
 }
 
+/// Limits are compared by their bits.
+impl PartialEq for SwigluParams {
+    fn eq(&self, other: &Self) -> bool {
+        let sizes = |p: &Self| {
+            let clamp = p.clamp.map(f32::to_bits);
+            (p.dtype, p.hidden, p.intermediate, clamp, p.stacked)
+        };
+        sizes(self) == sizes(other)
+    }
+}
+
+impl Eq for SwigluParams {}
+
 impl SwigluParams {
     /// Descriptor of `n` rows of activations.
     pub fn rows(&self, n: usize) -> TensorDesc {
-        TensorDesc::new(self.dtype, [n, self.hidden])
+        self.activations().rows(n)
+    }
+
+    /// The rows it reads and makes.
+    pub const fn activations(&self) -> Activations {
+        Activations {
+            dtype: self.dtype,
+            width: self.hidden,
+        }
     }
 
     /// Descriptor of `n` rows between the projections.

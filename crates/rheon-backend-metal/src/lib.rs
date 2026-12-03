@@ -117,28 +117,6 @@ pub struct Batch {
     leases: Leases,
 }
 
-#[cfg_attr(
-    not(any(
-        feature = "attn",
-        feature = "ffn",
-        feature = "quant-mlx",
-        feature = "ssm"
-    )),
-    allow(dead_code)
-)]
-impl Batch {
-    /// Runs `record`, and takes back what it recorded if it fails.
-    fn atomically<T>(&mut self, record: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let (steps, leases) = (self.steps.len(), self.leases.len());
-        let done = record(self);
-        if done.is_err() {
-            self.steps.truncate(steps);
-            self.leases.truncate(leases);
-        }
-        done
-    }
-}
-
 #[cfg(all(test, feature = "base"))]
 impl Batch {
     /// The allocations that each launch uses, and how, with how many checks come before it.

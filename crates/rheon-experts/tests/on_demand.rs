@@ -15,8 +15,9 @@ use std::{
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    Completion as _, DType, Dense, DenseLayout, Error, ExpertCatalog, ExpertKey, ExpertStore as _,
-    Lease, Priority, RecordLayout, Result, TensorDesc, TensorSource, TensorView,
+    Activations, Completion as _, DType, Dense, DenseLayout, Error, Expert, ExpertCatalog,
+    ExpertKey, ExpertStore as _, Lease, Priority, RecordLayout, Result, Set, TensorDesc,
+    TensorSource, TensorView,
 };
 use rheon_experts::{MemoryReader, OnDemand, Reader, SourceReader};
 
@@ -309,15 +310,33 @@ impl TensorSource for Source {
     }
 }
 
+/// One matrix of two rows and three columns.
+struct Wide;
+
+impl Expert for Wide {
+    type Params = ();
+
+    fn shapes((): &()) -> Vec<[usize; 2]> {
+        vec![[2, 3]]
+    }
+
+    fn activations((): &()) -> Activations {
+        Activations {
+            dtype: DType::U8,
+            width: 3,
+        }
+    }
+}
+
 #[test]
 fn a_tensor_that_changed_since_the_catalog_is_a_failed_read() {
     let source = |shape: [usize; 2]| {
         let desc = TensorDesc::new(DType::U8, shape);
         Source(HashMap::from([("0.weight".into(), (desc, vec![7; 6]))]))
     };
-    let mut catalog = ExpertCatalog::<Dense>::default();
+    let mut catalog = ExpertCatalog::<Set<Wide, Dense, ()>>::default();
     catalog
-        .add(&Dense, &source([2, 3]), 0, &[[2, 3]], &[vec!["0".into()]])
+        .add(&Dense, &source([2, 3]), 0, (), &[vec!["0".into()]])
         .unwrap();
     let catalog = Arc::new(catalog);
     for (shape, fine) in [([2, 3], true), ([3, 2], false)] {

@@ -19,7 +19,7 @@ use rheon_layers_base::Linear;
 use rheon_layers_ffn::{FeedForward, SwigluActivation as _, SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
     ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouter as _, Normalize, PickRows,
-    RouterParams, RouterWeights, pick_order, request, swiglu_shapes,
+    RouterParams, RouterWeights, Swiglu, pick_order, request, swiglu_shapes,
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
@@ -453,7 +453,7 @@ fn outputs_with(
     let order = pick_order(&experts);
     let params = &stack.params;
     let got = run(backend, &params.rows(order.len()), 0xee, |batch, out| {
-        MoeExperts::<Affine>::moe_experts(
+        MoeExperts::<Swiglu, Affine>::moe_experts(
             backend,
             batch,
             params,
@@ -633,7 +633,7 @@ fn unquantized_picks_are_independent() {
             let experts = request(&store, 0, &Picks::all(&route), Priority::Demand).unwrap();
             let x = backend.upload(&x.slice(range.clone()).unwrap()).unwrap();
             run(&backend, &params.rows(range.len()), 0xee, |batch, out| {
-                MoeBlock::<Dense>::moe_block(
+                MoeBlock::<Swiglu, Dense>::moe_block(
                     &backend,
                     batch,
                     &params,
@@ -785,7 +785,7 @@ fn unquantized_experts_run_from_their_records() {
     };
     let experts_ = request(&store, 0, &Picks::all(&route), Priority::Demand).unwrap();
     let got = run(&backend, &params.rows(2), 0xee, |batch, out| {
-        MoeBlock::<Dense>::moe_block(
+        MoeBlock::<Swiglu, Dense>::moe_block(
             &backend,
             batch,
             &params,
@@ -849,7 +849,7 @@ fn part(
     let queue = backend.new_queue().unwrap();
     let mut out = backend.alloc(&stack.params.rows(order.len())).unwrap();
     let mut batch = queue.batch();
-    MoeExperts::<Affine>::moe_experts(
+    MoeExperts::<Swiglu, Affine>::moe_experts(
         backend,
         &mut batch,
         &stack.params,
@@ -874,7 +874,7 @@ fn block_on<B>(
     read: impl Fn(&B::Buffer) -> Vec<u8>,
 ) -> Vec<u8>
 where
-    B: MoeBlock<Affine> + Clone,
+    B: MoeBlock<Swiglu, Affine> + Clone,
 {
     let mut reader = MemoryReader::new();
     let records = (0..).zip(stack.records.iter().cloned());
@@ -886,7 +886,7 @@ where
     let out = stack.params.rows(route.rows.len());
     let mut out = backend.alloc(&out).unwrap();
     let mut batch = queue.batch();
-    MoeBlock::<Affine>::moe_block(
+    MoeBlock::<Swiglu, Affine>::moe_block(
         backend,
         &mut batch,
         &stack.params,
@@ -945,7 +945,7 @@ fn blocks_are_the_same_split_or_whole_and_for_a_row_alone() {
             let experts = request(&store, 0, &Picks::all(route), Priority::Demand).unwrap();
             let out = stack.params.rows(route.rows.len());
             run(&backend, &out, fill, |batch, out| {
-                MoeBlock::<Affine>::moe_block(
+                MoeBlock::<Swiglu, Affine>::moe_block(
                     &backend,
                     batch,
                     &stack.params,
@@ -966,7 +966,7 @@ fn blocks_are_the_same_split_or_whole_and_for_a_row_alone() {
         // Split over ranks, whose parts come in any order, one of them empty.
         let combine = |parts: &[PickRows<'_, Backend>]| {
             run(&backend, &stack.params.rows(4), 0xee, |batch, out| {
-                backend.moe_combine(batch, &stack.params, &route, parts, out)
+                backend.moe_combine(batch, &stack.params.activations(), &route, parts, out)
             })
         };
         let split = [0_u16, 1, 2].map(|rank| {
@@ -1040,7 +1040,7 @@ fn combinations_equal_the_references() {
                 rows: &outputs,
             }];
             run(&backend, &params.rows(rows), 0xee, |batch, out| {
-                backend.moe_combine(batch, &params, &route(order), &parts, out)
+                backend.moe_combine(batch, &params.activations(), &route(order), &parts, out)
             })
         };
         let got = combine(CombineOrder::ExpertId);
@@ -1061,7 +1061,7 @@ fn combinations_equal_the_references() {
             .map(|(picks, rows)| PickRows { picks, rows });
         let split = run(&backend, &params.rows(rows), 0xee, |batch, out| {
             let route = route(CombineOrder::ExpertId);
-            backend.moe_combine(batch, &params, &route, &parts, out)
+            backend.moe_combine(batch, &params.activations(), &route, &parts, out)
         });
         same(name, &split, &got, dtype);
         assert_ne!(combine(CombineOrder::Pick), got, "{name}");
@@ -1093,7 +1093,7 @@ fn combinations_take_any_number_of_picks() {
         rows: &rows,
     }];
     let got = run(&backend, &params.rows(1), 0xee, |batch, out| {
-        backend.moe_combine(batch, &params, &route, &parts, out)
+        backend.moe_combine(batch, &params.activations(), &route, &parts, out)
     });
     let want: f32 = values.iter().map(|v| v * 0.5).sum();
     assert_eq!(floats(DType::F32, &got), [want]);
@@ -1457,7 +1457,7 @@ fn blocks_that_do_not_fit_record_nothing() {
     let leased =
         |route: &Routing| request(&store, 0, &Picks::all(route), Priority::Demand).unwrap();
     let call = |batch: &mut Batch, params: &SwigluParams, experts, out: &mut Buffer, kind| {
-        MoeExperts::<Affine>::moe_experts(
+        MoeExperts::<Swiglu, Affine>::moe_experts(
             &backend,
             batch,
             params,
@@ -1503,7 +1503,13 @@ fn blocks_that_do_not_fit_record_nothing() {
         picks: &[pick(0, 0)],
         rows: &short,
     }];
-    let got = backend.moe_combine(&mut batch, &stack.params, &route, &parts, &mut out);
+    let got = backend.moe_combine(
+        &mut batch,
+        &stack.params.activations(),
+        &route,
+        &parts,
+        &mut out,
+    );
     assert_matches!(got, Err(Error::Shape(_)));
     // All picks, with too few rows for them, then an output of too few rows, then a pick without a weight.
     let picks = [pick(0, 0), pick(1, 0)];
@@ -1524,7 +1530,7 @@ fn blocks_that_do_not_fit_record_nothing() {
         (&route, &full, &mut none),
         (&unpaired, &full, &mut long),
     ] {
-        let got = backend.moe_combine(&mut batch, &stack.params, route, parts, out);
+        let got = backend.moe_combine(&mut batch, &stack.params.activations(), route, parts, out);
         assert_matches!(got, Err(Error::Shape(_)));
     }
     assert!(!out.in_use() && !short.in_use() && !two.in_use());
@@ -1558,7 +1564,7 @@ fn experts_wait_for_their_loads_and_hold_their_leases() {
         let out = TensorView::new(stack.params.rows(2), &filled).unwrap();
         let mut out = backend.upload(&out).unwrap();
         let mut batch = queue.batch();
-        MoeExperts::<Affine>::moe_experts(
+        MoeExperts::<Swiglu, Affine>::moe_experts(
             &backend,
             &mut batch,
             &stack.params,
@@ -1609,7 +1615,7 @@ fn queued_experts_hold_their_leases() {
     let mut none = backend.alloc(&stack.params.rows(0)).unwrap();
     let mut batch = queue.batch();
     batch.wait(&opened);
-    MoeExperts::<Affine>::moe_experts(
+    MoeExperts::<Swiglu, Affine>::moe_experts(
         &backend,
         &mut batch,
         &stack.params,
@@ -1633,7 +1639,7 @@ fn queued_experts_hold_their_leases() {
     let mut out = backend.alloc(&stack.params.rows(2)).unwrap();
     let mut batch = queue.batch();
     batch.wait(&opened);
-    MoeExperts::<Affine>::moe_experts(
+    MoeExperts::<Swiglu, Affine>::moe_experts(
         &backend,
         &mut batch,
         &stack.params,

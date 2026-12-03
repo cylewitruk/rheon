@@ -40,6 +40,8 @@ mod ffn;
 mod math;
 #[cfg(feature = "moe")]
 mod moe;
+#[cfg(feature = "moe")]
+mod parts;
 #[cfg(feature = "residual")]
 mod residual;
 #[cfg(feature = "ssm")]
@@ -222,6 +224,8 @@ enum Command {
     Ffn(ffn::Op),
     #[cfg(feature = "moe")]
     Moe(Box<moe::Op>),
+    #[cfg(feature = "moe")]
+    Parts(parts::Op),
     #[cfg(feature = "residual")]
     Residual(residual::Op),
     #[cfg(feature = "ssm")]
@@ -242,6 +246,8 @@ impl Command {
             Self::Ffn(op) => op.run(),
             #[cfg(feature = "moe")]
             Self::Moe(op) => op.run(),
+            #[cfg(feature = "moe")]
+            Self::Parts(op) => op.run(),
             #[cfg(feature = "residual")]
             Self::Residual(op) => op.run(),
             #[cfg(feature = "ssm")]
@@ -309,6 +315,16 @@ impl backend::Batch<Backend> for Batch {
 
     fn retain(&mut self, lease: Lease<Backend>) {
         self.leases.push(lease);
+    }
+
+    fn atomically<T>(&mut self, record: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let (steps, leases) = (self.steps.len(), self.leases.len());
+        let done = record(self);
+        if done.is_err() {
+            self.steps.truncate(steps);
+            self.leases.truncate(leases);
+        }
+        done
     }
 }
 
