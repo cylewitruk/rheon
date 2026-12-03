@@ -1,0 +1,98 @@
+//! Experts that the device finds itself.
+
+use std::sync::Arc;
+
+use rheon_core::{
+    Backend, Completion as _, DeviceBuffer as _, Error, Expert, Layout, Lease, QuantFormat,
+    RecordArithmetic, Records, Result, TensorDesc,
+};
+
+use crate::{MoeCombine, RouterParams};
+
+/// Runs a layer's experts from a route that stays on the device.
+pub trait MoeRouted<K: Expert, Q: QuantFormat>: MoeCombine {
+    /// Where experts of a layer are, on the device. It holds their leases, so they stay there.
+    type List: Send + Sync + 'static;
+
+    /// A list of a layer's loaded experts, of `count` that there are. An expert without a lease isn't on it. Fails if one isn't
+    /// loaded.
+    fn list(
+        &self,
+        params: &K::Params,
+        records: &impl Records<Q::Layout>,
+        count: usize,
+        experts: Vec<Lease<Self>>,
+    ) -> Result<Self::List>;
+
+    /// Whether [`moe_routed`](Self::moe_routed) can run experts of `list` with these weights, as it does others.
+    fn takes(&self, list: &Self::List, arithmetic: &RecordArithmetic) -> bool;
+
+    /// Encodes what [`MoeBlock::moe_block`](crate::MoeBlock::moe_block) does, with the same bytes, for the route that
+    /// [`MoeRouter::route`](crate::MoeRouter::route) wrote to `picks` with `router`. The batch holds `list`. It fails if a pick isn't on
+    /// the list, and then `out` holds anything.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a block")]
+    fn moe_routed(
+        &self,
+        batch: &mut Self::Batch,
+        params: &K::Params,
+        list: &Arc<Self::List>,
+        arithmetic: &RecordArithmetic,
+        router: &RouterParams,
+        picks: &Self::Buffer,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Checks the experts of a [`MoeRouted::list`] call, and returns them by their number: they are of one layer, each once, loaded, and
+/// their leases hold their records.
+pub fn check_list<B: Backend, L: Layout>(
+    records: &impl Records<L>,
+    count: usize,
+    experts: Vec<Lease<B>>,
+) -> Result<Vec<Option<Lease<B>>>> {
+    let mut list: Vec<Option<Lease<B>>> = (0..count).map(|_| None).collect();
+    let layer = experts.first().map(|lease| lease.key().layer);
+    for lease in experts {
+        let key = lease.key();
+        let (record, held) = (records.of(key)?, lease.buffer().byte_len());
+        if held < record.size() {
+            return Err(Error::Shape(format!(
+                "a {}-byte record in {held} bytes",
+                record.size()
+            )));
+        }
+        match lease.loaded().poll() {
+            Some(loaded) => loaded?,
+            None => return Err(Error::InvalidConfig(format!("{key:?} is still loading"))),
+        }
+        let place = list.get_mut(usize::from(key.expert));
+        match place {
+            Some(place @ None) if Some(key.layer) == layer => *place = Some(lease),
+            _ => {
+                return Err(Error::InvalidConfig(format!(
+                    "{key:?} in a list of {count} experts of layer {layer:?}"
+                )));
+            }
+        }
+    }
+    Ok(list)
+}
+
+/// Checks the sizes of a [`MoeRouted::moe_routed`] call before anything is encoded, and returns its rows. `count` experts may be on the
+/// list.
+pub fn check_routed<B: Backend>(
+    router: &RouterParams,
+    count: usize,
+    picks: &B::Buffer,
+    x: &B::Buffer,
+    out: &B::Buffer,
+) -> Result<usize> {
+    let rows = TensorDesc::count_rows(router.dtype, router.hidden, x.byte_len())?;
+    if router.top == 0 || router.experts != count {
+        return Err(Error::Shape(format!("{router:?} for {count} experts")));
+    }
+    router.route(rows).check_bytes(picks.byte_len())?;
+    TensorDesc::new(router.dtype, [rows, router.hidden]).check_bytes(out.byte_len())?;
+    Ok(rows)
+}

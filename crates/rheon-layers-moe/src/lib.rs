@@ -14,6 +14,7 @@
 
 mod parts;
 mod route;
+mod routed;
 
 pub use parts::{Binary, ByParts, ExpertSteps, Formula, Steps, Values};
 pub use rheon_layers_base::Unary;
@@ -22,6 +23,7 @@ pub use route::{
     PartedParams, PartedWeights, Pick, Raw, RouteSteps, Routes, Score, Sigmoid, Softmax,
     SoftmaxOfPicks, SqrtSoftplus, Table, Weigh,
 };
+pub use routed::{MoeRouted, check_list, check_routed};
 
 use rheon_core::{
     Activations, Backend, Batch as _, CombineOrder, DType, DeviceBuffer as _, Error, Expert,
