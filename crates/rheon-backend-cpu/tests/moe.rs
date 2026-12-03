@@ -12,8 +12,8 @@ use rheon_core::{
 use rheon_experts::{MemoryReader, OnDemand};
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
-    ExactMoe, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouter as _, PickRows,
-    RouterParams, RouterWeights, pick_order, request, swiglu_shapes,
+    ExactMoe, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouter as _, Normalize,
+    PickRows, RouterParams, RouterWeights, pick_order, request, swiglu_shapes,
 };
 
 const PARAMS: SwigluParams = SwigluParams {
@@ -514,7 +514,7 @@ const ROUTER: RouterParams = RouterParams {
     hidden: 2,
     experts: 4,
     top: 2,
-    normalize: true,
+    normalize: Normalize::Several,
     scale: 2.5,
     order: CombineOrder::ExpertId,
 };
@@ -540,7 +540,7 @@ fn a_router_picks_by_biased_score_and_weighs_by_plain_score() {
 }
 
 #[test]
-fn a_single_pick_is_not_normalized() {
+fn a_single_pick_is_normalized_if_asked_for() {
     let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
     let params = RouterParams { top: 1, ..ROUTER };
     let got = routed(
@@ -550,8 +550,20 @@ fn a_single_pick_is_not_normalized() {
         &[1.0, 0.0],
     );
     assert_eq!(got.rows[0], row(&[1], &[sigmoid(2.0) * 2.5]));
+    let always = RouterParams {
+        normalize: Normalize::Always,
+        ..params
+    };
+    let got = routed(
+        &always,
+        &[1.0, 0.0, 2.0, 0.0, 0.5, 0.0, 0.0, 0.0],
+        &[0.0; 4],
+        &[1.0, 0.0],
+    );
+    let weight = sigmoid(2.0);
+    assert_eq!(got.rows[0], row(&[1], &[weight / (weight + 1e-20) * 2.5]));
     let params = RouterParams {
-        normalize: false,
+        normalize: Normalize::Never,
         ..ROUTER
     };
     let got = routed(

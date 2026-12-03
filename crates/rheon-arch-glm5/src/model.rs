@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rheon_core::{
     Architecture, Backend, Completion as _, DType, DenseMatrix, Error, ExpertCatalog, ExpertStore,
-    HostMatrix as _, Layout as _, Picks, Priority, QuantFormat, RecordArithmetic, Result,
+    HostMatrix as _, Layout as _, Picks, Priority, Profile, QuantFormat, RecordArithmetic, Result,
     TensorDesc, TensorSource, TensorView,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueId, ValueKind},
@@ -304,6 +304,11 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         let gate = DenseMatrix::new(gate)?;
         check_matrix(&gate_name, gate.shape(), [index.dim, p.hidden])?;
         let rank = self.rank(&format!("{name}.q_a_proj"))?;
+        if let Some(want) = p.query_rank.filter(|want| *want != rank) {
+            return Err(Error::Shape(format!(
+                "{name}.q_a_proj has rank {rank}, not {want}"
+            )));
+        }
         let (heads, latent) = (p.latent.heads, p.latent.latent);
         let weights = LatentWeights {
             q_a: m("q_a_proj", rank, p.hidden)?,
@@ -908,9 +913,15 @@ fn check_shape(name: &str, got: &[usize], want: &[usize]) -> Result<()> {
 /// Where a sequence's `rows` rows after position `start` round, in a step of `shape`. How many sequences share the step
 /// doesn't matter.
 ///
-/// A decoded or verified row, or one of a short prompt chunk, rounds once if its keys are chosen by the index.
-/// Everything else, dense rows and longer prompt chunks, rounds in stages.
+/// In the native profile, every row rounds once. In replays, a decoded or verified row, or one of a short prompt chunk,
+/// rounds once if its keys are chosen by the index. Everything else, dense rows and longer prompt chunks, rounds in stages.
 fn chunks(config: &Config, shape: StepShape, start: usize, rows: usize) -> Vec<Chunk> {
+    if config.profile == Profile::Native {
+        return vec![Chunk {
+            rows,
+            rounding: Rounding::Once,
+        }];
+    }
     if matches!(shape, StepShape::Prefill { tokens } if tokens > DECODE_ROWS) {
         return vec![Chunk {
             rows,

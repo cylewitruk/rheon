@@ -55,15 +55,72 @@ Guessing ahead, prompt windows, reused prompts, helpers and several hosts are on
 
 If promise 3 costs speed somewhere, the cost is measured, shown and decided there.
 
-## Differences from the authors' code that we know
+## Differences from the authors' code
 
-| Difference | Matters for the first model? | What to do |
+Their text model was read in full: Transformers 5.22.2, `glm5_next`, with `eager` attention and experts, on PyTorch 2.15.0 and one CPU thread. It was also run on tiny made-up models. Every stage of rheon's CPU got *their* inputs, so a difference shows where it begins.
+
+| Compared | Result |
+| ---- | ---- |
+| Names of a checkpoint's tensors, stacks and transposes | Agree: their loader takes the same checkpoint |
+| `f32`, every stage | Apart by at most about `1e-5` of the row's largest value |
+| `bf16`, the activations that every stage makes, except latent attention's | At least 99% of the values of each kind of stage are equal, over a run |
+| `bf16`: the `f32` numbers of shortcuts and routes; the picks | Within `2^-15`; the same experts |
+| `bf16`, latent attention: largest difference in a row, relative to its largest value. Worst rows per layer, in two models, with the roundings of replays and without the tie | 0.8% to 2.3%. Their `bf16` is 0.3% to 4.5% from their own `f32` |
+
+**So their `bf16` bytes aren't a goal.** In latent attention, what differs is noise of one size in both. What counts is the distance to a more exact answer: their `f32`, with the same inputs and the same keys.
+
+| Difference | What was found | Native profile |
 | ---- | ---- | ---- |
-| With one expert per token, theirs still divides by the sum, and ours doesn't | No, it uses 8 | Follow theirs |
-| Block scores: theirs are computed in `f32` up to the choice. Ours round in between, as the prototype does | **Yes.** It can choose other blocks near a tie | Follow theirs. A faster, less precise way would be a candidate of its own, with its own speed and quality test. The old way stays in Replay |
-| Attention: theirs multiplies, *then* scales, takes the softmax in `f32`, rounds the weights to the activation type, and applies them. Ours has two other ways, and scales first | **Yes,** in the last digits | One way for every row, with their roundings. Keys in a fixed order. A faster one-pass way is tried against it later |
+| **Latent attention.** Theirs expands keys and values first, and rounds keys, scores, scaled scores, weights and the sum. Ours moves the query and the result through the head's matrices, and rounds `Once`, or `Staged` | Rows read in a prompt: `Once` and theirs are about equally far from the exact answer. Decoded rows: `Once` is closer. Our order of products with *their* roundings is further away than either | **`Once`, for every row.** It rounds least, and doesn't depend on how a prompt is cut |
+| **Delta attention.** Theirs keeps the unit vectors `q` and `k` in `f32`, ours rounded them | Ours was further from the exact answer. Without that rounding both are the same | **`f32`** |
+| **Block scores.** Theirs are `f32`, from the `bf16` queries and pooled keys on. Ours rounded each head's score, weight and sum | Other blocks in some rows, where scores are close | **`f32`,** with their two scales |
+| **Pooled keys.** Theirs round the softmax, then each product, then the sum | Within the measurements above | **Ours,** rounded once |
+| **One pick.** Theirs is divided by its sum, if weights are normalized | Other weights | **Theirs** |
+| **Exact ties.** Theirs takes any. Tiny models have many, because `relu` makes scores of 0 | One such row was 41% from the exact answer, with other, equally good blocks | **The lower number** |
+| **Division.** Theirs divides by lengths, ours multiplies by reciprocals. Theirs reads prompts in chunks of 64 rows, ours row by row | Last digits of `f32` | **Ours** |
+| **Without the unfinished block** (`tail` off). Theirs reads complete blocks only, even when there are few keys, and its first rows read everything evenly | Other answers | **Refused** |
 
-The rest of their code has been read only in part, and no numbers were compared yet.
+Their config has settings that rheon ignored:
+
+| Setting | Decision |
+| ---- | ---- |
+| `indexer_types`, `index_topk_pattern`, `index_topk_freq`, `index_skip_topk_offset`, which let a layer reuse the choice of the one before | Read as theirs are. A latent layer that reuses a choice is refused |
+| `linear_*` beside `linear_attn_config`, and a lower bound of nothing | Read as theirs are. A decay without a lower bound is refused |
+| `attention_bias`, `tie_word_embeddings`, other activations than `silu`, shared key heads, unknown layer types | Refused |
+| Defaults: `index_kpool` 16, `n_shared_experts` 1, `swiglu_limit` 10. A limit of 0 makes products of 0 | Theirs. This changes what such a config means in rheon, also in replays |
+
+The public checkpoint of the first model uses none of those that changed.
+
+### The native profile
+
+`Profile { Replay, Native }` says where layers round. A model's config chooses it, and passes it on to its families. The router's rule for one pick follows it, too. `Replay` is the default **until `Native` has qualified:**
+
+- [x] CPU: every stage against their code, the cut test, verified rows, with two tiny kinds of models
+- [ ] **Real sizes.** These models are tiny, with 8 to 12 keys a row where the first model has 2,048. With more keys, roundings weigh differently
+- [ ] **Compressed weights,** with their code on the same unpacked ones
+- [ ] **Long runs:** recurrent states after thousands of rows, logits of fixed texts, the quality test
+- [ ] **Metal,** which answers `Unsupported` for it now, with speed and accuracy
+- [ ] Fresh seeds that nobody has looked at
+
+A regression that repeats in any of these reopens the choice of `Once`.
+
+Product limits belong to replays, so a native model with limits is refused. So is native attention that rounds in stages.
+
+### Tests
+
+`generate.py` (in `arch-glm5`) makes checkpoints of made-up numbers, runs their code on them, and records every stage. It imports their code and copies none.
+
+| Test | Limit |
+| ---- | ---- |
+| **Each stage,** with their inputs | `f32`: within `2^-15` of the row's largest value. `bf16`: within `2^-6`, and at least 99% of the activation values of each kind of stage equal. Latent attention in `bf16` is in the next test |
+| **Attention in `bf16`,** against the more exact answer | On average at most 1.15 times as far as theirs, per kind of layer, for prompts and for decoded rows. No row is further than twice theirs plus `2^-6`. Rows whose blocks nearly tie are left out, and may be a tenth of those that have a choice (3 of 44 and 3 of 46 today). What rheon picks *in* those rows is only tested in its own CPU tests. Comparing picked blocks with theirs directly is still open |
+| **Experts** | The same picks |
+| **A whole run,** nothing forced, `f32` | Logits within `2^-12`. The script makes sure that no choice is near a tie |
+| **Near ties** | Blocks that differ only after rounding: `Native` reads other ones than `Replay`, and those that the formula says |
+| **Cuts,** `f32` and `bf16` | A prompt whole, in pieces around 16 and 17 rows, and decoded: the same logits, states and caches. Verified rows: the same logits. Every byte |
+| **Settings** | Each one above |
+
+Limits were set by looking at two models (`f32` and `bf16`). `bf16_confirm`, `long` (65 rows, for their chunks of 64) and `one_pick` are others.
 
 ## Checking "right"
 
@@ -171,7 +228,7 @@ Replay keeps its value: the first difference is found quickly, and measured qual
 
 | | What | Needs |
 | ---- | ---- | ---- |
-| 1 | Formula and decision checks against the authors' code; the two known differences | CPU, their code in a test environment |
+| 1 | Formula and decision checks against the authors' code; the [differences](#differences-from-the-authors-code) | CPU, their code in a test environment |
 | 2 | The cut test (decoded, 16, 17 rows), and choosing attention by a row's own keys | CPU, then a GPU |
 | 3 | First rows of the scoreboard | Free hosts |
 | 4 | Portability probes; experiments A to D | Free GPUs |

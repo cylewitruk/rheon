@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rheon_core::{DType, Dense, Error, Result, TensorDesc, backend::Backend as _};
+use rheon_core::{DType, Dense, Error, Profile, Result, TensorDesc, backend::Backend as _};
 use rheon_layers_attn::{
     CacheRows, ExactLatentAttention, IndexState, LatentArithmetic, LatentAttention, LatentParams,
     LatentState, LatentWeights, PooledIndex, Rounding, check_latent,
@@ -686,6 +686,9 @@ where
         };
         let rank = w.q_a.shape()[0];
         let total = check_latent(params, weights, rank, x, sequences, out)?;
+        if a.profile == Profile::Native {
+            return Err(Error::Unsupported("native latent attention on Metal"));
+        }
         let matrices = [&w.q_a, &w.q_b, &w.kv_a, &w.o];
         let index_matrices = w.index.iter();
         let index_matrices = index_matrices.flat_map(|i| [&i.query, &i.key, &i.weight, &i.gate]);

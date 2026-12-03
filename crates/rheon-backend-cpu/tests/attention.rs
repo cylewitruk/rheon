@@ -11,7 +11,7 @@ use std::assert_matches;
 
 use common::{TYPES, bits, buffer, close, dot, empty, matrix, read, round, run, sigmoid, values};
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
-use rheon_core::{Backend as _, DType, Dense, Error, Queue as _, TensorDesc};
+use rheon_core::{Backend as _, DType, Dense, Error, Profile, Queue as _, TensorDesc};
 use rheon_layers_attn::{
     CacheRows, Chunk, ExactLatentAttention, IndexState, IndexWeights, LatentArithmetic,
     LatentAttention, LatentParams, LatentState, LatentWeights, PooledIndex, Rounding,
@@ -72,6 +72,10 @@ impl Memory {
 
     /// Runs `x` after this memory. Returns the output and the memory after it.
     fn step(&self, t: DType, x: &[f32]) -> (Vec<f32>, Self) {
+        self.step_as(Profile::Replay, t, x)
+    }
+
+    fn step_as(&self, profile: Profile, t: DType, x: &[f32]) -> (Vec<f32>, Self) {
         let (p, rows) = (delta(t), x.len() / HIDDEN);
         let mut next = Self::new(t);
         let mut out = empty(&p.rows(rows));
@@ -88,7 +92,10 @@ impl Memory {
                 batch,
                 &p,
                 &delta_weights(),
-                &DeltaArithmetic::default(),
+                &DeltaArithmetic {
+                    profile,
+                    ..DeltaArithmetic::default()
+                },
                 &buffer(t, x),
                 &mut sequences,
                 &mut out,
@@ -104,7 +111,8 @@ impl Memory {
 
 #[test]
 fn delta_attention_follows_its_definition() {
-    for t in TYPES {
+    let profiles = [Profile::Native, Profile::Replay];
+    for (t, profile) in TYPES.into_iter().flat_map(|t| profiles.map(|p| (t, p))) {
         let w = |n: usize, seed| values(DType::F32, n, seed);
         let product = |w: &[f32], x: &[f32]| -> Vec<f32> {
             w.chunks(x.len()).map(|row| round(t, dot(row, x))).collect()
@@ -132,7 +140,11 @@ fn delta_attention_follows_its_definition() {
             for h in 0..2 {
                 let unit = |x: &[f32], scale: f32| -> Vec<f32> {
                     let inverse = (dot(x, x) + 1e-6).sqrt().recip();
-                    x.iter().map(|x| round(t, (x * inverse) * scale)).collect()
+                    let unit = |x: &f32| (x * inverse) * scale;
+                    match profile {
+                        Profile::Native => x.iter().map(unit).collect(),
+                        Profile::Replay => x.iter().map(|x| round(t, unit(x))).collect(),
+                    }
                 };
                 let q = unit(&mixed[h * 3..][..3], 3.0_f32.sqrt().recip());
                 let k = unit(&mixed[6 + h * 3..][..3], 1.0);
@@ -164,7 +176,7 @@ fn delta_attention_follows_its_definition() {
             }
             want.extend(product(&w(6 * HIDDEN, 9), &y));
         }
-        let (got, memory) = Memory::new(t).step(t, &xs);
+        let (got, memory) = Memory::new(t).step_as(profile, t, &xs);
         assert_eq!(bits(&got), bits(&want), "{t:?}");
         assert_eq!(bits(&read(t, &memory.0)), bits(&window), "{t:?}");
         assert_eq!(bits(&memory.1.to_f32s()), bits(&state), "{t:?}");
@@ -331,6 +343,7 @@ struct Cache {
     keys: Vec<(Buffer, usize)>,
     gates: Vec<(Buffer, usize)>,
     pooled: Vec<(Buffer, usize)>,
+    profile: Profile,
 }
 
 fn cached(segments: &[(Buffer, usize)]) -> Vec<CacheRows<'_, Backend>> {
@@ -378,7 +391,10 @@ impl Cache {
                 batch,
                 p,
                 &weights,
-                &LatentArithmetic::default(),
+                &LatentArithmetic {
+                    profile: self.profile,
+                    ..LatentArithmetic::default()
+                },
                 &buffer(t, x),
                 &mut sequences,
                 &mut out,
@@ -530,7 +546,7 @@ fn pooled(t: DType, xs: &[f32]) -> Vec<f32> {
 }
 
 /// The keys the last of rows `xs` reads, from the definition.
-fn choice(t: DType, xs: &[f32]) -> Vec<usize> {
+fn choice(profile: Profile, t: DType, xs: &[f32]) -> Vec<usize> {
     let w = |n: usize, seed| values(DType::F32, n, seed);
     let product = |w: &[f32], x: &[f32]| -> Vec<f32> {
         w.chunks(x.len()).map(|row| round(t, dot(row, x))).collect()
@@ -543,21 +559,29 @@ fn choice(t: DType, xs: &[f32]) -> Vec<usize> {
     let low = rms(t, &product(&w(3 * HIDDEN, 31), x), &w(3, 32));
     let query = product(&w(18, 41), &low);
     let scale = round(t, 6.0_f32.sqrt().recip());
-    let weights: Vec<f32> = product(&w(2 * HIDDEN, 45), x)
-        .iter()
-        .map(|w| round(t, w * scale))
-        .collect();
+    let projected = product(&w(2 * HIDDEN, 45), x);
     let mut scores: Vec<(f32, usize)> = pooled(t, xs)
         .chunks(3)
         .enumerate()
         .map(|(block, key)| {
             let head = |h: usize| {
-                round(
-                    t,
-                    weights[h] * round(t, dot(&query[h * 3..][..3], key)).max(0.0),
-                )
+                let score = dot(&query[h * 3..][..3], key);
+                match profile {
+                    Profile::Native => {
+                        let (heads, dim) = (2.0_f32.sqrt().recip(), 3.0_f32.sqrt().recip());
+                        (projected[h] * heads) * (score * dim).max(0.0)
+                    }
+                    Profile::Replay => {
+                        round(t, round(t, projected[h] * scale) * round(t, score).max(0.0))
+                    }
+                }
             };
-            (round(t, head(0) + head(1)), block)
+            let sum = head(0) + head(1);
+            let sum = match profile {
+                Profile::Native => sum,
+                Profile::Replay => round(t, sum),
+            };
+            (sum, block)
         })
         .collect();
     scores.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -578,7 +602,7 @@ fn sparse_attention_reads_the_best_blocks_and_the_unfinished_one() {
         let got = cache.step(&p, &x, Rounding::Once);
         let mut skipped = 0;
         for n in 1..=11 {
-            let chosen = choice(t, &x[..n * HIDDEN]);
+            let chosen = choice(Profile::Replay, t, &x[..n * HIDDEN]);
             skipped += n - chosen.len();
             let want = attend(t, &x[..n * HIDDEN], &chosen, Rounding::Once);
             assert_eq!(
@@ -592,6 +616,65 @@ fn sparse_attention_reads_the_best_blocks_and_the_unfinished_one() {
     }
 }
 
+/// Blocks whose scores round to one another in `bf16` are still told apart, and other blocks are read than in a replay.
+#[test]
+fn native_scores_are_not_rounded() {
+    let p = latent(DType::BF16, Some(INDEX));
+    let mut changed = 0;
+    for seed in 0..97 {
+        let x = values(p.dtype, 11 * HIDDEN, 100 + seed);
+        let mut cache = Cache {
+            profile: Profile::Native,
+            ..Cache::default()
+        };
+        let got = cache.step(&p, &x, Rounding::Once);
+        for n in 1..=11 {
+            let rows = &x[..n * HIDDEN];
+            let chosen = choice(Profile::Native, p.dtype, rows);
+            let want = attend(p.dtype, rows, &chosen, Rounding::Once);
+            assert_eq!(
+                bits(&got[(n - 1) * HIDDEN..][..HIDDEN]),
+                bits(&want),
+                "seed {seed} row {n}"
+            );
+            changed += usize::from(chosen != choice(Profile::Replay, p.dtype, rows));
+        }
+    }
+    assert!(changed > 0);
+}
+
+#[test]
+fn native_attention_never_rounds_in_stages() {
+    let p = latent(DType::F32, None);
+    let backend = Backend::new();
+    let queue = backend.new_queue().unwrap();
+    let mut batch = queue.batch();
+    let mut latents = empty(&p.latents(1));
+    let mut sequences = [LatentState {
+        chunks: vec![Chunk {
+            rows: 1,
+            rounding: Rounding::Staged,
+        }],
+        latents: Vec::new(),
+        next_latents: &mut latents,
+        index: None,
+    }];
+    let got = LatentAttention::<Dense>::latent_attention(
+        &backend,
+        &mut batch,
+        &p,
+        &latent_weights(false),
+        &LatentArithmetic {
+            profile: Profile::Native,
+            ..LatentArithmetic::default()
+        },
+        &empty(&p.rows(1)),
+        &mut sequences,
+        &mut empty(&p.rows(1)),
+    );
+    assert_matches!(got, Err(Error::InvalidConfig(_)));
+}
+
 #[test]
 fn without_a_tail_the_unfinished_block_is_not_read() {
     let t = DType::F32;
@@ -601,7 +684,7 @@ fn without_a_tail_the_unfinished_block_is_not_read() {
     };
     let x = values(t, 7 * HIDDEN, 52);
     let got = Cache::default().step(&latent(t, Some(index)), &x, Rounding::Once);
-    let mut chosen = choice(t, &x);
+    let mut chosen = choice(Profile::Replay, t, &x);
     assert_eq!(chosen.pop(), Some(6));
     let want = attend(t, &x, &chosen, Rounding::Once);
     assert_eq!(bits(&got[6 * HIDDEN..]), bits(&want));
