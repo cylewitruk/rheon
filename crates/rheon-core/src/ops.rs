@@ -11,7 +11,7 @@ use crate::{Error, Result};
 /// changes floating-point association.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CombineOrder {
-    /// Ascending expert id, ties by pick position (GLM-5's contract).
+    /// Ascending expert id, ties by pick position.
     #[default]
     ExpertId,
     /// Pick order.

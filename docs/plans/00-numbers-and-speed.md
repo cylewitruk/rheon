@@ -22,6 +22,8 @@ Until now, the goal was the same bytes as a private prototype and MLX. Nobody el
 
 ## Promises
 
+For supported models and settings. What [anyone plugs in](15-composable-models.md#an-interface-for-odd-ideas) has the promises that its tests show.
+
 | | Promise | When |
 | ---- | ---- | ---- |
 | 1 | **Right:** close to the authors' code, within published limits | Always |

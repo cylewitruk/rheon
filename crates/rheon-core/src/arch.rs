@@ -11,7 +11,7 @@ use crate::{
 
 /// A model architecture. It describes step plans and lowers its own blocks; it never sees a cluster.
 ///
-/// Op-family bounds go on the impl (`impl<B: MoeBlock<Q>> Architecture<B> for Glm5Next`), so lowering is
+/// Op-family bounds go on the impl (`impl<B: MoeBlock<Q>> Architecture<B> for Model`), so lowering is
 /// statically bounded and an unsupported backend fails to compile. Blocks inserted by plan passes
 /// (dispatch, exchange, combine) are lowered by the crates that own those passes; see
 /// [`Lower`](crate::lower::Lower) and [`Arch`](crate::lower::Arch).

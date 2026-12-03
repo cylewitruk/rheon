@@ -10,6 +10,7 @@ Early development: not ready to use. Apple silicon is the first target. What exi
 | [Roadmap](docs/roadmap.md) | What comes next |
 | [Numbers and speed](docs/plans/00-numbers-and-speed.md) | What rheon promises, and how it is checked |
 | [Design](docs/design.md) | How it is built |
+| [Model families](docs/families.md) | What different models need, and what is there |
 
 ## License
 

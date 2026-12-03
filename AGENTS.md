@@ -14,6 +14,8 @@ changing the design or the code.
 - **Models are crates.** No model is assumed. Architecture-specific rules (such as an MoE combine order) belong to
   that architecture's crate and its arithmetic contract. Op families live in `layers-*` crates, kernels in backends;
   a backend never names a model.
+- **Any family is the goal,** and the first model's habits aren't rules. Hold a change to core, plans or a `layers-*` contract
+  against three unlike families ([Model families](docs/families.md)).
 - **Platform specifics stay behind portable contracts.** Metal, macOS and RDMA details live in backend and
   transport crates; core traits don't know about them.
 - **Test beyond the first target.** Parallelism and placement tests use emulated ranks with varying counts and
