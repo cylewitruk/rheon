@@ -1,0 +1,218 @@
+//! Metal backend, for macOS. The crate is empty elsewhere.
+//!
+//! Each [`Queue`] has a Metal command queue and a worker thread. Committing never blocks: the worker waits for
+//! what a batch waits on, then encodes and submits the commands that follow. Buffers are in shared memory, and
+//! each one tracks who uses it, so the host never reads or writes memory that the GPU is using.
+//!
+//! Buffers can't be cloned outside this crate, so a reference borrowed from a [`Lease`](rheon_core::Lease)
+//! can't outlive it:
+//!
+//! ```compile_fail
+//! fn alias(buffer: &rheon_backend_metal::Buffer) -> rheon_backend_metal::Buffer {
+//!     buffer.clone()
+//! }
+//! ```
+
+#![cfg(target_os = "macos")]
+
+mod access;
+#[cfg(feature = "attn")]
+mod attn;
+#[cfg(feature = "base")]
+#[macro_use]
+mod base;
+#[cfg(feature = "quant-mlx")]
+mod affine;
+#[cfg_attr(not(feature = "base"), allow(dead_code))]
+mod dispatch;
+#[cfg(feature = "ffn")]
+mod ffn;
+#[cfg(feature = "attn")]
+mod gemm;
+#[cfg(all(test, feature = "attn"))]
+#[path = "../tests/rows/gpu.rs"]
+mod gpu;
+#[cfg_attr(not(feature = "base"), allow(dead_code))]
+mod kernels;
+#[cfg_attr(not(feature = "base"), allow(dead_code))]
+mod memory;
+#[cfg(feature = "moe")]
+mod moe;
+mod order;
+mod queue;
+#[cfg(feature = "ssm")]
+mod ssm;
+mod unwind;
+
+use std::sync::Arc;
+
+use kernels::Kernels;
+use memory::Allocation;
+use objc2::{rc::Retained, runtime::ProtocolObject};
+use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
+use queue::{Command, Leases, Step};
+#[cfg(all(test, feature = "base"))]
+use rheon_core::DType;
+use rheon_core::{BatchId, Error, Result, TensorDesc, TensorView, backend};
+
+#[cfg(feature = "base")]
+pub use base::{Format, Matrix, Stored};
+pub use queue::Queue;
+pub use rheon_core::host::{Completion, Signal};
+
+// `MTLCreateSystemDefaultDevice` needs it.
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {}
+
+/// The Metal backend, on one device.
+#[derive(Clone, Debug)]
+pub struct Backend {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    #[cfg_attr(not(feature = "base"), allow(dead_code))]
+    kernels: Arc<Kernels>,
+}
+
+impl Backend {
+    /// Creates the backend on the system's default device. Fails if there is none.
+    pub fn new() -> Result<Self> {
+        let device = MTLCreateSystemDefaultDevice()
+            .ok_or_else(|| Error::Backend("no Metal device".into()))?;
+        Ok(Self {
+            kernels: Arc::new(Kernels::new(device.clone())),
+            device,
+        })
+    }
+}
+
+impl backend::Backend for Backend {
+    type Buffer = Buffer;
+    type Queue = Queue;
+    type Batch = Batch;
+    type Completion = Completion;
+    type Signal = Signal;
+
+    fn alloc(&self, desc: &TensorDesc) -> Result<Buffer> {
+        Ok(Buffer(Arc::new(Allocation::for_desc(&self.device, desc)?)))
+    }
+
+    fn upload(&self, tensor: &TensorView<'_>) -> Result<Buffer> {
+        let mut buffer = self.alloc(tensor.desc())?;
+        buffer.overwrite(tensor.bytes())?;
+        Ok(buffer)
+    }
+
+    fn new_queue(&self) -> Result<Queue> {
+        queue::spawn(&self.device)
+    }
+
+    fn host_completion(&self) -> Result<(Signal, Completion)> {
+        Ok(Signal::new())
+    }
+}
+
+/// Commands for one commit.
+pub struct Batch {
+    id: BatchId,
+    steps: Vec<Step<Command>>,
+    leases: Leases,
+}
+
+#[cfg_attr(
+    not(any(
+        feature = "attn",
+        feature = "ffn",
+        feature = "quant-mlx",
+        feature = "ssm"
+    )),
+    allow(dead_code)
+)]
+impl Batch {
+    /// Runs `record`, and takes back what it recorded if it fails.
+    fn atomically<T>(&mut self, record: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let (steps, leases) = (self.steps.len(), self.leases.len());
+        let done = record(self);
+        if done.is_err() {
+            self.steps.truncate(steps);
+            self.leases.truncate(leases);
+        }
+        done
+    }
+}
+
+#[cfg(all(test, feature = "base"))]
+impl Batch {
+    /// The allocations that each launch uses, and how, with how many checks come before it.
+    fn launches(&self) -> Vec<(usize, Vec<(u64, access::Use)>)> {
+        let mut checks = 0;
+        let mut launches = Vec::new();
+        for step in &self.steps {
+            match step {
+                Step::Check(_) => checks += 1,
+                Step::Run(Command::Dispatch(dispatch)) => {
+                    let uses = dispatch.uses().into_iter();
+                    launches.push((checks, uses.map(|(a, mode)| (a.id(), mode)).collect()));
+                }
+                _ => {}
+            }
+        }
+        launches
+    }
+}
+
+/// A buffer of values, for a test.
+#[cfg(all(test, feature = "base"))]
+fn buffer<const N: usize>(backend: &Backend, dtype: DType, shape: [usize; N]) -> Buffer {
+    backend::Backend::alloc(backend, &TensorDesc::new(dtype, shape)).unwrap()
+}
+
+/// Device memory in shared storage. Not `Clone`: aliases exist only inside this crate, for recorded commands and
+/// submitted work.
+#[derive(Debug)]
+pub struct Buffer(Arc<Allocation>);
+
+impl Buffer {
+    /// The contents, once no submitted work writes them.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.0.read()
+    }
+
+    /// Overwrites the contents with `bytes`, once nothing uses them. Fails unless `bytes` fill the buffer exactly.
+    pub fn overwrite(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() != self.0.len() {
+            return Err(Error::Shape(format!(
+                "{} bytes into a {}-byte buffer",
+                bytes.len(),
+                self.0.len()
+            )));
+        }
+        self.0.write(0, bytes)
+    }
+}
+
+impl backend::DeviceBuffer for Buffer {
+    type Writer = Writer;
+
+    fn byte_len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn writer(&mut self) -> Writer {
+        Writer(Arc::clone(&self.0))
+    }
+
+    /// Writers, recorded commands and submitted work each hold an alias.
+    fn in_use(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+}
+
+/// Write access to a [`Buffer`], from [`DeviceBuffer::writer`](backend::DeviceBuffer::writer). A write waits until
+/// nothing uses the buffer.
+#[derive(Debug)]
+pub struct Writer(Arc<Allocation>);
+
+impl backend::BufferWriter for Writer {
+    fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.0.write(offset, bytes)
+    }
+}

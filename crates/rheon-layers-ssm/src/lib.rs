@@ -5,8 +5,8 @@
 //!
 //! - The projections give `q`, `k` and `v`, two low-rank inputs and one `beta` input per head.
 //! - A causal depthwise convolution over the window and the row, summed in tap order, then `T(silu)`.
-//! - `q` and `k` are RMS-normalized per head without weights (epsilon `1e-6 / D`), times `1/D` and `D^-1/2`, then
-//!   rounded.
+//! - `q` and `k` are divided by their length per head: `k = T(k · r)` and `q = T((q · r) · D^-1/2)`, for
+//!   `r = (Σ x² + 1e-6)^-1/2`.
 //! - `g = exp(bound · sigmoid(A · (T(f_b · f_a) + bias)))`, one value per head and key position; `beta = T(sigmoid)`.
 //! - Per head: `state ·= g` along the key axis, `error = (v - state · k) · beta`, `state += error ⊗ k`, and
 //!   `y = T(state · q)`.
@@ -14,7 +14,9 @@
 
 #![forbid(unsafe_code)]
 
-use rheon_core::{Backend, DType, QuantFormat, Result, TensorDesc};
+use rheon_core::{
+    Backend, DType, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc, WeightArithmetic,
+};
 use rheon_layers_base::Linear;
 
 /// Sizes and settings of a delta-attention layer.
@@ -89,6 +91,29 @@ pub struct DeltaWeights<M, B: Backend> {
     pub norm: B::Buffer,
 }
 
+/// Which weights each product of a delta-attention layer uses, named as in [`DeltaWeights`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeltaArithmetic {
+    /// `q` projection.
+    pub q: WeightArithmetic,
+    /// `k` projection.
+    pub k: WeightArithmetic,
+    /// `v` projection.
+    pub v: WeightArithmetic,
+    /// Low-rank decay input.
+    pub f_a: WeightArithmetic,
+    /// Decay.
+    pub f_b: WeightArithmetic,
+    /// Low-rank output gate input.
+    pub g_a: WeightArithmetic,
+    /// Output gate.
+    pub g_b: WeightArithmetic,
+    /// Write strengths.
+    pub b: WeightArithmetic,
+    /// Output projection.
+    pub o: WeightArithmetic,
+}
+
 /// One sequence's part of a step: its rows, its committed window and state, and where the step's go.
 #[derive(Debug)]
 pub struct DeltaState<'a, B: Backend> {
@@ -104,14 +129,58 @@ pub struct DeltaState<'a, B: Backend> {
     pub next_state: &'a mut B::Buffer,
 }
 
+/// Checks the sizes of a [`DeltaAttention::delta_attention`] call, except its matrices', before anything is encoded. Returns
+/// the number of rows.
+pub fn check_delta<M, B: Backend>(
+    params: &DeltaParams,
+    weights: &DeltaWeights<M, B>,
+    x: &B::Buffer,
+    sequences: &[DeltaState<'_, B>],
+    out: &B::Buffer,
+) -> Result<usize> {
+    let width = params.heads.checked_mul(params.dim).unwrap_or(0);
+    if width == 0 || params.taps == 0 {
+        return Err(Error::Shape(format!("delta attention of {params:?}")));
+    }
+    let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
+    params.rows(rows).check_bytes(out.byte_len())?;
+    let held = sequences
+        .iter()
+        .try_fold(0_usize, |all, s| all.checked_add(s.rows));
+    if held != Some(rows) {
+        return Err(Error::Shape(format!(
+            "sequences don't have {rows} rows in all"
+        )));
+    }
+    for (buffer, shape) in [
+        (&weights.conv, &[params.taps, 3, width][..]),
+        (&weights.decay, &[params.heads]),
+        (&weights.bias, &[width]),
+        (&weights.norm, &[params.dim]),
+    ] {
+        TensorDesc::new(DType::F32, shape).check_bytes(buffer.byte_len())?;
+    }
+    for s in sequences {
+        for buffer in [s.window, &*s.next_window] {
+            params.window().check_bytes(buffer.byte_len())?;
+        }
+        for buffer in [s.state, &*s.next_state] {
+            params.state().check_bytes(buffer.byte_len())?;
+        }
+    }
+    Ok(rows)
+}
+
 /// Delta attention with weights in format `Q`.
 pub trait DeltaAttention<Q: QuantFormat>: Linear<Q> {
     /// Encodes the layer on the rows of `x`: those of `sequences[0]` first, each sequence's in order.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a layer")]
     fn delta_attention(
         &self,
         batch: &mut Self::Batch,
         params: &DeltaParams,
         weights: &DeltaWeights<Self::Matrix, Self>,
+        arithmetic: &DeltaArithmetic,
         x: &Self::Buffer,
         sequences: &mut [DeltaState<'_, Self>],
         out: &mut Self::Buffer,

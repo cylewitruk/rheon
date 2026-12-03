@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use rheon_core::{
     Architecture, Backend, Completion as _, DType, DenseMatrix, Error, ExpertCatalog, ExpertStore,
-    HostMatrix as _, Picks, Priority, QuantFormat, Result, TensorDesc, TensorSource, TensorView,
+    HostMatrix as _, Layout as _, Picks, Priority, QuantFormat, RecordArithmetic, Result,
+    TensorDesc, TensorSource, TensorView,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueId, ValueKind},
     lower::LowerCx,
@@ -22,23 +23,25 @@ use rheon_layers_residual::{
 };
 use rheon_layers_ssm::{DeltaAttention, DeltaWeights, ExactDeltaAttention};
 
-use crate::{AttentionKind, Config, FeedForwardKind, LayerView, State};
-
-/// Tokens of a prompt chunk up to which each row keeps the arithmetic of a decode step.
-const DECODE_ROWS: usize = 16;
+use crate::{
+    AttentionKind, Choices, Config, Coverage, FeedForwardKind, LayerView, State,
+    limits::DECODE_ROWS,
+};
 
 /// Prefix of the text model's tensors.
 const PREFIX: &str = "model.language_model.";
 
 enum Attention<M, B: Backend> {
-    Delta(DeltaWeights<M, B>),
-    Latent(LatentWeights<M, B>),
+    /// With the ranks of the decay and the output gate.
+    Delta(DeltaWeights<M, B>, [usize; 2]),
+    /// With the rank of the query.
+    Latent(LatentWeights<M, B>, usize),
 }
 
 struct Layer<M, B: Backend> {
     attention: Attention<M, B>,
-    /// The dense layer, or the shared experts.
-    feed_forward: Option<SwigluWeights<M>>,
+    /// The dense layer, or the shared experts, with its settings.
+    feed_forward: Option<(SwigluParams, SwigluWeights<M>)>,
     router: Option<RouterWeights<B>>,
     /// Of the attention sublayer, then of the other.
     residuals: [HyperWeights<B>; 2],
@@ -104,13 +107,121 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         self.f32s(&self.values(name, shape)?)
     }
 
-    fn swiglu(&self, name: &str, params: &SwigluParams) -> Result<SwigluWeights<B::Matrix>> {
+    /// A feed-forward layer. The reference stacks its gate and up into one matrix, if they have one layout.
+    fn swiglu(
+        &self,
+        name: &str,
+        params: SwigluParams,
+    ) -> Result<(SwigluParams, SwigluWeights<B::Matrix>)> {
         let (hidden, inner) = (params.hidden, params.intermediate);
-        Ok(SwigluWeights {
-            gate: self.matrix(&format!("{name}.gate_proj"), inner, hidden)?,
-            up: self.matrix(&format!("{name}.up_proj"), inner, hidden)?,
-            down: self.matrix(&format!("{name}.down_proj"), hidden, inner)?,
-        })
+        let [gate, up, down] = ["gate", "up", "down"].map(|part| format!("{name}.{part}_proj"));
+        let layout = |name: &str| Ok::<_, Error>(self.format.matrix(self.source, name)?.layout());
+        let params = SwigluParams {
+            stacked: layout(&gate)? == layout(&up)?,
+            ..params
+        };
+        let weights = SwigluWeights {
+            gate: self.matrix(&gate, inner, hidden)?,
+            up: self.matrix(&up, inner, hidden)?,
+            down: self.matrix(&down, hidden, inner)?,
+        };
+        Ok((params, weights))
+    }
+
+    /// Checks that the limits in `p` were measured for the checkpoint's matrices, and that products which the reference
+    /// stacks have one layout.
+    fn covered(
+        &self,
+        p: &Config,
+        catalog: &ExpertCatalog<Q>,
+        coverage: &Coverage<Q::Layout>,
+    ) -> Result<()> {
+        if p.dtype != DType::BF16 {
+            return Err(Error::Unsupported(
+                "product limits unless activations are bf16",
+            ));
+        }
+        let check = |name: &str, layout: &Q::Layout, covered: &[Q::Layout]| {
+            if !layout.quantized() || covered.contains(layout) {
+                Ok(())
+            } else {
+                Err(Error::InvalidConfig(format!(
+                    "product limits don't cover {name}, stored as {layout:?}"
+                )))
+            }
+        };
+        let layout = |name: &str| Ok::<_, Error>(self.format.matrix(self.source, name)?.layout());
+        let forward = |name: &str| check(name, &layout(name)?, &coverage.forward);
+        // Matrices that the reference stacks into one.
+        let stacked = |names: &[String]| -> Result<()> {
+            let first = layout(&names[0])?;
+            for name in names {
+                forward(name)?;
+                if layout(name)? != first {
+                    return Err(Error::InvalidConfig(format!(
+                        "product limits need one layout for {} and {name}",
+                        names[0]
+                    )));
+                }
+            }
+            Ok(())
+        };
+        forward("lm_head")?;
+        for (layer, (kind, mlp)) in (0..).zip(&p.layers) {
+            let name = format!("{PREFIX}layers.{layer}");
+            let of = |parent: &str, parts: &[&str]| -> Vec<String> {
+                parts
+                    .iter()
+                    .map(|p| format!("{name}.{parent}.{p}"))
+                    .collect()
+            };
+            let attention = |parts: &[&str]| of("self_attn", parts);
+            let separate = match kind {
+                AttentionKind::Delta => {
+                    let inputs = [
+                        "q_proj", "k_proj", "v_proj", "f_a_proj", "g_a_proj", "b_proj",
+                    ];
+                    stacked(&attention(&inputs))?;
+                    attention(&["f_b_proj", "g_b_proj", "o_proj"])
+                }
+                AttentionKind::Latent => {
+                    // Its rows are key matrices, which are used transposed, and value matrices.
+                    let kv = format!("{name}.self_attn.kv_b_proj");
+                    check(&kv, &layout(&kv)?, &coverage.transposed)?;
+                    attention(&[
+                        "q_a_proj",
+                        "q_b_proj",
+                        "kv_a_proj_with_mqa",
+                        "kv_b_proj",
+                        "o_proj",
+                        "indexer.wq_b",
+                        "indexer.wk",
+                        "indexer.weights_proj",
+                    ])
+                }
+            };
+            separate.iter().try_for_each(|name| forward(name))?;
+            let parent = match (mlp, p.shared_experts) {
+                (FeedForwardKind::Dense, _) => Some("mlp"),
+                (FeedForwardKind::Experts, 0) => None,
+                (FeedForwardKind::Experts, _) => Some("mlp.shared_experts"),
+            };
+            if let Some(parent) = parent {
+                stacked(&of(parent, &["gate_proj", "up_proj"]))?;
+                forward(&format!("{name}.{parent}.down_proj"))?;
+            }
+            if *mlp == FeedForwardKind::Experts {
+                let record = catalog.layout(layer)?;
+                for matrix in record.matrices() {
+                    check(
+                        &format!("{name}.mlp.experts"),
+                        &matrix.layout,
+                        &coverage.experts,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn residual(&self, p: &Config, layer: &str, part: &str, norm: &str) -> Result<HyperWeights<B>> {
@@ -124,7 +235,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         })
     }
 
-    fn delta(&self, p: &Config, name: &str) -> Result<DeltaWeights<B::Matrix, B>> {
+    fn delta(&self, p: &Config, name: &str) -> Result<Attention<B::Matrix, B>> {
         let m = |part: &str, rows, cols| self.matrix(&format!("{name}.{part}"), rows, cols);
         let (heads, dim) = (p.delta.heads, p.delta.dim);
         // The convolutions of `q`, `k` and `v`, stored channel by channel, become rows of one tap each.
@@ -147,7 +258,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
             .or_else(|_| self.values(&bias, &[heads, dim]))?;
         let rank = |part: &str| self.rank(&format!("{name}.{part}"));
         let (f, g) = (rank("f_a_proj")?, rank("g_a_proj")?);
-        Ok(DeltaWeights {
+        let weights = DeltaWeights {
             q: m("q_proj", width, p.hidden)?,
             k: m("k_proj", width, p.hidden)?,
             v: m("v_proj", width, p.hidden)?,
@@ -161,10 +272,11 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
             decay: self.f32s(&decay)?,
             bias: self.f32s(&bias)?,
             norm: self.tensor(&format!("{name}.o_norm.weight"), &[dim])?,
-        })
+        };
+        Ok(Attention::Delta(weights, [f, g]))
     }
 
-    fn latent(&self, p: &Config, name: &str) -> Result<LatentWeights<B::Matrix, B>> {
+    fn latent(&self, p: &Config, name: &str) -> Result<Attention<B::Matrix, B>> {
         let m = |part: &str, rows, cols| self.matrix(&format!("{name}.{part}"), rows, cols);
         let t = |part: &str, shape: &[usize]| self.tensor(&format!("{name}.{part}"), shape);
         let index = p
@@ -193,7 +305,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         check_matrix(&gate_name, gate.shape(), [index.dim, p.hidden])?;
         let rank = self.rank(&format!("{name}.q_a_proj"))?;
         let (heads, latent) = (p.latent.heads, p.latent.latent);
-        Ok(LatentWeights {
+        let weights = LatentWeights {
             q_a: m("q_a_proj", rank, p.hidden)?,
             q_norm: t("q_a_layernorm.weight", &[rank])?,
             q_b: m("q_b_proj", heads * query, rank)?,
@@ -214,7 +326,8 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
                     &[index.block, index.dim],
                 )?,
             }),
-        })
+        };
+        Ok(Attention::Latent(weights, rank))
     }
 
     fn layer(&self, p: &Config, layer: usize) -> Result<Layer<B::Matrix, B>> {
@@ -224,9 +337,9 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         let experts = mlp == FeedForwardKind::Experts;
         let swiglu = p.feed_forward(layer);
         let feed_forward = match (experts, p.shared_experts) {
-            (false, _) => Some(self.swiglu(&format!("{name}.mlp"), &swiglu)?),
+            (false, _) => Some(self.swiglu(&format!("{name}.mlp"), swiglu)?),
             (true, 0) => None,
-            (true, _) => Some(self.swiglu(&format!("{name}.mlp.shared_experts"), &swiglu)?),
+            (true, _) => Some(self.swiglu(&format!("{name}.mlp.shared_experts"), swiglu)?),
         };
         let router = experts.then(|| {
             Ok::<_, Error>(RouterWeights {
@@ -242,8 +355,8 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         });
         Ok(Layer {
             attention: match kind {
-                AttentionKind::Delta => Attention::Delta(self.delta(p, &attention)?),
-                AttentionKind::Latent => Attention::Latent(self.latent(p, &attention)?),
+                AttentionKind::Delta => self.delta(p, &attention)?,
+                AttentionKind::Latent => self.latent(p, &attention)?,
             },
             feed_forward,
             router: router.transpose()?,
@@ -281,7 +394,8 @@ pub fn catalog<Q: QuantFormat>(
 
 impl<B: Linear<Q>, Q: QuantFormat, S> Glm5<B, Q, S> {
     /// Loads the model's weights from `source`, which uses `format` as it states. Routed experts come from `experts`,
-    /// which holds the records of `catalog`; none is read here.
+    /// which holds the records of `catalog`; none is read here. If `config` has limits, `coverage` says which layouts
+    /// they were measured for, and a checkpoint with others is refused.
     pub fn load(
         backend: Arc<B>,
         config: Config,
@@ -289,6 +403,7 @@ impl<B: Linear<Q>, Q: QuantFormat, S> Glm5<B, Q, S> {
         source: &impl TensorSource,
         catalog: Arc<ExpertCatalog<Q>>,
         experts: S,
+        coverage: &Coverage<Q::Layout>,
     ) -> Result<Self> {
         config.validate()?;
         let swiglu = config.swiglu(config.expert_intermediate);
@@ -309,6 +424,9 @@ impl<B: Linear<Q>, Q: QuantFormat, S> Glm5<B, Q, S> {
             format,
             source,
         };
+        if config.limits.is_some() {
+            loader.covered(&config, &catalog, coverage)?;
+        }
         let layers = (0..config.layers.len())
             .map(|layer| loader.layer(&config, layer))
             .collect::<Result<_>>()?;
@@ -331,6 +449,12 @@ impl<B: Linear<Q>, Q: QuantFormat, S> Glm5<B, Q, S> {
     /// The model's settings.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Settings of the dense layer or shared experts of `layer`, if it has either.
+    pub fn feed_forward(&self, layer: u16) -> Option<SwigluParams> {
+        let loaded = self.layers.get(usize::from(layer))?;
+        loaded.feed_forward.as_ref().map(|(params, _)| *params)
     }
 
     /// The state of an empty sequence.
@@ -398,6 +522,7 @@ where
 
     fn plan(config: &Config, shape: StepShape, _: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>> {
         config.validate()?;
+        let choices = Choices::new(config, shape);
         let mut plan = StepPlan::new(shape);
         let tokens = plan.input(ValueKind::Tokens);
         let [mut streams] = push(&mut plan, Block::Embed, &[tokens]);
@@ -411,6 +536,10 @@ where
                 .enumerate()
             {
                 let sublayer = 2 * layer + u16::from(part == 1);
+                let feed_forward = || Block::FeedForward {
+                    sublayer,
+                    arithmetic: choices.feed_forward(usize::from(layer)).into(),
+                };
                 let (input, mix);
                 match pending {
                     None => {
@@ -424,17 +553,18 @@ where
                 }
                 let output = match kind {
                     None => push(&mut plan, Block::Attention { sublayer }, &[input]),
-                    Some(FeedForwardKind::Dense) => {
-                        push(&mut plan, Block::FeedForward { sublayer }, &[input])
-                    }
+                    Some(FeedForwardKind::Dense) => push(&mut plan, feed_forward(), &[input]),
                     Some(FeedForwardKind::Experts) => {
                         let [route] = push(&mut plan, Block::Router { layer }, &[input]);
-                        let routed: [_; 1] = push(&mut plan, Block::Moe { layer }, &[input, route]);
+                        let moe = Block::Moe {
+                            layer,
+                            arithmetic: choices.experts().into(),
+                        };
+                        let routed: [_; 1] = push(&mut plan, moe, &[input, route]);
                         if config.shared_experts == 0 {
                             routed
                         } else {
-                            let [shared] =
-                                push(&mut plan, Block::FeedForward { sublayer }, &[input]);
+                            let [shared] = push(&mut plan, feed_forward(), &[input]);
                             push(&mut plan, Block::Add, &[routed[0], shared])
                         }
                     }
@@ -467,9 +597,43 @@ where
         )
     }
 
+    /// Attention gets its choices of weights from the model, and the other blocks have them from the plan, so both have
+    /// to come from the same limits.
+    fn accepts(&self, plan: &StepPlan<B>) -> Result<()> {
+        let choices = Choices::new(&self.config, plan.shape());
+        let experts = RecordArithmetic::from(choices.experts());
+        let feed_forward = |layer: u16| {
+            let layer = usize::from(layer);
+            let known = self.config.layers.get(layer);
+            known.map(|_| RecordArithmetic::from(choices.feed_forward(layer)))
+        };
+        let same = plan.stages().iter().all(|stage| match &stage.block {
+            Block::FeedForward {
+                sublayer,
+                arithmetic,
+            } => feed_forward(sublayer / 2).is_some_and(|own| own == *arithmetic),
+            Block::Moe { arithmetic, .. }
+            | Block::MoeLocal { arithmetic, .. }
+            | Block::Exchange { arithmetic, .. } => *arithmetic == experts,
+            Block::MoeShared {
+                layer,
+                routed,
+                shared,
+            } => *routed == experts && feed_forward(*layer).is_some_and(|own| own == *shared),
+            _ => true,
+        });
+        if same {
+            Ok(())
+        } else {
+            Err(Error::InvalidConfig(
+                "a plan whose product limits aren't the model's".into(),
+            ))
+        }
+    }
+
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, State<B>>) -> Result<()> {
         let (b, c, hyper) = (&*self.backend, &*self.config, self.config.hyper());
-        let rows = cx.sequences.tokens();
+        let (shape, rows) = (cx.shape(), cx.sequences.tokens());
         let row = hyper.rows(rows);
         if !cx
             .sequences
@@ -480,7 +644,7 @@ where
         }
         let input = |at: usize| stage.inputs[at];
         let output = |at: usize| stage.outputs[at];
-        match stage.block {
+        match &stage.block {
             Block::Embed => {
                 let mut embedded = b.alloc(&row)?;
                 let tokens = cx.values.buffer(input(0))?;
@@ -494,16 +658,18 @@ where
             | Block::ResidualExit
             | Block::ResidualMerge { .. } => self.residual(rows, stage, cx),
             Block::Attention { sublayer } => self.attention(sublayer / 2, rows, stage, cx),
-            Block::FeedForward { sublayer } => {
+            Block::FeedForward {
+                sublayer,
+                arithmetic,
+            } => {
                 let layer = sublayer / 2;
-                let weights = self.at(layer)?.feed_forward.as_ref();
-                let weights = weights.ok_or_else(|| {
+                let loaded = self.at(layer)?.feed_forward.as_ref();
+                let (params, weights) = loaded.ok_or_else(|| {
                     Error::InvalidConfig(format!("layer {layer} has no feed-forward layer"))
                 })?;
                 let mut out = b.alloc(&row)?;
                 let x = cx.values.buffer(input(0))?;
-                let params = c.feed_forward(usize::from(layer));
-                b.feed_forward(cx.batch, &params, weights, x, &mut out)?;
+                b.feed_forward(cx.batch, params, weights, &arithmetic.into(), x, &mut out)?;
                 cx.values.bind(output(0), Bound::Buffer(out))
             }
             Block::Add => {
@@ -519,7 +685,7 @@ where
                 cx.values.bind(output(0), Bound::Buffer(out))
             }
             Block::Router { layer } => {
-                let weights = self.at(layer)?.router.as_ref();
+                let weights = self.at(*layer)?.router.as_ref();
                 let weights = weights
                     .ok_or_else(|| Error::InvalidConfig(format!("layer {layer} has no router")))?;
                 let mut route = b.alloc(&c.router.route(rows))?;
@@ -533,15 +699,16 @@ where
                 // Until `land` reads it, the route is the buffer it will be read from.
                 cx.values.bind(output(0), Bound::Buffer(route))
             }
-            Block::Moe { layer } => {
+            Block::Moe { layer, arithmetic } => {
                 let route = cx.values.route(input(1))?;
-                let experts = request(&self.experts, layer, &Picks::all(route), Priority::Demand)?;
+                let experts = request(&self.experts, *layer, &Picks::all(route), Priority::Demand)?;
                 let params = c.swiglu(c.expert_intermediate);
                 let mut out = b.alloc(&row)?;
                 b.moe_block(
                     cx.batch,
                     &params,
-                    self.catalog.layout(layer)?,
+                    self.catalog.layout(*layer)?,
+                    arithmetic,
                     cx.values.buffer(input(0))?,
                     route,
                     experts,
@@ -554,6 +721,7 @@ where
                 b.matmul(
                     cx.batch,
                     c.dtype,
+                    Choices::new(c, shape).head(),
                     &self.head,
                     cx.values.buffer(input(0))?,
                     &mut logits,
@@ -584,7 +752,8 @@ where
         let views = cx.sequences.layers(layer)?;
         let x = cx.values.buffer(stage.inputs[0])?;
         match weights {
-            Attention::Delta(weights) => {
+            Attention::Delta(weights, [decay, gate]) => {
+                let arithmetic = Choices::new(c, shape).delta(*decay, *gate);
                 let mut sequences = views
                     .into_iter()
                     .map(|view| match view {
@@ -592,9 +761,18 @@ where
                         LayerView::Latent { .. } => Err(mismatch(layer)),
                     })
                     .collect::<Result<Vec<_>>>()?;
-                b.delta_attention(cx.batch, &c.delta, weights, x, &mut sequences, &mut out)?;
+                b.delta_attention(
+                    cx.batch,
+                    &c.delta,
+                    weights,
+                    &arithmetic,
+                    x,
+                    &mut sequences,
+                    &mut out,
+                )?;
             }
-            Attention::Latent(weights) => {
+            Attention::Latent(weights, rank) => {
+                let arithmetic = Choices::new(c, shape).latent(*rank);
                 let mut sequences = views
                     .into_iter()
                     .map(|view| match view {
@@ -609,7 +787,15 @@ where
                         LayerView::Delta(_) => Err(mismatch(layer)),
                     })
                     .collect::<Result<Vec<_>>>()?;
-                b.latent_attention(cx.batch, &c.latent, weights, x, &mut sequences, &mut out)?;
+                b.latent_attention(
+                    cx.batch,
+                    &c.latent,
+                    weights,
+                    &arithmetic,
+                    x,
+                    &mut sequences,
+                    &mut out,
+                )?;
             }
         }
         cx.values.bind(stage.outputs[0], Bound::Buffer(out))

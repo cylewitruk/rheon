@@ -30,6 +30,8 @@ pub trait QuantFormat: Send + Sync + 'static {
 pub trait Layout: Clone + fmt::Debug + PartialEq + Send + Sync + 'static {
     /// Descriptors of the tensors of a matrix of `rows × cols`, in order. Fails if the layout can't hold it.
     fn parts(&self, rows: usize, cols: usize) -> Result<Vec<TensorDesc>>;
+    /// Whether its matrices are quantized.
+    fn quantized(&self) -> bool;
 }
 
 /// A matrix in host memory.
@@ -74,6 +76,10 @@ pub struct DenseLayout(pub DType);
 impl Layout for DenseLayout {
     fn parts(&self, rows: usize, cols: usize) -> Result<Vec<TensorDesc>> {
         Ok(vec![TensorDesc::new(self.0, [rows, cols])])
+    }
+
+    fn quantized(&self) -> bool {
+        false
     }
 }
 

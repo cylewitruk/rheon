@@ -43,6 +43,10 @@ name = "attention"
 required-features = ["attn", "ssm"]
 
 [[test]]
+name = "arithmetic"
+required-features = ["attn", "quant-mlx", "ssm"]
+
+[[test]]
 name = "affine"
 required-features = ["attn", "ffn", "moe", "quant-mlx", "ssm"]
 

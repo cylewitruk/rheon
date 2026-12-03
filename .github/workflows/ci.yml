@@ -29,5 +29,5 @@ jobs:
           tool: cargo-nextest
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo nextest run --all-features
+      - run: cargo nextest run --all-features --no-fail-fast
       - run: cargo test --workspace --all-features --doc

@@ -13,7 +13,8 @@
 
 use rheon_core::{
     Backend, CombineOrder, DType, DeviceBuffer as _, Error, ExpertStore, Layout, Lease, PickId,
-    Picks, Priority, QuantFormat, RecordLayout, RecordMatrix, Result, Routing, TensorDesc,
+    Picks, Priority, QuantFormat, RecordArithmetic, RecordLayout, RecordMatrix, Result, RouteRow,
+    Routing, TensorDesc,
 };
 use rheon_layers_ffn::SwigluParams;
 
@@ -40,6 +41,38 @@ impl RouterParams {
     /// Descriptor of the route of `n` rows: for each row its picks' ids, as `u32`, then their weights, as `f32`.
     pub fn route(&self, n: usize) -> TensorDesc {
         TensorDesc::new(DType::U32, [n, 2, self.top])
+    }
+
+    /// The route in `bytes`, as [`route`](Self::route) describes it. Fails if a pick isn't an expert.
+    pub fn decode(&self, bytes: &[u8]) -> Result<Routing> {
+        let width = self.top.checked_mul(2).unwrap_or(0);
+        TensorDesc::count_rows(DType::U32, width, bytes.len())?;
+        let words: Vec<u32> = bytes
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&word| u32::from_le_bytes(word))
+            .collect();
+        let rows = words
+            .chunks_exact(width)
+            .map(|row| {
+                let (ids, weights) = row.split_at(self.top);
+                let ids = ids.iter().map(|&id| {
+                    u16::try_from(id)
+                        .ok()
+                        .filter(|id| usize::from(*id) < self.experts)
+                        .ok_or_else(|| Error::Backend(format!("a route to expert {id}")))
+                });
+                Ok(RouteRow {
+                    ids: ids.collect::<Result<_>>()?,
+                    weights: weights.iter().map(|&w| f32::from_bits(w)).collect(),
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(Routing {
+            rows,
+            order: self.order,
+        })
     }
 }
 
@@ -68,6 +101,24 @@ pub trait MoeRouter: Backend {
 
     /// The route in a buffer that [`route`](Self::route) wrote. The batch that wrote it must have completed.
     fn read_route(&self, params: &RouterParams, route: &Self::Buffer) -> Result<Routing>;
+}
+
+/// Checks a [`MoeRouter::route`] call before anything is encoded, and returns its rows.
+pub fn check_router<B: Backend>(
+    params: &RouterParams,
+    weights: &RouterWeights<B>,
+    x: &B::Buffer,
+    out: &B::Buffer,
+) -> Result<usize> {
+    let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
+    if params.top == 0 || params.top > params.experts || params.experts > 1 << 16 {
+        return Err(Error::Shape(format!("a router of {params:?}")));
+    }
+    let matrix = TensorDesc::new(DType::F32, [params.experts, params.hidden]);
+    matrix.check_bytes(weights.matrix.byte_len())?;
+    TensorDesc::new(DType::F32, [params.experts]).check_bytes(weights.bias.byte_len())?;
+    params.route(rows).check_bytes(out.byte_len())?;
+    Ok(rows)
 }
 
 /// One leased expert and the picks it serves.
@@ -149,16 +200,48 @@ pub fn swiglu_record<'a, L: Layout>(
         .ok_or_else(|| Error::Shape(format!("a record that isn't a SwiGLU of {params:?}")))
 }
 
+/// Checks the experts of a [`MoeExperts::moe_experts`] call on `rows` rows before anything is encoded: their leases hold
+/// records, and their picks' rows exist. Returns the number of picks.
+pub fn check_experts<B: Backend, L: Layout>(
+    params: &SwigluParams,
+    record: &RecordLayout<L>,
+    rows: usize,
+    experts: &[ExpertRows<B>],
+) -> Result<usize> {
+    if params.intermediate == 0 {
+        return Err(Error::Shape(format!("experts of {params:?}")));
+    }
+    let mut picks = 0;
+    for expert in experts {
+        let held = expert.lease.buffer().byte_len();
+        if held < record.size() {
+            return Err(Error::Shape(format!(
+                "a {}-byte record in {held} bytes",
+                record.size()
+            )));
+        }
+        if let Some(pick) = expert.picks.iter().find(|p| p.row >= rows) {
+            return Err(Error::Shape(format!("{pick:?} of {rows} rows")));
+        }
+        picks += expert.picks.len();
+    }
+    Ok(picks)
+}
+
 /// Outputs of routed experts, one per pick, unweighted.
 pub trait MoeExperts<Q: QuantFormat>: Backend {
     /// Encodes `experts` on the rows of `x` into `batch`. `out` gets one row per pick, as wide as a row of
     /// `x`, in [`pick_order`]. `record` says where an expert's gate, up and down matrices are in its lease, which may
-    /// be larger than the record. The batch waits for each expert's load and keeps its lease until it completes.
+    /// be larger than the record. `arithmetic` holds for every pick, and each matrix is a product of its own, also if
+    /// `params` are stacked. The batch waits for each expert's load and keeps its
+    /// lease until it completes.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a block")]
     fn moe_experts(
         &self,
         batch: &mut Self::Batch,
         params: &SwigluParams,
         record: &RecordLayout<Q::Layout>,
+        arithmetic: &RecordArithmetic,
         x: &Self::Buffer,
         experts: Vec<ExpertRows<Self>>,
         out: &mut Self::Buffer,
@@ -203,26 +286,40 @@ pub trait MoeBlock<Q: QuantFormat>: MoeExperts<Q> + MoeCombine {
         batch: &mut Self::Batch,
         params: &SwigluParams,
         record: &RecordLayout<Q::Layout>,
+        arithmetic: &RecordArithmetic,
         x: &Self::Buffer,
         route: &Routing,
         experts: Vec<ExpertRows<Self>>,
         out: &mut Self::Buffer,
     ) -> Result<()> {
-        check_block(params, x, route, &experts, out)?;
-        let picks = pick_order(&experts);
-        let mut rows = self.alloc(&params.rows(picks.len()))?;
-        self.moe_experts(batch, params, record, x, experts, &mut rows)?;
-        self.moe_combine(
-            batch,
-            params,
-            route,
-            &[PickRows {
-                picks: &picks,
-                rows: &rows,
-            }],
-            out,
+        experts_then_combine(
+            self, batch, params, record, arithmetic, x, route, experts, out,
         )
     }
+}
+
+/// What [`MoeBlock::moe_block`] does by default. If it fails, `batch` may hold the experts.
+#[expect(clippy::too_many_arguments, reason = "the operands of a block")]
+pub fn experts_then_combine<Q: QuantFormat, B: MoeExperts<Q> + MoeCombine>(
+    backend: &B,
+    batch: &mut B::Batch,
+    params: &SwigluParams,
+    record: &RecordLayout<Q::Layout>,
+    arithmetic: &RecordArithmetic,
+    x: &B::Buffer,
+    route: &Routing,
+    experts: Vec<ExpertRows<B>>,
+    out: &mut B::Buffer,
+) -> Result<()> {
+    check_block(params, x, route, &experts, out)?;
+    let picks = pick_order(&experts);
+    let mut rows = backend.alloc(&params.rows(picks.len()))?;
+    backend.moe_experts(batch, params, record, arithmetic, x, experts, &mut rows)?;
+    let parts = [PickRows {
+        picks: &picks,
+        rows: &rows,
+    }];
+    backend.moe_combine(batch, params, route, &parts, out)
 }
 
 /// A [`MoeBlock`] whose results are deterministic and don't depend on which other rows, or how many, are in

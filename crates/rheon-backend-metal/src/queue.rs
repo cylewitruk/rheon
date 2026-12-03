@@ -1,0 +1,464 @@
+//! Command queues and the batches they run.
+
+use std::{
+    collections::BTreeMap,
+    mem,
+    ptr::NonNull,
+    sync::{Arc, Mutex, PoisonError, mpsc},
+    thread,
+};
+
+use block2::RcBlock;
+use objc2::{
+    rc::{Retained, autoreleasepool},
+    runtime::ProtocolObject,
+};
+use objc2_metal::{
+    MTLBlitCommandEncoder as _, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder as _,
+    MTLCommandQueue, MTLDevice,
+};
+use rheon_core::{
+    BatchId, Error, Lease, Result,
+    backend::{self, DeviceBuffer as _},
+    host::Outcome,
+};
+
+use crate::{
+    Backend, Batch, Buffer, Completion, Signal,
+    access::{self, Use, User},
+    dispatch::Dispatch,
+    memory::{Allocation, Grant},
+    order::{Order, Owner},
+    unwind,
+};
+
+/// The batch's leases, pinned until it resolves.
+pub type Leases = Vec<Lease<Backend>>;
+
+/// A recorded command.
+pub enum Command {
+    /// A kernel launch.
+    #[cfg_attr(not(feature = "base"), allow(dead_code))]
+    Dispatch(Dispatch),
+    /// Copies one allocation to another of the same size.
+    Copy {
+        from: Arc<Allocation>,
+        to: Arc<Allocation>,
+    },
+    #[cfg(test)]
+    Panic,
+}
+
+impl Command {
+    /// The allocations that the command uses.
+    fn uses(&self) -> Vec<(&Arc<Allocation>, Use)> {
+        match self {
+            Self::Dispatch(dispatch) => dispatch.uses(),
+            Self::Copy { from, to } => vec![(from, Use::Read), (to, Use::Write)],
+            #[cfg(test)]
+            Self::Panic => panic!("test command"),
+        }
+    }
+}
+
+/// Encodes `part`, with one serial compute encoder for launches in a row.
+fn encode(part: &[Command], commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
+    let missing = || Error::Backend("no Metal command encoder".into());
+    let mut part = part.iter().peekable();
+    while let Some(command) = part.next() {
+        match command {
+            Command::Dispatch(first) => {
+                let encoder = commands.computeCommandEncoder().ok_or_else(missing)?;
+                first.encode(&encoder);
+                while let Some(Command::Dispatch(next)) =
+                    part.next_if(|next| matches!(next, Command::Dispatch(_)))
+                {
+                    next.encode(&encoder);
+                }
+                encoder.endEncoding();
+            }
+            Command::Copy { from, to } => {
+                let encoder = commands.blitCommandEncoder().ok_or_else(missing)?;
+                // SAFETY: both buffers are as long as the copy, and the part's grants keep other users out until the GPU
+                // has finished.
+                unsafe {
+                    encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        from.metal(),
+                        0,
+                        to.metal(),
+                        0,
+                        from.padded(),
+                    );
+                }
+                encoder.endEncoding();
+            }
+            #[cfg(test)]
+            Command::Panic => {}
+        }
+    }
+    Ok(())
+}
+
+/// Checks tokens on the host and copies them, for a kernel that can't reject any.
+pub struct Check {
+    tokens: Arc<Allocation>,
+    checked: Arc<Allocation>,
+    /// What every token has to be below.
+    limit: usize,
+}
+
+impl Check {
+    #[cfg_attr(not(feature = "base"), allow(dead_code))]
+    /// Checks that `tokens`, which are `u32`, are below `limit`, and copies them to `checked`, which is as long.
+    pub const fn new(tokens: Arc<Allocation>, checked: Arc<Allocation>, limit: usize) -> Self {
+        Self {
+            tokens,
+            checked,
+            limit,
+        }
+    }
+
+    /// Checks and copies the tokens.
+    pub fn run(&self) -> Result<()> {
+        let bytes = self.tokens.read();
+        for token in bytes.as_chunks().0 {
+            let token = u32::from_le_bytes(*token);
+            if usize::try_from(token).is_ok_and(|token| token < self.limit) {
+                continue;
+            }
+            return Err(Error::Shape(format!("token {token} of {}", self.limit)));
+        }
+        self.checked.write(0, &bytes)
+    }
+}
+
+/// A step of a batch of commands `C`.
+pub enum Step<C> {
+    /// Checks tokens, once the commands before it have succeeded.
+    #[cfg_attr(not(feature = "base"), allow(dead_code))]
+    Check(Check),
+    /// Waits for a completion.
+    Wait(Completion),
+    /// Runs a command.
+    Run(C),
+}
+
+impl Batch {
+    /// Encodes a copy of `from` to `to`, which must have the same size.
+    pub fn copy(&mut self, from: &Buffer, to: &mut Buffer) -> Result<()> {
+        if from.byte_len() != to.byte_len() {
+            return Err(Error::Shape(format!(
+                "a copy of {} bytes to {}",
+                from.byte_len(),
+                to.byte_len()
+            )));
+        }
+        // Metal has no empty copies.
+        if from.byte_len() > 0 {
+            self.steps.push(Step::Run(Command::Copy {
+                from: Arc::clone(&from.0),
+                to: Arc::clone(&to.0),
+            }));
+        }
+        Ok(())
+    }
+}
+
+impl backend::Batch<Backend> for Batch {
+    fn id(&self) -> BatchId {
+        self.id
+    }
+
+    fn wait(&mut self, completion: &Completion) {
+        self.steps.push(Step::Wait(completion.clone()));
+    }
+
+    fn retain(&mut self, lease: Lease<Backend>) {
+        self.leases.push(lease);
+    }
+}
+
+type Job = (Vec<Step<Command>>, Owner<Leases>);
+
+/// In-order queue: a Metal command queue, and a worker thread that submits to it.
+#[derive(Debug)]
+pub struct Queue {
+    submit: mpsc::Sender<Job>,
+    order: Arc<Order<Leases>>,
+}
+
+/// Opens a command queue on `device` and starts its worker.
+pub fn spawn(device: &ProtocolObject<dyn MTLDevice>) -> Result<Queue> {
+    let metal = device
+        .newCommandQueue()
+        .ok_or_else(|| Error::Backend("no Metal command queue".into()))?;
+    let worker = Worker {
+        metal,
+        user: User::Queue(access::unique_id()),
+    };
+    let (submit, jobs) = mpsc::channel::<Job>();
+    thread::Builder::new()
+        .name("rheon-metal-queue".into())
+        .spawn(move || {
+            for (steps, owner) in jobs {
+                let outcome = unwind::contain(|| run(steps, |part| worker.submit(&part, &owner)))
+                    .unwrap_or_else(panicked);
+                match outcome {
+                    Ok(()) => owner.ran(),
+                    Err(error) => owner.fail(error),
+                }
+            }
+        })?;
+    Ok(Queue {
+        submit,
+        order: Order::new(),
+    })
+}
+
+impl backend::Queue<Backend> for Queue {
+    fn batch(&self) -> Batch {
+        Batch {
+            id: BatchId::unique(),
+            steps: Vec::new(),
+            leases: Vec::new(),
+        }
+    }
+
+    fn commit(&self, batch: Batch) -> Completion {
+        let Batch { steps, leases, .. } = batch;
+        let (signal, done) = Signal::new();
+        let sent = self
+            .order
+            .add(signal, leases, |owner| self.submit.send((steps, owner)));
+        // If the worker is gone, the batch comes back, and dropping its owner fails `done`.
+        drop(sent);
+        done
+    }
+}
+
+fn panicked() -> Outcome {
+    Err(Arc::new(Error::Backend("Metal worker panicked".into())))
+}
+
+struct Worker {
+    metal: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    user: User,
+}
+
+/// Submits `part`, if there is any, and waits until it has succeeded.
+fn settle<C>(part: &mut Vec<C>, mut submit: impl FnMut(Vec<C>) -> Result<Completion>) -> Outcome {
+    if part.is_empty() {
+        return Ok(());
+    }
+    submit(mem::take(part))?.wait_outcome()
+}
+
+/// Passes the commands between waits and checks to `submit`, stopping at the first failure. Commands that aren't submitted drop here.
+fn run<C>(steps: Vec<Step<C>>, mut submit: impl FnMut(Vec<C>) -> Result<Completion>) -> Outcome {
+    let mut part = Vec::new();
+    for step in steps {
+        match step {
+            Step::Run(command) => part.push(command),
+            Step::Wait(completion) => {
+                // First, so that a part's failure isn't held up by something that has yet to resolve.
+                settle(&mut part, &mut submit)?;
+                completion.wait_outcome()?;
+            }
+            Step::Check(check) => {
+                settle(&mut part, &mut submit)?;
+                check.run()?;
+            }
+        }
+    }
+    if !part.is_empty() {
+        submit(part)?;
+    }
+    Ok(())
+}
+
+impl Worker {
+    /// Encodes and commits one command buffer, and returns its completion.
+    fn submit(&self, part: &[Command], owner: &Owner<Leases>) -> Result<Completion> {
+        autoreleasepool(|_| self.encode(part, owner))
+    }
+
+    fn encode(&self, part: &[Command], owner: &Owner<Leases>) -> Result<Completion> {
+        let grants = self.grants(part);
+        let commands = self
+            .metal
+            .commandBuffer()
+            .ok_or_else(|| Error::Backend("no Metal command buffer".into()))?;
+        encode(part, &commands)?;
+        let (signal, done) = Signal::new();
+        on_completed(&commands, grants, signal, owner.clone());
+        commands.commit();
+        Ok(done)
+    }
+
+    /// Access to every allocation the part uses, once for its strongest use, in order of their ids.
+    fn grants(&self, part: &[Command]) -> Vec<Grant> {
+        let uses = part.iter().flat_map(Command::uses);
+        strongest(uses.map(|(allocation, mode)| (allocation.id(), allocation, mode)))
+            .map(|(allocation, mode)| Grant::new(Arc::clone(allocation), self.user, mode))
+            .collect()
+    }
+}
+
+/// Each id's value once, with its strongest use, in order of the ids.
+fn strongest<T>(uses: impl Iterator<Item = (u64, T, Use)>) -> impl Iterator<Item = (T, Use)> {
+    let mut merged = BTreeMap::new();
+    for (id, value, mode) in uses {
+        let (_, strongest) = merged.entry(id).or_insert((value, mode));
+        *strongest = mode.max(*strongest);
+    }
+    merged.into_values()
+}
+
+/// When `commands` complete: ends their access, resolves `signal`, and drops the share in the batch, in that order.
+fn on_completed(
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    grants: Vec<Grant>,
+    signal: Signal,
+    owner: Owner<Leases>,
+) {
+    let held = Mutex::new(Some((grants, signal, owner)));
+    let block = RcBlock::new(sendable(
+        move |commands: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            let taken = held.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let Some((grants, signal, owner)) = taken else {
+                return;
+            };
+            // Nothing may unwind into Metal.
+            let outcome = unwind::contain(|| {
+                drop(grants);
+                // SAFETY: Metal passes the command buffer that completed.
+                outcome(unsafe { commands.as_ref() })
+            })
+            .unwrap_or_else(panicked);
+            if let Err(error) = &outcome {
+                owner.fail(Arc::clone(error));
+            }
+            signal.resolve(outcome);
+        },
+    ));
+    // SAFETY: the block is valid, and Metal copies it. It may be called on another thread; see `sendable`.
+    unsafe { commands.addCompletedHandler(RcBlock::as_ptr(&block)) };
+}
+
+/// Checks that a completion handler may run on another thread.
+const fn sendable<F>(handler: F) -> F
+where
+    F: Fn(NonNull<ProtocolObject<dyn MTLCommandBuffer>>) + Send + 'static,
+{
+    handler
+}
+
+fn outcome(commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Outcome {
+    if commands.status() == MTLCommandBufferStatus::Completed {
+        return Ok(());
+    }
+    let reason = commands.error().map_or_else(
+        || "no reason given".into(),
+        |e| e.localizedDescription().to_string(),
+    );
+    Err(Arc::new(Error::Backend(format!(
+        "Metal commands failed: {reason}"
+    ))))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use rheon_core::{
+        Backend as _, Batch as _, Completion as _, DType, Error, Queue as _, Signal as _,
+        TensorDesc, TensorView,
+    };
+
+    use super::{Arc, Command, Completion, Outcome, Signal, Step, Use, run, strongest};
+    use crate::Backend;
+
+    fn resolved(outcome: Outcome) -> Completion {
+        let (signal, done) = Signal::new();
+        signal.resolve(outcome);
+        done
+    }
+
+    /// A failed part stops its batch even though what the batch waits for next never resolves.
+    #[test]
+    fn a_failed_part_is_seen_before_the_next_wait() {
+        let (_held, never) = Signal::new();
+        let steps = vec![Step::Run(1), Step::Run(2), Step::Wait(never), Step::Run(3)];
+        let mut parts = Vec::new();
+        let outcome = run(steps, |part| {
+            parts.push(part);
+            Ok(resolved(Err(Arc::new(Error::Unassigned))))
+        });
+        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned));
+        assert_eq!(parts, [[1, 2]]);
+    }
+
+    #[test]
+    fn parts_are_the_commands_between_waits() {
+        let steps = [vec![], vec![1], vec![], vec![2, 3], vec![4]]
+            .into_iter()
+            .flat_map(|part| {
+                let commands = part.into_iter().map(Step::Run);
+                commands.chain([Step::Wait(resolved(Ok(())))])
+            })
+            .chain([Step::Run(5)]);
+        let mut parts = Vec::new();
+        run(steps.collect(), |part| {
+            parts.push(part);
+            Ok(resolved(Ok(())))
+        })
+        .unwrap();
+        assert_eq!(parts, [vec![1], vec![2, 3], vec![4], vec![5]]);
+    }
+
+    #[test]
+    fn a_part_takes_each_allocation_once_for_its_strongest_use() {
+        use Use::{Read, Write};
+        let uses = [
+            (9, 'i', Read),
+            (2, 'b', Write),
+            (9, 'i', Write),
+            (2, 'b', Read),
+            (5, 'e', Read),
+            (5, 'e', Read),
+        ];
+        assert_eq!(
+            strongest(uses.into_iter()).collect::<Vec<_>>(),
+            [('b', Write), ('e', Read), ('i', Write)]
+        );
+    }
+
+    #[test]
+    fn a_panic_fails_its_batch_and_the_queue_keeps_running() {
+        let backend = Backend::new().unwrap();
+        let queue = backend.new_queue().unwrap();
+        let desc = TensorDesc::new(DType::U8, [2]);
+        let from = backend
+            .upload(&TensorView::new(desc.clone(), &[1, 2]).unwrap())
+            .unwrap();
+        let mut to = backend.alloc(&desc).unwrap();
+
+        // The panic comes after work that was submitted, and before work that wasn't.
+        let mut after = backend.alloc(&desc).unwrap();
+        let (gate, opened) = backend.host_completion().unwrap();
+        gate.complete(Ok(()));
+        let mut batch = queue.batch();
+        batch.copy(&from, &mut to).unwrap();
+        batch.wait(&opened);
+        batch.steps.push(Step::Run(Command::Panic));
+        batch.copy(&from, &mut after).unwrap();
+        assert_matches!(queue.commit(batch).wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Backend(_)));
+        assert_eq!(to.to_bytes(), [1, 2]);
+        assert_eq!(after.to_bytes(), [0, 0]);
+
+        let mut batch = queue.batch();
+        batch.copy(&from, &mut after).unwrap();
+        queue.commit(batch).wait_host().unwrap();
+        assert_eq!(after.to_bytes(), [1, 2]);
+    }
+}

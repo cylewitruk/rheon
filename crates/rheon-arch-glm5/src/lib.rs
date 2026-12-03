@@ -6,9 +6,11 @@
 #![forbid(unsafe_code)]
 
 mod config;
+mod limits;
 mod model;
 mod state;
 
 pub use config::{AttentionKind, Config, FeedForwardKind};
+pub use limits::{Choices, Coverage, ExpertLimits, ProductLimits};
 pub use model::{Glm5, RouteBoundary, catalog};
 pub use state::{LayerView, State, StateCheckpoint};

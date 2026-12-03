@@ -11,10 +11,11 @@ rheon-core.workspace = true
 
 [dev-dependencies]
 half.workspace = true
-rheon-backend-cpu = { workspace = true, features = ["moe"] }
+rheon-backend-cpu = { workspace = true, features = ["moe", "quant-mlx"] }
 rheon-experts.workspace = true
 rheon-layers-ffn.workspace = true
 rheon-layers-moe.workspace = true
+rheon-quant-mlx.workspace = true
 
 [lints]
 workspace = true

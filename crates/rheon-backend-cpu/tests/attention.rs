@@ -13,11 +13,11 @@ use common::{TYPES, bits, buffer, close, dot, empty, matrix, read, round, run, s
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{Backend as _, DType, Dense, Error, Queue as _, TensorDesc};
 use rheon_layers_attn::{
-    CacheRows, Chunk, ExactLatentAttention, IndexState, IndexWeights, LatentAttention,
-    LatentParams, LatentState, LatentWeights, PooledIndex, Rounding,
+    CacheRows, Chunk, ExactLatentAttention, IndexState, IndexWeights, LatentArithmetic,
+    LatentAttention, LatentParams, LatentState, LatentWeights, PooledIndex, Rounding,
 };
 use rheon_layers_ssm::{
-    DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
+    DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
 };
 
 const HIDDEN: usize = 4;
@@ -88,6 +88,7 @@ impl Memory {
                 batch,
                 &p,
                 &delta_weights(),
+                &DeltaArithmetic::default(),
                 &buffer(t, x),
                 &mut sequences,
                 &mut out,
@@ -130,11 +131,11 @@ fn delta_attention_follows_its_definition() {
             let mut y = Vec::new();
             for h in 0..2 {
                 let unit = |x: &[f32], scale: f32| -> Vec<f32> {
-                    let inverse = (dot(x, x) / 3.0 + 1e-6 / 3.0).sqrt().recip();
+                    let inverse = (dot(x, x) + 1e-6).sqrt().recip();
                     x.iter().map(|x| round(t, (x * inverse) * scale)).collect()
                 };
-                let q = unit(&mixed[h * 3..][..3], 1.0 / 3.0);
-                let k = unit(&mixed[6 + h * 3..][..3], 3.0_f32.sqrt().recip());
+                let q = unit(&mixed[h * 3..][..3], 3.0_f32.sqrt().recip());
+                let k = unit(&mixed[6 + h * 3..][..3], 1.0);
                 let v = &mixed[12 + h * 3..][..3];
                 let g: Vec<f32> = (0..3)
                     .map(|i| {
@@ -221,6 +222,7 @@ fn delta_attention_keeps_sequences_apart() {
             batch,
             &p,
             &delta_weights(),
+            &DeltaArithmetic::default(),
             &x,
             &mut sequences,
             &mut out,
@@ -258,6 +260,7 @@ fn delta_attention_rejects_sizes_that_do_not_fit() {
             &mut batch,
             &p,
             &delta_weights(),
+            &DeltaArithmetic::default(),
             &x,
             &mut sequences,
             &mut out,
@@ -375,6 +378,7 @@ impl Cache {
                 batch,
                 p,
                 &weights,
+                &LatentArithmetic::default(),
                 &buffer(t, x),
                 &mut sequences,
                 &mut out,
@@ -557,8 +561,7 @@ fn choice(t: DType, xs: &[f32]) -> Vec<usize> {
         })
         .collect();
     scores.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    let mut blocks: Vec<usize> = scores[..2].iter().map(|s| s.1).collect();
-    blocks.sort_unstable();
+    let blocks: Vec<usize> = scores[..2].iter().map(|s| s.1).collect();
     let mut keys: Vec<usize> = blocks.iter().flat_map(|b| [b * 2, b * 2 + 1]).collect();
     if n % 2 == 1 {
         keys.push(n - 1);
@@ -698,6 +701,7 @@ fn latent_attention_rejects_a_cache_that_does_not_fit() {
             &mut batch,
             &p,
             &latent_weights(true),
+            &LatentArithmetic::default(),
             &x,
             &mut sequences,
             &mut out,

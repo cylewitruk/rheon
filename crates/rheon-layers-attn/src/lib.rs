@@ -12,13 +12,18 @@
 //! With a pooled index, each position also stores an index key `T(LayerNorm(index key · x))` and a gate
 //! `T(gate · x)`. When a block of `p` positions completes, its pooled key is the softmax over the block (gate plus a
 //! learned offset per position, each channel on its own) of its index keys, rounded to `T`. A block's score for a row
-//! is `T(Σ_h T(w_h · relu(T(q_h · pooled))))`, where `w = T(T(weight · x) · T((heads · dim)^-1/2))`. The row reads its best `topk / p` complete blocks, and the positions of
-//! its unfinished block if the index says so. Which of two tied blocks wins, and the order in which keys are added up,
-//! aren't part of the contract yet.
+//! is `Σ_h T(w_h · relu(T(q_h · pooled)))`, where `w = T(T(weight · x) · T((heads · dim)^-1/2))` and `relu` keeps NaN. Heads are added in
+//! lanes, 8 (or all, if fewer) under 32 heads and 32 from there: lane `l` adds every 8th (or 32nd) head from `l` on, each sum rounded to `T`.
+//! Then 8 lanes are added one after another, rounded each time, and 32 as one sum in `f32`, neighbours first, rounded once.
+//!
+//! The row reads its best `topk / p` complete blocks, best first and each block's positions in order, then the positions of
+//! its unfinished block if the index says so. A better block has a higher score, or the same score and a lower position; NaN is worst.
 
 #![forbid(unsafe_code)]
 
-use rheon_core::{Backend, DType, QuantFormat, Result, TensorDesc};
+use rheon_core::{
+    Backend, DType, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc, WeightArithmetic,
+};
 use rheon_layers_base::Linear;
 
 /// Sizes and settings of a latent-attention layer.
@@ -48,6 +53,11 @@ impl LatentParams {
         TensorDesc::new(self.dtype, [n, self.hidden])
     }
 
+    /// What scores are scaled by, `N^-1/2`.
+    pub fn scale(&self) -> f32 {
+        reciprocal_root(&[self.query])
+    }
+
     /// Descriptor of the latents of `n` positions.
     pub fn latents(&self, n: usize) -> TensorDesc {
         TensorDesc::new(self.dtype, [n, self.latent])
@@ -73,6 +83,11 @@ impl PooledIndex {
     /// Descriptor of `n` index keys, gates or pooled keys.
     pub fn keys(&self, dtype: DType, n: usize) -> TensorDesc {
         TensorDesc::new(dtype, [n, self.dim])
+    }
+
+    /// What head weights are scaled by, `(heads · dim)^-1/2`, before it is rounded to `T`.
+    pub fn scale(&self) -> f32 {
+        reciprocal_root(&[self.heads, self.dim])
     }
 
     /// Blocks that positions `start..start + rows` complete.
@@ -121,6 +136,32 @@ pub struct IndexWeights<M, B: Backend> {
     pub gate: M,
     /// Offset of each position in a block, `[block, dim]`.
     pub offsets: B::Buffer,
+}
+
+/// Which weights each product of a latent-attention layer uses, named as in [`LatentWeights`] and [`IndexWeights`]. One
+/// choice serves all heads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LatentArithmetic {
+    /// Query down.
+    pub q_a: WeightArithmetic,
+    /// Query up.
+    pub q_b: WeightArithmetic,
+    /// Latent.
+    pub kv_a: WeightArithmetic,
+    /// Key matrices, used transposed.
+    pub keys: WeightArithmetic,
+    /// Value matrices.
+    pub values: WeightArithmetic,
+    /// Output projection.
+    pub o: WeightArithmetic,
+    /// Index query.
+    pub query: WeightArithmetic,
+    /// Index key.
+    pub key: WeightArithmetic,
+    /// Head weights of the index.
+    pub weight: WeightArithmetic,
+    /// Gate of the index.
+    pub gate: WeightArithmetic,
 }
 
 /// Rows `start..start + rows` of a cache buffer.
@@ -182,14 +223,156 @@ pub struct IndexState<'a, B: Backend> {
     pub next_pooled: Option<&'a mut B::Buffer>,
 }
 
+/// The product of `n^-1/2` for each size, computed in `f64`.
+fn reciprocal_root(sizes: &[usize]) -> f32 {
+    #[expect(clippy::cast_precision_loss, reason = "head sizes are far below 2^53")]
+    let product: f64 = sizes.iter().map(|&n| (n as f64).sqrt().recip()).product();
+    #[expect(clippy::cast_possible_truncation, reason = "rounded to f32")]
+    let product = product as f32;
+    product
+}
+
+/// Checks cached rows of `width` against their buffers, and returns how many there are.
+fn check_rows<B: Backend>(dtype: DType, rows: &[CacheRows<'_, B>], width: usize) -> Result<usize> {
+    let mut total: usize = 0;
+    for r in rows.iter().filter(|r| r.rows > 0) {
+        let held = TensorDesc::count_rows(dtype, width, r.buffer.byte_len())?;
+        if r.start.checked_add(r.rows).is_none_or(|end| end > held) {
+            return Err(Error::Shape(format!(
+                "rows {} + {} of {held}",
+                r.start, r.rows
+            )));
+        }
+        total = total.saturating_add(r.rows);
+    }
+    Ok(total)
+}
+
+/// Checks one sequence's index against its position and rows.
+fn check_index<B: Backend>(
+    p: &LatentParams,
+    index: &PooledIndex,
+    state: &IndexState<'_, B>,
+    start: usize,
+    rows: usize,
+) -> Result<()> {
+    let begun = start % index.block;
+    for rows in [&state.keys, &state.gates] {
+        if check_rows(p.dtype, rows, index.dim)? < begun {
+            return Err(Error::Shape("the unfinished block isn't cached".into()));
+        }
+    }
+    let blocks = check_rows(p.dtype, &state.pooled, index.dim)?;
+    if blocks != start / index.block {
+        return Err(Error::Shape(format!(
+            "{blocks} pooled blocks for {start} positions"
+        )));
+    }
+    for buffer in [&*state.next_keys, &*state.next_gates] {
+        index.keys(p.dtype, rows).check_bytes(buffer.byte_len())?;
+    }
+    let completed = index.completed(start, rows);
+    match &state.next_pooled {
+        Some(buffer) => index
+            .keys(p.dtype, completed)
+            .check_bytes(buffer.byte_len()),
+        None if completed == 0 => Ok(()),
+        None => Err(Error::Shape(format!(
+            "nowhere to write {completed} pooled blocks"
+        ))),
+    }
+}
+
+/// Checks the sizes of a [`LatentAttention::latent_attention`] call, except its matrices', before anything is encoded. `rank` is
+/// the width of the low-rank query. Returns the number of rows.
+pub fn check_latent<M, B: Backend>(
+    params: &LatentParams,
+    weights: &LatentWeights<M, B>,
+    rank: usize,
+    x: &B::Buffer,
+    sequences: &[LatentState<'_, B>],
+    out: &B::Buffer,
+) -> Result<usize> {
+    let (p, w) = (params, weights);
+    let index = p.index.map_or([0; 3], |i| [i.heads, i.dim, i.block]);
+    let products = [
+        (p.heads, p.query),
+        (p.heads, p.value),
+        (p.heads, p.latent),
+        (index[0], index[1]),
+        (index[1], index[2]),
+    ];
+    if products.iter().any(|(a, b)| a.checked_mul(*b).is_none()) {
+        return Err(Error::Shape(format!("latent attention of {params:?}")));
+    }
+    let f32s = |buffer: &B::Buffer, len: usize| {
+        TensorDesc::new(DType::F32, [len]).check_bytes(buffer.byte_len())
+    };
+    f32s(&w.q_norm, rank)?;
+    f32s(&w.kv_norm, p.latent)?;
+    if p.heads == 0 || [w.keys.len(), w.values.len()] != [p.heads; 2] {
+        return Err(Error::Shape(format!(
+            "a key and a value matrix for each of {} heads",
+            p.heads
+        )));
+    }
+    match (&p.index, &w.index) {
+        (None, None) => {}
+        (Some(i), Some(w)) => {
+            if i.block == 0 || i.topk == 0 || !i.topk.is_multiple_of(i.block) || i.heads == 0 {
+                return Err(Error::Shape(format!("an index of {i:?}")));
+            }
+            f32s(&w.key_norm, i.dim)?;
+            f32s(&w.key_bias, i.dim)?;
+            TensorDesc::new(DType::F32, [i.block, i.dim]).check_bytes(w.offsets.byte_len())?;
+        }
+        _ => {
+            return Err(Error::Shape(
+                "an index needs weights, and weights an index".into(),
+            ));
+        }
+    }
+    let rows = TensorDesc::count_rows(p.dtype, p.hidden, x.byte_len())?;
+    params.rows(rows).check_bytes(out.byte_len())?;
+    let mut total: usize = 0;
+    for s in sequences {
+        let rows = s
+            .chunks
+            .iter()
+            .fold(0_usize, |all, chunk| all.saturating_add(chunk.rows));
+        let start = check_rows(p.dtype, &s.latents, p.latent)?;
+        params
+            .latents(rows)
+            .check_bytes(s.next_latents.byte_len())?;
+        match (&p.index, &s.index) {
+            (None, None) => {}
+            (Some(index), Some(state)) => check_index(params, index, state, start, rows)?,
+            _ => {
+                return Err(Error::Shape(
+                    "an index needs its cache, and a cache its index".into(),
+                ));
+            }
+        }
+        total = total.saturating_add(rows);
+    }
+    if total != rows {
+        return Err(Error::Shape(format!(
+            "{total} rows of sequences for {rows} rows"
+        )));
+    }
+    Ok(rows)
+}
+
 /// Latent attention with weights in format `Q`.
 pub trait LatentAttention<Q: QuantFormat>: Linear<Q> {
     /// Encodes the layer on the rows of `x`: those of `sequences[0]` first, each sequence's in order.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a layer")]
     fn latent_attention(
         &self,
         batch: &mut Self::Batch,
         params: &LatentParams,
         weights: &LatentWeights<Self::Matrix, Self>,
+        arithmetic: &LatentArithmetic,
         x: &Self::Buffer,
         sequences: &mut [LatentState<'_, Self>],
         out: &mut Self::Buffer,

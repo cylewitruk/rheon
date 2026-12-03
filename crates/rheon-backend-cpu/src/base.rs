@@ -4,10 +4,12 @@ use std::sync::Arc;
 
 use rheon_core::{
     DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _, Layout, QuantFormat, Result,
-    TensorDesc, TensorView, backend::DeviceBuffer as _,
+    TensorDesc, TensorView, WeightArithmetic, backend::DeviceBuffer as _,
 };
 use rheon_layers_base::{Add, Embedding, ExactLinear, Linear, NormParams, RmsNorm};
 
+#[cfg(feature = "quant-mlx")]
+use half::bf16;
 #[cfg(feature = "quant-mlx")]
 use rheon_quant_mlx::{Affine, AffineLayout, AffineTensors, AffineWeight};
 
@@ -58,20 +60,36 @@ impl Matrix {
         }
     }
 
+    /// Whether products with the matrix can use the weights that `arithmetic` names, with activations of type `t`.
+    pub fn check_arithmetic(&self, t: Element, arithmetic: WeightArithmetic) -> Result<()> {
+        let rounds = match &self.values {
+            Values::Dense(_) => None,
+            #[cfg(feature = "quant-mlx")]
+            Values::Affine(weight) => Some(weight.rounds()),
+        };
+        check_rounded(t, arithmetic, rounds)
+    }
+
     /// `T(x · matrixᵀ)` for one row.
     ///
     /// # Panics
     ///
-    /// If `x` isn't as wide as the matrix.
-    pub fn product(&self, t: Element, x: &[f32]) -> Vec<f32> {
+    /// If `x` isn't as wide as the matrix, or the matrix can't use those weights.
+    pub fn product(&self, t: Element, arithmetic: WeightArithmetic, x: &[f32]) -> Vec<f32> {
         assert_eq!(x.len(), self.cols, "checked when encoded");
-        let out: Vec<f32> = match &self.values {
-            Values::Dense(values) => values
+        let out: Vec<f32> = match (&self.values, arithmetic) {
+            (Values::Dense(values), _) => values
                 .chunks_exact(self.cols)
                 .map(|row| dot(row, x))
                 .collect(),
             #[cfg(feature = "quant-mlx")]
-            Values::Affine(weight) => weight.matvec(x).expect("as wide as the matrix"),
+            (Values::Affine(weight), WeightArithmetic::Stored) => {
+                weight.matvec(x).expect("checked when encoded")
+            }
+            #[cfg(feature = "quant-mlx")]
+            (Values::Affine(weight), WeightArithmetic::Rounded) => weight
+                .matvec_rounded(&narrow(x))
+                .expect("checked when encoded"),
         };
         out.into_iter().map(|v| t.round(v)).collect()
     }
@@ -80,11 +98,16 @@ impl Matrix {
     ///
     /// # Panics
     ///
-    /// If `x` isn't as wide as the matrix is tall.
-    pub fn transposed_product(&self, t: Element, x: &[f32]) -> Vec<f32> {
+    /// If `x` isn't as wide as the matrix is tall, or the matrix can't use those weights.
+    pub fn transposed_product(
+        &self,
+        t: Element,
+        arithmetic: WeightArithmetic,
+        x: &[f32],
+    ) -> Vec<f32> {
         assert_eq!(x.len(), self.rows, "checked when encoded");
-        let out = match &self.values {
-            Values::Dense(values) => {
+        let out = match (&self.values, arithmetic) {
+            (Values::Dense(values), _) => {
                 let mut out = vec![0.0_f32; self.cols];
                 for (x, row) in x.iter().zip(values.chunks_exact(self.cols)) {
                     for (o, w) in out.iter_mut().zip(row) {
@@ -94,7 +117,13 @@ impl Matrix {
                 out
             }
             #[cfg(feature = "quant-mlx")]
-            Values::Affine(weight) => weight.vecmat(x).expect("as wide as the matrix is tall"),
+            (Values::Affine(weight), WeightArithmetic::Stored) => {
+                weight.vecmat(x).expect("checked when encoded")
+            }
+            #[cfg(feature = "quant-mlx")]
+            (Values::Affine(weight), WeightArithmetic::Rounded) => weight
+                .vecmat_rounded(&narrow(x))
+                .expect("checked when encoded"),
         };
         out.into_iter().map(|v| t.round(v)).collect()
     }
@@ -129,9 +158,28 @@ impl Matrix {
     }
 }
 
+/// `x`, whose values are `bf16` ones.
+#[cfg(feature = "quant-mlx")]
+fn narrow(x: &[f32]) -> Vec<bf16> {
+    x.iter().map(|&v| bf16::from_f32(v)).collect()
+}
+
+/// Whether a matrix with these [`rounds`](Stored::rounds) can use the weights that `arithmetic` names.
+pub fn check_rounded(t: Element, arithmetic: WeightArithmetic, rounds: Option<bool>) -> Result<()> {
+    let rounded = rounds.filter(|_| arithmetic == WeightArithmetic::Rounded);
+    if rounded.is_none_or(|rounds| rounds && t == Element::Bf16) {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(
+            "rounded weights unless scales and activations are bf16",
+        ))
+    }
+}
+
 pub enum Op {
     Product {
         t: Element,
+        arithmetic: WeightArithmetic,
         transposed: bool,
         matrix: Matrix,
         x: Buffer,
@@ -163,6 +211,7 @@ impl Op {
         match self {
             Self::Product {
                 t,
+                arithmetic,
                 transposed,
                 matrix,
                 x,
@@ -174,9 +223,9 @@ impl Op {
                     .chunks_exact(width)
                     .flat_map(|x| {
                         if transposed {
-                            matrix.transposed_product(t, x)
+                            matrix.transposed_product(t, arithmetic, x)
                         } else {
-                            matrix.product(t, x)
+                            matrix.product(t, arithmetic, x)
                         }
                     })
                     .collect();
@@ -228,6 +277,8 @@ pub trait Stored: Layout {
     fn matrix(&self, shape: [usize; 2], parts: &[TensorView<'_>]) -> Result<Matrix>;
     /// A function that does this, for a queued command, which can't name the layout.
     fn loader(&self) -> Loader;
+    /// Whether its matrices have rounded products with `bf16` activations; `None` if they aren't quantized.
+    fn rounds(&self) -> Option<bool>;
 }
 
 /// A layout of matrices, held by a queued command.
@@ -262,6 +313,10 @@ impl Stored for DenseLayout {
     fn loader(&self) -> Loader {
         Loader::Dense(*self)
     }
+
+    fn rounds(&self) -> Option<bool> {
+        None
+    }
 }
 
 #[cfg(feature = "quant-mlx")]
@@ -281,6 +336,13 @@ impl Stored for AffineLayout {
     fn loader(&self) -> Loader {
         Loader::Affine(*self)
     }
+
+    fn rounds(&self) -> Option<bool> {
+        match self {
+            Self::Dense(layout) => layout.rounds(),
+            Self::Quantized { scales, .. } => Some(*scales == DType::BF16),
+        }
+    }
 }
 
 /// Implements the matrix families for a format whose matrices are [`Matrix`].
@@ -298,22 +360,24 @@ macro_rules! matrix_families {
                 &self,
                 batch: &mut Batch,
                 dtype: DType,
+                arithmetic: WeightArithmetic,
                 matrix: &Matrix,
                 x: &Buffer,
                 out: &mut Buffer,
             ) -> Result<()> {
-                product(batch, dtype, false, matrix, x, out)
+                product(batch, dtype, arithmetic, false, matrix, x, out)
             }
 
             fn matmul_transposed(
                 &self,
                 batch: &mut Batch,
                 dtype: DType,
+                arithmetic: WeightArithmetic,
                 matrix: &Matrix,
                 x: &Buffer,
                 out: &mut Buffer,
             ) -> Result<()> {
-                product(batch, dtype, true, matrix, x, out)
+                product(batch, dtype, arithmetic, true, matrix, x, out)
             }
         }
 
@@ -362,6 +426,7 @@ fn dense(tensors: &DenseMatrix<'_>) -> Result<Matrix> {
 fn product(
     batch: &mut Batch,
     dtype: DType,
+    arithmetic: WeightArithmetic,
     transposed: bool,
     matrix: &Matrix,
     x: &Buffer,
@@ -375,8 +440,10 @@ fn product(
     };
     let rows = t.rows(x, from)?;
     TensorDesc::new(dtype, [rows, to]).check_bytes(out.byte_len())?;
+    matrix.check_arithmetic(t, arithmetic)?;
     batch.run(Command::Base(Op::Product {
         t,
+        arithmetic,
         transposed,
         matrix: matrix.clone(),
         x: x.alias(),

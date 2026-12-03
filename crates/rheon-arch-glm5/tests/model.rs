@@ -2,7 +2,10 @@
 
 use std::{assert_matches, cell::RefCell, collections::HashMap, sync::Arc};
 
-use rheon_arch_glm5::{AttentionKind, Config, FeedForwardKind, Glm5, LayerView, State};
+use rheon_arch_glm5::{
+    AttentionKind, Choices, Config, Coverage, ExpertLimits, FeedForwardKind, Glm5, LayerView,
+    ProductLimits, State,
+};
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
     Architecture as _, Backend as _, Commit, DType, Dense, DeviceBuffer as _, Error, ExpertCatalog,
@@ -179,6 +182,7 @@ fn model(t: DType) -> Model {
         &Weights::new(),
         catalog(),
         experts(),
+        &Coverage::default(),
     )
     .unwrap()
 }
@@ -400,6 +404,7 @@ fn a_missing_weight_is_named() {
         &weights,
         catalog(),
         experts(),
+        &Coverage::default(),
     );
     assert_matches!(loaded.err(), Some(Error::InvalidConfig(e)) if e.contains("layers.1.self_attn.q_a_proj"));
 }
@@ -501,6 +506,7 @@ fn weights_with_swapped_axes_are_refused() {
             &weights,
             catalog(),
             experts(),
+            &Coverage::default(),
         );
         assert_matches!(loaded.err(), Some(Error::Shape(e)) if e.contains(name.trim_end_matches(".weight")), "{name}");
     }
@@ -515,6 +521,7 @@ fn weights_with_swapped_axes_are_refused() {
         &weights,
         catalog(),
         experts(),
+        &Coverage::default(),
     );
     assert_matches!(loaded.err(), Some(Error::Shape(_)));
 }
@@ -538,6 +545,7 @@ fn a_decay_offset_may_be_flat_or_by_head() {
             &weights,
             catalog(),
             experts(),
+            &Coverage::default(),
         )
         .unwrap();
         decode(&model, &mut sequence(&model), &TOKENS)
@@ -553,6 +561,7 @@ fn a_decay_offset_may_be_flat_or_by_head() {
         &weights,
         catalog(),
         experts(),
+        &Coverage::default(),
     );
     assert_matches!(loaded.err(), Some(Error::Shape(_)));
 }
@@ -569,6 +578,7 @@ fn settings_changed_after_parsing_are_checked_when_loading() {
             &Weights::new(),
             catalog(),
             experts(),
+            &Coverage::default(),
         )
         .err()
     };
@@ -603,6 +613,7 @@ fn a_matrix_on_its_side_is_refused_even_with_one_row() {
             &weights,
             catalog(),
             experts(),
+            &Coverage::default(),
         )
         .err()
     };
@@ -719,12 +730,13 @@ mod quantized {
     use std::{
         borrow::Cow,
         ops::Range,
+        slice,
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    use rheon_core::ExpertKey;
+    use rheon_core::{ExpertKey, RecordArithmetic, WeightArithmetic};
     use rheon_experts::Reader;
-    use rheon_quant_mlx::Affine;
+    use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineWeight};
 
     use super::*;
 
@@ -900,75 +912,90 @@ mod quantized {
 
     /// The model with `format` weights from `weights`, room for `slots` experts, and a count of the records it reads.
     fn load(
-        t: DType,
+        config: Config,
+        coverage: &Coverage<AffineLayout>,
         format: &Affine,
         weights: Weights,
         slots: u32,
-    ) -> (Quantized, Arc<AtomicUsize>) {
+    ) -> Result<(Quantized, Arc<AtomicUsize>)> {
         let (backend, weights) = (Arc::new(Backend::new()), Arc::new(weights));
-        let catalog = Arc::new(rheon_arch_glm5::catalog(&config(t), format, &weights).unwrap());
+        let catalog = Arc::new(rheon_arch_glm5::catalog(&config, format, &weights)?);
         let reads = Arc::new(AtomicUsize::new(0));
         let reader = Counted {
             reader: SourceReader::new(Arc::clone(&catalog), Arc::clone(&weights)),
             reads: Arc::clone(&reads),
         };
-        let store = OnDemand::new(Arc::clone(&backend), slots, reader).unwrap();
-        let model = Glm5::load(backend, config(t), format, &weights, catalog, store).unwrap();
+        let store = OnDemand::new(Arc::clone(&backend), slots, reader)?;
+        let model = Glm5::load(backend, config, format, &weights, catalog, store, coverage)?;
         // Loading the model reads no experts, and the reader keeps the source alive.
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         drop(weights);
-        (model, reads)
+        Ok((model, reads))
     }
 
     fn model(t: DType, slots: u32) -> (Quantized, Arc<AtomicUsize>) {
-        load(t, &format(), Weights::quantized(), slots)
+        load(
+            config(t),
+            &Coverage::default(),
+            &format(),
+            Weights::quantized(),
+            slots,
+        )
+        .unwrap()
+    }
+
+    /// Runs `tokens` after `sequence`, as a step of `shape`, and returns their logits.
+    fn step(
+        model: &Quantized,
+        shape: StepShape,
+        sequence: &mut Sequence<State<Backend>, Backend>,
+        tokens: &[u32],
+    ) -> Result<Vec<u8>> {
+        let (backend, queue) = (Backend::new(), Backend::new().new_queue()?);
+        let plan = Quantized::plan(model.config(), shape, &mut PlanCtx::new(&backend))?;
+        let mut values = Bindings::new(&plan);
+        let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        values.bind(plan.inputs()[0], Bound::Buffer(Buffer::from_bytes(bytes)))?;
+        let mut step = Step::new(&queue);
+        step.stage(sequence, tokens.len())?;
+        let boundaries = Quantized::boundaries(&plan);
+        let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
+        let mut routes = boundaries.iter();
+        step.encode_segmented(
+            &queue,
+            &plan,
+            &(Arch(model),),
+            &mut values,
+            &[&*sequence],
+            &stages,
+            |done, values| {
+                let route = routes.next().expect("a boundary per route").route;
+                model.land(done, route, values)
+            },
+        )?;
+        step.submit(&queue)?
+            .finish(&mut [sequence], &[tokens.len()])?;
+        let logits = plan.stages().last().unwrap().outputs[0];
+        Ok(values.buffer(logits)?.to_bytes())
     }
 
     /// Decodes `tokens` one by one, and returns all their logits.
     fn decode(model: &Quantized, tokens: &[u32]) -> Vec<u8> {
-        let queue = Backend::new().new_queue().unwrap();
-        let backend = Backend::new();
+        let mut sequence = Sequence::new(model.state().unwrap());
         let shape = StepShape::Decode { sequences: 1 };
-        let plan = Quantized::plan(model.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
-        let mut sequence = Sequence::<_, Backend>::new(model.state().unwrap());
-        let mut logits = Vec::new();
-        for token in tokens {
-            let mut values = Bindings::new(&plan);
-            let token = Buffer::from_bytes(token.to_le_bytes().to_vec());
-            values.bind(plan.inputs()[0], Bound::Buffer(token)).unwrap();
-            let mut step = Step::new(&queue);
-            step.stage(&mut sequence, 1).unwrap();
-            let boundaries = Quantized::boundaries(&plan);
-            let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
-            let mut routes = boundaries.iter();
-            step.encode_segmented(
-                &queue,
-                &plan,
-                &(Arch(model),),
-                &mut values,
-                &[&sequence],
-                &stages,
-                |done, values| {
-                    model.land(
-                        done,
-                        routes.next().expect("a boundary per route").route,
-                        values,
-                    )
-                },
-            )
-            .unwrap();
-            step.submit(&queue)
-                .unwrap()
-                .finish(&mut [&mut sequence], &[1])
-                .unwrap();
-            logits.extend(
-                values
-                    .buffer(plan.stages().last().unwrap().outputs[0])
-                    .unwrap()
-                    .to_bytes(),
-            );
-        }
-        logits
+        tokens
+            .iter()
+            .flat_map(|&token| step(model, shape, &mut sequence, &[token]).unwrap())
+            .collect()
+    }
+
+    /// The logits of a prompt chunk of `tokens`.
+    fn prompt(model: &Quantized, tokens: &[u32]) -> Vec<u8> {
+        let shape = StepShape::Prefill {
+            tokens: tokens.len(),
+        };
+        let mut sequence = Sequence::new(model.state().unwrap());
+        step(model, shape, &mut sequence, tokens).unwrap()
     }
 
     #[test]
@@ -1034,7 +1061,7 @@ mod quantized {
             default: None,
             ..format()
         };
-        let (dense, _) = load(t, &plain, full, 5);
+        let (dense, _) = load(config(t), &Coverage::default(), &plain, full, 5).unwrap();
         let floats = |bytes: Vec<u8>| -> Vec<f32> {
             bytes
                 .as_chunks()
@@ -1049,6 +1076,28 @@ mod quantized {
         );
         for (a, b) in a.iter().zip(&b) {
             assert!((a - b).abs() <= 2e-2 * b.abs().max(1.0), "{a} {b}");
+        }
+    }
+
+    /// Dense layers and shared experts are stacked where their gate and up have one layout. Routed experts never are.
+    #[test]
+    fn gates_and_ups_of_one_layout_are_stacked() {
+        let stacked = |format: &Affine, weights| {
+            let config = config(DType::F32);
+            let (model, _) = load(config, &Coverage::default(), format, weights, 5).unwrap();
+            assert_eq!(model.feed_forward(2), None);
+            [0, 1].map(|layer| model.feed_forward(layer).unwrap().stacked)
+        };
+        assert_eq!(stacked(&format(), Weights::quantized()), [true, true]);
+        for (layer, name) in [(0, "0.mlp"), (1, "1.mlp.shared_experts")] {
+            let name = format!("model.language_model.layers.{name}.up_proj");
+            let mut weights = Weights::quantized();
+            weights.add(&format!("{name}.weight"), &[32, WIDE]);
+            let mut format = format();
+            format.overrides.insert(name, None);
+            let mut want = [true, true];
+            want[layer] = false;
+            assert_eq!(stacked(&format, weights), want);
         }
     }
 
@@ -1072,4 +1121,339 @@ mod quantized {
     }
 
     const EXPERT: &str = "model.language_model.layers.1.mlp.experts.3";
+
+    /// Limits that this small model reaches: everything rounds from 17 rows, and experts from 34 picks.
+    fn limited() -> Config {
+        let mut config = config(DType::BF16);
+        config.limits = Some(ProductLimits {
+            forward: Vec::new(),
+            wide: 13,
+            transposed: 4,
+            experts: ExpertLimits {
+                sorted: 34,
+                picks: 16,
+                per_expert: 4,
+            },
+        });
+        config
+    }
+
+    const LAYOUT: fn() -> AffineLayout = || AffineLayout::Quantized {
+        params: AffineParams::new(4, GROUP).unwrap(),
+        scales: DType::BF16,
+    };
+
+    fn coverage() -> Coverage<AffineLayout> {
+        Coverage {
+            forward: vec![LAYOUT()],
+            transposed: vec![LAYOUT()],
+            experts: vec![LAYOUT()],
+        }
+    }
+
+    /// The weights of a model whose matrices have values of both signs, so that each has an effect on the logits.
+    fn centered() -> Weights {
+        let mut weights = Weights::quantized();
+        let names: Vec<String> = weights.0.keys().cloned().collect();
+        for name in names.iter().filter_map(|n| n.strip_suffix(".scales")) {
+            let of = |part: &str| format!("{name}.{part}");
+            let scales: Vec<f32> = {
+                let (_, bytes) = &weights.0[&of("scales")];
+                let values = bytes.as_chunks().0.iter();
+                values
+                    .map(|&b| half::bf16::from_le_bytes(b).to_f32() * 10.0)
+                    .collect()
+            };
+            for (part, factor) in [("scales", 1.0), ("biases", -7.4)] {
+                let values = scales.iter().map(|v| half::bf16::from_f32(v * factor));
+                let bytes = values.flat_map(half::bf16::to_le_bytes).collect();
+                weights.0.get_mut(&of(part)).unwrap().1 = bytes;
+            }
+        }
+        weights
+    }
+
+    /// Replaces matrices `names` by unquantized copies of their rounded weights.
+    fn copied(names: &[String]) -> (Affine, Weights) {
+        let mut weights = centered();
+        let mut format = serde_json::json!({"bits": 4, "group_size": 32, "mode": "affine"});
+        for name in names {
+            format[name] = false.into();
+            let [packed, scales, biases] = ["weight", "scales", "biases"]
+                .map(|part| weights.0.remove(&format!("{name}.{part}")).unwrap());
+            let [packed, scales, biases] = [&packed, &scales, &biases]
+                .map(|(desc, bytes)| TensorView::new(desc.clone(), bytes).unwrap());
+            let params = AffineParams::new(4, GROUP).unwrap();
+            let matrix = AffineWeight::new(&packed, &scales, &biases, params).unwrap();
+            let values = (0..matrix.rows()).flat_map(|row| matrix.embedding(row));
+            let desc = TensorDesc::new(DType::BF16, [matrix.rows(), matrix.cols()]);
+            let bytes = values.flat_map(|v| half::bf16::from_f32(v).to_le_bytes());
+            let tensor = (desc, bytes.collect());
+            weights.0.insert(format!("{name}.weight"), tensor);
+        }
+        (serde_json::from_value(format).unwrap(), weights)
+    }
+
+    /// Every set of matrices that one choice covers.
+    fn choices() -> Vec<Vec<String>> {
+        let l = |layer: usize, parts: &[&str]| -> Vec<String> {
+            let name = format!("model.language_model.layers.{layer}");
+            parts.iter().map(|part| format!("{name}.{part}")).collect()
+        };
+        let mut sets: Vec<Vec<String>> = vec![
+            l(
+                0,
+                &[
+                    "q_proj", "k_proj", "v_proj", "f_a_proj", "g_a_proj", "b_proj",
+                ]
+                .map(|p| format!("self_attn.{p}"))
+                .each_ref()
+                .map(|p| &**p),
+            ),
+            l(0, &["mlp.gate_proj", "mlp.up_proj"]),
+            l(0, &["mlp.down_proj"]),
+            l(
+                1,
+                &["mlp.shared_experts.gate_proj", "mlp.shared_experts.up_proj"],
+            ),
+            l(1, &["mlp.shared_experts.down_proj"]),
+        ];
+        for part in ["f_b_proj", "g_b_proj", "o_proj"] {
+            sets.push(l(0, &[&format!("self_attn.{part}")]));
+        }
+        for part in [
+            "q_a_proj",
+            "q_b_proj",
+            "kv_a_proj_with_mqa",
+            "kv_b_proj",
+            "o_proj",
+            "indexer.wq_b",
+            "indexer.wk",
+            "indexer.weights_proj",
+        ] {
+            sets.push(l(1, &[&format!("self_attn.{part}")]));
+        }
+        for part in ["gate", "up", "down"] {
+            let experts = (0..EXPERTS).map(|e| format!("mlp.experts.{e}.{part}_proj"));
+            let experts: Vec<String> = experts.collect();
+            let experts: Vec<&str> = experts.iter().map(|e| &**e).collect();
+            sets.push(l(1, &experts));
+        }
+        sets
+    }
+
+    /// Prompts of `n` tokens.
+    fn prompts(n: u32) -> impl Iterator<Item = Vec<u32>> {
+        (0..3).map(move |seed| {
+            (0..n)
+                .map(|i| (i * 7 + i * i * seed + seed + 2) % 11)
+                .collect()
+        })
+    }
+
+    /// The model without a clamp, which hides small differences, with matrices `names` replaced by their copies.
+    fn unclamped(mut config: Config, names: &[String]) -> Quantized {
+        config.clamp = None;
+        let (format, weights) = copied(names);
+        let loaded = load(config, &coverage(), &format, weights, u32::from(EXPERTS));
+        loaded.unwrap().0
+    }
+
+    /// The choices that a difference in the logits can show. The others only choose which keys are read.
+    fn shown() -> Vec<Vec<String>> {
+        let mut sets = choices();
+        sets.retain(|names| !names[0].contains(".indexer."));
+        sets
+    }
+
+    #[test]
+    fn a_long_chunk_uses_rounded_weights_everywhere_but_in_the_head() {
+        let (rounding, storing) = (
+            unclamped(limited(), &[]),
+            unclamped(config(DType::BF16), &[]),
+        );
+        let long: Vec<_> = prompts(17)
+            .map(|tokens| {
+                (
+                    prompt(&rounding, &tokens),
+                    prompt(&storing, &tokens),
+                    tokens,
+                )
+            })
+            .collect();
+        // Without limits, a long chunk doesn't round its weights.
+        assert!(long.iter().any(|(rounded, stored, _)| rounded != stored));
+        let shown = shown();
+        // Each set alone, then all at once.
+        for names in choices().iter().chain([&choices().concat()]) {
+            let copy = unclamped(limited(), names);
+            let storing = unclamped(config(DType::BF16), names);
+            let mut changed = false;
+            for (rounded, stored, tokens) in &long {
+                assert_eq!(prompt(&copy, tokens), *rounded, "{names:?}");
+                changed = prompt(&storing, tokens) != *stored;
+                if changed {
+                    break;
+                }
+            }
+            // So the comparison above can tell the two choices apart.
+            assert!(
+                changed || !shown.contains(names),
+                "{names:?} changes nothing"
+            );
+        }
+        let head = unclamped(limited(), &["lm_head".into()]);
+        assert!(
+            long.iter()
+                .any(|(rounded, _, tokens)| prompt(&head, tokens) != *rounded)
+        );
+    }
+
+    #[test]
+    fn a_short_chunk_equals_its_rows_decoded_one_by_one() {
+        let (limited_model, plain) = (
+            unclamped(limited(), &[]),
+            unclamped(config(DType::BF16), &[]),
+        );
+        let short: Vec<_> = prompts(16)
+            .map(|tokens| (decode(&plain, &tokens), tokens))
+            .collect();
+        for (one_by_one, tokens) in &short {
+            assert_eq!(prompt(&limited_model, tokens), *one_by_one);
+            assert_eq!(prompt(&plain, tokens), *one_by_one);
+            assert_eq!(decode(&limited_model, tokens), *one_by_one);
+        }
+        // Replacing weights by their rounded copies changes the chunk, so it doesn't round them.
+        for names in shown() {
+            let copy = unclamped(limited(), &names);
+            let mut pairs = short.iter();
+            assert!(
+                pairs.any(|(one_by_one, t)| prompt(&copy, t) != *one_by_one),
+                "{names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_holds_the_choices_of_its_blocks() {
+        // Below the limit for experts, so that the routed ones differ from the shared ones.
+        let mut fewer = limited();
+        fewer.limits.as_mut().unwrap().experts.sorted = 35;
+        let few = Choices::new(&fewer, StepShape::Prefill { tokens: 17 });
+        assert_ne!(few.experts(), few.feed_forward(1));
+        let backend = Backend::new();
+        for (config, rows) in [(limited(), 16), (limited(), 17), (fewer, 17)] {
+            let shape = StepShape::Prefill { tokens: rows };
+            let plan = Quantized::plan(&config, shape, &mut PlanCtx::new(&backend)).unwrap();
+            let choices = Choices::new(&config, shape);
+            let mut found = Vec::new();
+            for stage in plan.stages() {
+                match &stage.block {
+                    Block::FeedForward {
+                        sublayer,
+                        arithmetic,
+                    } => {
+                        let layer = usize::from(sublayer / 2);
+                        assert_eq!(*arithmetic, choices.feed_forward(layer).into());
+                        found.push(*sublayer);
+                    }
+                    Block::Moe { layer, arithmetic } => {
+                        assert_eq!(*arithmetic, choices.experts().into());
+                        found.push(100 + layer);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(found, [1, 101, 3]);
+        }
+    }
+
+    #[test]
+    fn limits_apply_only_to_what_they_cover() {
+        let with = |config: Config, coverage: &Coverage<AffineLayout>, names: &[String]| {
+            let (format, weights) = copied(names);
+            load(config, coverage, &format, weights, 5).map(drop)
+        };
+        with(limited(), &coverage(), &[]).unwrap();
+        // Each kind of product on its own.
+        let all = coverage();
+        for uncovered in [
+            Coverage {
+                forward: Vec::new(),
+                ..all.clone()
+            },
+            Coverage {
+                transposed: Vec::new(),
+                ..all.clone()
+            },
+            Coverage {
+                experts: Vec::new(),
+                ..all.clone()
+            },
+        ] {
+            let got = with(limited(), &uncovered, &[]);
+            assert_matches!(got, Err(Error::InvalidConfig(_)), "{uncovered:?}");
+            with(config(DType::BF16), &uncovered, &[]).unwrap();
+        }
+        let got = with(limited().with_dtype(DType::F32), &all, &[]);
+        assert_matches!(got, Err(Error::Unsupported(_)));
+        with(config(DType::F32), &all, &[]).unwrap();
+        // Part of a stack, which the reference can't stack.
+        for part in ["self_attn.k_proj", "mlp.up_proj"] {
+            let name = format!("model.language_model.layers.0.{part}");
+            let got = with(limited(), &all, slice::from_ref(&name));
+            assert_matches!(got, Err(Error::InvalidConfig(e)) if e.contains(part), "{part}");
+            with(config(DType::BF16), &all, &[name]).unwrap();
+        }
+        // Unquantized matrices need no coverage.
+        with(limited(), &all, &choices().concat()).unwrap();
+    }
+
+    #[test]
+    fn a_plan_made_with_other_limits_is_refused() {
+        let backend = Backend::new();
+        let tokens: Vec<u32> = vec![1; 17];
+        let shape = StepShape::Prefill { tokens: 17 };
+        let (with, without) = (limited(), config(DType::BF16));
+        let pairs = [(&with, &without), (&without, &with)];
+        for (own, other) in pairs {
+            let loaded = load(own.clone(), &coverage(), &format(), Weights::quantized(), 5);
+            let model = loaded.unwrap().0;
+            let mut sequence = Sequence::new(model.state().unwrap());
+            let foreign = Quantized::plan(other, shape, &mut PlanCtx::new(&backend)).unwrap();
+            let queue = Backend::new().new_queue().unwrap();
+            let mut values = Bindings::new(&foreign);
+            let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+            values
+                .bind(
+                    foreign.inputs()[0],
+                    Bound::Buffer(Buffer::from_bytes(bytes)),
+                )
+                .unwrap();
+            let mut step = Step::new(&queue);
+            step.stage(&mut sequence, 17).unwrap();
+            let got = step.encode(&foreign, &(Arch(&model),), &mut values, &[&sequence]);
+            assert_matches!(got, Err(Error::InvalidConfig(e)) if e.contains("limits"));
+            // Nothing was encoded, so the same step takes the model's own plan; its routers aren't read here.
+            let own_plan = Quantized::plan(own, shape, &mut PlanCtx::new(&backend)).unwrap();
+            model.accepts(&own_plan).unwrap();
+            // A pass that loses a choice is refused too.
+            let mut lost = own_plan;
+            for stage in lost.stages_mut() {
+                if let Block::Moe { arithmetic, .. } = &mut stage.block {
+                    let kept = arithmetic.clone();
+                    *arithmetic = other_choice(&kept);
+                }
+            }
+            assert_matches!(model.accepts(&lost), Err(Error::InvalidConfig(_)));
+        }
+    }
+
+    fn other_choice(of: &RecordArithmetic) -> RecordArithmetic {
+        if *of == RecordArithmetic::default() {
+            RecordArithmetic::from([WeightArithmetic::Rounded; 3])
+        } else {
+            RecordArithmetic::default()
+        }
+    }
 }

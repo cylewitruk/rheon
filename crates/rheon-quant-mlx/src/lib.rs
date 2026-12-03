@@ -180,6 +180,10 @@ impl Layout for AffineLayout {
             }
         }
     }
+
+    fn quantized(&self) -> bool {
+        matches!(self, Self::Quantized { .. })
+    }
 }
 
 /// The host tensors of one matrix in a checkpoint with [`Affine`] weights.
@@ -482,20 +486,31 @@ impl<'a> AffineWeight<'a> {
 
     /// `x · W`, in `f32`: each output sums its column over the rows.
     pub fn vecmat(&self, x: &[f32]) -> Result<Vec<f32>> {
-        if x.len() != self.rows {
-            return Err(Error::Shape(format!(
-                "{} inputs for {} rows",
-                x.len(),
-                self.rows
-            )));
-        }
+        self.check_outputs(x)?;
+        Ok(self.sum_rows(x.iter().copied(), |row| self.dequantized_row(row)))
+    }
+
+    /// `x · W` for a row of `bf16` values, with the weights of [`matvec_rounded`](Self::matvec_rounded): MLX's GPU kernels
+    /// use them for 4 rows or more. The same limits apply. 4 and 8 bits in groups of 64 have been compared with MLX.
+    pub fn vecmat_rounded(&self, x: &[bf16]) -> Result<Vec<f32>> {
+        self.check_outputs(x)?;
+        self.check_rounded()?;
+        Ok(self.sum_rows(x.iter().map(|x| x.to_f32()), |row| self.embedding(row)))
+    }
+
+    /// The sum of the rows that `row` gives, each times its value of `x`, in `f32` and in order.
+    fn sum_rows<W: IntoIterator<Item = f32>>(
+        &self,
+        x: impl Iterator<Item = f32>,
+        row: impl Fn(usize) -> W,
+    ) -> Vec<f32> {
         let mut out = vec![0.0_f32; self.cols];
-        for (row, x) in x.iter().enumerate() {
-            for (o, w) in out.iter_mut().zip(self.dequantized_row(row)) {
+        for (at, x) in x.enumerate() {
+            for (o, w) in out.iter_mut().zip(row(at)) {
                 *o += x * w;
             }
         }
-        Ok(out)
+        out
     }
 
     /// The whole matrix, dequantized, row-major.
@@ -508,13 +523,7 @@ impl<'a> AffineWeight<'a> {
     /// `W · x`, factored per group as MLX's quantized matrix-vector kernel does: `scale × Σ q·x + bias × Σ x`.
     /// Summation order within a group isn't MLX's, so results match the GPU within tolerance, not bitwise.
     pub fn matvec(&self, x: &[f32]) -> Result<Vec<f32>> {
-        if x.len() != self.cols {
-            return Err(Error::Shape(format!(
-                "{} inputs for {} columns",
-                x.len(),
-                self.cols
-            )));
-        }
+        self.check_inputs(x)?;
         Ok((0..self.rows)
             .map(|row| {
                 let mut q = self.quantized_row(row);
@@ -527,5 +536,63 @@ impl<'a> AffineWeight<'a> {
                     .sum()
             })
             .collect())
+    }
+
+    /// `W · x` for a row of `bf16` values, with each weight first rounded to `bf16`, as MLX's GPU kernels do when they
+    /// multiply many rows at once; sums are in `f32`. The weights are those of [`embedding`](Self::embedding), which has
+    /// the same type here. The scales must be `bf16`: with others, the product's type isn't.
+    ///
+    /// It takes every layout this crate reads. Only groups of 64 have been compared with MLX, at 4 bits. The order of
+    /// adding isn't MLX's, so a value next to a tie may round to the neighbouring `bf16` value.
+    pub fn matvec_rounded(&self, x: &[bf16]) -> Result<Vec<f32>> {
+        self.check_inputs(x)?;
+        self.check_rounded()?;
+        Ok((0..self.rows)
+            .map(|row| {
+                let weights = self.embedding(row);
+                weights.iter().zip(x).map(|(w, x)| w * x.to_f32()).sum()
+            })
+            .collect())
+    }
+
+    /// Whether the rounded products read this matrix: its scales are `bf16`.
+    pub const fn rounds(&self) -> bool {
+        matches!(self.scale_dtype, DType::BF16)
+    }
+
+    fn check_rounded(&self) -> Result<()> {
+        if self.rounds() {
+            Ok(())
+        } else {
+            Err(Error::Unsupported(
+                "rounded products of matrices whose scales aren't bf16",
+            ))
+        }
+    }
+
+    /// Checks that `x` has a value per row.
+    fn check_outputs<T>(&self, x: &[T]) -> Result<()> {
+        if x.len() == self.rows {
+            Ok(())
+        } else {
+            Err(Error::Shape(format!(
+                "{} inputs for {} rows",
+                x.len(),
+                self.rows
+            )))
+        }
+    }
+
+    /// Checks that `x` has a value per column.
+    fn check_inputs<T>(&self, x: &[T]) -> Result<()> {
+        if x.len() == self.cols {
+            Ok(())
+        } else {
+            Err(Error::Shape(format!(
+                "{} inputs for {} columns",
+                x.len(),
+                self.cols
+            )))
+        }
     }
 }

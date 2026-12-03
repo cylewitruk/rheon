@@ -1,7 +1,15 @@
 # rheon
-Modular, statically-dispatched LLM inference engine in Rust. Compose backends (CPU, MLX, Metal, CUDA), model architectures, expert offloading/streaming, expert parallelism over RDMA, KV stores and schedulers as feature crates via builders. Built for large MoE models on Apple silicon clusters.
+A fast, modular LLM inference engine in Rust. Compose only what you need: backends, models, weight formats, storage, parallelism and scheduling. Both for models that fit in memory and those which don't, on one machine or distributed.
 
-See [docs/design.md](docs/design.md) for the design and plan.
+## Status
+
+Early development: not ready to use. Apple silicon is the first target. What exists so far is a CPU backend, most layers of one model family on Metal, and loading experts on demand, tested with small made-up models.
+
+| Read | For |
+| ---- | ---- |
+| [Roadmap](docs/roadmap.md) | What comes next |
+| [Numbers and speed](docs/plans/00-numbers-and-speed.md) | What rheon promises, and how it is checked |
+| [Design](docs/design.md) | How it is built |
 
 ## License
 

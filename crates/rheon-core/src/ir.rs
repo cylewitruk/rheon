@@ -6,7 +6,7 @@
 
 use std::marker::PhantomData;
 
-use crate::{Backend, Error, Picks, Result, Routing};
+use crate::{Backend, Error, Picks, RecordArithmetic, Result, Routing};
 
 /// The shape a plan is built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -93,6 +93,8 @@ pub enum Block {
     FeedForward {
         /// Sublayer index.
         sublayer: u16,
+        /// Weights its products use, in the order of an expert's record.
+        arithmetic: RecordArithmetic,
     },
     /// Adds two activations, first operand first.
     Add,
@@ -105,6 +107,8 @@ pub enum Block {
     Moe {
         /// Layer index.
         layer: u16,
+        /// Weights the experts' products use. Chosen for the whole step, so a pass that splits the block copies it.
+        arithmetic: RecordArithmetic,
     },
     /// Splits a route into `parts` sets of picks (local first, then one per peer).
     Dispatch {
@@ -117,6 +121,8 @@ pub enum Block {
     MoeLocal {
         /// Layer index.
         layer: u16,
+        /// As in the block it was split from.
+        arithmetic: RecordArithmetic,
     },
     /// Sends picks to a peer and receives its per-pick outputs.
     Exchange {
@@ -124,6 +130,8 @@ pub enum Block {
         layer: u16,
         /// Peer rank.
         peer: u16,
+        /// As in the block it was split from.
+        arithmetic: RecordArithmetic,
     },
     /// Restores `parts` sets of per-pick outputs to pick order and combines them.
     Combine {
@@ -136,6 +144,10 @@ pub enum Block {
     MoeShared {
         /// Layer index.
         layer: u16,
+        /// Weights the routed experts' products use.
+        routed: RecordArithmetic,
+        /// Weights the shared experts' products use. The two can differ.
+        shared: RecordArithmetic,
     },
     /// Joins a final row with the next token's embedding, as a draft's input.
     DraftInput,

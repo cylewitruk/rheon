@@ -1,0 +1,76 @@
+[package]
+name = "rheon-backend-metal"
+description = "Metal backend for rheon."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+attn = ["base", "dep:rheon-layers-attn"]
+base = ["dep:rheon-layers-base"]
+ffn = ["base", "dep:rheon-layers-ffn"]
+moe = ["ffn", "dep:rheon-layers-moe"]
+ssm = ["base", "dep:rheon-layers-ssm"]
+quant-mlx = ["base", "dep:rheon-quant-mlx"]
+
+[dependencies]
+rheon-core.workspace = true
+rheon-layers-attn = { workspace = true, optional = true }
+rheon-layers-base = { workspace = true, optional = true }
+rheon-layers-ffn = { workspace = true, optional = true }
+rheon-layers-moe = { workspace = true, optional = true }
+rheon-layers-ssm = { workspace = true, optional = true }
+rheon-quant-mlx = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSError", "NSString"] }
+objc2-metal = { workspace = true, features = [
+    "MTLAllocation",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDataType",
+    "MTLDevice",
+    "MTLFunctionConstantValues",
+    "MTLLibrary",
+    "MTLResource",
+    "MTLTypes",
+    "block2",
+    "std",
+] }
+
+[dev-dependencies]
+half.workspace = true
+rheon-backend-cpu = { workspace = true, features = ["attn", "moe", "quant-mlx", "ssm"] }
+rheon-experts.workspace = true
+rheon-weights-safetensors.workspace = true
+
+[[test]]
+name = "base"
+required-features = ["quant-mlx"]
+
+[[test]]
+name = "ssm"
+required-features = ["ssm", "quant-mlx"]
+
+[[test]]
+name = "attn"
+required-features = ["attn", "quant-mlx"]
+
+[[test]]
+name = "moe"
+required-features = ["moe", "quant-mlx"]
+
+[[test]]
+name = "affine"
+required-features = ["quant-mlx"]
+
+[lints]
+workspace = true
