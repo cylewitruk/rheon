@@ -684,8 +684,11 @@ fn an_engine_in_rust_answers_each_request_once() {
             }
         );
     }
-    let least = samples.iter().map(|s| s.elapsed_ns).min().unwrap();
-    assert!(least < 4_500_000, "{least}");
+    // Nothing else is, such as the gap. However slow the host is, that is seen in the pieces, too, and in one sample at least, hardly
+    // any time goes between them.
+    let beside = samples.iter().map(|s| s.elapsed_ns - s.parts["add"]);
+    let least = beside.min().unwrap();
+    assert!(least < 2_500_000, "{least}");
     assert_eq!(samples[0].gap_ns, None);
     let Reply::Checked { outputs } = checked else {
         panic!("{checked:?}");
