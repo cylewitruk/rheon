@@ -65,6 +65,7 @@ impl fmt::Debug for Found {
 
 impl Found {
     /// The buffers of `leases`, which are loaded.
+    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
     pub fn new(leases: Vec<Lease<Backend>>) -> Self {
         let held = leases.iter().map(|lease| {
             let allocation = Arc::clone(&lease.buffer().0);

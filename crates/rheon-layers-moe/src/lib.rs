@@ -19,11 +19,11 @@ mod routed;
 pub use parts::{Binary, ByParts, ExpertSteps, Formula, Steps, Values};
 pub use rheon_layers_base::Unary;
 pub use route::{
-    Best, ExactPart, ExactRouter, ExactRoutes, Fused, OfScores, OfScoresParams, Parted,
-    PartedParams, PartedWeights, Pick, Raw, RouteSteps, Routes, Score, Sigmoid, Softmax,
+    Best, DeviceRoutes, ExactPart, ExactRouter, ExactRoutes, Fused, OfScores, OfScoresParams,
+    Parted, PartedParams, PartedWeights, Pick, Raw, RouteSteps, Routes, Score, Sigmoid, Softmax,
     SoftmaxOfPicks, SqrtSoftplus, Table, Weigh,
 };
-pub use routed::{MoeRouted, check_list, check_routed};
+pub use routed::{ExactRouted, Lists, MoeRouted, OnHost, RunsRouted, check_list, check_routed};
 
 use rheon_core::{
     Activations, Backend, Batch as _, CombineOrder, DType, DeviceBuffer as _, Error, Expert,

@@ -3,10 +3,10 @@
 use std::{marker::PhantomData, ops::Deref, sync::Arc};
 
 use rheon_core::{
-    Architecture, Backend, Completion as _, DType, DenseMatrix, Error, ExpertCatalog, ExpertLayout,
-    ExpertParams, ExpertStore, Experts, HostMatrix as _, Layout as _, Picks, Priority, Profile,
-    QuantFormat, RecordArithmetic, RecordLayout, Records as _, Result, Set, TensorDesc,
-    TensorSource, WeightArithmetic,
+    Architecture, Backend, Completion as _, Cut, DType, DenseMatrix, Error, ExpertCatalog,
+    ExpertLayout, ExpertParams, ExpertStore, Experts, HostMatrix as _, Layout as _, Picks,
+    Priority, Profile, QuantFormat, RecordArithmetic, RecordLayout, Records as _, Result, Set,
+    TensorDesc, TensorSource, WeightArithmetic,
     capability::ExactOn,
     ir::{
         Bindings, Block, Bound, Effect, Lane, PlanCtx, Stage, StateUse, StepPlan, StepShape,
@@ -23,9 +23,9 @@ use rheon_layers_base::{
 };
 use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
-    Best, ExactExperts, ExactRoutes, Fused, MoeCombine, MoeRouter, OfScores, OfScoresParams, Own,
-    Parted, PartedParams, PartedWeights, RouteSteps, RouterParams, RouterWeights, Routes,
-    RunsExperts, Sigmoid, Swiglu, request,
+    Best, ExactExperts, ExactRouted, ExactRoutes, Fused, MoeCombine, MoeRouter, OfScores,
+    OfScoresParams, OnHost, Own, Parted, PartedParams, PartedWeights, RouteSteps, RouterParams,
+    RouterWeights, Routes, RunsExperts, RunsRouted, Sigmoid, Swiglu, request,
 };
 use rheon_layers_residual::{
     ExactResidual, HyperConnections, HyperWeights, Residual, Streams as _,
@@ -188,8 +188,8 @@ type By<P> = <<P as Parts>::Experts as Experts>::By;
 /// What a router of a model keeps.
 type RouteWeights<P, B> = <<P as Parts>::Route as Routes<B>>::Weights;
 
-/// The model, made of parts `P`, with routed experts from store `S`.
-pub struct Glm5<B, P, S>
+/// The model, made of parts `P`, with routed experts from store `S`. Layers that `D` runs go on without the host.
+pub struct Glm5<B, P, S, D = OnHost>
 where
     P: Parts<Route: Routes<B>>,
     B: Linear<Quant<P>>,
@@ -203,9 +203,10 @@ where
     head: B::Matrix,
     catalog: Arc<ExpertCatalog<P::Experts>>,
     experts: S,
+    routed: D,
 }
 
-/// A plan stage after which a segment ends, because the stages that follow need a route on the host.
+/// A plan stage after which a segment ends: unless the route stays on the device, the stages that follow need it on the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteBoundary {
     /// Index of the first stage after the router.
@@ -573,12 +574,13 @@ where
             head,
             catalog,
             experts,
+            routed: OnHost,
             backend,
         })
     }
 }
 
-impl<B, P, S> Glm5<B, P, S>
+impl<B, P, S, D> Glm5<B, P, S, D>
 where
     P: Parts<Route: Routes<B>>,
     B: Linear<Quant<P>>,
@@ -594,6 +596,27 @@ where
         loaded.feed_forward.as_ref().map(|(params, _)| *params)
     }
 
+    /// The same model with another way to run experts whose routes stay on the device, which gets its backend, its experts and their
+    /// store. Where `Lists::new` is it, layers all of whose experts stay loaded go on without the host.
+    pub fn with_routed<E>(
+        self,
+        make: impl FnOnce(&B, &ExpertCatalog<P::Experts>, &S) -> Result<E>,
+    ) -> Result<Glm5<B, P, S, E>> {
+        let routed = make(&self.backend, &self.catalog, &self.experts)?;
+        Ok(Glm5 {
+            backend: self.backend,
+            config: self.config,
+            embed: self.embed,
+            layers: self.layers,
+            route: self.route,
+            norm: self.norm,
+            head: self.head,
+            catalog: self.catalog,
+            experts: self.experts,
+            routed,
+        })
+    }
+
     /// The state of an empty sequence.
     pub fn state(&self) -> Result<State<B>> {
         State::new(Arc::clone(&self.backend), Arc::clone(&self.config))
@@ -606,7 +629,7 @@ where
     }
 }
 
-impl<B, P, S> Glm5<B, P, S>
+impl<B, P, S, D> Glm5<B, P, S, D>
 where
     P: Parts<Route: Routes<B>>,
     B: Linear<Quant<P>>,
@@ -628,6 +651,35 @@ where
             .collect()
     }
 
+    /// Where [`encode_segmented`](rheon_core::Step::encode_segmented) has to cut `plan`: after each router. Only the routes that are
+    /// returned [land](Self::land), in this order. The others stay on the device.
+    pub fn cuts(&self, plan: &StepPlan<B>) -> (Vec<Cut>, Vec<RouteBoundary>)
+    where
+        D: RunsRouted<B, P::Experts, P::Route>,
+    {
+        let stays = |boundary: &RouteBoundary| {
+            let readers = plan.stages().iter();
+            let mut readers = readers.filter(|stage| stage.inputs.contains(&boundary.route));
+            readers.all(|stage| match &stage.block {
+                Block::Moe { layer, arithmetic } => {
+                    self.routed.takes(&self.backend, *layer, arithmetic)
+                }
+                _ => false,
+            })
+        };
+        let mut lands = Vec::new();
+        let cuts = Self::boundaries(plan).into_iter().map(|boundary| {
+            let stage = boundary.stage;
+            if stays(&boundary) {
+                Cut::Submit(stage)
+            } else {
+                lands.push(boundary);
+                Cut::Land(stage)
+            }
+        });
+        (cuts.collect(), lands)
+    }
+
     /// Waits for the segment that wrote the route of `boundary`, and binds the route on the host in place of the one on the device.
     pub fn land(
         &self,
@@ -647,10 +699,11 @@ where
     }
 }
 
-impl<B, P, S> Architecture<B> for Glm5<B, P, S>
+impl<B, P, S, D> Architecture<B> for Glm5<B, P, S, D>
 where
     P: Parts<Route: Routes<B>>,
     S: ExpertStore<B>,
+    D: RunsRouted<B, P::Experts, P::Route>,
     B: Add
         + Embedding<Quant<P>>
         + FeedForward<Quant<P>>
@@ -848,10 +901,24 @@ where
             }
             Block::Router { layer, .. } => self.router(*layer, rows, stage, cx),
             Block::Moe { layer, arithmetic } => {
-                let route = cx.values.route(input(1))?;
-                let experts = request(&self.experts, *layer, &Picks::all(route), Priority::Demand)?;
                 let records = self.catalog.layer(*layer)?;
                 let mut out = b.alloc(&row)?;
+                if let Ok(picks) = cx.values.device_route(input(1)) {
+                    self.routed.block(
+                        b,
+                        cx.batch,
+                        *layer,
+                        records.params(),
+                        arithmetic,
+                        &self.route,
+                        picks,
+                        cx.values.buffer(input(0))?,
+                        &mut out,
+                    )?;
+                    return cx.values.bind(output(0), Bound::Buffer(out));
+                }
+                let route = cx.values.route(input(1))?;
+                let experts = request(&self.experts, *layer, &Picks::all(route), Priority::Demand)?;
                 By::<P>::block(
                     b,
                     cx.batch,
@@ -882,7 +949,7 @@ where
     }
 }
 
-impl<B, P, S> Glm5<B, P, S>
+impl<B, P, S, D> Glm5<B, P, S, D>
 where
     P: Parts<Route: Routes<B>>,
     B: Linear<Quant<P>>,
@@ -908,7 +975,7 @@ where
     }
 }
 
-impl<B, P, S> Glm5<B, P, S>
+impl<B, P, S, D> Glm5<B, P, S, D>
 where
     P: Parts<Route: Routes<B>>,
     B: Linear<Quant<P>> + DeltaAttention<Quant<P>> + LatentAttention<Quant<P>>,
@@ -977,7 +1044,7 @@ where
     }
 }
 
-impl<B, P, S> Glm5<B, P, S>
+impl<B, P, S, D> Glm5<B, P, S, D>
 where
     P: Parts<Route: Routes<B>>,
     B: Linear<Quant<P>> + Residual<HyperConnections>,
@@ -1166,7 +1233,7 @@ fn push<B: Backend, const N: usize>(
 ///     exact::<Glm5<Backend, MyParts, S>>();
 /// }
 /// ```
-impl<B, P, S> ExactOn<B> for Glm5<B, P, S>
+impl<B, P, S, D> ExactOn<B> for Glm5<B, P, S, D>
 where
     Self: Architecture<B>,
     P: Parts<Route: ExactRoutes<B>>,
@@ -1177,5 +1244,6 @@ where
         + MoeCombine
         + ExactResidual<HyperConnections>,
     By<P>: ExactExperts<B, P::Experts>,
+    D: ExactRouted<B, P::Experts, P::Route>,
 {
 }

@@ -3,7 +3,7 @@
 //! The kernels are MLX's. Which one runs depends on the weights that a call names and on the matrix, as MLX picks for a
 //! single product, but never on the GPU; nor on the number of rows, except for how a rounded forward product is split.
 
-use std::{fmt, iter, sync::Arc};
+use std::{fmt, sync::Arc};
 
 use rheon_core::{
     Batch as _, DType, Error, HostMatrix as _, RecordPart, Result, TensorDesc, TensorView,
@@ -11,11 +11,13 @@ use rheon_core::{
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors};
 
+#[cfg(feature = "moe")]
+use crate::dispatch::Found;
 use crate::{
     Backend, Batch, Buffer,
     access::Use,
     base::{self, Format, Launch, Matrix, Scalar, Size, Stored, constant},
-    dispatch::{Arguments, Found, Grid},
+    dispatch::{Arguments, Grid},
     kernels::{Family, Kernel},
     memory::{Allocation, View},
 };
@@ -178,9 +180,9 @@ impl Shape {
         rest: [&dyn fmt::Display; N],
     ) -> Launch {
         let whole = self.rows.is_multiple_of(8) && self.cols.is_multiple_of(self.fast_block());
-        let rest = iter::once(&whole as &dyn fmt::Display).chain(rest);
+        let arguments = [&whole as &dyn fmt::Display].into_iter().chain(rest);
         Launch {
-            kernel: self.kernel_of(Family::Picked, template, rest),
+            kernel: self.kernel_of(Family::Picked, template, arguments),
             grid: Grid::Groups([rows, self.rows.div_ceil(8), 1]),
             group: [32, 2, 1],
         }

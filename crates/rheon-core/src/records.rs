@@ -329,6 +329,11 @@ impl<X: Experts> ExpertCatalog<X> {
             .ok_or_else(|| Error::InvalidConfig(format!("layer {layer} has no experts")))
     }
 
+    /// The layers that have experts.
+    pub fn layers(&self) -> impl Iterator<Item = (u16, &LayerExperts<X>)> {
+        self.layers.iter().map(|(layer, experts)| (*layer, experts))
+    }
+
     /// Where the matrices of expert `key` are in its record.
     pub fn layout(&self, key: ExpertKey) -> Result<&RecordLayout<ExpertLayout<X>>> {
         self.layer(key.layer)?.of(key)

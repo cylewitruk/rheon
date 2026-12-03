@@ -9,16 +9,18 @@ use rheon_arch_glm5::{
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
     Architecture as _, Backend as _, Commit, Cut, DType, Dense, DeviceBuffer as _, Error,
-    ExpertCatalog, Experts, Profile, RecordArithmetic, Result, Sequence, SequenceState as _, Set,
-    Step, TensorDesc, TensorSource, TensorView, WeightArithmetic,
+    ExpertCatalog, ExpertKey, Experts, Profile, RecordArithmetic, Result, Sequence,
+    SequenceState as _, Set, Step, TensorDesc, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
 };
-use rheon_experts::{OnDemand, SourceReader};
+use rheon_experts::{OnDemand, Resident, SourceReader};
 use rheon_layers_attn::CacheRows;
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
-use rheon_layers_moe::{Best, ByParts, Fused, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu};
+use rheon_layers_moe::{
+    Best, ByParts, Fused, Lists, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu,
+};
 
 type Routed = <Preset<Dense> as Parts>::Experts;
 type Store = OnDemand<Backend, SourceReader<Routed, Weights>>;
@@ -328,6 +330,165 @@ fn a_prompt_matches_decoding_it_token_by_token() {
             decode(&model, &mut pieces, &[7, 8])
         );
     }
+}
+
+/// Layers all of whose experts are loaded go on without the host, with the same bytes, for prompts and decoded tokens. Others stop.
+#[test]
+fn layers_whose_experts_stay_go_on() {
+    type Finding = Glm5<Backend, Preset<Dense>, Resident<Backend>, Lists<Backend, Routed>>;
+    fn exact<A: ExactOn<Backend>>(_: &A) {}
+    let backend = Backend::new();
+    let run = |model: &Finding, shape, sequence: &mut Seq, tokens: &[u32]| {
+        let queue = backend.new_queue().unwrap();
+        let plan = Finding::plan(model.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
+        let mut values = Bindings::new(&plan);
+        let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let input = Bound::Buffer(Buffer::from_bytes(bytes));
+        values.bind(plan.inputs()[0], input).unwrap();
+        let mut step = Step::new(&queue);
+        step.stage(sequence, tokens.len()).unwrap();
+        let (cuts, lands) = model.cuts(&plan);
+        let mut landed = lands.iter();
+        let lowerer = (Arch(model),);
+        step.encode_segmented(
+            &queue,
+            &plan,
+            &lowerer,
+            &mut values,
+            &[&*sequence],
+            &cuts,
+            |done, values| model.land(done, landed.next().unwrap(), values),
+        )
+        .unwrap();
+        let running = step.submit(&queue).unwrap();
+        running.finish(&mut [sequence], &[tokens.len()]).unwrap();
+        let logits = plan.stages().last().unwrap().outputs[0];
+        let layers: Vec<_> = lands.iter().map(|land| land.layer).collect();
+        (layers, values.buffer(logits).unwrap().to_bytes())
+    };
+    for t in [DType::F32, DType::BF16] {
+        let slow = model(t);
+        // All experts; all of the first layer's; and one of those is missing.
+        for (first, second, stops) in [(5, 5, &[][..]), (5, 4, &[2]), (4, 5, &[1]), (4, 4, &[1, 2])]
+        {
+            let config = config(t);
+            let catalog = catalog_of(&config);
+            let reader = SourceReader::new(Arc::clone(&catalog), Weights::new());
+            let keys = [(1, first), (2, second)].into_iter();
+            let keys =
+                keys.flat_map(|(layer, n)| (0..n).map(move |expert| ExpertKey { layer, expert }));
+            let store = Resident::load(&backend, &reader, keys).unwrap();
+            let shared = Arc::new(backend);
+            let coverage = Coverage::default();
+            let fast: Finding = Glm5::load(
+                shared,
+                config,
+                &Dense,
+                &Weights::new(),
+                catalog,
+                store,
+                &coverage,
+            )
+            .unwrap()
+            .with_routed(Lists::new)
+            .unwrap();
+            exact(&fast);
+            if !stops.is_empty() {
+                let shape = StepShape::Decode { sequences: 1 };
+                let plan =
+                    Finding::plan(fast.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
+                let layers: Vec<_> = fast.cuts(&plan).1.iter().map(|land| land.layer).collect();
+                assert_eq!(layers, stops);
+                continue;
+            }
+            let (mut a, mut b) = (Sequence::new(fast.state().unwrap()), sequence(&slow));
+            let shape = StepShape::Prefill { tokens: 6 };
+            let (landed, got) = run(&fast, shape, &mut a, &TOKENS[..6]);
+            let (want, _) = step(&slow, shape, &TOKENS[..6], &mut [&mut b], &[6], &[6]).unwrap();
+            assert_eq!((landed, got), (Vec::new(), want), "{t:?}");
+            for token in &TOKENS[6..] {
+                let shape = StepShape::Decode { sequences: 1 };
+                let (_, got) = run(&fast, shape, &mut a, &[*token]);
+                assert_eq!(got, decode(&slow, &mut b, &[*token]), "{t:?}");
+            }
+        }
+    }
+}
+
+/// Some layers go on and others stop, in one step.
+#[test]
+fn layers_that_stop_and_those_that_go_on_mix() {
+    type Finding = Glm5<Backend, Preset<Dense>, First, Lists<Backend, Routed>>;
+
+    /// The first layer's experts stay; the others' come by request.
+    struct First(Store, Resident<Backend>);
+
+    impl rheon_core::ExpertStore<Backend> for First {
+        fn request(
+            &self,
+            layer: u16,
+            ids: &[u16],
+            prio: rheon_core::Priority,
+        ) -> Result<Vec<rheon_core::Lease<Backend>>> {
+            assert_eq!(layer, 2, "the first layer's are never asked for");
+            self.0.request(layer, ids, prio)
+        }
+
+        fn stay(&self, layer: u16) -> Result<Vec<rheon_core::Lease<Backend>>> {
+            self.1.stay(layer)
+        }
+    }
+
+    let backend = Backend::new();
+    let config = config(DType::BF16);
+    let catalog = catalog_of(&config);
+    let reader = SourceReader::new(Arc::clone(&catalog), Weights::new());
+    let keys = (0..EXPERTS).map(|expert| ExpertKey { layer: 1, expert });
+    let store = First(experts(), Resident::load(&backend, &reader, keys).unwrap());
+    let shared = Arc::new(backend);
+    let coverage = Coverage::default();
+    let model: Finding = Glm5::load(
+        shared,
+        config,
+        &Dense,
+        &Weights::new(),
+        catalog,
+        store,
+        &coverage,
+    )
+    .unwrap()
+    .with_routed(Lists::new)
+    .unwrap();
+    let queue = backend.new_queue().unwrap();
+    let shape = StepShape::Prefill { tokens: 9 };
+    let plan = Finding::plan(model.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
+    let mut values = Bindings::new(&plan);
+    let bytes = TOKENS.iter().flat_map(|t| t.to_le_bytes()).collect();
+    let input = Bound::Buffer(Buffer::from_bytes(bytes));
+    values.bind(plan.inputs()[0], input).unwrap();
+    let mut sequence = Sequence::new(model.state().unwrap());
+    let mut pass = Step::new(&queue);
+    pass.stage(&mut sequence, 9).unwrap();
+    let (cuts, lands) = model.cuts(&plan);
+    assert_matches!(cuts[..], [Cut::Submit(_), Cut::Land(_)]);
+    let mut landed = lands.iter();
+    pass.encode_segmented(
+        &queue,
+        &plan,
+        &(Arch(&model),),
+        &mut values,
+        &[&sequence],
+        &cuts,
+        |done, values| model.land(done, landed.next().unwrap(), values),
+    )
+    .unwrap();
+    let running = pass.submit(&queue).unwrap();
+    running.finish(&mut [&mut sequence], &[9]).unwrap();
+    let logits = plan.stages().last().unwrap().outputs[0];
+    let slow = self::model(DType::BF16);
+    let mut other = self::sequence(&slow);
+    let (want, _) = step(&slow, shape, &TOKENS, &mut [&mut other], &[9], &[9]).unwrap();
+    assert_eq!(values.buffer(logits).unwrap().to_bytes(), want);
 }
 
 /// The model's own parts, but experts and routing step by step.
