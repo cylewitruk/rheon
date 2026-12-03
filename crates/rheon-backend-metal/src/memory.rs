@@ -3,7 +3,10 @@
 use std::{
     ops::Range,
     ptr, slice,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -29,7 +32,7 @@ pub struct Allocation {
     freed: Arc<Freed<Raw>>,
     ready: Arc<Ready>,
     /// Whether it is among those.
-    is_ready: Mutex<bool>,
+    is_ready: AtomicBool,
 }
 
 impl Allocation {
@@ -54,7 +57,7 @@ impl Allocation {
             access: Access::default(),
             freed: Arc::clone(&backend.freed),
             ready: Arc::clone(&backend.ready),
-            is_ready: Mutex::default(),
+            is_ready: AtomicBool::default(),
         };
         let start = allocation.raw.0.contents().cast::<u8>();
         // SAFETY: shared memory of `padded` bytes, which no one else has yet.
@@ -90,18 +93,13 @@ impl Allocation {
         &self.raw.0
     }
 
-    /// Keeps the buffer ready for the GPU, or no longer.
-    pub fn keep_ready(&self, ready: bool) {
-        let mut is_ready = self.is_ready.lock().unwrap_or_else(PoisonError::into_inner);
-        if ready == *is_ready {
-            return;
-        }
-        if ready {
-            self.ready.add(&self.raw.0);
-        } else {
-            self.ready.remove(&self.raw.0);
-        }
-        *is_ready = ready;
+    /// Keeps the buffers of one backend, whose [`Ready`] it is, ready for the GPU, or no longer.
+    pub fn keep_ready<'a>(ready: &Ready, changes: impl Iterator<Item = (&'a Self, bool)>) {
+        let changes: Vec<_> = changes
+            .filter(|(of, wanted)| of.is_ready.swap(*wanted, Ordering::AcqRel) != *wanted)
+            .map(|(of, wanted)| (of.metal(), wanted))
+            .collect();
+        ready.change(&changes);
     }
 
     /// Where the GPU has the buffer, for launches that [reach](crate::dispatch::Arguments::reached) it.
@@ -144,7 +142,7 @@ impl Allocation {
 /// Neither a handle nor a [`Grant`] is left, so nothing uses the memory any more.
 impl Drop for Allocation {
     fn drop(&mut self) {
-        self.keep_ready(false);
+        Self::keep_ready(&self.ready, [(&*self, false)].into_iter());
         let cost = self.raw.0.allocatedSize();
         self.freed.keep(self.padded(), cost, self.raw.clone());
     }
@@ -400,18 +398,19 @@ mod tests {
         let count = || backend.ready.count();
         let [one, two] = [64, 64].map(|len| Allocation::new(&backend, len).unwrap());
         assert_eq!(count(), 0);
-        one.keep_ready(true);
-        one.keep_ready(true);
-        two.keep_ready(true);
+        let keep = |changes: &[(&Allocation, bool)]| {
+            Allocation::keep_ready(&backend.ready, changes.iter().copied());
+        };
+        keep(&[(&one, true), (&one, true), (&two, true)]);
         assert_eq!(count(), 2);
-        two.keep_ready(false);
-        two.keep_ready(false);
+        keep(&[(&one, true), (&two, false)]);
+        keep(&[(&two, false)]);
         assert_eq!(count(), 1);
         drop(one);
         assert_eq!(count(), 0);
         let again = Allocation::new(&backend, 64).unwrap();
         assert_eq!(count(), 0);
-        again.keep_ready(true);
+        keep(&[(&again, true)]);
         assert_eq!(count(), 1);
     }
 

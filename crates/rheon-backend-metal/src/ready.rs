@@ -10,10 +10,8 @@ use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBuffer, MTLCommandQueue, MTLDevice, MTLResidencySet, MTLResidencySetDescriptor,
 };
-use rheon_core::{Error, Result};
-
-/// Buffers that Metal keeps ready for the queues they are [told](Ready::tell) to. The system may still put them off. Without macOS 15,
-/// none are.
+/// Buffers that Metal keeps ready for the queues they are [told](Ready::tell) to. The system may still put them off. Where there is no
+/// such set, none are.
 pub struct Ready(Option<Mutex<Set>>);
 
 struct Set(Retained<ProtocolObject<dyn MTLResidencySet>>);
@@ -29,16 +27,14 @@ impl fmt::Debug for Ready {
 
 impl Ready {
     /// None yet.
-    pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
+    pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Self {
         if !available!(macos = 15.0) {
-            return Ok(Self(None));
+            return Self(None);
         }
         let wanted = MTLResidencySetDescriptor::new();
         wanted.setLabel(Some(&NSString::from_str("rheon")));
-        let set = device
-            .newResidencySetWithDescriptor_error(&wanted)
-            .map_err(|e| Error::Backend(e.localizedDescription().to_string()))?;
-        Ok(Self(Some(Mutex::new(Set(set)))))
+        let set = device.newResidencySetWithDescriptor_error(&wanted).ok();
+        Self(set.map(|set| Mutex::new(Set(set))))
     }
 
     fn set(&self) -> Option<MutexGuard<'_, Set>> {
@@ -53,20 +49,21 @@ impl Ready {
         }
     }
 
-    /// Keeps `buffer` ready until it is [let go](Self::remove).
-    pub fn add(&self, buffer: &ProtocolObject<dyn MTLBuffer>) {
-        if let Some(set) = self.set() {
-            set.0.addAllocation(ProtocolObject::from_ref(buffer));
-            set.0.commit();
-            set.0.requestResidency();
+    /// Keeps buffers ready from now on, or lets them go: each with whether.
+    pub fn change(&self, changes: &[(&ProtocolObject<dyn MTLBuffer>, bool)]) {
+        let Some(set) = self.set().filter(|_| !changes.is_empty()) else {
+            return;
+        };
+        // What goes makes room first.
+        for (buffer, _) in changes.iter().filter(|(_, ready)| !ready) {
+            set.0.removeAllocation(ProtocolObject::from_ref(*buffer));
         }
-    }
-
-    /// Lets `buffer` go.
-    pub fn remove(&self, buffer: &ProtocolObject<dyn MTLBuffer>) {
-        if let Some(set) = self.set() {
-            set.0.removeAllocation(ProtocolObject::from_ref(buffer));
-            set.0.commit();
+        for (buffer, _) in changes.iter().filter(|(_, ready)| *ready) {
+            set.0.addAllocation(ProtocolObject::from_ref(*buffer));
+        }
+        set.0.commit();
+        if changes.iter().any(|(_, ready)| *ready) {
+            set.0.requestResidency();
         }
     }
 

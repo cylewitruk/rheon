@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     ops::Range,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use rheon_core::{
@@ -80,25 +80,50 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
 
     /// Whether a slot holds `key` or is loading it.
     pub fn is_reserved(&self, key: ExpertKey) -> bool {
-        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        slots.serving(key).is_some()
+        self.lock().serving(key).is_some()
     }
 
-    /// Whether the memory of the slot that holds `key`, or is loading it, is kept ready.
+    /// Whether the store has asked for the memory of the slot that holds `key`, or is loading it, to be kept ready.
     pub fn is_ready(&self, key: ExpertKey) -> bool {
-        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let slots = self.lock();
         slots.serving(key).is_some_and(|at| slots.ready[at])
     }
 
+    /// For how many slots it has.
+    pub fn ready_slots(&self) -> usize {
+        self.lock().ready.iter().filter(|ready| **ready).count()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Pool<B, K>> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Pins the experts `ids` of `layer`, in that order, and returns the loads still to be done.
-    fn reserve(&self, layer: u16, ids: &[u16]) -> Result<Reserved<B>> {
+    fn reserve(&self, layer: u16, ids: &[u16], priority: Priority) -> Result<Reserved<B>> {
         // What can fail for an expert that doesn't exist fails before anything is reserved.
         let mut wanted = BTreeMap::new();
         for &expert in ids {
             let key = ExpertKey { layer, expert };
             wanted.insert(key, self.reader.parts(key)?);
         }
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slots = self.lock();
+        let reserved = self.place(&mut slots, layer, ids, wanted, priority);
+        if reserved.is_err() {
+            // Slots may hold what they didn't, and nothing that is loaded.
+            slots.update_ready(&self.backend);
+        }
+        reserved
+    }
+
+    /// The same in locked slots. On failure, the loads that were started are abandoned.
+    fn place(
+        &self,
+        slots: &mut Pool<B, K>,
+        layer: u16,
+        ids: &[u16],
+        wanted: BTreeMap<ExpertKey, Vec<Range<usize>>>,
+        priority: Priority,
+    ) -> Result<Reserved<B>> {
         let mut placed = BTreeMap::new();
         let mut pins = Vec::new();
         for &key in wanted.keys() {
@@ -112,7 +137,6 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
             if placed.contains_key(&key) {
                 continue;
             }
-            // If there is no slot, the reservations so far are dropped: their loads are abandoned.
             let at = slots.next_free().ok_or(Error::Pinned)?;
             let fill = Slot::assign(&mut slots.slots[at], key, &self.backend)?;
             placed.insert(key, at);
@@ -123,13 +147,8 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
             .map(|&expert| Slot::lease(&slots.slots[placed[&ExpertKey { layer, expert }]]))
             .collect::<Result<_>>()?;
         let asked: Vec<_> = placed.keys().map(|key| key.expert).collect();
-        if slots.rule.used(layer, &asked) {
-            let all = 0..slots.slots.len();
-            all.for_each(|at| slots.update_ready(at, &self.backend));
-        } else {
-            for load in &loads {
-                slots.update_ready(placed[&load.fill.key()], &self.backend);
-            }
+        if slots.rule.used(layer, &asked, priority) || !loads.is_empty() {
+            slots.update_ready(&self.backend);
         }
         Ok((leases, loads))
     }
@@ -178,22 +197,36 @@ impl<B: Backend, K: Keep> Pool<B, K> {
         places.get(dropped).or(places.first()).copied()
     }
 
-    /// Keeps a slot ready, or no longer, as the rule says of what it holds. It's a hint, so nothing depends on whether that works.
-    fn update_ready(&mut self, at: usize, backend: &B) {
-        let slot = &self.slots[at];
-        let ready = slot.key().is_some_and(|key| self.rule.is_ready(key));
-        if ready != self.ready[at] && slot.keep_ready(backend, ready).is_ok() {
-            self.ready[at] = ready;
+    /// Asks for slots to be kept ready, or no longer, as the rule says of what they hold or load.
+    fn update_ready(&mut self, backend: &B) {
+        let mut changes = Vec::new();
+        for (slot, ready) in self.slots.iter().zip(&mut self.ready) {
+            let wanted = match slot.status() {
+                SlotStatus::Loading(key) | SlotStatus::Resident(key) => self.rule.is_ready(key),
+                SlotStatus::Free | SlotStatus::Failed(_) => false,
+            };
+            if wanted != *ready {
+                *ready = wanted;
+                changes.push((slot, wanted));
+            }
+        }
+        if !changes.is_empty() {
+            Slot::keep_ready(backend, &changes);
         }
     }
 }
 
 impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
-    fn request(&self, layer: u16, ids: &[u16], _prio: Priority) -> Result<Vec<Lease<B>>> {
-        let (leases, loads) = self.reserve(layer, ids)?;
+    fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>> {
+        let (leases, loads) = self.reserve(layer, ids, prio)?;
+        let mut failed = false;
         for load in loads {
             let outcome = self.read(&load);
+            failed |= outcome.is_err();
             load.fill.finish(outcome);
+        }
+        if failed {
+            self.lock().update_ready(&self.backend);
         }
         Ok(leases)
     }

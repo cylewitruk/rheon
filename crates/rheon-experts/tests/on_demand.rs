@@ -20,7 +20,7 @@ use rheon_core::{
     TensorSource, TensorView,
 };
 use rheon_experts::{
-    Keep, MemoryReader, Most, OnDemand, Popular, Popularity, Reader, Recent, SourceReader,
+    Fading, Keep, MemoryReader, Most, OnDemand, Popular, Popularity, Reader, Recent, SourceReader,
 };
 
 const fn key(expert: u16) -> ExpertKey {
@@ -144,7 +144,7 @@ fn the_least_recently_used_expert_is_evicted() {
 fn popular(slots: u32) -> (Fake, OnDemand<Backend, Fake, Popular>) {
     let by = Popularity {
         most: Most::Experts(2),
-        half_life: 100.0,
+        fading: Fading::once(100.0),
         every: 3,
         margin: 1.0,
         ready: true,
@@ -217,6 +217,47 @@ fn popular_experts_are_ready_while_they_are_loaded() {
     // It is again once it's back.
     ask(&store, &[2]);
     assert_eq!(ready(&store), [true, true, false, false]);
+}
+
+/// A slot whose load fails isn't ready, also while its lease lives and another slot loads the same expert.
+#[test]
+fn failed_loads_are_not_ready() {
+    let (fake, store) = popular(3);
+    for _ in 0..3 {
+        ask(&store, &[1]);
+    }
+    for expert in [2, 3, 4] {
+        ask(&store, &[expert]);
+    }
+    ask(&store, &[2, 3, 4]);
+    assert!(!store.is_reserved(key(1)));
+    fake.0.fail.store(true, Ordering::SeqCst);
+    let failed = store.request(0, &[1], Priority::Demand).unwrap();
+    failed[0].loaded().wait_host().unwrap_err();
+    let before = store.ready_slots();
+    fake.0.fail.store(false, Ordering::SeqCst);
+    ask(&store, &[1]);
+    assert!(store.is_ready(key(1)));
+    assert_eq!(store.ready_slots(), before + 1);
+}
+
+/// A request that finds no room leaves no slot ready that it took.
+#[test]
+fn requests_that_fail_leave_nothing_ready() {
+    let (_, store) = popular(3);
+    for _ in 0..3 {
+        ask(&store, &[1, 2]);
+    }
+    assert_eq!(store.ready_slots(), 2);
+    let held = store.request(0, &[1], Priority::Demand).unwrap();
+    // Room for two more: both others are taken, then there is none.
+    let got = store.request(0, &[4, 5, 6], Priority::Demand);
+    assert_matches!(got, Err(Error::Pinned));
+    assert_eq!(store.ready_slots(), 1);
+    assert!(store.is_ready(key(1)));
+    drop(held);
+    ask(&store, &[1, 2]);
+    assert_eq!(store.ready_slots(), 2);
 }
 
 #[test]

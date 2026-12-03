@@ -87,7 +87,7 @@ impl Backend {
             .ok_or_else(|| Error::Backend("no Metal device".into()))?;
         Ok(Self {
             kernels: Arc::new(Kernels::new(device.clone())),
-            ready: Arc::new(Ready::new(&device)?),
+            ready: Arc::new(Ready::new(&device)),
             device,
             freed: Arc::default(),
         })
@@ -126,9 +126,11 @@ impl backend::Backend for Backend {
         queue::spawn(&self.device, &self.ready)
     }
 
-    fn keep_ready(&self, buffer: &Buffer, ready: bool) -> Result<()> {
-        buffer.0.keep_ready(ready);
-        Ok(())
+    fn keep_ready(&self, changes: &[(&Buffer, bool)]) {
+        Allocation::keep_ready(
+            &self.ready,
+            changes.iter().map(|(b, ready)| (&*b.0, *ready)),
+        );
     }
 
     fn host_completion(&self) -> Result<(Signal, Completion)> {
