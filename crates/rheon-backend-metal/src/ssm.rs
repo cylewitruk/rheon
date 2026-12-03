@@ -1,6 +1,6 @@
 //! Delta attention.
 
-use rheon_core::{Dense, Result, TensorDesc, backend::Backend as _};
+use rheon_core::{Dense, Error, Profile, Result, TensorDesc, backend::Backend as _};
 use rheon_layers_base::Linear;
 use rheon_layers_ssm::{
     DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
@@ -124,6 +124,9 @@ where
         let dtype = params.dtype;
         Scalar::new(dtype)?;
         let rows = check_delta(params, weights, x, sequences, out)?;
+        if arithmetic.profile == Profile::Native {
+            return Err(Error::Unsupported("native delta attention on Metal"));
+        }
         let w = weights;
         for matrix in [&w.q, &w.k, &w.v, &w.f_a, &w.f_b, &w.g_a, &w.g_b, &w.b, &w.o] {
             Q::check(matrix)?;

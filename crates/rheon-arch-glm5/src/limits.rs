@@ -126,6 +126,7 @@ impl<'a> Choices<'a> {
         let (hidden, p) = (self.config.hidden, &self.config.latent);
         let (heads, dim) = p.index.map_or((0, 0), |i| (i.heads, i.dim));
         LatentArithmetic {
+            profile: self.config.profile,
             q_a: self.forward(rank, hidden),
             q_b: self.forward(p.heads * p.query, rank),
             kv_a: self.forward(p.latent, hidden),
@@ -149,6 +150,7 @@ impl<'a> Choices<'a> {
         let width = p.width();
         let inputs = self.forward(3 * width + f + g + p.heads, hidden);
         DeltaArithmetic {
+            profile: self.config.profile,
             q: inputs,
             k: inputs,
             v: inputs,

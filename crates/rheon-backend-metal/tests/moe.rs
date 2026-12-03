@@ -18,8 +18,8 @@ use rheon_experts::{MemoryReader, OnDemand};
 use rheon_layers_base::Linear;
 use rheon_layers_ffn::{FeedForward, SwigluActivation as _, SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
-    ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouter as _, PickRows, RouterParams,
-    RouterWeights, pick_order, request, swiglu_shapes,
+    ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouter as _, Normalize, PickRows,
+    RouterParams, RouterWeights, pick_order, request, swiglu_shapes,
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
@@ -1118,7 +1118,11 @@ fn router(
         hidden,
         experts,
         top,
-        normalize,
+        normalize: if normalize {
+            Normalize::Several
+        } else {
+            Normalize::Never
+        },
         scale,
         order: CombineOrder::ExpertId,
     };
@@ -1267,7 +1271,7 @@ fn scores_that_are_not_numbers_are_last() {
             hidden: 1,
             experts: bias.len(),
             top: ids.len(),
-            normalize: false,
+            normalize: Normalize::Never,
             scale: 1.0,
             order: CombineOrder::ExpertId,
         };
@@ -1315,7 +1319,7 @@ fn ties_go_to_the_lower_expert() {
             hidden: 2,
             experts,
             top: 4,
-            normalize: true,
+            normalize: Normalize::Several,
             scale: 1.0,
             order: CombineOrder::ExpertId,
         };
@@ -1417,7 +1421,7 @@ fn scores_of_zero_give_weights_of_zero() {
         hidden: 1,
         experts: 5,
         top: 3,
-        normalize: true,
+        normalize: Normalize::Several,
         scale: 1.0,
         order: CombineOrder::ExpertId,
     };

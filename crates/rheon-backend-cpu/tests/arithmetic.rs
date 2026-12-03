@@ -10,7 +10,8 @@ use std::assert_matches;
 use common::{bits, buffer, empty, matrix, read, run, values};
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
-    Backend as _, Completion as _, DType, Error, Queue as _, Result, TensorDesc, TensorView,
+    Backend as _, Completion as _, DType, Error, Profile, Queue as _, Result, TensorDesc,
+    TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
 use rheon_layers_attn::{
@@ -139,6 +140,7 @@ fn delta_weights(scales: DType, copied: Option<usize>) -> DeltaWeights<Matrix, B
 
 fn delta_arithmetic(rounded: Option<usize>) -> DeltaArithmetic {
     DeltaArithmetic {
+        profile: Profile::Replay,
         q: choice(0, rounded),
         k: choice(1, rounded),
         v: choice(2, rounded),
@@ -248,6 +250,7 @@ fn latent_weights(scales: DType, copied: Option<usize>) -> LatentWeights<Matrix,
 
 fn latent_arithmetic(rounded: Option<usize>) -> LatentArithmetic {
     LatentArithmetic {
+        profile: Profile::Replay,
         q_a: choice(0, rounded),
         q_b: choice(1, rounded),
         kv_a: choice(2, rounded),

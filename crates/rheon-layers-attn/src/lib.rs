@@ -12,9 +12,12 @@
 //! With a pooled index, each position also stores an index key `T(LayerNorm(index key · x))` and a gate
 //! `T(gate · x)`. When a block of `p` positions completes, its pooled key is the softmax over the block (gate plus a
 //! learned offset per position, each channel on its own) of its index keys, rounded to `T`. A block's score for a row
-//! is `Σ_h T(w_h · relu(T(q_h · pooled)))`, where `w = T(T(weight · x) · T((heads · dim)^-1/2))` and `relu` keeps NaN. Heads are added in
-//! lanes, 8 (or all, if fewer) under 32 heads and 32 from there: lane `l` adds every 8th (or 32nd) head from `l` on, each sum rounded to `T`.
-//! Then 8 lanes are added one after another, rounded each time, and 32 as one sum in `f32`, neighbours first, rounded once.
+//! is the sum over its heads of a weight times `relu(q_h · pooled)`, and `relu` keeps NaN:
+//!
+//! - [`Profile::Native`] calculates it in `f32`: `Σ_h (T(weight · x)_h · heads^-1/2) · relu((q_h · pooled) · dim^-1/2)`, heads in order.
+//! - [`Profile::Replay`] rounds: `Σ_h T(w_h · relu(T(q_h · pooled)))`, where `w = T(T(weight · x) · T((heads · dim)^-1/2))`. Heads are added in
+//!   lanes, 8 (or all, if fewer) under 32 heads and 32 from there: lane `l` adds every 8th (or 32nd) head from `l` on, each sum rounded to `T`.
+//!   Then 8 lanes are added one after another, rounded each time, and 32 as one sum in `f32`, neighbours first, rounded once.
 //!
 //! The row reads its best `topk / p` complete blocks, best first and each block's positions in order, then the positions of
 //! its unfinished block if the index says so. A better block has a higher score, or the same score and a lower position; NaN is worst.
@@ -22,7 +25,8 @@
 #![forbid(unsafe_code)]
 
 use rheon_core::{
-    Backend, DType, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc, WeightArithmetic,
+    Backend, DType, DeviceBuffer as _, Error, Profile, QuantFormat, Result, TensorDesc,
+    WeightArithmetic,
 };
 use rheon_layers_base::Linear;
 
@@ -80,12 +84,17 @@ pub struct PooledIndex {
 }
 
 impl PooledIndex {
+    /// What [`Profile::Native`] scales head weights and scores by: `heads^-1/2` and `dim^-1/2`.
+    pub fn scales(&self) -> [f32; 2] {
+        [self.heads, self.dim].map(|n| reciprocal_root(&[n]))
+    }
+
     /// Descriptor of `n` index keys, gates or pooled keys.
     pub fn keys(&self, dtype: DType, n: usize) -> TensorDesc {
         TensorDesc::new(dtype, [n, self.dim])
     }
 
-    /// What head weights are scaled by, `(heads · dim)^-1/2`, before it is rounded to `T`.
+    /// What [`Profile::Replay`] scales head weights by, `(heads · dim)^-1/2`, before it is rounded to `T`.
     pub fn scale(&self) -> f32 {
         reciprocal_root(&[self.heads, self.dim])
     }
@@ -138,10 +147,12 @@ pub struct IndexWeights<M, B: Backend> {
     pub offsets: B::Buffer,
 }
 
-/// Which weights each product of a latent-attention layer uses, named as in [`LatentWeights`] and [`IndexWeights`]. One
+/// Where a latent-attention layer rounds, and which weights each product uses, named as in [`LatentWeights`] and [`IndexWeights`]. One
 /// choice serves all heads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LatentArithmetic {
+    /// How the index scores blocks. `Native` also asks for [`Rounding::Once`] in every chunk.
+    pub profile: Profile,
     /// Query down.
     pub q_a: WeightArithmetic,
     /// Query up.
@@ -361,6 +372,20 @@ pub fn check_latent<M, B: Backend>(
         )));
     }
     Ok(rows)
+}
+
+/// Checks that every chunk rounds as `profile` asks for.
+pub fn check_rounding<B: Backend>(
+    profile: Profile,
+    sequences: &[LatentState<'_, B>],
+) -> Result<()> {
+    let mut chunks = sequences.iter().flat_map(|s| &s.chunks);
+    if profile == Profile::Native && chunks.any(|c| c.rounding != Rounding::Once) {
+        return Err(Error::InvalidConfig(
+            "native attention that rounds in stages".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Latent attention with weights in format `Q`.

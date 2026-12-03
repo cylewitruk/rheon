@@ -2,7 +2,7 @@
 
 use rheon_arch_glm5::{Choices, Config, ExpertLimits, ProductLimits};
 use rheon_core::{
-    RecordArithmetic,
+    Profile, RecordArithmetic,
     WeightArithmetic::{self, Rounded, Stored},
     ir::StepShape,
 };
@@ -27,7 +27,7 @@ fn limits() -> ProductLimits {
 fn config(limits: ProductLimits) -> Config {
     let document = r#"{
         "hidden_size": 4096, "num_hidden_layers": 2, "vocab_size": 100, "rms_norm_eps": 1e-5,
-        "layer_types": ["linear_attention", "sparse_attention"], "mlp_layer_types": ["dense", "sparse"],
+        "layer_types": ["linear_attention", "deepseek_sparse_attention"], "mlp_layer_types": ["dense", "sparse"],
         "num_attention_heads": 64, "kv_lora_rank": 512, "qk_nope_head_dim": 256, "v_head_dim": 256,
         "index_n_heads": 32, "index_head_dim": 128, "index_topk": 2048,
         "linear_attn_config": {"num_heads": 64, "head_dim": 128, "short_conv_kernel_size": 4},
@@ -130,6 +130,7 @@ fn a_long_chunk_rounds_everything_but_the_head_and_few_picks() {
     assert_eq!(
         choices.latent(1536),
         LatentArithmetic {
+            profile: Profile::Replay,
             q_a: Rounded,
             q_b: Rounded,
             kv_a: Rounded,
@@ -145,6 +146,7 @@ fn a_long_chunk_rounds_everything_but_the_head_and_few_picks() {
     assert_eq!(
         choices.delta(128, 128),
         DeltaArithmetic {
+            profile: Profile::Replay,
             q: Rounded,
             k: Rounded,
             v: Rounded,

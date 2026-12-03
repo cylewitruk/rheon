@@ -3,8 +3,8 @@
 use std::{ops::Range, sync::Arc};
 
 use rheon_core::{
-    Batch as _, DType, Dense, DeviceBuffer as _, QuantFormat, RecordArithmetic, RecordLayout,
-    Result, Routing, TensorDesc, backend::Backend as _,
+    Batch as _, DType, Dense, DeviceBuffer as _, Error, QuantFormat, RecordArithmetic,
+    RecordLayout, Result, Routing, TensorDesc, backend::Backend as _,
 };
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
@@ -48,6 +48,9 @@ impl MoeRouter for Backend {
     ) -> Result<()> {
         let scalar = Scalar::new(params.dtype)?;
         let rows = check_router(params, weights, x, out)?;
+        if params.top == 1 && params.normalizes() {
+            return Err(Error::Unsupported("a single pick divided by its weight"));
+        }
         let (hidden, experts) = (params.hidden, params.experts);
         let size = Size {
             rows,
@@ -61,12 +64,11 @@ impl MoeRouter for Backend {
             Scalar::F32 => None,
             Scalar::Bf16 => Some(self.alloc(&TensorDesc::new(DType::F32, [rows, hidden]))?),
         };
-        let normalized = params.normalize && params.top > 1;
         let pick = Launch {
             kernel: Kernel::new(
                 Family::Moe,
                 "route",
-                &[if normalized { "0" } else { "1" }.into()],
+                &[if params.normalizes() { "0" } else { "1" }.into()],
             ),
             grid: Grid::Groups([rows, 1, 1]),
             group: [32, 1, 1],
@@ -302,7 +304,7 @@ mod tests {
         Backend as _, CombineOrder, Completion as _, DenseLayout, Error, ExpertKey, PickId,
         Queue as _, RouteRow, Slot, TensorView,
     };
-    use rheon_layers_moe::swiglu_shapes;
+    use rheon_layers_moe::{Normalize, swiglu_shapes};
     use rheon_weights_safetensors::Safetensors;
 
     use crate::{buffer, queue::Step};
@@ -348,7 +350,7 @@ mod tests {
                 hidden: 4,
                 experts: 5,
                 top: 2,
-                normalize: true,
+                normalize: Normalize::Several,
                 scale: 1.0,
                 order: CombineOrder::default(),
             };
