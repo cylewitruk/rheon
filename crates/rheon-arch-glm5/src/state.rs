@@ -18,6 +18,8 @@ use crate::{AttentionKind, Config};
 #[derive(Debug)]
 struct Segment<B: Backend> {
     buffer: Arc<B::Buffer>,
+    /// The first one kept.
+    start: usize,
     rows: usize,
 }
 
@@ -25,6 +27,7 @@ impl<B: Backend> Segment<B> {
     fn new(buffer: B::Buffer, rows: usize) -> Self {
         Self {
             buffer: Arc::new(buffer),
+            start: 0,
             rows,
         }
     }
@@ -34,6 +37,7 @@ impl<B: Backend> Clone for Segment<B> {
     fn clone(&self) -> Self {
         Self {
             buffer: Arc::clone(&self.buffer),
+            start: self.start,
             rows: self.rows,
         }
     }
@@ -227,12 +231,25 @@ fn index(config: &Config) -> Result<PooledIndex> {
         .ok_or_else(|| Error::InvalidConfig("latent attention without an index".into()))
 }
 
+/// Keeps the last `rows` rows.
+fn keep_last<B: Backend>(segments: &mut Vec<Segment<B>>, rows: usize) {
+    let all: usize = segments.iter().map(|s| s.rows).sum();
+    let mut dropped = all.saturating_sub(rows);
+    segments.retain_mut(|segment| {
+        let some = dropped.min(segment.rows);
+        dropped -= some;
+        segment.start += some;
+        segment.rows -= some;
+        segment.rows > 0
+    });
+}
+
 fn cached<B: Backend>(segments: &[Segment<B>]) -> Vec<CacheRows<'_, B>> {
     segments
         .iter()
         .map(|s| CacheRows {
             buffer: &*s.buffer,
-            start: 0,
+            start: s.start,
             rows: s.rows,
         })
         .collect()
@@ -388,11 +405,14 @@ impl<B: Backend> SequenceState for State<B> {
                         keys.push(Segment::new(next_keys, accepted));
                         gates.push(Segment::new(next_gates, accepted));
                     }
-                    let completed = self
-                        .config
-                        .latent
-                        .index
-                        .map_or(0, |i| i.completed(self.position, accepted));
+                    let index = self.config.latent.index;
+                    let completed = index.map_or(0, |i| i.completed(self.position, accepted));
+                    if let Some(index) = index {
+                        // Only those of the unfinished block are read again.
+                        let begun = (self.position + accepted) % index.block;
+                        keep_last(keys, begun);
+                        keep_last(gates, begun);
+                    }
                     if let Some(next) = next_pooled.filter(|_| completed > 0) {
                         pooled.push(Segment::new(next, completed));
                     }

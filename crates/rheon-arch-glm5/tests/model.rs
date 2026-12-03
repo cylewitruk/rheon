@@ -869,6 +869,79 @@ impl Lower<Backend, State<Backend>> for Copying<'_> {
     }
 }
 
+/// Counts the index rows that the model is given of the layer that has an index, and the buffers that they're in.
+struct IndexRows<'a>(&'a Model, &'a RefCell<Vec<[usize; 2]>>);
+
+impl Lower<Backend, State<Backend>> for IndexRows<'_> {
+    fn owns(&self, block: &Block) -> bool {
+        self.0.owns(block)
+    }
+
+    fn states(&self, block: &Block) -> Vec<StateUse> {
+        self.0.states(block)
+    }
+
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, State<Backend>>) -> Result<()> {
+        if let Block::Attention { sublayer } = stage.block
+            && let LayerView::Latent { state, .. } = cx.sequences.held(sublayer / 2)?.remove(0)
+        {
+            let index = state.index.unwrap();
+            for rows in [&index.keys, &index.gates] {
+                let held = rows.iter().map(|r| r.rows).sum();
+                self.1.borrow_mut().push([held, rows.len()]);
+            }
+        }
+        self.0.lower(stage, cx)
+    }
+}
+
+/// Only the rows of the unfinished block, of two, are kept for the index, whether they came one by one or in a prompt.
+#[test]
+fn index_rows_of_finished_blocks_are_dropped() {
+    let model = model(DType::F32);
+    for (prompt, begun) in [(1, 1), (4, 0), (7, 1), (0, 1), (0, 0)] {
+        let mut sequence = sequence(&model);
+        if prompt > 0 {
+            let shape = StepShape::Prefill { tokens: prompt };
+            let tokens = &TOKENS[..prompt];
+            step(
+                &model,
+                shape,
+                tokens,
+                &mut [&mut sequence],
+                &[prompt],
+                &[prompt],
+            )
+            .unwrap();
+        } else {
+            decode(&model, &mut sequence, &TOKENS[..8 + begun]);
+        }
+        let queue = Backend::new().new_queue().unwrap();
+        let plan = plan(&model, StepShape::Decode { sequences: 1 });
+        let mut values = Bindings::new(&plan);
+        let token = Buffer::from_bytes(1_u32.to_le_bytes().to_vec());
+        values.bind(plan.inputs()[0], Bound::Buffer(token)).unwrap();
+        let mut step = Step::new(&queue);
+        step.stage(&mut sequence, 1).unwrap();
+        let counts = RefCell::default();
+        let counting = IndexRows(&model, &counts);
+        let boundaries = Model::boundaries(&plan);
+        let stages: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
+        let mut routes = boundaries.iter();
+        step.encode_segmented(
+            &queue,
+            &plan,
+            &(counting,),
+            &mut values,
+            &[&sequence],
+            &stages,
+            |at, values| model.land(at, routes.next().unwrap(), values),
+        )
+        .unwrap();
+        assert_eq!(*counts.borrow(), [[begun, begun]; 2], "{prompt} {begun}");
+    }
+}
+
 /// What `sequence` holds, layer by layer, seen by a step that is then dropped.
 fn held(model: &Model, sequence: &mut Seq) -> Vec<Vec<u8>> {
     let queue = Backend::new().new_queue().unwrap();
