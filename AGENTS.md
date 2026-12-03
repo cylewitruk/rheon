@@ -60,6 +60,4 @@ capabilities are worth building (from measured effects), outputs to replay, and 
   `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test --doc` (doctests hold the
   compile-fail checks).
 - Design changes go into `docs/design.md` first and are reviewed until clean before implementation.
-- Hardware runs need exclusive use of the hosts and links: coordinate first, verify the live path early, and abort
-  fast on a wrong one.
 - Commits: single-line conventional commits; pull requests are squash-merged. No AI attribution lines.
