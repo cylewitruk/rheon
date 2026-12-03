@@ -29,6 +29,8 @@ use rheon_core::{
 pub use rheon_core::host::{Completion, Signal};
 
 #[cfg(feature = "attn")]
+mod attend;
+#[cfg(feature = "attn")]
 mod attn;
 #[cfg(feature = "base")]
 mod base;
@@ -218,6 +220,8 @@ enum Command {
     Write { dst: Buffer, values: Vec<f32> },
     #[cfg(feature = "attn")]
     Attn(Box<attn::Op>),
+    #[cfg(feature = "attn")]
+    Attend(attend::Op),
     #[cfg(feature = "base")]
     Base(base::Op),
     #[cfg(feature = "ffn")]
@@ -240,6 +244,8 @@ impl Command {
             Self::Write { dst, values } => write_f32s(&dst.0, &values),
             #[cfg(feature = "attn")]
             Self::Attn(op) => op.run(),
+            #[cfg(feature = "attn")]
+            Self::Attend(op) => op.run(),
             #[cfg(feature = "base")]
             Self::Base(op) => op.run(),
             #[cfg(feature = "ffn")]

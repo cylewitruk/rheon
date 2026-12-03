@@ -1,0 +1,320 @@
+//! Settings against the model authors' code.
+
+use std::{collections::BTreeSet, fs, path::Path};
+
+use rheon_arch_llama::Config;
+use rheon_core::DType;
+use rheon_layers_attn::{Frequencies, Scaling};
+use rheon_settings::{Read, Result, strictly};
+use serde_json::{Map, Value, json};
+
+/// Settings that change what the model calculates.
+const READ: [&str; 26] = [
+    "attention_bias",
+    "attention_chunk_size",
+    "dtype",
+    "head_dim",
+    "hidden_act",
+    "hidden_size",
+    "intermediate_size",
+    "is_causal",
+    "layer_types",
+    "max_position_embeddings",
+    "mlp_bias",
+    "num_attention_heads",
+    "num_hidden_layers",
+    "num_key_value_heads",
+    "num_kv_shared_layers",
+    "original_max_position_embeddings",
+    "partial_rotary_factor",
+    "per_layer_config",
+    "rms_norm_eps",
+    "rope_parameters",
+    "rope_scaling",
+    "rope_theta",
+    "sliding_window",
+    "tie_word_embeddings",
+    "torch_dtype",
+    "vocab_size",
+];
+
+/// Settings that don't, with why.
+const WITHOUT_EFFECT: [(&str, &str); 24] = [
+    ("_commit_hash", "where it came from"),
+    ("architectures", "which class reads it"),
+    ("attention_dropout", "training"),
+    ("attn_implementation", "how it's calculated"),
+    ("bos_token_id", "the tokenizer's"),
+    ("chunk_size_feed_forward", "how it's calculated"),
+    ("eos_token_id", "when to stop"),
+    ("experts_implementation", "how it's calculated"),
+    ("id2label", "classifiers"),
+    ("initializer_range", "training"),
+    ("is_encoder_decoder", "other models"),
+    ("label2id", "classifiers"),
+    ("model_type", "which class reads it"),
+    ("name_or_path", "where it came from"),
+    ("num_labels", "classifiers"),
+    ("number_of_conv_states", "other models"),
+    ("output_attentions", "what is returned"),
+    ("output_hidden_states", "what is returned"),
+    ("pad_token_id", "training, and batches"),
+    ("pretraining_tp", "nothing reads it any more"),
+    ("problem_type", "classifiers"),
+    ("return_dict", "what is returned"),
+    ("transformers_version", "where it came from"),
+    ("use_cache", "how it's calculated"),
+];
+
+/// Settings of rotations that aren't built.
+const OTHER_ROTATIONS: [&str; 9] = [
+    "attention_factor",
+    "beta_fast",
+    "beta_slow",
+    "long_factor",
+    "mrope_section",
+    "mscale",
+    "mscale_all_dim",
+    "short_factor",
+    "truncate",
+];
+
+fn fixture() -> Value {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/settings.json");
+    serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+}
+
+fn read(document: &Value) -> Result<Config> {
+    strictly(document).map(|Read { settings, .. }| settings)
+}
+
+/// A small model's document, with `more`.
+fn with(more: &Value) -> Value {
+    let mut document =
+        json!({"hidden_size": 64, "num_attention_heads": 4, "intermediate_size": 96});
+    let table: &mut Map<_, _> = document.as_object_mut().unwrap();
+    table.extend(more.as_object().unwrap().clone());
+    document
+}
+
+fn refused(more: &Value) -> String {
+    read(&with(more)).unwrap_err().to_string()
+}
+
+fn names<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    names.into_iter().map(String::from).collect()
+}
+
+#[test]
+fn every_setting_of_the_authors_is_read_or_known_to_have_no_effect() {
+    let fixture = fixture();
+    let known = fixture["settings"].as_object().unwrap();
+    let Read { unread, .. } = strictly::<Config>(&fixture["settings"]).unwrap();
+    let without = names(WITHOUT_EFFECT.map(|(name, _)| name));
+    assert_eq!(names(unread.iter().map(|n| &**n)), without);
+    let all: BTreeSet<_> = names(READ).union(&without).cloned().collect();
+    assert_eq!(names(known.keys().map(|n| &**n)), all);
+    // What decides about tokens isn't the model's, and nothing here reads it.
+    let generation = fixture["generation"].as_array().unwrap();
+    let generation = names(generation.iter().map(|n| n.as_str().unwrap()));
+    assert!(generation.is_disjoint(&names(READ)));
+}
+
+#[test]
+fn every_setting_of_a_rotation_is_read_or_another_ones() {
+    let fixture = fixture();
+    let known: Vec<_> = fixture["rope"].as_array().unwrap().iter().collect();
+    let table: Map<_, _> = known
+        .iter()
+        .map(|name| (name.as_str().unwrap().into(), Value::Null))
+        .collect();
+    let document = with(&json!({ "rope_parameters": table }));
+    let Read { unread, .. } = strictly::<Config>(&document).unwrap();
+    let others = OTHER_ROTATIONS.map(|name| format!("rope_parameters.?.{name}"));
+    assert_eq!(names(unread.iter().map(|n| &**n)), BTreeSet::from(others));
+}
+
+#[test]
+fn documents_are_read_as_the_authors_do() {
+    let fixture = fixture();
+    let (mut smoothed, mut others) = (0, 0);
+    for case in fixture["documents"].as_array().unwrap() {
+        let (given, expected) = (&case["given"], &case["read"]);
+        let config = read(given);
+        if !expected["reads_all"].as_bool().unwrap() {
+            let error = config.unwrap_err().to_string();
+            assert!(error.contains("don't read all"), "{given}: {error}");
+            others += 1;
+            continue;
+        }
+        let config = config.unwrap_or_else(|e| panic!("{given}: {e}"));
+        let size = |name: &str| usize::try_from(expected[name].as_u64().unwrap()).unwrap();
+        let is = |name: &str| expected[name].as_bool().unwrap();
+        let frequencies = frequencies(
+            &expected["head_dim"],
+            &expected["theta"],
+            &expected["llama3"],
+        );
+        smoothed += usize::from(frequencies.scaling != Scaling::None);
+        #[expect(clippy::cast_possible_truncation, reason = "as it's read")]
+        let norm_eps = expected["rms_norm_eps"].as_f64().unwrap() as f32;
+        let expected = Config {
+            dtype: match expected["dtype"].as_str() {
+                None => None,
+                Some("float32") => Some(DType::F32),
+                Some("float16") => Some(DType::F16),
+                Some("bfloat16") => Some(DType::BF16),
+                Some(other) => panic!("{other}"),
+            },
+            hidden: size("hidden_size"),
+            vocab: size("vocab_size"),
+            layers: size("num_hidden_layers"),
+            heads: size("num_attention_heads"),
+            key_heads: size("num_key_value_heads"),
+            head: size("head_dim"),
+            intermediate: size("intermediate_size"),
+            norm_eps,
+            frequencies,
+            attention_bias: is("attention_bias"),
+            feed_bias: is("mlp_bias"),
+            tied: is("tie_word_embeddings"),
+        };
+        assert_eq!(config, expected, "{given}");
+    }
+    assert!(smoothed > 100);
+    assert_eq!(others, 6);
+}
+
+fn frequencies(dim: &Value, theta: &Value, llama3: &Value) -> Frequencies {
+    let number = |value: &Value| value.as_f64().unwrap();
+    Frequencies {
+        dim: usize::try_from(dim.as_u64().unwrap()).unwrap(),
+        theta: number(theta),
+        scaling: match llama3.as_array() {
+            None => Scaling::None,
+            Some(of) => Scaling::Smoothed {
+                factor: number(&of[0]),
+                low: number(&of[1]),
+                high: number(&of[2]),
+                original: usize::try_from(of[3].as_u64().unwrap()).unwrap(),
+            },
+        },
+    }
+}
+
+#[test]
+fn frequencies_are_the_authors() {
+    let fixture = fixture();
+    let (mut same, mut all) = (0, 0);
+    for table in fixture["tables"].as_array().unwrap() {
+        let of = &table["of"];
+        let ours = frequencies(&of[0], &of[1], &of[2]).table();
+        let theirs = table["frequencies"].as_array().unwrap();
+        assert_eq!(ours.len(), theirs.len(), "{of}");
+        for (&ours, theirs) in ours.iter().zip(theirs) {
+            let theirs = theirs.as_f64().unwrap();
+            let off = (f64::from(ours) / theirs - 1.0).abs();
+            assert!(off < 5e-7, "{of}: {ours} and {theirs}");
+            same += usize::from(off == 0.0);
+            all += 1;
+        }
+    }
+    assert!(same * 10 > all * 9, "{same} of {all}");
+}
+
+#[test]
+fn a_tables_bits_are_these() {
+    let scaling = Scaling::Smoothed {
+        factor: 8.0,
+        low: 1.0,
+        high: 4.0,
+        original: 8192,
+    };
+    for (scaling, theta, expected) in [
+        (Scaling::None, 1e4, 0xa2ba_d43d_3b76_c197),
+        (Scaling::None, 16_777_217.0, 0x9476_378d_a925_cefd),
+        (scaling, 5e5, 0x5b81_66a9_7b87_5595),
+    ] {
+        let frequencies = Frequencies {
+            dim: 128,
+            theta,
+            scaling,
+        };
+        // FNV-1a.
+        let table = frequencies.table();
+        let hash = table
+            .iter()
+            .flat_map(|f| f.to_bits().to_le_bytes())
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+            });
+        assert_eq!(hash, expected, "{theta}: {hash:#x}");
+    }
+}
+
+#[test]
+fn what_cant_be_calculated_is_refused() {
+    for (more, why) in [
+        (json!({"hidden_act": "gelu"}), "activations other than SiLU"),
+        (
+            json!({"per_layer_config": {"0": {"head_dim": 8}}}),
+            "layers with settings of their own",
+        ),
+        (
+            json!({"rope_parameters": {"rope_type": "yarn", "factor": 2.0}}),
+            "type yarn",
+        ),
+        (
+            json!({"rope_scaling": {"type": "linear", "factor": 2.0}}),
+            "type linear",
+        ),
+        (json!({"num_kv_shared_layers": 1}), "layers that share keys"),
+        (json!({"dtype": "float64"}), "type float64"),
+        (
+            json!({"rope_scaling": {"type": "llama3", "factor": 2.0, "low_freq_factor": 1}}),
+            "without high_freq_factor",
+        ),
+        (
+            json!({"rope_scaling": {"type": "llama3", "factor": 2.0, "low_freq_factor": 1, "high_freq_factor": 4,
+                                 "partial_rotary_factor": 0.5}}),
+            "rotated in part",
+        ),
+        (
+            json!({"partial_rotary_factor": 1.5, "rope_scaling": {"type": "llama3", "factor": 2.0, "low_freq_factor": 1,
+                                                               "high_freq_factor": 4}}),
+            "rotated in part",
+        ),
+    ] {
+        let error = refused(&more);
+        assert!(error.contains(why), "{error}");
+    }
+}
+
+#[test]
+fn settings_that_dont_fit_each_other_are_refused() {
+    for more in [
+        json!({"num_key_value_heads": 3}),
+        json!({"num_key_value_heads": 0}),
+        json!({"num_attention_heads": 0}),
+        json!({"hidden_size": 0}),
+        json!({"head_dim": 15}),
+        json!({"head_dim": 0}),
+        json!({"vocab_size": 1_u64 << 60}),
+        json!({"head_dim": 1_u64 << 62}),
+        json!({"hidden_size": 64.5}),
+        json!({"hidden_size": null}),
+        json!({"rope_theta": "10000"}),
+        json!({"layer_types": ["full_attention"]}),
+    ] {
+        refused(&more);
+    }
+    let error = refused(&json!({"rope_parameters": {"factor": "8"}}));
+    assert!(error.contains("rope_parameters"), "{error}");
+    // Unusual, but all right.
+    for more in [
+        json!({"head_dim": 10}),
+        json!({"hidden_size": 65, "head_dim": 16}),
+    ] {
+        read(&with(&more)).unwrap();
+    }
+}

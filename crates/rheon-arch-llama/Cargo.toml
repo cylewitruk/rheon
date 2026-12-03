@@ -1,0 +1,19 @@
+[package]
+name = "rheon-arch-llama"
+description = "Llama for rheon: its settings."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+rheon-layers-attn.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+
+[dev-dependencies]
+rheon-settings.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

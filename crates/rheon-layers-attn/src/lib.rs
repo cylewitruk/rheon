@@ -1,4 +1,6 @@
-//! Attention: latent attention (MLA) without positions, dense or sparse.
+//! Attention: [steps](Attend) that it's put together from, and latent attention (MLA) without positions, dense or sparse.
+//!
+//! # Latent attention
 //!
 //! `T` is the activation type; `T(…)` rounds to it and everything else is `f32`. Keys and values are one latent per
 //! position, shared by all heads. For a row at zero-based position `i` of its sequence:
@@ -24,11 +26,21 @@
 
 #![forbid(unsafe_code)]
 
+mod attend;
+mod rotate;
+pub mod sources;
+
 use rheon_core::{
     Backend, DType, DeviceBuffer as _, Error, Profile, QuantFormat, Result, TensorDesc,
     WeightArithmetic,
 };
 use rheon_layers_base::Linear;
+
+pub use attend::{
+    Attend, AttendParams, Combine, Combining, KeyedRows, ScoreStep, Sink, Softmax, check_attend,
+};
+pub use rotate::{Frequencies, Rotate, RotateParams, Scaling, Span, check_rotate};
+pub use sources::Sources;
 
 /// Sizes and settings of a latent-attention layer.
 #[derive(Clone, Copy, Debug, PartialEq)]

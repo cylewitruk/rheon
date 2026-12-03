@@ -8,6 +8,7 @@
 //! | `cpu` | [`cpu`] | `rheon-backend-cpu` |
 //! | `metal` | [`metal`] (macOS) | `rheon-backend-metal` |
 //! | `glm5` | [`glm5`] | `rheon-arch-glm5` |
+//! | `llama` | [`llama`] | `rheon-arch-llama` |
 //! | `attn` | [`attn`] | `rheon-layers-attn` |
 //! | `base` | [`base`] | `rheon-layers-base` |
 //! | `experts` | [`experts_store`] | `rheon-experts` |
@@ -15,6 +16,7 @@
 //! | `moe` | [`moe`] | `rheon-layers-moe` |
 //! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx` |
 //! | `residual` | [`residual`] | `rheon-layers-residual` |
+//! | `settings` | [`settings`] | `rheon-settings` |
 //! | `ssm` | [`ssm`] | `rheon-layers-ssm` |
 //!
 //! A feature for a crate of op families also turns on the enabled backends' kernels for it.
@@ -25,6 +27,8 @@ pub use rheon_core::*;
 
 #[cfg(feature = "glm5")]
 pub use rheon_arch_glm5 as glm5;
+#[cfg(feature = "llama")]
+pub use rheon_arch_llama as llama;
 #[cfg(feature = "cpu")]
 pub use rheon_backend_cpu as cpu;
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -47,3 +51,5 @@ pub use rheon_layers_ssm as ssm;
 pub use rheon_plan as plan;
 #[cfg(feature = "quant-mlx")]
 pub use rheon_quant_mlx as quant_mlx;
+#[cfg(feature = "settings")]
+pub use rheon_settings as settings;

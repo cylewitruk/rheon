@@ -6,6 +6,7 @@ use half::{bf16, f16};
 use rheon_core::{
     Backend, CombineOrder, DType, Error, Result, RouteRow, Routing, TensorDesc, TensorView,
 };
+use rheon_layers_base::softmax;
 
 use crate::{MoeRouter, Normalize, RouterParams, RouterWeights};
 
@@ -224,17 +225,6 @@ impl Score for Softmax {
     fn score(_: DType, logits: &mut [f32]) -> DType {
         softmax(logits);
         DType::F32
-    }
-}
-
-fn softmax(values: &mut [f32]) {
-    let top = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    for v in &mut *values {
-        *v = (*v - top).exp();
-    }
-    let total: f32 = values.iter().sum();
-    for v in values {
-        *v /= total;
     }
 }
 

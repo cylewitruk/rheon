@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 half.workspace = true
 rheon-core.workspace = true
+rheon-layers-base.workspace = true
 rheon-layers-ffn.workspace = true
 
 [lints]

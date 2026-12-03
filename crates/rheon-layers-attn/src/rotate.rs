@@ -1,0 +1,140 @@
+//! Rotation of queries and keys by their position.
+
+use std::f64::consts::PI;
+
+use rheon_core::{Backend, DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
+
+/// Frequencies of a rotation, one per pair of a head's channels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frequencies {
+    /// Channels of a head.
+    pub dim: usize,
+    /// The base of the wavelengths.
+    pub theta: f64,
+    /// How they are changed for longer sequences.
+    pub scaling: Scaling,
+}
+
+impl Frequencies {
+    /// `theta^-(2i / dim)` for each pair `i`, then scaled. Every step is rounded to `f32`.
+    pub fn table(&self) -> Vec<f32> {
+        (0..self.dim / 2)
+            .map(|pair| {
+                #[expect(clippy::cast_precision_loss, reason = "far below 2^24")]
+                let exponent = (2 * pair) as f32 / self.dim as f32;
+                // Closer than `f32`'s own power. Hosts may still differ in a last bit, so those that must agree share a table.
+                #[expect(clippy::cast_possible_truncation, reason = "rounded")]
+                let wave = f64::from(self.theta as f32).powf(f64::from(exponent)) as f32;
+                self.scaling.scaled(1.0 / wave)
+            })
+            .collect()
+    }
+}
+
+/// Consecutive rows of one sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    /// Place of the first row in its sequence.
+    pub start: usize,
+    /// Number of rows.
+    pub rows: usize,
+}
+
+/// Sizes of a rotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RotateParams {
+    /// Activation type, `T`.
+    pub dtype: DType,
+    /// Heads of a row.
+    pub heads: usize,
+    /// Channels of a head, an even number.
+    pub dim: usize,
+}
+
+/// Rotation of heads by their row's place.
+pub trait Rotate: Backend {
+    /// Encodes each head of each row of `x`, rotated: channel `i` of its first half with channel `i` of its second, by
+    /// `a = place · frequencies[i]`. `T(first · cos(a) - second · sin(a))` and `T(second · cos(a) + first · sin(a))`, all in `f32`.
+    /// `frequencies` are `f32`, the first span's rows come first.
+    fn rotate(
+        &self,
+        batch: &mut Self::Batch,
+        params: &RotateParams,
+        frequencies: &Self::Buffer,
+        spans: &[Span],
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Checks the sizes of a [`Rotate::rotate`] call, before anything is encoded.
+pub fn check_rotate<B: Backend>(
+    params: &RotateParams,
+    frequencies: &B::Buffer,
+    spans: &[Span],
+    x: &B::Buffer,
+    out: &B::Buffer,
+) -> Result<()> {
+    let width = params.heads.checked_mul(params.dim).filter(|&w| w > 0);
+    let width = width.filter(|_| params.dim.is_multiple_of(2));
+    let width = width.ok_or_else(|| Error::Shape(format!("a rotation of {params:?}")))?;
+    TensorDesc::new(DType::F32, [params.dim / 2]).check_bytes(frequencies.byte_len())?;
+    let rows = TensorDesc::count_rows(params.dtype, width, x.byte_len())?;
+    TensorDesc::new(params.dtype, [rows, width]).check_bytes(out.byte_len())?;
+    let total = spans.iter().try_fold(0_usize, |all, span| {
+        span.start.checked_add(span.rows)?;
+        all.checked_add(span.rows)
+    });
+    if total != Some(rows) {
+        return Err(Error::Shape(format!("{spans:?} for {rows} rows")));
+    }
+    Ok(())
+}
+
+/// How frequencies are changed for longer sequences.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scaling {
+    /// Not at all.
+    None,
+    /// Long waves are stretched by `factor`, short ones aren't, and those between are in between.
+    Smoothed {
+        /// The stretch.
+        factor: f64,
+        /// Waves longer than `original / low` are stretched in full.
+        low: f64,
+        /// Waves shorter than `original / high` aren't.
+        high: f64,
+        /// Positions that the model was made with.
+        original: usize,
+    },
+}
+
+impl Scaling {
+    fn scaled(self, frequency: f32) -> f32 {
+        match self {
+            Self::None => frequency,
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_precision_loss,
+                reason = "rounded"
+            )]
+            Self::Smoothed {
+                factor,
+                low,
+                high,
+                original,
+            } => {
+                let length = (2.0 * PI) as f32 / frequency;
+                let original = original as f64;
+                if length > (original / low) as f32 {
+                    return frequency / factor as f32;
+                }
+                if length < (original / high) as f32 {
+                    return frequency;
+                }
+                let share = (original as f32 / length - low as f32) / (high - low) as f32;
+                (1.0 - share) * frequency / factor as f32 + share * frequency
+            }
+        }
+    }
+}

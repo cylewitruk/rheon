@@ -3,6 +3,9 @@
 
 use std::cmp::Ordering;
 
+#[cfg(feature = "base")]
+use rheon_layers_base::Unary;
+
 use crate::element::Element;
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -33,12 +36,12 @@ pub fn rms_norm(t: Element, x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Softmax, scaled by its largest value.
+/// [`rheon_layers_base::softmax`] of a copy.
+#[cfg(feature = "base")]
 pub fn softmax(x: &[f32]) -> Vec<f32> {
-    let top = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let e: Vec<f32> = x.iter().map(|v| (v - top).exp()).collect();
-    let total: f32 = e.iter().sum();
-    e.iter().map(|v| v / total).collect()
+    let mut x = x.to_vec();
+    rheon_layers_base::softmax(&mut x);
+    x
 }
 
 /// The lower of two values, or NaN if either is.
@@ -67,4 +70,23 @@ pub fn swiglu(t: Element, gate: f32, up: f32, clamp: Option<f32>) -> f32 {
         None => (gate, up),
     };
     t.round(t.round(silu(gate)) * up)
+}
+
+/// `op` of `v`, not rounded. Its limits are rounded to `t`.
+#[cfg(feature = "base")]
+pub fn unary(t: Element, op: Unary, v: f32) -> f32 {
+    match op {
+        Unary::Copy => v,
+        Unary::Silu => silu(v),
+        Unary::Sigmoid => sigmoid(v),
+        Unary::Relu => maximum(v, 0.0),
+        Unary::Tanh => v.tanh(),
+        Unary::Square => v * v,
+        Unary::Scale(by) => v * by,
+        Unary::Offset(by) => v + by,
+        Unary::Clamp { low, high } => {
+            let v = low.map_or(v, |low| maximum(v, t.round(low)));
+            high.map_or(v, |high| minimum(v, t.round(high)))
+        }
+    }
 }

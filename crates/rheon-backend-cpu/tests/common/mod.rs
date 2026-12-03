@@ -1,15 +1,58 @@
 //! Helpers for the layer tests.
 #![allow(dead_code, reason = "each test uses a part of it")]
 
+use std::{path::Path, sync::Arc};
+
 use half::bf16;
 use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
     Backend as _, Completion as _, DType, Dense, DenseMatrix, Queue as _, Result, TensorDesc,
-    TensorView,
+    TensorSource as _, TensorView,
 };
 use rheon_layers_base::Linear;
+use rheon_weights_safetensors::Safetensors;
 
 pub const TYPES: [DType; 2] = [DType::F32, DType::BF16];
+
+/// With the names that fixtures have for them.
+pub const NAMED_TYPES: [(&str, DType); 2] = [("float32", DType::F32), ("bfloat16", DType::BF16)];
+
+/// A case of a fixture, in one type.
+pub struct Case {
+    pub file: Arc<Safetensors<Vec<u8>>>,
+    pub key: String,
+    pub dtype: DType,
+}
+
+impl Case {
+    pub fn new(file: &str, case: &str, (name, dtype): (&str, DType)) -> Self {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let path = path.join(format!("tests/fixtures/{file}.safetensors"));
+        Self {
+            file: Arc::new(Safetensors::read(&path).unwrap()),
+            key: format!("{case}.{name}"),
+            dtype,
+        }
+    }
+
+    pub fn tensor(&self, name: &str) -> TensorView<'_> {
+        self.file.require(&format!("{}.{name}", self.key)).unwrap()
+    }
+
+    pub fn floats(&self, name: &str) -> Vec<f32> {
+        self.tensor(name).to_f32s().unwrap()
+    }
+
+    pub fn ints(&self, name: &str) -> Vec<u32> {
+        let tensor = self.tensor(name);
+        let words = tensor.bytes().as_chunks().0.iter();
+        words.map(|&w| u32::from_le_bytes(w)).collect()
+    }
+
+    pub fn buffer(&self, name: &str) -> Buffer {
+        Buffer::from_bytes(self.tensor(name).bytes().to_vec())
+    }
+}
 
 pub fn round(t: DType, v: f32) -> f32 {
     match t {

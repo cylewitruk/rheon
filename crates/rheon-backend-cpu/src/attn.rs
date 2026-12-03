@@ -47,7 +47,7 @@ struct IndexWeights {
 }
 
 /// Rows of a cache buffer.
-struct Segment {
+pub struct Segment {
     buffer: Buffer,
     start: usize,
     rows: usize,
@@ -355,13 +355,13 @@ fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32]) -> Vec<f32> {
 }
 
 /// The values of cached rows, in order.
-fn read(t: Element, rows: &[Segment], width: usize) -> Vec<f32> {
+pub fn read(t: Element, rows: &[Segment], width: usize) -> Vec<f32> {
     rows.iter()
         .flat_map(|r| t.read(&r.buffer)[r.start * width..][..r.rows * width].to_vec())
         .collect()
 }
 
-fn alias(rows: &[CacheRows<'_, Backend>]) -> Vec<Segment> {
+pub fn alias(rows: &[CacheRows<'_, Backend>]) -> Vec<Segment> {
     rows.iter()
         .filter(|r| r.rows > 0)
         .map(|r| Segment {
