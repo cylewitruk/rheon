@@ -251,4 +251,29 @@ impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
         drop(loading);
         Ok(leases)
     }
+
+    fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
+        let slots = self.lock();
+        let idle = |slot: &&Arc<Slot<B>>| !Slot::is_busy(slot);
+        let mut left = slots.slots.iter().filter(idle).count();
+        let mut kept = Vec::new();
+        for slot in &slots.slots {
+            let SlotStatus::Resident(key) = slot.status() else {
+                continue;
+            };
+            if key.layer != layer || !slots.rule.stays(key) {
+                continue;
+            }
+            // One that is pinned already takes no room.
+            if idle(&slot) {
+                if left <= need {
+                    continue;
+                }
+                left -= 1;
+            }
+            kept.push(Slot::lease(slot)?);
+        }
+        kept.sort_by_key(|lease| lease.key().expert);
+        Ok(kept)
+    }
 }

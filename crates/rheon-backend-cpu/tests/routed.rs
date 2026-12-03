@@ -10,10 +10,11 @@ use rheon_core::{
     RecordArithmetic, RecordLayout, Result, RouteRow, Routing, Slot, TensorDesc, TensorView,
     WeightArithmetic,
 };
-use rheon_experts::{MemoryReader, OnDemand, Resident};
+use rheon_experts::{Keep, MemoryReader, OnDemand, Resident};
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
-    MoeBlock, MoeRouted, Normalize, RouterParams, Swiglu, request, swiglu_shapes,
+    ExpertRows, MoeBlock, MoeEarly, MoeRouted, Normalize, RouterParams, Swiglu, request,
+    swiglu_shapes,
 };
 
 const EXPERTS: usize = 5;
@@ -152,7 +153,8 @@ fn list(
     leases: Vec<Lease<Backend>>,
 ) -> Result<Arc<<Backend as MoeRouted<Swiglu, Dense>>::List>> {
     let params = params(dtype);
-    let made = MoeRouted::<Swiglu, Dense>::list(&backend, &params, &layout(dtype), EXPERTS, leases);
+    let made =
+        MoeRouted::<Swiglu, Dense>::list(&backend, &params, &layout(dtype), EXPERTS, leases, None);
     made.map(Arc::new)
 }
 
@@ -279,6 +281,7 @@ fn lists_of_what_is_not_there_are_refused() {
         &layout(DType::F32),
         EXPERTS - 1,
         store.stay(3).unwrap(),
+        None,
     );
     assert_matches!(few.err(), Some(Error::InvalidConfig(_)));
     assert!(list(backend, DType::U8, Vec::new()).is_err());
@@ -367,4 +370,192 @@ fn resident_experts_are_there_by_number() {
     let again = Resident::load(&backend, &reader(DType::F32), [key(1), key(1)]);
     assert_matches!(again.err(), Some(Error::InvalidConfig(_)));
     assert!(Resident::load(&backend, &reader(DType::F32), [key(9)]).is_err());
+}
+
+type List = <Backend as MoeRouted<Swiglu, Dense>>::List;
+
+/// `ROUTE` on the host.
+fn on_host(order: CombineOrder) -> Routing {
+    let row = |(ids, weights): &([u32; TOP], [f32; TOP])| RouteRow {
+        ids: ids.iter().map(|&id| u16::try_from(id).unwrap()).collect(),
+        weights: weights.to_vec(),
+    };
+    Routing {
+        rows: ROUTE.iter().map(row).collect(),
+        order,
+    }
+}
+
+/// Starts early with `list`, and runs `rest` of the picks, which is asked for with the others.
+fn halves(
+    backend: Backend,
+    dtype: DType,
+    order: CombineOrder,
+    list: &Arc<List>,
+    rest: Vec<ExpertRows<Backend>>,
+) -> Result<Vec<u8>> {
+    let params = params(dtype);
+    let rows = ROUTE.len();
+    let x = upload(backend, dtype, rows, &bytes(dtype, made(rows * 4, 9)));
+    let picks = written(backend, &ROUTE);
+    let stored = RecordArithmetic::default();
+    let mut outputs = backend.alloc(&x_desc(dtype, rows * TOP))?;
+    let mut out = backend.alloc(&x_desc(dtype, rows))?;
+    let queue = backend.new_queue()?;
+    let mut batch = queue.batch();
+    MoeEarly::<Swiglu, Dense>::moe_early(
+        &backend,
+        &mut batch,
+        &params,
+        list,
+        &stored,
+        &router(dtype, order),
+        &picks,
+        &x,
+        &mut outputs,
+    )?;
+    queue.commit(batch).wait_host()?;
+    let mut batch = queue.batch();
+    MoeEarly::<Swiglu, Dense>::moe_rest(
+        &backend,
+        &mut batch,
+        &params,
+        &layout(dtype),
+        &stored,
+        &x,
+        &on_host(order),
+        &outputs,
+        rest,
+        &mut out,
+    )?;
+    queue.commit(batch).wait_host()?;
+    Ok(out.to_bytes())
+}
+
+/// The same bytes for every split of the experts between the two halves.
+#[test]
+fn early_picks_and_the_rest_are_a_block() {
+    let backend = Backend::new();
+    for dtype in [DType::F32, DType::BF16] {
+        let all = resident(backend, dtype, &ALL);
+        for order in [CombineOrder::ExpertId, CombineOrder::Pick] {
+            let want = block(backend, dtype, order);
+            for split in 0..1_u16 << EXPERTS {
+                let listed = |id: u16| split >> id & 1 == 1;
+                let leases = all.stay(3).unwrap().into_iter();
+                let leases = leases.filter(|lease| listed(lease.key().expert)).collect();
+                let list = list(backend, dtype, leases).unwrap();
+                let known = MoeEarly::<Swiglu, Dense>::listed(&backend, &list);
+                assert_eq!(known, (0..5).map(listed).collect::<Vec<_>>());
+                let picks = Picks::select(&on_host(order), |id| !listed(id));
+                let rest = request(&all, 3, &picks, Priority::Demand).unwrap();
+                let got = halves(backend, dtype, order, &list, rest).unwrap();
+                assert_eq!(got, want, "{dtype:?} {order:?} {split:b}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rests_that_do_not_fit_are_refused() {
+    let backend = Backend::new();
+    let (dtype, order) = (DType::F32, CombineOrder::Pick);
+    let all = resident(backend, dtype, &ALL);
+    let list = list(backend, dtype, all.stay(3).unwrap()).unwrap();
+    let ask = |keep: fn(u16) -> bool| {
+        let picks = Picks::select(&on_host(order), keep);
+        request(&all, 3, &picks, Priority::Demand).unwrap()
+    };
+    let run = |rest| halves(backend, dtype, order, &list, rest);
+    run(ask(|_| false)).unwrap();
+    // A pick twice, one that isn't in the route, and one of another expert.
+    let mut twice = ask(|id| id == 1);
+    let again = twice[0].picks[0];
+    twice[0].picks.push(again);
+    assert_matches!(run(twice), Err(Error::Shape(_)));
+    let mut outside = ask(|id| id == 1);
+    outside[0].picks[0].position = TOP;
+    assert_matches!(run(outside), Err(Error::Shape(_)));
+    let mut other = ask(|id| id == 1 || id == 2);
+    other.swap(0, 1);
+    let [a, b] = &mut other[..] else {
+        panic!("two")
+    };
+    std::mem::swap(&mut a.picks, &mut b.picks);
+    assert_matches!(run(other), Err(Error::Shape(_)));
+}
+
+/// A table is used again for the same experts in the same places, and only then.
+#[test]
+fn tables_are_used_again_where_they_fit() {
+    let backend = Backend::new();
+    let dtype = DType::F32;
+    let store = OnDemand::new(Arc::new(backend), 3, reader(dtype)).unwrap();
+    let make = |ids: &[u16], known| {
+        let leases = store.request(3, ids, Priority::Demand).unwrap();
+        MoeRouted::<Swiglu, Dense>::list(
+            &backend,
+            &params(dtype),
+            &layout(dtype),
+            EXPERTS,
+            leases,
+            known,
+        )
+        .unwrap()
+    };
+    let table = |list: &List| Arc::clone(<Backend as MoeRouted<Swiglu, Dense>>::table(list));
+    let first = make(&[0, 1], None);
+    let known = table(&first);
+    assert!(Arc::ptr_eq(&known, &table(&make(&[0, 1], Some(&known)))));
+    assert!(!Arc::ptr_eq(&known, &table(&make(&[0], Some(&known)))));
+    drop(first);
+    // It pins nothing. The same experts in other places are another table.
+    drop(make(&[2, 3, 4], None));
+    drop(make(&[1], None));
+    assert!(!Arc::ptr_eq(&known, &table(&make(&[1, 0], Some(&known)))));
+}
+
+/// Means to keep those below a number.
+struct Below(u16);
+
+impl Keep for Below {
+    fn used(&mut self, _: u16, _: &[u16], _: Priority) -> bool {
+        false
+    }
+
+    fn next_to_drop(&mut self, _: &[ExpertKey]) -> usize {
+        0
+    }
+
+    fn stays(&self, key: ExpertKey) -> bool {
+        key.expert < self.0
+    }
+}
+
+#[test]
+fn kept_experts_leave_the_room_that_is_needed() {
+    const NONE: [u16; 0] = [];
+    let backend = Arc::new(Backend::new());
+    let store = OnDemand::with_rule(backend, 5, reader(DType::F32), Below(3)).unwrap();
+    let kept = |layer, need| -> Vec<u16> {
+        let leases = store.kept(layer, need).unwrap();
+        leases.iter().map(|lease| lease.key().expert).collect()
+    };
+    assert_eq!(kept(3, 0), NONE);
+    drop(store.request(3, &[2, 4, 0], Priority::Demand).unwrap());
+    assert_eq!(kept(3, 0), [0, 2]);
+    assert_eq!(kept(2, 0), NONE);
+    // Two rooms are free, and a third holds one that it doesn't mean to keep.
+    assert_eq!(kept(3, 3), [0, 2]);
+    assert_eq!(kept(3, 4).len(), 1);
+    assert_eq!(kept(3, 5), NONE);
+    // What others pin takes no more room, and leaves less.
+    let pinned = store.request(3, &[0, 4], Priority::Demand).unwrap();
+    assert_eq!(kept(3, 2), [0, 2]);
+    assert_eq!(kept(3, 3), [0]);
+    drop(pinned);
+    // A rule that means to keep none.
+    let store = OnDemand::new(Arc::new(Backend::new()), 5, reader(DType::F32)).unwrap();
+    drop(store.request(3, &[0], Priority::Demand).unwrap());
+    assert!(store.kept(3, 0).unwrap().is_empty());
 }

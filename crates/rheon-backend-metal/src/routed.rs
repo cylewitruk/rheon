@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use rheon_core::{
-    Batch as _, CombineOrder, DType, Dense, Error, Lease, QuantFormat, RecordArithmetic, Records,
-    Result, TensorDesc, WeightArithmetic, backend::Backend as _,
+    Batch as _, BufferId, CombineOrder, DType, Dense, DeviceBuffer as _, Error, Lease, QuantFormat,
+    RecordArithmetic, Records, Result, TensorDesc, WeightArithmetic, backend::Backend as _,
 };
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
@@ -24,11 +24,18 @@ use crate::{
 
 /// Where a layer's experts are.
 #[derive(Debug)]
-pub struct List {
+pub struct Table {
     params: SwigluParams,
-    count: usize,
+    /// Each one's buffer.
+    experts: Vec<Option<BufferId>>,
     /// Gates, ups and downs, if the GPU can look them up.
     places: Option<[Places; 3]>,
+}
+
+/// A table with its experts' leases.
+#[derive(Debug)]
+pub struct List {
+    table: Arc<Table>,
     found: Arc<Found>,
 }
 
@@ -39,6 +46,7 @@ impl ExactMoeRouted<Swiglu, Affine> for Backend {}
 /// With the stored weights of quantized matrices that are alike.
 impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
     type List = List;
+    type Table = Table;
 
     fn list(
         &self,
@@ -46,9 +54,21 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
         records: &impl Records<Q::Layout>,
         count: usize,
         experts: Vec<Lease<Self>>,
+        known: Option<&Arc<Table>>,
     ) -> Result<List> {
         Scalar::new(params.dtype)?;
         let experts = check_list(records, count, experts)?;
+        let buffers = experts.iter();
+        let buffers: Vec<_> = buffers
+            .map(|lease| lease.as_ref().map(|lease| lease.buffer().id()))
+            .collect();
+        let fits = |table: &&Arc<Table>| table.params == *params && table.experts == buffers;
+        if let Some(table) = known.filter(fits) {
+            return Ok(List {
+                table: Arc::clone(table),
+                found: Arc::new(Found::new(experts.into_iter().flatten().collect())),
+            });
+        }
         let matrices = experts.iter().map(|lease| {
             let Some(lease) = lease else { return Ok(None) };
             let [gate, up, down] = swiglu_record(params, records.of(lease.key())?)?
@@ -72,17 +92,24 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
             (Some(gate), Some(up), Some(down)) => Some([gate, up, down]),
             _ => None,
         };
-        Ok(List {
+        let table = Table {
             params: *params,
-            count,
+            experts: buffers,
             places,
+        };
+        Ok(List {
+            table: Arc::new(table),
             found: Arc::new(Found::new(experts.into_iter().flatten().collect())),
         })
     }
 
+    fn table(list: &List) -> &Arc<Table> {
+        &list.table
+    }
+
     fn takes(&self, list: &List, arithmetic: &RecordArithmetic) -> bool {
         let stored = (0..3).all(|at| arithmetic.at(at) == WeightArithmetic::Stored);
-        stored && list.places.is_some()
+        stored && list.table.places.is_some()
     }
 
     fn moe_routed(
@@ -97,13 +124,13 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         let scalar = Scalar::new(params.dtype)?;
-        let rows = check_routed::<Self>(router, list.count, picks, x, out)?;
+        let rows = check_routed::<Self>(router, list.table.experts.len(), picks, x, out)?;
         let own = (router.dtype, router.hidden) == (params.dtype, params.hidden);
-        if list.params != *params || !own {
+        if list.table.params != *params || !own {
             return Err(Error::InvalidConfig("a list of other experts".into()));
         }
         let taken = MoeRouted::<Swiglu, Q>::takes(self, list, arithmetic);
-        let Some([gates, ups, downs]) = list.places.as_ref().filter(|_| taken) else {
+        let Some([gates, ups, downs]) = list.table.places.as_ref().filter(|_| taken) else {
             return Err(Error::Unsupported("these experts by a route on the GPU"));
         };
         let too_large = || Error::Unsupported("as many picks on Metal");

@@ -23,6 +23,11 @@ pub trait Keep: Send {
     fn is_ready(&self, _key: ExpertKey) -> bool {
         false
     }
+
+    /// Whether the rule means to keep an expert, so that work with it may start before it's known to be needed.
+    fn stays(&self, _key: ExpertKey) -> bool {
+        false
+    }
 }
 
 /// Drops the least recently used.
@@ -200,6 +205,10 @@ impl<K: Keep> Keep for Popular<K> {
 
     fn is_ready(&self, key: ExpertKey) -> bool {
         self.others.is_ready(key) || (self.by.ready && self.group.contains(&key))
+    }
+
+    fn stays(&self, key: ExpertKey) -> bool {
+        self.group.contains(&key) || self.others.stays(key)
     }
 }
 

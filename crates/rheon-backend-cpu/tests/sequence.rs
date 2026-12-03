@@ -431,7 +431,7 @@ fn segmented<Q: rheon_core::Queue<Backend>>(
         &[&*seq],
         &cuts,
         |done, _values| {
-            segments.push(done.clone());
+            segments.push(done.done().clone());
             Ok(())
         },
     )
@@ -498,6 +498,123 @@ fn a_step_that_goes_on_fails_if_any_segment_does() {
     assert_eq!(seq.position(), 1);
 }
 
+/// Work that starts early runs behind its segment, while the host waits for that one alone. The step holds it, and waits for it.
+#[test]
+fn early_work_is_part_of_its_step() {
+    for fails in [false, true] {
+        let queue = queue();
+        let mut seq = Sequence::new(Kv::default());
+        let plan = plan(1);
+        let (signal, gate) = gate();
+        let mut step = Step::new(&queue);
+        step.stage(&mut seq, 1).unwrap();
+        step.encode_segmented(
+            &queue,
+            &plan,
+            &Recorder { fail: false },
+            &mut Bindings::new(&plan),
+            &[&seq],
+            &[Cut::Land(1)],
+            |at, _| {
+                let early = at.early(|batch| {
+                    batch.wait(&gate);
+                    Ok(())
+                })?;
+                at.wait()?;
+                assert!(early.poll().is_none());
+                Ok(())
+            },
+        )
+        .unwrap();
+        // What follows goes by the queue's order.
+        let running = step.submit(&queue).unwrap();
+        assert_eq!(running.completions().count(), 3);
+        signal.complete(if fails {
+            Err(Error::Backend("early".into()))
+        } else {
+            Ok(())
+        });
+        let done = running.finish(&mut [&mut seq], &[1]);
+        assert_eq!(done.is_err(), fails);
+        assert_eq!(
+            (seq.position(), seq.is_busy()),
+            (usize::from(!fails), false)
+        );
+    }
+}
+
+/// Nothing lands after early work that failed. A step whose early work can't be recorded is of no use.
+#[test]
+fn early_work_that_fails_stops_the_step() {
+    for recorded in [true, false] {
+        let queue = queue();
+        let mut seq = Sequence::new(Kv::default());
+        let plan = plan_with(1, 3);
+        let mut step = Step::new(&queue);
+        step.stage(&mut seq, 1).unwrap();
+        let mut landed = 0;
+        let outcome = step.encode_segmented(
+            &queue,
+            &plan,
+            &Recorder { fail: false },
+            &mut Bindings::new(&plan),
+            &[&seq],
+            &[Cut::Land(1), Cut::Land(2)],
+            |at, _| {
+                if landed == 0 {
+                    let (signal, gate) = gate();
+                    signal.complete(Err(Error::Backend("early".into())));
+                    at.early(|batch| {
+                        batch.wait(&gate);
+                        if recorded {
+                            Ok(())
+                        } else {
+                            Err(Error::Unassigned)
+                        }
+                    })?;
+                }
+                at.wait()?;
+                landed += 1;
+                Ok(())
+            },
+        );
+        assert!(outcome.is_err());
+        assert_eq!(landed, usize::from(recorded));
+        assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
+        while seq.is_busy() {
+            thread::yield_now();
+        }
+        assert_eq!((seq.position(), pages(&seq)), (0, 0));
+    }
+}
+
+/// It counts among the segments that may be under way: with room for one, the host waits for what came before.
+#[test]
+fn early_work_counts_as_under_way() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let plan = plan(1);
+    let mut step = Step::new(&queue);
+    step.run_ahead(NonZeroUsize::MIN);
+    step.stage(&mut seq, 1).unwrap();
+    step.encode_segmented(
+        &queue,
+        &plan,
+        &Recorder { fail: false },
+        &mut Bindings::new(&plan),
+        &[&seq],
+        &[Cut::Land(1)],
+        |at, _| {
+            at.early(|_| Ok(()))?;
+            assert_matches!(at.done().poll(), Some(Ok(())));
+            Ok(())
+        },
+    )
+    .unwrap();
+    let running = step.submit(&queue).unwrap();
+    running.finish(&mut [&mut seq], &[1]).unwrap();
+}
+
 /// What goes on without a wait depends on the queue's order.
 #[test]
 fn a_step_that_goes_on_stays_in_its_queue() {
@@ -532,7 +649,10 @@ fn nobody_lands_after_a_segment_that_failed() {
         &mut Bindings::new(&plan),
         &[&seq],
         &[Cut::Submit(1), Cut::Land(2)],
-        |_, _| panic!("nobody lands"),
+        |at, _| {
+            at.wait()?;
+            panic!("nobody lands")
+        },
     );
     assert_matches!(outcome, Err(Error::Upstream(_)));
     assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));

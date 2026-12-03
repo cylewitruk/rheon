@@ -226,4 +226,11 @@ pub trait ExpertStore<B: Backend>: Send + Sync {
         let _ = layer;
         Ok(Vec::new())
     }
+
+    /// Pins the experts of `layer` that the store means to keep, and that are loaded, by ascending number: while at least `need` of its
+    /// rooms are left that nothing pins. By default none.
+    fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
+        let _ = (layer, need);
+        Ok(Vec::new())
+    }
 }

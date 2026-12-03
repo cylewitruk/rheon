@@ -128,11 +128,43 @@ Placing slots together is something a backend *may* do (`alloc_many`, with the m
 
 A store with room for everything has one list, for good. That is `Resident`, the simplest store, and it's built first.
 
+## Way 2 in steps
+
+```text
+host   │ router ends a segment │ commit "early" │ wait for router │ read picks, load the missing │ commit "rest"
+queue  │ router ──────────────▶│ early: picks on the list ─────────────────────▶│ rest: the missing, add up │
+```
+
+**1. Who is on the list.** Pins last as long as the step's work on that layer, not longer. What lasts is the table of addresses, which pins nothing.
+
+| | |
+| ---- | ---- |
+| Who wants to be | `Keep::stays(key)`: by default nobody. `Popular` says its group |
+| `ExpertStore::kept(layer, need)` | Pins those that want to be, and are loaded, while `need` slots stay that nothing pins. `need` is the most experts that the call can ask for: the smaller of rows × picks and the layer's experts |
+| The table | Made when it's first needed. It's used again if the same slots hold the same experts. The check compares slots, not only experts |
+| A request that finds no slot | Happens only if others took the room meanwhile. Then the host waits until the early work has ended, which gives its pins back, and asks again. So what works today still works |
+
+**2. Which layers.** Those whose route has one reader, a `Moe` that can run like this. Such a layer always lands its route, also if all its picks are listed, so the store's rule sees them. Way 1 is for stores whose experts never leave.
+
+**3. The boundary.** At `Cut::Land`, the callback gets a `Boundary`. It can commit work that starts *early*, as a segment of the step in the same queue, and then wait for the router. That wait is for all that came before, to have succeeded. Early work counts among the three that may be under way. What continues goes by the queue's order. If early work fails, the step does, and nothing lands or is published after it.
+
+**4. Two halves of a block** (`MoeEarly`).
+
+| | |
+| ---- | ---- |
+| `early` | From the device route: each pick's output, at its row and place. Nothing that counts for one that isn't on the list. An id that isn't an expert fails the batch |
+| `rest` | From the landed route: the picks that aren't on the list, into memory of their own, as many as there are. Then the sum of all, each pick once, in the same order as ever. With nothing missing, only the sum |
+| Between them | The early outputs and who was listed, bound to the block's own output value: `Bound::Early`. The block's output takes its place, so it's freed then |
+
+**5. What the rule sees.** The host requests *all* of the landed picks, listed or not. Listed ones are there, and their leases go back at once. A rule counts every pick once per call, as today. It may still choose others to drop, as pins take candidates away. That changes reads, and no answer.
+
+**6. When it's worth it** is measured, with real loads: no pick on the list, some, all; one row and long prompts; and against way 3 with the same routes. An engine chooses by that. Nothing runs early unless it's asked for.
+
 ## A pick that isn't there
 
 - **Way 1 can't have one,** unless something is wrong. The kernel still checks each id, in 32 bits, before it looks it up. An id that isn't an expert, or has no slot, reads nothing. That pick's output is zeros, the launch's *error word* is set, and the row it's added to holds anything.
 - **A launch has an error word of its own,** zeroed before. What follows in the same batch may still run. What ended it is read before anything is reported, landed or published. The first failure of a step counts, also if later submissions succeed.
-- **In way 2** both sides go by the same snapshot. What isn't on it is an ordinary miss, for the CPU. Each side writes its outputs by row and pick, so each pick is run once, by one of them. They are added up once, after both have succeeded.
+- **In way 2** both sides go by the same list. What isn't on it is an ordinary miss, for the CPU. Each side writes its outputs by row and pick, so each pick is run once, by one of them. They are added up once, after both have succeeded.
 - **In way 2 the CPU sees the router's end early.** The router is submitted by itself, the experts on the list right behind it. The CPU lands the route while those run. Today, the work behind a boundary is opened only afterwards.
 - **If anything fails,** what was submitted is waited for before leases go back. What ran ahead wrote only the step's own memory.
 
@@ -147,7 +179,7 @@ Each pick runs the same function on the same row and the same weights. A row's p
 - **The plan stays as it is.** `Router` and `Moe` are what they are. Passes that need picks on the host, as the one for several hosts, still get them.
 - **A route that stays on the device is a value of its own kind** when a step is recorded, so it can't be taken for activations. It is chosen only if the router can make it, the way to run experts can take it, and *nobody else* asks for the picks.
 - **Reading picks back** is for whoever wants them: rules of what to keep, traces, tests. If nobody does, it isn't done.
-- **Rules of what to keep see every pick, once per call,** however a call is split. Today a request tells them. If only misses were asked for, the most useful experts would look unused, and be dropped. So observing and reserving are two calls.
+- **Rules of what to keep see every pick, once per call,** however a call is split: the landed picks are all requested.
 
 | Crate | New |
 | ---- | ---- |

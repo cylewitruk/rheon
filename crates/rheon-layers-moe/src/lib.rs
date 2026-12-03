@@ -24,7 +24,8 @@ pub use route::{
     SoftmaxOfPicks, SqrtSoftplus, Table, Weigh,
 };
 pub use routed::{
-    ExactMoeRouted, ExactRouted, Lists, MoeRouted, OnHost, RunsRouted, check_list, check_routed,
+    ExactMoeRouted, ExactRouted, Kept, Lists, MoeEarly, MoeRouted, OnHost, RunsRouted, check_early,
+    check_list, check_rest, check_routed,
 };
 
 use rheon_core::{

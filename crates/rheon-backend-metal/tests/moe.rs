@@ -1827,8 +1827,14 @@ impl Stack {
     /// A list of them.
     fn list(&self, backend: &Backend, leases: Vec<Lease<Backend>>) -> Arc<List> {
         let count = self.records.len();
-        let list =
-            MoeRouted::<Swiglu, Affine>::list(backend, &self.params, &self.layout, count, leases);
+        let list = MoeRouted::<Swiglu, Affine>::list(
+            backend,
+            &self.params,
+            &self.layout,
+            count,
+            leases,
+            None,
+        );
         Arc::new(list.unwrap())
     }
 
@@ -2103,7 +2109,7 @@ fn an_expert_that_is_not_supported_leaves_its_layer_to_the_host() {
     let store = Resident::load(&backend, &reader, [key(0)]).unwrap();
     let list = |records: &RecordLayout<AffineLayout>| {
         let leases = store.stay(0).unwrap();
-        let list = MoeRouted::<Swiglu, Affine>::list(&backend, &params, records, 1, leases);
+        let list = MoeRouted::<Swiglu, Affine>::list(&backend, &params, records, 1, leases, None);
         MoeRouted::<Swiglu, Affine>::takes(&backend, &list.unwrap(), &choices(Stored))
     };
     assert!(list(&own));
