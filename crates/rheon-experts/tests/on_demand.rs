@@ -241,6 +241,28 @@ fn failed_loads_are_not_ready() {
     assert_eq!(store.ready_slots(), before + 1);
 }
 
+/// The same if the reader panics.
+#[test]
+fn abandoned_loads_are_not_ready() {
+    let (fake, store) = popular(3);
+    for _ in 0..3 {
+        ask(&store, &[1, 2]);
+    }
+    ask(&store, &[3, 4, 5]);
+    assert_eq!(store.ready_slots(), 0);
+    fake.0.panic.store(true, Ordering::SeqCst);
+    let store = &store;
+    let panicked = thread::scope(|scope| {
+        let request = scope.spawn(move || store.request(0, &[1, 2], Priority::Demand));
+        request.join().is_err()
+    });
+    assert!(panicked);
+    assert_eq!(store.ready_slots(), 0);
+    fake.0.panic.store(false, Ordering::SeqCst);
+    ask(store, &[1, 2]);
+    assert_eq!(store.ready_slots(), 2);
+}
+
 /// A request that finds no room leaves no slot ready that it took.
 #[test]
 fn requests_that_fail_leave_nothing_ready() {

@@ -2,7 +2,10 @@
 
 use std::{
     fmt,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use objc2::{available, rc::Retained, runtime::ProtocolObject};
@@ -10,6 +13,7 @@ use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBuffer, MTLCommandQueue, MTLDevice, MTLResidencySet, MTLResidencySetDescriptor,
 };
+
 /// Buffers that Metal keeps ready for the queues they are [told](Ready::tell) to. The system may still put them off. Where there is no
 /// such set, none are.
 pub struct Ready(Option<Mutex<Set>>);
@@ -49,20 +53,33 @@ impl Ready {
         }
     }
 
-    /// Keeps buffers ready from now on, or lets them go: each with whether.
-    pub fn change(&self, changes: &[(&ProtocolObject<dyn MTLBuffer>, bool)]) {
-        let Some(set) = self.set().filter(|_| !changes.is_empty()) else {
+    /// Keeps buffers ready from now on, or lets them go, one after another: each with whether it was, and whether it should be.
+    pub fn change<'a>(
+        &self,
+        changes: impl Iterator<Item = (&'a ProtocolObject<dyn MTLBuffer>, &'a AtomicBool, bool)>,
+    ) {
+        let Some(set) = self.set() else {
             return;
         };
-        // What goes makes room first.
-        for (buffer, _) in changes.iter().filter(|(_, ready)| !ready) {
-            set.0.removeAllocation(ProtocolObject::from_ref(*buffer));
+        let (mut changed, mut added) = (false, false);
+        for (buffer, is, wanted) in changes {
+            // Only changed while the set is locked.
+            if is.swap(wanted, Ordering::Relaxed) == wanted {
+                continue;
+            }
+            let buffer = ProtocolObject::from_ref(buffer);
+            if wanted {
+                set.0.addAllocation(buffer);
+            } else {
+                set.0.removeAllocation(buffer);
+            }
+            changed = true;
+            added |= wanted;
         }
-        for (buffer, _) in changes.iter().filter(|(_, ready)| *ready) {
-            set.0.addAllocation(ProtocolObject::from_ref(*buffer));
+        if changed {
+            set.0.commit();
         }
-        set.0.commit();
-        if changes.iter().any(|(_, ready)| *ready) {
+        if added {
             set.0.requestResidency();
         }
     }

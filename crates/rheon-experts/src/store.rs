@@ -216,18 +216,35 @@ impl<B: Backend, K: Keep> Pool<B, K> {
     }
 }
 
+/// Loads of a request. If one fails, or a reader panics, slots that hold nothing for it aren't kept ready any more.
+struct Loading<'a, B: Backend, R: Reader, K: Keep> {
+    store: &'a OnDemand<B, R, K>,
+    failed: bool,
+}
+
+impl<B: Backend, R: Reader, K: Keep> Drop for Loading<'_, B, R, K> {
+    fn drop(&mut self) {
+        if self.failed {
+            self.store.lock().update_ready(&self.store.backend);
+        }
+    }
+}
+
 impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
     fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>> {
         let (leases, loads) = self.reserve(layer, ids, prio)?;
+        let mut loading = Loading {
+            store: self,
+            failed: true,
+        };
         let mut failed = false;
         for load in loads {
             let outcome = self.read(&load);
             failed |= outcome.is_err();
             load.fill.finish(outcome);
         }
-        if failed {
-            self.lock().update_ready(&self.backend);
-        }
+        loading.failed = failed;
+        drop(loading);
         Ok(leases)
     }
 }

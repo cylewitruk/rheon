@@ -87,7 +87,7 @@ A large chunk may use most experts of a layer. How many is measured. If it is mo
   | Rule | Drops |
   | ---- | ---- |
   | `Recent` | The least recently used |
-  | `Faded` | The least used, as uses fade. There are two counts, a fast one and a slow one, that are added |
+  | `Faded` | The least used, as uses fade. There are two counts, a fast one and a slow one, and their weighted mean counts |
   | `Popular`, around either | As that one, but a group stays: the most used experts of all layers, chosen now and then, up to a number or bytes. A newcomer has to be clearly more popular to take a place. One of the group goes only if nothing else can. If that is set, the group's memory is [kept ready](19-metal-launches.md#memory-that-is-kept-ready) |
 
   A step of a layer is a request of it that isn't a guess. A store can't tell the parts of a prompt that takes several requests of a layer, so there uses fade faster.
@@ -97,7 +97,7 @@ A large chunk may use most experts of a layer. How many is measured. If it is mo
   | Rule | Loads, next to least recently used |
   | ---- | ---- |
   | `Faded`, half after 3 and 24 steps, the slow count times ½ | **5 to 12% fewer**, but 1% more with room for 48% on a host that owns less than half |
-  | `Popular` around `Faded`, up to half the room | The same: the group costs nothing |
+  | `Popular` around `Faded`, up to half the room | As many as without the group, to a tenth of a percent |
   | `Popular` around `Recent`, three quarters of the room | 3 to 10% fewer, nothing with room for 48% |
   | Learned from how often experts came back, by age and count | 6 to 13% fewer, and worse at first. Not built |
   | Knowing the future | 48 to 60% fewer |

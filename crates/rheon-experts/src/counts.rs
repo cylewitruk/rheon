@@ -7,7 +7,7 @@ use rheon_core::{Error, ExpertKey, Result};
 pub struct Fading {
     /// After how many steps of its layer a use counts half, in each of the two counts.
     pub half_lives: [f64; 2],
-    /// What the second count is multiplied by before it's added to the first.
+    /// How much the second count counts, next to the first.
     pub weight: f64,
 }
 
@@ -46,7 +46,7 @@ struct Layer {
     experts: Vec<Count>,
 }
 
-/// How often experts were used. Each layer has its own steps.
+/// How often experts were used: the two counts' weighted mean. Each layer has its own steps.
 #[derive(Clone, Debug)]
 pub struct Counts {
     by: Fading,
@@ -89,18 +89,23 @@ impl Counts {
 
     fn sum(&self, count: Count, step: u64) -> f64 {
         let [first, second] = faded(self.by, count, step);
-        self.by.weight.mul_add(second, first)
+        // As shares of both, which have no overflow.
+        let all = 1.0 + self.by.weight;
+        (self.by.weight / all).mul_add(second, first / all)
     }
 
     /// Those that were used, in order, with how often.
     pub fn all(&self) -> impl Iterator<Item = (ExpertKey, f64)> {
-        (0..).zip(&self.layers).flat_map(move |(layer, of)| {
-            let used = (0..).zip(&of.experts).filter(|(_, count)| count.at > 0);
-            used.map(move |(expert, count)| {
-                let key = ExpertKey { layer, expert };
-                (key, self.sum(*count, of.step))
+        (0..=u16::MAX)
+            .zip(&self.layers)
+            .flat_map(move |(layer, of)| {
+                let used = (0..=u16::MAX).zip(&of.experts);
+                let used = used.filter(|(_, count)| count.at > 0);
+                used.map(move |(expert, count)| {
+                    let key = ExpertKey { layer, expert };
+                    (key, self.sum(*count, of.step))
+                })
             })
-        })
     }
 
     /// How many layers had steps.
@@ -166,10 +171,31 @@ mod tests {
         };
         let mut counts = Counts::new(by).unwrap();
         counts.step(0, &[4]);
-        same(counts.of(key(0, 4)), 1.5);
+        same(counts.of(key(0, 4)), 1.0);
         counts.step(0, &[]);
         counts.step(0, &[4]);
-        same(counts.of(key(0, 4)), 1.25 + 0.5 * 1.5);
+        same(counts.of(key(0, 4)), (1.25 + 0.5 * 1.5) / 1.5);
+    }
+
+    #[test]
+    fn a_huge_weight_still_tells_counts_apart() {
+        let by = Fading {
+            half_lives: [1.0, f64::INFINITY],
+            weight: f64::MAX,
+        };
+        let mut counts = Counts::new(by).unwrap();
+        counts.step(0, &[1, 2]);
+        counts.step(0, &[2]);
+        assert!(counts.of(key(0, 1)) < counts.of(key(0, 2)));
+    }
+
+    #[test]
+    fn the_last_ids_are_counted() {
+        let last = u16::MAX;
+        let mut counts = Counts::new(Fading::once(1.0)).unwrap();
+        counts.step(last, &[last]);
+        let all: Vec<_> = counts.all().collect();
+        assert_eq!(all, [(key(last, last), 1.0)]);
     }
 
     #[test]

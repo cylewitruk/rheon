@@ -127,10 +127,8 @@ impl backend::Backend for Backend {
     }
 
     fn keep_ready(&self, changes: &[(&Buffer, bool)]) {
-        Allocation::keep_ready(
-            &self.ready,
-            changes.iter().map(|(b, ready)| (&*b.0, *ready)),
-        );
+        let changes: Vec<_> = changes.iter().map(|(b, ready)| (&*b.0, *ready)).collect();
+        Allocation::keep_ready(&changes);
     }
 
     fn host_completion(&self) -> Result<(Signal, Completion)> {

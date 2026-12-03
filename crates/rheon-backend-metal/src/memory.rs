@@ -3,10 +3,7 @@
 use std::{
     ops::Range,
     ptr, slice,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -93,13 +90,13 @@ impl Allocation {
         &self.raw.0
     }
 
-    /// Keeps the buffers of one backend, whose [`Ready`] it is, ready for the GPU, or no longer.
-    pub fn keep_ready<'a>(ready: &Ready, changes: impl Iterator<Item = (&'a Self, bool)>) {
-        let changes: Vec<_> = changes
-            .filter(|(of, wanted)| of.is_ready.swap(*wanted, Ordering::AcqRel) != *wanted)
-            .map(|(of, wanted)| (of.metal(), wanted))
-            .collect();
-        ready.change(&changes);
+    /// Keeps buffers ready for the GPU, or no longer: each with whether, one after another.
+    pub fn keep_ready(changes: &[(&Self, bool)]) {
+        for of_one in changes.chunk_by(|(a, _), (b, _)| Arc::ptr_eq(&a.ready, &b.ready)) {
+            let changes = of_one.iter();
+            let changes = changes.map(|(of, wanted)| (of.metal(), &of.is_ready, *wanted));
+            of_one[0].0.ready.change(changes);
+        }
     }
 
     /// Where the GPU has the buffer, for launches that [reach](crate::dispatch::Arguments::reached) it.
@@ -142,7 +139,7 @@ impl Allocation {
 /// Neither a handle nor a [`Grant`] is left, so nothing uses the memory any more.
 impl Drop for Allocation {
     fn drop(&mut self) {
-        Self::keep_ready(&self.ready, [(&*self, false)].into_iter());
+        Self::keep_ready(&[(&*self, false)]);
         let cost = self.raw.0.allocatedSize();
         self.freed.keep(self.padded(), cost, self.raw.clone());
     }
@@ -309,6 +306,7 @@ mod tests {
         assert_matches,
         panic::{self, AssertUnwindSafe},
         sync::Arc,
+        thread,
     };
 
     use objc2_metal::MTLResource as _;
@@ -398,9 +396,7 @@ mod tests {
         let count = || backend.ready.count();
         let [one, two] = [64, 64].map(|len| Allocation::new(&backend, len).unwrap());
         assert_eq!(count(), 0);
-        let keep = |changes: &[(&Allocation, bool)]| {
-            Allocation::keep_ready(&backend.ready, changes.iter().copied());
-        };
+        let keep = Allocation::keep_ready;
         keep(&[(&one, true), (&one, true), (&two, true)]);
         assert_eq!(count(), 2);
         keep(&[(&one, true), (&two, false)]);
@@ -412,6 +408,40 @@ mod tests {
         assert_eq!(count(), 0);
         keep(&[(&again, true)]);
         assert_eq!(count(), 1);
+        // The last one counts.
+        keep(&[(&again, false), (&again, true), (&two, true), (&two, false)]);
+        assert_eq!(count(), 1);
+        keep(&[(&again, true), (&again, false)]);
+        assert_eq!(count(), 0);
+        // Each backend has its own.
+        let other = Backend::new().unwrap();
+        let theirs = Allocation::new(&other, 64).unwrap();
+        keep(&[(&again, true), (&theirs, true), (&two, true)]);
+        assert_eq!((count(), other.ready.count()), (2, 1));
+        drop((theirs, again));
+        assert_eq!((count(), other.ready.count()), (1, 0));
+    }
+
+    /// Whoever comes last decides, and a buffer that is gone isn't in the set.
+    #[test]
+    fn threads_that_disagree_leave_no_buffer_behind() {
+        let backend = Backend::new().unwrap();
+        let one = Allocation::new(&backend, 64).unwrap();
+        thread::scope(|scope| {
+            for ready in [true, false, true, false] {
+                let one = &one;
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        Allocation::keep_ready(&[(one, ready)]);
+                    }
+                });
+            }
+        });
+        assert!(backend.ready.count() < 2);
+        Allocation::keep_ready(&[(&one, true)]);
+        assert_eq!(backend.ready.count(), 1);
+        drop(one);
+        assert_eq!(backend.ready.count(), 0);
     }
 
     #[test]
