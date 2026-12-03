@@ -82,6 +82,11 @@ impl Backend {
             device,
         })
     }
+
+    /// A queue that notes when the GPU runs what it's given: [`Queue::take_times`].
+    pub fn new_timed_queue(&self) -> Result<Queue> {
+        queue::spawn(&self.device, true)
+    }
 }
 
 impl backend::Backend for Backend {
@@ -102,7 +107,7 @@ impl backend::Backend for Backend {
     }
 
     fn new_queue(&self) -> Result<Queue> {
-        queue::spawn(&self.device)
+        queue::spawn(&self.device, false)
     }
 
     fn host_completion(&self) -> Result<(Signal, Completion)> {

@@ -23,6 +23,9 @@ pub trait Engine {
     /// Gets ready for `case`: everything that isn't part of a sample.
     fn prepare(&mut self, case: &Case) -> Result<Prepared, NotRun>;
 
+    /// Gets rid of what the sample before made. Right before each sample, and not timed.
+    fn clear(&mut self) {}
+
     /// Runs sample `id`, and returns once its result is there. All of it is timed.
     fn sample(&mut self, id: usize, times: &mut Times) -> Result<()>;
 
@@ -75,6 +78,7 @@ fn run<E: Engine>(
     let mut ended: Option<Instant> = None;
     for id in 0..samples.total() {
         let mut times = Times::default();
+        engine.clear();
         let start = Instant::now();
         engine.sample(id, &mut times)?;
         let end = Instant::now();

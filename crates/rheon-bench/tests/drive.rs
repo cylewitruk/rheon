@@ -568,7 +568,13 @@ impl Engine for Adds {
         }
     }
 
+    fn clear(&mut self) {
+        self.made = 0;
+        thread::sleep(Duration::from_millis(8));
+    }
+
     fn sample(&mut self, id: usize, times: &mut Times) -> Result<()> {
+        assert_eq!(self.made, 0, "cleared");
         self.made = times.part("add", || id + 1);
         times.part("add", || thread::sleep(Duration::from_millis(1)));
         times.part("add", || thread::sleep(Duration::from_millis(1)));
