@@ -14,7 +14,43 @@ Today the GPU stops in every layer with experts. It picks them, the CPU reads th
 | rheon's own work there, about 50 µs: the route, finding experts, recording, handing over, waking | Measured in the same way |
 | What a layer loses inside a real step | **Not measured.** The [benchmark](17-benchmarks.md#first-results) gives both engines their picks before the clock starts. With 42 layers it would be about 7 ms per token, *if* stops cost as much there and nothing overlaps |
 
-So measuring comes first (step 0). Nothing else is built if there's little to win.
+So measuring came first. It is done.
+
+## What was measured
+
+A chain of 8 layers: a live router, 8 of 288 experts, a sum, and the next layer, back to back. All layers share one set of experts' weights, as 8 sets don't fit. Apple M4 Pro, display off, 12 rounds in turns; each is the median of 64 samples after 64. All of rheon's ways gave the same bytes. MLX picked the same experts in the one sample whose picks were compared.
+
+| | ms | Time ÷ today's | Saved per layer, µs |
+| ---- | ---- | ---- | ---- |
+| rheon today | 6.15 | 1 | |
+| MLX, one graph | **4.37** | 0.714 (0.706 to 0.723) | 222 |
+| MLX that looks at picks on the CPU | 5.51 | 0.899 (0.887 to 0.910) | 82 |
+| **No stops,** a submission per layer | **4.30** | 0.702 (0.694 to 0.709) | 231 |
+| The same, one submission for all | 4.51 | 0.737 (0.729 to 0.745) | 204 |
+| **Start early** on 8 of 8 | 4.37 | 0.713 (0.705 to 0.721) | 223 |
+| On 6 of 8 | 4.65 | 0.760 (0.752 to 0.768) | 187 |
+| On 4 of 8 | 4.70 | 0.767 (0.758 to 0.776) | 181 |
+| On 2 of 8 | 4.79 | 0.780 (0.771 to 0.790) | 170 |
+| On none | 6.16 | 0.999 (0.979 to 1.019) | −1 |
+| On 4 of 8, the others take 2.4 ms to come | 43.1 | 0.884 (0.867 to 0.902) of today's with the same wait | 766 |
+| On 6 of 8, the same | 41.9 | 0.850 (0.845 to 0.855) | 921 |
+
+- **The single call hid it.** There rheon is 1.06 times as slow as MLX. In a chain it is 1.41 times as slow.
+- **Starting early on a few is most of the gain,** as the GPU is kept busy while the CPU looks.
+- **"No stops" and "early" are the most that can be won.** Picks were known from a run before, so nothing looked them up on the GPU yet. Waits for loads were sleeps, without a disk.
+- **A hidden stop was found and taken out** for these numbers: a batch that waits for a load that is done already still makes Metal's thread wait for all that came before. With it, "no stops" was 0.935. Skipping such waits is right by itself, and comes first.
+
+### Metal's loading queue
+
+One record of 14.2 MB from a file that nothing had read, scattered places, three runs of 60, right bytes:
+
+| | Until it's loaded, ms | Until the GPU has used it, ms |
+| ---- | ---- | ---- |
+| Reads of 1 MB by 8 threads, past the file cache | **2.5** | **3.1 to 3.2** |
+| Metal's queue, one load | 6.4 to 6.8 | 7.0 to 7.3 |
+| Metal's queue, loads of 1 MB | 3.8 to 3.9 | 4.3 to 4.4 |
+
+With 8 or 32 records at once, all are the same within 4%: the disk is the limit. And it leaves a copy of all it loads in the file cache. A load past the file's end is reported as complete, without an error. A cancelled one never signals its event, so the GPU would wait for ever. **It isn't used.**
 
 ## Three ways to run a layer
 
@@ -110,24 +146,7 @@ Each pick runs the same function on the same row and the same weights. A row's p
 
 ## Loading for what is missing
 
-The GPU can't ask for a file. A kernel can't start a read, or choose one: the CPU says which bytes go where. But between that and the experts' launch, Metal's [loading queue](https://developer.apple.com/documentation/metal/resource-loading) needs no CPU:
-
-| What it has | What it would be for |
-| ---- | ---- |
-| Loads from a file into a buffer, many at a time, in three priorities, which can be cancelled | Needed experts before guesses. A guess that turns out wrong is cancelled |
-| Signals an event when it's done | The GPU waits for it. The CPU doesn't have to wake up after each load |
-| Writes how it ended into a buffer | The kernel sees by itself whether the record is whole, and runs nothing if it isn't |
-| Waits for an event before it begins | A load that is prepared early, begun at the right time |
-| Reads compressed files | Fewer bytes from the disk, if weights can be packed at all, which 4-bit ones rarely can |
-
-| To find out, with a small program first ([idea 13](06-loading-experts.md#the-ideas)) | |
-| ---- | ---- |
-| Is it faster than reading straight into shared memory? | At one, eight and many loads at a time |
-| What happens if a read fails, or is cancelled? | The event only says *in which order*. Whether it worked is the load's own status. Work that waits must not run on half a record, and must not wait for ever. The slot stays pinned until the load has ended in any way |
-| From where? | The checkpoint's own files and places, with the system's file cache in the same state for both |
-| May submitted work hold its memory while it waits? | [Plan 5](05-routed-layer.md#change-c-get-the-next-work-ready-early-23) says nothing is submitted before what it needs has succeeded |
-
-It fits into way 2, where the others are loaded. It isn't needed for it.
+As today: threads that read straight into the slot. [Metal's loading queue](#metals-loading-queue) is no faster here, and less safe. What makes misses cheaper is asking earlier, which way 2 does, and [guesses](06-loading-experts.md).
 
 ## Later: go on before it's known
 
@@ -157,22 +176,21 @@ Planted mistakes, **on hosted CI only**: the bound of an id is left out, a list 
 
 | | What | Needs |
 | ---- | ---- | ---- |
-| 0 | **Measure.** A chain of 8 layers: each one's result goes through the next one's router, which runs in all of them. MLX's graph; rheon as today; rheon with the picks known before, which shows the most that can be won. Pairs, whole time, and the GPU's idle gaps. Layers have their own weights if they fit, else they share, and the report says so. Also: slot numbers against addresses, and ways to declare memory | A free GPU, about half an hour |
-| 0b | **Way 2, as a trial:** none, some and all picks on the list; the others loaded already, or on disk. Pairs, whole time, and how much runs at the same time | The same |
-| 0c | **Metal's loading queue:** a small program, as above | A free disk and GPU |
+| 0 | Measured, as above | Done |
+| 0b | Batches don't wait for what is done | CPU, then a free GPU |
 | 1 | Slots in large buffers; lists; `Resident`; `RunsRouted` on the CPU; failure tests | CPU |
 | 2 | Way 1 on Metal, and GLM-5 | A free GPU |
 | 3 | Way 2, with lists from the kept group | A free GPU |
 | 4 | The chain again: layers per submission, long prompts, missing experts | A free host |
-| 5 | Loading by Metal's queue, and going on before it's known, each only after its own numbers | A free host |
+| 5 | Going on before it's known, only after its own numbers | A free host |
 
-**When it ends early,** each for itself: way 1 isn't built if a layer's gain in step 0 is below 20 µs (0.84 ms over 42 layers) with its whole interval. Way 2 isn't if 0b shows no gain with some picks on the list, or a loss with none that can't be avoided by choosing way 3 before. Loading by Metal's queue isn't if 0c shows none.
+Both ways pass what was asked of them: 20 µs per layer for way 1, and a gain with some picks on the list for way 2. Way 2 with none on the list costs nothing here, as nothing is submitted then. The GPU's version can't know that before, so it's measured again.
 
 ## Not decided
 
 | | Choices |
 | ---- | ---- |
-| How many layers per submission | Tried: all, 1, 4, 8 |
+| How many layers per submission | One was best here (4.30 ms), then 2, 4 and all (4.41 to 4.51) |
 | Long prompts | Each pick reads its expert's weights on its own, as today. From some number of picks on, sorting them by expert is faster |
 | Who is on the list besides the group | All that is loaded, if it can be taken off again in time |
 | Afterwards | Sampling on the GPU (one more stop per token), and recorded commands used again |
