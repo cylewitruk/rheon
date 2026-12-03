@@ -1,6 +1,9 @@
-//! Completions resolved from the host, shared by backends whose completion points need no device support.
+//! What backends share: completions that are resolved from the host, and memories that hold several buffers.
 
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+};
 
 use crate::{Error, Result, backend};
 
@@ -92,5 +95,57 @@ impl Drop for Signal {
         if let Some(completion) = self.0.take() {
             completion.resolve(Err(Arc::new(Error::Abandoned)));
         }
+    }
+}
+
+/// How far the live handles of one memory reach. Bytes past all of them are given out, to one at a time. Each handle counts from when it's
+/// made until its last use has ended.
+#[derive(Debug)]
+pub struct Reach {
+    len: usize,
+    /// The ends of the handles, each with how many end there.
+    ends: Mutex<BTreeMap<usize, usize>>,
+}
+
+impl Reach {
+    /// A memory of `len` bytes, without a handle.
+    pub const fn new(len: usize) -> Self {
+        Self {
+            len,
+            ends: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Counts a handle that ends at `end`.
+    pub fn add(&self, end: usize) {
+        *self.lock().entry(end).or_default() += 1;
+    }
+
+    /// Counts a handle of `bytes` from `end` on, and returns where it ends; `None` if they don't fit, or a handle reaches further than
+    /// `end`.
+    pub fn add_after(&self, end: usize, bytes: usize) -> Option<usize> {
+        let mut ends = self.lock();
+        let last = ends.last_key_value().map_or(0, |(end, _)| *end);
+        let next = end.checked_add(bytes).filter(|next| *next <= self.len)?;
+        if last > end {
+            return None;
+        }
+        *ends.entry(next).or_default() += 1;
+        Some(next)
+    }
+
+    /// Takes back a handle that ends at `end`.
+    pub fn release(&self, end: usize) {
+        let mut ends = self.lock();
+        if let Entry::Occupied(mut count) = ends.entry(end) {
+            *count.get_mut() -= 1;
+            if *count.get() == 0 {
+                count.remove();
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<usize, usize>> {
+        self.ends.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

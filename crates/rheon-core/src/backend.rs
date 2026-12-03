@@ -7,6 +7,7 @@
 
 use std::{
     fmt,
+    ops::Deref,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -39,6 +40,58 @@ pub trait Backend: Send + Sync + Sized + 'static {
     fn keep_ready(&self, _changes: &[(&Self::Buffer, bool)]) {}
     /// Creates a completion resolved from the host, with its single producer.
     fn host_completion(&self) -> Result<(Self::Signal, Self::Completion)>;
+
+    /// What the bytes of a row have to be a multiple of, for rows to be put behind each other: see
+    /// [`alloc_after`](Self::alloc_after). `None` if the backend doesn't do that.
+    fn row_align(&self) -> Option<usize> {
+        None
+    }
+    /// Allocates a zeroed buffer for `desc`, in a memory that has room for `room` more bytes behind it.
+    fn alloc_with_room(&self, desc: &TensorDesc, _room: usize) -> Result<Self::Buffer> {
+        self.alloc(desc)
+    }
+    /// A buffer for `desc` right behind `before`, in the same memory; `None` if there is no room, or any live handle reaches further.
+    /// It holds anything.
+    fn alloc_after(
+        &self,
+        _before: &Self::Buffer,
+        _desc: &TensorDesc,
+    ) -> Result<Option<Self::Buffer>> {
+        Ok(None)
+    }
+    /// Gives up writing a buffer for good, and keeps its first `bytes`: a handle that reads `before`, and then those. Hands it back if it
+    /// isn't right behind `before`, if it [is in use](DeviceBuffer::in_use), or if it can't be cut there.
+    fn freeze(
+        &self,
+        before: Option<&Frozen<Self::Buffer>>,
+        buffer: Self::Buffer,
+        bytes: usize,
+    ) -> Result<Frozen<Self::Buffer>, Self::Buffer> {
+        if before.is_none() && bytes == buffer.byte_len() && !buffer.in_use() {
+            Ok(Frozen::new(buffer))
+        } else {
+            Err(buffer)
+        }
+    }
+}
+
+/// A buffer that is only read from now on.
+#[derive(Debug)]
+pub struct Frozen<T>(T);
+
+impl<T> Frozen<T> {
+    /// Gives up writing `buffer` for good.
+    pub const fn new(buffer: T) -> Self {
+        Self(buffer)
+    }
+}
+
+impl<T> Deref for Frozen<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
 }
 
 /// Device memory owned by a backend.

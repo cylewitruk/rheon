@@ -12,12 +12,11 @@
 //! let alias = buffer.clone();
 //! ```
 
-#[cfg(feature = "base")]
-use std::sync::RwLockReadGuard;
 use std::{
+    ops::{Deref, Range},
     panic::{self, AssertUnwindSafe},
     sync::{
-        Arc, PoisonError, RwLock,
+        Arc, PoisonError, RwLock, RwLockReadGuard,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -25,9 +24,9 @@ use std::{
 };
 
 use rheon_core::{
-    BatchId, Error, Lease, QueueId, Result, TensorDesc, TensorView,
+    BatchId, Error, Frozen, Lease, QueueId, Result, TensorDesc, TensorView,
     backend::{self, DeviceBuffer as _},
-    host::Outcome,
+    host::{Outcome, Reach},
 };
 
 pub use rheon_core::host::{Completion, Signal};
@@ -78,12 +77,7 @@ impl backend::Backend for Backend {
         let len = desc
             .checked_byte_len()
             .ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(len)
-            .map_err(|e| Error::Backend(format!("can't allocate {desc:?}: {e}")))?;
-        bytes.resize(len, 0);
-        Ok(Buffer::from_bytes(bytes))
+        Ok(Buffer::from_bytes(zeros(len)?))
     }
 
     fn upload(&self, tensor: &TensorView<'_>) -> Result<Buffer> {
@@ -97,13 +91,130 @@ impl backend::Backend for Backend {
     fn host_completion(&self) -> Result<(Signal, Completion)> {
         Ok(Signal::new())
     }
+
+    fn row_align(&self) -> Option<usize> {
+        Some(1)
+    }
+
+    fn alloc_with_room(&self, desc: &TensorDesc, room: usize) -> Result<Buffer> {
+        let too_large = || Error::Shape(format!("{desc:?} and {room} bytes are too large"));
+        let len = desc.checked_byte_len().ok_or_else(too_large)?;
+        let all = len.checked_add(room).ok_or_else(too_large)?;
+        Ok(Buffer::new(zeros(all)?, 0..len))
+    }
+
+    fn alloc_after(&self, before: &Buffer, desc: &TensorDesc) -> Result<Option<Buffer>> {
+        let len = desc.checked_byte_len();
+        let len = len.ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))?;
+        let (memory, start) = (&before.0.memory, before.0.range.end);
+        Ok(memory.reach.add_after(start, len).map(|end| {
+            let memory = Arc::clone(memory);
+            Buffer::of(Part {
+                memory,
+                range: start..end,
+            })
+        }))
+    }
+
+    fn freeze(
+        &self,
+        before: Option<&Frozen<Buffer>>,
+        buffer: Buffer,
+        bytes: usize,
+    ) -> Result<Frozen<Buffer>, Buffer> {
+        let part = &buffer.0;
+        let mut start = part.range.start;
+        if let Some(before) = before {
+            let follows =
+                Arc::ptr_eq(&before.0.memory, &part.memory) && before.0.range.end == start;
+            if !follows {
+                return Err(buffer);
+            }
+            start = before.0.range.start;
+        }
+        if buffer.in_use() || bytes > part.range.len() {
+            return Err(buffer);
+        }
+        let end = part.range.start + bytes;
+        // Before the buffer gives up its own.
+        part.memory.reach.add(end);
+        Ok(Frozen::new(Buffer::of(Part {
+            memory: Arc::clone(&part.memory),
+            range: start..end,
+        })))
+    }
 }
 
-type Bytes = Arc<RwLock<Vec<u8>>>;
+/// `len` zeros, if there are that many.
+fn zeros(len: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|e| Error::Backend(format!("can't allocate {len} bytes: {e}")))?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
+/// Host memory that buffers are parts of.
+#[derive(Debug)]
+struct Memory {
+    bytes: RwLock<Vec<u8>>,
+    reach: Reach,
+}
+
+/// Bytes of a memory. No command holds a lock on one part while it takes another's, which may be of the same memory.
+#[derive(Debug)]
+struct Part {
+    memory: Arc<Memory>,
+    range: Range<usize>,
+}
+
+impl Part {
+    fn read(&self) -> Locked<'_> {
+        Locked {
+            all: self
+                .memory
+                .bytes
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+            range: self.range.clone(),
+        }
+    }
+
+    /// Changes the bytes.
+    fn change<T>(&self, change: impl FnOnce(&mut [u8]) -> T) -> T {
+        let mut all = self
+            .memory
+            .bytes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        change(&mut all[self.range.clone()])
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        self.memory.reach.release(self.range.end);
+    }
+}
+
+/// A part's bytes, which nobody writes meanwhile.
+struct Locked<'a> {
+    all: RwLockReadGuard<'a, Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl Deref for Locked<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.all[self.range.clone()]
+    }
+}
 
 /// Host memory. Not `Clone`: aliases exist only inside this crate, for queued commands.
 #[derive(Debug)]
-pub struct Buffer(Bytes, backend::BufferId);
+pub struct Buffer(Arc<Part>, backend::BufferId);
 
 impl Default for Buffer {
     fn default() -> Self {
@@ -114,9 +225,24 @@ impl Default for Buffer {
 impl Buffer {
     /// Wraps `bytes`.
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        let range = 0..bytes.len();
+        Self::new(bytes, range)
+    }
+
+    /// The bytes `range` of a memory of its own.
+    fn new(bytes: Vec<u8>, range: Range<usize>) -> Self {
+        let reach = Reach::new(bytes.len());
+        reach.add(range.end);
+        let bytes = RwLock::new(bytes);
+        let memory = Arc::new(Memory { bytes, reach });
+        Self::of(Part { memory, range })
+    }
+
+    /// A handle of its own.
+    fn of(part: Part) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self(Arc::new(RwLock::new(bytes)), backend::BufferId::new(id))
+        Self(Arc::new(part), backend::BufferId::new(id))
     }
 
     /// A buffer holding `values`.
@@ -131,10 +257,7 @@ impl Buffer {
 
     /// The contents.
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.0.read().to_vec()
     }
 
     /// Overwrites the contents with `values`, which must fill the buffer exactly.
@@ -143,22 +266,21 @@ impl Buffer {
     }
 
     #[cfg(feature = "base")]
-    fn lock(&self) -> RwLockReadGuard<'_, Vec<u8>> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> Locked<'_> {
+        self.0.read()
     }
 
     /// Overwrites the contents with `bytes`, which must fill the buffer exactly.
     #[cfg(feature = "base")]
     fn overwrite(&self, bytes: &[u8]) -> Result<()> {
-        let mut to = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        if to.len() != bytes.len() {
+        let len = self.0.range.len();
+        if len != bytes.len() {
             return Err(Error::Shape(format!(
-                "{} bytes into a {}-byte buffer",
-                bytes.len(),
-                to.len()
+                "{} bytes into a {len}-byte buffer",
+                bytes.len()
             )));
         }
-        to.copy_from_slice(bytes);
+        self.0.change(|to| to.copy_from_slice(bytes));
         Ok(())
     }
 
@@ -171,7 +293,7 @@ impl backend::DeviceBuffer for Buffer {
     type Writer = Writer;
 
     fn byte_len(&self) -> usize {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).len()
+        self.0.range.len()
     }
 
     fn id(&self) -> backend::BufferId {
@@ -190,24 +312,23 @@ impl backend::DeviceBuffer for Buffer {
 
 /// Write access to a [`Buffer`], from [`DeviceBuffer::writer`](backend::DeviceBuffer::writer).
 #[derive(Debug)]
-pub struct Writer(Bytes);
+pub struct Writer(Arc<Part>);
 
 impl backend::BufferWriter for Writer {
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
-        let mut to = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let len = to.len();
-        let range = offset.checked_add(bytes.len()).map(|end| offset..end);
-        let to = range
-            .and_then(|range| to.get_mut(range))
-            .ok_or_else(|| Error::Shape(format!("{} bytes at {offset} of {len}", bytes.len())))?;
-        to.copy_from_slice(bytes);
-        Ok(())
+        self.0.change(|to| {
+            let len = to.len();
+            let range = offset.checked_add(bytes.len()).map(|end| offset..end);
+            let to = range.and_then(|range| to.get_mut(range));
+            to.ok_or_else(|| Error::Shape(format!("{} bytes at {offset} of {len}", bytes.len())))?
+                .copy_from_slice(bytes);
+            Ok(())
+        })
     }
 }
 
-fn read_f32s(bytes: &Bytes) -> Vec<f32> {
-    let bytes = bytes.read().unwrap_or_else(PoisonError::into_inner);
-    bytes
+fn read_f32s(part: &Part) -> Vec<f32> {
+    part.read()
         .as_chunks::<4>()
         .0
         .iter()
@@ -215,18 +336,19 @@ fn read_f32s(bytes: &Bytes) -> Vec<f32> {
         .collect()
 }
 
-fn write_f32s(bytes: &Bytes, values: &[f32]) -> Result<()> {
-    let mut bytes = bytes.write().unwrap_or_else(PoisonError::into_inner);
-    if bytes.len() != values.len() * 4 {
+fn write_f32s(part: &Part, values: &[f32]) -> Result<()> {
+    let len = part.range.len();
+    if len != values.len() * 4 {
         return Err(Error::Shape(format!(
-            "{} f32 values into a {}-byte buffer",
-            values.len(),
-            bytes.len()
+            "{} f32 values into a {len}-byte buffer",
+            values.len()
         )));
     }
-    for (dst, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
-        *dst = v.to_le_bytes();
-    }
+    part.change(|bytes| {
+        for (dst, v) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+            *dst = v.to_le_bytes();
+        }
+    });
     Ok(())
 }
 

@@ -357,7 +357,7 @@ fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32]) -> Vec<f32> {
 /// The values of cached rows, in order.
 pub fn read(t: Element, rows: &[Segment], width: usize) -> Vec<f32> {
     rows.iter()
-        .flat_map(|r| t.read(&r.buffer)[r.start * width..][..r.rows * width].to_vec())
+        .flat_map(|r| t.read_part(&r.buffer, r.start * width..(r.start + r.rows) * width))
         .collect()
 }
 
