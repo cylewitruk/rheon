@@ -49,9 +49,9 @@ The same chain, with all experts loaded. 12 rounds, four in each of three proces
 | The same, after each layer | 4.57 | 1.05 |
 | No stops, with known picks | 4.30 | 0.98 |
 
-- **Done:** at most 1.05 was asked for.
+- **Done, for this chain:** at most 1.05 was asked for. It submits without the [limit](#in-the-code) of three. With it, it's to be measured.
 - **Not like the last row:** there, experts didn't wait for their router, which takes 80 µs by itself.
-- **Ordering picks once per row,** not for each value, took off 9 µs per layer.
+- **Ordering picks once per row,** not for each value, took off about 11 µs per layer.
 - **Telling the GPU of 288 buffers per submission** costs nothing that shows: with the buffers kept ready instead, it took as long. So a table of addresses is what is used, not slots in large buffers.
 
 ### Metal's loading queue
@@ -111,7 +111,9 @@ Way 2   GPU  router ─ experts on the list ──────┐┌ the others,
 
 ## The list
 
-**One block of memory for many slots.** Today each slot has a buffer of its own, so the GPU would have to be told of every one: 12,000 in a token. Instead, a store's slots are places in a few large buffers, all of the same size. The list then holds a *slot number* for each expert, or *none*. The kernel has the buffers bound, as any other argument.
+**A table of addresses:** where each expert's matrices are, or *none*. The kernel reads the table, and the GPU is told of all listed buffers once per submission.
+
+**Planned at first, and not needed:** slots as places in a few large buffers, and slot numbers in the list. Telling the GPU of 288 buffers [costs nothing that shows](#way-1-as-built). What the table below says of large buffers is for then.
 
 | Question | Answer |
 | ---- | ---- |
@@ -126,12 +128,10 @@ Placing slots together is something a backend *may* do (`alloc_many`, with the m
 
 A store with room for everything has one list, for good. That is `Resident`, the simplest store, and it's built first.
 
-If measuring says that bound buffers with slot numbers aren't faster than a table of addresses, the second stays, as it is there.
-
 ## A pick that isn't there
 
-- **Way 1 can't have one,** unless something is wrong. The kernel still checks each id, in 32 bits, before it looks it up. An id that isn't an expert, or has no slot, reads nothing. Its output is zeros, and the submission's *error word* is set.
-- **A launch has an error word of its own,** zeroed before. What follows in the same batch may still run, on zeros. What ended it is read before anything is reported, landed or published. The first failure of a step counts, also if later submissions succeed.
+- **Way 1 can't have one,** unless something is wrong. The kernel still checks each id, in 32 bits, before it looks it up. An id that isn't an expert, or has no slot, reads nothing. That pick's output is zeros, the launch's *error word* is set, and the row it's added to holds anything.
+- **A launch has an error word of its own,** zeroed before. What follows in the same batch may still run. What ended it is read before anything is reported, landed or published. The first failure of a step counts, also if later submissions succeed.
 - **In way 2** both sides go by the same snapshot. What isn't on it is an ordinary miss, for the CPU. Each side writes its outputs by row and pick, so each pick is run once, by one of them. They are added up once, after both have succeeded.
 - **In way 2 the CPU sees the router's end early.** The router is submitted by itself, the experts on the list right behind it. The CPU lands the route while those run. Today, the work behind a boundary is opened only afterwards.
 - **If anything fails,** what was submitted is waited for before leases go back. What ran ahead wrote only the step's own memory.
@@ -151,14 +151,14 @@ Each pick runs the same function on the same row and the same weights. A row's p
 
 | Crate | New |
 | ---- | ---- |
-| `core` | A device route among what lowering binds. Slots from a few large allocations (`Backend::alloc_many`, which by default makes one for each) |
+| `core` | A device route among what lowering binds. Cuts that don't wait. Queues with an identity |
 | `rheon-experts` | Lists of what is loaded, `Resident`, and the same from `OnDemand` with a kept group |
 | `layers-moe` | `RunsRouted<B, X>`: a way to run experts from a device route and a list. `RunsExperts` stays, and is what it falls back to. Any crate may write either |
 | `backend-cpu` | The reference: it reads the route when its op runs |
-| `backend-metal` | A kernel that looks up slots, and one that adds up in order. Step ends that look at error words |
-| `arch-glm5` | Segments end only at routers whose layer needs the CPU |
+| `backend-metal` | A kernel that looks up addresses, and one that orders picks. Batches that look at error words when they end |
+| `arch-glm5` | Every router ends a segment. Only routes that the CPU needs land |
 
-**No hidden stop.** Today, work that continues a step makes Metal's thread wait for what came before. Submissions of one step on one queue don't need that, as Metal keeps their order. So a step may have several submissions and one completion. Three may be on the way, unless the step says otherwise, so a long prompt doesn't fill the memory with scratch. The host sees nothing of a step after a segment that failed.
+**No hidden stop.** Today, work that continues a step makes Metal's thread wait for what came before. Submissions of one step on one queue don't need that, as Metal keeps their order. So a step may have several submissions and one completion. Three may be on the way, unless the step says otherwise. That is a number, not bytes: for a long prompt, scratch is up to three times a layer's. The host sees nothing of a step after a segment that failed.
 
 ## Loading for what is missing
 

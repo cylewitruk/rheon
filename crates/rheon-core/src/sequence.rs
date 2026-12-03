@@ -288,7 +288,9 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         }
     }
 
-    /// How many segments that end in a [`Cut::Submit`] may be under way: 3, unless this says otherwise. Each keeps its scratch memory.
+    /// How many segments that follow each other by a [`Cut::Submit`] may be under way, with the one that's recorded: 3, unless this says
+    /// otherwise. Each keeps its scratch memory. The host waits for the oldest before it records another, so nothing that they wait for may
+    /// need this thread.
     pub const fn run_ahead(&mut self, most: NonZeroUsize) {
         self.most_ahead = most.get();
     }
@@ -372,6 +374,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         let mut start = 0;
         for &cut in cuts {
             let end = cut.stage();
+            self.wait_ahead(self.most_ahead - 1)?;
             self.lower_stages(plan, start..end, lowerers, values, sequences)?;
             let done = self.commit_segment(queue)?;
             match cut {
@@ -384,13 +387,13 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
                     self.ahead = (0, None);
                 }
                 Cut::Submit(_) => {
-                    self.wait_ahead(self.most_ahead)?;
                     self.continue_after(queue, None);
                     self.ahead.1 = Some(queue.id());
                 }
             }
             start = end;
         }
+        self.wait_ahead(self.most_ahead - 1)?;
         self.lower_stages(
             plan,
             start..plan.stages().len(),

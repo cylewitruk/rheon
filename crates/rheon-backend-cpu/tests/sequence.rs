@@ -520,14 +520,15 @@ fn nobody_lands_after_a_segment_that_failed() {
     let queue = queue();
     let mut seq = Sequence::new(Kv::default());
     let plan = plan_with(1, 3);
-    let (signal, gate) = gate();
+    let (signal, failed) = gate();
     signal.complete(Err(Error::Backend("first".into())));
+    let (second, waits) = gate();
     let mut step = Step::new(&queue);
     step.stage(&mut seq, 1).unwrap();
     let outcome = step.encode_segmented(
         &queue,
         &plan,
-        &Gates::new([gate]),
+        &Gates::new([failed, waits]),
         &mut Bindings::new(&plan),
         &[&seq],
         &[Cut::Submit(1), Cut::Land(2)],
@@ -535,13 +536,19 @@ fn nobody_lands_after_a_segment_that_failed() {
     );
     assert_matches!(outcome, Err(Error::Upstream(_)));
     assert_matches!(step.submit(&queue), Err(Error::InvalidConfig(_)));
-    assert_eq!((seq.position(), seq.is_busy(), pages(&seq)), (0, false, 0));
+    // The second one is still under way.
+    assert!(seq.is_busy());
+    second.complete(Ok(()));
+    while seq.is_busy() {
+        thread::yield_now();
+    }
+    assert_eq!((seq.position(), pages(&seq)), (0, 0));
 }
 
 /// The host waits for the oldest segment once as many are under way as may be.
 #[test]
 fn a_step_goes_on_only_so_far_ahead() {
-    for (most, ends) in [(1, 2), (2, 1), (3, 0)] {
+    for (most, ends) in [(1, 3), (2, 2), (3, 1), (4, 0)] {
         let queue = queue();
         let mut seq = Sequence::new(Kv::default());
         let plan = plan_with(1, 4);
