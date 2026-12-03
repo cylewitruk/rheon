@@ -22,20 +22,20 @@ Replacing one makes another model.
 
 | Architecture | Asks for | Status |
 | ---- | ---- | ---- |
-| `Attention` | *Keys*, *sources*, *combine*, norms, positions | [18](plans/18-second-model.md) |
+| `Attention` | *Keys*, *sources*, *combine*, norms, positions | Built |
 | `Sparse`: attention to what an index chose | Keys, and an *index* | GLM-5's: built, Metal; 18 as a part |
 | `Linear`: a memory that each row changes | A *transition* | Delta's: built, Metal; 18 as a part |
 | `StateSpace`: a selective scan | Its scan and its projections | Open |
 | `Convolution`: the last few rows, weighed | Its kernel | Open (LFM2) |
 | `Cross`: rows of another input | Keys, combine | Open (vision, speech) |
-| One's own | A `Mixer` | 18 |
+| One's own | A `Mixer` | [18](plans/18-second-model.md) |
 
 | Slot | Choices |
 | ---- | ---- |
-| **Keys:** what is made and kept for each row | Grouped (MHA, GQA and MQA are one, with a number of heads): 18. Latent (MLA): built, Metal; 18 as a part. One's own |
-| **Sources:** which rows a row may read | All, the last `n`, its block of `n`: 18. Every `n`-th: open. Rows, then compressed entries: open. One's own |
-| **Combine:** scores to a sum | Softmax, with a sink (gpt-oss) or not, after steps of one's own (Gemma's soft cap, ALiBi's distances): 18 |
-| **Cache:** whose it is | A layer's own, or another layer's: 18 |
+| **Keys:** what is made and kept for each row | Grouped (MHA, GQA and MQA are one, with a number of heads): built. Latent (MLA): built, Metal; 18 as a part. One's own |
+| **Sources:** which rows a row may read | All: built. The last `n`, its block of `n`: 18. Every `n`-th: open. Rows, then compressed entries: open. One's own |
+| **Combine:** scores to a sum | Softmax: built. With a sink (gpt-oss), after steps of one's own (Gemma's soft cap, ALiBi's distances): 18 |
+| **Cache:** whose it is | A layer's own: built. Another layer's: 18 |
 
 **Sparse.** In the authors' code, GLM-5's index is made from DeepSeek-V3.2's. What all of them share: a decision, per row, about which entries attention reads. How the decision is made has parts, and each family fills them in its own way:
 
@@ -69,10 +69,10 @@ Four choices, as they vary apart:
 
 | Slot | Choices |
 | ---- | ---- |
-| **Kind** | None (NoPE), rotation (RoPE): 18. A penalty by distance (ALiBi: BLOOM, MPT), a learned relative bias (T5), a learned row (GPT-2): open. One's own |
-| **Frequencies** | Plain, Llama 3's: 18. Linear, YaRN's, LongRoPE's, proportional: open. They are tables, from a formula |
-| **When they change** | Never: 18. With the length (dynamic; LongRoPE picks one of two tables): open |
-| **What is turned** | The whole head: 18. A part of it (GPT-NeoX, GLM-4), several axes (vision): open. A number, and a list |
+| **Kind** | Rotation (RoPE): built. None (NoPE): 18. A penalty by distance (ALiBi: BLOOM, MPT), a learned relative bias (T5), a learned row (GPT-2): open. One's own |
+| **Frequencies** | Plain, Llama 3's: built. Linear, YaRN's, LongRoPE's, proportional: open. They are tables, from a formula |
+| **When they change** | Never: built. With the length (dynamic; LongRoPE picks one of two tables): open |
+| **What is turned** | The whole head: built. A part of it (GPT-NeoX, GLM-4), several axes (vision): open. A number, and a list |
 
 A size on `cos` and `sin` (YaRN's) is a number.
 
@@ -114,14 +114,14 @@ An activation may depend on its row: Gemma 3n subtracts a cut-off from the row's
 | Sides | Two mixers in one layer, with a join | Falcon-H1 | 18 has the place |
 | One's own | A `ResidualKind` | | Built |
 
-**Norms** are a slot: RMS with its weight after rounding (built) or before (18), without weight (18), layer norm (inside GLM-5's index; open as a part), none, one's own.
+**Norms** are a slot: RMS with its weight after rounding or before (built), without weight (18), layer norm (inside GLM-5's index; open as a part), none, one's own.
 
 ### Ends
 
 | Name | Found in | Status |
 | ---- | ---- | ---- |
 | A head of its own | Larger Llamas, GLM-5 | Built |
-| The embedding is the head | Small Llama, Qwen, Gemma | 18 |
+| The embedding is the head | Small Llama, Qwen, Gemma | Built |
 | Scaled embedding; squashed scores | Gemma | Open |
 | Inputs for every layer | Gemma 3n | Open |
 | A draft head (MTP) | DeepSeek-V3. GLM-5 has one in its weights, not in its public code | [7](plans/07-guessing-ahead.md) |

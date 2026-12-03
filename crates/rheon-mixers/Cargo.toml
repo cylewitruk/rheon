@@ -1,0 +1,16 @@
+[package]
+name = "rheon-mixers"
+description = "What reads the past: ready-made mixers for rheon, and what one's own has to be."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+rheon-layers-attn.workspace = true
+rheon-layers-base.workspace = true
+rheon-states.workspace = true
+
+[lints]
+workspace = true

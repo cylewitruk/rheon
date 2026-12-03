@@ -379,6 +379,14 @@ impl Sources for SelfThenFirst {
     fn reads((): &(), place: usize, out: &mut Vec<Range<usize>>) {
         out.extend([place..place + 1, 0..1]);
     }
+
+    fn window((): &()) -> Option<NonZeroUsize> {
+        None
+    }
+
+    fn read_the_step((): &()) -> bool {
+        true
+    }
 }
 
 fn softmax<'a>() -> Combining<'a, Backend> {

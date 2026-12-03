@@ -39,7 +39,8 @@ use rheon_layers_base::Linear;
 pub use rheon_core::CacheRows;
 
 pub use attend::{
-    Attend, AttendParams, Combine, Combining, KeyedRows, ScoreStep, Sink, Softmax, check_attend,
+    Attend, AttendParams, Combine, Combining, HeadWidths, KeyedRows, ScoreStep, Sink, Softmax,
+    check_attend,
 };
 pub use rotate::{Frequencies, Rotate, RotateParams, Scaling, Span, check_rotate};
 pub use sources::Sources;

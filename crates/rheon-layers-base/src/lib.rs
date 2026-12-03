@@ -5,6 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod load;
+
+pub use load::Loader;
+
 use rheon_core::{Backend, CacheRows, DType, QuantFormat, Result, TensorDesc, WeightArithmetic};
 
 /// Products with matrices in format `Q`. Each call says which weights it uses; one the backend can't compute fails.
@@ -53,6 +57,38 @@ pub trait BiasedLinear<Q: QuantFormat>: Linear<Q> {
         x: &Self::Buffer,
         out: &mut Self::Buffer,
     ) -> Result<()>;
+}
+
+/// A matrix, and what is added to its products, if anything.
+#[derive(Debug)]
+pub struct Product<M, B: Backend> {
+    /// The matrix, `[outputs, inputs]`.
+    pub matrix: M,
+    /// One `f32` per output.
+    pub bias: Option<B::Buffer>,
+}
+
+impl<M, B: Backend> Product<M, B> {
+    /// Encodes `out = T(x · matrixᵀ + bias)`.
+    pub fn encode<Q: QuantFormat>(
+        &self,
+        backend: &B,
+        batch: &mut B::Batch,
+        dtype: DType,
+        arithmetic: WeightArithmetic,
+        x: &B::Buffer,
+        out: &mut B::Buffer,
+    ) -> Result<()>
+    where
+        B: BiasedLinear<Q, Matrix = M>,
+    {
+        match &self.bias {
+            None => backend.matmul(batch, dtype, arithmetic, &self.matrix, x, out),
+            Some(bias) => {
+                backend.matmul_biased(batch, dtype, arithmetic, &self.matrix, bias, x, out)
+            }
+        }
+    }
 }
 
 /// Products whose rows don't depend on the other rows of the call, as exact mode requires.

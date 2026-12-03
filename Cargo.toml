@@ -10,6 +10,8 @@ repository = "https://github.com/cylewitruk/rheon"
 
 [workspace.dependencies]
 rheon-core = { path = "crates/rheon-core" }
+rheon-decoder = { path = "crates/rheon-decoder" }
+rheon-mixers = { path = "crates/rheon-mixers" }
 rheon-plan = { path = "crates/rheon-plan" }
 rheon-arch-glm5 = { path = "crates/rheon-arch-glm5" }
 rheon-arch-llama = { path = "crates/rheon-arch-llama" }
