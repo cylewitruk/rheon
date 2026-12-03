@@ -66,6 +66,22 @@ impl Matrix {
         }
     }
 
+    /// Whether one launch takes both matrices' rows.
+    #[cfg(feature = "moe")]
+    #[cfg_attr(
+        not(feature = "quant-mlx"),
+        expect(unused_variables, reason = "unquantized matrices have one each")
+    )]
+    fn is_picked_with(&self, other: &Self, arithmetic: WeightArithmetic) -> bool {
+        match (&self.0, &other.0) {
+            #[cfg(feature = "quant-mlx")]
+            (Kind::Quantized(a), Kind::Quantized(b)) => {
+                arithmetic == WeightArithmetic::Stored && a.is_like(b)
+            }
+            _ => false,
+        }
+    }
+
     /// Fails if the matrix is quantized: the rows of such a product may depend on each other, which [`ExactLinear<Dense>`]
     /// rules out.
     #[cfg_attr(
@@ -203,7 +219,7 @@ pub fn view(buffer: &Buffer) -> View {
 /// Copies a tensor to the device, with `padding` zero bytes after it.
 pub fn copy(backend: &Backend, tensor: &TensorView<'_>, padding: usize) -> Result<View> {
     let bytes = tensor.bytes();
-    let allocation = Allocation::new(&backend.device, bytes.len() + padding)?;
+    let allocation = Allocation::new(backend, bytes.len() + padding)?;
     allocation.write(0, bytes)?;
     Ok(View::from(Arc::new(allocation)))
 }
@@ -267,42 +283,79 @@ pub unsafe fn product(
     }
 }
 
-/// A forward product with an expert's matrix, whose rows are picks: with the kernels that MLX's gathers use.
+/// Whether [`gathered`] takes rows of `x` in any order.
+#[cfg(feature = "moe")]
+pub fn takes_any_rows<'a>(
+    arithmetic: WeightArithmetic,
+    mut matrices: impl Iterator<Item = &'a Matrix>,
+) -> bool {
+    arithmetic == WeightArithmetic::Stored && matrices.all(|m| m.unquantized().is_err())
+}
+
+/// Forward products with experts' matrices, whose rows are picks: with the kernels that MLX's gathers use. Each matrix has the next
+/// of the rows, as many as its count. Row `i` of `out` is of row `rows[i]` of `x`.
 ///
 /// # Safety
 ///
-/// `x` and `out` must hold the rows of `size`.
+/// `x` must hold the rows that are named, and `out` one of `outputs` values for each. Unless [any rows](takes_any_rows) are taken,
+/// those of a matrix must follow each other in `x`.
 #[cfg(feature = "moe")]
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
-#[cfg_attr(
-    not(feature = "quant-mlx"),
-    expect(
-        unused_variables,
-        reason = "unquantized matrices have one kind of weights"
-    )
-)]
 pub unsafe fn gathered(
     backend: &Backend,
     batch: &mut Batch,
     dtype: DType,
     arithmetic: WeightArithmetic,
-    matrix: &Matrix,
-    x: View,
-    out: View,
-    size: Size,
+    matrices: &[(&Matrix, usize)],
+    (x, rows): (&View, &[usize]),
+    out: &View,
+    [inputs, outputs]: [usize; 2],
 ) -> Result<()> {
-    matrix.check_size(false, size)?;
-    match &matrix.0 {
-        Kind::Dense(matrix) => {
-            // SAFETY: as for this function, and the size is checked.
-            unsafe { dense_product(backend, batch, dtype, false, matrix, x, out, size) }
+    let mut at = 0;
+    for alike in matrices.chunk_by(|(a, _), (b, _)| a.is_picked_with(b, arithmetic)) {
+        let count = alike.iter().map(|(_, count)| count).sum();
+        let taken = &rows[at..at + count];
+        let size = Size {
+            rows: count,
+            inputs,
+            outputs,
+            together: outputs,
+        };
+        for (matrix, _) in alike {
+            matrix.check_size(false, size)?;
         }
-        #[cfg(feature = "quant-mlx")]
-        Kind::Quantized(matrix) => {
-            // SAFETY: as for this function, and the size is checked.
-            unsafe { affine::gathered(backend, batch, dtype, arithmetic, matrix, x, out, size) }
+        // What these write, and nothing else.
+        let out = out.clone().part(dtype, at * outputs, count * outputs);
+        at += count;
+        let (matrix, _) = alike[0];
+        match &matrix.0 {
+            Kind::Dense(matrix) => {
+                let x = x.clone().skip(dtype, taken[0] * inputs);
+                // SAFETY: as for this function: the rows follow each other, and the size is checked.
+                unsafe { dense_product(backend, batch, dtype, false, matrix, x, out, size) }?;
+            }
+            #[cfg(feature = "quant-mlx")]
+            Kind::Quantized(matrix) if arithmetic == WeightArithmetic::Rounded => {
+                let x = x.clone().skip(dtype, taken[0] * inputs);
+                // SAFETY: as for this function: the rows follow each other, and the size is checked.
+                unsafe { affine::gathered(backend, batch, dtype, matrix, x, out, size) }?;
+            }
+            #[cfg(feature = "quant-mlx")]
+            Kind::Quantized(_) => {
+                let matrices: Vec<_> = alike
+                    .iter()
+                    .filter_map(|(matrix, count)| match &matrix.0 {
+                        Kind::Quantized(matrix) => Some((matrix, *count)),
+                        Kind::Dense(_) => None,
+                    })
+                    .collect();
+                let x = (x.clone(), taken);
+                // SAFETY: as for this function: all that are alike are quantized, and the size is checked.
+                unsafe { affine::picked(backend, batch, dtype, &matrices, x, out, size) }?;
+            }
         }
     }
+    Ok(())
 }
 
 /// The product `x · matrixᵀ` of a matrix of `[outputs, inputs]`, whose terms are added in the order of MLX's product with the
@@ -558,7 +611,7 @@ pub unsafe fn embedding(
 ) -> Result<()> {
     let count = TensorDesc::count_rows(DType::U32, 1, tokens.byte_len())?;
     TensorDesc::new(dtype, [count, cols]).check_bytes(out.byte_len())?;
-    let checked = Arc::new(Allocation::new(&backend.device, tokens.byte_len())?);
+    let checked = Arc::new(Allocation::new(backend, tokens.byte_len())?);
     let arguments = arguments(View::from(Arc::clone(&checked)), view(out), constant(cols)?);
     let launch = Launch {
         kernel,

@@ -30,7 +30,7 @@ pub struct Quantized {
 }
 
 /// What a product's kernel depends on, besides the call.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Shape {
     rows: usize,
     cols: usize,
@@ -49,6 +49,10 @@ enum Rounded {
     },
 }
 
+/// Bytes of an entry of the table that `picked_qmv` takes.
+#[cfg(feature = "moe")]
+const PICKED: usize = 32;
+
 /// Outputs that `qmv_quad` computes at once.
 const QUAD: usize = 64;
 
@@ -56,6 +60,18 @@ impl Quantized {
     /// Rows (outputs) and columns (inputs).
     pub const fn shape(&self) -> [usize; 2] {
         [self.shape.rows, self.shape.cols]
+    }
+
+    /// Whether [`picked`] takes both in one launch.
+    #[cfg(feature = "moe")]
+    pub fn is_like(&self, other: &Self) -> bool {
+        self.shape == other.shape
+    }
+
+    /// The matrix's parts.
+    #[cfg(feature = "moe")]
+    const fn parts(&self) -> [&View; 3] {
+        [&self.weight, &self.scales, &self.biases]
     }
 }
 
@@ -66,6 +82,16 @@ impl Shape {
         template: &'static str,
         rest: [&dyn fmt::Display; N],
     ) -> Kernel {
+        self.kernel_of(Family::Quantized, template, rest)
+    }
+
+    /// The same of another family.
+    fn kernel_of<const N: usize>(
+        &self,
+        family: Family,
+        template: &'static str,
+        rest: [&dyn fmt::Display; N],
+    ) -> Kernel {
         let Self { params, scalar, .. } = self;
         let mut arguments = vec![
             scalar.to_string(),
@@ -73,7 +99,7 @@ impl Shape {
             params.bits().to_string(),
         ];
         arguments.extend(rest.map(ToString::to_string));
-        Kernel::new(Family::Quantized, template, &arguments)
+        Kernel::new(family, template, &arguments)
     }
 
     /// Whether MLX has a kernel for rows this short.
@@ -132,13 +158,8 @@ impl Shape {
     #[cfg(feature = "moe")]
     fn gathered_stored(&self, rows: usize) -> Launch {
         let whole = self.rows.is_multiple_of(8) && self.cols.is_multiple_of(self.fast_block());
-        let template = if whole {
-            "affine_qmv_fast"
-        } else {
-            "affine_qmv"
-        };
         Launch {
-            kernel: self.kernel(template, [&false, &false]),
+            kernel: self.kernel_of(Family::Picked, "picked_qmv", [&whole]),
             grid: Grid::Groups([rows, self.rows.div_ceil(8), 1]),
             group: [32, 2, 1],
         }
@@ -360,56 +381,92 @@ pub unsafe fn product(
     }
 }
 
-/// A forward product of `size` for an expert's picks, with the kernels of MLX's gathers.
+/// Forward products with the stored weights of matrices that are [alike](Quantized::is_like), in one launch. Each matrix has the
+/// next of the rows, as many as its count. Row `i` of `out` is of row `rows[i]` of `x`.
+///
+/// # Safety
+///
+/// `x` must hold the rows that are named, and `out` one for each. `size` must be that of `out`, and fit each matrix.
+#[cfg(feature = "moe")]
+pub unsafe fn picked(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    matrices: &[(&Quantized, usize)],
+    (x, rows): (View, &[usize]),
+    out: View,
+    size: Size,
+) -> Result<()> {
+    let [(Quantized { shape, .. }, _), ..] = matrices else {
+        return Ok(());
+    };
+    shape.check(dtype, WeightArithmetic::Stored)?;
+    // The kernel finds a row's place in 64 bits.
+    shape.check_offsets(Size { rows: 1, ..size })?;
+    let mut table = Vec::with_capacity(rows.len() * PICKED);
+    let mut arguments = Arguments::default();
+    let mut left = rows.iter();
+    for (matrix, count) in matrices {
+        let addresses = matrix.parts().map(View::address);
+        for row in left.by_ref().take(*count) {
+            table.extend(addresses.into_iter().flat_map(u64::to_ne_bytes));
+            // The entry ends at a multiple of a pointer's size.
+            table.extend([constant(*row)?, 0].into_iter().flat_map(i32::to_ne_bytes));
+        }
+        for part in matrix.parts() {
+            arguments = arguments.reached(part.clone());
+        }
+    }
+    let arguments = arguments
+        .table(backend, 0, table)?
+        .buffer(1, x, Use::Read)
+        .buffer(2, out, Use::Write)
+        .constant(3, constant(size.inputs)?.to_ne_bytes())
+        .constant(4, constant(size.outputs)?.to_ne_bytes());
+    let launch = shape.gathered_stored(size.rows);
+    // SAFETY: as for this function: the table has an entry per row, whose addresses are of matrices among the arguments.
+    unsafe { base::launch(backend, batch, &launch, arguments) }
+}
+
+/// A forward product of `size` with rounded weights for an expert's picks, with the kernel of MLX's sorted gathers.
 ///
 /// # Safety
 ///
 /// `x` and `out` must hold the rows of `size`, which must fit the matrix.
 #[cfg(feature = "moe")]
-#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 pub unsafe fn gathered(
     backend: &Backend,
     batch: &mut Batch,
     dtype: DType,
-    arithmetic: WeightArithmetic,
     matrix: &Quantized,
     x: View,
     out: View,
     size: Size,
 ) -> Result<()> {
     let shape = &matrix.shape;
-    shape.check(dtype, arithmetic)?;
+    shape.check(dtype, WeightArithmetic::Rounded)?;
     shape.check_offsets(size)?;
-    match arithmetic {
-        WeightArithmetic::Stored => {
-            let launch = shape.gathered_stored(size.rows);
-            // SAFETY: as for this function, and the offsets are checked.
-            unsafe { vectors(backend, batch, &launch, matrix, x, out, size) }
-        }
-        WeightArithmetic::Rounded => {
-            // A stack of one, whose picks start at the first row.
-            let start = Allocation::new(&backend.device, size_of::<i32>())?;
-            let launch = shape.gathered_rounded(size.rows);
-            let arguments = Arguments::in_order(
-                [
-                    (x, Use::Read),
-                    (matrix.weight.clone(), Use::Read),
-                    (matrix.scales.clone(), Use::Read),
-                    (matrix.biases.clone(), Use::Read),
-                    (View::from(Arc::new(start)), Use::Read),
-                    (out, Use::Write),
-                ],
-                [
-                    constant(size.rows)?,
-                    constant(size.outputs)?,
-                    constant(size.inputs)?,
-                    1,
-                ],
-            );
-            // SAFETY: as for this function: the one offset is zero, and the kernel writes `out` alone.
-            unsafe { base::launch(backend, batch, &launch, arguments) }
-        }
-    }
+    // A stack of one, whose picks start at the first row.
+    let start = Allocation::new(backend, size_of::<i32>())?;
+    let launch = shape.gathered_rounded(size.rows);
+    let arguments = Arguments::in_order(
+        [
+            (x, Use::Read),
+            (matrix.weight.clone(), Use::Read),
+            (matrix.scales.clone(), Use::Read),
+            (matrix.biases.clone(), Use::Read),
+            (View::from(Arc::new(start)), Use::Read),
+            (out, Use::Write),
+        ],
+        [
+            constant(size.rows)?,
+            constant(size.outputs)?,
+            constant(size.inputs)?,
+            1,
+        ],
+    );
+    // SAFETY: as for this function: the one offset is zero, and the kernel writes `out` alone.
+    unsafe { base::launch(backend, batch, &launch, arguments) }
 }
 
 /// An embedding from a quantized matrix.
@@ -537,7 +594,7 @@ unsafe fn split(
 ) -> Result<()> {
     let values = size.rows * size.outputs;
     let desc = TensorDesc::new(DType::F32, [count, values]);
-    let sums = View::from(Arc::new(Allocation::for_desc(&backend.device, &desc)?));
+    let sums = View::from(Arc::new(Allocation::for_desc(backend, &desc)?));
     let (stride, outputs) = (constant(values)?, constant(size.outputs)?);
     let constants = [
         constant(size.inputs)?,
@@ -917,7 +974,10 @@ mod tests {
 
     #[cfg(feature = "moe")]
     mod gathers {
-        use crate::{affine::gathered, buffer};
+        use crate::{
+            affine::{gathered, picked},
+            buffer,
+        };
 
         use super::{
             Backend, Batch, DType, Error, Grid, Quantized, Result, RoundedWeights, Shape, Size,
@@ -928,20 +988,12 @@ mod tests {
         #[test]
         fn gathers_never_use_the_kernel_that_reads_past_a_record() {
             for (size, bits, want) in [
-                ([8, 64], 4, "affine_qmv<bfloat16_t, 32, 4, false, false>"),
-                ([8, 128], 4, "affine_qmv<bfloat16_t, 32, 4, false, false>"),
-                (
-                    [8, 512],
-                    4,
-                    "affine_qmv_fast<bfloat16_t, 32, 4, false, false>",
-                ),
-                ([9, 512], 4, "affine_qmv<bfloat16_t, 32, 4, false, false>"),
-                (
-                    [16, 256],
-                    8,
-                    "affine_qmv_fast<bfloat16_t, 32, 8, false, false>",
-                ),
-                ([16, 256], 4, "affine_qmv<bfloat16_t, 32, 4, false, false>"),
+                ([8, 64], 4, "picked_qmv<bfloat16_t, 32, 4, false>"),
+                ([8, 128], 4, "picked_qmv<bfloat16_t, 32, 4, false>"),
+                ([8, 512], 4, "picked_qmv<bfloat16_t, 32, 4, true>"),
+                ([9, 512], 4, "picked_qmv<bfloat16_t, 32, 4, false>"),
+                ([16, 256], 8, "picked_qmv<bfloat16_t, 32, 8, true>"),
+                ([16, 256], 4, "picked_qmv<bfloat16_t, 32, 4, false>"),
             ] {
                 let launch = shape(size, bits).gathered_stored(3);
                 assert_eq!(launch.kernel.to_string(), want, "{size:?} at {bits} bits");
@@ -984,8 +1036,15 @@ mod tests {
             let (x, out) = (all_of(&x), all_of(&out));
             let dtype = DType::BF16;
             // SAFETY: nothing is committed.
-            let done =
-                unsafe { gathered(backend, &mut batch, dtype, arithmetic, matrix, x, out, size) };
+            let done = unsafe {
+                match arithmetic {
+                    StoredWeights => {
+                        let matrices = [(matrix, 1)];
+                        picked(backend, &mut batch, dtype, &matrices, (x, &[0]), out, size)
+                    }
+                    RoundedWeights => gathered(backend, &mut batch, dtype, matrix, x, out, size),
+                }
+            };
             (done, batch)
         }
 
@@ -993,7 +1052,7 @@ mod tests {
         fn gathers_use_their_own_kernels() {
             // Where `Linear` would use `affine_qmv_quad`.
             for (arithmetic, want) in [
-                (StoredWeights, "affine_qmv<bfloat16_t, 64, 4, false, false>"),
+                (StoredWeights, "picked_qmv<bfloat16_t, 64, 4, false>"),
                 (
                     RoundedWeights,
                     "affine_gather_qmm_rhs<bfloat16_t, 64, 4, 16, 32, 32, 1, 2, true>",
