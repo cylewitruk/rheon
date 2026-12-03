@@ -142,9 +142,10 @@ queue  │ router ──────────────▶│ early: picks 
 | Who wants to be | `Keep::stays(key)`: by default nobody. `Popular` says its group |
 | `ExpertStore::kept(layer, need)` | Pins those that want to be, and are loaded, while `need` slots stay that nothing pins. `need` is the most experts that the call can ask for: the smaller of rows × picks and the layer's experts |
 | The table | Made when it's first needed. It's used again if the same slots hold the same experts. The check compares slots, not only experts |
-| A request that finds no slot | Happens only if others took the room meanwhile. Then the host waits until the early work has ended, which gives its pins back, and asks again. So what works today still works |
+| A request that finds no slot | Happens only if others took the room meanwhile. Then the host waits until the early work has ended, which gives its pins back, and asks again. So for one step at a time, what works today still works. With several steps on one store, one may find the room taken that another holds early, where it wouldn't today |
+| The pins | Are held until the block has asked for all its experts, so that none is dropped and loaded again |
 
-**2. Which layers.** Those whose route has one reader, a `Moe` that can run like this. Such a layer always lands its route, also if all its picks are listed, so the store's rule sees them. Way 1 is for stores whose experts never leave.
+**2. Which layers.** Those whose route has one reader, a `Moe` that can run like this, and whose rows are there when the route is. Its own layer counts, not the router's. Such a layer always lands its route, also if all its picks are listed, so the store's rule sees them. Way 1 is for stores whose experts never leave.
 
 **3. The boundary.** At `Cut::Land`, the callback gets a `Boundary`. It can commit work that starts *early*, as a segment of the step in the same queue, and then wait for the router. That wait is for all that came before, to have succeeded. Early work counts among the three that may be under way. What continues goes by the queue's order. If early work fails, the step does, and nothing lands or is published after it.
 

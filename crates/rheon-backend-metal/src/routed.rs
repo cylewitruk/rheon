@@ -222,12 +222,22 @@ impl<Q: QuantFormat<Layout: Stored>> MoeEarly<Swiglu, Q> for Backend {
         let found = check_rest(&activations, x, route, outputs, &experts, out)?;
         let sums = Sums::new(route, &found)?;
         let left = experts.iter().map(|expert| expert.picks.len()).sum();
-        let mut rest = self.alloc(&activations.rows(left))?;
         batch.atomically(|batch| {
-            MoeExperts::<Swiglu, Q>::moe_experts(
-                self, batch, params, records, arithmetic, x, experts, &mut rest,
-            )?;
-            let rest = (left > 0).then(|| (sums.picks, view(&rest)));
+            let mut rest = None;
+            if left > 0 {
+                let mut outputs = self.alloc(&activations.rows(left))?;
+                MoeExperts::<Swiglu, Q>::moe_experts(
+                    self,
+                    batch,
+                    params,
+                    records,
+                    arithmetic,
+                    x,
+                    experts,
+                    &mut outputs,
+                )?;
+                rest = Some((sums.picks, view(&outputs)));
+            }
             let (kind, views) = ((scalar, params.hidden), [view(outputs), view(out)]);
             // SAFETY: every source is an output of one or the other, and `out` holds the rows.
             unsafe { sums.record(self, batch, kind, views, rest) }
@@ -268,9 +278,11 @@ impl<'a> Call<'a> {
         };
         let too_large = || Error::Unsupported("as many picks on Metal");
         let total = rows.checked_mul(router.top).ok_or_else(too_large)?;
+        let values = total
+            .checked_mul(params.intermediate)
+            .ok_or_else(too_large)?;
         let narrow = params.inner(total);
         let [gate, up, act] = [(); 3].map(|()| backend.alloc(&narrow));
-        let values = total * params.intermediate;
         let scratch = [gate?, up?, act?].map(|b| view(&b).part(params.dtype, 0, values));
         Ok(Self {
             params,

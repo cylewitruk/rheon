@@ -30,6 +30,8 @@ pub struct OnDemand<B: Backend, R, K = Recent> {
 
 struct Pool<B: Backend, K> {
     slots: Vec<Arc<Slot<B>>>,
+    /// The slot that each expert was last given.
+    places: BTreeMap<ExpertKey, usize>,
     /// Whether each slot is kept ready.
     ready: Vec<bool>,
     rule: K,
@@ -72,6 +74,7 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
             reader,
             slots: Mutex::new(Pool {
                 ready: vec![false; slots.len()],
+                places: BTreeMap::new(),
                 slots,
                 rule,
             }),
@@ -138,7 +141,13 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
                 continue;
             }
             let at = slots.next_free().ok_or(Error::Pinned)?;
+            let dropped = slots.slots[at].key();
             let fill = Slot::assign(&mut slots.slots[at], key, &self.backend)?;
+            if let Some(dropped) = dropped.filter(|dropped| slots.places.get(dropped) == Some(&at))
+            {
+                slots.places.remove(&dropped);
+            }
+            slots.places.insert(key, at);
             placed.insert(key, at);
             loads.push(Load { fill, parts });
         }
@@ -178,8 +187,12 @@ pub fn fill<B: Backend>(
 impl<B: Backend, K: Keep> Pool<B, K> {
     /// The slot that holds `key`, or is loading it.
     fn serving(&self, key: ExpertKey) -> Option<usize> {
-        let slot = Slot::serving(&self.slots, key)?;
-        self.slots.iter().position(|s| Arc::ptr_eq(s, slot))
+        let at = *self.places.get(&key)?;
+        let held = match self.slots[at].status() {
+            SlotStatus::Loading(held) | SlotStatus::Resident(held) => held,
+            SlotStatus::Free | SlotStatus::Failed(_) => return None,
+        };
+        (held == key).then_some(at)
     }
 
     /// A slot that nothing uses: one that holds nothing, or the one whose expert the rule drops.
@@ -254,16 +267,20 @@ impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
 
     fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
         let slots = self.lock();
-        let idle = |slot: &&Arc<Slot<B>>| !Slot::is_busy(slot);
-        let mut left = slots.slots.iter().filter(idle).count();
-        let mut kept = Vec::new();
-        for slot in &slots.slots {
-            let SlotStatus::Resident(key) = slot.status() else {
-                continue;
-            };
-            if key.layer != layer || !slots.rule.stays(key) {
-                continue;
+        let key = |expert| ExpertKey { layer, expert };
+        let mut meant = Vec::new();
+        for (&key, &at) in slots.places.range(key(0)..=key(u16::MAX)) {
+            let slot = &slots.slots[at];
+            if slots.rule.stays(key) && slot.status() == SlotStatus::Resident(key) {
+                meant.push(slot);
             }
+        }
+        let idle = |slot: &&Arc<Slot<B>>| !Slot::is_busy(slot);
+        // No more than these can matter.
+        let most = need.saturating_add(meant.len());
+        let mut left = slots.slots.iter().filter(idle).take(most).count();
+        let mut kept = Vec::new();
+        for slot in meant {
             // One that is pinned already takes no room.
             if idle(&slot) {
                 if left <= need {
@@ -273,7 +290,6 @@ impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
             }
             kept.push(Slot::lease(slot)?);
         }
-        kept.sort_by_key(|lease| lease.key().expert);
         Ok(kept)
     }
 }

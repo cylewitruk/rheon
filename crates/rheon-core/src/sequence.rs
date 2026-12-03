@@ -292,7 +292,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
     }
 
     /// How many segments that follow each other by a [`Cut::Submit`] may be under way, with the one that's recorded: 3, unless this says
-    /// otherwise. Each keeps its scratch memory. The host waits for the oldest before it records another, so nothing that they wait for may
+    /// otherwise. [Early](Boundary::early) work counts, and what follows a [`Cut::Land`] doesn't. Each keeps its scratch memory. The host waits for the oldest before it records another, so nothing that they wait for may
     /// need this thread.
     pub const fn run_ahead(&mut self, most: NonZeroUsize) {
         self.most_ahead = most.get();
@@ -513,6 +513,11 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         self.batch = Some(next);
     }
 
+    /// Completions of the segments committed so far. One may succeed though one before it has failed.
+    pub fn completions(&self) -> impl Iterator<Item = &B::Completion> {
+        self.segments.iter()
+    }
+
     /// Commits the last batch. The staged steps stay bound to the step's completions. Fails, without
     /// committing, if a plan was rejected or failed to encode, or the batch was swapped out; the staged steps
     /// are then discarded, or retired behind segments already committed.
@@ -580,9 +585,11 @@ impl<B: Backend, Q> fmt::Debug for Boundary<'_, B, Q> {
 }
 
 impl<B: Backend, Q: Queue<B>> Boundary<'_, B, Q> {
-    /// The segment's completion. It may succeed though one before it has failed: see [`wait`](Self::wait).
-    pub fn done(&self) -> &B::Completion {
-        &self.segments[self.at]
+    /// Whether the segment, and all before it, have succeeded, if that is known.
+    pub fn poll(&self) -> Option<Result<()>> {
+        let mut all = self.segments[..=self.at].iter().map(Completion::poll);
+        all.find(|done| !matches!(done, Some(Ok(()))))
+            .unwrap_or(Some(Ok(())))
     }
 
     /// Waits until the segment, and all before it, have succeeded.

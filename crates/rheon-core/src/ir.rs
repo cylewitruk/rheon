@@ -6,7 +6,7 @@
 
 use std::marker::PhantomData;
 
-use crate::{Backend, Error, Picks, RecordArithmetic, Result, Routing};
+use crate::{Backend, Error, Lease, Picks, RecordArithmetic, Result, Routing};
 
 /// The shape a plan is built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -491,6 +491,8 @@ pub struct Early<B: Backend> {
     pub outputs: B::Buffer,
     /// For each expert, whether it's listed.
     pub listed: Vec<bool>,
+    /// The listed experts' leases, so that none is dropped, and loaded again, before the block has asked for all.
+    pub pins: Vec<Lease<B>>,
     /// The work that writes the outputs.
     pub done: B::Completion,
 }

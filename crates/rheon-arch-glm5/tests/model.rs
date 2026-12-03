@@ -514,6 +514,38 @@ fn layers_that_start_early_give_the_same() {
     }
 }
 
+/// Only the block's own layer and activations count, not the router's.
+#[test]
+fn a_block_starts_early_with_its_own_experts_once_its_rows_are_there() {
+    let model = model(DType::F32);
+    let mut plan = plan(&model, StepShape::Decode { sequences: 1 });
+    let blocks = |plan: &StepPlan<Backend>| -> Vec<_> {
+        let boundaries = Model::boundaries(plan).into_iter();
+        boundaries
+            .map(|b| b.block.map(|block| (block.layer, block.is_next)))
+            .collect()
+    };
+    assert_eq!(blocks(&plan), [Some((1, true)), Some((2, true))]);
+    let at = |plan: &StepPlan<Backend>, wanted: u16| {
+        let mut stages = plan.stages().iter();
+        stages.position(|s| matches!(s.block, Block::Moe { layer, .. } if layer == wanted))
+    };
+    let (first, second) = (at(&plan, 1).unwrap(), at(&plan, 2).unwrap());
+    // The first router's picks, of the second layer's experts.
+    if let Block::Moe { layer, .. } = &mut plan.stages_mut()[first].block {
+        *layer = 2;
+    }
+    assert_eq!(blocks(&plan), [Some((2, true)), Some((2, true))]);
+    // Rows that the route's readers make, after the route.
+    let later = plan.stages()[second].inputs[0];
+    plan.stages_mut()[first].inputs[0] = later;
+    assert_eq!(blocks(&plan)[0], Some((2, false)));
+    // Two readers.
+    let route = plan.stages()[first].inputs[1];
+    plan.stages_mut()[second].inputs[1] = route;
+    assert_eq!(blocks(&plan), [None, None]);
+}
+
 /// Some layers go on and others stop, in one step.
 #[test]
 fn layers_that_stop_and_those_that_go_on_mix() {

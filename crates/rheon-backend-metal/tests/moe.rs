@@ -2189,43 +2189,52 @@ fn experts_that_the_gpu_cannot_find_are_not_taken() {
 }
 
 impl Stack {
-    /// A block in two halves: the picks of `listed` start early, and `rest` are the others.
+    /// A block in two halves: the picks of `listed` start early, and `rest` are the others. In between, the listed may go.
     fn halves(&self, backend: &Backend, x: &Buffer, route: &Routing, listed: &[u16]) -> Vec<u8> {
         let (rows, top) = (route.rows.len(), route.rows[0].ids.len());
         let store = self.resident(backend, &[0, 1, 2, 3]);
-        let leases = store.stay(0).unwrap().into_iter();
-        let leases = leases.filter(|lease| listed.contains(&lease.key().expert));
-        let list = self.list(backend, leases.collect());
+        let leases = store.request(0, listed, Priority::Demand).unwrap();
+        let list = self.list(backend, leases);
         let picks = written(backend, route);
         let stored = RecordArithmetic::default();
         let mut outputs = backend.alloc(&self.params.rows(rows * top)).unwrap();
+        let queue = backend.new_queue().unwrap();
+        let mut batch = queue.batch();
+        MoeEarly::<Swiglu, Affine>::moe_early(
+            backend,
+            &mut batch,
+            &self.params,
+            &list,
+            &stored,
+            &self.router(top, route.order),
+            &picks,
+            x,
+            &mut outputs,
+        )
+        .unwrap();
+        queue.commit(batch).wait_host().unwrap();
+        // Others' experts come to where the listed were.
+        drop((list, store));
+        let store = self.resident(backend, &[3, 2, 1, 0]);
         let rest = Picks::select(route, |id| !listed.contains(&id));
         let rest = request(&store, 0, &rest, Priority::Demand).unwrap();
-        run(backend, &self.params.rows(rows), 0xee, |batch, out| {
-            MoeEarly::<Swiglu, Affine>::moe_early(
-                backend,
-                batch,
-                &self.params,
-                &list,
-                &stored,
-                &self.router(top, route.order),
-                &picks,
-                x,
-                &mut outputs,
-            )?;
-            MoeEarly::<Swiglu, Affine>::moe_rest(
-                backend,
-                batch,
-                &self.params,
-                &self.layout,
-                &stored,
-                x,
-                route,
-                &outputs,
-                rest,
-                out,
-            )
-        })
+        let mut out = backend.alloc(&self.params.rows(rows)).unwrap();
+        let mut batch = queue.batch();
+        MoeEarly::<Swiglu, Affine>::moe_rest(
+            backend,
+            &mut batch,
+            &self.params,
+            &self.layout,
+            &stored,
+            x,
+            route,
+            &outputs,
+            rest,
+            &mut out,
+        )
+        .unwrap();
+        queue.commit(batch).wait_host().unwrap();
+        out.to_bytes()
     }
 }
 

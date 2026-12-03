@@ -224,10 +224,14 @@ pub struct RouteBoundary {
 /// A block of experts that is the only reader of a route.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutedBlock {
+    /// Its experts' layer.
+    pub layer: u16,
     /// Its inputs.
     pub input: ValueId,
     /// What it writes.
     pub output: ValueId,
+    /// Whether they're there when the route is.
+    pub is_next: bool,
     /// Which weights its products use.
     pub arithmetic: RecordArithmetic,
 }
@@ -658,7 +662,7 @@ where
                     layer,
                     tokens: stage.inputs.get(1).copied(),
                     route: stage.outputs[0],
-                    block: only_reader(plan, stage.outputs[0]),
+                    block: only_reader(plan, at, stage.outputs[0]),
                 }),
                 _ => None,
             })
@@ -673,7 +677,7 @@ where
     {
         let stays = |boundary: &RouteBoundary| {
             let takes = |block: &RoutedBlock| {
-                (self.routed).takes(&self.backend, boundary.layer, &block.arithmetic)
+                (self.routed).takes(&self.backend, block.layer, &block.arithmetic)
             };
             boundary.block.as_ref().is_some_and(takes)
         };
@@ -702,7 +706,7 @@ where
         S: ExpertStore<B>,
         D: RunsRouted<B, P::Experts, P::Route>,
     {
-        if let Some(block) = &boundary.block {
+        if let Some(block) = boundary.block.as_ref().filter(|block| block.is_next) {
             self.start(at, boundary, block, values)?;
         }
         at.wait()?;
@@ -728,7 +732,7 @@ where
         S: ExpertStore<B>,
         D: RunsRouted<B, P::Experts, P::Route>,
     {
-        let (b, layer) = (&*self.backend, boundary.layer);
+        let (b, layer) = (&*self.backend, block.layer);
         let records = self.catalog.layer(layer)?;
         let picks = values.device_route(boundary.route)?;
         let rows = picks.byte_len() / P::Route::route(&self.route, 1).byte_len().max(1);
@@ -752,12 +756,13 @@ where
             started = Some(early);
             Ok(())
         })?;
-        let Some((outputs, listed)) = started else {
+        let Some(started) = started else {
             return Ok(());
         };
         let early = Early {
-            outputs,
-            listed,
+            outputs: started.outputs,
+            listed: started.listed,
+            pins: started.pins,
             done,
         };
         values.bind(block.output, Bound::Early(early))
@@ -1003,7 +1008,7 @@ where
         let (b, output) = (&*self.backend, stage.outputs[0]);
         let records = self.catalog.layer(layer)?;
         let mut out = b.alloc(&self.config.hyper().rows(rows))?;
-        let early = cx.values.take_early(output);
+        let mut early = cx.values.take_early(output);
         let x = cx.values.buffer(stage.inputs[0])?;
         if let Ok(picks) = cx.values.device_route(stage.inputs[1]) {
             let (params, route) = (records.params(), &self.route);
@@ -1016,8 +1021,9 @@ where
         let picks = Picks::all(route);
         let ask = || request(&self.experts, layer, &picks, Priority::Demand);
         let mut experts = ask();
-        if let (Err(Error::Pinned), Some(early)) = (&experts, &early) {
+        if let (Err(Error::Pinned), Some(early)) = (&experts, &mut early) {
             // What started early gives its pins back.
+            early.pins.clear();
             early.done.wait_host()?;
             experts = ask();
         }
@@ -1256,18 +1262,26 @@ fn mismatch(layer: u16) -> Error {
     Error::InvalidConfig(format!("layer {layer}'s state isn't for its attention"))
 }
 
-/// The block of experts that reads `route`, if nothing else does.
-fn only_reader<B: Backend>(plan: &StepPlan<B>, route: ValueId) -> Option<RoutedBlock> {
+/// The block of experts that reads `route`, which stage `router` writes, if nothing else does.
+fn only_reader<B: Backend>(
+    plan: &StepPlan<B>,
+    router: usize,
+    route: ValueId,
+) -> Option<RoutedBlock> {
     let readers = plan.stages().iter();
     let mut readers = readers.filter(|stage| stage.inputs.contains(&route));
     let (Some(stage), None) = (readers.next(), readers.next()) else {
         return None;
     };
-    let Block::Moe { arithmetic, .. } = &stage.block else {
+    let Block::Moe { layer, arithmetic } = &stage.block else {
         return None;
     };
+    let input = stage.inputs[0];
+    let made = plan.producer(input);
     Some(RoutedBlock {
-        input: stage.inputs[0],
+        layer: *layer,
+        input,
+        is_next: made.is_none_or(|made| made <= router),
         output: stage.outputs[0],
         arithmetic: arithmetic.clone(),
     })

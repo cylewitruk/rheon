@@ -422,7 +422,6 @@ fn segmented<Q: rheon_core::Queue<Backend>>(
     let cuts: Vec<_> = boundaries.iter().map(|&stage| Cut::Land(stage)).collect();
     let mut step = Step::new(queue);
     step.stage(seq, 1).unwrap();
-    let mut segments = Vec::new();
     step.encode_segmented(
         queue,
         plan,
@@ -430,12 +429,10 @@ fn segmented<Q: rheon_core::Queue<Backend>>(
         &mut Bindings::new(plan),
         &[&*seq],
         &cuts,
-        |done, _values| {
-            segments.push(done.done().clone());
-            Ok(())
-        },
+        |_, _| Ok(()),
     )
     .unwrap();
+    let segments = step.completions().cloned().collect();
     (step, segments)
 }
 
@@ -588,6 +585,35 @@ fn early_work_that_fails_stops_the_step() {
     }
 }
 
+/// A boundary says that a segment has succeeded only if all before it have.
+#[test]
+fn a_boundary_sees_what_failed_before() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let plan = plan_with(1, 3);
+    let (signal, failed) = gate();
+    signal.complete(Err(Error::Backend("first".into())));
+    let mut step = Step::new(&queue);
+    step.stage(&mut seq, 1).unwrap();
+    let outcome = step.encode_segmented(
+        &queue,
+        &plan,
+        &Gates::new([failed]),
+        &mut Bindings::new(&plan),
+        &[&seq],
+        &[Cut::Submit(1), Cut::Land(2)],
+        |at, _| {
+            while at.poll().is_none() {
+                thread::yield_now();
+            }
+            assert_matches!(at.poll(), Some(Err(_)));
+            Ok(())
+        },
+    );
+    // Also if the callback does nothing about it.
+    assert_matches!(outcome, Err(Error::Upstream(_)));
+}
+
 /// It counts among the segments that may be under way: with room for one, the host waits for what came before.
 #[test]
 fn early_work_counts_as_under_way() {
@@ -606,7 +632,7 @@ fn early_work_counts_as_under_way() {
         &[Cut::Land(1)],
         |at, _| {
             at.early(|_| Ok(()))?;
-            assert_matches!(at.done().poll(), Some(Ok(())));
+            assert_matches!(at.poll(), Some(Ok(())));
             Ok(())
         },
     )

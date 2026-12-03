@@ -24,8 +24,8 @@ pub trait MoeRouted<K: Expert, Q: QuantFormat>: MoeCombine {
     type Table: Send + Sync + 'static;
 
     /// A list of a layer's loaded experts, of `count` that there are. An expert without a lease isn't on it. Fails if one isn't
-    /// loaded, but not if one isn't [taken](Self::takes). `known` is the table of an earlier list of the same layer. It's used again if it
-    /// fits.
+    /// loaded, but not if one isn't [taken](Self::takes). `known` is the table of an earlier list that was made with the same `records`.
+    /// It's used again if it fits.
     fn list(
         &self,
         params: &K::Params,
@@ -229,6 +229,17 @@ fn check_picks<B: Backend>(
     Ok(rows)
 }
 
+/// What was recorded of a block that starts early, as [`Early`](rheon_core::ir::Early) has it.
+#[derive(Debug)]
+pub struct Started<B: Backend> {
+    /// Each pick's output.
+    pub outputs: B::Buffer,
+    /// Whether each expert is listed.
+    pub listed: Vec<bool>,
+    /// The listed experts' leases.
+    pub pins: Vec<Lease<B>>,
+}
+
 /// Runs layers of experts `X` on backend `B`, where it can, from routes by `R` that stay on the device. A type of its own, so that any
 /// crate can write one.
 pub trait RunsRouted<B: Backend, X: Experts, R: Routes<B>>: Send + Sync + 'static {
@@ -250,8 +261,7 @@ pub trait RunsRouted<B: Backend, X: Experts, R: Routes<B>>: Send + Sync + 'stati
         Ok(None)
     }
 
-    /// Encodes what can be of layer's picks, which [`Routes::encode`] wrote to `picks`, for `x`. Returns each pick's output and who is
-    /// listed, as [`Early`](rheon_core::ir::Early) has them.
+    /// Encodes what can be of layer's picks, which [`Routes::encode`] wrote to `picks`, for `x`.
     #[expect(clippy::too_many_arguments, reason = "the operands of a block")]
     fn early(
         &self,
@@ -263,7 +273,7 @@ pub trait RunsRouted<B: Backend, X: Experts, R: Routes<B>>: Send + Sync + 'stati
         _route: &R::Params,
         _picks: &B::Buffer,
         _x: &B::Buffer,
-    ) -> Result<(B::Buffer, Vec<bool>)> {
+    ) -> Result<Started<B>> {
         Err(Error::Unsupported("experts that start early"))
     }
 
@@ -439,7 +449,7 @@ where
     X: Experts<By = Own>,
     R: DeviceRoutes<B>,
 {
-    type Start = Arc<List<B, X>>;
+    type Start = (Arc<List<B, X>>, Vec<Lease<B>>);
 
     fn start(
         &self,
@@ -458,20 +468,21 @@ where
         if leases.is_empty() {
             return Ok(None);
         }
-        let mut tables = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let known = tables.get(&layer);
-        let list = backend.list(records.params(), records, count, leases, known)?;
+        let pins = leases.clone();
+        let tables = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = tables().get(&layer).cloned();
+        let list = backend.list(records.params(), records, count, leases, known.as_ref())?;
         let table = B::table(&list);
-        if known.is_none_or(|known| !Arc::ptr_eq(known, table)) {
-            tables.insert(layer, Arc::clone(table));
+        if known.is_none_or(|known| !Arc::ptr_eq(&known, table)) {
+            tables().insert(layer, Arc::clone(table));
         }
-        drop(tables);
-        Ok(backend.takes(&list, arithmetic).then(|| Arc::new(list)))
+        let takes = backend.takes(&list, arithmetic);
+        Ok(takes.then(|| (Arc::new(list), pins)))
     }
 
     fn early(
         &self,
-        list: Self::Start,
+        (list, pins): Self::Start,
         backend: &B,
         batch: &mut B::Batch,
         params: &ExpertParams<X>,
@@ -479,7 +490,7 @@ where
         route: &R::Params,
         picks: &B::Buffer,
         x: &B::Buffer,
-    ) -> Result<(B::Buffer, Vec<bool>)> {
+    ) -> Result<Started<B>> {
         let router = R::router(route);
         let rows = TensorDesc::count_rows(router.dtype, router.hidden, x.byte_len())?;
         let total = rows.checked_mul(router.top);
@@ -496,7 +507,11 @@ where
             x,
             &mut outputs,
         )?;
-        Ok((outputs, backend.listed(&list)))
+        Ok(Started {
+            outputs,
+            listed: backend.listed(&list),
+            pins,
+        })
     }
 
     fn rest(
