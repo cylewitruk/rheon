@@ -113,7 +113,7 @@ A large chunk may use most experts of a layer. How many is measured. If it is mo
 | 1 | The base on the CPU, with a pretend disk that is slow, fails and reorders | CPU only |
 | 2 | Replay with a clock that reacts | CPU only |
 | 3 | The base on Metal: a slot refilled while the GPU already has a view of it; real disk times while memory is short | Free hosts |
-| 4 | Set the pretend disk from those times. Compare rules and guesses | Recordings |
+| 4 | Set the pretend disk from those times. Compare rules and guesses | Recordings. Rules: built, and replayed on one recording, by loads alone |
 | 5 | Reading ahead in prompts; the best rule | Free hosts |
 | 6 | More disks, disk straight to GPU, order on disk | Free hosts |
 

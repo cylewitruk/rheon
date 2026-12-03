@@ -243,7 +243,7 @@ Planted mistakes, **on hosted CI only**: the bound of an id is left out, a list 
 | | What | Needs |
 | ---- | ---- | ---- |
 | 0 | Measured, as above | Done |
-| 0b | Batches don't wait for what is done | CPU, then a free GPU |
+| 0b | Batches don't wait for what is done | Done |
 | 1 | Lists; `Resident`; `RunsRouted` on the CPU; failure tests | Done |
 | 2 | Way 1 on Metal, and GLM-5 | Done |
 | 3 | Way 2, with lists from the kept group | Done |

@@ -61,5 +61,6 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 - Toolchain pinned in `rust-toolchain.toml`. Run tests with `cargo nextest run`; CI also runs `cargo fmt --check`,
   `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test --doc` (doctests hold the
   compile-fail checks).
-- Design changes go into `docs/design.md` first and are reviewed until clean before implementation.
+- Design changes go into `docs/design.md`, or a plan in `docs/plans/`, first and are reviewed until clean before implementation.
+- A change that finishes, starts, drops or measures something updates [`docs/status.md`](docs/status.md), and its plan, with it.
 - Commits: single-line conventional commits; pull requests are squash-merged. No AI attribution lines.

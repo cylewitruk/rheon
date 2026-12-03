@@ -227,10 +227,10 @@ Neither is in a build that doesn't ask for it.
 
 | | What | Needs |
 | ---- | ---- | ---- |
-| 1 | Messages, driver, settings, comparing, reports, with invented engines | CPU |
-| 2 | Routed experts: generator, checker, `rheon` on the CPU | CPU |
-| 3 | `rheon` on Metal, and MLX's two engines: one row, 4 bits | Built on the CPU. Run when a GPU is free |
-| 4 | First results: each engine against itself, then the pairs | A free host, asked for |
+| 1 | Messages, driver, settings, comparing, reports, with invented engines | Done |
+| 2 | Routed experts: generator, checker, `rheon` on the CPU | Done |
+| 3 | `rheon` on Metal, and MLX's two engines: one row, 4 bits | Done |
+| 4 | First results: each engine against itself, then the pairs | Done, below |
 
 **Later, each on its own:** more rows, bits and mixed storage, routers, attention before the experts, gaps as in decoding, recorded picks, real weights, one product, one long prompt, loading from disk, two hosts, workloads, marks in the engine, energy, history and alarms.
 
@@ -246,7 +246,7 @@ As the case has it, on an Apple M4 Pro, display off, 10 paired blocks. All answe
 
 `rheon` next to `mlx-host` is 1.106 and 1.122: that engine is as fast as `mlx-graph` here.
 
-**What this leaves out:** picks are given before the clock starts. So no engine waits for a router that runs on the GPU. In a model, rheon does, once per layer, and `mlx-graph` doesn't. A chain of layers is the case to come for that.
+**What this leaves out:** picks are given before the clock starts. So no engine waits for a router that runs on the GPU. In a model, rheon does, once per layer, and `mlx-graph` doesn't. A chain of layers is measured in [plan 20](20-experts-on-the-gpu.md#what-was-measured), with a program that isn't part of the harness yet.
 
 More are in [plan 19](19-metal-launches.md#what-was-measured), which came of earlier ones. What they taught about measuring:
 

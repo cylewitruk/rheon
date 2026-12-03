@@ -3,9 +3,8 @@
 Status: draft, revised 2026-12-02: rheon is a hardware- and model-agnostic engine of composable capabilities,
 made to be fast, with models that fit in memory and with models that don't. What is right is decided by each model's
 public reference code ([Numbers and speed](plans/00-numbers-and-speed.md), which this document follows where the two differ). Phase 0 (workspace scaffold) is
-implemented. Phase 2 is under way: the core contracts, the layer families, `arch-glm5`, on-demand experts and the CPU
-backend are in place, tested on small made-up models. A real checkpoint hasn't been run yet. The Metal
-backend has its memory, queues, and the `base`, `ffn`, `moe`, `ssm` and `attn` families (pieces 1 to 5 of its [build order](#build-order)).
+implemented. Phase 2 is under way. **[Status](status.md) is the list of what is done, in progress and dropped.** Where this document and a newer
+plan differ, the plan holds.
 
 ## Goals
 
@@ -942,7 +941,7 @@ say about bytes is the *Replay* profile, on the kind of GPU that was measured.
 | 3 | Unquantized matrices, embedding, addition, RMS norm (the rest of `base`) | The same |
 | 4 | `ffn` and `moe` | The same; split and fused routes agree bitwise |
 | 5 | `ssm` and `attn` | Outputs and states of decoded and verified rows equal the reference's; prompt chunks within the CPU's tolerance |
-| 6 | `kv-contiguous` | Bytes don't change; the work that moves cached rows doesn't grow with a conversation, on average |
+| 6 | `kv-contiguous`, built as [plan 22](plans/22-rows-in-place.md) | Bytes don't change; the work that moves cached rows doesn't grow with a conversation, on average |
 | 7 | `residual`, then a small made-up GLM-5 | Runs to logits, within the accuracy limits |
 | 8 | Prompt chunks | Each row's bytes equal those of the same row decoded alone; launches don't grow with a chunk's rows, except by batches of them |
 
@@ -1283,6 +1282,8 @@ in order, as each needs the state before it.
 - *Recorded commands* say what they read and write; *planted mistakes* for each choice.
 
 ### Piece 6: `kv-contiguous`
+
+**Built as [plan 22](plans/22-rows-in-place.md),** which keeps the rule and the tests below, and replaces the mechanism: parts, the tail, `RowCache` and a crate of its own.
 
 *What is slow.* Per token and latent layer, with `n` cached rows, the engine allocates and zeroes `n` rows of scratch, records a
 launch per segment, and copies `n` rows. A `bf16` latent of 512 is 1 KB, so 100,000 rows are 102 MB a layer: 1.1 GB copied and as much

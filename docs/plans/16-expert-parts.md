@@ -1,5 +1,7 @@
 # Experts as parts
 
+**Done,** on the CPU: steps 1 to 4 below. What is [later](#later-each-on-its-own) is open.
+
 The first piece of [Composable models](15-composable-models.md): how experts are picked, what an expert is, and how each is stored become choices. CPU first. Metal keeps what it does, through the new contracts.
 
 **Done when** GLM-5's bytes are unchanged, and a crate outside the workspace brings its own expert and its own way to pick, with mixed storage, split over emulated hosts.

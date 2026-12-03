@@ -3,10 +3,11 @@ A fast, modular LLM inference engine in Rust. Compose only what you need: backen
 
 ## Status
 
-Early development: not ready to use. Apple silicon is the first target. What exists so far is a CPU backend, most layers of one model family on Metal, and loading experts on demand, tested with small made-up models.
+Early development: not ready to use. Apple silicon is the first target. What exists so far is a CPU backend that runs two model families whole, most layers of one of them on Metal, and loading experts on demand, tested with small made-up models. No real model has been run yet.
 
 | Read | For |
 | ---- | ---- |
+| [Status](docs/status.md) | What is done, in progress, waiting and dropped |
 | [Roadmap](docs/roadmap.md) | What comes next |
 | [Numbers and speed](docs/plans/00-numbers-and-speed.md) | What rheon promises, and how it is checked |
 | [Design](docs/design.md) | How it is built |
