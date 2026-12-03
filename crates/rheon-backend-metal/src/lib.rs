@@ -43,6 +43,7 @@ mod memory;
 mod moe;
 mod order;
 mod queue;
+mod ready;
 #[cfg(feature = "ssm")]
 mod ssm;
 mod unwind;
@@ -55,6 +56,7 @@ use memory::{Allocation, Raw};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 use queue::{Command, Leases, Step};
+use ready::Ready;
 #[cfg(all(test, feature = "base"))]
 use rheon_core::DType;
 use rheon_core::{BatchId, Error, Result, TensorDesc, TensorView, backend};
@@ -75,6 +77,7 @@ pub struct Backend {
     #[cfg_attr(not(feature = "base"), allow(dead_code))]
     kernels: Arc<Kernels>,
     freed: Arc<Freed<Raw>>,
+    ready: Arc<Ready>,
 }
 
 impl Backend {
@@ -84,6 +87,7 @@ impl Backend {
             .ok_or_else(|| Error::Backend("no Metal device".into()))?;
         Ok(Self {
             kernels: Arc::new(Kernels::new(device.clone())),
+            ready: Arc::new(Ready::new(&device)?),
             device,
             freed: Arc::default(),
         })
@@ -119,7 +123,12 @@ impl backend::Backend for Backend {
     }
 
     fn new_queue(&self) -> Result<Queue> {
-        queue::spawn(&self.device)
+        queue::spawn(&self.device, &self.ready)
+    }
+
+    fn keep_ready(&self, buffer: &Buffer, ready: bool) -> Result<()> {
+        buffer.0.keep_ready(ready);
+        Ok(())
     }
 
     fn host_completion(&self) -> Result<(Signal, Completion)> {

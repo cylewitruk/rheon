@@ -52,7 +52,7 @@ Medians of 800 samples, with 1 to 3 below. Back to back, rheon's own share is sm
 | From its end to Metal's handler | 70 | 96 |
 | From the handler to the caller | 6 | 24 |
 
-So here a stop cost about 130 µs outside rheon, and more after a pause. **Fewer stops** are likely worth more than faster ones: that is [plan 5](05-routed-layer.md).
+So a stop costs about 130 µs whatever rheon does, and more after a pause. **Fewer stops** are worth more than faster ones: that is [plan 5](05-routed-layer.md).
 
 ## 1. Launches that run together
 
@@ -102,7 +102,7 @@ Each as a switch that is thrown away, in this benchmark, before any is built. Fr
 | The same, with rounded weights: a launch per expert | **1.776** (1.742 to 1.808) | **1.175** (1.133 to 1.221) | 1 is kept |
 | Tables in buffers | 1.009 (1.002 to 1.016) | 1.020 (1.001 to 1.039) | Inline tables are kept |
 | + Nothing is zeroed | 0.990 (0.962 to 1.018) | 0.983 (0.969 to 0.997) | Later, for scratch |
-| + All experts in a residency set | 0.987 (0.965 to 1.010) | 0.987 (0.966 to 1.009), **p95 2.83 to 2.32 ms** | Next |
+| + All experts in a residency set | 0.987 (0.965 to 1.010) | 0.987 (0.966 to 1.009), **p95 2.96 to 2.32 ms** | Built: `keep_ready` |
 | Untracked memory | 1.002 (0.989 to 1.015) | 0.999 (0.980 to 1.018) | Dropped |
 | Relaxed math; fast math | 0.994; 1.000 | 0.997; 0.986 | Dropped |
 | + The caller waits for a shared event | 0.984 (0.957 to 1.011) | 0.968 (0.953 to 0.983) | Later |
@@ -120,6 +120,12 @@ Not tried yet:
 | Other layouts of packed weights (B) | Rows of an expert interleaved, so that a tile reads memory in order | Maybe |
 
 The last comes after the others.
+
+### Memory that is kept ready
+
+`Backend::keep_ready` asks for a buffer's memory to stay where the device can use it. It's a hint: no answer depends on it. On Metal, it is a *residency set* that every queue knows. The buffer leaves it when it is freed. Which experts are worth it is the store's [rule](06-loading-experts.md#what-to-keep-10-and-guesses-9).
+
+The system limits how much memory can be held like this, and what is held is missing elsewhere. So nothing is, unless it is asked for.
 
 ## Not decided
 

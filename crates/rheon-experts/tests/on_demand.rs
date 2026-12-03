@@ -19,7 +19,9 @@ use rheon_core::{
     ExpertKey, ExpertStore as _, Lease, Priority, RecordLayout, Result, Set, TensorDesc,
     TensorSource, TensorView,
 };
-use rheon_experts::{MemoryReader, OnDemand, Reader, SourceReader};
+use rheon_experts::{
+    Keep, MemoryReader, Most, OnDemand, Popular, Popularity, Reader, Recent, SourceReader,
+};
 
 const fn key(expert: u16) -> ExpertKey {
     ExpertKey { layer: 0, expert }
@@ -136,6 +138,85 @@ fn the_least_recently_used_expert_is_evicted() {
     assert_eq!(fake.reads(), before);
     drop(request(&store, &[2]).unwrap());
     assert_eq!(fake.reads(), before + 2);
+}
+
+/// A store of `slots` slots that keeps the two most popular experts.
+fn popular(slots: u32) -> (Fake, OnDemand<Backend, Fake, Popular>) {
+    let by = Popularity {
+        most: Most::Experts(2),
+        half_life: 100.0,
+        every: 3,
+        margin: 1.0,
+        ready: true,
+    };
+    let rule = Popular::new(by, Recent::default()).unwrap();
+    let fake = Fake::default();
+    let backend = Arc::new(Backend::new());
+    let store = OnDemand::with_rule(backend, slots, fake.clone(), rule).unwrap();
+    (fake, store)
+}
+
+fn ask<K: Keep>(store: &OnDemand<Backend, Fake, K>, ids: &[u16]) {
+    for lease in store.request(0, ids, Priority::Demand).unwrap() {
+        check(&lease);
+    }
+}
+
+#[test]
+fn popular_experts_stay_while_others_come_and_go() {
+    let (fake, store) = popular(3);
+    for _ in 0..3 {
+        ask(&store, &[1, 2]);
+    }
+    let reads = fake.reads();
+    for expert in 3..9 {
+        ask(&store, &[expert]);
+    }
+    assert_eq!(fake.reads(), reads + 6 * 2);
+    ask(&store, &[1, 2]);
+    assert_eq!(fake.reads(), reads + 6 * 2);
+    // The least recent rule reads both again.
+    let (fake, store) = self::store(3);
+    for _ in 0..3 {
+        ask(&store, &[1, 2]);
+    }
+    for expert in 3..9 {
+        ask(&store, &[expert]);
+    }
+    let reads = fake.reads();
+    ask(&store, &[1, 2]);
+    assert_eq!(fake.reads(), reads + 2 * 2);
+}
+
+/// What is kept never stands in the way of what is needed.
+#[test]
+fn popular_experts_go_if_there_is_no_other_room() {
+    let (_, store) = popular(2);
+    for _ in 0..2 {
+        ask(&store, &[1, 2]);
+    }
+    ask(&store, &[1]);
+    ask(&store, &[3]);
+    let held = [1, 2, 3].map(|expert| store.is_reserved(key(expert)));
+    assert_eq!(held, [true, false, true]);
+    ask(&store, &[4, 5]);
+}
+
+#[test]
+fn popular_experts_are_ready_while_they_are_loaded() {
+    let (_, store) = popular(3);
+    let ready = |store: &OnDemand<_, _, _>| [1, 2, 3, 4].map(|expert| store.is_ready(key(expert)));
+    ask(&store, &[1, 2]);
+    ask(&store, &[1, 2]);
+    assert_eq!(ready(&store), [false; 4]);
+    ask(&store, &[3]);
+    assert_eq!(ready(&store), [true, true, false, false]);
+    // All are needed at once, so one of the group goes, and its slot isn't ready for another.
+    ask(&store, &[1, 3, 4]);
+    assert_eq!(ready(&store), [true, false, false, false]);
+    // It is again once it's back.
+    ask(&store, &[2]);
+    assert_eq!(ready(&store), [true, true, false, false]);
 }
 
 #[test]

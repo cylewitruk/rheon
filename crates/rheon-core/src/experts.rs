@@ -85,6 +85,11 @@ impl<B: Backend> Slot<B> {
         self.assignment.as_ref().map(|a| a.key)
     }
 
+    /// Asks for the slot's memory to be [kept ready](Backend::keep_ready), or no longer.
+    pub fn keep_ready(&self, backend: &B, ready: bool) -> Result<()> {
+        backend.keep_ready(&self.buffer, ready)
+    }
+
     /// What the slot holds. Only a successful load makes it [`Resident`](SlotStatus::Resident).
     pub fn status(&self) -> SlotStatus {
         match &self.assignment {

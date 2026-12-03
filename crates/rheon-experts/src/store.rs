@@ -12,27 +12,27 @@ use rheon_core::{
     Result, Slot, SlotStatus, TensorDesc,
 };
 
-use crate::Reader;
+use crate::{Keep, Reader, Recent};
 
 /// A store over a fixed number of slots that loads an expert when it is asked for, in the request that needs it.
 ///
-/// A request pins every expert that is resident or loading, then reserves a slot for each other one: a free slot, or the
-/// least recently used that nothing uses. It reads them after letting go of the store, so a read holds up no other
+/// A request pins every expert that is resident or loading, then reserves a slot for each other one: one that holds nothing, or the
+/// one that the rule `K` names among those that nothing uses. It reads them after letting go of the store, so a read holds up no other
 /// request. Requests for an expert that is loading get leases that wait for that load.
 ///
 /// A failed read fails its load, not the request: whoever reads the lease sees the failure. The slot then serves no one,
 /// and can be loaded again once nothing uses it.
-pub struct OnDemand<B: Backend, R> {
+pub struct OnDemand<B: Backend, R, K = Recent> {
     backend: Arc<B>,
     reader: R,
-    slots: Mutex<Pool<B>>,
+    slots: Mutex<Pool<B, K>>,
 }
 
-struct Pool<B: Backend> {
+struct Pool<B: Backend, K> {
     slots: Vec<Arc<Slot<B>>>,
-    /// When each slot was last asked for.
-    used: Vec<u64>,
-    now: u64,
+    /// Whether each slot is kept ready.
+    ready: Vec<bool>,
+    rule: K,
 }
 
 /// A load that a request has to do: its fill, and where each part of the record goes.
@@ -44,7 +44,7 @@ struct Load<B: Backend> {
 /// Leases in the order asked for, and the loads they wait on that are still to be done.
 type Reserved<B> = (Vec<Lease<B>>, Vec<Load<B>>);
 
-impl<B: Backend, R: fmt::Debug> fmt::Debug for OnDemand<B, R> {
+impl<B: Backend, R: fmt::Debug, K> fmt::Debug for OnDemand<B, R, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OnDemand")
             .field("reader", &self.reader)
@@ -53,19 +53,27 @@ impl<B: Backend, R: fmt::Debug> fmt::Debug for OnDemand<B, R> {
 }
 
 impl<B: Backend, R: Reader> OnDemand<B, R> {
-    /// A store with `slots` slots, each as large as `reader`'s largest record.
+    /// A store with `slots` slots, each as large as `reader`'s largest record, that drops the least recently used.
     pub fn new(backend: Arc<B>, slots: u32, reader: R) -> Result<Self> {
+        Self::with_rule(backend, slots, reader, Recent::default())
+    }
+}
+
+impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
+    /// The same, with a rule for what is kept.
+    pub fn with_rule(backend: Arc<B>, slots: u32, reader: R, mut rule: K) -> Result<Self> {
         let desc = TensorDesc::new(DType::U8, [reader.size()]);
         let slots: Vec<_> = (0..slots)
             .map(|i| Slot::new(&*backend, i, &desc))
             .collect::<Result<_>>()?;
+        rule.begin(slots.len(), reader.size());
         Ok(Self {
             backend,
             reader,
             slots: Mutex::new(Pool {
-                used: vec![0; slots.len()],
+                ready: vec![false; slots.len()],
                 slots,
-                now: 0,
+                rule,
             }),
         })
     }
@@ -74,6 +82,12 @@ impl<B: Backend, R: Reader> OnDemand<B, R> {
     pub fn is_reserved(&self, key: ExpertKey) -> bool {
         let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         slots.serving(key).is_some()
+    }
+
+    /// Whether the memory of the slot that holds `key`, or is loading it, is kept ready.
+    pub fn is_ready(&self, key: ExpertKey) -> bool {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.serving(key).is_some_and(|at| slots.ready[at])
     }
 
     /// Pins the experts `ids` of `layer`, in that order, and returns the loads still to be done.
@@ -85,7 +99,6 @@ impl<B: Backend, R: Reader> OnDemand<B, R> {
             wanted.insert(key, self.reader.parts(key)?);
         }
         let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        slots.now += 1;
         let mut placed = BTreeMap::new();
         let mut pins = Vec::new();
         for &key in wanted.keys() {
@@ -100,20 +113,24 @@ impl<B: Backend, R: Reader> OnDemand<B, R> {
                 continue;
             }
             // If there is no slot, the reservations so far are dropped: their loads are abandoned.
-            let at = slots.evictable().ok_or(Error::Pinned)?;
+            let at = slots.next_free().ok_or(Error::Pinned)?;
             let fill = Slot::assign(&mut slots.slots[at], key, &self.backend)?;
             placed.insert(key, at);
             loads.push(Load { fill, parts });
         }
-        let now = slots.now;
         let leases = ids
             .iter()
-            .map(|&expert| {
-                let at = placed[&ExpertKey { layer, expert }];
-                slots.used[at] = now;
-                Slot::lease(&slots.slots[at])
-            })
+            .map(|&expert| Slot::lease(&slots.slots[placed[&ExpertKey { layer, expert }]]))
             .collect::<Result<_>>()?;
+        let asked: Vec<_> = placed.keys().map(|key| key.expert).collect();
+        if slots.rule.used(layer, &asked) {
+            let all = 0..slots.slots.len();
+            all.for_each(|at| slots.update_ready(at, &self.backend));
+        } else {
+            for load in &loads {
+                slots.update_ready(placed[&load.fill.key()], &self.backend);
+            }
+        }
         Ok((leases, loads))
     }
 
@@ -135,28 +152,43 @@ impl<B: Backend, R: Reader> OnDemand<B, R> {
     }
 }
 
-impl<B: Backend> Pool<B> {
+impl<B: Backend, K: Keep> Pool<B, K> {
     /// The slot that holds `key`, or is loading it.
     fn serving(&self, key: ExpertKey) -> Option<usize> {
         let slot = Slot::serving(&self.slots, key)?;
         self.slots.iter().position(|s| Arc::ptr_eq(s, slot))
     }
 
-    /// A slot that nothing uses: one that holds nothing, or the least recently used.
-    fn evictable(&self) -> Option<usize> {
-        let idle = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| !Slot::is_busy(s));
-        idle.map(|(at, _)| at).min_by_key(|&at| {
-            let holds = matches!(self.slots[at].status(), SlotStatus::Resident(_));
-            (holds, self.used[at])
-        })
+    /// A slot that nothing uses: one that holds nothing, or the one whose expert the rule drops.
+    fn next_free(&mut self) -> Option<usize> {
+        let (mut places, mut held) = (Vec::new(), Vec::new());
+        let idle = self.slots.iter().enumerate();
+        for (at, slot) in idle.filter(|(_, s)| !Slot::is_busy(s)) {
+            let SlotStatus::Resident(key) = slot.status() else {
+                return Some(at);
+            };
+            places.push(at);
+            held.push(key);
+        }
+        if held.is_empty() {
+            return None;
+        }
+        let dropped = self.rule.next_to_drop(&held);
+        // A rule that names none of them drops the first.
+        places.get(dropped).or(places.first()).copied()
+    }
+
+    /// Keeps a slot ready, or no longer, as the rule says of what it holds. It's a hint, so nothing depends on whether that works.
+    fn update_ready(&mut self, at: usize, backend: &B) {
+        let slot = &self.slots[at];
+        let ready = slot.key().is_some_and(|key| self.rule.is_ready(key));
+        if ready != self.ready[at] && slot.keep_ready(backend, ready).is_ok() {
+            self.ready[at] = ready;
+        }
     }
 }
 
-impl<B: Backend, R: Reader> ExpertStore<B> for OnDemand<B, R> {
+impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
     fn request(&self, layer: u16, ids: &[u16], _prio: Priority) -> Result<Vec<Lease<B>>> {
         let (leases, loads) = self.reserve(layer, ids)?;
         for load in loads {

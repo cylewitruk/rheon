@@ -1,6 +1,10 @@
 //! Shared memory and the uses of it.
 
-use std::{ops::Range, ptr, slice, sync::Arc};
+use std::{
+    ops::Range,
+    ptr, slice,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLBuffer, MTLDevice as _, MTLResource as _, MTLResourceOptions};
@@ -10,6 +14,7 @@ use crate::{
     Backend,
     access::{self, Access, Use, User},
     freed::Freed,
+    ready::Ready,
 };
 
 /// One Metal buffer and who uses it.
@@ -22,6 +27,9 @@ pub struct Allocation {
     access: Access,
     /// Where the buffer goes.
     freed: Arc<Freed<Raw>>,
+    ready: Arc<Ready>,
+    /// Whether it is among those.
+    is_ready: Mutex<bool>,
 }
 
 impl Allocation {
@@ -45,6 +53,8 @@ impl Allocation {
             raw,
             access: Access::default(),
             freed: Arc::clone(&backend.freed),
+            ready: Arc::clone(&backend.ready),
+            is_ready: Mutex::default(),
         };
         let start = allocation.raw.0.contents().cast::<u8>();
         // SAFETY: shared memory of `padded` bytes, which no one else has yet.
@@ -78,6 +88,20 @@ impl Allocation {
     /// The Metal buffer, for encoding. Its contents may only be used by work that holds a [`Grant`].
     pub fn metal(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.raw.0
+    }
+
+    /// Keeps the buffer ready for the GPU, or no longer.
+    pub fn keep_ready(&self, ready: bool) {
+        let mut is_ready = self.is_ready.lock().unwrap_or_else(PoisonError::into_inner);
+        if ready == *is_ready {
+            return;
+        }
+        if ready {
+            self.ready.add(&self.raw.0);
+        } else {
+            self.ready.remove(&self.raw.0);
+        }
+        *is_ready = ready;
     }
 
     /// Where the GPU has the buffer, for launches that [reach](crate::dispatch::Arguments::reached) it.
@@ -120,6 +144,7 @@ impl Allocation {
 /// Neither a handle nor a [`Grant`] is left, so nothing uses the memory any more.
 impl Drop for Allocation {
     fn drop(&mut self) {
+        self.keep_ready(false);
         let cost = self.raw.0.allocatedSize();
         self.freed.keep(self.padded(), cost, self.raw.clone());
     }
@@ -365,6 +390,29 @@ mod tests {
         assert_eq!(backend.kept_bytes(), 0);
         drop(again);
         assert_eq!(backend.kept_bytes(), 0);
+    }
+
+    /// Until it's said otherwise, or the memory is freed. Freed memory that is used again isn't ready.
+    #[test]
+    fn memory_is_ready_while_it_is_wanted() {
+        let backend = Backend::new().unwrap();
+        backend.keep_freed(1 << 20);
+        let count = || backend.ready.count();
+        let [one, two] = [64, 64].map(|len| Allocation::new(&backend, len).unwrap());
+        assert_eq!(count(), 0);
+        one.keep_ready(true);
+        one.keep_ready(true);
+        two.keep_ready(true);
+        assert_eq!(count(), 2);
+        two.keep_ready(false);
+        two.keep_ready(false);
+        assert_eq!(count(), 1);
+        drop(one);
+        assert_eq!(count(), 0);
+        let again = Allocation::new(&backend, 64).unwrap();
+        assert_eq!(count(), 0);
+        again.keep_ready(true);
+        assert_eq!(count(), 1);
     }
 
     #[test]

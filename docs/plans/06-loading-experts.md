@@ -81,7 +81,18 @@ A large chunk may use most experts of a layer. How many is measured. If it is mo
 
 ### What to keep (10), and guesses (9)
 
-- A rule is told what was used and loaded, and names the next expert to drop among those nothing uses. Same input, same answer. Three are known: least recently used, most used in this phase, least stale.
+- A rule is told what was used, and names the next expert to drop among those nothing uses. Same input, same answer. Three are known: least recently used, most used in this phase, least stale. A store takes any (`Keep`).
+- **Built:** least recently used (`Recent`), and a group that is kept (`Popular`), around any other rule:
+
+  | Part | Rule |
+  | ---- | ---- |
+  | Count | Each use counts one, and fades: half after a set number of steps of its layer |
+  | Group | Now and then, the most popular experts of all layers are chosen. Its size is set, as a number or in bytes |
+  | Staying | A newcomer has to be a set number of times as popular to take a place |
+  | Dropping | One of the group goes only if nothing else can, and then the least popular |
+  | Ready | If that is set, the group's memory is [kept ready](19-metal-launches.md#memory-that-is-kept-ready) while it's loaded |
+
+  On made-up picks, with room for 31% of the experts, a group of half the room and a short memory (16 steps) load 4 to 9% less than least recently used, and no more where picks have no favourites. With steady habits, a longer memory and a larger group reach 20%. A long memory and a group of nearly all the room load up to twice as much where habits change fast, or there are none. So what is set has to come from a recording of real picks.
 - Guesses start simple: the last token's experts, and the model's own router on an earlier state. Making a guess costs time too, and that is counted. A trained guesser is built only if replay says it would pay.
 - How many guesses may be on the way goes down when they are wrong.
 
