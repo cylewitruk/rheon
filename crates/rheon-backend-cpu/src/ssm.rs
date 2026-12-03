@@ -2,7 +2,7 @@
 
 use std::array;
 
-use rheon_core::{QuantFormat, Result};
+use rheon_core::{Profile, QuantFormat, Result};
 use rheon_layers_base::Linear;
 use rheon_layers_ssm::{
     DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
@@ -106,7 +106,11 @@ impl Op {
             let head = |part: usize| &mixed[part * width + h * p.dim..][..p.dim];
             let unit = |x: &[f32], scale: f32| -> Vec<f32> {
                 let inverse = (dot(x, x) + 1e-6).sqrt().recip();
-                x.iter().map(|x| t.round((x * inverse) * scale)).collect()
+                let round = |v| match a.profile {
+                    Profile::Native => v,
+                    Profile::Replay => t.round(v),
+                };
+                x.iter().map(|x| round((x * inverse) * scale)).collect()
             };
             let (q, k, v) = (
                 unit(head(0), dim.sqrt().recip()),

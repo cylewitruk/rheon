@@ -1,9 +1,9 @@
 //! Latent attention.
 
-use rheon_core::{QuantFormat, Result};
+use rheon_core::{Profile, QuantFormat, Result};
 use rheon_layers_attn::{
     CacheRows, Chunk, ExactLatentAttention, LatentArithmetic, LatentAttention, LatentParams,
-    LatentState, LatentWeights, PooledIndex, Rounding, check_latent,
+    LatentState, LatentWeights, PooledIndex, Rounding, check_latent, check_rounding,
 };
 use rheon_layers_base::Linear;
 
@@ -205,7 +205,8 @@ impl Op {
             .collect();
         let (index, weights) = match (&p.index, &w.index) {
             (Some(params), Some(index)) => {
-                let weights = head_weights(t, params, &index.weight.product(t, choices.weight, x));
+                let projected = index.weight.product(t, choices.weight, x);
+                let weights = head_weights(t, choices.profile, params, &projected);
                 (index.query.product(t, choices.query, &low), weights)
             }
             _ => (Vec::new(), Vec::new()),
@@ -229,13 +230,18 @@ impl Op {
             .take(blocks)
             .map(|key| {
                 let heads = query.index.chunks_exact(index.dim).zip(&query.weights);
-                let terms: Vec<f32> = heads
-                    .map(|(q, w)| {
-                        let score = t.round(dot(q, key));
-                        t.round(w * math::maximum(score, 0.0))
-                    })
-                    .collect();
-                head_sum(t, &terms)
+                match self.arithmetic.profile {
+                    Profile::Native => native_score(&index, heads, key),
+                    Profile::Replay => {
+                        let terms: Vec<f32> = heads
+                            .map(|(q, w)| {
+                                let score = t.round(dot(q, key));
+                                t.round(w * math::maximum(score, 0.0))
+                            })
+                            .collect();
+                        head_sum(t, &terms)
+                    }
+                }
             })
             .zip(0..)
             .collect();
@@ -313,10 +319,25 @@ fn head_sum(t: Element, terms: &[f32]) -> f32 {
     t.round(lanes[0])
 }
 
+/// A block's score from its heads' queries and weights, and its pooled key, in `f32`.
+fn native_score<'a>(
+    index: &PooledIndex,
+    heads: impl Iterator<Item = (&'a [f32], &'a f32)>,
+    key: &[f32],
+) -> f32 {
+    let [_, scale] = index.scales();
+    heads
+        .map(|(q, w)| w * math::maximum(dot(q, key) * scale, 0.0))
+        .sum()
+}
+
 /// An index's head weights, from their projection.
-fn head_weights(t: Element, index: &PooledIndex, projected: &[f32]) -> Vec<f32> {
-    let scale = t.round(index.scale());
-    projected.iter().map(|w| t.round(w * scale)).collect()
+fn head_weights(t: Element, profile: Profile, index: &PooledIndex, projected: &[f32]) -> Vec<f32> {
+    let (scale, round): (f32, fn(Element, f32) -> f32) = match profile {
+        Profile::Native => (index.scales()[0], |_, v| v),
+        Profile::Replay => (t.round(index.scale()), Element::round),
+    };
+    projected.iter().map(|w| round(t, w * scale)).collect()
 }
 
 /// Layer normalization, in `f32`, with epsilon `1e-6`.
@@ -416,6 +437,7 @@ where
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
         check_latent(params, weights, weights.q_a.rows(), x, sequences, out)?;
+        check_rounding(arithmetic.profile, sequences)?;
         check_matrices(params, weights)?;
         check_arithmetic(t, weights, arithmetic)?;
         let w = weights;
@@ -487,6 +509,38 @@ mod tests {
         assert_eq!(head_sum(Element::Bf16, &terms).to_bits(), 1.0_f32.to_bits());
     }
 
+    /// Without roundings, and with each of the two scales where the public code has it.
+    #[test]
+    fn native_scores_and_weights_are_not_rounded() {
+        let index = PooledIndex {
+            heads: 3,
+            dim: 5,
+            topk: 4,
+            block: 2,
+            tail: true,
+        };
+        let weights = head_weights(
+            Element::Bf16,
+            Profile::Native,
+            &index,
+            &[143.0 / 128.0, -0.5, 2.0],
+        );
+        let scale = 3.0_f32.sqrt().recip();
+        assert_eq!(weights, [143.0 / 128.0 * scale, -0.5 * scale, 2.0 * scale]);
+
+        let key = [1.0, 0.25, -0.5, 0.125, 3.0];
+        let queries = [
+            [1.25, 0.5, 1.0, 0.0, 0.001_953_125],
+            [0.0, 1.0, 0.0, 0.0, 1.0],
+            // Below zero, so it counts for nothing.
+            [-1.0, 0.0, 0.0, 0.0, 0.0],
+        ];
+        let heads = queries.iter().map(|q| &q[..]).zip(&weights);
+        let scale = 5.0_f32.sqrt().recip();
+        let want = weights[0] * (0.880_859_4 * scale) + weights[1] * (3.25 * scale);
+        assert_eq!(native_score(&index, heads, &key).to_bits(), want.to_bits());
+    }
+
     #[test]
     fn head_weights_use_a_rounded_scale() {
         let index = PooledIndex {
@@ -499,7 +553,7 @@ mod tests {
         // Rounding only the product would give 117/256.
         let want = 233.0 / 512.0;
         assert_eq!(
-            head_weights(Element::Bf16, &index, &[143.0 / 128.0]),
+            head_weights(Element::Bf16, Profile::Replay, &index, &[143.0 / 128.0]),
             [want]
         );
     }

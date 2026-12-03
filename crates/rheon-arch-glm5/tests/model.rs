@@ -9,12 +9,14 @@ use rheon_arch_glm5::{
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
     Architecture as _, Backend as _, Commit, DType, Dense, DeviceBuffer as _, Error, ExpertCatalog,
-    Result, Sequence, SequenceState as _, Step, TensorDesc, TensorSource, TensorView,
+    Profile, Result, Sequence, SequenceState as _, Step, TensorDesc, TensorSource, TensorView,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
 };
 use rheon_experts::{OnDemand, SourceReader};
+use rheon_layers_attn::CacheRows;
+use rheon_layers_moe::Normalize;
 
 type Store = OnDemand<Backend, SourceReader<Dense, Weights>>;
 type Model = Glm5<Backend, Dense, Store>;
@@ -28,7 +30,7 @@ fn document() -> String {
     r#"{
         "text_config": {
             "hidden_size": 8, "num_hidden_layers": 3, "vocab_size": 11, "rms_norm_eps": 1e-5,
-            "layer_types": ["linear_attention", "sparse_attention", "linear_attention", "sparse_attention"],
+            "layer_types": ["linear_attention", "indexed_attention", "linear_attention", "indexed_attention"],
             "mlp_layer_types": ["dense", "sparse", "sparse", "sparse"],
             "num_attention_heads": 2, "q_lora_rank": 3, "kv_lora_rank": 5, "qk_nope_head_dim": 4, "v_head_dim": 3,
             "index_n_heads": 2, "index_head_dim": 3, "index_topk": 4, "index_kpool": 2,
@@ -174,10 +176,14 @@ fn experts() -> Store {
 }
 
 fn model(t: DType) -> Model {
+    model_of(config(t))
+}
+
+fn model_of(config: Config) -> Model {
     let backend = Arc::new(Backend::new());
     Glm5::load(
         backend,
-        config(t),
+        config,
         &Dense,
         &Weights::new(),
         catalog(),
@@ -271,13 +277,11 @@ fn config_reads_a_checkpoints_document() {
     );
     assert_eq!(
         (c.delta.bound, c.router.normalize, c.router.scale),
-        (-5.0, true, 1.5)
+        (-5.0, Normalize::Several, 1.5)
     );
 
     let refused = document().replace("\"v_head_dim\"", "\"qk_rope_head_dim\": 4, \"v_head_dim\"");
     assert!(serde_json::from_str::<Config>(&refused).is_err());
-    let none = document().replace("\"swiglu_limit\": 2.0", "\"swiglu_limit\": 0.0");
-    assert_eq!(serde_json::from_str::<Config>(&none).unwrap().clamp, None);
 }
 
 #[test]
@@ -458,6 +462,278 @@ fn a_long_prompt_chunk_rounds_in_stages() {
     }
 }
 
+/// Lowers as the model does, and copies what each layer of the sequence holds before the step.
+struct Copying<'a>(&'a Model, RefCell<Vec<Vec<u8>>>);
+
+impl Lower<Backend, State<Backend>> for Copying<'_> {
+    fn owns(&self, block: &Block) -> bool {
+        self.0.owns(block)
+    }
+
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, State<Backend>>) -> Result<()> {
+        if let Block::Attention { sublayer } = stage.block {
+            let rows = |segments: &[CacheRows<'_, Backend>]| -> Vec<u8> {
+                let copies = segments.iter().map(|s| s.buffer.to_bytes());
+                copies.flatten().collect()
+            };
+            let mut held = self.1.borrow_mut();
+            match cx.sequences.layers(sublayer / 2)?.remove(0) {
+                LayerView::Delta(own) => {
+                    held.extend([own.window.to_bytes(), own.state.to_bytes()]);
+                }
+                LayerView::Latent { state, .. } => {
+                    let index = state.index.unwrap();
+                    held.push(rows(&state.latents));
+                    held.extend([&index.keys, &index.gates, &index.pooled].map(|s| rows(s)));
+                }
+            }
+        }
+        self.0.lower(stage, cx)
+    }
+}
+
+/// What `sequence` holds, layer by layer, seen by a step that is then dropped.
+fn held(model: &Model, sequence: &mut Seq) -> Vec<Vec<u8>> {
+    let queue = Backend::new().new_queue().unwrap();
+    let plan = plan(model, StepShape::Decode { sequences: 1 });
+    let mut values = Bindings::new(&plan);
+    let token = Buffer::from_bytes(1_u32.to_le_bytes().to_vec());
+    values.bind(plan.inputs()[0], Bound::Buffer(token)).unwrap();
+    let mut step = Step::new(&queue);
+    step.stage(sequence, 1).unwrap();
+    let boundaries = Model::boundaries(&plan);
+    let stages: Vec<_> = boundaries.iter().map(|b| b.stage).collect();
+    let mut routes = boundaries.iter();
+    let copying = Copying(model, RefCell::default());
+    step.encode_segmented(
+        &queue,
+        &plan,
+        &(&copying,),
+        &mut values,
+        &[&*sequence],
+        &stages,
+        |done, values| model.land(done, routes.next().unwrap().route, values),
+    )
+    .unwrap();
+    step.submit(&queue)
+        .unwrap()
+        .finish(&mut [sequence], &[0])
+        .unwrap();
+    copying.1.into_inner()
+}
+
+/// Below and above `topk`, and the 16 rows that replays tell apart.
+#[test]
+fn how_a_prompt_is_cut_changes_nothing_in_the_native_profile() {
+    let tokens: Vec<u32> = (0..40).map(|i| (i * 7 + i * i) % 11).collect();
+    for t in [DType::F32, DType::BF16] {
+        let model = model_of(config(t).with_profile(Profile::Native));
+        // The logits of every row, and what the sequence holds afterwards.
+        let read = |cuts: &[usize]| {
+            let mut sequence = sequence(&model);
+            let mut logits = Vec::new();
+            let mut rest = &tokens[..];
+            for &rows in cuts {
+                let (piece, after) = rest.split_at(rows);
+                let shape = StepShape::Prefill { tokens: rows };
+                let one = &mut [&mut sequence];
+                logits.extend(step(&model, shape, piece, one, &[rows], &[rows]).unwrap().0);
+                rest = after;
+            }
+            logits.extend(decode(&model, &mut sequence, rest));
+            let held = held(&model, &mut sequence);
+            logits.extend(decode(&model, &mut sequence, &[8, 2, 5]));
+            (logits, held)
+        };
+        let decoded = read(&[]);
+        for cuts in [
+            &[40][..],
+            &[16, 24],
+            &[17, 23],
+            &[1, 39],
+            &[3, 1, 17, 16],
+            &[5; 8],
+            &[33],
+        ] {
+            assert!(read(cuts) == decoded, "{t:?} {cuts:?}");
+        }
+    }
+}
+
+#[test]
+fn verified_rows_equal_decoded_ones_in_the_native_profile() {
+    let model = model_of(config(DType::BF16).with_profile(Profile::Native));
+    let (mut verified, mut decoded) = (sequence(&model), sequence(&model));
+    decode(&model, &mut verified, &TOKENS[..5]);
+    decode(&model, &mut decoded, &TOKENS[..5]);
+    let shape = StepShape::Verify { draft: 4 };
+    let rows = &TOKENS[5..];
+    let (logits, _) = step(&model, shape, rows, &mut [&mut verified], &[4], &[4]).unwrap();
+    assert_eq!(logits, decode(&model, &mut decoded, rows));
+    assert_eq!(
+        decode(&model, &mut verified, &[7]),
+        decode(&model, &mut decoded, &[7])
+    );
+}
+
+/// The document with `setting` added.
+fn with(setting: &str) -> serde_json::Result<Config> {
+    serde_json::from_str(
+        &document().replace("\"hidden_size\"", &format!("{setting}, \"hidden_size\"")),
+    )
+}
+
+#[test]
+fn settings_that_are_not_built_are_refused() {
+    for setting in [
+        r#""attention_bias": true"#,
+        r#""hidden_act": "gelu""#,
+        r#""num_key_value_heads": 1"#,
+        r#""index_kpool_always_select_tail": false"#,
+        // Layer 1 has latent attention.
+        r#""indexer_types": ["full", "shared", "full"]"#,
+        r#""indexer_types": ["full"]"#,
+        r#""index_topk_pattern": "FSF""#,
+        r#""index_topk_pattern": ["full", "shared", "full"]"#,
+        r#""index_topk_freq": 2, "index_skip_topk_offset": 1"#,
+        r#""swiglu_limit": null"#,
+    ] {
+        assert!(with(setting).is_err(), "{setting}");
+    }
+    for setting in [
+        r#""attention_bias": false, "hidden_act": "silu", "tie_word_embeddings": false"#,
+        r#""num_key_value_heads": 2"#,
+        // Only layer 1 has to choose, and the list goes before the rest.
+        r#""indexer_types": ["shared", "full", "shared"], "index_topk_pattern": "SSS""#,
+        r#""index_topk_pattern": "SFS", "index_topk_freq": 9"#,
+        r#""index_topk_freq": 2"#,
+    ] {
+        assert!(with(setting).is_ok(), "{setting}");
+    }
+    let unknown = document().replace("indexed_attention", "window_attention");
+    assert!(serde_json::from_str::<Config>(&unknown).is_err());
+}
+
+#[test]
+fn the_rank_of_the_query_is_checked_if_it_is_given() {
+    let load = |replacement: &str| {
+        let document = document();
+        assert!(document.contains(r#""q_lora_rank": 3, "#));
+        let document = document.replace(r#""q_lora_rank": 3, "#, replacement);
+        let config = serde_json::from_str::<Config>(&document).ok()?;
+        let loaded = Model::load(
+            Arc::new(Backend::new()),
+            config.with_dtype(DType::F32),
+            &Dense,
+            &Weights::new(),
+            catalog(),
+            experts(),
+            &Coverage::default(),
+        );
+        Some(loaded.map(|_| ()))
+    };
+    assert_matches!(load(r#""q_lora_rank": 3, "#), Some(Ok(())));
+    assert_matches!(load(""), Some(Ok(())));
+    assert_matches!(load(r#""q_lora_rank": 4, "#), Some(Err(Error::Shape(_))));
+    assert!(load(r#""q_lora_rank": null, "#).is_none());
+}
+
+#[test]
+fn the_whole_model_says_whether_the_head_is_tied() {
+    let outer = |tied: bool| {
+        let document = document();
+        let nested = document.replacen('{', &format!(r#"{{ "tie_word_embeddings": {tied},"#), 1);
+        let inner = format!(r#""tie_word_embeddings": {}, "hidden_size""#, !tied);
+        serde_json::from_str::<Config>(&nested.replace(r#""hidden_size""#, &inner))
+    };
+    assert!(outer(true).is_err());
+    assert!(outer(false).is_ok());
+}
+
+#[test]
+fn missing_settings_are_those_of_the_public_code() {
+    let without = |names: &[&str]| {
+        let mut document = document();
+        for name in names {
+            let start = document.find(&format!("\"{name}\"")).unwrap();
+            let rest = &document[start..];
+            let nested = rest.find('{').filter(|&at| at < rest.find(',').unwrap());
+            let end =
+                nested.map_or_else(|| rest.find(',').unwrap(), |_| rest.find('}').unwrap() + 1);
+            let comma = rest[end..].find(',').unwrap() + end + 1;
+            document.replace_range(start..start + comma, "");
+        }
+        serde_json::from_str::<Config>(&document).unwrap()
+    };
+    let c = without(&["swiglu_limit", "n_shared_experts", "linear_attn_config"]);
+    assert_eq!((c.clamp, c.shared_experts), (Some(10.0), 1));
+    assert_eq!(
+        (c.delta.heads, c.delta.dim, c.delta.taps, c.delta.bound),
+        (64, 128, 4, -5.0)
+    );
+    let c = with(r#""swiglu_limit_unused": 0"#).unwrap();
+    assert_eq!(c.profile, Profile::Replay);
+    let kpool = document().replace(
+        "\"index_topk\": 4, \"index_kpool\": 2",
+        "\"index_topk\": 32",
+    );
+    let c = serde_json::from_str::<Config>(&kpool).unwrap();
+    assert_eq!(c.latent.index.unwrap().block, 16);
+    let zero = document().replace("\"swiglu_limit\": 2.0", "\"swiglu_limit\": 0.0");
+    assert_eq!(
+        serde_json::from_str::<Config>(&zero).unwrap().clamp,
+        Some(0.0)
+    );
+}
+
+#[test]
+fn nested_settings_of_delta_attention_go_before_flat_ones() {
+    let nested =
+        r#""linear_attn_config": {"num_heads": 2, "head_dim": 3, "short_conv_kernel_size": 3}"#;
+    let delta = |replacement: &str| {
+        let document = document();
+        assert!(document.contains(nested));
+        serde_json::from_str::<Config>(&document.replace(nested, replacement)).map(|c| c.delta)
+    };
+    let flat = r#""linear_num_heads": 5, "linear_head_dim": 6, "linear_conv_kernel_dim": 7, "linear_lower_bound": -2.0"#;
+    let d = delta(flat).unwrap();
+    assert_eq!((d.heads, d.dim, d.taps, d.bound), (5, 6, 7, -2.0));
+    let d = delta(&format!(
+        r#"{flat}, "linear_attn_config": {{"head_dim": 9, "gate_lower_bound": -3.0}}"#
+    ))
+    .unwrap();
+    assert_eq!((d.heads, d.dim, d.taps, d.bound), (5, 9, 7, -3.0));
+    // Without a value, a safe gate has the usual bound, and another has none, which isn't built.
+    let d = delta(&format!(
+        r#"{flat}, "linear_attn_config": {{"gate_lower_bound": null}}"#
+    ))
+    .unwrap();
+    assert_eq!(d.bound, -5.0);
+    let unsafe_gate = r#""linear_attn_config": {"gate_lower_bound": null, "safe_gate": false}"#;
+    assert!(delta(unsafe_gate).is_err());
+    assert!(delta(r#""linear_lower_bound": null"#).is_err());
+    assert_eq!(
+        delta(r#""linear_lower_bound": null, "linear_attn_config": {}"#)
+            .unwrap()
+            .bound,
+        -5.0
+    );
+}
+
+#[test]
+fn a_profile_decides_what_a_single_pick_weighs() {
+    let parsed = |setting: &str| with(setting).unwrap();
+    let one = parsed(r#""swiglu_limit_unused": 0"#);
+    let native = one.clone().with_profile(Profile::Native);
+    assert_eq!(native.router.normalize, Normalize::Always);
+    assert_eq!(
+        native.with_profile(Profile::Replay).router.normalize,
+        Normalize::Several
+    );
+    let never = parsed(r#""norm_topk_prob": false"#).with_profile(Profile::Native);
+    assert_eq!(never.router.normalize, Normalize::Never);
+}
+
 #[test]
 fn a_checkpoint_of_another_model_is_refused() {
     let (one, other) = (model(DType::F32), model(DType::F32));
@@ -585,6 +861,8 @@ fn settings_changed_after_parsing_are_checked_when_loading() {
     for change in [
         (|c| c.latent.index.as_mut().unwrap().block = 0) as fn(&mut Config),
         |c| c.latent.index = None,
+        |c| c.profile = Profile::Native,
+        |c| c.router.normalize = Normalize::Always,
         |c| c.delta.hidden = 4,
         |c| c.router.dtype = DType::BF16,
         |c| c.router.top = 0,
@@ -770,7 +1048,7 @@ mod quantized {
     fn document() -> String {
         r#"{
             "hidden_size": 64, "num_hidden_layers": 2, "vocab_size": 11, "rms_norm_eps": 1e-5,
-            "layer_types": ["linear_attention", "sparse_attention"], "mlp_layer_types": ["dense", "sparse"],
+            "layer_types": ["linear_attention", "deepseek_sparse_attention"], "mlp_layer_types": ["dense", "sparse"],
             "num_attention_heads": 2, "q_lora_rank": 32, "kv_lora_rank": 32, "qk_nope_head_dim": 4, "v_head_dim": 16,
             "index_n_heads": 2, "index_head_dim": 3, "index_topk": 4, "index_kpool": 2,
             "linear_attn_config": {"num_heads": 2, "head_dim": 16, "short_conv_kernel_size": 3},

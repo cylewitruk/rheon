@@ -1,17 +1,19 @@
 //! The model's configuration, as in a checkpoint's `config.json`.
 
-use rheon_core::{CombineOrder, DType, Error, Result};
+use rheon_core::{CombineOrder, DType, Error, Profile, Result};
 use rheon_layers_attn::{LatentParams, PooledIndex};
 use rheon_layers_ffn::SwigluParams;
-use rheon_layers_moe::RouterParams;
+use rheon_layers_moe::{Normalize, RouterParams};
 use rheon_layers_residual::HyperParams;
 use rheon_layers_ssm::DeltaParams;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::ProductLimits;
 
+const NO_TAIL: &str = "an index that leaves out the unfinished block";
+
 /// A layer's attention.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AttentionKind {
     /// Delta attention.
     Delta,
@@ -62,7 +64,11 @@ pub struct Config {
     pub delta: DeltaParams,
     /// Latent attention.
     pub latent: LatentParams,
-    /// When the weights of a product are rounded first. A checkpoint doesn't say; without limits they never are.
+    /// Width that latent attention's query goes down to, if the document says. The weights have to agree.
+    pub query_rank: Option<usize>,
+    /// Where layers round. A checkpoint doesn't say.
+    pub profile: Profile,
+    /// When the weights of a product are rounded first, in replays. A checkpoint doesn't say; without limits they never are.
     pub limits: Option<ProductLimits>,
 }
 
@@ -103,10 +109,16 @@ impl Config {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Document {
-    Nested { text_config: Box<Text> },
+    Nested {
+        text_config: Box<Text>,
+        /// The whole model has the head, so this goes before the text model's.
+        #[serde(default)]
+        tie_word_embeddings: bool,
+    },
     Flat(Box<Text>),
 }
 
+#[expect(clippy::struct_excessive_bools, reason = "the document's own settings")]
 #[derive(Deserialize)]
 struct Text {
     hidden_size: usize,
@@ -115,8 +127,18 @@ struct Text {
     mlp_layer_types: Vec<String>,
     vocab_size: usize,
     rms_norm_eps: f32,
+    #[serde(default = "silu")]
+    hidden_act: String,
+    #[serde(default)]
+    attention_bias: bool,
+    #[serde(default)]
+    tie_word_embeddings: bool,
     num_attention_heads: usize,
+    #[serde(default)]
+    num_key_value_heads: Option<usize>,
     kv_lora_rank: usize,
+    #[serde(default, deserialize_with = "given")]
+    q_lora_rank: Option<usize>,
     qk_nope_head_dim: usize,
     v_head_dim: usize,
     #[serde(default)]
@@ -126,18 +148,34 @@ struct Text {
     index_n_heads: usize,
     index_head_dim: usize,
     index_topk: usize,
-    #[serde(default = "four")]
+    #[serde(default = "sixteen")]
     index_kpool: usize,
     #[serde(default = "yes")]
     index_kpool_always_select_tail: bool,
     #[serde(default)]
-    linear_attn_config: LinearAttention,
+    indexer_types: Option<Vec<String>>,
+    #[serde(default)]
+    index_topk_pattern: Option<Pattern>,
+    #[serde(default = "one")]
+    index_topk_freq: usize,
+    #[serde(default = "two")]
+    index_skip_topk_offset: usize,
+    #[serde(default = "heads")]
+    linear_num_heads: usize,
+    #[serde(default = "dim")]
+    linear_head_dim: usize,
+    #[serde(default = "four")]
+    linear_conv_kernel_dim: usize,
+    #[serde(default = "bound_of_safe_gates")]
+    linear_lower_bound: Option<f32>,
+    #[serde(default)]
+    linear_attn_config: Option<LinearAttention>,
     n_routed_experts: usize,
     num_experts_per_tok: usize,
     moe_intermediate_size: usize,
     intermediate_size: usize,
-    #[serde(default)]
-    n_shared_experts: Option<usize>,
+    #[serde(default = "one")]
+    n_shared_experts: usize,
     routed_scaling_factor: f32,
     #[serde(default = "yes")]
     norm_topk_prob: bool,
@@ -145,8 +183,8 @@ struct Text {
     n_group: usize,
     #[serde(default = "one")]
     topk_group: usize,
-    #[serde(default)]
-    swiglu_limit: Option<f32>,
+    #[serde(default = "ten")]
+    swiglu_limit: f32,
     #[serde(default = "four")]
     hc_mult: usize,
     #[serde(default = "hc_eps")]
@@ -155,24 +193,49 @@ struct Text {
     hc_sinkhorn_iters: usize,
 }
 
+/// Delta attention's settings, which go before the flat ones.
 #[derive(Deserialize)]
-#[serde(default)]
 struct LinearAttention {
-    num_heads: usize,
-    head_dim: usize,
-    short_conv_kernel_size: usize,
-    gate_lower_bound: f32,
+    num_heads: Option<usize>,
+    head_dim: Option<usize>,
+    short_conv_kernel_size: Option<usize>,
+    #[serde(default)]
+    gate_lower_bound: LowerBound,
+    #[serde(default = "yes")]
+    safe_gate: bool,
 }
 
-impl Default for LinearAttention {
-    fn default() -> Self {
-        Self {
-            num_heads: 64,
-            head_dim: 128,
-            short_conv_kernel_size: 4,
-            gate_lower_bound: -5.0,
-        }
+/// Which layers choose blocks, and which share the choice of the one before.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Pattern {
+    Letters(String),
+    Names(Vec<String>),
+}
+
+/// A setting that may be missing, or there without a value.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(from = "Option<f32>")]
+enum LowerBound {
+    #[default]
+    Missing,
+    None,
+    At(f32),
+}
+
+impl From<Option<f32>> for LowerBound {
+    fn from(value: Option<f32>) -> Self {
+        value.map_or(Self::None, Self::At)
     }
+}
+
+/// A setting that may be missing, but not null.
+fn given<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<usize>, D::Error> {
+    usize::deserialize(value).map(Some)
+}
+
+fn silu() -> String {
+    "silu".into()
 }
 
 const fn yes() -> bool {
@@ -187,6 +250,34 @@ const fn four() -> usize {
     4
 }
 
+const fn two() -> usize {
+    2
+}
+
+const fn ten() -> f32 {
+    10.0
+}
+
+const fn sixteen() -> usize {
+    16
+}
+
+const fn heads() -> usize {
+    64
+}
+
+const fn dim() -> usize {
+    128
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "what a missing setting stands for"
+)]
+const fn bound_of_safe_gates() -> Option<f32> {
+    Some(-5.0)
+}
+
 const fn twenty() -> usize {
     20
 }
@@ -195,14 +286,99 @@ const fn hc_eps() -> f32 {
     1e-6
 }
 
+impl Text {
+    /// Checks settings that change the model and aren't built.
+    fn check_supported(&self) -> Result<()> {
+        let refused = [
+            (self.hidden_act != "silu", "activations other than SiLU"),
+            (self.attention_bias, "attention with biases"),
+            (
+                self.tie_word_embeddings,
+                "a head that shares the embeddings",
+            ),
+            (
+                self.num_key_value_heads
+                    .is_some_and(|n| n != self.num_attention_heads),
+                "key heads that are shared by query heads",
+            ),
+        ];
+        match refused.into_iter().find(|(is, _)| *is) {
+            Some((_, what)) => Err(Error::Unsupported(what)),
+            None => Ok(()),
+        }
+    }
+
+    /// Checks that every layer with latent attention chooses its own blocks.
+    fn check_choosers(&self, layers: &[(AttentionKind, FeedForwardKind)]) -> Result<()> {
+        let chooses = |layer: usize| -> Option<bool> {
+            match (&self.indexer_types, &self.index_topk_pattern) {
+                (Some(types), _) => types.get(layer).map(|t| t == "full"),
+                (None, Some(Pattern::Letters(letters))) => {
+                    letters.chars().nth(layer).map(|c| c == 'F')
+                }
+                (None, Some(Pattern::Names(names))) => names.get(layer).map(|t| t == "full"),
+                (None, None) => {
+                    let after = (layer + 1).saturating_sub(self.index_skip_topk_offset);
+                    Some(after.is_multiple_of(self.index_topk_freq.max(1)))
+                }
+            }
+        };
+        for (layer, (attention, _)) in layers.iter().enumerate() {
+            if *attention == AttentionKind::Latent {
+                match chooses(layer) {
+                    Some(true) => {}
+                    Some(false) => {
+                        return Err(Error::Unsupported("layers that share a choice of blocks"));
+                    }
+                    None => {
+                        return Err(Error::InvalidConfig(format!(
+                            "layer {layer} has no type of index"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn delta(&self) -> Result<DeltaParams> {
+        let nested = self.linear_attn_config.as_ref();
+        let size =
+            |of: fn(&LinearAttention) -> Option<usize>, flat| nested.and_then(of).unwrap_or(flat);
+        let bound = match nested.map_or(LowerBound::Missing, |n| n.gate_lower_bound) {
+            LowerBound::Missing => self.linear_lower_bound,
+            LowerBound::None => None,
+            LowerBound::At(value) => Some(value),
+        };
+        let safe = nested.is_some_and(|n| n.safe_gate);
+        let bound = bound.or_else(|| if safe { bound_of_safe_gates() } else { None });
+        Ok(DeltaParams {
+            dtype: DType::BF16,
+            hidden: self.hidden_size,
+            heads: size(|n| n.num_heads, self.linear_num_heads),
+            dim: size(|n| n.head_dim, self.linear_head_dim),
+            taps: size(|n| n.short_conv_kernel_size, self.linear_conv_kernel_dim),
+            bound: bound.ok_or(Error::Unsupported("decays without a lower bound"))?,
+            norm_eps: self.rms_norm_eps,
+        })
+    }
+}
+
 impl TryFrom<Document> for Config {
     type Error = Error;
 
     fn try_from(document: Document) -> Result<Self> {
         let t = match document {
-            Document::Nested { text_config } => text_config,
+            Document::Nested {
+                mut text_config,
+                tie_word_embeddings,
+            } => {
+                text_config.tie_word_embeddings = tie_word_embeddings;
+                text_config
+            }
             Document::Flat(text) => text,
         };
+        t.check_supported()?;
         if t.n_group != 1 || t.topk_group != 1 {
             return Err(Error::Unsupported("grouped expert selection"));
         }
@@ -218,7 +394,10 @@ impl TryFrom<Document> for Config {
             .map(|(attention, mlp)| {
                 let attention = match attention.as_str() {
                     "linear_attention" => AttentionKind::Delta,
-                    _ => AttentionKind::Latent,
+                    "indexed_attention" | "full_attention" | "deepseek_sparse_attention" => {
+                        AttentionKind::Latent
+                    }
+                    other => return Err(Error::InvalidConfig(format!("a layer of type {other}"))),
                 };
                 let mlp = match mlp.as_str() {
                     "dense" => FeedForwardKind::Dense,
@@ -227,7 +406,9 @@ impl TryFrom<Document> for Config {
                 };
                 Ok((attention, mlp))
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        t.check_choosers(&layers)?;
+        let delta = t.delta()?;
         let dtype = DType::BF16;
         let config = Self {
             dtype,
@@ -238,28 +419,24 @@ impl TryFrom<Document> for Config {
             streams: t.hc_mult,
             mix_eps: t.hc_eps,
             rounds: t.hc_sinkhorn_iters,
-            clamp: t.swiglu_limit.filter(|limit| *limit != 0.0),
+            clamp: Some(t.swiglu_limit),
             intermediate: t.intermediate_size,
             expert_intermediate: t.moe_intermediate_size,
-            shared_experts: t.n_shared_experts.unwrap_or(0),
+            shared_experts: t.n_shared_experts,
             router: RouterParams {
                 dtype,
                 hidden: t.hidden_size,
                 experts: t.n_routed_experts,
                 top: t.num_experts_per_tok,
-                normalize: t.norm_topk_prob,
+                normalize: if t.norm_topk_prob {
+                    Normalize::Several
+                } else {
+                    Normalize::Never
+                },
                 scale: t.routed_scaling_factor,
                 order: CombineOrder::ExpertId,
             },
-            delta: DeltaParams {
-                dtype,
-                hidden: t.hidden_size,
-                heads: t.linear_attn_config.num_heads,
-                dim: t.linear_attn_config.head_dim,
-                taps: t.linear_attn_config.short_conv_kernel_size,
-                bound: t.linear_attn_config.gate_lower_bound,
-                norm_eps: t.rms_norm_eps,
-            },
+            delta,
             latent: LatentParams {
                 dtype,
                 hidden: t.hidden_size,
@@ -276,6 +453,8 @@ impl TryFrom<Document> for Config {
                     tail: t.index_kpool_always_select_tail,
                 }),
             },
+            query_rank: t.q_lora_rank,
+            profile: Profile::Replay,
             limits: None,
         };
         config.validate()?;
@@ -286,6 +465,21 @@ impl TryFrom<Document> for Config {
 impl Config {
     /// Checks that the settings make sense together, so that nothing computed from them divides by zero or overflows.
     pub fn validate(&self) -> Result<()> {
+        if self.profile == Profile::Native && self.limits.is_some() {
+            return Err(Error::InvalidConfig(
+                "product limits belong to replays".into(),
+            ));
+        }
+        let other = match self.profile {
+            Profile::Native => Normalize::Several,
+            Profile::Replay => Normalize::Always,
+        };
+        if self.router.normalize == other {
+            return Err(Error::InvalidConfig(format!(
+                "a router that normalizes as {other:?} in profile {:?}",
+                self.profile
+            )));
+        }
         let (d, l) = (&self.delta, &self.latent);
         let widths = [self.router.hidden, d.hidden, l.hidden];
         let types = [self.router.dtype, d.dtype, l.dtype];
@@ -299,6 +493,9 @@ impl Config {
                 "latent attention without an index".into(),
             ));
         };
+        if !index.tail {
+            return Err(Error::Unsupported(NO_TAIL));
+        }
         let sizes = [
             self.hidden,
             self.vocab,
@@ -354,6 +551,19 @@ impl Config {
             )));
         }
         Ok(())
+    }
+
+    /// The same model with the roundings of `profile`.
+    #[must_use]
+    pub fn with_profile(mut self, profile: Profile) -> Self {
+        self.profile = profile;
+        // The public code divides a single pick by its sum; the engine that runs are replayed from doesn't.
+        self.router.normalize = match (self.router.normalize, profile) {
+            (Normalize::Never, _) => Normalize::Never,
+            (_, Profile::Native) => Normalize::Always,
+            (_, Profile::Replay) => Normalize::Several,
+        };
+        self
     }
 
     /// The same model with activations of type `dtype`.

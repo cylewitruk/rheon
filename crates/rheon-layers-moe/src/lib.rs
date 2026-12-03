@@ -29,15 +29,35 @@ pub struct RouterParams {
     pub experts: usize,
     /// Experts picked per row.
     pub top: usize,
-    /// Whether the weights of a row are divided by their sum, when it picks more than one expert.
-    pub normalize: bool,
+    /// When the weights of a row are divided by their sum.
+    pub normalize: Normalize,
     /// Multiplies the weights.
     pub scale: f32,
     /// Order in which a row's picks are added up; the architecture's contract.
     pub order: CombineOrder,
 }
 
+/// When a router divides a row's weights by their sum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Normalize {
+    /// Never.
+    Never,
+    /// If the row picks several experts.
+    Several,
+    /// Also if it picks one.
+    Always,
+}
+
 impl RouterParams {
+    /// Whether weights are divided by their sum.
+    pub fn normalizes(&self) -> bool {
+        match self.normalize {
+            Normalize::Never => false,
+            Normalize::Several => self.top > 1,
+            Normalize::Always => true,
+        }
+    }
+
     /// Descriptor of the route of `n` rows: for each row its picks' ids, as `u32`, then their weights, as `f32`.
     pub fn route(&self, n: usize) -> TensorDesc {
         TensorDesc::new(DType::U32, [n, 2, self.top])

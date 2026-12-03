@@ -5,8 +5,8 @@
 //!
 //! - The projections give `q`, `k` and `v`, two low-rank inputs and one `beta` input per head.
 //! - A causal depthwise convolution over the window and the row, summed in tap order, then `T(silu)`.
-//! - `q` and `k` are divided by their length per head: `k = T(k · r)` and `q = T((q · r) · D^-1/2)`, for
-//!   `r = (Σ x² + 1e-6)^-1/2`.
+//! - `q` and `k` are divided by their length per head: `k · r` and `(q · r) · D^-1/2`, for `r = (Σ x² + 1e-6)^-1/2`.
+//!   [`Profile::Replay`] rounds both to `T`.
 //! - `g = exp(bound · sigmoid(A · (T(f_b · f_a) + bias)))`, one value per head and key position; `beta = T(sigmoid)`.
 //! - Per head: `state ·= g` along the key axis, `error = (v - state · k) · beta`, `state += error ⊗ k`, and
 //!   `y = T(state · q)`.
@@ -15,7 +15,8 @@
 #![forbid(unsafe_code)]
 
 use rheon_core::{
-    Backend, DType, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc, WeightArithmetic,
+    Backend, DType, DeviceBuffer as _, Error, Profile, QuantFormat, Result, TensorDesc,
+    WeightArithmetic,
 };
 use rheon_layers_base::Linear;
 
@@ -91,9 +92,11 @@ pub struct DeltaWeights<M, B: Backend> {
     pub norm: B::Buffer,
 }
 
-/// Which weights each product of a delta-attention layer uses, named as in [`DeltaWeights`].
+/// Where a delta-attention layer rounds, and which weights each product uses, named as in [`DeltaWeights`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeltaArithmetic {
+    /// Where the layer rounds.
+    pub profile: Profile,
     /// `q` projection.
     pub q: WeightArithmetic,
     /// `k` projection.

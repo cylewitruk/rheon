@@ -63,7 +63,7 @@ impl Route {
             ids.sort_by(math::order);
             ids.truncate(p.top);
             let mut weights: Vec<f32> = ids.iter().map(|&(_, id)| scores[id as usize]).collect();
-            if p.normalize && p.top > 1 {
+            if p.normalizes() {
                 let sum = weights.iter().copied().reduce(|a, b| a + b).unwrap_or(0.0) + 1e-20;
                 for w in &mut weights {
                     *w /= sum;

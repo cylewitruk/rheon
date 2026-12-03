@@ -1,4 +1,15 @@
-//! Which weights a product uses.
+//! How operations calculate, where more than one way is right.
+
+/// Where layers round, when a model's code leaves a choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Profile {
+    /// As the engine that runs are replayed from.
+    #[default]
+    Replay,
+    /// rheon's own: as seldom as the model's code, or less. A row rounds by what it reads itself, never by the rows it shares a
+    /// step with. Which layers and paths keep that promise is shown by their tests.
+    Native,
+}
 
 /// Which weights a product with a quantized matrix uses. With an unquantized matrix, both give the same product.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

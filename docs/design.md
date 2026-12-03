@@ -334,7 +334,7 @@ reduction order or its `exp`, which aren't portable, so it matches a GPU within 
 **SwiGLU (`layers-ffn`).** `SwigluParams` is today's `ExpertParams`, moved here and reused by `layers-moe`.
 `FeedForward<Q>: Linear<Q>` is the dense layers and the shared experts. With a limit, rounded to `T`: the gate is capped
 at it and `up` kept between its negative and itself. Then `T(silu(gate))`, computed in `f32`, times `up` in `T`, then
-`down`. A configured limit of zero means none.
+`down`. A limit of zero makes `up`, and so the product, zero.
 
 **Router (`layers-moe`).** `MoeRouter: Backend` writes a route buffer. In `f32`: scores are `sigmoid(W · x)`; the top `k`
 by `score + bias` are picked, ties to the lower id; weights are the unbiased scores of the picks, divided by
@@ -368,9 +368,9 @@ first; the row at zero-based position `i` then reads the first `n = i + 1` keys,
 `N^-1/2`, and the result goes through the per-head value matrix and the output projection. A step holds the rows of
 several sequences, each with its own cache.
 
-By default, every row is computed in one way, chosen by the keys that *it* sees ([Numbers](#numbers)), as in the public code: scores `T(scale · T(query · key))`, so two roundings, then
-the softmax in `f32`, weights rounded to `T`, then the sum. Two other ways exist for *Replay*, where rounding differs by path and the architecture passes it per dispatched chunk, for all of the chunk's rows: `Once`
-(softmax and sum in `f32`, one `T` at the end) or `Staged` (`T(T(T(scale) · q) · key)` scores, `T(softmax)` weights,
+In the [native profile](plans/00-numbers-and-speed.md#the-native-profile), every row rounds `Once`: softmax and sum in `f32`, and one `T` at the end. Block scores aren't rounded.
+
+In *Replay*, rounding differs by path, and the architecture passes it per dispatched chunk, for all of the chunk's rows: `Once`, or `Staged` (`T(T(T(scale) · q) · key)` scores, `T(softmax)` weights,
 `T(weights · keys)`). A prompt chunk that crosses `topk` takes one mode even for its dense rows. Which path takes which
 mode is the architecture's contract, and fixtures cover a crossing chunk and the dense path.
 
@@ -378,7 +378,7 @@ mode is the architecture's contract, and fixtures cover a crossing chunk and the
 
 - Each position stores an index key, `T(LayerNorm)` with `eps` `1e-6`, and a gate. A completed block's pooled key, in
   `T`, is the softmax over the block (gate plus a learned offset per position) of its index keys, computed in `f32`.
-- *By default*, a block's score is computed in `f32` up to the choice, as in the public code: `Σ_h w_h · relu(scale · (q_h · pooled))`. The next two points are *Replay*'s.
+- *Native*: a block's score is computed in `f32` up to the choice, as in the public code: `Σ_h w_h · relu(scale · (q_h · pooled))`. The next two points are *Replay*'s, which is the default.
 - The row's index query is `T(iq · RmsNorm(q_a · x))`; its head weights are
   `T(T(iw · x) · T((index heads · index dim)^-1/2))`.
   A block's score is `Σ_h T(w_h · relu(T(q_h · pooled)))`, in an order that is part of the
