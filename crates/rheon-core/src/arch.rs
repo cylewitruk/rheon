@@ -4,8 +4,8 @@
 use serde::de::DeserializeOwned;
 
 use crate::{
-    Backend, ExpertCatalog, Experts, Result,
-    ir::{Block, PlanCtx, Stage, StepPlan, StepShape},
+    Backend, BufferId, ExpertCatalog, Experts, Result,
+    ir::{Block, PlanCtx, Stage, StateUse, StepPlan, StepShape},
     lower::LowerCx,
 };
 
@@ -40,6 +40,12 @@ pub trait Architecture<B: Backend>: Sized + Send + Sync {
         Ok(())
     }
 
+    /// States that `block`, which this architecture [owns](Self::owns), uses. [`Self::plan`] says the same.
+    fn states(&self, block: &Block) -> Vec<StateUse> {
+        let _ = block;
+        Vec::new()
+    }
+
     /// Encodes `stage`. Only called for a block this architecture [owns](Self::owns).
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<()>;
 }
@@ -64,13 +70,21 @@ pub trait SequenceState: Send {
     /// One step's uncommitted work: the positions it reserves and the pages it writes, kept alive until
     /// the step is published or discarded. Dropping it discards the step.
     type Pending: Send;
-    /// What lowering sees of one layer: its committed state, and the step's part of it, to be written.
-    type Layer<'a>
+    /// What the sequence belongs to, by which a model tells its own from others.
+    type Model: ?Sized;
+    /// What lowering sees of one state: what is kept, and the step's part, to be written or read.
+    type Held<'a>
     where
         Self: 'a;
 
     /// Tokens committed so far.
     fn position(&self) -> usize;
+    /// What the sequence belongs to.
+    fn model(&self) -> &Self::Model;
+    /// How many states a model keeps of a sequence, numbered from zero. A plan that advances it has one stage that writes each.
+    fn states(&self) -> usize {
+        0
+    }
     /// Snapshots the committed state.
     fn checkpoint(&self) -> Self::Checkpoint;
     /// Returns to `checkpoint`, discarding everything after it. A checkpoint that doesn't fit this state, e.g. of
@@ -78,15 +92,21 @@ pub trait SequenceState: Send {
     fn restore(&mut self, checkpoint: Self::Checkpoint) -> Result<(), Self::Checkpoint>;
     /// Reserves room for a step of `tokens` tokens. The committed state doesn't change.
     fn stage(&mut self, tokens: usize) -> Result<Self::Pending>;
-    /// Layer `layer` of this state and of `step`. Lowering reaches a staged step only this way, so it can't swap
-    /// the steps of two sequences.
-    fn layer<'a>(&'a self, step: &'a mut Self::Pending, layer: u16) -> Result<Self::Layer<'a>>;
+    /// State `used` of this sequence and of `step`, with no more access than its effect needs. Lowering reaches a staged step only
+    /// this way, so it can't swap the steps of two sequences.
+    fn held<'a>(&'a self, step: &'a mut Self::Pending, used: StateUse) -> Result<Self::Held<'a>>;
     /// Whether nothing can write `step`'s buffers any more. Asked once its work has completed: a buffer still
     /// [in use](crate::DeviceBuffer::in_use) then may have a writer that someone kept. Work outside the step must not
     /// read them before they publish, as that also counts as use.
     fn settled(step: &Self::Pending) -> bool {
         let _ = step;
         true
+    }
+    /// The buffers that `step` writes, in an order that depends only on its sizes. A step whose buffers changed since it was staged
+    /// isn't published. Steps that keep anything outside of buffers aren't told apart by it.
+    fn buffers(step: &Self::Pending) -> Vec<BufferId> {
+        let _ = step;
+        Vec::new()
     }
     /// Publishes a step whose work completed, keeping its first `accepted` tokens.
     fn publish(&mut self, step: Self::Pending, accepted: usize) -> Commit;
@@ -96,10 +116,15 @@ pub trait SequenceState: Send {
 impl SequenceState for () {
     type Checkpoint = ();
     type Pending = ();
-    type Layer<'a> = ();
+    type Model = ();
+    type Held<'a> = ();
 
     fn position(&self) -> usize {
         0
+    }
+
+    fn model(&self) -> &() {
+        self
     }
 
     fn checkpoint(&self) {}
@@ -112,7 +137,7 @@ impl SequenceState for () {
         Ok(())
     }
 
-    fn layer<'a>(&'a self, (): &'a mut (), _layer: u16) -> Result<()> {
+    fn held<'a>(&'a self, (): &'a mut (), _: StateUse) -> Result<()> {
         Ok(())
     }
 

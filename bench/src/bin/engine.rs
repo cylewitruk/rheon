@@ -1,7 +1,8 @@
 //! rheon's engine: `engine cpu`, `engine cpu-steps` (experts step by step), or `engine metal`. `cpu-times` and `metal-times` take
-//! named pieces, and the device's own times, too.
+//! named pieces, and the device's own times, too. `engine metal 1000000000` keeps as many bytes of freed memory, to use it again.
 
 use std::{
+    env,
     io::{stdin, stdout},
     process::ExitCode,
 };
@@ -15,7 +16,7 @@ use rheon_quant_mlx::Affine;
 type Kernels = Set<Swiglu, Affine, Own>;
 type Steps = Set<Swiglu, Affine, ByParts>;
 
-fn run(which: Option<&str>) -> Result<()> {
+fn run(which: Option<&str>, keeps: Option<&str>) -> Result<()> {
     let (input, output) = (stdin().lock(), stdout().lock());
     let cpu = rheon_backend_cpu::Backend::new;
     match which {
@@ -35,6 +36,10 @@ fn run(which: Option<&str>) -> Result<()> {
         Some(which @ ("metal" | "metal-times")) => {
             let backend = rheon_backend_metal::Backend::new();
             let backend = backend.map_err(|e| Error::new(e.to_string()))?;
+            if let Some(keeps) = keeps {
+                let bytes = keeps.parse();
+                backend.keep_freed(bytes.map_err(|e| Error::new(format!("{keeps}: {e}")))?);
+            }
             let mut engine = RheonExperts::<_, Kernels>::new("rheon", "Metal", backend);
             if which == "metal-times" {
                 engine = engine.timed();
@@ -46,7 +51,9 @@ fn run(which: Option<&str>) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run(std::env::args().nth(1).as_deref()) {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let arg = |at: usize| args.get(at).map(String::as_str);
+    match run(arg(0), arg(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

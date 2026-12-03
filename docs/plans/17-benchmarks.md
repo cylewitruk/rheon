@@ -42,7 +42,7 @@ check = ["bench/target/release/experts", "check"]
 [[case]]
 name = "experts-1"
 kind = "routed-experts"
-samples = { warm_up = 64, timed = 256, gap_us = 0 }
+samples = { warm_up = 160, timed = 160, gap_us = 0 }
 
 [case.with]
 sizes = { hidden = 4096, inner = 2048, experts = 288, top = 8, rows = 1 }
@@ -234,10 +234,20 @@ Neither is in a build that doesn't ask for it.
 
 **Later, each on its own:** more rows, bits and mixed storage, routers, attention before the experts, gaps as in decoding, recorded picks, real weights, one product, one long prompt, loading from disk, two hosts, workloads, marks in the engine, energy, history and alarms.
 
+## First results
+
+They are in [plan 19](19-metal-launches.md#what-was-measured), which came of them. What they taught about measuring:
+
+| | |
+| ---- | ---- |
+| **Warm-up** | 64 samples were too few. The GPU's clock settles within about 160, so that many aren't timed |
+| **Display** | Off. An animated screen saver was on during the first run. That and the short warm-up made rheon look 8 to 10% slower next to MLX than it was |
+| **Limit** | 0.03 was set before. rheon is 0.0079 from the exact answer here, MLX 0.0052 |
+
 ## Not decided
 
 | | Choices |
 | ---- | ---- |
 | What gain counts as worth it | 5% in elapsed, to begin with |
-| How many blocks and warm-up samples | After each engine against itself |
+| How many blocks | After each engine against itself |
 | How far a result may be from the exact answer | From other inputs, before the case is run |

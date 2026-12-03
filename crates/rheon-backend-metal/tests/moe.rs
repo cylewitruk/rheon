@@ -3,7 +3,7 @@
 
 #![cfg(target_os = "macos")]
 
-use std::{assert_matches, ops::Range, sync::Arc};
+use std::{assert_matches, mem, ops::Range, sync::Arc};
 
 use half::bf16;
 use rheon_backend_cpu::Backend as Cpu;
@@ -11,7 +11,7 @@ use rheon_backend_metal::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
     Backend as _, Batch as _, CombineOrder, Completion as _, DType, Dense, DenseLayout,
     DenseMatrix, DeviceBuffer as _, Error, ExpertKey, PickId, Picks, Priority, Queue as _,
-    RecordArithmetic, RecordLayout, RouteRow, Routing, Signal as _, Slot, TensorView,
+    RecordArithmetic, RecordLayout, Records, RouteRow, Routing, Signal as _, Slot, TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
 use rheon_experts::{MemoryReader, OnDemand};
@@ -594,6 +594,153 @@ fn picks_are_independent_in_every_layout() {
             let name = format!("{bits}, {group}, {dtype:?}, {arithmetic:?}, {range:?}");
             same(&name, &outputs(range), want, dtype);
         }
+    }
+}
+
+/// A layout for each of two layers.
+struct Layers([RecordLayout<AffineLayout>; 2]);
+
+impl Records<AffineLayout> for Layers {
+    fn of(&self, key: ExpertKey) -> Result<&RecordLayout<AffineLayout>, Error> {
+        Ok(&self.0[usize::from(key.layer)])
+    }
+
+    fn layouts(&self) -> &[RecordLayout<AffineLayout>] {
+        &self.0
+    }
+}
+
+/// Experts of unlike layouts, between each other, against those of one layout.
+#[test]
+fn experts_of_unlike_layouts_are_independent() {
+    let backend = Backend::new().unwrap();
+    let stacks = [(4, 64), (8, 32)].map(|(bits, group)| Stack::made(bits, group, DType::BF16));
+    let records = Layers([stacks[0].layout.clone(), stacks[1].layout.clone()]);
+    let mut reader = MemoryReader::new();
+    for (layer, stack) in (0..).zip(&stacks) {
+        let records = (0..).zip(stack.records.iter().cloned());
+        reader.add(layer, &stack.layout, records).unwrap();
+    }
+    let store = OnDemand::new(Arc::new(backend.clone()), 4, reader).unwrap();
+    let params = &stacks[0].params;
+    let (rows, hidden) = (13, params.hidden);
+    let x: Vec<f32> = (0..rows * hidden)
+        .map(|i| f32::from(u8::try_from(i * 53 % 197).unwrap()) / 63.0 - 1.4)
+        .collect();
+    let x = bytes(DType::BF16, &x);
+    let x = backend.upload(&view(DType::BF16, rows, &x)).unwrap();
+    let ids: Vec<u32> = (0..4).cycle().take(rows).collect();
+    for arithmetic in [Stored, Rounded] {
+        let alone = stacks.each_ref().map(|stack| {
+            let store = stack.store(&backend, 0);
+            outputs(&backend, stack, &store, arithmetic, &x, &one_each(&ids))
+        });
+        // Every other expert is of the other layer.
+        let mut experts: Vec<_> = (0..2)
+            .flat_map(|layer| {
+                let picks = Picks::select(&one_each(&ids), |id| id % 2 == layer);
+                request(&store, layer, &picks, Priority::Demand).unwrap()
+            })
+            .collect();
+        experts.sort_by_key(|expert| expert.lease.key().expert);
+        let order = pick_order(&experts);
+        let got = run(&backend, &params.rows(rows), 0xee, |batch, out| {
+            MoeExperts::<Swiglu, Affine>::moe_experts(
+                &backend,
+                batch,
+                params,
+                &records,
+                &choices(arithmetic),
+                &x,
+                experts,
+                out,
+            )
+        });
+        let width = hidden * 2;
+        for (pick, got) in order.iter().zip(got.chunks(width)) {
+            let id = usize::try_from(ids[pick.row]).unwrap();
+            let want = &alone[id % 2][pick.row * width..][..width];
+            same(&format!("{arithmetic:?}, {pick:?}"), got, want, DType::BF16);
+        }
+    }
+}
+
+/// Launches that run together, then a copy of what they wrote, then launches that read it, in one batch and in several.
+#[test]
+fn experts_see_what_a_copy_before_them_wrote() {
+    let backend = Backend::new().unwrap();
+    let stack = Stack::made(4, 64, DType::BF16);
+    let store = stack.store(&backend, 0);
+    let (rows, hidden) = (9, stack.params.hidden);
+    let x: Vec<f32> = (0..rows * hidden)
+        .map(|i| f32::from(u8::try_from(i * 29 % 191).unwrap()) / 61.0 - 1.5)
+        .collect();
+    let x = bytes(DType::BF16, &x);
+    let x = backend.upload(&view(DType::BF16, rows, &x)).unwrap();
+    let route = one_each(&[0, 1, 2, 3, 0, 1, 2, 3, 0]);
+    for arithmetic in [Stored, Rounded] {
+        let experts = |batch: &mut Batch, x: &Buffer, out: &mut Buffer| {
+            let experts = request(&store, 0, &Picks::all(&route), Priority::Demand).unwrap();
+            MoeExperts::<Swiglu, Affine>::moe_experts(
+                &backend,
+                batch,
+                &stack.params,
+                &stack.layout,
+                &choices(arithmetic),
+                x,
+                experts,
+                out,
+            )
+            .unwrap();
+        };
+        let run_all = |parts: usize| {
+            let new = || backend.alloc(&stack.params.rows(rows)).unwrap();
+            let (mut first, mut copied, mut second) = (new(), new(), new());
+            let queue = backend.new_queue().unwrap();
+            let mut batch = queue.batch();
+            let next = |batch: &mut Batch| {
+                if parts > 1 {
+                    let done = mem::replace(batch, queue.batch());
+                    queue.commit(done).wait_host().unwrap();
+                }
+            };
+            experts(&mut batch, &x, &mut first);
+            next(&mut batch);
+            batch.copy(&first, &mut copied).unwrap();
+            next(&mut batch);
+            experts(&mut batch, &copied, &mut second);
+            queue.commit(batch).wait_host().unwrap();
+            [first, copied, second].map(|buffer| buffer.to_bytes())
+        };
+        let [together, apart] = [1, 3].map(run_all);
+        assert_eq!(together[0], together[1]);
+        assert_ne!(together[1], together[2]);
+        assert_eq!(together, apart, "{arithmetic:?}");
+    }
+}
+
+/// More picks than a launch takes with it.
+#[test]
+fn picks_beyond_what_goes_with_a_launch_are_independent() {
+    let backend = Backend::new().unwrap();
+    let stack = Stack::made(4, 64, DType::BF16);
+    let store = stack.store(&backend, 0);
+    let (rows, hidden) = (300, stack.params.hidden);
+    let x: Vec<f32> = (0..rows * hidden)
+        .map(|i| f32::from(u8::try_from(i * 37 % 211).unwrap()) / 71.0 - 1.4)
+        .collect();
+    let x = bytes(DType::BF16, &x);
+    let x = view(DType::BF16, rows, &x);
+    let outputs = |range: Range<usize>| {
+        let ids: Vec<_> = range.clone().map(|row| [3, 0, 1][row % 3]).collect();
+        let x = backend.upload(&x.slice(range).unwrap()).unwrap();
+        outputs(&backend, &stack, &store, Stored, &x, &one_each(&ids))
+    };
+    let all = outputs(0..rows);
+    let width = hidden * 2;
+    for range in [0..1, 0..128, 0..129, 127..260, 299..300] {
+        let want = &all[range.start * width..range.end * width];
+        same(&format!("{range:?}"), &outputs(range), want, DType::BF16);
     }
 }
 

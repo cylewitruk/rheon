@@ -15,7 +15,7 @@ use rheon_backend_cpu::{Backend, Buffer, Completion, Queue};
 use rheon_core::{
     Backend as _, Batch as _, Commit, Completion as _, Error, Queue as _, Result, SequenceState,
     Signal as _, Step,
-    ir::{Bindings, Block, Lane, Stage, StepPlan, StepShape, ValueKind},
+    ir::{Bindings, Block, Lane, Stage, StateUse, StepPlan, StepShape, ValueKind},
     lower::{Lower, LowerCx},
     sequence,
 };
@@ -36,10 +36,15 @@ struct Page(#[expect(dead_code, reason = "held for its drop")] Arc<()>);
 impl SequenceState for Kv {
     type Checkpoint = usize;
     type Pending = (usize, Vec<Page>);
-    type Layer<'a> = &'a [Page];
+    type Model = ();
+    type Held<'a> = &'a [Page];
 
     fn position(&self) -> usize {
         self.position
+    }
+
+    fn model(&self) -> &() {
+        &()
     }
 
     fn checkpoint(&self) -> usize {
@@ -58,7 +63,7 @@ impl SequenceState for Kv {
         Ok((tokens, pages))
     }
 
-    fn layer<'a>(&'a self, step: &'a mut Self::Pending, _layer: u16) -> Result<&'a [Page]> {
+    fn held<'a>(&'a self, step: &'a mut Self::Pending, _: StateUse) -> Result<&'a [Page]> {
         Ok(&step.1)
     }
 
@@ -690,10 +695,8 @@ impl Lower<Backend, ()> for Stateless<'_> {
     }
 
     fn lower(&self, _: &Stage, cx: &mut LowerCx<'_, Backend, ()>) -> Result<()> {
-        assert_eq!(
-            (cx.sequences.tokens(), cx.sequences.layers(0)?.len()),
-            (0, 0)
-        );
+        assert_eq!(cx.sequences.tokens(), 0);
+        assert!(cx.sequences.held(0).is_err());
         self.0.set(Some(cx.shape()));
         Ok(())
     }

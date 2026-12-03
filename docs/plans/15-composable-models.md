@@ -2,7 +2,7 @@
 
 The engine is already composed: stores, policies, parallelism, guessing. A *model* isn't. GLM-5 is one crate that wires its own attention, router and experts together, and the layer families have its shapes. This plan takes models apart, before more is built on them.
 
-**Goal:** a model is a list of choices. A ready-made model is a named list. Anyone can replace one choice, or add their own, from their own crate. What isn't chosen costs nothing, and a new choice is fast without a kernel of its own wherever that is possible.
+**Goal:** a model is a list of choices. A ready-made model is a named list. Every slot has [ready-made choices](../ready-made.md), and what goes together is checked by types. Anyone can replace one choice, or add their own, from their own crate. What isn't chosen costs nothing, and a new choice is fast without a kernel of its own wherever that is possible.
 
 ## Two kinds of choices
 
@@ -217,6 +217,7 @@ Someone with an idea nobody thought of must be able to build it on rheon *withou
 
 **Rules for our own code, so that this stays true:**
 
+0. **Ready-made first.** [Every slot has the common choices](../ready-made.md), under names. One's own is the last of them, not the first. A name is an architecture. What differs between families is a behavior it asks for, and a family's own behaviors are in its crate.
 1. **No private shortcuts.** A preset uses only what anyone can use. A crate outside the workspace replaces each slot in CI, so a slot that closes is noticed.
 2. **Promises are labels, not locks.** Something that changes answers, depends on timing or has no tests *runs*. It loses the [labels](00-numbers-and-speed.md#promises) it can't keep (Right, Repeatable, Independent, …), and the engine can say which and why. `Exact` mode is the one that refuses, and it is asked for.
 3. **Refused is only what can't be calculated:** shapes that don't fit, a missing kernel, memory that isn't there. A config's value that is merely unusual can be overridden: `.config(|c| …)` is the last word.

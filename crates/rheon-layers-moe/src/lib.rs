@@ -15,7 +15,8 @@
 mod parts;
 mod route;
 
-pub use parts::{Binary, ByParts, ExpertSteps, Formula, Steps, Unary, Values};
+pub use parts::{Binary, ByParts, ExpertSteps, Formula, Steps, Values};
+pub use rheon_layers_base::Unary;
 pub use route::{
     Best, ExactPart, ExactRouter, ExactRoutes, Fused, OfScores, OfScoresParams, Parted,
     PartedParams, PartedWeights, Pick, Raw, RouteSteps, Routes, Score, Sigmoid, Softmax,

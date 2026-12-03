@@ -15,8 +15,9 @@ use objc2::{
     runtime::ProtocolObject,
 };
 use objc2_metal::{
-    MTLBlitCommandEncoder as _, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder as _,
-    MTLCommandQueue, MTLDevice,
+    MTLBarrierScope, MTLBlitCommandEncoder as _, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLCommandEncoder as _, MTLCommandQueue, MTLComputeCommandEncoder as _, MTLDevice,
+    MTLDispatchType,
 };
 use rheon_core::{
     BatchId, Error, Lease, Result,
@@ -27,6 +28,7 @@ use rheon_core::{
 use crate::{
     Backend, Batch, Buffer, Completion, Signal,
     access::{self, Use, User},
+    barrier::Running,
     dispatch::Dispatch,
     memory::{Allocation, Grant},
     order::{Order, Owner},
@@ -62,21 +64,43 @@ impl Command {
     }
 }
 
-/// Encodes `part`, with one serial compute encoder for launches in a row.
+/// Encodes launches in a row. If some use parts of allocations, those that don't depend on each other run together. Others run one
+/// after another, as they mostly depend on the one before.
+fn launch(dispatches: &[&Dispatch], commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
+    let missing = || Error::Backend("no Metal command encoder".into());
+    if !dispatches.iter().any(|d| d.has_parts()) {
+        let encoder = commands.computeCommandEncoder().ok_or_else(missing)?;
+        Dispatch::encode_all(dispatches, &encoder, |_| ());
+        encoder.endEncoding();
+        return Ok(());
+    }
+    let encoder = commands
+        .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+        .ok_or_else(missing)?;
+    let mut running = Running::default();
+    Dispatch::encode_all(dispatches, &encoder, |dispatch| {
+        if running.add(dispatch.spans()) {
+            encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
+    });
+    encoder.endEncoding();
+    Ok(())
+}
+
+/// Encodes `part`.
 fn encode(part: &[Command], commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
     let missing = || Error::Backend("no Metal command encoder".into());
     let mut part = part.iter().peekable();
     while let Some(command) = part.next() {
         match command {
             Command::Dispatch(first) => {
-                let encoder = commands.computeCommandEncoder().ok_or_else(missing)?;
-                first.encode(&encoder);
+                let mut dispatches = vec![first];
                 while let Some(Command::Dispatch(next)) =
                     part.next_if(|next| matches!(next, Command::Dispatch(_)))
                 {
-                    next.encode(&encoder);
+                    dispatches.push(next);
                 }
-                encoder.endEncoding();
+                launch(&dispatches, commands)?;
             }
             Command::Copy { from, to } => {
                 let encoder = commands.blitCommandEncoder().ok_or_else(missing)?;

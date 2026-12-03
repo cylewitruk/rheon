@@ -140,6 +140,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "rheon-core",
+ "rheon-layers-base",
  "rheon-layers-ffn",
 ]
 

@@ -1,7 +1,5 @@
 //! Mixture-of-experts kernels. An expert's buffer holds its record: its gate, up and down matrices.
 
-use std::{ops::Range, sync::Arc};
-
 use rheon_core::{
     Activations, Batch as _, DType, Dense, DeviceBuffer as _, Error, QuantFormat, RecordArithmetic,
     Records, Result, Routing, TensorDesc, backend::Backend as _,
@@ -22,20 +20,14 @@ use crate::{
     dispatch::{Arguments, Grid},
     ffn,
     kernels::{Family, Kernel},
-    memory::{Allocation, View},
+    memory::View,
 };
 
-/// A buffer of `values`, for a kernel to read.
-fn table<const N: usize>(backend: &Backend, values: impl Iterator<Item = [u8; N]>) -> Result<View> {
-    let bytes: Vec<u8> = values.flatten().collect();
-    let allocation = Allocation::new(&backend.device, bytes.len())?;
-    allocation.write(0, &bytes)?;
-    Ok(View::from(Arc::new(allocation)))
-}
-
-/// `value`, as tables hold counts.
-fn count(value: usize) -> Result<[u8; 4]> {
-    constant(value).map(i32::to_ne_bytes)
+/// `values`, as tables hold counts.
+fn counts(values: &[usize]) -> Result<Vec<u8>> {
+    let values = values.iter().map(|&value| constant(value));
+    let bytes: Result<Vec<_>> = values.map(|v| v.map(i32::to_ne_bytes)).collect();
+    Ok(bytes?.concat())
 }
 
 impl MoeRouter for Backend {
@@ -121,43 +113,26 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
         params.rows(total).check_bytes(out.byte_len())?;
         let (hidden, inner) = (params.hidden, params.intermediate);
 
-        // Each expert's matrices, as views into its record, and its range of the picks. Without picks, nothing is read.
+        // Each expert's matrices, as views into its record, and how many picks it has. Without picks, nothing is read.
         let mut served = Vec::with_capacity(experts.len());
-        let mut at = 0;
         for expert in experts.iter().filter(|e| !e.picks.is_empty()) {
             let lease = &expert.lease.buffer().0;
             let record = records.of(expert.lease.key())?;
             let [gate, up, down] = swiglu_record(params, record)?
                 .each_ref()
                 .map(|m| m.layout.matrix([m.rows, m.cols], &m.parts, lease));
-            let picks = at..at + expert.picks.len();
-            at = picks.end;
-            served.push(([gate?, up?, down?], picks));
+            served.push(([gate?, up?, down?], expert.picks.len()));
         }
-        let taken = table(
-            self,
-            pick_order(&experts)
-                .iter()
-                .map(|pick| count(pick.row))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter(),
-        )?;
-        let (wide, narrow) = (params.rows(total), params.inner(total));
-        let (inputs, gate, up, act) = (
-            self.alloc(&wide)?,
-            self.alloc(&narrow)?,
-            self.alloc(&narrow)?,
-            self.alloc(&narrow)?,
-        );
-        let size = |picks: &Range<usize>, inputs, outputs| Size {
-            rows: picks.len(),
-            inputs,
-            outputs,
-            together: outputs,
-        };
-        let row = |buffer: &Buffer, width: usize, picks: &Range<usize>| {
-            view(buffer).skip(params.dtype, picks.start * width)
-        };
+        let matrices = |at: usize| -> Vec<_> { served.iter().map(|(m, n)| (&m[at], *n)).collect() };
+        let picked: Vec<_> = pick_order(&experts).iter().map(|pick| pick.row).collect();
+        let in_order: Vec<_> = (0..total).collect();
+        let any_rows = [0, 1].into_iter().all(|at| {
+            let matrices = served.iter().map(|(matrices, _)| &matrices[at]);
+            base::takes_any_rows(arithmetic.at(at), matrices)
+        });
+        let narrow = params.inner(total);
+        let [gate, up, act] = [&narrow; 3].map(|desc| self.alloc(desc));
+        let [gate, up, act] = [gate?, up?, act?].map(|buffer| view(&buffer));
         batch.atomically(|batch| {
             for expert in &experts {
                 batch.wait(expert.lease.loaded());
@@ -165,38 +140,33 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
             if total == 0 {
                 return Ok(());
             }
-            let arguments = Arguments::in_order(
-                [
-                    (view(x), Use::Read),
-                    (taken, Use::Read),
-                    (view(&inputs), Use::Write),
-                ],
-                [constant(hidden)?],
-            );
-            let kinds = [scalar, scalar].map(|scalar| scalar.to_string());
-            let take = Kernel::new(Family::Elementwise, "embed_dense", &kinds);
-            // SAFETY: every row taken is one of `x`, and `inputs` holds a row per pick.
-            unsafe { base::values(self, batch, take, [hidden, total], arguments) }?;
-            let product = |batch: &mut Batch, at: usize, matrix, x, out, size| {
-                let (dtype, arithmetic) = (params.dtype, arithmetic.at(at));
-                // SAFETY: the buffers hold a row per pick, and the views begin at the expert's first.
-                unsafe { base::gathered(self, batch, dtype, arithmetic, matrix, x, out, size) }
+            let (inputs, rows) = if any_rows {
+                (view(x), &picked)
+            } else {
+                let inputs = view(&self.alloc(&params.rows(total))?);
+                let arguments = Arguments::default()
+                    .buffer(0, view(x), Use::Read)
+                    .table(self, 1, counts(&picked)?)?
+                    .buffer(2, inputs.clone(), Use::Write)
+                    .constant(3, constant(hidden)?.to_ne_bytes());
+                let kinds = [scalar, scalar].map(|scalar| scalar.to_string());
+                let take = Kernel::new(Family::Elementwise, "embed_dense", &kinds);
+                // SAFETY: every row taken is one of `x`, and `inputs` holds a row per pick.
+                unsafe { base::values(self, batch, take, [hidden, total], arguments) }?;
+                (inputs, &in_order)
             };
-            for (matrices, picks) in &served {
-                let size = size(picks, hidden, inner);
-                for (at, to) in [(0, &gate), (1, &up)] {
-                    let (x, out) = (row(&inputs, hidden, picks), row(to, inner, picks));
-                    product(batch, at, &matrices[at], x, out, size)?;
-                }
+            let product = |batch: &mut Batch, at, x, out, ends| {
+                let (dtype, arithmetic, matrices) = (params.dtype, arithmetic.at(at), matrices(at));
+                // SAFETY: `x` holds the rows, which follow each other unless any are taken, and `out` one per pick.
+                unsafe { base::gathered(self, batch, dtype, arithmetic, &matrices, x, out, ends) }
+            };
+            for (at, out) in [(0, &gate), (1, &up)] {
+                product(batch, at, (&inputs, rows), out, [hidden, inner])?;
             }
-            let views = [view(&gate), view(&up), view(&act)];
+            let views = [&gate, &up, &act].map(View::clone);
             // SAFETY: all three hold `inner` values per pick.
             unsafe { ffn::activation(self, batch, params, total * inner, views) }?;
-            for (matrices, picks) in &served {
-                let (x, out) = (row(&act, inner, picks), row(out, hidden, picks));
-                product(batch, 2, &matrices[2], x, out, size(picks, inner, hidden))?;
-            }
-            Ok(())
+            product(batch, 2, (&act, &in_order), &view(out), [inner, hidden])
         })?;
         for expert in experts {
             batch.retain(expert.lease);
@@ -228,18 +198,16 @@ impl MoeCombine for Backend {
         let found = route.locate(parts.iter().flat_map(|p| p.picks.iter().copied()))?;
 
         // For each row, in combine order: where its picks' outputs are, and their weights.
-        let (mut sources, mut weights, mut starts) = (Vec::new(), Vec::new(), vec![count(0)?]);
+        let (mut sources, mut weights, mut starts) = (Vec::new(), Vec::new(), vec![0]);
         for (row, (picks, found)) in route.rows.iter().zip(&found).enumerate() {
             for position in route.combine_order(row) {
-                sources.push(count(found[position])?);
+                sources.push(found[position]);
                 weights.push(picks.weights[position].to_ne_bytes());
             }
-            starts.push(count(sources.len())?);
+            starts.push(sources.len());
         }
         let total = sources.len();
-        let [sources, weights, starts] =
-            [sources, weights, starts].map(|values| table(self, values.into_iter()));
-        let tables = [sources?, weights?, starts?].map(|table| (table, Use::Read));
+        let tables = [counts(&sources)?, weights.concat(), counts(&starts)?];
 
         let filled: Vec<_> = parts.iter().filter(|part| !part.picks.is_empty()).collect();
         let joined = self.alloc(&activations.rows(if filled.len() == 1 { 0 } else { total }))?;
@@ -259,14 +227,13 @@ impl MoeCombine for Backend {
                 view(&joined)
             };
             let [sources, weights, starts] = tables;
-            let buffers = [
-                (outputs, Use::Read),
-                sources,
-                weights,
-                starts,
-                (view(out), Use::Write),
-            ];
-            let arguments = Arguments::in_order(buffers, [constant(hidden)?]);
+            let arguments = Arguments::default()
+                .buffer(0, outputs, Use::Read)
+                .table(self, 1, sources)?
+                .table(self, 2, weights)?
+                .table(self, 3, starts)?
+                .buffer(4, view(out), Use::Write)
+                .constant(5, constant(hidden)?.to_ne_bytes());
             let kernel = Kernel::new(Family::Moe, "combine", &[scalar.to_string()]);
             // SAFETY: every source is an output, `starts` has an entry per row and one more, and `out` holds the rows.
             unsafe { base::values(self, batch, kernel, [hidden, rows], arguments) }
@@ -323,13 +290,17 @@ mod tests {
 
     use rheon_core::{
         Backend as _, Batch as _, CombineOrder, Completion as _, DenseLayout, Error, ExpertKey,
-        PickId, Queue as _, RecordLayout, RouteRow, Slot, TensorView,
+        Layout, PickId, Queue as _, RecordLayout, RouteRow, Slot, TensorView,
     };
     use rheon_layers_moe::{Normalize, Swiglu, swiglu_shapes};
+    #[cfg(feature = "quant-mlx")]
+    use rheon_quant_mlx::{AffineLayout, AffineParams};
     use rheon_weights_safetensors::Safetensors;
 
     use crate::{buffer, queue::Step};
 
+    #[cfg(feature = "quant-mlx")]
+    use super::Affine;
     use super::{
         Backend, Batch, Buffer, DType, Dense, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts,
         MoeRouter as _, PickRows, RecordArithmetic, RouterParams, RouterWeights, Routing, Scalar,
@@ -407,9 +378,9 @@ mod tests {
     }
 
     /// Two experts' records in slots, and their picks.
-    fn experts(
+    fn experts<L: Layout>(
         backend: &Backend,
-        layout: &RecordLayout<DenseLayout>,
+        layout: &RecordLayout<L>,
     ) -> (Vec<Arc<Slot<Backend>>>, Vec<ExpertRows<Backend>>) {
         let size = TensorDesc::new(DType::U8, [layout.size()]);
         (0..2_u16)
@@ -461,16 +432,16 @@ mod tests {
                 .all(|step| matches!(step, Step::Wait(_)))
         );
         let launches = recorded(&batch);
-        let [take, gate_a, up_a, gate_b, up_b, act, downs @ ..] = &launches[..] else {
+        let [take, gate_a, gate_b, up_a, up_b, act, downs @ ..] = &launches[..] else {
             panic!("{launches:?}")
         };
         assert_eq!(take[0][0], x.0.id());
         let inputs = take[1][0];
         let (gate, up) = (gate_a[1][0], up_a[1][0]);
         assert_ne!(gate, up);
-        for (at, [read, written]) in [gate_a, up_a, gate_b, up_b].into_iter().enumerate() {
-            assert_eq!(*read, [records[at / 2], inputs]);
-            assert_eq!(*written, [[gate, up][at % 2]]);
+        for (at, [read, written]) in [gate_a, gate_b, up_a, up_b].into_iter().enumerate() {
+            assert_eq!(*read, [records[at % 2], inputs]);
+            assert_eq!(*written, [[gate, up][at / 2]]);
         }
         assert_eq!(act[0], [gate, up]);
         assert_eq!(downs.len(), 2);
@@ -478,6 +449,54 @@ mod tests {
             assert_eq!(*read, [*record, act[1][0]]);
             assert_eq!(*written, [out.0.id()]);
         }
+    }
+
+    /// Quantized experts are a launch per matrix, which takes its rows itself and reads the experts by address.
+    #[cfg(feature = "quant-mlx")]
+    #[test]
+    fn quantized_experts_are_a_launch_per_matrix() {
+        let backend = Backend::new().unwrap();
+        let params = SwigluParams {
+            dtype: DType::BF16,
+            hidden: 64,
+            intermediate: 128,
+            clamp: None,
+            stacked: false,
+        };
+        let quantized = AffineLayout::Quantized {
+            params: AffineParams::new(4, 64).unwrap(),
+            scales: params.dtype,
+        };
+        let shapes = swiglu_shapes(&params).map(|[rows, cols]| (rows, cols, quantized));
+        let layout = RecordLayout::new(shapes).unwrap();
+        let (_slots, experts) = experts(&backend, &layout);
+        let records: Vec<u64> = experts.iter().map(|e| e.lease.buffer().0.id()).collect();
+        let x = buffer(&backend, params.dtype, [3, 64]);
+        let mut out = buffer(&backend, params.dtype, [2, 64]);
+        let mut batch = batch(&backend);
+        MoeExperts::<Swiglu, Affine>::moe_experts(
+            &backend,
+            &mut batch,
+            &params,
+            &layout,
+            &RecordArithmetic::default(),
+            &x,
+            experts,
+            &mut out,
+        )
+        .unwrap();
+        let launches = recorded(&batch);
+        let [gate, up, act, down] = &launches[..] else {
+            panic!("{launches:?}")
+        };
+        // Each has the three parts of both records.
+        let parts: Vec<u64> = records.iter().flat_map(|id| [*id; 3]).collect();
+        let product = |from: u64, to: u64| [[vec![from], parts.clone()].concat(), vec![to]];
+        assert_eq!(*gate, product(x.0.id(), gate[1][0]));
+        assert_eq!(*up, product(x.0.id(), up[1][0]));
+        assert_ne!(gate[1], up[1]);
+        assert_eq!(act[0], [gate[1][0], up[1][0]]);
+        assert_eq!(*down, product(act[1][0], out.0.id()));
     }
 
     /// Also when it is a product that fails, after the waits and the rows.

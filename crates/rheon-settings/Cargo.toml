@@ -1,0 +1,21 @@
+[package]
+name = "rheon-settings"
+description = "Layered settings for rheon: files, the environment and code, read strictly into structs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+config = { version = "0.15.27", default-features = false, features = ["json", "toml"] }
+serde = { workspace = true, features = ["std"] }
+serde_ignored = "0.1.14"
+serde_json.workspace = true
+serde_path_to_error = "0.1.20"
+
+[dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+tempfile = "3.27"
+
+[lints]
+workspace = true

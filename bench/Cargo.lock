@@ -463,12 +463,10 @@ name = "rheon-bench"
 version = "0.1.0"
 dependencies = [
  "clap",
- "config",
  "ctrlc",
+ "rheon-settings",
  "serde",
- "serde_ignored",
  "serde_json",
- "serde_path_to_error",
  "sha2",
 ]
 
@@ -508,6 +506,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "rheon-core",
+ "rheon-layers-base",
  "rheon-layers-ffn",
 ]
 
@@ -518,6 +517,17 @@ dependencies = [
  "half",
  "rheon-core",
  "serde",
+]
+
+[[package]]
+name = "rheon-settings"
+version = "0.1.0"
+dependencies = [
+ "config",
+ "serde",
+ "serde_ignored",
+ "serde_json",
+ "serde_path_to_error",
 ]
 
 [[package]]

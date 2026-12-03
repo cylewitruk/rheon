@@ -9,7 +9,7 @@ use rheon_layers_moe::{Binary, ExpertRows, ExpertSteps, RouteSteps, Unary, check
 use crate::{
     Backend, Batch, Buffer, Command, base,
     element::Element,
-    math::{dot, maximum, minimum, sigmoid, silu},
+    math::{dot, unary},
     moe::Stored,
 };
 
@@ -141,22 +141,6 @@ impl Op {
                 });
                 t.write(&out, &values.collect::<Vec<_>>())
             }
-        }
-    }
-}
-
-fn unary(t: Element, op: Unary, v: f32) -> f32 {
-    match op {
-        Unary::Copy => v,
-        Unary::Silu => silu(v),
-        Unary::Sigmoid => sigmoid(v),
-        Unary::Relu => maximum(v, 0.0),
-        Unary::Square => v * v,
-        Unary::Scale(by) => v * by,
-        Unary::Offset(by) => v + by,
-        Unary::Clamp { low, high } => {
-            let v = low.map_or(v, |low| maximum(v, t.round(low)));
-            high.map_or(v, |high| minimum(v, t.round(high)))
         }
     }
 }

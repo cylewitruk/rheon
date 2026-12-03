@@ -3,15 +3,19 @@
 #     cargo build --release --manifest-path bench/Cargo.toml
 #     cargo run --release -p rheon-bench -- run bench/experts.toml --to <folder>
 #
-# It uses the GPU, and makes 3.8 GiB of inputs (`run.inputs` says where). Nothing else should use the machine. A pilot comes first:
-# each engine against itself, with a few blocks.
+# It uses the GPU, and makes 3.8 GiB of inputs (`run.inputs` says where). Nothing else should use the machine, and the display should
+# be off: a screen saver counts as well. A pilot comes first: each engine against itself, with a few blocks.
 #
 #     --set run.blocks=4 --set 'compare=[["rheon","rheon"],["mlx-graph","mlx-graph"],["mlx-host","mlx-host"]]'
 
-compare = [["rheon", "rheon"], ["mlx-graph", "mlx-graph"], ["mlx-graph", "rheon"], ["mlx-host", "rheon"]]
+compare = [["rheon", "rheon"], ["mlx-graph", "mlx-graph"], ["mlx-graph", "rheon"], ["mlx-graph", "rheon-kept"], ["mlx-host", "rheon"]]
 
 [engine.rheon]
 command = ["bench/target/release/engine", "metal"]
+
+# Keeps 1 GiB of freed memory, to use it again.
+[engine.rheon-kept]
+command = ["bench/target/release/engine", "metal", "1073741824"]
 
 [engine.rheon-times]
 command = ["bench/target/release/engine", "metal-times"]
@@ -34,7 +38,8 @@ settle_ms = 2000
 [[case]]
 name = "experts-1"
 kind = "routed-experts"
-samples = { warm_up = 64, timed = 256, gap_us = 0 }
+# The GPU's clock settles within about 160 samples.
+samples = { warm_up = 160, timed = 160, gap_us = 0 }
 
 [case.with]
 sizes = { hidden = 4096, inner = 2048, experts = 288, top = 8, rows = 1 }

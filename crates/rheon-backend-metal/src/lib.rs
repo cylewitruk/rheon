@@ -24,9 +24,12 @@ mod base;
 #[cfg(feature = "quant-mlx")]
 mod affine;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]
+mod barrier;
+#[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod dispatch;
 #[cfg(feature = "ffn")]
 mod ffn;
+mod freed;
 #[cfg(feature = "attn")]
 mod gemm;
 #[cfg(all(test, feature = "attn"))]
@@ -46,8 +49,9 @@ mod unwind;
 
 use std::sync::Arc;
 
+use freed::Freed;
 use kernels::Kernels;
-use memory::Allocation;
+use memory::{Allocation, Raw};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 use queue::{Command, Leases, Step};
@@ -70,6 +74,7 @@ pub struct Backend {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     #[cfg_attr(not(feature = "base"), allow(dead_code))]
     kernels: Arc<Kernels>,
+    freed: Arc<Freed<Raw>>,
 }
 
 impl Backend {
@@ -80,12 +85,24 @@ impl Backend {
         Ok(Self {
             kernels: Arc::new(Kernels::new(device.clone())),
             device,
+            freed: Arc::default(),
         })
     }
 
     /// A queue that notes when the GPU runs what it's given: [`Queue::take_times`].
     pub fn new_timed_queue(&self) -> Result<Queue> {
         queue::spawn(&self.device, true)
+    }
+
+    /// Keeps memory that is freed, to be used for buffers of the same size: at most `most` bytes, as Metal counts them, for this
+    /// backend and its clones. At first, none is kept.
+    pub fn keep_freed(&self, most: usize) {
+        self.freed.limit(most);
+    }
+
+    /// Bytes of memory that are kept, and not used.
+    pub fn kept_bytes(&self) -> usize {
+        self.freed.cost()
     }
 }
 
@@ -97,7 +114,7 @@ impl backend::Backend for Backend {
     type Signal = Signal;
 
     fn alloc(&self, desc: &TensorDesc) -> Result<Buffer> {
-        Ok(Buffer(Arc::new(Allocation::for_desc(&self.device, desc)?)))
+        Ok(Buffer(Arc::new(Allocation::for_desc(self, desc)?)))
     }
 
     fn upload(&self, tensor: &TensorView<'_>) -> Result<Buffer> {
@@ -177,6 +194,10 @@ impl backend::DeviceBuffer for Buffer {
 
     fn byte_len(&self) -> usize {
         self.0.len()
+    }
+
+    fn id(&self) -> backend::BufferId {
+        backend::BufferId::new(self.0.id())
     }
 
     fn writer(&mut self) -> Writer {

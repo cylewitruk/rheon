@@ -1,8 +1,8 @@
 //! Block-level step IR.
 //!
 //! Architectures emit it, plan passes rewrite it and backends lower it once per shape. Stages name the
-//! values they read and write, so dependencies (and what may overlap) follow from def-use. The IR is an
-//! `enum` interpreted by `match`, never a trait object.
+//! values they read and write, and which states of a sequence, so dependencies (and what may overlap) follow
+//! from def-use. The IR is an `enum` interpreted by `match`, never a trait object.
 
 use std::marker::PhantomData;
 
@@ -227,7 +227,27 @@ pub struct Signature {
     pub outputs: Vec<ValueKind>,
 }
 
-/// A block bound to a lane, with the values it reads and writes.
+/// What a stage does with a state of each sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Effect {
+    /// Makes the step's part of it. It may read that, and what is kept.
+    Writes,
+    /// Reads what is kept, and the step's part, after the stage that writes it.
+    ReadsStep,
+    /// Reads only what is kept.
+    ReadsKept,
+}
+
+/// A state that a stage uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StateUse {
+    /// The state's number in its model.
+    pub state: u16,
+    /// What the stage does with it.
+    pub effect: Effect,
+}
+
+/// A block bound to a lane, with the values and states it reads and writes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Stage {
     /// The work.
@@ -238,6 +258,8 @@ pub struct Stage {
     pub inputs: Vec<ValueId>,
     /// Values written. Each value is written by exactly one stage.
     pub outputs: Vec<ValueId>,
+    /// States used. A pass that rewrites the stage gives each to the one new stage that has that effect.
+    pub states: Vec<StateUse>,
 }
 
 /// The stages of one step, for backend `B`, in a valid execution order.
@@ -298,11 +320,24 @@ impl<B: Backend> StepPlan<B> {
         inputs: impl Into<Vec<ValueId>>,
         outputs: impl Into<Vec<ValueId>>,
     ) -> usize {
+        self.push_stateful(block, lane, inputs, outputs, [])
+    }
+
+    /// Appends a stage that uses states, and returns its index.
+    pub fn push_stateful(
+        &mut self,
+        block: Block,
+        lane: Lane,
+        inputs: impl Into<Vec<ValueId>>,
+        outputs: impl Into<Vec<ValueId>>,
+        states: impl Into<Vec<StateUse>>,
+    ) -> usize {
         self.stages.push(Stage {
             block,
             lane,
             inputs: inputs.into(),
             outputs: outputs.into(),
+            states: states.into(),
         });
         self.stages.len() - 1
     }
@@ -322,20 +357,31 @@ impl<B: Backend> StepPlan<B> {
         self.stages.iter().position(|s| s.outputs.contains(&value))
     }
 
-    /// Whether stage `stage` transitively reads anything stage `other` writes.
+    /// Index of the stage that writes the step's part of `state`, if one does.
+    pub fn writer(&self, state: u16) -> Option<usize> {
+        let writes = StateUse {
+            state,
+            effect: Effect::Writes,
+        };
+        self.stages.iter().position(|s| s.states.contains(&writes))
+    }
+
+    /// Whether stage `stage` transitively reads anything stage `other` writes, of values or states.
     pub fn depends_on(&self, stage: usize, other: usize) -> bool {
         let mut pending = vec![stage];
         let mut seen = vec![false; self.stages.len()];
         while let Some(at) = pending.pop() {
-            for &input in &self.stages[at].inputs {
-                if let Some(p) = self.producer(input) {
-                    if p == other {
-                        return true;
-                    }
-                    if !seen[p] {
-                        seen[p] = true;
-                        pending.push(p);
-                    }
+            let Stage { inputs, states, .. } = &self.stages[at];
+            let read = states.iter().filter(|u| u.effect == Effect::ReadsStep);
+            let writers = read.filter_map(|u| self.writer(u.state));
+            let producers = inputs.iter().filter_map(|&input| self.producer(input));
+            for before in producers.chain(writers) {
+                if before == other {
+                    return true;
+                }
+                if !seen[before] {
+                    seen[before] = true;
+                    pending.push(before);
                 }
             }
         }
@@ -353,13 +399,31 @@ impl<B: Backend> StepPlan<B> {
     }
 
     /// Checks that every stage's operands match its block's [`Signature`], that every value is written
-    /// once, and that every stage reads only plan inputs or values written by earlier stages.
+    /// once, and that every stage reads only plan inputs or values written by earlier stages. The same for the step's part of
+    /// each state, and a stage uses a state in one way.
     pub fn validate(&self) -> Result<()> {
         let mut defined = vec![false; self.values.len()];
         for &input in &self.inputs {
             defined[input.0 as usize] = true;
         }
+        let mut states = Vec::new();
         for (at, stage) in self.stages.iter().enumerate() {
+            for (n, used) in stage.states.iter().enumerate() {
+                if stage.states[..n].iter().any(|u| u.state == used.state) {
+                    return Err(invalid(at, stage, "uses a state twice"));
+                }
+                let written = states.contains(&used.state);
+                match used.effect {
+                    Effect::Writes if written => {
+                        return Err(invalid(at, stage, "writes a state already written"));
+                    }
+                    Effect::Writes => states.push(used.state),
+                    Effect::ReadsStep if !written => {
+                        return Err(invalid(at, stage, "reads a state no earlier stage writes"));
+                    }
+                    Effect::ReadsStep | Effect::ReadsKept => {}
+                }
+            }
             let sig = stage.block.signature();
             let kinds =
                 |values: &[ValueId]| values.iter().map(|&v| self.kind(v)).collect::<Vec<_>>();

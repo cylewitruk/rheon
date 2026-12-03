@@ -3,10 +3,14 @@
 use std::{ops::Range, ptr, slice, sync::Arc};
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
+use objc2_metal::{MTLBuffer, MTLDevice as _, MTLResource as _, MTLResourceOptions};
 use rheon_core::{DType, Error, Result, TensorDesc};
 
-use crate::access::{self, Access, Use, User};
+use crate::{
+    Backend,
+    access::{self, Access, Use, User},
+    freed::Freed,
+};
 
 /// One Metal buffer and who uses it.
 #[derive(Debug)]
@@ -16,23 +20,31 @@ pub struct Allocation {
     len: usize,
     raw: Raw,
     access: Access,
+    /// Where the buffer goes.
+    freed: Arc<Freed<Raw>>,
 }
 
 impl Allocation {
     /// Allocates `len` zeroed bytes.
-    pub fn new(device: &ProtocolObject<dyn MTLDevice>, len: usize) -> Result<Self> {
+    pub fn new(backend: &Backend, len: usize) -> Result<Self> {
+        let device = &backend.device;
         let failed = || Error::Backend(format!("can't allocate {len} bytes"));
         let padded = padded(len)
             .filter(|&padded| padded <= device.maxBufferLength())
             .ok_or_else(failed)?;
-        let raw = device
-            .newBufferWithLength_options(padded, MTLResourceOptions::StorageModeShared)
-            .ok_or_else(failed)?;
+        let raw = if let Some(raw) = backend.freed.take(padded) {
+            raw
+        } else {
+            let options = MTLResourceOptions::StorageModeShared;
+            let raw = device.newBufferWithLength_options(padded, options);
+            Raw(raw.ok_or_else(failed)?)
+        };
         let allocation = Self {
             id: access::unique_id(),
             len,
-            raw: Raw(raw),
+            raw,
             access: Access::default(),
+            freed: Arc::clone(&backend.freed),
         };
         let start = allocation.raw.0.contents().cast::<u8>();
         // SAFETY: shared memory of `padded` bytes, which no one else has yet.
@@ -41,11 +53,11 @@ impl Allocation {
     }
 
     /// Allocates a zeroed tensor.
-    pub fn for_desc(device: &ProtocolObject<dyn MTLDevice>, desc: &TensorDesc) -> Result<Self> {
+    pub fn for_desc(backend: &Backend, desc: &TensorDesc) -> Result<Self> {
         let len = desc
             .checked_byte_len()
             .ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))?;
-        Self::new(device, len)
+        Self::new(backend, len)
     }
 
     /// Orders allocations, so that several can be taken without deadlock.
@@ -66,6 +78,12 @@ impl Allocation {
     /// The Metal buffer, for encoding. Its contents may only be used by work that holds a [`Grant`].
     pub fn metal(&self) -> &ProtocolObject<dyn MTLBuffer> {
         &self.raw.0
+    }
+
+    /// Where the GPU has the buffer, for launches that [reach](crate::dispatch::Arguments::reached) it.
+    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
+    pub fn address(&self) -> u64 {
+        self.raw.0.gpuAddress()
     }
 
     /// The contents, once no submitted work writes them.
@@ -99,11 +117,21 @@ impl Allocation {
     }
 }
 
+/// Neither a handle nor a [`Grant`] is left, so nothing uses the memory any more.
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        let cost = self.raw.0.allocatedSize();
+        self.freed.keep(self.padded(), cost, self.raw.clone());
+    }
+}
+
 /// An allocation from an offset on.
 #[derive(Clone, Debug)]
 pub struct View {
     allocation: Arc<Allocation>,
     offset: usize,
+    /// How many bytes are used, if that is known.
+    len: Option<usize>,
 }
 
 impl View {
@@ -124,7 +152,39 @@ impl View {
             self.offset <= self.allocation.len(),
             "checked when recorded"
         );
+        // It may have been less.
+        self.len = None;
         self
+    }
+
+    /// `values` values of type `dtype` of the view, after its first `skipped`. What is done with it has to stay within them.
+    ///
+    /// # Panics
+    ///
+    /// If it has fewer.
+    #[cfg_attr(not(feature = "moe"), allow(dead_code))]
+    pub fn part(self, dtype: DType, skipped: usize, values: usize) -> Self {
+        let mut part = self.skip(dtype, skipped);
+        let len = values * dtype.size_bytes();
+        assert!(
+            len <= part.allocation.len() - part.offset,
+            "checked when recorded"
+        );
+        part.len = Some(len);
+        part
+    }
+
+    /// Whether how much is used is known.
+    pub const fn is_part(&self) -> bool {
+        self.len.is_some()
+    }
+
+    /// The bytes of the allocation that may be used: all, if it isn't known.
+    pub fn bytes(&self) -> Range<usize> {
+        match self.len {
+            Some(len) => self.offset..self.offset + len,
+            None => 0..self.allocation.padded(),
+        }
     }
 
     /// Bytes `range` of the view on. Fails unless it holds them.
@@ -136,7 +196,14 @@ impl View {
         Ok(Self {
             allocation: Arc::clone(&self.allocation),
             offset: self.offset + range.start,
+            len: None,
         })
+    }
+
+    /// Where the GPU has the view. See [`Allocation::address`].
+    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
+    pub fn address(&self) -> u64 {
+        self.allocation.address() + self.offset as u64
     }
 
     /// Bytes before the view.
@@ -151,6 +218,7 @@ impl From<Arc<Allocation>> for View {
         Self {
             allocation,
             offset: 0,
+            len: None,
         }
     }
 }
@@ -202,8 +270,9 @@ impl Drop for Grant {
     }
 }
 
-#[derive(Debug)]
-struct Raw(Retained<ProtocolObject<dyn MTLBuffer>>);
+/// A Metal buffer in shared memory.
+#[derive(Clone, Debug)]
+pub struct Raw(Retained<ProtocolObject<dyn MTLBuffer>>);
 
 // SAFETY: a Metal buffer may be retained, released, encoded and asked for its length and address from any thread.
 // Its contents are guarded by the allocation's `Access`.
@@ -213,9 +282,14 @@ unsafe impl Sync for Raw {}
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, sync::Arc};
+    use std::{
+        assert_matches,
+        panic::{self, AssertUnwindSafe},
+        sync::Arc,
+    };
 
-    use rheon_core::Error;
+    use objc2_metal::MTLResource as _;
+    use rheon_core::{DType, Error};
 
     use crate::Backend;
 
@@ -224,7 +298,7 @@ mod tests {
     #[test]
     fn views_stay_within_their_allocation() {
         let backend = Backend::new().unwrap();
-        let view = View::from(Arc::new(Allocation::new(&backend.device, 16).unwrap()));
+        let view = View::from(Arc::new(Allocation::new(&backend, 16).unwrap()));
         let part = view.range(&(4..12)).unwrap();
         assert_eq!(part.offset(), 4);
         assert_eq!(part.range(&(2..12)).unwrap().offset(), 6);
@@ -232,6 +306,65 @@ mod tests {
         for range in [0..13, 13..13, 3..2] {
             assert_matches!(part.range(&range), Err(Error::Shape(_)), "{range:?}");
         }
+    }
+
+    #[test]
+    fn a_part_is_the_bytes_that_it_says_and_any_other_view_all() {
+        let backend = Backend::new().unwrap();
+        let view = View::from(Arc::new(Allocation::new(&backend, 18).unwrap()));
+        assert_eq!((view.bytes(), view.is_part()), (0..20, false));
+        let later = view.clone().skip(DType::BF16, 2);
+        assert_eq!((later.bytes(), later.is_part()), (0..20, false));
+        let part = later.clone().part(DType::BF16, 1, 3);
+        assert_eq!(
+            (part.bytes(), part.offset(), part.is_part()),
+            (6..12, 6, true)
+        );
+        // What comes of a part isn't one.
+        let after = part.skip(DType::BF16, 1);
+        assert_eq!(
+            (after.bytes(), after.offset(), after.is_part()),
+            (0..20, 8, false)
+        );
+        let last = later.part(DType::U8, 0, 14);
+        assert_eq!(last.bytes(), 4..18);
+        assert!(!last.range(&(0..2)).unwrap().is_part());
+        for (skipped, values) in [(0, 10), (9, 1), (10, 0)] {
+            let view = view.clone();
+            let part = panic::catch_unwind(AssertUnwindSafe(move || {
+                view.part(DType::BF16, skipped, values)
+            }));
+            assert!(part.is_err(), "{skipped} {values}");
+        }
+    }
+
+    /// Memory that is used again is zeros, and another allocation.
+    #[test]
+    fn freed_memory_is_used_again() {
+        let backend = Backend::new().unwrap();
+        let new = |len| Allocation::new(&backend, len).unwrap();
+        let first = new(64);
+        let cost = first.raw.0.allocatedSize();
+        drop(new(64));
+        assert_eq!(backend.kept_bytes(), 0);
+        backend.keep_freed(cost);
+        first.write(0, &[7; 64]).unwrap();
+        let (id, at) = (first.id(), first.address());
+        drop(first);
+        assert_eq!(backend.kept_bytes(), cost);
+        let other = new(32);
+        assert_ne!(other.address(), at);
+        let again = new(62);
+        assert_eq!((again.address(), again.padded(), again.len()), (at, 64, 62));
+        assert_ne!(again.id(), id);
+        assert_eq!(again.read(), [0; 62]);
+        // While it is used.
+        assert_ne!(new(64).address(), at);
+        // Also by a clone of the backend.
+        backend.clone().keep_freed(0);
+        assert_eq!(backend.kept_bytes(), 0);
+        drop(again);
+        assert_eq!(backend.kept_bytes(), 0);
     }
 
     #[test]
