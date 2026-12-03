@@ -969,14 +969,14 @@ say about bytes is the *Replay* profile, on the kind of GPU that was measured.
 - **Batches.** A batch is a list of recorded commands: a pipeline, its buffers with offsets, its constants, its grid, and
   which buffers it writes. Nothing is encoded for Metal until the batch runs, so recording is cheap and a list could later
   be replayed.
-- **Queues.** Each queue has a Metal command queue and a worker thread. The worker splits a batch at its waits. For each part
-  it waits on the host for the awaited completion, encodes one command buffer, and commits it. It doesn't wait for the GPU
-  after a batch's last part, so batches without waits run back to back.
+- **Queues.** Each queue has a Metal command queue and a worker thread. The worker splits a batch at its waits for what isn't done yet. For each
+  part it waits on the host for the awaited completion, encodes one command buffer, and commits it. It doesn't wait for the
+  GPU after a batch's last part, nor where what is awaited has already succeeded, so such work runs back to back.
 - **Order.** One serial compute encoder per part, over tracked resources: Metal runs commands in order where they share
   buffers. Concurrent encoding with explicit barriers is a later, measured change.
-- **Failure.** A failed wait skips the rest of the batch. Before a wait the worker waits for the part it just
+- **Failure.** A failed wait skips the rest of the batch. Before it waits, the worker waits for the part it just
   submitted, so a GPU error fails the batch at once, whatever the wait is for. Metal reports an error for a whole command
-  buffer, and what it already wrote stays written.
+  buffer, and what it already wrote stays written, also by later commands in it.
 - **Completions.** Each batch has one shared owner. The worker and every submitted part hold a reference to it, and the batch
   is finished when the last one lets go. So an empty batch, a failed wait, an encoding error, a panic or a dead worker all
   finish it, once, and never before its submitted work has. Completions and signals themselves need no GPU: `core` gets them

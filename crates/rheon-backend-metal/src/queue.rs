@@ -459,7 +459,7 @@ mod tests {
         TensorDesc, TensorView,
     };
 
-    use super::{Arc, Command, Completion, Outcome, Signal, Step, Use, run, strongest};
+    use super::{Arc, Command, Completion, Outcome, Signal, Step, Use, run, strongest, thread};
     use crate::Backend;
 
     fn resolved(outcome: Outcome) -> Completion {
@@ -585,14 +585,17 @@ mod tests {
         // The panic comes after work that was submitted, and before work that wasn't.
         let mut after = backend.alloc(&desc).unwrap();
         let (gate, opened) = backend.host_completion().unwrap();
-        gate.complete(Ok(()));
         let mut batch = queue.batch();
         batch.copy(&from, &mut to).unwrap();
         batch.wait(&opened);
         batch.steps.push(Step::Run(Command::Panic));
         batch.copy(&from, &mut after).unwrap();
-        assert_matches!(queue.commit(batch).wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Backend(_)));
-        assert_eq!(to.to_bytes(), [1, 2]);
+        let done = queue.commit(batch);
+        while to.to_bytes() != [1, 2] {
+            thread::yield_now();
+        }
+        gate.complete(Ok(()));
+        assert_matches!(done.wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Backend(_)));
         assert_eq!(after.to_bytes(), [0, 0]);
 
         let mut batch = queue.batch();

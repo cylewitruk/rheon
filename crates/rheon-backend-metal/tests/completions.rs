@@ -2,7 +2,7 @@
 
 #![cfg(target_os = "macos")]
 
-use std::assert_matches;
+use std::{assert_matches, thread};
 
 use common::{desc, upload};
 use rheon_backend_metal::{Backend, Queue};
@@ -40,20 +40,25 @@ fn reordered_completions_resolve_independently() {
     assert_eq!(out.to_bytes(), [1]);
 }
 
-/// A batch's command buffers end at its waits. Each has its times, once, and only on a queue that takes them.
+/// A batch's command buffers end at its waits for what isn't done. Each has its times, once, and only on a queue that takes them.
 #[test]
 fn a_timed_queue_says_when_the_gpu_ran() {
     let backend = Backend::new().unwrap();
     let one = upload(&backend, &vec![1; 1 << 16]);
     let run = |queue: &Queue| {
         let (read, loaded) = backend.host_completion().unwrap();
+        let mut first = backend.alloc(&desc(1 << 16)).unwrap();
         let mut out = backend.alloc(&desc(1 << 16)).unwrap();
         let mut batch = queue.batch();
         let id = batch.id();
-        batch.copy(&one, &mut out).unwrap();
+        batch.copy(&one, &mut first).unwrap();
         batch.wait(&loaded);
-        batch.copy(&one, &mut out).unwrap();
+        batch.copy(&first, &mut out).unwrap();
         let done = queue.commit(batch);
+        // The first part has to be there before the wait is over.
+        while first.to_bytes()[0] == 0 {
+            thread::yield_now();
+        }
         read.complete(Ok(()));
         done.wait_host().unwrap();
         (queue.take_times(id), queue.take_times(id), out.to_bytes())

@@ -12,13 +12,11 @@ Today the GPU stops in every layer with experts. It picks them, the CPU reads th
 | ---- | ---- |
 | 63 µs from commit to the GPU's start, 70 µs from its end to Metal's handler | Measured, for one call alone, back to back ([plan 19](19-metal-launches.md#where-a-call-waits)) |
 | rheon's own work there, about 50 µs: the route, finding experts, recording, handing over, waking | Measured in the same way |
-| What a layer loses inside a real step | **Not measured.** The [benchmark](17-benchmarks.md#first-results) gives both engines their picks before the clock starts. With 42 layers it would be about 7 ms per token, *if* stops cost as much there and nothing overlaps |
-
-So measuring came first. It is done.
+| What a layer loses in a chain of layers | About 230 µs, below. The [benchmark](17-benchmarks.md#first-results) doesn't show it, as it gives both engines their picks before the clock starts |
 
 ## What was measured
 
-A chain of 8 layers: a live router, 8 of 288 experts, a sum, and the next layer, back to back. All layers share one set of experts' weights, as 8 sets don't fit. Apple M4 Pro, display off, 12 rounds in turns; each is the median of 64 samples after 64. All of rheon's ways gave the same bytes. MLX picked the same experts in the one sample whose picks were compared.
+A chain of 8 layers: a live router, 8 of 288 experts, a sum, and the next layer, back to back. All layers share one set of experts' weights, as 8 sets don't fit. Apple M4 Pro, display off. 12 rounds, four in each of three processes, in turns; each is the median of 64 samples after 64. All of rheon's ways gave the same bytes. MLX picked the same experts in the one sample whose picks were compared.
 
 | | ms | Time ÷ today's | Saved per layer, µs |
 | ---- | ---- | ---- | ---- |
@@ -32,13 +30,12 @@ A chain of 8 layers: a live router, 8 of 288 experts, a sum, and the next layer,
 | On 4 of 8 | 4.70 | 0.767 (0.758 to 0.776) | 181 |
 | On 2 of 8 | 4.79 | 0.780 (0.771 to 0.790) | 170 |
 | On none | 6.16 | 0.999 (0.979 to 1.019) | −1 |
-| On 4 of 8, the others take 2.4 ms to come | 43.1 | 0.884 (0.867 to 0.902) of today's with the same wait | 766 |
-| On 6 of 8, the same | 41.9 | 0.850 (0.845 to 0.855) | 921 |
 
 - **The single call hid it.** There rheon is 1.06 times as slow as MLX. In a chain it is 1.41 times as slow.
 - **Starting early on a few is most of the gain,** as the GPU is kept busy while the CPU looks.
-- **"No stops" and "early" are the most that can be won.** Picks were known from a run before, so nothing looked them up on the GPU yet. Waits for loads were sleeps, without a disk.
-- **A hidden stop was found and taken out** for these numbers: a batch that waits for a load that is done already still makes Metal's thread wait for all that came before. With it, "no stops" was 0.935. Skipping such waits is right by itself, and comes first.
+- **These show the direction, not a bound.** Picks were known from a run before. So the GPU didn't look them up, and nothing held the experts back until the router had ended. On the other hand, the CPU still looked experts up.
+- **With loads:** where the others take 2.4 ms to come, starting early on 4 of 8 takes 0.884 (0.867 to 0.902) times as long as today with the same wait (49.35 ms), and on 6 of 8 0.850 (0.845 to 0.855). Waits were sleeps, without a disk. This is from before the next point.
+- **A hidden stop was found and taken out** for these numbers: a batch that waits for a load that is done already still makes Metal's thread wait for all that came before. With it, "no stops" took 0.935 of today's time. Skipping such waits is right by itself, and comes first.
 
 ### Metal's loading queue
 
@@ -50,7 +47,9 @@ One record of 14.2 MB from a file that nothing had read, scattered places, three
 | Metal's queue, one load | 6.4 to 6.8 | 7.0 to 7.3 |
 | Metal's queue, loads of 1 MB | 3.8 to 3.9 | 4.3 to 4.4 |
 
-With 8 or 32 records at once, all are the same within 4%: the disk is the limit. And it leaves a copy of all it loads in the file cache. A load past the file's end is reported as complete, without an error. A cancelled one never signals its event, so the GPU would wait for ever. **It isn't used.**
+Records read one after another in the file's order, three runs of 16, were the other way round: Metal's queue took 1.6 to 2.0 ms, and reads 2.4 to 2.5. It reads ahead. Experts aren't in order. With 8 or 32 records at once, all are the same within 4%: the disk is the limit.
+
+It leaves a copy of all it loads in the file cache. A load past the file's end was reported as complete, without an error. One that was cancelled hadn't signalled its event after two seconds, so work on the GPU would have waited until somebody else did. **It isn't used.**
 
 ## Three ways to run a layer
 
@@ -77,10 +76,10 @@ These are one host's own calls. A layer goes on only when all hosts have theirs:
 | ---- | ---- | ---- |
 | Two hosts, as above | 9% | 3% |
 | Two hosts, room for 2,400 and 2,503 | 21% | 11% |
-| One host, room for 79% of all experts | 70% | 64% |
-| One host, room for 91% | 79% | 76% |
+| One host, room for 79% of all experts | 70% | 63% |
+| One host, room for 91% | 79% | 75% |
 
-So way 1 is for models that fit, or nearly. Between that and far too large, way 2 is what helps.
+**Way 1 asks for more:** it's chosen before the picks are known, so *all* of a layer's experts have to be on the list, picked or not. It is for models that fit. The numbers above are for [going on before it's known](#later-go-on-before-its-known), which would take them for models that nearly fit. Until then, way 2 helps there.
 
 ```text
 Today   GPU  router ─┐        ┌ experts, combine, next router ┐
@@ -146,7 +145,7 @@ Each pick runs the same function on the same row and the same weights. A row's p
 
 ## Loading for what is missing
 
-As today: threads that read straight into the slot. [Metal's loading queue](#metals-loading-queue) is no faster here, and less safe. What makes misses cheaper is asking earlier, which way 2 does, and [guesses](06-loading-experts.md).
+By threads that read straight into the slot, as [plan 6](06-loading-experts.md#reading) has it. Today's store still reads in the request, and copies. [Metal's loading queue](#metals-loading-queue) is no faster here, and less safe. What makes misses cheaper is asking earlier, which way 2 does, and [guesses](06-loading-experts.md).
 
 ## Later: go on before it's known
 
