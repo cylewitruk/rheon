@@ -24,6 +24,38 @@ pub struct AttendParams {
     pub scale: f32,
 }
 
+/// Widths of rows of heads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadWidths {
+    /// Of queries.
+    pub queries: usize,
+    /// Of keys.
+    pub keys: usize,
+    /// Of values.
+    pub values: usize,
+    /// Of what is read.
+    pub read: usize,
+}
+
+impl AttendParams {
+    /// Widths of rows of heads. Fails if there are none, if they are too many, or if key heads can't be shared equally.
+    pub fn widths(&self) -> Result<HeadWidths> {
+        let width = |heads: usize, width: usize| {
+            let width = heads.checked_mul(width).filter(|&w| w > 0);
+            width.ok_or_else(|| Error::Shape(format!("attention of {self:?}")))
+        };
+        if !self.heads.is_multiple_of(self.key_heads) {
+            return Err(Error::Shape(format!("heads of {self:?}")));
+        }
+        Ok(HeadWidths {
+            queries: width(self.heads, self.key)?,
+            keys: width(self.key_heads, self.key)?,
+            values: width(self.key_heads, self.value)?,
+            read: width(self.heads, self.value)?,
+        })
+    }
+}
+
 /// A step from scores to weights, in `f32`. Buffers are `f32`, with one value per query head.
 #[derive(Debug)]
 pub enum ScoreStep<'a, B: Backend> {
@@ -134,21 +166,9 @@ pub fn check_attend<S: Sources, B: Backend>(
     out: &B::Buffer,
 ) -> Result<Vec<Vec<Range<usize>>>> {
     let p = params;
-    let widths = [
-        (p.heads, p.key),
-        (p.key_heads, p.key),
-        (p.key_heads, p.value),
-        (p.heads, p.value),
-    ];
-    let widths = widths.map(|(heads, width)| heads.checked_mul(width).filter(|&w| w > 0));
-    let [Some(query), Some(key), Some(value), Some(output)] = widths else {
-        return Err(Error::Shape(format!("attention of {params:?}")));
-    };
-    if !p.heads.is_multiple_of(p.key_heads) {
-        return Err(Error::Shape(format!("heads of {params:?}")));
-    }
-    let rows = TensorDesc::count_rows(p.dtype, query, queries.byte_len())?;
-    TensorDesc::new(p.dtype, [rows, output]).check_bytes(out.byte_len())?;
+    let w = p.widths()?;
+    let rows = TensorDesc::count_rows(p.dtype, w.queries, queries.byte_len())?;
+    TensorDesc::new(p.dtype, [rows, w.read]).check_bytes(out.byte_len())?;
     let per_head = combining.steps.iter().filter_map(|step| match step {
         ScoreStep::Each(_) => None,
         ScoreStep::Offset(buffer) | ScoreStep::Distance(buffer) => Some(*buffer),
@@ -167,14 +187,16 @@ pub fn check_attend<S: Sources, B: Backend>(
     }
     let mut all = Vec::with_capacity(rows);
     for s in sequences {
-        let held = check_rows(p.dtype, &s.keys, key)?;
-        if check_rows(p.dtype, &s.values, value)? != held {
+        let held = check_rows(p.dtype, &s.keys, w.keys)?;
+        if check_rows(p.dtype, &s.values, w.values)? != held {
             return Err(Error::Shape("keys and values of other rows".into()));
         }
         for row in 0..s.rows {
             let place = s.start + row;
             let mut reads = Vec::new();
             S::reads(sources, place, &mut reads);
+            // Nothing is nowhere.
+            reads.retain(|range| !range.is_empty());
             for range in &mut reads {
                 let within = |place: usize| place.checked_sub(s.first).filter(|&at| at <= held);
                 let (Some(start), Some(end)) = (within(range.start), within(range.end)) else {

@@ -97,3 +97,19 @@ pub struct Held<'a, B: Backend, S: State<B>> {
     /// Where the sequence is.
     pub at: Place,
 }
+
+impl<B: Backend, S: State<B>> Held<'_, B, S> {
+    /// The same, for a shorter time.
+    pub fn reborrow(&mut self) -> Held<'_, B, S> {
+        Held {
+            params: self.params,
+            kept: self.kept,
+            step: match &mut self.step {
+                Access::None => Access::None,
+                Access::Read(step) => Access::Read(step),
+                Access::Write(step) => Access::Write(step),
+            },
+            at: self.at,
+        }
+    }
+}

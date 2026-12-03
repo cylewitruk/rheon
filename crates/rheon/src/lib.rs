@@ -9,6 +9,8 @@
 //! | `metal` | [`metal`] (macOS) | `rheon-backend-metal` |
 //! | `glm5` | [`glm5`] | `rheon-arch-glm5` |
 //! | `llama` | [`llama`] | `rheon-arch-llama` |
+//! | `decoder` | [`decoder`] | `rheon-decoder` |
+//! | `mixers` | [`mixers`] | `rheon-mixers` |
 //! | `attn` | [`attn`] | `rheon-layers-attn` |
 //! | `base` | [`base`] | `rheon-layers-base` |
 //! | `experts` | [`experts_store`] | `rheon-experts` |
@@ -34,6 +36,8 @@ pub use rheon_arch_llama as llama;
 pub use rheon_backend_cpu as cpu;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use rheon_backend_metal as metal;
+#[cfg(feature = "decoder")]
+pub use rheon_decoder as decoder;
 #[cfg(feature = "experts")]
 pub use rheon_experts as experts_store;
 #[cfg(feature = "attn")]
@@ -48,6 +52,8 @@ pub use rheon_layers_moe as moe;
 pub use rheon_layers_residual as residual;
 #[cfg(feature = "ssm")]
 pub use rheon_layers_ssm as ssm;
+#[cfg(feature = "mixers")]
+pub use rheon_mixers as mixers;
 #[cfg(feature = "plan")]
 pub use rheon_plan as plan;
 #[cfg(feature = "quant-mlx")]

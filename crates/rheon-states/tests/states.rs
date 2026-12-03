@@ -93,6 +93,14 @@ impl Sources for Before {
     fn reads(&start: &usize, _: usize, out: &mut Vec<Range<usize>>) {
         out.push(0..start);
     }
+
+    fn window(_: &Self::Params) -> Option<NonZeroUsize> {
+        None
+    }
+
+    fn read_the_step(_: &Self::Params) -> bool {
+        false
+    }
 }
 
 fn used(state: u16, effect: Effect) -> StateUse {
