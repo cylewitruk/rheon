@@ -174,6 +174,10 @@ impl backend::DeviceBuffer for Buffer {
         self.0.len()
     }
 
+    fn id(&self) -> backend::BufferId {
+        backend::BufferId::new(self.0.id())
+    }
+
     fn writer(&mut self) -> Writer {
         Writer(Arc::clone(&self.0))
     }

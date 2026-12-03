@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use rheon_core::{Backend, DType, QuantFormat, Result, TensorDesc, WeightArithmetic};
+use rheon_core::{Backend, CacheRows, DType, QuantFormat, Result, TensorDesc, WeightArithmetic};
 
 /// Products with matrices in format `Q`. Each call says which weights it uses; one the backend can't compute fails.
 pub trait Linear<Q: QuantFormat>: Backend {
@@ -67,6 +67,18 @@ pub trait Embedding<Q: QuantFormat>: Linear<Q> {
         dtype: DType,
         matrix: &Self::Matrix,
         tokens: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Copies of rows.
+pub trait CopyRows: Backend {
+    /// Encodes the rows of `from`, each `width` bytes wide, one after another into `out`, which they fill.
+    fn copy_rows(
+        &self,
+        batch: &mut Self::Batch,
+        width: usize,
+        from: &[CacheRows<'_, Self>],
         out: &mut Self::Buffer,
     ) -> Result<()>;
 }

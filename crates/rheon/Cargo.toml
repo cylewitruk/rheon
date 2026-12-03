@@ -20,6 +20,7 @@ ffn = ["base", "dep:rheon-layers-ffn", "rheon-backend-cpu?/ffn", "rheon-backend-
 moe = ["ffn", "dep:rheon-layers-moe", "rheon-backend-cpu?/moe", "rheon-backend-metal?/moe"]
 residual = ["base", "dep:rheon-layers-residual", "rheon-backend-cpu?/residual"]
 settings = ["dep:rheon-settings"]
+states = ["base", "dep:rheon-states"]
 ssm = ["base", "dep:rheon-layers-ssm", "rheon-backend-cpu?/ssm", "rheon-backend-metal?/ssm"]
 
 [dependencies]
@@ -38,6 +39,7 @@ rheon-layers-moe = { workspace = true, optional = true }
 rheon-layers-residual = { workspace = true, optional = true }
 rheon-layers-ssm = { workspace = true, optional = true }
 rheon-settings = { workspace = true, optional = true }
+rheon-states = { workspace = true, optional = true }
 
 [lints]
 workspace = true

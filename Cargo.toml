@@ -24,6 +24,7 @@ rheon-layers-moe = { path = "crates/rheon-layers-moe" }
 rheon-layers-residual = { path = "crates/rheon-layers-residual" }
 rheon-layers-ssm = { path = "crates/rheon-layers-ssm" }
 rheon-settings = { path = "crates/rheon-settings" }
+rheon-states = { path = "crates/rheon-states" }
 rheon-weights-safetensors = { path = "crates/rheon-weights-safetensors" }
 
 block2 = "0.6.2"

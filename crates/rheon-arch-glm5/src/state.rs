@@ -5,7 +5,10 @@
 
 use std::{fmt, sync::Arc};
 
-use rheon_core::{Backend, Commit, DeviceBuffer, Error, Result, SequenceState};
+use rheon_core::{
+    Backend, BufferId, Commit, DeviceBuffer as _, Error, Result, SequenceState,
+    ir::{Effect, StateUse},
+};
 use rheon_layers_attn::{CacheRows, IndexState, LatentState, PooledIndex};
 use rheon_layers_ssm::DeltaState;
 
@@ -92,6 +95,23 @@ enum PendingLayer<B: Backend> {
 pub struct Pending<B: Backend> {
     tokens: usize,
     layers: Vec<PendingLayer<B>>,
+}
+
+impl<B: Backend> Pending<B> {
+    fn buffers(&self) -> impl Iterator<Item = &B::Buffer> {
+        self.layers
+            .iter()
+            .flat_map(|layer| match layer {
+                PendingLayer::Delta { window, state } => [Some(window), Some(state), None, None],
+                PendingLayer::Latent {
+                    latents,
+                    keys,
+                    gates,
+                    pooled,
+                } => [Some(latents), Some(keys), Some(gates), pooled.as_ref()],
+            })
+            .flatten()
+    }
 }
 
 /// State of one sequence.
@@ -221,7 +241,8 @@ fn cached<B: Backend>(segments: &[Segment<B>]) -> Vec<CacheRows<'_, B>> {
 impl<B: Backend> SequenceState for State<B> {
     type Checkpoint = StateCheckpoint<B>;
     type Pending = Pending<B>;
-    type Layer<'a> = LayerView<'a, B>;
+    type Model = Arc<Config>;
+    type Held<'a> = LayerView<'a, B>;
 
     fn position(&self) -> usize {
         self.position
@@ -254,8 +275,19 @@ impl<B: Backend> SequenceState for State<B> {
         })
     }
 
-    fn layer<'a>(&'a self, step: &'a mut Pending<B>, layer: u16) -> Result<LayerView<'a, B>> {
-        let layer = usize::from(layer);
+    fn model(&self) -> &Arc<Config> {
+        &self.config
+    }
+
+    fn states(&self) -> usize {
+        self.layers.len()
+    }
+
+    fn held<'a>(&'a self, step: &'a mut Pending<B>, used: StateUse) -> Result<LayerView<'a, B>> {
+        if used.effect != Effect::Writes {
+            return Err(Error::Unsupported("layers that read another's state"));
+        }
+        let layer = usize::from(used.state);
         let rows = step.tokens;
         match (self.layers.get(layer), step.layers.get_mut(layer)) {
             (
@@ -308,18 +340,11 @@ impl<B: Backend> SequenceState for State<B> {
     }
 
     fn settled(step: &Pending<B>) -> bool {
-        step.layers.iter().all(|layer| match layer {
-            PendingLayer::Delta { window, state } => !window.in_use() && !state.in_use(),
-            PendingLayer::Latent {
-                latents,
-                keys,
-                gates,
-                pooled,
-            } => {
-                let pooled = pooled.as_ref().is_some_and(DeviceBuffer::in_use);
-                !pooled && ![latents, keys, gates].into_iter().any(DeviceBuffer::in_use)
-            }
-        })
+        !step.buffers().any(B::Buffer::in_use)
+    }
+
+    fn buffers(step: &Pending<B>) -> Vec<BufferId> {
+        step.buffers().map(B::Buffer::id).collect()
     }
 
     fn publish(&mut self, step: Pending<B>, accepted: usize) -> Commit {

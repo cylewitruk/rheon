@@ -430,6 +430,7 @@ dependencies = [
  "rheon-plan",
  "rheon-quant-mlx",
  "rheon-settings",
+ "rheon-states",
 ]
 
 [[package]]
@@ -612,6 +613,16 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "tempfile",
+]
+
+[[package]]
+name = "rheon-states"
+version = "0.1.0"
+dependencies = [
+ "rheon-backend-cpu",
+ "rheon-core",
+ "rheon-layers-attn",
+ "rheon-layers-base",
 ]
 
 [[package]]

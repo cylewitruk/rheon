@@ -26,8 +26,9 @@ use std::{
 };
 
 use crate::{
-    Backend, Batch as _, BatchId, Commit, Completion, Error, Queue, Result, SequenceState,
-    ir::{Bindings, StepPlan, StepShape},
+    Backend, Batch as _, BatchId, BufferId, Commit, Completion, Error, Queue, Result,
+    SequenceState,
+    ir::{Bindings, Effect, StateUse, StepPlan, StepShape},
     lower::{self, Lower},
 };
 
@@ -117,6 +118,8 @@ impl<S: SequenceState, B: Backend> Sequence<S, B> {
 /// One sequence's staged step inside a [`Step`]: reserved positions and the pages it writes.
 pub struct Staged<S: SequenceState, B: Backend> {
     step: S::Pending,
+    /// The step's buffers.
+    ids: Vec<BufferId>,
     tokens: usize,
     // Declared last: the sequence is released only after the step (and its pages) has dropped.
     guard: Release<S, B>,
@@ -146,7 +149,7 @@ impl<S: SequenceState, B: Backend> fmt::Debug for Staged<S, B> {
     }
 }
 
-/// One sequence taking part in a step: its committed state (read-only) and its staged step, reached one layer at a
+/// One sequence taking part in a step: what is committed (read-only) and its staged step, reached one state at a
 /// time.
 pub struct StepSequence<'a, S: SequenceState, B: Backend> {
     state: &'a S,
@@ -154,9 +157,14 @@ pub struct StepSequence<'a, S: SequenceState, B: Backend> {
 }
 
 impl<S: SequenceState, B: Backend> StepSequence<'_, S, B> {
-    /// Committed state.
-    pub const fn state(&self) -> &S {
-        self.state
+    /// What the sequence belongs to.
+    pub fn model(&self) -> &S::Model {
+        self.state.model()
+    }
+
+    /// Tokens committed before the step.
+    pub fn position(&self) -> usize {
+        self.state.position()
     }
 
     /// Tokens in the step.
@@ -164,8 +172,8 @@ impl<S: SequenceState, B: Backend> StepSequence<'_, S, B> {
         self.staged.tokens
     }
 
-    fn layer(&mut self, layer: u16) -> Result<S::Layer<'_>> {
-        self.state.layer(&mut self.staged.step, layer)
+    fn held(&mut self, used: StateUse) -> Result<S::Held<'_>> {
+        self.state.held(&mut self.staged.step, used)
     }
 }
 
@@ -183,9 +191,9 @@ impl<'a, S: SequenceState, B: Backend> StepSequences<'a, S, B> {
         self.0.iter()
     }
 
-    /// Layer `layer` of each sequence: its committed state, and the step's part of it.
-    pub fn layers(&mut self, layer: u16) -> Result<Vec<S::Layer<'_>>> {
-        self.0.iter_mut().map(|s| s.layer(layer)).collect()
+    /// State `used` of each sequence. Lowerers reach it through [`StageSequences`](lower::StageSequences).
+    pub fn held(&mut self, used: StateUse) -> Result<Vec<S::Held<'_>>> {
+        self.0.iter_mut().map(|s| s.held(used)).collect()
     }
 }
 
@@ -205,6 +213,8 @@ pub struct Step<S: SequenceState, B: Backend> {
     staged: Vec<Staged<S, B>>,
     /// Completions of the segments committed so far.
     segments: Vec<B::Completion>,
+    /// Whether a plan that writes states was encoded.
+    writes: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +254,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             state: StepState::Staging,
             staged: Vec::new(),
             segments: Vec::new(),
+            writes: false,
         }
     }
 
@@ -270,6 +281,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         let guard = Release(Arc::clone(&sequence.inner));
         let step = sequence.state.stage(tokens)?;
         self.staged.push(Staged {
+            ids: S::buffers(&step),
             step,
             tokens,
             guard,
@@ -294,6 +306,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         self.state = StepState::Poisoned;
         self.lower_stages(plan, 0..plan.stages().len(), lowerers, values, sequences)?;
         self.state = StepState::Encoded;
+        self.writes = written(plan).next().is_some();
         Ok(())
     }
 
@@ -337,6 +350,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             sequences,
         )?;
         self.state = StepState::Encoded;
+        self.writes = written(plan).next().is_some();
         Ok(())
     }
 
@@ -360,6 +374,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         let outcome = check_members(&self.staged, sequences.iter().copied())
             .and_then(|()| check_shape(plan.shape(), &self.staged))
             .and_then(|()| lower::check(plan, lowerers))
+            .and_then(|()| check_used(plan, sequences))
             .and_then(|()| {
                 let increasing = boundaries.windows(2).all(|w| w[0] < w[1]);
                 let inside = boundaries.iter().all(|&b| 0 < b && b < len);
@@ -439,6 +454,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         let done = queue.commit(batch);
         Ok(Submitted {
             segments: std::mem::take(&mut self.segments),
+            writes: self.writes,
             done,
             staged: std::mem::take(&mut self.staged),
         })
@@ -528,6 +544,32 @@ fn check_shape<S: SequenceState, B: Backend>(
     }
 }
 
+/// States that `plan` writes.
+fn written<B: Backend>(plan: &StepPlan<B>) -> impl Iterator<Item = u16> {
+    let used = plan.stages().iter().flat_map(|s| &s.states);
+    let used = used.filter(|used| used.effect == Effect::Writes);
+    used.map(|used| used.state)
+}
+
+/// Checks that `plan` uses only states of each sequence, and writes all of them or none.
+fn check_used<S: SequenceState, B: Backend>(
+    plan: &StepPlan<B>,
+    sequences: &[&Sequence<S, B>],
+) -> Result<()> {
+    let used = plan.stages().iter().flat_map(|s| &s.states);
+    let top = used.map(|used| usize::from(used.state)).max();
+    let count = written(plan).count();
+    for sequence in sequences {
+        let states = sequence.state.states();
+        if top.is_some_and(|top| top >= states) || (count > 0 && count != states) {
+            return Err(Error::InvalidConfig(format!(
+                "a plan that writes {count} states, and uses state {top:?}, of {states}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn check_members<'s, S: SequenceState + 's, B: Backend>(
     staged: &[Staged<S, B>],
     sequences: impl ExactSizeIterator<Item = &'s Sequence<S, B>>,
@@ -553,6 +595,8 @@ fn check_members<'s, S: SequenceState + 's, B: Backend>(
 pub struct Submitted<S: SequenceState, B: Backend> {
     /// Completions of the segments committed before the last batch.
     segments: Vec<B::Completion>,
+    /// Whether the plan writes states.
+    writes: bool,
     done: B::Completion,
     staged: Vec<Staged<S, B>>,
 }
@@ -563,7 +607,7 @@ impl<S: SequenceState, B: Backend> fmt::Debug for Submitted<S, B> {
             .field("segments", &self.segments)
             .field("done", &self.done)
             .field("staged", &self.staged)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -588,7 +632,7 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
     /// Waits for every segment. On success of all, publishes each sequence's first `accepted[i]` tokens and
     /// returns how each was committed. On any failure, discards every step and returns the first failure;
     /// committed state is unchanged. Fails with [`Error::Pinned`] if a step isn't
-    /// [settled](SequenceState::settled). `sequences` and `accepted` follow staging order.
+    /// [settled](SequenceState::settled), and if one accepts tokens though no plan wrote its states. `sequences` and `accepted` follow staging order.
     pub fn finish(
         mut self,
         sequences: &mut [&mut Sequence<S, B>],
@@ -617,9 +661,25 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
                 s.tokens
             )));
         }
+        let stateful = |s: &&mut Sequence<S, B>| s.state.states() > 0;
+        if !self.writes
+            && sequences
+                .iter()
+                .zip(accepted)
+                .any(|(s, &n)| n > 0 && stateful(s))
+        {
+            return Err(Error::InvalidConfig(
+                "accepted tokens of a step that wrote no states".into(),
+            ));
+        }
         outcome?;
         if !self.staged.iter().all(|s| S::settled(&s.step)) {
             return Err(Error::Pinned);
+        }
+        if self.staged.iter().any(|s| S::buffers(&s.step) != s.ids) {
+            return Err(Error::InvalidConfig(
+                "a step's buffers were exchanged for others".into(),
+            ));
         }
         let mut commits = Vec::with_capacity(accepted.len());
         for ((Staged { step, guard, .. }, seq), &n) in self

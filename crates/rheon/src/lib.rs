@@ -17,6 +17,7 @@
 //! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx` |
 //! | `residual` | [`residual`] | `rheon-layers-residual` |
 //! | `settings` | [`settings`] | `rheon-settings` |
+//! | `states` | [`states`] | `rheon-states` |
 //! | `ssm` | [`ssm`] | `rheon-layers-ssm` |
 //!
 //! A feature for a crate of op families also turns on the enabled backends' kernels for it.
@@ -53,3 +54,5 @@ pub use rheon_plan as plan;
 pub use rheon_quant_mlx as quant_mlx;
 #[cfg(feature = "settings")]
 pub use rheon_settings as settings;
+#[cfg(feature = "states")]
+pub use rheon_states as states;
