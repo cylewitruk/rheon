@@ -6,7 +6,9 @@ use rheon_core::{
     DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _, Layout, QuantFormat, Result,
     TensorDesc, TensorView, WeightArithmetic, backend::DeviceBuffer as _,
 };
-use rheon_layers_base::{Add, Embedding, ExactLinear, Linear, NormParams, RmsNorm};
+use rheon_layers_base::{
+    Add, BiasedLinear, Embedding, ExactLinear, Linear, NormParams, RmsNorm, RmsNormOnce,
+};
 
 #[cfg(feature = "quant-mlx")]
 use half::bf16;
@@ -16,7 +18,7 @@ use rheon_quant_mlx::{Affine, AffineLayout, AffineTensors, AffineWeight};
 use crate::{
     Backend, Batch, Buffer, Command,
     element::{Element, decode},
-    math::{dot, rms_norm},
+    math::{dot, inverse_rms, rms_norm},
 };
 
 /// A matrix in host memory, in any format this backend reads.
@@ -76,8 +78,14 @@ impl Matrix {
     ///
     /// If `x` isn't as wide as the matrix, or the matrix can't use those weights.
     pub fn product(&self, t: Element, arithmetic: WeightArithmetic, x: &[f32]) -> Vec<f32> {
+        let out = self.sums(arithmetic, x);
+        out.into_iter().map(|v| t.round(v)).collect()
+    }
+
+    /// The same, not rounded.
+    fn sums(&self, arithmetic: WeightArithmetic, x: &[f32]) -> Vec<f32> {
         assert_eq!(x.len(), self.cols, "checked when encoded");
-        let out: Vec<f32> = match (&self.values, arithmetic) {
+        match (&self.values, arithmetic) {
             (Values::Dense(values), _) => values
                 .chunks_exact(self.cols)
                 .map(|row| dot(row, x))
@@ -90,8 +98,7 @@ impl Matrix {
             (Values::Affine(weight), WeightArithmetic::Rounded) => weight
                 .matvec_rounded(&narrow(x))
                 .expect("checked when encoded"),
-        };
-        out.into_iter().map(|v| t.round(v)).collect()
+        }
     }
 
     /// `T(x · matrix)` for one row.
@@ -185,6 +192,14 @@ pub enum Op {
         x: Buffer,
         out: Buffer,
     },
+    Biased {
+        t: Element,
+        arithmetic: WeightArithmetic,
+        matrix: Matrix,
+        bias: Buffer,
+        x: Buffer,
+        out: Buffer,
+    },
     Embed {
         t: Element,
         matrix: Matrix,
@@ -201,6 +216,13 @@ pub enum Op {
         t: Element,
         params: NormParams,
         weight: Buffer,
+        x: Buffer,
+        out: Buffer,
+    },
+    RmsNormOnce {
+        t: Element,
+        params: NormParams,
+        weight: Option<Buffer>,
         x: Buffer,
         out: Buffer,
     },
@@ -227,6 +249,25 @@ impl Op {
                         } else {
                             matrix.product(t, arithmetic, x)
                         }
+                    })
+                    .collect();
+                t.write(&out, &values)
+            }
+            Self::Biased {
+                t,
+                arithmetic,
+                matrix,
+                bias,
+                x,
+                out,
+            } => {
+                let bias = bias.to_f32s();
+                let values: Vec<f32> = t
+                    .read(&x)
+                    .chunks_exact(matrix.cols)
+                    .flat_map(|x| {
+                        let sums = matrix.sums(arithmetic, x);
+                        sums.into_iter().zip(&bias).map(|(v, b)| v + b)
                     })
                     .collect();
                 t.write(&out, &values)
@@ -264,6 +305,25 @@ impl Op {
                     .read(&x)
                     .chunks_exact(params.width)
                     .flat_map(|x| rms_norm(t, x, &weight, params.eps))
+                    .collect();
+                t.write(&out, &values)
+            }
+            Self::RmsNormOnce {
+                t,
+                params,
+                weight,
+                x,
+                out,
+            } => {
+                let ones = vec![1.0; params.width];
+                let weight = weight.map_or(ones, |weight| weight.to_f32s());
+                let values: Vec<f32> = t
+                    .read(&x)
+                    .chunks_exact(params.width)
+                    .flat_map(|x| {
+                        let inverse = inverse_rms(x, params.eps);
+                        x.iter().zip(&weight).map(move |(x, w)| x * inverse * w)
+                    })
                     .collect();
                 t.write(&out, &values)
             }
@@ -381,6 +441,22 @@ macro_rules! matrix_families {
             }
         }
 
+        $(#[$cfg])*
+        impl BiasedLinear<$format> for Backend {
+            fn matmul_biased(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                arithmetic: WeightArithmetic,
+                matrix: &Matrix,
+                bias: &Buffer,
+                x: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                biased(batch, dtype, arithmetic, matrix, bias, [x, out])
+            }
+        }
+
         /// Every row is computed on its own, in a fixed order.
         $(#[$cfg])*
         impl ExactLinear<$format> for Backend {}
@@ -452,6 +528,30 @@ fn product(
     Ok(())
 }
 
+fn biased(
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    matrix: &Matrix,
+    bias: &Buffer,
+    [x, out]: [&Buffer; 2],
+) -> Result<()> {
+    let t = Element::new(dtype)?;
+    let rows = t.rows(x, matrix.cols)?;
+    TensorDesc::new(dtype, [rows, matrix.rows]).check_bytes(out.byte_len())?;
+    TensorDesc::new(DType::F32, [matrix.rows]).check_bytes(bias.byte_len())?;
+    matrix.check_arithmetic(t, arithmetic)?;
+    batch.run(Command::Base(Op::Biased {
+        t,
+        arithmetic,
+        matrix: matrix.clone(),
+        bias: bias.alias(),
+        x: x.alias(),
+        out: out.alias(),
+    }));
+    Ok(())
+}
+
 fn embed(
     batch: &mut Batch,
     dtype: DType,
@@ -511,6 +611,32 @@ impl RmsNorm for Backend {
             t,
             params: *params,
             weight: weight.alias(),
+            x: x.alias(),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+}
+
+impl RmsNormOnce for Backend {
+    fn rms_norm_once(
+        &self,
+        batch: &mut Batch,
+        params: &NormParams,
+        weight: Option<&Buffer>,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(params.dtype)?;
+        let rows = t.rows(x, params.width)?;
+        params.rows(rows).check_bytes(out.byte_len())?;
+        if let Some(weight) = weight {
+            TensorDesc::new(DType::F32, [params.width]).check_bytes(weight.byte_len())?;
+        }
+        batch.run(Command::Base(Op::RmsNormOnce {
+            t,
+            params: *params,
+            weight: weight.map(Buffer::alias),
             x: x.alias(),
             out: out.alias(),
         }));

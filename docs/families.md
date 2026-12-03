@@ -13,6 +13,8 @@ One model is built first, so it's easy to take its habits for rules. This page i
 
 ## What families need
 
+[Ready-made parts](ready-made.md) lists the same by slot, with names.
+
 Names are examples, from the public code. Variants of a family differ.
 
 | Need | For example | In rheon |

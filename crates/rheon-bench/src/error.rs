@@ -40,8 +40,8 @@ impl From<serde_json::Error> for Error {
     }
 }
 
-impl From<config::ConfigError> for Error {
-    fn from(error: config::ConfigError) -> Self {
+impl From<rheon_settings::Error> for Error {
+    fn from(error: rheon_settings::Error) -> Self {
         Self(error.to_string())
     }
 }

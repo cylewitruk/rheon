@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, path::PathBuf};
 
-use config::{Config, File};
+use rheon_settings::{Layers, Read};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -124,28 +124,11 @@ impl Settings {
     /// Reads `files`, then `changes` (`path=value`, where a value is JSON, or else text). A later one wins. Returns what nobody
     /// read, too.
     pub fn read(files: &[PathBuf], changes: &[String]) -> Result<(Self, Vec<String>)> {
-        let mut layers = Config::builder();
-        for file in files {
-            layers = layers.add_source(File::from(file.as_path()));
-        }
-        for change in changes {
-            let (path, value) = change
-                .split_once('=')
-                .ok_or_else(|| Error::new(format!("{change:?} isn't path=value")))?;
-            let value = serde_json::from_str(value).unwrap_or_else(|_| Value::from(value));
-            layers = layers.set_override(path, plain(value)?)?;
-        }
-        Self::strictly(&layers.build()?.try_deserialize()?)
-    }
-
-    fn strictly(value: &Value) -> Result<(Self, Vec<String>)> {
-        let mut unread = Vec::new();
-        let mut note = |path: serde_ignored::Path<'_>| unread.push(path.to_string());
-        let mut track = serde_path_to_error::Track::new();
-        let layered = serde_path_to_error::Deserializer::new(value, &mut track);
-        let settings: Result<Self, _> = serde_ignored::deserialize(layered, &mut note);
-        let settings =
-            settings.map_err(|e| Error::new(format!("setting {}: {e}", track.path())))?;
+        let layers = files.iter().fold(Layers::new(), |l, file| l.file(file));
+        let layers = changes
+            .iter()
+            .try_fold(layers, |l, change| l.change(change))?;
+        let Read { settings, unread } = layers.read::<Self>()?;
         settings.all_cases()?;
         Ok((settings, unread))
     }
@@ -204,28 +187,6 @@ impl Settings {
             None => Ok(all),
         }
     }
-}
-
-/// `value` as `config` has it.
-fn plain(value: Value) -> Result<config::Value> {
-    Ok(match value {
-        Value::Null => config::ValueKind::Nil.into(),
-        Value::Bool(v) => v.into(),
-        Value::Number(n) => match (n.as_i64(), n.as_f64()) {
-            (Some(v), _) => v.into(),
-            (None, Some(v)) => v.into(),
-            (None, None) => return Err(Error::new(format!("{n} is too large"))),
-        },
-        Value::String(v) => v.into(),
-        Value::Array(v) => {
-            let values: Result<Vec<_>> = v.into_iter().map(plain).collect();
-            config::ValueKind::Array(values?).into()
-        }
-        Value::Object(v) => {
-            let values: Result<_> = v.into_iter().map(|(k, v)| Ok((k, plain(v)?))).collect();
-            config::ValueKind::Table(values?).into()
-        }
-    })
 }
 
 fn swept(case: &CaseSettings) -> Result<Vec<CaseSettings>> {

@@ -7,34 +7,9 @@ use rheon_core::{
     ExpertParams, Experts, PickId, QuantFormat, RecordArithmetic, Records, Result, TensorDesc,
     WeightArithmetic,
 };
+use rheon_layers_base::Unary;
 
 use crate::{ExpertRows, MoeCombine, RunsExperts, Swiglu, check_experts, pick_order};
-
-/// A function of each value, computed in `f32` and rounded to `T`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Unary {
-    /// The value.
-    Copy,
-    /// `v · sigmoid(v)`.
-    Silu,
-    /// `1 / (1 + exp(-v))`.
-    Sigmoid,
-    /// `max(v, 0)`.
-    Relu,
-    /// `v · v`.
-    Square,
-    /// The value times a setting.
-    Scale(f32),
-    /// The value plus a setting.
-    Offset(f32),
-    /// The value, no less than `T(low)` and no more than `T(high)`, if they are given. NaN stays.
-    Clamp {
-        /// The least value.
-        low: Option<f32>,
-        /// The greatest value.
-        high: Option<f32>,
-    },
-}
 
 /// A function of two values, computed in `f32` and rounded to `T`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

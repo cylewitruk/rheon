@@ -416,6 +416,7 @@ name = "rheon"
 version = "0.1.0"
 dependencies = [
  "rheon-arch-glm5",
+ "rheon-arch-llama",
  "rheon-backend-cpu",
  "rheon-backend-metal",
  "rheon-core",
@@ -428,6 +429,7 @@ dependencies = [
  "rheon-layers-ssm",
  "rheon-plan",
  "rheon-quant-mlx",
+ "rheon-settings",
 ]
 
 [[package]]
@@ -446,6 +448,17 @@ dependencies = [
  "rheon-layers-ssm",
  "rheon-quant-mlx",
  "rheon-weights-safetensors",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rheon-arch-llama"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-layers-attn",
+ "rheon-settings",
  "serde",
  "serde_json",
 ]
@@ -493,12 +506,10 @@ name = "rheon-bench"
 version = "0.1.0"
 dependencies = [
  "clap",
- "config",
  "ctrlc",
+ "rheon-settings",
  "serde",
- "serde_ignored",
  "serde_json",
- "serde_path_to_error",
  "sha2",
  "tempfile",
 ]
@@ -548,6 +559,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "rheon-core",
+ "rheon-layers-base",
  "rheon-layers-ffn",
 ]
 
@@ -588,6 +600,18 @@ dependencies = [
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "rheon-settings"
+version = "0.1.0"
+dependencies = [
+ "config",
+ "serde",
+ "serde_ignored",
+ "serde_json",
+ "serde_path_to_error",
+ "tempfile",
 ]
 
 [[package]]

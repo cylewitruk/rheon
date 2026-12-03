@@ -3,9 +3,9 @@
 
 mod common;
 
-use std::{assert_matches, collections::HashMap, path::Path, sync::Arc};
+use std::{assert_matches, collections::HashMap, sync::Arc};
 
-use common::{bits, buffer, empty, read, round, run, values};
+use common::{Case, NAMED_TYPES, bits, buffer, empty, read, round, run, values};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Activations, Batch as _, CombineOrder, DType, Dense, Error, Expert, ExpertCatalog, Picks,
@@ -18,56 +18,21 @@ use rheon_layers_moe::{
     PartedParams, PartedWeights, Pick, Raw, Routes, RunsExperts, Score, Softmax, SoftmaxOfPicks,
     SqrtSoftplus, Steps, Table, Unary, Values, Weigh, request,
 };
-use rheon_weights_safetensors::Safetensors;
 
 const HIDDEN: usize = 12;
 const INNER: usize = 10;
 const EXPERTS: usize = 8;
 const TOP: usize = 3;
 const VOCAB: usize = 30;
-const TYPES: [(&str, DType); 2] = [("float32", DType::F32), ("bfloat16", DType::BF16)];
-
-struct Case {
-    file: Arc<Safetensors<Vec<u8>>>,
-    key: String,
-    dtype: DType,
+fn recorded(case: &str, t: (&str, DType)) -> Case {
+    Case::new("reference_parts", case, t)
 }
 
-impl Case {
-    fn new(case: &str, (name, dtype): (&str, DType)) -> Self {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let path = path.join("tests/fixtures/reference_parts.safetensors");
-        Self {
-            file: Arc::new(Safetensors::read(&path).unwrap()),
-            key: format!("{case}.{name}"),
-            dtype,
-        }
-    }
-
-    fn tensor(&self, name: &str) -> TensorView<'_> {
-        self.file.require(&format!("{}.{name}", self.key)).unwrap()
-    }
-
-    fn floats(&self, name: &str) -> Vec<f32> {
-        self.tensor(name).to_f32s().unwrap()
-    }
-
-    fn ints(&self, name: &str) -> Vec<u32> {
-        let tensor = self.tensor(name);
-        let words = tensor.bytes().as_chunks().0.iter();
-        words.map(|&w| u32::from_le_bytes(w)).collect()
-    }
-
-    fn buffer(&self, name: &str) -> Buffer {
-        Buffer::from_bytes(self.tensor(name).bytes().to_vec())
-    }
-
-    /// What `x` may be apart, relative to the largest of its row.
-    fn limit(&self) -> f32 {
-        match self.dtype {
-            DType::F32 => 1e-6,
-            _ => 1.0 / 128.0,
-        }
+/// What values of a case may be apart, relative to the largest of their row.
+fn limit(case: &Case) -> f32 {
+    match case.dtype {
+        DType::F32 => 1e-6,
+        _ => 1.0 / 128.0,
     }
 }
 
@@ -126,7 +91,7 @@ fn same_routes(case: &Case, got: &Routing) {
         for (got, want) in got.iter().zip(&want) {
             let apart = (got.1 - want.1).abs();
             assert!(
-                apart <= case.limit() * want.1.abs().max(0.1),
+                apart <= limit(case) * want.1.abs().max(0.1),
                 "{} row {row}: {got:?} {want:?}",
                 case.key
             );
@@ -144,13 +109,13 @@ const SCALED: OfScoresParams = OfScoresParams {
 /// `DeepSeek-V4`: a learned choice, and one by a table of tokens whose weights come from the activations.
 #[test]
 fn a_choice_by_score_or_by_token_matches_the_authors_code() {
-    for dtype in TYPES {
-        let case = Case::new("best", dtype);
+    for dtype in NAMED_TYPES {
+        let case = recorded("best", dtype);
         let bias = case.floats("e_score_correction_bias");
         let got = routed::<SqrtSoftplus, Best, OfScores>(&case, SCALED, None, bias, vec![]);
         same_routes(&case, &got);
 
-        let case = Case::new("table", dtype);
+        let case = recorded("table", dtype);
         let table: Vec<u16> = case
             .ints("tid2eid")
             .iter()
@@ -171,8 +136,8 @@ fn a_choice_by_score_or_by_token_matches_the_authors_code() {
 /// gpt-oss: a bias on the logits, and a softmax of the picks alone.
 #[test]
 fn a_softmax_of_the_picks_matches_the_authors_code() {
-    for dtype in TYPES {
-        let case = Case::new("oss", dtype);
+    for dtype in NAMED_TYPES {
+        let case = recorded("oss", dtype);
         let got = routed::<Raw, Best, SoftmaxOfPicks>(&case, (), Some("bias"), vec![], vec![]);
         same_routes(&case, &got);
     }
@@ -181,9 +146,9 @@ fn a_softmax_of_the_picks_matches_the_authors_code() {
 /// `Qwen3`: a softmax of all scores in `f32`, whose weights are rounded to the rows' type at the end.
 #[test]
 fn a_softmax_of_all_scores_matches_the_authors_code() {
-    for dtype in TYPES {
+    for dtype in NAMED_TYPES {
         for (name, normalize) in [("false", Normalize::Never), ("true", Normalize::Always)] {
-            let case = Case::new(&format!("softmax_{name}"), dtype);
+            let case = recorded(&format!("softmax_{name}"), dtype);
             let weigh = OfScoresParams {
                 normalize,
                 epsilon: 0.0,
@@ -206,7 +171,7 @@ fn a_softmax_of_all_scores_matches_the_authors_code() {
 /// An expert that isn't eligible is never picked, and the others' scores and weights don't change.
 #[test]
 fn a_mask_changes_picks_and_not_scores() {
-    let case = Case::new("best", TYPES[0]);
+    let case = recorded("best", NAMED_TYPES[0]);
     let bias = case.floats("e_score_correction_bias");
     let weigh = OfScoresParams {
         normalize: Normalize::Never,
@@ -222,7 +187,7 @@ fn a_mask_changes_picks_and_not_scores() {
     assert_eq!(masked.rows[0].weights[..TOP - 1], all.rows[0].weights[1..]);
     assert!(masked.rows.iter().all(|r| !r.ids.contains(&hidden)));
     // Nor do the scores of a softmax, which depend on every logit.
-    let case = Case::new("softmax_false", TYPES[0]);
+    let case = recorded("softmax_false", NAMED_TYPES[0]);
     let route =
         |eligible| routed::<Softmax, Best, OfScores>(&case, weigh, None, vec![], eligible).rows;
     let all = &route(vec![])[0];
@@ -230,7 +195,7 @@ fn a_mask_changes_picks_and_not_scores() {
     assert_eq!(masked.ids[..TOP - 1], all.ids[1..]);
     assert_eq!(masked.weights[..TOP - 1], all.weights[1..]);
 
-    let case = Case::new("best", TYPES[0]);
+    let case = recorded("best", NAMED_TYPES[0]);
     let route = |eligible: Vec<bool>| {
         routed::<SqrtSoftplus, Best, OfScores>(&case, weigh, None, bias.clone(), eligible)
     };
@@ -320,7 +285,7 @@ fn a_step_is_rounded_once() {
     let sigmoid = |v: f32| 1.0 / (1.0 + (-v).exp());
     // Neither is a `bf16`.
     let (by, limit) = (0.303_f32, 0.707_f32);
-    for (_, t) in TYPES {
+    for (_, t) in NAMED_TYPES {
         let (x, y) = (values(t, 60, 3), values(t, 60, 8));
         let (low, high) = (round(t, -limit), round(t, limit));
         assert_eq!(t == DType::F32, high.to_bits() == limit.to_bits());
@@ -457,7 +422,7 @@ impl Formula for Broken {
 #[test]
 fn a_formula_that_fails_leaves_nothing_in_the_batch() {
     type Mine = Set<Broken, Dense, ByParts>;
-    let case = Case::new("expert", TYPES[0]);
+    let case = recorded("expert", NAMED_TYPES[0]);
     let params = SteepParams {
         dtype: case.dtype,
         alpha: 1.0,
@@ -565,8 +530,8 @@ fn unpacked(case: &Case) -> Unpacked {
 #[test]
 fn an_expert_with_biases_matches_the_authors_code() {
     type Mine = Set<Steep, Dense, ByParts>;
-    for dtype in TYPES {
-        let case = Case::new("expert", dtype);
+    for dtype in NAMED_TYPES {
+        let case = recorded("expert", dtype);
         let settings = case.floats("settings");
         let params = SteepParams {
             dtype: case.dtype,
@@ -622,7 +587,7 @@ fn an_expert_with_biases_matches_the_authors_code() {
                 .zip(want)
                 .fold(0.0_f32, |m, (g, w)| m.max((g - w).abs()));
             assert!(
-                apart <= 2.0 * case.limit() * largest,
+                apart <= 2.0 * limit(&case) * largest,
                 "{} row {row}",
                 case.key
             );

@@ -39,6 +39,22 @@ pub trait Linear<Q: QuantFormat>: Backend {
     ) -> Result<()>;
 }
 
+/// Products that a bias is added to.
+pub trait BiasedLinear<Q: QuantFormat>: Linear<Q> {
+    /// Encodes `out = T(x · matrixᵀ + bias)`, rounded once. `bias` is `f32`, one value per output.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a product")]
+    fn matmul_biased(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        arithmetic: WeightArithmetic,
+        matrix: &Self::Matrix,
+        bias: &Self::Buffer,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
 /// Products whose rows don't depend on the other rows of the call, as exact mode requires.
 pub trait ExactLinear<Q: QuantFormat>: Linear<Q> {}
 
@@ -97,4 +113,57 @@ pub trait RmsNorm: Backend {
         x: &Self::Buffer,
         out: &mut Self::Buffer,
     ) -> Result<()>;
+}
+
+/// Root-mean-square normalization that rounds once, and may have no weight.
+pub trait RmsNormOnce: Backend {
+    /// Encodes `T(x / sqrt(mean(x²) + eps) · weight)` for each row of `x`. `weight` is `f32`.
+    fn rms_norm_once(
+        &self,
+        batch: &mut Self::Batch,
+        params: &NormParams,
+        weight: Option<&Self::Buffer>,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Softmax in `f32`, scaled by the largest value.
+pub fn softmax(values: &mut [f32]) {
+    let top = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    for v in &mut *values {
+        *v = (*v - top).exp();
+    }
+    let total: f32 = values.iter().sum();
+    for v in values {
+        *v /= total;
+    }
+}
+
+/// A function of each value, computed in `f32`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Unary {
+    /// The value.
+    Copy,
+    /// `v · sigmoid(v)`.
+    Silu,
+    /// `1 / (1 + exp(-v))`.
+    Sigmoid,
+    /// `max(v, 0)`.
+    Relu,
+    /// `v · v`.
+    Square,
+    /// `tanh(v)`.
+    Tanh,
+    /// The value times a setting.
+    Scale(f32),
+    /// The value plus a setting.
+    Offset(f32),
+    /// The value, no less than `T(low)` and no more than `T(high)`, if they are given. NaN stays.
+    Clamp {
+        /// The least value.
+        low: Option<f32>,
+        /// The greatest value.
+        high: Option<f32>,
+    },
 }
