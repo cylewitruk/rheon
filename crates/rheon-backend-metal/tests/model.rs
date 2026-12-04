@@ -14,8 +14,9 @@ use made::{Engine, Format, LAYERS, Made, OnDemandStore, Ran, VOCAB, config};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_metal::Backend;
 use rheon_core::{
-    Commit, Cut, DType, Error, ExpertKey,
+    Backend as _, Commit, Cut, DType, Error, ExpertKey,
     Profile::{self, Native, Replay},
+    TensorView,
     ir::{Block, StepShape},
 };
 use rheon_experts::Resident;
@@ -210,6 +211,51 @@ fn a_conversation_that_outgrows_its_memory_goes_on_the_same() {
             .unwrap();
         assert!(rest == *logits(262, 530));
         assert!(model.decode(&mut fork, &tokens[259..262]) == *logits(259, 262));
+    }
+}
+
+/// Memory that is used again holds NaN, or what other conversations left.
+#[test]
+fn what_freed_memory_holds_changes_nothing() {
+    for (dtype, format) in KINDS {
+        let made = Made::new(dtype, format);
+        let tokens = tokens(48);
+        let run = |backend: &Arc<Backend>| {
+            let delta = config(dtype).delta;
+            let native = config(dtype).with_profile(Native);
+            let model = Engine::on_demand(Arc::clone(backend), native, &made, 12);
+            let mut sequence = model.start();
+            // Of the sizes that the next states have, which come next.
+            let spoil = || {
+                for desc in [delta.window(), delta.state()] {
+                    let nan = vec![0xff; desc.byte_len()];
+                    let nan = TensorView::new(desc, &nan).unwrap();
+                    let held: Vec<_> = (0..16).map(|_| backend.upload(&nan).unwrap()).collect();
+                    drop(held);
+                }
+            };
+            spoil();
+            let mut logits = model
+                .run(made::shape(17), &mut sequence, &tokens[..17])
+                .unwrap();
+            spoil();
+            logits.extend(model.decode(&mut sequence, &tokens[17..30]));
+            // A step that is thrown away.
+            let shape = StepShape::Verify { draft: 4 };
+            model
+                .step(shape, &mut [&mut sequence], &[&tokens[40..44]], &[0])
+                .unwrap();
+            spoil();
+            logits.extend(model.decode(&mut sequence, &tokens[30..]));
+            logits
+        };
+        let fresh = run(&Arc::new(Backend::new().unwrap()));
+        let backend = Arc::new(Backend::new().unwrap());
+        backend.keep_freed(1 << 28);
+        for _ in 0..2 {
+            assert!(run(&backend) == fresh, "{dtype:?}, {format:?}");
+            assert!(backend.kept_bytes() > 0);
+        }
     }
 }
 

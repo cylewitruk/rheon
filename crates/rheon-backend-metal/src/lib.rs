@@ -127,6 +127,10 @@ impl backend::Backend for Backend {
         Ok(Buffer(Arc::new(Allocation::for_desc(self, desc)?)))
     }
 
+    fn alloc_unset(&self, desc: &TensorDesc) -> Result<Buffer> {
+        Ok(Buffer(Arc::new(Allocation::unset(self, byte_len(desc)?)?)))
+    }
+
     fn upload(&self, tensor: &TensorView<'_>) -> Result<Buffer> {
         let mut buffer = self.alloc(tensor.desc())?;
         buffer.overwrite(tensor.bytes())?;

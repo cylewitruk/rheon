@@ -31,6 +31,11 @@ pub trait Backend: Send + Sync + Sized + 'static {
 
     /// Allocates a zeroed buffer large enough for `desc`.
     fn alloc(&self, desc: &TensorDesc) -> Result<Self::Buffer>;
+    /// Allocates a buffer large enough for `desc` that holds anything, also what other work left in memory that was freed. For what is
+    /// written whole before any of it is read, or given to somebody.
+    fn alloc_unset(&self, desc: &TensorDesc) -> Result<Self::Buffer> {
+        self.alloc(desc)
+    }
     /// A buffer holding a copy of `tensor`, ready to use.
     fn upload(&self, tensor: &TensorView<'_>) -> Result<Self::Buffer>;
     /// Creates a command queue.

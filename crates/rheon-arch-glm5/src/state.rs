@@ -266,8 +266,9 @@ impl<B: Backend> State<B> {
         let (b, c) = (&*self.backend, &self.config);
         match layer {
             Layer::Delta { .. } => Ok(PendingLayer::Delta {
-                window: b.alloc(&c.delta.window())?,
-                state: b.alloc(&c.delta.state())?,
+                // The layer writes both whole.
+                window: b.alloc_unset(&c.delta.window())?,
+                state: b.alloc_unset(&c.delta.state())?,
             }),
             Layer::Latent(caches) => {
                 let index = index(c)?;
@@ -408,14 +409,14 @@ impl<B: Backend> SequenceState for State<B> {
     }
 
     fn publish(&mut self, step: Pending<B>, accepted: usize) -> Commit {
+        if accepted == 0 {
+            // Its states may not have been written.
+            return Commit::Truncated;
+        }
         let recurrent = self.layers.iter().any(|l| matches!(l, Layer::Delta { .. }));
         if recurrent && accepted < step.tokens {
             // A recurrent state can't be cut short, so nothing is kept.
-            return if accepted == 0 {
-                Commit::Truncated
-            } else {
-                Commit::Replay
-            };
+            return Commit::Replay;
         }
         for (layer, pending) in self.layers.iter_mut().zip(step.layers) {
             match (layer, pending) {
@@ -433,10 +434,8 @@ impl<B: Backend> SequenceState for State<B> {
                     caches
                         .latents
                         .publish(&self.backend, step.latents, accepted);
-                    if accepted > 0 {
-                        caches.keys.push(Segment::new(step.keys, accepted));
-                        caches.gates.push(Segment::new(step.gates, accepted));
-                    }
+                    caches.keys.push(Segment::new(step.keys, accepted));
+                    caches.gates.push(Segment::new(step.gates, accepted));
                     let index = self.config.latent.index;
                     let completed = index.map_or(0, |i| i.completed(self.position, accepted));
                     if let Some(index) = index {
