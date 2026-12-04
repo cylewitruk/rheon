@@ -100,10 +100,20 @@ impl Allocation {
 
     /// The same, with room for `room` more bytes behind them, which hold anything.
     pub fn with_room(backend: &Backend, len: usize, room: usize) -> Result<Self> {
+        Self::zeroed(backend, len, room, padded(len).unwrap_or(0))
+    }
+
+    /// Allocates `len` bytes that hold anything, in a memory of their own.
+    pub fn unset(backend: &Backend, len: usize) -> Result<Self> {
+        Self::zeroed(backend, len, 0, 0)
+    }
+
+    /// Allocates `len` bytes, with room for `room` more behind them. The memory starts with `zeros` zeros, and holds anything after.
+    fn zeroed(backend: &Backend, len: usize, room: usize, zeros: usize) -> Result<Self> {
         let failed = || Error::Backend(format!("can't allocate {len} and {room} bytes"));
         let own = padded(len).ok_or_else(failed)?;
         let all = own.checked_add(room).and_then(padded).ok_or_else(failed)?;
-        let memory = Memory::new(backend, all, own)?;
+        let memory = Memory::new(backend, all, zeros)?;
         memory.reach.add(own);
         Ok(Self {
             id: access::unique_id(),
@@ -542,6 +552,28 @@ mod tests {
         assert_eq!(backend.kept_bytes(), 0);
         drop(again);
         assert_eq!(backend.kept_bytes(), 0);
+    }
+
+    /// What is asked for with anything in it isn't cleared, and what is asked for next is.
+    #[test]
+    fn memory_is_cleared_unless_it_may_hold_anything() {
+        let backend = Backend::new().unwrap();
+        backend.keep_freed(1 << 20);
+        let first = Allocation::new(&backend, 64).unwrap();
+        let at = first.address();
+        first.write(0, &[7; 64]).unwrap();
+        drop(first);
+        let again = Allocation::unset(&backend, 62).unwrap();
+        assert_eq!((again.address(), again.padded(), again.len()), (at, 64, 62));
+        assert_eq!(again.read(), [7; 62]);
+        drop(again);
+        let cleared = Allocation::with_room(&backend, 32, 32).unwrap();
+        assert_eq!(cleared.address(), at);
+        assert_eq!(cleared.read(), [0; 32]);
+        for len in [0, 1, 63] {
+            assert_eq!(Allocation::unset(&backend, len).unwrap().len(), len);
+        }
+        assert!(Allocation::unset(&backend, usize::MAX).is_err());
     }
 
     /// Until it's said otherwise, or the memory is freed. Freed memory that is used again isn't ready.

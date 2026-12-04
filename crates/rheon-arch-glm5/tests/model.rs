@@ -806,6 +806,26 @@ fn a_rejected_draft_replays_from_the_checkpoint() {
     );
 }
 
+/// Nothing is computed, so nothing is kept.
+#[test]
+fn a_step_without_tokens_changes_nothing() {
+    let model = model(DType::BF16);
+    let (mut empty, mut plain) = (sequence(&model), sequence(&model));
+    for sequence in [&mut empty, &mut plain] {
+        decode(&model, sequence, &TOKENS[..5]);
+    }
+    let queue = Backend::new().new_queue().unwrap();
+    let mut step = Step::new(&queue);
+    step.stage(&mut empty, 0).unwrap();
+    let running = step.submit(&queue).unwrap();
+    let commits = running.finish(&mut [&mut empty], &[0]).unwrap();
+    assert_eq!((commits, empty.position()), (vec![Commit::Truncated], 5));
+    assert_eq!(
+        decode(&model, &mut empty, &TOKENS[5..]),
+        decode(&model, &mut plain, &TOKENS[5..])
+    );
+}
+
 #[test]
 fn a_fork_does_not_change_the_sequence_it_came_from() {
     let model = model(DType::BF16);

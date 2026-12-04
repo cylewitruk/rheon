@@ -43,7 +43,7 @@ The one list of what is done, in progress, waiting and dropped. The [roadmap](ro
 | | What |
 | ---- | ---- |
 | **In progress** | Nothing |
-| **Next** | By what [a model's layers](plans/21-microseconds.md#a-models-layers-measured) showed: less zeroing (4), fewer launches in latent attention (3), then delta attention and hyper-connections (5b, 5c), the router (6), joined experts' launches (6b, 6c), ranking (3b) |
+| **Next** | By what [a model's layers](plans/21-microseconds.md#a-models-layers-measured) showed: fewer launches in latent attention (3), then delta attention and hyper-connections (5b, 5c), the router (6), joined experts' launches (6b, 6c), ranking (3b) |
 | **Blocks whole-model numbers** | A real checkpoint that is loaded, and the decisions below |
 | **Waits for a decision** | What the main speed number is; how much quality loss is acceptable; which tasks test it ([plan 1](plans/01-baseline.md#for-the-maintainer-to-decide)) |
 
@@ -57,6 +57,7 @@ Details, machines and limits are in the plans. Nothing here is a whole model.
 | Batches don't wait for what is done; the GPU finds its experts | 8 layers, all loaded: 1.41 to 1.02 times MLX's time | [20](plans/20-experts-on-the-gpu.md) |
 | Starting with the experts that are loaded | 8 layers: 24 to 27% less time, and the same with none loaded | [20](plans/20-experts-on-the-gpu.md#way-2-as-built) |
 | A model's layers, with GLM-5's sizes and made-up weights | 1.4 ms a layer with delta attention, 1.9 to 2.2 ms with latent attention. Nothing to compare with yet | [21](plans/21-microseconds.md#a-models-layers-measured) |
+| Memory used again, as a setting, and next states that aren't cleared | Four delta layers: 5.80 to 4.81 ms. Without the setting, 5.19 | [21](plans/21-microseconds.md#memory-for-the-next-states-measured) |
 | Rows stay where they are | One attention layer after 128,000 rows: 5.55 to 1.83 ms | [22](plans/22-rows-in-place.md) |
 | Uses that fade, as a rule of what to keep | 5 to 12% fewer loads in most cases, 1% more in one | [6](plans/06-loading-experts.md) |
 
