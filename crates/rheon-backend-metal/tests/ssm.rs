@@ -378,7 +378,7 @@ fn native_layers_keep_their_unit_vectors() {
             assert_eq!(left, rounded, "{}", case.name);
         } else {
             let (native, rounded) = (far(&left[0].state), far(&rounded[0].state));
-            assert!(native <= rounded, "{}: {native} {rounded}", case.name);
+            assert!(4.0 * native < rounded, "{}: {native} {rounded}", case.name);
             differ += 1;
         }
         let (whole, end) = run(Profile::Native, (case.x(0..case.rows), case.start()));

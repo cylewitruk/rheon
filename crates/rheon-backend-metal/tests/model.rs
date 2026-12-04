@@ -78,7 +78,12 @@ fn logits_agree_with_the_cpus() {
                 let name = format!("{dtype:?}, {format:?}, {profile:?}, {range:?}");
                 let (got, want) = (floats(dtype, &got), floats(dtype, &want));
                 assert!(want.iter().all(|v| v.is_finite()), "{name}");
-                near(&name, &got, &want, part);
+                let values = range.len() * VOCAB;
+                assert_eq!([got.len(), want.len()], [values; 2], "{name}");
+                // Each row by its own largest.
+                for (got, want) in got.chunks(VOCAB).zip(want.chunks(VOCAB)) {
+                    near(&name, got, want, part);
+                }
             }
         }
     }
@@ -212,61 +217,66 @@ fn a_conversation_that_outgrows_its_memory_goes_on_the_same() {
 #[test]
 fn every_way_to_run_experts_gives_the_same() {
     for (dtype, format) in KINDS {
-        let made = Made::new(dtype, format);
-        let backend = Arc::new(Backend::new().unwrap());
-        let config = || config(dtype).with_profile(Native);
-        let tokens = tokens(24);
-        let host = metal(dtype, format, Native);
-        let mut sequence = host.start();
-        let want = [
-            host.run(made::shape(17), &mut sequence, &tokens[..17])
-                .unwrap(),
-            host.decode(&mut sequence, &tokens[17..]),
-        ]
-        .concat();
+        experts(dtype, format, Native);
+        experts(dtype, format, Replay);
+    }
+}
 
-        let keys = made::experts_of(&config());
-        let store = Resident::load(&*backend, &made.reader(&config()), keys).unwrap();
-        let listed = Engine::new(Arc::clone(&backend), config(), &made, store, Lists::new);
-        let (cuts, lands) = listed.cuts(made::shape(1));
-        assert_eq!(cuts.len(), LAYERS - 1);
-        // Unquantized matrices aren't found by the GPU.
-        let found = format == Format::FourBit;
-        assert_eq!(cuts.iter().all(|cut| matches!(cut, Cut::Submit(_))), found);
-        assert_eq!(lands.is_empty(), found);
-        let mut sequence = listed.start();
-        let got = [
-            listed
-                .run(made::shape(17), &mut sequence, &tokens[..17])
-                .unwrap(),
-            listed.decode(&mut sequence, &tokens[17..]),
-        ]
-        .concat();
-        assert!(got == want, "{dtype:?}, {format:?}");
+fn experts(dtype: DType, format: Format, profile: Profile) {
+    let made = Made::new(dtype, format);
+    let backend = Arc::new(Backend::new().unwrap());
+    let config = || config(dtype).with_profile(profile);
+    let tokens = tokens(24);
+    let host = metal(dtype, format, profile);
+    let mut sequence = host.start();
+    let want = [
+        host.run(made::shape(17), &mut sequence, &tokens[..17])
+            .unwrap(),
+        host.decode(&mut sequence, &tokens[17..]),
+    ]
+    .concat();
 
-        for (below, slots) in [(0, 8), (3, 12), (6, 18), (6, 8)] {
-            let store = made.keeping(Arc::clone(&backend), &config(), below, slots);
-            let kept = Engine::new(Arc::clone(&backend), config(), &made, store, Kept::new);
-            let mut sequence = kept.start();
-            let mut early = 0;
-            let mut got = Vec::new();
-            for piece in [
-                &tokens[..17],
-                &tokens[17..18],
-                &tokens[18..20],
-                &tokens[20..],
-            ] {
-                let shape = made::shape(piece.len());
-                let ran = kept.step(shape, &mut [&mut sequence], &[piece], &[piece.len()]);
-                let Ran {
-                    logits, segments, ..
-                } = ran.unwrap();
-                early += segments - LAYERS;
-                got.extend(logits);
-            }
-            assert!(got == want, "{dtype:?}, {format:?}, {below}, {slots}");
-            assert_eq!(early > 0, found && below > 0, "{format:?}, {below}");
+    let keys = made::experts_of(&config());
+    let store = Resident::load(&*backend, &made.reader(&config()), keys).unwrap();
+    let listed = Engine::new(Arc::clone(&backend), config(), &made, store, Lists::new);
+    let (cuts, lands) = listed.cuts(made::shape(1));
+    assert_eq!(cuts.len(), LAYERS - 1);
+    // Unquantized matrices aren't found by the GPU.
+    let found = format == Format::FourBit;
+    assert_eq!(cuts.iter().all(|cut| matches!(cut, Cut::Submit(_))), found);
+    assert_eq!(lands.is_empty(), found);
+    let mut sequence = listed.start();
+    let got = [
+        listed
+            .run(made::shape(17), &mut sequence, &tokens[..17])
+            .unwrap(),
+        listed.decode(&mut sequence, &tokens[17..]),
+    ]
+    .concat();
+    assert!(got == want, "{dtype:?}, {format:?}");
+
+    for (below, slots) in [(0, 8), (3, 12), (6, 18), (6, 8)] {
+        let store = made.keeping(Arc::clone(&backend), &config(), below, slots);
+        let kept = Engine::new(Arc::clone(&backend), config(), &made, store, Kept::new);
+        let mut sequence = kept.start();
+        let mut early = 0;
+        let mut got = Vec::new();
+        for piece in [
+            &tokens[..17],
+            &tokens[17..18],
+            &tokens[18..20],
+            &tokens[20..],
+        ] {
+            let shape = made::shape(piece.len());
+            let ran = kept.step(shape, &mut [&mut sequence], &[piece], &[piece.len()]);
+            let Ran {
+                logits, segments, ..
+            } = ran.unwrap();
+            early += segments - LAYERS;
+            got.extend(logits);
         }
+        assert!(got == want, "{dtype:?}, {format:?}, {below}, {slots}");
+        assert_eq!(early > 0, found && below > 0, "{format:?}, {below}");
     }
 }
 

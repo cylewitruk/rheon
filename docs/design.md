@@ -1406,67 +1406,40 @@ rows. Whether to reuse it is decided when it is measured. The CPU reference read
 
 ### Piece 7: `residual` and a small GLM-5
 
-The family, the native profile of both kinds of attention, and then a made-up model that runs from tokens to logits on the GPU.
+The family, the native profile of both kinds of attention, and a made-up model that runs from tokens to logits on the GPU. Built.
 
-**What is built, where it differs from the text below.** Metal follows the CPU's order and its divisions, so that both read as one definition:
-
-| Part | Arithmetic |
-| ---- | ---- |
-| Mixes | `mix · scale`, then `+ base`, each rounded to `f32`. One thread per row makes `pre`, `post` and `comb`, for at most 32 streams |
-| `pre`, `post` | `sigmoid + eps` and `2 · sigmoid`, with a precise `exp` |
-| Row softmax, balance | As the CPU has them: divided by `sum + eps`, sums in order |
-| Input, write-back, merge | Products rounded to `f32`, then added in order. No `fma` |
-| Native delta attention | The unit vectors of queries and keys stay in `f32` |
-| Native latent attention | Head weights `T(weight · x) · heads^-1/2` in `f32`. A block's score is `Σ_h w_h · relu((q_h · pooled) · dim^-1/2)`, all in `f32`: products of a head over 32 lanes, then heads in order. Every row rounds `Once` |
-
-Nothing is claimed in bytes between Metal and the CPU: their `exp`, and the order of long sums, differ. A row's bytes don't depend on the rows beside it.
-
-**The contract.** The formulas are the public code's. The order of sums, reciprocals instead of divisions, and joined products and sums are rheon's choice, for speed, and are written out so that they are the same every time. `R(…)` is a rounding to `f32`, and there are
-`S` streams. (The prototype chose much the same, and its bytes are what *Replay* would claim.)
+**The definition.** The formulas are the public code's. The order of sums is rheon's choice, and the CPU and Metal follow the same one, except in long sums. Everything is `f32` unless it says `T(…)`, which rounds to the activation type. There are `S` streams of width `D`.
 
 | Part | Arithmetic |
 | ---- | ---- |
-| Flat norm | `z = x · m`, `m = (Σ x² / (S·D) + norm_eps)^-1/2` over a row's `S·D` values widened to `f32`, in the order of MLX's `rms_norm` (one pass up to 4096 values, else its loop); `f32` at the end |
-| Mixes | A row alone: MLX's `gemv` of one row, for a matrix stored by outputs. [Piece 8](#piece-8-prompt-chunks) adds chunks |
-| Scaled mixes | `mix · scale + base` |
-| `pre`, `post` | `1 / (1 + exp(-v)) + eps`, and `2 / (1 + exp(-v))`, with a fast `exp` |
-| Row softmax | `e = exp(v - max)`, fast; `e · (1 / Σ e) + eps`, the sum in order |
-| Balance | Columns: times `1 / (Σ + eps)`, the sum over rows as a SIMD group adds its lanes. Then `rounds - 1` times: rows, times `1 / (Σ + eps)`, the sum and `eps` in order; and columns again |
-| `eps` in all of these | `f32(eps)`. (*Replay*: `f32(n · f32(1e-9))`, for the config's number rounded to `n` billionths in `f64`, nearest, ties to even) |
-| Input | `T` of one nested sum in `f32`, from the last stream inwards: `fma(pre[0], x[0], fma(pre[1], x[1], … pre[S-1] · x[S-1]))`. Then `base`'s RMS norm |
-| Write-back | `T(T(T(post[s]) · output) + T(mixed))`, where `mixed` starts as `T(comb[0][s]) · x[0]` and adds each next stream's `T(comb[t][s]) · x[t]` with `fma` |
-| Merge | Streams added in order in `f32`, times `R(1/S)`, `T`. Then `base`'s RMS norm |
+| Flat norm | `z = x · m`, `m = (Σ x² / (S·D) + norm_eps)^-1/2` over a row's `S·D` values. On Metal, summed as MLX's `rms_norm` sums |
+| Mixes | `weight · z`, a row alone. On Metal, MLX's `gemv` of one row, for a matrix stored by outputs. Then `mix · scale`, and then `+ base` |
+| `pre`, `post` | `sigmoid + eps`, and `2 · sigmoid` |
+| Row softmax | `exp(v - max) / Σ + eps`, the sum in order |
+| Balance | Columns, divided by `Σ + eps`. Then `rounds - 1` times: rows, and columns again. Sums in order |
+| Input | `T(Σ pre[s] · x[s])`, products rounded and added in order. Then `base`'s RMS norm |
+| Write-back | `T(T(T(post[s]) · output) + T(mixed))`, where `mixed = Σ_t T(comb[t][s]) · x[t]`, products rounded and added in order |
+| Merge | Streams added in order, times `1/S`, `T`. Then `base`'s RMS norm |
+| Native delta attention | As in *Replay*, but the unit vectors of queries and keys stay in `f32` |
+| Native latent attention | Head weights `T(weight · x) · heads^-1/2` in `f32`. A block's score is `Σ_h w_h · max((q_h · pooled) · dim^-1/2, 0)`, all in `f32`, heads in order. Every row rounds `Once`, or the call is refused |
 
-- Whether `mix · scale + base`, `e · reciprocal + eps` and `1 / (…) + eps` are joined into one rounding is decided for speed, and written out in the kernels, so that a
-  compiler can't choose.
-- The CPU follows the same order and reciprocals, with its own `exp`.
-- `balance` runs a lane per stream, so more than 32 streams are `Unsupported` on Metal. Any width `D` works.
-- *Claimed* for every shape: accuracy within the limits, and the same bytes for a row alone, among others, split and fused. *Replay*'s bytes are claimed only for `S = 4` and a `D` that is a multiple of 4.
-- *Sizes.* `S · D`, `(2 + S) · S`, the matrix's length and the kernels' 32-bit positions are checked before anything is recorded, on both backends. A call without rows is fine; a width or a count of zero isn't.
+- *Claimed:* accuracy within the tests' limits, and the same bytes for a row alone, among others, and split. Nothing in bytes against the CPU, except the write-back from a given mix. A prototype with other orders and reciprocals isn't replayed.
+- *Sizes* are checked before anything is recorded, by checks that both backends share. A call has at least one row, and a stream count or width of zero is refused. There is no limit on streams.
 
-**On Metal.** `start` is a kernel that copies a row into each stream. `merge` is a kernel, then the norm. `enter` is five launches: the flat norm (a kernel of `base` that reads `T` and writes `f32`), the product, the mixes to `pre`, `post` and `comb`, the input, and the norm.
-`exit` is one. `step` is `exit` then `enter`, as one transaction: if `enter` fails, `exit` is taken back. The CPU checks both before it records either. A fused kernel comes later, once measured, and has to give the same bytes. `Plain` is `base`'s norm and addition. The mix is two buffers of the batch. Everything is
-checked before anything is recorded, with checks that the CPU shares, and a call that fails records nothing. Rows are independent: `ExactResidual` is claimed for both kinds
-once tests show it.
+**On Metal.** `start` copies a row into each stream. `enter` is five launches: the flat norm, the product, the mixes to `pre`, `post` and `comb` (a thread per row), the input, and the norm. `exit` is one. `step` is `exit` then `enter`, or neither if one fails, on every backend. `merge` is a launch and the norm. `Plain` is `base`'s norm and addition. Both kinds are `ExactResidual`.
+Fused kernels come later, with the same bytes: [microseconds](plans/21-microseconds.md).
 
-**Fixtures.** The public code gives every step's numbers for made-up rows, in `f32`; a script makes them, and they are compared within the limits. The same rows run twice, alone and together, and must be the same bytes. The flat norm, the product, the nested sums and the
-write-back also have MLX fixtures, for *Replay*, on the kind of GPU they come from.
+**The small GLM-5** (`tests/model.rs` of the Metal backend) has four layers: both kinds of attention, a dense layer and experts, in `f32` and `bf16`, unquantized and in 4 bits. Matrices have the type of activations, and what a family keeps in `f32` stays so.
 
-**The small GLM-5.** The tests of `arch-glm5` make a model of a few layers of each kind, with made-up weights. They become generic over the backend, and run on the CPU (as now) and on Metal (macOS), each with the same
-weights, plan, store and caches. Today's weights don't fit that: matrices become `bf16` for `bf16` activations (and quantized scales `f32` for `f32` ones), what a family keeps in `f32` stays so, and index keys and latents get an even width, so that their rows are whole words. `ExactOn` isn't claimed on Metal: `FeedForward`'s exact form isn't.
+| Compared | How |
+| ---- | ---- |
+| With the CPU | Logits of prompts, drafts and decoded tokens, in both profiles: within 1/10,000 of the largest in `f32`, 1/16 in `bf16` |
+| Prompts, cut anywhere | The same bytes as decoding, in *Native*. In *Replay*, up to 16 rows at once |
+| Several sequences, drafts, forks, checkpoints, growth past 256 rows | The same bytes as alone |
+| Experts: by the host, found by the GPU, or started early | The same bytes. The test checks that the GPU did find 4-bit ones, and that layers did start early |
+| A failed load, an unknown token | What comes after is as if they hadn't been |
 
-- *Compared with the public code and the CPU:* logits after a prompt, after decoded tokens, and after verified rows; every layer's activations where they differ, so that a mistake is found at its layer. Tolerance is per layer type, measured over seeds
-  before it is fixed, and a planted mistake in each family has to exceed it. Against the public code, the *set* of route ids is equal, with scores that have margins, and weights are compared by id, as its order isn't sorted. Against the CPU the same rule holds, with its margin at the cut-off. Against itself, on qualified paths, ids and their order are equal, even at a tie.
-- *Compared with itself, bytes:* a step of several sequences against each alone; decoding again after a restore; a rejected draft replayed; two forks; experts evicted and loaded again; the same steps on two queues.
-- *With `kv-contiguous`*, across a real growth of a slab, and in `bf16` and `f32`, with 4-bit and unquantized weights, stacked and not.
-- *Failures:* a failed expert load, a token that isn't in the vocabulary, a step that is cancelled between segments: no state changes, and the next step is as if it hadn't been.
-
-**Tests of the family.**
-
-- *Accuracy,* within the limits and, for *Replay*, bytes: the first streams; the flat norm at 16 to 16,384 values; mixes of 1 to 6 streams (as `gemv`'s cases change); the input sum, with terms that cancel so that its order and joins show; the write-back, the same; merges; the
-  balance at 1 to 20 rounds, large and small mixes, equal ones, and where `exp` saturates; whole `enter` and `exit` at `S = 4`, `D = 4096`. `bf16` and `f32`.
-- *Rows:* several rows against each alone; odd widths, where a write could reach a neighbour; an `exit` into other memory than it reads; `step` against `exit` and `enter`; a `step` whose `enter` fails, on a batch that already has work, which stays.
-- *Against the CPU* within tolerance. *Recorded commands* say what they read and write. *Planted mistakes* for each choice in the table.
+*Not shown:* Metal against the public code itself (the CPU is, in `f32`), each layer's activations, and which experts are picked.
 
 ### Piece 8: prompt chunks
 

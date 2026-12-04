@@ -15,6 +15,9 @@ use crate::{
     kernels::{Family, Kernel},
 };
 
+/// Streams whose matrix a thread has room for.
+const OWN: usize = 16;
+
 /// Records the first streams.
 fn start(
     backend: &Backend,
@@ -118,6 +121,7 @@ impl Residual<HyperConnections> for Backend {
     ) -> Result<Mix<Self>> {
         let layer = Layer::new(self, params)?;
         let rows = check_enter(params, weights, streams, input)?;
+        let rounds = constant(params.rounds)?;
         let (width, mixes) = (params.streams * params.hidden, params.mixes());
         let size = Size {
             rows,
@@ -139,7 +143,7 @@ impl Residual<HyperConnections> for Backend {
             unsafe {
                 layer.flatten(batch, rows, streams, &flat)?;
                 base::by_outputs(self, batch, Scalar::F32, views, size)?;
-                layer.weigh(batch, rows, weights, [&product, &pre, &post, &comb])?;
+                layer.weigh(batch, rows, rounds, weights, [&product, &pre, &post, &comb])?;
                 layer.collapse(batch, rows, [streams, &pre, &collapsed])?;
             }
             self.rms_norm(batch, &layer.norms(), &weights.norm, &collapsed, input)
@@ -273,12 +277,14 @@ impl<'a> Layer<'a> {
         &self,
         batch: &mut Batch,
         rows: usize,
+        rounds: i32,
         weights: &HyperWeights<Backend>,
         [mixes, pre, post, comb]: [&Buffer; 4],
     ) -> Result<()> {
-        let streams = self.params.streams.to_string();
+        let streams = self.params.streams;
+        let template = [streams.to_string(), (streams > OWN).to_string()];
         let launch = Launch {
-            kernel: Kernel::new(Family::Residual, "weigh", &[streams]),
+            kernel: Kernel::new(Family::Residual, "weigh", &template),
             grid: Grid::Threads([rows, 1, 1]),
             group: [rows.min(32), 1, 1],
         };
@@ -290,8 +296,8 @@ impl<'a> Layer<'a> {
             (view(post), Use::Write),
             (view(comb), Use::Write),
         ];
-        let arguments = Arguments::in_order(buffers, [constant(self.params.rounds)?])
-            .constant(7, self.params.mix_eps.to_ne_bytes());
+        let arguments =
+            Arguments::in_order(buffers, [rounds]).constant(7, self.params.mix_eps.to_ne_bytes());
         // SAFETY: as for this function.
         unsafe { base::launch(self.backend, batch, &launch, arguments) }
     }

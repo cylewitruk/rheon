@@ -15,9 +15,52 @@ template <typename T>
   out[stream * hidden + at.x] = x[size_t(at.z) * hidden + at.x];
 }
 
+// A row softmax of each row of a matrix, balanced by dividing columns, then rows and columns in turn.
+template <int S, typename Values>
+inline void balance(Values held, int rounds, float eps) {
+  for (int i = 0; i < S; i++) {
+    Values row = held + size_t(i) * S;
+    float top = -INFINITY;
+    for (int j = 0; j < S; j++) {
+      top = fmax(top, row[j]);
+    }
+    float total = 0;
+    for (int j = 0; j < S; j++) {
+      row[j] = metal::precise::exp(row[j] - top);
+      total = total + row[j];
+    }
+    for (int j = 0; j < S; j++) {
+      row[j] = row[j] / total + eps;
+    }
+  }
+  for (int round = 0; round == 0 || round < rounds; round++) {
+    for (int i = 0; round > 0 && i < S; i++) {
+      Values row = held + size_t(i) * S;
+      float sum = 0;
+      for (int j = 0; j < S; j++) {
+        sum = sum + row[j];
+      }
+      sum = sum + eps;
+      for (int j = 0; j < S; j++) {
+        row[j] = row[j] / sum;
+      }
+    }
+    for (int j = 0; j < S; j++) {
+      float sum = 0;
+      for (int i = 0; i < S; i++) {
+        sum = sum + held[size_t(i) * S + j];
+      }
+      sum = sum + eps;
+      for (int i = 0; i < S; i++) {
+        held[size_t(i) * S + j] = held[size_t(i) * S + j] / sum;
+      }
+    }
+  }
+}
+
 // What a row's mixes say: the weights that its streams are read with, those that a sublayer's output is written with, and the
-// matrix that mixes the streams. A thread per row.
-template <int S>
+// matrix that mixes the streams. A thread per row, which balances the matrix in its own memory, or, if that is too much, in place.
+template <int S, bool in_place>
 [[kernel]] void weigh(
     const device float* mixes [[buffer(0)]],
     const device float* base [[buffer(1)]],
@@ -28,60 +71,34 @@ template <int S>
     const constant int& rounds [[buffer(6)]],
     const constant float& eps [[buffer(7)]],
     uint row [[thread_position_in_grid]]) {
-  mixes += row * size_t((2 + S) * S);
+  constexpr size_t MATRIX = size_t(S) * S;
+  mixes += row * (2 * size_t(S) + MATRIX);
   pre += row * size_t(S);
   post += row * size_t(S);
-  comb += row * size_t(S * S);
-  auto mix = [&](int at, int part) {
+  comb += row * MATRIX;
+  auto mix = [&](size_t at, int part) {
     const float scaled = mixes[at] * scale[part];
     return scaled + base[at];
   };
   for (int s = 0; s < S; s++) {
     pre[s] = sigmoid(mix(s, 0)) + eps;
-    post[s] = 2 * sigmoid(mix(S + s, 1));
+    post[s] = 2 * sigmoid(mix(size_t(S) + s, 1));
   }
-
-  float held[S][S];
-  for (int i = 0; i < S; i++) {
-    float top = -INFINITY;
-    for (int j = 0; j < S; j++) {
-      held[i][j] = mix((2 + i) * S + j, 2);
-      top = fmax(top, held[i][j]);
-    }
-    float total = 0;
-    for (int j = 0; j < S; j++) {
-      held[i][j] = metal::precise::exp(held[i][j] - top);
-      total = total + held[i][j];
-    }
-    for (int j = 0; j < S; j++) {
-      held[i][j] = held[i][j] / total + eps;
+  float own[in_place ? 1 : MATRIX];
+  for (size_t at = 0; at < MATRIX; at++) {
+    const float value = mix(2 * size_t(S) + at, 2);
+    if (in_place) {
+      comb[at] = value;
+    } else {
+      own[at] = value;
     }
   }
-  for (int round = 0; round == 0 || round < rounds; round++) {
-    for (int i = 0; round > 0 && i < S; i++) {
-      float sum = 0;
-      for (int j = 0; j < S; j++) {
-        sum = sum + held[i][j];
-      }
-      sum = sum + eps;
-      for (int j = 0; j < S; j++) {
-        held[i][j] = held[i][j] / sum;
-      }
-    }
-    for (int j = 0; j < S; j++) {
-      float sum = 0;
-      for (int i = 0; i < S; i++) {
-        sum = sum + held[i][j];
-      }
-      sum = sum + eps;
-      for (int i = 0; i < S; i++) {
-        held[i][j] = held[i][j] / sum;
-      }
-    }
-  }
-  for (int i = 0; i < S; i++) {
-    for (int j = 0; j < S; j++) {
-      comb[i * S + j] = held[i][j];
+  if (in_place) {
+    balance<S>(comb, rounds, eps);
+  } else {
+    balance<S>(&own[0], rounds, eps);
+    for (size_t at = 0; at < MATRIX; at++) {
+      comb[at] = own[at];
     }
   }
 }
@@ -94,7 +111,7 @@ template <typename T, int S>
     device T* out [[buffer(2)]],
     const constant int& hidden [[buffer(3)]],
     uint2 at [[thread_position_in_grid]]) {
-  const device T* row = streams + at.y * size_t(S * hidden) + at.x;
+  const device T* row = streams + at.y * (size_t(S) * hidden) + at.x;
   pre += at.y * size_t(S);
   float sum = pre[0] * float(row[0]);
   for (int s = 1; s < S; s++) {
@@ -114,11 +131,11 @@ template <typename T, int S>
     device T* next [[buffer(4)]],
     const constant int& hidden [[buffer(5)]],
     uint3 at [[thread_position_in_grid]]) {
-  const size_t first = at.z * size_t(S * hidden) + at.x;
-  comb += at.z * size_t(S * S) + at.y;
+  const size_t first = at.z * (size_t(S) * hidden) + at.x;
+  comb += at.z * (size_t(S) * S) + at.y;
   float mixed = float(static_cast<T>(comb[0])) * float(streams[first]);
   for (int from = 1; from < S; from++) {
-    const float term = float(static_cast<T>(comb[from * S])) * float(streams[first + from * size_t(hidden)]);
+    const float term = float(static_cast<T>(comb[from * size_t(S)])) * float(streams[first + from * size_t(hidden)]);
     mixed = mixed + term;
   }
   const T weight = static_cast<T>(post[at.z * size_t(S) + at.y]);
@@ -133,7 +150,7 @@ template <typename T, int S>
     device T* out [[buffer(1)]],
     const constant int& hidden [[buffer(2)]],
     uint2 at [[thread_position_in_grid]]) {
-  const device T* row = streams + at.y * size_t(S * hidden) + at.x;
+  const device T* row = streams + at.y * (size_t(S) * hidden) + at.x;
   float sum = float(row[0]);
   for (int s = 1; s < S; s++) {
     sum = sum + float(row[s * size_t(hidden)]);

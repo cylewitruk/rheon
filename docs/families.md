@@ -35,7 +35,7 @@ Names are examples, from the public code. Variants of a family differ.
 | Attention and a recurrent part side by side | Falcon-H1 | Plans allow it; no model does it |
 | A norm before *and* after a part | Gemma 2 and 3 | Open: today a residual has one |
 | One stream | Most | Built on the CPU |
-| Several streams | DeepSeek-V4, GLM-5 | Built on the CPU. On Metal it's [piece 7](design.md#build-order) |
+| Several streams | DeepSeek-V4, GLM-5 | Built, on the CPU and on Metal |
 | **Feed-forward and experts** | | |
 | Gated, SiLU | Most | Built |
 | Gated, GELU | Gemma | Open |

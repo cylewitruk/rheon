@@ -142,7 +142,7 @@ fn round<B: Readable>(
 }
 
 /// Shapes: streams, their width, rounds, and the sizes of the mixes.
-const SHAPES: [(usize, usize, usize, f32); 9] = [
+const SHAPES: [(usize, usize, usize, f32); 11] = [
     (1, 5, 1, 1.0),
     (2, 1, 2, 1.0),
     (3, 8, 4, 2.0),
@@ -151,6 +151,9 @@ const SHAPES: [(usize, usize, usize, f32); 9] = [
     (4, 1024, 20, 1.0),
     (4, 1030, 3, 1.0),
     (6, 700, 5, 0.0),
+    // The most whose matrix a thread has, and more.
+    (16, 9, 4, 1.0),
+    (17, 9, 4, 1.0),
     // Where `exp` saturates.
     (3, 12, 20, 300.0),
 ];

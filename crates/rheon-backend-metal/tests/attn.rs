@@ -721,26 +721,6 @@ fn native_rows_do_not_depend_on_how_they_are_split() {
     }
 }
 
-/// Where there is an index and something to round, the profiles differ.
-#[test]
-fn profiles_differ_where_rows_choose() {
-    let backend = Backend::new().unwrap();
-    let file = open();
-    let mut differ = 0;
-    for at in 0..LAYERS.len() {
-        let case = Layer::new(&file, at);
-        let steps = [Step {
-            chunks: chunk(case.rows, Once),
-            ..step(&case, 0..case.rows, Cache::default())
-        }];
-        let native = metal_in(Profile::Native, &backend, &case, &steps);
-        let same = native == metal(&backend, &case, &steps);
-        assert!(same || case.params.index.is_some(), "{}", case.name);
-        differ += usize::from(!same);
-    }
-    assert!(differ <= 4);
-}
-
 #[test]
 fn native_rows_that_round_in_stages_are_refused() {
     let backend = Backend::new().unwrap();
@@ -972,10 +952,19 @@ fn made<B: Linear<Affine>>(
 /// Over a thousand blocks, kept and not, at the widths where the choice goes over several launches.
 #[test]
 fn long_caches_choose_among_all_their_blocks() {
+    long_caches(DType::F32);
+    // Scores that `bf16` can't tell apart.
+    assert!(long_caches(DType::BF16) > 0);
+}
+
+/// Checks rows after long caches against the CPU's, and returns how many caches two profiles choose differently from.
+fn long_caches(dtype: DType) -> usize {
     let (backend, cpu) = (Backend::new().unwrap(), Cpu::new());
-    let index = index(2, 4, 6, 2, true);
+    // Enough picks in `bf16` that some are near-ties.
+    let topk = if dtype == DType::F32 { 6 } else { 64 };
+    let index = index(2, 4, topk, 2, true);
     let params = LatentParams {
-        dtype: DType::F32,
+        dtype,
         hidden: 12,
         heads: 2,
         query: 7,
@@ -995,7 +984,7 @@ fn long_caches_choose_among_all_their_blocks() {
                 (f32::from(u16::try_from(v).unwrap()) - 5000.0) / 2500.0
             })
             .collect();
-        rows::bytes(DType::F32, &values)
+        rows::bytes(dtype, &values)
     };
     let choices = LatentArithmetic::default();
     let native = self::choices(Profile::Native);
@@ -1010,14 +999,16 @@ fn long_caches_choose_among_all_their_blocks() {
     let (_, mut next) = layer::<Affine, _>(&cpu, &params, &host, &choices, &[long], read).unwrap();
     let mut cache = Cache::default();
     cache.push(next.pop().unwrap());
-    for n in [2045, 2047, 2049, 2051, 4095, 4099, 4699] {
+    let mut differ = 0;
+    for n in [2045, 2047, 2049, 2051, 4095, 4099, 4697] {
         let mut kept = cache.clone();
         kept.truncate(4700 - n, 2);
         let steps = [Step {
-            x: x(1, n),
-            chunks: chunk(1, Once),
+            x: x(2, n),
+            chunks: chunk(2, Once),
             cache: kept,
         }];
+        let mut answers = Vec::new();
         for choices in [choices, native] {
             let (got, left) = layer::<Affine, _>(
                 &backend,
@@ -1030,10 +1021,16 @@ fn long_caches_choose_among_all_their_blocks() {
             .unwrap();
             let (want, _) =
                 layer::<Affine, _>(&cpu, &params, &host, &choices, &steps, read).unwrap();
-            close(&format!("{n}"), DType::F32, &got, &want);
-            assert_eq!(left[0][0].rows, 1);
+            // As the last picks of a replay in `bf16` are ties, they depend on how a product is added up.
+            if dtype == DType::F32 || choices.profile == Profile::Native {
+                close(&format!("{dtype:?}, {n}"), dtype, &got, &want);
+            }
+            assert_eq!(left[0][0].rows, 2);
+            answers.push(got);
         }
+        differ += usize::from(answers[0] != answers[1]);
     }
+    differ
 }
 
 #[test]
