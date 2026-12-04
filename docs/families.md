@@ -20,11 +20,11 @@ Names are examples, from the public code. Variants of a family differ.
 | Need | For example | In rheon |
 | ---- | ---- | ---- |
 | **Reading the past** | | |
-| Attention with shared key heads, and positions by rotation | Gemma, gpt-oss, Llama, MiniMax, Mistral, Nemotron, Qwen | [Step 2b](roadmap.md#order) |
+| Attention with shared key heads, and positions by rotation | Gemma, gpt-oss, Llama, MiniMax, Mistral, Nemotron, Qwen | Built on the CPU, for Llama |
 | A learned score beside those of the keys (a sink) | gpt-oss | Open |
-| A cache that several layers share | Gemma 3n | Open |
+| A cache that several layers share | Gemma 3n | States can be shared, on the CPU. No model does it |
 | Norms of queries and keys | Gemma 3, MiniMax-M2, Qwen3 | Open |
-| A window that slides, in some layers | Gemma 3, gpt-oss | Open |
+| A window that slides, in some layers | Gemma 3, gpt-oss | Built on the CPU. No model uses it |
 | Latent attention | DeepSeek-V3, GLM-5, Kimi K2 | Built, without positions |
 | Attention to keys that an index chooses | DeepSeek-V3.2, GLM-5, Mistral Large 4, MiniMax-M3 | Built, for one kind |
 | Recurrent layers: selective scans | Mamba, Mamba 2, Nemotron-H | Open |
@@ -35,7 +35,7 @@ Names are examples, from the public code. Variants of a family differ.
 | Attention and a recurrent part side by side | Falcon-H1 | Plans allow it; no model does it |
 | A norm before *and* after a part | Gemma 2 and 3 | Open: today a residual has one |
 | One stream | Most | Built on the CPU |
-| Several streams | DeepSeek-V4, GLM-5 | Built on the CPU |
+| Several streams | DeepSeek-V4, GLM-5 | Built, on the CPU and on Metal |
 | **Feed-forward and experts** | | |
 | Gated, SiLU | Most | Built |
 | Gated, GELU | Gemma | Open |
@@ -46,7 +46,7 @@ Names are examples, from the public code. Variants of a family differ.
 | Experts picked by sigmoid | DeepSeek-V3, GLM-5, MiniMax-M2 | Built |
 | Shared experts | DeepSeek, GLM-5, Kimi | Built |
 | **Around the layers** | | |
-| Embeddings that are also the head | Gemma, small Llama and Qwen | Step 2b |
+| Embeddings that are also the head | Gemma, small Llama and Qwen | Built on the CPU |
 | Scaled embeddings, squashed scores | Gemma | Open |
 | Inputs that go to every layer | Gemma 3n, Gemma 4 | Open: plans have no role for them |
 | Biases in products, other norms | gpt-oss, Nemotron | Open |

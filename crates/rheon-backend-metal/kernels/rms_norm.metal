@@ -111,3 +111,36 @@ template <typename T>
     }
   }
 }
+
+// A row's norm in `f32`, without weights: the sums of both kernels above, at their widths.
+template <typename T>
+[[kernel]] void rms_flat(
+    const device T* x [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    const constant float& eps [[buffer(2)]],
+    const constant uint& width [[buffer(3)]],
+    uint gid [[threadgroup_position_in_grid]],
+    uint lid [[thread_position_in_threadgroup]],
+    uint lsize [[threads_per_threadgroup]],
+    uint simd_lane_id [[thread_index_in_simdgroup]],
+    uint simd_group_id [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float inverse[1];
+  threadgroup float sums[32];
+
+  x += gid * size_t(width);
+  out += gid * size_t(width);
+
+  float acc = 0;
+  for (uint r = lid * N_READS; r < width; r += lsize * N_READS) {
+    for (uint i = r; i < min(r + N_READS, width); i++) {
+      float value = x[i];
+      acc += value * value;
+    }
+  }
+  finish_rms(acc, sums, inverse, eps, width, simd_lane_id, simd_group_id);
+  for (uint r = lid * N_READS; r < width; r += lsize * N_READS) {
+    for (uint i = r; i < min(r + N_READS, width); i++) {
+      out[i] = static_cast<float>(x[i]) * inverse[0];
+    }
+  }
+}

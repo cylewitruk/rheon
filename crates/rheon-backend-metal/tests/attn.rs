@@ -8,7 +8,7 @@ use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_metal::{Backend, Buffer, Matrix};
 use rheon_core::{
     Backend as _, BufferWriter as _, Completion as _, DType, Dense, DenseMatrix, DeviceBuffer as _,
-    Error, Frozen, QuantFormat, Queue as _, TensorDesc, TensorView,
+    Error, Frozen, Profile, QuantFormat, Queue as _, TensorDesc, TensorView,
     WeightArithmetic::{self, Rounded},
 };
 use rheon_layers_attn::{
@@ -401,8 +401,18 @@ fn chunk(rows: usize, rounding: Rounding) -> Vec<Chunk> {
 
 /// Runs steps on the GPU with the layer's own weights.
 fn metal(backend: &Backend, case: &Layer<'_>, steps: &[Step]) -> (Vec<u8>, Vec<[Held; 4]>) {
+    metal_in(Profile::Replay, backend, case, steps)
+}
+
+/// The same, as `profile` rounds.
+fn metal_in(
+    profile: Profile,
+    backend: &Backend,
+    case: &Layer<'_>,
+    steps: &[Step],
+) -> (Vec<u8>, Vec<[Held; 4]>) {
     let weights = case.weights(backend);
-    let choices = LatentArithmetic::default();
+    let choices = choices(profile);
     layer::<Affine, _>(
         backend,
         &case.params,
@@ -412,6 +422,13 @@ fn metal(backend: &Backend, case: &Layer<'_>, steps: &[Step]) -> (Vec<u8>, Vec<[
         Buffer::to_bytes,
     )
     .unwrap()
+}
+
+fn choices(profile: Profile) -> LatentArithmetic {
+    LatentArithmetic {
+        profile,
+        ..LatentArithmetic::default()
+    }
 }
 
 /// Rows of the layer's `x` after `cache`.
@@ -633,22 +650,26 @@ fn layers_agree_with_the_cpus() {
     for at in 0..LAYERS.len() {
         let case = Layer::new(&file, at);
         let chunks = [
-            chunk(case.rows, Once),
-            chunk(case.rows, Staged),
-            [chunk(2, Staged), chunk(case.rows - 2, Once)].concat(),
+            (Profile::Native, chunk(case.rows, Once)),
+            (Profile::Replay, chunk(case.rows, Once)),
+            (Profile::Replay, chunk(case.rows, Staged)),
+            (
+                Profile::Replay,
+                [chunk(2, Staged), chunk(case.rows - 2, Once)].concat(),
+            ),
         ];
-        for chunks in chunks {
-            let name = format!("{}, {chunks:?}", case.name);
+        for (profile, chunks) in chunks {
+            let name = format!("{}, {profile:?}, {chunks:?}", case.name);
             let steps = [Step {
                 chunks,
                 ..step(&case, 0..case.rows, Cache::default())
             }];
-            let (got, left) = metal(&backend, &case, &steps);
+            let (got, left) = metal_in(profile, &backend, &case, &steps);
             let (want, kept) = layer::<Affine, _>(
                 &cpu,
                 &case.params,
                 &case.weights(&cpu),
-                &LatentArithmetic::default(),
+                &choices(profile),
                 &steps,
                 rheon_backend_cpu::Buffer::to_bytes,
             )
@@ -658,6 +679,71 @@ fn layers_agree_with_the_cpus() {
                 close(&name, case.params.dtype, &got.bytes, &want.bytes);
             }
         }
+    }
+}
+
+/// Steps of any size, one sequence's and several's, whose rows round as seldom as they can.
+#[test]
+fn native_rows_do_not_depend_on_how_they_are_split() {
+    let backend = Backend::new().unwrap();
+    let file = open();
+    for at in 0..LAYERS.len() {
+        let case = Layer::new(&file, at);
+        let step = |rows: Range<usize>, cache: Cache| Step {
+            chunks: chunk(rows.len(), Once),
+            x: case.x(rows),
+            cache,
+        };
+        let run = |steps: &[Step]| metal_in(Profile::Native, &backend, &case, steps);
+        let (whole, left) = run(&[step(0..case.rows, Cache::default())]);
+        let row = whole.len() / case.rows;
+        for size in [1, 3] {
+            let mut cache = Cache::default();
+            let mut all = Vec::new();
+            for start in (0..case.rows).step_by(size) {
+                let rows = start..case.rows.min(start + size);
+                let (out, next) = run(&[step(rows, cache.clone())]);
+                all.extend(out);
+                cache.push(next.into_iter().next().unwrap());
+            }
+            assert_eq!(all, whole, "{}, {size}", case.name);
+            let mut once = Cache::default();
+            once.push(left[0].clone());
+            let widths = widths(&case.params);
+            assert_eq!(cache.rows(widths), once.rows(widths), "{}", case.name);
+        }
+        let (both, _) = run(&[
+            step(0..3, Cache::default()),
+            step(0..case.rows, Cache::default()),
+        ]);
+        assert_eq!(both[..3 * row], whole[..3 * row], "{}", case.name);
+        assert_eq!(both[3 * row..], whole, "{}", case.name);
+    }
+}
+
+#[test]
+fn native_rows_that_round_in_stages_are_refused() {
+    let backend = Backend::new().unwrap();
+    let file = open();
+    let case = Layer::new(&file, 0);
+    for chunks in [
+        chunk(case.rows, Staged),
+        [chunk(2, Once), chunk(case.rows - 2, Staged)].concat(),
+    ] {
+        let steps = [Step {
+            chunks,
+            ..step(&case, 0..case.rows, Cache::default())
+        }];
+        let weights = case.weights(&backend);
+        let got = layer::<Affine, _>(
+            &backend,
+            &case.params,
+            &weights,
+            &choices(Profile::Native),
+            &steps,
+            Buffer::to_bytes,
+        );
+        assert_matches!(got, Err(Error::InvalidConfig(_)));
     }
 }
 
@@ -785,14 +871,18 @@ fn any_width_works() {
             let values = (0..count).map(|i| u8::try_from((i * step + count) % 197).unwrap());
             values.map(|v| (f32::from(v) - 98.0) / scale).collect()
         };
-        for rounding in [Once, Staged] {
+        for (profile, rounding) in [
+            (Profile::Native, Once),
+            (Profile::Replay, Once),
+            (Profile::Replay, Staged),
+        ] {
             let rows = 11;
             let steps = [Step {
                 x: rows::bytes(dtype, &values(rows * 12, 29, 60.0)),
                 chunks: chunk(rows, rounding),
                 cache: Cache::default(),
             }];
-            let choices = LatentArithmetic::default();
+            let choices = choices(profile);
             let weights = made(&backend, &params, values);
             let (got, left) = layer::<Affine, _>(
                 &backend,
@@ -807,7 +897,7 @@ fn any_width_works() {
             let read = rheon_backend_cpu::Buffer::to_bytes;
             let (want, kept) =
                 layer::<Affine, _>(&cpu, &params, &weights, &choices, &steps, read).unwrap();
-            let name = format!("{latent}, {rounding:?}");
+            let name = format!("{latent}, {profile:?}, {rounding:?}");
             close(&name, dtype, &got, &want);
             for (got, want) in left[0].iter().zip(&kept[0]).filter(|(got, _)| got.rows > 0) {
                 close(&name, dtype, &got.bytes, &want.bytes);
@@ -862,10 +952,19 @@ fn made<B: Linear<Affine>>(
 /// Over a thousand blocks, kept and not, at the widths where the choice goes over several launches.
 #[test]
 fn long_caches_choose_among_all_their_blocks() {
+    long_caches(DType::F32);
+    // Scores that `bf16` can't tell apart.
+    assert!(long_caches(DType::BF16) > 0);
+}
+
+/// Checks rows after long caches against the CPU's, and returns how many caches two profiles choose differently from.
+fn long_caches(dtype: DType) -> usize {
     let (backend, cpu) = (Backend::new().unwrap(), Cpu::new());
-    let index = index(2, 4, 6, 2, true);
+    // Enough picks in `bf16` that some are near-ties.
+    let topk = if dtype == DType::F32 { 6 } else { 64 };
+    let index = index(2, 4, topk, 2, true);
     let params = LatentParams {
-        dtype: DType::F32,
+        dtype,
         hidden: 12,
         heads: 2,
         query: 7,
@@ -885,9 +984,10 @@ fn long_caches_choose_among_all_their_blocks() {
                 (f32::from(u16::try_from(v).unwrap()) - 5000.0) / 2500.0
             })
             .collect();
-        rows::bytes(DType::F32, &values)
+        rows::bytes(dtype, &values)
     };
     let choices = LatentArithmetic::default();
+    let native = self::choices(Profile::Native);
     let (weights, host) = (made(&backend, &params, values), made(&cpu, &params, values));
     // The cache of 4700 positions, made on the CPU.
     let long = Step {
@@ -899,27 +999,38 @@ fn long_caches_choose_among_all_their_blocks() {
     let (_, mut next) = layer::<Affine, _>(&cpu, &params, &host, &choices, &[long], read).unwrap();
     let mut cache = Cache::default();
     cache.push(next.pop().unwrap());
-    for n in [2045, 2047, 2049, 2051, 4095, 4099, 4699] {
+    let mut differ = 0;
+    for n in [2045, 2047, 2049, 2051, 4095, 4099, 4697] {
         let mut kept = cache.clone();
         kept.truncate(4700 - n, 2);
         let steps = [Step {
-            x: x(1, n),
-            chunks: chunk(1, Once),
+            x: x(2, n),
+            chunks: chunk(2, Once),
             cache: kept,
         }];
-        let (got, left) = layer::<Affine, _>(
-            &backend,
-            &params,
-            &weights,
-            &choices,
-            &steps,
-            Buffer::to_bytes,
-        )
-        .unwrap();
-        let (want, _) = layer::<Affine, _>(&cpu, &params, &host, &choices, &steps, read).unwrap();
-        close(&format!("{n}"), DType::F32, &got, &want);
-        assert_eq!(left[0][0].rows, 1);
+        let mut answers = Vec::new();
+        for choices in [choices, native] {
+            let (got, left) = layer::<Affine, _>(
+                &backend,
+                &params,
+                &weights,
+                &choices,
+                &steps,
+                Buffer::to_bytes,
+            )
+            .unwrap();
+            let (want, _) =
+                layer::<Affine, _>(&cpu, &params, &host, &choices, &steps, read).unwrap();
+            // As the last picks of a replay in `bf16` are ties, they depend on how a product is added up.
+            if dtype == DType::F32 || choices.profile == Profile::Native {
+                close(&format!("{dtype:?}, {n}"), dtype, &got, &want);
+            }
+            assert_eq!(left[0][0].rows, 2);
+            answers.push(got);
+        }
+        differ += usize::from(answers[0] != answers[1]);
     }
+    differ
 }
 
 #[test]

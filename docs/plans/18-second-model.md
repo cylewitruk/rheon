@@ -267,6 +267,8 @@ Planted mistakes: a head off by one, keys of the wrong group, positions from zer
 
 ## Order
 
+**Steps 1 to 4 are done,** on the CPU. 5 and 6 are open.
+
 | | What | Shown by |
 | ---- | ---- | ---- |
 | 1 | `rheon-settings`; Llama's config | Their settings |

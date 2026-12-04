@@ -44,6 +44,8 @@ mod moe;
 mod order;
 mod queue;
 mod ready;
+#[cfg(feature = "residual")]
+mod residual;
 #[cfg(all(feature = "moe", feature = "quant-mlx"))]
 mod routed;
 #[cfg(feature = "ssm")]

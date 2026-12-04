@@ -115,7 +115,7 @@ Not tried yet:
 | ---- | ---- | ---- |
 | Less zeroing | Scratch only, where its launches write all of it | No |
 | Commands used again | Encoded once as indirect commands, with new tables | No |
-| Finding experts on the GPU | The table has all 288 experts, and the kernel reads the route: no stop between router and experts | No, if all are loaded |
+| Finding experts on the GPU | **Built:** [plan 20](20-experts-on-the-gpu.md) | No |
 | Wait on an event | A shared event wakes the caller. The handler still tells of failure, and ends grants and leases | No |
 | Other layouts of packed weights (B) | Rows of an expert interleaved, so that a tile reads memory in order | Maybe |
 

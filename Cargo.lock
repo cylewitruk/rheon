@@ -501,6 +501,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
+ "rheon-arch-glm5",
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
@@ -508,9 +509,11 @@ dependencies = [
  "rheon-layers-base",
  "rheon-layers-ffn",
  "rheon-layers-moe",
+ "rheon-layers-residual",
  "rheon-layers-ssm",
  "rheon-quant-mlx",
  "rheon-weights-safetensors",
+ "serde_json",
 ]
 
 [[package]]

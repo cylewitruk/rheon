@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use rheon_core::{Backend, DType, DeviceBuffer, Result, TensorDesc, ir::Mix};
+use rheon_core::{Backend, Batch as _, DType, DeviceBuffer, Error, Result, TensorDesc, ir::Mix};
 
 /// A kind of residual.
 pub trait ResidualKind: 'static {
@@ -37,12 +37,10 @@ pub trait Streams: fmt::Debug + Send + Sync + 'static {
         TensorDesc::new(self.dtype(), [n, self.count(), self.hidden()])
     }
 
-    /// Rows whose streams `buffer` holds. Fails unless they fill it.
+    /// Rows whose streams `buffer` holds. Fails unless they fill it and there is at least one.
     fn stream_rows(&self, buffer: &impl DeviceBuffer) -> Result<usize> {
-        let row = self.streams(1).checked_byte_len().unwrap_or(0);
-        let rows = buffer.byte_len().checked_div(row).unwrap_or(0);
-        self.streams(rows).check_bytes(buffer.byte_len())?;
-        Ok(rows)
+        let width = self.count().checked_mul(self.hidden()).unwrap_or(0);
+        TensorDesc::count_rows(self.dtype(), width, buffer.byte_len())
     }
 }
 
@@ -167,6 +165,67 @@ impl ResidualKind for HyperConnections {
     type Weights<B: Backend> = HyperWeights<B>;
 }
 
+/// Checks the sizes of a [`Residual::start`] call, before anything is encoded. Returns the number of rows.
+pub fn check_start<D: DeviceBuffer>(params: &impl Streams, x: &D, streams: &D) -> Result<usize> {
+    let rows = params.stream_rows(streams)?;
+    params.rows(rows).check_bytes(x.byte_len())?;
+    Ok(rows)
+}
+
+/// Checks the sizes of a [`Residual::merge`] call, or of a [`Plain`] one's [`enter`](Residual::enter), before anything is encoded.
+/// Returns the number of rows.
+pub fn check_merge<D: DeviceBuffer>(
+    params: &impl Streams,
+    norm: &D,
+    streams: &D,
+    out: &D,
+) -> Result<usize> {
+    TensorDesc::new(DType::F32, [params.hidden()]).check_bytes(norm.byte_len())?;
+    check_start(params, out, streams)
+}
+
+/// Checks the sizes of a [`HyperConnections`] call of [`Residual::enter`], before anything is encoded. Returns the number of rows.
+pub fn check_enter<B: Backend>(
+    params: &HyperParams,
+    weights: &HyperWeights<B>,
+    streams: &B::Buffer,
+    input: &B::Buffer,
+) -> Result<usize> {
+    let rows = check_merge(params, &weights.norm, streams, input)?;
+    let (hidden, count) = (params.hidden, params.streams);
+    // A row's streams fit, so there are far fewer than fit a number.
+    for (buffer, shape) in [
+        (&weights.mix, &[2 + count, count, count, hidden][..]),
+        (&weights.base, &[2 + count, count]),
+        (&weights.scale, &[3]),
+    ] {
+        TensorDesc::new(DType::F32, shape).check_bytes(buffer.byte_len())?;
+    }
+    Ok(rows)
+}
+
+/// Checks the sizes of a [`HyperConnections`] call of [`Residual::exit`], before anything is encoded. Returns the number of rows, and
+/// the mix's write-back weights and matrices.
+pub fn check_exit<'a, B: Backend>(
+    params: &HyperParams,
+    streams: &B::Buffer,
+    output: &B::Buffer,
+    mix: &'a Mix<B>,
+    next: &B::Buffer,
+) -> Result<(usize, [&'a B::Buffer; 2])> {
+    let rows = check_start(params, output, streams)?;
+    params.streams(rows).check_bytes(next.byte_len())?;
+    let Mix::Buffers(mix) = mix else {
+        return Err(Error::Shape("a hyper-connection needs its mix".into()));
+    };
+    let [post, comb] = &mix[..] else {
+        return Err(Error::Shape("a mix is its post and comb buffers".into()));
+    };
+    params.post(rows).check_bytes(post.byte_len())?;
+    params.comb(rows).check_bytes(comb.byte_len())?;
+    Ok((rows, [post, comb]))
+}
+
 /// Residuals of kind `K`.
 pub trait Residual<K: ResidualKind>: Backend {
     /// Encodes the first streams: every stream of a row starts as that row of `x`.
@@ -199,8 +258,8 @@ pub trait Residual<K: ResidualKind>: Backend {
         next: &mut Self::Buffer,
     ) -> Result<()>;
 
-    /// [`exit`](Self::exit) of one sublayer, then [`enter`](Self::enter) of the next, with its `weights`. Backends
-    /// override it with a fused kernel with the same bits.
+    /// [`exit`](Self::exit) of one sublayer, then [`enter`](Self::enter) of the next, with its `weights`, or neither if one fails.
+    /// Backends override it with a fused kernel with the same bits.
     #[expect(clippy::too_many_arguments, reason = "the operands of two operations")]
     fn step(
         &self,
@@ -213,8 +272,10 @@ pub trait Residual<K: ResidualKind>: Backend {
         next: &mut Self::Buffer,
         input: &mut Self::Buffer,
     ) -> Result<Mix<Self>> {
-        self.exit(batch, params, streams, output, mix, next)?;
-        self.enter(batch, params, weights, next, input)
+        batch.atomically(|batch| {
+            self.exit(batch, params, streams, output, mix, next)?;
+            self.enter(batch, params, weights, next, input)
+        })
     }
 
     /// Encodes the merged and normalized rows, with the `f32` weight of the norm that the architecture selects.

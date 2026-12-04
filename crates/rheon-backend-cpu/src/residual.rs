@@ -1,10 +1,10 @@
 //! Residuals.
 
-use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _, ir::Mix};
+use rheon_core::{Error, Result, ir::Mix};
 use rheon_layers_base::Add as _;
 use rheon_layers_residual::{
     ExactResidual, HyperConnections, HyperParams, HyperWeights, Plain, PlainParams, PlainWeights,
-    Residual, Streams,
+    Residual, Streams, check_enter, check_exit, check_merge, check_start,
 };
 
 use crate::{
@@ -228,15 +228,9 @@ impl Expand {
     }
 }
 
-/// Checks that `buffer` holds `len` values of `f32`.
-fn check_f32s(buffer: &Buffer, len: usize) -> Result<()> {
-    TensorDesc::new(DType::F32, [len]).check_bytes(buffer.byte_len())
-}
-
 fn start(batch: &mut Batch, params: &impl Streams, x: &Buffer, streams: &Buffer) -> Result<()> {
     let t = Element::new(params.dtype())?;
-    let rows = t.rows(x, params.hidden())?;
-    params.streams(rows).check_bytes(streams.byte_len())?;
+    check_start(params, x, streams)?;
     batch.run(Command::Residual(Op::Start {
         t,
         hidden: params.hidden(),
@@ -282,8 +276,7 @@ impl Residual<Plain> for Backend {
         let Mix::Unit = mix else {
             return Err(Error::Shape("a plain residual has no mix".into()));
         };
-        let rows = params.rows(params.stream_rows(streams)?);
-        rows.check_bytes(output.byte_len())?;
+        check_start(params, output, streams)?;
         self.add(batch, params.dtype, streams, output, next)
     }
 
@@ -296,11 +289,7 @@ impl Residual<Plain> for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
-        t.rows(streams, params.hidden)?;
-        params
-            .rows(params.stream_rows(streams)?)
-            .check_bytes(out.byte_len())?;
-        check_f32s(norm, params.hidden)?;
+        check_merge(params, norm, streams, out)?;
         batch.run(Command::Residual(Op::Norm {
             t,
             eps: params.norm_eps,
@@ -335,15 +324,7 @@ impl Residual<HyperConnections> for Backend {
         input: &mut Buffer,
     ) -> Result<Mix<Self>> {
         let t = Element::new(params.dtype)?;
-        let rows = t.rows(streams, params.streams * params.hidden)?;
-        params.rows(rows).check_bytes(input.byte_len())?;
-        check_f32s(&weights.norm, params.hidden)?;
-        check_f32s(
-            &weights.mix,
-            params.mixes() * params.streams * params.hidden,
-        )?;
-        check_f32s(&weights.base, params.mixes())?;
-        check_f32s(&weights.scale, 3)?;
+        let rows = check_enter(params, weights, streams, input)?;
         let post = rheon_core::Backend::alloc(self, &params.post(rows))?;
         let comb = rheon_core::Backend::alloc(self, &params.comb(rows))?;
         batch.run(Command::Residual(Op::Split(Split {
@@ -371,17 +352,7 @@ impl Residual<HyperConnections> for Backend {
         next: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
-        let rows = t.rows(streams, params.streams * params.hidden)?;
-        params.rows(rows).check_bytes(output.byte_len())?;
-        params.streams(rows).check_bytes(next.byte_len())?;
-        let Mix::Buffers(mix) = mix else {
-            return Err(Error::Shape("a hyper-connection needs its mix".into()));
-        };
-        let [post, comb] = &mix[..] else {
-            return Err(Error::Shape("a mix is its post and comb buffers".into()));
-        };
-        params.post(rows).check_bytes(post.byte_len())?;
-        params.comb(rows).check_bytes(comb.byte_len())?;
+        let (_, [post, comb]) = check_exit(params, streams, output, mix, next)?;
         batch.run(Command::Residual(Op::Expand(Expand {
             t,
             params: *params,
@@ -403,9 +374,7 @@ impl Residual<HyperConnections> for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
-        let rows = t.rows(streams, params.streams * params.hidden)?;
-        params.rows(rows).check_bytes(out.byte_len())?;
-        check_f32s(norm, params.hidden)?;
+        check_merge(params, norm, streams, out)?;
         batch.run(Command::Residual(Op::Merge {
             t,
             params: *params,

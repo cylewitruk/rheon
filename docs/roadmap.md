@@ -1,6 +1,6 @@
 # rheon: roadmap
 
-What comes next, in order. [design.md](design.md) has the details, and its [phases](design.md#phases) have the gates that decide when a step is done.
+What comes next, in order. **[Status](status.md) says what is done, in progress and dropped.** [design.md](design.md) has the details, and its [phases](design.md#phases) have the gates that decide when a step is done.
 Numbers like (3) point to the [ideas](#ideas) at the end.
 
 ## How the order was chosen

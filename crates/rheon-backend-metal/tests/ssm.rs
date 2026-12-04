@@ -7,8 +7,8 @@ use std::{assert_matches, ops::Range};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_metal::{Backend, Buffer, Matrix};
 use rheon_core::{
-    Backend as _, Completion as _, DType, Dense, DenseMatrix, Error, QuantFormat, Queue as _,
-    TensorDesc, TensorView,
+    Backend as _, Completion as _, DType, Dense, DenseMatrix, Error, Profile, QuantFormat,
+    Queue as _, TensorDesc, TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
 use rheon_layers_base::Linear;
@@ -218,8 +218,25 @@ fn metal(
     case: &Case<'_>,
     sequences: &[(Vec<u8>, Memory)],
 ) -> (Vec<u8>, Vec<Memory>) {
+    metal_in(Profile::Replay, backend, case, sequences)
+}
+
+fn choices(profile: Profile) -> DeltaArithmetic {
+    DeltaArithmetic {
+        profile,
+        ..DeltaArithmetic::default()
+    }
+}
+
+/// The same, as `profile` rounds.
+fn metal_in(
+    profile: Profile,
+    backend: &Backend,
+    case: &Case<'_>,
+    sequences: &[(Vec<u8>, Memory)],
+) -> (Vec<u8>, Vec<Memory>) {
     let weights = case.weights(backend);
-    let choices = DeltaArithmetic::default();
+    let choices = choices(profile);
     layer::<Affine, _>(
         backend,
         &case.params,
@@ -305,20 +322,76 @@ fn layers_agree_with_the_cpus() {
     let file = open();
     for at in 0..CASES.len() {
         let case = Case::new(&file, at);
-        let sequences = [(case.x(0..case.rows), case.start())];
-        let (got, left) = metal(&backend, &case, &sequences);
-        let (want, kept) = layer::<Affine, _>(
+        for profile in [Profile::Replay, Profile::Native] {
+            // The state after every row.
+            for rows in 1..=case.rows {
+                let sequences = [(case.x(0..rows), case.start())];
+                let (got, left) = metal_in(profile, &backend, &case, &sequences);
+                let (want, kept) = layer::<Affine, _>(
+                    &cpu,
+                    &case.params,
+                    &case.weights(&cpu),
+                    &choices(profile),
+                    &sequences,
+                    rheon_backend_cpu::Buffer::to_bytes,
+                )
+                .unwrap();
+                let name = format!("{}, {profile:?}, {rows}", case.name);
+                close(&name, case.params.dtype, &got, &want);
+                close(&name, DType::F32, &left[0].state, &kept[0].state);
+            }
+        }
+    }
+}
+
+/// Unit vectors that aren't rounded: the state is nearer the CPU's than rounding them would allow. Rows may be split anywhere.
+#[test]
+fn native_layers_keep_their_unit_vectors() {
+    let (backend, cpu) = (Backend::new().unwrap(), Cpu::new());
+    let file = open();
+    let mut differ = 0;
+    for at in 0..CASES.len() {
+        let case = Case::new(&file, at);
+        let run = |profile, sequence| metal_in(profile, &backend, &case, &[sequence]);
+        // One row, so that the recurrence is of the same things on both.
+        let first = (case.x(0..1), case.start());
+        let (_, left) = run(Profile::Native, first.clone());
+        let (_, rounded) = run(Profile::Replay, first.clone());
+        let (_, kept) = layer::<Affine, _>(
             &cpu,
             &case.params,
             &case.weights(&cpu),
-            &DeltaArithmetic::default(),
-            &sequences,
+            &choices(Profile::Native),
+            &[first],
             rheon_backend_cpu::Buffer::to_bytes,
         )
         .unwrap();
-        close(case.name, case.params.dtype, &got, &want);
-        close(case.name, DType::F32, &left[0].state, &kept[0].state);
+        let far = |state: &[u8]| {
+            let (got, want) = (
+                floats(DType::F32, state),
+                floats(DType::F32, &kept[0].state),
+            );
+            let far = got.iter().zip(&want).map(|(g, w)| (g - w).abs());
+            far.fold(0.0_f32, f32::max)
+        };
+        if case.params.dtype == DType::F32 {
+            assert_eq!(left, rounded, "{}", case.name);
+        } else {
+            let (native, rounded) = (far(&left[0].state), far(&rounded[0].state));
+            assert!(4.0 * native < rounded, "{}: {native} {rounded}", case.name);
+            differ += 1;
+        }
+        let (whole, end) = run(Profile::Native, (case.x(0..case.rows), case.start()));
+        let mut memory = case.start();
+        let mut rows = Vec::new();
+        for row in 0..case.rows {
+            let (out, next) = run(Profile::Native, (case.x(row..row + 1), memory));
+            rows.extend(out);
+            memory = next.into_iter().next().unwrap();
+        }
+        assert_eq!((rows, memory), (whole, end[0].clone()), "{}", case.name);
     }
+    assert!(differ > 1);
 }
 
 #[track_caller]

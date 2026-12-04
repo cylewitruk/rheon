@@ -15,14 +15,14 @@ template <typename T>
   out[(size_t(at.y) * size.z + at.z) * width + at.x] = x[from];
 }
 
-// Values times a scale that is rounded to `T`.
-template <typename T>
+// Values times a scale, both rounded to `U`.
+template <typename T, typename U>
 [[kernel]] void scaled(
     const device T* x [[buffer(0)]],
-    device T* out [[buffer(1)]],
+    device U* out [[buffer(1)]],
     const constant float& scale [[buffer(2)]],
     uint at [[thread_position_in_grid]]) {
-  out[at] = static_cast<T>(float(x[at]) * float(static_cast<T>(scale)));
+  out[at] = static_cast<U>(float(x[at]) * float(static_cast<U>(scale)));
 }
 
 // A sum over a threadgroup, in the order of its SIMD groups.
@@ -146,6 +146,36 @@ template <typename T>
       sum = static_cast<T>(simd_shuffle(mine, ushort(j)) + float(sum));
     }
     total = sum;
+  }
+  if (lane == 0) {
+    out[block] = total;
+  }
+}
+
+// A block's score in `f32`: its heads' products with the query, scaled, none below zero, weighted and added in order. A product's
+// terms are added by 32 lanes, and then over them. A threadgroup of one SIMD group per block.
+template <typename T>
+[[kernel]] void native_scores(
+    const device T* queries [[buffer(0)]],
+    const device T* pooled [[buffer(1)]],
+    const device float* weights [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    const constant int& heads [[buffer(4)]],
+    const constant int& dim [[buffer(5)]],
+    const constant float& scale [[buffer(6)]],
+    uint block [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const device T* key = pooled + block * size_t(dim);
+  float total = 0;
+  for (int head = 0; head < heads; head++) {
+    const device T* query = queries + head * size_t(dim);
+    float score = 0;
+    for (int i = int(lane); i < dim; i += 32) {
+      score = fma(float(query[i]), float(key[i]), score);
+    }
+    score = maximum(simd_sum(score) * scale, 0);
+    const float term = weights[head] * score;
+    total = total + term;
   }
   if (lane == 0) {
     out[block] = total;
