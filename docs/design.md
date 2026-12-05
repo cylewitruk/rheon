@@ -224,7 +224,7 @@ All crates are named `rheon-*`. The `rheon` facade re-exports them behind cargo 
 | Layer | Crates | Notes |
 | ---- | ---- | ---- |
 | Core | `core` (dtypes, tensor descriptors, errors, block-level step IR and its value types, backend, store, sequence, architecture and capability traits), `plan` (plan passes only) | No heavy dependencies and no op families. The IR lives in core because `Architecture::plan` returns it |
-| Backends | `backend-cpu` (reference and tests), `backend-metal` (objc2-metal, vendored MLX kernels plus our own fused kernels, `MTLSharedEvent`; see [Metal backend](#metal-backend)), `backend-cuda` (cudarc; Phase 6) | No `backend-mlx`: MLX's runtime stays out of rheon |
+| Backends | `backend-cpu` (reference and tests), `backend-metal` (objc2-metal, vendored MLX kernels plus our own fused kernels, `MTLSharedEvent`; see [Metal backend](#metal-backend)), `backend-cuda` (cudarc; [plan 25](plans/25-cuda.md)), `queue` (what GPU queues share apart from encoding: the worker, in-order resolution, access to memory) | No `backend-mlx`: MLX's runtime stays out of rheon |
 | Quantization | `quant-mlx` (affine, mxfp), `quant-gguf`, `quant-nvfp4` | |
 | Weights | `weights-safetensors` (read or memory-mapped with memmap2), `weights-gguf`, `repack` (aligned expert records) | |
 | Layers | `layers-base` (matrices, embedding, norms), `layers-attn` (GQA, MLA, DSA), `layers-ssm` (KDA, GDN, Mamba), `layers-ffn` (dense feed-forward), `layers-moe` (router variants, experts, combine), `layers-residual` (plain residuals, hyper-connections), `layers-mtp` | Op-family traits and their default compositions. See [Layer and model crates](#layer-and-model-crates) |

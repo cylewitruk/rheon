@@ -10,13 +10,13 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLBuffer, MTLDevice as _, MTLResource as _, MTLResourceOptions};
 use rheon_core::{DType, Error, Result, TensorDesc, host::Reach};
 
-use crate::{
-    Backend,
+use rheon_queue::{
     access::{self, Access, Claim, Use, User},
-    byte_len,
     freed::Freed,
-    ready::Ready,
+    grant::Claimed,
 };
+
+use crate::{Backend, byte_len, ready::Ready};
 
 /// What Metal copies, and binds, whole.
 pub const WORD: usize = 4;
@@ -486,97 +486,22 @@ impl Drop for Held<'_> {
 }
 
 /// A use of an allocation, held until it has ended: a queue's, when the GPU has finished.
-#[derive(Debug)]
-pub struct Grant {
-    allocation: Arc<Allocation>,
-    claim: Claim,
-}
-
-impl Grant {
-    /// Waits until `user` can use the allocations, each once, with its use. Those of a memory are taken at once, and memories in order.
-    pub fn all(user: User, wanted: Vec<(Arc<Allocation>, Use)>) -> Vec<Self> {
-        Wanted::new(user, wanted).grant()
-    }
-
-    /// Waits until `user` can use `allocation` with `mode`.
-    pub fn one(user: User, allocation: Arc<Allocation>, mode: Use) -> Self {
-        let claim = allocation.claim(user, mode);
-        allocation.memory.access.begin(slice::from_ref(&claim));
-        Self { allocation, claim }
-    }
-
-    /// The allocation.
-    pub const fn allocation(&self) -> &Arc<Allocation> {
-        &self.allocation
-    }
-}
-
-impl Drop for Grant {
-    fn drop(&mut self) {
-        self.allocation.memory.access.end(&self.claim);
-    }
-}
+pub type Grant = rheon_queue::grant::Grant<Allocation>;
 
 /// Uses of allocations, set out before they are granted, so that granting only waits for them.
-#[derive(Debug)]
-pub struct Wanted {
-    /// Each allocation, in order of memories.
-    allocations: Vec<Arc<Allocation>>,
-    /// The use of each, in the same order.
-    claims: Vec<Claim>,
-    /// Where the uses of each memory end.
-    ends: Vec<usize>,
-    /// Room for the grants.
-    grants: Vec<Grant>,
-}
+pub type Wanted = rheon_queue::grant::Wanted<Allocation>;
 
-impl Wanted {
-    /// `user`'s use of each allocation, which is there once.
-    pub fn new(user: User, mut allocations: Vec<(Arc<Allocation>, Use)>) -> Self {
-        allocations.sort_by_key(|(allocation, _)| allocation.memory_id());
-        let claims = allocations
-            .iter()
-            .map(|(allocation, mode)| allocation.claim(user, *mode))
-            .collect();
-        let mut ends: Vec<_> = (1..allocations.len())
-            .filter(|&at| allocations[at - 1].0.memory_id() != allocations[at].0.memory_id())
-            .collect();
-        if !allocations.is_empty() {
-            ends.push(allocations.len());
-        }
-        Self {
-            grants: Vec::with_capacity(allocations.len()),
-            allocations: allocations
-                .into_iter()
-                .map(|(allocation, _)| allocation)
-                .collect(),
-            claims,
-            ends,
-        }
+impl Claimed for Allocation {
+    fn memory_id(&self) -> u64 {
+        Self::memory_id(self)
     }
 
-    /// Waits until each use can begin. Those of a memory are taken at once, and memories in order.
-    pub fn grant(self) -> Vec<Grant> {
-        let Self {
-            allocations,
-            claims,
-            ends,
-            mut grants,
-        } = self;
-        let (mut allocations, mut start) = (allocations.into_iter(), 0);
-        for end in ends {
-            let of_one = &claims[start..end];
-            allocations.as_slice()[0].memory.access.begin(of_one);
-            // Held at once, so that an unwind ends what has begun.
-            let of_one = allocations.by_ref().zip(of_one.iter().cloned());
-            grants.extend(
-                of_one
-                    .take(end - start)
-                    .map(|(allocation, claim)| Grant { allocation, claim }),
-            );
-            start = end;
-        }
-        grants
+    fn claim(&self, user: User, mode: Use) -> Claim {
+        Self::claim(self, user, mode)
+    }
+
+    fn access(&self) -> &Access {
+        &self.memory.access
     }
 }
 
@@ -627,7 +552,7 @@ pub struct Reserved(Grant);
 impl Reserved {
     /// Where its bytes are, and how many: writable while this lives, by whoever it is given to.
     pub fn bytes(&self) -> (ptr::NonNull<u8>, usize) {
-        let allocation = &self.0.allocation;
+        let allocation = self.0.held();
         (allocation.contents(), allocation.len)
     }
 }

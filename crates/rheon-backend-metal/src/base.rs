@@ -1229,6 +1229,7 @@ mod tests {
 
     use rheon_core::{Backend as _, Completion as _, Dense, Queue as _, WeightArithmetic::Stored};
     use rheon_layers_base::{Add as _, Embedding, Linear, NormParams, RmsNorm as _};
+    use rheon_queue::worker::HostCheck as _;
 
     use crate::buffer;
 

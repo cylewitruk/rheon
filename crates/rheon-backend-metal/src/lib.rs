@@ -15,7 +15,6 @@
 
 #![cfg(target_os = "macos")]
 
-mod access;
 #[cfg(feature = "attn")]
 mod attn;
 #[cfg(feature = "base")]
@@ -30,7 +29,6 @@ mod barrier;
 mod dispatch;
 #[cfg(feature = "ffn")]
 mod ffn;
-mod freed;
 #[cfg(feature = "attn")]
 mod gemm;
 #[cfg(all(test, feature = "attn"))]
@@ -42,7 +40,6 @@ mod kernels;
 mod memory;
 #[cfg(feature = "moe")]
 mod moe;
-mod order;
 mod queue;
 mod ready;
 #[cfg(feature = "residual")]
@@ -51,23 +48,22 @@ mod residual;
 mod routed;
 #[cfg(feature = "ssm")]
 mod ssm;
-mod unwind;
 
 use std::sync::Arc;
 
-use freed::Freed;
 use kernels::Kernels;
 use memory::{Allocation, Raw, WORD};
 pub use memory::{Pinned, Reserved};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
-use queue::{Command, Kept, Leases, Step};
+use queue::{Kept, Leases, Step};
 use ready::Ready;
 #[cfg(feature = "base")]
 use rheon_core::CacheRows;
 #[cfg(all(test, feature = "base"))]
 use rheon_core::DType;
 use rheon_core::{BatchId, Error, Frozen, Result, TensorDesc, TensorView, backend};
+use rheon_queue::{access, freed::Freed};
 
 pub use awake::Awake;
 #[cfg(feature = "base")]
@@ -215,7 +211,7 @@ fn byte_len(desc: &TensorDesc) -> Result<usize> {
 /// Commands for one commit.
 pub struct Batch {
     id: BatchId,
-    steps: Vec<Step<Command>>,
+    steps: Vec<Step>,
     leases: Leases,
     kept: Kept,
 }
@@ -229,7 +225,7 @@ impl Batch {
         for step in &self.steps {
             match step {
                 Step::Check(_) => checks += 1,
-                Step::Run(Command::Dispatch(dispatch)) => {
+                Step::Run(queue::Command::Dispatch(dispatch)) => {
                     let uses = dispatch.uses().into_iter();
                     launches.push((checks, uses.map(|(a, mode)| (a.id(), mode)).collect()));
                 }
