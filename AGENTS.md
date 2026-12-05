@@ -61,6 +61,14 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 - Toolchain pinned in `rust-toolchain.toml`. Run tests with `cargo nextest run`; CI also runs `cargo fmt --check`,
   `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test --doc` (doctests hold the
   compile-fail checks).
+- In a crate with features, run clippy on each feature alone and on none, not only on all: code that only one feature uses
+  is dead without it, and `--all-features` hides that. CI's `features` job runs
+  `cargo hack clippy --workspace --each-feature --exclude-all-features --all-targets -- -D warnings`.
+- Tests that need a device say so: `#[ignore = "needs a CUDA device"]` for CUDA, `#![cfg(target_os = "macos")]` for Metal.
+  Without the device, check the test itself by running it once with the CPU backend in the device's place. A test has
+  passed only where it ran; say where.
 - Design changes go into `docs/design.md`, or a plan in `docs/plans/`, first and are reviewed until clean before implementation.
+- A plan takes the next free number on `main`. If another branch's plan lands with that number first, renumber yours, and
+  the links to it, before it lands.
 - A change that finishes, starts, drops or measures something updates [`docs/status.md`](docs/status.md), and its plan, with it.
 - Commits: single-line conventional commits; pull requests are squash-merged. No AI attribution lines.
