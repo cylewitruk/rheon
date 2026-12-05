@@ -147,9 +147,30 @@ impl BufferId {
 }
 
 /// Write access to a buffer, from [`DeviceBuffer::writer`].
-pub trait BufferWriter: fmt::Debug + Send + 'static {
+pub trait BufferWriter: fmt::Debug + Send + Sync + 'static {
+    /// Size of the buffer in bytes.
+    fn byte_len(&self) -> usize;
+
     /// Overwrites the bytes from `offset` on with `bytes`. Fails, writing nothing, if they don't fit.
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<()>;
+
+    /// Lets `fill` write the `len` bytes from `offset` on, where they are, if the backend can. They hold anything before. If it fails, they
+    /// hold anything after. Fails, without calling it, if they don't fit. Meanwhile, `fill` may not use the buffer in another way,
+    /// but other threads may write other bytes of it.
+    fn write_with(
+        &self,
+        offset: usize,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        let held = self.byte_len();
+        if offset.checked_add(len).is_none_or(|end| end > held) {
+            return Err(Error::Shape(format!("{len} bytes at {offset} of {held}")));
+        }
+        let mut bytes = vec![0; len];
+        fill(&mut bytes)?;
+        self.write(offset, &bytes)
+    }
 }
 
 /// An in-order command queue. Batches run in commit order; committing never blocks the caller.
@@ -159,7 +180,8 @@ pub trait Queue<B: Backend>: Send + Sync {
     /// Opens an empty batch.
     fn batch(&self) -> B::Batch;
     /// Commits `batch`. The returned completion fails if an awaited completion or a command failed, in which
-    /// case the batch's remaining commands are skipped and their outputs are left untouched, unless the operation says otherwise. It also fails,
+    /// case the batch's remaining commands are skipped and their outputs are left untouched, unless the operation says otherwise.
+    /// Commands already submitted behind a command that fails may still run: their outputs aren't known. It also fails,
     /// rather than staying unresolved, if the queue stops or a command panics.
     fn commit(&self, batch: B::Batch) -> B::Completion;
 }
@@ -214,7 +236,7 @@ pub trait Completion: fmt::Debug + Clone + Send + Sync + 'static {
 
 /// The single producer of a host completion. Dropping it unresolved fails the completion with
 /// [`Error::Abandoned`](crate::Error::Abandoned).
-pub trait Signal: Send + 'static {
+pub trait Signal: Send + Sync + 'static {
     /// Resolves the completion.
     fn complete(self, outcome: Result<()>);
 }
@@ -228,4 +250,15 @@ pub struct CacheRows<'a, B: Backend> {
     pub start: usize,
     /// Rows used.
     pub rows: usize,
+}
+
+/// A backend whose buffers the host can read, once the work that wrote them has completed.
+pub trait ReadBack: Backend {
+    /// `buffer`'s bytes.
+    fn read_back(&self, buffer: &Self::Buffer) -> Result<Vec<u8>>;
+
+    /// Lets `look` read `buffer`'s bytes: where they are if the backend can, else a copy.
+    fn read_with<T>(&self, buffer: &Self::Buffer, look: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        Ok(look(&self.read_back(buffer)?))
+    }
 }

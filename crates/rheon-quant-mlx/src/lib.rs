@@ -131,7 +131,13 @@ impl QuantFormat for Affine {
     }
 
     fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<AffineTensors<'a>> {
-        match self.overrides.get(name).copied().unwrap_or(self.default) {
+        let stored = source.stored(name);
+        match self
+            .overrides
+            .get(&*stored)
+            .copied()
+            .unwrap_or(self.default)
+        {
             None => Ok(AffineTensors::Dense(Dense.matrix(source, name)?)),
             Some(params) => {
                 let part = |part| source.require(&format!("{name}.{part}"));
@@ -183,6 +189,11 @@ impl Layout for AffineLayout {
 
     fn quantized(&self) -> bool {
         matches!(self, Self::Quantized { .. })
+    }
+
+    /// Values, scales and biases are each by row.
+    fn row_wise(&self) -> bool {
+        true
     }
 }
 
@@ -243,6 +254,19 @@ impl HostMatrix for AffineTensors<'_> {
             },
             Self::Dense(matrix) => Self::Dense(matrix.rows(range)?),
         })
+    }
+
+    fn values(&self) -> Result<Vec<f32>> {
+        match self {
+            Self::Quantized {
+                weight,
+                scales,
+                biases,
+                params,
+                ..
+            } => Ok(AffineWeight::new(weight, scales, biases, *params)?.dequantize()),
+            Self::Dense(matrix) => matrix.values(),
+        }
     }
 }
 

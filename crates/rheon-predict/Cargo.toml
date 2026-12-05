@@ -1,0 +1,18 @@
+[package]
+name = "rheon-predict"
+description = "Guesses of what a model will ask for next, for rheon: later layers' experts, from what an earlier layer's router saw."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+half.workspace = true
+rheon-core.workspace = true
+
+[dev-dependencies]
+rheon-backend-cpu = { workspace = true }
+rheon-experts.workspace = true
+
+[lints]
+workspace = true

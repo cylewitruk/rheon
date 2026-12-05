@@ -1,8 +1,10 @@
 //! Reading a checkpoint's tensors onto a backend.
 
+use std::{borrow::Cow, collections::HashMap, ops::Range};
+
 use rheon_core::{
-    Backend, DType, Error, HostMatrix as _, QuantFormat, Result, TensorDesc, TensorSource,
-    TensorView,
+    Backend, DType, Error, HostMatrix as _, Layout as _, QuantFormat, Result, TensorDesc,
+    TensorSource, TensorView,
 };
 
 use crate::{Linear, Product};
@@ -38,6 +40,30 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
             matrix: self.matrix(name, rows, cols)?,
             bias: biased.then(bias).transpose()?,
         })
+    }
+
+    /// The rows `ranges` of matrix `name`, which must be `[rows, cols]`, one after another, as one matrix stored as it is. Several ranges are
+    /// copied, if the matrix is stored [row by row](rheon_core::Layout::row_wise).
+    pub fn rows(
+        &self,
+        name: &str,
+        [rows, cols]: [usize; 2],
+        ranges: &[Range<usize>],
+    ) -> Result<B::Matrix> {
+        let stored = self.format.matrix(self.source, name)?;
+        check_matrix(name, stored.shape(), [rows, cols])?;
+        if let [range] = ranges {
+            return self.backend.matrix(&stored.rows(range.clone())?);
+        }
+        let layout = stored.layout();
+        if !layout.row_wise() {
+            return Err(Error::Unsupported(
+                "rows of a matrix stored other than row by row",
+            ));
+        }
+        let parts = Q::part_names(&layout, name);
+        let gathered = Gathered::new(self.source, &parts, rows, ranges)?;
+        self.backend.matrix(&self.format.matrix(&gathered, name)?)
     }
 
     /// Rows of matrix `name`.
@@ -92,5 +118,57 @@ fn check_shape(name: &str, got: &[usize], want: &[usize]) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Shape(format!("{name} is {got:?}, not {want:?}")))
+    }
+}
+
+/// Rows of some of a source's tensors, each of the same rows, one after another.
+struct Gathered<'a, T> {
+    source: &'a T,
+    tensors: HashMap<String, (TensorDesc, Vec<u8>)>,
+}
+
+impl<'a, T: TensorSource> Gathered<'a, T> {
+    /// Rows `ranges` of tensors `names` of `source`, each of `rows` rows.
+    fn new(source: &'a T, names: &[String], rows: usize, ranges: &[Range<usize>]) -> Result<Self> {
+        let picked = ranges.iter().try_fold(0_usize, |all, range| {
+            (range.start <= range.end && range.end <= rows)
+                .then(|| all.checked_add(range.len()))
+                .flatten()
+        });
+        let picked = picked.ok_or_else(|| Error::Shape(format!("rows {ranges:?} of {rows}")))?;
+        let tensors = names.iter().map(|name| {
+            let view = source.require(name)?;
+            let desc = view.desc();
+            let row = (desc.shape.first() == Some(&rows) && rows > 0)
+                .then(|| view.bytes().len() / rows)
+                .ok_or_else(|| Error::Shape(format!("{name} isn't {rows} rows")))?;
+            let len = picked.checked_mul(row);
+            let len = len.ok_or_else(|| Error::Shape(format!("{picked} rows of {name}")))?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len)
+                .map_err(|e| Error::Shape(format!("{picked} rows of {name}: {e}")))?;
+            for range in ranges {
+                bytes.extend_from_slice(&view.bytes()[range.start * row..range.end * row]);
+            }
+            let mut shape = desc.shape.clone();
+            shape[0] = picked;
+            Ok((name.clone(), (TensorDesc::new(desc.dtype, shape), bytes)))
+        });
+        Ok(Self {
+            source,
+            tensors: tensors.collect::<Result<_>>()?,
+        })
+    }
+}
+
+impl<T: TensorSource> TensorSource for Gathered<'_, T> {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        let (desc, bytes) = self.tensors.get(name)?;
+        TensorView::new(desc.clone(), bytes).ok()
+    }
+
+    fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        self.source.stored(name)
     }
 }

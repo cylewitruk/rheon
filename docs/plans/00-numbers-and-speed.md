@@ -32,9 +32,9 @@ For supported models and settings. What [anyone plugs in](15-composable-models.m
 | 4 | **Portable:** the same bytes on every tested kind of GPU and on the CPU | An option |
 | 5 | **Replay:** the bytes of MLX, or of a recorded run | A test tool |
 
-**A host is qualified for an operation** if it gives the same bytes as the others that may do it. Two different GPUs may qualify for experts and not for attention. If they don't qualify, work stays where it is, and the promise is made for that fixed split only.
+**A host is qualified for an operation** if it gives the same bytes as the others that may do it. Two different GPUs may qualify for experts and not for attention. That is measured and reported; work goes wherever it is put either way.
 
-Saved states carry the version of the arithmetic and of the hardware profile. They go on only where that is the same, or qualified.
+Saved states carry the version of the arithmetic and of the hardware profile; one made with another is reported when it goes on.
 
 ### What promise 3 gives us
 

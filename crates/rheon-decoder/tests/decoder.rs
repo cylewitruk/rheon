@@ -7,15 +7,16 @@ use rheon_core::{
     Architecture as _, Backend as _, CacheRows, Completion as _, DType, Dense, DenseMatrix,
     DeviceBuffer as _, Error, RecordArithmetic, Result, Step, TensorDesc, TensorView,
     WeightArithmetic,
-    ir::{Bindings, Block, Bound, Effect, PlanCtx, StateUse, StepShape},
+    ir::{Bindings, Block, Bound, Effect, PlanCtx, Scored, StateUse, StepShape},
     lower::Arch,
 };
 use rheon_decoder::{
-    Decoder, Feed, Layout, Loaded, Model, Part, Table, TableParams, TableWeights, Work, WorkOf,
+    Copied, Decoder, Feed, Layout, Loaded, Model, Part, Table, TableParams, TableWeights, Work,
+    WorkOf,
 };
 use rheon_layers_attn::{AttendParams, Frequencies, Scaling, Softmax, sources::Window};
 use rheon_layers_base::{CopyRows as _, Linear, Product};
-use rheon_layers_residual::{Plain, PlainParams, PlainWeights};
+use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Grouped, GroupedWeights, Mixer, NoNorms,
     NoRotation, Or, Same,
@@ -41,7 +42,7 @@ impl Model for Tiny {
     type Mixer = Same<First, Same<Second, Third>>;
     type Feed = Echo;
     type Shortcut = Plain;
-    type Ends = Table;
+    type Ends = Table<Copied>;
 
     fn layout(config: &Config) -> Result<Layout> {
         let used = |&work: &Option<(u16, bool)>| match work {
@@ -228,6 +229,7 @@ fn with_states(config: Config, states: Vec<RowsParams>, works: Vec<Tied>) -> Res
             dtype: T,
             hidden: HIDDEN,
             norm_eps: 1e-6,
+            rounding: NormRounding::Twice,
         },
         norm: ones(),
         ends: (
@@ -246,6 +248,11 @@ fn with_states(config: Config, states: Vec<RowsParams>, works: Vec<Tied>) -> Res
 
 /// The scores of `tokens`, in one step or row by row.
 fn scores(toy: &Toy, tokens: &[u32], apart: bool) -> Result<Vec<f32>> {
+    scored(toy, tokens, apart, Scored::Every)
+}
+
+/// The same, of the rows that `scored` says.
+fn scored(toy: &Toy, tokens: &[u32], apart: bool, scored: Scored) -> Result<Vec<f32>> {
     let mut sequence = rheon_core::Sequence::new(toy.state()?);
     let chunks = tokens.chunks(if apart { 1 } else { tokens.len() });
     let mut all = Vec::new();
@@ -253,7 +260,12 @@ fn scores(toy: &Toy, tokens: &[u32], apart: bool) -> Result<Vec<f32>> {
         let shape = StepShape::Prefill {
             tokens: tokens.len(),
         };
-        let plan = Toy::plan(toy.config(), shape, &mut PlanCtx::new(&Backend::new()))?;
+        let backend = Backend::new();
+        let plan = Toy::plan(
+            toy.config(),
+            shape,
+            &mut PlanCtx::new(&backend).scoring(scored),
+        )?;
         let queue = Backend::new().new_queue()?;
         let mut step = Step::new(&queue);
         step.stage(&mut sequence, tokens.len())?;
@@ -303,6 +315,22 @@ fn a_layer_reads_what_an_earlier_one_wrote() {
         let toy = second(work(used(0, false)), Some((0, false)), 1);
         assert_eq!(bits(&scores(&toy, &TOKENS, true).unwrap()), bits(&shared));
     }
+}
+
+#[test]
+fn a_prompt_scores_its_last_rows_or_none() {
+    let first = full(used(0, true), keys(1, true, None));
+    let toy = decoder(vec![Some((0, true))], 1, vec![first]).unwrap();
+    let every = scores(&toy, &TOKENS, false).unwrap();
+    let last = scored(&toy, &TOKENS, false, Scored::Last).unwrap();
+    assert_eq!(bits(&last), bits(&every[every.len() - VOCAB..]));
+    // Row by row, each is its chunk's last.
+    let apart = scored(&toy, &TOKENS, true, Scored::Last).unwrap();
+    assert_eq!(bits(&apart), bits(&every));
+    let backend = Backend::new();
+    let mut cx = PlanCtx::new(&backend).scoring(Scored::Nothing);
+    let plan = Toy::plan(toy.config(), StepShape::Prefill { tokens: 3 }, &mut cx).unwrap();
+    assert!(plan.stages().iter().all(|stage| stage.block != Block::Head));
 }
 
 #[test]
@@ -617,6 +645,7 @@ mod either {
                 dtype: T,
                 hidden: HIDDEN,
                 norm_eps: 1e-6,
+                rounding: NormRounding::Twice,
             },
             norm: ones(),
             ends: (
@@ -671,4 +700,70 @@ mod either {
             assert_matches!(refused, Some(Error::InvalidConfig(_)));
         }
     }
+}
+
+type Seq = rheon_core::Sequence<
+    rheon_states::States<Backend, rheon_decoder::StateOf<Tiny, Backend>>,
+    Backend,
+>;
+
+/// A step of one token for each of `sequences`, with each sequence's last row picked before the head if `picked`, as a pass may.
+fn decode(toy: &Toy, sequences: &mut [&mut Seq], tokens: &[u32], picked: bool) -> Vec<u32> {
+    let shape = StepShape::Decode {
+        sequences: sequences.len(),
+    };
+    let backend = Backend::new();
+    let mut plan = Toy::plan(toy.config(), shape, &mut PlanCtx::new(&backend)).unwrap();
+    if picked {
+        let at = plan
+            .stages()
+            .iter()
+            .position(|s| s.block == Block::Head)
+            .unwrap();
+        let picks = plan.value(Block::LastRows.signature().outputs[0]);
+        let head = &mut plan.stages_mut()[at];
+        let rows = std::mem::replace(&mut head.inputs[0], picks);
+        let stage = rheon_core::ir::Stage {
+            block: Block::LastRows,
+            lane: rheon_core::ir::Lane::Gpu,
+            inputs: vec![rows],
+            outputs: vec![picks],
+            states: Vec::new(),
+        };
+        plan.stages_mut().insert(at, stage);
+    }
+    let queue = backend.new_queue().unwrap();
+    let mut step = Step::new(&queue);
+    for sequence in sequences.iter_mut() {
+        step.stage(sequence, 1).unwrap();
+    }
+    let mut values = Bindings::new(&plan);
+    let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+    values
+        .bind(plan.inputs()[0], Bound::Buffer(Buffer::from_bytes(bytes)))
+        .unwrap();
+    let held: Vec<_> = sequences.iter().map(|s| &**s).collect();
+    step.encode(&plan, &Arch(toy), &mut values, &held).unwrap();
+    let done = step.submit(&queue).unwrap();
+    done.done().wait_host().unwrap();
+    done.finish(sequences, &vec![1; tokens.len()]).unwrap();
+    let last = plan.stages().last().unwrap().outputs[0];
+    bits(&values.buffer(last).unwrap().to_f32s())
+}
+
+#[test]
+fn each_sequence_keeps_its_last_row() {
+    let first = full(used(0, true), keys(1, true, None));
+    let toy = decoder(vec![Some((0, true))], 1, vec![first]).unwrap();
+    let run = |picked| {
+        let mut a = rheon_core::Sequence::new(toy.state().unwrap());
+        let mut b = rheon_core::Sequence::new(toy.state().unwrap());
+        let first = decode(&toy, &mut [&mut a, &mut b], &[3, 1], picked);
+        let second = decode(&toy, &mut [&mut a, &mut b], &[4, 1], picked);
+        [first, second].concat()
+    };
+    assert!(rheon_core::Drive::scoring(&toy).last_only);
+    let (picked, every) = (run(true), run(false));
+    assert_eq!(picked.len(), 4 * VOCAB);
+    assert_eq!(picked, every);
 }

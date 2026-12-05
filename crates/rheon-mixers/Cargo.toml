@@ -10,6 +10,7 @@ repository.workspace = true
 rheon-core.workspace = true
 rheon-layers-attn.workspace = true
 rheon-layers-base.workspace = true
+rheon-layers-ssm.workspace = true
 rheon-states.workspace = true
 
 [lints]

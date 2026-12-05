@@ -66,8 +66,14 @@ fn a_timed_queue_says_when_the_gpu_ran() {
     let queue = backend.new_timed_queue().unwrap();
     let (times, again, bytes) = run(&queue);
     assert_eq!((times.len(), again.len()), (2, 0));
-    // A device may not tell.
-    let told: Vec<[f64; 2]> = times.into_iter().flatten().collect();
+    // Committed before it ran, on the same clock. A device may not tell when it ran.
+    let before = rheon_backend_metal::host_time();
+    assert!(times.iter().all(|ran| ran.committed < before));
+    assert!(times.iter().all(|ran| {
+        ran.gpu
+            .is_none_or(|[start, _]| start >= ran.committed && start < before)
+    }));
+    let told: Vec<[f64; 2]> = times.into_iter().filter_map(|ran| ran.gpu).collect();
     assert!(told.iter().all(|[start, end]| *start > 0.0 && end >= start));
     if let [first, second] = told[..] {
         assert!(second[0] >= first[1]);

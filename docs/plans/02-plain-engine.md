@@ -1,6 +1,6 @@
-# Plain engine and memory admission
+# Plain engine and memory
 
-Step 2 of the [roadmap](../roadmap.md). Today a test drives each step by hand. This plan gives an engine that loads a real checkpoint on one host, with all of it in memory or with experts loaded from disk, reads a prompt, writes tokens, and keeps its own memory within a limit.
+Step 2 of the [roadmap](../roadmap.md). Today a test drives each step by hand. This plan gives an engine that loads a real checkpoint on one host, with all of it in memory or with experts loaded from disk, reads a prompt, writes tokens, and sizes its memory to a budget.
 
 It is the simple, correct baseline: one conversation, one host, experts loaded when asked for. Speed comes later.
 
@@ -51,16 +51,15 @@ Cancelling is looked at between chunks and between a step's segments. A cancelle
 
 A `Chunks` setting cuts a prompt. It is about speed and memory, as [a row's numbers don't depend on cuts](00-numbers-and-speed.md#promises) where that has been proven. It gets the position, the held token (if any) and the new tokens.
 
-Two come with the engine: *a fixed size*, and *recorded cuts*. The second is for Replay, where cuts do decide last bits. It is also how a run whose independence isn't proven yet is repeated exactly.
+Two come with the engine: *a fixed size*, and *recorded cuts*, to repeat a run exactly where cuts change last bits.
 
 Only the last chunk of a `prefill` is scored.
 
 ## Memory
 
-The user says how much memory rheon may use on this host. Nothing is guessed.
-
-**What is promised:** memory that rheon allocates stays below that number. Each allocation is charged *before* it is made, rounded as the system rounds it, and the charge ends with its last owner.
-**What isn't:** memory of the GPU driver, and pages of mapped files. They are measured and reported on their own.
+The user says how much memory rheon may use on this host. Nothing is guessed. The budget **sizes** things: the expert slots, and the
+room set aside to grow. It isn't a wall: nothing is refused ahead of time, and going over is reported, not stopped. Each allocation is
+counted, and the count ends with its last owner. Memory of the GPU driver and pages of mapped files are measured and reported on their own.
 
 | Part | How much |
 | ---- | ---- |
@@ -73,29 +72,18 @@ The user says how much memory rheon may use on this host. Nothing is guessed.
 | Scratch | What is in use and what the pool keeps. It grows with the context |
 | Experts, if the model has any | All of them, if they fit; else a number of slots, or what is left after everything above, but at least one |
 
-Every family and cache gives a bound for its part, next to the code that allocates. A test checks that bounds are never too low; how much too high they are is reported for typical work.
-
 **Room to grow is set aside first.** Slots get what is left *after* the longest conversation that was asked for. Otherwise the first long prompt would find no memory left.
 
-### When it says no
+### When memory runs out
 
-| When | What is checked |
-| ---- | ---- |
-| Building | All parts, for the largest chunk and the longest conversation |
-| Before a `prefill` | The cuts it will really make, one by one: growth, pinned slabs, scratch |
-| Before a `decode` that reads a token | The same, for one token: a checkpoint may pin the slab, or the conversation may have reached its longest length |
-| Before a `checkpoint` | What it would keep alive |
-| At each allocation | The charge. If this is what fails, a bound was wrong, and the error names it. The step fails and nothing is committed |
-
-The error shows the table, and what would fit. The device can also refuse an allocation that is within the budget; that fails the step in the same way.
-
-Swap and memory pressure are recorded by the observer. Stopping on them is a setting, off unless asked for.
+Only a real allocation that the device refuses fails a step; nothing is committed, and the error shows the table of what is in use.
+Swap and memory pressure are recorded by the observer.
 
 ## Loading a model
 
 1. Read the config and headers. If the model has experts, build their catalog.
-2. **Check the arithmetic:** the profile that was asked for has kernels for every layout in the checkpoint, and is qualified for this hardware if independence is asked for. Otherwise it is refused, with what is missing. (Replay also needs the other engine's product limits, from a file.)
-3. Add up memory. Refuse here if it doesn't fit.
+2. **Find the kernels** for every layout in the checkpoint. One that has none is an error, as it can't run.
+3. Add up memory, and report it.
 4. Upload weights one tensor at a time.
 5. If it has experts, make their store, from the same catalog and files.
 
@@ -118,7 +106,7 @@ let engine = Engine::builder()
 
 | Crate | New | Holds |
 | ---- | ---- | ---- |
-| `rheon-resources` | yes | Budgets, charges, bounds |
+| `rheon-resources` | yes | Budgets and counts |
 | `rheon-sched-single` | yes | The step driver, and the engine on top of it |
 | `rheon` | | The builder |
 
@@ -128,21 +116,72 @@ The step driver (stage, encode, waves, submit, publish) is below the engine, so 
 
 Text in and out is the caller's. An example reads ids from a file and prints ids.
 
-## Promises that are still missing
+## As built first ([plan 23](23-from-the-trial.md), step 1)
 
-- **Independence of whole models,** with the [cut test](00-numbers-and-speed.md#it-isnt-true-yet) and those around it. It includes `ExactFeedForward` on Metal, which isn't claimed yet, as Replay's rounded products add differently for other numbers of rows.
-- **The draft layer's fixture** (a Phase 2 gate): one step of its parts. Guessing with it is step 7.
+The first engine does what the trial's step loop does, in rheon's crates, for any architecture. One host, one branch; experts loaded
+when asked for, through a store that the caller makes; fixed chunks; greedy picks; given drafts. The builder above, forks, the model's
+own guesses (plan 23, step 4) and the device's decision come after. At first, a constructor takes the parts: the backend, the model,
+its config, a first sequence state, the queue, the passes and the settings.
+
+### What the engine asks of a model
+
+`Architecture` says how to plan and lower. The driver also needs, through strategies chosen statically, each with a no-op form:
+
+| Strategy | Says | No-op | GLM-5 |
+| ---- | ---- | ---- | ---- |
+| **The step's ends** | The plan's token input; its results, named, that the host keeps after the passes rewrote it: the scores or picks of the model, and of its guess; their type and width, for picking; the model's end tokens | Required: none | The first head is the model's, the second the guess's |
+| **Scoring and picking** | Whether the plan can score only the last row (`Scored::Last`), score nothing in a chunk before the last (`Scored::Nothing`), and pick on the device, with the lowerer that does (`Picker`); else every row is scored, and the host picks, or drops a chunk's scores unread | Score every row, pick on the host (as `rheon-decoder` does today) | Last row, nothing before; picks on the GPU with `Picker` |
+| **Landings** | Where a plan is cut (`Cut::Submit` or `Cut::Land`), a type for a landing, and what it does on the host | No cuts | Its routers: `Glm5::cuts`, `Glm5::land` |
+| **Its own guesser** | Where its input is, what the tokens after a step's rows are, whether a row waits (`waits`, `successors`), the record of a device's decision | None | `Glm5::draft_input`, `Glm5::decision`, `State::waits`, `State::successors` |
+
+The engine lowers with the architecture's lowerer, the passes' (`rheon_plan::lowerer`) and the picking strategy's. Cuts are found on the rewritten plan. The
+host lands after the head only where later work in the step needs its decision (the model's own guesser); otherwise it decides after
+the step is submitted.
+
+### The calls
+
+| Call | What it does |
+| ---- | ---- |
+| `read(tokens)` | Brings the conversation to `tokens` (the whole conversation, as an agent sends it): goes back to the longest saved point that matches ([plan 4](04-turns-and-prefixes.md#as-built-first-plan-23-step-1)), and reads the rest as `Prefill` chunks, also one token alone; only the last chunk is scored. A pick that ended a prompt and wasn't returned is dropped if the tokens go on otherwise (`read(P)` again reads nothing; `read(P + output)` reads only the output). A pick that was returned is read once, with the new ones (`read(P + x + output)` reads `x`, then the output) |
+| `decode()` | One token, as `EngineApi` says. After a prompt it returns the pick that ended it, which is held, not read; also an end token, once, which then stays unread. After that, a `Decode` step reads the held token and returns the next pick, which it holds |
+| `decode_many(limit)` | A round ([plan 7](07-guessing-ahead.md)): with held `t` and a guess `a`, a `Verify { draft: 1 }` step reads `t a` (`stage_checked`); if the model picks `a`, it returns `a b` and holds `b` unread, else it returns its own pick and holds it. Never more than `limit`, nor past an end token |
+| `check(draft)` | The same with a given draft of `k` tokens (`Verify { draft: k }`, `k + 1` rows): returns the part the model agrees with and the model's pick after it, by the same rule |
+| `checkpoint()`, `restore()` | A point of the engine's state and the sequence's, together (below) |
+
+A `Commit::Replay` (a state that can't drop rows in place) is handled, by going back and reading the kept rows again, before any token
+is returned or a point is saved. A guess read after a step that finished, and turns out to be unusable, is dropped, and the next round
+decodes plainly.
+
+### What a point holds
+
+The sequence's checkpoint and, at the same committed boundary, the engine's: the conversation's tokens so far, how many are read, and
+what is held: nothing, a pick that is ready to be **returned**, or a returned token that is waiting to be **read** (the same id can be
+either, so which one is kept), and a pending guess, if any. Restoring a point restores all of it.
+
+### Marks
+
+`rheon-observe` gets hooks from the start: a type parameter of the engine, `()` by default, called when a step begins, lands, is
+submitted and finishes, with what it read. Off, a hook is an empty call. The store's and the passes' marks come with steps 3 and 4.
+
+### Done when
+
+On one host, the example reads the reference's prompt through the engine and gives its 128 tokens. Also, each against reading from
+scratch: the same prompt asked again (nothing is read but what is held), a changed held token, a given draft that is partly right, and a
+tool's output after an end token: the read position, held token and end that the table above says, and only the new tokens read.
+
+## Measured, not required
+
+- **How far cuts change bytes** in whole models, with the [cut test](00-numbers-and-speed.md#it-isnt-true-yet). Nothing waits for it.
 
 ## Tests
 
 - *Engine against steps by hand:* ids, states and caches, on the CPU and on Metal.
 - *The table of what is held:* every call in every row, ties, scores that aren't numbers, several end tokens.
 - *Cut off at every point:* a failure or cancel after the held token, after the first chunk, in a segment, while it ends, while scores are read. Then the caller goes on with the count and cuts it got: same result as without the failure.
-- *Chunks:* any cuts give the same bytes on qualified paths; recorded cuts in Replay; a held token with 15 and 16 new ones.
-- *Budgets:* one byte below and at what is needed, for each part; growth with no reserve; pinned slabs; loading; a device that refuses.
-- *Charges:* made before, ended once, also on every error path.
+- *Chunks:* how far other cuts change bytes; recorded cuts repeat a run exactly; a held token with 15 and 16 new ones.
+- *Memory:* counts made once and ended once, also on every error path; going over the budget is reported; a device that refuses fails the step.
 - *Without experts:* a made-up dense model goes from tokens to scores with no catalog or store.
-- *Building:* each missing slot (compile-fail); a store of another layout, a layout without kernels, hardware that isn't qualified (errors).
+- *Building:* each missing slot (compile-fail); a store of another layout, a layout without kernels (errors).
 - *Drafts that are given:* none, some and all right; an end in them; a failure while undoing.
 - *Reference cases* of [step 1](01-baseline.md).
 

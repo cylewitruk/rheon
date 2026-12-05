@@ -1,7 +1,8 @@
 //! Which weights each product uses, as a reference chose them.
 
 use rheon_core::{
-    WeightArithmetic::{self, Rounded, Stored},
+    Profile,
+    WeightArithmetic::{self, Fused, Rounded, Stored},
     ir::StepShape,
 };
 use rheon_layers_attn::LatentArithmetic;
@@ -94,7 +95,8 @@ impl<L> Default for Coverage<L> {
     }
 }
 
-/// The weights that each product of a step uses. Without limits, or if every row keeps its own arithmetic, all are stored.
+/// The weights that each product of a step uses. In the native profile, forward products are fused, but for those of heads' maps. In replays
+/// without limits, or if every row keeps its own arithmetic, all are stored.
 #[derive(Clone, Copy, Debug)]
 pub struct Choices<'a> {
     config: &'a Config,
@@ -116,9 +118,17 @@ impl<'a> Choices<'a> {
     }
 
     fn forward(&self, outputs: usize, inputs: usize) -> WeightArithmetic {
-        self.long.map_or(Stored, |(limits, rows)| {
+        self.long.map_or(self.one_row(), |(limits, rows)| {
             limits.forward(rows, [outputs, inputs])
         })
+    }
+
+    /// What a forward product of one row uses.
+    const fn one_row(&self) -> WeightArithmetic {
+        match self.config.profile {
+            Profile::Native => Fused,
+            Profile::Replay => Stored,
+        }
     }
 
     /// Those of a latent-attention layer whose query goes down to `rank`.
@@ -133,7 +143,11 @@ impl<'a> Choices<'a> {
             keys: self
                 .long
                 .map_or(Stored, |(limits, rows)| limits.transposed(rows)),
-            values: self.forward(p.value, p.latent),
+            // Heads' maps have kernels of their own.
+            values: match self.config.profile {
+                Profile::Native => Stored,
+                Profile::Replay => self.forward(p.value, p.latent),
+            },
             o: self.forward(hidden, p.heads * p.value),
             query: self.forward(heads * dim, rank),
             key: self.forward(dim, hidden),
@@ -177,7 +191,7 @@ impl<'a> Choices<'a> {
     /// Those of a layer's routed experts. They depend on how many picks the step has, not on which.
     pub fn experts(&self) -> SwigluWeights<WeightArithmetic> {
         let p = &self.config.router;
-        let choice = self.long.map_or(Stored, |(limits, rows)| {
+        let choice = self.long.map_or(self.one_row(), |(limits, rows)| {
             limits.experts(rows.saturating_mul(p.top), p.experts)
         });
         SwigluWeights {
@@ -185,6 +199,11 @@ impl<'a> Choices<'a> {
             up: choice,
             down: choice,
         }
+    }
+
+    /// That of the product of a layer that guesses, from an embedding and a row side by side.
+    pub fn join(&self) -> WeightArithmetic {
+        self.forward(self.config.hidden, 2 * self.config.hidden)
     }
 
     /// That of the output head. The reference projects the last row of a prompt, and at most a few rows at once after that.

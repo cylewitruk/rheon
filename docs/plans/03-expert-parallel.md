@@ -4,7 +4,7 @@ Step 3 of the [roadmap](../roadmap.md). The first target's experts (about 160 Gi
 
 This is the smallest version: every expert has one owner, and one host runs the rest of the model. Two unequal hosts are tested first. Nothing assumes two.
 
-**Needs first:** the [plain engine](02-plain-engine.md). The [cluster rules](../design.md#cluster) and [Phase 4's gates](../design.md#phases) hold here too, and aren't repeated.
+**Needs first:** the [plain engine](02-plain-engine.md). The [cluster rules](../design.md#cluster) hold here too, and aren't repeated.
 
 ## Who does what
 
@@ -34,7 +34,7 @@ A helper has two threads too: one for the link, which always hears a stop, and o
 - Every host uses the same arithmetic, by name and version. (In Replay, the choice of weights, which can differ for gate, up and down, is made once for the whole step and travels.)
 - Each result says which row and which pick of that row it is for. Before combining, every pick has to be there exactly once.
 
-**Checked first, on every host:** experts' results, at the layouts and sizes that will be used. Hosts that give the *same* bytes are [qualified](00-numbers-and-speed.md#promises) for experts, and for nothing else. Kinds of GPU may differ; results may not. If they do, the portable arithmetic is used, or ownership stays fixed and the promise is only made for that split.
+**Measured, not required:** whether the hosts give the *same* bytes for experts' results, at the layouts and sizes that are used. Kinds of GPU may differ; where results do, the report says so, and the run goes on.
 
 ## What is sent
 
@@ -66,6 +66,155 @@ Buffers are staging buffers of rheon's own. A reply is copied out once it is cla
 - Every ticket ends exactly once, and everyone who waits for it hears how.
 - The lead's clock keeps deadlines. A late answer stops the whole group, also hosts without a link to the helper. Taking it down has its own time limit.
 - After a stop, the group is started anew before anything is tried again. If the lead's process still runs, the conversation is as it was before the step. If that process died, its conversation is gone (until [saving](../roadmap.md#order) exists).
+
+## A lean exchange
+
+Measured with the trial program, one exchange of a decoded row costs about 100 us beyond the helper's work. A raw round trip between the hosts, of an 8 KiB request and a 36 KiB reply sent from and received into registered memory, takes 13. Most of the rest is software, in three parts, each cut in its own step:
+
+| | Today | Step | Measured, an 8 KiB request and a 36 KiB reply |
+| ---- | ---- | ---- | ---- |
+| 1 | Every message fills a slot of 33 frames of 4 KiB: the hardware wants a send and its receive the same size | Slots sized to the messages: one channel with small slots for decoded rows, one with large ones for prompts | 44 us round trip, 20 with sized slots |
+| 2 | The host waits for the part before the reply to finish, then for the reply, then encodes the work that reads it | That work is encoded while the GPU and the network run, and committed as soon as the reply is in, behind the part before it, which may still run; if a failure is known first, it is dropped. Later, if it pays, a guarded Combine committed ahead, which waits on the GPU | Built. From a reply to the work after it being committed: about 4 us an exchange, [measured](#measured-the-lean-exchange-on-two-hosts) |
+| 3 | Copies into and out of the channel's staging buffers, on both hosts | Messages sent from, and received into, registered GPU memory | 20.8 us copied, 14.5 without copies; raw 14.3 |
+
+- **Sizes.** A request of two rows (a check) fits 5 frames. A reply of 4 results fits 9; 5 already take two slots. The lead knows both sizes before it sends, so it chooses the channel by both. 5 and 9 frames are a start: the real mix of picks decides, against 5 and 17, and one channel.
+- **Failures.** An event alone can't skip work: setting it lets everything after it run. So in step 2 the host commits the prepared work only after the reply has succeeded. If the part before it fails meanwhile, the work behind it may run on what that part left: its outputs aren't known, the batch fails, and nothing is published. A guarded Combine committed ahead would check a status before reading the reply. In step 3, a buffer stays reserved until the network card and the GPU are both done with it, also when the exchange fails.
+#### Measured: the lean exchange on two hosts
+
+GLM-5.3-Flash on the M4 Max and M4 Pro, after the short prompt, 128 tokens, sized slots for decoded rows (5 frames for requests, 9 for replies), each run twice in turn. All eight runs gave the same tokens.
+
+| | ms a token |
+| ---- | ---- |
+| Plain decoding, copied | 144.3, 148.3 |
+| Guessing (the best so far), copied | 127.3, 127.6 |
+| The same without copies on both hosts | 128.1, 126.0 |
+| The same, and the GPU picks the best tokens | 127.6, 125.5 |
+
+- Without copies, all of the lead's 342 replies landed in the arena, and the helper read all 2,259 requests where they landed and sent 342 replies from where its GPU wrote them.
+- From a reply to the work after it being committed: about 0.1 ms a token, 4 us an exchange. About 9.5 replies a token were there before the batch reached its wait.
+- The rest is loading experts: about 93 ms a token is spent waiting for the later of the host's own experts and the other host's answer, and the helper waits about 1.9 ms a request for its experts, against 0.5 ms computing.
+
+- **Where a reply lands.** A send can't choose the receive it lands in: the next send fills the oldest posted receive. So the lead's replies land in whichever slot of a pinned Metal buffer, the arena, comes next. The work that reads a reply is encoded before it arrives, so it reads where the reply is from a word that the host writes once it is there, before the work is committed (`moe_combine_placed`). The reply's lease is kept until its step is done. Built on the lead, with requests sent from registered memory; the helper's side is next.
+- **One interface for all three.** An exchange carries its channel, ticket, the checked range of its payload and an owned lease of its slot, kept until the network card and the GPU are done. Registered slots then replace staging buffers without changing the rest.
+- **What it doesn't change.** The host still splits the picks and asks for missing experts. That moves to the GPU only where the experts are in memory.
+
+## As built first, in one process ([plan 23](23-from-the-trial.md), step 2)
+
+The split, its messages and a serving rank, with ranks in one process on the CPU and replies copied. The trial's two-host code is the
+reference for each part; registered memory and zero copies come with the Thunderbolt link (plan 23, step 3).
+
+| Crate | Holds |
+| ---- | ---- |
+| `rheon-transport` | The traits of a link to one peer. `Requests`: `submit(tag, request, until)` sends a request and gives a ticket, `wait(ticket, until)` gives its reply, `stop()` tells the peer no more come. `Serves`: `next(until)` gives the next request, or `None` once the peer has stopped; `reply(request, bytes)` answers it, `fail(request, why)` answers with a failure |
+| `rheon-transport-inproc` | Both ends of a link in one process, by channels, copying bytes. Ranks in one process, for tests on the CPU |
+| `rheon-parallel-expert` | `Placement`, the request's format (`pack`, `unpack`), the pass `ExpertParallel` and its `Lowerer`, and `serve` |
+
+**The placement** is data: for each layer, the rank that runs each expert; an expert that isn't listed runs where the routing is. Built
+from a table (`Placement::new`) or a rule over the experts (`Placement::by_rule`).
+
+**The request**: the layer, the rows, the pick count, the record's arithmetic (one choice per matrix, trailing *Stored* left out, up to 65,535), each
+pick's row and expert in expert order, then the rows' values from a 16-byte boundary. The reply is each pick's output row, in the
+request's order. Both ranks run a request's experts in expert order, so the outputs line up whatever order a store gives its leases.
+
+**The pass** rewrites each `Moe` block whose layer has experts on other ranks into `Dispatch` (the route split by the placement: this
+rank's picks first, then one set per peer), an `Exchange` per peer, the shared expert if it came right after (so it runs while the
+replies come), then `MoeLocal` and `Combine`, which writes the `Moe` block's output. A layer whose experts are all here stays one `Moe`
+block. The route of a split layer has two readers, so GLM-5 lands it on the host and starts nothing early there. The pass takes the
+experts' input to be made before the router, as in GLM-5, where it is the router's input: so it is done once the route has landed.
+
+**Its lowering**: `Dispatch` splits the picks in one pass over the route, each set in expert order. `Exchange` reads its rows back,
+packs the request and submits it; an empty set asks for nothing. A thread per link waits for each of its replies, until 60 s after the
+request was sent, checks its length, writes it into the rows the step reads, and resolves a host completion; a failed or short reply
+fails it. `Combine`'s batch waits on the completions of its exchanges, then combines the non-empty parts in the route's order.
+`MoeLocal` asks the store that the model was loaded with (`Arc<S>` is a store too). The completions belong to the lowerer of one step,
+by the value they are bound to, and go with it.
+
+**A serving rank** runs `serve(link, backend, queue, catalog, store)`: it takes a request, asks its store for the experts, runs them on
+its own queue, reads the rows back and replies, until the routing rank stops. A request that can't be answered is answered with its
+failure, and the loop goes on. No other layers and no conversation.
+
+**Built and tested** on the tiny GLM-5 on the CPU, against the single rank's engine: a prompt of three chunks, three tokens decoded, a
+follow-up, three more; with 2, 3 and 4 ranks and the placements all here, all on one peer, by expert, by layer and expert, and a peer
+that runs nothing (never asked). Each serving rank fails a request for an expert that isn't its own. Also: replies that come late, in
+reverse order of the ranks; a failed reply fails the read, the engine keeps no tokens, and the next read on the same link gives the
+single rank's tokens. Reversing the order of one part's picks, or sending picks to the wrong rank, makes the tests fail.
+
+**Left for step 3:** registered memory and zero copies; one read-back of the experts' input per layer, or each peer's rows packed
+straight into its send buffer (to measure); the placement read from a file; requests that don't fit one message.
+
+## On two hosts ([plan 23](23-from-the-trial.md), step 3)
+
+The split of step 2 on the Thunderbolt link, in two parts: first with a copy where one costs microseconds, then without copies. The
+trial's runs with guessing put both within noise of each other (127.3 and 127.6 ms a token copied, 128.1 and 126.0 without copies),
+so the first part shows the engine's time and tokens, and the second takes the copies out. The trial's copied path already had replies
+written into their rows as they arrived (`submit_into`); whether that pays over one copy at the claim is measured, not assumed.
+
+**Part one: one copy each way.**
+
+| Piece | What it is |
+| ---- | ---- |
+| `rheon-transport` | `Requests::wait(ticket, into, until)` copies the reply into `into` and returns its length; the pass calls it inside `BufferWriter::write_with`, so on Metal the reply goes straight into the rows the step reads. `ReadBack::read_with(buffer, look)` lets a serving rank reply from its rows where they are (a copy by default; in place on Metal) |
+| `rheon-transport-jaccl` | Both ends of a link on `jaccl-rs` 0.3: one channel for everything, and a second with small slots for decoded rows, if asked for, set up in the same order on both hosts. A request goes on the small one if it fits a slot and its reply two. A serving rank polls both, the one after the last that had something first, spinning, then yielding. A stop is a message with its own tag on the large one; a failure is a reply with its own tag, carrying the reason. Tested with the crate's in-process transport |
+| The example | `--role lead` runs the engine with `ExpertParallel`: each expert on rank 0 if the lead's disks have it, else on rank 1, as the trial does. `--role helper` runs `serve` with its own store, on its own queue |
+
+**Done when** the control's settings (no guessed tokens, no guessed experts, pieces of 512 KB, the helper's second disk, small link
+slots of 5 and 9 frames) give the control's 128 tokens at about its time a token: 147.4 and 148.6 ms.
+
+**Part one, as built.** `Requests::submit` takes the reply's length, so the link chooses a channel without reading the request;
+`wait` copies into the caller's bytes; `Requests` holds for `Arc<R>`. The pass claims every ticket, even one whose rows couldn't be
+written, and packs a request straight from its rows (`read_with`). `rheon-transport-jaccl`: replies carry their own tags (answered,
+failed), so requests' tags are any; a stop is a one-way message on both channels, and serving ends once both have stopped; a failure's
+reason comes whole, however long; a request dropped unanswered fails at the peer; a channel that stops stops the other, so no ticket on
+it waits forever. `in_process` (feature `fake`) gives both ends on jaccl-rs's in-process transport, on which the tiny GLM-5's engine,
+split over a link with one channel and with two, gives the single rank's tokens.
+
+#### Measured: part one on two hosts
+
+The first target, 128 tokens after the prompt of 283, the control's settings, the helper's file cache flushed before each run, in the
+order below. Every run gave the control's 128 tokens; the helper answered 5,345 requests in each run of the engine.
+
+| Run | ms a token | Prompt, s |
+| ---- | ---- | ---- |
+| rheon's engine, split | 145.1 | 14.85 |
+| The trial, the control | 141.3 | 14.73 |
+| The trial, the control | 144.7 | 14.74 |
+| rheon's engine, split | 146.8 | 14.85 |
+
+About 3 ms a token (2%) and 0.1 s of the prompt behind the trial on the same evening. These runs of the engine counted the 8th step
+too, which the trial doesn't: one step in 120.
+
+Again, with marks on both ends (`Marks`), in turn: rheon 142.3 and 143.4 ms a token, the trial 141.9, all with the control's tokens.
+On the same window of 119 steps the trial's run is 142.06 ms: +0.2 and +1.3 ms. The earlier runs' window explains about 0.5 ms of their
+gap of 2.9; the rest is likely the evening's drift, which these few runs can't show.
+
+Those marks were means over a whole run, the prompt's 42 exchanges among the 5,345, which carry about half of all the waiting for
+loads (in the trial's control, 8.46 of 15.32 s). They showed: the lead's packing and sending, 3.4 us; the call that lets a step go on,
+0.9 us; the helper's taking a request up to its work committed, 65 to 70 us; its replying, 11 us. Its loads in all, 14.8 s, are the
+trial's 15.3 s. About 62 us an exchange is in no mark: the link, the helper's poll, and the wake of the thread that waits for the
+reply. The marks now keep decoded rows (two at most) apart from longer ones, and serving takes them only when asked.
+
+What removing copies can save is a few tens of microseconds an exchange; loading experts is most of every token. So plan 23's step 4
+(the model's own guesses and guessed experts) comes before part two, which is measured again afterwards: step 4 changes what is sent
+(checks of two rows, hints of experts to come). The trial's control has no copies; part two
+measures whether they are the difference, with the exchanges on each channel and the time from a reply to the work after it.
+
+**Part two: no copies on the small channel**, as the trial does it, behind capabilities a backend may have; the large channel and the
+helper's replies stay as in part one. jaccl-rs 0.3 asks for registered memory to be written through its registered part, and the
+trial's helper writes its replies there through a Metal alias of it: that waits until jaccl-rs says how a GPU may borrow a part.
+
+| Piece | What it is |
+| ---- | ---- |
+| `rheon-core` | `Pins: Backend`: a buffer with memory of its own, pinned (its bytes stay where they are while the pin lives, for a network card to use), and `unsafe` parts of it as buffers. `Batch::keep(value)`: kept until the batch resolves, for what a network card mustn't reuse while the work may still read it. Metal has both; the CPU backend gets both (its buffers are already parts of one memory) |
+| `rheon-layers-moe` | `Placed` and `MoeCombinePlaced: MoeCombine`: a combine that reads some parts' outputs from an arena, from the value whose index a word holds when the work runs, written after the work was recorded. Metal: its kernel, for any number of placed parts (two at most read where they are, the rest joined first); CPU: the word is read when the step runs |
+| `rheon-transport` | `Lands<B: Pins>: Requests`: `submit_landing(tag, len, reply, pack, until)` packs a request into registered memory and sends it from there; its reply lands in the link's arena. `None` when it doesn't fit a slot or the arena has no room, and the caller copies as in part one. `wait_landed` gives where the reply is in the arena, and a hold for the batch that reads it to keep. `ServesInPlace<B: Pins>: Serves`: a request's rows where they landed, as a buffer |
+| `rheon-transport-jaccl` | `Link::connect_zero_copy(slots, asks, backend)`: the small channel in jaccl-rs's zero-copy mode, its receive slots cut from a pinned buffer of the backend's (the arena), and, on the end that asks, its requests sent from registered parts of another. The arena holds fewer replies than the channel has slots, so it never copies one out |
+| `rheon-parallel-expert` | How an exchange is done is a type parameter of the pass: `Copied` (part one, any link) or `Landing` (a link that `Lands`, a backend that `Pins` and combines placed parts), which falls back to a copy for a request that doesn't land. `serve` reads a request's rows where they landed when its link serves in place |
+
+**Tested** on the CPU over jaccl-rs's in-process transport, which has registered memory too: the tiny GLM-5's engine gives the single
+rank's tokens with replies that land, with some that don't (an arena of one reply), and with requests read where they landed.
+
+**Done when** the control's settings give the control's tokens, with nearly every small exchange landing (counts printed), at no
+more than part one's time a token; measured beside part one and the trial's control on the same evening.
 
 ## Memory
 

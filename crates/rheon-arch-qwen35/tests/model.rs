@@ -1,0 +1,299 @@
+//! A made-up Qwen3.5 with experts against its authors' public code: three layers of gated delta attention and one of attention over
+//! all rows, each with routed experts stored stacked and a shared expert. `fixtures/generate.py` records the logits of each first part
+//! of its layers.
+
+use std::{fs, path::Path, sync::Arc};
+
+use half::bf16;
+use rheon_arch_qwen35::{Config, Qwen35, catalog, load, stacks};
+use rheon_backend_cpu::{Backend, Buffer};
+use rheon_core::{
+    Backend as _, Completion as _, Dense, Drive, ExpertKey, QuantFormat, Sequence, Step,
+    TensorSource as _, best_token,
+    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
+    lower::Arch,
+};
+use rheon_experts::{Resident, SourceReader, Stacked};
+use rheon_quant_mlx::Affine;
+use rheon_weights_safetensors::Safetensors;
+
+type Model<Q = Dense> = Qwen35<Backend, Q, Resident<Backend>>;
+type Source = Arc<Stacked<Arc<Safetensors<Vec<u8>>>>>;
+
+fn fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn source() -> Source {
+    source_of("made_up")
+}
+
+fn source_of(name: &str) -> Source {
+    let file = Safetensors::read(&fixture(&format!("{name}.safetensors"))).unwrap();
+    Arc::new(Stacked {
+        source: Arc::new(file),
+        stacks: stacks(),
+    })
+}
+
+fn document(name: &str) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(fixture(&format!("{name}.json"))).unwrap()).unwrap()
+}
+
+fn config() -> Config {
+    serde_json::from_value(document("made_up")).unwrap()
+}
+
+/// The model cut to its first `layers` layers, every expert loaded.
+fn model(source: &Source, layers: usize) -> Model {
+    let mut config = config();
+    config.layers.truncate(layers);
+    model_of(source, config, &Dense)
+}
+
+/// The model of `config`, stored in `format`, every expert loaded.
+fn model_of<Q: QuantFormat>(source: &Source, config: Config, format: &Q) -> Model<Q>
+where
+    Backend: rheon_layers_base::Embedding<Q>
+        + rheon_layers_base::BiasedLinear<Q>
+        + rheon_layers_ffn::FeedForward<Q>
+        + rheon_layers_ssm::GatedDelta<Q>
+        + rheon_layers_moe::MoeBlock<rheon_layers_moe::Swiglu, Q>,
+{
+    let layers = config.layers.len();
+    let catalog = Arc::new(catalog(&config, format, source).unwrap());
+    let reader = SourceReader::new(Arc::clone(&catalog), Arc::clone(source));
+    let keys = (0..layers).flat_map(|layer| {
+        (0..config.experts).map(move |e| ExpertKey {
+            layer: u16::try_from(layer).unwrap(),
+            expert: u16::try_from(e).unwrap(),
+        })
+    });
+    let backend = Arc::new(Backend::new());
+    let store = Resident::load(&*backend, &reader, keys).unwrap();
+    load(backend, config, format, source, catalog, store).unwrap()
+}
+
+/// The scores of `tokens`, read as one step, cut after each router, whose route lands on the host.
+fn step<A: Drive<Backend, Config = Config>>(
+    model: &A,
+    config: &Config,
+    sequence: &mut Sequence<A::State, Backend>,
+    tokens: &[u32],
+) -> Vec<f32> {
+    scored(model, config, sequence, tokens, Scored::Every)
+}
+
+/// The same, scoring the rows that `scored` says if it is a prompt chunk: none, if it scores none.
+fn scored<A: Drive<Backend, Config = Config>>(
+    model: &A,
+    config: &Config,
+    sequence: &mut Sequence<A::State, Backend>,
+    tokens: &[u32],
+    scored: Scored,
+) -> Vec<f32> {
+    let shape = if tokens.len() == 1 {
+        StepShape::Decode { sequences: 1 }
+    } else {
+        StepShape::Prefill {
+            tokens: tokens.len(),
+        }
+    };
+    let backend = Backend::new();
+    let plan = A::plan(config, shape, &mut PlanCtx::new(&backend).scoring(scored)).unwrap();
+    let (cuts, lands) = model.cuts(&plan);
+    // A chunk that scores nothing has no use for the last layer's experts.
+    let layers = config.layers.len() - usize::from(scored == Scored::Nothing && tokens.len() > 1);
+    assert_eq!(lands.len(), layers);
+    let moe = plan
+        .stages()
+        .iter()
+        .filter(|s| matches!(s.block, Block::Moe { .. }));
+    assert_eq!(moe.count(), layers);
+    let queue = Backend::new().new_queue().unwrap();
+    let mut step = Step::new(&queue);
+    step.stage(sequence, tokens.len()).unwrap();
+    let mut values = Bindings::new(&plan);
+    let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+    values
+        .bind(plan.inputs()[0], Bound::Buffer(Buffer::from_bytes(bytes)))
+        .unwrap();
+    let mut lands = lands.iter();
+    step.encode_segmented(
+        &queue,
+        &plan,
+        &Arch(model),
+        &mut values,
+        &[&*sequence],
+        &cuts,
+        |at, values| model.land(at, lands.next().unwrap(), values),
+    )
+    .unwrap();
+    let done = step.submit(&queue).unwrap();
+    done.done().wait_host().unwrap();
+    done.finish(&mut [sequence], &[tokens.len()]).unwrap();
+    let last = plan.stages().last().unwrap();
+    if last.block != Block::Head {
+        return Vec::new();
+    }
+    let last = last.outputs[0];
+    let bytes = values.buffer(last).unwrap().to_bytes();
+    (bytes.as_chunks().0.iter())
+        .map(|&b| bf16::from_le_bytes(b).to_f32())
+        .collect()
+}
+
+fn tokens(source: &Source) -> Vec<u32> {
+    let tokens = source.require("tokens").unwrap();
+    (tokens.bytes().as_chunks().0.iter())
+        .map(|&t| u32::from_le_bytes(t))
+        .collect()
+}
+
+/// Within `tolerance` of `want`, relative to the larger of a value and one: the sums of products, and the recurrence, run in other
+/// orders.
+fn close(got: &[f32], want: &[f32], tolerance: f32) {
+    assert_eq!(got.len(), want.len());
+    let worst = (got.iter().zip(want))
+        .map(|(g, w)| (g - w).abs() / w.abs().max(1.0))
+        .fold(0.0_f32, f32::max);
+    assert!(worst <= tolerance, "{worst} off");
+}
+
+/// Each row's best token, as the engine picks it.
+fn picks(scores: &[f32], vocab: usize) -> Vec<u32> {
+    let best = |row: &[f32]| best_token(row.iter().copied());
+    scores.chunks(vocab).map(best).collect()
+}
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
+#[test]
+fn each_first_part_of_the_layers_is_the_authors() {
+    let source = source();
+    let tokens = tokens(&source);
+    for layers in 1..=config().layers.len() {
+        let model = model(&source, layers);
+        let mut sequence = Sequence::new(model.state().unwrap());
+        let scores = step(&model, model.config(), &mut sequence, &tokens);
+        let want = source.require(&format!("logits.{layers}")).unwrap();
+        let want = want.to_f32s().unwrap();
+        assert!(scores.iter().chain(&want).all(|v| v.is_finite()));
+        if layers == 1 {
+            // A layer of delta attention and experts rounds as the authors' code does.
+            assert_eq!(bits(&scores), bits(&want));
+        }
+        // Then about one of bf16's steps a layer, measured: 0, 0.0039, 0.0039 and 0.0078.
+        let layers_f32 = f32::from(u8::try_from(layers).unwrap());
+        close(&scores, &want, layers_f32 / 256.0);
+        let vocab = model.config().vocab;
+        assert_eq!(picks(&scores, vocab), picks(&want, vocab), "{layers}");
+    }
+}
+
+#[test]
+fn a_prompt_in_pieces_then_decoding_is_the_whole() {
+    let source = source();
+    let (tokens, model) = (tokens(&source), model(&source, 4));
+    let mut whole = Sequence::new(model.state().unwrap());
+    let all = step(&model, model.config(), &mut whole, &tokens);
+    let mut pieces = Sequence::new(model.state().unwrap());
+    let mut parts = step(&model, model.config(), &mut pieces, &tokens[..5]);
+    parts.extend(step(&model, model.config(), &mut pieces, &tokens[5..11]));
+    for &token in &tokens[11..] {
+        parts.extend(step(&model, model.config(), &mut pieces, &[token]));
+    }
+    assert_eq!(bits(&parts), bits(&all));
+}
+
+#[test]
+fn a_branch_goes_on_from_where_it_was_made() {
+    let source = source();
+    let (tokens, model) = (tokens(&source), model(&source, 4));
+    let mut sequence = Sequence::new(model.state().unwrap());
+    let all = step(&model, model.config(), &mut sequence, &tokens);
+    let vocab = model.config().vocab;
+    let mut trunk = Sequence::new(model.state().unwrap());
+    step(&model, model.config(), &mut trunk, &tokens[..7]);
+    let made = trunk.checkpoint();
+    // The trunk goes another way first.
+    step(&model, model.config(), &mut trunk, &[1, 2, 3]);
+    let mut branch = Sequence::new(model.state().unwrap());
+    branch.restore(made).ok().unwrap();
+    let rest = step(&model, model.config(), &mut branch, &tokens[7..]);
+    assert_eq!(bits(&rest), bits(&all[7 * vocab..]));
+}
+
+/// The layer and row whose router ties exactly in the converted reference.
+const TIED: (usize, usize) = (2, 3);
+
+#[test]
+fn a_checkpoint_as_mlx_converts_it_is_read() {
+    let (source, document) = (source_of("converted"), document("converted"));
+    let gaps = source.require("gaps").unwrap().to_f32s().unwrap();
+    let ties: Vec<usize> = (0..gaps.len()).filter(|&at| gaps[at] == 0.0).collect();
+    assert_eq!(ties, [TIED.0 * gaps.len() / 4 + TIED.1]);
+    let format: Affine = serde_json::from_value(document["quantization"].clone()).unwrap();
+    let full: Config = serde_json::from_value(document).unwrap();
+    for layers in 1..=full.layers.len() {
+        let mut config = full.clone();
+        config.layers.truncate(layers);
+        let model = model_of(&source, config, &format);
+        let mut sequence = Sequence::new(model.state().unwrap());
+        let scores = step(&model, model.config(), &mut sequence, &tokens(&source));
+        let want = source
+            .require(&format!("logits.{layers}"))
+            .unwrap()
+            .to_f32s()
+            .unwrap();
+        assert!(scores.iter().chain(&want).all(|v| v.is_finite()));
+        let vocab = model.config().vocab;
+        assert_eq!(picks(&scores, vocab), picks(&want, vocab), "{layers}");
+        // The authors' products use weights rounded to bf16, rheon's as stored. In the third layer, row 3's router ties its last pick
+        // with the next expert exactly, the only tie of all: from there that row may take the other.
+        assert_eq!(scores.len(), want.len());
+        let off = |(g, w): (&[f32], &[f32])| {
+            let off = g
+                .iter()
+                .zip(w)
+                .map(|(g, w)| (g - w).abs() / w.abs().max(1.0));
+            off.fold(0.0_f32, f32::max)
+        };
+        let rows: Vec<f32> = scores
+            .chunks(vocab)
+            .zip(want.chunks(vocab))
+            .map(off)
+            .collect();
+        let layers_f32 = f32::from(u8::try_from(layers).unwrap());
+        for (row, off) in rows.iter().enumerate() {
+            let limit = if layers >= 3 && row == TIED.1 {
+                0.125
+            } else {
+                layers_f32 / 64.0
+            };
+            assert!(*off <= limit, "{layers} {row}: {rows:?}");
+        }
+    }
+}
+
+#[test]
+fn a_prompt_scores_its_last_row_alone_or_nothing() {
+    let source = source();
+    let (tokens, model) = (tokens(&source), model(&source, 4));
+    let (config, vocab) = (model.config(), model.config().vocab);
+    let mut whole = Sequence::new(model.state().unwrap());
+    let all = step(&model, config, &mut whole, &tokens);
+    let mut chunks = Sequence::new(model.state().unwrap());
+    let none = scored(&model, config, &mut chunks, &tokens[..5], Scored::Nothing);
+    assert_eq!(none, [0.0_f32; 0]);
+    let last = scored(&model, config, &mut chunks, &tokens[5..11], Scored::Last);
+    assert_eq!(bits(&last), bits(&all[10 * vocab..11 * vocab]));
+    for (at, &token) in tokens.iter().enumerate().skip(11) {
+        let row = step(&model, config, &mut chunks, &[token]);
+        assert_eq!(bits(&row), bits(&all[at * vocab..(at + 1) * vocab]));
+    }
+}

@@ -11,6 +11,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use rheon_backend_cpu::Backend;
@@ -20,7 +21,8 @@ use rheon_core::{
     TensorSource, TensorView,
 };
 use rheon_experts::{
-    Fading, Keep, MemoryReader, Most, OnDemand, Popular, Popularity, Reader, Recent, SourceReader,
+    Faded, Fading, Keep, MemoryReader, Most, OnDemand, Popular, Popularity, Reader, Recent,
+    SourceReader,
 };
 
 const fn key(expert: u16) -> ExpertKey {
@@ -30,10 +32,12 @@ const fn key(expert: u16) -> ExpertKey {
 /// Two parts per expert, full of its id. It counts reads, can fail them, and can hold them up.
 #[derive(Default)]
 struct Shared {
+    started: AtomicUsize,
     reads: AtomicUsize,
     fail: AtomicBool,
     short: AtomicBool,
     panic: AtomicBool,
+    order: Mutex<Vec<u16>>,
     gate: Mutex<bool>,
     opened: Condvar,
 }
@@ -60,6 +64,8 @@ impl Reader for Fake {
     }
 
     fn read(&self, key: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>> {
+        self.0.started.fetch_add(1, Ordering::SeqCst);
+        self.0.order.lock().unwrap().push(key.expert);
         let mut closed = self.0.gate.lock().unwrap();
         while *closed {
             closed = self.0.opened.wait(closed).unwrap();
@@ -444,6 +450,484 @@ fn a_panicking_read_abandons_its_load_and_a_retry_loads_again() {
     request(&store, &[1, 2]).unwrap().iter().for_each(check);
 }
 
+/// Waits until `done`, failing after a few seconds.
+fn until(done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(5), "waited too long");
+        thread::yield_now();
+    }
+}
+
+/// A store with threads that read.
+fn working(slots: u32, threads: usize) -> (Fake, OnDemand<Backend, Fake>) {
+    let fake = Fake::default();
+    let store = OnDemand::new(Arc::new(Backend::new()), slots, fake.clone()).unwrap();
+    (fake, store.with_workers(threads).unwrap())
+}
+
+#[test]
+fn requests_return_before_threads_have_read() {
+    for threads in [1, 3] {
+        let (fake, store) = working(6, threads);
+        fake.close();
+        let first = request(&store, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(ids(&first), [1, 2, 3, 4]);
+        // One that is loading is shared, and another waits behind it.
+        let second = request(&store, &[4, 5]).unwrap();
+        let mut leases = first.iter().chain(&second);
+        assert!(leases.all(|lease| lease.loaded().poll().is_none()));
+        assert_matches!(request(&store, &[6, 7]), Err(Error::Pinned));
+        fake.open();
+        first.iter().chain(&second).for_each(check);
+        assert_eq!(fake.reads(), 5 * 2);
+        drop((first, second));
+        request(&store, &[6, 7]).unwrap().iter().for_each(check);
+    }
+}
+
+#[test]
+fn threads_go_on_after_reads_that_fail_or_panic() {
+    let (fake, store) = working(2, 1);
+    for broken in [&fake.0.fail, &fake.0.panic] {
+        broken.store(true, Ordering::SeqCst);
+        let failed = request(&store, &[1]).unwrap();
+        assert_matches!(failed[0].loaded().wait_host(), Err(Error::Upstream(_)));
+        broken.store(false, Ordering::SeqCst);
+        drop(failed);
+        // Once the thread has let go of the slot, too.
+        let until = Instant::now() + Duration::from_secs(10);
+        let retry = loop {
+            match request(&store, &[1, 2]) {
+                Err(Error::Pinned) if Instant::now() < until => thread::yield_now(),
+                leases => break leases.unwrap(),
+            }
+        };
+        retry.iter().for_each(check);
+        drop(retry);
+        request(&store, &[3, 4]).unwrap().iter().for_each(check);
+    }
+}
+
+/// Parts that go to the same bytes, of which the later stay.
+struct Overlapping;
+
+impl Reader for Overlapping {
+    fn size(&self) -> usize {
+        12
+    }
+
+    fn parts(&self, _: ExpertKey) -> Result<Vec<Range<usize>>> {
+        Ok(vec![4..12, 2..8, 0..3, 5..5])
+    }
+
+    fn read(&self, _: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>> {
+        // The first would be last, if it could.
+        if part == 0 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let byte = u8::try_from(part).unwrap() + 1;
+        Ok(Cow::Owned(vec![byte; [8, 6, 3, 0][part]]))
+    }
+}
+
+#[test]
+fn parts_of_the_same_bytes_are_read_in_order() {
+    for threads in [0, 4] {
+        let store = OnDemand::new(Arc::new(Backend::new()), 1, Overlapping).unwrap();
+        let store = store.with_workers(threads).unwrap();
+        let lease = store.request(0, &[0], Priority::Demand).unwrap();
+        lease[0].loaded().wait_host().unwrap();
+        let want = [3, 3, 3, 2, 2, 2, 2, 2, 1, 1, 1, 1];
+        assert_eq!(lease[0].buffer().to_bytes(), want, "{threads}");
+    }
+}
+
+/// Two threads read the two parts of one expert at the same time.
+#[test]
+fn threads_share_a_load() {
+    let (fake, store) = working(2, 2);
+    fake.close();
+    let lease = request(&store, &[9]).unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while fake.0.started.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < until, "a thread for each part");
+        thread::yield_now();
+    }
+    assert!(lease[0].loaded().poll().is_none());
+    fake.open();
+    check(&lease[0]);
+    // A part that is short fails the load, whatever the other did.
+    fake.0.short.store(true, Ordering::SeqCst);
+    let failed = request(&store, &[4]).unwrap();
+    assert_matches!(failed[0].loaded().wait_host(), Err(Error::Upstream(e)) if matches!(*e, Error::Shape(_)));
+    fake.0.short.store(false, Ordering::SeqCst);
+    drop(failed);
+    drop(lease);
+    request(&store, &[5, 6]).unwrap().iter().for_each(check);
+}
+
+/// The read that has begun ends, and the loads are given up.
+#[test]
+fn a_store_that_is_dropped_leaves_nobody_waiting() {
+    let (fake, store) = working(4, 1);
+    fake.close();
+    let leases = request(&store, &[1, 2, 3]).unwrap();
+    while fake.0.started.load(Ordering::SeqCst) == 0 {
+        thread::yield_now();
+    }
+    // Though a read is held up.
+    drop(store);
+    let abandoned = |lease: &Lease<Backend>| {
+        let outcome = lease.loaded().wait_host();
+        assert_matches!(outcome, Err(Error::Upstream(e)) if matches!(*e, Error::Abandoned));
+    };
+    leases[1..].iter().for_each(abandoned);
+    assert!(leases[0].loaded().poll().is_none());
+    fake.open();
+    // Its other part was given up.
+    abandoned(&leases[0]);
+    assert_eq!(fake.reads(), 1);
+}
+
+/// Guesses wait behind what is needed, until they are.
+#[test]
+fn guesses_are_read_last() {
+    let (fake, store) = working(6, 1);
+    let guess = |ids: &[u16]| store.request(0, ids, Priority::Prefetch).unwrap();
+    fake.close();
+    let first = request(&store, &[1]).unwrap();
+    while fake.0.started.load(Ordering::SeqCst) == 0 {
+        thread::yield_now();
+    }
+    let guessed = guess(&[2, 3, 5]);
+    assert_eq!(ids(&guessed), [2, 3, 5]);
+    let second = request(&store, &[4]).unwrap();
+    let third = request(&store, &[3]).unwrap();
+    fake.open();
+    (first.iter().chain(&second).chain(&third).chain(&guessed)).for_each(check);
+    let order = fake.0.order.lock().unwrap().clone();
+    // Each has two parts.
+    assert_eq!(order, [1, 1, 4, 4, 3, 3, 2, 2, 5, 5]);
+    drop((first, second, third, guessed));
+    // One that is there already is only pinned.
+    let reads = fake.reads();
+    guess(&[2]).iter().for_each(check);
+    assert_eq!(fake.reads(), reads);
+}
+
+/// Guesses are read oldest first, or the one whose layer comes soonest after the one last needed; that layer and those before it
+/// come last.
+#[test]
+fn guesses_soonest_needed_are_read_first() {
+    for (soonest, want) in [
+        (false, [1, 1, 3, 3, 2, 2, 4, 4, 6, 6, 5, 5]),
+        (true, [1, 1, 5, 5, 4, 4, 3, 3, 6, 6, 2, 2]),
+    ] {
+        let (fake, store) = working(7, 1);
+        let store = store.with_soonest(soonest);
+        fake.close();
+        let first = store.request(2, &[1], Priority::Demand).unwrap();
+        while fake.0.started.load(Ordering::SeqCst) == 0 {
+            thread::yield_now();
+        }
+        let guessed: Vec<_> = [(9, 3), (2, 2), (4, 4), (1, 6), (3, 5)]
+            .into_iter()
+            .flat_map(|(layer, expert)| {
+                store.request(layer, &[expert], Priority::Prefetch).unwrap()
+            })
+            .collect();
+        fake.open();
+        first.iter().chain(&guessed).for_each(check);
+        assert_eq!(fake.0.order.lock().unwrap().clone(), want, "{soonest}");
+    }
+}
+
+/// With at most one thread on guesses, the other is free for what is needed.
+#[test]
+fn threads_kept_from_guesses_read_what_is_needed() {
+    let (fake, store) = working(6, 2);
+    let store = store.with_guessing(1);
+    fake.close();
+    let guessed = store.request(0, &[1, 2], Priority::Prefetch).unwrap();
+    until(|| fake.0.order.lock().unwrap().len() == 1);
+    let needed = request(&store, &[3]).unwrap();
+    until(|| fake.0.order.lock().unwrap().len() == 2);
+    assert_eq!(fake.0.order.lock().unwrap().clone(), [1, 3]);
+    fake.open();
+    needed.iter().chain(&guessed).for_each(check);
+}
+
+/// A guess that becomes needed is read by a thread that was kept from guesses.
+#[test]
+fn a_guess_that_becomes_needed_wakes_a_thread_kept_from_guesses() {
+    let (fake, store) = working(6, 2);
+    let store = store.with_guessing(1);
+    fake.close();
+    let guessed = store.request(0, &[1, 2], Priority::Prefetch).unwrap();
+    until(|| fake.0.order.lock().unwrap().len() == 1);
+    let needed = request(&store, &[2]).unwrap();
+    until(|| fake.0.order.lock().unwrap().len() == 2);
+    assert_eq!(fake.0.order.lock().unwrap().clone(), [1, 2]);
+    fake.open();
+    needed.iter().chain(&guessed).for_each(check);
+}
+
+/// With at most one thread on guesses, a failed guess frees its place, and the rest are read.
+#[test]
+fn threads_kept_from_guesses_read_every_guess() {
+    let (fake, store) = working(6, 2);
+    let store = store.with_guessing(1);
+    fake.0.fail.store(true, Ordering::SeqCst);
+    let failed = store.request(0, &[1], Priority::Prefetch).unwrap();
+    assert_matches!(failed[0].loaded().wait_host(), Err(_));
+    fake.0.fail.store(false, Ordering::SeqCst);
+    let guessed = store.request(0, &[2, 3, 4], Priority::Prefetch).unwrap();
+    guessed.iter().for_each(check);
+}
+
+/// A guess that nobody holds any more, and nobody has begun to read, isn't read. Whoever asks later has it read.
+#[test]
+fn guesses_that_nobody_holds_are_not_read() {
+    let (fake, store) = working(4, 1);
+    fake.close();
+    let first = request(&store, &[1]).unwrap();
+    while fake.0.started.load(Ordering::SeqCst) == 0 {
+        thread::yield_now();
+    }
+    let guessed = store.request(0, &[2, 3], Priority::Prefetch).unwrap();
+    let [gone, kept] = <[Lease<Backend>; 2]>::try_from(guessed).unwrap();
+    let loaded = gone.loaded().clone();
+    drop(gone);
+    fake.open();
+    check(&kept);
+    first.iter().for_each(check);
+    let outcome = loaded.wait_host();
+    assert_matches!(outcome, Err(Error::Upstream(e)) if matches!(*e, Error::Abandoned));
+    assert_eq!(fake.0.order.lock().unwrap().clone(), [1, 1, 3, 3]);
+    assert!(!store.is_reserved(key(2)));
+    request(&store, &[2]).unwrap().iter().for_each(check);
+    assert_eq!(fake.reads(), 3 * 2);
+}
+
+/// Nor do they keep their room from what is needed, while the thread is busy.
+#[test]
+fn guesses_that_nobody_holds_make_room() {
+    let (fake, store) = working(2, 1);
+    fake.close();
+    let first = request(&store, &[1]).unwrap();
+    while fake.0.started.load(Ordering::SeqCst) == 0 {
+        thread::yield_now();
+    }
+    let guessed = store.request(0, &[2], Priority::Prefetch).unwrap();
+    assert_matches!(request(&store, &[3]), Err(Error::Pinned));
+    let loaded = guessed[0].loaded().clone();
+    drop(guessed);
+    let second = request(&store, &[3]).unwrap();
+    let outcome = loaded.wait_host();
+    assert_matches!(outcome, Err(Error::Upstream(e)) if matches!(*e, Error::Abandoned));
+    fake.open();
+    first.iter().chain(&second).for_each(check);
+    assert_eq!(fake.0.order.lock().unwrap().clone(), [1, 1, 3, 3]);
+    drop((first, second));
+    // One that nobody holds is still read if it's asked for again before that.
+    fake.close();
+    let first = request(&store, &[4]).unwrap();
+    while fake.0.started.load(Ordering::SeqCst) < 5 {
+        thread::yield_now();
+    }
+    drop(store.request(0, &[5], Priority::Prefetch).unwrap());
+    let second = request(&store, &[5]).unwrap();
+    fake.open();
+    first.iter().chain(&second).for_each(check);
+}
+
+/// How often a rule was told of uses.
+#[derive(Clone, Default)]
+struct Counted(Arc<AtomicUsize>);
+
+impl Keep for Counted {
+    fn used(&mut self, _: u16, _: &[u16], _: Priority) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        false
+    }
+
+    fn next_to_drop(&mut self, _: &[ExpertKey]) -> usize {
+        0
+    }
+}
+
+/// A step without rows uses nothing, and is no step.
+#[test]
+fn steps_without_rows_do_not_count() {
+    let rule = Counted::default();
+    let backend = Arc::new(Backend::new());
+    let store = OnDemand::with_rule(backend, 3, Fake::default(), rule.clone()).unwrap();
+    let ask =
+        |ids: &[u16], rows, used: &[usize]| store.request_for(0, ids, rows, used, Priority::Demand);
+    assert!(ask(&[], 0, &[]).unwrap().is_empty());
+    assert_matches!(ask(&[1], 0, &[1]), Err(Error::Shape(_)));
+    assert_eq!(rule.0.load(Ordering::SeqCst), 0);
+    // One whose rows use no expert of this store is one.
+    assert!(ask(&[], 4, &[]).unwrap().is_empty());
+    ask(&[1], 4, &[2]).unwrap().iter().for_each(check);
+    assert_eq!(rule.0.load(Ordering::SeqCst), 2);
+}
+
+/// What many rows picked stays, and what few did goes first, though both were asked for at the same time.
+#[test]
+fn what_many_rows_pick_stays() {
+    let fake = Fake::default();
+    let rule = Faded::new(Fading::once(8.0)).unwrap();
+    let store = OnDemand::with_rule(Arc::new(Backend::new()), 3, fake.clone(), rule).unwrap();
+    let ask = |layer: u16, ids: &[u16]| {
+        let leases = store.request(layer, ids, Priority::Demand).unwrap();
+        leases.iter().for_each(check);
+    };
+    let many =
+        |rows, used: &[usize]| store.request_for(0, &[1, 2, 3], rows, used, Priority::Demand);
+    many(100, &[5, 90, 60]).unwrap().iter().for_each(check);
+    assert_matches!(many(100, &[5, 90]), Err(Error::Shape(_)));
+    assert_matches!(many(0, &[5, 90, 60]), Err(Error::Shape(_)));
+    // Guesses don't count.
+    let guess = store.request_for(0, &[1], 100, &[100], Priority::Prefetch);
+    guess.unwrap().iter().for_each(check);
+    // Another layer needs room, and then some more.
+    ask(1, &[4]);
+    let held = |expert| store.is_reserved(key(expert));
+    assert_eq!([1, 2, 3].map(held), [false, true, true]);
+    ask(1, &[4, 5]);
+    assert_eq!([1, 2, 3].map(held), [false, true, false]);
+}
+
+/// Keeps everything ready.
+struct AllReady;
+
+impl Keep for AllReady {
+    fn used(&mut self, _: u16, _: &[u16], _: Priority) -> bool {
+        false
+    }
+
+    fn next_to_drop(&mut self, _: &[ExpertKey]) -> usize {
+        0
+    }
+
+    fn is_ready(&self, _: ExpertKey) -> bool {
+        true
+    }
+}
+
+/// A guess that is given up isn't ready any more, even if what is asked for then is there already.
+#[test]
+fn guesses_that_make_room_are_not_ready() {
+    let fake = Fake::default();
+    let store = OnDemand::with_rule(Arc::new(Backend::new()), 3, fake.clone(), AllReady).unwrap();
+    let store = store.with_workers(1).unwrap();
+    let ask = |ids: &[u16], priority| store.request(0, ids, priority).unwrap();
+    ask(&[1], Priority::Demand).iter().for_each(check);
+    fake.close();
+    let busy = ask(&[2], Priority::Demand);
+    while fake.0.started.load(Ordering::SeqCst) < 3 {
+        thread::yield_now();
+    }
+    let guessed = ask(&[3], Priority::Prefetch);
+    assert_eq!(store.ready_slots(), 3);
+    drop(guessed);
+    let there = ask(&[1], Priority::Demand);
+    assert_eq!(store.ready_slots(), 2);
+    fake.open();
+    busy.iter().chain(&there).for_each(check);
+}
+
+/// Guesses take the room that is left, and fail nothing.
+#[test]
+fn guesses_without_room_are_left_out() {
+    let (fake, store) = working(3, 1);
+    let held = request(&store, &[1, 2]).unwrap();
+    let guessed = store.request(0, &[2, 3, 4], Priority::Prefetch).unwrap();
+    assert_eq!(ids(&guessed), [2, 3]);
+    held.iter().chain(&guessed).for_each(check);
+    assert_eq!(fake.reads(), 3 * 2);
+    let none = store.request(0, &[4, 5], Priority::Prefetch).unwrap();
+    assert!(none.is_empty());
+    assert_matches!(request(&store, &[4]), Err(Error::Pinned));
+}
+
+/// Those before end once they have done what was asked of them.
+#[test]
+fn other_threads_take_over_from_those_before() {
+    let (fake, store) = working(6, 1);
+    fake.close();
+    let first = request(&store, &[1, 2]).unwrap();
+    let store = store.with_workers(2).unwrap();
+    let second = request(&store, &[3]).unwrap();
+    fake.open();
+    first.iter().chain(&second).for_each(check);
+    // None: the request reads.
+    let store = store.with_workers(0).unwrap();
+    let leases = request(&store, &[4]).unwrap();
+    assert!(leases[0].loaded().poll().is_some());
+    leases.iter().for_each(check);
+    assert_eq!(fake.reads(), 4 * 2);
+}
+
+#[test]
+fn every_slot_is_ready_if_all_are_to_be() {
+    let (_, store) = popular(3);
+    let store = store.with_all_ready();
+    assert_eq!(store.ready_slots(), 3);
+    for expert in 1..6 {
+        ask(&store, &[expert]);
+        assert!(store.is_ready(key(expert)));
+        assert_eq!(store.ready_slots(), 3);
+    }
+}
+
+/// Reads straight into the slot, or fails after it has begun.
+struct Straight {
+    fails: AtomicBool,
+}
+
+impl Reader for Straight {
+    fn size(&self) -> usize {
+        16
+    }
+
+    fn parts(&self, _: ExpertKey) -> Result<Vec<Range<usize>>> {
+        Ok(vec![0..6, 8..16])
+    }
+
+    fn read(&self, _: ExpertKey, _: usize) -> Result<Cow<'_, [u8]>> {
+        unreachable!("it's read where it goes")
+    }
+
+    fn read_into(&self, key: ExpertKey, part: usize, at: usize, to: &mut [u8]) -> Result<()> {
+        assert_eq!((at, to.len()), (0, [6, 8][part]));
+        to.fill(u8::try_from(key.expert).unwrap());
+        if self.fails.load(Ordering::SeqCst) {
+            return Err(Error::Backend("read failed".into()));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn readers_may_read_straight_into_a_slot() {
+    let reader = Straight {
+        fails: AtomicBool::new(true),
+    };
+    let store = OnDemand::new(Arc::new(Backend::new()), 1, reader).unwrap();
+    let request = |id: u16| store.request(0, &[id], Priority::Demand).unwrap();
+    let failed = request(7);
+    assert_matches!(failed[0].loaded().wait_host(), Err(Error::Upstream(_)));
+    drop(failed);
+    store.reader().fails.store(false, Ordering::SeqCst);
+    let lease = request(5);
+    lease[0].loaded().wait_host().unwrap();
+    let bytes = lease[0].buffer().to_bytes();
+    assert_eq!((&bytes[..6], &bytes[8..]), (&[5; 6][..], &[5; 8][..]));
+}
+
 /// Tensors in memory.
 struct Source(HashMap<String, (TensorDesc, Vec<u8>)>);
 
@@ -532,5 +1016,131 @@ fn a_layer_in_memory_is_added_once() {
     let bytes = lease[0].buffer().to_bytes();
     for part in long.parts() {
         assert_eq!(bytes[part.range.clone()], record[part.range.clone()]);
+    }
+}
+
+/// Each byte is its place in the record; it notes each piece it reads.
+#[derive(Default)]
+struct Placed {
+    pieces: Mutex<Vec<(usize, usize, usize)>>,
+}
+
+impl Reader for Placed {
+    fn size(&self) -> usize {
+        24
+    }
+
+    fn parts(&self, _: ExpertKey) -> Result<Vec<Range<usize>>> {
+        Ok(vec![0..7, 8..8, 10..24])
+    }
+
+    fn read(&self, _: ExpertKey, _: usize) -> Result<Cow<'_, [u8]>> {
+        unreachable!("it's read where it goes")
+    }
+
+    fn read_into(&self, key: ExpertKey, part: usize, at: usize, to: &mut [u8]) -> Result<()> {
+        let start = self.parts(key)?[part].start + at;
+        for (i, byte) in to.iter_mut().enumerate() {
+            *byte = u8::try_from(start + i).unwrap();
+        }
+        self.pieces.lock().unwrap().push((part, at, to.len()));
+        Ok(())
+    }
+}
+
+#[test]
+fn pieces_fill_what_whole_parts_do() {
+    let want: Vec<u8> = (0..24)
+        .map(|i| if (7..10).contains(&i) { 0 } else { i })
+        .collect();
+    for (threads, piece, most) in [
+        (0, 3, 14),
+        (1, 0, 14),
+        (1, 3, 3),
+        (3, 1, 1),
+        (3, 5, 5),
+        (2, 100, 14),
+    ] {
+        let store = OnDemand::new(Arc::new(Backend::new()), 1, Placed::default()).unwrap();
+        let store = store.with_pieces(piece).with_workers(threads).unwrap();
+        let lease = store.request(0, &[0], Priority::Demand).unwrap();
+        lease[0].loaded().wait_host().unwrap();
+        assert_eq!(lease[0].buffer().to_bytes(), want, "{threads} {piece}");
+        let mut pieces = store.reader().pieces.lock().unwrap().clone();
+        pieces.sort_unstable();
+        // Each part's pieces follow one another and end where it does; the empty part is one empty piece.
+        for (part, len) in [(0, 7), (1, 0), (2, 14)] {
+            let of: Vec<_> = pieces.iter().filter(|p| p.0 == part).collect();
+            let mut at = 0;
+            for &&(_, from, n) in &of {
+                assert_eq!(from, at);
+                assert!(n <= most);
+                at += n;
+            }
+            assert_eq!(
+                (at, of.is_empty()),
+                (len, false),
+                "{threads} {piece} {part}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pieces_are_cut_from_what_a_reader_gives() {
+    let (fake, store) = working(4, 3);
+    let store = store.with_pieces(3);
+    request(&store, &[1, 9]).unwrap().iter().for_each(check);
+    // The default reads a whole part for each piece.
+    assert_eq!(fake.reads(), 3 + 3 + 3 + 8);
+    fake.0.short.store(true, Ordering::SeqCst);
+    let short = request(&store, &[2]).unwrap();
+    assert_matches!(short[0].loaded().wait_host(), Err(Error::Upstream(_)));
+}
+
+#[test]
+fn what_is_needed_goes_before_the_rest_of_a_guess() {
+    let (fake, store) = working(4, 1);
+    let store = store.with_pieces(3);
+    fake.close();
+    let guess = store.request(0, &[1], Priority::Prefetch).unwrap();
+    // The thread holds the guess's first piece.
+    while fake.0.started.load(Ordering::SeqCst) == 0 {
+        thread::yield_now();
+    }
+    let needed = request(&store, &[2]).unwrap();
+    fake.open();
+    needed.iter().chain(&guess).for_each(check);
+    let order = fake.0.order.lock().unwrap().clone();
+    assert_eq!(order, [&[1][..], &[2; 6], &[1; 5]].concat());
+}
+
+/// Its part doesn't fit in a slot.
+struct OutOfPlace;
+
+impl Reader for OutOfPlace {
+    fn size(&self) -> usize {
+        8
+    }
+
+    fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
+        // Past the slot, or backwards.
+        let bad = [4..9, Range { start: 6, end: 5 }];
+        Ok(vec![0..4, bad[usize::from(key.expert)].clone()])
+    }
+
+    fn read(&self, _: ExpertKey, _: usize) -> Result<Cow<'_, [u8]>> {
+        unreachable!("nothing is read")
+    }
+}
+
+#[test]
+fn parts_outside_a_slot_are_refused_before_anything_is_reserved() {
+    let store = OnDemand::new(Arc::new(Backend::new()), 1, OutOfPlace).unwrap();
+    let store = store.with_pieces(1).with_workers(1).unwrap();
+    for expert in [0, 1] {
+        let got = store.request(0, &[expert], Priority::Demand);
+        assert_matches!(got, Err(Error::Shape(_)), "{expert}");
+        assert!(!store.is_reserved(key(expert)));
     }
 }

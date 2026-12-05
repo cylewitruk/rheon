@@ -55,6 +55,30 @@ impl<B: Backend, S: State<B>> States<B, S> {
         Arc::ptr_eq(&self.params, params)
     }
 
+    /// Room for a step of `tokens` rows, each state's made by `stage`.
+    fn staged(
+        &self,
+        tokens: usize,
+        stage: impl Fn(&B, &S::Params, &S::Kept, Place) -> Result<S::Step>,
+    ) -> Result<Pending<B, S>> {
+        let at = Place {
+            start: self.position,
+            rows: tokens,
+        };
+        if at.start.checked_add(at.rows).is_none() {
+            return Err(Error::Shape(format!(
+                "a step of {tokens} rows at {}",
+                at.start
+            )));
+        }
+        let states = self.params.iter().zip(&self.kept);
+        let steps = states.map(|(p, kept)| stage(&self.backend, p, kept, at));
+        Ok(Pending {
+            at,
+            steps: steps.collect::<Result<_>>()?,
+        })
+    }
+
     /// What is kept in state `state`.
     pub fn kept(&self, state: usize) -> Option<&S::Kept> {
         self.kept.get(state)
@@ -124,22 +148,11 @@ impl<B: Backend, S: State<B>> SequenceState for States<B, S> {
     }
 
     fn stage(&mut self, tokens: usize) -> Result<Self::Pending> {
-        let at = Place {
-            start: self.position,
-            rows: tokens,
-        };
-        if at.start.checked_add(at.rows).is_none() {
-            return Err(Error::Shape(format!(
-                "a step of {tokens} rows at {}",
-                at.start
-            )));
-        }
-        let states = self.params.iter().zip(&self.kept);
-        let steps = states.map(|(p, kept)| S::stage(&self.backend, p, kept, at));
-        Ok(Pending {
-            at,
-            steps: steps.collect::<Result<_>>()?,
-        })
+        self.staged(tokens, S::stage)
+    }
+
+    fn stage_checked(&mut self, tokens: usize) -> Result<Self::Pending> {
+        self.staged(tokens, S::stage_checked)
     }
 
     fn held<'a>(&'a self, step: &'a mut Self::Pending, used: StateUse) -> Result<Self::Held<'a>> {

@@ -11,7 +11,7 @@ use std::{
     result,
 };
 
-use config::{Config, ConfigError, File, Map, Source, ValueKind};
+use config::{Config, ConfigError, File, FileFormat, Map, Source, ValueKind};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
@@ -61,6 +61,12 @@ impl Layers {
         self.with(Layer::File(file.into()))
     }
 
+    /// Adds settings written in TOML, as a file of them would be: for settings built into a program.
+    #[must_use]
+    pub fn toml(self, text: &'static str) -> Self {
+        self.with(Layer::Toml(text))
+    }
+
     /// Adds one setting, by its path: `run.blocks`, `case[0].name`.
     pub fn set(self, path: &str, value: Value) -> Result<Self> {
         let value = plain(value)?;
@@ -101,7 +107,19 @@ impl Layers {
         let mut all = config::Value::from(Map::<String, config::Value>::new());
         for layer in self.0 {
             match layer {
-                Layer::File(file) => merge(&mut all, read(&file)?),
+                Layer::File(file) => {
+                    merge(
+                        &mut all,
+                        read(&File::from(file.as_path()), &file.display())?,
+                    );
+                }
+                Layer::Toml(text) => merge(
+                    &mut all,
+                    read(
+                        &File::from_str(text, FileFormat::Toml),
+                        &"settings built in",
+                    )?,
+                ),
                 Layer::One(one) => one.collect_to(&mut all)?,
             }
         }
@@ -131,13 +149,14 @@ pub fn strictly<T: DeserializeOwned>(value: &Value) -> Result<Read<T>> {
 enum Layer {
     /// A file. Its names are names, also where they look like paths.
     File(PathBuf),
+    /// The same, as text.
+    Toml(&'static str),
     One(One),
 }
 
-fn read(file: &Path) -> Result<config::Value> {
-    let table = config::Value::from(File::from(file).collect()?);
-    check_numbers(&table, &mut Vec::new())
-        .map_err(|e| Error(format!("{}: {e}", file.display())))?;
+fn read(source: &impl Source, name: &dyn fmt::Display) -> Result<config::Value> {
+    let table = config::Value::from(source.collect()?);
+    check_numbers(&table, &mut Vec::new()).map_err(|e| Error(format!("{name}: {e}")))?;
     Ok(table)
 }
 

@@ -463,8 +463,14 @@ pub enum Family {
     #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     Quantized,
     /// Quantized products of rows that each have a matrix of their own.
-    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(feature = "moe", feature = "attn"), feature = "quant-mlx")),
+        allow(dead_code)
+    )]
     Picked,
+    /// rheon's quantized products, for any number of rows.
+    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
+    Fused,
     /// The sum of a product's parts.
     #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     SplitSum,
@@ -495,6 +501,8 @@ pub enum Family {
     /// rheon's residuals.
     #[cfg_attr(not(feature = "residual"), allow(dead_code))]
     Residual,
+    /// Work that nobody needs.
+    Awake,
     /// rheon's recurrences.
     #[cfg_attr(not(feature = "ssm"), allow(dead_code))]
     Ssm,
@@ -511,6 +519,8 @@ impl Family {
             | Self::Moe
             | Self::Attn
             | Self::Residual
+            | Self::Awake
+            | Self::Fused
             | Self::Ssm => &[],
             Self::Softmax => &["defines.h", "utils.h", "softmax.h"],
             Self::Matrix => &[
@@ -552,6 +562,8 @@ impl Family {
             Self::Ffn => own!("ffn"),
             Self::Moe => own!("moe"),
             Self::Residual => own!("residual"),
+            Self::Awake => own!("awake"),
+            Self::Fused => own!("fused"),
             Self::Ssm => own!("ssm"),
             Self::Attn => own!("attn"),
             Self::Picked => include_str!("../kernels/picked.metal"),
@@ -569,6 +581,7 @@ impl Family {
         match self {
             Self::Quantized
             | Self::Picked
+            | Self::Fused
             | Self::SplitSum
             | Self::Vector
             | Self::Exchanged
@@ -578,7 +591,7 @@ impl Family {
             | Self::Softmax
             | Self::Attn
             | Self::Ssm => true,
-            Self::Elementwise | Self::Ffn | Self::Residual => false,
+            Self::Elementwise | Self::Ffn | Self::Residual | Self::Awake => false,
         }
     }
 }
@@ -604,8 +617,16 @@ impl Kernel {
         }
     }
 
+    /// Whether it finds matrices by their addresses.
+    fn reads_addresses(&self) -> bool {
+        match self.family {
+            Family::Picked => true,
+            Family::Fused => self.template != "fused_rows",
+            _ => false,
+        }
+    }
+
     /// The same instance with function constants, by index.
-    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
     pub fn with_constants(mut self, constants: &[(usize, bool)]) -> Self {
         self.constants = constants.into();
         self
@@ -710,16 +731,23 @@ impl Kernels {
         compiled.keys().map(Kernel::to_string).collect()
     }
 
-    /// Makes kernels of `template` fail from now on.
+    /// Makes kernels fail from now on: one, or all of a template.
     #[cfg(all(test, feature = "moe"))]
-    pub fn break_template(&self, template: &'static str) {
-        *self.broken.lock().unwrap_or_else(PoisonError::into_inner) = Some(template);
+    pub fn break_kernel(&self, name: &'static str) {
+        *self.broken.lock().unwrap_or_else(PoisonError::into_inner) = Some(name);
+    }
+
+    /// Whether kernels can read by address.
+    pub fn read_addresses(&self) -> bool {
+        self.device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2
     }
 
     /// `kernel`, compiled.
     pub fn get(&self, kernel: Kernel) -> Result<Pipeline> {
         #[cfg(test)]
-        if *self.broken.lock().unwrap_or_else(PoisonError::into_inner) == Some(kernel.template) {
+        if (self.broken.lock().unwrap_or_else(PoisonError::into_inner))
+            .is_some_and(|broken| [kernel.template, &kernel.to_string()].contains(&broken))
+        {
             return Err(Error::Backend(format!("{kernel} is broken")));
         }
         let mut compiled = self.compiled.lock().unwrap_or_else(PoisonError::into_inner);
@@ -737,8 +765,7 @@ impl Kernels {
         if !available!(macos = 15.0) {
             return Err(Error::Unsupported("Metal kernels before macOS 15"));
         }
-        let addresses = self.device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2;
-        if kernel.family == Family::Picked && !addresses {
+        if kernel.reads_addresses() && !self.read_addresses() {
             return Err(Error::Unsupported("GPUs that read nothing by address"));
         }
         let options = MTLCompileOptions::new();

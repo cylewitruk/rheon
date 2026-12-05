@@ -14,6 +14,27 @@ pub trait Reader: Send + Sync {
     fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>>;
     /// The bytes of part `part` of `key`'s record.
     fn read(&self, key: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>>;
+
+    /// Reads the bytes of part `part` of `key`'s record from byte `at` of it into `to`. If it fails, `to` holds anything.
+    ///
+    /// The default copies from [`read`](Self::read), whole parts each time, which suits records already in memory. A reader from
+    /// disk reads just those bytes.
+    fn read_into(&self, key: ExpertKey, part: usize, at: usize, to: &mut [u8]) -> Result<()> {
+        let bytes = self.read(key, part)?;
+        let len = self.parts(key)?.get(part).map(ExactSizeIterator::len);
+        let piece = (len == Some(bytes.len()))
+            .then(|| bytes.get(at..at.checked_add(to.len())?))
+            .flatten();
+        let Some(piece) = piece else {
+            return Err(Error::Shape(format!(
+                "{} bytes at {at} of part {part} of {key:?}, of {} read and {len:?} placed",
+                to.len(),
+                bytes.len(),
+            )));
+        };
+        to.copy_from_slice(piece);
+        Ok(())
+    }
 }
 
 /// Reads experts' tensors from a checkpoint, as a catalog names them.

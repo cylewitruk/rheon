@@ -39,6 +39,8 @@ pub struct Config {
     pub feed_bias: bool,
     /// Whether the head is the embedding.
     pub tied: bool,
+    /// Tokens that end a reply (`eos_token_id`): 2 if the document doesn't say, none if it says none.
+    pub ends: Vec<u32>,
 }
 
 impl Config {
@@ -105,6 +107,13 @@ struct Document {
     rms_norm_eps: f32,
     #[serde(default)]
     tie_word_embeddings: bool,
+    /// Without it, 2; with no value, none.
+    #[serde(
+        default = "Document::ends",
+        rename = "eos_token_id",
+        deserialize_with = "rheon_core::token_ids"
+    )]
+    ends: Vec<u32>,
     #[serde(default)]
     attention_bias: bool,
     #[serde(default)]
@@ -160,6 +169,10 @@ impl Document {
 
     const fn vocab() -> usize {
         32000
+    }
+
+    fn ends() -> Vec<u32> {
+        vec![2]
     }
 
     const fn hidden() -> usize {
@@ -354,6 +367,7 @@ impl TryFrom<Document> for Config {
             attention_bias: d.attention_bias,
             feed_bias: d.mlp_bias,
             tied: d.tie_word_embeddings,
+            ends: d.ends,
         };
         config.validate()?;
         Ok(config)

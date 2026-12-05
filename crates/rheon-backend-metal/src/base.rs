@@ -2,11 +2,15 @@
 
 use std::{fmt, sync::Arc};
 
+use objc2_metal::MTLComputePipelineState as _;
+
 use rheon_core::{
     CacheRows, DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _, Layout, QuantFormat,
     RecordPart, Result, TensorDesc, TensorView, WeightArithmetic, backend::DeviceBuffer as _,
 };
-use rheon_layers_base::{Add, CopyRows, ExactLinear, NormParams, RmsNorm};
+use rheon_layers_base::{
+    Add, BestTokens, CopyRows, DecideTokens, ExactLinear, NormParams, RmsNorm,
+};
 
 #[cfg(feature = "quant-mlx")]
 use crate::affine::{self, Quantized};
@@ -76,14 +80,14 @@ impl Matrix {
         match (&self.0, &other.0) {
             #[cfg(feature = "quant-mlx")]
             (Kind::Quantized(a), Kind::Quantized(b)) => {
-                arithmetic == WeightArithmetic::Stored && a.is_like(b)
+                arithmetic != WeightArithmetic::Rounded && a.is_like(b)
             }
             _ => false,
         }
     }
 
     /// The matrix, if it's quantized.
-    #[cfg(all(feature = "moe", feature = "quant-mlx"))]
+    #[cfg(all(any(feature = "moe", feature = "attn"), feature = "quant-mlx"))]
     pub const fn quantized(&self) -> Option<&Quantized> {
         match &self.0 {
             Kind::Quantized(matrix) => Some(matrix),
@@ -298,7 +302,7 @@ pub fn takes_any_rows<'a>(
     arithmetic: WeightArithmetic,
     mut matrices: impl Iterator<Item = &'a Matrix>,
 ) -> bool {
-    arithmetic == WeightArithmetic::Stored && matrices.all(|m| m.unquantized().is_err())
+    arithmetic != WeightArithmetic::Rounded && matrices.all(|m| m.unquantized().is_err())
 }
 
 /// Forward products with experts' matrices, whose rows are picks: with the kernels that MLX's gathers use. Each matrix has the next
@@ -360,11 +364,55 @@ pub unsafe fn gathered(
                     .collect();
                 let x = (x.clone(), taken);
                 // SAFETY: as for this function: all that are alike are quantized, and the size is checked.
-                unsafe { affine::picked(backend, batch, dtype, &matrices, x, out, size) }?;
+                unsafe {
+                    affine::picked(backend, batch, dtype, arithmetic, &matrices, x, out, size)
+                }?;
             }
         }
     }
     Ok(())
+}
+
+/// Products of rows that take turns with `matrices`, in one launch. Records nothing, and returns `false`, if no kernel does that.
+///
+/// # Safety
+///
+/// `x` and `out` must hold the rows of `size`, and the matrices must not be records'.
+#[cfg(feature = "attn")]
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
+#[cfg_attr(
+    not(feature = "quant-mlx"),
+    expect(
+        unused_variables,
+        clippy::needless_pass_by_value,
+        clippy::unnecessary_wraps,
+        reason = "no kernel does it for unquantized matrices"
+    )
+)]
+pub unsafe fn turns(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    transposed: bool,
+    matrices: &[Matrix],
+    views: [View; 2],
+    size: Size,
+) -> Result<bool> {
+    #[cfg(feature = "quant-mlx")]
+    if arithmetic == WeightArithmetic::Stored {
+        for matrix in matrices {
+            matrix.check_size(transposed, size)?;
+        }
+        let quantized: Option<Vec<_>> = matrices.iter().map(Matrix::quantized).collect();
+        if let Some(quantized) = quantized.filter(|all| all.iter().all(|m| all[0].is_like(m))) {
+            // SAFETY: as for this function, and the size is checked.
+            return unsafe {
+                affine::turns(backend, batch, dtype, transposed, &quantized, views, size)
+            };
+        }
+    }
+    Ok(false)
 }
 
 /// The product `x · matrixᵀ` of a matrix of `[outputs, inputs]`, whose terms are added in the order of MLX's product with the
@@ -597,6 +645,33 @@ pub unsafe fn convert(
     unsafe { values(backend, batch, kernel, [count, 1], arguments) }
 }
 
+/// Records a copy of `count` values as another type, from those of `x` that start at the index that the first 32-bit word of `place`
+/// holds when the work runs. Those past the first `limit` of `x` are zero.
+///
+/// # Safety
+///
+/// `x` must hold `limit` values, `out` `count`, and `place` a word.
+#[cfg(feature = "moe")]
+pub unsafe fn convert_placed(
+    backend: &Backend,
+    batch: &mut Batch,
+    kinds: [Scalar; 2],
+    [count, limit]: [usize; 2],
+    [x, place, out]: [View; 3],
+) -> Result<()> {
+    let limit =
+        i32::try_from(limit).map_err(|_| Error::Shape(format!("{limit} values to copy from")))?;
+    let kernel = Kernel::new(
+        Family::Elementwise,
+        "convert_placed",
+        &kinds.map(|kind| kind.to_string()),
+    );
+    let buffers = [(x, Use::Read), (place, Use::Read), (out, Use::Write)];
+    let arguments = Arguments::in_order(buffers, [limit]);
+    // SAFETY: the kernel writes one value of `out` per thread, reads `place`'s first word, and `x` within `limit`.
+    unsafe { values(backend, batch, kernel, [count, 1], arguments) }
+}
+
 /// Records the sum of `parts` partial products of `[rows, outputs]` values.
 ///
 /// # Safety
@@ -625,12 +700,18 @@ pub unsafe fn add_parts(
     unsafe { launch(backend, batch, &sum, arguments) }
 }
 
-/// Records an embedding of `tokens` from a matrix of `[rows, cols]`: a check of the tokens, then the launch that
-/// `arguments` gives for the checked copy and its count.
+/// The function constant that has an embedding check tokens that the device wrote, and where it takes its flag and their limit.
+const WRITTEN_TOKENS: usize = 300;
+const TOKEN_FLAG: usize = 8;
+const TOKEN_LIMIT: usize = 9;
+
+/// Records an embedding of `tokens` from a matrix of `[rows, cols]`, by the launch that `arguments` gives for tokens and their
+/// count. Tokens that the host wrote are checked, and copied, before the work; those that the device wrote, by the kernel.
 ///
 /// # Safety
 ///
-/// As for [`Dispatch::new`], given that every token is below `rows`.
+/// As for [`Dispatch::new`], given that the kernel reads row `token` of the matrix for each token below `rows`, and with the
+/// function constant [`WRITTEN_TOKENS`], a token not below `rows` as row 0, raising the flag at [`TOKEN_FLAG`].
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 pub unsafe fn embedding(
     backend: &Backend,
@@ -638,24 +719,35 @@ pub unsafe fn embedding(
     dtype: DType,
     [rows, cols]: [usize; 2],
     kernel: Kernel,
-    tokens: &Buffer,
+    (tokens, written): (&Buffer, bool),
     out: &Buffer,
     arguments: impl FnOnce(View, View, i32) -> Arguments,
 ) -> Result<()> {
     let count = TensorDesc::count_rows(DType::U32, 1, tokens.byte_len())?;
     TensorDesc::new(dtype, [count, cols]).check_bytes(out.byte_len())?;
+    let (grid, group) = (Grid::Threads([cols, count, 1]), [cols.min(32), 1, 1]);
+    if written {
+        let arguments = arguments(view(tokens), view(out), constant(cols)?)
+            .flag(backend, TOKEN_FLAG, "a token out of range")?
+            .constant(TOKEN_LIMIT, constant(rows)?.to_ne_bytes());
+        let launch = Launch {
+            kernel: kernel.with_constants(&[(WRITTEN_TOKENS, true)]),
+            grid,
+            group,
+        };
+        // SAFETY: as for this function; the kernel reads a token out of range as row 0, and its flag fails the batch.
+        return unsafe { self::launch(backend, batch, &launch, arguments) };
+    }
     let checked = Arc::new(Allocation::new(backend, tokens.byte_len())?);
     let arguments = arguments(View::from(Arc::clone(&checked)), view(out), constant(cols)?);
-    let launch = Launch {
-        kernel,
-        grid: Grid::Threads([cols, count, 1]),
-        group: [cols.min(32), 1, 1],
-    };
-    let pipeline = backend.kernels.get(launch.kernel.clone())?;
-    // SAFETY: as for this function; the check below comes first, and fails the batch unless every token is in range.
-    let dispatch = unsafe { Dispatch::new(pipeline, arguments, launch.grid, launch.group) }?;
-    let check = Check::new(Arc::clone(&tokens.0), checked, rows);
-    batch.steps.push(Step::Check(check));
+    let pipeline = backend.kernels.get(kernel)?;
+    // SAFETY: as for this function; the check comes first, and fails the batch unless every token is in range.
+    let dispatch = unsafe { Dispatch::new(pipeline, arguments, grid, group) }?;
+    batch.steps.push(Step::Check(Check::new(
+        Arc::clone(&tokens.0),
+        checked,
+        rows,
+    )));
     batch.steps.push(Step::Run(Command::Dispatch(dispatch)));
     Ok(())
 }
@@ -666,7 +758,7 @@ pub fn embed_rows(
     batch: &mut Batch,
     dtype: DType,
     matrix: &Matrix,
-    tokens: &Buffer,
+    tokens: (&Buffer, bool),
     out: &Buffer,
 ) -> Result<()> {
     match &matrix.0 {
@@ -697,6 +789,10 @@ pub fn embed_rows(
 
 /// Of rows of whole words.
 impl CopyRows for Backend {
+    fn copies(&self, width: usize) -> bool {
+        width.is_multiple_of(WORD)
+    }
+
     fn copy_rows(
         &self,
         batch: &mut Batch,
@@ -885,7 +981,19 @@ macro_rules! matrix_families {
                 out: &mut $crate::Buffer,
             ) -> rheon_core::Result<()> {
                 <$format as $crate::base::Format>::check(matrix)?;
-                $crate::base::embed_rows(self, batch, dtype, matrix, tokens, out)
+                $crate::base::embed_rows(self, batch, dtype, matrix, (tokens, false), out)
+            }
+
+            fn embed_written(
+                &self,
+                batch: &mut $crate::Batch,
+                dtype: rheon_core::DType,
+                matrix: &$crate::base::Matrix,
+                tokens: &$crate::Buffer,
+                out: &mut $crate::Buffer,
+            ) -> rheon_core::Result<()> {
+                <$format as $crate::base::Format>::check(matrix)?;
+                $crate::base::embed_rows(self, batch, dtype, matrix, (tokens, true), out)
             }
         }
     };
@@ -900,6 +1008,136 @@ impl Format for Dense {
 
 /// Every row is a batch of its own.
 impl ExactLinear<Dense> for Backend {}
+
+impl DecideTokens for Backend {
+    fn decide(
+        &self,
+        batch: &mut Batch,
+        picks: &Buffer,
+        tokens: &Buffer,
+        waited: bool,
+        [record, copy]: [&mut Buffer; 2],
+        after: &mut Buffer,
+    ) -> Result<()> {
+        let rows = TensorDesc::count_rows(DType::U32, 1, tokens.byte_len())?;
+        TensorDesc::new(DType::U32, [rows]).check_bytes(picks.byte_len())?;
+        for record in [&*record, &*copy] {
+            TensorDesc::new(DType::U32, [rheon_core::Decision::WORDS])
+                .check_bytes(record.byte_len())?;
+        }
+        let room = TensorDesc::count_rows(DType::U32, 1, after.byte_len())?;
+        if room < rows + usize::from(waited) {
+            return Err(Error::Shape(format!(
+                "room for {room} after a check of {rows}"
+            )));
+        }
+        let launched = Launch {
+            kernel: Kernel::new(Family::Elementwise, "decide", &["uint".to_string()]),
+            grid: Grid::Threads([1, 1, 1]),
+            group: [1, 1, 1],
+        };
+        let buffers = [
+            (view(picks), Use::Read),
+            (view(tokens), Use::Read),
+            (view(record), Use::Write),
+            (view(copy), Use::Write),
+            (view(after), Use::Write),
+        ];
+        let arguments = Arguments::in_order(
+            buffers,
+            [constant(rows)?, constant(room)?, i32::from(waited)],
+        );
+        // SAFETY: one thread reads `rows` of each input, and writes the record's words twice and `room` tokens.
+        unsafe { launch(self, batch, &launched, arguments) }
+    }
+
+    fn read_decision(
+        &self,
+        record: &Buffer,
+        rows: usize,
+        waited: bool,
+    ) -> Result<rheon_core::Decision> {
+        record
+            .read_with(|bytes| rheon_core::Decision::read(bytes, rows, waited))
+            .ok_or_else(|| Error::Shape("a decision that can't be read".into()))
+    }
+
+    fn add_row_at(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        width: usize,
+        [a, b]: [&Buffer; 2],
+        (index, at): (&Buffer, usize),
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let bytes = TensorDesc::new(dtype, [width]).checked_byte_len();
+        let bytes = bytes.ok_or_else(|| Error::Shape(format!("a row of {width} values")))?;
+        let word = at.checked_add(1).and_then(|words| words.checked_mul(WORD));
+        let held = a.byte_len();
+        let whole =
+            bytes > 0 && held >= bytes && held.is_multiple_of(bytes) && b.byte_len() == held;
+        if !whole || word.is_none_or(|word| word > index.byte_len()) || out.byte_len() != bytes {
+            return Err(Error::Shape(format!("a row of {width} values by index")));
+        }
+        let launched = Launch {
+            kernel: Kernel::new(
+                Family::Elementwise,
+                "add_row_at",
+                &[Scalar::new(dtype)?.to_string()],
+            ),
+            grid: Grid::Threads([width, 1, 1]),
+            group: [width.min(32), 1, 1],
+        };
+        let buffers = [
+            (view(a), Use::Read),
+            (view(b), Use::Read),
+            (view(index), Use::Read),
+            (view(out), Use::Write),
+        ];
+        let constants = [constant(width)?, constant(held / bytes)?, constant(at)?];
+        // SAFETY: a thread a value of the row, which is within both whatever the index says.
+        unsafe {
+            launch(
+                self,
+                batch,
+                &launched,
+                Arguments::in_order(buffers, constants),
+            )
+        }
+    }
+}
+
+impl BestTokens for Backend {
+    fn best_tokens(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        width: usize,
+        scores: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let scalar = Scalar::new(dtype)?;
+        let rows = TensorDesc::count_rows(dtype, width, scores.byte_len())?;
+        TensorDesc::new(DType::U32, [rows]).check_bytes(out.byte_len())?;
+        let kernel = Kernel::new(Family::Elementwise, "best", &[scalar.to_string()]);
+        // The kernel reduces whole SIMD groups of 32, at most 32 of them a threadgroup.
+        let pipeline = self.kernels.get(kernel.clone())?;
+        if pipeline.threadExecutionWidth() != 32 {
+            return Err(Error::Unsupported("GPUs whose SIMD groups aren't 32 wide"));
+        }
+        let most = pipeline.maxTotalThreadsPerThreadgroup().min(1024) / 32 * 32;
+        let launched = Launch {
+            kernel,
+            grid: Grid::Groups([rows, 1, 1]),
+            group: [most.min(width.next_multiple_of(32)).max(32), 1, 1],
+        };
+        let buffers = [(view(scores), Use::Read), (view(out), Use::Write)];
+        let arguments = Arguments::in_order(buffers, [constant(width)?]);
+        // SAFETY: a group reads its row of `width` scores, and writes its row's word of `out`.
+        unsafe { launch(self, batch, &launched, arguments) }
+    }
+}
 
 impl Add for Backend {
     fn add(

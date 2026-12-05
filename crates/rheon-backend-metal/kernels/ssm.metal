@@ -43,6 +43,7 @@ template <typename T, typename U, int D>
     const constant float& bound [[buffer(17)]],
     const constant float& eps [[buffer(18)]],
     const constant float& query_scale [[buffer(19)]],
+    const constant int& every_row [[buffer(20)]],
     uint head [[threadgroup_position_in_grid]],
     uint thread_id [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -130,6 +131,18 @@ template <typename T, typename U, int D>
         y[row] = float(static_cast<T>(sum));
       }
     }
+    if (every_row) {
+      // The state after this row, in its own slot.
+      device float* after = next_state + size_t(r) * heads * D * D;
+      for (int j = 0; j < VALUES; j++) {
+        for (int i = 0; i < KEYS; i++) {
+          const int row = int(group) + 32 * j, column = key + i;
+          if (row < D && column < D) {
+            after[(first + row) * D + column] = held[j][i];
+          }
+        }
+      }
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // The gated norm.
@@ -148,6 +161,9 @@ template <typename T, typename U, int D>
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
+  if (every_row) {
+    return;
+  }
   for (int j = 0; j < VALUES; j++) {
     for (int i = 0; i < KEYS; i++) {
       const int row = int(group) + 32 * j, column = key + i;
@@ -158,7 +174,7 @@ template <typename T, typename U, int D>
   }
 }
 
-// The last `taps - 1` rows of the window and of `rows` rows after it.
+// The last `taps - 1` rows of the window and of `rows` rows after it. With `every_row`, slot `at.z` gets those after row `at.z`.
 template <typename T>
 [[kernel]] void advance(
     const device T* q [[buffer(0)]],
@@ -169,10 +185,13 @@ template <typename T>
     const constant int& width [[buffer(5)]],
     const constant int& rows [[buffer(6)]],
     const constant int& taps [[buffer(7)]],
-    uint2 at [[thread_position_in_grid]]) {
-  const int row = rows + int(at.y) - (taps - 1);
+    const constant int& every_row [[buffer(8)]],
+    uint3 at [[thread_position_in_grid]]) {
+  const int count = every_row ? int(at.z) + 1 : rows;
+  const int row = count + int(at.y) - (taps - 1);
   const uint which = at.x / uint(width), c = at.x % uint(width);
   const device T* rows_of = which == 0 ? q : which == 1 ? k : v;
-  next_window[at.y * (3 * size_t(width)) + at.x] =
-      row < 0 ? window[size_t(rows + int(at.y)) * 3 * size_t(width) + at.x] : rows_of[size_t(row) * width + c];
+  const size_t slot = size_t(at.z) * (taps - 1) * 3 * size_t(width);
+  next_window[slot + at.y * (3 * size_t(width)) + at.x] =
+      row < 0 ? window[size_t(count + int(at.y)) * 3 * size_t(width) + at.x] : rows_of[size_t(row) * width + c];
 }

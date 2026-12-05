@@ -123,7 +123,7 @@ The last comes after the others.
 
 ### Memory that is kept ready
 
-`Backend::keep_ready` asks for a buffer's memory to stay where the device can use it. It's a hint: no answer depends on it. On Metal, it is a *residency set* that every queue knows. The buffer leaves it when it is freed. Which experts are worth it is the store's [rule](06-loading-experts.md#what-to-keep-10-and-guesses-9).
+`Backend::keep_ready` asks for a buffer's memory to stay where the device can use it. It's a hint: no answer depends on it. On Metal, it is a *residency set* that every queue knows. The buffer leaves it when it is freed. On the two hosts tried, a set that no work had used for about a second was no longer kept, so it is asked for again every half second. Seen before that: in the middle of a prompt, while the host waited for something else, wired memory fell by 35 GB in the whole system, 37 GB were compressed, and the next work took 10 s. Which experts are worth it is the store's [rule](06-loading-experts.md#what-to-keep-10-and-guesses-9).
 
 | As built, 8 pairs, time ÷ time without it | Back to back | After a pause |
 | ---- | ---- | ---- |

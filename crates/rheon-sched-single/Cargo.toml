@@ -1,0 +1,16 @@
+[package]
+name = "rheon-sched-single"
+description = "One conversation on one host for rheon: the plain engine, and the step driver below it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+half.workspace = true
+rheon-core.workspace = true
+rheon-layers-base.workspace = true
+rheon-plan.workspace = true
+
+[lints]
+workspace = true

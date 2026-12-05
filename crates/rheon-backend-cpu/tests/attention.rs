@@ -81,6 +81,8 @@ impl Memory {
         let mut out = empty(&p.rows(rows));
         run(|b, batch| {
             let mut sequences = [DeltaState {
+                slot: 0,
+                every_row: false,
                 rows,
                 window: &self.0,
                 state: &self.1,
@@ -104,9 +106,43 @@ impl Memory {
         (read(t, &out), next)
     }
 
+    /// A committed slot that no buffer can have is refused.
+    fn slot_past_all(&self, t: DType) -> Result<(), Error> {
+        let p = delta(t);
+        let mut next = Self::new(t);
+        let mut out = empty(&p.rows(1));
+        let backend = Backend::new();
+        let mut batch = backend.new_queue()?.batch();
+        let mut sequences = [DeltaState {
+            slot: usize::MAX,
+            every_row: false,
+            rows: 1,
+            window: &self.0,
+            state: &self.1,
+            next_window: &mut next.0,
+            next_state: &mut next.1,
+        }];
+        DeltaAttention::<Dense>::delta_attention(
+            &backend,
+            &mut batch,
+            &p,
+            &delta_weights(),
+            &DeltaArithmetic::default(),
+            &buffer(t, &[0.5; HIDDEN]),
+            &mut sequences,
+            &mut out,
+        )
+    }
+
     fn bytes(&self) -> [Vec<u8>; 2] {
         [self.0.to_bytes(), self.1.to_bytes()]
     }
+}
+
+#[test]
+fn delta_slots_that_no_buffer_has_are_refused() {
+    let memory = Memory::new(DType::F32);
+    assert_matches!(memory.slot_past_all(DType::F32), Err(Error::Shape(_)));
 }
 
 #[test]
@@ -214,6 +250,8 @@ fn delta_attention_keeps_sequences_apart() {
     run(|backend, batch| {
         let mut sequences = [
             DeltaState {
+                slot: 0,
+                every_row: false,
                 rows: 2,
                 window: &start.0,
                 state: &start.1,
@@ -221,6 +259,8 @@ fn delta_attention_keeps_sequences_apart() {
                 next_state: &mut end_a.1,
             },
             DeltaState {
+                slot: 0,
+                every_row: false,
                 rows: 3,
                 window: &fresh.0,
                 state: &fresh.1,
@@ -259,6 +299,8 @@ fn delta_attention_rejects_sizes_that_do_not_fit() {
         let memory = Memory::new(t);
         let (mut a, mut b) = (empty(&TensorDesc::new(t, [window])), empty(&p.state()));
         let mut sequences = [DeltaState {
+            slot: 0,
+            every_row: false,
             rows,
             window: &memory.0,
             state: &memory.1,

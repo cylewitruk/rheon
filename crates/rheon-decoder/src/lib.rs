@@ -6,11 +6,13 @@
 
 mod decoder;
 mod ends;
+mod experts;
 mod feed;
 
 pub use decoder::{Decoder, Loaded, Part, StateOf, WorkOf};
-pub use ends::{Ends, Table, TableParams, TableWeights};
-pub use feed::{Feed, Gated, GatedWeights};
+pub use ends::{Copied, Ends, Picking, Table, TableParams, TableWeights, Whole};
+pub use experts::{ExpertPart, NoExperts, Routed};
+pub use feed::{Feed, Gated, GatedWeights, Scaled, ScaledParams, ScaledWeights};
 
 use rheon_core::{QuantFormat, Result, ir::StateUse};
 use rheon_layers_residual::ResidualKind;
@@ -33,6 +35,12 @@ pub trait Model: Send + Sync + 'static {
 
     /// What a model with these settings is made of, in order.
     fn layout(config: &Self::Config) -> Result<Layout>;
+
+    /// Tokens that end a reply. By default, none.
+    fn ends(config: &Self::Config) -> &[u32] {
+        let _ = config;
+        &[]
+    }
 }
 
 /// The parts of a model, in order.
@@ -45,4 +53,6 @@ pub enum Work<M, F> {
     Mixer(M),
     /// It doesn't.
     Feed(F),
+    /// The routed experts of layer `0`, and a feed beside them on the same input, if it has one, whose output is added to theirs.
+    Experts(u16, Option<F>),
 }

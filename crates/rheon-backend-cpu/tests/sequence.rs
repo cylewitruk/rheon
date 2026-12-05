@@ -3,7 +3,7 @@
 
 use std::{
     assert_matches,
-    cell::Cell,
+    cell::{Cell, RefCell},
     num::NonZeroUsize,
     panic::{self, AssertUnwindSafe},
     sync::{
@@ -18,7 +18,10 @@ use rheon_backend_cpu::{Backend, Buffer, Completion, Queue};
 use rheon_core::{
     Backend as _, Batch as _, Commit, Completion as _, Cut, Error, Queue as _, QueueId, Result,
     SequenceState, Signal as _, Step,
-    ir::{Bindings, Block, Bound, Early, Lane, Stage, StateUse, StepPlan, StepShape, ValueKind},
+    ir::{
+        Bindings, Block, Bound, Early, Lane, Stage, StateUse, StepPlan, StepShape, ValueId,
+        ValueKind,
+    },
     lower::{Lower, LowerCx},
     sequence,
 };
@@ -291,6 +294,80 @@ fn plan_with(sequences: usize, stages: usize) -> StepPlan<Backend> {
     plan
 }
 
+/// Binds each stage's output, and notes which of some values are bound at each stage.
+struct Noting {
+    values: Vec<ValueId>,
+    seen: RefCell<Vec<Vec<bool>>>,
+}
+
+impl Lower<Backend, Kv> for Noting {
+    fn owns(&self, block: &Block) -> bool {
+        *block == Block::Embed
+    }
+
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, Kv>) -> Result<()> {
+        let bound = self
+            .values
+            .iter()
+            .map(|value| cx.values.buffer(*value).is_ok());
+        self.seen.borrow_mut().push(bound.collect());
+        let out = Bound::Buffer(Buffer::from_f32s(&[0.0]));
+        cx.values.bind(stage.outputs[0], out)
+    }
+}
+
+/// A value goes when the stage after its last reader is lowered: the host still sees it at a cut between the two.
+#[test]
+fn values_are_dropped_after_their_last_reader() {
+    let queue = queue();
+    let mut plan = StepPlan::new(StepShape::Decode { sequences: 1 });
+    let [first, second, third] = [(); 3].map(|()| plan.input(ValueKind::Tokens));
+    let outs = [first, second, first].map(|tokens| {
+        let out = plan.value(ValueKind::Activation);
+        plan.push(Block::Embed, Lane::Gpu, [tokens], [out]);
+        out
+    });
+    for (kept, cut) in [(None, None), (Some(second), None), (None, Some(2))] {
+        let mut values = Bindings::new(&plan);
+        for input in [first, second, third] {
+            let buffer = Buffer::from_f32s(&[0.0]);
+            values.bind(input, Bound::Buffer(buffer)).unwrap();
+        }
+        if let Some(kept) = kept {
+            values.keep(kept);
+        }
+        let mut seq = Sequence::new(Kv::default());
+        let mut step = Step::new(&queue);
+        step.stage(&mut seq, 1).unwrap();
+        let lowerer = Noting {
+            values: [[first, second, third], outs].concat(),
+            seen: RefCell::default(),
+        };
+        let cuts: Vec<_> = cut.into_iter().map(Cut::Land).collect();
+        let seen = |_: &mut sequence::Boundary<'_, _, _>, values: &mut Bindings<Backend>| {
+            assert!(values.buffer(second).is_ok());
+            Ok(())
+        };
+        let seqs = [&seq];
+        step.encode_segmented(&queue, &plan, &lowerer, &mut values, &seqs, &cuts, seen)
+            .unwrap();
+        // The third input has no reader, and neither has an output: they stay.
+        let held = kept.is_some();
+        let want = [
+            [true, true, true, false, false, false],
+            [true, true, true, true, false, false],
+            [true, held, true, true, true, false],
+        ];
+        assert_eq!(*lowerer.seen.borrow(), want);
+        assert!(outs.iter().all(|out| values.buffer(*out).is_ok()));
+        assert!(values.buffer(third).is_ok());
+        step.submit(&queue)
+            .unwrap()
+            .finish(&mut [&mut seq], &[1])
+            .unwrap();
+    }
+}
+
 fn encode(
     step: &mut Step<Kv, Backend>,
     seqs: &[&Sequence],
@@ -331,6 +408,22 @@ fn membership_is_frozen_once_encoded() {
         .unwrap()
         .finish(&mut [&mut a], &[1])
         .unwrap();
+}
+
+/// A check of more guesses than there can be rows matches no staged step.
+#[test]
+fn checks_of_too_many_guesses_fit_no_step() {
+    let queue = queue();
+    let mut seq = Sequence::new(Kv::default());
+    let mut plan = StepPlan::new(StepShape::Verify { draft: usize::MAX });
+    let tokens = plan.input(ValueKind::Tokens);
+    let h = plan.value(ValueKind::Activation);
+    plan.push(Block::Embed, Lane::Gpu, [tokens], [h]);
+    let mut step = Step::new(&queue);
+    step.stage_checked(&mut seq, 0).unwrap();
+    let recorder = Recorder { fail: false };
+    let encoded = step.encode(&plan, &recorder, &mut Bindings::new(&plan), &[&seq]);
+    assert_matches!(encoded, Err(Error::Shape(_)));
 }
 
 #[test]

@@ -3,9 +3,11 @@
 use std::{
     fmt,
     sync::{
-        Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
+    time::Duration,
 };
 
 use objc2::{available, rc::Retained, runtime::ProtocolObject};
@@ -14,11 +16,18 @@ use objc2_metal::{
     MTLBuffer, MTLCommandQueue, MTLDevice, MTLResidencySet, MTLResidencySetDescriptor,
 };
 
+/// How often Metal is asked again. It lets buffers go that no queue has used for about a second.
+const AGAIN: Duration = Duration::from_millis(500);
+
 /// Buffers that Metal keeps ready for the queues they are [told](Ready::tell) to. The system may still put them off. Where there is no
 /// such set, none are.
-pub struct Ready(Option<Mutex<Set>>);
+pub struct Ready(Option<Arc<Mutex<Set>>>);
 
-struct Set(Retained<ProtocolObject<dyn MTLResidencySet>>);
+struct Set {
+    metal: Retained<ProtocolObject<dyn MTLResidencySet>>,
+    /// Whether a thread asks again and again.
+    asking: bool,
+}
 
 // SAFETY: a residency set belongs to no thread. Those that change it take turns by the mutex.
 unsafe impl Send for Set {}
@@ -38,7 +47,13 @@ impl Ready {
         let wanted = MTLResidencySetDescriptor::new();
         wanted.setLabel(Some(&NSString::from_str("rheon")));
         let set = device.newResidencySetWithDescriptor_error(&wanted).ok();
-        Self(set.map(|set| Mutex::new(Set(set))))
+        Self(set.map(|metal| {
+            let set = Set {
+                metal,
+                asking: false,
+            };
+            Arc::new(Mutex::new(set))
+        }))
     }
 
     fn set(&self) -> Option<MutexGuard<'_, Set>> {
@@ -49,7 +64,7 @@ impl Ready {
     /// Keeps the buffers ready for `queue`, also those that come later.
     pub fn tell(&self, queue: &ProtocolObject<dyn MTLCommandQueue>) {
         if let Some(set) = self.set() {
-            queue.addResidencySet(&set.0);
+            queue.addResidencySet(&set.metal);
         }
     }
 
@@ -58,7 +73,7 @@ impl Ready {
         &self,
         changes: impl Iterator<Item = (&'a ProtocolObject<dyn MTLBuffer>, &'a AtomicBool, bool)>,
     ) {
-        let Some(set) = self.set() else {
+        let Some(mut set) = self.set() else {
             return;
         };
         let (mut any, mut added) = (false, false);
@@ -69,24 +84,49 @@ impl Ready {
             }
             let buffer = ProtocolObject::from_ref(buffer);
             if wanted {
-                set.0.addAllocation(buffer);
+                set.metal.addAllocation(buffer);
             } else {
-                set.0.removeAllocation(buffer);
+                set.metal.removeAllocation(buffer);
             }
             any = true;
             added |= wanted;
         }
         if any {
-            set.0.commit();
+            set.metal.commit();
         }
         if added {
-            set.0.requestResidency();
+            set.metal.requestResidency();
+            if !set.asking {
+                set.asking = self.ask_again();
+            }
         }
+    }
+
+    /// Starts the thread that asks again while there are any, until this is dropped.
+    fn ask_again(&self) -> bool {
+        let Some(set) = &self.0 else {
+            return false;
+        };
+        let set = Arc::downgrade(set);
+        let thread = thread::Builder::new().name("rheon-ready".into());
+        let thread = thread.spawn(move || {
+            loop {
+                thread::sleep(AGAIN);
+                let Some(set) = set.upgrade() else {
+                    return;
+                };
+                let set = set.lock().unwrap_or_else(PoisonError::into_inner);
+                if set.metal.allocationCount() > 0 {
+                    set.metal.requestResidency();
+                }
+            }
+        });
+        thread.is_ok()
     }
 
     /// How many buffers are kept ready, where any can be.
     #[cfg(test)]
     pub fn count(&self) -> Option<usize> {
-        self.set().map(|set| set.0.allocationCount())
+        self.set().map(|set| set.metal.allocationCount())
     }
 }

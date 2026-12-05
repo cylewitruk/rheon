@@ -12,5 +12,6 @@ mod state;
 
 pub use config::{AttentionKind, Config, FeedForwardKind};
 pub use limits::{Choices, Coverage, ExpertLimits, ProductLimits};
-pub use model::{Glm5, GlmExperts, GlmRoute, Parts, Preset, RouteBoundary, RoutedBlock, catalog};
-pub use state::{LatentView, LayerView, State, StateCheckpoint};
+pub use model::{Glm5, GlmExperts, GlmRoute, HostRouter, Parts, Preset, catalog, routers};
+pub use rheon_layers_moe::{RouteBoundary, RoutedBlock};
+pub use state::{Decided, LatentView, LayerView, State, StateCheckpoint, WaitingView};

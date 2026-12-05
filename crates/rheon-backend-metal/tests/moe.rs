@@ -7,13 +7,13 @@ use std::{assert_matches, mem, ops::Range, sync::Arc};
 
 use half::bf16;
 use rheon_backend_cpu::Backend as Cpu;
-use rheon_backend_metal::{Backend, Batch, Buffer, Matrix};
+use rheon_backend_metal::{Backend, Batch, Buffer, Matrix, Placed};
 use rheon_core::{
     Backend as _, Batch as _, CombineOrder, Completion as _, DType, Dense, DenseLayout,
     DenseMatrix, DeviceBuffer as _, Error, ExpertKey, ExpertStore as _, Lease, PickId, Picks,
     Priority, Queue as _, RecordArithmetic, RecordLayout, Records, RouteRow, Routing, Signal as _,
     Slot, TensorView,
-    WeightArithmetic::{self, Rounded, Stored},
+    WeightArithmetic::{self, Fused, Rounded, Stored},
 };
 use rheon_experts::{MemoryReader, OnDemand, Resident};
 use rheon_layers_base::Linear;
@@ -543,7 +543,7 @@ fn picks_are_independent() {
         let rows = file.get(&format!("experts.{name}.x")).unwrap();
         let ids = u32s(&file.get(&format!("experts.{name}.sorted_ids")).unwrap());
         let x = backend.upload(&rows).unwrap();
-        for arithmetic in [Stored, Rounded] {
+        for arithmetic in [Stored, Rounded, Fused] {
             let all = outputs(&backend, &stack, &store, arithmetic, &x, &one_each(&ids));
             let width = stack.params.hidden * 2;
             for range in [0..1, 1..2, 15..16, 16..17, 5..25, 30..49, 48..49] {
@@ -631,7 +631,7 @@ fn experts_of_unlike_layouts_are_independent() {
     let x = bytes(DType::BF16, &x);
     let x = backend.upload(&view(DType::BF16, rows, &x)).unwrap();
     let ids: Vec<u32> = (0..4).cycle().take(rows).collect();
-    for arithmetic in [Stored, Rounded] {
+    for arithmetic in [Stored, Rounded, Fused] {
         let alone = stacks.each_ref().map(|stack| {
             let store = stack.store(&backend, 0);
             outputs(&backend, stack, &store, arithmetic, &x, &one_each(&ids))
@@ -679,7 +679,7 @@ fn experts_see_what_a_copy_before_them_wrote() {
     let x = bytes(DType::BF16, &x);
     let x = backend.upload(&view(DType::BF16, rows, &x)).unwrap();
     let route = one_each(&[0, 1, 2, 3, 0, 1, 2, 3, 0]);
-    for arithmetic in [Stored, Rounded] {
+    for arithmetic in [Stored, Rounded, Fused] {
         let experts = |batch: &mut Batch, x: &Buffer, out: &mut Buffer| {
             let experts = request(&store, 0, &Picks::all(&route), Priority::Demand).unwrap();
             MoeExperts::<Swiglu, Affine>::moe_experts(
@@ -815,7 +815,7 @@ fn many_picks_of_an_expert_are_independent() {
         let rows = file.get(&format!("experts.{name}.x")).unwrap();
         let count = rows.desc().shape[0];
         let x = backend.upload(&rows).unwrap();
-        for arithmetic in [Stored, Rounded] {
+        for arithmetic in [Stored, Rounded, Fused] {
             let outputs = |ids: &[u32]| {
                 let route = one_each(ids);
                 outputs(&backend, &stack, &store, arithmetic, &x, &route)
@@ -1016,7 +1016,7 @@ fn part(
 fn block_on<B>(
     backend: &B,
     stack: &Stack,
-    arithmetic: WeightArithmetic,
+    arithmetic: &RecordArithmetic,
     x: &TensorView<'_>,
     route: &Routing,
     read: impl Fn(&B::Buffer) -> Vec<u8>,
@@ -1039,7 +1039,7 @@ where
         &mut batch,
         &stack.params,
         &stack.layout,
-        &choices(arithmetic),
+        arithmetic,
         &x,
         route,
         experts,
@@ -1059,12 +1059,21 @@ fn blocks_agree_with_the_cpus_and_with_themselves() {
         let stack = Stack::open(&file, case);
         let x = file.get(&format!("experts.{name}.x")).unwrap();
         let x = x.slice(0..4).unwrap();
-        for arithmetic in [Stored, Rounded] {
-            let metal = || block_on(&backend, &stack, arithmetic, &x, &route, Buffer::to_bytes);
+        for arithmetic in [Stored, Rounded, Fused] {
+            let metal = || {
+                block_on(
+                    &backend,
+                    &stack,
+                    &choices(arithmetic),
+                    &x,
+                    &route,
+                    Buffer::to_bytes,
+                )
+            };
             let got = metal();
             assert_eq!(got, metal(), "{name}, {arithmetic:?}");
             let read = rheon_backend_cpu::Buffer::to_bytes;
-            let want = block_on(&Cpu::new(), &stack, arithmetic, &x, &route, read);
+            let want = block_on(&Cpu::new(), &stack, &choices(arithmetic), &x, &route, read);
             let [got, want] = [got, want].map(|bytes| floats(DType::BF16, &bytes));
             let width = stack.params.hidden;
             for (got, want) in got.chunks(width).zip(want.chunks(width)) {
@@ -1088,7 +1097,7 @@ fn blocks_are_the_same_split_or_whole_and_for_a_row_alone() {
     let rows = file.get("experts.g64.x").unwrap().slice(0..4).unwrap();
     let x = backend.upload(&rows).unwrap();
     let route = mixed_route();
-    for arithmetic in [Stored, Rounded] {
+    for arithmetic in [Stored, Rounded, Fused] {
         let block = |x: &Buffer, route: &Routing, fill| {
             let experts = request(&store, 0, &Picks::all(route), Priority::Demand).unwrap();
             let out = stack.params.rows(route.rows.len());
@@ -1212,6 +1221,17 @@ fn combinations_equal_the_references() {
             backend.moe_combine(batch, &params.activations(), &route, &parts, out)
         });
         same(name, &split, &got, dtype);
+        let case = Combined {
+            backend: &backend,
+            name,
+            dtype,
+            params: &params,
+            route: &route(CombineOrder::ExpertId),
+            picks: &picks,
+            y: y.bytes(),
+            rows,
+        };
+        placed_combinations(&case, parts[0].rows, &got);
         assert_ne!(combine(CombineOrder::Pick), got, "{name}");
     }
 }
@@ -1851,22 +1871,23 @@ impl Stack {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
     fn routed(
         &self,
         backend: &Backend,
         batch: &mut Batch,
         list: &Arc<List>,
+        arithmetic: &RecordArithmetic,
         router: &RouterParams,
         [picks, x]: [&Buffer; 2],
         out: &mut Buffer,
     ) -> rheon_core::Result<()> {
-        let arithmetic = RecordArithmetic::default();
         MoeRouted::<Swiglu, Affine>::moe_routed(
             backend,
             batch,
             &self.params,
             list,
-            &arithmetic,
+            arithmetic,
             router,
             picks,
             x,
@@ -1912,6 +1933,14 @@ fn three_each(rows: usize, order: CombineOrder) -> Routing {
 
 const ORDERS: [CombineOrder; 2] = [CombineOrder::ExpertId, CombineOrder::Pick];
 
+/// How experts that the GPU finds are calculated.
+const FOUND: [[WeightArithmetic; 3]; 4] = [
+    [Stored; 3],
+    [Fused; 3],
+    [Fused, Stored, Fused],
+    [Stored, Fused, Stored],
+];
+
 #[test]
 fn experts_that_the_gpu_finds_are_those_of_a_route_on_the_host() {
     let backend = Backend::new().unwrap();
@@ -1934,12 +1963,17 @@ fn experts_that_the_gpu_finds_are_those_of_a_route_on_the_host() {
                 }
                 let (picks, x_) = (written(&backend, &route), backend.upload(&x).unwrap());
                 let router = stack.router(3, order);
-                let got = run(&backend, &stack.params.rows(rows), 0xee, |batch, out| {
-                    stack.routed(&backend, batch, &list, &router, [&picks, &x_], out)
+                let [got, ..] = FOUND.map(|arithmetic| {
+                    let arithmetic = arithmetic.into();
+                    let got = run(&backend, &stack.params.rows(rows), 0xee, |batch, out| {
+                        let buffers = [&picks, &x_];
+                        stack.routed(&backend, batch, &list, &arithmetic, &router, buffers, out)
+                    });
+                    let want = block_on(&backend, stack, &arithmetic, &x, &route, Buffer::to_bytes);
+                    let name = format!("{at}, {rows}, {order:?}, {arithmetic:?}");
+                    same(&name, &got, &want, stack.params.dtype);
+                    got
                 });
-                let want = block_on(&backend, stack, Stored, &x, &route, Buffer::to_bytes);
-                let name = format!("{at}, {rows}, {order:?}");
-                same(&name, &got, &want, stack.params.dtype);
                 got
             });
             assert!(rows == 1 || answers[0] != answers[1], "{at}, {rows}");
@@ -1969,18 +2003,48 @@ fn experts_can_follow_their_router_in_a_batch() {
     let mut first = backend.alloc(&stack.params.rows(rows)).unwrap();
     let got = run(&backend, &stack.params.rows(rows), 0xee, |batch, out| {
         backend.route(batch, &router, &weights, &x_, &mut picks)?;
-        stack.routed(&backend, batch, &list, &router, [&picks, &x_], &mut first)?;
+        stack.routed(
+            &backend,
+            batch,
+            &list,
+            &choices(Stored),
+            &router,
+            [&picks, &x_],
+            &mut first,
+        )?;
         // Again, from its own answer, and with the same route.
-        stack.routed(&backend, batch, &list, &router, [&picks, &first], out)
+        stack.routed(
+            &backend,
+            batch,
+            &list,
+            &choices(Stored),
+            &router,
+            [&picks, &first],
+            out,
+        )
     });
     let route = backend.read_route(&router, &picks).unwrap();
     let mut seen: Vec<_> = route.rows.iter().flat_map(|row| row.ids.clone()).collect();
     seen.sort_unstable();
     seen.dedup();
     assert!(seen.len() > 2, "{seen:?}");
-    let first = block_on(&backend, &stack, Stored, &x, &route, Buffer::to_bytes);
+    let first = block_on(
+        &backend,
+        &stack,
+        &choices(Stored),
+        &x,
+        &route,
+        Buffer::to_bytes,
+    );
     let first = view(DType::BF16, rows, &first);
-    let want = block_on(&backend, &stack, Stored, &first, &route, Buffer::to_bytes);
+    let want = block_on(
+        &backend,
+        &stack,
+        &choices(Stored),
+        &first,
+        &route,
+        Buffer::to_bytes,
+    );
     same("twice", &got, &want, DType::BF16);
 }
 
@@ -2008,7 +2072,15 @@ fn picks_of_experts_that_are_not_listed_fail_their_batch() {
         let mut batch = queue.batch();
         let router = stack.router(2, CombineOrder::ExpertId);
         stack
-            .routed(&backend, &mut batch, &list, &router, [&picks, &x], &mut out)
+            .routed(
+                &backend,
+                &mut batch,
+                &list,
+                &choices(Stored),
+                &router,
+                [&picks, &x],
+                &mut out,
+            )
             .unwrap();
         (queue.commit(batch), out)
     };
@@ -2044,7 +2116,15 @@ fn a_batch_with_a_missing_pick_fails_whatever_follows() {
         let mut batch = queue.batch();
         let router = stack.router(1, CombineOrder::Pick);
         stack
-            .routed(&backend, &mut batch, &list, &router, [&picks, &x], &mut out)
+            .routed(
+                &backend,
+                &mut batch,
+                &list,
+                &choices(Stored),
+                &router,
+                [&picks, &x],
+                &mut out,
+            )
             .unwrap();
         batch.copy(&out, &mut copy).unwrap();
         assert_eq!(queue.commit(batch).wait_host().is_err(), fails);
@@ -2073,7 +2153,15 @@ fn a_list_in_two_queues_holds_its_experts_for_both() {
         let mut batch = queue.batch();
         batch.wait(&opened);
         stack
-            .routed(&backend, &mut batch, &list, &router, [&picks, &x], &mut out)
+            .routed(
+                &backend,
+                &mut batch,
+                &list,
+                &choices(Stored),
+                &router,
+                [&picks, &x],
+                &mut out,
+            )
             .unwrap();
         (gate, queue.commit(batch), out)
     });
@@ -2144,7 +2232,15 @@ fn lists_hold_their_experts_until_the_gpu_is_done() {
     batch.wait(&opened);
     let router = stack.router(2, CombineOrder::Pick);
     stack
-        .routed(&backend, &mut batch, &list, &router, [&picks, &x], &mut out)
+        .routed(
+            &backend,
+            &mut batch,
+            &list,
+            &choices(Stored),
+            &router,
+            [&picks, &x],
+            &mut out,
+        )
         .unwrap();
     let done = queue.commit(batch);
     drop(list);
@@ -2165,6 +2261,7 @@ fn experts_that_the_gpu_cannot_find_are_not_taken() {
     };
     let quantized = Stack::made(4, 64, DType::BF16);
     assert!(takes(&quantized, Stored));
+    assert!(takes(&quantized, Fused));
     assert!(!takes(&quantized, Rounded));
     // Some of its matrices are unquantized.
     let uneven = Stack::open(&file, 4);
@@ -2184,19 +2281,33 @@ fn experts_that_the_gpu_cannot_find_are_not_taken() {
     let picks = written(&backend, &one_each(&[0]));
     let mut batch = backend.new_queue().unwrap().batch();
     let router = uneven.router(1, CombineOrder::Pick);
-    let got = uneven.routed(&backend, &mut batch, &list, &router, [&picks, &x], &mut out);
+    let got = uneven.routed(
+        &backend,
+        &mut batch,
+        &list,
+        &choices(Stored),
+        &router,
+        [&picks, &x],
+        &mut out,
+    );
     assert_matches!(got, Err(Error::Unsupported(_)));
 }
 
 impl Stack {
     /// A block in two halves: the picks of `listed` start early, and `rest` are the others. In between, the listed may go.
-    fn halves(&self, backend: &Backend, x: &Buffer, route: &Routing, listed: &[u16]) -> Vec<u8> {
+    fn halves(
+        &self,
+        backend: &Backend,
+        arithmetic: &RecordArithmetic,
+        x: &Buffer,
+        route: &Routing,
+        listed: &[u16],
+    ) -> Vec<u8> {
         let (rows, top) = (route.rows.len(), route.rows[0].ids.len());
         let store = self.resident(backend, &[0, 1, 2, 3]);
         let leases = store.request(0, listed, Priority::Demand).unwrap();
         let list = self.list(backend, leases);
         let picks = written(backend, route);
-        let stored = RecordArithmetic::default();
         let mut outputs = backend.alloc(&self.params.rows(rows * top)).unwrap();
         let queue = backend.new_queue().unwrap();
         let mut batch = queue.batch();
@@ -2205,7 +2316,7 @@ impl Stack {
             &mut batch,
             &self.params,
             &list,
-            &stored,
+            arithmetic,
             &self.router(top, route.order),
             &picks,
             x,
@@ -2225,7 +2336,7 @@ impl Stack {
             &mut batch,
             &self.params,
             &self.layout,
-            &stored,
+            arithmetic,
             x,
             route,
             &outputs,
@@ -2251,7 +2362,11 @@ fn early_picks_and_the_rest_are_a_block() {
             }
             let x = stack.inputs(rows);
             let x = view(scales, rows, &x);
-            let want = block_on(&backend, &stack, Stored, &x, &route, Buffer::to_bytes);
+            let wants = FOUND.map(|arithmetic| {
+                let arithmetic = arithmetic.into();
+                let want = block_on(&backend, &stack, &arithmetic, &x, &route, Buffer::to_bytes);
+                (arithmetic, want)
+            });
             let x = backend.upload(&x).unwrap();
             for split in 0..16_u16 {
                 let listed: Vec<u16> = (0..4).filter(|id| split >> id & 1 == 1).collect();
@@ -2259,13 +2374,11 @@ fn early_picks_and_the_rest_are_a_block() {
                 if listed.is_empty() {
                     continue;
                 }
-                let got = stack.halves(&backend, &x, &route, &listed);
-                same(
-                    &format!("{bits}, {rows}, {order:?}, {split:b}"),
-                    &got,
-                    &want,
-                    scales,
-                );
+                for (arithmetic, want) in &wants {
+                    let got = stack.halves(&backend, arithmetic, &x, &route, &listed);
+                    let name = format!("{bits}, {rows}, {order:?}, {split:b}, {arithmetic:?}");
+                    same(&name, &got, want, scales);
+                }
             }
         }
     }
@@ -2305,5 +2418,108 @@ fn early_picks_have_to_be_experts() {
         )
         .unwrap();
         assert_eq!(queue.commit(batch).wait_host().is_err(), fails, "{id}");
+    }
+}
+
+/// A combination's operands.
+struct Combined<'a> {
+    backend: &'a Backend,
+    name: &'a str,
+    dtype: DType,
+    params: &'a SwigluParams,
+    route: &'a Routing,
+    picks: &'a [PickId],
+    /// Every pick's output, in order.
+    y: &'a [u8],
+    rows: usize,
+}
+
+impl Combined<'_> {
+    /// The combination of `parts`, and of `placed` if there is one.
+    fn run(&self, parts: &[PickRows<'_, Backend>], placed: Option<&Placed<'_>>) -> Vec<u8> {
+        let (backend, activations) = (self.backend, self.params.activations());
+        run(
+            backend,
+            &self.params.rows(self.rows),
+            0xee,
+            |batch, out| match placed {
+                Some(placed) => {
+                    backend.moe_combine_placed(batch, &activations, self.route, parts, placed, out)
+                }
+                None => backend.moe_combine(batch, &activations, self.route, parts, out),
+            },
+        )
+    }
+
+    /// `bytes`, rows of outputs, on the device.
+    fn upload(&self, bytes: &[u8]) -> Buffer {
+        let row = self.params.hidden * self.dtype.size_bytes();
+        self.backend
+            .upload(&view(self.dtype, bytes.len() / row, bytes))
+            .unwrap()
+    }
+
+    /// A place that holds `at`.
+    fn place(&self, at: usize) -> Buffer {
+        let mut place = self.backend.alloc(&desc(DType::F32, 1, 1)).unwrap();
+        place
+            .overwrite(&u32::try_from(at).unwrap().to_ne_bytes())
+            .unwrap();
+        place
+    }
+}
+
+/// Combinations with some or all rows where a word says, in a larger buffer as another device would leave them, equal `got`, the
+/// plain combine's; `rest` holds the outputs of the picks after the first five. Rows past the arena's end read as zeros.
+fn placed_combinations(c: &Combined<'_>, rest: &Buffer, got: &[u8]) {
+    let (hidden, picks) = (c.params.hidden, c.picks);
+    let row = hidden * c.dtype.size_bytes();
+    for placed in [5, picks.len()] {
+        let before = 3 * hidden;
+        let mut arena = vec![0x5a_u8; before * c.dtype.size_bytes()];
+        arena.extend_from_slice(&c.y[..placed * row]);
+        arena.extend(vec![0xa5; row]);
+        let (arena, place) = (c.upload(&arena), c.place(before));
+        let parts: Vec<_> = (placed < picks.len())
+            .then(|| PickRows {
+                picks: &picks[placed..],
+                rows: rest,
+            })
+            .into_iter()
+            .collect();
+        let placed = Placed {
+            picks: &picks[..placed],
+            arena: &arena,
+            place: &place,
+        };
+        same(c.name, &c.run(&parts, Some(&placed)), got, c.dtype);
+    }
+    // A place whose rows run past the arena's end reads zeros there, and so does one far past it: as outputs of zero.
+    let arena = c.upload(&c.y[..2 * row]);
+    for (at, zero_rows) in [(hidden, 1..2), (usize::try_from(u32::MAX).unwrap(), 0..2)] {
+        let place = c.place(at);
+        let mut zeroed = c.y[..2 * row].to_vec();
+        if at == hidden {
+            zeroed.copy_within(row..2 * row, 0);
+        }
+        zeroed[zero_rows.start * row..zero_rows.end * row].fill(0);
+        let others = c.upload(&c.y[2 * row..]);
+        let parts = [PickRows {
+            picks: &picks[2..],
+            rows: &others,
+        }];
+        let placed = Placed {
+            picks: &picks[..2],
+            arena: &arena,
+            place: &place,
+        };
+        let got_placed = c.run(&parts, Some(&placed));
+        zeroed.extend_from_slice(&c.y[2 * row..]);
+        let plain = c.upload(&zeroed);
+        let parts = [PickRows {
+            picks,
+            rows: &plain,
+        }];
+        same(c.name, &got_placed, &c.run(&parts, None), c.dtype);
     }
 }

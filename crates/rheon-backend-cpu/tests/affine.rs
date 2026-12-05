@@ -449,7 +449,7 @@ fn swiglu(
     let product = |name: &str, choice: WeightArithmetic, x: &[f32]| -> Vec<f32> {
         let weight = weight(source, name);
         let out = match choice {
-            WeightArithmetic::Stored => weight.matvec(x),
+            WeightArithmetic::Stored | WeightArithmetic::Fused => weight.matvec(x),
             WeightArithmetic::Rounded => {
                 let x: Vec<bf16> = x.iter().map(|&v| bf16::from_f32(v)).collect();
                 weight.matvec_rounded(&x)

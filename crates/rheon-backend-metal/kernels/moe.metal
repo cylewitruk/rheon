@@ -107,6 +107,37 @@ template <typename T>
   out[size_t(at.y) * width + at.x] = sum;
 }
 
+// The same, with `rest` read from the value whose index the first word of `place` holds when it runs. Values of `rest` past `limit`
+// read as zero.
+template <typename T>
+[[kernel]] void combine_placed(
+    const device T* outputs [[buffer(0)]],
+    const device uint* sources [[buffer(1)]],
+    const device float* weights [[buffer(2)]],
+    const device uint* starts [[buffer(3)]],
+    device T* out [[buffer(4)]],
+    const constant int& width [[buffer(5)]],
+    const device T* rest [[buffer(6)]],
+    const constant int& split [[buffer(7)]],
+    const device uint* place [[buffer(8)]],
+    const constant int& limit [[buffer(9)]],
+    uint2 at [[thread_position_in_grid]]) {
+  const ulong start = place[0];
+  T sum = T(0);
+  for (uint pick = starts[at.y]; pick < starts[at.y + 1]; pick++) {
+    const uint source = sources[pick];
+    float value;
+    if (source < uint(split)) {
+      value = float(outputs[size_t(source) * width + at.x]);
+    } else {
+      const ulong index = start + ulong(source - uint(split)) * ulong(width) + at.x;
+      value = index < ulong(limit) ? float(rest[index]) : 0.0f;
+    }
+    sum = add_pick(sum, weights[pick], value);
+  }
+  out[size_t(at.y) * width + at.x] = sum;
+}
+
 // Says if a pick isn't an expert. A pick has `words` words: its id, and its weight.
 template <int words>
 [[kernel]] void check_route(

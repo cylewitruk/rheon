@@ -177,6 +177,8 @@ fn delta(
         &delta_arithmetic(rounded),
         &x,
         &mut [DeltaState {
+            slot: 0,
+            every_row: false,
             rows,
             window: &window,
             state: &state,

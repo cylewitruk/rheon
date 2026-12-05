@@ -37,14 +37,6 @@ struct Weights {
     norm: Buffer,
 }
 
-struct Sequence {
-    rows: usize,
-    window: Buffer,
-    state: Buffer,
-    next_window: Buffer,
-    next_state: Buffer,
-}
-
 /// The `f32` weights, read once per command.
 struct Loaded {
     conv: Vec<f32>,
@@ -61,19 +53,16 @@ impl Op {
             bias: self.weights.bias.to_f32s(),
             norm: self.weights.norm.to_f32s(),
         };
-        let x = self.t.read(&self.x);
-        let mut rows = x.chunks_exact(self.params.hidden);
-        let mut out = Vec::with_capacity(x.len());
-        for sequence in &self.sequences {
-            let mut window = self.t.read(&sequence.window);
-            let mut state = sequence.state.to_f32s();
-            for x in rows.by_ref().take(sequence.rows) {
-                out.extend(self.row(&loaded, x, &mut window, &mut state));
-            }
-            self.t.write(&sequence.next_window, &window)?;
-            Element::F32.write(&sequence.next_state, &state)?;
-        }
-        self.t.write(&self.out, &out)
+        let sizes = (self.params.window().numel(), self.params.state().numel());
+        let rows = Rows {
+            t: self.t,
+            hidden: self.params.hidden,
+            x: &self.x,
+            out: &self.out,
+        };
+        rows.through(&self.sequences, sizes, |x, window, state| {
+            self.row(&loaded, x, window, state)
+        })
     }
 
     /// One row through the layer, advancing its sequence's window and state.
@@ -209,19 +198,77 @@ where
             },
             arithmetic: *arithmetic,
             x: x.alias(),
-            sequences: sequences
-                .iter()
-                .map(|s| Sequence {
-                    rows: s.rows,
-                    window: s.window.alias(),
-                    state: s.state.alias(),
-                    next_window: s.next_window.alias(),
-                    next_state: s.next_state.alias(),
-                })
-                .collect(),
+            sequences: sequences.iter().map(Sequence::new).collect(),
             out: out.alias(),
         })));
         Ok(())
+    }
+}
+
+/// A sequence's part of a step, as [`DeltaState`] says.
+pub struct Sequence {
+    rows: usize,
+    window: Buffer,
+    state: Buffer,
+    slot: usize,
+    next_window: Buffer,
+    next_state: Buffer,
+    every_row: bool,
+}
+
+impl Sequence {
+    pub fn new(s: &DeltaState<'_, Backend>) -> Self {
+        Self {
+            rows: s.rows,
+            window: s.window.alias(),
+            state: s.state.alias(),
+            slot: s.slot,
+            next_window: s.next_window.alias(),
+            next_state: s.next_state.alias(),
+            every_row: s.every_row,
+        }
+    }
+}
+
+/// A step's rows of activations in type `t`, `hidden` wide, and where their outputs go.
+pub struct Rows<'a> {
+    pub t: Element,
+    pub hidden: usize,
+    pub x: &'a Buffer,
+    pub out: &'a Buffer,
+}
+
+impl Rows<'_> {
+    /// Runs each sequence's rows in order through `row`, which advances the window and state, `sizes` long; writes the outputs and
+    /// each sequence's next window and state.
+    pub fn through(
+        &self,
+        sequences: &[Sequence],
+        (window_len, state_len): (usize, usize),
+        mut row: impl FnMut(&[f32], &mut Vec<f32>, &mut [f32]) -> Vec<f32>,
+    ) -> Result<()> {
+        let x = self.t.read(self.x);
+        let mut rows = x.chunks_exact(self.hidden);
+        let mut out = Vec::with_capacity(x.len());
+        for sequence in sequences {
+            let slot = |len: usize| sequence.slot * len..(sequence.slot + 1) * len;
+            let mut window = self.t.read_part(&sequence.window, slot(window_len));
+            let mut state = Element::F32.read_part(&sequence.state, slot(state_len));
+            let (mut windows, mut states) = (Vec::new(), Vec::new());
+            for x in rows.by_ref().take(sequence.rows) {
+                out.extend(row(x, &mut window, &mut state));
+                if sequence.every_row {
+                    windows.extend_from_slice(&window);
+                    states.extend_from_slice(&state);
+                }
+            }
+            if !sequence.every_row {
+                (windows, states) = (window, state);
+            }
+            self.t.write(&sequence.next_window, &windows)?;
+            Element::F32.write(&sequence.next_state, &states)?;
+        }
+        self.t.write(self.out, &out)
     }
 }
 

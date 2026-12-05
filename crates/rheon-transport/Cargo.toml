@@ -1,0 +1,13 @@
+[package]
+name = "rheon-transport"
+description = "Links between ranks for rheon: requests with replies, and the end that serves them."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+
+[lints]
+workspace = true

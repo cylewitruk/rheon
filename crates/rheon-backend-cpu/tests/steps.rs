@@ -173,6 +173,7 @@ fn rotated(dtype: DType, frequencies: &Buffer, spans: &[Span], x: &Buffer) -> Re
         dtype,
         heads: HEADS,
         dim: DIM,
+        rotated: DIM,
     };
     let mut out = Buffer::from_bytes(x.to_bytes());
     encoded(|b, batch| b.rotate(batch, &params, frequencies, spans, x, &mut out))?;
@@ -236,6 +237,7 @@ fn rotate(case: &Step, frequencies: &Buffer, spans: &[Span]) -> Buffer {
         dtype: case.dtype,
         heads: HEADS,
         dim: DIM,
+        rotated: DIM,
     };
     let (x, mut out) = (case.buffer("x"), case.out());
     run(|b, batch| b.rotate(batch, &params, frequencies, spans, &x, &mut out));
@@ -710,6 +712,7 @@ fn calls_whose_sizes_dont_fit_are_refused() {
         dtype: t,
         heads: 2,
         dim: 3,
+        rotated: 3,
     };
     let mut out = empty(&TensorDesc::new(t, [1, 6]));
     let refused = encoded(|b, batch| {

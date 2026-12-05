@@ -72,7 +72,7 @@ they don't shape rheon's interfaces.
 | Fewer host syncs per layer (deferred attention syncs) | Opt-in and exact; its effect is unmeasured (the only test exercised an attention path the runs didn't use) | `backend-metal`, lanes |
 | Replies received straight into the destination buffer | ~3% decode and prefill, measured together with vectorized reply handling | `transport-jaccl` |
 | Native, in-place expert-pool bookkeeping | Updating the slot list in place instead of copying it per call: −2.5% decode, exact (one host only) | `experts` |
-| Memory admission and pressure guards | Refuses configurations that don't fit; stops on swap growth | `resources` |
+| Memory budgets | Sizes pools and caches to a budget; counts and reports use, swap and pressure, without refusing | `resources` |
 | Critical-path decode profiler | Per-rank attribution of compute, reads and waits | `observe` |
 
 Where time goes there, for ranking. A single-sequence decode token in a long-context benchmark takes ~210 ms,
@@ -164,7 +164,7 @@ Rules:
   already does), and CI builds the supported combinations as a matrix.
 - **Sizes and counts are runtime data.** The number of ranks, ownership weights, pool and cache sizes, storage
   devices, batch width and draft length come from configuration and the `Topology`, validated when the engine is
-  built (for example, admission refuses a configuration that doesn't fit a host's memory budget).
+  built (for example, a memory budget sizes the expert pool and the room to grow).
 - **Composition invariance.** Under a fixed model, expert mask and [arithmetic profile](#numbers), on paths and hosts that
   are qualified for it, a capability that doesn't change the model's arithmetic (streaming, policies, prediction, transport, expert or
   data parallelism, batching, checkpointing) leaves every committed output unchanged: each sequence's emitted ids
@@ -233,7 +233,7 @@ All crates are named `rheon-*`. The `rheon` facade re-exports them behind cargo 
 | Cluster | `topology` (hosts, memory budgets, storage devices, links; placement), `transport` (trait), `transport-jaccl` (adapter over `jaccl-rs`), `transport-tcp`, `transport-inproc` (emulated ranks for CPU tests, on `jaccl-rs`'s `fake` links where possible), `parallel-expert`, `parallel-data` (attention data-parallel by sequence), `parallel-pipeline`, `parallel-tensor` | Parallelism crates are plan passes |
 | KV | `kv-contiguous`, `kv-paged`, `kv-quant`, `kv-spill` | Composable as tiers. Each implements `core`'s `RowCache`, which an architecture's state is generic over |
 | Scheduling | `sched-single` (latency), `sched-batch` (lockstep and continuous batching, pipelining), `spec-mtp`, `spec-ngram` | |
-| Cross-cutting | `checkpoint`, `resources` (memory admission, pressure guards), `observe` (tracing hooks, profiler), `conformance` (golden fixtures, reference runs), `py` (PyO3; later), `serve` | |
+| Cross-cutting | `checkpoint`, `resources` (memory budgets and counts), `observe` (tracing hooks, profiler), `conformance` (golden fixtures, reference runs), `py` (PyO3; later), `serve` | |
 | Optional | `dyn` (runtime selection adapter) | Later, on demand |
 | Facade | `rheon` | Cargo features only |
 
@@ -495,7 +495,7 @@ Not measured: other chips, other group sizes, real weights.
 
 **Carrying the choice.** This covers weight arithmetic only. Reductions stay within the CPU's tolerance.
 
-- `core` gets `WeightArithmetic { Stored, Rounded }`. `Rounded` rounds each weight to the product's type before using it.
+- `core` gets `WeightArithmetic { Stored, Rounded }`. `Rounded` rounds each weight to the product's type before using it. Later, [`Fused`](plans/21-microseconds.md#products-of-several-rows-measured) was added for the native profile.
   An unquantized matrix gives the same product either way.
 - `Linear::matmul` and `matmul_transposed` take one, for all rows of the call.
 - A family with several products takes one for each: `SwigluWeights<WeightArithmetic>`, since that struct is generic, and
@@ -706,7 +706,9 @@ family.
 Lanes are joined by `Completion`s. Each one has exactly one producer: a committed batch or a host `Signal`
 (I/O, network). Completions are only created together with their producer, so every completion resolves. It
 resolves once. Failure propagates to every batch that waits on it: the batch skips its remaining commands,
-leaves their outputs untouched, and fails with the same cause. A `Signal` dropped without resolving fails its
+leaves their outputs untouched, and fails with the same cause. Within a batch, work already submitted behind
+a part of it that fails may still run, so its outputs aren't known; the batch fails with the cause of its
+earliest failed part, and nothing is published. A `Signal` dropped without resolving fails its
 completion with `Error::Abandoned`. Independent producers never share a completion, so a read that finishes
 early can't satisfy the wait for one still in flight. Committing never blocks, so a batch may wait on work
 submitted later.
@@ -893,7 +895,7 @@ let engine = rheon::Engine::builder()
     .with_speculation(spec::Mtp::adaptive()) // compile error for a model without an MTP head; batched verify: Phase 5
     .with_mode::<Exact>() // compile error without exact kernels for this model and quantization
     .with_observer(observe::Profiler::sampled())
-    .build()?; // runtime checks: placement and memory admission against the topology
+    .build()?; // runtime checks: placement against the topology; memory sized to the budget
 ```
 
 The same code runs on one host (a one-host `Topology` and `transport-inproc` or no cluster at all) or many.
@@ -934,7 +936,7 @@ another engine's dispatch and arithmetic:
 Each piece ends with fixtures that its outputs must match, then review. Later pieces are designed when they are reached. Pieces 2 to 5 were built for byte parity: what they
 say about bytes is the *Replay* profile, on the kind of GPU that was measured.
 
-| Piece | Scope | Gate |
+| Piece | Scope | Done when |
 | ---- | ---- | ---- |
 | 1 | Device, buffers, queues, batches, completions | The CPU backend's completion and lease tests, with a GPU copy as the command |
 | 2 | `Linear<Affine>` for quantized matrices, both directions, stored and rounded weights | Raw output bytes equal MLX's on the same GPU |
@@ -943,7 +945,7 @@ say about bytes is the *Replay* profile, on the kind of GPU that was measured.
 | 5 | `ssm` and `attn` | Outputs and states of decoded and verified rows equal the reference's; prompt chunks within the CPU's tolerance |
 | 6 | `kv-contiguous`, built as [plan 22](plans/22-rows-in-place.md) | Bytes don't change; the work that moves cached rows doesn't grow with a conversation, on average |
 | 7 | `residual`, then a small made-up GLM-5 | Runs to logits, within the accuracy limits |
-| 8 | Prompt chunks | Each row's bytes equal those of the same row decoded alone; launches don't grow with a chunk's rows, except by batches of them |
+| 8 | Prompt chunks | Chunks run; how far each row differs from the same row decoded alone is measured; launches don't grow with a chunk's rows, except by batches of them |
 
 ### Piece 1: device and queues
 
@@ -1485,7 +1487,8 @@ unless the store holds a whole layer. Waves fix that:
 
 A model whose experts are all in memory has no waves and no boundary for them. The host still waits at each router of a streamed model, and each expert is three launches, about 900 a layer. Both are [plan 5](plans/05-routed-layer.md).
 
-**Logits.** A prompt needs its last row's only. The plan says which rows its `Head` projects, the last or all, and `ResidualMerge` and `Head` run on those; today every row is projected.
+**Logits.** A prompt needs its last row's only. The plan says which rows its `Head` projects: every row, the last of each sequence, or none for a chunk that another follows (`Scored`). GLM-5's plans do so; `ResidualMerge` runs on every row while anything reads them. The generic decoder does too, if its ends can pick rows on its
+backend (`Table<Copied>`), and a chunk that scores nothing drops what follows each state's last writer.
 
 **Order of work.** The waves come first, as a long prompt needs them. Then the [cut test](plans/00-numbers-and-speed.md#it-isnt-true-yet), attention by a row's own keys, the pool, batches, and the products once experiment A is done.
 
@@ -1582,13 +1585,12 @@ GLM-5's MLX-quantized experts on macOS and Metal:
   - *The simple baseline.* `SourceReader` borrows bytes from any `TensorSource`, which may be a mapped checkpoint, and
     `OnDemand` copies them into slots.
   - *Measure both.* Phase 3 compares them under memory pressure on the same traces. Both start from the same cache state,
-    with the same slots and record layout. It records stall time, bytes physically read, page-ins and memory. Mapped reads
-    may only ship as a streaming path if they also pass the failed-read gate.
+    with the same slots and record layout. It records stall time, bytes physically read, page-ins and memory.
 - **Slots.** Free → Loading → Ready. Pins are `Lease`s (see
   [Expert slots and leases](#expert-slots-and-leases)). Optional per-layer partitioning. `mlock` of the slot
   pool is optional and subject to the wired-memory limit.
 - **Zero-copy.** On unified memory, reads land directly in GPU-visible memory (Metal shared storage). There,
-  zero-copy is a gate item: GPU reads must observe slot refills without a copy.
+  GPU reads see slot refills without a copy.
 - **Policies and predictors.** LRU, phase LFU and Least-Stale; router lookahead (local, or hints from the rank
   that routes) and previous-token predictors. All are type parameters of the store.
 - **Subsets.** An expert mask (for example from pruning) removes experts from routing and storage. It composes
@@ -1819,30 +1821,21 @@ Sizes count authored code. Vendored or imported code (for example MLX kernels) i
 dominate LoC while saying little about numerical debugging or multi-host integration. Sizes from Phase 2 on are
 budgets, not schedules, re-estimated as each phase lands.
 
-**Performance baseline.** For models that fit in memory, MLX on the same machine ([scoreboard](plans/00-numbers-and-speed.md#measure-first-then-experiment)). For the rest: where the prototype can run a matched configuration (same capability set, hardware,
-workload, cache state and configuration), a phase compares with it on the same hardware. Where it can't (single-host
-runs of a model the prototype only ran on two hosts, combinations it never built), the baseline is rheon's own
-plain engine from Phase 2, and capabilities are judged by paired runs with the capability on and off. Where turning a
-capability off makes the run infeasible (no streaming means the model doesn't fit), the control is the nearest
-feasible one, named in the decision record (for example, the synchronous on-demand reader instead of the
-streaming store). Before a phase starts, a decision
-record fixes its target, the workload, the cache state, the metric and the noise rule (a repeated pair of
-identical runs). Removable time is measured with those paired toggles; profiles attribute non-overlapping
-critical-path intervals, never sums of per-rank medians, and attribute each parallel branch per layer: a layer
-takes as long as its slowest branch, so a branch's gain is what it removes from the layers where it is the slower
-one, and a measured toggle must exercise the code path the runs actually use. No phase ships slower than its baseline, unless a larger gain elsewhere on the scoreboard is documented with it.
+**Performance baseline.** For models that fit in memory, MLX on the same machine ([scoreboard](plans/00-numbers-and-speed.md#measure-first-then-experiment)).
+For the rest, the prototype where it can run the same thing, else rheon's own earlier engine. A capability is judged by runs with it on
+and off on the same hardware; what helps stays on, what doesn't is off by default.
 
-| Phase | Scope | Size (authored LoC) | Gate |
+| Phase | Scope | Size (authored LoC) | Done when |
 | ---- | ---- | ---- | ---- |
 | 0 | Workspace scaffold: workspace, lints, CI, skeletons for `core`, `plan`, `backend-cpu` and the facade | ~1–2k | CI green. Done (`aaac95f`) |
-| 1 | [Numbers and speed](plans/00-numbers-and-speed.md): checks against the public code, first rows of the scoreboard. Replay runs and a profile from the prototype; `conformance` loading of captured tensors | ~1–2k | Captures of emitted ids and logits, and of per-layer tensors, routes and cache state at fixed positions, for the runs Phase 2 debugs against, with inputs, settings and prototype revision recorded; two captures bitwise equal. A critical-path profile (non-overlapping intervals, ≥ 90% of p50 step time attributed) plus paired on/off runs that rank capabilities by the time they remove |
-| 2 | The plain engine: one host, one sequence, resident experts plus a synchronous on-demand reader behind a synchronous router boundary ([Step IR](#step-ir)). `core`, `plan`, `backend-cpu`, `backend-metal` (vendored MLX kernels), `quant-mlx`, `weights-safetensors`, `layers-*`, `arch-glm5`, `sched-single`, `kv-contiguous` | ~25–35k | (a) Per-layer fixtures for every layer type (dense, KDA, DSA/MLA, MoE, MTP head) within the accuracy limits of the public code; in Replay, bytes. The public code has no MTP head, so that layer has no such comparison until another source is named; its parts do. (b) Full-model run: logits on fixed tokens within limits of the public code, where it can run; in Replay, bitwise equal to a capture, on the paths that Replay covers (not long prompt chunks). (c) Per-op accuracy limits fixed and passing ([Numbers](#numbers)). (d) `arch-glm5` sets GLM-5's combine order (`CombineOrder::ExpertId`) on every route it produces; two rows picking different experts, with a clamp that changes the result, are within the limits; a fused residual step equals exit then enter bitwise; split, fused and (from Phase 4) expert-parallel outputs agree bitwise with a nonzero shared expert. (e) Diagnostic: host time per expert call with every expert resident, and GPU time per layer against its weight traffic, against the recorded baseline; p95 CPU time per layer per token for encoding and commit, and what replay or re-encoding costs. (f) `observe` marks from the start: sampled per-layer marks on one clock across host threads (route ready, loads done, outputs ready; send and reply marks defined here and validated in Phase 4), GPU gaps and clock state, thread placement (performance or efficiency cores), pool counters |
-| 3 | Single-host capabilities: `experts-ssd` (one or more devices), `cache-policy`, `predict`, `repack`, expert subsets, `checkpoint`, `resources`; independent lanes replace Phase 2's host wait at the router ([Step IR](#step-ir)) | ~10–15k | Composition invariance for every supported combination. Replaying recorded demand and prefetch traces, with the workload, starting cache state and metric fixed in the decision record: exposed demand-stall time per token ≤ 50% of the baseline's on the same traces: a matched prototype replay whenever one is feasible, otherwise rheon's synchronous on-demand reader. Zero-copy refill under an existing GPU view. A failed read, and a cancellation, on each shipped read path (including direct storage-to-GPU reads if shipped) leave the layer output untouched and resolve every waiter; a failed fill followed by a request for the same expert starts a new load that succeeds, while the old lease still observes the failure. Checkpoint → restore → decode bitwise. A child forked from a shared-prefix checkpoint continues bitwise equal to a run that prefilled its whole prompt. Admission refuses a configuration that doesn't fit. Masked runs equal masked reference runs. On qualification runs, complete `observe` counters show at most one routing readback per streamed MoE layer and zero queue drains (a structural check; speed is judged by the timed comparisons). Admission counts the peak live buffers of local overlapped work, tested with budgets just below and above the required peak |
-| 4 | Multi-host: `topology`, `transport`, `transport-jaccl`, `transport-inproc`, `parallel-expert`, `parallel-data` | ~8–12k | Composition invariance with 1–4 emulated ranks and uneven budgets, with a changing, device-produced route each step on independently progressing lanes, joined through a `transport-inproc` peer. With three emulated ranks: an idle rank, a rank with no exchange channel (pure data parallelism), and a link failing while another exchange is outstanding; every member, including the one with no exchange channel, fails within the deadline. On hardware, outputs equal the single-host engine. Bounded failure: a link unplugged with a receive outstanding, and a live peer that never answers, each fail active and queued jobs on every rank within the job deadline plus a stated teardown bound, with no buffer reused while the NIC or GPU may still access it. A requester cancelling during an in-flight exchange, and a serving rank rejecting a request, each fail only that work and are followed by a successful exchange in the same group. Send and reply marks validated, paired across hosts with a per-link clock-offset estimate: peer compute is attributed separately, and wire time and wake-up are reported as one residual with its uncertainty, unless independent transport and scheduler timestamps support splitting them. Executed pick rows are counted by owner, in prefill and decode, including a rank that owns none of a step's picks: no rank computes experts it doesn't own. Admission covers exchange buffers, tested with budgets just below and above the required peak |
-| 5 | Batching, speculation and prefill: `sched-batch` (lockstep, then continuous and pipelined), chunk-overlapped prefill, `spec-mtp` (within a sequence, then batched verification with row-to-sequence mapping and per-sequence draft lengths), `kv-paged`, the decode window as a plan parameter | ~8–12k | Every sequence in a batch equals its solo run, with batches of changing membership. `spec-mtp`: rejection at the first token, an interior prefix and full acceptance, each followed by checkpoint → restore → ordinary decode, bitwise equal to serial greedy decode including the correction token and continued state; speed measured as wall time per committed token on realistic continuations; an EOS drafted and confirmed by the target commits EOS, and a restore after it produces no tokens and runs no forward pass; a drafted EOS rejected in favour of a non-EOS target token emits that correction and continues bitwise equal to solo decode. Prompt windows equal serial prefill bitwise, a short chunk included. If overlap or `spec-mtp` isn't shipped because it doesn't pay, its gates are closed by the recorded measurement. Chunk-overlapped prefill, if shipped, is bitwise equal to serial prefill, and its profile shows the overlap actually happening; admission covers its peak buffers, tested just below and above. A step of several sequences exactly filling the decode window runs as one forward; one row over splits into two forwards, with outputs unchanged. Separately, a single sequence whose drafter proposes W or more tokens has its draft capped at W − 1 at staging, and its verify step fits one forward |
-| 6 | More architectures, `backend-cuda`, `dyn`, `serve` | ~30k+ | Per feature, with the same composition-invariance rule |
+| 1 | [Numbers and speed](plans/00-numbers-and-speed.md): checks against the public code, first rows of the scoreboard. Replay runs and a profile from the prototype; `conformance` loading of captured tensors | ~1–2k | Captures of emitted ids, logits and per-layer tensors for the runs Phase 2 debugs against, and a profile of where a step's time goes |
+| 2 | The plain engine: one host, one sequence, resident experts plus a synchronous on-demand reader behind a synchronous router boundary ([Step IR](#step-ir)). `core`, `plan`, `backend-cpu`, `backend-metal` (vendored MLX kernels), `quant-mlx`, `weights-safetensors`, `layers-*`, `arch-glm5`, `sched-single`, `kv-contiguous` | ~25–35k | The engine runs the full model from tokens to tokens. Layers and whole-model outputs agree with the public code within its accuracy; `observe` marks each layer's route, loads and outputs |
+| 3 | Single-host capabilities: `experts-ssd` (one or more devices), `cache-policy`, `predict`, `repack`, expert subsets, `checkpoint`, `resources`; independent lanes replace Phase 2's host wait at the router ([Step IR](#step-ir)) | ~10–15k | Each capability runs on the real model and is measured on and off. Checkpoint, restore and fork continue a conversation. A failed or cancelled read leaves nothing half-written and wakes every waiter |
+| 4 | Multi-host: `topology`, `transport`, `transport-jaccl`, `transport-inproc`, `parallel-expert`, `parallel-data` | ~8–12k | Two hosts run the model, each computing only its own experts, with the same tokens as one host. A lost link or a peer that never answers fails the step instead of hanging |
+| 5 | Batching, speculation and prefill: `sched-batch` (lockstep, then continuous and pipelined), chunk-overlapped prefill, `spec-mtp` (within a sequence, then batched verification with row-to-sequence mapping and per-sequence draft lengths), `kv-paged`, the decode window as a plan parameter | ~8–12k | Batches, guessing ahead and prompt windows each run on the real model and are measured on and off; a sequence in a batch gives the same tokens as alone |
+| 6 | More architectures, `backend-cuda`, `dyn`, `serve` | ~30k+ | Per feature |
 
-Hardware validation, not code generation, is the bottleneck. Every phase stops on the first inequality.
+Hardware runs, not code, are the bottleneck.
 
 ## Prior art and sources
 

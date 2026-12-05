@@ -1,0 +1,31 @@
+[package]
+name = "rheon-arch-qwen35"
+description = "Qwen3.5 with experts for rheon: its settings, the names of its tensors, and its choices."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+rheon-decoder.workspace = true
+rheon-experts.workspace = true
+rheon-layers-attn.workspace = true
+rheon-layers-base.workspace = true
+rheon-layers-ffn.workspace = true
+rheon-layers-moe.workspace = true
+rheon-layers-residual.workspace = true
+rheon-layers-ssm.workspace = true
+rheon-mixers.workspace = true
+rheon-states.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+
+[dev-dependencies]
+half.workspace = true
+rheon-backend-cpu = { workspace = true, features = ["attn", "ffn", "moe", "quant-mlx", "residual", "ssm"] }
+rheon-quant-mlx.workspace = true
+rheon-weights-safetensors.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

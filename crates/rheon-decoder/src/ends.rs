@@ -1,7 +1,9 @@
-use std::{fmt, sync::Arc};
+use std::{fmt, marker::PhantomData, sync::Arc};
 
-use rheon_core::{Backend, DType, QuantFormat, Result, TensorDesc, WeightArithmetic};
-use rheon_layers_base::Embedding;
+use rheon_core::{
+    Backend, CacheRows, DType, Error, QuantFormat, Result, TensorDesc, WeightArithmetic,
+};
+use rheon_layers_base::{CopyRows, Embedding};
 
 /// From tokens to rows, and from rows to scores, with weights in format `Q`.
 #[diagnostic::on_unimplemented(
@@ -36,11 +38,91 @@ pub trait Ends<B: Backend, Q: QuantFormat>: 'static {
         x: &B::Buffer,
         out: &mut B::Buffer,
     ) -> Result<()>;
+
+    /// Whether `backend` can pick some rows of `x`, rows `width` bytes wide, to score them alone. By default, as [`Whole`]: not.
+    fn picks(backend: &B, width: usize) -> bool {
+        Whole::picks(backend, width)
+    }
+
+    /// Encodes rows `rows` of `x`, which are `width` bytes wide, as the rows of `out`, in order.
+    fn pick(
+        backend: &B,
+        batch: &mut B::Batch,
+        x: &B::Buffer,
+        rows: (usize, &[usize]),
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        Whole::pick(backend, batch, x, rows, out)
+    }
 }
 
-/// A matrix with a row for each token at either end. They may be one.
+/// A matrix with a row for each token at either end, which may be one, that picks some rows of a step to score alone as `P` does.
 #[derive(Clone, Copy, Debug)]
-pub struct Table;
+pub struct Table<P = Whole>(PhantomData<fn() -> P>);
+
+/// How a [`Table`] picks some rows of a step to score alone, as [`Ends::picks`] and [`Ends::pick`] say.
+pub trait Picking<B: Backend>: 'static {
+    /// As [`Ends::picks`].
+    fn picks(backend: &B, width: usize) -> bool;
+
+    /// As [`Ends::pick`].
+    fn pick(
+        backend: &B,
+        batch: &mut B::Batch,
+        x: &B::Buffer,
+        rows: (usize, &[usize]),
+        out: &mut B::Buffer,
+    ) -> Result<()>;
+}
+
+/// Picks no rows: every row is scored.
+#[derive(Clone, Copy, Debug)]
+pub struct Whole;
+
+impl<B: Backend> Picking<B> for Whole {
+    fn picks(_: &B, _: usize) -> bool {
+        false
+    }
+
+    fn pick(
+        _: &B,
+        _: &mut B::Batch,
+        _: &B::Buffer,
+        _: (usize, &[usize]),
+        _: &mut B::Buffer,
+    ) -> Result<()> {
+        Err(Error::Unsupported("scoring some rows alone"))
+    }
+}
+
+/// Picks rows by copying them, where the backend copies rows that wide.
+#[derive(Clone, Copy, Debug)]
+pub struct Copied;
+
+impl<B: CopyRows> Picking<B> for Copied {
+    fn picks(backend: &B, width: usize) -> bool {
+        backend.copies(width)
+    }
+
+    fn pick(
+        backend: &B,
+        batch: &mut B::Batch,
+        x: &B::Buffer,
+        (width, rows): (usize, &[usize]),
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        let from = |&start: &usize| CacheRows {
+            buffer: x,
+            start,
+            rows: 1,
+        };
+        if let [row] = rows {
+            return backend.copy_rows(batch, width, &[from(row)], out);
+        }
+        let from: Vec<_> = rows.iter().map(from).collect();
+        backend.copy_rows(batch, width, &from, out)
+    }
+}
 
 /// Sizes of a [`Table`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +142,7 @@ pub struct TableWeights<M> {
     pub head: Arc<M>,
 }
 
-impl<B: Embedding<Q>, Q: QuantFormat> Ends<B, Q> for Table {
+impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>> Ends<B, Q> for Table<P> {
     type Params = TableParams;
     type Weights = TableWeights<B::Matrix>;
 
@@ -89,5 +171,19 @@ impl<B: Embedding<Q>, Q: QuantFormat> Ends<B, Q> for Table {
     ) -> Result<()> {
         let stored = WeightArithmetic::Stored;
         backend.matmul(batch, params.dtype, stored, &weights.head, x, out)
+    }
+
+    fn picks(backend: &B, width: usize) -> bool {
+        P::picks(backend, width)
+    }
+
+    fn pick(
+        backend: &B,
+        batch: &mut B::Batch,
+        x: &B::Buffer,
+        rows: (usize, &[usize]),
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        P::pick(backend, batch, x, rows, out)
     }
 }

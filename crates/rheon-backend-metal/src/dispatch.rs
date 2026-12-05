@@ -9,7 +9,8 @@ use std::{
 
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLComputeCommandEncoder, MTLComputePipelineState as _, MTLResource, MTLResourceUsage, MTLSize,
+    MTLBuffer, MTLComputeCommandEncoder, MTLComputePipelineState as _, MTLResource,
+    MTLResourceUsage, MTLSize,
 };
 use rheon_core::{Error, Lease, Result};
 
@@ -78,21 +79,27 @@ impl Found {
     /// Tells an encoder that its launches use the memory.
     fn tell(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
         let held = self.held.iter();
-        let mut resources: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = held
-            .map(|grant| NonNull::from(ProtocolObject::from_ref(grant.allocation().metal())))
-            .collect();
-        if resources.is_empty() {
-            return;
-        }
-        // All of them, not only the first.
-        let Some(first) = NonNull::new(resources.as_mut_ptr()) else {
-            return;
-        };
-        // SAFETY: as many resources as are counted, which the grants keep.
-        unsafe {
-            encoder.useResources_count_usage(first, self.held.len(), MTLResourceUsage::Read);
-        }
+        tell(encoder, held.map(|grant| grant.allocation().metal()));
     }
+}
+
+/// Tells an encoder that its launches read buffers that they find by address.
+fn tell<'a>(
+    encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    buffers: impl Iterator<Item = &'a ProtocolObject<dyn MTLBuffer>>,
+) {
+    let mut resources: Vec<NonNull<ProtocolObject<dyn MTLResource>>> = buffers
+        .map(|buffer| NonNull::from(ProtocolObject::from_ref(buffer)))
+        .collect();
+    if resources.is_empty() {
+        return;
+    }
+    // All of them, not only the first.
+    let Some(first) = NonNull::new(resources.as_mut_ptr()) else {
+        return;
+    };
+    // SAFETY: as many resources as are counted, which the caller keeps.
+    unsafe { encoder.useResources_count_usage(first, resources.len(), MTLResourceUsage::Read) };
 }
 
 /// A word that a launch sets if something is wrong.
@@ -146,7 +153,10 @@ impl Arguments {
     }
 
     /// Adds what the kernel reads by an address that is in another argument.
-    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(feature = "moe", feature = "attn"), feature = "quant-mlx")),
+        allow(dead_code)
+    )]
     pub fn reached(mut self, view: View) -> Self {
         self.reached.push(view);
         self
@@ -169,7 +179,10 @@ impl Arguments {
     }
 
     /// Adds a table that the kernel reads, as its bytes: with the launch if Metal takes it there, else as a buffer.
-    #[cfg_attr(not(feature = "moe"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "moe", all(feature = "attn", feature = "quant-mlx"))),
+        allow(dead_code)
+    )]
     pub fn table(self, backend: &Backend, index: usize, bytes: Vec<u8>) -> Result<Self> {
         if (1..=INLINE).contains(&bytes.len()) {
             return Ok(self.bytes(index, bytes));
@@ -271,10 +284,10 @@ impl Dispatch {
         let reached: BTreeMap<_, _> = reached
             .map(|view| (view.allocation().memory_id(), view.allocation()))
             .collect();
-        for allocation in reached.values() {
-            let buffer = ProtocolObject::from_ref(allocation.metal());
-            encoder.useResource_usage(buffer, MTLResourceUsage::Read);
-        }
+        tell(
+            encoder,
+            reached.values().map(|allocation| allocation.metal()),
+        );
         let found = dispatches
             .iter()
             .filter_map(|d| d.arguments.found.as_deref());

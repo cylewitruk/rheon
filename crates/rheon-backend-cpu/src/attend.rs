@@ -68,7 +68,7 @@ impl Op {
                 let values: Vec<f32> = values
                     .chunks_exact(params.heads * params.dim)
                     .zip(places)
-                    .flat_map(|(row, place)| rotated(row, &frequencies, place))
+                    .flat_map(|(row, place)| rotated(row, (params.dim, &frequencies), place))
                     .collect();
                 t.write(&out, &values)
             }
@@ -108,7 +108,8 @@ impl Op {
 }
 
 /// The heads of a row at `place`, rotated.
-fn rotated(row: &[f32], frequencies: &[f32], place: usize) -> Vec<f32> {
+/// Each head of `row`, `dim` wide, with its first channels turned by `frequencies`, one per pair.
+fn rotated(row: &[f32], (dim, frequencies): (usize, &[f32]), place: usize) -> Vec<f32> {
     let half = frequencies.len();
     let turns: Vec<(f32, f32)> = frequencies
         .iter()
@@ -122,11 +123,13 @@ fn rotated(row: &[f32], frequencies: &[f32], place: usize) -> Vec<f32> {
         })
         .collect();
     let mut out = Vec::with_capacity(row.len());
-    for head in row.chunks_exact(2 * half) {
-        let (first, second) = head.split_at(half);
+    for head in row.chunks_exact(dim) {
+        let (turned, rest) = head.split_at(2 * half);
+        let (first, second) = turned.split_at(half);
         let pairs = || first.iter().zip(second).zip(&turns);
         out.extend(pairs().map(|((x, y), (sin, cos))| x * cos - y * sin));
         out.extend(pairs().map(|((x, y), (sin, cos))| y * cos + x * sin));
+        out.extend_from_slice(rest);
     }
     out
 }

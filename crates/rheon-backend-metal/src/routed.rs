@@ -23,7 +23,7 @@ use crate::{
     ffn,
     kernels::{Family, Kernel},
     memory::View,
-    moe::Sums,
+    moe::{Rest, Sums},
 };
 
 /// Where a layer's experts are.
@@ -112,8 +112,8 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
     }
 
     fn takes(&self, list: &List, arithmetic: &RecordArithmetic) -> bool {
-        let stored = (0..3).all(|at| arithmetic.at(at) == WeightArithmetic::Stored);
-        stored && list.table.places.is_some()
+        let rounds = (0..3).any(|at| arithmetic.at(at) == WeightArithmetic::Rounded);
+        !rounds && list.table.places.is_some()
     }
 
     fn moe_routed(
@@ -236,7 +236,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeEarly<Swiglu, Q> for Backend {
                     experts,
                     &mut outputs,
                 )?;
-                rest = Some((sums.picks, view(&outputs)));
+                rest = Some(Rest::At(sums.picks, view(&outputs)));
             }
             let (kind, views) = ((scalar, params.hidden), [view(outputs), view(out)]);
             // SAFETY: every source is an output of one or the other, and `out` holds the rows.
@@ -249,6 +249,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeEarly<Swiglu, Q> for Backend {
 struct Call<'a> {
     params: &'a SwigluParams,
     places: &'a [Places; 3],
+    arithmetic: [WeightArithmetic; 3],
     found: &'a Arc<Found>,
     picks: Picks,
     /// How many there are.
@@ -287,6 +288,7 @@ impl<'a> Call<'a> {
         Ok(Self {
             params,
             places,
+            arithmetic: [0, 1, 2].map(|at| arithmetic.at(at)),
             found: &list.found,
             picks: Picks {
                 route: view(picks),
@@ -299,7 +301,8 @@ impl<'a> Call<'a> {
 
     /// Records each pick's output, unweighted, from the rows of `x`. That of one that isn't listed is zeros.
     fn record(&self, backend: &Backend, batch: &mut Batch, x: View, outputs: View) -> Result<()> {
-        let product = |batch: &mut Batch, places: &Places, own, views| {
+        let product = |batch: &mut Batch, at: usize, own, views| {
+            let (places, arithmetic) = (&self.places[at], self.arithmetic[at]);
             let [outputs, inputs] = places.shape();
             let size = Size {
                 rows: self.total,
@@ -309,18 +312,21 @@ impl<'a> Call<'a> {
             };
             let (found, picks) = (self.found, &self.picks);
             // SAFETY: `views` hold a row per pick, or a row per row and the route's, which is checked; the list holds its experts.
-            unsafe { affine::routed(backend, batch, places, found, picks, own, views, size) }
+            unsafe {
+                affine::routed(
+                    backend, batch, places, arithmetic, found, picks, own, views, size,
+                )
+            }
         };
-        let [gates, ups, downs] = self.places;
         let [gate, up, act] = self.scratch.clone();
-        product(batch, gates, false, [x.clone(), gate.clone()])?;
-        product(batch, ups, false, [x, up.clone()])?;
+        product(batch, 0, false, [x.clone(), gate.clone()])?;
+        product(batch, 1, false, [x, up.clone()])?;
         let (views, values) = (
             [gate, up, act.clone()],
             self.total * self.params.intermediate,
         );
         // SAFETY: all three hold `intermediate` values per pick.
         unsafe { ffn::activation(backend, batch, self.params, values, views) }?;
-        product(batch, downs, true, [act, outputs])
+        product(batch, 2, true, [act, outputs])
     }
 }

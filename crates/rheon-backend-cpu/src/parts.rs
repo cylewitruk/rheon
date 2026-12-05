@@ -4,14 +4,9 @@ use rheon_core::{
     Activations, DType, Error, PickId, QuantFormat, Records, Result, TensorDesc, WeightArithmetic,
     backend::DeviceBuffer as _,
 };
-use rheon_layers_moe::{Binary, ExpertRows, ExpertSteps, RouteSteps, Unary, check_experts};
+use rheon_layers_moe::{ExpertRows, ExpertSteps, RouteSteps, check_experts};
 
-use crate::{
-    Backend, Batch, Buffer, Command, base,
-    element::Element,
-    math::{dot, unary},
-    moe::Stored,
-};
+use crate::{Backend, Batch, Buffer, Command, base, element::Element, math::dot, moe::Stored};
 
 pub enum Op {
     Take {
@@ -44,19 +39,6 @@ pub enum Op {
         matrix: Buffer,
         bias: Option<Buffer>,
         x: Buffer,
-        out: Buffer,
-    },
-    Unary {
-        t: Element,
-        op: Unary,
-        x: Buffer,
-        out: Buffer,
-    },
-    Binary {
-        t: Element,
-        op: Binary,
-        a: Buffer,
-        b: Buffer,
         out: Buffer,
     },
 }
@@ -129,18 +111,6 @@ impl Op {
                 }
                 to.write(&out, &values)
             }
-            Self::Unary { t, op, x, out } => {
-                let values = t.read(&x).into_iter().map(|v| unary(t, op, v));
-                t.write(&out, &values.collect::<Vec<_>>())
-            }
-            Self::Binary { t, op, a, b, out } => {
-                let (a, b) = (t.read(&a), t.read(&b));
-                let values = a.iter().zip(&b).map(|(a, b)| match op {
-                    Binary::Add => a + b,
-                    Binary::Multiply => a * b,
-                });
-                t.write(&out, &values.collect::<Vec<_>>())
-            }
         }
     }
 }
@@ -185,18 +155,6 @@ fn served<Q: QuantFormat<Layout: base::Stored>>(
         TensorDesc::new(t.dtype(), [values]).check_bytes(buffer.byte_len())?;
     }
     Ok(served)
-}
-
-fn same_size(t: Element, buffers: &[&Buffer]) -> Result<()> {
-    let len = buffers[0].byte_len();
-    TensorDesc::count_rows(t.dtype(), 1, len)?;
-    match buffers.iter().find(|b| b.byte_len() != len) {
-        None => Ok(()),
-        Some(other) => Err(Error::Shape(format!(
-            "{len} and {} bytes",
-            other.byte_len()
-        ))),
-    }
 }
 
 impl<Q: QuantFormat<Layout: base::Stored>> ExpertSteps<Q> for Backend {
@@ -263,46 +221,6 @@ impl<Q: QuantFormat<Layout: base::Stored>> ExpertSteps<Q> for Backend {
             t,
             served,
             x: x.alias(),
-            out: out.alias(),
-        }));
-        Ok(())
-    }
-
-    fn unary(
-        &self,
-        batch: &mut Batch,
-        dtype: DType,
-        op: Unary,
-        x: &Buffer,
-        out: &mut Buffer,
-    ) -> Result<()> {
-        let t = Element::new(dtype)?;
-        same_size(t, &[x, out])?;
-        batch.run(Command::Parts(Op::Unary {
-            t,
-            op,
-            x: x.alias(),
-            out: out.alias(),
-        }));
-        Ok(())
-    }
-
-    fn binary(
-        &self,
-        batch: &mut Batch,
-        dtype: DType,
-        op: Binary,
-        a: &Buffer,
-        b: &Buffer,
-        out: &mut Buffer,
-    ) -> Result<()> {
-        let t = Element::new(dtype)?;
-        same_size(t, &[a, b, out])?;
-        batch.run(Command::Parts(Op::Binary {
-            t,
-            op,
-            a: a.alias(),
-            b: b.alias(),
             out: out.alias(),
         }));
         Ok(())

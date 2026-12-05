@@ -10,14 +10,19 @@ repository.workspace = true
 rheon-core.workspace = true
 rheon-layers-base.workspace = true
 rheon-layers-ffn.workspace = true
+rheon-layers-moe.workspace = true
 rheon-layers-residual.workspace = true
 rheon-mixers.workspace = true
 rheon-states.workspace = true
 serde = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
-rheon-backend-cpu = { workspace = true, features = ["attn", "ffn", "residual"] }
+half.workspace = true
+rheon-backend-cpu = { workspace = true, features = ["attn", "ffn", "moe", "residual", "ssm"] }
+rheon-experts.workspace = true
 rheon-layers-attn.workspace = true
+rheon-layers-ssm.workspace = true
+rheon-weights-safetensors.workspace = true
 
 [lints]
 workspace = true

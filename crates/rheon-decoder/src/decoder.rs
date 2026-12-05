@@ -1,15 +1,21 @@
 use std::{mem, sync::Arc};
 
 use rheon_core::{
-    Architecture, Backend, Error, NoExpert, RecordArithmetic, Result, Set,
-    ir::{Block, Bound, Lane, PlanCtx, Stage, StateUse, StepPlan, StepShape, ValueId, ValueKind},
+    Activations, Architecture, Backend, DType, DeviceBuffer as _, Drive, Error, ExpertCatalog,
+    Queue, RecordArithmetic, Result, Scoring, TensorDesc,
+    ir::{
+        Bindings, Block, Bound, Lane, PlanCtx, Scored, Stage, StateUse, StepPlan, StepShape,
+        ValueId, ValueKind,
+    },
     lower::LowerCx,
+    sequence::{Boundary, Cut},
 };
+use rheon_layers_moe::RouteBoundary;
 use rheon_layers_residual::{Residual, ResidualKind, Streams as _};
 use rheon_mixers::Mixer;
 use rheon_states::{State, States};
 
-use crate::{Ends, Feed, Layout, Model, Work};
+use crate::{Ends, ExpertPart, Feed, Layout, Model, NoExperts, Work};
 
 /// What a model keeps of a sequence.
 pub type StateOf<M, B> = <<M as Model>::Mixer as Mixer<B, <M as Model>::Quant>>::State;
@@ -56,8 +62,8 @@ where
     pub ends: (EndParams<M, B>, EndWeights<M, B>),
 }
 
-/// A decoder with the choices of `M`.
-pub struct Decoder<M: Model, B: Backend>
+/// A decoder with the choices of `M`, and routed experts `E` if it has any.
+pub struct Decoder<M: Model, B: Backend, E = NoExperts>
 where
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
@@ -68,6 +74,7 @@ where
     /// Its place in memory identifies the model.
     states: Arc<[<StateOf<M, B> as State<B>>::Params]>,
     loaded: Loaded<M, B>,
+    experts: E,
 }
 
 impl<M: Model, B: Backend> Decoder<M, B>
@@ -76,12 +83,31 @@ where
     M::Feed: Feed<B, M::Quant>,
     M::Ends: Ends<B, M::Quant>,
 {
-    /// A model with settings `config`, whose layout the parts of `loaded` must be.
-    pub fn new(backend: Arc<B>, config: M::Config, mut loaded: Loaded<M, B>) -> Result<Self> {
+    /// A model with settings `config`, whose layout the parts of `loaded` must be, without experts.
+    pub fn new(backend: Arc<B>, config: M::Config, loaded: Loaded<M, B>) -> Result<Self> {
+        Self::with_experts(backend, config, loaded, NoExperts)
+    }
+}
+
+impl<M: Model, B: Backend, E: ExpertPart<B, M::Quant>> Decoder<M, B, E>
+where
+    M::Mixer: Mixer<B, M::Quant>,
+    M::Feed: Feed<B, M::Quant>,
+    M::Ends: Ends<B, M::Quant>,
+{
+    /// A model with settings `config`, whose layout the parts of `loaded` must be, and routed experts `experts`, which must have those
+    /// of each layer whose parts have experts.
+    pub fn with_experts(
+        backend: Arc<B>,
+        config: M::Config,
+        mut loaded: Loaded<M, B>,
+        experts: E,
+    ) -> Result<Self> {
         let layout = M::layout(&config)?;
         let parts = loaded.parts.iter().map(|part| match &part.work {
             Work::Mixer((used, ..)) => Work::Mixer(*used),
             Work::Feed(_) => Work::Feed(()),
+            Work::Experts(layer, feed) => Work::Experts(*layer, feed.as_ref().map(|_| ())),
         });
         if !parts.eq(layout.iter().copied()) {
             return Err(Error::InvalidConfig(
@@ -90,7 +116,8 @@ where
         }
         let states = mem::take(&mut loaded.states);
         // Any shape has the same states.
-        let plan = plan::<B>(&layout, StepShape::Decode { sequences: 1 })?;
+        let shape = StepShape::Decode { sequences: 1 };
+        let plan = plan::<B>(&layout, shape, E::TOKENS, Scored::Every)?;
         plan.validate()?;
         let written = |state| u16::try_from(state).is_ok_and(|s| plan.writer(s).is_some());
         if let Some(state) = (0..states.len()).find(|&state| !written(state)) {
@@ -98,7 +125,14 @@ where
                 "no part writes state {state}"
             )));
         }
+        let rows = Activations {
+            dtype: loaded.shortcut.dtype(),
+            width: loaded.shortcut.hidden(),
+        };
         for part in &loaded.parts {
+            if let Work::Experts(layer, _) = &part.work {
+                experts.check(*layer, rows)?;
+            }
             if let Work::Mixer((used, params, weights)) = &part.work {
                 let state = states.get(usize::from(used.state));
                 let state = state.ok_or_else(|| {
@@ -112,7 +146,13 @@ where
             config,
             states: states.into(),
             loaded,
+            experts,
         })
+    }
+
+    /// The model's routed experts.
+    pub const fn experts(&self) -> &E {
+        &self.experts
     }
 
     /// The model's settings.
@@ -138,7 +178,7 @@ where
     }
 }
 
-impl<M: Model, B> Architecture<B> for Decoder<M, B>
+impl<M: Model, B, E: ExpertPart<B, M::Quant>> Architecture<B> for Decoder<M, B, E>
 where
     B: Residual<M::Shortcut>,
     M::Mixer: Mixer<B, M::Quant>,
@@ -147,14 +187,21 @@ where
 {
     type Config = M::Config;
     type State = States<B, StateOf<M, B>>;
-    type Experts = Set<NoExpert, M::Quant, ()>;
+    type Experts = E::Set;
 
-    fn plan(config: &M::Config, shape: StepShape, _: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>> {
-        plan(&M::layout(config)?, shape)
+    fn experts(&self) -> Option<&ExpertCatalog<E::Set>> {
+        self.experts.catalog()
+    }
+
+    fn plan(config: &M::Config, shape: StepShape, cx: &mut PlanCtx<'_, B>) -> Result<StepPlan<B>> {
+        if cx.picked() {
+            return Err(Error::Unsupported("plans that pick the best tokens"));
+        }
+        plan(&M::layout(config)?, shape, E::TOKENS, cx.scored())
     }
 
     fn owns(&self, block: &Block) -> bool {
-        matches!(
+        let own = matches!(
             block,
             Block::Embed
                 | Block::ResidualEnter { .. }
@@ -163,8 +210,10 @@ where
                 | Block::ResidualMerge { norm: 0 }
                 | Block::Attention { .. }
                 | Block::FeedForward { .. }
+                | Block::LastRows
                 | Block::Head
-        )
+        );
+        own || self.experts.owns(block)
     }
 
     fn states(&self, block: &Block) -> Vec<StateUse> {
@@ -220,7 +269,9 @@ where
                 sublayer,
                 arithmetic,
             } => {
-                let Work::Feed((params, weights)) = &self.part(*sublayer)?.work else {
+                let (Work::Feed((params, weights)) | Work::Experts(_, Some((params, weights)))) =
+                    &self.part(*sublayer)?.work
+                else {
                     return Err(other_kind(*sublayer));
                 };
                 let mut out = b.alloc(&row)?;
@@ -228,9 +279,34 @@ where
                 M::Feed::encode(b, cx.batch, params, weights, arithmetic, x, &mut out)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(out))
             }
-            Block::Head => {
-                let mut scores = b.alloc(&M::Ends::scores(&ends.0, rows))?;
+            block if self.experts.owns(block) => self.experts.lower(b, &row, stage, cx),
+            Block::LastRows => {
                 let x = cx.values.buffer(stage.inputs[0])?;
+                let width = shortcut.hidden() * shortcut.dtype().size_bytes();
+                let last = |at: usize| {
+                    let last = at.checked_sub(1);
+                    last.ok_or_else(|| Error::Shape("no last row of no rows".into()))
+                };
+                let mut sequences = cx.sequences.iter();
+                let mut out = b.alloc_unset(&shortcut.rows(sequences.len()))?;
+                if sequences.len() == 1 {
+                    M::Ends::pick(b, cx.batch, x, (width, &[last(rows)?]), &mut out)?;
+                } else {
+                    let mut at = 0_usize;
+                    let ends = sequences.by_ref().map(|sequence| {
+                        at += sequence.tokens();
+                        last(at)
+                    });
+                    let ends = ends.collect::<Result<Vec<_>>>()?;
+                    M::Ends::pick(b, cx.batch, x, (width, &ends), &mut out)?;
+                }
+                cx.values.bind(stage.outputs[0], Bound::Buffer(out))
+            }
+            Block::Head => {
+                let x = cx.values.buffer(stage.inputs[0])?;
+                let read =
+                    TensorDesc::count_rows(shortcut.dtype(), shortcut.hidden(), x.byte_len())?;
+                let mut scores = b.alloc(&M::Ends::scores(&ends.0, read))?;
                 M::Ends::score(b, cx.batch, &ends.0, &ends.1, x, &mut scores)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(scores))
             }
@@ -239,7 +315,7 @@ where
     }
 }
 
-impl<M: Model, B> Decoder<M, B>
+impl<M: Model, B, E: ExpertPart<B, M::Quant>> Decoder<M, B, E>
 where
     B: Residual<M::Shortcut>,
     M::Mixer: Mixer<B, M::Quant>,
@@ -302,41 +378,110 @@ where
     }
 }
 
+/// Its steps are cut after each router whose route lands on the host.
+impl<M: Model, B, E: ExpertPart<B, M::Quant>> Drive<B> for Decoder<M, B, E>
+where
+    B: Residual<M::Shortcut>,
+    M::Mixer: Mixer<B, M::Quant>,
+    M::Feed: Feed<B, M::Quant>,
+    M::Ends: Ends<B, M::Quant>,
+{
+    type Landing = RouteBoundary;
+
+    fn ends(&self) -> &[u32] {
+        M::ends(&self.config)
+    }
+
+    fn scoring(&self) -> Scoring {
+        let shortcut = &self.loaded.shortcut;
+        let width = shortcut.hidden() * shortcut.dtype().size_bytes();
+        Scoring {
+            last_only: M::Ends::picks(&self.backend, width),
+            picks: false,
+        }
+    }
+
+    fn scores(&self) -> (DType, usize) {
+        let scores = M::Ends::scores(&self.loaded.ends.0, 1);
+        (scores.dtype, scores.shape.last().copied().unwrap_or(0))
+    }
+
+    fn cuts(&self, plan: &StepPlan<B>) -> (Vec<Cut>, Vec<RouteBoundary>) {
+        self.experts.cuts(&self.backend, plan)
+    }
+
+    fn land<Q: Queue<B>>(
+        &self,
+        at: &mut Boundary<'_, B, Q>,
+        landing: &RouteBoundary,
+        values: &mut Bindings<B>,
+    ) -> Result<()> {
+        self.experts.land(&self.backend, at, landing, values)
+    }
+}
+
 fn other_kind(part: u16) -> Error {
     Error::InvalidConfig(format!("part {part} is of another kind"))
 }
 
-/// The plan of a model that is made of `layout`.
-fn plan<B: Backend>(layout: &Layout, shape: StepShape) -> Result<StepPlan<B>> {
+/// The plan of a model that is made of `layout`, whose routers read the rows' tokens if `tokens`. A prompt chunk scores the rows that
+/// `scored` says; other steps score every row.
+fn plan<B: Backend>(
+    layout: &Layout,
+    shape: StepShape,
+    tokens: bool,
+    scored: Scored,
+) -> Result<StepPlan<B>> {
     let mut plan = StepPlan::new(shape);
-    let tokens = plan.input(ValueKind::Tokens);
-    let [mut streams] = push(&mut plan, Block::Embed, &[tokens], &[]);
+    let input = plan.input(ValueKind::Tokens);
+    let [mut streams] = push(&mut plan, Block::Embed, &[input], &[]);
     // The part before: its output and mix.
     let mut pending: Option<(ValueId, ValueId)> = None;
     for (at, work) in layout.iter().enumerate() {
         let part = u16::try_from(at).map_err(|_| Error::InvalidConfig("too many parts".into()))?;
-        let (input, mix);
+        let (entered, mix);
         match pending {
             None => {
                 let enter = Block::ResidualEnter { sublayer: part };
-                [input, mix] = push(&mut plan, enter, &[streams], &[]);
+                [entered, mix] = push(&mut plan, enter, &[streams], &[]);
             }
             Some((output, before)) => {
                 let step = Block::ResidualStep { next: part };
-                [streams, input, mix] = push(&mut plan, step, &[streams, output, before], &[]);
+                [streams, entered, mix] = push(&mut plan, step, &[streams, output, before], &[]);
             }
         }
-        let [output] = match work {
+        let feed = |plan: &mut StepPlan<B>| {
+            let block = Block::FeedForward {
+                sublayer: part,
+                arithmetic: RecordArithmetic::default(),
+            };
+            push::<B, 1>(plan, block, &[entered], &[])[0]
+        };
+        let output = match work {
             Work::Mixer(used) => {
                 let block = Block::Attention { sublayer: part };
-                push(&mut plan, block, &[input], &[*used])
+                push::<B, 1>(&mut plan, block, &[entered], &[*used])[0]
             }
-            Work::Feed(()) => {
-                let block = Block::FeedForward {
-                    sublayer: part,
+            Work::Feed(()) => feed(&mut plan),
+            Work::Experts(layer, shared) => {
+                let reads = [entered, input];
+                let reads = if tokens { &reads[..] } else { &reads[..1] };
+                let picks = Block::Router {
+                    layer: *layer,
+                    tokens,
+                };
+                let [route] = push(&mut plan, picks, reads, &[]);
+                let moe = Block::Moe {
+                    layer: *layer,
                     arithmetic: RecordArithmetic::default(),
                 };
-                push(&mut plan, block, &[input], &[])
+                let [experts] = push(&mut plan, moe, &[entered, route], &[]);
+                if shared.is_some() {
+                    let beside = feed(&mut plan);
+                    push::<B, 1>(&mut plan, Block::Add, &[experts, beside], &[])[0]
+                } else {
+                    experts
+                }
             }
         };
         pending = Some((output, mix));
@@ -345,7 +490,19 @@ fn plan<B: Backend>(layout: &Layout, shape: StepShape) -> Result<StepPlan<B>> {
         [streams] = push(&mut plan, Block::ResidualExit, &[streams, output, mix], &[]);
     }
     let [row] = push(&mut plan, Block::ResidualMerge { norm: 0 }, &[streams], &[]);
-    let [_scores] = push(&mut plan, Block::Head, &[row], &[]);
+    let read = match (shape, scored) {
+        (StepShape::Prefill { .. }, Scored::Nothing) => {
+            // Nothing after each state's last writer is read.
+            plan.drop_unread();
+            return Ok(plan);
+        }
+        // A chunk of one row is its last.
+        (StepShape::Prefill { tokens }, Scored::Last) if tokens > 1 => {
+            push::<B, 1>(&mut plan, Block::LastRows, &[row], &[])[0]
+        }
+        _ => row,
+    };
+    let [_scores] = push(&mut plan, Block::Head, &[read], &[]);
     Ok(plan)
 }
 

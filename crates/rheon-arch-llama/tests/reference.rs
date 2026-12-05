@@ -401,7 +401,7 @@ fn a_row_is_the_same_however_a_prompt_is_cut_and_beside_others() {
         // A check of which two rows are kept, and then a checkpoint and a fork.
         let mut own = Sequence::new(model.state().unwrap());
         prompt(&model, &mut own, &tokens[..5]);
-        let shape = StepShape::Verify { draft: 6 };
+        let shape = StepShape::Verify { draft: 5 };
         let (_, commits) = go(&model, &mut [&mut own], &tokens[5..11], shape, &[2]);
         assert_eq!((commits, own.position()), (vec![Commit::Truncated], 7));
         let before = own.checkpoint();
@@ -515,7 +515,7 @@ fn layers_share_one_table_of_frequencies() {
         .iter()
         .filter_map(|part| match &part.work {
             rheon_decoder::Work::Mixer((_, _, weights)) => Some(&weights.rotation),
-            rheon_decoder::Work::Feed(_) => None,
+            rheon_decoder::Work::Feed(_) | rheon_decoder::Work::Experts(..) => None,
         })
         .collect();
     assert_eq!(tables.len(), 3);

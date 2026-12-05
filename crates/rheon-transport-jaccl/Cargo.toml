@@ -1,0 +1,22 @@
+[package]
+name = "rheon-transport-jaccl"
+description = "Links between ranks on two hosts for rheon, over jaccl-rs channels on Thunderbolt RDMA."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+jaccl-rs.workspace = true
+rheon-core.workspace = true
+rheon-transport.workspace = true
+
+[features]
+# Links in one process, on jaccl-rs's in-process transport: for tests without RDMA hardware.
+fake = ["jaccl-rs/fake"]
+
+[dev-dependencies]
+rheon-transport-jaccl = { path = ".", features = ["fake"] }
+
+[lints]
+workspace = true

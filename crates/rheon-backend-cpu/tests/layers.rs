@@ -10,11 +10,11 @@ use rheon_core::{
     Backend as _, Completion as _, DType, Dense, Error, Queue as _, TensorDesc, WeightArithmetic,
     ir::Mix,
 };
-use rheon_layers_base::{Embedding, Linear, NormParams, RmsNorm as _};
+use rheon_layers_base::{DecideTokens as _, Embedding, Linear, NormParams, RmsNorm as _};
 use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
 use rheon_layers_residual::{
-    ExactResidual, HyperConnections, HyperParams, HyperWeights, Plain, PlainParams, PlainWeights,
-    Residual, Streams as _,
+    ExactResidual, HyperConnections, HyperParams, HyperWeights, NormRounding, Plain, PlainParams,
+    PlainWeights, Residual, Streams as _,
 };
 
 #[test]
@@ -71,6 +71,25 @@ fn an_embedding_is_a_row_per_token() {
 }
 
 #[test]
+fn a_row_by_index_too_wide_to_count_is_refused() {
+    let backend = Backend::new();
+    let mut batch = backend.new_queue().unwrap().batch();
+    let one = || empty(&TensorDesc::new(DType::F32, [1]));
+    let (a, b, mut out) = (one(), one(), one());
+    let index = Buffer::from_bytes(0_u32.to_le_bytes().to_vec());
+    let wide = usize::MAX / 4 + 2;
+    let got = backend.add_row_at(
+        &mut batch,
+        DType::F32,
+        wide,
+        [&a, &b],
+        (&index, 0),
+        &mut out,
+    );
+    assert_matches!(got, Err(Error::Shape(_)));
+}
+
+#[test]
 fn a_token_outside_the_embedding_fails_its_batch() {
     let backend = Backend::new();
     let queue = backend.new_queue().unwrap();
@@ -90,6 +109,17 @@ fn rms(t: DType, x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     x.iter()
         .zip(weight)
         .map(|(x, w)| round(t, w * round(t, x * inverse)))
+        .collect()
+}
+
+/// `T(x · inverse RMS · weight)`.
+fn rms_once(t: DType, x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
+    let inverse = (dot(x, x) / f32::from(u16::try_from(x.len()).unwrap()) + eps)
+        .sqrt()
+        .recip();
+    x.iter()
+        .zip(weight)
+        .map(|(x, w)| round(t, x * inverse * w))
         .collect()
 }
 
@@ -182,11 +212,13 @@ fn a_feed_forward_layer_rounds_each_projection_and_the_activation() {
 
 #[test]
 fn a_plain_residual_normalizes_then_adds() {
-    for t in TYPES {
+    let rounds = [NormRounding::Twice, NormRounding::Once];
+    for (t, rounding) in TYPES.into_iter().flat_map(|t| rounds.map(|r| (t, r))) {
         let params = PlainParams {
             dtype: t,
             hidden: 3,
             norm_eps: 1e-5,
+            rounding,
         };
         let norm = values(DType::F32, 3, 10);
         let weights = PlainWeights {
@@ -200,8 +232,19 @@ fn a_plain_residual_normalizes_then_adds() {
             let mix = Residual::<Plain>::enter(b, batch, &params, &weights, &streams, &mut input)?;
             Residual::<Plain>::exit(b, batch, &params, &streams, &buffer(t, &y), &mix, &mut next)
         });
-        let want: Vec<f32> = x.chunks(3).flat_map(|x| rms(t, x, &norm, 1e-5)).collect();
-        assert_eq!(bits(&read(t, &input)), bits(&want));
+        let twice: Vec<f32> = x.chunks(3).flat_map(|x| rms(t, x, &norm, 1e-5)).collect();
+        let once: Vec<f32> = x
+            .chunks(3)
+            .flat_map(|x| rms_once(t, x, &norm, 1e-5))
+            .collect();
+        // In bf16 the two differ here.
+        assert_eq!(t == DType::BF16, bits(&twice) != bits(&once));
+        let want = if rounding == NormRounding::Once {
+            once
+        } else {
+            twice
+        };
+        assert_eq!(bits(&read(t, &input)), bits(&want), "{t:?} {rounding:?}");
         let want: Vec<f32> = x.iter().zip(&y).map(|(x, y)| round(t, x + y)).collect();
         assert_eq!(bits(&read(t, &next)), bits(&want));
     }

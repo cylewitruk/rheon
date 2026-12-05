@@ -176,6 +176,8 @@ where
         .zip(&memory)
         .zip(&mut next)
         .map(|(((x, _), memory), next)| DeltaState {
+            slot: 0,
+            every_row: false,
             rows: x.len() / row,
             window: &memory.0,
             state: &memory.1,
@@ -665,6 +667,8 @@ fn buffers_that_do_not_fit_are_refused() {
         let (window, state) = (memory(3, p.dtype), memory(4, DType::F32));
         let (mut next_window, mut next_state) = (memory(5, p.dtype), memory(6, DType::F32));
         let mut sequences = [DeltaState {
+            slot: 0,
+            every_row: false,
             rows: sizes[2],
             window: &window,
             state: &state,
@@ -705,6 +709,8 @@ fn quantized_matrices_are_not_dense_ones() {
     let (mut next_window, mut next_state) =
         (buffer(wide.params.window()), buffer(wide.params.state()));
     let mut sequences = [DeltaState {
+        slot: 0,
+        every_row: false,
         rows: 1,
         window: &window,
         state: &state,

@@ -1,10 +1,15 @@
 //! Loading experts when they are asked for.
 
 use std::{
-    collections::BTreeMap,
-    fmt,
+    collections::{BTreeMap, VecDeque},
+    fmt, io, mem,
     ops::Range,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    panic::{self, AssertUnwindSafe},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+    },
+    thread,
 };
 
 use rheon_core::{
@@ -18,14 +23,230 @@ use crate::{Keep, Reader, Recent};
 ///
 /// A request pins every expert that is resident or loading, then reserves a slot for each other one: one that holds nothing, or the
 /// one that the rule `K` names among those that nothing uses. It reads them after letting go of the store, so a read holds up no other
-/// request. Requests for an expert that is loading get leases that wait for that load.
+/// request. Requests for an expert that is loading get leases that wait for that load. With [threads that read](Self::with_workers), a
+/// request returns before its reads are done.
 ///
 /// A failed read fails its load, not the request: whoever reads the lease sees the failure. The slot then serves no one,
 /// and can be loaded again once nothing uses it.
 pub struct OnDemand<B: Backend, R, K = Recent> {
+    shared: Arc<Shared<B, R, K>>,
+    workers: Option<Workers<B>>,
+}
+
+/// What requests and workers share.
+struct Shared<B: Backend, R, K> {
     backend: Arc<B>,
     reader: R,
     slots: Mutex<Pool<B, K>>,
+    /// The most bytes that a thread reads before it takes the most urgent piece: [`OnDemand::with_pieces`].
+    piece: AtomicUsize,
+    /// How threads pick guesses.
+    order: Order,
+    /// Bytes of a slot.
+    slot: usize,
+}
+
+/// How threads pick guesses.
+#[derive(Default)]
+struct Order {
+    /// Whether the one needed soonest goes first: [`OnDemand::with_soonest`].
+    soonest: AtomicBool,
+    /// The most threads that read guesses at a time, or 0 for any: [`OnDemand::with_guessing`].
+    most: AtomicUsize,
+}
+
+/// The loads that wait for a thread that reads. When it's dropped, those that nobody has begun are abandoned, and the threads end.
+struct Workers<B: Backend>(Option<Arc<Waiting<B>>>);
+
+struct Waiting<B: Backend> {
+    loads: Mutex<Loads<B>>,
+    more: Condvar,
+}
+
+struct Loads<B: Backend> {
+    /// Loads that a step needs, in the order they were asked for.
+    needed: VecDeque<Queued<B>>,
+    /// The same of guesses, which are read when nothing else is.
+    guessed: VecDeque<Queued<B>>,
+    /// The layer last needed, once one is.
+    now: Option<u16>,
+    /// Threads that read a guess now.
+    guessing: usize,
+    /// Whether there may be more.
+    open: bool,
+}
+
+impl<B: Backend> Waiting<B> {
+    fn lock(&self) -> MutexGuard<'_, Loads<B>> {
+        self.loads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The next part, once there is one, and why it's read: what is needed in the order asked for, then guesses, in that order too
+    /// or, if `order` says so, the one whose layer comes soonest after the layer last needed; guesses only while fewer threads read
+    /// them than `order` allows. `last` is why the thread read what it read before, if anything. `None` once there will be no more.
+    fn next(&self, order: &Order, last: Option<Priority>) -> Option<(Part<B>, Priority)> {
+        let mut loads = self.lock();
+        if last == Some(Priority::Prefetch) {
+            let most = order.most.load(Ordering::Relaxed);
+            if most > 0 && loads.guessing == most {
+                // A thread kept from guesses may take one now.
+                self.more.notify_all();
+            }
+            loads.guessing -= 1;
+        }
+        loop {
+            let Loads {
+                needed,
+                guessed,
+                now,
+                guessing,
+                ..
+            } = &mut *loads;
+            let most = order.most.load(Ordering::Relaxed);
+            let picked = if !needed.is_empty() {
+                Some((needed, 0, Priority::Demand))
+            } else if most > 0 && *guessing >= most {
+                None
+            } else if let Some(now) = *now
+                && order.soonest.load(Ordering::Relaxed)
+            {
+                // The first of those that come soonest, begun ones first; the layer last needed, and those before it, come last.
+                let after = |queued: &Queued<B>| {
+                    let layer = queued.whole.load.fill.key().layer;
+                    (
+                        layer.wrapping_sub(now.wrapping_add(1)),
+                        queued.next == (0, 0),
+                    )
+                };
+                let at = (guessed.iter().enumerate()).min_by_key(|(_, q)| after(q));
+                at.map(|(at, _)| at)
+                    .map(|at| (guessed, at, Priority::Prefetch))
+            } else {
+                (!guessed.is_empty()).then_some((guessed, 0, Priority::Prefetch))
+            };
+            if let Some((queue, at, priority)) = picked
+                && let Some(queued) = queue.remove(at)
+            {
+                let (part, rest) = queued.take();
+                if let Some(rest) = rest {
+                    queue.insert(at, rest);
+                }
+                if priority == Priority::Prefetch {
+                    loads.guessing += 1;
+                }
+                return Some((part, priority));
+            }
+            if !loads.open {
+                return None;
+            }
+            loads = (self.more.wait(loads)).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn add(&self, new: Vec<Load<B>>, priority: Priority, piece: usize) {
+        if new.is_empty() {
+            return;
+        }
+        let new = new.into_iter().map(|load| Queued::new(load, piece));
+        let mut loads = self.lock();
+        match priority {
+            Priority::Demand => loads.needed.extend(new),
+            Priority::Prefetch => loads.guessed.extend(new),
+        }
+        drop(loads);
+        self.more.notify_all();
+    }
+
+    /// Guesses that are needed now.
+    fn need(&self, layer: u16, ids: &[u16]) {
+        let mut loads = self.lock();
+        loads.now = Some(layer);
+        let Loads {
+            needed, guessed, ..
+        } = &mut *loads;
+        if guessed.is_empty() {
+            return;
+        }
+        let (joined, rest) = mem::take(guessed).into_iter().partition(|queued| {
+            let key = queued.whole.load.fill.key();
+            key.layer == layer && ids.contains(&key.expert)
+        });
+        *guessed = rest;
+        let joined: VecDeque<_> = joined;
+        let woken = !joined.is_empty();
+        needed.extend(joined);
+        drop(loads);
+        if woken {
+            // Threads kept from guesses may read them now.
+            self.more.notify_all();
+        }
+    }
+
+    /// Guesses that nobody holds and nobody has begun, which nobody will. Those that are asked for now stay.
+    fn unheld<K>(&self, slots: &mut Pool<B, K>, layer: u16, ids: &[u16]) -> Vec<Queued<B>>
+    where
+        K: Keep,
+    {
+        let mut loads = self.lock();
+        if loads.guessed.is_empty() {
+            return Vec::new();
+        }
+        let guessed = mem::take(&mut loads.guessed).into_iter();
+        let (gone, rest): (Vec<_>, Vec<_>) = guessed.partition(|queued| {
+            let fill = &queued.whole.load.fill;
+            let key = fill.key();
+            let asked = key.layer == layer && ids.contains(&key.expert);
+            !asked && !fill.is_leased() && slots.give_up(&queued.whole) == GIVEN_UP
+        });
+        loads.guessed = rest.into();
+        gone
+    }
+
+    /// No more are added. Returns those that wait, unless the threads are to do them.
+    fn close(&self, finish: bool) -> VecDeque<Queued<B>> {
+        let mut loads = self.lock();
+        loads.open = false;
+        let left = if finish {
+            VecDeque::new()
+        } else {
+            let mut left = mem::take(&mut loads.needed);
+            left.extend(mem::take(&mut loads.guessed));
+            left
+        };
+        self.more.notify_all();
+        left
+    }
+}
+
+/// A piece a thread reads. If the thread unwinds while reading a guess, its place among those reading guesses is given back.
+struct Reading<'a, B: Backend> {
+    waiting: &'a Waiting<B>,
+    guess: bool,
+}
+
+impl<B: Backend> Drop for Reading<'_, B> {
+    fn drop(&mut self) {
+        if self.guess {
+            self.waiting.lock().guessing -= 1;
+            self.waiting.more.notify_all();
+        }
+    }
+}
+
+impl<B: Backend> Workers<B> {
+    /// Lets the threads do what waits, and end.
+    fn finish(mut self) {
+        if let Some(waiting) = self.0.take() {
+            waiting.close(true);
+        }
+    }
+}
+
+impl<B: Backend> Drop for Workers<B> {
+    fn drop(&mut self) {
+        // Whoever waits for them hears of it outside the lock.
+        drop(self.0.take().map(|waiting| waiting.close(false)));
+    }
 }
 
 struct Pool<B: Backend, K> {
@@ -34,6 +255,8 @@ struct Pool<B: Backend, K> {
     places: BTreeMap<ExpertKey, usize>,
     /// Whether each slot is kept ready.
     ready: Vec<bool>,
+    /// Whether all are, whatever the rule says.
+    all_ready: bool,
     rule: K,
 }
 
@@ -43,13 +266,148 @@ struct Load<B: Backend> {
     parts: Vec<Range<usize>>,
 }
 
+/// A part of a load, which other threads have others of. Whoever drops the last ends the load.
+struct Part<B: Backend> {
+    whole: Arc<Whole<B>>,
+    /// Its piece, or `None` for all of the load's parts, whole and in order.
+    piece: Option<Piece>,
+}
+
+/// Bytes `within` part `part` of a record.
+struct Piece {
+    part: usize,
+    within: Range<usize>,
+}
+
+/// A load that waits for threads, and where its next piece starts: a part, and a byte of it.
+struct Queued<B: Backend> {
+    whole: Arc<Whole<B>>,
+    next: (usize, usize),
+}
+
+/// A load that threads share.
+struct Whole<B: Backend> {
+    load: Load<B>,
+    /// The most bytes of a piece, or `None` if parts go to the same bytes: then one thread reads them all, so that the last one stays.
+    size: Option<usize>,
+    /// Its pieces.
+    pieces: usize,
+    /// Pieces that were read.
+    read: AtomicUsize,
+    failed: Mutex<Option<Error>>,
+    /// Whether it goes on: [`UNDECIDED`] until its first part is taken. It's decided once.
+    goes_on: AtomicU8,
+}
+
+/// What [`Whole::goes_on`] may be. A guess is given up if nobody holds it before it begins.
+const UNDECIDED: u8 = 0;
+const GOES_ON: u8 = 1;
+const GIVEN_UP: u8 = 2;
+
+impl<B: Backend> Queued<B> {
+    /// `load`, in pieces of at most `piece` bytes unless that is 0, each part one otherwise.
+    fn new(load: Load<B>, piece: usize) -> Self {
+        let mut places: Vec<_> = load.parts.iter().filter(|p| !p.is_empty()).collect();
+        places.sort_by_key(|place| place.start);
+        let apart = places.is_sorted_by(|a, b| a.end <= b.start);
+        let size = apart.then_some(if piece > 0 { piece } else { usize::MAX });
+        // An empty part is one empty piece.
+        let pieces = match size {
+            Some(size) => (load.parts.iter())
+                .map(|range| range.len().div_ceil(size).max(1))
+                .sum(),
+            None => load.parts.len(),
+        };
+        let whole = Whole {
+            load,
+            size,
+            pieces,
+            read: AtomicUsize::new(0),
+            failed: Mutex::default(),
+            goes_on: AtomicU8::new(UNDECIDED),
+        };
+        Self {
+            whole: Arc::new(whole),
+            next: (0, 0),
+        }
+    }
+
+    /// Its next part, and what is left of it. One without parts has one that reads nothing.
+    fn take(self) -> (Part<B>, Option<Self>) {
+        let Self { whole, next } = self;
+        let parts = &whole.load.parts;
+        let (Some(size), (part, at)) = (whole.size, next) else {
+            return (Part { whole, piece: None }, None);
+        };
+        let Some(len) = parts.get(part).map(ExactSizeIterator::len) else {
+            return (Part { whole, piece: None }, None);
+        };
+        let end = at.saturating_add(size).min(len);
+        let next = if end < len {
+            Some((part, end))
+        } else {
+            (part + 1 < parts.len()).then_some((part + 1, 0))
+        };
+        let piece = Some(Piece {
+            part,
+            within: at..end,
+        });
+        match next {
+            Some(next) => {
+                let rest = Self {
+                    whole: Arc::clone(&whole),
+                    next,
+                };
+                (Part { whole, piece }, Some(rest))
+            }
+            None => (Part { whole, piece }, None),
+        }
+    }
+}
+
+impl<B: Backend> Whole<B> {
+    /// Decides whether it goes on, unless somebody has, and returns what was decided.
+    fn decide(&self, goes_on: u8) -> u8 {
+        let order = Ordering::Relaxed;
+        let was = self
+            .goes_on
+            .compare_exchange(UNDECIDED, goes_on, order, order);
+        was.map_or_else(|was| was, |_| goes_on)
+    }
+
+    /// Ends the load: with success, if every part was read.
+    fn finish(self) -> bool {
+        let failed = self.failed.into_inner();
+        let outcome = match failed.unwrap_or_else(PoisonError::into_inner) {
+            Some(error) => Err(error),
+            None if self.goes_on.into_inner() == GIVEN_UP => Err(Error::Abandoned),
+            None if self.read.into_inner() < self.pieces => Err(Error::Abandoned),
+            None => Ok(()),
+        };
+        let done = outcome.is_ok();
+        self.load.fill.finish(outcome);
+        done
+    }
+}
+
+/// What a request asks for, of a layer.
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    layer: u16,
+    ids: &'a [u16],
+    /// The rows of the step, and how many of them use each of `ids`.
+    rows: usize,
+    used: &'a [usize],
+    priority: Priority,
+}
+
 /// Leases in the order asked for, and the loads they wait on that are still to be done.
 type Reserved<B> = (Vec<Lease<B>>, Vec<Load<B>>);
 
 impl<B: Backend, R: fmt::Debug, K> fmt::Debug for OnDemand<B, R, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OnDemand")
-            .field("reader", &self.reader)
+            .field("reader", &self.shared.reader)
             .finish_non_exhaustive()
     }
 }
@@ -64,69 +422,211 @@ impl<B: Backend, R: Reader> OnDemand<B, R> {
 impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
     /// The same, with a rule for what is kept.
     pub fn with_rule(backend: Arc<B>, slots: u32, reader: R, mut rule: K) -> Result<Self> {
-        let desc = TensorDesc::new(DType::U8, [reader.size()]);
+        let slot = reader.size();
+        let desc = TensorDesc::new(DType::U8, [slot]);
         let slots: Vec<_> = (0..slots)
             .map(|i| Slot::new(&*backend, i, &desc))
             .collect::<Result<_>>()?;
-        rule.begin(slots.len(), reader.size());
-        Ok(Self {
+        rule.begin(slots.len(), slot);
+        let shared = Shared {
             backend,
             reader,
             slots: Mutex::new(Pool {
                 ready: vec![false; slots.len()],
+                all_ready: false,
                 places: BTreeMap::new(),
                 slots,
                 rule,
             }),
+            piece: AtomicUsize::new(0),
+            order: Order::default(),
+            slot,
+        };
+        Ok(Self {
+            shared: Arc::new(shared),
+            workers: None,
         })
+    }
+
+    /// The same, whose slots' memory is all [kept ready](Backend::keep_ready), whatever the rule says.
+    #[must_use]
+    pub fn with_all_ready(self) -> Self {
+        {
+            let mut slots = self.shared.lock();
+            let changes: Vec<_> = slots.slots.iter().map(|slot| (slot, true)).collect();
+            Slot::keep_ready(&*self.shared.backend, &changes);
+            slots.ready.fill(true);
+            slots.all_ready = true;
+        }
+        self
+    }
+
+    /// The same, whose threads read parts in pieces of at most `bytes`, and between them take the most urgent one. 0 reads whole
+    /// parts, as by default. It holds for loads asked for from now on.
+    #[must_use]
+    pub fn with_pieces(self, bytes: usize) -> Self {
+        self.shared.piece.store(bytes, Ordering::Relaxed);
+        self
+    }
+
+    /// The same, whose threads read first the guess whose layer comes soonest after the one last needed, not the oldest. Layers
+    /// count on from the last one to the first: a step's first layers come after its last.
+    #[must_use]
+    pub fn with_soonest(self, soonest: bool) -> Self {
+        self.shared.order.soonest.store(soonest, Ordering::Relaxed);
+        self
+    }
+
+    /// The same, of whose threads at most `threads` read guesses at a time, so that the others are free for what is needed; 0 lets
+    /// them all, as by default.
+    #[must_use]
+    pub fn with_guessing(self, threads: usize) -> Self {
+        let waiting = self.workers.as_ref().and_then(|workers| workers.0.as_ref());
+        // Under the queue's lock, so that threads kept from guesses see it when they're woken.
+        let loads = waiting.map(|waiting| waiting.lock());
+        self.shared.order.most.store(threads, Ordering::Relaxed);
+        drop(loads);
+        if let Some(waiting) = waiting {
+            waiting.more.notify_all();
+        }
+        self
+    }
+
+    /// The same, with `threads` threads that read. Requests return before their reads are done. Threads that it had before do what was
+    /// asked for, and end.
+    pub fn with_workers(mut self, threads: usize) -> io::Result<Self>
+    where
+        R: 'static,
+        K: 'static,
+    {
+        if let Some(workers) = self.workers.take() {
+            workers.finish();
+        }
+        if threads == 0 {
+            return Ok(self);
+        }
+        let waiting = Arc::new(Waiting {
+            loads: Mutex::new(Loads {
+                needed: VecDeque::new(),
+                guessed: VecDeque::new(),
+                now: None,
+                guessing: 0,
+                open: true,
+            }),
+            more: Condvar::new(),
+        });
+        // The threads end with it if one can't be started.
+        let workers = Workers(Some(Arc::clone(&waiting)));
+        for at in 0..threads {
+            let (shared, waiting) = (Arc::clone(&self.shared), Arc::clone(&waiting));
+            let thread = thread::Builder::new().name(format!("rheon-read-{at}"));
+            thread.spawn(move || {
+                let mut last = None;
+                while let Some((part, priority)) = waiting.next(&shared.order, last) {
+                    let reading = Reading {
+                        waiting: &waiting,
+                        guess: priority == Priority::Prefetch,
+                    };
+                    shared.part(part, priority);
+                    mem::forget(reading);
+                    last = Some(priority);
+                }
+            })?;
+        }
+        self.workers = Some(workers);
+        Ok(self)
+    }
+
+    /// What it reads from.
+    pub fn reader(&self) -> &R {
+        &self.shared.reader
     }
 
     /// Whether a slot holds `key` or is loading it.
     pub fn is_reserved(&self, key: ExpertKey) -> bool {
-        self.lock().serving(key).is_some()
+        self.shared.lock().serving(key).is_some()
     }
 
     /// Whether the store has asked for the memory of the slot that holds `key`, or is loading it, to be kept ready.
     pub fn is_ready(&self, key: ExpertKey) -> bool {
-        let slots = self.lock();
+        let slots = self.shared.lock();
         slots.serving(key).is_some_and(|at| slots.ready[at])
     }
 
     /// For how many slots it has.
     pub fn ready_slots(&self) -> usize {
-        self.lock().ready.iter().filter(|ready| **ready).count()
+        let slots = self.shared.lock();
+        slots.ready.iter().filter(|ready| **ready).count()
     }
+}
 
+impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
     fn lock(&self) -> MutexGuard<'_, Pool<B, K>> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Pins the experts `ids` of `layer`, in that order, and returns the loads still to be done.
-    fn reserve(&self, layer: u16, ids: &[u16], priority: Priority) -> Result<Reserved<B>> {
+    /// Pins the experts asked for, in that order, and returns the loads still to be done. Those that `waiting` takes are given to it while
+    /// the store is locked, so that whoever needs a guess finds its parts there.
+    fn reserve(&self, asked: Asked<'_>, waiting: Option<&Waiting<B>>) -> Result<Reserved<B>> {
+        let Asked {
+            layer,
+            ids,
+            priority,
+            ..
+        } = asked;
         // What can fail for an expert that doesn't exist fails before anything is reserved.
         let mut wanted = BTreeMap::new();
+        let size = self.slot;
         for &expert in ids {
             let key = ExpertKey { layer, expert };
-            wanted.insert(key, self.reader.parts(key)?);
+            let parts = self.reader.parts(key)?;
+            if let Some(range) = parts.iter().find(|r| r.start > r.end || r.end > size) {
+                return Err(Error::Shape(format!(
+                    "part {range:?} of {key:?}, in a slot of {size} bytes"
+                )));
+            }
+            wanted.insert(key, parts);
+        }
+        if let (Some(waiting), Priority::Demand) = (waiting, priority) {
+            let gone = waiting.unheld(&mut self.lock(), layer, ids);
+            let reclaimed = !gone.is_empty();
+            // Their slots are free then. Whoever waits for them hears of it outside the locks.
+            drop(gone);
+            if reclaimed {
+                self.lock().update_ready(&self.backend);
+            }
         }
         let mut slots = self.lock();
-        let reserved = self.place(&mut slots, layer, ids, wanted, priority);
-        if reserved.is_err() {
+        let reserved = self.place(&mut slots, asked, wanted);
+        let Ok((leases, loads)) = reserved else {
             // Slots may hold what they didn't, and nothing that is loaded.
             slots.update_ready(&self.backend);
+            return reserved;
+        };
+        let Some(waiting) = waiting else {
+            return Ok((leases, loads));
+        };
+        if priority == Priority::Demand {
+            waiting.need(layer, ids);
         }
-        reserved
+        waiting.add(loads, priority, self.piece.load(Ordering::Relaxed));
+        Ok((leases, Vec::new()))
     }
 
     /// The same in locked slots. On failure, the loads that were started are abandoned.
     fn place(
         &self,
         slots: &mut Pool<B, K>,
-        layer: u16,
-        ids: &[u16],
+        asked: Asked<'_>,
         wanted: BTreeMap<ExpertKey, Vec<Range<usize>>>,
-        priority: Priority,
     ) -> Result<Reserved<B>> {
+        let Asked {
+            layer,
+            ids,
+            rows,
+            used,
+            priority,
+        } = asked;
         let mut placed = BTreeMap::new();
         let mut pins = Vec::new();
         for &key in wanted.keys() {
@@ -140,7 +640,12 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
             if placed.contains_key(&key) {
                 continue;
             }
-            let at = slots.next_free().ok_or(Error::Pinned)?;
+            let Some(at) = slots.next_free() else {
+                match priority {
+                    Priority::Demand => return Err(Error::Pinned),
+                    Priority::Prefetch => break,
+                }
+            };
             let dropped = slots.slots[at].key();
             let fill = Slot::assign(&mut slots.slots[at], key, &self.backend)?;
             if let Some(dropped) = dropped.filter(|dropped| slots.places.get(dropped) == Some(&at))
@@ -151,15 +656,81 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
             placed.insert(key, at);
             loads.push(Load { fill, parts });
         }
-        let leases = ids
+        let found = ids
             .iter()
-            .map(|&expert| Slot::lease(&slots.slots[placed[&ExpertKey { layer, expert }]]))
+            .filter_map(|&expert| placed.get(&ExpertKey { layer, expert }));
+        let leases = found
+            .map(|&at| Slot::lease(&slots.slots[at]))
             .collect::<Result<_>>()?;
-        let asked: Vec<_> = placed.keys().map(|key| key.expert).collect();
-        if slots.rule.used(layer, &asked, priority) || !loads.is_empty() {
+        let counts: BTreeMap<_, _> = ids.iter().copied().zip(used.iter().copied()).collect();
+        let is_placed = |expert| placed.contains_key(&ExpertKey { layer, expert });
+        let counts = counts.into_iter().filter(|(expert, _)| is_placed(*expert));
+        let counts: Vec<_> = counts.collect();
+        if slots.rule.used_by(layer, rows, &counts, priority) || !loads.is_empty() {
             slots.update_ready(&self.backend);
         }
         Ok((leases, loads))
+    }
+}
+
+impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
+    /// Does loads, one after another.
+    fn load(&self, loads: Vec<Load<B>>) {
+        let mut loading = Loading {
+            store: self,
+            failed: true,
+        };
+        let mut failed = false;
+        for load in loads {
+            let outcome = fill(&self.reader, &load.fill, &load.parts);
+            failed |= outcome.is_err();
+            load.fill.finish(outcome);
+        }
+        loading.failed = failed;
+    }
+
+    /// Whether a load whose part is taken goes on. If it's a guess that nobody holds, whoever asks for it from now on gets another slot.
+    fn goes_on(&self, whole: &Whole<B>, priority: Priority) -> bool {
+        match priority {
+            Priority::Demand => whole.decide(GOES_ON) == GOES_ON,
+            Priority::Prefetch => match whole.goes_on.load(Ordering::Relaxed) {
+                UNDECIDED => self.lock().give_up(whole) == GOES_ON,
+                decided => decided == GOES_ON,
+            },
+        }
+    }
+
+    /// Reads a part of a load, and ends the load if it was the last.
+    fn part(&self, part: Part<B>, priority: Priority) {
+        let Part { whole, piece } = part;
+        let Load { fill: into, parts } = &whole.load;
+        if self.goes_on(&whole, priority) {
+            let count = piece.as_ref().map_or(parts.len(), |_| 1);
+            // The load is abandoned if its reader panics.
+            let outcome = panic::catch_unwind(AssertUnwindSafe(|| match &piece {
+                Some(Piece { part, within }) => fill_part(
+                    &self.reader,
+                    into,
+                    (*part, parts[*part].start),
+                    within.clone(),
+                ),
+                None => fill(&self.reader, into, parts),
+            }));
+            match outcome {
+                Ok(Ok(())) => {
+                    whole.read.fetch_add(count, Ordering::Relaxed);
+                }
+                Ok(Err(error)) => {
+                    let mut failed = whole.failed.lock().unwrap_or_else(PoisonError::into_inner);
+                    failed.get_or_insert(error);
+                }
+                Err(_) => {}
+            }
+        }
+        if Arc::into_inner(whole).is_some_and(|whole| !whole.finish()) {
+            // Its slot holds nothing.
+            self.lock().update_ready(&self.backend);
+        }
     }
 }
 
@@ -169,19 +740,21 @@ pub fn fill<B: Backend>(
     fill: &Fill<B>,
     parts: &[Range<usize>],
 ) -> Result<()> {
-    for (part, range) in parts.iter().enumerate() {
-        let bytes = reader.read(fill.key(), part)?;
-        if bytes.len() != range.len() {
-            return Err(Error::Shape(format!(
-                "{} bytes for part {part} of {:?}, {} long",
-                bytes.len(),
-                fill.key(),
-                range.len()
-            )));
-        }
-        fill.writer().write(range.start, &bytes)?;
-    }
-    Ok(())
+    let mut parts = parts.iter().enumerate();
+    parts.try_for_each(|(part, range)| fill_part(reader, fill, (part, range.start), 0..range.len()))
+}
+
+/// Reads bytes `within` part `part` of a record into its slot, where the part goes from `start` on.
+fn fill_part<B: Backend>(
+    reader: &impl Reader,
+    fill: &Fill<B>,
+    (part, start): (usize, usize),
+    within: Range<usize>,
+) -> Result<()> {
+    let writer = fill.writer();
+    writer.write_with(start + within.start, within.len(), |to| {
+        reader.read_into(fill.key(), part, within.start, to)
+    })
 }
 
 impl<B: Backend, K: Keep> Pool<B, K> {
@@ -193,6 +766,20 @@ impl<B: Backend, K: Keep> Pool<B, K> {
             SlotStatus::Free | SlotStatus::Failed(_) => return None,
         };
         (held == key).then_some(at)
+    }
+
+    /// Decides whether a guess goes on: not if nobody holds it. Then its slot serves nobody any more.
+    fn give_up(&mut self, whole: &Whole<B>) -> u8 {
+        let fill = &whole.load.fill;
+        if fill.is_leased() {
+            return whole.decide(GOES_ON);
+        }
+        let undecided = whole.goes_on.load(Ordering::Relaxed) == UNDECIDED;
+        let decided = whole.decide(GIVEN_UP);
+        if undecided && decided == GIVEN_UP {
+            self.places.remove(&fill.key());
+        }
+        decided
     }
 
     /// A slot that nothing uses: one that holds nothing, or the one whose expert the rule drops.
@@ -216,6 +803,9 @@ impl<B: Backend, K: Keep> Pool<B, K> {
 
     /// Asks for slots to be kept ready, or no longer, as the rule says of what they hold or load.
     fn update_ready(&mut self, backend: &B) {
+        if self.all_ready {
+            return;
+        }
         let mut changes = Vec::new();
         for (slot, ready) in self.slots.iter().zip(&mut self.ready) {
             let wanted = match slot.status() {
@@ -235,7 +825,7 @@ impl<B: Backend, K: Keep> Pool<B, K> {
 
 /// Loads of a request. If one fails, or a reader panics, slots that hold nothing for it aren't kept ready any more.
 struct Loading<'a, B: Backend, R: Reader, K: Keep> {
-    store: &'a OnDemand<B, R, K>,
+    store: &'a Shared<B, R, K>,
     failed: bool,
 }
 
@@ -249,24 +839,46 @@ impl<B: Backend, R: Reader, K: Keep> Drop for Loading<'_, B, R, K> {
 
 impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
     fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>> {
-        let (leases, loads) = self.reserve(layer, ids, prio)?;
-        let mut loading = Loading {
-            store: self,
-            failed: true,
-        };
-        let mut failed = false;
-        for load in loads {
-            let outcome = fill(&self.reader, &load.fill, &load.parts);
-            failed |= outcome.is_err();
-            load.fill.finish(outcome);
+        self.request_for(layer, ids, 1, &vec![1; ids.len()], prio)
+    }
+
+    fn request_for(
+        &self,
+        layer: u16,
+        ids: &[u16],
+        rows: usize,
+        used: &[usize],
+        prio: Priority,
+    ) -> Result<Vec<Lease<B>>> {
+        // A step without rows uses no expert.
+        if used.len() != ids.len() || (rows == 0 && !ids.is_empty()) {
+            return Err(Error::Shape(format!(
+                "{} experts, uses of {}, in {rows} rows",
+                ids.len(),
+                used.len()
+            )));
         }
-        loading.failed = failed;
-        drop(loading);
+        if rows == 0 {
+            return Ok(Vec::new());
+        }
+        let asked = Asked {
+            layer,
+            ids,
+            rows,
+            used,
+            priority: prio,
+        };
+        let workers = self.workers.as_ref();
+        let waiting = workers.and_then(|workers| workers.0.as_deref());
+        let (leases, loads) = self.shared.reserve(asked, waiting)?;
+        if !loads.is_empty() {
+            self.shared.load(loads);
+        }
         Ok(leases)
     }
 
     fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
-        let slots = self.lock();
+        let slots = self.shared.lock();
         let key = |expert| ExpertKey { layer, expert };
         let mut meant = Vec::new();
         for (&key, &at) in slots.places.range(key(0)..=key(u16::MAX)) {

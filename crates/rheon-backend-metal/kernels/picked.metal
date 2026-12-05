@@ -14,7 +14,7 @@ struct Picked {
 
 static_assert(sizeof(Picked<float>) == 32, "as the host writes it");
 
-// Where an expert's matrix is. All is zero if it isn't there.
+// Where a matrix is. All is zero if it isn't there.
 template <typename T>
 struct Place {
   const device uint32_t* weight;
@@ -91,4 +91,49 @@ template <typename T, int group_size, int bits, bool fast, bool own>
       out[at] = T(0);
     }
   }
+}
+
+// Rows that take turns with matrices: row `tid.x` has matrix `tid.x % count`. The product of each as `affine_qmv_fast` or `affine_qmv`
+// computes it alone.
+template <typename T, int group_size, int bits, bool fast, bool partial>
+[[kernel]] void turns_qmv(
+    const device Place<T>* places [[buffer(0)]],
+    const device T* x [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    const constant int& inputs [[buffer(3)]],
+    const constant int& outputs [[buffer(4)]],
+    const constant int& count [[buffer(5)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  const Place<T> place = places[tid.x % uint(count)];
+  x += size_t(tid.x) * inputs;
+  out += size_t(tid.x) * outputs;
+  const uint3 tile(0, tid.y, 0);
+  if constexpr (fast) {
+    qmv_fast_impl<T, group_size, bits, partial>(
+        place.weight, place.scales, place.biases, x, out, inputs, outputs, tile, simd_gid, simd_lid);
+  } else {
+    qmv_impl<T, group_size, bits>(
+        place.weight, place.scales, place.biases, x, out, inputs, outputs, tile, simd_gid, simd_lid);
+  }
+}
+
+// The same for `affine_qvm`.
+template <typename T, int group_size, int bits>
+[[kernel]] void turns_qvm(
+    const device Place<T>* places [[buffer(0)]],
+    const device T* x [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    const constant int& inputs [[buffer(3)]],
+    const constant int& outputs [[buffer(4)]],
+    const constant int& count [[buffer(5)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  const Place<T> place = places[tid.x % uint(count)];
+  x += size_t(tid.x) * inputs;
+  out += size_t(tid.x) * outputs;
+  qvm_impl<T, group_size, bits>(
+      place.weight, place.scales, place.biases, x, out, inputs, outputs, inputs, uint3(0, tid.y, 0), simd_gid, simd_lid);
 }

@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use rheon_core::{
-    Batch as _, DType, Dense, Error, Profile, Result, TensorDesc, backend::Backend as _,
+    Batch as _, DType, Dense, Error, Profile, Result, TensorDesc, WeightArithmetic,
+    backend::Backend as _,
 };
 use rheon_layers_attn::{
     CacheRows, ExactLatentAttention, IndexState, LatentArithmetic, LatentAttention, LatentParams,
@@ -23,6 +24,9 @@ use crate::{
 
 /// Blocks that are ranked together.
 const CHUNK: usize = 1024;
+
+/// Rows whose blocks are ranked at the same time.
+const LANES: usize = 16;
 
 /// Keys that MLX's softmax takes in one pass.
 const ONE_PASS: usize = 4096;
@@ -75,7 +79,7 @@ impl Choice {
     }
 }
 
-/// What launches leave to the ones after them, one row at a time.
+/// What launches leave to the ones after them. All but the lanes is of one row at a time.
 struct Scratch {
     /// Scaled queries, `[heads, latent]`.
     scaled: View,
@@ -86,11 +90,29 @@ struct Scratch {
     gathered: View,
     /// Partial sums of products, in `f32`.
     sums: View,
-    /// Scores of blocks, `[index heads, blocks]` in *Replay*, and `[blocks]`.
+    /// Scores of blocks, `[index heads, blocks]` in *Replay*.
     heads: View,
-    blocks: View,
+    /// For rows that are ranked at the same time, one each.
+    lanes: Vec<Lane>,
+}
+
+/// The ranking of a row's blocks.
+struct Lane {
+    /// Their scores.
+    scores: View,
     /// Lists of blocks.
     ids: [View; 2],
+}
+
+/// What a row's blocks are ranked by.
+struct Ranked {
+    /// How many there are, and how many of them are kept.
+    blocks: usize,
+    keep: usize,
+    /// The row's index query and head weights, and the blocks' pooled keys.
+    query: View,
+    weights: View,
+    pooled: View,
 }
 
 /// The keys of one sequence, next to each other, and the step's place in them.
@@ -241,6 +263,70 @@ impl Layer<'_> {
         unsafe { base::launch(self.backend, batch, &launch, arguments) }
     }
 
+    /// Records each head's product with a matrix of its own, for `rows` rows of heads, `[rows, heads, …]` both in `x` and in `out`.
+    ///
+    /// # Safety
+    ///
+    /// Both buffers must hold them, and the matrices must not be records'.
+    unsafe fn maps(
+        &self,
+        batch: &mut Batch,
+        arithmetic: WeightArithmetic,
+        transposed: bool,
+        matrices: &[Matrix],
+        rows: usize,
+        [x, out]: [&Buffer; 2],
+    ) -> Result<()> {
+        let (backend, dtype, heads) = (self.backend, self.params.dtype, matrices.len());
+        let [from, to] = matrices.first().map_or([0; 2], Matrix::shape);
+        let [inputs, outputs] = if transposed { [from, to] } else { [to, from] };
+        let size = |rows| Size {
+            rows,
+            inputs,
+            outputs,
+            together: outputs,
+        };
+        let all = size(rows * heads);
+        // SAFETY: as for this function.
+        let done = unsafe {
+            let views = [view(x), view(out)];
+            base::turns(
+                backend, batch, dtype, arithmetic, transposed, matrices, views, all,
+            )
+        }?;
+        if done {
+            return Ok(());
+        }
+        // A head's rows follow each other.
+        let (by_head, mapped) = if rows == 1 {
+            (view(x), view(out))
+        } else {
+            let by_head = self.scratch(all.rows * inputs)?;
+            // SAFETY: both hold `rows` rows of heads.
+            unsafe { self.swap(batch, [rows, heads, inputs], view(x), by_head.clone()) }?;
+            (by_head, self.scratch(all.rows * outputs)?)
+        };
+        for (head, matrix) in matrices.iter().enumerate() {
+            let part = |of: &View, width: usize| {
+                let values = rows * width;
+                of.clone().part(dtype, head * values, values)
+            };
+            let (x, out) = (part(&by_head, inputs), part(&mapped, outputs));
+            let size = size(rows);
+            // SAFETY: the views hold the head's rows, and the matrix isn't a record's.
+            unsafe {
+                base::product(
+                    backend, batch, dtype, arithmetic, transposed, matrix, x, out, size,
+                )
+            }?;
+        }
+        if rows > 1 {
+            // SAFETY: both hold `rows` rows of heads.
+            unsafe { self.swap(batch, [heads, rows, outputs], mapped, view(out)) }?;
+        }
+        Ok(())
+    }
+
     /// Records the layer norm of `rows` rows of `width` values.
     ///
     /// # Safety
@@ -335,37 +421,44 @@ impl Layer<'_> {
         }
     }
 
-    /// Records the choice of a row's best `keep` of `blocks` blocks, and returns their ids, best first.
+    /// Records the choice of each row's best blocks, and returns their ids, best first. There must be a lane for each row.
     ///
     /// # Safety
     ///
-    /// `query` must hold the row's index query, `weights` its head weights, and `pooled` the blocks.
+    /// The views of `rows` must hold what they are called.
     unsafe fn choose(
         &self,
         batch: &mut Batch,
         scratch: &Scratch,
         index: &PooledIndex,
-        [blocks, keep]: [usize; 2],
-        [query, weights, pooled]: [View; 3],
-    ) -> Result<View> {
-        let (heads, scores) = (&scratch.heads, &scratch.blocks);
-        // SAFETY: as for this function, and the scratch holds a score per head and block, and one per block.
-        unsafe {
-            match self.profile {
-                Profile::Native => {
-                    let views = [query, pooled, weights, scores.clone()];
-                    self.native_scores(batch, index, blocks, views)?;
-                }
-                Profile::Replay => {
-                    let product = self.head_scores(index, blocks);
-                    let views = [query, pooled, heads.clone()];
-                    product.record(self.backend, batch, views, &scratch.sums)?;
-                    let views = [heads.clone(), weights, scores.clone()];
-                    self.block_scores(batch, [index.heads, blocks], views)?;
+        rows: &[Ranked],
+    ) -> Result<Vec<View>> {
+        let heads = &scratch.heads;
+        for (row, lane) in rows.iter().zip(&scratch.lanes) {
+            let blocks = row.blocks;
+            let views = [&row.query, &row.pooled, &row.weights, &lane.scores];
+            let [query, pooled, weights, scores] = views.map(View::clone);
+            // SAFETY: as for this function, and the scratch holds a score per head and block, and the lane one per block.
+            unsafe {
+                match self.profile {
+                    Profile::Native => {
+                        let views = [query, pooled, weights, scores];
+                        self.native_scores(batch, index, blocks, views)?;
+                    }
+                    Profile::Replay => {
+                        let product = self.head_scores(index, blocks);
+                        let views = [query, pooled, heads.clone()];
+                        product.record(self.backend, batch, views, &scratch.sums)?;
+                        let views = [heads.clone(), weights, scores];
+                        self.block_scores(batch, [index.heads, blocks], views)?;
+                    }
                 }
             }
-            self.best(batch, [blocks, keep], scores, &scratch.ids)
         }
+        let rows = rows.iter().map(|row| [row.blocks, row.keep]);
+        let rows: Vec<_> = rows.zip(&scratch.lanes).collect();
+        // SAFETY: as above.
+        unsafe { self.best(batch, &rows) }
     }
 
     /// Records the scores of blocks in `f32`.
@@ -420,53 +513,50 @@ impl Layer<'_> {
         unsafe { base::launch(self.backend, batch, &launch, arguments) }
     }
 
-    /// Records the ids of the best `keep` of `blocks` blocks, best first, and returns them.
+    /// Records the ids of the best of each row's blocks, best first, and returns them. A row has how many blocks there are, and how many
+    /// of them are kept.
     ///
     /// # Safety
     ///
-    /// `scores` must hold a score per block, and each of `ids` an id.
-    unsafe fn best(
-        &self,
-        batch: &mut Batch,
-        [blocks, keep]: [usize; 2],
-        scores: &View,
-        ids: &[View; 2],
-    ) -> Result<View> {
-        let [blocks_, keep_, chunk_] = [blocks, keep, CHUNK].map(constant);
-        let (blocks_, keep_, chunk_) = (blocks_?, keep_?, chunk_?);
-        let [mut lists, mut merged] = ids.clone();
+    /// A row's lane must hold a score per block, and each of its lists an id.
+    unsafe fn best(&self, batch: &mut Batch, rows: &[([usize; 2], &Lane)]) -> Result<Vec<View>> {
         let (_, scalar) = self.scores();
-        let kernel = |template| Kernel::new(Family::Attn, template, &[scalar.to_string()]);
-        let grid = Grid::Threads([blocks, 1, 1]);
-        let group = [blocks.min(32), 1, 1];
-        let rank = Launch {
-            kernel: kernel("rank_blocks"),
-            grid,
-            group,
+        let launch = |template, blocks: usize| Launch {
+            kernel: Kernel::new(Family::Attn, template, &[scalar.to_string()]),
+            grid: Grid::Threads([blocks, 1, 1]),
+            group: [blocks.min(32), 1, 1],
         };
-        let buffers = [(scores.clone(), Use::Read), (lists.clone(), Use::Write)];
-        let arguments = Arguments::in_order(buffers, [blocks_, keep_, chunk_]);
-        // SAFETY: both hold a value per block.
-        unsafe { base::launch(self.backend, batch, &rank, arguments) }?;
+        // Rows take each pass together, so that none waits for another.
+        for &([blocks, keep], Lane { scores, ids }) in rows {
+            let sizes = [blocks, keep, CHUNK].map(constant);
+            let [blocks_, keep_, chunk_] = sizes;
+            let buffers = [(scores.clone(), Use::Read), (ids[0].clone(), Use::Write)];
+            let arguments = Arguments::in_order(buffers, [blocks_?, keep_?, chunk_?]);
+            let rank = launch("rank_blocks", blocks);
+            // SAFETY: both hold a value per block.
+            unsafe { base::launch(self.backend, batch, &rank, arguments) }?;
+        }
+        let mut lists: Vec<_> = rows.iter().map(|(_, lane)| lane.ids.clone()).collect();
+        let most = rows.iter().map(|([blocks, _], _)| *blocks).max();
         let mut span = CHUNK;
-        while span < blocks {
-            let merge = Launch {
-                kernel: kernel("merge_blocks"),
-                grid,
-                group,
-            };
-            let buffers = [
-                (scores.clone(), Use::Read),
-                (lists.clone(), Use::Read),
-                (merged.clone(), Use::Write),
-            ];
-            let arguments = Arguments::in_order(buffers, [blocks_, keep_, constant(span)?]);
-            // SAFETY: as above; a thread reads ids only from lists that the launch before it filled.
-            unsafe { base::launch(self.backend, batch, &merge, arguments) }?;
-            (lists, merged) = (merged, lists);
+        while span < most.unwrap_or(0) {
+            let merging = rows.iter().zip(&mut lists);
+            for (&([blocks, keep], lane), lists) in merging.filter(|(row, _)| span < row.0[0]) {
+                let [blocks_, keep_, span_] = [blocks, keep, span].map(constant);
+                let buffers = [
+                    (lane.scores.clone(), Use::Read),
+                    (lists[0].clone(), Use::Read),
+                    (lists[1].clone(), Use::Write),
+                ];
+                let arguments = Arguments::in_order(buffers, [blocks_?, keep_?, span_?]);
+                let merge = launch("merge_blocks", blocks);
+                // SAFETY: as above; a thread reads ids only from lists that the launch before it filled.
+                unsafe { base::launch(self.backend, batch, &merge, arguments) }?;
+                lists.swap(0, 1);
+            }
             span *= 2;
         }
-        Ok(lists)
+        Ok(lists.into_iter().map(|[list, _]| list).collect())
     }
 
     /// Records attention in `f32`.
@@ -582,11 +672,12 @@ impl Layer<'_> {
         [product, sum]
     }
 
-    /// Scratch for every row of a call, one after another.
+    /// Scratch for every row of a call, one after another but for their rankings.
     fn reserve(&self, sequences: &[LatentState<'_, Backend>]) -> Result<Scratch> {
         let p = self.params;
         // The most keys and gathered keys of a staged row, the most blocks of a sparse one, and the most partial sums.
         let (mut keys, mut gathered, mut blocks, mut sums) = (0, 0, 0, 0);
+        let mut ranked = 0;
         for state in sequences {
             let start: usize = state.latents.iter().map(|part| part.rows).sum();
             let mut n = start;
@@ -597,6 +688,7 @@ impl Layer<'_> {
                     if let (Some(index), true) = (&p.index, choice.blocks > 0) {
                         let complete = n / index.block;
                         blocks = blocks.max(complete);
+                        ranked += 1;
                         if self.profile == Profile::Replay {
                             sums = sums.max(self.head_scores(index, complete).partial_values());
                         }
@@ -623,6 +715,11 @@ impl Layer<'_> {
             Ok::<_, Error>(view(&buffer))
         };
         let ids = || wide(DType::U32, [blocks, 1]);
+        let lanes = match self.profile {
+            Profile::Native => ranked.clamp(1, LANES),
+            // Its rows share other scratch.
+            Profile::Replay => 1,
+        };
         let staged = if keys > 0 { p.heads } else { 0 };
         Ok(Scratch {
             scaled: wide(p.dtype, [staged, p.latent])?,
@@ -631,8 +728,14 @@ impl Layer<'_> {
             gathered: wide(p.dtype, [gathered, p.latent])?,
             sums: wide(DType::F32, [sums, 1])?,
             heads: wide(p.dtype, [heads, blocks])?,
-            blocks: wide(scores, [blocks, 1])?,
-            ids: [ids()?, ids()?],
+            lanes: (0..lanes)
+                .map(|_| {
+                    Ok(Lane {
+                        scores: wide(scores, [blocks, 1])?,
+                        ids: [ids()?, ids()?],
+                    })
+                })
+                .collect::<Result<_>>()?,
         })
     }
 
@@ -673,30 +776,49 @@ impl Layer<'_> {
             .iter()
             .flat_map(|chunk| std::iter::repeat_n(chunk.rounding, chunk.rows));
         let none = View::from(Arc::new(Allocation::new(self.backend, 4)?));
-        for (row, rounding) in roundings.enumerate() {
-            let at = first + row;
-            let choice = Choice::new(p.index.as_ref(), sequence.start + row + 1);
-            let ids = match (&p.index, &rows.index, &sequence.pooled) {
-                (Some(index), Some((query, weights)), Some(pooled)) if choice.blocks > 0 => {
-                    let complete = (sequence.start + row + 1) / index.block;
-                    let query = view(query).skip(dtype, at * index.heads * index.dim);
-                    let weights = view(weights).skip(self.scores().0, at * index.heads);
-                    let views = [query, weights, pooled.clone()];
-                    // SAFETY: as for this function.
-                    unsafe { self.choose(batch, scratch, index, [complete, choice.blocks], views) }?
-                }
-                _ => none.clone(),
-            };
-            let queries = view(&rows.queries).skip(dtype, at * width);
-            let out = view(&rows.attended).skip(dtype, at * width);
-            let views = [queries, sequence.latents.clone(), ids, out];
-            // SAFETY: as for this function; every key chosen is one of the row's.
-            unsafe {
-                match rounding {
-                    Rounding::Once => self.once(batch, &choice, views),
-                    Rounding::Staged => self.staged(batch, scratch, &choice, views),
-                }
-            }?;
+        let all: Vec<_> = roundings.enumerate().collect();
+        for group in all.chunks(scratch.lanes.len()) {
+            let chosen = |row: usize| Choice::new(p.index.as_ref(), sequence.start + row + 1);
+            let mut ids = Vec::new().into_iter();
+            if let (Some(index), Some((query, weights)), Some(pooled)) =
+                (&p.index, &rows.index, &sequence.pooled)
+            {
+                let sparse = group.iter().map(|&(row, _)| (row, chosen(row)));
+                let ranked = sparse.filter(|(_, choice)| choice.blocks > 0);
+                let ranked = ranked.map(|(row, choice)| {
+                    let part = |buffer, dtype, values| {
+                        view(buffer).part(dtype, (first + row) * values, values)
+                    };
+                    Ranked {
+                        blocks: (sequence.start + row + 1) / index.block,
+                        keep: choice.blocks,
+                        query: part(query, dtype, index.heads * index.dim),
+                        weights: part(weights, self.scores().0, index.heads),
+                        pooled: pooled.clone(),
+                    }
+                });
+                let ranked: Vec<_> = ranked.collect();
+                // SAFETY: as for this function; there are no more rows than lanes.
+                ids = unsafe { self.choose(batch, scratch, index, &ranked) }?.into_iter();
+            }
+            for &(row, rounding) in group {
+                let choice = chosen(row);
+                let ids = if choice.blocks > 0 { ids.next() } else { None };
+                let part = |buffer| view(buffer).part(dtype, (first + row) * width, width);
+                let views = [
+                    part(&rows.queries),
+                    sequence.latents.clone(),
+                    ids.unwrap_or_else(|| none.clone()),
+                    part(&rows.attended),
+                ];
+                // SAFETY: as for this function; every key chosen is one of the row's.
+                unsafe {
+                    match rounding {
+                        Rounding::Once => self.once(batch, &choice, views),
+                        Rounding::Staged => self.staged(batch, scratch, &choice, views),
+                    }
+                }?;
+            }
         }
         Ok(())
     }
@@ -770,22 +892,19 @@ where
         };
         let (wide, heads) = (p.heads * p.query, p.heads);
         let [low, mut normed] = [layer.values(total, rank)?, layer.values(total, rank)?];
-        let [query, by_head] = [layer.values(total, wide)?, layer.values(total, wide)?];
+        let query = layer.values(total, wide)?;
         let (raw, mut latents) = (
             layer.values(total, p.latent)?,
             layer.values(total, p.latent)?,
         );
         let spread = heads * p.latent;
-        let latent_by_head = layer.values(total, spread)?;
         let mut rows = Rows {
             queries: layer.values(total, spread)?,
             index: None,
             attended: layer.values(total, spread)?,
         };
-        let attended_by_head = layer.values(total, spread)?;
         let outputs = heads * p.value;
-        let (value_by_head, values) =
-            (layer.values(total, outputs)?, layer.values(total, outputs)?);
+        let values = layer.values(total, outputs)?;
 
         let scratch = layer.reserve(sequences)?;
         let product =
@@ -799,27 +918,16 @@ where
             product(batch, &w.q_b, [wide, rank], a.q_b, &normed, &query)?;
             product(batch, &w.kv_a, [p.latent, hidden], a.kv_a, x, &raw)?;
             self.rms_norm(batch, &norm(p.latent), &w.kv_norm, &raw, &mut latents)?;
-            // SAFETY: the buffers hold `total` rows of `heads` heads.
-            unsafe {
-                layer.swap(batch, [total, heads, p.query], view(&query), view(&by_head))?;
+            for (matrices, shape) in [
+                (&w.keys, [p.query, p.latent]),
+                (&w.values, [p.value, p.latent]),
+            ] {
+                matrices.iter().try_for_each(|m| m.check_shape(shape))?;
             }
-            for (head, matrix) in w.keys.iter().enumerate() {
-                matrix.check_shape([p.query, p.latent])?;
-                let from = view(&by_head).skip(dtype, head * total * p.query);
-                let to = view(&latent_by_head).skip(dtype, head * total * p.latent);
-                let size = Size {
-                    rows: total,
-                    inputs: p.query,
-                    outputs: p.latent,
-                    together: p.latent,
-                };
-                // SAFETY: the views hold the head's rows, and the matrix isn't a record's.
-                unsafe { base::product(self, batch, dtype, a.keys, true, matrix, from, to, size) }?;
-            }
-            // SAFETY: as above.
+            // SAFETY: the buffers hold `total` rows of `heads` heads, and the matrices aren't records'.
             unsafe {
-                let (from, to) = (view(&latent_by_head), view(&rows.queries));
-                layer.swap(batch, [heads, total, p.latent], from, to)?;
+                let buffers = [&query, &rows.queries];
+                layer.maps(batch, a.keys, true, &w.keys, total, buffers)?;
             }
 
             let mut index_rows = None;
@@ -898,30 +1006,10 @@ where
                 first += count;
             }
 
-            // SAFETY: the buffers hold `total` rows of `heads` heads.
-            unsafe {
-                let (from, to) = (view(&rows.attended), view(&attended_by_head));
-                layer.swap(batch, [total, heads, p.latent], from, to)?;
-            }
-            for (head, matrix) in w.values.iter().enumerate() {
-                matrix.check_shape([p.value, p.latent])?;
-                let from = view(&attended_by_head).skip(dtype, head * total * p.latent);
-                let to = view(&value_by_head).skip(dtype, head * total * p.value);
-                let size = Size {
-                    rows: total,
-                    inputs: p.latent,
-                    outputs: p.value,
-                    together: p.value,
-                };
-                // SAFETY: the views hold the head's rows, and the matrix isn't a record's.
-                unsafe {
-                    base::product(self, batch, dtype, a.values, false, matrix, from, to, size)
-                }?;
-            }
             // SAFETY: as above.
             unsafe {
-                let (from, to) = (view(&value_by_head), view(&values));
-                layer.swap(batch, [heads, total, p.value], from, to)?;
+                let buffers = [&rows.attended, &values];
+                layer.maps(batch, a.values, false, &w.values, total, buffers)?;
             }
             product(batch, &w.o, [hidden, outputs], a.o, &values, &*out)
         })
@@ -944,9 +1032,9 @@ mod tests {
 
     use super::{
         Arguments, Backend, Batch, Buffer, CHUNK, CacheRows, Choice, DType, Dense, Error,
-        IndexState, LatentArithmetic, LatentAttention, LatentParams, LatentState, LatentWeights,
-        Launch, Layer, Linear, Matrix, PooledIndex, Profile, Result, Rounding, Scalar, TensorDesc,
-        Use, View, base, constant, view,
+        IndexState, Lane, LatentArithmetic, LatentAttention, LatentParams, LatentState,
+        LatentWeights, Launch, Layer, Linear, Matrix, PooledIndex, Profile, Ranked, Result,
+        Rounding, Scalar, TensorDesc, Use, View, base, constant, view,
     };
 
     type File = Safetensors<&'static [u8]>;
@@ -1134,9 +1222,13 @@ mod tests {
             let scores = view(&backend.upload(&get("scores")).unwrap());
             let queue = backend.new_queue().unwrap();
             let mut batch = queue.batch();
-            let lists = [(); 2].map(|()| view(&buffer(&backend, DType::U32, [blocks])));
+            let lane = Lane {
+                scores,
+                ids: [(); 2].map(|()| view(&buffer(&backend, DType::U32, [blocks]))),
+            };
             // SAFETY: the buffers hold a score and an id per block.
-            let ids = unsafe { layer.best(&mut batch, [blocks, keep], &scores, &lists) }.unwrap();
+            let ids = unsafe { layer.best(&mut batch, &[([blocks, keep], &lane)]) }.unwrap();
+            let [ids] = &ids[..] else { panic!() };
             // No launch writes what it reads.
             for (_, uses) in batch.launches() {
                 let (read, written): (Vec<_>, Vec<_>) =
@@ -1384,15 +1476,17 @@ mod tests {
         for row in 0..2 {
             let queue = backend.new_queue().unwrap();
             let mut batch = queue.batch();
-            let views = [
-                queries.clone().skip(DType::BF16, row * heads * dim),
-                weights.clone().skip(DType::BF16, row * heads),
-                pool.clone(),
-            ];
+            let ranked = Ranked {
+                blocks,
+                keep,
+                query: queries.clone().skip(DType::BF16, row * heads * dim),
+                weights: weights.clone().skip(DType::BF16, row * heads),
+                pooled: pool.clone(),
+            };
             // SAFETY: the buffers hold two rows and the pool.
-            let ids = unsafe { layer.choose(&mut batch, &scratch, &index, [blocks, keep], views) };
+            let ids = unsafe { layer.choose(&mut batch, &scratch, &index, &[ranked]) };
             queue.commit(batch).wait_host().unwrap();
-            picks.push(ids.unwrap().allocation().read()[..keep * 4].to_vec());
+            picks.push(ids.unwrap()[0].allocation().read()[..keep * 4].to_vec());
         }
         assert_eq!(picks.concat(), get("ids").bytes());
         assert_ne!(picks[0], picks[1]);
@@ -1473,7 +1567,7 @@ mod tests {
         let mut next = buffer(&backend, DType::BF16, [1]);
         let state = LatentState {
             chunks: vec![Chunk {
-                rows: 1,
+                rows: 2,
                 rounding: Rounding::Once,
             }],
             latents: vec![CacheRows {
@@ -1495,38 +1589,38 @@ mod tests {
             layer.scaled(&mut batch, 2 * heads, scale, view(&x), view(&weights))
         }
         .unwrap();
-        let mut picks = Vec::new();
+        let mut ranked = Vec::new();
         for (row, out) in scores.iter().enumerate() {
-            let views = [
-                view(&q).skip(DType::BF16, row * heads * dim),
-                view(&p),
-                view(&weights).skip(DType::F32, row * heads),
-            ];
-            let [query, pool, weight] = views;
-            // SAFETY: the buffers hold two rows and the blocks, and a score per block.
-            let ids = unsafe {
-                let views = [query.clone(), pool.clone(), weight.clone(), out.clone()];
-                layer
-                    .native_scores(&mut batch, &index, blocks, views)
-                    .unwrap();
-                layer.choose(
-                    &mut batch,
-                    &scratch,
-                    &index,
-                    [blocks, keep],
-                    [query, weight, pool],
-                )
+            let row = Ranked {
+                blocks,
+                keep,
+                query: view(&q).skip(DType::BF16, row * heads * dim),
+                weights: view(&weights).skip(DType::F32, row * heads),
+                pooled: view(&p),
             };
-            // The next row uses the same scratch.
-            let kept = buffer(&backend, DType::U32, [keep]);
-            // SAFETY: both hold the ids.
-            unsafe {
-                let kinds = [Scalar::F32; 2];
-                let views = [ids.unwrap(), view(&kept)];
-                base::convert(&backend, &mut batch, kinds, keep, views)
+            let views = [&row.query, &row.pooled, &row.weights, out];
+            // SAFETY: the buffers hold two rows and the blocks, and a score per block.
+            unsafe { layer.native_scores(&mut batch, &index, blocks, views.map(View::clone)) }
+                .unwrap();
+            ranked.push(row);
+        }
+        // Both rows at the same time. Then the other way round, with the same scratch, whose lanes hold what the first group left.
+        let mut picks = Vec::new();
+        for _ in 0..2 {
+            // SAFETY: as above.
+            let ids = unsafe { layer.choose(&mut batch, &scratch, &index, &ranked) };
+            for ids in ids.unwrap() {
+                let kept = buffer(&backend, DType::U32, [keep]);
+                // SAFETY: both hold the ids.
+                unsafe {
+                    let kinds = [Scalar::F32; 2];
+                    let views = [ids, view(&kept)];
+                    base::convert(&backend, &mut batch, kinds, keep, views)
+                }
+                .unwrap();
+                picks.push(kept);
             }
-            .unwrap();
-            picks.push(kept);
+            ranked.reverse();
         }
         queue.commit(batch).wait_host().unwrap();
         let weights = floats(&weights.to_bytes());
@@ -1552,14 +1646,13 @@ mod tests {
             };
             let rounded: Vec<f32> = got.iter().map(|v| bf16::from_f32(*v).to_f32()).collect();
             assert_ne!(best(&got), best(&rounded), "{row}");
-            let ids: Vec<usize> = picks[row]
-                .to_bytes()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|id| u32::from_le_bytes(*id) as usize)
-                .collect();
-            assert_eq!(ids, best(&got), "{row}");
+            let ids = [row, 3 - row].map(|at| -> Vec<usize> {
+                let bytes = picks[at].to_bytes();
+                let ids = bytes.as_chunks::<4>().0.iter();
+                ids.map(|id| u32::from_le_bytes(*id) as usize).collect()
+            });
+            assert_eq!(ids[0], best(&got), "{row}");
+            assert_eq!(ids[0], ids[1], "{row}");
             rows.push(ids);
         }
         assert_ne!(rows[0], rows[1]);
@@ -1600,9 +1693,20 @@ mod tests {
                 index: None,
             };
             let s = layer.reserve(&[state]).unwrap();
-            let [first, second] = s.ids;
+            let Ok([lane]) = <[Lane; 1]>::try_from(s.lanes) else {
+                panic!()
+            };
+            let [first, second] = lane.ids;
             let views = [
-                s.scaled, s.scores, s.weights, s.gathered, s.heads, s.blocks, first, second, s.sums,
+                s.scaled,
+                s.scores,
+                s.weights,
+                s.gathered,
+                s.heads,
+                lane.scores,
+                first,
+                second,
+                s.sums,
             ];
             views.map(|view| view.allocation().len())
         };

@@ -14,9 +14,9 @@ use rheon_core::{
 };
 use rheon_experts::{OnDemand, SourceReader};
 use rheon_layers_moe::{
-    Best, Binary, ByParts, ExpertSteps, Formula, Normalize, OfScores, OfScoresParams, Parted,
-    PartedParams, PartedWeights, Pick, Raw, Routes, RunsExperts, Score, Softmax, SoftmaxOfPicks,
-    SqrtSoftplus, Steps, Table, Unary, Values, Weigh, request,
+    Best, Binary, ByParts, Elementwise, ExpertSteps, Formula, Normalize, OfScores, OfScoresParams,
+    Parted, PartedParams, PartedWeights, Pick, Raw, RoundedSoftmax, Routes, RunsExperts, Score,
+    Softmax, SoftmaxOfPicks, SqrtSoftplus, Steps, Table, Unary, Values, Weigh, request,
 };
 
 const HIDDEN: usize = 12;
@@ -308,7 +308,7 @@ fn a_step_is_rounded_once() {
         let desc = TensorDesc::new(t, [60]);
         for (op, f) in ones {
             let mut out = empty(&desc);
-            run(|b, batch| ExpertSteps::<Dense>::unary(b, batch, t, op, &buffer(t, &x), &mut out));
+            run(|b, batch| Elementwise::unary(b, batch, t, op, &buffer(t, &x), &mut out));
             for (got, &v) in read(t, &out).iter().zip(&x) {
                 let want = round(t, f(v));
                 let near = matches!(op, Unary::Silu | Unary::Sigmoid) && t == DType::F32;
@@ -323,9 +323,7 @@ fn a_step_is_rounded_once() {
         for (op, f) in twos {
             let mut out = empty(&desc);
             let (a, b) = (buffer(t, &x), buffer(t, &y));
-            run(|backend, batch| {
-                ExpertSteps::<Dense>::binary(backend, batch, t, op, &a, &b, &mut out)
-            });
+            run(|backend, batch| Elementwise::binary(backend, batch, t, op, &a, &b, &mut out));
             let want: Vec<f32> = x.iter().zip(&y).map(|(&a, &b)| round(t, f(a, b))).collect();
             assert_eq!(bits(&read(t, &out)), bits(&want), "{op:?} {t:?}");
         }
@@ -336,8 +334,30 @@ fn a_step_is_rounded_once() {
             high: Some(1.0),
         };
         let nan = buffer(t, &[f32::NAN]);
-        run(|b, batch| ExpertSteps::<Dense>::unary(b, batch, t, clamp, &nan, &mut out));
+        run(|b, batch| Elementwise::unary(b, batch, t, clamp, &nan, &mut out));
         assert!(read(t, &out)[0].is_nan());
+
+        // Each row by its own scale.
+        let (x, scales) = (values(t, 6, 31), values(t, 2, 32));
+        let mut out = empty(&TensorDesc::new(t, [6]));
+        let (rows, by) = (buffer(t, &x), buffer(t, &scales));
+        run(|b, batch| Elementwise::scale_rows(b, batch, t, 3, &by, &rows, &mut out));
+        let want: Vec<f32> = (x.chunks(3).zip(&scales))
+            .flat_map(|(row, s)| row.iter().map(move |v| round(t, v * s)))
+            .collect();
+        assert_eq!(bits(&read(t, &out)), bits(&want), "{t:?}");
+    }
+}
+
+#[test]
+fn a_rounded_softmax_rounds_each_score_to_the_logits_type() {
+    for (_, t) in NAMED_TYPES {
+        let mut scores = vec![0.3, -1.2, 2.0, 0.7];
+        let mut exact = scores.clone();
+        assert_eq!(RoundedSoftmax::score(t, &mut scores), t);
+        assert_eq!(Softmax::score(t, &mut exact), DType::F32);
+        let want: Vec<f32> = exact.iter().map(|&v| round(t, v)).collect();
+        assert_eq!(bits(&scores), bits(&want));
     }
 }
 
@@ -452,7 +472,7 @@ fn a_formula_that_fails_leaves_nothing_in_the_batch() {
         empty(&TensorDesc::new(DType::F32, [1, HIDDEN])),
     );
     run(|b, batch| {
-        ExpertSteps::<Dense>::unary(b, batch, DType::F32, Unary::Square, &x, &mut before)?;
+        Elementwise::unary(b, batch, DType::F32, Unary::Square, &x, &mut before)?;
         let records = catalog.layer(0)?;
         let got = <ByParts as RunsExperts<Backend, Mine>>::experts(
             b,

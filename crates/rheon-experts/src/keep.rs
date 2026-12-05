@@ -16,6 +16,20 @@ pub trait Keep: Send {
     /// may now say something else.
     fn used(&mut self, layer: u16, ids: &[u16], priority: Priority) -> bool;
 
+    /// The same for a step of `rows` rows, of which each expert is used by so many. For rules that count rows, and not
+    /// requests. By default, every expert counts the same.
+    fn used_by(
+        &mut self,
+        layer: u16,
+        rows: usize,
+        uses: &[(u16, usize)],
+        priority: Priority,
+    ) -> bool {
+        let _ = rows;
+        let ids: Vec<_> = uses.iter().map(|(expert, _)| *expert).collect();
+        self.used(layer, &ids, priority)
+    }
+
     /// Which of `held` to drop next, by its place. There is at least one. None is in use.
     fn next_to_drop(&mut self, held: &[ExpertKey]) -> usize;
 
@@ -53,7 +67,8 @@ impl Keep for Recent {
     }
 }
 
-/// Drops what is used the least, as uses fade.
+/// Drops what is used the least, as uses fade. Rows of a step count as if they came one after another, each with every expert's share of
+/// the step's picks.
 #[derive(Clone, Debug)]
 pub struct Faded(Counts);
 
@@ -66,8 +81,18 @@ impl Faded {
 
 impl Keep for Faded {
     fn used(&mut self, layer: u16, ids: &[u16], priority: Priority) -> bool {
+        self.used_by(layer, 1, &each(ids), priority)
+    }
+
+    fn used_by(
+        &mut self,
+        layer: u16,
+        rows: usize,
+        uses: &[(u16, usize)],
+        priority: Priority,
+    ) -> bool {
         if priority == Priority::Demand {
-            self.0.step(layer, ids);
+            self.0.rows(layer, rows, uses);
         }
         false
     }
@@ -75,6 +100,11 @@ impl Keep for Faded {
     fn next_to_drop(&mut self, held: &[ExpertKey]) -> usize {
         least(&self.0, held)
     }
+}
+
+/// One row uses each.
+fn each(ids: &[u16]) -> Vec<(u16, usize)> {
+    ids.iter().map(|&expert| (expert, 1)).collect()
 }
 
 /// The place of the one that is used the least.
@@ -175,11 +205,21 @@ impl<K: Keep> Keep for Popular<K> {
     }
 
     fn used(&mut self, layer: u16, ids: &[u16], priority: Priority) -> bool {
-        let others = self.others.used(layer, ids, priority);
+        self.used_by(layer, 1, &each(ids), priority)
+    }
+
+    fn used_by(
+        &mut self,
+        layer: u16,
+        rows: usize,
+        uses: &[(u16, usize)],
+        priority: Priority,
+    ) -> bool {
+        let others = self.others.used_by(layer, rows, uses, priority);
         if priority == Priority::Prefetch {
             return others;
         }
-        self.uses.step(layer, ids);
+        self.uses.rows(layer, rows, uses);
         self.since += 1;
         let layers = self.uses.layers() as u64;
         if self.since < self.by.every.saturating_mul(layers) {
