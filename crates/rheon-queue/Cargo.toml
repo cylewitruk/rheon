@@ -1,0 +1,13 @@
+[package]
+name = "rheon-queue"
+description = "What rheon's GPU queues share apart from encoding: the worker, in-order resolution and access to memory."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+
+[lints]
+workspace = true

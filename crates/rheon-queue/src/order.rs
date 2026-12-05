@@ -44,13 +44,15 @@ impl<P> Order<P> {
     }
 
     /// Adds a batch, and passes its owner to `send` before another can be added. Returns what `send` returns, which
-    /// may hold the owner: it must not be dropped while the order is locked.
+    /// may hold the owner. If `send` drops the owner, or unwinds, the batch finishes once the order is unlocked.
     pub fn add<R>(
         self: &Arc<Self>,
         signal: Signal,
         pinned: P,
         send: impl FnOnce(Owner<P>) -> R,
     ) -> R {
+        // Declared before the lock, so dropped after it, also when unwinding: finishing locks the order.
+        let _kept;
         let mut order = self.lock();
         let number = order.first + order.entries.len() as u64;
         order.entries.push_back(Entry {
@@ -58,11 +60,13 @@ impl<P> Order<P> {
             pinned,
             finished: None,
         });
-        send(Owner(Arc::new(Finish {
+        let owner = Owner(Arc::new(Finish {
             order: Arc::clone(self),
             number,
             state: Mutex::default(),
-        })))
+        }));
+        _kept = owner.clone();
+        send(owner)
     }
 
     fn finish(&self, number: u64, outcome: Outcome) {
@@ -115,7 +119,7 @@ fn abandoned() -> Outcome {
 }
 
 /// A share in a batch that hasn't finished. The batch finishes when the last one is dropped: successfully if it was
-/// marked as [run](Self::ran) and nothing [failed](Self::fail).
+/// marked as [run](Self::ran) and nothing [failed](Self::fail_at).
 #[derive(Debug)]
 pub struct Owner<P>(Arc<Finish<P>>);
 
@@ -178,7 +182,7 @@ impl<P> Drop for Finish<P> {
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, error, fmt, io};
+    use std::{assert_matches, error, fmt, io, panic};
 
     use rheon_core::{Completion as _, host::Completion};
 
@@ -270,6 +274,29 @@ mod tests {
         drop(sent);
         assert_matches!(done.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Abandoned));
         assert_eq!(Arc::strong_count(&pin), 1);
+    }
+
+    /// A sender that drops a batch it couldn't send, or panics, abandons it, and the next batch still resolves.
+    #[test]
+    fn a_batch_dropped_or_unwound_while_sent_is_abandoned() {
+        let order = Order::new();
+        let (signal, dropped) = Signal::new();
+        let sent = order.add(signal, Pin::default(), |owner| {
+            drop(owner);
+            false
+        });
+        assert!(!sent);
+        assert_matches!(dropped.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Abandoned));
+        let (signal, unwound) = Signal::new();
+        let added = panic::catch_unwind(|| {
+            order.add(signal, Pin::default(), |_| -> () { panic!("test send") });
+        });
+        assert!(added.is_err());
+        assert_matches!(unwound.poll(), Some(Err(Error::Upstream(e))) if matches!(*e, Error::Abandoned));
+        let (owner, next, _) = add(&order);
+        owner.ran();
+        drop(owner);
+        assert_matches!(next.poll(), Some(Ok(())));
     }
 
     /// Adds a batch and finishes it.

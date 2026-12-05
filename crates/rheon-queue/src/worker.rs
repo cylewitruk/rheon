@@ -1,0 +1,732 @@
+//! A queue's worker: runs a batch's steps in parts between its waits and checks.
+
+use std::{collections::BTreeMap, convert::Infallible, mem, sync::Arc};
+
+use rheon_core::{
+    Error, Result,
+    backend::Completion as _,
+    host::{Completion, Outcome},
+};
+
+use crate::access::Use;
+
+/// A check that the worker runs on the host once the commands before it have succeeded, before it encodes those after it. [`run`]
+/// doesn't contain a panic in it: its caller does.
+pub trait HostCheck {
+    /// Runs the check.
+    ///
+    /// # Errors
+    ///
+    /// When what it checks is wrong: the batch fails there.
+    fn run(&self) -> Result<()>;
+}
+
+impl HostCheck for Infallible {
+    fn run(&self) -> Result<()> {
+        match *self {}
+    }
+}
+
+/// A step of a batch of commands `C`.
+pub enum Step<C, K = Infallible> {
+    /// Checks tokens, once the commands before it have succeeded.
+    Check(K),
+    /// Waits for a completion.
+    Wait(Completion),
+    /// Runs a command.
+    Run(C),
+}
+
+/// Encodes parts of commands, and commits them.
+///
+/// [`run`] returns once every part is committed, not once the device has finished them. Until it has, the batch must stay
+/// unresolved: whoever commits a part keeps a share in its batch until the part has finished, and fails the batch there if the part
+/// fails. A panic in [`prepare`](Self::prepare) or [`commit`](Self::commit) fails the batch; one in
+/// [`after_waits`](Self::after_waits) is for `run`'s caller to contain.
+pub trait Parts<C> {
+    /// A part, encoded but not committed. Dropped, it is never run.
+    type Prepared;
+    /// Encodes `part`.
+    fn prepare(&mut self, part: Vec<C>) -> Result<Self::Prepared>;
+    /// Commits what was prepared, once nothing else uses what it uses, and returns its completion.
+    fn commit(&mut self, prepared: Self::Prepared) -> Result<Completion>;
+    /// The next part committed is the one after `waits`, by their place among the batch's waits.
+    fn after_waits(&mut self, _waits: &[usize]) {}
+
+    /// A completion that fails when nothing more can run, such as when the device fails: a batch that waits stops waiting then,
+    /// and fails with it. `None` by default.
+    fn failure(&self) -> Option<Completion> {
+        None
+    }
+}
+
+/// `f`'s result, a panic as a failure.
+fn contained<T>(f: impl FnOnce() -> Result<T>) -> std::result::Result<T, Arc<Error>> {
+    crate::contain(|| f().map_err(Arc::new)).unwrap_or_else(|| Err(panic()))
+}
+
+/// `result`, unless a part in `running` fails: that comes first.
+fn after_running<T>(
+    result: std::result::Result<T, Arc<Error>>,
+    running: &mut Vec<Completion>,
+) -> std::result::Result<T, Arc<Error>> {
+    if result.is_err() {
+        settle(running)?;
+    }
+    result
+}
+
+/// Commits `part`, if there is any, after `running`, and returns its completion.
+fn commit<C>(
+    part: &mut Vec<C>,
+    parts: &mut impl Parts<C>,
+    running: &mut Vec<Completion>,
+) -> std::result::Result<Option<Completion>, Arc<Error>> {
+    if part.is_empty() {
+        return Ok(None);
+    }
+    let part = mem::take(part);
+    let committed = contained(|| {
+        let prepared = parts.prepare(part)?;
+        parts.commit(prepared)
+    });
+    after_running(committed, running).map(Some)
+}
+
+/// Waits until each of `running` has succeeded, in order.
+fn settle(running: &mut Vec<Completion>) -> Outcome {
+    running.drain(..).try_for_each(|done| done.wait_outcome())
+}
+
+/// Whether `completion` has succeeded.
+pub fn succeeded(completion: &Completion) -> bool {
+    matches!(completion.poll(), Some(Ok(())))
+}
+
+/// Whether `completion` has failed.
+fn failed(completion: &Completion) -> bool {
+    matches!(completion.poll(), Some(Err(_)))
+}
+
+/// Passes the commands between waits and checks to `parts`, stopping at the first failure. Commands that aren't committed drop here.
+/// Waits for what has already succeeded cut nothing: otherwise the GPU would stop there.
+///
+/// At waits, the commands up to the next wait for what hasn't succeeded yet, or check, are encoded while what is before them, and what
+/// they wait for, run. They are committed once the waits have succeeded, behind what is before them, which may still run: if that
+/// fails, their outputs aren't known. They are dropped if a wait, or what is before them, fails first. Failures are reported in
+/// batch order, encoding's last; of adjacent waits, the first known to have failed. Commands after a wait for what has already
+/// failed aren't encoded.
+pub fn run<C, K: HostCheck, P: Parts<C>>(steps: Vec<Step<C, K>>, parts: &mut P) -> Outcome {
+    let (mut part, mut steps) = (Vec::new(), steps.into_iter().peekable());
+    // The parts committed, in order, not known to have succeeded yet.
+    let mut running: Vec<Completion> = Vec::new();
+    // Waits so far, and of those before the part to come, the places of those that hadn't succeeded.
+    let (mut seen, mut unresolved) = (0, Vec::new());
+    while let Some(step) = steps.next() {
+        match step {
+            Step::Run(command) => part.push(command),
+            Step::Wait(completion) if succeeded(&completion) => seen += 1,
+            Step::Wait(completion) => {
+                let committed = commit(&mut part, parts, &mut running)?;
+                running.extend(committed);
+                let (mut waits, mut after) = (vec![completion], Vec::new());
+                unresolved.clear();
+                unresolved.push(seen);
+                seen += 1;
+                while let Some(step) = steps.next_if(|step| match step {
+                    Step::Run(_) => true,
+                    Step::Wait(completion) => after.is_empty() || succeeded(completion),
+                    Step::Check(_) => false,
+                }) {
+                    match step {
+                        Step::Run(command) => after.push(command),
+                        Step::Wait(completion) => {
+                            if after.is_empty() {
+                                if !succeeded(&completion) {
+                                    unresolved.push(seen);
+                                }
+                                waits.push(completion);
+                            }
+                            seen += 1;
+                        }
+                        Step::Check(_) => {}
+                    }
+                }
+                let known = waits.iter().any(failed);
+                let prepared =
+                    (!after.is_empty() && !known).then(|| contained(|| parts.prepare(after)));
+                // What runs fails before what is waited for, if at all: a wait for what never comes doesn't hold that up, and nor does
+                // a failure of everything.
+                let failure = parts.failure();
+                let mut watched = running.clone();
+                watched.extend(failure.iter().cloned());
+                if !Completion::wait_all(&waits, &watched) {
+                    settle(&mut running)?;
+                    if let Some(wait) = waits.iter().find(|wait| failed(wait)) {
+                        wait.wait_outcome()?;
+                    }
+                    if let Some(failure) = failure.filter(failed) {
+                        failure.wait_outcome()?;
+                    }
+                }
+                running.retain(|done| !succeeded(done));
+                if let Some(prepared) = prepared {
+                    let prepared = after_running(prepared, &mut running)?;
+                    parts.after_waits(&unresolved);
+                    let committed = contained(|| parts.commit(prepared));
+                    let committed = after_running(committed, &mut running)?;
+                    running.push(committed);
+                }
+            }
+            Step::Check(check) => {
+                let committed = commit(&mut part, parts, &mut running)?;
+                running.extend(committed);
+                settle(&mut running)?;
+                check.run()?;
+            }
+        }
+    }
+    commit(&mut part, parts, &mut running)?;
+    Ok(())
+}
+
+/// A function that commits a part, for tests: preparing a part only keeps it.
+#[cfg(test)]
+impl<C, F: FnMut(Vec<C>) -> Result<Completion>> Parts<C> for F {
+    type Prepared = Vec<C>;
+
+    fn prepare(&mut self, part: Vec<C>) -> Result<Vec<C>> {
+        Ok(part)
+    }
+
+    fn commit(&mut self, part: Vec<C>) -> Result<Completion> {
+        self(part)
+    }
+}
+
+fn panic() -> Arc<Error> {
+    Arc::new(Error::Backend("a queue worker panicked".into()))
+}
+
+/// Each id's value once, with its strongest use, in order of the ids. The ids tell the values apart: bytes of one memory that
+/// another value doesn't cover need an id of their own.
+pub fn strongest<T>(uses: impl Iterator<Item = (u64, T, Use)>) -> impl Iterator<Item = (T, Use)> {
+    let mut merged = BTreeMap::new();
+    for (id, value, mode) in uses {
+        let (_, strongest) = merged.entry(id).or_insert((value, mode));
+        *strongest = mode.max(*strongest);
+    }
+    merged.into_values()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        assert_matches,
+        collections::VecDeque,
+        sync::{Arc, mpsc},
+        thread,
+        time::Duration,
+    };
+
+    use rheon_core::{
+        Error, Result,
+        backend::Completion as _,
+        host::{Completion, Outcome, Signal},
+    };
+
+    use super::{Parts, run, strongest, succeeded};
+    use crate::access::Use;
+
+    /// Steps of numbered commands, without checks.
+    type Step = super::Step<i32>;
+
+    fn resolved(outcome: Outcome) -> Completion {
+        let (signal, done) = Signal::new();
+        signal.resolve(outcome);
+        done
+    }
+
+    /// A failed part stops its batch even though what the batch waits for next never resolves.
+    #[test]
+    fn a_failed_part_is_seen_before_the_next_wait() {
+        let (_held, never) = Signal::new();
+        let steps = vec![Step::Run(1), Step::Run(2), Step::Wait(never), Step::Run(3)];
+        let mut parts = Vec::new();
+        let outcome = run(steps, &mut |part| {
+            parts.push(part);
+            Ok(resolved(Err(Arc::new(Error::Unassigned))))
+        });
+        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned));
+        assert_eq!(parts, [[1, 2]]);
+    }
+
+    /// What each wait is for is done once the part before it has been submitted.
+    #[test]
+    fn parts_are_the_commands_between_waits() {
+        let mut signals = VecDeque::new();
+        let steps = [vec![], vec![1], vec![], vec![2, 3], vec![4]]
+            .into_iter()
+            .flat_map(|part| {
+                let (signal, done) = Signal::new();
+                let signal = if part.is_empty() {
+                    signal.resolve(Ok(()));
+                    None
+                } else {
+                    Some(signal)
+                };
+                signals.extend(signal);
+                let commands = part.into_iter().map(Step::Run);
+                commands.chain([Step::Wait(done)]).collect::<Vec<_>>()
+            })
+            .chain([Step::Run(5)])
+            .collect();
+        let mut parts = Vec::new();
+        run(steps, &mut |part| {
+            parts.push(part);
+            if let Some(signal) = signals.pop_front() {
+                signal.resolve(Ok(()));
+            }
+            Ok(resolved(Ok(())))
+        })
+        .unwrap();
+        assert_eq!(parts, [vec![1], vec![2, 3], vec![4], vec![5]]);
+    }
+
+    #[test]
+    fn waits_for_what_is_done_cut_nothing() {
+        let done = || Step::Wait(resolved(Ok(())));
+        let (signal, later) = Signal::new();
+        let mut signal = Some(signal);
+        let steps = vec![
+            done(),
+            Step::Run(1),
+            done(),
+            Step::Run(2),
+            Step::Wait(later),
+            done(),
+            Step::Run(3),
+            done(),
+        ];
+        let mut parts = Vec::new();
+        run(steps, &mut |part| {
+            parts.push(part);
+            if let Some(signal) = signal.take() {
+                signal.resolve(Ok(()));
+            }
+            Ok(resolved(Ok(())))
+        })
+        .unwrap();
+        assert_eq!(parts, [vec![1, 2], vec![3]]);
+    }
+
+    fn failed(why: &str) -> Outcome {
+        Err(Arc::new(Error::Backend(why.into())))
+    }
+
+    /// Whether `outcome` failed for `why`.
+    fn failed_for(outcome: &Outcome, why: &str) -> bool {
+        matches!(outcome, Err(e) if matches!(&**e, Error::Backend(m) if m == why))
+    }
+
+    /// Parts that tell what is done with them, and in which order.
+    #[derive(Default)]
+    struct Told {
+        done: Vec<(&'static str, Vec<i32>)>,
+        /// What waits are for, each resolved with its outcome when the part that starts with its command is prepared.
+        waits: Vec<(i32, Signal, Completion, Outcome)>,
+        /// How each of those was just before it resolved.
+        seen: Vec<Option<Result<()>>>,
+        /// The completions of parts that start with a command, once committed; others succeed at once.
+        commits: Vec<(i32, Completion)>,
+        /// The first command of a part whose preparing fails, and whether by panicking.
+        prepare_fails: Option<(i32, bool)>,
+        /// Told each time a part is prepared.
+        prepared: Option<mpsc::Sender<()>>,
+        /// Completions whose success is noted at each commit, in `at_commit`.
+        watched: Vec<Completion>,
+        at_commit: Vec<Vec<bool>>,
+        /// The waits that each part committed after waits was after.
+        after: Vec<Vec<usize>>,
+    }
+
+    impl Parts<i32> for Told {
+        type Prepared = Vec<i32>;
+
+        fn prepare(&mut self, part: Vec<i32>) -> Result<Vec<i32>> {
+            while let Some(at) = self
+                .waits
+                .iter()
+                .position(|(first, ..)| part.first() == Some(first))
+            {
+                let (_, signal, waited, outcome) = self.waits.remove(at);
+                self.seen.push(waited.poll());
+                signal.resolve(outcome);
+            }
+            self.done.push(("prepare", part.clone()));
+            if let Some(prepared) = &self.prepared {
+                prepared.send(()).ok();
+            }
+            match self.prepare_fails {
+                Some((first, true)) if part.first() == Some(&first) => panic!("preparing failed"),
+                Some((first, false)) if part.first() == Some(&first) => {
+                    Err(Error::Backend("prepare".into()))
+                }
+                _ => Ok(part),
+            }
+        }
+
+        fn commit(&mut self, part: Vec<i32>) -> Result<Completion> {
+            let done = self
+                .commits
+                .iter()
+                .find(|(first, _)| part.first() == Some(first));
+            let done = done.map_or_else(|| resolved(Ok(())), |(_, done)| done.clone());
+            self.at_commit
+                .push(self.watched.iter().map(succeeded).collect());
+            self.done.push(("commit", part));
+            Ok(done)
+        }
+
+        fn after_waits(&mut self, waits: &[usize]) {
+            self.after.push(waits.to_vec());
+        }
+    }
+
+    impl Told {
+        fn done(&self) -> Vec<(&'static str, &[i32])> {
+            self.done
+                .iter()
+                .map(|(what, part)| (*what, part.as_slice()))
+                .collect()
+        }
+    }
+
+    /// The part after a wait is encoded before what it waits for has resolved, and committed after.
+    #[test]
+    fn the_part_after_a_wait_is_ready_before_it_ends() {
+        let (signal, later) = Signal::new();
+        let steps = vec![
+            Step::Run(1),
+            Step::Wait(later.clone()),
+            Step::Run(2),
+            Step::Run(3),
+        ];
+        let mut told = Told {
+            waits: vec![(2, signal, later, Ok(()))],
+            ..Told::default()
+        };
+        run(steps, &mut told).unwrap();
+        assert_matches!(told.seen[..], [None]);
+        assert_eq!(
+            told.done(),
+            [
+                ("prepare", &[1][..]),
+                ("commit", &[1]),
+                ("prepare", &[2, 3]),
+                ("commit", &[2, 3])
+            ]
+        );
+    }
+
+    /// Waits right after a wait, and waits for what has succeeded, don't split the part prepared after them.
+    #[test]
+    fn later_waits_join_the_part_prepared_after_them() {
+        let (first, one) = Signal::new();
+        let (second, two) = Signal::new();
+        let (third, three) = Signal::new();
+        let steps = vec![
+            Step::Run(1),
+            Step::Wait(one.clone()),
+            Step::Wait(two.clone()),
+            Step::Run(2),
+            Step::Wait(resolved(Ok(()))),
+            Step::Run(3),
+            Step::Wait(three.clone()),
+            Step::Run(4),
+        ];
+        let mut told = Told {
+            waits: vec![
+                (2, first, one, Ok(())),
+                (2, second, two, Ok(())),
+                (4, third, three, Ok(())),
+            ],
+            ..Told::default()
+        };
+        run(steps, &mut told).unwrap();
+        assert_matches!(told.seen[..], [None, None, None]);
+        // Waits for what had succeeded aren't of them.
+        assert_eq!(told.after, [vec![0, 1], vec![3]]);
+        assert_eq!(
+            told.done(),
+            [
+                ("prepare", &[1][..]),
+                ("commit", &[1]),
+                ("prepare", &[2, 3]),
+                ("commit", &[2, 3]),
+                ("prepare", &[4]),
+                ("commit", &[4])
+            ]
+        );
+    }
+
+    /// The part before a wait fails first, then what the wait is for, and then preparing the part after it, however it fails.
+    #[test]
+    fn failures_are_seen_in_order_and_preparing_last() {
+        let cases = [
+            (failed("prefix"), failed("dependency"), false, "prefix"),
+            (Ok(()), failed("dependency"), false, "dependency"),
+            (Ok(()), Ok(()), false, "prepare"),
+            (failed("prefix"), Ok(()), true, "prefix"),
+            (Ok(()), failed("dependency"), true, "dependency"),
+            (Ok(()), Ok(()), true, "a queue worker panicked"),
+        ];
+        for (prefix, dependency, panics, why) in cases {
+            let (signal, later) = Signal::new();
+            let steps = vec![Step::Run(1), Step::Wait(later.clone()), Step::Run(2)];
+            let mut told = Told {
+                waits: vec![(2, signal, later, dependency)],
+                commits: vec![(1, resolved(prefix))],
+                prepare_fails: Some((2, panics)),
+                ..Told::default()
+            };
+            let outcome = run(steps, &mut told);
+            assert!(failed_for(&outcome, why), "{outcome:?}, not {why}");
+            assert_eq!(
+                told.done(),
+                [("prepare", &[1][..]), ("commit", &[1]), ("prepare", &[2])]
+            );
+        }
+    }
+
+    /// The part after a wait is committed once the wait has succeeded, while the part before it still runs.
+    #[test]
+    fn the_part_after_a_wait_waits_for_the_wait_alone() {
+        let (_prefix_done, prefix) = Signal::new();
+        let (later_done, later) = Signal::new();
+        let steps = vec![Step::Run(1), Step::Wait(later.clone()), Step::Run(2)];
+        let mut told = Told {
+            waits: vec![(2, later_done, later.clone(), Ok(()))],
+            commits: vec![(1, prefix.clone())],
+            watched: vec![prefix, later],
+            ..Told::default()
+        };
+        run(steps, &mut told).unwrap();
+        assert_eq!(told.at_commit, [[false, false], [false, true]]);
+    }
+
+    /// A wait that is still to succeed when the batch reaches it wakes it once it does, while the part before it still runs.
+    #[test]
+    fn a_wait_that_succeeds_later_wakes_the_batch() {
+        let (_prefix_done, prefix) = Signal::new();
+        let (later_done, later) = Signal::new();
+        let (prepared, was_prepared) = mpsc::channel();
+        let steps = vec![Step::Run(1), Step::Wait(later.clone()), Step::Run(2)];
+        let mut told = Told {
+            commits: vec![(1, prefix.clone())],
+            prepared: Some(prepared),
+            watched: vec![prefix, later],
+            ..Told::default()
+        };
+        let (ended, outcome) = mpsc::channel();
+        thread::spawn(move || {
+            let outcome = run(steps, &mut told);
+            ended.send((outcome, told.at_commit)).ok();
+        });
+        let patience = Duration::from_secs(10);
+        was_prepared.recv_timeout(patience).unwrap();
+        was_prepared.recv_timeout(patience).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        later_done.resolve(Ok(()));
+        let (outcome, at_commit) = outcome.recv_timeout(patience).unwrap();
+        outcome.unwrap();
+        assert_eq!(at_commit, [[false, false], [false, true]]);
+    }
+
+    /// Of adjacent waits, only those for what hadn't succeeded are those a part waited for.
+    #[test]
+    fn a_part_waited_for_what_had_not_succeeded() {
+        let (signal, later) = Signal::new();
+        let steps = vec![
+            Step::Run(1),
+            Step::Wait(later.clone()),
+            Step::Wait(resolved(Ok(()))),
+            Step::Run(2),
+        ];
+        let mut told = Told {
+            waits: vec![(2, signal, later, Ok(()))],
+            ..Told::default()
+        };
+        run(steps, &mut told).unwrap();
+        assert_eq!(told.after, [vec![0]]);
+    }
+
+    /// A part before a wait that fails stops the batch, though what the wait is for never comes; the part after it isn't committed.
+    #[test]
+    fn a_failed_part_ends_a_wait_that_never_does() {
+        let (prefix_done, prefix) = Signal::new();
+        let (_never, later) = Signal::new();
+        let (prepared, was_prepared) = mpsc::channel();
+        let steps = vec![Step::Run(1), Step::Wait(later), Step::Run(2)];
+        let mut told = Told {
+            commits: vec![(1, prefix)],
+            prepared: Some(prepared),
+            ..Told::default()
+        };
+        let (ended, outcome) = mpsc::channel();
+        thread::spawn(move || {
+            let outcome = run(steps, &mut told);
+            ended.send((outcome, told.done.len())).ok();
+        });
+        let patience = Duration::from_secs(10);
+        was_prepared.recv_timeout(patience).unwrap();
+        was_prepared.recv_timeout(patience).unwrap();
+        prefix_done.resolve(failed("prefix"));
+        let (outcome, done) = outcome.recv_timeout(patience).unwrap();
+        assert!(failed_for(&outcome, "prefix"), "{outcome:?}");
+        // Prepared and committed the first part, and prepared the second.
+        assert_eq!(done, 3);
+    }
+
+    /// A part that fails to be prepared while the part before it runs fails as that part does, if it does: at the end, and before a
+    /// wait.
+    #[test]
+    fn a_running_part_fails_before_the_part_after_it() {
+        for (wait_after, panics) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (first, one) = Signal::new();
+            let (second, two) = Signal::new();
+            let mut steps = vec![
+                Step::Run(0),
+                Step::Wait(one.clone()),
+                Step::Run(1),
+                Step::Wait(two.clone()),
+                Step::Run(2),
+            ];
+            let (_unresolved, pending) = Signal::new();
+            if wait_after {
+                steps.push(Step::Wait(pending));
+            }
+            let mut told = Told {
+                waits: vec![(1, first, one, Ok(())), (1, second, two, Ok(()))],
+                commits: vec![(1, resolved(failed("earlier")))],
+                prepare_fails: Some((2, panics)),
+                ..Told::default()
+            };
+            let outcome = run(steps, &mut told);
+            assert!(failed_for(&outcome, "earlier"), "{outcome:?}");
+            assert_eq!(told.done().last(), Some(&("prepare", &[2][..])));
+        }
+    }
+
+    /// A part that was prepared while an earlier part ran is never committed if that part fails.
+    #[test]
+    fn a_failed_earlier_part_drops_the_part_prepared_after_it() {
+        let (first, one) = Signal::new();
+        let (second, two) = Signal::new();
+        let steps = vec![
+            Step::Run(1),
+            Step::Wait(one.clone()),
+            Step::Run(2),
+            Step::Wait(two.clone()),
+            Step::Run(3),
+        ];
+        let mut told = Told {
+            waits: vec![(2, first, one, Ok(())), (3, second, two, Ok(()))],
+            commits: vec![(2, resolved(failed("part")))],
+            ..Told::default()
+        };
+        let outcome = run(steps, &mut told);
+        assert!(failed_for(&outcome, "part"), "{outcome:?}");
+        let committed: Vec<_> = told
+            .done()
+            .into_iter()
+            .filter(|(what, _)| *what == "commit")
+            .collect();
+        assert_eq!(committed, [("commit", &[1][..]), ("commit", &[2])]);
+    }
+
+    /// The part after a wait for what has already failed is never prepared.
+    #[test]
+    fn a_failed_wait_drops_the_part_after_it() {
+        let steps = vec![
+            Step::Run(1),
+            Step::Wait(resolved(failed("dependency"))),
+            Step::Run(2),
+        ];
+        let mut told = Told::default();
+        let outcome = run(steps, &mut told);
+        assert!(failed_for(&outcome, "dependency"), "{outcome:?}");
+        assert_eq!(told.done(), [("prepare", &[1][..]), ("commit", &[1])]);
+    }
+
+    /// `run` ends once its parts are committed: a part that fails afterwards is for whoever committed it to report.
+    #[test]
+    fn run_succeeds_before_its_last_part_has_finished() {
+        let (finish, finished) = Signal::new();
+        let mut committed = Some(finished.clone());
+        let outcome = run(vec![Step::Run(1)], &mut |_part| {
+            Ok(committed.take().unwrap())
+        });
+        assert_matches!(outcome, Ok(()));
+        assert!(committed.is_none(), "the part was committed");
+        assert!(finished.poll().is_none());
+        finish.resolve(Err(Arc::new(Error::Unassigned)));
+        assert_matches!(finished.poll(), Some(Err(_)));
+    }
+
+    /// Parts whose failure completion fails stop waiting for what never comes, and fail with it.
+    #[test]
+    fn a_failure_of_everything_ends_a_wait_that_never_does() {
+        struct Failing(Completion);
+        impl Parts<i32> for Failing {
+            type Prepared = Vec<i32>;
+            fn prepare(&mut self, part: Vec<i32>) -> Result<Vec<i32>> {
+                Ok(part)
+            }
+            fn commit(&mut self, _part: Vec<i32>) -> Result<Completion> {
+                Ok(resolved(Ok(())))
+            }
+            fn failure(&self) -> Option<Completion> {
+                Some(self.0.clone())
+            }
+        }
+        let (_never, later) = Signal::new();
+        let mut parts = Failing(resolved(failed("device")));
+        let outcome = run(
+            vec![Step::Run(1), Step::Wait(later), Step::Run(2)],
+            &mut parts,
+        );
+        assert!(failed_for(&outcome, "device"), "{outcome:?}");
+    }
+
+    /// What was recorded before it is submitted, and what comes after it isn't.
+    #[test]
+    fn a_wait_for_what_failed_fails_the_batch() {
+        let failed = resolved(Err(Arc::new(Error::Unassigned)));
+        let steps = vec![Step::Run(1), Step::Wait(failed), Step::Run(2)];
+        let mut parts = Vec::new();
+        let outcome = run(steps, &mut |part| {
+            parts.push(part);
+            Ok(resolved(Ok(())))
+        });
+        assert_matches!(outcome, Err(e) if matches!(*e, Error::Unassigned));
+        assert_eq!(parts, [[1]]);
+    }
+
+    #[test]
+    fn a_part_takes_each_allocation_once_for_its_strongest_use() {
+        use Use::{Read, Write};
+        let uses = [
+            (9, 'i', Read),
+            (2, 'b', Write),
+            (9, 'i', Write),
+            (2, 'b', Read),
+            (5, 'e', Read),
+            (5, 'e', Read),
+        ];
+        assert_eq!(
+            strongest(uses.into_iter()).collect::<Vec<_>>(),
+            [('b', Write), ('e', Read), ('i', Write)]
+        );
+    }
+}

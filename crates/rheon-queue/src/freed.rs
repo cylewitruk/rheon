@@ -45,7 +45,7 @@ impl<T> Freed<T> {
     pub fn limit(&self, most: usize) {
         let mut kept = self.lock();
         kept.most = most;
-        let gone = kept.trim();
+        let gone = kept.trim(0);
         // Values may take a while to drop.
         drop(kept);
         drop(gone);
@@ -62,12 +62,13 @@ impl<T> Freed<T> {
         if cost > kept.most {
             return;
         }
+        // Room is made first, so the costs never add up past `most`.
+        let gone = kept.trim(cost);
         let place = kept.next;
         kept.next += 1;
         kept.cost += cost;
         kept.values.insert(place, One { size, cost, value });
         kept.places.entry(size).or_default().push_back(place);
-        let gone = kept.trim();
         drop(kept);
         drop(gone);
     }
@@ -85,10 +86,10 @@ impl<T> Freed<T> {
 }
 
 impl<T> Kept<T> {
-    /// Takes the oldest out, as long as there is too much.
-    fn trim(&mut self) -> Vec<T> {
+    /// Takes the oldest out, as long as there isn't room for `more` besides them. `more` is at most `most`.
+    fn trim(&mut self, more: usize) -> Vec<T> {
         let mut gone = Vec::new();
-        while self.cost > self.most
+        while self.cost > self.most - more
             && let Some((&place, One { size, .. })) = self.values.first_key_value()
         {
             if let Some(places) = self.places.get_mut(size) {
@@ -115,6 +116,17 @@ mod tests {
     use std::sync::Arc;
 
     use super::Freed;
+
+    /// Costs that would add up past the largest number make room first.
+    #[test]
+    fn costs_never_add_up_past_the_limit() {
+        let freed = up_to(usize::MAX);
+        freed.keep(1, usize::MAX, 'a');
+        freed.keep(2, 1, 'b');
+        assert_eq!(freed.cost(), 1);
+        assert_eq!(freed.take(1), None);
+        assert_eq!(freed.take(2), Some('b'));
+    }
 
     fn up_to(most: usize) -> Freed<char> {
         let freed = Freed::default();

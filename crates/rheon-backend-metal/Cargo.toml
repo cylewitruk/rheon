@@ -17,6 +17,7 @@ quant-mlx = ["base", "dep:rheon-quant-mlx"]
 
 [dependencies]
 rheon-core.workspace = true
+rheon-queue.workspace = true
 rheon-layers-attn = { workspace = true, optional = true }
 rheon-layers-base = { workspace = true, optional = true }
 rheon-layers-ffn = { workspace = true, optional = true }

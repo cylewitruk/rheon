@@ -1,0 +1,86 @@
+[package]
+name = "rheon-backend-cuda"
+description = "CUDA backend for rheon."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+attn = ["base", "dep:rheon-layers-attn"]
+base = ["dep:half", "dep:rheon-layers-base"]
+ffn = ["base", "dep:rheon-layers-ffn"]
+moe = ["ffn", "dep:rheon-layers-moe"]
+residual = ["base", "dep:rheon-layers-residual"]
+ssm = ["base", "dep:rheon-layers-ssm"]
+quant-mlx = ["base", "dep:rheon-quant-mlx"]
+
+[dependencies]
+cudarc.workspace = true
+half = { workspace = true, optional = true }
+rheon-core.workspace = true
+rheon-layers-attn = { workspace = true, optional = true }
+rheon-layers-base = { workspace = true, optional = true }
+rheon-layers-ffn = { workspace = true, optional = true }
+rheon-layers-moe = { workspace = true, optional = true }
+rheon-layers-residual = { workspace = true, optional = true }
+rheon-layers-ssm = { workspace = true, optional = true }
+rheon-quant-mlx = { workspace = true, optional = true }
+rheon-queue.workspace = true
+
+[dev-dependencies]
+half.workspace = true
+rheon-arch-glm5.workspace = true
+rheon-arch-llama.workspace = true
+rheon-arch-qwen35.workspace = true
+rheon-experts-ssd.workspace = true
+rheon-mixers.workspace = true
+rheon-states.workspace = true
+rheon-weights-safetensors.workspace = true
+serde_json.workspace = true
+tempfile = "3.27"
+rheon-experts.workspace = true
+rheon-backend-cpu = { workspace = true, features = ["attn", "moe", "quant-mlx", "residual", "ssm"] }
+
+[[test]]
+name = "base"
+required-features = ["base"]
+
+[[test]]
+name = "picks"
+required-features = ["base"]
+
+[[test]]
+name = "affine"
+required-features = ["quant-mlx"]
+
+[[test]]
+name = "moe"
+required-features = ["moe"]
+
+[[test]]
+name = "attn"
+required-features = ["attn"]
+
+[[test]]
+name = "ssm"
+required-features = ["ssm"]
+
+[[test]]
+name = "residual"
+required-features = ["residual"]
+
+[lints]
+workspace = true
+
+[[test]]
+name = "model"
+required-features = ["attn", "moe", "quant-mlx", "residual", "ssm"]
+
+[[test]]
+name = "families"
+required-features = ["attn", "ffn", "moe", "residual", "ssm"]
+
+[[test]]
+name = "grown"
+required-features = ["base"]

@@ -1,0 +1,357 @@
+// Matrices, embeddings, norms and functions of each value, in rheon's arithmetic.
+//
+// Each output is computed by one thread, in the order the CPU backend uses, with contraction to fused multiply-adds off: products,
+// sums, norms and functions of two values equal the CPU's bytes. `exp` and `tanh` are the device's own, within their limits.
+// `T` is `f32` or `bf16`; values are computed in `f32` and rounded to `T` where the family says.
+
+typedef unsigned int u32;
+typedef unsigned short u16;
+typedef unsigned long long u64;
+
+__device__ __forceinline__ float bf16_value(u16 b) { return __uint_as_float(((u32)b) << 16); }
+
+// To nearest, ties to even; a NaN stays a quiet NaN, as the CPU's `bf16::from_f32`.
+__device__ __forceinline__ u16 bf16_of(float v) {
+    u32 u = __float_as_uint(v);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return (u16)((u >> 16) | 0x40u);
+    }
+    return (u16)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+__device__ __forceinline__ float load_f32(const void* p, u64 i) { return ((const float*)p)[i]; }
+__device__ __forceinline__ void store_f32(void* p, u64 i, float v) { ((float*)p)[i] = v; }
+__device__ __forceinline__ float round_f32(float v) { return v; }
+__device__ __forceinline__ float load_bf16(const void* p, u64 i) { return bf16_value(((const u16*)p)[i]); }
+__device__ __forceinline__ void store_bf16(void* p, u64 i, float v) { ((u16*)p)[i] = bf16_of(v); }
+__device__ __forceinline__ float round_bf16(float v) { return bf16_value(bf16_of(v)); }
+
+// NVRTC has no <math.h>.
+#ifndef INFINITY
+#define INFINITY __uint_as_float(0x7f800000u)
+#endif
+
+__device__ __forceinline__ u64 index() { return (u64)blockIdx.x * blockDim.x + threadIdx.x; }
+
+// An f16 value, exactly.
+__device__ __forceinline__ float f16_value(u16 h) {
+    u32 sign = ((u32)h & 0x8000u) << 16, exponent = ((u32)h >> 10) & 0x1fu, mantissa = (u32)h & 0x3ffu;
+    if (exponent == 0) {
+        float v = (float)mantissa * 5.9604644775390625e-8f;  // 2^-24: zero and subnormals, exactly
+        return sign ? -v : v;
+    }
+    if (exponent == 31) return __uint_as_float(sign | 0x7f800000u | (mantissa << 13));
+    return __uint_as_float(sign | ((exponent + 112u) << 23) | (mantissa << 13));
+}
+
+// How stored values are typed: weights, scales and biases may be any of these.
+#define KIND_F32 0
+#define KIND_BF16 1
+#define KIND_F16 2
+
+__device__ __forceinline__ float load_kind(const void* p, u64 i, u32 kind) {
+    if (kind == KIND_BF16) return load_bf16(p, i);
+    if (kind == KIND_F16) return f16_value(((const u16*)p)[i]);
+    return load_f32(p, i);
+}
+
+// The CPU's `maximum` and `minimum`: NaN if the first is.
+__device__ __forceinline__ float maximum(float x, float y) { return (isnan(x) || x > y) ? x : y; }
+__device__ __forceinline__ float minimum(float x, float y) { return (isnan(x) || x < y) ? x : y; }
+__device__ __forceinline__ float sigmoid(float v) { return 1.0f / (1.0f + expf(-v)); }
+
+// Which function of one value.
+#define UNARY_COPY 0
+#define UNARY_SILU 1
+#define UNARY_SIGMOID 2
+#define UNARY_RELU 3
+#define UNARY_SQUARE 4
+#define UNARY_TANH 5
+#define UNARY_SCALE 6
+#define UNARY_OFFSET 7
+#define UNARY_CLAMP 8
+
+// Which function of two values.
+#define BINARY_ADD 0
+#define BINARY_MULTIPLY 1
+
+// A function of one value, not rounded; clamp limits are already rounded to the activations' type.
+__device__ __forceinline__ float unary(u32 op, float v, float by, float low, float high, u32 limits) {
+    switch (op) {
+        case UNARY_COPY: return v;
+        case UNARY_SILU: return v * sigmoid(v);
+        case UNARY_SIGMOID: return sigmoid(v);
+        case UNARY_RELU: return maximum(v, 0.0f);
+        case UNARY_SQUARE: return v * v;
+        case UNARY_TANH: return tanhf(v);
+        case UNARY_SCALE: return v * by;
+        case UNARY_OFFSET: return v + by;
+        case UNARY_CLAMP:
+            if (limits & 1u) v = maximum(v, low);
+            if (limits & 2u) v = minimum(v, high);
+            return v;
+    }
+    return v;
+}
+
+// `v` as f32, or, if that isn't exact, the neighbour whose last bit is one, so that rounding it again is as rounding once.
+__device__ __forceinline__ float to_odd(double v) {
+    float near = (float)v;
+    u32 bits = __float_as_uint(near);
+    double back = (double)near;
+    if (!isfinite(near) || (bits & 1u) || __double_as_longlong(back) == __double_as_longlong(v)) return near;
+    return fabs(back) < fabs(v) ? __uint_as_float(bits + 1) : __uint_as_float(bits - 1);
+}
+
+__device__ __forceinline__ float wide_f32(double v) { return (float)v; }
+__device__ __forceinline__ float wide_bf16(double v) { return round_bf16(to_odd(v)); }
+
+#define FAMILIES(T)                                                                                                               \
+    /* out[r, o] = T(x[r] . w[o]), the sum from -0, in input order. */                                                           \
+    extern "C" __global__ void matmul_##T(const void* x, const void* w, u32 kind, void* out, u64 rows, u64 inputs,             \
+                                          u64 outputs) {                                                                          \
+        u64 i = index();                                                                                                          \
+        if (i >= rows * outputs) return;                                                                                          \
+        u64 r = i / outputs, o = i % outputs;                                                                                     \
+        float sum = -0.0f;                                                                                                        \
+        for (u64 k = 0; k < inputs; ++k) sum += load_kind(w, o * inputs + k, kind) * load_##T(x, r * inputs + k);                 \
+        store_##T(out, i, sum);                                                                                                   \
+    }                                                                                                                             \
+    /* out[r, o] = T(x[r] . w[o] + bias[o]). */                                                                                   \
+    extern "C" __global__ void matmul_biased_##T(const void* x, const void* w, u32 kind, const float* bias, void* out, u64 rows,  \
+                                                 u64 inputs, u64 outputs) {                                                       \
+        u64 i = index();                                                                                                          \
+        if (i >= rows * outputs) return;                                                                                          \
+        u64 r = i / outputs, o = i % outputs;                                                                                     \
+        float sum = -0.0f;                                                                                                        \
+        for (u64 k = 0; k < inputs; ++k) sum += load_kind(w, o * inputs + k, kind) * load_##T(x, r * inputs + k);                 \
+        store_##T(out, i, sum + bias[o]);                                                                                         \
+    }                                                                                                                             \
+    /* out[r, c] = T(sum over o of x[r, o] w[o, c]), from +0, in row order. */                                                    \
+    extern "C" __global__ void matmul_transposed_##T(const void* x, const void* w, u32 kind, void* out, u64 rows, u64 outputs,    \
+                                                     u64 inputs) {                                                                \
+        u64 i = index();                                                                                                          \
+        if (i >= rows * inputs) return;                                                                                           \
+        u64 r = i / inputs, c = i % inputs;                                                                                       \
+        float sum = 0.0f;                                                                                                         \
+        for (u64 o = 0; o < outputs; ++o) sum += load_##T(x, r * outputs + o) * load_kind(w, o * inputs + c, kind);               \
+        store_##T(out, i, sum);                                                                                                   \
+    }                                                                                                                             \
+    /* out[r] = T(w[tokens[r]]): the tokens were checked. */                                                                      \
+    extern "C" __global__ void embed_##T(const void* w, u32 kind, const u32* tokens, void* out, u64 rows, u64 cols) {             \
+        u64 i = index();                                                                                                          \
+        if (i >= rows * cols) return;                                                                                             \
+        u64 r = i / cols, c = i % cols;                                                                                           \
+        store_##T(out, i, load_kind(w, (u64)tokens[r] * cols + c, kind));                                                         \
+    }                                                                                                                             \
+    /* out[r, c] = T(x[r, c] + v[c]), v being the product of a one-column matrix with 1: v[c] 1 + -0. */                          \
+    extern "C" __global__ void add_vector_##T(const void* x, const void* v, u32 kind, void* out, u64 rows, u64 width) {           \
+        u64 i = index();                                                                                                          \
+        if (i >= rows * width) return;                                                                                            \
+        float vector = -0.0f + load_kind(v, i % width, kind) * 1.0f;                                                              \
+        store_##T(out, i, load_##T(x, i) + vector);                                                                               \
+    }                                                                                                                             \
+    /* SwiGLU's activation, T(T(silu(gate)) up), the inputs clamped to `limit` (rounded to T on the host) if `clamped`. */       \
+    extern "C" __global__ void swiglu_##T(const void* gate, const void* up, void* out, u64 n, float limit, u32 clamped) {         \
+        u64 i = index();                                                                                                          \
+        if (i >= n) return;                                                                                                       \
+        float g = load_##T(gate, i), u = load_##T(up, i);                                                                         \
+        if (clamped) {                                                                                                            \
+            g = minimum(g, limit);                                                                                                \
+            u = minimum(maximum(u, -limit), limit);                                                                               \
+        }                                                                                                                         \
+        store_##T(out, i, round_##T(g * sigmoid(g)) * u);                                                                         \
+    }                                                                                                                             \
+    /* Weighted sums of per-pick outputs: row r adds its picks from `starts[r]` to `starts[r + 1]`, in combine order, each output */\
+    /* row `sources[k]` of `outputs` times `weights[k]`, from +0, each product and each sum rounded. */                          \
+    extern "C" __global__ void combine_##T(const void* outputs, const u32* starts, const u32* sources, const float* weights,      \
+                                           void* out, u64 rows, u64 width) {                                                      \
+        u64 i = index();                                                                                                          \
+        if (i >= rows * width) return;                                                                                            \
+        u64 r = i / width, c = i % width;                                                                                         \
+        float sum = 0.0f;                                                                                                         \
+        for (u32 k = starts[r]; k < starts[r + 1]; ++k) {                                                                         \
+            sum = round_##T(sum + round_##T(weights[k] * load_##T(outputs, (u64)sources[k] * width + c)));                      \
+        }                                                                                                                         \
+        store_##T(out, i, sum);                                                                                                   \
+    }                                                                                                                             \
+    /* Scores of a router: scores[r, e] = sigmoid(matrix[e] . x[r]), the sum from -0 in order. */                                \
+    extern "C" __global__ void router_scores_##T(const void* x, const float* matrix, float* scores, u64 rows, u64 hidden,        \
+                                                 u64 experts) {                                                                   \
+        u64 i = index();                                                                                                          \
+        if (i >= rows * experts) return;                                                                                          \
+        u64 r = i / experts, e = i % experts;                                                                                     \
+        float sum = -0.0f;                                                                                                        \
+        for (u64 k = 0; k < hidden; ++k) sum += matrix[e * hidden + k] * load_##T(x, r * hidden + k);                             \
+        scores[i] = sigmoid(sum);                                                                                                 \
+    }                                                                                                                             \
+    extern "C" __global__ void binary_##T(u32 op, const void* a, const void* b, void* out, u64 n) {                               \
+        u64 i = index();                                                                                                          \
+        if (i >= n) return;                                                                                                       \
+        float x = load_##T(a, i), y = load_##T(b, i);                                                                             \
+        store_##T(out, i, op == BINARY_ADD ? x + y : x * y);                                                                      \
+    }                                                                                                                             \
+    /* `low` and `high` are rounded to T on the host; `limits` says which are given. */                                           \
+    extern "C" __global__ void unary_##T(u32 op, float by, float low, float high, u32 limits, const void* x, void* out, u64 n) {  \
+        u64 i = index();                                                                                                          \
+        if (i >= n) return;                                                                                                       \
+        store_##T(out, i, unary(op, load_##T(x, i), by, low, high, limits));                                                    \
+    }                                                                                                                             \
+    /* out[r, c] = T(x[r, c] scales[r]); `scales` are T. */                                                                       \
+    extern "C" __global__ void scale_rows_##T(const void* scales, const void* x, void* out, u64 rows, u64 width) {                \
+        u64 i = index();                                                                                                          \
+        if (i >= rows * width) return;                                                                                            \
+        store_##T(out, i, load_##T(x, i) * load_##T(scales, i / width));                                                          \
+    }                                                                                                                             \
+    /* One block a row. Its first thread finds 1 / sqrt(mean(x^2) + eps), the sum from -0 in order; then every thread writes */  \
+    /* values: T(w T(x inverse)) if `twice`, else T(x inverse w), w being 1 if there is none. */                                 \
+    extern "C" __global__ void rms_norm_##T(const void* x, const float* w, void* out, u64 width, float eps, u32 twice) {          \
+        __shared__ float inverse;                                                                                                 \
+        u64 row = blockIdx.x;                                                                                                     \
+        const u64 start = row * width;                                                                                            \
+        if (threadIdx.x == 0) {                                                                                                   \
+            float sum = -0.0f;                                                                                                    \
+            for (u64 k = 0; k < width; ++k) {                                                                                     \
+                float v = load_##T(x, start + k);                                                                                 \
+                sum += v * v;                                                                                                     \
+            }                                                                                                                     \
+            inverse = 1.0f / sqrtf(sum / (float)width + eps);                                                                     \
+        }                                                                                                                         \
+        __syncthreads();                                                                                                          \
+        for (u64 k = threadIdx.x; k < width; k += blockDim.x) {                                                                   \
+            float v = load_##T(x, start + k) * inverse;                                                                           \
+            float weight = w ? w[k] : 1.0f;                                                                                       \
+            store_##T(out, start + k, twice ? weight * round_##T(v) : v * weight);                                                \
+        }                                                                                                                         \
+    }
+
+FAMILIES(f32)
+FAMILIES(bf16)
+
+// Whether (a, ia) comes before (b, ib) among a router's choices: the higher value first, NaN last, the lower id of equals.
+__device__ __forceinline__ bool before(float a, u32 ia, float b, u32 ib) {
+    bool na = isnan(a), nb = isnan(b);
+    if (!na && !nb && a != b) return a > b;
+    if (na != nb) return nb;
+    return ia < ib;
+}
+
+// One thread a row picks the `top` experts by `score + bias`, in order, and writes their ids, then their weights: the scores
+// without bias, divided by their sum (added in pick order, from the first) + 1e-20 if `normalize`, times `scale`.
+extern "C" __global__ void router_picks(const float* scores, const float* bias, u32* out, u64 rows, u64 experts, u64 top,
+                                        u32 normalize, float scale) {
+    u64 r = index();
+    if (r >= rows) return;
+    const float* row = scores + r * experts;
+    u32* ids = out + r * 2 * top;
+    float* weights = (float*)(ids + top);
+    float last = 0.0f;
+    u32 last_id = 0;
+    for (u64 k = 0; k < top; ++k) {
+        bool found = false;
+        float best = 0.0f;
+        u32 best_id = 0;
+        for (u32 e = 0; e < experts; ++e) {
+            float v = row[e] + bias[e];
+            bool after = k == 0 || before(last, last_id, v, e);
+            if (after && (!found || before(v, e, best, best_id))) {
+                found = true;
+                best = v;
+                best_id = e;
+            }
+        }
+        ids[k] = best_id;
+        weights[k] = row[best_id];
+        last = best;
+        last_id = best_id;
+    }
+    if (normalize) {
+        float sum = weights[0];
+        for (u64 k = 1; k < top; ++k) sum = sum + weights[k];
+        sum = sum + 1e-20f;
+        for (u64 k = 0; k < top; ++k) weights[k] = weights[k] / sum;
+    }
+    for (u64 k = 0; k < top; ++k) weights[k] = weights[k] * scale;
+}
+
+// A router's logits, rounded once to the second type: out[r, e] = matrix[e] . x[r], the sum from -0 in order, + bias[e] (+0
+// without a bias).
+#define LOGITS(FROM, TO)                                                                                                          \
+    extern "C" __global__ void logits_##FROM##_##TO(const void* x, const float* matrix, const float* bias, void* out, u64 rows,   \
+                                                    u64 hidden, u64 experts) {                                                    \
+        u64 i = index();                                                                                                          \
+        if (i >= rows * experts) return;                                                                                          \
+        u64 r = i / experts, e = i % experts;                                                                                     \
+        float sum = -0.0f;                                                                                                        \
+        for (u64 k = 0; k < hidden; ++k) sum += matrix[e * hidden + k] * load_##FROM(x, r * hidden + k);                          \
+        store_##TO(out, i, sum + (bias ? bias[e] : 0.0f));                                                                        \
+    }
+
+LOGITS(f32, f32)
+LOGITS(f32, bf16)
+LOGITS(bf16, f32)
+LOGITS(bf16, bf16)
+
+// What a token is when a score isn't a number.
+#define NOT_A_NUMBER 0xffffffffu
+
+// Each row's best token: the first of the highest scores; NOT_A_NUMBER if a score isn't a number, or there are none.
+#define BEST(T)                                                                                                                   \
+    extern "C" __global__ void best_##T(const void* scores, u32* out, u64 rows, u64 width) {                                     \
+        u64 r = index();                                                                                                          \
+        if (r >= rows) return;                                                                                                    \
+        u32 best = NOT_A_NUMBER;                                                                                                  \
+        float highest = 0.0f;                                                                                                     \
+        for (u64 i = 0; i < width; ++i) {                                                                                         \
+            float score = load_##T(scores, r * width + i);                                                                        \
+            if (isnan(score)) {                                                                                                   \
+                best = NOT_A_NUMBER;                                                                                              \
+                break;                                                                                                            \
+            }                                                                                                                     \
+            if (best == NOT_A_NUMBER || score > highest) {                                                                        \
+                best = (u32)i;                                                                                                    \
+                highest = score;                                                                                                  \
+            }                                                                                                                     \
+        }                                                                                                                         \
+        out[r] = best;                                                                                                            \
+    }
+
+BEST(f32)
+BEST(bf16)
+
+// A check's decision, by one thread: rows kept (the first, and each guess the row before picked), the next token, whether a row read
+// had no number; its record into both `records`; and the tokens after it into `after`, `room` of them: those after the row that
+// waited if `waited`, and after each kept row, then the next token; all zeros if it failed.
+extern "C" __global__ void decide(const u32* picks, const u32* tokens, u64 rows, u32 waited, u32* first, u32* second, u32* after,
+                                  u64 room) {
+    if (index() != 0) return;
+    u64 kept = 1;
+    while (kept < rows && picks[kept - 1] == tokens[kept] && tokens[kept] != NOT_A_NUMBER) ++kept;
+    u32 next = rows > 0 ? picks[kept - 1] : NOT_A_NUMBER;
+    bool failed = rows == 0;
+    for (u64 i = 0; i < kept && i < rows; ++i) failed = failed || picks[i] == NOT_A_NUMBER;
+    u64 pair = (u64)waited + kept - 1;
+    u32 record[4] = {kept > 0xffffffffull ? NOT_A_NUMBER : (u32)kept, next, failed ? 1u : 0u,
+                     pair > 0xffffffffull ? NOT_A_NUMBER : (u32)pair};
+    for (int w = 0; w < 4; ++w) {
+        first[w] = record[w];
+        second[w] = record[w];
+    }
+    u64 from = waited ? 0 : 1, at = 0;
+    for (u64 i = from; i < kept && at < room && !failed; ++i) after[at++] = tokens[i];
+    for (; at < room; ++at) after[at] = failed ? 0 : next;
+}
+
+// Channel `c` of the sum of row `indexes[at]` of `a` and of `b`, rows `width` wide, or of their first rows if there is no such row.
+#define ADD_ROW_AT(T)                                                                                                             \
+    extern "C" __global__ void add_row_at_##T(const void* a, const void* b, const u32* indexes, u64 at, void* out, u64 rows,     \
+                                              u64 width) {                                                                        \
+        u64 c = index();                                                                                                          \
+        if (c >= width) return;                                                                                                   \
+        u64 row = indexes[at];                                                                                                    \
+        if (row >= rows) row = 0;                                                                                                 \
+        store_##T(out, c, load_##T(a, row * width + c) + load_##T(b, row * width + c));                                           \
+    }
+
+ADD_ROW_AT(f32)
+ADD_ROW_AT(bf16)
