@@ -61,7 +61,11 @@ impl Timed for rheon_backend_metal::Backend {
     }
 
     fn ran(queue: &Self::Queue, id: BatchId) -> Device {
-        let times: Vec<_> = queue.take_times(id).into_iter().map(|ran| ran.gpu).collect();
+        let times: Vec<_> = queue
+            .take_times(id)
+            .into_iter()
+            .map(|ran| ran.gpu)
+            .collect();
         device(&times)
     }
 }
