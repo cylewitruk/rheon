@@ -79,7 +79,7 @@ impl Found {
     /// Tells an encoder that its launches use the memory.
     fn tell(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
         let held = self.held.iter();
-        tell(encoder, held.map(|grant| grant.allocation().metal()));
+        tell(encoder, held.map(|grant| grant.held().metal()));
     }
 }
 

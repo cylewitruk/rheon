@@ -1,0 +1,778 @@
+//! Matrices, embeddings, norms and functions of each value.
+
+use std::sync::Arc;
+
+use half::bf16;
+#[cfg(any(feature = "attn", feature = "ssm"))]
+use rheon_core::Profile;
+use rheon_core::{
+    CacheRows, DType, Dense, Error, HostMatrix as _, QuantFormat, Result, TensorDesc,
+    WeightArithmetic, backend::DeviceBuffer as _,
+};
+use rheon_layers_base::{
+    Add, BestTokens, BiasedLinear, Binary, CopyRows, DecideTokens, Elementwise, Embedding,
+    ExactLinear, Linear, NormParams, RmsNorm, RmsNormOnce, Unary,
+};
+use rheon_queue::worker::HostCheck;
+
+use crate::{
+    Backend, Batch, Buffer,
+    kernels::{Arg, Launch},
+    matrix::{Matrix, Values},
+    memory::Allocation,
+    queue::{Command, Step},
+};
+
+/// The activation types the kernels have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Element {
+    F32,
+    Bf16,
+}
+
+impl Element {
+    /// The kernels' type for `dtype`; others fail.
+    pub fn new(dtype: DType) -> Result<Self> {
+        match dtype {
+            DType::F32 => Ok(Self::F32),
+            DType::BF16 => Ok(Self::Bf16),
+            _ => Err(Error::Unsupported("activations other than f32 or bf16")),
+        }
+    }
+
+    /// The type.
+    pub const fn dtype(self) -> DType {
+        match self {
+            Self::F32 => DType::F32,
+            Self::Bf16 => DType::BF16,
+        }
+    }
+
+    /// Kernel `family` for this type.
+    pub const fn kernel(self, family: Family) -> &'static str {
+        match self {
+            Self::F32 => family.0,
+            Self::Bf16 => family.1,
+        }
+    }
+
+    /// `v` rounded to this type, as the kernels round.
+    pub fn round(self, v: f32) -> f32 {
+        match self {
+            Self::F32 => v,
+            Self::Bf16 => bf16::from_f32(v).to_f32(),
+        }
+    }
+
+    /// Rows of `width` values in `buffer`. Fails unless they fill it and there is at least one.
+    pub fn rows(self, buffer: &Buffer, width: usize) -> Result<usize> {
+        TensorDesc::count_rows(self.dtype(), width, buffer.byte_len())
+    }
+}
+
+/// A kernel's names for `f32` and `bf16`.
+#[derive(Clone, Copy, Debug)]
+pub struct Family(&'static str, &'static str);
+
+impl Family {
+    /// The kernel named `f32` for `f32` activations, and `bf16` for `bf16` ones.
+    pub const fn new(f32: &'static str, bf16: &'static str) -> Self {
+        Self(f32, bf16)
+    }
+}
+
+macro_rules! family {
+    ($name:literal) => {
+        Family::new(concat!($name, "_f32"), concat!($name, "_bf16"))
+    };
+}
+
+const MATMUL: Family = family!("matmul");
+const MATMUL_BIASED: Family = family!("matmul_biased");
+const MATMUL_TRANSPOSED: Family = family!("matmul_transposed");
+const EMBED: Family = family!("embed");
+const BINARY: Family = family!("binary");
+const UNARY: Family = family!("unary");
+const SCALE_ROWS: Family = family!("scale_rows");
+const RMS_NORM: Family = family!("rms_norm");
+const BEST: Family = family!("best");
+const ADD_ROW_AT: Family = family!("add_row_at");
+
+/// Records `launch` in `batch`.
+pub fn record(batch: &mut Batch, launch: Launch) {
+    batch.steps.push(Step::Run(Command::Launch(launch)));
+}
+
+#[cfg(any(feature = "attn", feature = "ssm"))]
+/// Fails unless `profile` is Native: `what` replays another engine's rounding, which this backend doesn't.
+pub fn native(profile: Profile, what: &'static str) -> Result<()> {
+    match profile {
+        Profile::Native => Ok(()),
+        Profile::Replay => Err(Error::Unsupported(what)),
+    }
+}
+
+pub fn u64_of(n: usize) -> u64 {
+    n as u64
+}
+
+impl Backend {
+    /// Encodes `out = T(x · matrixᵀ + bias)`, or `T(x · matrix)` if `transposed` (without a bias).
+    #[expect(clippy::too_many_arguments, reason = "the operands of a product")]
+    fn product(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        arithmetic: WeightArithmetic,
+        transposed: bool,
+        matrix: &Matrix,
+        bias: Option<&Buffer>,
+        [x, out]: [&Buffer; 2],
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        let (from, to) = if transposed {
+            (matrix.rows(), matrix.cols())
+        } else {
+            (matrix.cols(), matrix.rows())
+        };
+        let rows = t.rows(x, from)?;
+        TensorDesc::new(dtype, [rows, to]).check_bytes(out.byte_len())?;
+        if let Some(bias) = bias {
+            TensorDesc::new(DType::F32, [matrix.rows()]).check_bytes(bias.byte_len())?;
+        }
+        let x = Arg::In(Arc::clone(&x.0));
+        let launch = product_launch(
+            self,
+            t,
+            arithmetic,
+            transposed,
+            matrix,
+            bias,
+            [x, Arg::Out(Arc::clone(&out.0))],
+            rows,
+        )?;
+        record(batch, launch);
+        Ok(())
+    }
+
+    /// Encodes the rows of `matrix` that `tokens` name into `out`, once the tokens are checked.
+    fn embedding(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        matrix: &Matrix,
+        tokens: &Buffer,
+        out: &Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        let rows = TensorDesc::count_rows(DType::U32, 1, tokens.byte_len())?;
+        TensorDesc::new(dtype, [rows, matrix.cols()]).check_bytes(out.byte_len())?;
+        let checked = rheon_core::Backend::alloc_unset(self, &TensorDesc::new(DType::U32, [rows]))?;
+        let shape = [rows, matrix.cols()].map(|n| Arg::U64(u64_of(n)));
+        let (ids, to) = (
+            Arg::In(Arc::clone(&checked.0)),
+            Arg::Out(Arc::clone(&out.0)),
+        );
+        let launch = match matrix.values() {
+            Values::Dense { weight, kind } => {
+                let mut args = vec![weight.arg(), kind.arg(), ids, to];
+                args.extend(shape);
+                launch_over(self, t, EMBED, rows * matrix.cols(), args)?
+            }
+            #[cfg(feature = "quant-mlx")]
+            Values::Affine(packed) => {
+                let mut args: Vec<Arg> = packed.args().into();
+                args.extend([ids, to]);
+                args.extend(shape);
+                args.extend(packed.layout());
+                args.push(Arg::U32(u32::from(packed.rounds)));
+                Launch::over(
+                    &self.device,
+                    kernel(self, t.kernel(crate::affine::EMBED))?,
+                    u64_of(rows * matrix.cols()),
+                    args,
+                )?
+            }
+        };
+        batch.steps.push(Step::Check(Check {
+            tokens: Arc::clone(&tokens.0),
+            checked: checked.0,
+            limit: matrix.rows(),
+        }));
+        record(batch, launch);
+        Ok(())
+    }
+}
+
+/// Implements the matrix families for a format whose matrices are [`Matrix`].
+macro_rules! matrix_families {
+    ($(#[$cfg:meta])* $format:ty, |$backend:ident, $tensors:ident| $matrix:expr) => {
+        $(#[$cfg])*
+        impl Linear<$format> for Backend {
+            type Matrix = Matrix;
+
+            fn matrix(&self, $tensors: &<$format as QuantFormat>::Tensors<'_>) -> Result<Matrix> {
+                let $backend = self;
+                $matrix
+            }
+
+            fn matmul(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                arithmetic: WeightArithmetic,
+                matrix: &Matrix,
+                x: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                self.product(batch, dtype, arithmetic, false, matrix, None, [x, out])
+            }
+
+            fn matmul_transposed(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                arithmetic: WeightArithmetic,
+                matrix: &Matrix,
+                x: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                self.product(batch, dtype, arithmetic, true, matrix, None, [x, out])
+            }
+        }
+
+        $(#[$cfg])*
+        impl BiasedLinear<$format> for Backend {
+            fn matmul_biased(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                arithmetic: WeightArithmetic,
+                matrix: &Matrix,
+                bias: &Buffer,
+                x: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                self.product(batch, dtype, arithmetic, false, matrix, Some(bias), [x, out])
+            }
+        }
+
+        /// Every output is computed by one thread, in a fixed order.
+        $(#[$cfg])*
+        impl ExactLinear<$format> for Backend {}
+
+        $(#[$cfg])*
+        impl Embedding<$format> for Backend {
+            fn embed(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                matrix: &Matrix,
+                tokens: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                self.embedding(batch, dtype, matrix, tokens, out)
+            }
+        }
+    };
+}
+
+matrix_families!(Dense, |backend, tensors| Matrix::dense(
+    backend,
+    tensors.view(),
+    tensors.shape()
+));
+matrix_families!(
+    #[cfg(feature = "quant-mlx")]
+    rheon_quant_mlx::Affine,
+    |backend, tensors| match tensors {
+        rheon_quant_mlx::AffineTensors::Dense(matrix) => {
+            Matrix::dense(backend, matrix.view(), matrix.shape())
+        }
+        quantized @ rheon_quant_mlx::AffineTensors::Quantized { .. } => {
+            crate::affine::Packed::matrix(backend, quantized)
+        }
+    }
+);
+
+impl CopyRows for Backend {
+    fn copy_rows(
+        &self,
+        batch: &mut Batch,
+        width: usize,
+        from: &[CacheRows<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let mut copies = Vec::with_capacity(from.len());
+        let mut total = 0_usize;
+        for rows in from {
+            let end = rows.start.checked_add(rows.rows);
+            let part =
+                end.and_then(|end| Some(rows.start.checked_mul(width)?..end.checked_mul(width)?));
+            let part =
+                part.filter(|part| part.end <= rheon_core::DeviceBuffer::byte_len(rows.buffer));
+            let part = part.ok_or_else(|| {
+                Error::Shape(format!("rows {} + {} of a buffer", rows.start, rows.rows))
+            })?;
+            if !part.is_empty() {
+                copies.push(Command::Copy {
+                    from: Arc::clone(&rows.buffer.0),
+                    from_at: part.start,
+                    to: Arc::clone(&out.0),
+                    to_at: total,
+                    len: part.len(),
+                });
+            }
+            total = total.saturating_add(part.len());
+        }
+        if total != out.byte_len() {
+            return Err(Error::Shape(format!(
+                "{total} bytes into {}",
+                out.byte_len()
+            )));
+        }
+        batch.steps.extend(copies.into_iter().map(Step::Run));
+        Ok(())
+    }
+}
+
+/// Checks tokens on the host and copies them, for a kernel that can't reject any.
+#[derive(Debug)]
+pub struct Check {
+    tokens: Arc<Allocation>,
+    checked: Arc<Allocation>,
+    /// What every token has to be below.
+    limit: usize,
+}
+
+impl HostCheck for Check {
+    fn run(&self) -> Result<()> {
+        let bytes = self.tokens.read()?;
+        for token in bytes.as_chunks().0 {
+            let token = u32::from_le_bytes(*token);
+            if usize::try_from(token).is_ok_and(|token| token < self.limit) {
+                continue;
+            }
+            return Err(Error::Shape(format!("token {token} of {}", self.limit)));
+        }
+        self.checked.write(0, &bytes)
+    }
+}
+
+impl Add for Backend {
+    fn add(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        a: &Buffer,
+        b: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        self.binary(batch, dtype, Binary::Add, a, b, out)
+    }
+}
+
+impl BestTokens for Backend {
+    fn best_tokens(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        width: usize,
+        scores: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        // A token is a `u32`, below the one that says there is none.
+        if u32::try_from(width).is_err() {
+            return Err(Error::Shape(format!("rows of {width} tokens")));
+        }
+        let rows = t.rows(scores, width)?;
+        TensorDesc::new(DType::U32, [rows]).check_bytes(out.byte_len())?;
+        let mut args = vec![Arg::In(Arc::clone(&scores.0)), Arg::Out(Arc::clone(&out.0))];
+        args.extend([rows, width].map(|n| Arg::U64(u64_of(n))));
+        record(batch, launch_over(self, t, BEST, rows, args)?);
+        Ok(())
+    }
+}
+
+impl DecideTokens for Backend {
+    fn decide(
+        &self,
+        batch: &mut Batch,
+        picks: &Buffer,
+        tokens: &Buffer,
+        waited: bool,
+        records: [&mut Buffer; 2],
+        after: &mut Buffer,
+    ) -> Result<()> {
+        let rows = TensorDesc::count_rows(DType::U32, 1, tokens.byte_len())?;
+        TensorDesc::new(DType::U32, [rows]).check_bytes(picks.byte_len())?;
+        for record in &records {
+            TensorDesc::new(DType::U32, [rheon_core::Decision::WORDS])
+                .check_bytes(record.byte_len())?;
+        }
+        let room = TensorDesc::count_rows(DType::U32, 1, after.byte_len())?;
+        if room < rows + usize::from(waited) {
+            return Err(Error::Shape(format!(
+                "room for {room} after a check of {rows}"
+            )));
+        }
+        let [first, second] = records;
+        let args = vec![
+            Arg::In(Arc::clone(&picks.0)),
+            Arg::In(Arc::clone(&tokens.0)),
+            Arg::U64(u64_of(rows)),
+            Arg::U32(u32::from(waited)),
+            Arg::Out(Arc::clone(&first.0)),
+            Arg::Out(Arc::clone(&second.0)),
+            Arg::Out(Arc::clone(&after.0)),
+            Arg::U64(u64_of(room)),
+        ];
+        record(
+            batch,
+            Launch::over(&self.device, kernel(self, "decide")?, 1, args)?,
+        );
+        Ok(())
+    }
+
+    fn read_decision(
+        &self,
+        record: &Buffer,
+        rows: usize,
+        waited: bool,
+    ) -> Result<rheon_core::Decision> {
+        rheon_core::Decision::read(&record.to_bytes()?, rows, waited)
+            .ok_or_else(|| Error::Shape("a decision that can't be read".into()))
+    }
+
+    fn add_row_at(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        width: usize,
+        rows: [&Buffer; 2],
+        (index, at): (&Buffer, usize),
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        let bytes = TensorDesc::new(dtype, [width]).checked_byte_len();
+        let bytes = bytes.ok_or_else(|| Error::Shape(format!("a row of {width} values")))?;
+        let [a, b] = rows.map(Buffer::byte_len);
+        let word = at
+            .checked_add(1)
+            .and_then(|words| words.checked_mul(size_of::<u32>()));
+        let fits = bytes > 0
+            && a >= bytes
+            && a.is_multiple_of(bytes)
+            && word.is_some_and(|word| word <= index.byte_len());
+        if a != b || !fits || out.byte_len() != bytes {
+            return Err(Error::Shape(format!("a row of {width} values by index")));
+        }
+        let mut args = vec![
+            Arg::In(Arc::clone(&rows[0].0)),
+            Arg::In(Arc::clone(&rows[1].0)),
+            Arg::In(Arc::clone(&index.0)),
+            Arg::U64(u64_of(at)),
+            Arg::Out(Arc::clone(&out.0)),
+        ];
+        args.extend([a / bytes, width].map(|n| Arg::U64(u64_of(n))));
+        record(batch, launch_over(self, t, ADD_ROW_AT, width, args)?);
+        Ok(())
+    }
+}
+
+impl RmsNorm for Backend {
+    fn rms_norm(
+        &self,
+        batch: &mut Batch,
+        params: &NormParams,
+        weight: &Buffer,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        record_norm(self, batch, params, Some(weight), [x, out], true)
+    }
+}
+
+impl RmsNormOnce for Backend {
+    fn rms_norm_once(
+        &self,
+        batch: &mut Batch,
+        params: &NormParams,
+        weight: Option<&Buffer>,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        record_norm(self, batch, params, weight, [x, out], false)
+    }
+}
+
+/// `op` as the kernels take it: its code, its setting, its limits rounded to `t`, and which limits there are.
+pub fn unary_args(t: Element, op: Unary) -> (u32, f32, f32, f32, u32) {
+    match op {
+        Unary::Copy => (0, 0.0, 0.0, 0.0, 0),
+        Unary::Silu => (1, 0.0, 0.0, 0.0, 0),
+        Unary::Sigmoid => (2, 0.0, 0.0, 0.0, 0),
+        Unary::Relu => (3, 0.0, 0.0, 0.0, 0),
+        Unary::Square => (4, 0.0, 0.0, 0.0, 0),
+        Unary::Tanh => (5, 0.0, 0.0, 0.0, 0),
+        Unary::Scale(by) => (6, by, 0.0, 0.0, 0),
+        Unary::Offset(by) => (7, by, 0.0, 0.0, 0),
+        Unary::Clamp { low, high } => (
+            8,
+            0.0,
+            low.map_or(0.0, |v| t.round(v)),
+            high.map_or(0.0, |v| t.round(v)),
+            u32::from(low.is_some()) | (u32::from(high.is_some()) << 1),
+        ),
+    }
+}
+
+/// Fails unless the buffers all have one size.
+fn same_size(t: Element, buffers: &[&Buffer]) -> Result<usize> {
+    let len = buffers[0].byte_len();
+    if buffers.iter().any(|b| b.byte_len() != len) {
+        return Err(Error::Shape("buffers of different sizes".into()));
+    }
+    TensorDesc::count_rows(t.dtype(), 1, len).or_else(|_| {
+        if len == 0 {
+            Ok(0)
+        } else {
+            Err(Error::Shape(format!("{len} bytes of {:?}", t.dtype())))
+        }
+    })
+}
+
+impl Elementwise for Backend {
+    fn unary(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        op: Unary,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        let n = same_size(t, &[x, out])?;
+        let (code, by, low, high, limits) = unary_args(t, op);
+        let launch = launch_over(
+            self,
+            t,
+            UNARY,
+            n,
+            vec![
+                Arg::U32(code),
+                Arg::F32(by),
+                Arg::F32(low),
+                Arg::F32(high),
+                Arg::U32(limits),
+                Arg::In(Arc::clone(&x.0)),
+                Arg::Out(Arc::clone(&out.0)),
+                Arg::U64(u64_of(n)),
+            ],
+        )?;
+        record(batch, launch);
+        Ok(())
+    }
+
+    fn binary(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        op: Binary,
+        a: &Buffer,
+        b: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        let n = same_size(t, &[a, b, out])?;
+        let code = match op {
+            Binary::Add => 0,
+            Binary::Multiply => 1,
+        };
+        let launch = launch_over(
+            self,
+            t,
+            BINARY,
+            n,
+            vec![
+                Arg::U32(code),
+                Arg::In(Arc::clone(&a.0)),
+                Arg::In(Arc::clone(&b.0)),
+                Arg::Out(Arc::clone(&out.0)),
+                Arg::U64(u64_of(n)),
+            ],
+        )?;
+        record(batch, launch);
+        Ok(())
+    }
+
+    fn scale_rows(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        width: usize,
+        scales: &Buffer,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        let rows = t.rows(x, width)?;
+        TensorDesc::new(dtype, [rows]).check_bytes(scales.byte_len())?;
+        same_size(t, &[x, out])?;
+        let launch = launch_over(
+            self,
+            t,
+            SCALE_ROWS,
+            rows * width,
+            vec![
+                Arg::In(Arc::clone(&scales.0)),
+                Arg::In(Arc::clone(&x.0)),
+                Arg::Out(Arc::clone(&out.0)),
+                Arg::U64(u64_of(rows)),
+                Arg::U64(u64_of(width)),
+            ],
+        )?;
+        record(batch, launch);
+        Ok(())
+    }
+}
+
+/// Kernel `name`.
+pub fn kernel(backend: &Backend, name: &'static str) -> Result<cudarc::driver::CudaFunction> {
+    backend.kernels.function(&backend.device, name)
+}
+
+#[cfg(any(feature = "attn", feature = "ssm"))]
+/// Records `T(x · matrixᵀ)` for every row of `x` into a new buffer of `rows × matrix.rows()`.
+pub fn project(
+    backend: &Backend,
+    batch: &mut Batch,
+    t: Element,
+    arithmetic: WeightArithmetic,
+    matrix: &Matrix,
+    x: &Buffer,
+    rows: usize,
+) -> Result<Buffer> {
+    let out = rheon_core::Backend::alloc_unset(
+        backend,
+        &TensorDesc::new(t.dtype(), [rows, matrix.rows()]),
+    )?;
+    let launch = product_launch(
+        backend,
+        t,
+        arithmetic,
+        false,
+        matrix,
+        None,
+        [Arg::In(Arc::clone(&x.0)), Arg::Out(Arc::clone(&out.0))],
+        rows,
+    )?;
+    record(batch, launch);
+    Ok(out)
+}
+
+/// A launch of `family` for `t` with a thread for each of `n` values.
+pub fn launch_over(
+    backend: &Backend,
+    t: Element,
+    family: Family,
+    n: usize,
+    args: Vec<Arg>,
+) -> Result<Launch> {
+    Launch::over(
+        &backend.device,
+        kernel(backend, t.kernel(family))?,
+        u64_of(n),
+        args,
+    )
+}
+
+/// A launch of `T(x · matrixᵀ + bias)`, or `T(x · matrix)` if `transposed` (without a bias), for `rows` rows of `x` into `out`,
+/// which may be places in buffers. Their sizes are checked by the caller.
+#[expect(clippy::too_many_arguments, reason = "the operands of a product")]
+pub fn product_launch(
+    backend: &Backend,
+    t: Element,
+    arithmetic: WeightArithmetic,
+    transposed: bool,
+    matrix: &Matrix,
+    bias: Option<&Buffer>,
+    [x, out]: [Arg; 2],
+    rows: usize,
+) -> Result<Launch> {
+    let (from, to) = if transposed {
+        (matrix.rows(), matrix.cols())
+    } else {
+        (matrix.cols(), matrix.rows())
+    };
+    let shape = [rows, from, to].map(|n| Arg::U64(u64_of(n)));
+    match matrix.values() {
+        Values::Dense { weight, kind } => {
+            let family = match (transposed, bias) {
+                (true, _) => MATMUL_TRANSPOSED,
+                (false, None) => MATMUL,
+                (false, Some(_)) => MATMUL_BIASED,
+            };
+            let mut args = vec![x, weight.arg(), kind.arg()];
+            args.extend(bias.map(|bias| Arg::In(Arc::clone(&bias.0))));
+            args.push(out);
+            args.extend(shape);
+            let _ = arithmetic;
+            launch_over(backend, t, family, rows * to, args)
+        }
+        #[cfg(feature = "quant-mlx")]
+        Values::Affine(packed) => {
+            let name = packed.product(t, arithmetic, transposed)?;
+            let mut args = vec![x];
+            args.extend(packed.args());
+            if !transposed {
+                args.push(bias.map_or(Arg::Null, |bias| Arg::In(Arc::clone(&bias.0))));
+            }
+            args.push(out);
+            args.extend(shape);
+            args.extend(packed.layout());
+            Launch::over(
+                &backend.device,
+                kernel(backend, name)?,
+                u64_of(rows * to),
+                args,
+            )
+        }
+    }
+}
+
+/// Records the RMS norm of each row of `x` into `out`: `T(weight · T(x · r))`, or with one rounding unless `twice`.
+pub fn record_norm(
+    backend: &Backend,
+    batch: &mut Batch,
+    params: &NormParams,
+    weight: Option<&Buffer>,
+    [x, out]: [&Buffer; 2],
+    twice: bool,
+) -> Result<()> {
+    let t = Element::new(params.dtype)?;
+    let rows = t.rows(x, params.width)?;
+    params.rows(rows).check_bytes(out.byte_len())?;
+    let weight = match weight {
+        Some(weight) => {
+            TensorDesc::new(DType::F32, [params.width]).check_bytes(weight.byte_len())?;
+            Arg::In(Arc::clone(&weight.0))
+        }
+        None => Arg::Null,
+    };
+    let args = vec![
+        Arg::In(Arc::clone(&x.0)),
+        weight,
+        Arg::Out(Arc::clone(&out.0)),
+        Arg::U64(u64_of(params.width)),
+        Arg::F32(params.eps),
+        Arg::U32(u32::from(twice)),
+    ];
+    let function = kernel(backend, t.kernel(RMS_NORM))?;
+    record(
+        batch,
+        Launch::rows(&backend.device, function, u64_of(rows), args)?,
+    );
+    Ok(())
+}

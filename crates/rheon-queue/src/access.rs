@@ -17,11 +17,13 @@ pub fn unique_id() -> u64 {
 /// What a user does with bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Use {
+    /// Reads them.
     Read,
+    /// Writes them, and may read them.
     Write,
 }
 
-/// Who uses bytes. Uses by the same queue don't conflict: Metal runs them in order.
+/// Who uses bytes. Uses by the same queue don't conflict: the queue runs them in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum User {
     /// A host thread.

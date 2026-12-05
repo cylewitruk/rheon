@@ -216,6 +216,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cudarc"
+version = "0.19.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7359bf1de037ddada72729c3acec9b040f3468400c6e9e740b01ba0cd2e89562"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -638,6 +647,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-backend-cuda"
+version = "0.1.0"
+dependencies = [
+ "cudarc",
+ "half",
+ "rheon-arch-glm5",
+ "rheon-arch-llama",
+ "rheon-arch-qwen35",
+ "rheon-backend-cpu",
+ "rheon-core",
+ "rheon-experts",
+ "rheon-experts-ssd",
+ "rheon-layers-attn",
+ "rheon-layers-base",
+ "rheon-layers-ffn",
+ "rheon-layers-moe",
+ "rheon-layers-residual",
+ "rheon-layers-ssm",
+ "rheon-mixers",
+ "rheon-quant-mlx",
+ "rheon-queue",
+ "rheon-states",
+ "rheon-weights-safetensors",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "rheon-backend-metal"
 version = "0.1.0"
 dependencies = [
@@ -657,6 +694,7 @@ dependencies = [
  "rheon-layers-residual",
  "rheon-layers-ssm",
  "rheon-quant-mlx",
+ "rheon-queue",
  "rheon-weights-safetensors",
  "serde_json",
 ]
@@ -824,6 +862,13 @@ dependencies = [
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "rheon-queue"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
 ]
 
 [[package]]

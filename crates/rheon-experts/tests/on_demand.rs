@@ -21,7 +21,7 @@ use rheon_core::{
     TensorSource, TensorView,
 };
 use rheon_experts::{
-    Faded, Fading, Keep, MemoryReader, Most, OnDemand, Popular, Popularity, Reader, Recent,
+    Faded, Fading, Hosted, Keep, MemoryReader, Most, OnDemand, Popular, Popularity, Reader, Recent,
     SourceReader,
 };
 
@@ -37,6 +37,7 @@ struct Shared {
     fail: AtomicBool,
     short: AtomicBool,
     panic: AtomicBool,
+    no_places: AtomicBool,
     order: Mutex<Vec<u16>>,
     gate: Mutex<bool>,
     opened: Condvar,
@@ -56,6 +57,9 @@ impl Reader for Fake {
     }
 
     fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
+        if self.0.no_places.load(Ordering::SeqCst) {
+            return Err(Error::Backend("no places".into()));
+        }
         if key.expert > 9 {
             return Err(Error::InvalidConfig(format!("no {key:?}")));
         }
@@ -79,6 +83,20 @@ impl Reader for Fake {
         let short = usize::from(self.0.short.load(Ordering::SeqCst) && part == 1);
         let byte = u8::try_from(key.expert).unwrap() + 1;
         Ok(Cow::Owned(vec![byte; lens(key.expert)[part] - short]))
+    }
+
+    /// From what [`read`](Self::read) gives, checked against the part's length, without asking for places again.
+    fn read_into(&self, key: ExpertKey, part: usize, at: usize, to: &mut [u8]) -> Result<()> {
+        let bytes = self.read(key, part)?;
+        let len = lens(key.expert)[part];
+        let piece = (bytes.len() == len)
+            .then(|| bytes.get(at..at + to.len()))
+            .flatten();
+        let piece = piece.ok_or_else(|| {
+            Error::Shape(format!("{} bytes of part {part} of {key:?}", bytes.len()))
+        })?;
+        to.copy_from_slice(piece);
+        Ok(())
     }
 }
 
@@ -144,6 +162,63 @@ fn the_least_recently_used_expert_is_evicted() {
     assert_eq!(fake.reads(), before);
     drop(request(&store, &[2]).unwrap());
     assert_eq!(fake.reads(), before + 2);
+}
+
+/// An expert that the device has given up comes back from host memory without a read; once host memory has given it up too,
+/// it is read again. Its bytes are the same each time.
+#[test]
+fn experts_given_up_come_back_from_host_memory_then_from_the_reader() {
+    let fake = Fake::default();
+    // A slot on the device, and room for two of the 16-byte records in host memory.
+    let hosted = Hosted::new(fake.clone(), 32);
+    let store = OnDemand::new(Arc::new(Backend::new()), 1, hosted).unwrap();
+    let ask = |id: u16| {
+        let before = fake.reads();
+        let leases = store.request(0, &[id], Priority::Demand).unwrap();
+        leases.iter().for_each(check);
+        fake.reads() - before
+    };
+    assert_eq!([ask(1), ask(2)], [2, 2]);
+    // Out of the device, kept in host memory.
+    assert_eq!([ask(1), ask(2), ask(1)], [0, 0, 0]);
+    // A third pushes out the one read longest ago: 2.
+    assert_eq!([ask(3), ask(1), ask(2)], [2, 0, 2]);
+}
+
+/// While host memory reads an expert, a second request for it is told its places from there, also when the reader can't tell
+/// them any more, and shares its load.
+#[test]
+fn a_request_while_host_memory_reads_an_expert_needs_nothing_of_the_reader() {
+    let fake = Fake::default();
+    let store = Arc::new(
+        OnDemand::new(Arc::new(Backend::new()), 3, Hosted::new(fake.clone(), 1000)).unwrap(),
+    );
+    fake.close();
+    let first = thread::spawn({
+        let store = Arc::clone(&store);
+        move || {
+            store
+                .request(0, &[1], Priority::Demand)
+                .map(|l| ids(&l))
+                .unwrap()
+        }
+    });
+    while fake.0.started.load(Ordering::SeqCst) == 0 {
+        thread::yield_now();
+    }
+    fake.0.no_places.store(true, Ordering::SeqCst);
+    // It gets its lease while the read is still held up; if it waited for the read, the gate opens before the test fails.
+    let (sent, received) = std::sync::mpsc::channel();
+    thread::spawn({
+        let store = Arc::clone(&store);
+        move || sent.send(store.request(0, &[1], Priority::Demand)).unwrap()
+    });
+    let second = received.recv_timeout(Duration::from_secs(5));
+    fake.open();
+    let second = second.expect("a lease while the read is held up").unwrap();
+    assert_eq!(first.join().unwrap(), [1]);
+    second.iter().for_each(check);
+    assert_eq!(fake.reads(), 2);
 }
 
 /// A store of `slots` slots that keeps the two most popular experts.
