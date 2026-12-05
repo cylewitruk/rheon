@@ -19,6 +19,10 @@ pub enum WeightArithmetic {
     Stored,
     /// Each weight rounded to the product's type before it is used.
     Rounded,
+    /// The weights as they are stored, in a product whose terms are added in an order that a backend chooses by the matrix alone. So many
+    /// rows at once are no different from each alone, and the backend may share what they have in common. Not a replay's: another engine's
+    /// product of one row has an order of its own. A transposed product is the [stored](Self::Stored) one.
+    Fused,
 }
 
 /// A choice for each matrix of a record, in the record's order. A matrix without one is
@@ -30,6 +34,20 @@ impl RecordArithmetic {
     /// The choice for matrix `matrix` of the record.
     pub fn at(&self, matrix: usize) -> WeightArithmetic {
         self.0.get(matrix).copied().unwrap_or_default()
+    }
+
+    /// Each matrix's choice, up to the last that isn't [`WeightArithmetic::Stored`].
+    pub fn choices(&self) -> &[WeightArithmetic] {
+        &self.0
+    }
+}
+
+impl From<Vec<WeightArithmetic>> for RecordArithmetic {
+    fn from(mut choices: Vec<WeightArithmetic>) -> Self {
+        while choices.last() == Some(&WeightArithmetic::Stored) {
+            choices.pop();
+        }
+        Self(choices)
     }
 }
 

@@ -1,12 +1,15 @@
 //! The CPU backend's MoE op families, called through their bounds.
 
-use std::{assert_matches, sync::Arc};
+use std::{
+    assert_matches,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use half::bf16;
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Backend as _, Batch as _, BufferWriter as _, CombineOrder, Completion as _, DType, Dense,
-    DenseLayout, Error, ExpertKey, ExpertStore as _, PickId, Picks, Priority, Queue as _,
+    DenseLayout, Error, ExpertKey, ExpertStore, Lease, PickId, Picks, Priority, Queue as _,
     RecordArithmetic, RecordLayout, Result, RouteRow, Routing, Signal as _, Slot, TensorDesc,
 };
 use rheon_experts::{MemoryReader, OnDemand};
@@ -406,6 +409,64 @@ fn a_batch_keeps_its_experts_after_their_command_has_run() {
     gate.complete(Ok(()));
     done.wait_host().unwrap();
     store.request(0, &[5], Priority::Demand).unwrap();
+}
+
+/// Experts, how many rows a step has, and how many of them use each.
+type Uses = (Vec<u16>, usize, Vec<usize>);
+
+/// Notes what a store is asked for.
+struct Told(Store, Mutex<Vec<Uses>>);
+
+impl ExpertStore<Backend> for Told {
+    fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<Backend>>> {
+        self.0.request(layer, ids, prio)
+    }
+
+    fn request_for(
+        &self,
+        layer: u16,
+        ids: &[u16],
+        rows: usize,
+        used: &[usize],
+        prio: Priority,
+    ) -> Result<Vec<Lease<Backend>>> {
+        let asked = (ids.to_vec(), rows, used.to_vec());
+        (self.1.lock().unwrap_or_else(PoisonError::into_inner)).push(asked);
+        self.0.request(layer, ids, prio)
+    }
+}
+
+/// A row that picks an expert twice uses it once.
+#[test]
+fn stores_are_told_how_many_rows_use_an_expert() {
+    let told = Told(store(), Mutex::default());
+    let route = Routing {
+        rows: vec![
+            row(&[5, 3, 5], &[0.25, 0.5, 0.25]),
+            row(&[3, 3, 3], &[0.5; 3]),
+        ],
+        order: CombineOrder::ExpertId,
+    };
+    let experts = request(&told, 0, &Picks::all(&route), Priority::Demand).unwrap();
+    assert_eq!(experts.len(), 2);
+    let told = told.1.lock().unwrap();
+    assert_eq!(*told, [(vec![3, 5], 2, vec![2, 1])]);
+}
+
+/// A guess that is left out leaves the others with their own picks.
+#[test]
+fn guessed_experts_keep_their_picks() {
+    let records = [3, 5].map(|id| (key(id), vec![0.5, 0.25, 1.0, 0.0, 1.0, 2.0]));
+    let store = stored(1, records);
+    let picks = Picks::all(&route());
+    let held = store.request(0, &[5], Priority::Demand).unwrap();
+    let rows = request(&store, 0, &picks, Priority::Prefetch).unwrap();
+    let [only] = &rows[..] else {
+        panic!("{rows:?}")
+    };
+    assert_eq!(only.lease.key(), key(5));
+    assert_eq!(only.picks, [pick(0, 0)]);
+    drop(held);
 }
 
 #[test]

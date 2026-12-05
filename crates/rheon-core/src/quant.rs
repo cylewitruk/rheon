@@ -32,6 +32,11 @@ pub trait Layout: Clone + fmt::Debug + PartialEq + Send + Sync + 'static {
     fn parts(&self, rows: usize, cols: usize) -> Result<Vec<TensorDesc>>;
     /// Whether its matrices are quantized.
     fn quantized(&self) -> bool;
+    /// Whether each of its tensors holds one entry for each row of the matrix, along its first dimension, and nothing that rows share:
+    /// then some rows of each, one after another, are the matrix of those rows. By default not.
+    fn row_wise(&self) -> bool {
+        false
+    }
 }
 
 /// A matrix in host memory.
@@ -45,6 +50,8 @@ pub trait HostMatrix: Sized {
     fn shape(&self) -> [usize; 2];
     /// The matrix made of rows `range`, without copying.
     fn rows(&self, range: Range<usize>) -> Result<Self>;
+    /// Its values, row by row, as stored, in `f32`: as [`WeightArithmetic::Stored`](crate::WeightArithmetic::Stored) uses them.
+    fn values(&self) -> Result<Vec<f32>>;
 }
 
 /// Unquantized weights, stored in the tensor's own dtype.
@@ -80,6 +87,10 @@ impl Layout for DenseLayout {
 
     fn quantized(&self) -> bool {
         false
+    }
+
+    fn row_wise(&self) -> bool {
+        true
     }
 }
 
@@ -121,5 +132,9 @@ impl HostMatrix for DenseMatrix<'_> {
 
     fn rows(&self, range: Range<usize>) -> Result<Self> {
         Self::new(self.view.slice(range)?)
+    }
+
+    fn values(&self) -> Result<Vec<f32>> {
+        self.view.to_f32s()
     }
 }

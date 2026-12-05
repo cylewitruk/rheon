@@ -70,12 +70,12 @@ unsafe fn sequence(
         rows.decays,
         rows.gates,
         rows.strengths,
-        view(state.window),
+        view(state.window).skip(params.dtype, state.slot * params.window().numel()),
         view(&weights.conv),
         view(&weights.decay),
         view(&weights.bias),
         view(&weights.norm),
-        view(state.state),
+        view(state.state).skip(rheon_core::DType::F32, state.slot * params.state().numel()),
     ];
     let mut arguments = Arguments::default();
     for (index, input) in inputs.into_iter().enumerate() {
@@ -89,7 +89,8 @@ unsafe fn sequence(
         .constant(16, taps_.to_ne_bytes())
         .constant(17, params.bound.to_ne_bytes())
         .constant(18, params.norm_eps.to_ne_bytes())
-        .constant(19, root.to_ne_bytes());
+        .constant(19, root.to_ne_bytes())
+        .constant(20, i32::from(state.every_row).to_ne_bytes());
     // SAFETY: as for this function; the kernel writes the sequence's rows of `out` and its next state.
     unsafe { base::launch(backend, batch, &delta, arguments) }?;
 
@@ -98,7 +99,7 @@ unsafe fn sequence(
     }
     let advance = Launch {
         kernel: Kernel::new(Family::Ssm, "advance", &[scalar.to_string()]),
-        grid: Grid::Threads([3 * width, taps - 1, 1]),
+        grid: Grid::Threads([3 * width, taps - 1, state.slots()]),
         group: [(3 * width).min(32), 1, 1],
     };
     let arguments = Arguments::in_order(
@@ -106,10 +107,13 @@ unsafe fn sequence(
             (rows.q, Use::Read),
             (rows.k, Use::Read),
             (rows.v, Use::Read),
-            (view(state.window), Use::Read),
+            (
+                view(state.window).skip(params.dtype, state.slot * params.window().numel()),
+                Use::Read,
+            ),
             (view(state.next_window), Use::Write),
         ],
-        [width_, rows_, taps_],
+        [width_, rows_, taps_, i32::from(state.every_row)],
     );
     // SAFETY: as for this function; both windows hold `taps - 1` rows.
     unsafe { base::launch(backend, batch, &advance, arguments) }
@@ -256,6 +260,8 @@ mod tests {
             .zip([1, 2])
             .map(
                 |([window, state, next_window, next_state], rows)| DeltaState {
+                    slot: 0,
+                    every_row: false,
                     rows,
                     window,
                     state,

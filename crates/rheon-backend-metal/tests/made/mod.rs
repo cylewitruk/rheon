@@ -1,4 +1,4 @@
-//! A GLM-5 of four small layers with made-up weights, and steps of it on either backend.
+//! A GLM-5 of four small layers with made-up weights, and a fifth that guesses further ahead, and steps of it on either backend.
 
 use std::{
     borrow::Cow,
@@ -10,7 +10,9 @@ use std::{
     },
 };
 
-use rheon_arch_glm5::{Config, Coverage, Glm5, Parts, Preset, State, catalog};
+use rheon_arch_glm5::{
+    AttentionKind, Config, Coverage, FeedForwardKind, Glm5, Parts, Preset, State, catalog,
+};
 use rheon_core::{
     Architecture, Backend, Commit, Cut, DType, Error, ExpertCatalog, ExpertKey, ExpertStore,
     Priority, Result, Sequence, Step, TensorDesc, TensorSource, TensorView,
@@ -45,6 +47,13 @@ pub fn config(dtype: DType) -> Config {
     }"#;
     let config: Config = serde_json::from_str(document).unwrap();
     config.with_dtype(dtype)
+}
+
+/// The same, whose checkpoint has a layer that guesses.
+pub fn drafting(dtype: DType) -> Config {
+    let mut config = config(dtype);
+    config.drafts = vec![(AttentionKind::Latent, FeedForwardKind::Experts)];
+    config
 }
 
 /// How a model's matrices are stored.
@@ -313,12 +322,18 @@ impl Writer {
         self.matrix(&format!("{PREFIX}embed_tokens"), [VOCAB, HIDDEN]);
         self.matrix("lm_head", [VOCAB, HIDDEN]);
         self.wide(&format!("{PREFIX}norm.weight"), &[HIDDEN], [1.0, 0.2]);
-        for layer in 0..LAYERS {
+        // The layer that guesses has no hyper-connections.
+        let draft = format!("{PREFIX}layers.{LAYERS}");
+        for norm in ["enorm", "hnorm", "shared_head.norm"] {
+            self.wide(&format!("{draft}.{norm}.weight"), &[HIDDEN], [1.0, 0.2]);
+        }
+        self.matrix(&format!("{draft}.eh_proj"), [HIDDEN, 2 * HIDDEN]);
+        for layer in 0..=LAYERS {
             let l = format!("{PREFIX}layers.{layer}");
             for norm in ["input_layernorm", "post_attention_layernorm"] {
                 self.wide(&format!("{l}.{norm}.weight"), &[HIDDEN], [1.0, 0.2]);
             }
-            for part in ["attn", "ffn"] {
+            for part in ["attn", "ffn"].into_iter().filter(|_| layer < LAYERS) {
                 let width = 4 * HIDDEN;
                 let most = Self::most(width);
                 self.wide(&format!("{l}.hc_{part}_fn"), &[24, width], [0.0, most]);
@@ -326,7 +341,7 @@ impl Writer {
                 self.wide(&format!("{l}.hc_{part}_scale"), &[3], [0.3, 0.2]);
             }
             let attention = format!("{l}.self_attn");
-            if layer.is_multiple_of(2) {
+            if layer.is_multiple_of(2) && layer < LAYERS {
                 self.delta(&attention);
             } else {
                 self.latent(&attention);
@@ -392,6 +407,8 @@ pub struct Engine<B: Linear<Affine> + MoeRouter, S, D> {
 /// What a step gives.
 pub struct Ran {
     pub logits: Vec<u8>,
+    /// Those of the guess after the step, if one is made.
+    pub guess: Option<Vec<u8>>,
     pub commits: Vec<Commit>,
     /// Batches that it committed.
     pub segments: usize,
@@ -434,6 +451,16 @@ impl<B: Linear<Affine> + MoeRouter, S, D> Engine<B, S, D> {
     pub fn start(&self) -> Seq<B> {
         Sequence::new(self.model.state().unwrap())
     }
+
+    /// The same, guessing further ahead.
+    pub fn with_drafts(mut self, made: &Made) -> Self {
+        let format = made.format.affine();
+        self.model = self
+            .model
+            .with_drafts(&format, &made.tensors, &Coverage::default())
+            .unwrap();
+        self
+    }
 }
 
 impl<B, S, D> Engine<B, S, D>
@@ -467,18 +494,58 @@ where
         tokens: &[&[u32]],
         accepted: &[usize],
     ) -> Result<Ran> {
+        self.step_after(shape, sequences, tokens, accepted, None)
+    }
+
+    /// A step of `tokens` for `sequence` that keeps the first `kept`, after which `next` is read; without it, a prompt chunk.
+    pub fn guess(
+        &self,
+        sequence: &mut Seq<B>,
+        tokens: &[u32],
+        kept: usize,
+        next: Option<u32>,
+    ) -> Result<Ran> {
+        let shape = match (next, tokens.len()) {
+            (None, rows) => StepShape::Prefill { tokens: rows },
+            (Some(_), 1) => StepShape::Decode { sequences: 1 },
+            (Some(_), rows) => StepShape::Verify { draft: rows - 1 },
+        };
+        let after = sequence.state().successors(tokens, kept, next)?;
+        self.step_after(shape, &mut [sequence], &[tokens], &[kept], Some(&after))
+    }
+
+    fn upload(&self, tokens: &[u32]) -> Result<B::Buffer> {
+        let all: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let desc = TensorDesc::new(DType::U32, [tokens.len()]);
+        self.backend.upload(&TensorView::new(desc, &all)?)
+    }
+
+    /// The same, with the tokens after the rows that the layer that guesses pairs, if there is one.
+    fn step_after(
+        &self,
+        shape: StepShape,
+        sequences: &mut [&mut Seq<B>],
+        tokens: &[&[u32]],
+        accepted: &[usize],
+        after: Option<&[u32]>,
+    ) -> Result<Ran> {
         let plan = self.plan(shape);
         let mut values = Bindings::new(&plan);
-        let all: Vec<u8> = tokens
-            .iter()
-            .flat_map(|tokens| tokens.iter().flat_map(|t| t.to_le_bytes()))
-            .collect();
-        let desc = TensorDesc::new(DType::U32, [all.len() / 4]);
-        let input = self.backend.upload(&TensorView::new(desc, &all)?)?;
-        values.bind(plan.inputs()[0], Bound::Buffer(input))?;
+        values.bind(
+            plan.inputs()[0],
+            Bound::Buffer(self.upload(&tokens.concat())?),
+        )?;
+        if let (Some(after), Some((_, input))) = (after, Model::<B, S, D>::draft_input(&plan)) {
+            values.bind(input, Bound::Buffer(self.upload(after)?))?;
+        }
         let mut step = Step::new(&self.queue);
         for (sequence, tokens) in sequences.iter_mut().zip(tokens) {
-            step.stage(sequence, tokens.len())?;
+            // A check's rows may be kept in part.
+            if matches!(shape, StepShape::Verify { .. }) {
+                step.stage_checked(sequence, tokens.len())?;
+            } else {
+                step.stage(sequence, tokens.len())?;
+            }
         }
         let (cuts, lands) = self.model.cuts(&plan);
         let mut landed = lands.iter();
@@ -499,12 +566,83 @@ where
         let running = step.submit(&self.queue)?;
         let segments = running.completions().count();
         let commits = running.finish(sequences, accepted)?;
-        let logits = plan.stages().last().unwrap().outputs[0];
+        let heads = plan.stages().iter().filter(|s| s.block == Block::Head);
+        let mut heads = heads.map(|s| values.buffer(s.outputs[0]).map(B::read));
         Ok(Ran {
-            logits: B::read(values.buffer(logits)?),
+            logits: heads.next().expect("the model's head")?,
+            guess: heads.next().transpose()?,
             commits,
             segments,
         })
+    }
+
+    /// A check of `tokens` whose device decides what it keeps, finished keeping that: the decision, and the guess after it.
+    pub fn check_on_device(
+        &self,
+        sequence: &mut Seq<B>,
+        tokens: &[u32],
+    ) -> Result<(rheon_core::Decision, Vec<u32>)>
+    where
+        B: rheon_layers_base::BestTokens + rheon_layers_base::DecideTokens,
+    {
+        let shape = StepShape::Verify {
+            draft: tokens.len() - 1,
+        };
+        let mut cx = PlanCtx::new(&*self.backend).deciding(true);
+        let plan = Model::<B, S, D>::plan(self.model.config(), shape, &mut cx)?;
+        let mut values = Bindings::new(&plan);
+        values.bind(plan.inputs()[0], Bound::Buffer(self.upload(tokens)?))?;
+        let waited = sequence.state().waits();
+        let mut step = Step::new(&self.queue);
+        step.stage_checked(sequence, tokens.len())?;
+        let (cuts, lands) = self.model.cuts(&plan);
+        let mut landed = lands.iter();
+        let picker = rheon_layers_base::Picker {
+            backend: &*self.backend,
+            dtype: self.model.config().dtype,
+            width: self.model.config().vocab,
+        };
+        step.encode_segmented(
+            &self.queue,
+            &plan,
+            &(Arch(&self.model), picker),
+            &mut values,
+            &[&*sequence],
+            &cuts,
+            |at, values| {
+                self.model.land(
+                    at,
+                    landed.next().expect("a boundary per route that lands"),
+                    values,
+                )
+            },
+        )?;
+        let running = step.submit(&self.queue)?;
+        for done in running.completions() {
+            rheon_core::Completion::wait_host(done)?;
+        }
+        let record = plan
+            .stages()
+            .iter()
+            .find(|s| s.block == Block::DraftInput { decided: true });
+        let record = values.buffer(record.expect("a decision").outputs[1])?;
+        let decision = self.backend.read_decision(record, tokens.len(), waited)?;
+        running.finish(&mut [sequence], &[decision.kept])?;
+        let guess = plan
+            .stages()
+            .iter()
+            .filter(|s| s.block == Block::Best)
+            .nth(1)
+            .expect("a guess");
+        let ids = B::read(values.buffer(guess.outputs[0])?);
+        Ok((
+            decision,
+            ids.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect(),
+        ))
     }
 
     /// The logits of a step of one sequence, which keeps all its tokens.

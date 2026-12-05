@@ -16,6 +16,11 @@ pub fn sigmoid(v: f32) -> f32 {
     1.0 / (1.0 + (-v).exp())
 }
 
+/// `ln(1 + e^v)`, as `v` itself once that is all `f32` can hold.
+pub fn softplus(v: f32) -> f32 {
+    if v > 20.0 { v } else { v.exp().ln_1p() }
+}
+
 pub fn silu(v: f32) -> f32 {
     v * sigmoid(v)
 }

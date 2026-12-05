@@ -92,6 +92,11 @@ pub trait SequenceState: Send {
     fn restore(&mut self, checkpoint: Self::Checkpoint) -> Result<(), Self::Checkpoint>;
     /// Reserves room for a step of `tokens` tokens. The committed state doesn't change.
     fn stage(&mut self, tokens: usize) -> Result<Self::Pending>;
+    /// The same, for a step whose rows are checked, of which any first part may be kept. A state that can't keep part of a step
+    /// stages as usual, and then [publishing](Self::publish) fewer rows than staged asks for them again.
+    fn stage_checked(&mut self, tokens: usize) -> Result<Self::Pending> {
+        self.stage(tokens)
+    }
     /// State `used` of this sequence and of `step`, with no more access than its effect needs. Lowering reaches a staged step only
     /// this way, so it can't swap the steps of two sequences.
     fn held<'a>(&'a self, step: &'a mut Self::Pending, used: StateUse) -> Result<Self::Held<'a>>;
@@ -100,6 +105,17 @@ pub trait SequenceState: Send {
     /// read them before they publish, as that also counts as use. Also, if any of its rows are `accepted`, whether all that makes them
     /// complete has been recorded.
     fn settled(step: &Self::Pending, accepted: usize) -> bool {
+        let _ = (step, accepted);
+        true
+    }
+    /// Reads what `step` decided on the device, once all of its work has succeeded, before it is published with any rows. A
+    /// decision that can't be read, or that failed, fails it.
+    fn settle(step: &mut Self::Pending) -> Result<()> {
+        let _ = step;
+        Ok(())
+    }
+    /// Whether `step` may keep `accepted` tokens. A step that decided how many it keeps while it ran keeps only that many, or none.
+    fn accepts(step: &Self::Pending, accepted: usize) -> bool {
         let _ = (step, accepted);
         true
     }

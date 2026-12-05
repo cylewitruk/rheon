@@ -8,7 +8,7 @@ use std::{
 };
 
 use rheon_core::{DType, Error, TensorDesc, TensorView};
-use rheon_weights_safetensors::{Checkpoint, Safetensors, write};
+use rheon_weights_safetensors::{Checkpoint, Places, Safetensors, write};
 
 /// A file with `header` (JSON) and `data`, framed as safetensors.
 fn raw(header: &str, data: &[u8]) -> Vec<u8> {
@@ -316,4 +316,59 @@ fn a_shard_may_be_a_symlink() {
     std::os::unix::fs::symlink(target, dir.path().join("model.safetensors")).unwrap();
     let checkpoint = Checkpoint::read(dir.path()).unwrap();
     assert_eq!(checkpoint.get("x").unwrap().bytes(), [4]);
+}
+
+#[test]
+fn places_find_what_a_checkpoint_reads() {
+    let dir = TempDir::new("places");
+    let wide = write(
+        [
+            ("w", view(DType::U32, &[2], &[1, 0, 0, 0, 2, 0, 0, 0])),
+            ("b", view(DType::U8, &[3], &[7, 8, 9])),
+        ],
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    dir.put("a.safetensors", &wide);
+    dir.put("b.safetensors", &one_byte("x", 5));
+    let places = Places::read(dir.path()).unwrap();
+    let checkpoint = Checkpoint::read(dir.path()).unwrap();
+    assert_eq!(places.files(), ["a.safetensors", "b.safetensors"]);
+    for name in ["w", "b", "x"] {
+        let place = places.get(name).unwrap();
+        let file = fs::read(dir.path().join(&places.files()[place.file])).unwrap();
+        let at = |n: u64| usize::try_from(n).unwrap();
+        let bytes = &file[at(place.range.start)..at(place.range.end)];
+        let read = checkpoint.get(name).unwrap();
+        assert_eq!((place.desc, bytes), (read.desc(), read.bytes()), "{name}");
+    }
+    assert!(places.get("missing").is_none());
+    // The same files elsewhere have the same places; others don't.
+    let copy = TempDir::new("places-copy");
+    copy.put("a.safetensors", &wide);
+    copy.put("b.safetensors", &one_byte("x", 5));
+    assert_eq!(Places::read(copy.path()).unwrap(), places);
+    copy.put("b.safetensors", &one_byte("y", 5));
+    assert_ne!(Places::read(copy.path()).unwrap(), places);
+}
+
+#[test]
+fn places_check_headers_as_reading_does() {
+    let dir = TempDir::new("places-bad");
+    let header = r#"{"t":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#;
+    // Data past the last tensor, and too little data.
+    for (file, data) in [("gap.safetensors", &[1, 2][..]), ("short.safetensors", &[])] {
+        let path = dir.put(file, &raw(header, data));
+        assert!(Safetensors::read(&path).is_err(), "{file}");
+        assert_matches!(Places::read(dir.path()), Err(Error::InvalidConfig(m)) if m.contains(file));
+        fs::remove_file(path).unwrap();
+    }
+    // A header longer than its file is refused before it is read.
+    let mut past = 1000_u64.to_le_bytes().to_vec();
+    past.extend_from_slice(b"{}");
+    let path = dir.put("past.safetensors", &past);
+    assert_matches!(Places::read(dir.path()), Err(Error::InvalidConfig(m)) if m.contains("past.safetensors"));
+    fs::remove_file(path).unwrap();
+    dir.put("long.safetensors", &u64::MAX.to_le_bytes());
+    assert_matches!(Places::read(dir.path()), Err(Error::InvalidConfig(m)) if m.contains("long.safetensors"));
 }

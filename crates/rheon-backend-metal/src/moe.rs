@@ -1,8 +1,8 @@
 //! Mixture-of-experts kernels. An expert's buffer holds its record: its gate, up and down matrices.
 
 use rheon_core::{
-    Activations, Batch as _, DType, Dense, DeviceBuffer as _, Error, QuantFormat, RecordArithmetic,
-    Records, Result, Routing, TensorDesc, backend::Backend as _,
+    Activations, Batch as _, DType, Dense, DeviceBuffer as _, Error, PickId, QuantFormat,
+    RecordArithmetic, Records, Result, Routing, TensorDesc, backend::Backend as _,
 };
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
@@ -64,7 +64,7 @@ impl Sums {
         batch: &mut Batch,
         (scalar, hidden): (Scalar, usize),
         [outputs, out]: [View; 2],
-        rest: Option<(usize, View)>,
+        rest: Option<Rest>,
     ) -> Result<()> {
         let mut arguments = Arguments::default()
             .buffer(0, outputs, Use::Read)
@@ -74,16 +74,45 @@ impl Sums {
             .buffer(4, out, Use::Write)
             .constant(5, constant(hidden)?.to_ne_bytes());
         let mut template = "combine";
-        if let Some((split, rest)) = rest {
-            template = "combine_both";
-            arguments = arguments
-                .buffer(6, rest, Use::Read)
-                .constant(7, constant(split)?.to_ne_bytes());
+        match rest {
+            None => {}
+            Some(Rest::At(split, rest)) => {
+                template = "combine_both";
+                arguments = arguments
+                    .buffer(6, rest, Use::Read)
+                    .constant(7, constant(split)?.to_ne_bytes());
+            }
+            Some(Rest::Placed {
+                split,
+                rest,
+                place,
+                limit,
+            }) => {
+                template = "combine_placed";
+                arguments = arguments
+                    .buffer(6, rest, Use::Read)
+                    .constant(7, constant(split)?.to_ne_bytes())
+                    .buffer(8, place, Use::Read)
+                    .constant(9, constant(limit)?.to_ne_bytes());
+            }
         }
         let kernel = Kernel::new(Family::Moe, template, &[scalar.to_string()]);
         // SAFETY: as for this function, and `starts` has an entry per row and one more.
         unsafe { base::values(backend, batch, kernel, [hidden, self.rows], arguments) }
     }
+}
+
+/// The outputs of the sources from `split` on, in another buffer than the first ones.
+pub enum Rest {
+    /// From its start.
+    At(usize, View),
+    /// From the value whose index the first word of `place` holds when the work runs. Past its first `limit` values, they are zero.
+    Placed {
+        split: usize,
+        rest: View,
+        place: View,
+        limit: usize,
+    },
 }
 
 /// `values`, as tables hold counts.
@@ -247,42 +276,122 @@ impl MoeCombine for Backend {
         parts: &[PickRows<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
-        route.validate()?;
-        let (dtype, hidden) = (activations.dtype, activations.width);
-        let scalar = Scalar::new(dtype)?;
-        TensorDesc::count_rows(dtype, hidden, out.byte_len())?;
-        activations
-            .rows(route.rows.len())
-            .check_bytes(out.byte_len())?;
-        for part in parts {
-            let held = activations.rows(part.picks.len());
-            held.check_bytes(part.rows.byte_len())?;
-        }
-        let found = route.locate(parts.iter().flat_map(|p| p.picks.iter().copied()))?;
-
-        let sums = Sums::new(route, &found)?;
-        let total = sums.picks;
-        let filled: Vec<_> = parts.iter().filter(|part| !part.picks.is_empty()).collect();
-        let joined = self.alloc(&activations.rows(if filled.len() == 1 { 0 } else { total }))?;
-        batch.atomically(|batch| {
-            let outputs = if let [part] = filled[..] {
-                view(part.rows)
-            } else {
-                let mut at = 0;
-                for part in &filled {
-                    let grid = part.picks.len() * hidden;
-                    let to = view(&joined).skip(dtype, at * hidden);
-                    let buffers = [view(part.rows), to];
-                    // SAFETY: the part holds that many values, and so does its place in `joined`.
-                    unsafe { base::convert(self, batch, [scalar; 2], grid, buffers) }?;
-                    at += part.picks.len();
-                }
-                view(&joined)
-            };
-            // SAFETY: every source is an output, and `out` holds the rows.
-            unsafe { sums.record(self, batch, (scalar, hidden), [outputs, view(out)], None) }
-        })
+        combine(self, batch, activations, route, parts, None, out)
     }
+}
+
+/// Picks' outputs in `arena`, from the value whose index the first 32-bit word of `place` holds when the work runs: written there
+/// by another device, such as a network card, after the work is recorded.
+pub struct Placed<'a> {
+    /// The picks, one per row.
+    pub picks: &'a [PickId],
+    /// Where their outputs are, among others.
+    pub arena: &'a Buffer,
+    /// Where in the arena, as the index of the first value, once the work runs.
+    pub place: &'a Buffer,
+}
+
+impl Backend {
+    /// As [`MoeCombine::moe_combine`], with the outputs of `placed`'s picks too. Its rows past the end of the arena are zero.
+    pub fn moe_combine_placed(
+        &self,
+        batch: &mut Batch,
+        activations: &Activations,
+        route: &Routing,
+        parts: &[PickRows<'_, Self>],
+        placed: &Placed<'_>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        combine(self, batch, activations, route, parts, Some(placed), out)
+    }
+}
+
+/// Combines the outputs of `parts`, and of `placed` after them.
+fn combine(
+    backend: &Backend,
+    batch: &mut Batch,
+    activations: &Activations,
+    route: &Routing,
+    parts: &[PickRows<'_, Backend>],
+    placed: Option<&Placed<'_>>,
+    out: &mut Buffer,
+) -> Result<()> {
+    route.validate()?;
+    let (dtype, hidden) = (activations.dtype, activations.width);
+    let scalar = Scalar::new(dtype)?;
+    TensorDesc::count_rows(dtype, hidden, out.byte_len())?;
+    activations
+        .rows(route.rows.len())
+        .check_bytes(out.byte_len())?;
+    for part in parts {
+        let held = activations.rows(part.picks.len());
+        held.check_bytes(part.rows.byte_len())?;
+    }
+    let placed = placed.filter(|placed| !placed.picks.is_empty());
+    let arena_values = match placed {
+        Some(placed) if placed.place.byte_len() >= 4 => {
+            placed.arena.byte_len() / dtype.size_bytes()
+        }
+        Some(_) => return Err(Error::Shape("a place without its word".into())),
+        None => 0,
+    };
+    let all = parts.iter().map(|p| p.picks).chain(placed.map(|p| p.picks));
+    let found = route.locate(all.flat_map(|picks| picks.iter().copied()))?;
+
+    let sums = Sums::new(route, &found)?;
+    let total = sums.picks;
+    let filled: Vec<_> = parts.iter().filter(|part| !part.picks.is_empty()).collect();
+    // Up to two places, read where they are.
+    let direct = match (&filled[..], placed) {
+        ([part], None) => Some((view(part.rows), None)),
+        ([first, second], None) => Some((
+            view(first.rows),
+            Some(Rest::At(first.picks.len(), view(second.rows))),
+        )),
+        (filled @ ([] | [_]), Some(placed)) => {
+            let rest = Rest::Placed {
+                split: filled.first().map_or(0, |part| part.picks.len()),
+                rest: view(placed.arena),
+                place: view(placed.place),
+                limit: arena_values,
+            };
+            let first = filled.first().map_or(placed.arena, |part| part.rows);
+            Some((view(first), Some(rest)))
+        }
+        _ => None,
+    };
+    if let Some((outputs, rest)) = direct {
+        return batch.atomically(|batch| {
+            // SAFETY: every source is an output of one or the other, and `out` holds the rows.
+            unsafe { sums.record(backend, batch, (scalar, hidden), [outputs, view(out)], rest) }
+        });
+    }
+    let joined = backend.alloc_unset(&activations.rows(total))?;
+    batch.atomically(|batch| {
+        let outputs = {
+            let mut at = 0;
+            for part in &filled {
+                let grid = part.picks.len() * hidden;
+                let to = view(&joined).skip(dtype, at * hidden);
+                let buffers = [view(part.rows), to];
+                // SAFETY: the part holds that many values, and so does its place in `joined`.
+                unsafe { base::convert(backend, batch, [scalar; 2], grid, buffers) }?;
+                at += part.picks.len();
+            }
+            if let Some(placed) = placed {
+                let grid = placed.picks.len() * hidden;
+                let to = view(&joined).skip(dtype, at * hidden);
+                let buffers = [view(placed.arena), view(placed.place), to];
+                // SAFETY: its place in `joined` holds that many values, the arena `arena_values`, and the place a word.
+                unsafe {
+                    base::convert_placed(backend, batch, [scalar; 2], [grid, arena_values], buffers)
+                }?;
+            }
+            view(&joined)
+        };
+        // SAFETY: every source is an output, and `out` holds the rows.
+        unsafe { sums.record(backend, batch, (scalar, hidden), [outputs, view(out)], None) }
+    })
 }
 
 /// Experts into scratch, then combine, or nothing.
@@ -642,13 +751,34 @@ mod tests {
             panic!("{launches:?}")
         };
         assert_eq!((read[0], &written[..]), (all.0.id(), &[out_id][..]));
-        // Two are copied next to each other.
+        // Two are read where they are too, in one launch.
         let launches = combine(&[(&picks[..1], &some), (&picks[1..], &rest)]);
-        let [first, second, last] = &launches[..] else {
+        let [[read, written]] = &launches[..] else {
             panic!("{launches:?}")
         };
-        assert_eq!([first[0][0], second[0][0]], [some.0.id(), rest.0.id()]);
-        assert_eq!(first[1], second[1]);
+        assert!(
+            read.contains(&some.0.id()) && read.contains(&rest.0.id()),
+            "{read:?}"
+        );
+        assert_eq!(&written[..], &[out_id][..]);
+        // More are copied next to each other.
+        let (one, two) = (rows(1), rows(1));
+        let launches = combine(&[
+            (&picks[..1], &some),
+            (&picks[1..2], &one),
+            (&picks[2..], &two),
+        ]);
+        let [first, second, third, last] = &launches[..] else {
+            panic!("{launches:?}")
+        };
+        assert_eq!(
+            [first[0][0], second[0][0], third[0][0]],
+            [some.0.id(), one.0.id(), two.0.id()]
+        );
+        assert_eq!(
+            (first[1].clone(), second[1].clone()),
+            (third[1].clone(), third[1].clone())
+        );
         assert_eq!((last[0][0], &last[1][..]), (first[1][0], &[out_id][..]));
     }
 
@@ -731,7 +861,7 @@ mod tests {
         let (done, kept) = call(&mut batch);
         done.unwrap();
         let held = (batch.steps.len(), batch.leases.len());
-        backend.kernels.break_template("combine");
+        backend.kernels.break_kernel("combine");
         let (done, undone) = call(&mut batch);
         assert_matches!(done, Err(Error::Backend(_)));
         assert_eq!((batch.steps.len(), batch.leases.len()), held);

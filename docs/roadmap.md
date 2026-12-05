@@ -1,7 +1,7 @@
 # rheon: roadmap
 
-What comes next, in order. **[Status](status.md) says what is done, in progress and dropped.** [design.md](design.md) has the details, and its [phases](design.md#phases) have the gates that decide when a step is done.
-Numbers like (3) point to the [ideas](#ideas) at the end.
+What comes next, in order. **[Status](status.md) says what is done, in progress and dropped.** [design.md](design.md) has the details, and its [phases](design.md#phases) say when a step is done.
+Numbers like (3) point to the [ideas](#ideas) at the end. What the trial program proved moves into rheon by [plan 23](plans/23-from-the-trial.md), across steps 2, 3, 4, 6 and 7.
 
 ## How the order was chosen
 
@@ -22,7 +22,7 @@ Pieces 6 to 8 of the [build order](design.md#build-order) are designed. [Numbers
 | 0 | **[Numbers and speed](plans/00-numbers-and-speed.md)** | What is right, what stays the same, what is measured. Checks against the models' public code, a scoreboard, and experiments for rheon's own arithmetic and kernels | 26 |
 | 1 | **Baseline and checks** | Which reference run, prompts, chunk boundaries and cache states everything is compared with. How time is measured, and how noisy it may be: a cold prompt, a short follow-up, time per committed token, alone and with helpers. The coding quality test, whose baseline is taken with the unmodified model | |
 | 1b | **[Composable models](plans/15-composable-models.md)** | A model as a list of choices that anyone can replace, with ready-made ones; kernels that take pieces; hooks; mixed experts. Two slices on the CPU first, the second with step 2b. Step 2's builder waits for the first slice, [Experts as parts](plans/16-expert-parts.md) | 35, 40 |
-| 2 | **Plain engine and memory admission** | From token ids to prompt, greedy choice, end of text and continuation, on one host. What memory is split into, and what is refused. A conversation stays in memory between turns | 21 |
+| 2 | **Plain engine and memory** | From token ids to prompt, greedy choice, end of text and continuation, on one host. What memory is split into, sized to a budget. A conversation stays in memory between turns | 21 |
 | 2b | **A second model that fits in memory** | A small, common family, dense first: Llama, with a checkpoint of a few hundred million weights. It has grouped query heads, positions by rotation and shared embeddings, none of which the first model has. Shows that nothing is tied to one model, and that a resident model pays nothing for streaming. Its scores are compared with its public code, and its speed with MLX on the same machine. A dense model can't show that resident *experts* are free; a small expert model follows. Needs its own plan | |
 | 3 | **Smallest expert parallelism** | Two unequal hosts, one link, explicit ownership. Each host computes only its own experts, in prompts and in decoding. Ordered combining, cancelling, deadlines | |
 | 4 | **Turns, shared prefixes and forks** | Which part of an earlier conversation may be reused without changing bytes, what is kept and dropped, and helpers' share of memory | 11, 28 |
@@ -37,11 +37,11 @@ Pieces 6 to 8 of the [build order](design.md#build-order) are designed. [Numbers
 | 13 | **What may change answers** | After the quality test of step 1, one at a time, off by default: choosing expert masks; fewer experts per token; fewer bits for rare experts; a lossy cache format. Merging and skipping layers stay research. Loaded experts first (38) isn't built, as answers would depend on timing | 31, 33 to 39 |
 | 14 | **Training** | Running with adapters, one layer alone, one dense layer taught on the CPU; then more kinds of layer and distillation | 40 |
 
-| Phase | Steps that meet its gates |
+| Phase | Steps it covers |
 | ---- | ---- |
 | 1 | 0, 1 and the first slice of 1b |
 | 2 | Pieces 6 to 8, 1 and 2 |
-| 3 | 2 (memory admission), 4 (checkpoints in memory, shared prefixes), 5 (lanes), 6 (with masked runs that equal masked reference runs, and the repacked records' manifest and checksum, if files are repacked), 10 (checkpoints on disk) |
+| 3 | 2 (memory budgets), 4 (checkpoints in memory, shared prefixes), 5 (lanes), 6 (with masked runs that equal masked reference runs, and the repacked records' manifest and checksum, if files are repacked), 10 (checkpoints on disk) |
 | 4 | 3 (expert parallelism), 11 (splitting sequences, and the rest) |
 | 5 | 7, 8, 9 and 12. Lossless paged caches are part of 9. What isn't shipped because it doesn't pay is closed by its measurement |
 | 6 | 2b begins it; the rest is deferred |

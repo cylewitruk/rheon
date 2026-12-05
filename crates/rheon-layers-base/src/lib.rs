@@ -9,7 +9,12 @@ pub mod load;
 
 pub use load::Loader;
 
-use rheon_core::{Backend, CacheRows, DType, QuantFormat, Result, TensorDesc, WeightArithmetic};
+use rheon_core::{
+    Backend, CacheRows, DType, DeviceBuffer as _, QuantFormat, Result, SequenceState, TensorDesc,
+    WeightArithmetic,
+    ir::{Block, Bound, Stage},
+    lower::{Lower, LowerCx},
+};
 
 /// Products with matrices in format `Q`. Each call says which weights it uses; one the backend can't compute fails.
 pub trait Linear<Q: QuantFormat>: Backend {
@@ -105,6 +110,19 @@ pub trait Embedding<Q: QuantFormat>: Linear<Q> {
         tokens: &Self::Buffer,
         out: &mut Self::Buffer,
     ) -> Result<()>;
+
+    /// The same, for tokens that the device wrote: checked on the device, before the weights are read. A token out of range fails
+    /// the batch. By default, as [`embed`](Self::embed).
+    fn embed_written(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        matrix: &Self::Matrix,
+        tokens: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()> {
+        self.embed(batch, dtype, matrix, tokens, out)
+    }
 }
 
 /// Copies of rows.
@@ -117,6 +135,91 @@ pub trait CopyRows: Backend {
         from: &[CacheRows<'_, Self>],
         out: &mut Self::Buffer,
     ) -> Result<()>;
+
+    /// Whether it copies rows `width` bytes wide. By default, any.
+    fn copies(&self, width: usize) -> bool {
+        let _ = width;
+        true
+    }
+}
+
+/// Each row's best token.
+pub trait BestTokens: Backend {
+    /// Encodes the [`best_token`](rheon_core::best_token) of each row of `width` scores of type `dtype` in `scores` into `out`, a
+    /// little-endian `u32` a row, which it fills.
+    fn best_tokens(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        width: usize,
+        scores: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// What a check keeps, decided on the device.
+pub trait DecideTokens: Backend {
+    /// Encodes [`decide`](rheon_core::decide) on `picks` and `tokens` (`u32` each, as many), writing its
+    /// [record](rheon_core::Decision::record) into both of `records`, for two owners, and [`tokens_after`](rheon_core::tokens_after)
+    /// into `after`, which holds `room` of them. A row waited before the step if `waited`.
+    fn decide(
+        &self,
+        batch: &mut Self::Batch,
+        picks: &Self::Buffer,
+        tokens: &Self::Buffer,
+        waited: bool,
+        records: [&mut Self::Buffer; 2],
+        after: &mut Self::Buffer,
+    ) -> Result<()>;
+
+    /// The decision in `record`, once the work that wrote it has completed, for a check of `rows` rows, after a row that waited
+    /// if `waited`.
+    fn read_decision(
+        &self,
+        record: &Self::Buffer,
+        rows: usize,
+        waited: bool,
+    ) -> Result<rheon_core::Decision>;
+
+    /// Encodes the sum of one row of each of `rows`, `width` values of `dtype`, into `out`, as [`Add`] sums: the row whose index is
+    /// word `at` of `index` when the work runs. One past the rows adds the first. Both hold as many rows, at least one, and `index`
+    /// holds word `at`.
+    fn add_row_at(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        width: usize,
+        rows: [&Self::Buffer; 2],
+        index: (&Self::Buffer, usize),
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Lowers [`Block::Best`] after a head of `width` scores of type `dtype`, for any architecture whose plans pick.
+#[derive(Clone, Copy, Debug)]
+pub struct Picker<'a, B> {
+    /// Where the best tokens go.
+    pub backend: &'a B,
+    /// The scores' type.
+    pub dtype: DType,
+    /// Scores a row.
+    pub width: usize,
+}
+
+impl<B: BestTokens, S: SequenceState> Lower<B, S> for Picker<'_, B> {
+    fn owns(&self, block: &Block) -> bool {
+        *block == Block::Best
+    }
+
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, S>) -> Result<()> {
+        let scores = cx.values.buffer(stage.inputs[0])?;
+        let rows = TensorDesc::count_rows(self.dtype, self.width, scores.byte_len())?;
+        let mut best = self
+            .backend
+            .alloc_unset(&TensorDesc::new(DType::U32, [rows]))?;
+        (self.backend).best_tokens(cx.batch, self.dtype, self.width, scores, &mut best)?;
+        cx.values.bind(stage.outputs[0], Bound::Buffer(best))
+    }
 }
 
 /// Sums of activations.
@@ -163,6 +266,16 @@ pub trait RmsNorm: Backend {
     ) -> Result<()>;
 }
 
+/// Where a norm with a weight rounds to `T`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NormRounding {
+    /// After normalizing and after weighing, `T(weight · T(normalized))`, as [`RmsNorm`].
+    #[default]
+    Twice,
+    /// Once, `T(normalized · weight)`, as [`RmsNormOnce`].
+    Once,
+}
+
 /// Root-mean-square normalization that rounds once, and may have no weight.
 pub trait RmsNormOnce: Backend {
     /// Encodes `T(x / sqrt(mean(x²) + eps) · weight)` for each row of `x`. `weight` is `f32`.
@@ -186,6 +299,50 @@ pub fn softmax(values: &mut [f32]) {
     for v in values {
         *v /= total;
     }
+}
+
+/// A function of two values, computed in `f32` and rounded to `T`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binary {
+    /// Their sum.
+    Add,
+    /// Their product.
+    Multiply,
+}
+
+/// Functions of each value of buffers. `T` is the type of activations.
+pub trait Elementwise: Backend {
+    /// Encodes `out = T(op(x))` for each value.
+    fn unary(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        op: Unary,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+
+    /// Encodes `out = T(op(a, b))` for each value.
+    fn binary(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        op: Binary,
+        a: &Self::Buffer,
+        b: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+
+    /// Encodes `out = T(x · scales[r])` for each value of row `r` of `x`, `width` wide; `scales` has a value of type `T` per row.
+    fn scale_rows(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        width: usize,
+        scales: &Self::Buffer,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
 }
 
 /// A function of each value, computed in `f32`.

@@ -1,6 +1,5 @@
 //! Activation element types.
 
-#[cfg(feature = "attn")]
 use std::ops::Range;
 
 use half::bf16;
@@ -55,7 +54,6 @@ impl Element {
     }
 
     /// The values `range` of those in `buffer`.
-    #[cfg(feature = "attn")]
     pub fn read_part(self, buffer: &Buffer, range: Range<usize>) -> Vec<f32> {
         let size = self.dtype().size_bytes();
         self.decode(&buffer.lock()[range.start * size..range.end * size])

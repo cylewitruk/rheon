@@ -8,7 +8,7 @@ use rheon_backend_metal::{Backend, Matrix};
 use rheon_core::{
     Backend as _, Completion as _, DType, Error, HostMatrix as _, Queue as _, TensorDesc,
     TensorView,
-    WeightArithmetic::{self, Rounded, Stored},
+    WeightArithmetic::{self, Fused, Rounded, Stored},
 };
 use rheon_layers_base::Linear;
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
@@ -397,14 +397,14 @@ fn products_agree_with_the_cpu() {
                 .map(|row| row.iter().map(|&v| half::bf16::from_f32(v)).collect())
                 .collect();
             let wide = |row: &[half::bf16]| row.iter().map(|v| v.to_f32()).collect::<Vec<_>>();
-            for arithmetic in [Stored, Rounded] {
+            for arithmetic in [Stored, Rounded, Fused] {
                 let want: Vec<f32> = narrow
                     .iter()
                     .flat_map(|row| {
                         match (direction, arithmetic) {
-                            (Forward, Stored) => cpu.matvec(&wide(row)),
+                            (Forward, Stored | Fused) => cpu.matvec(&wide(row)),
                             (Forward, Rounded) => cpu.matvec_rounded(row),
-                            (Transposed, Stored) => cpu.vecmat(&wide(row)),
+                            (Transposed, Stored | Fused) => cpu.vecmat(&wide(row)),
                             (Transposed, Rounded) => cpu.vecmat_rounded(row),
                         }
                         .unwrap()
@@ -422,6 +422,100 @@ fn products_agree_with_the_cpu() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Each row as if it were alone, however many there are, for matrices with both ways of adding the terms, and all widths of values.
+#[test]
+fn fused_products_are_the_same_for_any_number_of_rows() {
+    let backend = Backend::new().unwrap();
+    let mut random = 7_u32;
+    let mut next = move || {
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        random >> 8
+    };
+    for (bits, group, shape, dtype) in [
+        (4, 64, [24, 512], DType::BF16),
+        (4, 64, [8, 256], DType::BF16),
+        (4, 32, [16, 768], DType::F32),
+        (4, 64, [9, 256], DType::BF16),
+        (4, 64, [8, 320], DType::BF16),
+        (4, 64, [8, 64], DType::F32),
+        (2, 64, [8, 256], DType::BF16),
+        (1, 32, [3, 64], DType::BF16),
+        (1, 128, [8, 256], DType::F32),
+        (8, 32, [40, 256], DType::BF16),
+    ] {
+        let params = AffineParams::new(bits, group).unwrap();
+        let [rows, cols] = shape;
+        let words = cols * usize::from(bits) / 32;
+        let weight: Vec<u8> = (0..rows * words)
+            .flat_map(|_| (next() << 8 | next() & 0xff).to_le_bytes())
+            .collect();
+        let mut values = |count: usize, scale: f32| -> Vec<u8> {
+            let mut value =
+                || scale * (f32::from(u16::try_from(next() & 0xfff).unwrap()) / 2048.0 - 1.0);
+            let values = (0..count).map(|_| value());
+            match dtype {
+                DType::F32 => values.flat_map(f32::to_le_bytes).collect(),
+                _ => values
+                    .flat_map(|v| half::bf16::from_f32(v).to_le_bytes())
+                    .collect(),
+            }
+        };
+        let groups = rows * cols / group;
+        let (scales, biases) = (values(groups, 0.02), values(groups, 0.3));
+        let weight_desc = TensorDesc::new(DType::U32, [rows, words]);
+        let tensors = AffineTensors::Quantized {
+            shape,
+            weight: TensorView::new(weight_desc, &weight).unwrap(),
+            scales: view(dtype, [rows, cols / group], &scales),
+            biases: view(dtype, [rows, cols / group], &biases),
+            params,
+        };
+        let most = 9;
+        let x = values(most * cols, 1.5);
+        let width = cols * dtype.size_bytes();
+        let run = |count: usize, from: usize| {
+            let x = view(dtype, [count, cols], &x[from * width..][..count * width]);
+            product(&backend, &tensors, Forward, Fused, &x)
+        };
+        let alone: Vec<u8> = (0..most).flat_map(|row| run(1, row)).collect();
+        let out = rows * dtype.size_bytes();
+        for count in 1..=most {
+            for from in [0, most - count] {
+                let want = &alone[from * out..][..count * out];
+                assert_eq!(
+                    run(count, from),
+                    want,
+                    "{bits} bits, {shape:?}, {count} rows"
+                );
+            }
+        }
+        // As the CPU has it, but for the order of the terms.
+        let AffineTensors::Quantized {
+            weight,
+            scales,
+            biases,
+            ..
+        } = &tensors
+        else {
+            unreachable!()
+        };
+        let cpu = AffineWeight::new(weight, scales, biases, params).unwrap();
+        let wide: Vec<f32> = view(dtype, [most, cols], &x).to_f32s().unwrap();
+        let want: Vec<f32> = wide
+            .chunks_exact(cols)
+            .flat_map(|row| cpu.matvec(row).unwrap())
+            .collect();
+        let got = view(dtype, [most, rows], &alone).to_f32s().unwrap();
+        let largest = want.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        for (g, w) in got.iter().zip(&want) {
+            assert!(
+                (g - w).abs() <= largest / 128.0,
+                "{bits} bits, {shape:?}: {g} instead of {w}"
+            );
         }
     }
 }
@@ -444,6 +538,8 @@ fn unsupported_products_fail_and_record_nothing() {
         (&bf16, DType::F16, Stored),
         (&f32, DType::BF16, Stored),
         (&f32, DType::F32, Rounded),
+        (&bf16, DType::F32, Fused),
+        (&f32, DType::BF16, Fused),
     ] {
         let (wide, mut narrow) = (buffer(dtype, 512), buffer(dtype, 24));
         let got = Linear::<Affine>::matmul(

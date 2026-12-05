@@ -7,7 +7,8 @@ use rheon_core::{
     Result, TensorDesc, TensorView, WeightArithmetic, backend::DeviceBuffer as _,
 };
 use rheon_layers_base::{
-    Add, BiasedLinear, CopyRows, Embedding, ExactLinear, Linear, NormParams, RmsNorm, RmsNormOnce,
+    Add, BestTokens, BiasedLinear, Binary, CopyRows, DecideTokens, Elementwise, Embedding,
+    ExactLinear, Linear, NormParams, RmsNorm, RmsNormOnce, Unary,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -18,7 +19,7 @@ use rheon_quant_mlx::{Affine, AffineLayout, AffineTensors, AffineWeight};
 use crate::{
     Backend, Batch, Buffer, Command,
     element::{Element, decode},
-    math::{dot, inverse_rms, rms_norm},
+    math::{dot, inverse_rms, rms_norm, unary},
 };
 
 /// A matrix in host memory, in any format this backend reads.
@@ -91,7 +92,7 @@ impl Matrix {
                 .map(|row| dot(row, x))
                 .collect(),
             #[cfg(feature = "quant-mlx")]
-            (Values::Affine(weight), WeightArithmetic::Stored) => {
+            (Values::Affine(weight), WeightArithmetic::Stored | WeightArithmetic::Fused) => {
                 weight.matvec(x).expect("checked when encoded")
             }
             #[cfg(feature = "quant-mlx")]
@@ -124,7 +125,7 @@ impl Matrix {
                 out
             }
             #[cfg(feature = "quant-mlx")]
-            (Values::Affine(weight), WeightArithmetic::Stored) => {
+            (Values::Affine(weight), WeightArithmetic::Stored | WeightArithmetic::Fused) => {
                 weight.vecmat(x).expect("checked when encoded")
             }
             #[cfg(feature = "quant-mlx")]
@@ -211,6 +212,27 @@ pub enum Op {
         from: Vec<(Buffer, Range<usize>)>,
         out: Buffer,
     },
+    Picks(Picks),
+    Unary {
+        t: Element,
+        op: Unary,
+        x: Buffer,
+        out: Buffer,
+    },
+    Binary {
+        t: Element,
+        op: Binary,
+        a: Buffer,
+        b: Buffer,
+        out: Buffer,
+    },
+    ScaleRows {
+        t: Element,
+        width: usize,
+        scales: Buffer,
+        x: Buffer,
+        out: Buffer,
+    },
     Add {
         t: Element,
         a: Buffer,
@@ -234,6 +256,7 @@ pub enum Op {
 }
 
 impl Op {
+    #[expect(clippy::too_many_lines, reason = "one arm per command")]
     pub fn run(self) -> Result<()> {
         match self {
             Self::Product {
@@ -290,15 +313,17 @@ impl Op {
                 t.write(&out, &values)
             }
             Self::Copy { from, out } => copied(from, &out),
-            Self::Add { t, a, b, out } => {
-                let values: Vec<f32> = t
-                    .read(&a)
-                    .iter()
-                    .zip(t.read(&b))
-                    .map(|(a, b)| a + b)
-                    .collect();
-                t.write(&out, &values)
-            }
+            Self::Picks(picks) => picks.run(),
+            Self::Unary { t, op, x, out } => each(t, &x, &out, |v| unary(t, op, v)),
+            Self::Binary { t, op, a, b, out } => binary(t, op, [&a, &b], &out),
+            Self::ScaleRows {
+                t,
+                width,
+                scales,
+                x,
+                out,
+            } => scale_rows(t, width, [&scales, &x], &out),
+            Self::Add { t, a, b, out } => binary(t, Binary::Add, [&a, &b], &out),
             Self::RmsNorm {
                 t,
                 params,
@@ -623,6 +648,196 @@ impl CopyRows for Backend {
     }
 }
 
+/// Best tokens, a check's decision, and what follows from it.
+pub enum Picks {
+    Best(Best),
+    Decide(Decide),
+    RowAt(AddRowAt),
+}
+
+impl Picks {
+    fn run(self) -> Result<()> {
+        match self {
+            Self::Best(best) => best.run(),
+            Self::Decide(decide) => decide.run(),
+            Self::RowAt(copy) => copy.run(),
+        }
+    }
+}
+
+/// Each row's best token of `scores`, into `out`.
+pub struct Best {
+    t: Element,
+    width: usize,
+    scores: Buffer,
+    out: Buffer,
+}
+
+impl Best {
+    fn run(self) -> Result<()> {
+        let scores = self.t.read(&self.scores);
+        let rows = scores.chunks(self.width);
+        let best = rows.map(|row| rheon_core::best_token(row.iter().copied()));
+        self.out
+            .overwrite(&best.flat_map(u32::to_le_bytes).collect::<Vec<_>>())
+    }
+}
+
+/// A check's decision, from its picks and tokens.
+pub struct Decide {
+    picks: Buffer,
+    tokens: Buffer,
+    waited: bool,
+    records: [Buffer; 2],
+    after: Buffer,
+}
+
+impl Decide {
+    fn run(self) -> Result<()> {
+        let words = |buffer: &Buffer| decode(&buffer.lock(), u32::from_le_bytes);
+        let (picks, tokens) = (words(&self.picks), words(&self.tokens));
+        let decision = rheon_core::decide(&picks, &tokens);
+        let room = self.after.byte_len() / 4;
+        let after = rheon_core::tokens_after(&tokens, &decision, self.waited, room);
+        let record = decision.record(self.waited);
+        let record: Vec<_> = record.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for copy in &self.records {
+            copy.overwrite(&record)?;
+        }
+        self.after.overwrite(
+            &after
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+/// The sum of the row of each of `rows` whose index a word says.
+pub struct AddRowAt {
+    t: Element,
+    width: usize,
+    rows: [Buffer; 2],
+    index: Buffer,
+    at: usize,
+    out: Buffer,
+}
+
+impl AddRowAt {
+    fn run(self) -> Result<()> {
+        let word = self.index.lock()[self.at * 4..][..4].try_into();
+        let row = word.map_or(0, |word| u32::from_le_bytes(word) as usize);
+        let rows = self.rows[0].byte_len() / (self.width * self.t.dtype().size_bytes());
+        let row = if row < rows { row } else { 0 };
+        let values = row * self.width..(row + 1) * self.width;
+        let [a, b] = self
+            .rows
+            .map(|rows| self.t.read_part(&rows, values.clone()));
+        let sum: Vec<f32> = a.iter().zip(&b).map(|(a, b)| a + b).collect();
+        self.t.write(&self.out, &sum)
+    }
+}
+
+/// Whether a row of `width` bytes can be copied from `from` bytes by word `at` of `index` bytes: at least a whole row, and the word.
+fn rows_by_index(width: usize, from: usize, index: usize, at: usize) -> bool {
+    let word = at.checked_add(1).and_then(|words| words.checked_mul(4));
+    width > 0
+        && from >= width
+        && from.is_multiple_of(width)
+        && word.is_some_and(|word| word <= index)
+}
+
+impl DecideTokens for Backend {
+    fn decide(
+        &self,
+        batch: &mut Batch,
+        picks: &Buffer,
+        tokens: &Buffer,
+        waited: bool,
+        records: [&mut Buffer; 2],
+        after: &mut Buffer,
+    ) -> Result<()> {
+        let rows = TensorDesc::count_rows(DType::U32, 1, tokens.byte_len())?;
+        TensorDesc::new(DType::U32, [rows]).check_bytes(picks.byte_len())?;
+        for record in &records {
+            TensorDesc::new(DType::U32, [rheon_core::Decision::WORDS])
+                .check_bytes(record.byte_len())?;
+        }
+        let room = TensorDesc::count_rows(DType::U32, 1, after.byte_len())?;
+        if room < rows + usize::from(waited) {
+            return Err(Error::Shape(format!(
+                "room for {room} after a check of {rows}"
+            )));
+        }
+        batch.run(Command::Base(Op::Picks(Picks::Decide(Decide {
+            picks: picks.alias(),
+            tokens: tokens.alias(),
+            waited,
+            records: records.map(|record| record.alias()),
+            after: after.alias(),
+        }))));
+        Ok(())
+    }
+
+    fn read_decision(
+        &self,
+        record: &Buffer,
+        rows: usize,
+        waited: bool,
+    ) -> Result<rheon_core::Decision> {
+        rheon_core::Decision::read(&record.lock(), rows, waited)
+            .ok_or_else(|| Error::Shape("a decision that can't be read".into()))
+    }
+
+    fn add_row_at(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        width: usize,
+        rows: [&Buffer; 2],
+        (index, at): (&Buffer, usize),
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let bytes = TensorDesc::new(dtype, [width]).checked_byte_len();
+        let bytes = bytes.ok_or_else(|| Error::Shape(format!("a row of {width} values")))?;
+        let [a, b] = rows.map(Buffer::byte_len);
+        if a != b || !rows_by_index(bytes, a, index.byte_len(), at) || out.byte_len() != bytes {
+            return Err(Error::Shape(format!("a row of {width} values by index")));
+        }
+        batch.run(Command::Base(Op::Picks(Picks::RowAt(AddRowAt {
+            t: Element::new(dtype)?,
+            width,
+            rows: rows.map(Buffer::alias),
+            index: index.alias(),
+            at,
+            out: out.alias(),
+        }))));
+        Ok(())
+    }
+}
+
+impl BestTokens for Backend {
+    fn best_tokens(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        width: usize,
+        scores: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        let rows = t.rows(scores, width)?;
+        TensorDesc::new(DType::U32, [rows]).check_bytes(out.byte_len())?;
+        batch.run(Command::Base(Op::Picks(Picks::Best(Best {
+            t,
+            width,
+            scores: scores.alias(),
+            out: out.alias(),
+        }))));
+        Ok(())
+    }
+}
+
 impl Add for Backend {
     fn add(
         &self,
@@ -643,6 +858,108 @@ impl Add for Backend {
             out: out.alias(),
         }));
         Ok(())
+    }
+}
+
+impl Elementwise for Backend {
+    fn unary(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        op: Unary,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        same_size(t, &[x, out])?;
+        batch.run(Command::Base(Op::Unary {
+            t,
+            op,
+            x: x.alias(),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+
+    fn binary(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        op: Binary,
+        a: &Buffer,
+        b: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        same_size(t, &[a, b, out])?;
+        batch.run(Command::Base(Op::Binary {
+            t,
+            op,
+            a: a.alias(),
+            b: b.alias(),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+
+    fn scale_rows(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        width: usize,
+        scales: &Buffer,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        let rows = t.rows(x, width)?;
+        TensorDesc::new(dtype, [rows]).check_bytes(scales.byte_len())?;
+        same_size(t, &[x, out])?;
+        batch.run(Command::Base(Op::ScaleRows {
+            t,
+            width,
+            scales: scales.alias(),
+            x: x.alias(),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+}
+
+/// `out = T(f(x))` for each value.
+fn each(t: Element, x: &Buffer, out: &Buffer, f: impl Fn(f32) -> f32) -> Result<()> {
+    let values = t.read(x).into_iter().map(f);
+    t.write(out, &values.collect::<Vec<_>>())
+}
+
+/// `out = T(x · scales[r])` for each value of row `r` of `x`, `width` wide.
+fn scale_rows(t: Element, width: usize, [scales, x]: [&Buffer; 2], out: &Buffer) -> Result<()> {
+    let (scales, x) = (t.read(scales), t.read(x));
+    let rows = x.chunks_exact(width).zip(scales);
+    let values = rows.flat_map(|(row, s)| row.iter().map(move |v| v * s));
+    t.write(out, &values.collect::<Vec<_>>())
+}
+
+/// `out = T(op(a, b))` for each value.
+fn binary(t: Element, op: Binary, [a, b]: [&Buffer; 2], out: &Buffer) -> Result<()> {
+    let (a, b) = (t.read(a), t.read(b));
+    let values = a.iter().zip(&b).map(|(a, b)| match op {
+        Binary::Add => a + b,
+        Binary::Multiply => a * b,
+    });
+    t.write(out, &values.collect::<Vec<_>>())
+}
+
+/// Checks that `buffers` are as long as each other, in whole values of `t`.
+pub fn same_size(t: Element, buffers: &[&Buffer]) -> Result<()> {
+    let len = buffers[0].byte_len();
+    TensorDesc::count_rows(t.dtype(), 1, len)?;
+    match buffers.iter().find(|b| b.byte_len() != len) {
+        None => Ok(()),
+        Some(other) => Err(Error::Shape(format!(
+            "{len} and {} bytes",
+            other.byte_len()
+        ))),
     }
 }
 

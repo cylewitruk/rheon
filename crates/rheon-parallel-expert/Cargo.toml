@@ -1,0 +1,16 @@
+[package]
+name = "rheon-parallel-expert"
+description = "Expert parallelism for rheon: who runs which experts, the requests between ranks, the plan pass and the serving loop."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+rheon-layers-moe.workspace = true
+rheon-plan.workspace = true
+rheon-transport.workspace = true
+
+[lints]
+workspace = true

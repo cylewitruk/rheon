@@ -11,7 +11,7 @@ use rheon_decoder::{
 use rheon_layers_attn::{Attend, AttendParams, Rotate, sources::All};
 use rheon_layers_base::{BiasedLinear, CopyRows, Embedding, Linear, Loader, load::check_matrix};
 use rheon_layers_ffn::{FeedForward, SwigluParams, SwigluWeights};
-use rheon_layers_residual::{Plain, PlainParams, PlainWeights};
+use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
 use rheon_mixers::{Attention, AttentionParams, AttentionWeights, Grouped, GroupedWeights, Mixer};
 
 use crate::Config;
@@ -39,6 +39,10 @@ impl<Q: QuantFormat> Model for LlamaModel<Q> {
             layout.push(Work::Feed(()));
         }
         Ok(layout)
+    }
+
+    fn ends(config: &Config) -> &[u32] {
+        &config.ends
     }
 }
 
@@ -93,6 +97,7 @@ where
                 let work = Work::Feed(feed(&loader, c, dtype, &format!("{name}.mlp"))?);
                 ("post_attention_layernorm", work)
             }
+            Work::Experts(..) => return Err(Error::Unsupported("a Llama with experts")),
         };
         let shortcut = PlainWeights {
             norm: loader.tensor(&format!("{name}.{norm}.weight"), &[c.hidden])?,
@@ -107,6 +112,7 @@ where
             dtype,
             hidden: c.hidden,
             norm_eps: c.norm_eps,
+            rounding: NormRounding::Twice,
         },
         norm: loader.tensor("model.norm.weight", &[c.hidden])?,
         ends: (

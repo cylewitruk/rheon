@@ -3,7 +3,7 @@
 use rheon_arch_glm5::{Choices, Config, ExpertLimits, ProductLimits};
 use rheon_core::{
     Profile, RecordArithmetic,
-    WeightArithmetic::{self, Rounded, Stored},
+    WeightArithmetic::{self, Fused, Rounded, Stored},
     ir::StepShape,
 };
 use rheon_layers_attn::LatentArithmetic;
@@ -88,6 +88,27 @@ fn expert_limits_all_have_to_be_reached() {
         ..limits
     };
     assert_eq!([15, 16].map(|n| limits.experts(n, 1)), [Stored, Rounded]);
+}
+
+/// Forward products, whatever the number of rows. Heads' maps have kernels of their own.
+#[test]
+fn native_products_are_fused() {
+    let mut config = config(limits()).with_profile(Profile::Native);
+    config.limits = None;
+    for shape in [prompt(1), prompt(500), StepShape::Decode { sequences: 2 }] {
+        let choices = Choices::new(&config, shape);
+        let latent = choices.latent(1536);
+        assert_eq!([latent.keys, latent.values, latent.gate], [Stored; 3]);
+        let others = [latent.q_a, latent.q_b, latent.kv_a, latent.o];
+        assert_eq!(others, [Fused; 4]);
+        assert_eq!([latent.query, latent.key, latent.weight], [Fused; 3]);
+        let delta = choices.delta(128, 100);
+        assert_eq!([delta.q, delta.k, delta.v, delta.o, delta.b], [Fused; 5]);
+        assert_eq!([delta.f_a, delta.f_b, delta.g_a, delta.g_b], [Fused; 4]);
+        assert_eq!(choices.feed_forward(1), swiglu([Fused; 3]));
+        assert_eq!(choices.experts(), swiglu([Fused; 3]));
+        assert_eq!(choices.head(), Stored);
+    }
 }
 
 #[test]

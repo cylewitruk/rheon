@@ -310,6 +310,20 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
     /// Reserves a step of `tokens` tokens for `sequence`. Fails with [`Error::Pinned`] while the sequence
     /// [is busy](Sequence::is_busy), and with [`Error::InvalidConfig`] once encoding has started.
     pub fn stage(&mut self, sequence: &mut Sequence<S, B>, tokens: usize) -> Result<()> {
+        self.stage_as(sequence, tokens, false)
+    }
+
+    /// The same for a step whose rows are checked, of which any first part may be [kept](SequenceState::stage_checked).
+    pub fn stage_checked(&mut self, sequence: &mut Sequence<S, B>, tokens: usize) -> Result<()> {
+        self.stage_as(sequence, tokens, true)
+    }
+
+    fn stage_as(
+        &mut self,
+        sequence: &mut Sequence<S, B>,
+        tokens: usize,
+        checked: bool,
+    ) -> Result<()> {
         if !matches!(self.state, StepState::Staging | StepState::Rejected) {
             return Err(Error::InvalidConfig(
                 "step membership is frozen once encoding starts".into(),
@@ -319,7 +333,18 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             return Err(Error::Pinned);
         }
         let guard = Release(Arc::clone(&sequence.inner));
-        let step = sequence.state.stage(tokens)?;
+        let step = if checked {
+            sequence.state.stage_checked(tokens)
+        } else {
+            sequence.state.stage(tokens)
+        };
+        let step = match step {
+            Ok(step) => step,
+            Err(error) => {
+                drop(guard);
+                return Err(error);
+            }
+        };
         self.staged.push(Staged {
             ids: S::buffers(&step),
             step,
@@ -698,7 +723,9 @@ fn check_shape<S: SequenceState, B: Backend>(
             staged.len() == sequences && staged.iter().all(|s| s.tokens == 1)
         }
         StepShape::Prefill { tokens } => matches!(staged, [s] if s.tokens == tokens),
-        StepShape::Verify { draft } => matches!(staged, [s] if s.tokens == draft),
+        StepShape::Verify { draft } => {
+            matches!(staged, [s] if draft.checked_add(1) == Some(s.tokens))
+        }
     };
     if fits {
         Ok(())
@@ -798,7 +825,8 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
     /// Waits for every segment. On success of all, publishes each sequence's first `accepted[i]` tokens and
     /// returns how each was committed. On any failure, discards every step and returns the first failure;
     /// committed state is unchanged. Fails with [`Error::Pinned`] if a step isn't
-    /// [settled](SequenceState::settled), and if one accepts tokens though no plan wrote its states. `sequences` and `accepted` follow staging order.
+    /// [settled](SequenceState::settled), and with [`Error::InvalidConfig`] if one accepts tokens though no plan wrote its states, or
+    /// another count than it [decided](SequenceState::accepts). `sequences` and `accepted` follow staging order.
     pub fn finish(
         mut self,
         sequences: &mut [&mut Sequence<S, B>],
@@ -839,6 +867,25 @@ impl<S: SequenceState, B: Backend> Submitted<S, B> {
             ));
         }
         outcome?;
+        // What the device decided counts, once everything has succeeded.
+        for (staged, _) in self
+            .staged
+            .iter_mut()
+            .zip(accepted)
+            .filter(|(_, n)| **n > 0)
+        {
+            S::settle(&mut staged.step)?;
+        }
+        if self
+            .staged
+            .iter()
+            .zip(accepted)
+            .any(|(s, &n)| !S::accepts(&s.step, n))
+        {
+            return Err(Error::InvalidConfig(
+                "another count of tokens than the step decided".into(),
+            ));
+        }
         let mut steps = self.staged.iter().zip(accepted);
         if !steps.all(|(s, &n)| S::settled(&s.step, n)) {
             return Err(Error::Pinned);

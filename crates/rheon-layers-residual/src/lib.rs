@@ -9,6 +9,7 @@
 use std::fmt;
 
 use rheon_core::{Backend, Batch as _, DType, DeviceBuffer, Error, Result, TensorDesc, ir::Mix};
+pub use rheon_layers_base::NormRounding;
 
 /// A kind of residual.
 pub trait ResidualKind: 'static {
@@ -57,6 +58,8 @@ pub struct PlainParams {
     pub hidden: usize,
     /// Epsilon of the norms.
     pub norm_eps: f32,
+    /// Where the norms round.
+    pub rounding: NormRounding,
 }
 
 impl Streams for PlainParams {

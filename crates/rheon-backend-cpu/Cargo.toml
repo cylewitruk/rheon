@@ -52,12 +52,20 @@ name = "attention"
 required-features = ["attn", "ssm"]
 
 [[test]]
+name = "gated"
+required-features = ["attn", "ssm"]
+
+[[test]]
 name = "steps"
 required-features = ["attn"]
 
 [[test]]
 name = "arithmetic"
 required-features = ["attn", "quant-mlx", "ssm"]
+
+[[test]]
+name = "load"
+required-features = ["quant-mlx"]
 
 [[test]]
 name = "affine"

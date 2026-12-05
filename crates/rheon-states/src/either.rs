@@ -44,6 +44,23 @@ impl<B: Backend, A: State<B>, C: State<B>> State<B> for Either<A, C> {
         }
     }
 
+    fn stage_checked(
+        backend: &B,
+        params: &Self::Params,
+        kept: &Self::Kept,
+        at: Place,
+    ) -> Result<Self::Step> {
+        match (params, kept) {
+            (Or::First(p), Or::First(kept)) => {
+                A::stage_checked(backend, p, kept, at).map(Or::First)
+            }
+            (Or::Second(p), Or::Second(kept)) => {
+                C::stage_checked(backend, p, kept, at).map(Or::Second)
+            }
+            _ => unreachable!("{MIXED}"),
+        }
+    }
+
     fn buffers(step: &Self::Step) -> Vec<&B::Buffer> {
         match step {
             Or::First(step) => A::buffers(step),

@@ -1,0 +1,20 @@
+[package]
+name = "rheon-experts-ssd"
+description = "Reads experts' records for rheon straight from a checkpoint's files, past the system's cache, from one copy or several."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc.workspace = true
+rheon-core.workspace = true
+rheon-experts.workspace = true
+rheon-weights-safetensors.workspace = true
+
+[dev-dependencies]
+rheon-backend-cpu.workspace = true
+rheon-quant-mlx.workspace = true
+
+[lints]
+workspace = true

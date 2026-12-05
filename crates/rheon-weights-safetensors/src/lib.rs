@@ -7,13 +7,14 @@
 //! repacked weights.
 //!
 //! Reading copies the file and is safe. Mapping avoids the copy but is `unsafe`, because nothing stops another
-//! process from changing a mapped file.
+//! process from changing a mapped file. [`Places`] reads the headers alone, for readers that read the files themselves.
 
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap, btree_map},
     fmt,
     fs::{self, File},
+    io::Read as _,
     marker::PhantomData,
     ops::Range,
     path::{Component, Path},
@@ -44,7 +45,7 @@ pub struct Safetensors<S> {
     metadata: BTreeMap<String, String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Entry {
     desc: TensorDesc,
     /// Byte range within the whole file.
@@ -77,13 +78,9 @@ impl Safetensors<Mmap> {
 impl<S: AsRef<[u8]>> Safetensors<S> {
     /// Parses and validates the safetensors bytes in `storage`.
     pub fn parse(storage: S) -> Result<Self> {
-        let (header, data_start, data_len) = parse_header(storage.as_ref())?;
-        let mut tensors = BTreeMap::new();
-        for (name, info) in header.tensors {
-            let entry = parse_entry(&name, &info, data_start, data_len)?;
-            tensors.insert(name, entry);
-        }
-        check_coverage(&tensors, data_start, data_len)?;
+        let bytes = storage.as_ref();
+        let (header, data_start, data_len) = parse_header(bytes, bytes.len())?;
+        let tensors = entries(header.tensors, data_start, data_len)?;
         Ok(Self {
             storage,
             tensors,
@@ -164,40 +161,9 @@ impl Checkpoint<Mmap> {
 
 impl<S: AsRef<[u8]>> Checkpoint<S> {
     fn open_with(dir: &Path, open: impl Fn(&Path) -> Result<Safetensors<S>>) -> Result<Self> {
-        let index_path = dir.join(INDEX_FILE);
-        let index = if index_path.exists() {
-            Some(read_index(&index_path)?)
-        } else {
-            None
-        };
-        let mut files: Vec<String> = match &index {
-            Some(index) => index.values().cloned().collect(),
-            None => shards_in(dir)?,
-        };
-        files.sort();
-        files.dedup();
-
-        let mut shards = Vec::with_capacity(files.len());
-        let mut by_name: HashMap<String, usize> = HashMap::new();
-        for (i, file) in files.iter().enumerate() {
-            let shard = open(&dir.join(file))?;
-            for name in shard.names() {
-                if let Some(other) = by_name.insert(name.to_owned(), i) {
-                    return Err(Error::InvalidConfig(format!(
-                        "tensor {name} is in both {} and {file}",
-                        files[other]
-                    )));
-                }
-            }
-            shards.push(shard);
-        }
-        for (name, file) in index.iter().flatten() {
-            if by_name.get(name).map(|&i| &files[i]) != Some(file) {
-                return Err(Error::InvalidConfig(format!(
-                    "{INDEX_FILE} puts {name} in {file}, but it isn't there"
-                )));
-            }
-        }
+        let Directory {
+            shards, by_name, ..
+        } = Directory::open(dir, open)?;
         Ok(Self { shards, by_name })
     }
 
@@ -219,6 +185,177 @@ impl<S: AsRef<[u8]>> Checkpoint<S> {
     /// Whether the checkpoint holds no tensors.
     pub fn is_empty(&self) -> bool {
         self.by_name.is_empty()
+    }
+}
+
+/// Where each tensor of a model directory is, read from its shards' headers alone, for readers that read the files themselves.
+/// The shards, and the checks of each header and of the index, are as [`Checkpoint`]'s.
+#[derive(Debug, PartialEq)]
+pub struct Places(Directory<ShardPlaces>);
+
+/// The tensors of one shard, and its length in bytes.
+#[derive(Debug, PartialEq)]
+struct ShardPlaces {
+    len: u64,
+    tensors: BTreeMap<String, Entry>,
+}
+
+/// Where one tensor is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place<'a> {
+    /// Its shard, of [`Places::files`].
+    pub file: usize,
+    /// Element type and shape.
+    pub desc: &'a TensorDesc,
+    /// Its bytes within the shard's file.
+    pub range: Range<u64>,
+}
+
+impl Places {
+    /// Reads the headers of the shards in `dir`.
+    pub fn read(dir: &Path) -> Result<Self> {
+        Self::open(dir).map(|(places, _)| places)
+    }
+
+    /// The same, with the shards' files, open, in the order of [`files`](Self::files): those whose headers were read, for reading
+    /// their tensors from.
+    pub fn open(dir: &Path) -> Result<(Self, Vec<File>)> {
+        let Directory {
+            files,
+            shards,
+            by_name,
+        } = Directory::open(dir, read_places)?;
+        let (shards, open) = shards
+            .into_iter()
+            .map(|Opened(shard, file)| (shard, file))
+            .unzip();
+        let places = Directory {
+            files,
+            shards,
+            by_name,
+        };
+        Ok((Self(places), open))
+    }
+
+    /// The shards' file names, in `dir`.
+    pub fn files(&self) -> &[String] {
+        &self.0.files
+    }
+
+    /// Where the tensor named `name` is, if present.
+    pub fn get(&self, name: &str) -> Option<Place<'_>> {
+        let file = *self.0.by_name.get(name)?;
+        let entry = self.0.shards[file].tensors.get(name)?;
+        let range = entry.range.start as u64..entry.range.end as u64;
+        Some(Place {
+            file,
+            desc: &entry.desc,
+            range,
+        })
+    }
+}
+
+/// A shard's places, and its file, open.
+struct Opened(ShardPlaces, File);
+
+impl Named for Opened {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.names()
+    }
+}
+
+/// The header of the safetensors file at `path`, read alone, and the file.
+fn read_places(path: &Path) -> Result<Opened> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut prefix = [0; 8];
+    file.read_exact(&mut prefix)?;
+    let header = u64::from_le_bytes(prefix);
+    let fits = usize::try_from(header)
+        .ok()
+        .filter(|&n| n <= MAX_HEADER && 8 + header <= len);
+    let header = fits.ok_or_else(|| {
+        let past = "safetensors header is too large, or runs past the end of the file";
+        in_file(path, Error::InvalidConfig(past.into()))
+    })?;
+    let mut bytes = vec![0; 8 + header];
+    bytes[..8].copy_from_slice(&prefix);
+    file.read_exact(&mut bytes[8..])?;
+    let parsed = usize::try_from(len)
+        .map_err(|_| Error::InvalidConfig("safetensors file is too large".into()))
+        .and_then(|len| parse_header(&bytes, len))
+        .and_then(|(header, data_start, data_len)| entries(header.tensors, data_start, data_len));
+    let tensors = parsed.map_err(|e| in_file(path, e))?;
+    Ok(Opened(ShardPlaces { len, tensors }, file))
+}
+
+/// The shards of a model directory, their file names, and the shard of each tensor.
+#[derive(Debug, PartialEq)]
+struct Directory<T> {
+    files: Vec<String>,
+    shards: Vec<T>,
+    by_name: HashMap<String, usize>,
+}
+
+/// A shard's tensor names.
+trait Named {
+    fn names(&self) -> impl Iterator<Item = &str>;
+}
+
+impl<S: AsRef<[u8]>> Named for Safetensors<S> {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+}
+
+impl Named for ShardPlaces {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+}
+
+impl<T: Named> Directory<T> {
+    /// Opens each shard in `dir` with `open`, and finds each tensor in one.
+    fn open(dir: &Path, open: impl Fn(&Path) -> Result<T>) -> Result<Self> {
+        let index_path = dir.join(INDEX_FILE);
+        let index = if index_path.exists() {
+            Some(read_index(&index_path)?)
+        } else {
+            None
+        };
+        let mut files: Vec<String> = match &index {
+            Some(index) => index.values().cloned().collect(),
+            None => shards_in(dir)?,
+        };
+        files.sort();
+        files.dedup();
+
+        let shards = (files.iter())
+            .map(|file| open(&dir.join(file)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut by_name: HashMap<String, usize> = HashMap::new();
+        for (i, shard) in shards.iter().enumerate() {
+            for name in shard.names() {
+                if let Some(other) = by_name.insert(name.to_owned(), i) {
+                    return Err(Error::InvalidConfig(format!(
+                        "tensor {name} is in both {} and {}",
+                        files[other], files[i]
+                    )));
+                }
+            }
+        }
+        for (name, file) in index.iter().flatten() {
+            if by_name.get(name).map(|&i| &files[i]) != Some(file) {
+                return Err(Error::InvalidConfig(format!(
+                    "{INDEX_FILE} puts {name} in {file}, but it isn't there"
+                )));
+            }
+        }
+        Ok(Self {
+            files,
+            shards,
+            by_name,
+        })
     }
 }
 
@@ -396,8 +533,9 @@ impl<'de> Deserialize<'de> for Header {
     }
 }
 
-/// Parses the header of the file `bytes`. Returns it with the offset and length of the data that follows.
-fn parse_header(bytes: &[u8]) -> Result<(Header, usize, usize)> {
+/// Parses the header at the start of `bytes`, of a file of `file_len` bytes. Returns it with the offset and length of the data that
+/// follows.
+fn parse_header(bytes: &[u8], file_len: usize) -> Result<(Header, usize, usize)> {
     let invalid = |what: &str| Error::InvalidConfig(format!("safetensors {what}"));
     let (len, rest) = bytes
         .split_first_chunk::<8>()
@@ -406,14 +544,29 @@ fn parse_header(bytes: &[u8]) -> Result<(Header, usize, usize)> {
         .ok()
         .filter(|&len| len <= MAX_HEADER)
         .ok_or_else(|| invalid("header is too large"))?;
-    let (header, data) = rest
-        .split_at_checked(len)
-        .ok_or_else(|| invalid("header runs past the end of the file"))?;
+    let past = || invalid("header runs past the end of the file");
+    let header = rest.get(..len).ok_or_else(past)?;
+    let data_len = file_len.checked_sub(8 + len).ok_or_else(past)?;
     if header.first() != Some(&b'{') {
         return Err(invalid("header doesn't start with {"));
     }
     let header = serde_json::from_slice(header).map_err(json)?;
-    Ok((header, 8 + len, data.len()))
+    Ok((header, 8 + len, data_len))
+}
+
+/// The entries of `tensors`, checked, whose data starts at `data_start` and has `data_len` bytes.
+fn entries(
+    tensors: BTreeMap<String, TensorInfo>,
+    data_start: usize,
+    data_len: usize,
+) -> Result<BTreeMap<String, Entry>> {
+    let mut entries = BTreeMap::new();
+    for (name, info) in tensors {
+        let entry = parse_entry(&name, &info, data_start, data_len)?;
+        entries.insert(name, entry);
+    }
+    check_coverage(&entries, data_start, data_len)?;
+    Ok(entries)
 }
 
 fn parse_entry(name: &str, info: &TensorInfo, data_start: usize, data_len: usize) -> Result<Entry> {

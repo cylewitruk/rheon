@@ -11,7 +11,9 @@ use rheon_core::{
     Queue as _, TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
-use rheon_layers_base::{Add as _, Embedding, Linear, NormParams, RmsNorm as _};
+use rheon_layers_base::{
+    Add as _, BestTokens as _, DecideTokens as _, Embedding, Linear, NormParams, RmsNorm as _,
+};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
 use rows::{desc, floats, pattern, run, same, view};
@@ -563,4 +565,251 @@ fn operations_check_their_types_and_sizes() {
     // Nothing was recorded.
     assert!(!a.in_use() && !out.in_use() && !ids.in_use());
     queue.commit(batch).wait_host().unwrap();
+}
+
+/// Each row's best token on the GPU is the reference's: ties to the lowest index, a NaN anywhere marked, in rows of any width.
+#[test]
+fn best_tokens_equal_the_reference() {
+    let backend = Backend::new().unwrap();
+    for width in [1, 5, 33, 1000, 154_880] {
+        let rows = 6;
+        // Values that tie often, a row of one value, a row with a NaN, and one of minus infinity.
+        let mut values: Vec<f32> = (0..rows * width)
+            .map(|i| f32::from(u8::try_from((i * 7919) % 13).unwrap()) - 6.0)
+            .collect();
+        values[width..2 * width].fill(1.5);
+        values[2 * width + width / 2] = f32::NAN;
+        values[3 * width..4 * width].fill(f32::NEG_INFINITY);
+        // A row whose best is in its last column alone, and one with a pair that only ties once rounded to bf16.
+        values[4 * width..].fill(-8.0);
+        values[5 * width - 1] = 9.0;
+        if width > 2 {
+            values[5 * width] = 10.0;
+            values[5 * width + 1] = 10.0 + 1.0 / 1024.0;
+        }
+        for dtype in [DType::F32, DType::BF16] {
+            let bytes: Vec<u8> = match dtype {
+                DType::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                _ => values
+                    .iter()
+                    .flat_map(|v| bf16::from_f32(*v).to_le_bytes())
+                    .collect(),
+            };
+            let scores = backend.upload(&view(dtype, rows, &bytes)).unwrap();
+            let got = run(&backend, &desc(DType::U32, rows, 1), 0xee, |batch, out| {
+                backend.best_tokens(batch, dtype, width, &scores, out)
+            });
+            let got: Vec<u32> = got
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect();
+            // What is stored: rounded to bf16 where it is that.
+            let stored: Vec<f32> = match dtype {
+                DType::F32 => values.clone(),
+                _ => values.iter().map(|v| bf16::from_f32(*v).to_f32()).collect(),
+            };
+            let want: Vec<u32> = stored
+                .chunks(width)
+                .map(|row| rheon_core::best_token(row.iter().copied()))
+                .collect();
+            assert_eq!(got, want, "{width} {dtype:?}");
+        }
+    }
+}
+
+/// A check decided on the GPU is the reference's decision, with the tokens after the pairs and the record; the pair it names is copied
+/// by that index; one past the rows copies the first.
+#[test]
+fn decisions_equal_the_reference() {
+    let backend = Backend::new().unwrap();
+    let words =
+        |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let read = |bytes: Vec<u8>| -> Vec<u32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect()
+    };
+    let nan = rheon_core::NOT_A_NUMBER;
+    let cases: [(&[u32], &[u32]); 5] = [
+        (&[7, 9], &[3, 7]),
+        (&[8, 9], &[3, 7]),
+        (&[7, 9, 4], &[3, 7, 9]),
+        (&[nan, 9], &[3, 7]),
+        (&[8, nan], &[3, 7]),
+    ];
+    for (picks, tokens) in cases {
+        for waited in [false, true] {
+            let room = tokens.len() + usize::from(waited);
+            let up = |values: &[u32]| {
+                backend
+                    .upload(&view(DType::U32, values.len(), &words(values)))
+                    .unwrap()
+            };
+            let (picks_on, tokens_on) = (up(picks), up(tokens));
+            let mut record = backend.alloc(&desc(DType::U32, 4, 1)).unwrap();
+            let mut copy = backend.alloc(&desc(DType::U32, 4, 1)).unwrap();
+            let after = run(
+                &backend,
+                &desc(DType::U32, room, 1),
+                0xee,
+                |batch, after| {
+                    let records = [&mut record, &mut copy];
+                    backend.decide(batch, &picks_on, &tokens_on, waited, records, after)
+                },
+            );
+            let decision = rheon_core::decide(picks, tokens);
+            assert_eq!(
+                read(after),
+                rheon_core::tokens_after(tokens, &decision, waited, room),
+                "{picks:?} {tokens:?} {waited}"
+            );
+            for record in [&record, &copy] {
+                assert_eq!(
+                    read(record.to_bytes()),
+                    decision.record(waited),
+                    "{picks:?} {tokens:?} {waited}"
+                );
+            }
+            assert_eq!(
+                backend
+                    .read_decision(&record, tokens.len(), waited)
+                    .unwrap(),
+                decision
+            );
+        }
+    }
+}
+
+/// The chosen row is summed as `add` sums, read where it is.
+#[test]
+fn rows_by_index_are_added_in_place() {
+    let backend = Backend::new().unwrap();
+    let words =
+        |values: &[u32]| -> Vec<u8> { values.iter().flat_map(|w| w.to_le_bytes()).collect() };
+    let up = |values: &[f32]| {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        backend.upload(&view(DType::F32, 3, &bytes)).unwrap()
+    };
+    let (a, b) = (
+        up(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        up(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]),
+    );
+    for (at, want) in [(1, [33.0, 44.0]), (2, [55.0, 66.0]), (3, [11.0, 22.0])] {
+        let index = backend
+            .upload(&view(DType::U32, 2, &words(&[9, at])))
+            .unwrap();
+        let got = run(&backend, &desc(DType::F32, 1, 2), 0xee, |batch, out| {
+            backend.add_row_at(batch, DType::F32, 2, [&a, &b], (&index, 1), out)
+        });
+        assert_eq!(floats(DType::F32, &got), want);
+    }
+    // Nothing to add, rows unlike, or no word to say where, is refused before anything is recorded.
+    let index = backend.upload(&view(DType::U32, 1, &words(&[0]))).unwrap();
+    let mut out = backend.alloc(&desc(DType::F32, 1, 2)).unwrap();
+    let empty = backend.alloc(&desc(DType::F32, 0, 2)).unwrap();
+    let short = backend.alloc(&desc(DType::F32, 2, 2)).unwrap();
+    let mut batch = backend.new_queue().unwrap().batch();
+    for (rows, at) in [
+        ([&empty, &empty], 0),
+        ([&a, &short], 0),
+        ([&a, &b], usize::MAX),
+        ([&a, &b], 1),
+    ] {
+        assert!(
+            backend
+                .add_row_at(&mut batch, DType::F32, 2, rows, (&index, at), &mut out)
+                .is_err()
+        );
+    }
+    // A row too wide for its bytes to be counted.
+    let one = backend.alloc(&desc(DType::F32, 1, 1)).unwrap();
+    let mut out = backend.alloc(&desc(DType::F32, 1, 1)).unwrap();
+    let wide = usize::MAX / 4 + 2;
+    let got = backend.add_row_at(
+        &mut batch,
+        DType::F32,
+        wide,
+        [&one, &one],
+        (&index, 0),
+        &mut out,
+    );
+    assert_matches!(got, Err(Error::Shape(_)));
+}
+
+/// Tokens that the GPU wrote are embedded as checked tokens are; one out of range fails the batch.
+#[test]
+fn written_tokens_are_checked_on_the_gpu() {
+    let backend = Backend::new().unwrap();
+    let values: Vec<f32> = (0..12)
+        .map(|i| f32::from(u8::try_from(i).unwrap()))
+        .collect();
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let matrix = DenseMatrix::new(view(DType::F32, 3, &bytes)).unwrap();
+    let matrix = Linear::<Dense>::matrix(&backend, &matrix).unwrap();
+    let embed = |ids: &[u32], written: bool| {
+        let ids = tokens(&backend, ids);
+        let queue = backend.new_queue().unwrap();
+        let mut out = backend.alloc(&desc(DType::F32, 2, 4)).unwrap();
+        let mut batch = queue.batch();
+        if written {
+            Embedding::<Dense>::embed_written(
+                &backend,
+                &mut batch,
+                DType::F32,
+                &matrix,
+                &ids,
+                &mut out,
+            )
+            .unwrap();
+        } else {
+            Embedding::<Dense>::embed(&backend, &mut batch, DType::F32, &matrix, &ids, &mut out)
+                .unwrap();
+        }
+        queue.commit(batch).wait_host().map(|()| out.to_bytes())
+    };
+    assert_eq!(
+        embed(&[2, 0], true).unwrap(),
+        embed(&[2, 0], false).unwrap()
+    );
+    assert_matches!(embed(&[2, 3], true), Err(_));
+}
+
+#[test]
+fn written_tokens_are_checked_by_quantized_embeddings() {
+    let backend = Backend::new().unwrap();
+    let file = open();
+    let matrix = quantized(&file, "embed.4.64.bf16", 4, 64);
+    let matrix = Linear::<Affine>::matrix(&backend, &matrix).unwrap();
+    let embed = |ids: &[u32], written: bool| {
+        let ids = tokens(&backend, ids);
+        let queue = backend.new_queue().unwrap();
+        let mut out = backend.alloc(&desc(DType::BF16, 2, 128)).unwrap();
+        let mut batch = queue.batch();
+        if written {
+            Embedding::<Affine>::embed_written(
+                &backend,
+                &mut batch,
+                DType::BF16,
+                &matrix,
+                &ids,
+                &mut out,
+            )
+        } else {
+            Embedding::<Affine>::embed(&backend, &mut batch, DType::BF16, &matrix, &ids, &mut out)
+        }
+        .unwrap();
+        queue.commit(batch).wait_host().map(|()| out.to_bytes())
+    };
+    assert_eq!(
+        embed(&[23, 0], true).unwrap(),
+        embed(&[23, 0], false).unwrap()
+    );
+    for bad in [24, u32::MAX] {
+        assert_matches!(embed(&[3, bad], true), Err(Error::Upstream(_)), "{bad}");
+    }
 }

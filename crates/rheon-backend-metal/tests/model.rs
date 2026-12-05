@@ -70,7 +70,9 @@ fn logits_agree_with_the_cpus() {
             for (range, draft) in pieces.into_iter().chain(decoded) {
                 let piece = &tokens[range.clone()];
                 let shape = if draft {
-                    StepShape::Verify { draft: piece.len() }
+                    StepShape::Verify {
+                        draft: piece.len() - 1,
+                    }
                 } else {
                     made::shape(piece.len())
                 };
@@ -87,6 +89,94 @@ fn logits_agree_with_the_cpus() {
                 }
             }
         }
+    }
+}
+
+/// The layer that guesses gives what it gives on the CPU: after a prompt in two chunks, a check that keeps part of its rows, and
+/// decoded tokens.
+#[test]
+fn guesses_agree_with_the_cpus() {
+    for (dtype, format) in KINDS {
+        for profile in [Replay, Native] {
+            let made = Made::new(dtype, format);
+            let config = || made::drafting(dtype).with_profile(profile);
+            let gpu = Arc::new(Backend::new().unwrap());
+            let metal = Engine::on_demand(gpu, config(), &made, 12).with_drafts(&made);
+            let cpu = Engine::on_demand(Arc::new(Cpu::new()), config(), &made, 12);
+            let cpu = cpu.with_drafts(&made);
+            let tokens = tokens(24);
+            let (mut got, mut want) = (metal.start(), cpu.start());
+            let part = if dtype == DType::F32 {
+                1e-4
+            } else {
+                1.0 / 16.0
+            };
+            let steps = [
+                (&tokens[..9], 9, None),
+                (&tokens[9..20], 11, None),
+                (&tokens[20..23], 2, Some(5)),
+                (&[5][..], 1, Some(tokens[23])),
+                (&tokens[23..], 1, Some(3)),
+            ];
+            for (at, (piece, kept, next)) in steps.into_iter().enumerate() {
+                let name = format!("{dtype:?}, {format:?}, {profile:?}, step {at}");
+                let got = metal.guess(&mut got, piece, kept, next).unwrap();
+                let want = cpu.guess(&mut want, piece, kept, next).unwrap();
+                assert_eq!(got.guess.is_some(), next.is_some(), "{name}");
+                let both = [(got.logits, want.logits)]
+                    .into_iter()
+                    .chain(got.guess.zip(want.guess));
+                for (got, want) in both {
+                    let (got, want) = (floats(dtype, &got), floats(dtype, &want));
+                    assert!(want.iter().all(|v| v.is_finite()), "{name}");
+                    assert!(!want.is_empty() && got.len() == want.len(), "{name}");
+                    for (got, want) in got.chunks(VOCAB).zip(want.chunks(VOCAB)) {
+                        near(&name, got, want, part);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A check that the GPU decides keeps what the host would from the same picks: the same decision and guess, and the same next step,
+/// to the byte.
+#[test]
+fn checks_decided_on_the_gpu_keep_what_the_host_would() {
+    for (dtype, format) in KINDS {
+        let made = Made::new(dtype, format);
+        let gpu = Arc::new(Backend::new().unwrap());
+        let metal = Engine::on_demand(gpu, made::drafting(dtype), &made, 12).with_drafts(&made);
+        let tokens = tokens(24);
+        let (mut device, mut host) = (metal.start(), metal.start());
+        for sequence in [&mut device, &mut host] {
+            metal.guess(sequence, &tokens[..9], 9, None).unwrap();
+            metal.guess(sequence, &tokens[9..20], 11, None).unwrap();
+            metal
+                .guess(sequence, &tokens[20..21], 1, Some(tokens[21]))
+                .unwrap();
+        }
+        let check = [tokens[21], tokens[22]];
+        let (decision, guess) = metal.check_on_device(&mut device, &check).unwrap();
+        let ran = metal
+            .guess(&mut host, &check, decision.kept, Some(decision.next))
+            .unwrap();
+        let best = |bytes: &[u8]| -> Vec<u32> {
+            floats(dtype, bytes)
+                .chunks(VOCAB)
+                .map(|row| rheon_core::best_token(row.iter().copied()))
+                .collect()
+        };
+        let name = format!("{dtype:?}, {format:?}");
+        assert_eq!(
+            decision,
+            rheon_core::decide(&best(&ran.logits), &check),
+            "{name}"
+        );
+        assert_eq!(guess, best(&ran.guess.unwrap()), "{name}");
+        let after = |sequence: &mut _| metal.guess(sequence, &[decision.next], 1, Some(3)).unwrap();
+        let (got, want) = (after(&mut device), after(&mut host));
+        assert_eq!((got.logits, got.guess), (want.logits, want.guess), "{name}");
     }
 }
 
@@ -167,21 +257,25 @@ fn drafts_forks_and_checkpoints_change_nothing() {
         let first = model.decode(&mut plain, &tokens[..9]);
         let rest = model.decode(&mut plain, &tokens[9..]);
 
-        let mut draft = model.start();
-        assert!(model.decode(&mut draft, &tokens[..9]) == first);
-        let checkpoint = draft.checkpoint();
-        let shape = StepShape::Verify { draft: 3 };
-        let ran = model
-            .step(shape, &mut [&mut draft], &[&tokens[9..]], &[2])
-            .unwrap();
-        assert!(ran.logits == rest, "{dtype:?}, {format:?}");
-        assert_eq!((ran.commits, draft.position()), (vec![Commit::Replay], 9));
-        draft.restore(checkpoint).unwrap();
-        // Another one goes on from the same rows, and completes a block that they began.
-        let mut fork = model.start();
-        fork.restore(draft.checkpoint()).unwrap();
-        model.decode(&mut fork, &[8, 8, 8, 1]);
-        assert!(model.decode(&mut draft, &tokens[9..]) == rest);
+        // A check of which each first part is kept: then the rest, one by one.
+        let row = rest.len() / 3;
+        for kept in 1..=3 {
+            let mut draft = model.start();
+            assert!(model.decode(&mut draft, &tokens[..9]) == first);
+            let shape = StepShape::Verify { draft: 2 };
+            let ran = model
+                .step(shape, &mut [&mut draft], &[&tokens[9..]], &[kept])
+                .unwrap();
+            assert!(ran.logits == rest, "{dtype:?}, {format:?}");
+            let commits = (ran.commits, draft.position());
+            assert_eq!(commits, (vec![Commit::Truncated], 9 + kept));
+            // Another one goes on from the same rows, and completes a block that they began.
+            let mut fork = model.start();
+            fork.restore(draft.checkpoint()).unwrap();
+            model.decode(&mut fork, &[8, 8, 8, 1]);
+            let later = model.decode(&mut draft, &tokens[9 + kept..]);
+            assert!(later == rest[kept * row..], "{dtype:?}, {format:?}, {kept}");
+        }
     }
 }
 
@@ -241,7 +335,7 @@ fn what_freed_memory_holds_changes_nothing() {
             spoil();
             logits.extend(model.decode(&mut sequence, &tokens[17..30]));
             // A step that is thrown away.
-            let shape = StepShape::Verify { draft: 4 };
+            let shape = StepShape::Verify { draft: 3 };
             model
                 .step(shape, &mut [&mut sequence], &[&tokens[40..44]], &[0])
                 .unwrap();
@@ -344,7 +438,7 @@ fn steps_that_fail_change_nothing() {
     let mut got = model.decode(&mut sequence, &tokens[..6]);
     fails.store(true, Ordering::SeqCst);
     // All eight can't be there.
-    let shape = StepShape::Verify { draft: 6 };
+    let shape = StepShape::Verify { draft: 5 };
     let failed = model.step(shape, &mut [&mut sequence], &[&tokens[..6]], &[6]);
     assert_matches!(failed.map(|_| ()), Err(Error::Upstream(_)));
     fails.store(false, Ordering::SeqCst);

@@ -209,6 +209,7 @@ pub fn encode<'a, B: Backend, S: SequenceState>(
     batch: &'a mut B::Batch,
     sequences: &'a mut StepSequences<'a, S, B>,
 ) -> Result<()> {
+    let first = stages.start;
     let Some(stages) = plan.stages().get(stages) else {
         return Err(Error::InvalidConfig("stage range outside the plan".into()));
     };
@@ -221,7 +222,11 @@ pub fn encode<'a, B: Backend, S: SequenceState>(
             all: sequences,
         },
     };
-    for stage in stages {
+    for (at, stage) in (first..).zip(stages) {
+        // Not before: the host may look at what the last one before a cut read.
+        if let Some(before) = at.checked_sub(1) {
+            cx.values.drop_read(before, &plan.stages()[before]);
+        }
         if !lowerers.owns(&stage.block) {
             return Err(Error::Unsupported(stage.block.name()));
         }

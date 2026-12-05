@@ -324,7 +324,7 @@ fn queue() -> Queue {
 
 fn shape(sequences: &[&mut Sequence], rows: usize, verify: bool) -> StepShape {
     match sequences.len() {
-        1 if verify => StepShape::Verify { draft: rows },
+        1 if verify => StepShape::Verify { draft: rows - 1 },
         1 => StepShape::Prefill { tokens: rows },
         sequences => StepShape::Decode { sequences },
     }

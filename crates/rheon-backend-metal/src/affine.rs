@@ -55,9 +55,12 @@ enum Rounded {
 #[cfg(feature = "moe")]
 const PICKED: usize = 32;
 
-/// Bytes of an entry of a table of [`Places`].
-#[cfg(feature = "moe")]
+/// Bytes of an entry of a table of places.
+#[cfg(any(feature = "moe", feature = "attn"))]
 const PLACE: usize = 24;
+
+/// Rows that a fused product takes at once.
+const LANES: usize = 4;
 
 /// Outputs that `qmv_quad` computes at once.
 const QUAD: usize = 64;
@@ -68,14 +71,14 @@ impl Quantized {
         [self.shape.rows, self.shape.cols]
     }
 
-    /// Whether [`picked`] takes both in one launch.
-    #[cfg(feature = "moe")]
+    /// Whether one launch takes both.
+    #[cfg(any(feature = "moe", feature = "attn"))]
     pub fn is_like(&self, other: &Self) -> bool {
         self.shape == other.shape
     }
 
     /// The matrix's parts.
-    #[cfg(feature = "moe")]
+    #[cfg(any(feature = "moe", feature = "attn"))]
     const fn parts(&self) -> [&View; 3] {
         [&self.weight, &self.scales, &self.biases]
     }
@@ -166,10 +169,56 @@ impl Shape {
         self.picks_stored(rows, "picked_qmv", [])
     }
 
+    /// `x · Wᵀ`, or `x · W` if it's `transposed`, with the stored weights of matrices that take turns. `None` if no kernel does.
+    #[cfg(feature = "attn")]
+    fn turns_stored(&self, rows: usize, transposed: bool) -> Option<Launch> {
+        let (alone, kernel) = if transposed {
+            let kernel = self.kernel_of(Family::Picked, "turns_qvm", []);
+            (self.transposed_stored(rows), kernel)
+        } else {
+            if self.is_quad() {
+                return None;
+            }
+            let fast = self.cols.is_multiple_of(self.fast_block());
+            let partial = fast && !self.rows.is_multiple_of(8);
+            let arguments: [&dyn fmt::Display; 2] = [&fast, &partial];
+            let kernel = self.kernel_of(Family::Picked, "turns_qmv", arguments);
+            (self.forward_stored(rows), kernel)
+        };
+        Some(Launch { kernel, ..alone })
+    }
+
     /// The same for picks that the kernel looks up.
     #[cfg(feature = "moe")]
     fn routed_stored(&self, rows: usize, own: bool) -> Launch {
         self.picks_stored(rows, "routed_qmv", [&own])
+    }
+
+    /// A fused product of `groups` groups of `lanes` rows. The matrix alone decides how the terms are added.
+    fn fused<const N: usize>(
+        &self,
+        template: &'static str,
+        lanes: usize,
+        groups: usize,
+        rest: [&dyn fmt::Display; N],
+    ) -> Launch {
+        let group_size = self.params.group_size();
+        let tiles = self.params.bits() == 4
+            && self.cols.is_multiple_of(256)
+            && self.rows.is_multiple_of(8)
+            && group_size.is_multiple_of(8);
+        let arguments = [&lanes as &dyn fmt::Display, &tiles];
+        let arguments = arguments.into_iter().chain(rest);
+        let (outputs, group) = if tiles {
+            (self.rows / 8, [32, 2, 1])
+        } else {
+            (self.rows, [32, 1, 1])
+        };
+        Launch {
+            kernel: self.kernel_of(Family::Fused, template, arguments),
+            grid: Grid::Groups([groups, outputs, 1]),
+            group,
+        }
     }
 
     #[cfg(feature = "moe")]
@@ -391,7 +440,11 @@ pub unsafe fn product(
                 }
             }
         }
-        (true, WeightArithmetic::Stored) => {
+        (false, WeightArithmetic::Fused) => {
+            // SAFETY: as for this function, and the offsets are checked.
+            unsafe { fused_rows(backend, batch, dtype, matrix, &x, &out, size) }
+        }
+        (true, WeightArithmetic::Stored | WeightArithmetic::Fused) => {
             let launch = shape.transposed_stored(size.rows);
             // SAFETY: as for this function, and the offsets are checked.
             unsafe { vectors(backend, batch, &launch, matrix, x, out, size) }
@@ -404,6 +457,103 @@ pub unsafe fn product(
     }
 }
 
+/// A fused forward product, of the rows of `x` that follow each other.
+///
+/// # Safety
+///
+/// `x` and `out` must hold the rows of `size`, which must fit the matrix.
+unsafe fn fused_rows(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    matrix: &Quantized,
+    x: &View,
+    out: &View,
+    size: Size,
+) -> Result<()> {
+    let shape = &matrix.shape;
+    let whole = size.rows / LANES * LANES;
+    batch.atomically(|batch| {
+        for (first, rows, lanes) in [(0, whole, LANES), (whole, size.rows - whole, 1)] {
+            if rows == 0 {
+                continue;
+            }
+            let x = x.clone().skip(dtype, first * size.inputs);
+            let out = out.clone();
+            let out = out.part(dtype, first * size.outputs, rows * size.outputs);
+            let sizes = [constant(size.inputs)?, constant(size.outputs)?];
+            let arguments = Arguments::in_order(matrix.buffers(x, out), sizes);
+            let launch = shape.fused("fused_rows", lanes, rows / lanes, []);
+            // SAFETY: as for this function: the kernel writes `out` alone.
+            unsafe { base::launch(backend, batch, &launch, arguments) }?;
+        }
+        Ok(())
+    })
+}
+
+/// Forward products with the weights of matrices that are [alike](Quantized::is_like), as [`picked`] has them, but fused: in a launch for
+/// rows of a matrix that go together, and one for the others.
+///
+/// # Safety
+///
+/// As for [`picked`].
+#[cfg(feature = "moe")]
+unsafe fn fused_picked(
+    backend: &Backend,
+    batch: &mut Batch,
+    matrices: &[(&Quantized, usize)],
+    (x, rows): (&View, &[usize]),
+    out: &View,
+    size: Size,
+) -> Result<()> {
+    let [(Quantized { shape, .. }, _), ..] = matrices else {
+        return Ok(());
+    };
+    let list: Result<Vec<_>> = rows.iter().map(|row| constant(*row)).collect();
+    let list: Vec<u8> = list?.into_iter().flat_map(i32::to_ne_bytes).collect();
+    let (mut together, mut alone) = (Vec::new(), Vec::new());
+    let mut first = 0;
+    for (matrix, count) in matrices {
+        let addresses = matrix.parts().map(View::address);
+        let whole = count / LANES * LANES;
+        let mut at = 0;
+        while at < *count {
+            let (table, lanes) = if at < whole {
+                (&mut together, LANES)
+            } else {
+                (&mut alone, 1)
+            };
+            table.extend(addresses.into_iter().flat_map(u64::to_ne_bytes));
+            // The entry ends at a multiple of a pointer's size.
+            let ends = [constant(first + at)?, 0];
+            table.extend(ends.into_iter().flat_map(i32::to_ne_bytes));
+            at += lanes;
+        }
+        first += count;
+    }
+    for (table, lanes) in [(together, LANES), (alone, 1)] {
+        if table.is_empty() {
+            continue;
+        }
+        let groups = table.len() / PICKED;
+        let parts = matrices.iter().flat_map(|(matrix, _)| matrix.parts());
+        let arguments = parts.fold(Arguments::default(), |arguments, part| {
+            arguments.reached(part.clone())
+        });
+        let arguments = arguments
+            .table(backend, 0, table)?
+            .buffer(1, x.clone(), Use::Read)
+            .buffer(2, out.clone(), Use::Write)
+            .constant(3, constant(size.inputs)?.to_ne_bytes())
+            .constant(4, constant(size.outputs)?.to_ne_bytes())
+            .table(backend, 5, list.clone())?;
+        let launch = shape.fused("fused_picked", lanes, groups, []);
+        // SAFETY: as for this function: the tables have an entry per group of rows, and one per row.
+        unsafe { base::launch(backend, batch, &launch, arguments) }?;
+    }
+    Ok(())
+}
+
 /// Forward products with the stored weights of matrices that are [alike](Quantized::is_like), in one launch. Each matrix has the
 /// next of the rows, as many as its count. Row `i` of `out` is of row `rows[i]` of `x`.
 ///
@@ -411,10 +561,12 @@ pub unsafe fn product(
 ///
 /// `x` must hold the rows that are named, and `out` one for each. `size` must be that of `out`, and fit each matrix.
 #[cfg(feature = "moe")]
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 pub unsafe fn picked(
     backend: &Backend,
     batch: &mut Batch,
     dtype: DType,
+    arithmetic: WeightArithmetic,
     matrices: &[(&Quantized, usize)],
     (x, rows): (View, &[usize]),
     out: View,
@@ -423,9 +575,13 @@ pub unsafe fn picked(
     let [(Quantized { shape, .. }, _), ..] = matrices else {
         return Ok(());
     };
-    shape.check(dtype, WeightArithmetic::Stored)?;
+    shape.check(dtype, arithmetic)?;
     // The kernel finds a row's place in 64 bits.
     shape.check_offsets(Size { rows: 1, ..size })?;
+    if arithmetic == WeightArithmetic::Fused {
+        // SAFETY: as for this function.
+        return unsafe { fused_picked(backend, batch, matrices, (&x, rows), &out, size) };
+    }
     let mut table = Vec::with_capacity(rows.len() * PICKED);
     let mut arguments = Arguments::default();
     let mut left = rows.iter();
@@ -449,6 +605,53 @@ pub unsafe fn picked(
     let launch = shape.gathered_stored(size.rows);
     // SAFETY: as for this function: the table has an entry per row, whose addresses are of matrices among the arguments.
     unsafe { base::launch(backend, batch, &launch, arguments) }
+}
+
+/// Products with the stored weights of matrices that are [alike](Quantized::is_like), in one launch: rows take turns with them. Records
+/// nothing, and returns `false`, if no kernel does that.
+///
+/// # Safety
+///
+/// `x` and `out` must hold the rows of `size`, which must fit each matrix. The matrices must not be records'.
+#[cfg(feature = "attn")]
+pub unsafe fn turns(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    transposed: bool,
+    matrices: &[&Quantized],
+    [x, out]: [View; 2],
+    size: Size,
+) -> Result<bool> {
+    let launch = match matrices {
+        [first, ..] if backend.kernels.read_addresses() => {
+            first.shape.turns_stored(size.rows, transposed)
+        }
+        _ => None,
+    };
+    let Some((launch, Quantized { shape, .. })) = launch.zip(matrices.first()) else {
+        return Ok(false);
+    };
+    shape.check(dtype, WeightArithmetic::Stored)?;
+    // The kernel finds a row's place in 64 bits.
+    shape.check_offsets(Size { rows: 1, ..size })?;
+    let addresses = matrices.iter().flat_map(|matrix| matrix.parts());
+    let table = addresses.flat_map(|part| part.address().to_ne_bytes());
+    let table: Vec<u8> = table.collect();
+    debug_assert_eq!(table.len(), matrices.len() * PLACE);
+    let mut arguments = Arguments::default()
+        .table(backend, 0, table)?
+        .buffer(1, x, Use::Read)
+        .buffer(2, out, Use::Write)
+        .constant(3, constant(size.inputs)?.to_ne_bytes())
+        .constant(4, constant(size.outputs)?.to_ne_bytes())
+        .constant(5, constant(matrices.len())?.to_ne_bytes());
+    for part in matrices.iter().flat_map(|matrix| matrix.parts()) {
+        arguments = arguments.reached(part.clone());
+    }
+    // SAFETY: as for this function: the table has an entry per matrix, whose addresses are of matrices among the arguments.
+    unsafe { base::launch(backend, batch, &launch, arguments) }?;
+    Ok(true)
 }
 
 /// Where a matrix of each of a layer's experts is: the addresses of its parts, or zeros. All are [alike](Quantized::is_like).
@@ -511,7 +714,7 @@ pub struct Picks {
     pub top: usize,
 }
 
-/// Forward products with the stored weights of experts that the kernel finds in `places`, one for each pick. An expert that isn't there
+/// Forward products with the weights of experts that the kernel finds in `places`, stored or fused, one for each pick. An expert that isn't there
 /// gives zeros. The rows of `x` are picks if `own`, and those that pick otherwise.
 ///
 /// # Safety
@@ -523,6 +726,7 @@ pub unsafe fn routed(
     backend: &Backend,
     batch: &mut Batch,
     places: &Places,
+    arithmetic: WeightArithmetic,
     found: &Arc<Found>,
     picks: &Picks,
     own: bool,
@@ -545,7 +749,13 @@ pub unsafe fn routed(
         .constant(6, constant(picks.top)?.to_ne_bytes())
         .constant(7, constant(places.count)?.to_ne_bytes())
         .found(Arc::clone(found));
-    let launch = shape.routed_stored(size.rows, own);
+    let launch = match arithmetic {
+        WeightArithmetic::Stored => shape.routed_stored(size.rows, own),
+        WeightArithmetic::Fused => shape.fused("fused_routed", 1, size.rows, [&own]),
+        WeightArithmetic::Rounded => {
+            return Err(Error::Unsupported("rounded weights of picks on the GPU"));
+        }
+    };
     // SAFETY: as for this function: the kernel uses no address but those in the table.
     unsafe { base::launch(backend, batch, &launch, arguments) }
 }
@@ -597,7 +807,7 @@ pub fn embed(
     batch: &mut Batch,
     dtype: DType,
     matrix: &Quantized,
-    tokens: &Buffer,
+    tokens: (&Buffer, bool),
     out: &Buffer,
 ) -> Result<()> {
     let Shape {
@@ -767,6 +977,8 @@ unsafe fn run<const N: usize>(
 mod tests {
     use std::assert_matches;
 
+    #[cfg(feature = "attn")]
+    use rheon_core::Completion as _;
     use rheon_core::{
         Backend as _, DType, Queue as _, TensorDesc, TensorView,
         WeightArithmetic::{self, Rounded as RoundedWeights, Stored as StoredWeights},
@@ -775,6 +987,8 @@ mod tests {
 
     use crate::base::view as all_of;
 
+    #[cfg(feature = "attn")]
+    use super::turns;
     use super::{
         AffineParams, Backend, Batch, Buffer, Error, Grid, Quantized, Result, Rounded, Scalar,
         Shape, Size, Use, View, parts, product, quantized,
@@ -793,6 +1007,156 @@ mod tests {
         );
         let params = AffineParams::new(4, 64).unwrap();
         quantized(backend, [&weight, &scales, &biases], params, [rows, cols]).unwrap()
+    }
+
+    /// A matrix of made-up values.
+    #[cfg(feature = "attn")]
+    fn made(
+        backend: &Backend,
+        dtype: DType,
+        [rows, cols]: [usize; 2],
+        params: AffineParams,
+        seed: usize,
+    ) -> Quantized {
+        let (bits, group) = (usize::from(params.bits()), params.group_size());
+        let words: Vec<u8> = (0..rows * cols * bits / 32)
+            .flat_map(|i| {
+                let word = u32::try_from((seed + i * 7919) % 65_537).unwrap();
+                word.wrapping_mul(0x9E37_79B9).to_le_bytes()
+            })
+            .collect();
+        let values = |step: usize| -> Vec<u8> {
+            let values = (0..rows * cols / group).map(|i| (seed + i * step) % 61);
+            let values = values.map(|v| f32::from(u8::try_from(v).unwrap()) / 900.0 - 0.02);
+            encode(dtype, values)
+        };
+        let (scales, biases) = (values(31), values(17));
+        let view = |dtype, width, bytes| {
+            TensorView::new(TensorDesc::new(dtype, [rows, width]), bytes).unwrap()
+        };
+        let weight = view(DType::U32, cols * bits / 32, words.as_slice());
+        let tensors = [
+            &weight,
+            &view(dtype, cols / group, scales.as_slice()),
+            &view(dtype, cols / group, biases.as_slice()),
+        ];
+        quantized(backend, tensors, params, [rows, cols]).unwrap()
+    }
+
+    #[cfg(feature = "attn")]
+    fn encode(dtype: DType, values: impl Iterator<Item = f32>) -> Vec<u8> {
+        let bytes = values.map(|v| match dtype {
+            DType::F32 => v.to_le_bytes().to_vec(),
+            _ => half::bf16::from_f32(v).to_le_bytes().to_vec(),
+        });
+        bytes.flatten().collect()
+    }
+
+    /// Each row as if its matrix were the only one. Where no kernel takes them together, none is recorded.
+    #[cfg(feature = "attn")]
+    #[test]
+    fn rows_that_take_turns_equal_products_alone() {
+        // With a table that goes with the launch, and one that is a buffer.
+        for heads in [5, 171] {
+            rows_take_turns(heads);
+        }
+    }
+
+    #[cfg(feature = "attn")]
+    fn rows_take_turns(heads: usize) {
+        let backend = Backend::new().unwrap();
+        for (transposed, shape, bits, group, together) in [
+            (false, [40, 512], 4, 64, true),
+            // A last tile that is short.
+            (false, [44, 512], 4, 64, true),
+            (false, [5, 512], 4, 32, true),
+            // Too narrow for the fast kernel.
+            (false, [24, 32], 4, 32, true),
+            (false, [20, 96], 8, 32, true),
+            (false, [256, 512], 8, 64, true),
+            // Kernels for rows this short.
+            (false, [40, 128], 4, 64, false),
+            (false, [40, 64], 4, 32, false),
+            (true, [256, 512], 4, 64, true),
+            (true, [20, 512], 4, 64, true),
+            (true, [33, 64], 8, 32, true),
+            (true, [4, 32], 4, 32, true),
+            (false, [24, 512], 2, 64, true),
+            (true, [64, 512], 2, 64, true),
+            (false, [24, 512], 1, 64, true),
+        ] {
+            for dtype in [DType::F32, DType::BF16] {
+                let params = AffineParams::new(bits, group).unwrap();
+                let matrices: Vec<_> = (0..heads)
+                    .map(|seed| made(&backend, dtype, shape, params, seed * 137 + 11))
+                    .collect();
+                let [to, from] = shape;
+                let [inputs, outputs] = if transposed { [to, from] } else { [from, to] };
+                let size = |rows| Size {
+                    rows,
+                    inputs,
+                    outputs,
+                    together: outputs,
+                };
+                // Three rows of heads.
+                let rows = 3 * heads;
+                let x: Vec<u8> = encode(
+                    dtype,
+                    (0..rows * inputs).map(|i| {
+                        f32::from(u8::try_from((i * 37 + i / 7) % 199).unwrap()) / 70.0 - 1.4
+                    }),
+                );
+                let desc = |width| TensorDesc::new(dtype, [rows, width]);
+                let x = backend
+                    .upload(&TensorView::new(desc(inputs), &x).unwrap())
+                    .unwrap();
+                let [all, alone] = [(); 2].map(|()| backend.alloc(&desc(outputs)).unwrap());
+                let queue = backend.new_queue().unwrap();
+                let mut batch = queue.batch();
+                let of: Vec<_> = matrices.iter().collect();
+                let views = [all_of(&x), all_of(&all)];
+                // SAFETY: the buffers hold the rows.
+                let done = unsafe {
+                    turns(
+                        &backend,
+                        &mut batch,
+                        dtype,
+                        transposed,
+                        &of,
+                        views,
+                        size(rows),
+                    )
+                };
+                assert_eq!(done.unwrap(), together, "{shape:?}");
+                assert_eq!(batch.launches().len(), usize::from(together));
+                for row in 0..rows {
+                    let x = all_of(&x).part(dtype, row * inputs, inputs);
+                    let out = all_of(&alone).part(dtype, row * outputs, outputs);
+                    let matrix = &matrices[row % heads];
+                    // SAFETY: the views hold a row.
+                    unsafe {
+                        product(
+                            &backend,
+                            &mut batch,
+                            dtype,
+                            StoredWeights,
+                            transposed,
+                            matrix,
+                            x,
+                            out,
+                            size(1),
+                        )
+                    }
+                    .unwrap();
+                }
+                queue.commit(batch).wait_host().unwrap();
+                if together {
+                    let (all, alone) = (all.to_bytes(), alone.to_bytes());
+                    assert!(all == alone, "{transposed} {shape:?} {bits} {dtype:?}");
+                    assert!(alone.iter().any(|byte| *byte != 0));
+                }
+            }
+        }
     }
 
     /// Records a product of `rows` rows, and returns what it recorded with its buffers.
@@ -1097,7 +1461,7 @@ mod tests {
     #[cfg(feature = "moe")]
     mod gathers {
         use crate::{
-            affine::{gathered, picked},
+            affine::{fused_rows, gathered, picked},
             buffer,
         };
 
@@ -1160,9 +1524,12 @@ mod tests {
             // SAFETY: nothing is committed.
             let done = unsafe {
                 match arithmetic {
-                    StoredWeights => {
+                    StoredWeights | WeightArithmetic::Fused => {
                         let matrices = [(matrix, 1)];
-                        picked(backend, &mut batch, dtype, &matrices, (x, &[0]), out, size)
+                        let rows = (x, &[0][..]);
+                        picked(
+                            backend, &mut batch, dtype, arithmetic, &matrices, rows, out, size,
+                        )
                     }
                     RoundedWeights => gathered(backend, &mut batch, dtype, matrix, x, out, size),
                 }
@@ -1170,11 +1537,41 @@ mod tests {
             (done, batch)
         }
 
+        /// What a batch held before stays, and nothing of a product whose last rows fail.
+        #[test]
+        fn fused_products_are_whole_or_nothing() {
+            let backend = Backend::new().unwrap();
+            let matrix = zeros(&backend, [8, 256]);
+            let [x, out] = [256, 8].map(|n| buffer(&backend, DType::BF16, [5, n]));
+            let mut batch = backend.new_queue().unwrap().batch();
+            let size = Size {
+                rows: 5,
+                inputs: 256,
+                outputs: 8,
+                together: 8,
+            };
+            let record = |batch: &mut Batch| {
+                let (x, out) = (all_of(&x), all_of(&out));
+                // SAFETY: nothing is committed.
+                unsafe { fused_rows(&backend, batch, DType::BF16, &matrix, &x, &out, size) }
+            };
+            record(&mut batch).unwrap();
+            assert_eq!(batch.steps.len(), 2);
+            let broken = "fused_rows<bfloat16_t, 64, 4, 1, true>";
+            backend.kernels.break_kernel(broken);
+            assert_matches!(record(&mut batch), Err(Error::Backend(_)));
+            assert_eq!(batch.steps.len(), 2);
+        }
+
         #[test]
         fn gathers_use_their_own_kernels() {
             // Where `Linear` would use `affine_qmv_quad`.
             for (arithmetic, want) in [
                 (StoredWeights, "picked_qmv<bfloat16_t, 64, 4, false>"),
+                (
+                    WeightArithmetic::Fused,
+                    "fused_picked<bfloat16_t, 64, 4, 1, false>",
+                ),
                 (
                     RoundedWeights,
                     "affine_gather_qmm_rhs<bfloat16_t, 64, 4, 16, 32, 32, 1, 2, true>",
@@ -1197,7 +1594,7 @@ mod tests {
                 cols: 65_536,
                 ..matrix.shape
             };
-            for arithmetic in [StoredWeights, RoundedWeights] {
+            for arithmetic in [StoredWeights, RoundedWeights, WeightArithmetic::Fused] {
                 let (done, batch) = gather(&matrix, &backend, arithmetic);
                 assert_matches!(done, Err(Error::Unsupported(_)));
                 assert!(batch.steps.is_empty());

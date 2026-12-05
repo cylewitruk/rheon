@@ -4,7 +4,7 @@
 //! values they read and write, and which states of a sequence, so dependencies (and what may overlap) follow
 //! from def-use. The IR is an `enum` interpreted by `match`, never a trait object.
 
-use std::marker::PhantomData;
+use std::{collections::HashSet, marker::PhantomData};
 
 use crate::{Backend, Error, Lease, Picks, RecordArithmetic, Result, Routing};
 
@@ -21,11 +21,23 @@ pub enum StepShape {
         /// Sequences in the batch.
         sequences: usize,
     },
-    /// Speculative verification of `draft` tokens for one sequence.
+    /// A check of guessed tokens for one sequence: the held token, then `draft` guesses, a row each.
     Verify {
-        /// Draft tokens checked.
+        /// Guesses checked, after the held token.
         draft: usize,
     },
+}
+
+/// Which rows of a prompt chunk the head scores. Other steps score every row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Scored {
+    /// Every row.
+    #[default]
+    Every,
+    /// The last row of each sequence: the one that the next token follows.
+    Last,
+    /// None: a chunk that another follows.
+    Nothing,
 }
 
 /// Where a stage runs. Lanes are joined by completions, never by host waits.
@@ -151,10 +163,18 @@ pub enum Block {
         /// Weights the shared experts' products use. The two can differ.
         shared: RecordArithmetic,
     },
-    /// Joins a final row with the next token's embedding, as a draft's input.
-    DraftInput,
+    /// Joins final rows with the embeddings of the tokens after them, as a draft's input. If `decided`, the device decides what a
+    /// check keeps from its rows' best tokens and its tokens ([`decide`](crate::decide)), and it also gives the decision's record.
+    DraftInput {
+        /// Whether the device decides.
+        decided: bool,
+    },
+    /// The last row of each sequence.
+    LastRows,
     /// LM head: a final row to logits.
     Head,
+    /// Each row's best token from its scores, on the device ([`best_token`](crate::best_token)).
+    Best,
 }
 
 impl Block {
@@ -176,8 +196,10 @@ impl Block {
             Self::Exchange { .. } => "exchange",
             Self::Combine { .. } => "combine",
             Self::MoeShared { .. } => "moe-shared",
-            Self::DraftInput => "draft-input",
+            Self::DraftInput { .. } => "draft-input",
+            Self::LastRows => "last-rows",
             Self::Head => "head",
+            Self::Best => "best",
         }
     }
 
@@ -195,8 +217,14 @@ impl Block {
             Self::Attention { .. }
             | Self::FeedForward { .. }
             | Self::ResidualMerge { .. }
+            | Self::LastRows
             | Self::Head => (vec![Activation], vec![Activation]),
-            Self::Add | Self::DraftInput => (vec![Activation, Activation], vec![Activation]),
+            Self::Add => (vec![Activation, Activation], vec![Activation]),
+            Self::Best => (vec![Activation], vec![Tokens]),
+            Self::DraftInput { decided: false } => (vec![Activation, Tokens], vec![Activation]),
+            Self::DraftInput { decided: true } => {
+                (vec![Activation, Tokens, Tokens], vec![Activation, Tokens])
+            }
             Self::Router { tokens: false, .. } => (vec![Activation], vec![Route]),
             Self::Router { tokens: true, .. } => (vec![Activation, Tokens], vec![Route]),
             Self::Moe { .. } | Self::MoeShared { .. } => {
@@ -352,6 +380,21 @@ impl<B: Backend> StepPlan<B> {
         &mut self.stages
     }
 
+    /// Drops the stages that use no state and whose outputs no later stage reads, from the end of a plan whose outputs nobody wants.
+    pub fn drop_unread(&mut self) {
+        let mut read = HashSet::new();
+        let mut kept = Vec::with_capacity(self.stages.len());
+        for stage in self.stages.drain(..).rev() {
+            let used = !stage.states.is_empty() || stage.outputs.iter().any(|v| read.contains(v));
+            if used {
+                read.extend(stage.inputs.iter().copied());
+                kept.push(stage);
+            }
+        }
+        kept.reverse();
+        self.stages = kept;
+    }
+
     /// Index of the stage that writes `value`; `None` for plan inputs.
     pub fn producer(&self, value: ValueId) -> Option<usize> {
         self.stages.iter().position(|s| s.outputs.contains(&value))
@@ -497,17 +540,46 @@ pub struct Early<B: Backend> {
     pub done: B::Completion,
 }
 
-/// Values bound while lowering one plan, indexed by [`ValueId`]. Shared by every lowerer.
+/// Values bound while lowering one plan, indexed by [`ValueId`]. Shared by every lowerer. A value is dropped when the stage after the
+/// last one that reads it is lowered. One that no stage reads stays.
 #[derive(Debug)]
 pub struct Bindings<B: Backend> {
     values: Vec<Option<Bound<B>>>,
+    /// The last stage that reads each value.
+    last: Vec<Option<usize>>,
 }
 
 impl<B: Backend> Bindings<B> {
-    /// An empty table for `plan`'s values.
+    /// An empty table for `plan`'s values. The plan must be as it will be encoded.
     pub fn new(plan: &StepPlan<B>) -> Self {
+        let mut last = vec![None; plan.value_count()];
+        for (at, stage) in plan.stages().iter().enumerate() {
+            for value in &stage.inputs {
+                if let Some(last) = last.get_mut(value.0 as usize) {
+                    *last = Some(at);
+                }
+            }
+        }
         Self {
             values: (0..plan.value_count()).map(|_| None).collect(),
+            last,
+        }
+    }
+
+    /// Keeps `value` after the last stage that reads it, to be looked at.
+    pub fn keep(&mut self, value: ValueId) {
+        if let Some(last) = self.last.get_mut(value.0 as usize) {
+            *last = None;
+        }
+    }
+
+    /// Drops what `stage`, the plan's stage `at`, was the last to read.
+    pub fn drop_read(&mut self, at: usize, stage: &Stage) {
+        for value in &stage.inputs {
+            let value = value.0 as usize;
+            if self.last.get(value) == Some(&Some(at)) {
+                self.values[value] = None;
+            }
         }
     }
 
@@ -617,12 +689,56 @@ fn unbound(value: ValueId, what: &str) -> Error {
 #[derive(Debug)]
 pub struct PlanCtx<'b, B: Backend> {
     backend: &'b B,
+    scored: Scored,
+    picked: bool,
+    decided: bool,
 }
 
 impl<'b, B: Backend> PlanCtx<'b, B> {
-    /// Creates a context over `backend`.
+    /// Creates a context over `backend`, for plans that score every row.
     pub const fn new(backend: &'b B) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            scored: Scored::Every,
+            picked: false,
+            decided: false,
+        }
+    }
+
+    /// The same, for plans of checks whose kept rows the device decides, if `decided`. They pick too.
+    #[must_use]
+    pub const fn deciding(mut self, decided: bool) -> Self {
+        self.decided = decided;
+        self
+    }
+
+    /// Whether the device decides what a check keeps.
+    pub const fn decided(&self) -> bool {
+        self.decided
+    }
+
+    /// The same, for plans that give each scored row's best token instead of its scores, if `picked`.
+    #[must_use]
+    pub const fn picking(mut self, picked: bool) -> Self {
+        self.picked = picked;
+        self
+    }
+
+    /// Whether the plan gives each scored row's best token instead of its scores: if asked, or if the device decides.
+    pub const fn picked(&self) -> bool {
+        self.picked || self.decided
+    }
+
+    /// The same, for plans whose prompt chunks score the rows `scored` says.
+    #[must_use]
+    pub const fn scoring(mut self, scored: Scored) -> Self {
+        self.scored = scored;
+        self
+    }
+
+    /// Which rows of a prompt chunk the head scores.
+    pub const fn scored(&self) -> Scored {
+        self.scored
     }
 
     /// The backend the plan targets.

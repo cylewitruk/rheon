@@ -151,8 +151,7 @@ fn a_draft_starts_from_the_final_row_and_has_its_own_norm() {
     let mut b = Builder::new(0, |plan| {
         let row = plan.input(ValueKind::Activation);
         let next = plan.input(ValueKind::Tokens);
-        let [embedded] = push(plan, Block::Embed, &[next]);
-        let [joined] = push(plan, Block::DraftInput, &[row, embedded]);
+        let [joined] = push(plan, Block::DraftInput { decided: false }, &[row, next]);
         joined
     });
     let attention = b.sublayer(Block::Attention { sublayer: 0 });

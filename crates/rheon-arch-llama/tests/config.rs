@@ -9,10 +9,11 @@ use rheon_settings::{Read, Result, strictly};
 use serde_json::{Map, Value, json};
 
 /// Settings that change what the model calculates.
-const READ: [&str; 26] = [
+const READ: [&str; 27] = [
     "attention_bias",
     "attention_chunk_size",
     "dtype",
+    "eos_token_id",
     "head_dim",
     "hidden_act",
     "hidden_size",
@@ -39,14 +40,13 @@ const READ: [&str; 26] = [
 ];
 
 /// Settings that don't, with why.
-const WITHOUT_EFFECT: [(&str, &str); 24] = [
+const WITHOUT_EFFECT: [(&str, &str); 23] = [
     ("_commit_hash", "where it came from"),
     ("architectures", "which class reads it"),
     ("attention_dropout", "training"),
     ("attn_implementation", "how it's calculated"),
     ("bos_token_id", "the tokenizer's"),
     ("chunk_size_feed_forward", "how it's calculated"),
-    ("eos_token_id", "when to stop"),
     ("experts_implementation", "how it's calculated"),
     ("id2label", "classifiers"),
     ("initializer_range", "training"),
@@ -178,6 +178,7 @@ fn documents_are_read_as_the_authors_do() {
             attention_bias: is("attention_bias"),
             feed_bias: is("mlp_bias"),
             tied: is("tie_word_embeddings"),
+            ends: ids(given.get("eos_token_id")),
         };
         assert_eq!(config, expected, "{given}");
     }
@@ -317,4 +318,24 @@ fn settings_that_dont_fit_each_other_are_refused() {
     ] {
         read(&with(&more)).unwrap();
     }
+}
+
+/// Token ids written as one or a list, as the document has them: the authors' 2 if it hasn't any, none if it says none.
+fn ids(value: Option<&Value>) -> Vec<u32> {
+    let id = |v: &Value| u32::try_from(v.as_u64().unwrap()).unwrap();
+    match value {
+        None => vec![2],
+        Some(Value::Array(ids)) => ids.iter().map(id).collect(),
+        Some(Value::Null) => Vec::new(),
+        Some(one) => vec![id(one)],
+    }
+}
+
+#[test]
+fn end_tokens_are_the_authors_unless_the_document_says() {
+    let ends = |more: &Value| read(&with(more)).unwrap().ends;
+    assert_eq!(ends(&json!({})), [2]);
+    assert_eq!(ends(&json!({"eos_token_id": null})), [0; 0]);
+    assert_eq!(ends(&json!({"eos_token_id": 7})), [7]);
+    assert_eq!(ends(&json!({"eos_token_id": [7, 9]})), [7, 9]);
 }

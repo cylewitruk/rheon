@@ -7,11 +7,13 @@
 
 mod either;
 mod grown;
+mod recurrent;
 mod rows;
 mod states;
 
 pub use either::{Either, Or};
 pub use grown::{Grown, GrownStep};
+pub use recurrent::{KeptRecurrent, Recurrent, RecurrentParams, RecurrentStep};
 pub use rows::{KeptRows, RowTensor, Rows, RowsParams, RowsStep};
 pub use states::{Pending, States, StatesCheckpoint};
 
@@ -47,6 +49,16 @@ pub trait State<B: Backend>: 'static {
         kept: &Self::Kept,
         at: Place,
     ) -> Result<Self::Step>;
+
+    /// Room for a step whose rows are checked, of which any first part may be kept. By default, as [`stage`](Self::stage).
+    fn stage_checked(
+        backend: &B,
+        params: &Self::Params,
+        kept: &Self::Kept,
+        at: Place,
+    ) -> Result<Self::Step> {
+        Self::stage(backend, params, kept, at)
+    }
 
     /// The buffers of `step` that are kept, or may be. They also tell one sequence's step from another's, so whatever is kept belongs
     /// in buffers. Until nothing can write them any more, and unless they are still those that

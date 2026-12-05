@@ -2,9 +2,9 @@
 
 use std::{cmp::Ordering, fmt, marker::PhantomData};
 
-use half::{bf16, f16};
 use rheon_core::{
-    Backend, CombineOrder, DType, Error, Result, RouteRow, Routing, TensorDesc, TensorView,
+    Activations, Backend, CombineOrder, DType, Error, Result, RouteRow, Routing, TensorDesc,
+    TensorView,
 };
 use rheon_layers_base::softmax;
 
@@ -23,6 +23,9 @@ pub trait Routes<B: Backend>: 'static {
 
     /// Whether it reads the rows' tokens.
     const TOKENS: bool;
+
+    /// The rows it reads.
+    fn rows(params: &Self::Params) -> Activations;
 
     /// Descriptor of what it writes for `n` rows.
     fn route(params: &Self::Params, n: usize) -> TensorDesc;
@@ -113,6 +116,13 @@ impl<B: MoeRouter> Routes<B> for Fused {
 
     const TOKENS: bool = false;
 
+    fn rows(params: &RouterParams) -> Activations {
+        Activations {
+            dtype: params.dtype,
+            width: params.hidden,
+        }
+    }
+
     fn route(params: &RouterParams, n: usize) -> TensorDesc {
         params.route(n)
     }
@@ -176,11 +186,7 @@ pub trait RouteSteps: Backend {
 
 /// `value` rounded to type `t`, `f32`, `f16` or `bf16`.
 fn round(t: DType, value: f32) -> f32 {
-    match t {
-        DType::BF16 => bf16::from_f32(value).to_f32(),
-        DType::F16 => f16::from_f32(value).to_f32(),
-        _ => value,
-    }
+    t.round(value)
 }
 
 /// How logits become scores. `t` is the logits' type.
@@ -238,6 +244,20 @@ impl Score for Softmax {
     fn score(_: DType, logits: &mut [f32]) -> DType {
         softmax(logits);
         DType::F32
+    }
+}
+
+/// [`Softmax`] in `f32`, each score then rounded to the logits' type, as MLX's routers do.
+#[derive(Clone, Copy, Debug)]
+pub struct RoundedSoftmax;
+
+impl Score for RoundedSoftmax {
+    fn score(t: DType, logits: &mut [f32]) -> DType {
+        softmax(logits);
+        for score in logits {
+            *score = round(t, *score);
+        }
+        t
     }
 }
 
@@ -440,6 +460,13 @@ where
 
     const TOKENS: bool = P::TOKENS;
 
+    fn rows(params: &Self::Params) -> Activations {
+        Activations {
+            dtype: params.dtype,
+            width: params.hidden,
+        }
+    }
+
     fn route(params: &Self::Params, n: usize) -> TensorDesc {
         TensorDesc::new(params.logits, [n, params.experts])
     }
@@ -516,6 +543,8 @@ where
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+
+    use half::{bf16, f16};
 
     use super::*;
 

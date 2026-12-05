@@ -6,13 +6,15 @@
 #![forbid(unsafe_code)]
 
 mod attention;
+mod delta;
 mod keys;
 
 pub use attention::{
-    Attention, AttentionParams, AttentionWeights, HeadNorms, NoNorms, NoRotation, Rotary, Rotation,
-    Which,
+    Attention, AttentionParams, AttentionWeights, HeadNorms, NoNorms, NoRotation, PartialRotary,
+    RmsHeads, RmsHeadsWeights, Rotary, Rotation, Which,
 };
-pub use keys::{Grouped, GroupedWeights, Keys, KeysCx};
+pub use delta::{GatedDelta, GatedDeltaLayer};
+pub use keys::{GatedGrouped, GatedGroupedWeights, Grouped, GroupedWeights, Keys, KeysCx};
 pub use rheon_states::{Either, Or};
 
 use std::{fmt, marker::PhantomData};

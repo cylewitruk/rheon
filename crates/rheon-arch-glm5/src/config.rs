@@ -42,6 +42,12 @@ pub struct Config {
     pub vocab: usize,
     /// Each layer's attention and feed-forward sublayer.
     pub layers: Vec<(AttentionKind, FeedForwardKind)>,
+    /// Layers after these that guess tokens further ahead, which a checkpoint may have. The document doesn't list their kinds:
+    /// GLM's have latent attention and experts.
+    pub drafts: Vec<(AttentionKind, FeedForwardKind)>,
+    /// Whether steps run the first of them, and sequences keep what it needs. [`Glm5::with_drafts`](crate::Glm5::with_drafts)
+    /// turns it on.
+    pub guessing: bool,
     /// Epsilon of the norms.
     pub norm_eps: f32,
     /// Streams of the hyper-connections.
@@ -70,6 +76,8 @@ pub struct Config {
     pub profile: Profile,
     /// When the weights of a product are rounded first, in replays. A checkpoint doesn't say; without limits they never are.
     pub limits: Option<ProductLimits>,
+    /// Tokens that end a reply (`eos_token_id`); none if the document has none.
+    pub ends: Vec<u32>,
 }
 
 impl Config {
@@ -98,7 +106,24 @@ impl Config {
 
     /// The feed-forward layer of `layer`: the dense one, or the shared experts.
     pub fn feed_forward(&self, layer: usize) -> SwigluParams {
-        self.swiglu(match self.layers[layer].1 {
+        self.feed_forward_of(self.kinds(layer).1)
+    }
+
+    /// The kinds of `layer`, of the model's own or, after them, of those that guess.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such layer.
+    pub fn kinds(&self, layer: usize) -> (AttentionKind, FeedForwardKind) {
+        match layer.checked_sub(self.layers.len()) {
+            Some(draft) => self.drafts[draft],
+            None => self.layers[layer],
+        }
+    }
+
+    /// The same of a layer of kind `kind`.
+    pub fn feed_forward_of(&self, kind: FeedForwardKind) -> SwigluParams {
+        self.swiglu(match kind {
             FeedForwardKind::Dense => self.intermediate,
             FeedForwardKind::Experts => self.expert_intermediate * self.shared_experts,
         })
@@ -123,6 +148,8 @@ enum Document {
 struct Text {
     hidden_size: usize,
     num_hidden_layers: usize,
+    #[serde(default)]
+    num_nextn_predict_layers: usize,
     layer_types: Vec<String>,
     mlp_layer_types: Vec<String>,
     vocab_size: usize,
@@ -148,6 +175,12 @@ struct Text {
     index_n_heads: usize,
     index_head_dim: usize,
     index_topk: usize,
+    #[serde(
+        default,
+        rename = "eos_token_id",
+        deserialize_with = "rheon_core::token_ids"
+    )]
+    ends: Vec<u32>,
     #[serde(default = "sixteen")]
     index_kpool: usize,
     #[serde(default = "yes")]
@@ -364,6 +397,21 @@ impl Text {
     }
 }
 
+impl Text {
+    /// The kinds of the layers that guess, which GLM's checkpoints don't list.
+    fn drafts(&self) -> Result<Vec<(AttentionKind, FeedForwardKind)>> {
+        // Sublayers are numbered in 16 bits, two per layer.
+        if self.num_nextn_predict_layers > 1 << 15 {
+            return Err(Error::InvalidConfig(format!(
+                "{} layers that guess",
+                self.num_nextn_predict_layers
+            )));
+        }
+        let kinds = (AttentionKind::Latent, FeedForwardKind::Experts);
+        Ok(vec![kinds; self.num_nextn_predict_layers])
+    }
+}
+
 impl TryFrom<Document> for Config {
     type Error = Error;
 
@@ -415,6 +463,8 @@ impl TryFrom<Document> for Config {
             hidden: t.hidden_size,
             vocab: t.vocab_size,
             layers,
+            drafts: t.drafts()?,
+            guessing: false,
             norm_eps: t.rms_norm_eps,
             streams: t.hc_mult,
             mix_eps: t.hc_eps,
@@ -456,6 +506,7 @@ impl TryFrom<Document> for Config {
             query_rank: t.q_lora_rank,
             profile: Profile::Replay,
             limits: None,
+            ends: t.ends.clone(),
         };
         config.validate()?;
         Ok(config)
@@ -544,11 +595,14 @@ impl Config {
             )));
         }
         // Sublayers are numbered in 16 bits, two per layer.
-        if self.layers.len() > 1 << 15 {
-            return Err(Error::InvalidConfig(format!(
-                "{} layers",
-                self.layers.len()
-            )));
+        let all = self.layers.len().saturating_add(self.drafts.len());
+        if all > 1 << 15 {
+            return Err(Error::InvalidConfig(format!("{all} layers")));
+        }
+        if self.guessing && self.drafts.is_empty() {
+            return Err(Error::InvalidConfig(
+                "guessing without a layer that guesses".into(),
+            ));
         }
         Ok(())
     }

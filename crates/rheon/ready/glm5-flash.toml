@@ -1,0 +1,54 @@
+# GLM-5.3-Flash on two Apple hosts over Thunderbolt: the reference's tuning (plan 23). Each host adds its own `store.gib` and
+# `store.copies` (folders with the same files on other disks).
+
+[model]
+# rheon's own rounding: as seldom as the model's code, or less.
+profile = "native"
+# The model's extra layer, which guesses the token after each step's last.
+drafts = true
+
+[engine]
+# Tokens a step of a prompt reads at most.
+chunk = 512
+# The device picks each row's best token; the host reads ids.
+picks_on_device = true
+
+[store]
+# Bytes a thread reads before it takes the most urgent piece.
+piece_kb = 512
+# Guesses read soonest needed first, rather than oldest first.
+soonest = false
+# The most threads that read guesses at a time, leaving the others for what is needed; 0 lets them all.
+guess_readers = 0
+readers = 12
+# Every slot kept ready, not only those in use.
+all_ready = true
+# Freed memory kept for reuse.
+keep_freed_mib = 1024
+# The faster-forgetting rule: after how many steps of a layer a use counts half, fast and slow, and how much the slow one counts.
+fading = [8.0, 32.0, 0.2]
+
+[guesses]
+# Experts guessed for each of the next layers.
+ahead = [8, 6, 4, 2]
+# Which rows of a step: "first"; every row in turns, sharing the counts ("turns"); or each row with the counts ("each").
+rows = "each"
+# Rows from which a step asks for all of the next layer's experts instead.
+many = 128
+# A guess that comes once its layer has asked is held until the next layer asks.
+keep_late = true
+# Each row's best experts of the next layers measured against what those layers pick (the guesser's accuracy).
+measure = false
+
+[link]
+# Frames of 4 KiB in each slot of the link for everything, and of the small one's, for requests and replies.
+large_frames = 33
+small_frames = [5, 9]
+
+[placement]
+# The share of the experts the lead's disks hold that the helper runs instead.
+helper_share = 0.0
+
+[host]
+# Keeps the GPU from sleeping between steps.
+awake = true

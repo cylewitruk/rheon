@@ -44,6 +44,8 @@ mod base;
 mod element;
 #[cfg(feature = "ffn")]
 mod ffn;
+#[cfg(feature = "ssm")]
+mod gated;
 #[cfg(feature = "base")]
 mod math;
 #[cfg(feature = "moe")]
@@ -66,6 +68,16 @@ impl Backend {
     /// Creates the backend.
     pub const fn new() -> Self {
         Self
+    }
+}
+
+impl backend::ReadBack for Backend {
+    fn read_back(&self, buffer: &Buffer) -> Result<Vec<u8>> {
+        Ok(buffer.to_bytes())
+    }
+
+    fn read_with<T>(&self, buffer: &Buffer, look: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        Ok(look(&buffer.0.read()))
     }
 }
 
@@ -334,6 +346,10 @@ impl backend::DeviceBuffer for Buffer {
 pub struct Writer(Arc<Part>);
 
 impl backend::BufferWriter for Writer {
+    fn byte_len(&self) -> usize {
+        self.0.range.len()
+    }
+
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
         self.0.change(|to| {
             let len = to.len();
@@ -391,6 +407,8 @@ enum Command {
     Residual(residual::Op),
     #[cfg(feature = "ssm")]
     Ssm(Box<ssm::Op>),
+    #[cfg(feature = "ssm")]
+    GatedDelta(Box<gated::Op>),
     #[cfg(test)]
     Panic,
 }
@@ -415,6 +433,8 @@ impl Command {
             Self::Residual(op) => op.run(),
             #[cfg(feature = "ssm")]
             Self::Ssm(op) => op.run(),
+            #[cfg(feature = "ssm")]
+            Self::GatedDelta(op) => op.run(),
             #[cfg(test)]
             Self::Panic => panic!("test command"),
         }

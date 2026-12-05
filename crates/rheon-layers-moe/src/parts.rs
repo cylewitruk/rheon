@@ -7,21 +7,12 @@ use rheon_core::{
     ExpertParams, Experts, PickId, QuantFormat, RecordArithmetic, Records, Result, TensorDesc,
     WeightArithmetic,
 };
-use rheon_layers_base::Unary;
+use rheon_layers_base::{Binary, Elementwise, Unary};
 
 use crate::{ExpertRows, MoeCombine, RunsExperts, Swiglu, check_experts, pick_order};
 
-/// A function of two values, computed in `f32` and rounded to `T`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Binary {
-    /// Their sum.
-    Add,
-    /// Their product.
-    Multiply,
-}
-
-/// The steps that experts with matrices in format `Q` are made of. `T` is the type of activations.
-pub trait ExpertSteps<Q: QuantFormat>: Backend {
+/// The steps that experts with matrices in format `Q` are made of, besides [`Elementwise`]'s. `T` is the type of activations.
+pub trait ExpertSteps<Q: QuantFormat>: Elementwise {
     /// Encodes row `picks[i].row` of `x` as row `i` of `out`.
     fn take(
         &self,
@@ -59,27 +50,6 @@ pub trait ExpertSteps<Q: QuantFormat>: Backend {
         experts: &[ExpertRows<Self>],
         matrix: usize,
         x: &Self::Buffer,
-        out: &mut Self::Buffer,
-    ) -> Result<()>;
-
-    /// Encodes `out = T(op(x))` for each value.
-    fn unary(
-        &self,
-        batch: &mut Self::Batch,
-        dtype: DType,
-        op: Unary,
-        x: &Self::Buffer,
-        out: &mut Self::Buffer,
-    ) -> Result<()>;
-
-    /// Encodes `out = T(op(a, b))` for each value.
-    fn binary(
-        &self,
-        batch: &mut Self::Batch,
-        dtype: DType,
-        op: Binary,
-        a: &Self::Buffer,
-        b: &Self::Buffer,
         out: &mut Self::Buffer,
     ) -> Result<()>;
 }

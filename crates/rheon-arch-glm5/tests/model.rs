@@ -3,8 +3,13 @@
 use std::{
     assert_matches,
     cell::RefCell,
-    collections::HashMap,
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, HashMap},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 use rheon_arch_glm5::{
@@ -13,19 +18,25 @@ use rheon_arch_glm5::{
 };
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
-    Architecture as _, Backend as _, Commit, Cut, DType, Dense, DeviceBuffer as _, Error,
-    ExpertCatalog, ExpertKey, Experts, Priority, Profile, RecordArithmetic, Result, Sequence,
-    SequenceState as _, Set, Step, TensorDesc, TensorSource, TensorView, WeightArithmetic,
+    Architecture as _, Backend as _, Commit, Completion as _, Cut, DType, Dense, DeviceBuffer as _,
+    Error, ExpertCatalog, ExpertKey, Experts, Guesses, Priority, Profile, RecordArithmetic, Result,
+    Sequence, SequenceState as _, Set, Step, TensorDesc, TensorSource, TensorView,
+    WeightArithmetic,
     capability::ExactOn,
-    ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape},
+    ir::{Bindings, Block, Bound, PlanCtx, Scored, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
 };
 use rheon_experts::{Keep, OnDemand, Resident, SourceReader};
 use rheon_layers_attn::CacheRows;
+use rheon_layers_base::Picker;
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
     Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu,
 };
+use rheon_parallel_expert::{ExpertParallel, Placement};
+use rheon_sched_single::{Held, Read as EngineRead, Settings as EngineSettings};
+use rheon_transport::{Requests, Serves};
+use rheon_transport_inproc::{Requester, Server};
 
 type Routed = <Preset<Dense> as Parts>::Experts;
 type Store = OnDemand<Backend, SourceReader<Routed, Weights>>;
@@ -88,18 +99,24 @@ impl Weights {
         w.add(&format!("{p}embed_tokens.weight"), &[VOCAB, HIDDEN]);
         w.add(&format!("{p}norm.weight"), &[HIDDEN]);
         w.add("lm_head.weight", &[VOCAB, HIDDEN]);
-        for layer in 0..3 {
+        // Layer 3 guesses further ahead: it has no hyper-connections.
+        let draft = format!("{p}layers.3");
+        for norm in ["enorm", "hnorm", "shared_head.norm"] {
+            w.add(&format!("{draft}.{norm}.weight"), &[HIDDEN]);
+        }
+        w.add(&format!("{draft}.eh_proj.weight"), &[HIDDEN, 2 * HIDDEN]);
+        for layer in 0..4 {
             let l = format!("{p}layers.{layer}");
             for norm in ["input_layernorm", "post_attention_layernorm"] {
                 w.add(&format!("{l}.{norm}.weight"), &[HIDDEN]);
             }
-            for part in ["attn", "ffn"] {
+            for part in ["attn", "ffn"].into_iter().filter(|_| layer < 3) {
                 w.add(&format!("{l}.hc_{part}_fn"), &[15, 3 * HIDDEN]);
                 w.add(&format!("{l}.hc_{part}_base"), &[15]);
                 w.add(&format!("{l}.hc_{part}_scale"), &[3]);
             }
             let a = format!("{l}.self_attn");
-            let parts: &[(&str, &[usize])] = if layer == 1 {
+            let parts: &[(&str, &[usize])] = if layer % 2 == 1 {
                 &[
                     ("q_a_proj.weight", &[3, HIDDEN]),
                     ("q_a_layernorm.weight", &[3]),
@@ -170,6 +187,17 @@ impl Weights {
     }
 }
 
+/// The document, with a layer that guesses further ahead.
+fn drafting(t: DType) -> Config {
+    let document = document().replace(
+        "\"num_hidden_layers\": 3",
+        "\"num_hidden_layers\": 3, \"num_nextn_predict_layers\": 1",
+    );
+    serde_json::from_str::<Config>(&document)
+        .unwrap()
+        .with_dtype(t)
+}
+
 fn catalog() -> Arc<ExpertCatalog<Routed>> {
     catalog_of(&config(DType::F32))
 }
@@ -209,8 +237,13 @@ fn model_of(config: Config) -> Model {
 }
 
 fn plan(model: &Model, shape: StepShape) -> StepPlan<Backend> {
+    plan_scoring(model, shape, Scored::Every)
+}
+
+fn plan_scoring(model: &Model, shape: StepShape, scored: Scored) -> StepPlan<Backend> {
     let backend = Backend::new();
-    Model::plan(model.config(), shape, &mut PlanCtx::new(&backend)).unwrap()
+    let mut cx = PlanCtx::new(&backend).scoring(scored);
+    Model::plan(model.config(), shape, &mut cx).unwrap()
 }
 
 type Seq = Sequence<State<Backend>, Backend>;
@@ -225,23 +258,45 @@ fn step(
     each: &[usize],
     accepted: &[usize],
 ) -> Result<(Vec<u8>, Vec<Commit>)> {
-    let queue = Backend::new().new_queue()?;
     let plan = plan(model, shape);
-    let mut values = Bindings::new(&plan);
+    step_of(model, &plan, tokens, sequences, (each, accepted))
+}
+
+/// The same, of `plan`.
+fn step_of(
+    model: &Model,
+    plan: &StepPlan<Backend>,
+    tokens: &[u32],
+    sequences: &mut [&mut Seq],
+    (each, accepted): (&[usize], &[usize]),
+) -> Result<(Vec<u8>, Vec<Commit>)> {
+    let shape = plan.shape();
+    let queue = Backend::new().new_queue()?;
+    let mut values = Bindings::new(plan);
     let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
     values.bind(plan.inputs()[0], Bound::Buffer(Buffer::from_bytes(bytes)))?;
     let mut step = Step::new(&queue);
     for (sequence, &tokens) in sequences.iter_mut().zip(each) {
-        step.stage(sequence, tokens)?;
+        // A check's rows may be kept in part.
+        if matches!(shape, StepShape::Verify { .. }) {
+            step.stage_checked(sequence, tokens)?;
+        } else {
+            step.stage(sequence, tokens)?;
+        }
     }
-    let boundaries = Model::boundaries(&plan);
+    let boundaries = Model::boundaries(plan);
     let stages: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
     let mut routes = boundaries.iter();
     let members: Vec<&Seq> = sequences.iter().map(|s| &**s).collect();
+    let picker = Picker {
+        backend: &Backend::new(),
+        dtype: model.config().dtype,
+        width: model.config().vocab,
+    };
     step.encode_segmented(
         &queue,
-        &plan,
-        &(Arch(model),),
+        plan,
+        &(Arch(model), picker),
         &mut values,
         &members,
         &stages,
@@ -252,8 +307,11 @@ fn step(
     )?;
     drop(members);
     let commits = step.submit(&queue)?.finish(sequences, accepted)?;
-    let logits = plan.stages().last().unwrap().outputs[0];
-    Ok((values.buffer(logits)?.to_bytes(), commits))
+    // A plan without a head scores nothing; one that picks gives its best tokens.
+    let best = plan.stages().iter().find(|s| s.block == Block::Best);
+    let head = best.or_else(|| plan.stages().iter().find(|s| s.block == Block::Head));
+    let logits = head.map(|head| values.buffer(head.outputs[0]).map(Buffer::to_bytes));
+    Ok((logits.transpose()?.unwrap_or_default(), commits))
 }
 
 /// Decodes `tokens` one by one, and returns all their logits.
@@ -274,6 +332,60 @@ fn sequence(model: &Model) -> Seq {
 }
 
 const TOKENS: [u32; 9] = [3, 1, 4, 1, 5, 9, 2, 6, 10];
+
+/// A prompt chunk that scores only its last row gives that row's scores, and leaves the same state.
+#[test]
+fn a_prompt_scored_at_its_last_row_gives_that_rows_scores() {
+    let model = model(DType::BF16);
+    let shape = StepShape::Prefill { tokens: 5 };
+    let row = VOCAB * DType::BF16.size_bytes();
+    let (mut every, mut last) = (sequence(&model), sequence(&model));
+    let all = step(&model, shape, &TOKENS[..5], &mut [&mut every], &[5], &[5]).unwrap();
+    let plan = plan_scoring(&model, shape, Scored::Last);
+    let one = step_of(&model, &plan, &TOKENS[..5], &mut [&mut last], (&[5], &[5])).unwrap();
+    assert_eq!(one.0, all.0[4 * row..]);
+    let after = decode(&model, &mut every, &[9, 2]);
+    assert_eq!(decode(&model, &mut last, &[9, 2]), after);
+    // Other steps score every row, and a chunk of one row is its last.
+    let verify = plan_scoring(&model, StepShape::Verify { draft: 2 }, Scored::Last);
+    let one = plan_scoring(&model, StepShape::Prefill { tokens: 1 }, Scored::Last);
+    for plan in [verify, one] {
+        assert!(!plan.stages().iter().any(|s| s.block == Block::LastRows));
+    }
+    // A chunk that another follows scores nothing, and goes on the same.
+    let mut none = sequence(&model);
+    let plan = plan_scoring(&model, shape, Scored::Nothing);
+    // It ends with the last attention: nothing after it is read.
+    let last = plan.stages().last().map(|s| s.block.clone());
+    assert_matches!(last, Some(Block::Attention { .. }));
+    step_of(&model, &plan, &TOKENS[..5], &mut [&mut none], (&[5], &[5])).unwrap();
+    assert_eq!(decode(&model, &mut none, &[9, 2]), after);
+}
+
+/// Its weights are loaded on request, and its experts are in the catalog if the checkpoint has them.
+#[test]
+fn layers_that_guess_are_loaded_on_request() {
+    let config = drafting(DType::F32);
+    assert_eq!((config.layers.len(), config.drafts.len()), (3, 1));
+    assert_eq!(config_reads_layers(&catalog_of(&config)), [1, 2, 3]);
+    assert_eq!(config_reads_layers(&catalog()), [1, 2]);
+    let loaded = model_of(config).with_drafts(&Dense, &Weights::new(), &Coverage::default());
+    assert!(loaded.is_ok());
+    // Without its weights, or for a model that has none.
+    let mut missing = Weights::new();
+    missing
+        .0
+        .retain(|name, _| !name.contains("layers.3.eh_proj"));
+    let refused =
+        model_of(drafting(DType::F32)).with_drafts(&Dense, &missing, &Coverage::default());
+    assert_matches!(refused.map(|_| ()), Err(Error::InvalidConfig(_)));
+    let none = model(DType::F32).with_drafts(&Dense, &Weights::new(), &Coverage::default());
+    assert_matches!(none.map(|_| ()), Err(Error::InvalidConfig(_)));
+}
+
+fn config_reads_layers(catalog: &ExpertCatalog<Routed>) -> Vec<u16> {
+    catalog.layers().map(|(layer, _)| layer).collect()
+}
 
 #[test]
 fn config_reads_a_checkpoints_document() {
@@ -786,13 +898,44 @@ fn sequences_in_one_step_equal_their_solo_runs() {
     assert_eq!(decode(&model, &mut a, &[3]), decode(&model, &mut c, &[3]));
 }
 
+/// Any first part of a check's rows is kept as if those rows had been decoded alone, also its recurrent states. Then a checkpoint and a
+/// fork from it go on the same way.
 #[test]
-fn a_rejected_draft_replays_from_the_checkpoint() {
+fn checked_rows_are_kept_in_part() {
+    let model = model(DType::BF16);
+    for kept in 1..=3 {
+        let mut checked = sequence(&model);
+        decode(&model, &mut checked, &TOKENS[..5]);
+        let shape = StepShape::Verify { draft: 2 };
+        let rows = [9, 2, 0];
+        let (logits, commits) =
+            step(&model, shape, &rows, &mut [&mut checked], &[3], &[kept]).unwrap();
+        assert_eq!(
+            (commits, checked.position()),
+            (vec![Commit::Truncated], 5 + kept)
+        );
+
+        let mut plain = sequence(&model);
+        decode(&model, &mut plain, &TOKENS[..5]);
+        assert_eq!(logits, decode(&model, &mut plain, &rows));
+        let mut plain = sequence(&model);
+        decode(&model, &mut plain, &[&TOKENS[..5], &rows[..kept]].concat());
+        let mut fork = sequence(&model);
+        fork.restore(checked.checkpoint()).unwrap();
+        let next = decode(&model, &mut plain, &[4, 6]);
+        assert_eq!(decode(&model, &mut checked, &[4, 6]), next, "{kept}");
+        assert_eq!(decode(&model, &mut fork, &[4, 6]), next, "{kept}");
+    }
+}
+
+/// A step that wasn't staged as a check keeps nothing of fewer rows: they are asked for again.
+#[test]
+fn a_step_that_is_not_a_check_replays_when_cut_short() {
     let model = model(DType::BF16);
     let mut draft = sequence(&model);
     decode(&model, &mut draft, &TOKENS[..5]);
     let checkpoint = draft.checkpoint();
-    let shape = StepShape::Verify { draft: 3 };
+    let shape = StepShape::Prefill { tokens: 3 };
     let (_, commits) = step(&model, shape, &[9, 2, 0], &mut [&mut draft], &[3], &[2]).unwrap();
     assert_eq!((commits, draft.position()), (vec![Commit::Replay], 5));
     draft.restore(checkpoint).unwrap();
@@ -944,6 +1087,7 @@ impl Lower<Backend, State<Backend>> for Copying<'_> {
                     held.push(rows(&cache.latents, 5));
                     held.extend([&index.keys, &index.gates, &index.pooled].map(|s| rows(s, 3)));
                 }
+                _ => unreachable!("only attention is held here"),
             }
         }
         self.0.lower(stage, cx)
@@ -1098,7 +1242,7 @@ fn verified_rows_equal_decoded_ones_in_the_native_profile() {
     let (mut verified, mut decoded) = (sequence(&model), sequence(&model));
     decode(&model, &mut verified, &TOKENS[..5]);
     decode(&model, &mut decoded, &TOKENS[..5]);
-    let shape = StepShape::Verify { draft: 4 };
+    let shape = StepShape::Verify { draft: 3 };
     let rows = &TOKENS[5..];
     let (logits, _) = step(&model, shape, rows, &mut [&mut verified], &[4], &[4]).unwrap();
     assert_eq!(logits, decode(&model, &mut decoded, rows));
@@ -2372,5 +2516,1408 @@ mod quantized {
         } else {
             RecordArithmetic::default()
         }
+    }
+}
+
+/// A model whose layer 3 guesses further ahead, with guessing on. In the native profile, how steps are cut changes nothing.
+fn guessing_model() -> Model {
+    let config = drafting(DType::F32).with_profile(Profile::Native);
+    let catalog = catalog_of(&config);
+    let slots = u32::from(EXPERTS) * 3 / 2;
+    let reader = SourceReader::new(Arc::clone(&catalog), Weights::new());
+    let store = OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap();
+    let backend = Arc::new(Backend::new());
+    let model = Glm5::load(
+        backend,
+        config,
+        &Dense,
+        &Weights::new(),
+        catalog,
+        store,
+        &Coverage::default(),
+    );
+    model
+        .unwrap()
+        .with_drafts(&Dense, &Weights::new(), &Coverage::default())
+        .unwrap()
+}
+
+fn token_buffer(tokens: &[u32]) -> Buffer {
+    Buffer::from_bytes(tokens.iter().flat_map(|t| t.to_le_bytes()).collect())
+}
+
+/// The shape of a step of `rows` tokens, after which `next` is read; without it, a prompt chunk.
+const fn guess_shape(rows: usize, next: Option<u32>) -> StepShape {
+    match (next, rows) {
+        (None, tokens) => StepShape::Prefill { tokens },
+        (Some(_), 1) => StepShape::Decode { sequences: 1 },
+        (Some(_), rows) => StepShape::Verify { draft: rows - 1 },
+    }
+}
+
+/// The logits of each head of `plan`: of the step's rows, then of the guess, if one is made.
+fn heads(plan: &StepPlan<Backend>, values: &Bindings<Backend>) -> Vec<Vec<u8>> {
+    let heads = plan.stages().iter().filter(|s| s.block == Block::Head);
+    heads
+        .map(|s| values.buffer(s.outputs[0]).unwrap().to_bytes())
+        .collect()
+}
+
+/// What a step gives: the logits of its rows, of the guess after them if one is made, and the outputs of the blocks it was asked
+/// to watch, in their order.
+type Guessed = (Vec<u8>, Option<Vec<u8>>, Vec<Vec<u8>>);
+
+/// Runs a step of `tokens` for `sequence`, whose first `kept` are kept and after which `next` is read, and finishes it keeping
+/// `finished`.
+fn guess_step_as(
+    model: &Model,
+    sequence: &mut Seq,
+    (tokens, kept, next): (&[u32], usize, Option<u32>),
+    finished: usize,
+    watch: &[Block],
+) -> Result<Guessed> {
+    let shape = guess_shape(tokens.len(), next);
+    let after = sequence.state().successors(tokens, kept, next)?;
+    let queue = Backend::new().new_queue()?;
+    let plan = plan(model, shape);
+    let mut values = Bindings::new(&plan);
+    let watched: Vec<_> = watch
+        .iter()
+        .map(|block| {
+            plan.stages()
+                .iter()
+                .find(|s| s.block == *block)
+                .unwrap()
+                .outputs[0]
+        })
+        .collect();
+    for &value in &watched {
+        values.keep(value);
+    }
+    values.bind(plan.inputs()[0], Bound::Buffer(token_buffer(tokens)))?;
+    let (_, input) = Model::draft_input(&plan).expect("a layer that guesses");
+    values.bind(input, Bound::Buffer(token_buffer(&after)))?;
+    let mut step = Step::new(&queue);
+    if matches!(shape, StepShape::Verify { .. }) {
+        step.stage_checked(sequence, tokens.len())?;
+    } else {
+        step.stage(sequence, tokens.len())?;
+    }
+    let boundaries = Model::boundaries(&plan);
+    let cuts: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
+    let mut routes = boundaries.iter();
+    step.encode_segmented(
+        &queue,
+        &plan,
+        &(Arch(model),),
+        &mut values,
+        &[&*sequence],
+        &cuts,
+        |done, values| model.land(done, routes.next().unwrap(), values),
+    )?;
+    step.submit(&queue)?.finish(&mut [sequence], &[finished])?;
+    let mut heads = heads(&plan, &values).into_iter();
+    let watched = watched
+        .iter()
+        .map(|&value| values.buffer(value).unwrap().to_bytes());
+    Ok((heads.next().unwrap(), heads.next(), watched.collect()))
+}
+
+/// Runs a check of `tokens` whose device decides what it keeps, and finishes it keeping `finish` rows, or what it decided. Returns
+/// the decision and the guess after it.
+fn device_check(
+    model: &Model,
+    sequence: &mut Seq,
+    tokens: &[u32],
+    finish: Option<usize>,
+) -> Result<(rheon_core::Decision, Vec<u32>)> {
+    let backend = Backend::new();
+    let shape = StepShape::Verify {
+        draft: tokens.len() - 1,
+    };
+    let plan = Model::plan(
+        model.config(),
+        shape,
+        &mut PlanCtx::new(&backend).deciding(true),
+    )?;
+    let mut values = Bindings::new(&plan);
+    let stage = |block: Block| plan.stages().iter().filter(move |s| s.block == block);
+    let record = stage(Block::DraftInput { decided: true })
+        .next()
+        .unwrap()
+        .outputs[1];
+    let guess = stage(Block::Best).nth(1).unwrap().outputs[0];
+    values.keep(record);
+    values.keep(guess);
+    values.bind(plan.inputs()[0], Bound::Buffer(token_buffer(tokens)))?;
+    let queue = backend.new_queue()?;
+    let waited = sequence.state().waits();
+    let mut step = Step::new(&queue);
+    step.stage_checked(sequence, tokens.len())?;
+    let boundaries = Model::boundaries(&plan);
+    let cuts: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
+    let mut routes = boundaries.iter();
+    let picker = Picker {
+        backend: &backend,
+        dtype: model.config().dtype,
+        width: model.config().vocab,
+    };
+    step.encode_segmented(
+        &queue,
+        &plan,
+        &(Arch(model), picker),
+        &mut values,
+        &[&*sequence],
+        &cuts,
+        |done, values| model.land(done, routes.next().unwrap(), values),
+    )?;
+    let submitted = step.submit(&queue)?;
+    for done in submitted.completions() {
+        done.wait_host()?;
+    }
+    let decision =
+        rheon_core::Decision::read(&values.buffer(record)?.to_bytes(), tokens.len(), waited)
+            .unwrap();
+    submitted.finish(&mut [sequence], &[finish.unwrap_or(decision.kept)])?;
+    let ids = values.buffer(guess)?.to_bytes();
+    Ok((
+        decision,
+        ids.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect(),
+    ))
+}
+
+/// A check whose device decides keeps what the host would from the same picks: the same decision, guess, and steps after it. A
+/// finish with another count is refused, and one with none keeps nothing.
+#[test]
+fn checks_decided_on_the_device_keep_what_the_host_would() {
+    let model = guessing_model();
+    let history = |sequence: &mut Seq| {
+        guess_step(&model, sequence, &TOKENS[..5], 5, None);
+        guess_step(&model, sequence, &[7], 1, Some(2));
+    };
+    // What the check's first row picks: the guess that is right.
+    let mut probe = sequence(&model);
+    history(&mut probe);
+    let first = picks(&guess_step(&model, &mut probe, &[2, 0], 1, Some(0)).0)[0];
+    for guess in [first, (first + 1) % u32::try_from(VOCAB).unwrap()] {
+        let (mut host, mut device) = (sequence(&model), sequence(&model));
+        history(&mut host);
+        history(&mut device);
+        let tokens = [2, guess];
+        let (decision, guessed) = device_check(&model, &mut device, &tokens, None).unwrap();
+        let (logits, host_guess) = guess_step(
+            &model,
+            &mut host,
+            &tokens,
+            decision.kept,
+            Some(decision.next),
+        );
+        assert_eq!(
+            decision,
+            rheon_core::decide(&picks(&logits), &tokens),
+            "{guess}"
+        );
+        assert_eq!(decision.kept, if guess == first { 2 } else { 1 });
+        assert_eq!(guessed, picks(&host_guess.unwrap()));
+        let after = |sequence: &mut Seq| guess_step(&model, sequence, &[decision.next], 1, Some(3));
+        assert_eq!(after(&mut device), after(&mut host));
+    }
+    // Checks of what the layer that guesses guessed, right or not, for as long as the pooled index fills its blocks.
+    let (mut host, mut device) = (sequence(&model), sequence(&model));
+    history(&mut host);
+    history(&mut device);
+    let (mut held, mut guess) = (2, first);
+    for round in 0..9 {
+        let tokens = [held, guess];
+        let (decision, guessed) = device_check(&model, &mut device, &tokens, None).unwrap();
+        let (logits, host_guess) = guess_step(
+            &model,
+            &mut host,
+            &tokens,
+            decision.kept,
+            Some(decision.next),
+        );
+        assert_eq!(
+            decision,
+            rheon_core::decide(&picks(&logits), &tokens),
+            "round {round}"
+        );
+        assert_eq!(guessed, picks(&host_guess.unwrap()), "round {round}");
+        (held, guess) = (decision.next, guessed[0]);
+    }
+    let after = |sequence: &mut Seq| guess_step(&model, sequence, &[held], 1, Some(3));
+    assert_eq!(after(&mut device), after(&mut host));
+    // Another count than decided is refused; none keeps nothing.
+    let mut wrong = sequence(&model);
+    history(&mut wrong);
+    let refused = device_check(&model, &mut wrong, &[2, first], Some(1));
+    assert_matches!(refused, Err(Error::InvalidConfig(_)));
+    let (mut none, mut untouched) = (sequence(&model), sequence(&model));
+    history(&mut none);
+    history(&mut untouched);
+    device_check(&model, &mut none, &[2, first], Some(0)).unwrap();
+    let after = |sequence: &mut Seq| guess_step(&model, sequence, &[2], 1, Some(3));
+    assert_eq!(after(&mut none), after(&mut untouched));
+}
+
+/// The same, finished keeping what it kept.
+fn guess_step(
+    model: &Model,
+    sequence: &mut Seq,
+    tokens: &[u32],
+    kept: usize,
+    next: Option<u32>,
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    let (logits, guess, _) =
+        guess_step_as(model, sequence, (tokens, kept, next), kept, &[]).unwrap();
+    (logits, guess)
+}
+
+/// The guesses after a prompt don't depend on how it's cut, nor on whether it's read a token at a time. Odd cuts leave a row
+/// waiting where it finishes a block of the index in the next chunk.
+#[test]
+fn guesses_do_not_depend_on_how_a_prompt_is_cut() {
+    let model = guessing_model();
+    let tokens: Vec<u32> = (0..12).map(|i| (i * 7 + i * i) % 11).collect();
+    let read = |cuts: &[usize]| {
+        let mut sequence = sequence(&model);
+        let mut rest = &tokens[..];
+        for &rows in cuts {
+            let (piece, after) = rest.split_at(rows);
+            assert_eq!(guess_step(&model, &mut sequence, piece, rows, None).1, None);
+            rest = after;
+        }
+        // The rest a token at a time, each with the one after it.
+        for (at, &token) in rest.iter().enumerate() {
+            let next = rest.get(at + 1).copied().unwrap_or(4);
+            guess_step(&model, &mut sequence, &[token], 1, Some(next));
+        }
+        [(4, 7), (7, 2)]
+            .map(|(token, next)| guess_step(&model, &mut sequence, &[token], 1, Some(next)))
+    };
+    let decoded = read(&[]);
+    assert!(decoded.iter().all(|(_, guess)| guess.is_some()));
+    for cuts in [
+        &[12][..],
+        &[5, 7],
+        &[1, 11],
+        &[3, 3, 3, 3],
+        &[11],
+        &[6],
+        &[1],
+    ] {
+        assert_eq!(read(cuts), decoded, "{cuts:?}");
+    }
+}
+
+/// With limits, the extra layer's weights are checked on their own: its source needn't have the model's others.
+#[test]
+fn layers_that_guess_load_alone_with_limits() {
+    let mut config = drafting(DType::BF16);
+    config.limits = Some(ProductLimits {
+        forward: Vec::new(),
+        wide: 13,
+        transposed: 4,
+        experts: ExpertLimits {
+            sorted: 34,
+            picks: 16,
+            per_expert: 4,
+        },
+    });
+    let mut alone = Weights::new();
+    alone.0.retain(|name, _| name.contains("layers.3."));
+    let loaded = model_of(config).with_drafts(&Dense, &alone, &Coverage::default());
+    assert!(loaded.is_ok());
+}
+
+/// A check that keeps some of its rows guesses as they would, read a token at a time, and leaves the same state.
+#[test]
+fn a_check_guesses_as_its_kept_rows_one_by_one() {
+    let model = guessing_model();
+    let rows = [9, 2, 0];
+    for kept in 1..=3 {
+        let mut checked = sequence(&model);
+        guess_step(&model, &mut checked, &TOKENS[..5], 5, None);
+        let (_, guess) = guess_step(&model, &mut checked, &rows, kept, Some(8));
+        let mut plain = sequence(&model);
+        guess_step(&model, &mut plain, &TOKENS[..5], 5, None);
+        let mut last = None;
+        for at in 0..kept {
+            let next = rows.get(at + 1).copied().filter(|_| at + 1 < kept);
+            let next = next.unwrap_or(8);
+            last = guess_step(&model, &mut plain, &rows[at..=at], 1, Some(next)).1;
+        }
+        assert_eq!((guess.is_some(), &guess), (true, &last), "{kept}");
+        assert_eq!(
+            guess_step(&model, &mut checked, &[8], 1, Some(3)),
+            guess_step(&model, &mut plain, &[8], 1, Some(3)),
+            "{kept}"
+        );
+    }
+}
+
+/// A check that decided how many rows it keeps refuses another count. Keeping none changes nothing.
+#[test]
+fn a_check_keeps_only_what_it_decided() {
+    let model = guessing_model();
+    let mut checked = sequence(&model);
+    guess_step(&model, &mut checked, &TOKENS[..5], 5, None);
+    let rows: &[u32] = &[9, 2, 0];
+    for finished in [1, 3] {
+        let refused = guess_step_as(&model, &mut checked, (rows, 2, Some(8)), finished, &[]);
+        assert_matches!(refused, Err(Error::InvalidConfig(_)), "{finished}");
+        assert_eq!(checked.position(), 5);
+    }
+    guess_step_as(&model, &mut checked, (rows, 2, Some(8)), 0, &[]).unwrap();
+    let mut plain = sequence(&model);
+    guess_step(&model, &mut plain, &TOKENS[..5], 5, None);
+    assert_eq!(
+        guess_step(&model, &mut checked, &[6], 1, Some(3)),
+        guess_step(&model, &mut plain, &[6], 1, Some(3))
+    );
+}
+
+/// A fork of a sequence whose last row waits pairs that row with its own next token.
+#[test]
+fn a_fork_pairs_the_row_that_waits_with_its_own_token() {
+    let model = guessing_model();
+    let mut first = sequence(&model);
+    guess_step(&model, &mut first, &TOKENS[..5], 5, None);
+    assert!(first.state().waits());
+    let mut fork = sequence(&model);
+    fork.restore(first.checkpoint()).unwrap();
+    let one = guess_step(&model, &mut first, &[5], 1, Some(2));
+    let other = guess_step(&model, &mut fork, &[7], 1, Some(2));
+    assert_ne!(one.1, other.1);
+    let mut fresh = sequence(&model);
+    guess_step(&model, &mut fresh, &TOKENS[..5], 5, None);
+    assert_eq!(guess_step(&model, &mut fresh, &[7], 1, Some(2)), other);
+}
+
+/// A plan that picks gives each row's best token, as the scores of one that doesn't say, for prompt chunks and decodes.
+#[test]
+fn picked_tokens_are_the_best_of_the_scores() {
+    let model = model(DType::F32);
+    let backend = Backend::new();
+    let picking = |shape| {
+        Model::plan(
+            model.config(),
+            shape,
+            &mut PlanCtx::new(&backend).picking(true),
+        )
+        .unwrap()
+    };
+    let (mut plain, mut picked) = (sequence(&model), sequence(&model));
+    let prompt = StepShape::Prefill { tokens: 4 };
+    let (scores, _) = step(&model, prompt, &TOKENS[..4], &mut [&mut plain], &[4], &[4]).unwrap();
+    let (best, _) = step_of(
+        &model,
+        &picking(prompt),
+        &TOKENS[..4],
+        &mut [&mut picked],
+        (&[4], &[4]),
+    )
+    .unwrap();
+    let ids = |bytes: &[u8]| -> Vec<u32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect()
+    };
+    assert_eq!(ids(&best), picks(&scores));
+    // A chunk that scores nothing, then one that scores its last row: that row's pick.
+    let (mut first, mut second) = (sequence(&model), sequence(&model));
+    let chunks = |scored| {
+        let mut cx = PlanCtx::new(&backend).scoring(scored).picking(true);
+        Model::plan(model.config(), prompt, &mut cx).unwrap()
+    };
+    step_of(
+        &model,
+        &chunks(Scored::Nothing),
+        &TOKENS[..4],
+        &mut [&mut first],
+        (&[4], &[4]),
+    )
+    .unwrap();
+    let (last, _) = step_of(
+        &model,
+        &chunks(Scored::Last),
+        &TOKENS[4..8],
+        &mut [&mut first],
+        (&[4], &[4]),
+    )
+    .unwrap();
+    step(&model, prompt, &TOKENS[..4], &mut [&mut second], &[4], &[4]).unwrap();
+    let (every, _) = step(
+        &model,
+        prompt,
+        &TOKENS[4..8],
+        &mut [&mut second],
+        &[4],
+        &[4],
+    )
+    .unwrap();
+    assert_eq!(ids(&last), picks(&every)[3..]);
+    let decode = StepShape::Decode { sequences: 1 };
+    for &token in &TOKENS[4..] {
+        let (scores, _) = step(&model, decode, &[token], &mut [&mut plain], &[1], &[1]).unwrap();
+        let (best, _) = step_of(
+            &model,
+            &picking(decode),
+            &[token],
+            &mut [&mut picked],
+            (&[1], &[1]),
+        )
+        .unwrap();
+        assert_eq!(ids(&best), picks(&scores));
+    }
+}
+
+/// The best of `logits`, rows of `VOCAB` `f32` scores.
+fn picks(logits: &[u8]) -> Vec<u32> {
+    let scores: Vec<f32> = logits
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    let best = |row: &[f32]| {
+        let at = (0..row.len()).max_by(|&a, &b| row[a].total_cmp(&row[b]).then(b.cmp(&a)));
+        u32::try_from(at.unwrap()).unwrap()
+    };
+    scores
+        .as_chunks::<VOCAB>()
+        .0
+        .iter()
+        .map(|row| best(row))
+        .collect()
+}
+
+/// How many rows a check keeps, and the token after them.
+type Decision = (usize, u32);
+
+/// A check of `rows` for `sequence`, where the host reads the scores mid-step and `decide` says from them how many rows are kept
+/// and the token after them. The tokens after the pairs' rows that it binds end with `extra`. Returns the guess's logits, and what
+/// was decided.
+fn decide_mid_step(
+    model: &Model,
+    sequence: &mut Seq,
+    (rows, extra): (&[u32], &[u32]),
+    mut decide: impl FnMut(&[u8]) -> Result<Decision>,
+) -> Result<(Option<Vec<u8>>, Decision)> {
+    let shape = StepShape::Verify {
+        draft: rows.len() - 1,
+    };
+    let queue = Backend::new().new_queue()?;
+    let plan = plan(model, shape);
+    let mut values = Bindings::new(&plan);
+    values.bind(plan.inputs()[0], Bound::Buffer(token_buffer(rows)))?;
+    let (draft, input) = Model::draft_input(&plan).unwrap();
+    let head = plan.stages().iter().find(|s| s.block == Block::Head);
+    let logits = head.unwrap().outputs[0];
+    let mut step = Step::new(&queue);
+    step.stage_checked(sequence, rows.len())?;
+    let boundaries = Model::boundaries(&plan);
+    let mut cuts: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
+    cuts.push(Cut::Land(draft));
+    cuts.sort_by_key(|cut| cut.stage());
+    let (mut lands, mut routes) = (cuts.iter().map(|cut| cut.stage()), boundaries.iter());
+    let mut decided = None;
+    step.encode_segmented(
+        &queue,
+        &plan,
+        &(Arch(model),),
+        &mut values,
+        &[&*sequence],
+        &cuts,
+        |done, values| {
+            if lands.next() != Some(draft) {
+                return model.land(done, routes.next().unwrap(), values);
+            }
+            done.wait()?;
+            let (kept, next) = decide(&values.buffer(logits)?.to_bytes())?;
+            let mut after = sequence.state().successors(rows, kept, Some(next))?;
+            after.extend(extra);
+            decided = Some((kept, next));
+            values.bind(input, Bound::Buffer(token_buffer(&after)))
+        },
+    )?;
+    let (kept, next) = decided.unwrap();
+    step.submit(&queue)?.finish(&mut [sequence], &[kept])?;
+    Ok((heads(&plan, &values).pop(), (kept, next)))
+}
+
+/// The host reads the scores mid-step, and decides there what is kept and the token after it. The guess is the one of a step
+/// that knew it before.
+#[test]
+fn the_host_decides_what_is_kept_mid_step() {
+    let model = guessing_model();
+    let mut checked = sequence(&model);
+    guess_step(&model, &mut checked, &TOKENS[..5], 5, None);
+    let rows: &[u32] = &[9, 2, 0];
+    let (guess, (kept, next)) = decide_mid_step(&model, &mut checked, (rows, &[]), |logits| {
+        let picks = picks(logits);
+        let right = picks
+            .iter()
+            .zip(&rows[1..])
+            .take_while(|(a, b)| a == b)
+            .count();
+        Ok((right + 1, picks[right]))
+    })
+    .unwrap();
+    let mut known = sequence(&model);
+    guess_step(&model, &mut known, &TOKENS[..5], 5, None);
+    assert_eq!(
+        guess,
+        guess_step(&model, &mut known, rows, kept, Some(next)).1
+    );
+}
+
+/// A failure after the model's head publishes nothing: where the host decides, or in the extra layer, once the decision is bound.
+/// The check can then be run again.
+#[test]
+fn a_failure_after_the_head_changes_nothing() {
+    let model = guessing_model();
+    let mut checked = sequence(&model);
+    guess_step(&model, &mut checked, &TOKENS[..5], 5, None);
+    let rows: &[u32] = &[9, 2, 0];
+    let failed = decide_mid_step(&model, &mut checked, (rows, &[]), |_| {
+        Err(Error::Backend("refused".into()))
+    });
+    assert_matches!(failed, Err(Error::Backend(_)));
+    assert_eq!((checked.position(), checked.state().waits()), (5, true));
+    // One token more than the step has room for: the extra layer's input refuses it.
+    let failed = decide_mid_step(&model, &mut checked, (rows, &[1]), |_| Ok((3, 8)));
+    assert_matches!(failed, Err(Error::Shape(_)));
+    assert_eq!((checked.position(), checked.state().waits()), (5, true));
+    let mut known = sequence(&model);
+    guess_step(&model, &mut known, &TOKENS[..5], 5, None);
+    assert_eq!(
+        guess_step(&model, &mut checked, rows, 2, Some(8)),
+        guess_step(&model, &mut known, rows, 2, Some(8))
+    );
+}
+
+fn floats(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect()
+}
+
+/// `T(weight · T(x / sqrt(mean(x²) + eps)))`, in `f32`.
+fn rms_norm(x: &[f32], weight: &[f32]) -> Vec<f32> {
+    #[expect(clippy::cast_precision_loss, reason = "a few values")]
+    let mean = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let scale = (mean + 1e-5).sqrt().recip();
+    x.iter().zip(weight).map(|(v, w)| w * (v * scale)).collect()
+}
+
+/// The extra layer's input, worked out here from the model's rows and the tokens after them: each token's embedding, normed, then
+/// its row, normed, side by side, through the product. The prompt's last row waited for the decoded token.
+#[test]
+fn the_extra_layers_input_is_its_formula() {
+    let model = guessing_model();
+    let mut sequence = sequence(&model);
+    let watch = [
+        Block::ResidualMerge { norm: 0 },
+        Block::DraftInput { decided: false },
+    ];
+    let prompt = (&TOKENS[..5], 5, None);
+    let (_, _, prompt) = guess_step_as(&model, &mut sequence, prompt, 5, &watch).unwrap();
+    let decoded = (&TOKENS[5..6], 1, Some(2));
+    let (_, _, decoded) = guess_step_as(&model, &mut sequence, decoded, 1, &watch).unwrap();
+    let rows = |bytes: &[u8]| {
+        floats(bytes)
+            .chunks(HIDDEN)
+            .map(<[f32]>::to_vec)
+            .collect::<Vec<_>>()
+    };
+    let (prompt_rows, decoded_rows) = (rows(&prompt[0]), rows(&decoded[0]));
+    let weights = Weights::new();
+    let get = |name: &str| floats(&weights.0[&format!("model.language_model.{name}")].1);
+    let (embed, enorm, hnorm) = (
+        get("embed_tokens.weight"),
+        get("layers.3.enorm.weight"),
+        get("layers.3.hnorm.weight"),
+    );
+    let join = get("layers.3.eh_proj.weight");
+    let pairs = [(&prompt_rows[4], TOKENS[5]), (&decoded_rows[0], 2)];
+    let want: Vec<f32> = pairs
+        .iter()
+        .flat_map(|(row, token)| {
+            let at = usize::try_from(*token).unwrap() * HIDDEN;
+            let sides = [
+                rms_norm(&embed[at..at + HIDDEN], &enorm),
+                rms_norm(row, &hnorm),
+            ]
+            .concat();
+            let product =
+                |weights: &[f32]| weights.iter().zip(&sides).map(|(w, v)| w * v).sum::<f32>();
+            join.chunks(2 * HIDDEN).map(product).collect::<Vec<_>>()
+        })
+        .collect();
+    let got = floats(&decoded[1]);
+    assert_eq!(got.len(), want.len());
+    let near = |(got, want): (&f32, &f32)| (got - want).abs() <= 1e-4 * want.abs().max(1.0);
+    assert!(got.iter().zip(&want).all(near), "{got:?} {want:?}");
+}
+
+type Engine =
+    rheon_sched_single::Engine<Backend, Model, (), <Backend as rheon_core::Backend>::Queue>;
+
+/// An engine over a tiny model of `f32`, reading prompts in chunks of 4.
+fn new_engine(settings: EngineSettings) -> Engine {
+    let model = model(DType::F32);
+    let (config, state) = (model.config().clone(), model.state().unwrap());
+    let queue = Backend::new().new_queue().unwrap();
+    rheon_sched_single::Engine::new(
+        Arc::new(Backend::new()),
+        model,
+        config,
+        state,
+        queue,
+        (),
+        settings,
+        (),
+    )
+    .unwrap()
+}
+
+fn settings() -> EngineSettings {
+    EngineSettings {
+        chunk: 4,
+        ..EngineSettings::default()
+    }
+}
+
+/// The picks of reading `prompt`, then decoding `more` tokens one by one, by steps by hand.
+fn by_hand(prompt: &[u32], more: usize) -> Vec<u32> {
+    let model = model(DType::F32);
+    let mut sequence = sequence(&model);
+    let shape = StepShape::Prefill {
+        tokens: prompt.len(),
+    };
+    let n = [prompt.len()];
+    let logits = step(&model, shape, prompt, &mut [&mut sequence], &n, &n)
+        .unwrap()
+        .0;
+    let mut out = vec![*picks(&logits).last().unwrap()];
+    while out.len() <= more {
+        let logits = decode(&model, &mut sequence, &[*out.last().unwrap()]);
+        out.push(picks(&logits)[0]);
+    }
+    out
+}
+
+#[test]
+fn an_engine_decodes_as_steps_by_hand_do() {
+    let prompt = &TOKENS[..6];
+    let want = by_hand(prompt, 3);
+    for picks_on_device in [true, false] {
+        let mut engine = new_engine(EngineSettings {
+            picks_on_device,
+            ..settings()
+        });
+        let read = engine.read(prompt).unwrap();
+        assert_eq!(read, EngineRead { reused: 0, read: 6 });
+        let got: Vec<u32> = (0..4).map(|_| engine.decode().unwrap()).collect();
+        assert_eq!(got, want, "{picks_on_device}");
+        assert_eq!(engine.tokens(), [prompt, &want[..3]].concat());
+        assert_eq!(engine.held(), Held::Returned(want[3]));
+    }
+}
+
+#[test]
+fn a_follow_up_reads_only_what_it_adds() {
+    let prompt = &TOKENS[..5];
+    let mut engine = new_engine(settings());
+    engine.read(prompt).unwrap();
+    let pick = engine.decode().unwrap();
+    // The same prompt again reads nothing, and its pick comes again.
+    assert_eq!(
+        engine.read(prompt).unwrap(),
+        EngineRead { reused: 5, read: 0 }
+    );
+    assert_eq!(engine.decode().unwrap(), pick);
+    // The pick, read with a tool's output.
+    let follow = [prompt, &[pick], &[7, 2]].concat();
+    assert_eq!(
+        engine.read(&follow).unwrap(),
+        EngineRead { reused: 5, read: 3 }
+    );
+    let mut fresh = new_engine(settings());
+    fresh.read(&follow).unwrap();
+    for _ in 0..3 {
+        assert_eq!(engine.decode().unwrap(), fresh.decode().unwrap());
+    }
+    // Another token in place of the pick.
+    let other = (pick + 1) % u32::try_from(VOCAB).unwrap();
+    let changed = [prompt, &[other]].concat();
+    assert_eq!(
+        engine.read(&changed).unwrap(),
+        EngineRead { reused: 5, read: 1 }
+    );
+    let mut fresh = new_engine(settings());
+    fresh.read(&changed).unwrap();
+    assert_eq!(engine.decode().unwrap(), fresh.decode().unwrap());
+}
+
+#[test]
+fn a_given_draft_keeps_what_the_model_agrees_with() {
+    let prompt = &TOKENS[..5];
+    let want = by_hand(prompt, 4);
+    let mut engine = new_engine(settings());
+    engine.read(prompt).unwrap();
+    assert_eq!(engine.decode().unwrap(), want[0]);
+    // One right, then one wrong: the model's own in its place.
+    let wrong = (want[2] + 1) % u32::try_from(VOCAB).unwrap();
+    assert_eq!(engine.check(&[want[1], wrong]).unwrap(), want[1..3]);
+    assert_eq!(engine.tokens(), [prompt, &want[..2]].concat());
+    assert_eq!(engine.held(), Held::Returned(want[2]));
+    // All right.
+    assert_eq!(engine.check(&[want[3]]).unwrap(), want[3..5]);
+    assert_eq!(engine.decode().unwrap(), by_hand(prompt, 5)[5]);
+}
+
+#[test]
+fn an_end_token_is_returned_once_and_a_tool_goes_on_after_it() {
+    let prompt = &TOKENS[..5];
+    let end = by_hand(prompt, 0)[0];
+    let mut engine = new_engine(EngineSettings {
+        ends: Some(vec![end]),
+        ..settings()
+    });
+    engine.read(prompt).unwrap();
+    assert_eq!(engine.decode().unwrap(), end);
+    assert_matches!(engine.decode(), Err(Error::InvalidConfig(_)));
+    let tool = [prompt, &[end], &[4, 4]].concat();
+    assert_eq!(
+        engine.read(&tool).unwrap(),
+        EngineRead { reused: 5, read: 3 }
+    );
+    let mut fresh = new_engine(settings());
+    fresh.read(&tool).unwrap();
+    assert_eq!(engine.decode().unwrap(), fresh.decode().unwrap());
+}
+
+#[test]
+fn the_least_recently_used_point_goes_first() {
+    let (first, second) = (&TOKENS[..4], &TOKENS[4..8]);
+    let mut engine = new_engine(EngineSettings {
+        points: 1,
+        ..settings()
+    });
+    engine.read(first).unwrap();
+    engine.read(second).unwrap();
+    assert_eq!(
+        engine.read(first).unwrap(),
+        EngineRead { reused: 0, read: 4 }
+    );
+    // A marked start is kept like any point.
+    engine.mark();
+    engine.read(second).unwrap();
+    let longer = [first, &[1]].concat();
+    assert_eq!(
+        engine.read(&longer).unwrap(),
+        EngineRead { reused: 0, read: 5 }
+    );
+}
+
+#[test]
+fn a_reset_reuses_saved_points_and_marks_keep_what_is_held() {
+    let prompt = &TOKENS[..5];
+    let mut engine = new_engine(settings());
+    engine.read(prompt).unwrap();
+    let pick = engine.decode().unwrap();
+    // Marked after the pick was returned: a point of its own, beside the prompt's end where it wasn't.
+    engine.mark();
+    engine.reset().unwrap();
+    assert_eq!(
+        engine.read(prompt).unwrap(),
+        EngineRead { reused: 5, read: 0 }
+    );
+    assert_eq!(engine.held(), Held::Ready(pick));
+    assert_eq!(engine.decode().unwrap(), pick);
+    // Nothing more to read changes nothing.
+    rheon_core::EngineApi::prefill(&mut engine, &[]).unwrap();
+    assert_eq!(
+        (engine.tokens(), engine.held()),
+        (prompt, Held::Returned(pick))
+    );
+    rheon_core::EngineApi::prefill(&mut engine, &[3]).unwrap();
+    assert_eq!(engine.tokens(), [prompt, &[pick, 3]].concat());
+}
+
+type SharedModel = Glm5<Backend, Preset<Dense>, Arc<Store>>;
+/// An engine whose experts are split between ranks, asked over links `L`.
+type SplitEngine<L = Requester, G = ()> = rheon_sched_single::Engine<
+    Backend,
+    SharedModel,
+    ExpertParallel<Backend, Routed, L, Arc<Store>, G>,
+    <Backend as rheon_core::Backend>::Queue,
+>;
+
+/// How serving ranks behave.
+#[derive(Clone, Copy, Default)]
+struct How {
+    /// Replies wait, the more the lower the rank, so they come back in reverse order.
+    late: bool,
+    /// Each rank fails its first request.
+    fail_first: bool,
+}
+
+/// A serving rank: answers only for the experts that the placement gives it.
+struct Serving {
+    link: Server,
+    rank: u16,
+    placement: Placement,
+    delay: Duration,
+    fail_first: AtomicBool,
+}
+
+impl Serves for Serving {
+    type Request = <Server as Serves>::Request;
+
+    fn next(&self, until: Option<Instant>) -> Result<Option<Self::Request>> {
+        let Some(request) = self.link.next(until)? else {
+            return Ok(None);
+        };
+        let asked =
+            rheon_parallel_expert::unpack(rheon_transport::Request::bytes(&request)).unwrap();
+        let theirs = |&(_, expert): &(_, u16)| {
+            let key = ExpertKey {
+                layer: asked.layer,
+                expert,
+            };
+            self.placement.owner(key) != self.rank
+        };
+        if asked.picks.picks.iter().any(theirs) {
+            self.link.fail(request, "an expert of another rank")?;
+            return Err(Error::InvalidConfig("an expert of another rank".into()));
+        }
+        Ok(Some(request))
+    }
+
+    fn reply(&self, request: Self::Request, reply: &[u8]) -> Result<()> {
+        thread::sleep(self.delay);
+        if self.fail_first.swap(false, Ordering::Relaxed) {
+            return self.link.fail(request, "on purpose");
+        }
+        self.link.reply(request, reply)
+    }
+
+    fn fail(&self, request: Self::Request, why: &str) -> Result<()> {
+        self.link.fail(request, why)
+    }
+}
+
+/// An engine on rank 0 that asks ranks `1..ranks` for the experts `placement` gives them. Each serving rank has its own store, and
+/// returns how many requests it answered.
+fn split_engine(
+    ranks: u16,
+    placement: &Placement,
+    how: How,
+) -> (SplitEngine, Vec<thread::JoinHandle<usize>>) {
+    let (links, servers): (BTreeMap<_, _>, Vec<_>) = (1..ranks)
+        .map(|rank| {
+            let (requester, link) = rheon_transport_inproc::link();
+            let late = if how.late { ranks - rank } else { 0 };
+            let serving = Serving {
+                link,
+                rank,
+                placement: placement.clone(),
+                delay: Duration::from_millis(2 * u64::from(late)),
+                fail_first: AtomicBool::new(how.fail_first),
+            };
+            let server = thread::spawn(move || {
+                let backend = Backend::new();
+                let queue = backend.new_queue().unwrap();
+                let (catalog, store) = (catalog(), experts());
+                rheon_parallel_expert::serve(&serving, &backend, &queue, &catalog, &store).unwrap()
+            });
+            ((rank, requester), server)
+        })
+        .unzip();
+    (engine_asking(placement, links), servers)
+}
+
+/// An engine on rank 0 that asks the other ranks for the experts `placement` gives them, over `links`.
+fn engine_asking<L: Requests + 'static>(
+    placement: &Placement,
+    links: BTreeMap<u16, L>,
+) -> SplitEngine<L> {
+    engine_guessing(placement, links, |_| ())
+}
+
+/// The same, telling the guesser that `guesses` makes of its store what each layer asked for and saw.
+fn engine_guessing<L: Requests + 'static, G: Guesses + 'static>(
+    placement: &Placement,
+    links: BTreeMap<u16, L>,
+    guesses: impl FnOnce(Arc<Store>) -> G,
+) -> SplitEngine<L, G> {
+    let backend = Arc::new(Backend::new());
+    let config = config(DType::F32);
+    let store = Arc::new(experts());
+    let model = Glm5::load(
+        Arc::clone(&backend),
+        config.clone(),
+        &Dense,
+        &Weights::new(),
+        catalog_of(&config),
+        Arc::clone(&store),
+        &Coverage::default(),
+    )
+    .unwrap();
+    let guesses = guesses(Arc::clone(&store));
+    let pass = ExpertParallel::new(Arc::clone(&backend), placement.clone(), links, store)
+        .guessing(guesses);
+    let state = model.state().unwrap();
+    let queue = backend.new_queue().unwrap();
+    rheon_sched_single::Engine::new(backend, model, config, state, queue, pass, settings(), ())
+        .unwrap()
+}
+
+/// Every expert of every layer where `rule` says.
+fn placed(rule: impl Fn(ExpertKey) -> u16) -> Placement {
+    let layers = config_reads_layers(&catalog());
+    let layers = layers
+        .into_iter()
+        .map(|layer| (layer, usize::from(EXPERTS)));
+    Placement::by_rule(0, layers, rule)
+}
+
+/// What a conversation needs of an engine, of either kind.
+trait Talks {
+    fn read(&mut self, tokens: &[u32]) -> Result<EngineRead>;
+    fn decode(&mut self) -> Result<u32>;
+}
+
+impl Talks for Engine {
+    fn read(&mut self, tokens: &[u32]) -> Result<EngineRead> {
+        Self::read(self, tokens)
+    }
+
+    fn decode(&mut self) -> Result<u32> {
+        Self::decode(self)
+    }
+}
+
+impl<L: Requests + 'static, G: Guesses + 'static> Talks for SplitEngine<L, G> {
+    fn read(&mut self, tokens: &[u32]) -> Result<EngineRead> {
+        Self::read(self, tokens)
+    }
+
+    fn decode(&mut self) -> Result<u32> {
+        Self::decode(self)
+    }
+}
+
+/// The picks of reading a prompt of three chunks and decoding, then of a follow-up and more decoding.
+fn conversation(engine: &mut impl Talks) -> Vec<u32> {
+    engine.read(&TOKENS).unwrap();
+    let mut picks: Vec<u32> = (0..3).map(|_| engine.decode().unwrap()).collect();
+    let follow = [&TOKENS[..], &picks, &[7, 2]].concat();
+    engine.read(&follow).unwrap();
+    picks.extend((0..3).map(|_| engine.decode().unwrap()));
+    picks
+}
+
+/// How many requests each serving rank answered, once `engine` is gone.
+fn answered(engine: SplitEngine, servers: Vec<thread::JoinHandle<usize>>) -> Vec<usize> {
+    drop(engine);
+    servers.into_iter().map(|s| s.join().unwrap()).collect()
+}
+
+#[test]
+fn experts_split_between_ranks_give_the_single_ranks_tokens() {
+    type Rule = fn(u16, ExpertKey) -> u16;
+    let want = conversation(&mut new_engine(settings()));
+    let cases: [(&str, Rule, &[u16]); 5] = [
+        ("all here", |_, _| 0, &[2]),
+        ("all on one other", |_, _| 1, &[2, 3]),
+        ("by expert", |ranks, key| key.expert % ranks, &[2, 3, 4]),
+        // Rank 2 has a link but none of the experts.
+        ("one with none", |_, key| key.expert % 2, &[3]),
+        (
+            "by layer",
+            |ranks, key| (key.layer + key.expert / 2) % ranks,
+            &[2, 4],
+        ),
+    ];
+    let layers = config_reads_layers(&catalog());
+    for (name, rule, ranks) in cases {
+        for &ranks in ranks {
+            let placement = placed(|key| rule(ranks, key));
+            let (mut engine, servers) = split_engine(ranks, &placement, How::default());
+            assert_eq!(conversation(&mut engine), want, "{name}, {ranks} ranks");
+            // A rank without experts is never asked; those with some are, together.
+            let owns = |rank| {
+                let of = |&layer: &u16| {
+                    (0..EXPERTS).any(|expert| rule(ranks, ExpertKey { layer, expert }) == rank)
+                };
+                layers.iter().any(of)
+            };
+            let answered = answered(engine, servers);
+            for (rank, &count) in (1..).zip(&answered) {
+                assert!(
+                    owns(rank) || count == 0,
+                    "{name}, {ranks} ranks, rank {rank}"
+                );
+            }
+            let peers_own = (1..ranks).any(owns);
+            assert_eq!(
+                answered.iter().sum::<usize>() > 0,
+                peers_own,
+                "{name}, {ranks} ranks"
+            );
+        }
+    }
+}
+
+#[test]
+fn replies_that_come_late_are_waited_for() {
+    let want = conversation(&mut new_engine(settings()));
+    let (mut engine, servers) = split_engine(
+        3,
+        &placed(|key| key.expert % 3),
+        How {
+            late: true,
+            ..How::default()
+        },
+    );
+    assert_eq!(conversation(&mut engine), want);
+    assert!(answered(engine, servers).iter().all(|&n| n > 0));
+}
+
+#[test]
+fn a_failed_reply_fails_the_read_and_a_retry_gives_the_same() {
+    let want = conversation(&mut new_engine(settings()));
+    let (mut engine, servers) = split_engine(
+        2,
+        &placed(|key| key.expert % 2),
+        How {
+            fail_first: true,
+            ..How::default()
+        },
+    );
+    assert_matches!(engine.read(&TOKENS), Err(_));
+    assert_eq!(engine.tokens(), [] as [u32; 0]);
+    assert_eq!(conversation(&mut engine), want);
+    drop(answered(engine, servers));
+}
+
+/// A link whose every call fails, or one that works.
+enum Link {
+    Broken,
+    Working(Requester),
+}
+
+impl Requests for Link {
+    type Ticket = <Requester as Requests>::Ticket;
+
+    fn submit(
+        &self,
+        tag: u64,
+        request: &[u8],
+        reply: usize,
+        until: Option<Instant>,
+    ) -> Result<Self::Ticket> {
+        match self {
+            Self::Broken => Err(Error::Backend("broken".into())),
+            Self::Working(link) => link.submit(tag, request, reply, until),
+        }
+    }
+
+    fn wait(&self, ticket: Self::Ticket, into: &mut [u8], until: Option<Instant>) -> Result<usize> {
+        match self {
+            Self::Broken => Err(Error::Backend("broken".into())),
+            Self::Working(link) => link.wait(ticket, into, until),
+        }
+    }
+
+    fn stop(&self) -> Result<()> {
+        match self {
+            Self::Broken => Err(Error::Backend("broken".into())),
+            Self::Working(link) => link.stop(),
+        }
+    }
+}
+
+#[test]
+fn stopping_tells_every_rank_after_one_fails() {
+    let (requester, server) = rheon_transport_inproc::link();
+    let links = BTreeMap::from([(1, Link::Broken), (2, Link::Working(requester))]);
+    let backend = Arc::new(Backend::new());
+    let pass: ExpertParallel<Backend, Routed, Link, ()> =
+        ExpertParallel::new(backend, Placement::default(), links, ());
+    assert_matches!(pass.stop(), Err(Error::Backend(_)));
+    let soon = Instant::now() + Duration::from_secs(5);
+    assert_matches!(server.next(Some(soon)), Ok(None));
+}
+
+#[test]
+fn experts_split_over_jaccl_links_give_the_single_ranks_tokens() {
+    let want = conversation(&mut new_engine(settings()));
+    // One channel, and a small one besides.
+    for small in [None, Some([1, 1])] {
+        let slots = rheon_transport_jaccl::Slots { large: 2, small };
+        let (asks, serves) = rheon_transport_jaccl::in_process(slots).unwrap();
+        let asks = Arc::new(asks);
+        let serving = thread::spawn(move || {
+            let backend = Backend::new();
+            let queue = backend.new_queue().unwrap();
+            let (catalog, store) = (catalog(), experts());
+            rheon_parallel_expert::serve(&serves, &backend, &queue, &catalog, &store).unwrap()
+        });
+        let placement = placed(|key| key.expert % 2);
+        let mut engine = engine_asking(&placement, BTreeMap::from([(1, Arc::clone(&asks))]));
+        assert_eq!(conversation(&mut engine), want, "{small:?}");
+        asks.stop().unwrap();
+        assert!(serving.join().unwrap() > 0);
+    }
+}
+
+/// An engine over `model`, reading prompts in chunks of 4.
+fn engine_of(model: Model) -> Engine {
+    let (config, state) = (model.config().clone(), model.state().unwrap());
+    let queue = Backend::new().new_queue().unwrap();
+    let backend = Arc::new(Backend::new());
+    rheon_sched_single::Engine::new(backend, model, config, state, queue, (), settings(), ())
+        .unwrap()
+}
+
+/// The guessing model's, without its guessing.
+fn not_guessing_model() -> Model {
+    model_of(drafting(DType::F32).with_profile(Profile::Native))
+}
+
+/// The picks of a conversation, and how many of the model's own guesses were checked and how many were right.
+fn guessed_conversation(engine: &mut Engine) -> (Vec<u32>, [usize; 2]) {
+    let mut counts = [0, 0];
+    let mut decode = |engine: &mut Engine| {
+        let guess = engine.guess();
+        let pick = engine.decode().unwrap();
+        counts[0] += usize::from(guess.is_some());
+        counts[1] += usize::from(guess.is_some() && guess == Some(pick));
+        pick
+    };
+    engine.read(&TOKENS).unwrap();
+    let mut picks: Vec<u32> = (0..6).map(|_| decode(engine)).collect();
+    let follow = [&TOKENS[..], &picks, &[7, 2]].concat();
+    engine.read(&follow).unwrap();
+    picks.extend((0..6).map(|_| decode(engine)));
+    (picks, counts)
+}
+
+#[test]
+fn an_engine_whose_model_guesses_gives_the_tokens_of_one_that_doesnt() {
+    let (want, none) = guessed_conversation(&mut engine_of(not_guessing_model()));
+    assert_eq!(none, [0, 0]);
+    let (got, [checked, right]) = guessed_conversation(&mut engine_of(guessing_model()));
+    assert_eq!(got, want);
+    assert!(checked > 0, "no guess was checked");
+    assert!(right <= checked);
+}
+
+#[test]
+fn a_point_whose_state_pairs_its_pick_goes_on_only_with_that_pick() {
+    let prompt = &TOKENS[..5];
+    // The model's picks after the prompt, from one that doesn't guess.
+    let mut plain = engine_of(not_guessing_model());
+    plain.read(prompt).unwrap();
+    let [first, second] = [(); 2].map(|()| plain.decode().unwrap());
+    let mut engine = engine_of(guessing_model());
+    engine.read(prompt).unwrap();
+    assert_eq!(engine.decode().unwrap(), first);
+    // A right draft: the round decides in the step, and pairs the pick after it in the model's state.
+    let kept = engine.check(&[second]).unwrap();
+    assert_eq!(kept[0], second);
+    let after = *kept.last().unwrap();
+    // Another token in place of that pick: read again from the prompt's point, whose last row waits; then the same as a fresh read,
+    // picks and guesses alike.
+    let other = (after + 1) % u32::try_from(VOCAB).unwrap();
+    let changed = [prompt, &[first, second, other]].concat();
+    assert_eq!(
+        engine.read(&changed).unwrap(),
+        EngineRead { reused: 5, read: 3 }
+    );
+    let mut fresh = engine_of(guessing_model());
+    fresh.read(&changed).unwrap();
+    for _ in 0..4 {
+        assert_eq!(engine.guess(), fresh.guess());
+        assert_eq!(engine.decode().unwrap(), fresh.decode().unwrap());
+    }
+}
+
+/// Guesses of the experts that `rank` runs by `placement`, for `store`: all of the next layer's, so that each rank has some.
+fn lookahead(
+    store: Arc<Store>,
+    placement: &Placement,
+    rank: u16,
+) -> Arc<rheon_predict::Lookahead<Backend, Store>> {
+    let routers = rheon_arch_glm5::routers(&config(DType::F32), &Weights::new()).unwrap();
+    let gates = routers
+        .into_iter()
+        .map(|(layer, router)| {
+            (
+                layer,
+                rheon_predict::Gate::new(router.weight, router.bias).unwrap(),
+            )
+        })
+        .collect();
+    let far = rheon_predict::Far {
+        counts: vec![usize::from(EXPERTS)],
+        per_row: false,
+        every_row: true,
+        many: 128,
+        keep_late: true,
+        measure: None,
+    };
+    let placement = placement.clone();
+    let owns = move |key| placement.owner(key) == rank;
+    Arc::new(rheon_predict::Lookahead::new(store, gates, far, owns).unwrap())
+}
+
+#[test]
+fn experts_guessed_ahead_on_both_ranks_change_no_tokens() {
+    let want = conversation(&mut new_engine(settings()));
+    let placement = placed(|key| key.expert % 2);
+    let (asks, serves) = rheon_transport_inproc::link();
+    let theirs = placement.clone();
+    let serving = thread::spawn(move || {
+        let backend = Backend::new();
+        let queue = backend.new_queue().unwrap();
+        let store = Arc::new(experts());
+        let guesses = lookahead(Arc::clone(&store), &theirs, 1);
+        let with = (None, &guesses);
+        let catalog = catalog();
+        rheon_parallel_expert::serve_with(&serves, (&backend, &queue), &catalog, &*store, with)
+            .unwrap();
+        guesses.counts()
+    });
+    let mut ours = None;
+    let guessing = |store| {
+        let guesses = lookahead(store, &placement, 0);
+        ours = Some(Arc::clone(&guesses));
+        guesses
+    };
+    let mut engine = engine_guessing(&placement, BTreeMap::from([(1, asks)]), guessing);
+    assert_eq!(conversation(&mut engine), want);
+    drop(engine);
+    let [lead, helper] = [ours.unwrap().counts(), serving.join().unwrap()];
+    assert!(lead[0] > 0 && helper[0] > 0, "{lead:?} {helper:?}");
+}
+
+#[test]
+fn a_dropped_pick_after_a_right_guess_reads_again_only_that_round() {
+    let mut engine = engine_of(guessing_model());
+    engine.read(&TOKENS).unwrap();
+    // Until a round's guess is right: its second pick is held, and paired in the model's state.
+    let mut said = vec![engine.decode().unwrap()];
+    while !matches!(engine.held(), Held::Ready(_)) {
+        said.push(engine.decode().unwrap());
+        assert!(said.len() < 40, "no guess was right");
+    }
+    let Held::Ready(held) = engine.held() else {
+        unreachable!()
+    };
+    // The caller stops before that pick, and goes on with another token: the round's start is gone on from, not the prompt's.
+    let other = (held + 1) % u32::try_from(VOCAB).unwrap();
+    let changed = [&TOKENS[..], &said, &[other]].concat();
+    let read = engine.read(&changed).unwrap();
+    assert_eq!(read.read, 3, "{read:?}");
+    let mut fresh = engine_of(guessing_model());
+    fresh.read(&changed).unwrap();
+    for _ in 0..4 {
+        assert_eq!(engine.decode().unwrap(), fresh.decode().unwrap());
+    }
+}
+
+#[test]
+fn both_guesses_on_both_ranks_change_no_tokens() {
+    let want = conversation(&mut engine_of(not_guessing_model()));
+    let placement = placed(|key| key.expert % 2);
+    let (asks, serves) = rheon_transport_inproc::link();
+    let theirs = placement.clone();
+    let serving = thread::spawn(move || {
+        let backend = Backend::new();
+        let queue = backend.new_queue().unwrap();
+        let store = Arc::new(experts());
+        let guesses = lookahead(Arc::clone(&store), &theirs, 1);
+        let catalog = catalog_of(&drafting(DType::F32).with_profile(Profile::Native));
+        let with = (None, &guesses);
+        rheon_parallel_expert::serve_with(&serves, (&backend, &queue), &catalog, &*store, with)
+            .unwrap()
+    });
+    let backend = Arc::new(Backend::new());
+    let config = drafting(DType::F32).with_profile(Profile::Native);
+    // With the extra layer's experts, which run here.
+    let slots = u32::from(EXPERTS) * 3 / 2;
+    let reader = SourceReader::new(catalog_of(&config), Weights::new());
+    let store = Arc::new(OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap());
+    let model: SharedModel = Glm5::load(
+        Arc::clone(&backend),
+        config.clone(),
+        &Dense,
+        &Weights::new(),
+        catalog_of(&config),
+        Arc::clone(&store),
+        &Coverage::default(),
+    )
+    .unwrap()
+    .with_drafts(&Dense, &Weights::new(), &Coverage::default())
+    .unwrap();
+    let config = model.config().clone();
+    let guesses = lookahead(Arc::clone(&store), &placement, 0);
+    let links = BTreeMap::from([(1, asks)]);
+    let pass = ExpertParallel::new(Arc::clone(&backend), placement.clone(), links, store)
+        .guessing(guesses);
+    let state = model.state().unwrap();
+    let queue = backend.new_queue().unwrap();
+    let mut engine =
+        rheon_sched_single::Engine::new(backend, model, config, state, queue, pass, settings(), ())
+            .unwrap();
+    engine.read(&TOKENS).unwrap();
+    let mut picks: Vec<u32> = (0..3).map(|_| engine.decode().unwrap()).collect();
+    let follow = [&TOKENS[..], &picks, &[7, 2]].concat();
+    engine.read(&follow).unwrap();
+    picks.extend((0..3).map(|_| engine.decode().unwrap()));
+    assert_eq!(picks, want);
+    drop(engine);
+    assert!(serving.join().unwrap() > 0);
+}
+
+#[test]
+fn guesses_give_way_to_what_is_needed() {
+    // Room for one expert, which a guess takes.
+    let reader = SourceReader::new(catalog(), Weights::new());
+    let store = Arc::new(OnDemand::new(Arc::new(Backend::new()), 1, reader).unwrap());
+    let guesses = lookahead(Arc::clone(&store), &placed(|_| 0), 0);
+    // A prompt's rows at layer 1: layer 2's experts are guessed, as many as fit.
+    guesses.saw(1, &[], DType::F32, 128);
+    assert!(guesses.counts()[0] > 0);
+    // Each of layer 2's experts, needed in turn: none waits behind the guess.
+    for expert in 0..EXPERTS {
+        let picks = rheon_core::Picks {
+            rows: 1,
+            picks: vec![(
+                rheon_core::PickId {
+                    row: 0,
+                    position: 0,
+                },
+                expert,
+            )],
+        };
+        let needed = rheon_parallel_expert::needed(&*store, &guesses, 2, &picks);
+        assert_eq!(needed.unwrap().len(), 1, "expert {expert}");
     }
 }

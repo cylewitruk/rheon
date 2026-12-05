@@ -6,10 +6,12 @@ mod counts;
 mod keep;
 mod reader;
 mod resident;
+mod stacked;
 mod store;
 
 pub use counts::Fading;
 pub use keep::{Faded, Keep, Most, Popular, Popularity, Recent};
 pub use reader::{MemoryReader, Reader, SourceReader};
 pub use resident::Resident;
+pub use stacked::{Slice, Stacked, Stacks};
 pub use store::OnDemand;

@@ -10,7 +10,7 @@ First a solid base is built. Then six ideas are tried on it, one at a time. The 
 
 For the first target, one expert is 14.2 MB. At 6 GB/s, that takes 2.4 ms in the ideal case. A token uses 8 experts in each of 42 layers.
 
-The goal isn't faster reading. It is **less waiting**: how long a token was held up because a load wasn't done. [Phase 3's gate](../design.md#phases) asks for at most half of the baseline's waiting, with the same requests, slots and starting state.
+The goal isn't faster reading. It is **less waiting**: how long a token was held up because a load wasn't done.
 
 ## The base
 
@@ -27,6 +27,68 @@ The goal isn't faster reading. It is **less waiting**: how long a token was held
 **A new right for slots.** Today's writer copies bytes in, and promises that a write that doesn't fit changes nothing. A direct read can't promise that: a failed one leaves half of it behind. So there is a second, optional right: *the slot's memory is yours until you give it back*. It lends checked ranges that don't overlap.
 
 It is given back only when every thread that had a range has stopped, also after an error or a cancel. Only then is the load reported, once. Nothing reads a failed slot. Backends that must copy keep today's writer.
+
+**Built so far.** `OnDemand::with_workers` has threads that read, and a request returns at once. A load's parts are read by several of them, if they go to different bytes. A reader can read straight into the slot (`Reader::read_into`, `BufferWriter::write_with`). `with_all_ready` keeps the memory of all slots ready for the GPU.
+
+A *guess* (`Priority::Prefetch`) is read when nothing else is. One that is needed meanwhile waits behind what was needed before, no longer behind other guesses. It's left out if there is no room. The caller holds its lease until the layer has run. If it lets go before the read begins, nothing is read, and the room is free once no thread looks at it any more.
+
+| Measured with the first target's checkpoint | |
+| ---- | ---- |
+| One expert of 14.2 MB, by one thread, by eight | 3.8 to 4.1 ms, 2.3 to 2.5 ms, on two hosts' disks |
+| A prompt of 283 tokens on one host with 24 GiB of slots, whose memory isn't kept ready, and is | Over 418 s (in small chunks), and 32 s (in one). Without it, the system had compressed 25 GB of the slots |
+
+**Guesses, measured** on two hosts with the first target's checkpoint (32 and 33 GiB of slots, 64 tokens after a prompt of 283, one run each, the same answer every time). A guess is the next layer's own router, on what this layer's router saw.
+
+| Guessed, for the next layer and the one after | Per token | Reads on the lead per token |
+| ---- | ---- | ---- |
+| Nothing | 177 ms | 38 |
+| 8 experts | 170 ms | 56 |
+| 8, then 6 | 164 ms | 62 |
+| 12 | 179 ms | 76 |
+
+Of the experts that were guessed for the next layer, about 69% were right, among 8. But such a guess comes only about 1.5 ms before it's needed, and a read takes 2.5 ms. With 38 GiB on the lead, no guesses gave 163 to 167 ms, and 8 then 6 gave 152 to 153. The disks are busy for about 75 ms of a token, so better rules of what to keep may save more than better guesses.
+
+For prompts, the whole share of the next layer is read while this one runs: a prompt of 283 tokens took 13.9 s instead of 17.3.
+
+**Rows of a prompt count.** A request says how many rows of a step use each expert (`ExpertStore::request_for`), and the rules that count uses count rows as if they had come one after another, each with every expert's share. Before, a prompt chunk counted every expert that it used once, so what was loaded last stayed: the last layers, whole. The slow count then has many more uses in it than the fast one, so its weight matters more. Two hosts, 38 and 33 GiB, guesses as below, one run each:
+
+| Half after, and the slow count's weight | 64 tokens after a prompt of 1,973 | 128 tokens after 283 |
+| ---- | ---- | ---- |
+| 32 and 1,024 steps, 1, chunks as one step | 190 ms | about 150 ms, for 64 tokens |
+| 32 and 1,024, 1, rows | 177 to 179 | 150 |
+| 32 and 256, 0.1, rows | 175 | 145 |
+| 64 and 1,024, 0.05, rows | **171** | **144** |
+
+**Pieces.** `OnDemand::with_pieces(bytes)` reads parts in pieces of at most that size; between them, a thread takes the most urgent
+one, so a needed expert no longer waits behind a whole guessed tensor. The queue holds each load once, with where its next piece
+starts. Whole parts stay the default: the best size depends on the disk. Measured on two hosts with GLM-5.3-Flash, the GPU picking,
+128 tokens after a prompt of 283, the same text in every run, in turn and reversed:
+
+| Pieces | ms a token | The lead's waits for its own experts, a token |
+| ---- | ---- | ---- |
+| Whole tensors | 127.2, 125.3 | 60.8, 60.2 ms |
+| 2 MB | 121.3, 122.8 | 58.0, 59.5 |
+| 1 MB | 113.4, 117.2, 116.7, 113.3 | 54.6 to 56.6 |
+| **512 KB** | **113.8, 111.5** | **54.3, 55.0** |
+| 256 KB | 136.5, 133.6 | 72.7, 72.4 |
+| 1 MB on the helper only | 128.6, 120.0 | 70.2, 60.6 |
+
+**Reading from disk** (`rheon-experts-ssd`). `Disks` finds each expert's tensors once, from the shards' headers alone
+(`rheon_weights_safetensors::Places`), and checks them against the catalog; an expert with only some of them is refused. It reads
+straight into slots, past the system's cache on macOS, in whatever pieces the store asks for. It can read from copies of the files on
+other disks, whose headers must be the same: each read goes to the copy with the fewest reads under way, the first on a tie. On the
+helper's host, the internal disk alone read 8.4 GB/s, and with a copy on an external one 11.8 GB/s (7.2 and 4.6), with 12 threads.
+On two hosts, with pieces of 512 KB, the helper reading from one disk against two, in turn and reversed, the same text in every run:
+115.5 and 116.0 ms a token on one, 109.6 and 111.8 on two. The lead waited 49.6 to 49.8 ms a token for the helper's answers instead of
+58.5 to 59.0; it read 84 GB from the internal disk and 50 from the external one.
+
+**Open: the reader in whole runs.** Against the trial's own reader before it, on one disk, `Disks` was slower in all eight pairs of
+runs over three sessions, by 0.7 to 6.7 ms a token (about 2 in the middle), with both hosts freshly restarted and the helper's file
+cache flushed before each run. Alone, the two read at the same speed: 12 threads in pieces of 512 KB, 6.2 to 6.3 GB/s and about
+900 us a read each. The runs did the same work: the same experts owned, requests answered and experts read. No cause is known. Runs
+later that day were also 4 to 6 ms slower than earlier ones with either reader.
+
+Not built: room that guesses may not take.
 
 ### Requests
 
@@ -90,7 +152,7 @@ A large chunk may use most experts of a layer. How many is measured. If it is mo
   | `Faded` | The least used, as uses fade. There are two counts, a fast one and a slow one, and their weighted mean counts |
   | `Popular`, around either | As that one, but a group stays: the most used experts of all layers, chosen now and then, up to a number or bytes. A newcomer has to be clearly more popular to take a place. One of the group goes only if nothing else can. If that is set, the group's memory is [kept ready](19-metal-launches.md#memory-that-is-kept-ready) |
 
-  A step of a layer is a request of it that isn't a guess. A store can't tell the parts of a prompt that takes several requests of a layer, so there uses fade faster.
+  A step of a layer is a request of it that isn't a guess. A store can't tell the parts of a prompt that takes several requests of a layer, so there uses fade faster. It is told the rows of each.
 
 - **Replayed** on one session of 698 tokens, three topics, decoding only, with room for 13 to 48% of the experts that were used. Settings were chosen before the third topic, which is what counts here.
 
@@ -105,6 +167,120 @@ A large chunk may use most experts of a layer. How many is measured. If it is mo
   A long memory, or a group of nearly all the room, can load more than least recently used. Nothing is a default yet: one session isn't enough, and loads aren't waits.
 - Guesses start simple: the last token's experts, and the model's own router on an earlier state. Making a guess costs time too, and that is counted. A trained guesser is built only if replay says it would pay.
 - How many guesses may be on the way goes down when they are wrong.
+
+### Measured: where loading still waits, with both guessers
+
+The first target on two hosts, the reference's settings, 128 tokens. For each layer of decoded rows, both hosts count the experts
+asked for, those already loaded, and those guessed but not loaded yet (`Marks::layers`), sampled just after the request. The counts
+vary by 1 to 2% from run to run. Times come from runs that alternate with the reference's, and the text is the same in all of
+them.
+
+- **The lead misses 13% of what it asks for, the helper 12%.** Most layers miss 8 to 14%. The first layer with experts misses 22
+  to 27%, and the extra layer 34 to 35%: nothing guesses ahead of either.
+- **Early layers barely repeat their picks.** Of the experts a decoded token picks, the next token picks again:
+
+  | Layer | Picked again by the next token |
+  | ---- | ---- |
+  | 3 | 6% |
+  | 4 to 6 | 5 to 6% |
+  | 10 | 13% |
+  | 20 on | About 25 to 33% |
+
+  The same token, read again later, picks the same experts no more often than chance at any of these layers. Early layers aren't
+  routed by the token alone.
+- **Most misses had no guess held when sampled:** 76% of the lead's and 87% of the helper's. A check has two rows, each picking 8
+  experts. Guesses of 8 for the next layer, shared by the rows in turns, cover each row's best 4 when the rows' rankings don't
+  overlap.
+- **What helped: each row gets the counts (`rows = "each"`), over four layers (`ahead = [8, 6, 4, 2]`).** Now the default.
+
+  | Guesses | ms a token | Lead's misses (late) | Helper's misses |
+  | ---- | ---- | ---- | ---- |
+  | In turns, [8, 6] (the reference) | 109.4, 109.5 (111.1 to 111.8 earlier) | 3,024 to 3,036 (24%) | 2,344 to 2,352 |
+  | Each row, [8, 6] | 108.2, 109.5 | 3,206 (51%) | 2,112 |
+  | Each row, [8, 6, 4] | 106.4 to 108.8, four runs | 2,955 to 2,964 (47%) | 2,023 to 2,026 |
+  | **Each row, [8, 6, 4, 2]** | **106.1 to 108.1, three runs** | 2,822 to 2,862 (45%) | 2,004 to 2,021 |
+  | Each row, [8] / [8, 8] / [10, 6] | 111.6 / 108.7 / 111.5 | | |
+
+  Twice as many experts are guessed, and a third more are read. The misses with no guess held fall by a third. Nearly half of what
+  is left was guessed but not loaded yet when asked for.
+  After a prompt of 1,973 tokens, the same: 118.0 and 119.8 against 114.9 and 116.4 ms a token, and the prompt takes 38.0 to 40.0 s
+  either way. Steps of 3 to 127 rows, such as short follow-ups, now guess up to 8 experts a row; their cost isn't measured yet.
+- **What didn't help:**
+
+  | Tried | Misses | Time |
+  | ---- | ---- | ---- |
+  | The extra layer's experts guessed with its router from layers 43 and 44 | Its misses 35 → 32% | Neutral. Removed |
+  | The cache counting layers 3 and 45 twice | Layer 3's halved; all misses the same | Neutral. Removed |
+  | 15% or 30% of the lead's experts run by the helper, from its second disk (`placement.helper_share`) | The lead's 2,930 → 1,373; the helper's 2,033 → 3,791 and 5,697 | 109.5 and 129.2 ms. Kept as a setting, at 0 |
+  | The next step's first layers guessed from the last layer's rows | None | Not measured: the guesses were let go of at once. Removed |
+  | Guesses read soonest needed first, not oldest first (`store.soonest`) | The lead's 2,845 to 2,887 → 3,043 to 3,092: far guesses wait too long | 106.5 to 108.3 → 106.1 to 107.7 ms. Kept as a setting, off |
+  | 8, 16 or 24 threads that read, or pieces of 1 MB, with the new guesses (12 and 512 KB are the default) | 24 threads: the lead's 2,814 to 2,870 → 2,655 | 113.0, 109.4, 117.5, 109.1 against 106.4 to 107.8 ms |
+  | At most 10 or 12 of 16 threads reading guesses, the others free for what is needed (`store.guess_readers`) | About the same | 105.4 to 107.7 against 104.8 to 107.6 ms for 12 threads without the cap, three runs each. Kept as a setting, off |
+
+  The store is full: misses move between layers, but their number stays the same, and a miss costs about the same in any layer.
+
+#### Measured: what each piece is worth
+
+The first target on two hosts, after the prompt of 283 tokens, with today's defaults; one piece off at a time, two rounds in a
+rotated order. The text is the same in every run, with the model's own guesses off too.
+
+| Off | ms a token | More than all on |
+| ---- | ---- | ---- |
+| Nothing | 107.1, 104.4 | |
+| Guesses with the next layers' routers | 127.2, 127.2 | +21 |
+| Each row's own guesses (rows in turns, the same counts) | 109.3, 109.7 | +4 |
+| The model's own guesses of the next token | 118.2, 118.0 | +12 |
+| Reads in pieces | 110.3, 112.3 | +6 |
+| The helper's second disk | 114.5, 113.4 | +8 |
+| A GPU that is kept awake | 151.8, 150.6 | +45 |
+| All of these | 177.0, 183.2 | +74 |
+
+Without a GPU kept awake, fewer experts miss (8.6 to 8.7% of the lead's against 11.8 to 12.2%): a slower GPU leaves the disks more
+time.
+
+After a prompt of 3,467 tokens, all on against all off: 120.4 against 206.3 ms a token, and the prompt 61.8 against 86.4 s (one run
+each). After another prompt of 284 tokens, whose reply ends after 39 tokens: 99.8 and 111.4 against 192.2 and 196.0 ms a token. After
+the prompt of 283 tokens, with less room for experts, all on: 107.1 ms a token with 40 and 33 GiB on the lead and the helper, 129.1 with 32 and 26,
+159.1 with 24 and 20.
+
+#### Measured: how often a later layer's router names its experts
+
+With `guesses.measure`, the lead scores, for each layer of decoded steps (one or two rows), each row's 8 best experts by that layer's
+router, applied to the rows of a layer 1 to 4 layers earlier, against the 8 that the same row of that layer then picks. Of all 288
+experts, whoever runs them; the extra layer has no router here and isn't scored. One run each, on two hosts; the measuring itself
+slows guesses, so these runs' times don't count.
+
+| Layers ahead | After 283 tokens | After 1,973 tokens |
+| ---- | ---- | ---- |
+| 1 | 70.6% | 67.2% |
+| 2 | 61.2% | 57.3% |
+| 3 | 55.3% | 51.0% |
+| 4 | 50.6% | 46.0% |
+
+- Over the step, without repeats, each figure is 1 to 3 points higher.
+- Layers 37 to 41 are the easiest: about 80% one layer ahead. Layer 25 is the hardest, 43 to 45% even one layer ahead, and guesses
+  that reach across it fall off: layers 26 to 28 at 2 to 4 layers ahead score 23 to 63%. Why isn't known yet.
+- The first layers with experts score 52 to 59% one layer ahead: their picks are as hard to guess from the layers before as from the
+  token before ([above](#measured-where-loading-still-waits-with-both-guessers)).
+
+#### Measured: 24 prompts, all on against all off, with power
+
+24 prompts of other kinds: 16 short questions (maths, a proof, Python, SQL, Rust, a bug,
+history, science, biology, advice, a story, an email, a translation, a plan, a comparison, a puzzle) and 8 that paste a file of about
+2,000 tokens. Up to 128 tokens each, all on (today's defaults) and all off (no guesses with routers, no guesses of the model's own,
+whole tensors, no GPU kept awake, no second disk), each once, the order alternating. Power is both hosts' CPU and GPU while decoding,
+by `powermetrics`. The text is the same with all on and all off for every prompt; the model's own guesses were right 52 to 62 times
+in 64 to 74.
+
+| Prompts | All on, ms a token | All off | Faster | All on, J a token | All off |
+| ---- | ---- | ---- | ---- | ---- | ---- |
+| 16 short | 96.3 ± 3.1 | 209.2 ± 6.0 | 2.18 ± 0.05× | 2.54 ± 0.08 | 2.21 ± 0.10 |
+| 8 long | 120.3 ± 10.5 | 239.5 ± 14.4 | 2.00 ± 0.13× | 3.04 ± 0.23 | 2.71 ± 0.62 |
+| All 24 | 104.3 ± 6.1 | 219.3 ± 8.4 | 2.12 ± 0.06× | 2.71 ± 0.13 | 2.37 ± 0.23 |
+
+(± is about a 95% interval across the prompts.) Each prompt is 1.95 to 2.28 times faster, but one (1.58). Faster costs power: about
+14% more CPU, GPU and ANE energy a token, as `powermetrics` estimates it. Everything was switched together, so which piece costs it
+isn't known. The last prompts' runs shared the hosts with builds at low priority, so their times may be a little high.
 
 ## Order
 

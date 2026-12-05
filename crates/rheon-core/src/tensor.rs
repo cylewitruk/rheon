@@ -1,6 +1,6 @@
 //! Tensor descriptors and host views.
 
-use std::{ops::Range, sync::Arc};
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 use half::{bf16, f16};
 
@@ -150,12 +150,21 @@ pub trait TensorSource {
         self.tensor(name)
             .ok_or_else(|| Error::InvalidConfig(format!("no tensor named {name}")))
     }
+
+    /// The name that `name`, of a tensor or a matrix, is stored under, as a checkpoint's settings name it. By default, itself.
+    fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        Cow::Borrowed(name)
+    }
 }
 
 /// A shared source, e.g. one mapped checkpoint that both a model and an expert reader use.
 impl<T: TensorSource + ?Sized> TensorSource for Arc<T> {
     fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
         (**self).tensor(name)
+    }
+
+    fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        (**self).stored(name)
     }
 }
 

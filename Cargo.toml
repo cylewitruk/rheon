@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "examples/glm5-flash"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,11 @@ rheon-core = { path = "crates/rheon-core" }
 rheon-decoder = { path = "crates/rheon-decoder" }
 rheon-mixers = { path = "crates/rheon-mixers" }
 rheon-plan = { path = "crates/rheon-plan" }
+rheon-sched-single = { path = "crates/rheon-sched-single" }
+rheon-transport = { path = "crates/rheon-transport" }
+rheon-transport-inproc = { path = "crates/rheon-transport-inproc" }
+rheon-parallel-expert = { path = "crates/rheon-parallel-expert" }
+rheon-predict = { path = "crates/rheon-predict" }
 rheon-arch-glm5 = { path = "crates/rheon-arch-glm5" }
 rheon-arch-llama = { path = "crates/rheon-arch-llama" }
 rheon-backend-cpu = { path = "crates/rheon-backend-cpu" }
@@ -28,9 +33,13 @@ rheon-layers-ssm = { path = "crates/rheon-layers-ssm" }
 rheon-settings = { path = "crates/rheon-settings" }
 rheon-states = { path = "crates/rheon-states" }
 rheon-weights-safetensors = { path = "crates/rheon-weights-safetensors" }
+rheon-experts-ssd = { path = "crates/rheon-experts-ssd" }
+rheon-transport-jaccl = { path = "crates/rheon-transport-jaccl" }
 
 block2 = "0.6.2"
 half = "2.7"
+jaccl-rs = "0.3.0"
+libc = "0.2.191"
 memmap2 = "0.9.12"
 objc2 = "0.6.3"
 objc2-foundation = { version = "0.3.2", default-features = false }

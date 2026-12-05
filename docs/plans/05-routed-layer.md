@@ -74,7 +74,7 @@ With other hosts, their parts are queued as soon as the route is known, also if 
 `Batch::wait` already says what waits for what. Two things are new:
 
 - *Step driver:* it opens the next piece before the router's callback, and fills in the route's part after it. Today it opens it after.
-- *Metal:* commands are prepared before their wait is over, and still go through the queue in order.
+- *Metal:* commands are prepared before their wait is over, and still go through the queue in order. Built: at a wait, the commands up to the next wait or check are encoded, with their grants set out, while what is before them and what they wait for run. They are committed, in order, once their waits have succeeded, behind what is before them, which may still run; they are dropped if a wait, or what is before them, fails first. Failures are reported in batch order: an earlier part's first, preparing's last.
 
 ## Maybe later
 

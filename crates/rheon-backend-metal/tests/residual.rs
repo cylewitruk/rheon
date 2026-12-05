@@ -11,8 +11,8 @@ use rheon_core::{
 };
 use rheon_layers_base::Add;
 use rheon_layers_residual::{
-    ExactResidual, HyperConnections, HyperParams, HyperWeights, Plain, PlainParams, PlainWeights,
-    Residual, Streams as _,
+    ExactResidual, HyperConnections, HyperParams, HyperWeights, NormRounding, Plain, PlainParams,
+    PlainWeights, Residual, Streams as _,
 };
 use rows::{bytes, floats, gpu::near, same};
 
@@ -377,6 +377,7 @@ fn plain_residuals_equal_a_copy_a_norm_and_a_sum() {
             dtype,
             hidden: 33,
             norm_eps: 1e-5,
+            rounding: NormRounding::Twice,
         };
         let part = |seed| upload(backend, &params.rows(3), &values(3 * 33, seed, 2.0));
         let (x, output) = (part(1), part(2));

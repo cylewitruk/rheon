@@ -1,0 +1,12 @@
+//! Qwen3.5 with experts: layers of gated delta attention, and every fourth of attention over all rows, each followed by routed experts
+//! and a shared one. A `Decoder` of `rheon-decoder`. The model names no backend and no weight format.
+
+#![forbid(unsafe_code)]
+
+mod config;
+mod model;
+
+pub use config::{Config, LayerKind};
+pub use model::{
+    Experts, FullAttention, Qwen35, Qwen35Model, Route, catalog, load, stacks, stored,
+};

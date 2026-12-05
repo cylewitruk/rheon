@@ -12,21 +12,25 @@
 
 #![forbid(unsafe_code)]
 
+mod cuts;
 mod parts;
 mod route;
 mod routed;
 
-pub use parts::{Binary, ByParts, ExpertSteps, Formula, Steps, Values};
-pub use rheon_layers_base::Unary;
+pub use cuts::{RouteBoundary, RoutedBlock, RoutedParts, boundaries};
+pub use parts::{ByParts, ExpertSteps, Formula, Steps, Values};
+pub use rheon_layers_base::{Binary, Elementwise, Unary};
 pub use route::{
     Best, DeviceRoutes, ExactPart, ExactRouter, ExactRoutes, Fused, OfScores, OfScoresParams,
-    Parted, PartedParams, PartedWeights, Pick, Raw, RouteSteps, Routes, Score, Sigmoid, Softmax,
-    SoftmaxOfPicks, SqrtSoftplus, Table, Weigh,
+    Parted, PartedParams, PartedWeights, Pick, Raw, RoundedSoftmax, RouteSteps, Routes, Score,
+    Sigmoid, Softmax, SoftmaxOfPicks, SqrtSoftplus, Table, Weigh,
 };
 pub use routed::{
     ExactMoeRouted, ExactRouted, Kept, Lists, MoeEarly, MoeRouted, OnHost, RunsRouted, Started,
     check_early, check_list, check_rest, check_routed,
 };
+
+use std::collections::BTreeSet;
 
 use rheon_core::{
     Activations, Backend, Batch as _, CombineOrder, DType, DeviceBuffer as _, Error, Expert,
@@ -175,20 +179,27 @@ pub struct ExpertRows<B: Backend> {
     pub picks: Vec<PickId>,
 }
 
-/// Leases the experts that `picks` need from `store`, each once.
+/// Leases the experts that `picks` need from `store`, each once. Guesses that it leaves out aren't there.
 pub fn request<B: Backend>(
     store: &impl ExpertStore<B>,
     layer: u16,
     picks: &Picks,
     prio: Priority,
 ) -> Result<Vec<ExpertRows<B>>> {
-    let (experts, picks): (Vec<_>, Vec<_>) = picks.by_expert().into_iter().unzip();
-    let leases = store.request(layer, &experts, prio)?;
-    Ok(leases
-        .into_iter()
-        .zip(picks)
-        .map(|(lease, picks)| ExpertRows { lease, picks })
-        .collect())
+    let rows = picks.rows;
+    let mut picks = picks.by_expert();
+    let experts: Vec<_> = picks.keys().copied().collect();
+    let used = picks.values().map(|picks| {
+        let rows: BTreeSet<_> = picks.iter().map(|pick| pick.row).collect();
+        rows.len()
+    });
+    let used: Vec<_> = used.collect();
+    let leases = store.request_for(layer, &experts, rows, &used, prio)?;
+    let rows = leases.into_iter().map(|lease| ExpertRows {
+        picks: picks.remove(&lease.key().expert).unwrap_or_default(),
+        lease,
+    });
+    Ok(rows.collect())
 }
 
 /// The picks that `experts` serve, in the order [`MoeExperts::moe_experts`] writes their outputs.

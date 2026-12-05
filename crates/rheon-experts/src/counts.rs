@@ -1,5 +1,7 @@
 //! Counts of uses that fade.
 
+use std::f64::consts::LN_2;
+
 use rheon_core::{Error, ExpertKey, Result};
 
 /// How uses fade. There are two counts, so that what is used now and what is used often both show.
@@ -64,17 +66,39 @@ impl Counts {
         })
     }
 
-    /// A step of `layer`, which uses experts `ids`.
-    pub fn step(&mut self, layer: u16, ids: &[u16]) {
+    /// A step of `layer` of `rows` rows, of which each expert is used by so many: so many steps of one row, in each of which an expert
+    /// counts as much as its share of the rows.
+    #[expect(clippy::cast_precision_loss, reason = "rows are few")]
+    pub fn rows(&mut self, layer: u16, rows: usize, uses: &[(u16, usize)]) {
         let by = self.by;
         let layer = grown(&mut self.layers, layer);
-        layer.step += 1;
-        for &expert in ids {
-            let step = layer.step;
+        layer.step += rows as u64;
+        let rows = rows as f64;
+        // What a use in every row counts after the last of them.
+        let every = by.half_lives.map(|steps| {
+            let one = -LN_2 / steps;
+            if one == 0.0 {
+                rows
+            } else {
+                (one * rows).exp_m1() / one.exp_m1()
+            }
+        });
+        for &(expert, used) in uses {
+            let share = used as f64 / rows;
             let count = grown(&mut layer.experts, expert);
-            let counts = faded(by, *count, step).map(|count| count + 1.0);
-            *count = Count { counts, at: step };
+            let before = faded(by, *count, layer.step);
+            *count = Count {
+                counts: [0, 1].map(|at| share.mul_add(every[at], before[at])),
+                at: layer.step,
+            };
         }
+    }
+
+    /// A step of one row of `layer`, which uses experts `ids`.
+    #[cfg(test)]
+    fn step(&mut self, layer: u16, ids: &[u16]) {
+        let uses: Vec<_> = ids.iter().map(|&expert| (expert, 1)).collect();
+        self.rows(layer, 1, &uses);
     }
 
     /// How often `key` was used, as it counts now.
@@ -161,6 +185,40 @@ mod tests {
             same(counts.of(unused), 0.0);
         }
         assert_eq!(counts.layers(), 2);
+    }
+
+    /// Rows of one step count as rows of one each do.
+    #[test]
+    fn rows_of_a_step_count_like_steps() {
+        let by = Fading {
+            half_lives: [2.0, 64.0],
+            weight: 0.5,
+        };
+        // Expert 1 has every row, expert 2 every other, and expert 3 had one before.
+        let rows = 40;
+        let [mut together, mut apart] = [(); 2].map(|()| Counts::new(by).unwrap());
+        for counts in [&mut together, &mut apart] {
+            counts.step(0, &[3]);
+        }
+        together.rows(0, rows, &[(1, rows), (2, rows / 2)]);
+        for row in 0..rows {
+            let ids: &[u16] = if row % 2 == 0 { &[1, 2] } else { &[1] };
+            apart.step(0, ids);
+        }
+        let of = |counts: &Counts, expert| counts.of(key(0, expert));
+        same(of(&together, 1), of(&apart, 1));
+        same(of(&together, 3), of(&apart, 3));
+        // In a step of many rows, nobody says which rows came last.
+        let half = of(&together, 2) / of(&together, 1);
+        assert!((0.45..0.56).contains(&half), "{half}");
+        // Half of two rows, as if each had half: ½ · ½ + ½. Without end, uses are added up.
+        let mut halves = Counts::new(Fading::once(1.0)).unwrap();
+        halves.rows(0, 2, &[(4, 1)]);
+        same(of(&halves, 4), 0.75);
+        let mut sums = Counts::new(Fading::once(f64::INFINITY)).unwrap();
+        sums.rows(0, 7, &[(4, 3)]);
+        sums.rows(0, 2, &[(4, 2)]);
+        same(of(&sums, 4), 5.0);
     }
 
     #[test]

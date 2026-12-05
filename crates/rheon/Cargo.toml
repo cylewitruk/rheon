@@ -22,6 +22,23 @@ ffn = ["base", "dep:rheon-layers-ffn", "rheon-backend-cpu?/ffn", "rheon-backend-
 moe = ["ffn", "dep:rheon-layers-moe", "rheon-backend-cpu?/moe", "rheon-backend-metal?/moe"]
 residual = ["base", "dep:rheon-layers-residual", "rheon-backend-cpu?/residual", "rheon-backend-metal?/residual"]
 settings = ["dep:rheon-settings"]
+# Ready-made engines, for any architecture, backend, store and link.
+ready = ["plan", "moe", "dep:rheon-sched-single", "dep:rheon-parallel-expert", "dep:rheon-transport"]
+# The first target: GLM-5.3-Flash on Metal, alone or on two hosts over Thunderbolt.
+ready-glm5 = [
+    "ready",
+    "glm5",
+    "metal",
+    "quant-mlx",
+    "experts",
+    "settings",
+    "dep:rheon-experts-ssd",
+    "dep:rheon-predict",
+    "dep:rheon-transport-jaccl",
+    "dep:rheon-weights-safetensors",
+    "dep:serde",
+    "dep:serde_json",
+]
 states = ["base", "dep:rheon-states"]
 ssm = ["base", "dep:rheon-layers-ssm", "rheon-backend-cpu?/ssm", "rheon-backend-metal?/ssm"]
 
@@ -44,6 +61,15 @@ rheon-decoder = { workspace = true, optional = true }
 rheon-mixers = { workspace = true, optional = true }
 rheon-settings = { workspace = true, optional = true }
 rheon-states = { workspace = true, optional = true }
+rheon-sched-single = { workspace = true, optional = true }
+rheon-parallel-expert = { workspace = true, optional = true }
+rheon-transport = { workspace = true, optional = true }
+rheon-transport-jaccl = { workspace = true, optional = true }
+rheon-predict = { workspace = true, optional = true }
+rheon-experts-ssd = { workspace = true, optional = true }
+rheon-weights-safetensors = { workspace = true, optional = true }
+serde = { workspace = true, optional = true, features = ["derive", "std"] }
+serde_json = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -163,6 +163,22 @@ impl Allocation {
         Some(joined)
     }
 
+    /// Bytes `range` of these, as an allocation of their own, if they are whole words.
+    fn part(&self, range: Range<usize>) -> Option<Self> {
+        let words = range.start.is_multiple_of(WORD) && range.len().is_multiple_of(WORD);
+        if !words || range.is_empty() || range.end > self.len {
+            return None;
+        }
+        let part = Self {
+            id: access::unique_id(),
+            memory: Arc::clone(&self.memory),
+            start: self.start + range.start,
+            len: range.len(),
+        };
+        part.memory.reach.add(part.end());
+        Some(part)
+    }
+
     /// Whether `next` is right behind these bytes.
     pub fn precedes(&self, next: &Self) -> bool {
         Arc::ptr_eq(&self.memory, &next.memory) && self.start + self.len == next.start
@@ -228,6 +244,22 @@ impl Allocation {
         Claim { user, mode, bytes }
     }
 
+    /// Its memory's bytes, kept where they are, and neither freed nor used again, until what this returns is dropped: it holds
+    /// the allocation, which is then in use. Only for an allocation that has its memory to itself.
+    pub fn pin(self: &Arc<Self>) -> Result<Pinned> {
+        let whole = self.start == 0 && self.memory.raw.0.length() == padded(self.len).unwrap_or(0);
+        if !whole {
+            return Err(Error::Backend(
+                "only a buffer with a memory of its own is pinned".into(),
+            ));
+        }
+        Ok(Pinned {
+            base: self.contents(),
+            len: self.memory.raw.0.length(),
+            allocation: Arc::clone(self),
+        })
+    }
+
     fn contents(&self) -> ptr::NonNull<u8> {
         let start = self.memory.raw.0.contents().cast::<u8>();
         // SAFETY: the bytes are within the Metal buffer.
@@ -236,31 +268,55 @@ impl Allocation {
 
     /// The contents, once no submitted work writes them.
     pub fn read(&self) -> Vec<u8> {
+        self.read_with(<[u8]>::to_vec)
+    }
+
+    /// Lets `look` read the contents, once no submitted work writes them, without a copy.
+    pub fn read_with<T>(&self, look: impl FnOnce(&[u8]) -> T) -> T {
         let _held = Held::new(self, Use::Read);
-        // SAFETY: shared memory of at least `len` initialized bytes, and the host's read access keeps writers out.
-        unsafe { slice::from_raw_parts(self.contents().as_ptr(), self.len) }.to_vec()
+        // SAFETY: shared memory of at least `len` initialized bytes, and the host's read access keeps writers out until the slice is gone:
+        // it can't leave `look`.
+        look(unsafe { slice::from_raw_parts(self.contents().as_ptr(), self.len) })
+    }
+
+    /// The host's write access to all its bytes, once nothing uses them, until it is dropped.
+    pub fn reserve(self: &Arc<Self>) -> Reserved {
+        Reserved(Grant::one(User::Host, Arc::clone(self), Use::Write))
     }
 
     /// Overwrites the bytes from `offset` on, once nothing uses the allocation. Fails, writing nothing, if they don't fit.
     pub fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
-        if offset
-            .checked_add(bytes.len())
-            .is_none_or(|end| end > self.len)
-        {
+        self.write_with(offset, bytes.len(), |to| {
+            to.copy_from_slice(bytes);
+            Ok(())
+        })
+    }
+
+    /// Lets `fill` overwrite the `len` bytes from `offset` on, once nothing uses the allocation. Fails, without calling it, if they don't
+    /// fit.
+    pub fn write_with(
+        &self,
+        offset: usize,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        if offset.checked_add(len).is_none_or(|end| end > self.len) {
             return Err(Error::Shape(format!(
-                "{} bytes at {offset} of {}",
-                bytes.len(),
+                "{len} bytes at {offset} of {}",
                 self.len
             )));
         }
-        let _held = Held::new(self, Use::Write);
-        // SAFETY: the range is within the buffer's shared memory, and the host's write access keeps everyone else out.
-        // `bytes` can't overlap it: no reference to the memory leaves this type.
-        unsafe {
-            let to = self.contents().add(offset);
-            ptr::copy_nonoverlapping(bytes.as_ptr(), to.as_ptr(), bytes.len());
+        if len == 0 {
+            return fill(&mut []);
         }
-        Ok(())
+        let _held = Held::part(self, offset..offset + len, Use::Write);
+        // SAFETY: the range is within the buffer's shared memory, whose bytes are initialized, and the host's write access keeps everyone
+        // else out of it until the slice is gone: it can't leave `fill`.
+        let to = unsafe {
+            let start = self.contents().add(offset);
+            slice::from_raw_parts_mut(start.as_ptr(), len)
+        };
+        fill(to)
     }
 }
 
@@ -405,7 +461,19 @@ struct Held<'a>(&'a Allocation, Claim);
 
 impl<'a> Held<'a> {
     fn new(allocation: &'a Allocation, mode: Use) -> Self {
-        let claim = allocation.claim(User::Host, mode);
+        Self::claimed(allocation, allocation.claim(User::Host, mode))
+    }
+
+    /// A use of some of its bytes.
+    fn part(allocation: &'a Allocation, bytes: Range<usize>, mode: Use) -> Self {
+        let claim = Claim {
+            bytes: allocation.start + bytes.start..allocation.start + bytes.end,
+            ..allocation.claim(User::Host, mode)
+        };
+        Self::claimed(allocation, claim)
+    }
+
+    fn claimed(allocation: &'a Allocation, claim: Claim) -> Self {
         allocation.memory.access.begin(slice::from_ref(&claim));
         Self(allocation, claim)
     }
@@ -427,23 +495,16 @@ pub struct Grant {
 impl Grant {
     /// Waits until `user` can use the allocations, each once, with its use. Those of a memory are taken at once, and memories in order.
     pub fn all(user: User, wanted: Vec<(Arc<Allocation>, Use)>) -> Vec<Self> {
-        let grants = wanted.into_iter().map(|(allocation, mode)| {
-            let claim = allocation.claim(user, mode);
-            Self { allocation, claim }
-        });
-        let mut grants: Vec<_> = grants.collect();
-        grants.sort_by_key(|grant| grant.allocation.memory_id());
-        for of_one in grants.chunk_by(|a, b| a.allocation.memory_id() == b.allocation.memory_id()) {
-            let access = &of_one[0].allocation.memory.access;
-            if let [one] = of_one {
-                access.begin(slice::from_ref(&one.claim));
-            } else {
-                let claims: Vec<_> = of_one.iter().map(|grant| grant.claim.clone()).collect();
-                access.begin(&claims);
-            }
-        }
-        grants
+        Wanted::new(user, wanted).grant()
     }
+
+    /// Waits until `user` can use `allocation` with `mode`.
+    pub fn one(user: User, allocation: Arc<Allocation>, mode: Use) -> Self {
+        let claim = allocation.claim(user, mode);
+        allocation.memory.access.begin(slice::from_ref(&claim));
+        Self { allocation, claim }
+    }
+
     /// The allocation.
     pub const fn allocation(&self) -> &Arc<Allocation> {
         &self.allocation
@@ -453,6 +514,121 @@ impl Grant {
 impl Drop for Grant {
     fn drop(&mut self) {
         self.allocation.memory.access.end(&self.claim);
+    }
+}
+
+/// Uses of allocations, set out before they are granted, so that granting only waits for them.
+#[derive(Debug)]
+pub struct Wanted {
+    /// Each allocation, in order of memories.
+    allocations: Vec<Arc<Allocation>>,
+    /// The use of each, in the same order.
+    claims: Vec<Claim>,
+    /// Where the uses of each memory end.
+    ends: Vec<usize>,
+    /// Room for the grants.
+    grants: Vec<Grant>,
+}
+
+impl Wanted {
+    /// `user`'s use of each allocation, which is there once.
+    pub fn new(user: User, mut allocations: Vec<(Arc<Allocation>, Use)>) -> Self {
+        allocations.sort_by_key(|(allocation, _)| allocation.memory_id());
+        let claims = allocations
+            .iter()
+            .map(|(allocation, mode)| allocation.claim(user, *mode))
+            .collect();
+        let mut ends: Vec<_> = (1..allocations.len())
+            .filter(|&at| allocations[at - 1].0.memory_id() != allocations[at].0.memory_id())
+            .collect();
+        if !allocations.is_empty() {
+            ends.push(allocations.len());
+        }
+        Self {
+            grants: Vec::with_capacity(allocations.len()),
+            allocations: allocations
+                .into_iter()
+                .map(|(allocation, _)| allocation)
+                .collect(),
+            claims,
+            ends,
+        }
+    }
+
+    /// Waits until each use can begin. Those of a memory are taken at once, and memories in order.
+    pub fn grant(self) -> Vec<Grant> {
+        let Self {
+            allocations,
+            claims,
+            ends,
+            mut grants,
+        } = self;
+        let (mut allocations, mut start) = (allocations.into_iter(), 0);
+        for end in ends {
+            let of_one = &claims[start..end];
+            allocations.as_slice()[0].memory.access.begin(of_one);
+            // Held at once, so that an unwind ends what has begun.
+            let of_one = allocations.by_ref().zip(of_one.iter().cloned());
+            grants.extend(
+                of_one
+                    .take(end - start)
+                    .map(|(allocation, claim)| Grant { allocation, claim }),
+            );
+            start = end;
+        }
+        grants
+    }
+}
+
+/// A memory's bytes, kept where they are while this, or a clone, lives: for another device's driver, such as a network card's, to
+/// use too.
+#[derive(Clone, Debug)]
+pub struct Pinned {
+    base: ptr::NonNull<u8>,
+    len: usize,
+    allocation: Arc<Allocation>,
+}
+
+impl Pinned {
+    /// Where the bytes are, and how many.
+    pub const fn bytes(&self) -> (ptr::NonNull<u8>, usize) {
+        (self.base, self.len)
+    }
+
+    /// Bytes `range` of the pinned buffer, as a buffer of their own: for work on what another device writes there, or reads from
+    /// there. The range starts and ends on whole words. rheon orders work on the part like work on other buffers, but not with work on
+    /// the pinned buffer, other parts, or what the other device does.
+    ///
+    /// # Safety
+    ///
+    /// The caller owns the bytes for what is done with the part, until that work has completed: nothing else writes them meanwhile,
+    /// and nothing else reads them while the work writes them. That holds even if the pinned buffer was frozen.
+    pub unsafe fn part(&self, range: Range<usize>) -> Result<crate::Buffer> {
+        let part = self.allocation.part(range.clone());
+        let part = part.ok_or_else(|| {
+            Error::Shape(format!(
+                "bytes {range:?} of a pinned buffer of {}",
+                self.len
+            ))
+        })?;
+        Ok(crate::Buffer(Arc::new(part)))
+    }
+}
+
+// SAFETY: it only keeps the memory, which is shared storage, and says where it is; it touches no bytes.
+unsafe impl Send for Pinned {}
+// SAFETY: as above.
+unsafe impl Sync for Pinned {}
+
+/// The host's write access to an allocation: nothing else uses it until this is dropped.
+#[derive(Debug)]
+pub struct Reserved(Grant);
+
+impl Reserved {
+    /// Where its bytes are, and how many: writable while this lives, by whoever it is given to.
+    pub fn bytes(&self) -> (ptr::NonNull<u8>, usize) {
+        let allocation = &self.0.allocation;
+        (allocation.contents(), allocation.len)
     }
 }
 
@@ -471,7 +647,7 @@ mod tests {
     use std::{
         assert_matches,
         panic::{self, AssertUnwindSafe},
-        sync::Arc,
+        sync::{Arc, Barrier},
         thread,
     };
 
@@ -525,6 +701,31 @@ mod tests {
         }
     }
 
+    /// The host reads the bytes where they are, and a reservation keeps a reader out until it is dropped.
+    #[test]
+    fn a_reservation_holds_the_bytes_until_it_is_dropped() {
+        let backend = Backend::new().unwrap();
+        let allocation = Arc::new(Allocation::new(&backend, 16).unwrap());
+        allocation.write(0, &[3; 16]).unwrap();
+        assert_eq!(allocation.read_with(<[u8]>::to_vec), [3; 16]);
+        let reserved = allocation.reserve();
+        let (at, len) = reserved.bytes();
+        assert_eq!(len, 16);
+        let read = Arc::new(Barrier::new(2));
+        let reader = {
+            let (allocation, read) = (Arc::clone(&allocation), Arc::clone(&read));
+            thread::spawn(move || {
+                read.wait();
+                allocation.read()
+            })
+        };
+        read.wait();
+        // SAFETY: the reservation gives the host the bytes until it is dropped.
+        unsafe { at.as_ptr().write_bytes(5, len) };
+        drop(reserved);
+        assert_eq!(reader.join().unwrap(), [5; 16]);
+    }
+
     /// Memory that is used again is zeros, and another allocation.
     #[test]
     fn freed_memory_is_used_again() {
@@ -574,6 +775,52 @@ mod tests {
             assert_eq!(Allocation::unset(&backend, len).unwrap().len(), len);
         }
         assert!(Allocation::unset(&backend, usize::MAX).is_err());
+    }
+
+    /// Each thread waits for the other inside its own part.
+    #[test]
+    fn threads_write_other_parts_at_the_same_time() {
+        let backend = Backend::new().unwrap();
+        let one = Allocation::new(&backend, 12).unwrap();
+        let both = Barrier::new(2);
+        thread::scope(|scope| {
+            for (at, len) in [(0, 5), (5, 7)] {
+                let (one, both) = (&one, &both);
+                scope.spawn(move || {
+                    one.write_with(at, len, |to| {
+                        both.wait();
+                        to.fill(u8::try_from(len).unwrap());
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(one.read(), [5, 5, 5, 5, 5, 7, 7, 7, 7, 7, 7, 7]);
+    }
+
+    #[test]
+    fn what_is_written_in_place_has_to_fit() {
+        let backend = Backend::new().unwrap();
+        let one = Allocation::new(&backend, 10).unwrap();
+        let fill = |to: &mut [u8]| {
+            to.fill(3);
+            Ok(())
+        };
+        one.write_with(2, 5, fill).unwrap();
+        assert_eq!(one.read(), [0, 0, 3, 3, 3, 3, 3, 0, 0, 0]);
+        for (offset, len) in [(6, 5), (11, 0), (usize::MAX, 2)] {
+            let got = one.write_with(offset, len, |_| panic!("called"));
+            assert!(got.is_err(), "{offset} {len}");
+        }
+        let failed = one.write_with(0, 2, |to| {
+            to.fill(9);
+            Err(Error::Unassigned)
+        });
+        assert!(failed.is_err());
+        // Whoever writes next may.
+        one.write(0, &[1, 2]).unwrap();
+        assert_eq!(one.read()[..3], [1, 2, 3]);
     }
 
     /// Until it's said otherwise, or the memory is freed. Freed memory that is used again isn't ready.

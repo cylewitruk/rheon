@@ -3,8 +3,8 @@
 use rheon_core::{Batch as _, DType, Error, Result, TensorDesc, backend::Backend as _, ir::Mix};
 use rheon_layers_base::{Add as _, NormParams, RmsNorm as _};
 use rheon_layers_residual::{
-    ExactResidual, HyperConnections, HyperParams, HyperWeights, Plain, PlainParams, PlainWeights,
-    Residual, Streams, check_enter, check_exit, check_merge, check_start,
+    ExactResidual, HyperConnections, HyperParams, HyperWeights, NormRounding, Plain, PlainParams,
+    PlainWeights, Residual, Streams, check_enter, check_exit, check_merge, check_start,
 };
 
 use crate::{
@@ -88,6 +88,9 @@ impl Residual<Plain> for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         check_merge(params, norm, streams, out)?;
+        if params.rounding == NormRounding::Once {
+            return Err(Error::Unsupported("norms that round once"));
+        }
         let norms = NormParams {
             dtype: params.dtype,
             width: params.hidden,

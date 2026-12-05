@@ -1,10 +1,10 @@
 //! Residuals.
 
 use rheon_core::{Error, Result, ir::Mix};
-use rheon_layers_base::Add as _;
+use rheon_layers_base::{Add as _, NormParams, RmsNormOnce as _};
 use rheon_layers_residual::{
-    ExactResidual, HyperConnections, HyperParams, HyperWeights, Plain, PlainParams, PlainWeights,
-    Residual, Streams, check_enter, check_exit, check_merge, check_start,
+    ExactResidual, HyperConnections, HyperParams, HyperWeights, NormRounding, Plain, PlainParams,
+    PlainWeights, Residual, Streams, check_enter, check_exit, check_merge, check_start,
 };
 
 use crate::{
@@ -288,8 +288,16 @@ impl Residual<Plain> for Backend {
         streams: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        let t = Element::new(params.dtype)?;
         check_merge(params, norm, streams, out)?;
+        if params.rounding == NormRounding::Once {
+            let norms = NormParams {
+                dtype: params.dtype,
+                width: params.hidden,
+                eps: params.norm_eps,
+            };
+            return self.rms_norm_once(batch, &norms, Some(norm), streams, out);
+        }
+        let t = Element::new(params.dtype)?;
         batch.run(Command::Residual(Op::Norm {
             t,
             eps: params.norm_eps,

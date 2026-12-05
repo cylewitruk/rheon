@@ -23,6 +23,7 @@ mod attn;
 mod base;
 #[cfg(feature = "quant-mlx")]
 mod affine;
+mod awake;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod barrier;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]
@@ -57,9 +58,10 @@ use std::sync::Arc;
 use freed::Freed;
 use kernels::Kernels;
 use memory::{Allocation, Raw, WORD};
+pub use memory::{Pinned, Reserved};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
-use queue::{Command, Leases, Step};
+use queue::{Command, Kept, Leases, Step};
 use ready::Ready;
 #[cfg(feature = "base")]
 use rheon_core::CacheRows;
@@ -67,9 +69,12 @@ use rheon_core::CacheRows;
 use rheon_core::DType;
 use rheon_core::{BatchId, Error, Frozen, Result, TensorDesc, TensorView, backend};
 
+pub use awake::Awake;
 #[cfg(feature = "base")]
 pub use base::{Format, Matrix, Stored};
-pub use queue::Queue;
+#[cfg(feature = "moe")]
+pub use moe::Placed;
+pub use queue::{Queue, Ran, host_time};
 pub use rheon_core::host::{Completion, Signal};
 
 // `MTLCreateSystemDefaultDevice` needs it.
@@ -113,6 +118,16 @@ impl Backend {
     /// Bytes of memory that are kept, and not used.
     pub fn kept_bytes(&self) -> usize {
         self.freed.cost()
+    }
+}
+
+impl backend::ReadBack for Backend {
+    fn read_back(&self, buffer: &Buffer) -> Result<Vec<u8>> {
+        Ok(buffer.to_bytes())
+    }
+
+    fn read_with<T>(&self, buffer: &Buffer, look: impl FnOnce(&[u8]) -> T) -> Result<T> {
+        Ok(buffer.read_with(look))
     }
 }
 
@@ -202,6 +217,7 @@ pub struct Batch {
     id: BatchId,
     steps: Vec<Step<Command>>,
     leases: Leases,
+    kept: Kept,
 }
 
 #[cfg(all(test, feature = "base"))]
@@ -239,6 +255,19 @@ impl Buffer {
     /// The contents, once no submitted work writes them.
     pub fn to_bytes(&self) -> Vec<u8> {
         self.0.read()
+    }
+
+    /// Lets `look` read the contents, once no submitted work writes them, without a copy.
+    pub fn read_with<T>(&self, look: impl FnOnce(&[u8]) -> T) -> T {
+        self.0.read_with(look)
+    }
+
+    /// Keeps the buffer's memory where it is, neither freed nor used for another buffer, until what this returns is dropped, even
+    /// once the buffer is: for another device's driver to use too. The buffer is [in use](backend::DeviceBuffer::in_use)
+    /// meanwhile. Only a buffer with a memory of its own, such as one just allocated, is pinned. Work that rheon records on the
+    /// buffer and writes by another device aren't ordered by rheon.
+    pub fn pin(&self) -> Result<Pinned> {
+        self.0.pin()
     }
 
     /// Overwrites the contents with `bytes`, once nothing uses them. Fails unless `bytes` fill the buffer exactly.
@@ -280,8 +309,29 @@ impl backend::DeviceBuffer for Buffer {
 #[derive(Debug)]
 pub struct Writer(Arc<Allocation>);
 
+impl Writer {
+    /// Holds write access to all of the buffer, once nothing uses it, until the reservation is dropped: for a writer that the host
+    /// can't call back into, such as a network card's. Work that uses the buffer waits for it.
+    pub fn reserve(&self) -> Reserved {
+        self.0.reserve()
+    }
+}
+
 impl backend::BufferWriter for Writer {
+    fn byte_len(&self) -> usize {
+        self.0.len()
+    }
+
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
         self.0.write(offset, bytes)
+    }
+
+    fn write_with(
+        &self,
+        offset: usize,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.0.write_with(offset, len, fill)
     }
 }

@@ -780,6 +780,37 @@ fn each_chunk_rounds_where_it_says() {
     }
 }
 
+/// Heads whose matrices are stored in two ways, so that no launch takes all of them.
+#[test]
+fn heads_of_two_kinds_equal_the_references() {
+    let backend = Backend::new().unwrap();
+    let file = open();
+    // Unquantized heads among 4-bit ones, against the CPU.
+    let case = Layer::new(&file, 5);
+    let steps = [step(&case, 0..case.rows, Cache::default())];
+    let other = Cpu::new();
+    let mut weights = case.weights(&backend);
+    let mut host = case.weights(&other);
+    let p = &case.params;
+    let values: Vec<f32> = (0..p.query * p.latent)
+        .map(|i| f32::from(u8::try_from((i * 31 + i / 9) % 199).unwrap()) / 4000.0 - 0.02)
+        .collect();
+    let bytes = rows::bytes(p.dtype, &values);
+    let dense = || {
+        let matrix = DenseMatrix::new(view(p.dtype, p.query, &bytes)).unwrap();
+        AffineTensors::Dense(matrix)
+    };
+    weights.keys[1] = Linear::<Affine>::matrix(&backend, &dense()).unwrap();
+    host.keys[1] = Linear::<Affine>::matrix(&other, &dense()).unwrap();
+    let choices = LatentArithmetic::default();
+    let (got, _) =
+        layer::<Affine, _>(&backend, p, &weights, &choices, &steps, Buffer::to_bytes).unwrap();
+    let read = rheon_backend_cpu::Buffer::to_bytes;
+    let (want, _) = layer::<Affine, _>(&other, p, &host, &choices, &steps, read).unwrap();
+    close("two kinds", p.dtype, &got, &want);
+    assert_ne!(got, metal(&backend, &case, &steps).0);
+}
+
 /// Each product uses the weights that it is told to.
 #[test]
 fn each_product_has_its_own_arithmetic() {

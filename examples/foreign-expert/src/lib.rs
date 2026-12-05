@@ -98,6 +98,10 @@ impl<B: RouteSteps> Routes<B> for ByWord {
 
     const TOKENS: bool = true;
 
+    fn rows(params: &Self::Params) -> Activations {
+        <Way as Routes<B>>::rows(params)
+    }
+
     fn route(params: &Self::Params, n: usize) -> TensorDesc {
         <Way as Routes<B>>::route(params, n)
     }

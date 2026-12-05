@@ -17,7 +17,9 @@
 
 use std::sync::Arc;
 
-use crate::{Backend, Completion as _, DeviceBuffer, Error, Result, Signal as _, TensorDesc};
+use crate::{
+    Backend, Completion as _, DType, DeviceBuffer, Error, Result, Routing, Signal as _, TensorDesc,
+};
 
 /// Identifies one expert of one MoE layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -26,6 +28,111 @@ pub struct ExpertKey {
     pub layer: u16,
     /// Expert index within the layer.
     pub expert: u16,
+}
+
+/// What a lowering tells a guesser of experts: which layer asked for its own, and what its router saw. `()` tells nothing.
+pub trait Guesses: Send + Sync {
+    /// Whether it may guess at all: a lowering for one that can't need not split, or read rows, for it.
+    const ON: bool = true;
+
+    /// Whether it guesses: one that may can still be off, as [`ON`](Self::ON) says of a type.
+    fn on(&self) -> bool {
+        Self::ON
+    }
+
+    /// Lets go of every guess it holds: for what needs their room now.
+    fn let_go(&self) {}
+
+    /// `layer` asked for its own experts: guesses held for it, and for earlier layers, aren't needed any more.
+    fn asked(&self, layer: u16) {
+        let _ = layer;
+    }
+
+    /// `layer`'s router saw `x`: `rows` rows of `dtype`, which are done. Called after the layer asked for its own.
+    fn saw(&self, layer: u16, x: &[u8], dtype: DType, rows: usize) {
+        let _ = (layer, x, dtype, rows);
+    }
+
+    /// Whether it holds a guess of `key`, until its layer asks: to tell a miss it guessed too late from one it didn't guess.
+    fn holds(&self, key: ExpertKey) -> bool {
+        let _ = key;
+        false
+    }
+
+    /// What each row of `layer` picked, on the rank that routes, before the layer asks: for measuring guesses.
+    fn picked(&self, layer: u16, route: &Routing) {
+        let _ = (layer, route);
+    }
+}
+
+impl Guesses for () {
+    const ON: bool = false;
+}
+
+/// A guesser that may be there.
+impl<G: Guesses> Guesses for Option<G> {
+    const ON: bool = G::ON;
+
+    fn on(&self) -> bool {
+        self.as_ref().is_some_and(G::on)
+    }
+
+    fn let_go(&self) {
+        if let Some(guesses) = self {
+            guesses.let_go();
+        }
+    }
+
+    fn asked(&self, layer: u16) {
+        if let Some(guesses) = self {
+            guesses.asked(layer);
+        }
+    }
+
+    fn saw(&self, layer: u16, x: &[u8], dtype: DType, rows: usize) {
+        if let Some(guesses) = self {
+            guesses.saw(layer, x, dtype, rows);
+        }
+    }
+
+    fn holds(&self, key: ExpertKey) -> bool {
+        self.as_ref().is_some_and(|guesses| guesses.holds(key))
+    }
+
+    fn picked(&self, layer: u16, route: &Routing) {
+        if let Some(guesses) = self {
+            guesses.picked(layer, route);
+        }
+    }
+}
+
+/// A guesser that is shared: by a pass, and whoever reads how it does.
+impl<G: Guesses + ?Sized> Guesses for Arc<G> {
+    const ON: bool = G::ON;
+
+    fn on(&self) -> bool {
+        (**self).on()
+    }
+
+    fn let_go(&self) {
+        (**self).let_go();
+    }
+
+    fn asked(&self, layer: u16) {
+        (**self).asked(layer);
+    }
+
+    fn saw(&self, layer: u16, x: &[u8], dtype: DType, rows: usize) {
+        (**self).saw(layer, x, dtype, rows);
+    }
+
+    fn holds(&self, key: ExpertKey) -> bool {
+        (**self).holds(key)
+    }
+
+    fn picked(&self, layer: u16, route: &Routing) {
+        (**self).picked(layer, route);
+    }
 }
 
 /// Request priority. Demand reads are served before prefetches.
@@ -168,6 +275,12 @@ impl<B: Backend> Fill<B> {
         self.key
     }
 
+    /// Whether a lease pins the slot. One may be taken at any time through the store's reference to it.
+    pub fn is_leased(&self) -> bool {
+        // The store's reference, and this one.
+        Arc::strong_count(&self.slot) > 2
+    }
+
     /// Write access to the slot's memory, valid while the fill lives.
     pub const fn writer(&self) -> &<B::Buffer as DeviceBuffer>::Writer {
         &self.writer
@@ -227,8 +340,23 @@ impl<B: Backend> Lease<B> {
 /// that also takes prefetch hints implements [`Hinted`](crate::capability::Hinted).
 pub trait ExpertStore<B: Backend>: Send + Sync {
     /// Pins experts `ids` of `layer`, in the same order, starting their loads where needed. Wait on each
-    /// lease's [`loaded`](Lease::loaded) completion before reading it.
+    /// lease's [`loaded`](Lease::loaded) completion before reading it. Guesses that there's no room for are left out, and those
+    /// whose leases are gone before their loads begin may not be loaded.
     fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>>;
+
+    /// The same for a step of `rows` rows, of which `used[i]` use expert `ids[i]`. A store may keep experts by it. For steps
+    /// that ask for all of a layer's experts in one request. By default, every expert counts the same.
+    fn request_for(
+        &self,
+        layer: u16,
+        ids: &[u16],
+        rows: usize,
+        used: &[usize],
+        prio: Priority,
+    ) -> Result<Vec<Lease<B>>> {
+        let _ = (rows, used);
+        self.request(layer, ids, prio)
+    }
 
     /// Pins the experts of `layer` that are loaded and stay so, by ascending number. Others still come by request. Only a store
     /// that has room for what is asked of it besides may name any.
@@ -242,5 +370,31 @@ pub trait ExpertStore<B: Backend>: Send + Sync {
     fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
         let _ = (layer, need);
         Ok(Vec::new())
+    }
+}
+
+/// A store that is shared: by a model and a pass that runs some of its experts, say.
+impl<B: Backend, S: ExpertStore<B> + ?Sized> ExpertStore<B> for Arc<S> {
+    fn request(&self, layer: u16, ids: &[u16], prio: Priority) -> Result<Vec<Lease<B>>> {
+        (**self).request(layer, ids, prio)
+    }
+
+    fn request_for(
+        &self,
+        layer: u16,
+        ids: &[u16],
+        rows: usize,
+        used: &[usize],
+        prio: Priority,
+    ) -> Result<Vec<Lease<B>>> {
+        (**self).request_for(layer, ids, rows, used, prio)
+    }
+
+    fn stay(&self, layer: u16) -> Result<Vec<Lease<B>>> {
+        (**self).stay(layer)
+    }
+
+    fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
+        (**self).kept(layer, need)
     }
 }

@@ -19,6 +19,8 @@
 //! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx` |
 //! | `residual` | [`residual`] | `rheon-layers-residual` |
 //! | `settings` | [`settings`] | `rheon-settings` |
+//! | `ready` | [`ready`] | Ready-made engines, over `rheon-sched-single`, `rheon-parallel-expert` and `rheon-predict` |
+//! | `ready-glm5` | `ready::glm5_flash` (macOS) | The first target: GLM-5.3-Flash on Metal, alone or on two hosts |
 //! | `states` | [`states`] | `rheon-states` |
 //! | `ssm` | [`ssm`] | `rheon-layers-ssm` |
 //!
@@ -27,6 +29,15 @@
 #![forbid(unsafe_code)]
 
 pub use rheon_core::*;
+
+#[cfg(feature = "ready")]
+pub mod ready;
+#[cfg(feature = "ready")]
+pub use rheon_sched_single as sched_single;
+#[cfg(feature = "ready-glm5")]
+pub use rheon_transport_jaccl as transport_jaccl;
+#[cfg(feature = "ready-glm5")]
+pub use rheon_weights_safetensors as safetensors;
 
 #[cfg(feature = "glm5")]
 pub use rheon_arch_glm5 as glm5;
