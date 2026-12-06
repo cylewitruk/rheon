@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/glm5-flash", "examples/qwen4"]
+members = ["crates/*", "examples/chat", "examples/glm5-flash", "examples/qwen4"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,9 @@ rheon-mixers = { path = "crates/rheon-mixers" }
 rheon-plan = { path = "crates/rheon-plan" }
 rheon-queue = { path = "crates/rheon-queue" }
 rheon-sched-single = { path = "crates/rheon-sched-single" }
+rheon-sample = { path = "crates/rheon-sample" }
+rheon-tokens = { path = "crates/rheon-tokens" }
+rheon-chat = { path = "crates/rheon-chat" }
 rheon-transport = { path = "crates/rheon-transport" }
 rheon-transport-inproc = { path = "crates/rheon-transport-inproc" }
 rheon-parallel-expert = { path = "crates/rheon-parallel-expert" }

@@ -1,0 +1,20 @@
+[package]
+name = "rheon-tokens"
+description = "Tokenizers for rheon: a checkpoint's text to ids and back, streamed."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = "0.22.1"
+rustc-hash = "2"
+serde_json.workspace = true
+tiktoken-rs = "0.12.1"
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
+
+[dev-dependencies]
+base64 = "0.22.1"
+
+[lints]
+workspace = true
