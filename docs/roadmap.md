@@ -51,6 +51,9 @@ Beside the order, more models and backends:
 | [Qwen3.8-Flash-Next](plans/26-qwen38.md) | Planned |
 | [Every affine width](plans/27-affine-widths.md) | Planned |
 | [Qwen4](plans/28-qwen4.md) | Runs its real checkpoint; next tiled products and a comparison with llama.cpp |
+| [Text in, text out](plans/29-text.md) | Planned: tokenizers, chat formats, reading replies, choosing tokens, stopping |
+| [An OpenAI-compatible server](plans/30-server.md) | Planned, after 29: Chat Completions, Responses and Models, every function-tool choice, then text completions; Anthropic Messages after it |
+| [Agent benchmarks](plans/31-agent-benchmarks.md) | Planned, after 30: public agent benchmarks and trace replay |
 
 ## Not yet planned
 
@@ -58,7 +61,7 @@ What the design leaves room for, with no plan yet:
 
 | Area | Work |
 | ---- | ---- |
-| Engine | A typestate builder; text to text; plans reused per shape; observability and captures; a serving runtime; Python bindings; a dynamic-dispatch adapter |
+| Engine | A typestate builder; plans reused per shape; observability and captures; Python bindings; a dynamic-dispatch adapter (text to text and serving are plans 29 and 30) |
 | Numbers | (A Portable profile, its portability probes and a versioned arithmetic contract are step 0's.) Qualifying Native at real sizes, on compressed weights and over long runs; comparing picked blocks directly with the authors' code |
 | Backends | Kernels compiled ahead of time (`.metallib`, PTX); waits on the device; a fused shared expert; byte fixtures on other GPU generations; `f16` scales; Replay's prompt-chunk recipes |
 | Experts | More cache rules and predictors; hints from the routing rank to every rank; mapped files against direct reads, measured; a locked slot pool; bypassing the file cache off macOS; repacked records; GGUF and NVFP4 formats |

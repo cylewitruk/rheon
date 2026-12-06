@@ -1,0 +1,306 @@
+# An OpenAI-compatible server
+
+Agent harnesses talk to models over HTTP. Most reach a local engine through OpenAI's Chat Completions API, directly or through
+LiteLLM (mini-swe-agent, τ²-bench, Pi's `openai-completions` providers); current Codex CLI speaks only OpenAI's Responses API; Claude
+Code speaks Anthropic's Messages API. This plan adds `rheon-serve`, an HTTP server for rheon's ready-made engines, on one host or on a
+routing rank with its serving ranks, serving the OpenAI side of what local servers offer: Chat Completions, Responses and Models, with
+every function-tool choice, then legacy text completions. Messages comes after this plan. It builds on [text in, text out](29-text.md), and
+[agent benchmarks](31-agent-benchmarks.md) use it. Which harness works over which route is stated only once it is tested.
+
+## What is right
+
+- **The wire format** is OpenAI's published API reference for Chat Completions, Responses, Models and completions: fields, types,
+  objects, the streamed chunks, error bodies. Where the reference is silent, the official client libraries' parsing decides, and the
+  plan says so.
+- **What the model sees and says** is plan 29's: the authors' encoding of the request's conversation, the reply as its parser reads it.
+  The server reshapes, counts and streams; it adds nothing to the conversation.
+- **What rheon adds** (`reasoning_content`, `top_k`, `min_p`, `chat_template_kwargs`, log probabilities before penalties) is marked as
+  rheon's or as a common local extension.
+
+## Who does what
+
+| | Does |
+| ---- | ---- |
+| Plan 29's runner (`rheon-chat`) | Encoding, choosing, stopping (including ending at the first closed call when asked), reading the reply, token counts per field, reuse counts, log probabilities |
+| `rheon-serve` | HTTP, validation, the queue and the engine thread, wire ids and timestamps, request and reply mapping, streaming, errors, logs, the program |
+
+`rheon-serve` depends on `rheon` (the ready-made engines) and `rheon-chat`; the facade doesn't re-export it.
+
+## Endpoints
+
+| Endpoint | First | Later |
+| ---- | ---- | ---- |
+| `POST /v1/chat/completions` | Whole and streamed | |
+| `POST /v1/responses` | Whole and streamed ([below](#responses)) | |
+| `GET /v1/models` | `{"object": "list", "data": [{"id", "object": "model", "created", "owned_by"}]}`, the one served model | |
+| `GET /health` | Ready once the engine is, and on two hosts once the serving ranks have answered | |
+| `POST /v1/completions` | | A raw prompt in, text out ([below](#text-completions)) |
+| `POST /v1/messages`, `POST /v1/messages/count_tokens` | | After this plan ([below](#anthropic-messages-after-this-plan)) |
+
+## Chat Completions
+
+### Requests
+
+Before anything is sent, in this order: the fields are validated, the conversation is encoded once, its length checked against the
+context, and the request admitted to the queue; the encoded request is what waits. So every refusal, an overlong prompt, a template
+error and a full queue included, is an HTTP status before any SSE byte. The same holds for every endpoint.
+
+| Field | Handling |
+| ---- | ---- |
+| `model` | The served model's id, or an alias the program is given; anything else is `model_not_found` |
+| `messages` | To plan 29's conversation. `system`, `developer` (mapped as each family's encoding maps it), `user`, `assistant` (content may be null when it has `tool_calls`; `reasoning_content` or `reasoning`), `tool` (with `tool_call_id`). Call and result ids are kept. Content is a string or text parts; other parts are refused |
+| `tools` | Function tools to the encoding. `strict: true` is refused (it promises schema-valid arguments, which needs constrained decoding) |
+| `tool_choice` | `auto`, `none`, `required`, a named function, and allowed tools (`{"type": "allowed_tools", "allowed_tools": {"mode", "tools"}}`), as plan 29's [tool choice](29-text.md#tool-choice); a name not among the offered tools is refused, as is any choice but `none` with no tools offered, and a choice the family can't hold (plan 29), naming the field. Absent means `auto` with tools offered and `none` without, as the reference says; with no tools offered nothing is banned, and call markup the model writes anyway stays in `content` as text, never a `tool_calls` entry |
+| `parallel_tool_calls` | `true`, or absent, as the models do it; `false` ends the reply at its first closed, well-formed call to a permitted name, when tools are offered, and is refused for a family that can't hold it (plan 29) (with none, call markup is text and nothing ends there) |
+| `temperature`, `top_p`, `seed`, `presence_penalty`, `frequency_penalty` | To plan 29's chooser, resolved there against the checkpoint's defaults |
+| `top_k`, `min_p`, `chat_template_kwargs` | Common local extensions, accepted |
+| `reasoning_effort` | The encoding's reasoning setting, mapped per family |
+| `max_completion_tokens` | The reply's limit, reasoning included. `max_tokens`, deprecated, is the same limit; both with different values is refused. A limit beyond what the context has left ends the reply at the context's end, as `length`; a prompt longer than the context is refused |
+| `stop` | Up to four strings |
+| `n` | Choices drawn one after another from the same prompt (plan 29) |
+| `stream`, `stream_options.include_usage` | Streaming, and a final usage chunk. `include_obfuscation` is accepted and has no effect: nothing is padded |
+| `logprobs`, `top_logprobs` | `top_logprobs` from 0 to 20, only with `logprobs: true` |
+| `response_format` | `{"type": "text"}`; the JSON modes need constrained decoding and are refused |
+| `store` | `false` or absent; `true` promises stored completions and is refused |
+| `user`, `metadata`, `service_tier` | Accepted and ignored: they don't change the reply |
+| `logit_bias` (non-empty), `modalities` other than text, `audio`, `prediction`, `web_search_options`, `verbosity`, `functions`, `function_call`, custom tools | Published fields that change the reply: refused by name until supported |
+| Unknown fields | Ignored, their names logged, as harnesses send extensions for other servers |
+
+### Replies
+
+**Ids and times.** Each request gets a unique completion id (`chatcmpl-…`) and a Unix-seconds `created` before anything is sent, the
+same in every chunk; each tool call gets its own id, unique in the reply. Repeatability is checked on the content of seeded replies, not
+on ids, timestamps or cached counts.
+
+**Whole:** `object: "chat.completion"`, `id`, `created`, `model`; `choices[]` with `index`, `message` (`role: "assistant"`, `content`,
+`reasoning_content`, `tool_calls` with `id`, `type: "function"`, `function.name` and `function.arguments` as a JSON string),
+`logprobs`, and `finish_reason`; `usage`.
+
+**Streamed** (`text/event-stream`), `object: "chat.completion.chunk"`, per choice in turn:
+
+1. A chunk with `delta.role: "assistant"`.
+2. `delta.content` and `delta.reasoning_content` as the runner releases them, with `finish_reason: null`.
+3. Each tool call as `delta.tool_calls[]` entries carrying the call's own `index`: the first with `id`, `type: "function"` and
+   `function.name`, then `function.arguments` fragments that join to one JSON string (a closed call may send them in one fragment).
+4. With log probabilities, `choices[].logprobs` beside `delta`.
+5. A chunk with an empty `delta` and the choice's `finish_reason`.
+
+Then, with `include_usage`, one chunk with `choices: []` and the request's `usage` (every earlier chunk has `usage: null`); then
+`data: [DONE]`. While a request waits in the queue or its prompt is read, the stream sends SSE comment lines now and then, so clients
+and proxies keep the connection.
+
+**Finish reasons** follow the runner's actual stopping cause: `length` only when the limit or the context ends the reply; `stop` when
+a stop string matches, or an end token ends a reply with no closed call (or cuts a call short); `tool_calls` when an end token, or the
+first-call stop, ends a reply that has a closed call (the usual tool turn: call, then end token). Only closed calls go in
+`tool_calls[]`; an unfinished call's raw text is appended to `content`, whatever ended the reply, so a harness never executes a
+fragment.
+
+**Usage:** `prompt_tokens` once for the request whatever `n` is; `completion_tokens` summed over choices, every generated id counted;
+`prompt_tokens_details.cached_tokens` is what the first choice's read reused (`Read.reused`); `completion_tokens_details.reasoning_tokens`
+is the generated ids the reader assigned to reasoning, wherever they are in the reply, a generated closing delimiter included and the
+prefilled prefix not (0 with reasoning off).
+
+**Log probabilities:** `logprobs.content[]`, one entry per token of shown content, each with `token`, `bytes`, `logprob` and
+`top_logprobs` alternatives; `bytes` makes a character split across tokens exact; a token cut by a stop string keeps its entry. They
+are rheon's: the model's distribution before penalties and temperature. Negative infinity is sent as `-9999.0`, as other local servers
+do, so every value is finite JSON.
+
+## Responses
+
+The same runner behind OpenAI's Responses API: a conversation is a list of items, a reply is a list of output items, and streaming is
+named events. Where rheon serves a subset, the plan says so.
+
+### Requests
+
+| Field | Handling |
+| ---- | ---- |
+| `model` | As in Chat Completions |
+| `instructions` | A system message before the input |
+| `input` | A string is one user message. Items: `message` (roles `system`, `developer`, `user`, `assistant`; content a string or `input_text` and `output_text` parts, others refused), `reasoning`, `function_call` (`call_id`, `name`, `arguments`) and `function_call_output` (`call_id`, `output` as a string or text parts); into turns as [below](#from-items-to-turns). `item_reference` and other item types are refused |
+| `previous_response_id` | The held response's whole item history (its input, resolved through its own previous responses, then its output), then this input. Earlier `instructions` aren't carried, as the reference says; system and developer items are. Responses are held in memory when `store` is true or absent (the reference's default); how many is a setting, which can be turned off. One not held is refused, naming the field |
+| `store` | Accepted; `false` means not held. This continuation store is rheon's subset: retrieving and deleting responses aren't served |
+| `tools` | Function tools (`type: "function"`, `name`, `description`, `parameters`). `strict: true` is refused; `false` is accepted; an absent `strict` is read as `false` and echoed so, rheon's subset, as it has no constrained decoding. Other tool types (hosted, custom, namespaces, tool search, MCP, shell) are refused by type |
+| `tool_choice`, `parallel_tool_calls` | As in Chat Completions, in the Responses spellings: every function-tool choice. Hosted and custom tool choices are refused |
+| `temperature`, `top_p`, `top_k`, `min_p` | To plan 29's chooser; the seed is chosen by the server and logged |
+| `reasoning.effort` | The encoding's reasoning setting, mapped per family |
+| `reasoning.summary` | Absent, or `auto`, which gives no summary, as rheon has no summarizer (`summary: []`, the reasoning itself in `content`). `concise` and `detailed` are refused by name |
+| `max_output_tokens` | The reply's limit, reasoning included |
+| `include` | `reasoning.encrypted_content` ([below](#reasoning-items)) and `message.output_text.logprobs` (with `top_logprobs`, 0 to 20); others refused |
+| `text` | `format` of type `text`; JSON formats and `verbosity` are refused |
+| `truncation` | `disabled` or absent; `auto` changes what the model sees and is refused |
+| `stream`, `stream_options.include_obfuscation` | Streaming; obfuscation accepted with no effect |
+| `metadata`, `user`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `service_tier`, `max_tool_calls` | Accepted and ignored: they don't change the reply (`max_tool_calls` counts hosted tools, which aren't offered) |
+| `background`, `conversation`, `prompt`, `context_management` | Refused by name |
+| Unknown fields | Ignored, their names logged |
+
+### From items to turns
+
+Items keep their order. System, developer and user message items are those messages. A run of assistant-side items (`reasoning`,
+assistant `message`, `function_call`) with no other item between is one assistant turn, its parts in the items' order (plan 29). A
+family whose encoding takes parts by kind joins them, as plan 29 joins a reply's content regions, and then the same reply sent back
+through Chat Completions encodes to the same ids; a family whose encoding keeps order (gpt-oss's preamble before a call) gets it, which
+Chat Completions, sending parts by kind, can't give. `function_call_output` items are tool results, in the order given, each linked by `call_id` to a call earlier in the history;
+one with no such call is refused.
+
+### Reasoning items
+
+A reply's reasoning is a `reasoning` item (`rs_…`) with `summary: []` and `content` of `reasoning_text` parts, rheon's local form, as
+other local servers give it. With `reasoning.encrypted_content` included, the item also carries `encrypted_content`: the reasoning
+sealed with XChaCha20-Poly1305 under the server's key, with the served model's id as associated data and a fresh random 24-byte
+nonce per seal, carried in the envelope. Each item is sealed once, and the same bytes are used in the completed item, the terminal
+response and the store. The key is a setting; without
+one, each process makes its own, so items from before a restart don't open. A `reasoning` item coming back is read from
+`encrypted_content` when it has one (one that doesn't open is refused, naming the item), otherwise from `content`; a `summary` alone
+carries no reasoning.
+
+### Replies
+
+**Whole:** `object: "response"`, `id` (`resp_…`), `created_at`, `model`, `status`, `incomplete_details`, `error`, `output`, `usage`,
+and the request's settings echoed as the reference lists them, resolved values included (`strict: false`). Output items, in the reply's
+order:
+
+- **`reasoning`**, as above, one item per reasoning region: reasoning that resumes after visible content is a new item.
+- **`message`** (`msg_…`, `role: "assistant"`): `content` of `output_text` parts (`text`, `annotations: []`, `logprobs` when included),
+  and `phase` (`commentary` or `final_answer`) when the family's reader gives one; a message item's `phase` in `input` is kept, in the
+  store and in traces too.
+  Content before and after a tool call is two message items, in order.
+- **`function_call`** (`fc_…`): `call_id`, `name`, `arguments` as a JSON string, `status: "completed"`. Only closed calls; an unfinished
+  call's raw text goes in a message item at the end.
+
+**Status:** `completed` when an end token or the first-call stop ends the reply; `incomplete` with `incomplete_details.reason:
+"max_output_tokens"` when the limit or the context does, unfinished items marked `incomplete`; `failed` with `error` when the engine
+fails. **Usage:** `input_tokens`, `input_tokens_details.cached_tokens`, `output_tokens`, `output_tokens_details.reasoning_tokens` and
+`total_tokens`, counted as in Chat Completions.
+
+**Streamed:** SSE events, each with an `event:` line naming its `type` and a `sequence_number` rising by one, no `[DONE]`:
+
+1. `response.created`, then `response.in_progress`.
+2. Per output item, `response.output_item.added`, then:
+   - reasoning: `response.content_part.added` (a `reasoning_text` part), `response.reasoning_text.delta` events,
+     `response.reasoning_text.done`, `response.content_part.done`;
+   - a message: `response.content_part.added` (an `output_text` part), `response.output_text.delta` events,
+     `response.output_text.done`, `response.content_part.done`;
+   - a call, released when it closes: the item added with `arguments: ""`, then `response.function_call_arguments.delta` and `.done`;
+
+   then `response.output_item.done`. Each carries its `output_index`, and `item_id` and `content_index` where the reference has them.
+3. `response.completed`, `response.incomplete` or, on a failure after the stream started, `response.failed`, each with the whole
+   response (`failed` with its `error`); then the stream ends.
+
+## Text completions
+
+A later step: `POST /v1/completions` reads a `prompt` as it is, with no template, so evaluation tools that render their own prompts can
+use rheon. One prompt per request, a string or a list of ids (rheon's subset; a list of prompts is refused). `max_tokens` (16 when
+absent, as the reference says), `temperature`, `top_p`, `seed`, the penalties, `stop`, `n` and `stream` map as in Chat Completions;
+`logprobs` is an integer from 0 to 5, in the legacy shape (`tokens`, `token_logprobs`, `top_logprobs`, `text_offset`). Replies are
+`object: "text_completion"` with `choices[]` of `text`, `index`, `logprobs` and `finish_reason` (`stop` or `length`), streamed as chunks
+of the same object, then `[DONE]`. `echo: false` is accepted; `echo: true`, `best_of` above `n` and `suffix` are refused by name.
+
+## Errors
+
+Before a response starts: OpenAI's body, `{"error": {"message", "type", "param", "code"}}`, with 400 for a refused or malformed field,
+404 for an unknown model, 503 when the server can't take the request (retryable), 500 when the engine fails. After a stream has
+started, a Chat Completions or completions failure is sent as a `data:` event with that error body, and the stream ends without a
+finish reason or `[DONE]`, so the client raises instead of reporting a finished reply; a Responses failure is `response.failed`.
+
+## Running the engine
+
+The engine is synchronous and owned by one thread; the HTTP side is asynchronous (`tokio`, `axum`), which is control plane.
+
+- **One request at a time,** in order of arrival. A request whose client left while it waited is skipped. Long prompts and several
+  choices make others wait; that wait is logged, and several conversations in one step are [helpers](09-helpers.md)' work.
+- **Cancellation** is checked between prompt chunks as well as between decoded tokens: `read` takes a flag and stops after the chunk in
+  flight, which commits as every step does, so the engine stays whole and a later request reuses what was read.
+- **Back-pressure.** A reply's events go through a bounded buffer to its connection. With one engine thread, a reader that falls behind
+  stalls everyone behind it: the engine waits for room. What bounds that is a budget of time spent blocked on one reply's buffer,
+  cumulative over the reply (not reset by each send), after which the reply is cancelled; the queue's length is bounded too, with
+  requests beyond it answered 503. Both are settings, each of which can be turned off (no budget, no bound), so one slow or stuck client
+  can't hold the engine unless that is what's configured; their defaults are chosen when measured.
+- **Prefix reuse across turns.** The engine goes on from the longest compatible saved state, which may lie before where two
+  conversations differ, and reports what it reused. Eight points are shared by every conversation the server sees; whether marking a
+  point at each reply's end (`mark`) pays is measured apart from plan 29's generation-prefix point.
+- **Two hosts.** The server runs on the routing rank. It is ready after the serving ranks have answered the start-up exchange, keeps the
+  links across requests, reports a lost peer as an engine failure and as unhealthy, and closes the links on shutdown.
+
+## Configuration and logs
+
+A program, `rheon-serve`, takes the model folder, the family, the role and host settings as the ready-made examples do (layered TOML,
+`--set`), the served model id and aliases, and the address (local by default). No authentication: a bearer token is accepted and not
+checked, as harnesses send one. The request body limit (`axum`'s default is 2 MB, which long agent conversations pass) is a setting
+too, and can be turned off.
+
+- **Telemetry, always:** one JSON line per request with its endpoint, its run label (from a request header the harness can set, if any), times
+  (arrived, encoded, admitted, started, prompt read, first and last generated id, first shown delta, ended, time blocked sending),
+  prompt, reused, read-again and reply tokens, the resolved settings and seed, each generated id's time and context length (compact, relative), why it ended, counts of tool calls recognized,
+  malformed and schema-valid, ignored field names. No prompts, tool arguments, other headers or raw parser output.
+- **Traces, only when asked for:** full request bodies and the replies' ids, and for Responses requests that name a previous response
+  or carry `encrypted_content`, their resolved items with reasoning in plain text, for [plan 31](31-agent-benchmarks.md)'s replay,
+  written to a folder the run names.
+
+## Anthropic Messages (after this plan)
+
+Not in this plan. Its contract, for the plan that adds it: `POST /v1/messages` and `/v1/messages/count_tokens` per Anthropic's
+reference (top-level `system`, content blocks with `tool_use` and `tool_result` linked by id, tools with `input_schema`, `stop_reason`,
+usage with `cache_read_input_tokens`, named stream events from `message_start` to `message_stop`), and thinking blocks with their
+signatures under a contract of their own. Until then, Claude Code can be tried through LiteLLM's route from Messages to Chat
+Completions, tested before it is claimed.
+
+## Tests
+
+- **Raw fixtures:** HTTP requests and the exact replies and SSE bytes, whole and streamed, for every field above, on every endpoint,
+  refusals and errors included, so a permissive client can't hide a missing field; ids, time and the sealing key and nonces are
+  injected. An overlong rendered prompt and a full queue give their status before any SSE byte. A call then an end token; a call then
+  text; a closed call, a partial call and the limit; a partial call cut by an end token: whole and streamed, in both chat APIs; a closed
+  call then text matching a stop string, in Chat Completions (Responses has no stop strings); with `parallel_tool_calls: false`, a
+  first call closing on the limit's last token (`tool_calls` in Chat Completions, `completed` in Responses). Tools in the history but none offered,
+  with and without `parallel_tool_calls: false` and text after the closing tag: unsolicited call markup stays in `content`. Each
+  function-tool choice, in both APIs. Responses' completed, incomplete and failed terminal events, each on its own. Completions'
+  envelope, text offsets, `echo: false` and a prompt of ids.
+- **Responses items:** a history of reasoning, messages, several calls and their outputs, grouped into turns with their parts in order, giving
+  the same prompt ids as the same conversation sent to Chat Completions for the families here; a chain of three `previous_response_id`s and a branch from one response, each equal
+  to sending the whole history; instructions changed and omitted along a chain; system items carried; parallel results returned out of
+  order; a response not held; a result with no call; reasoning returned as `content` and as `encrypted_content`, read back the same,
+  and an envelope from another key or model refused.
+- **Clients:** the official `openai` Python client, pinned: Chat Completions whole and streamed with its accumulator; Responses whole
+  and streamed with its event helpers, the final response checked on `response.completed` and the terminal event itself on the other
+  two; completions; a mid-stream error raised. And LiteLLM; on a made-up model, offline.
+- **Equivalence:** the streamed events, assembled, equal the whole reply: several tool calls and a truncated call in both chat APIs;
+  log probabilities and usage in each API; `n = 2` in Chat Completions and completions.
+- **Repeatable:** the same seeded request twice gives the same choices and messages, tool-call ids normalized.
+- **Queue and cancellation:** a client gone while queued, during a long prompt and while decoding, a slow reader and a trickling one:
+  the engine stays ready, the next queued request starts when the blocked-send budget runs out, and its reply equals a fresh engine's.
+- **Reuse:** conversations A, B, A with eviction, against a fresh seeded run; reused counts recorded.
+- **Two hosts:** ready only after the peer; a lost peer; shutdown.
+
+## Crates
+
+| Crate | What changes |
+| ---- | ---- |
+| `rheon-serve` (new) | The server and its program |
+| `rheon-sched-single` | `read` stops between chunks when asked |
+| `rheon-chat` | Ending at the first closed call; token counts per field (plan 29's runner) |
+
+Outside crates, used where they fit, rheon's own code where they don't:
+
+| Need | Crate |
+| ---- | ---- |
+| HTTP and streaming | `axum` 0.8, its `Sse` with `KeepAlive` for the comment lines; `tower-http` for request tracing |
+| The queue | A bounded `tokio` channel: a full one answers 503; with no bound, an unbounded one |
+| Sealing reasoning | `chacha20poly1305`'s XChaCha20-Poly1305 |
+| Wire types | `async-openai`'s type-only features (`chat-completion-types`, `response-types`, `model-types`, `completion-types`), no client. Requests deserialize into its types inside rheon's wrappers, which keep the extensions and the names of unknown fields; replies use its types where their bytes match the raw fixtures. Where its types would reject a published request, lose the difference between an omitted field and a null one, drop an extension, refuse a field without naming it, or write different bytes (its stream choice omits a `null` `finish_reason`), rheon's own types are used: the raw fixtures decide |
+
+## Order
+
+| | What | Shows |
+| ---- | ---- | ---- |
+| 1 | Chat Completions whole, `/v1/models`, `/health`, validation, errors, the queue, on a made-up model | Raw fixtures; the official client reads them |
+| 2 | Streaming, usage, log probabilities, cancellation, back-pressure | Equivalence; cancellation at each boundary leaves the engine ready |
+| 3 | Tool calls, reasoning and every function-tool choice over several turns | A tool call, its result with the same id, and the next reply, through LiteLLM on a made-up model; `required` and a named function give a call |
+| 4 | Responses, whole and streamed, items over several turns, `previous_response_id` | Raw fixtures; the official client's Responses helpers; the same prompt ids as Chat Completions for the same conversation, for the families here |
+| 5 | Real checkpoints, one host and two | Pinned harnesses complete tool call, tool result, final reply on GLM-5.3-Flash and Qwen4: mini-swe-agent and Pi over Chat Completions; Codex CLI over Responses, in a pinned configuration whose first request and tool-result follow-up are captured as fixtures first. If no configuration sends function tools only, the tool types it sends are planned apart and Codex isn't claimed |
+| 6 | Text completions | Raw fixtures; the official client |
+
+## Not in this plan
+
+Anthropic Messages ([above](#anthropic-messages-after-this-plan)); several conversations in one step (helpers); constrained decoding
+(`strict` tools, JSON formats); hosted tools; stored responses beyond `previous_response_id`, background responses and conversations;
+stored chat completions; images; embeddings; authentication, TLS, and serving beyond a local network.
