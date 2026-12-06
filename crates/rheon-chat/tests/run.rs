@@ -496,3 +496,63 @@ fn calls_open_only_in_content_and_only_with_tools_offered() {
         ["finder"]
     );
 }
+
+#[test]
+fn a_prompt_that_fills_the_context_gets_no_reply() {
+    let format = Made::new();
+    let probe = run(
+        &format,
+        &mut Scripted::new(vec![END]),
+        &asking(vec![], ToolChoice::Auto),
+        |_| {},
+    )
+    .unwrap();
+    let filled = Request {
+        context: Some(probe.prompt.len()),
+        ..asking(vec![], ToolChoice::Auto)
+    };
+    let report = run(&format, &mut Scripted::new(vec![END]), &filled, |_| {}).unwrap();
+    assert_eq!((report.reply.len(), report.finish), (0, Finish::Limit));
+    let over = Request {
+        context: Some(probe.prompt.len() - 1),
+        ..asking(vec![], ToolChoice::Auto)
+    };
+    assert!(run(&format, &mut Scripted::new(vec![END]), &over, |_| {}).is_err());
+}
+
+#[test]
+fn defaults_follow_transformers_and_refuse_malformed_settings() {
+    let dir = env::temp_dir().join(format!("rheon-defaults-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let defaults = Defaults::from_folder(&dir).unwrap();
+    assert_eq!(defaults.top_k, Some(50));
+    fs::write(
+        dir.join("generation_config.json"),
+        r#"{"do_sample": true, "top_k": 0, "eos_token_id": 9}"#,
+    )
+    .unwrap();
+    let defaults = Defaults::from_folder(&dir).unwrap();
+    assert_eq!(
+        (defaults.do_sample, defaults.top_k, defaults.ends.clone()),
+        (true, None, vec![9])
+    );
+    // A request's top-k of 0 keeps every token too.
+    let chooser = defaults.resolve(
+        &Choosing {
+            top_k: Some(0),
+            temperature: Some(1.0),
+            seed: Some(1),
+            ..Choosing::default()
+        },
+        0,
+        true,
+    );
+    assert!(matches!(chooser.mode, rheon_sample::Mode::Sampled(s) if s.top_k.is_none()));
+    fs::write(
+        dir.join("generation_config.json"),
+        r#"{"do_sample": "yes"}"#,
+    )
+    .unwrap();
+    assert!(Defaults::from_folder(&dir).is_err());
+    fs::remove_dir_all(&dir).unwrap();
+}

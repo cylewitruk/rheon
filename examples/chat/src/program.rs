@@ -4,8 +4,8 @@ use std::{env, error::Error, fs, path::PathBuf};
 
 use rheon::{
     chat::{
-        Arguments, Assistant, Choosing, Conversation, Event, Finish, Format, Message, Piece, Reply,
-        Report, Request, Settings, ToolCall, ToolChoice, run,
+        Choosing, Conversation, Event, Finish, Format, Message, Reply, Report, Request, Settings,
+        ToolChoice, run,
     },
     ready::{glm5_flash, qwen4},
     safetensors::Checkpoint,
@@ -144,32 +144,11 @@ fn talk<F: Format, E: TokenEngine>(
             events.push(event);
         })?;
         println!("{}", report_json(&report));
-        request
-            .conversation
-            .messages
-            .push(Message::Assistant(assistant(events)));
+        request.conversation.messages.push(Message::Assistant(
+            Reply::from_events(events).assistant(|n| format!("call_{n}")),
+        ));
     }
     Ok(())
-}
-
-/// A reply as an assistant message, its parts in order.
-fn assistant(events: Vec<Event>) -> Assistant {
-    let mut calls = 0..;
-    let parts = Reply::from_events(events)
-        .parts
-        .into_iter()
-        .filter_map(|event| match event {
-            Event::Reasoning(text) => Some(Piece::Reasoning(text)),
-            Event::Content(text) => Some(Piece::Text { text, phase: None }),
-            Event::Call(call) => Some(Piece::Call(ToolCall {
-                id: calls.next().map(|n| format!("call_{n}")),
-                name: call.name,
-                arguments: Arguments::Json(Value::Object(call.arguments)),
-            })),
-            _ => None,
-        })
-        .collect();
-    Assistant { parts }
 }
 
 /// The request in a conversation file.
@@ -244,6 +223,7 @@ fn event_json(event: &Event) -> Value {
         Event::Malformed { raw, reason } => json!({"malformed": raw, "reason": reason}),
         Event::Unfinished(raw) => json!({"unfinished": raw}),
         Event::ReasoningCut => json!({"reasoning_cut": true}),
+        Event::Phase(phase) => json!({"phase": format!("{phase:?}")}),
     }
 }
 

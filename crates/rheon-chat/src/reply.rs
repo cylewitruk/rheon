@@ -4,11 +4,13 @@
 //! recognised by id, never by spelling: text the model spells in ordinary tokens is content. A family gives it the grammar inside a
 //! call ([`Grammar`]) and its whitespace rule ([`Trim`]).
 
+use std::cmp::Ordering;
+
 use rheon_tokens::{Decoder, Tokens};
 use serde_json::{Map, Value};
 
 use crate::{
-    Tool,
+    Arguments, Assistant, Phase, Piece, Tool, ToolCall,
     json::{dumps, py_lstrip, py_rstrip},
 };
 
@@ -32,6 +34,8 @@ pub enum Event {
     Unfinished(String),
     /// The reply ended inside its reasoning.
     ReasoningCut,
+    /// The visible text after it, until a call or the next of these, is this phase, where the family's reader tells.
+    Phase(Phase),
 }
 
 /// A read call.
@@ -88,6 +92,38 @@ pub struct Reply {
 }
 
 impl Reply {
+    /// The reply as an assistant turn for the conversation's history: its parts in order, visible text with its phase, each call
+    /// with its own id or, without one, `id` of its index.
+    pub fn assistant(&self, mut id: impl FnMut(usize) -> String) -> Assistant {
+        let mut phase = None;
+        let mut calls = 0;
+        let parts = (self.parts.iter())
+            .filter_map(|event| match event {
+                Event::Reasoning(text) => Some(Piece::Reasoning(text.clone())),
+                Event::Phase(next) => {
+                    phase = Some(*next);
+                    None
+                }
+                Event::Content(text) => Some(Piece::Text {
+                    text: text.clone(),
+                    phase,
+                }),
+                Event::Call(call) => {
+                    phase = None;
+                    let n = calls;
+                    calls += 1;
+                    Some(Piece::Call(ToolCall {
+                        id: Some(call.id.clone().unwrap_or_else(|| id(n))),
+                        name: call.name.clone(),
+                        arguments: Arguments::Json(Value::Object(call.arguments.clone())),
+                    }))
+                }
+                _ => None,
+            })
+            .collect();
+        Assistant { parts }
+    }
+
     /// The events, with adjacent text of one kind joined.
     pub fn from_events(events: impl IntoIterator<Item = Event>) -> Self {
         let mut parts: Vec<Event> = Vec::new();
@@ -295,9 +331,8 @@ impl<'t, G: Grammar> Tagged<'t, G> {
                 if tool.is_none() {
                     problems.push(format!("no tool named {name:?} was offered"));
                 }
-                let properties = tool
-                    .and_then(|tool| tool.function.get("parameters"))
-                    .and_then(|p| p.get("properties"));
+                let parameters = tool.and_then(|tool| tool.function.get("parameters"));
+                let properties = parameters.and_then(|p| p.get("properties"));
                 let mut arguments = Map::new();
                 for (key, text) in &raw {
                     let schema = properties.and_then(|p| p.get(key));
@@ -305,23 +340,11 @@ impl<'t, G: Grammar> Tagged<'t, G> {
                         problems.push(format!("argument {key:?}: {reason}"));
                         Value::String(text.clone())
                     });
-                    for problem in schema.map_or_else(Vec::new, |schema| against(schema, &value)) {
-                        problems.push(format!("argument {key:?}: {problem}"));
-                    }
                     arguments.insert(key.clone(), value);
                 }
-                let required = tool
-                    .and_then(|tool| tool.function.get("parameters"))
-                    .and_then(|p| p.get("required"));
-                for key in required
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    if !arguments.contains_key(key) {
-                        problems.push(format!("missing required argument {key:?}"));
-                    }
+                // The arguments as one object, against the tool's parameters.
+                if let Some(parameters) = parameters {
+                    problems.extend(against(parameters, &Value::Object(arguments.clone())));
                 }
                 Event::Call(Call {
                     id: None,
@@ -374,14 +397,23 @@ fn check(schema: &Value, value: &Value, at: &str, problems: &mut Vec<String>) {
     {
         fail(format!("{value} isn't {constant}"));
     }
-    for union in ["anyOf", "oneOf"] {
-        if let Some(choices) = schema.get(union).and_then(Value::as_array)
-            && !choices
+    let matching = |key: &str| {
+        schema.get(key).and_then(Value::as_array).map(|choices| {
+            choices
                 .iter()
-                .any(|choice| against(choice, value).is_empty())
-        {
-            fail(format!("{value} fits none of its `{union}`"));
-        }
+                .filter(|choice| against(choice, value).is_empty())
+                .count()
+        })
+    };
+    if matching("anyOf") == Some(0) {
+        fail(format!("{value} fits none of its `anyOf`"));
+    }
+    if let Some(count) = matching("oneOf")
+        && count != 1
+    {
+        fail(format!(
+            "{value} fits {count} of its `oneOf`, not exactly one"
+        ));
     }
     for broken in bounds(schema, value) {
         fail(format!("{value} is outside its `{broken}`"));
@@ -409,18 +441,23 @@ fn fits(name: &str, value: &Value) -> bool {
 fn bounds(schema: &Value, value: &Value) -> Vec<&'static str> {
     let limit = |key: &str| schema.get(key).and_then(Value::as_f64);
     let mut broken = Vec::new();
-    if let Some(x) = value.as_f64() {
-        type Test = fn(f64, f64) -> bool;
+    if value.is_number() {
+        type Test = fn(Ordering) -> bool;
         let tests: [(&str, Test); 4] = [
-            ("minimum", |x, m| x < m),
-            ("maximum", |x, m| x > m),
-            ("exclusiveMinimum", |x, m| x <= m),
-            ("exclusiveMaximum", |x, m| x >= m),
+            ("minimum", Ordering::is_lt),
+            ("maximum", Ordering::is_gt),
+            ("exclusiveMinimum", Ordering::is_le),
+            ("exclusiveMaximum", Ordering::is_ge),
         ];
         broken.extend(
             tests
                 .iter()
-                .filter(|(key, test)| limit(key).is_some_and(|m| test(x, m)))
+                .filter(|(key, test)| {
+                    schema
+                        .get(*key)
+                        .and_then(|bound| compare(value, bound))
+                        .is_some_and(test)
+                })
                 .map(|(key, _)| *key),
         );
     }
@@ -434,6 +471,19 @@ fn bounds(schema: &Value, value: &Value) -> Vec<&'static str> {
         }
     }
     broken
+}
+
+/// How two JSON numbers compare: exactly when both are integers, else as floats.
+fn compare(value: &Value, bound: &Value) -> Option<Ordering> {
+    let integer = |v: &Value| {
+        v.as_i64()
+            .map(i128::from)
+            .or_else(|| v.as_u64().map(i128::from))
+    };
+    match (integer(value), integer(bound)) {
+        (Some(a), Some(b)) => Some(a.cmp(&b)),
+        _ => value.as_f64()?.partial_cmp(&bound.as_f64()?),
+    }
 }
 
 /// What doesn't fit inside an object (its required and declared properties) or an array (its items).
@@ -545,5 +595,37 @@ impl<G: Grammar> Reader for Tagged<'_, G> {
             State::Done => {}
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn arguments_are_checked_as_one_object_against_the_schema() {
+        let schema = json!({"type": "object", "properties": {"n": {"type": "integer", "maximum": 9_007_199_254_740_993_u64},
+            "u": {"enum": ["c", "f"]}, "x": {"oneOf": [{"type": "integer"}, {"type": "number"}]}},
+            "required": ["n"], "additionalProperties": false});
+        assert_eq!(against(&schema, &json!({"n": 1})), Vec::<String>::new());
+        let problems = against(
+            &schema,
+            &json!({"n": 9_007_199_254_740_994_u64, "u": "kelvin", "x": 1, "extra": true}),
+        );
+        let has = |part: &str| problems.iter().any(|p| p.contains(part));
+        assert!(
+            has("maximum")
+                && has("isn't one of")
+                && has("not exactly one")
+                && has("not a declared property"),
+            "{problems:?}"
+        );
+        assert!(
+            against(&schema, &json!({}))
+                .iter()
+                .any(|p| p.contains("missing required"))
+        );
     }
 }

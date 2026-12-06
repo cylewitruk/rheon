@@ -87,7 +87,8 @@ fn write_json(out: &mut String, value: &Value, writer: &Writer<'_>, depth: usize
         Value::Object(map) => {
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
             if writer.options.sort_keys {
-                entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+                // By code point, as Python sorts strings (UTF-8 bytes order the same way).
+                entries.sort_by(|a, b| a.0.cmp(b.0));
             }
             out.push('{');
             for (n, (key, item)) in entries.into_iter().enumerate() {
@@ -348,6 +349,14 @@ mod tests {
         assert_eq!(
             dumps(&json!("\u{e9}\u{1f600}"), true, None),
             "\"\\u00e9\\ud83d\\ude00\""
+        );
+        let sorted = Dumps {
+            sort_keys: true,
+            ..Dumps::default()
+        };
+        assert_eq!(
+            dumps_with(&json!({"\u{10000}": 1, "\u{e000}": 2, "b": 3}), &sorted),
+            "{\"b\": 3, \"\u{e000}\": 2, \"\u{10000}\": 1}"
         );
         assert_eq!(
             dumps(&json!({"a": [1, {}], "b": []}), false, Some(2)),

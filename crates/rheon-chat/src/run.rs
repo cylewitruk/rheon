@@ -75,33 +75,40 @@ impl Defaults {
     /// The defaults of the checkpoint in `folder`: its `generation_config.json`, its end tokens falling back to `config.json`'s.
     pub fn from_folder(folder: &Path) -> Result<Self> {
         let path = folder.join("generation_config.json");
+        let wrong = |what: String| Error::Request(format!("generation_config.json: {what}"));
         let generation: Value = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text)
-                .map_err(|error| Error::Request(format!("generation_config.json: {error}")))?,
-            Err(_) => Value::Null,
+            Ok(text) => serde_json::from_str(&text).map_err(|error| wrong(error.to_string()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
+            Err(error) => return Err(wrong(error.to_string())),
         };
         let defaults = Self::default();
         let float = |key: &str, default: f32| -> Result<f32> {
             match &generation[key] {
                 Value::Null => Ok(default),
                 #[expect(clippy::cast_possible_truncation, reason = "sampling settings in f32")]
-                value => value.as_f64().map(|x| x as f32).ok_or_else(|| {
-                    Error::Request(format!("generation_config.json's {key}: {value}"))
-                }),
+                value => value
+                    .as_f64()
+                    .map(|x| x as f32)
+                    .ok_or_else(|| wrong(format!("{key} is {value}"))),
             }
+        };
+        let do_sample = match &generation["do_sample"] {
+            Value::Null => defaults.do_sample,
+            value => value
+                .as_bool()
+                .ok_or_else(|| wrong(format!("do_sample is {value}")))?,
         };
         let top_k = match &generation["top_k"] {
             Value::Null => defaults.top_k,
-            value => {
-                let k = value.as_u64().and_then(|k| u32::try_from(k).ok());
-                Some(k.ok_or_else(|| {
-                    Error::Request(format!("generation_config.json's top_k: {value}"))
-                })?)
-                .filter(|&k| k > 0)
-            }
+            value => top_k(
+                value
+                    .as_u64()
+                    .and_then(|k| u32::try_from(k).ok())
+                    .ok_or_else(|| wrong(format!("top_k is {value}")))?,
+            ),
         };
         Ok(Self {
-            do_sample: generation["do_sample"].as_bool().unwrap_or(false),
+            do_sample,
             temperature: float("temperature", defaults.temperature)?,
             top_p: float("top_p", defaults.top_p)?,
             top_k,
@@ -120,7 +127,7 @@ impl Defaults {
         let mode = if sampled {
             Mode::Sampled(Sampling {
                 temperature: request.temperature.unwrap_or(self.temperature),
-                top_k: request.top_k.or(self.top_k),
+                top_k: request.top_k.map_or(self.top_k, top_k),
                 top_p: request.top_p.unwrap_or(self.top_p),
                 min_p: request.min_p.unwrap_or(self.min_p),
                 seed: request
@@ -139,6 +146,11 @@ impl Defaults {
             drafts,
         }
     }
+}
+
+/// A top-k as transformers reads it: 0 keeps every token.
+const fn top_k(k: u32) -> Option<u32> {
+    if k == 0 { None } else { Some(k) }
 }
 
 /// A request to the runner.
@@ -284,11 +296,16 @@ pub fn run<F: Format, E: TokenEngine>(
         Finish::Stop => Cause::Stop,
         Finish::Limit | Finish::FirstCall => Cause::Limit,
     };
-    // What the reader held goes through the same rules; a stop string found there ends a reply cut by its limit as a stop.
-    delivery.deliver(reader.end(cause), &mut limits, &mut events);
+    // What the reader held goes through the same rules, and the same precedence: a call or a stop string found there ends a reply
+    // cut by its limit as a call or a stop; an end token stays the end.
+    let first_call = delivery.deliver(reader.end(cause), &mut limits, &mut events);
     delivery.stops.flush(&mut events);
-    if finish == Finish::Limit && delivery.stopped {
-        finish = Finish::Stop;
+    if finish == Finish::Limit {
+        if first_call {
+            finish = Finish::FirstCall;
+        } else if delivery.stopped {
+            finish = Finish::Stop;
+        }
     }
     report.finish = finish;
     report.total = start.elapsed();
@@ -369,12 +386,13 @@ fn tool_limits<F: Format>(
     format.limits(encoded, choice, tools, parallel)
 }
 
-/// The most ids the reply may have: the request's limit, and what the context leaves; a prompt the context can't hold is refused.
+/// The most ids the reply may have: the request's limit, and what the context leaves (none, for a prompt that fills it); a prompt
+/// the context can't hold is refused.
 fn limit(request: &Request, encoded: &Encoded) -> Result<Option<usize>> {
     let left = match request.context {
-        Some(context) if encoded.ids.len() >= context => {
+        Some(context) if encoded.ids.len() > context => {
             return Err(Error::Request(format!(
-                "a prompt of {} ids, which a context of {context} can't hold with a reply",
+                "a prompt of {} ids, which a context of {context} can't hold",
                 encoded.ids.len()
             )));
         }

@@ -7,8 +7,8 @@ use std::{env, fs};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rheon_chat::{
-    Arguments, Assistant, Call, Cause, Content, Conversation, Defaults, Encoded, Event, Finish,
-    Format, Limits, Message, Piece, Reader, Reply, Request, Result, Settings, Tool, ToolCall,
+    Arguments, Call, Cause, Content, Conversation, Defaults, Encoded, Event, Finish, Format,
+    Limits, Message, Phase, Piece, Reader, Reply, Request, Result, Settings, Tool, ToolCall,
     ToolChoice, json::dumps, run,
 };
 use rheon_core::Result as EngineResult;
@@ -286,6 +286,12 @@ impl Reader for HeadedReader<'_> {
                 if let Where::Header(before, channel) = &self.place {
                     let (channel, recipient) =
                         header(before, channel.as_deref().unwrap_or_default());
+                    // Visible text says its phase: commentary (a preamble) or the final answer.
+                    match (channel.as_str(), &recipient) {
+                        ("commentary", None) => out.push(Event::Phase(Phase::Commentary)),
+                        ("final", None) => out.push(Event::Phase(Phase::Final)),
+                        _ => {}
+                    }
                     self.place = Where::Body { channel, recipient };
                 }
             }
@@ -368,6 +374,12 @@ impl Format for Headed {
                         match piece {
                             Piece::Reasoning(text) => {
                                 message(&mut ids, "assistant<channel>analysis", text, END);
+                            }
+                            Piece::Text {
+                                text,
+                                phase: Some(Phase::Commentary),
+                            } => {
+                                message(&mut ids, "assistant<channel>commentary", text, END);
                             }
                             Piece::Text { text, .. } => {
                                 message(&mut ids, "assistant<channel>final", text, RETURN);
@@ -490,24 +502,11 @@ fn talk<F: Format>(
         ends: format.defaults().ends.clone(),
     };
     let report = run(format, &mut engine, &request, |e| events.push(e)).unwrap();
-    let parts = Reply::from_events(events.clone())
-        .parts
-        .into_iter()
-        .filter_map(|e| match e {
-            Event::Reasoning(text) => Some(Piece::Reasoning(text)),
-            Event::Content(text) => Some(Piece::Text { text, phase: None }),
-            Event::Call(call) => Some(Piece::Call(ToolCall {
-                id: Some("call_0".into()),
-                name: call.name,
-                arguments: Arguments::Json(Value::Object(call.arguments)),
-            })),
-            _ => None,
-        })
-        .collect();
+    let assistant = Reply::from_events(events.clone()).assistant(|n| format!("call_{n}"));
     request
         .conversation
         .messages
-        .push(Message::Assistant(Assistant { parts }));
+        .push(Message::Assistant(assistant));
     (events, report, request)
 }
 
@@ -569,6 +568,14 @@ fn a_header_call_closed_by_its_end_id_keeps_its_parts_in_order() {
     script.push(MESSAGE);
     script.extend(words("think"));
     script.push(END);
+    // A visible preamble on the commentary channel.
+    script.push(START);
+    script.extend(words("assistant"));
+    script.push(CHANNEL);
+    script.extend(words("commentary"));
+    script.push(MESSAGE);
+    script.extend(words("Let me look."));
+    script.push(END);
     script.push(START);
     script.extend(words("assistant"));
     script.push(CHANNEL);
@@ -586,20 +593,14 @@ fn a_header_call_closed_by_its_end_id_keeps_its_parts_in_order() {
     assert_eq!(report.finish, Finish::End(CALL));
     // Reasoning counts in its message only, its closing id included.
     assert_eq!(report.reasoning, words("think").len() + 1);
-    // The history re-encodes to the prompt, then the reply's messages.
+    assert!(reply.parts.contains(&Event::Phase(Phase::Commentary)));
+    // The history re-encodes to exactly the prompt and the reply, before its own generation prompt.
     let encoded = format
         .encode(&history.conversation, &Settings::default())
         .unwrap();
     assert_eq!(
-        &encoded.ids[..report.prefix],
-        &report.prompt[..report.prefix]
-    );
-    let tail: Vec<u32> = words(r#"{"q": "x"}"#).into_iter().chain([CALL]).collect();
-    // (before its own generation prompt)
-    assert!(
-        encoded.ids[..encoded.prefix].ends_with(&tail),
-        "{:?}",
-        format.tokens.decode(&encoded.ids[report.prefix..])
+        encoded.ids[..encoded.prefix],
+        [report.prompt.clone(), script.clone()].concat()
     );
     // Cut short before the end id: the call is unfinished.
     let cut = script[..script.len() - 3].to_vec();
@@ -610,4 +611,33 @@ fn a_header_call_closed_by_its_end_id_keeps_its_parts_in_order() {
         "{events:?}"
     );
     let _ = Content::None;
+}
+
+#[test]
+fn a_call_found_at_the_reader_s_end_ends_a_limited_reply_as_a_call() {
+    // Parallel calls off, the budget spent as the JSON closes: the reader finds the call at its end, and the reply ends as one.
+    let format = JsonText::new();
+    let script = format
+        .tokens
+        .encode(r#"{"name": "find", "parameters": {}}"#, Specials::Plain)
+        .unwrap();
+    let user = json!({"role": "user", "content": "find"});
+    let request = Request {
+        conversation: Conversation {
+            tools: tools(),
+            ..Conversation::from_openai(&[user], &[]).unwrap()
+        },
+        parallel_tool_calls: false,
+        max_tokens: Some(script.len()),
+        ..Request::default()
+    };
+    let mut events = Vec::new();
+    let mut engine = Scripted {
+        script,
+        at: 0,
+        ends: vec![TURN],
+    };
+    let report = run(&format, &mut engine, &request, |e| events.push(e)).unwrap();
+    assert_eq!(report.finish, Finish::FirstCall);
+    assert_eq!(Reply::from_events(events).calls().count(), 1);
 }

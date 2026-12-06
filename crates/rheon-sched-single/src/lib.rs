@@ -19,7 +19,7 @@ use rheon_core::{
 use rheon_layers_base::{BestTokens, Picker};
 use rheon_plan::{Pass, Takes};
 pub use rheon_sample::Read;
-use rheon_sample::{Chooser, Limit, Logprobs, Pick, TokenEngine, choose};
+use rheon_sample::{Chooser, Limit, Logprobs, Penalties, Pick, TokenEngine, choose};
 
 /// Settings of an [`Engine`].
 #[derive(Clone, Debug)]
@@ -389,13 +389,27 @@ where
 
     /// How the next pick is chosen: with the current choice, after the tokens read and `then`.
     /// The reply's own ids are those of the tokens read and `then` from the chooser's reply boundary on.
+    /// Only penalties need the reply's ids, so only they copy them.
     fn picking(&self, then: &[u32]) -> Picking {
-        let all: Vec<u32> = self.tokens.iter().chain(then).copied().collect();
-        let from = self.choice.chooser.reply_from.min(all.len());
+        let total = self.tokens.len() + then.len();
+        let reply = if self.choice.chooser.penalties == Penalties::NONE {
+            Vec::new()
+        } else {
+            let from = self.choice.chooser.reply_from.min(total);
+            let (read, pending) = (
+                from.min(self.tokens.len()),
+                from.saturating_sub(self.tokens.len()),
+            );
+            self.tokens[read..]
+                .iter()
+                .chain(&then[pending..])
+                .copied()
+                .collect()
+        };
         Picking {
             choice: self.choice.clone(),
-            position: all.len() as u64,
-            reply: all[from..].to_vec(),
+            position: total as u64,
+            reply,
             width: self.model.scores().1,
         }
     }
@@ -709,8 +723,11 @@ where
             done.wait_host()?;
         }
         // Read at the cut if the step decided there; the last row's raw scores too, where the host has them.
+        // A forced id without log probabilities reads nothing.
         let (picks, last) = match (head, &decided) {
-            (Some(head), None) => read.rows_and_last(&values, head, need)?,
+            (Some(head), None) if self.choice.bare().is_none() => {
+                read.rows_and_last(&values, head, need)?
+            }
             _ => (Vec::new(), None),
         };
         let guess = guess

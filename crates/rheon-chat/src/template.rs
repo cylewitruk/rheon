@@ -78,10 +78,7 @@ impl Template {
                 Err(JinjaError::new(ErrorKind::InvalidOperation, message))
             },
         );
-        env.add_function("strftime_now", |format: String| {
-            // Local time, as transformers' `datetime.now().strftime`.
-            jiff::Zoned::now().strftime(&format).to_string()
-        });
+        env.add_function("strftime_now", |format: String| strftime_now(&format));
         env.add_template_owned("chat", generation_tags(source))
             .map_err(jinja)?;
         Ok(Self {
@@ -292,16 +289,48 @@ fn tojson(_state: &State, value: Value, kwargs: Kwargs) -> std::result::Result<V
 }
 
 /// transformers' `generation` tag, which renders its body unchanged at inference: written as an `if` that always holds, its
-/// whitespace control kept.
+/// whitespace control kept. Text inside `{% raw %}` blocks is left as it is.
 fn generation_tags(source: &str) -> String {
+    let raw = regex_lite::Regex::new(r"(?s)\{%-?\s*raw\s*-?%\}.*?\{%-?\s*endraw\s*-?%\}")
+        .unwrap_or_else(|_| unreachable!());
     let open = regex_lite::Regex::new(r"\{%(-?)\s*generation\s*(-?)%\}")
         .unwrap_or_else(|_| unreachable!());
     let close = regex_lite::Regex::new(r"\{%(-?)\s*endgeneration\s*(-?)%\}")
         .unwrap_or_else(|_| unreachable!());
-    let source = open.replace_all(source, "{%${1} if true ${2}%}");
-    close
-        .replace_all(&source, "{%${1} endif ${2}%}")
-        .into_owned()
+    let tags = |text: &str| {
+        let text = open.replace_all(text, "{%${1} if true ${2}%}");
+        close.replace_all(&text, "{%${1} endif ${2}%}").into_owned()
+    };
+    let mut out = String::new();
+    let mut at = 0;
+    for block in raw.find_iter(source) {
+        out.push_str(&tags(&source[at..block.start()]));
+        out.push_str(block.as_str());
+        at = block.end();
+    }
+    out.push_str(&tags(&source[at..]));
+    out
+}
+
+/// transformers' `strftime_now`: `datetime.now().strftime(format)`, a local time without a zone, so `%z` and `%Z` give nothing.
+fn strftime_now(format: &str) -> String {
+    let mut naive = String::new();
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            match chars.next() {
+                Some('z' | 'Z') => {}
+                Some(next) => {
+                    naive.push('%');
+                    naive.push(next);
+                }
+                None => naive.push('%'),
+            }
+        } else {
+            naive.push(c);
+        }
+    }
+    jiff::Zoned::now().datetime().strftime(&naive).to_string()
 }
 
 #[cfg(test)]
@@ -347,5 +376,10 @@ mod tests {
         );
         // A comment naming a function is no use of it.
         assert_eq!(render("{# strftime_now #}ok"), "ok");
+        assert_eq!(strftime_now("[%z%Z]"), "[]");
+        assert_eq!(
+            render("{% raw %}{% generation %}{% endraw %}"),
+            "{% generation %}"
+        );
     }
 }
