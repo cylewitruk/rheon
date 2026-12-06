@@ -60,7 +60,7 @@ tokens and more) haven't been measured.
 | [Qwen4](plans/28-qwen4.md) | Runs on its real checkpoint; next: tiled products for prompt speed, and a comparison with llama.cpp |
 | [Qwen3.5 with experts](plans/24-qwen35.md) | Runs made-up on the CPU and Metal; next: the real 35B, and the comparison with MLX on the same files |
 | [CUDA](plans/25-cuda.md) | Written and tested on the CPU's terms; its 87 device tests wait for a GPU |
-| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits) |
+| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [text in, text out](plans/29-text.md), then [an OpenAI-compatible server](plans/30-server.md) and [agent benchmarks](plans/31-agent-benchmarks.md) |
 
 ## Waiting for decisions
 
