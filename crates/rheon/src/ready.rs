@@ -26,7 +26,7 @@ use rheon_core::{
 };
 use rheon_layers_base::BestTokens;
 use rheon_layers_moe::{MoeCombine, RunsExperts};
-use rheon_parallel_expert::{ExpertParallel, Marks, Placement};
+use rheon_parallel_expert::{Answers, ExpertParallel, ExpertTensors, Marks, Placement};
 use rheon_plan::{Pass, Takes};
 use rheon_sched_single::{Engine, Held, Settings};
 use rheon_transport::{Requests, Serves};
@@ -55,8 +55,8 @@ where
 }
 
 /// Puts the rank that routes together: splits `model`'s experts by `placement` over `links`, this rank's from `store`, telling
-/// `guesses` what each layer asked for and saw; makes the engine; then tells each other rank the placement. If one can't be told,
-/// all are told to stop.
+/// `guesses` what each layer asked for and saw; makes the engine; then tells each other rank the placement. If one can't be told, the
+/// caller stops them all ([`give_up`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the parts of a rank, until the builder"
@@ -102,12 +102,41 @@ where
             links,
             marks,
         }),
-        Err(error) => {
-            // Those told already, and those not yet, stop waiting.
-            for link in links.values() {
-                drop(link.stop());
+        // The caller stops the links, those told already and those not yet ([`give_up`]).
+        Err(error) => Err(error),
+    }
+}
+
+/// Stops every link of `links`, so that the ranks at their other ends return, and closes each with `close` once nothing else holds it,
+/// for a rank that routes that failed before it ran. Whatever stopping and closing come to, `error` is returned.
+pub fn give_up<L: Requests, T>(
+    links: impl IntoIterator<Item = Arc<L>>,
+    close: impl Fn(L) -> Result<()>,
+    error: Error,
+) -> Result<T> {
+    let links: Vec<_> = links.into_iter().collect();
+    for link in &links {
+        drop(link.stop());
+    }
+    for link in links {
+        drop(close_when_free(link, &close));
+    }
+    Err(error)
+}
+
+/// Closes `link` with `close` once nothing else holds it, waiting at most [`PATIENCE`].
+fn close_when_free<L>(mut link: Arc<L>, close: impl Fn(L) -> Result<()>) -> Result<()> {
+    let until = Instant::now() + PATIENCE;
+    loop {
+        match Arc::try_unwrap(link) {
+            Ok(owned) => return close(owned),
+            Err(_) if Instant::now() >= until => {
+                return Err(Error::Backend("a link that is still used".into()));
             }
-            Err(error)
+            Err(shared) => {
+                link = shared;
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }
@@ -138,37 +167,23 @@ where
             .fold(Ok(()), Result::and);
         // The pass's threads that wait for replies let go of the links once the engine is gone.
         drop(engine);
-        let until = Instant::now() + PATIENCE;
-        let mut closed = Ok(());
-        for mut link in links.into_values() {
-            let owned = loop {
-                match Arc::try_unwrap(link) {
-                    Ok(owned) => break Some(owned),
-                    Err(_) if Instant::now() >= until => break None,
-                    Err(shared) => {
-                        link = shared;
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                }
-            };
-            let done = owned.map_or_else(
-                || Err(Error::Backend("a link that is still used".into())),
-                &close,
-            );
-            closed = closed.and(done);
-        }
+        let closed = (links.into_values())
+            .map(|link| close_when_free(link, &close))
+            .fold(Ok(()), Result::and);
         let outcome = outcome?;
         stopped?;
         closed.map(|()| outcome)
     }
 }
 
-/// A rank that serves: hears the placement on `link`, makes its guesser with `guesses`, and answers requests with `store`'s experts
-/// of `catalog` until the rank that routes stops. Returns how many it answered, and the guesser.
+/// A rank that serves: answers the hello on `link` with `answers`, making its guesser with `guesses` before it acknowledges the
+/// placement, then answers requests with `store`'s experts of `catalog` until the rank that routes stops. Returns how many it
+/// answered, and the guesser.
 pub fn serving<B, X, S, V, G>(
     link: &V,
     (backend, queue): (&B, &B::Queue),
     (catalog, store): (&ExpertCatalog<X>, &S),
+    answers: impl Answers,
     guesses: impl FnOnce(&Placement) -> Result<G>,
     marks: Option<&Marks>,
 ) -> Result<(usize, G)>
@@ -180,9 +195,14 @@ where
     V: Serves,
     G: Guesses,
 {
-    let placement = rheon_parallel_expert::hear(link)?
+    let mut ready = Guessing {
+        answers,
+        guesses: Some(guesses),
+        made: None,
+    };
+    rheon_parallel_expert::hear(link, &mut ready)?
         .ok_or_else(|| Error::InvalidConfig("the rank that routes stopped first".into()))?;
-    let guesses = guesses(&placement)?;
+    let guesses = (ready.made).ok_or_else(|| Error::InvalidConfig("no guesser".into()))?;
     let served = rheon_parallel_expert::serve_with(
         link,
         (backend, queue),
@@ -191,6 +211,31 @@ where
         (marks, &guesses),
     )?;
     Ok((served, guesses))
+}
+
+/// `answers`, which makes its guesser with `guesses` once ready for a placement.
+struct Guessing<A, F, G> {
+    answers: A,
+    guesses: Option<F>,
+    made: Option<G>,
+}
+
+impl<A: Answers, F: FnOnce(&Placement) -> Result<G>, G> Answers for Guessing<A, F, G> {
+    fn agree(&self, agreed: &[u8]) -> Result<()> {
+        self.answers.agree(agreed)
+    }
+
+    fn ask(&self, layer: u16, experts: &[u16]) -> Result<Option<Vec<ExpertTensors>>> {
+        self.answers.ask(layer, experts)
+    }
+
+    fn ready(&mut self, placement: &Placement) -> Result<()> {
+        self.answers.ready(placement)?;
+        let guesses =
+            (self.guesses.take()).ok_or_else(|| Error::InvalidConfig("told twice".into()))?;
+        self.made = Some(guesses(placement)?);
+        Ok(())
+    }
 }
 
 /// What a run of [`decode`] did.

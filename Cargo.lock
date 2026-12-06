@@ -879,9 +879,12 @@ name = "rheon-parallel-expert"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "rheon-experts",
  "rheon-layers-moe",
  "rheon-plan",
+ "rheon-quant-mlx",
  "rheon-transport",
+ "rheon-transport-inproc",
 ]
 
 [[package]]

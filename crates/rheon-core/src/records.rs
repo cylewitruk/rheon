@@ -259,6 +259,17 @@ impl<X: Experts> Records<ExpertLayout<X>> for LayerExperts<X> {
     }
 }
 
+/// The matrices of a layer's experts, as a checkpoint names them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerNames {
+    /// The layer.
+    pub layer: u16,
+    /// Each expert's matrices' names, in the order of its record.
+    pub experts: Vec<Vec<String>>,
+    /// Whether a checkpoint may lack the layer, such as one of a layer that guesses further ahead.
+    pub optional: bool,
+}
+
 /// A model's experts: how each is laid out, and which tensors it is. Built from descriptors alone.
 pub struct ExpertCatalog<X: Experts> {
     layers: BTreeMap<u16, LayerExperts<X>>,

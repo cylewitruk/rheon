@@ -12,5 +12,10 @@ rheon-layers-moe.workspace = true
 rheon-plan.workspace = true
 rheon-transport.workspace = true
 
+[dev-dependencies]
+rheon-experts.workspace = true
+rheon-quant-mlx.workspace = true
+rheon-transport-inproc.workspace = true
+
 [lints]
 workspace = true

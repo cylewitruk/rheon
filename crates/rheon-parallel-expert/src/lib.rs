@@ -12,7 +12,9 @@ mod placement;
 mod request;
 mod serve;
 
-pub use hello::{hear, tell};
+pub use hello::{
+    Answers, ExpertTensors, FromCatalog, MatrixTensors, agree, ask, described, hear, tell,
+};
 pub use marks::{Mark, Marks};
 pub use pass::{ExpertParallel, Lowerer};
 pub use placement::Placement;

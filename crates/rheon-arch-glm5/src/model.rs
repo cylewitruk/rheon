@@ -10,7 +10,7 @@ use std::{
 use rheon_core::{
     Architecture, Backend, Batch as _, Boundary, Cut, DType, Decision, DenseMatrix,
     DeviceBuffer as _, Draft as Drafting, Drive, Error, ExpertCatalog, ExpertLayout, ExpertParams,
-    ExpertStore, Experts, HostMatrix as _, Layout as _, Profile, QuantFormat, Queue,
+    ExpertStore, Experts, HostMatrix as _, LayerNames, Layout as _, Profile, QuantFormat, Queue,
     RecordArithmetic, RecordLayout, Records as _, Result, Scoring, Set, TensorDesc, TensorSource,
     WeightArithmetic,
     capability::ExactOn,
@@ -629,38 +629,47 @@ pub fn routers(config: &Config, source: &impl TensorSource) -> Result<BTreeMap<u
         .collect()
 }
 
+/// The matrices of each layer's routed experts, as a checkpoint names them: those of the layers that guess further ahead too, which a
+/// checkpoint may lack.
+pub fn expert_names<X: GlmExperts>(config: &Config) -> Result<Vec<LayerNames>> {
+    config.validate()?;
+    let routed = (config.layers.iter().enumerate())
+        .filter(|(_, (_, kind))| *kind == FeedForwardKind::Experts)
+        .map(|(layer, _)| (layer, false));
+    let first = config.layers.len();
+    let guessing = (first..first + config.drafts.len()).map(|layer| (layer, true));
+    routed
+        .chain(guessing)
+        .map(|(layer, optional)| {
+            let at =
+                u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
+            let experts = (0..config.router.experts)
+                .map(|e| X::names(&format!("{PREFIX}layers.{layer}.mlp.experts.{e}")))
+                .collect();
+            Ok(LayerNames {
+                layer: at,
+                experts,
+                optional,
+            })
+        })
+        .collect()
+}
+
 /// The routed experts of a checkpoint. Reads only its tensors' descriptors.
 pub fn catalog<X: GlmExperts>(
     config: &Config,
     format: &X::Quant,
     source: &impl TensorSource,
 ) -> Result<ExpertCatalog<X>> {
-    config.validate()?;
     let mut catalog = ExpertCatalog::default();
-    for (layer, (_, kind)) in config.layers.iter().enumerate() {
-        if *kind == FeedForwardKind::Experts {
-            let at =
-                u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
-            let names = (0..config.router.experts)
-                .map(|e| X::names(&format!("{PREFIX}layers.{layer}.mlp.experts.{e}")))
-                .collect::<Vec<_>>();
-            catalog.add(format, source, at, X::params(config, layer)?, &names)?;
+    for layer in expert_names::<X>(config)? {
+        let first = &layer.experts[0];
+        // Those of layers that guess further ahead, where the checkpoint has them.
+        if layer.optional && !first.iter().all(|name| format.matrix(source, name).is_ok()) {
+            continue;
         }
-    }
-    // Those of layers that guess further ahead, where the checkpoint has them.
-    let first = config.layers.len();
-    for layer in first..first + config.drafts.len() {
-        let names = (0..config.router.experts)
-            .map(|e| X::names(&format!("{PREFIX}layers.{layer}.mlp.experts.{e}")))
-            .collect::<Vec<_>>();
-        if names[0]
-            .iter()
-            .all(|name| format.matrix(source, name).is_ok())
-        {
-            let at =
-                u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
-            catalog.add(format, source, at, X::params(config, layer)?, &names)?;
-        }
+        let params = X::params(config, usize::from(layer.layer))?;
+        catalog.add(format, source, layer.layer, params, &layer.experts)?;
     }
     Ok(catalog)
 }

@@ -54,6 +54,15 @@ impl Placement {
         owner.copied().unwrap_or(self.routing)
     }
 
+    /// The experts that `rank` runs among those listed, by layer and expert.
+    pub fn keys_of(&self, rank: u16) -> impl Iterator<Item = ExpertKey> + '_ {
+        self.owners.iter().flat_map(move |(&layer, ranks)| {
+            let ids = (0..=u16::MAX).zip(ranks);
+            ids.filter(move |&(_, &owner)| owner == rank)
+                .map(move |(expert, _)| ExpertKey { layer, expert })
+        })
+    }
+
     /// The other ranks that run any of `layer`'s experts, in order.
     pub fn peers(&self, layer: u16) -> &[u16] {
         self.peers.get(&layer).map_or(&[], Vec::as_slice)
@@ -109,6 +118,10 @@ mod tests {
         assert_eq!(placement.peers(3), [0, 2]);
         assert_eq!(placement.peers(4), [0]);
         assert_eq!(placement.peers(9), [] as [u16; 0]);
+        let twos = placement.keys_of(2).collect::<Vec<_>>();
+        assert_eq!(twos, [key(3, 2)]);
+        let zeros = placement.keys_of(0).collect::<Vec<_>>();
+        assert_eq!(zeros, [key(3, 0), key(3, 3), key(4, 0)]);
         assert_eq!(
             Placement::from_bytes(&placement.to_bytes()),
             Some(placement.clone())
