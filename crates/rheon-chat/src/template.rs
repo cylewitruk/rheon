@@ -312,7 +312,10 @@ fn generation_tags(source: &str) -> Result<String> {
         let tag = &source[at..end];
         let mut next = end;
         if close == b"%}" {
-            let inner = tag[2..tag.len() - 2].trim_matches(['-', '+']).trim();
+            // At most one control character an edge: `{%++` stays as written, for minijinja to refuse as Jinja does.
+            let body = &tag[2..tag.len() - 2];
+            let body = body.strip_prefix(['-', '+']).unwrap_or(body);
+            let inner = body.strip_suffix(['-', '+']).unwrap_or(body).trim();
             let edge = |c: Option<u8>| match c {
                 Some(c @ (b'-' | b'+')) => char::from(c).to_string(),
                 _ => String::new(),
@@ -368,11 +371,11 @@ fn tag_end(bytes: &[u8], start: usize, close: &[u8]) -> Option<usize> {
 
 /// Where the `endraw` statement that closes a raw block starting at `from` ends, searching the raw text directly.
 fn raw_end(source: &str, from: usize) -> Option<usize> {
-    let control = |text: &str| text.strip_prefix(['-', '+']).unwrap_or(text).to_owned();
     let mut at = from;
     while let Some(found) = source[at..].find("{%") {
         let start = at + found;
-        let inner = control(&source[start + 2..]);
+        let inner = &source[start + 2..];
+        let inner = inner.strip_prefix(['-', '+']).unwrap_or(inner);
         if let Some(after) = inner.trim_start().strip_prefix("endraw") {
             let after = after.trim_start();
             let after = after.strip_prefix(['-', '+']).unwrap_or(after);
@@ -471,6 +474,13 @@ mod tests {
             render("{% raw %}x{% endraw +%} {%+ generation +%}y{% endgeneration %}"),
             "x y"
         );
+        let doubled = Template::new(
+            "{%++ generation %}x{% endgeneration %}",
+            Map::new(),
+            |_| Map::new(),
+            DeveloperAs::System,
+        );
+        assert_matches!(doubled, Err(Error::Template(_)));
         // A generation block is a scope of its own, as transformers' call block is.
         assert_eq!(
             render("{% set v = 1 %}{% generation %}{% set v = 2 %}{% endgeneration %}{{ v }}"),
