@@ -447,8 +447,7 @@ fn held_text_keeps_its_place_before_a_call_and_marks_survive_a_stop() {
         ..asking(tools(), ToolChoice::Auto)
     };
     let (events, report, _) = ask(&request, "</think>A<call>find q=1</call>B<end>");
-    assert!(
-        matches!(&events[..], [Event::Content(a), Event::Call(_), Event::Content(b)] if a == "A" && b == "B"),
+    assert_matches!(&events[..], [Event::Content(a), Event::Call(_), Event::Content(b)] if a == "A" && b == "B",
         "{events:?}"
     );
     assert_eq!(report.finish, Finish::End(END));

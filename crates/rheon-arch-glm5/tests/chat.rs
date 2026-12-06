@@ -2,6 +2,8 @@
 //! every conversation in `rheon-chat`'s `conversations.json`, and, with the checkpoint's tokenizer in the Hugging Face cache,
 //! its ids.
 
+use std::assert_matches;
+
 use std::{fs, path::Path};
 
 use rheon_arch_glm5::chat;
@@ -196,8 +198,9 @@ fn calls_read_back_as_the_template_writes_them() {
         &format,
         "</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>a</arg_value>b</arg_value></tool_call>",
     );
-    assert!(
-        matches!(reply.parts.last(), Some(Event::Malformed { .. })),
+    assert_matches!(
+        reply.parts.last(),
+        Some(Event::Malformed { .. }),
         "{:?}",
         reply.parts
     );

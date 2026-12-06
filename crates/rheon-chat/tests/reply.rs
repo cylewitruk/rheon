@@ -1,5 +1,7 @@
 //! The tagged reader on a small made-up tokenizer: boundaries by id, whitespace rules, calls, validation and cut replies.
 
+use std::assert_matches;
+
 use std::{env, fs};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -185,8 +187,7 @@ fn cut_replies_say_what_they_were_cut_in() {
     let events = read("</think>Text<call>f n=", EXACT, Cause::Stop);
     assert_eq!(events.last(), Some(&Event::Unfinished("<call>f n=".into())));
     let events = read("</think><call>f broken</call>", EXACT, Cause::End(END));
-    assert!(
-        matches!(events.last(), Some(Event::Malformed { raw, .. }) if raw == "<call>f broken</call>")
+    assert_matches!(events.last(), Some(Event::Malformed { raw, .. }) if raw == "<call>f broken</call>"
     );
 }
 

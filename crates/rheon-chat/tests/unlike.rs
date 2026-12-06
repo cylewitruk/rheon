@@ -3,6 +3,8 @@
 //! in an id-bounded header before the arguments and whose end token closes the call (gpt-oss's shape). Each runs through the runner,
 //! and its reply, re-encoded as history, gives the ids the reply was.
 
+use std::assert_matches;
+
 use std::{env, fs};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -606,10 +608,7 @@ fn a_header_call_closed_by_its_end_id_keeps_its_parts_in_order() {
     let cut = script[..script.len() - 3].to_vec();
     let (events, report, _) = talk(&format, cut.clone(), ToolChoice::Auto);
     assert_eq!(report.finish, Finish::Limit);
-    assert!(
-        matches!(events.last(), Some(Event::Unfinished(_))),
-        "{events:?}"
-    );
+    assert_matches!(events.last(), Some(Event::Unfinished(_)), "{events:?}");
     let _ = Content::None;
 }
 

@@ -312,14 +312,16 @@ fn generation_tags(source: &str) -> Result<String> {
         let tag = &source[at..end];
         let mut next = end;
         if close == b"%}" {
-            let inner = tag[2..tag.len() - 2].trim_matches('-').trim();
-            let control = |name: &str| {
-                format!(
-                    "{{%{} {name} {}%}}",
-                    if tag.starts_with("{%-") { "-" } else { "" },
-                    if tag.ends_with("-%}") { "-" } else { "" }
-                )
+            let inner = tag[2..tag.len() - 2].trim_matches(['-', '+']).trim();
+            let edge = |c: Option<u8>| match c {
+                Some(c @ (b'-' | b'+')) => char::from(c).to_string(),
+                _ => String::new(),
             };
+            let (left, right) = (
+                edge(tag.as_bytes().get(2).copied()),
+                edge(tag.as_bytes().get(tag.len() - 3).copied()),
+            );
+            let control = |name: &str| format!("{{%{left} {name} {right}%}}");
             let replaced = match inner {
                 "generation" => Some(control("with")),
                 "endgeneration" => Some(control("endwith")),
@@ -344,14 +346,19 @@ fn generation_tags(source: &str) -> Result<String> {
 
 /// Where a tag whose body starts at `start` ends, just past `close`, with strings inside expressions and statements skipped.
 fn tag_end(bytes: &[u8], start: usize, close: &[u8]) -> Option<usize> {
-    let mut at = start;
-    let mut quote = None;
+    let code = close != b"#}";
+    let (mut at, mut quote, mut depth) = (start, None, 0_usize);
     while at < bytes.len() {
         match (quote, bytes[at]) {
             (Some(_), b'\\') => at += 1,
             (Some(q), c) if c == q => quote = None,
-            (None, q @ (b'"' | b'\'')) if close != b"#}" => quote = Some(q),
-            (None, _) if bytes[at..].starts_with(close) => return Some(at + close.len()),
+            (None, q @ (b'"' | b'\'')) if code => quote = Some(q),
+            // A closer inside brackets (a mapping's `}}`) doesn't end the tag.
+            (None, _) if depth == 0 && bytes[at..].starts_with(close) => {
+                return Some(at + close.len());
+            }
+            (None, b'(' | b'[' | b'{') if code => depth += 1,
+            (None, b')' | b']' | b'}') if code => depth = depth.saturating_sub(1),
             _ => {}
         }
         at += 1;
@@ -361,15 +368,14 @@ fn tag_end(bytes: &[u8], start: usize, close: &[u8]) -> Option<usize> {
 
 /// Where the `endraw` statement that closes a raw block starting at `from` ends, searching the raw text directly.
 fn raw_end(source: &str, from: usize) -> Option<usize> {
-    let bytes = source.as_bytes();
+    let control = |text: &str| text.strip_prefix(['-', '+']).unwrap_or(text).to_owned();
     let mut at = from;
     while let Some(found) = source[at..].find("{%") {
         let start = at + found;
-        let inner_start = start + 2 + usize::from(bytes.get(start + 2) == Some(&b'-'));
-        let rest = source[inner_start..].trim_start();
-        if let Some(after) = rest.strip_prefix("endraw") {
+        let inner = control(&source[start + 2..]);
+        if let Some(after) = inner.trim_start().strip_prefix("endraw") {
             let after = after.trim_start();
-            let after = after.strip_prefix('-').unwrap_or(after);
+            let after = after.strip_prefix(['-', '+']).unwrap_or(after);
             if after.starts_with("%}") {
                 return Some(source.len() - after.len() + 2);
             }
@@ -456,6 +462,14 @@ mod tests {
         assert_eq!(
             render("{% raw %}{%{% endraw %}{% generation %}x{% endgeneration %}"),
             "{%x"
+        );
+        assert_eq!(
+            render("{{ [{'a': {'b': 1}}, '{% generation %}'][-1] }}"),
+            "{% generation %}"
+        );
+        assert_eq!(
+            render("{% raw %}x{% endraw +%} {%+ generation +%}y{% endgeneration %}"),
+            "x y"
         );
         // A generation block is a scope of its own, as transformers' call block is.
         assert_eq!(

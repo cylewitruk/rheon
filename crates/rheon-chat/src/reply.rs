@@ -645,6 +645,8 @@ impl<G: Grammar> Reader for Tagged<'_, G> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use serde_json::json;
 
     use super::*;
@@ -715,8 +717,7 @@ mod tests {
         };
         let reply = Reply::from_events([Event::Call(call), Event::Unfinished("<call>f q=".into())]);
         let turn = reply.assistant(|n| format!("call_{n}"));
-        assert!(
-            matches!(&turn.parts[..], [Piece::Call(_), Piece::Text { text, .. }] if text == "<call>f q=")
+        assert_matches!(&turn.parts[..], [Piece::Call(_), Piece::Text { text, .. }] if text == "<call>f q="
         );
     }
 }

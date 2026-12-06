@@ -1,6 +1,8 @@
 //! Qwen4's encoder against its authors' (`fixtures/chat/chat.json`, from `fixtures/chat/generate.py`): the segments of every
 //! conversation in `rheon-chat`'s `conversations.json`, and, with the checkpoint's tokenizer in the Hugging Face cache, its ids.
 
+use std::assert_matches;
+
 use std::{fs, path::Path};
 
 use rheon_arch_qwen4::chat::Qwen4;
@@ -148,14 +150,10 @@ fn replies_read_as_its_authors_parser_reads_them() {
                 e if e.contains("</think>") => {
                     assert_eq!(last, Some(&Event::ReasoningCut), "{name}");
                 }
-                e if e.contains("</tool_call>") => assert!(
-                    matches!(last, Some(Event::Unfinished(_))),
-                    "{name}: {last:?}"
-                ),
-                _ => assert!(
-                    matches!(last, Some(Event::Malformed { .. })),
-                    "{name}: {last:?}"
-                ),
+                e if e.contains("</tool_call>") => {
+                    assert_matches!(last, Some(Event::Unfinished(_)), "{name}: {last:?}");
+                }
+                _ => assert_matches!(last, Some(Event::Malformed { .. }), "{name}: {last:?}"),
             }
             continue;
         }
