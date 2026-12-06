@@ -1,0 +1,12 @@
+[package]
+name = "rheon-chat"
+description = "Chat formats for rheon: conversations to a model's ids, its replies back to content, reasoning and tool calls."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "rheon-tokens"
+description = "Tokenizers for rheon: a checkpoint's text to ids and back, streamed."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

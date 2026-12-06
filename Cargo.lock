@@ -588,6 +588,7 @@ dependencies = [
  "rheon-parallel-expert",
  "rheon-predict",
  "rheon-quant-mlx",
+ "rheon-sample",
  "rheon-sched-single",
  "rheon-states",
  "rheon-transport",
@@ -755,6 +756,10 @@ dependencies = [
  "sha2",
  "tempfile",
 ]
+
+[[package]]
+name = "rheon-chat"
+version = "0.1.0"
 
 [[package]]
 name = "rheon-core"
@@ -932,6 +937,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-sample"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+]
+
+[[package]]
 name = "rheon-sched-single"
 version = "0.1.0"
 dependencies = [
@@ -939,6 +951,7 @@ dependencies = [
  "rheon-core",
  "rheon-layers-base",
  "rheon-plan",
+ "rheon-sample",
 ]
 
 [[package]]
@@ -962,6 +975,10 @@ dependencies = [
  "rheon-layers-attn",
  "rheon-layers-base",
 ]
+
+[[package]]
+name = "rheon-tokens"
+version = "0.1.0"
 
 [[package]]
 name = "rheon-transport"

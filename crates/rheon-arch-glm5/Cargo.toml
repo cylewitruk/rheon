@@ -24,6 +24,7 @@ rheon-backend-cpu = { workspace = true, features = ["attn", "ffn", "moe", "quant
 rheon-experts.workspace = true
 rheon-parallel-expert.workspace = true
 rheon-predict.workspace = true
+rheon-sample.workspace = true
 rheon-quant-mlx.workspace = true
 rheon-sched-single.workspace = true
 rheon-transport.workspace = true

@@ -11,6 +11,7 @@ half.workspace = true
 rheon-core.workspace = true
 rheon-layers-base.workspace = true
 rheon-plan.workspace = true
+rheon-sample.workspace = true
 
 [lints]
 workspace = true

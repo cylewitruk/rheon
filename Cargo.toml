@@ -15,6 +15,7 @@ rheon-mixers = { path = "crates/rheon-mixers" }
 rheon-plan = { path = "crates/rheon-plan" }
 rheon-queue = { path = "crates/rheon-queue" }
 rheon-sched-single = { path = "crates/rheon-sched-single" }
+rheon-sample = { path = "crates/rheon-sample" }
 rheon-transport = { path = "crates/rheon-transport" }
 rheon-transport-inproc = { path = "crates/rheon-transport-inproc" }
 rheon-parallel-expert = { path = "crates/rheon-parallel-expert" }

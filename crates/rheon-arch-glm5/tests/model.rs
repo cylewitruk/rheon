@@ -36,6 +36,7 @@ use rheon_layers_moe::{
 use rheon_parallel_expert::{
     Copied, Exchange, ExpertParallel, FromCatalog, Landing, Placement, hear,
 };
+use rheon_sample::{Chooser, Limit, TokenEngine};
 use rheon_sched_single::{Held, Read as EngineRead, Settings as EngineSettings};
 use rheon_transport::{Requests, Serves};
 use rheon_transport_inproc::{Requester, Server};
@@ -3230,12 +3231,58 @@ fn an_engine_decodes_as_steps_by_hand_do() {
             ..settings()
         });
         let read = engine.read(prompt).unwrap();
-        assert_eq!(read, EngineRead { reused: 0, read: 6 });
+        assert_eq!(
+            read,
+            EngineRead {
+                reused: 0,
+                read: 6,
+                again: 0
+            }
+        );
         let got: Vec<u32> = (0..4).map(|_| engine.decode().unwrap()).collect();
         assert_eq!(got, want, "{picks_on_device}");
         assert_eq!(engine.tokens(), [prompt, &want[..3]].concat());
         assert_eq!(engine.held(), Held::Returned(want[3]));
     }
+}
+
+#[test]
+fn greedy_through_the_chooser_interface_picks_as_before() {
+    let prompt = &TOKENS[..6];
+    let want = by_hand(prompt, 3);
+    let mut engine = new_engine(settings());
+    let greedy = Chooser::greedy();
+    let read = TokenEngine::read(&mut engine, prompt, &greedy, &Limit::None).unwrap();
+    assert_eq!(
+        read,
+        EngineRead {
+            reused: 0,
+            read: 6,
+            again: 0
+        }
+    );
+    let got: Vec<u32> = (0..4)
+        .map(|_| {
+            TokenEngine::decode(&mut engine, &greedy, &Limit::None)
+                .unwrap()
+                .token
+        })
+        .collect();
+    assert_eq!(got, want);
+    // What it doesn't choose yet is refused, and leaves the engine where it was.
+    let sampled = Chooser {
+        logprobs: Some(1),
+        ..Chooser::greedy()
+    };
+    assert_matches!(
+        TokenEngine::decode(&mut engine, &sampled, &Limit::None),
+        Err(Error::Unsupported(_))
+    );
+    assert_matches!(
+        TokenEngine::decode(&mut engine, &greedy, &Limit::Forced(1)),
+        Err(Error::Unsupported(_))
+    );
+    assert_eq!(engine.held(), Held::Returned(want[3]));
 }
 
 #[test]
@@ -3247,14 +3294,22 @@ fn a_follow_up_reads_only_what_it_adds() {
     // The same prompt again reads nothing, and its pick comes again.
     assert_eq!(
         engine.read(prompt).unwrap(),
-        EngineRead { reused: 5, read: 0 }
+        EngineRead {
+            reused: 5,
+            read: 0,
+            again: 0
+        }
     );
     assert_eq!(engine.decode().unwrap(), pick);
     // The pick, read with a tool's output.
     let follow = [prompt, &[pick], &[7, 2]].concat();
     assert_eq!(
         engine.read(&follow).unwrap(),
-        EngineRead { reused: 5, read: 3 }
+        EngineRead {
+            reused: 5,
+            read: 3,
+            again: 0
+        }
     );
     let mut fresh = new_engine(settings());
     fresh.read(&follow).unwrap();
@@ -3266,7 +3321,11 @@ fn a_follow_up_reads_only_what_it_adds() {
     let changed = [prompt, &[other]].concat();
     assert_eq!(
         engine.read(&changed).unwrap(),
-        EngineRead { reused: 5, read: 1 }
+        EngineRead {
+            reused: 5,
+            read: 1,
+            again: 0
+        }
     );
     let mut fresh = new_engine(settings());
     fresh.read(&changed).unwrap();
@@ -3304,7 +3363,11 @@ fn an_end_token_is_returned_once_and_a_tool_goes_on_after_it() {
     let tool = [prompt, &[end], &[4, 4]].concat();
     assert_eq!(
         engine.read(&tool).unwrap(),
-        EngineRead { reused: 5, read: 3 }
+        EngineRead {
+            reused: 5,
+            read: 3,
+            again: 0
+        }
     );
     let mut fresh = new_engine(settings());
     fresh.read(&tool).unwrap();
@@ -3322,7 +3385,11 @@ fn the_least_recently_used_point_goes_first() {
     engine.read(second).unwrap();
     assert_eq!(
         engine.read(first).unwrap(),
-        EngineRead { reused: 0, read: 4 }
+        EngineRead {
+            reused: 0,
+            read: 4,
+            again: 0
+        }
     );
     // A marked start is kept like any point.
     engine.mark();
@@ -3330,7 +3397,11 @@ fn the_least_recently_used_point_goes_first() {
     let longer = [first, &[1]].concat();
     assert_eq!(
         engine.read(&longer).unwrap(),
-        EngineRead { reused: 0, read: 5 }
+        EngineRead {
+            reused: 0,
+            read: 5,
+            again: 0
+        }
     );
 }
 
@@ -3345,7 +3416,11 @@ fn a_reset_reuses_saved_points_and_marks_keep_what_is_held() {
     engine.reset().unwrap();
     assert_eq!(
         engine.read(prompt).unwrap(),
-        EngineRead { reused: 5, read: 0 }
+        EngineRead {
+            reused: 5,
+            read: 0,
+            again: 0
+        }
     );
     assert_eq!(engine.held(), Held::Ready(pick));
     assert_eq!(engine.decode().unwrap(), pick);
@@ -3761,7 +3836,11 @@ fn a_point_whose_state_pairs_its_pick_goes_on_only_with_that_pick() {
     let changed = [prompt, &[first, second, other]].concat();
     assert_eq!(
         engine.read(&changed).unwrap(),
-        EngineRead { reused: 5, read: 3 }
+        EngineRead {
+            reused: 5,
+            read: 3,
+            again: 0
+        }
     );
     let mut fresh = engine_of(guessing_model());
     fresh.read(&changed).unwrap();

@@ -18,6 +18,8 @@ use rheon_core::{
 };
 use rheon_layers_base::{BestTokens, Picker};
 use rheon_plan::{Pass, Takes};
+pub use rheon_sample::Read;
+use rheon_sample::{Chooser, Limit, Pick, TokenEngine};
 
 /// Settings of an [`Engine`].
 #[derive(Clone, Debug)]
@@ -62,15 +64,6 @@ impl Held {
             Self::Nothing => None,
         }
     }
-}
-
-/// What a [`read`](Engine::read) did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Read {
-    /// Tokens taken from a saved point.
-    pub reused: usize,
-    /// Tokens read.
-    pub read: usize,
 }
 
 /// Hooks that an engine calls as its steps run. `()` does nothing.
@@ -292,6 +285,7 @@ where
             return Ok(Read {
                 reused: len,
                 read: rest.len(),
+                again: 0,
             });
         }
         match (here, best) {
@@ -312,6 +306,7 @@ where
         Ok(Read {
             reused,
             read: rest.len(),
+            again: 0,
         })
     }
 
@@ -822,6 +817,49 @@ fn picks(bytes: &[u8], dtype: DType, width: usize) -> Result<Vec<u32>> {
     Ok(rows
         .map(|row| best_token(row.chunks_exact(size).map(value)))
         .collect())
+}
+
+/// Choosing with a request's settings. Greedy only, for now: the engine's picks as they are.
+impl<B, A, P, Q, O> TokenEngine for Engine<B, A, P, Q, O>
+where
+    B: Backend + BestTokens + ReadBack,
+    A: Drive<B>,
+    CheckpointOf<B, A>: Clone,
+    P: Pass<B>,
+    for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
+    Q: Queue<B>,
+    O: Observe,
+{
+    fn read(&mut self, ids: &[u32], chooser: &Chooser, limit: &Limit) -> Result<Read> {
+        greedy_only(chooser, limit)?;
+        Self::read(self, ids)
+    }
+
+    fn decode(&mut self, chooser: &Chooser, limit: &Limit) -> Result<Pick> {
+        greedy_only(chooser, limit)?;
+        Ok(Pick {
+            token: Self::decode(self)?,
+            logprobs: None,
+        })
+    }
+
+    fn ends(&self) -> &[u32] {
+        Self::ends(self)
+    }
+}
+
+/// Refuses what the engine doesn't choose yet: sampling, penalties, log probabilities and limits. A chooser that only forbids
+/// guessing ahead is greedy, too, and its picks are the same.
+fn greedy_only(chooser: &Chooser, limit: &Limit) -> Result<()> {
+    if !chooser.plain_greedy() {
+        return Err(Error::Unsupported(
+            "choosing other than plain greedy: sampling, penalties, log probabilities",
+        ));
+    }
+    if *limit != Limit::None {
+        return Err(Error::Unsupported("limits on what may be chosen"));
+    }
+    Ok(())
 }
 
 /// The plain API, by which a boxed engine is driven: `prefill` goes on with the conversation.
