@@ -1,16 +1,17 @@
 //! Residuals.
 
-use rheon_core::{Error, Result, ir::Mix};
+use rheon_core::{DeviceBuffer as _, Error, Result, ir::Mix};
 use rheon_layers_base::{Add as _, NormParams, RmsNormOnce as _};
 use rheon_layers_residual::{
-    ExactResidual, HyperConnections, HyperParams, HyperWeights, NormRounding, Plain, PlainParams,
-    PlainWeights, Residual, Streams, check_enter, check_exit, check_merge, check_start,
+    ExactResidual, GatedParams, GatedStreams, GatedWeights, HyperConnections, HyperParams,
+    HyperWeights, NormRounding, Plain, PlainParams, PlainWeights, Residual, Streams, check_enter,
+    check_exit, check_gated, check_merge, check_start,
 };
 
 use crate::{
     Backend, Batch, Buffer, Command,
     element::Element,
-    math::{dot, inverse_rms, rms_norm, sigmoid, softmax},
+    math::{dot, inverse_rms, rms_norm, sigmoid, silu, softmax},
 };
 
 pub enum Op {
@@ -31,6 +32,17 @@ pub enum Op {
     },
     Split(Split),
     Expand(Expand),
+    /// A [`GatedStreams`] mixer's rows, and how much of a sublayer's output each stream gets, if it injects.
+    Mix(GatedMix),
+    /// The streams after a [`GatedStreams`] sublayer.
+    Inject {
+        t: Element,
+        params: GatedParams,
+        streams: Buffer,
+        output: Buffer,
+        inject: Buffer,
+        next: Buffer,
+    },
     Merge {
         t: Element,
         params: HyperParams,
@@ -51,6 +63,65 @@ pub struct Split {
     input: Buffer,
     post: Buffer,
     comb: Buffer,
+}
+
+pub struct GatedMix {
+    t: Element,
+    /// The type of the matrices.
+    w: Element,
+    params: GatedParams,
+    norm: Buffer,
+    down: Buffer,
+    up: Buffer,
+    inject: Option<(Buffer, Buffer)>,
+    streams: Buffer,
+    out: Buffer,
+}
+
+impl GatedMix {
+    /// Each row's streams normed each on its own, `T(n · inverse RMS · w)`; the mean over streams of `T(T(sigmoid(up · T(silu(T(T(down ·
+    /// n) / s))))) · n)`; and, if it injects, `T(2 · T(sigmoid(T(T(inject_k · n) / s))))` for each stream `k`. Products sum in `f32`, in
+    /// order.
+    fn run(self) -> Result<()> {
+        let Self {
+            t, w, params: p, ..
+        } = self;
+        let (norm, down, up) = (self.norm.to_f32s(), w.read(&self.down), w.read(&self.up));
+        let inject = self.inject.as_ref().map(|(weights, _)| w.read(weights));
+        let width = p.streams * p.hidden;
+        #[expect(clippy::cast_precision_loss, reason = "a handful of streams")]
+        let count = p.streams as f32;
+        let (mut out, mut injected) = (Vec::new(), Vec::new());
+        for row in t.read(&self.streams).chunks_exact(width) {
+            let normed: Vec<f32> = (row.chunks_exact(p.hidden).zip(norm.chunks_exact(p.hidden)))
+                .flat_map(|(x, w)| {
+                    let inverse = inverse_rms(x, p.norm_eps);
+                    x.iter().zip(w).map(move |(x, w)| t.round(x * inverse * w))
+                })
+                .collect();
+            let low: Vec<f32> = (down.chunks_exact(width))
+                .map(|d| t.round(silu(t.round(t.round(dot(d, &normed)) / count))))
+                .collect();
+            let gated: Vec<f32> = (up.chunks_exact(p.rank).zip(&normed))
+                .map(|(u, n)| t.round(t.round(sigmoid(t.round(dot(u, &low)))) * n))
+                .collect();
+            out.extend((0..p.hidden).map(|c| {
+                let column = gated.iter().skip(c).step_by(p.hidden).copied();
+                t.round(column.reduce(|a, b| a + b).unwrap_or(0.0) / count)
+            }));
+            if let Some(inject) = &inject {
+                injected.extend(inject.chunks_exact(width).map(|k| {
+                    let k = t.round(sigmoid(t.round(t.round(dot(k, &normed)) / count)));
+                    t.round(2.0 * k)
+                }));
+            }
+        }
+        t.write(&self.out, &out)?;
+        match self.inject {
+            Some((_, buffer)) => t.write(&buffer, &injected),
+            None => Ok(()),
+        }
+    }
 }
 
 pub struct Expand {
@@ -97,6 +168,35 @@ impl Op {
             }
             Self::Split(split) => split.run(),
             Self::Expand(expand) => expand.run(),
+            Self::Mix(mix) => mix.run(),
+            Self::Inject {
+                t,
+                params,
+                streams,
+                output,
+                inject,
+                next,
+            } => {
+                let (streams, output, inject) =
+                    (t.read(&streams), t.read(&output), t.read(&inject));
+                let width = params.streams * params.hidden;
+                let rows = streams
+                    .chunks_exact(width)
+                    .zip(output.chunks_exact(params.hidden));
+                let values: Vec<f32> = rows
+                    .zip(inject.chunks_exact(params.streams))
+                    .flat_map(|((row, y), w)| {
+                        let streams = row.chunks_exact(params.hidden).zip(w);
+                        streams.flat_map(move |(stream, &w)| {
+                            stream
+                                .iter()
+                                .zip(y)
+                                .map(move |(x, y)| t.round(x + t.round(y * w)))
+                        })
+                    })
+                    .collect();
+                t.write(&next, &values)
+            }
             Self::Merge {
                 t,
                 params,
@@ -311,6 +411,102 @@ impl Residual<Plain> for Backend {
 
 /// Every row is computed on its own, in a fixed order.
 impl ExactResidual<Plain> for Backend {}
+
+impl Residual<GatedStreams> for Backend {
+    fn start(
+        &self,
+        batch: &mut Batch,
+        params: &GatedParams,
+        x: &Buffer,
+        streams: &mut Buffer,
+    ) -> Result<()> {
+        start(batch, params, x, streams)
+    }
+
+    fn enter(
+        &self,
+        batch: &mut Batch,
+        params: &GatedParams,
+        weights: &GatedWeights<Self>,
+        streams: &Buffer,
+        input: &mut Buffer,
+    ) -> Result<Mix<Self>> {
+        let rows = check_gated(params, weights, true, streams, input)?;
+        let inject = rheon_core::Backend::alloc_unset(self, &params.inject(rows))?;
+        mix(batch, params, weights, streams, input, Some(&inject))?;
+        Ok(Mix::Buffers(vec![inject]))
+    }
+
+    fn exit(
+        &self,
+        batch: &mut Batch,
+        params: &GatedParams,
+        streams: &Buffer,
+        output: &Buffer,
+        mix: &Mix<Self>,
+        next: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(params.dtype)?;
+        let rows = check_start(params, output, streams)?;
+        params.streams(rows).check_bytes(next.byte_len())?;
+        let Mix::Buffers(mix) = mix else {
+            return Err(Error::Shape("gated streams need their mix".into()));
+        };
+        let [inject] = &mix[..] else {
+            return Err(Error::Shape("a gated mix is its injection".into()));
+        };
+        params.inject(rows).check_bytes(inject.byte_len())?;
+        batch.run(Command::Residual(Op::Inject {
+            t,
+            params: *params,
+            streams: streams.alias(),
+            output: output.alias(),
+            inject: inject.alias(),
+            next: next.alias(),
+        }));
+        Ok(())
+    }
+
+    fn merge(
+        &self,
+        batch: &mut Batch,
+        params: &GatedParams,
+        last: &GatedWeights<Self>,
+        streams: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_gated(params, last, false, streams, out)?;
+        mix(batch, params, last, streams, out, None)
+    }
+}
+
+/// Every row is computed on its own, in a fixed order.
+impl ExactResidual<GatedStreams> for Backend {}
+
+/// Encodes a [`GatedStreams`] mixer, whose sizes are checked, and how much each stream gets into `inject`, if given.
+fn mix(
+    batch: &mut Batch,
+    params: &GatedParams,
+    weights: &GatedWeights<Backend>,
+    streams: &Buffer,
+    out: &Buffer,
+    inject: Option<&Buffer>,
+) -> Result<()> {
+    let (t, w) = (Element::new(params.dtype)?, Element::new(weights.stored)?);
+    let inject = weights.inject.as_ref().zip(inject);
+    batch.run(Command::Residual(Op::Mix(GatedMix {
+        t,
+        w,
+        params: *params,
+        norm: weights.norm.alias(),
+        down: weights.down.alias(),
+        up: weights.up.alias(),
+        inject: inject.map(|(weights, out)| (weights.alias(), out.alias())),
+        streams: streams.alias(),
+        out: out.alias(),
+    })));
+    Ok(())
+}
 
 impl Residual<HyperConnections> for Backend {
     fn start(

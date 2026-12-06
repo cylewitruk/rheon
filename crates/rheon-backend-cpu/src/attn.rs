@@ -1,9 +1,12 @@
 //! Latent attention.
 
+use std::ops::Range;
+
 use rheon_core::{Profile, QuantFormat, Result};
 use rheon_layers_attn::{
-    CacheRows, Chunk, ExactLatentAttention, LatentArithmetic, LatentAttention, LatentParams,
-    LatentState, LatentWeights, PooledIndex, Rounding, check_latent, check_rounding,
+    BlockOrder, CacheRows, Chunk, ExactLatentAttention, LatentArithmetic, LatentAttention,
+    LatentParams, LatentState, LatentWeights, PooledIndex, Rounding, best_blocks, check_latent,
+    check_rounding,
 };
 use rheon_layers_base::Linear;
 
@@ -224,30 +227,32 @@ impl Op {
         let Some(index) = self.params.index.filter(|i| n > i.topk) else {
             return (0..n).collect();
         };
-        let blocks = n / index.block;
-        let mut scored: Vec<(f32, usize)> = pooled
-            .chunks_exact(index.dim)
-            .take(blocks)
-            .map(|key| {
-                let heads = query.index.chunks_exact(index.dim).zip(&query.weights);
-                match self.arithmetic.profile {
-                    Profile::Native => native_score(&index, heads, key),
-                    Profile::Replay => {
-                        let terms: Vec<f32> = heads
-                            .map(|(q, w)| {
-                                let score = t.round(dot(q, key));
-                                t.round(w * math::maximum(score, 0.0))
-                            })
-                            .collect();
-                        head_sum(t, &terms)
-                    }
+        let score = |block: usize| {
+            let key = &pooled[block * index.dim..(block + 1) * index.dim];
+            let heads = query.index.chunks_exact(index.dim).zip(&query.weights);
+            match self.arithmetic.profile {
+                Profile::Native => native_score(&index, heads, key),
+                Profile::Replay => {
+                    let terms: Vec<f32> = heads
+                        .map(|(q, w)| {
+                            let score = t.round(dot(q, key));
+                            t.round(w * math::maximum(score, 0.0))
+                        })
+                        .collect();
+                    head_sum(t, &terms)
                 }
-            })
-            .zip(0..)
-            .collect();
-        scored.sort_by(math::order);
-        scored.truncate(index.topk / index.block);
-        let blocks: Vec<usize> = scored.into_iter().map(|(_, block)| block).collect();
+            }
+        };
+        let (mut scored, mut blocks) = (Vec::new(), Vec::new());
+        let (seen, keep) = (n / index.block, index.topk / index.block);
+        best_blocks(
+            seen,
+            keep,
+            BlockOrder::ByScore,
+            score,
+            &mut scored,
+            &mut blocks,
+        );
         let mut keys: Vec<usize> = blocks
             .into_iter()
             .flat_map(|block| block * index.block..(block + 1) * index.block)
@@ -356,9 +361,58 @@ fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32]) -> Vec<f32> {
 
 /// The values of cached rows, in order.
 pub fn read(t: Element, rows: &[Segment], width: usize) -> Vec<f32> {
-    rows.iter()
-        .flat_map(|r| t.read_part(&r.buffer, r.start * width..(r.start + r.rows) * width))
-        .collect()
+    read_first(t, rows, width, usize::MAX)
+}
+
+/// The first `count` of `rows`, or all if there are fewer, each `width` values.
+pub fn read_first(t: Element, rows: &[Segment], width: usize, mut count: usize) -> Vec<f32> {
+    let mut out = Vec::new();
+    for r in rows {
+        if count == 0 {
+            break;
+        }
+        let n = r.rows.min(count);
+        let size = t.dtype().size_bytes() * width;
+        t.extend(
+            &r.buffer.lock()[r.start * size..(r.start + n) * size],
+            &mut out,
+        );
+        count -= n;
+    }
+    out
+}
+
+/// Rows `at` of `rows`, ascending indices among all of them, each `width` values. Each segment is locked once, if it has one of them.
+pub fn read_rows(t: Element, rows: &[Segment], width: usize, mut at: &[usize]) -> Vec<f32> {
+    let size = t.dtype().size_bytes() * width;
+    let mut out = Vec::with_capacity(at.len() * width);
+    let mut before = 0;
+    for segment in rows {
+        let end = before + segment.rows;
+        let (here, rest) = at.split_at(at.partition_point(|&a| a < end));
+        if let Some(&first) = here.first() {
+            let bytes = segment.buffer.lock();
+            let mut decode = |run: Range<usize>| {
+                let rows = segment.start + run.start - before..segment.start + run.end - before;
+                t.extend(&bytes[rows.start * size..rows.end * size], &mut out);
+            };
+            // Runs of rows one after another, each decoded at once.
+            let mut run = first..first;
+            for &a in here {
+                if a != run.end {
+                    decode(run);
+                    run = a..a;
+                }
+                run.end += 1;
+            }
+            decode(run);
+        }
+        if rest.is_empty() {
+            break;
+        }
+        (at, before) = (rest, end);
+    }
+    out
 }
 
 pub fn alias(rows: &[CacheRows<'_, Backend>]) -> Vec<Segment> {

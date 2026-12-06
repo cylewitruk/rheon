@@ -9,14 +9,27 @@ use rheon_core::{DType, Dense, DenseMatrix, Profile, TensorDesc, TensorView};
 use rheon_layers_attn::{Frequencies, Rotate as _, RotateParams, Scaling, Span};
 use rheon_layers_base::Linear;
 use rheon_layers_ssm::{
-    DeltaState, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights,
+    DeltaState, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights, OutputGate,
 };
 
 const HIDDEN: usize = 64;
 
 /// A case with `value_heads` heads of values, two of keys, in type `t`.
 fn recorded(value_heads: usize, t: (&str, DType)) -> (Case, GatedDeltaParams) {
-    let case = Case::new("reference_gated", &format!("heads{value_heads}"), t);
+    recorded_with(value_heads, t, OutputGate::Silu)
+}
+
+/// The same, of the layer whose output gate is `gate`: Qwen3.5's or Qwen4's.
+fn recorded_with(
+    value_heads: usize,
+    t: (&str, DType),
+    gate: OutputGate,
+) -> (Case, GatedDeltaParams) {
+    let family = match gate {
+        OutputGate::Silu => "heads",
+        OutputGate::Sigmoid => "sigmoid",
+    };
+    let case = Case::new("reference_gated", &format!("{family}{value_heads}"), t);
     let params = GatedDeltaParams {
         dtype: t.1,
         hidden: HIDDEN,
@@ -26,6 +39,7 @@ fn recorded(value_heads: usize, t: (&str, DType)) -> (Case, GatedDeltaParams) {
         value_dim: 16,
         taps: 4,
         norm_eps: 1e-6,
+        gate,
     };
     (case, params)
 }
@@ -148,6 +162,27 @@ fn gated_delta_attention_follows_its_authors_code() {
 }
 
 #[test]
+fn an_output_gate_of_a_sigmoid_follows_its_authors_code() {
+    for t in NAMED_TYPES {
+        let (case, p) = recorded_with(4, t, OutputGate::Sigmoid);
+        let w = weights(&case, &p);
+        let (out, _) = step(&p, &w, &start(&p), &case.floats("x"));
+        let limit = if t.1 == DType::F32 { 1e-5 } else { 1.0 / 512.0 };
+        close(&out, &case.floats("out"), limit);
+        // Silu's isn't that: some gates are of a `z` below zero.
+        let silu = GatedDeltaParams {
+            gate: OutputGate::Silu,
+            ..p
+        };
+        let (other, _) = step(&silu, &w, &start(&p), &case.floats("x"));
+        assert!(
+            other.iter().zip(&out).any(|(a, b)| (a - b).abs() > 0.01),
+            "{t:?}"
+        );
+    }
+}
+
+#[test]
 fn gated_delta_attention_does_not_depend_on_how_rows_are_split_or_grouped() {
     for t in NAMED_TYPES {
         let (case, p) = recorded(8, t);
@@ -202,6 +237,7 @@ fn partial_rotation_follows_its_authors_code() {
         heads: 2,
         dim: 16,
         rotated: 4,
+        stride: 1,
     };
     let frequencies = Frequencies {
         dim: 4,
@@ -228,6 +264,7 @@ fn gated_delta_attention_replays_mlx_at_the_models_key_width() {
         value_dim: 128,
         taps: 4,
         norm_eps: 1e-6,
+        gate: OutputGate::Silu,
     };
     let w = weights(&case, &p);
     let x = case.floats("x");

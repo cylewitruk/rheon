@@ -9,7 +9,7 @@ use rheon_core::{
     RecordPart, Result, TensorDesc, TensorView, WeightArithmetic, backend::DeviceBuffer as _,
 };
 use rheon_layers_base::{
-    Add, BestTokens, CopyRows, DecideTokens, ExactLinear, NormParams, RmsNorm,
+    Add, BestTokens, CopyRows, DecideTokens, ExactLinear, NormParams, RmsNorm, RmsNormOnce,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -582,6 +582,129 @@ pub fn whole_product(
     }
 }
 
+/// Rows that a SIMD group's products read the weights once for.
+const ROWS: usize = 8;
+
+/// SIMD groups of a product of [`summed`].
+const SUMMED: usize = 8;
+
+/// The index of the function constant that says [`summed`] adds a bias.
+const SUMMED_BIASED: usize = 340;
+
+/// Whether every buffer starts on 16 bytes, so that kernels may read eight values at once.
+pub fn aligned(buffers: &[&Buffer]) -> usize {
+    usize::from(
+        buffers
+            .iter()
+            .all(|buffer| view(buffer).offset().is_multiple_of(16)),
+    )
+}
+
+/// Rows of a tile of `rows`, and the power of two that its kernel is made for.
+pub fn tile(rows: usize) -> (usize, String) {
+    let tile = rows.clamp(1, ROWS);
+    (tile, tile.next_power_of_two().to_string())
+}
+
+/// Records `out = O(x · matrixᵀ + bias)` for `rows` rows of `x`: `matrix` is `[outputs, inputs]` of `W`, `x` of `T`, `out` of `O`, the
+/// bias `f32`, one an output; sums in `f32`, rounded once.
+///
+/// # Safety
+///
+/// The buffers must hold what they are for.
+#[expect(clippy::too_many_arguments, reason = "the operands of a product")]
+pub unsafe fn summed(
+    backend: &Backend,
+    batch: &mut Batch,
+    [w, t, o]: [Scalar; 3],
+    [inputs, outputs, rows]: [usize; 3],
+    matrix: View,
+    bias: Option<&Buffer>,
+    x: &Buffer,
+    out: &Buffer,
+) -> Result<()> {
+    if rows == 0 || outputs == 0 {
+        return Ok(());
+    }
+    // Kernels count a row's inputs, and one step of a product past them, in 31 bits.
+    constant(inputs + 256 * SUMMED)?;
+    let (tile, made) = tile(rows);
+    let chosen = Launch {
+        kernel: Kernel::new(
+            Family::Elementwise,
+            "summed",
+            &[w.to_string(), t.to_string(), o.to_string(), made],
+        )
+        .with_constants(&[(SUMMED_BIASED, bias.is_some())]),
+        grid: Grid::Groups([outputs, rows.div_ceil(tile), 1]),
+        group: [SUMMED * 32, 1, 1],
+    };
+    let aligned = usize::from(matrix.offset().is_multiple_of(16)) & aligned(&[x]);
+    let buffers = [
+        (matrix, Use::Read),
+        (view(x), Use::Read),
+        (view(out), Use::Write),
+    ];
+    let sizes = [inputs, outputs, rows, aligned].map(constant);
+    let [inputs, outputs, rows, aligned] = sizes;
+    let mut arguments = Arguments::in_order(buffers, [inputs?, outputs?, rows?, aligned?]);
+    if let Some(bias) = bias {
+        arguments = arguments.buffer(7, view(bias), Use::Read);
+    }
+    // SAFETY: as for this function.
+    unsafe { launch(backend, batch, &chosen, arguments) }
+}
+
+/// Records `out = T(x · matrixᵀ + bias)`, the `f32` bias added before the one rounding.
+#[expect(clippy::too_many_arguments, reason = "the operands of a product")]
+pub fn biased(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    matrix: &Matrix,
+    bias: &Buffer,
+    x: &Buffer,
+    out: &Buffer,
+) -> Result<()> {
+    let scalar = Scalar::new(dtype)?;
+    let [outputs, inputs] = matrix.shape();
+    let rows = TensorDesc::count_rows(dtype, inputs, x.byte_len())?;
+    TensorDesc::new(dtype, [rows, outputs]).check_bytes(out.byte_len())?;
+    TensorDesc::new(DType::F32, [outputs]).check_bytes(bias.byte_len())?;
+    match &matrix.0 {
+        Kind::Dense(dense) => {
+            // Dense weights give the same product with either arithmetic.
+            let _ = arithmetic;
+            if dense.shape.scalar != scalar {
+                return Err(Error::Unsupported(
+                    "activations of another type than the weights on Metal",
+                ));
+            }
+            let sizes = [inputs, outputs, rows];
+            // SAFETY: the sizes are checked, and the matrix holds its weights.
+            unsafe {
+                summed(
+                    backend,
+                    batch,
+                    [scalar; 3],
+                    sizes,
+                    dense.weight.clone(),
+                    Some(bias),
+                    x,
+                    out,
+                )
+            }
+        }
+        #[cfg(feature = "quant-mlx")]
+        Kind::Quantized(quantized) => {
+            let views = [view(bias), view(x), view(out)];
+            // SAFETY: the sizes are checked.
+            unsafe { affine::biased(backend, batch, dtype, arithmetic, quantized, views, rows) }
+        }
+    }
+}
+
 /// Records `launch`.
 ///
 /// # Safety
@@ -596,8 +719,16 @@ pub unsafe fn launch(
     let pipeline = backend.kernels.get(launch.kernel.clone())?;
     // SAFETY: as for this function.
     let dispatch = unsafe { Dispatch::new(pipeline, arguments, launch.grid, launch.group) }?;
-    batch.steps.push(Step::Run(Command::Dispatch(dispatch)));
+    record(backend, batch, dispatch.labelled(launch.kernel.template()));
     Ok(())
+}
+
+/// Records `dispatch`, in a command buffer of its own if launches are [apart](Backend::with_launches_apart).
+fn record(backend: &Backend, batch: &mut Batch, dispatch: Dispatch) {
+    batch.steps.push(Step::Run(Command::Dispatch(dispatch)));
+    if backend.apart {
+        batch.steps.push(Step::Cut);
+    }
 }
 
 /// Records a launch of a kernel with a thread per value of `grid`.
@@ -643,6 +774,55 @@ pub unsafe fn convert(
     let arguments = Arguments::in_order([(x, Use::Read), (out, Use::Write)], []);
     // SAFETY: the kernel uses one value of each buffer per thread.
     unsafe { values(backend, batch, kernel, [count, 1], arguments) }
+}
+
+/// The rows of `parts`, `width` values of `dtype` each, next to each other: the one part there is, two that follow each other in memory,
+/// or else a copy of all.
+///
+/// # Safety
+///
+/// Each view must hold its rows.
+#[cfg(feature = "attn")]
+pub unsafe fn together(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    width: usize,
+    parts: &[(View, usize)],
+) -> Result<View> {
+    let scalar = Scalar::new(dtype)?;
+    let parts: Vec<_> = parts.iter().filter(|(_, rows)| *rows > 0).collect();
+    match &parts[..] {
+        [(only, _)] => return Ok(only.clone()),
+        [(first, rows), (second, more)] => {
+            let [bytes, more] = [rows, more].map(|rows| rows * width * dtype.size_bytes());
+            if let Some(both) = first.joined(bytes, second, more) {
+                return Ok(both);
+            }
+        }
+        _ => {}
+    }
+    let total: usize = parts.iter().map(|(_, rows)| rows).sum();
+    let bytes = total * width * dtype.size_bytes();
+    let all = View::from(Arc::new(Allocation::new(backend, bytes)?));
+    let mut at = 0;
+    for (part, rows) in parts {
+        if *rows * width > 0 {
+            let to = all.clone().skip(dtype, at * width);
+            // SAFETY: both hold the rows.
+            unsafe {
+                convert(
+                    backend,
+                    batch,
+                    [scalar; 2],
+                    rows * width,
+                    [part.clone(), to],
+                )
+            }?;
+        }
+        at += rows;
+    }
+    Ok(all)
 }
 
 /// Records a copy of `count` values as another type, from those of `x` that start at the index that the first 32-bit word of `place`
@@ -740,6 +920,7 @@ pub unsafe fn embedding(
     }
     let checked = Arc::new(Allocation::new(backend, tokens.byte_len())?);
     let arguments = arguments(View::from(Arc::clone(&checked)), view(out), constant(cols)?);
+    let label = kernel.template();
     let pipeline = backend.kernels.get(kernel)?;
     // SAFETY: as for this function; the check comes first, and fails the batch unless every token is in range.
     let dispatch = unsafe { Dispatch::new(pipeline, arguments, grid, group) }?;
@@ -748,7 +929,7 @@ pub unsafe fn embedding(
         checked,
         rows,
     )));
-    batch.steps.push(Step::Run(Command::Dispatch(dispatch)));
+    record(backend, batch, dispatch.labelled(label));
     Ok(())
 }
 
@@ -968,6 +1149,22 @@ macro_rules! matrix_families {
             ) -> rheon_core::Result<()> {
                 <$format as $crate::base::Format>::check(matrix)?;
                 $crate::base::whole_product(self, batch, dtype, arithmetic, true, matrix, x, out)
+            }
+        }
+
+        impl rheon_layers_base::BiasedLinear<$format> for $crate::Backend {
+            fn matmul_biased(
+                &self,
+                batch: &mut $crate::Batch,
+                dtype: rheon_core::DType,
+                arithmetic: rheon_core::WeightArithmetic,
+                matrix: &$crate::base::Matrix,
+                bias: &$crate::Buffer,
+                x: &$crate::Buffer,
+                out: &mut $crate::Buffer,
+            ) -> rheon_core::Result<()> {
+                <$format as $crate::base::Format>::check(matrix)?;
+                $crate::base::biased(self, batch, dtype, arithmetic, matrix, bias, x, out)
             }
         }
 
@@ -1212,14 +1409,67 @@ impl RmsNorm for Backend {
         let rows = TensorDesc::count_rows(params.dtype, params.width, x.byte_len())?;
         params.rows(rows).check_bytes(out.byte_len())?;
         TensorDesc::new(DType::F32, [params.width]).check_bytes(weight.byte_len())?;
-        let arguments = Arguments::default()
-            .buffer(0, view(x), Use::Read)
-            .buffer(1, view(weight), Use::Read)
-            .buffer(2, view(out), Use::Write)
-            .constant(3, params.eps.to_ne_bytes())
-            .constant(4, constant(params.width)?.to_ne_bytes());
+        let arguments = norm_arguments(params, view(weight), 1, x, out)?;
         // SAFETY: `x` and `out` hold `rows` rows of `width` values, the weight holds one, and the kernel writes `out` alone.
         unsafe { launch(self, batch, &norm(scalar, params.width, rows), arguments) }
+    }
+}
+
+/// The arguments of a norm of `x` into `out`, with `groups` rows of `weight`.
+fn norm_arguments(
+    params: &NormParams,
+    weight: View,
+    groups: usize,
+    x: &Buffer,
+    out: &Buffer,
+) -> Result<Arguments> {
+    Ok(Arguments::default()
+        .buffer(0, view(x), Use::Read)
+        .buffer(1, weight, Use::Read)
+        .buffer(2, view(out), Use::Write)
+        .constant(3, params.eps.to_ne_bytes())
+        .constant(4, constant(params.width)?.to_ne_bytes())
+        .constant(5, constant(groups)?.to_ne_bytes()))
+}
+
+/// The index of the function constant that says a norm rounds once, and of the one that says it has no weight.
+const NORM_ONCE: [usize; 2] = [320, 321];
+
+impl RmsNormOnce for Backend {
+    fn rms_norm_once(
+        &self,
+        batch: &mut Batch,
+        params: &NormParams,
+        weight: Option<&Buffer>,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let scalar = Scalar::new(params.dtype)?;
+        let rows = TensorDesc::count_rows(params.dtype, params.width, x.byte_len())?;
+        params.rows(rows).check_bytes(out.byte_len())?;
+        let groups = match weight {
+            Some(weight) => {
+                let groups = TensorDesc::count_rows(DType::F32, params.width, weight.byte_len())?;
+                if groups == 0 || !rows.is_multiple_of(groups) {
+                    return Err(Error::Shape(format!("{rows} rows of {groups} groups")));
+                }
+                groups
+            }
+            None => 1,
+        };
+        if rows == 0 {
+            return Ok(());
+        }
+        let [once, unweighted] = NORM_ONCE;
+        let mut launched = norm(scalar, params.width, rows);
+        launched.kernel = launched
+            .kernel
+            .with_constants(&[(once, true), (unweighted, weight.is_none())]);
+        // An unweighted norm reads no weight; it binds `x` in its place.
+        let arguments = norm_arguments(params, view(weight.unwrap_or(x)), groups, x, out)?;
+        // SAFETY: `x` and `out` hold `rows` rows of `width` values, the weight `groups` rows that divide them, or isn't read, and the
+        // kernel writes `out` alone.
+        unsafe { launch(self, batch, &launched, arguments) }
     }
 }
 

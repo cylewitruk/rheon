@@ -67,6 +67,11 @@ pub enum Command {
 }
 
 impl Command {
+    /// The name of the kernel it launches, if it is a launch.
+    fn launched(&self) -> Option<&'static str> {
+        self.dispatch().map(Dispatch::label)
+    }
+
     /// The launch, if it is one.
     const fn dispatch(&self) -> Option<&Dispatch> {
         match self {
@@ -268,6 +273,8 @@ pub struct Ran {
     /// The waits that it was committed after, by their place among the batch's waits ([`Batch::waits`]): those that hadn't
     /// succeeded when the batch reached them. None for a part that didn't wait.
     pub waited: Vec<usize>,
+    /// The kernels it launched, in order.
+    pub launches: Vec<&'static str>,
 }
 
 /// Now, in seconds of the clock that Metal's GPU times are on.
@@ -448,12 +455,18 @@ impl Parts<Command> for Encoding<'_> {
             commands,
             wanted,
             mut held,
-            _part,
+            _part: part,
         } = encoded;
         held.grants = wanted.grant();
         let (signal, done) = Signal::new();
         let waited = mem::take(&mut self.waited);
-        let times = (self.worker.times.clone()).map(|times| (times, self.id, host_time(), waited));
+        let times = (self.worker.times.clone()).map(|times| Noting {
+            times,
+            id: self.id,
+            committed: host_time(),
+            waited,
+            launches: part.iter().filter_map(Command::launched).collect(),
+        });
         let at = self.committed;
         self.committed += 1;
         autoreleasepool(|_| {
@@ -507,11 +520,21 @@ impl Held {
     }
 }
 
+/// What is noted of a command buffer of a timed queue, once it has completed: where it goes, and [`Ran`]'s fields but the GPU's
+/// times.
+struct Noting {
+    times: Times,
+    id: BatchId,
+    committed: f64,
+    waited: Vec<usize>,
+    launches: Vec<&'static str>,
+}
+
 /// When `commands` complete: ends their access, resolves `signal`, and drops the share in the batch, in that order.
 fn on_completed(
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
     held: Held,
-    times: Option<(Times, BatchId, f64, Vec<usize>)>,
+    times: Option<Noting>,
     signal: Signal,
     (owner, at): (Owner<Pins>, usize),
 ) {
@@ -527,12 +550,20 @@ fn on_completed(
                 // SAFETY: Metal passes the command buffer that completed.
                 let commands = unsafe { commands.as_ref() };
                 let outcome = outcome(commands).and_then(|()| flagged.map_err(Arc::new));
-                if let Some((times, id, committed, waited)) = times {
+                if let Some(Noting {
+                    times,
+                    id,
+                    committed,
+                    waited,
+                    launches,
+                }) = times
+                {
                     let gpu = outcome.is_ok().then(|| ran(commands)).flatten();
                     lock(&times).entry(id).or_default().push(Ran {
                         committed,
                         gpu,
                         waited,
+                        launches,
                     });
                 }
                 outcome

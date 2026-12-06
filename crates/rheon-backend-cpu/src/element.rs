@@ -60,9 +60,22 @@ impl Element {
     }
 
     fn decode(self, bytes: &[u8]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(bytes.len() / self.dtype().size_bytes());
+        self.extend(bytes, &mut out);
+        out
+    }
+
+    /// Appends the values in `bytes` to `out`.
+    pub fn extend(self, bytes: &[u8], out: &mut Vec<f32>) {
         match self {
-            Self::F32 => decode(bytes, f32::from_le_bytes),
-            Self::Bf16 => decode(bytes, |b| bf16::from_le_bytes(b).to_f32()),
+            Self::F32 => out.extend(bytes.as_chunks().0.iter().map(|&b| f32::from_le_bytes(b))),
+            Self::Bf16 => out.extend(
+                bytes
+                    .as_chunks()
+                    .0
+                    .iter()
+                    .map(|&b| bf16::from_le_bytes(b).to_f32()),
+            ),
         }
     }
 

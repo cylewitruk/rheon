@@ -1,0 +1,71 @@
+# Rows of tables read from shards past the system's cache: made-up shards in the layout of plan 28's open checkpoint, swept over
+# working sets, and the checkpoint's own (`case.1`; set `with.tables.dir` to its folder). Made-up shards are kept in
+# `with.tables.folder`.
+#
+#     cargo build --release --manifest-path bench/Cargo.toml
+#     cargo run --release -p rheon-bench -- run bench/table.toml --to <folder>
+#
+# It uses the disk. Nothing else should.
+
+compare = [
+  ["reads-256-1", "reads-256-4"], ["reads-256-1", "reads-256-16"],
+  ["reads-256-16", "reads-4096-16"], ["reads-256-16", "reads-16384-16"],
+]
+
+[engine.reads-256-1]
+command = ["bench/target/release/engine", "reads", "256", "1"]
+
+[engine.reads-256-4]
+command = ["bench/target/release/engine", "reads", "256", "4"]
+
+[engine.reads-256-16]
+command = ["bench/target/release/engine", "reads", "256", "16"]
+
+[engine.reads-4096-16]
+command = ["bench/target/release/engine", "reads", "4096", "16"]
+
+[engine.reads-16384-16]
+command = ["bench/target/release/engine", "reads", "16384", "16"]
+
+[kind.table-rows]
+generate = ["bench/target/release/parts", "generate"]
+check = ["bench/target/release/parts", "check", "0"]
+
+[run]
+blocks = 6
+settle_ms = 500
+timeout_s = 3600
+
+[[case]]
+name = "made-up"
+kind = "table-rows"
+samples = { warm_up = 20, timed = 100, gap_us = 0 }
+
+[case.with]
+tables = { source = "made_up", tables = 16, table_rows = 1000000, row_bytes = 256, count = 128, divisible = 128, seed = 1, folder = "bench-shards" }
+token_rows = 1
+seed = 1
+
+[case.sweep]
+"with.tables.table_rows" = [62500, 1000000, 4000000]
+"with.token_rows" = [1, 4, 512]
+
+[[case]]
+name = "checkpoint"
+kind = "table-rows"
+samples = { warm_up = 20, timed = 100, gap_us = 0 }
+
+[case.with]
+token_rows = 1
+seed = 1
+
+[case.with.tables]
+source = "checkpoint"
+dir = "checkpoint"
+tensor = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{}.weight"
+count = 128
+sizes = "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes"
+offsets = "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets"
+
+[case.sweep]
+"with.token_rows" = [1, 4, 512]

@@ -59,6 +59,78 @@ template <int N>
   }
 }
 
+// A softmax over a row's logits, in `float`, its best `top` scores (NaN last, the lower of equals first), and their weights: divided by
+// their sum (from the first, in pick order) plus `epsilon` if `normalize`, times `scale`, rounded to `To`. A threadgroup of one SIMD
+// group per row; lane `l` looks at experts `l`, `l + 32`, and so on.
+template <typename T, typename To>
+[[kernel]] void route_softmax(
+    const device T* logits [[buffer(0)]],
+    device uint* out [[buffer(1)]],
+    const constant int& experts [[buffer(2)]],
+    const constant int& top [[buffer(3)]],
+    const constant int& normalize [[buffer(4)]],
+    const constant float& epsilon [[buffer(5)]],
+    const constant float& scale [[buffer(6)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  logits += size_t(row) * experts;
+  device uint* ids = out + size_t(row) * 2 * top;
+  device float* weights = (device float*)(ids + top);
+
+  // The largest logit, NaN ignored, as the host's fold does; then the sum of each one's exp.
+  float most = -INFINITY;
+  for (uint e = lane; e < uint(experts); e += 32) {
+    most = fmax(most, float(logits[e]));
+  }
+  most = simd_max(most);
+  float sum = 0;
+  for (uint e = lane; e < uint(experts); e += 32) {
+    sum += metal::precise::exp(float(logits[e]) - most);
+  }
+  sum = lanes_sum(sum);
+
+  const uint none = UINT_MAX;
+  float last = 0;
+  uint last_id = none;
+  for (int k = 0; k < top; k++) {
+    float value = 0;
+    uint id = none;
+    for (uint other = lane; other < uint(experts); other += 32) {
+      const float score = metal::precise::divide(metal::precise::exp(float(logits[other]) - most), sum);
+      const bool after = last_id == none || before(last, last_id, score, other);
+      if (after && (id == none || before(score, other, value, id))) {
+        value = score;
+        id = other;
+      }
+    }
+    for (ushort apart = 1; apart < 32; apart *= 2) {
+      const float value_there = simd_shuffle_xor(value, apart);
+      const uint id_there = simd_shuffle_xor(id, apart);
+      if (id_there != none && (id == none || before(value_there, id_there, value, id))) {
+        value = value_there;
+        id = id_there;
+      }
+    }
+    last = value;
+    last_id = id;
+    if (lane == 0) {
+      ids[k] = id;
+      weights[k] = value;
+    }
+  }
+  if (lane == 0) {
+    float total = weights[0];
+    for (int k = 1; k < top; k++) {
+      total = total + weights[k];
+    }
+    total = total + epsilon;
+    for (int k = 0; k < top; k++) {
+      const float weight = normalize ? metal::precise::divide(weights[k], total) : weights[k];
+      weights[k] = float(To(weight * scale));
+    }
+  }
+}
+
 // Adds a pick: the product and the sum are rounded.
 template <typename T>
 inline T add_pick(T sum, float weight, float value) {

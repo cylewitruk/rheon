@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 mod attend;
+mod index;
 mod rotate;
 pub mod sources;
 
@@ -39,8 +40,11 @@ use rheon_layers_base::Linear;
 pub use rheon_core::CacheRows;
 
 pub use attend::{
-    Attend, AttendParams, Combine, Combining, HeadWidths, KeyedRows, ScoreStep, Sink, Softmax,
-    check_attend,
+    Attend, AttendParams, AttendPicked, Combine, Combining, HeadWidths, KeyedRows, ScoreStep, Sink,
+    Softmax, UNPICKED, check_attend, check_attend_picked,
+};
+pub use index::{
+    BlockOrder, PickBlocks, PoolKeys, PooledRows, best_blocks, check_pick_blocks, check_pool_keys,
 };
 pub use rotate::{Frequencies, Rotate, RotateParams, Scaling, Span, check_rotate};
 pub use sources::Sources;
@@ -112,6 +116,33 @@ impl PooledIndex {
     /// What [`Profile::Replay`] scales head weights by, `(heads · dim)^-1/2`, before it is rounded to `T`.
     pub fn scale(&self) -> f32 {
         reciprocal_root(&[self.heads, self.dim])
+    }
+
+    /// Whether the sizes fit each other and `usize`: nothing is empty, `topk` is a number of blocks, and a block's keys, a row's heads
+    /// and a row of [`picks`](Self::picks) are sizes.
+    pub fn check(&self) -> Result<()> {
+        let empty = self.block == 0 || self.dim == 0 || self.heads == 0;
+        let sized = self.block.checked_mul(self.dim).is_some()
+            && self.heads.checked_mul(self.dim).is_some()
+            && self
+                .topk
+                .checked_add(self.block.saturating_sub(1))
+                .is_some();
+        if !empty && sized && self.topk.is_multiple_of(self.block) {
+            Ok(())
+        } else {
+            Err(Error::Shape(format!("an index of {self:?}")))
+        }
+    }
+
+    /// Places a row reads at most: `topk`, and those of its unfinished block if it reads them.
+    pub const fn picks(&self) -> usize {
+        self.topk
+            + if self.tail {
+                self.block.saturating_sub(1)
+            } else {
+                0
+            }
     }
 
     /// Blocks that positions `start..start + rows` complete.

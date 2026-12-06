@@ -22,8 +22,8 @@ use rheon_core::{
     sequence::Cut,
 };
 use rheon_decoder::{
-    Decoder, Gated, GatedWeights, Layout, Loaded, Model, Part, Routed, Scaled, ScaledParams,
-    ScaledWeights, StateOf, Table, TableParams, TableWeights, Work,
+    Decoder, Gated, GatedWeights, KeptOf, Layout, Loaded, Model, NoTokens, Part, Routed, Scaled,
+    ScaledParams, ScaledWeights, Table, TableParams, TableWeights, Work,
 };
 use rheon_experts::{Resident, SourceReader, Stacked, Stacks};
 use rheon_layers_base::Linear;
@@ -52,8 +52,10 @@ impl Model for Block {
     type Quant = Dense;
     type Mixer = Attention;
     type Feed = Scaled<Gated>;
+    type Tokens = NoTokens;
     type Shortcut = Plain;
     type Ends = Table;
+    type Join = rheon_decoder::NoDraft;
 
     fn layout((): &()) -> Result<Layout> {
         Ok(vec![Work::Experts(0, Some(()))])
@@ -86,7 +88,7 @@ impl RunsExperts<Backend, Experts> for Counted {
 }
 type Route = Parted<Softmax, Best, OfScores>;
 type Toy = Decoder<Block, Backend, Routed<Backend, Experts, Route, Resident<Backend>>>;
-type Seq = Sequence<States<Backend, StateOf<Block, Backend>>, Backend>;
+type Seq = Sequence<States<Backend, KeptOf<Block, Backend>>, Backend>;
 
 /// Tensors in memory.
 struct Source(HashMap<String, (TensorDesc, Vec<u8>)>);
@@ -245,9 +247,9 @@ fn toy_of(f: &Fixture, experts: Routed<Backend, Experts, Route, Resident<Backend
         states: Vec::new(),
         parts: vec![Part {
             work: Work::Experts(0, Some((params, shared))),
-            shortcut: PlainWeights {
+            shortcut: Some(PlainWeights {
                 norm: f.f32s("decoder.norm"),
-            },
+            }),
         }],
         shortcut: PlainParams {
             dtype: T,
@@ -255,7 +257,7 @@ fn toy_of(f: &Fixture, experts: Routed<Backend, Experts, Route, Resident<Backend
             norm_eps: 1e-6,
             rounding: NormRounding::Once,
         },
-        norm: f.f32s("decoder.final"),
+        last: f.f32s("decoder.final"),
         ends: (
             TableParams {
                 dtype: T,
@@ -266,6 +268,7 @@ fn toy_of(f: &Fixture, experts: Routed<Backend, Experts, Route, Resident<Backend
                 head: Arc::new(f.matrix("decoder.head")),
             },
         ),
+        draft: None,
     };
     Decoder::with_experts(Arc::new(Backend::new()), (), model, experts)
 }

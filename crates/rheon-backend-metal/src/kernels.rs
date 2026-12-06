@@ -498,6 +498,9 @@ pub enum Family {
     /// rheon's attention.
     #[cfg_attr(not(feature = "attn"), allow(dead_code))]
     Attn,
+    /// rheon's reading of keys and values, by places or by picks.
+    #[cfg_attr(not(feature = "attn"), allow(dead_code))]
+    Attend,
     /// rheon's residuals.
     #[cfg_attr(not(feature = "residual"), allow(dead_code))]
     Residual,
@@ -518,6 +521,7 @@ impl Family {
             | Self::Ffn
             | Self::Moe
             | Self::Attn
+            | Self::Attend
             | Self::Residual
             | Self::Awake
             | Self::Fused
@@ -566,6 +570,7 @@ impl Family {
             Self::Fused => own!("fused"),
             Self::Ssm => own!("ssm"),
             Self::Attn => own!("attn"),
+            Self::Attend => own!("attend"),
             Self::Picked => include_str!("../kernels/picked.metal"),
             Self::Quantized
             | Self::SplitSum
@@ -590,8 +595,11 @@ impl Family {
             | Self::Matrix
             | Self::Softmax
             | Self::Attn
+            | Self::Attend
+            | Self::Residual
+            | Self::Elementwise
             | Self::Ssm => true,
-            Self::Elementwise | Self::Ffn | Self::Residual | Self::Awake => false,
+            Self::Ffn | Self::Awake => false,
         }
     }
 }
@@ -615,6 +623,11 @@ impl Kernel {
             arguments: arguments.join(", "),
             constants: Vec::new(),
         }
+    }
+
+    /// The template's name.
+    pub const fn template(&self) -> &'static str {
+        self.template
     }
 
     /// Whether it finds matrices by their addresses.

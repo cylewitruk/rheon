@@ -11,12 +11,13 @@ use rheon_core::{
     lower::Arch,
 };
 use rheon_decoder::{
-    Decoder, Gated, Layout, Loaded, Model, Part, StateOf, Table, TableParams, TableWeights, Work,
+    Decoder, Gated, KeptOf, Layout, Loaded, Model, NoTokens, Part, Table, TableParams,
+    TableWeights, Work,
 };
 use rheon_layers_attn::{AttendParams, Softmax, sources::All};
 use rheon_layers_base::{Linear, Product};
 use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
-use rheon_layers_ssm::{GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights};
+use rheon_layers_ssm::{GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights, OutputGate};
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Either, GatedDelta, GatedDeltaLayer, Grouped,
     GroupedWeights, NoNorms, NoRotation, Or,
@@ -37,8 +38,10 @@ impl Model for Deltas {
     type Quant = Dense;
     type Mixer = Either<GatedDelta, Full>;
     type Feed = Gated;
+    type Tokens = NoTokens;
     type Shortcut = Plain;
     type Ends = Table;
+    type Join = rheon_decoder::NoDraft;
 
     fn layout(layers: &u16) -> Result<Layout> {
         let used = |state| StateUse {
@@ -50,7 +53,7 @@ impl Model for Deltas {
 }
 
 type Toy = Decoder<Deltas, Backend>;
-type Seq = Sequence<States<Backend, StateOf<Deltas, Backend>>, Backend>;
+type Seq = Sequence<States<Backend, KeptOf<Deltas, Backend>>, Backend>;
 
 const ATTEND: AttendParams = AttendParams {
     dtype: T,
@@ -71,6 +74,7 @@ const LAYER: GatedDeltaLayer = GatedDeltaLayer {
         value_dim: 4,
         taps: 3,
         norm_eps: 1e-6,
+        gate: OutputGate::Silu,
     },
     arithmetic: GatedDeltaArithmetic {
         profile: rheon_core::Profile::Native,
@@ -140,10 +144,11 @@ fn toy(layers: u16) -> Toy {
         let params = AttentionParams {
             hidden: HIDDEN,
             attend: ATTEND,
-            sources: (),
+            reading: (),
             combine: (),
             norms: (),
             rotation: (),
+            shift: 0,
         };
         let weights = AttentionWeights {
             keys: GroupedWeights {
@@ -151,6 +156,7 @@ fn toy(layers: u16) -> Toy {
                 keyed: Some([product(seed + 1), product(seed + 2)]),
                 output: product(seed + 3),
             },
+            reading: (),
             combine: (),
             norms: (),
             rotation: (),
@@ -159,7 +165,7 @@ fn toy(layers: u16) -> Toy {
     };
     let parts = (0..layers).map(|l| Part {
         work: work(l),
-        shortcut: PlainWeights { norm: ones() },
+        shortcut: Some(PlainWeights { norm: ones() }),
     });
     let state = |l: u16| {
         if l.is_multiple_of(2) {
@@ -178,7 +184,7 @@ fn toy(layers: u16) -> Toy {
             norm_eps: 1e-6,
             rounding: NormRounding::Once,
         },
-        norm: ones(),
+        last: ones(),
         ends: (
             TableParams {
                 dtype: T,
@@ -189,6 +195,7 @@ fn toy(layers: u16) -> Toy {
                 embedding,
             },
         ),
+        draft: None,
     };
     Decoder::new(Arc::new(Backend::new()), layers, model).unwrap()
 }

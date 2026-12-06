@@ -5,14 +5,18 @@
 #![forbid(unsafe_code)]
 
 mod decoder;
+mod draft;
 mod ends;
 mod experts;
 mod feed;
+mod tokens;
 
-pub use decoder::{Decoder, Loaded, Part, StateOf, WorkOf};
+pub use decoder::{Decoder, KeptOf, Loaded, LoadedDraft, Part, StateOf, WorkOf};
+pub use draft::{DraftJoin, DraftLayout, NoDraft, StreamJoin, StreamJoinParams, StreamJoinWeights};
 pub use ends::{Copied, Ends, Picking, Table, TableParams, TableWeights, Whole};
 pub use experts::{ExpertPart, NoExperts, Routed};
 pub use feed::{Feed, Gated, GatedWeights, Scaled, ScaledParams, ScaledWeights};
+pub use tokens::{Holds, NGrams, NGramsParams, NGramsWeights, Never, NoTokens, Tables, TokenPart};
 
 use rheon_core::{QuantFormat, Result, ir::StateUse};
 use rheon_layers_residual::ResidualKind;
@@ -28,18 +32,35 @@ pub trait Model: Send + Sync + 'static {
     type Mixer: 'static;
     /// What else a layer does: a [`Feed`].
     type Feed: 'static;
+    /// What adds to the streams from the step's tokens: a [`TokenPart`], or [`NoTokens`].
+    type Tokens: 'static;
     /// How a part's output joins the stream.
     type Shortcut: ResidualKind;
     /// From tokens to the first stream, and from the last to scores: an [`Ends`].
     type Ends: 'static;
+    /// How the layer that guesses joins the trunk's rows and the tokens after them: a [`DraftJoin`], or [`NoDraft`].
+    type Join: 'static;
 
     /// What a model with these settings is made of, in order.
     fn layout(config: &Self::Config) -> Result<Layout>;
+
+    /// The layer that guesses, if these settings ask for one. By default, none.
+    fn draft(config: &Self::Config) -> Result<Option<DraftLayout>> {
+        let _ = config;
+        Ok(None)
+    }
 
     /// Tokens that end a reply. By default, none.
     fn ends(config: &Self::Config) -> &[u32] {
         let _ = config;
         &[]
+    }
+
+    /// Whether the [`Tokens`](Work::Tokens) part `part` reads rows of its tables that the host gathers, as tables kept on disk are:
+    /// then its ids are made in a stage of their own first, and the step is cut after it and before the part. By default, no part.
+    fn rows_from_host(config: &Self::Config, part: u16) -> bool {
+        let _ = (config, part);
+        false
     }
 }
 
@@ -48,11 +69,14 @@ pub type Layout = Vec<Work<StateUse, ()>>;
 
 /// What a part does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Work<M, F> {
+pub enum Work<M, F, U = M> {
     /// It reads the past.
     Mixer(M),
     /// It doesn't.
     Feed(F),
     /// The routed experts of layer `0`, and a feed beside them on the same input, if it has one, whose output is added to theirs.
     Experts(u16, Option<F>),
+    /// It adds to the streams what it makes of the step's tokens and a state, between the parts before and after it, without joining
+    /// them itself.
+    Tokens(U),
 }

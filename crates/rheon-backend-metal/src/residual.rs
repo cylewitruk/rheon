@@ -1,7 +1,7 @@
 //! Residuals.
 
 use rheon_core::{Batch as _, DType, Error, Result, TensorDesc, backend::Backend as _, ir::Mix};
-use rheon_layers_base::{Add as _, NormParams, RmsNorm as _};
+use rheon_layers_base::{Add as _, NormParams, RmsNorm as _, RmsNormOnce as _};
 use rheon_layers_residual::{
     ExactResidual, HyperConnections, HyperParams, HyperWeights, NormRounding, Plain, PlainParams,
     PlainWeights, Residual, Streams, check_enter, check_exit, check_merge, check_start,
@@ -19,7 +19,7 @@ use crate::{
 const OWN: usize = 16;
 
 /// Records the first streams.
-fn start(
+pub fn start(
     backend: &Backend,
     batch: &mut Batch,
     params: &impl Streams,
@@ -88,15 +88,15 @@ impl Residual<Plain> for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         check_merge(params, norm, streams, out)?;
-        if params.rounding == NormRounding::Once {
-            return Err(Error::Unsupported("norms that round once"));
-        }
         let norms = NormParams {
             dtype: params.dtype,
             width: params.hidden,
             eps: params.norm_eps,
         };
-        self.rms_norm(batch, &norms, norm, streams, out)
+        match params.rounding {
+            NormRounding::Twice => self.rms_norm(batch, &norms, norm, streams, out),
+            NormRounding::Once => self.rms_norm_once(batch, &norms, Some(norm), streams, out),
+        }
     }
 }
 

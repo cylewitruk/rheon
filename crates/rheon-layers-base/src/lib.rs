@@ -10,8 +10,8 @@ pub mod load;
 pub use load::Loader;
 
 use rheon_core::{
-    Backend, CacheRows, DType, DeviceBuffer as _, QuantFormat, Result, SequenceState, TensorDesc,
-    WeightArithmetic,
+    Backend, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result, SequenceState,
+    TensorDesc, WeightArithmetic,
     ir::{Block, Bound, Stage},
     lower::{Lower, LowerCx},
 };
@@ -276,9 +276,51 @@ pub enum NormRounding {
     Once,
 }
 
+/// One sequence's part of a step, and a tensor of a fixed size that it keeps after its last row, such as a window of the rows before.
+#[derive(Debug)]
+pub struct KeptTensor<'a, B: Backend> {
+    /// Place of its first row.
+    pub start: usize,
+    /// Its rows.
+    pub rows: usize,
+    /// The tensor before the step, in slot `slot` of the buffer.
+    pub kept: &'a B::Buffer,
+    /// Which slot of `kept` it is in. A step that wrote [one for every row](Self::every_row) leaves several.
+    pub slot: usize,
+    /// The tensor after the step: in slot `r`, after row `r`, if `every_row`; else in slot 0, after the last.
+    pub next: &'a mut B::Buffer,
+    /// Whether the step writes it after every row, so that any first part of the rows can be kept.
+    pub every_row: bool,
+}
+
+impl<B: Backend> KeptTensor<'_, B> {
+    /// Slots that the step writes.
+    pub const fn slots(&self) -> usize {
+        if self.every_row { self.rows } else { 1 }
+    }
+
+    /// Checks that `kept` holds slot `slot` and `next` all the step's slots of a tensor `bytes` long, which may be none.
+    pub fn check(&self, bytes: usize) -> Result<()> {
+        let held = self.kept.byte_len().checked_div(bytes);
+        let wrote = self.slots().checked_mul(bytes);
+        let kept = bytes == 0 || held.is_some_and(|held| self.slot < held);
+        if !kept || wrote != Some(self.next.byte_len()) {
+            return Err(Error::Shape(format!(
+                "slot {} of {} and {} slots of {bytes} bytes for {} rows",
+                self.slot,
+                self.kept.byte_len(),
+                self.next.byte_len(),
+                self.rows
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Root-mean-square normalization that rounds once, and may have no weight.
 pub trait RmsNormOnce: Backend {
-    /// Encodes `T(x / sqrt(mean(x²) + eps) · weight)` for each row of `x`. `weight` is `f32`.
+    /// Encodes `T(x / sqrt(mean(x²) + eps) · weight)` for each row of `x`. `weight` is `f32`: one row, or `k` rows, of which row `i`
+    /// of `x` takes row `i % k`, as groups of a wider row each have their own; `x` has a multiple of `k` rows.
     fn rms_norm_once(
         &self,
         batch: &mut Self::Batch,

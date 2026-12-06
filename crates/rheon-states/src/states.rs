@@ -26,6 +26,7 @@ pub struct StatesCheckpoint<B: Backend, S: State<B>> {
 /// A step's uncommitted work.
 pub struct Pending<B: Backend, S: State<B>> {
     at: Place,
+    params: Arc<[S::Params]>,
     steps: Vec<S::Step>,
 }
 
@@ -75,6 +76,7 @@ impl<B: Backend, S: State<B>> States<B, S> {
         let steps = states.map(|(p, kept)| stage(&self.backend, p, kept, at));
         Ok(Pending {
             at,
+            params: Arc::clone(&self.params),
             steps: steps.collect::<Result<_>>()?,
         })
     }
@@ -173,8 +175,16 @@ impl<B: Backend, S: State<B>> SequenceState for States<B, S> {
         })
     }
 
-    fn settled(step: &Self::Pending, _: usize) -> bool {
-        !step.buffers().any(B::Buffer::in_use)
+    fn accepts(step: &Self::Pending, accepted: usize) -> bool {
+        let mut all = step.params.iter().zip(&step.steps);
+        all.all(|(p, own)| S::accepts(p, own, step.at, accepted))
+    }
+
+    fn settled(step: &Self::Pending, accepted: usize) -> bool {
+        // Nothing is published of a step that keeps no rows, whatever it decided.
+        let mut all = step.params.iter().zip(&step.steps);
+        let recorded = accepted == 0 || all.all(|(p, own)| S::recorded(p, own, step.at, accepted));
+        recorded && !step.buffers().any(B::Buffer::in_use)
     }
 
     fn buffers(step: &Self::Pending) -> Vec<BufferId> {
@@ -182,7 +192,7 @@ impl<B: Backend, S: State<B>> SequenceState for States<B, S> {
     }
 
     fn publish(&mut self, step: Self::Pending, accepted: usize) -> Commit {
-        let Pending { at, steps } = step;
+        let Pending { at, steps, .. } = step;
         if accepted == 0 {
             return Commit::Truncated;
         }
@@ -194,7 +204,7 @@ impl<B: Backend, S: State<B>> SequenceState for States<B, S> {
         let kept = mem::take(&mut self.kept);
         let all = self.params.iter().zip(kept).zip(steps);
         self.kept = all
-            .map(|((p, kept), step)| S::kept(p, kept, step, at, accepted))
+            .map(|((p, kept), step)| S::kept(&self.backend, p, kept, step, at, accepted))
             .collect();
         self.position += accepted;
         Commit::Truncated

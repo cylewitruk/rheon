@@ -1,0 +1,462 @@
+//! Rows of a table stored in shards: one matrix, its rows split over 2-D tensors of a checkpoint's files, read by many threads past
+//! the system's cache, a window around each row, and the popular ones kept in memory.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+    fs::File,
+    os::unix::fs::FileExt as _,
+    panic::{self, AssertUnwindSafe},
+    path::Path,
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+};
+
+use rheon_core::{DType, Error, Result};
+use rheon_weights_safetensors::Places;
+
+use crate::skip_cache;
+
+/// The most bytes that a reader keeps for its windows.
+const MOST_SCRATCH: usize = 1 << 30;
+
+/// How a [`TableRows`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reading {
+    /// Bytes read around each row, aligned to its file; a row alone if no more than its bytes.
+    pub window: usize,
+    /// Threads that read.
+    pub threads: usize,
+    /// Bytes of rows kept in memory, the least recently used dropped first.
+    pub budget: usize,
+}
+
+/// One table's rows, from its shards. Its cache is its own, so one store is one table of one checkpoint. Clones share it.
+#[derive(Clone)]
+pub struct TableRows(Arc<Inner>);
+
+struct Inner {
+    shared: Arc<Shared>,
+    workers: Vec<mpsc::Sender<Arc<Job>>>,
+    cache: Mutex<Cache>,
+    /// Rows asked for that were in memory, and that weren't.
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+/// What the readers share: the files, where each shard's rows are, and how much to read.
+struct Shared {
+    files: Box<[Shard]>,
+    /// Each shard's file, where its rows start there, and the matrix's row after its last.
+    shards: Box<[(usize, u64, u64)]>,
+    dtype: DType,
+    width: usize,
+    row_bytes: usize,
+    window: u64,
+    /// Bytes read.
+    read: AtomicU64,
+}
+
+/// A file, and its length.
+struct Shard {
+    file: File,
+    len: u64,
+}
+
+impl fmt::Debug for TableRows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TableRows")
+            .field("rows", &self.rows())
+            .field("row_bytes", &self.0.shared.row_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TableRows {
+    /// The table whose rows are the tensors `shards` of the checkpoint in `dir`, in that order: 2-D, of one type and width, of rows of
+    /// some bytes, their rows as many as each has.
+    pub fn open(dir: &Path, shards: &[String], reading: Reading) -> Result<Self> {
+        let (places, files) = Places::open(dir)?;
+        let mut kind = None;
+        let mut table = Vec::with_capacity(shards.len());
+        let mut end = 0_u64;
+        for name in shards {
+            let place = places
+                .get(name)
+                .ok_or_else(|| Error::InvalidConfig(format!("no {name} in {}", dir.display())))?;
+            let &[rows, width] = place.desc.shape.as_slice() else {
+                return Err(Error::Shape(format!(
+                    "{name} is {:?}, not rows",
+                    place.desc
+                )));
+            };
+            let this = (place.desc.dtype, width);
+            if *kind.get_or_insert(this) != this {
+                return Err(Error::Shape(format!(
+                    "{name} is {:?}, unlike the shards before",
+                    place.desc
+                )));
+            }
+            let rows = u64::try_from(rows).ok();
+            end = rows
+                .and_then(|rows| end.checked_add(rows))
+                .ok_or_else(|| Error::Shape("rows past 2^64".into()))?;
+            table.push((place.file, place.range.start, end));
+        }
+        let (dtype, width) =
+            kind.ok_or_else(|| Error::InvalidConfig("a table of no shards".into()))?;
+        let row_bytes = width
+            .checked_mul(dtype.size_bytes())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| Error::Shape(format!("rows of {width} values of {dtype:?}")))?;
+        // A reader's scratch holds a window, or a row, and the part of another that it may reach.
+        let scratch = (reading.window.max(row_bytes).checked_mul(2))
+            .filter(|&n| n <= MOST_SCRATCH)
+            .ok_or_else(|| Error::InvalidConfig(format!("windows of {} bytes", reading.window)))?;
+        let files = files
+            .into_iter()
+            .map(|file| {
+                skip_cache(&file)?;
+                let len = file.metadata()?.len();
+                Ok(Shard { file, len })
+            })
+            .collect::<Result<_>>()?;
+        let shared = Arc::new(Shared {
+            files,
+            shards: table.into(),
+            dtype,
+            width,
+            row_bytes,
+            window: reading.window as u64,
+            read: AtomicU64::new(0),
+        });
+        let workers = (0..reading.threads.max(1))
+            .map(|_| {
+                let (tx, rx) = mpsc::channel::<Arc<Job>>();
+                let shared = Arc::clone(&shared);
+                thread::spawn(move || {
+                    let mut buffer = vec![0; scratch];
+                    for job in rx {
+                        // Whatever happens, the job hears that this reader is done with it, and the reader goes on to the next.
+                        let done = Done(&job);
+                        let worked = panic::catch_unwind(AssertUnwindSafe(|| {
+                            job.work(&shared, &mut buffer);
+                        }));
+                        if worked.is_err() {
+                            let mut failed =
+                                job.failed.lock().unwrap_or_else(PoisonError::into_inner);
+                            failed.get_or_insert_with(|| {
+                                Error::Backend("a reader of table rows failed".into())
+                            });
+                        }
+                        drop(done);
+                    }
+                });
+                tx
+            })
+            .collect();
+        Ok(Self(Arc::new(Inner {
+            shared,
+            workers,
+            cache: Mutex::new(Cache::new(reading.budget)),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        })))
+    }
+
+    /// Rows of the table.
+    pub fn rows(&self) -> u64 {
+        self.0.shared.shards.last().map_or(0, |&(_, _, end)| end)
+    }
+
+    /// The type of its values, and how many a row has.
+    pub fn values(&self) -> (DType, usize) {
+        (self.0.shared.dtype, self.0.shared.width)
+    }
+
+    /// Bytes of a row.
+    pub fn row_bytes(&self) -> usize {
+        self.0.shared.row_bytes
+    }
+
+    /// Bytes read from the files so far.
+    pub fn bytes_read(&self) -> u64 {
+        self.0.shared.read.load(Ordering::Relaxed)
+    }
+
+    /// Rows asked for so far that were in memory, and that weren't, each counted once a gather.
+    pub fn hits(&self) -> [u64; 2] {
+        [&self.0.hits, &self.0.misses].map(|n| n.load(Ordering::Relaxed))
+    }
+
+    /// Starts reading rows `ids`, of which [`Gather::finish`] then gives the bytes, one after another. Rows in memory aren't read, nor
+    /// a row twice. Fails if a row isn't the table's.
+    pub fn gather(&self, ids: &[u64]) -> Result<Gather> {
+        if let Some(&past) = ids.iter().find(|&&id| id >= self.rows()) {
+            return Err(Error::Shape(format!("row {past} of {}", self.rows())));
+        }
+        let bytes = ids
+            .len()
+            .checked_mul(self.row_bytes())
+            .ok_or_else(|| Error::Shape(format!("{} rows", ids.len())))?;
+        // Rows in memory are copied now: others may drop them before this gather finishes.
+        let mut cache = self.0.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = HashMap::new();
+        let (mut asked, mut seen) = (Vec::new(), HashSet::new());
+        for &id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            match cache.take(id) {
+                Some(bytes) => {
+                    held.insert(id, bytes);
+                }
+                None => asked.push(id),
+            }
+        }
+        drop(cache);
+        self.0.hits.fetch_add(held.len() as u64, Ordering::Relaxed);
+        self.0
+            .misses
+            .fetch_add(asked.len() as u64, Ordering::Relaxed);
+        // Read by place; kept in memory in the order asked.
+        let mut sorted = asked;
+        sorted.sort_unstable();
+        let job = Arc::new(Job {
+            out: Mutex::new(vec![0; sorted.len() * self.row_bytes()]),
+            asked: sorted,
+            next: AtomicUsize::new(0),
+            left: Mutex::new(self.0.workers.len()),
+            done: Condvar::new(),
+            failed: Mutex::new(None),
+        });
+        if !job.asked.is_empty() {
+            for worker in &self.0.workers {
+                worker
+                    .send(Arc::clone(&job))
+                    .map_err(|_| Error::Backend("a reader of table rows is gone".into()))?;
+            }
+        }
+        Ok(Gather {
+            rows: self.clone(),
+            ids: ids.to_vec(),
+            bytes,
+            held,
+            job,
+        })
+    }
+}
+
+/// Rows that are being read.
+pub struct Gather {
+    rows: TableRows,
+    ids: Vec<u64>,
+    /// Bytes of all the rows.
+    bytes: usize,
+    /// The rows that were.
+    held: HashMap<u64, Box<[u8]>>,
+    job: Arc<Job>,
+}
+
+impl Gather {
+    /// Waits for the rows, and writes them into `out`, one after another. Fails if a read failed, or `out` isn't as long.
+    pub fn finish(self, out: &mut [u8]) -> Result<()> {
+        let row = self.rows.row_bytes();
+        if !self.job.asked.is_empty() {
+            let mut left = self.job.left.lock().unwrap_or_else(PoisonError::into_inner);
+            while *left > 0 {
+                left = self
+                    .job
+                    .done
+                    .wait(left)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        if out.len() != self.bytes {
+            return Err(Error::Shape(format!(
+                "{} bytes for {} rows of {row}",
+                out.len(),
+                self.ids.len()
+            )));
+        }
+        if let Some(failed) = self
+            .job
+            .failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            return Err(failed);
+        }
+        let read = self.job.out.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = |id: &u64| {
+            let at = self.job.asked.binary_search(id).ok()?;
+            Some(&read[at * row..(at + 1) * row])
+        };
+        let mut cache = self
+            .rows
+            .0
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let rows = (self.ids.iter())
+            .map(|id| {
+                own(id)
+                    .or_else(|| self.held.get(id).map(|bytes| &bytes[..]))
+                    .ok_or_else(|| Error::Backend(format!("row {id}, neither read nor held")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // The rows in the order asked, each last where it last was, kept again if others dropped them meanwhile.
+        for (id, bytes) in self.ids.iter().zip(&rows) {
+            cache.put(*id, bytes);
+        }
+        drop(cache);
+        for (slot, bytes) in out.chunks_exact_mut(row).zip(rows) {
+            slot.copy_from_slice(bytes);
+        }
+        Ok(())
+    }
+}
+
+/// A gather's reads, which the readers take one at a time.
+struct Job {
+    asked: Vec<u64>,
+    next: AtomicUsize,
+    out: Mutex<Vec<u8>>,
+    /// Readers that haven't finished.
+    left: Mutex<usize>,
+    done: Condvar,
+    failed: Mutex<Option<Error>>,
+}
+
+impl Job {
+    /// Reads what is asked until none is left, or a read fails, with `buffer` for its windows.
+    fn work(&self, shared: &Shared, buffer: &mut [u8]) {
+        let row = shared.row_bytes;
+        loop {
+            let at = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(&id) = self.asked.get(at) else {
+                break;
+            };
+            match shared.read(id, buffer) {
+                Ok(bytes) => {
+                    let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
+                    out[at * row..(at + 1) * row].copy_from_slice(bytes);
+                }
+                Err(e) => {
+                    let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+                    failed.get_or_insert(e);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Tells a job, when dropped, that a reader is done with it.
+struct Done<'a>(&'a Job);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        let mut left = self.0.left.lock().unwrap_or_else(PoisonError::into_inner);
+        *left -= 1;
+        self.0.done.notify_all();
+    }
+}
+
+impl Shared {
+    /// Reads row `id`, and the window around it, into `buffer`, which has room for both; returns the row's bytes.
+    fn read<'b>(&self, id: u64, buffer: &'b mut [u8]) -> Result<&'b [u8]> {
+        let shard = self.shards.partition_point(|&(_, _, end)| end <= id);
+        let (file, start, _) = self.shards[shard];
+        let first = if shard == 0 {
+            0
+        } else {
+            self.shards[shard - 1].2
+        };
+        let row = self.row_bytes as u64;
+        let at = start + (id - first) * row;
+        let (from, to) = if self.window <= row {
+            (at, at + row)
+        } else {
+            let window = self.window;
+            (at / window * window, (at + row).div_ceil(window) * window)
+        };
+        let to = to.min(self.files[file].len).max(at + row);
+        let len =
+            usize::try_from(to - from).map_err(|_| Error::Shape("a window past usize".into()))?;
+        let window = buffer
+            .get_mut(..len)
+            .ok_or_else(|| Error::Shape(format!("a window of {len} bytes")))?;
+        self.files[file].file.read_exact_at(window, from)?;
+        self.read.fetch_add(len as u64, Ordering::Relaxed);
+        let offset = usize::try_from(at - from).unwrap_or(0);
+        Ok(&buffer[offset..offset + self.row_bytes])
+    }
+}
+
+/// Rows kept in memory, the least recently used dropped first, under a budget of bytes.
+struct Cache {
+    budget: usize,
+    held: usize,
+    /// Each row's bytes, and when it was last used.
+    rows: HashMap<u64, (Box<[u8]>, u64)>,
+    by_use: BTreeMap<u64, u64>,
+    clock: u64,
+}
+
+impl Cache {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            held: 0,
+            rows: HashMap::new(),
+            by_use: BTreeMap::new(),
+            clock: 0,
+        }
+    }
+
+    /// A copy of row `id`, if it's held, which is then the most recently used.
+    fn take(&mut self, id: u64) -> Option<Box<[u8]>> {
+        self.touch(id);
+        self.rows.get(&id).map(|(bytes, _)| bytes.clone())
+    }
+
+    /// Makes row `id`, if it's held, the most recently used.
+    fn touch(&mut self, id: u64) {
+        let Some((_, used)) = self.rows.get_mut(&id) else {
+            return;
+        };
+        self.clock += 1;
+        self.by_use.remove(used);
+        *used = self.clock;
+        self.by_use.insert(self.clock, id);
+    }
+
+    /// Keeps row `id`, the most recently used, if the budget has room for it once the least recently used are dropped.
+    fn put(&mut self, id: u64, bytes: &[u8]) {
+        if self.rows.contains_key(&id) {
+            self.touch(id);
+            return;
+        }
+        if bytes.len() > self.budget {
+            return;
+        }
+        while self.held + bytes.len() > self.budget {
+            let Some((_, oldest)) = self.by_use.pop_first() else {
+                break;
+            };
+            if let Some((dropped, _)) = self.rows.remove(&oldest) {
+                self.held -= dropped.len();
+            }
+        }
+        self.clock += 1;
+        self.held += bytes.len();
+        self.rows.insert(id, (bytes.into(), self.clock));
+        self.by_use.insert(self.clock, id);
+    }
+}

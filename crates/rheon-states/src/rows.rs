@@ -1,14 +1,12 @@
-use std::{num::NonZeroUsize, sync::Arc};
+use std::num::NonZeroUsize;
 
-use rheon_core::{Backend, CacheRows, DType, Error, Result, TensorDesc};
+use rheon_core::{Backend, CacheRows, DType, Error, Result};
 use rheon_layers_base::CopyRows;
 
-use crate::{Access, Held, Place, State};
+use crate::{Access, Grown, GrownStep, Held, Place, State};
 
-/// Keeps every row, or the last ones that any reader needs.
-///
-/// A step's rows are buffers of their own. When they publish, only ranges are picked. If buffers then hold more than twice the rows
-/// that are needed, the next step also copies those into buffers of their own, and keeps them instead.
+/// Keeps every row, or the last ones that any reader needs, of each of its tensors as [`Grown`] rows: in one memory where the backend
+/// puts buffers behind each other, moved only when it's full.
 pub struct Rows;
 
 /// A tensor that has a row for each row of the sequence.
@@ -29,34 +27,11 @@ pub struct RowsParams {
     pub window: Option<NonZeroUsize>,
 }
 
-/// Rows in buffers, one for each tensor.
-struct Segment<B: Backend> {
-    buffers: Arc<[B::Buffer]>,
-    /// Rows that the buffers have room for.
-    room: usize,
-    /// The first one kept.
-    start: usize,
-    rows: usize,
-}
-
-impl<B: Backend> Clone for Segment<B> {
-    fn clone(&self) -> Self {
-        Self {
-            buffers: Arc::clone(&self.buffers),
-            room: self.room,
-            start: self.start,
-            rows: self.rows,
-        }
-    }
-}
-
-/// Rows that are kept, next to each other.
+/// Rows that are kept, of each tensor.
 pub struct KeptRows<B: Backend> {
     first: usize,
     rows: usize,
-    room: usize,
-    /// Shared with checkpoints.
-    segments: Arc<Vec<Segment<B>>>,
+    tensors: Vec<Grown<B>>,
 }
 
 impl<B: Backend> Clone for KeptRows<B> {
@@ -64,19 +39,17 @@ impl<B: Backend> Clone for KeptRows<B> {
         Self {
             first: self.first,
             rows: self.rows,
-            room: self.room,
-            segments: Arc::clone(&self.segments),
+            tensors: self.tensors.clone(),
         }
     }
 }
 
 impl<B: Backend> KeptRows<B> {
-    fn none(first: usize) -> Self {
+    fn none(params: &RowsParams) -> Self {
         Self {
-            first,
+            first: 0,
             rows: 0,
-            room: 0,
-            segments: Arc::default(),
+            tensors: params.tensors.iter().map(|t| Grown::new(*t)).collect(),
         }
     }
 
@@ -90,9 +63,9 @@ impl<B: Backend> KeptRows<B> {
         self.rows
     }
 
-    /// Rows that their buffers have room for. Buffers may be shared with checkpoints.
-    pub const fn room(&self) -> usize {
-        self.room
+    /// Rows that the memory of the first tensor's rows has room for; 0 where each step's rows are in a buffer of their own.
+    pub fn room(&self) -> usize {
+        self.tensors.first().map_or(0, Grown::room)
     }
 
     /// The rows of tensor `tensor`, oldest first.
@@ -101,66 +74,39 @@ impl<B: Backend> KeptRows<B> {
     ///
     /// If there is no such tensor.
     pub fn tensor(&self, tensor: usize) -> impl Iterator<Item = CacheRows<'_, B>> {
-        self.segments.iter().map(move |s| CacheRows {
-            buffer: &s.buffers[tensor],
-            start: s.start,
-            rows: s.rows,
-        })
-    }
-
-    /// Adds `rows` rows at the start of `buffers`, which have room for `room`.
-    fn push(&mut self, buffers: Vec<B::Buffer>, room: usize, rows: usize) {
-        Arc::make_mut(&mut self.segments).push(Segment {
-            buffers: buffers.into(),
-            room,
-            start: 0,
-            rows,
-        });
-        self.room += room;
-        self.rows += rows;
+        self.tensors[tensor].cached().into_iter()
     }
 
     /// Drops the rows before place `first`.
     fn drop_before(&mut self, first: usize) {
-        let Some(mut drop) = first.checked_sub(self.first).filter(|&n| n > 0) else {
+        let Some(drop) = first.checked_sub(self.first).filter(|&n| n > 0) else {
             return;
         };
-        self.first += drop;
-        self.rows -= drop;
-        let segments = Arc::make_mut(&mut self.segments);
-        let whole = segments
-            .iter()
-            .take_while(|s| {
-                let all = s.rows <= drop;
-                if all {
-                    drop -= s.rows;
-                }
-                all
-            })
-            .count();
-        for dropped in segments.drain(..whole) {
-            self.room -= dropped.room;
-        }
-        if let Some(cut) = segments.first_mut() {
-            cut.start += drop;
-            cut.rows -= drop;
+        let left = self.rows.saturating_sub(drop);
+        (self.first, self.rows) = (self.first + drop, left);
+        for tensor in &mut self.tensors {
+            tensor.keep_last(left);
         }
     }
 }
 
-/// What a step makes of [`Rows`].
+/// What a step makes of [`Rows`]: of each tensor, room for its rows.
 pub struct RowsStep<B: Backend> {
-    /// The step's rows of each tensor.
-    next: Vec<B::Buffer>,
-    /// Where the kept rows are copied to, if they are.
-    moved: Option<Vec<B::Buffer>>,
+    tensors: Vec<GrownStep<B>>,
 }
 
-fn alloc<B: Backend>(backend: &B, params: &RowsParams, rows: usize) -> Result<Vec<B::Buffer>> {
-    let descs = params.tensors.iter();
-    descs
-        .map(|t| backend.alloc(&TensorDesc::new(t.dtype, [rows, t.width])))
-        .collect()
+impl<B: Backend> RowsStep<B> {
+    /// Records the move of `kept`, which the step was staged from, if that is due; returns where the step's rows of each tensor go.
+    pub fn record<'s>(
+        &'s mut self,
+        kept: &'s KeptRows<B>,
+        backend: &B,
+        batch: &mut B::Batch,
+    ) -> Result<Vec<&'s mut B::Buffer>> {
+        let tensors = self.tensors.iter_mut().zip(&kept.tensors);
+        let next = tensors.map(|(step, kept)| Ok(step.record(kept, backend, batch)?.1));
+        next.collect()
+    }
 }
 
 impl<B: Backend> State<B> for Rows {
@@ -168,33 +114,30 @@ impl<B: Backend> State<B> for Rows {
     type Kept = KeptRows<B>;
     type Step = RowsStep<B>;
 
-    fn empty(_: &B, _: &RowsParams) -> Result<KeptRows<B>> {
-        Ok(KeptRows::none(0))
+    fn empty(_: &B, params: &RowsParams) -> Result<KeptRows<B>> {
+        Ok(KeptRows::none(params))
     }
 
-    fn stage(
-        backend: &B,
-        params: &RowsParams,
-        kept: &KeptRows<B>,
-        at: Place,
-    ) -> Result<RowsStep<B>> {
-        let rows = kept.rows();
-        let wasteful = kept.room() > rows.saturating_mul(2);
-        let room = if wasteful { rows } else { kept.room() };
-        if room.checked_add(at.rows).is_none() {
-            return Err(Error::Shape(format!("{room} and {} rows", at.rows)));
+    fn stage(backend: &B, _: &RowsParams, kept: &KeptRows<B>, at: Place) -> Result<RowsStep<B>> {
+        if kept.rows.checked_add(at.rows).is_none() {
+            return Err(Error::Shape(format!("{} and {} rows", kept.rows, at.rows)));
         }
+        let tensors = kept.tensors.iter().map(|t| t.stage(backend, at.rows));
         Ok(RowsStep {
-            next: alloc(backend, params, at.rows)?,
-            moved: wasteful.then(|| alloc(backend, params, rows)).transpose()?,
+            tensors: tensors.collect::<Result<_>>()?,
         })
     }
 
     fn buffers(step: &RowsStep<B>) -> Vec<&B::Buffer> {
-        step.next
+        step.tensors
             .iter()
-            .chain(step.moved.iter().flatten())
+            .flat_map(GrownStep::buffers)
+            .flatten()
             .collect()
+    }
+
+    fn recorded(_: &RowsParams, step: &RowsStep<B>, _: Place, accepted: usize) -> bool {
+        accepted == 0 || step.tensors.iter().all(GrownStep::is_recorded)
     }
 
     fn can_keep(_: &RowsParams, _: &RowsStep<B>, _: Place, _: usize) -> bool {
@@ -202,18 +145,17 @@ impl<B: Backend> State<B> for Rows {
     }
 
     fn kept(
+        backend: &B,
         params: &RowsParams,
         mut kept: KeptRows<B>,
         step: RowsStep<B>,
         at: Place,
         accepted: usize,
     ) -> KeptRows<B> {
-        if let Some(moved) = step.moved {
-            let KeptRows { first, rows, .. } = kept;
-            kept = KeptRows::none(first);
-            kept.push(moved, rows, rows);
+        for (tensor, step) in kept.tensors.iter_mut().zip(step.tensors) {
+            tensor.publish(backend, step, accepted);
         }
-        kept.push(step.next, at.rows, accepted);
+        kept.rows += accepted;
         if let Some(window) = params.window {
             // The next row reads the first that is left at the earliest.
             kept.drop_before((at.start + accepted).saturating_sub(window.get() - 1));
@@ -223,46 +165,57 @@ impl<B: Backend> State<B> for Rows {
 }
 
 impl<B: Backend> Held<'_, B, Rows> {
-    /// The step's rows of each tensor, to be written by this stage. Also copies what is kept, if that is due, so a stage that writes
-    /// has to call it.
-    pub fn write(&mut self, backend: &B, batch: &mut B::Batch) -> Result<&mut [B::Buffer]>
+    /// The step's rows of each tensor, to be written by this stage. Also records the move of what is kept, if that is due, so a stage
+    /// that writes has to call it.
+    pub fn write(&mut self, backend: &B, batch: &mut B::Batch) -> Result<Vec<&mut B::Buffer>>
     where
         B: CopyRows,
     {
         let Access::Write(step) = &mut self.step else {
             return Err(Error::InvalidConfig("a stage that only reads".into()));
         };
-        for (at, (moved, t)) in step
-            .moved
-            .iter_mut()
-            .flatten()
-            .zip(&self.params.tensors)
-            .enumerate()
-        {
-            let width = t.width * t.dtype.size_bytes();
-            let from: Vec<_> = self.kept.tensor(at).collect();
-            backend.copy_rows(batch, width, &from, moved)?;
-        }
-        Ok(&mut step.next)
+        step.record(self.kept, backend, batch)
     }
 
     /// The rows of tensor `tensor` that this stage may read, oldest first: those that are kept, and then the step's, unless the stage
     /// doesn't use that. The first is at [`first`](Self::first).
     pub fn rows(&self, tensor: usize) -> Result<Vec<CacheRows<'_, B>>> {
-        if tensor >= self.params.tensors.len() {
-            return Err(Error::InvalidConfig(format!("no tensor {tensor}")));
-        }
-        let mut rows: Vec<_> = self.kept.tensor(tensor).collect();
-        rows.extend(self.step.get().map(|step| CacheRows {
-            buffer: &step.next[tensor],
-            start: 0,
-            rows: self.at.rows,
-        }));
-        Ok(rows)
+        rows(
+            self.params,
+            self.kept,
+            self.step.get(),
+            self.at.rows,
+            tensor,
+        )
     }
 
     /// Place of the first row that this stage may read.
     pub const fn first(&self) -> usize {
         self.kept.first
     }
+}
+
+/// The kept rows of tensor `tensor`, then the step's `rows`, if there is one: where they moved, once the step recorded that.
+pub fn rows<'a, B: Backend>(
+    params: &RowsParams,
+    kept: &'a KeptRows<B>,
+    step: Option<&'a RowsStep<B>>,
+    rows: usize,
+    tensor: usize,
+) -> Result<Vec<CacheRows<'a, B>>> {
+    if tensor >= params.tensors.len() {
+        return Err(Error::InvalidConfig(format!("no tensor {tensor}")));
+    }
+    let Some(step) = step else {
+        return Ok(kept.tensor(tensor).collect());
+    };
+    // Where the kept rows moved, if the step's writer recorded that, so that they're next to the step's.
+    let own = &step.tensors[tensor];
+    let mut all = own.kept(&kept.tensors[tensor]);
+    all.push(CacheRows {
+        buffer: own.next(),
+        start: 0,
+        rows,
+    });
+    Ok(all)
 }

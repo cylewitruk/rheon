@@ -4,20 +4,18 @@ use rheon_core::{
     Backend, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc,
     ir::{Effect, StepShape},
 };
-use rheon_layers_attn::{
-    Attend, AttendParams, Combine, Rotate, RotateParams, Softmax, Sources, Span, sources::All,
-};
+use rheon_layers_attn::{AttendParams, Combine, Rotate, RotateParams, Softmax, Span, sources::All};
 use rheon_layers_base::{NormParams, RmsNormOnce};
 use rheon_states::{Held, State};
 
-use crate::{Grouped, Keys, KeysCx, Mixer};
+use crate::{Grouped, Keys, KeysCx, Mixer, Reading};
 
 /// Attention, made of choices:
 ///
 /// | | Choice | Ready-made |
 /// | ---- | ---- | ---- |
 /// | `K` | [`Keys`]: how queries, keys and values are made, and what is kept | [`Grouped`] |
-/// | `A` | [`Sources`]: which rows a row reads | [`All`], [`Window`](rheon_layers_attn::sources::Window), [`Chunk`](rheon_layers_attn::sources::Chunk) |
+/// | `A` | [`Reading`]: which rows a row reads | any [`Sources`](rheon_layers_attn::Sources): [`All`], [`Window`](rheon_layers_attn::sources::Window), [`Chunk`](rheon_layers_attn::sources::Chunk); [`Indexed`](crate::Indexed) |
 /// | `C` | [`Combine`]: how scores become weights | [`Softmax`], [`Sink`](rheon_layers_attn::Sink) |
 /// | `N` | [`HeadNorms`]: norms of heads | [`NoNorms`] |
 /// | `R` | [`Rotation`]: how places get into heads | [`Rotary`], [`NoRotation`] |
@@ -32,21 +30,25 @@ pub struct AttentionParams<A, C, N, R> {
     pub hidden: usize,
     /// Sizes of heads, and the scale of scores.
     pub attend: AttendParams,
-    /// Of the sources.
-    pub sources: A,
+    /// Of the reading.
+    pub reading: A,
     /// Of the combine.
     pub combine: C,
     /// Of the norms.
     pub norms: N,
     /// Of the rotation.
     pub rotation: R,
+    /// Places that a row is turned past its own: 0, or 1 for a layer whose row `p` stands for a pair of row `p` and the token after it.
+    pub shift: usize,
 }
 
 /// Weights of [`Attention`].
 #[derive(Debug)]
-pub struct AttentionWeights<K, C, N, R> {
+pub struct AttentionWeights<K, C, N, R, A = ()> {
     /// Of the keys.
     pub keys: K,
+    /// Of the reading.
+    pub reading: A,
     /// Of the combine.
     pub combine: C,
     /// Of the norms.
@@ -57,32 +59,40 @@ pub struct AttentionWeights<K, C, N, R> {
 
 impl<B, Q, K, A, C, N, R> Mixer<B, Q> for Attention<K, A, C, N, R>
 where
-    B: Attend<A>,
+    B: Backend,
     Q: QuantFormat,
     K: Keys<B, Q>,
-    A: Sources,
+    A: Reading<B, Q>,
     C: Combine<B>,
     N: HeadNorms<B>,
     R: Rotation<B>,
 {
     type Params = AttentionParams<A::Params, C::Params, N::Params, R::Params>;
-    type State = K::State;
-    type Weights = AttentionWeights<K::Weights, C::Weights, N::Weights, R::Weights>;
+    type State = A::State<K::State>;
+    type Weights = AttentionWeights<K::Weights, C::Weights, N::Weights, R::Weights, A::Weights>;
 
     fn check(
         params: &Self::Params,
         weights: &Self::Weights,
-        state: &<K::State as State<B>>::Params,
+        state: &<Self::State as State<B>>::Params,
         effect: Effect,
     ) -> Result<()> {
-        let window = A::window(&params.sources);
+        let window = A::window(&params.reading);
         params.attend.widths()?;
-        if effect == Effect::ReadsKept && A::read_the_step(&params.sources) {
+        if effect == Effect::ReadsKept && A::read_the_step(&params.reading) {
             return Err(Error::InvalidConfig(
                 "a layer that reads rows of a step that it has no access to".into(),
             ));
         }
-        K::check(&params.attend, &weights.keys, state, window, effect)
+        A::check::<K::State>(
+            &params.attend,
+            &params.reading,
+            &weights.reading,
+            state,
+            effect,
+        )?;
+        let keys = A::keys_state::<K::State>(state);
+        K::check(&params.attend, &weights.keys, keys, window, effect)
     }
 
     fn encode(
@@ -100,7 +110,7 @@ where
         let spans: Vec<Span> = states
             .iter()
             .map(|held| Span {
-                start: held.at.start,
+                start: held.at.start + params.shift,
                 rows: held.at.rows,
             })
             .collect();
@@ -110,6 +120,7 @@ where
             hidden: params.hidden,
             rows,
             spans: &spans,
+            shift: params.shift,
         };
         let norm = |batch: &mut B::Batch, which, heads: B::Buffer| {
             N::norm(
@@ -128,6 +139,7 @@ where
                 heads,
                 dim: p.key,
                 rotated: R::rotated(&params.rotation, p.key),
+                stride: 1,
             };
             R::rotate(
                 backend,
@@ -139,17 +151,20 @@ where
                 buffer,
             )
         };
-        let (queries, carried) = K::make(&cx, batch, &weights.keys, x, states, norm, rotate)?;
+        let make = |batch: &mut B::Batch, states: &mut [Held<'_, B, K::State>]| {
+            K::make(&cx, batch, &weights.keys, x, states, norm, rotate)
+        };
         let mut read = cx.alloc(p.widths()?.read)?;
         let combining = C::combining(&params.combine, &weights.combine);
-        let keyed = K::keyed(states)?;
-        backend.attend(
+        let carried = A::read::<K>(
+            &cx,
             batch,
-            p,
-            &params.sources,
+            &params.reading,
+            &weights.reading,
             &combining,
-            &queries,
-            &keyed,
+            x,
+            states,
+            make,
             &mut read,
         )?;
         K::output(&cx, batch, &weights.keys, carried, &read, out)

@@ -5,14 +5,20 @@
 
 #![forbid(unsafe_code)]
 
+mod both;
 mod either;
 mod grown;
+mod paired;
+mod pooled;
 mod recurrent;
 mod rows;
 mod states;
 
+pub use both::Both;
 pub use either::{Either, Or};
 pub use grown::{Grown, GrownStep};
+pub use paired::{Decided, KeptPaired, Paired, PairedStep, Pairing};
+pub use pooled::{KeptPooled, Pooled, PooledParams, PooledStep};
 pub use recurrent::{KeptRecurrent, Recurrent, RecurrentParams, RecurrentStep};
 pub use rows::{KeptRows, RowTensor, Rows, RowsParams, RowsStep};
 pub use states::{Pending, States, StatesCheckpoint};
@@ -65,11 +71,26 @@ pub trait State<B: Backend>: 'static {
     /// were staged, the step isn't published.
     fn buffers(step: &Self::Step) -> Vec<&B::Buffer>;
 
+    /// Whether a step at `at` may keep its first `accepted` rows, as what it decided while it ran says; a step that keeps another
+    /// count fails before any state is kept. By default, any.
+    fn accepts(params: &Self::Params, step: &Self::Step, at: Place, accepted: usize) -> bool {
+        let _ = (params, step, at, accepted);
+        true
+    }
+
+    /// Whether all that makes the first `accepted` rows of `step` whole has been recorded, such as the move of what is kept, so that they
+    /// can be published. By default, yes.
+    fn recorded(params: &Self::Params, step: &Self::Step, at: Place, accepted: usize) -> bool {
+        let _ = (params, step, at, accepted);
+        true
+    }
+
     /// Whether the first `accepted` rows, at least one, can be kept without the rest.
     fn can_keep(params: &Self::Params, step: &Self::Step, at: Place, accepted: usize) -> bool;
 
     /// What is kept then, of `kept` and the step. It can't fail.
     fn kept(
+        backend: &B,
         params: &Self::Params,
         kept: Self::Kept,
         step: Self::Step,

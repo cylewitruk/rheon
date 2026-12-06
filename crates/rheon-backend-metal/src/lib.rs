@@ -16,6 +16,8 @@
 #![cfg(target_os = "macos")]
 
 #[cfg(feature = "attn")]
+mod attend;
+#[cfg(feature = "attn")]
 mod attn;
 #[cfg(feature = "base")]
 #[macro_use]
@@ -25,15 +27,27 @@ mod affine;
 mod awake;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod barrier;
+#[cfg(feature = "ssm")]
+mod conv;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod dispatch;
+#[cfg(feature = "base")]
+mod elementwise;
+#[cfg(feature = "embed")]
+mod embed;
 #[cfg(feature = "ffn")]
 mod ffn;
+#[cfg(feature = "residual")]
+mod gated;
+#[cfg(feature = "ssm")]
+mod gated_delta;
 #[cfg(feature = "attn")]
 mod gemm;
 #[cfg(all(test, feature = "attn"))]
 #[path = "../tests/rows/gpu.rs"]
 mod gpu;
+#[cfg(feature = "attn")]
+mod index;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod kernels;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]
@@ -44,10 +58,14 @@ mod queue;
 mod ready;
 #[cfg(feature = "residual")]
 mod residual;
+#[cfg(feature = "attn")]
+mod rotate;
 #[cfg(all(feature = "moe", feature = "quant-mlx"))]
 mod routed;
 #[cfg(feature = "ssm")]
 mod ssm;
+#[cfg(feature = "moe")]
+mod steps;
 
 use std::sync::Arc;
 
@@ -85,6 +103,9 @@ pub struct Backend {
     kernels: Arc<Kernels>,
     freed: Arc<Freed<Raw>>,
     ready: Arc<Ready>,
+    /// Whether each launch is a command buffer of its own.
+    #[cfg_attr(not(feature = "base"), allow(dead_code))]
+    apart: bool,
 }
 
 impl Backend {
@@ -97,12 +118,21 @@ impl Backend {
             ready: Arc::new(Ready::new(&device)),
             device,
             freed: Arc::default(),
+            apart: false,
         })
     }
 
     /// A queue that notes when the GPU runs what it's given: [`Queue::take_times`].
     pub fn new_timed_queue(&self) -> Result<Queue> {
         queue::spawn(&self.device, &self.ready, true)
+    }
+
+    /// The same backend, which commits each launch as a command buffer of its own if `apart`, so that a timed queue tells each one's
+    /// time ([`Ran::launches`]). For diagnostics: it costs time.
+    #[must_use]
+    pub const fn with_launches_apart(mut self, apart: bool) -> Self {
+        self.apart = apart;
+        self
     }
 
     /// Keeps memory that is freed, to be used for buffers of the same size: at most `most` bytes, as Metal counts them, for this

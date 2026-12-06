@@ -1,0 +1,153 @@
+//! Hashed n-gram ids, and gates of a value per stream.
+
+use rheon_core::Result;
+use rheon_layers_base::KeptTensor;
+use rheon_layers_embed::{
+    GateParams, NGramHash, NGramIds, StreamGate, check_ngram_ids, check_stream_gate,
+};
+
+use crate::{
+    Backend, Batch, Buffer, Command,
+    element::{Element, decode},
+    kept::Carried,
+    math::{maximum, sigmoid},
+};
+
+pub enum Op {
+    Ids {
+        hash: NGramHash,
+        tokens: Buffer,
+        /// Each sequence's first place, and its tokens.
+        sequences: Vec<(usize, Carried)>,
+        out: Buffer,
+    },
+    Gate {
+        t: Element,
+        params: GateParams,
+        keys: Buffer,
+        streams: Buffer,
+        value: Buffer,
+        out: Buffer,
+    },
+}
+
+impl Op {
+    pub fn run(self) -> Result<()> {
+        match self {
+            Self::Ids {
+                hash,
+                tokens,
+                sequences,
+                out,
+            } => {
+                let tokens = decode(&tokens.lock(), u32::from_le_bytes);
+                let mut rows = tokens.iter().copied();
+                let mut ids = Vec::with_capacity(tokens.len() * hash.ids());
+                let context = hash.n - 1;
+                for (start, s) in sequences {
+                    // The kept tokens that are real, then the step's.
+                    let kept = decode(&s.kept.lock()[s.slot(context * 4)], u32::from_le_bytes);
+                    let real = start.min(context);
+                    let mut history = kept[context - real..].to_vec();
+                    history.extend(rows.by_ref().take(s.rows));
+                    for at in real..history.len() {
+                        hash.row_ids(&history, at, &mut ids);
+                    }
+                    // The last tokens after the step's first `k` rows; those before the first row are left as zeros.
+                    let after = |k: usize| {
+                        let end = real + k;
+                        let mut last = vec![0; context.saturating_sub(end)];
+                        last.extend(&history[end.saturating_sub(context)..end]);
+                        last
+                    };
+                    let written: Vec<u8> = s
+                        .written(after)
+                        .into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect();
+                    s.next.overwrite(&written)?;
+                }
+                let bytes: Vec<u8> = ids.into_iter().flat_map(u32::to_le_bytes).collect();
+                out.overwrite(&bytes)
+            }
+            Self::Gate {
+                t,
+                params: p,
+                keys,
+                streams,
+                value,
+                out,
+            } => {
+                let (keys, streams, value) = (t.read(&keys), t.read(&streams), t.read(&value));
+                #[expect(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    reason = "rounded"
+                )]
+                let root = (p.hidden as f64).sqrt() as f32;
+                let width = p.streams * p.hidden;
+                let rows = keys.chunks_exact(width).zip(streams.chunks_exact(width));
+                let gated: Vec<f32> = (rows.zip(value.chunks_exact(p.hidden)))
+                    .flat_map(|((keys, streams), value)| {
+                        let each = keys
+                            .chunks_exact(p.hidden)
+                            .zip(streams.chunks_exact(p.hidden));
+                        each.flat_map(move |(k, s)| {
+                            let d = k.iter().zip(s).map(|(k, s)| k * s).sum::<f32>() / root;
+                            let sign = if d == 0.0 { 0.0 } else { d.signum() };
+                            let gate = sigmoid(sign * maximum(d.abs(), 1e-6).sqrt());
+                            value.iter().map(move |v| gate * v)
+                        })
+                    })
+                    .collect();
+                t.write(&out, &gated)
+            }
+        }
+    }
+}
+
+impl NGramIds for Backend {
+    fn ngram_ids(
+        &self,
+        batch: &mut Batch,
+        hash: &NGramHash,
+        tokens: &Buffer,
+        sequences: &mut [KeptTensor<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_ngram_ids::<Self>(hash, tokens, sequences, out)?;
+        batch.run(Command::Embed(Op::Ids {
+            hash: hash.clone(),
+            tokens: tokens.alias(),
+            sequences: (sequences.iter())
+                .map(|s| (s.start, Carried::new(s)))
+                .collect(),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+}
+
+impl StreamGate for Backend {
+    fn stream_gate(
+        &self,
+        batch: &mut Batch,
+        params: &GateParams,
+        keys: &Buffer,
+        streams: &Buffer,
+        value: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(params.dtype)?;
+        check_stream_gate::<Self>(params, keys, streams, value, out)?;
+        batch.run(Command::Embed(Op::Gate {
+            t,
+            params: *params,
+            keys: keys.alias(),
+            streams: streams.alias(),
+            value: value.alias(),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+}

@@ -1,4 +1,5 @@
-//! Recurrent layers: delta attention (KDA), and gated delta attention ([`GatedDelta`], Qwen3.5's).
+//! Recurrent layers: delta attention (KDA), gated delta attention ([`GatedDelta`], Qwen3.5's), and a short convolution
+//! ([`ShortConv`]).
 //!
 //! `T` is the activation type; `T(…)` rounds to it and everything else is `f32`. A sequence starts with a zero
 //! window and state. For each of its rows, in order:
@@ -13,6 +14,10 @@
 //! - The output is `T(weight · (y · inverse RMS) · sigmoid(T(g_b · g_a)))`, then the output projection.
 
 #![forbid(unsafe_code)]
+
+mod conv;
+
+pub use conv::{ShortConv, ShortConvParams, check_short_conv};
 
 use rheon_core::{
     Backend, DType, DeviceBuffer as _, Error, Profile, QuantFormat, Result, TensorDesc,
@@ -259,7 +264,7 @@ pub trait ExactDeltaAttention<Q: QuantFormat>: DeltaAttention<Q> {}
 /// - Value head `h` reads key head `h / (value heads / key heads)`. Per value head: `g = exp(-exp(A_log) · softplus(a + bias))`,
 ///   `beta = T(sigmoid(b))`; `state ·= g`, `error = (v - state · k) · beta`, `state += error ⊗ k`, and `y = T(state · q)`.
 ///   [`Profile::Replay`] also rounds `a + bias` and the softplus.
-/// - The output is `T(silu(z) · n)`, the silu and the product in `f32`, then the output projection. `n = T(weight · T(y · inverse
+/// - The output is `T(gate(z) · n)`, the [`OutputGate`] and the product in `f32`, then the output projection. `n = T(weight · T(y · inverse
 ///   RMS))`, as the authors' code does, or `T(weight · (y · inverse RMS))` in [`Profile::Replay`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GatedDeltaParams {
@@ -279,6 +284,18 @@ pub struct GatedDeltaParams {
     pub taps: usize,
     /// Epsilon of the output norm.
     pub norm_eps: f32,
+    /// The activation of the output's gate.
+    pub gate: OutputGate,
+}
+
+/// The activation of a gated delta layer's output gate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputGate {
+    /// `silu`: Qwen3.5's.
+    #[default]
+    Silu,
+    /// `sigmoid`.
+    Sigmoid,
 }
 
 impl GatedDeltaParams {
@@ -440,6 +457,7 @@ mod tests {
         key_dim: 16,
         value_dim: 16,
         taps: 4,
+        gate: OutputGate::Silu,
         norm_eps: 1e-6,
     };
 

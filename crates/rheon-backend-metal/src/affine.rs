@@ -801,6 +801,61 @@ pub unsafe fn gathered(
     unsafe { base::launch(backend, batch, &launch, arguments) }
 }
 
+/// Records `out = T(x · matrixᵀ + bias)` for `rows` rows of `x`, the `f32` bias added before the one rounding; the weights rounded to
+/// `T` first if `arithmetic` says so.
+///
+/// # Safety
+///
+/// `x`, `out` and `bias` must hold the rows' inputs, outputs and an `f32` an output.
+pub unsafe fn biased(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    matrix: &Quantized,
+    [bias, x, out]: [View; 3],
+    rows: usize,
+) -> Result<()> {
+    let Shape {
+        rows: outputs,
+        cols: inputs,
+        params,
+        scalar,
+    } = matrix.shape;
+    matrix.shape.check(dtype, arithmetic)?;
+    if rows == 0 {
+        return Ok(());
+    }
+    let launch = Launch {
+        kernel: Kernel::new(
+            Family::Elementwise,
+            "biased_affine",
+            &[
+                scalar.to_string(),
+                Scalar::new(dtype)?.to_string(),
+                params.group_size().to_string(),
+                params.bits().to_string(),
+            ],
+        ),
+        grid: Grid::Groups([outputs, rows, 1]),
+        group: [32, 1, 1],
+    };
+    let rounded = i32::from(arithmetic == WeightArithmetic::Rounded);
+    let arguments = Arguments::in_order(
+        [
+            (matrix.weight.clone(), Use::Read),
+            (matrix.scales.clone(), Use::Read),
+            (matrix.biases.clone(), Use::Read),
+            (x, Use::Read),
+            (bias, Use::Read),
+            (out, Use::Write),
+        ],
+        [constant(inputs)?, constant(outputs)?, rounded],
+    );
+    // SAFETY: as for this function; the matrix holds its weights.
+    unsafe { base::launch(backend, batch, &launch, arguments) }
+}
+
 /// An embedding from a quantized matrix.
 pub fn embed(
     backend: &Backend,

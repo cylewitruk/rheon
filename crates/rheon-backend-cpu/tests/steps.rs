@@ -6,17 +6,21 @@ use std::{
     assert_matches,
     num::NonZeroUsize,
     ops::{Deref, Range},
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 use common::{Case, NAMED_TYPES, TYPES, bits, buffer, empty, matrix, read, run, values};
 use rheon_backend_cpu::{Backend, Batch, Buffer};
 use rheon_core::{
-    Backend as _, Completion as _, DType, Dense, Error, Queue as _, Result, TensorDesc,
-    WeightArithmetic,
+    Backend as _, BufferWriter as _, Completion as _, DType, Dense, DeviceBuffer as _, Error,
+    Queue as _, Result, TensorDesc, WeightArithmetic,
 };
 use rheon_layers_attn::{
-    Attend, AttendParams, CacheRows, Combine as _, Combining, Frequencies, KeyedRows, Rotate as _,
-    RotateParams, Scaling, ScoreStep, Sink, Softmax, Sources, Span, sources,
+    Attend, AttendParams, AttendPicked as _, CacheRows, Combine as _, Combining, Frequencies,
+    KeyedRows, Rotate as _, RotateParams, Scaling, ScoreStep, Sink, Softmax, Sources, Span,
+    UNPICKED, sources,
 };
 use rheon_layers_base::{
     BiasedLinear, CopyRows as _, NormParams, RmsNorm as _, RmsNormOnce as _, Unary,
@@ -174,6 +178,7 @@ fn rotated(dtype: DType, frequencies: &Buffer, spans: &[Span], x: &Buffer) -> Re
         heads: HEADS,
         dim: DIM,
         rotated: DIM,
+        stride: 1,
     };
     let mut out = Buffer::from_bytes(x.to_bytes());
     encoded(|b, batch| b.rotate(batch, &params, frequencies, spans, x, &mut out))?;
@@ -233,11 +238,17 @@ fn rotations_are_the_authors() {
 }
 
 fn rotate(case: &Step, frequencies: &Buffer, spans: &[Span]) -> Buffer {
+    rotate_by(case, frequencies, spans, 1)
+}
+
+/// The same, with spans' rows `stride` places apart.
+fn rotate_by(case: &Step, frequencies: &Buffer, spans: &[Span], stride: usize) -> Buffer {
     let params = RotateParams {
         dtype: case.dtype,
         heads: HEADS,
         dim: DIM,
         rotated: DIM,
+        stride,
     };
     let (x, mut out) = (case.buffer("x"), case.out());
     run(|b, batch| b.rotate(batch, &params, frequencies, spans, &x, &mut out));
@@ -258,6 +269,19 @@ fn a_rotation_depends_on_the_place_alone() {
         assert_eq!(
             bits(&read(t.1, &rotate(&case, &table, &alone))),
             bits(&whole)
+        );
+        // Rows apart, as keys of blocks are.
+        let rows = places.len();
+        let apart = rotate_by(&case, &table, &[Span { start: 3, rows }], 5);
+        let alone: Vec<_> = (0..rows)
+            .map(|j| Span {
+                start: 3 + 5 * j,
+                rows: 1,
+            })
+            .collect();
+        assert_eq!(
+            bits(&read(t.1, &apart)),
+            bits(&read(t.1, &rotate(&case, &table, &alone)))
         );
     }
 }
@@ -287,6 +311,69 @@ fn attend<S: Sources>(
     first: usize,
     cuts: &[usize],
 ) -> Buffer {
+    read_cut(
+        case,
+        key_heads,
+        first,
+        cuts,
+        |b, batch, p, sequence, queries, out| {
+            Attend::<S>::attend(b, batch, p, sources, &softmax(), queries, &[sequence], out)
+        },
+    )
+    .unwrap()
+}
+
+/// The same, each row reading the places that `picks` gives it, padded to `width`.
+fn attend_picked(
+    case: &Step,
+    key_heads: usize,
+    (first, cuts): (usize, &[usize]),
+    picks: impl Fn(usize) -> Vec<u32>,
+    width: usize,
+) -> Result<Buffer> {
+    let words: Vec<u8> = (PAST..PAST + NEW)
+        .flat_map(|place| {
+            let mut row = picks(place);
+            row.resize(width, UNPICKED);
+            row
+        })
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let picks = Buffer::from_bytes(words);
+    read_cut(
+        case,
+        key_heads,
+        first,
+        cuts,
+        |b, batch, p, sequence, queries, out| {
+            b.attend_picked(
+                batch,
+                p,
+                &softmax(),
+                queries,
+                &[sequence],
+                (&picks, width),
+                out,
+            )
+        },
+    )
+}
+
+/// Reads a case's rows by `read`, with its keys and values cut into buffers as `cuts` says, from row `first` on.
+fn read_cut(
+    case: &Step,
+    key_heads: usize,
+    first: usize,
+    cuts: &[usize],
+    read_with: impl FnOnce(
+        &Backend,
+        &mut Batch,
+        &AttendParams,
+        KeyedRows<'_, Backend>,
+        &Buffer,
+        &mut Buffer,
+    ) -> Result<()>,
+) -> Result<Buffer> {
     let p = params(case.dtype, key_heads);
     let cut = |name: &str, width: usize, cuts: &[usize]| -> Vec<(Buffer, usize)> {
         let all = read(case.dtype, &case.buffer(name));
@@ -307,26 +394,19 @@ fn attend<S: Sources>(
     let held = cut("values", VALUE, &cuts[..cuts.len().min(1)]);
     let keys = cut("keys", KEY, cuts);
     let (queries, mut out) = (case.buffer("queries"), case.out());
-    run(|b, batch| {
-        let sequence = KeyedRows {
-            start: PAST,
-            rows: NEW,
-            first,
-            keys: rows(&keys),
-            values: rows(&held),
-        };
-        Attend::<S>::attend(
-            b,
-            batch,
-            &p,
-            sources,
-            &softmax(),
-            &queries,
-            &[sequence],
-            &mut out,
-        )
-    });
-    out
+    let backend = Backend::new();
+    let queue = backend.new_queue()?;
+    let mut batch = queue.batch();
+    let sequence = KeyedRows {
+        start: PAST,
+        rows: NEW,
+        first,
+        keys: rows(&keys),
+        values: rows(&held),
+    };
+    read_with(&backend, &mut batch, &p, sequence, &queries, &mut out)?;
+    queue.commit(batch).wait_host()?;
+    Ok(out)
 }
 
 fn rows(cut: &[(Buffer, usize)]) -> Vec<CacheRows<'_, Backend>> {
@@ -398,7 +478,9 @@ fn softmax<'a>() -> Combining<'a, Backend> {
 /// One row, or several, of one sequence.
 struct Reading<'a> {
     start: usize,
-    /// The first row of its keys and values among all.
+    /// The place of its first key.
+    first: usize,
+    /// The row of that key among all.
     at: usize,
     held: usize,
     queries: &'a [f32],
@@ -418,12 +500,32 @@ fn read_small<S: Sources>(
     sources: &S::Params,
     combining: &Combining<'_, Backend>,
     readings: &[Reading<'_>],
+    keyed: [&Buffer; 2],
+) -> Vec<f32> {
+    let rows = readings.iter().map(|r| r.queries.len() / 8).sum();
+    let out = empty(&TensorDesc::new(SMALL.dtype, [rows, 6]));
+    read_small_by(readings, keyed, out, |b, batch, queries, sequences, out| {
+        Attend::<S>::attend(
+            b, batch, &SMALL, sources, combining, queries, sequences, out,
+        )
+    })
+}
+
+/// The same, by `read_with`, into `out`.
+fn read_small_by(
+    readings: &[Reading<'_>],
     [keys, values]: [&Buffer; 2],
+    mut out: Buffer,
+    read_with: impl FnOnce(
+        &Backend,
+        &mut Batch,
+        &Buffer,
+        &[KeyedRows<'_, Backend>],
+        &mut Buffer,
+    ) -> Result<()>,
 ) -> Vec<f32> {
     let t = SMALL.dtype;
     let queries: Vec<f32> = readings.iter().flat_map(|r| r.queries.to_vec()).collect();
-    let rows = queries.len() / 8;
-    let mut out = empty(&TensorDesc::new(t, [rows, 6]));
     run(|b, batch| {
         let sequences: Vec<_> = readings
             .iter()
@@ -438,16 +540,13 @@ fn read_small<S: Sources>(
                 KeyedRows {
                     start: r.start,
                     rows: r.queries.len() / 8,
-                    first: 0,
+                    first: r.first,
                     keys: cached(keys),
                     values: cached(values),
                 }
             })
             .collect();
-        let queries = buffer(t, &queries);
-        Attend::<S>::attend(
-            b, batch, &SMALL, sources, combining, &queries, &sequences, &mut out,
-        )
+        read_with(b, batch, &buffer(t, &queries), &sequences, &mut out)
     });
     read(t, &out)
 }
@@ -496,6 +595,7 @@ fn sources_of_ones_own_steps_of_scores_and_unlike_sequences_in_a_call() {
     // Two rows at 3 of one sequence, and one at 1 of another with other rows.
     let readings = [(3, 0, 5, 0..16), (1, 2, 3, 16..24)].map(|(start, at, held, own)| Reading {
         start,
+        first: 0,
         at,
         held,
         queries: &queries[own],
@@ -550,6 +650,7 @@ fn a_row_is_the_same_in_one_call_in_steps_and_beside_others() {
     let buffers = [&k, &v].map(|values| buffer(t, values));
     let reading = |start, queries| Reading {
         start,
+        first: 0,
         at: 0,
         held: 8,
         queries,
@@ -713,6 +814,7 @@ fn calls_whose_sizes_dont_fit_are_refused() {
         heads: 2,
         dim: 3,
         rotated: 3,
+        stride: 1,
     };
     let mut out = empty(&TensorDesc::new(t, [1, 6]));
     let refused = encoded(|b, batch| {
@@ -725,6 +827,17 @@ fn calls_whose_sizes_dont_fit_are_refused() {
             &x,
             &mut out,
         )
+    });
+    assert_matches!(refused, Err(Error::Shape(_)));
+    let still = RotateParams {
+        rotated: 2,
+        stride: 0,
+        ..odd
+    };
+    let refused = encoded(|b, batch| {
+        let x = buffer(t, &[0.0; 6]);
+        let one = Buffer::from_f32s(&[1.0]);
+        b.rotate(batch, &still, &one, &[span(0, 1)], &x, &mut out)
     });
     assert_matches!(refused, Err(Error::Shape(_)));
 
@@ -912,4 +1025,154 @@ fn rows_are_copied_in_order_and_only_those_that_are_there() {
         let refused = copied(width, &parts, values);
         assert_matches!(refused, Err(Error::Shape(_)), "{width} {values}");
     }
+}
+
+/// The places that sources `S` read from a row at `place`, as picks.
+fn picks_of<S: Sources>(sources: &S::Params, place: usize) -> Vec<u32> {
+    let mut reads = Vec::new();
+    S::reads(sources, place, &mut reads);
+    reads
+        .into_iter()
+        .flatten()
+        .map(|p| u32::try_from(p).unwrap())
+        .collect()
+}
+
+#[test]
+fn picked_reads_are_those_of_the_rows_they_name() {
+    for t in NAMED_TYPES {
+        for key_heads in [4, 2, 1] {
+            let case = |name| Step::new(&format!("{name}.{key_heads}"), t);
+            let width = PAST + NEW + 2;
+            let all = case("all");
+            let want = attend::<sources::All>(&all, key_heads, &(), 0, &[]);
+            let got = attend_picked(
+                &all,
+                key_heads,
+                (0, &[5, 8]),
+                |p| picks_of::<sources::All>(&(), p),
+                width,
+            );
+            assert_eq!(
+                bits(&read(t.1, &got.unwrap())),
+                bits(&read(t.1, &want)),
+                "{key_heads}"
+            );
+            let window = case("window");
+            let want = attend::<sources::Window>(&window, key_heads, &3, 3, &[]);
+            let got = attend_picked(
+                &window,
+                key_heads,
+                (3, &[5, 9]),
+                |p| picks_of::<sources::Window>(&3, p),
+                3,
+            );
+            assert_eq!(
+                bits(&read(t.1, &got.unwrap())),
+                bits(&read(t.1, &want)),
+                "{key_heads}"
+            );
+        }
+    }
+}
+
+#[test]
+fn picks_out_of_order_or_out_of_reach_fail() {
+    let (t, key_heads) = (NAMED_TYPES[0], 2);
+    let all = Step::new(&format!("all.{key_heads}"), t);
+    let width = 4;
+    for picks in [
+        // After the row, before the first key, backwards, twice, and after the end.
+        |p: usize| vec![u32::try_from(p + 1).unwrap()],
+        |_| vec![0],
+        |p: usize| vec![u32::try_from(p).unwrap(), 1],
+        |_| vec![2, 2],
+        |_| vec![1, UNPICKED, 2],
+    ] {
+        let first = 1;
+        let got = attend_picked(&all, key_heads, (first, &[]), picks, width);
+        // The batch that ran fails.
+        assert_matches!(got.err(), Some(Error::Upstream(e)) if matches!(*e, Error::Shape(_)));
+    }
+}
+
+#[test]
+fn picks_in_runs_apart_of_unlike_sequences_read_those_rows_alone() {
+    let t = SMALL.dtype;
+    let (queries, k) = (values(t, 4 * 8, 1), values(t, 12 * 4, 2));
+    let mut v = values(t, 12 * 3, 3);
+    // Rows that no pick names, whose values would swamp the others'.
+    v[3 * 3..6 * 3].fill(1e4);
+    let (slopes, sinks) = ([-0.5, 0.25], [0.75, -0.5]);
+    // Each row's first two keys and its own with the one before; the last row picks none.
+    let rows = [(7, 0, 0), (8, 0, 0), (12, 4, 1)];
+    let picks_of =
+        |&(place, first, _): &(usize, usize, usize)| [first, first + 1, place - 1, place];
+    let words: Vec<u8> = rows
+        .iter()
+        .flat_map(picks_of)
+        .map(|p| u32::try_from(p).unwrap())
+        .chain([UNPICKED; 4])
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let (sent, done) = mpsc::channel();
+    let (queries_, k_, v_) = (queries.clone(), k.clone(), v.clone());
+    // The picks and the output share a memory, so a lock held on one while the other is taken would never end.
+    thread::spawn(move || {
+        let buffers = [&k_, &v_].map(|values| buffer(t, values));
+        let backend = Backend::new();
+        let room = TensorDesc::new(t, [4, 6]).byte_len();
+        let words_desc = TensorDesc::new(DType::U8, [words.len()]);
+        let mut picks = backend.alloc_with_room(&words_desc, room).unwrap();
+        picks.writer().write(0, &words).unwrap();
+        let out = backend.alloc_after(&picks, &TensorDesc::new(t, [4, 6]));
+        // Two rows of a sequence whose keys are rows 0.. from place 0, and two of one whose keys are rows 1.. from place 4.
+        let readings =
+            [(7, 0, 0, 9, 0..16), (12, 4, 1, 10, 16..32)].map(|(start, first, at, held, own)| {
+                Reading {
+                    start,
+                    first,
+                    at,
+                    held,
+                    queries: &queries_[own],
+                }
+            });
+        let [slopes, sinks] = [slopes, sinks].map(|of| Buffer::from_f32s(&of));
+        let combining = Combining {
+            steps: vec![ScoreStep::Distance(&slopes)],
+            sink: Some(&sinks),
+        };
+        let got = read_small_by(
+            &readings,
+            [&buffers[0], &buffers[1]],
+            out.unwrap().unwrap(),
+            |b, batch, queries, sequences, out| {
+                b.attend_picked(
+                    batch,
+                    &SMALL,
+                    &combining,
+                    queries,
+                    sequences,
+                    (&picks, 4),
+                    out,
+                )
+            },
+        );
+        sent.send(got).unwrap();
+    });
+    let got = done.recv_timeout(Duration::from_secs(10)).unwrap();
+    let mut want: Vec<f32> = rows
+        .iter()
+        .zip(queries.chunks(8))
+        .flat_map(|(row @ &(place, first, at), q)| {
+            let reads = picks_of(row).map(|key| {
+                let held = at + key - first;
+                (key, &k[held * 4..][..4], &v[held * 3..][..3])
+            });
+            let score = |head: usize, score, distance| score + slopes[head] * distance;
+            formula(q, place, &reads, score, Some(sinks))
+        })
+        .collect();
+    want.extend([0.0; 6]);
+    common::close(&got, &want, 1e-6);
 }

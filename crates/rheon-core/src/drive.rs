@@ -94,7 +94,8 @@ pub trait Drive<B: Backend>: Architecture<B> {
         Ok(after)
     }
 
-    /// Where `plan`, as the passes left it, is cut, and the landings at its [`Cut::Land`]s, in order.
+    /// Where `plan`, as the passes left it, is cut, and the landings at its [`Cut::Land`]s, in order. Landings may hold what one
+    /// encoding of the plan carries between them, so each encoding asks for its own, even of the same plan.
     fn cuts(&self, plan: &StepPlan<B>) -> (Vec<Cut>, Vec<Self::Landing>) {
         let _ = plan;
         (Vec::new(), Vec::new())

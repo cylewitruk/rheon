@@ -9,6 +9,7 @@ repository.workspace = true
 [features]
 attn = ["base", "dep:rheon-layers-attn"]
 base = ["dep:rheon-layers-base"]
+embed = ["base", "dep:rheon-layers-embed"]
 ffn = ["base", "dep:rheon-layers-ffn"]
 moe = ["ffn", "dep:rheon-layers-moe"]
 residual = ["base", "dep:rheon-layers-residual"]
@@ -20,6 +21,7 @@ rheon-core.workspace = true
 rheon-queue.workspace = true
 rheon-layers-attn = { workspace = true, optional = true }
 rheon-layers-base = { workspace = true, optional = true }
+rheon-layers-embed = { workspace = true, optional = true }
 rheon-layers-ffn = { workspace = true, optional = true }
 rheon-layers-moe = { workspace = true, optional = true }
 rheon-layers-residual = { workspace = true, optional = true }
@@ -53,17 +55,54 @@ objc2-metal = { workspace = true, features = [
 [dev-dependencies]
 half.workspace = true
 rheon-arch-glm5.workspace = true
-rheon-backend-cpu = { workspace = true, features = ["attn", "moe", "quant-mlx", "residual", "ssm"] }
+rheon-arch-qwen35.workspace = true
+rheon-arch-qwen4.workspace = true
+rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "moe", "quant-mlx", "residual", "ssm"] }
 rheon-experts.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+rheon-experts-ssd.workspace = true
 
 [[test]]
 name = "base"
 required-features = ["quant-mlx"]
 
 [[test]]
+name = "attend"
+required-features = ["attn"]
+
+[[test]]
+name = "products"
+required-features = ["moe", "quant-mlx"]
+
+[[test]]
+name = "delta"
+required-features = ["ssm"]
+
+[[test]]
+name = "packed"
+required-features = ["moe"]
+
+[[test]]
+name = "qwen"
+required-features = ["attn", "embed", "moe", "quant-mlx", "residual", "ssm"]
+
+[[test]]
+name = "ngrams"
+required-features = ["embed", "ssm"]
+
+[[test]]
+name = "values"
+required-features = ["base"]
+
+[[test]]
 name = "residual"
+required-features = ["residual"]
+
+[[test]]
+name = "streams"
 required-features = ["residual"]
 
 [[test]]
@@ -73,6 +112,10 @@ required-features = ["ssm", "quant-mlx"]
 [[test]]
 name = "attn"
 required-features = ["attn", "quant-mlx"]
+
+[[test]]
+name = "index"
+required-features = ["attn"]
 
 [[test]]
 name = "model"

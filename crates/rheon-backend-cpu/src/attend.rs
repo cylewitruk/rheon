@@ -2,10 +2,10 @@
 
 use std::ops::Range;
 
-use rheon_core::Result;
+use rheon_core::{Error, Result};
 use rheon_layers_attn::{
-    Attend, AttendParams, Combining, KeyedRows, Rotate, RotateParams, ScoreStep, Sources, Span,
-    check_attend, check_rotate,
+    Attend, AttendParams, AttendPicked, Combining, KeyedRows, Rotate, RotateParams, ScoreStep,
+    Sources, Span, UNPICKED, check_attend, check_attend_picked, check_rotate,
 };
 use rheon_layers_base::Unary;
 
@@ -32,6 +32,8 @@ pub enum Op {
         sink: Option<Buffer>,
         queries: Buffer,
         sequences: Vec<Keyed>,
+        /// What each row reads, if another op wrote it: `u32` places, so many a row; else each sequence's `reads`.
+        picks: Option<(Buffer, usize)>,
         out: Buffer,
     },
 }
@@ -45,9 +47,13 @@ pub enum Step {
 /// One sequence's keys and values, and what each of its rows reads of them.
 pub struct Keyed {
     start: usize,
+    rows: usize,
     first: usize,
+    /// Keys there are.
+    held: usize,
     keys: Vec<Segment>,
     values: Vec<Segment>,
+    /// Of each row, unless it reads what picks name.
     reads: Vec<Vec<Range<usize>>>,
 }
 
@@ -63,7 +69,8 @@ impl Op {
                 out,
             } => {
                 let frequencies = frequencies.to_f32s();
-                let places = spans.iter().flat_map(|s| s.start..s.start + s.rows);
+                let places = (spans.iter())
+                    .flat_map(|s| (0..s.rows).map(move |j| s.start + params.stride * j));
                 let values = t.read(&x);
                 let values: Vec<f32> = values
                     .chunks_exact(params.heads * params.dim)
@@ -79,6 +86,7 @@ impl Op {
                 sink,
                 queries,
                 sequences,
+                picks,
                 out,
             } => {
                 let steps: Vec<_> = steps
@@ -92,13 +100,63 @@ impl Op {
                 let combining = (steps, sink.map(|sink| sink.to_f32s()));
                 let queries = t.read(&queries);
                 let mut rows = queries.chunks_exact(params.heads * params.key);
+                let widths = (
+                    params.key_heads * params.key,
+                    params.key_heads * params.value,
+                );
+                // Owned, so that no lock is held while others are taken.
+                let picked = picks
+                    .as_ref()
+                    .map(|(buffer, width)| {
+                        let words = buffer.lock();
+                        let mut rows = words.chunks_exact(width * 4);
+                        sequences
+                            .iter()
+                            .map(|s| {
+                                let places = s.start..s.start + s.rows;
+                                // Places first: `zip` takes a row of picks before it finds the places ended.
+                                let rows = places.zip(rows.by_ref());
+                                rows.map(|(place, words)| row_picks(words, place, s))
+                                    .collect::<Result<Vec<_>>>()
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .transpose()?;
                 let mut values = Vec::new();
-                for s in &sequences {
-                    let keys = attn::read(t, &s.keys, params.key_heads * params.key);
-                    let held = attn::read(t, &s.values, params.key_heads * params.value);
-                    for ((reads, row), place) in s.reads.iter().zip(rows.by_ref()).zip(s.start..) {
-                        let keyed = (&keys[..], &held[..], place, s.first);
-                        values.extend(attended(t, &params, &combining, row, keyed, reads));
+                for (i, s) in sequences.iter().enumerate() {
+                    let Some(picked) = &picked else {
+                        // Every key and value, once for all rows.
+                        let keys = attn::read(t, &s.keys, widths.0);
+                        let held = attn::read(t, &s.values, widths.1);
+                        for ((reads, row), place) in
+                            s.reads.iter().zip(rows.by_ref()).zip(s.start..)
+                        {
+                            let at = reads.iter().cloned().flatten();
+                            let places = at.map(|at| (at, s.first + at));
+                            values.extend(attended(
+                                t,
+                                &params,
+                                &combining,
+                                row,
+                                (&keys, &held, place),
+                                &places,
+                            ));
+                        }
+                        continue;
+                    };
+                    // Only the keys and values that a row picks.
+                    for ((at, row), place) in picked[i].iter().zip(rows.by_ref()).zip(s.start..) {
+                        let keys = attn::read_rows(t, &s.keys, widths.0, at);
+                        let held = attn::read_rows(t, &s.values, widths.1, at);
+                        let places = at.iter().enumerate().map(|(i, &at)| (i, s.first + at));
+                        values.extend(attended(
+                            t,
+                            &params,
+                            &combining,
+                            row,
+                            (&keys, &held, place),
+                            &places,
+                        ));
                     }
                 }
                 t.write(&out, &values)
@@ -152,26 +210,27 @@ impl Loaded {
     }
 }
 
-/// What the heads of the row at `place` read. The first key is at `first`.
+/// What the heads of the row at `place` read: the keys and values that `places` gives, each one's index in `keys` and `values`, and its
+/// place.
 fn attended(
     t: Element,
     p: &AttendParams,
     (steps, sinks): &(Vec<Loaded>, Option<Vec<f32>>),
     row: &[f32],
-    (keys, values, place, first): (&[f32], &[f32], usize, usize),
-    reads: &[Range<usize>],
+    (keys, values, place): (&[f32], &[f32], usize),
+    places: &(impl Iterator<Item = (usize, usize)> + Clone),
 ) -> Vec<f32> {
     let shared = p.heads / p.key_heads;
-    let of = |width: usize, place: usize, head: usize| {
-        let at = (place * p.key_heads + head / shared) * width;
+    let of = |width: usize, at: usize, head: usize| {
+        let at = (at * p.key_heads + head / shared) * width;
         at..at + width
     };
-    let places = || reads.iter().cloned().flatten();
     let mut out = Vec::with_capacity(p.heads * p.value);
     for (head, query) in row.chunks_exact(p.key).enumerate() {
-        let scores: Vec<f32> = places()
-            .map(|at| {
-                let distance = distance(place, first + at);
+        let scores: Vec<f32> = places
+            .clone()
+            .map(|(at, key)| {
+                let distance = distance(place, key);
                 let score = p.scale * dot(query, &keys[of(p.key, at, head)]);
                 steps
                     .iter()
@@ -180,7 +239,7 @@ fn attended(
             .collect();
         let weights = softmax(&scores, sinks.as_ref().map(|sinks| sinks[head]));
         let mut sums = vec![0.0_f64; p.value];
-        for (at, weight) in places().zip(&weights) {
+        for ((at, _), weight) in places.clone().zip(&weights) {
             for (sum, v) in sums.iter_mut().zip(&values[of(p.value, at, head)]) {
                 *sum += weight * f64::from(*v);
             }
@@ -248,31 +307,93 @@ impl<S: Sources> Attend<S> for Backend {
         batch.run(Command::Attend(Op::Attend {
             t,
             params: *params,
-            steps: combining
-                .steps
-                .iter()
-                .map(|step| match step {
-                    ScoreStep::Each(op) => Step::Each(*op),
-                    ScoreStep::Offset(buffer) => Step::Offset(buffer.alias()),
-                    ScoreStep::Distance(buffer) => Step::Distance(buffer.alias()),
-                })
-                .collect(),
+            steps: steps(combining),
             sink: combining.sink.map(Buffer::alias),
             queries: queries.alias(),
-            sequences: sequences
-                .iter()
-                .map(|s| Keyed {
-                    keys: attn::alias(&s.keys),
-                    values: attn::alias(&s.values),
-                    start: s.start,
-                    first: s.first,
-                    reads: reads.by_ref().take(s.rows).collect(),
-                })
-                .collect(),
+            sequences: keyed(sequences, |rows| reads.by_ref().take(rows).collect()),
+            picks: None,
             out: out.alias(),
         }));
         Ok(())
     }
+}
+
+impl AttendPicked for Backend {
+    fn attend_picked(
+        &self,
+        batch: &mut Batch,
+        params: &AttendParams,
+        combining: &Combining<'_, Self>,
+        queries: &Buffer,
+        sequences: &[KeyedRows<'_, Self>],
+        (picks, width): (&Buffer, usize),
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(params.dtype)?;
+        check_attend_picked(params, combining, queries, sequences, (picks, width), out)?;
+        batch.run(Command::Attend(Op::Attend {
+            t,
+            params: *params,
+            steps: steps(combining),
+            sink: combining.sink.map(Buffer::alias),
+            queries: queries.alias(),
+            sequences: keyed(sequences, |_| Vec::new()),
+            picks: Some((picks.alias(), width)),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+}
+
+/// Each sequence's keys and values, and what its rows read, as `reads` gives them for so many rows.
+fn keyed(
+    sequences: &[KeyedRows<'_, Backend>],
+    mut reads: impl FnMut(usize) -> Vec<Vec<Range<usize>>>,
+) -> Vec<Keyed> {
+    (sequences.iter())
+        .map(|s| Keyed {
+            keys: attn::alias(&s.keys),
+            values: attn::alias(&s.values),
+            start: s.start,
+            rows: s.rows,
+            first: s.first,
+            held: s.keys.iter().map(|rows| rows.rows).sum(),
+            reads: reads(s.rows),
+        })
+        .collect()
+}
+
+/// The steps of `combining`.
+fn steps(combining: &Combining<'_, Backend>) -> Vec<Step> {
+    (combining.steps.iter())
+        .map(|step| match step {
+            ScoreStep::Each(op) => Step::Each(*op),
+            ScoreStep::Offset(buffer) => Step::Offset(buffer.alias()),
+            ScoreStep::Distance(buffer) => Step::Distance(buffer.alias()),
+        })
+        .collect()
+}
+
+/// The keys that a row at `place` of `s` reads, from its row of picks, `u32` places: their indices among the sequence's keys, from its first
+/// key through the row's own place, ascending, then [`UNPICKED`]. Fails if it names another place.
+fn row_picks(words: &[u8], place: usize, s: &Keyed) -> Result<Vec<usize>> {
+    let mut words = words.as_chunks().0.iter().map(|&w| u32::from_le_bytes(w));
+    let mut at: Vec<usize> = Vec::new();
+    for pick in words.by_ref().take_while(|&p| p != UNPICKED) {
+        let index = usize::try_from(pick)
+            .ok()
+            .and_then(|p| p.checked_sub(s.first));
+        let fits =
+            |i: usize| i < s.held && s.first + i <= place && at.last().is_none_or(|&l| i > l);
+        let Some(index) = index.filter(|&i| fits(i)) else {
+            return Err(Error::Shape(format!("row {place} picks {pick}")));
+        };
+        at.push(index);
+    }
+    if words.any(|p| p != UNPICKED) {
+        return Err(Error::Shape(format!("row {place} picks after its last")));
+    }
+    Ok(at)
 }
 
 #[cfg(test)]

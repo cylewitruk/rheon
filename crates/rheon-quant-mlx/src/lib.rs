@@ -352,6 +352,54 @@ impl AffineParams {
         Ok([rows, cols])
     }
 
+    /// Quantizes `values`, a row-major matrix of `cols` columns, to this format with `bf16` scales and biases: each group's least
+    /// value, rounded, is its bias, and the rest of its range over the largest level, rounded, its scale; each value takes the
+    /// nearest level of those. MLX's format, not its quantizer's bytes. Fails unless rows are whole groups.
+    pub fn quantize(self, values: &[f32], cols: usize) -> Result<Quantized> {
+        if cols == 0 || !cols.is_multiple_of(self.group_size) || !values.len().is_multiple_of(cols)
+        {
+            return Err(Error::Shape(format!(
+                "{} values in rows of {cols}, in groups of {}",
+                values.len(),
+                self.group_size
+            )));
+        }
+        let top = f32::from(u8::try_from(self.mask()).unwrap_or(u8::MAX));
+        let groups = values.len() / self.group_size;
+        let mut out = Quantized {
+            weight: Vec::with_capacity(values.len() / self.per_word()),
+            scales: Vec::with_capacity(groups),
+            biases: Vec::with_capacity(groups),
+        };
+        for group in values.chunks_exact(self.group_size) {
+            let least = group.iter().copied().fold(f32::INFINITY, f32::min);
+            let most = group.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let bias = bf16::from_f32(least);
+            let scale = bf16::from_f32((most - bias.to_f32()).max(0.0) / top);
+            let (b, s) = (bias.to_f32(), scale.to_f32());
+            let level = |v: f32| {
+                let q = if s > 0.0 { ((v - b) / s).round() } else { 0.0 };
+                // Clamped to the levels, so the conversion is exact.
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped"
+                )]
+                let q = q.clamp(0.0, top) as u32;
+                q
+            };
+            for word in group.chunks_exact(self.per_word()) {
+                let packed = (word.iter().enumerate()).fold(0_u32, |w, (i, &v)| {
+                    w | level(v) << (i * usize::from(self.bits))
+                });
+                out.weight.push(packed);
+            }
+            out.scales.push(scale);
+            out.biases.push(bias);
+        }
+        Ok(out)
+    }
+
     /// Elements packed in one `u32` word.
     const fn per_word(self) -> usize {
         32 / self.bits as usize
@@ -360,6 +408,17 @@ impl AffineParams {
     const fn mask(self) -> u32 {
         (1 << self.bits) - 1
     }
+}
+
+/// A matrix that [`AffineParams::quantize`] quantized: its packed words, and each group's scale and bias, row-major as MLX stores them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quantized {
+    /// Packed values, low bits first.
+    pub weight: Vec<u32>,
+    /// Each group's scale.
+    pub scales: Vec<bf16>,
+    /// Each group's bias.
+    pub biases: Vec<bf16>,
 }
 
 /// A quantized weight matrix borrowed from its tensors, with scales and biases decoded to `f32`.

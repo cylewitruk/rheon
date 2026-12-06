@@ -4,7 +4,7 @@ use rheon_core::{Profile, QuantFormat, Result};
 use rheon_layers_base::Linear;
 use rheon_layers_ssm::{
     DeltaState, ExactGatedDelta, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams,
-    GatedDeltaWeights, check_gated_delta,
+    GatedDeltaWeights, OutputGate, check_gated_delta,
 };
 
 use crate::{
@@ -148,7 +148,11 @@ impl Op {
                 }
             };
             let z = &z[h * p.value_dim..][..p.value_dim];
-            out.extend(normed.iter().zip(z).map(|(n, z)| t.round(silu(*z) * n)));
+            let gate = |z: f32| match p.gate {
+                OutputGate::Silu => silu(z),
+                OutputGate::Sigmoid => sigmoid(z),
+            };
+            out.extend(normed.iter().zip(z).map(|(n, z)| t.round(gate(*z) * n)));
         }
         self.weights.o.product(t, a.o, &out)
     }

@@ -1,6 +1,6 @@
 //! Residuals: how a sublayer reads the streams between layers, and how its output goes back into them.
 //!
-//! The streams are one activation value. A [`Plain`] residual has one stream per row; [`HyperConnections`] have
+//! The streams are one activation value. A [`Plain`] residual has one stream per row; [`HyperConnections`] and [`GatedStreams`] have
 //! several, which a sublayer mixes with weights computed from the streams themselves. What a sublayer computes on
 //! entry and needs to write its output back is its [`Mix`].
 
@@ -17,6 +17,8 @@ pub trait ResidualKind: 'static {
     type Params: Streams;
     /// Weights of one sublayer.
     type Weights<B: Backend>: Send + Sync;
+    /// Weights of what joins the streams into the rows that the head reads.
+    type Last<B: Backend>: Send + Sync;
 }
 
 /// Shape of the streams.
@@ -86,6 +88,8 @@ pub struct PlainWeights<B: Backend> {
 impl ResidualKind for Plain {
     type Params = PlainParams;
     type Weights<B: Backend> = PlainWeights<B>;
+    /// The weight of the last norm, `f32`.
+    type Last<B: Backend> = B::Buffer;
 }
 
 /// Several streams, mixed into each sublayer's input and back by weights computed from them.
@@ -166,6 +170,106 @@ pub struct HyperWeights<B: Backend> {
 impl ResidualKind for HyperConnections {
     type Params = HyperParams;
     type Weights<B: Backend> = HyperWeights<B>;
+    /// The weight of the last norm, `f32`.
+    type Last<B: Backend> = B::Buffer;
+}
+
+/// Several streams; each sublayer reads the mean of the normed streams, each value weighed by a low-rank mixer of them, and its output
+/// is added to each stream, weighed per stream. Qwen4's.
+#[derive(Clone, Copy, Debug)]
+pub struct GatedStreams;
+
+/// Settings of [`GatedStreams`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GatedParams {
+    /// Activation type, `T`.
+    pub dtype: DType,
+    /// Width of a stream.
+    pub hidden: usize,
+    /// Number of streams.
+    pub streams: usize,
+    /// Rank of the mixer.
+    pub rank: usize,
+    /// Epsilon of the streams' norms.
+    pub norm_eps: f32,
+}
+
+impl GatedParams {
+    /// Descriptor of the weights of `n` rows' outputs on each stream.
+    pub fn inject(&self, n: usize) -> TensorDesc {
+        TensorDesc::new(self.dtype, [n, self.streams])
+    }
+}
+
+impl Streams for GatedParams {
+    fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    fn count(&self) -> usize {
+        self.streams
+    }
+}
+
+/// Weights of one [`GatedStreams`] mixer. `W` is the width of all streams, `streams · hidden`.
+#[derive(Debug)]
+pub struct GatedWeights<B: Backend> {
+    /// The type that `down`, `up` and `inject` are stored in.
+    pub stored: DType,
+    /// Weight of each stream's norm, as it is applied, `[W]`, `f32`.
+    pub norm: B::Buffer,
+    /// Down to the rank, `[rank, W]`.
+    pub down: B::Buffer,
+    /// Back up, `[W, rank]`.
+    pub up: B::Buffer,
+    /// How much of the output each stream gets, `[streams, W]`; none in the last mixer.
+    pub inject: Option<B::Buffer>,
+}
+
+impl ResidualKind for GatedStreams {
+    type Params = GatedParams;
+    type Weights<B: Backend> = GatedWeights<B>;
+    /// A mixer without `inject`.
+    type Last<B: Backend> = GatedWeights<B>;
+}
+
+/// Checks the sizes of a [`GatedStreams`] mixer, which injects if `injects`, on `streams`, whose mixed rows go to `out`, before anything
+/// is encoded. Returns the number of rows.
+pub fn check_gated<B: Backend>(
+    params: &GatedParams,
+    weights: &GatedWeights<B>,
+    injects: bool,
+    streams: &B::Buffer,
+    out: &B::Buffer,
+) -> Result<usize> {
+    let rows = check_start(params, out, streams)?;
+    let width = params.streams.checked_mul(params.hidden);
+    let width = width.filter(|_| params.rank > 0 && params.streams > 0);
+    let width = width.ok_or_else(|| Error::Shape(format!("streams of {params:?}")))?;
+    let stored = weights.stored;
+    for (buffer, dtype, shape) in [
+        (&weights.norm, DType::F32, &[width][..]),
+        (&weights.down, stored, &[params.rank, width]),
+        (&weights.up, stored, &[width, params.rank]),
+    ] {
+        TensorDesc::new(dtype, shape).check_bytes(buffer.byte_len())?;
+    }
+    match (&weights.inject, injects) {
+        (Some(inject), true) => {
+            TensorDesc::new(stored, [params.streams, width]).check_bytes(inject.byte_len())?;
+        }
+        (None, false) => {}
+        _ => {
+            return Err(Error::Shape(
+                "a mixer injects into the streams in a sublayer, not before the head".into(),
+            ));
+        }
+    }
+    Ok(rows)
 }
 
 /// Checks the sizes of a [`Residual::start`] call, before anything is encoded. Returns the number of rows.
@@ -281,12 +385,12 @@ pub trait Residual<K: ResidualKind>: Backend {
         })
     }
 
-    /// Encodes the merged and normalized rows, with the `f32` weight of the norm that the architecture selects.
+    /// Encodes the rows that the head reads, joined from the streams by `last`, which the architecture selects.
     fn merge(
         &self,
         batch: &mut Self::Batch,
         params: &K::Params,
-        norm: &Self::Buffer,
+        last: &K::Last<Self>,
         streams: &Self::Buffer,
         out: &mut Self::Buffer,
     ) -> Result<()>;

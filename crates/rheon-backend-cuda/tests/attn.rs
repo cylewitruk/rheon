@@ -45,6 +45,7 @@ fn rotated<B: Rotate + ReadBack>(backend: &B, dtype: DType, rotated: usize) -> V
         heads: 3,
         dim: 10,
         rotated,
+        stride: 1,
     };
     let spans = [
         Span { start: 0, rows: 2 },

@@ -42,7 +42,7 @@ pub use records::{
     NoExpert, RecordLayout, RecordMatrix, RecordPart, Records, Set,
 };
 pub use sequence::{Boundary, Cut, Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
-pub use tensor::{TensorDesc, TensorSource, TensorView};
+pub use tensor::{Layered, TensorDesc, TensorSource, TensorView};
 
 /// What [`best_token`] says of a row with a score that isn't a number.
 pub const NOT_A_NUMBER: u32 = u32::MAX;
@@ -60,6 +60,16 @@ pub fn best_token(scores: impl IntoIterator<Item = f32>) -> u32 {
         }
     }
     best.map_or(NOT_A_NUMBER, |(_, id)| id)
+}
+
+/// How two scored things rank: the higher score first, NaN last, and of equal scores the lower id. One total order: keeping the best
+/// `k` and sorting them is the same as sorting all and keeping the first `k`.
+pub fn rank<I: Ord>(a: &(f32, I), b: &(f32, I)) -> std::cmp::Ordering {
+    let scores = match (a.0.is_nan(), b.0.is_nan()) {
+        (false, false) => b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal),
+        (a, b) => a.cmp(&b),
+    };
+    scores.then_with(|| a.1.cmp(&b.1))
 }
 
 /// What a check keeps, as [`decide`] says.

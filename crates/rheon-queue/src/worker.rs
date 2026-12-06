@@ -35,6 +35,8 @@ pub enum Step<C, K = Infallible> {
     Wait(Completion),
     /// Runs a command.
     Run(C),
+    /// Ends a part: what follows is committed apart, as when each launch is timed alone.
+    Cut,
 }
 
 /// Encodes parts of commands, and commits them.
@@ -125,6 +127,10 @@ pub fn run<C, K: HostCheck, P: Parts<C>>(steps: Vec<Step<C, K>>, parts: &mut P) 
     while let Some(step) = steps.next() {
         match step {
             Step::Run(command) => part.push(command),
+            Step::Cut => {
+                let committed = commit(&mut part, parts, &mut running)?;
+                running.extend(committed);
+            }
             Step::Wait(completion) if succeeded(&completion) => seen += 1,
             Step::Wait(completion) => {
                 let committed = commit(&mut part, parts, &mut running)?;
@@ -136,7 +142,7 @@ pub fn run<C, K: HostCheck, P: Parts<C>>(steps: Vec<Step<C, K>>, parts: &mut P) 
                 while let Some(step) = steps.next_if(|step| match step {
                     Step::Run(_) => true,
                     Step::Wait(completion) => after.is_empty() || succeeded(completion),
-                    Step::Check(_) => false,
+                    Step::Check(_) | Step::Cut => false,
                 }) {
                     match step {
                         Step::Run(command) => after.push(command),
@@ -149,7 +155,7 @@ pub fn run<C, K: HostCheck, P: Parts<C>>(steps: Vec<Step<C, K>>, parts: &mut P) 
                             }
                             seen += 1;
                         }
-                        Step::Check(_) => {}
+                        Step::Check(_) | Step::Cut => {}
                     }
                 }
                 let known = waits.iter().any(failed);

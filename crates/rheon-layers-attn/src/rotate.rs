@@ -51,12 +51,14 @@ pub struct RotateParams {
     pub dim: usize,
     /// The first channels of a head that turn, an even number; the others pass unchanged. All of them for most models.
     pub rotated: usize,
+    /// Places from one row of a span to the next: 1, or a block's for keys that stand for blocks of rows.
+    pub stride: usize,
 }
 
 /// Rotation of heads by their row's place.
 pub trait Rotate: Backend {
     /// Encodes each head of each row of `x`, rotated: of its first `rotated` channels, channel `i` of the first half with channel `i`
-    /// of the second, by `a = place · frequencies[i]`. `T(first · cos(a) - second · sin(a))` and `T(second · cos(a) + first · sin(a))`,
+    /// of the second, by `a = place · frequencies[i]`, where row `j` of a span is at `start + stride · j`. `T(first · cos(a) - second · sin(a))` and `T(second · cos(a) + first · sin(a))`,
     /// all in `f32`; the head's other channels are as they were. `frequencies` are `f32`, the first span's rows come first.
     fn rotate(
         &self,
@@ -79,13 +81,14 @@ pub fn check_rotate<B: Backend>(
 ) -> Result<()> {
     let width = params.heads.checked_mul(params.dim).filter(|&w| w > 0);
     let turns = params.rotated.is_multiple_of(2) && (1..=params.dim).contains(&params.rotated);
-    let width = width.filter(|_| turns);
+    let width = width.filter(|_| turns && params.stride > 0);
     let width = width.ok_or_else(|| Error::Shape(format!("a rotation of {params:?}")))?;
     TensorDesc::new(DType::F32, [params.rotated / 2]).check_bytes(frequencies.byte_len())?;
     let rows = TensorDesc::count_rows(params.dtype, width, x.byte_len())?;
     TensorDesc::new(params.dtype, [rows, width]).check_bytes(out.byte_len())?;
     let total = spans.iter().try_fold(0_usize, |all, span| {
-        span.start.checked_add(span.rows)?;
+        let last = span.rows.saturating_sub(1).checked_mul(params.stride)?;
+        span.start.checked_add(last)?;
         all.checked_add(span.rows)
     });
     if total != Some(rows) {

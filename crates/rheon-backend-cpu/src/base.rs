@@ -348,12 +348,14 @@ impl Op {
             } => {
                 let ones = vec![1.0; params.width];
                 let weight = weight.map_or(ones, |weight| weight.to_f32s());
+                let groups = weight.chunks_exact(params.width).cycle();
                 let values: Vec<f32> = t
                     .read(&x)
                     .chunks_exact(params.width)
-                    .flat_map(|x| {
+                    .zip(groups)
+                    .flat_map(|(x, weight)| {
                         let inverse = inverse_rms(x, params.eps);
-                        x.iter().zip(&weight).map(move |(x, w)| x * inverse * w)
+                        x.iter().zip(weight).map(move |(x, w)| x * inverse * w)
                     })
                     .collect();
                 t.write(&out, &values)
@@ -1000,7 +1002,10 @@ impl RmsNormOnce for Backend {
         let rows = t.rows(x, params.width)?;
         params.rows(rows).check_bytes(out.byte_len())?;
         if let Some(weight) = weight {
-            TensorDesc::new(DType::F32, [params.width]).check_bytes(weight.byte_len())?;
+            let groups = TensorDesc::count_rows(DType::F32, params.width, weight.byte_len())?;
+            if !rows.is_multiple_of(groups) {
+                return Err(Error::Shape(format!("{rows} rows of {groups} groups")));
+            }
         }
         batch.run(Command::Base(Op::RmsNormOnce {
             t,

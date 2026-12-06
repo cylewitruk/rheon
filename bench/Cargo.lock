@@ -57,18 +57,22 @@ name = "bench-experts"
 version = "0.1.0"
 dependencies = [
  "half",
+ "libc",
  "memmap2",
  "rheon-backend-cpu",
  "rheon-backend-metal",
  "rheon-bench",
  "rheon-core",
  "rheon-experts",
+ "rheon-layers-attn",
  "rheon-layers-ffn",
  "rheon-layers-moe",
+ "rheon-layers-residual",
  "rheon-quant-mlx",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -452,10 +456,13 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "rheon-core",
+ "rheon-layers-attn",
  "rheon-layers-base",
  "rheon-layers-ffn",
  "rheon-layers-moe",
+ "rheon-layers-residual",
  "rheon-quant-mlx",
+ "rheon-queue",
 ]
 
 [[package]]
@@ -486,6 +493,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-layers-attn"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-layers-base",
+]
+
+[[package]]
 name = "rheon-layers-base"
 version = "0.1.0"
 dependencies = [
@@ -511,12 +526,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-layers-residual"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-layers-base",
+]
+
+[[package]]
 name = "rheon-quant-mlx"
 version = "0.1.0"
 dependencies = [
  "half",
  "rheon-core",
  "serde",
+]
+
+[[package]]
+name = "rheon-queue"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
 ]
 
 [[package]]

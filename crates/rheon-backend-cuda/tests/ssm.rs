@@ -6,7 +6,7 @@ use rheon_core::{
 };
 use rheon_layers_ssm::{
     DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, GatedDelta,
-    GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights,
+    GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights, OutputGate,
 };
 
 mod layers;
@@ -50,6 +50,7 @@ fn gated(dtype: DType) -> GatedDeltaParams {
         value_dim: 5,
         taps: 4,
         norm_eps: 1e-6,
+        gate: OutputGate::Silu,
     }
 }
 

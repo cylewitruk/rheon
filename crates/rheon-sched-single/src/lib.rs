@@ -480,11 +480,7 @@ where
         } else {
             step.stage(&mut self.sequence, tokens.len())?;
         }
-        let (mut cuts, landings) = self.model.cuts(&plan);
-        if let Some((stage, ..)) = decide {
-            cuts.push(Cut::Land(stage));
-            cuts.sort_by_key(|cut| cut.stage());
-        }
+        let (cuts, landings) = self.cuts(&plan, decide.map(|(stage, ..)| stage));
         // The stages where the host takes part, in order: the model's landings, and the decision.
         let mut lands = (cuts.iter()).filter_map(|cut| match cut {
             Cut::Land(stage) => Some(*stage),
@@ -562,6 +558,31 @@ where
             guess,
             submitted,
         })
+    }
+
+    /// How many times a step of `shape`, scoring `scored`, waits for the host: the model's landings, and the decision of a check that
+    /// the host decides, as the model and the passes plan them.
+    pub fn landings(&self, shape: StepShape, scored: Scored) -> Result<usize> {
+        let (plan, picking) = self.plan(shape, scored)?;
+        let decide = match self.model.draft(&plan, picking) {
+            Some(Draft::Decided { stage, .. }) => Some(stage),
+            _ => None,
+        };
+        let (cuts, _) = self.cuts(&plan, decide);
+        Ok(cuts
+            .iter()
+            .filter(|cut| matches!(cut, Cut::Land(_)))
+            .count())
+    }
+
+    /// Where `plan` is cut: the model's cuts, and a landing at stage `decide` for the host's decision, if there is one.
+    fn cuts(&self, plan: &StepPlan<B>, decide: Option<usize>) -> (Vec<Cut>, Vec<A::Landing>) {
+        let (mut cuts, landings) = self.model.cuts(plan);
+        if let Some(stage) = decide {
+            cuts.push(Cut::Land(stage));
+            cuts.sort_by_key(|cut| cut.stage());
+        }
+        (cuts, landings)
     }
 
     /// The plan of a step of `shape`, scoring as `scored` asks where the model can, rewritten by the passes; and whether the device

@@ -1,0 +1,38 @@
+[package]
+name = "rheon-arch-qwen4"
+description = "Qwen4 for rheon: its settings, the names of its tensors, and its choices, with experts or dense."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-arch-qwen35.workspace = true
+rheon-core.workspace = true
+rheon-decoder.workspace = true
+rheon-experts.workspace = true
+rheon-layers-attn.workspace = true
+rheon-layers-base.workspace = true
+rheon-layers-embed.workspace = true
+rheon-layers-ffn.workspace = true
+rheon-layers-moe.workspace = true
+rheon-layers-residual.workspace = true
+rheon-layers-ssm.workspace = true
+rheon-mixers.workspace = true
+rheon-states.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+
+[target.'cfg(unix)'.dependencies]
+rheon-decoder = { workspace = true, features = ["tables-on-disk"] }
+rheon-experts-ssd.workspace = true
+
+[dev-dependencies]
+rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "ffn", "moe", "residual", "ssm"] }
+rheon-parallel-expert.workspace = true
+rheon-sched-single.workspace = true
+rheon-transport-inproc.workspace = true
+rheon-weights-safetensors.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

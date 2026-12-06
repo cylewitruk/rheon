@@ -44,6 +44,8 @@ struct Shared<B: Backend, R, K> {
     order: Order,
     /// Bytes of a slot.
     slot: usize,
+    /// Whether the experts it holds stay: [`OnDemand::with_stay`].
+    stay: AtomicBool,
 }
 
 /// How threads pick guesses.
@@ -441,6 +443,7 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
             piece: AtomicUsize::new(0),
             order: Order::default(),
             slot,
+            stay: AtomicBool::new(false),
         };
         Ok(Self {
             shared: Arc::new(shared),
@@ -458,6 +461,15 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
             slots.ready.fill(true);
             slots.all_ready = true;
         }
+        self
+    }
+
+    /// The same, which names the experts of a layer that it holds in [`stay`](ExpertStore::stay) if `stay`: for a caller that has given
+    /// it room for everything it will be asked for, so that nothing it holds is dropped. Those named stay pinned while their leases
+    /// last.
+    #[must_use]
+    pub fn with_stay(self, stay: bool) -> Self {
+        self.shared.stay.store(stay, Ordering::Relaxed);
         self
     }
 
@@ -875,6 +887,18 @@ impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
             self.shared.load(loads);
         }
         Ok(leases)
+    }
+
+    fn stay(&self, layer: u16) -> Result<Vec<Lease<B>>> {
+        if !self.shared.stay.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
+        let slots = self.shared.lock();
+        let key = |expert| ExpertKey { layer, expert };
+        let held = slots.places.range(key(0)..=key(u16::MAX));
+        let held =
+            held.filter(|&(&key, &at)| slots.slots[at].status() == SlotStatus::Resident(key));
+        held.map(|(_, &at)| Slot::lease(&slots.slots[at])).collect()
     }
 
     fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {

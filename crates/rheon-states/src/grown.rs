@@ -108,6 +108,11 @@ impl<B: Backend> Grown<B> {
         self.parts.iter().map(|part| part.rows).sum()
     }
 
+    /// Rows that the memory of the last rows has room for; 0 where each step's rows are in a buffer of their own.
+    pub const fn room(&self) -> usize {
+        self.room
+    }
+
     /// The rows, oldest first.
     pub fn cached(&self) -> Vec<CacheRows<'_, B>> {
         let parts = self.parts.iter();
@@ -270,6 +275,23 @@ impl<B: Backend> GrownStep<B> {
             None => kept.cached(),
         };
         Ok((rows, &mut self.next))
+    }
+
+    /// Where the step's rows are written.
+    pub const fn next(&self) -> &B::Buffer {
+        &self.next
+    }
+
+    /// `kept`, which the step was staged from, as the step's readers see it: where it moved, once that is recorded; else where it is.
+    pub fn kept<'a>(&'a self, kept: &'a Grown<B>) -> Vec<CacheRows<'a, B>> {
+        match (&self.moved, self.recorded) {
+            (Some(moved), true) => vec![CacheRows {
+                buffer: moved,
+                start: 0,
+                rows: kept.rows(),
+            }],
+            _ => kept.cached(),
+        }
     }
 
     /// Whether the kept rows move.

@@ -6,8 +6,9 @@ use rheon_core::{
 };
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
-    ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouter, PickRows,
-    RouterParams, RouterWeights, Swiglu, check_experts, check_router, experts_then_combine,
+    ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouter, OfScores,
+    OfScoresParams, PackedRoutes, PartedParams, PickRows, RouterParams, RouterWeights, Softmax,
+    Swiglu, check_experts, check_packed, check_router, experts_then_combine, packed_router,
     pick_order, swiglu_record,
 };
 #[cfg(feature = "quant-mlx")]
@@ -182,6 +183,46 @@ impl MoeRouter for Backend {
 
     fn read_route(&self, params: &RouterParams, route: &Buffer) -> Result<Routing> {
         params.decode(&route.to_bytes())
+    }
+}
+
+/// A softmax's best picks, weighed by their scores, finished on the device: near the host's, not its bytes (Metal's `exp`).
+impl PackedRoutes<Softmax, OfScores> for Backend {
+    fn finish(
+        &self,
+        batch: &mut Batch,
+        params: &PartedParams<OfScoresParams>,
+        logits: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_packed(params)?;
+        let rows = TensorDesc::count_rows(params.logits, params.experts, logits.byte_len())?;
+        packed_router(params)
+            .route(rows)
+            .check_bytes(out.byte_len())?;
+        let weigh = &params.weigh;
+        // A softmax's scores are `f32`, so its weights are rounded to that, then to their own type.
+        let to = Scalar::new(weigh.to.unwrap_or(DType::F32))?;
+        let launch = Launch {
+            kernel: Kernel::new(
+                Family::Moe,
+                "route_softmax",
+                &[Scalar::new(params.logits)?.to_string(), to.to_string()],
+            ),
+            grid: Grid::Groups([rows, 1, 1]),
+            group: [32, 1, 1],
+        };
+        let normalize = i32::from(weigh.normalize.applies(params.top));
+        let arguments = Arguments::default()
+            .buffer(0, view(logits), Use::Read)
+            .buffer(1, view(out), Use::Write)
+            .constant(2, constant(params.experts)?.to_ne_bytes())
+            .constant(3, constant(params.top)?.to_ne_bytes())
+            .constant(4, normalize.to_ne_bytes())
+            .constant(5, weigh.epsilon.to_ne_bytes())
+            .constant(6, weigh.scale.to_ne_bytes());
+        // SAFETY: `logits` holds a value per expert and row, and `out` the route of `rows`.
+        unsafe { base::launch(self, batch, &launch, arguments) }
     }
 }
 

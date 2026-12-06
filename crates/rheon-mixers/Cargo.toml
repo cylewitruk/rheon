@@ -13,5 +13,10 @@ rheon-layers-base.workspace = true
 rheon-layers-ssm.workspace = true
 rheon-states.workspace = true
 
+
+[dev-dependencies]
+rheon-backend-cpu = { workspace = true, features = ["attn"] }
+rheon-weights-safetensors.workspace = true
+
 [lints]
 workspace = true

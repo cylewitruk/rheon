@@ -101,6 +101,23 @@ pub enum Block {
         /// Sublayer index.
         sublayer: u16,
     },
+    /// Adds to the streams what a part makes of the step's tokens and a state of its own: streams and tokens in, streams out.
+    TokenStreams {
+        /// Sublayer index.
+        sublayer: u16,
+    },
+    /// The ids by which such a part reads rows of its tables, of the step's tokens and its kept state, which it reads only: tokens in,
+    /// ids out. The host reads them, and gives the rows to [`TokenRows`](Self::TokenRows).
+    TokenIds {
+        /// Sublayer index.
+        sublayer: u16,
+    },
+    /// As [`TokenStreams`](Self::TokenStreams), with the rows of its tables that the host gathered: streams, tokens and rows in, streams
+    /// out.
+    TokenRows {
+        /// Sublayer index.
+        sublayer: u16,
+    },
     /// Dense feed-forward: a layer without experts, or the shared experts beside routed ones.
     FeedForward {
         /// Sublayer index.
@@ -189,6 +206,9 @@ impl Block {
             Self::Attention { .. } => "attention",
             Self::FeedForward { .. } => "feed-forward",
             Self::Add => "add",
+            Self::TokenStreams { .. } => "token-streams",
+            Self::TokenIds { .. } => "token-ids",
+            Self::TokenRows { .. } => "token-rows",
             Self::Router { .. } => "router",
             Self::Moe { .. } => "moe",
             Self::Dispatch { .. } => "dispatch",
@@ -221,7 +241,11 @@ impl Block {
             | Self::Head => (vec![Activation], vec![Activation]),
             Self::Add => (vec![Activation, Activation], vec![Activation]),
             Self::Best => (vec![Activation], vec![Tokens]),
-            Self::DraftInput { decided: false } => (vec![Activation, Tokens], vec![Activation]),
+            Self::TokenStreams { .. } | Self::DraftInput { decided: false } => {
+                (vec![Activation, Tokens], vec![Activation])
+            }
+            Self::TokenIds { .. } => (vec![Tokens], vec![Tokens]),
+            Self::TokenRows { .. } => (vec![Activation, Tokens, Activation], vec![Activation]),
             Self::DraftInput { decided: true } => {
                 (vec![Activation, Tokens, Tokens], vec![Activation, Tokens])
             }

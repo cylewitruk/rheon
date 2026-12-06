@@ -58,6 +58,11 @@ impl Times {
         done
     }
 
+    /// Adds `nanos` to piece `name`, which were measured elsewhere, such as on a device.
+    pub fn add(&mut self, name: &str, nanos: u64) {
+        *self.parts.entry(name.into()).or_default() += nanos;
+    }
+
     /// What the device says.
     pub const fn device(&mut self, device: Device) {
         self.device = device;

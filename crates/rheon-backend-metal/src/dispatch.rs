@@ -211,6 +211,7 @@ pub struct Dispatch {
     arguments: Arguments,
     grid: Grid,
     group: [usize; 3],
+    label: &'static str,
 }
 
 impl Dispatch {
@@ -233,7 +234,20 @@ impl Dispatch {
             arguments,
             grid,
             group,
+            label: "",
         })
+    }
+
+    /// The same launch, named `label`.
+    #[must_use]
+    pub const fn labelled(mut self, label: &'static str) -> Self {
+        self.label = label;
+        self
+    }
+
+    /// Its name.
+    pub const fn label(&self) -> &'static str {
+        self.label
     }
 
     /// What the launch uses.

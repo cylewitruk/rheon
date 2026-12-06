@@ -9,19 +9,27 @@ repository.workspace = true
 [dependencies]
 rheon-core.workspace = true
 rheon-layers-base.workspace = true
+rheon-layers-embed.workspace = true
 rheon-layers-ffn.workspace = true
 rheon-layers-moe.workspace = true
 rheon-layers-residual.workspace = true
+rheon-layers-ssm.workspace = true
 rheon-mixers.workspace = true
 rheon-states.workspace = true
 serde = { workspace = true, features = ["std"] }
 
+[target.'cfg(unix)'.dependencies]
+rheon-experts-ssd = { workspace = true, optional = true }
+
+[features]
+# N-gram tables read from disk, as rows that the host gathers (on Unix).
+tables-on-disk = ["dep:rheon-experts-ssd"]
+
 [dev-dependencies]
 half.workspace = true
-rheon-backend-cpu = { workspace = true, features = ["attn", "ffn", "moe", "residual", "ssm"] }
+rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "ffn", "moe", "residual", "ssm"] }
 rheon-experts.workspace = true
 rheon-layers-attn.workspace = true
-rheon-layers-ssm.workspace = true
 rheon-weights-safetensors.workspace = true
 
 [lints]

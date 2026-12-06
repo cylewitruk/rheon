@@ -1,0 +1,497 @@
+//! Parts that add to the streams what they make of the step's tokens.
+
+use std::fmt;
+
+use rheon_core::{
+    Backend, DType, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc, WeightArithmetic,
+    ir::Effect,
+};
+#[cfg(all(unix, feature = "tables-on-disk"))]
+use rheon_experts_ssd::{Gather, TableRows};
+use rheon_layers_base::{
+    BiasedLinear, Binary, Elementwise, Embedding, KeptTensor, NormParams, Product, RmsNormOnce,
+};
+use rheon_layers_embed::{GateParams, NGramHash, NGramIds, StreamGate};
+use rheon_layers_residual::Streams;
+use rheon_layers_ssm::{ShortConv, ShortConvParams};
+use rheon_states::{Access, Either, Held, Or, Recurrent, RecurrentParams, State};
+
+/// A part that adds to the streams what it makes of the step's tokens and a state of its own, of a model whose states are `S`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't add to the streams on `{B}` with weights in format `{Q}`, in a model of states `{S}`",
+    label = "this doesn't implement `TokenPart<{B}, {Q}, {S}>`"
+)]
+pub trait TokenPart<B: Backend, Q: QuantFormat, S: State<B>>: 'static {
+    /// Sizes and settings.
+    type Params: Clone + fmt::Debug + PartialEq + Send + Sync;
+    /// What a part keeps.
+    type Weights: Send + Sync;
+
+    /// Whether a part fits the model's `streams` and a state with settings `state`, which it uses as `effect` says. Asked when a
+    /// model is made.
+    fn check(
+        params: &Self::Params,
+        weights: &Self::Weights,
+        streams: &impl Streams,
+        state: &S::Params,
+        effect: Effect,
+    ) -> Result<()>;
+
+    /// Encodes `out`, the streams after the part, of `streams`, for all sequences of a step: rows of the first one come first in
+    /// `tokens`, `streams` and `out`. Its rows of tables are those given, which the host gathered, if any.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a part")]
+    fn encode(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        tokens: (&B::Buffer, Option<&B::Buffer>),
+        streams: &B::Buffer,
+        states: &mut [Held<'_, B, S>],
+        out: &mut B::Buffer,
+    ) -> Result<()>;
+
+    /// A gather that the host is doing.
+    type Pending: Send;
+
+    /// Encodes the ids by which the part reads rows of its tables, of `tokens` and the states, which it only reads. By default, a part
+    /// has none.
+    fn ids(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        tokens: &B::Buffer,
+        states: &mut [Held<'_, B, S>],
+    ) -> Result<B::Buffer> {
+        let _ = (backend, batch, params, weights, tokens, states);
+        Err(Error::Unsupported("a part without ids of rows"))
+    }
+
+    /// Starts gathering the rows that `ids`, the bytes of [`ids`](Self::ids)'s buffer, name, from tables on the host's disk.
+    fn start(params: &Self::Params, weights: &Self::Weights, ids: &[u8]) -> Result<Self::Pending> {
+        let _ = (params, weights, ids);
+        Err(Error::Unsupported("a part without tables on disk"))
+    }
+
+    /// The rows of `pending`, once gathered, in a buffer of `backend`, as [`encode`](Self::encode) takes them.
+    fn finish(backend: &B, params: &Self::Params, pending: Self::Pending) -> Result<B::Buffer> {
+        let _ = (backend, params, pending);
+        Err(Error::Unsupported("a part without tables on disk"))
+    }
+}
+
+/// No such parts: a model's layout has none.
+#[derive(Clone, Copy, Debug)]
+pub struct NoTokens;
+
+/// What [`NoTokens`] has, of which there is nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Never {}
+
+impl<B: Backend, Q: QuantFormat, S: State<B>> TokenPart<B, Q, S> for NoTokens {
+    type Params = Never;
+    type Weights = Never;
+    type Pending = Never;
+
+    fn check(params: &Never, _: &Never, _: &impl Streams, _: &S::Params, _: Effect) -> Result<()> {
+        match *params {}
+    }
+
+    fn encode(
+        _: &B,
+        _: &mut B::Batch,
+        params: &Never,
+        _: &Never,
+        _: (&B::Buffer, Option<&B::Buffer>),
+        _: &B::Buffer,
+        _: &mut [Held<'_, B, S>],
+        _: &mut B::Buffer,
+    ) -> Result<()> {
+        match *params {}
+    }
+}
+
+/// A model's state type that holds a part's, of type `S`, or may.
+pub trait Holds<B: Backend, S: State<B>>: State<B> + Sized {
+    /// Its settings, if it is of the part's kind.
+    fn params(params: &Self::Params) -> Option<&S::Params>;
+
+    /// The part's state, as a stage has it, if it is of its kind.
+    fn held(held: Held<'_, B, Self>) -> Option<Held<'_, B, S>>;
+}
+
+impl<B: Backend, S: State<B>> Holds<B, S> for S {
+    fn params(params: &S::Params) -> Option<&S::Params> {
+        Some(params)
+    }
+
+    fn held(held: Held<'_, B, S>) -> Option<Held<'_, B, S>> {
+        Some(held)
+    }
+}
+
+/// As the first kind.
+impl<B: Backend, S: State<B>, C: State<B>> Holds<B, S> for Either<S, C> {
+    fn params(params: &Or<S::Params, C::Params>) -> Option<&S::Params> {
+        match params {
+            Or::First(params) => Some(params),
+            Or::Second(_) => None,
+        }
+    }
+
+    fn held(held: Held<'_, B, Self>) -> Option<Held<'_, B, S>> {
+        match held.split() {
+            Or::First(held) => Some(held),
+            Or::Second(_) => None,
+        }
+    }
+}
+
+/// Embeddings of hashed n-grams of a row's last tokens, gated into each stream by a key of that stream, and a short convolution of
+/// what was gated, normed (Qwen4's). Its state is [`Recurrent`]: the last `n - 1` tokens, then the convolution's window.
+///
+/// For each row: its ids ([`NGramIds`]); the rows of `tables` they name, side by side; a key per stream and a value of that; the
+/// streams and keys normed, each stream on its own; the gate ([`StreamGate`]); that normed; its convolution ([`ShortConv`]); and the
+/// streams plus `T(gated + conv)`.
+#[derive(Clone, Copy, Debug)]
+pub struct NGrams;
+
+/// Settings of [`NGrams`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct NGramsParams {
+    /// The hash.
+    pub hash: NGramHash,
+    /// Activation type, `T`.
+    pub dtype: DType,
+    /// Streams of a row.
+    pub streams: usize,
+    /// Width of a stream.
+    pub hidden: usize,
+    /// Width of a row of a table.
+    pub width: usize,
+    /// Taps of the convolution.
+    pub taps: usize,
+    /// Rows between them.
+    pub dilation: usize,
+    /// Epsilon of the norms.
+    pub eps: f32,
+}
+
+impl NGramsParams {
+    /// Width of a row's embedding, a table's row for each id, and of a row's streams. Fails if either doesn't fit `usize`, or is
+    /// none.
+    pub fn widths(&self) -> Result<(usize, usize)> {
+        self.hash.check()?;
+        let embedding = self.hash.ids().checked_mul(self.width).filter(|&w| w > 0);
+        let streams = self.streams.checked_mul(self.hidden).filter(|&w| w > 0);
+        embedding
+            .zip(streams)
+            .ok_or_else(|| Error::Shape(format!("n-grams of {self:?}")))
+    }
+
+    /// The convolution, of streams `wide` values wide.
+    const fn conv(&self, wide: usize) -> ShortConvParams {
+        ShortConvParams {
+            dtype: self.dtype,
+            channels: wide,
+            taps: self.taps,
+            dilation: self.dilation,
+        }
+    }
+
+    /// The state that it keeps. Fails if its sizes do.
+    pub fn state(&self) -> Result<RecurrentParams> {
+        let window = self.conv(self.widths()?.1).window()?;
+        Ok(RecurrentParams {
+            tensors: vec![self.hash.history(), window],
+        })
+    }
+}
+
+/// Where a part's tables are.
+#[derive(Debug)]
+pub enum Tables<M> {
+    /// In memory: one matrix, `[rows, width]`, which the device reads by ids it makes.
+    InMemory(M),
+    /// On the host's disk: rows that the host gathers by ids the device makes, and binds.
+    #[cfg(all(unix, feature = "tables-on-disk"))]
+    OnDisk(TableRows),
+}
+
+impl<M> Tables<M> {
+    /// The matrix, if the tables are in memory.
+    pub const fn in_memory(&self) -> Option<&M> {
+        match self {
+            Self::InMemory(matrix) => Some(matrix),
+            #[cfg(all(unix, feature = "tables-on-disk"))]
+            Self::OnDisk(_) => None,
+        }
+    }
+}
+
+/// Weights of [`NGrams`].
+#[derive(Debug)]
+pub struct NGramsWeights<M, B: Backend> {
+    /// The tables.
+    pub tables: Tables<M>,
+    /// Keys, `[streams · hidden, embedding]`.
+    pub key: Product<M, B>,
+    /// Value, `[hidden, embedding]`.
+    pub value: Product<M, B>,
+    /// Weights of the keys' norm, as applied, `f32`, `[streams, hidden]`.
+    pub key_norm: B::Buffer,
+    /// Of the streams' norm.
+    pub stream_norm: B::Buffer,
+    /// Of the gated values' norm.
+    pub conv_norm: B::Buffer,
+    /// The convolution, `f32`, `[streams · hidden, taps]`.
+    pub conv: B::Buffer,
+}
+
+impl<B, Q, S> TokenPart<B, Q, S> for NGrams
+where
+    B: NGramIds
+        + Embedding<Q>
+        + BiasedLinear<Q>
+        + RmsNormOnce
+        + StreamGate
+        + ShortConv
+        + Elementwise,
+    Q: QuantFormat,
+    S: Holds<B, Recurrent>,
+{
+    type Params = NGramsParams;
+    type Weights = NGramsWeights<B::Matrix, B>;
+    #[cfg(all(unix, feature = "tables-on-disk"))]
+    type Pending = (Gather, usize);
+    #[cfg(not(all(unix, feature = "tables-on-disk")))]
+    type Pending = Never;
+
+    fn check(
+        params: &NGramsParams,
+        weights: &Self::Weights,
+        streams: &impl Streams,
+        state: &S::Params,
+        effect: Effect,
+    ) -> Result<()> {
+        if effect != Effect::Writes {
+            return Err(Error::InvalidConfig(
+                "n-grams that don't write their own state".into(),
+            ));
+        }
+        let p = params;
+        if (p.dtype, p.streams, p.hidden) != (streams.dtype(), streams.count(), streams.hidden()) {
+            return Err(Error::InvalidConfig(format!(
+                "n-grams of {p:?} in streams of {streams:?}"
+            )));
+        }
+        let wide = p.widths()?.1;
+        // A weight for each value of a row's streams.
+        let norm = TensorDesc::new(DType::F32, [p.streams, p.hidden]);
+        for weight in [&weights.key_norm, &weights.stream_norm, &weights.conv_norm] {
+            norm.check_bytes(weight.byte_len())?;
+        }
+        TensorDesc::new(DType::F32, [wide, p.taps]).check_bytes(weights.conv.byte_len())?;
+        #[cfg(all(unix, feature = "tables-on-disk"))]
+        if let Tables::OnDisk(rows) = &weights.tables
+            && rows.values() != (p.dtype, p.width)
+        {
+            return Err(Error::Shape(format!(
+                "rows of tables of {:?}, not {} values of {:?}",
+                rows.values(),
+                p.width,
+                p.dtype
+            )));
+        }
+        let own = params.state()?;
+        if S::params(state) != Some(&own) {
+            return Err(Error::InvalidConfig(format!(
+                "n-grams of {own:?} with a state of another kind"
+            )));
+        }
+        Ok(())
+    }
+
+    fn encode(
+        backend: &B,
+        batch: &mut B::Batch,
+        p: &NGramsParams,
+        weights: &Self::Weights,
+        (tokens, gathered): (&B::Buffer, Option<&B::Buffer>),
+        streams: &B::Buffer,
+        states: &mut [Held<'_, B, S>],
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        let b = backend;
+        let t = p.dtype;
+        let mut held = (states.iter_mut())
+            .map(|held| {
+                S::held(held.reborrow()).ok_or_else(|| {
+                    Error::InvalidConfig("n-grams with a state of another kind".into())
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let rows: usize = held.iter().map(|h| h.at.rows).sum();
+        let (history, window) = kept(&mut held)?;
+        let alloc = |width| b.alloc_unset(&TensorDesc::new(t, [rows, width]));
+        let mut ids = b.alloc_unset(&TensorDesc::new(DType::U32, [rows, p.hash.ids()]))?;
+        let mut history = history;
+        b.ngram_ids(batch, &p.hash, tokens, &mut history, &mut ids)?;
+        let embedded_rows = TensorDesc::new(t, [rows * p.hash.ids(), p.width]);
+        let made;
+        let embedded = match (&weights.tables, gathered) {
+            (_, Some(rows)) => {
+                embedded_rows.check_bytes(rows.byte_len())?;
+                rows
+            }
+            (Tables::InMemory(tables), None) => {
+                let mut embedded = b.alloc_unset(&embedded_rows)?;
+                b.embed_written(batch, t, tables, &ids, &mut embedded)?;
+                made = embedded;
+                &made
+            }
+            #[cfg(all(unix, feature = "tables-on-disk"))]
+            (Tables::OnDisk(_), None) => {
+                return Err(Error::InvalidConfig(
+                    "tables on disk without the rows gathered".into(),
+                ));
+            }
+        };
+        let wide = p.widths()?.1;
+        let stored = WeightArithmetic::Stored;
+        let (mut key, mut value) = (alloc(wide)?, alloc(p.hidden)?);
+        weights
+            .key
+            .encode::<Q>(b, batch, t, stored, embedded, &mut key)?;
+        weights
+            .value
+            .encode::<Q>(b, batch, t, stored, embedded, &mut value)?;
+        let norm = NormParams {
+            dtype: t,
+            width: p.hidden,
+            eps: p.eps,
+        };
+        let normed = |batch: &mut B::Batch, x: &B::Buffer, weight| {
+            let mut out = alloc(wide)?;
+            b.rms_norm_once(batch, &norm, Some(weight), x, &mut out)?;
+            Ok::<_, Error>(out)
+        };
+        let key = normed(batch, &key, &weights.key_norm)?;
+        let asked = normed(batch, streams, &weights.stream_norm)?;
+        let gate = GateParams {
+            dtype: t,
+            streams: p.streams,
+            hidden: p.hidden,
+        };
+        let mut gated = alloc(wide)?;
+        b.stream_gate(batch, &gate, &key, &asked, &value, &mut gated)?;
+        let conv_in = normed(batch, &gated, &weights.conv_norm)?;
+        let mut conv = alloc(wide)?;
+        let mut window = window;
+        b.short_conv(
+            batch,
+            &p.conv(wide),
+            &weights.conv,
+            &conv_in,
+            &mut window,
+            &mut conv,
+        )?;
+        let mut added = alloc(wide)?;
+        b.binary(batch, t, Binary::Add, &gated, &conv, &mut added)?;
+        b.binary(batch, t, Binary::Add, streams, &added, out)
+    }
+
+    fn ids(
+        backend: &B,
+        batch: &mut B::Batch,
+        p: &NGramsParams,
+        _: &Self::Weights,
+        tokens: &B::Buffer,
+        states: &mut [Held<'_, B, S>],
+    ) -> Result<B::Buffer> {
+        let b = backend;
+        let held = (states.iter_mut())
+            .map(|held| {
+                S::held(held.reborrow()).ok_or_else(|| {
+                    Error::InvalidConfig("n-grams with a state of another kind".into())
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let rows: usize = held.iter().map(|h| h.at.rows).sum();
+        // The kept tokens are only read: the tokens after the step go where nobody looks.
+        let mut scratch = (held.iter())
+            .map(|_| b.alloc_unset(&p.hash.history()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut history: Vec<KeptTensor<'_, B>> = held
+            .iter()
+            .zip(&mut scratch)
+            .map(|(held, next)| KeptTensor {
+                start: held.at.start,
+                rows: held.at.rows,
+                kept: &held.kept.tensors[0],
+                slot: held.kept.slot,
+                next,
+                every_row: false,
+            })
+            .collect();
+        let mut ids = b.alloc_unset(&TensorDesc::new(DType::U32, [rows, p.hash.ids()]))?;
+        b.ngram_ids(batch, &p.hash, tokens, &mut history, &mut ids)?;
+        Ok(ids)
+    }
+
+    #[cfg(all(unix, feature = "tables-on-disk"))]
+    fn start(_: &NGramsParams, weights: &Self::Weights, ids: &[u8]) -> Result<(Gather, usize)> {
+        let Tables::OnDisk(tables) = &weights.tables else {
+            return Err(Error::InvalidConfig("tables in memory gathered".into()));
+        };
+        let ids: Vec<u64> = (ids.as_chunks::<4>().0.iter())
+            .map(|word| u64::from(u32::from_le_bytes(*word)))
+            .collect();
+        Ok((tables.gather(&ids)?, ids.len()))
+    }
+
+    #[cfg(all(unix, feature = "tables-on-disk"))]
+    fn finish(
+        backend: &B,
+        p: &NGramsParams,
+        (gather, count): (Gather, usize),
+    ) -> Result<B::Buffer> {
+        let desc = TensorDesc::new(p.dtype, [count, p.width]);
+        let mut bytes = vec![0; desc.byte_len()];
+        gather.finish(&mut bytes)?;
+        backend.upload(&rheon_core::TensorView::new(desc, &bytes)?)
+    }
+}
+
+/// Each sequence's kept tokens and window, as the ops take them.
+#[expect(clippy::type_complexity, reason = "the two tensors of each sequence")]
+fn kept<'s, B: Backend>(
+    held: &'s mut [Held<'_, B, Recurrent>],
+) -> Result<(Vec<KeptTensor<'s, B>>, Vec<KeptTensor<'s, B>>)> {
+    let mut history = Vec::with_capacity(held.len());
+    let mut window = Vec::with_capacity(held.len());
+    for held in held {
+        let (Access::Write(step), [tokens, rows]) = (&mut held.step, &held.kept.tensors[..]) else {
+            return Err(Error::InvalidConfig(
+                "n-grams without their state to write".into(),
+            ));
+        };
+        let every_row = step.every_row;
+        let [next_tokens, next_rows] = &mut step.tensors[..] else {
+            return Err(Error::InvalidConfig("a step of another state".into()));
+        };
+        let (start, rows_, slot) = (held.at.start, held.at.rows, held.kept.slot);
+        let tensor = |kept, next| KeptTensor {
+            start,
+            rows: rows_,
+            kept,
+            slot,
+            next,
+            every_row,
+        };
+        history.push(tensor(tokens, next_tokens));
+        window.push(tensor(rows, next_rows));
+    }
+    Ok((history, window))
+}

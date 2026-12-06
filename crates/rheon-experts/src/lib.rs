@@ -15,5 +15,5 @@ pub use hosted::Hosted;
 pub use keep::{Faded, Keep, Most, Popular, Popularity, Recent};
 pub use reader::{MemoryReader, Reader, SourceReader};
 pub use resident::Resident;
-pub use stacked::{Slice, Stacked, Stacks};
+pub use stacked::{Part, Slice, Stacked, Stacks};
 pub use store::OnDemand;
