@@ -202,7 +202,8 @@ ends, by the load's own end time. It waits zero only if every one of those loads
 **Replay** (`bench/`, a program of its own):
 
 - **Construction.** It builds the catalog and the store through the same narrow constructor the ready-made engine uses, with the
-  same settings, and recording off.
+  same settings, and no recording file. Its own calls are recorded in memory, so that the live run and the replay are measured by
+  the same code.
 - **Calls.** It makes the recorded calls at their recorded times, the prompt's first, so decoding starts from a store in the same
   state.
 - **Releases.** It releases each lease at its recorded time. A guess released before its load starts is released then, so the store
@@ -232,11 +233,44 @@ ends, by the load's own end time. It waits zero only if every one of those loads
   that a generator makes, small enough that experts are evicted and slots reused, with one guess released before its first read
   (abandoned, and not checked) and one after its read starts (read, and checked), in both passes.
 
+### Measured: the replay against live recordings
+
+Built. Two-host GLM-5.3-Flash, the reference workload (a 283-token prompt, 128 tokens, guesses on), recording on the serving rank,
+engine build sha256 `0ccbc1f8…`. Three recorded runs, each replayed three times on the serving rank with its own settings, the file
+cache purged before each. Decoding's 3,180 requests for experts needed now; times in ms; a replay's ranges are over its three
+repeats.
+
+| Recording | Side | Waited | Wait p50 | Wait p90 | Mean over all | Loads issued | Abandoned |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| 1 | Live | 42.7% | 2.85 | 4.90 | 1.333 | 6,437 | 804 |
+| 1 | Replay | 43.6–43.7% | 2.87–2.90 | 4.98–5.21 | 1.397–1.404 | 6,504–6,522 | 891–912 |
+| 2 | Live | 42.6% | 2.87 | 4.93 | 1.339 | 6,432 | 797 |
+| 2 | Replay | 43.7–44.4% | 2.85–2.96 | 5.09–5.51 | 1.394–1.488 | 6,513–6,537 | 891–961 |
+| 3 | Live | 42.9% | 2.83 | 4.97 | 1.338 | 6,436 | 813 |
+| 3 | Replay | 43.9–44.5% | 2.86–2.94 | 5.09–5.25 | 1.409–1.461 | 6,513–6,536 | 890–952 |
+
+- **Live runs agree with each other** within 0.5% on the mean wait, and with the engine's own marks (1.29 to 1.30 ms from commit,
+  about 45 µs after the call).
+- **The replay runs a little slow:**
+  - waits 1 to 1.5 points more often, and 4.5 to 8% longer on the mean;
+  - abandons about 11% more guesses;
+  - spreads up to 7% between its own repeats.
+
+  A difference a later step measures within the replay is inconclusive below about that.
+- **Every replay went as recorded:** no request retried, sooner, failed or unmatched. It read as many bytes from each copy as the
+  live run (99.5 and 58.9 GB, against 99.6 and 59.1).
+- **Its calls come on time:** 0.4 ms late at p90, 5.2 ms at p99, 8.1 ms at most.
+- **The checking pass checked every one of the 9,949 loads that succeeded,** prompt included, and found them whole. Holding each
+  load until checked made 2,219 requests wait for room, so that pass isn't timed.
+- **Recording costs nothing measurable.** Runs alternating recording off and on: 109.2, 119.0, 114.2 against 109.5, 108.4,
+  108.6 ms a token, the same tokens and counters in all six.
+- **The serving rank's boundary** was inferred, as planned, and fell where the 3,180 decoding requests begin.
+
 ## Order
 
 | | What | Shows |
 | ---- | ---- | ---- |
-| 1 | Recording in the store, and the replay | A new real-store baseline from a recording of the reference workload, calibrated against that recording and repeated live runs; a mismatching byte, or none checked, fails a run. Steps 2 and 5 then measure their comparisons with it, paired within the replay; steps 3 and 6 measure tokens a second in the engine |
+| 1 | Recording in the store, and the replay (built, [measured](#measured-the-replay-against-live-recordings)) | A new real-store baseline from a recording of the reference workload, calibrated against that recording and repeated live runs; a mismatching byte, or none checked, fails a run. Steps 2 and 5 then measure their comparisons with it, paired within the replay; steps 3 and 6 measure tokens a second in the engine |
 | 2 | Aligned reads in `Disks` | Every piece's bytes equal the exact read's. Covered: misaligned destinations, zero-length pieces, an end of file inside a block, a short direct read before the piece is covered, direct reads refused at open and at a read, an interrupted read. Adjacent pieces read at once keep guard bytes, and one failing leaves its siblings' bytes. On macOS and Linux |
 | 3 | Aligned reads in the engine, per platform | On Apple silicon, the two-host engine: tokens a second against today, alternating runs, with ranges and the decode window; the same token ids. On a Linux host, its own arms: exact buffered, aligned buffered and direct, timed apart. Counters show which path ran |
 | 4 | The ordered, streaming writer, and the tool | A copy round-trips through rheon's reader and an independent safetensors reader. Covered: irregular parts with padding, stacked sources, padding-name collisions, a manifest of an unknown version, one missing a declared expert, and one omitting an expert its shards hold. A run killed before publishing leaves no destination, and the next run makes the copy; one killed after publishing leaves it complete, and the next run refuses it as existing. Two runs for one destination at once: the second waits for the lock |

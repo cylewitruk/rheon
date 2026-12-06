@@ -1,11 +1,11 @@
 //! What ready-made engines on Metal share: the settings of their engine, store of experts, guesses, link and host; the backend, the
 //! store and the guesser they make of them; and how a share of experts is spread.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, fs::File, io::BufWriter, path::PathBuf, sync::Arc};
 
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
-use rheon_experts::{Faded, Fading, OnDemand};
+use rheon_experts::{Faded, Fading, OnDemand, Recording};
 use rheon_experts_ssd::Disks;
 use rheon_layers_moe::{Pick, Score};
 use rheon_parallel_expert::Placement;
@@ -53,6 +53,9 @@ pub struct StoreSettings {
     pub keep_freed_mib: usize,
     /// The faster-forgetting rule: the fast and slow half-lives, in steps of a layer, and the slow one's weight.
     pub fading: [f64; 3],
+    /// A file to save a recording of the store's calls and loads in, for replay: the host's. None records nothing.
+    #[serde(default)]
+    pub record: Option<PathBuf>,
 }
 
 /// Guessed experts.
@@ -250,10 +253,42 @@ pub fn store<X: Experts>(
         .with_guessing(settings.guess_readers)
         .with_workers(settings.readers)
         .map_err(failed)?;
-    Ok(if settings.all_ready {
+    let store = if settings.all_ready {
         pieces.with_all_ready()
     } else {
         pieces
+    };
+    Ok(match settings.record {
+        Some(_) => store.with_recording(Recording::new()),
+        None => store,
+    })
+}
+
+/// A store's recording, saved to its file when this is dropped: after the engine, so that what it let go of is in it.
+pub struct Saved {
+    recording: Arc<Recording>,
+    to: PathBuf,
+}
+
+impl Drop for Saved {
+    fn drop(&mut self) {
+        let saved =
+            File::create(&self.to).and_then(|file| self.recording.write(BufWriter::new(file)));
+        if let Err(error) = saved {
+            eprintln!(
+                "the store's recording wasn't saved to {}: {error}",
+                self.to.display()
+            );
+        }
+    }
+}
+
+/// What saves `store`'s recording, if `settings` asked for one.
+pub fn saved<X: Experts>(store: &Store<X>, settings: &StoreSettings) -> Option<Saved> {
+    let (recording, to) = store.recording().zip(settings.record.as_ref())?;
+    Some(Saved {
+        recording: Arc::clone(recording),
+        to: to.clone(),
     })
 }
 

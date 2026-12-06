@@ -272,11 +272,12 @@ pub struct Decoded {
 /// Rounds that warm up before a run is timed.
 const WARM: usize = 8;
 
-/// Reads `tokens` and decodes `new` more, or until the reply ends, timing each call.
+/// Reads `tokens` and decodes `new` more, or until the reply ends, timing each call. Calls `decoding` once the prompt is read.
 pub fn decode<B, A, P, Q>(
     engine: &mut Engine<B, A, P, Q>,
     tokens: &[u32],
     new: usize,
+    decoding: impl FnOnce(),
 ) -> Result<Decoded>
 where
     B: Backend + BestTokens + ReadBack,
@@ -289,6 +290,7 @@ where
     let begun = Instant::now();
     let read = engine.read(tokens)?;
     let prompt_s = begun.elapsed().as_secs_f64();
+    decoding();
     // Each call's time, and whether it ran a round (a pick that was held needs none).
     let (mut ids, mut calls, mut checked, mut right) = (Vec::new(), Vec::new(), 0, 0);
     for _ in 0..new {

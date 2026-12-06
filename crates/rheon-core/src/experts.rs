@@ -15,7 +15,14 @@
 //!
 //! [`Batch::retain`]: crate::Batch::retain
 
-use std::sync::Arc;
+use std::{
+    cell::Cell,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 use crate::{
     Backend, Completion as _, DType, DeviceBuffer, Error, Result, Routing, Signal as _, TensorDesc,
@@ -254,6 +261,7 @@ impl<B: Backend> Slot<B> {
             key: assignment.key,
             loaded: assignment.loaded.clone(),
             slot: Arc::clone(slot),
+            tag: None,
         })
     }
 }
@@ -281,6 +289,11 @@ impl<B: Backend> Fill<B> {
         Arc::strong_count(&self.slot) > 2
     }
 
+    /// A lease on the slot it fills, which waits for this load.
+    pub fn lease(&self) -> Result<Lease<B>> {
+        Slot::lease(&self.slot)
+    }
+
     /// Write access to the slot's memory, valid while the fill lives.
     pub const fn writer(&self) -> &<B::Buffer as DeviceBuffer>::Writer {
         &self.writer
@@ -306,6 +319,7 @@ pub struct Lease<B: Backend> {
     key: ExpertKey,
     loaded: B::Completion,
     slot: Arc<Slot<B>>,
+    tag: Option<Arc<LeaseTag>>,
 }
 
 impl<B: Backend> Clone for Lease<B> {
@@ -314,6 +328,7 @@ impl<B: Backend> Clone for Lease<B> {
             key: self.key,
             loaded: self.loaded.clone(),
             slot: Arc::clone(&self.slot),
+            tag: self.tag.clone(),
         }
     }
 }
@@ -329,10 +344,87 @@ impl<B: Backend> Lease<B> {
         &self.loaded
     }
 
+    /// The same lease, carrying `tag`: the moment it and its clones are all dropped is noted.
+    #[must_use]
+    pub fn tagged(mut self, tag: Arc<LeaseTag>) -> Self {
+        self.tag = Some(tag);
+        self
+    }
+
+    /// Its tag, if it carries one.
+    pub fn tag(&self) -> Option<u64> {
+        self.tag.as_ref().map(|tag| tag.tag)
+    }
+
     /// The expert's weights, read-only and borrowed from the lease. Valid once [`loaded`](Self::loaded)
     /// succeeds.
     pub fn buffer(&self) -> &B::Buffer {
         &self.slot.buffer
+    }
+}
+
+/// Moments at which tagged leases were let go of: each tag, and when.
+pub type Released = Arc<Mutex<Vec<(u64, Instant)>>>;
+
+/// Recording only: a lease's tag. When the last lease that carries it, and their clones, are dropped, the moment is noted in its sink:
+/// a guesser letting go of a guess, or a backend's batch letting go of what it read.
+#[derive(Debug)]
+pub struct LeaseTag {
+    tag: u64,
+    released: Released,
+}
+
+impl LeaseTag {
+    /// Tag `tag`, noted in `released` when let go of.
+    pub const fn new(tag: u64, released: Released) -> Self {
+        Self { tag, released }
+    }
+}
+
+impl Drop for LeaseTag {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        (self.released.lock().unwrap_or_else(PoisonError::into_inner)).push((self.tag, now));
+    }
+}
+
+static SCOPES: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// The request scope the thread is in, and how many calls it has made in it.
+    static SCOPE: Cell<(u64, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// Recording only: a request that its caller may try again. A store's calls on this thread while it lives are one request's attempts.
+/// Opened by a caller that retries; a call outside any scope is a request of its own.
+#[derive(Debug)]
+#[must_use = "a scope ends when it is dropped"]
+pub struct RequestScope {
+    outer: (u64, u32),
+}
+
+impl RequestScope {
+    /// Opens a scope on this thread, until the value is dropped.
+    pub fn open() -> Self {
+        let id = SCOPES.fetch_add(1, Ordering::Relaxed);
+        Self {
+            outer: SCOPE.replace((id, 0)),
+        }
+    }
+
+    /// For a store's call: the scope the thread is in, if any, and this call's attempt in it, counted from 0.
+    pub fn attempt() -> Option<(u64, u32)> {
+        let (id, made) = SCOPE.get();
+        (id != 0).then(|| {
+            SCOPE.set((id, made + 1));
+            (id, made)
+        })
+    }
+}
+
+impl Drop for RequestScope {
+    fn drop(&mut self) {
+        SCOPE.set(self.outer);
     }
 }
 

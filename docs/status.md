@@ -60,7 +60,7 @@ tokens and more) haven't been measured.
 | [Qwen4](plans/28-qwen4.md) | Runs on its real checkpoint; next: tiled products for prompt speed, and a comparison with llama.cpp |
 | [Qwen3.5 with experts](plans/24-qwen35.md) | Runs made-up on the CPU and Metal; next: the real 35B, and the comparison with MLX on the same files |
 | [CUDA](plans/25-cuda.md) | Written and tested on the CPU's terms; its 87 device tests wait for a GPU |
-| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [aligned expert reads and contiguous copies](plans/32-aligned-reads.md) (a replay of reads alone, under fixed arrivals: aligned reads of the same files take about a fifth off the wait of requests that wait for a load; new aligned copies more) |
+| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [aligned expert reads and contiguous copies](plans/32-aligned-reads.md): step 1 built, the store's recording and a replay on the real store, which reproduces live waits within 1.5 points and 8% on the mean |
 
 ## Waiting for decisions
 

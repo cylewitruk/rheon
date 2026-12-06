@@ -17,6 +17,7 @@ use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{
     Backend as _, DType, Error, ExpertCatalog, ExpertKey, Layered, Profile, Result, TensorSource,
 };
+use rheon_experts::Recording;
 use rheon_experts_ssd::Disks;
 use rheon_layers_moe::{Best, Sigmoid};
 use rheon_parallel_expert::{FromCatalog, Landing, Marks, Placement};
@@ -164,6 +165,8 @@ struct Host {
     format: Affine,
     catalog: Arc<ExpertCatalog<Experts>>,
     store: Arc<Store>,
+    /// Last, so that it saves what the rest let go of.
+    _saved: Option<metal::Saved>,
 }
 
 /// The backend, the catalog of the experts that `tensors` holds or describes, and the store of those that the folder's disks hold, as
@@ -180,6 +183,7 @@ fn host<T: TensorSource>(
     )?);
     let disks = Disks::open(Arc::clone(&catalog), folder.dir, &settings.store.copies)?;
     let store = metal::store(&backend, &catalog, disks, &settings.store)?;
+    let saved = metal::saved(&store, &settings.store);
     Ok(Host {
         backend,
         _awake: awake,
@@ -187,6 +191,7 @@ fn host<T: TensorSource>(
         format,
         catalog,
         store: Arc::new(store),
+        _saved: saved,
     })
 }
 
@@ -238,7 +243,7 @@ pub struct Lead {
     /// How the link's exchanges went, as they go on and once it has ended.
     counts: Option<Arc<Counts>>,
     guesses: Guesser,
-    _host: Host,
+    host: Host,
 }
 
 /// Puts the lead together: the model's settings from its folder first; then the link to the helper that `connect` makes from the
@@ -306,11 +311,16 @@ fn lead_on<T: TensorSource>(
         routing,
         counts: link.counts(),
         guesses,
-        _host: host,
+        host,
     })
 }
 
 impl Lead {
+    /// The store's recording, if it records: for marking where decoding starts.
+    pub fn recording(&self) -> Option<Arc<Recording>> {
+        self.host.store.recording().cloned()
+    }
+
     /// The engine.
     pub const fn engine(&mut self) -> &mut Leading {
         self.routing.engine()
@@ -444,6 +454,36 @@ impl Single {
     pub fn read(&self) -> Vec<u64> {
         self.host.store.reader().bytes()
     }
+
+    /// The store's recording, if it records: for marking where decoding starts.
+    pub fn recording(&self) -> Option<Arc<Recording>> {
+        self.host.store.recording().cloned()
+    }
+}
+
+/// The experts of a model's folder, as an engine holds them: the backend, their catalog and their store, which records only if
+/// `settings.store.record` names a file. For a program that drives the store alone, such as a replay of a recording.
+pub struct Stored {
+    /// The backend.
+    pub backend: Arc<Backend>,
+    /// The experts' catalog.
+    pub catalog: Arc<ExpertCatalog<Experts>>,
+    /// Their store.
+    pub store: Arc<Store>,
+    _host: Host,
+}
+
+/// Builds the experts of `folder`'s model as the engines do, with `settings`.
+pub fn stored<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Result<Stored> {
+    let settled = settled(folder, settings)?;
+    let made = metal::backend(&settings.store, &settings.host)?;
+    let host = host(folder, settings, (settled, made), folder.tensors)?;
+    Ok(Stored {
+        backend: Arc::clone(&host.backend),
+        catalog: Arc::clone(&host.catalog),
+        store: Arc::clone(&host.store),
+        _host: host,
+    })
 }
 
 /// Puts one host together, with every expert from its disks, guessing as `settings` say: one rank, with no links.

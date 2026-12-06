@@ -167,6 +167,8 @@ struct Host<'a, T> {
     tensors: Tensors<'a, T>,
     catalog: Arc<ExpertCatalog<Experts>>,
     store: Arc<Store>,
+    /// Last, so that it saves what the rest let go of.
+    _saved: Option<metal::Saved>,
 }
 
 /// A folder's model settings, read once.
@@ -336,6 +338,7 @@ fn host<'a, T: TensorSource, L: Requests>(
     )?;
     let store =
         metal::store(&backend, &catalog, disks, &settings.store)?.with_stay(settings.load.stay);
+    let saved = metal::saved(&store, &settings.store);
     Ok(Host {
         backend,
         _awake: awake,
@@ -344,6 +347,7 @@ fn host<'a, T: TensorSource, L: Requests>(
         tensors,
         catalog,
         store: Arc::new(store),
+        _saved: saved,
     })
 }
 

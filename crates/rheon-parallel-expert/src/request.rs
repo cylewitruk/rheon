@@ -10,7 +10,7 @@ use std::{
 
 use rheon_core::{
     Backend, Completion as _, Error, ExpertStore, Guesses, PickId, Picks, Priority,
-    RecordArithmetic, Result, WeightArithmetic,
+    RecordArithmetic, RequestScope, Result, WeightArithmetic,
 };
 use rheon_layers_moe::{ExpertRows, request};
 
@@ -147,6 +147,8 @@ pub fn needed<B: Backend>(
     layer: u16,
     picks: &Picks,
 ) -> Result<Vec<ExpertRows<B>>> {
+    // Its attempts are one request, to a store that records.
+    let _scope = RequestScope::open();
     match experts(store, layer, picks) {
         Err(Error::Pinned) if guesses.on() => {
             // The guesses go, and no new ones come until the next layer asks; a guess being read still holds its room until its
