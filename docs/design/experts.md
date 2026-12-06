@@ -66,7 +66,8 @@ memory optionally kept ready for the GPU).
 ## Expert streaming
 
 - **Records stay in the checkpoint.** `Disks` finds each expert's tensors once from the shards' headers and checks them
-  against the catalog; there is no repacked format.
+  against the catalog; there is no repacked format. [Plan 32](../plans/32-aligned-reads.md) plans aligned reads, and opt-in
+  copies with each expert's tensors together and aligned, still in safetensors.
 - **Direct reads.** `pread` past the system's cache (`F_NOCACHE`, requested on macOS only; elsewhere reads go through the system's cache) from a pool of reader threads (`OnDemand::with_workers`), straight
   into slots. On unified memory a slot is GPU-visible, so a refill needs no copy. Metal's I/O queue was dropped:
   scattered reads were slower, and errors were missed.

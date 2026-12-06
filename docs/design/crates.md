@@ -22,7 +22,7 @@ All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-expo
 `examples/glm5-flash` and `examples/qwen4` are workspace members that run the ready-made engines.
 `examples/foreign-expert`, outside the workspace, is a crate that brings its own expert and its own way to pick.
 
-Planned, not built: more formats (GGUF, NVFP4, repacked expert records), a `Topology`, a TCP transport, data,
+Planned, not built: more formats (GGUF, NVFP4), contiguous copies of experts in safetensors ([plan 32](../plans/32-aligned-reads.md)), a `Topology`, a TCP transport, data,
 pipeline and tensor parallelism, paged and quantized KV caches, batching, durable checkpoints, memory budgets, an
 observer crate, conformance fixtures, serving, Python bindings and a `dyn` adapter.
 
