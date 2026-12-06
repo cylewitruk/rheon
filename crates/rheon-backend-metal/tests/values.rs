@@ -7,7 +7,7 @@ use rheon_core::{DType, TensorDesc};
 use rheon_layers_base::{Binary, Elementwise, NormParams, RmsNormOnce, Unary};
 
 use both::{Read, metal, output, upload, values};
-use rows::{floats, gpu::near, same};
+use rows::{floats, gpu::near};
 
 mod both;
 mod rows;
@@ -48,6 +48,28 @@ fn edges(count: usize, seed: usize) -> Vec<f32> {
         }
     }
     v
+}
+
+/// `got`'s values are `want`'s, byte for byte, but a NaN may be any NaN: which one an operation makes, and which one a conversion to
+/// `bf16` keeps, is each device's own (IEEE leaves it open, and Apple's GPUs differ).
+#[track_caller]
+fn same_values(name: &str, got: &[u8], want: &[u8], dtype: DType) {
+    let (got, want) = (floats(dtype, got), floats(dtype, want));
+    assert_eq!(got.len(), want.len(), "{name}");
+    let differ = |(g, w): &(&f32, &f32)| g.to_bits() != w.to_bits() && !(g.is_nan() && w.is_nan());
+    let wrong: Vec<_> = got
+        .iter()
+        .zip(&want)
+        .enumerate()
+        .filter(|(_, pair)| differ(pair))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{name}: {} of {} differ, first {:?}",
+        wrong.len(),
+        got.len(),
+        wrong[0]
+    );
 }
 
 fn unary<B: Read + Elementwise>(backend: &B, dtype: DType, op: Unary, x: &[f32]) -> Vec<u8> {
@@ -102,7 +124,7 @@ fn functions_of_values_agree_with_the_cpus() {
             let x = edges(count, count);
             for op in EXACT {
                 let name = format!("{dtype:?}, {count}, {op:?}");
-                same(
+                same_values(
                     &name,
                     &unary(&metal, dtype, op, &x),
                     &unary(&cpu, dtype, op, &x),
@@ -128,7 +150,7 @@ fn functions_of_values_agree_with_the_cpus() {
             let y = edges(count, count + 5);
             for op in [Binary::Add, Binary::Multiply] {
                 let name = format!("{dtype:?}, {count}, {op:?}");
-                same(
+                same_values(
                     &name,
                     &binary(&metal, dtype, op, [&x, &y]),
                     &binary(&cpu, dtype, op, [&x, &y]),
@@ -138,7 +160,7 @@ fn functions_of_values_agree_with_the_cpus() {
             for width in [1, 7, 64] {
                 let (scales, x) = (values(count, 3, 2.0), edges(count * width, 4));
                 let name = format!("{dtype:?}, {count} rows of {width}");
-                same(
+                same_values(
                     &name,
                     &scaled(&metal, dtype, width, [&scales, &x]),
                     &scaled(&cpu, dtype, width, [&scales, &x]),
