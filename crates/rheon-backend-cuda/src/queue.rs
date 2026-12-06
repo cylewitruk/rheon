@@ -130,11 +130,6 @@ pub type Step = worker::Step<Command, Check>;
 pub type Step = worker::Step<Command>;
 
 impl Batch {
-    /// Keeps `value` until the batch resolves: once the device has finished all of it, or it has failed.
-    pub fn keep(&mut self, value: impl Send + 'static) {
-        self.kept.0.push(Box::new(value));
-    }
-
     /// Records a copy of `from` to `to`, which must have the same size.
     ///
     /// # Errors
@@ -184,6 +179,11 @@ impl backend::Batch<Backend> for Batch {
 
     fn retain(&mut self, lease: Lease<Backend>) {
         self.leases.push(lease);
+    }
+
+    /// Kept until the stream has finished all of the batch, or it has failed.
+    fn keep(&mut self, value: impl Send + 'static) {
+        self.kept.0.push(Box::new(value));
     }
 
     fn atomically<T>(&mut self, record: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {

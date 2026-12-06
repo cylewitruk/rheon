@@ -8,7 +8,7 @@ use common::{desc, upload};
 use rheon_backend_metal::Backend;
 use rheon_core::{
     Backend as _, Batch as _, BufferWriter as _, Completion as _, DType, DeviceBuffer as _, Error,
-    Queue as _, Signal as _, TensorDesc,
+    Frozen, Queue as _, Signal as _, TensorDesc,
 };
 
 mod common;
@@ -227,7 +227,7 @@ fn parts_of_a_pinned_buffer_are_its_bytes() {
     let pinned = whole.pin().unwrap();
     let (base, len) = pinned.bytes();
     // SAFETY: nothing else uses the buffer's bytes.
-    let mut part = unsafe { pinned.part(64..64 + 16) }.unwrap();
+    let mut part = unsafe { pinned.part(64..64 + 16, None) }.unwrap();
     let from = upload(&backend, &(1..=16).collect::<Vec<u8>>());
     let mut batch = queue.batch();
     batch.copy(&from, &mut part).unwrap();
@@ -238,6 +238,28 @@ fn parts_of_a_pinned_buffer_are_its_bytes() {
     assert_eq!(part.to_bytes(), from.to_bytes());
     for range in [0..0, 2..10, len - 4..len + 4] {
         // SAFETY: as above; nothing is made of these.
-        assert_matches!(unsafe { pinned.part(range) }, Err(Error::Shape(_)));
+        assert_matches!(unsafe { pinned.part(range, None) }, Err(Error::Shape(_)));
     }
+}
+
+/// Nothing is joined to, or allocated behind, a part of pinned memory that keeps another device's owner, also once the pin itself
+/// is gone: the joined buffer wouldn't keep that owner.
+#[test]
+fn parts_another_device_lent_are_never_joined_or_extended() {
+    let backend = Backend::new().unwrap();
+    let whole = backend.alloc(&TensorDesc::new(DType::F32, [64])).unwrap();
+    let pinned = whole.pin().unwrap();
+    // SAFETY: nothing else uses the buffer's bytes.
+    let lent = unsafe { pinned.part(0..16, Some(Arc::new(()))) }.unwrap();
+    // SAFETY: as above.
+    let next = unsafe { pinned.part(16..32, None) }.unwrap();
+    drop((pinned, whole));
+    let lent = Frozen::new(lent).unwrap();
+    assert!(backend.freeze(Some(&lent), next, 16).is_err());
+    assert!(
+        backend
+            .alloc_after(&lent, &TensorDesc::new(DType::F32, [4]))
+            .unwrap()
+            .is_none()
+    );
 }

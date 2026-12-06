@@ -1,15 +1,15 @@
 //! Mixture-of-experts kernels. An expert's buffer holds its record: its gate, up and down matrices.
 
 use rheon_core::{
-    Activations, Batch as _, DType, Dense, DeviceBuffer as _, Error, PickId, QuantFormat,
+    Activations, Batch as _, DType, Dense, DeviceBuffer as _, Error, Landed, PickId, QuantFormat,
     RecordArithmetic, Records, Result, Routing, TensorDesc, backend::Backend as _,
 };
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
-    ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeExperts, MoeRouter, OfScores,
-    OfScoresParams, PackedRoutes, PartedParams, PickRows, RouterParams, RouterWeights, Softmax,
-    Swiglu, check_experts, check_packed, check_router, experts_then_combine, packed_router,
-    pick_order, swiglu_record,
+    ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced, MoeExperts,
+    MoeRouter, OfScores, OfScoresParams, PackedRoutes, PartedParams, PickRows, RouterParams,
+    RouterWeights, Softmax, Swiglu, check_experts, check_landed, check_packed, check_router,
+    experts_then_combine, packed_router, pick_order, swiglu_record,
 };
 #[cfg(feature = "quant-mlx")]
 use rheon_quant_mlx::Affine;
@@ -321,29 +321,38 @@ impl MoeCombine for Backend {
     }
 }
 
-/// Picks' outputs in `arena`, from the value whose index the first 32-bit word of `place` holds when the work runs: written there
-/// by another device, such as a network card, after the work is recorded.
-pub struct Placed<'a> {
-    /// The picks, one per row.
-    pub picks: &'a [PickId],
-    /// Where their outputs are, among others.
-    pub arena: &'a Buffer,
-    /// Where in the arena, as the index of the first value, once the work runs.
-    pub place: &'a Buffer,
+/// Picks' outputs in `arena`, from the value whose index the first 32-bit word of `place` holds when the work runs.
+struct InArena<'a> {
+    picks: &'a [PickId],
+    arena: &'a Buffer,
+    place: &'a Buffer,
 }
 
-impl Backend {
-    /// As [`MoeCombine::moe_combine`], with the outputs of `placed`'s picks too. Its rows past the end of the arena are zero.
-    pub fn moe_combine_placed(
+impl MoeCombinePlaced for Backend {
+    fn moe_combine_placed<H: Clone + Send + 'static>(
         &self,
         batch: &mut Batch,
         activations: &Activations,
         route: &Routing,
         parts: &[PickRows<'_, Self>],
-        placed: &Placed<'_>,
+        picks: &[PickId],
+        landed: &Landed<Self, H>,
         out: &mut Buffer,
     ) -> Result<()> {
-        combine(self, batch, activations, route, parts, Some(placed), out)
+        check_landed(activations, picks, landed)?;
+        let placed = InArena {
+            picks,
+            arena: landed.arena().whole(),
+            place: landed.place(),
+        };
+        // All of it, or nothing: a combine that fails leaves no wait behind.
+        batch.atomically(|batch| {
+            // Only once the values are there, which says where they are.
+            batch.wait(landed.done());
+            combine(self, batch, activations, route, parts, Some(&placed), out)?;
+            batch.keep(landed.hold().clone());
+            Ok(())
+        })
     }
 }
 
@@ -354,7 +363,7 @@ fn combine(
     activations: &Activations,
     route: &Routing,
     parts: &[PickRows<'_, Backend>],
-    placed: Option<&Placed<'_>>,
+    placed: Option<&InArena<'_>>,
     out: &mut Buffer,
 ) -> Result<()> {
     route.validate()?;
@@ -500,6 +509,86 @@ mod tests {
         MoeRouter as _, PickRows, RecordArithmetic, RouterParams, RouterWeights, Routing, Scalar,
         Size, SwigluParams, TensorDesc, Use, base, view,
     };
+
+    /// Rows of a placed part that run past the arena's end read as zeros, and so do those of a place far past it: the kernel's own
+    /// bound, whatever a place says.
+    #[test]
+    fn a_place_past_the_arenas_end_reads_zeros() {
+        let backend = Backend::new().unwrap();
+        let activations = rheon_core::Activations {
+            dtype: DType::F32,
+            width: 2,
+        };
+        let route = Routing {
+            rows: vec![RouteRow {
+                ids: vec![0, 1],
+                weights: vec![1.0, 1.0],
+            }],
+            ..Routing::default()
+        };
+        let picks = [
+            PickId {
+                row: 0,
+                position: 0,
+            },
+            PickId {
+                row: 0,
+                position: 1,
+            },
+        ];
+        let floats = |values: &[f32]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        // One row in the arena: [3, 4].
+        let arena = backend
+            .upload(
+                &TensorView::new(TensorDesc::new(DType::F32, [1, 2]), &floats(&[3.0, 4.0]))
+                    .unwrap(),
+            )
+            .unwrap();
+        for (at, want) in [
+            (0_u32, [3.0_f32, 4.0]),
+            (2, [0.0, 0.0]),
+            (u32::MAX, [0.0, 0.0]),
+        ] {
+            let place = backend
+                .upload(
+                    &TensorView::new(TensorDesc::new(DType::U32, [1]), &at.to_ne_bytes()).unwrap(),
+                )
+                .unwrap();
+            let placed = super::InArena {
+                picks: &picks,
+                arena: &arena,
+                place: &place,
+            };
+            let mut out = backend.alloc(&activations.rows(1)).unwrap();
+            let queue = backend.new_queue().unwrap();
+            let mut batch = queue.batch();
+            super::combine(
+                &backend,
+                &mut batch,
+                &activations,
+                &route,
+                &[],
+                Some(&placed),
+                &mut out,
+            )
+            .unwrap();
+            queue.commit(batch).wait_host().unwrap();
+            let got: Vec<f32> = out
+                .to_bytes()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect();
+            // The first pick's row where the place says, the second's after it, which is past the end.
+            assert_eq!(got, want, "{at}");
+        }
+    }
 
     fn batch(backend: &Backend) -> Batch {
         backend.new_queue().unwrap().batch()

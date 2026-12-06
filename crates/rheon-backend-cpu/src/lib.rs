@@ -16,6 +16,7 @@ use std::{
     fmt,
     ops::{Deref, Range},
     panic::{self, AssertUnwindSafe},
+    ptr::{self, NonNull},
     sync::{
         Arc, PoisonError, RwLock, RwLockReadGuard,
         atomic::{AtomicU64, Ordering},
@@ -27,7 +28,7 @@ use std::{
 #[cfg(feature = "base")]
 use rheon_core::CacheRows;
 use rheon_core::{
-    BatchId, Error, Frozen, Lease, QueueId, Result, TensorDesc, TensorView,
+    BatchId, Error, Frozen, Lease, Pins, QueueId, Result, TensorDesc, TensorView,
     backend::{self, DeviceBuffer as _},
     host::{Outcome, Reach},
 };
@@ -130,11 +131,16 @@ impl backend::Backend for Backend {
         let len = desc.checked_byte_len();
         let len = len.ok_or_else(|| Error::Shape(format!("{desc:?} is too large")))?;
         let (memory, start) = (&before.0.memory, before.0.range.end);
+        // Pinned memory is the other device's beyond its parts.
+        if matches!(memory.bytes, Bytes::Pinned(_)) {
+            return Ok(None);
+        }
         Ok(memory.reach.add_after(start, len).map(|end| {
             let memory = Arc::clone(memory);
             Buffer::of(Part {
                 memory,
                 range: start..end,
+                _owner: None,
             })
         }))
     }
@@ -147,6 +153,9 @@ impl backend::Backend for Backend {
     ) -> Result<Frozen<Buffer>, Buffer> {
         let part = &buffer.0;
         let mut start = part.range.start;
+        if matches!(part.memory.bytes, Bytes::Pinned(_)) {
+            return Err(buffer);
+        }
         if let Some(before) = before {
             let follows =
                 Arc::ptr_eq(&before.0.memory, &part.memory) && before.0.range.end == start;
@@ -164,6 +173,7 @@ impl backend::Backend for Backend {
         Frozen::new(Buffer::of(Part {
             memory: Arc::clone(&part.memory),
             range: start..end,
+            _owner: None,
         }))
     }
 
@@ -191,14 +201,83 @@ fn zeros(len: usize) -> Result<Vec<u8>> {
 
 /// Host memory that buffers are parts of.
 struct Memory {
-    bytes: RwLock<Vec<u8>>,
+    bytes: Bytes,
     reach: Reach,
 }
+
+/// A memory's bytes.
+enum Bytes {
+    Owned(RwLock<Vec<u8>>),
+    /// Pinned for another device, which may write some of them while the CPU reads others: read and written by range through raw
+    /// pointers, never as one slice.
+    Pinned(Raw),
+}
+
+/// Zeroed bytes of their own, which stay where they are until dropped.
+struct Raw {
+    base: NonNull<u8>,
+    len: usize,
+}
+
+impl Raw {
+    fn zeroed(len: usize) -> Result<Self> {
+        let bytes = zeros(len)?.into_boxed_slice();
+        let base = NonNull::new(Box::into_raw(bytes).cast::<u8>())
+            .ok_or_else(|| Error::Backend("no memory".into()))?;
+        Ok(Self { base, len })
+    }
+
+    /// A copy of bytes `range`, within the memory.
+    fn read(&self, range: &Range<usize>) -> Vec<u8> {
+        assert!(
+            range.end <= self.len && range.start <= range.end,
+            "within the memory"
+        );
+        let mut copy = vec![0; range.len()];
+        // SAFETY: the range is within the allocation, which lives as long as `self`; whoever writes these bytes meanwhile breaks
+        // `Pins::part`'s contract.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                self.base.as_ptr().add(range.start),
+                copy.as_mut_ptr(),
+                copy.len(),
+            );
+        };
+        copy
+    }
+
+    /// Writes `bytes` from `at`, within the memory.
+    fn write(&self, at: usize, bytes: &[u8]) {
+        assert!(
+            at.checked_add(bytes.len())
+                .is_some_and(|end| end <= self.len),
+            "within the memory"
+        );
+        // SAFETY: as for `read`.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.as_ptr().add(at), bytes.len());
+        };
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        // SAFETY: made from a boxed slice of `len` bytes in `zeroed`, and given back once.
+        drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(self.base.as_ptr(), self.len)) });
+    }
+}
+
+// SAFETY: it owns its allocation, and touches it only by range, as `Pins` says.
+unsafe impl Send for Raw {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for Raw {}
 
 /// Bytes of a memory. No command holds a lock on one part while it takes another's, which may be of the same memory.
 struct Part {
     memory: Arc<Memory>,
     range: Range<usize>,
+    /// Kept as long as the part: for a part of pinned memory, what keeps another device from writing it.
+    _owner: Option<Arc<dyn Send + Sync>>,
 }
 
 /// Not the bytes, which others may be beside.
@@ -210,24 +289,29 @@ impl fmt::Debug for Part {
 
 impl Part {
     fn read(&self) -> Locked<'_> {
-        Locked {
-            all: self
-                .memory
-                .bytes
-                .read()
-                .unwrap_or_else(PoisonError::into_inner),
-            range: self.range.clone(),
+        match &self.memory.bytes {
+            Bytes::Owned(bytes) => Locked::Held {
+                all: bytes.read().unwrap_or_else(PoisonError::into_inner),
+                range: self.range.clone(),
+            },
+            Bytes::Pinned(raw) => Locked::Copied(raw.read(&self.range)),
         }
     }
 
     /// Changes the bytes.
     fn change<T>(&self, change: impl FnOnce(&mut [u8]) -> T) -> T {
-        let mut all = self
-            .memory
-            .bytes
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        change(&mut all[self.range.clone()])
+        match &self.memory.bytes {
+            Bytes::Owned(bytes) => {
+                let mut all = bytes.write().unwrap_or_else(PoisonError::into_inner);
+                change(&mut all[self.range.clone()])
+            }
+            Bytes::Pinned(raw) => {
+                let mut bytes = raw.read(&self.range);
+                let changed = change(&mut bytes);
+                raw.write(self.range.start, &bytes);
+                changed
+            }
+        }
     }
 }
 
@@ -237,17 +321,23 @@ impl Drop for Part {
     }
 }
 
-/// A part's bytes, which nobody writes meanwhile.
-struct Locked<'a> {
-    all: RwLockReadGuard<'a, Vec<u8>>,
-    range: Range<usize>,
+/// A part's bytes, which nobody writes meanwhile: held, or a copy of pinned ones.
+enum Locked<'a> {
+    Held {
+        all: RwLockReadGuard<'a, Vec<u8>>,
+        range: Range<usize>,
+    },
+    Copied(Vec<u8>),
 }
 
 impl Deref for Locked<'_> {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.all[self.range.clone()]
+        match self {
+            Self::Held { all, range } => &all[range.clone()],
+            Self::Copied(bytes) => bytes,
+        }
     }
 }
 
@@ -272,9 +362,13 @@ impl Buffer {
     fn new(bytes: Vec<u8>, range: Range<usize>) -> Self {
         let reach = Reach::new(bytes.len());
         reach.add(range.end);
-        let bytes = RwLock::new(bytes);
+        let bytes = Bytes::Owned(RwLock::new(bytes));
         let memory = Arc::new(Memory { bytes, reach });
-        Self::of(Part { memory, range })
+        Self::of(Part {
+            memory,
+            range,
+            _owner: None,
+        })
     }
 
     /// A handle of its own.
@@ -471,6 +565,8 @@ pub struct Batch {
     id: BatchId,
     steps: Vec<Step>,
     leases: Vec<Lease<Backend>>,
+    /// Kept until the batch's outcome.
+    kept: Vec<Box<dyn Send>>,
 }
 
 impl Batch {
@@ -520,14 +616,86 @@ impl backend::Batch<Backend> for Batch {
         self.leases.push(lease);
     }
 
+    fn keep(&mut self, value: impl Send + 'static) {
+        self.kept.push(Box::new(value));
+    }
+
     fn atomically<T>(&mut self, record: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let (steps, leases) = (self.steps.len(), self.leases.len());
+        let (steps, leases, kept) = (self.steps.len(), self.leases.len(), self.kept.len());
         let done = record(self);
         if done.is_err() {
             self.steps.truncate(steps);
             self.leases.truncate(leases);
+            self.kept.truncate(kept);
         }
         done
+    }
+}
+
+/// Memory of its own, pinned for another device: [`Pins`]' memory on the CPU.
+#[derive(Clone)]
+pub struct Pinning(Arc<Memory>);
+
+impl fmt::Debug for Pinning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Pinning")
+            .field(&Backend::bytes(self).1)
+            .finish()
+    }
+}
+
+impl Pinning {
+    /// The bytes `range`, read now, zero past the end.
+    #[cfg(feature = "moe")]
+    fn read(&self, range: Range<usize>) -> Vec<u8> {
+        let Bytes::Pinned(raw) = &self.0.bytes else {
+            unreachable!("pinned memory");
+        };
+        let mut bytes = raw.read(&(range.start.min(raw.len)..range.end.min(raw.len)));
+        bytes.resize(range.len(), 0);
+        bytes
+    }
+}
+
+// SAFETY: pinned memory is a zeroed allocation of its own that stays where it is while a clone lives; parts are exactly their
+// bytes; the backend reads and writes it only by range, never as one slice.
+unsafe impl Pins for Backend {
+    type Pinned = Pinning;
+
+    fn pinned(&self, len: usize) -> Result<Pinning> {
+        let len = len.max(1);
+        let memory = Memory {
+            bytes: Bytes::Pinned(Raw::zeroed(len)?),
+            reach: Reach::new(len),
+        };
+        Ok(Pinning(Arc::new(memory)))
+    }
+
+    fn bytes(pinned: &Pinning) -> (NonNull<u8>, usize) {
+        match &pinned.0.bytes {
+            Bytes::Pinned(raw) => (raw.base, raw.len),
+            Bytes::Owned(_) => unreachable!("pinned memory"),
+        }
+    }
+
+    unsafe fn part(
+        pinned: &Pinning,
+        range: Range<usize>,
+        owner: impl Send + Sync + 'static,
+    ) -> Result<Buffer> {
+        let len = Self::bytes(pinned).1;
+        let words = range.start.is_multiple_of(4) && range.end.is_multiple_of(4);
+        if range.start > range.end || range.end > len || !words {
+            return Err(Error::Shape(format!(
+                "bytes {range:?} of a pinned memory of {len}"
+            )));
+        }
+        pinned.0.reach.add(range.end);
+        Ok(Buffer::of(Part {
+            memory: Arc::clone(&pinned.0),
+            range,
+            _owner: Some(Arc::new(owner)),
+        }))
     }
 }
 
@@ -544,13 +712,23 @@ impl Queue {
         thread::Builder::new()
             .name("rheon-cpu-queue".into())
             .spawn(move || {
-                for (Batch { steps, leases, .. }, done) in batches {
+                for (
+                    Batch {
+                        steps,
+                        leases,
+                        kept,
+                        ..
+                    },
+                    done,
+                ) in batches
+                {
                     let outcome = panic::catch_unwind(AssertUnwindSafe(|| Batch::execute(steps)))
                         .unwrap_or_else(|_| {
                             Err(Arc::new(Error::Backend("CPU command panicked".into())))
                         });
                     // Unpin before resolving, so observers of `done` see the slots free.
                     drop(leases);
+                    drop(kept);
                     done.resolve(outcome);
                 }
             })?;
@@ -571,6 +749,7 @@ impl backend::Queue<Backend> for Queue {
             id: BatchId::unique(),
             steps: Vec::new(),
             leases: Vec::new(),
+            kept: Vec::new(),
         }
     }
 

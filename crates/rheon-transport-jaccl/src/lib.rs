@@ -1,9 +1,18 @@
 //! A link between two ranks on two hosts, over `jaccl-rs` channels: one for everything, and one with small slots for the requests
 //! of decoded rows and their replies, if it is asked for. Both are set up in the same order on both hosts.
 //!
-//! Requests and replies are copied once each way: into a channel's send slots, and out of its receive slots.
+//! Requests and replies are copied once each way: into a channel's send slots, and out of its receive slots. A link without copies
+//! on its small channel ([`Link::connect_zero_copy`]) sends its requests from registered memory, its replies land in pinned memory
+//! where the device reads them, and the end that serves reads its requests where they landed.
 
-#![forbid(unsafe_code)]
+// Only where memory is given to jaccl-rs and parts of it are cut (`zero`).
+#![deny(unsafe_code)]
+
+#[allow(
+    unsafe_code,
+    reason = "memory given to jaccl-rs, and parts of it as buffers"
+)]
+mod zero;
 
 use std::{
     mem,
@@ -12,11 +21,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub use jaccl_rs::RdmaLink;
 use jaccl_rs::{
-    Backend, Channel, ChannelOptions, Config, Link as JacclLink, RdmaBackend, RdmaLink, RequestId,
+    Backend, Channel, ChannelOptions, Config, Link as JacclLink, RdmaBackend, RequestId,
 };
-use rheon_core::{Error, Result};
+use rheon_core::{Error, Pins, Result};
 use rheon_transport::{Requests, Serves};
+pub use zero::{ARENA_SLOTS, Copies, Counts, InSlot, Landing, Mode, On, ReplyHold, Zero};
 
 /// Bytes of a frame, which slots are made of.
 const FRAME: usize = 4096;
@@ -80,6 +91,13 @@ impl<L: JacclLink> Channels<L> {
         failed(error)
     }
 
+    /// Stops every channel, so that every wait on them ends, for `reason`.
+    fn abort(&self, reason: &str) {
+        for channel in self.all() {
+            channel.abort_handle().abort(reason);
+        }
+    }
+
     fn get(&self, small: bool) -> &Channel<L> {
         match (&self.small, small) {
             (Some(s), true) => &s.channel,
@@ -88,9 +106,11 @@ impl<L: JacclLink> Channels<L> {
     }
 }
 
-/// One end of a link to another rank. The rank that routes sends requests on it; the other serves them.
-pub struct Link<L: JacclLink + 'static = RdmaLink> {
+/// One end of a link to another rank. The rank that routes sends requests on it; the other serves them. `Z` is what its small
+/// channel keeps: [`Copies`], or [`Zero`] for messages without copies.
+pub struct Link<L: JacclLink + 'static = RdmaLink, Z: Mode<L> = Copies> {
     channels: Arc<Channels<L>>,
+    mode: Arc<Z>,
     /// What a served request is copied into, kept for the next once it is answered.
     spare: Arc<Mutex<Vec<u8>>>,
     /// Of the serving end: the channel to look at first, and those the peer has stopped.
@@ -140,6 +160,51 @@ impl Link<RdmaLink> {
     }
 }
 
+impl<P: Pins> Link<RdmaLink, Zero<P, RdmaLink>> {
+    /// As [`Link::connect`], the small channel without copies: its messages land in pinned memory of `pins`', and the end that asks
+    /// sends its requests from registered memory.
+    pub fn connect_zero_copy(slots: Slots, asks: bool, pins: &Arc<P>) -> Result<Self> {
+        let config = Config::from_env().map_err(failed)?;
+        let backend = &mut RdmaBackend::new().map_err(failed)?;
+        Self::connect_zero_copy_on(backend, &config, (slots, asks), pins)
+    }
+}
+
+impl<L: JacclLink + 'static, P: Pins> Link<L, Zero<P, L>> {
+    /// As [`Link::connect_zero_copy`], on `backend`, as `config` says.
+    pub fn connect_zero_copy_on<B: Backend<Link = L>>(
+        backend: &mut B,
+        config: &Config,
+        (slots, asks): (Slots, bool),
+        pins: &Arc<P>,
+    ) -> Result<Self> {
+        // Without a small channel, every request copies.
+        let alone = || Ok(Zero::none());
+        Self::connect_with(
+            backend,
+            config,
+            (slots, asks),
+            alone,
+            |backend, config, mut own, request| {
+                own.recv_slots = ARENA_SLOTS;
+                let slot = own
+                    .recv_slot_bytes
+                    .ok_or_else(|| failed("slots of no size"))?;
+                let (mode, arena) = zero::arena(&**pins, slot)?;
+                let channel =
+                    Channel::connect_zero_copy(backend, config, &own, &mode).map_err(failed)?;
+                let zero = Zero::new(pins, &channel, arena, (asks, request))?;
+                Ok((channel, zero))
+            },
+        )
+    }
+
+    /// How its exchanges went, as they go on and once it has ended; none without a small channel.
+    pub fn counts(&self) -> Option<Arc<Counts>> {
+        self.mode.counts()
+    }
+}
+
 impl<L: JacclLink + 'static> Link<L> {
     /// Both channels on `backend`, as `config` says, as [`Link::connect`] does.
     pub fn connect_on<B: Backend<Link = L>>(
@@ -147,6 +212,32 @@ impl<L: JacclLink + 'static> Link<L> {
         config: &Config,
         slots: Slots,
         asks: bool,
+    ) -> Result<Self> {
+        let alone = || Ok(Copies);
+        Self::connect_with(
+            backend,
+            config,
+            (slots, asks),
+            alone,
+            |backend, config, own, _| {
+                Ok((
+                    Channel::connect(backend, config, &own).map_err(failed)?,
+                    Copies,
+                ))
+            },
+        )
+    }
+}
+
+impl<L: JacclLink + 'static, Z: Mode<L>> Link<L, Z> {
+    /// Both channels on `backend`, as `config` says: the small one, if there is one, with `small`, given its options and the most of
+    /// a request a slot holds; else what `alone` gives.
+    fn connect_with<B: Backend<Link = L>>(
+        backend: &mut B,
+        config: &Config,
+        (slots, asks): (Slots, bool),
+        alone: impl FnOnce() -> Result<Z>,
+        small: impl FnOnce(&mut B, &Config, ChannelOptions, usize) -> Result<(Channel<L>, Z)>,
     ) -> Result<Self> {
         // Every size is checked before either channel is opened, so that both ends fail at once.
         let fits = |frames: usize| -> Result<usize> {
@@ -180,19 +271,24 @@ impl<L: JacclLink + 'static> Link<L> {
                 .checked_add(1)
                 .ok_or_else(|| failed("a port too high"))?;
             let config = config.clone().with_coordinator(format!("{host}:{port}"));
-            let channel = Channel::connect(backend, &config, &own).map_err(failed)?;
-            Ok::<_, Error>(Small {
-                channel,
-                request,
-                reply,
-            })
+            let (channel, mode) = small(backend, &config, own, request)?;
+            Ok::<_, Error>((
+                Small {
+                    channel,
+                    request,
+                    reply,
+                },
+                mode,
+            ))
         });
-        let channels = Channels {
-            large,
-            small: small.transpose()?,
+        let (small, mode) = match small.transpose()? {
+            Some((small, mode)) => (Some(small), mode),
+            None => (None, alone()?),
         };
+        let channels = Channels { large, small };
         Ok(Self {
             channels: Arc::new(channels),
+            mode: Arc::new(mode),
             spare: Arc::default(),
             serving: Mutex::default(),
         })
@@ -200,6 +296,7 @@ impl<L: JacclLink + 'static> Link<L> {
 
     /// Closes both channels, the small one first, once nothing else uses them.
     pub fn close(self, until: Option<Instant>) -> Result<()> {
+        self.mode.ended();
         let channels =
             Arc::into_inner(self.channels).ok_or_else(|| failed("the link is still used"))?;
         if let Some(small) = channels.small {
@@ -211,7 +308,15 @@ impl<L: JacclLink + 'static> Link<L> {
     /// Whether a request of `request` bytes, whose reply has `reply`, goes on the small channel: if a slot holds the request and
     /// two the reply.
     fn small(&self, request: usize, reply: usize) -> bool {
-        (self.channels.small.as_ref()).is_some_and(|s| request <= s.request && reply <= 2 * s.reply)
+        let Some(small) = &self.channels.small else {
+            return false;
+        };
+        let fits = request <= small.request && reply <= 2 * small.reply;
+        // Replies of two slots couldn't land, so they are what the small channel's landings move to the large one.
+        if fits && reply > small.reply && !self.mode.copies_on_small() {
+            self.mode.moved();
+        }
+        fits && self.mode.copies_on_small()
     }
 }
 
@@ -222,7 +327,7 @@ pub struct Ticket {
     ticket: jaccl_rs::Ticket,
 }
 
-impl<L: JacclLink + 'static> Requests for Link<L> {
+impl<L: JacclLink + 'static, Z: Mode<L>> Requests for Link<L, Z> {
     type Ticket = Ticket;
 
     fn submit(
@@ -288,6 +393,8 @@ pub struct Request<L: JacclLink + 'static> {
     tag: u64,
     len: usize,
     bytes: Vec<u8>,
+    /// Its bytes where they landed, if they were claimed there.
+    landed: Option<Arc<InSlot<L>>>,
 }
 
 impl<L: JacclLink + 'static> Request<L> {
@@ -328,7 +435,10 @@ impl<L: JacclLink + 'static> rheon_transport::Request for Request<L> {
     }
 
     fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        match &self.landed {
+            Some(landed) => landed.bytes(),
+            None => &self.bytes[..self.len],
+        }
     }
 }
 
@@ -339,15 +449,30 @@ enum Wait {
     Until(Option<Instant>),
 }
 
-/// Of a channel's next message: one that came, or nothing yet.
-enum Next {
+/// Of a channel's next message: one that came, copied or where it landed, or nothing yet.
+enum Next<L: JacclLink> {
     Came(jaccl_rs::Incoming),
+    Landed(jaccl_rs::Lease<L>),
     Nothing,
 }
 
 impl<L: JacclLink + 'static> Channels<L> {
+    /// Claims the next message of the small channel where it landed.
+    fn claim_lease(&self, wait: Wait) -> Result<Next<L>> {
+        let channel = self.get(true);
+        let got = match wait {
+            Wait::Until(until) => channel.serve_lease(until),
+            Wait::Not => channel.try_serve_lease(),
+        };
+        match got {
+            Ok(lease) => Ok(Next::Landed(lease)),
+            Err(jaccl_rs::Error::WouldBlock) => Ok(Next::Nothing),
+            Err(error) => Err(self.fault(error)),
+        }
+    }
+
     /// Claims the next message of the small channel or the large one into `bytes`, growing it if the message needs more.
-    fn claim(&self, small: bool, bytes: &mut Vec<u8>, wait: Wait) -> Result<Next> {
+    fn claim(&self, small: bool, bytes: &mut Vec<u8>, wait: Wait) -> Result<Next<L>> {
         let channel = self.get(small);
         loop {
             let got = match wait {
@@ -364,7 +489,7 @@ impl<L: JacclLink + 'static> Channels<L> {
     }
 }
 
-impl<L: JacclLink + 'static> Serves for Link<L> {
+impl<L: JacclLink + 'static, Z: Mode<L>> Serves for Link<L, Z> {
     type Request = Request<L>;
 
     /// Each channel in turn, the one after the last that had something first, spinning, then yielding. `None` once the peer has
@@ -392,8 +517,13 @@ impl<L: JacclLink + 'static> Serves for Link<L> {
                 if stopped[at] {
                     continue;
                 }
-                if let Next::Came(incoming) = self.channels.claim(at > 0, &mut bytes, wait)? {
-                    came = Some((at, incoming));
+                let next = if at > 0 && self.mode.leases() {
+                    self.channels.claim_lease(wait)?
+                } else {
+                    self.channels.claim(at > 0, &mut bytes, wait)?
+                };
+                if !matches!(next, Next::Nothing) {
+                    came = Some((at, next));
                     break;
                 }
             }
@@ -411,7 +541,12 @@ impl<L: JacclLink + 'static> Serves for Link<L> {
             };
             idle = 0;
             *turn = at + 1;
-            if incoming.request.is_none() && incoming.tag == STOP {
+            let (id, tag, len, landed) = match incoming {
+                Next::Came(incoming) => (incoming.request, incoming.tag, incoming.len, None),
+                Next::Landed(lease) => (lease.request(), lease.tag(), 0, Some(InSlot::new(lease))),
+                Next::Nothing => continue,
+            };
+            if id.is_none() && tag == STOP {
                 stopped[at] = true;
                 continue;
             }
@@ -419,10 +554,11 @@ impl<L: JacclLink + 'static> Serves for Link<L> {
                 channels: Arc::clone(&self.channels),
                 spare: Arc::clone(&self.spare),
                 small: at > 0,
-                id: incoming.request,
-                tag: incoming.tag,
-                len: incoming.len,
+                id,
+                tag,
+                len,
                 bytes,
+                landed,
             }));
         }
     }
@@ -444,6 +580,33 @@ pub fn in_process(
     Link<jaccl_rs::fake::FakeLink>,
     Link<jaccl_rs::fake::FakeLink>,
 )> {
+    pair(move |backend, config, asks| Link::connect_on(backend, config, slots, asks))
+}
+
+/// The same, each end's small channel without copies, in pinned memory of its backend's: the end that asks first.
+#[cfg(feature = "fake")]
+#[expect(clippy::type_complexity, reason = "both ends")]
+pub fn in_process_zero_copy<P: Pins>(
+    slots: Slots,
+    [asking, serving]: [Arc<P>; 2],
+) -> Result<(
+    Link<jaccl_rs::fake::FakeLink, Zero<P, jaccl_rs::fake::FakeLink>>,
+    Link<jaccl_rs::fake::FakeLink, Zero<P, jaccl_rs::fake::FakeLink>>,
+)> {
+    pair(move |backend, config, asks| {
+        let pins = if asks { &asking } else { &serving };
+        Link::connect_zero_copy_on(backend, config, (slots, asks), pins)
+    })
+}
+
+/// Both ends that `connect` makes, each on its own thread, on one in-process fabric: the end that asks first.
+#[cfg(feature = "fake")]
+fn pair<T: Send + 'static>(
+    connect: impl Fn(&mut jaccl_rs::fake::FakeBackend, &Config, bool) -> Result<T>
+    + Clone
+    + Send
+    + 'static,
+) -> Result<(T, T)> {
     use std::net::TcpListener;
 
     const DEVICES: &str = r#"[[null, "rdma_en0"], ["rdma_en0", null]]"#;
@@ -457,13 +620,13 @@ pub fn in_process(
     };
     let fabric = Arc::new(jaccl_rs::fake::Fabric::default());
     let ends = (0..2).map(|rank| {
-        let (fabric, addr) = (Arc::clone(&fabric), addr.clone());
+        let (fabric, addr, connect) = (Arc::clone(&fabric), addr.clone(), connect.clone());
         thread::spawn(move || {
             let devices = Config::parse_devices(DEVICES).map_err(failed)?;
             let config = Config::new(rank, devices)
                 .map_err(failed)?
                 .with_coordinator(addr);
-            Link::connect_on(&mut fabric.backend(), &config, slots, rank == 0)
+            connect(&mut fabric.backend(), &config, rank == 0)
         })
     });
     let ends: Vec<_> = ends.collect();

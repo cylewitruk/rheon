@@ -3,14 +3,14 @@
 use std::time::Instant;
 
 use rheon_core::{
-    Completion as _, Error, Expert as _, ExpertCatalog, ExpertStore, Experts, Guesses, Queue as _,
-    ReadBack, Result, TensorView,
+    Completion as _, Error, Expert as _, ExpertCatalog, ExpertStore, Experts, Frozen, Guesses,
+    Pins, Queue as _, ReadBack, Result, TensorView,
 };
 use rheon_layers_moe::{MoeCombine, RunsExperts};
-use rheon_transport::{Request as _, Serves};
+use rheon_transport::{Request as _, Serves, ServesInPlace};
 
 use crate::{
-    Mark, Marks,
+    Copied, Landing, Mark, Marks, Reads,
     request::{Asked, counted, needed, unpack},
 };
 
@@ -37,10 +37,10 @@ where
 /// the rows it was sent.
 pub fn serve_with<B, X, S, V, G>(
     link: &V,
-    (backend, queue): (&B, &B::Queue),
+    on: (&B, &B::Queue),
     catalog: &ExpertCatalog<X>,
     store: &S,
-    (marks, guesses): (Option<&Marks>, &G),
+    with: (Option<&Marks>, &G),
 ) -> Result<usize>
 where
     B: MoeCombine + ReadBack,
@@ -50,13 +50,69 @@ where
     V: Serves,
     G: Guesses,
 {
+    serve_by::<Copied, _, _, _, _, _>(link, on, catalog, store, with)
+}
+
+/// As [`serve_with`], reading each request's rows where they landed when they did, rather than copying them up.
+pub fn serve_in_place<B, X, S, V, G>(
+    link: &V,
+    on: (&B, &B::Queue),
+    catalog: &ExpertCatalog<X>,
+    store: &S,
+    with: (Option<&Marks>, &G),
+) -> Result<usize>
+where
+    B: MoeCombine + ReadBack + Pins,
+    X: Experts,
+    X::By: RunsExperts<B, X>,
+    S: ExpertStore<B>,
+    V: ServesInPlace<B>,
+    G: Guesses,
+{
+    serve_by::<Landing, _, _, _, _, _>(link, on, catalog, store, with)
+}
+
+/// The loop of [`serve_with`], reading requests' rows as `R` says: copied up ([`Copied`]), or where they landed when they did
+/// ([`Landing`]).
+pub fn serve_by<R, B, X, S, V, G>(
+    link: &V,
+    (backend, queue): (&B, &B::Queue),
+    catalog: &ExpertCatalog<X>,
+    store: &S,
+    (marks, guesses): (Option<&Marks>, &G),
+) -> Result<usize>
+where
+    R: Reads<B, V>,
+    B: MoeCombine + ReadBack,
+    X: Experts,
+    X::By: RunsExperts<B, X>,
+    S: ExpertStore<B>,
+    V: Serves,
+    G: Guesses,
+{
     let mut answered = 0;
     while let Some(request) = link.next(None)? {
-        let asked = unpack(request.bytes());
+        let bytes = request.bytes();
+        let asked = unpack(bytes);
         let rows = asked.as_ref().map_or(0, |asked| asked.picks.rows);
+        // The rows where they landed, if they did: their place among the request's bytes.
+        let landed = asked.as_ref().and_then(|asked| {
+            let at = (asked.x.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)?;
+            R::in_place(link, &request, at..at + asked.x.len())
+        });
         let reply = asked
             .ok_or_else(|| Error::Shape("a request that can't be read".into()))
-            .and_then(|asked| answer(backend, queue, catalog, store, &asked, (marks, guesses)));
+            .and_then(|asked| {
+                answer(
+                    backend,
+                    queue,
+                    catalog,
+                    store,
+                    &asked,
+                    landed.as_ref(),
+                    (marks, guesses),
+                )
+            });
         let done = Instant::now();
         // A request is answered once: with its rows, or with what kept them from it.
         let mut request = Some(request);
@@ -79,13 +135,14 @@ where
     Ok(answered)
 }
 
-/// Each pick's output row of `asked`, once its work is done.
+/// Each pick's output row of `asked`, once its work is done; its rows read where they `landed`, if they did, kept until then.
 fn answer<B, X, S, G>(
     backend: &B,
     queue: &B::Queue,
     catalog: &ExpertCatalog<X>,
     store: &S,
     asked: &Asked<'_>,
+    landed: Option<&Frozen<B::Buffer>>,
     (marks, guesses): (Option<&Marks>, &G),
 ) -> Result<B::Buffer>
 where
@@ -99,8 +156,12 @@ where
     let records = catalog.layer(asked.layer)?;
     let params = records.params();
     let activations = X::Kind::activations(params);
-    let rows = activations.rows(asked.picks.rows);
-    let x = backend.upload(&TensorView::new(rows, asked.x)?)?;
+    // The rows the request says, either way.
+    let rows = TensorView::new(activations.rows(asked.picks.rows), asked.x)?;
+    let uploaded = match landed {
+        Some(_) => None,
+        None => Some(backend.upload(&rows)?),
+    };
     let experts = needed(store, guesses, asked.layer, &asked.picks)?;
     if let Some(marks) = marks {
         marks.experts(asked.layer, asked.picks.rows, || counted(&experts, guesses));
@@ -115,13 +176,18 @@ where
         .collect();
     let mut out = backend.alloc_unset(&activations.rows(asked.picks.picks.len()))?;
     let mut batch = queue.batch();
+    let x = match (landed, &uploaded) {
+        (Some(landed), _) => &**landed,
+        (None, Some(uploaded)) => uploaded,
+        (None, None) => return Err(Error::Unsupported("rows neither landed nor uploaded")),
+    };
     X::By::experts(
         backend,
         &mut batch,
         params,
         records,
         &asked.arithmetic,
-        &x,
+        x,
         experts,
         &mut out,
     )?;

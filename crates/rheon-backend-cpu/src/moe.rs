@@ -3,20 +3,21 @@
 use std::sync::Arc;
 
 use rheon_core::{
-    Activations, BufferId, Error, Lease, PickId, QuantFormat, RecordArithmetic, RecordMatrix,
-    RecordPart, Records, Result, Routing, TensorView, WeightArithmetic,
+    Activations, BufferId, Error, Landed, Lease, PickId, QuantFormat, RecordArithmetic,
+    RecordMatrix, RecordPart, Records, Result, Routing, TensorView, WeightArithmetic,
     backend::{Backend as _, Batch as _, DeviceBuffer as _},
     rank,
 };
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
-    ExactMoe, ExactMoeRouted, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeEarly, MoeExperts,
-    MoeRouted, MoeRouter, PickRows, RouterParams, RouterWeights, Swiglu, check_early,
-    check_experts, check_list, check_rest, check_routed, check_router, swiglu_record,
+    ExactMoe, ExactMoeRouted, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced,
+    MoeEarly, MoeExperts, MoeRouted, MoeRouter, PickRows, RouterParams, RouterWeights, Swiglu,
+    check_early, check_experts, check_landed, check_list, check_rest, check_routed, check_router,
+    swiglu_record,
 };
 
 use crate::{
-    Backend, Batch, Buffer, Command,
+    Backend, Batch, Buffer, Command, Pinning,
     base::{self, Loader, Matrix},
     element::Element,
     math::{dot, sigmoid, swiglu},
@@ -416,6 +417,7 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeEarly<Swiglu, Q> for Backend {
                 route: route.clone(),
                 sources,
                 parts: vec![outputs.alias(), rest.alias()],
+                placed: None,
                 out: out.alias(),
             }))));
             Ok(())
@@ -431,13 +433,40 @@ pub struct Combine {
     /// For each row of the route, which output of `parts`, counted through them in order, is each pick's.
     sources: Vec<Vec<usize>>,
     parts: Vec<Buffer>,
+    /// Outputs after the parts', in pinned memory where a word says when the step runs.
+    placed: Option<InArena>,
     out: Buffer,
+}
+
+/// `values` values in `arena`, from the one whose index the first word of `place` holds when the step runs; zero past its end.
+struct InArena {
+    arena: Pinning,
+    place: Buffer,
+    values: usize,
+}
+
+impl InArena {
+    fn read(&self, t: Element) -> Result<Vec<f32>> {
+        let size = t.dtype().size_bytes();
+        let word = self.place.to_bytes();
+        let word = word
+            .first_chunk::<4>()
+            .ok_or_else(|| Error::Shape("a place without its word".into()))?;
+        let at = usize::try_from(u32::from_ne_bytes(*word))
+            .map_err(|e| Error::Shape(e.to_string()))?
+            * size;
+        let bytes = self.arena.read(at..at + self.values * size);
+        Ok(t.read(&Buffer::from_bytes(bytes)))
+    }
 }
 
 impl Combine {
     fn run(self) -> Result<()> {
         let (t, hidden) = (self.t, self.hidden);
-        let outputs: Vec<_> = self.parts.iter().flat_map(|p| t.read(p)).collect();
+        let mut outputs: Vec<_> = self.parts.iter().flat_map(|p| t.read(p)).collect();
+        if let Some(placed) = &self.placed {
+            outputs.extend(placed.read(t)?);
+        }
         let mut out = Vec::with_capacity(self.route.rows.len() * hidden);
         for (row, (route, sources)) in self.route.rows.iter().zip(&self.sources).enumerate() {
             let order = self.route.combine_order(row).into_iter();
@@ -555,8 +584,58 @@ impl MoeCombine for Backend {
             route: route.clone(),
             sources,
             parts: parts.iter().map(|p| p.rows.alias()).collect(),
+            placed: None,
             out: out.alias(),
         }))));
+        Ok(())
+    }
+}
+
+impl MoeCombinePlaced for Backend {
+    fn moe_combine_placed<H: Clone + Send + 'static>(
+        &self,
+        batch: &mut Batch,
+        activations: &Activations,
+        route: &Routing,
+        parts: &[PickRows<'_, Self>],
+        picks: &[PickId],
+        landed: &Landed<Self, H>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        route.validate()?;
+        check_landed(activations, picks, landed)?;
+        let t = Element::new(activations.dtype)?;
+        t.rows(out, activations.width)?;
+        activations
+            .rows(route.rows.len())
+            .check_bytes(out.byte_len())?;
+        for part in parts {
+            activations
+                .rows(part.picks.len())
+                .check_bytes(part.rows.byte_len())?;
+        }
+        if landed.place().byte_len() < 4 {
+            return Err(Error::Shape("a place without its word".into()));
+        }
+        let all = parts.iter().flat_map(|p| p.picks.iter()).chain(picks);
+        let sources = route.locate(all.copied())?;
+        // Every check passed: nothing after this fails, so no wait is left behind. Only once the values are there, which says where
+        // they are.
+        batch.wait(landed.done());
+        batch.run(Command::Moe(Box::new(Op::Combine(Combine {
+            t,
+            hidden: activations.width,
+            route: route.clone(),
+            sources,
+            parts: parts.iter().map(|p| p.rows.alias()).collect(),
+            placed: Some(InArena {
+                arena: landed.arena().clone(),
+                place: landed.place().alias(),
+                values: picks.len() * activations.width,
+            }),
+            out: out.alias(),
+        }))));
+        batch.keep(landed.hold().clone());
         Ok(())
     }
 }

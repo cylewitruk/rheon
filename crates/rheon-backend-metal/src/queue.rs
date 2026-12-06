@@ -195,12 +195,6 @@ impl HostCheck for Check {
 }
 
 impl Batch {
-    /// Keeps `value` until the batch resolves: once the GPU has finished all of it, or it has failed. For what another device's
-    /// driver mustn't use again while the GPU may still read it.
-    pub fn keep(&mut self, value: impl Send + 'static) {
-        self.kept.0.push(Box::new(value));
-    }
-
     /// How many waits it has: the place of the next among them.
     pub fn waits(&self) -> usize {
         self.steps
@@ -243,6 +237,11 @@ impl backend::Batch<Backend> for Batch {
 
     fn retain(&mut self, lease: Lease<Backend>) {
         self.leases.push(lease);
+    }
+
+    /// Kept until the GPU has finished all of the batch, or it has failed.
+    fn keep(&mut self, value: impl Send + 'static) {
+        self.kept.0.push(Box::new(value));
     }
 
     fn atomically<T>(&mut self, record: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
