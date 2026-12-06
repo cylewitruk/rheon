@@ -17,8 +17,8 @@ expert it found unloaded: those it issued, and guesses it pulled forward. It run
 cache.
 
 **What the replay leaves out.** Arrival times are fixed, so a faster read doesn't bring the next request sooner. There are no slot
-leases, no evictions and no abandoned guesses. The recording's 3,351 experts map onto 600 sampled ones. The program is outside this
-repository until step 1 brings it in; the source that ran the first table's round hashes to sha256 `f1e118a2…`, the second's and
+leases, no evictions and no abandoned guesses. The recording's 3,351 experts map onto 600 sampled ones. The program stays outside this
+repository (step 1's replay replaces it, below); the source that ran the first table's round hashes to sha256 `f1e118a2…`, the second's and
 the single-disk figures' to `b94177e2…`.
 
 **How to read the numbers.** Of 3,180 decode requests, 1,370 waited for a load; the latencies are theirs, from the request to its last
@@ -166,11 +166,77 @@ The manifest's version and codec are there so later layouts need no new mechanis
   sample and its bytes, and the checkpoint.
 - **Layouts shaped for the kernels,** such as tiles in the order a kernel reads them. That is a new format with kernels of its own.
 
+## The replay
+
+Step 1's replay drives rheon's own store, not a copy of its rules, so each later step shows up in it without being written twice. It
+gives a new baseline from the real store, calibrated against a live recording; the tables above stay the private load replay's.
+
+**Recording** (`OnDemand::with_recording`). It keeps, by one monotonic clock and in sequence:
+
+- **Every call that pins:** `request_for` with its layer, experts in order, rows, each expert's uses and priority; `stay` and `kept`
+  with their arguments; the calling thread.
+- **Each call's outcome:** for each lease returned, its expert and the load it is bound to when the store reserves it, and whether
+  that load had already ended when the call began; or the call's error (`Pinned` too).
+- **Retries.** A caller that retries (`needed`, in `rheon-parallel-expert`) opens a request scope (a thread-local id in `rheon-core`).
+  Calls in one scope are one request, its attempts numbered, and its last attempt's outcome is the request's, a `Pinned` at the
+  deadline included. A call outside any scope, such as a guess, is a request of its own.
+- **Releases, per lease.** Each lease returned carries a tag (`LeaseTag` in `rheon-core`, a field that only a recording sets), and
+  the moment its last clone is dropped is recorded. That covers the guesser replacing, releasing or letting go of a guess, and a
+  backend keeping demand leases until its batch is done, with no hook in either.
+- **Loads, by an id of their own:** when the store issues one (its expert and priority), when it first commits to reading it (once
+  `goes_on` has decided to go on, before the read; or, with no threads that read, when the request reads it itself), and how it
+  ends: loaded, failed, or abandoned (before any read, or after some). An expert may be loaded many times; a load may end
+  during the call that issued it.
+- **Where decoding starts.** An engine that knows marks it: the routing rank, or one host alone. A serving rank doesn't know. Its
+  boundary is inferred, and labelled so: after the last demand request with more rows than a decoded step (two). A prompt whose last
+  chunk has two rows or fewer moves it early; a prompt with no longer request leaves it unknown, and then the replay reports the
+  whole run, not decoding alone. An exact boundary would take the routing rank's marker, matched to the first decoded exchange the
+  serving rank answers; that is not in this step.
+
+The ready-made engines turn it on with a setting naming the file (`store.record`), off unless set; the file's format is rheon's own,
+versioned. A recording holds expert numbers only, and stays outside this repository ([plan 6](06-loading-experts.md#replay)).
+
+**Live waits come from the recording itself:** a request waits from its first attempt until the last load its leases are bound to
+ends, by the load's own end time. It waits zero only if every one of those loads had ended when the call began.
+
+**Replay** (`bench/`, a program of its own):
+
+- **Construction.** It builds the catalog and the store through the same narrow constructor the ready-made engine uses, with the
+  same settings, and recording off.
+- **Calls.** It makes the recorded calls at their recorded times, the prompt's first, so decoding starts from a store in the same
+  state.
+- **Releases.** It releases each lease at its recorded time. A guess released before its load starts is released then, so the store
+  may abandon it as it did live. Only a demand request's leases wait for their loads, as the batch that read them did.
+- **Retries.** A request that succeeds at an attempt that failed live skips its remaining attempts. One that fails `Pinned` where it
+  succeeded live is retried as the caller does (letting go of held guesses, with the caller's deadline), while scheduled releases go
+  on. Each difference in outcome is counted.
+- **Leases the recording doesn't have.** A lease returned in the replay but not live, from a guess that got more room, say, is
+  released with the last of its call's recorded releases, or at once if the live call returned none. The run counts them, and is
+  flagged as diverging.
+- **Timing.** Loads are watched through clones of their completions, holding no lease, on threads of their own, so a slow load never
+  delays a later call. A load's end is its own time, not when a watcher woke. Times stay as recorded; a clock that reacts is plan 6's.
+- **Reports,** for decoding's requests, next to the recording's own numbers:
+  - the share that waited, and p50 and p90 of their waits;
+  - loads issued, read, abandoned and failed, and `Pinned` retries;
+  - bytes read from each copy over the whole run.
+- **Calibrated.** A recording and its replay are compared on those numbers, and repeated live runs give their spread. A difference
+  a later step measures within that discrepancy, or within the spread, is inconclusive.
+- **A byte checker,** in a pass of its own, not timed:
+  - at the moment the store commits to reading a load (as above, after `goes_on` and before the read, or in the request that reads
+    it itself), it hands the checker a lease on it (`Fill::lease`), once. The checker holds it until the load ends and is checked, so a guess its caller let go of is still checked before
+    its slot is reused, and a guess abandoned before any read is abandoned as in the timed pass;
+  - each load that succeeded is compared, part range by part range, with the record built from the checkpoint through `SourceReader`,
+    independently of `Disks`;
+  - a mismatch fails the run, and so does a set of checked loads that differs from the set that succeeded, or is empty.
+- **Generic core.** It is generic over the backend and the store. Tests run it on the CPU, with a made-up checkpoint and recordings
+  that a generator makes, small enough that experts are evicted and slots reused, with one guess released before its first read
+  (abandoned, and not checked) and one after its read starts (read, and checked), in both passes.
+
 ## Order
 
 | | What | Shows |
 | ---- | ---- | ---- |
-| 1 | The replay into `rheon-bench`: any catalog, a recording format of its own or a generator, and a byte checker that fails on any mismatch | The comparisons above, reproduced from this repository; the replay's baseline against the waits the engine recorded |
+| 1 | Recording in the store, and the replay | A new real-store baseline from a recording of the reference workload, calibrated against that recording and repeated live runs; a mismatching byte, or none checked, fails a run. Steps 2 and 5 then measure their comparisons with it, paired within the replay; steps 3 and 6 measure tokens a second in the engine |
 | 2 | Aligned reads in `Disks` | Every piece's bytes equal the exact read's. Covered: misaligned destinations, zero-length pieces, an end of file inside a block, a short direct read before the piece is covered, direct reads refused at open and at a read, an interrupted read. Adjacent pieces read at once keep guard bytes, and one failing leaves its siblings' bytes. On macOS and Linux |
 | 3 | Aligned reads in the engine, per platform | On Apple silicon, the two-host engine: tokens a second against today, alternating runs, with ranges and the decode window; the same token ids. On a Linux host, its own arms: exact buffered, aligned buffered and direct, timed apart. Counters show which path ran |
 | 4 | The ordered, streaming writer, and the tool | A copy round-trips through rheon's reader and an independent safetensors reader. Covered: irregular parts with padding, stacked sources, padding-name collisions, a manifest of an unknown version, one missing a declared expert, and one omitting an expert its shards hold. A run killed before publishing leaves no destination, and the next run makes the copy; one killed after publishing leaves it complete, and the next run refuses it as existing. Two runs for one destination at once: the second waits for the lock |
