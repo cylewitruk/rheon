@@ -14,9 +14,11 @@ use std::{
 
 use rheon_arch_glm5::{Config, Coverage, Glm5, Parts, Preset};
 use rheon_backend_metal::{Awake, Backend, Queue};
-use rheon_core::{Backend as _, Error, ExpertCatalog, ExpertKey, Profile, Result, TensorSource};
+use rheon_core::{
+    Backend as _, Error, ExpertCatalog, ExpertKey, Layered, Profile, Result, TensorSource,
+};
 use rheon_experts_ssd::Disks;
-use rheon_parallel_expert::{Marks, Placement};
+use rheon_parallel_expert::{FromCatalog, Marks, Placement};
 use rheon_predict::{Accuracy, Far, Gate, Lookahead};
 use rheon_quant_mlx::Affine;
 use rheon_sched_single::Engine;
@@ -26,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 pub use super::metal::{EngineSettings, HostSettings, LinkSettings, StoreSettings};
 use super::{
-    Routing, Split,
+    Routing, Split, give_up,
     metal::{self, engine_settings, failed, in_share},
     routing, serving,
 };
@@ -141,8 +143,42 @@ pub fn settings(layers: Layers) -> Result<Read<Settings>> {
 pub struct Folder<'a, T> {
     /// The folder, with `config.json` and the files of the experts this host has.
     pub dir: &'a Path,
-    /// Its tensors; for a folder that lacks some experts, with others of their layers standing in, for their sizes.
+    /// Its tensors. The lead's may lack the experts that the helper runs: the helper describes them.
     pub tensors: &'a T,
+}
+
+/// A model's settings, as a host reads them before it builds anything of the model.
+struct Settled {
+    /// As `config.json` has them, for comparing with the other host's.
+    read: Config,
+    /// With the host's rounding.
+    config: Config,
+    format: Affine,
+    /// What both hosts must share, but `read`.
+    shared: serde_json::Value,
+    /// `config.json` as it is.
+    whole: serde_json::Value,
+}
+
+/// The model's settings in `folder`, as `settings` say.
+fn settled<T>(folder: &Folder<'_, T>, settings: &Settings) -> Result<Settled> {
+    let document = fs::read_to_string(folder.dir.join("config.json")).map_err(failed)?;
+    let whole: serde_json::Value = serde_json::from_str(&document).map_err(failed)?;
+    let read: Config = serde_json::from_str(&document).map_err(failed)?;
+    let config = read.clone().with_profile(match settings.model.profile {
+        Rounding::Native => Profile::Native,
+        Rounding::Replay => Profile::Replay,
+    });
+    let format: Affine = serde_json::from_value(whole["quantization"].clone()).map_err(failed)?;
+    let model = serde_json::to_value(&settings.model).map_err(failed)?;
+    let shared = serde_json::json!({"quantization": whole["quantization"], "model": model});
+    Ok(Settled {
+        read,
+        config,
+        format,
+        shared,
+        whole,
+    })
 }
 
 /// What a host runs everything on, and keeps while it runs.
@@ -155,21 +191,18 @@ struct Host {
     store: Arc<Store>,
 }
 
-/// The backend, the model's settings, its catalog and the store, as `settings` say.
-fn host<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Result<Host> {
+/// The backend, the catalog of the experts that `tensors` holds or describes, and the store of those that the folder's disks hold, as
+/// `settings` say.
+fn host<T: TensorSource>(
+    folder: &Folder<'_, T>,
+    settings: &Settings,
+    settled: Settled,
+    tensors: &impl TensorSource,
+) -> Result<Host> {
     let (backend, awake) = metal::backend(&settings.store, &settings.host)?;
-    let document = fs::read_to_string(folder.dir.join("config.json")).map_err(failed)?;
-    let whole: serde_json::Value = serde_json::from_str(&document).map_err(failed)?;
-    let config: Config = serde_json::from_str(&document).map_err(failed)?;
-    let config = config.with_profile(match settings.model.profile {
-        Rounding::Native => Profile::Native,
-        Rounding::Replay => Profile::Replay,
-    });
-    let format: Affine = serde_json::from_value(whole["quantization"].clone()).map_err(failed)?;
+    let Settled { config, format, .. } = settled;
     let catalog = Arc::new(rheon_arch_glm5::catalog::<Experts>(
-        &config,
-        &format,
-        folder.tensors,
+        &config, &format, tensors,
     )?);
     let disks = Disks::open(Arc::clone(&catalog), folder.dir, &settings.store.copies)?;
     let store = metal::store(&backend, &catalog, disks, &settings.store)?;
@@ -243,14 +276,45 @@ pub struct Lead {
     _host: Host,
 }
 
-/// Puts the lead together: everything this host runs first, then the link to the helper that `connect` makes from the link's
-/// slots, then the engine. Each expert is run here if this host's disks hold it, else on the helper.
+/// Puts the lead together: the model's settings from its folder first; then the link to the helper that `connect` makes from the
+/// link's slots; then, once the hosts agree that they run the same model, the experts this host's folder lacks as the helper describes
+/// them, everything this host runs, and the engine. Each expert is run here if this host's disks hold it, else on the helper. A failure
+/// once connected stops the link, so the helper returns too.
 pub fn lead<T: TensorSource>(
     folder: &Folder<'_, T>,
     settings: &Settings,
     connect: impl FnOnce(Slots) -> Result<Link>,
 ) -> Result<Lead> {
-    let host = host(folder, settings)?;
+    let settled = settled(folder, settings)?;
+    let link = Arc::new(connect(settings.link.slots())?);
+    let built = lead_on(folder, settings, settled, &link);
+    match built {
+        Ok(lead) => Ok(lead),
+        Err(error) => give_up(
+            [link],
+            |link| link.close(Some(Instant::now() + CLOSING)),
+            error,
+        ),
+    }
+}
+
+/// The lead, over `link`, once connected.
+fn lead_on<T: TensorSource>(
+    folder: &Folder<'_, T>,
+    settings: &Settings,
+    settled: Settled,
+    link: &Arc<Link>,
+) -> Result<Lead> {
+    rheon_parallel_expert::agree(&**link, &metal::agreement(&settled.whole, &settled.shared))?;
+    let names = rheon_arch_glm5::expert_names::<Experts>(&settled.config)?;
+    let described =
+        rheon_parallel_expert::described(&**link, &settled.format, folder.tensors, &names)?;
+    let host = host(
+        folder,
+        settings,
+        settled,
+        &Layered(folder.tensors, described),
+    )?;
     let disks = host.store.reader();
     let layers = (host.catalog.layers()).map(|(layer, experts)| (layer, experts.count()));
     let share = settings.placement.helper_share;
@@ -260,7 +324,7 @@ pub fn lead<T: TensorSource>(
     let model = model(&host, folder.tensors, &settings.model)?;
     let (config, state) = (model.config().clone(), model.state()?);
     let queue = host.backend.new_queue()?;
-    let links = BTreeMap::from([(1, Arc::new(connect(settings.link.slots())?))]);
+    let links = BTreeMap::from([(1, Arc::clone(link))]);
     let routing = routing(
         Arc::clone(&host.backend),
         (model, config, state),
@@ -328,16 +392,30 @@ pub fn helper<T: TensorSource>(
     settings: &Settings,
     connect: impl FnOnce(Slots) -> Result<Link>,
 ) -> Result<Served> {
-    let host = host(folder, settings)?;
+    let settled = settled(folder, settings)?;
+    let (read, shared) = (settled.read.clone(), settled.shared.clone());
+    let names = rheon_arch_glm5::expert_names::<Experts>(&settled.config)?;
+    let host = host(folder, settings, settled, folder.tensors)?;
     let queue = host.backend.new_queue()?;
     let link = connect(settings.link.slots())?;
     let marks = Marks::default();
+    let disks = host.store.reader();
+    // Ready once its disks hold every expert that the placement gives it.
+    let ready = |placement: &Placement| metal::holds(placement, 1, |key| disks.has(key));
+    let answers = FromCatalog {
+        catalog: &*host.catalog,
+        names: &names,
+        tensors: folder.tensors,
+        agree: |theirs: &[u8]| metal::check(theirs, &read, &shared),
+        ready,
+    };
     let guesses =
         |placement: &Placement| guesser(&host, folder.tensors, (placement, 1), &settings.guesses);
     let served = serving(
         &link,
         (&*host.backend, &queue),
         (&*host.catalog, &*host.store),
+        answers,
         guesses,
         Some(&marks),
     );
@@ -368,7 +446,8 @@ impl Single {
 
 /// Puts one host together, with every expert from its disks.
 pub fn alone<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Result<Single> {
-    let host = host(folder, settings)?;
+    let settled = settled(folder, settings)?;
+    let host = host(folder, settings, settled, folder.tensors)?;
     let model = model(&host, folder.tensors, &settings.model)?;
     let (config, state) = (model.config().clone(), model.state()?);
     let queue = host.backend.new_queue()?;

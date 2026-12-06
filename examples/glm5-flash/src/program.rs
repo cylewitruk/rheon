@@ -5,7 +5,6 @@ use std::{env, error::Error, fs, path::PathBuf, time::Instant};
 use rheon::{
     Backend, Drive, Queue, ReadBack, SequenceState,
     base::BestTokens,
-    glm5::Config,
     lower::Lower,
     plan::{Pass, Takes},
     ready::{
@@ -17,8 +16,6 @@ use rheon::{
     transport_jaccl::Link,
 };
 use serde_json::json;
-
-use crate::standing::Standing;
 
 /// The command's arguments.
 struct Args {
@@ -75,13 +72,11 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         "{}",
         json!({"settings": serde_json::to_value(&settings)?, "unread": read.unread})
     );
-    let config: Config = serde_json::from_slice(&fs::read(args.model.join("config.json"))?)?;
     // SAFETY: nothing changes the model's files while this runs.
     let checkpoint = unsafe { Checkpoint::map(&args.model) }?;
-    let tensors = Standing::new(&checkpoint, config.router.experts);
     let folder = Folder {
         dir: &args.model,
-        tensors: &tensors,
+        tensors: &checkpoint,
     };
     let begun = Instant::now();
     let mark = |what: &str| {

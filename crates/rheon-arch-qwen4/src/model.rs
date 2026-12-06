@@ -3,11 +3,12 @@
 use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
 
 use rheon_arch_qwen35::{
-    Experts, Route, catalog_of, delta, delta_layer, gated_attention, names, route_of, router,
+    Experts, Route, delta, delta_layer, expert_names_of, gated_attention, names, route_of, router,
     shared,
 };
 use rheon_core::{
-    Backend, DType, Error, ExpertCatalog, ExpertStore, QuantFormat, Result, TensorSource,
+    Backend, DType, Error, ExpertCatalog, ExpertStore, LayerNames, QuantFormat, Result,
+    TensorSource,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
@@ -682,25 +683,42 @@ pub fn catalog<Q: QuantFormat>(
     source: &impl TensorSource,
 ) -> Result<ExpertCatalog<Experts<Q>>> {
     let c = config.typed(stored(source)?);
-    let FeedKind::Experts { experts, inner, .. } = c.feed else {
+    let FeedKind::Experts { inner, .. } = c.feed else {
         return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
     };
     let params = expert(c.streams.dtype, c.hidden, inner);
-    let mut catalog = catalog_of(format, source, c.layers.len(), experts, params)?;
-    // The layer that guesses' experts are a layer of their own, after the layers'.
-    if c.guessing {
-        let at = u16::try_from(c.layers.len())
+    let mut catalog = ExpertCatalog::default();
+    for layer in expert_names(config, source)? {
+        catalog.add(format, source, layer.layer, params, &layer.experts)?;
+    }
+    Ok(catalog)
+}
+
+/// The matrices of each layer's routed experts, as the authors name them: the layer that guesses' too, a layer of their own after the
+/// layers', if the settings ask for it. `source` says the names' prefix.
+pub fn expert_names(config: &Config, source: &impl TensorSource) -> Result<Vec<LayerNames>> {
+    let FeedKind::Experts { experts, .. } = config.feed else {
+        return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
+    };
+    let (prefix, _) = names(source)?;
+    let mut layers = expert_names_of(prefix, config.layers.len(), experts)?;
+    if config.guessing {
+        let at = u16::try_from(config.layers.len())
             .map_err(|_| Error::InvalidConfig("too many layers".into()))?;
-        let names: Vec<Vec<String>> = (0..experts)
+        let experts = (0..experts)
             .map(|e| {
                 ["gate", "up", "down"]
                     .map(|part| format!("{GUESSES}layers.0.mlp.experts.{e}.{part}_proj"))
                     .into()
             })
             .collect();
-        catalog.add(format, source, at, params, &names)?;
+        layers.push(LayerNames {
+            layer: at,
+            experts,
+            optional: false,
+        });
     }
-    Ok(catalog)
+    Ok(layers)
 }
 
 /// The feeds of each layer, as the authors name them: the layers', then the layer that guesses', if the settings ask for it.

@@ -39,10 +39,10 @@ pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing};
 pub use quant::{Dense, DenseLayout, DenseMatrix, HostMatrix, Layout, QuantFormat};
 pub use records::{
     Activations, Expert, ExpertCatalog, ExpertLayout, ExpertParams, Experts, LayerExperts,
-    NoExpert, RecordLayout, RecordMatrix, RecordPart, Records, Set,
+    LayerNames, NoExpert, RecordLayout, RecordMatrix, RecordPart, Records, Set,
 };
 pub use sequence::{Boundary, Cut, Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
-pub use tensor::{Layered, TensorDesc, TensorSource, TensorView};
+pub use tensor::{Described, Layered, TensorDesc, TensorSource, TensorView};
 
 /// What [`best_token`] says of a row with a score that isn't a number.
 pub const NOT_A_NUMBER: u32 = u32::MAX;

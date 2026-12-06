@@ -10,8 +10,6 @@
 
 #[cfg(target_os = "macos")]
 mod program;
-#[cfg(target_os = "macos")]
-mod standing;
 
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {

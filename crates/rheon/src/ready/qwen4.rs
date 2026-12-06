@@ -16,23 +16,24 @@ use std::{
 use rheon_arch_qwen4::{Config, Qwen4, TablesOnDisk, load_routed, mlx_stacks, names, stacks};
 use rheon_backend_metal::{Awake, Backend, Queue};
 use rheon_core::{
-    Backend as _, Completion as _, Error, ExpertCatalog, ExpertKey, ExpertStore as _, Layered,
-    Priority, Result, TensorSource,
+    Backend as _, Completion as _, DType, Described, Error, ExpertCatalog, ExpertKey,
+    ExpertStore as _, Layered, Priority, Result, TensorSource, TensorView,
     ir::{Scored, StepShape},
 };
 use rheon_experts::Stacked;
 use rheon_experts_ssd::{Disks, Reading};
 use rheon_layers_moe::{Best, Lists, OfScores, Packed, Softmax};
-use rheon_parallel_expert::{Marks, Placement};
+use rheon_parallel_expert::{FromCatalog, Marks, Placement};
 use rheon_quant_mlx::{Affine, AffineParams};
 use rheon_sched_single::Engine;
 use rheon_settings::{Layers, Read};
+use rheon_transport::Requests;
 use rheon_transport_jaccl::{Link, Slots};
 use serde::{Deserialize, Serialize};
 
 pub use super::metal::{EngineSettings, HostSettings, LinkSettings, StoreSettings};
 use super::{
-    Routing, Split,
+    Routing, Split, give_up,
     metal::{self, bytes, engine_settings, failed, in_share},
     routing, serving,
 };
@@ -159,10 +160,37 @@ struct Host<'a, T> {
     store: Arc<Store>,
 }
 
-/// The model's settings as `settings` say.
-fn config(dir: &Path, settings: &Settings) -> Result<Config> {
+/// A folder's model settings, read once.
+struct Settled {
+    /// As `config.json` has them, for comparing with the other host's.
+    read: Config,
+    /// As `settings` say.
+    config: Config,
+    /// What both hosts must share, but `read`.
+    shared: serde_json::Value,
+    /// `config.json` as it is.
+    whole: serde_json::Value,
+}
+
+/// The model's settings in `folder`, as `settings` say.
+fn settled<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Result<Settled> {
+    let (read, config, whole) = config(folder.dir, settings)?;
+    let activations = (read.dtype).map_or_else(|| rheon_arch_qwen4::stored(folder.tensors), Ok)?;
+    let shared = shared(settings, folder.experts.is_some(), activations)?;
+    Ok(Settled {
+        read,
+        config,
+        shared,
+        whole,
+    })
+}
+
+/// The model's settings as `config.json` in `dir` has them, as `settings` say, and that file as it is.
+fn config(dir: &Path, settings: &Settings) -> Result<(Config, Config, serde_json::Value)> {
     let document = fs::read_to_string(dir.join("config.json")).map_err(failed)?;
-    let mut config: Config = serde_json::from_str(&document).map_err(failed)?;
+    let whole: serde_json::Value = serde_json::from_str(&document).map_err(failed)?;
+    let read: Config = serde_json::from_str(&document).map_err(failed)?;
+    let mut config = read.clone();
     config.guessing = settings.model.guessing;
     let tables = &settings.tables;
     let reading = Reading {
@@ -174,7 +202,17 @@ fn config(dir: &Path, settings: &Settings) -> Result<Config> {
         dir: dir.to_owned(),
         reading,
     });
-    Ok(config)
+    Ok((read, config, whole))
+}
+
+/// What both hosts must share, but the model's settings: the `model` section, whether the experts are read quantized, and the type
+/// of the activations they exchange, which a host may take from its checkpoint.
+fn shared(settings: &Settings, quantized: bool, activations: DType) -> Result<serde_json::Value> {
+    let model = serde_json::to_value(&settings.model).map_err(failed)?;
+    let activations = format!("{activations:?}");
+    Ok(
+        serde_json::json!({"model": model, "quantized experts": quantized, "activations": activations}),
+    )
 }
 
 /// How `tensors`' matrices are stored: the routed experts of `config` quantized as `settings` say if `quantized`, everything else
@@ -202,10 +240,59 @@ fn format<T: TensorSource>(
     })
 }
 
-/// The backend, the model's settings, its catalog and the store, as `settings` say.
-fn host<'a, T: TensorSource>(folder: &Folder<'a, T>, settings: &Settings) -> Result<Host<'a, T>> {
+/// Where a folder's routed experts are read from, and their tensors: the quantized folder if there is one, else the checkpoint.
+fn experts_of<'a, T>(folder: &Folder<'a, T>) -> (&'a Path, Stacked<&'a T>) {
+    match folder.experts {
+        Some((dir, tensors)) => (
+            dir,
+            Stacked {
+                source: tensors,
+                stacks: mlx_stacks(),
+            },
+        ),
+        None => (
+            folder.dir,
+            Stacked {
+                source: folder.tensors,
+                stacks: stacks(),
+            },
+        ),
+    }
+}
+
+/// Of a checkpoint's tensors, its embedding alone: what a catalog needs of them besides the experts, for the names' prefix and the
+/// activations' type.
+struct Embedding<S>(S);
+
+impl<S: TensorSource> TensorSource for Embedding<S> {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        name.ends_with("embed_tokens.weight")
+            .then(|| self.0.tensor(name))
+            .flatten()
+    }
+}
+
+/// What a catalog reads: the experts as the store reads them, then those the other host describes, then of the checkpoint only its
+/// embedding, so that no expert is cataloged as the checkpoint stores it in place of the quantized folder's.
+fn cataloged<'s>(
+    experts: &'s impl TensorSource,
+    described: Described,
+    tensors: &'s impl TensorSource,
+) -> impl TensorSource + 's {
+    Layered(experts, Layered(described, Embedding(tensors)))
+}
+
+/// The backend, the model's settings, its catalog and the store, as `settings` say. The rank that routes, given its `link`, first
+/// agrees with the serving rank that they run the same model, and builds its catalog with the experts its folder lacks as the
+/// serving rank describes them.
+fn host<'a, T: TensorSource, L: Requests>(
+    folder: &Folder<'a, T>,
+    settings: &Settings,
+    settled: Settled,
+    link: Option<&L>,
+) -> Result<Host<'a, T>> {
     let (backend, awake) = metal::backend(&settings.store, &settings.host)?;
-    let config = config(folder.dir, settings)?;
+    let config = settled.config;
     let tensors = Layered(
         Stacked {
             source: folder.experts.map(|(_, tensors)| tensors),
@@ -217,11 +304,28 @@ fn host<'a, T: TensorSource>(folder: &Folder<'a, T>, settings: &Settings) -> Res
         },
     );
     let format = format(&config, &tensors, &settings.model, folder.experts.is_some())?;
-    let catalog = Arc::new(rheon_arch_qwen4::catalog(&config, &format, &tensors)?);
-    let (dir, stacks) = folder
-        .experts
-        .map_or((folder.dir, stacks()), |(dir, _)| (dir, mlx_stacks()));
-    let disks = Disks::open_stacked(Arc::clone(&catalog), dir, &settings.store.copies, &stacks)?;
+    // Experts are described as the store reads them: from where `experts_of` says, never the checkpoint's in place of the
+    // quantized folder's.
+    let (dir, experts) = experts_of(folder);
+    let described = match link {
+        Some(link) => {
+            let agreed = metal::agreement(&settled.whole, &settled.shared);
+            rheon_parallel_expert::agree(link, &agreed)?;
+            let names = rheon_arch_qwen4::expert_names(&config, &tensors)?;
+            rheon_parallel_expert::described(link, &format, &experts, &names)?
+        }
+        None => Described::default(),
+    };
+    let catalog = {
+        let source = cataloged(&experts, described, &tensors);
+        Arc::new(rheon_arch_qwen4::catalog(&config, &format, &source)?)
+    };
+    let disks = Disks::open_stacked(
+        Arc::clone(&catalog),
+        dir,
+        &settings.store.copies,
+        &experts.stacks,
+    )?;
     let store =
         metal::store(&backend, &catalog, disks, &settings.store)?.with_stay(settings.load.stay);
     Ok(Host {
@@ -253,19 +357,38 @@ pub struct Lead<'a, T> {
     host: Host<'a, T>,
 }
 
-/// Puts the lead together: everything this host runs first, then the link to the helper that `connect` makes from the link's
-/// slots, then the engine.
+/// Puts the lead together: the link to the helper that `connect` makes from the link's slots first; then, once the hosts agree that
+/// they run the same model, everything this host runs, with the experts its folder lacks as the helper describes them, and the engine.
+/// Each expert is run on the helper if this host's disks lack it or the placement's share gives it there. A failure stops the link, so
+/// the helper returns too.
 pub fn lead<'a, T: TensorSource>(
     folder: &Folder<'a, T>,
     settings: &Settings,
     connect: impl FnOnce(Slots) -> Result<Link>,
 ) -> Result<Lead<'a, T>> {
-    let host = host(folder, settings)?;
+    let link = Arc::new(connect(settings.link.slots())?);
+    match lead_on(folder, settings, &link) {
+        Ok(lead) => Ok(lead),
+        Err(error) => give_up(
+            [link],
+            |link| link.close(Some(Instant::now() + CLOSING)),
+            error,
+        ),
+    }
+}
+
+/// The lead, over `link`, once connected.
+fn lead_on<'a, T: TensorSource>(
+    folder: &Folder<'a, T>,
+    settings: &Settings,
+    link: &Arc<Link>,
+) -> Result<Lead<'a, T>> {
+    let host = host(folder, settings, settled(folder, settings)?, Some(&**link))?;
+    let disks = host.store.reader();
     let layers = (host.catalog.layers()).map(|(layer, experts)| (layer, experts.count()));
     let share = settings.placement.helper_share;
-    let placement = Placement::by_rule(0, layers.collect::<Vec<_>>(), |key| {
-        u16::from(in_share(key, share))
-    });
+    let owner = |key: ExpertKey| u16::from(!disks.has(key) || in_share(key, share));
+    let placement = Placement::by_rule(0, layers.collect::<Vec<_>>(), owner);
     if settings.load.preload {
         let owns = |key| placement.owner(key) == 0;
         preload(&host.store, &host.catalog, &settings.store, owns)?;
@@ -273,7 +396,7 @@ pub fn lead<'a, T: TensorSource>(
     let model = model(&host)?;
     let (config, state) = (host.config.clone(), model.state()?);
     let queue = host.backend.new_queue()?;
-    let links = BTreeMap::from([(1, Arc::new(connect(settings.link.slots())?))]);
+    let links = BTreeMap::from([(1, Arc::clone(link))]);
     let routing = routing(
         Arc::clone(&host.backend),
         (model, config, state),
@@ -330,21 +453,36 @@ pub fn helper<T: TensorSource>(
     settings: &Settings,
     connect: impl FnOnce(Slots) -> Result<Link>,
 ) -> Result<Served> {
-    let host = host(folder, settings)?;
+    let settled = settled(folder, settings)?;
+    let (read, shared) = (settled.read.clone(), settled.shared.clone());
+    let host = host::<T, Link>(folder, settings, settled, None)?;
+    let names = rheon_arch_qwen4::expert_names(&host.config, &host.tensors)?;
     let queue = host.backend.new_queue()?;
     let link = connect(settings.link.slots())?;
     let marks = Marks::default();
+    let disks = host.store.reader();
+    // Ready once its disks hold every expert that the placement gives it, and those are loaded if asked for.
+    let ready = |placement: &Placement| {
+        metal::holds(placement, 1, |key| disks.has(key))?;
+        if settings.load.preload {
+            let owns = |key| placement.owner(key) == 1;
+            preload(&host.store, &host.catalog, &settings.store, owns)?;
+        }
+        Ok(())
+    };
+    let answers = FromCatalog {
+        catalog: &*host.catalog,
+        names: &names,
+        tensors: &host.tensors,
+        agree: |theirs: &[u8]| metal::check(theirs, &read, &shared),
+        ready,
+    };
     let served = serving(
         &link,
         (&*host.backend, &queue),
         (&*host.catalog, &*host.store),
-        |placement: &Placement| {
-            if settings.load.preload {
-                let owns = |key| placement.owner(key) == 1;
-                preload(&host.store, &host.catalog, &settings.store, owns)?;
-            }
-            Ok(())
-        },
+        answers,
+        |_: &Placement| Ok(()),
         Some(&marks),
     );
     let closed = link.close(Some(Instant::now() + CLOSING));
@@ -392,7 +530,7 @@ pub fn alone<'a, T: TensorSource>(
     folder: &Folder<'a, T>,
     settings: &Settings,
 ) -> Result<Single<'a, T>> {
-    let host = host(folder, settings)?;
+    let host = host::<T, Link>(folder, settings, settled(folder, settings)?, None)?;
     if settings.load.preload {
         preload(&host.store, &host.catalog, &settings.store, |_| true)?;
     }
@@ -466,6 +604,8 @@ fn preloaded(
 
 #[cfg(test)]
 mod tests {
+    use rheon_core::TensorDesc;
+
     use super::*;
 
     #[test]
@@ -476,6 +616,45 @@ mod tests {
         assert_eq!(read.settings.tables.window_kb, 4);
         // A host's room is its own: without it, nothing is read.
         assert!(settings(layers()).is_err());
+    }
+
+    #[test]
+    fn hosts_whose_activations_differ_disagree() {
+        let read = settings(layers().set("store.gib", 24.into()).unwrap()).unwrap();
+        let shared = |dtype| shared(&read.settings, true, dtype).unwrap();
+        let config = serde_json::json!({"hidden": 8});
+        let theirs = metal::agreement(&config, &shared(DType::F16));
+        let error = metal::check(&theirs, &config, &shared(DType::BF16)).unwrap_err();
+        assert!(error.to_string().contains("activations differ"), "{error}");
+        metal::check(&theirs, &config, &shared(DType::F16)).unwrap();
+    }
+
+    #[test]
+    fn experts_are_read_from_the_quantized_folder_alone_if_there_is_one() {
+        let of = |names: &[&str]| {
+            let desc = |name: &&str| ((*name).to_owned(), TensorDesc::new(DType::BF16, [2]));
+            Described::new(names.iter().map(desc), [])
+        };
+        let checkpoint = of(&["dense", "model.embed_tokens.weight"]);
+        let quantized = of(&["quantized"]);
+        let (dir, other) = (Path::new("checkpoint"), Path::new("quantized"));
+        let mut folder = Folder {
+            dir,
+            tensors: &checkpoint,
+            experts: Some((other, &quantized)),
+        };
+        let (at, experts) = experts_of(&folder);
+        assert_eq!(at, other);
+        assert!(experts.source.tensor("dense").is_none());
+        assert!(experts.source.tensor("quantized").is_some());
+        // A catalog sees no expert of the checkpoint's in place of the quantized folder's, only its embedding.
+        let source = cataloged(&experts, Described::default(), &checkpoint);
+        assert!(source.tensor("dense").is_none());
+        assert_eq!(rheon_arch_qwen4::stored(&source).unwrap(), DType::BF16);
+        folder.experts = None;
+        let (at, experts) = experts_of(&folder);
+        assert_eq!(at, dir);
+        assert!(experts.source.tensor("dense").is_some());
     }
 
     #[test]
