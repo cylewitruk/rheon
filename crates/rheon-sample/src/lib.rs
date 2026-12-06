@@ -11,7 +11,7 @@ mod ends;
 mod exp;
 
 pub use choose::{choose, draw, forced_logprobs};
-pub use ends::checkpoint_ends;
+pub use ends::{checkpoint_ends, settings};
 pub use exp::exp;
 use rheon_core::Result;
 

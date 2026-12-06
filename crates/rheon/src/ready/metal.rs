@@ -212,13 +212,16 @@ pub fn bytes(count: usize, unit: usize) -> Result<usize> {
 }
 
 /// The engine's settings: `settings`, eight saved points, and the end tokens of the checkpoint in `dir`.
-pub fn engine_settings(settings: &EngineSettings, dir: &Path) -> rheon_sched_single::Settings {
-    rheon_sched_single::Settings {
+pub fn engine_settings(
+    settings: &EngineSettings,
+    dir: &Path,
+) -> Result<rheon_sched_single::Settings> {
+    Ok(rheon_sched_single::Settings {
         chunk: settings.chunk,
         picks_on_device: settings.picks_on_device,
         points: 8,
-        ends: rheon_sample::checkpoint_ends(dir),
-    }
+        ends: rheon_sample::checkpoint_ends(dir)?,
+    })
 }
 
 /// The backend, keeping freed memory as `store` says, and kept awake if `host` says.

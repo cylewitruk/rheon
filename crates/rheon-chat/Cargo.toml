@@ -10,7 +10,6 @@ repository.workspace = true
 jiff = "0.2.46"
 minijinja = { version = "3.1.0", features = ["builtins", "loop_controls", "preserve_order", "serde", "adjacent_loop_items"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
-regex-lite = "0.1.6"
 rheon-core.workspace = true
 rheon-sample.workspace = true
 rheon-tokens.workspace = true

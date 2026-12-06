@@ -108,6 +108,11 @@ impl Reply {
                     text: text.clone(),
                     phase,
                 }),
+                // A call that didn't close, or didn't read, stays in the history as the text the model wrote.
+                Event::Unfinished(raw) | Event::Malformed { raw, .. } => Some(Piece::Text {
+                    text: raw.clone(),
+                    phase,
+                }),
                 Event::Call(call) => {
                     phase = None;
                     let n = calls;
@@ -118,7 +123,7 @@ impl Reply {
                         arguments: Arguments::Json(Value::Object(call.arguments.clone())),
                     }))
                 }
-                _ => None,
+                Event::ReasoningCut => None,
             })
             .collect();
         Assistant { parts }
@@ -385,7 +390,7 @@ fn check(schema: &Value, value: &Value, at: &str, problems: &mut Vec<String>) {
         return;
     }
     if let Some(choices) = schema.get("enum").and_then(Value::as_array)
-        && !choices.contains(value)
+        && !choices.iter().any(|choice| same(choice, value))
     {
         fail(format!(
             "{value} isn't one of {}",
@@ -393,7 +398,7 @@ fn check(schema: &Value, value: &Value, at: &str, problems: &mut Vec<String>) {
         ));
     }
     if let Some(constant) = schema.get("const")
-        && constant != value
+        && !same(constant, value)
     {
         fail(format!("{value} isn't {constant}"));
     }
@@ -482,7 +487,47 @@ fn compare(value: &Value, bound: &Value) -> Option<Ordering> {
     };
     match (integer(value), integer(bound)) {
         (Some(a), Some(b)) => Some(a.cmp(&b)),
-        _ => value.as_f64()?.partial_cmp(&bound.as_f64()?),
+        (Some(a), None) => integer_against_float(a, bound.as_f64()?),
+        (None, Some(b)) => integer_against_float(b, value.as_f64()?).map(Ordering::reverse),
+        (None, None) => value.as_f64()?.partial_cmp(&bound.as_f64()?),
+    }
+}
+
+/// An integer against a float, exactly: against the float's floor, and below it if the float has a fraction.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the floor is checked to be in i128's range"
+)]
+fn integer_against_float(a: i128, b: f64) -> Option<Ordering> {
+    if b.is_nan() {
+        return None;
+    }
+    // Floats past i128's range are past every i64 and u64.
+    if b >= 1.7e38 {
+        return Some(Ordering::Less);
+    }
+    if b <= -1.7e38 {
+        return Some(Ordering::Greater);
+    }
+    let floor = b.floor();
+    Some(a.cmp(&(floor as i128)).then(if b > floor {
+        Ordering::Less
+    } else {
+        Ordering::Equal
+    }))
+}
+
+/// JSON equality with numbers compared by value, as JSON Schema's `enum` and `const` compare them (`1` equals `1.0`).
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(_), Value::Number(_)) => compare(a, b) == Some(Ordering::Equal),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| same(v, w)))
+        }
+        _ => a == b,
     }
 }
 
@@ -626,6 +671,52 @@ mod tests {
             against(&schema, &json!({}))
                 .iter()
                 .any(|p| p.contains("missing required"))
+        );
+        // Numbers by value, exactly, across integer and float forms.
+        let at_2_53 = json!({"maximum": 9_007_199_254_740_992.0_f64});
+        assert_eq!(
+            against(&at_2_53, &json!(9_007_199_254_740_993_u64)).len(),
+            1
+        );
+        assert_eq!(
+            against(
+                &json!({"maximum": 9_007_199_254_740_992_u64}),
+                &json!(9_007_199_254_740_993_u64)
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            against(&at_2_53, &json!(9_007_199_254_740_992_u64)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            against(&json!({"const": 1}), &json!(1.0)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            against(&json!({"enum": [1.0, "a"]}), &json!(1)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            against(&json!({"exclusiveMinimum": 2.5}), &json!(2)).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_reply_s_unread_calls_stay_in_its_history_as_text() {
+        let call = Call {
+            id: None,
+            name: "f".into(),
+            arguments: Map::new(),
+            raw: Vec::new(),
+            problems: Vec::new(),
+        };
+        let reply = Reply::from_events([Event::Call(call), Event::Unfinished("<call>f q=".into())]);
+        let turn = reply.assistant(|n| format!("call_{n}"));
+        assert!(
+            matches!(&turn.parts[..], [Piece::Call(_), Piece::Text { text, .. }] if text == "<call>f q=")
         );
     }
 }

@@ -3,14 +3,13 @@
 
 use std::{
     collections::hash_map::RandomState,
-    fs,
     hash::{BuildHasher as _, Hasher as _},
     path::Path,
     time::{Duration, Instant},
 };
 
 use rheon_sample::{
-    Chooser, Limit, Logprobs, Mode, Penalties, Sampling, TokenEngine, checkpoint_ends,
+    Chooser, Limit, Logprobs, Mode, Penalties, Sampling, TokenEngine, checkpoint_ends, settings,
 };
 use serde_json::Value;
 
@@ -74,13 +73,11 @@ impl Default for Defaults {
 impl Defaults {
     /// The defaults of the checkpoint in `folder`: its `generation_config.json`, its end tokens falling back to `config.json`'s.
     pub fn from_folder(folder: &Path) -> Result<Self> {
-        let path = folder.join("generation_config.json");
         let wrong = |what: String| Error::Request(format!("generation_config.json: {what}"));
-        let generation: Value = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|error| wrong(error.to_string()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
-            Err(error) => return Err(wrong(error.to_string())),
-        };
+        let engine = |error: rheon_core::Error| Error::Request(error.to_string());
+        let generation = settings(folder, "generation_config.json")
+            .map_err(engine)?
+            .unwrap_or(Value::Null);
         let defaults = Self::default();
         let float = |key: &str, default: f32| -> Result<f32> {
             match &generation[key] {
@@ -113,7 +110,7 @@ impl Defaults {
             top_p: float("top_p", defaults.top_p)?,
             top_k,
             min_p: float("min_p", defaults.min_p)?,
-            ends: checkpoint_ends(folder).unwrap_or_default(),
+            ends: checkpoint_ends(folder).map_err(engine)?.unwrap_or_default(),
         })
     }
 

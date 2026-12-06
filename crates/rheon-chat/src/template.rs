@@ -288,28 +288,88 @@ fn tojson(_state: &State, value: Value, kwargs: Kwargs) -> std::result::Result<V
     )))
 }
 
-/// transformers' `generation` tag, which renders its body unchanged at inference: written as an `if` that always holds, its
-/// whitespace control kept. Text inside `{% raw %}` blocks is left as it is.
+/// transformers' `generation` tag, which renders its body unchanged at inference: each `{% generation %}` and `{% endgeneration %}`
+/// statement written as an `if` that always holds, its whitespace control kept. Only statements are rewritten: comments, `raw`
+/// blocks, and strings inside tags, are left as they are.
 fn generation_tags(source: &str) -> String {
-    let raw = regex_lite::Regex::new(r"(?s)\{%-?\s*raw\s*-?%\}.*?\{%-?\s*endraw\s*-?%\}")
-        .unwrap_or_else(|_| unreachable!());
-    let open = regex_lite::Regex::new(r"\{%(-?)\s*generation\s*(-?)%\}")
-        .unwrap_or_else(|_| unreachable!());
-    let close = regex_lite::Regex::new(r"\{%(-?)\s*endgeneration\s*(-?)%\}")
-        .unwrap_or_else(|_| unreachable!());
-    let tags = |text: &str| {
-        let text = open.replace_all(text, "{%${1} if true ${2}%}");
-        close.replace_all(&text, "{%${1} endif ${2}%}").into_owned()
-    };
-    let mut out = String::new();
-    let mut at = 0;
-    for block in raw.find_iter(source) {
-        out.push_str(&tags(&source[at..block.start()]));
-        out.push_str(block.as_str());
-        at = block.end();
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (open, close) = match rest.get(..2) {
+            Some("{#") => ("{#", "#}"),
+            Some("{%") => ("{%", "%}"),
+            Some("{{") => ("{{", "}}"),
+            _ => {
+                out.push('{');
+                rest = &rest[1..];
+                continue;
+            }
+        };
+        let end = tag_end(rest, open.len(), close).unwrap_or(rest.len());
+        let tag = &rest[..end];
+        rest = &rest[end..];
+        if open == "{%" {
+            let inner = tag[2..tag.len().saturating_sub(2)].trim_matches('-').trim();
+            let (left, right) = (tag.starts_with("{%-"), tag.ends_with("-%}"));
+            let control = |name: &str| {
+                format!(
+                    "{{%{} {name} {}%}}",
+                    if left { "-" } else { "" },
+                    if right { "-" } else { "" }
+                )
+            };
+            match inner {
+                "generation" => out.push_str(&control("if true")),
+                "endgeneration" => out.push_str(&control("endif")),
+                "raw" => {
+                    // A raw block runs to its `endraw` statement, unread.
+                    out.push_str(tag);
+                    let stop = raw_end(rest).unwrap_or(rest.len());
+                    out.push_str(&rest[..stop]);
+                    rest = &rest[stop..];
+                }
+                _ => out.push_str(tag),
+            }
+        } else {
+            out.push_str(tag);
+        }
     }
-    out.push_str(&tags(&source[at..]));
+    out.push_str(rest);
     out
+}
+
+/// Where a tag that opens `text` ends, just past `close`, with strings inside expressions and statements skipped.
+fn tag_end(text: &str, start: usize, close: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut at = start;
+    let mut quote = None;
+    while at < bytes.len() {
+        match (quote, bytes[at]) {
+            (Some(q), b'\\') if q != b'#' => at += 1,
+            (Some(q), c) if c == q => quote = None,
+            (None, q @ (b'"' | b'\'')) if close != "#}" => quote = Some(q),
+            (None, _) if text[at..].starts_with(close) => return Some(at + close.len()),
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Where the `endraw` statement after a `raw` one starts, in `text`.
+fn raw_end(text: &str) -> Option<usize> {
+    let mut at = 0;
+    while let Some(found) = text[at..].find("{%") {
+        let start = at + found;
+        let end = tag_end(&text[start..], 2, "%}")? + start;
+        if text[start + 2..end - 2].trim_matches('-').trim() == "endraw" {
+            return Some(start);
+        }
+        at = end;
+    }
+    None
 }
 
 /// transformers' `strftime_now`: `datetime.now().strftime(format)`, a local time without a zone, so `%z` and `%Z` give nothing.
