@@ -106,7 +106,8 @@ pub fn main() -> Result<(), Box<dyn Error>> {
             run(single.engine(), &args.tokens, args.new, args.warm)?;
             println!(
                 "{}",
-                json!({"read_bytes": single.read(), "landings_per_decode_and_check": single.landings()?})
+                json!({"read_bytes": single.read(), "landings_per_decode_and_check": single.landings()?,
+                    "layers_asked_ready_late": single.marks().layers(), "guessed_new": single.guessed(), "accuracy": single.accuracy()})
             );
         }
         "lead" => {

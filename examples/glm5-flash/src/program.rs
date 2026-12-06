@@ -90,6 +90,11 @@ pub fn main() -> Result<(), Box<dyn Error>> {
             let mut single = glm5_flash::alone(&folder, &settings)?;
             mark("alone");
             run(single.engine(), &args.tokens, args.new)?;
+            println!(
+                "{}",
+                json!({"layers_asked_ready_late": single.marks().layers(), "guessed_new": single.guessed(), "accuracy": single.accuracy(),
+                    "read_bytes": single.read()})
+            );
         }
         "lead" => {
             let mut lead =

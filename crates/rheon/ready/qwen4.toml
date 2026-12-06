@@ -35,6 +35,18 @@ preload = false
 # Layers whose experts are all loaded run from the route on the device, without landing; needs room for every expert the host runs.
 stay = false
 
+[guesses]
+# Experts guessed for each of the next layers, on one host; none guesses nothing. Not where its experts stay (`load.stay`).
+ahead = []
+# Which rows of a step: "first"; every row in turns, sharing the counts ("turns"); or each row with the counts ("each").
+rows = "each"
+# Rows from which a step asks for all of the next layer's experts instead.
+many = 128
+# A guess that comes once its layer has asked is held until the next layer asks.
+keep_late = true
+# Each row's best experts of the next layers measured against what those layers pick (the guesser's accuracy).
+measure = false
+
 [tables]
 # Read from disk, or joined in memory.
 on_disk = true

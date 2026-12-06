@@ -1,12 +1,14 @@
 //! Guesses of what a model will ask for next.
 //!
 //! [`Lookahead`] guesses later layers' experts with their own routers, on the rows an earlier layer's router saw, and asks a store
-//! for them as guesses, held until their layer asks for its own. See plan 7.
+//! for them as guesses, held until their layer asks for its own. Each router ranks as the model's route does ([`Gate`]). See plans
+//! 6 and 7.
 
 #![forbid(unsafe_code)]
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    marker::PhantomData,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -20,6 +22,7 @@ use rheon_core::{
     Backend, Completion as _, DType, Error, ExpertKey, ExpertStore, Guesses, Lease, Priority,
     Result, Routing,
 };
+use rheon_layers_moe::{Pick, Score};
 
 /// How many layers ahead guesses are measured: [`Far::measure`].
 pub const MEASURED: usize = 4;
@@ -27,67 +30,72 @@ pub const MEASURED: usize = 4;
 /// The most rows of a step that is measured: a decoded token and its check.
 const DECODED: usize = 2;
 
-/// A layer's router, as a sigmoid of each expert's product with a row, plus its bias.
-#[derive(Clone, Debug)]
-pub struct Gate {
+/// A layer's router on the host, ranking a row's experts as the model's route does: each logit rounded to the logits' type, then
+/// scored by `S` and picked by `P`, every expert eligible. A route by token isn't guessed: it knows no token.
+pub struct Gate<S, P: Pick> {
     /// A row of `width` per expert.
     weight: Vec<f32>,
-    bias: Vec<f32>,
+    experts: usize,
     width: usize,
+    /// The logits' type.
+    logits: DType,
+    /// What the picks depend on, as the route has it.
+    pick: P::Weights,
+    score: PhantomData<fn() -> S>,
 }
 
-impl Gate {
-    /// A router of `bias.len()` experts, each with a row of `weight`.
-    pub fn new(weight: Vec<f32>, bias: Vec<f32>) -> Result<Self> {
-        let width = weight.len() / bias.len().max(1);
-        if bias.is_empty() || width == 0 || width * bias.len() != weight.len() {
+impl<S: Score, P: Pick> Gate<S, P> {
+    /// A router of `experts` experts, each with a row of `weight`, whose logits are of type `logits`, picking by `pick`.
+    pub fn new(weight: Vec<f32>, experts: usize, logits: DType, pick: P::Weights) -> Result<Self> {
+        let width = weight.len().checked_div(experts).unwrap_or(0);
+        if width == 0 || width * experts != weight.len() {
             return Err(Error::Shape(format!(
-                "a router of {} weights for {} experts",
+                "a router of {} weights for {experts} experts",
                 weight.len(),
-                bias.len()
             )));
         }
         Ok(Self {
             weight,
-            bias,
+            experts,
             width,
+            logits,
+            pick,
+            score: PhantomData,
         })
     }
 
     /// How many experts it ranks.
-    pub fn experts(&self) -> usize {
-        self.bias.len()
+    pub const fn experts(&self) -> usize {
+        self.experts
     }
 
-    /// The experts that `row` ranks first, best first: at most `count`. None for a row of another width.
+    /// The experts that `row` ranks first, best first: at most `count`. None for a row of another width, or a route by token.
     pub fn best(&self, row: &[f32], count: usize) -> Vec<u16> {
-        if row.len() != self.width {
+        if count == 0 || row.len() != self.width || P::TOKENS {
             return Vec::new();
         }
-        let rows = self.weight.chunks_exact(self.width).zip(&self.bias);
-        let scores = rows.map(|(weights, bias)| {
-            // In parts that the compiler can add side by side.
-            let mut sums = [0.0_f32; 16];
-            let (whole, rest) = weights.as_chunks::<16>();
-            let (rows, tail) = row.as_chunks::<16>();
-            for (a, b) in whole.iter().zip(rows) {
-                for i in 0..16 {
-                    sums[i] += a[i] * b[i];
-                }
-            }
-            let tail: f32 = rest.iter().zip(tail).map(|(a, b)| a * b).sum();
-            let logit = sums.iter().sum::<f32>() + tail;
-            1.0 / (1.0 + (-logit).exp()) + bias
-        });
-        let mut ranked: Vec<(f32, u16)> = scores.zip(0..=u16::MAX).collect();
-        let count = count.min(ranked.len());
-        if count < ranked.len() {
-            ranked.select_nth_unstable_by(count, |a, b| b.0.total_cmp(&a.0));
-        }
-        let best = &mut ranked[..count];
-        best.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        best.iter().map(|&(_, id)| id).collect()
+        let mut scores: Vec<f32> = (self.weight.chunks_exact(self.width))
+            .map(|weights| self.logits.round(dot(weights, row)))
+            .collect();
+        S::score(self.logits, &mut scores);
+        let picked = P::pick(&self.pick, count, &scores, |_| true, None);
+        let ids = picked.unwrap_or_default().into_iter();
+        ids.filter_map(|id| u16::try_from(id).ok()).collect()
     }
+}
+
+/// `a · b`, in parts that the compiler can add side by side.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut sums = [0.0_f32; 16];
+    let (whole, rest) = a.as_chunks::<16>();
+    let (rows, tail) = b.as_chunks::<16>();
+    for (a, b) in whole.iter().zip(rows) {
+        for i in 0..16 {
+            sums[i] += a[i] * b[i];
+        }
+    }
+    let tail: f32 = rest.iter().zip(tail).map(|(a, b)| a * b).sum();
+    sums.iter().sum::<f32>() + tail
 }
 
 /// What to guess: for each later layer, how many experts (the next layer's first), and from which rows.
@@ -203,15 +211,17 @@ where
     S: ExpertStore<B> + Send + Sync + 'static,
 {
     /// Guesses for `store` with `gates`, the routers of the layers that can be guessed, of the experts that `owns` says this rank runs.
-    pub fn new(
+    /// Routers by token guess nothing, as a guesser knows no token.
+    pub fn new<R: Score, P: Pick>(
         store: Arc<S>,
-        gates: BTreeMap<u16, Gate>,
+        gates: BTreeMap<u16, Gate<R, P>>,
         far: Far,
         owns: impl Fn(ExpertKey) -> bool,
     ) -> Result<Self> {
+        let gates = if P::TOKENS { BTreeMap::new() } else { gates };
         let own: BTreeMap<u16, Vec<u16>> = (gates.iter())
             .map(|(&layer, gate)| {
-                let experts = (0..gate.bias.len()).map(|expert| {
+                let experts = (0..gate.experts()).map(|expert| {
                     u16::try_from(expert).map_err(|_| Error::Shape("too many experts".into()))
                 });
                 let experts = experts.collect::<Result<Vec<_>>>()?;
@@ -269,14 +279,23 @@ where
                     };
                     let later = (next..=u16::MAX).zip(&counts);
                     for (target, &count) in later {
+                        // Nothing asked for: guesses held for that layer stay.
+                        if count == 0 {
+                            continue;
+                        }
+                        // A layer that can't be guessed is passed over; those after it still are.
                         let (Some(gate), Some(own)) = (gates.get(&target), mine.get(&target))
                         else {
-                            break;
+                            continue;
                         };
                         let lists: Vec<_> = rows.iter().map(|row| gate.best(row, count)).collect();
                         let all = budget(count, (rows.len(), per_row), gate.experts());
                         let mut ids = in_turns(&lists, all);
                         ids.retain(|expert| own.binary_search(expert).is_ok());
+                        // Nothing of this rank's: guesses held for that layer stay.
+                        if ids.is_empty() {
+                            continue;
+                        }
                         guess(&*asked, &out, (target, saw.step, keep), &ids);
                     }
                 }
@@ -324,10 +343,10 @@ type Best = Vec<Vec<u16>>;
 
 impl Measured {
     /// Each row's `each` best of the next layers' experts, from what `layer` saw in `step`.
-    fn guess(
+    fn guess<R: Score, P: Pick>(
         &mut self,
         (layer, step): (u16, u64),
-        gates: &BTreeMap<u16, Gate>,
+        gates: &BTreeMap<u16, Gate<R, P>>,
         (rows, each): (&[Vec<f32>], usize),
     ) {
         for (at, ahead) in (1..=MEASURED).enumerate() {
@@ -335,7 +354,7 @@ impl Measured {
                 break;
             };
             let Some(gate) = gates.get(&target) else {
-                break;
+                continue;
             };
             let best = |row: &Vec<f32>| {
                 let mut ids = gate.best(row, each);
@@ -450,26 +469,39 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner))
         .step;
+        let ahead = |n: usize| layer.checked_add(u16::try_from(n).ok()?);
         if rows >= self.far.many {
-            // A prompt: the next layer wants most of its experts. Not the extra layer's, which has no router here.
-            if let Some((next, own)) = layer
-                .checked_add(1)
-                .and_then(|next| Some((next, self.own.get(&next)?)))
-            {
-                guess(&*self.store, &self.held, (next, step, true), own);
+            // A prompt: the nearest later layer with a router, within reach, wants most of its experts. Not the extra layer's,
+            // which has no router here.
+            let reach = (1..=self.far.counts.len().max(1)).filter_map(ahead);
+            let nearest = reach
+                .into_iter()
+                .find_map(|target| Some((target, self.own.get(&target)?)));
+            if let Some((target, own)) = nearest {
+                guess(&*self.store, &self.held, (target, step, true), own);
             }
             return;
         }
-        // Nothing to guess after the last layer that has a router.
-        if !layer
-            .checked_add(1)
-            .is_some_and(|next| self.own.contains_key(&next))
+        // Nothing to do unless a layer with a router is guessed, or measured, at its distance.
+        let measured = self.far.measure.is_some() && rows <= DECODED;
+        let used = |n: usize| {
+            let counted = self.far.counts.get(n - 1).is_some_and(|&count| count > 0);
+            counted || (measured && n <= MEASURED)
+        };
+        let furthest = self
+            .far
+            .counts
+            .len()
+            .max(if measured { MEASURED } else { 0 });
+        let reach = (1..=furthest).filter(|&n| used(n)).filter_map(ahead);
+        if !reach
+            .into_iter()
+            .any(|target| self.own.contains_key(&target))
         {
             return;
         }
         // Only the rows guessed from, or measured, are copied; the thread converts them.
         let guessed = if self.far.every_row { rows } else { 1 };
-        let measured = self.far.measure.is_some() && rows <= DECODED;
         let used = if measured { rows } else { guessed };
         let Some(width) = x.len().checked_div(rows).filter(|&width| width > 0) else {
             return;
@@ -507,13 +539,43 @@ where
 mod tests {
     use super::*;
 
+    use rheon_layers_moe::{Best, Raw, Sigmoid, Softmax, Table};
+
     #[test]
-    fn a_gate_ranks_by_its_score_and_bias() {
+    fn a_gate_ranks_by_its_score_and_pick() {
         // Three experts on rows of two: the second scores highest, the third's bias lifts it above the first.
-        let gate = Gate::new(vec![1.0, 0.0, 0.0, 3.0, 0.0, 0.0], vec![0.0, 0.0, 0.3]).unwrap();
+        let weight = vec![1.0, 0.0, 0.0, 3.0, 0.0, 0.0];
+        let gate = Gate::<Sigmoid, Best>::new(weight.clone(), 3, DType::F32, vec![0.0, 0.0, 0.3]);
+        let gate = gate.unwrap();
         assert_eq!(gate.best(&[1.0, 1.0], 3), [1, 2, 0]);
         assert_eq!(gate.best(&[1.0, 1.0], 1), [1]);
-        assert!(Gate::new(vec![1.0; 5], vec![0.0; 2]).is_err());
+        assert_eq!(gate.best(&[1.0, 1.0], 0), [0_u16; 0]);
+        // A softmax ranks by the logits alone: no bias.
+        let gate = Gate::<Softmax, Best>::new(weight, 3, DType::F32, Vec::new()).unwrap();
+        assert_eq!(gate.best(&[1.0, 1.0], 3), [1, 0, 2]);
+        assert!(Gate::<Softmax, Best>::new(vec![1.0; 5], 2, DType::F32, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn a_gate_ranks_logits_rounded_to_their_type() {
+        // 1.0 and 1.001 are one `bf16`: tied, the lower expert goes first, as the route picks.
+        let weight = vec![1.0, 1.001, 0.5];
+        let row = [1.0];
+        let gate = Gate::<Softmax, Best>::new(weight.clone(), 3, DType::BF16, Vec::new()).unwrap();
+        let mut scores: Vec<f32> = weight.iter().map(|&w| DType::BF16.round(w)).collect();
+        Softmax::score(DType::BF16, &mut scores);
+        let want = Best::pick(&Vec::new(), 2, &scores, |_| true, None).unwrap();
+        assert_eq!(want, [0, 1]);
+        assert_eq!(gate.best(&row, 2), [0, 1]);
+        // In `f32` the second is better.
+        let wide = Gate::<Softmax, Best>::new(weight, 3, DType::F32, Vec::new()).unwrap();
+        assert_eq!(wide.best(&row, 2), [1, 0]);
+    }
+
+    #[test]
+    fn a_route_by_token_is_not_guessed() {
+        let gate = Gate::<Raw, Table>::new(vec![1.0, 0.0], 2, DType::F32, vec![0, 1]).unwrap();
+        assert_eq!(gate.best(&[1.0], 1), [0_u16; 0]);
     }
 
     #[test]
@@ -525,7 +587,9 @@ mod tests {
     #[test]
     fn each_row_is_measured_against_its_own_picks() {
         // Three experts on rows of two: the first row ranks expert 0 best, the second expert 2.
-        let gate = || Gate::new(vec![1.0, 0.0, 0.5, 0.5, 0.0, 1.0], vec![0.0; 3]).unwrap();
+        let weight = vec![1.0, 0.0, 0.5, 0.5, 0.0, 1.0];
+        let gate =
+            || Gate::<Sigmoid, Best>::new(weight.clone(), 3, DType::F32, vec![0.0; 3]).unwrap();
         let gates = BTreeMap::from([(1, gate()), (2, gate())]);
         let rows = [vec![1.0, 0.0], vec![0.0, 1.0]];
         let mut measured = Measured::default();

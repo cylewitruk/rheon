@@ -13,8 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rheon_arch_qwen4::{Config, Qwen4, TablesOnDisk, load_routed, mlx_stacks, names, stacks};
-use rheon_backend_metal::{Awake, Backend, Queue};
+use rheon_arch_qwen4::{
+    Config, FeedKind, Qwen4, TablesOnDisk, load_routed, mlx_stacks, names, stacks,
+};
+use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{
     Backend as _, Completion as _, DType, Described, Error, ExpertCatalog, ExpertKey,
     ExpertStore as _, Layered, Priority, Result, TensorSource, TensorView,
@@ -24,17 +26,19 @@ use rheon_experts::Stacked;
 use rheon_experts_ssd::{Disks, Reading};
 use rheon_layers_moe::{Best, Lists, OfScores, Packed, Softmax};
 use rheon_parallel_expert::{FromCatalog, Marks, Placement};
+use rheon_predict::{Accuracy, Gate};
 use rheon_quant_mlx::{Affine, AffineParams};
-use rheon_sched_single::Engine;
 use rheon_settings::{Layers, Read};
 use rheon_transport::Requests;
 use rheon_transport_jaccl::{Link, Slots};
 use serde::{Deserialize, Serialize};
 
-pub use super::metal::{EngineSettings, HostSettings, LinkSettings, StoreSettings};
+pub use super::metal::{
+    EngineSettings, GuessRows, GuessSettings, HostSettings, LinkSettings, StoreSettings,
+};
 use super::{
     Routing, Split, give_up,
-    metal::{self, bytes, engine_settings, failed, in_share},
+    metal::{self, bytes, engine_settings, failed, guessed, in_share},
     routing, serving,
 };
 
@@ -55,8 +59,10 @@ pub type Store = metal::Store<Experts>;
 pub type Route = Packed<Softmax, Best, OfScores>;
 /// The model: layers whose experts all stay run from the route on the device.
 pub type Model = Qwen4<Backend, Affine, Arc<Store>, Lists<Backend, Experts>, Route>;
-/// The engine of one host.
-pub type Alone = Engine<Backend, Model, (), Queue>;
+/// A guesser of experts, if guesses are asked for.
+pub type Guesser = metal::Guesser<Experts>;
+/// The engine of one host: one rank, with no links.
+pub type Alone = Split<Backend, Model, Link, Store, Guesser>;
 /// The lead's engine.
 pub type Leading = Split<Backend, Model, Link, Store, ()>;
 
@@ -71,6 +77,8 @@ pub struct Settings {
     pub store: StoreSettings,
     /// What is loaded before a host starts.
     pub load: LoadSettings,
+    /// Guessed experts, on one host. None where its experts stay.
+    pub guesses: GuessSettings,
     /// The n-gram tables.
     pub tables: TableSettings,
     /// The link between the hosts.
@@ -498,14 +506,30 @@ pub fn helper<T: TensorSource>(
 
 /// One host alone, with every expert.
 pub struct Single<'a, T> {
-    engine: Alone,
+    routing: Routing<Backend, Model, Link, Store, Guesser>,
+    guesses: Guesser,
     host: Host<'a, T>,
 }
 
 impl<T> Single<'_, T> {
     /// The engine.
     pub const fn engine(&mut self) -> &mut Alone {
-        &mut self.engine
+        self.routing.engine()
+    }
+
+    /// Of each layer's experts, how many were loaded already when asked for, if it guesses.
+    pub fn marks(&self) -> &Marks {
+        self.routing.marks()
+    }
+
+    /// How many experts it guessed, and how many of them weren't loaded yet; none if it doesn't guess.
+    pub fn guessed(&self) -> Option<[u64; 2]> {
+        guessed(self.guesses.as_ref())
+    }
+
+    /// What its guesser measured, if `guesses.measure` is set.
+    pub fn accuracy(&self) -> Accuracy {
+        (self.guesses.as_ref()).map_or_else(Accuracy::new, |guesses| guesses.accuracy())
     }
 
     /// Bytes the store read from each copy of the files.
@@ -515,17 +539,45 @@ impl<T> Single<'_, T> {
 
     /// How many times a step waits for the host: once for each layer whose route lands, for gathered table rows if any, and for the
     /// decision of a check; for a step that decodes a token, and for one that checks a guess.
-    pub fn landings(&self) -> Result<[usize; 2]> {
+    pub fn landings(&mut self) -> Result<[usize; 2]> {
         let shapes = [
             StepShape::Decode { sequences: 1 },
             StepShape::Verify { draft: 1 },
         ];
-        let [decode, check] = shapes.map(|shape| self.engine.landings(shape, Scored::Every));
+        let engine = self.routing.engine();
+        let [decode, check] = shapes.map(|shape| engine.landings(shape, Scored::Every));
         Ok([decode?, check?])
     }
 }
 
-/// Puts one host together, with every expert from its disks.
+/// The guesser of the experts this host runs, as `settings` say: none if they guess nothing, or its experts stay, as splitting would
+/// land layers that run from the route on the device. Its routers rank as the model's route does: a softmax of logits of the
+/// activations' type, then the best, with no bias.
+fn guesser<T: TensorSource>(
+    host: &Host<'_, T>,
+    placement: &Placement,
+    settings: &Settings,
+) -> Result<Guesser> {
+    let FeedKind::Experts { experts, top, .. } = host.config.feed else {
+        return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
+    };
+    if settings.load.stay {
+        return Ok(None);
+    }
+    let gates = || {
+        let (dtype, routers) =
+            rheon_arch_qwen4::routers(&host.config, &host.format, &host.tensors)?;
+        (routers.into_iter())
+            .map(|(layer, weight)| {
+                let gate = Gate::<Softmax, Best>::new(weight, experts, dtype, Vec::new())?;
+                Ok((layer, gate))
+            })
+            .collect()
+    };
+    metal::guesser(&host.store, gates, (placement, 0), &settings.guesses, top)
+}
+
+/// Puts one host together, with every expert from its disks, guessing as `settings` say: one rank, with no links.
 pub fn alone<'a, T: TensorSource>(
     folder: &Folder<'a, T>,
     settings: &Settings,
@@ -534,20 +586,26 @@ pub fn alone<'a, T: TensorSource>(
     if settings.load.preload {
         preload(&host.store, &host.catalog, &settings.store, |_| true)?;
     }
+    let placement = metal::alone(&host.catalog);
+    let guesses = guesser(&host, &placement, settings)?;
     let model = model(&host)?;
     let (config, state) = (host.config.clone(), model.state()?);
     let queue = host.backend.new_queue()?;
-    let engine = Engine::new(
+    let routing = routing(
         Arc::clone(&host.backend),
-        model,
-        config,
-        state,
+        (model, config, state),
         queue,
-        (),
+        placement,
+        BTreeMap::<u16, Arc<Link>>::new(),
+        Arc::clone(&host.store),
+        guesses.clone(),
         engine_settings(&settings.engine),
-        (),
     )?;
-    Ok(Single { engine, host })
+    Ok(Single {
+        routing,
+        guesses,
+        host,
+    })
 }
 
 /// Loads the experts of `catalog` that `owns` says this host runs into `store`, layer by layer, as many as its `settings` leave room

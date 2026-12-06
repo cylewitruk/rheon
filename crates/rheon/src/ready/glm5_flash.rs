@@ -13,23 +13,25 @@ use std::{
 };
 
 use rheon_arch_glm5::{Config, Coverage, Glm5, Parts, Preset};
-use rheon_backend_metal::{Awake, Backend, Queue};
+use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{
-    Backend as _, Error, ExpertCatalog, ExpertKey, Layered, Profile, Result, TensorSource,
+    Backend as _, DType, Error, ExpertCatalog, ExpertKey, Layered, Profile, Result, TensorSource,
 };
 use rheon_experts_ssd::Disks;
+use rheon_layers_moe::{Best, Sigmoid};
 use rheon_parallel_expert::{FromCatalog, Marks, Placement};
-use rheon_predict::{Accuracy, Far, Gate, Lookahead};
+use rheon_predict::{Accuracy, Gate};
 use rheon_quant_mlx::Affine;
-use rheon_sched_single::Engine;
 use rheon_settings::{Layers, Read};
 use rheon_transport_jaccl::{Link, Slots};
 use serde::{Deserialize, Serialize};
 
-pub use super::metal::{EngineSettings, HostSettings, LinkSettings, StoreSettings};
+pub use super::metal::{
+    EngineSettings, GuessRows, GuessSettings, HostSettings, LinkSettings, StoreSettings,
+};
 use super::{
     Routing, Split, give_up,
-    metal::{self, engine_settings, failed, in_share},
+    metal::{self, engine_settings, failed, guessed, in_share},
     routing, serving,
 };
 
@@ -46,9 +48,9 @@ pub type Store = metal::Store<Experts>;
 /// The model.
 pub type Model = Glm5<Backend, Preset<Affine>, Arc<Store>>;
 /// A guesser of experts, if guesses are asked for.
-pub type Guesser = Option<Arc<Lookahead<Backend, Store>>>;
-/// The engine of one host.
-pub type Alone = Engine<Backend, Model, (), Queue>;
+pub type Guesser = metal::Guesser<Experts>;
+/// The engine of one host: one rank, with no links.
+pub type Alone = Split<Backend, Model, Link, Store, Guesser>;
 /// The lead's engine.
 pub type Leading = Split<Backend, Model, Link, Store, Guesser>;
 
@@ -96,34 +98,6 @@ pub struct ModelSettings {
     pub profile: Rounding,
     /// Whether its extra layer guesses the token after each step's last.
     pub drafts: bool,
-}
-
-/// Guessed experts.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct GuessSettings {
-    /// Experts guessed for each of the next layers; none guesses nothing.
-    pub ahead: Vec<usize>,
-    /// Which rows of a step are guessed from.
-    pub rows: GuessRows,
-    /// Rows from which a step asks for all of the next layer's experts instead.
-    pub many: usize,
-    /// Whether a guess that comes once its layer has asked is held until the next layer asks.
-    pub keep_late: bool,
-    /// Whether each row's best experts of the next layers are measured against what those layers pick.
-    #[serde(default)]
-    pub measure: bool,
-}
-
-/// Which rows of a step experts are guessed from, and how many for each.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum GuessRows {
-    /// The first, with all of `ahead`'s counts.
-    First,
-    /// Every row, in turns, sharing `ahead`'s counts.
-    Turns,
-    /// Every row, in turns, each with `ahead`'s counts.
-    Each,
 }
 
 /// The settings' layers, beginning with the reference's tuning: a host's file and the caller's changes go after it.
@@ -216,33 +190,27 @@ fn host<T: TensorSource>(
     })
 }
 
-/// The guesser of the experts that `rank` runs by `placement`, as `settings` say: none if they guess nothing.
+/// The guesser of the experts that `rank` runs by `placement`, as `settings` say: none if they guess nothing. Its routers rank as the
+/// model's route does: a sigmoid of `f32` logits, then the best with the correction bias.
 fn guesser<T: TensorSource>(
     host: &Host,
     tensors: &T,
     (placement, rank): (&Placement, u16),
     settings: &GuessSettings,
 ) -> Result<Guesser> {
-    if settings.ahead.is_empty() {
-        return Ok(None);
-    }
-    let routers = rheon_arch_glm5::routers(&host.config, tensors)?;
-    let gates = (routers.into_iter())
-        .map(|(layer, router)| Ok((layer, Gate::new(router.weight, router.bias)?)))
-        .collect::<Result<_>>()?;
-    let far = Far {
-        counts: settings.ahead.clone(),
-        every_row: settings.rows != GuessRows::First,
-        per_row: settings.rows == GuessRows::Each,
-        many: settings.many,
-        keep_late: settings.keep_late,
-        // Measured on the rank that routes, which sees every pick.
-        measure: (settings.measure && rank == 0).then_some(host.config.router.top),
+    let gates = || {
+        let routers = rheon_arch_glm5::routers(&host.config, tensors)?;
+        (routers.into_iter())
+            .map(|(layer, router)| {
+                let experts = router.bias.len();
+                let gate =
+                    Gate::<Sigmoid, Best>::new(router.weight, experts, DType::F32, router.bias)?;
+                Ok((layer, gate))
+            })
+            .collect()
     };
-    let placement = placement.clone();
-    let owns = move |key| placement.owner(key) == rank;
-    let guesses = Lookahead::new(Arc::clone(&host.store), gates, far, owns)?;
-    Ok(Some(Arc::new(guesses)))
+    let top = host.config.router.top;
+    metal::guesser(&host.store, gates, (placement, rank), settings, top)
 }
 
 /// The model, with its extra layer if `settings` say.
@@ -262,11 +230,6 @@ fn model<T: TensorSource>(host: &Host, tensors: &T, settings: &ModelSettings) ->
     } else {
         Ok(model)
     }
-}
-
-/// How many experts a guesser guessed, and how many of them weren't loaded yet.
-fn guessed(guesses: &Guesser) -> Option<[u64; 2]> {
-    guesses.as_ref().map(|guesses| guesses.counts())
 }
 
 /// The rank that routes, on the host whose disks hold some experts.
@@ -355,7 +318,7 @@ impl Lead {
 
     /// How many experts it guessed, and how many of them weren't loaded yet; none if it doesn't guess.
     pub fn guessed(&self) -> Option<[u64; 2]> {
-        guessed(&self.guesses)
+        guessed(self.guesses.as_ref())
     }
 
     /// What its guesser measured, if `guesses.measure` is set.
@@ -426,44 +389,68 @@ pub fn helper<T: TensorSource>(
         answered,
         marks: marks.means(),
         layers: marks.layers(),
-        guessed: guessed(&guesses),
+        guessed: guessed(guesses.as_ref()),
         read: host.store.reader().bytes(),
     })
 }
 
 /// One host alone, with every expert.
 pub struct Single {
-    engine: Alone,
-    _host: Host,
+    routing: Routing<Backend, Model, Link, Store, Guesser>,
+    guesses: Guesser,
+    host: Host,
 }
 
 impl Single {
     /// The engine.
     pub const fn engine(&mut self) -> &mut Alone {
-        &mut self.engine
+        self.routing.engine()
+    }
+
+    /// Of each layer's experts, how many were loaded already when asked for, if it guesses.
+    pub fn marks(&self) -> &Marks {
+        self.routing.marks()
+    }
+
+    /// How many experts it guessed, and how many of them weren't loaded yet; none if it doesn't guess.
+    pub fn guessed(&self) -> Option<[u64; 2]> {
+        guessed(self.guesses.as_ref())
+    }
+
+    /// What its guesser measured, if `guesses.measure` is set.
+    pub fn accuracy(&self) -> Accuracy {
+        (self.guesses.as_ref()).map_or_else(Accuracy::new, |guesses| guesses.accuracy())
+    }
+
+    /// Bytes the store read from each copy of the files.
+    pub fn read(&self) -> Vec<u64> {
+        self.host.store.reader().bytes()
     }
 }
 
-/// Puts one host together, with every expert from its disks.
+/// Puts one host together, with every expert from its disks, guessing as `settings` say: one rank, with no links.
 pub fn alone<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Result<Single> {
     let settled = settled(folder, settings)?;
     let host = host(folder, settings, settled, folder.tensors)?;
+    let placement = metal::alone(&host.catalog);
+    let guesses = guesser(&host, folder.tensors, (&placement, 0), &settings.guesses)?;
     let model = model(&host, folder.tensors, &settings.model)?;
     let (config, state) = (model.config().clone(), model.state()?);
     let queue = host.backend.new_queue()?;
-    let engine = Engine::new(
+    let routing = routing(
         Arc::clone(&host.backend),
-        model,
-        config,
-        state,
+        (model, config, state),
         queue,
-        (),
+        placement,
+        BTreeMap::<u16, Arc<Link>>::new(),
+        Arc::clone(&host.store),
+        guesses.clone(),
         engine_settings(&settings.engine),
-        (),
     )?;
     Ok(Single {
-        engine,
-        _host: host,
+        routing,
+        guesses,
+        host,
     })
 }
 
