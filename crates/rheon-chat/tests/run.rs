@@ -436,3 +436,63 @@ fn choices_that_name_unoffered_tools_or_need_tools_are_refused() {
     assert!(refused(&long, &mut engine));
     assert!(!refused(&asking(vec![], ToolChoice::None), &mut engine));
 }
+
+#[test]
+fn held_text_keeps_its_place_before_a_call_and_marks_survive_a_stop() {
+    // Stop `AB`: `A`, a call, then `B` don't match across the call, and `A` comes first.
+    let request = Request {
+        stop: vec!["AB".into()],
+        ..asking(tools(), ToolChoice::Auto)
+    };
+    let (events, report, _) = ask(&request, "</think>A<call>find q=1</call>B<end>");
+    assert!(
+        matches!(&events[..], [Event::Content(a), Event::Call(_), Event::Content(b)] if a == "A" && b == "B"),
+        "{events:?}"
+    );
+    assert_eq!(report.finish, Finish::End(END));
+    // A stop in reasoning still marks the reasoning cut.
+    let request = Request {
+        stop: vec!["xyz".into()],
+        ..asking(vec![], ToolChoice::Auto)
+    };
+    let (events, report, _) = ask(&request, "abxyzcd</think>no<end>");
+    assert_eq!(
+        Reply::from_events(events).parts,
+        [Event::Reasoning("ab".into()), Event::ReasoningCut]
+    );
+    assert_eq!(report.finish, Finish::Stop);
+    // No budget, no token.
+    let request = Request {
+        max_tokens: Some(0),
+        ..asking(vec![], ToolChoice::Auto)
+    };
+    let (events, report, _) = ask(&request, "</think>x<end>");
+    assert_eq!(
+        (events.len(), report.reply.len(), report.finish),
+        (0, 0, Finish::Limit)
+    );
+}
+
+#[test]
+fn calls_open_only_in_content_and_only_with_tools_offered() {
+    // No tools: the markup is text.
+    let (events, report, _) = ask(
+        &asking(vec![], ToolChoice::Auto),
+        "</think><call>find q=1</call><end>",
+    );
+    let reply = Reply::from_events(events);
+    assert_eq!(reply.calls().count(), 0);
+    assert_eq!(reply.content().as_deref(), Some("<call>find q=1</call>"));
+    assert_eq!(report.finish, Finish::End(END));
+    // Inside reasoning: the markup is reasoning, and doesn't meet `required`.
+    let (events, _, _) = ask(
+        &asking(tools(), ToolChoice::Required),
+        "<call>find q=1</call></think><call>finder q=2</call><end>",
+    );
+    let reply = Reply::from_events(events);
+    assert_eq!(reply.reasoning().as_deref(), Some("<call>find q=1</call>"));
+    assert_eq!(
+        reply.calls().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["finder"]
+    );
+}

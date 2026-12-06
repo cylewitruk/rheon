@@ -21,10 +21,10 @@ pub struct Glm5 {
 }
 
 /// The format of the checkpoint in `folder`. Its template's arguments are `reasoning_effort` and `clear_thinking` (earlier turns'
-/// reasoning dropped).
+/// reasoning dropped); it renders no developer message, so one is rendered as a system message.
 pub fn format(folder: &Path) -> Result<Glm5> {
     Glm5::new(
-        Templated::from_folder(folder, args, DeveloperAs::Developer)?,
+        Templated::from_folder(folder, args, DeveloperAs::System)?,
         Defaults::from_folder(folder)?,
     )
 }

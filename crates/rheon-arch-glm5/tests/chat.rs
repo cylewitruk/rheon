@@ -210,3 +210,21 @@ fn calls_read_back_as_the_template_writes_them() {
         ))
     );
 }
+
+#[test]
+fn a_developer_message_is_kept_as_a_system_one() {
+    // The template renders nothing for a developer message; the format renders it as a system message instead.
+    let source =
+        fs::read_to_string(here().join("tests/fixtures/chat/chat_template.jinja")).unwrap();
+    let special = read(&here().join("tests/fixtures/chat/special_tokens.json"))
+        .as_object()
+        .unwrap()
+        .clone();
+    let template = Template::new(&source, special, chat::args, DeveloperAs::System).unwrap();
+    let developer = serde_json::json!([{"role": "developer", "content": "Answer in French."}, {"role": "user", "content": "Hi"}]);
+    let conversation = Conversation::from_openai(developer.as_array().unwrap(), &[]).unwrap();
+    let text = template
+        .render(&conversation, &Settings::default(), true)
+        .unwrap();
+    assert!(text.contains("<|system|>Answer in French."), "{text}");
+}

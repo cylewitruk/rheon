@@ -9,7 +9,9 @@ use regex::Regex;
 use rheon_chat::{
     Arguments, Assistant, Content, Conversation, Defaults, Encoded, Error, Format, Grammar,
     HeaderLimits, Headers, Message, Part, Piece, Result, Settings, Tagged, Tags, Tool, ToolChoice,
-    ToolResult, Trim, header_limits, json::dumps, tag,
+    ToolResult, Trim, header_limits,
+    json::{dumps, py_lstrip, py_rstrip, py_strip},
+    tag,
 };
 use rheon_tokens::{Specials, Tokens};
 use serde_json::{Value, json};
@@ -408,19 +410,19 @@ impl Segments {
             })
             .collect();
         for text in texts.iter_mut().filter(|text| !text.is_empty()) {
-            *text = text.trim_start().to_owned();
+            *text = py_lstrip(text).to_owned();
             if !text.is_empty() {
                 break;
             }
         }
         for text in texts.iter_mut().rev().filter(|text| !text.is_empty()) {
-            *text = text.trim_end().to_owned();
+            *text = py_rstrip(text).to_owned();
             if !text.is_empty() {
                 break;
             }
         }
         self.sp(THINK_O);
-        self.dt(reasoning.trim());
+        self.dt(py_strip(&reasoning));
         self.sp(THINK_C);
         for text in &texts {
             self.dt(text);
@@ -471,7 +473,7 @@ impl Segments {
 /// items in turn; nothing for empty text. Anything else is refused, as their strict mode refuses it.
 fn arguments(arguments: &Arguments) -> Result<Vec<(String, Value)>> {
     match arguments {
-        Arguments::Raw(text) if text.trim().is_empty() => Ok(Vec::new()),
+        Arguments::Raw(text) if py_strip(text).is_empty() => Ok(Vec::new()),
         Arguments::Raw(text) => Err(Error::Encode(format!(
             "tool arguments not valid JSON: {text:?}"
         ))),

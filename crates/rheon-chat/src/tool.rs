@@ -142,7 +142,7 @@ impl HeaderLimits {
     pub fn push(&mut self, id: u32) {
         let think = self.headers.think;
         self.place = match std::mem::replace(&mut self.place, Place::Outside) {
-            _ if id == self.headers.closer => Place::Outside,
+            Place::Header(_) | Place::Body if id == self.headers.closer => Place::Outside,
             Place::Header(mut prefix) => {
                 prefix.push(id);
                 if self.names.contains(&prefix) {
@@ -152,7 +152,7 @@ impl HeaderLimits {
                 }
             }
             Place::Body => Place::Body,
-            _ if id == self.headers.opener => Place::Header(Vec::new()),
+            Place::Outside if id == self.headers.opener => Place::Header(Vec::new()),
             Place::Reasoning if think.is_some_and(|(_, close)| id == close) => Place::Outside,
             Place::Outside if think.is_some_and(|(open, _)| id == open) => Place::Reasoning,
             place => place,

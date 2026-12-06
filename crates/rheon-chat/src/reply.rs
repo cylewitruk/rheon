@@ -7,7 +7,10 @@
 use rheon_tokens::{Decoder, Tokens};
 use serde_json::{Map, Value};
 
-use crate::{Tool, json::dumps};
+use crate::{
+    Tool,
+    json::{dumps, py_lstrip, py_rstrip},
+};
 
 /// Something a reader releases.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +37,8 @@ pub enum Event {
 /// A read call.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
+    /// Its id, where the family's format writes one; else the caller gives one.
+    pub id: Option<String>,
     /// The function's name.
     pub name: String,
     /// Its arguments, converted by the family's rule, keys in the model's order.
@@ -177,6 +182,8 @@ pub struct Tagged<'t, G> {
     started: bool,
     /// Whether the last id pushed was reasoning's.
     last_reasoning: bool,
+    /// Whether the current part released any text.
+    released: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,6 +221,7 @@ impl<'t, G: Grammar> Tagged<'t, G> {
             held: String::new(),
             started: false,
             last_reasoning: false,
+            released: false,
         }
     }
 
@@ -233,9 +241,9 @@ impl<'t, G: Grammar> Tagged<'t, G> {
         let text = if self.trims() {
             let mut text = std::mem::take(&mut self.held) + &text;
             if !self.started {
-                text = text.trim_start().to_owned();
+                text = py_lstrip(&text).to_owned();
             }
-            let kept = text.trim_end().len();
+            let kept = py_rstrip(&text).len();
             self.held = text.split_off(kept);
             if !text.is_empty() {
                 self.started = true;
@@ -247,6 +255,7 @@ impl<'t, G: Grammar> Tagged<'t, G> {
         if text.is_empty() {
             return;
         }
+        self.released = true;
         out.push(match self.state {
             State::Reasoning => Event::Reasoning(text),
             _ => Event::Content(text),
@@ -259,6 +268,12 @@ impl<'t, G: Grammar> Tagged<'t, G> {
         self.text(rest, out);
         self.held.clear();
         self.started = false;
+    }
+
+    /// Ends the current part, and says whether it had released any text.
+    fn end_part(&mut self, out: &mut Vec<Event>) -> bool {
+        self.close_part(out);
+        std::mem::take(&mut self.released)
     }
 
     fn call(&self, ids: &[u32]) -> Event {
@@ -290,7 +305,7 @@ impl<'t, G: Grammar> Tagged<'t, G> {
                         problems.push(format!("argument {key:?}: {reason}"));
                         Value::String(text.clone())
                     });
-                    if let Some(problem) = schema.and_then(|schema| against(schema, &value)) {
+                    for problem in schema.map_or_else(Vec::new, |schema| against(schema, &value)) {
                         problems.push(format!("argument {key:?}: {problem}"));
                     }
                     arguments.insert(key.clone(), value);
@@ -309,6 +324,7 @@ impl<'t, G: Grammar> Tagged<'t, G> {
                     }
                 }
                 Event::Call(Call {
+                    id: None,
                     name,
                     arguments,
                     raw,
@@ -319,25 +335,151 @@ impl<'t, G: Grammar> Tagged<'t, G> {
     }
 }
 
-/// Whether `value` fits its schema's declared type; a problem if it doesn't.
-fn against(schema: &Value, value: &Value) -> Option<String> {
+/// What doesn't fit `schema` in `value`, by the JSON Schema keywords tools commonly use: `type`, `enum`, `const`, `anyOf` and
+/// `oneOf`, an object's `properties`, `required` and `additionalProperties: false`, an array's `items`, number bounds and string
+/// lengths. Others aren't checked.
+fn against(schema: &Value, value: &Value) -> Vec<String> {
+    let mut problems = Vec::new();
+    check(schema, value, "", &mut problems);
+    problems
+}
+
+fn check(schema: &Value, value: &Value, at: &str, problems: &mut Vec<String>) {
+    let mut fail = |what: String| {
+        problems.push(if at.is_empty() {
+            what
+        } else {
+            format!("{at}: {what}")
+        });
+    };
     let types: Vec<&str> = match schema.get("type") {
         Some(Value::String(name)) => vec![name.as_str()],
         Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
-        _ => return None,
+        _ => Vec::new(),
     };
-    let fits = |name: &str| match name {
+    if !types.is_empty() && !types.iter().any(|name| fits(name, value)) {
+        fail(format!("{value} isn't of type {}", types.join(" or ")));
+        return;
+    }
+    if let Some(choices) = schema.get("enum").and_then(Value::as_array)
+        && !choices.contains(value)
+    {
+        fail(format!(
+            "{value} isn't one of {}",
+            Value::Array(choices.clone())
+        ));
+    }
+    if let Some(constant) = schema.get("const")
+        && constant != value
+    {
+        fail(format!("{value} isn't {constant}"));
+    }
+    for union in ["anyOf", "oneOf"] {
+        if let Some(choices) = schema.get(union).and_then(Value::as_array)
+            && !choices
+                .iter()
+                .any(|choice| against(choice, value).is_empty())
+        {
+            fail(format!("{value} fits none of its `{union}`"));
+        }
+    }
+    for broken in bounds(schema, value) {
+        fail(format!("{value} is outside its `{broken}`"));
+    }
+    check_inside(schema, value, at, problems);
+}
+
+/// Whether `value` is of the JSON Schema type `name`.
+fn fits(name: &str, value: &Value) -> bool {
+    match name {
         "string" => value.is_string(),
-        "integer" => value.is_i64() || value.is_u64(),
+        "integer" => {
+            value.is_i64() || value.is_u64() || value.as_f64().is_some_and(|x| x.fract() == 0.0)
+        }
         "number" => value.is_number(),
         "boolean" => value.is_boolean(),
         "object" => value.is_object(),
         "array" => value.is_array(),
         "null" => value.is_null(),
         _ => true,
+    }
+}
+
+/// The number bounds and string lengths `value` breaks.
+fn bounds(schema: &Value, value: &Value) -> Vec<&'static str> {
+    let limit = |key: &str| schema.get(key).and_then(Value::as_f64);
+    let mut broken = Vec::new();
+    if let Some(x) = value.as_f64() {
+        type Test = fn(f64, f64) -> bool;
+        let tests: [(&str, Test); 4] = [
+            ("minimum", |x, m| x < m),
+            ("maximum", |x, m| x > m),
+            ("exclusiveMinimum", |x, m| x <= m),
+            ("exclusiveMaximum", |x, m| x >= m),
+        ];
+        broken.extend(
+            tests
+                .iter()
+                .filter(|(key, test)| limit(key).is_some_and(|m| test(x, m)))
+                .map(|(key, _)| *key),
+        );
+    }
+    if let Some(text) = value.as_str() {
+        let length = u32::try_from(text.chars().count()).map_or(f64::INFINITY, f64::from);
+        if limit("minLength").is_some_and(|m| length < m) {
+            broken.push("minLength");
+        }
+        if limit("maxLength").is_some_and(|m| length > m) {
+            broken.push("maxLength");
+        }
+    }
+    broken
+}
+
+/// What doesn't fit inside an object (its required and declared properties) or an array (its items).
+fn check_inside(schema: &Value, value: &Value, at: &str, problems: &mut Vec<String>) {
+    let path = |key: &str| {
+        if at.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{at}.{key}")
+        }
     };
-    (!types.iter().any(|name| fits(name)))
-        .then(|| format!("{value} isn't of type {}", types.join(" or ")))
+    if let Some(map) = value.as_object() {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        for key in schema
+            .get("required")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !map.contains_key(key) {
+                problems.push(format!(
+                    "{}missing required {key:?}",
+                    if at.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{at}: ")
+                    }
+                ));
+            }
+        }
+        for (key, item) in map {
+            match properties.and_then(|p| p.get(key)) {
+                Some(schema) => check(schema, item, &path(key), problems),
+                None if schema.get("additionalProperties") == Some(&Value::Bool(false)) => {
+                    problems.push(format!("{}: not a declared property", path(key)));
+                }
+                None => {}
+            }
+        }
+    }
+    if let (Some(items), Some(list)) = (schema.get("items"), value.as_array()) {
+        for (n, item) in list.iter().enumerate() {
+            check(items, item, &format!("{at}[{n}]"), problems);
+        }
+    }
 }
 
 impl<G: Grammar> Reader for Tagged<'_, G> {
@@ -353,16 +495,17 @@ impl<G: Grammar> Reader for Tagged<'_, G> {
                 self.state = State::Content;
             }
             State::Call(ids) => ids.push(id),
-            _ if id == call_open => {
-                self.close_part(&mut out);
+            // A call opens only in content, and only with tools offered; elsewhere its token is text, as the authors' readers keep it.
+            State::Content if id == call_open && !self.tools.is_empty() => {
+                self.end_part(&mut out);
                 self.state = State::Call(Vec::new());
             }
             State::Reasoning if self.tags.think.is_some_and(|(_, close)| id == close) => {
-                self.close_part(&mut out);
+                self.end_part(&mut out);
                 self.state = State::Content;
             }
             State::Content if self.tags.think.is_some_and(|(open, _)| id == open) => {
-                self.close_part(&mut out);
+                self.end_part(&mut out);
                 self.state = State::Reasoning;
             }
             State::Reasoning | State::Content => {
@@ -386,14 +529,17 @@ impl<G: Grammar> Reader for Tagged<'_, G> {
                 out.push(Event::Unfinished(self.tokens.decode(&all)));
             }
             State::Reasoning => {
+                // Reasoning that was being released is marked cut.
                 self.state = State::Reasoning;
-                self.close_part(&mut out);
+                let released = self.end_part(&mut out);
                 self.state = State::Done;
-                out.push(Event::ReasoningCut);
+                if released {
+                    out.push(Event::ReasoningCut);
+                }
             }
             State::Content => {
                 self.state = State::Content;
-                self.close_part(&mut out);
+                self.end_part(&mut out);
                 self.state = State::Done;
             }
             State::Done => {}

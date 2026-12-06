@@ -107,7 +107,12 @@ fn read_reply(format: &Qwen4, prompt: &[u32], ids: &[u32]) -> rheon_chat::Reply 
         ids: prompt.to_vec(),
         prefix: 0,
     };
-    let mut reader = format.reply(&encoded, &[]).unwrap();
+    // Calls are recognised only when tools are offered.
+    let all = read(&here().join("../rheon-chat/tests/fixtures/conversations.json"));
+    let tools = Conversation::from_openai(&[], all["tools"]["weather"].as_array().unwrap())
+        .unwrap()
+        .tools;
+    let mut reader = format.reply(&encoded, &tools).unwrap();
     let (body, cause) = match ids.split_last() {
         Some((&last, body)) if last == end => (body, Cause::End(last)),
         _ => (ids, Cause::Limit),

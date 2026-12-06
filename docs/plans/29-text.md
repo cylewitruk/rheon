@@ -402,13 +402,12 @@ Steps 1 to 7 are done; step 8 is next.
 - **Fixtures** (steps 1 to 4): every conversation of `rheon-chat`'s `conversations.json` renders and encodes to the authors' ids in all
   three families (transformers 5.26.0 for the templates and Qwen3.5's reader; the checkpoint's own code for Qwen4), and the replies
   read as the authors' readers read them. Two differences are on purpose and recorded in the tests: rheon joins a reply's content
-  regions, where Qwen4's reader keeps the first and transformers' Qwen3.5 reader the last. Qwen3.5's template has no developer role, so
-  rheon renders a developer message as a system one there. Tests that need a checkpoint's tokenizer are ignored where it isn't in the
+  regions, where Qwen4's reader keeps the first and transformers' Qwen3.5 reader the last. Qwen3.5's template has no developer role, and GLM-5.3-Flash's renders nothing for one, so rheon renders a developer message as a system one in both. Tests that need a checkpoint's tokenizer are ignored where it isn't in the
   Hugging Face cache.
 - **Choosing** (steps 5 and 6): the arithmetic on fixed vectors, Philox's published vectors, the portable `exp` within one ulp; through
   the engine on a made-up GLM-5: the same seed gives the same ids across cuts, resumes and a model that guesses ahead; a changed seed, a
   device-greedy pick, log probabilities, a second choice, a penalized request and an accepted guess each choose again as a fresh
-  engine does. The runner's stopping, precedence and tool choices are tested on a made-up format with an engine that follows a script.
+  engine does. The runner's stopping, precedence and tool choices are tested on a made-up format with an engine that follows a script, and the contracts on two made-up formats shaped like the unlike families (calls as plain JSON text; a call's name in a header, closed by the end token).
   Ready-made engines take their end tokens from the checkpoint's `generation_config.json`.
 - **Real checkpoints** (step 7), `examples/chat`, greedy, a tool offered, a reply of at most 256 tokens, three turns (the call, its
   result, a new user turn):

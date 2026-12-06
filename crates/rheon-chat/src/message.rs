@@ -186,8 +186,8 @@ pub struct Settings {
 
 impl Conversation {
     /// A conversation from OpenAI-shaped messages and tools, as transformers takes them: `role`, `content` (text, text parts or
-    /// null), `reasoning_content` (or `reasoning`, or `thinking`), `tool_calls` (`id`, `function.name`, `function.arguments` as a
-    /// mapping or a JSON string) and `tool_call_id`. Null fields are as if missing.
+    /// null), `reasoning_content` (or `thinking`, or `reasoning`, in transformers' order), `tool_calls` (`id`, `function.name`, `function.arguments` as a
+    /// mapping or a JSON string) and `tool_call_id` (or `id`). Null fields are as if missing.
     pub fn from_openai(messages: &[Value], tools: &[Value]) -> Result<Self> {
         let messages = messages.iter().map(message).collect::<Result<_>>()?;
         let tools = tools.iter().map(tool).collect::<Result<_>>()?;
@@ -239,13 +239,14 @@ fn message(value: &Value) -> Result<Message> {
         "user" => Message::User(body()?),
         "tool" => Message::Tool(ToolResult {
             call_id: field(value, "tool_call_id")
+                .or_else(|| field(value, "id"))
                 .map(|id| text(id, "a tool_call_id"))
                 .transpose()?,
             content: body()?,
         }),
         "assistant" => {
             let mut parts = Vec::new();
-            let reasoning = ["reasoning_content", "reasoning", "thinking"]
+            let reasoning = ["reasoning_content", "thinking", "reasoning"]
                 .iter()
                 .find_map(|key| field(value, key));
             if let Some(reasoning) = reasoning {

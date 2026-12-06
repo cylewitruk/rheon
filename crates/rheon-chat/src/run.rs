@@ -15,7 +15,7 @@ use rheon_sample::{
 use serde_json::Value;
 
 use crate::{
-    Cause, Conversation, Encoded, Error, Event, Format, Limits, Reader, Result, Settings,
+    Cause, Conversation, Encoded, Error, Event, Format, Limits, Reader as _, Result, Settings,
     ToolChoice, tool::permitted,
 };
 
@@ -40,7 +40,8 @@ pub struct Choosing {
     pub logprobs: Option<u8>,
 }
 
-/// A checkpoint's choosing defaults and end tokens: `generation_config.json`, as transformers' `generate` resolves them.
+/// A checkpoint's choosing defaults and end tokens: `generation_config.json`, as transformers' `generate` resolves them, its own
+/// defaults (top-k 50) where the file says nothing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Defaults {
     /// Whether it samples; greedy if not, whatever temperature it lists.
@@ -63,7 +64,7 @@ impl Default for Defaults {
             do_sample: false,
             temperature: 1.0,
             top_p: 1.0,
-            top_k: None,
+            top_k: Some(50),
             min_p: 0.0,
             ends: Vec::new(),
         }
@@ -73,24 +74,39 @@ impl Default for Defaults {
 impl Defaults {
     /// The defaults of the checkpoint in `folder`: its `generation_config.json`, its end tokens falling back to `config.json`'s.
     pub fn from_folder(folder: &Path) -> Result<Self> {
-        let read = |name: &str| -> Option<Value> {
-            serde_json::from_str(&fs::read_to_string(folder.join(name)).ok()?).ok()
+        let path = folder.join("generation_config.json");
+        let generation: Value = match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|error| Error::Request(format!("generation_config.json: {error}")))?,
+            Err(_) => Value::Null,
         };
-        let generation = read("generation_config.json").unwrap_or(Value::Null);
-        let ends = checkpoint_ends(folder).unwrap_or_default();
-        #[expect(clippy::cast_possible_truncation, reason = "sampling settings in f32")]
-        let float =
-            |key: &str, default: f32| generation[key].as_f64().map_or(default, |x| x as f32);
+        let defaults = Self::default();
+        let float = |key: &str, default: f32| -> Result<f32> {
+            match &generation[key] {
+                Value::Null => Ok(default),
+                #[expect(clippy::cast_possible_truncation, reason = "sampling settings in f32")]
+                value => value.as_f64().map(|x| x as f32).ok_or_else(|| {
+                    Error::Request(format!("generation_config.json's {key}: {value}"))
+                }),
+            }
+        };
+        let top_k = match &generation["top_k"] {
+            Value::Null => defaults.top_k,
+            value => {
+                let k = value.as_u64().and_then(|k| u32::try_from(k).ok());
+                Some(k.ok_or_else(|| {
+                    Error::Request(format!("generation_config.json's top_k: {value}"))
+                })?)
+                .filter(|&k| k > 0)
+            }
+        };
         Ok(Self {
             do_sample: generation["do_sample"].as_bool().unwrap_or(false),
-            temperature: float("temperature", 1.0),
-            top_p: float("top_p", 1.0),
-            top_k: generation["top_k"]
-                .as_u64()
-                .and_then(|k| u32::try_from(k).ok())
-                .filter(|&k| k > 0),
-            min_p: float("min_p", 0.0),
-            ends,
+            temperature: float("temperature", defaults.temperature)?,
+            top_p: float("top_p", defaults.top_p)?,
+            top_k,
+            min_p: float("min_p", defaults.min_p)?,
+            ends: checkpoint_ends(folder).unwrap_or_default(),
         })
     }
 
@@ -205,7 +221,6 @@ pub fn run<F: Format, E: TokenEngine>(
         .resolve(&request.choosing, encoded.ids.len(), limits.is_none());
     let mut reader = format.reply(&encoded, tools)?;
     let ends = engine.ends().to_vec();
-    let mut stops = Stops::new(&request.stop);
     let next_limit =
         |limits: &Option<F::Limits>| limits.as_ref().map_or(Limit::None, Limits::limit);
     let engine_error = |error: rheon_core::Error| Error::Engine(error.to_string());
@@ -228,7 +243,13 @@ pub fn run<F: Format, E: TokenEngine>(
         first: Duration::ZERO,
         total: Duration::ZERO,
     };
-    let finish = loop {
+    let mut delivery = Delivery {
+        stops: Stops::new(&request.stop),
+        stopped: false,
+        parallel: request.parallel_tool_calls,
+    };
+    let mut finish = (limit == Some(0)).then_some(Finish::Limit);
+    while finish.is_none() {
         let pick = engine
             .decode(&chooser, &next_limit(&limits))
             .map_err(engine_error)?;
@@ -238,84 +259,87 @@ pub fn run<F: Format, E: TokenEngine>(
         report.reply.push(pick.token);
         report.logprobs.push(pick.logprobs);
         if ends.contains(&pick.token) {
-            break Finish::End(pick.token);
+            finish = Some(Finish::End(pick.token));
+            break;
         }
         let released = reader.push(pick.token);
         report.reasoning += usize::from(reader.reasoning());
         if let Some(limits) = &mut limits {
             limits.push(pick.token);
         }
-        let mut first_call = false;
-        let mut stopped = false;
-        for event in released {
-            if stopped {
-                break;
-            }
-            match event {
-                Event::Call(_) => {
-                    if let Some(limits) = &mut limits {
-                        limits.met();
-                    }
-                    first_call |= !request.parallel_tool_calls;
-                    events(event);
-                }
-                Event::Reasoning(_) | Event::Content(_)
-                    if !limits.as_ref().is_some_and(Limits::requires) =>
-                {
-                    stopped = stops.take(event, &mut events);
-                }
-                event => {
-                    stops.flush(&mut events);
-                    events(event);
-                }
-            }
-        }
-        if first_call {
-            break Finish::FirstCall;
-        }
-        if stopped {
-            break Finish::Stop;
-        }
-        if limit.is_some_and(|limit| report.reply.len() >= limit) {
-            break Finish::Limit;
-        }
-    };
-    finish_reply(&mut reader, finish, &mut stops, &mut events);
-    stops.flush(&mut events);
-    report.finish = finish;
-    report.total = start.elapsed();
-    Ok(report)
-}
-
-/// Ends the reader as `finish` says and releases what it held: text through the stop strings, unless a stop string or the first
-/// call ended the reply.
-fn finish_reply(
-    reader: &mut impl Reader,
-    finish: Finish,
-    stops: &mut Stops<'_>,
-    events: &mut impl FnMut(Event),
-) {
+        let first_call = delivery.deliver(released, &mut limits, &mut events);
+        finish = if first_call {
+            Some(Finish::FirstCall)
+        } else if delivery.stopped {
+            Some(Finish::Stop)
+        } else if limit.is_some_and(|limit| report.reply.len() >= limit) {
+            Some(Finish::Limit)
+        } else {
+            None
+        };
+    }
+    let mut finish = finish.unwrap_or(Finish::Limit);
     let cause = match finish {
         Finish::End(id) => Cause::End(id),
         Finish::Stop => Cause::Stop,
         Finish::Limit | Finish::FirstCall => Cause::Limit,
     };
-    let rest = reader.end(cause);
-    if finish != Finish::Stop {
-        for event in rest {
-            match event {
-                Event::Reasoning(_) | Event::Content(_) if !matches!(finish, Finish::FirstCall) => {
-                    if stops.take(event, events) {
-                        break;
-                    }
+    // What the reader held goes through the same rules; a stop string found there ends a reply cut by its limit as a stop.
+    delivery.deliver(reader.end(cause), &mut limits, &mut events);
+    delivery.stops.flush(&mut events);
+    if finish == Finish::Limit && delivery.stopped {
+        finish = Finish::Stop;
+    }
+    report.finish = finish;
+    report.total = start.elapsed();
+    Ok(report)
+}
+
+/// How released events reach the caller: text through the stop strings (unless a requirement is open), a call after any held text,
+/// and, once a stop string matched, only the marks of what was cut short.
+struct Delivery<'a> {
+    stops: Stops<'a>,
+    stopped: bool,
+    parallel: bool,
+}
+
+impl Delivery<'_> {
+    /// Delivers `released`; returns whether a call ended the reply (parallel calls off).
+    fn deliver<L: Limits>(
+        &mut self,
+        released: Vec<Event>,
+        limits: &mut Option<L>,
+        out: &mut impl FnMut(Event),
+    ) -> bool {
+        let mut first_call = false;
+        for event in released {
+            if self.stopped || first_call {
+                if matches!(event, Event::Unfinished(_) | Event::ReasoningCut) {
+                    out(event);
                 }
-                Event::Reasoning(_) | Event::Content(_) => {}
+                continue;
+            }
+            match event {
+                Event::Call(_) => {
+                    self.stops.flush(out);
+                    if let Some(limits) = limits {
+                        limits.met();
+                    }
+                    first_call = !self.parallel;
+                    out(event);
+                }
+                Event::Reasoning(_) | Event::Content(_)
+                    if !limits.as_ref().is_some_and(Limits::requires) =>
+                {
+                    self.stopped = self.stops.take(event, out);
+                }
                 event => {
-                    stops.flush(events);
-                    events(event);
+                    self.stops.flush(out);
+                    out(event);
                 }
             }
         }
+        first_call
     }
 }
 

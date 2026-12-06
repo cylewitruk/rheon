@@ -3485,36 +3485,88 @@ fn a_marked_read_saves_a_point_inside_it() {
 fn limits_narrow_the_engine_s_picks() {
     let prompt = &TOKENS[..6];
     let best = by_hand(prompt, 0)[0];
+    let greedy = Chooser::greedy();
+    let limited = |engine: &mut Engine, limit: &Limit| {
+        TokenEngine::read(engine, prompt, &greedy, limit).unwrap();
+        TokenEngine::decode(engine, &greedy, limit).unwrap().token
+    };
     let mut engine = new_engine(settings());
-    TokenEngine::read(
-        &mut engine,
-        prompt,
-        &Chooser::greedy(),
-        &Limit::Banned(vec![best]),
-    )
-    .unwrap();
-    let banned = TokenEngine::decode(&mut engine, &Chooser::greedy(), &Limit::None)
-        .unwrap()
-        .token;
-    assert_ne!(banned, best);
-    TokenEngine::read(
-        &mut engine,
-        prompt,
-        &Chooser::greedy(),
-        &Limit::Forced(best),
-    )
-    .unwrap();
+    assert_ne!(limited(&mut engine, &Limit::Banned(vec![best])), best);
+    assert_eq!(limited(&mut engine, &Limit::Forced(best)), best);
+    // The limit decode is given is the returned pick's: a held pick chosen under another is chosen again.
+    TokenEngine::read(&mut engine, prompt, &greedy, &Limit::Forced(1)).unwrap();
     assert_eq!(
-        TokenEngine::decode(&mut engine, &Chooser::greedy(), &Limit::None)
+        TokenEngine::decode(&mut engine, &greedy, &Limit::Forced(2))
             .unwrap()
             .token,
-        best
+        2
     );
-    // A limit on a decoded pick.
-    let next = TokenEngine::decode(&mut engine, &Chooser::greedy(), &Limit::Allowed(vec![0]))
-        .unwrap()
-        .token;
-    assert_eq!(next, 0);
+    // A limit on a decoded pick; a forced id past the vocabulary fails.
+    assert_eq!(
+        TokenEngine::decode(&mut engine, &greedy, &Limit::Allowed(vec![0]))
+            .unwrap()
+            .token,
+        0
+    );
+    let past = Limit::Forced(u32::try_from(VOCAB).unwrap());
+    assert_matches!(
+        TokenEngine::decode(&mut engine, &greedy, &past),
+        Err(Error::InvalidConfig(_))
+    );
+}
+
+#[test]
+fn penalties_count_only_the_reply_whatever_reads_the_prompt() {
+    // A prompt whose greedy first pick is already in it: counting any prompt id would penalize that pick.
+    let (prompt, first) = (2..TOKENS.len())
+        .flat_map(|end| (0..end).map(move |start| &TOKENS[start..end]))
+        .map(|prompt| (prompt, by_hand(prompt, 0)[0]))
+        .find(|(prompt, first)| prompt.len() > 2 && prompt.contains(first))
+        .expect("a prompt that holds its first pick");
+    let penalized = Chooser {
+        penalties: Penalties {
+            presence: 100.0,
+            frequency: 0.0,
+        },
+        reply_from: prompt.len(),
+        ..Chooser::greedy()
+    };
+    for chunk in [1, 2, 3, 9] {
+        let mut engine = new_engine(EngineSettings {
+            chunk,
+            ..settings()
+        });
+        assert_eq!(
+            choose_reply(&mut engine, prompt, &penalized, 1).1[0].token,
+            first,
+            "chunk {chunk}"
+        );
+        // Again from the kept point, and from a marked read whose mark is inside the prompt.
+        assert_eq!(
+            choose_reply(&mut engine, prompt, &penalized, 1).1[0].token,
+            first,
+            "chunk {chunk}, reused"
+        );
+        let mut marked = new_engine(EngineSettings {
+            chunk,
+            ..settings()
+        });
+        TokenEngine::read_marked(
+            &mut marked,
+            prompt,
+            &penalized,
+            &Limit::None,
+            prompt.len() - 1,
+        )
+        .unwrap();
+        assert_eq!(
+            TokenEngine::decode(&mut marked, &penalized, &Limit::None)
+                .unwrap()
+                .token,
+            first,
+            "chunk {chunk}, marked"
+        );
+    }
 }
 
 #[test]

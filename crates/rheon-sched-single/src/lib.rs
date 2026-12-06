@@ -310,7 +310,7 @@ where
             if !rest.is_empty() {
                 self.append(rest)?;
             }
-            let again = self.fit_held(true)?;
+            let again = self.fit_held()?;
             return Ok(Read {
                 reused: len - again,
                 read: rest.len() + again,
@@ -332,7 +332,7 @@ where
         if !rest.is_empty() {
             self.append(rest)?;
         }
-        let again = self.fit_held(true)?;
+        let again = self.fit_held()?;
         Ok(Read {
             reused: reused - again,
             read: rest.len() + again,
@@ -340,20 +340,16 @@ where
         })
     }
 
-    /// Makes a held pick that wasn't returned one the current choice would make: kept if it was chosen the same way (under the same
-    /// limit, if `limit`; with log probabilities, if they are asked for); else chosen again from the kept raw scores, if there are
-    /// any and no model state is bound to the old pick; else by going back to the nearest saved point before the last token read, or
-    /// to the start, and reading the rest again with scoring. Returns how many tokens were read again.
-    ///
-    /// A read compares the limit, as its limit is the held pick's; a decode returning the held pick doesn't, as its limit is for the
-    /// pick after.
-    fn fit_held(&mut self, limit: bool) -> Result<usize> {
+    /// Makes a held pick that wasn't returned one the current choice would make: kept if it was chosen the same way (the same
+    /// chooser and limit; with log probabilities, if they are asked for); else chosen again from the kept raw scores, if there are
+    /// any and no model state is bound to the old pick; else by going back to the nearest point before the last token read (a saved
+    /// one, the last round's start, or the start) and reading the rest again with scoring. Returns how many tokens were read again.
+    fn fit_held(&mut self) -> Result<usize> {
         if !matches!(self.held, Held::Ready(_)) {
             return Ok(0);
         }
         let same = self.chosen.as_ref().is_some_and(|chosen| {
-            chosen.choice.chooser == self.choice.chooser
-                && (!limit || chosen.choice.limit == self.choice.limit)
+            chosen.choice == self.choice
                 && (self.choice.chooser.logprobs.is_none() || chosen.logprobs.is_some())
         });
         if same {
@@ -362,22 +358,20 @@ where
         if let Some(scores) = self.scores.clone()
             && !self.bound
         {
-            let pick = self.picking(&[]).pick(&scores)?;
+            let pick = self.picking(&[]).pick(Some(&scores))?;
             self.hold(pick);
             return Ok(0);
         }
         let target = self.tokens.clone();
         let before = target.len().saturating_sub(1);
-        let point = (self.points.iter())
-            .filter(|saved| {
-                saved.point.tokens.len() <= before
-                    && fits(
-                        &target,
-                        (&saved.point.tokens, saved.point.held, saved.point.bound),
-                    )
-            })
-            .max_by_key(|saved| saved.point.tokens.len())
-            .map_or_else(|| self.start.clone(), |saved| saved.point.clone());
+        let eligible = |point: &&Point<CheckpointOf<B, A>>| {
+            point.tokens.len() <= before && fits(&target, (&point.tokens, point.held, point.bound))
+        };
+        let point = (self.points.iter().map(|saved| &saved.point))
+            .chain(self.round_start.as_ref())
+            .filter(eligible)
+            .max_by_key(|point| point.tokens.len())
+            .map_or_else(|| self.start.clone(), Clone::clone);
         self.go_to(point)?;
         let rest = target[self.tokens.len()..].to_vec();
         self.append(&rest)?;
@@ -394,14 +388,15 @@ where
     }
 
     /// How the next pick is chosen: with the current choice, after the tokens read and `then`.
+    /// The reply's own ids are those of the tokens read and `then` from the chooser's reply boundary on.
     fn picking(&self, then: &[u32]) -> Picking {
-        let from = self.choice.chooser.reply_from.min(self.tokens.len());
-        let mut reply = self.tokens[from..].to_vec();
-        reply.extend_from_slice(then);
+        let all: Vec<u32> = self.tokens.iter().chain(then).copied().collect();
+        let from = self.choice.chooser.reply_from.min(all.len());
         Picking {
             choice: self.choice.clone(),
-            position: (self.tokens.len() + then.len()) as u64,
-            reply,
+            position: all.len() as u64,
+            reply: all[from..].to_vec(),
+            width: self.model.scores().1,
         }
     }
 
@@ -454,9 +449,7 @@ where
                         logprobs: None,
                     }
                 } else {
-                    let row = (ran.last.as_deref())
-                        .ok_or_else(|| Error::Shape("a prompt's pick without its scores".into()))?;
-                    self.picking(chunk).pick(row)?
+                    self.picking(chunk).pick(ran.last.as_deref())?
                 };
                 pick = Some(chosen);
             }
@@ -486,7 +479,7 @@ where
         self.go_to_pending()?;
         match self.held {
             Held::Ready(_) => {
-                self.fit_held(false)?;
+                self.fit_held()?;
                 let Held::Ready(token) = self.held else {
                     return Err(Error::Shape("a pick chosen again without a pick".into()));
                 };
@@ -533,7 +526,7 @@ where
     pub fn check(&mut self, draft: &[u32]) -> Result<Vec<u32>> {
         self.go_to_pending()?;
         self.choice = Choice::greedy();
-        self.fit_held(false)?;
+        self.fit_held()?;
         let (mut out, held) = match self.held {
             Held::Ready(pick) => (vec![pick], pick),
             Held::Returned(token) => (Vec::new(), token),
@@ -584,9 +577,7 @@ where
             (Some(decided), _) => decided,
             (None, None) => decision(draft, &ran.picks, self.ends())?,
             (None, Some(picking)) => {
-                let row = (ran.last.as_deref())
-                    .ok_or_else(|| Error::Shape("a round's pick without its scores".into()))?;
-                let pick = picking.pick(row)?;
+                let pick = picking.pick(ran.last.as_deref())?;
                 logprobs = pick.logprobs;
                 (1, vec![pick.token])
             }
@@ -770,7 +761,7 @@ where
         } else {
             Scored::Every
         };
-        let picking = self.settings.picks_on_device && scoring.picks && self.choice.on_device();
+        let picking = self.settings.picks_on_device && scoring.picks && self.choice.device_picks();
         let mut cx = PlanCtx::new(&*self.backend)
             .scoring(scored)
             .picking(picking);
@@ -1115,6 +1106,19 @@ impl Choice {
         self.chooser.plain_greedy() && self.limit == Limit::None
     }
 
+    /// Whether no score row is needed: plain greedy, or a forced id without log probabilities.
+    fn device_picks(&self) -> bool {
+        self.on_device() || self.bare().is_some()
+    }
+
+    /// A forced id that needs no scores: no log probabilities are asked for.
+    fn bare(&self) -> Option<u32> {
+        match self.limit {
+            Limit::Forced(token) if self.chooser.logprobs.is_none() => Some(token),
+            _ => None,
+        }
+    }
+
     /// Whether guesses are checked: plain greedy, allowed, no limit.
     fn guesses(&self) -> bool {
         self.chooser.guesses() && self.limit == Limit::None
@@ -1133,10 +1137,25 @@ struct Picking {
     choice: Choice,
     reply: Vec<u32>,
     position: u64,
+    /// The width of a row of scores: the vocabulary a forced id must be in.
+    width: usize,
 }
 
 impl Picking {
-    fn pick(&self, row: &[f32]) -> Result<Pick> {
+    /// The pick: a forced id that needs no scores, bound without reading any; else chosen from `row`, the raw scores.
+    fn pick(&self, row: Option<&[f32]>) -> Result<Pick> {
+        if let Some(token) = self.choice.bare() {
+            if token as usize >= self.width {
+                return Err(Error::InvalidConfig(format!(
+                    "a forced id {token} past the vocabulary"
+                )));
+            }
+            return Ok(Pick {
+                token,
+                logprobs: None,
+            });
+        }
+        let row = row.ok_or_else(|| Error::Shape("a pick without its scores".into()))?;
         choose(
             row,
             &self.choice.chooser,
@@ -1157,9 +1176,11 @@ impl Picking {
         let Some(choosing) = choosing else {
             return read.rows(values, head, Need::Every);
         };
-        let (_, row) = read.rows_and_last(values, head, Need::Last)?;
-        let pick =
-            choosing.pick(&row.ok_or_else(|| Error::Shape("a pick without its scores".into()))?)?;
+        let row = match choosing.choice.bare() {
+            Some(_) => None,
+            None => read.rows_and_last(values, head, Need::Last)?.1,
+        };
+        let pick = choosing.pick(row.as_deref())?;
         let token = pick.token;
         *chosen = Some(pick);
         Ok(vec![token])

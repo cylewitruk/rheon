@@ -2,8 +2,7 @@
 //!
 //! transformers' environment is an immutable sandbox with `trim_blocks`, `lstrip_blocks` and loop controls; its own `tojson`
 //! (Python's `json.dumps`, no HTML escaping), `raise_exception`, `strftime_now`, `dict` and a restricted `namespace`; Python's
-//! string and mapping methods and `str()` of values. A template that uses a feature this environment doesn't match fails to load,
-//! rather than render differently.
+//! string and mapping methods and `str()` of values; the `generation` tag renders its body unchanged, as at inference.
 
 use minijinja::{
     Environment, Error as JinjaError, ErrorKind, State, UndefinedBehavior, Value,
@@ -14,7 +13,7 @@ use serde_json::{Map, Value as Json, json};
 
 use crate::{
     Arguments, Content, Conversation, Encoded, Error, Message, Result, Settings,
-    json::{dumps, py_str},
+    json::{Dumps, dumps_with, py_str},
 };
 
 /// How a family's [`Settings`] become its template's arguments.
@@ -45,12 +44,6 @@ pub enum DeveloperAs {
     System,
 }
 
-/// Features of transformers' environment this one doesn't have; a template using one fails to load.
-const MISSING: [(&str, &str); 2] = [
-    ("strftime_now", "the current date"),
-    ("{% generation", "the generation tag"),
-];
-
 impl Template {
     /// Loads `source`, with the special tokens transformers passes to it (its tokenizer's `special_tokens_map`), how settings
     /// become its arguments, and how it sees a developer message.
@@ -60,14 +53,6 @@ impl Template {
         args: Args,
         developer: DeveloperAs,
     ) -> Result<Self> {
-        if let Some((_, what)) = MISSING
-            .iter()
-            .find(|(spelling, _)| source.contains(spelling))
-        {
-            return Err(Error::Template(format!(
-                "the template uses {what}, which rheon's environment doesn't render"
-            )));
-        }
         let mut env = Environment::new();
         env.set_syntax(
             SyntaxConfig::builder()
@@ -93,7 +78,11 @@ impl Template {
                 Err(JinjaError::new(ErrorKind::InvalidOperation, message))
             },
         );
-        env.add_template_owned("chat", source.to_owned())
+        env.add_function("strftime_now", |format: String| {
+            // Local time, as transformers' `datetime.now().strftime`.
+            jiff::Zoned::now().strftime(&format).to_string()
+        });
+        env.add_template_owned("chat", generation_tags(source))
             .map_err(jinja)?;
         Ok(Self {
             env,
@@ -272,26 +261,91 @@ fn python_str(value: &Value) -> String {
     py_str(&to_json(value))
 }
 
-/// transformers' `tojson`: `json.dumps(x, ensure_ascii=False, indent=None)`, marked safe.
+/// transformers' `tojson`: `json.dumps(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False)` by default, marked safe.
 #[expect(
     clippy::needless_pass_by_value,
     reason = "a filter's arguments are taken by value"
 )]
 fn tojson(_state: &State, value: Value, kwargs: Kwargs) -> std::result::Result<Value, JinjaError> {
-    let ensure_ascii: Option<bool> = kwargs.get("ensure_ascii")?;
-    let indent: Option<usize> = kwargs.get("indent")?;
-    for unsupported in ["separators", "sort_keys"] {
-        if kwargs.has(unsupported) {
+    let separators: Option<Vec<String>> = kwargs.get("separators")?;
+    let separators = match separators.as_deref() {
+        None => None,
+        Some([item, key]) => Some((item.clone(), key.clone())),
+        Some(_) => {
             return Err(JinjaError::new(
                 ErrorKind::InvalidOperation,
-                format!("tojson's `{unsupported}` isn't rendered"),
+                "tojson's `separators` are a pair",
             ));
         }
-    }
+    };
+    let options = Dumps {
+        ensure_ascii: kwargs.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false),
+        indent: kwargs.get("indent")?,
+        separators,
+        sort_keys: kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false),
+    };
     kwargs.assert_all_used()?;
-    Ok(Value::from_safe_string(dumps(
+    Ok(Value::from_safe_string(dumps_with(
         &to_json(&value),
-        ensure_ascii.unwrap_or(false),
-        indent,
+        &options,
     )))
+}
+
+/// transformers' `generation` tag, which renders its body unchanged at inference: written as an `if` that always holds, its
+/// whitespace control kept.
+fn generation_tags(source: &str) -> String {
+    let open = regex_lite::Regex::new(r"\{%(-?)\s*generation\s*(-?)%\}")
+        .unwrap_or_else(|_| unreachable!());
+    let close = regex_lite::Regex::new(r"\{%(-?)\s*endgeneration\s*(-?)%\}")
+        .unwrap_or_else(|_| unreachable!());
+    let source = open.replace_all(source, "{%${1} if true ${2}%}");
+    close
+        .replace_all(&source, "{%${1} endif ${2}%}")
+        .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(source: &str) -> String {
+        let template =
+            Template::new(source, Map::new(), |_| Map::new(), DeveloperAs::System).unwrap();
+        template
+            .render(&Conversation::default(), &Settings::default(), false)
+            .unwrap()
+    }
+
+    #[test]
+    fn transformers_filters_and_tags_render_as_python() {
+        assert_eq!(
+            render(r#"{{ {"b": 1, "a": "<é>"} | tojson }}"#),
+            r#"{"b": 1, "a": "<é>"}"#
+        );
+        assert_eq!(
+            render(r#"{{ {"b": 1, "a": 2} | tojson(sort_keys=true, separators=(",", ":")) }}"#),
+            r#"{"a":2,"b":1}"#
+        );
+        assert_eq!(
+            render(r#"{{ {"a": [1, 2]} | tojson(indent=2) }}"#),
+            "{\n  \"a\": [\n    1,\n    2\n  ]\n}"
+        );
+        assert_eq!(
+            render(r#"{{ [true, none, 1.0, "it's"] }}"#),
+            r#"[True, None, 1.0, "it's"]"#
+        );
+        assert_eq!(
+            render("{{ true | string }} {{ 1e-05 | string }}"),
+            "True 1e-05"
+        );
+        assert_eq!(render("a{%- generation -%} b {%- endgeneration %}c"), "abc");
+        assert_eq!(render("{% generation %}x{% endgeneration %}"), "x");
+        assert_eq!(render("{{ undefined_name }}|{{ none }}"), "|None");
+        assert_eq!(
+            render("{% if strftime_now('%Y') | length == 4 %}year{% endif %}"),
+            "year"
+        );
+        // A comment naming a function is no use of it.
+        assert_eq!(render("{# strftime_now #}ok"), "ok");
+    }
 }

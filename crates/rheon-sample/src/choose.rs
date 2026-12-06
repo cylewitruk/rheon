@@ -1,7 +1,7 @@
 //! A pick from one row of raw scores, by plan 29's arithmetic: in `f32`, in a fixed order, so that a seed fixes the draw and the
 //! same scores give the same ids on every host.
 
-use std::collections::HashMap;
+use std::{cmp::Ordering, collections::HashMap};
 
 use rheon_core::{Error, Result};
 
@@ -126,7 +126,12 @@ fn sample(scored: Vec<(u32, f32)>, sampling: &Sampling, choice: u32, position: u
         .filter(|(_, score)| score.is_finite())
         .collect();
     // 4. The kept tokens sorted by score, high first, the lower id of a tie; top-k keeps the first k.
-    tempered.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    // Finite here, so equal values (+0 and -0 included) tie, and the lower id goes first.
+    tempered.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
     if let Some(k) = sampling.top_k {
         tempered.truncate(k as usize);
     }
@@ -224,10 +229,19 @@ fn logprobs(row: &[f32], n: usize) -> Option<(Vec<f32>, Vec<Likely>)> {
             .map(|&s| (f64::from(s) - largest - log_sum) as f32)
             .collect()
     };
+    let rank = |id: u32| {
+        if infinite.is_some() {
+            values[id as usize]
+        } else {
+            row[id as usize]
+        }
+    };
     let mut order: Vec<u32> = (0..u32::try_from(values.len()).ok()?).collect();
+    // Ranked by the raw scores, before rounding to f32: the lower id of an exact tie first.
     order.sort_by(|&a, &b| {
-        values[b as usize]
-            .total_cmp(&values[a as usize])
+        rank(b)
+            .partial_cmp(&rank(a))
+            .unwrap_or(Ordering::Equal)
             .then(a.cmp(&b))
     });
     let top = order

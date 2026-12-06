@@ -156,10 +156,10 @@ impl Grammar for Calls {
     }
 
     fn convert(&self, raw: &str, schema: Option<&Value>) -> std::result::Result<Value, String> {
-        Ok(schema.map_or_else(
-            || Value::String(raw.to_owned()),
+        schema.map_or_else(
+            || Ok(Value::String(raw.to_owned())),
             |schema| coerce(raw, &types(schema)),
-        ))
+        )
     }
 }
 
@@ -191,58 +191,81 @@ fn types(schema: &Value) -> Vec<String> {
 }
 
 /// transformers' `_coerce`: the first declared type the text reads as; else the text.
-fn coerce(raw: &str, types: &[String]) -> Value {
+fn coerce(raw: &str, types: &[String]) -> std::result::Result<Value, String> {
+    let too_large = || format!("{raw} is a whole number past what JSON numbers here hold");
     for name in types {
         match name.as_str() {
             "integer" => {
-                if let Ok(i) = raw.trim().parse::<i64>() {
-                    return i.into();
+                let text = raw.trim();
+                if let Ok(i) = text.parse::<i64>() {
+                    return Ok(i.into());
+                }
+                if let Ok(u) = text.parse::<u64>() {
+                    return Ok(u.into());
+                }
+                if text
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b'+')
+                    && !text.is_empty()
+                {
+                    return Err(too_large());
                 }
                 if let Ok(x) = python_float(raw)
                     && x.fract() == 0.0
                     && x.is_finite()
                 {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "a whole number in range, as Python's int(float)"
-                    )]
-                    return Value::from(x as i64);
+                    return whole(x).ok_or_else(too_large);
                 }
             }
             "number" => {
                 if let Ok(x) = python_float(raw)
                     && x.is_finite()
                 {
+                    // Python's `int(float(raw))` for a whole number written without a point, so precision past 2^53 is lost as
+                    // there.
                     if x.fract() == 0.0 && !raw.contains('.') {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "a whole number, as Python's int(float)"
-                        )]
-                        return Value::from(x as i64);
+                        return whole(x).ok_or_else(too_large);
                     }
                     if let Some(number) = serde_json::Number::from_f64(x) {
-                        return Value::Number(number);
+                        return Ok(Value::Number(number));
                     }
                 }
             }
             "boolean" => match raw.trim().to_lowercase().as_str() {
-                "true" | "1" => return true.into(),
-                "false" | "0" => return false.into(),
+                "true" | "1" => return Ok(true.into()),
+                "false" | "0" => return Ok(false.into()),
                 _ => {}
             },
-            "null" if matches!(raw.trim(), "null" | "None") => return Value::Null,
+            "null" if matches!(raw.trim(), "null" | "None") => return Ok(Value::Null),
             "object" | "array" => {
                 if let Ok(value) = serde_json::from_str::<Value>(raw)
                     && ((name == "object" && value.is_object())
                         || (name == "array" && value.is_array()))
                 {
-                    return value;
+                    return Ok(value);
                 }
             }
             _ => {}
         }
     }
-    Value::String(raw.to_owned())
+    Ok(Value::String(raw.to_owned()))
+}
+
+/// A whole `f64` as an integer, if one of JSON's here holds it.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "checked to be in range"
+)]
+fn whole(x: f64) -> Option<Value> {
+    if x >= i64::MIN as f64 && x < i64::MAX as f64 {
+        Some(Value::from(x as i64))
+    } else if x >= 0.0 && x < u64::MAX as f64 {
+        Some(Value::from(x as u64))
+    } else {
+        None
+    }
 }
 
 /// Python's `float(text)`: surrounding whitespace allowed, as are `inf` and `nan`.
@@ -256,19 +279,29 @@ mod tests {
 
     use super::*;
 
+    fn coerce_ok(raw: &str, types: &[String]) -> Value {
+        coerce(raw, types).unwrap()
+    }
+
     #[test]
     fn values_coerce_as_transformers_coerces_them() {
+        let integer = ["integer".to_owned()];
+        assert_eq!(
+            coerce_ok("9223372036854775808", &integer),
+            json!(9_223_372_036_854_775_808_u64)
+        );
+        assert!(coerce("123456789012345678901234567890", &integer).is_err());
         let names = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<Vec<_>>();
-        assert_eq!(coerce("3", &names(&["integer"])), json!(3));
-        assert_eq!(coerce("3.0", &names(&["integer"])), json!(3));
-        assert_eq!(coerce("3.5", &names(&["integer"])), json!("3.5"));
-        assert_eq!(coerce("2", &names(&["number"])), json!(2));
-        assert_eq!(coerce("2.0", &names(&["number"])), json!(2.0));
-        assert_eq!(coerce("True", &names(&["boolean"])), json!(true));
-        assert_eq!(coerce("0", &names(&["boolean"])), json!(false));
-        assert_eq!(coerce("None", &names(&["null"])), json!(null));
-        assert_eq!(coerce("[1]", &names(&["object", "array"])), json!([1]));
-        assert_eq!(coerce("x", &names(&["string"])), json!("x"));
+        assert_eq!(coerce_ok("3", &names(&["integer"])), json!(3));
+        assert_eq!(coerce_ok("3.0", &names(&["integer"])), json!(3));
+        assert_eq!(coerce_ok("3.5", &names(&["integer"])), json!("3.5"));
+        assert_eq!(coerce_ok("2", &names(&["number"])), json!(2));
+        assert_eq!(coerce_ok("2.0", &names(&["number"])), json!(2.0));
+        assert_eq!(coerce_ok("True", &names(&["boolean"])), json!(true));
+        assert_eq!(coerce_ok("0", &names(&["boolean"])), json!(false));
+        assert_eq!(coerce_ok("None", &names(&["null"])), json!(null));
+        assert_eq!(coerce_ok("[1]", &names(&["object", "array"])), json!([1]));
+        assert_eq!(coerce_ok("x", &names(&["string"])), json!("x"));
         assert_eq!(
             types(&json!({"anyOf": [{"type": "integer"}], "nullable": true})),
             ["integer", "null"]

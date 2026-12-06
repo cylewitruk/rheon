@@ -5,23 +5,66 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
-/// `json.dumps(value, ensure_ascii=ensure_ascii)`: `", "` and `": "` separators, keys in their order, Python's float spelling
-/// (`1e-05`, `1.0`, `-0.0`), no HTML escaping. With `indent`, as Python indents (newlines, `indent` spaces a level, `","` and
-/// `": "`).
+/// `json.dumps(value, ensure_ascii=ensure_ascii, indent=indent)`, with Python's default separators: `", "` and `": "`, or `","`
+/// and `": "` when indented; keys in their order, Python's float spelling (`1e-05`, `1.0`, `-0.0`), no HTML escaping.
 pub fn dumps(value: &Value, ensure_ascii: bool, indent: Option<usize>) -> String {
+    dumps_with(
+        value,
+        &Dumps {
+            ensure_ascii,
+            indent,
+            ..Dumps::default()
+        },
+    )
+}
+
+/// The arguments of Python's `json.dumps` that templates pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dumps {
+    /// Non-ASCII characters escaped.
+    pub ensure_ascii: bool,
+    /// Spaces a level, if indented.
+    pub indent: Option<usize>,
+    /// The item and key separators, if not Python's defaults.
+    pub separators: Option<(String, String)>,
+    /// Keys sorted.
+    pub sort_keys: bool,
+}
+
+/// `json.dumps(value, …)` with `options`.
+pub fn dumps_with(value: &Value, options: &Dumps) -> String {
+    let (item, key) = options.separators.clone().unwrap_or_else(|| {
+        let item = if options.indent.is_some() { "," } else { ", " };
+        (item.to_owned(), ": ".to_owned())
+    });
     let mut out = String::new();
-    write_json(&mut out, value, ensure_ascii, indent, 0);
+    write_json(
+        &mut out,
+        value,
+        &Writer {
+            options,
+            item: &item,
+            key: &key,
+        },
+        0,
+    );
     out
 }
 
-fn write_json(out: &mut String, value: &Value, ascii: bool, indent: Option<usize>, depth: usize) {
+struct Writer<'a> {
+    options: &'a Dumps,
+    item: &'a str,
+    key: &'a str,
+}
+
+fn write_json(out: &mut String, value: &Value, writer: &Writer<'_>, depth: usize) {
+    let (ascii, indent) = (writer.options.ensure_ascii, writer.options.indent);
     let newline = |out: &mut String, depth: usize| {
         if let Some(width) = indent {
             out.push('\n');
             out.extend(std::iter::repeat_n(' ', width * depth));
         }
     };
-    let separator = if indent.is_some() { "," } else { ", " };
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -32,25 +75,29 @@ fn write_json(out: &mut String, value: &Value, ascii: bool, indent: Option<usize
             out.push('[');
             for (n, item) in items.iter().enumerate() {
                 if n > 0 {
-                    out.push_str(separator);
+                    out.push_str(writer.item);
                 }
                 newline(out, depth + 1);
-                write_json(out, item, ascii, indent, depth + 1);
+                write_json(out, item, writer, depth + 1);
             }
             newline(out, depth);
             out.push(']');
         }
         Value::Object(map) if map.is_empty() => out.push_str("{}"),
         Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            if writer.options.sort_keys {
+                entries.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            }
             out.push('{');
-            for (n, (key, item)) in map.iter().enumerate() {
+            for (n, (key, item)) in entries.into_iter().enumerate() {
                 if n > 0 {
-                    out.push_str(separator);
+                    out.push_str(writer.item);
                 }
                 newline(out, depth + 1);
                 json_string(out, key, ascii);
-                out.push_str(": ");
-                write_json(out, item, ascii, indent, depth + 1);
+                out.push_str(writer.key);
+                write_json(out, item, writer, depth + 1);
             }
             newline(out, depth);
             out.push('}');
@@ -146,6 +193,36 @@ pub fn float(x: f64, json: bool) -> String {
     }
 }
 
+/// Whether Python's `str.isprintable` holds for `c`, which `repr` leaves as it is: not a control or format character, a surrogate,
+/// or a separator other than the space.
+fn py_printable(c: char) -> bool {
+    let format = matches!(c as u32,
+        0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064
+            | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x1_D173..=0x1_D17A | 0xE_0001 | 0xE_0020..=0xE_007F);
+    let private = matches!(c as u32, 0xE000..=0xF8FF | 0xF_0000..=0x10_FFFF);
+    c == ' ' || !(c.is_control() || format || private || c.is_whitespace())
+}
+
+/// Whether Python's `str.isspace` holds for `c`: Unicode's white space, and the separators U+001C to U+001F.
+pub fn is_py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// Python's `str.strip()`.
+pub fn py_strip(text: &str) -> &str {
+    text.trim_matches(is_py_space)
+}
+
+/// Python's `str.lstrip()`.
+pub fn py_lstrip(text: &str) -> &str {
+    text.trim_start_matches(is_py_space)
+}
+
+/// Python's `str.rstrip()`.
+pub fn py_rstrip(text: &str) -> &str {
+    text.trim_end_matches(is_py_space)
+}
+
 /// Python's `str(value)` of JSON-like data: strings as they are; `True`, `False` and `None`; numbers as Python writes them; lists
 /// and dicts as their `repr`.
 pub fn py_str(value: &Value) -> String {
@@ -212,9 +289,17 @@ fn repr_string(out: &mut String, s: &str) {
                 out.push('\\');
                 out.push(c);
             }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
+            c if !py_printable(c) => match c as u32 {
+                n if n < 0x100 => {
+                    let _ = write!(out, "\\x{n:02x}");
+                }
+                n if n < 0x1_0000 => {
+                    let _ = write!(out, "\\u{n:04x}");
+                }
+                n => {
+                    let _ = write!(out, "\\U{n:08x}");
+                }
+            },
             c => out.push(c),
         }
     }
