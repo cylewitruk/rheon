@@ -165,7 +165,7 @@ where
     if warm {
         engine.read(tokens.get(..1).unwrap_or_default())?;
     }
-    let done = ready::decode(engine, tokens, new)?;
+    let done = ready::decode(engine, tokens, new, || {})?;
     println!(
         "{}",
         json!({"engine": true, "prompt": tokens.len(), "reused": done.reused, "read": done.read, "prompt_s": done.prompt_s,

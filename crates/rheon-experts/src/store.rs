@@ -6,10 +6,12 @@ use std::{
     ops::Range,
     panic::{self, AssertUnwindSafe},
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        mpsc::Sender,
     },
     thread,
+    time::Instant,
 };
 
 use rheon_core::{
@@ -17,7 +19,10 @@ use rheon_core::{
     Result, Slot, SlotStatus, TensorDesc,
 };
 
-use crate::{Keep, Reader, Recent};
+use crate::{
+    Keep, Reader, Recent,
+    recording::{Call, End, Leased, Recording},
+};
 
 /// A store over a fixed number of slots that loads an expert when it is asked for, in the request that needs it.
 ///
@@ -33,6 +38,9 @@ pub struct OnDemand<B: Backend, R, K = Recent> {
     workers: Option<Workers<B>>,
 }
 
+/// Who is handed a lease on each load, with its number, as the store commits to reading it.
+type Checker<B> = Mutex<Sender<(u64, Lease<B>)>>;
+
 /// What requests and workers share.
 struct Shared<B: Backend, R, K> {
     backend: Arc<B>,
@@ -46,6 +54,10 @@ struct Shared<B: Backend, R, K> {
     slot: usize,
     /// Whether the experts it holds stay: [`OnDemand::with_stay`].
     stay: AtomicBool,
+    /// Where its calls and loads are noted: [`OnDemand::with_recording`].
+    recording: OnceLock<Arc<Recording>>,
+    /// Who is handed a lease on each load it commits to reading: [`OnDemand::with_checker`].
+    checker: OnceLock<Checker<B>>,
 }
 
 /// How threads pick guesses.
@@ -253,6 +265,8 @@ impl<B: Backend> Drop for Workers<B> {
 
 struct Pool<B: Backend, K> {
     slots: Vec<Arc<Slot<B>>>,
+    /// The number of each slot's last load, if recorded.
+    loads: Vec<u64>,
     /// The slot that each expert was last given.
     places: BTreeMap<ExpertKey, usize>,
     /// Whether each slot is kept ready.
@@ -266,6 +280,8 @@ struct Pool<B: Backend, K> {
 struct Load<B: Backend> {
     fill: Fill<B>,
     parts: Vec<Range<usize>>,
+    /// Its number, if recorded.
+    id: u64,
 }
 
 /// A part of a load, which other threads have others of. Whoever drops the last ends the load.
@@ -299,6 +315,8 @@ struct Whole<B: Backend> {
     failed: Mutex<Option<Error>>,
     /// Whether it goes on: [`UNDECIDED`] until its first part is taken. It's decided once.
     goes_on: AtomicU8,
+    /// Whether a thread has begun to read it.
+    begun: AtomicBool,
 }
 
 /// What [`Whole::goes_on`] may be. A guess is given up if nobody holds it before it begins.
@@ -327,6 +345,7 @@ impl<B: Backend> Queued<B> {
             read: AtomicUsize::new(0),
             failed: Mutex::default(),
             goes_on: AtomicU8::new(UNDECIDED),
+            begun: AtomicBool::new(false),
         };
         Self {
             whole: Arc::new(whole),
@@ -378,7 +397,7 @@ impl<B: Backend> Whole<B> {
     }
 
     /// Ends the load: with success, if every part was read.
-    fn finish(self) -> bool {
+    fn finish(self) -> End {
         let failed = self.failed.into_inner();
         let outcome = match failed.unwrap_or_else(PoisonError::into_inner) {
             Some(error) => Err(error),
@@ -386,9 +405,9 @@ impl<B: Backend> Whole<B> {
             None if self.read.into_inner() < self.pieces => Err(Error::Abandoned),
             None => Ok(()),
         };
-        let done = outcome.is_ok();
+        let end = ending(&outcome);
         self.load.fill.finish(outcome);
-        done
+        end
     }
 }
 
@@ -404,7 +423,17 @@ struct Asked<'a> {
 }
 
 /// Leases in the order asked for, and the loads they wait on that are still to be done.
-type Reserved<B> = (Vec<Lease<B>>, Vec<Load<B>>);
+/// Leases, each with the number of the load it waits on and whether that load had ended, and the loads still to be done.
+type Reserved<B> = (Vec<(Lease<B>, (u64, bool))>, Vec<Load<B>>);
+
+/// How a load with `outcome` ended.
+const fn ending(outcome: &Result<()>) -> End {
+    match outcome {
+        Ok(()) => End::Loaded,
+        Err(Error::Abandoned) => End::Abandoned,
+        Err(_) => End::Failed,
+    }
+}
 
 impl<B: Backend, R: fmt::Debug, K> fmt::Debug for OnDemand<B, R, K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -437,6 +466,7 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
                 ready: vec![false; slots.len()],
                 all_ready: false,
                 places: BTreeMap::new(),
+                loads: vec![0; slots.len()],
                 slots,
                 rule,
             }),
@@ -444,6 +474,8 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
             order: Order::default(),
             slot,
             stay: AtomicBool::new(false),
+            recording: OnceLock::new(),
+            checker: OnceLock::new(),
         };
         Ok(Self {
             shared: Arc::new(shared),
@@ -554,6 +586,38 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
         &self.shared.reader
     }
 
+    /// The same, noting its calls and loads in `recording` from now on, as [`record`](Self::record) does.
+    #[must_use]
+    pub fn with_recording(self, recording: Arc<Recording>) -> Self {
+        self.record(recording);
+        self
+    }
+
+    /// Notes its calls and loads in `recording` from now on, for replay. A store records into one recording, the first it is given;
+    /// returns whether it is this one.
+    pub fn record(&self, recording: Arc<Recording>) -> bool {
+        self.shared.recording.set(recording).is_ok()
+    }
+
+    /// Where it notes its calls and loads, if anywhere.
+    pub fn recording(&self) -> Option<&Arc<Recording>> {
+        self.shared.recording.get()
+    }
+
+    /// The same, handing `checker` a lease on each load, with its number, as it commits to reading it: when a thread that reads has
+    /// decided to go on with it, or the request reads it itself. For checking what was read; the store's choices are as without.
+    #[must_use]
+    pub fn with_checker(self, checker: Sender<(u64, Lease<B>)>) -> Self {
+        self.check_with(checker);
+        self
+    }
+
+    /// Hands `checker` a lease on each load from now on, as [`with_checker`](Self::with_checker) says. A store has one checker, the
+    /// first it is given; returns whether it is this one.
+    pub fn check_with(&self, checker: Sender<(u64, Lease<B>)>) -> bool {
+        self.shared.checker.set(Mutex::new(checker)).is_ok()
+    }
+
     /// Whether a slot holds `key` or is loading it.
     pub fn is_reserved(&self, key: ExpertKey) -> bool {
         self.shared.lock().serving(key).is_some()
@@ -602,6 +666,11 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
         if let (Some(waiting), Priority::Demand) = (waiting, priority) {
             let gone = waiting.unheld(&mut self.lock(), layer, ids);
             let reclaimed = !gone.is_empty();
+            if let Some(recording) = self.recording.get() {
+                for queued in &gone {
+                    recording.ended(queued.whole.load.id, End::Abandoned);
+                }
+            }
             // Their slots are free then. Whoever waits for them hears of it outside the locks.
             drop(gone);
             if reclaimed {
@@ -666,13 +735,19 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
             }
             slots.places.insert(key, at);
             placed.insert(key, at);
-            loads.push(Load { fill, parts });
+            let id = self.recording.get().map_or(0, |recording| {
+                let id = recording.load();
+                recording.issued(id, key, priority);
+                id
+            });
+            slots.loads[at] = id;
+            loads.push(Load { fill, parts, id });
         }
         let found = ids
             .iter()
             .filter_map(|&expert| placed.get(&ExpertKey { layer, expert }));
         let leases = found
-            .map(|&at| Slot::lease(&slots.slots[at]))
+            .map(|&at| Ok((Slot::lease(&slots.slots[at])?, slots.bound(at))))
             .collect::<Result<_>>()?;
         let counts: BTreeMap<_, _> = ids.iter().copied().zip(used.iter().copied()).collect();
         let is_placed = |expert| placed.contains_key(&ExpertKey { layer, expert });
@@ -694,11 +769,29 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
         };
         let mut failed = false;
         for load in loads {
+            self.commit(&load);
             let outcome = fill(&self.reader, &load.fill, &load.parts);
             failed |= outcome.is_err();
+            let end = ending(&outcome);
             load.fill.finish(outcome);
+            if let Some(recording) = self.recording.get() {
+                recording.ended(load.id, end);
+            }
         }
         loading.failed = failed;
+    }
+
+    /// Notes that `load` will be read, and hands the checker a lease on it.
+    fn commit(&self, load: &Load<B>) {
+        if let Some(recording) = self.recording.get() {
+            recording.committed(load.id);
+        }
+        if let Some(checker) = self.checker.get()
+            && let Ok(lease) = load.fill.lease()
+        {
+            // A checker that has gone checks nothing more.
+            drop((checker.lock().unwrap_or_else(PoisonError::into_inner)).send((load.id, lease)));
+        }
     }
 
     /// Whether a load whose part is taken goes on. If it's a guess that nobody holds, whoever asks for it from now on gets another slot.
@@ -715,8 +808,13 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
     /// Reads a part of a load, and ends the load if it was the last.
     fn part(&self, part: Part<B>, priority: Priority) {
         let Part { whole, piece } = part;
-        let Load { fill: into, parts } = &whole.load;
+        let Load {
+            fill: into, parts, ..
+        } = &whole.load;
         if self.goes_on(&whole, priority) {
+            if !whole.begun.swap(true, Ordering::Relaxed) {
+                self.commit(&whole.load);
+            }
             let count = piece.as_ref().map_or(parts.len(), |_| 1);
             // The load is abandoned if its reader panics.
             let outcome = panic::catch_unwind(AssertUnwindSafe(|| match &piece {
@@ -739,9 +837,16 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
                 Err(_) => {}
             }
         }
-        if Arc::into_inner(whole).is_some_and(|whole| !whole.finish()) {
-            // Its slot holds nothing.
-            self.lock().update_ready(&self.backend);
+        if let Some(whole) = Arc::into_inner(whole) {
+            let id = whole.load.id;
+            let end = whole.finish();
+            if let Some(recording) = self.recording.get() {
+                recording.ended(id, end);
+            }
+            if end != End::Loaded {
+                // Its slot holds nothing.
+                self.lock().update_ready(&self.backend);
+            }
         }
     }
 }
@@ -770,6 +875,12 @@ fn fill_part<B: Backend>(
 }
 
 impl<B: Backend, K: Keep> Pool<B, K> {
+    /// The number of slot `at`'s load, and whether it has ended.
+    fn bound(&self, at: usize) -> (u64, bool) {
+        let ended = !matches!(self.slots[at].status(), SlotStatus::Loading(_));
+        (self.loads[at], ended)
+    }
+
     /// The slot that holds `key`, or is loading it.
     fn serving(&self, key: ExpertKey) -> Option<usize> {
         let at = *self.places.get(&key)?;
@@ -862,6 +973,78 @@ impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
         used: &[usize],
         prio: Priority,
     ) -> Result<Vec<Lease<B>>> {
+        let at = Instant::now();
+        let bound = self.request_bound(layer, ids, rows, used, prio);
+        let call = || Call::Request {
+            layer,
+            ids: ids.to_vec(),
+            rows,
+            used: used.to_vec(),
+            demand: prio == Priority::Demand,
+        };
+        self.recorded(at, call, bound)
+    }
+
+    fn stay(&self, layer: u16) -> Result<Vec<Lease<B>>> {
+        let at = Instant::now();
+        let bound = self.stay_bound(layer);
+        self.recorded(at, || Call::Stay { layer }, bound)
+    }
+
+    fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
+        let at = Instant::now();
+        let bound = self.kept_bound(layer, need);
+        self.recorded(at, || Call::Kept { layer, need }, bound)
+    }
+}
+
+/// Leases, each with the number of the load it waits on and whether that load had ended.
+type Bound<B> = Vec<(Lease<B>, (u64, bool))>;
+
+impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
+    /// `bound`, the outcome of a call made at `at`: noted with the call, its leases tagged, if the store records.
+    fn recorded(
+        &self,
+        at: Instant,
+        call: impl FnOnce() -> Call,
+        bound: Result<Bound<B>>,
+    ) -> Result<Vec<Lease<B>>> {
+        let Some(recording) = self.shared.recording.get() else {
+            return bound.map(|bound| bound.into_iter().map(|(lease, _)| lease).collect());
+        };
+        match bound {
+            Ok(bound) => {
+                let (leases, noted): (Vec<_>, Vec<_>) = (bound.into_iter())
+                    .map(|(lease, (load, ended))| {
+                        let (tag, tagged) = recording.tag();
+                        let expert = lease.key().expert;
+                        let leased = Leased {
+                            expert,
+                            load,
+                            tag,
+                            ended,
+                        };
+                        (lease.tagged(tagged), leased)
+                    })
+                    .unzip();
+                recording.call(at, call(), Ok(&noted));
+                Ok(leases)
+            }
+            Err(error) => {
+                recording.call(at, call(), Err(&error));
+                Err(error)
+            }
+        }
+    }
+
+    fn request_bound(
+        &self,
+        layer: u16,
+        ids: &[u16],
+        rows: usize,
+        used: &[usize],
+        prio: Priority,
+    ) -> Result<Bound<B>> {
         // A step without rows uses no expert.
         if used.len() != ids.len() || (rows == 0 && !ids.is_empty()) {
             return Err(Error::Shape(format!(
@@ -889,7 +1072,7 @@ impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
         Ok(leases)
     }
 
-    fn stay(&self, layer: u16) -> Result<Vec<Lease<B>>> {
+    fn stay_bound(&self, layer: u16) -> Result<Bound<B>> {
         if !self.shared.stay.load(Ordering::Relaxed) {
             return Ok(Vec::new());
         }
@@ -898,33 +1081,38 @@ impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
         let held = slots.places.range(key(0)..=key(u16::MAX));
         let held =
             held.filter(|&(&key, &at)| slots.slots[at].status() == SlotStatus::Resident(key));
-        held.map(|(_, &at)| Slot::lease(&slots.slots[at])).collect()
+        held.map(|(_, &at)| Ok((Slot::lease(&slots.slots[at])?, slots.bound(at))))
+            .collect()
     }
 
-    fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
+    fn kept_bound(&self, layer: u16, need: usize) -> Result<Bound<B>> {
         let slots = self.shared.lock();
         let key = |expert| ExpertKey { layer, expert };
         let mut meant = Vec::new();
         for (&key, &at) in slots.places.range(key(0)..=key(u16::MAX)) {
-            let slot = &slots.slots[at];
-            if slots.rule.stays(key) && slot.status() == SlotStatus::Resident(key) {
-                meant.push(slot);
+            if slots.rule.stays(key) && slots.slots[at].status() == SlotStatus::Resident(key) {
+                meant.push(at);
             }
         }
-        let idle = |slot: &&Arc<Slot<B>>| !Slot::is_busy(slot);
+        let idle = |slot: &Arc<Slot<B>>| !Slot::is_busy(slot);
         // No more than these can matter.
         let most = need.saturating_add(meant.len());
-        let mut left = slots.slots.iter().filter(idle).take(most).count();
+        let mut left = slots
+            .slots
+            .iter()
+            .filter(|slot| idle(slot))
+            .take(most)
+            .count();
         let mut kept = Vec::new();
-        for slot in meant {
+        for at in meant {
             // One that is pinned already takes no room.
-            if idle(&slot) {
+            if idle(&slots.slots[at]) {
                 if left <= need {
                     continue;
                 }
                 left -= 1;
             }
-            kept.push(Slot::lease(slot)?);
+            kept.push((Slot::lease(&slots.slots[at])?, slots.bound(at)));
         }
         Ok(kept)
     }

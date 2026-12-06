@@ -79,6 +79,10 @@ memory optionally kept ready for the GPU).
   expert waits on that load, and `with_guessing` caps the threads that read guesses.
 - **Several copies.** Each read goes to the copy with the fewest reads under way, so copies on other disks add their
   speed.
+- **Recording and replay.** `OnDemand::with_recording` notes every call, lease release and load, by one clock
+  (`rheon_experts::recording`); the ready-made engines record with `store.record`. `bench/`'s `reads` program replays a
+  recording on a store built as the engine builds it, and checks every load against the checkpoint ([plan
+  32](../plans/32-aligned-reads.md#the-replay)).
 - **Guesses.** `rheon-predict`'s `Lookahead` runs later layers' routers on the rows an earlier layer's router saw, and
   asks the store for their experts as guesses, held until their layer asks. A lowering feeds it through `Guesses`.
   It runs on the routing rank and on serving ranks.

@@ -792,6 +792,8 @@ version = "0.1.0"
 dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

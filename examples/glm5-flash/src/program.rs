@@ -1,10 +1,11 @@
 //! The program: its arguments, the ready-made engine for its role, and what it prints.
 
-use std::{env, error::Error, fs, path::PathBuf, time::Instant};
+use std::{env, error::Error, fs, path::PathBuf, sync::Arc, time::Instant};
 
 use rheon::{
     Backend, Drive, Queue, ReadBack, SequenceState,
     base::BestTokens,
+    experts_store::Recording,
     lower::Lower,
     plan::{Pass, Takes},
     ready::{
@@ -89,7 +90,8 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         "alone" => {
             let mut single = glm5_flash::alone(&folder, &settings)?;
             mark("alone");
-            run(single.engine(), &args.tokens, args.new)?;
+            let recording = single.recording();
+            run(single.engine(), &args.tokens, args.new, recording)?;
             println!(
                 "{}",
                 json!({"layers_asked_ready_late": single.marks().layers(), "guessed_new": single.guessed(), "accuracy": single.accuracy(),
@@ -99,7 +101,8 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         "lead" => {
             let mut lead = glm5_flash::lead(&folder, &settings, |linking| linking.connect(true))?;
             mark("lead");
-            let done = run(lead.engine(), &args.tokens, args.new);
+            let recording = lead.recording();
+            let done = run(lead.engine(), &args.tokens, args.new, recording);
             let (counts, policy) = lead.exchanges();
             println!(
                 "{}",
@@ -131,11 +134,13 @@ pub fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// Reads `tokens` and decodes `new` more, or until the reply ends; prints the tokens, the prompt's time, the rounds and the model's
-/// guesses checked and right, and the time a token after the first eight rounds that compute, over the tokens they made.
+/// guesses checked and right, and the time a token after the first eight rounds that compute, over the tokens they made. Marks where
+/// decoding starts in `recording`, if the store records.
 fn run<B, A, P, Q>(
     engine: &mut Engine<B, A, P, Q>,
     tokens: &[u32],
     new: usize,
+    recording: Option<Arc<Recording>>,
 ) -> Result<(), Box<dyn Error>>
 where
     B: Backend + BestTokens + ReadBack,
@@ -145,7 +150,12 @@ where
     for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
     Q: Queue<B>,
 {
-    let done = ready::decode(engine, tokens, new)?;
+    let decoding = || {
+        if let Some(recording) = recording {
+            recording.mark("decoding");
+        }
+    };
+    let done = ready::decode(engine, tokens, new, decoding)?;
     println!(
         "{}",
         json!({"engine": true, "prompt": tokens.len(), "reused": done.reused, "read": done.read, "prompt_s": done.prompt_s,
