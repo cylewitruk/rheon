@@ -7,9 +7,11 @@
 #![forbid(unsafe_code)]
 
 mod choose;
+mod ends;
 mod exp;
 
 pub use choose::{choose, draw, forced_logprobs};
+pub use ends::checkpoint_ends;
 pub use exp::exp;
 use rheon_core::Result;
 

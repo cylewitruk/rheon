@@ -157,15 +157,19 @@ fn sample(scored: Vec<(u32, f32)>, sampling: &Sampling, choice: u32, position: u
         .collect();
     let total = kept.iter().fold(0.0_f32, |sum, &(_, p)| sum + p);
     // 7. The draw: Philox 4×32-10, keyed by the seed, counted by the position, the choice and the draw.
-    let target = draw(sampling.seed, position, choice) * total;
+    pick_at(&kept, draw(sampling.seed, position, choice) * total).ok_or_else(none_left)
+}
+
+/// The first of `kept` (in order) whose running sum of probabilities exceeds `target`; the last if rounding leaves none.
+fn pick_at(kept: &[(u32, f32)], target: f32) -> Option<u32> {
     let mut running = 0.0_f32;
-    for &(id, p) in &kept {
+    for &(id, p) in kept {
         running += p;
         if running > target {
-            return Ok(id);
+            return Some(id);
         }
     }
-    kept.last().map(|&(id, _)| id).ok_or_else(none_left)
+    kept.last().map(|&(id, _)| id)
 }
 
 /// The draw in [0, 1) for the token at `position`, of choice `choice`: lane 0 of Philox 4×32-10 with key `[seed low, seed high]`
@@ -235,4 +239,22 @@ fn logprobs(row: &[f32], n: usize) -> Option<(Vec<f32>, Vec<Likely>)> {
         })
         .collect();
     Some((values, top))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_draw_on_a_running_sum_takes_the_next_token() {
+        let kept = [(4, 0.25), (2, 0.25), (9, 0.5)];
+        assert_eq!(pick_at(&kept, 0.0), Some(4));
+        // Exactly the first running sum: it must be exceeded, so the next token.
+        assert_eq!(pick_at(&kept, 0.25), Some(2));
+        assert_eq!(pick_at(&kept, 0.499_999), Some(2));
+        assert_eq!(pick_at(&kept, 0.5), Some(9));
+        // Rounding that leaves none takes the last.
+        assert_eq!(pick_at(&kept, 1.0), Some(9));
+        assert_eq!(pick_at(&[], 0.5), None);
+    }
 }

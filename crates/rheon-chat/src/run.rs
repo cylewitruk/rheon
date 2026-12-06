@@ -9,7 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rheon_sample::{Chooser, Limit, Logprobs, Mode, Penalties, Sampling, TokenEngine};
+use rheon_sample::{
+    Chooser, Limit, Logprobs, Mode, Penalties, Sampling, TokenEngine, checkpoint_ends,
+};
 use serde_json::Value;
 
 use crate::{
@@ -75,10 +77,7 @@ impl Defaults {
             serde_json::from_str(&fs::read_to_string(folder.join(name)).ok()?).ok()
         };
         let generation = read("generation_config.json").unwrap_or(Value::Null);
-        let config = read("config.json").unwrap_or(Value::Null);
-        let ends = ends(&generation["eos_token_id"])
-            .or_else(|| ends(&config["eos_token_id"]))
-            .unwrap_or_default();
+        let ends = checkpoint_ends(folder).unwrap_or_default();
         #[expect(clippy::cast_possible_truncation, reason = "sampling settings in f32")]
         let float =
             |key: &str, default: f32| generation[key].as_f64().map_or(default, |x| x as f32);
@@ -123,23 +122,6 @@ impl Defaults {
             reply_from,
             drafts,
         }
-    }
-}
-
-fn ends(value: &Value) -> Option<Vec<u32>> {
-    match value {
-        Value::Number(n) => n
-            .as_u64()
-            .and_then(|n| u32::try_from(n).ok())
-            .map(|n| vec![n]),
-        Value::Array(items) => Some(
-            items
-                .iter()
-                .filter_map(Value::as_u64)
-                .filter_map(|n| u32::try_from(n).ok())
-                .collect(),
-        ),
-        _ => None,
     }
 }
 

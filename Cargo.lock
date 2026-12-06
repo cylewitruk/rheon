@@ -213,6 +213,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "chat"
+version = "0.1.0"
+dependencies = [
+ "rheon",
+ "serde_json",
+]
+
+[[package]]
 name = "clap"
 version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1066,6 +1074,7 @@ dependencies = [
  "rheon-arch-qwen4",
  "rheon-backend-cpu",
  "rheon-backend-metal",
+ "rheon-chat",
  "rheon-core",
  "rheon-decoder",
  "rheon-experts",
@@ -1082,9 +1091,11 @@ dependencies = [
  "rheon-plan",
  "rheon-predict",
  "rheon-quant-mlx",
+ "rheon-sample",
  "rheon-sched-single",
  "rheon-settings",
  "rheon-states",
+ "rheon-tokens",
  "rheon-transport",
  "rheon-transport-jaccl",
  "rheon-weights-safetensors",
@@ -1481,6 +1492,7 @@ version = "0.1.0"
 dependencies = [
  "rand_philox",
  "rheon-core",
+ "serde_json",
 ]
 
 [[package]]

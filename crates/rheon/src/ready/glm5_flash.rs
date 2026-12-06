@@ -300,7 +300,7 @@ fn lead_on<T: TensorSource>(
         links,
         Arc::clone(&host.store),
         guesses.clone(),
-        engine_settings(&settings.engine),
+        engine_settings(&settings.engine, folder.dir),
     )?;
     Ok(Lead {
         routing,
@@ -464,7 +464,7 @@ pub fn alone<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Re
         BTreeMap::<u16, Arc<Link>>::new(),
         Arc::clone(&host.store),
         guesses.clone(),
-        engine_settings(&settings.engine),
+        engine_settings(&settings.engine, folder.dir),
     )?;
     Ok(Single {
         routing,

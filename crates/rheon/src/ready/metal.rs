@@ -1,7 +1,11 @@
 //! What ready-made engines on Metal share: the settings of their engine, store of experts, guesses, link and host; the backend, the
 //! store and the guesser they make of them; and how a share of experts is spread.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
@@ -207,12 +211,13 @@ pub fn bytes(count: usize, unit: usize) -> Result<usize> {
         .ok_or_else(|| Error::InvalidConfig(format!("{count} of {unit} bytes")))
 }
 
-pub const fn engine_settings(settings: &EngineSettings) -> rheon_sched_single::Settings {
+/// The engine's settings: `settings`, eight saved points, and the end tokens of the checkpoint in `dir`.
+pub fn engine_settings(settings: &EngineSettings, dir: &Path) -> rheon_sched_single::Settings {
     rheon_sched_single::Settings {
         chunk: settings.chunk,
         picks_on_device: settings.picks_on_device,
         points: 8,
-        ends: None,
+        ends: rheon_sample::checkpoint_ends(dir),
     }
 }
 

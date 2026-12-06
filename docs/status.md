@@ -19,7 +19,7 @@ What runs today, the latest numbers, and what is being worked on. The [roadmap](
 | Experts read from disk on demand, with rules of what to keep and guesses ahead | Built; guesses on one host or two, each model's router ranking as its route does |
 | Two hosts: a routing rank and a serving rank, experts split by a placement | Built, over Thunderbolt, decoded rows' replies landing where the GPU reads them; more ranks emulated in tests |
 | The model's own guesses (an extra layer), checked in the step | Built, for GLM-5 and Qwen4 |
-| From text to text: prompt, choosing a token, stopping | Not yet: engines take and give token ids |
+| From text to text: prompt, choosing a token, stopping | Built ([plan 29](plans/29-text.md), steps 1 to 7): the authors' encodings and readers for GLM-5.3-Flash, Qwen3.5 and Qwen4, greedy or sampled choosing with penalties and tool-choice limits on the host, and a conversation runner; GLM-5.3-Flash and Qwen4 run conversations on their real checkpoints (`examples/chat`). Choosing on the device not yet |
 | Composed models, memory budgets, a typestate builder | In part: ready-made engines (`rheon::ready`) stand in for the builder |
 
 ## Latest numbers
@@ -60,7 +60,8 @@ tokens and more) haven't been measured.
 | [Qwen4](plans/28-qwen4.md) | Runs on its real checkpoint; next: tiled products for prompt speed, and a comparison with llama.cpp |
 | [Qwen3.5 with experts](plans/24-qwen35.md) | Runs made-up on the CPU and Metal; next: the real 35B, and the comparison with MLX on the same files |
 | [CUDA](plans/25-cuda.md) | Written and tested on the CPU's terms; its 87 device tests wait for a GPU |
-| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [text in, text out](plans/29-text.md), then [an OpenAI-compatible server](plans/30-server.md) and [agent benchmarks](plans/31-agent-benchmarks.md) |
+| [Text in, text out](plans/29-text.md) | Steps 1 to 7 done; next: choosing on the device (step 8), then [an OpenAI-compatible server](plans/30-server.md) |
+| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [an OpenAI-compatible server](plans/30-server.md) and [agent benchmarks](plans/31-agent-benchmarks.md) |
 
 ## Waiting for decisions
 

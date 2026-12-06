@@ -395,6 +395,29 @@ Outside crates, each where it is the format's own implementation or a pinned alg
 | 7 | GLM-5.3-Flash and Qwen4 on the ready-made engines | Prompt ids, parsed fields, why each reply ended, usage and reused counts on a tool follow-up and a new user turn |
 | 8 | Choosing on the device | The host's choices on the same scores and draws; measured |
 
+## Where it stands
+
+Steps 1 to 7 are done; step 8 is next.
+
+- **Fixtures** (steps 1 to 4): every conversation of `rheon-chat`'s `conversations.json` renders and encodes to the authors' ids in all
+  three families (transformers 5.26.0 for the templates and Qwen3.5's reader; the checkpoint's own code for Qwen4), and the replies
+  read as the authors' readers read them. Two differences are on purpose and recorded in the tests: rheon joins a reply's content
+  regions, where Qwen4's reader keeps the first and transformers' Qwen3.5 reader the last. Qwen3.5's template has no developer role, so
+  rheon renders a developer message as a system one there. Tests that need a checkpoint's tokenizer are ignored where it isn't in the
+  Hugging Face cache.
+- **Choosing** (steps 5 and 6): the arithmetic on fixed vectors, Philox's published vectors, the portable `exp` within one ulp; through
+  the engine on a made-up GLM-5: the same seed gives the same ids across cuts, resumes and a model that guesses ahead; a changed seed, a
+  device-greedy pick, log probabilities, a second choice, a penalized request and an accepted guess each choose again as a fresh
+  engine does. The runner's stopping, precedence and tool choices are tested on a made-up format with an engine that follows a script.
+  Ready-made engines take their end tokens from the checkpoint's `generation_config.json`.
+- **Real checkpoints** (step 7), `examples/chat`, greedy, a tool offered, a reply of at most 256 tokens, three turns (the call, its
+  result, a new user turn):
+
+  | Model and host | Turn 1 | Turn 2 | Turn 3 |
+  | ---- | ---- | ---- | ---- |
+  | Qwen4-35B-A3B, 4-bit experts held, on an Apple silicon host (64 GB) | 214 prompt ids, a call `get_weather {"city": "Paris"}`, ended by `<\|im_end\|>` | 258 of 284 prompt ids reused, an answer | 364 of 388 reused, an answer |
+  | GLM-5.3-Flash, 4 bits, experts read from disk, on an Apple silicon host (48 GB) | 199 prompt ids, a call `get_weather {"city": "Paris", "unit": "c"}`, ended by `<\|observation\|>` | 280 of 298 reused, an answer, ended by `<\|user\|>` | 346 of 362 reused, an answer |
+
 ## Not in this plan
 
 The HTTP server ([plan 30](30-server.md)); several conversations at once ([helpers](09-helpers.md)); constrained decoding (grammars,
