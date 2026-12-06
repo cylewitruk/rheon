@@ -1,0 +1,70 @@
+# Model families
+
+rheon is for language models of *any* family: DeepSeek, Gemma, GLM, gpt-oss, Kimi, Llama, Mamba, MiniMax, Mistral, Nemotron, Qwen
+and those that come next. Four run today: GLM-5 and Qwen4 on real checkpoints, Qwen3.5 with experts and Llama made-up (see
+[status](../status.md)).
+
+The models built first make it easy to take their habits for rules. This page is the reminder.
+
+## Rules
+
+1. **Core, plans and backends know no family.** Names, constants, orders and roundings of a model come from its `arch-*` crate, as
+   values.
+2. **Layers are named for what they do,** not for the model that has them.
+3. **One model's finding is a finding about that model** until another family shows it, too.
+4. **A change that sets a shared contract** (in core, plans or `layers-*`) **is held against three unlike families** in its design:
+   which would fit, which wouldn't, and why that is all right. Pick them from different rows below, for example Llama (plain), Gemma
+   (unusual norms and inputs) and Mamba (no attention).
+
+## What families need
+
+[Ready-made parts](ready-made.md) lists the same by slot, with the types. Names are examples, from the public code; variants of a
+family differ. "All backends" is CPU, Metal and CUDA.
+
+| Need | For example | In rheon |
+| ---- | ---- | ---- |
+| **Reading the past** | | |
+| Attention with shared key heads, and positions by rotation | Gemma, gpt-oss, Llama, MiniMax, Mistral, Nemotron, Qwen | Built, all backends. Llama, Qwen3.5, Qwen4 |
+| A learned score beside those of the keys (a sink) | gpt-oss | Built, all backends. No model uses it |
+| A cache that several layers share | Gemma 3n | Built: a state has one layer that writes it and any that read it. No model does it |
+| Norms of queries and keys | Gemma 3, MiniMax-M2, Qwen3 | Built (RMS per head). Qwen3.5, Qwen4 |
+| A window that slides, in some layers | Gemma 3, gpt-oss | Built, all backends. No model uses it |
+| Latent attention | DeepSeek-V3, GLM-5, Kimi K2 | Built, without positions, all backends. GLM-5 |
+| Attention to keys that an index chooses | DeepSeek-V3.2, GLM-5, Mistral Large 4, MiniMax-M3 | Two kinds: GLM-5's pooled blocks (all backends), Qwen4's mean keys of blocks (CPU, Metal) |
+| Recurrent layers: selective scans | Mamba, Mamba 2, Nemotron-H | Not built |
+| Recurrent layers: others | GLM-5, Kimi Linear, Qwen3-Next, MiniMax-01 | Delta (GLM-5) and gated delta (Qwen3.5, Qwen4), all backends |
+| **Layers** | | |
+| Attention, then feed-forward | Most | Built |
+| One part per layer | Mamba, Nemotron-H | Built: a decoder's layout is a list of parts. No model does it |
+| Attention and a recurrent part side by side | Falcon-H1 | Not built: a layout has no place for parts side by side |
+| A norm before *and* after a part | Gemma 2 and 3 | Not built: a residual has one norm, before |
+| One stream | Most | Built, all backends |
+| Several streams | DeepSeek-V4, GLM-5, Qwen4 | Built: GLM-5's hyper-connections (all backends), Qwen4's gated streams (CPU, Metal) |
+| **Feed-forward and experts** | | |
+| Gated, SiLU | Most | Built, all backends |
+| Gated, GELU | Gemma | Not built |
+| No gate, squared ReLU | Nemotron | Not built as a ready-made kind; can be written as an expert in steps |
+| Experts picked by softmax of all scores | Mixtral, Qwen3 | Built. Qwen3.5, Qwen4 |
+| Experts picked by score, then softmax of the picks | gpt-oss | Built. No model uses it |
+| Experts picked by the token itself | DeepSeek-V4 | Built. No model uses it |
+| Experts picked by sigmoid | DeepSeek-V3, GLM-5, MiniMax-M2 | Built, all backends. GLM-5 |
+| Shared experts | DeepSeek, GLM-5, Kimi, Qwen | Built, plain (GLM-5) and gated (Qwen3.5, Qwen4) |
+| **Around the layers** | | |
+| Embeddings that are also the head | Gemma, small Llama and Qwen | Built |
+| Scaled embeddings, squashed scores | Gemma | Not built |
+| Inputs that go to every layer | Gemma 3n, Gemma 4 | Not built |
+| Embeddings of a row's last tokens (n-grams) | Qwen4 | Built (CPU, Metal) |
+| An extra layer that guesses the next token | DeepSeek-V3, GLM-5, Qwen4 | Built. GLM-5, Qwen4 |
+| Biases in products | gpt-oss | Built |
+| Other norms | gpt-oss, Nemotron | Not built |
+
+## Where we lean towards the first models
+
+| Lean | What would fix it |
+| ---- | ---- |
+| A store's slots have the size of its largest record | Slots sized per record, when one model mixes experts of different sizes |
+| Metal runs only SwiGLU experts | Metal's steps for experts written in steps, as the CPU and CUDA have |
+| Latent attention has no positions, and isn't a choice of `Attention` | Latent keys as a `Keys` choice, with a rotated part |
+| A residual has one norm, before | A second, optional one, with the first model that has it |
+| Guessing experts ahead reads sigmoid routers only | Guesses through the model's own route |
+| GLM-5 is an architecture of its own, not a `Decoder` | Its latent attention and hyper-connections as decoder choices |

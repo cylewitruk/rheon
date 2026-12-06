@@ -27,7 +27,7 @@ A **case** is the input. A **capture** is what the engine that is compared with 
 | Part | Why |
 | ---- | ---- |
 | Which weights and config (names, sizes, SHA-256) | Another checkpoint is refused |
-| The engine's revision, settings and arithmetic, the kind of GPU, and for other engines the [product limits](../design.md#product-arithmetic) they used | Bytes are only promised for those |
+| The engine's revision, settings and arithmetic, the kind of GPU, and for other engines the [product limits](../design/backends.md#product-arithmetic) they used | Bytes are only promised for those |
 | The **given** steps: prompt tokens with their chunk sizes, drafts, checkpoints, restores, forks | A run can be repeated. In Replay, chunk sizes also decide the last bits |
 | Which rows the head scored, and in what groups | Scoring all rows instead of the last is another computation |
 | The **expected** results: each picked token, how many drafts were accepted, the correction token, the end | The engine has to find these itself. They are never fed in, or a broken check would go unseen |

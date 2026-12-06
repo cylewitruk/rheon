@@ -4,7 +4,7 @@ Step 2 of the [roadmap](../roadmap.md). Today a test drives each step by hand. T
 
 It is the simple, correct baseline: one conversation, one host, experts loaded when asked for. Speed comes later.
 
-**Needs first:** pieces 6 to 8 of the [build order](../design.md#build-order).
+**Needs first:** rows kept in place and a small whole model on Metal (both built), and fast execution within a prompt chunk.
 
 ## What it does
 

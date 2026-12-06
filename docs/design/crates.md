@@ -1,0 +1,97 @@
+# Crates
+
+## Crate layout
+
+All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-exports them behind cargo features (`metal`,
+`glm5`, `moe`, …), and its `ready*` features add the ready-made engines.
+
+| Layer | Crates | Notes |
+| ---- | ---- | ---- |
+| Core | `core` (dtypes, tensors, errors, the step IR and its values, backend, store, sequence, architecture and capability traits), `plan` (plan passes) | No op families and no heavy dependencies. The IR lives in core because `Architecture::plan` returns it |
+| Backends | `backend-cpu` (reference and tests), `backend-metal` (objc2-metal, vendored MLX kernels plus rheon's own; see [Backends](backends.md)), `backend-cuda` (cudarc; not yet run on a GPU), `queue` (what GPU queues share apart from encoding) | No `backend-mlx`: MLX's runtime stays out of rheon |
+| Formats | `quant-mlx` (MLX affine quantization), `weights-safetensors` (read, or memory-mapped with memmap2) | |
+| Layers | `layers-base`, `layers-embed`, `layers-attn`, `layers-ssm`, `layers-ffn`, `layers-moe`, `layers-residual` | Op-family traits and their default compositions. See [Layer families](#layer-families) |
+| Composed models | `states` (what a layer keeps of a sequence), `mixers` (what reads the past), `decoder` (a model made of parts) | Parts over the op families. See [Ready-made parts](ready-made.md) |
+| Architectures | `arch-glm5`, `arch-llama`, `arch-qwen35`, `arch-qwen4` | One per model family |
+| Experts | `experts` (stores, readers, keep rules, stacked records; the store trait, `Slot` and `Lease` are in core), `experts-ssd` (reads records from a checkpoint's files, past the system cache on macOS, from one or more copies), `predict` (guesses of later layers' experts) | See [Experts](experts.md) |
+| Cluster | `transport` (link traits), `transport-jaccl` (over `jaccl-rs`), `transport-inproc` (both ends in one process, for tests), `parallel-expert` | Parallelism crates are plan passes. See [Cluster](cluster.md) |
+| Scheduling | `sched-single` (one conversation on one host: the plain engine) | |
+| Support | `settings` (layered settings, read strictly), `bench` (times, checks and compares parts of models) | |
+| Facade | `rheon` | Cargo features, and the ready-made engines in `rheon::ready` |
+
+`examples/glm5-flash` and `examples/qwen4` are workspace members that run the ready-made engines.
+`examples/foreign-expert`, outside the workspace, is a crate that brings its own expert and its own way to pick.
+
+Planned, not built: more formats (GGUF, NVFP4, repacked expert records), a `Topology`, a TCP transport, data,
+pipeline and tensor parallelism, paged and quantized KV caches, batching, durable checkpoints, memory budgets, an
+observer crate, conformance fixtures, serving, Python bindings and a `dyn` adapter.
+
+## Layer and model crates
+
+A new model is a new `arch-*` crate, or a composition of ready-made parts, plus any layer that doesn't exist yet. Core
+doesn't change for it unless the model needs a new block in the plan ([Execution](execution.md)).
+
+| Crate | Holds | Depends on |
+| ---- | ---- | ---- |
+| `core` | What every engine needs: backends, buffers and completions, the plan and its values (`Routing`, `Picks`, `CombineOrder`), leases and stores, sequence state, `Architecture` | nothing in rheon |
+| `layers-*` | Op-family traits (with `Backend` as supertrait), their default compositions, and the weight, state and shape descriptions they take. No kernels, no model names | `core`, and other `layers-*` for a family that spans them, without cycles |
+| `states`, `mixers`, `decoder` | Parts a model is composed of, generic over backend and format, built from op families | `core`, `layers-*`, each other |
+| `backend-*` | Kernels: an implementation of each family it supports, for each format it supports | `core`, `queue`; each `layers-*` and `quant-mlx` behind a cargo feature |
+| `arch-*` | One model family: config, weight names, layer order, sequence state, lowering of its own blocks, and its arithmetic contract | `core`, `layers-*`, the composed-model crates, `experts` for stacked records, another `arch-*` it extends. Never a backend or a concrete format |
+| Passes (`parallel-*`) | A rewrite of the plan and the lowering of the blocks it inserts | `core`, `plan`, the `layers-*` whose families it calls, `transport` |
+
+- **A backend opts in per family and format.** `backend-metal` implements `layers-moe`'s traits for `Affine` when both
+  its `moe` and `quant-mlx` features are on. A model's impl names the families it needs as bounds, so a missing one is a
+  compile error.
+- **A backend never names a model.** A fused kernel that one model needs is an override of a family's default method.
+  If it spans families, the composite trait lives in one of their `layers-*` crates, with a default built from the
+  parts.
+- **The model carries its experts.** `Architecture::Experts` says what an expert is, how its matrices are stored and
+  how it is run (`Experts::By`, which must implement `RunsExperts<B, X>`). A pass has no experts of its own:
+  registering it with a model builds its lowerer for `A::Experts`, and the lowerer must say that it takes them
+  (`Takes<X>`), so the two can't disagree, even on a backend that supports several formats. Settings come with the
+  expert catalog, so there is one copy.
+- **Exactness is claimed by the model.** Each `layers-*` family has an exact form (`ExactLinear`, `ExactMoe`,
+  `ExactResidual`, …): a marker that the implementation is deterministic and independent of batch width. A model's
+  crate implements `ExactOn<B>` where `B` and its parts have those (`arch-glm5` does). Neither the backend nor the
+  layer crate names the model, and Rust's orphan rules allow it. Fixtures still prove it.
+- **Model-specific arithmetic is a value.** Where orders or roundings differ between models, the family takes them as
+  a value (as `CombineOrder` and each family's arithmetic settings do), and the model supplies it.
+- **Values stay in core.** `Routing`, `Picks` and `CombineOrder` are what plan stages pass to each other; the families
+  that use them (`MoeExperts`, `MoeCombine`, `MoeBlock`) are in `layers-moe`.
+- **The MoE family handles many rows.** A route is a list of rows, each with its own picks, and `Picks` names them by
+  row and position. `MoeExperts` takes, per expert, its lease and the picks it serves (an expert may serve several
+  rows). Every `MoeBlock`, fused or not, starts with `check_block`: one input and output row per route row, and each
+  pick served once by the expert the route names. `Picks` carries the route's row count, so a pass that splits the
+  block checks its input rows too.
+
+## Layer families
+
+**Element types.** `T` is the activation type: `bf16` or `f32`. `T(…)` marks a rounding to it, part of the family's
+contract; everything else is `f32`. A matrix product accumulates in `f32` and rounds each output once. The CPU backend
+implements both types with the same rounding points (its `Attend` accumulates softmax and weighted values in `f64`; latent attention accumulates in `f32`), but doesn't
+copy a GPU kernel's reduction order or its `exp`,
+which aren't portable, so it matches a GPU within per-op tolerances ([Numbers](numbers.md)). Bit equality is proven
+between a backend and its reference on the same device.
+
+**Contracts live with the code.** Each family's rustdoc states its arithmetic: where it rounds, the order of its sums,
+and where the *Native* and *Replay* profiles differ ([Numbers](numbers.md)). This document lists the families.
+
+| Crate | Families | Notes |
+| ---- | ---- | ---- |
+| `layers-base` | `Linear<Q>`, `BiasedLinear<Q>`, `Embedding<Q>`, `RmsNorm`, `RmsNormOnce`, `Add`, `Elementwise`, `CopyRows`, `BestTokens`, `DecideTokens` | `Linear<Q>::matrix` prepares a backend `Matrix` from a format's tensors; products take each row on its own ([Backends](backends.md)) |
+| `layers-embed` | `NGramIds`, `StreamGate` | Embeddings beside a token's own: hashed n-gram ids of a row's last tokens, a gate per stream |
+| `layers-attn` | `Attend<S>` over key sources (`All`, `Window`, `Chunk`) with a combine (`Softmax`, `Sink`), `AttendPicked`, `Rotate`, `LatentAttention<Q>` (MLA, dense or sparse), `PoolKeys` and `PickBlocks` (its pooled index) | Keys are read as row ranges of a cache (`CacheRows`), oldest first |
+| `layers-ssm` | `DeltaAttention<Q>` (KDA), `GatedDelta<Q>`, `ShortConv` | Recurrent state per sequence, starting at zero |
+| `layers-ffn` | `FeedForward<Q>`, `SwigluActivation` | SwiGLU with an optional limit; dense layers and shared experts |
+| `layers-moe` | `MoeRouter`, `MoeExperts<K, Q>`, `MoeCombine`, `MoeBlock<K, Q>`, `MoeRouted`, `MoeEarly`, `RouteSteps`, `ExpertSteps<Q>` | How a model routes is a type of its own (`Routes<B>`): a fused router kernel (`Fused`), or exchangeable parts (`Parted<Score, Pick, Weigh>`, `Packed`). What runs a model's experts is `RunsExperts<B, X>` |
+| `layers-residual` | `Residual<K>` for `K` = `Plain`, `HyperConnections` or `GatedStreams` | `start`, `enter`, `exit`, `step` (fused `exit` then `enter`, same bits) and `merge`. The streams are one activation value, whatever their count |
+| `mixers` | `Mixer<B, Q>`: `Attention<K, A, C, N, R>` from choices of keys, sources, combine, head norms and rotation; `Indexed`; `GatedDelta` | Parts, not backend families: built from the families above. `Either` and `Same` put two kinds in one model |
+
+Each family that a model can run exactly has an `Exact*` marker beside it.
+
+**Quantized weights.** `Linear<Affine>` uses the same `Matrix` type as `Dense`, so a family built from matrices has one
+implementation, generic over `Q`, and a checkpoint may mix the two. Quantized values stay packed in memory. `Affine`
+reads a config's quantization block: a default of bits and group size, per-matrix entries, and `false` for a matrix
+left unquantized. Modes and widths the format doesn't read are errors that name the entry. Resolving a matrix checks
+its tensors' descriptors and reads no values.

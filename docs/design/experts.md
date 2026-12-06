@@ -1,0 +1,114 @@
+# Experts
+
+## Catalog and records
+
+An expert is one record, so a lease is one buffer (`rheon_core::records`):
+
+- **Layouts.** A format's layout describes how a matrix is stored, without data (an element type, or bits, group size and the
+  scales' type), and lists its tensors. A `RecordLayout` is a list of matrices; a record holds all their tensors in order, with the
+  checkpoint's bytes unchanged, each starting at a multiple of 16 bytes, its ranges computed with checked arithmetic. Core doesn't
+  know what the matrices mean: the expert kind does (a SwiGLU reads gate, up and down).
+- **Catalog.** An `ExpertCatalog` holds, per layer, its experts' settings and each expert's layout and tensor names. It is built from
+  tensor descriptors alone, before any store or model exists, and refuses an expert whose matrices don't have the kind's shapes.
+  Experts of one layer may be stored differently.
+- **One catalog.** The store's reader, the model and expert parallelism share one catalog: the model exposes it
+  (`Architecture::experts`), passes receive it, and the families find each expert's layout by its lease's whole key, so a lease of
+  another layer is refused.
+
+Prediction is pluggable, not foundational: on one masked trace, perfect and timely guesses of the next layer's experts would have
+saved at most about 17% of decode in the reference prototype.
+
+## Expert slots and leases
+
+The slot-lifetime rule, enforced by ownership (`rheon_core::experts`):
+
+- **Slot.** Holds one expert's buffer, which it allocates itself, so no writer to it exists outside the slot. A store
+  keeps exactly one `Arc<Slot>` per slot; every fill and lease holds another. `Slot::assign` needs the store's `Arc` to
+  be the only one and the buffer not to be `in_use`, so a slot is never reassigned while a load still writes it or any
+  reader, including a command whose lease has since been dropped, still uses it. A late write can't land in a newer
+  expert.
+- **Fill.** `Slot::assign` returns the in-flight load (`Fill`): the only write access to the slot. It creates the
+  load's completion itself, so readers always wait on the load that writes the slot. Finishing resolves it; dropping it
+  unfinished fails the load with `Error::Abandoned`.
+- **In flight is not resident.** A lookup that finds a slot loading gets a lease that waits on the load; it isn't a
+  hit. A slot counts as resident only once its load has succeeded (`Slot::status`: free, loading, resident, failed). A
+  failed load serves no one (`Slot::serving` skips it), so the next request starts a new load, while leases already
+  taken observe the failure.
+- **Lease.** `ExpertStore::request` returns leases pinned from the moment of the request, so picks in one request each
+  get their own slot and nothing goes stale between request and use. The buffer is exposed read-only. Backends offer
+  no public way to clone buffer handles (a compile-fail doctest checks the CPU `Buffer`), and ops take outputs as
+  `&mut`, so a leased buffer is never an output.
+- **Retention.** Dropping an unsubmitted lease unpins the slot. Submitted work moves its leases into the batch (into an
+  op, or `Batch::retain`), which drops them after its last command, before its completion resolves.
+- **Failed reads.** Each lease carries its load's completion. A failed read fails every batch that waits on it, and
+  those batches still release their leases.
+- **Memory reuse.** The `in_use` rule binds every owner that recycles memory: expert slots and the states' memories.
+  GPU backends track in-flight uses per buffer and clear them when the device has finished.
+
+## Expert stores
+
+The store contract is portable: a lease gives the backend a readable expert buffer, however it got there. Stores are
+type parameters of the engine (`rheon-experts`):
+
+| Store or reader | What it does |
+| ---- | ---- |
+| `Resident` | Every expert loaded once, and kept |
+| `OnDemand<B, R, K>` | A fixed number of slots, loaded when asked for, with rule `K` for what stays |
+| `Reader` | Where records come from: `SourceReader` over any `TensorSource` (which may be a mapped checkpoint), `MemoryReader` |
+| `Disks` (`rheon-experts-ssd`) | Reads records straight from a checkpoint's files (past the system's cache on macOS), from one copy or several |
+| `Hosted<R>` | A host-memory tier between a device store and a reader from disk, for devices with memory of their own |
+| `Stacked` | Experts whose tensors are slices of stacked tensors |
+
+Rules of what to keep (`Keep`) change how often experts are read, never an answer: `Recent` (least recently used),
+`Faded` (uses that fade, by two half-lives) and `Popular` (keeps the most-used group, chosen anew now and then, its
+memory optionally kept ready for the GPU).
+
+## Expert streaming
+
+- **Records stay in the checkpoint.** `Disks` finds each expert's tensors once from the shards' headers and checks them
+  against the catalog; there is no repacked format.
+- **Direct reads.** `pread` past the system's cache (`F_NOCACHE`, requested on macOS only; elsewhere reads go through the system's cache) from a pool of reader threads (`OnDemand::with_workers`), straight
+  into slots. On unified memory a slot is GPU-visible, so a refill needs no copy. Metal's I/O queue was dropped:
+  scattered reads were slower, and errors were missed.
+- **Mapped files or direct reads.** Direct reads for streamed experts; mapping suits start-up and models that fit in
+  memory. The store knows the current picks, the guesses and what should stay; the OS knows none of that. A mapped copy
+  can leave a second copy in the file cache, a page that isn't in memory stalls whoever touches it, and a failed page
+  read can end the process (`SIGBUS`), while a failed direct read fails only its load.
+- **Priorities.** Demand reads go before guesses (`Priority::Demand`, `Priority::Prefetch`), a request for a loading
+  expert waits on that load, and `with_guessing` caps the threads that read guesses.
+- **Several copies.** Each read goes to the copy with the fewest reads under way, so copies on other disks add their
+  speed.
+- **Guesses.** `rheon-predict`'s `Lookahead` runs later layers' routers on the rows an earlier layer's router saw, and
+  asks the store for their experts as guesses, held until their layer asks. A lowering feeds it through `Guesses`.
+  It runs on the routing rank and on serving ranks.
+- **Expert masks** (from pruning) aren't built. When they are, a mask removes experts from routing and storage,
+  composes with any store, and outputs are compared against a reference run with the same mask.
+
+## Why: measured
+
+GLM-5.3-Flash in 4 bits (169 GB) decoding on two Apple silicon hosts linked by Thunderbolt, each reading its experts
+from its own SSD, greedy, in ms a token, unless noted.
+
+| Decision | Effect |
+| ---- | ---- |
+| Rules that count a prompt's rows (`Keep::used_by`), with other weights | 190 to 171 after a 1,973-token prompt; about 150 to 144 after 283 |
+| Uses that fade (`Faded`) | 5 to 12% fewer loads in most replayed recordings, 1% more in one |
+| Guesses with the next layers' routers | 163–167 to 152–153 |
+| Reads in pieces of 512 KB to 1 MB, the most urgent first (`with_pieces`) | 126 to 112–115; 256 KB is slower than whole tensors |
+| A copy on a serving host's second disk, read from whichever is less busy | 115.5–116.0 to 109.6–111.8 |
+| Each row of a check gets its own guesses, four layers ahead (8, 6, 4, 2 experts) | 109.4–109.5 to 106.1–108.1, the same text |
+| Starting with the experts already loaded (`MoeEarly`) | 8 layers on one GPU: 24 to 27% less time, and the same with none loaded |
+| What each piece is worth, one off at a time | All on 104.4–107.1, all off 177–183. GPU kept awake +45, router guesses +21, the model's own guesses +12, second disk +8, pieces +6, each row's guesses +4 |
+| 24 prompts of other kinds, all on against all off | 104.3 ± 6.1 against 219.3 ± 8.4 (2.12×; short prompts 2.18×), the same text in every pair; 2.71 against 2.37 J a token |
+
+How often a later layer's router, on an earlier layer's rows, names a row's 8 experts of 288: 70.6, 61.2, 55.3 and
+50.6% at 1 to 4 layers ahead after a short prompt; 67.2 down to 46.0% after a long one. That bounds how far ahead
+guessing pays.
+
+Tried and not kept:
+
+| What | Why |
+| ---- | ---- |
+| A cache rule learned from how often experts came back | Little gain, and worse at first |
+| Running loaded experts first, in load order | Answers would depend on timing |
+| Guessing the draft layer's experts; weighting particular layers more in the cache; a serving rank running a share of the routing rank's experts; reading the soonest-needed guess first (`with_soonest`, off by default) | No faster, or slower |

@@ -2,7 +2,7 @@
 
 rheon's backend contracts are implemented by the CPU and by Metal, on memory that the host and the GPU share. A GPU with memory of its
 own is untested, so nothing yet shows which contracts are portable and which are shaped by shared memory. This plan builds
-`rheon-backend-cuda` (listed under Phase 6 in the [design](../design.md#phases)) mainly to test those contracts, and then as a second
+`rheon-backend-cuda` (listed under Phase 6 in the [design](../roadmap.md)) mainly to test those contracts, and then as a second
 place to measure rheon's speed.
 
 ## What is right
@@ -30,7 +30,7 @@ Each contract below either holds on CUDA unchanged or gets a change in core, rev
 | `keep_ready` (a residency hint) | Residency sets | Nothing (device memory is resident) | Holds as a no-op |
 | `row_align`, `alloc_after`, `freeze`, `move_rows` (rows in place, [plan 22](22-rows-in-place.md)) | Views of one buffer, appended behind each other | First the same, views of one allocation; reserved address ranges with memory mapped in as they grow only if growth needs it | Should hold. A row's alignment stays apart from the driver's mapping granularity |
 | Completions and waits | Host waits by a worker per queue; GPU-side events later | Submission gated on success first, as on Metal | Holds. A device-side wait only orders work: a ready flag can release a kernel after a failed transfer. Device waits come later, with a failure word, producers that progress on their own, and a device error that resolves every waiter |
-| Expert slots that the GPU reads without a copy ([Expert streaming](../design.md#expert-streaming)) | Disk reads land in GPU-visible memory | Host RAM is a separate place, between the device and the disk | Changes: see [Memory](#memory) |
+| Expert slots that the GPU reads without a copy ([Expert streaming](../design/experts.md#expert-streaming)) | Disk reads land in GPU-visible memory | Host RAM is a separate place, between the device and the disk | Changes: see [Memory](#memory) |
 | Memory budgets | The ready configuration divides a host's slot budget by the record size; `Placement` holds ranks, not budgets | A device budget and a host budget per host | Changes: budgets per memory, a shared memory counted once |
 | Clock management (`awake`) | Keeps the GPU's clocks up | Unmeasured | Stays inside each backend |
 
@@ -48,7 +48,7 @@ Anything else that turns out to assume shared memory or Metal is recorded here a
   is a later, measured option.
 - **Buffers.** Device memory, zeroed when allocated (`alloc_unset` doesn't zero). The host never addresses it. Host reads and writes go
   through pinned staging buffers. `in_use` (also for buffers that recorded commands hold) and the access rules are Metal's (piece 1 of
-  the [Metal backend](../design.md#piece-1-device-and-queues)): a host write waits for no other user, and a host read for no writer.
+  the [Metal backend](../design/backends.md)): a host write waits for no other user, and a host read for no writer.
 - **Queues and batches.** A queue is a stream and a worker thread. A batch records commands (kernel, arguments, grid, which buffers it
   writes) and encodes nothing until it runs. The worker splits a batch at its waits and skips waiting on what has already succeeded,
   as on Metal; `atomically` takes back nested recordings. Completions come from `rheon_core::host`. A command that can reject values

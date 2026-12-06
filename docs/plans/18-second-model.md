@@ -158,7 +158,7 @@ A preset follows its config. It has no choice of its own where the config has on
 
 ## Ready-made mixers
 
-The mixers of the [catalog of ready-made parts](../ready-made.md), which has the other slots too. This plan makes these ready: full, sliding and chunked attention; shared, grouped, latent and recurrent states; rotation, plain and Llama 3's, and none; three kinds of norms; tied ends; and GLM-5's two mixers, as parts.
+The mixers of the [catalog of ready-made parts](../design/ready-made.md), which has the other slots too. This plan makes these ready: full, sliding and chunked attention; shared, grouped, latent and recurrent states; rotation, plain and Llama 3's, and none; three kinds of norms; tied ends; and GLM-5's two mixers, as parts.
 
 | Name | Is | Found in | When |
 | ---- | ---- | ---- | ---- |
@@ -172,7 +172,7 @@ The mixers of the [catalog of ready-made parts](../ready-made.md), which has the
 
 ### Sparse is one architecture
 
-The authors' code says so: GLM-5's index is a subclass of DeepSeek-V3.2's. An index scores candidates for a row and picks some of them. Then attention reads those. Families differ in [how it decides](../ready-made.md#reading-the-past):
+The authors' code says so: GLM-5's index is a subclass of DeepSeek-V3.2's. An index scores candidates for a row and picks some of them. Then attention reads those. Families differ in [how it decides](../design/ready-made.md#reading-the-past):
 
 ```rust
 /// Chooses what a row reads. Its parts are tied together by their types.

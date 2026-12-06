@@ -137,7 +137,7 @@ Replays are checked against live runs before they decide anything. Rules are tun
 A large chunk may use most experts of a layer. How many is measured. If it is most, reading the next layer's early is mostly right. It is still a guess, as that layer hasn't picked yet. So:
 
 - Each host reads ahead only what it owns, into slots that are free.
-- The current layer's [waves](../design.md#piece-8-prompt-chunks) come first. Without spare slots, nothing is read ahead.
+- The current layer's [waves](../design/backends.md) come first. Without spare slots, nothing is read ahead.
 - The [limit on what prompts may replace](04-turns-and-prefixes.md#short-follow-ups-11) holds.
 - If the read fails and nobody asks for that expert, nothing happens.
 
