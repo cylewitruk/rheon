@@ -291,6 +291,20 @@ stand-ins in place of the hello), every run with the reference's 128 tokens, the
 
 The first run read from cold caches. The hello adds about 0.8 s to the lead's start; a token takes as long as before.
 
+**The first step after a prompt, measured.** An earlier note said it took about 0.8 s against 0.15 s for the others. On both hosts
+with part b's build and the reference's settings, the prompt of 283 tokens, two runs (the example now prints each call's time,
+`calls_ms`):
+
+| Run | Prompt, s | First round, ms | Next four, ms | Rounds after 20, median ms | ms a token after 8 |
+| ---- | ---- | ---- | ---- | ---- | ---- |
+| 1 | 13.7 | 305 | 250, 245, 220, 223 | 182 | 106.9 |
+| 2 | 14.1 | 485 | 254, 244, 227, 221 | 182 | 106.5 |
+
+The first token comes from the prompt; the first call only hands it over (0 ms). The first round costs about 60 to 240 ms more than
+the next: a cold start, with nothing guessed or loaded before it. Building kernels isn't the cause: 33 built during the prompt took
+11 to 21 ms in all. Qwen4 shows no such step. The time to the first token is the prompt's, about 14 s for 283 tokens; that is
+its own item.
+
 **Meanwhile, in the trial:** asking for the lead's own experts at the split instead of at their own block can save at most what
 passes between the two: 0.6 ms a token, measured. Not tried.
 

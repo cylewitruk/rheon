@@ -52,7 +52,7 @@ tokens and more) haven't been measured.
 | | What |
 | ---- | ---- |
 | [Guessing ahead](plans/07-guessing-ahead.md) | Built and measured on GLM-5.3; next: loading what the guesses name sooner, and enabling the existing device decision in the plain scheduler |
-| [From the trial into rheon](plans/23-from-the-trial.md) | Ready-made engines give the trial program's tokens at its speed; next: the split without copies, and why the first step after a prompt is slow |
+| [From the trial into rheon](plans/23-from-the-trial.md) | Ready-made engines give the trial program's tokens at its speed; the first step after a prompt costs one cold round (about 60 to 240 ms more than the next); next: the split without copies |
 | [Qwen4](plans/28-qwen4.md) | Runs on its real checkpoint; next: tiled products for prompt speed, and a comparison with llama.cpp |
 | [Qwen3.5 with experts](plans/24-qwen35.md) | Runs made-up on the CPU and Metal; next: the real 35B, and the comparison with MLX on the same files |
 | [CUDA](plans/25-cuda.md) | Written and tested on the CPU's terms; its 87 device tests wait for a GPU |
