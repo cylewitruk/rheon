@@ -1,0 +1,223 @@
+//! Messages without copies on the small channel, over jaccl-rs's in-process transport, in the CPU backend's pinned memory.
+
+#![cfg(feature = "fake")]
+
+use std::{
+    sync::{Arc, atomic::Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+use jaccl_rs::fake::FakeLink;
+use rheon_backend_cpu::Backend;
+use rheon_core::{Landed, Pins as _};
+use rheon_transport::{
+    Lands as _, Lengths, Request as _, Requests as _, Serves as _, ServesInPlace as _,
+};
+use rheon_transport_jaccl::{Landing, Link, ReplyHold, Slots, Zero, in_process_zero_copy};
+
+/// Slots of a frame both ways on the small channel, of two on the large one.
+const SLOTS: Slots = Slots {
+    large: 2,
+    small: Some([1, 1]),
+};
+
+type Asking = Link<FakeLink, Zero<Backend, FakeLink>>;
+type Placed = Landed<Backend, Arc<ReplyHold<FakeLink>>>;
+
+fn until() -> Option<Instant> {
+    Instant::now().checked_add(Duration::from_secs(10))
+}
+
+/// A request of `n`, 16 bytes.
+fn request(n: u8) -> Vec<u8> {
+    (0..16).map(|i| n.wrapping_add(i)).collect()
+}
+
+/// Its reply: its bytes twice.
+fn reply(request: &[u8]) -> Vec<u8> {
+    [request, request].concat()
+}
+
+const LENGTHS: Lengths = Lengths {
+    request: 16,
+    reply: 32,
+    value: 4,
+};
+
+/// A request of `n` sent so that its reply lands, if it can.
+fn land(asks: &Asking, n: u8) -> Option<(Landing<FakeLink, Backend>, Placed)> {
+    let pack = |into: &mut [u8]| {
+        into.copy_from_slice(&request(n));
+        Ok(())
+    };
+    asks.submit_landing(u64::from(n), LENGTHS, pack, until())
+        .unwrap()
+}
+
+/// The reply that `placed` holds, where its place says.
+fn landed(placed: &Placed) -> Vec<u8> {
+    let index = u32::from_ne_bytes(placed.place().to_bytes()[..4].try_into().unwrap()) as usize;
+    // SAFETY: the hold keeps the reply there, and nothing writes it, while `placed` lives.
+    let there = unsafe { Backend::part(placed.arena(), index * 4..index * 4 + 32, ()) }.unwrap();
+    there.to_bytes()
+}
+
+/// Answers each request with `reply` until the end that asks stops, reading each where it landed; how many were.
+fn serve(serves: Asking) -> thread::JoinHandle<u64> {
+    thread::spawn(move || {
+        while let Some(request) = serves.next(until()).unwrap() {
+            // Those copied on the large channel didn't land.
+            let rows = serves.in_place(&request, 0..16);
+            if let Some(rows) = &rows {
+                assert_eq!(rows.to_bytes(), request.bytes());
+            }
+            let answer = reply(request.bytes());
+            serves.reply(request, &answer).unwrap();
+            // The rows stay where they landed while the buffer lives, also once the request is answered.
+            assert!(rows.is_none_or(|rows| rows.to_bytes() == answer[..16]));
+        }
+        serves.counts().unwrap().in_place.load(Ordering::Relaxed)
+    })
+}
+
+#[test]
+fn replies_land_where_a_place_says_and_requests_are_read_where_they_landed() {
+    let pins = Arc::new(Backend::new());
+    let (asks, serves) =
+        in_process_zero_copy(SLOTS, [Arc::clone(&pins), Arc::clone(&pins)]).unwrap();
+    let serving = serve(serves);
+    let mut kept = Vec::new();
+    for n in [3, 40, 77] {
+        let (landing, placed) = land(&asks, n).unwrap();
+        asks.wait_landed(landing, until()).unwrap();
+        assert_eq!(landed(&placed), reply(&request(n)), "{n}");
+        kept.push(placed);
+    }
+    assert_eq!(asks.counts().unwrap().landed.load(Ordering::Relaxed), 3);
+    drop(kept);
+    asks.stop().unwrap();
+    assert_eq!(serving.join().unwrap(), 3);
+}
+
+#[test]
+fn a_request_without_a_free_part_or_a_fit_is_left_to_copy() {
+    let pins = Arc::new(Backend::new());
+    let (asks, serves) =
+        in_process_zero_copy(SLOTS, [Arc::clone(&pins), Arc::clone(&pins)]).unwrap();
+    let large = Lengths {
+        reply: 8192,
+        ..LENGTHS
+    };
+    // A reply that takes more than a slot doesn't land.
+    assert!(!asks.fits(large));
+    // Four parts of registered memory: a fifth request waits for one, so it copies.
+    let landings: Vec<_> = (0..4).map(|n| land(&asks, n).unwrap()).collect();
+    assert!(land(&asks, 4).is_none());
+    assert_eq!(asks.counts().unwrap().no_part.load(Ordering::Relaxed), 1);
+    let serving = serve(serves);
+    for (landing, _) in landings {
+        asks.wait_landed(landing, until()).unwrap();
+    }
+    // The parts are free again once their replies are in.
+    let (landing, _placed) = land(&asks, 5).unwrap();
+    asks.wait_landed(landing, until()).unwrap();
+    asks.stop().unwrap();
+    serving.join().unwrap();
+}
+
+#[test]
+fn replies_held_take_every_credit_until_one_is_let_go() {
+    let pins = Arc::new(Backend::new());
+    let (asks, serves) =
+        in_process_zero_copy(SLOTS, [Arc::clone(&pins), Arc::clone(&pins)]).unwrap();
+    let serving = serve(serves);
+    // Thirty replies held: the arena has no room for another, so it copies.
+    let mut held = Vec::new();
+    for n in 0..30 {
+        let (landing, placed) = land(&asks, n).unwrap();
+        asks.wait_landed(landing, until()).unwrap();
+        held.push(placed);
+    }
+    assert!(land(&asks, 30).is_none());
+    assert_eq!(asks.counts().unwrap().no_credit.load(Ordering::Relaxed), 1);
+    // It goes copied instead.
+    let ticket = asks.submit(30, &request(30), 32, until()).unwrap();
+    let mut copied = [0; 32];
+    assert_eq!(asks.wait(ticket, &mut copied, until()).unwrap(), 32);
+    assert_eq!(copied[..], reply(&request(30)));
+    // One let go: the next lands.
+    drop(held.pop());
+    let (landing, placed) = land(&asks, 31).unwrap();
+    asks.wait_landed(landing, until()).unwrap();
+    assert_eq!(landed(&placed), reply(&request(31)));
+    assert!(
+        held.iter()
+            .zip(0..)
+            .all(|(placed, n)| landed(placed) == reply(&request(n)))
+    );
+    drop((held, placed));
+    asks.stop().unwrap();
+    serving.join().unwrap();
+}
+
+#[test]
+fn a_reply_that_fails_fails_its_landing_with_its_reason() {
+    let pins = Arc::new(Backend::new());
+    let (asks, serves) =
+        in_process_zero_copy(SLOTS, [Arc::clone(&pins), Arc::clone(&pins)]).unwrap();
+    let serving = thread::spawn(move || {
+        let request = serves.next(until()).unwrap().unwrap();
+        serves.fail(request, "no such expert").unwrap();
+        serves
+    });
+    let (landing, _placed) = land(&asks, 9).unwrap();
+    let failed = asks.wait_landed(landing, until()).unwrap_err();
+    assert!(failed.to_string().contains("no such expert"), "{failed}");
+    asks.stop().unwrap();
+    drop(serving.join().unwrap());
+}
+
+#[test]
+fn a_landing_nobody_claims_stops_the_link_and_its_waits() {
+    let pins = Arc::new(Backend::new());
+    let (asks, _serves) =
+        in_process_zero_copy(SLOTS, [Arc::clone(&pins), Arc::clone(&pins)]).unwrap();
+    let asks = Arc::new(asks);
+    // A copied request on the large channel, waited for without a deadline.
+    let ticket = asks.submit(1, &[0; 8000], 8, None).unwrap();
+    let waiting = {
+        let asks = Arc::clone(&asks);
+        thread::spawn(move || asks.wait(ticket, &mut [0; 8], None))
+    };
+    let (landing, placed) = land(&asks, 1).unwrap();
+    // Its reply would hold a slot nobody gives back: the link can't be trusted any more.
+    drop((landing, placed));
+    assert!(waiting.join().unwrap().is_err());
+    let pack = |into: &mut [u8]| {
+        into.fill(0);
+        Ok(())
+    };
+    assert!(asks.submit_landing(2, LENGTHS, pack, until()).is_err());
+    assert!(asks.submit(2, &[0; 8], 8, until()).is_err());
+}
+
+#[test]
+fn a_reply_held_past_the_links_end_is_let_go_after() {
+    let pins = Arc::new(Backend::new());
+    let (asks, serves) =
+        in_process_zero_copy(SLOTS, [Arc::clone(&pins), Arc::clone(&pins)]).unwrap();
+    let serving = thread::spawn(move || {
+        while let Some(request) = serves.next(until()).unwrap() {
+            let answer = reply(request.bytes());
+            serves.reply(request, &answer).unwrap();
+        }
+        serves.close(until()).unwrap();
+    });
+    let (landing, placed) = land(&asks, 5).unwrap();
+    asks.wait_landed(landing, until()).unwrap();
+    asks.stop().unwrap();
+    serving.join().unwrap();
+    asks.close(until()).unwrap();
+    drop(placed);
+}

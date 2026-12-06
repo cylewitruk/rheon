@@ -13,7 +13,7 @@ use rheon::{
     },
     safetensors::Checkpoint,
     sched_single::Engine,
-    transport_jaccl::Link,
+    transport_jaccl::Counts,
 };
 use serde_json::json;
 
@@ -97,27 +97,32 @@ pub fn main() -> Result<(), Box<dyn Error>> {
             );
         }
         "lead" => {
-            let mut lead =
-                glm5_flash::lead(&folder, &settings, |slots| Link::connect(slots, true))?;
+            let mut lead = glm5_flash::lead(&folder, &settings, |linking| linking.connect(true))?;
             mark("lead");
             let done = run(lead.engine(), &args.tokens, args.new);
+            let (counts, policy) = lead.exchanges();
             println!(
                 "{}",
                 json!({"marks_count_us": lead.marks().means(), "layers_asked_ready_late": lead.marks().layers(), "guessed_new": lead.guessed(), "accuracy": lead.accuracy()})
             );
             // The run's outcome first; then whether the helper stopped and the link closed.
             lead.finish(done.map_err(|e| rheon::Error::Backend(e.to_string())))?;
+            // Once the link has ended, so that parts not taken back are counted.
+            println!(
+                "{}",
+                json!({"exchanges": exchanges(counts.as_deref(), policy)})
+            );
         }
         "helper" => {
-            let served = glm5_flash::helper(&folder, &settings, |slots| {
-                let link = Link::connect(slots, false);
+            let served = glm5_flash::helper(&folder, &settings, |linking| {
+                let link = linking.connect(false);
                 mark("connected");
                 link
             })?;
             println!(
                 "{}",
                 json!({"served": served.answered, "marks_count_us": served.marks, "layers_asked_ready_late": served.layers,
-                    "guessed_new": served.guessed, "read_bytes": served.read})
+                    "guessed_new": served.guessed, "read_bytes": served.read, "requests_in_place": served.in_place})
             );
         }
         other => return Err(format!("a role {other:?}").into()),
@@ -149,4 +154,14 @@ where
             "calls_ms": done.calls_ms})
     );
     Ok(())
+}
+
+/// How the lead's exchanges went: `counts` of its link, and `policy`, those copied as the other's of a layer landed.
+fn exchanges(counts: Option<&Counts>, policy: u64) -> serde_json::Value {
+    let Some(counts) = counts else {
+        return json!({"copied_by_policy": policy});
+    };
+    let n = |count: &std::sync::atomic::AtomicU64| count.load(std::sync::atomic::Ordering::Relaxed);
+    json!({"landed": n(&counts.landed), "no_credit": n(&counts.no_credit), "no_part": n(&counts.no_part),
+        "moved_to_large": n(&counts.moved), "parts_lost": n(&counts.lost), "copied_by_policy": policy})
 }

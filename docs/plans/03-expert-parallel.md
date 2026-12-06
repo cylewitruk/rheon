@@ -154,7 +154,7 @@ written into their rows as they arrived (`submit_into`); whether that pays over 
 | Piece | What it is |
 | ---- | ---- |
 | `rheon-transport` | `Requests::wait(ticket, into, until)` copies the reply into `into` and returns its length; the pass calls it inside `BufferWriter::write_with`, so on Metal the reply goes straight into the rows the step reads. `ReadBack::read_with(buffer, look)` lets a serving rank reply from its rows where they are (a copy by default; in place on Metal) |
-| `rheon-transport-jaccl` | Both ends of a link on `jaccl-rs` 0.3: one channel for everything, and a second with small slots for decoded rows, if asked for, set up in the same order on both hosts. A request goes on the small one if it fits a slot and its reply two. A serving rank polls both, the one after the last that had something first, spinning, then yielding. A stop is a message with its own tag on the large one; a failure is a reply with its own tag, carrying the reason. Tested with the crate's in-process transport |
+| `rheon-transport-jaccl` | Both ends of a link on `jaccl-rs` 0.3: one channel for everything, and a second with small slots for decoded rows, if asked for, set up in the same order on both hosts. A request goes on the small one if it fits a slot and its reply two. A serving rank polls both, the one after the last that had something first, spinning, then yielding. A stop is a message with its own tag on both channels, after what was sent on each; a failure is a reply with its own tag, carrying the reason. Tested with the crate's in-process transport |
 | The example | `--role lead` runs the engine with `ExpertParallel`: each expert on rank 0 if the lead's disks have it, else on rank 1, as the trial does. `--role helper` runs `serve` with its own store, on its own queue |
 
 **Done when** the control's settings (no guessed tokens, no guessed experts, pieces of 512 KB, the helper's second disk, small link
@@ -199,22 +199,55 @@ What removing copies can save is a few tens of microseconds an exchange; loading
 measures whether they are the difference, with the exchanges on each channel and the time from a reply to the work after it.
 
 **Part two: no copies on the small channel**, as the trial does it, behind capabilities a backend may have; the large channel and the
-helper's replies stay as in part one. jaccl-rs 0.3 asks for registered memory to be written through its registered part, and the
-trial's helper writes its replies there through a Metal alias of it: that waits until jaccl-rs says how a GPU may borrow a part.
+helper's replies stay as in part one. jaccl-rs 0.3.0 is released with what this needs: a receive arena of the caller's memory
+(`ZeroCopy::recv_arena`, `max_held`), registered parts to send from (`Channel::register`, `Link::split`, `submit_region`, `reclaim`),
+and messages claimed in the slot they landed in (`wait_lease`, `serve_lease`). Registered memory is written through its registered
+part; the trial's helper wrote its replies there through a Metal alias of it, which that contract doesn't allow, so the helper's
+replies stay copied until jaccl-rs says how a GPU may borrow a part. Metal already has the pieces the trial used: `Pinned` and its
+`unsafe` parts, `Batch::keep`, and `moe_combine_placed`.
 
 | Piece | What it is |
 | ---- | ---- |
-| `rheon-core` | `Pins: Backend`: a buffer with memory of its own, pinned (its bytes stay where they are while the pin lives, for a network card to use), and `unsafe` parts of it as buffers. `Batch::keep(value)`: kept until the batch resolves, for what a network card mustn't reuse while the work may still read it. Metal has both; the CPU backend gets both (its buffers are already parts of one memory) |
-| `rheon-layers-moe` | `Placed` and `MoeCombinePlaced: MoeCombine`: a combine that reads some parts' outputs from an arena, from the value whose index a word holds when the work runs, written after the work was recorded. Metal: its kernel, for any number of placed parts (two at most read where they are, the rest joined first); CPU: the word is read when the step runs |
-| `rheon-transport` | `Lands<B: Pins>: Requests`: `submit_landing(tag, len, reply, pack, until)` packs a request into registered memory and sends it from there; its reply lands in the link's arena. `None` when it doesn't fit a slot or the arena has no room, and the caller copies as in part one. `wait_landed` gives where the reply is in the arena, and a hold for the batch that reads it to keep. `ServesInPlace<B: Pins>: Serves`: a request's rows where they landed, as a buffer |
-| `rheon-transport-jaccl` | `Link::connect_zero_copy(slots, asks, backend)`: the small channel in jaccl-rs's zero-copy mode, its receive slots cut from a pinned buffer of the backend's (the arena), and, on the end that asks, its requests sent from registered parts of another. The arena holds fewer replies than the channel has slots, so it never copies one out |
-| `rheon-parallel-expert` | How an exchange is done is a type parameter of the pass: `Copied` (part one, any link) or `Landing` (a link that `Lands`, a backend that `Pins` and combines placed parts), which falls back to a copy for a request that doesn't land. `serve` reads a request's rows where they landed when its link serves in place |
+| `rheon-core` | `unsafe trait Pins: Backend`: memory of its own, pinned (its bytes stay where they are while the pin lives, for a network card to use), kept opaque: its only uses are its bytes for the card, `unsafe` parts of it as buffers, and as the arena of a placed combine. `Batch::keep(value)`: kept until the batch resolves, also when it fails, and taken back with what `atomically` takes back. The crate denies `unsafe` code rather than forbidding it, and allows it only where `Pins` is declared, which has no `unsafe` block |
+| CPU backend | Pinned memory that a card may write while the CPU reads other bytes of it: storage read and written only by range through raw pointers, never as one slice; `keep` held until the batch's outcome |
+| `rheon-layers-moe` | `Placed` and `MoeCombinePlaced: MoeCombine`: a combine that reads one part's outputs from a pinned arena, from the value whose index the first word of a small buffer holds when the work runs. Metal: its kernel; CPU: the word is read when the step runs. One placed part a combine: with more peers, the others copy |
+| `rheon-transport` | `Lands<B: Pins>: Requests`: `submit_landing(tag, len, reply, pack, until)` takes a credit of the arena and a free registered part, packs the request into the part through the part itself and sends it from there; `None` without a credit, a part, or a fit (the request and its reply in one slot each), and the caller copies as in part one. It returns one landing that ties together the ticket, the expected length, the small buffer whose word says where the reply is, and a hold, empty until the reply is in; the pass only takes from it the place and the hold, which the batch that combines keeps from when it is encoded, and gives the landing to the reply worker whole. `wait_landed(landing, until)` claims the reply as a lease, checks its tag, its length against the landing's, that it is in its slot, within the arena and on a whole value, moves the lease into the hold, writes the value's index into the place, and only then succeeds: no reply can be read through another exchange's place. A reply that came copied after all fails the exchange; the request is never sent again. `ServesInPlace<B: Pins>: Serves`: a request's rows where they landed, as a buffer cut from its lease's range, with a hold of the lease that every batch reading the buffer keeps; the lease's slot is posted again once both the request is answered and the hold is let go |
+| `rheon-transport-jaccl` | `Link::connect_zero_copy(slots, asks, backend)`: the small channel in zero-copy mode, its receive slots cut from a pinned buffer of the backend's, written before it is given (the arena, 32 slots, 31 held at most), and, on the end that asks, 4 registered parts to send from. On a zero-copy link the small channel carries only landing requests, and copied ones go on the large channel, so every reply in the lead's arena has a credit: credits are taken atomically before a request is posted, 30 at most, and given back when the hold is let go. The stop stays on both channels; on the serving end, whose arena holds requests, it takes the one slot left beyond the credits. Every ticket posted is claimed by the reply worker, also if its step went away; a part whose send can't be taken back yet is kept and tried again later, off the path that signals the reply, and counted as lost only if the link ends first. The crate denies `unsafe` code and allows it only where memory is given to jaccl-rs and parts are cut, each with its reason |
+| `rheon-parallel-expert` | How an exchange is done is a type parameter of the pass: `Copied` (part one, any link) or `Landing` (a link that `Lands`, a backend that `Pins` and combines placed parts), which falls back to a copy for a request that doesn't land. Counts: exchanges that could land (their request and reply each fit a slot), those that landed, those copied for want of a credit or a part, those copied as another peer's part was placed, those moved to the large channel (replies of two slots), and parts lost; on the serving end, requests read where they landed. `serve` reads a request's rows where they landed when its link serves in place, keeps the hold until the batch resolves, and answers only once the work on them is done |
+| `rheon::ready` | Both engines' links are without copies on the small channel, with no setting: an exchange that can't land copies by itself, and a backend that can't pin memory uses part one's link. The leads make their backend before they connect, as the link needs it, and use it for everything after |
 
 **Tested** on the CPU over jaccl-rs's in-process transport, which has registered memory too: the tiny GLM-5's engine gives the single
-rank's tokens with replies that land, with some that don't (an arena of one reply), and with requests read where they landed.
+rank's tokens with replies that land, with requests read where they landed, and with three ranks (one peer's replies placed, the
+other's copied); every credit held, after which a request copies, and lands again once one is let go; a place written late, on the CPU and on Metal
+(the combine encoded first, the reply delayed, then a place that isn't zero, and the rows it selects checked); a reply that fails; a
+link stopped while replies are held; a step abandoned with a ticket out, which is still claimed.
 
-**Done when** the control's settings give the control's tokens, with nearly every small exchange landing (counts printed), at no
-more than part one's time a token; measured beside part one and the trial's control on the same evening.
+**Done when** the control's settings give the control's tokens, with nearly every exchange that could land landing (counts printed),
+measured in pairs beside part one's build on the same evening.
+
+**Part two, built** as above. What lends memory to another device is opaque: a reply that landed is a `Landed` (its arena, its place,
+its length in values of a width, the completion that says it is in, and the hold that keeps it there), made only by the link, which
+makes the place and the completion itself; the placed combine waits for the completion, checks the length and width, and keeps the
+hold. A request read where it landed is a frozen part whose allocation keeps the lease (`Pins::part` takes an owner), so every batch
+that records it keeps the slot. Nothing is joined to, or allocated behind, pinned memory or a part another device lent. An unclaimed
+reply stops the whole link. Tests: those listed, on the CPU over jaccl-rs's in-process transport, and a place written after its
+combine was committed on Metal; 998 in all.
+
+#### Measured: the split without copies on two hosts
+
+The reference's settings, the prompt of 283 tokens, 128 tokens, both hosts on the same build, in turn with part one's (the build
+before), the helper's file cache dropped before each run; the same tokens and right guesses (54 of 73) in every run:
+
+| Build | ms a token |
+| ---- | ---- |
+| Copied (part one) | 109.4, 108.2, 107.5 |
+| Without copies | 108.7, 106.7, 106.9 |
+
+Each pair was 0.65 to 1.52 ms faster without copies (0.95 in the mean), within what runs vary by; each pair ran copied first. All
+342 exchanges whose request and reply each fit a small slot landed, and the helper read all 342 requests where they landed; none was
+copied for want of a credit or a part, and no part was lost. The 1,917 exchanges whose replies take two small slots (checks of guessed
+tokens, which ask for more experts) went copied on the large channel instead, unlike the trial, which kept them on the small one and
+copied them out of its slots: on the small channel every reply has a credit. Their time didn't change measurably.
 
 ## Memory
 

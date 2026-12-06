@@ -33,7 +33,9 @@ use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
     Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu,
 };
-use rheon_parallel_expert::{ExpertParallel, FromCatalog, Placement, hear};
+use rheon_parallel_expert::{
+    Copied, Exchange, ExpertParallel, FromCatalog, Landing, Placement, hear,
+};
 use rheon_sched_single::{Held, Read as EngineRead, Settings as EngineSettings};
 use rheon_transport::{Requests, Serves};
 use rheon_transport_inproc::{Requester, Server};
@@ -3358,11 +3360,11 @@ fn a_reset_reuses_saved_points_and_marks_keep_what_is_held() {
 }
 
 type SharedModel = Glm5<Backend, Preset<Dense>, Arc<Store>>;
-/// An engine whose experts are split between ranks, asked over links `L`.
-type SplitEngine<L = Requester, G = ()> = rheon_sched_single::Engine<
+/// An engine whose experts are split between ranks, asked over links `L`, its replies coming back as `M` says.
+type SplitEngine<L = Requester, G = (), M = Copied> = rheon_sched_single::Engine<
     Backend,
     SharedModel,
-    ExpertParallel<Backend, Routed, L, Arc<Store>, G>,
+    ExpertParallel<Backend, Routed, L, Arc<Store>, G, M>,
     <Backend as rheon_core::Backend>::Queue,
 >;
 
@@ -3464,6 +3466,15 @@ fn engine_guessing<L: Requests + 'static, G: Guesses + 'static>(
     links: BTreeMap<u16, L>,
     guesses: impl FnOnce(Arc<Store>) -> G,
 ) -> SplitEngine<L, G> {
+    engine_exchanging(placement, links, guesses)
+}
+
+/// The same, its replies coming back as `M` says.
+fn engine_exchanging<L: Requests + 'static, G: Guesses + 'static, M: Exchange<Backend, L>>(
+    placement: &Placement,
+    links: BTreeMap<u16, L>,
+    guesses: impl FnOnce(Arc<Store>) -> G,
+) -> SplitEngine<L, G, M> {
     let backend = Arc::new(Backend::new());
     let config = config(DType::F32);
     let store = Arc::new(experts());
@@ -3478,7 +3489,7 @@ fn engine_guessing<L: Requests + 'static, G: Guesses + 'static>(
     )
     .unwrap();
     let guesses = guesses(Arc::clone(&store));
-    let pass = ExpertParallel::new(Arc::clone(&backend), placement.clone(), links, store)
+    let pass = ExpertParallel::exchanging(Arc::clone(&backend), placement.clone(), links, store)
         .guessing(guesses);
     let state = model.state().unwrap();
     let queue = backend.new_queue().unwrap();
@@ -3511,7 +3522,9 @@ impl Talks for Engine {
     }
 }
 
-impl<L: Requests + 'static, G: Guesses + 'static> Talks for SplitEngine<L, G> {
+impl<L: Requests + 'static, G: Guesses + 'static, M: Exchange<Backend, L>> Talks
+    for SplitEngine<L, G, M>
+{
     fn read(&mut self, tokens: &[u32]) -> Result<EngineRead> {
         Self::read(self, tokens)
     }
@@ -3988,6 +4001,87 @@ fn each_layers_gate_picks_what_its_route_picks() {
         picks.sort_unstable();
         assert_eq!(guessed, picks, "layer {layer}");
     }
+}
+
+/// Slots of the small channel that every decoded and prompt exchange of the made-up model fits.
+const SMALL_SLOTS: rheon_transport_jaccl::Slots = rheon_transport_jaccl::Slots {
+    large: 2,
+    small: Some([1, 1]),
+};
+
+type ZeroLink = Arc<
+    rheon_transport_jaccl::Link<
+        jaccl_rs::fake::FakeLink,
+        rheon_transport_jaccl::Zero<Backend, jaccl_rs::fake::FakeLink>,
+    >,
+>;
+
+/// Links without copies to `ranks - 1` serving ranks, each answering on its own thread, reading requests where they landed.
+fn zero_copy_ranks(ranks: u16) -> (BTreeMap<u16, ZeroLink>, Vec<thread::JoinHandle<u64>>) {
+    (1..ranks)
+        .map(|rank| {
+            let pins = Arc::new(Backend::new());
+            let (asks, answering) =
+                rheon_transport_jaccl::in_process_zero_copy(SMALL_SLOTS, [Arc::clone(&pins), pins])
+                    .unwrap();
+            let server = thread::spawn(move || {
+                let backend = Backend::new();
+                let queue = backend.new_queue().unwrap();
+                let (catalog, store) = (catalog(), experts());
+                let on = (&backend, &queue);
+                rheon_parallel_expert::serve_in_place(
+                    &answering,
+                    on,
+                    &catalog,
+                    &store,
+                    (None, &()),
+                )
+                .unwrap();
+                answering.counts().unwrap().in_place.load(Ordering::Relaxed)
+            });
+            ((rank, Arc::new(asks)), server)
+        })
+        .unzip()
+}
+
+#[test]
+fn replies_that_land_give_the_single_ranks_tokens() {
+    type Rule = fn(ExpertKey) -> u16;
+    let want = conversation(&mut new_engine(settings()));
+    let cases: [(u16, Rule); 3] = [
+        (2, |key| key.expert % 2),
+        // Two peers: one's replies land, the other's are copied, as one lands a combine.
+        (3, |key| key.expert % 3),
+        (2, |_| 1),
+    ];
+    for (ranks, rule) in cases {
+        let placement = placed(rule);
+        let (links, servers) = zero_copy_ranks(ranks);
+        let asking: Vec<_> = links.values().map(Arc::clone).collect();
+        let mut engine: SplitEngine<ZeroLink, (), Landing> =
+            engine_exchanging(&placement, links, |_| ());
+        assert_eq!(conversation(&mut engine), want, "{ranks} ranks");
+        let policy = engine_policy(&engine);
+        drop(engine);
+        let landed: u64 = (asking.iter())
+            .map(|link| link.counts().unwrap().landed.load(Ordering::Relaxed))
+            .sum();
+        for link in &asking {
+            link.stop().unwrap();
+        }
+        let in_place: Vec<u64> = servers.into_iter().map(|s| s.join().unwrap()).collect();
+        assert!(landed > 0, "{ranks} ranks");
+        assert!(
+            in_place.iter().all(|&n| n > 0),
+            "{ranks} ranks: {in_place:?}"
+        );
+        assert_eq!(policy > 0, ranks > 2, "{ranks} ranks");
+    }
+}
+
+/// How many exchanges an engine's pass copied as another's reply of the layer landed.
+fn engine_policy(engine: &SplitEngine<ZeroLink, (), Landing>) -> u64 {
+    engine.passes().copied_by_policy()
 }
 
 #[test]

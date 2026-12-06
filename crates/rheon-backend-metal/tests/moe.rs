@@ -3,24 +3,25 @@
 
 #![cfg(target_os = "macos")]
 
-use std::{assert_matches, mem, ops::Range, sync::Arc};
+use std::{assert_matches, mem, ops::Range, sync::Arc, thread, time::Duration};
 
 use half::bf16;
 use rheon_backend_cpu::Backend as Cpu;
-use rheon_backend_metal::{Backend, Batch, Buffer, Matrix, Placed};
+use rheon_backend_metal::{Backend, Batch, Buffer, Matrix, Pinning};
 use rheon_core::{
-    Backend as _, Batch as _, CombineOrder, Completion as _, DType, Dense, DenseLayout,
-    DenseMatrix, DeviceBuffer as _, Error, ExpertKey, ExpertStore as _, Lease, PickId, Picks,
-    Priority, Queue as _, RecordArithmetic, RecordLayout, Records, RouteRow, Routing, Signal as _,
-    Slot, TensorView,
+    Activations, Backend as _, Batch as _, BufferWriter as _, CombineOrder, Completion as _, DType,
+    Dense, DenseLayout, DenseMatrix, DeviceBuffer as _, Error, ExpertKey, ExpertStore as _, Landed,
+    Lease, PickId, Picks, Pins as _, Priority, Queue as _, RecordArithmetic, RecordLayout, Records,
+    RouteRow, Routing, Signal as _, Slot, TensorView,
     WeightArithmetic::{self, Fused, Rounded, Stored},
 };
 use rheon_experts::{MemoryReader, OnDemand, Resident};
 use rheon_layers_base::Linear;
 use rheon_layers_ffn::{FeedForward, SwigluActivation as _, SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
-    ExpertRows, MoeBlock, MoeCombine as _, MoeEarly, MoeExperts, MoeRouted, MoeRouter as _,
-    Normalize, PickRows, RouterParams, RouterWeights, Swiglu, pick_order, request, swiglu_shapes,
+    ExpertRows, MoeBlock, MoeCombine as _, MoeCombinePlaced as _, MoeEarly, MoeExperts, MoeRouted,
+    MoeRouter as _, Normalize, PickRows, RouterParams, RouterWeights, Swiglu, pick_order, request,
+    swiglu_shapes,
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
@@ -2436,27 +2437,48 @@ struct Combined<'a> {
 
 impl Combined<'_> {
     /// The combination of `parts`, and of `placed` if there is one.
-    fn run(&self, parts: &[PickRows<'_, Backend>], placed: Option<&Placed<'_>>) -> Vec<u8> {
+    fn run(
+        &self,
+        parts: &[PickRows<'_, Backend>],
+        placed: Option<(&[PickId], &Landed<Backend, ()>)>,
+    ) -> Vec<u8> {
         let (backend, activations) = (self.backend, self.params.activations());
         run(
             backend,
             &self.params.rows(self.rows),
             0xee,
             |batch, out| match placed {
-                Some(placed) => {
-                    backend.moe_combine_placed(batch, &activations, self.route, parts, placed, out)
-                }
+                Some((picks, landed)) => backend.moe_combine_placed(
+                    batch,
+                    &activations,
+                    self.route,
+                    parts,
+                    picks,
+                    landed,
+                    out,
+                ),
                 None => backend.moe_combine(batch, &activations, self.route, parts, out),
             },
         )
     }
 
-    /// `bytes`, rows of outputs, on the device.
-    fn upload(&self, bytes: &[u8]) -> Buffer {
-        let row = self.params.hidden * self.dtype.size_bytes();
-        self.backend
-            .upload(&view(self.dtype, bytes.len() / row, bytes))
-            .unwrap()
+    /// Pinned memory holding `bytes`, as another device would leave them.
+    fn arena(&self, bytes: &[u8]) -> Pinning {
+        let arena = self.backend.pinned(bytes.len()).unwrap();
+        // SAFETY: nothing else uses the memory until this write has finished.
+        let mut whole = unsafe { Backend::part(&arena, 0..bytes.len(), ()) }.unwrap();
+        whole.overwrite(bytes).unwrap();
+        arena
+    }
+
+    /// The rows of `picks` picks in `arena`, where `place` says.
+    fn landed(&self, arena: &Pinning, place: Buffer, picks: usize) -> Landed<Backend, ()> {
+        let len = self.params.rows(picks).byte_len();
+        let (signal, done) = self.backend.host_completion().unwrap();
+        signal.complete(Ok(()));
+        let value = self.dtype.size_bytes();
+        // SAFETY: the test owns the arena, and writes neither it nor the place while the combine may read them.
+        unsafe { Landed::new(arena.clone(), place, (len, value), done, ()) }
     }
 
     /// A place that holds `at`.
@@ -2470,7 +2492,7 @@ impl Combined<'_> {
 }
 
 /// Combinations with some or all rows where a word says, in a larger buffer as another device would leave them, equal `got`, the
-/// plain combine's; `rest` holds the outputs of the picks after the first five. Rows past the arena's end read as zeros.
+/// plain combine's; `rest` holds the outputs of the picks after the first five.
 fn placed_combinations(c: &Combined<'_>, rest: &Buffer, got: &[u8]) {
     let (hidden, picks) = (c.params.hidden, c.picks);
     let row = hidden * c.dtype.size_bytes();
@@ -2479,7 +2501,7 @@ fn placed_combinations(c: &Combined<'_>, rest: &Buffer, got: &[u8]) {
         let mut arena = vec![0x5a_u8; before * c.dtype.size_bytes()];
         arena.extend_from_slice(&c.y[..placed * row]);
         arena.extend(vec![0xa5; row]);
-        let (arena, place) = (c.upload(&arena), c.place(before));
+        let (arena, place) = (c.arena(&arena), c.place(before));
         let parts: Vec<_> = (placed < picks.len())
             .then(|| PickRows {
                 picks: &picks[placed..],
@@ -2487,39 +2509,82 @@ fn placed_combinations(c: &Combined<'_>, rest: &Buffer, got: &[u8]) {
             })
             .into_iter()
             .collect();
-        let placed = Placed {
-            picks: &picks[..placed],
-            arena: &arena,
-            place: &place,
-        };
-        same(c.name, &c.run(&parts, Some(&placed)), got, c.dtype);
+        let landed = c.landed(&arena, place, placed);
+        same(
+            c.name,
+            &c.run(&parts, Some((&picks[..placed], &landed))),
+            got,
+            c.dtype,
+        );
     }
-    // A place whose rows run past the arena's end reads zeros there, and so does one far past it: as outputs of zero.
-    let arena = c.upload(&c.y[..2 * row]);
-    for (at, zero_rows) in [(hidden, 1..2), (usize::try_from(u32::MAX).unwrap(), 0..2)] {
-        let place = c.place(at);
-        let mut zeroed = c.y[..2 * row].to_vec();
-        if at == hidden {
-            zeroed.copy_within(row..2 * row, 0);
-        }
-        zeroed[zero_rows.start * row..zero_rows.end * row].fill(0);
-        let others = c.upload(&c.y[2 * row..]);
-        let parts = [PickRows {
-            picks: &picks[2..],
-            rows: &others,
-        }];
-        let placed = Placed {
-            picks: &picks[..2],
-            arena: &arena,
-            place: &place,
-        };
-        let got_placed = c.run(&parts, Some(&placed));
-        zeroed.extend_from_slice(&c.y[2 * row..]);
-        let plain = c.upload(&zeroed);
-        let parts = [PickRows {
-            picks,
-            rows: &plain,
-        }];
-        same(c.name, &got_placed, &c.run(&parts, None), c.dtype);
-    }
+}
+
+/// A reply that lands after the combine reading it was recorded and committed: the place is written once the batch already waits,
+/// as a network card and the thread that claims the reply do, and the combine reads the rows it says.
+#[test]
+fn a_place_written_after_its_combine_is_committed_is_read() {
+    let backend = Backend::new().unwrap();
+    let activations = Activations {
+        dtype: DType::F32,
+        width: 4,
+    };
+    let route = Routing {
+        rows: vec![RouteRow {
+            ids: vec![2, 5],
+            weights: vec![0.5, 0.25],
+        }],
+        ..Routing::default()
+    };
+    let (local, landed) = ([1.0_f32, 2.0, 3.0, 4.0], [8.0_f32, -4.0, 16.0, 0.5]);
+    let local_rows = backend
+        .upload(&view(DType::F32, 1, &bytes(DType::F32, &local)))
+        .unwrap();
+    // Room for a few replies; this one lands at value 12, after other bytes.
+    let arena = backend.pinned(64).unwrap();
+    let mut place = backend.alloc(&desc(DType::U32, 1, 1)).unwrap();
+    let writer = place.writer();
+    let (signal, landed_in) = backend.host_completion().unwrap();
+    let mut out = backend.alloc(&activations.rows(1)).unwrap();
+    let queue = backend.new_queue().unwrap();
+    // The combine waits for the reply to land, as `Landed` says.
+    let mut batch = queue.batch();
+    let first = PickId {
+        row: 0,
+        position: 0,
+    };
+    let second = PickId {
+        row: 0,
+        position: 1,
+    };
+    let parts = [PickRows {
+        picks: &[first][..],
+        rows: &local_rows,
+    }];
+    // SAFETY: the test writes the arena's bytes and the place only before the batch, which waits for that, runs.
+    let token = unsafe { Landed::new(arena.clone(), place, (16, 4), landed_in, ()) };
+    backend
+        .moe_combine_placed(
+            &mut batch,
+            &activations,
+            &route,
+            &parts,
+            &[second],
+            &token,
+            &mut out,
+        )
+        .unwrap();
+    let done = queue.commit(batch);
+    thread::sleep(Duration::from_millis(20));
+    // SAFETY: nothing reads or writes these bytes until the batch, which waits for this, runs.
+    let mut there = unsafe { Backend::part(&arena, 48..64, ()) }.unwrap();
+    there.overwrite(&bytes(DType::F32, &landed)).unwrap();
+    writer.write(0, &12_u32.to_ne_bytes()).unwrap();
+    signal.complete(Ok(()));
+    done.wait_host().unwrap();
+    let want: Vec<f32> = local
+        .iter()
+        .zip(landed)
+        .map(|(a, b)| 0.5 * a + 0.25 * b)
+        .collect();
+    assert_eq!(floats(DType::F32, &out.to_bytes()), want);
 }

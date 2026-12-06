@@ -218,7 +218,12 @@ pub trait Batch<B: Backend>: Send + 'static {
     fn wait(&mut self, completion: &B::Completion);
     /// Keeps `lease` pinned until this batch's completion resolves.
     fn retain(&mut self, lease: Lease<B>);
-    /// Runs `record`. If it returns an error, takes back everything that it recorded, waited for and retained, also in calls
+    /// Keeps `value` until this batch's completion resolves, also when it fails: for what another device's driver mustn't use
+    /// again while the work may still read it.
+    fn keep(&mut self, value: impl Send + 'static)
+    where
+        Self: Sized;
+    /// Runs `record`. If it returns an error, takes back everything that it recorded, waited for, retained and kept, also in calls
     /// inside it that succeeded.
     fn atomically<T>(&mut self, record: impl FnOnce(&mut Self) -> Result<T>) -> Result<T>
     where

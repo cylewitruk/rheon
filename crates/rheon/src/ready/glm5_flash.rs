@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::Path,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -19,15 +19,16 @@ use rheon_core::{
 };
 use rheon_experts_ssd::Disks;
 use rheon_layers_moe::{Best, Sigmoid};
-use rheon_parallel_expert::{FromCatalog, Marks, Placement};
+use rheon_parallel_expert::{FromCatalog, Landing, Marks, Placement};
 use rheon_predict::{Accuracy, Gate};
 use rheon_quant_mlx::Affine;
 use rheon_settings::{Layers, Read};
-use rheon_transport_jaccl::{Link, Slots};
+use rheon_transport_jaccl::Counts;
 use serde::{Deserialize, Serialize};
 
 pub use super::metal::{
-    EngineSettings, GuessRows, GuessSettings, HostSettings, LinkSettings, StoreSettings,
+    EngineSettings, GuessRows, GuessSettings, HostSettings, Link, LinkSettings, Linking,
+    StoreSettings,
 };
 use super::{
     Routing, Split, give_up,
@@ -51,8 +52,8 @@ pub type Model = Glm5<Backend, Preset<Affine>, Arc<Store>>;
 pub type Guesser = metal::Guesser<Experts>;
 /// The engine of one host: one rank, with no links.
 pub type Alone = Split<Backend, Model, Link, Store, Guesser>;
-/// The lead's engine.
-pub type Leading = Split<Backend, Model, Link, Store, Guesser>;
+/// The lead's engine: its replies land where the GPU reads them, if the link's small channel is without copies.
+pub type Leading = Split<Backend, Model, Link, Store, Guesser, Landing>;
 
 /// The settings, a section for each part.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -170,10 +171,9 @@ struct Host {
 fn host<T: TensorSource>(
     folder: &Folder<'_, T>,
     settings: &Settings,
-    settled: Settled,
+    (settled, (backend, awake)): (Settled, (Arc<Backend>, Option<Awake>)),
     tensors: &impl TensorSource,
 ) -> Result<Host> {
-    let (backend, awake) = metal::backend(&settings.store, &settings.host)?;
     let Settled { config, format, .. } = settled;
     let catalog = Arc::new(rheon_arch_glm5::catalog::<Experts>(
         &config, &format, tensors,
@@ -234,7 +234,9 @@ fn model<T: TensorSource>(host: &Host, tensors: &T, settings: &ModelSettings) ->
 
 /// The rank that routes, on the host whose disks hold some experts.
 pub struct Lead {
-    routing: Routing<Backend, Model, Link, Store, Guesser>,
+    routing: Routing<Backend, Model, Link, Store, Guesser, Landing>,
+    /// How the link's exchanges went, as they go on and once it has ended.
+    counts: Option<Arc<Counts>>,
     guesses: Guesser,
     _host: Host,
 }
@@ -246,11 +248,13 @@ pub struct Lead {
 pub fn lead<T: TensorSource>(
     folder: &Folder<'_, T>,
     settings: &Settings,
-    connect: impl FnOnce(Slots) -> Result<Link>,
+    connect: impl FnOnce(Linking<'_>) -> Result<Link>,
 ) -> Result<Lead> {
     let settled = settled(folder, settings)?;
-    let link = Arc::new(connect(settings.link.slots())?);
-    let built = lead_on(folder, settings, settled, &link);
+    // Before the link, whose small channel may use its memory.
+    let made = metal::backend(&settings.store, &settings.host)?;
+    let link = Arc::new(connect(settings.link.linking(&made.0))?);
+    let built = lead_on(folder, settings, (settled, made), &link);
     match built {
         Ok(lead) => Ok(lead),
         Err(error) => give_up(
@@ -265,7 +269,7 @@ pub fn lead<T: TensorSource>(
 fn lead_on<T: TensorSource>(
     folder: &Folder<'_, T>,
     settings: &Settings,
-    settled: Settled,
+    (settled, made): (Settled, (Arc<Backend>, Option<Awake>)),
     link: &Arc<Link>,
 ) -> Result<Lead> {
     rheon_parallel_expert::agree(&**link, &metal::agreement(&settled.whole, &settled.shared))?;
@@ -275,7 +279,7 @@ fn lead_on<T: TensorSource>(
     let host = host(
         folder,
         settings,
-        settled,
+        (settled, made),
         &Layered(folder.tensors, described),
     )?;
     let disks = host.store.reader();
@@ -300,6 +304,7 @@ fn lead_on<T: TensorSource>(
     )?;
     Ok(Lead {
         routing,
+        counts: link.counts(),
         guesses,
         _host: host,
     })
@@ -326,6 +331,13 @@ impl Lead {
         (self.guesses.as_ref()).map_or_else(Accuracy::new, |guesses| guesses.accuracy())
     }
 
+    /// How its exchanges went: replies that landed where the GPU reads them, and why others were copied; and those copied as the
+    /// other's of a layer landed.
+    pub fn exchanges(&mut self) -> (Option<Arc<Counts>>, u64) {
+        let policy = self.routing.engine().passes().copied_by_policy();
+        (self.counts.clone(), policy)
+    }
+
     /// Ends it after a run that came to `outcome`: stops the helper and closes the link, as [`Routing::finish`] does.
     pub fn finish<R>(self, outcome: Result<R>) -> Result<R> {
         let close = |link: Link| link.close(Some(Instant::now() + CLOSING));
@@ -346,6 +358,8 @@ pub struct Served {
     pub guessed: Option<[u64; 2]>,
     /// Bytes read from each copy of the files.
     pub read: Vec<u64>,
+    /// Requests read where they landed.
+    pub in_place: u64,
 }
 
 /// Runs the helper until the lead stops: everything this host runs first, then the link to the lead that `connect` makes from the
@@ -353,14 +367,15 @@ pub struct Served {
 pub fn helper<T: TensorSource>(
     folder: &Folder<'_, T>,
     settings: &Settings,
-    connect: impl FnOnce(Slots) -> Result<Link>,
+    connect: impl FnOnce(Linking<'_>) -> Result<Link>,
 ) -> Result<Served> {
     let settled = settled(folder, settings)?;
     let (read, shared) = (settled.read.clone(), settled.shared.clone());
     let names = rheon_arch_glm5::expert_names::<Experts>(&settled.config)?;
-    let host = host(folder, settings, settled, folder.tensors)?;
+    let made = metal::backend(&settings.store, &settings.host)?;
+    let host = host(folder, settings, (settled, made), folder.tensors)?;
     let queue = host.backend.new_queue()?;
-    let link = connect(settings.link.slots())?;
+    let link = connect(settings.link.linking(&host.backend))?;
     let marks = Marks::default();
     let disks = host.store.reader();
     // Ready once its disks hold every expert that the placement gives it.
@@ -374,7 +389,7 @@ pub fn helper<T: TensorSource>(
     };
     let guesses =
         |placement: &Placement| guesser(&host, folder.tensors, (placement, 1), &settings.guesses);
-    let served = serving(
+    let served = serving::<Landing, _, _, _, _, _>(
         &link,
         (&*host.backend, &queue),
         (&*host.catalog, &*host.store),
@@ -382,7 +397,9 @@ pub fn helper<T: TensorSource>(
         guesses,
         Some(&marks),
     );
+    let counts = link.counts();
     let closed = link.close(Some(Instant::now() + CLOSING));
+    let in_place = counts.map_or(0, |counts| counts.in_place.load(Ordering::Relaxed));
     let (answered, guesses) = served?;
     closed?;
     Ok(Served {
@@ -391,6 +408,7 @@ pub fn helper<T: TensorSource>(
         layers: marks.layers(),
         guessed: guessed(guesses.as_ref()),
         read: host.store.reader().bytes(),
+        in_place,
     })
 }
 
@@ -431,7 +449,8 @@ impl Single {
 /// Puts one host together, with every expert from its disks, guessing as `settings` say: one rank, with no links.
 pub fn alone<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Result<Single> {
     let settled = settled(folder, settings)?;
-    let host = host(folder, settings, settled, folder.tensors)?;
+    let made = metal::backend(&settings.store, &settings.host)?;
+    let host = host(folder, settings, (settled, made), folder.tensors)?;
     let placement = metal::alone(&host.catalog);
     let guesses = guesser(&host, folder.tensors, (&placement, 0), &settings.guesses)?;
     let model = model(&host, folder.tensors, &settings.model)?;

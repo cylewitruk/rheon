@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::Path,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -25,16 +25,17 @@ use rheon_core::{
 use rheon_experts::Stacked;
 use rheon_experts_ssd::{Disks, Reading};
 use rheon_layers_moe::{Best, Lists, OfScores, Packed, Softmax};
-use rheon_parallel_expert::{FromCatalog, Marks, Placement};
+use rheon_parallel_expert::{FromCatalog, Landing, Marks, Placement};
 use rheon_predict::{Accuracy, Gate};
 use rheon_quant_mlx::{Affine, AffineParams};
 use rheon_settings::{Layers, Read};
 use rheon_transport::Requests;
-use rheon_transport_jaccl::{Link, Slots};
+use rheon_transport_jaccl::Counts;
 use serde::{Deserialize, Serialize};
 
 pub use super::metal::{
-    EngineSettings, GuessRows, GuessSettings, HostSettings, LinkSettings, StoreSettings,
+    EngineSettings, GuessRows, GuessSettings, HostSettings, Link, LinkSettings, Linking,
+    StoreSettings,
 };
 use super::{
     Routing, Split, give_up,
@@ -64,7 +65,7 @@ pub type Guesser = metal::Guesser<Experts>;
 /// The engine of one host: one rank, with no links.
 pub type Alone = Split<Backend, Model, Link, Store, Guesser>;
 /// The lead's engine.
-pub type Leading = Split<Backend, Model, Link, Store, ()>;
+pub type Leading = Split<Backend, Model, Link, Store, (), Landing>;
 
 /// The settings, a section for each part.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -296,10 +297,9 @@ fn cataloged<'s>(
 fn host<'a, T: TensorSource, L: Requests>(
     folder: &Folder<'a, T>,
     settings: &Settings,
-    settled: Settled,
+    (settled, (backend, awake)): (Settled, (Arc<Backend>, Option<Awake>)),
     link: Option<&L>,
 ) -> Result<Host<'a, T>> {
-    let (backend, awake) = metal::backend(&settings.store, &settings.host)?;
     let config = settled.config;
     let tensors = Layered(
         Stacked {
@@ -361,7 +361,9 @@ fn model<T: TensorSource>(host: &Host<'_, T>) -> Result<Model> {
 
 /// The rank that routes.
 pub struct Lead<'a, T> {
-    routing: Routing<Backend, Model, Link, Store, ()>,
+    routing: Routing<Backend, Model, Link, Store, (), Landing>,
+    /// How the link's exchanges went, as they go on and once it has ended.
+    counts: Option<Arc<Counts>>,
     host: Host<'a, T>,
 }
 
@@ -372,10 +374,12 @@ pub struct Lead<'a, T> {
 pub fn lead<'a, T: TensorSource>(
     folder: &Folder<'a, T>,
     settings: &Settings,
-    connect: impl FnOnce(Slots) -> Result<Link>,
+    connect: impl FnOnce(Linking<'_>) -> Result<Link>,
 ) -> Result<Lead<'a, T>> {
-    let link = Arc::new(connect(settings.link.slots())?);
-    match lead_on(folder, settings, &link) {
+    // Before the link, whose small channel uses its memory.
+    let made = metal::backend(&settings.store, &settings.host)?;
+    let link = Arc::new(connect(settings.link.linking(&made.0))?);
+    match lead_on(folder, settings, made, &link) {
         Ok(lead) => Ok(lead),
         Err(error) => give_up(
             [link],
@@ -389,9 +393,15 @@ pub fn lead<'a, T: TensorSource>(
 fn lead_on<'a, T: TensorSource>(
     folder: &Folder<'a, T>,
     settings: &Settings,
+    made: (Arc<Backend>, Option<Awake>),
     link: &Arc<Link>,
 ) -> Result<Lead<'a, T>> {
-    let host = host(folder, settings, settled(folder, settings)?, Some(&**link))?;
+    let host = host(
+        folder,
+        settings,
+        (settled(folder, settings)?, made),
+        Some(&**link),
+    )?;
     let disks = host.store.reader();
     let layers = (host.catalog.layers()).map(|(layer, experts)| (layer, experts.count()));
     let share = settings.placement.helper_share;
@@ -415,7 +425,11 @@ fn lead_on<'a, T: TensorSource>(
         (),
         engine_settings(&settings.engine),
     )?;
-    Ok(Lead { routing, host })
+    Ok(Lead {
+        routing,
+        counts: link.counts(),
+        host,
+    })
 }
 
 impl<T> Lead<'_, T> {
@@ -432,6 +446,13 @@ impl<T> Lead<'_, T> {
     /// Bytes this host's store read from each copy of the files.
     pub fn read(&self) -> Vec<u64> {
         self.host.store.reader().bytes()
+    }
+
+    /// How its exchanges went: replies that landed where the GPU reads them, and why others were copied; and those copied as the
+    /// other's of a layer landed.
+    pub fn exchanges(&mut self) -> (Option<Arc<Counts>>, u64) {
+        let policy = self.routing.engine().passes().copied_by_policy();
+        (self.counts.clone(), policy)
     }
 
     /// Ends it after a run that came to `outcome`: stops the helper and closes the link, as [`Routing::finish`] does.
@@ -452,6 +473,8 @@ pub struct Served {
     pub layers: Vec<(u16, u64, u64, u64)>,
     /// Bytes read from each copy of the files.
     pub read: Vec<u64>,
+    /// Requests read where they landed.
+    pub in_place: u64,
 }
 
 /// Runs the helper until the lead stops: everything this host runs first, then the link to the lead that `connect` makes from the
@@ -459,14 +482,15 @@ pub struct Served {
 pub fn helper<T: TensorSource>(
     folder: &Folder<'_, T>,
     settings: &Settings,
-    connect: impl FnOnce(Slots) -> Result<Link>,
+    connect: impl FnOnce(Linking<'_>) -> Result<Link>,
 ) -> Result<Served> {
     let settled = settled(folder, settings)?;
     let (read, shared) = (settled.read.clone(), settled.shared.clone());
-    let host = host::<T, Link>(folder, settings, settled, None)?;
+    let made = metal::backend(&settings.store, &settings.host)?;
+    let host = host::<T, Link>(folder, settings, (settled, made), None)?;
     let names = rheon_arch_qwen4::expert_names(&host.config, &host.tensors)?;
     let queue = host.backend.new_queue()?;
-    let link = connect(settings.link.slots())?;
+    let link = connect(settings.link.linking(&host.backend))?;
     let marks = Marks::default();
     let disks = host.store.reader();
     // Ready once its disks hold every expert that the placement gives it, and those are loaded if asked for.
@@ -485,7 +509,7 @@ pub fn helper<T: TensorSource>(
         agree: |theirs: &[u8]| metal::check(theirs, &read, &shared),
         ready,
     };
-    let served = serving(
+    let served = serving::<Landing, _, _, _, _, _>(
         &link,
         (&*host.backend, &queue),
         (&*host.catalog, &*host.store),
@@ -493,7 +517,9 @@ pub fn helper<T: TensorSource>(
         |_: &Placement| Ok(()),
         Some(&marks),
     );
+    let counts = link.counts();
     let closed = link.close(Some(Instant::now() + CLOSING));
+    let in_place = counts.map_or(0, |counts| counts.in_place.load(Ordering::Relaxed));
     let (answered, ()) = served?;
     closed?;
     Ok(Served {
@@ -501,6 +527,7 @@ pub fn helper<T: TensorSource>(
         marks: marks.means(),
         layers: marks.layers(),
         read: host.store.reader().bytes(),
+        in_place,
     })
 }
 
@@ -582,7 +609,8 @@ pub fn alone<'a, T: TensorSource>(
     folder: &Folder<'a, T>,
     settings: &Settings,
 ) -> Result<Single<'a, T>> {
-    let host = host::<T, Link>(folder, settings, settled(folder, settings)?, None)?;
+    let made = metal::backend(&settings.store, &settings.host)?;
+    let host = host::<T, Link>(folder, settings, (settled(folder, settings)?, made), None)?;
     if settings.load.preload {
         preload(&host.store, &host.catalog, &settings.store, |_| true)?;
     }

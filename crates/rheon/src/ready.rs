@@ -26,7 +26,9 @@ use rheon_core::{
 };
 use rheon_layers_base::BestTokens;
 use rheon_layers_moe::{MoeCombine, RunsExperts};
-use rheon_parallel_expert::{Answers, ExpertParallel, ExpertTensors, Marks, Placement};
+use rheon_parallel_expert::{
+    Answers, Copied, Exchange, ExpertParallel, ExpertTensors, Marks, Placement, Reads,
+};
 use rheon_plan::{Pass, Takes};
 use rheon_sched_single::{Engine, Held, Settings};
 use rheon_transport::{Requests, Serves};
@@ -34,22 +36,23 @@ use rheon_transport::{Requests, Serves};
 /// How long stopping waits for the links to be let go of.
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// The engine of a rank that routes, with its experts split by a placement.
-pub type Split<B, A, L, S, G> = Engine<
+/// The engine of a rank that routes, with its experts split by a placement, its replies coming back as `M` says.
+pub type Split<B, A, L, S, G, M = Copied> = Engine<
     B,
     A,
-    ExpertParallel<B, <A as Architecture<B>>::Experts, Arc<L>, Arc<S>, G>,
+    ExpertParallel<B, <A as Architecture<B>>::Experts, Arc<L>, Arc<S>, G, M>,
     <B as Backend>::Queue,
 >;
 
 /// The rank that routes: its engine, the links to the others, and where the exchanges spend their time.
-pub struct Routing<B, A, L, S, G>
+pub struct Routing<B, A, L, S, G, M = Copied>
 where
     B: Backend,
     A: Drive<B>,
     L: Requests,
+    M: Exchange<B, Arc<L>>,
 {
-    engine: Split<B, A, L, S, G>,
+    engine: Split<B, A, L, S, G, M>,
     links: BTreeMap<u16, Arc<L>>,
     marks: Arc<Marks>,
 }
@@ -61,7 +64,7 @@ where
     clippy::too_many_arguments,
     reason = "the parts of a rank, until the builder"
 )]
-pub fn routing<B, A, L, S, G>(
+pub fn routing<B, A, L, S, G, M>(
     backend: Arc<B>,
     (model, config, state): (A, A::Config, A::State),
     queue: B::Queue,
@@ -70,7 +73,7 @@ pub fn routing<B, A, L, S, G>(
     store: Arc<S>,
     guesses: G,
     settings: Settings,
-) -> Result<Routing<B, A, L, S, G>>
+) -> Result<Routing<B, A, L, S, G, M>>
 where
     B: Backend + BestTokens + ReadBack + MoeCombine,
     A: Drive<B>,
@@ -78,10 +81,11 @@ where
     L: Requests + 'static,
     S: ExpertStore<B> + 'static,
     G: Guesses + 'static,
+    M: Exchange<B, Arc<L>>,
     <A::Experts as Experts>::By: RunsExperts<B, A::Experts>,
 {
     let told = placement.clone();
-    let pass = ExpertParallel::<B, A::Experts, _, _>::new(
+    let pass = ExpertParallel::<B, A::Experts, _, _, (), M>::exchanging(
         Arc::clone(&backend),
         placement,
         links.clone(),
@@ -141,14 +145,15 @@ fn close_when_free<L>(mut link: Arc<L>, close: impl Fn(L) -> Result<()>) -> Resu
     }
 }
 
-impl<B, A, L, S, G> Routing<B, A, L, S, G>
+impl<B, A, L, S, G, M> Routing<B, A, L, S, G, M>
 where
     B: Backend,
     A: Drive<B>,
     L: Requests,
+    M: Exchange<B, Arc<L>>,
 {
     /// The engine.
-    pub const fn engine(&mut self) -> &mut Split<B, A, L, S, G> {
+    pub const fn engine(&mut self) -> &mut Split<B, A, L, S, G, M> {
         &mut self.engine
     }
 
@@ -179,7 +184,7 @@ where
 /// A rank that serves: answers the hello on `link` with `answers`, making its guesser with `guesses` before it acknowledges the
 /// placement, then answers requests with `store`'s experts of `catalog` until the rank that routes stops. Returns how many it
 /// answered, and the guesser.
-pub fn serving<B, X, S, V, G>(
+pub fn serving<R, B, X, S, V, G>(
     link: &V,
     (backend, queue): (&B, &B::Queue),
     (catalog, store): (&ExpertCatalog<X>, &S),
@@ -194,6 +199,7 @@ where
     S: ExpertStore<B>,
     V: Serves,
     G: Guesses,
+    R: Reads<B, V>,
 {
     let mut ready = Guessing {
         answers,
@@ -203,7 +209,7 @@ where
     rheon_parallel_expert::hear(link, &mut ready)?
         .ok_or_else(|| Error::InvalidConfig("the rank that routes stopped first".into()))?;
     let guesses = (ready.made).ok_or_else(|| Error::InvalidConfig("no guesser".into()))?;
-    let served = rheon_parallel_expert::serve_with(
+    let served = rheon_parallel_expert::serve_by::<R, _, _, _, _, _>(
         link,
         (backend, queue),
         catalog,
