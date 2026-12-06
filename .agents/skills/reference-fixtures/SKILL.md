@@ -1,13 +1,20 @@
 ---
 name: reference-fixtures
-description: Prove a rheon layer, op or model right against the model authors' public code, with fixtures of made-up weights and the invariance tests its promises need. Use when adding a layer, op, kernel or model to rheon, writing or extending a fixture generator, choosing tolerances, or checking a device backend against the CPU.
+description: Prove a rheon layer, op or model correct against the model authors' public code, with fixtures of made-up weights and the invariance tests its promises need. Use when adding a layer, op, kernel or model to rheon, writing or extending a fixture generator, choosing tolerances, or checking a device backend against the CPU.
 ---
 
 # Reference fixtures
 
-What a model computes is decided by its authors' public code at a pinned version, never by another engine's bytes
-([Numbers and speed](../../../docs/plans/00-numbers-and-speed.md)). A numerical claim is proven by a fixture; types prove only
-structure.
+Correctness is rheon's *Right* promise ([the design's numbers](../../../docs/design.md#numbers)): close to the model's public
+reference code, within stated limits. Who decides what:
+
+| Question | Decided by |
+| ---- | ---- |
+| What the model computes | Its authors' public code, at a pinned version; never another engine's bytes |
+| What compressed weights mean | The format's own definition |
+| Where values round, in which order sums run | rheon's arithmetic profile, named in plans, states and measurements |
+
+A numerical claim is proven by a fixture; types prove only structure.
 
 ## Generators
 
@@ -47,13 +54,12 @@ Traps that cost earlier ports rounds:
 
 ## Tolerances
 
-Set the metric, its scale, a check that values are finite, and the bound per operation, dtype and arithmetic profile
-([Numbers and speed](../../../docs/plans/00-numbers-and-speed.md#checking-right)). A bound is a claim, written in the test with its
-reason:
+Set the metric, its scale, a check that values are finite, and the bound per operation, dtype and arithmetic profile. A bound is a
+claim, written in the test with its reason:
 
 - Calibrate on inputs apart from those the test checks; measure the spread first, then set the bound and quote it in the plan.
-- Exact operations (gathers, routes, selections, integer work) are byte for byte. Picks made on identical scores with the same tie
-  rule (two rheon paths, a device against the CPU) are exact.
+- Exact operations (gathers, integer work) are byte for byte. Selection is exact on identical scores with the same tie rule (two
+  rheon paths, a device against the CPU); the computed scores and weights around it are compared under their own bounds.
 - Against the authors' code, every pick outside the ambiguous band agrees. Inside it, a pick may be swapped only for a candidate whose
   score, with its error allowance, overlaps the cutoff (twice the bound when both scores share one absolute allowance): a near tie may
   go either way, a much worse candidate may not.
@@ -84,8 +90,8 @@ Choose checks at the level that owns the promise, byte for byte on their own bac
 
 ## Edge cases
 
-Write them as tests, not comments: NaN and infinite inputs; ±0; ties (which id wins); values that underflow (a GPU may flush
-subnormals: flush on both sides or test for it); NaN payloads (compare NaN as NaN, not by bits, where a backend may change the
+Write them as tests, not comments: NaN and infinite inputs; ±0; ties (which id wins); values that underflow (test subnormals with the behavior the
+arithmetic profile specifies; a GPU may flush them); NaN payloads (compare NaN as NaN, not by bits, where a backend may change the
 payload); a step that keeps no rows; sizes past `u32`; integer tensors in a checkpoint (I32 and I64, their shapes and byte counts);
 empty and single-row inputs.
 

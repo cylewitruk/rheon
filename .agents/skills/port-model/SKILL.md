@@ -7,19 +7,28 @@ description: Port a model or model family that rheon doesn't support yet, from i
 
 A port is a plan of small steps, each built against the model authors' code, reviewed until clean, then accepted. What the port adds
 is capabilities that other families can use, not a model-shaped fork. Read [`AGENTS.md`](../../../AGENTS.md),
-[Model families](../../../docs/families.md) and [Numbers and speed](../../../docs/plans/00-numbers-and-speed.md) first; this skill
-doesn't repeat them. Two sibling skills carry the details: [reference-fixtures](../reference-fixtures/SKILL.md) for correctness and
-[bench-protocol](../bench-protocol/SKILL.md) for speed.
+[Model families](../../../docs/families.md) and [the design's numbers](../../../docs/design.md#numbers) first; this skill doesn't
+repeat them. Sibling skills carry the details: [reference-fixtures](../reference-fixtures/SKILL.md) for correctness,
+[bench-protocol](../bench-protocol/SKILL.md) for speed, [new-capability](../new-capability/SKILL.md) for each new composable piece,
+and [device-kernel](../device-kernel/SKILL.md) for GPU work.
 
-## 0. How to work
+## 0. Settle up front
 
-Honor what the user has already authorized (a standing go to continue, the use of machines, downloads). Where nothing is settled
-yet, agree it when it first matters:
+Honor what the user has already authorized. Settle the rest before the step that needs it, ideally all at once at the start, so the
+work doesn't stall on a question later:
 
-- **Autonomy:** a go after each step, or carry on through the plan and stop only for what "When to ask" lists.
-- **Resources:** the disk the checkpoint needs (with room for the download cache), which existing files may be replaced, which
-  machines may be used for timing and when.
-- **What counts as accepted:** how adopted rounds are marked and backed up (for example: staged, plus a patch).
+| Topic | Settle |
+| ---- | ---- |
+| Reviewer | Who reviews designs and code: a person, a reviewer skill or tool the user has, a subagent, or nobody; how to send it a round; whether an existing review thread is to be resumed |
+| Autonomy | A go after each step, or carry on through the plan and stop only for "When to ask"; when and how to report |
+| Version control | How adopted rounds are marked and backed up (for example: staged, plus a patch); who commits, pushes and opens pull requests (commits may need the user's signature); branch names |
+| Downloads | Which checkpoints; gated repositories (the user accepts licenses and authenticates in their own environment; never a token value in a file or prompt); the disk, with room for the download cache; which existing files may be replaced |
+| Machines | Which hosts and devices exist (for device tests and topologies); the window reserved for exclusive timing, links between hosts included; what else may run beside them |
+| Reference environment | Where the authors' code runs (an existing environment, or one the agent may create at pinned versions) |
+| Comparisons | Which other engines are in scope, and whether to install them or convert checkpoints for them |
+| Budget | Limits on time, subagents or review cost |
+
+Record the answers in the step record (`assets/step-record.md`), so a later session doesn't ask again.
 
 ## 1. Survey
 
@@ -50,7 +59,7 @@ Map the model onto what rheon has. Write it as three lists:
 | List | Holds |
 | ---- | ---- |
 | Already covered | Pieces another family uses, unchanged |
-| New capabilities | Each named for what it does, with its home crate (`layers-*`, `mixers`, `experts`, `decoder`, backends), held against three unlike families |
+| New capabilities | Each named for what it does, with its home crate (`layers-*`, `mixers`, `experts`, `decoder`, backends); when one changes a shared contract, checked against three unlike families |
 | Small pieces | Options of existing pieces: an activation choice, a default that differs, a rounding order |
 
 For each new capability, look for an existing one it generalizes (an index, a router, a residual kind). Extracting a shared rule is
@@ -64,19 +73,11 @@ with the sizes and a proposed order; ask whether to draft a plan unless they've 
 
 ## 3. The plan
 
-Take the next free number on `main` (check `origin/main` and open pull requests). Model it on
-[plan 24](../../../docs/plans/24-qwen35.md) and [plan 28](../../../docs/plans/28-qwen4.md):
-
-| Section | Holds |
-| ---- | ---- |
-| Opening | What the model is, against the nearest family rheon has |
-| What is right | The reference code and its version; comparisons and what each is for |
-| The open checkpoint | Its settings, read from `config.json`, its stored layout, and its sizes |
-| The model | A table of what differs from the nearest family |
-| One section per new capability | What it computes (exact enough to implement), where it lives, its speed questions |
-| Crates | What changes where |
-| Order | Numbered steps: what, and what it shows |
-| Not in this plan | What is left out, and why |
+Take the next free number on `main` (check `origin/main` and open pull requests), and start from
+[the plan template](assets/plan-template.md). Its sections: what the model is against the nearest family rheon has; what is right
+(the reference and its version, comparisons and what each is for); the open checkpoint (settings from `config.json`, stored layout,
+sizes); what differs from the nearest family; one section per new capability, exact enough to implement; crates; the order; what is
+left out. Each step gets an "as designed" section when its design is reviewed, and an "as built" one when it's adopted.
 
 An order that has worked, each step ending in a test that shows something; drop the steps the model doesn't need:
 
@@ -108,8 +109,8 @@ Review the plan until clean (section 5) before building, then start if the user 
    go in without another pass.
 7. **Adopt.** Update the plan's step section ("As built") with what was built and measured, and [`docs/status.md`](../../../docs/status.md).
    Back up the round (a patch, plus new untracked files) and check the backup applies, then mark it accepted the way the user's
-   workflow does (for example, staging it). Beside the backup, record the accepted base, open findings and deferrals, the last
-   verification (gates, where tests ran), and the next authorized step, so a fresh session can resume.
+   workflow does (for example, staging it). Update the [step record](assets/step-record.md) beside the backup, so a fresh session can
+   resume.
 8. **Next.** Go on if the user has said to; otherwise report and wait. When reporting, say which final edits the reviewer saw.
 
 If a step's design has to change while building it (an order, a deferral), say so in the next round, with the reason, and let the
@@ -117,8 +118,14 @@ review rule on it before relying on it.
 
 ## 5. Review
 
-An independent reviewer (another model or a person) reads every design and every code round. Resume the port's review thread for
-each round, so it keeps the earlier rounds. A round's prompt:
+The reviewer settled in section 0 reads every design and every code round. Resume the port's review thread for each round, so it
+keeps the earlier rounds.
+
+With no independent reviewer, self-check each design and round against [the review checklist](references/review-checklist.md),
+record that no independent review took place, and use the agreed acceptance process. Skip reviewer submission and verdicts; complete
+step 7 (adopt) after acceptance, and ask the user only about the decisions listed under "When to ask".
+
+A round's prompt:
 
 - **Header:** round N, a design or a code change; read-only.
 - **What changed:** each earlier finding, fixed (how, where), disputed (pointer to the reasoning) or deferred.
@@ -143,7 +150,8 @@ Ask the user when one of these becomes material, rather than deciding:
 - downloads, deletions (old checkpoints) and machine use not already authorized;
 - a disagreement with the reviewer that evidence doesn't settle.
 
-Everything else (an approach inside a step, a fix, a test) is settled with the reviewer.
+Everything else (an approach inside a step, a fix, a test) is settled with the reviewer, or by self-check against the checklist when
+there is none.
 
 ## Finish
 
