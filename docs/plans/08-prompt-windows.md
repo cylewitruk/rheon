@@ -2,7 +2,7 @@
 
 Step 8 of the [roadmap](../roadmap.md), and tried right after step 3. A long prompt is cut into chunks. Today each chunk goes through the whole model before the next one starts. This plan takes several chunks through the model *together, one layer at a time*. Such a group is a **window**.
 
-**Needs first:** [piece 8](../design.md#piece-8-prompt-chunks), the [plain engine](02-plain-engine.md) and [two hosts](03-expert-parallel.md).
+**Needs first:** fast execution within a prompt chunk (each row as if decoded alone), the [plain engine](02-plain-engine.md) and [two hosts](03-expert-parallel.md).
 
 ## Why
 

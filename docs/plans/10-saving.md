@@ -17,7 +17,7 @@ Each file stands alone and never changes. The engine saves only when it is told 
 
 | Part | Details |
 | ---- | ---- |
-| **Model** | Its [lasting identity](../design.md#model-identity): weights, config, expert map, mask, adapters, limits |
+| **Model** | Its [lasting identity](../design/training.md#model-identity): weights, config, expert map, mask, adapters, limits |
 | **Arithmetic** | Its name and version, the activation type and the hardware profile |
 | **Branch** | Name and version; its tokens; tokens read. Also, unless its [independence](00-numbers-and-speed.md#promises) is proven: the kinds of steps, cuts, drafts and accepted counts, as [plan 4](04-turns-and-prefixes.md#what-a-branch-remembers) keeps them |
 | **What is held** | Nothing, scores, a picked token, or the end |

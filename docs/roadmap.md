@@ -1,91 +1,109 @@
 # rheon: roadmap
 
-What comes next, in order. **[Status](status.md) says what is done, in progress and dropped.** [design.md](design.md) has the details, and its [phases](design.md#phases) say when a step is done.
-Numbers like (3) point to the [ideas](#ideas) at the end. What the trial program proved moves into rheon by [plan 23](plans/23-from-the-trial.md), across steps 2, 3, 4, 6 and 7.
+What comes next, in order, and why. [Status](status.md) says what runs today; the [design](design/overview.md) says how rheon is built;
+each step's plan says how it is done. Numbers like (3) point to the [ideas](#ideas) at the end.
 
 ## How the order was chosen
 
-rheon is a general engine, for models that fit in memory and models that don't. The *first* workload it is tried on is one coding agent with a very large model: one long conversation at a time, plus two to four small helpers now and then.
-That decides the order here, and nothing in the design. So:
+rheon is a general engine, for models that fit in memory and models that don't. The *first* workload it is tried on is long
+interactive decoding of one conversation with a very large model, with a few short concurrent sequences now and then; the first
+hardware is two unequal Apple silicon hosts linked by Thunderbolt, with a model larger than both hosts' memory. That decides the
+order here, and nothing in the design. So:
 
 1. **Nothing works without it.** A real model has to run, and be measured, before anything is made faster.
 2. **Waiting that a person notices** comes first: reading a long prompt, and the time per token.
-3. **Safe before risky.** What can't change answers comes before what can. The rest needs a quality test first, and is off unless asked for.
-4. **Measured before guessed.** An idea whose gain depends on a number we don't have waits for that number. Two ideas that compete are compared as time saved per session.
+3. **Safe before risky.** What can't change answers comes before what can. The rest needs a quality test first, and is off unless
+   asked for.
+4. **Measured before guessed.** An idea whose gain depends on a number we don't have waits for that number. Two ideas that compete
+   are compared as time saved per session.
 
 ## Order
 
-Pieces 6 to 8 of the [build order](design.md#build-order) are designed. [Numbers and speed](plans/00-numbers-and-speed.md) comes before and beside them.
-
-| Step | Design | What it settles | Ideas |
+| Step | What it settles | State | Ideas |
 | ---- | ---- | ---- | ---- |
-| 0 | **[Numbers and speed](plans/00-numbers-and-speed.md)** | What is right, what stays the same, what is measured. Checks against the models' public code, a scoreboard, and experiments for rheon's own arithmetic and kernels | 26 |
-| 1 | **Baseline and checks** | Which reference run, prompts, chunk boundaries and cache states everything is compared with. How time is measured, and how noisy it may be: a cold prompt, a short follow-up, time per committed token, alone and with helpers. The coding quality test, whose baseline is taken with the unmodified model | |
-| 1b | **[Composable models](plans/15-composable-models.md)** | A model as a list of choices that anyone can replace, with ready-made ones; kernels that take pieces; hooks; mixed experts. Two slices on the CPU first, the second with step 2b. Step 2's builder waits for the first slice, [Experts as parts](plans/16-expert-parts.md) | 35, 40 |
-| 2 | **Plain engine and memory** | From token ids to prompt, greedy choice, end of text and continuation, on one host. What memory is split into, sized to a budget. A conversation stays in memory between turns | 21 |
-| 2b | **A second model that fits in memory** | A small, common family, dense first: Llama, with a checkpoint of a few hundred million weights. It has grouped query heads, positions by rotation and shared embeddings, none of which the first model has. Shows that nothing is tied to one model, and that a resident model pays nothing for streaming. Its scores are compared with its public code, and its speed with MLX on the same machine. A dense model can't show that resident *experts* are free; a small expert model follows. Needs its own plan | |
-| 3 | **Smallest expert parallelism** | Two unequal hosts, one link, explicit ownership. Each host computes only its own experts, in prompts and in decoding. Ordered combining, cancelling, deadlines | |
-| 4 | **Turns, shared prefixes and forks** | Which part of an earlier conversation may be reused without changing bytes, what is kept and dropped, and helpers' share of memory | 11, 28 |
-| 5 | **One routed layer, from router to result** | Measuring its parts. Cheaper bookkeeping, fewer launches, and the next work prepared early. GPU-side lookup and recorded commands only if measurements ask for them | 22, 23, 26, 27 |
-| 6 | **Loading experts** | Bounded direct reads first, with failed reads and refills under the GPU, and running a given expert mask. Then each on its own, measured: cache rules, read-ahead in prompts and in decoding, record order, more disks, disk straight to GPU | 8, 9, 10, 12, 13, 14 |
-| 7 | **Guessing ahead, one conversation** | One verifier with rollback. Copying from the prompt, and the model's own guesser, compared on real coding text. How far ahead, and when to stop. Rows together in attention, wider exact windows | 2, 3, 4, 24, 25 |
-| 8 | **Prompt windows** | Several chunks go through the model together, so that a layer's experts are read once for all of them. Then, perhaps, overlap | |
-| 9 | **Helpers** | Small batches whose members come and go, reading while others write, reading while a tool runs | 16, 29 |
-| 10 | **Conversations on disk** | A versioned format, save and restore. Spilling a cache that is in use only if measurements ask for it | 30 |
-| 11 | **More from several hosts** | Better shares, then copies of popular experts, then several links. Splitting conversations, and reading and writing apart, get plans of their own | 15, 17, 18, 19, 20 |
-| 12 | **Guessing ahead in batches, and other guessers** | Which row belongs to which conversation; trees; trained guessers and draft models behind one interface | 1, 5, 6, 7 |
-| 13 | **What may change answers** | After the quality test of step 1, one at a time, off by default: choosing expert masks; fewer experts per token; fewer bits for rare experts; a lossy cache format. Merging and skipping layers stay research. Loaded experts first (38) isn't built, as answers would depend on timing | 31, 33 to 39 |
-| 14 | **Training** | Running with adapters, one layer alone, one dense layer taught on the CPU; then more kinds of layer and distillation | 40 |
+| 0 | **[Numbers and speed](plans/00-numbers-and-speed.md):** what is right, what stays the same, what is measured | In part: the native profile; checks against public code. Missing: a scoreboard, portability, accuracy limits as a contract | 26 |
+| 1 | **[Baseline and checks](plans/01-baseline.md):** the reference runs, prompts and cache states everything is compared with; how time is measured | In part: the benchmark harness and its first case. Waits for the maintainer's decisions | |
+| 1b | **[Composable models](plans/15-composable-models.md):** a model as a list of replaceable choices, with ready-made ones | In part: experts and routing as parts; shared states; composed decoders. Missing: composed kernels on Metal, adapters, the rest of the slots | |
+| 2 | **[Plain engine and memory](plans/02-plain-engine.md):** token ids to prompt, choice, end and continuation, on one host; memory sized to a budget | In part: `rheon-sched-single` with saved points and checked drafts. Missing: the builder, memory budgets, forks in the engine | 21 |
+| 2b | **[A second model that fits in memory](plans/18-second-model.md):** a small, common, dense family (Llama) | In part: a made-up Llama on the CPU. Missing: Metal, a real checkpoint | |
+| 3 | **[Smallest expert parallelism](plans/03-expert-parallel.md):** two unequal hosts, one link, explicit ownership | Built on two hosts. Missing: replies without copies, the placement from a file, memory budgets | |
+| 4 | **[Turns, shared prefixes and forks](plans/04-turns-and-prefixes.md)** | In part: checkpoints and forks in memory; one branch with saved points. Missing: named branches, forks in the engine, budgets for points | 11, 28 |
+| 5 | **[One routed layer, from router to result](plans/05-routed-layer.md)** | In part: launches, experts found on the GPU, rows in place. Missing: the rest of the microseconds, going on before a route is known | 22, 23, 26, 27 |
+| 6 | **[Loading experts](plans/06-loading-experts.md):** reads, cache rules, read-ahead, more disks | In part: most of it is built and measured | 8, 9, 10, 12, 13, 14 |
+| 7 | **[Guessing ahead, one conversation](plans/07-guessing-ahead.md)** | In part: the model's own guesses for GLM-5 and Qwen4, checked in the step; GLM-5's decision on the device is built and measured. Missing: enabling that decision in the plain scheduler; copying from the prompt | 2, 3, 4, 24, 25 |
+| 8 | **[Prompt windows](plans/08-prompt-windows.md):** chunks together so a layer's experts are read once; prompt chunks computed fast, each row as if decoded alone | In part: Native Metal reads a chunk's rows together. Missing: windows across chunks, so a layer's experts are read once for several | |
+| 9 | **[Helpers](plans/09-helpers.md):** small batches whose members come and go | Not started | 16, 29 |
+| 10 | **[Conversations on disk](plans/10-saving.md):** a versioned format, save and restore | Not started | 30 |
+| 11 | **[More from several hosts](plans/11-more-hosts.md):** better shares, copies of popular experts, several links, more ranks | Not started | 15, 17, 18, 19, 20 |
+| 12 | **[Guessing ahead in batches, and other guessers](plans/12-more-guessing.md)** | Not started | 1, 5, 6, 7 |
+| 13 | **[What may change answers](plans/13-may-change-answers.md):** after the quality test, one at a time, off by default | Not started | 31, 33, 34, 35, 37 |
+| 14 | **[Training](plans/14-training.md):** adapters, one layer alone, then more | Not started | 40 |
 
-| Phase | Steps it covers |
+**Step 2b can be built beside step 3.** **Step 8 is tried right after step 3,** beside step 4 and before 6 and 7. Steps 4 and 5 can be
+built side by side. Steps 6 and 7 are tried side by side, and measurements order them again. Step 12 doesn't need step 11.
+
+Beside the order, more models and backends:
+
+| Plan | State |
 | ---- | ---- |
-| 1 | 0, 1 and the first slice of 1b |
-| 2 | Pieces 6 to 8, 1 and 2 |
-| 3 | 2 (memory budgets), 4 (checkpoints in memory, shared prefixes), 5 (lanes), 6 (with masked runs that equal masked reference runs, and the repacked records' manifest and checksum, if files are repacked), 10 (checkpoints on disk) |
-| 4 | 3 (expert parallelism), 11 (splitting sequences, and the rest) |
-| 5 | 7, 8, 9 and 12. Lossless paged caches are part of 9. What isn't shipped because it doesn't pay is closed by its measurement |
-| 6 | 2b begins it; the rest is deferred |
+| [Qwen3.5 with experts](plans/24-qwen35.md) | Made-up on the CPU and Metal; next the real 35B, and the comparison with MLX |
+| [CUDA](plans/25-cuda.md) | Written; its device tests wait for a GPU, then a real model |
+| [Qwen3.8-Flash-Next](plans/26-qwen38.md) | Planned |
+| [Every affine width](plans/27-affine-widths.md) | Planned |
+| [Qwen4](plans/28-qwen4.md) | Runs its real checkpoint; next tiled products and a comparison with llama.cpp |
 
-**Step 2b can be built beside step 3.** **Step 8 is tried right after step 3,** beside step 4 and before 6 and 7. Steps 4 and 5 can be built side by side. Steps 6 and 7 are tried side by side, and measurements order them again. Step 12 doesn't need step 11.
+## Not yet planned
 
-**Deferred:** shipped shader libraries, a minimum Rust version, the serving runtime, more architectures and backends. Their [open questions](design.md#open-questions) stay open.
+What the design leaves room for, with no plan yet:
+
+| Area | Work |
+| ---- | ---- |
+| Engine | A typestate builder; text to text; plans reused per shape; observability and captures; a serving runtime; Python bindings; a dynamic-dispatch adapter |
+| Numbers | (A Portable profile, its portability probes and a versioned arithmetic contract are step 0's.) Qualifying Native at real sizes, on compressed weights and over long runs; comparing picked blocks directly with the authors' code |
+| Backends | Kernels compiled ahead of time (`.metallib`, PTX); waits on the device; a fused shared expert; byte fixtures on other GPU generations; `f16` scales; Replay's prompt-chunk recipes |
+| Experts | More cache rules and predictors; hints from the routing rank to every rank; mapped files against direct reads, measured; a locked slot pool; bypassing the file cache off macOS; repacked records; GGUF and NVFP4 formats |
+| Several hosts | (A `Topology` and placement read from a file are step 3's; placement from measured rates is step 11's.) Data, pipeline and tensor parallelism; a rank that routes and serves; a group-wide failure domain; a TCP transport; a remote expert tier |
+| Caches | Paged, compressed and spilled caches |
+| Toolchain | A minimum Rust version policy |
+
+Open risks: the effort of Metal kernels for every attention kind, and testing on few kinds of hardware.
+
 **Not rheon's:** trimming context (32) is the client's choice of what to send.
 
 ## Why these places
 
-- **Two hosts early (3).** The routed experts of the first target are about 160 GiB, more than either host holds. One host is the control that shows the engine is right. It runs if its working set fits; what people will use is two.
-- **A conversation that stays in memory (2) comes before one that is saved (10).** Most turns continue the last one. How much saving to disk is worth is: prompts not read again per session, times what each costs. That is measured against tokens per session times what a faster token saves.
-- **The routed layer (5) before loading (6).** In the prototype's profile, each host's call for experts took about 2 ms, overlapping with the other's, for 0.15 ms of weight traffic when nothing had to be loaded.
-  Sending to the peer later made one configuration 15% slower, though it shortened local work. So the whole layer is designed at once, and judged by its last branch.
-- **Guessing (7) beside loading (6), not after it.** Two measurements of different work say different things. One profile went from 329 ms for one row to 722 ms for about three, so that needs more than 2.19 committed tokens to win. Verifying two tokens cost 1.65 times a
-  step, for about 1.8 accepted. A trial decides, and it counts drafting, rejection and replay.
-- **Prediction (9)** has no bound yet for guessing the next token's experts. For the *next layer's*, perfect and timely guesses would have saved at most about 17% of decode, on one masked trace. Replay (6) gives a bound for each.
-- **Prompt windows (8) early.** If every chunk used every expert, a cold prompt of 100,000 tokens would read them all 49 times, and 7 times in windows of 8 chunks. That is about 600 seconds less of ideal reading. How many experts chunks really share is measured first.
-- **Overlapping prompts (in 8)** took 12.7% off a long prompt in the prototype, without changing its answer. Its hosts both computed all experts of a prompt, so this is measured again after step 3.
+- **Two hosts early (3).** The routed experts of the first target are about 160 GiB, more than either host holds. One host is the
+  control that shows the engine is right. It runs if its working set fits; what people will use is two.
+- **A conversation that stays in memory (2) comes before one that is saved (10).** Most turns continue the last one. How much saving
+  to disk is worth is prompts not read again per session, times what each costs, measured against tokens per session.
+- **The routed layer (5) before loading (6).** In the reference prototype's profile, each host's call for experts took about 2 ms,
+  overlapping with the other's, for 0.15 ms of weight traffic when nothing had to be loaded. Sending to the peer later made one
+  configuration 15% slower, though it shortened local work. So the whole layer is designed at once, and judged by its last branch.
+- **Guessing (7) beside loading (6), not after it.** In one profile a step went from 329 ms for one row to 722 ms for about three, so
+  guessing needs more than 2.19 committed tokens a step to win. A trial decides, and it counts drafting, rejection and replay.
+- **Prediction (9)** has no bound yet for guessing the next token's experts. For the *next layer's*, perfect and timely guesses would
+  have saved at most about 17% of decode, on one masked trace; so prediction is pluggable, not foundational.
+- **Prompt windows (8) early.** If every chunk used every expert, a cold prompt of 100,000 tokens would read them all 49 times, and 7
+  times in windows of 8 chunks. How many experts chunks really share is measured first.
+- **Overlapping prompts (in 8)** took 12.7% off a long prompt in the prototype, without changing its answer. Its hosts both computed
+  all experts of a prompt, so this is measured again on rheon's split.
 - **Splitting sequences over hosts (15)** paid off at 8 to 16 conversations at once, which isn't the main use.
 
 ## Ideas
 
-| Ideas | Design today |
+| Ideas | State |
 | ---- | ---- |
-| 1 batched guesses, 2 longer guesses, 4 adaptive guesses | `spec-mtp` |
-| 3 copying from the prompt | Named: `spec-ngram` |
-| 5 trees, 6 trained guesser, 7 draft model | Open |
-| 8 read-ahead for prompts | Open; read-ahead in decoding is `predict` |
-| 9 trained predictor | An interface and simple predictors; none is trained |
-| 10 cache rules, 12 more disks, 13 disk to GPU | `cache-policy`, `experts-ssd` |
-| 11 short follow-ups | Open |
-| 14 experts laid out together | Records are laid out, not ordered |
-| 15 splitting sequences, 16 reading while writing | `parallel-data`, `sched-batch` |
-| 17 copies, 18 moving work, 19 reading and writing apart, 20 several links | Open; `topology` describes the hardware |
-| 21 no interpreter between steps | Native; the plan's stages are read at run time on purpose |
-| 22 GPU-side lookup, 23 fewer stops, 26 fused kernels | Execution model |
-| 24 rows together in attention | Prompts: Piece 8. Verified rows: open |
-| 25 wider exact windows | The window is a setting; wider exact shapes aren't proven |
-| 27 recorded commands | An experiment |
-| 28 more conversations kept, 30 on disk | `checkpoint` |
-| 29 reading while a tool runs | Open |
-| 31 lossy cache format | Named: `kv-quant` |
-| 33 deeper pruning, 34 per layer | Running a mask is designed; choosing one isn't |
-| 35 mixed bits | Formats are per tensor; choosing them isn't designed |
-| 32 trimming context, 36 to 40 | Open |
+| 10 rules of what to keep; 21 no interpreter between steps; 22 experts found on the GPU; 23 fewer stops | Built |
+| 26 fused kernels; 28 conversations kept in memory | In part |
+| 13 disk straight to the GPU (Metal's loading queue) | Tried, dropped: scattered reads were slower |
+| 1 batched guesses, 2 longer guesses, 4 adaptive guesses; 3 copying from the prompt; 5 trees, 6 a trained guesser, 7 a draft model | Planned (7, 12) |
+| 8 read-ahead for prompts; 9 a trained predictor; 12 more disks (built: two copies); 14 experts laid out together | Planned (6) |
+| 11 short follow-ups | Planned (4) |
+| 15 splitting sequences; 16 reading while writing; 17 copies; 18 moving work; 19 reading and writing apart; 20 several links | Planned (9, 11) |
+| 24 rows together in attention; 25 wider exact windows; 27 recorded commands | Planned (5, 7, 8) |
+| 29 reading while a tool runs; 30 conversations on disk | Planned (9, 10) |
+| 31 a lossy cache format; 33 deeper pruning; 34 per layer; 35 mixed bits; 37 fewer experts per token | Planned (13) |
+| 40 training | Planned (14) |
+| 36, 39 | Research |
+| 38 loaded experts first | Not built: answers would depend on timing |
+| 32 trimming context | Not rheon's |

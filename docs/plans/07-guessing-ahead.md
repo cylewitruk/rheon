@@ -38,7 +38,7 @@ a rejection, and report how far each width differs. Every width can be used; the
 
 ## Undoing wrong guesses
 
-Attention caches just [don't publish](../design.md#piece-6-kv-contiguous) the wrong rows. Recurrent layers are harder: their state has already gone through them.
+Attention caches just [don't publish](../design/backends.md) the wrong rows. Recurrent layers are harder: their state has already gone through them.
 
 | | How | Cost |
 | ---- | ---- | ---- |

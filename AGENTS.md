@@ -1,8 +1,8 @@
 # Agent guide: rheon
 
 rheon is a fast, hardware- and model-agnostic inference engine for language models, whether they fit in memory
-or not, built from composable capabilities. [`docs/design.md`](docs/design.md) is the source of truth; read the relevant sections before
-changing the design or the code.
+or not, built from composable capabilities. The design documents in [`docs/design/`](docs/design/overview.md) are the source of
+truth; read the relevant ones before changing the design or the code.
 
 ## Agnostic by construction
 
@@ -15,7 +15,7 @@ changing the design or the code.
   that architecture's crate and its arithmetic contract. Op families live in `layers-*` crates, kernels in backends;
   a backend never names a model.
 - **Any family is the goal,** and the first model's habits aren't rules. Hold a change to core, plans or a `layers-*` contract
-  against three unlike families ([Model families](docs/families.md)).
+  against three unlike families ([Model families](docs/design/families.md)).
 - **Platform specifics stay behind portable contracts.** Metal, macOS and RDMA details live in backend and
   transport crates; core traits don't know about them.
 - **Test beyond the first target.** Parallelism and placement tests use emulated ranks with varying counts and
@@ -64,8 +64,7 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 - **Translate into generic terms.** "Host A waits for host B" becomes "the routing rank waits for the owning peer";
   "host B's cache is N GiB" becomes "expert-cache budgets are unequal". Keep the finding, drop the shape.
 - **Keep what pays.** A capability stays if its effect is measured in rheon and it changes no answer, or is off unless
-  asked for. Training is checked against numerical gradients
-  (see [`docs/design.md`](docs/design.md#pruning-and-training)).
+  asked for. Training is checked against numerical gradients ([training](docs/design/training.md)).
 - **Keep private details out of this repository.** It is public: don't name private projects, machines, paths,
   run names or workloads in code, docs or commit messages.
 
@@ -73,8 +72,7 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 
 - *Right:* close to the model's public reference code, within published limits.
 - *Independent:* cuts, batches, hosts and memory change no byte, on paths and hosts that tests have qualified.
-- Bytes of other engines are a test tool (*Replay*), never the goal. See [`docs/design.md`](docs/design.md#numbers) and
-  [Numbers and speed](docs/plans/00-numbers-and-speed.md).
+- Bytes of other engines are a test tool (*Replay*), never the goal. See [numbers](docs/design/numbers.md).
 
 ## Working in this repo
 
@@ -87,7 +85,7 @@ capabilities are worth building (from measured effects), outputs to replay, and 
 - Tests that need a device say so: `#[ignore = "needs a CUDA device"]` for CUDA, `#![cfg(target_os = "macos")]` for Metal.
   Without the device, check the test itself by running it once with the CPU backend in the device's place. A test has
   passed only where it ran; say where.
-- Design changes go into `docs/design.md`, or a plan in `docs/plans/`, first and are reviewed until clean before implementation.
+- Design changes go into `docs/design/`, or a plan in `docs/plans/`, first and are reviewed until clean before implementation.
 - A plan takes the next free number on `main`. If another branch's plan lands with that number first, renumber yours, and
   the links to it, before it lands.
 - A change that finishes, starts, drops or measures something updates [`docs/status.md`](docs/status.md), and its plan, with it.

@@ -5,7 +5,6 @@ use std::{env, error::Error, fs, path::PathBuf, time::Instant};
 use rheon::{
     Backend, Drive, Queue, ReadBack, SequenceState,
     base::BestTokens,
-    glm5::Config,
     lower::Lower,
     plan::{Pass, Takes},
     ready::{
@@ -17,8 +16,6 @@ use rheon::{
     transport_jaccl::Link,
 };
 use serde_json::json;
-
-use crate::standing::Standing;
 
 /// The command's arguments.
 struct Args {
@@ -75,13 +72,11 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         "{}",
         json!({"settings": serde_json::to_value(&settings)?, "unread": read.unread})
     );
-    let config: Config = serde_json::from_slice(&fs::read(args.model.join("config.json"))?)?;
     // SAFETY: nothing changes the model's files while this runs.
     let checkpoint = unsafe { Checkpoint::map(&args.model) }?;
-    let tensors = Standing::new(&checkpoint, config.router.experts);
     let folder = Folder {
         dir: &args.model,
-        tensors: &tensors,
+        tensors: &checkpoint,
     };
     let begun = Instant::now();
     let mark = |what: &str| {
@@ -95,6 +90,11 @@ pub fn main() -> Result<(), Box<dyn Error>> {
             let mut single = glm5_flash::alone(&folder, &settings)?;
             mark("alone");
             run(single.engine(), &args.tokens, args.new)?;
+            println!(
+                "{}",
+                json!({"layers_asked_ready_late": single.marks().layers(), "guessed_new": single.guessed(), "accuracy": single.accuracy(),
+                    "read_bytes": single.read()})
+            );
         }
         "lead" => {
             let mut lead =
@@ -145,7 +145,8 @@ where
         "{}",
         json!({"engine": true, "prompt": tokens.len(), "reused": done.reused, "read": done.read, "prompt_s": done.prompt_s,
             "decoded": done.ids.len(), "rounds": done.rounds, "checked": done.checked, "right": done.right,
-            "ms_after_8": done.ms_after_8, "ms_per_call_after_8": done.ms_per_call_after_8, "ids": done.ids})
+            "ms_after_8": done.ms_after_8, "ms_per_call_after_8": done.ms_per_call_after_8, "ids": done.ids,
+            "calls_ms": done.calls_ms})
     );
     Ok(())
 }

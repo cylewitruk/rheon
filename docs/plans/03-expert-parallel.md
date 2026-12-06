@@ -4,7 +4,7 @@ Step 3 of the [roadmap](../roadmap.md). The first target's experts (about 160 Gi
 
 This is the smallest version: every expert has one owner, and one host runs the rest of the model. Two unequal hosts are tested first. Nothing assumes two.
 
-**Needs first:** the [plain engine](02-plain-engine.md). The [cluster rules](../design.md#cluster) hold here too, and aren't repeated.
+**Needs first:** the [plain engine](02-plain-engine.md). The [cluster rules](../design/cluster.md) hold here too, and aren't repeated.
 
 ## Who does what
 
@@ -22,7 +22,7 @@ A helper never sees tokens or the conversation, only rows of numbers.
 1. The lead reads the route at the router's boundary, and splits the picks by owner.
 2. It **queues** the helpers' parts, then starts its own. Queuing never waits. (In the prototype, sending later made one setup 15% slower.)
 3. A thread per link sends what is queued and takes replies, by itself. It never waits for the GPU or for the lead.
-4. Everyone loads the experts they miss and computes, in [waves](../design.md#piece-8-prompt-chunks) if needed. Nobody computes what someone else owns, in prompts or in writing.
+4. Everyone loads the experts they miss and computes, in [waves](../design/backends.md) if needed. Nobody computes what someone else owns, in prompts or in writing.
 5. When its own part and all checked replies are there, the lead combines them in the route's order, and adds the shared expert once.
 
 A helper has two threads too: one for the link, which always hears a stop, and one that waits for the GPU.

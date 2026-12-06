@@ -1,0 +1,160 @@
+# Execution
+
+## Core traits
+
+Dispatch is static throughout. [`EngineApi`](../../crates/rheon-core/src/engine.rs) is the one object-safe trait, so an
+adapter can box any engine.
+
+| Trait | Crate | Role |
+| ---- | ---- | ---- |
+| `Backend` | `rheon-core` (`backend`) | Device: buffers, queues, batches, completions and host signals; allocation and row moves |
+| `Queue`, `Batch` | `rheon-core` (`backend`) | A batch records commands; `Queue::commit` never blocks and returns its `Completion`. `Batch::wait` orders it after a completion; `Batch::retain` keeps a lease until it completes |
+| `DeviceBuffer`, `BufferWriter` | `rheon-core` (`backend`) | A buffer handle; write access only from `&mut`; `in_use` while a writer or an unfinished command holds it |
+| `Completion`, `Signal` | `rheon-core` (`backend`, `host`) | One-shot completion point and its single host producer |
+| `Architecture` | `rheon-core` (`arch`) | A model: its config, `SequenceState`, expert catalog; builds a `StepPlan` per `StepShape` and lowers the blocks it owns |
+| `Drive` | `rheon-core` (`drive`) | What a step driver needs beyond that: end tokens, scores, where a step is cut and what the host does at each landing |
+| `SequenceState` | `rheon-core` (`arch`) | One sequence's state: checkpoint, restore, stage, publish |
+| `Lower` | `rheon-core` (`lower`) | Encodes the stages it owns; lowerers compose as tuples and share one `Bindings` table |
+| `ExpertStore`, `Guesses` | `rheon-core` (`experts`) | Leases of expert slots; what a lowering tells a guesser of experts ([Experts](experts.md)) |
+| `MtpHead`, `Persist`, `ExactOn`, `Hinted` | `rheon-core` (`capability`) | Capability bounds, each with a compile-fail test |
+| `Pass` | `rheon-plan` | A plan rewrite that names the lowerer for the blocks it inserts; passes compose as tuples (`(A, B)` runs `A` then `B`, `()` is the identity) |
+| `MoeExperts`, `MoeCombine`, `MoeBlock`, `MoeRouted`, `MoeEarly` | `rheon-layers-moe` | MoE op families. Outputs are `&mut`, so a leased expert buffer is never an output. `MoeBlock` defaults to experts into scratch, then combine; backends override it with fused kernels |
+| `Model` | `rheon-decoder` | A decoder's choices (mixer, feed-forward, experts, residual, ends) as types; `Decoder<M>` implements `Architecture` and `Drive` for any `Model` |
+| `State` | `rheon-states` | What a layer keeps of a sequence; `States` keeps all of a model's and publishes all or nothing |
+
+`rheon-sched-single` is the plain engine: one conversation on one host, over any `Drive` model and `Pass`.
+
+**Combine order is the architecture's.** `MoeCombine` rounds each weighted output to `T` and adds in `T`, in the order
+the route carries: `Routing`'s `CombineOrder` (expert-id order, the default and GLM-5's, or pick order), set by the
+architecture when it produces the route. Another architecture's exact contract can use the same op family.
+
+## Completion points
+
+Lanes are joined by `Completion`s. Each has exactly one producer, a committed batch or a host `Signal` (I/O, network),
+and is created only together with it, so every completion resolves, once.
+
+- **Failure propagates.** A batch that waits on a failed completion skips its remaining commands, leaves their outputs
+  untouched and fails with the same cause. Within a batch, work behind a failed part may still run, so its outputs are
+  unknown; the batch fails with its earliest cause and nothing is published.
+- **Abandoned producers fail.** A `Signal` dropped unresolved fails its completion with `Error::Abandoned`.
+- **No shared completions.** Independent producers never share one, so a read that finishes early can't satisfy the
+  wait for one still in flight.
+- **Commit never blocks,** so a batch may wait on work submitted later.
+
+Every backend uses the host completions of `rheon_core::host`:
+
+- **Metal and CUDA:** a queue's worker (`rheon-queue`) splits a batch at its waits, prepares each part while what it
+  waits on runs, and commits the part only once that has succeeded; batches resolve in commit order. Waiting on a
+  shared event instead of a completion handler was put off: about 2 to 3%.
+- **CPU:** each queue runs its batches on a worker thread. A panicking command fails its batch and the worker keeps
+  running; a stopped queue fails its queued batches.
+
+## Step IR
+
+The step IR (`rheon_core::ir`) is in core because `Architecture::plan` returns it. A `StepPlan` is built for one
+`StepShape` (`Prefill { tokens }`, `Decode { sequences }`, `Verify { draft }`). It holds stages, each a `Block` bound to
+a `Lane` (GPU, I/O, NIC or CPU), with the `ValueId`s it reads and writes and the sequence states it uses (`StateUse`:
+writes, reads the step, reads what is kept). Dependencies follow from def-use.
+
+- **Blocks are roles, not algorithms.** Delta attention and latent attention are both `Attention`; a plain residual and
+  hyper-connections are both `ResidualStep`. The architecture that lowers a block knows which it is, so a new
+  algorithm doesn't extend the enum; a new role does, and that is a change to core.
+- **Signatures.** Each block has a fixed operand signature (value kinds read and written, in order); `validate`
+  rejects a stage whose operands don't match. Value kinds: tokens, activations, residual mixes, routes, pick sets and
+  per-pick outputs.
+- **Residual blocks** carry what a hyper-connection computes before a sublayer and uses after it: `ResidualEnter`
+  writes `[input, mix]`, `ResidualStep` reads `[streams, output, mix]` and writes `[streams, input, mix]`,
+  `ResidualExit` writes `[streams]`.
+- **The final row is a value.** `ResidualMerge` writes it, `Head` reads it, and a draft layer reads the same row:
+  `DraftInput` joins it with the next tokens' embeddings, so the draft never reruns the backbone. With `decided`, the
+  device also decides what a check keeps. `Best` picks each row's token on the device.
+- **Shared experts** are a `FeedForward` stage beside the routed experts, joined by `Add` after the combine, so the
+  shared output is added once, after the ordered, rounded routed sum. Expert parallelism rewrites only `Moe`.
+  `MoeShared` is the fused form; the fusion pass that would produce it isn't built.
+- **Token parts.** `TokenIds` gives the ids by which a part reads its tables, the host gathers those rows, and
+  `TokenRows` adds them to the streams; `TokenStreams` is the same with tables on the device. `Router { tokens }`
+  routes on tokens as well.
+- **Lowering.** `lower::check` validates the plan and confirms a lowerer owns every stage; `lower::encode` hands each
+  stage to the first owner in a tuple of `Lower`s, the architecture first, then each pass's lowerer.
+- **Values go after their last reader.** `Bindings` drops a value once the stage after its last reader is lowered,
+  unless a driver keeps it. About 4 GB less in a 1,024-token prompt chunk of GLM-5.3-Flash, counted from tensor sizes.
+
+### Cuts and landings
+
+A router's route is produced on the device during the step. `Drive::cuts` says where a plan is cut, and
+`Step::encode_segmented` commits it in segments:
+
+- **`Cut::Land`**: the host takes part. The segment is committed, then the landing callback runs at once, before the
+  step waits on it, so the host can start work early. A landing that reads a device result calls `Boundary::wait()`
+  first: a route landing reads the picks and binds the route; a token-id landing reads the ids; a gathered-rows landing
+  finishes the host's gather and binds its buffer. The MoE block's lowering then requests local expert reads, and the
+  exchange's lowering sends requests to peers. After the callback, the step waits on the segment, and what follows waits on it too.
+- **`Cut::Submit`**: the next segment follows at once in queue order and runs even if this one fails, so it may write
+  only the step's own buffers. At most three such segments run ahead of the host by default (`Step::run_ahead`).
+- **Routes that stay on the device.** `Bound::DeviceRoute` and `MoeRouted` run a layer's experts from a route the host
+  never reads, when every pick's expert is listed (loaded); then the router needs no landing. `MoeEarly` starts the
+  listed experts before the route reaches the host and finishes the rest after it, with the same bytes.
+
+Plan, lowerers and bindings are the same across segments, and publication waits for every segment.
+
+## Sequence state
+
+- **Facade.** `EngineApi` is a single-sequence, object-safe facade (`prefill`, `decode`, `reset`).
+- **`SequenceState`.** Each sequence owns its state and committed position, with `checkpoint`, `restore`,
+  `stage(tokens)`, `stage_checked(tokens)` and `publish(step, accepted)`.
+- **Submission boundary** (`rheon_core::sequence`). A `Step` owns its batches and every sequence it advances, so staged
+  state can't be separated from the batches that encode it:
+  1. `Step::stage` reserves a step: its `Pending` holds the positions and memory it writes, while the committed state
+     doesn't change. A sequence has at most one step outstanding, so its steps publish in order.
+  2. `Step::encode` (or `encode_segmented`) lowers a plan into the step's batch. Lowering sees each sequence's
+     committed state read-only, plus its staged step.
+  3. `Step::submit` commits the last batch.
+  4. `Submitted::finish(sequences, accepted)` waits for every segment. Only success publishes, for every sequence at
+     once; any failure discards them all.
+- **Guards.** Membership is frozen once a plan is encoded, and a plan is encoded at most once. Staged token counts must
+  fit the shape: one per sequence for decode, the declared length for prefill, the draft plus the held token for
+  verify. A plan rejected before anything is encoded leaves the step retryable but unsubmittable; a failure once
+  encoding started poisons it. Every batch carries a backend-assigned `BatchId`, so a batch swapped out through
+  `batch_mut` or `LowerCx::batch` is refused.
+- **Cancellation never blocks.** Dropping a `Submitted`, or a `Step` with committed segments, while any segment is
+  unresolved hands its staged state to the sequence's retirement list; the sequence stays busy (`stage` and `restore`
+  are refused) until they resolve. Dropping a `Step` that committed nothing discards its steps. A refused `restore`
+  hands the checkpoint back.
+- **Dropping a sequence mid-flight** may return its memory to a pool early. This is deliberately not prevented by
+  having the queue own retired state, which would need type erasure on the data plane. Safety comes from the
+  memory-reuse rule: memory is not reused while its buffer is `in_use`.
+- **Commit.** A checked step (`stage_checked`) keeps recurrent state after each of its rows, so any accepted prefix
+  truncates in place (`Commit::Truncated`). A state that can't keep the accepted prefix answers `Commit::Replay`: the
+  engine restores the pre-step checkpoint and re-reads the accepted tokens.
+- **Rows stay where they are.** `Rows` keeps a sequence's rows in one memory where the backend places buffers behind
+  each other (`Backend::alloc_after`, `Grown`), moved only when it is full. One attention layer after 128,000 rows:
+  5.55 to 1.83 ms on an Apple silicon GPU. It replaced a tail of free rows that one state owned.
+- **Shapes.** A prompt is read in chunks of at most `Settings::chunk` tokens, one step each. Where an architecture's
+  exact contract fixes kernel shapes (GLM-5's does), the shapes kernels see stay fixed as occupancy changes.
+
+## Execution model
+
+- **One expert-route landing per MoE layer.** In a decode step, the host lands once per routed layer for its route, after
+  its router, unless the route stays on the device. Other landings are separate (a model with tables read from disk lands
+  for their token ids and gathered rows even when its expert routes stay on the device). At a route landing the host reads and
+  binds the picks; lowering what follows sends each owning peer its rows, issues demand reads for local misses and
+  guesses for later layers, and lets the rest of the layer go on. Nothing else in the layer, attention included, reads a value back to the host.
+- **Judge by the latest branch.** Sending peer requests as soon as the route is known is measured, not a rule: staging
+  them later shortened local work but lengthened the peer branch more, and decode got 15% slower on two Apple silicon
+  hosts. A scheduling change is judged by the latest branch finish time per layer.
+- **Device-side waits only on independent producers.** A GPU-side wait is allowed only on a producer that progresses
+  independently of the waiting queue: an I/O lane, or a peer reply whose producing work isn't queued behind any wait
+  for it. Otherwise submission is gated on the host.
+- **Dependencies come from the architecture.** Each architecture declares what its router depends on (GLM-5's picks
+  depend on the layer's own attention output, so nothing routes early) and its reduction order. Lookahead from an
+  earlier hidden state is a guess and drives prefetch only. Going on into the next layer before its route is known is
+  put off: it needs its own numbers.
+- **Keep the device busy.** An Apple silicon GPU lowers its clock on short kernels and gaps of about 2 ms. The host
+  encodes ahead wherever the plan's dependencies and the one-outstanding-step rule allow, and the Metal backend can keep
+  the GPU awake (`keep_awake`): GLM-5.3-Flash on two hosts, 181.5 to 155 ms a token.
+- **The expert call is the main cost.** Each expert-running rank's call (lookup, host–device handoff, kernels) costs
+  far more than its weight traffic. On Apple silicon, one launch for all of a layer's experts brought a layer's experts
+  from 1.33 to 1.06 times MLX's time, and experts found on the GPU brought 8 resident layers from 1.41 to 1.02 times.
+- **Multi-row forwards.** A verify step reads the held token and the draft, so with a window of W rows drafts are
+  capped at W − 1 tokens. Batching several sequences into one decode (`Decode { sequences }` over a decode window) is
+  a shape the IR leaves room for; the plain engine runs one sequence.

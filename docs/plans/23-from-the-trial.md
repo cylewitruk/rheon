@@ -204,6 +204,40 @@ only (`QuantFormat`, `ExpertCatalog`), so no expert's layout is borrowed from an
 by what the disks hold, told in the hello as now. An expert that neither rank holds, or a layout that disagrees with the config,
 fails the start at both ends, named.
 
+*Part b, in today's code.* Layouts aren't sent as such: a layout is what the format makes of a matrix's tensors' descriptors, so the
+helper sends descriptors and the lead's format makes the layouts, as it does from its own files.
+
+- **Names.** The architecture says which matrices each layer's experts have, and which layers a checkpoint may lack (those that
+  guess further ahead): `rheon_arch_glm5::expert_names`, as `LayerNames`, which its `catalog` uses as well.
+- **What the lead lacks.** An expert none of whose matrices the format can read from the lead's own tensors. One that has some but
+  not all fails the start, named, as `Disks` would.
+- **The hello, in order** (`rheon-parallel-expert`, by tag; a message out of order fails the start; each wait bounded):
+  1. *Agree.* The lead sends what both must share, as JSON: the model's settings (`config.json`), its quantization and the `model`
+     section (the rounding profile, the extra layer). Not the engine's settings (the lead's alone), the guesses' (each rank's), the
+     store or the host. The helper compares them as it reads them (the settings parsed, so formatting doesn't count) and fails the
+     request naming the first part that differs; the lead fails with that reason. It establishes the same model and arithmetic, not
+     the same weights. Links of other sizes don't connect at all.
+  2. *Ask*, a layer at a time: the layer and the experts the lead lacks. The helper answers from its catalog and its tensors: for each
+     expert, each matrix's stored name (which a format's per-matrix settings go by) and each tensor's full name and descriptor, as the
+     format names them. Its reply is the answer's length; the lead then fetches the answer in pieces that fit any slot. A layer the
+     helper's catalog lacks is answered as such: fine for a layer a checkpoint may lack, a named failure for one it must have. An
+     expert of a layer it has but can't describe fails the request, named.
+  3. *The placement.* The helper acknowledges it only once it is ready to serve: its guesser made, and its disks holding every expert
+     the placement gives it, else it fails the request naming the first it lacks.
+  Once connected, a failure on either side before the placement is acknowledged stops the link, so the other side returns too.
+- **The lead's catalog.** Its own tensors, then the described ones (`Described`, in `rheon-core`: tensors known by their descriptors
+  and their matrices' stored names, whose bytes read as zeros, for building catalogs, which read no values), as `Layered`; the
+  architecture's `catalog` over that, unchanged. The model is loaded from the lead's own tensors only. Then `Disks` (which serve only
+  experts whose files the lead has), the store, the placement by what the disks hold, and the engine.
+- **The helper** builds its whole host from its own folder first, as now, then answers. Its folder is whole: a helper that lacks
+  experts fails before it connects, for every architecture. Learning those from the lead is the same step the other way, not taken.
+- **Removed:** `examples/glm5-flash/src/standing.rs`.
+- **Tests.** Over emulated links: agreeing and not; asks answered, a reply longer than a piece fetched whole; a layer the helper lacks,
+  optional and required; an expert neither holds, and a placement the helper can't serve, failing at both ends; a failure on the lead
+  after an ask returning at both ends. Catalogs from descriptors equal the whole folder's: a made-up GLM-5's whose lead lacks some
+  experts, all of one layer's among them; stacked experts with a per-matrix quantization override. That GLM-5 split over ranks gives
+  one host's tokens. On two hosts: the short program's tokens and time as part a's.
+
 *Removed* (part a): the trial's own step loop, split, guesser of experts, marks, its queue that notes batches, the reader benchmark,
 recording and replaying guesses, and given answers. Its last build and source are kept outside the repository, for comparing.
 
@@ -227,6 +261,49 @@ On both hosts with the reference's settings, in turn with the trial's last build
 | The short program | 112.4 | 54 of 73 | 74 |
 | The trial | 109.7 | 54 of 73 | 74 |
 | The short program, the helper's host alone | 311.9 | | 127 |
+
+**Step 5, part b, built.** As designed above. In `rheon-parallel-expert`: `agree`, `ask` (an answer's length, then pieces of 16 KiB),
+`described` (what the lead lacks, asked a layer at a time), `tell`, and `hear` with `Answers` (`FromCatalog` answers from a catalog);
+messages out of order fail. In `rheon-core`: `LayerNames` and `Described`. `rheon_arch_glm5::expert_names`, and Qwen's
+(`expert_names_of`, `rheon_arch_qwen4::expert_names`), which their catalogs use. `rheon::ready`: `serving` acknowledges the placement
+once the helper is ready (`metal::agreement` and `metal::check` for what both share); both ready-made engines' leads connect first,
+agree, learn what their folders lack, and if anything fails before routing stop the link and close it once nothing holds it
+(`ready::give_up`, with `Routing::finish`'s bounded wait); their helpers check that their disks hold every expert the placement gives
+them, by the placement's keys (`Placement::keys_of`, `metal::holds`), so also those of layers only the lead has. Qwen4 describes and
+catalogs experts as its store reads them (the quantized folder alone, if there is one, with only the checkpoint's embedding behind),
+and its hosts agree on the activations' type as each resolves it. The example program has no stand-ins any more. Tests: the hello over in-process links (agreeing
+and not, an answer of several pieces, layers the helper lacks, optional and not, an expert neither has, a placement the helper can't
+serve, a placement before agreeing, a fetch before an ask or past an answer's end, a layer of 65,536 experts, stacked experts with an
+8-bit override under a 4-bit default); the agreement check, and Qwen4's on the activations' type; readiness for a layer the helper
+never had; Qwen4's expert source; a made-up
+GLM-5 whose lead lacks every expert of one layer and one of another, which learns the whole folder's catalog, loads its model from its
+own tensors only, and split over two ranks gives one host's tokens.
+
+On both hosts with the reference's settings, the lead's folder holding only its own experts, in turn with part a's build (its
+stand-ins in place of the hello), every run with the reference's 128 tokens, the same in all:
+
+| Run | ms a token | Guesses right | Rounds | Lead ready, s |
+| ---- | ---- | ---- | ---- | ---- |
+| Part a | 116.4 | 54 of 73 | 74 | 11.4 |
+| Part b | 109.1 | 54 of 73 | 74 | 12.1 |
+| Part a | 108.7 | 54 of 73 | 74 | 4.8 |
+| Part b | 109.0 | 54 of 73 | 74 | 5.7 |
+
+The first run read from cold caches. The hello adds about 0.8 s to the lead's start; a token takes as long as before.
+
+**The first step after a prompt, measured.** An earlier note said it took about 0.8 s against 0.15 s for the others. On both hosts
+with part b's build and the reference's settings, the prompt of 283 tokens, two runs (the example now prints each call's time,
+`calls_ms`):
+
+| Run | Prompt, s | First round, ms | Next four, ms | Rounds after 20, median ms | ms a token after 8 |
+| ---- | ---- | ---- | ---- | ---- | ---- |
+| 1 | 13.7 | 305 | 250, 245, 220, 223 | 182 | 106.9 |
+| 2 | 14.1 | 485 | 254, 244, 227, 221 | 182 | 106.5 |
+
+The first token comes from the prompt; the first call only hands it over (0 ms). The first round costs about 60 to 240 ms more than
+the next: a cold start, with nothing guessed or loaded before it. Building kernels isn't the cause: 33 built during the prompt took
+11 to 21 ms in all. Qwen4 shows no such step. The time to the first token is the prompt's, about 14 s for 283 tokens; that is
+its own item.
 
 **Meanwhile, in the trial:** asking for the lead's own experts at the split instead of at their own block can save at most what
 passes between the two: 0.6 ms a token, measured. Not tried.

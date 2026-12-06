@@ -1,6 +1,6 @@
 //! Tensor descriptors and host views.
 
-use std::{borrow::Cow, ops::Range, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range, sync::Arc};
 
 use half::{bf16, f16};
 
@@ -244,6 +244,60 @@ impl<A: TensorSource, B: TensorSource> TensorSource for Layered<A, B> {
     }
 }
 
+/// Tensors known by their descriptors alone, as another host's checkpoint has them, and the names their matrices are stored under: for
+/// building catalogs, which read no values. Their bytes read as zeros.
+#[derive(Debug, Default)]
+pub struct Described {
+    descs: BTreeMap<String, TensorDesc>,
+    stored: BTreeMap<String, String>,
+    /// As many zeros as the largest tensor has bytes.
+    zeros: Vec<u8>,
+}
+
+impl Described {
+    /// Tensors with these names and descriptors, of matrices stored under these names (each matrix's, by its own); a matrix not named
+    /// is stored under its own.
+    pub fn new(
+        descs: impl IntoIterator<Item = (String, TensorDesc)>,
+        stored: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        let descs: BTreeMap<_, _> = descs.into_iter().collect();
+        let most = descs
+            .values()
+            .filter_map(TensorDesc::checked_byte_len)
+            .max();
+        Self {
+            zeros: vec![0; most.unwrap_or(0)],
+            stored: stored.into_iter().collect(),
+            descs,
+        }
+    }
+
+    /// How many there are.
+    pub fn len(&self) -> usize {
+        self.descs.len()
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.descs.is_empty()
+    }
+}
+
+impl TensorSource for Described {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        let desc = self.descs.get(name)?;
+        let bytes = self.zeros.get(..desc.checked_byte_len()?)?;
+        TensorView::new(desc.clone(), bytes).ok()
+    }
+
+    fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        self.stored
+            .get(name)
+            .map_or(Cow::Borrowed(name), |stored| Cow::Owned(stored.clone()))
+    }
+}
+
 /// Decodes each `N`-byte element.
 fn decode<const N: usize>(bytes: &[u8], element: impl Fn([u8; N]) -> f32) -> Vec<f32> {
     bytes.as_chunks().0.iter().map(|&b| element(b)).collect()
@@ -390,5 +444,24 @@ mod tests {
         assert_eq!(second.bytes(), [4, 5, 6]);
         assert_matches!(view.index(2), Err(Error::Shape(_)));
         assert_matches!(second.index(0).unwrap().index(0), Err(Error::Shape(_)));
+    }
+
+    #[test]
+    fn described_tensors_have_their_descriptors_and_zeros() {
+        let described = Described::new(
+            [
+                ("a".to_owned(), TensorDesc::new(DType::U32, [2, 3])),
+                ("b".to_owned(), TensorDesc::new(DType::BF16, [5])),
+            ],
+            [("m".to_owned(), "stack.m".to_owned())],
+        );
+        assert_eq!(described.stored("m"), "stack.m");
+        assert_eq!(described.stored("n"), "n");
+        let a = described.tensor("a").unwrap();
+        assert_eq!(a.desc(), &TensorDesc::new(DType::U32, [2, 3]));
+        assert_eq!(a.bytes(), &[0; 24]);
+        assert_eq!(described.tensor("b").unwrap().bytes().len(), 10);
+        assert!(described.tensor("c").is_none());
+        assert_eq!(described.len(), 2);
     }
 }

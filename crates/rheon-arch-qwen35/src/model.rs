@@ -3,8 +3,8 @@
 use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
 
 use rheon_core::{
-    Backend, CombineOrder, DType, Error, ExpertCatalog, ExpertStore, HostMatrix as _, Profile,
-    QuantFormat, Result, Set, TensorSource,
+    Backend, CombineOrder, DType, Error, ExpertCatalog, ExpertStore, HostMatrix as _, LayerNames,
+    Profile, QuantFormat, Result, Set, TensorSource,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
@@ -159,19 +159,32 @@ pub fn catalog_of<Q: QuantFormat>(
 ) -> Result<ExpertCatalog<Experts<Q>>> {
     let (prefix, _) = names(source)?;
     let mut catalog = ExpertCatalog::default();
-    for layer in 0..layers {
-        let at =
-            u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
-        let names: Vec<Vec<String>> = (0..experts)
-            .map(|e| {
-                ["gate", "up", "down"]
-                    .map(|part| format!("{prefix}layers.{layer}.mlp.experts.{e}.{part}_proj"))
-                    .into()
-            })
-            .collect();
-        catalog.add(format, source, at, params, &names)?;
+    for layer in expert_names_of(prefix, layers, experts)? {
+        catalog.add(format, source, layer.layer, params, &layer.experts)?;
     }
     Ok(catalog)
+}
+
+/// The matrices of the routed experts of `layers` layers of `experts` each, whose tensors are named after `prefix`.
+pub fn expert_names_of(prefix: &str, layers: usize, experts: usize) -> Result<Vec<LayerNames>> {
+    (0..layers)
+        .map(|layer| {
+            let at =
+                u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
+            let experts = (0..experts)
+                .map(|e| {
+                    ["gate", "up", "down"]
+                        .map(|part| format!("{prefix}layers.{layer}.mlp.experts.{e}.{part}_proj"))
+                        .into()
+                })
+                .collect();
+            Ok(LayerNames {
+                layer: at,
+                experts,
+                optional: false,
+            })
+        })
+        .collect()
 }
 
 /// How rows are routed: the authors' rounding.
@@ -441,20 +454,32 @@ pub fn router<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
     shape: [usize; 2],
     name: &str,
 ) -> Result<PartedWeights<B, Vec<f32>>> {
-    let matrix = loader.format.matrix(loader.source, name)?;
-    rheon_layers_base::load::check_matrix(name, matrix.shape(), shape)?;
     Ok(PartedWeights {
-        matrix: loader.f32s(
-            &matrix
-                .values()?
-                .into_iter()
-                .map(|w| dtype.round(w))
-                .collect::<Vec<_>>(),
-        )?,
+        matrix: loader.f32s(&router_values(
+            loader.format,
+            loader.source,
+            dtype,
+            shape,
+            name,
+        )?)?,
         bias: None,
         pick: Vec::new(),
         eligible: Vec::new(),
     })
+}
+
+/// The matrix of [`router`] on the host.
+pub fn router_values<Q: QuantFormat>(
+    format: &Q,
+    source: &impl TensorSource,
+    dtype: DType,
+    shape: [usize; 2],
+    name: &str,
+) -> Result<Vec<f32>> {
+    let matrix = format.matrix(source, name)?;
+    rheon_layers_base::load::check_matrix(name, matrix.shape(), shape)?;
+    let values = matrix.values()?.into_iter();
+    Ok(values.map(|w| dtype.round(w)).collect())
 }
 
 /// The shared expert of rows of type `dtype`, `hidden` wide, `inner` inside, scaled by its gate.

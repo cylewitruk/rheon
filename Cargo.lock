@@ -658,6 +658,7 @@ dependencies = [
  "rheon-layers-ssm",
  "rheon-mixers",
  "rheon-parallel-expert",
+ "rheon-predict",
  "rheon-sched-single",
  "rheon-states",
  "rheon-transport-inproc",
@@ -879,9 +880,12 @@ name = "rheon-parallel-expert"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "rheon-experts",
  "rheon-layers-moe",
  "rheon-plan",
+ "rheon-quant-mlx",
  "rheon-transport",
+ "rheon-transport-inproc",
 ]
 
 [[package]]
@@ -905,6 +909,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
+ "rheon-layers-moe",
 ]
 
 [[package]]

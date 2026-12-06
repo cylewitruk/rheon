@@ -19,9 +19,9 @@ use rheon_arch_glm5::{
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
     Architecture as _, Backend as _, Commit, Completion as _, Cut, DType, Dense, DeviceBuffer as _,
-    Error, ExpertCatalog, ExpertKey, Experts, Guesses, Priority, Profile, RecordArithmetic, Result,
-    Sequence, SequenceState as _, Set, Step, TensorDesc, TensorSource, TensorView,
-    WeightArithmetic,
+    Error, ExpertCatalog, ExpertKey, Experts, Guesses, Layered, Priority, Profile,
+    RecordArithmetic, Result, Sequence, SequenceState as _, Set, Step, TensorDesc, TensorSource,
+    TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
@@ -33,7 +33,7 @@ use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
     Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu,
 };
-use rheon_parallel_expert::{ExpertParallel, Placement};
+use rheon_parallel_expert::{ExpertParallel, FromCatalog, Placement, hear};
 use rheon_sched_single::{Held, Read as EngineRead, Settings as EngineSettings};
 use rheon_transport::{Requests, Serves};
 use rheon_transport_inproc::{Requester, Server};
@@ -1470,7 +1470,7 @@ fn missing_settings_are_those_of_the_public_code() {
 }
 
 #[test]
-fn nested_settings_of_delta_attention_go_before_flat_ones() {
+fn nested_glm_delta_attention_go_before_flat_ones() {
     let nested =
         r#""linear_attn_config": {"num_heads": 2, "head_dim": 3, "short_conv_kernel_size": 3}"#;
     let delta = |replacement: &str| {
@@ -3770,7 +3770,13 @@ fn lookahead(
         .map(|(layer, router)| {
             (
                 layer,
-                rheon_predict::Gate::new(router.weight, router.bias).unwrap(),
+                rheon_predict::Gate::<Sigmoid, Best>::new(
+                    router.weight,
+                    router.bias.len(),
+                    DType::F32,
+                    router.bias,
+                )
+                .unwrap(),
             )
         })
         .collect();
@@ -3842,22 +3848,15 @@ fn a_dropped_pick_after_a_right_guess_reads_again_only_that_round() {
     }
 }
 
-#[test]
-fn both_guesses_on_both_ranks_change_no_tokens() {
-    let want = conversation(&mut engine_of(not_guessing_model()));
-    let placement = placed(|key| key.expert % 2);
-    let (asks, serves) = rheon_transport_inproc::link();
-    let theirs = placement.clone();
-    let serving = thread::spawn(move || {
-        let backend = Backend::new();
-        let queue = backend.new_queue().unwrap();
-        let store = Arc::new(experts());
-        let guesses = lookahead(Arc::clone(&store), &theirs, 1);
-        let catalog = catalog_of(&drafting(DType::F32).with_profile(Profile::Native));
-        let with = (None, &guesses);
-        rheon_parallel_expert::serve_with(&serves, (&backend, &queue), &catalog, &*store, with)
-            .unwrap()
-    });
+/// A guesser of experts.
+type Guessing = Arc<rheon_predict::Lookahead<Backend, Store>>;
+
+/// An engine of the made-up model with its extra layer on rank 0, its experts split by `placement` over `links` and guessed ahead;
+/// and its guesser.
+fn drafting_split<L: Requests + 'static>(
+    placement: &Placement,
+    links: BTreeMap<u16, L>,
+) -> (SplitEngine<L, Guessing>, Guessing) {
     let backend = Arc::new(Backend::new());
     let config = drafting(DType::F32).with_profile(Profile::Native);
     // With the extra layer's experts, which run here.
@@ -3877,23 +3876,118 @@ fn both_guesses_on_both_ranks_change_no_tokens() {
     .with_drafts(&Dense, &Weights::new(), &Coverage::default())
     .unwrap();
     let config = model.config().clone();
-    let guesses = lookahead(Arc::clone(&store), &placement, 0);
-    let links = BTreeMap::from([(1, asks)]);
+    let guesses = lookahead(Arc::clone(&store), placement, 0);
     let pass = ExpertParallel::new(Arc::clone(&backend), placement.clone(), links, store)
-        .guessing(guesses);
+        .guessing(Arc::clone(&guesses));
     let state = model.state().unwrap();
     let queue = backend.new_queue().unwrap();
-    let mut engine =
+    let engine =
         rheon_sched_single::Engine::new(backend, model, config, state, queue, pass, settings(), ())
             .unwrap();
-    engine.read(&TOKENS).unwrap();
-    let mut picks: Vec<u32> = (0..3).map(|_| engine.decode().unwrap()).collect();
-    let follow = [&TOKENS[..], &picks, &[7, 2]].concat();
-    engine.read(&follow).unwrap();
-    picks.extend((0..3).map(|_| engine.decode().unwrap()));
-    assert_eq!(picks, want);
+    (engine, guesses)
+}
+
+#[test]
+fn both_guesses_on_both_ranks_change_no_tokens() {
+    let want = conversation(&mut engine_of(not_guessing_model()));
+    let placement = placed(|key| key.expert % 2);
+    let (asks, serves) = rheon_transport_inproc::link();
+    let theirs = placement.clone();
+    let serving = thread::spawn(move || {
+        let backend = Backend::new();
+        let queue = backend.new_queue().unwrap();
+        let store = Arc::new(experts());
+        let guesses = lookahead(Arc::clone(&store), &theirs, 1);
+        let catalog = catalog_of(&drafting(DType::F32).with_profile(Profile::Native));
+        let with = (None, &guesses);
+        rheon_parallel_expert::serve_with(&serves, (&backend, &queue), &catalog, &*store, with)
+            .unwrap()
+    });
+    let (mut engine, _) = drafting_split(&placement, BTreeMap::from([(1, asks)]));
+    assert_eq!(conversation(&mut engine), want);
     drop(engine);
     assert!(serving.join().unwrap() > 0);
+}
+
+/// One host alone is one rank, with no links: guessing experts there changes no tokens, through prompts, decoding and checks of the
+/// model's own guesses.
+#[test]
+fn both_guesses_on_one_rank_change_no_tokens() {
+    let want = conversation(&mut engine_of(not_guessing_model()));
+    let (mut engine, guesses) = drafting_split(&placed(|_| 0), BTreeMap::<u16, Requester>::new());
+    assert_eq!(conversation(&mut engine), want);
+    assert!(guesses.counts()[0] > 0);
+}
+
+#[test]
+fn one_rank_without_a_guesser_plans_as_the_plain_engine() {
+    let plain = new_engine(settings());
+    let alone = engine_guessing(&placed(|_| 0), BTreeMap::<u16, Requester>::new(), |_| {
+        None::<Guessing>
+    });
+    for shape in [
+        StepShape::Prefill { tokens: 4 },
+        StepShape::Decode { sequences: 1 },
+    ] {
+        let landings = |scored| [plain.landings(shape, scored), alone.landings(shape, scored)];
+        let [want, got] = landings(Scored::Every).map(Result::unwrap);
+        assert_eq!(got, want, "{shape:?}");
+    }
+}
+
+/// A layer, a row its router saw, and what that row picked.
+type Pair = (u16, Vec<f32>, Vec<u16>);
+
+/// What each layer's router saw and picked, row by row, on the rank that routes: a layer's picks come before its rows.
+#[derive(Default)]
+struct Heard {
+    picked: Mutex<BTreeMap<u16, Vec<Vec<u16>>>>,
+    pairs: Mutex<Vec<Pair>>,
+}
+
+impl Guesses for Heard {
+    fn saw(&self, layer: u16, x: &[u8], dtype: DType, rows: usize) {
+        let picked = self.picked.lock().unwrap().remove(&layer).unwrap();
+        let width = x.len() / dtype.size_bytes() / rows;
+        let view = TensorView::new(TensorDesc::new(dtype, [rows, width]), x).unwrap();
+        let values = view.to_f32s().unwrap();
+        let rows = values.chunks_exact(width).zip(picked);
+        let mut pairs = self.pairs.lock().unwrap();
+        pairs.extend(rows.map(|(row, picks)| (layer, row.to_vec(), picks)));
+    }
+
+    fn picked(&self, layer: u16, route: &rheon_core::Routing) {
+        let rows = route.rows.iter().map(|row| row.ids.clone()).collect();
+        self.picked.lock().unwrap().insert(layer, rows);
+    }
+}
+
+#[test]
+fn each_layers_gate_picks_what_its_route_picks() {
+    let heard = Arc::new(Heard::default());
+    let told = Arc::clone(&heard);
+    let mut engine = engine_guessing(&placed(|_| 0), BTreeMap::<u16, Requester>::new(), |_| told);
+    conversation(&mut engine);
+    let config = config(DType::F32);
+    let top = config.router.top;
+    let routers = rheon_arch_glm5::routers(&config, &Weights::new()).unwrap();
+    let pairs = heard.pairs.lock().unwrap();
+    assert!(!pairs.is_empty());
+    for (layer, row, picks) in pairs.iter() {
+        let router = &routers[layer];
+        let gate = rheon_predict::Gate::<Sigmoid, Best>::new(
+            router.weight.clone(),
+            router.bias.len(),
+            DType::F32,
+            router.bias.clone(),
+        )
+        .unwrap();
+        let mut guessed = gate.best(row, top);
+        let mut picks = picks.clone();
+        guessed.sort_unstable();
+        picks.sort_unstable();
+        assert_eq!(guessed, picks, "layer {layer}");
+    }
 }
 
 #[test]
@@ -3920,4 +4014,104 @@ fn guesses_give_way_to_what_is_needed() {
         let needed = rheon_parallel_expert::needed(&*store, &guesses, 2, &picks);
         assert_eq!(needed.unwrap().len(), 1, "expert {expert}");
     }
+}
+
+/// The rank that routes lacks every expert of layer 1 and one of layer 3: it agrees with the serving rank, learns their tensors from
+/// it, and builds the catalog of the whole folder; split, the two give one host's tokens.
+#[test]
+fn a_lead_that_lacks_experts_learns_them_from_the_helper_and_gives_one_hosts_tokens() {
+    let want = conversation(&mut new_engine(settings()));
+    let glm = config(DType::F32);
+    let names = rheon_arch_glm5::expert_names::<Routed>(&glm).unwrap();
+    let lacks = |name: &str| {
+        name.contains("layers.1.mlp.experts.") || name.contains("layers.3.mlp.experts.2.")
+    };
+    let whole = Weights::new();
+    let partial = Weights(
+        whole
+            .0
+            .iter()
+            .filter(|(name, _)| !lacks(name))
+            .map(|(n, v)| (n.clone(), v.clone()))
+            .collect(),
+    );
+    let (requester, server) = rheon_transport_inproc::link();
+    let helper = thread::spawn(move || {
+        let (backend, catalog, store) = (Backend::new(), catalog(), experts());
+        let (names, tensors) = (
+            rheon_arch_glm5::expert_names::<Routed>(&config(DType::F32)).unwrap(),
+            Weights::new(),
+        );
+        let mut answers = FromCatalog {
+            catalog: &*catalog,
+            names: &names,
+            tensors: &tensors,
+            agree: |theirs: &[u8]| match theirs {
+                b"glm" => Ok(()),
+                _ => Err(Error::InvalidConfig("other settings".into())),
+            },
+            ready: |_: &Placement| Ok(()),
+        };
+        hear(&server, &mut answers).unwrap().unwrap();
+        let queue = backend.new_queue().unwrap();
+        rheon_parallel_expert::serve(&server, &backend, &queue, &catalog, &store).unwrap()
+    });
+    rheon_parallel_expert::agree(&requester, b"glm").unwrap();
+    let described = rheon_parallel_expert::described(&requester, &Dense, &partial, &names).unwrap();
+    let learned =
+        rheon_arch_glm5::catalog::<Routed>(&glm, &Dense, &Layered(&partial, described)).unwrap();
+    let full = catalog();
+    for (layer, experts) in full.layers() {
+        for expert in 0..EXPERTS {
+            let key = ExpertKey { layer, expert };
+            assert_eq!(
+                learned.layout(key).unwrap(),
+                full.layout(key).unwrap(),
+                "{key:?}"
+            );
+            assert_eq!(
+                learned.tensors(key).unwrap(),
+                full.tensors(key).unwrap(),
+                "{key:?}"
+            );
+        }
+        assert_eq!(learned.layer(layer).unwrap().count(), experts.count());
+    }
+    // What this host lacks runs there, and every other odd expert.
+    let layers: Vec<(u16, usize)> = full
+        .layers()
+        .map(|(layer, experts)| (layer, experts.count()))
+        .collect();
+    let owner = |key: ExpertKey| {
+        u16::from(key.layer == 1 || (key.layer == 3 && key.expert == 2) || key.expert % 2 == 1)
+    };
+    let placement = Placement::by_rule(0, layers, owner);
+    rheon_parallel_expert::tell(&requester, &placement).unwrap();
+    let backend = Arc::new(Backend::new());
+    let store = Arc::new(experts());
+    // The model's own weights come from this host's tensors alone.
+    let model = Glm5::load(
+        Arc::clone(&backend),
+        glm.clone(),
+        &Dense,
+        &partial,
+        Arc::new(learned),
+        Arc::clone(&store),
+        &Coverage::default(),
+    )
+    .unwrap();
+    let pass = ExpertParallel::new(
+        Arc::clone(&backend),
+        placement,
+        BTreeMap::from([(1, requester)]),
+        store,
+    );
+    let state = model.state().unwrap();
+    let queue = backend.new_queue().unwrap();
+    let mut engine: SplitEngine =
+        rheon_sched_single::Engine::new(backend, model, glm, state, queue, pass, settings(), ())
+            .unwrap();
+    assert_eq!(conversation(&mut engine), want);
+    drop(engine);
+    assert!(helper.join().unwrap() > 0);
 }
