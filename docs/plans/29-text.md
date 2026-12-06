@@ -118,10 +118,11 @@ A seed fixes the draw; the same ids follow only where the scores are the same by
 2. **Penalties**: `score − frequency × count − presence × (count > 0)`, with `count` a token's occurrences among the reply's own ids so
    far: reasoning, tool markup and earlier tokens of this reply and choice, not the prompt and not the generation prefix. Counts start at
    zero per reply and choice and are rebuilt from the returned ids when a reply is resumed. A penalized greedy request takes the highest
-   penalized score here (ties to the lower id), on the host, not by `BestTokens`, and stops; with no candidate left, it fails.
+   penalized score here (ties to the lower id), not by `BestTokens` (on the host, or the device's choice from step 8), and stops; with
+   no candidate left, it fails.
 3. **Temperature**: the largest remaining score is subtracted first, then each is divided by the temperature, in `f32`. A difference
-   that overflows (scores near `±f32::MAX`) becomes negative infinity and is excluded, as is a quotient below the smallest `f32`; the
-   vectors pin this.
+   that overflows (scores near `±f32::MAX`) becomes negative infinity and is excluded: every quotient that isn't finite is excluded,
+   and every finite one stays, signed zero included; the vectors pin this.
 4. **Top-k** keeps the `k` highest scores, ties to the lower id. The kept tokens are sorted by score, high first, ties to the lower id;
    this order is used from here on.
 5. **Softmax**: each score minus the largest (0 after step 3), through rheon's portable `exp` (one `f32` implementation in `rheon-sample`, tested against
@@ -147,8 +148,62 @@ indices, each reading the prompt from its saved point. Both are the chooser's; s
 ### Where
 
 First on the host, from the last row's scores, which the decoder models already read back. The host reads the whole result buffer before
-taking its last row; the bytes read and the step's time are measured. Choosing on the device comes after, behind an optional op family,
-and must give the host's choices on the same scores and draws.
+taking its last row; the bytes read and the step's time are measured. Choosing on the device comes after
+([below](#on-the-device)), and must give the host's choices on the same scores and draws.
+
+### On the device
+
+Step 8. The step chooses its last scored row's pick by the arithmetic above, and the host reads one id in place of a row of scores.
+
+- **A stage of its own.** After the passes, the engine inserts `Block::Choose` right after the stage that writes the trunk's scores,
+  which are `Drive::result(plan, false)`, whether or not the plan also picks greedily. A round that decides in the step reads the pick
+  at its landing, before the guessing layer runs; cuts and landings are found on the final plan. It writes the last row's pick and a
+  status, two `u32`: 0 for a pick, 1 for a row with a NaN, 2 for nothing left, 3 for "choose on the host". It is only inserted when
+  the step is scored and read (not `Need::Nothing`). `Block::Best` is unchanged: every row's greedy id. A guessing layer's head keeps
+  what it reads today, scores or greedy ids. The model plans as it does today, so no family changes; decoder plans that pick aren't
+  needed, and are left for later.
+- **An op family, `ChooseTokens`** (`layers-base`): `chooses(chooser, dtype, width) -> bool`, and `choose_tokens(batch, dtype, width,
+  scores, chooser, position, counts, out)`. `counts` is the reply's distinct ids with their counts, host data that the backend uploads
+  and keeps until the batch resolves. It takes `rheon-sample`'s `Chooser`, so `layers-base` depends on `rheon-sample`, which depends
+  only on `core`. `rheon-sample` gains `choose_counted`, a pick from counts that `choose` and the CPU's implementation both call.
+- **Optional, as a slot.** `Engine<…, C = OnHost>`: `OnHost` chooses nothing on the device and needs nothing of the backend, so
+  existing builders don't change. `OnDevice` lowers `Block::Choose` with `ChooseTokens`. Both are in `layers-base`, beside `Picker`.
+- **Which picks.** A sampled pick with no limit and no log probabilities, and `top_k` at most 1024. Above 1024, or with no `top_k`, the
+  host chooses: a dispatch threshold, measured, not a refusal. Also a penalized greedy pick with no limit and no log probabilities,
+  which is an argmax and needs no `top_k`. Plain greedy stays with `Block::Best`, or the host's best; limits, log probabilities and
+  what the backend doesn't choose read the row, as now. A backend answers `chooses` for the dtype and width too.
+- **One path a step.** The engine settles each step's path once, before planning: scores to the host, the device's greedy ids, a
+  chosen id, or a bare forced id (which reads nothing). It is passed through `submit`, prefill's last chunk included. The position and
+  the counts come from the reply's ids, committed and pending, before encoding. The trunk's scores are kept with the step and read
+  only for status 3; a prompt's row read for status 3 is kept with its point, as the host's are, so a held pick is chosen again from
+  it. A round that decides in the step reads the id and status at its landing, and checks them before it binds what
+  follows. Status 1 and 2 are the host chooser's errors. A pick chosen with status 0 keeps no raw scores, so a held pick that doesn't
+  fit is chosen again by reading again, as one the device made greedily is today.
+- **The kernel** (Metal, CUDA) uses one threadgroup for the row, in `f32`, with no contracted products: Metal's `fp contract(off)`
+  and `precise::divide`, CUDA's compile options (`fmad`, `ftz` and `prec-div` set for IEEE).
+  - First, from the raw row: any NaN gives status 1, and the lowest raw +∞ is the pick.
+  - Penalties at the counted ids: a rounded product, then two subtractions, `(score − frequency × count) − presence`. A penalized
+    score that is NaN or −∞ drops out; only a raw NaN fails the row.
+  - A penalized greedy pick is the argmax of the penalized row. A +∞ made by a penalty wins it, the lowest id first.
+  - For a sampled pick, a +∞ made by a penalty leaves nothing finite after step 3, so status 2, as on the host.
+  - It selects the top `k` by a radix select on 64-bit keys (the finite tempered score's ordered bits, with −0 as +0, then the
+    complemented id), and sorts them by key in threadgroup memory. The keys are a total order, so any correct sort gives the host's order.
+  - One thread then runs steps 5 to 7 over the at most `k` tokens, in order, with the portable `exp` and Philox ported line for line.
+- **Subnormals.** Metal flushes `f32` subnormals to zero. This was measured on an Apple silicon GPU with the backend's options: a
+  smallest-normal halved gives 0, and −1 divided by 10³⁸ gives −0. CUDA's kernels keep them. Where a flush could change the pick, the
+  Metal kernel writes status 3 and the host chooses from the kept row. Each guard is tested so that a flush can't skip it: by
+  magnitude, on bits read before any arithmetic, or on a result that is zero where its operands weren't. They cover:
+  - a subnormal score, from its bits in the score type;
+  - a temperature, penalty, top-p or min-p that is subnormal, from its bits on the host (`chooses` answers false);
+  - an operand of a subtraction (a penalty's, or the largest's in step 3) that is nonzero with a magnitude below 2⁻¹⁰⁰; a nonzero
+    frequency times a count of at least 1 can't underflow;
+  - a nonzero difference whose tempered quotient has a magnitude below 2⁻¹²⁵, zero included;
+  - a nonzero min-p whose floor has a magnitude below 2⁻¹²⁵, zero included.
+
+  Weights and probabilities that flush can't change the pick: the weights' running sum starts at 1 (the largest's weight) and the
+  probabilities' at the largest's, at least 1/k, so a subnormal term adds nothing to either.
+- **The host's top-k** selects the `k` first (`select_nth_unstable_by`, on the same total order) and then sorts only those, in place
+  of sorting the whole row. The picks don't change.
 
 ## Held against unlike families
 
@@ -366,6 +421,26 @@ the limit's last token; names `a` and `ab` offered together; a call with no argu
 - **Held picks:** a device-greedy prompt then a sampled request on it; a held pick under a different limit; greedy then a request for log probabilities; two choices of one
   prompt; a pick whose earlier point was evicted; an accepted guess followed by a new request ending at that boundary; a penalized
   request on a pick chosen without penalties: each against a fresh engine.
+- **On the device:**
+  - every fixed vector of `rheon-sample` that a backend chooses, and random rows over each score type, settings and seeds (a bounded
+    number), through each backend's `choose_tokens`, against `choose`: the CPU everywhere, Metal on macOS, CUDA where there is a
+    device; vectors with limits, log probabilities or subnormal settings are routed to the host (`chooses` answers false);
+  - on Metal, the portable `exp` and the divisions on their own, against the host over a sweep with the reduction's ties: bit for
+    bit where the host's result is normal, zero where it is subnormal; each guard by a vector that needs it, which gives status 3
+    and the host's pick;
+  - top-k on tempered scores that round to a tie: scores `[0, 1, 2²⁵]`, temperature 2²⁵, `k` 2 keep ids 2 and 0;
+  - on the made-up GLM-5 and a made-up decoder model, sampled and penalized replies with choosing on the device and on the host: the
+    same ids across cuts, resumes and held picks chosen again (a changed seed, log probabilities), against a fresh engine; status 0
+    and status 3 at a landing that decides in the step; a changed seed at a prompt's status-3 point chooses again with nothing read
+    again (`Read.again` 0);
+  - a prompt scored at every row with a NaN only in a row before the last; errors at a landing and after the step;
+  - the path that ran is asserted, with the host chosen at `top_k` 1025, with no `top_k`, and for an unsupported dtype.
+- **Measured** (step 8): decode steps of a sampled reply on Qwen4, along the same token path, by the
+  [protocol](../../.agents/skills/bench-protocol/SKILL.md). Three arms: the host sorting the whole row (as at the end of step 7), the
+  host selecting, and the device, at the checkpoint's `top_k` (20) and at 1024. For each: the step's time, the bytes read back
+  (scores, ids, a guess head's), the bytes uploaded (counts) and how often the device left a pick to the host. The device against the
+  selecting host decides whether choosing on the device pays; the two `top_k` show the cost at the threshold, not where the two
+  cross.
 
 ## Crates
 
@@ -373,9 +448,12 @@ the limit's last token; names `a` and `ab` offered together; a call with no argu
 | ---- | ---- |
 | `rheon-tokens` (new) | Tokenizers, streaming decoding |
 | `rheon-chat` (new) | Request types, the format and parser traits, the template format, Python-compatible JSON, stopping, tool choice, the runner |
-| `rheon-sample` (new) | The chooser: greedy and sampled, limits, the portable `exp`, log probabilities |
+| `rheon-sample` (new) | The chooser: greedy and sampled, limits, the portable `exp`, log probabilities; top-k by selection |
 | `arch-qwen4`, `arch-qwen35`, `arch-glm5` | A `chat` feature: the family's format, parser, and call opener, closer and name spelling |
-| `rheon-sched-single` | Choosing with a request's settings and limits, held picks kept with them, scores kept with points; no drafts when sampling or limited |
+| `layers-base` | `ChooseTokens`, the op family that chooses on the device; `OnHost` and `OnDevice` |
+| `core` | `Block::Choose` |
+| `backend-cpu`, `backend-metal`, `backend-cuda` | `ChooseTokens`: the host chooser on the CPU, a kernel on the others |
+| `rheon-sched-single` | Choosing with a request's settings and limits, held picks kept with them, scores kept with points; no drafts when sampling or limited; picks chosen in the step |
 | `rheon` | Ready-made engines take ends from the checkpoint; re-exports behind a `chat` feature |
 
 Outside crates, each where it is the format's own implementation or a pinned algorithm, tested by the same fixtures as rheon's code:
