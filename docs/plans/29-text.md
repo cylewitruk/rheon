@@ -150,13 +150,33 @@ First on the host, from the last row's scores, which the decoder models already 
 taking its last row; the bytes read and the step's time are measured. Choosing on the device comes after, behind an optional op family,
 and must give the host's choices on the same scores and draws.
 
+## Held against unlike families
+
+The three families above write tool calls alike (a call token, then XML-like text). The contracts below are held against three
+families that don't ([families](../design/families.md)), from their authors' public formats:
+
+| Family | How it writes a turn | Fits | Doesn't, and why that is all right |
+| ---- | ---- | ---- | ---- |
+| gpt-oss | OpenAI's harmony messages, several per reply, separated by `<\|end\|>`: reasoning on the `analysis` channel, the answer on `final`, a visible preamble or a call on `commentary`; a call's header names `to=functions.NAME` (before or after the channel) and its JSON arguments end with `<\|call\|>`. Results come as a message from `functions.NAME`, with no call ids. Ends: `<\|return\|>`, `<\|endoftext\|>`, `<\|call\|>`. The authors publish an encoder and a streaming parser (the harmony library); the checkpoint's template renders one call per turn | Encoding as code; a reader on the header's ids (`<\|start\|>`, `<\|channel\|>`, `<\|message\|>`) with the header's text parsed, the end id telling a call from an answer; the turn's parts in order; limits computed from the header's state | No call ids: the runner links results to calls by id, and the family renders them by name and order. A history it can't render (several calls in one turn) is refused. Its limits are written when the family is added; until then, `auto` only |
+| Llama 3.1, Llama 4 | Header ids per role. 3.1: a call as a JSON object in plain text (`name`, `parameters`) behind `<\|python_tag\|>` and ending with `<\|eom_id\|>` when the ipython environment is on, or a prompted `<function=NAME>{…}</function>` ending with `<\|eot_id\|>`; results in an `ipython` turn. 4: a list of Python-style calls in plain text, several at once; Meta's decoder keeps only the first | The template encoding, one named mode per checkpoint; a reader that recognises calls by the authors' text rule, holding the reply's start until it knows | Boundaries by id don't apply, and limiting a call written as free text needs constrained decoding: `auto` only, and `parallel_tool_calls: false` refused for Llama 4, whose calls come together. Fixtures name the mode and parser; returning all of Llama 4's calls where Meta's decoder keeps one is a recorded difference |
+| Mistral | Its authors' encoder is code (mistral-common); tekken ranks (ordinary ids offset past the reserved specials) or SentencePiece. Calls: none in v1; `[TOOL_CALLS]` then a JSON array in v2 to v7; `[TOOL_CALLS]NAME[ARGS]{…}`, or `NAME[CALL_ID]ID[ARGS]{…}`, per call from v11, with no id in the stream from v13. Results in `[TOOL_RESULTS]`; reasoning in `[THINK]` (special) or `<think>` (text); ends `</s>`. mistral-common has an experimental reply parser for these layouts | Encoding as code; tekken into the ranked BPE, with the offset; from v11, call-header limits (`[TOOL_CALLS]` opens, `[ARGS]` or `[CALL_ID]` ends the name), native call ids kept where the stream has them | Before v11, `none` bans `[TOOL_CALLS]`; other limits need constrained decoding, as the calls are one JSON array |
+
+So the contracts are: a family's encoding is a template or code, given each assistant turn's parts in order; its reader is its own, on
+shared pieces, and sees the exact end id; its limits are its own computation, or none, and it declares which tool choices and
+`parallel_tool_calls` settings it holds. Header shapes differ even among families with call tokens (DeepSeek-V3 writes a type and a
+separator before the name; Kimi K2 writes the call id in the header and echoes it with the result), so the shared header computation
+is a helper a family may use, never a requirement. Nothing here is built for these three; each is added with its own fixtures.
+
 ## The pieces
 
 ### Tokenizers (`rheon-tokens`, new)
 
 - **`tokenizer.json`**, read by the `tokenizers` crate, the format's own implementation.
 - **Ranked BPE** (`tiktoken.model` and its split pattern), read by `tiktoken-rs`'s core BPE, which takes the checkpoint's ranks,
-  specials and split pattern, with no normalizer. Data segments are encoded with no specials; control tokens are added by id.
+  specials and split pattern, with no normalizer. Data segments are encoded with no specials; control tokens are added by id. Another
+  file of ranks (Mistral's tekken JSON) is another reader into the same core.
+- **SentencePiece-only checkpoints** (a `tokenizer.model` and no `tokenizer.json`) need a reader of their own, added with the first
+  such family; nothing above changes for it.
 - **Specials.** Encoding takes whether control tokens may appear. Qwen4's encoder never allows them in data; the templates are
   tokenized as transformers does, so a control token's spelling in a user's text becomes that token, as with the authors' code.
 - **Streaming decoding.** An incremental decoder releases text only up to the last complete UTF-8 character; at the end, what is left
@@ -164,8 +184,11 @@ and must give the host's choices on the same scores and draws.
 
 ### Chat formats (`rheon-chat`, new)
 
-The request types, the same for every family: messages (system, developer, user, assistant with content, reasoning and tool calls,
-tool results with their call ids), tool definitions as JSON Schema with their key order kept, and encoding settings (reasoning effort,
+The request types, the same for every family: messages (system, developer, user, assistant, tool results with their call ids); an
+assistant turn holds its parts in order (reasoning, content, calls, as a reply wrote them, or reasoning, content then calls where a
+client sends them by kind), each visible part with an optional phase (commentary, such as a preamble before a call, or the final
+answer) where the family's reader tells them apart, with joined views by kind for encodings that take them so; call ids are kept, and every result is linked to
+its call before encoding, so a family renders by id, name or order as its format does; tool definitions as JSON Schema with their key order kept, and encoding settings (reasoning effort,
 thinking on or off, keeping earlier reasoning, and any other checkpoint-specific template argument, passed through). Tool-call
 arguments arriving as JSON strings are decoded for templates that expect mappings.
 
@@ -173,7 +196,8 @@ A family's format implements:
 
 | Item | Does |
 | ---- | ---- |
-| `encode(conversation, settings) -> Encoded` | The prompt's ids, ending with the generation prefix, and what its parser needs to start: the prefix's ids, whether reasoning is on, the tools offered, and the delimiter ids |
+| `encode(conversation, settings) -> Encoded` | The prompt's ids, ending with the generation prefix, and the family's own state for its reader: the prefix's ids, whether reasoning is on, the tools offered, its delimiters. A conversation the family can't render is refused |
+| `holds(choice, parallel) -> bool` | Whether its limits can hold a tool choice with a `parallel_tool_calls` setting, tools offered; what it can't hold is refused before any reply. A request without tools is resolved before this check, needs no limit, and is always held |
 | `reply(&Encoded) -> Reply` | A parser for one reply, fed ids as they come |
 | `ends()`, `defaults()` | From the checkpoint |
 
@@ -195,10 +219,12 @@ Each `arch-*` crate gets a `chat` feature with its family's format and parser. `
 
 Three stages, kept apart:
 
-1. **Structure: boundaries by id, grammar inside by text.** The tokens that bound a reply's parts are recognised by their ids, never by
-   their spelling, whether special or merely added; text the model spells out in ordinary tokens is content. Inside a tool call, the
-   decoded text is parsed by the family's grammar. The parser starts from the generation prefix (Qwen4's reasoning begins inside the
-   prefilled `<think>`).
+1. **Structure, by the family's reader.** Where a family bounds a reply's parts with tokens of their own, special or merely added,
+   they are recognised by their ids, never by their spelling, and text the model spells out in ordinary tokens is content; inside a
+   tool call, the decoded text is parsed by the family's grammar. A family whose authors bound a part by text alone (Llama 3.1 writes a
+   call as a JSON object in plain text) is read by its authors' text rule, and says so. The reader starts from the generation prefix
+   (Qwen4's reasoning begins inside the prefilled `<think>`). `rheon-chat` gives the readers' shared pieces: id boundaries, held text,
+   call assembly; each family's reader is its own.
 
    | Family | Boundaries, by id | Inside a call, by text |
    | ---- | ---- | ---- |
@@ -220,7 +246,8 @@ Some calls can't be read back exactly. GLM renders the string `"1"` and the inte
 integer. A string value containing `</arg_value>` is tokenized with that token's id, so the value ends there, and the text up to the next
 boundary is reported as malformed. Tests check exact round trips on calls that aren't ambiguous, and these outcomes on those that are.
 
-**Streaming.** Content and reasoning are released per field as soon as their ids can't be the start of a boundary, and their text
+**Streaming.** Content and reasoning are released per field as soon as the family's reader knows they can't be part of a boundary or a
+call (for an id boundary, at once; for a call recognised by text, possibly not until the reply's text rules it out), and their text
 can't be the start of a stop string or whitespace the family strips at a boundary; what is held is released or dropped by the family's
 rule when the field ends. A tool call is released whole when it closes, while the reply may go on to another. Whatever ends the reply,
 the released events, joined, equal the whole reply: content in several regions (before and after a tool call) is their concatenation.
@@ -233,7 +260,9 @@ One contract for ending a reply, the same streamed or whole:
 
 - **End tokens** come from the checkpoint once (`generation_config.json`, then the model's), and the engine's `ends` takes them; the
   ready-made engines pass them through. Qwen4's n-gram end, which its model uses internally, stays the model's. The engine returns an
-  end token once: it counts as a reply token, its spelling isn't shown, and the parser is finished with that cause.
+  end token once: it counts as a reply token, its spelling isn't shown, and the reader is given that id and finishes. In some families
+  an end id also closes a call (gpt-oss's `<|call|>`, Llama 3.1's `<|eom_id|>`): the reader decides, so a call whose arguments are
+  complete is closed, and one cut short (truncated JSON, then `<|call|>`) is unfinished; why the reply ended follows from that.
 - **Stop strings** apply to the text the reply would show (content, and reasoning when it is shown), after decoding. Text that could be
   the start of a stop string is held back across tokens; a match inside a token's text cuts there; the string isn't shown.
 - **The limit** counts every generated id: reasoning, tool markup and the end token.
@@ -245,9 +274,11 @@ One contract for ending a reply, the same streamed or whole:
 
 ### Tool choice
 
-The runner turns a request's tool choice into each pick's limit, from the parser's state. A family's `chat` feature declares its call
-opener, closer and end ids, and each name's header ([below](#call-headers)); a request for these choices on a family that declares none
-is refused.
+The runner turns a request's tool choice into each pick's limit. The limit comes from the family's `chat` feature, from its reader's
+state, so a family whose calls are shaped differently computes its own. `rheon-chat` gives the computation below, for families whose
+calls open with an id and a name header ([below](#call-headers)): Qwen and GLM here, and other families of that shape. A family that
+computes no limits takes `auto` and requests without tools; its other choices are refused until it can hold them. A family whose end
+id closes a call admits that id where the call can close, under `required` as under any choice.
 
 | Choice | Limits |
 | ---- | ---- |
@@ -324,6 +355,14 @@ file against a ready-made engine, and prints the events and the report.
   length limit, `parallel_tool_calls: false`); a permitted call followed by an attempt at an excluded name; a budget too short to close
 any call; with `parallel_tool_calls: false`, an unknown name attempted before an offered one under `auto`, and a first call closing on
 the limit's last token; names `a` and `ab` offered together; a call with no arguments; a draft that would be accepted, across an opener.
+- **Unlike shapes,** on made-up formats in tests: one whose calls are JSON objects in plain text with no call token (a synthetic shape, near Llama's: Meta's documented 3.1 JSON
+  call has a `<|python_tag|>` boundary),
+  taking `auto` only; one whose call names sit in an id-bounded header before the arguments and whose end token closes the call
+  (gpt-oss's shape), with limits of its own. Each goes through its reader, streaming, stopping, tool choice and the runner, so the
+  contracts are shown to hold them: a tool follow-up then a later final answer in the second; a valid and a truncated call each ended by
+  the closing end id; a candidate call that turns out to be content holding a stop string; a preamble, then a call, then a follow-up, its phase kept and
+  its prompt ids the same; on one family that holds `auto` only, a request without tools accepted and an explicit `none` with tools
+  refused; reasoning counted across several messages.
 - **Held picks:** a device-greedy prompt then a sampled request on it; a held pick under a different limit; greedy then a request for log probabilities; two choices of one
   prompt; a pick whose earlier point was evicted; an accepted guess followed by a new request ending at that boundary; a penalized
   request on a pick chosen without penalties: each against a fresh engine.
@@ -358,5 +397,8 @@ Outside crates, each where it is the format's own implementation or a pinned alg
 
 ## Not in this plan
 
-The HTTP server ([plan 30](30-server.md)); several conversations at once ([helpers](09-helpers.md)); images and audio; constrained
-decoding (grammars, JSON schemas, schema-valid tool arguments); guessing ahead with sampling or limits.
+The HTTP server ([plan 30](30-server.md)); several conversations at once ([helpers](09-helpers.md)); constrained decoding (grammars,
+JSON schemas, schema-valid tool arguments); guessing ahead with sampling or limits; images and audio. Many open models take images, so
+the request's content parts are an open set and `Encoded` is a type that can grow: a later plan adds image parts and the spans of a
+prompt where their embeddings go, with the engine's read taking them (it takes ids only today), and text-only families don't change. Two different images can sit behind the same placeholder ids, so from then on a saved point
+matches a prompt only up to the first input whose identity differs, not by ids alone.

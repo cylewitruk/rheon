@@ -50,8 +50,8 @@ error and a full queue included, is an HTTP status before any SSE byte. The same
 | `model` | The served model's id, or an alias the program is given; anything else is `model_not_found` |
 | `messages` | To plan 29's conversation. `system`, `developer` (mapped as each family's encoding maps it), `user`, `assistant` (content may be null when it has `tool_calls`; `reasoning_content` or `reasoning`), `tool` (with `tool_call_id`). Call and result ids are kept. Content is a string or text parts; other parts are refused |
 | `tools` | Function tools to the encoding. `strict: true` is refused (it promises schema-valid arguments, which needs constrained decoding) |
-| `tool_choice` | `auto`, `none`, `required`, a named function, and allowed tools (`{"type": "allowed_tools", "allowed_tools": {"mode", "tools"}}`), as plan 29's [tool choice](29-text.md#tool-choice); a name not among the offered tools is refused, as is any choice but `none` with no tools offered. Absent means `auto` with tools offered and `none` without, as the reference says; with no tools offered nothing is banned, and call markup the model writes anyway stays in `content` as text, never a `tool_calls` entry |
-| `parallel_tool_calls` | `true`, or absent, as the models do it; `false` ends the reply at its first closed, well-formed call to a permitted name, when tools are offered (with none, call markup is text and nothing ends there) |
+| `tool_choice` | `auto`, `none`, `required`, a named function, and allowed tools (`{"type": "allowed_tools", "allowed_tools": {"mode", "tools"}}`), as plan 29's [tool choice](29-text.md#tool-choice); a name not among the offered tools is refused, as is any choice but `none` with no tools offered, and a choice the family can't hold (plan 29), naming the field. Absent means `auto` with tools offered and `none` without, as the reference says; with no tools offered nothing is banned, and call markup the model writes anyway stays in `content` as text, never a `tool_calls` entry |
+| `parallel_tool_calls` | `true`, or absent, as the models do it; `false` ends the reply at its first closed, well-formed call to a permitted name, when tools are offered, and is refused for a family that can't hold it (plan 29) (with none, call markup is text and nothing ends there) |
 | `temperature`, `top_p`, `seed`, `presence_penalty`, `frequency_penalty` | To plan 29's chooser, resolved there against the checkpoint's defaults |
 | `top_k`, `min_p`, `chat_template_kwargs` | Common local extensions, accepted |
 | `reasoning_effort` | The encoding's reasoning setting, mapped per family |
@@ -97,8 +97,8 @@ fragment.
 
 **Usage:** `prompt_tokens` once for the request whatever `n` is; `completion_tokens` summed over choices, every generated id counted;
 `prompt_tokens_details.cached_tokens` is what the first choice's read reused (`Read.reused`); `completion_tokens_details.reasoning_tokens`
-is the generated ids the parser assigned to reasoning, a generated closing delimiter included and the prefilled prefix not (0 with
-reasoning off; all of them when the reply ends inside reasoning).
+is the generated ids the reader assigned to reasoning, wherever they are in the reply, a generated closing delimiter included and the
+prefilled prefix not (0 with reasoning off).
 
 **Log probabilities:** `logprobs.content[]`, one entry per token of shown content, each with `token`, `bytes`, `logprob` and
 `top_logprobs` alternatives; `bytes` makes a character split across tokens exact; a token cut by a stop string keeps its entry. They
@@ -136,10 +136,10 @@ named events. Where rheon serves a subset, the plan says so.
 ### From items to turns
 
 Items keep their order. System, developer and user message items are those messages. A run of assistant-side items (`reasoning`,
-assistant `message`, `function_call`) with no other item between is one assistant turn: its reasoning items joined in order, its
-message texts joined in order as plan 29 joins a reply's content regions, its calls in order. Text that came after a call loses its
-place within the turn, as these families' encodings have none for it; the same reply sent back through Chat Completions encodes to the
-same ids. `function_call_output` items are tool results, in the order given, each linked by `call_id` to a call earlier in the history;
+assistant `message`, `function_call`) with no other item between is one assistant turn, its parts in the items' order (plan 29). A
+family whose encoding takes parts by kind joins them, as plan 29 joins a reply's content regions, and then the same reply sent back
+through Chat Completions encodes to the same ids; a family whose encoding keeps order (gpt-oss's preamble before a call) gets it, which
+Chat Completions, sending parts by kind, can't give. `function_call_output` items are tool results, in the order given, each linked by `call_id` to a call earlier in the history;
 one with no such call is refused.
 
 ### Reasoning items
@@ -159,8 +159,10 @@ carries no reasoning.
 and the request's settings echoed as the reference lists them, resolved values included (`strict: false`). Output items, in the reply's
 order:
 
-- **`reasoning`**, as above.
-- **`message`** (`msg_…`, `role: "assistant"`): `content` of `output_text` parts (`text`, `annotations: []`, `logprobs` when included).
+- **`reasoning`**, as above, one item per reasoning region: reasoning that resumes after visible content is a new item.
+- **`message`** (`msg_…`, `role: "assistant"`): `content` of `output_text` parts (`text`, `annotations: []`, `logprobs` when included),
+  and `phase` (`commentary` or `final_answer`) when the family's reader gives one; a message item's `phase` in `input` is kept, in the
+  store and in traces too.
   Content before and after a tool call is two message items, in order.
 - **`function_call`** (`fc_…`): `call_id`, `name`, `arguments` as a JSON string, `status: "completed"`. Only closed calls; an unfinished
   call's raw text goes in a message item at the end.
@@ -253,8 +255,8 @@ Completions, tested before it is claimed.
   with and without `parallel_tool_calls: false` and text after the closing tag: unsolicited call markup stays in `content`. Each
   function-tool choice, in both APIs. Responses' completed, incomplete and failed terminal events, each on its own. Completions'
   envelope, text offsets, `echo: false` and a prompt of ids.
-- **Responses items:** a history of reasoning, messages, several calls and their outputs, grouped into turns, giving the same prompt ids
-  as the same conversation sent to Chat Completions; a chain of three `previous_response_id`s and a branch from one response, each equal
+- **Responses items:** a history of reasoning, messages, several calls and their outputs, grouped into turns with their parts in order, giving
+  the same prompt ids as the same conversation sent to Chat Completions for the families here; a chain of three `previous_response_id`s and a branch from one response, each equal
   to sending the whole history; instructions changed and omitted along a chain; system items carried; parallel results returned out of
   order; a response not held; a result with no call; reasoning returned as `content` and as `encrypted_content`, read back the same,
   and an envelope from another key or model refused.
@@ -293,7 +295,7 @@ Outside crates, used where they fit, rheon's own code where they don't:
 | 1 | Chat Completions whole, `/v1/models`, `/health`, validation, errors, the queue, on a made-up model | Raw fixtures; the official client reads them |
 | 2 | Streaming, usage, log probabilities, cancellation, back-pressure | Equivalence; cancellation at each boundary leaves the engine ready |
 | 3 | Tool calls, reasoning and every function-tool choice over several turns | A tool call, its result with the same id, and the next reply, through LiteLLM on a made-up model; `required` and a named function give a call |
-| 4 | Responses, whole and streamed, items over several turns, `previous_response_id` | Raw fixtures; the official client's Responses helpers; the same prompt ids as Chat Completions for the same conversation |
+| 4 | Responses, whole and streamed, items over several turns, `previous_response_id` | Raw fixtures; the official client's Responses helpers; the same prompt ids as Chat Completions for the same conversation, for the families here |
 | 5 | Real checkpoints, one host and two | Pinned harnesses complete tool call, tool result, final reply on GLM-5.3-Flash and Qwen4: mini-swe-agent and Pi over Chat Completions; Codex CLI over Responses, in a pinned configuration whose first request and tool-result follow-up are captured as fixtures first. If no configuration sends function tools only, the tool types it sends are planned apart and Codex isn't claimed |
 | 6 | Text completions | Raw fixtures; the official client |
 
