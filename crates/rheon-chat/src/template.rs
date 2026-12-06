@@ -79,7 +79,7 @@ impl Template {
             },
         );
         env.add_function("strftime_now", |format: String| strftime_now(&format));
-        env.add_template_owned("chat", generation_tags(source))
+        env.add_template_owned("chat", generation_tags(source)?)
             .map_err(jinja)?;
         Ok(Self {
             env,
@@ -288,69 +288,70 @@ fn tojson(_state: &State, value: Value, kwargs: Kwargs) -> std::result::Result<V
     )))
 }
 
-/// transformers' `generation` tag, which renders its body unchanged at inference: each `{% generation %}` and `{% endgeneration %}`
-/// statement written as an `if` that always holds, its whitespace control kept. Only statements are rewritten: comments, `raw`
-/// blocks, and strings inside tags, are left as they are.
-fn generation_tags(source: &str) -> String {
+/// transformers' `generation` tag, which renders its body unchanged at inference in a scope of its own: each `{% generation %}` and
+/// `{% endgeneration %}` statement written as `with` and `endwith`, its whitespace control kept. Only statements are rewritten:
+/// comments, `raw` blocks, and strings inside tags, are left as they are. A tag that doesn't end is an error.
+fn generation_tags(source: &str) -> Result<String> {
+    let unended = || Error::Template("a tag that doesn't end".into());
+    let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
-    let mut rest = source;
-    while let Some(at) = rest.find('{') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        let (open, close) = match rest.get(..2) {
-            Some("{#") => ("{#", "#}"),
-            Some("{%") => ("{%", "%}"),
-            Some("{{") => ("{{", "}}"),
+    let mut copied = 0;
+    let mut at = 0;
+    while at + 1 < bytes.len() {
+        let close: &[u8] = match &bytes[at..at + 2] {
+            b"{#" => b"#}",
+            b"{%" => b"%}",
+            b"{{" => b"}}",
             _ => {
-                out.push('{');
-                rest = &rest[1..];
+                at += 1;
                 continue;
             }
         };
-        let end = tag_end(rest, open.len(), close).unwrap_or(rest.len());
-        let tag = &rest[..end];
-        rest = &rest[end..];
-        if open == "{%" {
-            let inner = tag[2..tag.len().saturating_sub(2)].trim_matches('-').trim();
-            let (left, right) = (tag.starts_with("{%-"), tag.ends_with("-%}"));
+        let end = tag_end(bytes, at + 2, close).ok_or_else(unended)?;
+        // Delimiters are ASCII, so these are character boundaries.
+        let tag = &source[at..end];
+        let mut next = end;
+        if close == b"%}" {
+            let inner = tag[2..tag.len() - 2].trim_matches('-').trim();
             let control = |name: &str| {
                 format!(
                     "{{%{} {name} {}%}}",
-                    if left { "-" } else { "" },
-                    if right { "-" } else { "" }
+                    if tag.starts_with("{%-") { "-" } else { "" },
+                    if tag.ends_with("-%}") { "-" } else { "" }
                 )
             };
-            match inner {
-                "generation" => out.push_str(&control("if true")),
-                "endgeneration" => out.push_str(&control("endif")),
+            let replaced = match inner {
+                "generation" => Some(control("with")),
+                "endgeneration" => Some(control("endwith")),
+                // A raw block runs, unread, to its `endraw` statement.
                 "raw" => {
-                    // A raw block runs to its `endraw` statement, unread.
-                    out.push_str(tag);
-                    let stop = raw_end(rest).unwrap_or(rest.len());
-                    out.push_str(&rest[..stop]);
-                    rest = &rest[stop..];
+                    next = raw_end(source, end).ok_or_else(unended)?;
+                    None
                 }
-                _ => out.push_str(tag),
+                _ => None,
+            };
+            if let Some(replaced) = replaced {
+                out.push_str(&source[copied..at]);
+                out.push_str(&replaced);
+                copied = end;
             }
-        } else {
-            out.push_str(tag);
         }
+        at = next;
     }
-    out.push_str(rest);
-    out
+    out.push_str(&source[copied..]);
+    Ok(out)
 }
 
-/// Where a tag that opens `text` ends, just past `close`, with strings inside expressions and statements skipped.
-fn tag_end(text: &str, start: usize, close: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
+/// Where a tag whose body starts at `start` ends, just past `close`, with strings inside expressions and statements skipped.
+fn tag_end(bytes: &[u8], start: usize, close: &[u8]) -> Option<usize> {
     let mut at = start;
     let mut quote = None;
     while at < bytes.len() {
         match (quote, bytes[at]) {
-            (Some(q), b'\\') if q != b'#' => at += 1,
+            (Some(_), b'\\') => at += 1,
             (Some(q), c) if c == q => quote = None,
-            (None, q @ (b'"' | b'\'')) if close != "#}" => quote = Some(q),
-            (None, _) if text[at..].starts_with(close) => return Some(at + close.len()),
+            (None, q @ (b'"' | b'\'')) if close != b"#}" => quote = Some(q),
+            (None, _) if bytes[at..].starts_with(close) => return Some(at + close.len()),
             _ => {}
         }
         at += 1;
@@ -358,16 +359,22 @@ fn tag_end(text: &str, start: usize, close: &str) -> Option<usize> {
     None
 }
 
-/// Where the `endraw` statement after a `raw` one starts, in `text`.
-fn raw_end(text: &str) -> Option<usize> {
-    let mut at = 0;
-    while let Some(found) = text[at..].find("{%") {
+/// Where the `endraw` statement that closes a raw block starting at `from` ends, searching the raw text directly.
+fn raw_end(source: &str, from: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut at = from;
+    while let Some(found) = source[at..].find("{%") {
         let start = at + found;
-        let end = tag_end(&text[start..], 2, "%}")? + start;
-        if text[start + 2..end - 2].trim_matches('-').trim() == "endraw" {
-            return Some(start);
+        let inner_start = start + 2 + usize::from(bytes.get(start + 2) == Some(&b'-'));
+        let rest = source[inner_start..].trim_start();
+        if let Some(after) = rest.strip_prefix("endraw") {
+            let after = after.trim_start();
+            let after = after.strip_prefix('-').unwrap_or(after);
+            if after.starts_with("%}") {
+                return Some(source.len() - after.len() + 2);
+            }
         }
-        at = end;
+        at = start + 2;
     }
     None
 }
@@ -395,6 +402,8 @@ fn strftime_now(format: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn render(source: &str) -> String {
@@ -441,5 +450,20 @@ mod tests {
             render("{% raw %}{% generation %}{% endraw %}"),
             "{% generation %}"
         );
+        // Only statements are rewritten: not a quoted string, a comment, or raw text holding an opener.
+        assert_eq!(render(r#"{{ "{% generation %}" }}"#), "{% generation %}");
+        assert_eq!(render("{# café {% generation %} #}x"), "x");
+        assert_eq!(
+            render("{% raw %}{%{% endraw %}{% generation %}x{% endgeneration %}"),
+            "{%x"
+        );
+        // A generation block is a scope of its own, as transformers' call block is.
+        assert_eq!(
+            render("{% set v = 1 %}{% generation %}{% set v = 2 %}{% endgeneration %}{{ v }}"),
+            "1"
+        );
+        // A tag that doesn't end is an error, not a panic.
+        let unended = Template::new("text {%", Map::new(), |_| Map::new(), DeveloperAs::System);
+        assert_matches!(unended, Err(Error::Template(_)));
     }
 }

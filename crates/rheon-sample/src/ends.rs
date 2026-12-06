@@ -9,15 +9,24 @@ use serde_json::Value;
 /// `config.json`'s, as transformers' `generate` resolves them; `None` if neither names any. A file that exists but isn't a JSON
 /// object, or an id that isn't one, is an error.
 pub fn checkpoint_ends(folder: &Path) -> Result<Option<Vec<u32>>> {
-    for name in ["generation_config.json", "config.json"] {
-        if let Some(file) = settings(folder, name)?
-            && let Some(ids) = ids(&file["eos_token_id"])
-                .map_err(|what| Error::InvalidConfig(format!("{name}'s eos_token_id: {what}")))?
-        {
-            return Ok(Some(ids));
-        }
+    let generation = settings(folder, "generation_config.json")?.unwrap_or(Value::Null);
+    ends_after(folder, &generation)
+}
+
+/// The end tokens given the checkpoint's `generation_config.json` already read (or null): its own, else `config.json`'s.
+pub fn ends_after(folder: &Path, generation: &Value) -> Result<Option<Vec<u32>>> {
+    if let Some(ids) = ends_in(generation, "generation_config.json")? {
+        return Ok(Some(ids));
     }
-    Ok(None)
+    match settings(folder, "config.json")? {
+        Some(config) => ends_in(&config, "config.json"),
+        None => Ok(None),
+    }
+}
+
+fn ends_in(file: &Value, name: &str) -> Result<Option<Vec<u32>>> {
+    ids(&file["eos_token_id"])
+        .map_err(|what| Error::InvalidConfig(format!("{name}'s eos_token_id: {what}")))
 }
 
 /// A checkpoint's settings file as a JSON object; `None` if there is none.

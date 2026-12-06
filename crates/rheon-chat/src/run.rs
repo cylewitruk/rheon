@@ -9,7 +9,7 @@ use std::{
 };
 
 use rheon_sample::{
-    Chooser, Limit, Logprobs, Mode, Penalties, Sampling, TokenEngine, checkpoint_ends, settings,
+    Chooser, Limit, Logprobs, Mode, Penalties, Sampling, TokenEngine, ends_after, settings,
 };
 use serde_json::Value;
 
@@ -110,7 +110,9 @@ impl Defaults {
             top_p: float("top_p", defaults.top_p)?,
             top_k,
             min_p: float("min_p", defaults.min_p)?,
-            ends: checkpoint_ends(folder).map_err(engine)?.unwrap_or_default(),
+            ends: ends_after(folder, &generation)
+                .map_err(engine)?
+                .unwrap_or_default(),
         })
     }
 

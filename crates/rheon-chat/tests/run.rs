@@ -1,5 +1,7 @@
 //! The runner on a made-up format and an engine that follows a script: stopping, its precedence, and each tool choice (plan 29).
 
+use std::assert_matches;
+
 use std::{env, fs};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -547,7 +549,7 @@ fn defaults_follow_transformers_and_refuse_malformed_settings() {
         0,
         true,
     );
-    assert!(matches!(chooser.mode, rheon_sample::Mode::Sampled(s) if s.top_k.is_none()));
+    assert_matches!(chooser.mode, rheon_sample::Mode::Sampled(s) if s.top_k.is_none());
     fs::write(
         dir.join("generation_config.json"),
         r#"{"do_sample": "yes"}"#,
