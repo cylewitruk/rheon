@@ -31,6 +31,26 @@ truth; read the relevant ones before changing the design or the code.
 - Under a fixed model, expert mask, settings and arithmetic, on qualified paths, every capability must leave outputs
   bitwise equal to the plain engine (composition invariance).
 
+## Reuse and structure
+
+- **Search before writing.** Before adding a function, type, op, kernel or state, look for one that already does the job, and reuse
+  it.
+- **Generalize on the second use.** When another family needs a variant of something one family has (an index, a router, a residual
+  kind), extract the shared part into a composable piece named for what it does, and move the first family onto it with its bytes
+  unchanged. Don't copy it into the new family's crate.
+- **DRY and SOLID** in new code. In existing code, propose a refactor rather than starting one unasked.
+- **No unasked limits.** Don't add gates, refusals or caps the design doesn't call for; propose them, with the reason, when they
+  matter.
+- **Docs are short.** Say what an item is and does; why a change was made belongs in its plan or pull request, unless it explains
+  unusual code.
+
+### Rust
+
+- Visibility is designed with modules and re-exports; avoid `pub(crate)` and other `pub(…)` modifiers.
+- Import at module level instead of writing full paths inline; for modules of free functions, import the module (`use std::mem`,
+  then `mem::take`).
+- Use `std::assert_matches!` for match assertions, never `assert!(matches!(…))`.
+
 ## Reference implementations are evidence, not specs
 
 A model's public reference code decides what is right. Other engines and prototypes inform rheon in three ways: which
@@ -70,3 +90,8 @@ capabilities are worth building (from measured effects), outputs to replay, and 
   the links to it, before it lands.
 - A change that finishes, starts, drops or measures something updates [`docs/status.md`](docs/status.md), and its plan, with it.
 - Commits: single-line conventional commits; pull requests are squash-merged. No AI attribution lines.
+
+## Skills
+
+Skills live in [`.agents/skills/`](.agents/skills), following the [Agent Skills](https://agentskills.io/specification) format. Each
+is also linked from `.claude/skills/` for harnesses that look only there: add the link with a new skill.
