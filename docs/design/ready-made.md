@@ -1,0 +1,200 @@
+# Ready-made parts
+
+Most people pick from a list, so every slot of an engine comes with the common choices, under names. One's own is always the last
+row, and is as good as the others.
+
+## Rules
+
+1. **A name is an architecture.** What differs between families is a part of it: a *behavior* that the architecture asks for. Sparse
+   attention is one thing; which candidates it scores, how it scores them and what it picks are behaviors.
+2. **Two things share a name if they share the contract:** what is asked of a behavior, what is kept, what is read. Two that only
+   share a word don't.
+3. **Where a behavior lives.** What several families use is in a `layers-*` crate (or `rheon-mixers`, `rheon-decoder`), named for
+   what it does. What one family does is in its `arch-*` crate. Both implement the same trait, and neither the architecture nor a
+   backend knows which it has.
+4. **One's own uses the same contracts,** steps and recording interface as ours. Each slot is shown to be one by a replacement from
+   outside the crate that defines it.
+5. **Numbers stay numbers.** A choice that differs only in a size isn't another choice.
+6. **What can't work is refused where it can be seen:** by types, when a model is made or a plan is checked, at load, or when a step
+   runs. Nothing is refused for being unusual.
+7. **A choice is ready** when it is tested alone against public code or its definition, and in one model. Its promises come from
+   tests of the composition ([Numbers](numbers.md)).
+
+*Built* means on the CPU, Metal and CUDA unless the row names backends. CUDA is tested on the CPU's terms only, not yet on a GPU.
+
+## What a model is
+
+Replacing one makes another model. A model built from these is a `Model` of `rheon-decoder`: a mixer, a feed, token parts, a
+residual, ends and a layer that guesses, with the order of parts as data (a `Layout`). GLM-5 is an architecture of its own that uses
+the same op families.
+
+### Reading the past
+
+A layer that reads the past is a `Mixer` (`rheon-mixers`). Two kinds in one model are `Either`, or `Same` if they share a state.
+
+| Architecture | Type | Status |
+| ---- | ---- | ---- |
+| Attention | `Attention<K, A, C, N, R>`, below | Built |
+| Sparse: attention to what an index chose | `Indexed` reading (Qwen4's); GLM-5's pooled index inside latent attention (`PooledIndex`) | `Indexed`: CPU, Metal. GLM-5's: built |
+| Linear: a memory that each row changes | `GatedDelta` mixer (Qwen3.5, Qwen4); delta attention (`DeltaAttention`, GLM-5's) | Built |
+| State space: a selective scan | | Not built |
+| Convolution: the last few rows, weighed | `ShortConv`, as a step inside n-grams, not as a mixer | Not built as a mixer |
+| Cross: rows of another input | | Not built |
+| One's own | A `Mixer` | Built |
+
+| Slot of `Attention` | Choices |
+| ---- | ---- |
+| **Keys** (`Keys`): what is made and kept for each row | `Grouped` (MHA, GQA and MQA are one, with a number of heads). `GatedGrouped`: reads gated by a projection of the row (Qwen3.5, Qwen4). Latent (MLA): built as an op family (`LatentAttention`), not as a `Keys` choice. One's own |
+| **Reading** (`Reading`): which rows a row reads | Any `Sources`: `All`, `Window` (the last `n`), `Chunk` (its block of `n`). `Indexed`. Every `n`-th: not built. One's own |
+| **Combine** (`Combine`): scores to weights | `Softmax`, `Sink` (a learned score of nothing). One's own, from steps before the softmax: a function of each score, an offset or a slope times distance per head (enough for Gemma's soft cap and ALiBi) |
+| **Head norms** (`HeadNorms`) | `NoNorms`, `RmsHeads` (queries and keys). One's own |
+| **Rotation** (`Rotation`) | `Rotary`, `PartialRotary`, `NoRotation`. See positions below |
+| **Cache:** whose it is | A state has one layer that writes it and any number that read it (`Effect`): a layer's own, or another's. A state keeps every row, or the last that any reader needs |
+
+**Sparse.** The families agree on one thing: per row, a decision about which entries attention reads. How it is made differs in every
+part, so rheon's two indexes are separate choices, not one contract:
+
+| | DeepSeek-V3.2 | GLM-5 | Qwen4-Exp | Mistral-Large-4 | MiniMax-M3 | DeepSeek-V4 (CSA) |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| **Asks with** | The main query, before its heads | The same | The row | The row, scaled by a learned number for its place | The row | The main query |
+| **Keeps** | A key for each row | A key and a gate for each row; pooled keys from them | A key for each row | A key for each row | A key for each row | A compressor's own entries, and the rows and overlap of an unfinished one |
+| **Candidates** | Rows | Complete blocks, pooled by learned gates | Complete blocks, averaged, then normed | Rows | Blocks | Complete entries, of windows that overlap |
+| **Rotation in the index** | By halves | None | Keys at a block's first row, queries at their own | In pairs, or none | On every row | Entries at theirs, queries at their own |
+| **Score** | Weighed sum over heads of `relu(q · k)` | The same | Sum of `relu`, not weighed | As V3.2 | `q · k` of each row; a block has its best *visible* row's | As V3.2 |
+| **Select** | The best `k` | The best; the unfinished block, if its config says so | The best, and the unfinished block | The best `k` | The best, with local blocks in the count | The best |
+| **Shared by heads** | All | All | All | All | Those of one key head | All |
+| **Other layers** | | May use an earlier layer's picks | | May use its picks, its keys, or both | | |
+| **Read** | Latent | Latent | Grouped | Latent | Grouped | Rows of a window, and the chosen entries of a *second* compressor |
+
+GLM-5's latent attention with its index is one op family that each backend implements whole. Qwen4's index runs as parts that any
+backend may have (`PoolKeys`, `PickBlocks`, `AttendPicked`).
+
+**Linear.** Delta (GLM-5, Kimi Linear), gated delta (Qwen3-Next, Qwen3.5, Qwen4) and lightning (MiniMax-01) each keep a memory and
+change it row by row. Delta and gated delta are separate op families in `rheon-layers-ssm`; what they share is the kind of state, a
+`Recurrent` one of fixed-size tensors that a step replaces.
+
+### Positions
+
+| Slot | Choices |
+| ---- | ---- |
+| **Kind** | Rotation (RoPE), none (NoPE). A penalty by distance (ALiBi) as one's own combine. A learned relative bias (T5), a learned row (GPT-2): not built. One's own `Rotation` |
+| **Frequencies** | Plain; Llama 3's (`Scaling::Smoothed`). Linear, YaRN's, LongRoPE's: not built. They are tables, from a formula, that layers may share |
+| **When they change** | Never. With the length (dynamic): not built |
+| **What is turned** | The whole head (`Rotary`), its first channels (`PartialRotary`). Several axes (vision): not built |
+
+### The other part of a layer
+
+A part that doesn't read the past is a `Feed`; routed experts are a part of their own, with an optional feed beside them on the same
+input.
+
+| Architecture | Type | Status |
+| ---- | ---- | ---- |
+| Gated (SwiGLU), products with or without biases | `Gated` | SiLU: built. GELU: not built |
+| A feed scaled per row by a sigmoid gate | `Scaled<F>` | Built (Qwen's shared expert) |
+| Two matrices (ReLU, squared ReLU) | | Not built as a feed or expert kind; an expert written in steps can be one |
+| Routed experts (MoE) | `Routed`, slots below | Built |
+| None: one part per layer, as Mamba | A layout without feeds | Built |
+| One's own | A `Feed` | Built |
+
+| Slot of routed experts | Choices |
+| ---- | ---- |
+| **Route** (`Routes`) | `Fused`: the backend's sigmoid router kernel. `Parted<S, P, W>`: logits on the device, the rest on the host. `Packed<S, P, W>`: finished on the device, for `Best`; `Softmax` with `OfScores` on CPU and Metal. One's own |
+| **Score** (`Score`) | `Sigmoid`, `Softmax`, `RoundedSoftmax`, `SqrtSoftplus`, `Raw`. One's own |
+| **Pick** (`Pick`) | `Best`; `Table`, by the token (DeepSeek-V4's hash). Best in groups: not built. One's own |
+| **Eligible** | All, or a mask |
+| **Weigh** (`Weigh`) | `OfScores` (divided by their sum or not, scaled), `SoftmaxOfPicks`. One's own |
+| **Expert** (`Expert`) | `Swiglu`. Any written in steps (`Formula`, run `ByParts`): CPU, CUDA. One's own, with a `RunsExperts` |
+| **Run** | `Own` (the backend's kernels), `ByParts`. From routes that stay on the device (`RunsRouted`): CPU, Metal |
+| **Record layout** | One for all experts, or each its own |
+| **Order of adding up** | By expert id, by pick (`CombineOrder`) |
+| **Beside them** | Nothing, a shared expert (GLM-5, DeepSeek), a gated one (`Scaled`, Qwen) |
+| **Around them** | A projection before and one after (latent MoE, Nemotron-H): not built |
+
+An activation that depends on its row (Gemma 3n subtracts a cut-off from the row's own statistics): not built.
+
+### How a part joins the stream
+
+A residual is a `ResidualKind` (`rheon-layers-residual`).
+
+| Name | What | Found in | Status |
+| ---- | ---- | ---- | ---- |
+| `Plain`, norm before | `x + part(norm(x))` | Llama, most | Built |
+| Norm of the output | `x + norm(part(x))` | OLMo 2 | Not built |
+| Norm of the sum | `norm(x + part(x))` | OPT (small) | Not built |
+| Norms before and after | Both | Gemma 2, GLM-4 | Not built |
+| Parallel | Both parts read the same row, and are added together | GPT-NeoX, Cohere | Not built |
+| Scaled | A number on each addition | Granite | Not built |
+| `HyperConnections` | Several streams, mixed by weights from the streams | GLM-5, DeepSeek-V4 | Built |
+| `GatedStreams` | Several streams; a part reads their gated mean, and its output is added to each, weighed | Qwen4 | CPU, Metal |
+| Sides | Two mixers in one layer, with a join | Falcon-H1 | Not built |
+| One's own | A `ResidualKind` | | Built |
+
+**Norms** are a slot: RMS that rounds twice or once (`NormRounding`), RMS without a weight, none, one's own. Layer norm exists only
+inside GLM-5's index.
+
+### Ends
+
+| Name | Type | Found in | Status |
+| ---- | ---- | ---- | ---- |
+| A head of its own, or the embedding as the head | `Table`, scoring every row (`Whole`) or some (`Copied`) | Most | Built |
+| Scaled embedding; squashed scores | | Gemma | Not built |
+| Inputs for every layer | | Gemma 3n | Not built |
+| Parts that add what they make of the step's tokens | `TokenPart`: `NGrams`, n-grams hashed into tables in memory or on disk | Qwen4 | CPU, Metal |
+| A layer that guesses the next token (MTP) | `DraftJoin`: `StreamJoin`; GLM-5's own | DeepSeek-V3, GLM-5, Qwen4 | Built |
+| One's own | `Ends`, `TokenPart`, `DraftJoin` | | Built |
+
+## How it is run
+
+Replacing one keeps the answers, or says that it doesn't.
+
+### Guessing ahead
+
+With greedy picks, and for widths and arithmetic that are proven, a guess changes only the speed.
+
+| Guesser | What | Status |
+| ---- | ---- | ---- |
+| None | One token at a time | Built |
+| The model's own layer (MTP) | Guesses in the step; the device decides what a check keeps | Built (GLM-5, Qwen4) |
+| From outside | Any line of guesses, checked by `Engine::check` | Built |
+| Prompt lookup, draft model, early exit, trained heads, block drafting | | Not built |
+
+| Slot | Choices |
+| ---- | ---- |
+| **Shape** | A line. A tree: not built |
+| **Check** | The model's own pick. Sampling that keeps the odds: not built |
+
+### The rest
+
+| Slot | Choices |
+| ---- | ---- |
+| **Picking a token** | The best, on the device or the host. Temperature, top-k, top-p, min-p, penalties, grammars: not built. One's own |
+| **Cache storage** | Rows that steps add to, in one memory where the backend places buffers behind each other, else a buffer per step. In pages, fewer bits, spilled to disk: not built |
+| **Saved conversations** | Points in memory, which a read goes back to. On disk: not built (`Persist` has no implementation) |
+| **Weight encoding** | Unquantized; MLX's affine at 1, 2, 4 or 8 bits, groups of 32, 64 or 128, set per matrix. 3, 5 and 6 bits, GGUF's, GPTQ, NVFP4: not built. One's own `QuantFormat` |
+| **Files** | Safetensors, read or memory-mapped. GGUF: not built. One's own |
+| **Expert storage** | `Resident` (all loaded); `OnDemand` (slots for some, read when asked, or ahead by guesses, by threads); `Hosted` (a budget of records in host memory, between device and disk); `Disks` (reads from the checkpoint's files, past the system's cache on macOS, over several copies). One's own `ExpertStore` |
+| **Expert keep rule** | `Recent` (least recent goes), `Faded` (least used, uses fade), `Popular` (a group used most). One's own `Keep` |
+| **Expert predictor** | None; `Lookahead` (later layers' experts from their routers, on an earlier layer's rows) |
+| **Several hosts** | One; experts on the ranks a `Placement` gives (`ExpertParallel`). Splitting conversations or layers: not built |
+| **Transport** | None, in the process, RDMA (`jaccl`). TCP: not built |
+| **Prompts** | Whole, or in chunks of a set length. Windows over layers: not built |
+| **Many conversations** | One per engine. Batches whose members come and go: not built |
+| **Adapters** | None. Not built |
+| **Activation type** | `bf16`, `f32`. `f16`: not built |
+| **Arithmetic** | `Replay`: CPU, Metal. `Native`: built; CUDA has only this. Which weights a product uses: stored, rounded, fused. A portable profile: not built |
+| **Exact claims** | Traits that record that a part is deterministic and independent of the batch: `ExactOn` for a model on a backend (GLM-5's), `Exact*` for op families. A mode that refuses what isn't claimed: not built |
+| **Observer** | None, hooks on each step (`Observe`), marks of the exchanges between ranks |
+| **Backend** | CPU, Metal, CUDA. One's own |
+
+## What doesn't go together
+
+| Doesn't work | Why | Seen |
+| ---- | ---- | ---- |
+| A window on a recurrent layer | It keeps no rows | By types |
+| Experts on several hosts without a transport | Nothing to send with | By types |
+| A way to run something, on a backend without its steps | It can't be calculated | By types |
+| A layer that reads another's state, of other sizes or kind, or before it is written | It isn't what it reads | When a model is made |
+| Picks by token without the rows' tokens | Nothing to look up | When the route runs |
+
+**Works, though it may look odd:** recurrent layers beside attention, by turns. Experts with different numbers of bits. Positions in
+some layers only.

@@ -36,7 +36,7 @@ A pruned or smaller model is compared with the full one for quality, and with it
 
 ## The first three: masks and fewer picks
 
-- A **mask** says which experts of each layer exist. The router never picks the others. [Pruned models](../design.md#pruned-models) describes it, also for checkpoints that leave them out.
+- A **mask** says which experts of each layer exist. The router never picks the others. [Pruned models](../design/training.md#pruned-models) describes it, also for checkpoints that leave them out.
 - **Running** a mask and **choosing** one are separate. Running must equal the slow version, byte for byte. Choosing is a program that reads scores from a calibration run, and has no effect on answers by itself.
 - Calibration text is never from the quality test's tasks.
 - *Fewer picks* is a setting of the router. It saves a quarter of the picks; what that does to loads and time is measured.

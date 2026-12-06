@@ -237,4 +237,4 @@ Replay keeps its value: the first difference is found quickly, and measured qual
 | 5 | Contract, version 1; accuracy limits | |
 | 6 | Kernels one by one, each with its scoreboard row | |
 
-[Piece 7](../design.md#piece-7-residual-and-a-small-glm-5) is built. Promise 3 is claimed for whole models only when all of the tests [above](#it-isnt-true-yet) pass, batches and placement included.
+[Piece 7](../design/backends.md) is built. Promise 3 is claimed for whole models only when all of the tests [above](#it-isnt-true-yet) pass, batches and placement included.

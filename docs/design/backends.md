@@ -1,0 +1,256 @@
+# Backends
+
+A backend implements `rheon-core`'s backend traits ([`backend.rs`](../../crates/rheon-core/src/backend.rs)) and, behind one cargo
+feature per crate, the op-family traits of the `layers-*` crates. There are three: `backend-cpu` (the reference), `backend-metal`
+and `backend-cuda`. The two GPU backends share everything but encoding through `rheon-queue`. Dispatch is static: no `dyn` in a
+backend's traits, and a model that needs an op a backend lacks doesn't compile.
+
+## What every backend provides
+
+| Contract | Rule |
+| ---- | ---- |
+| `Backend::alloc`, `upload` | Zeroed memory; an upload is ready when it returns, so its source may drop |
+| `Backend::alloc_unset` | Memory that holds anything, also what freed memory held. A family reads only what its own launches wrote |
+| `DeviceBuffer` | Not `Clone` outside the backend (a compile-fail doctest per backend). A writer comes only from `&mut`. `in_use` is true while a writer or an unfinished command holds the memory; owners that recycle memory (expert slots) wait for it. `id` is unique, also against freed memory |
+| `BufferWriter::write_with` | Fills bytes where they are if the backend can (shared memory), else through a staging copy |
+| `Queue` | In order; `commit` never blocks. A failed wait or command skips the rest of its batch; work already submitted behind a failed part may still run, so its outputs aren't known. A stopped queue or a panic fails the batch rather than leaving it unresolved |
+| `Batch` | Records commands; nothing runs until commit. `wait` gates later commands on a completion, `retain` pins a lease until the batch resolves, `atomically` takes back everything a failed recording added |
+| `Completion`, `Signal` | One producer each, resolved once. A dropped `Signal` fails with `Error::Abandoned`. Both come from `rheon_core::host` on every backend |
+| `keep_ready` | A residency hint. It never changes an answer; a backend without such memory does nothing |
+| `ReadBack` | The host reads a buffer once the work that wrote it has completed: in place where it can, else a copy |
+
+**Checks on the host.** A command that can reject values (an embedding of an unknown token) can't fail on a GPU as on the CPU. A GPU
+batch holds a check that the worker runs on the host, once what comes before has succeeded: it copies the values with read access, fails
+the batch if one is wrong, and the commands after it read the copy, so nothing changes a value once it has passed.
+
+**Rows in place.** A cache's rows are written once and never again: checkpoints, forks and late batches read what they were recorded
+for. The backend provides the means, and `rheon-states` (`Grown`) uses them:
+
+- `row_align`: what a row's bytes must be a multiple of to put rows behind each other (CPU: any byte; Metal and CUDA: whole words).
+  `None` means a buffer per step.
+- `alloc_with_room`, `alloc_after`: a buffer with room behind it, and the next buffer right behind another in the same memory.
+- `freeze`: gives up writing a buffer for good and joins it to the frozen rows before it (`Frozen<B::Buffer>`, read-only).
+- `move_rows`: copies rows into a new memory when the old one is full or shared.
+
+Reason: one attention layer after 128,000 rows went from 5.55 to 1.83 ms once rows stayed where they were instead of being copied
+together every step.
+
+**Arithmetic.** `core::Profile` says where layers round where the model's code leaves a choice: *Replay* (another engine's, for
+replaying its runs) or *Native* (rheon's; a row rounds by what it reads, never by the rows beside it). `WeightArithmetic` says which
+weights a quantized product uses: `Stored`, `Rounded` (each weight rounded to the product's type first) or `Fused` (stored weights, in
+an order the backend chooses by the matrix alone, so rows that run together share each read of the weights and get the bytes each would
+get alone). A backend that can't do what is asked fails when the command is recorded, never by substituting another kernel.
+[Numbers](numbers.md) has the promises; [Product arithmetic](#product-arithmetic) has Replay's rules.
+
+**Exact traits.** `ExactLinear`, `ExactMoe` and the like are claimed per backend and format only once tests show that a row's bytes
+don't depend on the rows, picks or experts around it.
+
+## CPU backend
+
+`backend-cpu` is the reference: the byte reference for the Portable profile (an option, not built yet) and the accuracy reference for
+the others. Each queue runs its batches on a worker thread; commands are a closed `enum`. Activations are `bf16` or `f32`, rows may
+start at any byte, and every family that a GPU backend has, it has too.
+
+- It fixes *weight arithmetic* (stored or rounded weights, as declared) and matches a GPU's *reduction* within per-op tolerance. It
+  doesn't copy a GPU's order of sums or its `exp`, which aren't portable.
+- GPU tests compare with the CPU within its tolerance as well as with their own fixtures, so a mistake shared with a fixture still
+  shows.
+- `quant-mlx` has rounded products in both directions, for matrices with `bf16` scales and `bf16` rows. `Rounded` with any other
+  quantized matrix is refused at encoding.
+
+## GPU queues (`rheon-queue`)
+
+What a GPU queue does apart from encoding for its device is one crate, used by Metal and CUDA alike:
+
+- **Worker.** Splits a batch at its waits and checks. A wait for what has already succeeded doesn't split it, so such work runs back to
+  back. The part after a wait is encoded while what it waits for runs, and committed once that has succeeded, behind earlier parts that
+  may still run. Failures are reported in batch order.
+- **Order.** Batches resolve in commit order, each with its own first error; an earlier batch's error isn't inherited, and an empty
+  batch never resolves before the work committed before it. A batch's leases stay held until just before it resolves.
+- **Access and grants.** Who uses which bytes of a memory: a host write waits for every other user, a host read for every writer; uses by
+  the same queue never conflict, as the device orders them. A part takes its grants just before it is committed, after its waits, once
+  per memory for its strongest use and in order of memory ids, so queues can't deadlock. The device's completion ends them, without the
+  worker.
+- **Freed memory.** Kept by size up to a limit (`keep_freed`; none by default), oldest first, and handed out by `alloc_unset`.
+- **Kept values.** What another device's driver must not reuse while the GPU may read it stays until the batch resolves.
+- **Panics** are contained (`contain`): nothing unwinds into a driver, and a panic stays with its batch.
+
+**Waits are on the host.** A part is committed only once what it waits for has succeeded, which is the gate by submission that
+the completion rules in [Execution](execution.md) allows. A device-side wait only orders work: a ready flag can release a kernel
+after a failed producer, so device waits need a failure word that every waiter checks, and producers that resolve on failure too.
+Waiting on a shared event instead of a completion handler was put off: 2 to 3%.
+
+## Metal backend
+
+`backend-metal` binds Metal through `objc2-metal` and compiles to nothing outside macOS. It is the workspace's only Objective-C; each
+`unsafe` block says why it holds. Devices, queues, pipelines and rheon's buffer wrapper (`Send + Sync`) cross threads; command buffers and
+encoders don't, and stay on the queue's worker.
+
+### Memory
+
+- **Shared storage**, addressed by host and GPU, zeroed unless `alloc_unset`. Metal has no empty buffers and copies whole words, so an
+  allocation is padded to whole words; `byte_len` is the tensor's. An allocation is a range of a memory: rows in place are parts of one
+  memory, cut at whole words.
+- **Access is by byte range** of a memory, so a queue writing one part doesn't hold readers of another.
+- **Another device's memory.** `Buffer::pin` keeps a memory in place for another driver (a network card's), and `Writer::reserve` holds
+  write access for a writer the host can't call back into. rheon doesn't order its work against what the other device does.
+- **Residency.** `keep_ready` puts buffers in a Metal residency set (macOS 15), asked again every 500 ms. Asking again, rather than once,
+  took a prompt of 1,973 tokens from 51 to 38 s on two Apple silicon hosts, as a 10 s stall went away. Keeping all weights, or all
+  memory, ready showed no gain in a model whose experts are all loaded; popular experts stay ready if that is set.
+- **Reuse.** Freed memory is reused as a setting. With it, and next states that aren't cleared, four delta layers went from 5.80 to
+  4.81 ms (5.19 without the setting).
+- **Experts as separate buffers.** Each expert's record is a buffer of its own. Slots in a few large buffers were dropped: a table of
+  addresses costs nothing that shows.
+
+### Queues and submission
+
+- Each queue is a Metal command queue and a `rheon-queue` worker. A part is one command buffer; its completion handler ends its access
+  and resolves it. A timed queue reports when the GPU ran each command buffer; `with_launches_apart` commits each launch alone, for
+  diagnostics.
+- Consecutive launches share one compute encoder over tracked resources. Where launches use parts of a memory, the encoder is concurrent,
+  with a barrier only before a launch whose byte ranges conflict with one still running. Copies are blits.
+- Metal reports an error for a whole command buffer, and what it wrote stays written. A batch with a failed part fails, and later parts
+  aren't committed.
+- One layer per submission. Several layers in one submission were slower.
+- Launches together, memory used again and one launch for all of a layer's experts took a layer's experts from 1.33 to 1.06 times MLX's
+  time. Batches that don't wait for what is done, and the GPU finding its experts by address, took 8 layers, all loaded, from 1.41 to
+  1.02 times MLX's time. Spinning, threads of the highest class, relaxed math and untracked memory gave no gain, or were worse.
+- **Keeping the GPU awake.** A GPU that often waits for the host lowers its clock. `Backend::keep_awake` spins one threadgroup on a
+  queue of its own until dropped. GLM-5.3-Flash on two Apple silicon hosts went from 181.5 to 155 ms a token. It costs power and one
+  threadgroup's share of the GPU.
+
+### Kernels
+
+- **Compiled at run time,** when first used, and cached for the backend's lifetime: Metal 3.2, safe math mode, precise math functions.
+  Kernels need macOS 15 and SIMD groups of 32; kernels that read matrices by address need tier-2 argument buffers. Otherwise they are
+  unsupported. A kernel's identity includes its template arguments and function constants.
+- **Contraction is written out.** rheon's kernels say where a product and a sum join (`fma`) and turn contraction off elsewhere
+  (`#pragma METAL fp contract(off)`): the compiler joins them in `f32` even in safe math.
+- **MLX's kernels, vendored.** MLX 0.32.4 headers at a pinned commit, unmodified, checksummed (`vendor/mlx/SHA256SUMS`, checked by a
+  test). They are joined in MLX's include order, and patched at load (`PATCHES` in `src/kernels.rs`) only where their code isn't
+  defined: one writer per output, barriers that every thread reaches, no pointers formed past the data. No patch changes an answer. An
+  update copies another release's files, updates the commit and checksums, and reruns the byte fixtures.
+- **Offsets.** rheon's kernels use 64-bit offsets; MLX's 32-bit ones are checked over every row of a call, and larger sizes are
+  unsupported. Bounds that MLX's kernels read past (padding of scales and biases, whole tiles) are padded and tested directly, since
+  Metal's shader validation didn't report them.
+- **Notices.** MLX's MIT notice is part of every source compiled, so it ships in binaries. Ported kernels keep their notices, checked
+  per file; a modified Apache-2.0 file is marked as modified.
+- **No MLX runtime.** There is no `backend-mlx`: MLX's runtime isn't wanted, only its kernels. `mlx-native` is a source of ideas, not a
+  dependency; its routing, fusion and precision choices would each need qualifying.
+
+### Which kernel
+
+The declared arithmetic picks a kernel, never the number of rows or the GPU.
+
+| Product | Kernel |
+| ---- | ---- |
+| Quantized, forward, `Stored` | As MLX picks for one row: `qmv_quad`, `qmv_fast` or `qmv`. Every row of a call gets its one-row bits, so MLX's `qmv_wide` for several rows isn't used |
+| Quantized, forward, `Rounded` | `qmm_t_splitk` with MLX's parts for the call's size, summed by MLX's kernel; `qmm_t` for one part |
+| Quantized, forward, `Fused` | rheon's kernel: one order for any number of rows, which share each read of the weights |
+| Quantized, transposed | `qvm` for stored or fused weights, `qmm_n` for rounded ones |
+| Dense | MLX's `gemv` and `gemv_t`, chosen as for one row; several rows are the kernel's batch. One output keeps `gemv`, not MLX's `dot` |
+| A matrix that is computed (attention) | MLX's selector for the measured GPU class: `gemv`, `steel_gemm_splitk` or `steel_gemm_fused` |
+| Per-head maps | One launch for all heads, each with its own matrix |
+| Quantized experts | One launch per matrix for all picks, which reads each record by address, so there is no stack to gather. Stored weights run MLX's `qmv_fast` or `qmv` per pick, never `qmv_quad`, which reads past a record; rounded ones its sorted gather's kernel as a stack of one |
+
+- `Fused` products of several rows took a prompt of 1,973 tokens on two Apple silicon hosts from 24.5 to 20.6 s; experts alone ran
+  1.5 times as fast with 28 rows each.
+- Per-head maps in one launch took four latent-attention layers from 7.5 to 4.9 ms after 64 rows, and from 8.6 to 6.0 ms after 2,100.
+- In *Native*, the rows of a prompt chunk are ranked and attended together in latent attention: the same prompt went from 34.5 to
+  24.5 s.
+- With GLM-5's sizes and made-up weights, a layer takes 1.4 ms with delta attention and 1.9 to 2.2 ms with latent attention, before
+  what follows. Nothing to compare with yet.
+- `ExactLinear<Dense>` and `ExactMoe` for `Dense` and `Affine` are claimed. `ExactLinear<Affine>` isn't: a rounded product's parts
+  depend on the number of rows.
+
+### Replay on Metal
+
+*Replay* reproduces MLX's or the reference prototype's bytes, on the GPU class they were recorded on. Its rules:
+
+- **Pin the dispatch recipe with the shaders:** MLX's commit, headers, entry point, template arguments, function constants, grid and
+  threadgroup sizes, types, strides and offsets. Where the reference keeps one-row arithmetic over several rows, follow the reference,
+  not MLX's selector for the physical batch.
+- **Port custom kernels with their launch contract:** prepended helpers, shape and stride arguments, contiguous copies, output
+  initialization, a grid measured in threads, fusion boundaries, `bf16` rounding points, precise intrinsics and `fma` behavior.
+- **Match the compilation path.** MLX compiles offline without fast math; rheon compiles at run time with the settings above, and equal
+  bytes are the evidence that the difference doesn't matter. A qualification records the generated source, template arguments,
+  function constants, compiler, OS build and GPU family.
+- **Oracle.** The reference prototype, run out of process at its pinned versions.
+- **Not reproduced**, so not claimed: transposed products of fewer than 4 rows with 1,024 inputs or more (MLX sums them in rounded
+  parts); MLX's `gemv_wide` for 2 to 15 heads in `bf16`; its `dot` for one output; its two-pass vector attention; and the reference's
+  prompt-chunk recipes (another normalization of `q` and `k`, stacked products tiled by the stack's width, masked keys, a router scored
+  in one product without sorting). Long prompt chunks are within tolerance only.
+
+## CUDA backend
+
+`backend-cuda` runs on a GPU with memory of its own, mainly to test which contracts hold off shared memory.
+
+- **Bindings.** `cudarc` on the driver API, with a pinned CUDA binding version and dynamic loading: the crate builds and passes clippy
+  on any host, macOS included, without a toolkit. `Backend::new` (or `on(ordinal)`) fails without a driver or device, and compiles
+  every kernel at once, so a missing compiler fails at start.
+- **Native only.** No other engine's CUDA bytes are a goal: a path that replays another engine's rounding returns `Unsupported`. Rounded
+  weights are supported where scales and activations are `bf16`.
+- **Kernels.** CUDA C in `kernels/*.cu`, compiled together by NVRTC for the device's compute capability: no fast math, no flushing to
+  zero, precise division and square root, and no contraction to fused multiply-adds, so kernels compute what they say in the order they
+  say it. A product's order doesn't depend on its rows, so `ExactLinear` is claimed for every format.
+- **Memory.** Device memory, zeroed unless `alloc_unset`; the host never addresses it. `read` and `write` transfer directly between
+  device memory and the caller's bytes; `write_with` fills a pinned staging buffer (`keep_staging` keeps some) and copies. `keep_ready` does nothing. Rows in place are views of
+  one allocation, in whole words, as on Metal. `traffic` counts copies and host transfers, for measurements.
+- **Queues.** A stream, a `rheon-queue` worker that puts each part on it with an event behind it, and a completer thread that waits for
+  each event, ends the part's memory uses and resolves it. If waiting for the device fails, the device is marked broken, nothing more
+  is put on it, and the part's memory is never freed or reused.
+- **Experts.** A device miss is served from a cache of records in host memory (`rheon_experts::Hosted`) behind the store's reader;
+  `ExpertStore` still hands out device leases.
+
+None of its device tests has run on a GPU yet ([status](../status.md)).
+
+## Product arithmetic
+
+*Replay only.* In *Native*, a row of a product is computed alike whatever the number of rows, and nothing here applies.
+
+Two things decide a product row's bits:
+
+- **Weight arithmetic:** whether each weight is rounded to the product's type (after promotion: `f32` with `bf16` scales and `f32`
+  activations) before it is used.
+- **Reduction:** how terms are grouped and added, whether scale and bias are factored out of a group, and whether partial sums are
+  rounded, as where a product is split.
+
+rheon declares the first; the second is matched within the CPU's tolerance, so exact replay of a split product isn't promised.
+
+- **Declared per logical product and chunk.** A logical chunk is consecutive rows of one sequence that the architecture treats as one:
+  a prompt chunk, or a single decoded or verified row. The architecture resolves each distinct product of a chunk on its own (stacked
+  gate and up, down, each attention projection, each per-head map, the head). Batching sequences or moving work to another rank keeps
+  each chunk's choices.
+- **Experts** are resolved against the intact chunk (sorted or not, picks per expert, gate, up and down apart), and each expert's rows
+  keep that choice through every split.
+- **Recorded, not derived.** The rules are data from the reference that made a capture, independent of the device. A product they don't
+  cover is unsupported in Replay. Runs with different rules are different settings.
+- **Carried as values.** `Linear` takes one `WeightArithmetic` for all rows of a call; families with several products take one each
+  (`SwigluWeights<WeightArithmetic>`, `LatentArithmetic`, `DeltaArithmetic`); expert blocks hold a `RecordArithmetic`, one choice per
+  matrix of a record, in record order, without knowing what the matrices mean.
+- **Chosen before work is split or fused.** The plan holds each block's choices; a pass that splits or fuses a block copies them, and
+  `Lower::accepts` and `Architecture::accepts` refuse a plan whose choices differ from the model's before anything is encoded.
+
+The limits are the architecture's: GLM-5's are `ProductLimits` in `rheon-arch-glm5`, outside its checkpoint config (`None`: stored
+weights everywhere). `Glm5::load` checks that every quantized matrix has a layout measured for each kind of product it is used in, with
+`bf16` activations, and that stacked products share a layout. Decode, verify and chunks of up to 16 rows are stored; longer chunks ask
+the limits with their rows.
+
+**Measured switches.** MLX 0.32.4 on one Apple silicon GPU, random tables, groups of 64, `bf16`. At least 99.7% of values equal exact
+sums with the weights this table names; with the other weights, 50 to 67% do.
+
+| Product | Weights are rounded from | Measured on |
+| ---- | ---- | ---- |
+| Forward, both widths ≤ 2048 | 13 rows | two per-head shapes, 4-bit |
+| Forward, both ≤ 4096, one > 2048 | 15 rows | eight shapes at 4 bits, three at 8 |
+| Forward, a width > 4096 | 13 rows | seven shapes, 4-bit |
+| Transposed | 4 rows | six shapes and two per-head at 4 bits, one at 8 |
+| Gathered, one row a pick, sorted | 4 picks per stacked expert | stacks of 4 and 8, 4-bit |
+| Gathered, one row a pick, unsorted | never, up to 64 picks | the same |
+| Gathered, several rows an expert | the forward limits | the same |
+
+- Forward products were compared on their first 512 outputs. MLX's code also asks for 16 sorted picks in all; the stacks measured can't
+  tell that limit from the other.
+- MLX splits some forward products of many rows along their inputs, and adds calls of 2 to 12 rows in another order than one row. Each
+  changes under 0.1% of values; the weights stay the same.
+- Not measured: other chips, other group sizes, real weights.

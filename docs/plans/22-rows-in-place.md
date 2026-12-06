@@ -4,7 +4,7 @@ Attention reads the rows of earlier tokens. Today each step's rows are in a buff
 
 **Done when** putting the history together takes as many launches, and copies as many bytes, for a token after 1,000 rows as after 5,000, with the same bytes as now; and a token's time is measured at 4,000, 32,000 and 128,000 rows, before and after.
 
-**Builds on** [piece 6](../design.md#piece-6-kv-contiguous) of the design, and replaces how it does it. Its first rule stays: *published rows are never written again.*
+**Builds on** [piece 6](../design/backends.md) of the design, and replaces how it does it. Its first rule stays: *published rows are never written again.*
 
 ## What is slow
 

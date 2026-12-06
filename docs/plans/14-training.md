@@ -2,7 +2,7 @@
 
 Step 14 of the [roadmap](../roadmap.md). So far, rheon only runs models. This plan lets it teach them a little: small add-ons change how a model answers, while its own weights stay as they are.
 
-[Pruning and training](../design.md#pruning-and-training) says what the rest of the engine must leave room for. This plan starts with the smallest complete case.
+[Pruning and training](../design/training.md#pruning-and-training) says what the rest of the engine must leave room for. This plan starts with the smallest complete case.
 
 **Needs first:** the plain engine with captured runs, and the [quality test](01-baseline.md#quality-test).
 
