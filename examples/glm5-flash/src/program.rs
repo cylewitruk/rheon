@@ -140,7 +140,8 @@ where
         "{}",
         json!({"engine": true, "prompt": tokens.len(), "reused": done.reused, "read": done.read, "prompt_s": done.prompt_s,
             "decoded": done.ids.len(), "rounds": done.rounds, "checked": done.checked, "right": done.right,
-            "ms_after_8": done.ms_after_8, "ms_per_call_after_8": done.ms_per_call_after_8, "ids": done.ids})
+            "ms_after_8": done.ms_after_8, "ms_per_call_after_8": done.ms_per_call_after_8, "ids": done.ids,
+            "calls_ms": done.calls_ms})
     );
     Ok(())
 }
