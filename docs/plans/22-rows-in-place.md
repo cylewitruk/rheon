@@ -102,7 +102,7 @@ Optional, as [`keep_ready`](../../crates/rheon-core/src/backend.rs) is. A backen
 | 2 | The backend's part, on the CPU | Done |
 | 3 | `Grown`; GLM-5's latents and pooled keys | Done |
 | 4 | The same on Metal; `together` | Done |
-| 5 | `Rows`, with windows | Attention on Metal that reads `Rows`: until then, only the CPU runs it |
+| 5 | `Rows`, with windows | Done ([plan 28, step 8](28-qwen4.md#metal-step-8)) |
 | 6 | Time per token against its length, before and after | Done for one layer |
 
 ## Not decided

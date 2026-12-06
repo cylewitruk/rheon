@@ -20,11 +20,11 @@ use rheon_core::{
     lower::{Arch, Lower, LowerCx},
 };
 use rheon_mixers::{Grouped, Keys};
-use rheon_states::States;
+use rheon_states::{Paired, States};
 use rheon_weights_safetensors::Safetensors;
 
 type Model = Llama<Backend, Dense>;
-type State = States<Backend, <Grouped as Keys<Backend, Dense>>::State>;
+type State = States<Backend, Paired<<Grouped as Keys<Backend, Dense>>::State>>;
 type Sequence = rheon_core::Sequence<State, Backend>;
 
 /// A recorded run.
@@ -515,7 +515,9 @@ fn layers_share_one_table_of_frequencies() {
         .iter()
         .filter_map(|part| match &part.work {
             rheon_decoder::Work::Mixer((_, _, weights)) => Some(&weights.rotation),
-            rheon_decoder::Work::Feed(_) | rheon_decoder::Work::Experts(..) => None,
+            rheon_decoder::Work::Feed(_)
+            | rheon_decoder::Work::Experts(..)
+            | rheon_decoder::Work::Tokens(_) => None,
         })
         .collect();
     assert_eq!(tables.len(), 3);

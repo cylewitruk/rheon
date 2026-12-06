@@ -72,7 +72,7 @@ impl Timed for rheon_backend_metal::Backend {
 
 /// What the starts and ends of a batch's pieces of work, in seconds, come to.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn device(times: &[Option<[f64; 2]>]) -> Device {
+pub fn device(times: &[Option<[f64; 2]>]) -> Device {
     let known: Option<Vec<[f64; 2]>> = times.iter().copied().collect();
     let Some(known) = known else {
         return Device::Failed;

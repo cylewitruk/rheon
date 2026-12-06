@@ -3,8 +3,8 @@
 use std::{cmp::Ordering, fmt, marker::PhantomData};
 
 use rheon_core::{
-    Activations, Backend, CombineOrder, DType, Error, Result, RouteRow, Routing, TensorDesc,
-    TensorView,
+    Activations, Backend, CombineOrder, DType, DeviceBuffer as _, Error, Result, RouteRow, Routing,
+    TensorDesc, TensorView,
 };
 use rheon_layers_base::softmax;
 
@@ -150,16 +150,16 @@ impl<B: MoeRouter> Routes<B> for Fused {
     }
 }
 
-/// A way to route whose route on the device is what [`MoeRouter::route`] writes, and which [lands](Routes::land) what that says: the same
-/// experts, weights and order.
+/// A way to route whose route on the device is packed as [`RouterParams::route`] describes, and which [lands](Routes::land) what that
+/// says: the same experts, weights and order.
 pub trait DeviceRoutes<B: Backend>: Routes<B> {
     /// The settings of that.
-    fn router(params: &Self::Params) -> &RouterParams;
+    fn router(params: &Self::Params) -> RouterParams;
 }
 
 impl<B: MoeRouter> DeviceRoutes<B> for Fused {
-    fn router(params: &RouterParams) -> &RouterParams {
-        params
+    fn router(params: &RouterParams) -> RouterParams {
+        *params
     }
 }
 
@@ -514,29 +514,149 @@ where
         let tokens: Vec<u32> = words.map(|&word| u32::from_le_bytes(word)).collect();
         let desc = TensorDesc::new(t, [rows, params.experts]);
         let mut logits = TensorView::new(desc, &bytes)?.to_f32s()?;
-        let eligible = |e: usize| weights.eligible.get(e).copied().unwrap_or(true);
-        let rows = logits
-            .chunks_exact_mut(params.experts)
-            .enumerate()
-            .map(|(row, scores)| {
-                let t = S::score(t, scores);
-                let token = tokens.get(row).copied();
-                let picks = P::pick(&weights.pick, params.top, scores, eligible, token)?;
-                let picked = picks.into_iter().map(|e| {
-                    let (id, score) = (u16::try_from(e).ok(), scores.get(e).copied());
-                    id.zip(score)
-                        .ok_or_else(|| Error::Shape(format!("expert {e} of {}", scores.len())))
-                });
-                let picked: Vec<(u16, f32)> = picked.collect::<Result<_>>()?;
-                let (ids, mut weights): (_, Vec<f32>) = picked.into_iter().unzip();
-                W::weigh(&params.weigh, t, &mut weights)?;
-                Ok(RouteRow { ids, weights })
-            })
-            .collect::<Result<_>>()?;
+        let picks = (&weights.pick, weights.eligible.as_slice());
         Ok(Routing {
-            rows,
+            rows: parted_rows::<S, P, W>(params, picks, &mut logits, &tokens)?,
             order: params.order,
         })
+    }
+}
+
+/// The rows of a [`Parted`] route from `logits`, `[rows, experts]` of them in `f32`, with what its picks depend on and which experts
+/// are eligible, and the rows' tokens if it reads them: each row's scores, picks and weights. What [`Parted`] lands on the host, and a
+/// backend's [`PackedRoutes`] may finish with.
+pub fn parted_rows<S: Score, P: Pick, W: Weigh>(
+    params: &PartedParams<W::Params>,
+    (pick, eligible): (&P::Weights, &[bool]),
+    logits: &mut [f32],
+    tokens: &[u32],
+) -> Result<Vec<RouteRow>> {
+    let t = params.logits;
+    let eligible = |e: usize| eligible.get(e).copied().unwrap_or(true);
+    logits
+        .chunks_exact_mut(params.experts)
+        .enumerate()
+        .map(|(row, scores)| {
+            let t = S::score(t, scores);
+            let token = tokens.get(row).copied();
+            let picks = P::pick(pick, params.top, scores, eligible, token)?;
+            let picked = picks.into_iter().map(|e| {
+                let (id, score) = (u16::try_from(e).ok(), scores.get(e).copied());
+                id.zip(score)
+                    .ok_or_else(|| Error::Shape(format!("expert {e} of {}", scores.len())))
+            });
+            let picked: Vec<(u16, f32)> = picked.collect::<Result<_>>()?;
+            let (ids, mut weights): (_, Vec<f32>) = picked.into_iter().unzip();
+            W::weigh(&params.weigh, t, &mut weights)?;
+            Ok(RouteRow { ids, weights })
+        })
+        .collect()
+}
+
+/// Logits and their route both on the device: [`Parted`]'s settings and weights, its route finished on the device into packed picks
+/// and weights ([`RouterParams::route`]), which the host reads, or experts run from in place. Only with [`Best`], for rows that each
+/// pick `top` experts: no eligibility mask and no bias for the choice, which keep [`Parted`].
+pub struct Packed<S, P, W>(PhantomData<(S, P, W)>);
+
+/// A backend that finishes a [`Packed`] route on the device, its scores made by `S` and its picks weighed by `W`.
+pub trait PackedRoutes<S: Score, W: Weigh>: RouteSteps {
+    /// Encodes the route of `logits`, `[rows, experts]` of `params.logits`' type, into `out`, packed as [`RouterParams::route`]
+    /// describes: each row's best `top` experts by score (NaN worst, the lower of equals first) and their weights.
+    fn finish(
+        &self,
+        batch: &mut Self::Batch,
+        params: &PartedParams<W::Params>,
+        logits: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Checks a [`Packed`] route's sizes: `1 <= top <= experts <= 65,536`.
+pub fn check_packed<W: fmt::Debug>(params: &PartedParams<W>) -> Result<()> {
+    if params.top == 0 || params.top > params.experts || params.experts > 1 << 16 {
+        return Err(Error::Shape(format!("a packed route of {params:?}")));
+    }
+    Ok(())
+}
+
+/// The router's settings that a [`Packed`] route's packing has: its picks' weights are final.
+pub fn packed_router<W>(params: &PartedParams<W>) -> RouterParams {
+    RouterParams {
+        dtype: params.dtype,
+        hidden: params.hidden,
+        experts: params.experts,
+        top: params.top,
+        normalize: Normalize::Never,
+        scale: 1.0,
+        order: params.order,
+    }
+}
+
+impl<B, S, W> Routes<B> for Packed<S, Best, W>
+where
+    B: PackedRoutes<S, W>,
+    S: Score,
+    W: Weigh,
+{
+    type Params = PartedParams<W::Params>;
+    type Weights = PartedWeights<B, Vec<f32>>;
+
+    const TOKENS: bool = false;
+
+    fn rows(params: &Self::Params) -> Activations {
+        Activations {
+            dtype: params.dtype,
+            width: params.hidden,
+        }
+    }
+
+    fn route(params: &Self::Params, n: usize) -> TensorDesc {
+        packed_router(params).route(n)
+    }
+
+    fn encode(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        x: &B::Buffer,
+        _: Option<&B::Buffer>,
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        check_packed(params)?;
+        if !weights.eligible.is_empty() || !weights.pick.is_empty() {
+            return Err(Error::InvalidConfig(
+                "a packed route has no eligibility mask or bias for the choice".into(),
+            ));
+        }
+        let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
+        let mut logits =
+            backend.alloc_unset(&TensorDesc::new(params.logits, [rows, params.experts]))?;
+        let types = [params.dtype, params.logits];
+        let (matrix, bias) = (&weights.matrix, weights.bias.as_ref());
+        backend.logits(batch, types, params.hidden, matrix, bias, x, &mut logits)?;
+        backend.finish(batch, params, &logits, out)
+    }
+
+    fn land(
+        backend: &B,
+        params: &Self::Params,
+        _: &Self::Weights,
+        route: &B::Buffer,
+        _: Option<&B::Buffer>,
+    ) -> Result<Routing> {
+        packed_router(params).decode(&backend.bytes(route)?)
+    }
+}
+
+impl<B, S, W> DeviceRoutes<B> for Packed<S, Best, W>
+where
+    B: PackedRoutes<S, W>,
+    S: Score,
+    W: Weigh,
+{
+    fn router(params: &Self::Params) -> RouterParams {
+        packed_router(params)
     }
 }
 

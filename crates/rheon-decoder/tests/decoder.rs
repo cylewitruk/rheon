@@ -11,8 +11,8 @@ use rheon_core::{
     lower::Arch,
 };
 use rheon_decoder::{
-    Copied, Decoder, Feed, Layout, Loaded, Model, Part, Table, TableParams, TableWeights, Work,
-    WorkOf,
+    Copied, Decoder, Feed, Layout, Loaded, Model, NoTokens, Part, Table, TableParams, TableWeights,
+    Work, WorkOf,
 };
 use rheon_layers_attn::{AttendParams, Frequencies, Scaling, Softmax, sources::Window};
 use rheon_layers_base::{CopyRows as _, Linear, Product};
@@ -41,8 +41,10 @@ impl Model for Tiny {
     type Quant = Dense;
     type Mixer = Same<First, Same<Second, Third>>;
     type Feed = Echo;
+    type Tokens = NoTokens;
     type Shortcut = Plain;
     type Ends = Table<Copied>;
+    type Join = rheon_decoder::NoDraft;
 
     fn layout(config: &Config) -> Result<Layout> {
         let used = |&work: &Option<(u16, bool)>| match work {
@@ -132,14 +134,15 @@ fn keys(seed: usize, keyed: bool, output: Option<usize>) -> GroupedWeights<Matri
     }
 }
 
-fn params<A>(sources: A) -> AttentionParams<A, (), (), ()> {
+fn params<A>(reading: A) -> AttentionParams<A, (), (), ()> {
     AttentionParams {
         hidden: HIDDEN,
         attend: ATTEND,
-        sources,
+        reading,
         combine: (),
         norms: (),
         rotation: (),
+        shift: 0,
     }
 }
 
@@ -168,6 +171,7 @@ fn used(state: u16, writes: bool) -> StateUse {
 fn full(used: StateUse, keys: GroupedWeights<Matrix, Backend>) -> Tied {
     let weights = AttentionWeights {
         keys,
+        reading: (),
         combine: (),
         norms: (),
         rotation: table(),
@@ -186,6 +190,7 @@ fn sliding(
     if rotates {
         let weights = AttentionWeights {
             keys,
+            reading: (),
             combine: (),
             norms: (),
             rotation: table(),
@@ -198,6 +203,7 @@ fn sliding(
     }
     let weights = AttentionWeights {
         keys,
+        reading: (),
         combine: (),
         norms: (),
         rotation: (),
@@ -219,7 +225,7 @@ fn with_states(config: Config, states: Vec<RowsParams>, works: Vec<Tied>) -> Res
     let ones = || Buffer::from_f32s(&[1.0; HIDDEN]);
     let parts = works.into_iter().map(|work| Part {
         work,
-        shortcut: PlainWeights { norm: ones() },
+        shortcut: Some(PlainWeights { norm: ones() }),
     });
     let embedding = Arc::new(matrix(VOCAB, HIDDEN, &values(VOCAB * HIDDEN, 7)));
     let model = Loaded {
@@ -231,7 +237,7 @@ fn with_states(config: Config, states: Vec<RowsParams>, works: Vec<Tied>) -> Res
             norm_eps: 1e-6,
             rounding: NormRounding::Twice,
         },
-        norm: ones(),
+        last: ones(),
         ends: (
             TableParams {
                 dtype: T,
@@ -242,6 +248,7 @@ fn with_states(config: Config, states: Vec<RowsParams>, works: Vec<Tied>) -> Res
                 embedding,
             },
         ),
+        draft: None,
     };
     Decoder::new(Arc::new(Backend::new()), config, model)
 }
@@ -597,8 +604,10 @@ mod either {
         type Quant = Dense;
         type Mixer = Either<Echoes, First>;
         type Feed = Echo;
+        type Tokens = NoTokens;
         type Shortcut = Plain;
         type Ends = Table;
+        type Join = rheon_decoder::NoDraft;
 
         fn layout(config: &Config) -> Result<Layout> {
             Tiny::layout(config)
@@ -615,6 +624,7 @@ mod either {
             let used = used(u16::try_from(at).unwrap(), true);
             let weights = AttentionWeights {
                 keys: keys(2, true, Some(3)),
+                reading: (),
                 combine: (),
                 norms: (),
                 rotation: table(),
@@ -626,7 +636,7 @@ mod either {
             };
             Part {
                 work,
-                shortcut: PlainWeights { norm: ones() },
+                shortcut: Some(PlainWeights { norm: ones() }),
             }
         });
         let model = Loaded {
@@ -647,7 +657,7 @@ mod either {
                 norm_eps: 1e-6,
                 rounding: NormRounding::Twice,
             },
-            norm: ones(),
+            last: ones(),
             ends: (
                 TableParams {
                     dtype: T,
@@ -658,6 +668,7 @@ mod either {
                     embedding,
                 },
             ),
+            draft: None,
         };
         Decoder::new(Arc::new(Backend::new()), config, model)
     }
@@ -703,7 +714,7 @@ mod either {
 }
 
 type Seq = rheon_core::Sequence<
-    rheon_states::States<Backend, rheon_decoder::StateOf<Tiny, Backend>>,
+    rheon_states::States<Backend, rheon_decoder::KeptOf<Tiny, Backend>>,
     Backend,
 >;
 

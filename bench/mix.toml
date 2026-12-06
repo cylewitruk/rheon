@@ -1,0 +1,47 @@
+# The mixer of a sublayer of gated streams on Metal, at the sizes of plan 28's open checkpoint.
+#
+#     cargo build --release --manifest-path bench/Cargo.toml
+#     cargo run --release -p rheon-bench -- run bench/mix.toml --to <folder>
+#
+# It uses the GPU. Nothing else should use the machine. `mixers = 80` reads a different mixer each sample, 640 MiB of them, past the
+# system's cache; `mixers = 1` keeps one hot. Every engine keeps the GPU awake and 1 GiB of freed memory, as a decoder may.
+
+compare = [["mix", "mix"], ["mix-times", "mix-times"], ["mix-apart", "mix-apart"]]
+
+[engine.mix]
+command = ["bench/target/release/engine", "mix", "awake", "kept"]
+
+# The GPU's time for all of a call.
+[engine.mix-times]
+command = ["bench/target/release/engine", "mix", "awake", "kept", "times"]
+diagnostic = true
+
+# Each launch's time on the GPU, each in a command buffer of its own.
+[engine.mix-apart]
+command = ["bench/target/release/engine", "mix", "awake", "kept", "apart"]
+diagnostic = true
+
+[kind.gated-mix]
+generate = ["bench/target/release/parts", "generate"]
+check = ["bench/target/release/parts", "check", "0.03"]
+
+[run]
+blocks = 6
+settle_ms = 1000
+
+[[case]]
+name = "mix"
+kind = "gated-mix"
+samples = { warm_up = 160, timed = 160, gap_us = 0 }
+
+[case.with]
+sizes = { hidden = 2048, streams = 4, rank = 256, rows = 1 }
+activations = "bf16"
+weights = "bf16"
+mixers = 1
+eps = 1e-6
+seed = 1
+
+[case.sweep]
+"with.sizes.rows" = [1, 4, 9, 16, 512]
+"with.mixers" = [1, 80]

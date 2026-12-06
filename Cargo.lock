@@ -522,6 +522,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "qwen4"
+version = "0.1.0"
+dependencies = [
+ "rheon",
+ "serde_json",
+]
+
+[[package]]
 name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -533,6 +541,7 @@ version = "0.1.0"
 dependencies = [
  "rheon-arch-glm5",
  "rheon-arch-llama",
+ "rheon-arch-qwen4",
  "rheon-backend-cpu",
  "rheon-backend-metal",
  "rheon-core",
@@ -541,6 +550,7 @@ dependencies = [
  "rheon-experts-ssd",
  "rheon-layers-attn",
  "rheon-layers-base",
+ "rheon-layers-embed",
  "rheon-layers-ffn",
  "rheon-layers-moe",
  "rheon-layers-residual",
@@ -630,6 +640,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-arch-qwen4"
+version = "0.1.0"
+dependencies = [
+ "rheon-arch-qwen35",
+ "rheon-backend-cpu",
+ "rheon-core",
+ "rheon-decoder",
+ "rheon-experts",
+ "rheon-experts-ssd",
+ "rheon-layers-attn",
+ "rheon-layers-base",
+ "rheon-layers-embed",
+ "rheon-layers-ffn",
+ "rheon-layers-moe",
+ "rheon-layers-residual",
+ "rheon-layers-ssm",
+ "rheon-mixers",
+ "rheon-parallel-expert",
+ "rheon-sched-single",
+ "rheon-states",
+ "rheon-transport-inproc",
+ "rheon-weights-safetensors",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rheon-backend-cpu"
 version = "0.1.0"
 dependencies = [
@@ -638,6 +675,7 @@ dependencies = [
  "rheon-experts",
  "rheon-layers-attn",
  "rheon-layers-base",
+ "rheon-layers-embed",
  "rheon-layers-ffn",
  "rheon-layers-moe",
  "rheon-layers-residual",
@@ -684,11 +722,15 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "rheon-arch-glm5",
+ "rheon-arch-qwen35",
+ "rheon-arch-qwen4",
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
+ "rheon-experts-ssd",
  "rheon-layers-attn",
  "rheon-layers-base",
+ "rheon-layers-embed",
  "rheon-layers-ffn",
  "rheon-layers-moe",
  "rheon-layers-residual",
@@ -728,8 +770,10 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
+ "rheon-experts-ssd",
  "rheon-layers-attn",
  "rheon-layers-base",
+ "rheon-layers-embed",
  "rheon-layers-ffn",
  "rheon-layers-moe",
  "rheon-layers-residual",
@@ -776,6 +820,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-layers-embed"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-layers-base",
+]
+
+[[package]]
 name = "rheon-layers-ffn"
 version = "0.1.0"
 dependencies = [
@@ -813,11 +865,13 @@ dependencies = [
 name = "rheon-mixers"
 version = "0.1.0"
 dependencies = [
+ "rheon-backend-cpu",
  "rheon-core",
  "rheon-layers-attn",
  "rheon-layers-base",
  "rheon-layers-ssm",
  "rheon-states",
+ "rheon-weights-safetensors",
 ]
 
 [[package]]

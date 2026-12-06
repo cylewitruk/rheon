@@ -1,6 +1,6 @@
 // Adapted from MLX 0.32.4's `mlx/backend/metal/kernels/rms_norm.metal`: Copyright © 2024 Apple Inc., under the MIT license in
-// `vendor/mlx/LICENSE`. The sums are MLX's. What differs: weights are `float` and always contiguous, each value is rounded
-// to `T` before and after its weight, and rows are addressed in 64 bits.
+// `vendor/mlx/LICENSE`. The sums are MLX's. What differs: weights are `float`, one row or a row for each of `groups` rows in turn;
+// each value is rounded to `T` before and after its weight, or once; and rows are addressed in 64 bits.
 
 #include <metal_common>
 #include <metal_simdgroup>
@@ -40,8 +40,17 @@ inline void finish_rms(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
+// Whether a norm rounds once, `T(x · inverse · weight)`, and whether it has no weight, which then isn't read: `RmsNormOnce`'s.
+constant bool norm_once [[function_constant(320)]];
+constant bool rounds_once = is_function_constant_defined(norm_once) && norm_once;
+constant bool norm_unweighted [[function_constant(321)]];
+constant bool unweighted = is_function_constant_defined(norm_unweighted) && norm_unweighted;
+
 template <typename T>
 inline T weighted(float weight, float x, float inverse) {
+  if (rounds_once) {
+    return static_cast<T>(x * inverse * weight);
+  }
   return static_cast<T>(weight * static_cast<float>(static_cast<T>(x * inverse)));
 }
 
@@ -53,6 +62,7 @@ template <typename T>
     device T* out [[buffer(2)]],
     const constant float& eps [[buffer(3)]],
     const constant uint& width [[buffer(4)]],
+    const constant uint& groups [[buffer(5)]],
     uint gid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
@@ -63,6 +73,7 @@ template <typename T>
   const uint start = lid * N_READS;
   x += gid * size_t(width);
   out += gid * size_t(width);
+  w += (gid % groups) * size_t(width);
 
   float acc = 0;
   float values[N_READS];
@@ -73,7 +84,7 @@ template <typename T>
   finish_rms(acc, sums, inverse, eps, width, simd_lane_id, simd_group_id);
   for (uint i = 0; i < N_READS; i++) {
     if (start + i < width) {
-      out[start + i] = weighted<T>(w[start + i], values[i], inverse[0]);
+      out[start + i] = weighted<T>(unweighted ? 1.0f : w[start + i], values[i], inverse[0]);
     }
   }
 }
@@ -86,6 +97,7 @@ template <typename T>
     device T* out [[buffer(2)]],
     const constant float& eps [[buffer(3)]],
     const constant uint& width [[buffer(4)]],
+    const constant uint& groups [[buffer(5)]],
     uint gid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint lsize [[threads_per_threadgroup]],
@@ -96,6 +108,7 @@ template <typename T>
 
   x += gid * size_t(width);
   out += gid * size_t(width);
+  w += (gid % groups) * size_t(width);
 
   float acc = 0;
   for (uint r = lid * N_READS; r < width; r += lsize * N_READS) {
@@ -107,7 +120,7 @@ template <typename T>
   finish_rms(acc, sums, inverse, eps, width, simd_lane_id, simd_group_id);
   for (uint r = lid * N_READS; r < width; r += lsize * N_READS) {
     for (uint i = r; i < min(r + N_READS, width); i++) {
-      out[i] = weighted<T>(w[i], x[i], inverse[0]);
+      out[i] = weighted<T>(unweighted ? 1.0f : w[i], x[i], inverse[0]);
     }
   }
 }

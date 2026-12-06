@@ -8,9 +8,12 @@ use rheon::{
     glm5::Config,
     lower::Lower,
     plan::{Pass, Takes},
-    ready::glm5_flash::{self, Folder},
+    ready::{
+        self,
+        glm5_flash::{self, Folder},
+    },
     safetensors::Checkpoint,
-    sched_single::{Engine, Held},
+    sched_single::Engine,
     transport_jaccl::Link,
 };
 use serde_json::json;
@@ -122,8 +125,8 @@ pub fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Reads `tokens` and decodes `new` more, or until the reply ends; prints the tokens, the prompt's time, the rounds and the model's guesses checked and right,
-/// and the time a token after the first eight rounds that compute, over the tokens they made.
+/// Reads `tokens` and decodes `new` more, or until the reply ends; prints the tokens, the prompt's time, the rounds and the model's
+/// guesses checked and right, and the time a token after the first eight rounds that compute, over the tokens they made.
 fn run<B, A, P, Q>(
     engine: &mut Engine<B, A, P, Q>,
     tokens: &[u32],
@@ -137,45 +140,12 @@ where
     for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
     Q: Queue<B>,
 {
-    let begun = Instant::now();
-    let read = engine.read(tokens)?;
-    let prompt = begun.elapsed().as_secs_f64();
-    // Each call's time, and whether it ran a round (a pick that was held needs none).
-    let (mut out, mut calls, mut checked, mut right) = (Vec::new(), Vec::new(), 0_usize, 0_usize);
-    for _ in 0..new {
-        let round = matches!(engine.held(), Held::Returned(_));
-        let guess = engine.guess().filter(|_| round);
-        let begun = Instant::now();
-        let pick = engine.decode()?;
-        calls.push((round, begun.elapsed().as_secs_f64() * 1e3));
-        checked += usize::from(guess.is_some());
-        right += usize::from(guess.is_some() && guess == Some(pick));
-        out.push(pick);
-        if engine.ends().contains(&pick) {
-            break;
-        }
-    }
-    let mut rounds = 0;
-    let later: Vec<f64> = (calls.iter())
-        .filter_map(|&(round, ms)| {
-            rounds += usize::from(round);
-            (rounds > 8).then_some(ms)
-        })
-        .collect();
-    // The tokens those rounds made: the calls, and a last pick that a right guess left held.
-    let made = later.len() + usize::from(matches!(engine.held(), Held::Ready(_)));
-    let spent: f64 = later.iter().sum();
-    #[expect(clippy::cast_precision_loss, reason = "a mean for people to read")]
-    // None if the reply ended within the first eight rounds.
-    let (per_token, per_call) = (
-        (made > 0).then(|| spent / made as f64),
-        (!later.is_empty()).then(|| spent / later.len() as f64),
-    );
+    let done = ready::decode(engine, tokens, new)?;
     println!(
         "{}",
-        json!({"engine": true, "prompt": tokens.len(), "reused": read.reused, "read": read.read, "prompt_s": prompt,
-            "decoded": out.len(), "rounds": rounds, "checked": checked, "right": right,
-            "ms_after_8": per_token, "ms_per_call_after_8": per_call, "ids": out})
+        json!({"engine": true, "prompt": tokens.len(), "reused": done.reused, "read": done.read, "prompt_s": done.prompt_s,
+            "decoded": done.ids.len(), "rounds": done.rounds, "checked": done.checked, "right": done.right,
+            "ms_after_8": done.ms_after_8, "ms_per_call_after_8": done.ms_per_call_after_8, "ids": done.ids})
     );
     Ok(())
 }

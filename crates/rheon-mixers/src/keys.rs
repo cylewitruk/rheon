@@ -19,8 +19,10 @@ pub struct KeysCx<'a, B: Backend> {
     pub hidden: usize,
     /// Rows of the step, of all sequences.
     pub rows: usize,
-    /// Each sequence's.
+    /// Each sequence's rows, at the places they are turned at.
     pub spans: &'a [Span],
+    /// Places that a row is turned past its own ([`AttentionParams::shift`](crate::AttentionParams::shift)).
+    pub shift: usize,
 }
 
 impl<B: Backend> KeysCx<'_, B> {

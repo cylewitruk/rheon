@@ -1,6 +1,6 @@
 [package]
 name = "bench-experts"
-description = "One layer's experts as a benchmark: inputs, exact answers, and rheon's engine."
+description = "Parts of models as benchmarks: one layer's experts, and single parts; inputs, exact answers, and rheon's engines."
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -19,22 +19,30 @@ path = "src/bin/experts.rs"
 name = "engine"
 path = "src/bin/engine.rs"
 
+[[bin]]
+name = "parts"
+path = "src/bin/parts.rs"
+
 [dependencies]
 half = "2.7"
+libc = "0.2.191"
 memmap2 = "0.9.12"
 rheon-backend-cpu = { path = "../crates/rheon-backend-cpu", features = ["moe", "quant-mlx"] }
 rheon-bench = { path = "../crates/rheon-bench" }
 rheon-core = { path = "../crates/rheon-core" }
 rheon-experts = { path = "../crates/rheon-experts" }
+rheon-layers-attn = { path = "../crates/rheon-layers-attn" }
 rheon-layers-ffn = { path = "../crates/rheon-layers-ffn" }
+rheon-layers-residual = { path = "../crates/rheon-layers-residual" }
 rheon-layers-moe = { path = "../crates/rheon-layers-moe" }
 rheon-quant-mlx = { path = "../crates/rheon-quant-mlx" }
 rheon-weights-safetensors = { path = "../crates/rheon-weights-safetensors" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rheon-backend-metal = { path = "../crates/rheon-backend-metal", features = ["moe", "quant-mlx"] }
+rheon-backend-metal = { path = "../crates/rheon-backend-metal", features = ["attn", "moe", "quant-mlx", "residual"] }
 
 [dev-dependencies]
 tempfile = "3.27"

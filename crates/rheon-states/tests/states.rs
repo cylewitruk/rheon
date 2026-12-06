@@ -4,8 +4,8 @@ use std::{assert_matches, cell::RefCell, mem, num::NonZeroUsize, ops::Range, syn
 
 use rheon_backend_cpu::{Backend, Batch, Buffer, Queue, Writer};
 use rheon_core::{
-    Backend as _, CacheRows, Commit, Cut, DType, DeviceBuffer as _, Error, Queue as _, Result,
-    SequenceState, Step, TensorDesc,
+    Backend as _, CacheRows, Commit, Completion as _, Cut, DType, DeviceBuffer as _, Error,
+    Queue as _, Result, SequenceState, Step, TensorDesc,
     ir::{Bindings, Block, Bound, Effect, Lane, Stage, StateUse, StepPlan, StepShape, ValueKind},
     lower::{Lower, LowerCx},
 };
@@ -59,7 +59,14 @@ impl State<Backend> for Memory {
         accepted == at.rows
     }
 
-    fn kept((): &(), _: Arc<Buffer>, mut step: Sums, _: Place, _: usize) -> Arc<Buffer> {
+    fn kept(
+        _: &Backend,
+        (): &(),
+        _: Arc<Buffer>,
+        mut step: Sums,
+        _: Place,
+        _: usize,
+    ) -> Arc<Buffer> {
         Arc::new(step.sums.pop().unwrap())
     }
 }
@@ -186,7 +193,7 @@ fn attend(
                 rows: own.at.rows,
             };
             let mut twice = b.alloc(&rows_of(own.at.rows))?;
-            let [keys, values] = own.write(&b, batch)? else {
+            let Ok([keys, values]) = <[_; 2]>::try_from(own.write(&b, batch)?) else {
                 unreachable!("keys and values");
             };
             b.copy_rows(batch, BYTES, &[input], keys)?;
@@ -376,12 +383,20 @@ fn alone(toy: &Toy, n: usize) -> Vec<f32> {
         .collect()
 }
 
-/// `[room, rows, first]` of the first state.
+/// `[parts, rows, first]` of the first state: in how many memories its rows are, how many, and the place of the first.
 fn held(sequence: &Sequence) -> [usize; 3] {
     let Some(Or::First(kept)) = sequence.state().kept(0) else {
         unreachable!("it keeps rows");
     };
-    [kept.room(), kept.rows(), kept.first()]
+    [kept.tensor(0).count(), kept.rows(), kept.first()]
+}
+
+/// Rows that the memory of the first state's rows has room for.
+fn room(sequence: &Sequence) -> usize {
+    let Some(Or::First(kept)) = sequence.state().kept(0) else {
+        unreachable!("it keeps rows");
+    };
+    kept.room()
 }
 
 /// One state that two layers write and read, another of the same shape beside it, and one that can't be cut.
@@ -461,8 +476,10 @@ fn a_window_is_the_same_whatever_is_dropped() {
                 let start = sequence.position();
                 out.extend(go(&toy, &mut sequence, start..start + rows));
                 let end = start + rows;
-                let [room, kept, first] = held(&sequence);
-                assert!(room <= 2 * kept + rows && (rows > 1 || room <= 2 * kept + 1));
+                let [parts, kept, first] = held(&sequence);
+                // In one memory, which a new one replaces only when it's full.
+                assert_eq!(parts, usize::from(kept > 0));
+                assert_eq!(room(&sequence), 256);
                 assert_eq!((kept, first), (end.min(n - 1), end - end.min(n - 1)));
             }
             assert_eq!(bits(&out), bits(&whole), "{n}");
@@ -522,12 +539,12 @@ fn what_stays_allocated_is_bounded() {
         // One large cut, then rows that are undone, and one that isn't.
         let mut sequence = toy.sequence();
         checked(&toy, &mut sequence, 100, 1);
-        assert_eq!(held(&sequence)[0] > 2, keeps != window(1));
+        assert_eq!(room(&sequence), 256);
         for _ in 0..3 {
             checked(&toy, &mut sequence, 1, 0);
         }
         checked(&toy, &mut sequence, 1, 1);
-        assert!(held(&sequence)[0] <= 3, "{:?}", held(&sequence));
+        assert_eq!((held(&sequence)[0], room(&sequence)), (1, 256));
         // All kinds of cuts.
         let mut sequence = toy.sequence();
         for (at, rows) in [40, 3, 1, 17, 2, 1, 1, 30, 5].into_iter().enumerate() {
@@ -548,7 +565,7 @@ fn a_move_that_is_cancelled_or_undone_changes_nothing() {
     let mut sequence = toy.sequence();
     go(&toy, &mut sequence, 0..50);
     let before = held(&sequence);
-    assert_eq!(before, [50, 3, 47]);
+    assert_eq!(before, [1, 3, 47]);
     let whole = alone(&toy, 53);
     // Staged and dropped, encoded and dropped, and committed and dropped.
     for how in 0..3 {
@@ -577,7 +594,7 @@ fn a_move_that_is_cancelled_or_undone_changes_nothing() {
         bits(&go(&toy, &mut sequence, 50..51)),
         bits(&whole[50 * WIDTH..51 * WIDTH])
     );
-    assert_eq!(held(&sequence), [4, 3, 48]);
+    assert_eq!(held(&sequence), [1, 3, 48]);
     go(&toy, &mut sequence, 51..53);
     // The fork still has its own, and goes its own way.
     let mut other = toy.sequence();
@@ -795,38 +812,46 @@ fn a_segment_that_fails_between_writer_and_reader_keeps_nothing() {
     }
 }
 
+/// Of steps of `cuts` rows, each kept whole, which moved the kept rows.
+fn moves(params: &RowsParams, cuts: &[usize]) -> Vec<bool> {
+    let backend = Backend::new();
+    let queue = queue();
+    let mut kept = Rows::empty(&backend, params).unwrap();
+    let mut moved = Vec::new();
+    let mut start = 0;
+    for &rows in cuts {
+        let at = Place { start, rows };
+        let mut step = Rows::stage(&backend, params, &kept, at).unwrap();
+        // The step's rows and, if they move, where the kept rows go.
+        moved.push(Rows::buffers(&step).len() == 2 * params.tensors.len());
+        let mut batch = queue.batch();
+        step.record(&kept, &backend, &mut batch).unwrap();
+        queue.commit(batch).wait_host().unwrap();
+        kept = Rows::kept(&backend, params, kept, step, at, rows);
+        start += rows;
+    }
+    moved
+}
+
 #[test]
-fn rows_are_copied_only_if_that_is_due() {
-    // Each step's buffers are full, so nothing is wasted until a whole one isn't needed.
+fn rows_move_only_when_their_memory_is_full_or_far_too_large() {
+    let Or::First(params) = rows(window(5)) else {
+        unreachable!("rows");
+    };
+    // Row by row, in a window: the bytes of rows that aren't kept stay until 256 rows have filled the memory.
+    let moved = moves(&params, &[1; 300]);
+    let at: Vec<usize> = (0..300).filter(|&i| moved[i]).collect();
+    assert_eq!(at, [256]);
+    // A memory more than twice as large as a new one would be is given up.
+    assert_eq!(moves(&params, &[1000, 1, 1]), [false, true, false]);
+    assert_eq!(moves(&params, &[400, 1]), [false, false]);
+    // What a whole sequence keeps stays where it is, in one memory, read as one part.
     let toy = one(window(5), window(5));
     let mut sequence = toy.sequence();
     for row in 0..12 {
         go(&toy, &mut sequence, row..row + 1);
         let kept = (row + 1).min(4);
-        assert_eq!(held(&sequence), [kept, kept, row + 1 - kept]);
-    }
-    let buffers = |sequence: &Sequence| {
-        let Some(Or::First(kept)) = sequence.state().kept(0) else {
-            unreachable!("it keeps rows");
-        };
-        let ids = (0..2).flat_map(|t| kept.tensor(t).map(|r| r.buffer.id()).collect::<Vec<_>>());
-        ids.collect::<Vec<_>>()
-    };
-    // Those that stay are the same ones.
-    let before = buffers(&sequence);
-    go(&toy, &mut sequence, 12..13);
-    let after = buffers(&sequence);
-    assert_eq!(after[..3], before[1..4]);
-    assert_eq!(after[4..7], before[5..8]);
-    // Twice as much room as rows is all right. One more isn't.
-    for (rows, accepted, copied) in [(8, 4, false), (9, 4, true)] {
-        let toy = one(None, None);
-        let mut sequence = toy.sequence();
-        step(&toy, &mut [&mut sequence], &inputs(0..rows), &[accepted]);
-        let before = buffers(&sequence);
-        go(&toy, &mut sequence, 4..5);
-        assert_eq!(buffers(&sequence)[0] != before[0], copied);
-        assert_eq!(held(&sequence)[0], if copied { 5 } else { rows + 1 });
+        assert_eq!(held(&sequence), [1, kept, row + 1 - kept]);
     }
 }
 
@@ -879,13 +904,13 @@ impl Lower<Backend, Model> for Misbehaving<'_> {
             }
             return Ok(());
         }
-        let own = a[0].write(&backend, cx.batch)?;
+        let mut own = a[0].write(&backend, cx.batch)?;
         if self.1 == Bad::Writer {
             *self.2.borrow_mut() = Some(own[1].writer());
         } else if self.1 == Bad::Freed {
-            own[1] = backend.alloc(&rows_of(1))?;
+            *own[1] = backend.alloc(&rows_of(1))?;
         } else {
-            mem::swap(&mut own[1], &mut b[0].write(&backend, cx.batch)?[1]);
+            mem::swap(&mut *own[1], &mut *b[0].write(&backend, cx.batch)?[1]);
         }
         Ok(())
     }
@@ -1003,7 +1028,8 @@ fn a_steps_buffers_are_all_known() {
     };
     let mut states =
         States::<Backend, Rows>::new(Arc::new(Backend::new()), [params].into()).unwrap();
-    for (tokens, buffers) in [(50, 2), (1, 4)] {
+    // The second step's rows go behind the first's, in their memory.
+    for (tokens, buffers) in [(50, 2), (1, 2)] {
         let step = states.stage(tokens).unwrap();
         let mut ids = <States<Backend, Rows> as SequenceState>::buffers(&step);
         ids.sort_unstable();
@@ -1028,7 +1054,7 @@ fn a_window_at_the_last_place_there_is() {
     let kept = states.kept(0).unwrap();
     assert_eq!((kept.rows(), kept.first()), (1, usize::MAX - 1));
     assert!(states.stage(1).is_err());
-    // More room than can be counted, though the places can.
+    // More rows than can be counted.
     let params = RowsParams {
         tensors: Vec::new(),
         window: None,
@@ -1037,7 +1063,7 @@ fn a_window_at_the_last_place_there_is() {
         States::<Backend, Rows>::new(Arc::new(Backend::new()), [params].into()).unwrap();
     let step = states.stage(2).unwrap();
     states.publish(step, 1);
-    let refused = states.stage(usize::MAX - 1).err();
+    let refused = states.stage(usize::MAX).err();
     assert_matches!(refused, Some(Error::Shape(_)));
     assert_eq!(states.position(), 1);
 }
@@ -1077,4 +1103,39 @@ fn memory_that_is_freed_leaves_its_id() {
     distinct.sort_unstable();
     distinct.dedup();
     assert_eq!(distinct.len(), ids.len());
+}
+
+type Seq = States<Backend, Rows>;
+
+#[test]
+fn a_step_whose_move_isnt_recorded_keeps_no_rows_until_it_is() {
+    let Or::First(params) = rows(window(5)) else {
+        unreachable!("rows");
+    };
+    let backend = Backend::new();
+    let mut own = States::<Backend, Rows>::new(Arc::new(Backend::new()), [params].into()).unwrap();
+    let step = own.stage(1000).unwrap();
+    own.publish(step, 1000);
+    let before = own
+        .kept(0)
+        .unwrap()
+        .tensor(0)
+        .map(|r| r.buffer.id())
+        .collect::<Vec<_>>();
+    // A memory far too large for the rows kept: the next step moves them.
+    let mut step = own.stage(1).unwrap();
+    assert!(!<Seq as SequenceState>::settled(&step, 1));
+    assert!(<Seq as SequenceState>::settled(&step, 0));
+    let queue = queue();
+    let mut batch = queue.batch();
+    let mut held = own.held(&mut step, used(0, Effect::Writes)).unwrap();
+    held.write(&backend, &mut batch).unwrap();
+    // The step's readers see the kept rows where they moved, behind which the step's go.
+    let rows = held.rows(0).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(!before.contains(&rows[0].buffer.id()));
+    queue.commit(batch).wait_host().unwrap();
+    assert!(<Seq as SequenceState>::settled(&step, 1));
+    assert_eq!(own.publish(step, 1), Commit::Truncated);
+    assert_eq!(own.kept(0).unwrap().tensor(0).count(), 1);
 }

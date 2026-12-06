@@ -97,11 +97,11 @@ struct Scratch {
 }
 
 /// The ranking of a row's blocks.
-struct Lane {
+pub struct Lane {
     /// Their scores.
-    scores: View,
+    pub scores: View,
     /// Lists of blocks.
-    ids: [View; 2],
+    pub ids: [View; 2],
 }
 
 /// What a row's blocks are ranked by.
@@ -184,33 +184,11 @@ impl Layer<'_> {
         let dtype = self.params.dtype;
         let parts: Vec<_> = cached
             .iter()
-            .filter(|part| part.rows > 0)
-            .map(|part| {
-                let rows = view(part.buffer).skip(dtype, part.start * width);
-                (rows, part.rows)
-            })
-            .chain((rows > 0).then_some((next, rows)))
+            .map(|part| (view(part.buffer).skip(dtype, part.start * width), part.rows))
+            .chain([(next, rows)])
             .collect();
-        match &parts[..] {
-            [(only, _)] => return Ok(only.clone()),
-            [(first, rows), (second, more)] => {
-                let [bytes, more] = [rows, more].map(|rows| rows * width * dtype.size_bytes());
-                if let Some(both) = first.joined(bytes, second, more) {
-                    return Ok(both);
-                }
-            }
-            _ => {}
-        }
-        let total: usize = parts.iter().map(|(_, rows)| rows).sum();
-        let all = self.scratch(total * width)?;
-        let mut at = 0;
-        for (part, rows) in parts {
-            let to = all.clone().skip(dtype, at * width);
-            // SAFETY: both hold the rows.
-            unsafe { self.copy(batch, rows * width, part, to) }?;
-            at += rows;
-        }
-        Ok(all)
+        // SAFETY: as for this function.
+        unsafe { base::together(self.backend, batch, dtype, width, &parts) }
     }
 
     /// Records `[a, b, width]` values as `[b, a, width]`.
@@ -458,7 +436,7 @@ impl Layer<'_> {
         let rows = rows.iter().map(|row| [row.blocks, row.keep]);
         let rows: Vec<_> = rows.zip(&scratch.lanes).collect();
         // SAFETY: as above.
-        unsafe { self.best(batch, &rows) }
+        unsafe { best(self.backend, batch, self.scores().1, &rows) }
     }
 
     /// Records the scores of blocks in `f32`.
@@ -511,52 +489,6 @@ impl Layer<'_> {
         let arguments = Arguments::in_order(buffers, [constant(heads)?, constant(blocks)?]);
         // SAFETY: as for this function.
         unsafe { base::launch(self.backend, batch, &launch, arguments) }
-    }
-
-    /// Records the ids of the best of each row's blocks, best first, and returns them. A row has how many blocks there are, and how many
-    /// of them are kept.
-    ///
-    /// # Safety
-    ///
-    /// A row's lane must hold a score per block, and each of its lists an id.
-    unsafe fn best(&self, batch: &mut Batch, rows: &[([usize; 2], &Lane)]) -> Result<Vec<View>> {
-        let (_, scalar) = self.scores();
-        let launch = |template, blocks: usize| Launch {
-            kernel: Kernel::new(Family::Attn, template, &[scalar.to_string()]),
-            grid: Grid::Threads([blocks, 1, 1]),
-            group: [blocks.min(32), 1, 1],
-        };
-        // Rows take each pass together, so that none waits for another.
-        for &([blocks, keep], Lane { scores, ids }) in rows {
-            let sizes = [blocks, keep, CHUNK].map(constant);
-            let [blocks_, keep_, chunk_] = sizes;
-            let buffers = [(scores.clone(), Use::Read), (ids[0].clone(), Use::Write)];
-            let arguments = Arguments::in_order(buffers, [blocks_?, keep_?, chunk_?]);
-            let rank = launch("rank_blocks", blocks);
-            // SAFETY: both hold a value per block.
-            unsafe { base::launch(self.backend, batch, &rank, arguments) }?;
-        }
-        let mut lists: Vec<_> = rows.iter().map(|(_, lane)| lane.ids.clone()).collect();
-        let most = rows.iter().map(|([blocks, _], _)| *blocks).max();
-        let mut span = CHUNK;
-        while span < most.unwrap_or(0) {
-            let merging = rows.iter().zip(&mut lists);
-            for (&([blocks, keep], lane), lists) in merging.filter(|(row, _)| span < row.0[0]) {
-                let [blocks_, keep_, span_] = [blocks, keep, span].map(constant);
-                let buffers = [
-                    (lane.scores.clone(), Use::Read),
-                    (lists[0].clone(), Use::Read),
-                    (lists[1].clone(), Use::Write),
-                ];
-                let arguments = Arguments::in_order(buffers, [blocks_?, keep_?, span_?]);
-                let merge = launch("merge_blocks", blocks);
-                // SAFETY: as above; a thread reads ids only from lists that the launch before it filled.
-                unsafe { base::launch(self.backend, batch, &merge, arguments) }?;
-                lists.swap(0, 1);
-            }
-            span *= 2;
-        }
-        Ok(lists.into_iter().map(|[list, _]| list).collect())
     }
 
     /// Records attention in `f32`.
@@ -1019,6 +951,57 @@ where
 /// Rows are computed one at a time, over exactly the keys that each reads.
 impl ExactLatentAttention<Dense> for Backend {}
 
+/// Records the ids of the best of each row's blocks, best first, and returns them. A row has how many blocks there are, and how many
+/// of them are kept; its scores are of `scalar`.
+///
+/// # Safety
+///
+/// A row's lane must hold a score per block, and each of its lists an id.
+pub unsafe fn best(
+    backend: &Backend,
+    batch: &mut Batch,
+    scalar: Scalar,
+    rows: &[([usize; 2], &Lane)],
+) -> Result<Vec<View>> {
+    let launch = |template, blocks: usize, group: usize| Launch {
+        kernel: Kernel::new(Family::Attn, template, &[scalar.to_string()]),
+        grid: Grid::Threads([blocks, 1, 1]),
+        group: [blocks.min(group), 1, 1],
+    };
+    // Rows take each pass together, so that none waits for another.
+    for &([blocks, keep], Lane { scores, ids }) in rows {
+        let sizes = [blocks, keep, CHUNK].map(constant);
+        let [blocks_, keep_, chunk_] = sizes;
+        let buffers = [(scores.clone(), Use::Read), (ids[0].clone(), Use::Write)];
+        let arguments = Arguments::in_order(buffers, [blocks_?, keep_?, chunk_?]);
+        // A threadgroup per chunk.
+        let rank = launch("rank_blocks", blocks, CHUNK);
+        // SAFETY: both hold a value per block.
+        unsafe { base::launch(backend, batch, &rank, arguments) }?;
+    }
+    let mut lists: Vec<_> = rows.iter().map(|(_, lane)| lane.ids.clone()).collect();
+    let most = rows.iter().map(|([blocks, _], _)| *blocks).max();
+    let mut span = CHUNK;
+    while span < most.unwrap_or(0) {
+        let merging = rows.iter().zip(&mut lists);
+        for (&([blocks, keep], lane), lists) in merging.filter(|(row, _)| span < row.0[0]) {
+            let [blocks_, keep_, span_] = [blocks, keep, span].map(constant);
+            let buffers = [
+                (lane.scores.clone(), Use::Read),
+                (lists[0].clone(), Use::Read),
+                (lists[1].clone(), Use::Write),
+            ];
+            let arguments = Arguments::in_order(buffers, [blocks_?, keep_?, span_?]);
+            let merge = launch("merge_blocks", blocks, 32);
+            // SAFETY: as above; a thread reads ids only from lists that the launch before it filled.
+            unsafe { base::launch(backend, batch, &merge, arguments) }?;
+            lists.swap(0, 1);
+        }
+        span *= 2;
+    }
+    Ok(lists.into_iter().map(|[list, _]| list).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
@@ -1034,7 +1017,7 @@ mod tests {
         Arguments, Backend, Batch, Buffer, CHUNK, CacheRows, Choice, DType, Dense, Error,
         IndexState, Lane, LatentArithmetic, LatentAttention, LatentParams, LatentState,
         LatentWeights, Launch, Layer, Linear, Matrix, PooledIndex, Profile, Ranked, Result,
-        Rounding, Scalar, TensorDesc, Use, View, base, constant, view,
+        Rounding, Scalar, TensorDesc, Use, View, base, best, constant, view,
     };
 
     type File = Safetensors<&'static [u8]>;
@@ -1226,8 +1209,9 @@ mod tests {
                 scores,
                 ids: [(); 2].map(|()| view(&buffer(&backend, DType::U32, [blocks]))),
             };
+            let rows = [([blocks, keep], &lane)];
             // SAFETY: the buffers hold a score and an id per block.
-            let ids = unsafe { layer.best(&mut batch, &[([blocks, keep], &lane)]) }.unwrap();
+            let ids = unsafe { best(&backend, &mut batch, layer.scores().1, &rows) }.unwrap();
             let [ids] = &ids[..] else { panic!() };
             // No launch writes what it reads.
             for (_, uses) in batch.launches() {

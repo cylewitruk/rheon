@@ -2,7 +2,7 @@
 
 use rheon_core::{DType, Error, Result};
 use rheon_layers_attn::{AttendParams, Frequencies, Scaling};
-use rheon_layers_ssm::GatedDeltaParams;
+use rheon_layers_ssm::{GatedDeltaParams, OutputGate};
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, de::IgnoredAny};
@@ -247,6 +247,7 @@ impl TryFrom<Document> for Config {
                 value_dim: t.linear_value_head_dim,
                 taps: t.linear_conv_kernel_dim,
                 norm_eps: t.rms_norm_eps,
+                gate: OutputGate::Silu,
             },
             attend: AttendParams {
                 dtype,

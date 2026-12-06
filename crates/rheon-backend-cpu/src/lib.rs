@@ -40,12 +40,20 @@ mod attend;
 mod attn;
 #[cfg(feature = "base")]
 mod base;
+#[cfg(feature = "ssm")]
+mod conv;
 #[cfg(feature = "base")]
 mod element;
+#[cfg(feature = "embed")]
+mod embed;
 #[cfg(feature = "ffn")]
 mod ffn;
 #[cfg(feature = "ssm")]
 mod gated;
+#[cfg(feature = "attn")]
+mod index;
+#[cfg(any(feature = "embed", feature = "ssm"))]
+mod kept;
 #[cfg(feature = "base")]
 mod math;
 #[cfg(feature = "moe")]
@@ -395,8 +403,14 @@ enum Command {
     Attn(Box<attn::Op>),
     #[cfg(feature = "attn")]
     Attend(attend::Op),
+    #[cfg(feature = "attn")]
+    Index(index::Op),
     #[cfg(feature = "base")]
     Base(base::Op),
+    #[cfg(feature = "ssm")]
+    Conv(conv::Op),
+    #[cfg(feature = "embed")]
+    Embed(embed::Op),
     #[cfg(feature = "ffn")]
     Ffn(ffn::Op),
     #[cfg(feature = "moe")]
@@ -421,8 +435,14 @@ impl Command {
             Self::Attn(op) => op.run(),
             #[cfg(feature = "attn")]
             Self::Attend(op) => op.run(),
+            #[cfg(feature = "attn")]
+            Self::Index(op) => op.run(),
             #[cfg(feature = "base")]
             Self::Base(op) => op.run(),
+            #[cfg(feature = "ssm")]
+            Self::Conv(op) => op.run(),
+            #[cfg(feature = "embed")]
+            Self::Embed(op) => op.run(),
             #[cfg(feature = "ffn")]
             Self::Ffn(op) => op.run(),
             #[cfg(feature = "moe")]

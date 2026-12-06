@@ -108,6 +108,7 @@ impl<B: Backend> State<B> for Recurrent {
     }
 
     fn kept(
+        _: &B,
         _: &RecurrentParams,
         _: KeptRecurrent<B>,
         step: RecurrentStep<B>,

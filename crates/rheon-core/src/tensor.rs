@@ -155,16 +155,92 @@ pub trait TensorSource {
     fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
         Cow::Borrowed(name)
     }
+
+    /// The tensor named `name`, if there is one of a type that has no [`DType`]: its type as stored, its shape and its bytes. By
+    /// default, there is none.
+    fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+        let _ = name;
+        None
+    }
 }
 
-/// A shared source, e.g. one mapped checkpoint that both a model and an expert reader use.
-impl<T: TensorSource + ?Sized> TensorSource for Arc<T> {
+/// A source that another holds: shared, e.g. one mapped checkpoint that both a model and an expert reader use, or borrowed.
+macro_rules! forward {
+    ($holder:ty) => {
+        impl<T: TensorSource + ?Sized> TensorSource for $holder {
+            fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+                (**self).tensor(name)
+            }
+
+            fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
+                (**self).stored(name)
+            }
+
+            fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+                (**self).raw(name)
+            }
+        }
+    };
+}
+
+forward!(Arc<T>);
+forward!(&T);
+
+/// A source that may be absent, then without tensors.
+impl<T: TensorSource> TensorSource for Option<T> {
     fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-        (**self).tensor(name)
+        self.as_ref()?.tensor(name)
     }
 
     fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
-        (**self).stored(name)
+        self.as_ref()
+            .map_or(Cow::Borrowed(name), |source| source.stored(name))
+    }
+
+    fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+        self.as_ref()?.raw(name)
+    }
+}
+
+/// The tensors of `0`, then of `1` for names `0` lacks: e.g. a checkpoint's quantized experts in a folder of their own, and the rest. A
+/// name in `0` hides the same name in `1`, typed or raw.
+#[derive(Clone, Debug)]
+pub struct Layered<A, B>(pub A, pub B);
+
+impl<A: TensorSource, B: TensorSource> Layered<A, B> {
+    /// Whether `0` holds `name`, a tensor or a matrix whose `name.weight` is one.
+    fn first_has(&self, name: &str) -> bool {
+        let weight = format!("{name}.weight");
+        self.0.tensor(name).is_some()
+            || self.0.raw(name).is_some()
+            || self.0.tensor(&weight).is_some()
+            || self.0.raw(&weight).is_some()
+    }
+}
+
+impl<A: TensorSource, B: TensorSource> TensorSource for Layered<A, B> {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        match self.0.tensor(name) {
+            Some(view) => Some(view),
+            None if self.0.raw(name).is_some() => None,
+            None => self.1.tensor(name),
+        }
+    }
+
+    fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        if self.first_has(name) {
+            self.0.stored(name)
+        } else {
+            self.1.stored(name)
+        }
+    }
+
+    fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+        match self.0.raw(name) {
+            Some(raw) => Some(raw),
+            None if self.0.tensor(name).is_some() => None,
+            None => self.1.raw(name),
+        }
     }
 }
 
@@ -175,9 +251,60 @@ fn decode<const N: usize>(bytes: &[u8], element: impl Fn([u8; N]) -> f32) -> Vec
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
+    use std::{assert_matches, collections::HashMap};
 
     use super::*;
+
+    /// Tensors of one byte, each its source's mark, whose stored names carry the mark; and raw ones of the mark, of type `X`.
+    struct Marked(
+        u8,
+        HashMap<&'static str, [u8; 1]>,
+        HashMap<&'static str, [u8; 1]>,
+    );
+
+    impl Marked {
+        fn new(mark: u8, names: &[&'static str], raw: &[&'static str]) -> Self {
+            let marked = |names: &[&'static str]| names.iter().map(|&n| (n, [mark])).collect();
+            Self(mark, marked(names), marked(raw))
+        }
+    }
+
+    impl TensorSource for Marked {
+        fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+            let bytes = self.1.get(name)?;
+            TensorView::new(TensorDesc::new(DType::U8, [1]), bytes).ok()
+        }
+
+        fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
+            Cow::Owned(format!("{}:{name}", self.0))
+        }
+
+        fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+            self.2
+                .get(name)
+                .map(|bytes| ("X", [1].as_slice(), bytes.as_slice()))
+        }
+    }
+
+    #[test]
+    fn layered_sources_read_the_first_then_the_second() {
+        let layered = Layered(
+            Marked::new(1, &["a", "m.weight", "t"], &["r", "w.weight"]),
+            Marked::new(2, &["a", "b", "n.weight", "r"], &["s", "t"]),
+        );
+        let mark = |name| layered.tensor(name).map(|view| view.bytes()[0]);
+        let raw = |name| layered.raw(name).map(|(_, _, bytes)| bytes[0]);
+        assert_eq!((mark("a"), mark("b"), mark("c")), (Some(1), Some(2), None));
+        // A name in the first hides the second's, typed or raw, either way round.
+        assert_eq!((mark("r"), raw("r")), (None, Some(1)));
+        assert_eq!((mark("t"), raw("t")), (Some(1), None));
+        assert_eq!((mark("s"), raw("s")), (None, Some(2)));
+        // A matrix is stored where its weight is.
+        assert_eq!(layered.stored("m"), "1:m");
+        assert_eq!(layered.stored("w"), "1:w");
+        assert_eq!(layered.stored("n"), "2:n");
+        assert_eq!(layered.stored("b"), "2:b");
+    }
 
     #[test]
     fn byte_len_is_numel_times_element_size() {

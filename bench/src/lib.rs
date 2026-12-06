@@ -1,6 +1,6 @@
-//! One layer's experts as a benchmark: what a case says, its inputs, the exact answers, and rheon's engine.
+//! Parts of models as benchmarks: what a case says, its inputs, the exact answers, and rheon's engines.
 //!
-//! Inputs are two files. `weights.safetensors` has each projection's tensors, stacked over the experts. `trace.safetensors` has
+//! The kind `routed-experts` is one layer's experts. Inputs are two files. `weights.safetensors` has each projection's tensors, stacked over the experts. `trace.safetensors` has
 //! each sample's picks and their weights, and the rows, which repeat.
 
 #![allow(
@@ -13,6 +13,11 @@ mod check;
 mod engine;
 mod files;
 mod inputs;
+pub mod mix;
+mod parts;
+pub mod scan;
+mod single;
+pub mod table;
 
 use serde::Deserialize;
 
@@ -20,6 +25,10 @@ pub use check::check;
 pub use engine::{OutBytes, RheonExperts, Timed};
 pub use files::{Stacked, Trace};
 pub use inputs::generate;
+pub use parts::outputs;
+pub use single::RheonRows;
+#[cfg(target_os = "macos")]
+pub use single::{Flags, RheonMix, RheonScan};
 
 /// The name of this kind of cases.
 pub const KIND: &str = "routed-experts";

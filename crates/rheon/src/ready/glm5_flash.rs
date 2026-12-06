@@ -7,7 +7,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,7 +15,6 @@ use std::{
 use rheon_arch_glm5::{Config, Coverage, Glm5, Parts, Preset};
 use rheon_backend_metal::{Awake, Backend, Queue};
 use rheon_core::{Backend as _, Error, ExpertCatalog, ExpertKey, Profile, Result, TensorSource};
-use rheon_experts::{Faded, Fading, OnDemand};
 use rheon_experts_ssd::Disks;
 use rheon_parallel_expert::{Marks, Placement};
 use rheon_predict::{Accuracy, Far, Gate, Lookahead};
@@ -25,7 +24,12 @@ use rheon_settings::{Layers, Read};
 use rheon_transport_jaccl::{Link, Slots};
 use serde::{Deserialize, Serialize};
 
-use super::{Routing, Split, routing, serving};
+pub use super::metal::{EngineSettings, HostSettings, LinkSettings, StoreSettings};
+use super::{
+    Routing, Split,
+    metal::{self, engine_settings, failed, in_share},
+    routing, serving,
+};
 
 /// The reference's tuning, in TOML.
 pub const REFERENCE: &str = include_str!("../../ready/glm5-flash.toml");
@@ -36,7 +40,7 @@ const CLOSING: Duration = Duration::from_secs(10);
 /// The model's experts.
 pub type Experts = <Preset<Affine> as Parts>::Experts;
 /// Its store of experts.
-pub type Store = OnDemand<Backend, Disks<Experts>, Faded>;
+pub type Store = metal::Store<Experts>;
 /// The model.
 pub type Model = Glm5<Backend, Preset<Affine>, Arc<Store>>;
 /// A guesser of experts, if guesses are asked for.
@@ -73,16 +77,6 @@ pub struct PlacementSettings {
     pub helper_share: f64,
 }
 
-/// Whether `key` falls in a share `share` of all experts, spread evenly.
-fn in_share(key: ExpertKey, share: f64) -> bool {
-    let mixed = u64::from(key.layer).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ u64::from(key.expert).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    // The top bits are the best mixed; as a fraction of the whole range.
-    #[expect(clippy::cast_precision_loss, reason = "a share needs no more")]
-    let at = (mixed >> 11) as f64 / (1_u64 << 53) as f64;
-    at < share
-}
-
 /// How a model's arithmetic rounds.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -100,39 +94,6 @@ pub struct ModelSettings {
     pub profile: Rounding,
     /// Whether its extra layer guesses the token after each step's last.
     pub drafts: bool,
-}
-
-/// How the engine reads and picks.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct EngineSettings {
-    /// Tokens a step of a prompt reads at most.
-    pub chunk: usize,
-    /// Whether the device picks each row's best token.
-    pub picks_on_device: bool,
-}
-
-/// The store of experts.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct StoreSettings {
-    /// GiB of slots: the host's.
-    pub gib: usize,
-    /// Folders with the same files on other disks: the host's.
-    #[serde(default)]
-    pub copies: Vec<PathBuf>,
-    /// KiB a thread reads before it takes the most urgent piece; 0 reads whole tensors.
-    pub piece_kb: usize,
-    /// Whether threads read the guess needed soonest first, rather than the oldest.
-    pub soonest: bool,
-    /// The most threads that read guesses at a time; 0 lets them all.
-    pub guess_readers: usize,
-    /// Threads that read.
-    pub readers: usize,
-    /// Whether every slot is kept ready.
-    pub all_ready: bool,
-    /// MiB of freed memory kept for reuse.
-    pub keep_freed_mib: usize,
-    /// The faster-forgetting rule: the fast and slow half-lives, in steps of a layer, and the slow one's weight.
-    pub fading: [f64; 3],
 }
 
 /// Guessed experts.
@@ -161,32 +122,6 @@ pub enum GuessRows {
     Turns,
     /// Every row, in turns, each with `ahead`'s counts.
     Each,
-}
-
-/// The link between the hosts.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct LinkSettings {
-    /// Frames of 4 KiB in each slot of the link for everything.
-    pub large_frames: usize,
-    /// The small link's, for requests and for replies, if there is one.
-    pub small_frames: Option<[usize; 2]>,
-}
-
-impl LinkSettings {
-    /// The link's slots.
-    pub const fn slots(&self) -> Slots {
-        Slots {
-            large: self.large_frames,
-            small: self.small_frames,
-        }
-    }
-}
-
-/// The host.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct HostSettings {
-    /// Whether the GPU is kept from sleeping between steps.
-    pub awake: bool,
 }
 
 /// The settings' layers, beginning with the reference's tuning: a host's file and the caller's changes go after it.
@@ -220,27 +155,9 @@ struct Host {
     store: Arc<Store>,
 }
 
-fn failed(error: impl std::fmt::Display) -> Error {
-    Error::InvalidConfig(error.to_string())
-}
-
-/// `count` units of `bytes` each, if that many fit.
-fn bytes(count: usize, unit: usize) -> Result<usize> {
-    count
-        .checked_mul(unit)
-        .ok_or_else(|| Error::InvalidConfig(format!("{count} of {unit} bytes")))
-}
-
 /// The backend, the model's settings, its catalog and the store, as `settings` say.
 fn host<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Result<Host> {
-    let store = &settings.store;
-    let backend = Arc::new(Backend::new()?);
-    backend.keep_freed(bytes(store.keep_freed_mib, 1 << 20)?);
-    let awake = settings
-        .host
-        .awake
-        .then(|| backend.keep_awake())
-        .transpose()?;
+    let (backend, awake) = metal::backend(&settings.store, &settings.host)?;
     let document = fs::read_to_string(folder.dir.join("config.json")).map_err(failed)?;
     let whole: serde_json::Value = serde_json::from_str(&document).map_err(failed)?;
     let config: Config = serde_json::from_str(&document).map_err(failed)?;
@@ -254,35 +171,15 @@ fn host<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Result<
         &format,
         folder.tensors,
     )?);
-    let disks = Disks::open(Arc::clone(&catalog), folder.dir, &store.copies)?;
-    // A catalog without experts has no room for any.
-    let slots = match catalog.size() {
-        0 => 0,
-        size => u32::try_from(bytes(store.gib, 1 << 30)? / size).map_err(failed)?,
-    };
-    let [fast, slow, weight] = store.fading;
-    let rule = Faded::new(Fading {
-        half_lives: [fast, slow],
-        weight,
-    })?;
-    let pieces = OnDemand::with_rule(Arc::clone(&backend), slots, disks, rule)?
-        .with_pieces(bytes(store.piece_kb, 1024)?)
-        .with_soonest(store.soonest)
-        .with_guessing(store.guess_readers)
-        .with_workers(store.readers)
-        .map_err(failed)?;
-    let ready = if store.all_ready {
-        pieces.with_all_ready()
-    } else {
-        pieces
-    };
+    let disks = Disks::open(Arc::clone(&catalog), folder.dir, &settings.store.copies)?;
+    let store = metal::store(&backend, &catalog, disks, &settings.store)?;
     Ok(Host {
         backend,
         _awake: awake,
         config,
         format,
         catalog,
-        store: Arc::new(ready),
+        store: Arc::new(store),
     })
 }
 
@@ -331,15 +228,6 @@ fn model<T: TensorSource>(host: &Host, tensors: &T, settings: &ModelSettings) ->
         model.with_drafts(&host.format, tensors, &coverage)
     } else {
         Ok(model)
-    }
-}
-
-const fn engine_settings(settings: &EngineSettings) -> rheon_sched_single::Settings {
-    rheon_sched_single::Settings {
-        chunk: settings.chunk,
-        picks_on_device: settings.picks_on_device,
-        points: 8,
-        ends: None,
     }
 }
 

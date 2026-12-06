@@ -42,6 +42,40 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         })
     }
 
+    /// The rows of matrices `shards`, one after another, as one matrix, which must be `[rows, cols]`: a matrix stored in shards by rows.
+    /// Each shard is stored as the others are, `cols` wide, row by row if there are several.
+    pub fn joined(&self, shards: &[String], [rows, cols]: [usize; 2]) -> Result<B::Matrix> {
+        if let [one] = shards {
+            return self.matrix(one, rows, cols);
+        }
+        let mut layout = None;
+        let mut parts = Vec::with_capacity(shards.len());
+        let mut total: usize = 0;
+        for shard in shards {
+            let stored = self.format.matrix(self.source, shard)?;
+            let [held, width] = stored.shape();
+            let own = stored.layout();
+            let same = layout.get_or_insert_with(|| own.clone()) == &own;
+            if !same || width != cols || (shards.len() > 1 && !own.row_wise()) {
+                return Err(Error::Shape(format!(
+                    "{shard}, {held} × {width}, among {shards:?}"
+                )));
+            }
+            total = total
+                .checked_add(held)
+                .ok_or_else(|| Error::Shape(format!("rows of {shards:?}")))?;
+            parts.push(Q::part_names(&own, shard));
+        }
+        check_matrix("shards", [total, cols], [rows, cols])?;
+        let joined = Joined::new(self.source, &parts)?;
+        let first = shards
+            .first()
+            .ok_or_else(|| Error::Shape("a matrix of no shards".into()))?;
+        let stored = self.format.matrix(&joined, first)?;
+        check_matrix(first, stored.shape(), [rows, cols])?;
+        self.backend.matrix(&stored)
+    }
+
     /// The rows `ranges` of matrix `name`, which must be `[rows, cols]`, one after another, as one matrix stored as it is. Several ranges are
     /// copied, if the matrix is stored [row by row](rheon_core::Layout::row_wise).
     pub fn rows(
@@ -81,6 +115,13 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
         values(self.source, name, shape)
     }
 
+    /// Tensor `name`, which must be `shape`, as it is stored, and its type.
+    pub fn stored(&self, name: &str, shape: &[usize]) -> Result<(B::Buffer, DType)> {
+        let view = self.source.require(name)?;
+        check_shape(name, &view.desc().shape, shape)?;
+        Ok((self.backend.upload(&view)?, view.desc().dtype))
+    }
+
     /// Float tensor `name`, which must be `shape`, as a buffer of `f32`.
     pub fn tensor(&self, name: &str, shape: &[usize]) -> Result<B::Buffer> {
         self.f32s(&self.values(name, shape)?)
@@ -118,6 +159,72 @@ fn check_shape(name: &str, got: &[usize], want: &[usize]) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Shape(format!("{name} is {got:?}, not {want:?}")))
+    }
+}
+
+/// The tensors of matrices stored in shards by rows, each of a shard's parts joined, under the names of the first shard's.
+struct Joined<'a, T> {
+    source: &'a T,
+    tensors: HashMap<String, (TensorDesc, Vec<u8>)>,
+}
+
+impl<'a, T: TensorSource> Joined<'a, T> {
+    /// Of `shards`, the names of each shard's tensors, in the same order for each, each of the shard's rows along its first dimension.
+    fn new(source: &'a T, shards: &[Vec<String>]) -> Result<Self> {
+        let first = shards
+            .first()
+            .ok_or_else(|| Error::Shape("a matrix of no shards".into()))?;
+        let mut tensors = HashMap::with_capacity(first.len());
+        for (part, name) in first.iter().enumerate() {
+            let views = (shards.iter())
+                .map(|shard| {
+                    let name = shard.get(part);
+                    let name =
+                        name.ok_or_else(|| Error::Shape(format!("{shard:?} lacks part {part}")))?;
+                    source.require(name)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let first_desc = views[0].desc().clone();
+            let mut rows: usize = 0;
+            let mut len: usize = 0;
+            for view in &views {
+                let desc = view.desc();
+                let fits = desc.dtype == first_desc.dtype
+                    && desc.shape.get(1..) == first_desc.shape.get(1..);
+                let some = desc.shape.first().copied().filter(|_| fits);
+                let some = some.ok_or_else(|| {
+                    Error::Shape(format!("{name}: {desc:?} beside {first_desc:?}"))
+                })?;
+                rows = rows
+                    .checked_add(some)
+                    .ok_or_else(|| Error::Shape(format!("rows of {name}")))?;
+                len = len
+                    .checked_add(view.bytes().len())
+                    .ok_or_else(|| Error::Shape(format!("bytes of {name}")))?;
+            }
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len)
+                .map_err(|e| Error::Shape(format!("{len} bytes of {name}: {e}")))?;
+            for view in &views {
+                bytes.extend_from_slice(view.bytes());
+            }
+            let mut desc = first_desc;
+            desc.shape[0] = rows;
+            tensors.insert(name.clone(), (desc, bytes));
+        }
+        Ok(Self { source, tensors })
+    }
+}
+
+impl<T: TensorSource> TensorSource for Joined<'_, T> {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        let (desc, bytes) = self.tensors.get(name)?;
+        TensorView::new(desc.clone(), bytes).ok()
+    }
+
+    fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
+        self.source.stored(name)
     }
 }
 

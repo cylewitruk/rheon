@@ -30,3 +30,89 @@ inline float maximum(float x, float y) {
   return isnan(x) || x > y ? x : y;
 }
 
+
+// The lanes' values, added by a fixed butterfly (`xor` 16, 8, 4, 2, 1), so that every lane holds the same sum.
+inline float lanes_sum(float value) {
+  for (ushort mask = 16; mask > 0; mask /= 2) {
+    value = value + simd_shuffle_xor(value, mask);
+  }
+  return value;
+}
+
+// Products whose terms are split over `groups` SIMD groups of 32 lanes: lane `l` of group `g` adds inputs `8(32g + l) + 256·groups·j`
+// through 8 more, in order, by `fma` in `f32`, then the lanes by `lanes_sum`.
+template <typename T>
+inline void load8(const device T* p, thread float (&out)[8]) {
+  const auto v = (const device vec<T, 4>*)p;
+  const float4 a = float4(v[0]), b = float4(v[1]);
+  for (int i = 0; i < 4; i++) {
+    out[i] = a[i];
+    out[4 + i] = b[i];
+  }
+}
+
+// Group `group` of `groups`' sums of the products of row `w` of a matrix, `width` inputs, with `rows` rows of `x`, `stride` apart,
+// of at most `R`. Every lane holds them. Eight values are read at once where `aligned` says that both start on 16 bytes.
+template <int R, typename W, typename X>
+inline void products(
+    const device W* w, X x, size_t stride, int rows, uint width, uint group, uint groups, uint lane, bool aligned,
+    thread float (&sums)[R]) {
+  for (int r = 0; r < R; r++) {
+    sums[r] = 0;
+  }
+  // Unsigned: the host checks that `width` and a step past it fit in 31 bits.
+  const uint step = 256 * groups;
+  uint first = 8 * (32 * group + lane);
+  aligned = aligned && width % 8 == 0 && stride % 8 == 0;
+  for (; aligned && first + 8 <= width; first += step) {
+    float weights[8];
+    load8(w + first, weights);
+    for (int r = 0; r < R; r++) {
+      if (r < rows) {
+        float values[8];
+        load8(x + r * stride + first, values);
+        for (int i = 0; i < 8; i++) {
+          sums[r] = fma(weights[i], values[i], sums[r]);
+        }
+      }
+    }
+  }
+  for (; first < width; first += step) {
+    for (uint i = 0; i < min(8u, width - first); i++) {
+      const float weight = float(w[first + i]);
+      for (int r = 0; r < R; r++) {
+        if (r < rows) {
+          sums[r] = fma(weight, float(x[r * stride + first + i]), sums[r]);
+        }
+      }
+    }
+  }
+  for (int r = 0; r < R; r++) {
+    sums[r] = lanes_sum(sums[r]);
+  }
+}
+
+// A function of a value, in `f32`: `op` is its number, as the host gives it; `a` and `b` are its settings: the factor or the term, or
+// a clamp's least and greatest values, already in the activations' type.
+inline float function(int op, float v, float a, float b) {
+  switch (op) {
+    case 1:
+      return v * sigmoid(v);
+    case 2:
+      return sigmoid(v);
+    case 3:
+      return maximum(v, 0);
+    case 4:
+      return v * v;
+    case 5:
+      return metal::precise::tanh(v);
+    case 6:
+      return v * a;
+    case 7:
+      return v + a;
+    case 8:
+      return minimum(maximum(v, a), b);
+    default:
+      return v;
+  }
+}

@@ -1,5 +1,9 @@
-//! rheon's engine: `engine cpu`, `engine cpu-steps` (experts step by step), or `engine metal`. `cpu-times` and `metal-times` take
-//! named pieces, and the device's own times, too. `engine metal 1000000000` keeps as many bytes of freed memory, to use it again.
+//! rheon's engines. Of experts: `engine cpu`, `engine cpu-steps` (experts step by step), or `engine metal`. `cpu-times` and
+//! `metal-times` take named pieces, and the device's own times, too. `engine metal 1000000000` keeps as many bytes of freed memory, to
+//! use it again.
+//!
+//! Of single parts: `engine mix` and `engine scan`, each with any of `times` for the device's times, `apart` for each launch's,
+//! `awake` to keep the GPU awake and `kept` to use freed memory again; `engine reads <bytes> <threads>`.
 
 use std::{
     env,
@@ -7,7 +11,9 @@ use std::{
     process::ExitCode,
 };
 
-use bench_experts::RheonExperts;
+#[cfg(target_os = "macos")]
+use bench_experts::{Flags, RheonMix, RheonScan};
+use bench_experts::{RheonExperts, RheonRows};
 use rheon_bench::{Error, Result, serve};
 use rheon_core::Set;
 use rheon_layers_moe::{ByParts, Own, Swiglu};
@@ -16,7 +22,7 @@ use rheon_quant_mlx::Affine;
 type Kernels = Set<Swiglu, Affine, Own>;
 type Steps = Set<Swiglu, Affine, ByParts>;
 
-fn run(which: Option<&str>, keeps: Option<&str>) -> Result<()> {
+fn run(which: Option<&str>, keeps: Option<&str>, more: Option<&str>, flags: &[&str]) -> Result<()> {
     let (input, output) = (stdin().lock(), stdout().lock());
     let cpu = rheon_backend_cpu::Backend::new;
     match which {
@@ -46,6 +52,27 @@ fn run(which: Option<&str>, keeps: Option<&str>) -> Result<()> {
             }
             serve(&mut engine, input, output)
         }
+        #[cfg(target_os = "macos")]
+        Some(which @ ("mix" | "scan")) => {
+            let words: Vec<&str> = keeps.into_iter().chain(flags.iter().copied()).collect();
+            let flags = Flags::new(&words)?;
+            if which == "mix" {
+                serve(&mut RheonMix::new("rheon-mix", flags)?, input, output)
+            } else {
+                serve(&mut RheonScan::new("rheon-scan", flags)?, input, output)
+            }
+        }
+        Some("reads") => {
+            let number = |arg: Option<&str>| {
+                arg.and_then(|a| a.parse().ok())
+                    .ok_or_else(|| Error::new(format!("{arg:?} is no number")))
+            };
+            serve(
+                &mut RheonRows::new(number(keeps)?, number(more)?),
+                input,
+                output,
+            )
+        }
         other => Err(Error::new(format!("no engine {other:?}"))),
     }
 }
@@ -53,7 +80,8 @@ fn run(which: Option<&str>, keeps: Option<&str>) -> Result<()> {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let arg = |at: usize| args.get(at).map(String::as_str);
-    match run(arg(0), arg(1)) {
+    let flags: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
+    match run(arg(0), arg(1), arg(2), &flags) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

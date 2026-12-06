@@ -1,0 +1,48 @@
+# The index of pooled keys on Metal: the places that rows read, past contexts up to the open checkpoint's, with its index.
+#
+#     cargo build --release --manifest-path bench/Cargo.toml
+#     cargo run --release -p rheon-bench -- run bench/scan.toml --to <folder>
+#
+# It uses the GPU. Nothing else should use the machine.
+
+compare = [["scan", "scan"], ["scan-times", "scan-times"], ["scan-apart", "scan-apart"]]
+
+# Every engine keeps the GPU awake and 1 GiB of freed memory, as a decoder may.
+[engine.scan]
+command = ["bench/target/release/engine", "scan", "awake", "kept"]
+
+# The GPU's time for all of a call.
+[engine.scan-times]
+command = ["bench/target/release/engine", "scan", "awake", "kept", "times"]
+diagnostic = true
+
+# Each launch's time on the GPU, each in a command buffer of its own.
+[engine.scan-apart]
+command = ["bench/target/release/engine", "scan", "awake", "kept", "apart"]
+diagnostic = true
+
+[kind.index-scan]
+generate = ["bench/target/release/parts", "generate"]
+check = ["bench/target/release/parts", "check", "0.001"]
+
+[run]
+blocks = 6
+settle_ms = 1000
+
+[[case]]
+name = "scan"
+kind = "index-scan"
+samples = { warm_up = 100, timed = 100, gap_us = 0 }
+
+[case.with]
+index = { heads = 4, dim = 128, topk = 2048, block = 4, tail = true }
+context = 4096
+rows = 1
+layout = "one"
+activations = "bf16"
+seed = 1
+
+[case.sweep]
+"with.context" = [2047, 2051, 4096, 32768, 131072, 1048575]
+"with.rows" = [1, 4]
+"with.layout" = ["one", "grown"]

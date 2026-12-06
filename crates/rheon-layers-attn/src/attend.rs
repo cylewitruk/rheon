@@ -140,8 +140,8 @@ pub struct KeyedRows<'a, B: Backend> {
 pub trait Attend<S: Sources>: Backend {
     /// Encodes `T(Σ weight · value)` for each head of each row of `queries`. Weights are the softmax of the scores
     /// `scale · (query · key)`, after the steps of `combining`, over what the row reads. Scores are `f32`. The softmax's sum, and that of
-    /// values, keep more digits, as many small terms count. Everything is in the order of `S`, so a row is the same whatever else is
-    /// in the call, and however keys and values are cut into buffers.
+    /// values, are kept in `f32` or wider, in an order fixed by the row's reads alone. Everything is in the order of `S`, so a row is the
+    /// same whatever else is in the call, and however keys and values are cut into buffers.
     #[expect(clippy::too_many_arguments, reason = "the operands of a read")]
     fn attend(
         &self,
@@ -165,32 +165,9 @@ pub fn check_attend<S: Sources, B: Backend>(
     sequences: &[KeyedRows<'_, B>],
     out: &B::Buffer,
 ) -> Result<Vec<Vec<Range<usize>>>> {
-    let p = params;
-    let w = p.widths()?;
-    let rows = TensorDesc::count_rows(p.dtype, w.queries, queries.byte_len())?;
-    TensorDesc::new(p.dtype, [rows, w.read]).check_bytes(out.byte_len())?;
-    let per_head = combining.steps.iter().filter_map(|step| match step {
-        ScoreStep::Each(_) => None,
-        ScoreStep::Offset(buffer) | ScoreStep::Distance(buffer) => Some(*buffer),
-    });
-    for buffer in per_head.chain(combining.sink) {
-        TensorDesc::new(DType::F32, [p.heads]).check_bytes(buffer.byte_len())?;
-    }
-    let total = sequences.iter().try_fold(0_usize, |all, s| {
-        s.start.checked_add(s.rows)?;
-        all.checked_add(s.rows)
-    });
-    if total != Some(rows) {
-        return Err(Error::Shape(format!(
-            "{total:?} rows of sequences for {rows} rows"
-        )));
-    }
-    let mut all = Vec::with_capacity(rows);
-    for s in sequences {
-        let held = check_rows(p.dtype, &s.keys, w.keys)?;
-        if check_rows(p.dtype, &s.values, w.values)? != held {
-            return Err(Error::Shape("keys and values of other rows".into()));
-        }
+    let held = check_read(params, combining, queries, sequences, out)?;
+    let mut all = Vec::with_capacity(held.len());
+    for (s, &held) in sequences.iter().zip(&held) {
         for row in 0..s.rows {
             let place = s.start + row;
             let mut reads = Vec::new();
@@ -211,4 +188,82 @@ pub fn check_attend<S: Sources, B: Backend>(
         }
     }
     Ok(all)
+}
+
+/// Checks the sizes of a read, its queries, output, steps and each sequence's keys and values. Returns how many keys each sequence has.
+fn check_read<B: Backend>(
+    params: &AttendParams,
+    combining: &Combining<'_, B>,
+    queries: &B::Buffer,
+    sequences: &[KeyedRows<'_, B>],
+    out: &B::Buffer,
+) -> Result<Vec<usize>> {
+    let p = params;
+    let w = p.widths()?;
+    let rows = TensorDesc::count_rows(p.dtype, w.queries, queries.byte_len())?;
+    TensorDesc::new(p.dtype, [rows, w.read]).check_bytes(out.byte_len())?;
+    let per_head = combining.steps.iter().filter_map(|step| match step {
+        ScoreStep::Each(_) => None,
+        ScoreStep::Offset(buffer) | ScoreStep::Distance(buffer) => Some(*buffer),
+    });
+    for buffer in per_head.chain(combining.sink) {
+        TensorDesc::new(DType::F32, [p.heads]).check_bytes(buffer.byte_len())?;
+    }
+    let total = sequences.iter().try_fold(0_usize, |all, s| {
+        s.start.checked_add(s.rows)?;
+        all.checked_add(s.rows)
+    });
+    if total != Some(rows) {
+        return Err(Error::Shape(format!(
+            "{total:?} rows of sequences for {rows} rows"
+        )));
+    }
+    let held = sequences.iter().map(|s| {
+        let held = check_rows(p.dtype, &s.keys, w.keys)?;
+        if check_rows(p.dtype, &s.values, w.values)? == held {
+            Ok(held)
+        } else {
+            Err(Error::Shape("keys and values of other rows".into()))
+        }
+    });
+    held.collect()
+}
+
+/// A place that a row of picks doesn't name: what follows its last pick. So the last place that a pick can name is `u32::MAX - 1`.
+pub const UNPICKED: u32 = u32::MAX;
+
+/// Reading the rows that each row of a step picks, as an index on the device chose them.
+pub trait AttendPicked: Backend {
+    /// As [`Attend::attend`], where each row reads the places that its row of `picks` names, `width` of them, little-endian `u32`:
+    /// ascending places of its sequence, from its first key through its own place, then [`UNPICKED`] to the end of the row. A row of
+    /// picks that names another place fails the batch.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a read")]
+    fn attend_picked(
+        &self,
+        batch: &mut Self::Batch,
+        params: &AttendParams,
+        combining: &Combining<'_, Self>,
+        queries: &Self::Buffer,
+        sequences: &[KeyedRows<'_, Self>],
+        picks: (&Self::Buffer, usize),
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Checks the sizes of an [`AttendPicked::attend_picked`] call, before anything is encoded. Returns the number of rows.
+pub fn check_attend_picked<B: Backend>(
+    params: &AttendParams,
+    combining: &Combining<'_, B>,
+    queries: &B::Buffer,
+    sequences: &[KeyedRows<'_, B>],
+    (picks, width): (&B::Buffer, usize),
+    out: &B::Buffer,
+) -> Result<usize> {
+    check_read(params, combining, queries, sequences, out)?;
+    let rows: usize = sequences.iter().map(|s| s.rows).sum();
+    if width == 0 {
+        return Err(Error::Shape("rows that pick nothing".into()));
+    }
+    TensorDesc::new(DType::U32, [rows, width]).check_bytes(picks.byte_len())?;
+    Ok(rows)
 }

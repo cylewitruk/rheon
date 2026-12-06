@@ -1,0 +1,58 @@
+# Qwen4 with experts on Apple hosts: its experts read from the checkpoint's files as routes pick them, its n-gram tables read from
+# disk (plan 28, step 10). Each host adds its own `store.gib` and `store.copies` (folders with the same files on other disks).
+
+[model]
+# The layer that guesses the token after each step's last.
+guessing = false
+# The routed experts' bits and group size, where they're read quantized from a folder of their own.
+bits = 4
+group_size = 64
+
+[engine]
+# Tokens a step of a prompt reads at most.
+chunk = 512
+# The device picks each row's best token; the host reads ids.
+picks_on_device = false
+
+[store]
+# Bytes a thread reads before it takes the most urgent piece.
+piece_kb = 512
+# Guesses read soonest needed first, rather than oldest first.
+soonest = false
+# The most threads that read guesses at a time; 0 lets them all.
+guess_readers = 0
+readers = 12
+# Every slot kept ready, not only those in use.
+all_ready = true
+# Freed memory kept for reuse.
+keep_freed_mib = 1024
+# The faster-forgetting rule: after how many steps of a layer a use counts half, fast and slow, and how much the slow one counts.
+fading = [8.0, 32.0, 0.2]
+
+[load]
+# The experts a host runs loaded before it starts, as many as its store has room for.
+preload = false
+# Layers whose experts are all loaded run from the route on the device, without landing; needs room for every expert the host runs.
+stay = false
+
+[tables]
+# Read from disk, or joined in memory.
+on_disk = true
+# KiB read around each row, aligned to its file (step 7's fastest).
+window_kb = 4
+threads = 16
+# Rows kept in memory.
+cache_mib = 512
+
+[link]
+# Frames of 4 KiB in each slot of the link for everything, and of the small one's, for requests and replies.
+large_frames = 33
+small_frames = [5, 9]
+
+[placement]
+# The share of all experts, spread evenly over every layer, that the helper runs; the lead runs the rest.
+helper_share = 0.5
+
+[host]
+# Keeps the GPU from sleeping between steps.
+awake = true

@@ -1,8 +1,6 @@
 //! Scalar math shared by the kernels, in `f32`.
 #![allow(dead_code, reason = "each set of features uses a part of it")]
 
-use std::cmp::Ordering;
-
 #[cfg(feature = "base")]
 use rheon_layers_base::Unary;
 
@@ -57,15 +55,6 @@ pub fn minimum(x: f32, y: f32) -> f32 {
 /// The higher of two values, or NaN if either is.
 pub fn maximum(x: f32, y: f32) -> f32 {
     if x.is_nan() || x > y { x } else { y }
-}
-
-/// How two scored things are ordered: the higher score first, NaN last, and the lower id of two equal ones.
-pub fn order<I: Ord>(a: &(f32, I), b: &(f32, I)) -> Ordering {
-    let scores = match (a.0.is_nan(), b.0.is_nan()) {
-        (false, false) => b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal),
-        (a, b) => a.cmp(&b),
-    };
-    scores.then_with(|| a.1.cmp(&b.1))
 }
 
 /// SwiGLU's activation, `T(T(silu(gate)) × up)`, with the inputs clamped to a limit in `T`.

@@ -146,7 +146,8 @@ fn repeated_keys_are_rejected() {
 
 #[test]
 fn bad_tensor_entries_are_rejected() {
-    assert!(rejected_tensor("I64", "[1]", "[0,8]", &[0; 8]).contains("I64"));
+    assert!(rejected_tensor("C64", "[1]", "[0,8]", &[0; 8]).contains("C64"));
+    assert!(rejected_tensor("I64", "[2]", "[0,8]", &[0; 8]).contains("bytes for"));
     assert!(rejected_tensor("F32", "[2]", "[0,4]", &[0; 4]).contains("bytes for"));
     assert!(rejected_tensor("F32", "[1]", "[0,4]", &[0; 2]).contains("outside"));
     assert!(rejected_tensor("F32", "[1]", "[4,0]", &[0; 4]).contains("outside"));
@@ -371,4 +372,39 @@ fn places_check_headers_as_reading_does() {
     fs::remove_file(path).unwrap();
     dir.put("long.safetensors", &u64::MAX.to_le_bytes());
     assert_matches!(Places::read(dir.path()), Err(Error::InvalidConfig(m)) if m.contains("long.safetensors"));
+}
+
+#[test]
+fn tensors_of_other_types_are_kept_as_their_bytes() {
+    let header = r#"{"a":{"dtype":"I64","shape":[2],"data_offsets":[0,16]},"b":{"dtype":"U8","shape":[1],"data_offsets":[16,17]}}"#;
+    let data: Vec<u8> = [7_i64.to_le_bytes(), (-3_i64).to_le_bytes()]
+        .concat()
+        .into_iter()
+        .chain([5])
+        .collect();
+    let file = Safetensors::parse(raw(header, &data)).unwrap();
+    assert!(file.get("a").is_none());
+    assert_eq!(
+        (file.len(), file.names().collect::<Vec<_>>()),
+        (2, vec!["b", "a"])
+    );
+    let a = file.raw("a").unwrap();
+    assert_eq!((a.dtype, a.shape, a.bytes), ("I64", &[2][..], &data[..16]));
+    assert!(file.raw("b").is_none());
+    assert_eq!(file.get("b").unwrap().bytes(), [5]);
+    // Places find them too, and checkpoints read them.
+    let dir = TempDir::new("raw");
+    dir.put("model.safetensors", &raw(header, &data));
+    let places = rheon_weights_safetensors::Places::read(&dir.0).unwrap();
+    let place = places.raw("a").unwrap();
+    assert_eq!(
+        (
+            place.dtype,
+            place.shape,
+            place.range.end - place.range.start
+        ),
+        ("I64", &[2][..], 16)
+    );
+    let checkpoint = rheon_weights_safetensors::Checkpoint::read(&dir.0).unwrap();
+    assert_eq!(checkpoint.raw("a").unwrap().bytes, &data[..16]);
 }

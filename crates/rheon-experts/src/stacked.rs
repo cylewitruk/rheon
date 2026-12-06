@@ -5,11 +5,27 @@ use std::{borrow::Cow, ops::Range};
 use rheon_core::{TensorDesc, TensorSource, TensorView};
 
 /// Names of experts' tensors that are slices of stacked ones: `{head}.{each}.{e}.{tail}` is slice `e` of `{head}.{stack}.{tail}`,
-/// a tensor of `[experts, …]`. By default, no name is.
+/// a tensor of `[experts, …]`. A tail may also be a [part](Part) of a slice of another tensor, as fused matrices are stored. By default,
+/// no name is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stacks {
     each: String,
     stack: String,
+    parts: Vec<Part>,
+}
+
+/// A tail whose tensor is share `at` of `of` equal shares of the rows of each expert's slice of the tensor whose tail is `stored`: as
+/// a gate's and an up's matrices are stored one after the other in one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    /// The tail of the expert's tensor, e.g. `gate_proj.weight`.
+    pub tail: String,
+    /// The tail of the stacked tensor that holds it, e.g. `gate_up_proj`.
+    pub stored: String,
+    /// Which share of the slice's rows it is.
+    pub at: usize,
+    /// Of how many.
+    pub of: usize,
 }
 
 /// Where a slice of a stacked tensor is.
@@ -26,9 +42,15 @@ pub struct Slice {
 impl Stacks {
     /// Experts called `{each}.{e}`, whose tensors are stacked in `{stack}`, e.g. `experts` and `switch_mlp`.
     pub fn new(each: &str, stack: &str) -> Self {
+        Self::with_parts(each, stack, Vec::new())
+    }
+
+    /// The same, where tails that `parts` names are parts of other stacked tensors.
+    pub fn with_parts(each: &str, stack: &str, parts: Vec<Part>) -> Self {
         Self {
             each: each.into(),
             stack: stack.into(),
+            parts,
         }
     }
 
@@ -39,35 +61,57 @@ impl Stacks {
         name: &str,
         stacked: impl FnOnce(&str) -> Option<TensorDesc>,
     ) -> Option<Slice> {
-        let (tensor, expert) = self.stacked(name)?;
+        let (tensor, expert, part) = self.stacked(name)?;
         let stacked = stacked(&tensor)?;
         let (&experts, shape) = stacked.shape.split_first()?;
         let desc = TensorDesc::new(stacked.dtype, shape);
         let len = desc.checked_byte_len()?;
         let start = len.checked_mul(expert)?;
-        (expert < experts && stacked.checked_byte_len()? == len.checked_mul(experts)?).then(|| {
-            Slice {
+        if expert >= experts || stacked.checked_byte_len()? != len.checked_mul(experts)? {
+            return None;
+        }
+        let Some(part) = part else {
+            return Some(Slice {
                 tensor,
                 desc,
                 range: start..start + len,
-            }
+            });
+        };
+        // Share `at` of the slice's rows.
+        let (&rows, rest) = shape.split_first()?;
+        if part.of == 0 || part.at >= part.of || !rows.is_multiple_of(part.of) {
+            return None;
+        }
+        let rows_of_share: Vec<usize> = [rows / part.of]
+            .into_iter()
+            .chain(rest.iter().copied())
+            .collect();
+        let desc = TensorDesc::new(stacked.dtype, rows_of_share);
+        let part_len = desc.checked_byte_len()?;
+        let start = start.checked_add(part_len.checked_mul(part.at)?)?;
+        Some(Slice {
+            tensor,
+            desc,
+            range: start..start + part_len,
         })
     }
 
-    /// The stacked tensor of `name`, and which of its slices it is.
-    fn stacked(&self, name: &str) -> Option<(String, usize)> {
+    /// The stacked tensor of `name`, which of its slices it is, and which part of that, if any.
+    fn stacked(&self, name: &str) -> Option<(String, usize, Option<&Part>)> {
         if self.each.is_empty() {
             return None;
         }
-        let parts: Vec<&str> = name.split('.').collect();
-        let at = parts.windows(3).position(|w| {
+        let words: Vec<&str> = name.split('.').collect();
+        let at = words.windows(3).position(|w| {
             w[0] == self.each && w[1].parse::<usize>().is_ok_and(|e| e.to_string() == w[1])
         })?;
-        let expert = parts[at + 1].parse().ok()?;
-        let mut stacked = parts[..at].to_vec();
+        let expert = words[at + 1].parse().ok()?;
+        let tail = words[at + 2..].join(".");
+        let part = self.parts.iter().find(|part| part.tail == tail);
+        let mut stacked = words[..at].to_vec();
         stacked.push(&self.stack);
-        stacked.extend(&parts[at + 2..]);
-        Some((stacked.join("."), expert))
+        let stored = part.map_or(tail.as_str(), |part| part.stored.as_str());
+        Some((format!("{}.{stored}", stacked.join(".")), expert, part))
     }
 }
 
@@ -94,15 +138,25 @@ impl<S: TensorSource> TensorSource for Stacked<S> {
         TensorView::new(slice.desc, bytes).ok()
     }
 
+    fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+        self.source.raw(name)
+    }
+
     /// The stacked name of an expert's tensor or matrix, unless it is stored as its own: a tensor `name`, or a matrix whose `name.weight`
     /// is.
     fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
         let own = |name: &str| self.source.tensor(name).is_some();
+        if own(name) || own(&format!("{name}.weight")) {
+            return self.source.stored(name);
+        }
+        // A matrix whose weight is a part of another's is stored as that.
+        let weight = format!("{name}.weight");
+        if let Some((stacked, _, Some(_))) = self.stacks.stacked(&weight) {
+            return Cow::Owned(self.source.stored(&stacked).into_owned());
+        }
         match self.stacks.stacked(name) {
-            Some((stacked, _)) if !own(name) && !own(&format!("{name}.weight")) => {
-                Cow::Owned(self.source.stored(&stacked).into_owned())
-            }
-            _ => self.source.stored(name),
+            Some((stacked, _, _)) => Cow::Owned(self.source.stored(&stacked).into_owned()),
+            None => self.source.stored(name),
         }
     }
 }
@@ -169,5 +223,69 @@ mod tests {
             assert!(source.tensor(name).is_none(), "{name}");
         }
         assert_eq!(Stacks::default().resolve("experts.0.w", |_| None), None);
+    }
+
+    #[test]
+    fn parts_of_fused_slices_are_their_shares_of_rows() {
+        // Two experts' gate and up, `[2, 2]` each, fused as `[2, 4, 2]` of `u8`, and their down, unfused.
+        let fused = (
+            TensorDesc::new(DType::U8, [2, 4, 2]),
+            (0..16).collect::<Vec<u8>>(),
+        );
+        let down = (
+            TensorDesc::new(DType::U8, [2, 2, 2]),
+            (100..108).collect::<Vec<u8>>(),
+        );
+        let part = |tail: &str, stored: &str, at, of| Part {
+            tail: tail.into(),
+            stored: stored.into(),
+            at,
+            of,
+        };
+        let source = Stacked {
+            source: Source(
+                [
+                    ("l.mlp.experts.gate_up_proj".to_string(), fused),
+                    ("l.mlp.experts.down_proj".to_string(), down),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            stacks: Stacks::with_parts(
+                "experts",
+                "experts",
+                vec![
+                    part("gate_proj.weight", "gate_up_proj", 0, 2),
+                    part("up_proj.weight", "gate_up_proj", 1, 2),
+                    part("down_proj.weight", "down_proj", 0, 1),
+                ],
+            ),
+        };
+        let bytes = |name: &str| {
+            source
+                .tensor(name)
+                .map(|v| (v.desc().shape.clone(), v.bytes().to_vec()))
+        };
+        assert_eq!(
+            bytes("l.mlp.experts.1.gate_proj.weight"),
+            Some((vec![2, 2], (8..12).collect()))
+        );
+        assert_eq!(
+            bytes("l.mlp.experts.1.up_proj.weight"),
+            Some((vec![2, 2], (12..16).collect()))
+        );
+        assert_eq!(
+            bytes("l.mlp.experts.0.down_proj.weight"),
+            Some((vec![2, 2], (100..104).collect()))
+        );
+        assert_eq!(bytes("l.mlp.experts.2.gate_proj.weight"), None);
+        assert_eq!(
+            source.stored("l.mlp.experts.0.up_proj"),
+            "l.mlp.experts.gate_up_proj"
+        );
+        assert_eq!(
+            source.stored("l.mlp.experts.1.down_proj"),
+            "l.mlp.experts.down_proj"
+        );
     }
 }

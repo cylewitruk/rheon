@@ -6,6 +6,7 @@ use rheon_core::{
     Activations, BufferId, Error, Lease, PickId, QuantFormat, RecordArithmetic, RecordMatrix,
     RecordPart, Records, Result, Routing, TensorView, WeightArithmetic,
     backend::{Backend as _, Batch as _, DeviceBuffer as _},
+    rank,
 };
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
@@ -18,7 +19,7 @@ use crate::{
     Backend, Batch, Buffer, Command,
     base::{self, Loader, Matrix},
     element::Element,
-    math::{self, dot, sigmoid, swiglu},
+    math::{dot, sigmoid, swiglu},
 };
 
 pub enum Op {
@@ -65,7 +66,7 @@ impl Route {
                 .map(|(s, b)| s + b)
                 .zip(0..)
                 .collect();
-            ids.sort_by(math::order);
+            ids.sort_by(rank);
             ids.truncate(p.top);
             let mut weights: Vec<f32> = ids.iter().map(|&(_, id)| scores[id as usize]).collect();
             if p.normalizes() {

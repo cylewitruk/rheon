@@ -68,6 +68,22 @@ impl<B: Backend, A: State<B>, C: State<B>> State<B> for Either<A, C> {
         }
     }
 
+    fn accepts(params: &Self::Params, step: &Self::Step, at: Place, accepted: usize) -> bool {
+        match (params, step) {
+            (Or::First(p), Or::First(step)) => A::accepts(p, step, at, accepted),
+            (Or::Second(p), Or::Second(step)) => C::accepts(p, step, at, accepted),
+            _ => unreachable!("{MIXED}"),
+        }
+    }
+
+    fn recorded(params: &Self::Params, step: &Self::Step, at: Place, accepted: usize) -> bool {
+        match (params, step) {
+            (Or::First(p), Or::First(step)) => A::recorded(p, step, at, accepted),
+            (Or::Second(p), Or::Second(step)) => C::recorded(p, step, at, accepted),
+            _ => unreachable!("{MIXED}"),
+        }
+    }
+
     fn can_keep(params: &Self::Params, step: &Self::Step, at: Place, accepted: usize) -> bool {
         match (params, step) {
             (Or::First(p), Or::First(step)) => A::can_keep(p, step, at, accepted),
@@ -77,6 +93,7 @@ impl<B: Backend, A: State<B>, C: State<B>> State<B> for Either<A, C> {
     }
 
     fn kept(
+        backend: &B,
         params: &Self::Params,
         kept: Self::Kept,
         step: Self::Step,
@@ -85,10 +102,10 @@ impl<B: Backend, A: State<B>, C: State<B>> State<B> for Either<A, C> {
     ) -> Self::Kept {
         match (params, kept, step) {
             (Or::First(p), Or::First(kept), Or::First(step)) => {
-                Or::First(A::kept(p, kept, step, at, accepted))
+                Or::First(A::kept(backend, p, kept, step, at, accepted))
             }
             (Or::Second(p), Or::Second(kept), Or::Second(step)) => {
-                Or::Second(C::kept(p, kept, step, at, accepted))
+                Or::Second(C::kept(backend, p, kept, step, at, accepted))
             }
             _ => unreachable!("{MIXED}"),
         }

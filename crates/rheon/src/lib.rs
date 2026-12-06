@@ -9,18 +9,22 @@
 //! | `metal` | [`metal`] (macOS) | `rheon-backend-metal` |
 //! | `glm5` | [`glm5`] | `rheon-arch-glm5` |
 //! | `llama` | [`llama`] | `rheon-arch-llama` |
+//! | `qwen4` | [`qwen4`] | `rheon-arch-qwen4` |
 //! | `decoder` | [`decoder`] | `rheon-decoder` |
 //! | `mixers` | [`mixers`] | `rheon-mixers` |
 //! | `attn` | [`attn`] | `rheon-layers-attn` |
 //! | `base` | [`base`] | `rheon-layers-base` |
+//! | `embed` | [`embed`] | `rheon-layers-embed` |
 //! | `experts` | [`experts_store`] | `rheon-experts` |
 //! | `ffn` | [`ffn`] | `rheon-layers-ffn` |
 //! | `moe` | [`moe`] | `rheon-layers-moe` |
 //! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx` |
 //! | `residual` | [`residual`] | `rheon-layers-residual` |
 //! | `settings` | [`settings`] | `rheon-settings` |
+//! | `safetensors` | [`safetensors`] | `rheon-weights-safetensors` |
 //! | `ready` | [`ready`] | Ready-made engines, over `rheon-sched-single`, `rheon-parallel-expert` and `rheon-predict` |
 //! | `ready-glm5` | `ready::glm5_flash` (macOS) | The first target: GLM-5.3-Flash on Metal, alone or on two hosts |
+//! | `ready-qwen4` | `ready::qwen4` (macOS) | Qwen4 on Metal, its experts and n-gram tables read from disk, alone or on two hosts |
 //! | `states` | [`states`] | `rheon-states` |
 //! | `ssm` | [`ssm`] | `rheon-layers-ssm` |
 //!
@@ -34,15 +38,17 @@ pub use rheon_core::*;
 pub mod ready;
 #[cfg(feature = "ready")]
 pub use rheon_sched_single as sched_single;
-#[cfg(feature = "ready-glm5")]
+#[cfg(feature = "ready-metal")]
 pub use rheon_transport_jaccl as transport_jaccl;
-#[cfg(feature = "ready-glm5")]
+#[cfg(feature = "safetensors")]
 pub use rheon_weights_safetensors as safetensors;
 
 #[cfg(feature = "glm5")]
 pub use rheon_arch_glm5 as glm5;
 #[cfg(feature = "llama")]
 pub use rheon_arch_llama as llama;
+#[cfg(feature = "qwen4")]
+pub use rheon_arch_qwen4 as qwen4;
 #[cfg(feature = "cpu")]
 pub use rheon_backend_cpu as cpu;
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -55,6 +61,8 @@ pub use rheon_experts as experts_store;
 pub use rheon_layers_attn as attn;
 #[cfg(feature = "base")]
 pub use rheon_layers_base as base;
+#[cfg(feature = "embed")]
+pub use rheon_layers_embed as embed;
 #[cfg(feature = "ffn")]
 pub use rheon_layers_ffn as ffn;
 #[cfg(feature = "moe")]

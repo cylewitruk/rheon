@@ -157,3 +157,163 @@ template <typename T, int S>
   }
   out[at.y * size_t(hidden) + at.x] = static_cast<T>(sum * (1.0f / S));
 }
+
+// Gated streams. A product's terms are split over `G` SIMD groups of 32 lanes: lane `l` of group `g` adds inputs `8(32g + l) +
+// 256Gj` through 8 more, in order, by `fma` in `f32`; each group's lanes are added by `lanes_sum`, and then the groups' sums in
+// order. `down`, `inject` and a stream's sum of squares have `G = 8`, `up` `G = 1`.
+
+constant bool gated_injects [[function_constant(310)]];
+constant bool injects = is_function_constant_defined(gated_injects) && gated_injects;
+
+// SIMD groups of a product of `down` or `inject`.
+constant constexpr int DOWN = 8;
+
+
+// One stream of a row, normed by a threadgroup of `DOWN` SIMD groups, `T(x · inverse RMS · w)`: its sum of squares is split as a
+// product of `down` is. Every thread of the threadgroup calls it; `sums` holds a value per SIMD group.
+template <typename T, typename Out>
+inline void norm_stream(
+    const device T* x, const device float* w, Out out, int hidden, float eps, uint g, uint lane, uint tid, threadgroup float* sums) {
+  float squares = 0;
+  for (int first = 8 * (32 * int(g) + int(lane)); first < hidden; first += 256 * DOWN) {
+    for (int i = 0; i < min(8, hidden - first); i++) {
+      const float value = float(x[first + i]);
+      squares = fma(value, value, squares);
+    }
+  }
+  squares = lanes_sum(squares);
+  if (lane == 0) {
+    sums[g] = squares;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float total = sums[0];
+  for (int k = 1; k < DOWN; k++) {
+    total = total + sums[k];
+  }
+  const float inverse = 1 / metal::precise::sqrt(total / float(hidden) + eps);
+  for (int at = int(tid); at < hidden; at += 32 * DOWN) {
+    out[at] = static_cast<T>(float(x[at]) * inverse * w[at]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// Each row's streams, normed. A threadgroup of `DOWN` SIMD groups per stream and row.
+template <typename T>
+[[kernel]] void gated_norm(
+    const device T* streams [[buffer(0)]],
+    const device float* norm [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    const constant int& hidden [[buffer(3)]],
+    const constant float& eps [[buffer(4)]],
+    uint2 at [[threadgroup_position_in_grid]],
+    uint2 size [[threadgroups_per_grid]],
+    uint g [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float sums[DOWN];
+  const size_t first = (size_t(at.y) * size.x + at.x) * hidden;
+  norm_stream<T>(streams + first, norm + size_t(at.x) * hidden, out + first, hidden, eps, g, lane, tid, sums);
+}
+
+// The low-rank values of the normed streams `n` and, if it injects, how much of the output each stream gets. A threadgroup of `DOWN`
+// SIMD groups per output, for a tile of rows of at most `R`.
+template <typename T, typename W, int R>
+[[kernel]] void gated_low(
+    const device T* n [[buffer(0)]],
+    const device W* down [[buffer(1)]],
+    device T* low [[buffer(2)]],
+    const constant int& hidden [[buffer(3)]],
+    const constant int& count [[buffer(4)]],
+    const constant int& rank [[buffer(5)]],
+    const constant int& rows [[buffer(6)]],
+    const constant int& aligned [[buffer(7)]],
+    const device W* inject [[buffer(8), function_constant(injects)]],
+    device T* injected [[buffer(9), function_constant(injects)]],
+    uint2 at [[threadgroup_position_in_grid]],
+    uint g [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float parts[DOWN * R];
+  // The host checks that the width, and every output, fit.
+  const uint width = uint(count) * uint(hidden), output = at.x;
+  const int first = int(at.y) * R, held = min(R, rows - first);
+  const device W* weights = output < uint(rank) ? down + size_t(output) * width : inject + size_t(output - rank) * width;
+  float sums[R];
+  products<R>(weights, n + size_t(first) * width, size_t(width), held, width, g, DOWN, lane, aligned != 0, sums);
+  if (lane == 0) {
+    for (int r = 0; r < held; r++) {
+      parts[int(g) * R + r] = sums[r];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (g != 0 || lane != 0) {
+    return;
+  }
+  for (int r = 0; r < held; r++) {
+    float sum = parts[r];
+    for (int k = 1; k < DOWN; k++) {
+      sum = sum + parts[k * R + r];
+    }
+    const float mean = float(static_cast<T>(float(static_cast<T>(sum)) / float(count)));
+    const size_t row = size_t(first + r);
+    if (output < uint(rank)) {
+      low[row * rank + output] = static_cast<T>(mean * sigmoid(mean));
+    } else {
+      injected[row * count + output - rank] = static_cast<T>(2 * float(static_cast<T>(sigmoid(mean))));
+    }
+  }
+}
+
+// The streams' gated values `T(T(sigmoid(T(up · low))) · n)` of a channel, and their mean, added in stream order, `T(Σ / s)`. A
+// threadgroup of a SIMD group per stream, for a channel and a tile of rows.
+template <typename T, typename W, int R>
+[[kernel]] void gated_up(
+    const device T* n [[buffer(0)]],
+    const device T* low [[buffer(1)]],
+    const device W* up [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    const constant int& hidden [[buffer(4)]],
+    const constant int& count [[buffer(5)]],
+    const constant int& rank [[buffer(6)]],
+    const constant int& rows [[buffer(7)]],
+    const constant int& aligned [[buffer(8)]],
+    uint2 at [[threadgroup_position_in_grid]],
+    uint stream [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float gated[32 * R];
+  const int width = count * hidden, channel = int(at.x);
+  const int first = int(at.y) * R, held = min(R, rows - first);
+  const size_t place = size_t(stream) * hidden + channel;
+  float sums[R];
+  products<R>(up + place * rank, low + size_t(first) * rank, size_t(rank), held, uint(rank), 0, 1, lane, aligned != 0, sums);
+  if (lane == 0) {
+    for (int r = 0; r < held; r++) {
+      const float gate = float(static_cast<T>(sigmoid(float(static_cast<T>(sums[r])))));
+      gated[stream * R + r] = float(static_cast<T>(gate * float(n[size_t(first + r) * width + place])));
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (int(tid) < held) {
+    float sum = gated[tid];
+    for (int s = 1; s < count; s++) {
+      sum = sum + gated[s * R + tid];
+    }
+    out[size_t(first + int(tid)) * hidden + channel] = static_cast<T>(sum / float(count));
+  }
+}
+
+// The streams after a sublayer: each stream plus the output times its weight, `T(x + T(y · w))`.
+template <typename T>
+[[kernel]] void gated_inject(
+    const device T* streams [[buffer(0)]],
+    const device T* output [[buffer(1)]],
+    const device T* weights [[buffer(2)]],
+    device T* next [[buffer(3)]],
+    const constant int& hidden [[buffer(4)]],
+    uint3 at [[thread_position_in_grid]],
+    uint3 size [[threads_per_grid]]) {
+  const size_t place = (size_t(at.z) * size.y + at.y) * hidden + at.x;
+  const float weight = float(weights[size_t(at.z) * size.y + at.y]);
+  const float own = float(static_cast<T>(float(output[size_t(at.z) * hidden + at.x]) * weight));
+  next[place] = static_cast<T>(float(streams[place]) + own);
+}

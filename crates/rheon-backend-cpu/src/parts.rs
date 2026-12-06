@@ -4,7 +4,10 @@ use rheon_core::{
     Activations, DType, Error, PickId, QuantFormat, Records, Result, TensorDesc, WeightArithmetic,
     backend::DeviceBuffer as _,
 };
-use rheon_layers_moe::{ExpertRows, ExpertSteps, RouteSteps, check_experts};
+use rheon_layers_moe::{
+    Best, ExpertRows, ExpertSteps, OfScores, OfScoresParams, PackedRoutes, PartedParams,
+    RouteSteps, Softmax, check_experts, check_packed, packed_router, parted_rows,
+};
 
 use crate::{Backend, Batch, Buffer, Command, base, element::Element, math::dot, moe::Stored};
 
@@ -29,6 +32,12 @@ pub enum Op {
         t: Element,
         served: Vec<(Buffer, Stored, usize)>,
         x: Buffer,
+        out: Buffer,
+    },
+    /// A packed route of a softmax's best picks, weighed by their scores, from logits.
+    Finish {
+        params: PartedParams<OfScoresParams>,
+        logits: Buffer,
         out: Buffer,
     },
     /// The scores of a router, before they are scores.
@@ -110,6 +119,20 @@ impl Op {
                     values.extend(experts.map(|(e, m)| dot(m, x) + bias(e)));
                 }
                 to.write(&out, &values)
+            }
+            Self::Finish {
+                params,
+                logits,
+                out,
+            } => {
+                let mut logits = Element::new(params.logits)?.read(&logits);
+                let rows = parted_rows::<Softmax, Best, OfScores>(
+                    &params,
+                    (&Vec::new(), &[]),
+                    &mut logits,
+                    &[],
+                )?;
+                out.overwrite(&packed_router(&params).encode(&rows)?)
             }
         }
     }
@@ -259,5 +282,28 @@ impl RouteSteps for Backend {
 
     fn bytes(&self, buffer: &Buffer) -> Result<Vec<u8>> {
         Ok(buffer.to_bytes())
+    }
+}
+
+/// The host's arithmetic, as `Parted` lands it.
+impl PackedRoutes<Softmax, OfScores> for Backend {
+    fn finish(
+        &self,
+        batch: &mut Batch,
+        params: &PartedParams<OfScoresParams>,
+        logits: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_packed(params)?;
+        let rows = TensorDesc::count_rows(params.logits, params.experts, logits.byte_len())?;
+        packed_router(params)
+            .route(rows)
+            .check_bytes(out.byte_len())?;
+        batch.run(Command::Parts(Op::Finish {
+            params: *params,
+            logits: logits.alias(),
+            out: out.alias(),
+        }));
+        Ok(())
     }
 }

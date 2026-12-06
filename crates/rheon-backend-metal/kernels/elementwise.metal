@@ -196,3 +196,211 @@ template <typename T, typename U>
   const ulong from = ulong(place[0]) + at;
   out[at] = from < values ? static_cast<U>(x[from]) : U(0);
 }
+
+// `T(op(x))` of each value, in `f32`, as `function` has it.
+template <typename T, int OP>
+[[kernel]] void unary(
+    const device T* x [[buffer(0)]],
+    device T* out [[buffer(1)]],
+    const constant float& a [[buffer(2)]],
+    const constant float& b [[buffer(3)]],
+    uint at [[thread_position_in_grid]]) {
+  out[at] = static_cast<T>(function(OP, float(x[at]), a, b));
+}
+
+// `T(op(a, b))` of each pair of values, in `f32`: their sum if `OP` is 0, else their product.
+template <typename T, int OP>
+[[kernel]] void binary(
+    const device T* a [[buffer(0)]],
+    const device T* b [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    uint at [[thread_position_in_grid]]) {
+  const float x = float(a[at]), y = float(b[at]);
+  out[at] = static_cast<T>(OP == 0 ? x + y : x * y);
+}
+
+// `T(x · scales[r])` of each value of row `r`, `at.y`.
+template <typename T>
+[[kernel]] void scale_rows(
+    const device T* scales [[buffer(0)]],
+    const device T* x [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    const constant uint& width [[buffer(3)]],
+    uint2 at [[thread_position_in_grid]]) {
+  const size_t place = size_t(at.y) * width + at.x;
+  out[place] = static_cast<T>(float(x[place]) * float(scales[at.y]));
+}
+
+// Whether `summed` adds a bias.
+constant bool summed_biased [[function_constant(340)]];
+constant bool biased = is_function_constant_defined(summed_biased) && summed_biased;
+
+// SIMD groups of a product of `summed`.
+constant constexpr int SUMMED = 8;
+
+// `O(Σ matrix · x + bias)` for each output `at.x` of a tile of rows `at.y`: the matrix's weights `W`, `x` of type `T`, sums in `f32`
+// split over 8 SIMD groups, as `products` has them, and the groups' sums in order; the `f32` bias, if any, added before the one
+// rounding.
+template <typename W, typename T, typename O, int R>
+[[kernel]] void summed(
+    const device W* matrix [[buffer(0)]],
+    const device T* x [[buffer(1)]],
+    device O* out [[buffer(2)]],
+    const constant int& inputs [[buffer(3)]],
+    const constant int& outputs [[buffer(4)]],
+    const constant int& rows [[buffer(5)]],
+    const constant int& aligned [[buffer(6)]],
+    const device float* bias [[buffer(7), function_constant(biased)]],
+    uint2 at [[threadgroup_position_in_grid]],
+    uint g [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float parts[SUMMED * R];
+  const int first = int(at.y) * R, held = min(R, rows - first);
+  float sums[R];
+  products<R>(
+      matrix + size_t(at.x) * inputs, x + size_t(first) * inputs, size_t(inputs), held, uint(inputs), g, SUMMED, lane,
+      aligned != 0, sums);
+  if (lane == 0) {
+    for (int r = 0; r < held; r++) {
+      parts[int(g) * R + r] = sums[r];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (g != 0 || lane != 0) {
+    return;
+  }
+  for (int r = 0; r < held; r++) {
+    float sum = parts[r];
+    for (int k = 1; k < SUMMED; k++) {
+      sum = sum + parts[k * R + r];
+    }
+    if (biased) {
+      sum = sum + bias[at.x];
+    }
+    out[size_t(first + r) * outputs + at.x] = static_cast<O>(sum);
+  }
+}
+
+// `T(Σ w · x + bias)` for output `at.x` of row `at.y`, of a quantized matrix: a SIMD group's lanes take every 32nd input, by `fma` in
+// `f32`, then `lanes_sum`; each weight `fma(scale, q, bias)` in `f32`, rounded to `T` first if `rounded`. The `f32` bias is added
+// before the one rounding.
+template <typename E, typename T, int group_size, int bits>
+[[kernel]] void biased_affine(
+    const device uint* weight [[buffer(0)]],
+    const device E* scales [[buffer(1)]],
+    const device E* biases [[buffer(2)]],
+    const device T* x [[buffer(3)]],
+    const device float* bias [[buffer(4)]],
+    device T* out [[buffer(5)]],
+    const constant uint& inputs [[buffer(6)]],
+    const constant uint& outputs [[buffer(7)]],
+    const constant int& rounded [[buffer(8)]],
+    uint2 at [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint per_word = 32 / bits;
+  float sum = 0;
+  for (uint i = lane; i < inputs; i += 32) {
+    const size_t element = size_t(at.x) * inputs + i;
+    const size_t group = element / group_size;
+    const uint q = (weight[element / per_word] >> (bits * (i % per_word))) & ((1u << bits) - 1);
+    float w = fma(float(scales[group]), float(q), float(biases[group]));
+    if (rounded) {
+      w = float(static_cast<T>(w));
+    }
+    sum = fma(w, float(x[size_t(at.y) * inputs + i]), sum);
+  }
+  sum = lanes_sum(sum);
+  if (lane == 0) {
+    out[size_t(at.y) * outputs + at.x] = static_cast<T>(sum + bias[at.x]);
+  }
+}
+
+// A sequence's token at `place` of its history: its kept tokens' last `real`, then the step's.
+template <typename I>
+inline I history(const device I* kept, const device I* tokens, uint context, uint real, uint place) {
+  return place < real ? kept[context - real + place] : tokens[place - real];
+}
+
+// The ids of row `at` of a sequence's step, as `NGramHash` says: for each `m` from 2 to `n`, the tokens shifted by up to `m − 1` (the
+// end token past the first known one, or over an end token) multiplied by their multipliers, `xor`ed, then for each of that `m`'s
+// tables the remainder by its size plus its offset. Unsigned 64-bit arithmetic, which wraps. `I` is the tokens' type.
+template <typename I>
+[[kernel]] void ngram_ids(
+    const device I* tokens [[buffer(0)]],
+    const device I* kept [[buffer(1)]],
+    const constant ulong* multipliers [[buffer(2)]],
+    const constant ulong* sizes [[buffer(3)]],
+    const constant ulong* offsets [[buffer(4)]],
+    device uint* out [[buffer(5)]],
+    const constant uint& n [[buffer(6)]],
+    const constant uint& tables [[buffer(7)]],
+    const constant uint& context [[buffer(8)]],
+    const constant uint& real [[buffer(9)]],
+    const constant uint& end [[buffer(10)]],
+    uint at [[thread_position_in_grid]]) {
+  const uint place = real + at;
+  ulong mixed = ulong(history<I>(kept, tokens, context, real, place)) * multipliers[0];
+  bool ended = false;
+  device uint* ids = out + size_t(at) * (n - 1) * tables;
+  for (uint m = 2; m <= n; m++) {
+    const uint shift = m - 1;
+    I token = end;
+    if (shift <= place) {
+      ended = ended || history<I>(kept, tokens, context, real, place - shift) == end;
+      token = ended ? I(end) : history<I>(kept, tokens, context, real, place - shift);
+    }
+    mixed ^= ulong(token) * multipliers[m - 1];
+    for (uint t = 0; t < tables; t++) {
+      const uint table = (m - 2) * tables + t;
+      ids[table] = uint(mixed % sizes[table] + offsets[table]);
+    }
+  }
+}
+
+// A sequence's last `context` tokens after its first `after` known ones (its kept tokens' last `real`, then the step's), zeros before
+// the first: token `at.x` of slot `at.y`, which holds those after the step's row `at.y` with `every_row`, else after the last.
+template <typename I>
+[[kernel]] void ngram_kept(
+    const device I* tokens [[buffer(0)]],
+    const device I* kept [[buffer(1)]],
+    device I* next [[buffer(2)]],
+    const constant uint& context [[buffer(3)]],
+    const constant uint& real [[buffer(4)]],
+    const constant uint& count [[buffer(5)]],
+    const constant int& every_row [[buffer(6)]],
+    uint2 at [[thread_position_in_grid]]) {
+  const uint end = real + (every_row ? at.y + 1 : count);
+  next[size_t(at.y) * context + at.x] =
+      end + at.x < context ? 0 : history<I>(kept, tokens, context, real, end + at.x - context);
+}
+
+// A value gated for stream `at.x` of row `at.y` by a key of that stream: `T(sigmoid(sign(d) · sqrt(max(|d|, 10^-6))) · value)`, `d =
+// Σ key · stream / root`, summed in channel order, a product then a sum, as the contract says. A SIMD group a stream: lane 0 sums,
+// then all write.
+template <typename T>
+[[kernel]] void stream_gate(
+    const device T* keys [[buffer(0)]],
+    const device T* streams [[buffer(1)]],
+    const device T* value [[buffer(2)]],
+    device T* out [[buffer(3)]],
+    const constant uint& hidden [[buffer(4)]],
+    const constant uint& count [[buffer(5)]],
+    const constant float& root [[buffer(6)]],
+    uint2 at [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+#pragma METAL fp contract(off)
+  const size_t first = (size_t(at.y) * count + at.x) * hidden;
+  float sum = 0;
+  if (lane == 0) {
+    for (uint i = 0; i < hidden; i++) {
+      const float product = float(keys[first + i]) * float(streams[first + i]);
+      sum = sum + product;
+    }
+  }
+  const float d = simd_broadcast(sum, 0) / root;
+  const float sign = d == 0 ? 0 : (d < 0 ? -1 : 1);
+  const float gate = sigmoid(sign * metal::precise::sqrt(maximum(metal::abs(d), 1e-6f)));
+  for (uint i = lane; i < hidden; i += 32) {
+    out[first + i] = static_cast<T>(gate * float(value[size_t(at.y) * hidden + i]));
+  }
+}

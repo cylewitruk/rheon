@@ -22,8 +22,9 @@ pub use parts::{ByParts, ExpertSteps, Formula, Steps, Values};
 pub use rheon_layers_base::{Binary, Elementwise, Unary};
 pub use route::{
     Best, DeviceRoutes, ExactPart, ExactRouter, ExactRoutes, Fused, OfScores, OfScoresParams,
-    Parted, PartedParams, PartedWeights, Pick, Raw, RoundedSoftmax, RouteSteps, Routes, Score,
-    Sigmoid, Softmax, SoftmaxOfPicks, SqrtSoftplus, Table, Weigh,
+    Packed, PackedRoutes, Parted, PartedParams, PartedWeights, Pick, Raw, RoundedSoftmax,
+    RouteSteps, Routes, Score, Sigmoid, Softmax, SoftmaxOfPicks, SqrtSoftplus, Table, Weigh,
+    check_packed, packed_router, parted_rows,
 };
 pub use routed::{
     ExactMoeRouted, ExactRouted, Kept, Lists, MoeEarly, MoeRouted, OnHost, RunsRouted, Started,
@@ -90,6 +91,26 @@ impl RouterParams {
     /// Descriptor of the route of `n` rows: for each row its picks' ids, as `u32`, then their weights, as `f32`.
     pub fn route(&self, n: usize) -> TensorDesc {
         TensorDesc::new(DType::U32, [n, 2, self.top])
+    }
+
+    /// `rows` packed as [`route`](Self::route) describes. Fails unless each row picks `top` experts, with a weight each.
+    pub fn encode(&self, rows: &[RouteRow]) -> Result<Vec<u8>> {
+        let picks = |row: &&RouteRow| row.ids.len() != self.top || row.weights.len() != self.top;
+        if let Some(row) = rows.iter().find(picks) {
+            return Err(Error::Shape(format!(
+                "a route row of {} picks, not {}",
+                row.ids.len(),
+                self.top
+            )));
+        }
+        let bytes = self.route(rows.len()).checked_byte_len();
+        let bytes = bytes.ok_or_else(|| Error::Shape(format!("{} rows", rows.len())))?;
+        let mut out = Vec::with_capacity(bytes);
+        for row in rows {
+            out.extend(row.ids.iter().flat_map(|&id| u32::from(id).to_le_bytes()));
+            out.extend(row.weights.iter().flat_map(|w| w.to_le_bytes()));
+        }
+        Ok(out)
     }
 
     /// The route in `bytes`, as [`route`](Self::route) describes it. Fails if a pick isn't an expert.

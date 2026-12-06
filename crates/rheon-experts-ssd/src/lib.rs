@@ -25,6 +25,10 @@ use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result, TensorDesc};
 use rheon_experts::{Reader, Stacks};
 use rheon_weights_safetensors::Places;
 
+mod tables;
+
+pub use tables::{Gather, Reading, TableRows};
+
 /// Reads the experts of a catalog from a checkpoint's files, and from copies of them.
 pub struct Disks<X: Experts> {
     catalog: Arc<ExpertCatalog<X>>,

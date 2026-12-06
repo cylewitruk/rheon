@@ -7,14 +7,18 @@
 
 mod attention;
 mod delta;
+mod indexed;
 mod keys;
+mod reading;
 
 pub use attention::{
     Attention, AttentionParams, AttentionWeights, HeadNorms, NoNorms, NoRotation, PartialRotary,
     RmsHeads, RmsHeadsWeights, Rotary, Rotation, Which,
 };
 pub use delta::{GatedDelta, GatedDeltaLayer};
+pub use indexed::{Indexed, IndexedParams, IndexedWeights};
 pub use keys::{GatedGrouped, GatedGroupedWeights, Grouped, GroupedWeights, Keys, KeysCx};
+pub use reading::Reading;
 pub use rheon_states::{Either, Or};
 
 use std::{fmt, marker::PhantomData};

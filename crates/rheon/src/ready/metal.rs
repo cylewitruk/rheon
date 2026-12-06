@@ -1,0 +1,144 @@
+//! What ready-made engines on Metal share: the settings of their engine, store of experts, link and host; the backend and the store
+//! they make of them; and how a share of experts is spread.
+
+use std::{path::PathBuf, sync::Arc};
+
+use rheon_backend_metal::{Awake, Backend};
+use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
+use rheon_experts::{Faded, Fading, OnDemand};
+use rheon_experts_ssd::Disks;
+use rheon_transport_jaccl::Slots;
+use serde::{Deserialize, Serialize};
+
+/// A store of experts read from a checkpoint's files past the system's cache, the least worth keeping dropped first.
+pub type Store<X> = OnDemand<Backend, Disks<X>, Faded>;
+
+/// How the engine reads and picks.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct EngineSettings {
+    /// Tokens a step of a prompt reads at most.
+    pub chunk: usize,
+    /// Whether the device picks each row's best token.
+    pub picks_on_device: bool,
+}
+
+/// The store of experts.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StoreSettings {
+    /// GiB of slots: the host's.
+    pub gib: usize,
+    /// Folders with the same files on other disks: the host's.
+    #[serde(default)]
+    pub copies: Vec<PathBuf>,
+    /// KiB a thread reads before it takes the most urgent piece; 0 reads whole tensors.
+    pub piece_kb: usize,
+    /// Whether threads read the guess needed soonest first, rather than the oldest.
+    pub soonest: bool,
+    /// The most threads that read guesses at a time; 0 lets them all.
+    pub guess_readers: usize,
+    /// Threads that read.
+    pub readers: usize,
+    /// Whether every slot is kept ready.
+    pub all_ready: bool,
+    /// MiB of freed memory kept for reuse.
+    pub keep_freed_mib: usize,
+    /// The faster-forgetting rule: the fast and slow half-lives, in steps of a layer, and the slow one's weight.
+    pub fading: [f64; 3],
+}
+
+/// The link between the hosts.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LinkSettings {
+    /// Frames of 4 KiB in each slot of the link for everything.
+    pub large_frames: usize,
+    /// The small link's, for requests and for replies, if there is one.
+    pub small_frames: Option<[usize; 2]>,
+}
+
+impl LinkSettings {
+    /// The link's slots.
+    pub const fn slots(&self) -> Slots {
+        Slots {
+            large: self.large_frames,
+            small: self.small_frames,
+        }
+    }
+}
+
+/// The host.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HostSettings {
+    /// Whether the GPU is kept from sleeping between steps.
+    pub awake: bool,
+}
+
+/// Whether `key` falls in a share `share` of all experts, spread evenly.
+pub fn in_share(key: ExpertKey, share: f64) -> bool {
+    let mixed = u64::from(key.layer).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(key.expert).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    // The top bits are the best mixed; as a fraction of the whole range.
+    #[expect(clippy::cast_precision_loss, reason = "a share needs no more")]
+    let at = (mixed >> 11) as f64 / (1_u64 << 53) as f64;
+    at < share
+}
+
+pub fn failed(error: impl std::fmt::Display) -> Error {
+    Error::InvalidConfig(error.to_string())
+}
+
+/// `count` units of `bytes` each, if that many fit.
+pub fn bytes(count: usize, unit: usize) -> Result<usize> {
+    count
+        .checked_mul(unit)
+        .ok_or_else(|| Error::InvalidConfig(format!("{count} of {unit} bytes")))
+}
+
+pub const fn engine_settings(settings: &EngineSettings) -> rheon_sched_single::Settings {
+    rheon_sched_single::Settings {
+        chunk: settings.chunk,
+        picks_on_device: settings.picks_on_device,
+        points: 8,
+        ends: None,
+    }
+}
+
+/// The backend, keeping freed memory as `store` says, and kept awake if `host` says.
+pub fn backend(
+    store: &StoreSettings,
+    host: &HostSettings,
+) -> Result<(Arc<Backend>, Option<Awake>)> {
+    let backend = Arc::new(Backend::new()?);
+    backend.keep_freed(bytes(store.keep_freed_mib, 1 << 20)?);
+    let awake = host.awake.then(|| backend.keep_awake()).transpose()?;
+    Ok((backend, awake))
+}
+
+/// The store of `catalog`'s experts that `disks` reads, as `settings` say.
+pub fn store<X: Experts>(
+    backend: &Arc<Backend>,
+    catalog: &ExpertCatalog<X>,
+    disks: Disks<X>,
+    settings: &StoreSettings,
+) -> Result<Store<X>> {
+    // A catalog without experts has no room for any.
+    let slots = match catalog.size() {
+        0 => 0,
+        size => u32::try_from(bytes(settings.gib, 1 << 30)? / size).map_err(failed)?,
+    };
+    let [fast, slow, weight] = settings.fading;
+    let rule = Faded::new(Fading {
+        half_lives: [fast, slow],
+        weight,
+    })?;
+    let pieces = OnDemand::with_rule(Arc::clone(backend), slots, disks, rule)?
+        .with_pieces(bytes(settings.piece_kb, 1024)?)
+        .with_soonest(settings.soonest)
+        .with_guessing(settings.guess_readers)
+        .with_workers(settings.readers)
+        .map_err(failed)?;
+    Ok(if settings.all_ready {
+        pieces.with_all_ready()
+    } else {
+        pieces
+    })
+}

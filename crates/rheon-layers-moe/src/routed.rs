@@ -406,7 +406,7 @@ where
         let list = self.0.get(&layer);
         let list = list.ok_or_else(|| Error::InvalidConfig(format!("no list of layer {layer}")))?;
         let router = R::router(route);
-        backend.moe_routed(batch, params, list, arithmetic, router, picks, x, out)
+        backend.moe_routed(batch, params, list, arithmetic, &router, picks, x, out)
     }
 }
 
@@ -502,7 +502,7 @@ where
             params,
             &list,
             arithmetic,
-            router,
+            &router,
             picks,
             x,
             &mut outputs,

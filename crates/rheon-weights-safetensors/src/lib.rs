@@ -42,6 +42,7 @@ const MAX_HEADER: usize = 100_000_000;
 pub struct Safetensors<S> {
     storage: S,
     tensors: BTreeMap<String, Entry>,
+    raw: BTreeMap<String, RawEntry>,
     metadata: BTreeMap<String, String>,
 }
 
@@ -50,6 +51,40 @@ struct Entry {
     desc: TensorDesc,
     /// Byte range within the whole file.
     range: Range<usize>,
+}
+
+/// A tensor of a type that rheon has no [`DType`] for, kept as its bytes: such as the `I64` buffers of some checkpoints.
+#[derive(Debug, PartialEq)]
+struct RawEntry {
+    dtype: String,
+    shape: Vec<usize>,
+    /// Byte range within the whole file.
+    range: Range<usize>,
+}
+
+/// A tensor of a type that rheon has no [`DType`] for: its type as the file names it, its shape and its bytes, which are as many as
+/// they say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Raw<'a> {
+    /// Its type, as the file names it.
+    pub dtype: &'a str,
+    /// Its shape.
+    pub shape: &'a [usize],
+    /// Its bytes.
+    pub bytes: &'a [u8],
+}
+
+/// Where such a tensor is: its shard, of [`Places::files`], its type and shape, and its bytes within the shard's file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawPlace<'a> {
+    /// Its shard, of [`Places::files`].
+    pub file: usize,
+    /// Its type, as the file names it.
+    pub dtype: &'a str,
+    /// Its shape.
+    pub shape: &'a [usize],
+    /// Its bytes within the shard's file.
+    pub range: Range<u64>,
 }
 
 impl Safetensors<Vec<u8>> {
@@ -80,11 +115,23 @@ impl<S: AsRef<[u8]>> Safetensors<S> {
     pub fn parse(storage: S) -> Result<Self> {
         let bytes = storage.as_ref();
         let (header, data_start, data_len) = parse_header(bytes, bytes.len())?;
-        let tensors = entries(header.tensors, data_start, data_len)?;
+        let (tensors, raw) = entries(header.tensors, data_start, data_len)?;
         Ok(Self {
             storage,
             tensors,
+            raw,
             metadata: header.metadata,
+        })
+    }
+
+    /// The tensor named `name`, if present and of a type that rheon has no [`DType`] for.
+    pub fn raw(&self, name: &str) -> Option<Raw<'_>> {
+        let entry = self.raw.get(name)?;
+        let bytes = self.storage.as_ref().get(entry.range.clone())?;
+        Some(Raw {
+            dtype: &entry.dtype,
+            shape: &entry.shape,
+            bytes,
         })
     }
 
@@ -95,19 +142,19 @@ impl<S: AsRef<[u8]>> Safetensors<S> {
         TensorView::new(entry.desc.clone(), bytes).ok()
     }
 
-    /// Tensor names, in sorted order.
+    /// Tensor names: those [`get`](Self::get) gives, in sorted order, then those of other types, which [`raw`](Self::raw) gives.
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.tensors.keys().map(String::as_str)
+        Named::names(self)
     }
 
-    /// Number of tensors.
+    /// Number of tensors, of any type.
     pub fn len(&self) -> usize {
-        self.tensors.len()
+        self.tensors.len() + self.raw.len()
     }
 
     /// Whether the file holds no tensors.
     pub fn is_empty(&self) -> bool {
-        self.tensors.is_empty()
+        self.len() == 0
     }
 
     /// The header's free-form metadata.
@@ -120,11 +167,19 @@ impl<S: AsRef<[u8]>> TensorSource for Safetensors<S> {
     fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
         self.get(name)
     }
+
+    fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+        Safetensors::raw(self, name).map(|raw| (raw.dtype, raw.shape, raw.bytes))
+    }
 }
 
 impl<S: AsRef<[u8]>> TensorSource for Checkpoint<S> {
     fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
         self.get(name)
+    }
+
+    fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+        Checkpoint::raw(self, name).map(|raw| (raw.dtype, raw.shape, raw.bytes))
     }
 }
 
@@ -172,7 +227,12 @@ impl<S: AsRef<[u8]>> Checkpoint<S> {
         self.shards[*self.by_name.get(name)?].get(name)
     }
 
-    /// Tensor names, in no particular order.
+    /// The tensor named `name`, if present and of a type that rheon has no [`DType`] for.
+    pub fn raw(&self, name: &str) -> Option<Raw<'_>> {
+        self.shards[*self.by_name.get(name)?].raw(name)
+    }
+
+    /// Tensor names, of any type, in no particular order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.by_name.keys().map(String::as_str)
     }
@@ -198,6 +258,7 @@ pub struct Places(Directory<ShardPlaces>);
 struct ShardPlaces {
     len: u64,
     tensors: BTreeMap<String, Entry>,
+    raw: BTreeMap<String, RawEntry>,
 }
 
 /// Where one tensor is.
@@ -253,6 +314,18 @@ impl Places {
             range,
         })
     }
+
+    /// Where the tensor named `name` is, if present and of a type that rheon has no [`DType`] for.
+    pub fn raw(&self, name: &str) -> Option<RawPlace<'_>> {
+        let file = *self.0.by_name.get(name)?;
+        let entry = self.0.shards[file].raw.get(name)?;
+        Some(RawPlace {
+            file,
+            dtype: &entry.dtype,
+            shape: &entry.shape,
+            range: entry.range.start as u64..entry.range.end as u64,
+        })
+    }
 }
 
 /// A shard's places, and its file, open.
@@ -285,8 +358,8 @@ fn read_places(path: &Path) -> Result<Opened> {
         .map_err(|_| Error::InvalidConfig("safetensors file is too large".into()))
         .and_then(|len| parse_header(&bytes, len))
         .and_then(|(header, data_start, data_len)| entries(header.tensors, data_start, data_len));
-    let tensors = parsed.map_err(|e| in_file(path, e))?;
-    Ok(Opened(ShardPlaces { len, tensors }, file))
+    let (tensors, raw) = parsed.map_err(|e| in_file(path, e))?;
+    Ok(Opened(ShardPlaces { len, tensors, raw }, file))
 }
 
 /// The shards of a model directory, their file names, and the shard of each tensor.
@@ -304,13 +377,19 @@ trait Named {
 
 impl<S: AsRef<[u8]>> Named for Safetensors<S> {
     fn names(&self) -> impl Iterator<Item = &str> {
-        self.tensors.keys().map(String::as_str)
+        self.tensors
+            .keys()
+            .chain(self.raw.keys())
+            .map(String::as_str)
     }
 }
 
 impl Named for ShardPlaces {
     fn names(&self) -> impl Iterator<Item = &str> {
-        self.tensors.keys().map(String::as_str)
+        self.tensors
+            .keys()
+            .chain(self.raw.keys())
+            .map(String::as_str)
     }
 }
 
@@ -554,50 +633,98 @@ fn parse_header(bytes: &[u8], file_len: usize) -> Result<(Header, usize, usize)>
     Ok((header, 8 + len, data_len))
 }
 
-/// The entries of `tensors`, checked, whose data starts at `data_start` and has `data_len` bytes.
+/// The entries of `tensors`, checked, whose data starts at `data_start` and has `data_len` bytes: those of a [`DType`], and those of
+/// another type whose values' size is known, as their bytes.
 fn entries(
     tensors: BTreeMap<String, TensorInfo>,
     data_start: usize,
     data_len: usize,
-) -> Result<BTreeMap<String, Entry>> {
-    let mut entries = BTreeMap::new();
+) -> Result<(BTreeMap<String, Entry>, BTreeMap<String, RawEntry>)> {
+    let (mut entries, mut raw) = (BTreeMap::new(), BTreeMap::new());
     for (name, info) in tensors {
-        let entry = parse_entry(&name, &info, data_start, data_len)?;
-        entries.insert(name, entry);
+        match parse_entry(&name, &info, data_start, data_len)? {
+            Parsed::Tensor(entry) => entries.insert(name, entry),
+            Parsed::Raw(entry) => raw
+                .insert(name, entry)
+                .map(|_| unreachable!("names are unique")),
+        };
     }
-    check_coverage(&entries, data_start, data_len)?;
-    Ok(entries)
+    let ranges = entries.iter().map(|(name, e)| (e.range.clone(), name));
+    let ranges = ranges.chain(raw.iter().map(|(name, e)| (e.range.clone(), name)));
+    check_coverage(ranges, data_start, data_len)?;
+    Ok((entries, raw))
 }
 
-fn parse_entry(name: &str, info: &TensorInfo, data_start: usize, data_len: usize) -> Result<Entry> {
+/// A tensor's entry: of a [`DType`], or of another type, kept as its bytes.
+enum Parsed {
+    Tensor(Entry),
+    Raw(RawEntry),
+}
+
+fn parse_entry(
+    name: &str,
+    info: &TensorInfo,
+    data_start: usize,
+    data_len: usize,
+) -> Result<Parsed> {
     let bad = |what: String| Error::InvalidConfig(format!("tensor {name}: {what}"));
-    let dtype =
-        parse_dtype(&info.dtype).ok_or_else(|| bad(format!("unsupported dtype {}", info.dtype)))?;
     let [start, end] = info.data_offsets;
     if start > end || end > data_len {
         return Err(bad(format!(
             "offsets {start}..{end} fall outside {data_len} bytes of data"
         )));
     }
+    let range = data_start + start..data_start + end;
+    let Some(dtype) = parse_dtype(&info.dtype) else {
+        let size = raw_size(&info.dtype)
+            .ok_or_else(|| bad(format!("unsupported dtype {}", info.dtype)))?;
+        // A tensor with a dimension of none has no bytes, however large the others.
+        let bytes = if info.shape.contains(&0) {
+            Some(0)
+        } else {
+            info.shape
+                .iter()
+                .try_fold(size, |all, d| all.checked_mul(*d))
+        };
+        if bytes != Some(end - start) {
+            return Err(bad(format!(
+                "{} bytes for {:?} of {}",
+                end - start,
+                info.shape,
+                info.dtype
+            )));
+        }
+        return Ok(Parsed::Raw(RawEntry {
+            dtype: info.dtype.clone(),
+            shape: info.shape.clone(),
+            range,
+        }));
+    };
     let desc = TensorDesc::new(dtype, info.shape.as_slice());
     if desc.checked_byte_len() != Some(end - start) {
         return Err(bad(format!("{} bytes for {desc:?}", end - start)));
     }
-    Ok(Entry {
-        desc,
-        range: data_start + start..data_start + end,
+    Ok(Parsed::Tensor(Entry { desc, range }))
+}
+
+/// Bytes of a value of a safetensors type that rheon has no [`DType`] for, where the format says.
+fn raw_size(name: &str) -> Option<usize> {
+    Some(match name {
+        "BOOL" | "I8" | "F8_E4M3" | "F8_E5M2" => 1,
+        "I16" | "U16" => 2,
+        "I64" | "U64" | "F64" => 8,
+        _ => return None,
     })
 }
 
 /// Checks that the tensors cover the data exactly, without gaps or overlaps.
-fn check_coverage(
-    tensors: &BTreeMap<String, Entry>,
+fn check_coverage<'a>(
+    tensors: impl Iterator<Item = (Range<usize>, &'a String)>,
     data_start: usize,
     data_len: usize,
 ) -> Result<()> {
     let mut ranges: Vec<_> = tensors
-        .iter()
-        .map(|(name, e)| (e.range.start, e.range.end, name))
+        .map(|(range, name)| (range.start, range.end, name))
         .collect();
     ranges.sort_unstable();
     let mut covered = data_start;

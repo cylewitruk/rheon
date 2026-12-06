@@ -5,8 +5,8 @@ use rheon_core::{
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
-    Decoder, Gated, GatedWeights, Layout, Loaded, Model, Part, Table, TableParams, TableWeights,
-    Work,
+    Decoder, Gated, GatedWeights, Layout, Loaded, Model, NoTokens, Part, Table, TableParams,
+    TableWeights, Work,
 };
 use rheon_layers_attn::{Attend, AttendParams, Rotate, sources::All};
 use rheon_layers_base::{BiasedLinear, CopyRows, Embedding, Linear, Loader, load::check_matrix};
@@ -25,8 +25,10 @@ impl<Q: QuantFormat> Model for LlamaModel<Q> {
     type Quant = Q;
     type Mixer = Attention;
     type Feed = Gated;
+    type Tokens = NoTokens;
     type Shortcut = Plain;
     type Ends = Table;
+    type Join = rheon_decoder::NoDraft;
 
     fn layout(config: &Config) -> Result<Layout> {
         config.validate()?;
@@ -86,10 +88,11 @@ where
                 let params = AttentionParams {
                     hidden: c.hidden,
                     attend,
-                    sources: (),
+                    reading: (),
                     combine: (),
                     norms: (),
                     rotation: (),
+                    shift: 0,
                 };
                 ("input_layernorm", Work::Mixer((used, params, weights)))
             }
@@ -98,11 +101,15 @@ where
                 ("post_attention_layernorm", work)
             }
             Work::Experts(..) => return Err(Error::Unsupported("a Llama with experts")),
+            Work::Tokens(_) => return Err(Error::Unsupported("a Llama with parts of tokens")),
         };
         let shortcut = PlainWeights {
             norm: loader.tensor(&format!("{name}.{norm}.weight"), &[c.hidden])?,
         };
-        parts.push(Part { work, shortcut });
+        parts.push(Part {
+            work,
+            shortcut: Some(shortcut),
+        });
     }
     let ends = ends(&loader, c)?;
     let model = Loaded {
@@ -114,7 +121,7 @@ where
             norm_eps: c.norm_eps,
             rounding: NormRounding::Twice,
         },
-        norm: loader.tensor("model.norm.weight", &[c.hidden])?,
+        last: loader.tensor("model.norm.weight", &[c.hidden])?,
         ends: (
             TableParams {
                 dtype,
@@ -122,6 +129,7 @@ where
             },
             ends,
         ),
+        draft: None,
     };
     Decoder::new(backend, config, model)
 }
@@ -227,6 +235,7 @@ where
             keyed: Some([product("k", keyed)?, product("v", keyed)?]),
             output: product("o", [c.hidden, c.heads * c.head])?,
         },
+        reading: (),
         combine: (),
         norms: (),
         rotation: Arc::clone(table),

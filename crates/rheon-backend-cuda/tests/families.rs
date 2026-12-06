@@ -13,8 +13,6 @@ use rheon_core::{
     lower::Arch,
 };
 use rheon_experts::{Resident, SourceReader, Stacked};
-use rheon_mixers::{Grouped, Keys};
-use rheon_states::States;
 use rheon_weights_safetensors::Safetensors;
 
 /// A fixture of another crate's tests.
@@ -111,7 +109,7 @@ mod llama {
     use super::*;
 
     pub type Model = Llama<Backend, Dense>;
-    pub type State = States<Backend, <Grouped as Keys<Backend, Dense>>::State>;
+    pub type State = <Model as Architecture<Backend>>::State;
 
     /// A recorded run of a made-up Llama: its weights, config, and each step's tokens and scores.
     pub struct Run(pub Safetensors<Vec<u8>>, pub rheon_arch_llama::Config);

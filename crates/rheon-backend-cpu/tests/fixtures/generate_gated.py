@@ -8,7 +8,7 @@
 
 Writes `reference_gated.safetensors` beside this file. `{case}.{dtype}.…` holds a case's weights (in rheon's layout: the convolution as
 `[taps, channels]`), its rows `x`, the layer's output `out` and the state after the last row, `state`, as `[value heads, value, key]`.
-Cases have 2 and 4 value heads to a key head, in f32 and bf16. The recurrence is the authors' token-by-token rule. `rotary.float32.…` holds rows `x`
+Cases have 2 and 4 value heads to a key head, in f32 and bf16; `sigmoid4` is Qwen4's layer, whose output gate is a sigmoid. The recurrence is the authors' token-by-token rule. `rotary.float32.…` holds rows `x`
 of two heads, 16 wide, of which the first 4 turn, at places 5 to 7, and the authors' rotation of them, `out`.
 """
 
@@ -23,6 +23,8 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as qwen
 from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeTextConfig
+from transformers.models.qwen4_exp import modeling_qwen4_exp as qwen4
+from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
 
 torch.set_num_threads(1)
 torch.use_deterministic_algorithms(True)
@@ -35,8 +37,8 @@ def normal(shape, std):
     return torch.tensor(rng.normal(0.0, std, size=shape), dtype=torch.float32)
 
 
-def case(value_heads, dtype):
-    config = Qwen3_5MoeTextConfig(
+def case(value_heads, dtype, family="qwen3_5"):
+    config = (Qwen4ExpTextConfig if family == "qwen4" else Qwen3_5MoeTextConfig)(
         hidden_size=HIDDEN,
         linear_num_key_heads=KEY_HEADS,
         linear_num_value_heads=value_heads,
@@ -47,8 +49,10 @@ def case(value_heads, dtype):
         layer_types=["linear_attention"],
         hidden_act="silu",
         rms_norm_eps=1e-6,
+        **({"output_gate_type": "sigmoid"} if family == "qwen4" else {}),
     )
-    layer = qwen.Qwen3_5MoeGatedDeltaNet(config, 0).float()
+    module = qwen4.Qwen4ExpTextGatedDeltaNet if family == "qwen4" else qwen.Qwen3_5MoeGatedDeltaNet
+    layer = module(config, 0).float()
     torch_dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16}[dtype]
     with torch.no_grad():
         for linear in (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a, layer.out_proj):
@@ -76,7 +80,7 @@ def case(value_heads, dtype):
         )
         out = layer.out_proj(layer.norm(y, z).reshape(1, ROWS, -1))
 
-    name = f"heads{value_heads}.{dtype}"
+    name = f"{'sigmoid' if family == 'qwen4' else 'heads'}{value_heads}.{dtype}"
     tensors = {
         "qkv": layer.in_proj_qkv.weight,
         "z": layer.in_proj_z.weight,
@@ -112,4 +116,7 @@ def rotary():
 
 
 cases = [case(heads, dtype) for heads in (4, 8) for dtype in ("float32", "bfloat16")]
-save_file({k: v for c in cases for k, v in c.items()} | rotary(), Path(__file__).with_name("reference_gated.safetensors"))
+rotated = rotary()
+# Qwen4's, whose output gate is a sigmoid; after the others, so that theirs keep their values.
+cases += [case(4, dtype, "qwen4") for dtype in ("float32", "bfloat16")]
+save_file({k: v for c in cases for k, v in c.items()} | rotated, Path(__file__).with_name("reference_gated.safetensors"))
