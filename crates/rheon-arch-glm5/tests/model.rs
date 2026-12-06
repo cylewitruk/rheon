@@ -36,7 +36,7 @@ use rheon_layers_moe::{
 use rheon_parallel_expert::{
     Copied, Exchange, ExpertParallel, FromCatalog, Landing, Placement, hear,
 };
-use rheon_sample::{Chooser, Limit, TokenEngine};
+use rheon_sample::{Chooser, Limit, Mode, Penalties, Pick, Sampling, TokenEngine};
 use rheon_sched_single::{Held, Read as EngineRead, Settings as EngineSettings};
 use rheon_transport::{Requests, Serves};
 use rheon_transport_inproc::{Requester, Server};
@@ -3250,9 +3250,168 @@ fn an_engine_decodes_as_steps_by_hand_do() {
 fn greedy_through_the_chooser_interface_picks_as_before() {
     let prompt = &TOKENS[..6];
     let want = by_hand(prompt, 3);
+    for picks_on_device in [true, false] {
+        let mut engine = new_engine(EngineSettings {
+            picks_on_device,
+            ..settings()
+        });
+        let (read, picks) = choose_reply(&mut engine, prompt, &Chooser::greedy(), 4);
+        assert_eq!(
+            read,
+            EngineRead {
+                reused: 0,
+                read: 6,
+                again: 0
+            }
+        );
+        assert_eq!(tokens_of(&picks), want, "{picks_on_device}");
+    }
+}
+
+fn sampler(seed: u64) -> Chooser {
+    Chooser {
+        mode: Mode::Sampled(Sampling {
+            temperature: 1.5,
+            top_k: None,
+            top_p: 1.0,
+            min_p: 0.0,
+            seed,
+        }),
+        reply_from: 6,
+        ..Chooser::greedy()
+    }
+}
+
+/// Reads `prompt` with `chooser`, and decodes `n` tokens with it.
+fn choose_reply(
+    engine: &mut impl TokenEngine,
+    prompt: &[u32],
+    chooser: &Chooser,
+    n: usize,
+) -> (EngineRead, Vec<Pick>) {
+    let read = engine.read(prompt, chooser, &Limit::None).unwrap();
+    let picks = (0..n)
+        .map(|_| engine.decode(chooser, &Limit::None).unwrap())
+        .collect();
+    (read, picks)
+}
+
+fn tokens_of(picks: &[Pick]) -> Vec<u32> {
+    picks.iter().map(|pick| pick.token).collect()
+}
+
+/// A fresh engine's reply to `prompt` with `chooser`.
+fn fresh_reply(prompt: &[u32], chooser: &Chooser, n: usize) -> Vec<Pick> {
+    choose_reply(&mut new_engine(settings()), prompt, chooser, n).1
+}
+
+#[test]
+fn sampled_picks_follow_the_seed_not_how_the_prompt_was_cut_or_resumed() {
+    let prompt = &TOKENS[..6];
+    let want = fresh_reply(prompt, &sampler(7), 6);
+    assert_ne!(
+        tokens_of(&want),
+        by_hand(prompt, 5),
+        "the sampler should part from greedy here"
+    );
+    for chunk in [1, 2, 5, 9] {
+        let mut engine = new_engine(EngineSettings {
+            chunk,
+            ..settings()
+        });
+        assert_eq!(
+            choose_reply(&mut engine, prompt, &sampler(7), 6).1,
+            want,
+            "chunk {chunk}"
+        );
+    }
+    // Resumed: the reply so far read with the prompt, its later tokens drawn at the same positions.
     let mut engine = new_engine(settings());
-    let greedy = Chooser::greedy();
-    let read = TokenEngine::read(&mut engine, prompt, &greedy, &Limit::None).unwrap();
+    let first = choose_reply(&mut engine, prompt, &sampler(7), 3).1;
+    let resumed = [prompt, &tokens_of(&first)].concat();
+    let (_, rest) = choose_reply(&mut engine, &resumed, &sampler(7), 3);
+    assert_eq!([first, rest].concat(), want);
+    // A guessing model samples as one that doesn't: no guess is checked.
+    let mut guessing = engine_of(guessing_model());
+    let mut plain = engine_of(not_guessing_model());
+    assert_eq!(
+        choose_reply(&mut guessing, &TOKENS, &sampler(3), 6).1,
+        choose_reply(&mut plain, &TOKENS, &sampler(3), 6).1
+    );
+}
+
+#[test]
+fn a_held_pick_is_chosen_again_when_the_request_differs() {
+    let prompt = &TOKENS[..6];
+    // A changed-seed retry: chosen again from the kept scores, nothing read again, as a fresh engine.
+    let mut engine = new_engine(EngineSettings {
+        picks_on_device: false,
+        ..settings()
+    });
+    choose_reply(&mut engine, prompt, &sampler(1), 2);
+    let (read, picks) = choose_reply(&mut engine, prompt, &sampler(2), 4);
+    assert_eq!(
+        read,
+        EngineRead {
+            reused: 6,
+            read: 0,
+            again: 0
+        }
+    );
+    assert_eq!(picks, fresh_reply(prompt, &sampler(2), 4));
+    // A device-greedy pick, then a sampled request: no scores were kept, so the prompt's last token is read again.
+    let mut engine = new_engine(settings());
+    choose_reply(&mut engine, prompt, &Chooser::greedy(), 1);
+    let (read, picks) = choose_reply(&mut engine, prompt, &sampler(2), 4);
+    assert!(read.again > 0, "{read:?}");
+    assert_eq!(picks, fresh_reply(prompt, &sampler(2), 4));
+    // Then greedy with log probabilities: chosen again from the scores the sampled read kept, with them.
+    let logprobs = Chooser {
+        logprobs: Some(2),
+        ..Chooser::greedy()
+    };
+    let (read, picks) = choose_reply(&mut engine, prompt, &logprobs, 3);
+    assert_eq!(read.again, 0, "{read:?}");
+    assert_eq!(tokens_of(&picks), by_hand(prompt, 2));
+    assert!(
+        picks
+            .iter()
+            .all(|pick| pick.logprobs.as_ref().is_some_and(|l| l.top.len() == 2))
+    );
+    // Two choices of one prompt, each as a fresh engine's.
+    let second = Chooser {
+        choice: 1,
+        ..sampler(2)
+    };
+    assert_eq!(
+        choose_reply(&mut engine, prompt, &second, 4).1,
+        fresh_reply(prompt, &second, 4)
+    );
+    // A penalized request on a pick chosen without penalties: chosen again, then penalized as a fresh engine.
+    let penalized = Chooser {
+        penalties: Penalties {
+            presence: 2.0,
+            frequency: 0.5,
+        },
+        reply_from: 6,
+        ..Chooser::greedy()
+    };
+    assert_eq!(
+        choose_reply(&mut engine, prompt, &penalized, 5).1,
+        fresh_reply(prompt, &penalized, 5)
+    );
+}
+
+#[test]
+fn a_pick_whose_point_was_evicted_is_read_from_the_start() {
+    let few = || EngineSettings {
+        points: 1,
+        ..settings()
+    };
+    let mut engine = new_engine(few());
+    choose_reply(&mut engine, &TOKENS[..6], &Chooser::greedy(), 1);
+    choose_reply(&mut engine, &TOKENS[1..7], &Chooser::greedy(), 1);
+    let (read, picks) = choose_reply(&mut engine, &TOKENS[..6], &sampler(4), 3);
     assert_eq!(
         read,
         EngineRead {
@@ -3261,28 +3420,101 @@ fn greedy_through_the_chooser_interface_picks_as_before() {
             again: 0
         }
     );
-    let got: Vec<u32> = (0..4)
-        .map(|_| {
-            TokenEngine::decode(&mut engine, &greedy, &Limit::None)
-                .unwrap()
-                .token
-        })
-        .collect();
-    assert_eq!(got, want);
-    // What it doesn't choose yet is refused, and leaves the engine where it was.
-    let sampled = Chooser {
-        logprobs: Some(1),
-        ..Chooser::greedy()
+    assert_eq!(picks, fresh_reply(&TOKENS[..6], &sampler(4), 3));
+}
+
+#[test]
+fn a_request_at_an_accepted_guess_is_chosen_as_fresh() {
+    let prompt = &TOKENS[..5];
+    let mut plain = engine_of(not_guessing_model());
+    plain.read(prompt).unwrap();
+    let [first, second] = [(); 2].map(|()| plain.decode().unwrap());
+    let mut engine = engine_of(guessing_model());
+    engine.read(prompt).unwrap();
+    engine.decode().unwrap();
+    // A right draft: the state pairs the pick after it.
+    engine.check(&[second]).unwrap();
+    let boundary = [prompt, &[first, second]].concat();
+    let chooser = Chooser {
+        reply_from: 5,
+        ..sampler(9)
     };
-    assert_matches!(
-        TokenEngine::decode(&mut engine, &sampled, &Limit::None),
-        Err(Error::Unsupported(_))
+    let picks = choose_reply(&mut engine, &boundary, &chooser, 3).1;
+    let mut fresh = engine_of(guessing_model());
+    assert_eq!(picks, choose_reply(&mut fresh, &boundary, &chooser, 3).1);
+}
+
+#[test]
+fn a_marked_read_saves_a_point_inside_it() {
+    // A conversation whose next turn parts before the prompt's end reuses up to the mark.
+    let mut engine = new_engine(settings());
+    TokenEngine::read_marked(
+        &mut engine,
+        &TOKENS[..8],
+        &Chooser::greedy(),
+        &Limit::None,
+        5,
+    )
+    .unwrap();
+    let parted = [&TOKENS[..5], &[7, 7, 7]].concat();
+    let read = TokenEngine::read(&mut engine, &parted, &Chooser::greedy(), &Limit::None).unwrap();
+    assert_eq!(
+        read,
+        EngineRead {
+            reused: 5,
+            read: 3,
+            again: 0
+        }
     );
-    assert_matches!(
-        TokenEngine::decode(&mut engine, &greedy, &Limit::Forced(1)),
-        Err(Error::Unsupported(_))
+    assert_eq!(
+        fresh_reply(&parted, &Chooser::greedy(), 3),
+        choose_reply(&mut engine, &parted, &Chooser::greedy(), 3).1
     );
-    assert_eq!(engine.held(), Held::Returned(want[3]));
+    // Without the mark, only the start is shared.
+    let mut plain = new_engine(settings());
+    TokenEngine::read(&mut plain, &TOKENS[..8], &Chooser::greedy(), &Limit::None).unwrap();
+    assert_eq!(
+        TokenEngine::read(&mut plain, &parted, &Chooser::greedy(), &Limit::None)
+            .unwrap()
+            .reused,
+        0
+    );
+}
+
+#[test]
+fn limits_narrow_the_engine_s_picks() {
+    let prompt = &TOKENS[..6];
+    let best = by_hand(prompt, 0)[0];
+    let mut engine = new_engine(settings());
+    TokenEngine::read(
+        &mut engine,
+        prompt,
+        &Chooser::greedy(),
+        &Limit::Banned(vec![best]),
+    )
+    .unwrap();
+    let banned = TokenEngine::decode(&mut engine, &Chooser::greedy(), &Limit::None)
+        .unwrap()
+        .token;
+    assert_ne!(banned, best);
+    TokenEngine::read(
+        &mut engine,
+        prompt,
+        &Chooser::greedy(),
+        &Limit::Forced(best),
+    )
+    .unwrap();
+    assert_eq!(
+        TokenEngine::decode(&mut engine, &Chooser::greedy(), &Limit::None)
+            .unwrap()
+            .token,
+        best
+    );
+    // A limit on a decoded pick.
+    let next = TokenEngine::decode(&mut engine, &Chooser::greedy(), &Limit::Allowed(vec![0]))
+        .unwrap()
+        .token;
+    assert_eq!(next, 0);
 }
 
 #[test]

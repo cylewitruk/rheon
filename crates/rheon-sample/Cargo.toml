@@ -7,7 +7,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+rand_philox = { version = "0.2.2", default-features = false }
 rheon-core.workspace = true
+
+[dev-dependencies]
+rand_philox = { version = "0.2.2", default-features = false }
 
 [lints]
 workspace = true

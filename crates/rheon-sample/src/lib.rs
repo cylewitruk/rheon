@@ -6,6 +6,11 @@
 
 #![forbid(unsafe_code)]
 
+mod choose;
+mod exp;
+
+pub use choose::{choose, draw, forced_logprobs};
+pub use exp::exp;
 use rheon_core::Result;
 
 /// How a reply's tokens are chosen. One reply keeps one chooser from its first token to its end.
@@ -156,6 +161,19 @@ pub trait TokenEngine {
 
     /// The tokens that end a reply.
     fn ends(&self) -> &[u32];
+
+    /// As [`read`](Self::read), also saving a point after the first `mark` ids, in the same read and with no choice there, so that a
+    /// later conversation that parts after them reuses them. By default, a plain read.
+    fn read_marked(
+        &mut self,
+        ids: &[u32],
+        chooser: &Chooser,
+        limit: &Limit,
+        mark: usize,
+    ) -> Result<Read> {
+        let _ = mark;
+        self.read(ids, chooser, limit)
+    }
 }
 
 #[cfg(test)]

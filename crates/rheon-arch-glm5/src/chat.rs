@@ -1,0 +1,205 @@
+//! GLM-5.3-Flash's chat format: its checkpoint's template, rendered as transformers renders it, and its replies read back as the
+//! template writes them, since neither the checkpoint nor transformers has a parser (plan 29).
+
+use std::path::Path;
+
+use rheon_chat::{
+    Conversation, Defaults, DeveloperAs, Encoded, Error, Format, Grammar, HeaderLimits, Headers,
+    Result, Settings, Tagged, Tags, Templated, Tool, ToolChoice, Trim, header_limits, tag,
+};
+use rheon_tokens::{Specials, Tokens};
+use serde_json::{Map, Value};
+
+/// GLM-5.3-Flash's format.
+#[derive(Debug)]
+pub struct Glm5 {
+    templated: Templated,
+    tags: Tags,
+    calls: Calls,
+    defaults: Defaults,
+    whitespace: Vec<u32>,
+}
+
+/// The format of the checkpoint in `folder`. Its template's arguments are `reasoning_effort` and `clear_thinking` (earlier turns'
+/// reasoning dropped).
+pub fn format(folder: &Path) -> Result<Glm5> {
+    Glm5::new(
+        Templated::from_folder(folder, args, DeveloperAs::Developer)?,
+        Defaults::from_folder(folder)?,
+    )
+}
+
+impl Glm5 {
+    /// The format of a template and tokenizer, with the checkpoint's choosing defaults and end tokens.
+    pub fn new(templated: Templated, defaults: Defaults) -> Result<Self> {
+        let tokens = &templated.tokens;
+        let tags = Tags {
+            think: Some((tag(tokens, "<think>")?, tag(tokens, "</think>")?)),
+            call: (tag(tokens, "<tool_call>")?, tag(tokens, "</tool_call>")?),
+        };
+        let calls = Calls {
+            key: (tag(tokens, "<arg_key>")?, tag(tokens, "</arg_key>")?),
+            value: (tag(tokens, "<arg_value>")?, tag(tokens, "</arg_value>")?),
+        };
+        let whitespace = Headers::whitespace_ids(tokens);
+        Ok(Self {
+            templated,
+            tags,
+            calls,
+            defaults,
+            whitespace,
+        })
+    }
+
+    /// The tokenizer.
+    pub const fn tokens(&self) -> &Tokens {
+        &self.templated.tokens
+    }
+}
+
+/// GLM-5.3-Flash's template arguments for `settings`.
+pub fn args(settings: &Settings) -> Map<String, Value> {
+    let mut out = Map::new();
+    if let Some(effort) = &settings.reasoning_effort {
+        out.insert("reasoning_effort".into(), effort.clone().into());
+    }
+    if let Some(keep) = settings.keep_reasoning {
+        out.insert("clear_thinking".into(), (!keep).into());
+    }
+    out
+}
+
+impl Format for Glm5 {
+    type Reader<'a> = Tagged<'a, Calls>;
+    type Limits = HeaderLimits;
+
+    fn holds(&self, _choice: &ToolChoice, _parallel: bool) -> bool {
+        true
+    }
+
+    /// A name's header: its ids right after the opener, then `<arg_key>` or `</tool_call>`.
+    fn limits(
+        &self,
+        encoded: &Encoded,
+        choice: &ToolChoice,
+        tools: &[Tool],
+        parallel: bool,
+    ) -> Result<Option<HeaderLimits>> {
+        let encode = |text: &str| {
+            self.tokens()
+                .encode(text, Specials::Allowed)
+                .map_err(Error::Tokens)
+        };
+        header_limits(
+            &self.tags,
+            &self.defaults.ends,
+            &self.whitespace,
+            &encoded.ids,
+            (choice, tools, parallel),
+            |name| {
+                let ids = encode(name)?;
+                let mut key = ids.clone();
+                key.push(self.calls.key.0);
+                let mut closed = ids;
+                closed.push(self.tags.call.1);
+                Ok(vec![key, closed])
+            },
+        )
+    }
+
+    fn defaults(&self) -> &Defaults {
+        &self.defaults
+    }
+
+    fn encode(&self, conversation: &Conversation, settings: &Settings) -> Result<Encoded> {
+        self.templated.encode(conversation, settings)
+    }
+
+    fn reply<'a>(&'a self, encoded: &Encoded, tools: &'a [Tool]) -> Result<Self::Reader<'a>> {
+        // The template writes reasoning as it is and content stripped.
+        let trim = Trim {
+            reasoning: false,
+            content: true,
+        };
+        Ok(Tagged::new(
+            self.tokens(),
+            self.tags.clone(),
+            self.calls.clone(),
+            trim,
+            tools,
+            &encoded.ids,
+        ))
+    }
+}
+
+/// GLM's calls as its template writes them: `NAME<arg_key>K</arg_key><arg_value>V</arg_value>…`, the tags recognised by id.
+#[derive(Clone, Debug)]
+pub struct Calls {
+    key: (u32, u32),
+    value: (u32, u32),
+}
+
+impl Grammar for Calls {
+    fn parse(
+        &self,
+        tokens: &Tokens,
+        ids: &[u32],
+    ) -> std::result::Result<(String, Vec<(String, String)>), String> {
+        let (key_open, key_close) = self.key;
+        let (value_open, value_close) = self.value;
+        let first = ids
+            .iter()
+            .position(|&id| id == key_open)
+            .unwrap_or(ids.len());
+        let name = tokens.decode(&ids[..first]).trim().to_owned();
+        if name.is_empty() {
+            return Err("a call without a name".into());
+        }
+        let mut arguments = Vec::new();
+        let mut rest = &ids[first..];
+        while !rest.is_empty() {
+            // Between pairs, only whitespace.
+            let open = rest
+                .iter()
+                .position(|&id| id == key_open)
+                .unwrap_or(rest.len());
+            if !tokens.decode(&rest[..open]).trim().is_empty() || open == rest.len() {
+                return Err("text outside `<arg_key>`/`<arg_value>` pairs".into());
+            }
+            let after = &rest[open + 1..];
+            let close = after
+                .iter()
+                .position(|&id| id == key_close)
+                .ok_or("an `<arg_key>` without its end")?;
+            let key = tokens.decode(&after[..close]);
+            let after = &after[close + 1..];
+            let value_at = after
+                .iter()
+                .position(|&id| id == value_open)
+                .ok_or("a key without a value")?;
+            if !tokens.decode(&after[..value_at]).trim().is_empty() {
+                return Err("text between a key and its value".into());
+            }
+            let after = &after[value_at + 1..];
+            let end = after
+                .iter()
+                .position(|&id| id == value_close)
+                .ok_or("an `<arg_value>` without its end")?;
+            arguments.push((key, tokens.decode(&after[..end])));
+            rest = &after[end + 1..];
+            if tokens.decode(rest).trim().is_empty() {
+                break;
+            }
+        }
+        Ok((name, arguments))
+    }
+
+    /// With a schema type of string, the raw text; otherwise JSON if the text is JSON, else the raw text: the template writes text
+    /// as it is and anything else as JSON.
+    fn convert(&self, raw: &str, schema: Option<&Value>) -> std::result::Result<Value, String> {
+        if schema.and_then(|s| s.get("type")).and_then(Value::as_str) == Some("string") {
+            return Ok(Value::String(raw.to_owned()));
+        }
+        Ok(serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned())))
+    }
+}
