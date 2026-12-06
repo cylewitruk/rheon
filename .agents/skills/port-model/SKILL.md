@@ -6,13 +6,12 @@ description: Port a model or model family that rheon doesn't support yet, from i
 # Port a model
 
 A port is a plan of small steps, each built against the model authors' code, reviewed until clean, then accepted. What the port adds
-is capabilities that other families can use, not a model-shaped fork. Read [`AGENTS.md`](../../../AGENTS.md),
-[Model families](../../../docs/families.md) and [the design's numbers](../../../docs/design.md#numbers) first; this skill doesn't
-repeat them. Sibling skills carry the details: [reference-fixtures](../reference-fixtures/SKILL.md) for correctness,
+is capabilities that other families can use, not a model-shaped fork. Read [`AGENTS.md`](../../../AGENTS.md) first; this skill
+doesn't repeat its rules. Sibling skills carry the details: [reference-fixtures](../reference-fixtures/SKILL.md) for correctness,
 [bench-protocol](../bench-protocol/SKILL.md) for speed, [new-capability](../new-capability/SKILL.md) for each new composable piece,
 and [device-kernel](../device-kernel/SKILL.md) for GPU work.
 
-## 0. Settle up front
+## Settle up front
 
 Honor what the user has already authorized. Settle the rest before the step that needs it, ideally all at once at the start, so the
 work doesn't stall on a question later:
@@ -30,7 +29,7 @@ work doesn't stall on a question later:
 
 Record the answers in the step record (`assets/step-record.md`), so a later session doesn't ask again.
 
-## 1. Survey
+## Survey
 
 Read, don't recall. A summary from memory, news or another engine is a claim to check.
 
@@ -52,7 +51,7 @@ Read, don't recall. A summary from memory, news or another engine is a claim to 
 - **What else runs it.** Other engines that run the model are comparisons for speed and sanity, never its reference. Note which run it
   today and at which version.
 
-## 2. What it needs
+## What it needs
 
 Map the model onto what rheon has. Write it as three lists:
 
@@ -61,6 +60,9 @@ Map the model onto what rheon has. Write it as three lists:
 | Already covered | Pieces another family uses, unchanged |
 | New capabilities | Each named for what it does, with its home crate (`layers-*`, `mixers`, `experts`, `decoder`, backends); when one changes a shared contract, checked against three unlike families |
 | Small pieces | Options of existing pieces: an activation choice, a default that differs, a rounding order |
+
+Three unlike families means, for example, a plain one (Llama), one with unusual norms and inputs (Gemma) and one without attention
+(Mamba).
 
 For each new capability, look for an existing one it generalizes (an index, a router, a residual kind). Extracting a shared rule is
 part of the port when two families need it; its test is that the older family's bytes don't change. Search the workspace for code
@@ -71,7 +73,7 @@ guesses ahead, say) with the evidence for each: whether a reference can check it
 with the sizes and a proposed order; ask whether to draft a plan unless they've already said to. **The user decides** what's in scope
 (model types, optional capabilities, comparisons); an optional capability that is in is built off by default, as a builder option.
 
-## 3. The plan
+## The plan
 
 Take the next free number on `main` (check `origin/main` and open pull requests), and start from
 [the plan template](assets/plan-template.md). Its sections: what the model is against the nearest family rheon has; what is right
@@ -90,9 +92,9 @@ An order that has worked, each step ending in a test that shows something; drop 
 7. Reading from disk, if the model needs it: the same bytes, reads hidden or not, measured.
 8. The real checkpoint on each topology in scope: greedy tokens against the authors' code where it fits; measured.
 
-Review the plan until clean (section 5) before building, then start if the user has said to.
+Review the plan until clean (Review, below) before building, then start if the user has said to.
 
-## 4. Each step
+## Each step
 
 1. **Design.** If the plan's section isn't exact enough to implement, write the step's design into it first ("… as designed (step
    N)") and review that. While a design is open, advance only work an accepted design already covers.
@@ -101,10 +103,10 @@ Review the plan until clean (section 5) before building, then start if the user 
 4. **Sweep.** Before each round: look for duplicated code the round adds or leaves (a reader copied into a second crate, say) and
    remove it; search the diff, case-insensitively, for private names and local paths; check every scripted edit actually applied
    (an edit anchored on text that a formatter reflowed fails silently).
-5. **Gates.** The commands in [CI](../../../.github/workflows/ci.yml), all of them: formatting, clippy with all features and with
-   each feature alone and none, tests, doctests, and the crates outside the workspace. Code under `cfg(unix)` or a target needs a
+5. **Gates.** Run the checks defined by the repository's current CI workflows (`.github/workflows/`), all of them, including jobs
+   for crates outside the main workspace: formatting, clippy with all features and with each feature alone and none, tests, doctests. Code under `cfg(unix)` or a target needs a
    check on another target too. Device tests follow `AGENTS.md`: say where each ran.
-6. **Review.** Send the round (section 5). Close each finding by a fix, a supported dispute, or an explicit deferral the user or
+6. **Review.** Send the round (Review, below). Close each finding by a fix, a supported dispute, or an explicit deferral the user or
    reviewer accepted. Resubmit substantive fixes until the reviewer adopts the round; note any final edits the reviewer agreed could
    go in without another pass.
 7. **Adopt.** Update the plan's step section ("As built") with what was built and measured, and [`docs/status.md`](../../../docs/status.md).
@@ -116,14 +118,14 @@ Review the plan until clean (section 5) before building, then start if the user 
 If a step's design has to change while building it (an order, a deferral), say so in the next round, with the reason, and let the
 review rule on it before relying on it.
 
-## 5. Review
+## Review
 
-The reviewer settled in section 0 reads every design and every code round. Resume the port's review thread for each round, so it
+The reviewer settled up front reads every design and every code round. Resume the port's review thread for each round, so it
 keeps the earlier rounds.
 
 With no independent reviewer, self-check each design and round against [the review checklist](references/review-checklist.md),
 record that no independent review took place, and use the agreed acceptance process. Skip reviewer submission and verdicts; complete
-step 7 (adopt) after acceptance, and ask the user only about the decisions listed under "When to ask".
+the Adopt step after acceptance, and ask the user only about the decisions listed under "When to ask".
 
 A round's prompt:
 

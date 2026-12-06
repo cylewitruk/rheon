@@ -7,8 +7,8 @@ description: Add a composable capability to rheon - a layer kind, op family, str
 
 Every feature, strategy or optimization is a capability whose types plug into a slot of `Engine<…>` or of a model, statically
 dispatched. A new engine-slot capability (a store, policy, predictor, transport, parallelism, scheduler) has its own crate; a variant of
-an existing op family (another norm, an activation, a residual kind) lives in that family's module and uses its existing feature. Read [`AGENTS.md`](../../../AGENTS.md) ("Capabilities and composition", "Reuse and structure")
-and [the design's capabilities](../../../docs/design.md#capabilities-and-composition) first.
+an existing op family (another norm, an activation, a residual kind) lives in that family's module and uses its existing feature. Read [`AGENTS.md`](../../../AGENTS.md)
+first.
 
 ## 1. Find its place
 
@@ -23,14 +23,15 @@ and [the design's capabilities](../../../docs/design.md#capabilities-and-composi
 - **When it changes a shared contract** (core, plans, a `layers-*` trait), hold it against three unlike families (for example a plain
   one, one with unusual norms and inputs, one without attention): which would use it, which wouldn't, and why the contract still fits.
   Write that into the plan or design before building.
-- **A plan pass** names its lowerer (`Pass::Lower`), so composing passes composes their lowerers; the rewritten plan's stages are
-  checked (`StepPlan::validate`, and `lower::check` that a lowerer owns every stage) before anything is encoded.
+- **A plan pass** names its lowerer, so composing passes composes their lowerers; the rewritten plan is validated, and every stage
+  checked to be owned by some lowerer, before anything is encoded.
 
 ## 2. Requirements as bounds
 
 - **Structural requirements are trait bounds** on the other slots (a transport, a store that accepts hints, a state that can roll
   back), so a combination that can't work doesn't compile.
-- **Each bound a user can miss gets `#[diagnostic::on_unimplemented]`** with a message that names the missing capability:
+- **Each bound a user can miss gets `#[diagnostic::on_unimplemented]`** with a message that names the missing capability, for
+  example:
 
   ```rust
   #[diagnostic::on_unimplemented(
@@ -69,8 +70,8 @@ capability on and off. A capability that does change arithmetic is off unless as
 
 ## 6. Features and gating
 
-- A capability behind a cargo feature compiles and lints with that feature alone and with none: CI runs clippy with each feature
-  alone (`cargo hack clippy --workspace --each-feature --exclude-all-features --all-targets`), not only `--all-features`.
+- A capability behind a cargo feature compiles and lints with that feature alone and with none, not only with all features: run
+  the per-feature clippy job exactly as the CI workflow does.
 - A dependency only some targets have (`cfg(unix)`) stays behind that target in every crate that pulls it in; check another target
   builds.
 - A new crate is re-exported by the `rheon` facade behind a feature.
@@ -80,7 +81,7 @@ capability on and off. A capability that does change arithmetic is off unless as
 - Tests: its contract against the CPU reference; composition invariance; compile-fail doctests; build-time errors.
 - Measured, if it's an optimization: kept only if its effect is measured in rheon and it changes no answer
   ([bench-protocol](../bench-protocol/SKILL.md)).
-- [`docs/families.md`](../../../docs/families.md) and [`docs/ready-made.md`](../../../docs/ready-made.md) updated if it fills a need
-  listed there; [`docs/status.md`](../../../docs/status.md) updated.
+- [`docs/status.md`](../../../docs/status.md) updated, and any doc that tracks which needs of model families are built or which
+  ready-made parts exist.
 - Reviewed against [the review checklist](../port-model/references/review-checklist.md), especially composition, gating and wasted
   work.

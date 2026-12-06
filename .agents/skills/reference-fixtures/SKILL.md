@@ -5,22 +5,32 @@ description: Prove a rheon layer, op or model correct against the model authors'
 
 # Reference fixtures
 
-Correctness is rheon's *Right* promise ([the design's numbers](../../../docs/design.md#numbers)): close to the model's public
-reference code, within stated limits. Who decides what:
+Correctness is the first of rheon's promises about numbers:
+
+| Promise | Compared with | How closely |
+| ---- | ---- | ---- |
+| *Right* | The model's public reference code, at a fixed version | Within stated limits |
+| *Repeatable* | The same run again: same input, settings, version and hardware | Every byte |
+| *Independent* | The same conversation in rheon, read one token at a time, on one host | Every byte, on qualified paths and hosts: cuts, batches, hosts and memory change nothing |
+| *Portable* (claimed per path) | rheon's CPU | Every byte |
+| *Replay* (a test tool) | A recorded run of another engine | Every byte, on the GPU it was recorded on; a capture is used once two captures of the same run are bitwise equal |
+
+Who decides what:
 
 | Question | Decided by |
 | ---- | ---- |
 | What the model computes | Its authors' public code, at a pinned version; never another engine's bytes |
 | What compressed weights mean | The format's own definition |
-| Where values round, in which order sums run | rheon's arithmetic profile, named in plans, states and measurements |
+| Where values round, in which order sums run | rheon's arithmetic profile, named with its version in plans, saved states and measurements |
 
 A numerical claim is proven by a fixture; types prove only structure.
 
 ## Generators
 
-- One script per fixture set, beside the tests: `crates/<crate>/tests/fixtures/generate*.py`. Record the reference version and the
-  environment needed to regenerate the fixture: a PEP 723 header pinning the reference libraries (`torch`, `transformers`), so `uv run
-  generate.py` reproduces it. See `crates/rheon-arch-qwen4/tests/fixtures/generate.py`.
+- One script per fixture set, beside the tests that read it (in the crate's `tests/fixtures/`). Record the reference version and the
+  environment needed to regenerate the fixture: a PEP 723 header pinning the reference libraries (`torch`, `transformers`), so `uv run`
+  reproduces it. Find a generator for a comparable operation or model and follow it; to regenerate a fixture, run the script that
+  produced it.
 - Import the authors' modules and run them; don't re-implement the model in the script. Offline (`HF_HUB_OFFLINE=1`), one thread,
   deterministic algorithms, seeded generators.
 - The docstring says what is written and why each size was chosen.
@@ -72,7 +82,7 @@ Bounds earlier ports used, as examples, not defaults:
 | ---- | ---- | ---- |
 | A made-up model's logits against the authors' code (Qwen4, CPU) | Absolute error / `max(1, abs(reference))` | First layer bit for bit, then layers/256 |
 | The same, a converted checkpoint (Qwen3.5) | The same | layers/64; 1/8 for row 3 in prefixes 3 and 4 only, after an exact router tie |
-| A made-up model on Metal against the CPU (Qwen4 step 8, `bf16`) | Absolute logit error, of the largest reference logit | 1/16; greedy picks agree where both rows' margins are clear |
+| A made-up model on Metal against the CPU (Qwen4, `bf16`) | Absolute logit error, of the largest reference logit | 1/16; greedy picks agree where both rows' margins are clear |
 
 ## Invariances
 

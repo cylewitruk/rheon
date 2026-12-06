@@ -5,7 +5,7 @@ description: Measure rheon's speed so the numbers can be trusted and compared - 
 
 # Measuring
 
-A number without its workload, revision and spread isn't evidence ([`AGENTS.md`](../../../AGENTS.md), "Verify before you use").
+A number without its workload, revision and spread isn't evidence.
 
 ## Before timing
 

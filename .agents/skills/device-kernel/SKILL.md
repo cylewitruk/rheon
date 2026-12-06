@@ -6,9 +6,9 @@ description: Add or change a GPU kernel in a rheon backend (Metal, CUDA) for an 
 # A device kernel
 
 An op's contract is its trait in a `layers-*` crate. A device kernel implements that contract under the selected arithmetic profile.
-The CPU backend is the byte reference for the Portable profile and an accuracy reference for the others: a kernel matches it byte for
-byte where the contract says so, and within stated bounds elsewhere ([the design's numbers](../../../docs/design.md#numbers)). Read
-[`AGENTS.md`](../../../AGENTS.md) first.
+An arithmetic profile says where values round and in which order sums run; it has a version. The CPU backend is the byte reference
+for a path that claims Portable (every byte equal to the CPU's) and an accuracy reference otherwise: a kernel matches it byte for byte where the contract says
+so, and within stated bounds elsewhere. Read [`AGENTS.md`](../../../AGENTS.md) first.
 
 ## 1. Before writing
 
@@ -26,14 +26,10 @@ byte where the contract says so, and within stated bounds elsewhere ([the design
 
 ## 2. Where it goes
 
-| Backend | Kernel source | Registered in | Compiled |
-| ---- | ---- | ---- | ---- |
-| Metal | `crates/rheon-backend-metal/kernels/*.metal` | The kernel family's source in `src/kernels.rs` (`Family`) | At run time, safe math and precise functions |
-| CUDA | `crates/rheon-backend-cuda/kernels/*.cu` | The `SOURCES` list in `src/kernels.rs` | At run time with NVRTC: no fast math, no fused multiply-add contraction, no flush to zero, precise division and square root |
-
-The Rust side lives in the op family's module in `src/`. Each backend gates op families by cargo features (`base`, `attn`, `ffn`,
-`moe`, `residual`, `ssm`, …); a new op belongs to its family's feature. Platform details stay in the backend; nothing in core or
-`layers-*` names a device.
+Find a comparable kernel in the target backend and trace how its source is registered, compiled, feature-gated and launched; add the
+new one the same way, behind its op family's feature. Check the backend's compile options (contraction of multiply-adds, subnormal
+handling, math precision) against the selected arithmetic contract before relying on them. Platform details stay in the backend;
+nothing in core or `layers-*` names a device.
 
 ## 3. Numerics
 
