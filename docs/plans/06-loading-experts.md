@@ -168,6 +168,80 @@ A large chunk may use most experts of a layer. How many is measured. If it is mo
 - Guesses start simple: the last token's experts, and the model's own router on an earlier state. Making a guess costs time too, and that is counted. A trained guesser is built only if replay says it would pay.
 - How many guesses may be on the way goes down when they are wrong.
 
+### Guesses on one host, for any router
+
+Today only the rank that routes on two hosts, and its helper, guess experts. One host that streams its experts misses the most
+reads, but guesses nothing. Its guesser can also rank only by GLM-5's rule. This adds both: guesses on one host, and a guesser
+that ranks experts by each model's own rule.
+
+- **The model's own rule.** The guesser's router of a layer (`Gate<S, P>`, in `rheon-predict`) holds that layer's matrix on the
+  host, its number of experts and the type of its logits. It rounds each logit to that type, then ranks a row's experts by the same
+  `Score` (given that type) and `Pick` as the model's route on the CPU (`rheon-layers-moe`), with every expert eligible. GLM-5:
+  `Sigmoid`, then `Best` with its correction bias. Qwen4: `Softmax`, then `Best` with no bias, its matrix rounded as its route's
+  is. A route by token (`Table`) isn't guessed: the guesser knows no token. The arch crate gives each layer's matrix and weights on
+  the host (`routers`); the ready-made engine names `S` and `P` as its route does. Its sums may be added in another order than the
+  device's, so a guess can part from the route where two scores are close. That costs only a load.
+- **Layers it can't guess are skipped, not an end.** A layer without a `Gate` (dense, or routed by token) is passed over, and the
+  layers after it are still guessed, each at its own distance.
+- **One host is one rank.** One host runs the same pass as the rank that routes (`ExpertParallel`), with a placement that gives it
+  every expert and no links. Without a guesser it changes no plan, and every layer stays one block. With one, each layer is split
+  into its picks, this rank's experts and their sum, so that the guesser hears what each layer asked for and saw, as on two hosts.
+  Splitting lands every layer's route. So a host whose experts stay (Qwen4's `load.stay`) has no guesser, and keeps the landings
+  it would have without one. One host and two then have the same engine type, the same settings section
+  (`guesses`) and the same reports (`guessed`, `accuracy`, and the store's marks of what each layer had loaded).
+- **Settings.** The settings' types move to where both engines read them. GLM-5's one host reads `guesses` as the lead does; the
+  two hosts' tuning doesn't change. Guessing stays on by default on one host only if it measures faster there; else one host gets
+  its own default, off. Qwen4 gets the same section, off in its tuning until measured.
+- **The same tokens.** Guesses change only what is loaded and when. Tests: a `Gate` ranks as its `Score` and `Pick` do on the same
+  logits, ties made by rounding to the logits' type included. On a made-up model of each family, each layer's `Gate` on that
+  layer's own rows picks what the model's route picks, where the scores are clear. An engine of one rank that guesses gives the
+  plain engine's tokens, in prompts, decoding and checks of guessed tokens, and guesses something; without a guesser it plans the
+  same landings as the plain engine. A layer without a router between two others: those after it are still guessed; and a count of
+  none for a layer keeps what a farther guess holds for it.
+- **Measured** on one host, in turn, with the same store, prompt, warm-up and guessed tokens, the same tokens in every run: the
+  plain engine; split with the guesser's hooks, guessing nothing, for what splitting alone costs; and guessing. A guesser whose counts
+  are all zero, that measures nothing and whose prompts never reach `many` copies no rows and asks for nothing: the layers are split,
+  and only told what they asked for and their rows read. For each: ms a token and bytes read; for the
+  split ones, also of each layer's experts how many were loaded already when asked for. GLM-5 streaming every expert (about 312 ms a token
+  without guesses, earlier), and Qwen4's `bf16` experts streamed (about 26 tokens a second). For Qwen4, also how often a later
+  layer's router, on an earlier layer's rows, names its experts. The disk may be busy already, so guesses could compete with what
+  is needed; the store lets what is needed go first.
+- **Not in this step:** guesses on two hosts for Qwen4. It follows from this one: its lead and helper take a guesser as GLM-5's do.
+
+**Built** as designed. `Gate<S, P>` in `rheon-predict`; `routers` in `rheon-arch-qwen4` (the host's half of `rheon-arch-qwen35`'s
+`router`, `router_values`); `GuessSettings`, `guesser` and the one-rank placement where both ready-made engines read them; both
+`alone`s are one rank of `routing`, and report `guessed`, `accuracy`, `marks` and bytes read. A prompt reads ahead the nearest later
+layer with a router; a router by token guesses nothing, a prompt's included; a guess that names nothing of this rank's keeps what is
+held. Tests as above, on the CPU, also a guesser of nothing that only splits, and Qwen4's one rank with its layer that guesses.
+
+#### Measured: guesses on one host
+
+The same tokens in every run, each model's arms in the order plain, split with hooks, guessing, guessing, split, plain.
+
+GLM-5 on a 48 GB Apple silicon host alone, every expert from its disks (room for 30 GiB of them), its own guesser of tokens off,
+the reference's settings and prompt of 283 tokens, 128 tokens, the file cache dropped before each run:
+
+| Arm | ms a token after 8 | Prompt, s | Experts loaded when asked | Read, GB |
+| ---- | ---- | ---- | ---- | ---- |
+| Plain | 320.9, 314.6 | 23.2, 23.6 | | 368 |
+| Split, guessing nothing | 311.6, 310.7 | 22.9, 23.4 | 63.5% | 368 |
+| Guessing (`ahead` 8, 6, 4, 2) | 273.5, 294.6 | 19.5, 21.4 | 69.0%, 7.1 thousand late | 413 to 415 |
+
+Two more guessing runs, in a sequence whose other arms didn't start: 271.0 and 273.4 ms. Guessing saves 6 to 15% of a token against plain (10.6% in the mean) and
+about 2 to 4 s of the prompt, for 12% more reads; splitting alone costs nothing measured. One host keeps guessing on by default.
+
+Qwen4 on a 64 GB Apple silicon host alone, `bf16` experts streamed (room for 38 GiB), the short prompt warmed, 512 tokens:
+
+| Arm | ms a token after 8 | Experts loaded when asked | Read, GB |
+| ---- | ---- | ---- | ---- |
+| Plain | 41.6, 42.6 | | 51.6 |
+| Split, guessing nothing | 41.7, 41.9 | 96.7% | 51.6 |
+| Guessing (`ahead` 8, 6, 4, 2) | 41.5, 41.4 | 97.4% | 110 |
+
+Its store already holds 97% of what is asked for, so guesses double the reads (2.1 times) for little gain (41.4 against 42.1 ms in the mean): its tuning keeps them off. Its
+router names a row's experts 1 to 4 layers ahead 56.9, 47.7, 46.5 and 46.3% of the time (GLM-5's, 70.6% one layer ahead); layer 1
+is the hardest, at 18%.
+
 ### Measured: where loading still waits, with both guessers
 
 The first target on two hosts, the reference's settings, 128 tokens. For each layer of decoded rows, both hosts count the experts

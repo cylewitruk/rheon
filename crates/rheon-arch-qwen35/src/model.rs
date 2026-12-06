@@ -454,20 +454,32 @@ pub fn router<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
     shape: [usize; 2],
     name: &str,
 ) -> Result<PartedWeights<B, Vec<f32>>> {
-    let matrix = loader.format.matrix(loader.source, name)?;
-    rheon_layers_base::load::check_matrix(name, matrix.shape(), shape)?;
     Ok(PartedWeights {
-        matrix: loader.f32s(
-            &matrix
-                .values()?
-                .into_iter()
-                .map(|w| dtype.round(w))
-                .collect::<Vec<_>>(),
-        )?,
+        matrix: loader.f32s(&router_values(
+            loader.format,
+            loader.source,
+            dtype,
+            shape,
+            name,
+        )?)?,
         bias: None,
         pick: Vec::new(),
         eligible: Vec::new(),
     })
+}
+
+/// The matrix of [`router`] on the host.
+pub fn router_values<Q: QuantFormat>(
+    format: &Q,
+    source: &impl TensorSource,
+    dtype: DType,
+    shape: [usize; 2],
+    name: &str,
+) -> Result<Vec<f32>> {
+    let matrix = format.matrix(source, name)?;
+    rheon_layers_base::load::check_matrix(name, matrix.shape(), shape)?;
+    let values = matrix.values()?.into_iter();
+    Ok(values.map(|w| dtype.round(w)).collect())
 }
 
 /// The shared expert of rows of type `dtype`, `hidden` wide, `inner` inside, scaled by its gate.

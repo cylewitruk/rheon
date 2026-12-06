@@ -41,7 +41,7 @@ ready-metal = [
 # The first target: GLM-5.3-Flash on Metal, alone or on two hosts over Thunderbolt.
 ready-glm5 = ["ready-metal", "glm5", "quant-mlx", "dep:rheon-experts-ssd", "dep:rheon-predict"]
 # Qwen4 on Metal, its experts and n-gram tables read from disk, alone or on two hosts over Thunderbolt.
-ready-qwen4 = ["ready-metal", "qwen4", "quant-mlx", "dep:rheon-experts-ssd"]
+ready-qwen4 = ["ready-metal", "qwen4", "quant-mlx", "dep:rheon-experts-ssd", "dep:rheon-predict"]
 states = ["base", "dep:rheon-states"]
 ssm = ["base", "dep:rheon-layers-ssm", "rheon-backend-cpu?/ssm", "rheon-backend-metal?/ssm"]
 

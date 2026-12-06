@@ -16,7 +16,7 @@ What runs today, the latest numbers, and what is being worked on. The [roadmap](
 
 | Capability | State |
 | ---- | ---- |
-| Experts read from disk on demand, with rules of what to keep and guesses ahead | Built |
+| Experts read from disk on demand, with rules of what to keep and guesses ahead | Built; guesses on one host or two, each model's router ranking as its route does |
 | Two hosts: a routing rank and a serving rank, experts split by a placement | Built, over Thunderbolt; more ranks emulated in tests |
 | The model's own guesses (an extra layer), checked in the step | Built, for GLM-5 and Qwen4 |
 | From text to text: prompt, choosing a token, stopping | Not yet: engines take and give token ids |
@@ -33,6 +33,9 @@ Greedy decoding on two Apple silicon hosts (64 and 48 GB) linked by Thunderbolt.
 | `rheon::ready::glm5_flash`, a 283-token prompt, 128 tokens, guesses on | 109.0 to 109.1 ms a token (about 9.2 tokens a second), 54 of 73 guesses right; the reference's tokens |
 | The trial program it replaced, 24 prompts of 26 to 2,277 tokens, all capabilities on against all off | 104.3 ± 6.1 against 219.3 ± 8.4 ms a token (2.1 times) |
 
+On the 48 GB host alone, every expert from its disks, the same prompt, 128 tokens, its own guesser of tokens off: 271 to 295 ms a token
+guessing experts, against 315 to 321 without; the same tokens ([plan 6](plans/06-loading-experts.md#measured-guesses-on-one-host)).
+
 **Qwen4-35B-A3B** through `rheon::ready::qwen4`: a 33-token prompt, 512 tokens, timed over the last 128, three runs an arm.
 
 | Setup | Decode | With its layer that guesses |
@@ -44,7 +47,8 @@ Greedy decoding on two Apple silicon hosts (64 and 48 GB) linked by Thunderbolt.
 Prompt speed, on a 2,266-token prompt with guessing off and the route on the host: 118 tokens a second on one host with `bf16` read
 from disk, 325 on two hosts holding `bf16`, 316 on one host holding 4 bits. Every arm of a precision and route gives the same tokens on
 one host and on two; the route on the device first parts from the host's at token 104 for `bf16` and 219 for 4 bits (Metal's `exp`
-and summing order aren't the host's). Against the authors' code, Qwen4 cut to four layers gives the same greedy picks as transformers. Long contexts (8k
+and summing order aren't the host's). On one host with `bf16` read from disk, guessing experts gains little (41.4 against 42.1 ms a
+token), as the store already holds 97% of what is asked for, so its tuning leaves it off. Against the authors' code, Qwen4 cut to four layers gives the same greedy picks as transformers. Long contexts (8k
 tokens and more) haven't been measured.
 
 ## In progress and next

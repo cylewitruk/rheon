@@ -3770,7 +3770,13 @@ fn lookahead(
         .map(|(layer, router)| {
             (
                 layer,
-                rheon_predict::Gate::new(router.weight, router.bias).unwrap(),
+                rheon_predict::Gate::<Sigmoid, Best>::new(
+                    router.weight,
+                    router.bias.len(),
+                    DType::F32,
+                    router.bias,
+                )
+                .unwrap(),
             )
         })
         .collect();
@@ -3842,22 +3848,15 @@ fn a_dropped_pick_after_a_right_guess_reads_again_only_that_round() {
     }
 }
 
-#[test]
-fn both_guesses_on_both_ranks_change_no_tokens() {
-    let want = conversation(&mut engine_of(not_guessing_model()));
-    let placement = placed(|key| key.expert % 2);
-    let (asks, serves) = rheon_transport_inproc::link();
-    let theirs = placement.clone();
-    let serving = thread::spawn(move || {
-        let backend = Backend::new();
-        let queue = backend.new_queue().unwrap();
-        let store = Arc::new(experts());
-        let guesses = lookahead(Arc::clone(&store), &theirs, 1);
-        let catalog = catalog_of(&drafting(DType::F32).with_profile(Profile::Native));
-        let with = (None, &guesses);
-        rheon_parallel_expert::serve_with(&serves, (&backend, &queue), &catalog, &*store, with)
-            .unwrap()
-    });
+/// A guesser of experts.
+type Guessing = Arc<rheon_predict::Lookahead<Backend, Store>>;
+
+/// An engine of the made-up model with its extra layer on rank 0, its experts split by `placement` over `links` and guessed ahead;
+/// and its guesser.
+fn drafting_split<L: Requests + 'static>(
+    placement: &Placement,
+    links: BTreeMap<u16, L>,
+) -> (SplitEngine<L, Guessing>, Guessing) {
     let backend = Arc::new(Backend::new());
     let config = drafting(DType::F32).with_profile(Profile::Native);
     // With the extra layer's experts, which run here.
@@ -3877,23 +3876,118 @@ fn both_guesses_on_both_ranks_change_no_tokens() {
     .with_drafts(&Dense, &Weights::new(), &Coverage::default())
     .unwrap();
     let config = model.config().clone();
-    let guesses = lookahead(Arc::clone(&store), &placement, 0);
-    let links = BTreeMap::from([(1, asks)]);
+    let guesses = lookahead(Arc::clone(&store), placement, 0);
     let pass = ExpertParallel::new(Arc::clone(&backend), placement.clone(), links, store)
-        .guessing(guesses);
+        .guessing(Arc::clone(&guesses));
     let state = model.state().unwrap();
     let queue = backend.new_queue().unwrap();
-    let mut engine =
+    let engine =
         rheon_sched_single::Engine::new(backend, model, config, state, queue, pass, settings(), ())
             .unwrap();
-    engine.read(&TOKENS).unwrap();
-    let mut picks: Vec<u32> = (0..3).map(|_| engine.decode().unwrap()).collect();
-    let follow = [&TOKENS[..], &picks, &[7, 2]].concat();
-    engine.read(&follow).unwrap();
-    picks.extend((0..3).map(|_| engine.decode().unwrap()));
-    assert_eq!(picks, want);
+    (engine, guesses)
+}
+
+#[test]
+fn both_guesses_on_both_ranks_change_no_tokens() {
+    let want = conversation(&mut engine_of(not_guessing_model()));
+    let placement = placed(|key| key.expert % 2);
+    let (asks, serves) = rheon_transport_inproc::link();
+    let theirs = placement.clone();
+    let serving = thread::spawn(move || {
+        let backend = Backend::new();
+        let queue = backend.new_queue().unwrap();
+        let store = Arc::new(experts());
+        let guesses = lookahead(Arc::clone(&store), &theirs, 1);
+        let catalog = catalog_of(&drafting(DType::F32).with_profile(Profile::Native));
+        let with = (None, &guesses);
+        rheon_parallel_expert::serve_with(&serves, (&backend, &queue), &catalog, &*store, with)
+            .unwrap()
+    });
+    let (mut engine, _) = drafting_split(&placement, BTreeMap::from([(1, asks)]));
+    assert_eq!(conversation(&mut engine), want);
     drop(engine);
     assert!(serving.join().unwrap() > 0);
+}
+
+/// One host alone is one rank, with no links: guessing experts there changes no tokens, through prompts, decoding and checks of the
+/// model's own guesses.
+#[test]
+fn both_guesses_on_one_rank_change_no_tokens() {
+    let want = conversation(&mut engine_of(not_guessing_model()));
+    let (mut engine, guesses) = drafting_split(&placed(|_| 0), BTreeMap::<u16, Requester>::new());
+    assert_eq!(conversation(&mut engine), want);
+    assert!(guesses.counts()[0] > 0);
+}
+
+#[test]
+fn one_rank_without_a_guesser_plans_as_the_plain_engine() {
+    let plain = new_engine(settings());
+    let alone = engine_guessing(&placed(|_| 0), BTreeMap::<u16, Requester>::new(), |_| {
+        None::<Guessing>
+    });
+    for shape in [
+        StepShape::Prefill { tokens: 4 },
+        StepShape::Decode { sequences: 1 },
+    ] {
+        let landings = |scored| [plain.landings(shape, scored), alone.landings(shape, scored)];
+        let [want, got] = landings(Scored::Every).map(Result::unwrap);
+        assert_eq!(got, want, "{shape:?}");
+    }
+}
+
+/// A layer, a row its router saw, and what that row picked.
+type Pair = (u16, Vec<f32>, Vec<u16>);
+
+/// What each layer's router saw and picked, row by row, on the rank that routes: a layer's picks come before its rows.
+#[derive(Default)]
+struct Heard {
+    picked: Mutex<BTreeMap<u16, Vec<Vec<u16>>>>,
+    pairs: Mutex<Vec<Pair>>,
+}
+
+impl Guesses for Heard {
+    fn saw(&self, layer: u16, x: &[u8], dtype: DType, rows: usize) {
+        let picked = self.picked.lock().unwrap().remove(&layer).unwrap();
+        let width = x.len() / dtype.size_bytes() / rows;
+        let view = TensorView::new(TensorDesc::new(dtype, [rows, width]), x).unwrap();
+        let values = view.to_f32s().unwrap();
+        let rows = values.chunks_exact(width).zip(picked);
+        let mut pairs = self.pairs.lock().unwrap();
+        pairs.extend(rows.map(|(row, picks)| (layer, row.to_vec(), picks)));
+    }
+
+    fn picked(&self, layer: u16, route: &rheon_core::Routing) {
+        let rows = route.rows.iter().map(|row| row.ids.clone()).collect();
+        self.picked.lock().unwrap().insert(layer, rows);
+    }
+}
+
+#[test]
+fn each_layers_gate_picks_what_its_route_picks() {
+    let heard = Arc::new(Heard::default());
+    let told = Arc::clone(&heard);
+    let mut engine = engine_guessing(&placed(|_| 0), BTreeMap::<u16, Requester>::new(), |_| told);
+    conversation(&mut engine);
+    let config = config(DType::F32);
+    let top = config.router.top;
+    let routers = rheon_arch_glm5::routers(&config, &Weights::new()).unwrap();
+    let pairs = heard.pairs.lock().unwrap();
+    assert!(!pairs.is_empty());
+    for (layer, row, picks) in pairs.iter() {
+        let router = &routers[layer];
+        let gate = rheon_predict::Gate::<Sigmoid, Best>::new(
+            router.weight.clone(),
+            router.bias.len(),
+            DType::F32,
+            router.bias.clone(),
+        )
+        .unwrap();
+        let mut guessed = gate.best(row, top);
+        let mut picks = picks.clone();
+        guessed.sort_unstable();
+        picks.sort_unstable();
+        assert_eq!(guessed, picks, "layer {layer}");
+    }
 }
 
 #[test]

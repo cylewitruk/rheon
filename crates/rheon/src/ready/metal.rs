@@ -1,19 +1,24 @@
-//! What ready-made engines on Metal share: the settings of their engine, store of experts, link and host; the backend and the store
-//! they make of them; and how a share of experts is spread.
+//! What ready-made engines on Metal share: the settings of their engine, store of experts, guesses, link and host; the backend, the
+//! store and the guesser they make of them; and how a share of experts is spread.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
 use rheon_experts::{Faded, Fading, OnDemand};
 use rheon_experts_ssd::Disks;
+use rheon_layers_moe::{Pick, Score};
 use rheon_parallel_expert::Placement;
+use rheon_predict::{Far, Gate, Lookahead};
 use rheon_transport_jaccl::Slots;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 /// A store of experts read from a checkpoint's files past the system's cache, the least worth keeping dropped first.
 pub type Store<X> = OnDemand<Backend, Disks<X>, Faded>;
+
+/// A guesser of experts, if guesses are asked for.
+pub type Guesser<X> = Option<Arc<Lookahead<Backend, Store<X>>>>;
 
 /// How the engine reads and picks.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -46,6 +51,34 @@ pub struct StoreSettings {
     pub keep_freed_mib: usize,
     /// The faster-forgetting rule: the fast and slow half-lives, in steps of a layer, and the slow one's weight.
     pub fading: [f64; 3],
+}
+
+/// Guessed experts.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct GuessSettings {
+    /// Experts guessed for each of the next layers; none guesses nothing.
+    pub ahead: Vec<usize>,
+    /// Which rows of a step are guessed from.
+    pub rows: GuessRows,
+    /// Rows from which a step asks for all of the next layer's experts instead.
+    pub many: usize,
+    /// Whether a guess that comes once its layer has asked is held until the next layer asks.
+    pub keep_late: bool,
+    /// Whether each row's best experts of the next layers are measured against what those layers pick.
+    #[serde(default)]
+    pub measure: bool,
+}
+
+/// Which rows of a step experts are guessed from, and how many for each.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GuessRows {
+    /// The first, with all of `ahead`'s counts.
+    First,
+    /// Every row, in turns, sharing `ahead`'s counts.
+    Turns,
+    /// Every row, in turns, each with `ahead`'s counts.
+    Each,
 }
 
 /// The link between the hosts.
@@ -92,6 +125,48 @@ pub fn in_share(key: ExpertKey, share: f64) -> bool {
     #[expect(clippy::cast_precision_loss, reason = "a share needs no more")]
     let at = (mixed >> 11) as f64 / (1_u64 << 53) as f64;
     at < share
+}
+
+/// The guesser for `store` of the experts that `rank` runs by `placement`, with the routers that `gates` reads, as `settings` say,
+/// measuring rows that pick `top` experts each: none if they guess nothing.
+pub fn guesser<X: Experts, S: Score, P: Pick>(
+    store: &Arc<Store<X>>,
+    gates: impl FnOnce() -> Result<BTreeMap<u16, Gate<S, P>>>,
+    (placement, rank): (&Placement, u16),
+    settings: &GuessSettings,
+    top: usize,
+) -> Result<Guesser<X>> {
+    if settings.ahead.is_empty() {
+        return Ok(None);
+    }
+    let far = Far {
+        counts: settings.ahead.clone(),
+        every_row: settings.rows != GuessRows::First,
+        per_row: settings.rows == GuessRows::Each,
+        many: settings.many,
+        keep_late: settings.keep_late,
+        // Measured on the rank that routes, which sees every pick.
+        measure: (settings.measure && rank == 0).then_some(top),
+    };
+    let placement = placement.clone();
+    let owns = move |key| placement.owner(key) == rank;
+    let guesses = Lookahead::new(Arc::clone(store), gates()?, far, owns)?;
+    Ok(Some(Arc::new(guesses)))
+}
+
+/// How many experts a guesser guessed, and how many of them weren't loaded yet.
+pub fn guessed<X: Experts>(
+    guesses: Option<&Arc<Lookahead<Backend, Store<X>>>>,
+) -> Option<[u64; 2]> {
+    guesses.map(|guesses| guesses.counts())
+}
+
+/// Every expert of `catalog` on rank 0: one host alone.
+pub fn alone<X: Experts>(catalog: &ExpertCatalog<X>) -> Placement {
+    let layers = catalog
+        .layers()
+        .map(|(layer, experts)| (layer, experts.count()));
+    Placement::by_rule(0, layers.collect::<Vec<_>>(), |_| 0)
 }
 
 pub fn failed(error: impl std::fmt::Display) -> Error {

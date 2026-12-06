@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
 
 use rheon_arch_qwen35::{
     Experts, Route, delta, delta_layer, expert_names_of, gated_attention, names, route_of, router,
-    shared,
+    router_values, shared,
 };
 use rheon_core::{
     Backend, DType, Error, ExpertCatalog, ExpertStore, LayerNames, QuantFormat, Result,
@@ -719,6 +719,29 @@ pub fn expert_names(config: &Config, source: &impl TensorSource) -> Result<Vec<L
         });
     }
     Ok(layers)
+}
+
+/// Each router of the model's layers (not the layer that guesses) on the host, a row of `hidden` per expert, as its route reads it;
+/// and the type of their logits, the activations': for guessing a later layer's experts from what an earlier layer's router saw.
+pub fn routers<Q: QuantFormat>(
+    config: &Config,
+    format: &Q,
+    source: &impl TensorSource,
+) -> Result<(DType, BTreeMap<u16, Vec<f32>>)> {
+    let c = config.typed(stored(source)?);
+    let FeedKind::Experts { experts, .. } = c.feed else {
+        return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
+    };
+    let (prefix, _) = names(source)?;
+    let dtype = c.streams.dtype;
+    let layers = (0..c.layers.len()).map(|layer| {
+        let at =
+            u16::try_from(layer).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
+        let name = format!("{prefix}layers.{layer}.mlp.gate");
+        let matrix = router_values(format, source, dtype, [experts, c.hidden], &name)?;
+        Ok((at, matrix))
+    });
+    Ok((dtype, layers.collect::<Result<_>>()?))
 }
 
 /// The feeds of each layer, as the authors name them: the layers', then the layer that guesses', if the settings ask for it.
