@@ -10,7 +10,7 @@ mod choose;
 mod ends;
 mod exp;
 
-pub use choose::{choose, draw, forced_logprobs};
+pub use choose::{choose, choose_counted, counts, draw, forced_logprobs};
 pub use ends::{checkpoint_ends, ends_after, settings};
 pub use exp::exp;
 use rheon_core::Result;

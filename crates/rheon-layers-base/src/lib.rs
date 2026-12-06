@@ -5,8 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+mod choose;
 pub mod load;
 
+pub use choose::{Choices, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome};
 pub use load::Loader;
 
 use rheon_core::{

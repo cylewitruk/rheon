@@ -1292,6 +1292,7 @@ dependencies = [
  "rheon-layers-residual",
  "rheon-layers-ssm",
  "rheon-quant-mlx",
+ "rheon-sample",
  "rheon-weights-safetensors",
 ]
 
@@ -1442,6 +1443,7 @@ name = "rheon-layers-base"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "rheon-sample",
 ]
 
 [[package]]

@@ -16,10 +16,21 @@ pub fn choose(
     reply: &[u32],
     position: u64,
 ) -> Result<Pick> {
+    choose_counted(row, chooser, limit, &counts(reply), position)
+}
+
+/// As [`choose`], with the reply's distinct ids and how many times each occurs in place of its ids.
+pub fn choose_counted(
+    row: &[f32],
+    chooser: &Chooser,
+    limit: &Limit,
+    counts: &[(u32, u32)],
+    position: u64,
+) -> Result<Pick> {
     let logprobs = chooser
         .logprobs
         .and_then(|top| logprobs(row, usize::from(top)));
-    let token = pick(row, chooser, limit, reply, position)?;
+    let token = pick(row, chooser, limit, counts, position)?;
     let logprobs = logprobs.map(|(values, top)| Logprobs {
         chosen: values
             .get(token as usize)
@@ -45,7 +56,7 @@ fn pick(
     row: &[f32],
     chooser: &Chooser,
     limit: &Limit,
-    reply: &[u32],
+    counts: &[(u32, u32)],
     position: u64,
 ) -> Result<u32> {
     if let Limit::Forced(token) = limit {
@@ -81,7 +92,7 @@ fn pick(
             .map_or(0, |(id, _)| id));
     }
     // 2. Penalties over the reply's own ids.
-    let counts = counts(reply);
+    let counts: HashMap<u32, u32> = counts.iter().copied().collect();
     let penalized = |id: u32, score: f32| {
         let count = counts.get(&id).copied().unwrap_or(0);
         if count == 0 {
@@ -125,16 +136,22 @@ fn sample(scored: Vec<(u32, f32)>, sampling: &Sampling, choice: u32, position: u
         .map(|(id, score)| (id, (score - largest) / sampling.temperature))
         .filter(|(_, score)| score.is_finite())
         .collect();
-    // 4. The kept tokens sorted by score, high first, the lower id of a tie; top-k keeps the first k.
-    // Finite here, so equal values (+0 and -0 included) tie, and the lower id goes first.
-    tempered.sort_by(|a, b| {
+    // 4. The kept tokens sorted by score, high first, the lower id of a tie; top-k keeps the first k, selected before sorting.
+    // Finite here, so equal values (+0 and -0 included) tie, and the lower id goes first: a total order, as ids are distinct.
+    let order = |a: &(u32, f32), b: &(u32, f32)| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(Ordering::Equal)
             .then(a.0.cmp(&b.0))
-    });
-    if let Some(k) = sampling.top_k {
-        tempered.truncate(k as usize);
+    };
+    if let Some(k) = sampling.top_k.map(|k| k as usize) {
+        if k == 0 {
+            tempered.clear();
+        } else if k < tempered.len() {
+            tempered.select_nth_unstable_by(k - 1, order);
+            tempered.truncate(k);
+        }
     }
+    tempered.sort_by(order);
     let first = tempered.first().ok_or_else(none_left)?.1;
     // 5. Softmax: each minus the largest, through the portable exp, summed one by one in order, each divided by the sum.
     let weights: Vec<f32> = tempered
@@ -189,10 +206,16 @@ pub fn draw(seed: u64, position: u64, choice: u32) -> f32 {
     unit * (1.0 / 16_777_216.0)
 }
 
-fn counts(reply: &[u32]) -> HashMap<u32, u32> {
-    let mut counts = HashMap::new();
-    for &id in reply {
-        *counts.entry(id).or_insert(0) += 1;
+/// The distinct ids of `reply`, in order of id, with how many times each occurs.
+pub fn counts(reply: &[u32]) -> Vec<(u32, u32)> {
+    let mut ids = reply.to_vec();
+    ids.sort_unstable();
+    let mut counts: Vec<(u32, u32)> = Vec::new();
+    for id in ids {
+        match counts.last_mut() {
+            Some((last, count)) if *last == id => *count += 1,
+            _ => counts.push((id, 1)),
+        }
     }
     counts
 }
