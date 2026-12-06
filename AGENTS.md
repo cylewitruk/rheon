@@ -72,3 +72,9 @@ capabilities are worth building (from measured effects), outputs to replay, and 
   the links to it, before it lands.
 - A change that finishes, starts, drops or measures something updates [`docs/status.md`](docs/status.md), and its plan, with it.
 - Commits: single-line conventional commits; pull requests are squash-merged. No AI attribution lines.
+
+## Skills
+
+Workflows that recur live in [`.agents/skills/`](.agents/skills): [porting a model](.agents/skills/port-model/SKILL.md),
+[reference fixtures](.agents/skills/reference-fixtures/SKILL.md) and [measuring](.agents/skills/bench-protocol/SKILL.md).
+`.claude/skills/` links to each, for harnesses that look there; add a link with each new skill.
