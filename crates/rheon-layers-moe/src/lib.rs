@@ -35,9 +35,9 @@ use std::collections::BTreeSet;
 
 use rheon_core::{
     Activations, Backend, Batch as _, CombineOrder, DType, DeviceBuffer as _, Error, Expert,
-    ExpertLayout, ExpertParams, ExpertStore, Experts, Layout, Lease, PickId, Picks, Priority,
-    QuantFormat, RecordArithmetic, RecordLayout, RecordMatrix, Records, Result, RouteRow, Routing,
-    TensorDesc,
+    ExpertLayout, ExpertParams, ExpertStore, Experts, Landed, Layout, Lease, PickId, Picks, Pins,
+    Priority, QuantFormat, RecordArithmetic, RecordLayout, RecordMatrix, Records, Result, RouteRow,
+    Routing, TensorDesc,
 };
 use rheon_layers_ffn::SwigluParams;
 
@@ -360,6 +360,42 @@ pub trait MoeCombine: Backend {
         parts: &[PickRows<'_, Self>],
         out: &mut Self::Buffer,
     ) -> Result<()>;
+}
+
+/// A combine that also reads one part's outputs from pinned memory, where another device put them.
+pub trait MoeCombinePlaced: MoeCombine + Pins {
+    /// As [`MoeCombine::moe_combine`], with the outputs of `picks`, one row each, after those of `parts`: those `landed` holds, which
+    /// the batch waits for and keeps until it resolves. Fails unless `landed` holds exactly their rows.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a combine")]
+    fn moe_combine_placed<H: Clone + Send + 'static>(
+        &self,
+        batch: &mut Self::Batch,
+        activations: &Activations,
+        route: &Routing,
+        parts: &[PickRows<'_, Self>],
+        picks: &[PickId],
+        landed: &Landed<Self, H>,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Checks that `landed` holds a row of `activations` for each of `picks`, in values of `activations`' type.
+pub fn check_landed<B: Pins, H: Clone + Send + 'static>(
+    activations: &Activations,
+    picks: &[PickId],
+    landed: &Landed<B, H>,
+) -> Result<()> {
+    let rows = activations.rows(picks.len()).checked_byte_len();
+    if rows == Some(landed.len()) && landed.value() == activations.dtype.size_bytes() {
+        Ok(())
+    } else {
+        Err(Error::Shape(format!(
+            "{} bytes of values of {} landed for {rows:?} of {:?}",
+            landed.len(),
+            landed.value(),
+            activations.dtype
+        )))
+    }
 }
 
 /// Mixture-of-experts block for experts of kind `K` in format `Q`: routed experts and their combination on one rank.

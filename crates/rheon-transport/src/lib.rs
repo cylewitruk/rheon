@@ -1,12 +1,14 @@
 //! A link between two ranks: one sends requests and waits for their replies, the other serves them.
 //!
-//! The first form copies bytes on both sides. A link with registered memory, whose requests and replies need no copies, adds to it.
+//! The first form copies bytes on both sides. A link with registered memory adds to it: requests sent from where they were packed,
+//! replies that land in pinned memory where the device reads them ([`Lands`]), and requests read where they landed
+//! ([`ServesInPlace`]).
 
 #![forbid(unsafe_code)]
 
-use std::{sync::Arc, time::Instant};
+use std::{ops::Range, sync::Arc, time::Instant};
 
-use rheon_core::Result;
+use rheon_core::{DeviceBuffer, Frozen, Landed, Pins, Result};
 
 /// The end of a link that sends requests.
 pub trait Requests: Send + Sync {
@@ -73,5 +75,80 @@ impl<R: Requests + ?Sized> Requests for Arc<R> {
 
     fn stop(&self) -> Result<()> {
         (**self).stop()
+    }
+}
+
+/// Write access to a backend's buffer.
+pub type Writer<B> = <<B as rheon_core::Backend>::Buffer as DeviceBuffer>::Writer;
+
+/// The bytes of a request whose reply lands, of its reply, and of a value of the reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lengths {
+    /// The request's.
+    pub request: usize,
+    /// Its reply's.
+    pub reply: usize,
+    /// A value's of the reply, which the place counts in.
+    pub value: usize,
+}
+
+/// A request on its way whose reply lands, and where it lands: what [`Lands::submit_landing`] gives.
+pub type Sending<B, L> = (<L as Lands<B>>::Landing, Landed<B, <L as Lands<B>>::Hold>);
+
+/// The end of a link that asks, whose replies can land in pinned memory of `B`'s, its arena, where the device reads them.
+pub trait Lands<B: Pins>: Requests {
+    /// A request on its way whose reply lands in the arena: its ticket, its reply's length, and where to say where it landed.
+    type Landing: Send + 'static;
+    /// Keeps a reply where it landed while a clone lives: kept by the batch that reads it.
+    type Hold: Clone + Send + Sync + 'static;
+
+    /// Whether a request and its reply of `lengths` could land, room aside.
+    fn fits(&self, lengths: Lengths) -> bool;
+
+    /// Sends a request tagged `tag` whose reply is to land in the arena, by `until` if given: `pack` writes the request's bytes where
+    /// they are sent from. Returns it, and what a placed combine reads once the reply is in. `None`, sending nothing, if the request
+    /// or its reply doesn't fit, or the arena or the memory requests are sent from has no room: the caller copies instead.
+    fn submit_landing(
+        &self,
+        tag: u64,
+        lengths: Lengths,
+        pack: impl FnOnce(&mut [u8]) -> Result<()>,
+        until: Option<Instant>,
+    ) -> Result<Option<Sending<B, Self>>>;
+
+    /// Waits for `landing`'s reply by `until` if given, checks it, keeps it where it landed and says where, then lets what reads it
+    /// go on. Fails, and fails what reads it, if the reply isn't the length asked for, didn't land in the arena, or is a failure;
+    /// the request isn't sent again.
+    fn wait_landed(&self, landing: Self::Landing, until: Option<Instant>) -> Result<()>;
+}
+
+/// The end of a link that serves, whose requests land in pinned memory of `B`'s, where the device can read them.
+pub trait ServesInPlace<B: Pins>: Serves {
+    /// Bytes `range` of `request` where they landed, as a buffer that only reads them, which keeps them there as long as it, or
+    /// work recorded on it, lives, also once the request is answered; `None` if they didn't land in pinned memory, or don't start and
+    /// end on whole words.
+    fn in_place(&self, request: &Self::Request, range: Range<usize>) -> Option<Frozen<B::Buffer>>;
+}
+
+impl<B: Pins, R: Lands<B> + ?Sized> Lands<B> for Arc<R> {
+    type Landing = R::Landing;
+    type Hold = R::Hold;
+
+    fn fits(&self, lengths: Lengths) -> bool {
+        (**self).fits(lengths)
+    }
+
+    fn submit_landing(
+        &self,
+        tag: u64,
+        lengths: Lengths,
+        pack: impl FnOnce(&mut [u8]) -> Result<()>,
+        until: Option<Instant>,
+    ) -> Result<Option<Sending<B, Self>>> {
+        (**self).submit_landing(tag, lengths, pack, until)
+    }
+
+    fn wait_landed(&self, landing: Self::Landing, until: Option<Instant>) -> Result<()> {
+        (**self).wait_landed(landing, until)
     }
 }

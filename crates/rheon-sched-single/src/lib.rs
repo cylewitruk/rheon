@@ -229,6 +229,11 @@ where
         &self.model
     }
 
+    /// The passes that rewrite its steps.
+    pub const fn passes(&self) -> &P {
+        &self.passes
+    }
+
     /// The tokens read so far: those of a point that waits to be gone back to, if one does.
     pub fn tokens(&self) -> &[u32] {
         self.pending

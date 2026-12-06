@@ -78,16 +78,12 @@ use queue::{Kept, Leases, Step};
 use ready::Ready;
 #[cfg(feature = "base")]
 use rheon_core::CacheRows;
-#[cfg(all(test, feature = "base"))]
-use rheon_core::DType;
-use rheon_core::{BatchId, Error, Frozen, Result, TensorDesc, TensorView, backend};
+use rheon_core::{BatchId, DType, Error, Frozen, Pins, Result, TensorDesc, TensorView, backend};
 use rheon_queue::{access, freed::Freed};
 
 pub use awake::Awake;
 #[cfg(feature = "base")]
 pub use base::{Format, Matrix, Stored};
-#[cfg(feature = "moe")]
-pub use moe::Placed;
 pub use queue::{Queue, Ran, host_time};
 pub use rheon_core::host::{Completion, Signal};
 
@@ -276,6 +272,54 @@ fn buffer<const N: usize>(backend: &Backend, dtype: DType, shape: [usize; N]) ->
 /// submitted work.
 #[derive(Debug)]
 pub struct Buffer(Arc<Allocation>);
+
+/// A buffer of memory of its own, pinned for another device's driver: [`Pins`]' memory on Metal.
+#[derive(Clone, Debug)]
+pub struct Pinning {
+    #[cfg_attr(
+        not(feature = "moe"),
+        allow(dead_code, reason = "read whole by the placed combine")
+    )]
+    buffer: Arc<Buffer>,
+    pin: Pinned,
+}
+
+impl Pinning {
+    /// The whole buffer, for work that reads it as another device left it.
+    #[cfg(feature = "moe")]
+    fn whole(&self) -> &Buffer {
+        &self.buffer
+    }
+}
+
+// SAFETY: a pinned buffer is zeroed shared storage of its own, which stays where it is while the pin lives (`Pinned`); parts are
+// exactly their bytes of it; and the backend touches it only through parts, or when work recorded on the whole buffer runs.
+unsafe impl Pins for Backend {
+    type Pinned = Pinning;
+
+    fn pinned(&self, len: usize) -> Result<Pinning> {
+        let words = len.div_ceil(WORD).max(1);
+        let buffer = backend::Backend::alloc(self, &TensorDesc::new(DType::U32, [words]))?;
+        let pin = buffer.pin()?;
+        Ok(Pinning {
+            buffer: Arc::new(buffer),
+            pin,
+        })
+    }
+
+    fn bytes(pinned: &Pinning) -> (std::ptr::NonNull<u8>, usize) {
+        pinned.pin.bytes()
+    }
+
+    unsafe fn part(
+        pinned: &Pinning,
+        range: std::ops::Range<usize>,
+        owner: impl Send + Sync + 'static,
+    ) -> Result<Buffer> {
+        // SAFETY: forwarded caller contract.
+        unsafe { pinned.pin.part(range, Some(Arc::new(owner))) }
+    }
+}
 
 impl Buffer {
     /// The contents, once no submitted work writes them.

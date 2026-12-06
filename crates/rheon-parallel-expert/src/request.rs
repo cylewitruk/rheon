@@ -65,9 +65,32 @@ pub fn pack(
     picks: &[(PickId, u16)],
     x: &[u8],
 ) -> Option<Vec<u8>> {
+    let mut bytes = vec![0; packed_len(arithmetic, picks.len(), x.len())?];
+    pack_into(&mut bytes, layer, arithmetic, rows, picks, x)?;
+    Some(bytes)
+}
+
+/// The bytes of a request of `picks` picks on `x` bytes of rows.
+pub fn packed_len(arithmetic: &RecordArithmetic, picks: usize, x: usize) -> Option<usize> {
+    let (_, at) = offsets(arithmetic.choices().len(), picks)?;
+    at.checked_add(x)
+}
+
+/// As [`pack`], into `bytes`, which must be as long as [`packed_len`] says.
+pub fn pack_into(
+    bytes: &mut [u8],
+    layer: u16,
+    arithmetic: &RecordArithmetic,
+    rows: usize,
+    picks: &[(PickId, u16)],
+    x: &[u8],
+) -> Option<()> {
     let choices = arithmetic.choices();
     let (listed, at) = offsets(choices.len(), picks.len())?;
-    let mut bytes = vec![0; at.checked_add(x.len())?];
+    if bytes.len() != at.checked_add(x.len())? {
+        return None;
+    }
+    bytes[..at].fill(0);
     bytes[0..2].copy_from_slice(&layer.to_le_bytes());
     bytes[2..6].copy_from_slice(&u32::try_from(rows).ok()?.to_le_bytes());
     bytes[6..10].copy_from_slice(&u32::try_from(picks.len()).ok()?.to_le_bytes());
@@ -81,7 +104,7 @@ pub fn pack(
         to[4..].copy_from_slice(&expert.to_le_bytes());
     }
     bytes[at..].copy_from_slice(x);
-    Some(bytes)
+    Some(())
 }
 
 /// The request in `bytes`, if it is one.

@@ -3,7 +3,10 @@
 use std::{
     ops::Range,
     ptr, slice,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -33,6 +36,8 @@ struct Memory {
     ready: Arc<Ready>,
     /// Whether it is among those.
     is_ready: AtomicBool,
+    /// Pins for another device that live: while there are any, the memory is the other device's beyond the parts cut of it.
+    pinned: AtomicUsize,
 }
 
 impl Memory {
@@ -61,6 +66,7 @@ impl Memory {
             freed: Arc::clone(&backend.freed),
             ready: Arc::clone(&backend.ready),
             is_ready: AtomicBool::default(),
+            pinned: AtomicUsize::default(),
         })
     }
 
@@ -90,6 +96,17 @@ pub struct Allocation {
     start: usize,
     /// Bytes asked for. There may be more; see [`padded`](Self::padded).
     len: usize,
+    /// Kept as long as the allocation: for a part of pinned memory, what keeps another device from writing it.
+    owner: Option<Owner>,
+}
+
+/// What an allocation keeps as long as it lives.
+struct Owner(#[expect(dead_code, reason = "only kept")] Arc<dyn Send + Sync>);
+
+impl std::fmt::Debug for Owner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Owner")
+    }
 }
 
 impl Allocation {
@@ -120,6 +137,7 @@ impl Allocation {
             memory: Arc::new(memory),
             start: 0,
             len,
+            owner: None,
         })
     }
 
@@ -129,14 +147,15 @@ impl Allocation {
             return None;
         }
         let start = self.start + self.len;
-        // Metal's empty buffers have a word.
-        (self.len > 0 && len > 0).then_some(())?;
+        // Metal's empty buffers have a word; pinned memory is the other device's beyond its parts.
+        (self.len > 0 && len > 0 && !self.lent()).then_some(())?;
         self.memory.reach.add_after(start, len)?;
         Some(Self {
             id: access::unique_id(),
             memory: Arc::clone(&self.memory),
             start,
             len,
+            owner: None,
         })
     }
 
@@ -145,6 +164,10 @@ impl Allocation {
     pub fn joined(before: Option<&Self>, last: &Self, bytes: usize) -> Option<Self> {
         let whole = bytes == last.len;
         if bytes > last.len || (!whole && !bytes.is_multiple_of(WORD)) || bytes == 0 {
+            return None;
+        }
+        // Nor with a part another device lent, whose owner the joined allocation wouldn't keep.
+        if last.lent() || before.is_some_and(Self::lent) {
             return None;
         }
         let start = match before {
@@ -158,6 +181,7 @@ impl Allocation {
             memory: Arc::clone(&last.memory),
             start,
             len,
+            owner: None,
         };
         joined.memory.reach.add(joined.end());
         Some(joined)
@@ -174,6 +198,7 @@ impl Allocation {
             memory: Arc::clone(&self.memory),
             start: self.start + range.start,
             len: range.len(),
+            owner: None,
         };
         part.memory.reach.add(part.end());
         Some(part)
@@ -253,11 +278,19 @@ impl Allocation {
                 "only a buffer with a memory of its own is pinned".into(),
             ));
         }
+        self.memory.pinned.fetch_add(1, Ordering::AcqRel);
         Ok(Pinned {
             base: self.contents(),
             len: self.memory.raw.0.length(),
             allocation: Arc::clone(self),
+            _pin: Arc::new(Pin(Arc::clone(&self.memory))),
         })
+    }
+
+    /// Whether another device may use the memory beyond these bytes: it is pinned, or these are a part of it that another device
+    /// lent.
+    fn lent(&self) -> bool {
+        self.owner.is_some() || self.memory.pinned.load(Ordering::Acquire) > 0
     }
 
     fn contents(&self) -> ptr::NonNull<u8> {
@@ -512,6 +545,18 @@ pub struct Pinned {
     base: ptr::NonNull<u8>,
     len: usize,
     allocation: Arc<Allocation>,
+    /// Counted among the memory's pins while a clone lives.
+    _pin: Arc<Pin>,
+}
+
+/// A pin of a memory, counted while it lives.
+#[derive(Debug)]
+struct Pin(Arc<Memory>);
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        self.0.pinned.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Pinned {
@@ -520,22 +565,27 @@ impl Pinned {
         (self.base, self.len)
     }
 
-    /// Bytes `range` of the pinned buffer, as a buffer of their own: for work on what another device writes there, or reads from
-    /// there. The range starts and ends on whole words. rheon orders work on the part like work on other buffers, but not with work on
-    /// the pinned buffer, other parts, or what the other device does.
+    /// Bytes `range` of the pinned buffer, as a buffer of their own, which keeps `owner` as long as it or work on it lives: for work
+    /// on what another device writes there, or reads from there. The range starts and ends on whole words. rheon orders work on the
+    /// part like work on other buffers, but not with work on the pinned buffer, other parts, or what the other device does.
     ///
     /// # Safety
     ///
     /// The caller owns the bytes for what is done with the part, until that work has completed: nothing else writes them meanwhile,
     /// and nothing else reads them while the work writes them. That holds even if the pinned buffer was frozen.
-    pub unsafe fn part(&self, range: Range<usize>) -> Result<crate::Buffer> {
+    pub unsafe fn part(
+        &self,
+        range: Range<usize>,
+        owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<crate::Buffer> {
         let part = self.allocation.part(range.clone());
-        let part = part.ok_or_else(|| {
+        let mut part = part.ok_or_else(|| {
             Error::Shape(format!(
                 "bytes {range:?} of a pinned buffer of {}",
                 self.len
             ))
         })?;
+        part.owner = owner.map(Owner);
         Ok(crate::Buffer(Arc::new(part)))
     }
 }

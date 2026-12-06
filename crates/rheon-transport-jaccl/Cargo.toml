@@ -16,6 +16,7 @@ rheon-transport.workspace = true
 fake = ["jaccl-rs/fake"]
 
 [dev-dependencies]
+rheon-backend-cpu.workspace = true
 rheon-transport-jaccl = { path = ".", features = ["fake"] }
 
 [lints]

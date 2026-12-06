@@ -17,7 +17,7 @@ What runs today, the latest numbers, and what is being worked on. The [roadmap](
 | Capability | State |
 | ---- | ---- |
 | Experts read from disk on demand, with rules of what to keep and guesses ahead | Built; guesses on one host or two, each model's router ranking as its route does |
-| Two hosts: a routing rank and a serving rank, experts split by a placement | Built, over Thunderbolt; more ranks emulated in tests |
+| Two hosts: a routing rank and a serving rank, experts split by a placement | Built, over Thunderbolt, decoded rows' replies landing where the GPU reads them; more ranks emulated in tests |
 | The model's own guesses (an extra layer), checked in the step | Built, for GLM-5 and Qwen4 |
 | From text to text: prompt, choosing a token, stopping | Not yet: engines take and give token ids |
 | Composed models, memory budgets, a typestate builder | In part: ready-made engines (`rheon::ready`) stand in for the builder |
@@ -56,7 +56,7 @@ tokens and more) haven't been measured.
 | | What |
 | ---- | ---- |
 | [Guessing ahead](plans/07-guessing-ahead.md) | Built and measured on GLM-5.3; next: loading what the guesses name sooner, and enabling the existing device decision in the plain scheduler |
-| [From the trial into rheon](plans/23-from-the-trial.md) | Ready-made engines give the trial program's tokens at its speed; the first step after a prompt costs one cold round (about 60 to 240 ms more than the next); next: the split without copies |
+| [From the trial into rheon](plans/23-from-the-trial.md) | Done: ready-made engines give the trial program's tokens at its speed, the small channel between hosts without copies ([measured](plans/03-expert-parallel.md#measured-the-split-without-copies-on-two-hosts)); the first step after a prompt costs one cold round (about 60 to 240 ms more than the next) |
 | [Qwen4](plans/28-qwen4.md) | Runs on its real checkpoint; next: tiled products for prompt speed, and a comparison with llama.cpp |
 | [Qwen3.5 with experts](plans/24-qwen35.md) | Runs made-up on the CPU and Metal; next: the real 35B, and the comparison with MLX on the same files |
 | [CUDA](plans/25-cuda.md) | Written and tested on the CPU's terms; its 87 device tests wait for a GPU |

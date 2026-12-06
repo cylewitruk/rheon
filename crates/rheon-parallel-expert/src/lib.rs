@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod hello;
+mod landing;
 mod marks;
 mod pass;
 mod placement;
@@ -15,8 +16,9 @@ mod serve;
 pub use hello::{
     Answers, ExpertTensors, FromCatalog, MatrixTensors, agree, ask, described, hear, tell,
 };
+pub use landing::{Copied, Exchange, Landing, Never, Reads};
 pub use marks::{Mark, Marks};
 pub use pass::{ExpertParallel, Lowerer};
 pub use placement::Placement;
-pub use request::{Asked, needed, pack, unpack};
-pub use serve::{serve, serve_with};
+pub use request::{Asked, needed, pack, pack_into, packed_len, unpack};
+pub use serve::{serve, serve_by, serve_in_place, serve_with};

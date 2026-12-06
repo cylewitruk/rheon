@@ -575,6 +575,7 @@ name = "rheon-arch-glm5"
 version = "0.1.0"
 dependencies = [
  "half",
+ "jaccl-rs",
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
@@ -982,6 +983,7 @@ name = "rheon-transport-jaccl"
 version = "0.1.0"
 dependencies = [
  "jaccl-rs",
+ "rheon-backend-cpu",
  "rheon-core",
  "rheon-transport",
  "rheon-transport-jaccl",

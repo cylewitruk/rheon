@@ -122,7 +122,13 @@ chunks and a follow-up; late replies are waited for, and a failed reply fails th
 
 **Step 3, part one, built.** `rheon-transport-jaccl` on jaccl-rs 0.3.0, with a copy each way
 ([plan 3](03-expert-parallel.md#on-two-hosts-plan-23-step-3)). On both hosts with the control's settings: the control's 128 tokens in
-every run, at 145.1 and 146.8 ms a token against the trial's 141.3 and 144.7 on the same evening. Next: part two, without copies.
+every run, at 145.1 and 146.8 ms a token against the trial's 141.3 and 144.7 on the same evening.
+
+**Step 3, part two, built:** the small channel without copies, as the trial does it but for two things: the helper's replies stay
+copied until jaccl-rs says how a GPU may borrow registered memory, and replies of two small slots go copied on the large channel, where
+the trial copied them out of the small one's slots ([plan 3](03-expert-parallel.md#measured-the-split-without-copies-on-two-hosts)).
+On both hosts, the same tokens at 106.7 to 108.7 ms a token against 107.5 to 109.4 copied; every exchange that fits a slot lands.
+With it, the trial's parts are all in rheon.
 
 **Step 4, the design.** Two parts, each switched on by itself.
 

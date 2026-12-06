@@ -10,7 +10,7 @@ use rheon_experts_ssd::Disks;
 use rheon_layers_moe::{Pick, Score};
 use rheon_parallel_expert::Placement;
 use rheon_predict::{Far, Gate, Lookahead};
-use rheon_transport_jaccl::Slots;
+use rheon_transport_jaccl::{RdmaLink, Slots, Zero};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -19,6 +19,8 @@ pub type Store<X> = OnDemand<Backend, Disks<X>, Faded>;
 
 /// A guesser of experts, if guesses are asked for.
 pub type Guesser<X> = Option<Arc<Lookahead<Backend, Store<X>>>>;
+/// A link to the other host, its small channel without copies.
+pub type Link = rheon_transport_jaccl::Link<RdmaLink, Zero<Backend, RdmaLink>>;
 
 /// How the engine reads and picks.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -97,6 +99,31 @@ impl LinkSettings {
             large: self.large_frames,
             small: self.small_frames,
         }
+    }
+
+    /// What a link is made of, on `backend`.
+    pub const fn linking<'a>(&self, backend: &'a Arc<Backend>) -> Linking<'a> {
+        Linking {
+            slots: self.slots(),
+            backend,
+        }
+    }
+}
+
+/// What a link to the other host is made of: its slots, and the backend whose memory its small channel's messages land in.
+#[derive(Clone, Copy, Debug)]
+pub struct Linking<'a> {
+    /// The channels' slots.
+    pub slots: Slots,
+    /// The backend.
+    pub backend: &'a Arc<Backend>,
+}
+
+impl Linking<'_> {
+    /// The link over Thunderbolt RDMA, as JACCL's environment says, its small channel without copies; `asks` says whether this end
+    /// sends requests.
+    pub fn connect(self, asks: bool) -> Result<Link> {
+        Link::connect_zero_copy(self.slots, asks, self.backend)
     }
 }
 

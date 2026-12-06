@@ -4,7 +4,8 @@
 //! expert stores are generic parameters, never trait objects. [`EngineApi`] is the one object-safe trait, so a
 //! `rheon-dyn` adapter can box any engine without changing this crate.
 
-#![forbid(unsafe_code)]
+// Only to declare what lends memory to another device (`pins`); there is no `unsafe` block.
+#![deny(unsafe_code)]
 
 pub mod arch;
 pub mod arithmetic;
@@ -19,6 +20,11 @@ pub mod host;
 pub mod ir;
 pub mod lower;
 pub mod ops;
+#[allow(
+    unsafe_code,
+    reason = "declares an `unsafe` trait and an `unsafe` method; nothing here is `unsafe` code"
+)]
+pub mod pins;
 pub mod quant;
 pub mod records;
 pub mod sequence;
@@ -36,6 +42,7 @@ pub use engine::{EngineApi, TokenId, token_ids};
 pub use error::{Error, Result};
 pub use experts::{ExpertKey, ExpertStore, Fill, Guesses, Lease, Priority, Slot, SlotStatus};
 pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing};
+pub use pins::{Landed, Pins};
 pub use quant::{Dense, DenseLayout, DenseMatrix, HostMatrix, Layout, QuantFormat};
 pub use records::{
     Activations, Expert, ExpertCatalog, ExpertLayout, ExpertParams, Experts, LayerExperts,
