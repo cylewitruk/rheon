@@ -26,7 +26,7 @@ residual = ["base", "dep:rheon-layers-residual", "rheon-backend-cpu?/residual", 
 settings = ["dep:rheon-settings"]
 safetensors = ["dep:rheon-weights-safetensors"]
 # Ready-made engines, for any architecture, backend, store and link.
-ready = ["plan", "moe", "dep:rheon-sched-single", "dep:rheon-parallel-expert", "dep:rheon-transport"]
+ready = ["plan", "moe", "dep:rheon-sched-single", "dep:rheon-sample", "dep:rheon-parallel-expert", "dep:rheon-transport"]
 # What ready-made engines on Metal share: experts read from disk, settings, the link between hosts.
 ready-metal = [
     "ready",
@@ -43,6 +43,8 @@ ready-glm5 = ["ready-metal", "glm5", "quant-mlx", "dep:rheon-experts-ssd", "dep:
 # Qwen4 on Metal, its experts and n-gram tables read from disk, alone or on two hosts over Thunderbolt.
 ready-qwen4 = ["ready-metal", "qwen4", "quant-mlx", "dep:rheon-experts-ssd", "dep:rheon-predict"]
 states = ["base", "dep:rheon-states"]
+# Text in, text out: tokenizers, chat formats, the chooser and the conversation runner, with each enabled family's format.
+chat = ["dep:rheon-chat", "dep:rheon-sample", "dep:rheon-tokens", "rheon-arch-glm5?/chat", "rheon-arch-qwen4?/chat"]
 ssm = ["base", "dep:rheon-layers-ssm", "rheon-backend-cpu?/ssm", "rheon-backend-metal?/ssm"]
 
 [dependencies]
@@ -67,6 +69,9 @@ rheon-mixers = { workspace = true, optional = true }
 rheon-settings = { workspace = true, optional = true }
 rheon-states = { workspace = true, optional = true }
 rheon-sched-single = { workspace = true, optional = true }
+rheon-sample = { workspace = true, optional = true }
+rheon-chat = { workspace = true, optional = true }
+rheon-tokens = { workspace = true, optional = true }
 rheon-parallel-expert = { workspace = true, optional = true }
 rheon-transport = { workspace = true, optional = true }
 rheon-transport-jaccl = { workspace = true, optional = true }

@@ -24,49 +24,53 @@ use rheon_core::{
     Architecture, Backend, Drive, Error, ExpertCatalog, ExpertStore, Experts, Guesses, Queue,
     ReadBack, Result, SequenceState, lower::Lower,
 };
-use rheon_layers_base::BestTokens;
+use rheon_layers_base::{BestTokens, ChoosingOn, OnHost};
 use rheon_layers_moe::{MoeCombine, RunsExperts};
 use rheon_parallel_expert::{
     Answers, Copied, Exchange, ExpertParallel, ExpertTensors, Marks, Placement, Reads,
 };
 use rheon_plan::{Pass, Takes};
+use rheon_sample::{Chooser, Limit, TokenEngine};
 use rheon_sched_single::{Engine, Held, Settings};
 use rheon_transport::{Requests, Serves};
 
 /// How long stopping waits for the links to be let go of.
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// The engine of a rank that routes, with its experts split by a placement, its replies coming back as `M` says.
-pub type Split<B, A, L, S, G, M = Copied> = Engine<
+/// The engine of a rank that routes, with its experts split by a placement, its replies coming back as `M` says, choosing by slot
+/// `C`.
+pub type Split<B, A, L, S, G, M = Copied, C = OnHost> = Engine<
     B,
     A,
     ExpertParallel<B, <A as Architecture<B>>::Experts, Arc<L>, Arc<S>, G, M>,
     <B as Backend>::Queue,
+    (),
+    C,
 >;
 
 /// The rank that routes: its engine, the links to the others, and where the exchanges spend their time.
-pub struct Routing<B, A, L, S, G, M = Copied>
+pub struct Routing<B, A, L, S, G, M = Copied, C = OnHost>
 where
     B: Backend,
     A: Drive<B>,
     L: Requests,
     M: Exchange<B, Arc<L>>,
 {
-    engine: Split<B, A, L, S, G, M>,
+    engine: Split<B, A, L, S, G, M, C>,
     links: BTreeMap<u16, Arc<L>>,
     marks: Arc<Marks>,
 }
 
 /// Puts the rank that routes together: splits `model`'s experts by `placement` over `links`, this rank's from `store`, telling
-/// `guesses` what each layer asked for and saw; makes the engine; then tells each other rank the placement. If one can't be told, the
-/// caller stops them all ([`give_up`]).
+/// `guesses` what each layer asked for and saw; makes the engine, choosing on the host; then tells each other rank the placement. If
+/// one can't be told, the caller stops them all ([`give_up`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the parts of a rank, until the builder"
 )]
 pub fn routing<B, A, L, S, G, M>(
     backend: Arc<B>,
-    (model, config, state): (A, A::Config, A::State),
+    model: (A, A::Config, A::State),
     queue: B::Queue,
     placement: Placement,
     links: BTreeMap<u16, Arc<L>>,
@@ -84,6 +88,30 @@ where
     M: Exchange<B, Arc<L>>,
     <A::Experts as Experts>::By: RunsExperts<B, A::Experts>,
 {
+    let parts = (placement, links, store, guesses);
+    routing_on(backend, model, queue, parts, settings, OnHost)
+}
+
+/// As [`routing`], the engine choosing by slot `on`.
+pub fn routing_on<B, A, L, S, G, M, C>(
+    backend: Arc<B>,
+    (model, config, state): (A, A::Config, A::State),
+    queue: B::Queue,
+    (placement, links, store, guesses): (Placement, BTreeMap<u16, Arc<L>>, Arc<S>, G),
+    settings: Settings,
+    on: C,
+) -> Result<Routing<B, A, L, S, G, M, C>>
+where
+    B: Backend + BestTokens + ReadBack + MoeCombine,
+    C: ChoosingOn<B>,
+    A: Drive<B>,
+    <A::State as SequenceState>::Checkpoint: Clone,
+    L: Requests + 'static,
+    S: ExpertStore<B> + 'static,
+    G: Guesses + 'static,
+    M: Exchange<B, Arc<L>>,
+    <A::Experts as Experts>::By: RunsExperts<B, A::Experts>,
+{
     let told = placement.clone();
     let pass = ExpertParallel::<B, A::Experts, _, _, (), M>::exchanging(
         Arc::clone(&backend),
@@ -93,7 +121,8 @@ where
     )
     .guessing(guesses);
     let marks = pass.marks();
-    let engine = Engine::new(backend, model, config, state, queue, pass, settings, ());
+    let engine = Engine::new(backend, model, config, state, queue, pass, settings, ())
+        .map(|engine| engine.choosing(on));
     let tell = engine.and_then(|engine| {
         let told = links
             .values()
@@ -145,7 +174,7 @@ fn close_when_free<L>(mut link: Arc<L>, close: impl Fn(L) -> Result<()>) -> Resu
     }
 }
 
-impl<B, A, L, S, G, M> Routing<B, A, L, S, G, M>
+impl<B, A, L, S, G, M, C> Routing<B, A, L, S, G, M, C>
 where
     B: Backend,
     A: Drive<B>,
@@ -153,7 +182,7 @@ where
     M: Exchange<B, Arc<L>>,
 {
     /// The engine.
-    pub const fn engine(&mut self) -> &mut Split<B, A, L, S, G, M> {
+    pub const fn engine(&mut self) -> &mut Split<B, A, L, S, G, M, C> {
         &mut self.engine
     }
 
@@ -272,9 +301,9 @@ pub struct Decoded {
 /// Rounds that warm up before a run is timed.
 const WARM: usize = 8;
 
-/// Reads `tokens` and decodes `new` more, or until the reply ends, timing each call.
+/// Reads `tokens` and decodes `new` more, greedily, or until the reply ends, timing each call.
 pub fn decode<B, A, P, Q>(
-    engine: &mut Engine<B, A, P, Q>,
+    engine: &mut Engine<B, A, P, Q, (), impl ChoosingOn<B>>,
     tokens: &[u32],
     new: usize,
 ) -> Result<Decoded>
@@ -286,14 +315,33 @@ where
     for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
     Q: Queue<B>,
 {
-    decode_marked(engine, tokens, new, || {})
+    decode_with(engine, tokens, new, &Chooser::greedy())
+}
+
+/// As [`decode`], choosing with `chooser`.
+pub fn decode_with<B, A, P, Q>(
+    engine: &mut Engine<B, A, P, Q, (), impl ChoosingOn<B>>,
+    tokens: &[u32],
+    new: usize,
+    chooser: &Chooser,
+) -> Result<Decoded>
+where
+    B: Backend + BestTokens + ReadBack,
+    A: Drive<B>,
+    <A::State as SequenceState>::Checkpoint: Clone,
+    P: Pass<B>,
+    for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
+    Q: Queue<B>,
+{
+    decode_marked(engine, tokens, new, chooser, || {})
 }
 
 /// The same, calling `decoding` once the prompt is read: to mark where decoding starts.
 pub fn decode_marked<B, A, P, Q>(
-    engine: &mut Engine<B, A, P, Q>,
+    engine: &mut Engine<B, A, P, Q, (), impl ChoosingOn<B>>,
     tokens: &[u32],
     new: usize,
+    chooser: &Chooser,
     decoding: impl FnOnce(),
 ) -> Result<Decoded>
 where
@@ -305,16 +353,17 @@ where
     Q: Queue<B>,
 {
     let begun = Instant::now();
-    let read = engine.read(tokens)?;
+    let read = TokenEngine::read(engine, tokens, chooser, &Limit::None)?;
     let prompt_s = begun.elapsed().as_secs_f64();
     decoding();
     // Each call's time, and whether it ran a round (a pick that was held needs none).
     let (mut ids, mut calls, mut checked, mut right) = (Vec::new(), Vec::new(), 0, 0);
     for _ in 0..new {
         let round = matches!(engine.held(), Held::Returned(_));
-        let guess = engine.guess().filter(|_| round);
+        // A guess is checked only with a chooser that allows it.
+        let guess = engine.guess().filter(|_| round && chooser.guesses());
         let begun = Instant::now();
-        let pick = engine.decode()?;
+        let pick = TokenEngine::decode(engine, chooser, &Limit::None)?.token;
         calls.push((round, begun.elapsed().as_secs_f64() * 1e3));
         checked += usize::from(guess.is_some());
         right += usize::from(guess.is_some() && guess == Some(pick));

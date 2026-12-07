@@ -1,7 +1,7 @@
 //! Expert parallelism: ranks run the experts that the placement gives them, and the rank that routes asks the others for theirs.
 //!
 //! [`ExpertParallel`] is a plan pass. It splits each layer of experts into this rank's part and a request to each other rank that runs
-//! some of them, and combines the replies in the route's order. [`serve`] is the loop of a rank that answers them. See plan 3.
+//! some of them, and combines the replies in the route's order. [`serve`] is the loop of a rank that answers them.
 
 #![forbid(unsafe_code)]
 

@@ -506,6 +506,8 @@ pub enum Family {
     Residual,
     /// Work that nobody needs.
     Awake,
+    /// rheon's choices of picks.
+    Choose,
     /// rheon's recurrences.
     #[cfg_attr(not(feature = "ssm"), allow(dead_code))]
     Ssm,
@@ -524,6 +526,7 @@ impl Family {
             | Self::Attend
             | Self::Residual
             | Self::Awake
+            | Self::Choose
             | Self::Fused
             | Self::Ssm => &[],
             Self::Softmax => &["defines.h", "utils.h", "softmax.h"],
@@ -567,6 +570,7 @@ impl Family {
             Self::Moe => own!("moe"),
             Self::Residual => own!("residual"),
             Self::Awake => own!("awake"),
+            Self::Choose => own!("choose"),
             Self::Fused => own!("fused"),
             Self::Ssm => own!("ssm"),
             Self::Attn => own!("attn"),
@@ -598,6 +602,7 @@ impl Family {
             | Self::Attend
             | Self::Residual
             | Self::Elementwise
+            | Self::Choose
             | Self::Ssm => true,
             Self::Ffn | Self::Awake => false,
         }

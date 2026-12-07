@@ -1,0 +1,24 @@
+[package]
+name = "rheon-serve"
+description = "An OpenAI-compatible HTTP server for rheon's engines: Chat Completions, Models and health over one engine thread."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+rheon-chat.workspace = true
+rheon-sample.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+async-openai = { version = "0.43.0", default-features = false, features = ["chat-completion", "model"] }
+rheon-chat = { workspace = true, features = ["made"] }
+rheon-core.workspace = true
+tokio = { version = "1.48", features = ["time"] }
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

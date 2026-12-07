@@ -36,8 +36,14 @@ pub use rheon_core::*;
 
 #[cfg(feature = "ready")]
 pub mod ready;
+#[cfg(feature = "chat")]
+pub use rheon_chat as chat;
+#[cfg(any(feature = "chat", feature = "ready"))]
+pub use rheon_sample as sample;
 #[cfg(feature = "ready")]
 pub use rheon_sched_single as sched_single;
+#[cfg(feature = "chat")]
+pub use rheon_tokens as tokens;
 #[cfg(feature = "ready-metal")]
 pub use rheon_transport_jaccl as transport_jaccl;
 #[cfg(feature = "safetensors")]

@@ -1,0 +1,18 @@
+[package]
+name = "rheon-sample"
+description = "Choosing a reply's tokens for rheon: greedy or sampled, with penalties, limits and log probabilities."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rand_philox = { version = "0.2.2", default-features = false }
+rheon-core.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+rand_philox = { version = "0.2.2", default-features = false }
+
+[lints]
+workspace = true

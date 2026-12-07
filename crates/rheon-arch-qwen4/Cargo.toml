@@ -6,7 +6,14 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+chat = ["dep:regex", "dep:rheon-chat", "dep:rheon-tokens", "dep:serde_json"]
+
 [dependencies]
+regex = { version = "1", optional = true }
+serde_json = { workspace = true, optional = true }
+rheon-chat = { workspace = true, optional = true }
+rheon-tokens = { workspace = true, optional = true }
 rheon-arch-qwen35.workspace = true
 rheon-core.workspace = true
 rheon-decoder.workspace = true
@@ -27,13 +34,19 @@ rheon-decoder = { workspace = true, features = ["tables-on-disk"] }
 rheon-experts-ssd.workspace = true
 
 [dev-dependencies]
+rheon-tokens.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "ffn", "moe", "residual", "ssm"] }
 rheon-parallel-expert.workspace = true
 rheon-predict.workspace = true
+rheon-sample.workspace = true
 rheon-sched-single.workspace = true
 rheon-transport-inproc.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
+
+[[test]]
+name = "chat"
+required-features = ["chat"]
 
 [lints]
 workspace = true

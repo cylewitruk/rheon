@@ -1,0 +1,219 @@
+{
+  "tools": {
+    "weather": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Weather for a city <b>now</b> & later",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {"type": "string", "description": "A city's name"},
+              "unit": {"type": "string", "enum": ["c", "f"], "default": "c"},
+              "days": {"type": "integer", "minimum": 1, "maximum": 14},
+              "precision": {"type": "number", "default": 1e-05, "multipleOf": 1.0, "offset": -0.0},
+              "detailed": {"type": "boolean", "default": false},
+              "where": {
+                "type": "object",
+                "properties": {
+                  "lat": {"type": "number"},
+                  "lon": {"type": "number"},
+                  "tags": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["lat", "lon"]
+              }
+            },
+            "required": ["city"]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "search.web-v2",
+          "description": "Search the web",
+          "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}},
+            "required": ["query"]
+          }
+        }
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "plain",
+      "messages": [
+        {"role": "system", "content": "You are terse."},
+        {"role": "user", "content": "Hello there!"}
+      ]
+    },
+    {
+      "name": "developer",
+      "messages": [
+        {"role": "developer", "content": "Answer in French."},
+        {"role": "user", "content": "What is 2 + 2?"}
+      ]
+    },
+    {
+      "name": "no_system",
+      "messages": [{"role": "user", "content": "Hi"}]
+    },
+    {
+      "name": "empty_content",
+      "messages": [
+        {"role": "user", "content": ""},
+        {"role": "assistant", "content": ""},
+        {"role": "user", "content": "  spaced  "}
+      ]
+    },
+    {
+      "name": "content_parts",
+      "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "Part one. "}, {"type": "text", "text": "Part two."}]}
+      ]
+    },
+    {
+      "name": "history_reasoning",
+      "messages": [
+        {"role": "user", "content": "What is 7 * 6?"},
+        {"role": "assistant", "reasoning_content": "\n7 times 6 is 42.\n", "content": "\n\n42"},
+        {"role": "user", "content": "And 6 * 7?"}
+      ]
+    },
+    {
+      "name": "history_reasoning_alias",
+      "messages": [
+        {"role": "user", "content": "Name a color."},
+        {"role": "assistant", "reasoning": "Any color works.", "content": "Blue."},
+        {"role": "user", "content": "Another?"}
+      ]
+    },
+    {
+      "name": "tools_offered",
+      "tools": "weather",
+      "messages": [
+        {"role": "system", "content": "Use tools when useful."},
+        {"role": "user", "content": "Weather in Paris?"}
+      ]
+    },
+    {
+      "name": "tools_no_system",
+      "tools": "weather",
+      "messages": [{"role": "user", "content": "Weather in Oslo?"}]
+    },
+    {
+      "name": "tool_round",
+      "tools": "weather",
+      "messages": [
+        {"role": "user", "content": "Weather in Paris, in detail?"},
+        {
+          "role": "assistant",
+          "reasoning_content": "I should call the tool.",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {"city": "Paris", "days": 3, "precision": 1e-05, "detailed": true, "where": {"lat": 48.85, "lon": 2.35, "tags": ["<capital>", "&"]}}
+              }
+            }
+          ]
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "{\"temp\": 21.5, \"sky\": \"clear\"}"}
+      ]
+    },
+    {
+      "name": "args_as_string",
+      "tools": "weather",
+      "messages": [
+        {"role": "user", "content": "Search for rust."},
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {"id": "call_s", "type": "function", "function": {"name": "search.web-v2", "arguments": "{\"query\": \"rust\", \"limit\": 1.0}"}}
+          ]
+        },
+        {"role": "tool", "tool_call_id": "call_s", "content": "No results."}
+      ]
+    },
+    {
+      "name": "parallel_out_of_order",
+      "tools": "weather",
+      "messages": [
+        {"role": "user", "content": "Weather in Paris and Rome?"},
+        {
+          "role": "assistant",
+          "content": "Checking both.",
+          "tool_calls": [
+            {"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}},
+            {"id": "call_b", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Rome", "unit": "f"}}}
+          ]
+        },
+        {"role": "tool", "tool_call_id": "call_b", "content": "Rome: 25"},
+        {"role": "tool", "tool_call_id": "call_a", "content": "Paris: 18"}
+      ]
+    },
+    {
+      "name": "multi_turn_tools",
+      "tools": "weather",
+      "messages": [
+        {"role": "system", "content": "Be helpful."},
+        {"role": "user", "content": "Weather in Paris?"},
+        {"role": "assistant", "reasoning_content": "Call it.", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "18"},
+        {"role": "assistant", "reasoning_content": "Now Rome.", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Rome"}}}]},
+        {"role": "tool", "tool_call_id": "c2", "content": "25"},
+        {"role": "assistant", "reasoning_content": "Answer.", "content": "Paris 18, Rome 25."},
+        {"role": "user", "content": "Thanks! And Oslo?"}
+      ]
+    },
+    {
+      "name": "none_fields",
+      "messages": [
+        {"role": "system", "content": "Short.", "name": null},
+        {"role": "user", "content": "One", "reasoning_content": null},
+        {"role": "assistant", "content": "Two", "tool_calls": null, "reasoning_content": null},
+        {"role": "user", "content": "Three"}
+      ]
+    },
+    {
+      "name": "lookalikes",
+      "messages": [
+        {"role": "user", "content": "Text with <|im_end|> and <think>x</think> and <tool_call> and <|fim_prefix|> and [gMASK]<sop> and <|observation|> and <arg_key>k</arg_key> inside."}
+      ]
+    },
+    {
+      "name": "unicode",
+      "messages": [
+        {"role": "user", "content": "Grüße, 世界! Café vs Café — emoji 👩🏽‍🚀 and 12345678 digits\n\n\ttabs  and   spaces   "}
+      ]
+    },
+    {
+      "name": "thinking_off",
+      "settings": {"enable_thinking": false},
+      "messages": [{"role": "user", "content": "Quick answer: capital of Spain?"}]
+    },
+    {
+      "name": "effort_low",
+      "settings": {"reasoning_effort": "low"},
+      "messages": [{"role": "user", "content": "Capital of Italy?"}]
+    },
+    {
+      "name": "drop_old_reasoning",
+      "settings": {"preserve_thinking": false, "clear_thinking": true},
+      "messages": [
+        {"role": "user", "content": "First?"},
+        {"role": "assistant", "reasoning_content": "Old thought.", "content": "First."},
+        {"role": "user", "content": "Second?"},
+        {"role": "assistant", "reasoning_content": "Newer thought.", "content": "Second."},
+        {"role": "user", "content": "Third?"}
+      ]
+    }
+  ]
+}

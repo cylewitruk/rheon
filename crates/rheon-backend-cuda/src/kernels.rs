@@ -22,6 +22,7 @@ use crate::{
 /// The kernels' sources, compiled together.
 const SOURCES: &[&str] = &[
     include_str!("../kernels/base.cu"),
+    include_str!("../kernels/choose.cu"),
     include_str!("../kernels/affine.cu"),
     include_str!("../kernels/ssm.cu"),
     include_str!("../kernels/attn.cu"),
@@ -152,7 +153,6 @@ impl Launch {
         })
     }
 
-    #[cfg(feature = "ssm")]
     /// A launch of `blocks` blocks of `threads` threads.
     pub fn blocks(
         device: &Arc<Device>,

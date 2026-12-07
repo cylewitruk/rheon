@@ -1,6 +1,6 @@
 //! Gated streams: Qwen4's hyper-connections. A mixer is three launches: the norm, then `down` and `inject`, then `up` with the gate
-//! and the mean. Plan 28 measured a launch less (each threadgroup of `down` norming its rows itself) and a single launch (a
-//! threadgroup per tile of channels computing all of the low-rank values itself); both were slower in every case.
+//! and the mean. A launch less (each threadgroup of `down` norming its rows itself) and a single launch (a threadgroup per tile
+//! of channels computing all of the low-rank values itself) were measured too; both were slower in every case.
 
 use rheon_core::{
     Batch as _, DeviceBuffer as _, Error, Result, TensorDesc, backend::Backend as _, ir::Mix,

@@ -6,7 +6,13 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+chat = ["dep:rheon-chat", "dep:rheon-tokens", "dep:serde_json"]
+
 [dependencies]
+rheon-tokens = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+rheon-chat = { workspace = true, optional = true }
 rheon-core.workspace = true
 rheon-layers-attn.workspace = true
 rheon-layers-base.workspace = true
@@ -18,12 +24,14 @@ rheon-states.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
+rheon-tokens.workspace = true
 half.workspace = true
 jaccl-rs.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["attn", "ffn", "moe", "quant-mlx", "residual", "ssm"] }
 rheon-experts.workspace = true
 rheon-parallel-expert.workspace = true
 rheon-predict.workspace = true
+rheon-sample.workspace = true
 rheon-quant-mlx.workspace = true
 rheon-sched-single.workspace = true
 rheon-transport.workspace = true
@@ -31,6 +39,10 @@ rheon-transport-inproc.workspace = true
 rheon-transport-jaccl = { path = "../rheon-transport-jaccl", features = ["fake"] }
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
+
+[[test]]
+name = "chat"
+required-features = ["chat"]
 
 [lints]
 workspace = true

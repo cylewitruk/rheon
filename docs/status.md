@@ -3,7 +3,7 @@
 What runs today, the latest numbers, and what is being worked on. The [roadmap](roadmap.md) says what comes next and why; the
 [design](design/overview.md) says how rheon is built. A change that finishes, starts, drops or measures something updates this page.
 
-*Last checked: 2026-12-06.*
+*Last checked: 2026-12-07.*
 
 ## What runs
 
@@ -19,7 +19,7 @@ What runs today, the latest numbers, and what is being worked on. The [roadmap](
 | Experts read from disk on demand, with rules of what to keep and guesses ahead | Built; guesses on one host or two, each model's router ranking as its route does |
 | Two hosts: a routing rank and a serving rank, experts split by a placement | Built, over Thunderbolt, decoded rows' replies landing where the GPU reads them; more ranks emulated in tests |
 | The model's own guesses (an extra layer), checked in the step | Built, for GLM-5 and Qwen4 |
-| From text to text: prompt, choosing a token, stopping | Not yet: engines take and give token ids |
+| From text to text: prompt, choosing a token, stopping | Built ([plan 29](plans/29-text.md), steps 1 to 7): the authors' encodings and readers for GLM-5.3-Flash, Qwen3.5 and Qwen4, greedy or sampled choosing with penalties and tool-choice limits, and a conversation runner; GLM-5.3-Flash and Qwen4 run conversations on their real checkpoints (`examples/chat`). Steps 1 to 8: sampled and penalized picks chosen on the device on Metal, the host's picks (CUDA's kernel not run on a GPU yet) |
 | Composed models, memory budgets, a typestate builder | In part: ready-made engines (`rheon::ready`) stand in for the builder |
 
 ## Latest numbers
@@ -51,6 +51,10 @@ and summing order aren't the host's). On one host with `bf16` read from disk, gu
 token), as the store already holds 97% of what is asked for, so its tuning leaves it off. Against the authors' code, Qwen4 cut to four layers gives the same greedy picks as transformers. Long contexts (8k
 tokens and more) haven't been measured.
 
+Sampled by the checkpoint's settings on one host, 4 bits held, 160 tokens: 23.9 to 25.6 ms a token choosing on the device, against
+28.5 to 29.2 with the host choosing and 37.3 to 42.5 with the host sorting the whole row as before; the same ids
+([plan 29](plans/29-text.md#where-it-stands)).
+
 ## In progress and next
 
 | | What |
@@ -61,7 +65,9 @@ tokens and more) haven't been measured.
 | [Qwen3.5 with experts](plans/24-qwen35.md) | Runs made-up on the CPU and Metal; next: the real 35B, and the comparison with MLX on the same files |
 | [Aligned reads and contiguous copies](plans/32-aligned-reads.md) | Built and measured: the store's recording and a replay on the real store; aligned reads, 24% off the mean wait in the replay and 15% more tokens a second on two Apple silicon hosts, on there and off on Linux until a Linux host measures them; composed sources (`store.sources`) and origins; the `migrate` tool (contiguous experts, optionally a whole model folder; checksums opt-in, several threads: 164 GiB in under 2 minutes). With contiguous copies on both hosts, decode was 2% faster than with the routing host's plain folder (95.3 against 97.2 ms a token, before and after), so they stay opt-in; reading whole records was slower and is off unless set |
 | [CUDA](plans/25-cuda.md) | Written and tested on the CPU's terms; its 87 device tests wait for a GPU |
-| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits) |
+| [Text in, text out](plans/29-text.md) | Done (steps 1 to 8) |
+| [An OpenAI-compatible server](plans/30-server.md) | Step 1: Chat Completions whole, models, health, refusals and the queue, on a made-up model; next: streaming |
+| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [agent benchmarks](plans/31-agent-benchmarks.md); [loaded picks first](plans/33-loaded-picks-first.md), an experiment |
 
 ## Waiting for decisions
 

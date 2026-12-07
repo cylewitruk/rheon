@@ -1,0 +1,28 @@
+[package]
+name = "rheon-chat"
+description = "Chat formats for rheon: conversations to a model's ids, its replies back to content, reasoning and tool calls."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64 = { version = "0.22.1", optional = true }
+jiff = "0.2.46"
+minijinja = { version = "3.1.0", features = ["builtins", "loop_controls", "preserve_order", "serde", "adjacent_loop_items"] }
+minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
+rheon-core.workspace = true
+rheon-sample.workspace = true
+rheon-tokens.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+
+[features]
+# A made-up format and a scripted engine, for tests of what runs conversations.
+made = ["dep:base64"]
+
+[dev-dependencies]
+base64 = "0.22.1"
+rheon-chat = { path = ".", features = ["made"] }
+
+[lints]
+workspace = true

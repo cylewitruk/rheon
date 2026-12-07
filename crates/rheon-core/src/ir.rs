@@ -192,6 +192,8 @@ pub enum Block {
     Head,
     /// Each row's best token from its scores, on the device ([`best_token`](crate::best_token)).
     Best,
+    /// The last row's pick from its scores, chosen on the device with the step's chooser: the id, then a status.
+    Choose,
 }
 
 impl Block {
@@ -220,6 +222,7 @@ impl Block {
             Self::LastRows => "last-rows",
             Self::Head => "head",
             Self::Best => "best",
+            Self::Choose => "choose",
         }
     }
 
@@ -240,7 +243,7 @@ impl Block {
             | Self::LastRows
             | Self::Head => (vec![Activation], vec![Activation]),
             Self::Add => (vec![Activation, Activation], vec![Activation]),
-            Self::Best => (vec![Activation], vec![Tokens]),
+            Self::Best | Self::Choose => (vec![Activation], vec![Tokens]),
             Self::TokenStreams { .. } | Self::DraftInput { decided: false } => {
                 (vec![Activation, Tokens], vec![Activation])
             }

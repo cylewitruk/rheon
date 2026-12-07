@@ -4,7 +4,7 @@ use std::{env, error::Error, fs, path::PathBuf, sync::Arc, time::Instant};
 
 use rheon::{
     Backend, Drive, Queue, ReadBack, SequenceState, TensorSource,
-    base::BestTokens,
+    base::{BestTokens, ChoosingOn},
     experts_store::Recording,
     lower::Lower,
     plan::{Pass, Takes},
@@ -13,6 +13,7 @@ use rheon::{
         glm5_flash::{self, Folder},
     },
     safetensors::Checkpoint,
+    sample::Chooser,
     sched_single::Engine,
     transport_jaccl::Counts,
 };
@@ -173,8 +174,8 @@ fn migrating<T: TensorSource>(
 /// Reads `tokens` and decodes `new` more, or until the reply ends; prints the tokens, the prompt's time, the rounds and the model's
 /// guesses checked and right, and the time a token after the first eight rounds that compute, over the tokens they made. Marks where
 /// decoding starts in `recording`, if the store records.
-fn run<B, A, P, Q>(
-    engine: &mut Engine<B, A, P, Q>,
+fn run<B, A, P, Q, C>(
+    engine: &mut Engine<B, A, P, Q, (), C>,
     tokens: &[u32],
     new: usize,
     recording: Option<Arc<Recording>>,
@@ -186,13 +187,14 @@ where
     P: Pass<B>,
     for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
     Q: Queue<B>,
+    C: ChoosingOn<B>,
 {
     let decoding = || {
         if let Some(recording) = recording {
             recording.mark("decoding");
         }
     };
-    let done = ready::decode_marked(engine, tokens, new, decoding)?;
+    let done = ready::decode_marked(engine, tokens, new, &Chooser::greedy(), decoding)?;
     println!(
         "{}",
         json!({"engine": true, "prompt": tokens.len(), "reused": done.reused, "read": done.read, "prompt_s": done.prompt_s,

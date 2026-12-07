@@ -1,4 +1,4 @@
-# The mixer of a sublayer of gated streams on Metal, at the sizes of plan 28's open checkpoint.
+# The mixer of a sublayer of gated streams on Metal, at the sizes of Qwen4's open checkpoint.
 #
 #     cargo build --release --manifest-path bench/Cargo.toml
 #     cargo run --release -p rheon-bench -- run bench/mix.toml --to <folder>
