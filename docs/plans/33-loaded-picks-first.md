@@ -1,65 +1,81 @@
 # Loaded picks first
 
 A rank's experts for one layer run as one group: `moe_experts` waits for every lease before the first product. When one expert is still
-being read, the others' picks wait with it, and the GPU does nothing. This plan runs the picks whose experts are loaded first, while the
-rest are read, then the rest, with each pick's bytes unchanged. It is an experiment: off by default, and kept only if two hosts decode
-faster with it.
+being read, this request runs no expert product until it is in. This plan runs the picks whose experts are loaded first, while the rest
+are read, then the rest, with each pick's bytes unchanged. It is an experiment: off by default, and on in the preset only if two hosts
+decode faster with it.
 
 ## Where the time goes today
 
 | Rank | What runs while a layer's reads are outstanding |
 | ---- | ---- |
 | The routing rank | The shared expert, placed before `MoeLocal` ([plan 3](03-expert-parallel.md)), and the peers' requests |
-| A serving rank | Nothing: `answer` commits one batch that waits for all of its request's leases |
+| A serving rank | No expert product: `answer` commits one batch whose products wait for all of its request's leases |
 
 The split can win at most the loaded group's GPU time, and only for requests that have both kinds of pick. For a decoded row that time
-is mostly reading weights: about 14 MB a record ([plan 20](20-experts-on-the-gpu.md#metals-loading-queue)), so a few records come to the
-order of 0.1 ms. This is an estimate, not a measurement. Plan 20's synthetic chain, with a 2.4 ms sleep standing in for each load, took
-13 to 17% less time when it started the experts it had. Part of that came from not waiting for the route on the host, which a serving
-rank doesn't do anyway. Real reads and whole-model decode haven't been measured.
+is mostly reading weights. A record is about 14 MB ([plan 20](20-experts-on-the-gpu.md#metals-loading-queue)), and at the memory's
+peak speed that [plan 19](19-metal-launches.md) calculates with, two records take about 0.1 ms: an ideal, not a measurement. Plan 20's synthetic
+chain, with a 2.4 ms sleep for each layer with a miss, took 13 to 17% less time when it started the experts it had; that comparison
+also handled routes on the device, and doesn't separate the two. What the split itself does to two-host decode with real reads is
+unmeasured; the decode it is compared with is ([status](../status.md)).
 
 ## The change
 
-**One split, from one snapshot.** Once `needed` has asked the store for every expert of the call, each lease is *ready* if its load has
-succeeded (`loaded().poll()`, as `counted` reads it), and *waiting* otherwise; a failed load waits, so its error comes back as today.
-A load that ends after the snapshot is in the waiting group, and its wait is already satisfied.
+**One classification, after the store has answered.** Once `needed` has the leases of every expert of the call, after its retry when
+guesses pin the room, each lease is *ready* if its load has succeeded (`loaded().poll()`), and *waiting* otherwise. A failed load
+waits, so its error comes back as today. The marks count from the same classification. A waiting load may have ended by the time the
+queue worker reaches its wait; then that wait cuts nothing.
 
-**Two groups, put back in order.** If both groups have picks, each runs as its own `RunsExperts::experts` call into rows of its own:
-the ready group first, then the waiting one, whose waits cover only its own leases. The queue worker commits what comes before a wait
-while it waits, so the ready group runs during the reads without any change to the worker. `CopyRows::copy_rows` then copies each
-expert's run of rows, in expert order, into the call's output. If either group is empty, it is one call, as today.
+**Two calls, put back in order.** Whole `ExpertRows` move to one group or the other, once. If both groups have picks, each runs as
+its own `RunsExperts::experts` call into rows of its own: the ready group first, then the waiting one, whose waits cover only its own
+leases. One `CopyRows::copy_rows` then copies each expert's run of rows, in the original expert order, into the call's output. Both
+calls and the copy are one `batch.atomically`, so an error while recording any of them leaves nothing of the others behind. Each call
+retains its own leases until the batch ends, as today. If either group is empty, it is one call, as today.
 
-**One function, both ranks.** It sits next to `RunsExperts` in `rheon-layers-moe`, for backends with `MoeCombine + CopyRows`, and
-`MoeLocal` (`pass.rs`) and `answer` (`serve.rs`) call it. Nothing else changes: not the request or reply format, the combine, the
-store, or any model crate. The split happens before routing results are combined and doesn't depend on how the router scores or how a
-family combines, so it holds for any family's experts that run through `RunsExperts`.
+**What overlaps.** The queue worker commits what comes before a wait that hasn't succeeded, prepares what follows, and commits that once
+the wait succeeds. So the ready group can run during the reads with no change to the worker. Nothing guarantees it does: if every
+load has ended when the worker gets there, nothing is cut, and the split only costs its extra launches and copy.
 
-**Same bytes, or no split.** Which picks are ready depends on timing, so each pick's output must not depend on which other picks
-share its call. `Fused` arithmetic promises this already: "many rows at once are no different from each alone". For `Stored` and
-`Rounded` it is unproven. A backend says which arithmetic it splits, as `MoeRouted::takes` says which lists it runs. For the rest the
-function runs one group.
+**A slot, with its requirements as bounds.** The split is a type, `LoadedFirst`, in a slot of the expert-parallel pass and the
+serving loop; the default runs one call, as today, so backends without `CopyRows` and their entry points are unchanged.
+`LoadedFirst` requires the runner to be `ExactExperts`: its picks' bytes don't depend on the rows, picks and experts around them,
+which Metal's `picks_are_independent` already tests for stored and rounded weights, and which `Fused` arithmetic promises. Other
+runners, such as `ByParts`, don't compile with it (a compile-fail test). At build time it also needs `copies` for the rows' byte width,
+and runs one call where that fails. `MoeLocal` (`pass.rs`) and `answer` (`serve.rs`) call the slot.
 
-**A setting.** `engine.loaded_first`, off by default, in the ready-made settings, for both ranks.
+**Families.** Only routed experts that run through `RunsExperts` are touched. Plain families (Llama) and families without attention
+(Mamba) have no routed experts and see no change. Families with experts take it where their runner is exact: GLM-5 and Qwen's experts
+with the backend's own kernels (`Own`) do; an expert kind with a formula of its own runs `ByParts`, and runs one call. The router, the
+combine and a family's combine order don't change, so neither do their contracts.
+
+**A setting.** `engine.loaded_experts_first`, false by default in the shared settings, passed explicitly to the routing pass and to
+the serving loop. It covers decode and prompts alike.
 
 ## Order
 
 | | What | Shows |
 | ---- | ---- | ---- |
-| 1 | The split test on each backend's `moe_experts` | For each arithmetic, dense and affine, `f32` and `bf16`, one row and prompt rows (expert counts across the fused kernel's lane boundary): every split into two groups, put back with `copy_rows`, gives the bytes of one call. CPU everywhere; Metal on macOS; CUDA ignored without a device. Decides which arithmetic may split. If `Fused` fails on Metal, the plan stops here |
-| 2 | The function and the setting | A made-up GLM-5 on 2 and 3 emulated ranks with uneven budgets, with a reader that holds chosen loads until released, so that splits happen where the test says: logits bitwise equal with the setting on and off. Under arithmetic that doesn't split, one group |
-| 3 | What the marks count | Requests that split, and the ready group's share of their picks. Where the queue keeps command-buffer times, when the ready group's GPU work ended against when the last load did |
+| 1 | The split test, extending `picks_are_independent` and its CPU counterpart | Splits of whole experts, then put back with `copy_rows`, give each pick's raw bytes of one call, before the combine. Cases: interleaved unlike layouts, where taking out the middle expert joins two runs of alike matrices, or switches the inputs between taken and direct rows; 3, 4 and 5 picks per expert, across the fused kernel's lanes; repeated source rows; dense, stored, rounded and fused weights where each is supported, in `f32` and `bf16`. CPU and Metal; CUDA stays unqualified until it runs on a device. If `Fused` fails on Metal, the plan stops here |
+| 2 | `LoadedFirst`, the setting, and the failure tests | Unit tests: a waiting lease that has already failed, and one that fails later; a failure in the ready group's work; the call's output untouched after a failed load; one failed reply on a serving rank; slots reused afterwards. The compile-fail test. Then a made-up GLM-5 on 2 and 3 emulated ranks with uneven budgets, reading through the store's worker threads: chosen experts loaded beforehand, the misses held until the classification is seen, the groups asserted on each rank, and logits bitwise equal with the setting on and off |
+| 3 | What the marks count | Requests that split, and picks in each group, from the classification. For diagnostic runs, a queue that keeps command-buffer times: each batch's wait indices and GPU intervals against the last load's end, on the same host clock |
 | 4 | Measured on two hosts | See below |
 
 ## Measuring
 
-`rheon::ready::glm5_flash` on two Apple silicon hosts, real reads from each host's disks, decoding after a short and a long prompt.
-`loaded_first` off and on, runs alternating, with the same placement, store budgets, guesses and `host.awake`, as the
-[measuring skill](../../.agents/skills/bench-protocol/SKILL.md) says: ms per token, and the same tokens in every pair. Beside it,
-from the marks: how often requests split, the ready group's GPU time against the last load, and whether the routing rank's wait for
-each reply (`answer`) gets shorter. Only that last one turns a busier serving GPU into time a user sees.
+`rheon::ready::glm5_flash` on two Apple silicon hosts, real reads from each host's disks, as the
+[measuring skill](../../.agents/skills/bench-protocol/SKILL.md) says: the repetitions, the decode window, the cache state, the bytes
+read and the spread are recorded with the numbers.
 
-**Kept** if it is faster beyond the runs' spread with the same tokens; it is then on in the preset. Otherwise it stays off, and the
-numbers go into [experts](../design/experts.md#why-measured) either way.
+- **Whether it pays:** decode after a short and a long prompt, `loaded_experts_first` off and on, runs alternating, with the same
+  placement, store budgets, guesses and `host.awake`. Ms per token, and the same tokens in every pair.
+- **What it costs:** the same, with the store warm enough that every load has ended, forced to split: the extra launches, scratch
+  and copy alone.
+- **Where it comes from:** the setting on one rank at a time, and step 3's GPU intervals. The routing rank's wait for a reply alone
+  can't say: a faster reply may hide behind local work, and faster local work may reach the combine sooner with the same reply.
+- **Prompts:** one long prompt, off and on, so that turning it on for decode loses nothing there.
+
+If decode is faster beyond the spread, with the same tokens, and prompts lose nothing, the preset turns it on. Otherwise it stays
+off. The numbers go into [experts](../design/experts.md#why-measured) either way.
 
 ## Not in this plan
 
@@ -69,4 +85,3 @@ numbers go into [experts](../design/experts.md#why-measured) either way.
   across ranks. It gets a plan of its own if step 4 shows that loaded picks pay.
 - **More than two groups,** each started as its reads end. Only if step 4 shows a long tail after the ready group, weighed against
   the launches and commits each group adds.
-- **Prompts,** where expert work is larger and the split may pay more, measured once decode is.

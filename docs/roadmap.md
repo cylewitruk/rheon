@@ -109,5 +109,5 @@ Open risks: the effort of Metal kernels for every attention kind, and testing on
 | 31 a lossy cache format; 33 deeper pruning; 34 per layer; 35 mixed bits; 37 fewer experts per token | Planned (13) |
 | 40 training | Planned (14) |
 | 36, 39 | Research |
-| 38 loaded experts first | Not built: answers would depend on timing |
+| 38 preferring a loaded expert when routing | Not built: answers would depend on timing |
 | 32 trimming context | Not rheon's |
