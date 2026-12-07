@@ -651,6 +651,9 @@ dependencies = [
  "rheon-core",
  "rheon-experts",
  "rheon-weights-safetensors",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

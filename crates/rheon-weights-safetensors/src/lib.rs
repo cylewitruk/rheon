@@ -4,7 +4,7 @@
 //! shape and byte range within the data that follows, then the data, which the tensors cover without gaps or
 //! overlaps. [`Safetensors`] validates all of that once and hands out [`TensorView`]s borrowed from its storage;
 //! [`Checkpoint`] spans a model directory's shards. [`write`] produces the same format, for fixtures and
-//! repacked weights.
+//! repacked weights, and [`Streaming`] writes it in a given order, streaming the data.
 //!
 //! Reading copies the file and is safe. Mapping avoids the copy but is `unsafe`, because nothing stops another
 //! process from changing a mapped file. [`Places`] reads the headers alone, for readers that read the files themselves.
@@ -14,7 +14,7 @@ use std::{
     collections::{BTreeMap, HashMap, btree_map},
     fmt,
     fs::{self, File},
-    io::Read as _,
+    io::{self, Read as _},
     marker::PhantomData,
     ops::Range,
     path::{Component, Path},
@@ -259,6 +259,7 @@ struct ShardPlaces {
     len: u64,
     tensors: BTreeMap<String, Entry>,
     raw: BTreeMap<String, RawEntry>,
+    metadata: BTreeMap<String, String>,
 }
 
 /// Where one tensor is.
@@ -303,6 +304,17 @@ impl Places {
         &self.0.files
     }
 
+    /// Every tensor's name, and its shard of [`files`](Self::files).
+    pub fn tensors(&self) -> impl Iterator<Item = (&str, usize)> {
+        (self.0.shards.iter().enumerate()).flat_map(|(file, shard)| {
+            shard
+                .tensors
+                .keys()
+                .chain(shard.raw.keys())
+                .map(move |name| (name.as_str(), file))
+        })
+    }
+
     /// Where the tensor named `name` is, if present.
     pub fn get(&self, name: &str) -> Option<Place<'_>> {
         let file = *self.0.by_name.get(name)?;
@@ -313,6 +325,11 @@ impl Places {
             desc: &entry.desc,
             range,
         })
+    }
+
+    /// Shard `file`'s free-form metadata, of [`files`](Self::files).
+    pub fn metadata(&self, file: usize) -> Option<&BTreeMap<String, String>> {
+        self.0.shards.get(file).map(|shard| &shard.metadata)
     }
 
     /// Where the tensor named `name` is, if present and of a type that rheon has no [`DType`] for.
@@ -357,9 +374,21 @@ fn read_places(path: &Path) -> Result<Opened> {
     let parsed = usize::try_from(len)
         .map_err(|_| Error::InvalidConfig("safetensors file is too large".into()))
         .and_then(|len| parse_header(&bytes, len))
-        .and_then(|(header, data_start, data_len)| entries(header.tensors, data_start, data_len));
-    let (tensors, raw) = parsed.map_err(|e| in_file(path, e))?;
-    Ok(Opened(ShardPlaces { len, tensors, raw }, file))
+        .and_then(|(header, data_start, data_len)| {
+            let metadata = header.metadata;
+            entries(header.tensors, data_start, data_len)
+                .map(|(tensors, raw)| (tensors, raw, metadata))
+        });
+    let (tensors, raw, metadata) = parsed.map_err(|e| in_file(path, e))?;
+    Ok(Opened(
+        ShardPlaces {
+            len,
+            tensors,
+            raw,
+            metadata,
+        },
+        file,
+    ))
 }
 
 /// The shards of a model directory, their file names, and the shard of each tensor.
@@ -447,6 +476,58 @@ pub fn write<'a>(
 ) -> Result<Vec<u8>> {
     let mut tensors: Vec<(&str, TensorView<'_>)> = tensors.into_iter().collect();
     tensors.sort_by_key(|(name, view)| (Reverse(view.desc().dtype.size_bytes()), *name));
+    let mut end = 0;
+    let laid = (tensors.iter()).map(|(name, view)| {
+        let start = end;
+        end += view.bytes().len() as u64;
+        Laid::new(*name, view.desc(), start..end)
+    });
+    let mut out = header(laid, metadata, 8)?;
+    for (_, view) in &tensors {
+        out.extend_from_slice(view.bytes());
+    }
+    Ok(out)
+}
+
+/// A tensor laid out in a file's data: its name, element type and shape, and its bytes' range there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Laid {
+    /// Its name.
+    pub name: String,
+    /// Its element type, as the format names it: one of a [`DType`], or another the format sizes, such as `I64`.
+    pub dtype: String,
+    /// Its shape.
+    pub shape: Vec<usize>,
+    /// Its bytes, within the data.
+    pub range: Range<u64>,
+}
+
+impl Laid {
+    /// A tensor named `name` of `desc`, over `range`.
+    pub fn new(name: impl Into<String>, desc: &TensorDesc, range: Range<u64>) -> Self {
+        Self {
+            name: name.into(),
+            dtype: dtype_name(desc.dtype).to_owned(),
+            shape: desc.shape.clone(),
+            range,
+        }
+    }
+}
+
+/// A safetensors file's start: the header's 8-byte length and the header naming `tensors`, which must cover the data from
+/// its start without gaps, in order, and `metadata`; the header padded with spaces so that the data starts at a multiple of
+/// `align`, itself a multiple of 8. Fails on a repeated or reserved name, a gap or overlap, a tensor whose bytes don't match its
+/// type and shape, or a header larger than the format allows.
+pub fn header(
+    tensors: impl IntoIterator<Item = Laid>,
+    metadata: &BTreeMap<String, String>,
+    align: u64,
+) -> Result<Vec<u8>> {
+    if align == 0 || !align.is_multiple_of(8) {
+        return Err(Error::InvalidConfig(format!(
+            "data aligned to {align} bytes, not a multiple of 8"
+        )));
+    }
     let mut header = Map::new();
     if !metadata.is_empty() {
         let metadata = metadata
@@ -456,35 +537,127 @@ pub fn write<'a>(
         header.insert(METADATA_KEY.to_owned(), Value::Object(metadata));
     }
     let mut end = 0;
-    for (name, view) in &tensors {
-        let start = end;
-        end += view.bytes().len();
+    for Laid {
+        name,
+        dtype,
+        shape,
+        range,
+    } in tensors
+    {
+        if range.start != end {
+            return Err(Error::InvalidConfig(format!(
+                "{name} starts at {}, not at {end}",
+                range.start
+            )));
+        }
+        let len = range
+            .end
+            .checked_sub(range.start)
+            .and_then(|len| usize::try_from(len).ok());
+        let size = (parse_dtype(&dtype).map(DType::size_bytes))
+            .or_else(|| raw_size(&dtype))
+            .ok_or_else(|| Error::InvalidConfig(format!("{name} is of an unknown type {dtype}")))?;
+        let want = byte_len(size, &shape);
+        if len.is_none() || want != len {
+            return Err(Error::Shape(format!(
+                "{name} has {len:?} bytes, not {want:?} for {dtype} {shape:?}"
+            )));
+        }
+        end = range.end;
         let info = serde_json::json!({
-            "dtype": dtype_name(view.desc().dtype),
-            "shape": view.desc().shape,
-            "data_offsets": [start, end],
+            "dtype": dtype,
+            "shape": shape,
+            "data_offsets": [range.start, range.end],
         });
-        if *name == METADATA_KEY || header.insert((*name).to_owned(), info).is_some() {
+        if name == METADATA_KEY || header.contains_key(&name) {
             return Err(Error::InvalidConfig(format!(
                 "tensor name {name} is reserved or repeated"
             )));
         }
+        header.insert(name, info);
     }
     let mut header = Value::Object(header).to_string().into_bytes();
-    header.resize(header.len().next_multiple_of(8), b' ');
-    if header.len() > MAX_HEADER {
-        return Err(Error::InvalidConfig(format!(
-            "header would take {} bytes, more than the format's {MAX_HEADER}",
-            header.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(8 + header.len() + end);
+    let padded = (8 + header.len() as u64)
+        .checked_next_multiple_of(align)
+        .map(|end| end - 8)
+        .filter(|&padded| padded <= MAX_HEADER as u64)
+        .ok_or_else(|| too_large(header.len() as u64))?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "at most the format's limit"
+    )]
+    header.resize(padded as usize, b' ');
+    let mut out = Vec::with_capacity(8 + header.len());
     out.extend_from_slice(&(header.len() as u64).to_le_bytes());
     out.extend_from_slice(&header);
-    for (_, view) in &tensors {
-        out.extend_from_slice(view.bytes());
-    }
     Ok(out)
+}
+
+fn too_large(header: u64) -> Error {
+    Error::InvalidConfig(format!(
+        "header would take {header} bytes, more than the format's {MAX_HEADER}"
+    ))
+}
+
+/// Writes one safetensors file in order, streaming its data: the header first, then each tensor's bytes as given.
+pub struct Streaming<W> {
+    out: W,
+    /// Bytes of data written, and all of them.
+    written: u64,
+    end: u64,
+    /// Whether a write failed, leaving the file's length unknown.
+    failed: bool,
+}
+
+impl<W: io::Write> Streaming<W> {
+    /// Starts a file of `tensors` (as [`header`] takes them) on `out`, writing its header.
+    pub fn new(
+        mut out: W,
+        tensors: &[Laid],
+        metadata: &BTreeMap<String, String>,
+        align: u64,
+    ) -> Result<Self> {
+        let header = header(tensors.iter().cloned(), metadata, align)?;
+        out.write_all(&header)?;
+        Ok(Self {
+            out,
+            written: 0,
+            end: tensors.last().map_or(0, |last| last.range.end),
+            failed: false,
+        })
+    }
+
+    /// Writes the next bytes of the data. Once a write fails, every later one does, and so does [`finish`](Self::finish).
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.failed {
+            return Err(Error::Backend("an earlier write failed".into()));
+        }
+        let written = self.written + bytes.len() as u64;
+        if written > self.end {
+            return Err(Error::Shape(format!(
+                "{written} bytes of data, more than the {} the header names",
+                self.end
+            )));
+        }
+        if let Err(error) = self.out.write_all(bytes) {
+            self.failed = true;
+            return Err(error.into());
+        }
+        self.written = written;
+        Ok(())
+    }
+
+    /// Ends the file, once all of its data is written; the writer, flushed.
+    pub fn finish(mut self) -> Result<W> {
+        if self.failed || self.written != self.end {
+            return Err(Error::Shape(format!(
+                "{} bytes of data written, of {}",
+                self.written, self.end
+            )));
+        }
+        self.out.flush()?;
+        Ok(self.out)
+    }
 }
 
 /// A JSON object whose keys must not repeat; `serde_json` would keep only the last of them.
@@ -678,14 +851,7 @@ fn parse_entry(
     let Some(dtype) = parse_dtype(&info.dtype) else {
         let size = raw_size(&info.dtype)
             .ok_or_else(|| bad(format!("unsupported dtype {}", info.dtype)))?;
-        // A tensor with a dimension of none has no bytes, however large the others.
-        let bytes = if info.shape.contains(&0) {
-            Some(0)
-        } else {
-            info.shape
-                .iter()
-                .try_fold(size, |all, d| all.checked_mul(*d))
-        };
+        let bytes = byte_len(size, &info.shape);
         if bytes != Some(end - start) {
             return Err(bad(format!(
                 "{} bytes for {:?} of {}",
@@ -705,6 +871,15 @@ fn parse_entry(
         return Err(bad(format!("{} bytes for {desc:?}", end - start)));
     }
     Ok(Parsed::Tensor(Entry { desc, range }))
+}
+
+/// Bytes of a tensor of `shape` whose values take `size` bytes, if they can be counted. A tensor with a dimension of none has no
+/// bytes, however large the others.
+fn byte_len(size: usize, shape: &[usize]) -> Option<usize> {
+    if shape.contains(&0) {
+        return Some(0);
+    }
+    shape.iter().try_fold(size, |all, &n| all.checked_mul(n))
 }
 
 /// Bytes of a value of a safetensors type that rheon has no [`DType`] for, where the format says.

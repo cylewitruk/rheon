@@ -2,8 +2,9 @@
 
 use std::{
     collections::BTreeSet,
-    sync::mpsc::Receiver,
-    time::{Duration, Instant},
+    panic,
+    sync::{Mutex, PoisonError, mpsc::Receiver},
+    thread,
 };
 
 use rheon_core::{Backend, Completion as _, Lease, ReadBack, Result};
@@ -36,30 +37,50 @@ pub fn holds<B: ReadBack>(backend: &B, lease: &Lease<B>, reader: &impl Reader) -
     Ok(true)
 }
 
-/// Checks the loads `handed` brings, each once it has ended, with `holds`, until `done` says so and nothing more comes. A load that
-/// failed isn't checked.
+/// Checks the loads `handed` brings, each once it has ended, with `holds`, until the channel ends: when the store stops checking and
+/// what it handed is taken. A load that failed isn't checked.
 pub fn check<B: Backend>(
     handed: Receiver<(u64, Lease<B>)>,
-    holds: impl Fn(&Lease<B>) -> Result<bool>,
-    done: impl Fn() -> bool,
+    holds: impl Fn(&Lease<B>) -> Result<bool> + Sync,
 ) -> Result<Checked> {
-    let mut checked = Checked::default();
-    loop {
-        match handed.recv_timeout(Duration::from_millis(10)) {
-            Ok((load, lease)) => {
-                if lease.loaded().wait_host().is_ok() {
-                    if holds(&lease)? {
-                        checked.matched.insert(load);
-                    } else {
-                        checked.mismatched.insert(load);
+    // Enough threads that leases waiting to be checked don't fill the store.
+    let handed = Mutex::new(handed);
+    let checked = Mutex::new(Checked::default());
+    thread::scope(|scope| {
+        let threads: Vec<_> = (0..CHECKERS)
+            .map(|_| {
+                scope.spawn(|| -> Result<()> {
+                    loop {
+                        let next = handed.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                        let Ok((load, lease)) = next else {
+                            return Ok(());
+                        };
+                        if lease.loaded().wait_host().is_ok() {
+                            let held = holds(&lease)?;
+                            drop(lease);
+                            let mut checked =
+                                checked.lock().unwrap_or_else(PoisonError::into_inner);
+                            if held {
+                                checked.matched.insert(load);
+                            } else {
+                                checked.mismatched.insert(load);
+                            }
+                        }
                     }
-                }
-            }
-            Err(_) if done() => return Ok(checked),
-            Err(_) => {}
-        }
-    }
+                })
+            })
+            .collect();
+        threads.into_iter().try_for_each(|thread| {
+            thread
+                .join()
+                .unwrap_or_else(|panic| panic::resume_unwind(panic))
+        })
+    })?;
+    Ok(checked.into_inner().unwrap_or_else(PoisonError::into_inner))
 }
+
+/// Threads that check.
+const CHECKERS: usize = 4;
 
 /// Whether `checked` covers what `lines` say was loaded, exactly: every load that succeeded was checked and held what it should, and
 /// at least one was. The reason if not.
@@ -91,31 +112,4 @@ pub fn verdict(checked: &Checked, lines: &[Line]) -> std::result::Result<usize, 
         ));
     }
     Ok(loaded.len())
-}
-
-/// Waits until every load that `lines` say was committed to has ended, or `patience` runs out.
-pub fn settled(lines: impl Fn() -> Vec<Line>, patience: Duration) -> bool {
-    let until = Instant::now() + patience;
-    loop {
-        let lines = lines();
-        let committed: BTreeSet<u64> = (lines.iter())
-            .filter_map(|line| match line.event {
-                Event::Committed { load } => Some(load),
-                _ => None,
-            })
-            .collect();
-        let ended: BTreeSet<u64> = (lines.iter())
-            .filter_map(|line| match line.event {
-                Event::Ended { load, .. } => Some(load),
-                _ => None,
-            })
-            .collect();
-        if committed.is_subset(&ended) {
-            return true;
-        }
-        if Instant::now() > until {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }

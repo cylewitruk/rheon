@@ -30,7 +30,7 @@ Greedy decoding on two Apple silicon hosts (64 and 48 GB) linked by Thunderbolt.
 
 | Engine and workload | Decode |
 | ---- | ---- |
-| `rheon::ready::glm5_flash`, a 283-token prompt, 128 tokens, guesses on | 109.0 to 109.1 ms a token (about 9.2 tokens a second), 54 of 73 guesses right; the reference's tokens |
+| `rheon::ready::glm5_flash`, a 283-token prompt, 128 tokens, guesses on | 109.0 to 109.1 ms a token (about 9.2 tokens a second), 54 of 73 guesses right; the reference's tokens. With aligned reads, a median of 98.3 ms (10.2 tokens a second) against 112.8 in the same alternating runs ([plan 32](plans/32-aligned-reads.md#measured-aligned-reads-in-the-engine)) |
 | The trial program it replaced, 24 prompts of 26 to 2,277 tokens, all capabilities on against all off | 104.3 ± 6.1 against 219.3 ± 8.4 ms a token (2.1 times) |
 
 On the 48 GB host alone, every expert from its disks, the same prompt, 128 tokens, its own guesser of tokens off: 271 to 295 ms a token
@@ -59,8 +59,9 @@ tokens and more) haven't been measured.
 | [From the trial into rheon](plans/23-from-the-trial.md) | Done: ready-made engines give the trial program's tokens at its speed, the small channel between hosts without copies ([measured](plans/03-expert-parallel.md#measured-the-split-without-copies-on-two-hosts)); the first step after a prompt costs one cold round (about 60 to 240 ms more than the next) |
 | [Qwen4](plans/28-qwen4.md) | Runs on its real checkpoint; next: tiled products for prompt speed, and a comparison with llama.cpp |
 | [Qwen3.5 with experts](plans/24-qwen35.md) | Runs made-up on the CPU and Metal; next: the real 35B, and the comparison with MLX on the same files |
+| [Aligned reads and contiguous copies](plans/32-aligned-reads.md) | Built and measured: the store's recording and a replay on the real store; aligned reads, 24% off the mean wait in the replay and 15% more tokens a second on two Apple silicon hosts, on there and off on Linux until a Linux host measures them; composed sources (`store.sources`) and origins; the `migrate` tool (contiguous experts, optionally a whole model folder; checksums opt-in, several threads: 164 GiB in under 2 minutes). With contiguous copies on both hosts, decode was 2% faster than with the routing host's plain folder (95.3 against 97.2 ms a token, before and after), so they stay opt-in; reading whole records was slower and is off unless set |
 | [CUDA](plans/25-cuda.md) | Written and tested on the CPU's terms; its 87 device tests wait for a GPU |
-| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [aligned expert reads and contiguous copies](plans/32-aligned-reads.md): step 1 built, the store's recording and a replay on the real store, which reproduces live waits within 1.5 points and 8% on the mean |
+| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits) |
 
 ## Waiting for decisions
 

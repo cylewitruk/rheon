@@ -22,8 +22,11 @@ use rheon_core::{
     ExpertStore as _, Layered, Priority, Result, TensorSource, TensorView,
     ir::{Scored, StepShape},
 };
-use rheon_experts::Stacked;
-use rheon_experts_ssd::{Disks, Reading};
+use rheon_experts::{Recording, Stacked, Stacks};
+use rheon_experts_ssd::{
+    Reading, Reads,
+    contiguous::{self, Manifest, Progress},
+};
 use rheon_layers_moe::{Best, Lists, OfScores, Packed, Softmax};
 use rheon_parallel_expert::{FromCatalog, Landing, Marks, Placement};
 use rheon_predict::{Accuracy, Gate};
@@ -35,7 +38,7 @@ use serde::{Deserialize, Serialize};
 
 pub use super::metal::{
     EngineSettings, GuessRows, GuessSettings, HostSettings, Link, LinkSettings, Linking,
-    StoreSettings,
+    MigrateSettings, StoreSettings,
 };
 use super::{
     Routing, Split, give_up,
@@ -88,6 +91,8 @@ pub struct Settings {
     pub placement: PlacementSettings,
     /// The host.
     pub host: HostSettings,
+    /// A migration of the model's folder.
+    pub migrate: MigrateSettings,
 }
 
 /// How the model runs.
@@ -167,8 +172,20 @@ struct Host<'a, T> {
     tensors: Tensors<'a, T>,
     catalog: Arc<ExpertCatalog<Experts>>,
     store: Arc<Store>,
-    /// Last, so that it saves what the rest let go of.
-    _saved: Option<metal::Saved>,
+    /// Last, so that if it isn't saved before, it saves what the rest let go of.
+    saved: Option<metal::Saved>,
+}
+
+impl<T> Host<'_, T> {
+    /// Saves the store's recording, if it records.
+    fn save(&self) -> Result<()> {
+        self.saved.as_ref().map_or(Ok(()), metal::Saved::save)
+    }
+
+    /// The store's recording, if it records.
+    fn recording(&self) -> Option<Arc<Recording>> {
+        self.store.recording().cloned()
+    }
 }
 
 /// A folder's model settings, read once.
@@ -283,6 +300,85 @@ impl<S: TensorSource> TensorSource for Embedding<S> {
     }
 }
 
+/// The model's tensors as the engines read them: the quantized folder's experts, if given, then the checkpoint's.
+fn tensors_of<'a, T>(folder: &Folder<'a, T>) -> Tensors<'a, T> {
+    Layered(
+        Stacked {
+            source: folder.experts.map(|(_, tensors)| tensors),
+            stacks: mlx_stacks(),
+        },
+        Stacked {
+            source: folder.tensors,
+            stacks: stacks(),
+        },
+    )
+}
+
+/// Migrates the experts that `folder`'s model reads from disk, as this host's store reads them, to `dest` as `settings.migrate`
+/// says ([plan 32](../../../../docs/plans/32-aligned-reads.md#migrating)). `progress` hears where it is. With `weights`, refused for
+/// experts in a folder of their own, or stacked: the destination can't yet say how its experts are quantized.
+///
+/// The catalog is built from this folder alone, so the folder must describe every expert, as a whole checkpoint does; a folder
+/// holding only some, as a routing rank's may, would need the peer's descriptions, which only come over the link.
+pub fn migrate<T: TensorSource>(
+    folder: &Folder<'_, T>,
+    settings: &Settings,
+    dest: &Path,
+    progress: Option<fn(Progress)>,
+) -> Result<Manifest> {
+    if settings.migrate.weights && folder.experts.is_some() {
+        return Err(Error::InvalidConfig(
+            "experts in a folder of their own can't yet be migrated with the model's other weights"
+                .into(),
+        ));
+    }
+    let (catalog, dir, stacks) = local_catalog(folder, &every_expert(folder, settings)?)?;
+    let catalog = Arc::new(catalog);
+    let writing = settings.migrate.writing(&catalog, &stacks, progress)?;
+    contiguous::write(&catalog, dir, &stacks, dest, &writing)
+}
+
+/// `settings`, cataloging every expert `folder`'s checkpoint holds: the layer that guesses' too, where it has one, whether or not
+/// the engine guesses.
+fn every_expert<T>(folder: &Folder<'_, T>, settings: &Settings) -> Result<Settings> {
+    let (read, _, _) = config(folder.dir, settings)?;
+    let mut every = settings.clone();
+    every.model.guessing = !read.guesses.is_empty();
+    Ok(every)
+}
+
+/// Reads everything of the contiguous copy at `dest` of `folder`'s experts, and the files they were copied from, against its
+/// manifest.
+pub fn verify_experts<T: TensorSource>(
+    folder: &Folder<'_, T>,
+    settings: &Settings,
+    dest: &Path,
+) -> Result<Manifest> {
+    let (catalog, dir, stacks) = local_catalog(folder, &every_expert(folder, settings)?)?;
+    let verify = if settings.migrate.weights {
+        contiguous::verify_model
+    } else {
+        contiguous::verify
+    };
+    verify(dest, &Arc::new(catalog), dir, &stacks)
+}
+
+/// The catalog of the experts `folder` holds, as this host's store reads them, with no peer's descriptions: the folder they are
+/// read from, and the stacks their names resolve through.
+fn local_catalog<'a, T: TensorSource>(
+    folder: &Folder<'a, T>,
+    settings: &Settings,
+) -> Result<(ExpertCatalog<Experts>, &'a Path, Stacks)> {
+    let (_, config, _) = config(folder.dir, settings)?;
+    let tensors = tensors_of(folder);
+    let format = format(&config, &tensors, &settings.model, folder.experts.is_some())?;
+    let (dir, experts) = experts_of(folder);
+    let source = cataloged(&experts, Described::default(), &tensors);
+    let catalog = rheon_arch_qwen4::catalog(&config, &format, &source)?;
+    drop(source);
+    Ok((catalog, dir, experts.stacks))
+}
+
 /// What a catalog reads: the experts as the store reads them, then those the other host describes, then of the checkpoint only its
 /// embedding, so that no expert is cataloged as the checkpoint stores it in place of the quantized folder's.
 fn cataloged<'s>(
@@ -303,16 +399,7 @@ fn host<'a, T: TensorSource, L: Requests>(
     link: Option<&L>,
 ) -> Result<Host<'a, T>> {
     let config = settled.config;
-    let tensors = Layered(
-        Stacked {
-            source: folder.experts.map(|(_, tensors)| tensors),
-            stacks: mlx_stacks(),
-        },
-        Stacked {
-            source: folder.tensors,
-            stacks: stacks(),
-        },
-    );
+    let tensors = tensors_of(folder);
     let format = format(&config, &tensors, &settings.model, folder.experts.is_some())?;
     // Experts are described as the store reads them: from where `experts_of` says, never the checkpoint's in place of the
     // quantized folder's.
@@ -330,12 +417,7 @@ fn host<'a, T: TensorSource, L: Requests>(
         let source = cataloged(&experts, described, &tensors);
         Arc::new(rheon_arch_qwen4::catalog(&config, &format, &source)?)
     };
-    let disks = Disks::open_stacked(
-        Arc::clone(&catalog),
-        dir,
-        &settings.store.copies,
-        &experts.stacks,
-    )?;
+    let disks = metal::disks(Arc::clone(&catalog), dir, &experts.stacks, &settings.store)?;
     let store =
         metal::store(&backend, &catalog, disks, &settings.store)?.with_stay(settings.load.stay);
     let saved = metal::saved(&store, &settings.store);
@@ -347,7 +429,7 @@ fn host<'a, T: TensorSource, L: Requests>(
         tensors,
         catalog,
         store: Arc::new(store),
-        _saved: saved,
+        saved,
     })
 }
 
@@ -442,14 +524,24 @@ impl<T> Lead<'_, T> {
         self.routing.engine()
     }
 
+    /// The store's recording, if it records: for marking where decoding starts.
+    pub fn recording(&self) -> Option<Arc<Recording>> {
+        self.host.recording()
+    }
+
     /// Where the exchanges spent their time, as they go on.
     pub fn marks(&self) -> &Marks {
         self.routing.marks()
     }
 
-    /// Bytes this host's store read from each copy of the files.
+    /// Bytes this host's store read from each source, in the order of `store.sources`.
     pub fn read(&self) -> Vec<u64> {
         self.host.store.reader().bytes()
+    }
+
+    /// The store's reads from each source, by how, in the order of `store.sources`.
+    pub fn reads(&self) -> Vec<Reads> {
+        self.host.store.reader().reads_by_source()
     }
 
     /// How its exchanges went: replies that landed where the GPU reads them, and why others were copied; and those copied as the
@@ -462,7 +554,10 @@ impl<T> Lead<'_, T> {
     /// Ends it after a run that came to `outcome`: stops the helper and closes the link, as [`Routing::finish`] does.
     pub fn finish<R>(self, outcome: Result<R>) -> Result<R> {
         let close = |link: Link| link.close(Some(Instant::now() + CLOSING));
-        self.routing.finish(outcome, close)
+        let Self { routing, host, .. } = self;
+        let finished = routing.finish(outcome, close);
+        host.save()?;
+        finished
     }
 }
 
@@ -475,8 +570,10 @@ pub struct Served {
     pub marks: Vec<(&'static str, bool, u64, f64, f64)>,
     /// Of decoded rows, each layer's experts asked for, how many were loaded already, and how many were guessed but late.
     pub layers: Vec<(u16, u64, u64, u64)>,
-    /// Bytes read from each copy of the files.
+    /// Bytes read from each source, in the order of `store.sources`.
     pub read: Vec<u64>,
+    /// The store's reads from each source, by how, in the order of `store.sources`.
+    pub reads: Vec<Reads>,
     /// Requests read where they landed.
     pub in_place: u64,
 }
@@ -526,11 +623,13 @@ pub fn helper<T: TensorSource>(
     let in_place = counts.map_or(0, |counts| counts.in_place.load(Ordering::Relaxed));
     let (answered, ()) = served?;
     closed?;
+    host.save()?;
     Ok(Served {
         answered,
         marks: marks.means(),
         layers: marks.layers(),
         read: host.store.reader().bytes(),
+        reads: host.store.reader().reads_by_source(),
         in_place,
     })
 }
@@ -563,9 +662,30 @@ impl<T> Single<'_, T> {
         (self.guesses.as_ref()).map_or_else(Accuracy::new, |guesses| guesses.accuracy())
     }
 
-    /// Bytes the store read from each copy of the files.
+    /// Bytes the store read from each source, in the order of `store.sources`.
     pub fn read(&self) -> Vec<u64> {
         self.host.store.reader().bytes()
+    }
+
+    /// The store's reads from each source, by how, in the order of `store.sources`.
+    pub fn reads(&self) -> Vec<Reads> {
+        self.host.store.reader().reads_by_source()
+    }
+
+    /// The store's recording, if it records: for marking where decoding starts.
+    pub fn recording(&self) -> Option<Arc<Recording>> {
+        self.host.recording()
+    }
+
+    /// Ends it: lets go of what the engine and the guesser hold, and saves the store's recording, if it records.
+    pub fn finish(self) -> Result<()> {
+        let Self {
+            routing,
+            guesses,
+            host,
+        } = self;
+        drop((routing, guesses));
+        host.save()
     }
 
     /// How many times a step waits for the host: once for each layer whose route lands, for gathered table rows if any, and for the
@@ -615,10 +735,12 @@ pub fn alone<'a, T: TensorSource>(
 ) -> Result<Single<'a, T>> {
     let made = metal::backend(&settings.store, &settings.host)?;
     let host = host::<T, Link>(folder, settings, (settled(folder, settings)?, made), None)?;
+    let placement = metal::alone(&host.catalog);
+    let disks = host.store.reader();
+    metal::holds(&placement, 0, |key| disks.has(key))?;
     if settings.load.preload {
         preload(&host.store, &host.catalog, &settings.store, |_| true)?;
     }
-    let placement = metal::alone(&host.catalog);
     let guesses = guesser(&host, &placement, settings)?;
     let model = model(&host)?;
     let (config, state) = (host.config.clone(), model.state()?);

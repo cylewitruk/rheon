@@ -5,7 +5,12 @@ use std::{
     assert_matches,
     borrow::Cow,
     ops::Range,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    panic::{self, AssertUnwindSafe},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -14,21 +19,38 @@ use rheon_backend_cpu::Backend;
 use rheon_core::{
     Completion as _, Error, ExpertKey, ExpertStore as _, Lease, Priority, RequestScope, Result,
 };
-use rheon_experts::{OnDemand, Reader, Recording};
+use rheon_experts::{
+    OnDemand, Reader, Recording,
+    recording::{End, Event},
+};
 use serde_json::Value;
 
-/// One part per expert, full of its id, whose reads a gate can hold up.
+/// One part per expert, full of its id, whose reads a gate can hold up. It counts reads begun, can panic, and can mark in a
+/// recording, as each read begins, `read {expert}`.
 #[derive(Clone, Default)]
-struct Gated(Arc<(Mutex<bool>, Condvar)>);
+struct Gated(Arc<Gate>);
+
+#[derive(Default)]
+struct Gate {
+    closed: Mutex<bool>,
+    opened: Condvar,
+    started: AtomicUsize,
+    panics: AtomicBool,
+    watched: Mutex<Option<Arc<Recording>>>,
+}
 
 impl Gated {
     fn close(&self) {
-        *self.0.0.lock().unwrap() = true;
+        *self.0.closed.lock().unwrap() = true;
     }
 
     fn open(&self) {
-        *self.0.0.lock().unwrap() = false;
-        self.0.1.notify_all();
+        *self.0.closed.lock().unwrap() = false;
+        self.0.opened.notify_all();
+    }
+
+    fn started(&self) -> usize {
+        self.0.started.load(Ordering::SeqCst)
     }
 }
 
@@ -43,12 +65,48 @@ impl Reader for Gated {
     }
 
     fn read(&self, key: ExpertKey, _: usize) -> Result<Cow<'_, [u8]>> {
-        let mut closed = self.0.0.lock().unwrap();
-        while *closed {
-            closed = self.0.1.wait(closed).unwrap();
+        self.0.started.fetch_add(1, Ordering::SeqCst);
+        if let Some(recording) = self.0.watched.lock().unwrap().as_ref() {
+            recording.mark(&format!("read {}", key.expert));
         }
+        let mut closed = self.0.closed.lock().unwrap();
+        while *closed {
+            closed = self.0.opened.wait(closed).unwrap();
+        }
+        drop(closed);
+        assert!(
+            !self.0.panics.load(Ordering::SeqCst),
+            "a reader that panics"
+        );
         Ok(Cow::Owned(vec![u8::try_from(key.expert).unwrap(); 8]))
     }
+}
+
+/// Every load the recording issued ended exactly once; how each ended, by expert.
+fn ends(recording: &Recording) -> Vec<(u16, End)> {
+    let lines = recording.lines();
+    let issued: Vec<(u64, u16)> = (lines.iter())
+        .filter_map(|line| match line.event {
+            Event::Issued { load, expert, .. } => Some((load, expert)),
+            _ => None,
+        })
+        .collect();
+    (issued.into_iter())
+        .map(|(load, expert)| {
+            let ended: Vec<End> = (lines.iter())
+                .filter_map(|line| match line.event {
+                    Event::Ended { load: l, end } if l == load => Some(end),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                ended.len(),
+                1,
+                "load {load} of expert {expert} ended {ended:?}"
+            );
+            (expert, ended[0])
+        })
+        .collect()
 }
 
 fn store(slots: u32, threads: usize) -> (Gated, Arc<Recording>, OnDemand<Backend, Gated>) {
@@ -101,7 +159,7 @@ fn until(mut done: impl FnMut() -> bool) {
 fn a_recording_notes_calls_loads_and_each_lease_let_go_of() {
     let (_, recording, store) = store(4, 0);
     let first = {
-        let _scope = RequestScope::open();
+        let _scope = RequestScope::open(true);
         ask(&store, &[1, 2], Priority::Demand).unwrap()
     };
     let again = ask(&store, &[2], Priority::Prefetch).unwrap();
@@ -156,7 +214,7 @@ fn a_load_that_ends_within_its_call_is_bound_as_not_ended() {
 fn a_requests_attempts_in_one_scope_are_numbered() {
     let (_, recording, store) = store(1, 0);
     let held = ask(&store, &[1], Priority::Demand).unwrap();
-    let _scope = RequestScope::open();
+    let _scope = RequestScope::open(true);
     for _ in 0..2 {
         assert_matches!(ask(&store, &[2], Priority::Demand), Err(Error::Pinned));
     }
@@ -225,4 +283,155 @@ fn a_guess_let_go_of_before_its_read_is_abandoned_and_never_checked() {
     committed.sort_by_key(Value::as_u64);
     assert_eq!(checked_loads, committed);
     drop((needed, kept));
+}
+
+#[test]
+fn a_guess_reclaimed_for_a_needed_one_ends_once() {
+    let (gated, recording, store) = store(4, 1);
+    gated.close();
+    let first = ask(&store, &[1], Priority::Demand).unwrap();
+    until(|| gated.started() == 1);
+    // Queued behind expert 1, and let go of: the next needed request takes it back.
+    drop(ask(&store, &[2], Priority::Prefetch).unwrap());
+    let second = ask(&store, &[3], Priority::Demand).unwrap();
+    gated.open();
+    first
+        .iter()
+        .chain(&second)
+        .for_each(|l| l.loaded().wait_host().unwrap());
+    assert!(recording.settled(Duration::from_secs(5)));
+    let ends = ends(&recording);
+    assert!(ends.contains(&(2, End::Abandoned)), "{ends:?}");
+    assert!(ends.contains(&(1, End::Loaded)) && ends.contains(&(3, End::Loaded)));
+}
+
+#[test]
+fn loads_of_a_request_that_finds_no_room_end_as_abandoned() {
+    let (_, recording, store) = store(2, 0);
+    let held = ask(&store, &[1], Priority::Demand).unwrap();
+    // Expert 2 takes the last slot; expert 3 finds none.
+    assert_matches!(ask(&store, &[2, 3], Priority::Demand), Err(Error::Pinned));
+    drop(held);
+    assert_eq!(ends(&recording), [(1, End::Loaded), (2, End::Abandoned)]);
+}
+
+#[test]
+fn loads_a_dropped_store_never_began_end_as_abandoned() {
+    let (gated, recording, store) = store(4, 1);
+    gated.close();
+    let first = ask(&store, &[1], Priority::Demand).unwrap();
+    until(|| gated.started() == 1);
+    let queued = ask(&store, &[2], Priority::Prefetch).unwrap();
+    drop(store);
+    gated.open();
+    first[0].loaded().wait_host().unwrap();
+    assert!(recording.settled(Duration::from_secs(5)));
+    assert_eq!(ends(&recording), [(1, End::Loaded), (2, End::Abandoned)]);
+    drop(queued);
+}
+
+#[test]
+fn a_load_whose_reader_panics_in_the_request_ends_as_abandoned() {
+    let (gated, recording, store) = store(2, 0);
+    gated.0.panics.store(true, Ordering::SeqCst);
+    let asked = panic::catch_unwind(AssertUnwindSafe(|| ask(&store, &[1], Priority::Demand)));
+    assert!(asked.is_err());
+    assert_eq!(ends(&recording), [(1, End::Abandoned)]);
+}
+
+#[test]
+fn a_load_is_committed_to_before_any_of_it_is_read() {
+    let gated = Gated::default();
+    let recording = Recording::new();
+    *gated.0.watched.lock().unwrap() = Some(Arc::clone(&recording));
+    // Pieces of 2 bytes, so two threads read the same load at once.
+    let store = OnDemand::new(Arc::new(Backend::new()), 8, gated.clone())
+        .unwrap()
+        .with_recording(Arc::clone(&recording))
+        .with_pieces(2)
+        .with_workers(2)
+        .unwrap();
+    for expert in 0..6 {
+        ask(&store, &[expert], Priority::Demand).unwrap()[0]
+            .loaded()
+            .wait_host()
+            .unwrap();
+    }
+    assert!(gated.started() >= 6 * 4);
+    assert!(recording.settled(Duration::from_secs(5)));
+    // Each expert is loaded once: its load's commitment comes no later than the first read of it.
+    let lines = recording.lines();
+    for expert in 0..6 {
+        let load = lines
+            .iter()
+            .find_map(|line| match line.event {
+                Event::Issued {
+                    load, expert: e, ..
+                } if e == expert => Some(load),
+                _ => None,
+            })
+            .unwrap();
+        let committed = lines
+            .iter()
+            .find(|line| line.event == Event::Committed { load })
+            .unwrap()
+            .at;
+        let read = format!("read {expert}");
+        let first = lines
+            .iter()
+            .find(|line| matches!(&line.event, Event::Mark { label } if *label == read))
+            .unwrap()
+            .at;
+        assert!(
+            committed <= first,
+            "expert {expert}: committed at {committed}, read at {first}"
+        );
+    }
+}
+
+#[test]
+fn a_guess_let_go_of_while_it_is_read_is_read_and_checked() {
+    let (gated, recording, store) = store(4, 1);
+    let (to_checker, handed) = mpsc::channel();
+    let store = store.with_checker(to_checker);
+    gated.close();
+    let guess = ask(&store, &[4], Priority::Prefetch).unwrap();
+    until(|| gated.started() == 1);
+    let loaded = guess[0].loaded().clone();
+    drop(guess);
+    gated.open();
+    loaded.wait_host().unwrap();
+    assert!(recording.settled(Duration::from_secs(5)));
+    store.stop_checking();
+    let got: Vec<(u64, Lease<Backend>)> = handed.iter().collect();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1.buffer().to_bytes(), vec![4; 8]);
+    assert_eq!(ends(&recording), [(4, End::Loaded)]);
+}
+
+#[test]
+fn a_request_after_one_that_found_no_room_gets_a_load_of_its_own() {
+    // Recording off: the store's own behaviour.
+    let gated = Gated::default();
+    let store = OnDemand::new(Arc::new(Backend::new()), 2, gated).unwrap();
+    let held = ask(&store, &[1], Priority::Demand).unwrap();
+    // Expert 2 takes the last slot, and is given up when expert 3 finds none.
+    assert_matches!(ask(&store, &[2, 3], Priority::Demand), Err(Error::Pinned));
+    let again = ask(&store, &[2], Priority::Demand).unwrap();
+    again[0].loaded().wait_host().unwrap();
+    assert_eq!(again[0].buffer().to_bytes(), vec![2; 8]);
+    drop(held);
+}
+
+#[test]
+fn a_store_keeps_the_first_checker_it_is_given() {
+    let (_, _, store) = store(2, 0);
+    let (first, from_first) = mpsc::channel();
+    let (second, from_second) = mpsc::channel();
+    assert!(store.check_with(first));
+    assert!(!store.check_with(second));
+    drop(ask(&store, &[1], Priority::Demand).unwrap());
+    store.stop_checking();
+    assert_eq!(from_first.iter().count(), 1);
+    assert_eq!(from_second.iter().count(), 0);
 }

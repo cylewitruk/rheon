@@ -55,7 +55,7 @@ type parameters of the engine (`rheon-experts`):
 | `Resident` | Every expert loaded once, and kept |
 | `OnDemand<B, R, K>` | A fixed number of slots, loaded when asked for, with rule `K` for what stays |
 | `Reader` | Where records come from: `SourceReader` over any `TensorSource` (which may be a mapped checkpoint), `MemoryReader` |
-| `Disks` (`rheon-experts-ssd`) | Reads records straight from a checkpoint's files (past the system's cache on macOS), from one copy or several |
+| `Disks` (`rheon-experts-ssd`) | Reads records from a checkpoint's files (past the system's cache on macOS, as whole blocks on Apple silicon), from one copy or several, plain or contiguous |
 | `Hosted<R>` | A host-memory tier between a device store and a reader from disk, for devices with memory of their own |
 | `Stacked` | Experts whose tensors are slices of stacked tensors |
 
@@ -65,11 +65,16 @@ memory optionally kept ready for the GPU).
 
 ## Expert streaming
 
-- **Records stay in the checkpoint.** `Disks` finds each expert's tensors once from the shards' headers and checks them
-  against the catalog; there is no repacked format. [Plan 32](../plans/32-aligned-reads.md) plans aligned reads, and opt-in
-  copies with each expert's tensors together and aligned, still in safetensors.
-- **Direct reads.** `pread` past the system's cache (`F_NOCACHE`, requested on macOS only; elsewhere reads go through the system's cache) from a pool of reader threads (`OnDemand::with_workers`), straight
-  into slots. On unified memory a slot is GPU-visible, so a refill needs no copy. Metal's I/O queue was dropped:
+- **Records stay in the checkpoint, or in opt-in copies.** `Disks` finds each expert's tensors once from the shards' headers and
+  checks them against the catalog. An opt-in tool migrates a checkpoint beside it, still safetensors: each expert's record one range
+  on a 16 KiB boundary, laid out as a slot, with a manifest naming the checkpoint the weights came from; optionally with the model's
+  other weights and files, making a model folder (`rheon_experts_ssd::contiguous`, the examples' role `migrate`, [plan
+  32](../plans/32-aligned-reads.md#migrating)).
+- **Direct reads.** `pread` past the system's cache (`F_NOCACHE`, on macOS only; elsewhere reads go through the system's cache)
+  from a pool of reader threads (`OnDemand::with_workers`), into slots. On Apple silicon each piece is read as whole blocks: straight
+  into its slot when the slot, offset and length are aligned, otherwise through a buffer of the reading thread's. Linux's
+  `O_DIRECT` reads are built and tested, and wait for a Linux host to measure them. On unified memory a slot is GPU-visible, so a
+  refill needs no further copy to the GPU. Metal's I/O queue was dropped:
   scattered reads were slower, and errors were missed.
 - **Mapped files or direct reads.** Direct reads for streamed experts; mapping suits start-up and models that fit in
   memory. The store knows the current picks, the guesses and what should stay; the OS knows none of that. A mapped copy
@@ -77,8 +82,15 @@ memory optionally kept ready for the GPU).
   read can end the process (`SIGBUS`), while a failed direct read fails only its load.
 - **Priorities.** Demand reads go before guesses (`Priority::Demand`, `Priority::Prefetch`), a request for a loading
   expert waits on that load, and `with_guessing` caps the threads that read guesses.
-- **Several copies.** Each read goes to the copy with the fewest reads under way, so copies on other disks add their
-  speed.
+- **Sources, composed.** `Disks` reads from the sources added to it, each opened as what it is: a folder of safetensors files
+  (`Safetensors`: the checkpoint, a plain mirror, a rank's folder) or a contiguous copy (`Contiguous`), each checked against the
+  catalog, and optionally (`of`) against a reference: their origins, the checkpoints their weights came from, mustn't contradict. Each
+  read goes to the source, of those holding the whole expert, with the fewest reads under way, so sources on other disks add their
+  speed. The ready-made engines name them in `store.sources`.
+- **Runs.** A reader says which ranges of a slot it reads a record into (`Reader::runs`): its parts, or for an expert that a copy
+  holds in one range, the whole record, which the store then cuts into pieces as it does parts (`store.whole_records`, off unless set:
+  measured slower, [plan 32](../plans/32-aligned-reads.md#measured-whole-records)). A piece of a whole record from a copy laid out
+  otherwise reads each part it overlaps.
 - **Recording and replay.** `OnDemand::with_recording` notes every call, lease release and load, by one clock
   (`rheon_experts::recording`); the ready-made engines record with `store.record`. `bench/`'s `reads` program replays a
   recording on a store built as the engine builds it, and checks every load against the checkpoint ([plan

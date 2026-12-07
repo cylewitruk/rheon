@@ -57,6 +57,8 @@ pub use rheon_backend_metal as metal;
 pub use rheon_decoder as decoder;
 #[cfg(feature = "experts")]
 pub use rheon_experts as experts_store;
+#[cfg(any(feature = "ready-glm5", feature = "ready-qwen4"))]
+pub use rheon_experts_ssd as experts_ssd;
 #[cfg(feature = "attn")]
 pub use rheon_layers_attn as attn;
 #[cfg(feature = "base")]

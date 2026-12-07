@@ -6,8 +6,7 @@
 //!
 //! ```text
 //! {"recording":"rheon-store-calls","version":1}
-//! {"at":0.0012,"e":"call","thread":1,"scope":[4,0],"call":{"request":{"layer":3,"ids":[7,9],"rows":1,"used":[1,1],"demand":true}},
-//!  "leases":[{"expert":7,"load":12,"tag":31,"ended":true},{"expert":9,"load":13,"tag":32,"ended":false}],"pinned":false}
+//! {"at":0.0012,"e":"call","thread":1,"scope":[4,0],"retries":true,"call":{"request":{"layer":3,"ids":[7,9],"rows":1,"used":[1,1],"demand":true}},"leases":[{"expert":7,"load":12,"tag":31,"ended":true},{"expert":9,"load":13,"tag":32,"ended":false}],"pinned":false}
 //! {"at":0.0013,"e":"issued","load":13,"layer":3,"expert":9,"demand":true}
 //! {"at":0.0014,"e":"committed","load":13}
 //! {"at":0.0051,"e":"ended","load":13,"end":"loaded"}
@@ -16,18 +15,20 @@
 //! ```
 //!
 //! Times are seconds since the recording began. A failed call has `"error"` instead of `"leases"`, and `"pinned":true` for
-//! [`Error::Pinned`]; a call outside any request scope has `"scope":null`. A lease's `"ended"` says whether its load had ended when
-//! the store reserved it.
+//! [`Error::Pinned`]; a call outside any request scope has `"scope":null`. `"retries"` says whether its caller retries a call
+//! that finds no room. A lease's `"ended"` says whether its load had ended when the store reserved it.
 
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     io::{self, BufRead, Write},
     mem,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 use rheon_core::{Error, ExpertKey, LeaseTag, Priority, Released, RequestScope, Result};
@@ -37,6 +38,9 @@ use serde::{Deserialize, Serialize};
 pub const FORMAT: &str = "rheon-store-calls";
 /// Its version, in its header.
 pub const VERSION: u32 = 1;
+
+/// How often [`Recording::settled`] looks again.
+const SETTLING: Duration = Duration::from_millis(5);
 
 /// A store's calls and loads, as they happened.
 #[derive(Debug)]
@@ -68,6 +72,8 @@ pub enum Event {
         thread: u64,
         /// Its request scope and attempt, if in one.
         scope: Option<[u64; 2]>,
+        /// Whether, in a scope, its caller retries a call that finds no room.
+        retries: bool,
         /// The call.
         call: Call,
         /// What it returned, if it succeeded.
@@ -234,11 +240,6 @@ impl Recording {
         (self.events.lock().unwrap_or_else(PoisonError::into_inner)).push((now, event));
     }
 
-    /// When it began: its times count from here.
-    pub const fn begun(&self) -> Instant {
-        self.start
-    }
-
     /// Marks this moment: `"decoding"` where decoding starts.
     pub fn mark(&self, label: &str) {
         self.note(Event::Mark {
@@ -262,7 +263,9 @@ impl Recording {
 
     /// For a store that records: notes a call made on this thread at `at`, in the thread's request scope, and what came of it.
     pub fn call(&self, at: Instant, call: Call, outcome: std::result::Result<&[Leased], &Error>) {
-        let scope = RequestScope::attempt().map(|(id, attempt)| [id, u64::from(attempt)]);
+        let attempt = RequestScope::attempt();
+        let scope = attempt.map(|(id, attempt, _)| [id, u64::from(attempt)]);
+        let retries = attempt.is_some_and(|(.., retries)| retries);
         let (leases, error, pinned) = match outcome {
             Ok(leased) => (Some(leased.to_vec()), None, false),
             Err(error) => (
@@ -274,6 +277,7 @@ impl Recording {
         let event = Event::Call {
             thread: thread(),
             scope,
+            retries,
             call,
             leases,
             error,
@@ -282,14 +286,15 @@ impl Recording {
         (self.events.lock().unwrap_or_else(PoisonError::into_inner)).push((at, event));
     }
 
-    /// For a store that records: load `load` of `key` is issued.
-    pub fn issued(&self, load: u64, key: ExpertKey, priority: Priority) {
-        self.note(Event::Issued {
+    /// For a store that records: load `load` of `key` was issued at `at`.
+    pub fn issued(&self, at: Instant, load: u64, key: ExpertKey, priority: Priority) {
+        let event = Event::Issued {
             load,
             layer: key.layer,
             expert: key.expert,
             demand: priority == Priority::Demand,
-        });
+        };
+        (self.events.lock().unwrap_or_else(PoisonError::into_inner)).push((at, event));
     }
 
     /// For a store that records: it will read load `load`.
@@ -297,21 +302,25 @@ impl Recording {
         self.note(Event::Committed { load });
     }
 
-    /// For a store that records: load `load` ended.
-    pub fn ended(&self, load: u64, end: End) {
-        self.note(Event::Ended { load, end });
+    /// For a store that records: load `load` ended at `at`.
+    pub fn ended(&self, at: Instant, load: u64, end: End) {
+        let event = Event::Ended { load, end };
+        (self.events.lock().unwrap_or_else(PoisonError::into_inner)).push((at, event));
     }
 
     /// What was noted so far, in time order.
     pub fn lines(&self) -> Vec<Line> {
-        let released =
-            mem::take(&mut *self.released.lock().unwrap_or_else(PoisonError::into_inner));
-        let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
-        events.extend(
-            released
-                .into_iter()
-                .map(|(tag, at)| (at, Event::Released { tag })),
-        );
+        let mut events = {
+            let released =
+                mem::take(&mut *self.released.lock().unwrap_or_else(PoisonError::into_inner));
+            let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+            events.extend(
+                released
+                    .into_iter()
+                    .map(|(tag, at)| (at, Event::Released { tag })),
+            );
+            events.clone()
+        };
         events.sort_by_key(|(at, _)| *at);
         (events.iter())
             .map(|(at, event)| Line {
@@ -319,6 +328,37 @@ impl Recording {
                 event: event.clone(),
             })
             .collect()
+    }
+
+    /// Whether every load issued so far has ended, waiting up to `patience` for those that haven't.
+    pub fn settled(&self, patience: Duration) -> bool {
+        let until = Instant::now() + patience;
+        loop {
+            let (mut issued, mut ended) = (BTreeSet::new(), BTreeSet::new());
+            for (_, event) in self
+                .events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+            {
+                match event {
+                    Event::Issued { load, .. } => {
+                        issued.insert(*load);
+                    }
+                    Event::Ended { load, .. } => {
+                        ended.insert(*load);
+                    }
+                    _ => {}
+                }
+            }
+            if issued.is_subset(&ended) {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            thread::sleep(SETTLING);
+        }
     }
 
     /// Writes what was noted so far, in time order, as JSON lines after a header.

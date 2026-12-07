@@ -3,9 +3,10 @@
 //!
 //! ```text
 //! glm5-flash --role alone|lead|helper --model DIR --tokens IDS.json --new 128 [--settings HOST.toml] [--set path=value]...
+//! glm5-flash --role migrate|verify --model DIR --to DEST [--checksums true] [--threads N] [--set migrate.KEY=VALUE]... [--settings HOST.toml]
 //! ```
 //!
-//! The reference's tuning is built in; `--settings` adds a host's (its `store.gib`, its `store.copies`), and each `--set` changes one
+//! The reference's tuning is built in; `--settings` adds a host's (its `store.gib`, its `store.sources`), and each `--set` changes one
 //! setting. Two hosts meet as JACCL's environment says (`JACCL_RANK`, `JACCL_IBV_DEVICES`, `JACCL_COORDINATOR`). Metal, so macOS.
 
 #[cfg(target_os = "macos")]

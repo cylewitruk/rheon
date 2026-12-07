@@ -1,5 +1,5 @@
 # GLM-5.3-Flash on two Apple hosts over Thunderbolt: the reference's tuning (plan 23). Each host adds its own `store.gib` and
-# `store.copies` (folders with the same files on other disks).
+# `store.sources` (the folders experts are read from, the experts' folder first if it is read).
 
 [model]
 # rheon's own rounding: as seldom as the model's code, or less.
@@ -16,6 +16,8 @@ picks_on_device = true
 [store]
 # Bytes a thread reads before it takes the most urgent piece.
 piece_kb = 512
+# An expert a source holds in one range is read as one, in pieces.
+whole_records = false
 # Guesses read soonest needed first, rather than oldest first.
 soonest = false
 # The most threads that read guesses at a time, leaving the others for what is needed; 0 lets them all.
@@ -52,3 +54,11 @@ helper_share = 0.0
 [host]
 # Keeps the GPU from sleeping between steps.
 awake = true
+
+[migrate]
+# The model's other weights and files go with its experts, making a model folder.
+weights = false
+# The manifest holds checksums of every file and record, each shard read back against them.
+checksums = false
+# GiB of records a shard holds.
+shard_gib = 4

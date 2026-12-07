@@ -17,6 +17,7 @@
 
 use std::{
     cell::Cell,
+    marker::PhantomData,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -390,34 +391,51 @@ impl Drop for LeaseTag {
 
 static SCOPES: AtomicU64 = AtomicU64::new(1);
 
+/// A thread's request scope: whether it is in one and whether its caller retries, its id once a call asks for one, and how many calls
+/// it has made in it.
+type Scope = (Option<bool>, u64, u32);
+
 thread_local! {
-    /// The request scope the thread is in, and how many calls it has made in it.
-    static SCOPE: Cell<(u64, u32)> = const { Cell::new((0, 0)) };
+    static SCOPE: Cell<Scope> = const { Cell::new((None, 0, 0)) };
 }
 
 /// Recording only: a request that its caller may try again. A store's calls on this thread while it lives are one request's attempts.
-/// Opened by a caller that retries; a call outside any scope is a request of its own.
+/// Opened by a caller that retries; a call outside any scope is a request of its own. A scope stays on its thread:
+///
+/// ```compile_fail
+/// fn elsewhere<T: Send>(_: T) {}
+/// elsewhere(rheon_core::RequestScope::open(true));
+/// ```
 #[derive(Debug)]
 #[must_use = "a scope ends when it is dropped"]
 pub struct RequestScope {
-    outer: (u64, u32),
+    outer: Scope,
+    /// A scope belongs to the thread that opened it: dropped elsewhere, it would restore another thread's scope.
+    _thread: PhantomData<*const ()>,
 }
 
 impl RequestScope {
-    /// Opens a scope on this thread, until the value is dropped.
-    pub fn open() -> Self {
-        let id = SCOPES.fetch_add(1, Ordering::Relaxed);
+    /// Opens a scope on this thread, until the value is dropped, for a caller that `retries` a call that finds no room, or doesn't.
+    /// Its id is drawn only when a store that records asks for it.
+    pub fn open(retries: bool) -> Self {
         Self {
-            outer: SCOPE.replace((id, 0)),
+            outer: SCOPE.replace((Some(retries), 0, 0)),
+            _thread: PhantomData,
         }
     }
 
-    /// For a store's call: the scope the thread is in, if any, and this call's attempt in it, counted from 0.
-    pub fn attempt() -> Option<(u64, u32)> {
-        let (id, made) = SCOPE.get();
-        (id != 0).then(|| {
-            SCOPE.set((id, made + 1));
-            (id, made)
+    /// For a store's call: the scope the thread is in, if any, this call's attempt in it, counted from 0, and whether its caller
+    /// retries.
+    pub fn attempt() -> Option<(u64, u32, bool)> {
+        let (retries, id, made) = SCOPE.get();
+        retries.map(|retries| {
+            let id = if id == 0 {
+                SCOPES.fetch_add(1, Ordering::Relaxed)
+            } else {
+                id
+            };
+            SCOPE.set((Some(retries), id, made + 1));
+            (id, made, retries)
         })
     }
 }

@@ -3,11 +3,23 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use rheon_bench::stats::quantile;
 use rheon_experts::recording::{Call, End, Event, Leased, Line};
 use serde::Serialize;
 
 /// The most rows a decoded step has (a step and its check).
 const DECODED: usize = 2;
+
+/// What an attempt came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It returned these leases.
+    Leases(Vec<Leased>),
+    /// It failed for want of room.
+    Pinned,
+    /// It failed otherwise.
+    Failed,
+}
 
 /// A request: one call, or a caller's attempts in one request scope.
 #[derive(Clone, Debug)]
@@ -16,18 +28,29 @@ pub struct Request {
     pub first: f64,
     /// The calling thread.
     pub thread: u64,
+    /// Whether its caller made it in a request scope.
+    pub scoped: bool,
+    /// Whether, in a scope, its caller retries it when it finds no room.
+    pub retries: bool,
     /// What it asked.
     pub call: Call,
-    /// Each attempt's time, and the leases it returned if it succeeded.
-    pub attempts: Vec<(f64, Option<Vec<Leased>>)>,
+    /// Each attempt's time and outcome.
+    pub attempts: Vec<(f64, Outcome)>,
 }
 
 impl Request {
     /// What its last attempt returned, if it succeeded.
     pub fn leases(&self) -> Option<&[Leased]> {
-        self.attempts
-            .last()
-            .and_then(|(_, leases)| leases.as_deref())
+        match self.attempts.last() {
+            Some((_, Outcome::Leases(leases))) => Some(leases),
+            _ => None,
+        }
+    }
+
+    /// Whether, once it succeeds, guesses may be asked again: a layer's request from a caller that retries, which is the caller
+    /// that pauses them, as the guesser hears it.
+    pub const fn resumes_guesses(&self) -> bool {
+        self.scoped && self.retries && matches!(self.call, Call::Request { demand: true, .. })
     }
 }
 
@@ -39,16 +62,22 @@ pub fn requests(lines: &[Line]) -> Vec<Request> {
         let Event::Call {
             thread,
             scope,
+            retries,
             call,
             leases,
+            pinned,
             ..
         } = &line.event
         else {
             continue;
         };
-        let attempt = (line.at, leases.clone());
+        let outcome = match (leases, pinned) {
+            (Some(leases), _) => Outcome::Leases(leases.clone()),
+            (None, true) => Outcome::Pinned,
+            (None, false) => Outcome::Failed,
+        };
         match scope.and_then(|[id, _]| scoped.get(&id).copied()) {
-            Some(at) => out[at].attempts.push(attempt),
+            Some(at) => out[at].attempts.push((line.at, outcome)),
             None => {
                 if let Some([id, _]) = scope {
                     scoped.insert(*id, out.len());
@@ -56,8 +85,10 @@ pub fn requests(lines: &[Line]) -> Vec<Request> {
                 out.push(Request {
                     first: line.at,
                     thread: *thread,
+                    scoped: scope.is_some(),
+                    retries: *retries,
                     call: call.clone(),
-                    attempts: vec![attempt],
+                    attempts: vec![(line.at, outcome)],
                 });
             }
         }
@@ -113,94 +144,62 @@ pub struct Stats {
     pub boundary: Boundary,
     /// Requests for experts needed now.
     pub needed: usize,
-    /// Of them, those that waited for a load.
+    /// Of them, those whose last attempt failed: no leases, so no wait.
+    pub failed: usize,
+    /// Of those that succeeded, the ones whose wait can't be told, as a load they are bound to never ended.
+    pub unfinished: usize,
+    /// Of those that succeeded and whose wait is known, those that waited for a load.
     pub waited: usize,
-    /// The share that waited.
+    /// The share of those that waited.
     pub share: f64,
     /// Of those that waited, the median and 90th percentile wait, and the mean, in ms.
     pub wait_ms: [f64; 3],
-    /// The mean wait over all of them, waiting or not, in ms.
+    /// The mean wait over all whose wait is known, waiting or not, in ms.
     pub mean_ms: f64,
-    /// Needed requests whose wait can't be told, as a load they wait on never ended.
-    pub unfinished: usize,
-    /// Loads issued, committed to, loaded, failed and abandoned.
+    /// Loads issued and committed to; loads that ended loaded, failed and abandoned, each counted once.
     pub loads: [usize; 5],
-    /// Attempts beyond the first, over all requests.
+    /// Attempts beyond the first, of requests made in decoding.
     pub retries: usize,
 }
 
-/// How late a replay's requests came, against the recording's, in ms: the median, the 90th and 99th percentiles, and the most. Requests
-/// are matched by thread and order, as the replay makes them; the replay's times begin `begun` seconds into its recording.
-pub fn lateness(live: &[Line], replay: &[Line], begun: f64) -> [f64; 4] {
-    let by_thread = |lines: &[Line]| {
-        let mut threads: BTreeMap<u64, Vec<f64>> = BTreeMap::new();
-        for request in requests(lines) {
-            threads
-                .entry(request.thread)
-                .or_default()
-                .push(request.first);
-        }
-        threads.into_values().collect::<Vec<_>>()
-    };
-    let (mut live, mut replay) = (by_thread(live), by_thread(replay));
-    // Threads are numbered as they first call, in both.
-    live.sort_by(|a, b| {
-        a.first()
-            .partial_cmp(&b.first())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    replay.sort_by(|a, b| {
-        a.first()
-            .partial_cmp(&b.first())
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let mut late: Vec<f64> = (live.iter().zip(&replay))
-        .flat_map(|(l, r)| l.iter().zip(r).map(|(l, r)| (r - begun - l) * 1e3))
-        .collect();
-    late.sort_by(f64::total_cmp);
-    let at = |q: f64| {
-        late.get(((late.len() as f64 * q) as usize).min(late.len().saturating_sub(1)))
-            .copied()
-            .unwrap_or(0.0)
-    };
-    [
-        at(0.5),
-        at(0.9),
-        at(0.99),
-        late.last().copied().unwrap_or(0.0),
-    ]
+/// The median, the 90th and 99th percentiles, and the most of `values`; zeros if there are none.
+pub fn percentiles(values: &[f64]) -> [f64; 4] {
+    [0.5, 0.9, 0.99, 1.0].map(|share| quantile(values, share).unwrap_or(0.0))
 }
 
 /// What `lines` say.
 pub fn stats(lines: &[Line]) -> Stats {
     let requests = requests(lines);
     let boundary = Boundary::of(lines, &requests);
+    // A load's first end, should a recording note one twice.
     let mut ended: HashMap<u64, (f64, End)> = HashMap::new();
     let mut loads = [0; 5];
-    for line in lines.iter().filter(|line| boundary.after(line.at)) {
+    for line in lines {
         match &line.event {
-            Event::Issued { .. } => loads[0] += 1,
-            Event::Committed { .. } => loads[1] += 1,
-            Event::Ended { end, .. } => loads[2 + *end as usize] += 1,
+            Event::Ended { load, end } => {
+                if !ended.contains_key(load) {
+                    ended.insert(*load, (line.at, *end));
+                    loads[2 + *end as usize] += usize::from(boundary.after(line.at));
+                }
+            }
+            Event::Issued { .. } => loads[0] += usize::from(boundary.after(line.at)),
+            Event::Committed { .. } => loads[1] += usize::from(boundary.after(line.at)),
             _ => {}
         }
     }
-    for line in lines {
-        if let Event::Ended { load, end } = &line.event {
-            ended.insert(*load, (line.at, *end));
-        }
-    }
-    let (mut waits, mut unfinished, mut needed) = (Vec::new(), 0, 0);
-    for request in requests
+    let in_decoding: Vec<&Request> = requests
         .iter()
-        .filter(|r| boundary.after(r.first) && r.call.needed())
-    {
+        .filter(|r| boundary.after(r.first))
+        .collect();
+    let (mut waits, mut unfinished, mut needed, mut failed) = (Vec::new(), 0, 0, 0);
+    for request in in_decoding.iter().filter(|r| r.call.needed()) {
+        needed += 1;
         let Some(leases) = request.leases() else {
+            failed += 1;
             continue;
         };
-        needed += 1;
-        let pending = leases.iter().filter(|lease| !lease.ended);
-        let ends: Option<Vec<f64>> = pending
+        // From the first attempt until the last load its leases are bound to ended; a load that had ended by then waits nothing.
+        let ends: Option<Vec<f64>> = (leases.iter())
             .map(|lease| ended.get(&lease.load).map(|(at, _)| *at))
             .collect();
         match ends {
@@ -212,27 +211,63 @@ pub fn stats(lines: &[Line]) -> Stats {
         }
     }
     let mean_ms = waits.iter().sum::<f64>() / waits.len().max(1) as f64;
-    let mut waiting: Vec<f64> = waits.into_iter().filter(|w| *w > 0.0).collect();
-    waiting.sort_by(f64::total_cmp);
-    let pct = |q: f64| {
-        waiting
-            .get(((waiting.len() as f64 * q) as usize).min(waiting.len().saturating_sub(1)))
-            .copied()
-    };
-    let wait_ms = [
-        pct(0.5).unwrap_or(0.0),
-        pct(0.9).unwrap_or(0.0),
-        waiting.iter().sum::<f64>() / waiting.len().max(1) as f64,
-    ];
+    let known = waits.len();
+    let waiting: Vec<f64> = waits.into_iter().filter(|w| *w > 0.0).collect();
+    let [p50, p90, ..] = percentiles(&waiting);
     Stats {
         boundary,
         needed,
-        waited: waiting.len(),
-        share: waiting.len() as f64 / needed.max(1) as f64,
-        wait_ms,
-        mean_ms,
+        failed,
         unfinished,
+        waited: waiting.len(),
+        share: waiting.len() as f64 / known.max(1) as f64,
+        wait_ms: [
+            p50,
+            p90,
+            waiting.iter().sum::<f64>() / waiting.len().max(1) as f64,
+        ],
+        mean_ms,
         loads,
-        retries: requests.iter().map(|r| r.attempts.len() - 1).sum(),
+        retries: in_decoding.iter().map(|r| r.attempts.len() - 1).sum(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rheon_experts::recording::Call;
+
+    use super::Request;
+
+    fn request(scoped: bool, retries: bool, demand: bool) -> Request {
+        Request {
+            first: 0.0,
+            thread: 0,
+            scoped,
+            retries,
+            call: Call::Request {
+                layer: 0,
+                ids: vec![0],
+                rows: 1,
+                used: vec![1],
+                demand,
+            },
+            attempts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_retrying_callers_layer_request_resumes_guesses() {
+        assert!(request(true, true, true).resumes_guesses());
+        // A demand made outside a scope, or by a caller that doesn't retry, leaves guesses paused.
+        assert!(!request(false, false, true).resumes_guesses());
+        assert!(!request(true, false, true).resumes_guesses());
+        assert!(!request(true, true, false).resumes_guesses());
+        assert!(
+            !Request {
+                call: Call::Stay { layer: 0 },
+                ..request(true, true, true)
+            }
+            .resumes_guesses()
+        );
     }
 }

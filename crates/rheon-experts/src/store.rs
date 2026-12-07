@@ -38,8 +38,8 @@ pub struct OnDemand<B: Backend, R, K = Recent> {
     workers: Option<Workers<B>>,
 }
 
-/// Who is handed a lease on each load, with its number, as the store commits to reading it.
-type Checker<B> = Mutex<Sender<(u64, Lease<B>)>>;
+/// Who is handed a lease on each load, with its number, as the store commits to reading it; none once it stopped checking.
+type Checker<B> = Mutex<Option<Sender<(u64, Lease<B>)>>>;
 
 /// What requests and workers share.
 struct Shared<B: Backend, R, K> {
@@ -57,7 +57,9 @@ struct Shared<B: Backend, R, K> {
     /// Where its calls and loads are noted: [`OnDemand::with_recording`].
     recording: OnceLock<Arc<Recording>>,
     /// Who is handed a lease on each load it commits to reading: [`OnDemand::with_checker`].
-    checker: OnceLock<Checker<B>>,
+    checker: Checker<B>,
+    /// Whether it has a checker, so that a store without one looks without locking.
+    checking: AtomicBool,
 }
 
 /// How threads pick guesses.
@@ -276,12 +278,46 @@ struct Pool<B: Backend, K> {
     rule: K,
 }
 
-/// A load that a request has to do: its fill, and where each part of the record goes.
+/// A load that a request has to do: its fill, and where each run of the record goes.
 struct Load<B: Backend> {
     fill: Fill<B>,
-    parts: Vec<Range<usize>>,
+    runs: Vec<Range<usize>>,
     /// Its number, if recorded.
     id: u64,
+    /// Where its end is noted, if recorded: once, when it is dropped, whatever ended it.
+    noted: Option<Noted>,
+}
+
+/// A load issued, to be noted once the store's lock is let go of: when, its number, and its expert.
+type Issued = (Instant, u64, ExpertKey);
+
+/// A recorded load's end, noted when it is dropped: as it was set, or abandoned if nothing set it; at the time set, or when dropped.
+struct Noted {
+    recording: Arc<Recording>,
+    id: u64,
+    end: End,
+    at: Option<Instant>,
+}
+
+impl Noted {
+    /// The same, ended at `at`.
+    const fn at(mut self, at: Instant) -> Self {
+        self.at = Some(at);
+        self
+    }
+
+    /// Ends as `end`, now: as the load's completion is published.
+    fn ends(&mut self, end: End) {
+        self.end = end;
+        self.at = Some(Instant::now());
+    }
+}
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        let at = self.at.unwrap_or_else(Instant::now);
+        self.recording.ended(at, self.id, self.end);
+    }
 }
 
 /// A part of a load, which other threads have others of. Whoever drops the last ends the load.
@@ -291,13 +327,13 @@ struct Part<B: Backend> {
     piece: Option<Piece>,
 }
 
-/// Bytes `within` part `part` of a record.
+/// Bytes `within` run `run` of a record.
 struct Piece {
-    part: usize,
+    run: usize,
     within: Range<usize>,
 }
 
-/// A load that waits for threads, and where its next piece starts: a part, and a byte of it.
+/// A load that waits for threads, and where its next piece starts: a run, and a byte of it.
 struct Queued<B: Backend> {
     whole: Arc<Whole<B>>,
     next: (usize, usize),
@@ -306,7 +342,7 @@ struct Queued<B: Backend> {
 /// A load that threads share.
 struct Whole<B: Backend> {
     load: Load<B>,
-    /// The most bytes of a piece, or `None` if parts go to the same bytes: then one thread reads them all, so that the last one stays.
+    /// The most bytes of a piece, or `None` if runs go to the same bytes: then one thread reads them all, so that the last one stays.
     size: Option<usize>,
     /// Its pieces.
     pieces: usize,
@@ -315,8 +351,8 @@ struct Whole<B: Backend> {
     failed: Mutex<Option<Error>>,
     /// Whether it goes on: [`UNDECIDED`] until its first part is taken. It's decided once.
     goes_on: AtomicU8,
-    /// Whether a thread has begun to read it.
-    begun: AtomicBool,
+    /// Set once the store has committed to reading it, before any of it is read, if anyone is told.
+    committed: OnceLock<()>,
 }
 
 /// What [`Whole::goes_on`] may be. A guess is given up if nobody holds it before it begins.
@@ -327,16 +363,16 @@ const GIVEN_UP: u8 = 2;
 impl<B: Backend> Queued<B> {
     /// `load`, in pieces of at most `piece` bytes unless that is 0, each part one otherwise.
     fn new(load: Load<B>, piece: usize) -> Self {
-        let mut places: Vec<_> = load.parts.iter().filter(|p| !p.is_empty()).collect();
+        let mut places: Vec<_> = load.runs.iter().filter(|p| !p.is_empty()).collect();
         places.sort_by_key(|place| place.start);
         let apart = places.is_sorted_by(|a, b| a.end <= b.start);
         let size = apart.then_some(if piece > 0 { piece } else { usize::MAX });
         // An empty part is one empty piece.
         let pieces = match size {
-            Some(size) => (load.parts.iter())
+            Some(size) => (load.runs.iter())
                 .map(|range| range.len().div_ceil(size).max(1))
                 .sum(),
-            None => load.parts.len(),
+            None => load.runs.len(),
         };
         let whole = Whole {
             load,
@@ -345,7 +381,7 @@ impl<B: Backend> Queued<B> {
             read: AtomicUsize::new(0),
             failed: Mutex::default(),
             goes_on: AtomicU8::new(UNDECIDED),
-            begun: AtomicBool::new(false),
+            committed: OnceLock::new(),
         };
         Self {
             whole: Arc::new(whole),
@@ -353,24 +389,24 @@ impl<B: Backend> Queued<B> {
         }
     }
 
-    /// Its next part, and what is left of it. One without parts has one that reads nothing.
+    /// Its next piece, and what is left of it. One without runs has one that reads nothing.
     fn take(self) -> (Part<B>, Option<Self>) {
         let Self { whole, next } = self;
-        let parts = &whole.load.parts;
-        let (Some(size), (part, at)) = (whole.size, next) else {
+        let runs = &whole.load.runs;
+        let (Some(size), (run, at)) = (whole.size, next) else {
             return (Part { whole, piece: None }, None);
         };
-        let Some(len) = parts.get(part).map(ExactSizeIterator::len) else {
+        let Some(len) = runs.get(run).map(ExactSizeIterator::len) else {
             return (Part { whole, piece: None }, None);
         };
         let end = at.saturating_add(size).min(len);
         let next = if end < len {
-            Some((part, end))
+            Some((run, end))
         } else {
-            (part + 1 < parts.len()).then_some((part + 1, 0))
+            (run + 1 < runs.len()).then_some((run + 1, 0))
         };
         let piece = Some(Piece {
-            part,
+            run,
             within: at..end,
         });
         match next {
@@ -406,7 +442,13 @@ impl<B: Backend> Whole<B> {
             None => Ok(()),
         };
         let end = ending(&outcome);
-        self.load.fill.finish(outcome);
+        let Load {
+            fill, mut noted, ..
+        } = self.load;
+        if let Some(noted) = &mut noted {
+            noted.ends(end);
+        }
+        fill.finish(outcome);
         end
     }
 }
@@ -475,7 +517,8 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
             slot,
             stay: AtomicBool::new(false),
             recording: OnceLock::new(),
-            checker: OnceLock::new(),
+            checker: Mutex::new(None),
+            checking: AtomicBool::new(false),
         };
         Ok(Self {
             shared: Arc::new(shared),
@@ -612,10 +655,31 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
         self
     }
 
-    /// Hands `checker` a lease on each load from now on, as [`with_checker`](Self::with_checker) says. A store has one checker, the
-    /// first it is given; returns whether it is this one.
+    /// Hands `checker` a lease on each load from now on, as [`with_checker`](Self::with_checker) says, unless it has a checker
+    /// already; returns whether it took this one.
     pub fn check_with(&self, checker: Sender<(u64, Lease<B>)>) -> bool {
-        self.shared.checker.set(Mutex::new(checker)).is_ok()
+        let mut held = self
+            .shared
+            .checker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if held.is_some() {
+            return false;
+        }
+        *held = Some(checker);
+        self.shared.checking.store(true, Ordering::Release);
+        true
+    }
+
+    /// Hands the checker nothing more and lets go of it, so that its channel ends once what was handed is taken.
+    pub fn stop_checking(&self) {
+        let mut held = self
+            .shared
+            .checker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.shared.checking.store(false, Ordering::Release);
+        drop(held.take());
     }
 
     /// Whether a slot holds `key` or is loading it.
@@ -655,51 +719,63 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
         let size = self.slot;
         for &expert in ids {
             let key = ExpertKey { layer, expert };
-            let parts = self.reader.parts(key)?;
-            if let Some(range) = parts.iter().find(|r| r.start > r.end || r.end > size) {
+            let runs = self.reader.runs(key)?;
+            if let Some(range) = runs.iter().find(|r| r.start > r.end || r.end > size) {
                 return Err(Error::Shape(format!(
-                    "part {range:?} of {key:?}, in a slot of {size} bytes"
+                    "run {range:?} of {key:?}, in a slot of {size} bytes"
                 )));
             }
-            wanted.insert(key, parts);
+            wanted.insert(key, runs);
         }
         if let (Some(waiting), Priority::Demand) = (waiting, priority) {
             let gone = waiting.unheld(&mut self.lock(), layer, ids);
             let reclaimed = !gone.is_empty();
-            if let Some(recording) = self.recording.get() {
-                for queued in &gone {
-                    recording.ended(queued.whole.load.id, End::Abandoned);
-                }
-            }
             // Their slots are free then. Whoever waits for them hears of it outside the locks.
             drop(gone);
             if reclaimed {
                 self.lock().update_ready(&self.backend);
             }
         }
-        let mut slots = self.lock();
-        let reserved = self.place(&mut slots, asked, wanted);
-        let Ok((leases, loads)) = reserved else {
-            // Slots may hold what they didn't, and nothing that is loaded.
-            slots.update_ready(&self.backend);
-            return reserved;
+        // What the recording notes of this, noted once the lock is let go of.
+        let (mut issued, mut ends) = (Vec::new(), Vec::new());
+        let reserved = {
+            let mut slots = self.lock();
+            match self.place(&mut slots, asked, wanted, (&mut issued, &mut ends)) {
+                Err(error) => {
+                    // Slots may hold what they didn't, and nothing that is loaded.
+                    slots.update_ready(&self.backend);
+                    Err(error)
+                }
+                Ok((leases, loads)) => match waiting {
+                    None => Ok((leases, loads)),
+                    // Given to the threads before the lock is let go of, so that a request that finds them finds them queued.
+                    Some(waiting) => {
+                        if priority == Priority::Demand {
+                            waiting.need(layer, ids);
+                        }
+                        waiting.add(loads, priority, self.piece.load(Ordering::Relaxed));
+                        Ok((leases, Vec::new()))
+                    }
+                },
+            }
         };
-        let Some(waiting) = waiting else {
-            return Ok((leases, loads));
-        };
-        if priority == Priority::Demand {
-            waiting.need(layer, ids);
+        if let Some(recording) = self.recording.get() {
+            for (at, id, key) in issued {
+                recording.issued(at, id, key, priority);
+            }
         }
-        waiting.add(loads, priority, self.piece.load(Ordering::Relaxed));
-        Ok((leases, Vec::new()))
+        drop(ends);
+        reserved
     }
 
-    /// The same in locked slots. On failure, the loads that were started are abandoned.
+    /// The same in locked slots. Loads it issues are added to `issued`, with when, if the store records. On failure, the loads that
+    /// were started are abandoned here, and their ends go to `ends`, to be noted once the lock is let go of.
     fn place(
         &self,
         slots: &mut Pool<B, K>,
         asked: Asked<'_>,
         wanted: BTreeMap<ExpertKey, Vec<Range<usize>>>,
+        (issued, ends): (&mut Vec<Issued>, &mut Vec<Noted>),
     ) -> Result<Reserved<B>> {
         let Asked {
             layer,
@@ -716,14 +792,20 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
                 placed.insert(key, at);
             }
         }
-        let mut loads = Vec::new();
-        for (key, parts) in wanted {
+        let mut loads: Vec<Load<B>> = Vec::new();
+        for (key, runs) in wanted {
             if placed.contains_key(&key) {
                 continue;
             }
             let Some(at) = slots.next_free() else {
                 match priority {
-                    Priority::Demand => return Err(Error::Pinned),
+                    Priority::Demand => {
+                        let at = Instant::now();
+                        for load in &mut loads {
+                            ends.extend(load.noted.take().map(|noted| noted.at(at)));
+                        }
+                        return Err(Error::Pinned);
+                    }
                     Priority::Prefetch => break,
                 }
             };
@@ -735,19 +817,30 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
             }
             slots.places.insert(key, at);
             placed.insert(key, at);
-            let id = self.recording.get().map_or(0, |recording| {
-                let id = recording.load();
-                recording.issued(id, key, priority);
-                id
+            let recording = self.recording.get();
+            let id = recording.map_or(0, |recording| recording.load());
+            let noted = recording.map(|recording| {
+                issued.push((Instant::now(), id, key));
+                Noted {
+                    recording: Arc::clone(recording),
+                    id,
+                    end: End::Abandoned,
+                    at: None,
+                }
             });
             slots.loads[at] = id;
-            loads.push(Load { fill, parts, id });
+            loads.push(Load {
+                fill,
+                runs,
+                id,
+                noted,
+            });
         }
         let found = ids
             .iter()
             .filter_map(|&expert| placed.get(&ExpertKey { layer, expert }));
         let leases = found
-            .map(|&at| Ok((Slot::lease(&slots.slots[at])?, slots.bound(at))))
+            .map(|&at| Ok((Slot::lease(&slots.slots[at])?, self.bound(slots, at))))
             .collect::<Result<_>>()?;
         let counts: BTreeMap<_, _> = ids.iter().copied().zip(used.iter().copied()).collect();
         let is_placed = |expert| placed.contains_key(&ExpertKey { layer, expert });
@@ -770,13 +863,18 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
         let mut failed = false;
         for load in loads {
             self.commit(&load);
-            let outcome = fill(&self.reader, &load.fill, &load.parts);
+            let Load {
+                fill: into,
+                runs,
+                mut noted,
+                ..
+            } = load;
+            let outcome = fill(&self.reader, &into, &runs);
             failed |= outcome.is_err();
-            let end = ending(&outcome);
-            load.fill.finish(outcome);
-            if let Some(recording) = self.recording.get() {
-                recording.ended(load.id, end);
+            if let Some(noted) = &mut noted {
+                noted.ends(ending(&outcome));
             }
+            into.finish(outcome);
         }
         loading.failed = failed;
     }
@@ -786,12 +884,30 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
         if let Some(recording) = self.recording.get() {
             recording.committed(load.id);
         }
-        if let Some(checker) = self.checker.get()
+        if !self.checking.load(Ordering::Acquire) {
+            return;
+        }
+        let checker = self.checker.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(checker) = checker.as_ref()
             && let Ok(lease) = load.fill.lease()
         {
             // A checker that has gone checks nothing more.
-            drop((checker.lock().unwrap_or_else(PoisonError::into_inner)).send((load.id, lease)));
+            drop(checker.send((load.id, lease)));
         }
+    }
+
+    /// Whether anything is told about loads: a recording, or a checker.
+    fn observed(&self) -> bool {
+        self.recording.get().is_some() || self.checking.load(Ordering::Acquire)
+    }
+
+    /// The number of slot `at`'s load, and whether it had ended, if the store records.
+    fn bound(&self, slots: &Pool<B, K>, at: usize) -> (u64, bool) {
+        if self.recording.get().is_none() {
+            return (0, false);
+        }
+        let ended = !matches!(slots.slots[at].status(), SlotStatus::Loading(_));
+        (slots.loads[at], ended)
     }
 
     /// Whether a load whose part is taken goes on. If it's a guess that nobody holds, whoever asks for it from now on gets another slot.
@@ -809,22 +925,20 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
     fn part(&self, part: Part<B>, priority: Priority) {
         let Part { whole, piece } = part;
         let Load {
-            fill: into, parts, ..
+            fill: into, runs, ..
         } = &whole.load;
         if self.goes_on(&whole, priority) {
-            if !whole.begun.swap(true, Ordering::Relaxed) {
-                self.commit(&whole.load);
+            // Every piece waits until the first has noted the commitment, so nothing is read before it.
+            if self.observed() {
+                whole.committed.get_or_init(|| self.commit(&whole.load));
             }
-            let count = piece.as_ref().map_or(parts.len(), |_| 1);
+            let count = piece.as_ref().map_or(runs.len(), |_| 1);
             // The load is abandoned if its reader panics.
             let outcome = panic::catch_unwind(AssertUnwindSafe(|| match &piece {
-                Some(Piece { part, within }) => fill_part(
-                    &self.reader,
-                    into,
-                    (*part, parts[*part].start),
-                    within.clone(),
-                ),
-                None => fill(&self.reader, into, parts),
+                Some(Piece { run, within }) => {
+                    fill_run(&self.reader, into, (*run, runs[*run].start), within.clone())
+                }
+                None => fill(&self.reader, into, runs),
             }));
             match outcome {
                 Ok(Ok(())) => {
@@ -837,50 +951,35 @@ impl<B: Backend, R: Reader, K: Keep> Shared<B, R, K> {
                 Err(_) => {}
             }
         }
-        if let Some(whole) = Arc::into_inner(whole) {
-            let id = whole.load.id;
-            let end = whole.finish();
-            if let Some(recording) = self.recording.get() {
-                recording.ended(id, end);
-            }
-            if end != End::Loaded {
-                // Its slot holds nothing.
-                self.lock().update_ready(&self.backend);
-            }
+        if let Some(whole) = Arc::into_inner(whole)
+            && whole.finish() != End::Loaded
+        {
+            // Its slot holds nothing.
+            self.lock().update_ready(&self.backend);
         }
     }
 }
 
-/// Reads every part of a record into its slot. `parts` says where each goes.
-pub fn fill<B: Backend>(
-    reader: &impl Reader,
-    fill: &Fill<B>,
-    parts: &[Range<usize>],
-) -> Result<()> {
-    let mut parts = parts.iter().enumerate();
-    parts.try_for_each(|(part, range)| fill_part(reader, fill, (part, range.start), 0..range.len()))
+/// Reads every run of a record into its slot. `runs` says where each goes.
+pub fn fill<B: Backend>(reader: &impl Reader, fill: &Fill<B>, runs: &[Range<usize>]) -> Result<()> {
+    let mut runs = runs.iter().enumerate();
+    runs.try_for_each(|(run, range)| fill_run(reader, fill, (run, range.start), 0..range.len()))
 }
 
-/// Reads bytes `within` part `part` of a record into its slot, where the part goes from `start` on.
-fn fill_part<B: Backend>(
+/// Reads bytes `within` run `run` of a record into its slot, where the run goes from `start` on.
+fn fill_run<B: Backend>(
     reader: &impl Reader,
     fill: &Fill<B>,
-    (part, start): (usize, usize),
+    (run, start): (usize, usize),
     within: Range<usize>,
 ) -> Result<()> {
     let writer = fill.writer();
     writer.write_with(start + within.start, within.len(), |to| {
-        reader.read_into(fill.key(), part, within.start, to)
+        reader.read_run_into(fill.key(), run, within.start, to)
     })
 }
 
 impl<B: Backend, K: Keep> Pool<B, K> {
-    /// The number of slot `at`'s load, and whether it has ended.
-    fn bound(&self, at: usize) -> (u64, bool) {
-        let ended = !matches!(self.slots[at].status(), SlotStatus::Loading(_));
-        (self.loads[at], ended)
-    }
-
     /// The slot that holds `key`, or is loading it.
     fn serving(&self, key: ExpertKey) -> Option<usize> {
         let at = *self.places.get(&key)?;
@@ -973,7 +1072,7 @@ impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
         used: &[usize],
         prio: Priority,
     ) -> Result<Vec<Lease<B>>> {
-        let at = Instant::now();
+        let at = self.shared.recording.get().map(|_| Instant::now());
         let bound = self.request_bound(layer, ids, rows, used, prio);
         let call = || Call::Request {
             layer,
@@ -986,13 +1085,13 @@ impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
     }
 
     fn stay(&self, layer: u16) -> Result<Vec<Lease<B>>> {
-        let at = Instant::now();
+        let at = self.shared.recording.get().map(|_| Instant::now());
         let bound = self.stay_bound(layer);
         self.recorded(at, || Call::Stay { layer }, bound)
     }
 
     fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
-        let at = Instant::now();
+        let at = self.shared.recording.get().map(|_| Instant::now());
         let bound = self.kept_bound(layer, need);
         self.recorded(at, || Call::Kept { layer, need }, bound)
     }
@@ -1002,14 +1101,14 @@ impl<B: Backend, R: Reader, K: Keep> ExpertStore<B> for OnDemand<B, R, K> {
 type Bound<B> = Vec<(Lease<B>, (u64, bool))>;
 
 impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
-    /// `bound`, the outcome of a call made at `at`: noted with the call, its leases tagged, if the store records.
+    /// `bound`, the outcome of a call made at `at` (taken only if the store records): noted with the call, its leases tagged.
     fn recorded(
         &self,
-        at: Instant,
+        at: Option<Instant>,
         call: impl FnOnce() -> Call,
         bound: Result<Bound<B>>,
     ) -> Result<Vec<Lease<B>>> {
-        let Some(recording) = self.shared.recording.get() else {
+        let (Some(recording), Some(at)) = (self.shared.recording.get(), at) else {
             return bound.map(|bound| bound.into_iter().map(|(lease, _)| lease).collect());
         };
         match bound {
@@ -1081,8 +1180,13 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
         let held = slots.places.range(key(0)..=key(u16::MAX));
         let held =
             held.filter(|&(&key, &at)| slots.slots[at].status() == SlotStatus::Resident(key));
-        held.map(|(_, &at)| Ok((Slot::lease(&slots.slots[at])?, slots.bound(at))))
-            .collect()
+        held.map(|(_, &at)| {
+            Ok((
+                Slot::lease(&slots.slots[at])?,
+                self.shared.bound(&slots, at),
+            ))
+        })
+        .collect()
     }
 
     fn kept_bound(&self, layer: u16, need: usize) -> Result<Bound<B>> {
@@ -1112,7 +1216,10 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
                 }
                 left -= 1;
             }
-            kept.push((Slot::lease(&slots.slots[at])?, slots.bound(at)));
+            kept.push((
+                Slot::lease(&slots.slots[at])?,
+                self.shared.bound(&slots, at),
+            ));
         }
         Ok(kept)
     }

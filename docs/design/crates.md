@@ -13,7 +13,7 @@ All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-expo
 | Layers | `layers-base`, `layers-embed`, `layers-attn`, `layers-ssm`, `layers-ffn`, `layers-moe`, `layers-residual` | Op-family traits and their default compositions. See [Layer families](#layer-families) |
 | Composed models | `states` (what a layer keeps of a sequence), `mixers` (what reads the past), `decoder` (a model made of parts) | Parts over the op families. See [Ready-made parts](ready-made.md) |
 | Architectures | `arch-glm5`, `arch-llama`, `arch-qwen35`, `arch-qwen4` | One per model family |
-| Experts | `experts` (stores, readers, keep rules, stacked records; the store trait, `Slot` and `Lease` are in core), `experts-ssd` (reads records from a checkpoint's files, past the system cache on macOS, from one or more copies), `predict` (guesses of later layers' experts) | See [Experts](experts.md) |
+| Experts | `experts` (stores, readers, keep rules, stacked records; the store trait, `Slot` and `Lease` are in core), `experts-ssd` (reads records from a checkpoint's files, past the system cache on macOS and as whole blocks on Apple silicon, from one or more copies; writes contiguous copies), `predict` (guesses of later layers' experts) | See [Experts](experts.md) |
 | Cluster | `transport` (link traits), `transport-jaccl` (over `jaccl-rs`), `transport-inproc` (both ends in one process, for tests), `parallel-expert` | Parallelism crates are plan passes. See [Cluster](cluster.md) |
 | Scheduling | `sched-single` (one conversation on one host: the plain engine) | |
 | Support | `settings` (layered settings, read strictly), `bench` (times, checks and compares parts of models) | |
@@ -22,7 +22,7 @@ All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-expo
 `examples/glm5-flash` and `examples/qwen4` are workspace members that run the ready-made engines.
 `examples/foreign-expert`, outside the workspace, is a crate that brings its own expert and its own way to pick.
 
-Planned, not built: more formats (GGUF, NVFP4), contiguous copies of experts in safetensors ([plan 32](../plans/32-aligned-reads.md)), a `Topology`, a TCP transport, data,
+Planned, not built: more formats (GGUF, NVFP4), a `Topology`, a TCP transport, data,
 pipeline and tensor parallelism, paged and quantized KV caches, batching, durable checkpoints, memory budgets, an
 observer crate, conformance fixtures, serving, Python bindings and a `dyn` adapter.
 

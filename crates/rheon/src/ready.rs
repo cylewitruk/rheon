@@ -272,8 +272,25 @@ pub struct Decoded {
 /// Rounds that warm up before a run is timed.
 const WARM: usize = 8;
 
-/// Reads `tokens` and decodes `new` more, or until the reply ends, timing each call. Calls `decoding` once the prompt is read.
+/// Reads `tokens` and decodes `new` more, or until the reply ends, timing each call.
 pub fn decode<B, A, P, Q>(
+    engine: &mut Engine<B, A, P, Q>,
+    tokens: &[u32],
+    new: usize,
+) -> Result<Decoded>
+where
+    B: Backend + BestTokens + ReadBack,
+    A: Drive<B>,
+    <A::State as SequenceState>::Checkpoint: Clone,
+    P: Pass<B>,
+    for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
+    Q: Queue<B>,
+{
+    decode_marked(engine, tokens, new, || {})
+}
+
+/// The same, calling `decoding` once the prompt is read: to mark where decoding starts.
+pub fn decode_marked<B, A, P, Q>(
     engine: &mut Engine<B, A, P, Q>,
     tokens: &[u32],
     new: usize,

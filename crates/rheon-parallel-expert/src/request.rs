@@ -147,8 +147,8 @@ pub fn needed<B: Backend>(
     layer: u16,
     picks: &Picks,
 ) -> Result<Vec<ExpertRows<B>>> {
-    // Its attempts are one request, to a store that records.
-    let _scope = RequestScope::open();
+    // Its attempts are one request, to a store that records, retried if it guesses.
+    let _scope = RequestScope::open(guesses.on());
     match experts(store, layer, picks) {
         Err(Error::Pinned) if guesses.on() => {
             // The guesses go, and no new ones come until the next layer asks; a guess being read still holds its room until its

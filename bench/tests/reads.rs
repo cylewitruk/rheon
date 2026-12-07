@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 use std::{
+    assert_matches,
     borrow::Cow,
     collections::{BTreeMap, HashMap},
     fs,
@@ -12,14 +13,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bench_experts::reads::{self, Boundary};
+use bench_experts::reads::{self, Boundary, Divergence};
 use rheon_backend_cpu::Backend;
+use rheon_bench::stats::Draws;
 use rheon_core::{
     Activations, Completion as _, DType, Dense, Expert, ExpertCatalog, ExpertKey, ExpertStore as _,
     Lease, Priority, RequestScope, Result, Set, TensorDesc, TensorSource, TensorView,
 };
-use rheon_experts::{OnDemand, Reader, Recording, SourceReader, recording::Line};
-use rheon_experts_ssd::Disks;
+use rheon_experts::{
+    OnDemand, Reader, Recording, SourceReader,
+    recording::{Call, End, Event, Line},
+};
+use rheon_experts_ssd::{Disks, Safetensors};
 use rheon_weights_safetensors::{Checkpoint, write};
 
 /// Two matrices: two rows of three bytes, and one of four.
@@ -142,10 +147,17 @@ type Store = OnDemand<Backend, Gated>;
 
 const SLOTS: u32 = 6;
 
+/// How long a request that finds no room is retried, as the engine's caller does.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// How long a store has for its loads under way to end.
+const SETTLING: Duration = Duration::from_secs(5);
+
 /// Fewer slots than experts used, though enough that a request never waits for room; one thread that reads.
 fn store(dir: &std::path::Path, catalog: &Arc<ExpertCatalog<Experts>>) -> Store {
     let gated = Gated {
-        disks: Disks::open(Arc::clone(catalog), dir, &[]).unwrap(),
+        disks: Disks::new(Arc::clone(catalog))
+            .with(Safetensors::open(dir).unwrap())
+            .unwrap(),
         opens: Mutex::new(None),
     };
     OnDemand::new(Arc::new(Backend::new()), SLOTS, gated)
@@ -162,7 +174,7 @@ fn at(start: Instant, ms: u64) {
 
 /// A needed request, retried as `needed` does, its loads waited for.
 fn needed(store: &Store, layer: u16, ids: &[u16]) -> Vec<Lease<Backend>> {
-    let _scope = RequestScope::open();
+    let _scope = RequestScope::open(true);
     loop {
         match store.request_for(layer, ids, 1, &vec![1; ids.len()], Priority::Demand) {
             Ok(leases) => {
@@ -211,6 +223,20 @@ fn lines(recording: &Recording) -> Vec<Line> {
     rheon_experts::recording::read(&out[..]).unwrap()
 }
 
+/// How many loads in `lines` ended abandoned.
+fn abandoned(lines: &[Line]) -> usize {
+    let abandoned = |line: &&Line| {
+        matches!(
+            line.event,
+            Event::Ended {
+                end: End::Abandoned,
+                ..
+            }
+        )
+    };
+    lines.iter().filter(abandoned).count()
+}
+
 #[test]
 fn a_replay_asks_what_was_asked_and_reads_what_was_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -219,24 +245,14 @@ fn a_replay_asks_what_was_asked_and_reads_what_was_read() {
     let recorded = store(dir.path(), &catalog);
     assert!(recorded.record(Recording::new()));
     live(&recorded);
+    assert!(recorded.recording().unwrap().settled(SETTLING));
     let live_lines = lines(recorded.recording().unwrap());
     drop(recorded);
     let live = reads::stats(&live_lines);
-    assert!(matches!(live.boundary, Boundary::Marked(_)));
+    assert_matches!(live.boundary, Boundary::Marked(_));
     // The guess let go of before its read was abandoned, the other read.
     assert_eq!(live.loads[4], 0, "nothing abandoned after the mark");
-    let abandoned = (live_lines.iter())
-        .filter(|l| {
-            matches!(
-                l.event,
-                rheon_experts::recording::Event::Ended {
-                    end: rheon_experts::recording::End::Abandoned,
-                    ..
-                }
-            )
-        })
-        .count();
-    assert_eq!(abandoned, 1);
+    assert_eq!(abandoned(&live_lines), 1);
     assert!(live.loads[0] > SLOTS as usize, "more loads than slots");
 
     // The timed pass.
@@ -244,39 +260,33 @@ fn a_replay_asks_what_was_asked_and_reads_what_was_read() {
     let recording = Recording::new();
     assert!(replayed.record(Arc::clone(&recording)));
     replayed.reader().start();
-    let (divergence, _) = reads::replay(&live_lines, &replayed, Duration::from_secs(5), |label| {
-        recording.mark(label)
-    });
-    // Nothing failed, gave up or went unmatched. A load that ends later than it did live keeps its slot longer, which can, rarely,
-    // make one request wait for room where it didn't live; it is retried and counted, and then the counts may differ.
-    let (sooner, gave_up, failed, unmatched) = (
-        divergence.sooner,
-        divergence.gave_up,
-        divergence.failed,
-        divergence.unmatched,
-    );
-    assert_eq!(
-        (sooner, gave_up, failed, unmatched),
-        (0, 0, 0, 0),
-        "{divergence:?}"
-    );
+    let mark = |label: &str| recording.mark(label);
+    let divergence = reads::replay(&live_lines, &replayed, PATIENCE, mark).divergence;
+    assert!(recording.settled(SETTLING));
     let replay_lines = lines(&recording);
     let replay = reads::stats(&replay_lines);
+    // Every request is asked, and nothing failed, gave up, went unmatched or went missing. A load that ends later than it did live
+    // keeps its slot longer, which can, rarely, make one request wait for room where it didn't live; it is retried and counted, and
+    // then the loads may differ.
+    assert_eq!(replay.needed, live.needed);
+    let Divergence {
+        sooner,
+        gave_up,
+        failed,
+        unmatched,
+        missing,
+        skipped,
+        ..
+    } = divergence;
+    assert_eq!(
+        (sooner, gave_up, failed, unmatched, missing, skipped),
+        (0, 0, 0, 0, 0, 0),
+        "{divergence:?}"
+    );
     if divergence.none() {
-        assert_eq!((replay.needed, replay.loads), (live.needed, live.loads));
+        assert_eq!(replay.loads, live.loads);
     }
-    let replay_abandoned = (replay_lines.iter())
-        .filter(|l| {
-            matches!(
-                l.event,
-                rheon_experts::recording::Event::Ended {
-                    end: rheon_experts::recording::End::Abandoned,
-                    ..
-                }
-            )
-        })
-        .count();
-    assert_eq!(replay_abandoned, 1);
+    assert_eq!(abandoned(&replay_lines), 1);
 
     // The checking pass: every load that succeeded is checked against the checkpoint read another way, and nothing else.
     let checked_store = store(dir.path(), &catalog);
@@ -284,34 +294,92 @@ fn a_replay_asks_what_was_asked_and_reads_what_was_read() {
     assert!(checked_store.record(Arc::clone(&recording)));
     let (to_checker, handed) = mpsc::channel();
     assert!(checked_store.check_with(to_checker));
-    let read = Checkpoint::read(dir.path()).unwrap();
-    let independent = SourceReader::new(Arc::clone(&catalog), read);
+    let independent =
+        SourceReader::new(Arc::clone(&catalog), Checkpoint::read(dir.path()).unwrap());
     let backend = Backend::new();
     checked_store.reader().start();
-    let done = std::sync::atomic::AtomicBool::new(false);
     let checked = thread::scope(|scope| {
-        let (backend, independent, done) = (&backend, &independent, &done);
+        let (backend, independent) = (&backend, &independent);
         let checking = scope.spawn(move || {
-            let holds = |lease: &Lease<Backend>| reads::holds(backend, lease, independent);
-            reads::check(handed, holds, || {
-                done.load(std::sync::atomic::Ordering::SeqCst)
+            reads::check(handed, |lease: &Lease<Backend>| {
+                reads::holds(backend, lease, independent)
             })
         });
         // The checker holds each load until it is checked, so this pass may retry where the timed one didn't: what it went through
         // isn't asked.
-        reads::replay(
-            &live_lines,
-            &checked_store,
-            Duration::from_secs(5),
-            |label| {
-                recording.mark(label);
-            },
-        );
-        assert!(reads::settled(|| recording.lines(), Duration::from_secs(5)));
-        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        reads::replay(&live_lines, &checked_store, PATIENCE, |label| {
+            recording.mark(label)
+        });
+        assert!(recording.settled(SETTLING));
+        checked_store.stop_checking();
         checking.join().unwrap().unwrap()
     });
-    let lines = lines(&recording);
-    let count = reads::verdict(&checked, &lines).unwrap();
+    let count = reads::verdict(&checked, &lines(&recording)).unwrap();
     assert_eq!(count, live.loads[2] + 2, "the ones before the mark too");
+}
+
+#[test]
+fn random_requests_ask_distinct_held_experts_and_repeat_with_their_seed() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = checkpoint(dir.path());
+    // Layer 1 holds too few experts to be drawn.
+    let held = BTreeMap::from([(0, (0..EXPERTS).collect::<Vec<_>>()), (1, vec![0, 1])]);
+    let run = |seed| {
+        let store = store(dir.path(), &catalog);
+        let recording = Recording::new();
+        store.record(Arc::clone(&recording));
+        let kept = |key| store.is_reserved(key);
+        let random = reads::random(&store, kept, &held, 3, &mut Draws::new(seed), 40).unwrap();
+        (random, lines(&recording))
+    };
+    let (random, lines) = run(7);
+    assert_eq!((random.requests, random.experts), (40, 120));
+    assert!(random.found > 0 && random.found < 120, "{}", random.found);
+    assert_eq!(random.found + random.loaded, 120);
+    // Every request asked for 3 distinct experts of layer 0, at demand priority.
+    let asked: Vec<_> = (lines.iter())
+        .filter_map(|line| match &line.event {
+            Event::Call { call, .. } => Some(call.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked.len(), 40);
+    for call in &asked {
+        assert_matches!(call, Call::Request { layer: 0, ids, demand: true, .. } if {
+            let mut ids = ids.clone();
+            ids.sort_unstable();
+            ids.dedup();
+            ids.len() == 3
+        });
+    }
+    // The same seed asks the same.
+    let (again, lines_again) = run(7);
+    assert_eq!(again.found, random.found);
+    let ids = |lines: &[Line]| -> Vec<String> {
+        lines
+            .iter()
+            .filter_map(|line| match &line.event {
+                Event::Call { call, .. } => Some(format!("{call:?}")),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(ids(&lines), ids(&lines_again));
+}
+
+#[test]
+fn a_request_finds_what_the_one_before_loaded_and_counts_a_load_that_ends_at_once_as_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = checkpoint(dir.path());
+    let disks = Disks::new(Arc::clone(&catalog))
+        .with(Safetensors::open(dir.path()).unwrap())
+        .unwrap();
+    // No threads that read: each load ends before the request returns.
+    let store = OnDemand::new(Arc::new(Backend::new()), SLOTS, disks).unwrap();
+    let held = BTreeMap::from([(0, (0..EXPERTS).collect::<Vec<_>>())]);
+    let kept = |key| store.is_reserved(key);
+    let ask = || reads::random(&store, kept, &held, 3, &mut Draws::new(5), 1).unwrap();
+    let (cold, warm) = (ask(), ask());
+    assert_eq!((cold.found, cold.loaded), (0, 3));
+    assert_eq!((warm.found, warm.loaded), (3, 0));
 }

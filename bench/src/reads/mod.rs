@@ -7,8 +7,10 @@
 
 mod analysis;
 mod check;
+mod random;
 mod replay;
 
-pub use analysis::{Boundary, Request, Stats, lateness, requests, stats};
-pub use check::{Checked, check, holds, settled, verdict};
-pub use replay::{Divergence, replay};
+pub use analysis::{Boundary, Outcome, Request, Stats, percentiles, requests, stats};
+pub use check::{Checked, check, holds, verdict};
+pub use random::{Random, random};
+pub use replay::{Divergence, Replayed, replay};

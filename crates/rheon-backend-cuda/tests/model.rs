@@ -17,7 +17,7 @@ use rheon_core::{
     ir::{Block, StepShape},
 };
 use rheon_experts::{Hosted, OnDemand, Reader, Resident};
-use rheon_experts_ssd::Disks;
+use rheon_experts_ssd::{Disks, Safetensors};
 use rheon_layers_moe::OnHost;
 use values::floats;
 
@@ -445,7 +445,9 @@ fn on_disk(
 ) -> (tempfile::TempDir, Arc<Disks<made::Packed>>) {
     let dir = tempfile::tempdir().unwrap();
     made.write_to(dir.path());
-    let disks = Disks::open(made.catalog(config), dir.path(), &[]).unwrap();
+    let disks = Disks::new(made.catalog(config))
+        .with(Safetensors::open(dir.path()).unwrap())
+        .unwrap();
     (dir, Arc::new(disks))
 }
 
