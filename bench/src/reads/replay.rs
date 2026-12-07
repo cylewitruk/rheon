@@ -4,7 +4,10 @@ use std::{
     cmp::Reverse,
     collections::{BinaryHeap, HashMap},
     panic,
-    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -249,6 +252,122 @@ fn sleep_until(at: Instant) {
     }
 }
 
+/// A recording's marks, noted in order, each once every request recorded before it has been asked, and before any request recorded
+/// at or after it is: so that the replay's requests fall on the same side of each mark as they did live.
+struct Marks<'a> {
+    /// Each mark's time and label, and how many requests were recorded before it.
+    all: Vec<(f64, &'a str, usize)>,
+    state: Mutex<Noting>,
+    changed: Condvar,
+    /// Whether every mark is noted, so that nobody need lock.
+    done: AtomicBool,
+    /// Set when a thread of the replay panics: nobody waits for a mark any more.
+    cancelled: AtomicBool,
+}
+
+/// Cancels `Marks` if its thread panics, so that no other waits for a request that won't be asked.
+struct Cancel<'m, 'a>(&'m Marks<'a>);
+
+impl Drop for Cancel<'_, '_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.cancelled.store(true, Ordering::Release);
+            drop(self.0.lock());
+            self.0.changed.notify_all();
+        }
+    }
+}
+
+/// How far marks are: those noted, those whose time has come, and the requests asked.
+#[derive(Default)]
+struct Noting {
+    noted: usize,
+    due: usize,
+    asked: usize,
+}
+
+impl<'a> Marks<'a> {
+    /// The marks of `lines`, whose requests are first made at the times `firsts`.
+    fn new(lines: &'a [Line], firsts: &[f64]) -> Self {
+        let all: Vec<_> = (lines.iter())
+            .filter_map(|line| match &line.event {
+                Event::Mark { label } => {
+                    let before = firsts.iter().filter(|&&first| first < line.at).count();
+                    Some((line.at, label.as_str(), before))
+                }
+                _ => None,
+            })
+            .collect();
+        let done = AtomicBool::new(all.is_empty());
+        Self {
+            all,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            done,
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    /// Notes with `mark` each mark whose time has come and whose earlier requests have all been asked. A mark is counted before
+    /// `mark` is called, so that one whose `mark` panics isn't noted again.
+    fn note(&self, state: &mut Noting, mark: &impl Fn(&str)) {
+        while let Some(&(_, label, before)) = self.all.get(state.noted) {
+            if state.noted >= state.due || state.asked < before {
+                break;
+            }
+            state.noted += 1;
+            mark(label);
+            self.changed.notify_all();
+        }
+        if state.noted == self.all.len() {
+            self.done.store(true, Ordering::Release);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Noting> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The time `at` has come: notes the marks up to it that can be, without waiting.
+    fn come(&self, at: f64, mark: &impl Fn(&str)) {
+        if self.done.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.lock();
+        state.due = state
+            .due
+            .max(self.all.partition_point(|&(when, ..)| when <= at));
+        self.note(&mut state, mark);
+    }
+
+    /// Before a request recorded at `at` is asked: waits until every mark up to it is noted.
+    fn before(&self, at: f64, mark: &impl Fn(&str)) {
+        if self.done.load(Ordering::Acquire) {
+            return;
+        }
+        let up_to = self.all.partition_point(|&(when, ..)| when <= at);
+        let mut state = self.lock();
+        state.due = state.due.max(up_to);
+        self.note(&mut state, mark);
+        while state.noted < up_to && !self.cancelled.load(Ordering::Acquire) {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// A request has been asked (its first attempt made), or skipped.
+    fn asked(&self, mark: &impl Fn(&str)) {
+        if self.done.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.lock();
+        state.asked += 1;
+        self.note(&mut state, mark);
+    }
+}
+
 /// Asks `store` what `lines` say was asked, at the recorded times from now: each recorded thread's requests on a thread of its own,
 /// in order. Each lease is let go of when the recording says, a needed one only once its load has ended. A scoped request that fails
 /// for want of room where it succeeded live is retried as its caller does: letting go of held guesses, pausing guesses until a
@@ -273,7 +392,9 @@ where
         .collect();
     let end = lines.last().map_or(0.0, |line| line.at);
     let mut threads: HashMap<u64, Vec<Request>> = HashMap::new();
+    let mut firsts = Vec::new();
     for request in requests(lines) {
+        firsts.push(request.first);
         threads.entry(request.thread).or_default().push(request);
     }
     let released = &released;
@@ -281,31 +402,42 @@ where
     let start = Instant::now();
     let due = |at: f64| start + Duration::from_secs_f64(at.max(0.0));
     let (divergence, late) = (Mutex::new(Divergence::default()), Mutex::new(Vec::new()));
+    let marks = Marks::new(lines, &firsts);
+    let (marks, mark) = (&marks, &mark);
     let panicked = thread::scope(|scope| {
         scope.spawn(|| releaser.run());
+        // Marks at their times; a request made after a mark notes it first, however late this thread wakes.
         scope.spawn(|| {
-            for line in lines {
-                if let Event::Mark { label } = &line.event {
-                    sleep_until(due(line.at));
-                    mark(label);
-                }
+            let _cancel = Cancel(marks);
+            for &(at, ..) in &marks.all {
+                sleep_until(due(at));
+                marks.come(at, mark);
             }
         });
         let workers: Vec<_> = (threads.into_values())
             .map(|requests| {
                 let (releaser, divergence, late) = (&releaser, &divergence, &late);
                 scope.spawn(move || {
+                    let _cancel = Cancel(marks);
                     let mut seen = Divergence::default();
                     let mut lateness = Vec::with_capacity(requests.len());
                     for request in requests {
                         // A guess is skipped when it comes while guesses are paused, not before.
                         sleep_until(due(request.first));
+                        marks.before(request.first, mark);
                         if !request.call.needed() && releaser.paused() {
                             seen.skipped += 1;
+                            marks.asked(mark);
                             continue;
                         }
-                        let (leases, first) =
-                            attempt(store, &request, (patience, &due), releaser, &mut seen);
+                        let asked = || marks.asked(mark);
+                        let (leases, first) = attempt(
+                            store,
+                            &request,
+                            (patience, &due),
+                            (releaser, asked),
+                            &mut seen,
+                        );
                         lateness.push(
                             (first.saturating_duration_since(due(request.first))).as_secs_f64()
                                 * 1e3,
@@ -393,9 +525,16 @@ fn attempt<B: Backend, S: ExpertStore<B>>(
     store: &S,
     request: &Request,
     (patience, due): (Duration, &impl Fn(f64) -> Instant),
-    releaser: &Releaser<B>,
+    (releaser, asked): (&Releaser<B>, impl FnOnce()),
     seen: &mut Divergence,
 ) -> (Option<Vec<Lease<B>>>, Instant) {
+    // Told once the first attempt has been made, or that there is none.
+    let mut asked = Some(asked);
+    let mut tell = || {
+        if let Some(asked) = asked.take() {
+            asked();
+        }
+    };
     let _scope = request.scoped.then(|| RequestScope::open(request.retries));
     let mut first = None;
     // One deadline for the request, from its first failure for want of room, as its caller has.
@@ -404,7 +543,9 @@ fn attempt<B: Backend, S: ExpertStore<B>>(
         sleep_until(due(*at));
         let now = Instant::now();
         let first = *first.get_or_insert(now);
-        match ask(store, &request.call) {
+        let answer = ask(store, &request.call);
+        tell();
+        match answer {
             Ok(leases) => {
                 seen.sooner += usize::from(!matches!(live, Outcome::Leases(_)));
                 return (Some(leases), first);
@@ -454,18 +595,33 @@ fn attempt<B: Backend, S: ExpertStore<B>>(
             }
         }
     }
+    tell();
     (None, first.unwrap_or_else(Instant::now))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{borrow::Cow, ops::Range, sync::Arc};
+    use std::{
+        borrow::Cow,
+        ops::Range,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread,
+        time::Duration,
+    };
 
     use rheon_backend_cpu::Backend;
     use rheon_core::{ExpertKey, ExpertStore as _, Lease, Priority, Result};
-    use rheon_experts::{OnDemand, Reader, recording::Leased};
+    use rheon_experts::{
+        OnDemand, Reader,
+        recording::{Event, Leased, Line},
+    };
 
-    use super::matched;
+    use rheon_experts::recording::Call;
+
+    use super::{Cancel, Divergence, Marks, Outcome, Releaser, Request, attempt, matched};
 
     /// Records of one byte, each of its expert's number.
     struct Bytes;
@@ -558,5 +714,123 @@ mod tests {
             tags(&live(&[3, 3]), &leases(&store, &[3, 3])),
             (vec![Some(1), Some(2)], 0)
         );
+    }
+
+    #[test]
+    fn a_mark_waits_for_the_requests_before_it_and_holds_back_those_after() {
+        let mark = |at, label: &str| Line {
+            at,
+            event: Event::Mark {
+                label: label.into(),
+            },
+        };
+        let lines = [mark(1.0, "a"), mark(3.0, "b")];
+        // Requests first made at 0.5 and 1.0 (a tie, after "a"), and at 2.0.
+        let marks = Marks::new(&lines, &[0.5, 1.0, 2.0]);
+        let noted = Mutex::new(Vec::new());
+        let note = |label: &str| noted.lock().unwrap().push(label.to_owned());
+        thread::scope(|scope| {
+            // The request at 1.0 waits for "a", whose time it brings, which waits for the one at 0.5, delayed.
+            let after = scope.spawn(|| {
+                marks.before(1.0, &note);
+                noted.lock().unwrap().push("asked 1.0".into());
+            });
+            parked(&marks, 1);
+            assert!(noted.lock().unwrap().is_empty());
+            noted.lock().unwrap().push("asked 0.5".into());
+            marks.asked(&note);
+            after.join().unwrap();
+        });
+        assert_eq!(*noted.lock().unwrap(), ["asked 0.5", "a", "asked 1.0"]);
+        marks.asked(&note);
+        marks.asked(&note);
+        // "b" once its time comes, its three earlier requests asked; once.
+        marks.come(5.0, &note);
+        marks.come(5.0, &note);
+        assert_eq!(noted.lock().unwrap().last().map(String::as_str), Some("b"));
+        assert_eq!(
+            noted.lock().unwrap().iter().filter(|l| *l == "b").count(),
+            1
+        );
+    }
+
+    /// Waits until a thread in `Marks::before` has brought `due` marks' times: it has since been waiting, as it doesn't let go of
+    /// the lock between.
+    fn parked(marks: &Marks<'_>, due: usize) {
+        while marks.lock().due < due {
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_mark_whose_note_panics_is_not_noted_again() {
+        let lines = [Line {
+            at: 1.0,
+            event: Event::Mark { label: "a".into() },
+        }];
+        let marks = Marks::new(&lines, &[]);
+        let calls = AtomicUsize::new(0);
+        let note = |_: &str| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            panic!("noting a mark");
+        };
+        thread::scope(|scope| {
+            assert!(scope.spawn(|| marks.come(1.0, &note)).join().is_err());
+        });
+        marks.come(1.0, &note);
+        marks.before(1.0, &note);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_panic_before_a_mark_wakes_those_waiting_for_it() {
+        let lines = [Line {
+            at: 1.0,
+            event: Event::Mark { label: "a".into() },
+        }];
+        let marks = Marks::new(&lines, &[0.5, 1.0]);
+        let note = |_: &str| {};
+        thread::scope(|scope| {
+            let waiting = scope.spawn(|| marks.before(1.0, &note));
+            parked(&marks, 1);
+            let failing = scope.spawn(|| {
+                let _cancel = Cancel(&marks);
+                panic!("a request before the mark");
+            });
+            assert!(failing.join().is_err());
+            waiting.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_request_is_counted_asked_at_its_first_attempt_not_after_its_retries() {
+        let store = OnDemand::new(Arc::new(Backend::new()), 1, Bytes).unwrap();
+        let held = leases(&store, &[1]);
+        let request = Request {
+            first: 0.0,
+            thread: 0,
+            scoped: true,
+            retries: true,
+            call: Call::Request {
+                layer: 0,
+                ids: vec![2],
+                rows: 1,
+                used: vec![1],
+                demand: true,
+            },
+            attempts: vec![(0.0, Outcome::Leases(live(&[2])))],
+        };
+        let now = std::time::Instant::now();
+        let mut seen = Divergence::default();
+        // Only what is done once the request is counted asked makes room, as a mark that waits for it would.
+        let (got, _) = attempt(
+            &store,
+            &request,
+            (Duration::from_secs(5), &|_| now),
+            (&Releaser::new(), move || drop(held)),
+            &mut seen,
+        );
+        assert_eq!(got.map(|l| l.len()), Some(1));
+        assert_eq!((seen.retried, seen.gave_up), (1, 0));
     }
 }
