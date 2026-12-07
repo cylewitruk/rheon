@@ -29,10 +29,6 @@ rheon-mixers.workspace = true
 rheon-states.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 
-[target.'cfg(unix)'.dependencies]
-rheon-decoder = { workspace = true, features = ["tables-on-disk"] }
-rheon-experts-ssd.workspace = true
-
 [dev-dependencies]
 rheon-tokens.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "ffn", "moe", "residual", "ssm"] }

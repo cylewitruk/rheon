@@ -1,12 +1,12 @@
 //! Qwen4's n-gram embeddings against their authors' public code: `fixtures/generate_ngrams.py` records that. And the part in pieces
 //! against the whole.
 
-use std::path::Path;
+use std::{convert::Infallible, path::Path};
 
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
-    Backend as _, Completion as _, DType, Dense, DenseMatrix, Queue as _, Result, TensorDesc,
-    TensorSource as _, TensorView, WeightArithmetic, ir::Effect,
+    Backend as _, Completion as _, DType, Dense, DenseMatrix, Queue as _, ReadBack as _, Result,
+    TableRows, TensorDesc, TensorSource as _, TensorView, WeightArithmetic, ir::Effect,
 };
 use rheon_decoder::{NGrams, NGramsParams, NGramsWeights, Tables, TokenPart};
 use rheon_layers_base::{Embedding, KeptTensor, Linear, NormParams, Product, RmsNormOnce as _};
@@ -14,6 +14,10 @@ use rheon_layers_embed::{GateParams, NGramHash, NGramIds as _, StreamGate as _};
 use rheon_layers_residual::Streams;
 use rheon_states::{Access, Held, Place, Recurrent, State as _};
 use rheon_weights_safetensors::Safetensors;
+
+use host::HostRows;
+
+mod host;
 
 const STREAMS: usize = 4;
 const HIDDEN: usize = 8;
@@ -85,6 +89,19 @@ impl Case {
     }
 
     fn part(&self) -> (NGramsParams, NGramsWeights<Matrix, Backend>) {
+        self.part_with(Tables::InMemory(self.matrix("tables")))
+    }
+
+    /// The fixture's tables as rows that the host gathers.
+    fn host_rows(&self) -> HostRows {
+        HostRows::new(self.dtype, WIDTH, self.view("tables").bytes().to_vec())
+    }
+
+    /// The part, with `tables`.
+    fn part_with<R>(
+        &self,
+        tables: Tables<Matrix, R>,
+    ) -> (NGramsParams, NGramsWeights<Matrix, Backend, R>) {
         let params = NGramsParams {
             hash: self.hash(),
             dtype: self.dtype,
@@ -100,7 +117,7 @@ impl Case {
             bias: None,
         };
         let weights = NGramsWeights {
-            tables: Tables::InMemory(self.matrix("tables")),
+            tables,
             key: product("key_proj.weight"),
             value: product("value_proj.weight"),
             key_norm: self.f32s("key_norm"),
@@ -140,10 +157,20 @@ const TYPES: [(&str, DType); 2] = [("float32", DType::F32), ("bfloat16", DType::
 
 /// The streams after the part, for every row, run in steps that begin at `cuts`.
 fn run(case: &Case, cuts: &[usize]) -> Result<Vec<f32>> {
-    let (params, weights) = case.part();
+    run_with::<Infallible>(case, cuts, Tables::InMemory(case.matrix("tables")))
+}
+
+/// The same, with `tables`: if their rows are the host's, it reads each step's ids back, gathers their rows and binds them.
+fn run_with<R: TableRows>(
+    case: &Case,
+    cuts: &[usize],
+    tables: Tables<Matrix, R>,
+) -> Result<Vec<f32>> {
+    type Part<R> = NGrams<R>;
+    let (params, weights) = case.part_with(tables);
     let state = params.state()?;
     let shape = Shape(case.dtype, STREAMS, HIDDEN);
-    <NGrams as TokenPart<Backend, Dense, Recurrent>>::check(
+    <Part<R> as TokenPart<Backend, Dense, Recurrent>>::check(
         &params,
         &weights,
         &shape,
@@ -162,7 +189,6 @@ fn run(case: &Case, cuts: &[usize]) -> Result<Vec<f32>> {
         };
         let mut step = Recurrent::stage(&b, &state, &kept, at)?;
         let queue = b.new_queue()?;
-        let mut batch = queue.batch();
         let mut out = b.alloc(&TensorDesc::new(case.dtype, [at.rows, STREAMS * HIDDEN]))?;
         let mut held = [Held {
             params: &state,
@@ -172,12 +198,28 @@ fn run(case: &Case, cuts: &[usize]) -> Result<Vec<f32>> {
         }];
         let tokens = Buffer::from_bytes(case.view("tokens").bytes()[start * 4..end * 4].to_vec());
         let streams = case.part_rows("streams", start..end, STREAMS * HIDDEN);
-        <NGrams as TokenPart<Backend, Dense, Recurrent>>::encode(
+        let gathered = if weights.tables.in_memory().is_some() {
+            None
+        } else {
+            let mut batch = queue.batch();
+            let ids = <Part<R> as TokenPart<Backend, Dense, Recurrent>>::ids(
+                &b, &mut batch, &params, &weights, &tokens, &mut held,
+            )?;
+            queue.commit(batch).wait_host()?;
+            let ids = b.read_back(&ids)?;
+            let pending =
+                <Part<R> as TokenPart<Backend, Dense, Recurrent>>::start(&params, &weights, &ids)?;
+            Some(<Part<R> as TokenPart<Backend, Dense, Recurrent>>::finish(
+                &b, &params, pending,
+            )?)
+        };
+        let mut batch = queue.batch();
+        <Part<R> as TokenPart<Backend, Dense, Recurrent>>::encode(
             &b,
             &mut batch,
             &params,
             &weights,
-            (&tokens, None),
+            (&tokens, gathered.as_ref()),
             &streams,
             &mut held,
             &mut out,
@@ -295,6 +337,20 @@ fn the_part_in_pieces_is_the_whole() {
 }
 
 #[test]
+fn rows_the_host_gathers_give_the_bytes_of_tables_in_memory() {
+    for t in TYPES {
+        let case = Case::new(t);
+        let each: Vec<usize> = (1..case.rows()).collect();
+        for cuts in [&[][..], &[6, 7, 8], &[2, 11, 20], &each] {
+            let memory = run(&case, cuts).unwrap();
+            let host = run_with(&case, cuts, Tables::FromHost(case.host_rows())).unwrap();
+            let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&host), bits(&memory), "{t:?} {cuts:?}");
+        }
+    }
+}
+
+#[test]
 fn the_gate_is_the_authors() {
     for t in TYPES {
         let case = Case::new(t);
@@ -395,4 +451,19 @@ fn a_part_of_other_streams_or_weights_is_refused() {
     let (_, mut one) = case.part();
     one.key_norm = Buffer::from_f32s(&[1.0; HIDDEN]);
     assert!(check(&Shape(DType::F32, STREAMS, HIDDEN), &one).is_err());
+    // Rows from the host of another type, or width.
+    let rows = |dtype, width| {
+        let (_, weights) =
+            case.part_with(Tables::FromHost(HostRows::new(dtype, width, vec![0; 64])));
+        <NGrams<HostRows> as TokenPart<Backend, Dense, Recurrent>>::check(
+            &params,
+            &weights,
+            &Shape(DType::F32, STREAMS, HIDDEN),
+            &state,
+            Effect::Writes,
+        )
+    };
+    assert!(rows(DType::F32, WIDTH).is_ok());
+    assert!(rows(DType::BF16, WIDTH).is_err());
+    assert!(rows(DType::F32, WIDTH + 1).is_err());
 }

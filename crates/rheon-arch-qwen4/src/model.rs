@@ -1,13 +1,13 @@
 //! The models' choices, the names of their tensors, and loading them.
 
-use std::{collections::BTreeMap, marker::PhantomData, sync::Arc};
+use std::{collections::BTreeMap, convert::Infallible, marker::PhantomData, sync::Arc};
 
 use rheon_arch_qwen35::{
     Experts, Route, delta, delta_layer, expert_names_of, gated_attention, names, route_of, router,
     router_values, shared,
 };
 use rheon_core::{
-    Backend, DType, Error, ExpertCatalog, ExpertStore, LayerNames, QuantFormat, Result,
+    Backend, DType, Error, ExpertCatalog, ExpertStore, LayerNames, QuantFormat, Result, TableRows,
     TensorSource,
     ir::{Effect, StateUse},
 };
@@ -17,8 +17,6 @@ use rheon_decoder::{
     StreamJoinWeights, Table, TableParams, TableWeights, Tables, Work,
 };
 use rheon_experts::{Part as StackedPart, Stacks};
-#[cfg(unix)]
-use rheon_experts_ssd::TableRows;
 use rheon_layers_attn::{AttendPicked, PickBlocks, PoolKeys, Rotate, Softmax};
 use rheon_layers_base::{
     Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, Product, RmsNormOnce,
@@ -37,7 +35,7 @@ use rheon_mixers::{
 };
 use rheon_states::State;
 
-use crate::{Config, FeedKind, LayerKind, hash};
+use crate::{Config, FeedKind, LayerKind, config, hash};
 
 /// What a Qwen4 keeps of a sequence, in each of its states.
 type ModelState = rheon_states::Either<
@@ -53,6 +51,9 @@ type MixerParts<B, Q> = (
 );
 type MixerParams<B, Q> = <Mixer as MixerOf<B, Q>>::Params;
 type MixerWeights<B, Q> = <Mixer as MixerOf<B, Q>>::Weights;
+
+/// N-grams' settings and weights, their tables' rows `H` if the host gathers them.
+type NGramParts<B, Q, H> = (NGramsParams, NGramsWeights<<B as Linear<Q>>::Matrix, B, H>);
 
 /// Attention over the rows an index picks: a gate on its output, norms of query and key heads, and heads that turn in part.
 pub type IndexedAttention = Attention<GatedGrouped, Indexed, Softmax, RmsHeads, PartialRotary>;
@@ -93,17 +94,19 @@ impl<B, Q: QuantFormat> Qwen4Ops<Q> for B where
 {
 }
 
-/// Qwen4 with experts (`qwen4_moe`, `qwen4_exp`), with weights in format `Q`.
+/// Qwen4 with experts (`qwen4_moe`, `qwen4_exp`), with weights in format `Q`, its n-gram tables in memory or rows `H` that the host
+/// gathers.
 #[derive(Debug)]
-pub struct Qwen4Moe<Q>(PhantomData<fn() -> Q>);
+pub struct Qwen4Moe<Q, H = Infallible>(PhantomData<fn() -> (Q, H)>);
 
 /// Qwen4 without them (`qwen4`).
 #[derive(Debug)]
 pub struct Qwen4Dense<Q>(PhantomData<fn() -> Q>);
 
-/// A Qwen4 with experts on backend `B`, with weights in format `Q`, whose experts come from store `S` and run on the device by `D`.
-pub type Qwen4<B, Q, S, D = OnHost, R = Route> =
-    Decoder<Qwen4Moe<Q>, B, Routed<B, Experts<Q>, R, S, D>>;
+/// A Qwen4 with experts on backend `B`, with weights in format `Q`, whose experts come from store `S` and run on the device by `D`,
+/// routed by `R`, its n-gram tables' rows gathered by the host as `H` if it was loaded so.
+pub type Qwen4<B, Q, S, D = OnHost, R = Route, H = Infallible> =
+    Decoder<Qwen4Moe<Q, H>, B, Routed<B, Experts<Q>, R, S, D>>;
 
 /// A Qwen4 without experts.
 pub type Qwen4Plain<B, Q> = Decoder<Qwen4Dense<Q>, B>;
@@ -160,12 +163,12 @@ fn draft_layout(config: &Config, follows: Work<StateUse, ()>) -> Result<Option<D
     }))
 }
 
-impl<Q: QuantFormat> Model for Qwen4Moe<Q> {
+impl<Q: QuantFormat, H: TableRows> Model for Qwen4Moe<Q, H> {
     type Config = Config;
     type Quant = Q;
     type Mixer = Mixer;
     type Feed = Scaled<Gated>;
-    type Tokens = NGrams;
+    type Tokens = NGrams<H>;
     type Shortcut = GatedStreams;
     type Ends = Table<Copied>;
     type Join = StreamJoin;
@@ -182,9 +185,8 @@ impl<Q: QuantFormat> Model for Qwen4Moe<Q> {
         &config.ends
     }
 
-    #[cfg(unix)]
     fn rows_from_host(config: &Config, _: u16) -> bool {
-        config.tables.is_some()
+        config.tables_from_host()
     }
 }
 
@@ -419,12 +421,14 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
         Ok(())
     }
 
-    /// The n-grams before layer `layer`, the `at`-th of them, and their state's settings.
-    fn ngrams(
+    /// The n-grams before layer `layer`, the `at`-th of them, and their state's settings: their tables' rows from `open`, given the
+    /// tables' names, if there is one; else in memory.
+    fn ngrams<H: TableRows>(
         &self,
         layer: usize,
         at: usize,
-    ) -> Result<(NGramsParams, NGramsWeights<B::Matrix, B>)> {
+        open: Option<&impl Fn(&[String]) -> Result<H>>,
+    ) -> Result<NGramParts<B, Q, H>> {
         let c = self.config;
         let n = c
             .ngrams
@@ -451,10 +455,9 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
             .map(|i| format!("{table}.shard_{i}"))
             .take_while(|shard| self.loader.format.matrix(self.loader.source, shard).is_ok())
             .collect();
-        // Read from disk, not joined.
-        #[cfg(unix)]
-        let on_disk = (c.tables.as_ref())
-            .map(|disk| {
+        // Gathered by the host, not joined.
+        let from_host = open
+            .map(|open| {
                 let names: Vec<String> = if shards.is_empty() {
                     vec![format!("{table}.weight")]
                 } else {
@@ -463,19 +466,17 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
                         .map(|shard| format!("{shard}.weight"))
                         .collect()
                 };
-                let on_disk = TableRows::open(&disk.dir, &names, disk.reading)?;
-                if on_disk.rows() != rows as u64 {
+                let opened = open(&names)?;
+                if opened.rows() != rows as u64 {
                     return Err(Error::Shape(format!(
                         "tables of {} rows, not {rows}",
-                        on_disk.rows()
+                        opened.rows()
                     )));
                 }
-                Ok(Tables::OnDisk(on_disk))
+                Ok(Tables::FromHost(opened))
             })
             .transpose()?;
-        #[cfg(not(unix))]
-        let on_disk = None;
-        let tables = match (on_disk, shards.is_empty()) {
+        let tables = match (from_host, shards.is_empty()) {
             (Some(tables), _) => tables,
             (None, true) => Tables::InMemory(self.loader.matrix(&table, rows, width)?),
             (None, false) => Tables::InMemory(self.loader.joined(&shards, [rows, width])?),
@@ -806,7 +807,7 @@ pub fn load_routed<B, Q, S, D, R>(
     config: &Config,
     format: &Q,
     source: &impl TensorSource,
-    (catalog, store): (Arc<ExpertCatalog<Experts<Q>>>, S),
+    experts: (Arc<ExpertCatalog<Experts<Q>>>, S),
     routed: impl FnOnce(&B, &ExpertCatalog<Experts<Q>>, &S) -> Result<D>,
 ) -> Result<Qwen4<B, Q, S, D, R>>
 where
@@ -816,7 +817,32 @@ where
     R: Routes<B, Params = PartedParams<OfScoresParams>, Weights = PartedWeights<B, Vec<f32>>>,
     D: RunsRouted<B, Experts<Q>, R>,
 {
-    let c = config.typed(stored(source)?);
+    let open = None::<&fn(&[String]) -> Result<Infallible>>;
+    load_with_rows(backend, config, format, source, experts, routed, open)
+}
+
+/// As [`load_routed`], its n-gram tables' rows gathered by the host from what `open` makes of each layer's table names (its shards in
+/// order, or its one `.weight`), if given; in memory if not. The model, and the plans of its settings, take rows from the host only
+/// then.
+pub fn load_with_rows<B, Q, S, D, R, H>(
+    backend: Arc<B>,
+    config: &Config,
+    format: &Q,
+    source: &impl TensorSource,
+    (catalog, store): (Arc<ExpertCatalog<Experts<Q>>>, S),
+    routed: impl FnOnce(&B, &ExpertCatalog<Experts<Q>>, &S) -> Result<D>,
+    open: Option<&impl Fn(&[String]) -> Result<H>>,
+) -> Result<Qwen4<B, Q, S, D, R, H>>
+where
+    B: Qwen4Ops<Q> + RouteSteps + MoeBlock<Swiglu, Q> + Add + NGramIds + StreamGate + ShortConv,
+    Q: QuantFormat,
+    S: ExpertStore<B> + Send + Sync + 'static,
+    R: Routes<B, Params = PartedParams<OfScoresParams>, Weights = PartedWeights<B, Vec<f32>>>,
+    D: RunsRouted<B, Experts<Q>, R>,
+    H: TableRows,
+{
+    let mut c = config.typed(stored(source)?);
+    config::set_tables_from_host(&mut c, open.is_some());
     let FeedKind::Experts {
         experts,
         top,
@@ -830,7 +856,7 @@ where
     let r = reader(&*backend, format, source, &c)?;
     let dtype = c.streams.dtype;
     let tokens = |layer, at| {
-        let (params, weights) = r.ngrams(layer, at)?;
+        let (params, weights) = r.ngrams(layer, at, open)?;
         let state = Or::First(params.state()?);
         let used = written(c.layers.len() + at)?;
         Ok((state, Work::Tokens((used, params, weights))))
@@ -839,7 +865,7 @@ where
         let feed = shared(&r.loader, dtype, [c.hidden, inner], mlp)?;
         Ok(Work::Experts(at, Some(feed)))
     };
-    let model = body::<Qwen4Moe<Q>, B, Q, _, _, _>(&r, tokens, follows)?;
+    let model = body::<Qwen4Moe<Q, H>, B, Q, _, _, _>(&r, tokens, follows)?;
     let mut routers = BTreeMap::new();
     for (at, mlp) in feeds(&c, r.prefix).into_iter().enumerate() {
         let at = u16::try_from(at).map_err(|_| Error::InvalidConfig("too many layers".into()))?;

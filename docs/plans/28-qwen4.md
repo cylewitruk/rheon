@@ -594,7 +594,8 @@ read from disk gives the bytes of tables in memory, on the CPU and on Metal, who
 kept in part and a fork go on as never checked, and steps encoded at once on two threads read their own rows. Tables on disk are
 the decoder's feature `tables-on-disk`, on Unix. `Safetensors` keeps tensors of other types as raw bytes (`raw`, also on
 `TensorSource`), and Qwen4's loader checks the hash's buffers against its derivation where a checkpoint keeps them. The waits are
-measured at step 10.
+measured at step 10. [Plan 35](35-table-rows.md) has since put the rows behind core's `TableRows`: `rheon-experts-ssd`'s `DiskRows`
+reads them, `Tables::FromHost` holds them, and Qwen4's loader is handed their opener in place of `Config::tables`.
 
 ### The checkpoint on one host, then two (step 10)
 

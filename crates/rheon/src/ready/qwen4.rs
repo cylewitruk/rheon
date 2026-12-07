@@ -13,9 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rheon_arch_qwen4::{
-    Config, FeedKind, Qwen4, TablesOnDisk, load_routed, mlx_stacks, names, stacks,
-};
+use rheon_arch_qwen4::{Config, FeedKind, Qwen4, load_with_rows, mlx_stacks, names, stacks};
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{
     Backend as _, Completion as _, DType, Described, Error, ExpertCatalog, ExpertKey,
@@ -24,7 +22,7 @@ use rheon_core::{
 };
 use rheon_experts::{Recording, Stacked, Stacks};
 use rheon_experts_ssd::{
-    Reading, Reads,
+    DiskRows, Reading, Reads,
     contiguous::{self, Manifest, Progress},
 };
 use rheon_layers_moe::{Best, Lists, OfScores, Packed, Softmax};
@@ -63,8 +61,8 @@ pub type Experts = rheon_arch_qwen4::Experts<Affine>;
 pub type Store = metal::Store<Experts>;
 /// Its route: finished on the device, which every layer that lands reads, so that every arm reads the same picks.
 pub type Route = Packed<Softmax, Best, OfScores>;
-/// The model: layers whose experts all stay run from the route on the device.
-pub type Model = Qwen4<Backend, Affine, Arc<Store>, Lists<Backend, Experts>, Route>;
+/// The model: layers whose experts all stay run from the route on the device; its n-gram tables' rows read from disk, if asked for.
+pub type Model = Qwen4<Backend, Affine, Arc<Store>, Lists<Backend, Experts>, Route, DiskRows>;
 /// A guesser of experts, if guesses are asked for.
 pub type Guesser = metal::Guesser<Experts>;
 /// The engine of one host: one rank, with no links.
@@ -254,16 +252,6 @@ fn config(dir: &Path, settings: &Settings) -> Result<(Config, Config, serde_json
     let read: Config = serde_json::from_str(&document).map_err(failed)?;
     let mut config = read.clone();
     config.guessing = guesses(&read, settings.model.guessing);
-    let tables = &settings.tables;
-    let reading = Reading {
-        window: bytes(tables.window_kb, 1024)?,
-        threads: tables.threads,
-        budget: bytes(tables.cache_mib, 1 << 20)?,
-    };
-    config.tables = tables.on_disk.then(|| TablesOnDisk {
-        dir: dir.to_owned(),
-        reading,
-    });
     Ok((read, config, whole))
 }
 
@@ -461,15 +449,22 @@ fn host<'a, T: TensorSource, L: Requests>(
     })
 }
 
-/// The model.
-fn model<T: TensorSource>(host: &Host<'_, T>) -> Result<Model> {
-    load_routed(
+/// The model, its n-gram tables' rows read from the checkpoint's files in `dir` if `tables` say so.
+fn model<T: TensorSource>(host: &Host<'_, T>, dir: &Path, tables: &TableSettings) -> Result<Model> {
+    let reading = Reading {
+        window: bytes(tables.window_kb, 1024)?,
+        threads: tables.threads,
+        budget: bytes(tables.cache_mib, 1 << 20)?,
+    };
+    let open = |names: &[String]| DiskRows::open(dir, names, reading);
+    load_with_rows(
         Arc::clone(&host.backend),
         &host.config,
         &host.format,
         &host.tensors,
         (Arc::clone(&host.catalog), Arc::clone(&host.store)),
         Lists::new,
+        tables.on_disk.then_some(&open),
     )
 }
 
@@ -522,8 +517,8 @@ fn lead_on<'a, T: TensorSource>(
     let owner = |key: ExpertKey| u16::from(!disks.has(key) || in_share(key, share));
     let placement = Placement::by_rule(0, layers.collect::<Vec<_>>(), owner);
     load(&host, (&placement, 0), settings)?;
-    let model = model(&host)?;
-    let (config, state) = (host.config.clone(), model.state()?);
+    let model = model(&host, folder.dir, &settings.tables)?;
+    let (config, state) = (model.config().clone(), model.state()?);
     let queue = host.backend.new_queue()?;
     let links = BTreeMap::from([(1, Arc::clone(link))]);
     let (engine, slot) = engine_settings(&settings.engine, folder.dir)?;
@@ -796,8 +791,8 @@ pub fn alone<'a, T: TensorSource>(
     metal::holds(&placement, 0, |key| disks.has(key))?;
     let stays = load(&host, (&placement, 0), settings)?;
     let guesses = guesser(&host, &placement, settings, stays)?;
-    let model = model(&host)?;
-    let (config, state) = (host.config.clone(), model.state()?);
+    let model = model(&host, folder.dir, &settings.tables)?;
+    let (config, state) = (model.config().clone(), model.state()?);
     let queue = host.backend.new_queue()?;
     let (engine, slot) = engine_settings(&settings.engine, folder.dir)?;
     let parts = (
@@ -900,22 +895,15 @@ mod tests {
             "/../rheon-arch-qwen4/tests/fixtures/moe.json"
         );
         let with: Config = serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
-        let without = Config {
-            guesses: Vec::new(),
-            ..with.clone()
-        };
+        let mut without = with.clone();
+        without.guesses = Vec::new();
         assert!(guesses(&with, Guessing::Auto(Auto::Auto)));
         assert!(!guesses(&without, Guessing::Auto(Auto::Auto)));
         // `true` insists: a model without one is refused, as before.
         assert!(guesses(&without, Guessing::Set(true)));
-        assert!(
-            Config {
-                guessing: true,
-                ..without
-            }
-            .validate()
-            .is_err()
-        );
+        let mut insisting = without;
+        insisting.guessing = true;
+        assert!(insisting.validate().is_err());
         assert!(!guesses(&with, Guessing::Set(false)));
         // Each spelling reads.
         for (given, wanted) in [

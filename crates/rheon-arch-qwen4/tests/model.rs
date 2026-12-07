@@ -12,13 +12,13 @@ use std::{
 
 use rheon_arch_qwen4::{
     Config, Experts, FeedKind, Qwen4, Qwen4Plain, catalog, hash, load, load_dense, load_routed,
-    routers,
+    load_with_rows, routers,
 };
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Backend as _, CacheRows, Commit, Completion as _, DType, Dense, Draft, Drive, ExpertArithmetic,
-    ExpertCatalog, ExpertKey, Guesses, ParamUse, Queue as _, RecordArithmetic, Routing, Sequence,
-    Step, TensorDesc, TensorSource as _, TensorView, best_token,
+    Architecture as _, Backend as _, CacheRows, Commit, Completion as _, DType, Dense, Draft,
+    Drive, ExpertArithmetic, ExpertCatalog, ExpertKey, Guesses, ParamUse, Queue as _,
+    RecordArithmetic, Routing, Sequence, Step, TensorDesc, TensorSource, TensorView, best_token,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, Seeds, StepShape, backward},
     lower::Arch,
 };
@@ -33,7 +33,15 @@ use rheon_states::{KeptPaired, Or};
 use rheon_weights_safetensors::Safetensors;
 use serde_json::Value;
 
+use host::HostRows;
+
+#[path = "../../rheon-decoder/tests/host/mod.rs"]
+mod host;
+
 type Moe = Qwen4<Backend, Dense, Resident<Backend>>;
+/// The same, its tables' rows the host's if it was loaded so.
+type WithRows =
+    Qwen4<Backend, Dense, Resident<Backend>, OnHost, rheon_arch_qwen35::Route, HostRows>;
 type Plain = Qwen4Plain<Backend, Dense>;
 type Source = Arc<Safetensors<Vec<u8>>>;
 
@@ -74,6 +82,19 @@ fn moe(source: &Source, config: &Config) -> Moe {
 
 /// The same, or why it can't load.
 fn loaded(source: &Source, config: &Config) -> rheon_core::Result<Moe> {
+    let (backend, catalog, store) = every_expert(source, config)?;
+    load(backend, config, &Dense, source, catalog, store)
+}
+
+/// A backend, a catalog of experts, and a store that holds them.
+type Held = (
+    Arc<Backend>,
+    Arc<ExpertCatalog<Experts<Dense>>>,
+    Resident<Backend>,
+);
+
+/// A backend, and every expert of `config` in a store.
+fn every_expert(source: &Source, config: &Config) -> rheon_core::Result<Held> {
     let catalog = Arc::new(catalog(config, &Dense, source)?);
     let reader = SourceReader::new(Arc::clone(&catalog), Arc::clone(source));
     let FeedKind::Experts { experts, .. } = config.feed else {
@@ -89,7 +110,7 @@ fn loaded(source: &Source, config: &Config) -> rheon_core::Result<Moe> {
     });
     let backend = Arc::new(Backend::new());
     let store = Resident::load(&*backend, &reader, keys)?;
-    load(backend, config, &Dense, source, catalog, store)
+    Ok((backend, catalog, store))
 }
 
 fn dense(source: &Source, config: &Config) -> Plain {
@@ -521,6 +542,121 @@ fn tables_in_shards_are_the_whole() {
     assert_ne!(sorted, shards);
     assert_ne!(rows(loader.joined(&sorted, [1032, 2]).unwrap()), whole);
     assert!(loader.joined(&shards[..10], [1032, 2]).is_err());
+}
+
+/// The fixture's tensors, each n-gram table whole as one `.weight`, its shards hidden.
+struct Whole<'a>(&'a Safetensors<Vec<u8>>);
+
+impl TensorSource for Whole<'_> {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        if name.contains(".ngram_embedding.shard_") {
+            return None;
+        }
+        match name.strip_suffix(".ngram_embedding.weight") {
+            Some(table) => TensorSource::tensor(self.0, &format!("{table}.whole.weight")),
+            None => TensorSource::tensor(self.0, name),
+        }
+    }
+
+    fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+        TensorSource::raw(self.0, name)
+    }
+}
+
+/// The model with experts of `config`, of `tensors`, its tables' rows gathered by the host from a made-up table if `from_host`; and
+/// the names its opener was asked for, in order.
+fn with_rows(
+    source: &Source,
+    tensors: &impl TensorSource,
+    config: &Config,
+    from_host: bool,
+) -> (WithRows, Vec<Vec<String>>) {
+    let asked = Mutex::new(Vec::new());
+    let open = |names: &[String]| {
+        asked.lock().unwrap().push(names.to_vec());
+        HostRows::of(tensors, names)
+    };
+    let (backend, catalog, store) = every_expert(source, config).unwrap();
+    let routed = |_: &Backend, _: &ExpertCatalog<Experts<Dense>>, _: &Resident<Backend>| Ok(OnHost);
+    let held = (catalog, store);
+    let model = load_with_rows(
+        backend,
+        config,
+        &Dense,
+        tensors,
+        held,
+        routed,
+        from_host.then_some(&open),
+    );
+    (model.unwrap(), asked.into_inner().unwrap())
+}
+
+/// Stages of a step of one row, planned with `config`, that make ids of rows for the host or bind the rows it gathered.
+fn host_stages(config: &Config) -> usize {
+    let shape = StepShape::Decode { sequences: 1 };
+    let plan = WithRows::plan(config, shape, &mut PlanCtx::new(&Backend::new())).unwrap();
+    (plan.stages().iter())
+        .filter(|stage| {
+            matches!(
+                stage.block,
+                Block::TokenIds { .. } | Block::TokenRows { .. }
+            )
+        })
+        .count()
+}
+
+/// Loaded from `tensors` with an opener, the model asks it for `names`, one list a layer of n-grams, takes rows from the host and gives
+/// `want`; without one, it asks nothing, takes none and gives the same.
+fn opened_as(source: &Source, tensors: &impl TensorSource, names: &[Vec<String>], want: &[u32]) {
+    let (config, tokens) = (config("moe"), tokens(source));
+    let (model, asked) = with_rows(source, tensors, &config, true);
+    assert_eq!(asked, names);
+    assert_eq!(host_stages(model.config()), 2 * names.len());
+    let mut sequence = Sequence::new(model.state().unwrap());
+    assert_eq!(
+        bits(&step((&model, model.config()), &mut sequence, &tokens)),
+        want
+    );
+    let (model, asked) = with_rows(source, tensors, &config, false);
+    assert_eq!(asked, Vec::<Vec<String>>::new());
+    assert_eq!(host_stages(model.config()), 0);
+    let mut sequence = Sequence::new(model.state().unwrap());
+    assert_eq!(
+        bits(&step((&model, model.config()), &mut sequence, &tokens)),
+        want
+    );
+}
+
+#[test]
+fn an_opener_is_asked_for_each_layers_tables_in_order_and_only_then_are_rows_the_hosts() {
+    let source = source("moe");
+    let config = config("moe");
+    let memory = moe(&source, &config);
+    assert_eq!(host_stages(memory.config()), 0);
+    let mut sequence = Sequence::new(memory.state().unwrap());
+    let want = bits(&step(
+        (&memory, memory.config()),
+        &mut sequence,
+        &tokens(&source),
+    ));
+    let (prefix, _) = rheon_arch_qwen4::names(&*source).unwrap();
+    let layers = &config.ngrams.as_ref().unwrap().layers;
+    assert_ne!(layers.len(), 0);
+    let table = |layer: usize| format!("{prefix}layers.{layer}.ple.ple_embedding.ngram_embedding");
+    // In shards, in their order, not as names sort.
+    let shards: Vec<Vec<String>> = (layers.iter())
+        .map(|&l| {
+            (0..11)
+                .map(|i| format!("{}.shard_{i}.weight", table(l)))
+                .collect()
+        })
+        .collect();
+    opened_as(&source, &*source, &shards, &want);
+    // Whole.
+    let whole: Vec<Vec<String>> = (layers.iter())
+        .map(|&l| vec![format!("{}.weight", table(l))])
+        .collect();
+    opened_as(&source, &Whole(&source), &whole, &want);
 }
 
 #[test]

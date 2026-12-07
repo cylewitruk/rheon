@@ -1,13 +1,9 @@
 //! Settings, as a checkpoint's `config.json` has them, alone or under `text_config`, of `qwen4`, `qwen4_moe` or `qwen4_exp`.
 
 use std::collections::BTreeMap;
-#[cfg(unix)]
-use std::path::PathBuf;
 
 use rheon_core::{DType, Error, ExpertArithmetic, Experts, RecordArithmetic, Result};
 use rheon_decoder::experts_arithmetic;
-#[cfg(unix)]
-use rheon_experts_ssd::Reading;
 use rheon_layers_attn::{AttendParams, Frequencies, PooledIndex, Scaling};
 use rheon_layers_residual::GatedParams;
 use rheon_layers_ssm::{GatedDeltaParams, OutputGate};
@@ -105,19 +101,14 @@ pub struct Config {
     pub guesses: Vec<Option<LayerKind>>,
     /// Whether the first layer that guesses runs. Off unless asked for.
     pub guessing: bool,
-    /// Where the n-gram tables are read from, if they stay on disk; in memory unless asked for.
-    #[cfg(unix)]
-    pub tables: Option<TablesOnDisk>,
+    /// Whether the n-gram tables' rows are gathered by the host: set by the loader that was handed their opener.
+    from_host: bool,
 }
 
-/// N-gram tables that stay on disk: the checkpoint's folder that holds them, and how they're read.
-#[cfg(unix)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TablesOnDisk {
-    /// The checkpoint's folder.
-    pub dir: PathBuf,
-    /// How rows are read.
-    pub reading: Reading,
+/// Sets whether `config`'s n-gram tables' rows are gathered by the host. Only the loader, which the crate doesn't export this to, sets
+/// it: as it was handed their opener.
+pub fn set_tables_from_host(config: &mut Config, from_host: bool) {
+    config.from_host = from_host;
 }
 
 /// The decoder's: every layer's routed experts run with the same weights at every step.
@@ -138,6 +129,11 @@ impl Config {
         c.attend.dtype = t;
         c.streams.dtype = t;
         c
+    }
+
+    /// Whether the n-gram tables' rows are gathered by the host, as a model loaded with their opener has them.
+    pub const fn tables_from_host(&self) -> bool {
+        self.from_host
     }
 
     /// Checks that the settings fit each other.
@@ -611,8 +607,7 @@ impl TryFrom<Document> for Config {
             ends: ends.or_else(|| t.eos_token_id.clone()).unwrap_or_default(),
             guesses: t.guesses(),
             guessing: false,
-            #[cfg(unix)]
-            tables: None,
+            from_host: false,
         };
         config.validate()?;
         Ok(config)

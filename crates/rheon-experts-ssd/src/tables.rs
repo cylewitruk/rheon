@@ -16,7 +16,7 @@ use std::{
     thread,
 };
 
-use rheon_core::{DType, Error, Result};
+use rheon_core::{DType, Error, GatherRows, Result, TableRows};
 use rheon_weights_safetensors::Places;
 
 use crate::skip_cache;
@@ -24,7 +24,7 @@ use crate::skip_cache;
 /// The most bytes that a reader keeps for its windows.
 const MOST_SCRATCH: usize = 1 << 30;
 
-/// How a [`TableRows`] reads.
+/// How a [`DiskRows`] reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reading {
     /// Bytes read around each row, aligned to its file; a row alone if no more than its bytes.
@@ -37,7 +37,7 @@ pub struct Reading {
 
 /// One table's rows, from its shards. Its cache is its own, so one store is one table of one checkpoint. Clones share it.
 #[derive(Clone)]
-pub struct TableRows(Arc<Inner>);
+pub struct DiskRows(Arc<Inner>);
 
 struct Inner {
     shared: Arc<Shared>,
@@ -67,16 +67,16 @@ struct Shard {
     len: u64,
 }
 
-impl fmt::Debug for TableRows {
+impl fmt::Debug for DiskRows {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TableRows")
+        f.debug_struct("DiskRows")
             .field("rows", &self.rows())
             .field("row_bytes", &self.0.shared.row_bytes)
             .finish_non_exhaustive()
     }
 }
 
-impl TableRows {
+impl DiskRows {
     /// The table whose rows are the tensors `shards` of the checkpoint in `dir`, in that order: 2-D, of one type and width, of rows of
     /// some bytes, their rows as many as each has.
     pub fn open(dir: &Path, shards: &[String], reading: Reading) -> Result<Self> {
@@ -168,16 +168,6 @@ impl TableRows {
         })))
     }
 
-    /// Rows of the table.
-    pub fn rows(&self) -> u64 {
-        self.0.shared.shards.last().map_or(0, |&(_, _, end)| end)
-    }
-
-    /// The type of its values, and how many a row has.
-    pub fn values(&self) -> (DType, usize) {
-        (self.0.shared.dtype, self.0.shared.width)
-    }
-
     /// Bytes of a row.
     pub fn row_bytes(&self) -> usize {
         self.0.shared.row_bytes
@@ -192,10 +182,21 @@ impl TableRows {
     pub fn hits(&self) -> [u64; 2] {
         [&self.0.hits, &self.0.misses].map(|n| n.load(Ordering::Relaxed))
     }
+}
 
-    /// Starts reading rows `ids`, of which [`Gather::finish`] then gives the bytes, one after another. Rows in memory aren't read, nor
-    /// a row twice. Fails if a row isn't the table's.
-    pub fn gather(&self, ids: &[u64]) -> Result<Gather> {
+/// Rows in memory aren't read, nor a row twice.
+impl TableRows for DiskRows {
+    type Gather = Gather;
+
+    fn rows(&self) -> u64 {
+        self.0.shared.shards.last().map_or(0, |&(_, _, end)| end)
+    }
+
+    fn values(&self) -> (DType, usize) {
+        (self.0.shared.dtype, self.0.shared.width)
+    }
+
+    fn gather(&self, ids: &[u64]) -> Result<Gather> {
         if let Some(&past) = ids.iter().find(|&&id| id >= self.rows()) {
             return Err(Error::Shape(format!("row {past} of {}", self.rows())));
         }
@@ -251,9 +252,9 @@ impl TableRows {
     }
 }
 
-/// Rows that are being read.
+/// Rows of a [`DiskRows`] that are being read.
 pub struct Gather {
-    rows: TableRows,
+    rows: DiskRows,
     ids: Vec<u64>,
     /// Bytes of all the rows.
     bytes: usize,
@@ -262,9 +263,8 @@ pub struct Gather {
     job: Arc<Job>,
 }
 
-impl Gather {
-    /// Waits for the rows, and writes them into `out`, one after another. Fails if a read failed, or `out` isn't as long.
-    pub fn finish(self, out: &mut [u8]) -> Result<()> {
+impl GatherRows for Gather {
+    fn finish(self, out: &mut [u8]) -> Result<()> {
         let row = self.rows.row_bytes();
         if !self.job.asked.is_empty() {
             let mut left = self.job.left.lock().unwrap_or_else(PoisonError::into_inner);

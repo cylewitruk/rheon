@@ -1,12 +1,13 @@
 //! A made-up model with parts that add to the streams from tokens (n-gram embeddings) first, between parts, one after another and
-//! last: prompts in pieces, checks kept in part across end tokens, branches, and sequences decoding together.
+//! last: prompts in pieces, checks kept in part across end tokens, branches, and sequences decoding together; its tables in memory, or
+//! rows that the host gathers, with the same bytes.
 
 use std::sync::Arc;
 
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
-    Architecture as _, Backend as _, Commit, Completion as _, DType, Dense, DenseMatrix, Result,
-    Sequence, Step, TensorDesc, TensorView,
+    Architecture as _, Backend as _, Commit, Completion as _, DType, Dense, DenseMatrix,
+    Drive as _, Result, Sequence, Step, TensorDesc, TensorView,
     ir::{Bindings, Bound, Effect, PlanCtx, StateUse, StepShape},
     lower::Arch,
 };
@@ -24,12 +25,16 @@ use rheon_mixers::{
 };
 use rheon_states::States;
 
+use host::HostRows;
+
+mod host;
+
 const T: DType = DType::F32;
 const HIDDEN: usize = 8;
 const VOCAB: usize = 12;
 const END: u32 = 5;
 
-/// Attention, and n-grams, whose states are of the kinds of [`Either`].
+/// Attention, and n-grams, whose states are of the kinds of [`Either`]; its settings say whether their tables' rows are the host's.
 struct Lexical;
 
 type Full = Attention<Grouped, All, Softmax, NoNorms, NoRotation>;
@@ -38,16 +43,16 @@ type Full = Attention<Grouped, All, Softmax, NoNorms, NoRotation>;
 const KINDS: [bool; 6] = [true, false, true, true, false, true];
 
 impl Model for Lexical {
-    type Config = ();
+    type Config = bool;
     type Quant = Dense;
     type Mixer = Either<GatedDelta, Full>;
     type Feed = Gated;
-    type Tokens = NGrams;
+    type Tokens = NGrams<HostRows>;
     type Shortcut = Plain;
     type Ends = Table;
     type Join = rheon_decoder::NoDraft;
 
-    fn layout((): &()) -> Result<Layout> {
+    fn layout(_: &bool) -> Result<Layout> {
         let used = |state| StateUse {
             state,
             effect: Effect::Writes,
@@ -61,6 +66,10 @@ impl Model for Lexical {
             }
         };
         Ok(KINDS.iter().enumerate().map(work).collect())
+    }
+
+    fn rows_from_host(from_host: &bool, _: u16) -> bool {
+        *from_host
     }
 }
 
@@ -86,11 +95,15 @@ fn values(n: usize, seed: usize) -> Vec<f32> {
         .collect()
 }
 
-fn matrix(rows: usize, cols: usize, seed: usize) -> Matrix {
-    let bytes: Vec<u8> = values(rows * cols, seed)
+fn bytes(n: usize, seed: usize) -> Vec<u8> {
+    values(n, seed)
         .iter()
         .flat_map(|v| v.to_le_bytes())
-        .collect();
+        .collect()
+}
+
+fn matrix(rows: usize, cols: usize, seed: usize) -> Matrix {
+    let bytes = bytes(rows * cols, seed);
     let view = TensorView::new(TensorDesc::new(T, [rows, cols]), &bytes).unwrap();
     Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap()
 }
@@ -123,12 +136,16 @@ fn ngrams() -> NGramsParams {
     }
 }
 
-fn toy() -> Toy {
-    Decoder::new(Arc::new(Backend::new()), (), loaded()).unwrap()
+/// The model, its tables' rows the host's if `from_host`.
+fn toy(from_host: bool) -> Toy {
+    Decoder::new(Arc::new(Backend::new()), from_host, loaded(from_host)).unwrap()
 }
 
+/// Whether the tables are in memory, then whether their rows are the host's.
+const WHERE: [bool; 2] = [false, true];
+
 /// The model's parts and ends.
-fn loaded() -> Loaded<Lexical, Backend> {
+fn loaded(from_host: bool) -> Loaded<Lexical, Backend> {
     let p = ngrams();
     let work = |(at, &tokens): (usize, &bool)| {
         let used = StateUse {
@@ -137,8 +154,13 @@ fn loaded() -> Loaded<Lexical, Backend> {
         };
         let seed = 10 * at;
         if tokens {
+            let tables = if from_host {
+                Tables::FromHost(HostRows::new(T, p.width, bytes(48 * p.width, seed)))
+            } else {
+                Tables::InMemory(matrix(48, p.width, seed))
+            };
             let weights = NGramsWeights {
-                tables: Tables::InMemory(matrix(48, p.width, seed)),
+                tables,
                 key: product(HIDDEN, p.widths().unwrap().0, seed + 1),
                 value: product(HIDDEN, p.widths().unwrap().0, seed + 2),
                 key_norm: Buffer::from_f32s(&values(HIDDEN, seed + 3)),
@@ -248,7 +270,18 @@ fn step(
         .bind(plan.inputs()[0], Bound::Buffer(Buffer::from_bytes(bytes)))
         .unwrap();
     let held: Vec<_> = sequences.iter().map(|s| &**s).collect();
-    step.encode(&plan, &Arch(toy), &mut values, &held).unwrap();
+    let (cuts, lands) = toy.cuts(&plan);
+    let mut lands = lands.iter();
+    step.encode_segmented(
+        &queue,
+        &plan,
+        &Arch(toy),
+        &mut values,
+        &held,
+        &cuts,
+        |at, values| toy.land(at, lands.next().unwrap(), values),
+    )
+    .unwrap();
     let done = step.submit(&queue).unwrap();
     done.done().wait_host().unwrap();
     let kept = vec![accepted; sequences.len()];
@@ -275,18 +308,23 @@ fn after(toy: &Toy, tokens: &[u32]) -> Vec<u32> {
 
 #[test]
 fn a_prompt_in_pieces_or_a_row_at_a_time_is_the_whole() {
-    let toy = toy();
-    let mut whole = fresh(&toy);
-    let all = step(&toy, &mut [&mut whole], &PROMPT, false, PROMPT.len()).0;
+    for toy in WHERE.map(toy) {
+        prompt_in_pieces(&toy);
+    }
+}
+
+fn prompt_in_pieces(toy: &Toy) {
+    let mut whole = fresh(toy);
+    let all = step(toy, &mut [&mut whole], &PROMPT, false, PROMPT.len()).0;
     let each: Vec<usize> = (1..PROMPT.len()).collect();
     for cuts in [&[3, 4, 8][..], &[7, 9], &[2, 11], &each] {
-        let mut sequence = fresh(&toy);
+        let mut sequence = fresh(toy);
         let ends = cuts.iter().copied().chain([PROMPT.len()]);
         let starts = [0].into_iter().chain(cuts.iter().copied());
         let pieces: Vec<u32> = (starts.zip(ends))
             .flat_map(|(from, to)| {
                 let tokens = &PROMPT[from..to];
-                step(&toy, &mut [&mut sequence], tokens, false, tokens.len()).0
+                step(toy, &mut [&mut sequence], tokens, false, tokens.len()).0
             })
             .collect();
         assert_eq!(pieces, all, "{cuts:?}");
@@ -295,47 +333,62 @@ fn a_prompt_in_pieces_or_a_row_at_a_time_is_the_whole() {
 
 #[test]
 fn a_check_keeps_any_first_part_of_its_rows_across_an_end_token() {
-    let toy = toy();
+    for toy in WHERE.map(toy) {
+        check_kept_in_part(&toy);
+    }
+}
+
+fn check_kept_in_part(toy: &Toy) {
     for kept in 1..=GUESSES.len() {
-        let mut sequence = fresh(&toy);
-        step(&toy, &mut [&mut sequence], &PROMPT, false, PROMPT.len());
-        let commit = step(&toy, &mut [&mut sequence], &GUESSES, true, kept).1;
+        let mut sequence = fresh(toy);
+        step(toy, &mut [&mut sequence], &PROMPT, false, PROMPT.len());
+        let commit = step(toy, &mut [&mut sequence], &GUESSES, true, kept).1;
         assert_eq!(commit, Commit::Truncated);
-        let next = step(&toy, &mut [&mut sequence], &[NEXT], false, 1).0;
-        let want = after(&toy, &[&PROMPT[..], &GUESSES[..kept]].concat());
+        let next = step(toy, &mut [&mut sequence], &[NEXT], false, 1).0;
+        let want = after(toy, &[&PROMPT[..], &GUESSES[..kept]].concat());
         assert_eq!(next, want, "{kept}");
     }
 }
 
 #[test]
 fn a_branch_from_a_check_kept_in_part_stays_after_a_check_of_nothing() {
-    let toy = toy();
-    let mut sequence = fresh(&toy);
-    step(&toy, &mut [&mut sequence], &PROMPT, false, PROMPT.len());
-    step(&toy, &mut [&mut sequence], &GUESSES, true, 2);
-    let mut branch = fresh(&toy);
+    for toy in WHERE.map(toy) {
+        branch_after_check(&toy);
+    }
+}
+
+fn branch_after_check(toy: &Toy) {
+    let mut sequence = fresh(toy);
+    step(toy, &mut [&mut sequence], &PROMPT, false, PROMPT.len());
+    step(toy, &mut [&mut sequence], &GUESSES, true, 2);
+    let mut branch = fresh(toy);
     branch.restore(sequence.checkpoint()).ok().unwrap();
-    step(&toy, &mut [&mut branch], &GUESSES[1..], true, 0);
-    let want = after(&toy, &[&PROMPT[..], &GUESSES[..2]].concat());
-    assert_eq!(step(&toy, &mut [&mut branch], &[NEXT], false, 1).0, want);
-    assert_eq!(step(&toy, &mut [&mut sequence], &[NEXT], false, 1).0, want);
+    step(toy, &mut [&mut branch], &GUESSES[1..], true, 0);
+    let want = after(toy, &[&PROMPT[..], &GUESSES[..2]].concat());
+    assert_eq!(step(toy, &mut [&mut branch], &[NEXT], false, 1).0, want);
+    assert_eq!(step(toy, &mut [&mut sequence], &[NEXT], false, 1).0, want);
 }
 
 #[test]
 fn sequences_of_other_histories_read_as_alone() {
-    let toy = toy();
-    let (mut a, mut b) = (fresh(&toy), fresh(&toy));
-    step(&toy, &mut [&mut a], &PROMPT, false, PROMPT.len());
-    step(&toy, &mut [&mut b], &PROMPT[..8], false, 8);
+    for toy in WHERE.map(toy) {
+        together_as_alone(&toy);
+    }
+}
+
+fn together_as_alone(toy: &Toy) {
+    let (mut a, mut b) = (fresh(toy), fresh(toy));
+    step(toy, &mut [&mut a], &PROMPT, false, PROMPT.len());
+    step(toy, &mut [&mut b], &PROMPT[..8], false, 8);
     let mut together = Vec::new();
     for (x, y) in GUESSES.iter().zip(GUESSES.iter().rev()) {
-        together.extend(step(&toy, &mut [&mut a, &mut b], &[*x, *y], false, 1).0);
+        together.extend(step(toy, &mut [&mut a, &mut b], &[*x, *y], false, 1).0);
     }
     let alone = |prompt: &[u32], tokens: &mut dyn Iterator<Item = u32>| {
-        let mut sequence = fresh(&toy);
-        step(&toy, &mut [&mut sequence], prompt, false, prompt.len());
+        let mut sequence = fresh(toy);
+        step(toy, &mut [&mut sequence], prompt, false, prompt.len());
         let rows: Vec<Vec<u32>> = tokens
-            .map(|t| step(&toy, &mut [&mut sequence], &[t], false, 1).0)
+            .map(|t| step(toy, &mut [&mut sequence], &[t], false, 1).0)
             .collect();
         rows
     };
@@ -350,14 +403,28 @@ fn sequences_of_other_histories_read_as_alone() {
 }
 
 #[test]
+fn rows_the_host_gathers_give_the_bytes_of_tables_in_memory() {
+    let [memory, host] = WHERE.map(toy);
+    for tokens in [&PROMPT[..], &PROMPT[..8], &[END, END, NEXT]] {
+        assert_eq!(after(&host, tokens), after(&memory, tokens), "{tokens:?}");
+    }
+    let checked = |toy: &Toy| {
+        let mut sequence = fresh(toy);
+        step(toy, &mut [&mut sequence], &PROMPT, false, PROMPT.len());
+        step(toy, &mut [&mut sequence], &GUESSES, true, 2).0
+    };
+    assert_eq!(checked(&host), checked(&memory));
+}
+
+#[test]
 fn parts_join_the_streams_with_weights_unless_they_are_of_tokens() {
     let ones = || PlainWeights {
         norm: Buffer::from_f32s(&[1.0; HIDDEN]),
     };
-    let mut tokens = loaded();
+    let mut tokens = loaded(false);
     tokens.parts[0].shortcut = Some(ones());
-    assert!(Decoder::new(Arc::new(Backend::new()), (), tokens).is_err());
-    let mut mixer = loaded();
+    assert!(Decoder::new(Arc::new(Backend::new()), false, tokens).is_err());
+    let mut mixer = loaded(false);
     mixer.parts[1].shortcut = None;
-    assert!(Decoder::new(Arc::new(Backend::new()), (), mixer).is_err());
+    assert!(Decoder::new(Arc::new(Backend::new()), false, mixer).is_err());
 }
