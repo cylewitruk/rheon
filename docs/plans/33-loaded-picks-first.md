@@ -23,7 +23,7 @@ unmeasured; the decode it is compared with is ([status](../status.md)).
 
 **One classification, after the store has answered.** Once `needed` has the leases of every expert of the call, after its retry when
 guesses pin the room, each lease is *ready* if its load has succeeded (`loaded().poll()`), and *waiting* otherwise. A failed load
-waits, so its error comes back as today. The marks count from the same classification. A waiting load may have ended by the time the
+waits, so its error comes back as today. The marks count from the same classification. A waiting load may have succeeded by the time the
 queue worker reaches its wait; then that wait cuts nothing.
 
 **Two calls, put back in order.** Whole `ExpertRows` move to one group or the other, once. If both groups have picks, each runs as
@@ -38,14 +38,21 @@ load has ended when the worker gets there, nothing is cut, and the split only co
 
 **A slot, with its requirements as bounds.** The split is a type, `LoadedFirst`, in a slot of the expert-parallel pass and the
 serving loop; the default runs one call, as today, so backends without `CopyRows` and their entry points are unchanged.
-`LoadedFirst` requires the runner to be `ExactExperts`: its picks' bytes don't depend on the rows, picks and experts around them,
-which Metal's `picks_are_independent` already tests for stored and rounded weights, and which `Fused` arithmetic promises. Other
-runners, such as `ByParts`, don't compile with it (a compile-fail test). At build time it also needs `copies` for the rows' byte width,
-and runs one call where that fails. `MoeLocal` (`pass.rs`) and `answer` (`serve.rs`) call the slot.
+`LoadedFirst` requires the runner to be `ExactExperts` and the backend to have `CopyRows`; other runners, such as `ByParts`, don't
+compile with it (a compile-fail test). `ExactExperts` today promises that a pick's bytes don't depend on the other rows of the call.
+Its docs say the stronger thing the split needs: nor on the other experts that serve the same row. Metal's `ExactMoe` says so already,
+and its `picks_are_independent` tests it for stored and rounded weights. Step 1 must pass for every path the slot enables, mixed
+arithmetic per matrix included. CUDA has both bounds, so it compiles with `LoadedFirst`, but nothing turns it on there until step 1
+runs on a device. `MoeLocal` (`pass.rs`) and `answer` (`serve.rs`) call the slot.
 
-**Families.** Only routed experts that run through `RunsExperts` are touched. Plain families (Llama) and families without attention
-(Mamba) have no routed experts and see no change. Families with experts take it where their runner is exact: GLM-5 and Qwen's experts
-with the backend's own kernels (`Own`) do; an expert kind with a formula of its own runs `ByParts`, and runs one call. The router, the
+**Built into the ready-made engine.** A ready-made engine's types are fixed, so a setting can't choose between two of them. The GLM-5
+preset always takes `LoadedFirst`, which carries the setting's flag: off, it runs one call. Generic constructors keep the one-call
+default. Each rank builds it from its catalog, checking `copies` for each layer's row width; a layer whose width it can't copy runs one
+call.
+
+**Families.** Only routed experts that run through `RunsExperts` are touched. Families that route no experts (Llama, Gemma, Mamba)
+see no change. Families that do take it where their runner is exact: the GLM-5 and Qwen presets choose the backend's own kernels
+(`Own`), which are. A preset that chooses `ByParts`, for any expert kind with a `Formula`, keeps one call. The router, the
 combine and a family's combine order don't change, so neither do their contracts.
 
 **A setting.** `engine.loaded_experts_first`, false by default in the shared settings, passed explicitly to the routing pass and to
@@ -68,11 +75,13 @@ read and the spread are recorded with the numbers.
 
 - **Whether it pays:** decode after a short and a long prompt, `loaded_experts_first` off and on, runs alternating, with the same
   placement, store budgets, guesses and `host.awake`. Ms per token, and the same tokens in every pair.
-- **What it costs:** the same, with the store warm enough that every load has ended, forced to split: the extra launches, scratch
-  and copy alone.
-- **Where it comes from:** the setting on one rank at a time, and step 3's GPU intervals. The routing rank's wait for a reply alone
+- **What it costs:** one layer's resident picks with a fixed partition, one call against two calls and the copy: the extra launches,
+  scratch and copy alone. Waits that have succeeded don't cut, so this leaves out the extra command buffer a live miss can add.
+- **Where it comes from:** the setting on one rank at a time, and step 3's GPU intervals against when each load succeeded, stamped
+  where the load ends; the host's later observation of it is only an upper bound. The routing rank's wait for a reply alone
   can't say: a faster reply may hide behind local work, and faster local work may reach the combine sooner with the same reply.
-- **Prompts:** one long prompt, off and on, so that turning it on for decode loses nothing there.
+- **Prompts:** one long prompt, off and on, judged against the paired runs' spread, so that turning it on for decode loses nothing
+  there.
 
 If decode is faster beyond the spread, with the same tokens, and prompts lose nothing, the preset turns it on. Otherwise it stays
 off. The numbers go into [experts](../design/experts.md#why-measured) either way.
