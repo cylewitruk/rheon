@@ -66,7 +66,7 @@ Sampled by the checkpoint's settings on one host, 4 bits held, 160 tokens: 23.9 
 | [CUDA](plans/25-cuda.md) | Written and tested on the CPU's terms; its 87 device tests wait for a GPU |
 | [Text in, text out](plans/29-text.md) | Done (steps 1 to 8) |
 | [An OpenAI-compatible server](plans/30-server.md) | Step 1: Chat Completions whole, models, health, refusals and the queue, on a made-up model; next: streaming |
-| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [agent benchmarks](plans/31-agent-benchmarks.md) |
+| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [agent benchmarks](plans/31-agent-benchmarks.md); [loaded picks first](plans/33-loaded-picks-first.md), an experiment |
 
 ## Waiting for decisions
 

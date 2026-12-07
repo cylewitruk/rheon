@@ -110,5 +110,8 @@ Tried and not kept:
 | What | Why |
 | ---- | ---- |
 | A cache rule learned from how often experts came back | Little gain, and worse at first |
-| Running loaded experts first, in load order | Answers would depend on timing |
 | Guessing the draft layer's experts; weighting particular layers more in the cache; a serving rank running a share of the routing rank's experts; reading the soonest-needed guess first (`with_soonest`, off by default) | No faster, or slower |
+
+Not built: taking a loaded expert in place of a slightly better one that isn't, as answers would depend on timing
+([prefer loaded experts](../plans/13-may-change-answers.md#prefer-loaded-experts-38)). Running loaded picks first, with the same picks
+and bytes, is [plan 33](../plans/33-loaded-picks-first.md).
