@@ -369,4 +369,6 @@ a whole reply, a streamed one and the model list, and raises a refusal and a fai
 
 Anthropic Messages ([above](#anthropic-messages-after-this-plan)); several conversations in one step (helpers); constrained decoding
 (`strict` tools, JSON formats); hosted tools; stored responses beyond `previous_response_id`, background responses and conversations;
-stored chat completions; images; embeddings; authentication, TLS, and serving beyond a local network.
+stored chat completions; images; embeddings; authentication, TLS, and serving beyond a local network; log probability entries that
+match the returned bytes exactly, carrying ids through decoding, trimming and stop holding in every family (entries follow what the
+reader settled, [above](#replies)).
