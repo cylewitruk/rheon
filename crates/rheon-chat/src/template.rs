@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// How a family's [`Settings`] become its template's arguments.
-pub type Args = fn(&Settings) -> Map<String, Json>;
+pub type Args = fn(&Settings) -> Result<Map<String, Json>>;
 
 /// A chat template, ready to render.
 pub struct Template {
@@ -104,7 +104,7 @@ impl Template {
         let tools: Option<Vec<Json>> =
             (!conversation.tools.is_empty()).then(|| conversation.tools.iter().map(tool).collect());
         let mut context = self.special.clone();
-        context.extend((self.args)(settings));
+        context.extend((self.args)(settings)?);
         context.extend(settings.template_args.clone());
         context.insert("messages".into(), Json::Array(messages));
         context.insert("tools".into(), tools.map_or(Json::Null, Json::Array));
@@ -417,7 +417,7 @@ mod tests {
 
     fn render(source: &str) -> String {
         let template =
-            Template::new(source, Map::new(), |_| Map::new(), DeveloperAs::System).unwrap();
+            Template::new(source, Map::new(), |_| Ok(Map::new()), DeveloperAs::System).unwrap();
         template
             .render(&Conversation::default(), &Settings::default(), false)
             .unwrap()
@@ -477,7 +477,7 @@ mod tests {
         let doubled = Template::new(
             "{%++ generation %}x{% endgeneration %}",
             Map::new(),
-            |_| Map::new(),
+            |_| Ok(Map::new()),
             DeveloperAs::System,
         );
         assert_matches!(doubled, Err(Error::Template(_)));
@@ -487,7 +487,12 @@ mod tests {
             "1"
         );
         // A tag that doesn't end is an error, not a panic.
-        let unended = Template::new("text {%", Map::new(), |_| Map::new(), DeveloperAs::System);
+        let unended = Template::new(
+            "text {%",
+            Map::new(),
+            |_| Ok(Map::new()),
+            DeveloperAs::System,
+        );
         assert_matches!(unended, Err(Error::Template(_)));
     }
 }

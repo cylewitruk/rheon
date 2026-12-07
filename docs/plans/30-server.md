@@ -33,7 +33,7 @@ every function-tool choice, then legacy text completions. Messages comes after t
 | `POST /v1/chat/completions` | Whole and streamed | |
 | `POST /v1/responses` | Whole and streamed ([below](#responses)) | |
 | `GET /v1/models` | `{"object": "list", "data": [{"id", "object": "model", "created", "owned_by"}]}`, the one served model | |
-| `GET /health` | Ready once the engine is, and on two hosts once the serving ranks have answered | |
+| `GET /health` | Ready once the engine is, and on two hosts once the serving ranks have answered; with how many requests wait | |
 | `POST /v1/completions` | | A raw prompt in, text out ([below](#text-completions)) |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | | After this plan ([below](#anthropic-messages-after-this-plan)) |
 
@@ -48,13 +48,13 @@ error and a full queue included, is an HTTP status before any SSE byte. The same
 | Field | Handling |
 | ---- | ---- |
 | `model` | The served model's id, or an alias the program is given; anything else is `model_not_found` |
-| `messages` | To plan 29's conversation. `system`, `developer` (mapped as each family's encoding maps it), `user`, `assistant` (content may be null when it has `tool_calls`; `reasoning_content` or `reasoning`), `tool` (with `tool_call_id`). Call and result ids are kept. Content is a string or text parts; other parts are refused |
+| `messages` | To plan 29's conversation. `system`, `developer` (mapped as each family's encoding maps it), `user`, `assistant` (content may be null when it has `tool_calls`, or reasoning, rheon's; `reasoning_content` or `reasoning`; each call with `id`, `type: "function"`, `function.name` and `function.arguments` as a string), `tool` (with `tool_call_id`). Call and result ids are kept. Content is a string or text parts; other parts are refused. A participant's `name` and an assistant's `refusal` reach no encoding, so they are refused by name |
 | `tools` | Function tools to the encoding. `strict: true` is refused (it promises schema-valid arguments, which needs constrained decoding) |
 | `tool_choice` | `auto`, `none`, `required`, a named function, and allowed tools (`{"type": "allowed_tools", "allowed_tools": {"mode", "tools"}}`), as plan 29's [tool choice](29-text.md#tool-choice); a name not among the offered tools is refused, as is any choice but `none` with no tools offered, and a choice the family can't hold (plan 29), naming the field. Absent means `auto` with tools offered and `none` without, as the reference says; with no tools offered nothing is banned, and call markup the model writes anyway stays in `content` as text, never a `tool_calls` entry |
 | `parallel_tool_calls` | `true`, or absent, as the models do it; `false` ends the reply at its first closed, well-formed call to a permitted name, when tools are offered, and is refused for a family that can't hold it (plan 29) (with none, call markup is text and nothing ends there) |
 | `temperature`, `top_p`, `seed`, `presence_penalty`, `frequency_penalty` | To plan 29's chooser, resolved there against the checkpoint's defaults |
 | `top_k`, `min_p`, `chat_template_kwargs` | Common local extensions, accepted |
-| `reasoning_effort` | The encoding's reasoning setting, mapped per family |
+| `reasoning_effort` | The encoding's reasoning setting, mapped per family; refused by name by a family whose encoding has none |
 | `max_completion_tokens` | The reply's limit, reasoning included. `max_tokens`, deprecated, is the same limit; both with different values is refused. A limit beyond what the context has left ends the reply at the context's end, as `length`; a prompt longer than the context is refused |
 | `stop` | Up to four strings |
 | `n` | Choices drawn one after another from the same prompt (plan 29) |
@@ -62,8 +62,8 @@ error and a full queue included, is an HTTP status before any SSE byte. The same
 | `logprobs`, `top_logprobs` | `top_logprobs` from 0 to 20, only with `logprobs: true` |
 | `response_format` | `{"type": "text"}`; the JSON modes need constrained decoding and are refused |
 | `store` | `false` or absent; `true` promises stored completions and is refused |
-| `user`, `metadata`, `service_tier` | Accepted and ignored: they don't change the reply |
-| `logit_bias` (non-empty), `modalities` other than text, `audio`, `prediction`, `web_search_options`, `verbosity`, `functions`, `function_call`, custom tools | Published fields that change the reply: refused by name until supported |
+| `user`, `metadata`, `service_tier` | Accepted and ignored: they don't change the reply. The reply gives no `service_tier`, as rheon has no tiers |
+| `logit_bias` (non-empty), `modalities` other than text, `audio`, `prediction`, `web_search_options`, `verbosity`, `functions`, `function_call`, `moderation`, custom tools | Published fields that change the reply: refused by name until supported |
 | Unknown fields | Ignored, their names logged, as harnesses send extensions for other servers |
 
 ### Replies
@@ -260,9 +260,10 @@ Completions, tested before it is claimed.
   to sending the whole history; instructions changed and omitted along a chain; system items carried; parallel results returned out of
   order; a response not held; a result with no call; reasoning returned as `content` and as `encrypted_content`, read back the same,
   and an envelope from another key or model refused.
-- **Clients:** the official `openai` Python client, pinned: Chat Completions whole and streamed with its accumulator; Responses whole
-  and streamed with its event helpers, the final response checked on `response.completed` and the terminal event itself on the other
-  two; completions; a mid-stream error raised. And LiteLLM; on a made-up model, offline.
+- **Clients:** a Rust client, `async-openai`, pinned, in the server's own tests: Chat Completions whole and streamed; Responses whole
+  and streamed, the final response checked on `response.completed` and the terminal event itself on the other two; completions; a
+  mid-stream error raised. It parses more loosely than the raw fixtures (a stream chunk without `finish_reason` reads the same), so
+  the fixtures, not the client, decide the bytes. And LiteLLM; on a made-up model, offline.
 - **Equivalence:** the streamed events, assembled, equal the whole reply: several tool calls and a truncated call in both chat APIs;
   log probabilities and usage in each API; `n = 2` in Chat Completions and completions.
 - **Repeatable:** the same seeded request twice gives the same choices and messages, tool-call ids normalized.
@@ -277,7 +278,7 @@ Completions, tested before it is claimed.
 | ---- | ---- |
 | `rheon-serve` (new) | The server and its program |
 | `rheon-sched-single` | `read` stops between chunks when asked |
-| `rheon-chat` | Ending at the first closed call; token counts per field (plan 29's runner) |
+| `rheon-chat` | `prepare`, which encodes and checks a request before it waits, and `run_prepared`; a context refusal of its own; the made-up format and scripted engine of its tests, behind the `made` feature, for the server's |
 
 Outside crates, used where they fit, rheon's own code where they don't:
 
@@ -286,18 +287,31 @@ Outside crates, used where they fit, rheon's own code where they don't:
 | HTTP and streaming | `axum` 0.8, its `Sse` with `KeepAlive` for the comment lines; `tower-http` for request tracing |
 | The queue | A bounded `tokio` channel: a full one answers 503; with no bound, an unbounded one |
 | Sealing reasoning | `chacha20poly1305`'s XChaCha20-Poly1305 |
-| Wire types | `async-openai`'s type-only features (`chat-completion-types`, `response-types`, `model-types`, `completion-types`), no client. Requests deserialize into its types inside rheon's wrappers, which keep the extensions and the names of unknown fields; replies use its types where their bytes match the raw fixtures. Where its types would reject a published request, lose the difference between an omitted field and a null one, drop an extension, refuse a field without naming it, or write different bytes (its stream choice omits a `null` `finish_reason`), rheon's own types are used: the raw fixtures decide |
+| Wire types | rheon's own: requests are read field by field from JSON, so each refusal names its field, an omitted field and a null one stay apart, extensions are kept and unknown names logged; replies are written as the raw fixtures give them. `async-openai`'s type-only features were the first choice, but on the request side each of those needs fails with its types, and its stream choice omits a `null` `finish_reason`: the raw fixtures decide |
 
 ## Order
 
 | | What | Shows |
 | ---- | ---- | ---- |
-| 1 | Chat Completions whole, `/v1/models`, `/health`, validation, errors, the queue, on a made-up model | Raw fixtures; the official client reads them |
+| 1 | Chat Completions whole, `/v1/models`, `/health`, validation, errors, the queue, on a made-up model | Raw fixtures; the client reads them |
 | 2 | Streaming, usage, log probabilities, cancellation, back-pressure | Equivalence; cancellation at each boundary leaves the engine ready |
 | 3 | Tool calls, reasoning and every function-tool choice over several turns | A tool call, its result with the same id, and the next reply, through LiteLLM on a made-up model; `required` and a named function give a call |
-| 4 | Responses, whole and streamed, items over several turns, `previous_response_id` | Raw fixtures; the official client's Responses helpers; the same prompt ids as Chat Completions for the same conversation, for the families here |
+| 4 | Responses, whole and streamed, items over several turns, `previous_response_id` | Raw fixtures; the client's Responses types; the same prompt ids as Chat Completions for the same conversation, for the families here |
 | 5 | Real checkpoints, one host and two | Pinned harnesses complete tool call, tool result, final reply on GLM-5.3-Flash and Qwen4: mini-swe-agent and Pi over Chat Completions; Codex CLI over Responses, in a pinned configuration whose first request and tool-result follow-up are captured as fixtures first. If no configuration sends function tools only, the tool types it sends are planned apart and Codex isn't claimed |
-| 6 | Text completions | Raw fixtures; the official client |
+| 6 | Text completions | Raw fixtures; the client |
+
+## Where it stands
+
+**Step 1 done.** `rheon-serve` serves `POST /v1/chat/completions` whole, `GET /v1/models` and `GET /health`, over one engine thread
+and a queue with an optional bound; requests are prepared (encoded and checked, their seed resolved once for every choice) before
+they wait. Every field of the request table is read: those that change the reply and aren't served are refused by name, `stream`
+and `logprobs` among them until step 2, and malformed history is refused with the path of its field. One telemetry line per
+request, refusals and cancellations included, written by a thread of its own to standard error or a channel. A reply of nothing is
+empty text, so it goes back as history. Tests on the made-up format: a whole reply byte for byte, a tool turn, a call cut by the
+limit, two choices, an empty reply sent back, unknown and ignored fields, 38 refusals with their `param` and `code` (none reaches
+the engine), an overlong prompt, a body over its limit, a full queue, a client gone while queued (skipped, and its line written
+once), an engine that fails to start with a request waiting and one that panics, telemetry of a refusal, models and health; and a
+Rust client, `async-openai`, reading a whole reply, the model list and a refusal over a socket. Not yet: the program.
 
 ## Not in this plan
 

@@ -251,9 +251,10 @@ fn effort(thinking: Option<bool>, effort: Option<&str>) -> Result<&'static str> 
         None => None,
         Some(name @ ("xhigh" | "high" | "low" | "off")) => Some(name),
         Some(other) => {
-            return Err(Error::Request(format!(
-                "a reasoning effort Qwen4 doesn't have: {other:?}"
-            )));
+            return Err(Error::Unsupported {
+                field: "reasoning_effort",
+                why: format!("a reasoning effort Qwen4 doesn't have: {other:?}"),
+            });
         }
     };
     let resolved = match (thinking, effort) {
@@ -262,9 +263,10 @@ fn effort(thinking: Option<bool>, effort: Option<&str>) -> Result<&'static str> 
         (None | Some(true), Some("low")) => "low",
         (None | Some(true), Some("xhigh")) => "xhigh",
         _ => {
-            return Err(Error::Request(format!(
-                "thinking {thinking:?} conflicts with reasoning effort {effort:?}"
-            )));
+            return Err(Error::Unsupported {
+                field: "reasoning_effort",
+                why: format!("thinking {thinking:?} conflicts with reasoning effort {effort:?}"),
+            });
         }
     };
     Ok(resolved)

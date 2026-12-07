@@ -9,6 +9,8 @@
 use std::{fmt, fs, path::Path};
 
 pub mod json;
+#[cfg(feature = "made")]
+pub mod made;
 mod message;
 mod reply;
 mod run;
@@ -20,7 +22,7 @@ pub use message::{
     ToolCall, ToolResult,
 };
 pub use reply::{Call, Cause, Event, Grammar, Reader, Reply, Tagged, Tags, Trim};
-pub use run::{Choosing, Defaults, Finish, Report, Request, run};
+pub use run::{Choosing, Defaults, Finish, Prepared, Report, Request, prepare, run, run_prepared};
 pub use template::{Args, DeveloperAs, Template};
 pub use tool::{
     HeaderLimits, Headers, Limits, ToolChoice, header_limits, opens_reasoning, permitted,
@@ -41,6 +43,20 @@ pub enum Error {
     Tokens(rheon_tokens::Error),
     /// The engine failed.
     Engine(String),
+    /// A setting the family's encoding can't apply, by the request's name for it.
+    Unsupported {
+        /// The setting.
+        field: &'static str,
+        /// Why.
+        why: String,
+    },
+    /// A prompt longer than the context.
+    Context {
+        /// The prompt's ids.
+        prompt: usize,
+        /// The context's.
+        context: usize,
+    },
 }
 
 impl fmt::Display for Error {
@@ -51,6 +67,13 @@ impl fmt::Display for Error {
             Self::Encode(what) => write!(f, "encoding the conversation: {what}"),
             Self::Tokens(error) => write!(f, "{error}"),
             Self::Engine(error) => write!(f, "the engine: {error}"),
+            Self::Unsupported { field, why } => write!(f, "`{field}`: {why}"),
+            Self::Context { prompt, context } => {
+                write!(
+                    f,
+                    "a prompt of {prompt} ids, which a context of {context} can't hold"
+                )
+            }
         }
     }
 }
@@ -83,7 +106,7 @@ pub trait Format {
     fn reply<'a>(&'a self, encoded: &Encoded, tools: &'a [Tool]) -> Result<Self::Reader<'a>>;
 
     /// Its limits under a tool choice.
-    type Limits: Limits;
+    type Limits: Limits + Clone;
 
     /// Whether its limits can hold `choice` with `parallel_tool_calls` set as `parallel`, tools offered. A request without tools
     /// needs no limit and is always held.

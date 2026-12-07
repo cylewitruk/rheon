@@ -2,7 +2,7 @@
 //! every conversation in `rheon-chat`'s `conversations.json`, and, with the checkpoint's tokenizer in the Hugging Face cache,
 //! its ids.
 
-use std::{fs, path::Path};
+use std::{assert_matches, fs, path::Path};
 
 use rheon_arch_qwen35::chat;
 use rheon_chat::{
@@ -181,4 +181,19 @@ fn replies_read_as_transformers_fallback_reads_them() {
             assert_eq!(reply.content().as_deref(), Some("Before.Between."));
         }
     }
+}
+
+#[test]
+fn a_reasoning_effort_is_refused_by_name() {
+    let settings = Settings {
+        reasoning_effort: Some("high".into()),
+        ..Settings::default()
+    };
+    assert_matches!(
+        chat::args(&settings),
+        Err(rheon_chat::Error::Unsupported {
+            field: "reasoning_effort",
+            ..
+        })
+    );
 }

@@ -1,0 +1,260 @@
+//! A made-up format and an engine that follows a script, for testing what runs conversations without a model (feature `made`).
+//!
+//! The format's tokens are every byte, then `<think>`, `</think>`, `<call>`, `</call>` and `<end>` as specials; it encodes a
+//! conversation as its debug text and ends with `<think>` as the generation prefix; a call is `name key=value …`, values JSON.
+
+use std::{env, fs};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rheon_core::Result as EngineResult;
+use rheon_sample::{Chooser, Limit, Pick, Read, TokenEngine};
+use rheon_tokens::{Specials, Tokens};
+use serde_json::Value;
+
+use crate::{
+    Conversation, Defaults, Encoded, Format, Grammar, HeaderLimits, Headers, Result, Settings,
+    Tagged, Tags, Tool, ToolChoice, Trim, header_limits,
+};
+
+/// `<think>`.
+pub const THINK: u32 = 256;
+/// `</think>`.
+pub const THINK_END: u32 = 257;
+/// `<call>`.
+pub const CALL: u32 = 258;
+/// `</call>`.
+pub const CALL_END: u32 = 259;
+/// `<end>`.
+pub const END: u32 = 260;
+
+/// Every byte, and the tags after them as specials.
+///
+/// # Panics
+///
+/// If the temporary ranks file can't be written.
+pub fn tokens() -> Tokens {
+    let dir = env::temp_dir().join(format!(
+        "rheon-chat-made-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ranks.model");
+    let lines: Vec<String> = (0..=255_u8)
+        .map(|b| format!("{} {b}", STANDARD.encode([b])))
+        .collect();
+    fs::write(&path, lines.join("\n")).unwrap();
+    let specials = ["<think>", "</think>", "<call>", "</call>", "<end>"]
+        .iter()
+        .zip(256..)
+        .map(|(s, id)| ((*s).to_owned(), id));
+    let tokens = Tokens::from_ranks(&path, r"[^\s]+|\s+", specials).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    tokens
+}
+
+/// `name key=value …` inside a call; values JSON.
+#[derive(Clone)]
+pub struct Simple;
+
+impl Grammar for Simple {
+    fn parse(
+        &self,
+        tokens: &Tokens,
+        ids: &[u32],
+    ) -> std::result::Result<(String, Vec<(String, String)>), String> {
+        let text = tokens.decode(ids);
+        let mut words = text.split_whitespace();
+        let name = words.next().ok_or("no name")?.to_owned();
+        let arguments = words
+            .map(|w| {
+                w.split_once('=')
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .ok_or_else(|| format!("not key=value: {w}"))
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        Ok((name, arguments))
+    }
+
+    fn convert(&self, raw: &str, _schema: Option<&Value>) -> std::result::Result<Value, String> {
+        serde_json::from_str(raw).map_err(|_| "not JSON".to_owned())
+    }
+}
+
+/// A made-up format: the messages' debug text, then `<think>` as the generation prefix; a call's header is its name and a space.
+pub struct Made {
+    tokens: Tokens,
+    defaults: Defaults,
+    whitespace: Vec<u32>,
+}
+
+/// The format's tags.
+pub const TAGS: Tags = Tags {
+    think: Some((THINK, THINK_END)),
+    call: (CALL, CALL_END),
+};
+
+impl Made {
+    /// The format, ending replies with `<end>`.
+    pub fn new() -> Self {
+        let tokens = tokens();
+        Self {
+            whitespace: Headers::whitespace_ids(&tokens),
+            tokens,
+            defaults: Defaults {
+                ends: vec![END],
+                ..Defaults::default()
+            },
+        }
+    }
+}
+
+impl Format for Made {
+    type Reader<'a> = Tagged<'a, Simple>;
+    type Limits = HeaderLimits;
+
+    fn encode(&self, conversation: &Conversation, _settings: &Settings) -> Result<Encoded> {
+        let text = format!("{:?}", conversation.messages);
+        let mut ids = self
+            .tokens
+            .encode(&text, Specials::Plain)
+            .map_err(crate::Error::Tokens)?;
+        let prefix = ids.len();
+        ids.push(THINK);
+        Ok(Encoded { ids, prefix })
+    }
+
+    fn reply<'a>(&'a self, encoded: &Encoded, tools: &'a [Tool]) -> Result<Self::Reader<'a>> {
+        Ok(Tagged::new(
+            &self.tokens,
+            TAGS,
+            Simple,
+            Trim {
+                reasoning: false,
+                content: false,
+            },
+            tools,
+            &encoded.ids,
+        ))
+    }
+
+    fn holds(&self, _choice: &ToolChoice, _parallel: bool) -> bool {
+        true
+    }
+
+    fn limits(
+        &self,
+        encoded: &Encoded,
+        choice: &ToolChoice,
+        tools: &[Tool],
+        parallel: bool,
+    ) -> Result<Option<HeaderLimits>> {
+        header_limits(
+            &TAGS,
+            &[END],
+            &self.whitespace,
+            &encoded.ids,
+            (choice, tools, parallel),
+            |name| {
+                Ok(vec![
+                    self.tokens
+                        .encode(&format!("{name} "), Specials::Plain)
+                        .unwrap(),
+                ])
+            },
+        )
+    }
+
+    fn defaults(&self) -> &Defaults {
+        &self.defaults
+    }
+}
+
+/// An engine whose model wants to write `script`: each pick is the script's next id if the limit admits it; else the call opener
+/// if allowed, or an allowed set's first id; else a call's or reasoning's closer, or a space. It records every limit it was given
+/// for a pick it made.
+pub struct Scripted {
+    script: Vec<u32>,
+    at: usize,
+    /// Every limit it was given for a pick it made.
+    pub limits: Vec<Limit>,
+    held: Option<u32>,
+}
+
+impl Scripted {
+    /// An engine whose model wants to write `script`.
+    pub fn new(script: Vec<u32>) -> Self {
+        Self {
+            script,
+            at: 0,
+            limits: Vec::new(),
+            held: None,
+        }
+    }
+
+    fn pick(&mut self, limit: &Limit) -> u32 {
+        self.limits.push(limit.clone());
+        let wanted = self.script.get(self.at).copied().unwrap_or(END);
+        self.at += 1;
+        let admitted = |id: u32| match limit {
+            Limit::None => true,
+            Limit::Banned(ids) => !ids.contains(&id),
+            Limit::Allowed(ids) => ids.contains(&id),
+            Limit::Forced(f) => *f == id,
+        };
+        if admitted(wanted) {
+            return wanted;
+        }
+        // A model made to write something else: it opens a call if it may, closes what is open, or writes a space.
+        match limit {
+            Limit::Allowed(ids) if ids.contains(&CALL) => CALL,
+            Limit::Allowed(ids) => ids[0],
+            Limit::Forced(f) => *f,
+            _ => [CALL_END, THINK_END, u32::from(b' ')]
+                .into_iter()
+                .find(|&id| admitted(id))
+                .unwrap_or(u32::from(b' ')),
+        }
+    }
+}
+
+impl TokenEngine for Scripted {
+    fn read(&mut self, ids: &[u32], _chooser: &Chooser, limit: &Limit) -> EngineResult<Read> {
+        self.held = Some(self.pick(limit));
+        Ok(Read {
+            reused: 0,
+            read: ids.len(),
+            again: 0,
+        })
+    }
+
+    fn decode(&mut self, _chooser: &Chooser, limit: &Limit) -> EngineResult<Pick> {
+        let token = match self.held.take() {
+            Some(held) => held,
+            None => self.pick(limit),
+        };
+        Ok(Pick {
+            token,
+            logprobs: None,
+        })
+    }
+
+    fn ends(&self) -> &[u32] {
+        &[END]
+    }
+}
+
+/// The script of `text`, its tags' spellings as their tokens.
+///
+/// # Panics
+///
+/// As [`tokens`].
+pub fn script(text: &str) -> Vec<u32> {
+    tokens().encode(text, Specials::Allowed).unwrap()
+}
+
+impl Default for Made {
+    fn default() -> Self {
+        Self::new()
+    }
+}

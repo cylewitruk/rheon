@@ -4,6 +4,7 @@
 use std::{
     collections::hash_map::RandomState,
     hash::{BuildHasher as _, Hasher as _},
+    marker::PhantomData,
     path::Path,
     time::{Duration, Instant},
 };
@@ -129,9 +130,7 @@ impl Defaults {
                 top_k: request.top_k.map_or(self.top_k, top_k),
                 top_p: request.top_p.unwrap_or(self.top_p),
                 min_p: request.min_p.unwrap_or(self.min_p),
-                seed: request
-                    .seed
-                    .unwrap_or_else(|| RandomState::new().build_hasher().finish()),
+                seed: request.seed.unwrap_or_else(random_seed),
             })
         } else {
             Mode::Greedy
@@ -145,6 +144,11 @@ impl Defaults {
             drafts,
         }
     }
+}
+
+/// A seed for a request that gave none.
+fn random_seed() -> u64 {
+    RandomState::new().build_hasher().finish()
 }
 
 /// A top-k as transformers reads it: 0 keeps every token.
@@ -215,22 +219,101 @@ pub struct Report {
     pub total: Duration,
 }
 
+/// A request encoded and checked by a format of type `F`, bound to its encoding: every refusal the runner makes, it makes here,
+/// before anything runs. Its seed is resolved once, so every choice of it draws from the same one. It runs with the format instance
+/// that prepared it.
+pub struct Prepared<F: Format> {
+    request: Request,
+    encoded: Encoded,
+    limit: Option<usize>,
+    limits: Option<F::Limits>,
+    format: PhantomData<fn() -> F>,
+}
+
+impl<F: Format> Prepared<F> {
+    /// The request, its seed resolved.
+    pub const fn request(&self) -> &Request {
+        &self.request
+    }
+
+    /// The encoded conversation.
+    pub const fn encoded(&self) -> &Encoded {
+        &self.encoded
+    }
+
+    /// The most ids a reply may have.
+    pub const fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+}
+
+/// Encodes `request` with `format` and checks it: its tool choice against the tools and the family, its prompt against the context.
+pub fn prepare<F: Format>(format: &F, request: &Request) -> Result<Prepared<F>> {
+    let encoded = format.encode(&request.conversation, &request.settings)?;
+    let limit = limit(request, &encoded)?;
+    let limits = tool_limits(format, request, &encoded)?;
+    let mut request = request.clone();
+    request.choosing.seed.get_or_insert_with(random_seed);
+    Ok(Prepared {
+        request,
+        encoded,
+        limit,
+        limits,
+        format: PhantomData,
+    })
+}
+
 /// Runs `request` on `engine` with `format`, giving each event to `events` as it is released.
 pub fn run<F: Format, E: TokenEngine>(
     format: &F,
     engine: &mut E,
     request: &Request,
-    mut events: impl FnMut(Event),
+    events: impl FnMut(Event),
 ) -> Result<Report> {
     let start = Instant::now();
+    let prepared = prepare(format, request)?;
+    run_from(
+        format,
+        engine,
+        &prepared,
+        request.choosing.choice,
+        start,
+        events,
+    )
+}
+
+/// Runs choice `choice` of `prepared` on `engine` with `format`, giving each event to `events` as it is released.
+pub fn run_prepared<F: Format, E: TokenEngine>(
+    format: &F,
+    engine: &mut E,
+    prepared: &Prepared<F>,
+    choice: u32,
+    events: impl FnMut(Event),
+) -> Result<Report> {
+    run_from(format, engine, prepared, choice, Instant::now(), events)
+}
+
+/// Runs choice `choice` of `prepared`, its times counted from `start`.
+fn run_from<F: Format, E: TokenEngine>(
+    format: &F,
+    engine: &mut E,
+    prepared: &Prepared<F>,
+    choice: u32,
+    start: Instant,
+    mut events: impl FnMut(Event),
+) -> Result<Report> {
+    let request = &prepared.request;
     let tools = &request.conversation.tools;
-    let encoded = format.encode(&request.conversation, &request.settings)?;
-    let limit = limit(request, &encoded)?;
-    let mut limits = tool_limits(format, request, &encoded)?;
+    let (encoded, limit) = (&prepared.encoded, prepared.limit);
+    let mut limits = prepared.limits.clone();
+    let choosing = Choosing {
+        choice,
+        ..request.choosing.clone()
+    };
     let chooser = format
         .defaults()
-        .resolve(&request.choosing, encoded.ids.len(), limits.is_none());
-    let mut reader = format.reply(&encoded, tools)?;
+        .resolve(&choosing, encoded.ids.len(), limits.is_none());
+    let mut reader = format.reply(encoded, tools)?;
     let ends = engine.ends().to_vec();
     let next_limit =
         |limits: &Option<F::Limits>| limits.as_ref().map_or(Limit::None, Limits::limit);
@@ -390,10 +473,10 @@ fn tool_limits<F: Format>(
 fn limit(request: &Request, encoded: &Encoded) -> Result<Option<usize>> {
     let left = match request.context {
         Some(context) if encoded.ids.len() > context => {
-            return Err(Error::Request(format!(
-                "a prompt of {} ids, which a context of {context} can't hold",
-                encoded.ids.len()
-            )));
+            return Err(Error::Context {
+                prompt: encoded.ids.len(),
+                context,
+            });
         }
         Some(context) => Some(context - encoded.ids.len()),
         None => None,
