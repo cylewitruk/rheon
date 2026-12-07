@@ -34,15 +34,15 @@ retains its own leases until the batch ends, as today. If either group is empty,
 
 **What overlaps.** The queue worker commits what comes before a wait that hasn't succeeded, prepares what follows, and commits that once
 the wait succeeds. So the ready group can run during the reads with no change to the worker. Nothing guarantees it does: if every
-load has ended when the worker gets there, nothing is cut, and the split only costs its extra launches and copy.
+load has succeeded when the worker gets there, nothing is cut, and the split only costs its extra launches and copy.
 
 **A slot, with its requirements as bounds.** The split is a type, `LoadedFirst`, in a slot of the expert-parallel pass and the
 serving loop; the default runs one call, as today, so backends without `CopyRows` and their entry points are unchanged.
 `LoadedFirst` requires the runner to be `ExactExperts` and the backend to have `CopyRows`; other runners, such as `ByParts`, don't
 compile with it (a compile-fail test). `ExactExperts` today promises that a pick's bytes don't depend on the other rows of the call.
-Its docs say the stronger thing the split needs: nor on the other experts that serve the same row. Metal's `ExactMoe` says so already,
-and its `picks_are_independent` tests it for stored and rounded weights. Step 1 must pass for every path the slot enables, mixed
-arithmetic per matrix included. CUDA has both bounds, so it compiles with `LoadedFirst`, but nothing turns it on there until step 1
+The split needs more: nor on the other experts that serve the same row. `ExactMoe` and `ExactExperts` (which `Own` gets from it) say
+so in their docs. Metal's `ExactMoe` claims it, but `picks_are_independent` gives each source row one expert, so step 1 establishes it.
+Step 1 must pass for every path the slot enables, mixed arithmetic per matrix included. CUDA has both bounds, so it compiles with `LoadedFirst`, but nothing turns it on there until step 1
 runs on a device. `MoeLocal` (`pass.rs`) and `answer` (`serve.rs`) call the slot.
 
 **Built into the ready-made engine.** A ready-made engine's types are fixed, so a setting can't choose between two of them. The GLM-5
@@ -50,8 +50,8 @@ preset always takes `LoadedFirst`, which carries the setting's flag: off, it run
 default. Each rank builds it from its catalog, checking `copies` for each layer's row width; a layer whose width it can't copy runs one
 call.
 
-**Families.** Only routed experts that run through `RunsExperts` are touched. Families that route no experts (Llama, Gemma, Mamba)
-see no change. Families that do take it where their runner is exact: the GLM-5 and Qwen presets choose the backend's own kernels
+**Families.** Only routed experts that run through `RunsExperts` are touched. Models that route no experts, such as Llama's dense
+configurations, see no change. Models that do take it where their runner is exact: the GLM-5 and Qwen presets choose the backend's own kernels
 (`Own`), which are. A preset that chooses `ByParts`, for any expert kind with a `Formula`, keeps one call. The router, the
 combine and a family's combine order don't change, so neither do their contracts.
 
