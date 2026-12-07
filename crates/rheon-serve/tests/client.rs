@@ -1,7 +1,8 @@
 //! A Rust `OpenAI` client, `async-openai`, against the server over a socket: it reads the whole reply and a streamed one, the model
-//! list, and a refusal and a failure mid-stream as errors; it makes a call, sends its result back and reads the answer.
+//! list, and a refusal and a failure mid-stream as errors; it makes a call, sends its result back and reads the answer; in Responses,
+//! a response, a call and its continuation, and each terminal event of a stream.
 
-use std::time::Duration;
+use std::{assert_matches, time::Duration};
 
 use async_openai::{
     Client,
@@ -14,6 +15,7 @@ use async_openai::{
         ChatCompletionTools, CreateChatCompletionRequestArgs, FinishReason, FunctionName,
         FunctionObjectArgs, ToolChoiceOptions,
     },
+    types::responses::{CreateResponse, ReasoningEffort, ResponseStreamEvent},
 };
 use futures_util::StreamExt as _;
 use rheon_chat::made::{Made, Scripted, script};
@@ -229,4 +231,104 @@ async fn the_client_reads_a_streamed_call_to_a_named_function() {
         ("finder", "{\"q\": 1}", Some(FinishReason::ToolCalls))
     );
     assert!(id.is_some_and(|id| !id.is_empty()));
+}
+
+#[tokio::test]
+async fn the_client_reads_a_response_a_call_and_its_continuation() {
+    let client = serving("why</think><call>find q=1</call><end></think>It is found.<end>").await;
+    let request: CreateResponse = serde_json::from_value(json!({
+        "model": "made",
+        "input": "find it",
+        "max_output_tokens": 64,
+        "reasoning": {"effort": "none"},
+        "tools": [{"type": "function", "name": "find", "parameters": {"type": "object"}}],
+    }))
+    .unwrap();
+    let response = tokio::time::timeout(WAIT, client.responses().create(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        response
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.effort.clone()),
+        Some(ReasoningEffort::None)
+    );
+    let response = serde_json::to_value(&response).unwrap();
+    assert_eq!(response["status"], "completed");
+    let call = &response["output"][1];
+    assert_eq!(
+        (&call["type"], &call["name"], &call["arguments"]),
+        (
+            &json!("function_call"),
+            &json!("find"),
+            &json!("{\"q\": 1}")
+        )
+    );
+    // The result goes back through the held response.
+    let next: CreateResponse = serde_json::from_value(json!({
+        "model": "made",
+        "previous_response_id": response["id"],
+        "input": [{"type": "function_call_output", "call_id": call["call_id"], "output": "found"}],
+        "max_output_tokens": 64,
+    }))
+    .unwrap();
+    let next = tokio::time::timeout(WAIT, client.responses().create(next))
+        .await
+        .unwrap()
+        .unwrap();
+    let next = serde_json::to_value(&next).unwrap();
+    assert_eq!(next["output"][0]["content"][0]["text"], "It is found.");
+}
+
+/// The events of a streamed response to `input` from a model that wants to write `text`, made by `make`.
+async fn events_of(
+    make: impl FnOnce() -> Scripted + Send + 'static,
+    limit: u32,
+) -> Vec<ResponseStreamEvent> {
+    let client = on_a_port(make).await;
+    let request: CreateResponse = serde_json::from_value(json!({
+        "model": "made", "input": "hi", "max_output_tokens": limit, "stream": true,
+    }))
+    .unwrap();
+    let mut stream = client.responses().create_stream(request).await.unwrap();
+    let mut events = Vec::new();
+    while let Some(event) = tokio::time::timeout(WAIT, stream.next()).await.unwrap() {
+        events.push(event.unwrap());
+    }
+    events
+}
+
+#[tokio::test]
+async fn the_client_reads_each_terminal_event_of_a_stream() {
+    // Completed: the deltas join to the final response's text.
+    let events = events_of(|| Scripted::new(script("</think>Hello.<end>")), 64).await;
+    let text: String = (events.iter())
+        .filter_map(|event| match event {
+            ResponseStreamEvent::ResponseOutputTextDelta(delta) => Some(delta.delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "Hello.");
+    let Some(ResponseStreamEvent::ResponseCompleted(completed)) = events.last() else {
+        panic!("not completed: {:?}", events.last());
+    };
+    assert_eq!(
+        serde_json::to_value(&completed.response).unwrap()["output"][0]["content"][0]["text"],
+        "Hello."
+    );
+    // Incomplete, at the limit.
+    let events = events_of(|| Scripted::new(script("</think>Hello.<end>")), 3).await;
+    assert_matches!(
+        events.last(),
+        Some(ResponseStreamEvent::ResponseIncomplete(_))
+    );
+    // Failed, after it started.
+    let events = events_of(
+        || Scripted::new(script("</think>Hello.<end>")).failing_after(2),
+        64,
+    )
+    .await;
+    assert_matches!(events.last(), Some(ResponseStreamEvent::ResponseFailed(_)));
 }

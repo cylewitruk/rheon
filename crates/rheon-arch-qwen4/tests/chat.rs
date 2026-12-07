@@ -187,3 +187,23 @@ fn replies_read_as_its_authors_parser_reads_them() {
         }
     }
 }
+
+#[test]
+fn openai_s_none_effort_is_the_authors_off() {
+    let conversation =
+        Conversation::from_openai(&[serde_json::json!({"role": "user", "content": "hi"})], &[])
+            .unwrap();
+    let with = |effort: &str| Settings {
+        reasoning_effort: Some(effort.to_owned()),
+        ..Settings::default()
+    };
+    let segments = |settings: &Settings| {
+        Qwen4::segments(&conversation, settings)
+            .unwrap()
+            .into_iter()
+            .map(|segment| segment.text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(segments(&with("none")), segments(&with("off")));
+    assert_ne!(segments(&with("none")), segments(&with("high")));
+}

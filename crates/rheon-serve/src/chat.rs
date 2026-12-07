@@ -9,7 +9,10 @@ use rheon_chat::{
 use rheon_sample::{Penalties, Pick};
 use serde_json::{Map, Value, json};
 
-use crate::{ApiError, Config, Stamps};
+use crate::{
+    ApiError, Config, Stamps,
+    fields::{self, Fields, not, sampling},
+};
 
 /// Published fields that don't change the reply: accepted and ignored.
 const IGNORED: &[&str] = &["user", "metadata", "service_tier"];
@@ -86,64 +89,7 @@ pub struct Parsed {
 
 /// The names of a request body's fields that aren't published, which are ignored.
 pub fn unknown(body: &Value) -> Vec<String> {
-    body.as_object()
-        .into_iter()
-        .flat_map(|object| object.keys())
-        .filter(|key| {
-            [READ, IGNORED, REFUSED]
-                .iter()
-                .all(|known| !known.contains(&key.as_str()))
-        })
-        .cloned()
-        .collect()
-}
-
-/// A request body's fields: null is as if absent.
-struct Fields<'a>(&'a Map<String, Value>);
-
-impl<'a> Fields<'a> {
-    fn get(&self, key: &str) -> Option<&'a Value> {
-        self.0.get(key).filter(|value| !value.is_null())
-    }
-
-    fn bool(&self, key: &str) -> Result<Option<bool>, ApiError> {
-        self.get(key)
-            .map(|value| value.as_bool().ok_or_else(|| not(key, "a boolean")))
-            .transpose()
-    }
-
-    fn str(&self, key: &str) -> Result<Option<&'a str>, ApiError> {
-        self.get(key)
-            .map(|value| value.as_str().ok_or_else(|| not(key, "a string")))
-            .transpose()
-    }
-
-    fn uint(&self, key: &str) -> Result<Option<u64>, ApiError> {
-        self.get(key)
-            .map(|value| {
-                value
-                    .as_u64()
-                    .ok_or_else(|| not(key, "a non-negative integer"))
-            })
-            .transpose()
-    }
-
-    /// A number within `low..=high`, checked before it is rounded to `f32`.
-    fn number(&self, key: &str, low: f64, high: f64) -> Result<Option<f32>, ApiError> {
-        self.get(key)
-            .map(|value| {
-                let number = value.as_f64().filter(|x| (low..=high).contains(x));
-                #[expect(clippy::cast_possible_truncation, reason = "sampling settings in f32")]
-                number
-                    .map(|x| x as f32)
-                    .ok_or_else(|| not(key, &format!("a number from {low} to {high}")))
-            })
-            .transpose()
-    }
-}
-
-fn not(key: &str, what: &str) -> ApiError {
-    ApiError::invalid(Some(key), format!("`{key}` must be {what}"))
+    fields::unknown(body, &[READ, IGNORED, REFUSED])
 }
 
 /// Reads a Chat Completions request body for `config`'s model.
@@ -183,7 +129,11 @@ pub fn parse(body: &Value, config: &Config) -> Result<Parsed, ApiError> {
     }
     let conversation = Conversation::from_openai(messages, tools)
         .map_err(|error| ApiError::invalid(Some("messages"), error.to_string()))?;
-    let tool_choice = tool_choice(fields.get("tool_choice"), &conversation.tools)?;
+    let tool_choice = tool_choice(
+        fields.get("tool_choice"),
+        &conversation.tools,
+        Spelling::Chat,
+    )?;
     let stream = fields.bool("stream")?.unwrap_or(false);
     let include_usage = stream_options(&fields, stream)?;
     let logprobs = fields.bool("logprobs")?.unwrap_or(false);
@@ -437,11 +387,18 @@ fn check_tool(i: usize, tool: &Value) -> Result<(), ApiError> {
 }
 
 /// The tool choice, checked against the offered `tools`: absent is `auto` with tools and `none` without.
-fn tool_choice(given: Option<&Value>, tools: &[Tool]) -> Result<ToolChoice, ApiError> {
+pub fn tool_choice(
+    given: Option<&Value>,
+    tools: &[Tool],
+    spelling: Spelling,
+) -> Result<ToolChoice, ApiError> {
     let param = "tool_choice";
     let function_name = |choice: &Value, at: &str| {
-        choice
-            .get("function")
+        let function = match spelling {
+            Spelling::Chat => choice.get("function"),
+            Spelling::Responses => Some(choice),
+        };
+        function
             .and_then(|function| function.get("name"))
             .and_then(Value::as_str)
             .map(str::to_owned)
@@ -464,16 +421,21 @@ fn tool_choice(given: Option<&Value>, tools: &[Tool]) -> Result<ToolChoice, ApiE
         Some(choice) => match choice.get("type").and_then(Value::as_str) {
             Some("function") => ToolChoice::Named(function_name(choice, param)?),
             Some("allowed_tools") => {
-                let at = "tool_choice.allowed_tools";
-                let allowed = choice
-                    .get("allowed_tools")
-                    .ok_or_else(|| not(at, "an object"))?;
+                let (at, allowed) = match spelling {
+                    Spelling::Chat => (
+                        "tool_choice.allowed_tools",
+                        choice
+                            .get("allowed_tools")
+                            .ok_or_else(|| not("tool_choice.allowed_tools", "an object"))?,
+                    ),
+                    Spelling::Responses => ("tool_choice", choice),
+                };
                 let required = match allowed.get("mode").and_then(Value::as_str) {
                     Some("auto") => false,
                     Some("required") => true,
                     _ => return Err(not(&format!("{at}.mode"), "`auto` or `required`")),
                 };
-                let at = "tool_choice.allowed_tools.tools";
+                let at = &format!("{at}.tools");
                 let names = allowed
                     .get("tools")
                     .and_then(Value::as_array)
@@ -510,6 +472,16 @@ fn tool_choice(given: Option<&Value>, tools: &[Tool]) -> Result<ToolChoice, ApiE
     Ok(choice)
 }
 
+/// How an API spells a tool choice: Chat Completions names a function under `function` and nests allowed tools under
+/// `allowed_tools`; Responses puts both at the top of the choice.
+#[derive(Clone, Copy, Debug)]
+pub enum Spelling {
+    /// Chat Completions'.
+    Chat,
+    /// Responses'.
+    Responses,
+}
+
 /// How to encode.
 fn settings(fields: &Fields<'_>) -> Result<Settings, ApiError> {
     let template_args = match fields.get("chat_template_kwargs") {
@@ -534,24 +506,17 @@ fn choosing(fields: &Fields<'_>) -> Result<Choosing, ApiError> {
                 .ok_or_else(|| not("seed", "a 64-bit signed integer"))
         })
         .transpose()?;
-    Ok(Choosing {
-        temperature: fields.number("temperature", 0.0, 2.0)?,
-        top_p: fields.number("top_p", 0.0, 1.0)?,
-        top_k: fields
-            .uint("top_k")?
-            .map(|k| u32::try_from(k).map_err(|_| not("top_k", "a 32-bit integer")))
-            .transpose()?,
-        min_p: fields.number("min_p", 0.0, 1.0)?,
+    let rest = Choosing {
         seed,
-        choice: 0,
         penalties: Penalties {
             presence: fields.number("presence_penalty", -2.0, 2.0)?.unwrap_or(0.0),
             frequency: fields
                 .number("frequency_penalty", -2.0, 2.0)?
                 .unwrap_or(0.0),
         },
-        logprobs: None,
-    })
+        ..Choosing::default()
+    };
+    sampling(fields, &rest)
 }
 
 /// Up to four stop strings.
@@ -684,7 +649,7 @@ impl Shaping {
 }
 
 /// A pick's log probability entry: its bytes, as text too, its log probability and its alternatives'.
-fn entry<F: Format>(format: &F, pick: &Pick) -> Value {
+pub fn entry<F: Format>(format: &F, pick: &Pick) -> Value {
     let likely = |token: u32, logprob: f32| {
         let bytes = format.bytes(token);
         json!({"token": String::from_utf8_lossy(bytes), "bytes": bytes, "logprob": finite(logprob)})
@@ -785,6 +750,7 @@ pub struct Head<'a> {
 }
 
 /// What usage and telemetry keep of a choice once it ended.
+#[derive(Clone, Copy, Debug)]
 pub struct Counts {
     /// The prompt's ids.
     pub prompt: usize,

@@ -134,11 +134,11 @@ named events. Where rheon serves a subset, the plan says so.
 | `model` | As in Chat Completions |
 | `instructions` | A system message before the input |
 | `input` | A string is one user message. Items: `message` (roles `system`, `developer`, `user`, `assistant`; content a string or `input_text` and `output_text` parts, others refused), `reasoning`, `function_call` (`call_id`, `name`, `arguments`) and `function_call_output` (`call_id`, `output` as a string or text parts); into turns as [below](#from-items-to-turns). `item_reference` and other item types are refused |
-| `previous_response_id` | The held response's whole item history (its input, resolved through its own previous responses, then its output), then this input. Earlier `instructions` aren't carried, as the reference says; system and developer items are. Responses are held in memory when `store` is true or absent (the reference's default); how many is a setting, which can be turned off. One not held is refused, naming the field |
+| `previous_response_id` | The held response's whole item history (its input, resolved through its own previous responses, then its output), then this input. Earlier `instructions` aren't carried, as the reference says; system and developer items are. Responses are held in memory when `store` is true or absent (the reference's default); how many is a setting, which can be turned off. One not held is refused, naming the field. What is held is the resolved history as items, the output items exactly as sent (sealed reasoning included), so a chain reads back the same whatever was dropped since; the oldest held response is dropped first. A response is held once it ends `completed` or `incomplete`, not `failed` or cancelled, and before its terminal event or whole response is sent, so a client can go on from it at once |
 | `store` | Accepted; `false` means not held. This continuation store is rheon's subset: retrieving and deleting responses aren't served |
 | `tools` | Function tools (`type: "function"`, `name`, `description`, `parameters`). `strict: true` is refused; `false` is accepted; an absent `strict` is read as `false` and echoed so, rheon's subset, as it has no constrained decoding. Other tool types (hosted, custom, namespaces, tool search, MCP, shell) are refused by type |
 | `tool_choice`, `parallel_tool_calls` | As in Chat Completions, in the Responses spellings: every function-tool choice. Hosted and custom tool choices are refused |
-| `temperature`, `top_p`, `top_k`, `min_p` | To plan 29's chooser; the seed is chosen by the server and logged |
+| `temperature`, `top_p`, `top_k`, `min_p` | To plan 29's chooser; the seed is chosen by the server and logged. There is no `n`: one choice |
 | `reasoning.effort` | The encoding's reasoning setting, mapped per family |
 | `reasoning.summary` | Absent, or `auto`, which gives no summary, as rheon has no summarizer (`summary: []`, the reasoning itself in `content`). `concise` and `detailed` are refused by name |
 | `max_output_tokens` | The reply's limit, reasoning included |
@@ -164,8 +164,9 @@ one with no such call is refused.
 A reply's reasoning is a `reasoning` item (`rs_…`) with `summary: []` and `content` of `reasoning_text` parts, rheon's local form, as
 other local servers give it. With `reasoning.encrypted_content` included, the item also carries `encrypted_content`: the reasoning
 sealed with XChaCha20-Poly1305 under the server's key, with the served model's id as associated data and a fresh random 24-byte
-nonce per seal, carried in the envelope. Each item is sealed once, and the same bytes are used in the completed item, the terminal
-response and the store. The key is a setting; without
+nonce per seal, carried in the envelope: `encrypted_content` is the standard base64 of the nonce then the sealed text (the reasoning's UTF-8 with
+its tag). Each item is sealed once, and the same bytes are used in the completed item, the terminal response and the store. Nonces
+are always random, whatever makes ids: fixtures check what sealed reasoning opens to, not its bytes. `Debug` doesn't show the key. The key is a setting; without
 one, each process makes its own, so items from before a restart don't open. A `reasoning` item coming back is read from
 `encrypted_content` when it has one (one that doesn't open is refused, naming the item), otherwise from `content`; a `summary` alone
 carries no reasoning.
@@ -173,20 +174,38 @@ carries no reasoning.
 ### Replies
 
 **Whole:** `object: "response"`, `id` (`resp_…`), `created_at`, `model`, `status`, `incomplete_details`, `error`, `output`, `usage`,
-and the request's settings echoed as the reference lists them, resolved values included (`strict: false`). Output items, in the reply's
-order:
+and the request's settings echoed as the reference lists them, resolved values included, with the reference's values for what the
+request left out: `background: false`, `instructions`, `max_output_tokens`, `max_tool_calls`, `previous_response_id`, `user`,
+`safety_identifier` and `prompt_cache_key` as given or null; `metadata` as given or `{}`; `parallel_tool_calls` (`true`), `store`
+(`true`), `tool_choice` (`"auto"`), `tools` (`[]`, each with `strict: false`), `top_logprobs` (`0`), `reasoning` (`{effort,
+summary}`, each as given or null), `text` (`{format: {type: "text"}}`), `truncation` (`"disabled"`); `temperature` and `top_p` as
+given, else the checkpoint's defaults (greedy, where it chooses so, is temperature 0); `completed_at` once completed. `response.created` and
+`response.in_progress` carry it with `status: "in_progress"`, `output: []` and `usage: null`. Ids are
+minted as in Chat Completions: `resp_`, `rs_`, `msg_`, `fc_`, and a call's `call_id` is its own id where the family writes one, else
+minted. Output items, in the reply's order, one per run of the runner's events: a run of
+reasoning is one reasoning item (two reasoning regions with nothing between them read as one), a run of visible text of one phase is
+one message item (visible text, reasoning, visible text is three items), and each closed call is its own item:
 
-- **`reasoning`**, as above, one item per reasoning region: reasoning that resumes after visible content is a new item.
-- **`message`** (`msg_…`, `role: "assistant"`): `content` of `output_text` parts (`text`, `annotations: []`, `logprobs` when included),
-  and `phase` (`commentary` or `final_answer`) when the family's reader gives one; a message item's `phase` in `input` is kept, in the
-  store and in traces too.
-  Content before and after a tool call is two message items, in order.
+- **`reasoning`**, as above.
+- **`message`** (`msg_…`, `role: "assistant"`): `content` of one `output_text` part (`text`, `annotations: []`, `logprobs`: `[]`
+  unless included, then entries as in Chat Completions: `token`, `bytes`, `logprob`, `top_logprobs` of `token`, `bytes`, `logprob`), and `phase` (`commentary` or `final_answer`) when the family's reader gives one; a message
+  item's `phase` in `input` is kept, in the store and in traces too. Content before and after a tool call, or of another phase, is
+  another message item, in order; an unreadable call's raw text is text of the message it falls in.
 - **`function_call`** (`fc_…`): `call_id`, `name`, `arguments` as a JSON string, `status: "completed"`. Only closed calls; an unfinished
   call's raw text goes in a message item at the end.
 
+**Log probabilities** belong to the message whose text comes after them: entries wait for the next text delta of a message, and
+those still waiting when a message closes (a trimmed edge before a call) join its part and its `.done`; entries no message follows
+are left out, as Responses has no place for them. Each delta event carries its own entries and the `.done` event all of the
+part's, those held at its edge included, without `bytes` (`token`, `logprob`, `top_logprobs` of `token` and `logprob`);
+`logprobs: []` unless included.
+
 **Status:** `completed` when an end token or the first-call stop ends the reply; `incomplete` with `incomplete_details.reason:
-"max_output_tokens"` when the limit or the context does, unfinished items marked `incomplete`; `failed` with `error` when the engine
-fails. **Usage:** `input_tokens`, `input_tokens_details.cached_tokens`, `output_tokens`, `output_tokens_details.reasoning_tokens` and
+"max_output_tokens"` when the limit or the context does, unfinished items marked `incomplete` (the item being written when the
+reply was cut, and the message holding an unfinished call's text); `failed` with `error` when the engine
+fails, or a stream's send budget runs out: the response as far as it was sent, open items `incomplete`, `usage: null`, and `error:
+{code: "server_error", message}` (the telemetry line says `send_budget`; a whole response refused for it before it is sent is the 503
+above). **Usage:** `input_tokens`, `input_tokens_details.cached_tokens`, `output_tokens`, `output_tokens_details.reasoning_tokens` and
 `total_tokens`, counted as in Chat Completions.
 
 **Streamed:** SSE events, each with an `event:` line naming its `type` and a `sequence_number` rising by one, no `[DONE]`:
@@ -200,8 +219,12 @@ fails. **Usage:** `input_tokens`, `input_tokens_details.cached_tokens`, `output_
    - a call, released when it closes: the item added with `arguments: ""`, then `response.function_call_arguments.delta` and `.done`;
 
    then `response.output_item.done`. Each carries its `output_index`, and `item_id` and `content_index` where the reference has them.
-3. `response.completed`, `response.incomplete` or, on a failure after the stream started, `response.failed`, each with the whole
-   response (`failed` with its `error`); then the stream ends.
+3. `response.completed`, `response.incomplete` or, on a failure after the stream started (an engine failure or a spent send
+   budget), `response.failed`, each with the whole response (`failed` with its `error`); then the stream ends.
+
+One accumulator turns the runner's events into these items and events, and the whole response is what it accumulates, as in Chat
+Completions. The engine thread, its queue, buffer, send budget and stop flag are the same for both APIs: only the request's reading
+and the reply's shaping differ.
 
 ## Text completions
 
@@ -258,7 +281,8 @@ The engine is synchronous and owned by one thread; the HTTP side is asynchronous
 A program, `rheon-serve`, takes the model folder, the family, the role and host settings as the ready-made examples do (layered TOML,
 `--set`), the served model id and aliases, and the address (local by default). No authentication: a bearer token is accepted and not
 checked, as harnesses send one. The request body limit (`axum`'s default is 2 MB, which long agent conversations pass) is a setting
-too, and can be turned off.
+too, and can be turned off. So is how many Responses are held for `previous_response_id`, 256 until measured, or none; and the key that seals
+reasoning, else one made per process.
 
 - **Telemetry, always:** one JSON line per request with its endpoint, its run label (from a request header the harness can set, if any), times
   (arrived, encoded, admitted, started, prompt read, first and last generated id, first shown delta, ended, time blocked sending),
@@ -291,7 +315,14 @@ Completions, tested before it is claimed.
   the same prompt ids as the same conversation sent to Chat Completions for the families here; a chain of three `previous_response_id`s and a branch from one response, each equal
   to sending the whole history; instructions changed and omitted along a chain; system items carried; parallel results returned out of
   order; a response not held; a result with no call; reasoning returned as `content` and as `encrypted_content`, read back the same,
-  and an envelope from another key or model refused.
+  and an envelope from another key or model refused. A child continued at once from its parent's terminal event; with one response
+  held, a chain that goes on after its parent is dropped; a `store: false` child that reads its parent, offers other tools and returns a
+  result for the parent's `call_id`, giving the same prompt ids as its whole history sent explicitly with the same call ids and only
+  the child's instructions and tools. Two reasoning regions with nothing between, and text, reasoning, text, each with their items and
+  statuses, a limit right after reasoning closes among them; a trimmed edge before a call keeping its entry in the message before, after two text deltas, with every entry on `.done`;
+`temperature: 0, top_p: 0.4` echoed as given; a
+  minimal request's whole response and its `response.created`, byte for byte; a send budget spent after one text delta, its
+  `response.failed` holding exactly what was sent.
 - **Clients:** a Rust client, `async-openai`, pinned, in the server's own tests: Chat Completions whole and streamed; Responses whole
   and streamed, the final response checked on `response.completed` and the terminal event itself on the other two; completions; a
   mid-stream error raised. It parses more loosely than the raw fixtures (a stream chunk without `finish_reason` reads the same), so
@@ -372,6 +403,22 @@ finish reason; call markup with tools in the history but none offered, with and 
 `required`, a named function, and allowed tools in either mode each hold, a required or named choice giving a call; a call, its result
 under the same id and the next reply, with the reasoning sent back in the prompt. `async-openai` makes a required call, sends its
 result back and reads the answer, and reads a streamed call to a named function. The server needed no change for it.
+
+**Step 4 done.** `POST /v1/responses`, whole and streamed, over the same engine thread, queue, buffer, send budget and stop flag:
+items read into turns (the same conversation, so the same prompt ids, as Chat Completions reads from the same history), responses
+held for `previous_response_id` (256 by default, the oldest dropped first), reasoning sealed with XChaCha20-Poly1305 when asked, the
+request's settings echoed with the reference's defaults, and one accumulator for the whole response and its named events. Tests on the
+made-up format: a minimal request's response and its `response.created` byte for byte, and its events in order; items following the
+runner's runs (two reasoning regions with nothing between as one item; text, reasoning, text as three) and what a cut marks
+incomplete, whole and streamed alike; a call's item; log probabilities of visible text, and entries held at a message's edge before a
+call kept on its `.done` and part; settings echoed as given; items and tools read into the conversation Chat Completions reads; a chain
+of three and a branch, each the same prompt as its whole history, with earlier instructions not carried; a child continued at once
+from its parent's terminal event, `store: false`, with other tools and a result for the parent's call; a chain going on after its
+parent is dropped; sealed reasoning reading back as its text, and not under another key or model, and reasoning that can't be sealed
+failing with what was sent; a closed call ending a phase and a cut call keeping it, with the text before it whole; every function-tool
+choice, a first call closing on the limit's last id, and calls then one the limit cuts; each item's text and arguments its deltas
+joined; 25 refusals, none reaching the engine; a send budget spent mid-stream failing with what was sent. `async-openai` reads a response, a call and its continuation, and
+each terminal event of a stream.
 
 ## Not in this plan
 
