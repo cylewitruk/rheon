@@ -73,6 +73,7 @@ helper_share = 0.5
 [host]
 # Keeps the GPU from sleeping between steps.
 awake = true
+# A host may set `gpu_times` to a file of its own, to write every command buffer's times to: for diagnostics.
 
 [migrate]
 # The model's other weights and files go with its experts, making a model folder.
@@ -81,5 +82,4 @@ weights = false
 checksums = false
 # GiB of records a shard holds.
 shard_gib = 4
-# Each quantized matrix's scales and biases stored as a palette.
-palette = false
+# No `encoding`: each matrix as the folder has it. Qwen4's experts run stored, which reads no palette.

@@ -11,7 +11,9 @@ mod experts;
 mod feed;
 mod tokens;
 
-pub use decoder::{Decoder, KeptOf, Loaded, LoadedDraft, Part, StateOf, WorkOf};
+pub use decoder::{
+    Decoder, KeptOf, Loaded, LoadedDraft, Part, StateOf, WorkOf, experts_arithmetic,
+};
 pub use draft::{DraftJoin, DraftLayout, NoDraft, StreamJoin, StreamJoinParams, StreamJoinWeights};
 pub use ends::{Copied, Ends, Picking, Table, TableParams, TableWeights, Whole};
 pub use experts::{ExpertPart, NoExperts, Routed};

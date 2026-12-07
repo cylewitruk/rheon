@@ -16,9 +16,9 @@ use rheon_arch_qwen4::{
 };
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Backend as _, CacheRows, Commit, Completion as _, DType, Dense, Draft, Drive, ExpertCatalog,
-    ExpertKey, Guesses, Queue as _, Routing, Sequence, Step, TensorDesc, TensorSource as _,
-    TensorView, best_token,
+    Backend as _, CacheRows, Commit, Completion as _, DType, Dense, Draft, Drive, ExpertArithmetic,
+    ExpertCatalog, ExpertKey, Guesses, Queue as _, RecordArithmetic, Routing, Sequence, Step,
+    TensorDesc, TensorSource as _, TensorView, best_token,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
     lower::Arch,
 };
@@ -1536,4 +1536,14 @@ fn a_nearer_guess_of_nothing_keeps_what_a_farther_one_holds() {
 fn rows_of(x: &[u8]) -> Vec<f32> {
     let (values, _) = x.as_chunks::<4>();
     values.iter().map(|&b| f32::from_le_bytes(b)).collect()
+}
+
+/// Every layer's routed experts run as stored, whatever the step: as the decoder plans them.
+#[test]
+fn routed_experts_run_stored() {
+    let config = config("moe");
+    for layer in 0..4 {
+        let all = ExpertArithmetic::<Experts<Dense>>::expert_arithmetic(&config, layer);
+        assert_eq!(all, [RecordArithmetic::default()]);
+    }
 }

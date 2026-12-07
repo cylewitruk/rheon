@@ -37,7 +37,7 @@ use crate::{
     barrier::Running,
     dispatch::{Dispatch, Flag, Found},
     memory::{Allocation, Grant, Wanted},
-    noted::{self, Sink},
+    noted::Sink,
     ready::Ready,
 };
 
@@ -313,8 +313,13 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Opens a command queue on `device`, which what is `ready` is kept ready for, and starts its worker. If `notes`, it notes when the GPU
-/// runs what it's given, for [`Queue::take_times`]; with a [sink](noted::sink), every queue writes it there too.
-pub fn spawn(device: &ProtocolObject<dyn MTLDevice>, ready: &Ready, notes: bool) -> Result<Queue> {
+/// runs what it's given, for [`Queue::take_times`]; with a `sink`, it writes it there too.
+pub fn spawn(
+    device: &ProtocolObject<dyn MTLDevice>,
+    ready: &Ready,
+    notes: bool,
+    sink: Option<Arc<Sink>>,
+) -> Result<Queue> {
     let metal = device
         .newCommandQueue()
         .ok_or_else(|| Error::Backend("no Metal command queue".into()))?;
@@ -326,7 +331,7 @@ pub fn spawn(device: &ProtocolObject<dyn MTLDevice>, ready: &Ready, notes: bool)
         user: User::Queue(access::unique_id()),
         id,
         times: times.clone(),
-        sink: noted::sink(),
+        sink,
     };
     let (submit, jobs) = mpsc::channel::<Job>();
     thread::Builder::new()
@@ -401,7 +406,7 @@ struct Worker {
     user: User,
     id: QueueId,
     times: Option<Times>,
-    sink: Option<&'static Sink>,
+    sink: Option<Arc<Sink>>,
 }
 
 impl Worker {
@@ -474,7 +479,7 @@ impl Parts<Command> for Encoding<'_> {
         let waited = mem::take(&mut self.waited);
         let times = self.worker.notes().then(|| Noting {
             times: self.worker.times.clone(),
-            sink: self.worker.sink.map(|sink| (sink, self.worker.id)),
+            sink: (self.worker.sink.as_ref()).map(|sink| (Arc::clone(sink), self.worker.id)),
             id: self.id,
             committed: host_time(),
             waited,
@@ -537,7 +542,7 @@ impl Held {
 /// and [`Ran`]'s fields but the GPU's times.
 struct Noting {
     times: Option<Times>,
-    sink: Option<(&'static Sink, QueueId)>,
+    sink: Option<(Arc<Sink>, QueueId)>,
     id: BatchId,
     committed: f64,
     waited: Vec<usize>,

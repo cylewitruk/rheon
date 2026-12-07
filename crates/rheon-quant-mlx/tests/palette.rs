@@ -4,12 +4,12 @@ use std::{assert_matches, collections::BTreeMap};
 
 use half::bf16;
 use rheon_core::{
-    DType, Error, HostMatrix as _, Layout as _, QuantFormat as _, RecordLayout, TensorDesc,
-    TensorSource, TensorView,
+    DType, Dense, Encoding, Error, HostMatrix as _, Layout as _, QuantFormat as _, RecordLayout,
+    TensorDesc, TensorSource, TensorView, records::COPY_BLOCK,
 };
 use rheon_quant_mlx::{
-    Affine, AffineLayout, AffineParams, AffineTensors, AffineWeight,
-    palette::{self, BLOCK, MAX_WIDTH, PADDING, Palette},
+    Affine, AffineEncoding, AffineLayout, AffineParams, AffineTensors, AffineWeight,
+    palette::{self, MAX_WIDTH, PADDING, Palette},
 };
 
 /// Tensors in memory.
@@ -404,11 +404,11 @@ fn a_matrix_whose_weight_is_whole_blocks_ends_on_a_block_and_the_next_starts_on_
         [palette::packed_len(8, 2).unwrap()]
     );
     // The large ones end on a block relative to their weight's start, so the next starts on one.
-    assert_eq!((ends[1] - starts[1]) % BLOCK, 0);
-    assert_eq!((starts[2] - starts[1]) % BLOCK, 0);
+    assert_eq!((ends[1] - starts[1]) % COPY_BLOCK, 0);
+    assert_eq!((starts[2] - starts[1]) % COPY_BLOCK, 0);
     let indices = source.view("p.indices").desc().shape[0];
     assert!(indices >= palette::packed_len(512 * 2, 9).unwrap());
-    assert!(indices < palette::packed_len(512 * 2, 9).unwrap() + BLOCK);
+    assert!(indices < palette::packed_len(512 * 2, 9).unwrap() + COPY_BLOCK);
     // The padding changes no pair.
     let (scales, _) = palette::pairs(
         &source.view("p.palette"),
@@ -421,4 +421,25 @@ fn a_matrix_whose_weight_is_whole_blocks_ends_on_a_block_and_the_next_starts_on_
         bits(&scales),
         bits(&source.view("big.scales").to_f32s().unwrap())
     );
+}
+
+/// Each format names its encodings: "plain" keeps every matrix, affine's "paletted" is a palette's; others aren't any.
+#[test]
+fn formats_resolve_encodings_by_name() {
+    assert_eq!(Affine::encoding("plain").unwrap(), AffineEncoding::Plain);
+    assert_eq!(
+        Affine::encoding(palette::ENCODING).unwrap(),
+        AffineEncoding::Paletted
+    );
+    assert!(Affine::encoding("plain").unwrap().keeps());
+    assert!(!Affine::encoding("paletted").unwrap().keeps());
+    assert!(Encoding::<Dense>::keeps(&Dense::encoding("plain").unwrap()));
+    for name in ["zstd", "Paletted", ""] {
+        assert_matches!(
+            Affine::encoding(name),
+            Err(Error::InvalidConfig(_)),
+            "{name}"
+        );
+    }
+    assert_matches!(Dense::encoding("paletted"), Err(Error::InvalidConfig(_)));
 }

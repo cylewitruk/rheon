@@ -15,7 +15,8 @@ moe = ["ffn", "dep:rheon-layers-moe"]
 residual = ["base", "dep:rheon-layers-residual"]
 ssm = ["base", "dep:rheon-layers-ssm"]
 quant-mlx = ["base", "dep:rheon-quant-mlx"]
-# One matrix of experts' records alone, as experts' products launch it: for tools that compare encodings.
+# A diagnostic: one matrix of experts' records alone, as experts' products launch it, for tools that compare encodings. Engines
+# don't need it.
 matrix-products = ["moe"]
 
 [dependencies]

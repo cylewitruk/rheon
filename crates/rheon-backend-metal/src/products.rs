@@ -1,4 +1,6 @@
-//! One matrix of experts' records alone, as experts' products launch it.
+//! A diagnostic: one matrix of experts' records alone, as experts' products launch it. It is the only way to compare a record's matrix
+//! through the records' own path (picked launches, lane groups, the tables of addresses); a product with a host matrix launches
+//! others.
 
 use rheon_core::{
     Batch as _, DType, DeviceBuffer as _, Error, Records, Result, TensorDesc, WeightArithmetic,
@@ -13,7 +15,8 @@ use crate::{
 impl Backend {
     /// Encodes `out = T(x · Mᵀ)` for the rows of each expert's picks, where `M` is matrix `matrix` of the expert's record and `x`
     /// holds a row per pick in [`pick_order`](rheon_layers_moe::pick_order): the products that [`MoeExperts::moe_experts`](rheon_layers_moe::MoeExperts::moe_experts) launches for each of an expert's matrices,
-    /// alone. `T` is `dtype`. The batch waits for each expert's load and keeps the leases, which it takes, until it completes.
+    /// alone. `T` is `dtype`. The batch waits for each expert's load and keeps the leases, which it takes, until it completes. For
+    /// diagnostics, such as comparing an encoding's matrices with the plain ones; an engine runs experts' products whole.
     #[expect(clippy::too_many_arguments, reason = "the operands of a product")]
     pub fn experts_matrix_product<L: Stored>(
         &self,

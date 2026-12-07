@@ -72,11 +72,12 @@ mod ssm;
 #[cfg(feature = "moe")]
 mod steps;
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use kernels::Kernels;
 use memory::{Allocation, Raw, WORD};
 pub use memory::{Pinned, Reserved};
+use noted::Sink;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 use queue::{Kept, Leases, Step};
@@ -107,6 +108,8 @@ pub struct Backend {
     /// Whether each launch is a command buffer of its own.
     #[cfg_attr(not(feature = "base"), allow(dead_code))]
     apart: bool,
+    /// Where every queue's command buffers' times are written, if anywhere.
+    gpu_times: Option<Arc<Sink>>,
 }
 
 impl Backend {
@@ -120,12 +123,21 @@ impl Backend {
             device,
             freed: Arc::default(),
             apart: false,
+            gpu_times: None,
         })
+    }
+
+    /// The same backend, whose queues, plain and timed, write their command buffers' times to the file at `path`, made anew: a line
+    /// of the clocks, then a line a command buffer as it completes, with its [`Ran`] and its queue's and batch's ids. For
+    /// diagnostics. Its clones share the file, which is complete once they, their queues and the work those were given have all gone.
+    pub fn with_gpu_times(mut self, path: &Path) -> Result<Self> {
+        self.gpu_times = Some(Arc::new(Sink::open(path)?));
+        Ok(self)
     }
 
     /// A queue that notes when the GPU runs what it's given: [`Queue::take_times`].
     pub fn new_timed_queue(&self) -> Result<Queue> {
-        queue::spawn(&self.device, &self.ready, true)
+        queue::spawn(&self.device, &self.ready, true, self.gpu_times.clone())
     }
 
     /// The same backend, which commits each launch as a command buffer of its own if `apart`, so that a timed queue tells each one's
@@ -180,7 +192,7 @@ impl backend::Backend for Backend {
     }
 
     fn new_queue(&self) -> Result<Queue> {
-        queue::spawn(&self.device, &self.ready, false)
+        queue::spawn(&self.device, &self.ready, false, self.gpu_times.clone())
     }
 
     fn keep_ready(&self, changes: &[(&Buffer, bool)]) {

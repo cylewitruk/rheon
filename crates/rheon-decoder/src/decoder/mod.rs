@@ -1110,7 +1110,7 @@ fn part_stages<B: Backend>(
             let [route] = push(plan, picks, &reads, &[]);
             let moe = Block::Moe {
                 layer,
-                arithmetic: RecordArithmetic::default(),
+                arithmetic: experts_arithmetic(),
             };
             let [experts] = push(plan, moe, &[entered, route], &[]);
             if shared.is_some() {
@@ -1200,4 +1200,9 @@ fn push<B: Backend, const N: usize>(
     let outputs: Vec<_> = kinds.into_iter().map(|kind| plan.value(kind)).collect();
     plan.push_stateful(block, Lane::Gpu, inputs, outputs.as_slice(), states);
     outputs.try_into().expect("the block's outputs")
+}
+
+/// The weights a decoder's routed experts run with, at every step: as stored.
+pub fn experts_arithmetic() -> RecordArithmetic {
+    RecordArithmetic::default()
 }

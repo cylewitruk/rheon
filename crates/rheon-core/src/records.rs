@@ -16,6 +16,10 @@ use crate::{
 /// Every tensor of a record starts at a multiple of this many bytes.
 pub const RECORD_ALIGN: usize = 16;
 
+/// The block that copies of experts start each record on, in bytes. A persisted value of the copy format, not the host's page: a copy
+/// keeps its layout wherever it is read. An encoding may pad a record's parts to end on it.
+pub const COPY_BLOCK: usize = 16 << 10;
+
 /// One tensor of a record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordPart {

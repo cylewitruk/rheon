@@ -1,4 +1,5 @@
-//! Diagnostics: every queue's command buffers, as they complete, written to the file that [`VARIABLE`] names. The first line holds
+//! Diagnostics: every queue's command buffers, as they complete, written to the file a backend is given
+//! ([`Backend::with_gpu_times`](crate::Backend::with_gpu_times)). The first line holds
 //! the clocks, `{"uptime":…,"unix":…}`: [`host_time`] and the wall clock's seconds at one moment, so that GPU times can be joined
 //! with what is timed by the wall clock. Then one line a command buffer:
 //!
@@ -10,11 +11,10 @@
 //! its own writes the lines, so a completing buffer only formats one.
 
 use std::{
-    env,
     fs::File,
     io::{self, LineWriter, Write as _},
     path::Path,
-    sync::{Mutex, OnceLock, PoisonError, mpsc},
+    sync::{Mutex, PoisonError, mpsc},
     thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -24,9 +24,6 @@ use serde_json::json;
 
 use crate::queue::{Ran, host_time};
 
-/// The environment variable that names the file.
-pub const VARIABLE: &str = "RHEON_GPU_TIMES";
-
 /// Where command buffers' times go.
 #[derive(Debug)]
 pub struct Sink {
@@ -34,22 +31,10 @@ pub struct Sink {
     writer: Option<JoinHandle<()>>,
 }
 
-/// The process's sink, if [`VARIABLE`] names a file; made on first use. A file that can't be made is reported once, on standard
-/// error, and nothing is noted.
-pub fn sink() -> Option<&'static Sink> {
-    static SINK: OnceLock<Option<Sink>> = OnceLock::new();
-    SINK.get_or_init(|| {
-        let path = env::var_os(VARIABLE)?;
-        Sink::open(Path::new(&path))
-            .inspect_err(|error| eprintln!("{VARIABLE}: {}: {error}", path.display()))
-            .ok()
-    })
-    .as_ref()
-}
-
 impl Sink {
     /// Creates `path`, writes the clocks line, and starts the thread that writes the rest.
     pub fn open(path: &Path) -> io::Result<Self> {
+        let shown = path.display().to_string();
         let mut file = LineWriter::new(File::create(path)?);
         let unix = (SystemTime::now().duration_since(UNIX_EPOCH)).unwrap_or_default();
         let clocks = json!({"uptime": host_time(), "unix": unix.as_secs_f64()});
@@ -60,7 +45,7 @@ impl Sink {
             .spawn(move || {
                 for line in written {
                     if let Err(error) = writeln!(file, "{line}") {
-                        eprintln!("{VARIABLE}: {error}");
+                        eprintln!("GPU times, {shown}: {error}");
                         return;
                     }
                 }

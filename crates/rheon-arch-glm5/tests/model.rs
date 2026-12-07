@@ -19,9 +19,9 @@ use rheon_arch_glm5::{
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
     Architecture as _, Backend as _, Commit, Completion as _, Cut, DType, Dense, DeviceBuffer as _,
-    Error, ExpertCatalog, ExpertKey, Experts, Guesses, Layered, Priority, Profile,
-    RecordArithmetic, Result, Sequence, SequenceState as _, Set, Step, TensorDesc, TensorSource,
-    TensorView, WeightArithmetic,
+    Error, ExpertArithmetic, ExpertCatalog, ExpertKey, Experts, Guesses, Layered, Priority,
+    Profile, RecordArithmetic, Result, Sequence, SequenceState as _, Set, Step, TensorDesc,
+    TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
@@ -1340,6 +1340,36 @@ impl GlmExperts for Longer {
         let stored = WeightArithmetic::Stored;
         [choices.gate, stored, choices.up, stored, choices.down].into()
     }
+}
+
+/// A config states, for experts whose records hold fixed stored vectors between their matrices, each step's choice where it goes.
+#[test]
+fn experts_arithmetic_follows_their_records() {
+    let [fused, rounded, stored] = [
+        WeightArithmetic::Fused,
+        WeightArithmetic::Rounded,
+        WeightArithmetic::Stored,
+    ];
+    let native = config(DType::BF16).with_profile(Profile::Native);
+    let longer = ExpertArithmetic::<Longer>::expert_arithmetic(&native, 1);
+    let as_it_runs = RecordArithmetic::from([fused, stored, fused, stored, fused]);
+    assert_eq!(longer, [as_it_runs]);
+    let own = ExpertArithmetic::<Routed>::expert_arithmetic(&native, 1);
+    assert_eq!(own, [RecordArithmetic::from([fused; 3])]);
+    let mut replay = config(DType::BF16).with_profile(Profile::Replay);
+    replay.limits = Some(ProductLimits {
+        forward: Vec::new(),
+        wide: 13,
+        transposed: 4,
+        experts: ExpertLimits {
+            sorted: 64,
+            picks: 16,
+            per_expert: 1,
+        },
+    });
+    let longer = ExpertArithmetic::<Longer>::expert_arithmetic(&replay, 1);
+    let all_rounded = RecordArithmetic::from([rounded, stored, rounded, stored, rounded]);
+    assert_eq!(longer, [RecordArithmetic::default(), all_rounded]);
 }
 
 struct LongerParts;

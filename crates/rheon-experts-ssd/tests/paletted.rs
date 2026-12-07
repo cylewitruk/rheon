@@ -7,7 +7,7 @@ mod common;
 
 use std::{
     assert_matches,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     os::unix::fs::FileExt as _,
     path::{Path, PathBuf},
@@ -16,8 +16,9 @@ use std::{
 
 use common::{TempDir, key};
 use rheon_core::{
-    Activations, DType, Encoded, Encoding, Error, Expert, ExpertCatalog, HostMatrix as _,
-    QuantFormat as _, Result, Set, TensorDesc, TensorView, encode_record,
+    Activations, DType, DenseLayout, Encoded, Encoding, Error, Expert, ExpertCatalog,
+    HostMatrix as _, QuantFormat as _, Result, Set, TensorDesc, TensorView, Unchanged,
+    encode_record,
 };
 use rheon_experts::Stacks;
 use rheon_experts_ssd::contiguous::{self, Writing};
@@ -228,11 +229,168 @@ fn a_paletted_copy_holds_each_record_as_the_encoding_gives_it_and_verifies() {
     }
 
     verify(&dest, &source).unwrap();
-    // Verified as a plain copy, its records aren't the source's.
+    // Verified with the encoding its manifest names, as no caller chose it; kept as they are, its records aren't the source's.
+    contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
     assert_matches!(
-        contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()),
+        contiguous::verify_with(
+            &dest,
+            &catalog(&source),
+            &source,
+            &Stacks::default(),
+            &Unchanged
+        ),
         Err(_)
     );
+}
+
+/// A copy in the encoding `name` names, of `source`, at `dir/dest`.
+fn named(dir: &TempDir, source: &Path, dest: &str, name: &str) -> Result<contiguous::Manifest> {
+    let writing = Writing {
+        encoding: Some(name.into()),
+        ..Writing::default()
+    };
+    let dest = dir.path().join(dest);
+    contiguous::write(
+        &catalog(source),
+        source,
+        &Stacks::default(),
+        &dest,
+        &writing,
+    )
+}
+
+#[test]
+fn encodings_are_named_by_the_format() {
+    let dir = TempDir::new("paletted-named");
+    let source = checkpoint(&dir);
+    // A name the format hasn't, refused before anything is written.
+    assert_matches!(
+        named(&dir, &source, "zstd", "zstd"),
+        Err(Error::InvalidConfig(_))
+    );
+    assert!(!dir.path().join("zstd").exists());
+    // "plain" keeps every matrix as the source has it.
+    let plain = named(&dir, &source, "plain", "plain").unwrap();
+    assert_eq!((plain.version, plain.encodings.len()), (1, 0));
+    let dest = dir.path().join("plain");
+    contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+    // "paletted" is Paletting's, and the copy verifies with no choice made.
+    let paletted = named(&dir, &source, "paletted", "paletted").unwrap();
+    assert_eq!(paletted.encodings, ["paletted"]);
+    let dest = dir.path().join("paletted");
+    contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+    let typed = self::paletted(&dir, &source, "typed", &Writing::default()).unwrap();
+    for e in 0..3 {
+        let ours = catalog(&dest);
+        assert_eq!(record(&ours, &dest, e), record(&ours, &typed, e));
+    }
+    // Their manifests are as version 1 and 2 wrote them: a plain one has exactly a version 1 manifest's fields.
+    let fields = |name: &str| -> BTreeSet<String> {
+        let path = dir.path().join(name).join(contiguous::MANIFEST);
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        json.as_object().unwrap().keys().cloned().collect()
+    };
+    let v1: BTreeSet<String> = [
+        "version",
+        "alignment",
+        "codec",
+        "experts",
+        "shards",
+        "source",
+    ]
+    .map(Into::into)
+    .into();
+    assert_eq!(fields("plain"), v1);
+    let mut v2 = v1.clone();
+    v2.insert("encodings".into());
+    assert_eq!(fields("paletted"), v2);
+    // A typed encoding is used whatever name is given.
+    let writing = Writing {
+        encoding: Some("plain".into()),
+        ..Writing::default()
+    };
+    let both = self::paletted(&dir, &source, "both", &writing).unwrap();
+    assert_eq!(contiguous::manifest(&both).unwrap().encodings, ["paletted"]);
+}
+
+/// Palettes for the larger matrices alone: an encoding without a name.
+struct LargerOnly;
+
+impl Encoding<Affine> for LargerOnly {
+    fn encode(
+        &self,
+        layout: &AffineLayout,
+        shape: [usize; 2],
+        parts: &[TensorView<'_>],
+    ) -> Result<Option<Encoded<AffineLayout>>> {
+        if shape[0] < 4 {
+            return Ok(None);
+        }
+        Paletting.encode(layout, shape, parts)
+    }
+}
+
+/// A source of plain and paletted matrices: kept as they are, or paletted, a copy verifies matrix by matrix as its headers show.
+#[test]
+fn a_copy_of_mixed_matrices_verifies_matrix_by_matrix() {
+    let dir = TempDir::new("paletted-mixed");
+    let source = checkpoint(&dir);
+    let mixed = dir.path().join("mixed");
+    let written = contiguous::write_with(
+        &catalog(&source),
+        &source,
+        &Stacks::default(),
+        &mixed,
+        &Writing::default(),
+        &LargerOnly,
+    )
+    .unwrap();
+    assert_eq!(written.encodings, ["paletted"]);
+    let theirs = catalog(&mixed);
+    for (name, encoding) in [("kept", "plain"), ("paletted", "paletted")] {
+        let copy = named(&dir, &mixed, name, encoding).unwrap();
+        assert_eq!(copy.encodings, ["paletted"]);
+        let dest = dir.path().join(name);
+        // Against its parent, and against the original checkpoint.
+        contiguous::verify(&dest, &theirs, &mixed, &Stacks::default()).unwrap();
+        contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+    }
+}
+
+/// Every matrix of `shape` as zeros of `bf16`, unquantized: an encoding the format has no name for.
+struct Zeroed;
+
+impl Encoding<Affine> for Zeroed {
+    fn encode(
+        &self,
+        _: &AffineLayout,
+        [rows, cols]: [usize; 2],
+        _: &[TensorView<'_>],
+    ) -> Result<Option<Encoded<AffineLayout>>> {
+        let layout = AffineLayout::Dense(DenseLayout(DType::BF16));
+        Ok(Some((layout, vec![vec![0; rows * cols * 2]])))
+    }
+}
+
+/// A matrix in an encoding the format doesn't name is refused, but by a verify given that encoding.
+#[test]
+fn verify_refuses_matrices_in_encodings_the_format_hasnt() {
+    let dir = TempDir::new("paletted-unknown");
+    let source = checkpoint(&dir);
+    let dest = dir.path().join("zeroed");
+    let (theirs, stacks) = (catalog(&source), Stacks::default());
+    contiguous::write_with(
+        &theirs,
+        &source,
+        &stacks,
+        &dest,
+        &Writing::default(),
+        &Zeroed,
+    )
+    .unwrap();
+    let got = contiguous::verify(&dest, &theirs, &source, &stacks);
+    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("neither"));
+    contiguous::verify_with(&dest, &theirs, &source, &stacks, &Zeroed).unwrap();
 }
 
 /// Where tensor `name` starts in the copy `dest`: its file and offset.
@@ -389,6 +547,7 @@ fn a_copy_of_a_paletted_copy_keeps_its_bytes_and_version_without_paletting() {
     let first = paletted(&dir, &source, "first", &Writing::default()).unwrap();
     let second = dir.path().join("second");
     let ours = catalog(&first);
+    // No encoding named: the source's are kept, and declared.
     let manifest = contiguous::write(
         &ours,
         &first,
@@ -404,9 +563,9 @@ fn a_copy_of_a_paletted_copy_keeps_its_bytes_and_version_without_paletting() {
     for e in 0..3 {
         assert_eq!(record(&ours, &second, e), record(&ours, &first, e));
     }
-    // Against its parent as it is, and against the original, paletting it.
+    // Against its parent, whose matrices it keeps, and against the original, whose it holds paletted: as its headers show.
     contiguous::verify(&second, &ours, &first, &Stacks::default()).unwrap();
-    verify(&second, &source).unwrap();
+    contiguous::verify(&second, &catalog(&source), &source, &Stacks::default()).unwrap();
     // Paletting a paletted copy changes nothing.
     let third = paletted(&dir, &first, "third", &Writing::default()).unwrap();
     for e in 0..3 {
@@ -442,4 +601,15 @@ fn a_paletted_migration_with_weights_is_a_model_folder() {
     );
     // Its own catalog comes from it alone.
     contiguous::check(&dest, &catalog(&dest)).unwrap();
+}
+
+/// A plain copy isn't one in a typed encoding: verify given it replays it exactly.
+#[test]
+fn a_plain_copy_fails_a_verify_given_an_encoding() {
+    let dir = TempDir::new("paletted-replayed");
+    let source = checkpoint(&dir);
+    named(&dir, &source, "plain", "plain").unwrap();
+    let dest = dir.path().join("plain");
+    contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+    assert_matches!(verify(&dest, &source), Err(_));
 }

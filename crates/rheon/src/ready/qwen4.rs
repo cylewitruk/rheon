@@ -19,13 +19,13 @@ use rheon_arch_qwen4::{
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{
     Backend as _, Completion as _, DType, Described, Error, ExpertCatalog, ExpertKey,
-    ExpertStore as _, Layered, Priority, Result, TensorSource, TensorView, WeightArithmetic,
+    ExpertStore as _, Layered, Priority, Result, TensorSource, TensorView,
     ir::{Scored, StepShape},
 };
 use rheon_experts::{Recording, Stacked, Stacks};
 use rheon_experts_ssd::{
     Reading, Reads,
-    contiguous::{Manifest, Progress},
+    contiguous::{self, Manifest, Progress},
 };
 use rheon_layers_moe::{Best, Lists, OfScores, Packed, Softmax};
 use rheon_parallel_expert::{Copied, FromCatalog, Landing, Marks, Placement};
@@ -38,13 +38,15 @@ use serde::{Deserialize, Serialize};
 
 pub use super::metal::{
     EngineSettings, GuessRows, GuessSettings, HostSettings, Link, LinkSettings, Linking,
-    MigrateSettings, StoreSettings,
+    StoreSettings,
 };
 use super::{
     Routing, Split, give_up,
     metal::{self, Slot, bytes, engine_settings, failed, guessed, in_share},
     routing_on, serving,
 };
+use crate::migrate;
+pub use crate::migrate::MigrateSettings;
 
 /// The tuning, in TOML.
 pub const TUNING: &str = include_str!("../../ready/qwen4.toml");
@@ -143,9 +145,11 @@ pub fn layers() -> Layers {
 
 /// Reads `layers`.
 pub fn settings(layers: Layers) -> Result<Read<Settings>> {
-    layers
+    let read = layers
         .read()
-        .map_err(|e| Error::InvalidConfig(e.to_string()))
+        .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+    migrate::check_replaced(&read.unread)?;
+    Ok(read)
 }
 
 /// A model's folder, whose tensors the caller has opened: mapping them is a promise that they don't change, which only the caller
@@ -335,7 +339,7 @@ pub fn migrate<T: TensorSource>(
     let (catalog, dir, stacks) = local_catalog(folder, &every_expert(folder, settings)?)?;
     let catalog = Arc::new(catalog);
     let writing = settings.migrate.writing(&catalog, &stacks, progress)?;
-    (settings.migrate).write(&catalog, dir, &stacks, dest, &writing)
+    contiguous::write(&catalog, dir, &stacks, dest, &writing)
 }
 
 /// `settings`, cataloging every expert `folder`'s checkpoint holds: the layer that guesses' too, where it has one, whether or not
@@ -487,7 +491,7 @@ fn lead_on<'a, T: TensorSource>(
     let share = settings.placement.helper_share;
     let owner = |key: ExpertKey| u16::from(!disks.has(key) || in_share(key, share));
     let placement = Placement::by_rule(0, layers.collect::<Vec<_>>(), owner);
-    reads(&host.backend, &host.catalog, (&placement, 0))?;
+    reads(&host.backend, &host.catalog, (&placement, 0), &host.config)?;
     if settings.load.preload {
         let owns = |key| placement.owner(key) == 0;
         preload(&host.store, &host.catalog, owns)?;
@@ -592,7 +596,7 @@ pub fn helper<T: TensorSource>(
     // Ready once its disks hold every expert that the placement gives it, and those are loaded if asked for.
     let ready = |placement: &Placement| {
         metal::holds(placement, 1, |key| disks.has(key))?;
-        reads(&host.backend, &host.catalog, (placement, 1))?;
+        reads(&host.backend, &host.catalog, (placement, 1), &host.config)?;
         if settings.load.preload {
             let owns = |key| placement.owner(key) == 1;
             preload(&host.store, &host.catalog, owns)?;
@@ -724,15 +728,15 @@ fn guesser<T: TensorSource>(
     metal::guesser(&host.store, gates, (placement, 0), &settings.guesses, top)
 }
 
-/// Fails unless the backend reads every expert that `rank` runs by `placement`, with the weights the decoder's routed experts use at
-/// every step: the default, stored.
+/// Fails unless the backend reads every expert that `rank` runs by `placement`, with the weights the model's config says its routed
+/// experts use.
 fn reads(
     backend: &Backend,
     catalog: &ExpertCatalog<Experts>,
     (placement, rank): (&Placement, u16),
+    config: &Config,
 ) -> Result<()> {
-    let choices = [WeightArithmetic::default()];
-    metal::reads(backend, catalog, placement.keys_of(rank), &choices)
+    metal::reads(backend, catalog, placement.keys_of(rank), config)
 }
 
 /// Puts one host together, with every expert from its disks, guessing as `settings` say: one rank, with no links.
@@ -745,7 +749,7 @@ pub fn alone<'a, T: TensorSource>(
     let placement = metal::alone(&host.catalog);
     let disks = host.store.reader();
     metal::holds(&placement, 0, |key| disks.has(key))?;
-    reads(&host.backend, &host.catalog, (&placement, 0))?;
+    reads(&host.backend, &host.catalog, (&placement, 0), &host.config)?;
     if settings.load.preload {
         preload(&host.store, &host.catalog, |_| true)?;
     }
@@ -839,6 +843,10 @@ mod tests {
         assert_eq!(read.settings.tables.window_kb, 4);
         // A host's room is its own: without it, nothing is read.
         assert!(settings(layers()).is_err());
+        // The setting that `migrate.encoding` replaced is refused, naming it.
+        let old = layers().set("store.gib", 24.into()).unwrap();
+        let got = settings(old.change("migrate.palette=true").unwrap());
+        assert_matches!(&got, Err(Error::InvalidConfig(m)) if m.contains("migrate.encoding"));
     }
 
     #[test]
@@ -885,9 +893,13 @@ mod tests {
     fn a_rank_that_runs_a_paletted_expert_fails() {
         let backend = Backend::new().unwrap();
         let catalog = metal::fixture::experts(DType::BF16);
+        let config: Config = serde_json::from_str(include_str!(
+            "../../../rheon-arch-qwen4/tests/fixtures/moe.json"
+        ))
+        .unwrap();
         let layers = || [(3, 2)];
         let all = Placement::by_rule(0, layers(), |_| 0);
-        let got = reads(&backend, &catalog, (&all, 0));
+        let got = reads(&backend, &catalog, (&all, 0), &config);
         let Err(Error::InvalidConfig(message)) = got else {
             panic!("{got:?}")
         };
@@ -897,9 +909,9 @@ mod tests {
         );
         assert!(message.contains("Stored"), "{message}");
         let split = Placement::by_rule(0, layers(), |key| key.expert);
-        reads(&backend, &catalog, (&split, 0)).unwrap();
+        reads(&backend, &catalog, (&split, 0), &config).unwrap();
         assert_matches!(
-            reads(&backend, &catalog, (&split, 1)),
+            reads(&backend, &catalog, (&split, 1), &config),
             Err(Error::InvalidConfig(_))
         );
     }

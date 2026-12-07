@@ -15,18 +15,15 @@ use std::{
 
 use rheon_backend_metal::{Awake, Backend, Stored};
 use rheon_core::{
-    Error, Expert as _, ExpertCatalog, ExpertKey, ExpertLayout, Experts, Result, WeightArithmetic,
+    Error, Expert as _, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertLayout, Experts,
+    RecordArithmetic, Result,
 };
 use rheon_experts::{Faded, Fading, OnDemand, Reader as _, Recording, Stacks};
-use rheon_experts_ssd::{
-    Disks, Origin as _, Source,
-    contiguous::{self, Manifest, Progress, Writing},
-};
+use rheon_experts_ssd::{Disks, Origin as _, Source, contiguous};
 use rheon_layers_base::OnDevice;
 use rheon_layers_moe::{Pick, Score};
 use rheon_parallel_expert::Placement;
 use rheon_predict::{Far, Gate, Lookahead};
-use rheon_quant_mlx::{Affine, Paletting, palette};
 use rheon_transport_jaccl::{RdmaLink, Slots, Zero};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -84,102 +81,6 @@ pub struct StoreSettings {
     /// A file to save a recording of the store's calls and loads in, for replay: the host's. None records nothing.
     #[serde(default)]
     pub record: Option<PathBuf>,
-}
-
-/// A migration of the model's folder ([plan 32](../../../../docs/plans/32-aligned-reads.md#migrating)).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct MigrateSettings {
-    /// The experts migrated, each `[layer, expert]`; none names every one the folder holds.
-    #[serde(default)]
-    pub experts: Option<Vec<[u16; 2]>>,
-    /// Instead, the experts another folder holds, such as a rank's current one.
-    #[serde(default)]
-    pub experts_of: Option<PathBuf>,
-    /// Experts left out.
-    #[serde(default)]
-    pub exclude: Vec<[u16; 2]>,
-    /// Whether the model's other weights and files go too.
-    pub weights: bool,
-    /// Whether the manifest holds checksums of every file and record.
-    pub checksums: bool,
-    /// Shards written at once; none for the machine's available parallelism.
-    #[serde(default)]
-    pub threads: Option<usize>,
-    /// GiB of records a shard holds, unless one record is larger.
-    pub shard_gib: u64,
-    /// Whether each quantized matrix's scales and biases are stored as a palette ([plan
-    /// 34](../../../../docs/plans/34-paletted-scales.md#copies)), making a copy of version 2.
-    #[serde(default)]
-    pub palette: bool,
-}
-
-impl MigrateSettings {
-    /// How to write the migration of the experts of `catalog`, whose tensors `stacks` names may be slices of stacked ones, telling
-    /// `progress` where it is.
-    pub fn writing<X: Experts>(
-        &self,
-        catalog: &Arc<ExpertCatalog<X>>,
-        stacks: &Stacks,
-        progress: Option<fn(Progress)>,
-    ) -> Result<Writing> {
-        let key = |&[layer, expert]: &[u16; 2]| ExpertKey { layer, expert };
-        let experts = match (&self.experts, &self.experts_of) {
-            (Some(_), Some(_)) => {
-                return Err(Error::InvalidConfig(
-                    "migrate.experts and migrate.experts_of name experts both".into(),
-                ));
-            }
-            (Some(listed), None) => Some(listed.iter().map(key).collect()),
-            (None, Some(dir)) => Some(contiguous::experts_of(catalog, dir, stacks)?),
-            (None, None) => None,
-        };
-        let defaults = Writing::default();
-        Ok(Writing {
-            experts,
-            exclude: self.exclude.iter().map(key).collect(),
-            weights: self.weights,
-            checksums: self.checksums,
-            threads: self.threads.unwrap_or(defaults.threads),
-            shard_bytes: self.shard_gib << 30,
-            progress,
-        })
-    }
-
-    /// Writes the migration of `catalog`'s experts, which `dir` holds and `stacks` names, to `dest` as `writing` says: paletted if
-    /// asked for.
-    pub fn write<X: Experts<Quant = Affine>>(
-        &self,
-        catalog: &Arc<ExpertCatalog<X>>,
-        dir: &Path,
-        stacks: &Stacks,
-        dest: &Path,
-        writing: &Writing,
-    ) -> Result<Manifest> {
-        if self.palette {
-            contiguous::write_with(catalog, dir, stacks, dest, writing, &Paletting)
-        } else {
-            contiguous::write(catalog, dir, stacks, dest, writing)
-        }
-    }
-
-    /// Reads everything of the copy at `dest` of `catalog`'s experts in `dir` against its manifest, in the encoding the manifest
-    /// names; with `weights`, as a whole model folder.
-    pub fn verify<X: Experts<Quant = Affine>>(
-        &self,
-        dest: &Path,
-        catalog: &Arc<ExpertCatalog<X>>,
-        dir: &Path,
-        stacks: &Stacks,
-    ) -> Result<Manifest> {
-        let encodings = contiguous::manifest(dest)?.encodings;
-        let paletted = encodings.iter().any(|name| name == palette::ENCODING);
-        match (self.weights, paletted) {
-            (true, true) => contiguous::verify_model_with(dest, catalog, dir, stacks, &Paletting),
-            (true, false) => contiguous::verify_model(dest, catalog, dir, stacks),
-            (false, true) => contiguous::verify_with(dest, catalog, dir, stacks, &Paletting),
-            (false, false) => contiguous::verify(dest, catalog, dir, stacks),
-        }
-    }
 }
 
 /// Guessed experts.
@@ -259,6 +160,9 @@ impl Linking<'_> {
 pub struct HostSettings {
     /// Whether the GPU is kept from sleeping between steps.
     pub awake: bool,
+    /// A file on this host to write every command buffer's times to, as it completes, for diagnostics; none writes nothing.
+    #[serde(default)]
+    pub gpu_times: Option<PathBuf>,
 }
 
 /// Whether rank `rank` has, by `has`, every expert that `placement` gives it; if not, the first it lacks is named.
@@ -272,22 +176,25 @@ pub fn holds(placement: &Placement, rank: u16, has: impl Fn(ExpertKey) -> bool) 
 }
 
 /// Fails if a matrix of one of the experts of `catalog` that `keys` name, those a rank runs, is stored as no kernel of `backend`
-/// reads with one of `choices`, the weights their products may use, and the activations of the expert's layer; the first such is named,
-/// with the weights.
+/// reads with the weights it may use, and the activations of the expert's layer: matrix `i` of a record with the choice for it of each
+/// of the layer's choices that `arithmetic` gives. The first such is named, with the weights.
 pub fn reads<X: Experts>(
     backend: &Backend,
     catalog: &ExpertCatalog<X>,
     keys: impl IntoIterator<Item = ExpertKey>,
-    choices: &[WeightArithmetic],
+    arithmetic: &impl ExpertArithmetic<X>,
 ) -> Result<()>
 where
     ExpertLayout<X>: Stored,
 {
+    let mut layers: BTreeMap<u16, Vec<RecordArithmetic>> = BTreeMap::new();
     for key in keys {
         let dtype = X::Kind::activations(catalog.layer(key.layer)?.params()).dtype;
+        let records =
+            (layers.entry(key.layer)).or_insert_with(|| arithmetic.expert_arithmetic(key.layer));
         let (layout, names) = (catalog.layout(key)?, catalog.matrices(key)?);
-        for (matrix, name) in layout.matrices().iter().zip(names) {
-            for &choice in choices {
+        for (at, (matrix, name)) in layout.matrices().iter().zip(names).enumerate() {
+            for choice in records.iter().map(|record| record.at(at)) {
                 matrix.layout.reads(backend, dtype, choice).map_err(|e| {
                     Error::InvalidConfig(format!(
                         "{name}, stored as {:?}, with {choice:?} weights and {dtype:?} activations: {e}",
@@ -420,7 +327,11 @@ pub fn backend(
     store: &StoreSettings,
     host: &HostSettings,
 ) -> Result<(Arc<Backend>, Option<Awake>)> {
-    let backend = Arc::new(Backend::new()?);
+    let mut backend = Backend::new()?;
+    if let Some(path) = &host.gpu_times {
+        backend = backend.with_gpu_times(path)?;
+    }
+    let backend = Arc::new(backend);
     backend.keep_freed(bytes(store.keep_freed_mib, 1 << 20)?);
     let awake = host.awake.then(|| backend.keep_awake()).transpose()?;
     Ok((backend, awake))
@@ -560,87 +471,16 @@ pub fn check<C: DeserializeOwned + PartialEq>(
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches, fs, process};
+    use std::{assert_matches, fs};
 
     use rheon_core::{
-        Activations, DType, Dense, Expert, Set, TensorDesc, TensorSource, TensorView,
+        DType,
+        WeightArithmetic::{Fused, Rounded, Stored},
     };
     use rheon_experts_ssd::contiguous::{self, Writing};
-    use rheon_weights_safetensors::write;
 
     use super::*;
-
-    /// One matrix of a row of two bytes.
-    struct Pair;
-
-    impl Expert for Pair {
-        type Params = ();
-
-        fn shapes((): &()) -> Vec<[usize; 2]> {
-            vec![[1, 2]]
-        }
-
-        fn activations((): &()) -> Activations {
-            Activations {
-                dtype: DType::U8,
-                width: 2,
-            }
-        }
-    }
-
-    type Pairs = Set<Pair, Dense, ()>;
-
-    /// Expert `expert`'s tensor: its name and bytes.
-    fn tensor(expert: u8) -> (String, [u8; 2]) {
-        (format!("e{expert}.weight"), [expert, expert + 1])
-    }
-
-    struct Folder(PathBuf);
-
-    impl Folder {
-        /// Experts 0 and 1, with an `extra` tensor if given.
-        fn new(name: &str, extra: bool) -> Self {
-            let dir = std::env::temp_dir().join(format!("rheon-sources-{name}-{}", process::id()));
-            drop(fs::remove_dir_all(&dir));
-            fs::create_dir_all(&dir).unwrap();
-            let tensors = [tensor(0), tensor(1), ("x.weight".into(), [9, 9])];
-            let views = (tensors.iter().take(if extra { 3 } else { 2 })).map(|(name, bytes)| {
-                (
-                    name.as_str(),
-                    TensorView::new(TensorDesc::new(DType::U8, [1, 2]), bytes).unwrap(),
-                )
-            });
-            fs::write(
-                dir.join("a.safetensors"),
-                write(views, &BTreeMap::new()).unwrap(),
-            )
-            .unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            drop(fs::remove_dir_all(&self.0));
-        }
-    }
-
-    struct Tensors;
-
-    impl TensorSource for Tensors {
-        fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-            const BYTES: [[u8; 2]; 2] = [[0, 1], [1, 2]];
-            let expert = ["e0.weight", "e1.weight"].iter().position(|n| *n == name)?;
-            TensorView::new(TensorDesc::new(DType::U8, [1, 2]), &BYTES[expert]).ok()
-        }
-    }
-
-    fn catalog() -> Arc<ExpertCatalog<Pairs>> {
-        let mut catalog = ExpertCatalog::default();
-        let names = vec![vec!["e0".to_owned()], vec!["e1".to_owned()]];
-        catalog.add(&Dense, &Tensors, 0, (), &names).unwrap();
-        Arc::new(catalog)
-    }
+    use crate::migrate::fixture::{Folder, catalog};
 
     fn settings(sources: &[&Path], copies: bool) -> StoreSettings {
         serde_json::from_value(json!({
@@ -657,14 +497,9 @@ mod tests {
         let backend = Backend::new().unwrap();
         let catalog = fixture::experts(DType::BF16);
         let all = || fixture::KEYS;
-        reads(&backend, &catalog, all(), &[WeightArithmetic::Fused]).unwrap();
-        for choice in [WeightArithmetic::Stored, WeightArithmetic::Rounded] {
-            let got = reads(
-                &backend,
-                &catalog,
-                all(),
-                &[WeightArithmetic::Fused, choice],
-            );
+        reads(&backend, &catalog, all(), &fixture::flat(&[Fused])).unwrap();
+        for choice in [Stored, Rounded] {
+            let got = reads(&backend, &catalog, all(), &fixture::flat(&[Fused, choice]));
             let Err(Error::InvalidConfig(message)) = got else {
                 panic!("{got:?}")
             };
@@ -674,28 +509,40 @@ mod tests {
             );
             assert!(message.contains(&format!("{choice:?}")), "{message}");
             // Another rank's.
-            reads(&backend, &catalog, [fixture::KEYS[0]], &[choice]).unwrap();
+            let other = [fixture::KEYS[0]];
+            reads(&backend, &catalog, other, &fixture::flat(&[choice])).unwrap();
         }
         // Scales that Metal doesn't read, and scales of another type than the activations.
         for (scales, first) in [(DType::F16, "e0.gate"), (DType::F32, "e0.gate")] {
-            let got = reads(
-                &backend,
-                &fixture::experts(scales),
-                all(),
-                &[WeightArithmetic::Fused],
-            );
+            let catalog = fixture::experts(scales);
+            let got = reads(&backend, &catalog, all(), &fixture::flat(&[Fused]));
             let Err(Error::InvalidConfig(message)) = got else {
                 panic!("{got:?}")
             };
             assert!(message.starts_with(first), "{scales:?}: {message}");
             let got = reads(
                 &backend,
-                &fixture::experts(scales),
+                &catalog,
                 [fixture::KEYS[1]],
-                &[WeightArithmetic::Fused],
+                &fixture::flat(&[Fused]),
             );
             assert_matches!(got, Err(Error::InvalidConfig(_)), "{scales:?}");
         }
+    }
+
+    /// Records of five matrices whose second and fourth are always stored, plain, and whose others are fused, paletted: each matrix
+    /// is checked with its own choice, where all of a record's choices for every matrix would refuse it.
+    #[test]
+    fn each_matrix_of_a_record_is_checked_with_its_own_choice() {
+        let backend = Backend::new().unwrap();
+        let matrices = ["gate", "bias_a", "up", "bias_b", "down"];
+        let paletted = |name: &str| !name.contains("bias");
+        let catalog = fixture::catalog_of::<fixture::Five>((), &matrices, DType::BF16, &paletted);
+        let as_it_runs = fixture::Every(vec![[Fused, Stored, Fused, Stored, Fused].into()]);
+        reads(&backend, &catalog, fixture::KEYS, &as_it_runs).unwrap();
+        let union = fixture::flat(&[Fused, Stored]);
+        let got = reads(&backend, &catalog, fixture::KEYS, &union);
+        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.starts_with("e0.gate"));
     }
 
     #[test]
@@ -875,33 +722,6 @@ mod tests {
         let got = holds(&placement, 0, |key| key.expert == 0);
         assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("rank 0"));
     }
-
-    #[test]
-    fn a_migrations_experts_are_listed_or_those_another_folder_holds_but_not_both() {
-        let catalog = catalog();
-        let experts = Folder::new("migrate-of", false);
-        let migrate = |json: serde_json::Value| -> MigrateSettings {
-            let mut all = json!({"weights": false, "checksums": false, "shard_gib": 4});
-            all.as_object_mut()
-                .unwrap()
-                .extend(json.as_object().unwrap().clone());
-            serde_json::from_value(all).unwrap()
-        };
-        let key = |expert| ExpertKey { layer: 0, expert };
-        let listed = migrate(json!({"experts": [[0, 1]], "exclude": [[0, 0]]}));
-        let writing = listed.writing(&catalog, &Stacks::default(), None).unwrap();
-        assert_eq!(
-            (writing.experts, writing.exclude),
-            (Some(vec![key(1)]), vec![key(0)])
-        );
-        assert_eq!(writing.shard_bytes, 4 << 30);
-        let of = migrate(json!({"experts_of": experts.0}));
-        let writing = of.writing(&catalog, &Stacks::default(), None).unwrap();
-        assert_eq!(writing.experts, Some(vec![key(0), key(1)]));
-        let both = migrate(json!({"experts": [[0, 1]], "experts_of": experts.0}));
-        let got = both.writing(&catalog, &Stacks::default(), None);
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("both"));
-    }
 }
 
 /// Experts of a catalog, some paletted, for tests of what a rank runs.
@@ -909,7 +729,10 @@ mod tests {
 pub mod fixture {
     use std::collections::BTreeMap;
 
-    use rheon_core::{DType, ExpertCatalog, ExpertKey, Set, TensorDesc, TensorSource, TensorView};
+    use rheon_core::{
+        Activations, DType, Expert, ExpertArithmetic, ExpertCatalog, ExpertKey, Experts,
+        RecordArithmetic, Set, TensorDesc, TensorSource, TensorView, WeightArithmetic,
+    };
     use rheon_layers_ffn::SwigluParams;
     use rheon_layers_moe::{Own, Swiglu};
     use rheon_quant_mlx::{Affine, AffineParams, palette::Palette};
@@ -936,11 +759,54 @@ pub mod fixture {
         }
     }
 
-    /// Experts 0 and 1 of layer 3, whose activations are `bf16` and whose scales are of type `scales`: expert 1's paletted.
-    pub fn experts(scales: DType) -> ExpertCatalog<Set<Swiglu, Affine, Own>> {
+    /// The same choices for every layer's records.
+    pub struct Every(pub Vec<RecordArithmetic>);
+
+    impl<X: Experts> ExpertArithmetic<X> for Every {
+        fn expert_arithmetic(&self, _: u16) -> Vec<RecordArithmetic> {
+            self.0.clone()
+        }
+    }
+
+    /// Records each of whose matrices has one of `choices`.
+    pub fn flat(choices: &[WeightArithmetic]) -> Every {
+        Every(
+            choices
+                .iter()
+                .map(|&c| RecordArithmetic::from([c; 5]))
+                .collect(),
+        )
+    }
+
+    /// An expert of five square matrices, 32 wide, whose activations are `bf16`.
+    pub struct Five;
+
+    impl Expert for Five {
+        type Params = ();
+
+        fn shapes((): &()) -> Vec<[usize; 2]> {
+            vec![[32, 32]; 5]
+        }
+
+        fn activations((): &()) -> Activations {
+            Activations {
+                dtype: DType::BF16,
+                width: 32,
+            }
+        }
+    }
+
+    /// Experts 0 and 1 of layer 3, of kind `K` with matrices `matrices`, quantized with scales of type `scales`: those `paletted`
+    /// names with palettes.
+    pub fn catalog_of<K: Expert>(
+        params: K::Params,
+        matrices: &[&str],
+        scales: DType,
+        paletted: &dyn Fn(&str) -> bool,
+    ) -> ExpertCatalog<Set<K, Affine, Own>> {
         let mut tensors = BTreeMap::new();
         let names: Vec<Vec<String>> = (0..2)
-            .map(|e| ["gate", "up", "down"].map(|m| format!("e{e}.{m}")).into())
+            .map(|e| matrices.iter().map(|m| format!("e{e}.{m}")).collect())
             .collect();
         for (at, name) in names.iter().flatten().enumerate() {
             let weight = (TensorDesc::new(DType::U32, [32, 4]), vec![0x5a; 512]);
@@ -951,7 +817,7 @@ pub mod fixture {
                 values.flatten().collect()
             };
             let (scales_, biases) = (values(at), values(at + 1));
-            if name.starts_with("e1") {
+            if paletted(name) {
                 let view = |bytes| TensorView::new(groups.clone(), bytes).unwrap();
                 let p = Palette::new(&view(&scales_), &view(&biases), weight.1.len()).unwrap();
                 let palette = (Palette::palette_desc(scales, p.width), p.palette);
@@ -964,13 +830,6 @@ pub mod fixture {
             }
             tensors.insert(format!("{name}.weight"), weight);
         }
-        let swiglu = SwigluParams {
-            dtype: DType::BF16,
-            hidden: 32,
-            intermediate: 32,
-            clamp: None,
-            stacked: false,
-        };
         let format = Affine {
             default: Some(AffineParams::new(4, 32).unwrap()),
             overrides: BTreeMap::new(),
@@ -978,8 +837,21 @@ pub mod fixture {
         let mut catalog = ExpertCatalog::default();
         let source = Matrices(tensors);
         catalog
-            .add(&format, &source, KEYS[0].layer, swiglu, &names)
+            .add(&format, &source, KEYS[0].layer, params, &names)
             .unwrap();
         catalog
+    }
+
+    /// Experts 0 and 1 of layer 3, whose activations are `bf16` and whose scales are of type `scales`: expert 1's paletted.
+    pub fn experts(scales: DType) -> ExpertCatalog<Set<Swiglu, Affine, Own>> {
+        let swiglu = SwigluParams {
+            dtype: DType::BF16,
+            hidden: 32,
+            intermediate: 32,
+            clamp: None,
+            stacked: false,
+        };
+        let names = ["gate", "up", "down"];
+        catalog_of::<Swiglu>(swiglu, &names, scales, &|name| name.starts_with("e1"))
     }
 }

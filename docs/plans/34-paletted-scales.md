@@ -95,7 +95,7 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
 
 ## Copies
 
-- **A migration writes it.** `migrate.palette = true` writes each routed expert's quantized matrices as `Paletted`, in a contiguous
+- **A migration writes it.** `migrate.encoding = "paletted"` writes each routed expert's quantized matrices as `Paletted`, in a contiguous
   copy laid out as plan 32's (records on 16 KiB boundaries, the manifest, staging and one publishing rename). The writer lays out
   shards before it writes records, so it first reads every expert's scales and biases and builds its palettes; the copy's record
   layouts come from them, apart from the source's. The manifest's codec stays `none`: a slot holds the copy's bytes as they are. Its
@@ -118,7 +118,7 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
 ## The kernels
 
 - **Metal, fused arithmetic.** `fused_tile`'s two paths take scales and biases through a source that is either the two arrays or a
-  palette and indices; `fused_rows`, `fused_picked` (one lane, and four for full groups of rows) and `fused_routed` (one lane) all go
+  palette and indices; `fused_rows`, `fused_picked` (one lane, four for full groups of rows, and two for a paletted expert's pair of rows, which pays its lookup once for both) and `fused_routed` (one lane) all go
   through it, so prompts, drafts and decode alike: GLM-5's native profile runs its routed experts fused. Picked launches group matrices by encoding as well as by shape, so
   one launch mixes widths but not plain with paletted matrices. A paletted routed table's entries carry the palette, indices and width (three pointers, the width and padding: 32 bytes); plain
   tables keep their 24-byte entries, which `routed_qmv` reads too. `order_route`, which reads both, is given the table's stride. In a
@@ -136,16 +136,16 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
 
 | | What | Shows |
 | ---- | ---- | ---- |
-| 1 | Command-buffer times for diagnostics (built) | `RHEON_GPU_TIMES` names a file; every command buffer's commit time, GPU start and end, waits and launches go to it, one line each, written by a thread of its own. A recording's header notes the wall clock it began at (`began`; older headers lack it and still read), so the two join. Off unless set; with it off, nothing is noted. Plan 33's step 3 uses it too |
+| 1 | Command-buffer times for diagnostics (built) | `host.gpu_times` (until [agnostic by layer](#agnostic-by-layer), `RHEON_GPU_TIMES`) names a file; every command buffer's commit time, GPU start and end, waits and launches go to it, one line each, written by a thread of its own. A recording's header notes the wall clock it began at (`began`; older headers lack it and still read), so the two join. Off unless set; with it off, nothing is noted. Plan 33's step 3 uses it too |
 | 2 | `Paletted`, and the CPU's arithmetic (built, with the block padding; Metal and CUDA refuse it until theirs) | Packing and unpacking at widths 0 to 25: a palette of one, indices that straddle bytes, the last group against the padding, a corrupt index (a wrong pair, in bounds), `rows` of ranges that start mid-byte. For each arithmetic the CPU supports with the matrix's scales, a paletted matrix's outputs bitwise equal the same matrix as `Quantized`, in `f32` and `bf16`, one and several rows, through both the host-tensor and the record loaders |
 | 3 | The migration and verify (built, [migrated](#migrated-glm-53s-experts)) | A paletted copy round-trips through rheon's reader and an independent safetensors reader, opens, verifies, and fails verify for a changed index, palette entry, padding or weight; a version 1 copy still opens and a version-1-only reader refuses version 2; a 26-bit matrix fails the migration, but not when its expert is excluded (a matrix of 2^25 + 1 pairs is too large for a unit test: an encoding that fails for one expert's matrices stands in, and widths are tested in step 2); a paletted copy copied without `palette` keeps its bytes and version; a subset copy, a copy of a copy, with checksums and without, and a whole model folder. On hardware: GLM-5.3's experts migrated and verified, and each rank's largest record and slot counts at its budget reported |
-| 4 | Metal's fused kernels | Every path of `fused_tile` (fast and not; rows, picked with 1 and 4 lanes, routed; widths 0 to 25; mixed widths in one launch; in a store and backend fixture whose catalog describes some experts plain and some paletted, both in one call, picked and routed, the routed case through picks read on the host; a nonzero expert through the full routed call, `order_route` included, with plain and with paletted tables, and a selected absent expert failing as today): bitwise equal to `Quantized`. Then every routed expert of GLM-5.3, each projection on fixed rows of one and two, plain against paletted, through production dispatch, on both hosts: bytes compared, counted and reported. A paletted expert on `Stored`, `Rounded` and CUDA fails the build of the rank that would run it |
+| 4 | Metal's fused kernels | Every path of `fused_tile` (fast and not; rows, picked with 1, 2 and 4 lanes, routed; widths 0 to 25; mixed widths in one launch; in a store and backend fixture whose catalog describes some experts plain and some paletted, both in one call, picked and routed, the routed case through picks read on the host; a nonzero expert through the full routed call, `order_route` included, with plain and with paletted tables, and a selected absent expert failing as today): bitwise equal to `Quantized`. Then every routed expert of GLM-5.3, each projection on fixed rows of one and two, plain against paletted, through production dispatch, on both hosts: bytes compared, counted and reported. A paletted expert on `Stored`, `Rounded` and CUDA fails the build of the rank that would run it |
 | 5 | A made-up GLM-5 on 2 and 3 emulated ranks with uneven budgets | Paletted copies on some ranks and not others, and on all: logits bitwise equal to plain copies at every step, drafts and rejected checks included; each rank's slot size from its own records |
 | 6 | Measured on two hosts ([timed](#measured-two-hosts-decode), [the mixed prompts](#measured-the-mixed-prompts)): C wins | See below |
 
 ### Migrated: GLM-5.3's experts
 
-On the serving host, from its external plain folder to the same disk, `migrate.palette` and `migrate.weights` on, default threads:
+On the serving host, from its external plain folder to the same disk, `migrate.palette` (now `migrate.encoding = "paletted"`) and `migrate.weights` on, default threads:
 12,384 experts in 38 shards with the model's other weights and files, then verified against the source in full as a model folder,
 the encoding taken from its manifest. Each rank's slots count its own experts, as the store now does.
 
@@ -257,13 +257,31 @@ rate after the first eight.
 - **Prompts took 8.6% less time (7.97 to 9.24%), each of the 24 between 5.1 and 11.9%.**
 - **The same token ids in all 24 pairs.**
 
-By the rule above, the win holds over the set: the GLM-5 preset's copies are now paletted (`migrate.palette = true` in its
+By the rule above, the win holds over the set: the GLM-5 preset's copies are now paletted (`migrate.encoding = "paletted"` in its
 settings, whose header gives the migration).
+
+## Agnostic by layer
+
+Steps 1–4 put each piece in a crate of the right layer, but some pieces know more than their layer should. Rheon's layers form a
+small lattice. The framework (core, the formats, the op families' contracts in `layers-*`, the store, and the format of copies)
+knows no platform, architecture or model. A platform (a backend, a transport, the disks' I/O) and an architecture (`rheon-arch-*`)
+each know the framework and not each other. A model's preset knows them all. Each fix moves knowledge to the layer that owns it, the
+framework first and the preset last:
+
+| Layer | What knows too much today | Instead |
+| ---- | ---- | ---- |
+| Framework | The affine format hard-codes copies' 16 KiB block (`palette::BLOCK`), a second copy of `contiguous::ALIGNMENT` | One constant in core's records: the block that copies start records on, which version 2's paletted matrices whose weight is whole blocks are padded to end on. A persisted value of the copy format, not the host's page: a copy keeps its layout wherever it is read. Parts still align to 16 bytes, and record starts are still checked against the manifest's `alignment` |
+| Framework | Presets choose the encoding by matching on its manifest name, crossed with whether a copy is a model folder; `migrate.palette` is an affine switch in every preset's settings | A format resolves its encodings by name, statically: `QuantFormat::Encoding` (an `Encoding<Self>`, whose value says whether it keeps every matrix) and `QuantFormat::encoding(name)`, with `"plain"` naming the one that keeps them; Dense has that one only, affine also `"paletted"`. A copy takes the name (`Writing::encoding`, `migrate.encoding`; none keeps every matrix as the source has it); typed `write_with` and `verify_with` stay for encodings a format doesn't name. The manifest still lists the encodings its written layouts use, so a copy of a paletted copy declares `paletted` with no name given, and a copy of dense experts declares none whatever was asked; its fields are as before. Verify decides each matrix from the copy itself: kept if the copy holds the source layout's tensors, otherwise the format's encoding whose layout it holds, refused if none; so a copy verifies against its parent and against the original checkpoint alike |
+| Framework | The migration's settings and the copy's write and verify dispatch sit in `ready::metal`, compiled only on macOS | `rheon::migrate`, behind a `migrate` feature of its own that both presets include, on every Unix platform (the copies' disk I/O is Unix's); `ready::metal` keeps what needs Metal |
+| Platform | The Metal backend reads `RHEON_GPU_TIMES` from the environment into a process-wide sink | An option of the backend, shared by its clones, its queues (plain and timed) and their callbacks still out; set from the host's settings (`host.gpu_times`, a path on that host). Only programs read the environment |
+| Platform | `Backend::experts_matrix_product`, a public entry that only the bench and a test use | Kept, as a diagnostic behind the `matrix-products` feature and named so: it is the only way to compare one matrix of a record through the records' own path (picked launches, lane groups, the address tables); the host-matrix product runs other launches |
+| Architecture | Each preset assembles which arithmetic its routed experts may run (GLM-5's `Choices::every_expert`, Qwen4's default) to check placed experts when a rank is built, and checks every matrix against all of it | The model's config states it: a trait of `rheon-core`, generic over the expert type, that an architecture's config implements, giving for each layer the `RecordArithmetic` profiles experts of that type may run with over every step shape it plans (one config may serve experts of three matrices and of five, some of them fixed `Stored`), independent of the backend; GLM-5 builds it from its experts' own `arithmetic` for each step profile; it needs no model, so the routing rank and a serving rank can check before building one. The ready layer checks each placed expert's matrix `i` against `profile.at(i)` of each profile, so a layer whose matrices run differently is checked as it runs. GLM-5 and Qwen4 implement it |
+| Model | — | The GLM-5 preset's settings name the encoding (`migrate.encoding = "paletted"`), its header saying how to keep the source's (`--set migrate.encoding=plain`) |
+
+Nothing measured changes: the same bytes in every slot and the same kernels.
 
 ## Not in this plan
 
-- **An expert's two rows in one lane group** of the fused kernel, which would pay the lookup once for both rows of a check. A two-row check's rows use one lane each today, paletted or not (four lanes only for full groups of four); worth
-  measuring after step 6.
 - **Paletted dense weights,** the shared experts' among them: they are read once and stay resident; room for experts is what pays.
 - **Compression that a read has to undo,** such as a general-purpose codec: plan 32's manifest leaves room for it, unmeasured.
 - **Running loaded picks first** ([plan 33](33-loaded-picks-first.md)) attacks the same waits; it is measured again on top of this

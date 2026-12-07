@@ -70,7 +70,7 @@ memory optionally kept ready for the GPU).
   on a 16 KiB boundary, laid out as a slot, with a manifest naming the checkpoint the weights came from; optionally with the model's
   other weights and files, making a model folder (`rheon_experts_ssd::contiguous`, the examples' role `migrate`, [plan
   32](../plans/32-aligned-reads.md#migrating)). A copy may store each quantized matrix's scales and biases as a palette instead
-  (`migrate.palette`, layout version 2, [plan 34](../plans/34-paletted-scales.md#copies)): its own catalog comes from its headers,
+  (`migrate.encoding = "paletted"`, layout version 2, [plan 34](../plans/34-paletted-scales.md#copies)): its own catalog comes from its headers,
   and verify encodes the source's records again to compare.
 - **Direct reads.** `pread` past the system's cache (`F_NOCACHE`, on macOS only; elsewhere reads go through the system's cache)
   from a pool of reader threads (`OnDemand::with_workers`), into slots. On Apple silicon each piece is read as whole blocks: straight

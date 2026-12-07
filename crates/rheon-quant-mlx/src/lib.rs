@@ -19,8 +19,8 @@ use std::{borrow::Cow, collections::BTreeMap, iter, ops::Range};
 use half::bf16;
 
 use rheon_core::{
-    DType, Dense, DenseLayout, DenseMatrix, Encoded, Encoding, Error, HostMatrix, Layout,
-    QuantFormat, Result, TensorDesc, TensorSource, TensorView,
+    DType, Dense, DenseLayout, DenseMatrix, Encoded, Encoding, Error, HostMatrix, Layout, PLAIN,
+    QuantFormat, Result, TensorDesc, TensorSource, TensorView, unknown_encoding,
 };
 
 use crate::palette::Palette;
@@ -174,6 +174,17 @@ impl QuantFormat for Affine {
             }
         }
     }
+
+    type Encoding = AffineEncoding;
+
+    /// [`PLAIN`], and [`palette::ENCODING`].
+    fn encoding(name: &str) -> Result<AffineEncoding> {
+        match name {
+            PLAIN => Ok(AffineEncoding::Plain),
+            palette::ENCODING => Ok(AffineEncoding::Paletted),
+            _ => Err(unknown_encoding::<Self>(name)),
+        }
+    }
 }
 
 /// How one matrix of a checkpoint with [`Affine`] weights is stored.
@@ -248,6 +259,33 @@ impl Layout for AffineLayout {
 
     fn encoding(&self) -> Option<&'static str> {
         matches!(self, Self::Paletted { .. }).then_some(palette::ENCODING)
+    }
+}
+
+/// The encodings of affine matrices that copies name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AffineEncoding {
+    /// Every matrix as it is: [`PLAIN`].
+    Plain,
+    /// Quantized matrices with palettes, as [`Paletting`]: [`palette::ENCODING`].
+    Paletted,
+}
+
+impl Encoding<Affine> for AffineEncoding {
+    fn keeps(&self) -> bool {
+        *self == Self::Plain
+    }
+
+    fn encode(
+        &self,
+        layout: &AffineLayout,
+        shape: [usize; 2],
+        parts: &[TensorView<'_>],
+    ) -> Result<Option<Encoded<AffineLayout>>> {
+        match self {
+            Self::Plain => Ok(None),
+            Self::Paletted => Paletting.encode(layout, shape, parts),
+        }
     }
 }
 

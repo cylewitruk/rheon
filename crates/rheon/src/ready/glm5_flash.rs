@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rheon_arch_glm5::{Choices, Config, Coverage, Glm5, Parts, Preset};
+use rheon_arch_glm5::{Config, Coverage, Glm5, Parts, Preset};
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{
     Backend as _, DType, Error, ExpertCatalog, ExpertKey, Layered, Profile, Result, TensorSource,
@@ -20,7 +20,7 @@ use rheon_core::{
 use rheon_experts::{Recording, Stacks};
 use rheon_experts_ssd::{
     Reads,
-    contiguous::{Manifest, Progress},
+    contiguous::{self, Manifest, Progress},
 };
 use rheon_layers_moe::{Best, Sigmoid};
 use rheon_parallel_expert::{Copied, FromCatalog, Landing, Marks, Placement};
@@ -32,13 +32,15 @@ use serde::{Deserialize, Serialize};
 
 pub use super::metal::{
     EngineSettings, GuessRows, GuessSettings, HostSettings, Link, LinkSettings, Linking,
-    MigrateSettings, StoreSettings,
+    StoreSettings,
 };
 use super::{
     Routing, Split, give_up,
     metal::{self, Slot, engine_settings, failed, guessed, in_share},
     routing_on, serving,
 };
+use crate::migrate;
+pub use crate::migrate::MigrateSettings;
 
 /// The reference's tuning, in TOML.
 pub const REFERENCE: &str = include_str!("../../ready/glm5-flash.toml");
@@ -114,9 +116,11 @@ pub fn layers() -> Layers {
 
 /// Reads `layers`.
 pub fn settings(layers: Layers) -> Result<Read<Settings>> {
-    layers
+    let read = layers
         .read()
-        .map_err(|e| Error::InvalidConfig(e.to_string()))
+        .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+    migrate::check_replaced(&read.unread)?;
+    Ok(read)
 }
 
 /// A model's folder, whose tensors the caller has opened: mapping them is a promise that they don't change, which only the caller
@@ -222,12 +226,7 @@ fn reads(
     let layers = host.config.layers.len();
     let runs = |key: &ExpertKey| usize::from(key.layer) < layers || settings.drafts;
     let keys = placement.keys_of(rank).filter(runs);
-    metal::reads(
-        &host.backend,
-        &host.catalog,
-        keys,
-        &Choices::every_expert(&host.config),
-    )
+    metal::reads(&host.backend, &host.catalog, keys, &host.config)
 }
 
 /// The guesser of the experts that `rank` runs by `placement`, as `settings` say: none if they guess nothing. Its routers rank as the
@@ -588,7 +587,7 @@ pub fn migrate<T: TensorSource>(
     )?);
     let stacks = Stacks::default();
     let writing = settings.migrate.writing(&catalog, &stacks, progress)?;
-    (settings.migrate).write(&catalog, folder.dir, &stacks, dest, &writing)
+    contiguous::write(&catalog, folder.dir, &stacks, dest, &writing)
 }
 
 /// Reads everything of the contiguous copy at `dest` of `folder`'s experts, and the checkpoint's files, against its manifest.
@@ -658,6 +657,8 @@ pub fn alone<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Re
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -671,6 +672,20 @@ mod tests {
         assert!(settings(layers()).is_err());
         let other = layers().set("store.gib", 40.into()).unwrap();
         assert!(settings(other.change("model.profile=fast").unwrap()).is_err());
+        // Copies are paletted unless the source's matrices are kept.
+        assert_eq!(read.settings.migrate.encoding.as_deref(), Some("paletted"));
+        let kept = layers().set("store.gib", 40.into()).unwrap();
+        let kept = settings(kept.change("migrate.encoding=plain").unwrap()).unwrap();
+        assert_eq!(kept.settings.migrate.encoding.as_deref(), Some("plain"));
+        // The setting that `encoding` replaced is refused, naming it.
+        let old = layers().set("store.gib", 40.into()).unwrap();
+        let got = settings(old.change("migrate.palette=false").unwrap());
+        assert_matches!(&got, Err(Error::InvalidConfig(m)) if m.contains("migrate.encoding"));
+        // GPU times are written only where a host says.
+        assert_eq!(read.settings.host.gpu_times, None);
+        let timed = layers().set("store.gib", 40.into()).unwrap();
+        let timed = settings(timed.set("host.gpu_times", "/a/file".into()).unwrap()).unwrap();
+        assert_eq!(timed.settings.host.gpu_times, Some("/a/file".into()));
     }
 
     #[test]

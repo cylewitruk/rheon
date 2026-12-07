@@ -3,12 +3,15 @@
 //! The palette holds `2^width` entries, `[2^width, 2]` values of the scales' type, each a scale then a bias: the matrix's distinct
 //! pairs, ordered by their bits, then the last of them repeated, so that every index of `width` bits names an entry. The indices are
 //! one per group, row-major, `width` bits each, low bits first, then [`PADDING`] bytes, so that any index lies in the
-//! [`PADDING`] bytes read from the byte it starts in. When the matrix's weight is whole [`BLOCK`]s, the indices are padded further, so
-//! that the palette and indices end on a block too and the next matrix of a record starts on one: as copies align records. `width` is the fewest bits that index every distinct pair: 0 for one pair.
+//! [`PADDING`] bytes read from the byte it starts in. When the matrix's weight is whole [`COPY_BLOCK`]s, the indices are padded
+//! further, so that the palette and indices end on a block too and the next matrix of a record starts on one: as copies align records. `width` is the fewest bits that index every distinct pair: 0 for one pair.
 
 use std::iter;
 
-use rheon_core::{DType, Error, Result, TensorDesc, TensorView, records::RECORD_ALIGN};
+use rheon_core::{
+    DType, Error, Result, TensorDesc, TensorView,
+    records::{COPY_BLOCK, RECORD_ALIGN},
+};
 
 /// The encoding's name, as layouts and a copy's manifest give it.
 pub const ENCODING: &str = "paletted";
@@ -18,10 +21,6 @@ pub const MAX_WIDTH: u8 = 25;
 
 /// Bytes after the indices, at least.
 pub const PADDING: usize = 4;
-
-/// The block that copies align records to ([plan 32](../../docs/plans/32-aligned-reads.md#contiguous-copies)), which a paletted
-/// matrix whose weight is whole blocks ends on.
-pub const BLOCK: usize = 16 << 10;
 
 /// The scales and biases of one matrix as a palette and indices.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,15 +124,15 @@ pub fn width_of(entries: usize) -> Result<u8> {
 }
 
 /// Bytes of the indices of `groups` groups at `width` bits after a weight of `weight` bytes and a palette of `palette`: [`PADDING`]
-/// after them, and if the weight is whole [`BLOCK`]s, as many more as end the palette and indices on a block.
+/// after them, and if the weight is whole [`COPY_BLOCK`]s, as many more as end the palette and indices on a block.
 pub fn indices_len(groups: usize, width: u8, weight: usize, palette: usize) -> Result<usize> {
     let least = packed_len(groups, width)?;
-    if !weight.is_multiple_of(BLOCK) {
+    if !weight.is_multiple_of(COPY_BLOCK) {
         return Ok(least);
     }
     // The indices start where the record places them: after the palette, at a multiple of `RECORD_ALIGN`.
     let palette = palette.next_multiple_of(RECORD_ALIGN);
-    Ok((palette + least).next_multiple_of(BLOCK) - palette)
+    Ok((palette + least).next_multiple_of(COPY_BLOCK) - palette)
 }
 
 /// Bytes of `groups` indices of `width` bits, packed, then [`PADDING`].

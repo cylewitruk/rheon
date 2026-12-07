@@ -15,8 +15,8 @@ use rheon_weights_safetensors::{Laid, Places, Streaming};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CHUNK, Hashing, INDEX, MANIFEST, Model, OWNER, PADDING, Sum, Writing, checksum_of, hash_file,
-    header_sum, keys, manifest, origin_of_files, refused,
+    CHUNK, Hashing, INDEX, MANIFEST, Model, OWNER, PADDING, Sum, Writing, checksum_of,
+    expert_names, hash_file, header_sum, keys, manifest, origin_of_files, refused,
 };
 
 /// A file of the model's other than its shards, copied: its path within the folder, with `/` between its parts, its length, and
@@ -59,15 +59,6 @@ fn other(places: &Places, name: &str) -> Option<Other> {
     }
 }
 
-/// The names of every expert's tensors in `catalog`.
-fn expert_names<X: Experts>(catalog: &ExpertCatalog<X>) -> Result<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
-    for key in keys(catalog) {
-        names.extend(catalog.tensors(key)?.iter().cloned());
-    }
-    Ok(names)
-}
-
 /// The shards of the folder in `dir` that an earlier migration laid experts out in, whose padding isn't the model's: none for a
 /// folder without a manifest.
 fn padded(dir: &Path) -> Result<BTreeSet<String>> {
@@ -89,7 +80,7 @@ fn others<X: Experts>(
     dir: &Path,
     places: &Places,
 ) -> Result<Vec<Other>> {
-    let (experts, padded) = (expert_names(catalog)?, padded(dir)?);
+    let (experts, padded) = (expert_names(catalog, keys(catalog))?, padded(dir)?);
     let mut others = Vec::new();
     for (name, file) in places.tensors() {
         if experts.contains(name) {
@@ -267,7 +258,7 @@ pub fn check<X: Experts>(
     places: &Places,
     model: &Model,
 ) -> Result<()> {
-    let experts = expert_names(catalog)?;
+    let experts = expert_names(catalog, keys(catalog))?;
     let shards: BTreeSet<&str> = model.weights.iter().map(|sum| sum.name.as_str()).collect();
     let misplaced = (places.tensors()).find(|(name, file)| {
         shards.contains(places.files()[*file].as_str())
