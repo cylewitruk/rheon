@@ -108,9 +108,7 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
   in plan 32.
 - **One catalog per rank, from where its preset takes it today.** For GLM-5, the model folder: a rank that reads paletted experts
   has a paletted migration (with `weights`) as its model folder, and any `store.sources` are paletted copies agreeing with it (`of`
-  and opening against the catalog, unchanged). Only native GLM-5 runs paletted experts in this plan: Qwen's
-  Metal preset runs its experts `Stored`, which reads no palette, and its migrated names don't yet resolve its quantization (`switch_mlp`
-  overrides). The routing rank's folder holds its own experts; it asks the serving
+  and opening against the catalog, unchanged). Any family may run paletted experts ([palettes in every product](#palettes-in-every-product)). The routing rank's folder holds its own experts; it asks the serving
   rank to describe the rest (`described`), and never reads or runs them.
 - **Ranks choose apart.** The agreement between ranks covers the model's config and the shared settings, not record layouts, so one
   rank may read paletted copies and another plain ones; step 5 tests both ways.
@@ -125,12 +123,9 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
   layer whose routed experts mix encodings, the device computes the picks and the host reads them, as for routes that can't stay on
   the device. The rest of the kernel, and the
   order of every addition, are unchanged.
-- **Where nothing reads a palette** (`Stored` and `Rounded` on Metal, which dispatch apart, and CUDA), a rank that would run a
-  paletted expert through it fails when it is built, naming the matrix and the arithmetic: each rank checks each projection it can run,
-  draft layers' included, against its backend and the arithmetic its profile picks. These are the formats those paths can't read, not
-  a new limit; CUDA reads palettes when its kernels do, with a device to test them on.
-- **Families.** The palette is a layout of affine matrices; a family whose experts are affine and run fused can read a paletted copy, with nothing in its crate changed; this plan
-  qualifies native GLM-5. Families with other formats see nothing.
+- **Everywhere else,** palettes are expanded before the product ([palettes in every product](#palettes-in-every-product)).
+- **Families.** The palette is a layout of affine matrices; any family whose experts are affine can read a paletted copy, whatever its arithmetic, with nothing in its crate changed; this plan
+  qualifies native GLM-5 and Qwen4. Families with other formats see nothing.
 
 ## Order
 
@@ -279,6 +274,30 @@ framework first and the preset last:
 | Model | — | The GLM-5 preset's settings name the encoding (`migrate.encoding = "paletted"`), its header saying how to keep the source's (`--set migrate.encoding=plain`) |
 
 Nothing measured changes: the same bytes in every slot and the same kernels.
+
+## Palettes in every product
+
+A paletted matrix is a choice of layout, not of arithmetic: every product that reads an affine matrix reads a paletted one, on every
+backend, with outputs bitwise equal to the same matrix plain. Whether it pays is measured per model, never gated. Qwen4's 4-bit
+experts, quantized by rheon, take palettes of 2^13 and 2^14 entries, so their records grow 5.56% (1,769,472 to 1,867,776 bytes, 108 to
+114 blocks); GLM-5.3's shrink 8%. A family chooses its arithmetic for its numbers; a copy's layout must not narrow that choice.
+
+Each piece lives at the highest level that owns it, in dependency order; lower levels add only primitives:
+
+| Level | Owns |
+| ---- | ---- |
+| Framework: the format (`rheon-quant-mlx`) | Decoding belongs to the stored layout, not to an encoding (a writer's strategy, which may keep its input): a format capability on its matrix view gives a matrix in its plain layout, exactly `[rows, cols/group]` scales and biases, raw scalar bits copied, the weight words untouched, a slice of rows that starts mid-byte in the indices honoured. The host's decode is the reference every device decoder is tested against, and defines the CPU's products of a paletted matrix |
+| Framework: experts' names (`rheon-experts`, the format's overrides) | Quantization overrides resolve in order: an override for the matrix's own name (an explicit dense one included), then for the name its stack maps it to, then the format's default; tensors are looked up as today. So a checkpoint that stacks its experts (`switch_mlp`) reads its migrated per-expert copies with its own overrides, in any family; a local expert and one a peer describes resolve alike |
+| Framework: the product contract (`rheon-layers-base`, used by `rheon-layers-moe`) | The one decision, in one statically dispatched helper: given an operation (forward, transposed, biased, gathered, picked, routed, turns, embedding), its dtype, arithmetic and the matrix's layout, the backend's declaration answers direct, decode to its plain layout, or unsupported. Backends' dispatch calls it for every product; `ready::metal::reads` asks it at build. Choosing what to decode, binding scratch and scheduling launches stay with the backend that holds the operands |
+| Platform: each backend | Primitives: a decode kernel (Metal, CUDA) for many matrices at once, and its products, which read plain arrays as today; Metal's fused products read palettes in place (`Looked`), MLX's vendored kernels stay as they are. A layer call decodes each distinct paletted expert projection it runs once, shared by every row that picks it: for routes picked on the device, by expert id into a table the routed kernel already indexes by id, so scratch is bounded by the layer's experts (48 MiB at most for Qwen4) rather than its picks; one launch per call is an optimization, measured. Padding rows that a kernel reads past the plain layout (`qmv_quad`) are Metal's allocation. A decode binds its scratch for writing and the product for reading, recorded together after any lease waits; paths that build their own tables (attention's turns, transposed fused, biased and embedding kernels) point at the decoded parts. Embedding may read a row's pairs directly where decoding a whole table for one token costs more, measured. Full routes' errors for absent experts, early routes' misses and the host's picks where even plain `Rounded` can't route on the device stay as they are |
+| Architecture, model, preset | Nothing: `check_paletted`, its test, and the presets' notes that a family running `Stored` reads no palette go |
+
+| | What | Shows |
+| ---- | ---- | ---- |
+| 7 | The format's decode, overrides through the stack mapping, and the contract's helper | Decode inverts the paletted layout at widths 0 to 25, a palette of one, the last group, a mid-byte slice; the CPU's products of a paletted matrix equal the plain one's through it. A made-up model whose checkpoint stacks its experts reads a paletted migration with its overrides; conflicting exact and stack overrides, a draft expert among them, resolve as above, locally and described by a peer. The helper's three answers for each operation, with a counting decode primitive: decoded only where a backend doesn't read in place |
+| 8 | Metal's decoder and every product | Decoded parts bitwise equal to the host's decode, mixed widths in one launch. Each product (`Stored`, `Rounded`, `Fused`; forward, transposed, biased, gathered, picked, routed with device picks, turns, embedding) of a paletted matrix bitwise equal to the plain one, `f32` and `bf16` where supported, one and several rows, partial tiles, from host tensors and records, `Rounded` whole, split and gathered, the route that ran confirmed by its trace. A recording error leaves nothing recorded; a device error fails the submitted batch, as today; scratch is released when the batch completes. The made-up Qwen4 from a paletted store gives the plain store's bytes on the CPU and on Metal, compared within each backend. Timed on identical selections: plain, decoded beforehand, and decode plus product; one row, two rows sharing an expert, prompt batches with repeated ids, routed: launches, peak scratch (on the long prompt too), GPU time and time end to end |
+| 9 | CUDA's decoder | Both loaders, and each product CUDA supports, on a CUDA device (`#[ignore = "needs a CUDA device"]`); the fixtures checked once with the CPU in its place, which checks the tests, not the kernels |
+| 10 | Qwen4 on its real checkpoint, through the ready engine | The same token ids from the 4-bit expert folder, a plain contiguous copy and a paletted one; slots and ms a token reported, without a claim that paletting pays for Qwen4 |
 
 ## Not in this plan
 
