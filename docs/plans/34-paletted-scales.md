@@ -132,12 +132,29 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
 | ---- | ---- | ---- |
 | 1 | Command-buffer times for diagnostics (built) | `RHEON_GPU_TIMES` names a file; every command buffer's commit time, GPU start and end, waits and launches go to it, one line each, written by a thread of its own. A recording's header notes the wall clock it began at (`began`; older headers lack it and still read), so the two join. Off unless set; with it off, nothing is noted. Plan 33's step 3 uses it too |
 | 2 | `Paletted`, and the CPU's arithmetic (built; Metal and CUDA refuse it until theirs) | Packing and unpacking at widths 0 to 25: a palette of one, indices that straddle bytes, the last group against the padding, a corrupt index (a wrong pair, in bounds), `rows` of ranges that start mid-byte. For each arithmetic the CPU supports with the matrix's scales, a paletted matrix's outputs bitwise equal the same matrix as `Quantized`, in `f32` and `bf16`, one and several rows, through both the host-tensor and the record loaders |
-| 3 | The migration and verify (built; the run on GLM-5.3's experts not yet) | A paletted copy round-trips through rheon's reader and an independent safetensors reader, opens, verifies, and fails verify for a changed index, palette entry, padding or weight; a version 1 copy still opens and a version-1-only reader refuses version 2; a 26-bit matrix fails the migration, but not when its expert is excluded (a matrix of 2^25 + 1 pairs is too large for a unit test: an encoding that fails for one expert's matrices stands in, and widths are tested in step 2); a paletted copy copied without `palette` keeps its bytes and version; a subset copy, a copy of a copy, with checksums and without, and a whole model folder. On hardware: GLM-5.3's experts migrated and verified, and each rank's largest record and slot counts at its budget reported |
+| 3 | The migration and verify (built, [migrated](#migrated-glm-53s-experts)) | A paletted copy round-trips through rheon's reader and an independent safetensors reader, opens, verifies, and fails verify for a changed index, palette entry, padding or weight; a version 1 copy still opens and a version-1-only reader refuses version 2; a 26-bit matrix fails the migration, but not when its expert is excluded (a matrix of 2^25 + 1 pairs is too large for a unit test: an encoding that fails for one expert's matrices stands in, and widths are tested in step 2); a paletted copy copied without `palette` keeps its bytes and version; a subset copy, a copy of a copy, with checksums and without, and a whole model folder. On hardware: GLM-5.3's experts migrated and verified, and each rank's largest record and slot counts at its budget reported |
 | 4 | Metal's fused kernels | Every path of `fused_tile` (fast and not; rows, picked with 1 and 4 lanes, routed; widths 0 to 25; mixed widths in one launch; in a store and backend fixture whose catalog describes some experts plain and some paletted, both in one call, picked and routed, the routed case through picks read on the host; a nonzero expert through the full routed call, `order_route` included, with plain and with paletted tables, and a selected absent expert failing as today): bitwise equal to `Quantized`. Then every routed expert of GLM-5.3, each projection on fixed rows of one and two, plain against paletted, through production dispatch, on both hosts: bytes compared, counted and reported. A paletted expert on `Stored`, `Rounded` and CUDA fails the build of the rank that would run it |
 | 5 | A made-up GLM-5 on 2 and 3 emulated ranks with uneven budgets | Paletted copies on some ranks and not others, and on all: logits bitwise equal to plain copies at every step, drafts and rejected checks included; each rank's slot size from its own records |
 | 6 | Measured on two hosts | See below |
 
+### Migrated: GLM-5.3's experts
+
+Build `e9e28ba`, on the serving host, from its external plain folder to the same disk, `migrate.palette` and `migrate.weights` on,
+default threads: 12,384 experts in 38 shards with the model's other weights and files, 5 min 43 s, peak memory 610 MB; verified
+against the source in full as a model folder in 6 min 4 s (608 MB), the encoding taken from its manifest. The copy takes 156 GiB with
+the other weights, against 163 GiB for the plain contiguous experts alone.
+
+| | Plain | Paletted |
+| ---- | ----: | ----: |
+| Largest record, bytes | 14,155,776 | 13,107,236 (median 13,031,460) |
+| Slots at 33 GiB (the serving rank) | 2,503 | 2,703 (+8.0%) |
+| Slots at 40 GiB, of the routing rank's 6,665 experts | 3,034 | 3,276 (+8.0%) |
+
+The slot counts take each rank's own experts; the engine still sizes slots by the catalog's largest record until the slot sizing
+above lands.
+
 ## Measuring
+
 
 `rheon::ready::glm5_flash` on two Apple silicon hosts as above, as the [measuring skill](../../.agents/skills/bench-protocol/SKILL.md)
 says. One build; three arms on both ranks:
