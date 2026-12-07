@@ -13,6 +13,8 @@ mod exp;
 pub use choose::{choose, choose_counted, counts, draw, forced_logprobs};
 pub use ends::{checkpoint_ends, ends_after, settings};
 pub use exp::exp;
+use std::sync::atomic::AtomicBool;
+
 use rheon_core::Result;
 
 /// How a reply's tokens are chosen. One reply keeps one chooser from its first token to its end.
@@ -149,6 +151,19 @@ pub struct Read {
     pub read: usize,
     /// Of those, tokens read again to choose a held pick anew with this request's settings.
     pub again: usize,
+    /// Whether it stopped when asked, before the end: the conversation is where it stopped, and no [`decode`](TokenEngine::decode)
+    /// may follow until a read ends.
+    pub stopped: bool,
+}
+
+/// How a [`TokenEngine::read_with`] reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Reading<'a> {
+    /// Also save a point after the first this many ids, in the same read and with no choice there, so that a later conversation
+    /// that parts after them reuses them.
+    pub mark: Option<usize>,
+    /// Once this is set, stop after the chunk in flight.
+    pub stop: Option<&'a AtomicBool>,
 }
 
 /// An engine that reads a conversation and chooses its reply's tokens: what a conversation runner needs of it.
@@ -164,16 +179,15 @@ pub trait TokenEngine {
     /// The tokens that end a reply.
     fn ends(&self) -> &[u32];
 
-    /// As [`read`](Self::read), also saving a point after the first `mark` ids, in the same read and with no choice there, so that a
-    /// later conversation that parts after them reuses them. By default, a plain read.
-    fn read_marked(
+    /// As [`read`](Self::read), as `how` asks: also saving a point, and stopping when asked. By default, a plain read.
+    fn read_with(
         &mut self,
         ids: &[u32],
         chooser: &Chooser,
         limit: &Limit,
-        mark: usize,
+        how: Reading<'_>,
     ) -> Result<Read> {
-        let _ = mark;
+        let _ = how;
         self.read(ids, chooser, limit)
     }
 }

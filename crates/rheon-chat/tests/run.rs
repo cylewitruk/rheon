@@ -3,13 +3,16 @@
 use std::assert_matches;
 
 use rheon_chat::{
-    Choosing, Conversation, Defaults, Event, Finish, Reply, Request, Tool, ToolChoice,
+    Choosing, Conversation, Defaults, Event, Finish, Listen, Reply, Request, Tool, ToolChoice,
     made::{CALL, END, Made, Scripted, script},
     prepare, run, run_prepared,
 };
-use rheon_sample::{Limit, Mode};
+use rheon_sample::{Limit, Mode, Pick};
 use serde_json::json;
-use std::{env, fs};
+use std::{
+    env, fs,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 fn tools() -> Vec<Tool> {
     let tools = [
@@ -348,9 +351,16 @@ fn choices_of_one_prepared_request_share_its_seed() {
     let choosers: Vec<_> = (0..2)
         .map(|choice| {
             let mut engine = Scripted::new(script("</think>a<end>"));
-            run_prepared(&format, &mut engine, &prepared, choice, |_| {})
-                .unwrap()
-                .chooser
+            run_prepared(
+                &format,
+                &mut engine,
+                &prepared,
+                choice,
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap()
+            .chooser
         })
         .collect();
     let seed = |mode: &Mode| match mode {
@@ -381,4 +391,44 @@ fn an_empty_allowed_set_permits_no_call_and_requires_none() {
     let format = Made::new();
     let required = asking(tools(), empty(true));
     assert!(run(&format, &mut Scripted::new(vec![END]), &required, |_| {}).is_err());
+}
+
+/// Sets a stop flag at its first pick of visible text, and records the events after it.
+struct StopsAtText<'a> {
+    stop: &'a AtomicBool,
+    after: Vec<Event>,
+}
+
+impl Listen for StopsAtText<'_> {
+    fn event(&mut self, event: Event) {
+        if self.stop.load(Ordering::Relaxed) {
+            self.after.push(event);
+        }
+    }
+
+    fn text(&mut self, _: &Pick) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn a_run_stopped_at_its_last_pick_is_cancelled_and_releases_nothing_held() {
+    // `</think>`, then `a`, the limit's last pick, held as the start of a stop string: the flag set there cancels the run before
+    // its end releases `a`.
+    let request = Request {
+        max_tokens: Some(2),
+        stop: vec!["ab".to_owned()],
+        ..asking(vec![], ToolChoice::Auto)
+    };
+    let format = Made::new();
+    let prepared = prepare(&format, &request).unwrap();
+    let mut engine = Scripted::new(script("</think>a b<end>"));
+    let stop = AtomicBool::new(false);
+    let mut listen = StopsAtText {
+        stop: &stop,
+        after: Vec::new(),
+    };
+    let report = run_prepared(&format, &mut engine, &prepared, 0, &stop, &mut listen).unwrap();
+    assert_eq!(report.finish, Finish::Cancelled);
+    assert_eq!(listen.after, Vec::<Event>::new());
 }

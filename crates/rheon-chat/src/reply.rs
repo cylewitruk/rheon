@@ -80,8 +80,20 @@ pub trait Reader {
     /// Ends the reply, and returns what was held.
     fn end(&mut self, cause: Cause) -> Vec<Event>;
 
-    /// Whether the last id pushed was reasoning's, its closing token included: what usage counts as reasoning tokens.
-    fn reasoning(&self) -> bool;
+    /// What the ids pushed since it was last asked turned out to be, oldest first, for those it now knows: each id is settled once,
+    /// by [`end`](Self::end) at the latest.
+    fn settle(&mut self) -> Vec<Region>;
+}
+
+/// What a generated id turned out to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+    /// Reasoning, its closing delimiter included: what usage counts as reasoning tokens.
+    Reasoning,
+    /// Visible text.
+    Text,
+    /// Anything else: a call's ids, read or not, and the tags around parts.
+    Markup,
 }
 
 /// A reply read whole: its parts in order.
@@ -221,8 +233,8 @@ pub struct Tagged<'t, G> {
     held: String,
     /// Whether the current trimmed part has released text yet (its leading whitespace is dropped until then).
     started: bool,
-    /// Whether the last id pushed was reasoning's.
-    last_reasoning: bool,
+    /// What the ids pushed were, not yet asked for.
+    settled: Vec<Region>,
     /// Whether the current part released any text.
     released: bool,
 }
@@ -261,7 +273,7 @@ impl<'t, G: Grammar> Tagged<'t, G> {
             decoder: tokens.decoder(),
             held: String::new(),
             started: false,
-            last_reasoning: false,
+            settled: Vec::new(),
             released: false,
         }
     }
@@ -579,7 +591,10 @@ fn check_inside(schema: &Value, value: &Value, at: &str, problems: &mut Vec<Stri
 
 impl<G: Grammar> Reader for Tagged<'_, G> {
     fn push(&mut self, id: u32) -> Vec<Event> {
-        self.last_reasoning = self.state == State::Reasoning;
+        let mut region = match self.state {
+            State::Reasoning => Region::Reasoning,
+            _ => Region::Markup,
+        };
         let mut out = Vec::new();
         let (call_open, call_close) = self.tags.call;
         match &mut self.state {
@@ -604,15 +619,19 @@ impl<G: Grammar> Reader for Tagged<'_, G> {
                 self.state = State::Reasoning;
             }
             State::Reasoning | State::Content => {
+                if self.state == State::Content {
+                    region = Region::Text;
+                }
                 let text = self.decoder.push(id);
                 self.text(text, &mut out);
             }
         }
+        self.settled.push(region);
         out
     }
 
-    fn reasoning(&self) -> bool {
-        self.last_reasoning
+    fn settle(&mut self) -> Vec<Region> {
+        std::mem::take(&mut self.settled)
     }
 
     fn end(&mut self, _cause: Cause) -> Vec<Event> {

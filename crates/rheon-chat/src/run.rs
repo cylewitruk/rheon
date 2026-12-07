@@ -2,20 +2,22 @@
 //! the reply, giving events.
 
 use std::{
-    collections::hash_map::RandomState,
+    collections::{VecDeque, hash_map::RandomState},
     hash::{BuildHasher as _, Hasher as _},
     marker::PhantomData,
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
 use rheon_sample::{
-    Chooser, Limit, Logprobs, Mode, Penalties, Sampling, TokenEngine, ends_after, settings,
+    Chooser, Limit, Logprobs, Mode, Penalties, Pick, Read, Reading, Sampling, TokenEngine,
+    ends_after, settings,
 };
 use serde_json::Value;
 
 use crate::{
-    Cause, Conversation, Encoded, Error, Event, Format, Limits, Reader as _, Result, Settings,
+    Cause, Conversation, Encoded, Error, Event, Format, Limits, Reader, Region, Result, Settings,
     ToolChoice, tool::permitted,
 };
 
@@ -190,6 +192,25 @@ pub enum Finish {
     Stop,
     /// Its limit or the context's end.
     Limit,
+    /// Its stop flag, set while it ran.
+    Cancelled,
+}
+
+/// What a run gives as it goes.
+pub trait Listen {
+    /// An event, as it is released.
+    fn event(&mut self, event: Event);
+
+    /// A pick the reader settled as visible text, before the events released with it.
+    fn text(&mut self, pick: &Pick) {
+        let _ = pick;
+    }
+}
+
+impl<F: FnMut(Event)> Listen for F {
+    fn event(&mut self, event: Event) {
+        self(event);
+    }
 }
 
 /// What a run did.
@@ -217,6 +238,25 @@ pub struct Report {
     pub first: Duration,
     /// The whole run.
     pub total: Duration,
+}
+
+impl Report {
+    /// A report of a run that has read `encoded` as `read` and chooses with `chooser`, before its first pick.
+    fn read(encoded: &Encoded, read: Read, chooser: &Chooser) -> Self {
+        Self {
+            prompt: encoded.ids.clone(),
+            prefix: encoded.prefix,
+            reused: read.reused,
+            again: read.again,
+            reply: Vec::new(),
+            reasoning: 0,
+            chooser: chooser.clone(),
+            finish: Finish::Limit,
+            logprobs: Vec::new(),
+            first: Duration::ZERO,
+            total: Duration::ZERO,
+        }
+    }
 }
 
 /// A request encoded and checked by a format of type `F`, bound to its encoding: every refusal the runner makes, it makes here,
@@ -268,40 +308,67 @@ pub fn run<F: Format, E: TokenEngine>(
     format: &F,
     engine: &mut E,
     request: &Request,
-    events: impl FnMut(Event),
+    mut events: impl FnMut(Event),
 ) -> Result<Report> {
     let start = Instant::now();
     let prepared = prepare(format, request)?;
-    run_from(
-        format,
-        engine,
-        &prepared,
-        request.choosing.choice,
+    let run = Run {
+        choice: request.choosing.choice,
         start,
-        events,
-    )
+        stop: &AtomicBool::new(false),
+    };
+    run_from(format, engine, &prepared, &run, &mut events)
 }
 
-/// Runs choice `choice` of `prepared` on `engine` with `format`, giving each event to `events` as it is released.
+/// Runs choice `choice` of `prepared` on `engine` with `format`, telling `listen` what it does as it goes. Once `stop` is set, it
+/// stops after the prompt's chunk in flight or before its next pick, and ends as [`Finish::Cancelled`].
 pub fn run_prepared<F: Format, E: TokenEngine>(
     format: &F,
     engine: &mut E,
     prepared: &Prepared<F>,
     choice: u32,
-    events: impl FnMut(Event),
+    stop: &AtomicBool,
+    listen: &mut impl Listen,
 ) -> Result<Report> {
-    run_from(format, engine, prepared, choice, Instant::now(), events)
+    let run = Run {
+        choice,
+        start: Instant::now(),
+        stop,
+    };
+    run_from(format, engine, prepared, &run, listen)
 }
 
-/// Runs choice `choice` of `prepared`, its times counted from `start`.
+/// Which choice a run is, when its times count from, and its stop flag.
+struct Run<'a> {
+    choice: u32,
+    start: Instant,
+    stop: &'a AtomicBool,
+}
+
+impl Run<'_> {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Gives events to `listen` until the run is stopped.
+    fn events<'b>(&'b self, listen: &'b mut impl Listen) -> impl FnMut(Event) + 'b {
+        move |event| {
+            if !self.stopped() {
+                listen.event(event);
+            }
+        }
+    }
+}
+
+/// Runs `run`'s choice of `prepared`.
 fn run_from<F: Format, E: TokenEngine>(
     format: &F,
     engine: &mut E,
     prepared: &Prepared<F>,
-    choice: u32,
-    start: Instant,
-    mut events: impl FnMut(Event),
+    run: &Run<'_>,
+    listen: &mut impl Listen,
 ) -> Result<Report> {
+    let (choice, start) = (run.choice, run.start);
     let request = &prepared.request;
     let tools = &request.conversation.tools;
     let (encoded, limit) = (&prepared.encoded, prepared.limit);
@@ -318,32 +385,33 @@ fn run_from<F: Format, E: TokenEngine>(
     let next_limit =
         |limits: &Option<F::Limits>| limits.as_ref().map_or(Limit::None, Limits::limit);
     let engine_error = |error: rheon_core::Error| Error::Engine(error.to_string());
-    let read = if request.mark_prefix {
-        engine.read_marked(&encoded.ids, &chooser, &next_limit(&limits), encoded.prefix)
-    } else {
-        engine.read(&encoded.ids, &chooser, &next_limit(&limits))
-    }
-    .map_err(engine_error)?;
-    let mut report = Report {
-        prompt: encoded.ids.clone(),
-        prefix: encoded.prefix,
-        reused: read.reused,
-        again: read.again,
-        reply: Vec::new(),
-        reasoning: 0,
-        chooser: chooser.clone(),
-        finish: Finish::Limit,
-        logprobs: Vec::new(),
-        first: Duration::ZERO,
-        total: Duration::ZERO,
+    let reading = Reading {
+        mark: request.mark_prefix.then_some(encoded.prefix),
+        stop: Some(run.stop),
     };
+    let read = engine
+        .read_with(&encoded.ids, &chooser, &next_limit(&limits), reading)
+        .map_err(engine_error)?;
+    let mut report = Report::read(encoded, read, &chooser);
     let mut delivery = Delivery {
         stops: Stops::new(&request.stop),
         stopped: false,
         parallel: request.parallel_tool_calls,
     };
+    let cancelled = |mut report: Report| {
+        report.finish = Finish::Cancelled;
+        report.total = start.elapsed();
+        Ok(report)
+    };
+    if read.stopped || run.stopped() {
+        return cancelled(report);
+    }
+    let mut unsettled = VecDeque::new();
     let mut finish = (limit == Some(0)).then_some(Finish::Limit);
     while finish.is_none() {
+        if run.stopped() {
+            return cancelled(report);
+        }
         let pick = engine
             .decode(&chooser, &next_limit(&limits))
             .map_err(engine_error)?;
@@ -351,17 +419,20 @@ fn run_from<F: Format, E: TokenEngine>(
             report.first = start.elapsed();
         }
         report.reply.push(pick.token);
-        report.logprobs.push(pick.logprobs);
+        report.logprobs.push(pick.logprobs.clone());
         if ends.contains(&pick.token) {
             finish = Some(Finish::End(pick.token));
             break;
         }
         let released = reader.push(pick.token);
-        report.reasoning += usize::from(reader.reasoning());
         if let Some(limits) = &mut limits {
             limits.push(pick.token);
         }
-        let first_call = delivery.deliver(released, &mut limits, &mut events);
+        unsettled.push_back(pick);
+        if settle(&mut reader, &mut unsettled, &mut report, listen, run) {
+            return cancelled(report);
+        }
+        let first_call = delivery.deliver(released, &mut limits, &mut run.events(listen));
         finish = if first_call {
             Some(Finish::FirstCall)
         } else if delivery.stopped {
@@ -373,15 +444,22 @@ fn run_from<F: Format, E: TokenEngine>(
         };
     }
     let mut finish = finish.unwrap_or(Finish::Limit);
-    let cause = match finish {
-        Finish::End(id) => Cause::End(id),
-        Finish::Stop => Cause::Stop,
-        Finish::Limit | Finish::FirstCall => Cause::Limit,
-    };
+    let cause = cause(finish);
     // What the reader held goes through the same rules, and the same precedence: a call or a stop string found there ends a reply
-    // cut by its limit as a call or a stop; an end token stays the end.
-    let first_call = delivery.deliver(reader.end(cause), &mut limits, &mut events);
-    delivery.stops.flush(&mut events);
+    // cut by its limit as a call or a stop; an end token stays the end. A run stopped by now releases nothing more.
+    if run.stopped() {
+        return cancelled(report);
+    }
+    let held = reader.end(cause);
+    if settle(&mut reader, &mut unsettled, &mut report, listen, run) {
+        return cancelled(report);
+    }
+    let mut out = run.events(listen);
+    let first_call = delivery.deliver(held, &mut limits, &mut out);
+    delivery.stops.flush(&mut out);
+    if run.stopped() {
+        return cancelled(report);
+    }
     if finish == Finish::Limit {
         if first_call {
             finish = Finish::FirstCall;
@@ -392,6 +470,37 @@ fn run_from<F: Format, E: TokenEngine>(
     report.finish = finish;
     report.total = start.elapsed();
     Ok(report)
+}
+
+/// What a reader is told ended a reply that ended as `finish`.
+const fn cause(finish: Finish) -> Cause {
+    match finish {
+        Finish::End(id) => Cause::End(id),
+        Finish::Stop => Cause::Stop,
+        Finish::Limit | Finish::FirstCall | Finish::Cancelled => Cause::Limit,
+    }
+}
+
+/// Takes what `reader` settled of the `unsettled` picks: reasoning is counted, and visible text given to `listen` until `run` is
+/// stopped. Returns whether it is.
+fn settle(
+    reader: &mut impl Reader,
+    unsettled: &mut VecDeque<Pick>,
+    report: &mut Report,
+    listen: &mut impl Listen,
+    run: &Run<'_>,
+) -> bool {
+    for region in reader.settle() {
+        let Some(pick) = unsettled.pop_front() else {
+            break;
+        };
+        match region {
+            Region::Reasoning => report.reasoning += 1,
+            Region::Text if !run.stopped() => listen.text(&pick),
+            Region::Text | Region::Markup => {}
+        }
+    }
+    run.stopped()
 }
 
 /// How released events reach the caller: text through the stop strings (unless a requirement is open), a call after any held text,

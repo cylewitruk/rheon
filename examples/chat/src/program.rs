@@ -233,6 +233,7 @@ fn report_json(report: &Report) -> Value {
         Finish::FirstCall => json!("first_call"),
         Finish::Stop => json!("stop"),
         Finish::Limit => json!("limit"),
+        Finish::Cancelled => json!("cancelled"),
     };
     json!({"report": {
         "prompt_tokens": report.prompt.len(), "prefix": report.prefix, "reused": report.reused, "again": report.again,

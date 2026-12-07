@@ -1,12 +1,15 @@
 //! Chat Completions: a request to the runner's, and its choices to the reply.
 
+use std::mem;
+
 use rheon_chat::{
-    Choosing, Conversation, Event, Finish, Reply, Request, Settings, Tool, ToolChoice, permitted,
+    Choosing, Conversation, Event, Finish, Format, Report, Request, Settings, Tool, ToolChoice,
+    permitted,
 };
-use rheon_sample::Penalties;
+use rheon_sample::{Penalties, Pick};
 use serde_json::{Map, Value, json};
 
-use crate::{ApiError, Config, Stamps, engine::Choice};
+use crate::{ApiError, Config, Stamps};
 
 /// Published fields that don't change the reply: accepted and ignored.
 const IGNORED: &[&str] = &["user", "metadata", "service_tier"];
@@ -65,13 +68,20 @@ const READ: &[&str] = &[
 /// The most choices a request may ask for, as the reference says.
 const MOST_CHOICES: u64 = 128;
 
-/// A request read: the runner's request and the number of choices.
+/// The most alternatives a log probability may list, as the reference says.
+const MOST_TOP_LOGPROBS: u8 = 20;
+
+/// A request read: the runner's request, the number of choices and how the reply is sent.
 #[derive(Debug)]
 pub struct Parsed {
     /// The runner's request.
     pub request: Request,
     /// How many choices.
     pub n: u32,
+    /// Whether the reply is streamed.
+    pub stream: bool,
+    /// Whether a streamed reply ends with a usage chunk.
+    pub include_usage: bool,
 }
 
 /// The names of a request body's fields that aren't published, which are ignored.
@@ -175,31 +185,21 @@ pub fn parse(body: &Value, config: &Config) -> Result<Parsed, ApiError> {
         .map_err(|error| ApiError::invalid(Some("messages"), error.to_string()))?;
     let tool_choice = tool_choice(fields.get("tool_choice"), &conversation.tools)?;
     let stream = fields.bool("stream")?.unwrap_or(false);
-    if stream {
-        return Err(ApiError::unsupported_value(
-            "stream",
-            "streaming isn't served yet",
-        ));
-    }
-    if fields.get("stream_options").is_some() && !stream {
-        return Err(ApiError::invalid(
-            Some("stream_options"),
-            "`stream_options` is only allowed with `stream: true`",
-        ));
-    }
+    let include_usage = stream_options(&fields, stream)?;
     let logprobs = fields.bool("logprobs")?.unwrap_or(false);
-    if logprobs {
-        return Err(ApiError::unsupported_value(
-            "logprobs",
-            "log probabilities aren't served yet",
-        ));
-    }
-    if fields.get("top_logprobs").is_some() {
-        return Err(ApiError::invalid(
-            Some("top_logprobs"),
-            "`top_logprobs` is only allowed with `logprobs: true`",
-        ));
-    }
+    let top_logprobs = match fields.uint("top_logprobs")? {
+        Some(_) if !logprobs => {
+            return Err(ApiError::invalid(
+                Some("top_logprobs"),
+                "`top_logprobs` is only allowed with `logprobs: true`",
+            ));
+        }
+        Some(n) => u8::try_from(n)
+            .ok()
+            .filter(|&n| n <= MOST_TOP_LOGPROBS)
+            .ok_or_else(|| not("top_logprobs", &format!("from 0 to {MOST_TOP_LOGPROBS}")))?,
+        None => 0,
+    };
     let n = fields.uint("n")?.unwrap_or(1);
     if !(1..=MOST_CHOICES).contains(&n) {
         return Err(not("n", &format!("from 1 to {MOST_CHOICES}")));
@@ -207,7 +207,10 @@ pub fn parse(body: &Value, config: &Config) -> Result<Parsed, ApiError> {
     let request = Request {
         conversation,
         settings: settings(&fields)?,
-        choosing: choosing(&fields)?,
+        choosing: Choosing {
+            logprobs: logprobs.then_some(top_logprobs),
+            ..choosing(&fields)?
+        },
         tool_choice,
         parallel_tool_calls: fields.bool("parallel_tool_calls")?.unwrap_or(true),
         stop: stop(fields.get("stop"))?,
@@ -218,7 +221,39 @@ pub fn parse(body: &Value, config: &Config) -> Result<Parsed, ApiError> {
     Ok(Parsed {
         request,
         n: u32::try_from(n).unwrap_or(1),
+        stream,
+        include_usage,
     })
+}
+
+/// Whether a streamed reply ends with a usage chunk: `stream_options.include_usage`, only with `stream: true`.
+/// `include_obfuscation` is accepted and changes nothing: nothing is padded.
+fn stream_options(fields: &Fields<'_>, stream: bool) -> Result<bool, ApiError> {
+    let Some(options) = fields.get("stream_options") else {
+        return Ok(false);
+    };
+    if !stream {
+        return Err(ApiError::invalid(
+            Some("stream_options"),
+            "`stream_options` is only allowed with `stream: true`",
+        ));
+    }
+    let options = options
+        .as_object()
+        .ok_or_else(|| not("stream_options", "an object"))?;
+    let flag = |key: &str| {
+        options
+            .get(key)
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_bool()
+                    .ok_or_else(|| not(&format!("stream_options.{key}"), "a boolean"))
+            })
+            .transpose()
+    };
+    flag("include_obfuscation")?;
+    Ok(flag("include_usage")?.unwrap_or(false))
 }
 
 /// Refuses the published fields rheon doesn't support, by name.
@@ -556,106 +591,291 @@ fn max_tokens(fields: &Fields<'_>) -> Result<Option<usize>, ApiError> {
         .transpose()
 }
 
-/// One choice as the reply gives it.
-struct Shown {
-    content: Option<String>,
-    reasoning: Option<String>,
-    calls: Vec<Value>,
-    finish: &'static str,
+/// One delta of a choice, with the log probabilities that go with it, and, last, its finish reason.
+pub struct Delta {
+    /// The delta object.
+    pub object: Value,
+    /// Log probability entries.
+    pub entries: Vec<Value>,
+    /// The finish reason, on the choice's last delta.
+    pub finish: Option<&'static str>,
 }
 
-impl Shown {
-    /// What `choice` shows: visible text with unreadable calls in place and an unfinished call's text at the end, reasoning, the
-    /// closed calls with their ids, and the finish reason.
-    fn new(choice: &Choice, stamps: &Stamps) -> Self {
-        let reply = Reply::from_events(choice.events.iter().cloned());
-        let mut content: Option<String> = None;
-        let mut unfinished = String::new();
-        let mut calls = Vec::new();
-        let text = |more: &str, content: &mut Option<String>| {
-            content.get_or_insert_with(String::new).push_str(more);
-        };
-        for event in &reply.parts {
-            match event {
-                Event::Content(more) | Event::Malformed { raw: more, .. } => {
-                    text(more, &mut content);
-                }
-                Event::Unfinished(raw) => unfinished.push_str(raw),
-                Event::Call(call) => calls.push(json!({
+/// A choice as it is made: its events and picks of visible text become deltas, so what a stream sends and what the whole reply
+/// holds are the same deltas. Text goes in place, an unreadable call's raw text as content, a closed call as one entry with its
+/// index; an unfinished call's text is held and sent last, as content; a choice that showed nothing sends empty content.
+#[derive(Default)]
+pub struct Shaping {
+    calls: usize,
+    unfinished: String,
+    shown: bool,
+    entries: Vec<Value>,
+}
+
+impl Shaping {
+    /// A pick of visible text, its ids spelled by `format`: its entry waits for the next content.
+    pub fn text<F: Format>(&mut self, format: &F, pick: &Pick) {
+        self.entries.push(entry(format, pick));
+    }
+
+    /// The delta of `event`, if it has one; a call without an id of its own gets one from `stamps`.
+    pub fn event(&mut self, stamps: &Stamps, event: Event) -> Option<Delta> {
+        let delta = match event {
+            Event::Content(text) | Event::Malformed { raw: text, .. } if !text.is_empty() => {
+                return Some(self.content(&text));
+            }
+            Event::Reasoning(text) if !text.is_empty() => json!({"reasoning_content": text}),
+            Event::Call(call) => {
+                let index = self.calls;
+                self.calls += 1;
+                json!({"tool_calls": [{
+                    "index": index,
                     "id": call.id.clone().unwrap_or_else(|| stamps.id("call_")),
                     "type": "function",
                     "function": {"name": call.name, "arguments": call.arguments_json()},
-                })),
-                Event::Reasoning(_) | Event::ReasoningCut | Event::Phase(_) => {}
+                }]})
             }
+            Event::Unfinished(raw) => {
+                self.unfinished.push_str(&raw);
+                return None;
+            }
+            _ => return None,
+        };
+        self.shown = true;
+        Some(Delta {
+            object: delta,
+            entries: Vec::new(),
+            finish: None,
+        })
+    }
+
+    /// Content, with the entries waiting.
+    fn content(&mut self, text: &str) -> Delta {
+        self.shown = true;
+        Delta {
+            object: json!({"content": text}),
+            entries: mem::take(&mut self.entries),
+            finish: None,
         }
-        if !unfinished.is_empty() {
-            text(&unfinished, &mut content);
+    }
+
+    /// The choice's last deltas, once it ended as `finish`: held text, and the finish reason with the entries left. A cancelled
+    /// choice isn't ended.
+    pub fn end(&mut self, finish: Finish) -> Vec<Delta> {
+        let mut out = Vec::new();
+        let unfinished = !self.unfinished.is_empty();
+        if unfinished || !self.shown {
+            let text = mem::take(&mut self.unfinished);
+            out.push(self.content(&text));
         }
-        let reasoning = reply.reasoning();
-        // A reply of nothing is empty text, so the message can be sent back as history.
-        if content.is_none() && reasoning.is_none() && calls.is_empty() {
-            content = Some(String::new());
-        }
-        let finish = match choice.report.finish {
-            Finish::Limit => "length",
-            Finish::Stop => "stop",
+        let reason = match finish {
+            Finish::Limit | Finish::Cancelled => "length",
             Finish::FirstCall => "tool_calls",
-            Finish::End(_) => {
-                if unfinished.is_empty() && !calls.is_empty() {
-                    "tool_calls"
-                } else {
-                    "stop"
-                }
+            Finish::End(_) if !unfinished && self.calls > 0 => "tool_calls",
+            Finish::Stop | Finish::End(_) => "stop",
+        };
+        out.push(Delta {
+            object: json!({}),
+            entries: mem::take(&mut self.entries),
+            finish: Some(reason),
+        });
+        out
+    }
+}
+
+/// A pick's log probability entry: its bytes, as text too, its log probability and its alternatives'.
+fn entry<F: Format>(format: &F, pick: &Pick) -> Value {
+    let likely = |token: u32, logprob: f32| {
+        let bytes = format.bytes(token);
+        json!({"token": String::from_utf8_lossy(bytes), "bytes": bytes, "logprob": finite(logprob)})
+    };
+    let (chosen, top) = pick
+        .logprobs
+        .as_ref()
+        .map_or((f32::NEG_INFINITY, &[][..]), |logprobs| {
+            (logprobs.chosen, logprobs.top.as_slice())
+        });
+    let mut entry = likely(pick.token, chosen);
+    entry["top_logprobs"] = top
+        .iter()
+        .map(|likely_| likely(likely_.token, likely_.logprob))
+        .collect();
+    entry
+}
+
+/// A log probability as finite JSON: negative infinity as `-9999.0`.
+fn finite(logprob: f32) -> f64 {
+    if logprob.is_finite() {
+        f64::from(logprob)
+    } else {
+        -9999.0
+    }
+}
+
+/// A choice's whole message, the sum of its deltas.
+#[derive(Default)]
+pub struct Whole {
+    content: Option<String>,
+    reasoning: Option<String>,
+    calls: Vec<Value>,
+    entries: Vec<Value>,
+    finish: Option<&'static str>,
+}
+
+impl Whole {
+    /// Adds `delta`.
+    pub fn add(&mut self, delta: Delta) {
+        let text = |key: &str, into: &mut Option<String>| {
+            if let Some(more) = delta.object.get(key).and_then(Value::as_str) {
+                into.get_or_insert_with(String::new).push_str(more);
             }
         };
+        text("content", &mut self.content);
+        text("reasoning_content", &mut self.reasoning);
+        if let Some(Value::Array(calls)) = delta.object.get("tool_calls") {
+            self.calls.extend(calls.iter().map(|call| {
+                let mut call = call.clone();
+                call.as_object_mut().map(|call| call.remove("index"));
+                call
+            }));
+        }
+        self.entries.extend(delta.entries);
+        self.finish = delta.finish.or(self.finish);
+    }
+
+    /// The choice at `index`, with its log probabilities if they were asked for.
+    fn choice(self, index: usize, logprobs: bool) -> Value {
+        let mut message = json!({
+            "role": "assistant",
+            "content": self.content,
+            "refusal": null,
+            "reasoning_content": self.reasoning,
+        });
+        if !self.calls.is_empty() {
+            message["tool_calls"] = Value::Array(self.calls);
+        }
+        json!({
+            "index": index,
+            "message": message,
+            "logprobs": logprobs_of(logprobs, &self.entries),
+            "finish_reason": self.finish,
+        })
+    }
+}
+
+/// A choice's `logprobs`: its entries if they were asked for, else null.
+fn logprobs_of(asked: bool, entries: &[Value]) -> Value {
+    if asked {
+        json!({"content": entries, "refusal": null})
+    } else {
+        Value::Null
+    }
+}
+
+/// What every reply and chunk of a request says of it.
+pub struct Head<'a> {
+    /// The completion's id.
+    pub id: &'a str,
+    /// When it was made, in Unix seconds.
+    pub created: u64,
+    /// The model's id.
+    pub model: &'a str,
+    /// Whether log probabilities were asked for.
+    pub logprobs: bool,
+}
+
+/// What usage and telemetry keep of a choice once it ended.
+pub struct Counts {
+    /// The prompt's ids.
+    pub prompt: usize,
+    /// Of those, the ones taken from a saved point.
+    pub reused: usize,
+    /// The reply's ids.
+    pub reply: usize,
+    /// Of those, the ones read as reasoning.
+    pub reasoning: usize,
+    /// Why it ended.
+    pub finish: Finish,
+}
+
+impl Counts {
+    /// What `report` counts.
+    pub const fn of(report: &Report) -> Self {
         Self {
-            content,
-            reasoning,
-            calls,
-            finish,
+            prompt: report.prompt.len(),
+            reused: report.reused,
+            reply: report.reply.len(),
+            reasoning: report.reasoning,
+            finish: report.finish,
         }
     }
 }
 
-/// The whole reply to a request with `id` made at `created`, of `choices`.
-pub fn whole(id: &str, created: u64, model: &str, choices: &[Choice], stamps: &Stamps) -> Value {
-    let shown: Vec<Value> = choices
-        .iter()
+/// The whole reply: each choice's message and the request's usage.
+pub fn whole(head: &Head<'_>, choices: Vec<Whole>, counts: &[Counts]) -> Value {
+    let choices: Vec<Value> = choices
+        .into_iter()
         .enumerate()
-        .map(|(index, choice)| {
-            let shown = Shown::new(choice, stamps);
-            let mut message = json!({
-                "role": "assistant",
-                "content": shown.content,
-                "refusal": null,
-                "reasoning_content": shown.reasoning,
-            });
-            if !shown.calls.is_empty() {
-                message["tool_calls"] = Value::Array(shown.calls);
-            }
-            json!({"index": index, "message": message, "logprobs": null, "finish_reason": shown.finish})
-        })
+        .map(|(index, whole)| whole.choice(index, head.logprobs))
         .collect();
     json!({
-        "id": id,
+        "id": head.id,
         "object": "chat.completion",
-        "created": created,
-        "model": model,
-        "choices": shown,
-        "usage": usage(choices),
+        "created": head.created,
+        "model": head.model,
+        "choices": choices,
+        "usage": usage(counts),
+    })
+}
+
+/// A chunk of a streamed reply: choice `index`'s `delta`; with `usage: null` if the stream ends with usage.
+pub fn chunk(head: &Head<'_>, index: u32, delta: &Delta, include_usage: bool) -> Value {
+    let mut chunk = json!({
+        "id": head.id,
+        "object": "chat.completion.chunk",
+        "created": head.created,
+        "model": head.model,
+        "choices": [{
+            "index": index,
+            "delta": delta.object,
+            "logprobs": logprobs_of(head.logprobs, &delta.entries),
+            "finish_reason": delta.finish,
+        }],
+    });
+    if include_usage {
+        chunk["usage"] = Value::Null;
+    }
+    chunk
+}
+
+/// A choice's first chunk: its role.
+pub fn role() -> Delta {
+    Delta {
+        object: json!({"role": "assistant"}),
+        entries: Vec::new(),
+        finish: None,
+    }
+}
+
+/// The last chunk of a stream that ends with usage.
+pub fn usage_chunk(head: &Head<'_>, counts: &[Counts]) -> Value {
+    json!({
+        "id": head.id,
+        "object": "chat.completion.chunk",
+        "created": head.created,
+        "model": head.model,
+        "choices": [],
+        "usage": usage(counts),
     })
 }
 
 /// The request's usage: the prompt once, every generated id of every choice, what the first choice's read reused, and the ids
 /// read as reasoning.
-fn usage(choices: &[Choice]) -> Value {
-    let prompt = choices
-        .first()
-        .map_or(0, |choice| choice.report.prompt.len());
-    let cached = choices.first().map_or(0, |choice| choice.report.reused);
-    let completion: usize = choices.iter().map(|choice| choice.report.reply.len()).sum();
-    let reasoning: usize = choices.iter().map(|choice| choice.report.reasoning).sum();
+fn usage(counts: &[Counts]) -> Value {
+    let prompt = counts.first().map_or(0, |counts| counts.prompt);
+    let cached = counts.first().map_or(0, |counts| counts.reused);
+    let completion: usize = counts.iter().map(|counts| counts.reply).sum();
+    let reasoning: usize = counts.iter().map(|counts| counts.reasoning).sum();
     json!({
         "prompt_tokens": prompt,
         "completion_tokens": completion,

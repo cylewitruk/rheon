@@ -5,15 +5,20 @@ use std::{
     panic::{self, AssertUnwindSafe},
     sync::{
         Arc,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
-use rheon_chat::{Event, Format, Prepared, Report, run_prepared};
-use rheon_sample::TokenEngine;
+use rheon_chat::{Event, Finish, Format, Listen, Prepared, Report, run_prepared};
+use rheon_sample::{Pick, TokenEngine};
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    runtime::{self, Runtime},
+    sync::{mpsc, oneshot},
+    time,
+};
 
 use crate::log::Log;
 
@@ -23,16 +28,87 @@ pub struct Job<F: Format> {
     pub prepared: Prepared<F>,
     /// How many choices to draw, one after another.
     pub n: u32,
-    /// Where the choices go; closed if the client left.
-    pub reply: oneshot::Sender<Result<Vec<Choice>, String>>,
+    /// Whether picks of visible text are sent, for their log probabilities.
+    pub logprobs: bool,
+    /// Where the choices go as they are made: a bounded buffer, closed if the client left.
+    pub out: mpsc::Sender<Out>,
+    /// Where the request's outcome goes, once everything else is sent.
+    pub done: oneshot::Sender<Outcome>,
+    /// Set when the client leaves; the engine sets it too when the send budget runs out.
+    pub stop: Arc<Stop>,
 }
 
-/// One choice: its events in order and the runner's report.
-pub struct Choice {
-    /// The events.
-    pub events: Vec<Event>,
-    /// The report.
-    pub report: Report,
+/// A request's stop flag, and whether the engine set it for want of budget, with the time it had waited: known to the request's
+/// connection as soon as the engine sets it.
+#[derive(Debug, Default)]
+pub struct Stop {
+    flag: AtomicBool,
+    spent: AtomicBool,
+    blocked: AtomicU64,
+}
+
+impl Stop {
+    /// The flag the engine reads.
+    pub const fn flag(&self) -> &AtomicBool {
+        &self.flag
+    }
+
+    /// Sets the flag.
+    pub fn set(&self) {
+        self.flag.store(true, Ordering::Release);
+    }
+
+    /// Whether the flag is set.
+    pub fn is_set(&self) -> bool {
+        self.flag.load(Ordering::Acquire)
+    }
+
+    /// Sets the flag as the budget ran out, having waited `blocked`.
+    pub fn spend(&self, blocked: Duration) {
+        let nanos = u64::try_from(blocked.as_nanos()).unwrap_or(u64::MAX);
+        self.blocked.store(nanos, Ordering::Release);
+        self.spent.store(true, Ordering::Release);
+        self.set();
+    }
+
+    /// The time waited, if the budget ran out.
+    pub fn spent(&self) -> Option<Duration> {
+        self.spent
+            .load(Ordering::Acquire)
+            .then(|| Duration::from_nanos(self.blocked.load(Ordering::Acquire)))
+    }
+}
+
+/// What a request's choices give, in order.
+pub enum Out {
+    /// An event of a choice.
+    Event(u32, Event),
+    /// A pick of a choice that the reader settled as visible text.
+    Text(u32, Pick),
+    /// A choice ended, as its report says.
+    Ended(u32, Box<Report>),
+}
+
+/// How a request ended.
+#[derive(Debug)]
+pub enum Ended {
+    /// Every choice was run and sent.
+    Done,
+    /// The engine failed.
+    Failed(String),
+    /// Its client left.
+    Cancelled,
+    /// Its client didn't read within the send budget.
+    OutOfBudget,
+}
+
+/// A request's outcome.
+#[derive(Debug)]
+pub struct Outcome {
+    /// How it ended.
+    pub ended: Ended,
+    /// The time the engine spent waiting for room in its buffer.
+    pub blocked: Duration,
 }
 
 /// Why a request wasn't admitted.
@@ -171,8 +247,14 @@ impl Status {
 /// Starts the engine thread: it makes the engine with `make`, then runs each admitted request with `format`. If the engine fails
 /// to start or panics, it is marked stopped and the thread goes on taking jobs only to drop them, so a request admitted as it
 /// stopped gets an answer (500) instead of waiting; the thread ends when every queue end is dropped.
-pub fn spawn<F, E, M>(format: Arc<F>, make: M, mut inbox: Inbox<F>, status: Arc<Status>, log: Log)
-where
+pub fn spawn<F, E, M>(
+    format: Arc<F>,
+    make: M,
+    mut inbox: Inbox<F>,
+    status: Arc<Status>,
+    log: Log,
+    budget: Option<Duration>,
+) where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
     E: TokenEngine + 'static,
@@ -180,10 +262,15 @@ where
 {
     thread::spawn(move || {
         let served = panic::catch_unwind(AssertUnwindSafe(|| {
+            // Its own runtime, to wait for room in a buffer with a deadline.
+            let runtime = runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .map_err(|error| error.to_string())?;
             let mut engine = make()?;
             status.set(Status::READY);
             while let Some(job) = inbox.next() {
-                work(&*format, &mut engine, job);
+                work(&*format, &mut engine, job, &runtime, budget);
             }
             Ok(())
         }));
@@ -200,23 +287,220 @@ where
     });
 }
 
-/// Runs `job`'s choices one after another, unless its client left while it waited.
-fn work<F: Format, E: TokenEngine>(format: &F, engine: &mut E, job: Job<F>) {
-    if job.reply.is_closed() {
+/// Runs `job`'s choices one after another, sending what they give, unless its client left while it waited; then its outcome.
+fn work<F: Format, E: TokenEngine>(
+    format: &F,
+    engine: &mut E,
+    job: Job<F>,
+    runtime: &Runtime,
+    budget: Option<Duration>,
+) {
+    if job.out.is_closed() || job.stop.is_set() {
         return;
     }
-    let mut choices = Vec::new();
+    let mut sink = Sink {
+        out: &job.out,
+        stop: &job.stop,
+        runtime,
+        budget,
+        blocked: Duration::ZERO,
+        logprobs: job.logprobs,
+        choice: 0,
+    };
+    let mut ended = Ended::Done;
     for choice in 0..job.n {
-        let mut events = Vec::new();
-        match run_prepared(format, engine, &job.prepared, choice, |event| {
-            events.push(event);
-        }) {
-            Ok(report) => choices.push(Choice { events, report }),
+        sink.choice = choice;
+        match run_prepared(
+            format,
+            engine,
+            &job.prepared,
+            choice,
+            job.stop.flag(),
+            &mut sink,
+        ) {
+            Ok(report) if report.finish == Finish::Cancelled => {
+                ended = Ended::Cancelled;
+                break;
+            }
+            Ok(report) => sink.send(Out::Ended(choice, Box::new(report))),
             Err(error) => {
-                let _ = job.reply.send(Err(error.to_string()));
-                return;
+                ended = Ended::Failed(error.to_string());
+                break;
             }
         }
+        if job.stop.is_set() {
+            ended = Ended::Cancelled;
+            break;
+        }
     }
-    let _ = job.reply.send(Ok(choices));
+    if job.stop.spent().is_some() {
+        ended = Ended::OutOfBudget;
+    }
+    let blocked = sink.blocked;
+    let _ = job.done.send(Outcome { ended, blocked });
+}
+
+/// Sends what a run gives to its request's buffer, waiting for room within the send budget; once the client has left or the budget
+/// is spent, it sets the stop flag and sends nothing more.
+struct Sink<'a> {
+    out: &'a mpsc::Sender<Out>,
+    stop: &'a Stop,
+    runtime: &'a Runtime,
+    budget: Option<Duration>,
+    /// The time spent waiting for room so far, over every choice.
+    blocked: Duration,
+    logprobs: bool,
+    choice: u32,
+}
+
+impl Sink<'_> {
+    /// Sends `item`, waiting for room if the buffer is full: what that wait takes is charged to the budget, and the item is sent
+    /// only if some is left.
+    fn send(&mut self, item: Out) {
+        if self.stop.is_set() {
+            return;
+        }
+        let item = match self.out.try_send(item) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.stop.set();
+                return;
+            }
+            Err(mpsc::error::TrySendError::Full(item)) => item,
+        };
+        let left = self
+            .budget
+            .map(|budget| budget.saturating_sub(self.blocked));
+        let waited = Instant::now();
+        let room = self.runtime.block_on(async {
+            match left {
+                Some(left) => time::timeout(left, self.out.reserve()).await.ok(),
+                None => Some(self.out.reserve().await),
+            }
+        });
+        self.blocked += waited.elapsed();
+        self.place(room, item);
+    }
+
+    /// Sends `item` with the room a wait found, `None` if it ran out of time, if the budget has some left.
+    fn place(
+        &self,
+        room: Option<Result<mpsc::Permit<'_, Out>, mpsc::error::SendError<()>>>,
+        item: Out,
+    ) {
+        let within = self.budget.is_none_or(|budget| self.blocked < budget);
+        match room {
+            Some(Err(_)) => self.stop.set(),
+            Some(Ok(permit)) if within => permit.send(item),
+            // Out of time, or room came just as it ran out: nothing more is sent.
+            _ => self.stop.spend(self.blocked),
+        }
+    }
+}
+
+impl Listen for Sink<'_> {
+    fn event(&mut self, event: Event) {
+        self.send(Out::Event(self.choice, event));
+    }
+
+    fn text(&mut self, pick: &Pick) {
+        if self.logprobs {
+            self.send(Out::Text(self.choice, pick.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runtime() -> Runtime {
+        runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    /// A sink of `out` with a budget of `budget`, of which `blocked` is spent.
+    fn sink<'a>(
+        out: &'a mpsc::Sender<Out>,
+        stop: &'a Stop,
+        runtime: &'a Runtime,
+        budget: Duration,
+        blocked: Duration,
+    ) -> Sink<'a> {
+        Sink {
+            out,
+            stop,
+            runtime,
+            budget: Some(budget),
+            blocked,
+            logprobs: false,
+            choice: 0,
+        }
+    }
+
+    fn content(text: &str) -> Out {
+        Out::Event(0, Event::Content(text.into()))
+    }
+
+    #[test]
+    fn room_that_comes_after_the_budget_sends_nothing() {
+        let runtime = runtime();
+        let (out, mut inbox) = mpsc::channel(1);
+        out.try_send(content("held"))
+            .unwrap_or_else(|_| panic!("a full buffer"));
+        let stop = Stop::default();
+        let budget = Duration::from_millis(20);
+        let mut sink = sink(&out, &stop, &runtime, budget, Duration::ZERO);
+        // The reader makes room only after the budget has run out.
+        let reader = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            let mut got = 0;
+            while inbox.blocking_recv().is_some() {
+                got += 1;
+            }
+            got
+        });
+        sink.send(content("late"));
+        let blocked = stop.spent().expect("the budget wasn't spent");
+        assert!(blocked >= budget && stop.is_set());
+        drop(out);
+        assert_eq!(reader.join().unwrap(), 1, "the late item was sent");
+    }
+
+    #[test]
+    fn room_found_as_the_budget_runs_out_sends_nothing() {
+        let runtime = runtime();
+        let (out, mut inbox) = mpsc::channel(1);
+        let stop = Stop::default();
+        let budget = Duration::from_millis(20);
+        let sink = sink(&out, &stop, &runtime, budget, budget);
+        let permit = out.try_reserve().unwrap_or_else(|_| panic!("no room"));
+        sink.place(
+            Some(Ok(permit)),
+            Out::Ended(
+                0,
+                Box::new(Report {
+                    prompt: Vec::new(),
+                    prefix: 0,
+                    reused: 0,
+                    again: 0,
+                    reply: Vec::new(),
+                    reasoning: 0,
+                    chooser: rheon_sample::Chooser::greedy(),
+                    finish: Finish::Stop,
+                    logprobs: Vec::new(),
+                    first: Duration::ZERO,
+                    total: Duration::ZERO,
+                }),
+            ),
+        );
+        assert_eq!(stop.spent(), Some(budget));
+        drop(out);
+        assert!(
+            inbox.try_recv().is_err(),
+            "the end was sent past the budget"
+        );
+    }
 }
