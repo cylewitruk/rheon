@@ -249,10 +249,12 @@ impl Grammar for Calls {
     }
 }
 
-/// The effort a request's thinking settings resolve to, by the authors' table; a conflict is refused.
+/// The effort a request's thinking settings resolve to, by the authors' table; a conflict is refused. `OpenAI`'s `none` is the
+/// authors' `off`.
 fn effort(thinking: Option<bool>, effort: Option<&str>) -> Result<&'static str> {
     let effort = match effort {
         None => None,
+        Some("none") => Some("off"),
         Some(name @ ("xhigh" | "high" | "low" | "off")) => Some(name),
         Some(other) => {
             return Err(Error::Unsupported {

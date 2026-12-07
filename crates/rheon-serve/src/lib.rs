@@ -9,8 +9,13 @@
 mod chat;
 mod engine;
 mod error;
+mod fields;
 mod log;
+mod respond;
+mod responses;
+mod seal;
 mod stamp;
+mod store;
 
 use std::{
     convert::Infallible,
@@ -31,7 +36,7 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::{StreamExt as _, stream};
-use rheon_chat::{Format, prepare};
+use rheon_chat::{Format, Request, prepare};
 use rheon_sample::TokenEngine;
 use serde_json::{Value, json};
 use tokio::{
@@ -46,6 +51,9 @@ pub use stamp::Stamps;
 use chat::{Counts, Delta, Head, Shaping, Whole};
 use engine::{Ended, Job, Out, Outcome, Queue, Refused, Status, Stop};
 use log::Log;
+use seal::Sealer;
+pub use seal::SealingKey;
+use store::Store;
 
 /// How the server serves.
 #[derive(Debug)]
@@ -67,7 +75,11 @@ pub struct Config {
     pub send_budget: Option<Duration>,
     /// Whether each read also saves a point where the generation prefix starts.
     pub mark_prefix: bool,
-    /// How ids and times are made.
+    /// How many Responses are held for `previous_response_id`, the oldest dropped first; none, for 0.
+    pub held: usize,
+    /// The key that seals reasoning in Responses; else one made when the server starts.
+    pub sealing_key: Option<SealingKey>,
+    /// How ids, times and sealing nonces are made.
     pub stamps: Stamps,
     /// Where telemetry goes.
     pub telemetry: Telemetry,
@@ -85,6 +97,8 @@ impl Config {
             buffer: NonZeroUsize::new(64).unwrap_or(NonZeroUsize::MIN),
             send_budget: None,
             mark_prefix: false,
+            held: 256,
+            sealing_key: None,
             stamps: Stamps::Random,
             telemetry: Telemetry::Stderr,
         }
@@ -105,9 +119,17 @@ struct Shared<F: Format> {
     log: Log,
     /// When the server started, as `/v1/models` gives it.
     created: u64,
+    /// Responses held for `previous_response_id`.
+    store: Store,
+    /// What seals reasoning in Responses.
+    sealer: Sealer,
 }
 
 /// The server's routes, with its engine thread started: it makes the engine with `make` and runs requests on it with `format`.
+///
+/// # Panics
+///
+/// If no sealing key is given and the OS has no random source to make one.
 pub fn router<F, E, M>(config: Config, format: F, make: M) -> Router
 where
     F: Format + Send + Sync + 'static,
@@ -130,8 +152,12 @@ where
     let body_limit = config
         .body_limit
         .map_or_else(DefaultBodyLimit::disable, DefaultBodyLimit::max);
+    let sealer = Sealer::new(config.sealing_key, &config.model)
+        .expect("a sealing key from the OS's random source");
     let shared = Arc::new(Shared {
         created: config.stamps.now(),
+        store: Store::new(config.held),
+        sealer,
         config,
         format,
         queue,
@@ -140,6 +166,7 @@ where
     });
     Router::new()
         .route("/v1/chat/completions", post(chat_completions::<F>))
+        .route("/v1/responses", post(respond::create::<F>))
         .route("/v1/models", get(models::<F>))
         .route("/health", get(health::<F>))
         .layer(body_limit)
@@ -301,39 +328,81 @@ where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
 {
-    let body = body.map_err(|rejection| ApiError {
-        status: rejection.status(),
-        ..ApiError::invalid(None, rejection.body_text())
-    })?;
-    let body: Value = serde_json::from_slice(&body)
-        .map_err(|error| ApiError::invalid(None, format!("the body isn't JSON: {error}")))?;
+    let body = json_body(body)?;
     trace.set("unknown", json!(chat::unknown(&body)));
     let parsed = chat::parse(&body, &shared.config)?;
-    let request = &parsed.request;
-    let (choice, parallel) = (&request.tool_choice, request.parallel_tool_calls);
-    if !request.conversation.tools.is_empty() && !shared.format.holds(choice, parallel) {
-        // The field that goes beyond the family: `parallel_tool_calls` if the choice alone is held.
-        let param = if !parallel && shared.format.holds(choice, true) {
-            "parallel_tool_calls"
-        } else {
-            "tool_choice"
-        };
-        return Err(ApiError::unsupported_value(
-            param,
-            format!(
-                "this model's family can't hold the tool choice {choice:?} with parallel_tool_calls {parallel}"
-            ),
-        ));
-    }
+    held(&*shared.format, &parsed.request)?;
     let id = shared.config.stamps.id("chatcmpl-");
     trace.set("id", json!(id));
     trace.set("stream", json!(parsed.stream));
     let created = shared.config.stamps.now();
-    let (n, stream, include_usage) = (parsed.n, parsed.stream, parsed.include_usage);
+    let (stream, include_usage) = (parsed.stream, parsed.include_usage);
     let logprobs = parsed.request.choosing.logprobs.is_some();
+    let queued = enqueue(shared, parsed.request, parsed.n, trace).await?;
+    Ok(Admitted {
+        id,
+        created,
+        logprobs,
+        stream,
+        include_usage,
+        out: queued.out,
+        done: queued.done,
+        stop: queued.stop,
+    })
+}
+
+/// A request body as JSON.
+fn json_body(body: Result<Bytes, BytesRejection>) -> Result<Value, ApiError> {
+    let body = body.map_err(|rejection| ApiError {
+        status: rejection.status(),
+        ..ApiError::invalid(None, rejection.body_text())
+    })?;
+    serde_json::from_slice(&body)
+        .map_err(|error| ApiError::invalid(None, format!("the body isn't JSON: {error}")))
+}
+
+/// Refuses a tool choice the family can't hold, naming the field that goes beyond it: `parallel_tool_calls` if the choice alone
+/// is held.
+fn held<F: Format>(format: &F, request: &Request) -> Result<(), ApiError> {
+    let (choice, parallel) = (&request.tool_choice, request.parallel_tool_calls);
+    if request.conversation.tools.is_empty() || format.holds(choice, parallel) {
+        return Ok(());
+    }
+    let param = if !parallel && format.holds(choice, true) {
+        "parallel_tool_calls"
+    } else {
+        "tool_choice"
+    };
+    Err(ApiError::unsupported_value(
+        param,
+        format!(
+            "this model's family can't hold the tool choice {choice:?} with parallel_tool_calls {parallel}"
+        ),
+    ))
+}
+
+/// A request in the queue: where its choices and outcome come from, and its stop flag.
+struct Queued {
+    out: mpsc::Receiver<Out>,
+    done: oneshot::Receiver<Outcome>,
+    stop: StopOnDrop,
+}
+
+/// Encodes and checks `request` off the async side, then admits `n` choices of it to the queue.
+async fn enqueue<F>(
+    shared: &Shared<F>,
+    request: Request,
+    n: u32,
+    trace: &mut Trace,
+) -> Result<Queued, ApiError>
+where
+    F: Format + Send + Sync + 'static,
+    F::Limits: Send + 'static,
+{
+    let logprobs = request.choosing.logprobs.is_some();
     let prepared = {
         let format = Arc::clone(&shared.format);
-        task::spawn_blocking(move || prepare(&*format, &parsed.request))
+        task::spawn_blocking(move || prepare(&*format, &request))
             .await
             .map_err(|error| ApiError::engine(error.to_string()))??
     };
@@ -361,12 +430,7 @@ where
             Refused::Full => ApiError::busy("the server is busy: its queue is full"),
             Refused::Stopped => ApiError::engine("the engine has stopped"),
         })?;
-    Ok(Admitted {
-        id,
-        created,
-        logprobs,
-        stream,
-        include_usage,
+    Ok(Queued {
         out,
         done,
         stop: StopOnDrop(stop),

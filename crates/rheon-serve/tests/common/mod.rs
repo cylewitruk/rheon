@@ -55,7 +55,12 @@ pub async fn post(server: &Router, body: &Value) -> (StatusCode, String) {
 }
 
 pub async fn post_raw(server: &Router, body: String) -> (StatusCode, String) {
-    let request = Request::post("/v1/chat/completions")
+    post_at(server, "/v1/chat/completions", body).await
+}
+
+/// `body` posted to `path`.
+pub async fn post_at(server: &Router, path: &str, body: String) -> (StatusCode, String) {
+    let request = Request::post(path)
         .header("content-type", "application/json")
         .body(Body::from(body))
         .unwrap();
