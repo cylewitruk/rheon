@@ -92,7 +92,9 @@ impl HeaderLimits {
     ) -> Option<Self> {
         let (none, required, restricted) = match choice {
             ToolChoice::Auto => (false, false, restrict),
+            // An empty set permits no call, as `none` does.
             ToolChoice::None => (true, false, false),
+            ToolChoice::Allowed { names, .. } if names.is_empty() => (true, false, false),
             ToolChoice::Required | ToolChoice::Named(_) => (false, true, true),
             ToolChoice::Allowed { required, .. } => (false, *required, true),
         };
@@ -237,8 +239,14 @@ pub fn opens_reasoning(think: Option<(u32, u32)>, prompt: &[u32]) -> bool {
     })
 }
 
-/// The names a choice permits, of the tools offered: all of them, one, or a set; a name not offered is refused.
+/// The names a choice permits, of the tools offered: all of them, one, or a set; a name not offered is refused, as is a call required
+/// from an empty set.
 pub fn permitted<'a>(choice: &'a ToolChoice, offered: &'a [crate::Tool]) -> Result<Vec<&'a str>> {
+    if matches!(choice, ToolChoice::Allowed { names, required: true } if names.is_empty()) {
+        return Err(Error::Request(
+            "tool_choice requires a call from an empty set of tools".into(),
+        ));
+    }
     let known = |name: &str| offered.iter().any(|tool| tool.name == name);
     let names: Vec<&str> = match choice {
         ToolChoice::Auto | ToolChoice::None | ToolChoice::Required => {

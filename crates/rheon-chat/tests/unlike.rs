@@ -41,6 +41,7 @@ fn tokens(specials: &[&str]) -> Tokens {
 }
 
 /// No limits: these formats take `auto` only.
+#[derive(Clone)]
 struct NoLimits;
 
 impl Limits for NoLimits {

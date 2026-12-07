@@ -58,7 +58,7 @@ impl Glm5 {
 }
 
 /// GLM-5.3-Flash's template arguments for `settings`.
-pub fn args(settings: &Settings) -> Map<String, Value> {
+pub fn args(settings: &Settings) -> rheon_chat::Result<Map<String, Value>> {
     let mut out = Map::new();
     if let Some(effort) = &settings.reasoning_effort {
         out.insert("reasoning_effort".into(), effort.clone().into());
@@ -66,7 +66,7 @@ pub fn args(settings: &Settings) -> Map<String, Value> {
     if let Some(keep) = settings.keep_reasoning {
         out.insert("clear_thinking".into(), (!keep).into());
     }
-    out
+    Ok(out)
 }
 
 impl Format for Glm5 {

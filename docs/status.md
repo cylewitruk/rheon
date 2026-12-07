@@ -3,7 +3,7 @@
 What runs today, the latest numbers, and what is being worked on. The [roadmap](roadmap.md) says what comes next and why; the
 [design](design/overview.md) says how rheon is built. A change that finishes, starts, drops or measures something updates this page.
 
-*Last checked: 2026-12-06.*
+*Last checked: 2026-12-07.*
 
 ## What runs
 
@@ -64,8 +64,9 @@ Sampled by the checkpoint's settings on one host, 4 bits held, 160 tokens: 23.9 
 | [Qwen4](plans/28-qwen4.md) | Runs on its real checkpoint; next: tiled products for prompt speed, and a comparison with llama.cpp |
 | [Qwen3.5 with experts](plans/24-qwen35.md) | Runs made-up on the CPU and Metal; next: the real 35B, and the comparison with MLX on the same files |
 | [CUDA](plans/25-cuda.md) | Written and tested on the CPU's terms; its 87 device tests wait for a GPU |
-| [Text in, text out](plans/29-text.md) | Done (steps 1 to 8); next: [an OpenAI-compatible server](plans/30-server.md) |
-| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [an OpenAI-compatible server](plans/30-server.md) and [agent benchmarks](plans/31-agent-benchmarks.md) |
+| [Text in, text out](plans/29-text.md) | Done (steps 1 to 8) |
+| [An OpenAI-compatible server](plans/30-server.md) | Step 1: Chat Completions whole, models, health, refusals and the queue, on a made-up model; next: streaming |
+| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [agent benchmarks](plans/31-agent-benchmarks.md) |
 
 ## Waiting for decisions
 

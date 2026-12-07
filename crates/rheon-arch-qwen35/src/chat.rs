@@ -52,13 +52,19 @@ impl Qwen35 {
     }
 }
 
-/// Qwen3.5's template arguments for `settings`.
-pub fn args(settings: &Settings) -> Map<String, Value> {
+/// Qwen3.5's template arguments for `settings`; its template has no reasoning effort, so one is refused.
+pub fn args(settings: &Settings) -> rheon_chat::Result<Map<String, Value>> {
+    if settings.reasoning_effort.is_some() {
+        return Err(rheon_chat::Error::Unsupported {
+            field: "reasoning_effort",
+            why: "Qwen3.5's template has no reasoning effort".into(),
+        });
+    }
     let mut out = Map::new();
     if let Some(thinking) = settings.thinking {
         out.insert("enable_thinking".into(), thinking.into());
     }
-    out
+    Ok(out)
 }
 
 impl Format for Qwen35 {
