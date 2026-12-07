@@ -145,19 +145,20 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
 
 ### Migrated: GLM-5.3's experts
 
-Build `e9e28ba`, on the serving host, from its external plain folder to the same disk, `migrate.palette` and `migrate.weights` on,
-default threads: 12,384 experts in 38 shards with the model's other weights and files, 5 min 43 s, peak memory 610 MB; verified
-against the source in full as a model folder in 6 min 4 s (608 MB), the encoding taken from its manifest. The copy takes 156 GiB with
-the other weights, against 163 GiB for the plain contiguous experts alone.
+On the serving host, from its external plain folder to the same disk, `migrate.palette` and `migrate.weights` on, default threads:
+12,384 experts in 38 shards with the model's other weights and files, then verified against the source in full as a model folder,
+the encoding taken from its manifest. Each rank's slots count its own experts, as the store now does.
 
-| | Plain | Paletted |
-| ---- | ----: | ----: |
-| Largest record, bytes | 14,155,776 | 13,107,236 (median 13,031,460) |
-| Slots at 33 GiB (the serving rank) | 2,503 | 2,703 (+8.0%) |
-| Slots at 40 GiB, of the routing rank's 6,665 experts | 3,034 | 3,276 (+8.0%) |
+| | Plain | Paletted, first layout (`e9e28ba`) | Paletted, parts ending on blocks (`71aa080`) |
+| ---- | ----: | ----: | ----: |
+| Migration, verify | | 5 min 43 s, 6 min 4 s | 6 min 28 s, 6 min 6 s (peak memory about 600 MB) |
+| Size on disk, with the other weights | 163 GiB, experts alone | 156 GiB | 157 GiB |
+| Largest record, bytes | 14,155,776 | 13,107,236 | 13,139,968 (802 blocks) |
+| Slots at 33 GiB (the serving rank) | 2,503 | 2,703 | 2,696 (+7.7%) |
+| Slots at 40 GiB, of the routing rank's 6,665 experts | 3,034 | 3,276 | 3,268 (+7.7%) |
+| Expert bytes in tensors that start on a 16 KiB block | 100% | 32% | 96.4% |
 
-The slot counts take each rank's own experts; the engine still sizes slots by the catalog's largest record until the slot sizing
-above lands.
+With the padding every weight and palette starts on a block; only the indices (3.6% of the bytes) start 2 KiB after their palette.
 
 ## Measuring
 
