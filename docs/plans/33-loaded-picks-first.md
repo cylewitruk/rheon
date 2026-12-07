@@ -21,13 +21,14 @@ work on the routing rank with its store calls and the serving rank's request for
 - 57% of the routing rank's decoded requests and 41% of the serving rank's had both kinds of pick: about 14 and 10 a token, with a
   median of 6 and 5 loaded experts, waiting 3.1 and 2.1 ms at the median for the rest.
 - An expert took about 28.5 µs of GPU time on the routing host and 58 µs on the serving host (slopes fitted over whole groups), so
-  the loaded group runs in 0.1 to 0.4 ms, well inside the wait.
+  a median loaded group runs in about 0.17 ms on the routing rank and 0.29 ms on the serving rank, well inside the wait.
 - A model of each layer: each rank's experts end earlier by at most its loaded group's time and at most its wait, and the combine
   starts at the later of the local experts' end and the reply's arrival (from the serving GPU's end plus a calibrated delay). The
   split would save about 4.0 ms a token, about 4% of 95.5. Half the spread of nine unchanged runs is 1.2 ms. The model assumes the
   split's launches and copy cost nothing, and is an estimate for step 4 to test, not a bound.
 
-[Paletted scales and biases](34-paletted-scales.md) attack the same waits with more slots, and are estimated to save a little more.
+[Paletted scales and biases](34-paletted-scales.md) attack the same waits with more slots, and a prototype's estimate puts their saving a little
+higher.
 Running them first is a choice of experiment order; this plan's estimate is made again on top of their outcome before step 1.
 
 ## The change

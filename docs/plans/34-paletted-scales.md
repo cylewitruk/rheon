@@ -18,19 +18,19 @@ diagnostic runs add step 1's command-buffer times.
 ids and 54 of 73 drafts as plan 32's runs. Two diagnostic runs joined each decoded layer's GPU work on the routing rank with its store
 calls and the serving rank's request for it:
 
-| Per token over all 128 tokens, of about 97 ms (diagnostics on) | ms |
+| Per token over all 128 tokens: 102.2–102.7 ms of wall time with diagnostics on (97.1–97.5 over the control's window) | ms |
 | ---- | ---- |
 | The routing rank's GPU idle before local experts that waited for their reads (1,800 of 3,181 decoded layers) | 50.5–50.7 |
 | Its GPU idle before a combine that waited for the serving rank's reply (1,690 layers) | 15.9–16.1 |
 | Its GPU at work (summed command-buffer intervals) | 28.2 |
 
-Reads, not arithmetic, set decode's pace, and mostly the routing rank's own. The control's figure leaves out the first eight tokens;
-the diagnostic figures don't.
+Reads, not arithmetic, set decode's pace, and mostly the routing rank's own. The control's figure leaves out the first eight decode
+rounds; this table's figures don't.
 
 **What more slots would save.** A separate model of the store's slots and its `Faded` rule (not plan 32's replay, which drives the
 real store), run on those recordings at today's slot counts, reproduces their readiness to within 10–18 disagreements a run, of
-78,205 decisions on the routing rank and 67,382 on the serving rank. At the counts a palette makes room for (3,034 → 3,277 on the
-routing rank, 2,503 → 2,704 on the serving rank, from the records' computed sizes), demand picks not ready fell 13.9% on the routing
+78,205 decisions on the routing rank and 67,382 on the serving rank. At the counts a prototype encoding made room for (3,034 → 3,277 on
+the routing rank, 2,503 → 2,704 on the serving rank; this plan's encoding gives 3,276 and at most 2,703), demand picks not ready fell 13.9% on the routing
 rank, and demand reads 11.3% on the serving rank.
 
 **What the palette costs the GPU.** The production `fused_picked` fast path, against a copy of it that reads scales and biases
@@ -52,7 +52,8 @@ expert's second row, whose weights are then cached, pays for the lookup again.
 the measured lookups; the combine starts at the later of the two, the reply's arrival taken from the serving GPU's end plus a delay
 calibrated on layers that waited for it (its p10 to p90 within 0.09 ms). Decode would take 4.2–4.3 ms a token less (4.5–4.6 from the slots
 alone). With no slack assumed where the combine didn't wait for the reply, 0.7–0.8. Left out, both in the palette's favour: records
-8% smaller to read, and fewer reads in the queue. These are estimates; step 6 measures.
+8% smaller to read, and fewer reads in the queue. This is a prototype's estimate (its slot counts, one more than this plan's
+encoding allows on each rank, and its three-byte lookup); step 6 measures.
 
 **What it stores.** Over all 37,152 expert projections: 79% have 9-bit indices, 21% 8-bit, a few 7, 10 or 11. Scales and biases take
 19.5 GB as they are and 5.4 GB as palettes and indices; the experts 175.3 GB and 161.2 GB. A palette is exact by construction, each
@@ -65,8 +66,10 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
   indices, one per group, row-major, `width` bits each, low bits first, and 4 bytes of padding.
   - **Every index addresses an entry.** The palette always has `2^width` entries: the projection's distinct pairs, sorted by their
     bits, then the last of them repeated. So a corrupt index reads a wrong pair, never outside the palette, with no check in the
-    kernel. `width` is at most 24, so that any index is in the 4 bytes read from the byte it starts in; the writer palettes a matrix
-    only where that is smaller than its scales and biases, which holds far below 24 bits.
+    kernel. `width` is at most 24, so that any index is in the 4 bytes read from the byte it starts in.
+  - **One encoding per copy.** A paletted copy palettes every quantized matrix of every routed expert it holds; one that would need
+    more than 24 bits fails the migration, naming it (GLM-5.3's need at most 11). So a rank's experts, and every launch, are all
+    paletted or all plain, and a palette of one (width 0) is never confused with a plain matrix.
   - **Its parts follow from the layout.** `parts(rows, cols)` gives the weight, the palette `[2^width, 2]` and the indices
     `[⌈rows × groups × width / 8⌉ + 4]`, so the catalog checks a header's shapes exactly; the format reads a matrix as `Paletted`
     when its tensors are the weight, a `palette` and an `indices`, and the width follows from the palette's length.
@@ -76,8 +79,9 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
   mismatch fails the migration.
 - **Records differ in size.** Experts of one layer may have different widths; the catalog already allows that. A rank's slots are as
   large as the largest record it reads (today the catalog's largest: on the routing rank that includes the serving rank's experts,
-  which it never reads, so a plain record there would undo a paletted rank's room). The slot count and each slot's allocation both
-  come from the experts this rank's sources hold. Widths up to 11 bits cost the largest record under 1% over the median one.
+  which it never reads, so a plain record there would undo a paletted rank's room). The capacity is computed once, from the opened
+  reader's largest locally held record (none held: no slots), and everything else that needs it, such as Qwen's preload and the
+  run's report, takes the constructed store's count. Widths up to 11 bits cost the largest record under 1% over the median one.
 - **The CPU's arithmetic** reads each group's scale and bias through the palette and is otherwise `Quantized`'s, for each
   arithmetic it supports with these scales (`Rounded` needs `bf16` scales and activations, as today).
 
@@ -89,13 +93,15 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
   layouts come from them, apart from the source's. The manifest's codec stays `none`: a slot holds the copy's bytes as they are. Its
   layout version is 2, and records that experts are paletted; version 1 copies stay readable, and a reader that knows only version 1
   refuses a version 2. Other weights, shared experts included, are copied as they are.
-- **Verify** opens the source with its own catalog and the copy with the copy's, and compares each paletted record with the one the
-  writer would make from the source: canonical bytes, padding included. With checksums, they are over the paletted records. `of`
+- **Verify** regenerates the expected paletted layouts from the source's catalog and the copy's selected experts, checks the copy's
+  headers against them, and compares each record with the one the writer would make from the source: canonical bytes, padding
+  included. So a subset copy, which can't build a catalog of its own, verifies too. With checksums, they are over the paletted records. `of`
   compares origins as before. A copy of a paletted copy keeps its palettes; a subset copy and a whole model folder (`weights`) work as
   in plan 32.
-- **One catalog per rank, from its model folder.** As today, a rank's catalog comes from its model folder, so a rank that reads
-  paletted experts has a paletted migration (with `weights`) as its model folder, and any `store.sources` are paletted copies agreeing
-  with it (`of` and opening against the catalog, unchanged). The routing rank's folder holds its own experts; it asks the serving
+- **One catalog per rank, from where its preset takes it today.** For GLM-5, the model folder: a rank that reads paletted experts
+  has a paletted migration (with `weights`) as its model folder, and any `store.sources` are paletted copies agreeing with it (`of`
+  and opening against the catalog, unchanged). For Qwen, whose catalog comes from its separate expert folder (and which refuses
+  migrating with `weights`), that folder is the paletted copy. The routing rank's folder holds its own experts; it asks the serving
   rank to describe the rest (`described`), and never reads or runs them.
 - **Ranks choose apart.** The agreement between ranks covers the model's config and the shared settings, not record layouts, so one
   rank may read paletted copies and another plain ones; step 5 tests both ways.
@@ -105,7 +111,8 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
 - **Metal, fused arithmetic.** `fused_tile`'s two paths take scales and biases through a source that is either the two arrays or a
   palette and indices; `fused_rows`, `fused_picked` (one lane, and four for full groups of rows) and `fused_routed` (one lane) all go
   through it, so prompts, drafts and decode alike: GLM-5's native profile runs its routed experts fused. The picked and routed
-  launches' address tables carry each matrix's palette, indices and width, so one launch mixes widths. The rest of the kernel, and the
+  launches' address tables carry each matrix's palette, indices and width (the routed table five fields an expert instead of
+  three), so one launch mixes widths. The rest of the kernel, and the
   order of every addition, are unchanged.
 - **Where nothing reads a palette** (`Stored` and `Rounded` on Metal, which dispatch apart, and CUDA), a rank that would run a
   paletted expert through it fails when it is built, naming the matrix and the arithmetic: each rank checks each projection it can run,
@@ -121,7 +128,7 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
 | 1 | Command-buffer times for diagnostics | `RHEON_GPU_TIMES` names a file; every command buffer's commit time, GPU start and end, waits and launches go to it, one line each, written by a thread of its own. A recording notes its wall clock when it begins, so the two join. Off unless set; with it off, nothing is noted. Plan 33's step 3 uses it too |
 | 2 | `Paletted`, and the CPU's arithmetic | Packing and unpacking at widths 0 to 24: a palette of one, indices that straddle bytes, the last group against the padding, a corrupt index (a wrong pair, in bounds), `rows` of ranges that start mid-byte. For each arithmetic the CPU supports with the matrix's scales, a paletted matrix's outputs bitwise equal the same matrix as `Quantized`, in `f32` and `bf16`, one and several rows, through both the host-tensor and the record loaders |
 | 3 | The migration and verify | A paletted copy round-trips through rheon's reader and an independent safetensors reader, opens, verifies, and fails verify for a changed index, palette entry, padding or weight; a version 1 copy still opens and a version-1-only reader refuses version 2; a subset copy, a copy of a copy, with checksums and without, and a whole model folder. On hardware: GLM-5.3's experts migrated and verified, and each rank's largest record and slot counts at its budget reported |
-| 4 | Metal's fused kernels | Every path of `fused_tile` (fast and not; rows, picked with 1 and 4 lanes, routed; widths 0 to 24; mixed widths in one launch): bitwise equal to `Quantized`. Then every routed expert of GLM-5.3, each projection on fixed rows of one and two, plain against paletted, through production dispatch, on both hosts: bytes compared, counted and reported. A paletted expert on `Stored`, `Rounded` and CUDA fails the build of the rank that would run it |
+| 4 | Metal's fused kernels | Every path of `fused_tile` (fast and not; rows, picked with 1 and 4 lanes, routed; widths 0 to 24; mixed widths in one launch; a copy whose widest matrix needs 25 bits refused): bitwise equal to `Quantized`. Then every routed expert of GLM-5.3, each projection on fixed rows of one and two, plain against paletted, through production dispatch, on both hosts: bytes compared, counted and reported. A paletted expert on `Stored`, `Rounded` and CUDA fails the build of the rank that would run it |
 | 5 | A made-up GLM-5 on 2 and 3 emulated ranks with uneven budgets | Paletted copies on some ranks and not others, and on all: logits bitwise equal to plain copies at every step, drafts and rejected checks included; each rank's slot size from its own records |
 | 6 | Measured on two hosts | See below |
 
@@ -137,10 +144,10 @@ says. One build; three arms on both ranks:
 | C | Paletted copies | Today's budgets | C against B: the room. C against A: what a user sees |
 
 - **An exact slot count.** `store.gib` takes whole GiB, which can't hit A's counts with paletted records, so `store.slots`, absent
-  unless set, gives the count instead, for measurements like this one.
+  unless set, replaces the count `gib` gives (with `gib` still required), for measurements like this one.
 - **Timed:** six blocks of three runs, one block in each order of the arms; each run with both processes restarted and the serving
   rank's file cache purged, as today. Ms a token after the first eight, prompt time, and the same token ids in every run. For each
-  pair of arms, the six within-block differences, their mean and 95% interval. A block that ran beside another job is named.
+  pair of arms, the six within-block differences, their mean and 95% interval (Student's t, five degrees of freedom). A block that ran beside another job is named.
 - **Where it went:** a diagnostic run of each arm with step 1's times and store recordings on both ranks: the waits before local
   experts and before the reply, per token over all 128 tokens, as in the measurements above; demand misses per rank, and reads and
   bytes per disk.
@@ -149,14 +156,14 @@ says. One build; three arms on both ranks:
 - **Room:** each rank's slots, largest record and allocated bytes, per arm.
 
 **Deciding.** C wins on this workload if the 95% interval of its six differences from A lies below zero, with the same tokens, and
-prompt time's interval excludes a loss of more than 1%. Otherwise the result is inconclusive or a loss. A win here is then checked on
-the mixed prompts (A against C, alternating, the same rule over the set's paired differences) before the preset's copies become
+the interval of prompt time's paired relative changes excludes a loss of more than 1%. Otherwise the result is inconclusive or a loss. A win here is then checked on
+the mixed prompts (A against C, alternating, the same rule over the set's paired relative changes) before the preset's copies become
 paletted, by a migration the preset documents. The numbers go into [experts](../design/experts.md#why-measured) either way.
 
 ## Not in this plan
 
-- **An expert's two rows in one lane group** of the fused kernel, which would pay the lookup once for both rows of a check. The
-  rows' kernels use one lane each today, paletted or not; worth measuring after step 6.
+- **An expert's two rows in one lane group** of the fused kernel, which would pay the lookup once for both rows of a check. A two-row check's rows use one lane each today, paletted or not (four lanes only for full groups of four); worth
+  measuring after step 6.
 - **Paletted dense weights,** the shared experts' among them: they are read once and stay resident; room for experts is what pays.
 - **Compression that a read has to undo,** such as a general-purpose codec: plan 32's manifest leaves room for it, unmeasured.
 - **Running loaded picks first** ([plan 33](33-loaded-picks-first.md)) attacks the same waits; it is measured again on top of this
