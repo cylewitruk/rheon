@@ -1,5 +1,5 @@
 //! A Rust `OpenAI` client, `async-openai`, against the server over a socket: it reads the whole reply and a streamed one, the model
-//! list, and a refusal and a failure mid-stream as errors.
+//! list, and a refusal and a failure mid-stream as errors; it makes a call, sends its result back and reads the answer.
 
 use std::time::Duration;
 
@@ -8,12 +8,17 @@ use async_openai::{
     config::OpenAIConfig,
     error::OpenAIError,
     types::chat::{
-        ChatCompletionRequestUserMessageArgs, CreateChatCompletionRequestArgs, FinishReason,
+        ChatCompletionMessageToolCalls, ChatCompletionNamedToolChoice,
+        ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestToolMessageArgs,
+        ChatCompletionRequestUserMessageArgs, ChatCompletionTool, ChatCompletionToolChoiceOption,
+        ChatCompletionTools, CreateChatCompletionRequestArgs, FinishReason, FunctionName,
+        FunctionObjectArgs, ToolChoiceOptions,
     },
 };
 use futures_util::StreamExt as _;
 use rheon_chat::made::{Made, Scripted, script};
 use rheon_serve::{Config, router};
+use serde_json::json;
 use tokio::net::TcpListener;
 
 /// The longest any call may take.
@@ -133,4 +138,95 @@ async fn the_client_reads_a_streamed_reply_and_raises_a_failure_in_it() {
         }
     }
     assert!(raised.is_some(), "the failure wasn't raised");
+}
+
+/// A function tool named `name`.
+fn tool(name: &str) -> ChatCompletionTools {
+    ChatCompletionTools::Function(ChatCompletionTool {
+        function: FunctionObjectArgs::default()
+            .name(name)
+            .parameters(json!({"type": "object"}))
+            .build()
+            .unwrap(),
+    })
+}
+
+#[tokio::test]
+async fn the_client_makes_a_call_sends_its_result_and_reads_the_answer() {
+    let client = serving("</think><call>find q=1</call><end></think>It is found.<end>").await;
+    let mut ask = request("made");
+    ask.tools = Some(vec![tool("find"), tool("finder")]);
+    ask.tool_choice = Some(ChatCompletionToolChoiceOption::Mode(
+        ToolChoiceOptions::Required,
+    ));
+    let reply = tokio::time::timeout(WAIT, client.chat().create(ask.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    let choice = &reply.choices[0];
+    assert_eq!(choice.finish_reason, Some(FinishReason::ToolCalls));
+    let calls = choice.message.tool_calls.clone().unwrap();
+    let ChatCompletionMessageToolCalls::Function(call) = &calls[0] else {
+        panic!("not a function call: {calls:?}");
+    };
+    assert_eq!(
+        (
+            call.function.name.as_str(),
+            call.function.arguments.as_str()
+        ),
+        ("find", "{\"q\": 1}")
+    );
+    // The call goes back with its result, under its id; the model answers.
+    let assistant = ChatCompletionRequestAssistantMessageArgs::default()
+        .tool_calls(calls.clone())
+        .build()
+        .unwrap();
+    let result = ChatCompletionRequestToolMessageArgs::default()
+        .tool_call_id(call.id.clone())
+        .content("found")
+        .build()
+        .unwrap();
+    ask.messages.extend([assistant.into(), result.into()]);
+    ask.tool_choice = None;
+    let reply = tokio::time::timeout(WAIT, client.chat().create(ask))
+        .await
+        .unwrap()
+        .unwrap();
+    let choice = &reply.choices[0];
+    assert_eq!(choice.message.content.as_deref(), Some("It is found."));
+    assert_eq!(choice.finish_reason, Some(FinishReason::Stop));
+}
+
+#[tokio::test]
+async fn the_client_reads_a_streamed_call_to_a_named_function() {
+    let client = serving("</think><call>finder q=1</call><end>").await;
+    let mut ask = request("made");
+    ask.stream = Some(true);
+    ask.tools = Some(vec![tool("find"), tool("finder")]);
+    ask.tool_choice = Some(ChatCompletionToolChoiceOption::Function(
+        ChatCompletionNamedToolChoice {
+            function: FunctionName {
+                name: "finder".to_owned(),
+            },
+        },
+    ));
+    let mut stream = client.chat().create_stream(ask).await.unwrap();
+    let (mut name, mut arguments, mut id, mut finish) = (String::new(), String::new(), None, None);
+    while let Some(chunk) = tokio::time::timeout(WAIT, stream.next()).await.unwrap() {
+        for choice in chunk.unwrap().choices {
+            for call in choice.delta.tool_calls.into_iter().flatten() {
+                id = call.id.or(id);
+                if let Some(function) = call.function {
+                    name.push_str(function.name.as_deref().unwrap_or_default());
+                    arguments.push_str(function.arguments.as_deref().unwrap_or_default());
+                }
+            }
+            finish = choice.finish_reason.or(finish);
+        }
+    }
+    assert_eq!(
+        (name.as_str(), arguments.as_str(), finish),
+        ("finder", "{\"q\": 1}", Some(FinishReason::ToolCalls))
+    );
+    assert!(id.is_some_and(|id| !id.is_empty()));
 }

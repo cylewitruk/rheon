@@ -181,7 +181,7 @@ impl Format for Made {
 /// if allowed, or an allowed set's first id; else a call's or reasoning's closer, or a space. It records every limit it was given
 /// for a pick it made. Its log probabilities are made up: the `k`th pick's is `-k / 4`, and its top alternatives are the pick and the
 /// ids after it, each 1 less likely than the one before, the last negative infinity. It reads a prompt in chunks, stopping between
-/// them when asked, and may wait for word before each. It may fail after some picks.
+/// them when asked, and may wait for word before each. It may fail after some picks, and may tell what each prompt it reads is.
 pub struct Scripted {
     script: Vec<u32>,
     at: usize,
@@ -192,6 +192,7 @@ pub struct Scripted {
     gate: Option<mpsc::Receiver<()>>,
     /// How many more picks it decodes before it fails.
     failing: Option<usize>,
+    prompts: Option<mpsc::Sender<Vec<u32>>>,
 }
 
 impl Scripted {
@@ -205,7 +206,15 @@ impl Scripted {
             chunk: usize::MAX,
             gate: None,
             failing: None,
+            prompts: None,
         }
+    }
+
+    /// Sends each prompt it reads to `prompts`.
+    #[must_use]
+    pub fn telling(mut self, prompts: mpsc::Sender<Vec<u32>>) -> Self {
+        self.prompts = Some(prompts);
+        self
     }
 
     /// Fails to decode after `picks` picks.
@@ -285,6 +294,9 @@ impl TokenEngine for Scripted {
         limit: &Limit,
         how: Reading<'_>,
     ) -> EngineResult<Read> {
+        if let Some(prompts) = &self.prompts {
+            let _ = prompts.send(ids.to_vec());
+        }
         let mut read = 0;
         for chunk in ids.chunks(self.chunk) {
             if let Some(gate) = &self.gate {
