@@ -2135,6 +2135,7 @@ version = "0.1.0"
 dependencies = [
  "async-openai",
  "axum",
+ "futures-util",
  "rheon-chat",
  "rheon-core",
  "rheon-sample",

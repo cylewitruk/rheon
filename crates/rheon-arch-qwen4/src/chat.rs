@@ -157,6 +157,10 @@ impl Format for Qwen4 {
         &self.defaults
     }
 
+    fn bytes(&self, id: u32) -> &[u8] {
+        self.tokens.bytes(id)
+    }
+
     fn reply<'a>(&'a self, encoded: &Encoded, tools: &'a [Tool]) -> Result<Self::Reader<'a>> {
         // The authors' parser keeps text as it is.
         let trim = Trim {

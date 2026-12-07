@@ -12,6 +12,7 @@ use axum::{
     body::{self, Body},
     http::{Request, StatusCode},
 };
+use futures_util::StreamExt as _;
 use rheon_chat::{
     Conversation, Format as _, Settings,
     made::{Made, Scripted, script},
@@ -381,6 +382,36 @@ const REFUSALS: &[Refusal] = &[
         change: |r| r["stream_options"] = json!({"include_usage": true}),
         status: StatusCode::BAD_REQUEST,
         param: Some("stream_options"),
+        code: None,
+    },
+    Refusal {
+        what: "stream options that aren't an object",
+        change: |r| {
+            r["stream"] = json!(true);
+            r["stream_options"] = json!(true);
+        },
+        status: StatusCode::BAD_REQUEST,
+        param: Some("stream_options"),
+        code: None,
+    },
+    Refusal {
+        what: "a usage flag that isn't a boolean",
+        change: |r| {
+            r["stream"] = json!(true);
+            r["stream_options"] = json!({"include_usage": "yes"});
+        },
+        status: StatusCode::BAD_REQUEST,
+        param: Some("stream_options.include_usage"),
+        code: None,
+    },
+    Refusal {
+        what: "more alternatives than the reference allows",
+        change: |r| {
+            r["logprobs"] = json!(true);
+            r["top_logprobs"] = json!(21);
+        },
+        status: StatusCode::BAD_REQUEST,
+        param: Some("top_logprobs"),
         code: None,
     },
     Refusal {
@@ -831,4 +862,453 @@ async fn models_lists_the_served_model_and_health_turns_ready() {
         serde_json::from_str::<Value>(&body).unwrap()["model"],
         "made"
     );
+}
+
+// ---- Streaming, log probabilities, back-pressure and cancellation ------------------------------------------------------------
+
+/// The data of each event of a streamed reply, comment lines skipped.
+fn events_of(body: &str) -> Vec<String> {
+    body.split("\n\n")
+        .filter_map(|event| {
+            let data: Vec<&str> = event
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .collect();
+            (!data.is_empty()).then(|| data.join("\n"))
+        })
+        .collect()
+}
+
+/// `request`, streamed, ending with usage.
+fn streamed(request: &Value) -> Value {
+    let mut request = request.clone();
+    request["stream"] = json!(true);
+    request["stream_options"] = json!({"include_usage": true});
+    request
+}
+
+/// A streamed reply's chunks joined per choice into the whole reply's choices, and its usage.
+fn assembled(events: &[String]) -> (Vec<Value>, Value) {
+    assert_eq!(
+        events.last().map(String::as_str),
+        Some("[DONE]"),
+        "{events:?}"
+    );
+    let mut choices: Vec<Value> = Vec::new();
+    let mut usage = Value::Null;
+    for data in &events[..events.len() - 1] {
+        let chunk: Value = serde_json::from_str(data).unwrap();
+        let Some(choice) = chunk["choices"]
+            .as_array()
+            .and_then(|choices| choices.first())
+        else {
+            usage = chunk["usage"].clone();
+            continue;
+        };
+        let index = usize::try_from(choice["index"].as_u64().unwrap()).unwrap();
+        if choices.len() <= index {
+            choices.push(json!({
+                "index": index,
+                "message": {"role": "assistant", "content": null, "refusal": null, "reasoning_content": null},
+                "logprobs": null,
+                "finish_reason": null,
+            }));
+        }
+        let whole = &mut choices[index];
+        let delta = &choice["delta"];
+        for key in ["content", "reasoning_content"] {
+            if let Some(more) = delta[key].as_str() {
+                let text = whole["message"][key]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+                    + more;
+                whole["message"][key] = json!(text);
+            }
+        }
+        for call in delta["tool_calls"].as_array().into_iter().flatten() {
+            let mut call = call.clone();
+            call.as_object_mut().unwrap().remove("index");
+            let calls = whole["message"]
+                .as_object_mut()
+                .unwrap()
+                .entry("tool_calls")
+                .or_insert_with(|| json!([]));
+            calls.as_array_mut().unwrap().push(call);
+        }
+        if let Some(entries) = choice["logprobs"]["content"].as_array() {
+            if whole["logprobs"].is_null() {
+                whole["logprobs"] = json!({"content": [], "refusal": null});
+            }
+            (whole["logprobs"]["content"].as_array_mut().unwrap()).extend(entries.iter().cloned());
+        }
+        if !choice["finish_reason"].is_null() {
+            whole["finish_reason"] = choice["finish_reason"].clone();
+        }
+    }
+    (choices, usage)
+}
+
+#[tokio::test]
+async fn a_streamed_reply_is_the_published_chunks_byte_for_byte() {
+    let server = serving("why</think>Hi<end>", config());
+    let (status, body) = post(&server, &streamed(&asking(&hi()))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let chunk = |delta: Value, finish: Value| {
+        json!({
+            "id": "chatcmpl-0",
+            "object": "chat.completion.chunk",
+            "created": CREATED,
+            "model": "made",
+            "choices": [{"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish}],
+            "usage": null,
+        })
+        .to_string()
+    };
+    let mut want = vec![chunk(json!({"role": "assistant"}), Value::Null)];
+    want.extend(["w", "h", "y"].map(|text| chunk(json!({"reasoning_content": text}), Value::Null)));
+    want.extend(["H", "i"].map(|text| chunk(json!({"content": text}), Value::Null)));
+    want.push(chunk(json!({}), json!("stop")));
+    want.push(
+        json!({
+            "id": "chatcmpl-0",
+            "object": "chat.completion.chunk",
+            "created": CREATED,
+            "model": "made",
+            "choices": [],
+            "usage": usage(prompt_len(&hi(), &[]), 3 + 1 + 2 + 1, 4),
+        })
+        .to_string(),
+    );
+    want.push("[DONE]".to_owned());
+    assert_eq!(events_of(&body), want);
+}
+
+/// A request with `tools` offered.
+fn with_tools(mut request: Value) -> Value {
+    request["tools"] = Value::Array(tools());
+    request
+}
+
+#[tokio::test]
+async fn streamed_chunks_join_to_the_whole_reply() {
+    let mut several = asking(&hi());
+    several["n"] = json!(2);
+    several["logprobs"] = json!(true);
+    several["top_logprobs"] = json!(2);
+    let mut cut = with_tools(asking(&hi()));
+    cut["max_completion_tokens"] = json!(10);
+    let mut scored = asking(&hi());
+    scored["logprobs"] = json!(true);
+    scored["top_logprobs"] = json!(2);
+    let cases = [
+        (
+            "why</think>Hello.<end>",
+            asking(&hi()),
+            json!(["Hello."]),
+            Value::Null,
+        ),
+        (
+            "</think><call>find q=1</call><end>",
+            with_tools(asking(&hi())),
+            json!([null]),
+            json!(["find"]),
+        ),
+        (
+            "</think>a<call>find q=1</call>b<call>find q=2</call><end>",
+            with_tools(asking(&hi())),
+            json!(["ab"]),
+            json!(["find", "find"]),
+        ),
+        (
+            "</think>see <call>find q=1</call><end>",
+            cut,
+            json!(["see <call>find"]),
+            Value::Null,
+        ),
+        (
+            "</think>a<end></think>bc<end>",
+            several,
+            json!(["a", "bc"]),
+            Value::Null,
+        ),
+        ("why</think>hi<end>", scored, json!(["hi"]), Value::Null),
+    ];
+    for (text, request, content, calls) in cases {
+        // Two servers in the same state: one answers whole, the other streams.
+        let (status, whole) = post(&serving(text, config()), &request).await;
+        assert_eq!(status, StatusCode::OK, "{whole}");
+        let whole: Value = serde_json::from_str(&whole).unwrap();
+        let (status, body) = post(&serving(text, config()), &streamed(&request)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (choices, usage) = assembled(&events_of(&body));
+        assert_eq!(Value::Array(choices), whole["choices"], "{text}");
+        assert_eq!(usage, whole["usage"], "{text}");
+        // And each against what the script says.
+        let contents: Vec<&Value> = (whole["choices"].as_array().into_iter().flatten())
+            .map(|choice| &choice["message"]["content"])
+            .collect();
+        assert_eq!(json!(contents), content, "{text}");
+        let message = &whole["choices"][0]["message"];
+        let names: Vec<&Value> = (message["tool_calls"].as_array().into_iter().flatten())
+            .map(|call| &call["function"]["name"])
+            .collect();
+        assert_eq!(
+            json!(names),
+            if calls.is_null() { json!([]) } else { calls },
+            "{text}"
+        );
+    }
+}
+
+/// A log probability entry of `token` at `logprob`, with its alternatives: the token at `logprob`, then the next at negative
+/// infinity, as the scripted engine makes them.
+fn entry(token: u8, logprob: f64) -> Value {
+    let likely = |token: u8, logprob: f64| json!({"token": char::from(token).to_string(), "bytes": [token], "logprob": logprob});
+    let mut entry = likely(token, logprob);
+    entry["top_logprobs"] = json!([likely(token, logprob), likely(token + 1, -9999.0)]);
+    entry
+}
+
+#[tokio::test]
+async fn log_probabilities_are_those_of_visible_text_ids() {
+    let scored = |mut request: Value| {
+        request["logprobs"] = json!(true);
+        request["top_logprobs"] = json!(2);
+        request
+    };
+    // `w h y </think> h i <end>`: the `k`th pick's log probability is `-k / 4`; only `h` and `i` are visible text.
+    let (status, body) = post(
+        &serving("why</think>hi<end>", config()),
+        &scored(asking(&hi())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        reply["choices"][0]["logprobs"],
+        json!({"content": [entry(b'h', -1.0), entry(b'i', -1.25)], "refusal": null})
+    );
+    // Two choices, each with its own: `</think> a <end>`, then `</think> b c <end>`.
+    let mut several = scored(asking(&hi()));
+    several["n"] = json!(2);
+    let (status, body) = post(
+        &serving("</think>a<end></think>bc<end>", config()),
+        &several,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    let entries: Vec<&Value> = (0..2)
+        .map(|i| &reply["choices"][i]["logprobs"]["content"])
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            &json!([entry(b'a', -0.25)]),
+            &json!([entry(b'b', -1.0), entry(b'c', -1.25)])
+        ]
+    );
+    // Two ids spelling a stop string at the start: no text, and their two entries.
+    let mut stopped = scored(asking(&hi()));
+    stopped["stop"] = json!(["ab"]);
+    let (status, body) = post(&serving("</think>ab<end>", config()), &stopped).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "");
+    assert_eq!(
+        reply["choices"][0]["logprobs"]["content"],
+        json!([entry(b'a', -0.25), entry(b'b', -0.5)])
+    );
+    // An unfinished call's text is shown; its ids are markup, with no entries.
+    let mut cut = scored(with_tools(asking(&hi())));
+    cut["max_completion_tokens"] = json!(9);
+    let (status, body) = post(
+        &serving("</think><call>find q=1</call><end>", config()),
+        &cut,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "<call>find q=");
+    assert_eq!(reply["choices"][0]["logprobs"]["content"], json!([]));
+}
+
+#[tokio::test]
+async fn an_engine_failure_mid_stream_is_an_error_event_with_no_done() {
+    let (config, lines) = traced();
+    let text = script("</think>abcdef<end>");
+    let server = router(config, Made::new(), move || {
+        Ok(Scripted::new(text).failing_after(3))
+    });
+    let (status, body) = post(&server, &streamed(&asking(&hi()))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let events = events_of(&body);
+    let last: Value = serde_json::from_str(events.last().unwrap()).unwrap();
+    assert_eq!(last["error"]["type"], "server_error", "{events:?}");
+    assert!(!events.iter().any(|event| event == "[DONE]"), "{events:?}");
+    // What was made before it was sent.
+    assert_eq!(
+        serde_json::from_str::<Value>(&events[2]).unwrap()["choices"][0]["delta"],
+        json!({"content": "b"})
+    );
+    let line = lines.recv_timeout(WAIT).unwrap();
+    assert_eq!(line["status"], 500, "{line}");
+}
+
+/// A server whose replies wait in a buffer of `buffer` chunks, with `budget` to wait for room, whose model writes many `x`s.
+fn buffered(buffer: usize, budget: Option<Duration>) -> (Router, mpsc::Receiver<Value>) {
+    let (config, lines) = traced();
+    let config = Config {
+        buffer: NonZeroUsize::new(buffer).unwrap(),
+        send_budget: budget,
+        ..config
+    };
+    let text = format!("</think>{}<end></think>ok<end>", "x".repeat(40));
+    (serving(&text, config), lines)
+}
+
+/// A streamed reply's body, opened.
+async fn open(server: &Router, body: &Value) -> axum::body::BodyDataStream {
+    let request = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = tokio::time::timeout(WAIT, server.clone().oneshot(request))
+        .await
+        .expect("a request that didn't end")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().into_data_stream()
+}
+
+/// The rest of a streamed body, as text.
+async fn rest(mut body: axum::body::BodyDataStream) -> String {
+    let mut text = String::new();
+    while let Some(frame) = tokio::time::timeout(WAIT, body.next())
+        .await
+        .expect("a stream that didn't end")
+    {
+        text.push_str(std::str::from_utf8(&frame.unwrap()).unwrap());
+    }
+    text
+}
+
+#[tokio::test]
+async fn a_one_chunk_buffer_loses_nothing_to_a_slow_reader() {
+    let (server, _lines) = buffered(1, None);
+    let mut body = open(&server, &streamed(&asking(&hi()))).await;
+    let mut text = String::new();
+    while let Some(frame) = tokio::time::timeout(WAIT, body.next()).await.unwrap() {
+        text.push_str(std::str::from_utf8(&frame.unwrap()).unwrap());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let (fast, _lines) = buffered(64, None);
+    let (status, whole) = post(&fast, &streamed(&asking(&hi()))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(events_of(&text), events_of(&whole));
+}
+
+#[tokio::test]
+async fn a_reader_behind_past_the_send_budget_is_cancelled_and_the_next_request_served() {
+    let (server, lines) = buffered(1, Some(Duration::from_millis(50)));
+    let mut body = open(&server, &streamed(&asking(&hi()))).await;
+    body.next().await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let events = events_of(&rest(body).await);
+    let last: Value = serde_json::from_str(events.last().unwrap()).unwrap();
+    assert_eq!(last["error"]["code"], "send_budget", "{events:?}");
+    assert!(!events.iter().any(|event| event == "[DONE]"), "{events:?}");
+    let line = lines.recv_timeout(WAIT).unwrap();
+    assert_eq!(line["status"], 503, "{line}");
+    assert!(line["blocked_s"].as_f64().unwrap() >= 0.05, "{line}");
+    // The engine took the next request.
+    let (status, body) = post(&server, &asking(&hi())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
+async fn the_send_budget_counts_every_wait_of_a_request() {
+    let (server, lines) = buffered(1, Some(Duration::from_millis(100)));
+    let mut body = open(&server, &streamed(&asking(&hi()))).await;
+    let next = tokio::spawn({
+        let server = server.clone();
+        async move { post(&server, &asking(&hi())).await }
+    });
+    // A reader that never waits as long as the budget, but often: the waits add up past it, and the queued request is served while
+    // this one is still being read.
+    let deadline = Instant::now() + WAIT;
+    while !next.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "the queued request was never served"
+        );
+        body.next().await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let (status, reply) = next.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    // Dropped unread, its line still says the engine spent its budget.
+    drop(body);
+    let mut lines: Vec<Value> = (0..2).map(|_| lines.recv_timeout(WAIT).unwrap()).collect();
+    lines.sort_by_key(|line| line["id"].as_str().map(str::to_owned));
+    assert_eq!(
+        (&lines[0]["status"], &lines[0]["error"]["code"]),
+        (&json!(503), &json!("send_budget")),
+        "{lines:?}"
+    );
+    assert!(lines[0]["blocked_s"].as_f64().unwrap() >= 0.1, "{lines:?}");
+    assert_eq!(lines[1]["status"], 200, "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_client_gone_while_decoding_cancels_its_reply() {
+    let (server, lines) = buffered(1, None);
+    let mut body = open(&server, &streamed(&asking(&hi()))).await;
+    body.next().await.unwrap().unwrap();
+    body.next().await.unwrap().unwrap();
+    drop(body);
+    let line = lines.recv_timeout(WAIT).unwrap();
+    assert_eq!(line["status"], "cancelled", "{line}");
+    // The engine stops the reply and takes the next request, which goes on where the cut reply stopped: the rest of its `x`s,
+    // read as reasoning as a reply starts there, not the script's second reply.
+    let (status, body) = post(&server, &asking(&hi())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    let message = &reply["choices"][0]["message"];
+    assert!(
+        message["reasoning_content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with('x'))
+            && message["content"].is_null(),
+        "{body}"
+    );
+    assert!(lines.recv_timeout(WAIT).is_ok());
+    assert!(lines.try_recv().is_err(), "a second line for one request");
+}
+
+#[tokio::test]
+async fn a_client_gone_during_its_prompt_stops_the_read_between_chunks() {
+    let (config, lines) = traced();
+    let (gate, chunks) = mpsc::channel();
+    let text = script("</think>a<end>");
+    let server = router(config, Made::new(), move || {
+        Ok(Scripted::new(text).chunked(1, chunks))
+    });
+    let body = open(&server, &streamed(&asking(&hi()))).await;
+    // The engine has taken it, and waits to read its first chunk.
+    health_until(&server, |health| {
+        health["status"] == "ready" && health["waiting"] == 0
+    })
+    .await;
+    gate.send(()).unwrap();
+    drop(body);
+    drop(gate);
+    let line = lines.recv_timeout(WAIT).unwrap();
+    assert_eq!(line["status"], "cancelled", "{line}");
+    // The read stopped before its pick: the next request gets the script's first reply.
+    let (status, body) = post(&server, &asking(&hi())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reply: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(reply["choices"][0]["message"]["content"], "a");
 }
