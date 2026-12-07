@@ -201,6 +201,15 @@ impl<'a> Choices<'a> {
         }
     }
 
+    /// Every choice that routed experts' products of a model with `config` may make, whatever the step.
+    pub fn every_expert(config: &Config) -> Vec<WeightArithmetic> {
+        let one_row = Choices::new(config, StepShape::Decode { sequences: 1 }).one_row();
+        match config.limits {
+            None => vec![one_row],
+            Some(_) => vec![one_row, Stored, Rounded],
+        }
+    }
+
     /// That of the product of a layer that guesses, from an embedding and a row side by side.
     pub fn join(&self) -> WeightArithmetic {
         self.forward(self.config.hidden, 2 * self.config.hidden)

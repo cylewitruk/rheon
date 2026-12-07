@@ -111,6 +111,40 @@ fn native_products_are_fused() {
     }
 }
 
+/// Those that routed experts may use, whatever the step: each step's choice is one of them.
+#[test]
+fn every_choice_of_routed_experts_is_known_ahead() {
+    let native = {
+        let mut config = config(limits()).with_profile(Profile::Native);
+        config.limits = None;
+        config
+    };
+    let replay = config(limits()).with_profile(Profile::Replay);
+    let unlimited = {
+        let mut config = replay.clone();
+        config.limits = None;
+        config
+    };
+    for (config, every) in [
+        (&native, &[Fused][..]),
+        (&unlimited, &[Stored][..]),
+        (&replay, &[Rounded, Stored][..]),
+    ] {
+        let mut known = Choices::every_expert(config);
+        known.sort_by_key(|choice| format!("{choice:?}"));
+        known.dedup();
+        assert_eq!(known, every, "{:?}", config.profile);
+        let shapes = [1, 16, 17, 100, 500, 5000].map(prompt);
+        for shape in shapes
+            .into_iter()
+            .chain([StepShape::Decode { sequences: 3 }])
+        {
+            let choice = Choices::new(config, shape).experts().gate;
+            assert!(known.contains(&choice), "{shape:?}: {choice:?}");
+        }
+    }
+}
+
 #[test]
 fn every_row_of_a_short_step_keeps_its_own_arithmetic() {
     // Even with limits that round from the first row.

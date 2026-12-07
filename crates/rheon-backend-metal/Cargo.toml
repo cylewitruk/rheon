@@ -15,6 +15,8 @@ moe = ["ffn", "dep:rheon-layers-moe"]
 residual = ["base", "dep:rheon-layers-residual"]
 ssm = ["base", "dep:rheon-layers-ssm"]
 quant-mlx = ["base", "dep:rheon-quant-mlx"]
+# One matrix of experts' records alone, as experts' products launch it: for tools that compare encodings.
+matrix-products = ["moe"]
 
 [dependencies]
 rheon-core.workspace = true
@@ -134,6 +136,10 @@ required-features = ["moe", "quant-mlx"]
 [[test]]
 name = "affine"
 required-features = ["quant-mlx"]
+
+[[test]]
+name = "paletted"
+required-features = ["moe", "quant-mlx"]
 
 [lints]
 workspace = true

@@ -57,6 +57,8 @@ mod memory;
 #[cfg(feature = "moe")]
 mod moe;
 mod noted;
+#[cfg(feature = "matrix-products")]
+mod products;
 mod queue;
 mod ready;
 #[cfg(feature = "residual")]

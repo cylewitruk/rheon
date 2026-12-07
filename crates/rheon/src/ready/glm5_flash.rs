@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rheon_arch_glm5::{Config, Coverage, Glm5, Parts, Preset};
+use rheon_arch_glm5::{Choices, Config, Coverage, Glm5, Parts, Preset};
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{
     Backend as _, DType, Error, ExpertCatalog, ExpertKey, Layered, Profile, Result, TensorSource,
@@ -212,6 +212,24 @@ fn host<T: TensorSource>(
     })
 }
 
+/// Fails unless the backend reads every expert that `rank` runs by `placement`, the extra layer's if it guesses, with each choice of
+/// weights the profile may make for them.
+fn reads(
+    host: &Host,
+    (placement, rank): (&Placement, u16),
+    settings: &ModelSettings,
+) -> Result<()> {
+    let layers = host.config.layers.len();
+    let runs = |key: &ExpertKey| usize::from(key.layer) < layers || settings.drafts;
+    let keys = placement.keys_of(rank).filter(runs);
+    metal::reads(
+        &host.backend,
+        &host.catalog,
+        keys,
+        &Choices::every_expert(&host.config),
+    )
+}
+
 /// The guesser of the experts that `rank` runs by `placement`, as `settings` say: none if they guess nothing. Its routers rank as the
 /// model's route does: a sigmoid of `f32` logits, then the best with the correction bias.
 fn guesser<T: TensorSource>(
@@ -309,6 +327,7 @@ fn lead_on<T: TensorSource>(
     let share = settings.placement.helper_share;
     let owner = |key: ExpertKey| u16::from(!disks.has(key) || in_share(key, share));
     let placement = Placement::by_rule(0, layers.collect::<Vec<_>>(), owner);
+    reads(&host, (&placement, 0), &settings.model)?;
     let guesses = guesser(&host, folder.tensors, (&placement, 0), &settings.guesses)?;
     let model = model(&host, folder.tensors, &settings.model)?;
     let (config, state) = (model.config().clone(), model.state()?);
@@ -435,7 +454,10 @@ pub fn helper<T: TensorSource>(
     let marks = Marks::default();
     let disks = host.store.reader();
     // Ready once its disks hold every expert that the placement gives it.
-    let ready = |placement: &Placement| metal::holds(placement, 1, |key| disks.has(key));
+    let ready = |placement: &Placement| {
+        metal::holds(placement, 1, |key| disks.has(key))?;
+        reads(&host, (placement, 1), &settings.model)
+    };
     let answers = FromCatalog {
         catalog: &*host.catalog,
         names: &names,
@@ -607,6 +629,7 @@ pub fn alone<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Re
     let placement = metal::alone(&host.catalog);
     let disks = host.store.reader();
     metal::holds(&placement, 0, |key| disks.has(key))?;
+    reads(&host, (&placement, 0), &settings.model)?;
     let guesses = guesser(&host, folder.tensors, (&placement, 0), &settings.guesses)?;
     let model = model(&host, folder.tensors, &settings.model)?;
     let (config, state) = (model.config().clone(), model.state()?);

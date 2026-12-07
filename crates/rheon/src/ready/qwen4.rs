@@ -19,7 +19,7 @@ use rheon_arch_qwen4::{
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{
     Backend as _, Completion as _, DType, Described, Error, ExpertCatalog, ExpertKey,
-    ExpertStore as _, Layered, Priority, Result, TensorSource, TensorView,
+    ExpertStore as _, Layered, Priority, Result, TensorSource, TensorView, WeightArithmetic,
     ir::{Scored, StepShape},
 };
 use rheon_experts::{Recording, Stacked, Stacks};
@@ -487,6 +487,7 @@ fn lead_on<'a, T: TensorSource>(
     let share = settings.placement.helper_share;
     let owner = |key: ExpertKey| u16::from(!disks.has(key) || in_share(key, share));
     let placement = Placement::by_rule(0, layers.collect::<Vec<_>>(), owner);
+    reads(&host.backend, &host.catalog, (&placement, 0))?;
     if settings.load.preload {
         let owns = |key| placement.owner(key) == 0;
         preload(&host.store, &host.catalog, owns)?;
@@ -591,6 +592,7 @@ pub fn helper<T: TensorSource>(
     // Ready once its disks hold every expert that the placement gives it, and those are loaded if asked for.
     let ready = |placement: &Placement| {
         metal::holds(placement, 1, |key| disks.has(key))?;
+        reads(&host.backend, &host.catalog, (placement, 1))?;
         if settings.load.preload {
             let owns = |key| placement.owner(key) == 1;
             preload(&host.store, &host.catalog, owns)?;
@@ -722,6 +724,17 @@ fn guesser<T: TensorSource>(
     metal::guesser(&host.store, gates, (placement, 0), &settings.guesses, top)
 }
 
+/// Fails unless the backend reads every expert that `rank` runs by `placement`, with the weights the decoder's routed experts use at
+/// every step: the default, stored.
+fn reads(
+    backend: &Backend,
+    catalog: &ExpertCatalog<Experts>,
+    (placement, rank): (&Placement, u16),
+) -> Result<()> {
+    let choices = [WeightArithmetic::default()];
+    metal::reads(backend, catalog, placement.keys_of(rank), &choices)
+}
+
 /// Puts one host together, with every expert from its disks, guessing as `settings` say: one rank, with no links.
 pub fn alone<'a, T: TensorSource>(
     folder: &Folder<'a, T>,
@@ -732,6 +745,7 @@ pub fn alone<'a, T: TensorSource>(
     let placement = metal::alone(&host.catalog);
     let disks = host.store.reader();
     metal::holds(&placement, 0, |key| disks.has(key))?;
+    reads(&host.backend, &host.catalog, (&placement, 0))?;
     if settings.load.preload {
         preload(&host.store, &host.catalog, |_| true)?;
     }
@@ -811,6 +825,8 @@ fn preloaded(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use rheon_core::TensorDesc;
 
     use super::*;
@@ -862,6 +878,30 @@ mod tests {
         let (at, experts) = experts_of(&folder);
         assert_eq!(at, dir);
         assert!(experts.source.tensor("dense").is_some());
+    }
+
+    /// Its experts run stored, which reads no palette: a rank that runs a paletted one fails, one whose peer runs it doesn't.
+    #[test]
+    fn a_rank_that_runs_a_paletted_expert_fails() {
+        let backend = Backend::new().unwrap();
+        let catalog = metal::fixture::experts(DType::BF16);
+        let layers = || [(3, 2)];
+        let all = Placement::by_rule(0, layers(), |_| 0);
+        let got = reads(&backend, &catalog, (&all, 0));
+        let Err(Error::InvalidConfig(message)) = got else {
+            panic!("{got:?}")
+        };
+        assert!(
+            message.starts_with("e1.gate, stored as Paletted"),
+            "{message}"
+        );
+        assert!(message.contains("Stored"), "{message}");
+        let split = Placement::by_rule(0, layers(), |key| key.expert);
+        reads(&backend, &catalog, (&split, 0)).unwrap();
+        assert_matches!(
+            reads(&backend, &catalog, (&split, 1)),
+            Err(Error::InvalidConfig(_))
+        );
     }
 
     #[test]

@@ -186,6 +186,47 @@ pub fn pack(values: impl IntoIterator<Item = usize>, count: usize, width: u8) ->
     Ok(indices)
 }
 
+/// The width of the palette that `palette` describes, whose `indices` hold `groups` indices from bit `offset`. Fails unless the palette
+/// is `[2^width, 2]` of a float type, `width` at most [`MAX_WIDTH`], and the indices are one-dimensional `U8` that hold every index
+/// as [`check_indices`] says: so that no index reads outside the palette or the indices.
+pub fn checked(
+    palette: &TensorDesc,
+    indices: &TensorDesc,
+    offset: usize,
+    groups: usize,
+) -> Result<u8> {
+    let (&[entries, 2], DType::F32 | DType::F16 | DType::BF16) =
+        (palette.shape.as_slice(), palette.dtype)
+    else {
+        return Err(Error::Shape(format!(
+            "a palette must be [entries, 2] of a float type, not {palette:?}"
+        )));
+    };
+    let width = width_of(entries)?;
+    let (&[len], DType::U8) = (indices.shape.as_slice(), indices.dtype) else {
+        return Err(Error::Shape(format!(
+            "indices must be U8 [bytes], not {indices:?}"
+        )));
+    };
+    check_indices(len, offset, groups, width)?;
+    Ok(width)
+}
+
+/// Fails unless `len` bytes hold `groups` indices of `width` bits from bit `offset`, each with the [`PADDING`] bytes read from the byte
+/// it starts in.
+pub fn check_indices(len: usize, offset: usize, groups: usize, width: u8) -> Result<()> {
+    let last = groups
+        .saturating_sub(1)
+        .checked_mul(usize::from(width))
+        .and_then(|bits| bits.checked_add(offset));
+    match last {
+        Some(last) if groups == 0 || last / 8 + PADDING <= len => Ok(()),
+        _ => Err(Error::Shape(format!(
+            "{groups} indices of {width} bits from bit {offset} in {len} bytes"
+        ))),
+    }
+}
+
 /// Every group's (scale, bias), in order, from a palette and indices whose first index starts at bit `offset`: as `f32`.
 pub fn pairs(
     palette: &TensorView<'_>,
@@ -195,14 +236,7 @@ pub fn pairs(
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     let width = width_of(palette.desc().shape.first().copied().unwrap_or(0))?;
     let values = palette.to_f32s()?;
-    // The last index is read from the byte it starts in.
-    let last = offset + groups.saturating_sub(1) * usize::from(width);
-    if groups > 0 && last / 8 + PADDING > indices.len() {
-        return Err(Error::Shape(format!(
-            "{groups} indices of {width} bits from bit {offset} in {} bytes",
-            indices.len()
-        )));
-    }
+    check_indices(indices.len(), offset, groups, width)?;
     let (mut scales, mut biases) = (Vec::with_capacity(groups), Vec::with_capacity(groups));
     for group in 0..groups {
         let at = index(indices, offset + group * usize::from(width), width);

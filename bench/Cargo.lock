@@ -621,6 +621,7 @@ dependencies = [
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
+ "serde_json",
 ]
 
 [[package]]

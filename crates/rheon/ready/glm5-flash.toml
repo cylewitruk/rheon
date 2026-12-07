@@ -1,5 +1,9 @@
 # GLM-5.3-Flash on two Apple hosts over Thunderbolt: the reference's tuning. Each host adds its own `store.gib` and
 # `store.sources` (the folders experts are read from, the experts' folder first if it is read).
+#
+# Each host reads paletted copies: its model folder migrated from the checkpoint with its experts' scales and biases as palettes
+# (`--role migrate --model CHECKPOINT --to FOLDER --set migrate.weights=true`, with `migrate.experts_of` for a rank that holds some
+# experts), and any `store.sources` copies of it on its other disks. Two hosts decode 12.6% faster with them, the same text.
 
 [model]
 # rheon's own rounding: as seldom as the model's code, or less.
@@ -64,5 +68,5 @@ weights = false
 checksums = false
 # GiB of records a shard holds.
 shard_gib = 4
-# Each quantized matrix's scales and biases stored as a palette.
-palette = false
+# Each quantized matrix's scales and biases stored as a palette: about 8% more experts in the same room, and smaller reads.
+palette = true

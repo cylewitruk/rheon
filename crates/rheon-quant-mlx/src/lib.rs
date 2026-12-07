@@ -644,18 +644,9 @@ impl<'a> AffineWeight<'a> {
     ) -> Result<Self> {
         let groups = TensorDesc::new(palette.desc().dtype, [1, 1]);
         let [rows, cols] = params.with_groups(weight.desc(), &groups)?;
-        if indices.desc().dtype != DType::U8 {
-            return Err(Error::Shape(format!(
-                "indices of type {:?}",
-                indices.desc().dtype
-            )));
-        }
-        let (scales, biases) = palette::pairs(
-            palette,
-            indices.bytes(),
-            offset,
-            rows * (cols / params.group_size),
-        )?;
+        let groups = rows * (cols / params.group_size);
+        palette::checked(palette.desc(), indices.desc(), offset, groups)?;
+        let (scales, biases) = palette::pairs(palette, indices.bytes(), offset, groups)?;
         Ok(Self {
             packed: Cow::Borrowed(weight.bytes()),
             scale_dtype: palette.desc().dtype,
