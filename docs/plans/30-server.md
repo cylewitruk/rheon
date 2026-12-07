@@ -295,7 +295,7 @@ Completions, tested before it is claimed.
 - **Clients:** a Rust client, `async-openai`, pinned, in the server's own tests: Chat Completions whole and streamed; Responses whole
   and streamed, the final response checked on `response.completed` and the terminal event itself on the other two; completions; a
   mid-stream error raised. It parses more loosely than the raw fixtures (a stream chunk without `finish_reason` reads the same), so
-  the fixtures, not the client, decide the bytes. And LiteLLM; on a made-up model, offline.
+  the fixtures, not the client, decide the bytes. LiteLLM is met through the pinned harnesses that use it, in step 5.
 - **Equivalence:** the streamed events, assembled, equal the whole reply: several tool calls and a truncated call in both chat APIs;
   log probabilities and usage in each API; `n = 2` in Chat Completions and completions. Each against a fixture's own expected ids,
   entries and text per choice (a plain answer, a tool-only turn), not only against the other path, from the same seed and the same
@@ -333,7 +333,7 @@ Outside crates, used where they fit, rheon's own code where they don't:
 | ---- | ---- | ---- |
 | 1 | Chat Completions whole, `/v1/models`, `/health`, validation, errors, the queue, on a made-up model | Raw fixtures; the client reads them |
 | 2 | Streaming, usage, log probabilities, cancellation, back-pressure | Equivalence; cancellation at each boundary leaves the engine ready |
-| 3 | Tool calls, reasoning and every function-tool choice over several turns | A tool call, its result with the same id, and the next reply, through LiteLLM on a made-up model; `required` and a named function give a call |
+| 3 | Tool calls, reasoning and every function-tool choice over several turns | A tool call, its result with the same id, and the next reply, through `async-openai` on a made-up model; `required` and a named function give a call |
 | 4 | Responses, whole and streamed, items over several turns, `previous_response_id` | Raw fixtures; the client's Responses types; the same prompt ids as Chat Completions for the same conversation, for the families here |
 | 5 | Real checkpoints, one host and two | Pinned harnesses complete tool call, tool result, final reply on GLM-5.3-Flash and Qwen4: mini-swe-agent and Pi over Chat Completions; Codex CLI over Responses, in a pinned configuration whose first request and tool-result follow-up are captured as fixtures first. If no configuration sends function tools only, the tool types it sends are planned apart and Codex isn't claimed |
 | 6 | Text completions | Raw fixtures; the client |
@@ -364,6 +364,14 @@ request is served, its line saying so though its stream was dropped unread; a cl
 call's ids at the end, as markup or as text. On a made-up GLM-5 model, a read stopped before, between and after its chunks, on either side of a mark, with
 saved points and without, then read on as a fresh engine; one stopped at once keeps the point it went on from. `async-openai` reads
 a whole reply, a streamed one and the model list, and raises a refusal and a failure mid-stream. Not yet: the program.
+
+**Step 3 done.** Tool calls, reasoning and every function-tool choice over several turns, whole and streamed alike, on the made-up
+format: a call then the end, a call then text, a closed call then a partial one cut by the limit, a partial call cut by the end, a
+closed call then text matching a stop string, and without parallel calls a first call closing on the limit's last id, each with its
+finish reason; call markup with tools in the history but none offered, with and without parallel calls, stays text; `auto`, `none`,
+`required`, a named function, and allowed tools in either mode each hold, a required or named choice giving a call; a call, its result
+under the same id and the next reply, with the reasoning sent back in the prompt. `async-openai` makes a required call, sends its
+result back and reads the answer, and reads a streamed call to a named function. The server needed no change for it.
 
 ## Not in this plan
 

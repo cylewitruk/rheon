@@ -1,6 +1,8 @@
 //! Chat Completions, Models and health on a made-up format and an engine that follows a script: the exact reply bytes, and every
 //! refusal as its status and body before the engine runs.
 
+mod common;
+
 use std::{
     num::NonZeroUsize,
     sync::mpsc,
@@ -9,107 +11,19 @@ use std::{
 
 use axum::{
     Router,
-    body::{self, Body},
+    body::Body,
     http::{Request, StatusCode},
 };
-use futures_util::StreamExt as _;
-use rheon_chat::{
-    Conversation, Format as _, Settings,
-    made::{Made, Scripted, script},
+use common::{
+    BOUND, CREATED, WAIT, asking, both, config, events_of, get, hi, hi_message, post, post_raw,
+    prompt_len, serving, streamed, tools, traced, usage, with_tools,
 };
+use futures_util::StreamExt as _;
+use rheon_chat::made::{Made, Scripted, script};
 use rheon_sample::{Chooser, Limit, Pick, Read, TokenEngine};
-use rheon_serve::{Config, Stamps, Telemetry, router};
+use rheon_serve::{Config, router};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-
-/// When every reply is made, in Unix seconds.
-const CREATED: u64 = 1_700_000_000;
-
-/// The longest any request may take.
-const WAIT: Duration = Duration::from_secs(10);
-
-/// The most ids any test's reply may have, so a reply that never ends fails instead of growing.
-const BOUND: u64 = 64;
-
-fn config() -> Config {
-    Config {
-        stamps: Stamps::counted(CREATED),
-        ..Config::new("made")
-    }
-}
-
-/// A server whose model wants to write `text`, each request going on where the last left off.
-fn serving(text: &str, config: Config) -> Router {
-    let script = script(text);
-    router(config, Made::new(), move || Ok(Scripted::new(script)))
-}
-
-async fn send(server: &Router, request: Request<Body>) -> (StatusCode, String) {
-    let response = tokio::time::timeout(WAIT, server.clone().oneshot(request))
-        .await
-        .expect("a request that didn't end")
-        .unwrap();
-    let status = response.status();
-    let bytes = body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    (status, String::from_utf8(bytes.to_vec()).unwrap())
-}
-
-async fn post(server: &Router, body: &Value) -> (StatusCode, String) {
-    post_raw(server, body.to_string()).await
-}
-
-async fn post_raw(server: &Router, body: String) -> (StatusCode, String) {
-    let request = Request::post("/v1/chat/completions")
-        .header("content-type", "application/json")
-        .body(Body::from(body))
-        .unwrap();
-    send(server, request).await
-}
-
-async fn get(server: &Router, path: &str) -> (StatusCode, String) {
-    send(server, Request::get(path).body(Body::empty()).unwrap()).await
-}
-
-fn hi_message() -> Value {
-    json!({"role": "user", "content": "hi"})
-}
-
-fn hi() -> Vec<Value> {
-    vec![hi_message()]
-}
-
-/// A request for `messages`, bounded.
-fn asking(messages: &[Value]) -> Value {
-    json!({"model": "made", "messages": messages, "max_completion_tokens": BOUND})
-}
-
-/// The ids of `messages` and `tools` in the made-up format.
-fn prompt_len(messages: &[Value], tools: &[Value]) -> usize {
-    let conversation = Conversation::from_openai(messages, tools).unwrap();
-    Made::new()
-        .encode(&conversation, &Settings::default())
-        .unwrap()
-        .ids
-        .len()
-}
-
-fn usage(prompt: usize, completion: usize, reasoning: usize) -> Value {
-    json!({
-        "prompt_tokens": prompt,
-        "completion_tokens": completion,
-        "total_tokens": prompt + completion,
-        "prompt_tokens_details": {"cached_tokens": 0},
-        "completion_tokens_details": {"reasoning_tokens": reasoning},
-    })
-}
-
-fn tools() -> Vec<Value> {
-    vec![
-        json!({"type": "function", "function": {"name": "find", "parameters": {"type": "object"}}}),
-    ]
-}
 
 #[tokio::test]
 async fn a_whole_reply_is_the_published_object_byte_for_byte() {
@@ -653,16 +567,6 @@ fn bounded(bound: usize) -> Config {
     }
 }
 
-/// A config whose telemetry lines come to the receiver.
-fn traced() -> (Config, mpsc::Receiver<Value>) {
-    let (lines, receiver) = mpsc::channel();
-    let config = Config {
-        telemetry: Telemetry::To(lines),
-        ..config()
-    };
-    (config, receiver)
-}
-
 #[tokio::test]
 async fn a_full_queue_answers_503_and_the_waiting_request_is_served() {
     let (server, start) = held("</think>ok<end>", bounded(1));
@@ -866,89 +770,6 @@ async fn models_lists_the_served_model_and_health_turns_ready() {
 
 // ---- Streaming, log probabilities, back-pressure and cancellation ------------------------------------------------------------
 
-/// The data of each event of a streamed reply, comment lines skipped.
-fn events_of(body: &str) -> Vec<String> {
-    body.split("\n\n")
-        .filter_map(|event| {
-            let data: Vec<&str> = event
-                .lines()
-                .filter_map(|line| line.strip_prefix("data: "))
-                .collect();
-            (!data.is_empty()).then(|| data.join("\n"))
-        })
-        .collect()
-}
-
-/// `request`, streamed, ending with usage.
-fn streamed(request: &Value) -> Value {
-    let mut request = request.clone();
-    request["stream"] = json!(true);
-    request["stream_options"] = json!({"include_usage": true});
-    request
-}
-
-/// A streamed reply's chunks joined per choice into the whole reply's choices, and its usage.
-fn assembled(events: &[String]) -> (Vec<Value>, Value) {
-    assert_eq!(
-        events.last().map(String::as_str),
-        Some("[DONE]"),
-        "{events:?}"
-    );
-    let mut choices: Vec<Value> = Vec::new();
-    let mut usage = Value::Null;
-    for data in &events[..events.len() - 1] {
-        let chunk: Value = serde_json::from_str(data).unwrap();
-        let Some(choice) = chunk["choices"]
-            .as_array()
-            .and_then(|choices| choices.first())
-        else {
-            usage = chunk["usage"].clone();
-            continue;
-        };
-        let index = usize::try_from(choice["index"].as_u64().unwrap()).unwrap();
-        if choices.len() <= index {
-            choices.push(json!({
-                "index": index,
-                "message": {"role": "assistant", "content": null, "refusal": null, "reasoning_content": null},
-                "logprobs": null,
-                "finish_reason": null,
-            }));
-        }
-        let whole = &mut choices[index];
-        let delta = &choice["delta"];
-        for key in ["content", "reasoning_content"] {
-            if let Some(more) = delta[key].as_str() {
-                let text = whole["message"][key]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned()
-                    + more;
-                whole["message"][key] = json!(text);
-            }
-        }
-        for call in delta["tool_calls"].as_array().into_iter().flatten() {
-            let mut call = call.clone();
-            call.as_object_mut().unwrap().remove("index");
-            let calls = whole["message"]
-                .as_object_mut()
-                .unwrap()
-                .entry("tool_calls")
-                .or_insert_with(|| json!([]));
-            calls.as_array_mut().unwrap().push(call);
-        }
-        if let Some(entries) = choice["logprobs"]["content"].as_array() {
-            if whole["logprobs"].is_null() {
-                whole["logprobs"] = json!({"content": [], "refusal": null});
-            }
-            (whole["logprobs"]["content"].as_array_mut().unwrap()).extend(entries.iter().cloned());
-        }
-        if !choice["finish_reason"].is_null() {
-            whole["finish_reason"] = choice["finish_reason"].clone();
-        }
-    }
-    (choices, usage)
-}
-
 #[tokio::test]
 async fn a_streamed_reply_is_the_published_chunks_byte_for_byte() {
     let server = serving("why</think>Hi<end>", config());
@@ -982,12 +803,6 @@ async fn a_streamed_reply_is_the_published_chunks_byte_for_byte() {
     );
     want.push("[DONE]".to_owned());
     assert_eq!(events_of(&body), want);
-}
-
-/// A request with `tools` offered.
-fn with_tools(mut request: Value) -> Value {
-    request["tools"] = Value::Array(tools());
-    request
 }
 
 #[tokio::test]
@@ -1035,15 +850,7 @@ async fn streamed_chunks_join_to_the_whole_reply() {
         ("why</think>hi<end>", scored, json!(["hi"]), Value::Null),
     ];
     for (text, request, content, calls) in cases {
-        // Two servers in the same state: one answers whole, the other streams.
-        let (status, whole) = post(&serving(text, config()), &request).await;
-        assert_eq!(status, StatusCode::OK, "{whole}");
-        let whole: Value = serde_json::from_str(&whole).unwrap();
-        let (status, body) = post(&serving(text, config()), &streamed(&request)).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let (choices, usage) = assembled(&events_of(&body));
-        assert_eq!(Value::Array(choices), whole["choices"], "{text}");
-        assert_eq!(usage, whole["usage"], "{text}");
+        let whole = both(text, &request).await;
         // And each against what the script says.
         let contents: Vec<&Value> = (whole["choices"].as_array().into_iter().flatten())
             .map(|choice| &choice["message"]["content"])
