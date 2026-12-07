@@ -4,7 +4,8 @@ use std::{env, error::Error, fs, path::PathBuf, time::Instant};
 
 use rheon::{
     Backend, Drive, Queue, ReadBack, SequenceState,
-    base::BestTokens,
+    base::{BestTokens, ChoosingOn},
+    chat::{Choosing, Defaults},
     lower::Lower,
     plan::{Pass, Takes},
     ready::{
@@ -12,6 +13,7 @@ use rheon::{
         qwen4::{self, Folder},
     },
     safetensors::Checkpoint,
+    sample::{Chooser, Limit, TokenEngine},
     sched_single::Engine,
     transport_jaccl::Counts,
 };
@@ -29,6 +31,8 @@ struct Args {
     /// Whether the prompt's first token is read before the run is timed, so that what each host does before it serves (a helper's
     /// preload) isn't counted.
     warm: bool,
+    /// How the run chooses: with a seed, sampled by the checkpoint's settings, `top_k` replacing its own if given; else greedy.
+    sample: Option<(u64, Option<u32>)>,
 }
 
 impl Args {
@@ -36,6 +40,7 @@ impl Args {
         let (mut role, mut model, mut tokens, mut new) = (None, None, None, 32);
         let mut experts = None;
         let (mut settings, mut changes, mut warm) = (None, Vec::new(), false);
+        let (mut seed, mut top_k) = (None, None);
         let mut args = env::args().skip(1);
         while let Some(name) = args.next() {
             let value = args
@@ -50,6 +55,8 @@ impl Args {
                 "--settings" => settings = Some(PathBuf::from(value)),
                 "--set" => changes.push(value),
                 "--warm" => warm = value.parse()?,
+                "--sample" => seed = Some(value.parse()?),
+                "--top-k" => top_k = Some(value.parse()?),
                 _ => return Err(format!("an argument {name}").into()),
             }
         }
@@ -62,6 +69,7 @@ impl Args {
             settings,
             changes,
             warm,
+            sample: seed.map(|seed| (seed, top_k)),
         })
     }
 }
@@ -92,6 +100,20 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         tensors: &checkpoint,
         experts: args.experts.as_deref().zip(experts.as_ref()),
     };
+    let chooser = match args.sample {
+        Some((seed, top_k)) => Defaults::from_folder(&args.model)?.resolve(
+            &Choosing {
+                temperature: None,
+                top_k,
+                seed: Some(seed),
+                ..Choosing::default()
+            },
+            args.tokens.len(),
+            false,
+        ),
+        None => Chooser::greedy(),
+    };
+    println!("{}", json!({"chooser": format!("{chooser:?}")}));
     let begun = Instant::now();
     let mark = |what: &str| {
         println!(
@@ -103,7 +125,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         "alone" => {
             let mut single = qwen4::alone(&folder, &settings)?;
             mark("alone");
-            run(single.engine(), &args.tokens, args.new, args.warm)?;
+            run(single.engine(), &args.tokens, args.new, args.warm, &chooser)?;
             println!(
                 "{}",
                 json!({"read_bytes": single.read(), "landings_per_decode_and_check": single.landings()?,
@@ -113,7 +135,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         "lead" => {
             let mut lead = qwen4::lead(&folder, &settings, |linking| linking.connect(true))?;
             mark("lead");
-            let done = run(lead.engine(), &args.tokens, args.new, args.warm);
+            let done = run(lead.engine(), &args.tokens, args.new, args.warm, &chooser);
             let (counts, policy) = lead.exchanges();
             println!(
                 "{}",
@@ -145,14 +167,15 @@ pub fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Reads `tokens`, its first alone first if `warm`, and decodes `new` more, or until the reply ends; prints the tokens, the prompt's
-/// time, the rounds and the model's guesses checked and right, and the time a token after the first eight rounds that compute, over
-/// the tokens they made.
-fn run<B, A, P, Q>(
-    engine: &mut Engine<B, A, P, Q>,
+/// Reads `tokens`, its first alone first if `warm`, and decodes `new` more with `chooser`, or until the reply ends; prints the
+/// tokens, the prompt's time, the rounds and the model's guesses checked and right, and the time a token after the first eight rounds
+/// that compute, over the tokens they made.
+fn run<B, A, P, Q, C>(
+    engine: &mut Engine<B, A, P, Q, (), C>,
     tokens: &[u32],
     new: usize,
     warm: bool,
+    chooser: &Chooser,
 ) -> Result<(), Box<dyn Error>>
 where
     B: Backend + BestTokens + ReadBack,
@@ -161,17 +184,26 @@ where
     P: Pass<B>,
     for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
     Q: Queue<B>,
+    C: ChoosingOn<B>,
 {
     if warm {
-        engine.read(tokens.get(..1).unwrap_or_default())?;
+        TokenEngine::read(
+            engine,
+            tokens.get(..1).unwrap_or_default(),
+            chooser,
+            &Limit::None,
+        )?;
     }
-    let done = ready::decode(engine, tokens, new)?;
+    // The choices of the timed run alone, not the warm read's.
+    let [chosen, left] = engine.device_choices();
+    let done = ready::decode_with(engine, tokens, new, chooser)?;
+    let [chosen_after, left_after] = engine.device_choices();
     println!(
         "{}",
         json!({"engine": true, "prompt": tokens.len(), "reused": done.reused, "read": done.read, "prompt_s": done.prompt_s,
             "decoded": done.ids.len(), "rounds": done.rounds, "checked": done.checked, "right": done.right,
             "ms_after_8": done.ms_after_8, "ms_per_call_after_8": done.ms_per_call_after_8, "ids": done.ids,
-            "calls_ms": done.calls_ms})
+            "calls_ms": done.calls_ms, "device_choices": [chosen_after - chosen, left_after - left]})
     );
     Ok(())
 }

@@ -19,7 +19,7 @@ use rheon_core::{
 };
 use rheon_experts_ssd::Disks;
 use rheon_layers_moe::{Best, Sigmoid};
-use rheon_parallel_expert::{FromCatalog, Landing, Marks, Placement};
+use rheon_parallel_expert::{Copied, FromCatalog, Landing, Marks, Placement};
 use rheon_predict::{Accuracy, Gate};
 use rheon_quant_mlx::Affine;
 use rheon_settings::{Layers, Read};
@@ -32,8 +32,8 @@ pub use super::metal::{
 };
 use super::{
     Routing, Split, give_up,
-    metal::{self, engine_settings, failed, guessed, in_share},
-    routing, serving,
+    metal::{self, Slot, engine_settings, failed, guessed, in_share},
+    routing_on, serving,
 };
 
 /// The reference's tuning, in TOML.
@@ -51,9 +51,9 @@ pub type Model = Glm5<Backend, Preset<Affine>, Arc<Store>>;
 /// A guesser of experts, if guesses are asked for.
 pub type Guesser = metal::Guesser<Experts>;
 /// The engine of one host: one rank, with no links.
-pub type Alone = Split<Backend, Model, Link, Store, Guesser>;
+pub type Alone = Split<Backend, Model, Link, Store, Guesser, Copied, Slot>;
 /// The lead's engine: its replies land where the GPU reads them, if the link's small channel is without copies.
-pub type Leading = Split<Backend, Model, Link, Store, Guesser, Landing>;
+pub type Leading = Split<Backend, Model, Link, Store, Guesser, Landing, Slot>;
 
 /// The settings, a section for each part.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -234,7 +234,7 @@ fn model<T: TensorSource>(host: &Host, tensors: &T, settings: &ModelSettings) ->
 
 /// The rank that routes, on the host whose disks hold some experts.
 pub struct Lead {
-    routing: Routing<Backend, Model, Link, Store, Guesser, Landing>,
+    routing: Routing<Backend, Model, Link, Store, Guesser, Landing, Slot>,
     /// How the link's exchanges went, as they go on and once it has ended.
     counts: Option<Arc<Counts>>,
     guesses: Guesser,
@@ -292,15 +292,15 @@ fn lead_on<T: TensorSource>(
     let (config, state) = (model.config().clone(), model.state()?);
     let queue = host.backend.new_queue()?;
     let links = BTreeMap::from([(1, Arc::clone(link))]);
-    let routing = routing(
+    let (engine, slot) = engine_settings(&settings.engine, folder.dir)?;
+    let parts = (placement, links, Arc::clone(&host.store), guesses.clone());
+    let routing = routing_on(
         Arc::clone(&host.backend),
         (model, config, state),
         queue,
-        placement,
-        links,
-        Arc::clone(&host.store),
-        guesses.clone(),
-        engine_settings(&settings.engine, folder.dir)?,
+        parts,
+        engine,
+        slot,
     )?;
     Ok(Lead {
         routing,
@@ -414,7 +414,7 @@ pub fn helper<T: TensorSource>(
 
 /// One host alone, with every expert.
 pub struct Single {
-    routing: Routing<Backend, Model, Link, Store, Guesser>,
+    routing: Routing<Backend, Model, Link, Store, Guesser, Copied, Slot>,
     guesses: Guesser,
     host: Host,
 }
@@ -456,15 +456,20 @@ pub fn alone<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Re
     let model = model(&host, folder.tensors, &settings.model)?;
     let (config, state) = (model.config().clone(), model.state()?);
     let queue = host.backend.new_queue()?;
-    let routing = routing(
-        Arc::clone(&host.backend),
-        (model, config, state),
-        queue,
+    let (engine, slot) = engine_settings(&settings.engine, folder.dir)?;
+    let parts = (
         placement,
         BTreeMap::<u16, Arc<Link>>::new(),
         Arc::clone(&host.store),
         guesses.clone(),
-        engine_settings(&settings.engine, folder.dir)?,
+    );
+    let routing = routing_on(
+        Arc::clone(&host.backend),
+        (model, config, state),
+        queue,
+        parts,
+        engine,
+        slot,
     )?;
     Ok(Single {
         routing,

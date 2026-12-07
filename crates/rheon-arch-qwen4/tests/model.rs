@@ -23,10 +23,11 @@ use rheon_core::{
     lower::Arch,
 };
 use rheon_experts::{Resident, SourceReader};
-use rheon_layers_base::{Embedding, Loader};
+use rheon_layers_base::{Embedding, Loader, OnDevice};
 use rheon_layers_moe::{Best, OnHost, Pick, Raw, Score, Softmax, Table};
 use rheon_parallel_expert::{ExpertParallel, Placement};
 use rheon_predict::{Far, Gate, Lookahead};
+use rheon_sample::{Chooser, Limit, Mode, Penalties, Sampling, TokenEngine};
 use rheon_sched_single::{Engine, Settings as EngineSettings};
 use rheon_states::{KeptPaired, Or};
 use rheon_weights_safetensors::Safetensors;
@@ -946,6 +947,81 @@ fn a_prompt_chunk_kept_in_part_waits_with_its_last_kept_row() {
     assert_eq!(ran.commit.unwrap(), Commit::Truncated);
     let (_, rest) = decode(&model, &mut sequence, &tokens, 2);
     assert_eq!(bits(&rest), bits(&guesses[2 * vocab..]));
+}
+
+/// An engine over the model of `config`, reading prompts in chunks of 4.
+fn chunked_engine(
+    config: &Config,
+) -> Engine<Backend, Moe, (), <Backend as rheon_core::Backend>::Queue> {
+    let source = source("moe");
+    let model = moe(&source, config);
+    let (config, state) = (model.config().clone(), model.state().unwrap());
+    let settings = EngineSettings {
+        chunk: 4,
+        ..EngineSettings::default()
+    };
+    let queue = Backend::new().new_queue().unwrap();
+    Engine::new(
+        Arc::new(Backend::new()),
+        model,
+        config,
+        state,
+        queue,
+        (),
+        settings,
+        (),
+    )
+    .unwrap()
+}
+
+/// Reads `prompt` with `chooser`, and decodes `n` tokens with it.
+fn choose_reply(
+    engine: &mut impl TokenEngine,
+    prompt: &[u32],
+    chooser: &Chooser,
+    n: usize,
+) -> Vec<u32> {
+    engine.read(prompt, chooser, &Limit::None).unwrap();
+    (0..n)
+        .map(|_| engine.decode(chooser, &Limit::None).unwrap().token)
+        .collect()
+}
+
+#[test]
+fn choices_on_the_device_are_the_host_s_in_a_model_that_guesses() {
+    let source = source("moe");
+    let prompt = &tokens(&source)[..10];
+    let sampled = Chooser {
+        mode: Mode::Sampled(Sampling {
+            temperature: 0.8,
+            top_k: Some(8),
+            top_p: 0.9,
+            min_p: 0.0,
+            seed: 5,
+        }),
+        reply_from: prompt.len(),
+        ..Chooser::greedy()
+    };
+    let penalized = Chooser {
+        penalties: Penalties {
+            frequency: 0.5,
+            presence: 0.5,
+        },
+        ..sampled.clone()
+    };
+    // Prompts in chunks; with the layer that guesses, rounds decide in the step.
+    for config in [config("moe"), guessing_config()] {
+        for chooser in [&sampled, &penalized] {
+            let want = choose_reply(&mut chunked_engine(&config), prompt, chooser, 8);
+            let mut device = chunked_engine(&config).choosing(OnDevice);
+            assert_eq!(
+                choose_reply(&mut device, prompt, chooser, 8),
+                want,
+                "{chooser:?}"
+            );
+            assert_eq!(device.device_choices(), [8, 0]);
+        }
+    }
 }
 
 #[test]

@@ -418,7 +418,7 @@ fn attention(dtype: DType, [heads, key_heads, key, value]: [usize; 4]) -> Attend
 fn reads_by_places_agree_with_the_cpus() {
     let (cpu, metal) = (Cpu::new(), metal());
     for dtype in TYPES {
-        // Plan 24's made-up model, and the 35B's heads.
+        // Qwen3.5's made-up test model, and the 35B's heads.
         for sizes in [[4, 2, 32, 32], [16, 2, 256, 256], [3, 1, 40, 24]] {
             let p = attention(dtype, sizes);
             let w = p.widths().unwrap();

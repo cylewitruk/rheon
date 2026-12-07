@@ -1,5 +1,5 @@
 //! Qwen3.5's chat format: its checkpoint's template, rendered as transformers renders it, and its replies read as transformers'
-//! serving fallback for `qwen3_5` reads them (plan 29).
+//! serving fallback for `qwen3_5` reads them.
 
 use std::path::Path;
 

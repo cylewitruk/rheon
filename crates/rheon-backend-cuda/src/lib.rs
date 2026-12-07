@@ -1,4 +1,4 @@
-//! CUDA backend, for a GPU with memory of its own ([plan 25](https://github.com/cylewitruk/rheon/blob/main/docs/plans/25-cuda.md)).
+//! CUDA backend, for a GPU with memory of its own.
 //!
 //! The driver is loaded when the backend starts, so the crate builds on any host, and [`Backend::new`] fails, without panicking, where
 //! there is none. Each [`Queue`] has a stream, a worker that puts batches on it, and a completer that waits for them. Buffers are in
@@ -19,6 +19,8 @@ mod affine;
 mod attn;
 #[cfg(feature = "base")]
 mod base;
+#[cfg(feature = "base")]
+mod choose;
 mod device;
 #[cfg(feature = "ffn")]
 mod ffn;

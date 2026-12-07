@@ -1,4 +1,4 @@
-//! Qwen4's chat format: a port of its authors' encoder (`encoding_qwen4.py`) and tokenizer (`tokenization_qwen4.py`), plan 29.
+//! Qwen4's chat format: a port of its authors' encoder (`encoding_qwen4.py`) and tokenizer (`tokenization_qwen4.py`).
 //!
 //! The encoder writes segments, each tokenized alone: control tokens may appear only in the scaffolding, never in data, so a segment
 //! boundary is a BPE boundary and text that looks like a control token stays text.

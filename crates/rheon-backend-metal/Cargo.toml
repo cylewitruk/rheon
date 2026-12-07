@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 attn = ["base", "dep:rheon-layers-attn"]
-base = ["dep:rheon-layers-base"]
+base = ["dep:rheon-layers-base", "dep:rheon-sample"]
 embed = ["base", "dep:rheon-layers-embed"]
 ffn = ["base", "dep:rheon-layers-ffn"]
 moe = ["ffn", "dep:rheon-layers-moe"]
@@ -27,6 +27,7 @@ rheon-layers-moe = { workspace = true, optional = true }
 rheon-layers-residual = { workspace = true, optional = true }
 rheon-layers-ssm = { workspace = true, optional = true }
 rheon-quant-mlx = { workspace = true, optional = true }
+rheon-sample = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true
@@ -68,6 +69,10 @@ rheon-experts-ssd.workspace = true
 [[test]]
 name = "base"
 required-features = ["quant-mlx"]
+
+[[test]]
+name = "choose"
+required-features = ["base"]
 
 [[test]]
 name = "attend"

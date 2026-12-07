@@ -1,4 +1,4 @@
-//! Reading a reply as it comes: structure by the family's reader, arguments raw first, then validation (plan 29).
+//! Reading a reply as it comes: structure by the family's reader, arguments raw first, then validation.
 //!
 //! [`Tagged`] reads families whose parts are bounded by tokens of their own (`<think>`, `</think>`, `<tool_call>`, `</tool_call>`),
 //! recognised by id, never by spelling: text the model spells in ordinary tokens is content. A family gives it the grammar inside a

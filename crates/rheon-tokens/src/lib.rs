@@ -1,4 +1,4 @@
-//! Tokenizers: a checkpoint's text to ids and back, streamed (plan 29).
+//! Tokenizers: a checkpoint's text to ids and back, streamed.
 //!
 //! Two formats, each read by its own implementation: `tokenizer.json` by the `tokenizers` crate, and ranked byte BPE (a file of
 //! ranks, such as `tiktoken.model`, with its split pattern and specials) by `tiktoken-rs`'s core BPE. Either way every id has its

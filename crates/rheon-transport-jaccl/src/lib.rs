@@ -607,9 +607,14 @@ fn pair<T: Send + 'static>(
     + Send
     + 'static,
 ) -> Result<(T, T)> {
-    use std::net::TcpListener;
+    use std::{env, fs::File, net::TcpListener};
 
     const DEVICES: &str = r#"[[null, "rdma_en0"], ["rdma_en0", null]]"#;
+    // The ports are found free here and bound later by the ends' setup. Until both ends are set up, every other process making a
+    // pair waits on this lock, so none finds the same ports in between and sets up with the wrong peer.
+    let lock =
+        File::create(env::temp_dir().join("rheon-transport-jaccl-pairs.lock")).map_err(failed)?;
+    lock.lock().map_err(failed)?;
     // A coordinator's port whose next one is free too, for the small channel.
     let addr = loop {
         let first = TcpListener::bind("127.0.0.1:0").map_err(failed)?;
@@ -634,6 +639,7 @@ fn pair<T: Send + 'static>(
         .into_iter()
         .map(|end| end.join().map_err(|_| failed("a link's setup panicked"))?);
     let (asks, serves) = (ends.next(), ends.next());
+    drop(lock);
     Ok((
         asks.ok_or_else(|| failed("no end"))??,
         serves.ok_or_else(|| failed("no end"))??,

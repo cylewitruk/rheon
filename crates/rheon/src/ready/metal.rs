@@ -11,6 +11,7 @@ use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
 use rheon_experts::{Faded, Fading, OnDemand};
 use rheon_experts_ssd::Disks;
+use rheon_layers_base::OnDevice;
 use rheon_layers_moe::{Pick, Score};
 use rheon_parallel_expert::Placement;
 use rheon_predict::{Far, Gate, Lookahead};
@@ -33,6 +34,8 @@ pub struct EngineSettings {
     pub chunk: usize,
     /// Whether the device picks each row's best token.
     pub picks_on_device: bool,
+    /// Whether the device chooses sampled and penalized picks, where it can.
+    pub choose_on_device: bool,
 }
 
 /// The store of experts.
@@ -211,17 +214,21 @@ pub fn bytes(count: usize, unit: usize) -> Result<usize> {
         .ok_or_else(|| Error::InvalidConfig(format!("{count} of {unit} bytes")))
 }
 
-/// The engine's settings: `settings`, eight saved points, and the end tokens of the checkpoint in `dir`.
+/// Where a ready-made engine chooses: on the device if its settings say so.
+pub type Slot = Option<OnDevice>;
+
+/// The engine's settings: `settings`, eight saved points, and the end tokens of the checkpoint in `dir`; and where it chooses.
 pub fn engine_settings(
     settings: &EngineSettings,
     dir: &Path,
-) -> Result<rheon_sched_single::Settings> {
-    Ok(rheon_sched_single::Settings {
+) -> Result<(rheon_sched_single::Settings, Slot)> {
+    let engine = rheon_sched_single::Settings {
         chunk: settings.chunk,
         picks_on_device: settings.picks_on_device,
         points: 8,
         ends: rheon_sample::checkpoint_ends(dir)?,
-    })
+    };
+    Ok((engine, settings.choose_on_device.then_some(OnDevice)))
 }
 
 /// The backend, keeping freed memory as `store` says, and kept awake if `host` says.

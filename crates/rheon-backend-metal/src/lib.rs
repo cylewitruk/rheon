@@ -27,6 +27,8 @@ mod affine;
 mod awake;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod barrier;
+#[cfg(feature = "base")]
+mod choose;
 #[cfg(feature = "ssm")]
 mod conv;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]

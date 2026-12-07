@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -28,7 +28,7 @@ use rheon_core::{
 };
 use rheon_experts::{Keep, OnDemand, Resident, SourceReader};
 use rheon_layers_attn::CacheRows;
-use rheon_layers_base::Picker;
+use rheon_layers_base::{ChooseTokens, Choosing, ChoosingOn, Outcome, Picker};
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
     Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu,
@@ -3565,6 +3565,226 @@ fn penalties_count_only_the_reply_whatever_reads_the_prompt() {
                 .token,
             first,
             "chunk {chunk}, marked"
+        );
+    }
+}
+
+/// A slot that chooses on the device as the backend does, or gives `outcome` for every row; and counts its choices.
+#[derive(Clone, Default)]
+struct Gives {
+    outcome: Option<Outcome>,
+    chose: Arc<AtomicUsize>,
+}
+
+impl Gives {
+    fn outcome(outcome: Outcome) -> Self {
+        Self {
+            outcome: Some(outcome),
+            ..Self::default()
+        }
+    }
+
+    fn chose(&self) -> usize {
+        self.chose.load(Ordering::Relaxed)
+    }
+}
+
+impl<B: ChooseTokens> ChoosingOn<B> for Gives {
+    fn chooses(&self, backend: &B, chooser: &Chooser, dtype: DType, width: usize) -> bool {
+        backend.chooses(chooser, dtype, width)
+    }
+
+    fn choose(
+        &self,
+        backend: &B,
+        batch: &mut B::Batch,
+        dtype: DType,
+        width: usize,
+        scores: &B::Buffer,
+        choosing: Choosing<'_>,
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        self.chose.fetch_add(1, Ordering::Relaxed);
+        match self.outcome {
+            None => backend.choose_tokens(batch, dtype, width, scores, choosing, out),
+            Some(outcome) => {
+                let bytes: Vec<u8> = outcome
+                    .words()
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                rheon_core::BufferWriter::write(&out.writer(), 0, &bytes)
+            }
+        }
+    }
+}
+
+type ChoosingEngine = rheon_sched_single::Engine<
+    Backend,
+    Model,
+    (),
+    <Backend as rheon_core::Backend>::Queue,
+    (),
+    Gives,
+>;
+
+/// An engine over the tiny model, choosing by `on`.
+fn choosing_engine(chunk: usize, on: &Gives) -> ChoosingEngine {
+    new_engine(EngineSettings {
+        chunk,
+        ..settings()
+    })
+    .choosing(on.clone())
+}
+
+fn penalized_sampler(seed: u64) -> Chooser {
+    Chooser {
+        penalties: Penalties {
+            presence: 0.5,
+            frequency: 0.25,
+        },
+        ..sampler(seed)
+    }
+}
+
+#[test]
+fn choices_on_the_device_are_the_host_s() {
+    let prompt = &TOKENS[..6];
+    let penalized = Chooser {
+        penalties: Penalties {
+            presence: 2.0,
+            frequency: 0.5,
+        },
+        reply_from: 6,
+        ..Chooser::greedy()
+    };
+    let top = Chooser {
+        mode: Mode::Sampled(Sampling {
+            temperature: 0.7,
+            top_k: Some(3),
+            top_p: 0.9,
+            min_p: 0.05,
+            seed: 11,
+        }),
+        reply_from: 6,
+        ..Chooser::greedy()
+    };
+    for chooser in [sampler(7), penalized, penalized_sampler(5), top] {
+        let want = fresh_reply(prompt, &chooser, 6);
+        for chunk in [1, 2, 5, 9] {
+            let on = Gives::default();
+            let mut engine = choosing_engine(chunk, &on);
+            assert_eq!(
+                choose_reply(&mut engine, prompt, &chooser, 6).1,
+                want,
+                "{chooser:?}, chunk {chunk}"
+            );
+            // The prompt's pick, returned first, and each one after it.
+            assert_eq!(on.chose(), 6, "{chooser:?}, chunk {chunk}");
+        }
+        // Resumed from the reply so far.
+        let mut engine = choosing_engine(4, &Gives::default());
+        let first = choose_reply(&mut engine, prompt, &chooser, 3).1;
+        let resumed = [prompt, &tokens_of(&first)].concat();
+        let (_, rest) = choose_reply(&mut engine, &resumed, &chooser, 3);
+        assert_eq!([first, rest].concat(), want, "{chooser:?}, resumed");
+    }
+    // A guessing model, whose rounds decide in the step: the choice is read at the landing.
+    let on = Gives::default();
+    let mut guessing = engine_of(guessing_model()).choosing(on.clone());
+    let mut plain = engine_of(not_guessing_model());
+    assert_eq!(
+        choose_reply(&mut guessing, &TOKENS, &penalized_sampler(3), 6).1,
+        choose_reply(&mut plain, &TOKENS, &penalized_sampler(3), 6).1
+    );
+    assert!(on.chose() > 0);
+}
+
+#[test]
+fn plain_greedy_limits_and_log_probabilities_are_not_chosen_on_the_device() {
+    let prompt = &TOKENS[..6];
+    let on = Gives::default();
+    let mut engine = choosing_engine(4, &on);
+    let logprobs = Chooser {
+        logprobs: Some(2),
+        ..sampler(2)
+    };
+    assert_eq!(
+        choose_reply(&mut engine, prompt, &Chooser::greedy(), 3).1,
+        fresh_reply(prompt, &Chooser::greedy(), 3)
+    );
+    assert_eq!(
+        choose_reply(&mut engine, prompt, &logprobs, 3).1,
+        fresh_reply(prompt, &logprobs, 3)
+    );
+    TokenEngine::read(&mut engine, prompt, &sampler(2), &Limit::Banned(vec![0])).unwrap();
+    TokenEngine::decode(&mut engine, &sampler(2), &Limit::Allowed(vec![1, 2])).unwrap();
+    assert_eq!(on.chose(), 0);
+}
+
+#[test]
+fn a_held_pick_chosen_on_the_device_is_chosen_again_by_reading_again() {
+    let prompt = &TOKENS[..6];
+    let mut engine = choosing_engine(4, &Gives::default());
+    choose_reply(&mut engine, prompt, &sampler(1), 2);
+    let (read, picks) = choose_reply(&mut engine, prompt, &sampler(2), 4);
+    assert!(read.again > 0, "{read:?}");
+    assert_eq!(picks, fresh_reply(prompt, &sampler(2), 4));
+}
+
+#[test]
+fn a_row_the_device_leaves_to_the_host_is_chosen_there_and_kept() {
+    let prompt = &TOKENS[..6];
+    let on = Gives::outcome(Outcome::OnHost);
+    let mut engine = choosing_engine(4, &on);
+    assert_eq!(
+        choose_reply(&mut engine, prompt, &sampler(1), 4).1,
+        fresh_reply(prompt, &sampler(1), 4)
+    );
+    assert_eq!(on.chose(), 4);
+    assert_eq!(engine.device_choices(), [4, 4]);
+    // A changed seed at the prompt's point: chosen again from the row read for the host, nothing read again.
+    let (read, picks) = choose_reply(&mut engine, prompt, &sampler(2), 4);
+    assert_eq!(
+        read,
+        EngineRead {
+            reused: 6,
+            read: 0,
+            again: 0
+        }
+    );
+    assert_eq!(picks, fresh_reply(prompt, &sampler(2), 4));
+    // At the landing of a round that decides in the step.
+    let mut guessing = engine_of(guessing_model()).choosing(Gives::outcome(Outcome::OnHost));
+    let mut plain = engine_of(not_guessing_model());
+    assert_eq!(
+        choose_reply(&mut guessing, &TOKENS, &sampler(3), 6).1,
+        choose_reply(&mut plain, &TOKENS, &sampler(3), 6).1
+    );
+}
+
+#[test]
+fn what_the_device_s_choice_gives_is_checked() {
+    let prompt = &TOKENS[..6];
+    for outcome in [
+        Outcome::NotNumbers,
+        Outcome::NothingLeft,
+        Outcome::Pick(u32::try_from(VOCAB).unwrap()),
+    ] {
+        let mut engine = choosing_engine(4, &Gives::outcome(outcome));
+        assert_matches!(
+            TokenEngine::read(&mut engine, prompt, &sampler(1), &Limit::None),
+            Err(Error::Shape(_)),
+            "{outcome:?}"
+        );
+        // At a landing that decides in the step, before what follows is bound.
+        let mut guessing = engine_of(guessing_model()).choosing(Gives::outcome(outcome));
+        TokenEngine::read(&mut guessing, &TOKENS, &Chooser::greedy(), &Limit::None).unwrap();
+        TokenEngine::decode(&mut guessing, &Chooser::greedy(), &Limit::None).unwrap();
+        assert_matches!(
+            TokenEngine::decode(&mut guessing, &sampler(1), &Limit::None),
+            Err(Error::Shape(_)),
+            "{outcome:?}, at a landing"
         );
     }
 }

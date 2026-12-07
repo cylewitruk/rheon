@@ -10,6 +10,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::{
@@ -302,6 +303,25 @@ fn hash(file: &Path) -> Result<String> {
     Ok(hex(&hash.finalize()))
 }
 
+/// `value` with every object's keys in order, so that it is written the same however its maps were built: settings' tables come in
+/// no fixed order, and `serde_json` keeps the order it is given when its `preserve_order` feature is on.
+fn sorted(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut entries: Vec<_> = object.iter().collect();
+            entries.sort_unstable_by_key(|(key, _)| *key);
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key.clone(), sorted(value)))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+        other => other.clone(),
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let digits = bytes.iter().flat_map(|b| [b >> 4, b & 15]);
@@ -353,7 +373,8 @@ fn inputs(
         return Ok((None, BTreeMap::new()));
     };
     // Whatever decides the inputs is in their folder's name. The case's own name doesn't.
-    let decides = serde_json::to_vec(&(&case.kind, &case.with, case.samples.total(), generate))?;
+    let with = sorted(&case.with);
+    let decides = serde_json::to_vec(&(&case.kind, &with, case.samples.total(), generate))?;
     let name = hex(&Sha256::digest(decides));
     let folder = settings.run.inputs.join(&name);
     if !folder.exists() {
@@ -500,4 +521,31 @@ pub fn drive(settings: &Settings, unread: &[String], options: &Options) -> Resul
     write_json(&options.to.join("run.json"), &run)?;
     fs::write(options.to.join("report.md"), report(&options.to)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Map, json};
+
+    use super::*;
+
+    #[test]
+    fn sorted_values_are_written_the_same_whatever_order_their_maps_were_built_in() {
+        let built = |keys: &[&str]| {
+            let inner: Map<String, Value> =
+                keys.iter().map(|&key| (key.to_owned(), json!(1))).collect();
+            let outer: Map<String, Value> = keys
+                .iter()
+                .map(|&key| (key.to_owned(), json!([Value::Object(inner.clone())])))
+                .collect();
+            Value::Object(outer)
+        };
+        let (one, other) = (built(&["b", "a", "c"]), built(&["c", "b", "a"]));
+        let written = |value: &Value| serde_json::to_string(&sorted(value)).unwrap();
+        assert_eq!(written(&one), written(&other));
+        assert_eq!(
+            written(&json!({"b": 1, "a": {"d": 2, "c": 3}})),
+            r#"{"a":{"c":3,"d":2},"b":1}"#
+        );
+    }
 }

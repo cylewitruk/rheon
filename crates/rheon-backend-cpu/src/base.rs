@@ -7,14 +7,15 @@ use rheon_core::{
     Result, TensorDesc, TensorView, WeightArithmetic, backend::DeviceBuffer as _,
 };
 use rheon_layers_base::{
-    Add, BestTokens, BiasedLinear, Binary, CopyRows, DecideTokens, Elementwise, Embedding,
-    ExactLinear, Linear, NormParams, RmsNorm, RmsNormOnce, Unary,
+    Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, DecideTokens,
+    Elementwise, Embedding, ExactLinear, Linear, NormParams, Outcome, RmsNorm, RmsNormOnce, Unary,
 };
 
 #[cfg(feature = "quant-mlx")]
 use half::bf16;
 #[cfg(feature = "quant-mlx")]
 use rheon_quant_mlx::{Affine, AffineLayout, AffineTensors, AffineWeight};
+use rheon_sample::{Chooser, Limit, choose_counted};
 
 use crate::{
     Backend, Batch, Buffer, Command,
@@ -653,6 +654,7 @@ impl CopyRows for Backend {
 /// Best tokens, a check's decision, and what follows from it.
 pub enum Picks {
     Best(Best),
+    Choose(Choose),
     Decide(Decide),
     RowAt(AddRowAt),
 }
@@ -661,6 +663,7 @@ impl Picks {
     fn run(self) -> Result<()> {
         match self {
             Self::Best(best) => best.run(),
+            Self::Choose(choose) => choose.run(),
             Self::Decide(decide) => decide.run(),
             Self::RowAt(copy) => copy.run(),
         }
@@ -682,6 +685,45 @@ impl Best {
         let best = rows.map(|row| rheon_core::best_token(row.iter().copied()));
         self.out
             .overwrite(&best.flat_map(u32::to_le_bytes).collect::<Vec<_>>())
+    }
+}
+
+/// The choice of the last row of `scores`, into `out`, as the host chooser makes it.
+pub struct Choose {
+    t: Element,
+    width: usize,
+    scores: Buffer,
+    chooser: Chooser,
+    position: u64,
+    counts: Vec<(u32, u32)>,
+    out: Buffer,
+}
+
+impl Choose {
+    fn run(self) -> Result<()> {
+        let scores = self.t.read(&self.scores);
+        let row = &scores[scores.len().saturating_sub(self.width)..];
+        let chosen = if row.iter().any(|score| score.is_nan()) {
+            Outcome::NotNumbers
+        } else {
+            match choose_counted(
+                row,
+                &self.chooser,
+                &Limit::None,
+                &self.counts,
+                self.position,
+            ) {
+                Ok(pick) => Outcome::Pick(pick.token),
+                Err(_) => Outcome::NothingLeft,
+            }
+        };
+        self.out.overwrite(
+            &chosen
+                .words()
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
     }
 }
 
@@ -834,6 +876,39 @@ impl BestTokens for Backend {
             t,
             width,
             scores: scores.alias(),
+            out: out.alias(),
+        }))));
+        Ok(())
+    }
+}
+
+/// The host chooser, which chooses every pick without log probabilities.
+impl ChooseTokens for Backend {
+    fn chooses(&self, chooser: &Chooser, dtype: DType, _: usize) -> bool {
+        chooser.logprobs.is_none() && Element::new(dtype).is_ok()
+    }
+
+    fn choose_tokens(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        width: usize,
+        scores: &Buffer,
+        choosing: Choosing<'_>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        if t.rows(scores, width)? == 0 {
+            return Err(Error::Shape("a choice of no rows".into()));
+        }
+        TensorDesc::new(DType::U32, [2]).check_bytes(out.byte_len())?;
+        batch.run(Command::Base(Op::Picks(Picks::Choose(Choose {
+            t,
+            width,
+            scores: scores.alias(),
+            chooser: choosing.chooser.clone(),
+            position: choosing.position,
+            counts: choosing.counts.to_vec(),
             out: out.alias(),
         }))));
         Ok(())

@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 attn = ["base", "dep:rheon-layers-attn"]
-base = ["dep:rheon-layers-base"]
+base = ["dep:rheon-layers-base", "dep:rheon-sample"]
 embed = ["base", "dep:rheon-layers-embed"]
 ffn = ["base", "dep:rheon-layers-ffn"]
 quant-mlx = ["base", "dep:rheon-quant-mlx"]
@@ -27,6 +27,7 @@ rheon-layers-moe = { workspace = true, optional = true }
 rheon-layers-residual = { workspace = true, optional = true }
 rheon-layers-ssm = { workspace = true, optional = true }
 rheon-quant-mlx = { workspace = true, optional = true }
+rheon-sample = { workspace = true, optional = true }
 
 [dev-dependencies]
 half.workspace = true

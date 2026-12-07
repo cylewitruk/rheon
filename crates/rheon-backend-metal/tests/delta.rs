@@ -227,7 +227,7 @@ fn params(
 fn gated_delta_agrees_with_the_cpus() {
     let (cpu, metal) = (Cpu::new(), metal());
     for dtype in TYPES {
-        // Plan 24's made-up model, uneven heads, and the 35B's widths.
+        // Qwen3.5's made-up test model, uneven heads, and the 35B's widths.
         for (sizes, gate) in [
             ([64, 2, 4, 32, 32], OutputGate::Silu),
             ([96, 1, 3, 40, 24], OutputGate::Sigmoid),
