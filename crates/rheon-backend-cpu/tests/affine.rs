@@ -955,7 +955,8 @@ impl Source {
     /// Matrix `from` again as `to`, its scales and biases a palette.
     fn paletted(&mut self, from: &str, to: &str) {
         let part = |part: &str| self.require(&format!("{from}.{part}")).unwrap();
-        let p = Palette::new(&part("scales"), &part("biases")).unwrap();
+        let weight = part("weight").bytes().len();
+        let p = Palette::new(&part("scales"), &part("biases"), weight).unwrap();
         let t = part("scales").desc().dtype;
         let (desc, words) = self.0[&format!("{from}.weight")].clone();
         self.0.insert(format!("{to}.weight"), (desc, words));

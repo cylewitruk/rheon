@@ -15,7 +15,7 @@ use std::{
 
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
-use rheon_experts::{Faded, Fading, OnDemand, Recording, Stacks};
+use rheon_experts::{Faded, Fading, OnDemand, Reader as _, Recording, Stacks};
 use rheon_experts_ssd::{
     Disks, Origin as _, Source,
     contiguous::{self, Manifest, Progress, Writing},
@@ -53,6 +53,9 @@ pub struct EngineSettings {
 pub struct StoreSettings {
     /// GiB of slots: the host's.
     pub gib: usize,
+    /// Slots, exactly, in place of those `gib` holds: for measurements that compare stores of equal room. None unless set.
+    #[serde(default)]
+    pub slots: Option<u32>,
     /// The folders experts are read from, in that order: safetensors files, or contiguous copies. None named reads the engine's
     /// own folder of experts. The host's.
     #[serde(default)]
@@ -392,17 +395,18 @@ pub fn backend(
     Ok((backend, awake))
 }
 
-/// The store of `catalog`'s experts that `disks` reads, as `settings` say.
+/// The store of the experts that `disks` reads, as `settings` say: each slot as large as the largest record `disks` holds, and as
+/// many as `settings.gib` holds of them, or `settings.slots`.
 pub fn store<X: Experts>(
     backend: &Arc<Backend>,
-    catalog: &ExpertCatalog<X>,
     disks: Disks<X>,
     settings: &StoreSettings,
 ) -> Result<Store<X>> {
-    // A catalog without experts has no room for any.
-    let slots = match catalog.size() {
-        0 => 0,
-        size => u32::try_from(bytes(settings.gib, 1 << 30)? / size).map_err(failed)?,
+    // A host that holds no experts has no room for any.
+    let slots = match (settings.slots, disks.size()) {
+        (Some(slots), _) => slots,
+        (None, 0) => 0,
+        (None, size) => u32::try_from(bytes(settings.gib, 1 << 30)? / size).map_err(failed)?,
     };
     let [fast, slow, weight] = settings.fading;
     let rule = Faded::new(Fading {
@@ -614,6 +618,37 @@ mod tests {
             "sources": sources, "copies": copies.then_some(sources),
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_store_holds_what_its_budget_holds_or_exactly_its_slots() {
+        let catalog = catalog();
+        let experts = Folder::new("slots", false);
+        let backend = Arc::new(Backend::new().unwrap());
+        let held = catalog
+            .layout(ExpertKey {
+                layer: 0,
+                expert: 0,
+            })
+            .unwrap()
+            .size();
+        for (slots, want) in [(None, 0), (Some(3), 3)] {
+            let mut settings = settings(&[], false);
+            (settings.gib, settings.slots) = (0, slots);
+            let disks = disks(
+                Arc::clone(&catalog),
+                &experts.0,
+                &Stacks::default(),
+                &settings,
+            )
+            .unwrap();
+            let store = store(&backend, disks, &settings).unwrap();
+            assert_eq!(
+                (store.slots(), store.slot_bytes()),
+                (want, held),
+                "{slots:?}"
+            );
+        }
     }
 
     #[test]

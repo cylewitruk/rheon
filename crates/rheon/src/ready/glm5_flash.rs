@@ -199,7 +199,7 @@ fn host<T: TensorSource>(
         &Stacks::default(),
         &settings.store,
     )?;
-    let store = metal::store(&backend, &catalog, disks, &settings.store)?;
+    let store = metal::store(&backend, disks, &settings.store)?;
     let saved = metal::saved(&store, &settings.store);
     Ok(Host {
         backend,
@@ -338,6 +338,11 @@ impl Lead {
         self.host.store.recording().cloned()
     }
 
+    /// This host's store's room: its slots, and bytes of each.
+    pub fn room(&self) -> [usize; 2] {
+        [self.host.store.slots(), self.host.store.slot_bytes()]
+    }
+
     /// Bytes this host's store read from each source, in the order of `store.sources`.
     pub fn read(&self) -> Vec<u64> {
         self.host.store.reader().bytes()
@@ -409,6 +414,8 @@ pub struct Served {
     pub reads: Vec<Reads>,
     /// Requests read where they landed.
     pub in_place: u64,
+    /// The store's room: its slots, and bytes of each.
+    pub room: [usize; 2],
 }
 
 /// Runs the helper until the lead stops: everything this host runs first, then the link to the lead that `connect` makes from the
@@ -462,6 +469,7 @@ pub fn helper<T: TensorSource>(
         read: host.store.reader().bytes(),
         reads: host.store.reader().reads_by_source(),
         in_place,
+        room: [host.store.slots(), host.store.slot_bytes()],
     })
 }
 
@@ -491,6 +499,11 @@ impl Single {
     /// What its guesser measured, if `guesses.measure` is set.
     pub fn accuracy(&self) -> Accuracy {
         (self.guesses.as_ref()).map_or_else(Accuracy::new, |guesses| guesses.accuracy())
+    }
+
+    /// The store's room: its slots, and bytes of each.
+    pub fn room(&self) -> [usize; 2] {
+        [self.host.store.slots(), self.host.store.slot_bytes()]
     }
 
     /// Bytes the store read from each source, in the order of `store.sources`.

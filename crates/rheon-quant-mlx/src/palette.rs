@@ -3,11 +3,12 @@
 //! The palette holds `2^width` entries, `[2^width, 2]` values of the scales' type, each a scale then a bias: the matrix's distinct
 //! pairs, ordered by their bits, then the last of them repeated, so that every index of `width` bits names an entry. The indices are
 //! one per group, row-major, `width` bits each, low bits first, then [`PADDING`] bytes, so that any index lies in the
-//! [`PADDING`] bytes read from the byte it starts in. `width` is the fewest bits that index every distinct pair: 0 for one pair.
+//! [`PADDING`] bytes read from the byte it starts in. When the matrix's weight is whole [`BLOCK`]s, the indices are padded further, so
+//! that the palette and indices end on a block too and the next matrix of a record starts on one: as copies align records. `width` is the fewest bits that index every distinct pair: 0 for one pair.
 
 use std::iter;
 
-use rheon_core::{DType, Error, Result, TensorDesc, TensorView};
+use rheon_core::{DType, Error, Result, TensorDesc, TensorView, records::RECORD_ALIGN};
 
 /// The encoding's name, as layouts and a copy's manifest give it.
 pub const ENCODING: &str = "paletted";
@@ -15,8 +16,12 @@ pub const ENCODING: &str = "paletted";
 /// The widest index: the most bits that 4 bytes hold from any bit offset.
 pub const MAX_WIDTH: u8 = 25;
 
-/// Bytes after the indices.
+/// Bytes after the indices, at least.
 pub const PADDING: usize = 4;
+
+/// The block that copies align records to ([plan 32](../../docs/plans/32-aligned-reads.md#contiguous-copies)), which a paletted
+/// matrix whose weight is whole blocks ends on.
+pub const BLOCK: usize = 16 << 10;
 
 /// The scales and biases of one matrix as a palette and indices.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,9 +35,9 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// The palette of `scales` and `biases`, one value each per group, of one type. Fails if they differ in type or length, or if
-    /// they have more distinct pairs than [`MAX_WIDTH`] bits index.
-    pub fn new(scales: &TensorView<'_>, biases: &TensorView<'_>) -> Result<Self> {
+    /// The palette of `scales` and `biases`, one value each per group, of one type, of a matrix whose weight takes `weight` bytes.
+    /// Fails if they differ in type or length, or if they have more distinct pairs than [`MAX_WIDTH`] bits index.
+    pub fn new(scales: &TensorView<'_>, biases: &TensorView<'_>, weight: usize) -> Result<Self> {
         let dtype = scales.desc().dtype;
         if biases.desc().dtype != dtype || biases.desc().numel() != scales.desc().numel() {
             return Err(Error::Shape(format!(
@@ -67,7 +72,8 @@ impl Palette {
             palette.extend_from_slice(&(key & 0xFFFF_FFFF).to_le_bytes()[..size]);
         }
         let place = |key: &u64| distinct.binary_search(key).unwrap_or(0);
-        let indices = pack(keys.iter().map(place), keys.len(), width)?;
+        let mut indices = pack(keys.iter().map(place), keys.len(), width)?;
+        indices.resize(indices_len(keys.len(), width, weight, palette.len())?, 0);
         Ok(Self {
             width,
             palette,
@@ -80,9 +86,17 @@ impl Palette {
         TensorDesc::new(dtype, [1_usize << width, 2])
     }
 
-    /// The indices' descriptor, for `groups` groups.
-    pub fn indices_desc(groups: usize, width: u8) -> Result<TensorDesc> {
-        Ok(TensorDesc::new(DType::U8, [indices_len(groups, width)?]))
+    /// The indices' descriptor, for `groups` groups after a weight of `weight` bytes and a palette of `palette`.
+    pub fn indices_desc(
+        groups: usize,
+        width: u8,
+        weight: usize,
+        palette: usize,
+    ) -> Result<TensorDesc> {
+        Ok(TensorDesc::new(
+            DType::U8,
+            [indices_len(groups, width, weight, palette)?],
+        ))
     }
 }
 
@@ -110,8 +124,20 @@ pub fn width_of(entries: usize) -> Result<u8> {
     Ok(u8::try_from(width).unwrap_or(MAX_WIDTH))
 }
 
-/// Bytes of the indices of `groups` groups at `width` bits, padding included.
-pub fn indices_len(groups: usize, width: u8) -> Result<usize> {
+/// Bytes of the indices of `groups` groups at `width` bits after a weight of `weight` bytes and a palette of `palette`: [`PADDING`]
+/// after them, and if the weight is whole [`BLOCK`]s, as many more as end the palette and indices on a block.
+pub fn indices_len(groups: usize, width: u8, weight: usize, palette: usize) -> Result<usize> {
+    let least = packed_len(groups, width)?;
+    if !weight.is_multiple_of(BLOCK) {
+        return Ok(least);
+    }
+    // The indices start where the record places them: after the palette, at a multiple of `RECORD_ALIGN`.
+    let palette = palette.next_multiple_of(RECORD_ALIGN);
+    Ok((palette + least).next_multiple_of(BLOCK) - palette)
+}
+
+/// Bytes of `groups` indices of `width` bits, packed, then [`PADDING`].
+pub fn packed_len(groups: usize, width: u8) -> Result<usize> {
     groups
         .checked_mul(usize::from(width))
         .and_then(|bits| bits.div_ceil(8).checked_add(PADDING))
@@ -138,7 +164,7 @@ pub fn index(indices: &[u8], bit: usize, width: u8) -> usize {
 /// `count` indices of `width` bits, packed low bits first, then [`PADDING`] bytes. Fails if one doesn't fit its width, or `values`
 /// holds other than `count`.
 pub fn pack(values: impl IntoIterator<Item = usize>, count: usize, width: u8) -> Result<Vec<u8>> {
-    let mut indices = vec![0_u8; indices_len(count, width)?];
+    let mut indices = vec![0_u8; packed_len(count, width)?];
     let mut packed = 0;
     for (at, value) in values.into_iter().enumerate() {
         if at >= count || value >> width != 0 {

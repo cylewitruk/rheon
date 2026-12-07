@@ -413,8 +413,7 @@ fn host<'a, T: TensorSource, L: Requests>(
         Arc::new(rheon_arch_qwen4::catalog(&config, &format, &source)?)
     };
     let disks = metal::disks(Arc::clone(&catalog), dir, &experts.stacks, &settings.store)?;
-    let store =
-        metal::store(&backend, &catalog, disks, &settings.store)?.with_stay(settings.load.stay);
+    let store = metal::store(&backend, disks, &settings.store)?.with_stay(settings.load.stay);
     let saved = metal::saved(&store, &settings.store);
     Ok(Host {
         backend,
@@ -490,7 +489,7 @@ fn lead_on<'a, T: TensorSource>(
     let placement = Placement::by_rule(0, layers.collect::<Vec<_>>(), owner);
     if settings.load.preload {
         let owns = |key| placement.owner(key) == 0;
-        preload(&host.store, &host.catalog, &settings.store, owns)?;
+        preload(&host.store, &host.catalog, owns)?;
     }
     let model = model(&host)?;
     let (config, state) = (host.config.clone(), model.state()?);
@@ -594,7 +593,7 @@ pub fn helper<T: TensorSource>(
         metal::holds(placement, 1, |key| disks.has(key))?;
         if settings.load.preload {
             let owns = |key| placement.owner(key) == 1;
-            preload(&host.store, &host.catalog, &settings.store, owns)?;
+            preload(&host.store, &host.catalog, owns)?;
         }
         Ok(())
     };
@@ -734,7 +733,7 @@ pub fn alone<'a, T: TensorSource>(
     let disks = host.store.reader();
     metal::holds(&placement, 0, |key| disks.has(key))?;
     if settings.load.preload {
-        preload(&host.store, &host.catalog, &settings.store, |_| true)?;
+        preload(&host.store, &host.catalog, |_| true)?;
     }
     let guesses = guesser(&host, &placement, settings)?;
     let model = model(&host)?;
@@ -762,18 +761,14 @@ pub fn alone<'a, T: TensorSource>(
     })
 }
 
-/// Loads the experts of `catalog` that `owns` says this host runs into `store`, layer by layer, as many as its `settings` leave room
-/// for; returns how many.
+/// Loads the experts of `catalog` that `owns` says this host runs into `store`, layer by layer, as many as its slots hold; returns
+/// how many.
 fn preload(
     store: &Store,
     catalog: &ExpertCatalog<Experts>,
-    settings: &StoreSettings,
     owns: impl Fn(ExpertKey) -> bool,
 ) -> Result<usize> {
-    let room = match catalog.size() {
-        0 => 0,
-        size => bytes(settings.gib, 1 << 30)? / size,
-    };
+    let room = store.slots();
     let layers = catalog
         .layers()
         .map(|(layer, experts)| (layer, experts.count()));

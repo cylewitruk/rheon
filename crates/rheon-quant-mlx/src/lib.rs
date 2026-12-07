@@ -229,11 +229,10 @@ impl Layout for AffineLayout {
                     .checked_mul(cols / params.group_size)
                     .ok_or_else(|| Error::Shape(format!("{rows} × {cols}")))?;
                 let words = TensorDesc::new(DType::U32, [rows, cols / params.per_word()]);
-                Ok(vec![
-                    words,
-                    Palette::palette_desc(*scales, *width),
-                    Palette::indices_desc(groups, *width)?,
-                ])
+                let palette = Palette::palette_desc(*scales, *width);
+                let indices =
+                    Palette::indices_desc(groups, *width, words.byte_len(), palette.byte_len())?;
+                Ok(vec![words, palette, indices])
             }
         }
     }
@@ -268,7 +267,7 @@ impl Encoding<Affine> for Paletting {
         else {
             return Ok(None);
         };
-        let palette = Palette::new(scale, bias)?;
+        let palette = Palette::new(scale, bias, weight.bytes().len())?;
         let layout = AffineLayout::Paletted {
             params: *params,
             scales: *scales,
@@ -509,7 +508,8 @@ impl AffineParams {
         let width = palette::width_of(entries)?;
         let groups = TensorDesc::new(palette.dtype, [1, 1]);
         let [rows, cols] = (self.with_groups(weight, &groups))?;
-        let expected = Palette::indices_desc(rows * (cols / self.group_size), width)?;
+        let groups = rows * (cols / self.group_size);
+        let expected = Palette::indices_desc(groups, width, weight.byte_len(), palette.byte_len())?;
         if *indices != expected {
             return Err(Error::Shape(format!(
                 "indices must be {expected:?}, not {indices:?}"

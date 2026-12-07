@@ -4,12 +4,12 @@ use std::{assert_matches, collections::BTreeMap};
 
 use half::bf16;
 use rheon_core::{
-    DType, Error, HostMatrix as _, Layout as _, QuantFormat as _, TensorDesc, TensorSource,
-    TensorView,
+    DType, Error, HostMatrix as _, Layout as _, QuantFormat as _, RecordLayout, TensorDesc,
+    TensorSource, TensorView,
 };
 use rheon_quant_mlx::{
     Affine, AffineLayout, AffineParams, AffineTensors, AffineWeight,
-    palette::{self, MAX_WIDTH, PADDING, Palette},
+    palette::{self, BLOCK, MAX_WIDTH, PADDING, Palette},
 };
 
 /// Tensors in memory.
@@ -76,9 +76,11 @@ impl Source {
 
     /// The same matrix with its scales and biases as a palette, under `to`.
     fn paletted(&mut self, from: &str, to: &str) -> u8 {
+        let weight = self.view(&format!("{from}.weight")).bytes().len();
         let p = Palette::new(
             &self.view(&format!("{from}.scales")),
             &self.view(&format!("{from}.biases")),
+            weight,
         )
         .unwrap();
         let t = self.view(&format!("{from}.scales")).desc().dtype;
@@ -367,4 +369,56 @@ fn every_product_of_a_paletted_matrix_equals_the_quantized_ones() {
             }
         }
     }
+}
+
+#[test]
+fn a_matrix_whose_weight_is_whole_blocks_ends_on_a_block_and_the_next_starts_on_one() {
+    // 512 rows of 64 4-bit values: one block of weight. A small matrix after it, and one before, aren't padded.
+    let mut source = Source::default();
+    source.quantized("big", [512, 64], 32, DType::BF16, 300);
+    source.quantized("small", [4, 64], 32, DType::BF16, 3);
+    source.paletted("big", "p");
+    source.paletted("small", "q");
+    let format = affine(32);
+    let layout = |name: &str| format.matrix(&source, name).unwrap().layout();
+    let record = RecordLayout::new([
+        (4, 64, layout("q")),
+        (512, 64, layout("p")),
+        (512, 64, layout("p")),
+        (4, 64, layout("q")),
+    ])
+    .unwrap();
+    let starts: Vec<usize> = record
+        .matrices()
+        .iter()
+        .map(|m| m.parts[0].range.start)
+        .collect();
+    let ends: Vec<usize> = record
+        .matrices()
+        .iter()
+        .map(|m| m.parts[2].range.end)
+        .collect();
+    // The small matrix isn't padded: its indices end with the least padding.
+    assert_eq!(
+        source.view("q.indices").desc().shape,
+        [palette::packed_len(8, 2).unwrap()]
+    );
+    // The large ones end on a block relative to their weight's start, so the next starts on one.
+    assert_eq!((ends[1] - starts[1]) % BLOCK, 0);
+    assert_eq!((starts[2] - starts[1]) % BLOCK, 0);
+    let indices = source.view("p.indices").desc().shape[0];
+    assert!(indices >= palette::packed_len(512 * 2, 9).unwrap());
+    assert!(indices < palette::packed_len(512 * 2, 9).unwrap() + BLOCK);
+    // The padding changes no pair.
+    let (scales, _) = palette::pairs(
+        &source.view("p.palette"),
+        source.view("p.indices").bytes(),
+        0,
+        1024,
+    )
+    .unwrap();
+    assert_eq!(
+        bits(&scales),
+        bits(&source.view("big.scales").to_f32s().unwrap())
+    );
 }

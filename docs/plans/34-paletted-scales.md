@@ -63,7 +63,7 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
 
 - **A layout of affine matrices.** `AffineLayout::Paletted { params, scales, width }` in `rheon-quant-mlx`, beside `Quantized`: the
   weight words as they are, then the palette, `2^width × 2` values of the scales' type (each entry a scale and a bias), then the
-  indices, one per group, row-major, `width` bits each, low bits first, and 4 bytes of padding.
+  indices, one per group, row-major, `width` bits each, low bits first, and at least 4 bytes of padding.
   - **Every index addresses an entry.** The palette always has `2^width` entries: the projection's distinct pairs, sorted by their
     bits, then the last of them repeated. So a corrupt index reads a wrong pair, never outside the palette, with no check in the
     kernel. `width` is at most 25, the most that the 4 bytes read from the byte an index starts in
@@ -75,13 +75,19 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
   - **Its parts follow from the layout.** `parts(rows, cols)` gives the weight, the palette `[2^width, 2]` and the indices
     `[⌈rows × groups × width / 8⌉ + 4]`, so the catalog checks a header's shapes exactly; the format reads a matrix as `Paletted`
     when its tensors are the weight, a `palette` and an `indices`, and the width follows from the palette's length.
+    - **Parts that end on a block.** Copies start each record on a 16 KiB block, and on Apple silicon a piece is read straight into
+    its slot only where its offset is block-aligned ([plan 32](32-aligned-reads.md#aligned-reads)). GLM-5.3's tensors are whole
+    blocks, so every part of a plain record starts on one; a palette and its indices (about 149.5 KB) are not, which would leave
+    68% of a paletted record's bytes, every matrix after the first, read through a thread's buffer and copied. So when a matrix's
+    weight is whole blocks, its indices are padded until the palette and indices end on a block, and the next matrix starts on
+    one: 14,320 bytes in each of GLM-5.3's first two matrices of a record, about 0.2% of it.
   - **`quantized`, not `row_wise`:** every row shares the palette, so a matrix's shards can't be joined by rows. `rows(range)` keeps
     the palette whole and carries the first index's bit offset, so any range works without a copy.
 - **Lossless by construction, and checked.** The writer rebuilds every group's pair from the palette before the record is written: a
   mismatch fails the migration.
 - **Records differ in size.** Experts of one layer may have different widths; the catalog already allows that. A rank's slots are as
-  large as the largest record it reads (today the catalog's largest: on the routing rank that includes the serving rank's experts,
-  which it never reads, so a plain record there would undo a paletted rank's room). The capacity is computed once, from the opened
+    large as the largest record it reads (until this plan, the catalog's largest: on the routing rank that includes the serving
+  rank's experts, which it never reads, so a plain record there would undo a paletted rank's room). The capacity is computed once, from the opened
   reader's largest locally held record (none held: no slots), and everything else that needs it, such as Qwen's preload and the
   run's report, takes the constructed store's count. Widths up to 11 bits cost the largest record under 1% over the median one.
 - **The CPU's arithmetic** reads each group's scale and bias through the palette and is otherwise `Quantized`'s, for each
@@ -131,7 +137,7 @@ projection's own distinct pairs; step 3 rebuilds every group from it.
 | | What | Shows |
 | ---- | ---- | ---- |
 | 1 | Command-buffer times for diagnostics (built) | `RHEON_GPU_TIMES` names a file; every command buffer's commit time, GPU start and end, waits and launches go to it, one line each, written by a thread of its own. A recording's header notes the wall clock it began at (`began`; older headers lack it and still read), so the two join. Off unless set; with it off, nothing is noted. Plan 33's step 3 uses it too |
-| 2 | `Paletted`, and the CPU's arithmetic (built; Metal and CUDA refuse it until theirs) | Packing and unpacking at widths 0 to 25: a palette of one, indices that straddle bytes, the last group against the padding, a corrupt index (a wrong pair, in bounds), `rows` of ranges that start mid-byte. For each arithmetic the CPU supports with the matrix's scales, a paletted matrix's outputs bitwise equal the same matrix as `Quantized`, in `f32` and `bf16`, one and several rows, through both the host-tensor and the record loaders |
+| 2 | `Paletted`, and the CPU's arithmetic (built, with the block padding; Metal and CUDA refuse it until theirs) | Packing and unpacking at widths 0 to 25: a palette of one, indices that straddle bytes, the last group against the padding, a corrupt index (a wrong pair, in bounds), `rows` of ranges that start mid-byte. For each arithmetic the CPU supports with the matrix's scales, a paletted matrix's outputs bitwise equal the same matrix as `Quantized`, in `f32` and `bf16`, one and several rows, through both the host-tensor and the record loaders |
 | 3 | The migration and verify (built, [migrated](#migrated-glm-53s-experts)) | A paletted copy round-trips through rheon's reader and an independent safetensors reader, opens, verifies, and fails verify for a changed index, palette entry, padding or weight; a version 1 copy still opens and a version-1-only reader refuses version 2; a 26-bit matrix fails the migration, but not when its expert is excluded (a matrix of 2^25 + 1 pairs is too large for a unit test: an encoding that fails for one expert's matrices stands in, and widths are tested in step 2); a paletted copy copied without `palette` keeps its bytes and version; a subset copy, a copy of a copy, with checksums and without, and a whole model folder. On hardware: GLM-5.3's experts migrated and verified, and each rank's largest record and slot counts at its budget reported |
 | 4 | Metal's fused kernels | Every path of `fused_tile` (fast and not; rows, picked with 1 and 4 lanes, routed; widths 0 to 25; mixed widths in one launch; in a store and backend fixture whose catalog describes some experts plain and some paletted, both in one call, picked and routed, the routed case through picks read on the host; a nonzero expert through the full routed call, `order_route` included, with plain and with paletted tables, and a selected absent expert failing as today): bitwise equal to `Quantized`. Then every routed expert of GLM-5.3, each projection on fixed rows of one and two, plain against paletted, through production dispatch, on both hosts: bytes compared, counted and reported. A paletted expert on `Stored`, `Rounded` and CUDA fails the build of the rank that would run it |
 | 5 | A made-up GLM-5 on 2 and 3 emulated ranks with uneven budgets | Paletted copies on some ranks and not others, and on all: logits bitwise equal to plain copies at every step, drafts and rejected checks included; each rank's slot size from its own records |
@@ -165,14 +171,15 @@ says. One build; three arms on both ranks:
 | B | Paletted copies | Exactly A's counts (`store.slots`, below), checked in the run's report | B against A: the layout at equal room, reads included |
 | C | Paletted copies | Today's budgets | C against B: the room. C against A: what a user sees |
 
-- **An exact slot count.** `store.gib` takes whole GiB, which can't hit A's counts with paletted records, so `store.slots`, absent
-  unless set, replaces the count `gib` gives (with `gib` still required), for measurements like this one.
+- **An exact slot count (built).** `store.gib` takes whole GiB, which can't hit A's counts with paletted records, so `store.slots`,
+  absent unless set, replaces the count `gib` gives (with `gib` still required), for measurements like this one. Each run reports
+  its store's slots and their bytes (`room`).
 - **Timed:** six blocks of three runs, one block in each order of the arms; each run with both processes restarted and the serving
   rank's file cache purged, as today. Ms a token after the first eight, prompt time, and the same token ids in every run. For each
   pair of arms, the six within-block differences, their mean and 95% interval (Student's t, five degrees of freedom). A block that ran beside another job is named.
 - **Where it went:** a diagnostic run of each arm with step 1's times and store recordings on both ranks: the waits before local
   experts and before the reply, per token over all 128 tokens, as in the measurements above; demand misses per rank, and reads and
-  bytes per disk.
+  bytes per disk, with how many pieces went straight into their slots and how many through a buffer.
 - **What it costs the GPU:** with the experts resident, each rank's decode selections from the recordings, plain against paletted,
   with GPU times, on both hosts; one row and two.
 - **Room:** each rank's slots, largest record and allocated bytes, per arm.
