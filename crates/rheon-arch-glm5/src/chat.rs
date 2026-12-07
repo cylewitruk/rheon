@@ -111,6 +111,10 @@ impl Format for Glm5 {
         &self.defaults
     }
 
+    fn bytes(&self, id: u32) -> &[u8] {
+        self.tokens().bytes(id)
+    }
+
     fn encode(&self, conversation: &Conversation, settings: &Settings) -> Result<Encoded> {
         self.templated.encode(conversation, settings)
     }

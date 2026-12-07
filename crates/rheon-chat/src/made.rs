@@ -3,11 +3,14 @@
 //! The format's tokens are every byte, then `<think>`, `</think>`, `<call>`, `</call>` and `<end>` as specials; it encodes a
 //! conversation as its debug text and ends with `<think>` as the generation prefix; a call is `name key=value …`, values JSON.
 
-use std::{env, fs};
+use std::{
+    env, fs,
+    sync::{atomic::Ordering, mpsc},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use rheon_core::Result as EngineResult;
-use rheon_sample::{Chooser, Limit, Pick, Read, TokenEngine};
+use rheon_core::{Error as EngineError, Result as EngineResult};
+use rheon_sample::{Chooser, Likely, Limit, Logprobs, Pick, Read, Reading, TokenEngine};
 use rheon_tokens::{Specials, Tokens};
 use serde_json::Value;
 
@@ -168,28 +171,80 @@ impl Format for Made {
     fn defaults(&self) -> &Defaults {
         &self.defaults
     }
+
+    fn bytes(&self, id: u32) -> &[u8] {
+        self.tokens.bytes(id)
+    }
 }
 
 /// An engine whose model wants to write `script`: each pick is the script's next id if the limit admits it; else the call opener
 /// if allowed, or an allowed set's first id; else a call's or reasoning's closer, or a space. It records every limit it was given
-/// for a pick it made.
+/// for a pick it made. Its log probabilities are made up: the `k`th pick's is `-k / 4`, and its top alternatives are the pick and the
+/// ids after it, each 1 less likely than the one before, the last negative infinity. It reads a prompt in chunks, stopping between
+/// them when asked, and may wait for word before each. It may fail after some picks.
 pub struct Scripted {
     script: Vec<u32>,
     at: usize,
     /// Every limit it was given for a pick it made.
     pub limits: Vec<Limit>,
-    held: Option<u32>,
+    held: Option<Pick>,
+    chunk: usize,
+    gate: Option<mpsc::Receiver<()>>,
+    /// How many more picks it decodes before it fails.
+    failing: Option<usize>,
 }
 
 impl Scripted {
-    /// An engine whose model wants to write `script`.
+    /// An engine whose model wants to write `script`, reading a prompt in one chunk.
     pub fn new(script: Vec<u32>) -> Self {
         Self {
             script,
             at: 0,
             limits: Vec::new(),
             held: None,
+            chunk: usize::MAX,
+            gate: None,
+            failing: None,
         }
+    }
+
+    /// Fails to decode after `picks` picks.
+    #[must_use]
+    pub const fn failing_after(mut self, picks: usize) -> Self {
+        self.failing = Some(picks);
+        self
+    }
+
+    /// Reads prompts in chunks of `chunk` ids, each after a word from `gate`.
+    #[must_use]
+    pub fn chunked(mut self, chunk: usize, gate: mpsc::Receiver<()>) -> Self {
+        self.chunk = chunk.max(1);
+        self.gate = Some(gate);
+        self
+    }
+
+    /// The pick under `limit`, with log probabilities if `chooser` asks for them.
+    fn choose(&mut self, chooser: &Chooser, limit: &Limit) -> Pick {
+        let k = self.at;
+        let token = self.pick(limit);
+        let logprobs = chooser.logprobs.map(|n| {
+            #[expect(clippy::cast_precision_loss, reason = "a test's few picks")]
+            let chosen = -(k as f32) / 4.0;
+            let top = (0..u32::from(n))
+                .map(|i| Likely {
+                    token: token + i,
+                    logprob: if i + 1 == u32::from(n) && n > 1 {
+                        f32::NEG_INFINITY
+                    } else {
+                        #[expect(clippy::cast_precision_loss, reason = "a few alternatives")]
+                        let less = i as f32;
+                        chosen - less
+                    },
+                })
+                .collect();
+            Logprobs { chosen, top }
+        });
+        Pick { token, logprobs }
     }
 
     fn pick(&mut self, limit: &Limit) -> u32 {
@@ -219,23 +274,51 @@ impl Scripted {
 }
 
 impl TokenEngine for Scripted {
-    fn read(&mut self, ids: &[u32], _chooser: &Chooser, limit: &Limit) -> EngineResult<Read> {
-        self.held = Some(self.pick(limit));
+    fn read(&mut self, ids: &[u32], chooser: &Chooser, limit: &Limit) -> EngineResult<Read> {
+        self.read_with(ids, chooser, limit, Reading::default())
+    }
+
+    fn read_with(
+        &mut self,
+        ids: &[u32],
+        chooser: &Chooser,
+        limit: &Limit,
+        how: Reading<'_>,
+    ) -> EngineResult<Read> {
+        let mut read = 0;
+        for chunk in ids.chunks(self.chunk) {
+            if let Some(gate) = &self.gate {
+                let _ = gate.recv();
+            }
+            if how.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                return Ok(Read {
+                    reused: 0,
+                    read,
+                    again: 0,
+                    stopped: true,
+                });
+            }
+            read += chunk.len();
+        }
+        self.held = Some(self.choose(chooser, limit));
         Ok(Read {
             reused: 0,
-            read: ids.len(),
+            read,
             again: 0,
+            stopped: false,
         })
     }
 
-    fn decode(&mut self, _chooser: &Chooser, limit: &Limit) -> EngineResult<Pick> {
-        let token = match self.held.take() {
+    fn decode(&mut self, chooser: &Chooser, limit: &Limit) -> EngineResult<Pick> {
+        if let Some(left) = &mut self.failing {
+            if *left == 0 {
+                return Err(EngineError::Shape("a device that failed".into()));
+            }
+            *left -= 1;
+        }
+        Ok(match self.held.take() {
             Some(held) => held,
-            None => self.pick(limit),
-        };
-        Ok(Pick {
-            token,
-            logprobs: None,
+            None => self.choose(chooser, limit),
         })
     }
 

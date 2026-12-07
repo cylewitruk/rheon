@@ -36,8 +36,8 @@ use rheon_layers_moe::{
 use rheon_parallel_expert::{
     Copied, Exchange, ExpertParallel, FromCatalog, Landing, Placement, hear,
 };
-use rheon_sample::{Chooser, Limit, Mode, Penalties, Pick, Sampling, TokenEngine};
-use rheon_sched_single::{Held, Read as EngineRead, Settings as EngineSettings};
+use rheon_sample::{Chooser, Limit, Mode, Penalties, Pick, Reading, Sampling, TokenEngine};
+use rheon_sched_single::{Held, Observe, Read as EngineRead, Settings as EngineSettings};
 use rheon_transport::{Requests, Serves};
 use rheon_transport_inproc::{Requester, Server};
 
@@ -3236,7 +3236,8 @@ fn an_engine_decodes_as_steps_by_hand_do() {
             EngineRead {
                 reused: 0,
                 read: 6,
-                again: 0
+                again: 0,
+                stopped: false,
             }
         );
         let got: Vec<u32> = (0..4).map(|_| engine.decode().unwrap()).collect();
@@ -3261,7 +3262,8 @@ fn greedy_through_the_chooser_interface_picks_as_before() {
             EngineRead {
                 reused: 0,
                 read: 6,
-                again: 0
+                again: 0,
+                stopped: false,
             }
         );
         assert_eq!(tokens_of(&picks), want, "{picks_on_device}");
@@ -3355,7 +3357,8 @@ fn a_held_pick_is_chosen_again_when_the_request_differs() {
         EngineRead {
             reused: 6,
             read: 0,
-            again: 0
+            again: 0,
+            stopped: false,
         }
     );
     assert_eq!(picks, fresh_reply(prompt, &sampler(2), 4));
@@ -3417,7 +3420,8 @@ fn a_pick_whose_point_was_evicted_is_read_from_the_start() {
         EngineRead {
             reused: 0,
             read: 6,
-            again: 0
+            again: 0,
+            stopped: false,
         }
     );
     assert_eq!(picks, fresh_reply(&TOKENS[..6], &sampler(4), 3));
@@ -3444,16 +3448,173 @@ fn a_request_at_an_accepted_guess_is_chosen_as_fresh() {
     assert_eq!(picks, choose_reply(&mut fresh, &boundary, &chooser, 3).1);
 }
 
+/// Sets a stop flag once `after` steps are published.
+struct StopAfter {
+    flag: Arc<AtomicBool>,
+    after: usize,
+    published: AtomicUsize,
+}
+
+impl Observe for StopAfter {
+    fn finished(&self, _kept: usize) {
+        if self.published.fetch_add(1, Ordering::Relaxed) + 1 == self.after {
+            self.flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// An engine like [`new_engine`]'s whose stop flag is set once `after` steps are published (at once, for 0).
+fn stopping_engine(settings: EngineSettings, after: usize) -> (Stopping, Arc<AtomicBool>) {
+    let model = model(DType::F32);
+    let (config, state) = (model.config().clone(), model.state().unwrap());
+    let flag = Arc::new(AtomicBool::new(after == 0));
+    let observe = StopAfter {
+        flag: Arc::clone(&flag),
+        after,
+        published: AtomicUsize::new(0),
+    };
+    let queue = Backend::new().new_queue().unwrap();
+    let engine = rheon_sched_single::Engine::new(
+        Arc::new(Backend::new()),
+        model,
+        config,
+        state,
+        queue,
+        (),
+        settings,
+        observe,
+    )
+    .unwrap();
+    (engine, flag)
+}
+
+type Stopping = rheon_sched_single::Engine<
+    Backend,
+    Model,
+    (),
+    <Backend as rheon_core::Backend>::Queue,
+    StopAfter,
+>;
+
+/// An engine whose read of `prompt`, marked at `mark`, was stopped once `after` steps were published, and that read; its flag is
+/// cleared after.
+fn stopped_read(
+    settings: EngineSettings,
+    prompt: &[u32],
+    mark: Option<usize>,
+    after: usize,
+) -> (Stopping, EngineRead) {
+    let (mut engine, flag) = stopping_engine(settings, after);
+    let reading = Reading {
+        mark,
+        stop: Some(&flag),
+    };
+    let read = TokenEngine::read_with(
+        &mut engine,
+        prompt,
+        &Chooser::greedy(),
+        &Limit::None,
+        reading,
+    )
+    .unwrap();
+    flag.store(false, Ordering::Relaxed);
+    (engine, read)
+}
+
+#[test]
+fn a_read_stopped_between_chunks_leaves_an_engine_that_reads_on_as_a_fresh_one() {
+    // Chunks of 4: the prompt of 9 is read as 4, 4, 1; with a mark at 5, as 4, 1, 4. With saved points and without.
+    let longer = [&TOKENS[..], &[7, 7]].concat();
+    let parted = [&TOKENS[..5], &[7, 7, 7]].concat();
+    let greedy = Chooser::greedy();
+    for points in [8, 0] {
+        let settings = EngineSettings {
+            points,
+            ..settings()
+        };
+        for mark in [None, Some(5)] {
+            let chunks: &[usize] = if mark.is_some() {
+                &[4, 1, 4]
+            } else {
+                &[4, 4, 1]
+            };
+            for after in 0..=chunks.len() {
+                let what = format!("points {points}, mark {mark:?}, stopped after {after} steps");
+                let (_, read) = stopped_read(settings.clone(), &TOKENS, mark, after);
+                let stopped = after < chunks.len();
+                let committed: usize = chunks[..after].iter().sum();
+                assert_eq!(
+                    read,
+                    EngineRead {
+                        reused: 0,
+                        read: committed,
+                        again: 0,
+                        stopped,
+                    },
+                    "{what}"
+                );
+                for prompt in [&TOKENS[..], &longer, &parted] {
+                    let (mut engine, _) = stopped_read(settings.clone(), &TOKENS, mark, after);
+                    assert_eq!(
+                        tokens_of(&choose_reply(&mut engine, prompt, &greedy, 3).1),
+                        tokens_of(&fresh_reply(prompt, &greedy, 3)),
+                        "{what}, then {prompt:?}"
+                    );
+                }
+                // A conversation that parts at 5 goes on from where a stopped read is, up to the part; after a whole read, only
+                // from the mark's saved point.
+                if mark.is_some() {
+                    let (mut engine, _) = stopped_read(settings.clone(), &TOKENS, mark, after);
+                    let reused = choose_reply(&mut engine, &parted, &greedy, 0).0.reused;
+                    let want = match (stopped, points) {
+                        (true, _) => committed.min(5),
+                        (false, 0) => 0,
+                        (false, _) => 5,
+                    };
+                    assert_eq!(reused, want, "{what}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_read_stopped_at_once_keeps_the_point_it_went_on_from() {
+    // A saved point after 4 holds its pick; a read that goes on from it stops before its first chunk.
+    let greedy = Chooser::greedy();
+    let (mut engine, flag) = stopping_engine(settings(), usize::MAX);
+    choose_reply(&mut engine, &TOKENS[..4], &greedy, 0);
+    flag.store(true, Ordering::Relaxed);
+    let reading = Reading {
+        mark: None,
+        stop: Some(&flag),
+    };
+    let read =
+        TokenEngine::read_with(&mut engine, &TOKENS, &greedy, &Limit::None, reading).unwrap();
+    assert_eq!((read.read, read.stopped), (0, true));
+    flag.store(false, Ordering::Relaxed);
+    for prompt in [&TOKENS[..4], &TOKENS[..]] {
+        assert_eq!(
+            tokens_of(&choose_reply(&mut engine, prompt, &greedy, 3).1),
+            tokens_of(&fresh_reply(prompt, &greedy, 3)),
+            "{prompt:?}"
+        );
+    }
+}
+
 #[test]
 fn a_marked_read_saves_a_point_inside_it() {
     // A conversation whose next turn parts before the prompt's end reuses up to the mark.
     let mut engine = new_engine(settings());
-    TokenEngine::read_marked(
+    TokenEngine::read_with(
         &mut engine,
         &TOKENS[..8],
         &Chooser::greedy(),
         &Limit::None,
-        5,
+        Reading {
+            mark: Some(5),
+            stop: None,
+        },
     )
     .unwrap();
     let parted = [&TOKENS[..5], &[7, 7, 7]].concat();
@@ -3463,7 +3624,8 @@ fn a_marked_read_saves_a_point_inside_it() {
         EngineRead {
             reused: 5,
             read: 3,
-            again: 0
+            again: 0,
+            stopped: false,
         }
     );
     assert_eq!(
@@ -3551,12 +3713,15 @@ fn penalties_count_only_the_reply_whatever_reads_the_prompt() {
             chunk,
             ..settings()
         });
-        TokenEngine::read_marked(
+        TokenEngine::read_with(
             &mut marked,
             prompt,
             &penalized,
             &Limit::None,
-            prompt.len() - 1,
+            Reading {
+                mark: Some(prompt.len() - 1),
+                stop: None,
+            },
         )
         .unwrap();
         assert_eq!(
@@ -3750,7 +3915,8 @@ fn a_row_the_device_leaves_to_the_host_is_chosen_there_and_kept() {
         EngineRead {
             reused: 6,
             read: 0,
-            again: 0
+            again: 0,
+            stopped: false,
         }
     );
     assert_eq!(picks, fresh_reply(prompt, &sampler(2), 4));
@@ -3801,7 +3967,8 @@ fn a_follow_up_reads_only_what_it_adds() {
         EngineRead {
             reused: 5,
             read: 0,
-            again: 0
+            again: 0,
+            stopped: false,
         }
     );
     assert_eq!(engine.decode().unwrap(), pick);
@@ -3812,7 +3979,8 @@ fn a_follow_up_reads_only_what_it_adds() {
         EngineRead {
             reused: 5,
             read: 3,
-            again: 0
+            again: 0,
+            stopped: false,
         }
     );
     let mut fresh = new_engine(settings());
@@ -3828,7 +3996,8 @@ fn a_follow_up_reads_only_what_it_adds() {
         EngineRead {
             reused: 5,
             read: 1,
-            again: 0
+            again: 0,
+            stopped: false,
         }
     );
     let mut fresh = new_engine(settings());
@@ -3870,7 +4039,8 @@ fn an_end_token_is_returned_once_and_a_tool_goes_on_after_it() {
         EngineRead {
             reused: 5,
             read: 3,
-            again: 0
+            again: 0,
+            stopped: false,
         }
     );
     let mut fresh = new_engine(settings());
@@ -3892,7 +4062,8 @@ fn the_least_recently_used_point_goes_first() {
         EngineRead {
             reused: 0,
             read: 4,
-            again: 0
+            again: 0,
+            stopped: false,
         }
     );
     // A marked start is kept like any point.
@@ -3904,7 +4075,8 @@ fn the_least_recently_used_point_goes_first() {
         EngineRead {
             reused: 0,
             read: 5,
-            again: 0
+            again: 0,
+            stopped: false,
         }
     );
 }
@@ -3923,7 +4095,8 @@ fn a_reset_reuses_saved_points_and_marks_keep_what_is_held() {
         EngineRead {
             reused: 5,
             read: 0,
-            again: 0
+            again: 0,
+            stopped: false,
         }
     );
     assert_eq!(engine.held(), Held::Ready(pick));
@@ -4343,7 +4516,8 @@ fn a_point_whose_state_pairs_its_pick_goes_on_only_with_that_pick() {
         EngineRead {
             reused: 5,
             read: 3,
-            again: 0
+            again: 0,
+            stopped: false,
         }
     );
     let mut fresh = engine_of(guessing_model());

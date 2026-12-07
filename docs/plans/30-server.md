@@ -85,6 +85,12 @@ on ids, timestamps or cached counts.
 4. With log probabilities, `choices[].logprobs` beside `delta`.
 5. A chunk with an empty `delta` and the choice's `finish_reason`.
 
+One accumulator per choice turns the runner's events into deltas, and the whole reply is what it accumulates, so the two can't
+differ: text as released, an unreadable call's raw text as `delta.content` in place, a closed call as one `tool_calls` entry with its
+index in the choice; an unfinished call's text is held and sent last, before the finish chunk, as the whole reply appends it; a
+choice whose content, reasoning and calls are all absent sends `delta.content: ""` there, as the whole message has `""`. Markers
+with no Chat field (phase, reasoning cut) send nothing. Call indices and log probabilities start again with each choice.
+
 Then, with `include_usage`, one chunk with `choices: []` and the request's `usage` (every earlier chunk has `usage: null`); then
 `data: [DONE]`. While a request waits in the queue or its prompt is read, the stream sends SSE comment lines now and then, so clients
 and proxies keep the connection.
@@ -100,10 +106,21 @@ fragment.
 is the generated ids the reader assigned to reasoning, wherever they are in the reply, a generated closing delimiter included and the
 prefilled prefix not (0 with reasoning off).
 
-**Log probabilities:** `logprobs.content[]`, one entry per token of shown content, each with `token`, `bytes`, `logprob` and
-`top_logprobs` alternatives; `bytes` makes a character split across tokens exact; a token cut by a stop string keeps its entry. They
-are rheon's: the model's distribution before penalties and temperature. Negative infinity is sent as `-9999.0`, as other local servers
-do, so every value is finite JSON.
+**Log probabilities:** `logprobs.content[]` (with `refusal: null`), one entry per generated id the reader settled as visible text, in
+order, each with `token` (the id's bytes as text, invalid UTF-8 replaced), `bytes`, `logprob` and `top_logprobs` alternatives; `bytes`
+makes a character split across tokens exact. A reader settles each id it is given as reasoning, visible text or markup once it knows
+(`Reader::settle`): at once in a tagged family, at the reply's end in one whose call opener is ordinary text. A call's ids are markup,
+read or not, though an unreadable or unfinished call's text is shown. Each pushed id settles once, oldest first, and what `end`
+settles is taken before the events it releases; the end token isn't pushed (the reader learns it as the end's cause) and has no
+entry. Entries follow what the reader settled, not the returned bytes: an id of visible text keeps its entry when a stop string or a
+trimmed edge hides its text (two ids spelling a stop string at the start give `content: ""` and two entries), and an id whose text a
+release carries past a matched stop string keeps its too. Carrying ids through trimming and stop holding in every family, for
+entries that match the bytes exactly, is left out. They are rheon's: the model's distribution before
+penalties and temperature. Negative infinity is sent as `-9999.0`, as other local servers do, so every value is finite JSON; a pick
+with no log probabilities (a forced pick on a row with a NaN) has `logprob: -9999.0` and no alternatives. OpenAI also uses `-9999.0`
+for a pick outside the top 20; rheon's chosen value is always the pick's own. Streamed, entries go with the next chunk of their choice
+that carries `delta.content`, and those left with its finish chunk, so a choice's entries, joined, are the whole reply's. An id's bytes
+are the format's (`Format::bytes`).
 
 ## Responses
 
@@ -209,12 +226,27 @@ The engine is synchronous and owned by one thread; the HTTP side is asynchronous
 - **One request at a time,** in order of arrival. A request whose client left while it waited is skipped. Long prompts and several
   choices make others wait; that wait is logged, and several conversations in one step are [helpers](09-helpers.md)' work.
 - **Cancellation** is checked between prompt chunks as well as between decoded tokens: `read` takes a flag and stops after the chunk in
-  flight, which commits as every step does, so the engine stays whole and a later request reuses what was read.
-- **Back-pressure.** A reply's events go through a bounded buffer to its connection. With one engine thread, a reader that falls behind
-  stalls everyone behind it: the engine waits for room. What bounds that is a budget of time spent blocked on one reply's buffer,
-  cumulative over the reply (not reset by each send), after which the reply is cancelled; the queue's length is bounded too, with
+  flight, which commits as every step does, so the engine stays whole and a later request reuses what was read. Each admitted request
+  has a stop flag, set when its connection goes (its response or stream is dropped) or its send budget runs out. The runner checks it
+  before each decoded id and gives it to the engine's read (`TokenEngine::read_with`, which also carries the saved point's mark, in
+  place of `read_marked`). The engine checks it before each chunk of the prompt's own ids, the first included, on both sides of the
+  mark, and saves the mark's point only if it was reached. A read that stops returns marked stopped, with the ids it took from a saved
+  point and the ids it read; nothing is decoded after it. The conversation is then where the read went (a saved point, with what it holds) and
+  the chunks committed after it; a later read goes on from it as `fits` allows, as from any point. A read again to choose a held pick anew isn't stopped. If the last chunk completes, the read is
+  whole, and the runner stops before its first decode. An engine whose read can't be cut reads whole. A stopped run ends as cancelled:
+  what it gave stays given, what the reader held isn't released, the request's other choices don't run, and its telemetry line says so.
+- **Back-pressure.** A reply's chunks go through a bounded buffer to its connection. With one engine thread, a reader that falls behind
+  stalls everyone behind it: the engine waits for room. What bounds that is a budget of time spent blocked on one request's buffer,
+  cumulative over its choices (not reset by each send), after which the request is cancelled; the queue's length is bounded too, with
   requests beyond it answered 503. Both are settings, each of which can be turned off (no budget, no bound), so one slow or stuck client
-  can't hold the engine unless that is what's configured; their defaults are chosen when measured.
+  can't hold the engine unless that is what's configured; their defaults are chosen when measured, and until then both are off. A send
+  that finds the buffer full waits, without polling, for room, the connection's end or what is left of the budget, whichever comes
+  first; only that wait is charged. The request's outcome (its reports, an engine failure, or cancelled) goes on a channel of its own,
+  so reporting it never needs room in the buffer. Whole replies go through the same buffer to their handler, which reads it as it fills
+  and answers once it has read every chunk and the outcome has come, so a chunk still buffered is never lost: an engine failure is a
+  500 body, a spent budget a 503 body (`code: "send_budget"`); streamed, either is the error event above, with no `[DONE]` after it. A
+  request cancelled because its connection went sends nothing more. The buffer's size, in
+  chunks, is a setting too. A stream carries the request's stop flag and telemetry line with it, so both outlive the handler.
 - **Prefix reuse across turns.** The engine goes on from the longest compatible saved state, which may lie before where two
   conversations differ, and reports what it reused. Eight points are shared by every conversation the server sees; whether marking a
   point at each reply's end (`mark`) pays is measured apart from plan 29's generation-prefix point.
@@ -265,10 +297,15 @@ Completions, tested before it is claimed.
   mid-stream error raised. It parses more loosely than the raw fixtures (a stream chunk without `finish_reason` reads the same), so
   the fixtures, not the client, decide the bytes. And LiteLLM; on a made-up model, offline.
 - **Equivalence:** the streamed events, assembled, equal the whole reply: several tool calls and a truncated call in both chat APIs;
-  log probabilities and usage in each API; `n = 2` in Chat Completions and completions.
+  log probabilities and usage in each API; `n = 2` in Chat Completions and completions. Each against a fixture's own expected ids,
+  entries and text per choice (a plain answer, a tool-only turn), not only against the other path, from the same seed and the same
+  saved points.
 - **Repeatable:** the same seeded request twice gives the same choices and messages, tool-call ids normalized.
 - **Queue and cancellation:** a client gone while queued, during a long prompt and while decoding, a slow reader and a trickling one:
-  the engine stays ready, the next queued request starts when the blocked-send budget runs out, and its reply equals a fresh engine's.
+  the engine stays ready, the next queued request starts when the blocked-send budget runs out, and its reply equals a fresh engine's. A
+  read stopped before its first chunk, between chunks on either side of a mark, and with its last chunk read; then the same prompt and
+  a longer one, each equal to a fresh engine's, with saved points and without; a flag set before the read, on a prompt that goes on
+  from a saved point holding a pick. A one-chunk buffer with the outcome ready before the reader: every chunk arrives, then the end.
 - **Reuse:** conversations A, B, A with eviction, against a fresh seeded run; reused counts recorded.
 - **Two hosts:** ready only after the peer; a lost peer; shutdown.
 
@@ -277,8 +314,9 @@ Completions, tested before it is claimed.
 | Crate | What changes |
 | ---- | ---- |
 | `rheon-serve` (new) | The server and its program |
+| `rheon-sample` | `TokenEngine::read_with`, a read with a mark and a stop flag, in place of `read_marked`; `Read.stopped` |
 | `rheon-sched-single` | `read` stops between chunks when asked |
-| `rheon-chat` | `prepare`, which encodes and checks a request before it waits, and `run_prepared`; a context refusal of its own; the made-up format and scripted engine of its tests, behind the `made` feature, for the server's |
+| `rheon-chat` | `prepare`, which encodes and checks a request before it waits, and `run_prepared`; a context refusal of its own; the made-up format and scripted engine of its tests, behind the `made` feature, for the server's; `Reader::settle`, in place of `Reader::reasoning`; `Format::bytes`; a runner that takes a stop flag and a listener (`Listen`: each event, and each pick of visible text once settled), and ends a stopped run as `Finish::Cancelled` |
 
 Outside crates, used where they fit, rheon's own code where they don't:
 
@@ -304,14 +342,28 @@ Outside crates, used where they fit, rheon's own code where they don't:
 
 **Step 1 done.** `rheon-serve` serves `POST /v1/chat/completions` whole, `GET /v1/models` and `GET /health`, over one engine thread
 and a queue with an optional bound; requests are prepared (encoded and checked, their seed resolved once for every choice) before
-they wait. Every field of the request table is read: those that change the reply and aren't served are refused by name, `stream`
-and `logprobs` among them until step 2, and malformed history is refused with the path of its field. One telemetry line per
-request, refusals and cancellations included, written by a thread of its own to standard error or a channel. A reply of nothing is
-empty text, so it goes back as history. Tests on the made-up format: a whole reply byte for byte, a tool turn, a call cut by the
-limit, two choices, an empty reply sent back, unknown and ignored fields, 38 refusals with their `param` and `code` (none reaches
-the engine), an overlong prompt, a body over its limit, a full queue, a client gone while queued (skipped, and its line written
-once), an engine that fails to start with a request waiting and one that panics, telemetry of a refusal, models and health; and a
-Rust client, `async-openai`, reading a whole reply, the model list and a refusal over a socket. Not yet: the program.
+they wait. Every field of the request table is read: those that change the reply and aren't served are refused by name, and
+malformed history is refused with the path of its field. One telemetry line per request, refusals and cancellations included,
+written by a thread of its own to standard error or a channel. A reply of nothing is empty text, so it goes back as history. Tests on
+the made-up format: a whole reply byte for byte, a tool turn, a call cut by the limit, two choices, an empty reply sent back, unknown
+and ignored fields, refusals with their `param` and `code` (none reaches the engine), an overlong prompt, a body over its limit, a
+full queue, a client gone while queued (skipped, and its line written once), an engine that fails to start with a request waiting
+and one that panics, telemetry of a refusal, models and health; and `async-openai` reading a whole reply, the model list and a
+refusal over a socket.
+
+**Step 2 done.** Streaming, with usage at the end when asked; log probabilities of visible text, settled by each family's reader;
+a stop flag per request, which the engine reads between prompt chunks and the runner before each pick; a bounded buffer per request
+with a blocked-send budget (both settings, the budget off until measured), and the outcome on a channel of its own. Tests on the
+made-up format: the streamed chunks byte for byte; streamed chunks joined equal the whole reply, and each the script's text, for a
+plain answer, a tool-only turn, several calls, a call cut by the limit, two choices and log probabilities; entries of visible text only,
+a stop string that hides two ids, an unfinished call's text with none; an engine failure mid-stream as an error event with no
+`[DONE]`; a one-chunk buffer and a slow reader losing nothing; a reader behind past the budget cancelled with `send_budget`, and the
+next request served; a reader whose every wait is shorter than the budget, cancelled as the waits add up past it while a queued
+request is served, its line saying so though its stream was dropped unread; a client gone while decoding and during its prompt, the read stopping between chunks; 41 refusals with their
+`param` and `code`. The runner cancels a run whose flag is set at its last pick, releasing nothing held; a JSON-shaped reader settles a candidate
+call's ids at the end, as markup or as text. On a made-up GLM-5 model, a read stopped before, between and after its chunks, on either side of a mark, with
+saved points and without, then read on as a fresh engine; one stopped at once keeps the point it went on from. `async-openai` reads
+a whole reply, a streamed one and the model list, and raises a refusal and a failure mid-stream. Not yet: the program.
 
 ## Not in this plan
 

@@ -5,13 +5,16 @@
 
 use std::assert_matches;
 
-use std::{env, fs};
+use std::{
+    env, fs,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rheon_chat::{
     Arguments, Call, Cause, Content, Conversation, Defaults, Encoded, Event, Finish, Format,
-    Limits, Message, Phase, Piece, Reader, Reply, Request, Result, Settings, Tool, ToolCall,
-    ToolChoice, json::dumps, run,
+    Limits, Listen, Message, Phase, Piece, Reader, Region, Reply, Request, Result, Settings, Tool,
+    ToolCall, ToolChoice, json::dumps, prepare, run, run_prepared,
 };
 use rheon_core::Result as EngineResult;
 use rheon_sample::{Chooser, Limit, Pick, Read, TokenEngine};
@@ -92,12 +95,16 @@ struct JsonReader<'a> {
     decoder: Decoder<'a>,
     held: String,
     deciding: bool,
+    /// The ids of the held text, unsettled.
+    pending: usize,
+    settled: Vec<Region>,
 }
 
 impl Reader for JsonReader<'_> {
     fn push(&mut self, id: u32) -> Vec<Event> {
         let text = self.decoder.push(id);
         if !self.deciding {
+            self.settled.push(Region::Text);
             return if text.is_empty() {
                 Vec::new()
             } else {
@@ -105,10 +112,12 @@ impl Reader for JsonReader<'_> {
             };
         }
         self.held.push_str(&text);
+        self.pending += 1;
         if self.held.trim_start().is_empty() || self.held.trim_start().starts_with('{') {
             return Vec::new();
         }
         self.deciding = false;
+        self.settle_pending(Region::Text);
         vec![Event::Content(std::mem::take(&mut self.held))]
     }
 
@@ -123,8 +132,10 @@ impl Reader for JsonReader<'_> {
                 .remove("parameters")
                 .and_then(|p| p.as_object().cloned())
                 .unwrap_or_default();
+            self.settle_pending(Region::Markup);
             return vec![call_of(&name, arguments)];
         }
+        self.settle_pending(Region::Text);
         if held.is_empty() {
             Vec::new()
         } else {
@@ -132,8 +143,16 @@ impl Reader for JsonReader<'_> {
         }
     }
 
-    fn reasoning(&self) -> bool {
-        false
+    fn settle(&mut self) -> Vec<Region> {
+        std::mem::take(&mut self.settled)
+    }
+}
+
+impl JsonReader<'_> {
+    /// Settles the held ids as `region`.
+    fn settle_pending(&mut self, region: Region) {
+        let pending = std::mem::take(&mut self.pending);
+        self.settled.extend(std::iter::repeat_n(region, pending));
     }
 }
 
@@ -186,6 +205,8 @@ impl Format for JsonText {
             decoder: self.tokens.decoder(),
             held: String::new(),
             deciding: true,
+            pending: 0,
+            settled: Vec::new(),
         })
     }
 
@@ -205,6 +226,10 @@ impl Format for JsonText {
 
     fn defaults(&self) -> &Defaults {
         &self.defaults
+    }
+
+    fn bytes(&self, id: u32) -> &[u8] {
+        self.tokens.bytes(id)
     }
 }
 
@@ -257,7 +282,7 @@ struct HeadedReader<'a> {
     tokens: &'a Tokens,
     place: Where,
     body: Vec<u32>,
-    reasoning: bool,
+    settled: Vec<Region>,
 }
 
 /// The channel's name, and a recipient written before or after it.
@@ -275,8 +300,14 @@ fn header(before: &str, channel: &str) -> (String, Option<String>) {
 
 impl Reader for HeadedReader<'_> {
     fn push(&mut self, id: u32) -> Vec<Event> {
-        self.reasoning =
-            matches!(&self.place, Where::Body { channel, .. } if channel == "analysis");
+        let markers = [START, END, CHANNEL, MESSAGE];
+        self.settled.push(match &self.place {
+            Where::Body { channel, .. } if channel == "analysis" => Region::Reasoning,
+            Where::Body {
+                recipient: None, ..
+            } if !markers.contains(&id) => Region::Text,
+            _ => Region::Markup,
+        });
         let mut out = Vec::new();
         match id {
             START | END => self.place = Where::Header(String::new(), None),
@@ -336,8 +367,8 @@ impl Reader for HeadedReader<'_> {
         }
     }
 
-    fn reasoning(&self) -> bool {
-        self.reasoning
+    fn settle(&mut self) -> Vec<Region> {
+        std::mem::take(&mut self.settled)
     }
 }
 
@@ -418,7 +449,7 @@ impl Format for Headed {
             tokens: &self.tokens,
             place: Where::Header("assistant".into(), None),
             body: Vec::new(),
-            reasoning: false,
+            settled: Vec::new(),
         })
     }
 
@@ -439,6 +470,10 @@ impl Format for Headed {
     fn defaults(&self) -> &Defaults {
         &self.defaults
     }
+
+    fn bytes(&self, id: u32) -> &[u8] {
+        self.tokens.bytes(id)
+    }
 }
 
 // ---- An engine that writes a script ------------------------------------------------------------------------------------
@@ -455,6 +490,7 @@ impl TokenEngine for Scripted {
             reused: 0,
             read: ids.len(),
             again: 0,
+            stopped: false,
         })
     }
 
@@ -640,4 +676,106 @@ fn a_call_found_at_the_reader_s_end_ends_a_limited_reply_as_a_call() {
     let report = run(&format, &mut engine, &request, |e| events.push(e)).unwrap();
     assert_eq!(report.finish, Finish::FirstCall);
     assert_eq!(Reply::from_events(events).calls().count(), 1);
+}
+
+/// Records the picks settled as visible text.
+#[derive(Default)]
+struct Settled(Vec<u32>);
+
+impl Listen for Settled {
+    fn event(&mut self, _: Event) {}
+
+    fn text(&mut self, pick: &Pick) {
+        self.0.push(pick.token);
+    }
+}
+
+#[test]
+fn a_candidate_call_s_ids_settle_at_the_end_as_markup_or_text() {
+    let format = JsonText::new();
+    let user = json!({"role": "user", "content": "find x"});
+    let request = Request {
+        conversation: Conversation {
+            tools: tools(),
+            ..Conversation::from_openai(&[user], &[]).unwrap()
+        },
+        parallel_tool_calls: true,
+        max_tokens: Some(64),
+        ..Request::default()
+    };
+    let prepared = prepare(&format, &request).unwrap();
+    for (reply, text) in [
+        (r#"{"name": "find", "parameters": {"q": "x"}}"#, false),
+        (r#"{"q": 1} ok"#, true),
+    ] {
+        let ids = format.tokens.encode(reply, Specials::Plain).unwrap();
+        let mut engine = Scripted {
+            script: [&ids[..], &[TURN]].concat(),
+            at: 0,
+            ends: format.defaults().ends.clone(),
+        };
+        let mut settled = Settled::default();
+        run_prepared(
+            &format,
+            &mut engine,
+            &prepared,
+            0,
+            &AtomicBool::new(false),
+            &mut settled,
+        )
+        .unwrap();
+        assert_eq!(settled.0, if text { ids } else { Vec::new() }, "{reply}");
+    }
+}
+
+/// Sets a stop flag at its first pick of visible text, and records the events after it.
+struct StopsAtText<'a> {
+    stop: &'a AtomicBool,
+    after: Vec<Event>,
+}
+
+impl Listen for StopsAtText<'_> {
+    fn event(&mut self, event: Event) {
+        if self.stop.load(Ordering::Relaxed) {
+            self.after.push(event);
+        }
+    }
+
+    fn text(&mut self, _: &Pick) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn a_run_stopped_as_its_reader_settles_at_the_end_releases_nothing() {
+    // Plain JSON text, held until the end as a candidate call, then settled as text: the flag set there cancels the run.
+    let format = JsonText::new();
+    let user = json!({"role": "user", "content": "find x"});
+    let request = Request {
+        conversation: Conversation {
+            tools: tools(),
+            ..Conversation::from_openai(&[user], &[]).unwrap()
+        },
+        parallel_tool_calls: true,
+        max_tokens: Some(64),
+        ..Request::default()
+    };
+    let prepared = prepare(&format, &request).unwrap();
+    let ids = format
+        .tokens
+        .encode(r#"{"q": 1} ok"#, Specials::Plain)
+        .unwrap();
+    let mut engine = Scripted {
+        script: [&ids[..], &[TURN]].concat(),
+        at: 0,
+        ends: format.defaults().ends.clone(),
+    };
+    let stop = AtomicBool::new(false);
+    let mut listen = StopsAtText {
+        stop: &stop,
+        after: Vec::new(),
+    };
+    let report = run_prepared(&format, &mut engine, &prepared, 0, &stop, &mut listen).unwrap();
+    assert_eq!(report.finish, Finish::Cancelled);
+    assert_eq!(listen.after, Vec::<Event>::new());
 }

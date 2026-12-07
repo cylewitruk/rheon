@@ -5,7 +5,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{self, AtomicBool},
+};
 
 use half::{bf16, f16};
 use rheon_core::{
@@ -20,7 +23,7 @@ use rheon_layers_base::{BestTokens, Choices, Choosing, ChoosingOn, OnHost, Outco
 use rheon_plan::{Pass, Takes};
 pub use rheon_sample::Read;
 use rheon_sample::{
-    Chooser, Limit, Logprobs, Penalties, Pick, TokenEngine, choose_counted, counts,
+    Chooser, Limit, Logprobs, Penalties, Pick, Reading, TokenEngine, choose_counted, counts,
 };
 
 /// Settings of an [`Engine`].
@@ -335,13 +338,14 @@ where
     /// Brings the conversation to `tokens`, choosing greedily: [`TokenEngine::read`] with today's greedy chooser.
     pub fn read(&mut self, tokens: &[u32]) -> Result<Read> {
         self.choice = Choice::greedy();
-        self.read_tokens(tokens)
+        self.read_tokens(tokens, None)
     }
 
     /// Goes back to the longest saved point that `tokens` start with, or stays where it is if that is as long, and reads the rest. A
     /// pick that ended a prompt and wasn't returned is kept if `tokens` are that prompt and it fits the current choice, chosen again
-    /// if it doesn't, and dropped if `tokens` go on; a returned pick is read with the tokens after it, if they go on with it.
-    fn read_tokens(&mut self, tokens: &[u32]) -> Result<Read> {
+    /// if it doesn't, and dropped if `tokens` go on; a returned pick is read with the tokens after it, if they go on with it. Once
+    /// `stop` is set, it stops after the chunk in flight.
+    fn read_tokens(&mut self, tokens: &[u32], stop: Option<&AtomicBool>) -> Result<Read> {
         self.go_to_pending()?;
         let here = fits(tokens, (&self.tokens, self.held, self.bound)).then_some(self.tokens.len());
         let best = (self.points.iter().enumerate())
@@ -363,14 +367,15 @@ where
         {
             self.go_to(point)?;
             let rest = &tokens[len..];
-            if !rest.is_empty() {
-                self.append(rest)?;
+            if !rest.is_empty() && !self.append(rest, stop)? {
+                return Ok(self.stopped(len));
             }
             let again = self.fit_held()?;
             return Ok(Read {
                 reused: len - again,
                 read: rest.len() + again,
                 again,
+                stopped: false,
             });
         }
         match (here, best) {
@@ -385,15 +390,26 @@ where
         }
         let reused = self.tokens.len();
         let rest = &tokens[reused..];
-        if !rest.is_empty() {
-            self.append(rest)?;
+        if !rest.is_empty() && !self.append(rest, stop)? {
+            return Ok(self.stopped(reused));
         }
         let again = self.fit_held()?;
         Ok(Read {
             reused: reused - again,
             read: rest.len() + again,
             again,
+            stopped: false,
         })
+    }
+
+    /// A read that went on from `reused` tokens and stopped where it is.
+    const fn stopped(&self, reused: usize) -> Read {
+        Read {
+            reused,
+            read: self.tokens.len() - reused,
+            again: 0,
+            stopped: true,
+        }
     }
 
     /// Makes a held pick that wasn't returned one the current choice would make: kept if it was chosen the same way (the same
@@ -430,7 +446,7 @@ where
             .map_or_else(|| self.start.clone(), Clone::clone);
         self.go_to(point)?;
         let rest = target[self.tokens.len()..].to_vec();
-        self.append(&rest)?;
+        self.append(&rest, None)?;
         Ok(rest.len())
     }
 
@@ -472,35 +488,46 @@ where
 
     /// Reads `tokens` after what is read, and holds the pick after them. A mark inside them saves a point there too, with nothing
     /// held, in the same read.
-    fn append(&mut self, tokens: &[u32]) -> Result<()> {
+    fn append(&mut self, tokens: &[u32], stop: Option<&AtomicBool>) -> Result<bool> {
         let start = self.tokens.len();
-        let tokens = match self
-            .mark
-            .take()
-            .filter(|&mark| mark > start && mark < start + tokens.len())
-        {
+        let end = start + tokens.len();
+        let tokens = match self.mark.take().filter(|&mark| mark > start && mark < end) {
             Some(mark) => {
                 let (head, rest) = tokens.split_at(mark - start);
-                self.prefill(head, false)?;
+                self.prefill(head, false, stop)?;
+                if self.tokens.len() < mark {
+                    return Ok(false);
+                }
                 self.save();
                 rest
             }
             None => tokens,
         };
-        let pick = self.prefill(tokens, true)?;
+        let pick = self.prefill(tokens, true, stop)?;
+        if self.tokens.len() < end {
+            return Ok(false);
+        }
         self.hold(pick.ok_or_else(|| Error::Shape("a prompt without a pick".into()))?);
         self.save();
-        Ok(())
+        Ok(true)
     }
 
     /// Reads `tokens` in chunks, scoring the last if `scored`, and returns its pick, which is checked before the chunk is published:
     /// the device's or the host's best where the choice is plain greedy, else the current choice's from the last row's raw scores,
-    /// which are kept. Once a chunk is published, nothing is held.
-    fn prefill(&mut self, tokens: &[u32], scored: bool) -> Result<Option<Pick>> {
+    /// which are kept. Once a chunk is published, nothing is held. Once `stop` is set, no further chunk starts.
+    fn prefill(
+        &mut self,
+        tokens: &[u32],
+        scored: bool,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Option<Pick>> {
         let mut pick = None;
         let chunks = tokens.chunks(self.settings.chunk);
         let count = chunks.len();
         for (n, chunk) in chunks.enumerate() {
+            if stop.is_some_and(|stop| stop.load(atomic::Ordering::Relaxed)) {
+                break;
+            }
             let last = scored && n + 1 == count;
             let (scoring, need) = if last {
                 (Scored::Last, Need::Last)
@@ -656,7 +683,8 @@ where
             let before =
                 before.ok_or_else(|| Error::InvalidConfig("a round of one row replayed".into()))?;
             let replayed = self.go_to(before.clone());
-            if let Err(error) = replayed.and_then(|()| self.prefill(&rows[..read], false).map(drop))
+            if let Err(error) =
+                replayed.and_then(|()| self.prefill(&rows[..read], false, None).map(drop))
             {
                 // The round isn't published: back to before it, now or once the sequence is free.
                 if self.go_to(before.clone()).is_err() {
@@ -1277,22 +1305,22 @@ where
     C: ChoosingOn<B>,
 {
     fn read(&mut self, ids: &[u32], chooser: &Chooser, limit: &Limit) -> Result<Read> {
-        self.choice = Choice {
-            chooser: chooser.clone(),
-            limit: limit.clone(),
-        };
-        self.read_tokens(ids)
+        TokenEngine::read_with(self, ids, chooser, limit, Reading::default())
     }
 
-    fn read_marked(
+    fn read_with(
         &mut self,
         ids: &[u32],
         chooser: &Chooser,
         limit: &Limit,
-        mark: usize,
+        how: Reading<'_>,
     ) -> Result<Read> {
-        self.mark = Some(mark);
-        let read = TokenEngine::read(self, ids, chooser, limit);
+        self.choice = Choice {
+            chooser: chooser.clone(),
+            limit: limit.clone(),
+        };
+        self.mark = how.mark;
+        let read = self.read_tokens(ids, how.stop);
         self.mark = None;
         read
     }

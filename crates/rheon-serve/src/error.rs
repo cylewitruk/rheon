@@ -81,6 +81,16 @@ impl ApiError {
         }
     }
 
+    /// The reply waited on its client longer than the send budget allows: 503.
+    pub fn send_budget() -> Self {
+        Self {
+            code: Some("send_budget"),
+            ..Self::busy(
+                "the reply was cancelled: its client didn't read it within the send budget",
+            )
+        }
+    }
+
     /// The engine failed: 500.
     pub fn engine(message: impl Into<String>) -> Self {
         Self {
