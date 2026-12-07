@@ -9,7 +9,7 @@ use rheon_core::{
     Batch as _, DType, Error, HostMatrix as _, RecordPart, Result, TensorDesc, TensorView,
     WeightArithmetic,
 };
-use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors};
+use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, palette};
 
 #[cfg(feature = "moe")]
 use crate::dispatch::Found;
@@ -26,9 +26,22 @@ use crate::{
 #[derive(Debug)]
 pub struct Quantized {
     weight: View,
-    scales: View,
-    biases: View,
+    groups: Groups,
     shape: Shape,
+}
+
+/// Where a quantized matrix's scales and biases are.
+#[derive(Debug)]
+enum Groups {
+    /// A value of each per group.
+    Arrays { scales: View, biases: View },
+    /// A [palette](palette) of (scale, bias) entries, and an index of `width` bits per group, the first at bit `offset` of `indices`.
+    Paletted {
+        palette: View,
+        indices: View,
+        width: u8,
+        offset: u8,
+    },
 }
 
 /// What a product's kernel depends on, besides the call.
@@ -38,6 +51,8 @@ struct Shape {
     cols: usize,
     params: AffineParams,
     scalar: Scalar,
+    /// Whether the scales and biases are a palette, which only fused products read.
+    paletted: bool,
 }
 
 /// How a rounded forward product is computed.
@@ -51,13 +66,32 @@ enum Rounded {
     },
 }
 
-/// Bytes of an entry of the table that `picked_qmv` takes.
-#[cfg(feature = "moe")]
-const PICKED: usize = 32;
-
-/// Bytes of an entry of a table of places.
+/// Bytes of an entry of a table of places of matrices whose scales and biases aren't a palette.
 #[cfg(any(feature = "moe", feature = "attn"))]
 const PLACE: usize = 24;
+
+/// The same of those whose scales and biases are.
+#[cfg(feature = "moe")]
+const PALETTED_PLACE: usize = PLACE_BYTES;
+
+/// Bytes of the largest entry of a table of places.
+#[cfg(any(feature = "moe", feature = "attn"))]
+const PLACE_BYTES: usize = 32;
+
+/// A matrix's entry of a table of places.
+#[cfg(any(feature = "moe", feature = "attn"))]
+struct Place {
+    bytes: [u8; PLACE_BYTES],
+    len: usize,
+}
+
+#[cfg(any(feature = "moe", feature = "attn"))]
+impl Place {
+    /// Its bytes.
+    fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
 
 /// Rows that a fused product takes at once.
 const LANES: usize = 4;
@@ -77,10 +111,42 @@ impl Quantized {
         self.shape == other.shape
     }
 
-    /// The matrix's parts.
-    #[cfg(any(feature = "moe", feature = "attn"))]
+    /// The matrix's parts: the weight, then the scales and biases, or the palette and indices.
     const fn parts(&self) -> [&View; 3] {
-        [&self.weight, &self.scales, &self.biases]
+        match &self.groups {
+            Groups::Arrays { scales, biases } => [&self.weight, scales, biases],
+            Groups::Paletted {
+                palette, indices, ..
+            } => [&self.weight, palette, indices],
+        }
+    }
+
+    /// Its entry of a table of places: the addresses of its parts, and if it's paletted, the width and offset of its indices.
+    #[cfg(any(feature = "moe", feature = "attn"))]
+    fn place(&self) -> Place {
+        let mut place = Place {
+            bytes: [0; PLACE_BYTES],
+            len: PLACE,
+        };
+        let addresses = self.parts().map(View::address);
+        for (at, address) in addresses.into_iter().enumerate() {
+            place.bytes[at * 8..][..8].copy_from_slice(&address.to_ne_bytes());
+        }
+        if let Groups::Paletted { width, offset, .. } = self.groups {
+            for (at, value) in [width, offset].into_iter().enumerate() {
+                place.bytes[PLACE + at * 4..][..4].copy_from_slice(&u32::from(value).to_ne_bytes());
+            }
+            place.len = PLACE_BYTES;
+        }
+        place
+    }
+
+    /// Its scales and biases. Fails if they're a palette, which only fused products read.
+    fn arrays(&self) -> Result<[&View; 2]> {
+        match &self.groups {
+            Groups::Arrays { scales, biases } => Ok([scales, biases]),
+            Groups::Paletted { .. } => Err(paletted()),
+        }
     }
 }
 
@@ -207,7 +273,7 @@ impl Shape {
             && self.cols.is_multiple_of(256)
             && self.rows.is_multiple_of(8)
             && group_size.is_multiple_of(8);
-        let arguments = [&lanes as &dyn fmt::Display, &tiles];
+        let arguments = [&lanes as &dyn fmt::Display, &tiles, &self.paletted];
         let arguments = arguments.into_iter().chain(rest);
         let (outputs, group) = if tiles {
             (self.rows / 8, [32, 2, 1])
@@ -290,17 +356,71 @@ impl Shape {
 
     /// Checks that this backend can use the weights that `arithmetic` names, with activations of type `dtype`.
     fn check(&self, dtype: DType, arithmetic: WeightArithmetic) -> Result<()> {
-        if Scalar::new(dtype)? != self.scalar {
-            return Err(Error::Unsupported(
-                "activations of another type than the scales on Metal",
-            ));
+        check(self.scalar, self.paletted, dtype, arithmetic)
+    }
+
+    /// Fails unless a kernel reads such scales and biases with `arithmetic`.
+    #[cfg(feature = "moe")]
+    fn reads(&self, arithmetic: WeightArithmetic) -> Result<()> {
+        if self.paletted {
+            check_paletted(arithmetic)
+        } else {
+            Ok(())
         }
-        if arithmetic == WeightArithmetic::Rounded && self.scalar != Scalar::Bf16 {
-            return Err(Error::Unsupported(
-                "rounded weights unless scales and activations are bf16",
-            ));
-        }
+    }
+
+    /// Bytes of an entry of a table of places of such matrices.
+    #[cfg(feature = "moe")]
+    const fn place(&self) -> usize {
+        if self.paletted { PALETTED_PLACE } else { PLACE }
+    }
+}
+
+/// Fails unless a kernel here reads a matrix whose scales are of type `scalar`, and a palette if they're `paletted`, with the weights
+/// that `arithmetic` names and activations of type `dtype`.
+fn check(scalar: Scalar, paletted: bool, dtype: DType, arithmetic: WeightArithmetic) -> Result<()> {
+    if Scalar::new(dtype)? != scalar {
+        return Err(Error::Unsupported(
+            "activations of another type than the scales on Metal",
+        ));
+    }
+    if arithmetic == WeightArithmetic::Rounded && scalar != Scalar::Bf16 {
+        return Err(Error::Unsupported(
+            "rounded weights unless scales and activations are bf16",
+        ));
+    }
+    if paletted {
+        check_paletted(arithmetic)
+    } else {
         Ok(())
+    }
+}
+
+/// As [`check`], for a quantized matrix of a record, which only `gathered` products use: those that don't round find it by address,
+/// which only a GPU that reads by `addresses` does.
+fn check_record(
+    scalar: Scalar,
+    paletted: bool,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    addresses: bool,
+) -> Result<()> {
+    check(scalar, paletted, dtype, arithmetic)?;
+    if arithmetic == WeightArithmetic::Rounded || addresses {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(
+            "experts' products on GPUs that read nothing by address",
+        ))
+    }
+}
+
+/// Fails unless the kernels that `arithmetic` names read paletted scales and biases: only fused products do.
+fn check_paletted(arithmetic: WeightArithmetic) -> Result<()> {
+    if arithmetic == WeightArithmetic::Fused {
+        Ok(())
+    } else {
+        Err(paletted())
     }
 }
 
@@ -333,17 +453,58 @@ fn quantized(
         cols,
         params,
         scalar: Scalar::new(scales.desc().dtype)?,
+        paletted: false,
     };
     let padding = shape.padding() * (scales.desc().byte_len() / rows);
     Ok(Quantized {
         weight: base::copy(backend, weight, 0)?,
-        scales: base::copy(backend, scales, padding)?,
-        biases: base::copy(backend, biases, padding)?,
+        groups: Groups::Arrays {
+            scales: base::copy(backend, scales, padding)?,
+            biases: base::copy(backend, biases, padding)?,
+        },
         shape,
     })
 }
 
-/// Quantized matrices in a record have no padding, so only `gathered` products may use them.
+/// A matrix whose scales and biases are a palette, and whose first index is at bit `offset` of `indices`.
+fn paletted_matrix(
+    backend: &Backend,
+    tensors: [&TensorView<'_>; 3],
+    offset: usize,
+    params: AffineParams,
+    [rows, cols]: [usize; 2],
+) -> Result<Quantized> {
+    let [weight, palette, indices] = tensors;
+    let dtype = palette.desc().dtype;
+    let groups = TensorDesc::new(dtype, [rows, cols / params.group_size()]);
+    if params.shape(weight.desc(), &groups, &groups)? != [rows, cols] {
+        return Err(Error::Shape(format!(
+            "the tensors of a paletted matrix, as [{rows}, {cols}]"
+        )));
+    }
+    let width = palette::checked(palette.desc(), indices.desc(), offset, groups.numel())?;
+    // From the byte the first index starts in.
+    let bytes = &indices.bytes()[offset / 8..];
+    let indices = TensorView::new(TensorDesc::new(DType::U8, [bytes.len()]), bytes)?;
+    Ok(Quantized {
+        weight: base::copy(backend, weight, 0)?,
+        groups: Groups::Paletted {
+            palette: base::copy(backend, palette, 0)?,
+            indices: base::copy(backend, &indices, 0)?,
+            width,
+            offset: u8::try_from(offset % 8).unwrap_or(0),
+        },
+        shape: Shape {
+            rows,
+            cols,
+            params,
+            scalar: Scalar::new(dtype)?,
+            paletted: true,
+        },
+    })
+}
+
+/// Quantized matrices in a record have no padding, so only `gathered` products may use them. Paletted ones only fused products read.
 impl Stored for AffineLayout {
     fn matrix(
         &self,
@@ -351,34 +512,95 @@ impl Stored for AffineLayout {
         parts: &[RecordPart],
         record: &Arc<Allocation>,
     ) -> Result<Matrix> {
-        let (params, weight, scales, biases) = match (self, parts) {
-            (Self::Dense(layout), _) => return Stored::matrix(layout, shape, parts, record),
-            (Self::Quantized { params, .. }, [weight, scales, biases]) => {
-                (*params, weight, scales, biases)
-            }
-            _ => return Err(Error::Shape("a quantized matrix is three tensors".into())),
-        };
-        if params.shape(&weight.desc, &scales.desc, &biases.desc)? != shape {
-            return Err(Error::Shape(format!(
-                "parts that aren't a {shape:?} matrix"
-            )));
-        }
         let view = |part: &RecordPart| {
             part.desc.check_bytes(part.range.len())?;
             View::from(Arc::clone(record)).range(&part.range)
         };
+        let fits = |held: [usize; 2]| {
+            if held == shape {
+                Ok(())
+            } else {
+                Err(Error::Shape(format!(
+                    "parts that aren't a {shape:?} matrix"
+                )))
+            }
+        };
+        let declared = |dtype: DType, held: DType| {
+            if dtype == held {
+                Ok(())
+            } else {
+                Err(Error::Shape(format!("scales of {held:?} as {dtype:?}")))
+            }
+        };
         let [rows, cols] = shape;
+        let (params, weight, groups, scales) = match (self, parts) {
+            (Self::Dense(layout), _) => return Stored::matrix(layout, shape, parts, record),
+            (
+                Self::Quantized {
+                    params,
+                    scales: dtype,
+                },
+                [weight, scales, biases],
+            ) => {
+                fits(params.shape(&weight.desc, &scales.desc, &biases.desc)?)?;
+                declared(*dtype, scales.desc.dtype)?;
+                let groups = Groups::Arrays {
+                    scales: view(scales)?,
+                    biases: view(biases)?,
+                };
+                (*params, weight, groups, scales.desc.dtype)
+            }
+            (
+                Self::Paletted {
+                    params,
+                    scales: dtype,
+                    width,
+                },
+                [weight, palette, indices],
+            ) => {
+                fits(params.shape_paletted(&weight.desc, &palette.desc, &indices.desc)?)?;
+                declared(*dtype, palette.desc.dtype)?;
+                let groups = rows * (cols / params.group_size());
+                if palette::checked(&palette.desc, &indices.desc, 0, groups)? != *width {
+                    return Err(Error::Shape(format!(
+                        "indices of {width} bits for a palette {:?}",
+                        palette.desc
+                    )));
+                }
+                let groups = Groups::Paletted {
+                    palette: view(palette)?,
+                    indices: view(indices)?,
+                    width: *width,
+                    offset: 0,
+                };
+                (*params, weight, groups, palette.desc.dtype)
+            }
+            _ => return Err(Error::Shape("a quantized matrix is three tensors".into())),
+        };
         Ok(Matrix::from(Quantized {
             weight: view(weight)?,
-            scales: view(scales)?,
-            biases: view(biases)?,
             shape: Shape {
                 rows,
                 cols,
                 params,
-                scalar: Scalar::new(scales.desc.dtype)?,
+                scalar: Scalar::new(scales)?,
+                paletted: matches!(groups, Groups::Paletted { .. }),
             },
+            groups,
         }))
+    }
+
+    fn reads(&self, backend: &Backend, dtype: DType, arithmetic: WeightArithmetic) -> Result<()> {
+        let addresses = backend.kernels.read_addresses();
+        match self {
+            Self::Quantized { scales, .. } => {
+                check_record(Scalar::new(*scales)?, false, dtype, arithmetic, addresses)
+            }
+            Self::Paletted { scales, .. } => {
+                check_record(Scalar::new(*scales)?, true, dtype, arithmetic, addresses)
+            }
+            Self::Dense(layout) => layout.reads(backend, dtype, arithmetic),
+        }
     }
 }
 
@@ -393,8 +615,25 @@ matrix_families!(Affine, |backend, tensors| match tensors {
         let matrix = quantized(backend, [weight, scales, biases], *params, tensors.shape())?;
         Ok(Matrix::from(matrix))
     }
+    AffineTensors::Paletted {
+        weight,
+        palette,
+        indices,
+        offset,
+        params,
+        ..
+    } => {
+        let tensors_ = [weight, palette, indices];
+        let matrix = paletted_matrix(backend, tensors_, *offset, *params, tensors.shape())?;
+        Ok(Matrix::from(matrix))
+    }
     AffineTensors::Dense(matrix) => base::dense(backend, matrix),
 });
+
+/// Matrices whose scales and biases are a palette, for other than fused products.
+const fn paletted() -> Error {
+    Error::Unsupported("paletted scales and biases on Metal, but in fused products")
+}
 
 impl Format for Affine {
     fn check(_matrix: &Matrix) -> Result<()> {
@@ -481,8 +720,7 @@ unsafe fn fused_rows(
             let x = x.clone().skip(dtype, first * size.inputs);
             let out = out.clone();
             let out = out.part(dtype, first * size.outputs, rows * size.outputs);
-            let sizes = [constant(size.inputs)?, constant(size.outputs)?];
-            let arguments = Arguments::in_order(matrix.buffers(x, out), sizes);
+            let arguments = matrix.fused_arguments(x, out, size)?;
             let launch = shape.fused("fused_rows", lanes, rows / lanes, []);
             // SAFETY: as for this function: the kernel writes `out` alone.
             unsafe { base::launch(backend, batch, &launch, arguments) }?;
@@ -492,7 +730,7 @@ unsafe fn fused_rows(
 }
 
 /// Forward products with the weights of matrices that are [alike](Quantized::is_like), as [`picked`] has them, but fused: in a launch for
-/// rows of a matrix that go together, and one for the others.
+/// groups of four rows of a matrix, one for pairs of a paletted matrix's rows, and one for the others.
 ///
 /// # Safety
 ///
@@ -511,31 +749,33 @@ unsafe fn fused_picked(
     };
     let list: Result<Vec<_>> = rows.iter().map(|row| constant(*row)).collect();
     let list: Vec<u8> = list?.into_iter().flat_map(i32::to_ne_bytes).collect();
-    let (mut together, mut alone) = (Vec::new(), Vec::new());
+    // The tables of groups of four rows, of two and of one, and how many groups each has.
+    let mut tables = [LANES, 2, 1].map(|lanes| (lanes, Vec::new(), 0));
     let mut first = 0;
     for (matrix, count) in matrices {
-        let addresses = matrix.parts().map(View::address);
-        let whole = count / LANES * LANES;
+        let place = matrix.place();
         let mut at = 0;
         while at < *count {
-            let (table, lanes) = if at < whole {
-                (&mut together, LANES)
-            } else {
-                (&mut alone, 1)
+            // A paletted matrix's last two rows go together: its lookups are paid once for both.
+            let (table, rows) = match (count - at, shape.paletted) {
+                (LANES.., _) => (0, LANES),
+                (2.., true) => (1, 2),
+                _ => (2, 1),
             };
-            table.extend(addresses.into_iter().flat_map(u64::to_ne_bytes));
+            let (_, bytes, groups) = &mut tables[table];
+            bytes.extend_from_slice(place.bytes());
             // The entry ends at a multiple of a pointer's size.
             let ends = [constant(first + at)?, 0];
-            table.extend(ends.into_iter().flat_map(i32::to_ne_bytes));
-            at += lanes;
+            bytes.extend(ends.into_iter().flat_map(i32::to_ne_bytes));
+            *groups += 1;
+            at += rows;
         }
         first += count;
     }
-    for (table, lanes) in [(together, LANES), (alone, 1)] {
+    for (lanes, table, groups) in tables {
         if table.is_empty() {
             continue;
         }
-        let groups = table.len() / PICKED;
         let parts = matrices.iter().flat_map(|(matrix, _)| matrix.parts());
         let arguments = parts.fold(Arguments::default(), |arguments, part| {
             arguments.reached(part.clone())
@@ -582,13 +822,13 @@ pub unsafe fn picked(
         // SAFETY: as for this function.
         return unsafe { fused_picked(backend, batch, matrices, (&x, rows), &out, size) };
     }
-    let mut table = Vec::with_capacity(rows.len() * PICKED);
+    let mut table = Vec::with_capacity(rows.len() * (PLACE + 8));
     let mut arguments = Arguments::default();
     let mut left = rows.iter();
     for (matrix, count) in matrices {
-        let addresses = matrix.parts().map(View::address);
+        let place = matrix.place();
         for row in left.by_ref().take(*count) {
-            table.extend(addresses.into_iter().flat_map(u64::to_ne_bytes));
+            table.extend_from_slice(place.bytes());
             // The entry ends at a multiple of a pointer's size.
             table.extend([constant(*row)?, 0].into_iter().flat_map(i32::to_ne_bytes));
         }
@@ -635,9 +875,10 @@ pub unsafe fn turns(
     shape.check(dtype, WeightArithmetic::Stored)?;
     // The kernel finds a row's place in 64 bits.
     shape.check_offsets(Size { rows: 1, ..size })?;
-    let addresses = matrices.iter().flat_map(|matrix| matrix.parts());
-    let table = addresses.flat_map(|part| part.address().to_ne_bytes());
-    let table: Vec<u8> = table.collect();
+    let mut table = Vec::with_capacity(matrices.len() * PLACE);
+    for matrix in matrices {
+        table.extend_from_slice(matrix.place().bytes());
+    }
     debug_assert_eq!(table.len(), matrices.len() * PLACE);
     let mut arguments = Arguments::default()
         .table(backend, 0, table)?
@@ -665,7 +906,8 @@ pub struct Places {
 
 #[cfg(feature = "moe")]
 impl Places {
-    /// Where `matrices` are. `None` if there are none, or if one isn't quantized, like the others, and for activations of type `dtype`.
+    /// Where `matrices` are. `None` if there are none, or if one isn't quantized, like the others (their scales and biases paletted or
+    /// not, as the others'), and for activations of type `dtype`.
     pub fn new(
         backend: &Backend,
         dtype: DType,
@@ -678,13 +920,18 @@ impl Places {
         };
         let like = |matrix: Option<&Quantized>| matrix.is_some_and(|m| first.is_like(m));
         let alike = matrices.iter().flatten().copied().all(like);
-        if !alike || first.shape.check(dtype, WeightArithmetic::Stored).is_err() {
+        if !alike || first.shape.check(dtype, WeightArithmetic::Fused).is_err() {
             return Ok(None);
         }
-        let parts = |matrix: &Quantized| matrix.parts().map(View::address);
-        let addresses = matrices.iter().map(|m| m.flatten().map_or([0; 3], parts));
-        let bytes: Vec<u8> = addresses.flatten().flat_map(u64::to_ne_bytes).collect();
-        let table = Allocation::new(backend, matrices.len() * PLACE)?;
+        let place = first.shape.place();
+        let mut bytes = Vec::with_capacity(matrices.len() * place);
+        for matrix in &matrices {
+            match matrix.flatten() {
+                Some(matrix) => bytes.extend_from_slice(matrix.place().bytes()),
+                None => bytes.resize(bytes.len() + place, 0),
+            }
+        }
+        let table = Allocation::new(backend, matrices.len() * place)?;
         table.write(0, &bytes)?;
         Ok(Some(Self {
             shape: first.shape,
@@ -698,9 +945,18 @@ impl Places {
         [self.shape.rows, self.shape.cols]
     }
 
-    /// A table of three words per expert, the first of which is zero if it isn't there; and how many there are.
-    pub const fn table(&self) -> (&View, usize) {
-        (&self.table, self.count)
+    /// Whether [`routed`] takes them with `arithmetic`.
+    pub fn takes(&self, arithmetic: WeightArithmetic) -> bool {
+        arithmetic != WeightArithmetic::Rounded && self.shape.reads(arithmetic).is_ok()
+    }
+
+    /// A table of an entry per expert, whose first word is zero if it isn't there; how many there are; and words of an entry.
+    pub const fn table(&self) -> (&View, usize, usize) {
+        (
+            &self.table,
+            self.count,
+            self.shape.place() / size_of::<u64>(),
+        )
     }
 }
 
@@ -734,6 +990,7 @@ pub unsafe fn routed(
     size: Size,
 ) -> Result<()> {
     let shape = &places.shape;
+    shape.reads(arithmetic)?;
     // The kernel finds a row's place in 64 bits.
     shape.check_offsets(Size { rows: 1, ..size })?;
     let arguments = Arguments::in_order(
@@ -778,6 +1035,7 @@ pub unsafe fn gathered(
     let shape = &matrix.shape;
     shape.check(dtype, WeightArithmetic::Rounded)?;
     shape.check_offsets(size)?;
+    let [scales, biases] = matrix.arrays()?;
     // A stack of one, whose picks start at the first row.
     let start = Allocation::new(backend, size_of::<i32>())?;
     let launch = shape.gathered_rounded(size.rows);
@@ -785,8 +1043,8 @@ pub unsafe fn gathered(
         [
             (x, Use::Read),
             (matrix.weight.clone(), Use::Read),
-            (matrix.scales.clone(), Use::Read),
-            (matrix.biases.clone(), Use::Read),
+            (scales.clone(), Use::Read),
+            (biases.clone(), Use::Read),
             (View::from(Arc::new(start)), Use::Read),
             (out, Use::Write),
         ],
@@ -821,8 +1079,10 @@ pub unsafe fn biased(
         cols: inputs,
         params,
         scalar,
+        ..
     } = matrix.shape;
     matrix.shape.check(dtype, arithmetic)?;
+    let [scales, biases] = matrix.arrays()?;
     if rows == 0 {
         return Ok(());
     }
@@ -844,8 +1104,8 @@ pub unsafe fn biased(
     let arguments = Arguments::in_order(
         [
             (matrix.weight.clone(), Use::Read),
-            (matrix.scales.clone(), Use::Read),
-            (matrix.biases.clone(), Use::Read),
+            (scales.clone(), Use::Read),
+            (biases.clone(), Use::Read),
             (x, Use::Read),
             (bias, Use::Read),
             (out, Use::Write),
@@ -870,7 +1130,9 @@ pub fn embed(
         cols,
         params,
         scalar,
+        ..
     } = matrix.shape;
+    let [scales, biases] = matrix.arrays()?;
     let kernel = Kernel::new(
         Family::Elementwise,
         "embed_affine",
@@ -885,8 +1147,8 @@ pub fn embed(
         Arguments::in_order(
             [
                 (matrix.weight.clone(), Use::Read),
-                (matrix.scales.clone(), Use::Read),
-                (matrix.biases.clone(), Use::Read),
+                (scales.clone(), Use::Read),
+                (biases.clone(), Use::Read),
                 (tokens, Use::Read),
                 (out, Use::Write),
             ],
@@ -909,15 +1171,37 @@ pub fn embed(
 }
 
 impl Quantized {
-    /// The buffers that every kernel takes.
-    fn buffers(&self, x: View, out: View) -> [(View, Use); 5] {
-        [
+    /// The buffers that every kernel takes but the fused ones.
+    fn buffers(&self, x: View, out: View) -> Result<[(View, Use); 5]> {
+        let [scales, biases] = self.arrays()?;
+        Ok([
             (self.weight.clone(), Use::Read),
-            (self.scales.clone(), Use::Read),
-            (self.biases.clone(), Use::Read),
+            (scales.clone(), Use::Read),
+            (biases.clone(), Use::Read),
             (x, Use::Read),
             (out, Use::Write),
-        ]
+        ])
+    }
+
+    /// The arguments of `fused_rows`: those of the others, with the parts of either kind, and the indices' width and offset.
+    fn fused_arguments(&self, x: View, out: View, size: Size) -> Result<Arguments> {
+        let [weight, first, second] = self.parts().map(Clone::clone);
+        let buffers = [
+            (weight, Use::Read),
+            (first, Use::Read),
+            (second, Use::Read),
+            (x, Use::Read),
+            (out, Use::Write),
+        ];
+        let sizes = [constant(size.inputs)?, constant(size.outputs)?];
+        let arguments = Arguments::in_order(buffers, sizes);
+        Ok(match self.groups {
+            Groups::Paletted { width, offset, .. } => {
+                let code = [width, offset].map(u32::from);
+                arguments.bytes(7, code.into_iter().flat_map(u32::to_ne_bytes).collect())
+            }
+            Groups::Arrays { .. } => arguments,
+        })
     }
 }
 
@@ -937,7 +1221,7 @@ unsafe fn vectors(
 ) -> Result<()> {
     let constants = [constant(size.inputs)?, constant(size.outputs)?];
     // SAFETY: as for this function: these kernels only write their last buffer.
-    unsafe { run(backend, batch, launch, matrix.buffers(x, out), constants) }
+    unsafe { run(backend, batch, launch, matrix.buffers(x, out)?, constants) }
 }
 
 /// A kernel that also takes the number of rows.
@@ -960,7 +1244,7 @@ unsafe fn rows(
         constant(size.rows)?,
     ];
     // SAFETY: as for this function: these kernels only write their last buffer.
-    unsafe { run(backend, batch, launch, matrix.buffers(x, out), constants) }
+    unsafe { run(backend, batch, launch, matrix.buffers(x, out)?, constants) }
 }
 
 /// A product in `count` parts, added in `f32` and rounded once.
@@ -998,7 +1282,7 @@ unsafe fn split(
                 backend,
                 batch,
                 launch,
-                matrix.buffers(x, sums.clone()),
+                matrix.buffers(x, sums.clone())?,
                 constants,
             )?;
             base::add_parts(
@@ -1036,17 +1320,23 @@ mod tests {
     use rheon_core::Completion as _;
     use rheon_core::{
         Backend as _, DType, Queue as _, TensorDesc, TensorView,
-        WeightArithmetic::{self, Rounded as RoundedWeights, Stored as StoredWeights},
+        WeightArithmetic::{
+            self, Fused as FusedWeights, Rounded as RoundedWeights, Stored as StoredWeights,
+        },
         backend::DeviceBuffer as _,
     };
+
+    use rheon_core::RecordLayout;
+    use rheon_quant_mlx::palette::Palette;
 
     use crate::base::view as all_of;
 
     #[cfg(feature = "attn")]
     use super::turns;
     use super::{
-        AffineParams, Backend, Batch, Buffer, Error, Grid, Quantized, Result, Rounded, Scalar,
-        Shape, Size, Use, View, parts, product, quantized,
+        AffineLayout, AffineParams, Allocation, Arc, Backend, Batch, Buffer, Error, Grid,
+        Quantized, RecordPart, Result, Rounded, Scalar, Shape, Size, Stored, Use, View,
+        check_record, parts, product, quantized,
     };
 
     /// A `bf16` matrix of zeros, at 4 bits in groups of 64.
@@ -1282,12 +1572,8 @@ mod tests {
             assert_eq!(uses.len(), launches);
             let read = |view: &View| (view.allocation().id(), Use::Read);
             let (x, out) = (x.0.id(), out.0.id());
-            let inputs = [
-                read(&matrix.weight),
-                read(&matrix.scales),
-                read(&matrix.biases),
-                (x, Use::Read),
-            ];
+            let [weight, scales, biases] = matrix.parts().map(read);
+            let inputs = [weight, scales, biases, (x, Use::Read)];
             assert_eq!(uses[0][..4], inputs);
             if launches == 1 {
                 assert_eq!(uses[0][4..], [(out, Use::Write)]);
@@ -1302,12 +1588,124 @@ mod tests {
         }
     }
 
+    /// Parts of a record whose palette or indices would let a kernel read outside them, or whose width or scales' type isn't the
+    /// layout's.
+    #[test]
+    fn records_that_do_not_fit_are_refused() {
+        let backend = Backend::new().unwrap();
+        let params = AffineParams::new(4, 64).unwrap();
+        let ([rows, cols], groups) = ([8, 256], 32);
+        let values = |seed: u16| -> Vec<u8> {
+            let values = (0..groups).map(|g: u16| 0x3c00 + (g * 7 + seed) % 9);
+            values.flat_map(u16::to_le_bytes).collect()
+        };
+        let view = |bytes| TensorView::new(TensorDesc::new(DType::BF16, [rows, 4]), bytes).unwrap();
+        let (scales, biases) = (values(1), values(2));
+        let palette = Palette::new(&view(&scales), &view(&biases), rows * cols / 2).unwrap();
+        let layout = |width| AffineLayout::Paletted {
+            params,
+            scales: DType::BF16,
+            width,
+        };
+        let f32s = AffineLayout::Paletted {
+            params,
+            scales: DType::F32,
+            width: palette.width,
+        };
+        let record = RecordLayout::new([(rows, cols, layout(palette.width))]).unwrap();
+        let bytes = record
+            .pack([&[0x5a; 1024][..], &palette.palette, &palette.indices])
+            .unwrap();
+        let allocation = Allocation::new(&backend, bytes.len()).unwrap();
+        allocation.write(0, &bytes).unwrap();
+        let allocation = Arc::new(allocation);
+        let parts = &record.matrices()[0].parts;
+        let matrix = |layout: AffineLayout, parts: &[RecordPart]| {
+            Stored::matrix(&layout, [rows, cols], parts, &allocation)
+        };
+        matrix(layout(palette.width), parts).unwrap();
+        let changed = |at: usize, shape: &[usize], len: usize| {
+            let mut parts = parts.clone();
+            let part = &mut parts[at];
+            part.desc = TensorDesc::new(part.desc.dtype, shape);
+            part.range = part.range.start..part.range.start + len;
+            parts
+        };
+        let entries = 1 << palette.width;
+        let indices = palette.indices.len();
+        let width = palette.width;
+        for (what, layout, parts) in [
+            (
+                "a palette of three dimensions",
+                layout(width),
+                changed(1, &[entries, 2, 1], entries * 4),
+            ),
+            (
+                "one of other than 2^width entries",
+                layout(width),
+                changed(1, &[entries - 1, 2], entries * 4 - 4),
+            ),
+            (
+                "indices too short",
+                layout(width),
+                changed(2, &[indices - 3], indices - 3),
+            ),
+            (
+                "a width that isn't the palette's",
+                layout(width + 1),
+                parts.clone(),
+            ),
+            ("scales of another type", f32s, parts.clone()),
+        ] {
+            let got = matrix(layout, &parts);
+            assert_matches!(got, Err(Error::Shape(_)), "{what}");
+        }
+        // Scales and biases of another type than a plain layout says.
+        let plain = |scales| AffineLayout::Quantized { params, scales };
+        let record = RecordLayout::new([(rows, cols, plain(DType::BF16))]).unwrap();
+        let bytes = record.pack([&[0x5a; 1024][..], &scales, &biases]).unwrap();
+        let allocation = Allocation::new(&backend, bytes.len()).unwrap();
+        allocation.write(0, &bytes).unwrap();
+        let (allocation, parts) = (Arc::new(allocation), &record.matrices()[0].parts);
+        Stored::matrix(&plain(DType::BF16), [rows, cols], parts, &allocation).unwrap();
+        let got = Stored::matrix(&plain(DType::F32), [rows, cols], parts, &allocation);
+        assert_matches!(got, Err(Error::Shape(_)));
+    }
+
+    /// A record's quantized matrix is read by address unless its weights are rounded; and scales, activations and weights as
+    /// dispatch takes them.
+    #[test]
+    fn records_need_what_their_products_need() {
+        for paletted in [false, true] {
+            for addresses in [false, true] {
+                for arithmetic in [StoredWeights, FusedWeights, RoundedWeights] {
+                    let got =
+                        check_record(Scalar::Bf16, paletted, DType::BF16, arithmetic, addresses);
+                    let reads = (addresses || arithmetic == RoundedWeights)
+                        && (!paletted || arithmetic == FusedWeights);
+                    assert_eq!(
+                        got.is_ok(),
+                        reads,
+                        "{paletted}, {addresses}, {arithmetic:?}"
+                    );
+                    if !reads {
+                        assert_matches!(got, Err(Error::Unsupported(_)));
+                    }
+                }
+            }
+            let got = check_record(Scalar::F32, paletted, DType::BF16, FusedWeights, true);
+            assert_matches!(got, Err(Error::Unsupported(_)));
+            let got = check_record(Scalar::F32, paletted, DType::F32, RoundedWeights, true);
+            assert_matches!(got, Err(Error::Unsupported(_)));
+        }
+    }
+
     #[test]
     fn padding_is_allocated_and_the_bytes_before_it_kept() {
         let backend = Backend::new().unwrap();
         for ([rows, cols], want) in [([8, 128], 64), ([65, 128], 128), ([8, 512], 8)] {
             let matrix = zeros(&backend, [rows, cols]);
-            for view in [&matrix.scales, &matrix.biases] {
+            for view in matrix.arrays().unwrap() {
                 assert_eq!(view.allocation().len(), want * cols / 64 * 2);
             }
             assert_eq!(matrix.weight.allocation().len(), rows * cols / 2);
@@ -1340,6 +1738,7 @@ mod tests {
             cols,
             params: AffineParams::new(bits, 32).unwrap(),
             scalar: Scalar::Bf16,
+            paletted: false,
         }
     }
 
@@ -1612,7 +2011,7 @@ mod tests {
             };
             record(&mut batch).unwrap();
             assert_eq!(batch.steps.len(), 2);
-            let broken = "fused_rows<bfloat16_t, 64, 4, 1, true>";
+            let broken = "fused_rows<bfloat16_t, 64, 4, 1, true, false>";
             backend.kernels.break_kernel(broken);
             assert_matches!(record(&mut batch), Err(Error::Backend(_)));
             assert_eq!(batch.steps.len(), 2);
@@ -1625,7 +2024,7 @@ mod tests {
                 (StoredWeights, "picked_qmv<bfloat16_t, 64, 4, false>"),
                 (
                     WeightArithmetic::Fused,
-                    "fused_picked<bfloat16_t, 64, 4, 1, false>",
+                    "fused_picked<bfloat16_t, 64, 4, 1, false, false>",
                 ),
                 (
                     RoundedWeights,

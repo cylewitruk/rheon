@@ -1,5 +1,7 @@
 //! How operations calculate, where more than one way is right.
 
+use crate::records::Experts;
+
 /// Where layers round, when a model's code leaves a choice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Profile {
@@ -40,6 +42,14 @@ impl RecordArithmetic {
     pub fn choices(&self) -> &[WeightArithmetic] {
         &self.0
     }
+}
+
+/// The weights that a model's routed experts of type `X` run with, as its configuration plans its steps, whatever the backend: an
+/// architecture's configuration states it. A rank can check the experts it holds before it builds a model.
+pub trait ExpertArithmetic<X: Experts> {
+    /// Every choice for the matrices of a record of layer `layer` that a step the model plans may make, its layers that guess
+    /// included, each once.
+    fn expert_arithmetic(&self, layer: u16) -> Vec<RecordArithmetic>;
 }
 
 impl From<Vec<WeightArithmetic>> for RecordArithmetic {

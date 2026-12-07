@@ -247,8 +247,10 @@ fn a_manifest_unlike_its_copy_is_refused() {
         assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains(why), "{why}");
         fs::write(dest.join(MANIFEST), &saved).unwrap();
     };
+    change_manifest(&dest, |json| json["version"] = 3.into());
+    refused("version 3 is unknown");
     change_manifest(&dest, |json| json["version"] = 2.into());
-    refused("version 2 is unknown");
+    refused("layout version 2 with encodings []");
     change_manifest(&dest, |json| json["codec"] = "zstd".into());
     refused("codec zstd is unknown");
     // A declared expert that is missing.
@@ -565,6 +567,54 @@ fn an_experts_tensors_out_of_their_layouts_order_are_refused_not_a_panic() {
     });
     let got = contiguous::check(&dest, &catalog);
     assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("isn't whole and laid out as a slot"));
+}
+
+/// A copy of some experts whose shard also holds, after its records, a zeroed tensor of a type rheon doesn't read, under the name of
+/// an expert it left out: no record of its own claims it, so it is refused, not taken for padding.
+#[test]
+fn a_tensor_named_for_an_expert_left_out_is_refused() {
+    let (dir, source) = checkpoint("claimed");
+    let catalog = catalog();
+    let dest = dest(&dir);
+    let writing = Writing {
+        experts: Some(vec![key(1)]),
+        ..Writing::default()
+    };
+    contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing).unwrap();
+    contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+    let name = contiguous::manifest(&dest).unwrap().shards[0].name.clone();
+    let bytes = fs::read(dest.join(&name)).unwrap();
+    let start = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let places = Places::read(&dest).unwrap();
+    let mut laid: Vec<Laid> = (places.tensors())
+        .map(|(tensor, _)| {
+            let place = places.get(tensor).unwrap();
+            Laid::new(
+                tensor,
+                place.desc,
+                place.range.start - start..place.range.end - start,
+            )
+        })
+        .collect();
+    laid.sort_by_key(|laid| laid.range.start);
+    let data = &bytes[usize::try_from(start).unwrap()..];
+    let end = data.len() as u64;
+    let left_out = tensor(0, 0).0;
+    laid.push(Laid {
+        name: left_out.clone(),
+        dtype: "I64".into(),
+        shape: vec![1],
+        range: end..end + 8,
+    });
+    let mut file = Streaming::new(Vec::new(), &laid, &BTreeMap::new(), ALIGNMENT).unwrap();
+    file.write(data).unwrap();
+    file.write(&[0; 8]).unwrap();
+    rewrite_shard(&dest, &name, &file.finish().unwrap(), |json| {
+        json["weight_map"][&left_out] = name.clone().into();
+    });
+    contiguous::check(&dest, &catalog).unwrap();
+    let got = contiguous::verify(&dest, &catalog, &source, &Stacks::default());
+    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("no record's part"));
 }
 
 #[test]
@@ -1023,6 +1073,15 @@ fn an_empty_copy_verifies_with_checksums_or_without() {
             contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing).unwrap();
         assert_eq!(manifest.checksummed(), checksums);
         contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+        // A copy of no experts names no encodings they are stored in.
+        let path = dest.join(MANIFEST);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        json["version"] = 2.into();
+        json["encodings"] = serde_json::json!(["bogus"]);
+        fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        let got = contiguous::verify(&dest, &catalog, &source, &Stacks::default());
+        assert_matches!(got, Err(Error::InvalidConfig(_)));
     }
 }
 

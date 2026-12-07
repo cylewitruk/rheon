@@ -24,6 +24,20 @@ pub trait QuantFormat: Send + Sync + 'static {
     /// The matrix `source` stores as `name`, which is its tensors' name without a final `.weight` or the like. Checks
     /// the tensors' descriptors and reads no values.
     fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<Self::Tensors<'a>>;
+
+    /// The encodings it has names for, as copies and their manifests name them.
+    type Encoding: Encoding<Self>;
+
+    /// The encoding called `name`: [`PLAIN`] keeps every matrix as it is. Fails for a name it doesn't have.
+    fn encoding(name: &str) -> Result<Self::Encoding>;
+}
+
+/// The name of the encoding that keeps every matrix as it is, which every format has.
+pub const PLAIN: &str = "plain";
+
+/// Refuses an encoding `name` that format `Q` doesn't have.
+pub fn unknown_encoding<Q: QuantFormat>(name: &str) -> Error {
+    Error::InvalidConfig(format!("{} has no encoding called {name:?}", Q::NAME))
 }
 
 /// How a matrix is stored, without its data.
@@ -36,6 +50,49 @@ pub trait Layout: Clone + fmt::Debug + PartialEq + Send + Sync + 'static {
     /// then some rows of each, one after another, are the matrix of those rows. By default not.
     fn row_wise(&self) -> bool {
         false
+    }
+    /// The name of the [encoding](Encoding) its matrices are stored in, if not the format's own: as a copy's manifest records it.
+    fn encoding(&self) -> Option<&'static str> {
+        None
+    }
+}
+
+/// A matrix stored anew: its layout, and its parts' bytes in the order of its [parts](Layout::parts).
+pub type Encoded<L> = (L, Vec<Vec<u8>>);
+
+/// A way of storing a format's matrices anew that loses nothing, as a copy of a checkpoint may: such as an affine matrix's scales
+/// and biases as a palette. Layouts it makes name it ([`Layout::encoding`]).
+pub trait Encoding<Q: QuantFormat + ?Sized>: Sync {
+    /// Whether it keeps every matrix as it is.
+    fn keeps(&self) -> bool {
+        false
+    }
+
+    /// A matrix of `shape`, stored as `layout` in `parts`, stored this way; `None` keeps it as it is.
+    fn encode(
+        &self,
+        layout: &Q::Layout,
+        shape: [usize; 2],
+        parts: &[TensorView<'_>],
+    ) -> Result<Option<Encoded<Q::Layout>>>;
+}
+
+/// Every matrix as it is.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Unchanged;
+
+impl<Q: QuantFormat + ?Sized> Encoding<Q> for Unchanged {
+    fn keeps(&self) -> bool {
+        true
+    }
+
+    fn encode(
+        &self,
+        _: &Q::Layout,
+        _: [usize; 2],
+        _: &[TensorView<'_>],
+    ) -> Result<Option<Encoded<Q::Layout>>> {
+        Ok(None)
     }
 }
 
@@ -73,6 +130,17 @@ impl QuantFormat for Dense {
 
     fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<DenseMatrix<'a>> {
         DenseMatrix::new(source.require(&format!("{name}.weight"))?)
+    }
+
+    type Encoding = Unchanged;
+
+    /// [`PLAIN`] alone: unquantized matrices have nothing else to encode.
+    fn encoding(name: &str) -> Result<Unchanged> {
+        if name == PLAIN {
+            Ok(Unchanged)
+        } else {
+            Err(unknown_encoding::<Self>(name))
+        }
     }
 }
 

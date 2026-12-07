@@ -5,7 +5,7 @@
 //! structure from its headers; [`verify`] reads everything, the source's files and the copy's, against the manifest.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fmt::Write as _,
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Read as _, Seek as _, SeekFrom, Write},
@@ -22,25 +22,31 @@ use std::{
 };
 
 use rheon_core::{
-    DType, Error, ExpertCatalog, ExpertKey, Experts, Layout, RecordLayout, Result, TensorDesc,
+    DType, EncodedRecord, Encoding, Error, ExpertCatalog, ExpertKey, ExpertLayout, Experts, Layout,
+    PLAIN, QuantFormat, RecordLayout, Result, TensorDesc, TensorView, encode_record,
+    records::{COPY_BLOCK, RECORD_ALIGN},
 };
 use rheon_experts::{Reader as _, Stacks};
-use rheon_weights_safetensors::{Laid, Places, Streaming};
+use rheon_weights_safetensors::{Laid, Place, Places, Streaming};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::{Disks, Source};
 
+#[cfg(test)]
+mod ambiguity;
 mod weights;
 
 pub use weights::FileSum;
 
 /// The manifest's file name, beside the copy's shards.
 pub const MANIFEST: &str = "rheon-copy.json";
-/// Where each record starts: a multiple of 16 KiB, covering Apple silicon's page as well as 4 KiB blocks.
-pub const ALIGNMENT: u64 = 16 << 10;
-/// The layout version this writes and reads.
+/// Where each record starts: a multiple of the copy format's block ([`COPY_BLOCK`]).
+pub const ALIGNMENT: u64 = COPY_BLOCK as u64;
+/// The layout version of a copy whose records are as its source's catalog lays them out.
 const VERSION: u32 = 1;
+/// The layout version of a copy whose records are in an encoding of their own ([`Manifest::encodings`]).
+const ENCODED: u32 = 2;
 /// No compression.
 const CODEC: &str = "none";
 /// The name safetensors reserves for metadata.
@@ -66,6 +72,10 @@ pub struct Manifest {
     pub codec: String,
     /// The experts it holds, each whole, as `[layer, expert]`.
     pub experts: Vec<[u16; 2]>,
+    /// The encodings its records' matrices are stored in, other than their format's own ([`Layout::encoding`]): none at version 1,
+    /// some at version 2.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub encodings: Vec<String>,
     /// Its shards.
     pub shards: Vec<Sum>,
     /// Each record's checksum, over its canonical bytes: as `RecordLayout::pack` lays it out, gaps zeroed; none if written without
@@ -161,6 +171,9 @@ pub struct Writing {
     /// Whether the model's other weights and files go too, making the copy a model folder ([plan
     /// 32](../../docs/plans/32-aligned-reads.md#migrating)).
     pub weights: bool,
+    /// The encoding that [`write`] stores records in, by the name the format gives it ([`QuantFormat::encoding`]); none keeps every
+    /// matrix as the source has it. [`write_with`] takes its own.
+    pub encoding: Option<String>,
 }
 
 impl Default for Writing {
@@ -173,24 +186,41 @@ impl Default for Writing {
             threads: thread::available_parallelism().map_or(1, NonZero::get),
             exclude: Vec::new(),
             weights: false,
+            encoding: None,
         }
     }
 }
 
 /// Writes a contiguous copy of the experts of `catalog` that the checkpoint in `source` holds (whose tensors `stacks` names
-/// may be slices of stacked ones) to `dest`, which must not exist; its manifest.
-///
-/// One writer at a time works on a destination: it holds a lock file beside it for the whole run. It writes into a staging
-/// folder of its own beside it, named in the lock file before it is made, several shards at once as `writing` says, with checksums
-/// reading every shard back against them, writes the manifest last and syncs everything, then publishes the folder with one rename
-/// that refuses to replace anything. A failure it
-/// handles removes the staging folder; one left by a writer that died is removed by the next, which finds it named there.
+/// may be slices of stacked ones) to `dest`, which must not exist, each in the encoding `writing` names, or as the catalog lays it
+/// out; its manifest. See [`write_with`].
 pub fn write<X: Experts>(
     catalog: &Arc<ExpertCatalog<X>>,
     source: &Path,
     stacks: &Stacks,
     dest: &Path,
     writing: &Writing,
+) -> Result<Manifest> {
+    let encoding = X::Quant::encoding(writing.encoding.as_deref().unwrap_or(PLAIN))?;
+    write_with(catalog, source, stacks, dest, writing, &encoding)
+}
+
+/// Writes a contiguous copy as [`write`] does, each record's matrices in `encoding`, which a first pass over the experts' records
+/// lays out before any shard is: a matrix it can't store fails the copy, naming its expert. `encoding` is used whatever `writing`
+/// names.
+///
+/// One writer at a time works on a destination: it holds a lock file beside it for the whole run. It writes into a staging
+/// folder of its own beside it, named in the lock file before it is made, several shards at once as `writing` says, with checksums
+/// reading every shard back against them, writes the manifest last and syncs everything, then publishes the folder with one rename
+/// that refuses to replace anything. A failure it
+/// handles removes the staging folder; one left by a writer that died is removed by the next, which finds it named there.
+pub fn write_with<X: Experts, E: Encoding<X::Quant>>(
+    catalog: &Arc<ExpertCatalog<X>>,
+    source: &Path,
+    stacks: &Stacks,
+    dest: &Path,
+    writing: &Writing,
+    encoding: &E,
 ) -> Result<Manifest> {
     let (parent, name) = parent_and_name(dest)?;
     let mut lock = (OpenOptions::new()
@@ -254,7 +284,7 @@ pub fn write<X: Experts>(
     write_synced(&staging.join(OWNER), token.as_bytes())?;
     File::open(&staging)?.sync_all()?;
     progress(writing, Progress::Staged);
-    let manifest = fill(catalog, source, stacks, &staging, writing)?;
+    let manifest = fill(catalog, source, stacks, &staging, writing, encoding)?;
     progress(writing, Progress::Publishing);
     rename_new(&staging, dest)?;
     staged.0 = None;
@@ -400,12 +430,13 @@ fn progress(writing: &Writing, at: Progress) {
 }
 
 /// Writes the copy into `staging`, checks it, and syncs it.
-fn fill<X: Experts>(
+fn fill<X: Experts, E: Encoding<X::Quant>>(
     catalog: &Arc<ExpertCatalog<X>>,
     source: &Path,
     stacks: &Stacks,
     staging: &Path,
     writing: &Writing,
+    encoding: &E,
 ) -> Result<Manifest> {
     let from = Source::open(source)?.stacked(stacks);
     let origin = origin_to_record(&from, writing.checksums)?;
@@ -432,7 +463,13 @@ fn fill<X: Experts>(
         .into_iter()
         .filter(|key| !left_out.contains(key))
         .collect();
-    let shards = lay_out(catalog, &experts, writing.shard_bytes)?;
+    // The copy's own catalog: its records as the encoding lays them out.
+    let record = |key| encoded_record(catalog, &disks, key, encoding);
+    let encoded = (!encoding.keeps())
+        .then(|| encoded(catalog, &experts, &record, writing.threads))
+        .transpose()?;
+    let out = encoded.as_ref().unwrap_or(catalog);
+    let shards = lay_out(out, &experts, writing.shard_bytes)?;
     let count = shards.len();
     let name = |n: usize| format!("experts-{:05}-of-{count:05}.safetensors", n + 1);
     // With weights, the source is checked whole before anything is written, and its metadata goes into every shard.
@@ -444,6 +481,8 @@ fn fill<X: Experts>(
     };
     let shared = Writer {
         catalog,
+        out,
+        encoding,
         disks: &disks,
         staging,
         writing,
@@ -471,11 +510,17 @@ fn fill<X: Experts>(
     }
     let index = serde_json::json!({ "metadata": {}, "weight_map": index });
     write_synced(&staging.join(INDEX), index.to_string().as_bytes())?;
+    let encodings = encodings(out, &experts)?;
     let manifest = Manifest {
-        version: VERSION,
+        version: if encodings.is_empty() {
+            VERSION
+        } else {
+            ENCODED
+        },
         alignment: ALIGNMENT,
         codec: CODEC.into(),
         experts: experts.iter().map(|key| [key.layer, key.expert]).collect(),
+        encodings,
         shards: sums,
         records,
         source: origin,
@@ -488,9 +533,283 @@ fn fill<X: Experts>(
     Ok(manifest)
 }
 
+/// The encodings, other than their format's own, that `experts` of `catalog` are stored in, in order.
+fn encodings<X: Experts>(catalog: &ExpertCatalog<X>, experts: &[ExpertKey]) -> Result<Vec<String>> {
+    let mut all = BTreeSet::new();
+    for &key in experts {
+        all.extend(catalog.layout(key)?.encodings());
+    }
+    Ok(all.into_iter().map(String::from).collect())
+}
+
+/// `catalog` with `experts` laid out as `encoding` stores them, from their records read from `disks`, by `threads` threads.
+fn encoded<X: Experts>(
+    catalog: &ExpertCatalog<X>,
+    experts: &[ExpertKey],
+    record: &(impl Fn(ExpertKey) -> Result<EncodedRecord<ExpertLayout<X>>> + Sync),
+    threads: usize,
+) -> Result<ExpertCatalog<X>> {
+    let (next, layouts, failed) = (
+        AtomicUsize::new(0),
+        Mutex::new(BTreeMap::new()),
+        Mutex::new(None),
+    );
+    let fail = |error: Error| {
+        lock(&failed).get_or_insert(error);
+    };
+    thread::scope(|scope| {
+        for _ in 0..threads.max(1).min(experts.len()) {
+            let spawned = thread::Builder::new().spawn_scoped(scope, || {
+                while let Some(&key) = experts.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if lock(&failed).is_some() {
+                        return;
+                    }
+                    match record(key) {
+                        Ok((layout, _)) => drop(lock(&layouts).insert(key, layout)),
+                        Err(error) => return fail(error),
+                    }
+                }
+            });
+            if let Err(error) = spawned {
+                fail(error.into());
+                break;
+            }
+        }
+    });
+    if let Some(error) = failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        return Err(error);
+    }
+    let mut layouts = layouts.into_inner().unwrap_or_else(PoisonError::into_inner);
+    catalog.encoded(|key| layouts.remove(&key))
+}
+
+/// Expert `key`'s record, read from `disks`, in `encoding`: its layout and bytes. A failure names the expert.
+fn encoded_record<X: Experts, E: Encoding<X::Quant>>(
+    catalog: &ExpertCatalog<X>,
+    disks: &Disks<X>,
+    key: ExpertKey,
+    encoding: &E,
+) -> Result<EncodedRecord<ExpertLayout<X>>> {
+    let record = canonical(catalog, disks, key)?;
+    let layout = catalog.layout(key)?;
+    let encoded = encode_record(layout, &record, encoding)
+        .map_err(|error| Error::InvalidConfig(format!("{key:?} can't be encoded: {error}")))?;
+    Ok(encoded.unwrap_or_else(|| (layout.clone(), record)))
+}
+
+/// How verify knows what each record of a copy should be.
+enum Expected<'e, E> {
+    /// As this encoding gives the source's records, exactly.
+    Replayed(&'e E),
+    /// Each matrix as the copy shows it was written: kept, or in one of these encodings.
+    Inferred(&'e [E]),
+}
+
+/// For each matrix of a record, whether it is kept, or in which of the encodings: as verify found it.
+type Choices = Vec<Option<usize>>;
+
+/// The copy's tensors: where each is, its shards' files, open, and the encodings its manifest names.
+struct Copied<'p> {
+    dir: &'p Path,
+    places: &'p Places,
+    files: &'p [File],
+    encodings: &'p [String],
+}
+
+impl Copied<'_> {
+    /// Whether the copy holds tensors of `names`, whatever they are.
+    fn names(&self, names: &[String]) -> bool {
+        names.iter().all(|name| self.places.get(name).is_some())
+    }
+
+    /// Where the copy holds tensors `names` laid out as one matrix whose parts `descs` describes: each of its descriptor, in one file,
+    /// in that order, as far after the first as a record puts it. None if it doesn't, or if the matrix's `encoding` isn't one the
+    /// manifest names.
+    fn laid_out(
+        &self,
+        names: &[String],
+        descs: &[TensorDesc],
+        encoding: Option<&str>,
+    ) -> Option<Vec<Place<'_>>> {
+        if names.len() != descs.len()
+            || encoding.is_some_and(|e| !self.encodings.iter().any(|n| n == e))
+        {
+            return None;
+        }
+        let (mut first, mut offset, mut places) = (None, 0, Vec::with_capacity(names.len()));
+        for (name, desc) in names.iter().zip(descs) {
+            let place = self.places.get(name)?;
+            let len = desc.checked_byte_len()?;
+            let (file, start) = *first.get_or_insert((place.file, place.range.start));
+            let at = start.checked_add(u64::try_from(offset).ok()?)?;
+            if place.desc != desc || place.file != file || place.range != (at..at + len as u64) {
+                return None;
+            }
+            offset = (offset + len).next_multiple_of(RECORD_ALIGN);
+            places.push(place);
+        }
+        Some(places)
+    }
+
+    /// The bytes at `place`.
+    fn read(&self, place: &Place<'_>) -> Result<Vec<u8>> {
+        let mut bytes = vec![
+            0;
+            usize::try_from(place.range.end - place.range.start)
+                .map_err(|e| Error::Backend(e.to_string()))?
+        ];
+        self.files[place.file].read_exact_at(&mut bytes, place.range.start)?;
+        Ok(bytes)
+    }
+}
+
+/// A way the copy's headers say a matrix may be held: kept or in an encoding, its layout, where its tensors are, and their bytes if
+/// they aren't the source's.
+type Way<'p, L> = (Option<usize>, L, Vec<Place<'p>>, Option<Vec<Vec<u8>>>);
+
+/// How expert `key`'s matrices are held in the copy, of the ways keeping them and `encodings` give the source's, which `catalog`
+/// lays out. The ways whose layout the copy's headers hold in full are the candidates; if more than one is, the copy's bytes, read
+/// once, decide. The record's layout in the copy, and the choices. Fails for a matrix the copy holds in none of them.
+fn inferred<X: Experts, E: Encoding<X::Quant>>(
+    catalog: &ExpertCatalog<X>,
+    disks: &Disks<X>,
+    key: ExpertKey,
+    copy: &Copied<'_>,
+    encodings: &[E],
+) -> Result<(RecordLayout<ExpertLayout<X>>, Choices)> {
+    let layout = catalog.layout(key)?;
+    let (tensors, mut at) = (catalog.tensors(key)?, 0);
+    // Read only to encode: with no encoding but keeping, a record is checked by its headers here, its bytes later.
+    let record = (encodings.iter().any(|e| !e.keeps()))
+        .then(|| canonical(catalog, disks, key))
+        .transpose()?;
+    let (mut matrices, mut choices) = (Vec::new(), Vec::new());
+    for (matrix, name) in layout.matrices().iter().zip(catalog.matrices(key)?) {
+        let own = tensors.get(at..at + matrix.parts.len()).unwrap_or_default();
+        at += matrix.parts.len();
+        let descs: Vec<TensorDesc> = matrix.parts.iter().map(|p| p.desc.clone()).collect();
+        let mut ways: Vec<Way<'_, ExpertLayout<X>>> = Vec::new();
+        if let Some(places) = copy.laid_out(own, &descs, matrix.layout.encoding()) {
+            ways.push((None, matrix.layout.clone(), places, None));
+        }
+        // Whether the copy holds the tensors of some way the matrix may be, by their names alone.
+        let mut shortlisted = copy.names(own);
+        let views = match &record {
+            Some(record) => (matrix.parts.iter())
+                .map(|part| TensorView::new(part.desc.clone(), &record[part.range.clone()]))
+                .collect::<Result<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        if record.is_some() {
+            let shape = [matrix.rows, matrix.cols];
+            for (n, encoding) in encodings.iter().enumerate().filter(|(_, e)| !e.keeps()) {
+                let Ok(Some((encoded, parts))) = encoding.encode(&matrix.layout, shape, &views)
+                else {
+                    continue;
+                };
+                let names = X::Quant::part_names(&encoded, name);
+                shortlisted |= copy.names(&names);
+                let descs = encoded.parts(matrix.rows, matrix.cols)?;
+                if let Some(places) = copy.laid_out(&names, &descs, encoded.encoding()) {
+                    ways.push((Some(n), encoded, places, Some(parts)));
+                }
+            }
+        }
+        let chosen = if ways.len() > 1 {
+            // The copy's bytes decide, each place read once; then, of the ways they leave, one whose tensors, by name, no other's
+            // hold and more: so that every tensor of the copy's is accounted for, empty ones at a shared place too.
+            let mut held: BTreeMap<(usize, u64, u64), Vec<u8>> = BTreeMap::new();
+            let mut matching = Vec::new();
+            for (choice, layout, places, parts) in ways {
+                let mut same = true;
+                for (part, place) in places.iter().enumerate() {
+                    let at = (place.file, place.range.start, place.range.end);
+                    let got = match held.entry(at) {
+                        Entry::Occupied(got) => got.into_mut(),
+                        Entry::Vacant(at) => at.insert(copy.read(place)?),
+                    };
+                    let want = match &parts {
+                        Some(parts) => parts[part].as_slice(),
+                        None => views[part].bytes(),
+                    };
+                    same &= got.as_slice() == want;
+                }
+                if same {
+                    let tensors: BTreeSet<String> =
+                        X::Quant::part_names(&layout, name).into_iter().collect();
+                    matching.push((choice, layout, tensors));
+                }
+            }
+            let fewer = |of: &BTreeSet<_>| {
+                (matching.iter()).any(|(.., other)| other.len() > of.len() && of.is_subset(other))
+            };
+            let most = matching.iter().position(|(.., tensors)| !fewer(tensors));
+            most.map(|at| matching.swap_remove(at))
+                .map(|(choice, layout, _)| (choice, layout))
+        } else {
+            ways.pop().map(|(choice, layout, ..)| (choice, layout))
+        };
+        let Some((choice, held)) = chosen else {
+            let why = if shortlisted {
+                format!("{key:?}'s {name} has changed")
+            } else {
+                format!(
+                    "{key:?}'s {name} is held neither as the source has it nor in an encoding it names"
+                )
+            };
+            return Err(refused(copy.dir, &why));
+        };
+        matrices.push((matrix.rows, matrix.cols, held));
+        choices.push(choice);
+    }
+    Ok((RecordLayout::new(matrices)?, choices))
+}
+
+/// Expert `key`'s record as `choices` say the copy holds it, and its layout: the source's, which `catalog` lays out, with matrix `i`
+/// kept, or in encoding `choices[i]` of `encodings`.
+fn chosen_record<X: Experts, E: Encoding<X::Quant>>(
+    catalog: &ExpertCatalog<X>,
+    disks: &Disks<X>,
+    key: ExpertKey,
+    choices: &[Option<usize>],
+    encodings: &[E],
+) -> Result<EncodedRecord<ExpertLayout<X>>> {
+    let record = canonical(catalog, disks, key)?;
+    let layout = catalog.layout(key)?;
+    if choices.iter().all(Option::is_none) {
+        return Ok((layout.clone(), record));
+    }
+    let (mut matrices, mut parts) = (Vec::new(), Vec::new());
+    for (matrix, choice) in layout.matrices().iter().zip(choices) {
+        let views = (matrix.parts.iter())
+            .map(|part| TensorView::new(part.desc.clone(), &record[part.range.clone()]))
+            .collect::<Result<Vec<_>>>()?;
+        let encoded = match choice.and_then(|n| encodings.get(n)) {
+            Some(encoding) => {
+                encoding.encode(&matrix.layout, [matrix.rows, matrix.cols], &views)?
+            }
+            None => None,
+        };
+        if let Some((layout, bytes)) = encoded {
+            matrices.push((matrix.rows, matrix.cols, layout));
+            parts.extend(bytes);
+        } else {
+            matrices.push((matrix.rows, matrix.cols, matrix.layout.clone()));
+            parts.extend(views.iter().map(|view| view.bytes().to_vec()));
+        }
+    }
+    let out = RecordLayout::new(matrices)?;
+    let bytes = out.pack(parts.iter().map(Vec::as_slice))?;
+    Ok((out, bytes))
+}
+
 /// What the threads writing a copy's shards share.
-struct Writer<'a, X: Experts> {
+struct Writer<'a, X: Experts, E> {
+    /// The source's catalog, which its records are read by.
     catalog: &'a ExpertCatalog<X>,
+    /// The copy's, which they are written by.
+    out: &'a ExpertCatalog<X>,
+    encoding: &'a E,
     disks: &'a Disks<X>,
     staging: &'a Path,
     writing: &'a Writing,
@@ -503,7 +822,7 @@ struct Writer<'a, X: Experts> {
     stop: AtomicBool,
 }
 
-impl<X: Experts> Writer<'_, X> {
+impl<X: Experts, E: Encoding<X::Quant>> Writer<'_, X, E> {
     /// Writes `shards`, shard `n` as `name(n)`, on the threads `Writing::threads` says: each takes the next shard, and the first
     /// failure stops the others before their next record.
     fn all(
@@ -550,6 +869,20 @@ impl<X: Experts> Writer<'_, X> {
             .collect()
     }
 
+    /// Expert `key`'s record as the copy lays it out.
+    fn record(&self, key: ExpertKey) -> Result<Vec<u8>> {
+        if self.encoding.keeps() {
+            return canonical(self.catalog, self.disks, key);
+        }
+        let (layout, record) = encoded_record(self.catalog, self.disks, key, self.encoding)?;
+        if layout != *self.out.layout(key)? {
+            return Err(Error::Backend(format!(
+                "{key:?} was encoded otherwise the second time"
+            )));
+        }
+        Ok(record)
+    }
+
     /// Writes `shard` as `name` in the staging folder and syncs it, reading it back against its checksums if asked for: its
     /// identity and its records' checksums; none if another thread failed first.
     fn shard(&self, shard: &Shard, name: &str) -> Result<Option<(Sum, Vec<RecordSum>)>> {
@@ -566,7 +899,7 @@ impl<X: Experts> Writer<'_, X> {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(None);
             }
-            let record = canonical(self.catalog, self.disks, *key)?;
+            let record = self.record(*key)?;
             file.write(&record)?;
             if checksums {
                 written.push(hex(&Sha256::digest(&record)));
@@ -803,6 +1136,14 @@ pub fn check_with<X: Experts>(
     if let Some(model) = &manifest.model {
         weights::check(dir, catalog, places, model)?;
     }
+    // Its records' encodings are those its manifest names.
+    let held_keys: Vec<ExpertKey> = held.keys().copied().collect();
+    if !held_keys.is_empty() && encodings(catalog, &held_keys)? != manifest.encodings {
+        return Err(refused(
+            dir,
+            "its records' encodings aren't those its manifest names",
+        ));
+    }
     // A declared expert the catalog doesn't name, such as a layer that guesses an engine leaves off, is the copy's, not read.
     let named: BTreeSet<ExpertKey> = keys(catalog).collect();
     let declared: BTreeSet<ExpertKey> = (manifest.experts.iter())
@@ -819,6 +1160,18 @@ pub fn check_with<X: Experts>(
         manifest,
         records: held,
     })
+}
+
+/// The names of the tensors of experts `keys` in `catalog`.
+fn expert_names<X: Experts>(
+    catalog: &ExpertCatalog<X>,
+    keys: impl IntoIterator<Item = ExpertKey>,
+) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for key in keys {
+        names.extend(catalog.tensors(key)?.iter().cloned());
+    }
+    Ok(names)
 }
 
 /// Refuses origins `ours` and `theirs` if a shard both name differs between them: in length, header hash, or whole-file checksum
@@ -941,7 +1294,7 @@ pub fn manifest(dir: &Path) -> Result<Manifest> {
     let bytes = fs::read(dir.join(MANIFEST))?;
     let json = |e: serde_json::Error| refused(dir, &format!("its manifest: {e}"));
     let Version { version } = serde_json::from_slice(&bytes).map_err(json)?;
-    if version != VERSION {
+    if ![VERSION, ENCODED].contains(&version) {
         return Err(refused(
             dir,
             &format!("layout version {version} is unknown"),
@@ -954,10 +1307,36 @@ pub fn manifest(dir: &Path) -> Result<Manifest> {
 
 /// Checks a manifest, of the copy in `dir`, as [`manifest`] does once it has read it.
 fn validate(dir: &Path, manifest: &Manifest) -> Result<()> {
-    if manifest.version != VERSION {
+    let encoded = !manifest.encodings.is_empty();
+    match manifest.version {
+        VERSION if !encoded => {}
+        ENCODED if encoded => {}
+        VERSION | ENCODED => {
+            return Err(refused(
+                dir,
+                &format!(
+                    "layout version {} with encodings {:?}",
+                    manifest.version, manifest.encodings
+                ),
+            ));
+        }
+        version => {
+            return Err(refused(
+                dir,
+                &format!("layout version {version} is unknown"),
+            ));
+        }
+    }
+    if !manifest.encodings.is_sorted_by(|a, b| a < b) {
         return Err(refused(
             dir,
-            &format!("layout version {} is unknown", manifest.version),
+            "its manifest's encodings aren't each once, in order",
+        ));
+    }
+    if manifest.experts.is_empty() && encoded {
+        return Err(refused(
+            dir,
+            "it holds no experts, but names encodings they are stored in",
         ));
     }
     if manifest.codec != CODEC {
@@ -1001,49 +1380,124 @@ fn validate(dir: &Path, manifest: &Manifest) -> Result<()> {
 /// of stacked ones) must be the one its manifest names; each record must equal its canonical bytes read from the source, and the
 /// bytes between records must be zeros. A copy written with checksums must also match them all, the source's and its own. Without
 /// checksums, a change to a tensor of the source that wasn't copied, or the same change to both, isn't seen.
+///
+/// Each matrix is checked as the copy shows it was written: kept, or in one of the encodings its manifest lists, by the names its
+/// format gives them: whichever's tensors the copy holds, by their names, layout, descriptors and bytes. A manifest that lists none
+/// keeps every matrix, and one that lists a name its format hasn't is refused. A matrix in none of them is refused.
 pub fn verify<X: Experts>(
     dir: &Path,
     catalog: &Arc<ExpertCatalog<X>>,
     source: &Path,
     stacks: &Stacks,
 ) -> Result<Manifest> {
+    verify_among(dir, catalog, source, stacks, &listed::<X>(dir)?)
+}
+
+/// The same, each matrix kept or in one of `encodings`: whichever's tensors the copy holds, by their names, descriptors and bytes.
+fn verify_among<X: Experts, E: Encoding<X::Quant>>(
+    dir: &Path,
+    catalog: &Arc<ExpertCatalog<X>>,
+    source: &Path,
+    stacks: &Stacks,
+    encodings: &[E],
+) -> Result<Manifest> {
+    verify_in(dir, catalog, source, stacks, &Expected::Inferred(encodings))
+}
+
+/// The encodings the manifest of the copy in `dir` lists, as format `X::Quant` names them.
+fn listed<X: Experts>(dir: &Path) -> Result<Vec<<X::Quant as QuantFormat>::Encoding>> {
+    (manifest(dir)?.encodings.iter())
+        .map(|name| X::Quant::encoding(name).map_err(|e| refused(dir, &e.to_string())))
+        .collect()
+}
+
+/// The same for a copy written in `encoding` ([`write_with`]), such as one the format has no name for: its records' layouts, and each
+/// record, are exactly those that encoding gives the source's records, which `catalog` lays out. A copy that can't hold its own
+/// catalog, such as one of some experts alone, is checked so too.
+pub fn verify_with<X: Experts, E: Encoding<X::Quant>>(
+    dir: &Path,
+    catalog: &Arc<ExpertCatalog<X>>,
+    source: &Path,
+    stacks: &Stacks,
+    encoding: &E,
+) -> Result<Manifest> {
+    verify_in(dir, catalog, source, stacks, &Expected::Replayed(encoding))
+}
+
+/// The same, each record as `expected` says.
+fn verify_in<X: Experts, E: Encoding<X::Quant>>(
+    dir: &Path,
+    catalog: &Arc<ExpertCatalog<X>>,
+    source: &Path,
+    stacks: &Stacks,
+    expected: &Expected<'_, E>,
+) -> Result<Manifest> {
+    let declared = manifest(dir)?;
+    let from = Source::open(source)?.stacked(stacks);
+    same_origin(dir, &declared, &from)?;
+    let disks = Disks::new(Arc::clone(catalog)).with(from)?;
+    // The copy's catalog: the experts it declares, of those `catalog` names, as the encoding lays them out.
+    let named: BTreeSet<ExpertKey> = keys(catalog).collect();
+    let experts: Vec<ExpertKey> = (declared.experts.iter())
+        .map(|&[layer, expert]| ExpertKey { layer, expert })
+        .filter(|key| named.contains(key))
+        .collect();
+    let threads = thread::available_parallelism().map_or(1, NonZero::get);
+    let (places, files) = Places::open(dir)?;
+    let copy = Copied {
+        dir,
+        places: &places,
+        files: &files,
+        encodings: &declared.encodings,
+    };
+    // Each record's layout in the copy; and, inferred, how each matrix is held.
+    let choices = Mutex::new(BTreeMap::new());
+    let layout = |key| match expected {
+        Expected::Replayed(encoding) if encoding.keeps() => {
+            Ok((catalog.layout(key)?.clone(), Vec::new()))
+        }
+        Expected::Replayed(encoding) => encoded_record(catalog, &disks, key, *encoding),
+        Expected::Inferred(encodings) => {
+            let (layout, chosen) = inferred(catalog, &disks, key, &copy, encodings)?;
+            lock(&choices).insert(key, chosen);
+            Ok((layout, Vec::new()))
+        }
+    };
+    let out = encoded(catalog, &experts, &layout, threads)?;
+    let choices = choices.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let record = |key: ExpertKey| match expected {
+        Expected::Replayed(encoding) => encoded_record(catalog, &disks, key, *encoding),
+        Expected::Inferred(encodings) => {
+            let chosen = choices.get(&key).map_or(&[][..], Vec::as_slice);
+            chosen_record(catalog, &disks, key, chosen, encodings)
+        }
+    };
+    let out = &out;
     let Checked {
         manifest,
         records: held,
-    } = check(dir, catalog)?;
+    } = check_with(dir, &places, declared, out)?;
     // Every expert it declares must be one `catalog` names and it holds.
     if manifest.experts.len() != held.len() {
         return Err(refused(dir, "it declares an expert it doesn't hold"));
     }
-    let from = Source::open(source)?.stacked(stacks);
-    // The source's origin must be the copy's, shard for shard; its whole-file checksums are read only from the origin itself.
-    let theirs = match &from {
-        Source::Safetensors(plain) => plain.sums(manifest.checksummed())?,
-        Source::Contiguous(copy) => copy.origin().to_vec(),
-    };
-    let names = |sums: &[Sum]| {
-        sums.iter()
-            .map(|sum| sum.name.clone())
-            .collect::<BTreeSet<_>>()
-    };
-    if names(&theirs) != names(&manifest.source) {
-        return Err(refused(dir, "its source isn't the copy's origin"));
+    compare_shards(dir, &manifest, (&places, &held), out, &record)?;
+    if let Some(model) = &manifest.model {
+        weights::verify(dir, catalog, source, model)?;
     }
-    for listed in &manifest.source {
-        let their = theirs.iter().find(|sum| sum.name == listed.name);
-        let same = their.is_some_and(|their| {
-            their.len == listed.len
-                && their.header == listed.header
-                && (listed.sha256.is_none() || their.sha256 == listed.sha256)
-        });
-        if !same {
-            return Err(refused(
-                dir,
-                &format!("the checkpoint's {} has changed", listed.name),
-            ));
-        }
-    }
-    let disks = Disks::new(Arc::clone(catalog)).with(from)?;
+    Ok(manifest)
+}
+
+/// Compares each shard of the copy in `dir`, which `manifest` describes and `places` and `held` place: each tensor in it padding or a
+/// part of a record that `out` lays out, each record against what `record` says it is, the bytes between them zeros, and, written
+/// with checksums, the shard's and its records'.
+fn compare_shards<X: Experts>(
+    dir: &Path,
+    manifest: &Manifest,
+    (places, held): (&Places, &BTreeMap<ExpertKey, Held>),
+    out: &ExpertCatalog<X>,
+    record: &impl Fn(ExpertKey) -> Result<EncodedRecord<ExpertLayout<X>>>,
+) -> Result<()> {
     let records: BTreeMap<ExpertKey, &str> = (manifest.records.iter())
         .map(|r| {
             let key = ExpertKey {
@@ -1053,7 +1507,20 @@ pub fn verify<X: Experts>(
             (key, r.sha256.as_str())
         })
         .collect();
-    let files = Places::read(dir)?.files().to_vec();
+    let files = places.files();
+    let claimed = expert_names(out, held.keys().copied())?;
+    let experts_shards: BTreeSet<&str> = manifest.shards.iter().map(|s| s.name.as_str()).collect();
+    let unclaimed = (places.tensors()).find(|(name, file)| {
+        experts_shards.contains(files[*file].as_str())
+            && !name.starts_with(PADDING)
+            && !claimed.contains(*name)
+    });
+    if let Some((name, file)) = unclaimed {
+        return Err(refused(
+            dir,
+            &format!("{} holds {name}, no record's part", files[file]),
+        ));
+    }
     let mut chunk = vec![0; CHUNK];
     for shard in &manifest.shards {
         let path = dir.join(&shard.name);
@@ -1069,7 +1536,10 @@ pub fn verify<X: Experts>(
         let file = File::open(&path)?;
         let mut at = data_start(&path)?;
         for &(start, key) in &here {
-            let record = canonical(catalog, &disks, key)?;
+            let (layout, record) = record(key)?;
+            if layout != *out.layout(key)? {
+                return Err(changed());
+            }
             let end = start + record.len() as u64;
             if start < at || end > shard.len {
                 return Err(changed());
@@ -1086,7 +1556,7 @@ pub fn verify<X: Experts>(
             continue;
         };
         let ranges = (here.iter())
-            .map(|&(start, key)| Ok(start..start + catalog.layout(key)?.size() as u64))
+            .map(|&(start, key)| Ok(start..start + out.layout(key)?.size() as u64))
             .collect::<Result<Vec<_>>>()?;
         let (len, sha256, sums) = hash_file(&path, &ranges)?;
         let expected = here.iter().map(|(_, key)| records.get(key).copied());
@@ -1097,10 +1567,39 @@ pub fn verify<X: Experts>(
             return Err(changed());
         }
     }
-    if let Some(model) = &manifest.model {
-        weights::verify(dir, catalog, source, model)?;
+    Ok(())
+}
+
+/// Refuses `from` unless its origin is that of the copy in `dir`, which `declared` describes, shard for shard; its whole-file
+/// checksums are read only from the origin itself.
+fn same_origin(dir: &Path, declared: &Manifest, from: &Source) -> Result<()> {
+    let theirs = match from {
+        Source::Safetensors(plain) => plain.sums(declared.checksummed())?,
+        Source::Contiguous(copy) => copy.origin().to_vec(),
+    };
+    let names = |sums: &[Sum]| {
+        sums.iter()
+            .map(|sum| sum.name.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    if names(&theirs) != names(&declared.source) {
+        return Err(refused(dir, "its source isn't the copy's origin"));
     }
-    Ok(manifest)
+    for listed in &declared.source {
+        let their = theirs.iter().find(|sum| sum.name == listed.name);
+        let same = their.is_some_and(|their| {
+            their.len == listed.len
+                && their.header == listed.header
+                && (listed.sha256.is_none() || their.sha256 == listed.sha256)
+        });
+        if !same {
+            return Err(refused(
+                dir,
+                &format!("the checkpoint's {} has changed", listed.name),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The same, refusing a copy that isn't a whole model folder (one migrated without the model's other weights and files), or one
@@ -1112,13 +1611,33 @@ pub fn verify_model<X: Experts>(
     stacks: &Stacks,
 ) -> Result<Manifest> {
     let Some(model) = manifest(dir)?.model else {
-        return Err(refused(
-            dir,
-            "it holds the model's experts alone, not its other weights and files",
-        ));
+        return Err(not_a_model(dir));
     };
     weights::input(dir, source, &model)?;
     verify(dir, catalog, source, stacks)
+}
+
+/// The same for a copy written in `encoding`, as [`verify_with`] checks one.
+pub fn verify_model_with<X: Experts, E: Encoding<X::Quant>>(
+    dir: &Path,
+    catalog: &Arc<ExpertCatalog<X>>,
+    source: &Path,
+    stacks: &Stacks,
+    encoding: &E,
+) -> Result<Manifest> {
+    let Some(model) = manifest(dir)?.model else {
+        return Err(not_a_model(dir));
+    };
+    weights::input(dir, source, &model)?;
+    verify_with(dir, catalog, source, stacks, encoding)
+}
+
+/// Refuses the copy in `dir`, which holds the model's experts alone.
+fn not_a_model(dir: &Path) -> Error {
+    refused(
+        dir,
+        "it holds the model's experts alone, not its other weights and files",
+    )
 }
 
 /// The experts of `catalog` that the folder in `dir` holds, whose tensors `stacks` names may be slices of stacked ones: such as a

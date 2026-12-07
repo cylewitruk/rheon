@@ -353,3 +353,38 @@ fn a_load_whose_read_fails_fails_alone() {
     assert_eq!(leases[0].buffer().to_bytes(), record(&catalog, 0));
     assert!(leases[1].loaded().wait_host().is_err());
 }
+
+#[test]
+fn a_store_sizes_its_slots_by_the_records_it_holds_not_its_catalogs_largest() {
+    // The catalog describes expert 2 wider, as a rank's catalog may describe a peer's experts; the checkpoint doesn't hold it.
+    let all = (0..3).flat_map(|e| (0..2).map(move |m| tensor(e, m)));
+    let wide = |e: u8, (name, desc, bytes): (String, TensorDesc, Vec<u8>)| {
+        if e == 2 {
+            let desc = TensorDesc::new(DType::I32, desc.shape.clone());
+            (name, desc, bytes.repeat(4))
+        } else {
+            (name, desc, bytes)
+        }
+    };
+    let source = Source(
+        all.enumerate()
+            .map(|(i, t)| wide(u8::try_from(i / 2).unwrap(), t))
+            .map(|(name, desc, bytes)| (name, (desc, bytes)))
+            .collect(),
+    );
+    let names: Vec<Vec<String>> = (0..3)
+        .map(|e| vec![format!("e{e}a"), format!("e{e}b")])
+        .collect();
+    let mut catalog = ExpertCatalog::<common::Experts>::default();
+    catalog.add(&Dense, &source, 0, (), &names).unwrap();
+    let catalog = Arc::new(catalog);
+    let dir = TempDir::checkpoint("held");
+    let disks = Disks::new(Arc::clone(&catalog))
+        .with(Safetensors::open(dir.path()).unwrap())
+        .unwrap();
+    let held = catalog.layout(key(0)).unwrap().size();
+    assert!(catalog.size() > held);
+    assert_eq!(disks.size(), held);
+    let store = OnDemand::new(Arc::new(Backend::new()), 2, disks).unwrap();
+    assert_eq!((store.slots(), store.slot_bytes()), (2, held));
+}

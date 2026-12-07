@@ -175,8 +175,13 @@ impl<X: Experts> Disks<X> {
 }
 
 impl<X: Experts> Reader for Disks<X> {
+    /// The largest record of those it holds: a catalog may describe others, such as a peer's, that this never reads.
     fn size(&self) -> usize {
-        self.catalog.size()
+        (self.held.iter())
+            .filter_map(|&key| self.catalog.layout(key).ok())
+            .map(RecordLayout::size)
+            .max()
+            .unwrap_or(0)
     }
 
     fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {

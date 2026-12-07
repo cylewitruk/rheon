@@ -9,10 +9,10 @@ use std::{
 
 use rheon_core::{
     Architecture, Backend, Batch as _, Boundary, Cut, DType, Decision, DenseMatrix,
-    DeviceBuffer as _, Draft as Drafting, Drive, Error, ExpertCatalog, ExpertLayout, ExpertParams,
-    ExpertStore, Experts, HostMatrix as _, LayerNames, Layout as _, Profile, QuantFormat, Queue,
-    RecordArithmetic, RecordLayout, Records as _, Result, Scoring, Set, TensorDesc, TensorSource,
-    WeightArithmetic,
+    DeviceBuffer as _, Draft as Drafting, Drive, Error, ExpertArithmetic, ExpertCatalog,
+    ExpertLayout, ExpertParams, ExpertStore, Experts, HostMatrix as _, LayerNames, Layout as _,
+    Profile, QuantFormat, Queue, RecordArithmetic, RecordLayout, Records as _, Result, Scoring,
+    Set, TensorDesc, TensorSource, WeightArithmetic,
     capability::ExactOn,
     ir::{
         Bindings, Block, Bound, Effect, Lane, Mix, PlanCtx, Scored, Stage, StateUse, StepPlan,
@@ -153,6 +153,20 @@ pub trait GlmExperts: Experts {
     /// The choice for each matrix of a record, from those for the products of the model's own experts, which limits give in
     /// replays.
     fn arithmetic(choices: SwigluWeights<WeightArithmetic>) -> RecordArithmetic;
+}
+
+/// Each kind of step's choices for its routed experts, as experts `X` lay them out in their records: the same for every layer.
+impl<X: GlmExperts> ExpertArithmetic<X> for Config {
+    fn expert_arithmetic(&self, _: u16) -> Vec<RecordArithmetic> {
+        let mut all: Vec<RecordArithmetic> = Vec::new();
+        for choices in Choices::experts_of_every_step(self) {
+            let record = X::arithmetic(choices);
+            if !all.contains(&record) {
+                all.push(record);
+            }
+        }
+        all
+    }
 }
 
 /// The model's own experts.

@@ -201,6 +201,20 @@ impl<'a> Choices<'a> {
         }
     }
 
+    /// Every choice that a model with `config` makes for its routed experts' products, whatever the step, some of them maybe twice: a
+    /// step's picks decide gate, up and down together, by one limit at most, so a decoded step, the shortest long chunk and the
+    /// longest make them all. Other products' limits are their own, and these say nothing of them.
+    pub fn experts_of_every_step(config: &Config) -> [SwigluWeights<WeightArithmetic>; 3] {
+        let shapes = [
+            StepShape::Decode { sequences: 1 },
+            StepShape::Prefill {
+                tokens: DECODE_ROWS + 1,
+            },
+            StepShape::Prefill { tokens: usize::MAX },
+        ];
+        shapes.map(|shape| Choices::new(config, shape).experts())
+    }
+
     /// That of the product of a layer that guesses, from an embedding and a row side by side.
     pub fn join(&self) -> WeightArithmetic {
         self.forward(self.config.hidden, 2 * self.config.hidden)

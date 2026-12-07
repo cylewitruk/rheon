@@ -12,7 +12,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use rheon_backend_cpu::Backend;
@@ -21,7 +21,7 @@ use rheon_core::{
 };
 use rheon_experts::{
     OnDemand, Reader, Recording,
-    recording::{End, Event},
+    recording::{self, End, Event},
 };
 use serde_json::Value;
 
@@ -130,6 +130,8 @@ fn lines(recording: &Recording) -> Vec<Value> {
     let header = lines.remove(0);
     assert_eq!(header["recording"], "rheon-store-calls");
     assert_eq!(header["version"], 1);
+    let began = recording.began().duration_since(UNIX_EPOCH).unwrap();
+    assert_eq!(header["began"].as_f64(), Some(began.as_secs_f64()));
     let times: Vec<f64> = lines.iter().map(|l| l["at"].as_f64().unwrap()).collect();
     assert!(times.is_sorted(), "{times:?}");
     lines
@@ -434,4 +436,17 @@ fn a_store_keeps_the_first_checker_it_is_given() {
     store.stop_checking();
     assert_eq!(from_first.iter().count(), 1);
     assert_eq!(from_second.iter().count(), 0);
+}
+
+#[test]
+fn a_recording_reads_back_with_its_start_and_without() {
+    let recording = Recording::new();
+    recording.mark("decoding");
+    let mut out = Vec::new();
+    recording.write(&mut out).unwrap();
+    let read = recording::read(out.as_slice()).unwrap();
+    assert_matches!(read.as_slice(), [line] if line.event == Event::Mark { label: "decoding".into() });
+    // A header written before it noted when it began.
+    let old = "{\"recording\":\"rheon-store-calls\",\"version\":1}\n{\"at\":0.5,\"e\":\"mark\",\"label\":\"decoding\"}\n";
+    assert_eq!(recording::read(old.as_bytes()).unwrap().len(), 1);
 }

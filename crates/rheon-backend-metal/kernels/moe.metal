@@ -227,8 +227,8 @@ template <int words>
 }
 
 // What `combine` needs for a route whose picks' outputs follow each other: by id, and equal ones as they are, or as they are. Says if one
-// isn't in `places`, three words for each expert.
-template <bool by_id>
+// isn't in `places`, `stride` words for each expert, the first of which is zero if it isn't there.
+template <bool by_id, int stride>
 [[kernel]] void order_route(
     const device uint* route [[buffer(0)]],
     const device ulong* places [[buffer(1)]],
@@ -248,7 +248,7 @@ template <bool by_id>
   starts[row + 1] = first + uint(top);
   int last = -1;
   for (int k = 0; k < top; k++) {
-    if (ids[k] >= uint(experts) || places[size_t(ids[k]) * 3] == 0) {
+    if (ids[k] >= uint(experts) || places[size_t(ids[k]) * stride] == 0) {
       atomic_store_explicit(missing, 1, memory_order_relaxed);
     }
     int next = k;

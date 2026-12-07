@@ -67,7 +67,8 @@ Sampled by the checkpoint's settings on one host, 4 bits held, 160 tokens: 23.9 
 | [CUDA](plans/25-cuda.md) | Written and tested on the CPU's terms; its 87 device tests wait for a GPU |
 | [Text in, text out](plans/29-text.md) | Done (steps 1 to 8) |
 | [An OpenAI-compatible server](plans/30-server.md) | Steps 1–4: Chat Completions whole and streamed, usage, log probabilities, cancellation and back-pressure, tool calls and every tool choice over several turns, models, health, refusals and the queue; Responses whole and streamed, with held responses and sealed reasoning; on a made-up model; next: real checkpoints |
-| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [agent benchmarks](plans/31-agent-benchmarks.md); [paletted scales and biases](plans/34-paletted-scales.md), then [loaded picks first](plans/33-loaded-picks-first.md), both experiments |
+| [Paletted scales and biases](plans/34-paletted-scales.md) | Steps 1–4 built: command-buffer times for diagnostics, the `Paletted` affine layout (the CPU's and Metal's fused kernels read it, bitwise equal to the quantized matrix on every real expert of GLM-5.3, on both hosts), paletted copies (`migrate.encoding = "paletted"`), slots sized by the records a rank holds, `store.slots`. Measured on two hosts: decode 12.8% faster (95.4 to 83.4 ms a token), prompts 6.9% faster, the same tokens; over 24 other prompts 12.6% and 8.6%, the same tokens. The GLM-5 preset migrates to paletted copies |
+| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [agent benchmarks](plans/31-agent-benchmarks.md); [loaded picks first](plans/33-loaded-picks-first.md), an experiment after paletted scales |
 
 ## Waiting for decisions
 

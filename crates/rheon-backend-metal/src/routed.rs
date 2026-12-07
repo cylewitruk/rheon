@@ -112,8 +112,8 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
     }
 
     fn takes(&self, list: &List, arithmetic: &RecordArithmetic) -> bool {
-        let rounds = (0..3).any(|at| arithmetic.at(at) == WeightArithmetic::Rounded);
-        !rounds && list.table.places.is_some()
+        let places = list.table.places.as_ref();
+        places.is_some_and(|places| (0..3).all(|at| places[at].takes(arithmetic.at(at))))
     }
 
     fn moe_routed(
@@ -140,7 +140,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
         let (sources, weights) = (table(0, total), table(total, total));
         let starts = table(2 * total, rows + 1);
         batch.atomically(|batch| {
-            let (table, count) = call.places[0].table();
+            let (table, count, stride) = call.places[0].table();
             let order = Arguments::in_order(
                 [
                     (call.picks.route.clone(), Use::Read),
@@ -153,7 +153,8 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
             );
             let order = order.flag(self, 7, "a pick of an expert that isn't listed")?;
             let by_id = router.order == CombineOrder::ExpertId;
-            let kernel = Kernel::new(Family::Moe, "order_route", &[by_id.to_string()]);
+            let arguments = [by_id.to_string(), stride.to_string()];
+            let kernel = Kernel::new(Family::Moe, "order_route", &arguments);
             // SAFETY: the route holds its rows, the table an entry per expert, and the tables what `combine` needs for them.
             unsafe { base::values(self, batch, kernel, [rows, 1], order) }?;
             call.record(self, batch, view(x), outputs.clone())?;

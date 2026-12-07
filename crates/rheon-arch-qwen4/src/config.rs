@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::path::PathBuf;
 
-use rheon_core::{DType, Error, Result};
+use rheon_core::{DType, Error, ExpertArithmetic, Experts, RecordArithmetic, Result};
+use rheon_decoder::experts_arithmetic;
 #[cfg(unix)]
 use rheon_experts_ssd::Reading;
 use rheon_layers_attn::{AttendParams, Frequencies, PooledIndex, Scaling};
@@ -117,6 +118,13 @@ pub struct TablesOnDisk {
     pub dir: PathBuf,
     /// How rows are read.
     pub reading: Reading,
+}
+
+/// The decoder's: every layer's routed experts run with the same weights at every step.
+impl<X: Experts> ExpertArithmetic<X> for Config {
+    fn expert_arithmetic(&self, _: u16) -> Vec<RecordArithmetic> {
+        vec![experts_arithmetic()]
+    }
 }
 
 impl Config {

@@ -196,6 +196,11 @@ impl QueueId {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
+
+    /// Its number, as diagnostics name it.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
 }
 
 /// Identity of one batch, assigned by the backend when the batch is opened.
@@ -207,6 +212,11 @@ impl BatchId {
     pub fn unique() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Its number, as diagnostics name it.
+    pub const fn get(self) -> u64 {
+        self.0
     }
 }
 

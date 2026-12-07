@@ -432,6 +432,12 @@ impl Stored for AffineLayout {
                 matrix.check(shape[0], shape[1])?;
                 Ok(matrix)
             }
+            (Self::Paletted { params, .. }, [weight, palette, indices]) => {
+                let paletted = AffineWeight::paletted(weight, palette, indices, 0, *params)?;
+                let matrix = Matrix::affine(paletted);
+                matrix.check(shape[0], shape[1])?;
+                Ok(matrix)
+            }
             _ => Err(Error::Shape("a quantized matrix is three tensors".into())),
         }
     }
@@ -443,7 +449,9 @@ impl Stored for AffineLayout {
     fn rounds(&self) -> Option<bool> {
         match self {
             Self::Dense(layout) => layout.rounds(),
-            Self::Quantized { scales, .. } => Some(*scales == DType::BF16),
+            Self::Quantized { scales, .. } | Self::Paletted { scales, .. } => {
+                Some(*scales == DType::BF16)
+            }
         }
     }
 }
@@ -534,6 +542,16 @@ matrix_families!(
             ..
         } => Ok(Matrix::affine(AffineWeight::new(
             weight, scales, biases, *params
+        )?)),
+        AffineTensors::Paletted {
+            weight,
+            palette,
+            indices,
+            offset,
+            params,
+            ..
+        } => Ok(Matrix::affine(AffineWeight::paletted(
+            weight, palette, indices, *offset, *params
         )?)),
     }
 );

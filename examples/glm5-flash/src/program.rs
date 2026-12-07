@@ -110,7 +110,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
             println!(
                 "{}",
                 json!({"layers_asked_ready_late": single.marks().layers(), "guessed_new": single.guessed(), "accuracy": single.accuracy(),
-                    "read_bytes": single.read(), "reads": single.reads()})
+                    "read_bytes": single.read(), "reads": single.reads(), "room": single.room()})
             );
             single.finish()?;
         }
@@ -123,7 +123,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
             println!(
                 "{}",
                 json!({"marks_count_us": lead.marks().means(), "layers_asked_ready_late": lead.marks().layers(), "guessed_new": lead.guessed(), "accuracy": lead.accuracy(),
-                    "read_bytes": lead.read(), "reads": lead.reads()})
+                    "read_bytes": lead.read(), "reads": lead.reads(), "room": lead.room()})
             );
             // The run's outcome first; then whether the helper stopped and the link closed.
             lead.finish(done.map_err(|e| rheon::Error::Backend(e.to_string())))?;
@@ -142,7 +142,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
             println!(
                 "{}",
                 json!({"served": served.answered, "marks_count_us": served.marks, "layers_asked_ready_late": served.layers,
-                    "guessed_new": served.guessed, "read_bytes": served.read, "reads": served.reads, "requests_in_place": served.in_place})
+                    "guessed_new": served.guessed, "read_bytes": served.read, "reads": served.reads, "requests_in_place": served.in_place, "room": served.room})
             );
         }
         other => return Err(format!("a role {other:?}").into()),

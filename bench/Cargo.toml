@@ -27,6 +27,10 @@ path = "src/bin/parts.rs"
 name = "reads"
 path = "src/bin/reads.rs"
 
+[[bin]]
+name = "paletted"
+path = "src/bin/paletted.rs"
+
 [dependencies]
 half = "2.7"
 libc = "0.2.191"
@@ -47,7 +51,7 @@ sha2 = "0.10.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rheon = { path = "../crates/rheon", features = ["ready-glm5", "safetensors"] }
-rheon-backend-metal = { path = "../crates/rheon-backend-metal", features = ["attn", "moe", "quant-mlx", "residual"] }
+rheon-backend-metal = { path = "../crates/rheon-backend-metal", features = ["attn", "matrix-products", "moe", "quant-mlx", "residual"] }
 
 [dev-dependencies]
 rheon-experts-ssd = { path = "../crates/rheon-experts-ssd" }

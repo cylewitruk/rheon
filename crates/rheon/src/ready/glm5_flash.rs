@@ -32,13 +32,15 @@ use serde::{Deserialize, Serialize};
 
 pub use super::metal::{
     EngineSettings, GuessRows, GuessSettings, HostSettings, Link, LinkSettings, Linking,
-    MigrateSettings, StoreSettings,
+    StoreSettings,
 };
 use super::{
     Routing, Split, give_up,
     metal::{self, Slot, engine_settings, failed, guessed, in_share},
     routing_on, serving,
 };
+use crate::migrate;
+pub use crate::migrate::MigrateSettings;
 
 /// The reference's tuning, in TOML.
 pub const REFERENCE: &str = include_str!("../../ready/glm5-flash.toml");
@@ -114,9 +116,11 @@ pub fn layers() -> Layers {
 
 /// Reads `layers`.
 pub fn settings(layers: Layers) -> Result<Read<Settings>> {
-    layers
+    let read = layers
         .read()
-        .map_err(|e| Error::InvalidConfig(e.to_string()))
+        .map_err(|e| Error::InvalidConfig(e.to_string()))?;
+    migrate::check_replaced(&read.unread)?;
+    Ok(read)
 }
 
 /// A model's folder, whose tensors the caller has opened: mapping them is a promise that they don't change, which only the caller
@@ -199,7 +203,7 @@ fn host<T: TensorSource>(
         &Stacks::default(),
         &settings.store,
     )?;
-    let store = metal::store(&backend, &catalog, disks, &settings.store)?;
+    let store = metal::store(&backend, disks, &settings.store)?;
     let saved = metal::saved(&store, &settings.store);
     Ok(Host {
         backend,
@@ -210,6 +214,19 @@ fn host<T: TensorSource>(
         store: Arc::new(store),
         saved,
     })
+}
+
+/// Fails unless the backend reads every expert that `rank` runs by `placement`, the extra layer's if it guesses, with each choice of
+/// weights the profile may make for them.
+fn reads(
+    host: &Host,
+    (placement, rank): (&Placement, u16),
+    settings: &ModelSettings,
+) -> Result<()> {
+    let layers = host.config.layers.len();
+    let runs = |key: &ExpertKey| usize::from(key.layer) < layers || settings.drafts;
+    let keys = placement.keys_of(rank).filter(runs);
+    metal::reads(&host.backend, &host.catalog, keys, &host.config)
 }
 
 /// The guesser of the experts that `rank` runs by `placement`, as `settings` say: none if they guess nothing. Its routers rank as the
@@ -309,6 +326,7 @@ fn lead_on<T: TensorSource>(
     let share = settings.placement.helper_share;
     let owner = |key: ExpertKey| u16::from(!disks.has(key) || in_share(key, share));
     let placement = Placement::by_rule(0, layers.collect::<Vec<_>>(), owner);
+    reads(&host, (&placement, 0), &settings.model)?;
     let guesses = guesser(&host, folder.tensors, (&placement, 0), &settings.guesses)?;
     let model = model(&host, folder.tensors, &settings.model)?;
     let (config, state) = (model.config().clone(), model.state()?);
@@ -336,6 +354,11 @@ impl Lead {
     /// The store's recording, if it records: for marking where decoding starts.
     pub fn recording(&self) -> Option<Arc<Recording>> {
         self.host.store.recording().cloned()
+    }
+
+    /// This host's store's room: its slots, and bytes of each.
+    pub fn room(&self) -> [usize; 2] {
+        [self.host.store.slots(), self.host.store.slot_bytes()]
     }
 
     /// Bytes this host's store read from each source, in the order of `store.sources`.
@@ -409,6 +432,8 @@ pub struct Served {
     pub reads: Vec<Reads>,
     /// Requests read where they landed.
     pub in_place: u64,
+    /// The store's room: its slots, and bytes of each.
+    pub room: [usize; 2],
 }
 
 /// Runs the helper until the lead stops: everything this host runs first, then the link to the lead that `connect` makes from the
@@ -428,7 +453,10 @@ pub fn helper<T: TensorSource>(
     let marks = Marks::default();
     let disks = host.store.reader();
     // Ready once its disks hold every expert that the placement gives it.
-    let ready = |placement: &Placement| metal::holds(placement, 1, |key| disks.has(key));
+    let ready = |placement: &Placement| {
+        metal::holds(placement, 1, |key| disks.has(key))?;
+        reads(&host, (placement, 1), &settings.model)
+    };
     let answers = FromCatalog {
         catalog: &*host.catalog,
         names: &names,
@@ -462,6 +490,7 @@ pub fn helper<T: TensorSource>(
         read: host.store.reader().bytes(),
         reads: host.store.reader().reads_by_source(),
         in_place,
+        room: [host.store.slots(), host.store.slot_bytes()],
     })
 }
 
@@ -491,6 +520,11 @@ impl Single {
     /// What its guesser measured, if `guesses.measure` is set.
     pub fn accuracy(&self) -> Accuracy {
         (self.guesses.as_ref()).map_or_else(Accuracy::new, |guesses| guesses.accuracy())
+    }
+
+    /// The store's room: its slots, and bytes of each.
+    pub fn room(&self) -> [usize; 2] {
+        [self.host.store.slots(), self.host.store.slot_bytes()]
     }
 
     /// Bytes the store read from each source, in the order of `store.sources`.
@@ -568,12 +602,7 @@ pub fn verify_experts<T: TensorSource>(
         &format,
         folder.tensors,
     )?);
-    let verify = if settings.migrate.weights {
-        contiguous::verify_model
-    } else {
-        contiguous::verify
-    };
-    verify(dest, &catalog, folder.dir, &Stacks::default())
+    (settings.migrate).verify(dest, &catalog, folder.dir, &Stacks::default())
 }
 
 /// Builds the experts of `folder`'s model as the engines do, with `settings`.
@@ -599,6 +628,7 @@ pub fn alone<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Re
     let placement = metal::alone(&host.catalog);
     let disks = host.store.reader();
     metal::holds(&placement, 0, |key| disks.has(key))?;
+    reads(&host, (&placement, 0), &settings.model)?;
     let guesses = guesser(&host, folder.tensors, (&placement, 0), &settings.guesses)?;
     let model = model(&host, folder.tensors, &settings.model)?;
     let (config, state) = (model.config().clone(), model.state()?);
@@ -627,6 +657,8 @@ pub fn alone<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Re
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -640,6 +672,20 @@ mod tests {
         assert!(settings(layers()).is_err());
         let other = layers().set("store.gib", 40.into()).unwrap();
         assert!(settings(other.change("model.profile=fast").unwrap()).is_err());
+        // Copies are paletted unless the source's matrices are kept.
+        assert_eq!(read.settings.migrate.encoding.as_deref(), Some("paletted"));
+        let kept = layers().set("store.gib", 40.into()).unwrap();
+        let kept = settings(kept.change("migrate.encoding=plain").unwrap()).unwrap();
+        assert_eq!(kept.settings.migrate.encoding.as_deref(), Some("plain"));
+        // The setting that `encoding` replaced is refused, naming it.
+        let old = layers().set("store.gib", 40.into()).unwrap();
+        let got = settings(old.change("migrate.palette=false").unwrap());
+        assert_matches!(&got, Err(Error::InvalidConfig(m)) if m.contains("migrate.encoding"));
+        // GPU times are written only where a host says.
+        assert_eq!(read.settings.host.gpu_times, None);
+        let timed = layers().set("store.gib", 40.into()).unwrap();
+        let timed = settings(timed.set("host.gpu_times", "/a/file".into()).unwrap()).unwrap();
+        assert_eq!(timed.settings.host.gpu_times, Some("/a/file".into()));
     }
 
     #[test]

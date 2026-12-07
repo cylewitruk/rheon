@@ -31,7 +31,7 @@ pub mod sequence;
 pub mod tensor;
 
 pub use arch::{Architecture, Commit, SequenceState};
-pub use arithmetic::{Profile, RecordArithmetic, WeightArithmetic};
+pub use arithmetic::{ExpertArithmetic, Profile, RecordArithmetic, WeightArithmetic};
 pub use backend::{
     Backend, Batch, BatchId, BufferId, BufferWriter, CacheRows, Completion, DeviceBuffer, Frozen,
     Queue, QueueId, ReadBack, Signal,
@@ -46,10 +46,14 @@ pub use experts::{
 };
 pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing};
 pub use pins::{Landed, Pins};
-pub use quant::{Dense, DenseLayout, DenseMatrix, HostMatrix, Layout, QuantFormat};
+pub use quant::{
+    Dense, DenseLayout, DenseMatrix, Encoded, Encoding, HostMatrix, Layout, PLAIN, QuantFormat,
+    Unchanged, unknown_encoding,
+};
 pub use records::{
-    Activations, Expert, ExpertCatalog, ExpertLayout, ExpertParams, Experts, LayerExperts,
-    LayerNames, NoExpert, RecordLayout, RecordMatrix, RecordPart, Records, Set,
+    Activations, EncodedRecord, Expert, ExpertCatalog, ExpertLayout, ExpertParams, Experts,
+    LayerExperts, LayerNames, NoExpert, RecordLayout, RecordMatrix, RecordPart, Records, Set,
+    encode_record,
 };
 pub use sequence::{Boundary, Cut, Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
 pub use tensor::{Described, Layered, TensorDesc, TensorSource, TensorView};

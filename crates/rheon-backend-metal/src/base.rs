@@ -485,11 +485,7 @@ pub fn exchanged(
     match &matrix.0 {
         Kind::Dense(dense) => {
             let Shape { rows, cols, scalar } = dense.shape;
-            if Scalar::new(dtype)? != scalar {
-                return Err(Error::Unsupported(
-                    "activations of another type than the weights on Metal",
-                ));
-            }
+            check_dense(scalar, dtype)?;
             let size = Size::new(dtype, [cols, rows], x, out)?;
             size.check_offsets(rows, cols.checked_mul(8))?;
             let views = [dense.weight.clone(), view(x), view(out)];
@@ -541,17 +537,24 @@ unsafe fn dense_product(
     size: Size,
 ) -> Result<()> {
     let Shape { rows, cols, scalar } = matrix.shape;
-    if Scalar::new(dtype)? != scalar {
-        return Err(Error::Unsupported(
-            "activations of another type than the weights on Metal",
-        ));
-    }
+    check_dense(scalar, dtype)?;
     size.check_offsets(rows, cols.checked_mul(8))?;
     let chosen = matrix.shape.launch(Family::Vector, transposed, size);
     let arguments = vector_arguments(matrix.weight.clone(), x, out, size, cols)?;
     // SAFETY: the matrix holds `rows × cols` values, `x` and `out` hold the rows of `size`, which fits the matrix, the kernel
     // writes `out` alone, and its arguments without an index here are for batches and sums that this instance doesn't have.
     unsafe { launch(backend, batch, &chosen, arguments) }
+}
+
+/// Fails unless products with an unquantized matrix of type `scalar` take activations of type `dtype`.
+fn check_dense(scalar: Scalar, dtype: DType) -> Result<()> {
+    if Scalar::new(dtype)? == scalar {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(
+            "activations of another type than the weights on Metal",
+        ))
+    }
 }
 
 /// A product whose `x` and `out` are whole buffers.
@@ -1080,6 +1083,10 @@ pub trait Stored: Layout {
         parts: &[RecordPart],
         record: &Arc<Allocation>,
     ) -> Result<Matrix>;
+
+    /// Fails if no kernel of `backend` reads such matrices of a record with the weights that `arithmetic` names and activations of
+    /// type `dtype`.
+    fn reads(&self, backend: &Backend, dtype: DType, arithmetic: WeightArithmetic) -> Result<()>;
 }
 
 impl Stored for DenseLayout {
@@ -1102,6 +1109,11 @@ impl Stored for DenseLayout {
                 scalar: Scalar::new(self.0)?,
             },
         })))
+    }
+
+    /// Any weights are the stored ones.
+    fn reads(&self, _: &Backend, dtype: DType, _: WeightArithmetic) -> Result<()> {
+        check_dense(Scalar::new(self.0)?, dtype)
     }
 }
 

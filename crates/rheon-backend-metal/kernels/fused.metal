@@ -13,7 +13,7 @@ struct Beside<1> {
   typedef float type;
 };
 
-// The parts of a matrix. All is zero if it isn't there.
+// The parts of a matrix whose scales and biases are each a value per group. All is zero if it isn't there.
 template <typename T>
 struct Parts {
   const device uint8_t* weight;
@@ -23,15 +23,83 @@ struct Parts {
 
 static_assert(sizeof(Parts<float>) == 24, "as the host writes it");
 
-// Rows that a matrix has together: where they begin in the list of rows, and in `out`.
+// The parts of a matrix whose scales and biases are a palette of (scale, bias) entries, with an index of `width` bits per group, low
+// bits first, the first at bit `offset` of `indices`. All is zero if it isn't there.
 template <typename T>
+struct Paletted {
+  const device uint8_t* weight;
+  const device T* palette;
+  const device uint8_t* indices;
+  uint width;
+  uint offset;
+};
+
+static_assert(sizeof(Paletted<float>) == 32, "as the host writes it");
+
+// The parts of a matrix of either kind.
+template <typename T, bool paletted>
+using PartsOf = conditional_t<paletted, Paletted<T>, Parts<T>>;
+
+// Each group's scale and bias, from a group on: those of the `at`th after it, and those from `groups` further on.
+template <typename T>
+struct Pairs {
+  const device T* scales;
+  const device T* biases;
+
+  METAL_FUNC float2 operator[](int at) const {
+    return float2(float(scales[at]), float(biases[at]));
+  }
+
+  METAL_FUNC void skip(int groups) {
+    scales += groups;
+    biases += groups;
+  }
+};
+
+// The same, looked up in a palette.
+template <typename T>
+struct Looked {
+  const device T* palette;
+  const device uint8_t* indices;
+  uint width;
+  // Where the first group's index starts.
+  size_t bit;
+
+  METAL_FUNC float2 operator[](int at) const {
+    // The 4 bytes from the one the index starts in hold it whole.
+    const size_t start = bit + size_t(at) * width;
+    const device uint8_t* p = indices + (start >> 3);
+    const uint word = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
+    const uint index = (word >> uint(start & 7)) & ((1u << width) - 1);
+    return float2(float(palette[2 * index]), float(palette[2 * index + 1]));
+  }
+
+  METAL_FUNC void skip(int groups) {
+    bit += size_t(groups) * width;
+  }
+};
+
+// The scales and biases of a matrix's parts, from group `at` on.
+template <typename T>
+METAL_FUNC Pairs<T> pairs(const Parts<T> parts, size_t at) {
+  return Pairs<T>{parts.scales + at, parts.biases + at};
+}
+
+template <typename T>
+METAL_FUNC Looked<T> pairs(const Paletted<T> parts, size_t at) {
+  return Looked<T>{parts.palette, parts.indices, parts.width, parts.offset + at * parts.width};
+}
+
+// Rows that a matrix has together: where they begin in the list of rows, and in `out`.
+template <typename P>
 struct Together {
-  Parts<T> parts;
+  P parts;
   uint first;
   uint unused;
 };
 
-static_assert(sizeof(Together<float>) == 32, "as the host writes it");
+static_assert(sizeof(Together<Parts<float>>) == 32, "as the host writes it");
+static_assert(sizeof(Together<Paletted<float>>) == 40, "as the host writes it");
 
 // Value `at` of those that are packed in `weight`, the first in the lowest bits.
 template <int bits>
@@ -43,10 +111,10 @@ METAL_FUNC float unpacked(const device uint8_t* weight, size_t at) {
 
 // The products of `LANES` rows with a tile of a matrix, whose weights are read once for all. With `fast`, a tile is two SIMD groups
 // with four outputs each, and a lane has the next eight of 4-bit inputs. Otherwise it's a SIMD group with one output, and a lane has
-// every 32nd input.
-template <typename T, int group, int bits, int LANES, bool fast>
+// every 32nd input. Scales and biases are read through `parts`, of either kind.
+template <typename T, int group, int bits, int LANES, bool fast, typename P>
 METAL_FUNC void fused_tile(
-    const Parts<T> parts,
+    const P parts,
     const thread array<const device T*, LANES>& from,
     device T* out,
     int inputs,
@@ -83,8 +151,7 @@ METAL_FUNC void fused_tile(
     constexpr int OUTPUTS = 4, VALUES = 8, BLOCK = VALUES * 32, STEP = group / VALUES;
     const int first = (int(tile) * 2 + int(simd_gid)) * OUTPUTS;
     const device uint8_t* weight = parts.weight + size_t(first) * width + simd_lid * (VALUES / 2);
-    const device T* scales = parts.scales + size_t(first) * groups + simd_lid / STEP;
-    const device T* biases = parts.biases + size_t(first) * groups + simd_lid / STEP;
+    auto source = pairs(parts, size_t(first) * groups + simd_lid / STEP);
     V r0 = 0, r1 = 0, r2 = 0, r3 = 0;
     for (int k = int(simd_lid) * VALUES; k < inputs; k += BLOCK) {
       const V v0 = load(k), v1 = load(k + 1), v2 = load(k + 2), v3 = load(k + 3);
@@ -95,7 +162,8 @@ METAL_FUNC void fused_tile(
       const V w5 = v5 * 0.0625f, w6 = v6 * 0.00390625f, w7 = v7 * 0.000244140625f;
       const auto add = [&](V result, int output) {
         const device uint16_t* packed = (const device uint16_t*)(weight + output * width);
-        const V scale = float(scales[output * groups]), bias = float(biases[output * groups]);
+        const float2 pair = source[output * groups];
+        const V scale = pair.x, bias = pair.y;
         const int p = packed[0], q = packed[1];
         V total = v0 * float(p & 0x000f);
         total = fma(w1, V(float(p & 0x00f0)), total);
@@ -112,8 +180,7 @@ METAL_FUNC void fused_tile(
       r2 = add(r2, 2);
       r3 = add(r3, 3);
       weight += BLOCK / 2;
-      scales += BLOCK / group;
-      biases += BLOCK / group;
+      source.skip(BLOCK / group);
     }
     store(r0, first);
     store(r1, first + 1);
@@ -121,11 +188,11 @@ METAL_FUNC void fused_tile(
     store(r3, first + 3);
   } else {
     const device uint8_t* weight = parts.weight + size_t(tile) * width;
-    const device T* scales = parts.scales + size_t(tile) * groups;
-    const device T* biases = parts.biases + size_t(tile) * groups;
+    const auto source = pairs(parts, size_t(tile) * groups);
     V result = 0;
     for (int at = int(simd_lid); at < inputs; at += 32) {
-      const float scale = scales[at / group], bias = biases[at / group];
+      const float2 pair = source[at / group];
+      const float scale = pair.x, bias = pair.y;
       const float value = fma(scale, unpacked<bits>(weight, at), bias);
       result = fma(load(at), V(value), result);
     }
@@ -133,8 +200,9 @@ METAL_FUNC void fused_tile(
   }
 }
 
-// The products of rows that follow each other, `LANES` at a time, with one matrix.
-template <typename T, int group, int bits, int LANES, bool fast>
+// The products of rows that follow each other, `LANES` at a time, with one matrix. If it's `paletted`, its scales and biases are the
+// palette and the indices, and `code` is their width and offset.
+template <typename T, int group, int bits, int LANES, bool fast, bool paletted>
 [[kernel]] void fused_rows(
     const device uint8_t* weight [[buffer(0)]],
     const device T* scales [[buffer(1)]],
@@ -143,6 +211,7 @@ template <typename T, int group, int bits, int LANES, bool fast>
     device T* out [[buffer(4)]],
     const constant int& inputs [[buffer(5)]],
     const constant int& outputs [[buffer(6)]],
+    const constant uint2& code [[buffer(7)]],
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
@@ -151,14 +220,20 @@ template <typename T, int group, int bits, int LANES, bool fast>
   for (int lane = 0; lane < LANES; lane++) {
     from[lane] = x + (first + lane) * inputs;
   }
-  fused_tile<T, group, bits, LANES, fast>(
-      Parts<T>{weight, scales, biases}, from, out + first * outputs, inputs, outputs, tid.y, simd_gid, simd_lid);
+  const auto parts = [&]() {
+    if constexpr (paletted) {
+      return Paletted<T>{weight, scales, (const device uint8_t*)biases, code.x, code.y};
+    } else {
+      return Parts<T>{weight, scales, biases};
+    }
+  }();
+  fused_tile<T, group, bits, LANES, fast>(parts, from, out + first * outputs, inputs, outputs, tid.y, simd_gid, simd_lid);
 }
 
 // The same of rows in any order, with a matrix for every `LANES` of them.
-template <typename T, int group, int bits, int LANES, bool fast>
+template <typename T, int group, int bits, int LANES, bool fast, bool paletted>
 [[kernel]] void fused_picked(
-    const device Together<T>* groups [[buffer(0)]],
+    const device Together<PartsOf<T, paletted>>* groups [[buffer(0)]],
     const device T* x [[buffer(1)]],
     device T* out [[buffer(2)]],
     const constant int& inputs [[buffer(3)]],
@@ -167,7 +242,7 @@ template <typename T, int group, int bits, int LANES, bool fast>
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  const Together<T> together = groups[tid.x];
+  const Together<PartsOf<T, paletted>> together = groups[tid.x];
   array<const device T*, LANES> from;
   for (int lane = 0; lane < LANES; lane++) {
     from[lane] = x + size_t(rows[together.first + lane]) * inputs;
@@ -177,9 +252,9 @@ template <typename T, int group, int bits, int LANES, bool fast>
 }
 
 // The same for pick `tid.x` of a route, whose expert is looked up. Zeros if it isn't there.
-template <typename T, int group, int bits, int LANES, bool fast, bool own>
+template <typename T, int group, int bits, int LANES, bool fast, bool paletted, bool own>
 [[kernel]] void fused_routed(
-    const device Parts<T>* places [[buffer(0)]],
+    const device PartsOf<T, paletted>* places [[buffer(0)]],
     const device T* x [[buffer(1)]],
     device T* out [[buffer(2)]],
     const constant int& inputs [[buffer(3)]],

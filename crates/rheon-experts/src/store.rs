@@ -629,6 +629,16 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
         &self.shared.reader
     }
 
+    /// How many slots it has.
+    pub fn slots(&self) -> usize {
+        self.shared.lock().slots.len()
+    }
+
+    /// Bytes of each slot: its reader's largest record.
+    pub fn slot_bytes(&self) -> usize {
+        self.shared.slot
+    }
+
     /// The same, noting its calls and loads in `recording` from now on, as [`record`](Self::record) does.
     #[must_use]
     pub fn with_recording(self, recording: Arc<Recording>) -> Self {

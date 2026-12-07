@@ -37,6 +37,7 @@ use crate::{
     barrier::Running,
     dispatch::{Dispatch, Flag, Found},
     memory::{Allocation, Grant, Wanted},
+    noted::Sink,
     ready::Ready,
 };
 
@@ -312,17 +313,25 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Opens a command queue on `device`, which what is `ready` is kept ready for, and starts its worker. If `notes`, it notes when the GPU
-/// runs what it's given.
-pub fn spawn(device: &ProtocolObject<dyn MTLDevice>, ready: &Ready, notes: bool) -> Result<Queue> {
+/// runs what it's given, for [`Queue::take_times`]; with a `sink`, it writes it there too.
+pub fn spawn(
+    device: &ProtocolObject<dyn MTLDevice>,
+    ready: &Ready,
+    notes: bool,
+    sink: Option<Arc<Sink>>,
+) -> Result<Queue> {
     let metal = device
         .newCommandQueue()
         .ok_or_else(|| Error::Backend("no Metal command queue".into()))?;
     ready.tell(&metal);
     let times = notes.then(Times::default);
+    let id = QueueId::unique();
     let worker = Worker {
         metal,
         user: User::Queue(access::unique_id()),
+        id,
         times: times.clone(),
+        sink,
     };
     let (submit, jobs) = mpsc::channel::<Job>();
     thread::Builder::new()
@@ -346,7 +355,7 @@ pub fn spawn(device: &ProtocolObject<dyn MTLDevice>, ready: &Ready, notes: bool)
             }
         })?;
     Ok(Queue {
-        id: QueueId::unique(),
+        id,
         submit,
         order: Order::new(),
         times,
@@ -395,7 +404,16 @@ fn panic() -> Arc<Error> {
 struct Worker {
     metal: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     user: User,
+    id: QueueId,
     times: Option<Times>,
+    sink: Option<Arc<Sink>>,
+}
+
+impl Worker {
+    /// Whether command buffers' times are noted anywhere.
+    const fn notes(&self) -> bool {
+        self.times.is_some() || self.sink.is_some()
+    }
 }
 
 /// The worker's parts of one batch.
@@ -444,7 +462,7 @@ impl Parts<Command> for Encoding<'_> {
     }
 
     fn after_waits(&mut self, waits: &[usize]) {
-        if self.worker.times.is_some() {
+        if self.worker.notes() {
             self.waited = waits.to_vec();
         }
     }
@@ -459,8 +477,9 @@ impl Parts<Command> for Encoding<'_> {
         held.grants = wanted.grant();
         let (signal, done) = Signal::new();
         let waited = mem::take(&mut self.waited);
-        let times = (self.worker.times.clone()).map(|times| Noting {
-            times,
+        let times = self.worker.notes().then(|| Noting {
+            times: self.worker.times.clone(),
+            sink: (self.worker.sink.as_ref()).map(|sink| (Arc::clone(sink), self.worker.id)),
             id: self.id,
             committed: host_time(),
             waited,
@@ -519,10 +538,11 @@ impl Held {
     }
 }
 
-/// What is noted of a command buffer of a timed queue, once it has completed: where it goes, and [`Ran`]'s fields but the GPU's
-/// times.
+/// What is noted of a command buffer, once it has completed: where it goes (the timed queue's times, the sink with this queue's id),
+/// and [`Ran`]'s fields but the GPU's times.
 struct Noting {
-    times: Times,
+    times: Option<Times>,
+    sink: Option<(Arc<Sink>, QueueId)>,
     id: BatchId,
     committed: f64,
     waited: Vec<usize>,
@@ -551,6 +571,7 @@ fn on_completed(
                 let outcome = outcome(commands).and_then(|()| flagged.map_err(Arc::new));
                 if let Some(Noting {
                     times,
+                    sink,
                     id,
                     committed,
                     waited,
@@ -558,12 +579,18 @@ fn on_completed(
                 }) = times
                 {
                     let gpu = outcome.is_ok().then(|| ran(commands)).flatten();
-                    lock(&times).entry(id).or_default().push(Ran {
+                    let ran = Ran {
                         committed,
                         gpu,
                         waited,
                         launches,
-                    });
+                    };
+                    if let Some((sink, queue)) = sink {
+                        sink.note(queue, id, &ran);
+                    }
+                    if let Some(times) = times {
+                        lock(&times).entry(id).or_default().push(ran);
+                    }
                 }
                 outcome
             })

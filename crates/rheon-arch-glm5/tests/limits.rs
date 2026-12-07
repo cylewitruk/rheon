@@ -1,8 +1,8 @@
 //! Which weights each product of a step uses.
 
-use rheon_arch_glm5::{Choices, Config, ExpertLimits, ProductLimits};
+use rheon_arch_glm5::{Choices, Config, ExpertLimits, Parts, Preset, ProductLimits};
 use rheon_core::{
-    Profile, RecordArithmetic,
+    Dense, ExpertArithmetic, Profile, RecordArithmetic,
     WeightArithmetic::{self, Fused, Rounded, Stored},
     ir::StepShape,
 };
@@ -108,6 +108,41 @@ fn native_products_are_fused() {
         assert_eq!(choices.feed_forward(1), swiglu([Fused; 3]));
         assert_eq!(choices.experts(), swiglu([Fused; 3]));
         assert_eq!(choices.head(), Stored);
+    }
+}
+
+/// Those that routed experts may use, whatever the step, as the config states them for the model's own experts: each step's choice is
+/// one of them.
+#[test]
+fn every_choice_of_routed_experts_is_known_ahead() {
+    type Own = <Preset<Dense> as Parts>::Experts;
+    let native = {
+        let mut config = config(limits()).with_profile(Profile::Native);
+        config.limits = None;
+        config
+    };
+    let replay = config(limits()).with_profile(Profile::Replay);
+    let unlimited = {
+        let mut config = replay.clone();
+        config.limits = None;
+        config
+    };
+    for (config, every) in [
+        (&native, &[Fused][..]),
+        (&unlimited, &[Stored][..]),
+        (&replay, &[Stored, Rounded][..]),
+    ] {
+        let known = ExpertArithmetic::<Own>::expert_arithmetic(config, 1);
+        let every: Vec<RecordArithmetic> = every.iter().map(|&c| [c; 3].into()).collect();
+        assert_eq!(known, every, "{:?}", config.profile);
+        let shapes = [1, 16, 17, 100, 500, 5000, usize::MAX].map(prompt);
+        for shape in shapes.into_iter().chain([
+            StepShape::Decode { sequences: 3 },
+            StepShape::Verify { draft: 1 },
+        ]) {
+            let choice = RecordArithmetic::from(Choices::new(config, shape).experts());
+            assert!(known.contains(&choice), "{shape:?}: {choice:?}");
+        }
     }
 }
 

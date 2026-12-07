@@ -9,11 +9,16 @@ use std::{
 };
 
 use crate::{
-    DType, Error, ExpertKey, HostMatrix as _, Layout, QuantFormat, Result, TensorDesc, TensorSource,
+    DType, Encoding, Error, ExpertKey, HostMatrix as _, Layout, QuantFormat, Result, TensorDesc,
+    TensorSource, TensorView,
 };
 
 /// Every tensor of a record starts at a multiple of this many bytes.
 pub const RECORD_ALIGN: usize = 16;
+
+/// The block that copies of experts start each record on, in bytes. A persisted value of the copy format, not the host's page: a copy
+/// keeps its layout wherever it is read. An encoding may pad a record's parts to end on it.
+pub const COPY_BLOCK: usize = 16 << 10;
 
 /// One tensor of a record.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +96,11 @@ impl<L: Layout> RecordLayout<L> {
     /// Bytes of a record.
     pub const fn size(&self) -> usize {
         self.size
+    }
+
+    /// The names of the [encodings](crate::Encoding) its matrices are stored in, other than their formats' own.
+    pub fn encodings(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.matrices.iter().filter_map(|m| m.layout.encoding())
     }
 
     /// The record with `tensors`, the bytes of its parts in order.
@@ -216,8 +226,8 @@ pub struct LayerExperts<X: Experts> {
     params: ExpertParams<X>,
     /// Each layout once.
     layouts: Vec<RecordLayout<ExpertLayout<X>>>,
-    /// Each expert's layout, and the names of its tensors, in the order of the layout's parts.
-    experts: Vec<(usize, Vec<String>)>,
+    /// Each expert's layout, the names of its tensors in the order of the layout's parts, and its matrices' names.
+    experts: Vec<(usize, Vec<String>, Vec<String>)>,
 }
 
 impl<X: Experts> fmt::Debug for LayerExperts<X> {
@@ -240,7 +250,7 @@ impl<X: Experts> LayerExperts<X> {
         self.experts.len()
     }
 
-    fn expert(&self, key: ExpertKey) -> Result<&(usize, Vec<String>)> {
+    fn expert(&self, key: ExpertKey) -> Result<&(usize, Vec<String>, Vec<String>)> {
         let layer = self.layer;
         let own = self.experts.get(usize::from(key.expert));
         own.filter(|_| key.layer == layer)
@@ -312,12 +322,8 @@ impl<X: Experts> ExpertCatalog<X> {
         let mut experts = Vec::with_capacity(names.len());
         for names in names {
             let (layout, tensors) = expert(format, source, &shapes, names)?;
-            let at = layouts.iter().position(|known| *known == layout);
-            let at = at.unwrap_or_else(|| {
-                layouts.push(layout);
-                layouts.len() - 1
-            });
-            experts.push((at, tensors));
+            let at = place(&mut layouts, layout);
+            experts.push((at, tensors, names.clone()));
         }
         match self.layers.entry(layer) {
             Entry::Vacant(entry) => {
@@ -360,6 +366,114 @@ impl<X: Experts> ExpertCatalog<X> {
     pub fn tensors(&self, key: ExpertKey) -> Result<&[String]> {
         Ok(&self.layer(key.layer)?.expert(key)?.1)
     }
+
+    /// Names of expert `key`'s matrices, in the order of its record.
+    pub fn matrices(&self, key: ExpertKey) -> Result<&[String]> {
+        Ok(&self.layer(key.layer)?.expert(key)?.2)
+    }
+
+    /// The same experts, each laid out as `layout` gives, if it gives one, and its tensors named for it: as a copy stores them in
+    /// another [encoding](crate::Encoding). A layout must hold the expert's matrices, of their shapes, in order.
+    pub fn encoded(
+        &self,
+        mut layout: impl FnMut(ExpertKey) -> Option<RecordLayout<ExpertLayout<X>>>,
+    ) -> Result<Self> {
+        let mut layers = BTreeMap::new();
+        for (&layer, experts) in &self.layers {
+            let (mut layouts, mut encoded) = (Vec::new(), Vec::with_capacity(experts.count()));
+            for (expert, (at, tensors, names)) in experts.experts.iter().enumerate() {
+                let key = ExpertKey {
+                    layer,
+                    expert: u16::try_from(expert)
+                        .map_err(|_| Error::Shape(format!("expert {expert}")))?,
+                };
+                let old = &experts.layouts[*at];
+                let (new, tensors) = match layout(key) {
+                    None => (old.clone(), tensors.clone()),
+                    Some(new) => {
+                        let shapes = |l: &RecordLayout<_>| {
+                            l.matrices()
+                                .iter()
+                                .map(|m| [m.rows, m.cols])
+                                .collect::<Vec<_>>()
+                        };
+                        if shapes(&new) != shapes(old) {
+                            return Err(Error::Shape(format!("{key:?} encoded as other matrices")));
+                        }
+                        let tensors = (names.iter().zip(new.matrices()))
+                            .flat_map(|(name, m)| {
+                                <X::Quant as QuantFormat>::part_names(&m.layout, name)
+                            })
+                            .collect();
+                        (new, tensors)
+                    }
+                };
+                encoded.push((place(&mut layouts, new), tensors, names.clone()));
+            }
+            layers.insert(
+                layer,
+                LayerExperts {
+                    layer,
+                    params: experts.params.clone(),
+                    layouts,
+                    experts: encoded,
+                },
+            );
+        }
+        Ok(Self { layers })
+    }
+}
+
+/// The place of `layout` among `layouts`, added if new.
+fn place<L: PartialEq>(layouts: &mut Vec<RecordLayout<L>>, layout: RecordLayout<L>) -> usize {
+    layouts
+        .iter()
+        .position(|known| *known == layout)
+        .unwrap_or_else(|| {
+            layouts.push(layout);
+            layouts.len() - 1
+        })
+}
+
+/// An expert's record stored anew: its layout and bytes.
+pub type EncodedRecord<L> = (RecordLayout<L>, Vec<u8>);
+
+/// Expert record `record`, laid out as `layout`, in `encoding`: its layout and bytes, gaps zeroed; `None` if it keeps every matrix as
+/// it is.
+pub fn encode_record<Q: QuantFormat>(
+    layout: &RecordLayout<Q::Layout>,
+    record: &[u8],
+    encoding: &impl Encoding<Q>,
+) -> Result<Option<EncodedRecord<Q::Layout>>> {
+    if record.len() != layout.size() {
+        return Err(Error::Shape(format!(
+            "a record of {} bytes, not {}",
+            record.len(),
+            layout.size()
+        )));
+    }
+    let (mut matrices, mut parts, mut changed) = (Vec::new(), Vec::new(), false);
+    for matrix in layout.matrices() {
+        let views = (matrix.parts.iter())
+            .map(|part| TensorView::new(part.desc.clone(), &record[part.range.clone()]))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some((encoded, bytes)) =
+            encoding.encode(&matrix.layout, [matrix.rows, matrix.cols], &views)?
+        {
+            changed = true;
+            matrices.push((matrix.rows, matrix.cols, encoded));
+            parts.extend(bytes);
+        } else {
+            matrices.push((matrix.rows, matrix.cols, matrix.layout.clone()));
+            parts.extend(views.iter().map(|view| view.bytes().to_vec()));
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let encoded = RecordLayout::new(matrices)?;
+    let bytes = encoded.pack(parts.iter().map(Vec::as_slice))?;
+    Ok(Some((encoded, bytes)))
 }
 
 /// The layout of an expert whose matrices of `shapes` are called `names`, and the names of its tensors.

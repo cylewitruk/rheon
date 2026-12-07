@@ -23,6 +23,7 @@
 //! | `settings` | [`settings`] | `rheon-settings` |
 //! | `safetensors` | [`safetensors`] | `rheon-weights-safetensors` |
 //! | `ready` | [`ready`] | Ready-made engines, over `rheon-sched-single`, `rheon-parallel-expert` and `rheon-predict` |
+//! | `migrate` | `migrate` (Unix) | Migrations of a model's folder to contiguous copies, with any backend: their settings and verify |
 //! | `ready-glm5` | `ready::glm5_flash` (macOS) | The first target: GLM-5.3-Flash on Metal, alone or on two hosts |
 //! | `ready-qwen4` | `ready::qwen4` (macOS) | Qwen4 on Metal, its experts and n-gram tables read from disk, alone or on two hosts |
 //! | `states` | [`states`] | `rheon-states` |
@@ -34,6 +35,8 @@
 
 pub use rheon_core::*;
 
+#[cfg(all(feature = "migrate", unix))]
+pub mod migrate;
 #[cfg(feature = "ready")]
 pub mod ready;
 #[cfg(feature = "chat")]
@@ -63,7 +66,7 @@ pub use rheon_backend_metal as metal;
 pub use rheon_decoder as decoder;
 #[cfg(feature = "experts")]
 pub use rheon_experts as experts_store;
-#[cfg(any(feature = "ready-glm5", feature = "ready-qwen4"))]
+#[cfg(feature = "migrate")]
 pub use rheon_experts_ssd as experts_ssd;
 #[cfg(feature = "attn")]
 pub use rheon_layers_attn as attn;
