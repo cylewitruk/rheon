@@ -5,7 +5,7 @@
 //! holds expert numbers only. [`Recording::write`] writes it as JSON lines, a header first, and [`read`] reads them back:
 //!
 //! ```text
-//! {"recording":"rheon-store-calls","version":1}
+//! {"recording":"rheon-store-calls","version":1,"began":1796652841.47}
 //! {"at":0.0012,"e":"call","thread":1,"scope":[4,0],"retries":true,"call":{"request":{"layer":3,"ids":[7,9],"rows":1,"used":[1,1],"demand":true}},"leases":[{"expert":7,"load":12,"tag":31,"ended":true},{"expert":9,"load":13,"tag":32,"ended":false}],"pinned":false}
 //! {"at":0.0013,"e":"issued","load":13,"layer":3,"expert":9,"demand":true}
 //! {"at":0.0014,"e":"committed","load":13}
@@ -14,7 +14,8 @@
 //! {"at":0.0100,"e":"mark","label":"decoding"}
 //! ```
 //!
-//! Times are seconds since the recording began. A failed call has `"error"` instead of `"leases"`, and `"pinned":true` for
+//! Times are seconds since the recording began; `"began"` is when, in the wall clock's seconds since 1970, for joining a recording
+//! with other diagnostics (headers written before it was added lack it). A failed call has `"error"` instead of `"leases"`, and `"pinned":true` for
 //! [`Error::Pinned`]; a call outside any request scope has `"scope":null`. `"retries"` says whether its caller retries a call
 //! that finds no room. A lease's `"ended"` says whether its load had ended when the store reserved it.
 
@@ -28,7 +29,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rheon_core::{Error, ExpertKey, LeaseTag, Priority, Released, RequestScope, Result};
@@ -46,6 +47,7 @@ const SETTLING: Duration = Duration::from_millis(5);
 #[derive(Debug)]
 pub struct Recording {
     start: Instant,
+    began: SystemTime,
     events: Mutex<Vec<(Instant, Event)>>,
     released: Released,
     tags: AtomicU64,
@@ -199,6 +201,8 @@ pub enum End {
 struct Header {
     recording: String,
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    began: Option<f64>,
 }
 
 static THREADS: AtomicU64 = AtomicU64::new(1);
@@ -221,6 +225,7 @@ impl Default for Recording {
     fn default() -> Self {
         Self {
             start: Instant::now(),
+            began: SystemTime::now(),
             events: Mutex::default(),
             released: Released::default(),
             tags: AtomicU64::new(1),
@@ -233,6 +238,11 @@ impl Recording {
     /// A recording that begins now.
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// When it began, by the wall clock.
+    pub const fn began(&self) -> SystemTime {
+        self.began
     }
 
     fn note(&self, event: Event) {
@@ -363,9 +373,11 @@ impl Recording {
 
     /// Writes what was noted so far, in time order, as JSON lines after a header.
     pub fn write(&self, mut out: impl Write) -> io::Result<()> {
+        let began = self.began.duration_since(UNIX_EPOCH).unwrap_or_default();
         let header = Header {
             recording: FORMAT.into(),
             version: VERSION,
+            began: Some(began.as_secs_f64()),
         };
         serde_json::to_writer(&mut out, &header)?;
         writeln!(out)?;

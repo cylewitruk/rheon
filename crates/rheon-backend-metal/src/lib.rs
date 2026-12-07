@@ -56,6 +56,7 @@ mod kernels;
 mod memory;
 #[cfg(feature = "moe")]
 mod moe;
+mod noted;
 mod queue;
 mod ready;
 #[cfg(feature = "residual")]
