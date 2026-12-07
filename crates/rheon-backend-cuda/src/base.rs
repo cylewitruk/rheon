@@ -292,6 +292,7 @@ matrix_families!(
         quantized @ rheon_quant_mlx::AffineTensors::Quantized { .. } => {
             crate::affine::Packed::matrix(backend, quantized)
         }
+        rheon_quant_mlx::AffineTensors::Paletted { .. } => Err(crate::affine::paletted()),
     }
 );
 

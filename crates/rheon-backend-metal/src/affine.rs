@@ -356,6 +356,7 @@ impl Stored for AffineLayout {
             (Self::Quantized { params, .. }, [weight, scales, biases]) => {
                 (*params, weight, scales, biases)
             }
+            (Self::Paletted { .. }, _) => return Err(paletted()),
             _ => return Err(Error::Shape("a quantized matrix is three tensors".into())),
         };
         if params.shape(&weight.desc, &scales.desc, &biases.desc)? != shape {
@@ -393,8 +394,14 @@ matrix_families!(Affine, |backend, tensors| match tensors {
         let matrix = quantized(backend, [weight, scales, biases], *params, tensors.shape())?;
         Ok(Matrix::from(matrix))
     }
+    AffineTensors::Paletted { .. } => Err(paletted()),
     AffineTensors::Dense(matrix) => base::dense(backend, matrix),
 });
+
+/// Matrices whose scales and biases are a palette, which no kernel here reads yet.
+const fn paletted() -> Error {
+    Error::Unsupported("paletted scales and biases on Metal")
+}
 
 impl Format for Affine {
     fn check(_matrix: &Matrix) -> Result<()> {

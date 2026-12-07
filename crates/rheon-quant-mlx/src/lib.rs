@@ -12,6 +12,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod palette;
+
 use std::{borrow::Cow, collections::BTreeMap, iter, ops::Range};
 
 use half::bf16;
@@ -20,6 +22,8 @@ use rheon_core::{
     DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix, Layout, QuantFormat, Result,
     TensorDesc, TensorSource, TensorView,
 };
+
+use crate::palette::Palette;
 use serde::Deserialize;
 
 /// The MLX affine format, as an op-family parameter: how one checkpoint quantizes its matrices.
@@ -127,6 +131,9 @@ impl QuantFormat for Affine {
             AffineLayout::Quantized { .. } => ["weight", "scales", "biases"]
                 .map(|part| format!("{name}.{part}"))
                 .into(),
+            AffineLayout::Paletted { .. } => ["weight", "palette", "indices"]
+                .map(|part| format!("{name}.{part}"))
+                .into(),
         }
     }
 
@@ -139,6 +146,20 @@ impl QuantFormat for Affine {
             .unwrap_or(self.default)
         {
             None => Ok(AffineTensors::Dense(Dense.matrix(source, name)?)),
+            Some(params) if source.tensor(&format!("{name}.palette")).is_some() => {
+                let part = |part| source.require(&format!("{name}.{part}"));
+                let (weight, palette, indices) =
+                    (part("weight")?, part("palette")?, part("indices")?);
+                let shape = params.shape_paletted(weight.desc(), palette.desc(), indices.desc())?;
+                Ok(AffineTensors::Paletted {
+                    shape,
+                    weight,
+                    palette,
+                    indices,
+                    offset: 0,
+                    params,
+                })
+            }
             Some(params) => {
                 let part = |part| source.require(&format!("{name}.{part}"));
                 let (weight, scales, biases) = (part("weight")?, part("scales")?, part("biases")?);
@@ -165,6 +186,15 @@ pub enum AffineLayout {
         /// Type of the scales and biases.
         scales: DType,
     },
+    /// Quantized, its scales and biases as a [palette](palette): packed values, then the palette, then the indices.
+    Paletted {
+        /// Bits and group size.
+        params: AffineParams,
+        /// Type of the scales and biases.
+        scales: DType,
+        /// Bits per index.
+        width: u8,
+    },
     /// Left unquantized.
     Dense(DenseLayout),
 }
@@ -184,16 +214,37 @@ impl Layout for AffineLayout {
                 let words = TensorDesc::new(DType::U32, [rows, cols / params.per_word()]);
                 Ok(vec![words, groups.clone(), groups])
             }
+            Self::Paletted {
+                params,
+                scales,
+                width,
+            } => {
+                if !cols.is_multiple_of(params.group_size) {
+                    return Err(Error::Shape(format!(
+                        "{cols} columns aren't whole groups of {}",
+                        params.group_size
+                    )));
+                }
+                let groups = rows
+                    .checked_mul(cols / params.group_size)
+                    .ok_or_else(|| Error::Shape(format!("{rows} × {cols}")))?;
+                let words = TensorDesc::new(DType::U32, [rows, cols / params.per_word()]);
+                Ok(vec![
+                    words,
+                    Palette::palette_desc(*scales, *width),
+                    Palette::indices_desc(groups, *width)?,
+                ])
+            }
         }
     }
 
     fn quantized(&self) -> bool {
-        matches!(self, Self::Quantized { .. })
+        matches!(self, Self::Quantized { .. } | Self::Paletted { .. })
     }
 
-    /// Values, scales and biases are each by row.
+    /// Values, scales and biases are each by row; a palette is the whole matrix's.
     fn row_wise(&self) -> bool {
-        true
+        !matches!(self, Self::Paletted { .. })
     }
 }
 
@@ -213,6 +264,21 @@ pub enum AffineTensors<'a> {
         /// The layout's parameters.
         params: AffineParams,
     },
+    /// Quantized, with a [palette](palette): the three tensors fit each other and `params`.
+    Paletted {
+        /// Rows and columns of the matrix.
+        shape: [usize; 2],
+        /// Packed values.
+        weight: TensorView<'a>,
+        /// The palette, `[2^width, 2]`.
+        palette: TensorView<'a>,
+        /// The indices, of the whole matrix these rows are of.
+        indices: TensorView<'a>,
+        /// The bit of `indices` that the first row's first index starts at.
+        offset: usize,
+        /// The layout's parameters.
+        params: AffineParams,
+    },
     /// Left unquantized.
     Dense(DenseMatrix<'a>),
 }
@@ -226,13 +292,20 @@ impl HostMatrix for AffineTensors<'_> {
                 params: *params,
                 scales: scales.desc().dtype,
             },
+            Self::Paletted {
+                palette, params, ..
+            } => AffineLayout::Paletted {
+                params: *params,
+                scales: palette.desc().dtype,
+                width: palette::width_of(palette.desc().shape[0]).unwrap_or(0),
+            },
             Self::Dense(matrix) => AffineLayout::Dense(matrix.layout()),
         }
     }
 
     fn shape(&self) -> [usize; 2] {
         match self {
-            Self::Quantized { shape, .. } => *shape,
+            Self::Quantized { shape, .. } | Self::Paletted { shape, .. } => *shape,
             Self::Dense(matrix) => matrix.shape(),
         }
     }
@@ -252,6 +325,25 @@ impl HostMatrix for AffineTensors<'_> {
                 biases: biases.slice(range)?,
                 params: *params,
             },
+            Self::Paletted {
+                shape,
+                weight,
+                palette,
+                indices,
+                offset,
+                params,
+            } => {
+                let width = palette::width_of(palette.desc().shape[0])?;
+                let per_row = shape[1] / params.group_size * usize::from(width);
+                Self::Paletted {
+                    shape: [range.len(), shape[1]],
+                    weight: weight.slice(range.clone())?,
+                    palette: palette.clone(),
+                    indices: indices.clone(),
+                    offset: offset + range.start * per_row,
+                    params: *params,
+                }
+            }
             Self::Dense(matrix) => Self::Dense(matrix.rows(range)?),
         })
     }
@@ -265,6 +357,16 @@ impl HostMatrix for AffineTensors<'_> {
                 params,
                 ..
             } => Ok(AffineWeight::new(weight, scales, biases, *params)?.dequantize()),
+            Self::Paletted {
+                weight,
+                palette,
+                indices,
+                offset,
+                params,
+                ..
+            } => Ok(
+                AffineWeight::paletted(weight, palette, indices, *offset, *params)?.dequantize(),
+            ),
             Self::Dense(matrix) => matrix.values(),
         }
     }
@@ -350,6 +452,51 @@ impl AffineParams {
             )));
         }
         Ok([rows, cols])
+    }
+
+    /// Rows and columns of the matrix that a weight, a palette and its indices with these descriptors hold. Fails unless they fit
+    /// each other: the palette `[2^width, 2]` of a float type, the indices `U8` of exactly the length a whole matrix's take.
+    pub fn shape_paletted(
+        self,
+        weight: &TensorDesc,
+        palette: &TensorDesc,
+        indices: &TensorDesc,
+    ) -> Result<[usize; 2]> {
+        let &[entries, 2] = palette.shape.as_slice() else {
+            return Err(Error::Shape(format!(
+                "a palette must be [entries, 2], not {palette:?}"
+            )));
+        };
+        if !matches!(palette.dtype, DType::F32 | DType::F16 | DType::BF16) {
+            return Err(Error::Shape(format!(
+                "a palette of type {:?}",
+                palette.dtype
+            )));
+        }
+        let width = palette::width_of(entries)?;
+        let groups = TensorDesc::new(palette.dtype, [1, 1]);
+        let [rows, cols] = (self.with_groups(weight, &groups))?;
+        let expected = Palette::indices_desc(rows * (cols / self.group_size), width)?;
+        if *indices != expected {
+            return Err(Error::Shape(format!(
+                "indices must be {expected:?}, not {indices:?}"
+            )));
+        }
+        Ok([rows, cols])
+    }
+
+    /// Rows and columns of the matrix that a weight with this descriptor holds, its groups' tensors aside.
+    fn with_groups(self, weight: &TensorDesc, groups: &TensorDesc) -> Result<[usize; 2]> {
+        let rows = weight.shape.first().copied().unwrap_or(0);
+        let words = weight.shape.get(1).copied().unwrap_or(0);
+        let cols = words * self.per_word();
+        let per_row = if cols.is_multiple_of(self.group_size) {
+            cols / self.group_size
+        } else {
+            0
+        };
+        let groups = TensorDesc::new(groups.dtype, [rows, per_row]);
+        self.shape(weight, &groups, &groups)
     }
 
     /// Quantizes `values`, a row-major matrix of `cols` columns, to this format with `bf16` scales and biases: each group's least
@@ -447,6 +594,40 @@ impl<'a> AffineWeight<'a> {
             scale_dtype: scales.desc().dtype,
             scales: scales.to_f32s()?,
             biases: biases.to_f32s()?,
+            rows,
+            cols,
+            params,
+        })
+    }
+
+    /// Checks a weight, a palette and its indices against each other and `params`, the first index at bit `offset` of `indices`
+    /// (which may hold more rows' than these), and reads each group's pair from the palette.
+    pub fn paletted(
+        weight: &TensorView<'a>,
+        palette: &TensorView<'_>,
+        indices: &TensorView<'_>,
+        offset: usize,
+        params: AffineParams,
+    ) -> Result<Self> {
+        let groups = TensorDesc::new(palette.desc().dtype, [1, 1]);
+        let [rows, cols] = params.with_groups(weight.desc(), &groups)?;
+        if indices.desc().dtype != DType::U8 {
+            return Err(Error::Shape(format!(
+                "indices of type {:?}",
+                indices.desc().dtype
+            )));
+        }
+        let (scales, biases) = palette::pairs(
+            palette,
+            indices.bytes(),
+            offset,
+            rows * (cols / params.group_size),
+        )?;
+        Ok(Self {
+            packed: Cow::Borrowed(weight.bytes()),
+            scale_dtype: palette.desc().dtype,
+            scales,
+            biases,
             rows,
             cols,
             params,

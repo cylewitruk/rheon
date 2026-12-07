@@ -54,7 +54,7 @@ Beside the order, more models and backends:
 | [Text in, text out](plans/29-text.md) | Planned: tokenizers, chat formats, reading replies, choosing tokens, stopping |
 | [An OpenAI-compatible server](plans/30-server.md) | Planned, after 29: Chat Completions, Responses and Models, every function-tool choice, then text completions; Anthropic Messages after it |
 | [Agent benchmarks](plans/31-agent-benchmarks.md) | Planned, after 30: public agent benchmarks and trace replay |
-| [Paletted scales and biases](plans/34-paletted-scales.md) | Planned: an opt-in copy whose experts are about 8% smaller, for more slots in the same room; the preset's if two hosts decode faster |
+| [Paletted scales and biases](plans/34-paletted-scales.md) | In progress (steps 1–2 built): an opt-in copy whose experts are about 8% smaller, for more slots in the same room; the preset's if two hosts decode faster |
 | [Loaded picks first](plans/33-loaded-picks-first.md) | Planned, after paletted scales: an experiment, off by default; on in the preset if two hosts decode faster and prompts lose nothing |
 
 ## Not yet planned

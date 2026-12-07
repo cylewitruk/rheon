@@ -22,7 +22,7 @@ use rheon_layers_moe::{
     Swiglu, Values, request,
 };
 use rheon_layers_ssm::{DeltaAttention, ExactDeltaAttention};
-use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
+use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight, palette::Palette};
 
 const GROUP: usize = 32;
 const COLS: usize = 2 * GROUP;
@@ -949,4 +949,134 @@ fn rounded_experts_need_bf16_scales_and_activations() {
             }
         }
     }
+}
+
+impl Source {
+    /// Matrix `from` again as `to`, its scales and biases a palette.
+    fn paletted(&mut self, from: &str, to: &str) {
+        let part = |part: &str| self.require(&format!("{from}.{part}")).unwrap();
+        let p = Palette::new(&part("scales"), &part("biases")).unwrap();
+        let t = part("scales").desc().dtype;
+        let (desc, words) = self.0[&format!("{from}.weight")].clone();
+        self.0.insert(format!("{to}.weight"), (desc, words));
+        let palette = Palette::palette_desc(t, p.width);
+        self.0.insert(format!("{to}.palette"), (palette, p.palette));
+        let indices = TensorDesc::new(DType::U8, [p.indices.len()]);
+        self.0.insert(format!("{to}.indices"), (indices, p.indices));
+    }
+}
+
+/// Both products of matrix `m` of `source`, with `arithmetic`, for `rows` rows of type `t`.
+fn products(
+    source: &Source,
+    m: &str,
+    t: DType,
+    arithmetic: WeightArithmetic,
+    rows: usize,
+) -> [Vec<f32>; 2] {
+    let (matrix, outputs) = (matrix(source, m), 5);
+    let (x, y) = (values(t, rows * COLS, 2), values(t, rows * outputs, 3));
+    let mut out = empty(&TensorDesc::new(t, [rows, outputs]));
+    let mut back = empty(&TensorDesc::new(t, [rows, COLS]));
+    run(|b, batch| {
+        Linear::<Affine>::matmul(b, batch, t, arithmetic, &matrix, &buffer(t, &x), &mut out)?;
+        Linear::<Affine>::matmul_transposed(
+            b,
+            batch,
+            t,
+            arithmetic,
+            &matrix,
+            &buffer(t, &y),
+            &mut back,
+        )
+    });
+    [read(t, &out), read(t, &back)]
+}
+
+#[test]
+fn every_arithmetic_reads_a_paletted_matrix_as_the_quantized_one() {
+    for scales in TYPES {
+        let mut source = Source::default();
+        source.quantized("m", 5, scales, 7);
+        source.paletted("m", "p");
+        for t in TYPES {
+            let rounded = scales == DType::BF16 && t == DType::BF16;
+            let arithmetics = [WeightArithmetic::Stored, WeightArithmetic::Fused]
+                .into_iter()
+                .chain(rounded.then_some(WeightArithmetic::Rounded));
+            for arithmetic in arithmetics {
+                for rows in [1, 3] {
+                    let [a, b] = products(&source, "m", t, arithmetic, rows);
+                    let [c, d] = products(&source, "p", t, arithmetic, rows);
+                    let case = format!("{scales:?} scales, {t:?}, {arithmetic:?}, {rows} rows");
+                    assert_eq!((bits(&c), bits(&d)), (bits(&a), bits(&b)), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn experts_run_from_paletted_records_as_from_quantized_ones() {
+    let t = DType::BF16;
+    let params = SwigluParams {
+        dtype: t,
+        hidden: COLS,
+        intermediate: COLS,
+        clamp: Some(1.5),
+        stacked: false,
+    };
+    let mut source = Source::default();
+    let names = |prefix: &str| -> Vec<Vec<String>> {
+        (0..2)
+            .map(|e| {
+                ["gate", "up", "down"]
+                    .map(|p| format!("{prefix}{e}.{p}"))
+                    .into()
+            })
+            .collect()
+    };
+    for (seed, name) in (30..).step_by(3).zip(names("").iter().flatten()) {
+        source.quantized(name, COLS, t, seed);
+        source.paletted(name, &format!("p{name}"));
+    }
+    let route = Routing {
+        rows: vec![RouteRow {
+            ids: vec![1, 0],
+            weights: vec![0.75, 0.25],
+        }],
+        ..Routing::default()
+    };
+    let x = values(t, COLS, 22);
+    let through_records = |prefix: &str| {
+        let mut catalog = ExpertCatalog::<Stored4>::default();
+        catalog
+            .add(&affine(), &source, 0, params, &names(prefix))
+            .unwrap();
+        let catalog = Arc::new(catalog);
+        let reader = SourceReader::new(Arc::clone(&catalog), Source(source.0.clone()));
+        let store = OnDemand::new(Arc::new(Backend::new()), 2, reader).unwrap();
+        let mut out = empty(&params.rows(1));
+        run(|b, batch| {
+            let experts = request(&store, 0, &Picks::all(&route), Priority::Demand)?;
+            MoeBlock::<Swiglu, Affine>::moe_block(
+                b,
+                batch,
+                &params,
+                catalog.layer(0)?,
+                &RecordArithmetic::default(),
+                &buffer(t, &x),
+                &route,
+                experts,
+                &mut out,
+            )
+        });
+        (catalog.size(), read(t, &out))
+    };
+    let ((plain, want), (paletted, got)) = (through_records(""), through_records("p"));
+    assert_eq!(bits(&got), bits(&want));
+    assert!(
+        paletted < plain,
+        "records of {paletted} against {plain} bytes"
+    );
 }

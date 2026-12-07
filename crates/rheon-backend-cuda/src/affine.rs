@@ -164,6 +164,7 @@ impl Stored for AffineLayout {
                     cols,
                 ))
             }
+            (Self::Paletted { .. }, _) => Err(paletted()),
             _ => Err(Error::Shape("a quantized matrix is three tensors".into())),
         }
     }
@@ -171,7 +172,14 @@ impl Stored for AffineLayout {
     fn rounds(&self) -> Option<bool> {
         match self {
             Self::Dense(layout) => layout.rounds(),
-            Self::Quantized { scales, .. } => Some(*scales == DType::BF16),
+            Self::Quantized { scales, .. } | Self::Paletted { scales, .. } => {
+                Some(*scales == DType::BF16)
+            }
         }
     }
+}
+
+/// Matrices whose scales and biases are a palette, which no kernel here reads yet.
+pub const fn paletted() -> Error {
+    Error::Unsupported("paletted scales and biases on CUDA")
 }
