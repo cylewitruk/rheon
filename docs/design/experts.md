@@ -131,5 +131,5 @@ Tried and not kept:
 
 Not built: taking a loaded expert in place of a slightly better one that isn't, as answers would depend on timing
 ([prefer loaded experts](../plans/13-may-change-answers.md#prefer-loaded-experts-38)). Running loaded picks first, with the same picks
-and bytes, is [plan 33](../plans/33-loaded-picks-first.md). Storing each projection's distinct scales and biases once, for about 8%
-more experts in the same room, is [plan 34](../plans/34-paletted-scales.md).
+and bytes, is [plan 33](../plans/33-loaded-picks-first.md). Storing each projection's distinct scales and biases once (for GLM-5.3-Flash's
+experts, about 8% more in the same room) is [plan 34](../plans/34-paletted-scales.md).
