@@ -59,7 +59,9 @@ tables in memory (the CPU and Metal tests, other families) names nothing new.
 
 ## Where it stands
 
-Steps 1 to 4 are built; the real-checkpoint check of step 4 hasn't run.
+Steps 1 to 4 are built. On the real checkpoint (Qwen4-35B-A3B, `bf16` with 4-bit routed experts, one Apple silicon host with
+tables on disk, a 33-token prompt and 128 new tokens), the ready-made engine gives the same 128 token ids before and after this
+change. Tables in memory don't fit that host (the run peaked over 100 GB); the made-up model's fixtures compare them.
 
 - **Core:** `TableRows` and `GatherRows` (`rheon_core::table`), implemented by `Infallible`, each with a message for a type that
   doesn't implement it and a compile-fail doctest.
