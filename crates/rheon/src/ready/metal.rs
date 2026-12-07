@@ -18,12 +18,13 @@ use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
 use rheon_experts::{Faded, Fading, OnDemand, Recording, Stacks};
 use rheon_experts_ssd::{
     Disks, Origin as _, Source,
-    contiguous::{self, Progress, Writing},
+    contiguous::{self, Manifest, Progress, Writing},
 };
 use rheon_layers_base::OnDevice;
 use rheon_layers_moe::{Pick, Score};
 use rheon_parallel_expert::Placement;
 use rheon_predict::{Far, Gate, Lookahead};
+use rheon_quant_mlx::{Affine, Paletting, palette};
 use rheon_transport_jaccl::{RdmaLink, Slots, Zero};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -101,6 +102,10 @@ pub struct MigrateSettings {
     pub threads: Option<usize>,
     /// GiB of records a shard holds, unless one record is larger.
     pub shard_gib: u64,
+    /// Whether each quantized matrix's scales and biases are stored as a palette ([plan
+    /// 34](../../../../docs/plans/34-paletted-scales.md#copies)), making a copy of version 2.
+    #[serde(default)]
+    pub palette: bool,
 }
 
 impl MigrateSettings {
@@ -133,6 +138,42 @@ impl MigrateSettings {
             shard_bytes: self.shard_gib << 30,
             progress,
         })
+    }
+
+    /// Writes the migration of `catalog`'s experts, which `dir` holds and `stacks` names, to `dest` as `writing` says: paletted if
+    /// asked for.
+    pub fn write<X: Experts<Quant = Affine>>(
+        &self,
+        catalog: &Arc<ExpertCatalog<X>>,
+        dir: &Path,
+        stacks: &Stacks,
+        dest: &Path,
+        writing: &Writing,
+    ) -> Result<Manifest> {
+        if self.palette {
+            contiguous::write_with(catalog, dir, stacks, dest, writing, &Paletting)
+        } else {
+            contiguous::write(catalog, dir, stacks, dest, writing)
+        }
+    }
+
+    /// Reads everything of the copy at `dest` of `catalog`'s experts in `dir` against its manifest, in the encoding the manifest
+    /// names; with `weights`, as a whole model folder.
+    pub fn verify<X: Experts<Quant = Affine>>(
+        &self,
+        dest: &Path,
+        catalog: &Arc<ExpertCatalog<X>>,
+        dir: &Path,
+        stacks: &Stacks,
+    ) -> Result<Manifest> {
+        let encodings = contiguous::manifest(dest)?.encodings;
+        let paletted = encodings.iter().any(|name| name == palette::ENCODING);
+        match (self.weights, paletted) {
+            (true, true) => contiguous::verify_model_with(dest, catalog, dir, stacks, &Paletting),
+            (true, false) => contiguous::verify_model(dest, catalog, dir, stacks),
+            (false, true) => contiguous::verify_with(dest, catalog, dir, stacks, &Paletting),
+            (false, false) => contiguous::verify(dest, catalog, dir, stacks),
+        }
     }
 }
 

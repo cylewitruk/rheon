@@ -20,7 +20,7 @@ use rheon_core::{
 use rheon_experts::{Recording, Stacks};
 use rheon_experts_ssd::{
     Reads,
-    contiguous::{self, Manifest, Progress},
+    contiguous::{Manifest, Progress},
 };
 use rheon_layers_moe::{Best, Sigmoid};
 use rheon_parallel_expert::{Copied, FromCatalog, Landing, Marks, Placement};
@@ -553,7 +553,7 @@ pub fn migrate<T: TensorSource>(
     )?);
     let stacks = Stacks::default();
     let writing = settings.migrate.writing(&catalog, &stacks, progress)?;
-    contiguous::write(&catalog, folder.dir, &stacks, dest, &writing)
+    (settings.migrate).write(&catalog, folder.dir, &stacks, dest, &writing)
 }
 
 /// Reads everything of the contiguous copy at `dest` of `folder`'s experts, and the checkpoint's files, against its manifest.
@@ -568,12 +568,7 @@ pub fn verify_experts<T: TensorSource>(
         &format,
         folder.tensors,
     )?);
-    let verify = if settings.migrate.weights {
-        contiguous::verify_model
-    } else {
-        contiguous::verify
-    };
-    verify(dest, &catalog, folder.dir, &Stacks::default())
+    (settings.migrate).verify(dest, &catalog, folder.dir, &Stacks::default())
 }
 
 /// Builds the experts of `folder`'s model as the engines do, with `settings`.

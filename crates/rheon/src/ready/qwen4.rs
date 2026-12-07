@@ -25,7 +25,7 @@ use rheon_core::{
 use rheon_experts::{Recording, Stacked, Stacks};
 use rheon_experts_ssd::{
     Reading, Reads,
-    contiguous::{self, Manifest, Progress},
+    contiguous::{Manifest, Progress},
 };
 use rheon_layers_moe::{Best, Lists, OfScores, Packed, Softmax};
 use rheon_parallel_expert::{Copied, FromCatalog, Landing, Marks, Placement};
@@ -335,7 +335,7 @@ pub fn migrate<T: TensorSource>(
     let (catalog, dir, stacks) = local_catalog(folder, &every_expert(folder, settings)?)?;
     let catalog = Arc::new(catalog);
     let writing = settings.migrate.writing(&catalog, &stacks, progress)?;
-    contiguous::write(&catalog, dir, &stacks, dest, &writing)
+    (settings.migrate).write(&catalog, dir, &stacks, dest, &writing)
 }
 
 /// `settings`, cataloging every expert `folder`'s checkpoint holds: the layer that guesses' too, where it has one, whether or not
@@ -355,12 +355,7 @@ pub fn verify_experts<T: TensorSource>(
     dest: &Path,
 ) -> Result<Manifest> {
     let (catalog, dir, stacks) = local_catalog(folder, &every_expert(folder, settings)?)?;
-    let verify = if settings.migrate.weights {
-        contiguous::verify_model
-    } else {
-        contiguous::verify
-    };
-    verify(dest, &Arc::new(catalog), dir, &stacks)
+    (settings.migrate).verify(dest, &Arc::new(catalog), dir, &stacks)
 }
 
 /// The catalog of the experts `folder` holds, as this host's store reads them, with no peer's descriptions: the folder they are

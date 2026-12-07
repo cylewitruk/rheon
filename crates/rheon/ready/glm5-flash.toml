@@ -64,3 +64,5 @@ weights = false
 checksums = false
 # GiB of records a shard holds.
 shard_gib = 4
+# Each quantized matrix's scales and biases stored as a palette.
+palette = false

@@ -5,18 +5,18 @@
 //! one per group, row-major, `width` bits each, low bits first, then [`PADDING`] bytes, so that any index lies in the
 //! [`PADDING`] bytes read from the byte it starts in. `width` is the fewest bits that index every distinct pair: 0 for one pair.
 
-use std::collections::BTreeMap;
+use std::iter;
 
 use rheon_core::{DType, Error, Result, TensorDesc, TensorView};
+
+/// The encoding's name, as layouts and a copy's manifest give it.
+pub const ENCODING: &str = "paletted";
 
 /// The widest index: the most bits that 4 bytes hold from any bit offset.
 pub const MAX_WIDTH: u8 = 25;
 
 /// Bytes after the indices.
 pub const PADDING: usize = 4;
-
-/// A group's scale and bias, as stored.
-type Pair<'a> = (&'a [u8], &'a [u8]);
 
 /// The scales and biases of one matrix as a palette and indices.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,37 +42,32 @@ impl Palette {
             )));
         }
         let size = dtype.size_bytes();
-        let pairs: Vec<Pair<'_>> = (scales.bytes().chunks_exact(size))
-            .zip(biases.bytes().chunks_exact(size))
-            .collect();
+        // Each pair as one key, the scale's bits above the bias's: sorting the keys orders the pairs by their bits.
         let bits = |value: &[u8]| {
             value
                 .iter()
                 .rev()
                 .fold(0_u64, |b, &byte| b << 8 | u64::from(byte))
         };
-        let distinct: BTreeMap<(u64, u64), Pair<'_>> = pairs
-            .iter()
-            .map(|&(s, b)| ((bits(s), bits(b)), (s, b)))
+        let keys: Vec<u64> = (scales.bytes().chunks_exact(size))
+            .zip(biases.bytes().chunks_exact(size))
+            .map(|(s, b)| bits(s) << 32 | bits(b))
             .collect();
+        let mut distinct = keys.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
         let width = width_for(distinct.len())?;
-        let entries = 1_usize << width;
-        let mut palette = Vec::with_capacity(entries * 2 * size);
-        let mut place = BTreeMap::new();
-        for (at, (key, (scale, bias))) in distinct.iter().enumerate() {
-            place.insert(*key, at);
-            palette.extend_from_slice(scale);
-            palette.extend_from_slice(bias);
+        let mut palette = Vec::with_capacity((1 << width) * 2 * size);
+        let last = *distinct.last().unwrap_or(&0);
+        for key in distinct
+            .iter()
+            .chain(iter::repeat_n(&last, (1 << width) - distinct.len()))
+        {
+            palette.extend_from_slice(&(key >> 32).to_le_bytes()[..size]);
+            palette.extend_from_slice(&(key & 0xFFFF_FFFF).to_le_bytes()[..size]);
         }
-        let last = palette[palette.len() - 2 * size..].to_vec();
-        while palette.len() < entries * 2 * size {
-            palette.extend_from_slice(&last);
-        }
-        let indices = pack(
-            pairs.iter().map(|(s, b)| place[&(bits(s), bits(b))]),
-            pairs.len(),
-            width,
-        )?;
+        let place = |key: &u64| distinct.binary_search(key).unwrap_or(0);
+        let indices = pack(keys.iter().map(place), keys.len(), width)?;
         Ok(Self {
             width,
             palette,

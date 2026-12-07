@@ -46,10 +46,13 @@ pub use experts::{
 };
 pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing};
 pub use pins::{Landed, Pins};
-pub use quant::{Dense, DenseLayout, DenseMatrix, HostMatrix, Layout, QuantFormat};
+pub use quant::{
+    Dense, DenseLayout, DenseMatrix, Encoded, Encoding, HostMatrix, Layout, QuantFormat, Unchanged,
+};
 pub use records::{
-    Activations, Expert, ExpertCatalog, ExpertLayout, ExpertParams, Experts, LayerExperts,
-    LayerNames, NoExpert, RecordLayout, RecordMatrix, RecordPart, Records, Set,
+    Activations, EncodedRecord, Expert, ExpertCatalog, ExpertLayout, ExpertParams, Experts,
+    LayerExperts, LayerNames, NoExpert, RecordLayout, RecordMatrix, RecordPart, Records, Set,
+    encode_record,
 };
 pub use sequence::{Boundary, Cut, Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
 pub use tensor::{Described, Layered, TensorDesc, TensorSource, TensorView};

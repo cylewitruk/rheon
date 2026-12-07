@@ -19,8 +19,8 @@ use std::{borrow::Cow, collections::BTreeMap, iter, ops::Range};
 use half::bf16;
 
 use rheon_core::{
-    DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix, Layout, QuantFormat, Result,
-    TensorDesc, TensorSource, TensorView,
+    DType, Dense, DenseLayout, DenseMatrix, Encoded, Encoding, Error, HostMatrix, Layout,
+    QuantFormat, Result, TensorDesc, TensorSource, TensorView,
 };
 
 use crate::palette::Palette;
@@ -245,6 +245,39 @@ impl Layout for AffineLayout {
     /// Values, scales and biases are each by row; a palette is the whole matrix's.
     fn row_wise(&self) -> bool {
         !matches!(self, Self::Paletted { .. })
+    }
+
+    fn encoding(&self) -> Option<&'static str> {
+        matches!(self, Self::Paletted { .. }).then_some(palette::ENCODING)
+    }
+}
+
+/// Quantized matrices stored with their scales and biases as a [palette](palette), as a copy may store them; others as they are.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Paletting;
+
+impl Encoding<Affine> for Paletting {
+    /// Fails for a matrix with more distinct pairs than [`palette::MAX_WIDTH`] bits index.
+    fn encode(
+        &self,
+        layout: &AffineLayout,
+        _: [usize; 2],
+        parts: &[TensorView<'_>],
+    ) -> Result<Option<Encoded<AffineLayout>>> {
+        let (AffineLayout::Quantized { params, scales }, [weight, scale, bias]) = (layout, parts)
+        else {
+            return Ok(None);
+        };
+        let palette = Palette::new(scale, bias)?;
+        let layout = AffineLayout::Paletted {
+            params: *params,
+            scales: *scales,
+            width: palette.width,
+        };
+        Ok(Some((
+            layout,
+            vec![weight.bytes().to_vec(), palette.palette, palette.indices],
+        )))
     }
 }
 

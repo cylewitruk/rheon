@@ -247,8 +247,10 @@ fn a_manifest_unlike_its_copy_is_refused() {
         assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains(why), "{why}");
         fs::write(dest.join(MANIFEST), &saved).unwrap();
     };
+    change_manifest(&dest, |json| json["version"] = 3.into());
+    refused("version 3 is unknown");
     change_manifest(&dest, |json| json["version"] = 2.into());
-    refused("version 2 is unknown");
+    refused("layout version 2 with encodings []");
     change_manifest(&dest, |json| json["codec"] = "zstd".into());
     refused("codec zstd is unknown");
     // A declared expert that is missing.
