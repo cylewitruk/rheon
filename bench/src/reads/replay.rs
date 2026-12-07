@@ -605,11 +605,11 @@ mod tests {
         borrow::Cow,
         ops::Range,
         sync::{
-            Arc, Mutex,
+            Arc, Condvar, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use rheon_backend_cpu::Backend;
@@ -637,6 +637,29 @@ mod tests {
 
         fn read(&self, key: ExpertKey, _: usize) -> Result<Cow<'_, [u8]>> {
             Ok(Cow::Owned(vec![u8::try_from(key.expert).unwrap_or(0)]))
+        }
+    }
+
+    /// Records like `Bytes`, read only once `open`.
+    struct Shut(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Reader for Shut {
+        fn size(&self) -> usize {
+            1
+        }
+
+        fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
+            Bytes.parts(key)
+        }
+
+        fn read(&self, key: ExpertKey, part: usize) -> Result<Cow<'_, [u8]>> {
+            let (open, opened) = &*self.0;
+            drop(
+                opened
+                    .wait_while(open.lock().unwrap(), |open| !*open)
+                    .unwrap(),
+            );
+            Ok(Cow::Owned(Bytes.read(key, part)?.into_owned()))
         }
     }
 
@@ -685,6 +708,41 @@ mod tests {
         releaser.resume();
         assert!(releaser.hold(timed(&[4]), false).is_none());
         assert_eq!(releaser.lock().held.len(), 2);
+    }
+
+    #[test]
+    fn a_guess_is_let_go_of_at_its_time_though_its_load_has_not_ended() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let store = OnDemand::new(Arc::new(Backend::new()), 8, Shut(Arc::clone(&gate)))
+            .unwrap()
+            .with_workers(1)
+            .unwrap();
+        let releaser = super::Releaser::new();
+        let due = Instant::now();
+        let ask = |id| {
+            (store.request(0, &[id], Priority::Prefetch).unwrap())
+                .into_iter()
+                .map(|l| (l, due))
+                .collect::<Vec<_>>()
+        };
+        assert!(releaser.hold(ask(1), true).is_none());
+        assert!(releaser.hold(ask(2), false).is_none());
+        let held = thread::scope(|scope| {
+            scope.spawn(|| releaser.run());
+            // Both are due and neither load can end: only the needed one is held.
+            let until = Instant::now() + Duration::from_secs(5);
+            while releaser.lock().held.len() > 1 && Instant::now() < until {
+                thread::yield_now();
+            }
+            let held: Vec<_> = (releaser.lock().held.values())
+                .map(|held| (held.lease.key().expert, held.needed))
+                .collect();
+            *gate.0.lock().unwrap() = true;
+            gate.1.notify_all();
+            releaser.close(false);
+            held
+        });
+        assert_eq!(held, [(1, true)]);
     }
 
     #[test]

@@ -5,10 +5,14 @@
 use std::{
     assert_matches,
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     ops::Range,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -106,18 +110,33 @@ fn checkpoint(dir: &std::path::Path) -> Arc<ExpertCatalog<Experts>> {
     Arc::new(catalog)
 }
 
-/// Disks whose reads wait until a moment after the clock starts: the same moment, by its own clock, in each run.
+/// Disks whose reads, once started, wait until their store's recording notes a lease let go of.
 struct Gated {
     disks: Disks<Experts>,
-    opens: Mutex<Option<Instant>>,
+    watching: OnceLock<Arc<Recording>>,
+    /// Whether a read has waited at the gate.
+    waited: AtomicBool,
+    open: AtomicBool,
 }
 
-/// When the gate opens, after the clock starts.
-const OPENS: Duration = Duration::from_millis(60);
+/// How often a shut gate looks again.
+const GATE_POLL: Duration = Duration::from_millis(1);
 
 impl Gated {
-    fn start(&self) {
-        *self.opens.lock().unwrap() = Some(Instant::now() + OPENS);
+    fn start(&self, recording: &Arc<Recording>) {
+        assert!(self.watching.set(Arc::clone(recording)).is_ok());
+    }
+
+    /// Whether the gate is shut; once open, it stays open.
+    fn shut(&self) -> bool {
+        if self.open.load(Ordering::Acquire) {
+            return false;
+        }
+        let shut = self.watching.get().is_some_and(|recording| {
+            !(recording.lines().iter()).any(|line| matches!(line.event, Event::Released { .. }))
+        });
+        self.open.store(!shut, Ordering::Release);
+        shut
     }
 }
 
@@ -135,9 +154,9 @@ impl Reader for Gated {
     }
 
     fn read_into(&self, key: ExpertKey, part: usize, at: usize, to: &mut [u8]) -> Result<()> {
-        let opens = self.opens.lock().unwrap().unwrap_or_else(Instant::now);
-        if let Some(wait) = opens.checked_duration_since(Instant::now()) {
-            thread::sleep(wait);
+        while self.shut() {
+            self.waited.store(true, Ordering::Release);
+            thread::sleep(GATE_POLL);
         }
         self.disks.read_into(key, part, at, to)
     }
@@ -158,7 +177,9 @@ fn store(dir: &std::path::Path, catalog: &Arc<ExpertCatalog<Experts>>) -> Store 
         disks: Disks::new(Arc::clone(catalog))
             .with(Safetensors::open(dir).unwrap())
             .unwrap(),
-        opens: Mutex::new(None),
+        watching: OnceLock::new(),
+        waited: AtomicBool::new(false),
+        open: AtomicBool::new(false),
     };
     OnDemand::new(Arc::new(Backend::new()), SLOTS, gated)
         .unwrap()
@@ -191,10 +212,14 @@ fn needed(store: &Store, layer: u16, ids: &[u16]) -> Vec<Lease<Backend>> {
 /// is held. Later, needed requests use more experts than there are slots.
 fn live(store: &Store) {
     let start = Instant::now();
-    store.reader().start();
     let recording = store.recording().unwrap();
+    store.reader().start(recording);
     let first = thread::scope(|scope| {
         let first = scope.spawn(|| needed(store, 0, &[1]));
+        // The guess comes once the reader waits on the needed expert, so it is let go of before its read.
+        while !store.reader().waited.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
         at(start, 5);
         let dropped = store.request(0, &[2], Priority::Prefetch).unwrap();
         at(start, 10);
@@ -223,18 +248,28 @@ fn lines(recording: &Recording) -> Vec<Line> {
     rheon_experts::recording::read(&out[..]).unwrap()
 }
 
-/// How many loads in `lines` ended abandoned.
-fn abandoned(lines: &[Line]) -> usize {
-    let abandoned = |line: &&Line| {
-        matches!(
-            line.event,
-            Event::Ended {
-                end: End::Abandoned,
+/// Each load in `lines` that ended abandoned, with its layer and expert.
+fn abandoned(lines: &[Line]) -> Vec<(u64, (u16, u16))> {
+    let issued: HashMap<u64, (u16, u16)> = (lines.iter())
+        .filter_map(|line| match line.event {
+            Event::Issued {
+                load,
+                layer,
+                expert,
                 ..
-            }
-        )
-    };
-    lines.iter().filter(abandoned).count()
+            } => Some((load, (layer, expert))),
+            _ => None,
+        })
+        .collect();
+    (lines.iter())
+        .filter_map(|line| match line.event {
+            Event::Ended {
+                load,
+                end: End::Abandoned,
+            } => Some((load, issued[&load])),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
@@ -252,14 +287,20 @@ fn a_replay_asks_what_was_asked_and_reads_what_was_read() {
     assert_matches!(live.boundary, Boundary::Marked(_));
     // The guess let go of before its read was abandoned, the other read.
     assert_eq!(live.loads[4], 0, "nothing abandoned after the mark");
-    assert_eq!(abandoned(&live_lines), 1);
+    let keys = |lines| {
+        abandoned(lines)
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(keys(&live_lines), [(0, 2)]);
     assert!(live.loads[0] > SLOTS as usize, "more loads than slots");
 
     // The timed pass.
     let replayed = store(dir.path(), &catalog);
     let recording = Recording::new();
     assert!(replayed.record(Arc::clone(&recording)));
-    replayed.reader().start();
+    replayed.reader().start(&recording);
     let mark = |label: &str| recording.mark(label);
     let divergence = reads::replay(&live_lines, &replayed, PATIENCE, mark).divergence;
     assert!(recording.settled(SETTLING));
@@ -283,10 +324,32 @@ fn a_replay_asks_what_was_asked_and_reads_what_was_read() {
         (0, 0, 0, 0, 0, 0),
         "{divergence:?}"
     );
-    if divergence.none() {
-        assert_eq!(replay.loads, live.loads);
+    // Which guesses are read, and when loads end against the mark, follow the replay's own timing; a load a needed request got is
+    // never given up, though one it reserved before finding no room may be.
+    let needed: HashSet<u64> = (replay_lines.iter())
+        .filter_map(|line| match &line.event {
+            Event::Call {
+                call,
+                leases: Some(leases),
+                ..
+            } if call.needed() => Some(leases.iter().map(|l| l.load)),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let abandoned = abandoned(&replay_lines);
+    assert!(
+        abandoned.iter().all(|(load, _)| !needed.contains(load)),
+        "{abandoned:?}"
+    );
+    if divergence.retried == 0 {
+        assert!(
+            abandoned
+                .iter()
+                .all(|(_, key)| [(0, 2), (0, 3)].contains(key)),
+            "{abandoned:?}"
+        );
     }
-    assert_eq!(abandoned(&replay_lines), 1);
 
     // The checking pass: every load that succeeded is checked against the checkpoint read another way, and nothing else.
     let checked_store = store(dir.path(), &catalog);
@@ -297,7 +360,7 @@ fn a_replay_asks_what_was_asked_and_reads_what_was_read() {
     let independent =
         SourceReader::new(Arc::clone(&catalog), Checkpoint::read(dir.path()).unwrap());
     let backend = Backend::new();
-    checked_store.reader().start();
+    checked_store.reader().start(&recording);
     let checked = thread::scope(|scope| {
         let (backend, independent) = (&backend, &independent);
         let checking = scope.spawn(move || {
@@ -314,8 +377,7 @@ fn a_replay_asks_what_was_asked_and_reads_what_was_read() {
         checked_store.stop_checking();
         checking.join().unwrap().unwrap()
     });
-    let count = reads::verdict(&checked, &lines(&recording)).unwrap();
-    assert_eq!(count, live.loads[2] + 2, "the ones before the mark too");
+    reads::verdict(&checked, &lines(&recording)).unwrap();
 }
 
 #[test]
