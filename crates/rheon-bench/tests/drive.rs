@@ -381,7 +381,11 @@ fn two_runs_may_make_the_same_inputs_at_once() {
     for mut run in runs {
         assert!(run.wait().unwrap().success());
     }
-    assert_eq!(fs::read_dir(bench.path("inputs")).unwrap().count(), 1);
+    let inputs: Vec<_> = fs::read_dir(bench.path("inputs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(inputs.len(), 1, "{inputs:?}");
 }
 
 /// The processes of `pids` that are there.
