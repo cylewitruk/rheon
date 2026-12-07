@@ -1,4 +1,4 @@
-# GLM-5.3-Flash on two Apple hosts over Thunderbolt: the reference's tuning (plan 23). Each host adds its own `store.gib` and
+# GLM-5.3-Flash on two Apple hosts over Thunderbolt: the reference's tuning. Each host adds its own `store.gib` and
 # `store.copies` (folders with the same files on other disks).
 
 [model]

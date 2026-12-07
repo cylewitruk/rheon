@@ -1,4 +1,4 @@
-//! Tool choice as limits on each pick (plan 29): the shared computation for families whose calls open with an id and a name header.
+//! Tool choice as limits on each pick: the shared computation for families whose calls open with an id and a name header.
 
 use rheon_sample::Limit;
 use rheon_tokens::Tokens;

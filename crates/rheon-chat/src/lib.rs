@@ -1,4 +1,4 @@
-//! Chat formats: conversations to a model's ids, and its replies back to content, reasoning and tool calls (plan 29).
+//! Chat formats: conversations to a model's ids, and its replies back to content, reasoning and tool calls.
 //!
 //! What is right is the model's authors' encoding: the checkpoint's Jinja template as transformers renders and tokenizes it
 //! ([`Template`]), or the authors' encoder where they publish code instead, which the family's crate ports. Both implement

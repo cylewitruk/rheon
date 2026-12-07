@@ -1,5 +1,5 @@
 # Qwen4 with experts on Apple hosts: its experts read from the checkpoint's files as routes pick them, its n-gram tables read from
-# disk (plan 28, step 10). Each host adds its own `store.gib` and `store.copies` (folders with the same files on other disks).
+# disk. Each host adds its own `store.gib` and `store.copies` (folders with the same files on other disks).
 
 [model]
 # The layer that guesses the token after each step's last.
@@ -13,7 +13,7 @@ group_size = 64
 chunk = 512
 # The device picks each row's best token; the host reads ids.
 picks_on_device = false
-# The device chooses sampled and penalized picks: about 4 to 5 ms a token faster than the host (plan 29, step 8).
+# The device chooses sampled and penalized picks: about 4 to 5 ms a token faster than the host.
 choose_on_device = true
 
 [store]

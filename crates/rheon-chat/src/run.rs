@@ -1,5 +1,5 @@
 //! A conversation runner: resolve the settings, encode, read, decode with the chooser under the tool choice's limits, stop, and read
-//! the reply, giving events (plan 29).
+//! the reply, giving events.
 
 use std::{
     collections::hash_map::RandomState,

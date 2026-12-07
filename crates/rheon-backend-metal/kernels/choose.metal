@@ -1,4 +1,4 @@
-// Picks chosen by plan 29's arithmetic, as `rheon_sample::choose` makes them.
+// Picks chosen with the host chooser's arithmetic, as `rheon_sample::choose` makes them.
 
 // A product that is added is rounded first, as on the host.
 #pragma METAL fp contract(off)

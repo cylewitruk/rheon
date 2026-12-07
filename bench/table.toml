@@ -1,4 +1,4 @@
-# Rows of tables read from shards past the system's cache: made-up shards in the layout of plan 28's open checkpoint, swept over
+# Rows of tables read from shards past the system's cache: made-up shards in the layout of Qwen4's open checkpoint, swept over
 # working sets, and the checkpoint's own (`case.1`; set `with.tables.dir` to its folder). Made-up shards are kept in
 # `with.tables.folder`.
 #

@@ -1,4 +1,5 @@
-//! Picks chosen on the device by plan 29's arithmetic, and the engine's slot that lowers [`Block::Choose`] with them or not.
+//! Picks chosen on the device with the host chooser's arithmetic (`rheon_sample::choose`), and the engine's slot that lowers
+//! [`Block::Choose`] with them or not.
 
 use rheon_core::{
     Backend, DType, Error, Result, SequenceState, TensorDesc,

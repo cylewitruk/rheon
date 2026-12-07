@@ -1,6 +1,6 @@
-// Picks chosen by plan 29's arithmetic, as `rheon_sample::choose_counted` makes them, in one block of 1024 threads. The compile
-// options keep subnormals and don't contract products, so every operation rounds as the host's; the guards of the Metal kernel,
-// which flushes subnormals, aren't needed.
+// Picks chosen with the host chooser's arithmetic, as `rheon_sample::choose_counted` makes them, in one block of 1024 threads.
+// The compile options keep subnormals and don't contract products, so every operation rounds as the host's; the guards of the
+// Metal kernel, which flushes subnormals, aren't needed.
 
 // `rheon_sample`'s portable `exp`, line for line.
 __device__ __forceinline__ float portable_exp(float x) {

@@ -1,4 +1,4 @@
-//! A pick from one row of raw scores, by plan 29's arithmetic: in `f32`, in a fixed order, so that a seed fixes the draw and the
+//! A pick from one row of raw scores, by a fixed arithmetic: in `f32`, in a fixed order, so that a seed fixes the draw and the
 //! same scores give the same ids on every host.
 
 use std::{cmp::Ordering, collections::HashMap};

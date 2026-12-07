@@ -1,5 +1,5 @@
 //! Choosing a reply's tokens from a model's scores, and the interface by which a conversation runner drives an engine that chooses
-//! them (plan 29).
+//! them.
 //!
 //! A [`Chooser`] is part of every [`TokenEngine::read`] and [`TokenEngine::decode`]: the engine chooses a reply's first token at the
 //! end of the prompt's read, so the request's settings have to be there. A [`Limit`] narrows one pick, for tool choice.

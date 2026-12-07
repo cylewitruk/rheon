@@ -1,5 +1,5 @@
 //! GLM-5.3-Flash's chat format: its checkpoint's template, rendered as transformers renders it, and its replies read back as the
-//! template writes them, since neither the checkpoint nor transformers has a parser (plan 29).
+//! template writes them, since neither the checkpoint nor transformers has a parser.
 
 use std::path::Path;
 

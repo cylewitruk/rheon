@@ -1,4 +1,4 @@
-//! The runner on a made-up format and an engine that follows a script: stopping, its precedence, and each tool choice (plan 29).
+//! The runner on a made-up format and an engine that follows a script: stopping, its precedence, and each tool choice.
 
 use std::assert_matches;
 

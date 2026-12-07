@@ -1,4 +1,4 @@
-//! The chooser's arithmetic on fixed scores and draws, through every step and edge (plan 29).
+//! The chooser's arithmetic on fixed scores and draws, through every step and edge.
 
 use std::assert_matches;
 

@@ -1,4 +1,4 @@
-//! The contracts held against families unlike the first three (plan 29's "Held against unlike families"), on made-up formats:
+//! The contracts held against families unlike the first three, on made-up formats:
 //! one whose calls are JSON objects in plain text with no call token (a synthetic shape, near Llama's), and one whose call names sit
 //! in an id-bounded header before the arguments and whose end token closes the call (gpt-oss's shape). Each runs through the runner,
 //! and its reply, re-encoded as history, gives the ids the reply was.
