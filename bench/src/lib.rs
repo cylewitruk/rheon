@@ -15,6 +15,7 @@ mod files;
 mod inputs;
 pub mod mix;
 mod parts;
+pub mod reads;
 pub mod scan;
 mod single;
 pub mod table;

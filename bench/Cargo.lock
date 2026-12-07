@@ -53,17 +53,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
+name = "autocfg"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
 name = "bench-experts"
 version = "0.1.0"
 dependencies = [
  "half",
  "libc",
  "memmap2",
+ "rheon",
  "rheon-backend-cpu",
  "rheon-backend-metal",
  "rheon-bench",
  "rheon-core",
  "rheon-experts",
+ "rheon-experts-ssd",
  "rheon-layers-attn",
  "rheon-layers-ffn",
  "rheon-layers-moe",
@@ -98,6 +112,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
 dependencies = [
  "objc2",
+]
+
+[[package]]
+name = "bytemuck"
+version = "1.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
+dependencies = [
+ "bytemuck_derive",
+]
+
+[[package]]
+name = "bytemuck_derive"
+version = "1.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -278,6 +312,7 @@ version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
 dependencies = [
+ "bytemuck",
  "cfg-if",
  "crunchy",
  "zerocopy",
@@ -318,10 +353,57 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jaccl-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0c66a00f2adf99fddbcf0da62bf2e3a754ded2e542d83194641bf75b38e3648"
+dependencies = [
+ "bytemuck",
+ "half",
+ "libc",
+ "librdma-rs",
+ "num-complex",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
+name = "librdma-rs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d02b7e7565892db450bfc4f781b10587fc3dfa1d05443f0ffad26b97b323f93"
+dependencies = [
+ "arrayvec",
+ "bitflags",
+ "libc",
+ "librdma-sys",
+]
+
+[[package]]
+name = "librdma-sys"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4b06f2558cc073d1a26ff436be0fd0d32801dab92c25f567350e9c9ccd8530"
+dependencies = [
+ "libc",
+ "libloading",
+]
 
 [[package]]
 name = "linux-raw-sys"
@@ -354,6 +436,25 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+]
+
+[[package]]
+name = "num-complex"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
+dependencies = [
+ "bytemuck",
+ "num-traits",
+]
+
+[[package]]
+name = "num-traits"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
+dependencies = [
+ "autocfg",
 ]
 
 [[package]]
@@ -436,15 +537,70 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "rand_philox"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c320ebe803f035edeb8355eaf8972981a18d7e3e78e33e06f96dca314be53f6e"
+
+[[package]]
+name = "rheon"
+version = "0.1.0"
+dependencies = [
+ "rheon-arch-glm5",
+ "rheon-backend-cpu",
+ "rheon-backend-metal",
+ "rheon-core",
+ "rheon-experts",
+ "rheon-experts-ssd",
+ "rheon-layers-attn",
+ "rheon-layers-base",
+ "rheon-layers-ffn",
+ "rheon-layers-moe",
+ "rheon-layers-residual",
+ "rheon-layers-ssm",
+ "rheon-parallel-expert",
+ "rheon-plan",
+ "rheon-predict",
+ "rheon-quant-mlx",
+ "rheon-sample",
+ "rheon-sched-single",
+ "rheon-settings",
+ "rheon-transport",
+ "rheon-transport-jaccl",
+ "rheon-weights-safetensors",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rheon-arch-glm5"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-layers-attn",
+ "rheon-layers-base",
+ "rheon-layers-ffn",
+ "rheon-layers-moe",
+ "rheon-layers-residual",
+ "rheon-layers-ssm",
+ "rheon-states",
+ "serde",
+]
+
+[[package]]
 name = "rheon-backend-cpu"
 version = "0.1.0"
 dependencies = [
  "half",
  "rheon-core",
+ "rheon-layers-attn",
  "rheon-layers-base",
  "rheon-layers-ffn",
  "rheon-layers-moe",
+ "rheon-layers-residual",
+ "rheon-layers-ssm",
  "rheon-quant-mlx",
+ "rheon-sample",
 ]
 
 [[package]]
@@ -461,8 +617,10 @@ dependencies = [
  "rheon-layers-ffn",
  "rheon-layers-moe",
  "rheon-layers-residual",
+ "rheon-layers-ssm",
  "rheon-quant-mlx",
  "rheon-queue",
+ "rheon-sample",
 ]
 
 [[package]]
@@ -490,6 +648,21 @@ name = "rheon-experts"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rheon-experts-ssd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rheon-core",
+ "rheon-experts",
+ "rheon-weights-safetensors",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -505,6 +678,7 @@ name = "rheon-layers-base"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "rheon-sample",
 ]
 
 [[package]]
@@ -534,6 +708,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-layers-ssm"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-layers-base",
+]
+
+[[package]]
+name = "rheon-parallel-expert"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-layers-moe",
+ "rheon-plan",
+ "rheon-transport",
+]
+
+[[package]]
+name = "rheon-plan"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+]
+
+[[package]]
+name = "rheon-predict"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "rheon-core",
+ "rheon-layers-moe",
+]
+
+[[package]]
 name = "rheon-quant-mlx"
 version = "0.1.0"
 dependencies = [
@@ -550,6 +758,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-sample"
+version = "0.1.0"
+dependencies = [
+ "rand_philox",
+ "rheon-core",
+ "serde_json",
+]
+
+[[package]]
+name = "rheon-sched-single"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "rheon-core",
+ "rheon-layers-base",
+ "rheon-plan",
+ "rheon-sample",
+]
+
+[[package]]
 name = "rheon-settings"
 version = "0.1.0"
 dependencies = [
@@ -558,6 +786,30 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "serde_path_to_error",
+]
+
+[[package]]
+name = "rheon-states"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-layers-base",
+]
+
+[[package]]
+name = "rheon-transport"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+]
+
+[[package]]
+name = "rheon-transport-jaccl"
+version = "0.1.0"
+dependencies = [
+ "jaccl-rs",
+ "rheon-core",
+ "rheon-transport",
 ]
 
 [[package]]
@@ -706,6 +958,26 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

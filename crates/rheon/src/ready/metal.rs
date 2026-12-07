@@ -3,14 +3,23 @@
 
 use std::{
     collections::BTreeMap,
+    fs::File,
+    io::BufWriter,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
-use rheon_experts::{Faded, Fading, OnDemand};
-use rheon_experts_ssd::Disks;
+use rheon_experts::{Faded, Fading, OnDemand, Recording, Stacks};
+use rheon_experts_ssd::{
+    Disks, Origin as _, Source,
+    contiguous::{self, Progress, Writing},
+};
 use rheon_layers_base::OnDevice;
 use rheon_layers_moe::{Pick, Score};
 use rheon_parallel_expert::Placement;
@@ -43,9 +52,15 @@ pub struct EngineSettings {
 pub struct StoreSettings {
     /// GiB of slots: the host's.
     pub gib: usize,
-    /// Folders with the same files on other disks: the host's.
+    /// The folders experts are read from, in that order: safetensors files, or contiguous copies. None named reads the engine's
+    /// own folder of experts. The host's.
     #[serde(default)]
-    pub copies: Vec<PathBuf>,
+    pub sources: Vec<PathBuf>,
+    /// Refused: `sources` took its place.
+    #[serde(default)]
+    pub copies: Option<Vec<PathBuf>>,
+    /// Whether an expert a source holds in one range is read as one, in pieces.
+    pub whole_records: bool,
     /// KiB a thread reads before it takes the most urgent piece; 0 reads whole tensors.
     pub piece_kb: usize,
     /// Whether threads read the guess needed soonest first, rather than the oldest.
@@ -60,6 +75,65 @@ pub struct StoreSettings {
     pub keep_freed_mib: usize,
     /// The faster-forgetting rule: the fast and slow half-lives, in steps of a layer, and the slow one's weight.
     pub fading: [f64; 3],
+    /// A file to save a recording of the store's calls and loads in, for replay: the host's. None records nothing.
+    #[serde(default)]
+    pub record: Option<PathBuf>,
+}
+
+/// A migration of the model's folder ([plan 32](../../../../docs/plans/32-aligned-reads.md#migrating)).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MigrateSettings {
+    /// The experts migrated, each `[layer, expert]`; none names every one the folder holds.
+    #[serde(default)]
+    pub experts: Option<Vec<[u16; 2]>>,
+    /// Instead, the experts another folder holds, such as a rank's current one.
+    #[serde(default)]
+    pub experts_of: Option<PathBuf>,
+    /// Experts left out.
+    #[serde(default)]
+    pub exclude: Vec<[u16; 2]>,
+    /// Whether the model's other weights and files go too.
+    pub weights: bool,
+    /// Whether the manifest holds checksums of every file and record.
+    pub checksums: bool,
+    /// Shards written at once; none for the machine's available parallelism.
+    #[serde(default)]
+    pub threads: Option<usize>,
+    /// GiB of records a shard holds, unless one record is larger.
+    pub shard_gib: u64,
+}
+
+impl MigrateSettings {
+    /// How to write the migration of the experts of `catalog`, whose tensors `stacks` names may be slices of stacked ones, telling
+    /// `progress` where it is.
+    pub fn writing<X: Experts>(
+        &self,
+        catalog: &Arc<ExpertCatalog<X>>,
+        stacks: &Stacks,
+        progress: Option<fn(Progress)>,
+    ) -> Result<Writing> {
+        let key = |&[layer, expert]: &[u16; 2]| ExpertKey { layer, expert };
+        let experts = match (&self.experts, &self.experts_of) {
+            (Some(_), Some(_)) => {
+                return Err(Error::InvalidConfig(
+                    "migrate.experts and migrate.experts_of name experts both".into(),
+                ));
+            }
+            (Some(listed), None) => Some(listed.iter().map(key).collect()),
+            (None, Some(dir)) => Some(contiguous::experts_of(catalog, dir, stacks)?),
+            (None, None) => None,
+        };
+        let defaults = Writing::default();
+        Ok(Writing {
+            experts,
+            exclude: self.exclude.iter().map(key).collect(),
+            weights: self.weights,
+            checksums: self.checksums,
+            threads: self.threads.unwrap_or(defaults.threads),
+            shard_bytes: self.shard_gib << 30,
+            progress,
+        })
+    }
 }
 
 /// Guessed experts.
@@ -149,6 +223,41 @@ pub fn holds(placement: &Placement, rank: u16, has: impl Fn(ExpertKey) -> bool) 
             "{key:?} isn't on rank {rank}'s disks"
         )))
     })
+}
+
+/// The disks the experts of `catalog` are read from, as `settings` name them: each of `sources` in turn, safetensors read with
+/// `stacks`, each one's origin agreeing with that of `experts`, the engine's own folder of experts, and with every other's; or
+/// `experts` alone if none are named.
+pub fn disks<X: Experts>(
+    catalog: Arc<ExpertCatalog<X>>,
+    experts: &Path,
+    stacks: &Stacks,
+    settings: &StoreSettings,
+) -> Result<Disks<X>> {
+    if settings.copies.is_some() {
+        return Err(Error::InvalidConfig(
+            "store.copies is now store.sources: name the experts' folder first, then the copies"
+                .into(),
+        ));
+    }
+    let mut disks = Disks::new(catalog).whole_records(settings.whole_records);
+    if settings.sources.is_empty() {
+        return disks.with(Source::open(experts)?.stacked(stacks));
+    }
+    // Every source's origin agrees with the experts' folder's and every other's.
+    let reference = Source::open(experts)?.stacked(stacks);
+    let mut opened: Vec<Source> = Vec::with_capacity(settings.sources.len());
+    for dir in &settings.sources {
+        let source = Source::open(dir)?.stacked(stacks).of(&reference)?;
+        for other in &opened {
+            contiguous::agree(&source.origin()?, &other.origin()?, dir)?;
+        }
+        opened.push(source);
+    }
+    for source in opened {
+        disks = disks.with(source)?;
+    }
+    Ok(disks)
 }
 
 /// Whether `key` falls in a share `share` of all experts, spread evenly.
@@ -265,10 +374,67 @@ pub fn store<X: Experts>(
         .with_guessing(settings.guess_readers)
         .with_workers(settings.readers)
         .map_err(failed)?;
-    Ok(if settings.all_ready {
+    let store = if settings.all_ready {
         pieces.with_all_ready()
     } else {
         pieces
+    };
+    Ok(match settings.record {
+        Some(_) => store.with_recording(Recording::new()),
+        None => store,
+    })
+}
+
+/// A store's recording, to be saved to its file once the engine has let go of what it held ([`Saved::save`]); if it isn't, it is
+/// saved as well as it can be when this is dropped.
+pub struct Saved {
+    recording: Arc<Recording>,
+    to: PathBuf,
+    /// Whether [`Saved::save`] was called: then dropping it saves nothing, as what that call made of it stands.
+    tried: AtomicBool,
+}
+
+/// How long saving waits for loads still under way to end.
+const SETTLING: Duration = Duration::from_secs(10);
+
+impl Saved {
+    /// Saves the recording, once every load issued has ended: after the engine has let go of what it held.
+    pub fn save(&self) -> Result<()> {
+        self.tried.store(true, Ordering::Relaxed);
+        if !self.recording.settled(SETTLING) {
+            return Err(Error::Backend(format!(
+                "loads were still under way after {SETTLING:?}; the recording isn't saved"
+            )));
+        }
+        let file = File::create(&self.to).map_err(failed)?;
+        self.recording.write(BufWriter::new(file)).map_err(failed)
+    }
+}
+
+impl Drop for Saved {
+    /// Saves what nobody tried to, as well as it can.
+    fn drop(&mut self) {
+        if self.tried.load(Ordering::Relaxed) {
+            return;
+        }
+        let saved =
+            File::create(&self.to).and_then(|file| self.recording.write(BufWriter::new(file)));
+        if let Err(error) = saved {
+            eprintln!(
+                "the store's recording wasn't saved to {}: {error}",
+                self.to.display()
+            );
+        }
+    }
+}
+
+/// What saves `store`'s recording, if `settings` asked for one.
+pub fn saved<X: Experts>(store: &Store<X>, settings: &StoreSettings) -> Option<Saved> {
+    let (recording, to) = store.recording().zip(settings.record.as_ref())?;
+    Some(Saved {
+        recording: Arc::clone(recording),
+        to: to.clone(),
+        tried: AtomicBool::new(false),
     })
 }
 
@@ -318,7 +484,198 @@ pub fn check<C: DeserializeOwned + PartialEq>(
 
 #[cfg(test)]
 mod tests {
+    use std::{assert_matches, fs, process};
+
+    use rheon_core::{
+        Activations, DType, Dense, Expert, Set, TensorDesc, TensorSource, TensorView,
+    };
+    use rheon_experts_ssd::contiguous::{self, Writing};
+    use rheon_weights_safetensors::write;
+
     use super::*;
+
+    /// One matrix of a row of two bytes.
+    struct Pair;
+
+    impl Expert for Pair {
+        type Params = ();
+
+        fn shapes((): &()) -> Vec<[usize; 2]> {
+            vec![[1, 2]]
+        }
+
+        fn activations((): &()) -> Activations {
+            Activations {
+                dtype: DType::U8,
+                width: 2,
+            }
+        }
+    }
+
+    type Pairs = Set<Pair, Dense, ()>;
+
+    /// Expert `expert`'s tensor: its name and bytes.
+    fn tensor(expert: u8) -> (String, [u8; 2]) {
+        (format!("e{expert}.weight"), [expert, expert + 1])
+    }
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        /// Experts 0 and 1, with an `extra` tensor if given.
+        fn new(name: &str, extra: bool) -> Self {
+            let dir = std::env::temp_dir().join(format!("rheon-sources-{name}-{}", process::id()));
+            drop(fs::remove_dir_all(&dir));
+            fs::create_dir_all(&dir).unwrap();
+            let tensors = [tensor(0), tensor(1), ("x.weight".into(), [9, 9])];
+            let views = (tensors.iter().take(if extra { 3 } else { 2 })).map(|(name, bytes)| {
+                (
+                    name.as_str(),
+                    TensorView::new(TensorDesc::new(DType::U8, [1, 2]), bytes).unwrap(),
+                )
+            });
+            fs::write(
+                dir.join("a.safetensors"),
+                write(views, &BTreeMap::new()).unwrap(),
+            )
+            .unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    struct Tensors;
+
+    impl TensorSource for Tensors {
+        fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+            const BYTES: [[u8; 2]; 2] = [[0, 1], [1, 2]];
+            let expert = ["e0.weight", "e1.weight"].iter().position(|n| *n == name)?;
+            TensorView::new(TensorDesc::new(DType::U8, [1, 2]), &BYTES[expert]).ok()
+        }
+    }
+
+    fn catalog() -> Arc<ExpertCatalog<Pairs>> {
+        let mut catalog = ExpertCatalog::default();
+        let names = vec![vec!["e0".to_owned()], vec!["e1".to_owned()]];
+        catalog.add(&Dense, &Tensors, 0, (), &names).unwrap();
+        Arc::new(catalog)
+    }
+
+    fn settings(sources: &[&Path], copies: bool) -> StoreSettings {
+        serde_json::from_value(json!({
+            "gib": 1, "piece_kb": 512, "soonest": false, "guess_readers": 0, "readers": 1, "all_ready": true,
+            "keep_freed_mib": 0, "fading": [8.0, 32.0, 0.2], "whole_records": true,
+            "sources": sources, "copies": copies.then_some(sources),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn sources_are_read_as_named_and_checked_as_copies_of_the_experts_folder() {
+        let catalog = catalog();
+        let experts = Folder::new("experts", false);
+        let beside = Folder::new("beside", false);
+        let copy = beside.0.join("copy");
+        contiguous::write(
+            &catalog,
+            &experts.0,
+            &Stacks::default(),
+            &copy,
+            &Writing::default(),
+        )
+        .unwrap();
+        let plain = Folder::new("plain", false);
+        // None named: the experts' folder alone. Then the copy alone, then both.
+        for (named, count) in [
+            (vec![], 1),
+            (vec![copy.as_path()], 1),
+            (vec![&experts.0, copy.as_path()], 2),
+            (vec![&plain.0], 1),
+        ] {
+            let disks = disks(
+                Arc::clone(&catalog),
+                &experts.0,
+                &Stacks::default(),
+                &settings(&named, false),
+            )
+            .unwrap();
+            assert!(disks.has(ExpertKey {
+                layer: 0,
+                expert: 1
+            }));
+            assert_eq!(disks.bytes().len(), count, "{named:?}");
+        }
+        // A plain folder or a copy of another checkpoint isn't a copy of the experts' folder.
+        let other = Folder::new("other", true);
+        let other_copy = beside.0.join("other-copy");
+        contiguous::write(
+            &catalog,
+            &other.0,
+            &Stacks::default(),
+            &other_copy,
+            &Writing::default(),
+        )
+        .unwrap();
+        for named in [&other.0, &other_copy] {
+            let got = disks(
+                Arc::clone(&catalog),
+                &experts.0,
+                &Stacks::default(),
+                &settings(&[named], false),
+            );
+            assert_matches!(got, Err(Error::InvalidConfig(_)), "{named:?}");
+        }
+        // The experts' folder is opened as what it is, named or not: a manifest there that can't be read fails.
+        fs::write(experts.0.join(contiguous::MANIFEST), b"not json").unwrap();
+        for named in [vec![], vec![experts.0.as_path()]] {
+            let got = disks(
+                Arc::clone(&catalog),
+                &experts.0,
+                &Stacks::default(),
+                &settings(&named, false),
+            );
+            assert!(got.is_err(), "{named:?}");
+        }
+        fs::remove_file(experts.0.join(contiguous::MANIFEST)).unwrap();
+        // Two sources that agree with the experts' folder, sharing none of its file names, but not with each other.
+        let (one, two) = (Folder::new("one", false), Folder::new("two", true));
+        for folder in [&one, &two] {
+            fs::rename(
+                folder.0.join("a.safetensors"),
+                folder.0.join("x.safetensors"),
+            )
+            .unwrap();
+        }
+        for named in [vec![one.0.as_path()], vec![two.0.as_path()]] {
+            disks(
+                Arc::clone(&catalog),
+                &experts.0,
+                &Stacks::default(),
+                &settings(&named, false),
+            )
+            .unwrap();
+        }
+        let both = disks(
+            Arc::clone(&catalog),
+            &experts.0,
+            &Stacks::default(),
+            &settings(&[&one.0, &two.0], false),
+        );
+        assert_matches!(both, Err(Error::InvalidConfig(m)) if m.contains("isn't the one the other names"));
+        // `copies` is refused, naming its replacement.
+        let got = disks(
+            Arc::clone(&catalog),
+            &experts.0,
+            &Stacks::default(),
+            &settings(&[copy.as_path()], true),
+        );
+        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("store.sources"));
+    }
 
     #[test]
     fn hosts_agree_on_the_model_as_read_and_name_what_differs() {
@@ -354,5 +711,41 @@ mod tests {
         assert!(error.contains("layer: 9"), "{error}");
         holds(&placement, 1, |_| true).unwrap();
         holds(&placement, 0, |key| key.expert != 1).unwrap();
+    }
+
+    #[test]
+    fn a_rank_whose_disks_lack_an_expert_its_placement_gives_it_fails() {
+        let catalog = catalog();
+        let placement = alone(&catalog);
+        holds(&placement, 0, |_| true).unwrap();
+        let got = holds(&placement, 0, |key| key.expert == 0);
+        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("rank 0"));
+    }
+
+    #[test]
+    fn a_migrations_experts_are_listed_or_those_another_folder_holds_but_not_both() {
+        let catalog = catalog();
+        let experts = Folder::new("migrate-of", false);
+        let migrate = |json: serde_json::Value| -> MigrateSettings {
+            let mut all = json!({"weights": false, "checksums": false, "shard_gib": 4});
+            all.as_object_mut()
+                .unwrap()
+                .extend(json.as_object().unwrap().clone());
+            serde_json::from_value(all).unwrap()
+        };
+        let key = |expert| ExpertKey { layer: 0, expert };
+        let listed = migrate(json!({"experts": [[0, 1]], "exclude": [[0, 0]]}));
+        let writing = listed.writing(&catalog, &Stacks::default(), None).unwrap();
+        assert_eq!(
+            (writing.experts, writing.exclude),
+            (Some(vec![key(1)]), vec![key(0)])
+        );
+        assert_eq!(writing.shard_bytes, 4 << 30);
+        let of = migrate(json!({"experts_of": experts.0}));
+        let writing = of.writing(&catalog, &Stacks::default(), None).unwrap();
+        assert_eq!(writing.experts, Some(vec![key(0), key(1)]));
+        let both = migrate(json!({"experts": [[0, 1]], "experts_of": experts.0}));
+        let got = both.writing(&catalog, &Stacks::default(), None);
+        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("both"));
     }
 }

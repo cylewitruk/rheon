@@ -75,8 +75,9 @@ starts. Whole parts stay the default: the best size depends on the disk. Measure
 
 **Reading from disk** (`rheon-experts-ssd`). `Disks` finds each expert's tensors once, from the shards' headers alone
 (`rheon_weights_safetensors::Places`), and checks them against the catalog; an expert with only some of them is refused. It reads
-straight into slots, past the system's cache on macOS, in whatever pieces the store asks for. It can read from copies of the files on
-other disks, whose headers must be the same: each read goes to the copy with the fewest reads under way, the first on a tie. On the
+into slots, past the system's cache on macOS, in whatever pieces the store asks for, each as whole blocks on Apple silicon ([plan
+32](32-aligned-reads.md)). It can read from copies on other disks, plain mirrors of the files or contiguous copies: each read goes to
+the copy, of those holding the expert, with the fewest reads under way, the first on a tie. On the
 helper's host, the internal disk alone read 8.4 GB/s, and with a copy on an external one 11.8 GB/s (7.2 and 4.6), with 12 threads.
 On two hosts, with pieces of 512 KB, the helper reading from one disk against two, in turn and reversed, the same text in every run:
 115.5 and 116.0 ms a token on one, 109.6 and 111.8 on two. The lead waited 49.6 to 49.8 ms a token for the helper's answers instead of

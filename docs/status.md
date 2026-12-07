@@ -30,7 +30,7 @@ Greedy decoding on two Apple silicon hosts (64 and 48 GB) linked by Thunderbolt.
 
 | Engine and workload | Decode |
 | ---- | ---- |
-| `rheon::ready::glm5_flash`, a 283-token prompt, 128 tokens, guesses on | 109.0 to 109.1 ms a token (about 9.2 tokens a second), 54 of 73 guesses right; the reference's tokens |
+| `rheon::ready::glm5_flash`, a 283-token prompt, 128 tokens, guesses on | 109.0 to 109.1 ms a token (about 9.2 tokens a second), 54 of 73 guesses right; the reference's tokens. With aligned reads, a median of 98.3 ms (10.2 tokens a second) against 112.8 in the same alternating runs ([plan 32](plans/32-aligned-reads.md#measured-aligned-reads-in-the-engine)) |
 | The trial program it replaced, 24 prompts of 26 to 2,277 tokens, all capabilities on against all off | 104.3 ± 6.1 against 219.3 ± 8.4 ms a token (2.1 times) |
 
 On the 48 GB host alone, every expert from its disks, the same prompt, 128 tokens, its own guesser of tokens off: 271 to 295 ms a token
@@ -63,6 +63,7 @@ Sampled by the checkpoint's settings on one host, 4 bits held, 160 tokens: 23.9 
 | [From the trial into rheon](plans/23-from-the-trial.md) | Done: ready-made engines give the trial program's tokens at its speed, the small channel between hosts without copies ([measured](plans/03-expert-parallel.md#measured-the-split-without-copies-on-two-hosts)); the first step after a prompt costs one cold round (about 60 to 240 ms more than the next) |
 | [Qwen4](plans/28-qwen4.md) | Runs on its real checkpoint; next: tiled products for prompt speed, and a comparison with llama.cpp |
 | [Qwen3.5 with experts](plans/24-qwen35.md) | Runs made-up on the CPU and Metal; next: the real 35B, and the comparison with MLX on the same files |
+| [Aligned reads and contiguous copies](plans/32-aligned-reads.md) | Built and measured: the store's recording and a replay on the real store; aligned reads, 24% off the mean wait in the replay and 15% more tokens a second on two Apple silicon hosts, on there and off on Linux until a Linux host measures them; composed sources (`store.sources`) and origins; the `migrate` tool (contiguous experts, optionally a whole model folder; checksums opt-in, several threads: 164 GiB in under 2 minutes). With contiguous copies on both hosts, decode was 2% faster than with the routing host's plain folder (95.3 against 97.2 ms a token, before and after), so they stay opt-in; reading whole records was slower and is off unless set |
 | [CUDA](plans/25-cuda.md) | Written and tested on the CPU's terms; its 87 device tests wait for a GPU |
 | [Text in, text out](plans/29-text.md) | Done (steps 1 to 8) |
 | [An OpenAI-compatible server](plans/30-server.md) | Steps 1–3: Chat Completions whole and streamed, usage, log probabilities, cancellation and back-pressure, tool calls and every tool choice over several turns, models, health, refusals and the queue, on a made-up model; next: Responses |

@@ -1,0 +1,252 @@
+//! Replays a recording of GLM-5's store on a store built as the engine builds it, from the same folder and settings:
+//!
+//! `reads --model DIR --recording FILE [--settings HOST.toml] [--set path=value]... [--check true] [--save FILE]`
+//!
+//! or asks it for random experts instead ([plan 32](../../../docs/plans/32-aligned-reads.md#whole-records)):
+//!
+//! `reads --model DIR --random SEED [--warm REQUESTS] [--timed REQUESTS] [--settings HOST.toml] [--set path=value]...`
+//!
+//! Prints one JSON object: the recording's own numbers, the replay's, where the replay went otherwise, and the bytes it read from
+//! each copy, and how late its requests came; `--save FILE` writes the replay's own recording. With `--check true`, the pass isn't timed: every load is checked against the checkpoint read another way, and a
+//! mismatch, or a set of checked loads other than those that succeeded, fails it. On macOS, where the engine runs.
+
+#[cfg(target_os = "macos")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    macos::main()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("the engine whose store this replays runs on macOS");
+    std::process::exit(2);
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::{
+        collections::BTreeMap,
+        env,
+        error::Error,
+        fs::File,
+        io::BufReader,
+        io::BufWriter,
+        path::PathBuf,
+        sync::{Arc, mpsc},
+        thread,
+        time::Duration,
+    };
+
+    use bench_experts::reads;
+    use rheon::ExpertKey;
+    use rheon::{
+        experts_store::{
+            Recording, SourceReader,
+            recording::{self, Line},
+        },
+        ready::glm5_flash::{self, Folder},
+        safetensors::Checkpoint,
+    };
+    use rheon_bench::stats::Draws;
+    use serde_json::json;
+
+    /// Lets go of the store's checker when dropped.
+    struct Stopping<'a>(&'a glm5_flash::Store);
+
+    impl Drop for Stopping<'_> {
+        fn drop(&mut self) {
+            self.0.stop_checking();
+        }
+    }
+
+    /// How long a request that fails for want of room is retried, as the engine's caller does.
+    const PATIENCE: Duration = Duration::from_secs(5);
+    /// The same in the checking pass, which keeps loads until they are checked and so finds less room: it is judged by what it
+    /// checks, not by what it waits, and a request that waits for room there is soon given up.
+    const CHECKING_PATIENCE: Duration = Duration::from_millis(50);
+    /// How long the store has, after the replay, for its loads under way to end.
+    const SETTLING: Duration = Duration::from_secs(30);
+
+    /// Random requests that warm the store, untimed, and those timed after them, unless told otherwise.
+    const WARM: usize = 500;
+    const TIMED: usize = 2000;
+
+    struct Args {
+        model: PathBuf,
+        recording: Option<PathBuf>,
+        settings: Option<PathBuf>,
+        changes: Vec<String>,
+        check: bool,
+        save: Option<PathBuf>,
+        /// The seed of random requests, warmed and timed, in place of a recording.
+        random: Option<(u64, usize, usize)>,
+    }
+
+    impl Args {
+        fn read() -> Result<Self, Box<dyn Error>> {
+            let (mut model, mut recording, mut settings, mut changes, mut check, mut save) =
+                (None, None, None, Vec::new(), false, None);
+            let (mut seed, mut warm, mut timed) = (None, WARM, TIMED);
+            let mut args = env::args().skip(1);
+            while let Some(name) = args.next() {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("{name} without a value"))?;
+                match name.as_str() {
+                    "--model" => model = Some(PathBuf::from(value)),
+                    "--recording" => recording = Some(PathBuf::from(value)),
+                    "--settings" => settings = Some(PathBuf::from(value)),
+                    "--set" => changes.push(value),
+                    "--check" => check = value.parse()?,
+                    "--save" => save = Some(PathBuf::from(value)),
+                    "--random" => seed = Some(value.parse()?),
+                    "--warm" => warm = value.parse()?,
+                    "--timed" => timed = value.parse()?,
+                    _ => return Err(format!("an argument {name}").into()),
+                }
+            }
+            if seed.is_some() && (recording.is_some() || check || save.is_some()) {
+                return Err("--random asks at random: no --recording, --check or --save".into());
+            }
+            Ok(Self {
+                model: model.ok_or("--model")?,
+                random: seed.map(|seed| (seed, warm, timed)),
+                recording,
+                settings,
+                changes,
+                check,
+                save,
+            })
+        }
+    }
+
+    pub fn main() -> Result<(), Box<dyn Error>> {
+        let args = Args::read()?;
+        let mut layers = glm5_flash::layers();
+        if let Some(file) = &args.settings {
+            layers = layers.file(file);
+        }
+        for change in &args.changes {
+            layers = layers.change(change)?;
+        }
+        let mut settings = glm5_flash::settings(layers)?.settings;
+        // The replay's own recording stays in memory: the input's file is never its output.
+        settings.store.record = None;
+        // SAFETY: nothing changes the model's files while this runs.
+        let checkpoint = unsafe { Checkpoint::map(&args.model) }?;
+        let folder = Folder {
+            dir: &args.model,
+            tensors: &checkpoint,
+        };
+        let stored = glm5_flash::stored(&folder, &settings)?;
+        if let Some(random) = args.random {
+            return asked_at_random(&stored, random);
+        }
+        let recorded = args.recording.as_ref().ok_or("--recording, or --random")?;
+        let live: Vec<Line> = recording::read(BufReader::new(File::open(recorded)?))?;
+        let mut report = json!({"live": reads::stats(&live), "check": args.check});
+        let recording = Recording::new();
+        stored.store.record(Arc::clone(&recording));
+        let mark = |label: &str| recording.mark(label);
+        if args.check {
+            let (to_checker, handed) = mpsc::channel();
+            stored.store.check_with(to_checker);
+            // SAFETY: as above.
+            let independent = SourceReader::new(Arc::clone(&stored.catalog), unsafe {
+                Checkpoint::map(&args.model)
+            }?);
+            let (backend, independent_ref) = (&*stored.backend, &independent);
+            let (replayed, settled, checked) = thread::scope(|scope| {
+                let checking = scope.spawn(move || {
+                    let holds = |lease: &_| reads::holds(backend, lease, independent_ref);
+                    reads::check(handed, holds)
+                });
+                // Lets go of the checker however this ends, a panic included, so that its thread ends too.
+                let stop = Stopping(&stored.store);
+                let replayed = reads::replay(&live, &*stored.store, CHECKING_PATIENCE, mark);
+                // Every load issued ends before the checker is let go of, so its channel ends after the last.
+                let settled = recording.settled(SETTLING);
+                drop(stop);
+                (replayed, settled, checking.join())
+            });
+            let checked = checked.map_err(|_| "the checker panicked")?;
+            let verdict = reads::verdict(&checked?, &recording.lines());
+            report["divergence"] = json!(replayed.divergence);
+            report["settled"] = json!(settled);
+            report["checked"] = match &verdict {
+                Ok(count) => json!({"loads": count}),
+                Err(why) => json!({"failed": why}),
+            };
+            println!("{report}");
+            if verdict.is_err() || !settled {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        let replayed = reads::replay(&live, &*stored.store, PATIENCE, mark);
+        // Counted once every load issued has ended.
+        let settled = recording.settled(SETTLING);
+        let lines = recording.lines();
+        report["replay"] = json!(reads::stats(&lines));
+        report["settled"] = json!(settled);
+        report["late_ms"] = json!(replayed.late_ms);
+        report["divergence"] = json!(replayed.divergence);
+        if !settled {
+            println!("{report}");
+            return Err(
+                "loads were still under way after the replay; its numbers aren't counted".into(),
+            );
+        }
+        if let Some(save) = &args.save {
+            recording.write(BufWriter::new(File::create(save)?))?;
+        }
+        report["read_bytes"] = json!(stored.store.reader().bytes());
+        report["reads"] = json!(stored.store.reader().reads_by_source());
+        println!("{report}");
+        Ok(())
+    }
+
+    /// Asks `stored` for random experts, seeded: `warm` requests untimed, then `timed` that are; prints how the timed ones went, with
+    /// the bytes and reads of each copy over them.
+    fn asked_at_random(
+        stored: &glm5_flash::Stored,
+        (seed, warm, timed): (u64, usize, usize),
+    ) -> Result<(), Box<dyn Error>> {
+        let per_token = stored.per_token;
+        let disks = stored.store.reader();
+        let mut held: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+        for (layer, experts) in stored.catalog.layers() {
+            for expert in 0..u16::try_from(experts.count())? {
+                if disks.has(ExpertKey { layer, expert }) {
+                    held.entry(layer).or_default().push(expert);
+                }
+            }
+        }
+        let mut draws = Draws::new(seed);
+        let kept = |key| stored.store.is_reserved(key);
+        reads::random(&*stored.store, kept, &held, per_token, &mut draws, warm)?;
+        let (bytes, read) = (disks.bytes(), disks.reads_by_source());
+        let random = reads::random(&*stored.store, kept, &held, per_token, &mut draws, timed)?;
+        let bytes: Vec<u64> = (disks.bytes().iter().zip(&bytes))
+            .map(|(now, then)| now - then)
+            .collect();
+        let reads: Vec<_> = (disks.reads_by_source().iter().zip(&read))
+            .map(|(now, then)| {
+                json!({
+                    "straight": now.straight - then.straight,
+                    "buffer": now.buffer - then.buffer,
+                    "buffered": now.buffered - then.buffered,
+                    "asked": now.asked - then.asked,
+                    "read": now.read - then.read,
+                })
+            })
+            .collect();
+        #[expect(clippy::cast_precision_loss, reason = "bytes a second")]
+        let per_second = bytes.iter().sum::<u64>() as f64 / random.seconds;
+        let report = json!({
+            "seed": seed, "warm": warm, "per_token": per_token, "random": random,
+            "bytes_per_s": per_second, "read_bytes": bytes, "reads": reads,
+        });
+        println!("{report}");
+        Ok(())
+    }
+}

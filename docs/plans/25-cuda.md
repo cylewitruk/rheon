@@ -73,7 +73,8 @@ On a GPU with memory of its own there are three places for an expert: device mem
   staging are separate amounts. Placement and pool sizes read them; nothing assumes one or the other.
 - **Reads from disk.** Today `rheon-experts-ssd` reads through the system's cache off macOS (`skip_cache` does nothing there). Linux's
   `O_DIRECT` needs the file offset, the length and the destination aligned to the file's requirements, and a shard's offsets, a
-  slice's length and a short tail can each break that: read the aligned range around them, or fall back to buffered reads. Tests: a
+  slice's length and a short tail can each break that: read the aligned range around them, or fall back to buffered reads ([plan
+  32](32-aligned-reads.md) builds this). Tests: a
   sliced expert and a short tail. Reads straight from storage to the GPU (GPUDirect Storage) are measured against staged reads on the
   same host, with the bytes physically read.
 - **Copies.** Copies to the device can run on a stream of their own, beside the compute stream; a trace shows whether they overlap.

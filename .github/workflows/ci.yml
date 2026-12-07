@@ -60,3 +60,23 @@ jobs:
         with:
           tool: cargo-hack
       - run: cargo hack clippy --workspace --each-feature --exclude-all-features --all-targets -- -D warnings
+
+  # Reading experts past the cache on Linux: direct reads on the runner's own file system, which takes them.
+  linux-reads:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: warn
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest
+      - run: cargo clippy -p rheon-experts-ssd --all-targets -- -D warnings
+      # musl's binding of `statx` lacks the read-specific alignment.
+      - run: rustup target add x86_64-unknown-linux-musl && cargo check -p rheon-experts-ssd --target x86_64-unknown-linux-musl
+      - run: cargo nextest run -p rheon-experts-ssd --no-fail-fast
+        env:
+          RHEON_DIRECT_READS: "1"
+          TMPDIR: ${{ runner.temp }}

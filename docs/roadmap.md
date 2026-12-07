@@ -29,7 +29,7 @@ order here, and nothing in the design. So:
 | 3 | **[Smallest expert parallelism](plans/03-expert-parallel.md):** two unequal hosts, one link, explicit ownership | Built on two hosts, the small channel without copies. Missing: the placement from a file, memory budgets | |
 | 4 | **[Turns, shared prefixes and forks](plans/04-turns-and-prefixes.md)** | In part: checkpoints and forks in memory; one branch with saved points. Missing: named branches, forks in the engine, budgets for points | 11, 28 |
 | 5 | **[One routed layer, from router to result](plans/05-routed-layer.md)** | In part: launches, experts found on the GPU, rows in place. Missing: the rest of the microseconds, going on before a route is known | 22, 23, 26, 27 |
-| 6 | **[Loading experts](plans/06-loading-experts.md):** reads, cache rules, read-ahead, more disks | In part: most of it is built and measured | 8, 9, 10, 12, 13, 14 |
+| 6 | **[Loading experts](plans/06-loading-experts.md):** reads, cache rules, read-ahead, more disks | In part: most of it is built and measured; [aligned reads and contiguous copies](plans/32-aligned-reads.md) built and measured | 8, 9, 10, 12, 13, 14 |
 | 7 | **[Guessing ahead, one conversation](plans/07-guessing-ahead.md)** | In part: the model's own guesses for GLM-5 and Qwen4, checked in the step; GLM-5's decision on the device is built and measured. Missing: enabling that decision in the plain scheduler; copying from the prompt | 2, 3, 4, 24, 25 |
 | 8 | **[Prompt windows](plans/08-prompt-windows.md):** chunks together so a layer's experts are read once; prompt chunks computed fast, each row as if decoded alone | In part: Native Metal reads a chunk's rows together. Missing: windows across chunks, so a layer's experts are read once for several | |
 | 9 | **[Helpers](plans/09-helpers.md):** small batches whose members come and go | Not started | 16, 29 |
@@ -65,7 +65,7 @@ What the design leaves room for, with no plan yet:
 | Engine | A typestate builder; plans reused per shape; observability and captures; Python bindings; a dynamic-dispatch adapter (text to text and serving are plans 29 and 30) |
 | Numbers | (A Portable profile, its portability probes and a versioned arithmetic contract are step 0's.) Qualifying Native at real sizes, on compressed weights and over long runs; comparing picked blocks directly with the authors' code |
 | Backends | Kernels compiled ahead of time (`.metallib`, PTX); waits on the device; a fused shared expert; byte fixtures on other GPU generations; `f16` scales; Replay's prompt-chunk recipes |
-| Experts | More cache rules and predictors; hints from the routing rank to every rank; mapped files against direct reads, measured; a locked slot pool; bypassing the file cache off macOS; repacked records; GGUF and NVFP4 formats |
+| Experts | More cache rules and predictors; hints from the routing rank to every rank; mapped files against direct reads, measured; a locked slot pool; GGUF and NVFP4 formats |
 | Several hosts | (A `Topology` and placement read from a file are step 3's; placement from measured rates is step 11's.) Data, pipeline and tensor parallelism; a rank that routes and serves; a group-wide failure domain; a TCP transport; a remote expert tier |
 | Caches | Paged, compressed and spilled caches |
 | Toolchain | A minimum Rust version policy |

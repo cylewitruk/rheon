@@ -15,7 +15,15 @@
 //!
 //! [`Batch::retain`]: crate::Batch::retain
 
-use std::sync::Arc;
+use std::{
+    cell::Cell,
+    marker::PhantomData,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
 
 use crate::{
     Backend, Completion as _, DType, DeviceBuffer, Error, Result, Routing, Signal as _, TensorDesc,
@@ -254,6 +262,7 @@ impl<B: Backend> Slot<B> {
             key: assignment.key,
             loaded: assignment.loaded.clone(),
             slot: Arc::clone(slot),
+            tag: None,
         })
     }
 }
@@ -281,6 +290,11 @@ impl<B: Backend> Fill<B> {
         Arc::strong_count(&self.slot) > 2
     }
 
+    /// A lease on the slot it fills, which waits for this load.
+    pub fn lease(&self) -> Result<Lease<B>> {
+        Slot::lease(&self.slot)
+    }
+
     /// Write access to the slot's memory, valid while the fill lives.
     pub const fn writer(&self) -> &<B::Buffer as DeviceBuffer>::Writer {
         &self.writer
@@ -306,6 +320,7 @@ pub struct Lease<B: Backend> {
     key: ExpertKey,
     loaded: B::Completion,
     slot: Arc<Slot<B>>,
+    tag: Option<Arc<LeaseTag>>,
 }
 
 impl<B: Backend> Clone for Lease<B> {
@@ -314,6 +329,7 @@ impl<B: Backend> Clone for Lease<B> {
             key: self.key,
             loaded: self.loaded.clone(),
             slot: Arc::clone(&self.slot),
+            tag: self.tag.clone(),
         }
     }
 }
@@ -329,10 +345,104 @@ impl<B: Backend> Lease<B> {
         &self.loaded
     }
 
+    /// The same lease, carrying `tag`: the moment it and its clones are all dropped is noted.
+    #[must_use]
+    pub fn tagged(mut self, tag: Arc<LeaseTag>) -> Self {
+        self.tag = Some(tag);
+        self
+    }
+
+    /// Its tag, if it carries one.
+    pub fn tag(&self) -> Option<u64> {
+        self.tag.as_ref().map(|tag| tag.tag)
+    }
+
     /// The expert's weights, read-only and borrowed from the lease. Valid once [`loaded`](Self::loaded)
     /// succeeds.
     pub fn buffer(&self) -> &B::Buffer {
         &self.slot.buffer
+    }
+}
+
+/// Moments at which tagged leases were let go of: each tag, and when.
+pub type Released = Arc<Mutex<Vec<(u64, Instant)>>>;
+
+/// Recording only: a lease's tag. When the last lease that carries it, and their clones, are dropped, the moment is noted in its sink:
+/// a guesser letting go of a guess, or a backend's batch letting go of what it read.
+#[derive(Debug)]
+pub struct LeaseTag {
+    tag: u64,
+    released: Released,
+}
+
+impl LeaseTag {
+    /// Tag `tag`, noted in `released` when let go of.
+    pub const fn new(tag: u64, released: Released) -> Self {
+        Self { tag, released }
+    }
+}
+
+impl Drop for LeaseTag {
+    fn drop(&mut self) {
+        let now = Instant::now();
+        (self.released.lock().unwrap_or_else(PoisonError::into_inner)).push((self.tag, now));
+    }
+}
+
+static SCOPES: AtomicU64 = AtomicU64::new(1);
+
+/// A thread's request scope: whether it is in one and whether its caller retries, its id once a call asks for one, and how many calls
+/// it has made in it.
+type Scope = (Option<bool>, u64, u32);
+
+thread_local! {
+    static SCOPE: Cell<Scope> = const { Cell::new((None, 0, 0)) };
+}
+
+/// Recording only: a request that its caller may try again. A store's calls on this thread while it lives are one request's attempts.
+/// Opened by a caller that retries; a call outside any scope is a request of its own. A scope stays on its thread:
+///
+/// ```compile_fail
+/// fn elsewhere<T: Send>(_: T) {}
+/// elsewhere(rheon_core::RequestScope::open(true));
+/// ```
+#[derive(Debug)]
+#[must_use = "a scope ends when it is dropped"]
+pub struct RequestScope {
+    outer: Scope,
+    /// A scope belongs to the thread that opened it: dropped elsewhere, it would restore another thread's scope.
+    _thread: PhantomData<*const ()>,
+}
+
+impl RequestScope {
+    /// Opens a scope on this thread, until the value is dropped, for a caller that `retries` a call that finds no room, or doesn't.
+    /// Its id is drawn only when a store that records asks for it.
+    pub fn open(retries: bool) -> Self {
+        Self {
+            outer: SCOPE.replace((Some(retries), 0, 0)),
+            _thread: PhantomData,
+        }
+    }
+
+    /// For a store's call: the scope the thread is in, if any, this call's attempt in it, counted from 0, and whether its caller
+    /// retries.
+    pub fn attempt() -> Option<(u64, u32, bool)> {
+        let (retries, id, made) = SCOPE.get();
+        retries.map(|retries| {
+            let id = if id == 0 {
+                SCOPES.fetch_add(1, Ordering::Relaxed)
+            } else {
+                id
+            };
+            SCOPE.set((Some(retries), id, made + 1));
+            (id, made, retries)
+        })
+    }
+}
+
+impl Drop for RequestScope {
+    fn drop(&mut self) {
+        SCOPE.set(self.outer);
     }
 }
 
