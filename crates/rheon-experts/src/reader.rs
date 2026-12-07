@@ -35,6 +35,18 @@ pub trait Reader: Send + Sync {
         to.copy_from_slice(piece);
         Ok(())
     }
+
+    /// The ranges of a slot that `key`'s record is read into, each in pieces: its parts, or ranges joining neighbouring ones.
+    /// Between the parts a run joins, the slot then holds anything.
+    fn runs(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
+        self.parts(key)
+    }
+
+    /// Reads the bytes of run `run` of `key`'s record from byte `at` of it into `to`, as [`read_into`](Self::read_into) does a
+    /// part's. If it fails, `to` holds anything.
+    fn read_run_into(&self, key: ExpertKey, run: usize, at: usize, to: &mut [u8]) -> Result<()> {
+        self.read_into(key, run, at, to)
+    }
 }
 
 /// Reads experts' tensors from a checkpoint, as a catalog names them.

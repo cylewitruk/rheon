@@ -30,12 +30,12 @@ impl<B: Backend> Resident<B> {
     ) -> Result<Self> {
         let mut loaded = BTreeMap::new();
         for (index, key) in (0..).zip(experts) {
-            let parts = reader.parts(key)?;
-            let size = parts.iter().map(|part| part.end).max().unwrap_or(0);
+            let runs = reader.runs(key)?;
+            let size = runs.iter().map(|run| run.end).max().unwrap_or(0);
             let desc = TensorDesc::new(DType::U8, [size]);
             let mut slot = Slot::new(backend, index, &desc)?;
             let load = Slot::assign(&mut slot, key, backend)?;
-            fill(reader, &load, &parts)?;
+            fill(reader, &load, &runs)?;
             load.finish(Ok(()));
             if loaded.insert(key, slot).is_some() {
                 return Err(Error::InvalidConfig(format!("{key:?} twice")));

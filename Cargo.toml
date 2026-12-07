@@ -54,6 +54,8 @@ objc2-foundation = { version = "0.3.2", default-features = false }
 objc2-metal = { version = "0.3.2", default-features = false }
 serde = { version = "1", default-features = false }
 serde_json = "1.0.154"
+safetensors = "0.8"
+sha2 = "0.10"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

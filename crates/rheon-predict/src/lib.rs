@@ -197,7 +197,10 @@ impl<B: Backend> Pinned<B> {
 
 /// Guesses later layers' experts of a rank, on a thread of its own, and asks its store for them.
 pub struct Lookahead<B: Backend, S> {
-    saw: Mutex<mpsc::Sender<Heard>>,
+    /// To the guesser's thread; none once it is let go of.
+    saw: Mutex<Option<mpsc::Sender<Heard>>>,
+    /// The guesser's thread, joined when the guesser is dropped, so that nothing it asks the store comes after.
+    thread: Option<thread::JoinHandle<()>>,
     held: Arc<Held<B>>,
     store: Arc<S>,
     far: Far,
@@ -251,7 +254,7 @@ where
             far.per_row,
             far.measure,
         );
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("guess experts".into())
             .spawn(move || {
                 let (mut measured, mut accuracy) = (Measured::default(), Accuracy::new());
@@ -302,7 +305,8 @@ where
             })
             .map_err(|e| Error::Backend(e.to_string()))?;
         Ok(Self {
-            saw: Mutex::new(saw),
+            saw: Mutex::new(Some(saw)),
+            thread: Some(thread),
             held,
             store,
             far,
@@ -317,8 +321,9 @@ where
         }
         let (to, from) = mpsc::channel();
         let sender = self.saw.lock().unwrap_or_else(PoisonError::into_inner);
-        let sent = sender.send(Heard::Read(to));
+        let sent = sender.as_ref().map(|sender| sender.send(Heard::Read(to)));
         drop(sender);
+        let sent = sent.unwrap_or(Ok(()));
         sent.ok()
             .and_then(|()| from.recv().ok())
             .unwrap_or_default()
@@ -518,7 +523,7 @@ where
         };
         let sender = self.saw.lock().unwrap_or_else(PoisonError::into_inner);
         // Without the thread there are no guesses.
-        drop(sender.send(Heard::Saw(saw)));
+        drop(sender.as_ref().map(|sender| sender.send(Heard::Saw(saw))));
     }
 
     fn picked(&self, layer: u16, route: &Routing) {
@@ -531,7 +536,21 @@ where
             .step_of(layer);
         let rows = route.rows.iter().map(|row| row.ids.clone()).collect();
         let sender = self.saw.lock().unwrap_or_else(PoisonError::into_inner);
-        drop(sender.send(Heard::Picked { layer, step, rows }));
+        drop(
+            sender
+                .as_ref()
+                .map(|sender| sender.send(Heard::Picked { layer, step, rows })),
+        );
+    }
+}
+
+impl<B: Backend, S> Drop for Lookahead<B, S> {
+    /// Lets go of the guesser's thread and waits for it: it ends once it has dealt with what it heard.
+    fn drop(&mut self) {
+        drop((self.saw.get_mut().unwrap_or_else(PoisonError::into_inner)).take());
+        if let Some(thread) = self.thread.take() {
+            drop(thread.join());
+        }
     }
 }
 

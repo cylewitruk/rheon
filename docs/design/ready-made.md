@@ -172,7 +172,7 @@ With greedy picks, and for widths and arithmetic that are proven, a guess change
 | **Saved conversations** | Points in memory, which a read goes back to. On disk: not built (`Persist` has no implementation) |
 | **Weight encoding** | Unquantized; MLX's affine at 1, 2, 4 or 8 bits, groups of 32, 64 or 128, set per matrix. 3, 5 and 6 bits, GGUF's, GPTQ, NVFP4: not built. One's own `QuantFormat` |
 | **Files** | Safetensors, read or memory-mapped. GGUF: not built. One's own |
-| **Expert storage** | `Resident` (all loaded); `OnDemand` (slots for some, read when asked, or ahead by guesses, by threads); `Hosted` (a budget of records in host memory, between device and disk); `Disks` (reads from the checkpoint's files, past the system's cache on macOS, over several copies). One's own `ExpertStore` |
+| **Expert storage** | `Resident` (all loaded); `OnDemand` (slots for some, read when asked, or ahead by guesses, by threads); `Hosted` (a budget of records in host memory, between device and disk); `Disks` (reads from the sources added to it, safetensors folders or contiguous copies, past the system's cache on macOS and as whole blocks on Apple silicon). One's own `ExpertStore` |
 | **Expert keep rule** | `Recent` (least recent goes), `Faded` (least used, uses fade), `Popular` (a group used most). One's own `Keep` |
 | **Expert predictor** | None; `Lookahead` (later layers' experts from their routers, on an earlier layer's rows) |
 | **Several hosts** | One; experts on the ranks a `Placement` gives (`ExpertParallel`). Splitting conversations or layers: not built |

@@ -40,7 +40,10 @@ pub use drive::{Draft, Drive, Scoring};
 pub use dtype::DType;
 pub use engine::{EngineApi, TokenId, token_ids};
 pub use error::{Error, Result};
-pub use experts::{ExpertKey, ExpertStore, Fill, Guesses, Lease, Priority, Slot, SlotStatus};
+pub use experts::{
+    ExpertKey, ExpertStore, Fill, Guesses, Lease, LeaseTag, Priority, Released, RequestScope, Slot,
+    SlotStatus,
+};
 pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing};
 pub use pins::{Landed, Pins};
 pub use quant::{Dense, DenseLayout, DenseMatrix, HostMatrix, Layout, QuantFormat};

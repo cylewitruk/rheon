@@ -2,143 +2,32 @@
 
 #![cfg(unix)]
 
-use std::{
-    assert_matches,
-    collections::{BTreeMap, HashMap},
-    fs,
-    path::{Path, PathBuf},
-    process, slice,
-    sync::Arc,
-};
+use std::{assert_matches, collections::BTreeMap, fs, sync::Arc};
 
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    Activations, Completion as _, DType, Dense, Error, Expert, ExpertCatalog, ExpertKey,
-    ExpertStore as _, Priority, Set, TensorDesc, TensorSource, TensorView,
+    Activations, Completion as _, DType, Dense, Error, Expert, ExpertCatalog, ExpertStore as _,
+    Priority, Set, TensorDesc, TensorView,
 };
 use rheon_experts::{OnDemand, Reader as _, Stacked, Stacks};
-use rheon_experts_ssd::Disks;
+use rheon_experts_ssd::{
+    Contiguous, Disks, Safetensors,
+    contiguous::{self, Writing},
+};
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors};
 use rheon_weights_safetensors::write;
 
-/// Two matrices: two rows of three bytes, and one of four.
-struct Two;
+mod common;
 
-impl Expert for Two {
-    type Params = ();
-
-    fn shapes((): &()) -> Vec<[usize; 2]> {
-        vec![[2, 3], [1, 4]]
-    }
-
-    fn activations((): &()) -> Activations {
-        Activations {
-            dtype: DType::U8,
-            width: 3,
-        }
-    }
-}
-
-type Experts = Set<Two, Dense, ()>;
-
-const SHAPES: [[usize; 2]; 2] = [[2, 3], [1, 4]];
-
-/// Expert `expert`'s tensor `matrix` ("a" or "b"), its shape and bytes.
-fn tensor(expert: u8, matrix: usize) -> (String, TensorDesc, Vec<u8>) {
-    let name = format!("e{expert}{}.weight", ["a", "b"][matrix]);
-    let shape = SHAPES[matrix];
-    let bytes =
-        (0..shape[0] * shape[1]).map(|i| expert * 32 + u8::try_from(matrix * 16 + i).unwrap());
-    (name, TensorDesc::new(DType::U8, shape), bytes.collect())
-}
-
-/// Tensors in memory.
-struct Source(HashMap<String, (TensorDesc, Vec<u8>)>);
-
-impl TensorSource for Source {
-    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-        let (desc, bytes) = self.0.get(name)?;
-        TensorView::new(desc.clone(), bytes).ok()
-    }
-}
-
-/// Three experts of layer 0, all of whose tensors are known.
-fn catalog() -> Arc<ExpertCatalog<Experts>> {
-    let all = (0..3).flat_map(|e| (0..2).map(move |m| tensor(e, m)));
-    let source = Source(
-        all.map(|(name, desc, bytes)| (name, (desc, bytes)))
-            .collect(),
-    );
-    let names: Vec<Vec<String>> = (0..3)
-        .map(|e| vec![format!("e{e}a"), format!("e{e}b")])
-        .collect();
-    let mut catalog = ExpertCatalog::default();
-    catalog.add(&Dense, &source, 0, (), &names).unwrap();
-    Arc::new(catalog)
-}
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("rheon-ssd-{name}-{}", process::id()));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    /// A file of `tensors`, each of an expert and a matrix, with `desc` in place of a tensor's own if given.
-    fn put(&self, file: &str, tensors: &[(u8, usize, Option<TensorDesc>)]) {
-        let tensors: Vec<_> = (tensors.iter())
-            .map(|&(e, m, ref desc)| {
-                let (name, own, bytes) = tensor(e, m);
-                (name, desc.clone().unwrap_or(own), bytes)
-            })
-            .collect();
-        let views = (tensors.iter()).map(|(name, desc, bytes)| {
-            (name.as_str(), TensorView::new(desc.clone(), bytes).unwrap())
-        });
-        fs::write(self.0.join(file), write(views, &BTreeMap::new()).unwrap()).unwrap();
-    }
-
-    /// Experts 0 and 1 over two files, without expert 2.
-    fn checkpoint(name: &str) -> Self {
-        let dir = Self::new(name);
-        dir.put("a.safetensors", &[(0, 0, None), (0, 1, None), (1, 0, None)]);
-        dir.put("b.safetensors", &[(1, 1, None)]);
-        dir
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.0));
-    }
-}
-
-const fn key(expert: u16) -> ExpertKey {
-    ExpertKey { layer: 0, expert }
-}
-
-/// Expert `expert`'s record.
-fn record(catalog: &ExpertCatalog<Experts>, expert: u8) -> Vec<u8> {
-    let [a, b] = [0, 1].map(|m| tensor(expert, m).2);
-    catalog
-        .layout(key(expert.into()))
-        .unwrap()
-        .pack([&a[..], &b[..]])
-        .unwrap()
-}
+use common::{SHAPES, Source, TempDir, catalog, key, record, tensor};
 
 #[test]
 fn disks_read_what_the_checkpoint_holds() {
     let dir = TempDir::checkpoint("holds");
     let catalog = catalog();
-    let disks = Disks::open(Arc::clone(&catalog), dir.path(), &[]).unwrap();
+    let disks = Disks::new(Arc::clone(&catalog))
+        .with(Safetensors::open(dir.path()).unwrap())
+        .unwrap();
     assert_eq!([0, 1, 2].map(|e| disks.has(key(e))), [true, true, false]);
     assert_matches!(disks.parts(key(2)), Err(Error::InvalidConfig(_)));
     assert_eq!(*disks.read(key(1), 1).unwrap(), tensor(1, 1).2);
@@ -159,7 +48,9 @@ fn disks_read_what_the_checkpoint_holds() {
         let store = OnDemand::new(
             Arc::new(Backend::new()),
             2,
-            Disks::open(Arc::clone(&catalog), dir.path(), &[]).unwrap(),
+            Disks::new(Arc::clone(&catalog))
+                .with(Safetensors::open(dir.path()).unwrap())
+                .unwrap(),
         )
         .unwrap()
         .with_pieces(piece)
@@ -181,7 +72,13 @@ fn disks_read_what_the_checkpoint_holds() {
 fn copies_are_read_alike_and_must_match() {
     let (dir, copy) = (TempDir::checkpoint("first"), TempDir::checkpoint("copy"));
     let catalog = catalog();
-    let disks = Disks::open(Arc::clone(&catalog), dir.path(), slice::from_ref(&copy.0)).unwrap();
+    let model = Safetensors::open(dir.path()).unwrap();
+    let mirror = Safetensors::open(copy.path()).unwrap().of(&model).unwrap();
+    let disks = Disks::new(Arc::clone(&catalog))
+        .with(model)
+        .unwrap()
+        .with(mirror)
+        .unwrap();
     // One read at a time goes to the first.
     let read: usize = [(0, 0), (0, 1), (1, 0), (1, 1)]
         .iter()
@@ -192,8 +89,9 @@ fn copies_are_read_alike_and_must_match() {
     let other = TempDir::new("other");
     other.put("a.safetensors", &[(0, 0, None), (0, 1, None), (1, 0, None)]);
     other.put("b.safetensors", &[(2, 1, None)]);
-    let got = Disks::open(Arc::clone(&catalog), dir.path(), slice::from_ref(&other.0));
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("isn't a copy"));
+    let model = Safetensors::open(dir.path()).unwrap();
+    let got = Safetensors::open(other.path()).unwrap().of(&model);
+    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("isn't the one the other names"));
 }
 
 #[test]
@@ -209,13 +107,14 @@ fn tensors_unlike_the_catalog_are_refused() {
         ],
     );
     assert_matches!(
-        Disks::open(Arc::clone(&catalog), turned.path(), &[]),
+        Safetensors::open(turned.path())
+            .and_then(|source| Disks::new(Arc::clone(&catalog)).with(source)),
         Err(Error::Shape(_))
     );
 
     let half = TempDir::new("half");
     half.put("a.safetensors", &[(0, 0, None)]);
-    let got = Disks::open(catalog, half.path(), &[]);
+    let got = Safetensors::open(half.path()).and_then(|source| Disks::new(catalog).with(source));
     assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("only some"));
 }
 
@@ -249,7 +148,9 @@ fn stacked_experts_are_read_from_their_slices() {
         .map(|(name, desc, bytes)| (name.as_str(), TensorView::new(desc.clone(), bytes).unwrap()));
     let file = write(views, &BTreeMap::new()).unwrap();
     fs::write(dir.path().join("s.safetensors"), file).unwrap();
-    let disks = Disks::open_stacked(Arc::clone(&catalog), dir.path(), &[], &stacks).unwrap();
+    let disks = Disks::new(Arc::clone(&catalog))
+        .with(Safetensors::open(dir.path()).unwrap().stacked(&stacks))
+        .unwrap();
     for e in [0, 2] {
         for m in 0..2 {
             assert_eq!(*disks.read(key(e.into()), m).unwrap(), tensor(e, m).2);
@@ -264,7 +165,9 @@ fn stacked_experts_are_read_from_their_slices() {
         Err(Error::Shape(_))
     );
     // Without the stacks, no expert is there.
-    let plain = Disks::open(Arc::clone(&catalog), dir.path(), &[]).unwrap();
+    let plain = Disks::new(Arc::clone(&catalog))
+        .with(Safetensors::open(dir.path()).unwrap())
+        .unwrap();
     assert!(!plain.has(key(0)));
 
     let store = OnDemand::new(Arc::new(Backend::new()), 2, disks)
@@ -366,7 +269,9 @@ fn a_stack_quantized_unlike_the_default_keeps_its_own_bits() {
         write(views, &BTreeMap::new()).unwrap(),
     )
     .unwrap();
-    let disks = Disks::open_stacked(Arc::new(catalog), dir.path(), &[], &stacks).unwrap();
+    let disks = Disks::new(Arc::new(catalog))
+        .with(Safetensors::open(dir.path()).unwrap().stacked(&stacks))
+        .unwrap();
     for part in 0..3 {
         assert_eq!(*disks.read(key(2), part).unwrap(), slice(part, 2), "{part}");
         assert_eq!(
@@ -375,4 +280,76 @@ fn a_stack_quantized_unlike_the_default_keeps_its_own_bits() {
             "{part}"
         );
     }
+}
+
+#[test]
+fn a_store_reads_whole_records_from_a_contiguous_copy_in_pieces_cut_from_runs() {
+    let source = TempDir::checkpoint("store-whole");
+    let catalog = catalog();
+    let beside = TempDir::new("store-whole-copy");
+    let copy = beside.path().join("copy");
+    contiguous::write(
+        &catalog,
+        source.path(),
+        &Stacks::default(),
+        &copy,
+        &Writing::default(),
+    )
+    .unwrap();
+    for (copy_alone, whole) in [(false, true), (true, true), (false, false)] {
+        let model = Safetensors::open(source.path()).unwrap();
+        let contiguous = Contiguous::open(&copy).unwrap().of(&model).unwrap();
+        let mut disks = Disks::new(Arc::clone(&catalog));
+        if !copy_alone {
+            disks = disks.with(model).unwrap();
+        }
+        let disks = disks.with(contiguous).unwrap().whole_records(whole);
+        let parts: Vec<_> = [0, 1].map(|e| disks.parts(key(e)).unwrap()).into();
+        let store = OnDemand::new(Arc::new(Backend::new()), 2, disks)
+            .unwrap()
+            .with_pieces(3)
+            .with_workers(2)
+            .unwrap();
+        let leases = store.request(0, &[0, 1], Priority::Demand).unwrap();
+        for ((lease, expert), parts) in leases.iter().zip([0, 1]).zip(&parts) {
+            lease.loaded().wait_host().unwrap();
+            let (bytes, record) = (lease.buffer().to_bytes(), record(&catalog, expert));
+            for range in parts {
+                assert_eq!(
+                    bytes[range.clone()],
+                    record[range.clone()],
+                    "{copy_alone} {whole}"
+                );
+            }
+        }
+        let bytes = store.reader().bytes();
+        // Only the copy, if the checkpoint isn't added.
+        assert_eq!(bytes.len(), if copy_alone { 1 } else { 2 }, "{bytes:?}");
+        assert!(bytes.iter().sum::<u64>() > 0);
+    }
+}
+
+#[test]
+fn a_load_whose_read_fails_fails_alone() {
+    let dir = TempDir::checkpoint("store-failed");
+    let catalog = catalog();
+    let disks = Disks::new(Arc::clone(&catalog))
+        .with(Safetensors::open(dir.path()).unwrap())
+        .unwrap();
+    // Expert 1's second tensor is the only one in the second file, gone after open.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("b.safetensors"))
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    let store = OnDemand::new(Arc::new(Backend::new()), 2, disks)
+        .unwrap()
+        .with_pieces(3)
+        .with_workers(2)
+        .unwrap();
+    let leases = store.request(0, &[0, 1], Priority::Demand).unwrap();
+    leases[0].loaded().wait_host().unwrap();
+    assert_eq!(leases[0].buffer().to_bytes(), record(&catalog, 0));
+    assert!(leases[1].loaded().wait_host().is_err());
 }

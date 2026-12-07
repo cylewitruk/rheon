@@ -4,11 +4,12 @@ use std::{
     assert_matches,
     collections::BTreeMap,
     fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
 use rheon_core::{DType, Error, TensorDesc, TensorView};
-use rheon_weights_safetensors::{Checkpoint, Places, Safetensors, write};
+use rheon_weights_safetensors::{Checkpoint, Laid, Places, Safetensors, Streaming, header, write};
 
 /// A file with `header` (JSON) and `data`, framed as safetensors.
 fn raw(header: &str, data: &[u8]) -> Vec<u8> {
@@ -407,4 +408,133 @@ fn tensors_of_other_types_are_kept_as_their_bytes() {
     );
     let checkpoint = rheon_weights_safetensors::Checkpoint::read(&dir.0).unwrap();
     assert_eq!(checkpoint.raw("a").unwrap().bytes, &data[..16]);
+}
+
+fn laid(name: &str, range: std::ops::Range<u64>) -> Laid {
+    let len = usize::try_from(range.end - range.start).unwrap();
+    Laid::new(name, &TensorDesc::new(DType::U8, [len]), range)
+}
+
+#[test]
+fn a_streamed_file_is_read_back_with_its_data_aligned() {
+    let tensors = [laid("a", 0..3), laid("b", 3..8)];
+    let mut file = Streaming::new(Vec::new(), &tensors, &BTreeMap::new(), 4096).unwrap();
+    file.write(&[1, 2, 3]).unwrap();
+    file.write(&[4, 5, 6, 7, 8]).unwrap();
+    let bytes = file.finish().unwrap();
+    assert_eq!(bytes.len(), 4096 + 8);
+    let read = Safetensors::parse(bytes).unwrap();
+    assert_eq!(read.get("b").unwrap().bytes(), [4, 5, 6, 7, 8]);
+}
+
+#[test]
+fn laid_out_tensors_with_gaps_or_out_of_order_are_refused() {
+    let none = BTreeMap::new();
+    assert_matches!(
+        header([laid("a", 1..3)], &none, 8),
+        Err(Error::InvalidConfig(_))
+    );
+    assert_matches!(
+        header([laid("a", 0..3), laid("b", 4..5)], &none, 8),
+        Err(Error::InvalidConfig(_))
+    );
+    assert_matches!(
+        header([laid("a", 0..3), laid("a", 3..5)], &none, 8),
+        Err(Error::InvalidConfig(_))
+    );
+    assert_matches!(
+        header([laid("a", 0..3)], &none, 12),
+        Err(Error::InvalidConfig(_))
+    );
+}
+
+#[test]
+fn a_header_padded_past_the_formats_limit_is_refused_before_it_is_made() {
+    let got = header([laid("a", 0..3)], &BTreeMap::new(), 1 << 40);
+    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("more than the format's"));
+}
+
+/// A writer that fails once it has taken `room` bytes, after taking part of the write that doesn't fit.
+struct Full {
+    room: usize,
+    taken: Vec<u8>,
+}
+
+impl Write for Full {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let fits = bytes.len().min(self.room - self.taken.len());
+        if fits == 0 {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        self.taken.extend_from_slice(&bytes[..fits]);
+        Ok(fits)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_stream_whose_write_failed_takes_no_more_and_never_finishes() {
+    let tensors = [laid("a", 0..8)];
+    // Room for the header and half the data.
+    let room = header(tensors.iter().cloned(), &BTreeMap::new(), 8)
+        .unwrap()
+        .len()
+        + 4;
+    let full = Full {
+        room,
+        taken: Vec::new(),
+    };
+    let mut file = Streaming::new(full, &tensors, &BTreeMap::new(), 8).unwrap();
+    assert!(file.write(&[1; 8]).is_err());
+    assert!(file.write(&[1; 4]).is_err());
+    assert!(file.finish().is_err());
+}
+
+#[test]
+fn a_tensor_of_a_type_rheon_has_no_dtype_for_is_written_as_the_format_names_it() {
+    let tensors = [Laid {
+        name: "steps".into(),
+        dtype: "I64".into(),
+        shape: vec![2],
+        range: 0..16,
+    }];
+    let metadata = BTreeMap::from([("format".to_owned(), "mlx".to_owned())]);
+    let mut file = Streaming::new(Vec::new(), &tensors, &metadata, 8).unwrap();
+    let payload: Vec<u8> = (0..16).collect();
+    file.write(&payload).unwrap();
+    let dir = TempDir::new("raw-laid");
+    dir.put("a.safetensors", &file.finish().unwrap());
+    let places = Places::read(&dir.0).unwrap();
+    let raw = places.raw("steps").unwrap();
+    assert_eq!((raw.dtype, raw.shape), ("I64", &[2][..]));
+    assert_eq!(places.metadata(0), Some(&metadata));
+    let read = Safetensors::parse(fs::read(dir.0.join("a.safetensors")).unwrap()).unwrap();
+    assert_eq!(read.raw("steps").unwrap().bytes, &payload[..]);
+    // Bytes that don't match the type and shape, or a type the format doesn't size, are refused.
+    let wrong = Laid {
+        range: 0..12,
+        ..tensors[0].clone()
+    };
+    assert_matches!(header([wrong], &BTreeMap::new(), 8), Err(Error::Shape(_)));
+    let unknown = Laid {
+        dtype: "Q4".into(),
+        ..tensors[0].clone()
+    };
+    assert_matches!(
+        header([unknown], &BTreeMap::new(), 8),
+        Err(Error::InvalidConfig(_))
+    );
+    // A dimension of none is no bytes, however large the others, of a raw type or a known one.
+    for dtype in ["I64", "U8"] {
+        let empty = Laid {
+            name: "none".into(),
+            dtype: dtype.into(),
+            shape: vec![usize::MAX, 0],
+            range: 0..0,
+        };
+        header([empty], &BTreeMap::new(), 8).unwrap();
+    }
 }

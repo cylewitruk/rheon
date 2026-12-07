@@ -3,12 +3,13 @@
 //!
 //! ```text
 //! qwen4 --role alone|lead|helper --model DIR [--experts DIR] --tokens IDS.json --new 128 [--settings HOST.toml] [--set path=value]...
+//! qwen4 --role migrate|verify --model DIR [--experts DIR] --to DEST [--checksums true] [--threads N] [--set migrate.KEY=VALUE]... [--settings HOST.toml]
 //! ```
 //!
 //! `--experts` reads the routed experts quantized from a folder that `qwen4-quantize` wrote; `--warm true` reads the prompt's first
 //! token before the timed run.
 //!
-//! The tuning is built in; `--settings` adds a host's (its `store.gib`, its `store.copies`), and each `--set` changes one setting.
+//! The tuning is built in; `--settings` adds a host's (its `store.gib`, its `store.sources`), and each `--set` changes one setting.
 //! Two hosts meet as JACCL's environment says (`JACCL_RANK`, `JACCL_IBV_DEVICES`, `JACCL_COORDINATOR`). Metal, so macOS.
 
 #[cfg(target_os = "macos")]

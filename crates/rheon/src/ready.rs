@@ -333,9 +333,29 @@ where
     for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
     Q: Queue<B>,
 {
+    decode_marked(engine, tokens, new, chooser, || {})
+}
+
+/// The same, calling `decoding` once the prompt is read: to mark where decoding starts.
+pub fn decode_marked<B, A, P, Q>(
+    engine: &mut Engine<B, A, P, Q, (), impl ChoosingOn<B>>,
+    tokens: &[u32],
+    new: usize,
+    chooser: &Chooser,
+    decoding: impl FnOnce(),
+) -> Result<Decoded>
+where
+    B: Backend + BestTokens + ReadBack,
+    A: Drive<B>,
+    <A::State as SequenceState>::Checkpoint: Clone,
+    P: Pass<B>,
+    for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
+    Q: Queue<B>,
+{
     let begun = Instant::now();
     let read = TokenEngine::read(engine, tokens, chooser, &Limit::None)?;
     let prompt_s = begun.elapsed().as_secs_f64();
+    decoding();
     // Each call's time, and whether it ran a round (a pick that was held needs none).
     let (mut ids, mut calls, mut checked, mut right) = (Vec::new(), Vec::new(), 0, 0);
     for _ in 0..new {
