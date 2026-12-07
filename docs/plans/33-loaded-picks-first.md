@@ -12,12 +12,22 @@ decode faster with it.
 | The routing rank | The shared expert, placed before `MoeLocal` ([plan 3](03-expert-parallel.md)), and the peers' requests |
 | A serving rank | No expert product: `answer` commits one batch whose products wait for all of its request's leases |
 
-The split can win at most the loaded group's GPU time, and only for requests that have both kinds of pick. For a decoded row that time
-is mostly reading weights. A record is about 14 MB ([plan 20](20-experts-on-the-gpu.md#metals-loading-queue)), and at the memory's
-peak speed that [plan 19](19-metal-launches.md) calculates with, two records take about 0.1 ms: an ideal, not a measurement. Plan 20's synthetic
-chain, with a 2.4 ms sleep for each layer with a miss, took 13 to 17% less time when it started the experts it had; that comparison
-also handled routes on the device, and doesn't separate the two. What the split itself does to two-host decode with real reads is
-unmeasured; the decode it is compared with is ([status](../status.md)).
+The split can win at most the loaded group's GPU time, and only for requests that have both kinds of pick.
+
+**Measured bound.** On the two-host engine with the reference workload (a 283-token prompt, 128 greedy tokens, drafts and guesses on;
+main at `d3c7044`, with [plan 34](34-paletted-scales.md)'s command-buffer times), two diagnostic runs joined each decoded layer's GPU
+work on the routing rank with its store calls and the serving rank's request for it:
+
+- 57% of the routing rank's decoded requests and 41% of the serving rank's had both kinds of pick: about 14 and 10 a token, with a
+  median of 6 and 5 loaded experts, waiting 3.1 and 2.1 ms at the median for the rest.
+- An expert took 28.5 µs of GPU time on the routing host and 58 µs on the serving host, so the loaded group runs in 0.1 to 0.4 ms,
+  well inside the wait.
+- Counting, layer by layer, only the rank the combine waited for (the reply if the combine waited for it, the local experts
+  otherwise), the split could save at most 3.9 ms a token (2.0 on the routing rank, 1.9 on the serving rank), about 4% of 95.5. Half
+  the spread of nine unchanged runs is 1.2 ms. The bound assumes the split's launches and copy cost nothing.
+
+[Paletted scales and biases](34-paletted-scales.md) attack the same waits with more slots, and are estimated to save more, so they
+go first; this plan's bound is measured again on top of their outcome before step 1.
 
 ## The change
 
@@ -64,7 +74,7 @@ the serving loop. It covers decode and prompts alike.
 | ---- | ---- | ---- |
 | 1 | The split test, extending `picks_are_independent` and its CPU counterpart | Splits of whole experts, then put back with `copy_rows`, give each pick's raw bytes of one call, before the combine. Cases: interleaved unlike layouts, where taking out the middle expert joins two runs of alike matrices, or switches the inputs between taken and direct rows; 3, 4 and 5 picks per expert, across the fused kernel's lanes; repeated source rows; dense, stored, rounded and fused weights where each is supported, in `f32` and `bf16`. CPU and Metal; CUDA stays unqualified until it runs on a device. If `Fused` fails on Metal, the plan stops here |
 | 2 | `LoadedFirst`, the setting, and the failure tests | Unit tests: a waiting lease that has already failed, and one that fails later; a failure in the ready group's work; the call's output untouched after a failed load; one failed reply on a serving rank; slots reused afterwards. The compile-fail test. Then a made-up GLM-5 on 2 and 3 emulated ranks with uneven budgets, reading through the store's worker threads: chosen experts loaded beforehand, the misses held until the classification is seen, the groups asserted on each rank, and logits bitwise equal with the setting on and off |
-| 3 | What the marks count | Requests that split, and picks in each group, from the classification. For diagnostic runs, a queue that keeps command-buffer times: each batch's wait indices and GPU intervals against the last load's end, on the same host clock |
+| 3 | What the marks count | Requests that split, and picks in each group, from the classification. For diagnostic runs, [plan 34](34-paletted-scales.md)'s command-buffer times: each batch's wait indices and GPU intervals against the last load's end, on the same host clock |
 | 4 | Measured on two hosts | See below |
 
 ## Measuring
