@@ -54,6 +54,7 @@ Beside the order, more models and backends:
 | [Text in, text out](plans/29-text.md) | Planned: tokenizers, chat formats, reading replies, choosing tokens, stopping |
 | [An OpenAI-compatible server](plans/30-server.md) | Planned, after 29: Chat Completions, Responses and Models, every function-tool choice, then text completions; Anthropic Messages after it |
 | [Agent benchmarks](plans/31-agent-benchmarks.md) | Planned, after 30: public agent benchmarks and trace replay |
+| [Loaded picks first](plans/33-loaded-picks-first.md) | Planned: an experiment, off by default; on in the preset if two hosts decode faster and prompts lose nothing |
 
 ## Not yet planned
 
@@ -108,5 +109,5 @@ Open risks: the effort of Metal kernels for every attention kind, and testing on
 | 31 a lossy cache format; 33 deeper pruning; 34 per layer; 35 mixed bits; 37 fewer experts per token | Planned (13) |
 | 40 training | Planned (14) |
 | 36, 39 | Research |
-| 38 loaded experts first | Not built: answers would depend on timing |
+| 38 preferring a loaded expert when routing | Not built: answers would depend on timing |
 | 32 trimming context | Not rheon's |
