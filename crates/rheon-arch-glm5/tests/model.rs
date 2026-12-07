@@ -3742,6 +3742,7 @@ fn a_row_the_device_leaves_to_the_host_is_chosen_there_and_kept() {
         fresh_reply(prompt, &sampler(1), 4)
     );
     assert_eq!(on.chose(), 4);
+    assert_eq!(engine.device_choices(), [4, 4]);
     // A changed seed at the prompt's point: chosen again from the row read for the host, nothing read again.
     let (read, picks) = choose_reply(&mut engine, prompt, &sampler(2), 4);
     assert_eq!(
@@ -3768,7 +3769,7 @@ fn what_the_device_s_choice_gives_is_checked() {
     for outcome in [
         Outcome::NotNumbers,
         Outcome::NothingLeft,
-        Outcome::Pick(VOCAB as u32),
+        Outcome::Pick(u32::try_from(VOCAB).unwrap()),
     ] {
         let mut engine = choosing_engine(4, &Gives::outcome(outcome));
         assert_matches!(

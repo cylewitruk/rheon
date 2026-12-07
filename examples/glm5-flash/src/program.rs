@@ -4,7 +4,7 @@ use std::{env, error::Error, fs, path::PathBuf, time::Instant};
 
 use rheon::{
     Backend, Drive, Queue, ReadBack, SequenceState,
-    base::BestTokens,
+    base::{BestTokens, ChoosingOn},
     lower::Lower,
     plan::{Pass, Takes},
     ready::{
@@ -132,8 +132,8 @@ pub fn main() -> Result<(), Box<dyn Error>> {
 
 /// Reads `tokens` and decodes `new` more, or until the reply ends; prints the tokens, the prompt's time, the rounds and the model's
 /// guesses checked and right, and the time a token after the first eight rounds that compute, over the tokens they made.
-fn run<B, A, P, Q>(
-    engine: &mut Engine<B, A, P, Q>,
+fn run<B, A, P, Q, C>(
+    engine: &mut Engine<B, A, P, Q, (), C>,
     tokens: &[u32],
     new: usize,
 ) -> Result<(), Box<dyn Error>>
@@ -144,6 +144,7 @@ where
     P: Pass<B>,
     for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
     Q: Queue<B>,
+    C: ChoosingOn<B>,
 {
     let done = ready::decode(engine, tokens, new)?;
     println!(

@@ -12,6 +12,8 @@ drafts = true
 chunk = 512
 # The device picks each row's best token; the host reads ids.
 picks_on_device = true
+# The device chooses sampled and penalized picks: not measured on this model yet, so off.
+choose_on_device = false
 
 [store]
 # Bytes a thread reads before it takes the most urgent piece.

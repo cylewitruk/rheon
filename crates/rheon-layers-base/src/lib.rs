@@ -8,7 +8,10 @@
 mod choose;
 pub mod load;
 
-pub use choose::{Choices, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome};
+pub use choose::{
+    Choices, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome, kernel_chooses,
+    kernel_counts, kernel_settings,
+};
 pub use load::Loader;
 
 use rheon_core::{

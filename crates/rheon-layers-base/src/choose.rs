@@ -5,7 +5,7 @@ use rheon_core::{
     ir::{Block, Bound, Stage},
     lower::{Lower, LowerCx},
 };
-use rheon_sample::Chooser;
+use rheon_sample::{Chooser, Mode, Penalties};
 
 /// A pick to choose: the reply's chooser, the token's position in the conversation, and the reply's distinct ids with how many
 /// times each occurs, for penalties.
@@ -53,6 +53,76 @@ impl Outcome {
             _ => Err(Error::Shape(format!("a choice of status {status}"))),
         }
     }
+}
+
+/// Whether a kernel that keeps at most `most` tokens after top-k chooses with `chooser`: a sampled pick with `top_k` from 1 to
+/// `most`, or a penalized greedy one, without log probabilities; and every setting zero or a normal `f32`, so that none is flushed.
+pub fn kernel_chooses(chooser: &Chooser, most: u32) -> bool {
+    let normal = |x: f32| x == 0.0 || x.is_normal();
+    let Penalties {
+        frequency,
+        presence,
+    } = chooser.penalties;
+    let mode = match chooser.mode {
+        Mode::Greedy => chooser.penalties != Penalties::NONE,
+        Mode::Sampled(sampling) => {
+            sampling.top_k.is_some_and(|k| (1..=most).contains(&k))
+                && sampling.temperature.is_normal()
+                && sampling.temperature > 0.0
+                && normal(sampling.top_p)
+                && normal(sampling.min_p)
+        }
+    };
+    mode && chooser.logprobs.is_none() && normal(frequency) && normal(presence)
+}
+
+/// The settings of a choice of the last of `rows` rows of `width` scores, as a kernel reads them: 32-bit words in order (`width`,
+/// `rows`, `counted`, `sampled`, `top_k`, `frequency`, `presence`, `temperature`, `top_p`, `min_p`, `choice`, then the seed's and
+/// the position's low and high halves).
+pub fn kernel_settings(width: usize, rows: usize, choosing: &Choosing<'_>) -> Result<[u32; 15]> {
+    let word = |n: usize| {
+        u32::try_from(n).map_err(|_| Error::Shape(format!("{n} is too large for a choice")))
+    };
+    let halves = |x: u64| [(x & 0xFFFF_FFFF) as u32, (x >> 32) as u32];
+    let chooser = choosing.chooser;
+    let (sampled, top_k, temperature, top_p, min_p, seed) = match chooser.mode {
+        Mode::Greedy => (0, 0, 1.0_f32, 1.0_f32, 0.0_f32, 0),
+        Mode::Sampled(sampling) => (
+            1,
+            sampling.top_k.unwrap_or(0),
+            sampling.temperature,
+            sampling.top_p,
+            sampling.min_p,
+            sampling.seed,
+        ),
+    };
+    let [seed_low, seed_high] = halves(seed);
+    let [position_low, position_high] = halves(choosing.position);
+    Ok([
+        word(width)?,
+        word(rows)?,
+        word(choosing.counts.len())?,
+        sampled,
+        top_k,
+        chooser.penalties.frequency.to_bits(),
+        chooser.penalties.presence.to_bits(),
+        temperature.to_bits(),
+        top_p.to_bits(),
+        min_p.to_bits(),
+        chooser.choice,
+        seed_low,
+        seed_high,
+        position_low,
+        position_high,
+    ])
+}
+
+/// The counted pairs of `choosing` as a kernel reads them, at least one, so that their buffer isn't empty.
+pub fn kernel_counts(choosing: &Choosing<'_>) -> Vec<u32> {
+    (choosing.counts.iter())
+        .chain(choosing.counts.is_empty().then_some(&(0, 0)))
+        .flat_map(|&(id, count)| [id, count])
+        .collect()
 }
 
 /// Picks chosen on the device, as `rheon_sample::choose_counted` chooses them, without limits or log probabilities.
@@ -140,6 +210,30 @@ impl<B: ChooseTokens> ChoosingOn<B> for OnDevice {
         out: &mut B::Buffer,
     ) -> Result<()> {
         backend.choose_tokens(batch, dtype, width, scores, choosing, out)
+    }
+}
+
+/// Chooses on the device by `C` if there is one, else on the host: a slot chosen when the engine is built.
+impl<B: Backend, C: ChoosingOn<B>> ChoosingOn<B> for Option<C> {
+    fn chooses(&self, backend: &B, chooser: &Chooser, dtype: DType, width: usize) -> bool {
+        self.as_ref()
+            .is_some_and(|on| on.chooses(backend, chooser, dtype, width))
+    }
+
+    fn choose(
+        &self,
+        backend: &B,
+        batch: &mut B::Batch,
+        dtype: DType,
+        width: usize,
+        scores: &B::Buffer,
+        choosing: Choosing<'_>,
+        out: &mut B::Buffer,
+    ) -> Result<()> {
+        match self {
+            Some(on) => on.choose(backend, batch, dtype, width, scores, choosing, out),
+            None => OnHost.choose(backend, batch, dtype, width, scores, choosing, out),
+        }
     }
 }
 

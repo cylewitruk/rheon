@@ -19,6 +19,8 @@ mod affine;
 mod attn;
 #[cfg(feature = "base")]
 mod base;
+#[cfg(feature = "base")]
+mod choose;
 mod device;
 #[cfg(feature = "ffn")]
 mod ffn;

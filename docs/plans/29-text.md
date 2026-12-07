@@ -167,7 +167,11 @@ Step 8. The step chooses its last scored row's pick by the arithmetic above, and
   and keeps until the batch resolves. It takes `rheon-sample`'s `Chooser`, so `layers-base` depends on `rheon-sample`, which depends
   only on `core`. `rheon-sample` gains `choose_counted`, a pick from counts that `choose` and the CPU's implementation both call.
 - **Optional, as a slot.** `Engine<…, C = OnHost>`: `OnHost` chooses nothing on the device and needs nothing of the backend, so
-  existing builders don't change. `OnDevice` lowers `Block::Choose` with `ChooseTokens`. Both are in `layers-base`, beside `Picker`.
+  existing builders don't change. `OnDevice` lowers `Block::Choose` with `ChooseTokens`; `Option<OnDevice>` chooses on the device
+  if it is `Some`, so a setting can decide when the engine is built. They are in `layers-base`, beside `Picker`. The ready-made
+  engines take `Option<OnDevice>`, from `engine.choose_on_device`; `ready::routing` stays on the host for any backend, and
+  `routing_on` takes a slot. The engine counts the picks the device chose and those it left
+  to the host.
 - **Which picks.** A sampled pick with no limit and no log probabilities, and `top_k` at most 1024. Above 1024, or with no `top_k`, the
   host chooses: a dispatch threshold, measured, not a refusal. Also a penalized greedy pick with no limit and no log probabilities,
   which is an argmax and needs no `top_k`. Plain greedy stays with `Block::Best`, or the host's best; limits, log probabilities and
@@ -475,7 +479,7 @@ Outside crates, each where it is the format's own implementation or a pinned alg
 
 ## Where it stands
 
-Steps 1 to 7 are done; step 8 is next.
+Steps 1 to 8 are done.
 
 - **Fixtures** (steps 1 to 4): every conversation of `rheon-chat`'s `conversations.json` renders and encodes to the authors' ids in all
   three families (transformers 5.26.0 for the templates and Qwen3.5's reader; the checkpoint's own code for Qwen4), and the replies
@@ -494,6 +498,27 @@ Steps 1 to 7 are done; step 8 is next.
   | ---- | ---- | ---- | ---- |
   | Qwen4-35B-A3B, 4-bit experts held, on an Apple silicon host (64 GB) | 214 prompt ids, a call `get_weather {"city": "Paris"}`, ended by `<\|im_end\|>` | 258 of 284 prompt ids reused, an answer | 364 of 388 reused, an answer |
   | GLM-5.3-Flash, 4 bits, experts read from disk, on an Apple silicon host (48 GB) | 199 prompt ids, a call `get_weather {"city": "Paris", "unit": "c"}`, ended by `<\|observation\|>` | 280 of 298 reused, an answer, ended by `<\|user\|>` | 346 of 362 reused, an answer |
+
+- **Choosing on the device** (step 8): Metal's kernel gives the host chooser's pick on every fixed vector it takes, and in 648
+  comparisons over 12 random rows of 1 to 248,320 scores in `f32` and `bf16` (each after a row with a NaN, with several seeds,
+  choice indices and positions past 32 bits), on an Apple silicon GPU; the portable `exp` and the divisions are the host's bit for
+  bit where the host's result is normal, and the guards hand back the rows they should, a penalty's 50 times over in every SIMD
+  group. Through the engine, on the made-up GLM-5, Qwen4 and Llama (whose plans score every row of a chunk), replies chosen on the
+  device are the host's across cuts, resumes, held picks, landings that decide in the step, and rows handed back. CUDA's kernel and its test are written; the test has run with the CPU in
+  the device's place, not on a GPU. Measured on an Apple silicon host (64 GB), Qwen4-35B-A3B with 4-bit experts held
+  (`examples/qwen4`, `store.gib=20`, preloaded), a 58-token prompt, sampled by the checkpoint's settings with seed 1, 160 tokens, ms a
+  token over the calls after the first eight rounds, three runs an arm, arms alternating, warm:
+
+  | Arm | `top_k` 20 | `top_k` 1024 |
+  | ---- | ---- | ---- |
+  | The host sorting the whole row, as at step 7 | 37.3 to 42.5 (one slow run; its median call 37.6) | 37.6 to 38.1 |
+  | The host selecting the top `k` | 28.5 to 29.2 | 28.6 to 29.4 |
+  | The device | 23.9 to 25.6 | 24.7 to 24.8 |
+
+  Every run of both `top_k` gave the same 160 ids. The device chose all 160 picks of each timed run and handed none back; the host reads
+  8 bytes a pick in place of a row of 248,320 `f32` scores, and uploads 8 bytes of counts (the reply has no penalties). The host chooser alone
+  takes 2.5 ms a pick on that row with selection; the rest of the 4 to 5 ms isn't attributed (reading the row back and converting
+  it weren't timed apart). So `rheon::ready::qwen4` chooses on the device (`engine.choose_on_device`); GLM-5.3-Flash's is off until measured.
 
 ## Not in this plan
 

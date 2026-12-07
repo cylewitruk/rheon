@@ -19,7 +19,9 @@ use rheon_core::{
 use rheon_layers_base::{BestTokens, Choices, Choosing, ChoosingOn, OnHost, Outcome, Picker};
 use rheon_plan::{Pass, Takes};
 pub use rheon_sample::Read;
-use rheon_sample::{Chooser, Limit, Logprobs, Penalties, Pick, TokenEngine, choose, counts};
+use rheon_sample::{
+    Chooser, Limit, Logprobs, Penalties, Pick, TokenEngine, choose_counted, counts,
+};
 
 /// Settings of an [`Engine`].
 #[derive(Clone, Debug)]
@@ -178,6 +180,8 @@ pub struct Engine<B: Backend, A: Drive<B>, P, Q, O = (), C = OnHost> {
     /// Where the last round of several rows began: gone on from if what it decided doesn't fit what comes, so that only its rows
     /// are read again.
     round_start: Option<Point<CheckpointOf<B, A>>>,
+    /// How many picks the device's choice gave, and how many of them it left to the host.
+    device_choices: [u64; 2],
 }
 
 impl<B, A, P, Q, O> Engine<B, A, P, Q, O>
@@ -241,6 +245,7 @@ where
             clock: 0,
             pending: None,
             round_start: None,
+            device_choices: [0; 2],
         })
     }
 }
@@ -281,6 +286,7 @@ where
             clock: self.clock,
             pending: self.pending,
             round_start: self.round_start,
+            device_choices: self.device_choices,
         }
     }
 
@@ -311,6 +317,11 @@ where
         self.pending
             .as_ref()
             .map_or(self.guess, |point| point.guess)
+    }
+
+    /// How many picks the device's choice gave, and how many of them it left to the host, which chose them from their rows.
+    pub const fn device_choices(&self) -> [u64; 2] {
+        self.device_choices
     }
 
     /// The tokens that end a reply.
@@ -434,10 +445,10 @@ where
 
     /// How the next pick is chosen: with the current choice, after the tokens read and `then`.
     /// The reply's own ids are those of the tokens read and `then` from the chooser's reply boundary on.
-    /// Only penalties need the reply's ids, so only they copy them.
+    /// Only penalties count the reply's ids, so only they read them.
     fn picking(&self, then: &[u32]) -> Picking {
         let total = self.tokens.len() + then.len();
-        let reply = if self.choice.chooser.penalties == Penalties::NONE {
+        let counts = if self.choice.chooser.penalties == Penalties::NONE {
             Vec::new()
         } else {
             let from = self.choice.chooser.reply_from.min(total);
@@ -445,16 +456,16 @@ where
                 from.min(self.tokens.len()),
                 from.saturating_sub(self.tokens.len()),
             );
-            self.tokens[read..]
-                .iter()
+            let reply: Vec<u32> = (self.tokens[read..].iter())
                 .chain(&then[pending..])
                 .copied()
-                .collect()
+                .collect();
+            counts(&reply)
         };
         Picking {
             choice: self.choice.clone(),
             position: total as u64,
-            reply,
+            counts,
             width: self.model.scores().1,
         }
     }
@@ -691,15 +702,7 @@ where
         let input = (self.model.input(&plan))
             .ok_or_else(|| Error::InvalidConfig("a plan without tokens".into()))?;
         values.bind(input, Bound::Buffer(upload(tokens)?))?;
-        // Where the device chooses, the result read is its choice, and the trunk's scores are kept for the host.
-        let (head, kept) = match planned.chose {
-            Some((chose, scores)) => (Some(chose), Some(scores)),
-            None => (self.model.result(&plan, picking), None),
-        };
-        let (head, kept) = match need {
-            Need::Nothing => (None, None),
-            Need::Last | Need::Every => (head, kept),
-        };
+        let (head, kept) = self.read_values(&plan, planned, need);
         for value in head.into_iter().chain(kept) {
             values.keep(value);
         }
@@ -717,35 +720,13 @@ where
             Cut::Submit(_) => None,
         });
         let mut landings = landings.iter();
-        let (dtype, width) = self.model.scores();
-        let read = Reader {
-            backend: &*self.backend,
-            picking,
-            dtype,
-            width,
-            scores: kept,
-        };
-        let picker = Picker {
-            backend: &*self.backend,
-            dtype,
-            width,
-        };
-        let counts = choosing.map_or_else(Vec::new, |picking| counts(&picking.reply));
-        let choices = Choices {
-            backend: &*self.backend,
-            on: &self.on,
-            dtype,
-            width,
-            choosing: choosing.map(|picking| Choosing {
-                chooser: &picking.choice.chooser,
-                position: picking.position,
-                counts: &counts,
-            }),
-        };
+        let (read, picker) = self.readers(picking, kept);
+        let choices = self.choices(choosing);
         let (model, ends) = (&self.model, self.ends());
         let state = self.sequence.state();
         let mut decided = None;
         let mut chosen = None;
+        let mut decided_device = None;
         let lowerers = (
             Arch(model),
             rheon_plan::lowerer::<B, A, P>(&self.passes, model),
@@ -764,7 +745,12 @@ where
                 (Some(at_stage), Some((decision_at, after, head))) if at_stage == decision_at => {
                     at.wait()?;
                     // A choice other than plain greedy checks no draft: its pick is the round's only token.
-                    let picks = Picking::decide(choosing, &read, (values, head), &mut chosen)?;
+                    let picks = Picking::decide(
+                        choosing,
+                        &read,
+                        (values, head),
+                        (&mut chosen, &mut decided_device),
+                    )?;
                     let (kept, returned) = decision(drafts.unwrap_or(&[]), &picks, ends)?;
                     let next = *returned
                         .last()
@@ -789,22 +775,24 @@ where
         }
         // Read at the cut if the step decided there; the last row's raw scores too, where the host has them.
         // A forced id without log probabilities reads nothing.
-        let (picks, last, device) = match (head, &decided) {
+        let got = match (head, &decided) {
             (Some(head), None) if self.choice.bare().is_none() => {
                 read.result(&values, head, need)?
             }
-            _ => (Vec::new(), None, None),
+            _ => Got::decided(decided_device),
         };
         let guess = guess
             .map(|guess| read.guess(&values, guess))
             .transpose()?
             .flatten();
+        drop(lowerers);
+        self.count_choice(got.device);
         Ok(Ran {
-            picks,
-            last,
+            picks: got.picks,
+            last: got.last,
             decided,
             chosen,
-            device,
+            device: got.device,
             guess,
             submitted,
         })
@@ -825,6 +813,64 @@ where
             .count())
     }
 
+    /// What the caller of a step of `plan` reads, if it reads anything: the model's result, or the device's choice where it chooses,
+    /// with the trunk's scores, kept for a row the device hands back.
+    fn read_values(
+        &self,
+        plan: &StepPlan<B>,
+        planned: Planned,
+        need: Need,
+    ) -> (Option<ValueId>, Option<ValueId>) {
+        match (need, planned.chose) {
+            (Need::Nothing, _) => (None, None),
+            (_, Some((chose, trunk))) => (Some(chose), Some(trunk)),
+            (_, None) => (self.model.result(plan, planned.picking), None),
+        }
+    }
+
+    /// What reads a step's results, and the lowerer of its best tokens, for a plan that picks if `picking`, with the trunk's scores
+    /// `kept` where the device chooses.
+    fn readers(&self, picking: bool, kept: Option<ValueId>) -> (Reader<'_, B>, Picker<'_, B>) {
+        let (dtype, width) = self.model.scores();
+        let read = Reader {
+            backend: &*self.backend,
+            picking,
+            dtype,
+            width,
+            scores: kept,
+        };
+        let picker = Picker {
+            backend: &*self.backend,
+            dtype,
+            width,
+        };
+        (read, picker)
+    }
+
+    /// Counts what the device's choice gave, if it chose.
+    fn count_choice(&mut self, device: Option<Outcome>) {
+        if let Some(outcome) = device {
+            self.device_choices[0] += 1;
+            self.device_choices[1] += u64::from(outcome == Outcome::OnHost);
+        }
+    }
+
+    /// The lowerer of the device's choice in a step that picks with `choosing`.
+    fn choices<'a>(&'a self, choosing: Option<&'a Picking>) -> Choices<'a, B, C> {
+        let (dtype, width) = self.model.scores();
+        Choices {
+            backend: &*self.backend,
+            on: &self.on,
+            dtype,
+            width,
+            choosing: choosing.map(|picking| Choosing {
+                chooser: &picking.choice.chooser,
+                position: picking.position,
+                counts: &picking.counts,
+            }),
+        }
+    }
+
     /// Where `plan` is cut: the model's cuts, and a landing at stage `decide` for the host's decision, if there is one.
     fn cuts(&self, plan: &StepPlan<B>, decide: Option<usize>) -> (Vec<Cut>, Vec<A::Landing>) {
         let (mut cuts, landings) = self.model.cuts(plan);
@@ -837,15 +883,16 @@ where
 
     /// The plan of a step of `shape`, scoring as `scored` asks where the model can, rewritten by the passes, with the device's choice
     /// after the trunk's scores where it chooses; and how the device picks.
-    fn plan(&self, shape: StepShape, scored: Scored) -> Result<(StepPlan<B>, Planned)> {
+    fn plan(&self, shape: StepShape, asked: Scored) -> Result<(StepPlan<B>, Planned)> {
         let scoring = self.model.scoring();
         let scored = if scoring.last_only {
-            scored
+            asked
         } else {
             Scored::Every
         };
         let (dtype, width) = self.model.scores();
-        let choosing = scored != Scored::Nothing
+        // Chosen where the caller reads a pick, though a model that can't score some rows alone scores them all.
+        let choosing = asked != Scored::Nothing
             && self.choice.chosen_on_device()
             && (self.on).chooses(&*self.backend, &self.choice.chooser, dtype, width);
         let picking = self.settings.picks_on_device
@@ -857,8 +904,8 @@ where
         let mut plan = A::plan(&self.config, shape, &mut cx)?;
         self.passes.run(&mut plan)?;
         let chose = if choosing {
-            let scores = self.model.result(&plan, false);
-            scores.and_then(|scores| insert_choice(&mut plan, scores).map(|chose| (chose, scores)))
+            let trunk = self.model.result(&plan, false);
+            trunk.and_then(|trunk| insert_choice(&mut plan, trunk).map(|chose| (chose, trunk)))
         } else {
             None
         };
@@ -1004,9 +1051,28 @@ struct Planned {
     chose: Option<(ValueId, ValueId)>,
 }
 
+/// What a step gives the host: the picks of its rows, the last row's raw scores if the host has them, and what the device's choice
+/// gave, where it chose.
+struct Got {
+    picks: Vec<u32>,
+    last: Option<Vec<f32>>,
+    device: Option<Outcome>,
+}
+
+impl Got {
+    /// What a step that decided at its landing gives: nothing more to read, and what the device's choice gave there.
+    const fn decided(device: Option<Outcome>) -> Self {
+        Self {
+            picks: Vec::new(),
+            last: None,
+            device,
+        }
+    }
+}
+
 /// Inserts the device's choice of `scores`' last row right after the stage that writes them, and returns what it writes.
 fn insert_choice<B: Backend>(plan: &mut StepPlan<B>, scores: ValueId) -> Option<ValueId> {
-    let at = (plan.stages().iter()).position(|stage| stage.outputs.contains(&scores))?;
+    let at = plan.producer(scores)?;
     let lane = plan.stages()[at].lane;
     let chose = plan.value(ValueKind::Tokens);
     plan.stages_mut().insert(
@@ -1053,15 +1119,14 @@ impl<B: ReadBack> Reader<'_, B> {
 
     /// A step's result in `value`: the picks of its rows, as `need` says, and the last row's raw scores if the host has them; or,
     /// where the device chose, what its choice gave, and the last row's raw scores if it left the row to the host.
-    fn result(
-        &self,
-        values: &Bindings<B>,
-        value: ValueId,
-        need: Need,
-    ) -> Result<(Vec<u32>, Option<Vec<f32>>, Option<Outcome>)> {
-        let Some(scores) = self.scores else {
+    fn result(&self, values: &Bindings<B>, value: ValueId, need: Need) -> Result<Got> {
+        let Some(trunk) = self.scores else {
             let (picks, last) = self.rows_and_last(values, value, need)?;
-            return Ok((picks, last, None));
+            return Ok(Got {
+                picks,
+                last,
+                device: None,
+            });
         };
         let words = words(&self.backend.read_back(values.buffer(value)?)?);
         let words: [u32; 2] = (words.try_into()).map_err(|words: Vec<u32>| {
@@ -1070,7 +1135,7 @@ impl<B: ReadBack> Reader<'_, B> {
         let chosen = Outcome::from_words(words)?;
         let last = match chosen {
             Outcome::OnHost => {
-                let bytes = self.backend.read_back(values.buffer(scores)?)?;
+                let bytes = self.backend.read_back(values.buffer(trunk)?)?;
                 let size = self.width * self.dtype.size_bytes();
                 Some(self::scores(
                     &bytes[bytes.len().saturating_sub(size)..],
@@ -1079,7 +1144,11 @@ impl<B: ReadBack> Reader<'_, B> {
             }
             Outcome::Pick(_) | Outcome::NotNumbers | Outcome::NothingLeft => None,
         };
-        Ok((Vec::new(), last, Some(chosen)))
+        Ok(Got {
+            picks: Vec::new(),
+            last,
+            device: Some(chosen),
+        })
     }
 
     /// The picks of `value`'s rows, as `need` says, and the last row's raw scores if the host has them (when it picks).
@@ -1292,10 +1361,10 @@ struct Chosen {
     logprobs: Option<Logprobs>,
 }
 
-/// A pick about to be made: its choice, the reply's ids before it, and its position in the conversation.
+/// A pick about to be made: its choice, the reply's distinct ids before it with their counts, and its position in the conversation.
 struct Picking {
     choice: Choice,
-    reply: Vec<u32>,
+    counts: Vec<(u32, u32)>,
     position: u64,
     /// The width of a row of scores: the vocabulary a forced id must be in.
     width: usize,
@@ -1316,11 +1385,11 @@ impl Picking {
             });
         }
         let row = row.ok_or_else(|| Error::Shape("a pick without its scores".into()))?;
-        choose(
+        choose_counted(
             row,
             &self.choice.chooser,
             &self.choice.limit,
-            &self.reply,
+            &self.counts,
             self.position,
         )
     }
@@ -1347,22 +1416,23 @@ impl Picking {
     }
 
     /// A round's picks where it decides in the step: the device's or the host's best of each row; or, with a choice other than plain
-    /// greedy (which checks no draft), its pick from the row's scores or the device's choice, kept in `chosen`.
+    /// greedy (which checks no draft), its pick from the row's scores or the device's choice, kept in `chosen`, with what the
+    /// device's choice gave in `device`.
     fn decide<B: ReadBack>(
         choosing: Option<&Self>,
         read: &Reader<'_, B>,
         (values, head): (&Bindings<B>, ValueId),
-        chosen: &mut Option<Pick>,
+        (chosen, device): (&mut Option<Pick>, &mut Option<Outcome>),
     ) -> Result<Vec<u32>> {
         let Some(choosing) = choosing else {
             return read.rows(values, head, Need::Every);
         };
-        let pick = match choosing.choice.bare() {
-            Some(_) => choosing.pick(None)?,
-            None => {
-                let (_, row, device) = read.result(values, head, Need::Last)?;
-                choosing.resolve(device, row.as_deref())?
-            }
+        let pick = if choosing.choice.bare().is_some() {
+            choosing.pick(None)?
+        } else {
+            let got = read.result(values, head, Need::Last)?;
+            *device = got.device;
+            choosing.resolve(got.device, got.last.as_deref())?
         };
         let token = pick.token;
         *chosen = Some(pick);
