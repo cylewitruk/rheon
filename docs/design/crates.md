@@ -19,7 +19,8 @@ All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-expo
 | Support | `settings` (layered settings, read strictly), `bench` (times, checks and compares parts of models) | |
 | Facade | `rheon` | Cargo features, and the ready-made engines in `rheon::ready` |
 
-`examples/glm5-flash` and `examples/qwen4` are workspace members that run the ready-made engines.
+`examples/glm5-flash` and `examples/qwen4` are workspace members that run the ready-made engines; `examples/serve`, the program
+`rheon-serve`, serves them over `rheon-serve`'s HTTP APIs.
 `examples/foreign-expert`, outside the workspace, is a crate that brings its own expert and its own way to pick.
 
 Planned, not built: more formats (GGUF, NVFP4), a `Topology`, a TCP transport, data,

@@ -539,13 +539,18 @@ impl<B: Backend, R: Reader, K: Keep> OnDemand<B, R, K> {
         self
     }
 
-    /// The same, which names the experts of a layer that it holds in [`stay`](ExpertStore::stay) if `stay`: for a caller that has given
-    /// it room for everything it will be asked for, so that nothing it holds is dropped. Those named stay pinned while their leases
-    /// last.
+    /// The same, which names the experts of a layer that it holds in [`stay`](ExpertStore::stay) if `stay`, as
+    /// [`set_stay`](Self::set_stay) says.
     #[must_use]
     pub fn with_stay(self, stay: bool) -> Self {
-        self.shared.stay.store(stay, Ordering::Relaxed);
+        self.set_stay(stay);
         self
+    }
+
+    /// Names the experts of a layer that it holds in [`stay`](ExpertStore::stay) from now on if `stay`: for a caller that has given it
+    /// room for everything it will be asked for, so that nothing it holds is dropped. Those named stay pinned while their leases last.
+    pub fn set_stay(&self, stay: bool) {
+        self.shared.stay.store(stay, Ordering::Relaxed);
     }
 
     /// The same, whose threads read parts in pieces of at most `bytes`, and between them take the most urgent one. 0 reads whole

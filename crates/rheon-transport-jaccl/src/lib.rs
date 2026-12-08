@@ -79,7 +79,8 @@ impl<L: JacclLink> Channels<L> {
         1 + self.small.is_some() as usize
     }
 
-    /// `error`, after stopping every channel if one of them has stopped: a ticket on the other then fails rather than waits.
+    /// `error`, as [`Error::Lost`] after stopping every channel if one of them has stopped: a ticket on the other then fails rather
+    /// than waits, and the link can't be used again.
     fn fault(&self, error: jaccl_rs::Error) -> Error {
         if self.all().any(|channel| channel.check().is_err()) {
             for channel in self.all() {
@@ -87,6 +88,7 @@ impl<L: JacclLink> Channels<L> {
                     .abort_handle()
                     .abort("the other channel of the link stopped");
             }
+            return Error::Lost(error.to_string());
         }
         failed(error)
     }
@@ -648,7 +650,7 @@ fn pair<T: Send + 'static>(
 
 #[cfg(all(test, feature = "fake"))]
 mod tests {
-    use std::assert_matches;
+    use std::{assert_matches, sync::mpsc};
 
     use jaccl_rs::fake::FakeLink;
     use rheon_transport::Request as _;
@@ -710,6 +712,28 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_gone_is_lost_on_both_channels() {
+        let (asks, serves) = pair();
+        drop(serves);
+        // Waits without a deadline, so that only the peer's going can end them; a watchdog bounds the test.
+        let (done, results) = mpsc::channel();
+        thread::spawn(move || {
+            let mut into = vec![0; 30_000];
+            for request in [vec![1; 100], vec![2; 20_000]] {
+                let waited = (asks.submit(1, &request, 50, None))
+                    .and_then(|ticket| asks.wait(ticket, &mut into, None));
+                done.send(waited).unwrap();
+            }
+        });
+        for _ in 0..2 {
+            let waited = results
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a wait that didn't end");
+            assert_matches!(&waited, Err(error) if error.is_lost(), "{waited:?}");
+        }
+    }
+
+    #[test]
     fn a_stop_comes_after_what_was_sent_on_either_channel() {
         let (asks, serves) = pair();
         let ticket = asks.submit(3, &[5; 10], 10, None).unwrap();
@@ -731,11 +755,11 @@ mod tests {
         let small = asks.submit(1, &[1], 4, None).unwrap();
         let large = asks.submit(2, &vec![2; 20_000], 4, None).unwrap();
         assert!(small.small && !large.small);
-        // Nothing answers: the small channel's wait times out, which stops it.
+        // Nothing answers: the small channel's wait times out, which stops it for good.
         let soon = Some(Instant::now() + Duration::from_millis(50));
-        assert_matches!(asks.wait(small, &mut [0; 4], soon), Err(Error::Backend(_)));
+        assert_matches!(asks.wait(small, &mut [0; 4], soon), Err(Error::Lost(_)));
         // A wait without a deadline on the other fails rather than waits.
-        assert_matches!(asks.wait(large, &mut [0; 4], None), Err(Error::Backend(_)));
+        assert_matches!(asks.wait(large, &mut [0; 4], None), Err(Error::Lost(_)));
         drop(serves);
     }
 }

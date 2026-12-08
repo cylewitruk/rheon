@@ -311,9 +311,13 @@ impl<L: JacclLink + 'static, B: Pins> Drop for Landing<L, B> {
                 .unwrap_or_else(PoisonError::into_inner))
             .push(sent);
         }
-        // A reply nobody claims would hold its slot for good, and no credit could say so: the link stops.
+        // A reply nobody claims would hold its slot for good, and no credit could say so: the link stops, and its reader is told.
         if self.ticket.take().is_some() {
-            self.channels.abort("a reply to land that nobody claimed");
+            let why = "a reply to land that nobody claimed";
+            self.channels.abort(why);
+            if let Some(signal) = self.landed.take() {
+                signal.complete(Err(Error::Lost(why.to_owned())));
+            }
         }
     }
 }
@@ -412,6 +416,7 @@ impl<L: JacclLink + 'static, B: Pins> Lands<B> for Link<L, Zero<B, L>> {
         let outcome = land(&mut landing, until);
         signal.complete(match &outcome {
             Ok(()) => Ok(()),
+            Err(Error::Lost(why)) => Err(Error::Lost(why.clone())),
             Err(error) => Err(Error::Backend(error.to_string())),
         });
         outcome
@@ -430,9 +435,8 @@ fn land<L: JacclLink + 'static, B: Pins>(
             Ok(lease) => lease,
             Err(error) => {
                 // Unclaimed for good: the slot can't be trusted any more, so the link stops, and every wait on it ends.
-                let error = channels.fault(error);
                 channels.abort("a reply to land that wasn't claimed");
-                return Err(error);
+                return Err(channels.fault(error));
             }
         };
         if lease.tag() == FAILED {

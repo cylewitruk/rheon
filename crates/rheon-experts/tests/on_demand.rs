@@ -155,13 +155,13 @@ fn held_experts_stay_only_if_the_store_is_told_they_may() {
     let (_, store) = store(4);
     request(&store, &[3, 1]).unwrap().iter().for_each(check);
     assert!(store.stay(0).unwrap().is_empty(), "not told");
-    let store = Arc::into_inner(store).unwrap().with_stay(true);
+    store.set_stay(true);
     // Those it holds, by number; none of another layer.
     assert_eq!(ids(&store.stay(0).unwrap()), [1, 3]);
     assert!(store.stay(1).unwrap().is_empty());
     // One whose read failed isn't named.
     let (fake, store) = self::store(4);
-    let store = Arc::into_inner(store).unwrap().with_stay(true);
+    store.set_stay(true);
     request(&store, &[2]).unwrap().iter().for_each(check);
     fake.0.fail.store(true, Ordering::SeqCst);
     let failed = request(&store, &[5]).unwrap();

@@ -2,7 +2,8 @@
 //! times out, one JSON object per line.
 //!
 //! ```text
-//! glm5-flash --role alone|lead|helper --model DIR --tokens IDS.json --new 128 [--settings HOST.toml] [--set path=value]...
+//! glm5-flash --role alone|lead --model DIR --tokens IDS.json --new 128 [--settings HOST.toml] [--set path=value]...
+//! glm5-flash --role helper --model DIR [--settings HOST.toml] [--set path=value]...
 //! glm5-flash --role migrate|verify --model DIR --to DEST [--checksums true] [--threads N] [--set migrate.KEY=VALUE]... [--settings HOST.toml]
 //! ```
 //!

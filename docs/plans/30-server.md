@@ -274,7 +274,12 @@ The engine is synchronous and owned by one thread; the HTTP side is asynchronous
   conversations differ, and reports what it reused. Eight points are shared by every conversation the server sees; whether marking a
   point at each reply's end (`mark`) pays is measured apart from plan 29's generation-prefix point.
 - **Two hosts.** The server runs on the routing rank. It is ready after the serving ranks have answered the start-up exchange, keeps the
-  links across requests, reports a lost peer as an engine failure and as unhealthy, and closes the links on shutdown.
+  links across requests, reports a lost peer as an engine failure and as unhealthy, and closes the links on shutdown. A link stopped
+  for good (its peer gone, or a wait on it timed out) is an error of its own kind, `Lost`: the transport raises it once one of a
+  link's channels has stopped (a landing's reader is told too), and it is kept through the errors that wrap it and through the
+  runner. The engine thread then stops: health says `stopped` (503); the request, and those waiting, fail as engine failures (a
+  whole reply 500, a stream already answered 200 its error event or `response.failed`), and requests arriving are refused with 500,
+  as for an engine that stopped. A failure the peer reports for one request leaves the engine serving.
 
 ## Configuration and logs
 
@@ -338,7 +343,9 @@ Completions, tested before it is claimed.
   a longer one, each equal to a fresh engine's, with saved points and without; a flag set before the read, on a prompt that goes on
   from a saved point holding a pick. A one-chunk buffer with the outcome ready before the reader: every chunk arrives, then the end.
 - **Reuse:** conversations A, B, A with eviction, against a fresh seeded run; reused counts recorded.
-- **Two hosts:** ready only after the peer; a lost peer; shutdown.
+- **Two hosts:** ready only after the peer; a lost peer; shutdown. An engine failing with `Lost` stops: its request, a queued one
+  and a later one answer 500, a queued stream dropped unread is logged as 500, and health 503; another failure leaves health ready. On an in-process link, a peer gone gives `Lost`
+  on both channels, and a failure the peer reports doesn't.
 
 ## Crates
 
@@ -346,8 +353,11 @@ Completions, tested before it is claimed.
 | ---- | ---- |
 | `rheon-serve` (new) | The server and its program |
 | `rheon-sample` | `TokenEngine::read_with`, a read with a mark and a stop flag, in place of `read_marked`; `Read.stopped` |
+| `rheon-core` | `Error::Lost`, a link stopped for good, and `Error::is_lost`, through `Upstream` |
+| `rheon-transport-jaccl` | A stopped channel's fault is `Lost`, and a landing's reader is told so |
+| `rheon-transport-inproc` | A request to a peer gone is `Lost` |
 | `rheon-sched-single` | `read` stops between chunks when asked |
-| `rheon-chat` | `prepare`, which encodes and checks a request before it waits, and `run_prepared`; a context refusal of its own; the made-up format and scripted engine of its tests, behind the `made` feature, for the server's; `Reader::settle`, in place of `Reader::reasoning`; `Format::bytes`; a runner that takes a stop flag and a listener (`Listen`: each event, and each pick of visible text once settled), and ends a stopped run as `Finish::Cancelled` |
+| `rheon-chat` | `prepare`, which encodes and checks a request before it waits, and `run_prepared`; a context refusal of its own; the made-up format and scripted engine of its tests, behind the `made` feature, for the server's; `Reader::settle`, in place of `Reader::reasoning`; `Format::bytes`; a runner that takes a stop flag and a listener (`Listen`: each event, and each pick of visible text once settled), and ends a stopped run as `Finish::Cancelled`; `Error::EngineLost`, an engine failure that is `Lost` |
 
 Outside crates, used where they fit, rheon's own code where they don't:
 
@@ -394,7 +404,7 @@ request is served, its line saying so though its stream was dropped unread; a cl
 `param` and `code`. The runner cancels a run whose flag is set at its last pick, releasing nothing held; a JSON-shaped reader settles a candidate
 call's ids at the end, as markup or as text. On a made-up GLM-5 model, a read stopped before, between and after its chunks, on either side of a mark, with
 saved points and without, then read on as a fresh engine; one stopped at once keeps the point it went on from. `async-openai` reads
-a whole reply, a streamed one and the model list, and raises a refusal and a failure mid-stream. Not yet: the program.
+a whole reply, a streamed one and the model list, and raises a refusal and a failure mid-stream.
 
 **Step 3 done.** Tool calls, reasoning and every function-tool choice over several turns, whole and streamed alike, on the made-up
 format: a call then the end, a call then text, a closed call then a partial one cut by the limit, a partial call cut by the end, a
@@ -419,6 +429,21 @@ failing with what was sent; a closed call ending a phase and a cut call keeping 
 choice, a first call closing on the limit's last id, and calls then one the limit cuts; each item's text and arguments its deltas
 joined; 25 refusals, none reaching the engine; a send budget spent mid-stream failing with what was sent. `async-openai` reads a response, a call and its continuation, and
 each terminal event of a stream.
+
+**Step 5 under way: Qwen4, one host and two.** The program, `rheon-serve` (in `examples/serve`), serves a family's ready-made
+engine alone or as the routing rank of two hosts, with the serving rank running the family's example as `--role helper`. Codex
+CLI 0.171.0 over Responses, and Pi 0.73.1 and mini-swe-agent 2.4.6 (through LiteLLM 1.112.3) over Chat Completions, each fixed a
+bug with a tool call, read its result and gave a final reply, on Qwen4 alone and on two hosts, every request answered 200, prompts
+reused across turns. Codex sends function tools only with web search and subagents off; Pi's `minimal` and `medium` efforts,
+which Qwen4 doesn't have, are marked unsupported ([the configurations](../../examples/serve/harnesses.md)). Their requests,
+captured with an empty home folder, are fixtures each read and answered: each harness's first request, and Codex's and Pi's
+first tool result. Two hosts: health is `starting` until the serving rank answers, and requests wait; Ctrl-C lets running
+requests end, then closes the link, and the serving rank returns; with the serving rank killed mid-reply, the reply answers 500,
+health `stopped` (503) and the next request 500, as `Lost` says the link is gone. Emulated: an engine failing with `Lost` stops,
+its request, a queued one and a later one answering 500 and a queued stream dropped unread logged as 500; another failure leaves
+it ready; on in-process links a peer gone is `Lost` on both channels with no deadline to end the waits, a landing's reader and a
+landing nobody claims included, and a failure the peer reports isn't. Telemetry gives each choice's read and run times
+(`read_s`, `run_s`). Not yet: GLM-5.3-Flash; traces; the rest of the telemetry's times.
 
 ## Not in this plan
 

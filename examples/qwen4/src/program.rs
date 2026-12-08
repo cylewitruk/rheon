@@ -69,10 +69,10 @@ impl Args {
             }
         }
         Ok(Self {
-            // The roles `migrate` and `verify` read no tokens.
+            // The roles `migrate`, `verify` and `helper` read no tokens.
             tokens: match (tokens, role.as_deref()) {
                 (Some(tokens), _) => tokens,
-                (None, Some("migrate" | "verify")) => Vec::new(),
+                (None, Some("migrate" | "verify" | "helper")) => Vec::new(),
                 (None, _) => return Err("--tokens".into()),
             },
             role: role.ok_or("--role")?,

@@ -51,8 +51,14 @@ pub fn link() -> (Requester, Server) {
     )
 }
 
+/// A reply that won't come: the request was dropped unanswered, or the peer stopped.
 fn stopped() -> Error {
     Error::Backend("the peer has stopped".into())
+}
+
+/// The peer is gone for good: no request reaches it again.
+fn gone() -> Error {
+    Error::Lost("the peer has stopped".into())
 }
 
 fn late() -> Error {
@@ -76,7 +82,7 @@ impl rheon_transport::Requests for Requester {
             reply,
         });
         let to = self.to.lock().unwrap_or_else(PoisonError::into_inner);
-        to.send(message).map_err(|_| stopped())?;
+        to.send(message).map_err(|_| gone())?;
         Ok(Ticket(ticket))
     }
 
@@ -181,7 +187,7 @@ mod tests {
         assert_matches!(requester.wait(b, &mut into, None), Err(Error::Backend(why)) if why == "no");
         requester.stop().unwrap();
         serving.join().unwrap();
-        // The serving end is gone: a request fails.
-        assert_matches!(requester.submit(3, &[], 0, None), Err(Error::Backend(_)));
+        // The serving end is gone: a request fails, and the link is lost.
+        assert_matches!(requester.submit(3, &[], 0, None), Err(Error::Lost(_)));
     }
 }

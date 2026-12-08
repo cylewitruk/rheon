@@ -20,7 +20,8 @@ use std::{
     path::{Component, Path},
 };
 
-use memmap2::Mmap;
+/// The memory a mapped file or checkpoint reads from.
+pub use memmap2::Mmap;
 use rheon_core::{DType, Error, Result, TensorDesc, TensorSource, TensorView};
 use serde::{
     Deserialize, Deserializer,

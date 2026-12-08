@@ -234,6 +234,8 @@ pub struct Report {
     pub finish: Finish,
     /// Each id's log probabilities, if asked for.
     pub logprobs: Vec<Option<Logprobs>>,
+    /// The prompt's read, its first pick chosen.
+    pub read: Duration,
     /// The prompt's read, until the first id.
     pub first: Duration,
     /// The whole run.
@@ -241,8 +243,8 @@ pub struct Report {
 }
 
 impl Report {
-    /// A report of a run that has read `encoded` as `read` and chooses with `chooser`, before its first pick.
-    fn read(encoded: &Encoded, read: Read, chooser: &Chooser) -> Self {
+    /// A report of a run that has read `encoded` as `read`, in `took`, and chooses with `chooser`, before its first pick.
+    fn read(encoded: &Encoded, (read, took): (Read, Duration), chooser: &Chooser) -> Self {
         Self {
             prompt: encoded.ids.clone(),
             prefix: encoded.prefix,
@@ -253,6 +255,7 @@ impl Report {
             chooser: chooser.clone(),
             finish: Finish::Limit,
             logprobs: Vec::new(),
+            read: took,
             first: Duration::ZERO,
             total: Duration::ZERO,
         }
@@ -320,6 +323,15 @@ pub fn run<F: Format, E: TokenEngine>(
     run_from(format, engine, &prepared, &run, &mut events)
 }
 
+/// The engine's `error`, as a run reports it: [`Error::EngineLost`] if a link it needs stopped for good.
+fn engine_failure(error: &rheon_core::Error) -> Error {
+    if error.is_lost() {
+        Error::EngineLost(error.to_string())
+    } else {
+        Error::Engine(error.to_string())
+    }
+}
+
 /// Runs choice `choice` of `prepared` on `engine` with `format`, telling `listen` what it does as it goes. Once `stop` is set, it
 /// stops after the prompt's chunk in flight or before its next pick, and ends as [`Finish::Cancelled`].
 pub fn run_prepared<F: Format, E: TokenEngine>(
@@ -384,15 +396,16 @@ fn run_from<F: Format, E: TokenEngine>(
     let ends = engine.ends().to_vec();
     let next_limit =
         |limits: &Option<F::Limits>| limits.as_ref().map_or(Limit::None, Limits::limit);
-    let engine_error = |error: rheon_core::Error| Error::Engine(error.to_string());
     let reading = Reading {
         mark: request.mark_prefix.then_some(encoded.prefix),
         stop: Some(run.stop),
     };
+    // The limit first, so that the read alone is timed.
+    let (first_limit, from) = (next_limit(&limits), Instant::now());
     let read = engine
-        .read_with(&encoded.ids, &chooser, &next_limit(&limits), reading)
-        .map_err(engine_error)?;
-    let mut report = Report::read(encoded, read, &chooser);
+        .read_with(&encoded.ids, &chooser, &first_limit, reading)
+        .map_err(|error| engine_failure(&error))?;
+    let mut report = Report::read(encoded, (read, from.elapsed()), &chooser);
     let mut delivery = Delivery {
         stops: Stops::new(&request.stop),
         stopped: false,
@@ -414,7 +427,7 @@ fn run_from<F: Format, E: TokenEngine>(
         }
         let pick = engine
             .decode(&chooser, &next_limit(&limits))
-            .map_err(engine_error)?;
+            .map_err(|error| engine_failure(&error))?;
         if report.reply.is_empty() {
             report.first = start.elapsed();
         }

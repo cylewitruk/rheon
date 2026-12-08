@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rheon_chat::{Event, Finish, Format, Listen, Prepared, Report, run_prepared};
+use rheon_chat::{Error, Event, Finish, Format, Listen, Prepared, Report, run_prepared};
 use rheon_sample::{Pick, TokenEngine};
 use serde_json::json;
 use tokio::{
@@ -270,7 +270,7 @@ pub fn spawn<F, E, M>(
             let mut engine = make()?;
             status.set(Status::READY);
             while let Some(job) = inbox.next() {
-                work(&*format, &mut engine, job, &runtime, budget);
+                work(&*format, &mut engine, job, (&runtime, &status), budget)?;
             }
             Ok(())
         }));
@@ -287,16 +287,17 @@ pub fn spawn<F, E, M>(
     });
 }
 
-/// Runs `job`'s choices one after another, sending what they give, unless its client left while it waited; then its outcome.
+/// Runs `job`'s choices one after another, sending what they give, unless its client left while it waited; then its outcome. If the
+/// engine can't run again, marks it stopped before the outcome is sent, and fails.
 fn work<F: Format, E: TokenEngine>(
     format: &F,
     engine: &mut E,
     job: Job<F>,
-    runtime: &Runtime,
+    (runtime, status): (&Runtime, &Status),
     budget: Option<Duration>,
-) {
+) -> Result<(), String> {
     if job.out.is_closed() || job.stop.is_set() {
-        return;
+        return Ok(());
     }
     let mut sink = Sink {
         out: &job.out,
@@ -308,6 +309,7 @@ fn work<F: Format, E: TokenEngine>(
         choice: 0,
     };
     let mut ended = Ended::Done;
+    let mut lost = None;
     for choice in 0..job.n {
         sink.choice = choice;
         match run_prepared(
@@ -324,6 +326,9 @@ fn work<F: Format, E: TokenEngine>(
             }
             Ok(report) => sink.send(Out::Ended(choice, Box::new(report))),
             Err(error) => {
+                if let Error::EngineLost(_) = error {
+                    lost = Some(error.to_string());
+                }
                 ended = Ended::Failed(error.to_string());
                 break;
             }
@@ -337,7 +342,11 @@ fn work<F: Format, E: TokenEngine>(
         ended = Ended::OutOfBudget;
     }
     let blocked = sink.blocked;
+    if lost.is_some() {
+        status.set(Status::STOPPED);
+    }
     let _ = job.done.send(Outcome { ended, blocked });
+    lost.map_or(Ok(()), Err)
 }
 
 /// Sends what a run gives to its request's buffer, waiting for room within the send budget; once the client has left or the budget
@@ -491,6 +500,7 @@ mod tests {
                     chooser: rheon_sample::Chooser::greedy(),
                     finish: Finish::Stop,
                     logprobs: Vec::new(),
+                    read: Duration::ZERO,
                     first: Duration::ZERO,
                     total: Duration::ZERO,
                 }),

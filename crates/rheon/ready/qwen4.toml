@@ -3,8 +3,9 @@
 # is read).
 
 [model]
-# The layer that guesses the token after each step's last.
-guessing = false
+# The layer that guesses the token after each step's last, where the checkpoint has one ("auto"; true insists): 58 to 70 tokens a
+# second on one host with 4 bits held, 35 to 45 on two hosts with `bf16` held, choosing greedily. Its guesses are checked only then.
+guessing = "auto"
 # The routed experts' bits and group size, where they're read quantized from a folder of their own.
 bits = 4
 group_size = 64
@@ -35,10 +36,12 @@ keep_freed_mib = 1024
 fading = [8.0, 32.0, 0.2]
 
 [load]
-# The experts a host runs loaded before it starts, as many as its store has room for.
-preload = false
-# Layers whose experts are all loaded run from the route on the device, without landing; needs room for every expert the host runs.
-stay = false
+# The experts a host runs loaded before it starts, as many as its store has room for: on two hosts with `bf16` held from each
+# rank's checkpoint, 20.9 ms a token over the last 128 of 512 tokens, against 33.5 over all 512 not preloaded.
+preload = true
+# Layers whose experts are all loaded run from the route on the device, without landing, where the store has room for every expert
+# the host runs; elsewhere they land: 57.8 tokens a second against 41.0 on one host with 4 bits held.
+stay = true
 
 [guesses]
 # Experts guessed for each of the next layers, on one host; none guesses nothing. Not where its experts stay (`load.stay`).
