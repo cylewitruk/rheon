@@ -276,12 +276,16 @@ impl<B: rheon_core::Backend, F: Experts> Pass<B> for ExpertParallel<F> {
             };
             let [local, remote] = [ValueKind::Picks; 2].map(|k| plan.value(k));
             let [local_out, remote_out] = [ValueKind::Partial; 2].map(|k| plan.value(k));
-            let stage = |block, lane, inputs: &[_], outputs: &[_]| Stage {
-                block,
-                lane,
-                inputs: inputs.to_vec(),
-                outputs: outputs.to_vec(),
-                states: Vec::new(),
+            let origin = moe.origin;
+            let stage = |block, lane, inputs: &[_], outputs: &[_]| {
+                Stage::new(
+                    block,
+                    lane,
+                    inputs.to_vec(),
+                    outputs.to_vec(),
+                    Vec::new(),
+                    origin,
+                )
             };
             let exchange = Block::Exchange {
                 layer,
@@ -628,13 +632,7 @@ fn validate_rejects_reads_before_writes() {
     let logits = plan.value(ValueKind::Activation);
     plan.stages_mut().insert(
         0,
-        Stage {
-            block: Block::Head,
-            lane: Lane::Gpu,
-            inputs: vec![y],
-            outputs: vec![logits],
-            states: Vec::new(),
-        },
+        Stage::new(Block::Head, Lane::Gpu, vec![y], vec![logits], Vec::new(), 0),
     );
     assert_matches!(plan.validate(), Err(Error::InvalidConfig(_)));
 }

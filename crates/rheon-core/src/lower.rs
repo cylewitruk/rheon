@@ -9,6 +9,7 @@ use std::ops::Range;
 
 use crate::{
     Architecture, Backend, Error, Result, SequenceState,
+    capability::{Stats, Trains},
     ir::{Bindings, Block, Stage, StateUse, StepPlan, StepShape},
     sequence::{StepSequence, StepSequences},
 };
@@ -125,6 +126,32 @@ impl<B: Backend, A: Architecture<B>> Lower<B, A::State> for Arch<'_, A> {
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, A::State>) -> Result<()> {
         self.0.lower(stage, cx)
+    }
+}
+
+/// An architecture as a lowerer of its statistics stages.
+pub struct ArchStats<'a, A>(pub &'a A);
+
+impl<B: Backend, A: Stats<B>> Lower<B, A::State> for ArchStats<'_, A> {
+    fn owns(&self, block: &Block) -> bool {
+        self.0.owns_stats(block)
+    }
+
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, A::State>) -> Result<()> {
+        self.0.lower_stats(stage, cx)
+    }
+}
+
+/// An architecture as a lowerer of its stages' backwards.
+pub struct ArchBack<'a, A>(pub &'a A);
+
+impl<B: Backend, A: Trains<B>> Lower<B, A::State> for ArchBack<'_, A> {
+    fn owns(&self, block: &Block) -> bool {
+        matches!(block, Block::Back(back) if self.0.owns_back(back))
+    }
+
+    fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, A::State>) -> Result<()> {
+        self.0.lower_back(stage, cx)
     }
 }
 

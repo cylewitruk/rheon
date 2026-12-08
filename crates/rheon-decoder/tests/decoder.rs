@@ -734,13 +734,15 @@ fn decode(toy: &Toy, sequences: &mut [&mut Seq], tokens: &[u32], picked: bool) -
         let picks = plan.value(Block::LastRows.signature().outputs[0]);
         let head = &mut plan.stages_mut()[at];
         let rows = std::mem::replace(&mut head.inputs[0], picks);
-        let stage = rheon_core::ir::Stage {
-            block: Block::LastRows,
-            lane: rheon_core::ir::Lane::Gpu,
-            inputs: vec![rows],
-            outputs: vec![picks],
-            states: Vec::new(),
-        };
+        let origin = plan.stages()[at].origin;
+        let stage = rheon_core::ir::Stage::new(
+            Block::LastRows,
+            rheon_core::ir::Lane::Gpu,
+            vec![rows],
+            vec![picks],
+            Vec::new(),
+            origin,
+        );
         plan.stages_mut().insert(at, stage);
     }
     let queue = backend.new_queue().unwrap();

@@ -8,9 +8,9 @@ use half::bf16;
 use rheon_arch_qwen35::{Config, Qwen35, catalog, load, stacks};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Backend as _, Completion as _, Dense, Drive, ExpertKey, QuantFormat, Sequence, Step,
+    Backend as _, Completion as _, Dense, Drive, ExpertKey, ParamUse, QuantFormat, Sequence, Step,
     TensorSource as _, best_token,
-    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
+    ir::{Bindings, Block, Bound, PlanCtx, Scored, Seeds, StepShape, backward},
     lower::Arch,
 };
 use rheon_experts::{Resident, SourceReader, Stacked};
@@ -295,5 +295,55 @@ fn a_prompt_scores_its_last_row_alone_or_nothing() {
     for (at, &token) in tokens.iter().enumerate().skip(11) {
         let row = step(&model, config, &mut chunks, &[token]);
         assert_eq!(bits(&row), bits(&all[at * vocab..(at + 1) * vocab]));
+    }
+}
+
+#[test]
+fn every_trained_stage_of_a_prompt_has_a_backward() {
+    let backend = Backend::new();
+    let shape = StepShape::Prefill { tokens: 4 };
+    let mut plan = <Model as rheon_core::Architecture<Backend>>::plan(
+        &config(),
+        shape,
+        &mut PlanCtx::new(&backend),
+    )
+    .unwrap();
+    let uses: Vec<_> = plan
+        .stages()
+        .iter()
+        .enumerate()
+        .filter_map(|(at, s)| match s.block {
+            Block::Attention { sublayer } | Block::FeedForward { sublayer, .. } => {
+                Some((at, ParamUse::Part(sublayer)))
+            }
+            Block::Moe { layer, .. } => Some((at, ParamUse::Experts(layer))),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        uses.iter()
+            .any(|(_, used)| matches!(used, ParamUse::Experts(_)))
+    );
+    for &(at, used) in &uses {
+        plan.train(at, [used]).unwrap();
+    }
+    let head = plan
+        .stages()
+        .iter()
+        .find(|s| s.block == Block::Head)
+        .unwrap();
+    let seeds = Seeds {
+        values: head.outputs.clone(),
+        ..Seeds::default()
+    };
+    let derived = backward(&plan, &seeds).unwrap();
+    for (at, _) in uses {
+        let origin = plan.stages()[at].origin;
+        let has_back = derived
+            .plan
+            .stages()
+            .iter()
+            .any(|s| matches!(s.block, Block::Back(_)) && s.origin == origin);
+        assert!(has_back, "stage {at} ({:?})", plan.stages()[at].block);
     }
 }

@@ -5,7 +5,11 @@
 //! that a crate claims a property; fixtures prove it. What depends on the actual model, hardware or
 //! configuration is checked when the engine is built.
 
-use crate::{Architecture, Backend, ExpertStore, Result, SequenceState};
+use crate::{
+    Architecture, Backend, ExpertStore, Result, SequenceState,
+    ir::{Back, Block, Stage},
+    lower::LowerCx,
+};
 
 /// An architecture with a multi-token-prediction head, which speculative MTP decoding drafts with. Its state
 /// must roll back, which every [`SequenceState`] can through its checkpoints.
@@ -88,4 +92,53 @@ pub trait ExactOn<B: Backend>: Architecture<B> {}
 pub trait Hinted<B: Backend>: ExpertStore<B> {
     /// Hints at likely future requests for experts `ids` of `layer`, served after demand reads.
     fn hint(&self, layer: u16, ids: &[u16]);
+}
+
+/// An architecture that makes statistics of its rows on backend `B`: it lowers [`Block::Stats`] and [`Block::HeadStats`] stages, with
+/// its own head, so that a term on the head or a cap on its scores stays. Every kind of training update needs it; its bounds are the
+/// statistics families, which a backend without backward passes may still have.
+///
+/// ```compile_fail
+/// use rheon_core::{Architecture, Backend, capability::Stats};
+///
+/// fn statistics<B: Backend, A: Stats<B>>() {}
+/// fn any_architecture<B: Backend, A: Architecture<B>>() {
+///     statistics::<B, A>();
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't make statistics of its rows on backend `{B}`",
+    label = "training needs `Stats` for this model, its parts and this backend"
+)]
+pub trait Stats<B: Backend>: Architecture<B> {
+    /// Whether `block`, a statistics stage, is one this architecture lowers.
+    fn owns_stats(&self, block: &Block) -> bool;
+
+    /// Encodes `stage`. Only called for a block this architecture [owns](Self::owns_stats).
+    fn lower_stats(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<()>;
+}
+
+/// An architecture whose stages' backwards run on backend `B`: it lowers the [`Block::Back`] stages of its own blocks. A separate
+/// capability from [`Architecture`], so that a backend without backward passes still runs the model; an update that runs backward
+/// needs it.
+///
+/// ```compile_fail
+/// use rheon_core::{Backend, capability::{Stats, Trains}};
+///
+/// fn backward<B: Backend, A: Trains<B>>() {}
+/// // Statistics alone aren't enough: updates from forwards only need no more.
+/// fn forwards_only<B: Backend, A: Stats<B>>() {
+///     backward::<B, A>();
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't run backward passes on backend `{B}`",
+    label = "an update that runs backward needs `Trains` for this model, its parts and this backend"
+)]
+pub trait Trains<B: Backend>: Stats<B> {
+    /// Whether `back`, the backward of a stage, is one this architecture lowers.
+    fn owns_back(&self, back: &Back) -> bool;
+
+    /// Encodes `stage`, a backward. Only called for one this architecture [owns](Self::owns_back).
+    fn lower_back(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<()>;
 }

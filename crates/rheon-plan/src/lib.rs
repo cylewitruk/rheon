@@ -125,6 +125,56 @@ where
     passes.lowerer::<A::Experts>(model.experts())
 }
 
+/// A pass whose inserted blocks have backwards: it lowers the [`Block::Back`](rheon_core::ir::Block::Back) stages of the fragments it
+/// declares. An update that runs backward needs it of every pass; inference needs only [`Pass`].
+///
+/// ```compile_fail
+/// use rheon_core::Backend;
+/// use rheon_plan::{Pass, TrainsPass};
+///
+/// fn backward<B: Backend, P: TrainsPass<B>>() {}
+/// fn any_pass<B: Backend, P: Pass<B>>() {
+///     backward::<B, P>();
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "pass `{Self}` has no backward on backend `{B}`",
+    label = "an update that runs backward needs `TrainsPass` for this pass"
+)]
+pub trait TrainsPass<B: Backend>: Pass<B> {
+    /// Lowers the backwards of the blocks this pass inserts, for experts `X`; `()` for a pass that inserts none.
+    type LowerBack<'a, X: Experts>
+    where
+        Self: 'a;
+
+    /// The lowerer of those backwards. Engines call [`back_lowerer`], which takes the experts from the architecture.
+    fn back_lowerer<'a, X: Experts>(
+        &'a self,
+        experts: Option<&'a ExpertCatalog<X>>,
+    ) -> Self::LowerBack<'a, X>;
+}
+
+/// Registers the backwards of `passes` with architecture `A`, as [`lowerer`] registers their forwards.
+pub fn back_lowerer<'a, B: Backend, A: Architecture<B>, P: TrainsPass<B>>(
+    passes: &'a P,
+    model: &'a A,
+) -> P::LowerBack<'a, A::Experts>
+where
+    P::LowerBack<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
+{
+    passes.back_lowerer::<A::Experts>(model.experts())
+}
+
+impl<B: Backend> TrainsPass<B> for () {
+    type LowerBack<'a, X: Experts> = ();
+
+    fn back_lowerer<'a, X: Experts>(
+        &'a self,
+        _: Option<&'a ExpertCatalog<X>>,
+    ) -> Self::LowerBack<'a, X> {
+    }
+}
+
 impl<B: Backend> Pass<B> for () {
     type Lower<'a, X: Experts> = ();
 
@@ -160,6 +210,32 @@ macro_rules! impl_pass_tuple {
         }
     };
 }
+
+macro_rules! impl_trains_pass_tuple {
+    ($($p:ident),+) => {
+        impl<B: Backend, $($p: TrainsPass<B>),+> TrainsPass<B> for ($($p,)+) {
+            type LowerBack<'a, X: Experts> = ($($p::LowerBack<'a, X>,)+) where Self: 'a;
+
+            #[allow(non_snake_case)]
+            fn back_lowerer<'a, X: Experts>(
+                &'a self,
+                experts: Option<&'a ExpertCatalog<X>>,
+            ) -> Self::LowerBack<'a, X> {
+                let ($($p,)+) = self;
+                ($($p.back_lowerer::<X>(experts),)+)
+            }
+        }
+    };
+}
+
+impl_trains_pass_tuple!(P1);
+impl_trains_pass_tuple!(P1, P2);
+impl_trains_pass_tuple!(P1, P2, P3);
+impl_trains_pass_tuple!(P1, P2, P3, P4);
+impl_trains_pass_tuple!(P1, P2, P3, P4, P5);
+impl_trains_pass_tuple!(P1, P2, P3, P4, P5, P6);
+impl_trains_pass_tuple!(P1, P2, P3, P4, P5, P6, P7);
+impl_trains_pass_tuple!(P1, P2, P3, P4, P5, P6, P7, P8);
 
 impl_pass_tuple!(P1);
 impl_pass_tuple!(P1, P2);

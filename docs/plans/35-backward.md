@@ -49,7 +49,7 @@ design documents (training.md, experts.md), and this plan is retired.
 | Layer | Owns | New |
 | ---- | ---- | ---- |
 | `core` (`ir`) | Each stage's backward declaration, and its place in the plan before passes rewrote it; the backward plan derived from them: order, gradient sums by kind, gradients nobody needs left out; what a training plan is asked for (`PlanCtx`) | `Block::Back` (never nested), `Block::Stats`, `Block::HeadStats`, `Block::GradSum`, `ir::backward(&forward, &seeds)`, `ValueKind::Weights`, `Grads`; `Router { scores }` |
-| `core` (`capability`, `lower`, `sequence`) | Whether a model can make statistics and train on a backend, a pass train, and a state be replayed; who lowers a statistics or backward stage; a step that never publishes, for replays, with `Step`'s completion and discarding | `Stats<B>`, `Trains<B>: Stats<B>`, `Replays`, `lower::Stats`, `lower::Back`, a capture handle in `LowerCx` and `Drive::land` (`()` in the plain engine); `TrainsPass<B>` in `plan` |
+| `core` (`capability`, `lower`, `sequence`) | Whether a model can make statistics and train on a backend, a pass train, and a state be replayed; who lowers a statistics or backward stage; a step that never publishes, for replays, with `Step`'s completion and discarding | `Stats<B>`, `Trains<B>: Stats<B>`, `Replays`, `lower::ArchStats`, `lower::ArchBack`, a capture handle in `LowerCx` and `Drive::land` (`()` in the plain engine); `TrainsPass<B>` in `plan` |
 | `core` (`params`, `saving`) | Where trainable parameters live, how they are leased; how a forward value is captured for backward | `ParamStore<B>`, `ParamKey` (rows too), `ParamUse`, `Trainable`; `Capture` |
 | `layers-base` | What a term is, its backward, and where a product adds it; terms that several families take | `Term<B>`, `TermBack<B>`, `AddAt`, `NoTerm`, `LowRank` (LoRA), `Decomposed` (DoRA), `Shared` (VeRA); `RowNorms`, `EmbeddingBack` |
 | `layers-*` | Each family's backward and its arithmetic, with defaults built from primitive backwards | `LinearBack`, `LinearGrad`, `RmsNormBack`, … `TokenStats`, `RowStats`, `AdamStep`, `Adam8Step` |
@@ -114,10 +114,10 @@ backward reads, and the kind of each gradient. Core derives the rest from those 
 
 **Lowering.** A model's forward lowering can't need backward families, or a backend without them couldn't run it. `Trains<B>: Stats<B>`
 (`rheon_core::capability`) has `lower_back` and its own bounds, as `ExactOn<B>` is claimed; `Decoder` implements it in `rheon-decoder`
-for every model whose parts have backwards, and `Glm5` in its own crate. `lower::Back<A>` wraps it as a `Lower`, as `lower::Arch` wraps
+for every model whose parts have backwards, and `Glm5` in its own crate. `lower::ArchBack<A>` wraps it as a `Lower`, as `lower::Arch` wraps
 `Architecture`, so backward stages go through `lower::check`, `lower::encode` and tuples of lowerers. A pass's backward mirrors
 `Pass::Lower` and `Takes`: `TrainsPass<B>` names a `LowerBack` that takes the model's experts, with `()` and tuples. Statistics are a
-forward a model makes: `Stats<B>: Architecture<B>` lowers `Stats` and `HeadStats` stages (`lower::Stats`), with the statistics families
+forward a model makes: `Stats<B>: Architecture<B>` lowers `Stats` and `HeadStats` stages (`lower::ArchStats`), with the statistics families
 as its bounds; both kinds of update need it, and `Trains<B>: Stats<B>`. `GradSum` stages are lowered by the trainer. A model, pass or
 expert kind without `Trains` doesn't compile in a `Backward` update, with an `on_unimplemented` message, and still compiles in the
 plain engine and in a `Perturbed` one; a model without `Stats` compiles in neither update.
@@ -609,7 +609,7 @@ And routers that differ (Qwen3.5's softmax, parted; Qwen4's, packed on the devic
 
 | Step | What | Shows |
 | ---- | ---- | ---- |
-| 1 | The contracts (`Grads`, `ir::backward`, `Stats<B>`, `lower::Stats`, `GradSum`, `ParamUse`, `Capture`, `Trains<B>`, `TrainsPass<B>` and its fragments, `Replays`, `ParamStore<B>`, `Fold`), and a tiny backward on the CPU: `Linear`, `RmsNorm`, `Add` and a made-up routed layer, through a cut, a shared state and an expert picked by several rows | Derived plans for every architecture's forward, with and without expert parallelism on 2 and 3 emulated ranks: signatures and the expert fragment's edges valid, sums in backward's visiting order of the unrewritten plan, with each stage's place kept through the pass, draft stages left out without a root there, a masked chunk's backward kept for its state, nothing walked below the lowest trainable parameter. The tiny run against numerical gradients. Compile-fail doctests: for `Backward`, a model without `Trains`, a pass without `TrainsPass`, an expert kind without a backward, a backend without a family's backward, `Recomputed` and `Spilled` with a state without `Replays`; a model without `Stats`, in either update; and a plain engine on that backend still compiles |
+| 1 | The contracts (`Grads`, `ir::backward`, `Stats<B>`, `lower::ArchStats`, `GradSum`, `ParamUse`, `Capture`, `Trains<B>`, `TrainsPass<B>` and its fragments, `Replays`, `ParamStore<B>`, `Fold`), and a tiny backward on the CPU: `Linear`, `RmsNorm`, `Add` and a made-up routed layer, through a cut, a shared state and an expert picked by several rows | Derived plans for every architecture's forward, with and without expert parallelism on 2 and 3 emulated ranks: signatures and the expert fragment's edges valid, sums in backward's visiting order of the unrewritten plan, with each stage's place kept through the pass, draft stages left out without a root there, a masked chunk's backward kept for its state, nothing walked below the lowest trainable parameter. The tiny run against numerical gradients. Compile-fail doctests: for `Backward`, a model without `Trains`, a pass without `TrainsPass`, an expert kind without a backward, a backend without a family's backward, `Recomputed` and `Spilled` with a state without `Replays`; a model without `Stats`, in either update; and a plain engine on that backend still compiles |
 | 2 | Backward of the base families on the CPU: `LinearBack` (dense, affine, paletted), `LinearGrad`, norms, `Elementwise`, SwiGLU, `Rotate`, `Attend` with `Softmax` and `Sink`, `Residual<Plain>`, `TokenStats`, `HeadStats` | Each against numerical gradients in `f32`, at several shapes, and against the authors' framework on the same inputs; `LinearBack` with each arithmetic against the forward's effective weights, with a `dY` that `bf16` can't hold against weights the forward rounded, leased experts too; a family that adds into its output against a `GradSum`, bitwise; `HeadStats` in blocks against the head on whole chunks, in *Native* and *Replay*, a trainable head's gradient blocked against whole, bitwise, and a budget between the blocked and the whole-chunk path's peaks; cross-entropy's seed's sign against the authors' framework |
 | 3 | Terms forward: `Term<B>`, `NoTerm`, `LowRank`, `AddAt`, terms in the families composed of products (`Linear`, `BiasedLinear`, `FeedForward`, the mixers' products, experts), stacked `A`s, term files and their identity | No terms and terms at their identity: the plain engine's bytes, fused kernels included, as the *Forward unchanged* promise says, with base outputs of both zeros, and the reference that switches terms off; a nonzero term against a separate simple program, with values for which the two places to add differ; stacked against separate, bitwise, where claimed; a sliced and transposed use; streaming, two hosts and guessing on, the same bytes; a model with terms runs on a backend without `TermBack`; a second term kind, made outside the crate, that reads the base output |
 | 4 | The trainer, one host, `BySequence`, `Kept`, `Resident`, cross-entropy, `Adam`, `TermBack` for `LowRank`: LoRA on a made-up Llama on the CPU | Whole-model gradients against numerical ones and the authors' framework; `B` zero gives a nonzero `dB`; the outside term's backward, through the base output; a term on a use it doesn't implement fails to compile; a made-up layer reaches a known best result; an objective over whole sequences against the authors' framework, its reference over several chunks against a separate base forward; an empty token mask with a live auxiliary root updates, and an update with no observation at any root is skipped; a frozen prefix feeding the only term, and a frozen layer whose cache rows a trained one reads; stop and go on; a crash while saving, and one owner failing after another has synced its files (owners simulated here, end to end in step 8), going on from the manifest before; base files unchanged |
@@ -681,6 +681,24 @@ cases:
 - **Kernels to come first on Metal,** after `LinearBack` and attention: attention over positioned spans in one submission, `HeadStats`
   tiled for the trunk's head and the draft's, and terms' and table rows' small products batched by shape, each row's order kept.
 - Each with the workload, revision and setup named before its table, and only on hosts given to it.
+
+## Where it stands
+
+**Step 1 built:** each stage's backward declaration, its place before passes and the trainable parameters it uses (`ParamUse`);
+`ir::backward`, from seeds of values (each a contribution like any other) and of states, down to the lowest trainable parameter, also
+through the kept part of a state an earlier chunk trained (`Seeds::kept`). Backward visits stages latest place first, which every
+gradient's dependencies keep whatever passes moved, so every sum (of a value's gradients, a state's, a parameter's) adds in that
+order; a plan whose places a pass broke is refused. Backward stages keep their states' gradients (`GradientUse`) in their block, and a
+plan orders and keeps them, and those that add to parameters, by those effects. Expert parallelism's fragment is built only for a
+training plan (`StepPlan::for_training`, or stages that use parameters): it covers the stateless stages a pass put in one block's
+place, named by what they write, each of its stages with its own parameters. It runs on the gradient of the one covered value stages
+of later places read, whole or, with that gradient absent, not at all, and contributes only to what its covered stages read with a
+gradient. `Stats<B>`, `Trains<B>`, `TrainsPass<B>` and their lowerers come with compile-fail tests. Backwards are derived from
+GLM-5's, Qwen4's, Qwen3.5's and Llama's prompt plans, with every attention, feed and block of experts trained: each has a backward,
+and Qwen4's guessing layer has none; GLM-5 and Qwen4 also on two and three ranks, every value's gradient summing the same
+contributions in the same order. The contracts that have no user yet come with their first: `Replays` with step 5, `ParamStore<B>`,
+`ParamKey`, `Fold` and `Capture` with step 4, `PlanCtx`'s training request with the trainer. The tiny backward run moves to step 4,
+once step 2's families exist.
 
 ## Not in this plan
 
