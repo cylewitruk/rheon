@@ -38,7 +38,8 @@
 
 ## Non-goals
 
-- Automatic differentiation. Training is checked against numerical gradients instead ([Training](training.md)).
+- Automatic differentiation of operations (a tape or a traced graph). Each op family's backward is written by hand, and the
+  step plan is reversed block by block; training is checked against numerical gradients ([Training](training.md)).
 - A general graph compiler. The plan IR stays coarse (blocks, not ops), because speed comes from fusing across module
   boundaries.
 - Another engine's runtime inside rheon. There is no `backend-mlx`: rheon vendors the kernels it needs and runs them
