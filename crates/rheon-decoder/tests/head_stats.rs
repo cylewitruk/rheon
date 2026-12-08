@@ -1,6 +1,6 @@
 //! A head's statistics against target tokens, and their gradients, in blocks of rows and on whole chunks.
 
-use std::{assert_matches, num::NonZeroUsize, sync::Arc};
+use std::{assert_matches, convert::Infallible, num::NonZeroUsize, sync::Arc};
 
 use half::bf16;
 use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
@@ -13,7 +13,8 @@ use rheon_decoder::{
     Whole,
 };
 use rheon_layers_base::{
-    Contribution, Linear, LinearGrad, Running, TokenStats as _, TokenStatsBack as _,
+    AddAt, Contribution, Linear, LinearGrad, LowRank, LowRankRecord, NoTerm, Running, Term,
+    TermSlot, TokenStats as _, TokenStatsBack as _,
 };
 
 /// A head that takes blocks, and one that doesn't.
@@ -127,11 +128,11 @@ fn scores(shape: Shape, t: DType, x: &[f32]) -> Buffer {
     let ends = |rows| <Blocked as Ends<Backend, Dense>>::scores(&params, rows);
     let mut scores = Backend::new().alloc(&ends(shape.rows)).unwrap();
     run(|b, batch| {
-        <Blocked as Ends<Backend, Dense>>::score(
+        <Blocked as Ends<Backend, Dense>>::score::<NoTerm>(
             b,
             batch,
             &params,
-            &weights,
+            (&weights, &None),
             &buffer(t, x),
             &mut scores,
         )
@@ -154,7 +155,9 @@ where
     let mut out = f32s(shape.rows * 2);
     run(|b, batch| {
         let inputs = [&buffer(t, x), &ids(&targets(shape))];
-        E::score_stats(b, batch, &params, &weights, blocking, inputs, &mut out)
+        let none = Default::default();
+        let ends = (&weights, &none);
+        E::score_stats(b, batch, &params, ends, blocking, inputs, &mut out)
     })?;
     Ok(out.to_f32s())
 }
@@ -219,6 +222,67 @@ fn blocks_give_the_whole_chunks_statistics() {
             for blocking in blockings() {
                 let got = stats::<Blocked>(shape, t, (&x, &w), blocking).unwrap();
                 assert_eq!(bits(&got), bits(&whole), "{shape:?}, {t:?}, {blocking:?}");
+            }
+        }
+    }
+}
+
+/// A head term of rank 2 for `shape`'s head.
+fn head_term(shape: Shape) -> LowRankRecord<Backend> {
+    LowRankRecord {
+        a: Buffer::from_f32s(&values(DType::F32, 2 * shape.hidden, 4)),
+        b: Buffer::from_f32s(&values(DType::F32, shape.vocab * 2, 5)),
+        rank: 2,
+        scale: 0.5,
+    }
+}
+
+#[test]
+fn a_heads_term_scores_its_statistics_whole_or_in_blocks() {
+    for shape in SHAPES {
+        for t in [DType::F32, DType::BF16] {
+            let (x, w) = (values(t, shape.rows * shape.hidden, 2), head_values(shape));
+            let (params, weights) = head(shape, t, &w);
+            let record = head_term(shape);
+            let term = Some((&record, AddAt::Rounded));
+            let inputs = [&buffer(t, &x), &ids(&targets(shape))];
+            // As the head's scores with the term, then their statistics.
+            let mut scores = Backend::new()
+                .alloc(&<Blocked as Ends<Backend, Dense>>::scores(
+                    &params, shape.rows,
+                ))
+                .unwrap();
+            let mut direct = f32s(shape.rows * 2);
+            run(|b, batch| {
+                let head = (&weights, &term);
+                <Blocked as Ends<Backend, Dense>>::score::<LowRank>(
+                    b,
+                    batch,
+                    &params,
+                    head,
+                    inputs[0],
+                    &mut scores,
+                )?;
+                b.token_stats(batch, t, shape.vocab, [&scores, inputs[1]], &mut direct)
+            })
+            .unwrap();
+            let direct = direct.to_f32s();
+            let plain = stats::<Blocked>(shape, t, (&x, &w), Blocking::Whole).unwrap();
+            assert_ne!(bits(&direct), bits(&plain), "{shape:?}, {t:?}");
+            let blocked = |blocking| {
+                let mut out = f32s(shape.rows * 2);
+                run(|b, batch| {
+                    let head = (&weights, &term);
+                    <Blocked as EndsStats<Backend, Dense, LowRank>>::score_stats(
+                        b, batch, &params, head, blocking, inputs, &mut out,
+                    )
+                })
+                .unwrap();
+                out.to_f32s()
+            };
+            for blocking in blockings() {
+                let got = blocked(blocking);
+                assert_eq!(bits(&got), bits(&direct), "{shape:?}, {t:?}, {blocking:?}");
             }
         }
     }
@@ -338,7 +402,7 @@ fn the_path_takes_blocks_only_where_the_head_does_and_they_fit() {
     let two = Blocking::Rows(NonZeroUsize::new(2).unwrap());
     let room = |blocking, pass| {
         let room = <Blocked as EndsStats<Backend, Dense>>::room;
-        room(&params, size, blocking, pass).unwrap()
+        room(&params, &None, size, blocking, pass).unwrap()
     };
     let (forward, added) = (Pass::Forward, Pass::Backward { added: true });
     // Blocks of two: copied rows (8 bytes a row) and targets (4), and scores (256); in the backward seeds (8) and the scores'
@@ -349,18 +413,45 @@ fn the_path_takes_blocks_only_where_the_head_does_and_they_fit() {
     // The chunk at once: its scores, and their gradient in the backward, with nothing copied or kept.
     assert_eq!(room(Blocking::Whole, forward), 8 * 256);
     assert_eq!(room(Blocking::Whole, added), 8 * 2 * 256);
+    // A head's term holds its `f32` values of each block, which the batch keeps until it runs: 256 bytes a row.
+    let record = head_term(shape);
+    let term = Some((&record, AddAt::Rounded));
+    let termed = |blocking| {
+        let room = <Blocked as EndsStats<Backend, Dense, LowRank>>::room;
+        room(&params, &term, size, blocking, forward).unwrap()
+    };
+    assert_eq!(termed(two), room(two, forward) + 8 * 256);
+    assert_eq!(
+        termed(Blocking::Whole),
+        room(Blocking::Whole, forward) + 8 * 256
+    );
+    // A path with the term: blocks at their room, nothing a byte below it, where the whole chunk doesn't fit either.
+    let path = <Blocked as EndsStats<Backend, Dense, LowRank>>::path;
+    let with_term = (&params, &term);
+    assert_eq!(
+        path(&backend, with_term, size, two, termed(two)).unwrap(),
+        two
+    );
+    let below = path(&backend, with_term, size, two, termed(two) - 1);
+    assert_matches!(below, Err(Error::Unsupported(_)));
     // A budget between the paths takes the blocks, for statistics alone and for a training step.
     let budget = usize::midpoint(room(two, added), room(Blocking::Whole, added));
     let alone = <Blocked as EndsStats<Backend, Dense>>::path;
     let training = <Blocked as EndsBack<Backend, Dense>>::path;
-    assert_eq!(alone(&backend, &params, size, two, budget).unwrap(), two);
+    assert_eq!(
+        alone(&backend, (&params, &None), size, two, budget).unwrap(),
+        two
+    );
     assert_eq!(
         training(&backend, &params, size, (two, budget), true).unwrap(),
         two
     );
     // Statistics alone aren't charged the backward's room.
     let small = usize::midpoint(room(two, forward), room(two, added));
-    assert_eq!(alone(&backend, &params, size, two, small).unwrap(), two);
+    assert_eq!(
+        alone(&backend, (&params, &None), size, two, small).unwrap(),
+        two
+    );
     assert_matches!(
         training(&backend, &params, size, (two, small), true),
         Err(Error::Unsupported(_))
@@ -387,6 +478,28 @@ struct Lean;
 impl Ends<Backend, Dense> for Lean {
     type Params = TableParams;
     type Weights = TableWeights<Matrix>;
+    type Terms<R: Send + Sync> = TermSlot<R>;
+
+    fn borrow<R: Send + Sync>(terms: &TermSlot<R>) -> TermSlot<&R> {
+        <Blocked as Ends<Backend, Dense>>::borrow(terms)
+    }
+
+    fn check_terms<T: Term<Backend>>(
+        backend: &Backend,
+        params: &TableParams,
+        weights: &Self::Weights,
+        terms: &TermSlot<T::Record>,
+    ) -> Result<()> {
+        <Blocked as Ends<Backend, Dense>>::check_terms::<T>(backend, params, weights, terms)
+    }
+
+    fn scratch<T: Term<Backend>>(
+        params: &TableParams,
+        terms: &TermSlot<&T::Record>,
+        shape: [usize; 2],
+    ) -> Result<usize> {
+        <Blocked as Ends<Backend, Dense>>::scratch::<T>(params, terms, shape)
+    }
 
     fn embed(
         backend: &Backend,
@@ -403,15 +516,15 @@ impl Ends<Backend, Dense> for Lean {
         <Blocked as Ends<Backend, Dense>>::scores(params, rows)
     }
 
-    fn score(
+    fn score<T: Term<Backend>>(
         backend: &Backend,
         batch: &mut Batch,
         params: &TableParams,
-        weights: &Self::Weights,
+        ends: (&Self::Weights, &TermSlot<&T::Record>),
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        <Blocked as Ends<Backend, Dense>>::score(backend, batch, params, weights, x, out)
+        <Blocked as Ends<Backend, Dense>>::score::<T>(backend, batch, params, ends, x, out)
     }
 }
 
@@ -420,7 +533,13 @@ impl EndsStats<Backend, Dense> for Lean {
         true
     }
 
-    fn room(_: &TableParams, _: [usize; 2], _: Blocking, _: Pass) -> Result<usize> {
+    fn room(
+        _: &TableParams,
+        _: &TermSlot<&Infallible>,
+        _: [usize; 2],
+        _: Blocking,
+        _: Pass,
+    ) -> Result<usize> {
         Ok(1)
     }
 }
@@ -431,9 +550,10 @@ fn the_path_takes_a_forms_own_room_and_refuses_sizes_past_a_number() {
     let (backend, size) = (Backend::new(), [shape.rows, shape.hidden]);
     let (params, _) = head(shape, DType::F32, &head_values(shape));
     let two = Blocking::Rows(NonZeroUsize::new(2).unwrap());
-    let lean = <Lean as EndsStats<Backend, Dense>>::path(&backend, &params, size, two, 1);
+    let head = (&params, &None);
+    let lean = <Lean as EndsStats<Backend, Dense>>::path(&backend, head, size, two, 1);
     assert_eq!(lean.unwrap(), two);
-    let blocked = <Blocked as EndsStats<Backend, Dense>>::path(&backend, &params, size, two, 1);
+    let blocked = <Blocked as EndsStats<Backend, Dense>>::path(&backend, head, size, two, 1);
     assert_matches!(blocked, Err(Error::Unsupported(_)));
     // Rows too wide for a number of bytes: a shape error, before anything is made.
     let wide = [shape.rows, usize::MAX / 2];

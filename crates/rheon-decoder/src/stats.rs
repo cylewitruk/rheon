@@ -7,8 +7,8 @@ use rheon_core::{
     WeightArithmetic,
 };
 use rheon_layers_base::{
-    AddGradient, Contribution, CopyRows, Embedding, ExactLinear, ExactLinearBack, LinearBack,
-    LinearGrad, TokenStats, TokenStatsBack,
+    AddGradient, Contribution, CopyRows, Embedding, ExactLinear, ExactLinearBack, ExactTerm,
+    LinearBack, LinearGrad, NoTerm, Term, TokenStats, TokenStatsBack,
 };
 
 use crate::ends::{Ends, Picking, Table, TableParams, TableWeights};
@@ -139,10 +139,14 @@ impl Layout {
         Ok(widths)
     }
 
-    /// The bytes it holds at once, beside its operands and output: each size's slot, and, for several blocks, what they give
-    /// until joined and, for a contribution added, the whole one it adds. `scores` gives a block's scores. Fails if that is more
-    /// than a number holds.
-    fn room(&self, scores: impl Fn(usize) -> TensorDesc) -> Result<usize> {
+    /// The bytes it holds at once, beside its operands and output: each size's slot, each block's `scratch`, which its batch keeps
+    /// until it runs, and, for several blocks, what they give until joined and, for a contribution added, the whole one it adds.
+    /// `scores` gives a block's scores, and `scratch` what its head's terms hold. Fails if that is more than a number holds.
+    fn room(
+        &self,
+        scores: impl Fn(usize) -> TensorDesc,
+        scratch: impl Fn(usize) -> Result<usize>,
+    ) -> Result<usize> {
         let bytes = |desc: TensorDesc| {
             let len = desc.checked_byte_len();
             len.ok_or_else(|| Error::Shape(format!("room for {:?}", desc.shape)))
@@ -161,6 +165,13 @@ impl Layout {
                 add(bytes(desc)?)?;
             }
         }
+        let size = self.blocking.size(self.rows);
+        let (full, tail) = (self.rows / size, self.rows % size);
+        let kept = scratch(size)?.checked_mul(full);
+        add(kept.ok_or_else(|| Error::Shape("room for a head's terms".into()))?)?;
+        if tail != 0 {
+            add(scratch(tail)?)?;
+        }
         if !self.single() {
             let given = bytes(self.given(self.rows))?;
             add(given)?;
@@ -172,21 +183,30 @@ impl Layout {
     }
 }
 
-/// The statistics of a model's scores against target tokens: its head and [`TokenStats`], over [blocks](Blocking) of rows. The rows
-/// it scores are of its scores' type.
-pub trait EndsStats<B: TokenStats + CopyRows, Q: QuantFormat>: Ends<B, Q> {
+/// The statistics of a model's scores against target tokens: its head, with terms `T`, and [`TokenStats`], over [blocks](Blocking)
+/// of rows. The rows it scores are of its scores' type.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` doesn't give its statistics on `{B}` with weights in format `{Q}` and terms `{T}`",
+    label = "this doesn't implement `EndsStats<{B}, {Q}, {T}>`"
+)]
+pub trait EndsStats<B: TokenStats + CopyRows, Q: QuantFormat, T: Term<B> = NoTerm>:
+    Ends<B, Q>
+{
     /// Whether blocks of rows give the whole chunk's statistics: a row's scores don't depend on the call's width.
     fn blocks() -> bool;
 
-    /// The bytes a call over `shape`'s rows (`[rows, hidden]`) holds at once with `blocking` for `pass`, beside its operands and
-    /// its output. A backend's own scratch for running the call is its own, which a budget reserves apart.
+    /// The bytes a call over `shape`'s rows (`[rows, hidden]`) with the head's `terms` holds at once with `blocking` for `pass`,
+    /// beside its operands and its output. A backend's own scratch for running the call is its own, which a budget reserves apart.
     fn room(
         params: &Self::Params,
+        terms: &Self::Terms<&T::Record>,
         shape: [usize; 2],
         blocking: Blocking,
         pass: Pass,
     ) -> Result<usize> {
-        layout::<B, Q, Self>(params, shape, blocking, pass)?.room(|rows| Self::scores(params, rows))
+        let scratch = |rows| Self::scratch::<T>(params, terms, [rows, shape[1]]);
+        layout::<B, Q, Self>(params, shape, blocking, pass)?
+            .room(|rows| Self::scores(params, rows), scratch)
     }
 
     /// The widths of rows, in bytes, that such a call copies with [`CopyRows`].
@@ -199,19 +219,19 @@ pub trait EndsStats<B: TokenStats + CopyRows, Q: QuantFormat>: Ends<B, Q> {
         layout::<B, Q, Self>(params, shape, blocking, pass)?.copied()
     }
 
-    /// The path of statistics alone over `shape`'s rows (`[rows, hidden]`), chosen before the step: `wanted`, if the head takes
-    /// blocks, `backend` copies their rows and their room fits `budget`; else the whole chunk, if its room does. Fails if neither
-    /// fits.
+    /// The path of statistics alone over `shape`'s rows (`[rows, hidden]`), with the head's `terms`, chosen before the step:
+    /// `wanted`, if the head takes blocks, `backend` copies their rows and their room fits `budget`; else the whole chunk, if its
+    /// room does. Fails if neither fits.
     fn path(
         backend: &B,
-        params: &Self::Params,
+        (params, terms): (&Self::Params, &Self::Terms<&T::Record>),
         shape: [usize; 2],
         wanted: Blocking,
         budget: usize,
     ) -> Result<Blocking> {
-        chosen::<B, Q, Self>(
+        chosen::<B, Q, T, Self>(
             backend,
-            params,
+            (params, terms),
             shape,
             (wanted, Self::blocks()),
             (budget, &[Pass::Forward]),
@@ -225,12 +245,12 @@ pub trait EndsStats<B: TokenStats + CopyRows, Q: QuantFormat>: Ends<B, Q> {
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        weights: &Self::Weights,
+        ends: (&Self::Weights, &Self::Terms<&T::Record>),
         blocking: Blocking,
         inputs: [&B::Buffer; 2],
         stats: &mut B::Buffer,
     ) -> Result<()> {
-        let chunk = Chunk::of::<Q, Self>(
+        let chunk = Chunk::of::<Q, T, Self>(
             backend,
             params,
             inputs,
@@ -246,7 +266,7 @@ pub trait EndsStats<B: TokenStats + CopyRows, Q: QuantFormat>: Ends<B, Q> {
             let slot = held.slot::<Q, Self>(backend, batch, params, &chunk, (start, rows))?;
             let Slot { copied, scores, .. } = slot;
             let (x, targets) = operands(copied.as_ref(), &chunk);
-            Self::score(backend, batch, params, weights, x, scores)?;
+            Self::score::<T>(backend, batch, params, ends, x, scores)?;
             if layout.single() {
                 return backend.token_stats(batch, dtype, vocab, [scores, targets], stats);
             }
@@ -258,7 +278,7 @@ pub trait EndsStats<B: TokenStats + CopyRows, Q: QuantFormat>: Ends<B, Q> {
     }
 }
 
-/// The gradients of [`EndsStats`].
+/// The gradients of [`EndsStats`], of a head without terms: a term's share of them comes with its backward.
 pub trait EndsBack<B, Q: QuantFormat>: EndsStats<B, Q>
 where
     B: TokenStatsBack + CopyRows + AddGradient + LinearGrad,
@@ -295,7 +315,9 @@ where
     ) -> Result<Blocking> {
         let takes = Self::blocks() && Self::blocks_back();
         let passes = [Pass::Forward, Pass::Backward { added }];
-        chosen::<B, Q, Self>(backend, params, shape, (wanted, takes), (budget, &passes))
+        let none = Self::Terms::default();
+        let head = (params, &none);
+        chosen::<B, Q, NoTerm, Self>(backend, head, shape, (wanted, takes), (budget, &passes))
     }
 
     /// Encodes the gradient of the rows `x` (`inputs`, with their targets, as for [`EndsStats::score_stats`]) from their statistics'
@@ -319,7 +341,7 @@ where
     ) -> Result<()> {
         let pass = Pass::Backward { added: dx.add };
         let takes = Self::blocks() && Self::blocks_back();
-        let chunk = Chunk::of::<Q, Self>(backend, params, inputs, (blocking, pass), takes)?;
+        let chunk = Chunk::of::<Q, NoTerm, Self>(backend, params, inputs, (blocking, pass), takes)?;
         let layout = chunk.layout;
         TensorDesc::new(DType::F32, [layout.rows, 2]).check_bytes(dstats.byte_len())?;
         layout.given(layout.rows).check_bytes(dx.out.byte_len())?;
@@ -336,7 +358,8 @@ where
                 ..
             } = slot;
             let (x, targets) = operands(copied.as_ref(), &chunk);
-            Self::score(backend, batch, params, weights, x, scores)?;
+            let none = Self::Terms::default();
+            Self::score::<NoTerm>(backend, batch, params, (weights, &none), x, scores)?;
             if let Some(seeds) = seeds.as_mut() {
                 let from = [CacheRows {
                     buffer: dstats,
@@ -399,17 +422,24 @@ fn copies<B: CopyRows>(backend: &B, widths: &[usize]) -> bool {
 
 /// The path of `E` over `shape`'s rows for each of `passes`: `wanted`, if `takes` (the head takes blocks for them), `backend`
 /// copies their rows and each's room fits `budget`; else the whole chunk, if each's room does. Rooms and copies are `E`'s own.
-fn chosen<B: TokenStats + CopyRows, Q: QuantFormat, E: EndsStats<B, Q> + ?Sized>(
+fn chosen<B, Q, T, E>(
     backend: &B,
-    params: &E::Params,
+    (params, terms): (&E::Params, &E::Terms<&T::Record>),
     shape: [usize; 2],
     (wanted, takes): (Blocking, bool),
     (budget, passes): (usize, &[Pass]),
-) -> Result<Blocking> {
+) -> Result<Blocking>
+where
+    B: TokenStats + CopyRows,
+    Q: QuantFormat,
+    T: Term<B>,
+    E: EndsStats<B, Q, T> + ?Sized,
+{
     let fits = |blocking| {
         for &pass in passes {
             let widths = E::copied(params, shape, blocking, pass)?;
-            if !copies(backend, &widths) || E::room(params, shape, blocking, pass)? > budget {
+            let room = E::room(params, terms, shape, blocking, pass)?;
+            if !copies(backend, &widths) || room > budget {
                 return Ok::<_, Error>(false);
             }
         }
@@ -436,7 +466,7 @@ struct Chunk<'a, B: Backend> {
 impl<'a, B: TokenStats + CopyRows> Chunk<'a, B> {
     /// The chunk of `[x, targets]`, scored as `E` scores, a target a row, with `blocking` for `pass`. Fails unless `x` holds rows
     /// of its scores' type, or for blocks unless the head `takes` them and `backend` copies their rows.
-    fn of<Q: QuantFormat, E: EndsStats<B, Q> + ?Sized>(
+    fn of<Q: QuantFormat, T: Term<B>, E: EndsStats<B, Q, T> + ?Sized>(
         backend: &B,
         params: &E::Params,
         [x, targets]: [&'a B::Buffer; 2],
@@ -454,11 +484,8 @@ impl<'a, B: TokenStats + CopyRows> Chunk<'a, B> {
             )));
         }
         layout.hidden = width / size;
-        let blocks = takes
-            && copies(
-                backend,
-                &E::copied(params, [rows, layout.hidden], blocking, pass)?,
-            );
+        let copied = E::copied(params, [rows, layout.hidden], blocking, pass)?;
+        let blocks = takes && copies(backend, &copied);
         if !(layout.single() || blocks) {
             return Err(Error::Unsupported(
                 "blocks of a head that doesn't take them, or whose rows its backend doesn't copy",
@@ -568,11 +595,47 @@ fn joined<B: CopyRows>(
 pub struct AtOnce;
 
 /// A [`Table`] that scores a chunk in blocks of rows, where the backend's products of a row, and their input gradients, don't
-/// depend on the call's width.
+/// depend on the call's width, nor its head's terms ([`ExactTerm`]). A term that doesn't say so takes a chunk at once only:
+///
+/// ```
+/// # use rheon_backend_cpu::Backend;
+/// # use rheon_core::{Backend as _, Dense, Result};
+/// # use rheon_decoder::{AtOnce, EndsStats, Table, Whole};
+/// # use rheon_layers_base::{Term, TermUse};
+/// struct Wide;
+///
+/// impl Term<Backend> for Wide {
+///     type Record = ();
+/// #   fn fits((): &(), _: [usize; 2]) -> Result<()> { Ok(()) }
+/// #   fn scratch((): &(), _: TermUse, _: usize) -> Result<usize> { Ok(0) }
+/// #   fn add(_: &Backend, _: &mut <Backend as rheon_core::Backend>::Batch, _: TermUse, (): &(),
+/// #       _: &<Backend as rheon_core::Backend>::Buffer, _: &mut <Backend as rheon_core::Backend>::Buffer) -> Result<()> { Ok(()) }
+/// }
+///
+/// fn scored<E: EndsStats<Backend, Dense, Wide>>() {}
+/// scored::<Table<Whole, AtOnce>>();
+/// ```
+///
+/// ```compile_fail
+/// # use rheon_backend_cpu::Backend;
+/// # use rheon_core::{Backend as _, Dense, Result};
+/// # use rheon_decoder::{Blocks, EndsStats, Table, Whole};
+/// # use rheon_layers_base::{Term, TermUse};
+/// # struct Wide;
+/// # impl Term<Backend> for Wide {
+/// #   type Record = ();
+/// #   fn fits((): &(), _: [usize; 2]) -> Result<()> { Ok(()) }
+/// #   fn scratch((): &(), _: TermUse, _: usize) -> Result<usize> { Ok(0) }
+/// #   fn add(_: &Backend, _: &mut <Backend as rheon_core::Backend>::Batch, _: TermUse, (): &(),
+/// #       _: &<Backend as rheon_core::Backend>::Buffer, _: &mut <Backend as rheon_core::Backend>::Buffer) -> Result<()> { Ok(()) }
+/// # }
+/// fn scored<E: EndsStats<Backend, Dense, Wide>>() {}
+/// scored::<Table<Whole, Blocks>>();
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct Blocks;
 
-impl<B, Q: QuantFormat, P: Picking<B>> EndsStats<B, Q> for Table<P, AtOnce>
+impl<B, Q: QuantFormat, P: Picking<B>, T: Term<B>> EndsStats<B, Q, T> for Table<P, AtOnce>
 where
     B: Embedding<Q> + TokenStats + CopyRows,
 {
@@ -581,7 +644,8 @@ where
     }
 }
 
-impl<B, Q: QuantFormat, P: Picking<B>> EndsStats<B, Q> for Table<P, Blocks>
+/// Blocks take a head and terms whose rows' scores don't depend on the call's width.
+impl<B, Q: QuantFormat, P: Picking<B>, T: ExactTerm<B>> EndsStats<B, Q, T> for Table<P, Blocks>
 where
     B: Embedding<Q> + ExactLinear<Q> + TokenStats + CopyRows,
 {

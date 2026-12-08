@@ -4,7 +4,10 @@ use rheon_core::{
     Backend, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc,
     WeightArithmetic,
 };
-use rheon_layers_base::{Binary, CopyRows, Elementwise, Linear, NormParams, RmsNormOnce};
+use rheon_layers_base::{
+    Binary, CopyRows, Elementwise, Linear, NormParams, RmsNormOnce, Term, TermSlot, borrow_slot,
+    check_slot, product_with,
+};
 use rheon_layers_residual::Streams;
 
 use crate::Layout;
@@ -33,6 +36,19 @@ pub trait DraftJoin<B: Backend, Q: QuantFormat>: 'static {
     type Params: Clone + fmt::Debug + PartialEq + Send + Sync;
     /// What a model keeps.
     type Weights: Send + Sync;
+    /// Each of its products' term, if it has one, of records `R`; none by default.
+    type Terms<R: Send + Sync>: Default + Send + Sync;
+
+    /// `terms`, their records borrowed.
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R>;
+
+    /// Fails unless each of `terms` fits its product in a join of `params` and `weights`.
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+    ) -> Result<()>;
 
     /// Whether a join fits streams `streams`. Asked when a model is made.
     fn check(params: &Self::Params, weights: &Self::Weights, streams: &impl Streams) -> Result<()>;
@@ -47,13 +63,13 @@ pub trait DraftJoin<B: Backend, Q: QuantFormat>: 'static {
         out: &mut B::Buffer,
     ) -> Result<()>;
 
-    /// Encodes the join of each row of `rows`, the trunk's streams, and of `embedded`, the embedding of the token after it, into
-    /// `out`, streams of the same size.
-    fn encode(
+    /// Encodes the join, of weights and terms `join`, of each row of `rows`, the trunk's streams, and of `embedded`, the embedding of
+    /// the token after it, into `out`, streams of the same size.
+    fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        weights: &Self::Weights,
+        join: (&Self::Weights, &Self::Terms<&T::Record>),
         rows: &B::Buffer,
         embedded: &B::Buffer,
         out: &mut B::Buffer,
@@ -67,6 +83,13 @@ pub struct NoDraft;
 impl<B: Backend, Q: QuantFormat> DraftJoin<B, Q> for NoDraft {
     type Params = ();
     type Weights = ();
+    type Terms<R: Send + Sync> = ();
+
+    fn borrow<R: Send + Sync>((): &()) {}
+
+    fn check_terms<T: Term<B>>(_: &B, (): &(), (): &(), (): &()) -> Result<()> {
+        Ok(())
+    }
 
     fn check((): &(), (): &(), _: &impl Streams) -> Result<()> {
         Err(Error::Unsupported("a layer that guesses"))
@@ -82,11 +105,11 @@ impl<B: Backend, Q: QuantFormat> DraftJoin<B, Q> for NoDraft {
         Err(Error::Unsupported("a layer that guesses"))
     }
 
-    fn encode(
+    fn encode<T: Term<B>>(
         _: &B,
         _: &mut B::Batch,
         (): &(),
-        (): &(),
+        _: (&(), &()),
         _: &B::Buffer,
         _: &B::Buffer,
         _: &mut B::Buffer,
@@ -113,6 +136,15 @@ pub struct StreamJoinParams {
     pub eps: f32,
 }
 
+/// Something for each of [`StreamJoin`]'s products, such as its term.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StreamJoinTerms<S> {
+    /// Of the embedding.
+    pub embed: S,
+    /// Of the streams.
+    pub stream: S,
+}
+
 /// Weights of a [`StreamJoin`].
 #[derive(Debug)]
 pub struct StreamJoinWeights<M, B: Backend> {
@@ -133,6 +165,24 @@ where
 {
     type Params = StreamJoinParams;
     type Weights = StreamJoinWeights<B::Matrix, B>;
+    type Terms<R: Send + Sync> = StreamJoinTerms<TermSlot<R>>;
+
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R> {
+        StreamJoinTerms {
+            embed: borrow_slot(&terms.embed),
+            stream: borrow_slot(&terms.stream),
+        }
+    }
+
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        _: &Self::Params,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+    ) -> Result<()> {
+        check_slot::<B, Q, T>(backend, &weights.embed, &terms.embed)?;
+        check_slot::<B, Q, T>(backend, &weights.stream, &terms.stream)
+    }
 
     fn check(params: &Self::Params, weights: &Self::Weights, streams: &impl Streams) -> Result<()> {
         let fits = params.dtype == streams.dtype()
@@ -161,11 +211,11 @@ where
         backend.copy_rows(batch, width, from, out)
     }
 
-    fn encode(
+    fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        weights: &Self::Weights,
+        (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
         rows: &B::Buffer,
         embedded: &B::Buffer,
         out: &mut B::Buffer,
@@ -183,7 +233,7 @@ where
             width: hidden,
             eps: params.eps,
         };
-        let exact = WeightArithmetic::default();
+        let exact = (t, WeightArithmetic::default());
         let mut normed = b.alloc_unset(&desc(count))?;
         b.rms_norm_once(
             batch,
@@ -193,11 +243,13 @@ where
             &mut normed,
         )?;
         let mut joined = b.alloc_unset(&desc(count))?;
-        b.matmul(batch, t, exact, &weights.embed, &normed, &mut joined)?;
+        let embed = &weights.embed;
+        product_with::<B, Q, T>(b, batch, exact, embed, terms.embed, &normed, &mut joined)?;
         let mut normed = b.alloc_unset(&desc(wide))?;
         b.rms_norm_once(batch, &norm, Some(&weights.stream_norm), rows, &mut normed)?;
         let mut turned = b.alloc_unset(&desc(wide))?;
-        b.matmul(batch, t, exact, &weights.stream, &normed, &mut turned)?;
+        let stream = &weights.stream;
+        product_with::<B, Q, T>(b, batch, exact, stream, terms.stream, &normed, &mut turned)?;
         // The embedding beside each stream.
         let beside: Vec<_> = (0..wide)
             .map(|at| CacheRows {

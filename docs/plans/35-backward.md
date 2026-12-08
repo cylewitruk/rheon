@@ -334,6 +334,28 @@ not to a weight format. The base matrix keeps its format, layout, encodings and 
   (`Product::encode` with its term, or a family that takes terms): `Ends` and GLM-5's lowering call it instead of `matmul`, in step 3.
   A composed model takes its term type as a parameter of `Decoder`, `NoTerm` by default, and GLM-5 on `Glm5`, so models written today
   compile unchanged.
+- **In a composed model.** Each part kind that runs products (`Feed`, `Mixer` and the `Keys` and `Reading` it is made of, `TokenPart`,
+  `DraftJoin`, `Ends`) names its terms as it names its weights, `type Terms<R>`, a slot for each of its products (grouped keys'
+  queries, keys, values and output, and gated keys' gates; an index's queries and key; a gated SwiGLU's three; a scaled feed's own and
+  its gate's; n-grams' key and value; a stream join's two; `Table`'s head), each an `Option<(R, AddAt)>`, empty by default. The model
+  holds `Terms<T::Record>`; the calls that run products take `Terms<&T::Record>`, which each part kind borrows from its own, so records
+  leased from a parameter store later fit the same calls. A whole kernel's (`GatedDelta`) take none until step 9, `Either` and `Same`
+  take both arms', and a table's rows wait for step 14, so `Table` takes its head's only, also where the head is the embedding's table,
+  whose lookups stay as they are. `Decoder<M, B, E, T = NoTerm>` holds them beside `Loaded`: each part's (the feed beside routed
+  experts too), the head's, and the layer that guesses' parts' and join's. `Decoder::new` and `with_experts` give none. `with_terms`
+  takes them as the model is built and gives a decoder of a new identity, so a sequence made with the base model's weights is refused
+  by it. Each part kind checks its terms against its weights, settings and state use (a reader that makes no keys takes no key terms,
+  an arm not chosen takes none), each record's dimensions through `Term::fits` (new) against `Linear::shape`; so a record of another
+  shape, or in a place the part has no product, is refused there, not at a step. A part's rows don't depend on each other, and a
+  decoder picks rows (the last ones it scores, the guessing layer's last pairs) and scores in blocks on that, so its terms must give
+  each row alone: `T: ExactTerm<B>`, which promises that the same bytes of a row, of its base output (or sums, inside the rounding),
+  record and arithmetic give the same bytes whatever the call's width (`NoTerm` and `LowRank` claim it; an outside term that reads the
+  base output, DoRA and VeRA can). It says nothing of the base product's own rows, whose qualifications stay as they are. The head's
+  statistics take the term type (`EndsStats<B, Q, T>`, `EndsBack<B, Q, T>`) and score through the same terms; `Blocks` keeps `T:
+  ExactTerm<B>` beside `ExactLinear` for callers without a decoder, `AtOnce` takes any term, and a compile-fail test calls a blocked
+  head directly with an outside term without it. A blocked backward is qualified again in step 4. A term says what scratch a call holds
+  for its rows (`Term::scratch`), and the head's room counts what its batch keeps of it. Routed experts and the router come next in
+  step 3; the shortcut's products (hyper-connections) with step 9.
 - **Where it is added** (`AddAt`) is part of the product's arithmetic, set by the model's contract per product and profile: after the
   base's rounding, `Y = T(base + term)`, which every backend can compose, a term's zero being added as `−0.0`, which leaves every base
   value's bits as they are, both zeros included, for every value but a NaN; or before it, which only a kernel with the base can do. A
@@ -759,9 +781,21 @@ biased products, and for the feed-forward layer the steps its device's `exp` car
 identity, every bit of its plain ones. They wait for a GPU, and pass with the CPU in CUDA's place. Metal's take the CPU's within bounds
 of the largest value (in `f32` 2e-6, 7.5e-7 measured; in `bf16` 2^-7, 2.4e-3 measured) and its additions bitwise, but where a nonzero
 term meets a subnormal or makes one, which Metal flushes; at the identity, every bit of Metal's plain product and layer, stacked or
-not, over widths among which stacking changes its bytes; a term inside a layer's product refused, its batch left as it was. Left for
-step 3: the decoder's parts, experts, the router and GLM-5, uses sliced and transposed, stacked `A`s, term files, and the model-level
-checks.
+not, over widths among which stacking changes its bytes; a term inside a layer's product refused, its batch left as it was. A composed
+model's parts take terms as the bullet [in a composed model](#trainable-terms) says: `Feed`, `Mixer` with its `Keys` and `Reading`,
+`TokenPart`, `DraftJoin` and `Ends` name a slot for each product (`GatedDelta` none yet), `Decoder<M, B, E, T>` holds them, and
+`with_terms` checks them and gives a model of its own; `EndsStats` takes the term type, and `EndsBack` stays without terms until a
+term's backward gives its share (step 4). On the CPU, a made-up Qwen4 with experts, n-grams and its layer that guesses: every term at
+its identity leaves every byte of its scores and guesses; each of its 41 products' terms alone, in `f32`, gives the model with that
+product's matrix merged (`W + s · B · A`) within 2e-6 of the larger of each value and one (5.7e-7 measured), and moves it 5e-4 at least
+from the plain model (6.3e-4 measured); in `bf16`, a term added inside its product's rounding gives other bytes than after it, on each
+product where the two round apart; records of another shape, of rank 0, of another kind of part, of another layer's experts, of a join
+without a layer that guesses, and of keys or values in a layer that only reads are refused as the model is built, and a sequence of the
+model without terms is refused by the one with. A head's term gives the statistics of its scores bitwise, whole or in blocks, and its
+values count in the head's room; a blocked head refuses a term without `ExactTerm` (a compile-fail test); in `bf16` a feed-forward
+layer adds each term after the rounding or inside it, as its products do, and the two differ. On Metal the parts' families are the ones
+its tests above qualify. Left for step 3: experts' records, the router and GLM-5, uses sliced and transposed, stacked `A`s, term files,
+and the model-level checks.
 
 ## Not in this plan
 

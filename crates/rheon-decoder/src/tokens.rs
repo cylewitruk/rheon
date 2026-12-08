@@ -8,6 +8,7 @@ use rheon_core::{
 };
 use rheon_layers_base::{
     BiasedLinear, Binary, Elementwise, Embedding, KeptTensor, NormParams, Product, RmsNormOnce,
+    Term, TermSlot, borrow_slot,
 };
 use rheon_layers_embed::{GateParams, NGramHash, NGramIds, StreamGate};
 use rheon_layers_residual::Streams;
@@ -24,6 +25,19 @@ pub trait TokenPart<B: Backend, Q: QuantFormat, S: State<B>>: 'static {
     type Params: Clone + fmt::Debug + PartialEq + Send + Sync;
     /// What a part keeps.
     type Weights: Send + Sync;
+    /// Each of its products' term, if it has one, of records `R`; none by default.
+    type Terms<R: Send + Sync>: Default + Send + Sync;
+
+    /// `terms`, their records borrowed.
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R>;
+
+    /// Fails unless each of `terms` fits its product in a part of `params` and `weights`.
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+    ) -> Result<()>;
 
     /// Whether a part fits the model's `streams` and a state with settings `state`, which it uses as `effect` says. Asked when a
     /// model is made.
@@ -35,14 +49,14 @@ pub trait TokenPart<B: Backend, Q: QuantFormat, S: State<B>>: 'static {
         effect: Effect,
     ) -> Result<()>;
 
-    /// Encodes `out`, the streams after the part, of `streams`, for all sequences of a step: rows of the first one come first in
-    /// `tokens`, `streams` and `out`. Its rows of tables are those given, which the host gathered, if any.
+    /// Encodes `out`, the streams after the part of weights and terms `part`, of `streams`, for all sequences of a step: rows of the
+    /// first one come first in `tokens`, `streams` and `out`. Its rows of tables are those given, which the host gathered, if any.
     #[expect(clippy::too_many_arguments, reason = "the operands of a part")]
-    fn encode(
+    fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        weights: &Self::Weights,
+        part: (&Self::Weights, &Self::Terms<&T::Record>),
         tokens: (&B::Buffer, Option<&B::Buffer>),
         streams: &B::Buffer,
         states: &mut [Held<'_, B, S>],
@@ -91,16 +105,23 @@ impl<B: Backend, Q: QuantFormat, S: State<B>> TokenPart<B, Q, S> for NoTokens {
     type Params = Never;
     type Weights = Never;
     type Pending = Never;
+    type Terms<R: Send + Sync> = ();
+
+    fn borrow<R: Send + Sync>((): &()) {}
+
+    fn check_terms<T: Term<B>>(_: &B, params: &Never, _: &Never, (): &()) -> Result<()> {
+        match *params {}
+    }
 
     fn check(params: &Never, _: &Never, _: &impl Streams, _: &S::Params, _: Effect) -> Result<()> {
         match *params {}
     }
 
-    fn encode(
+    fn encode<T: Term<B>>(
         _: &B,
         _: &mut B::Batch,
         params: &Never,
-        _: &Never,
+        _: (&Never, &()),
         _: (&B::Buffer, Option<&B::Buffer>),
         _: &B::Buffer,
         _: &mut [Held<'_, B, S>],
@@ -234,6 +255,15 @@ impl<M, R> Tables<M, R> {
     }
 }
 
+/// Something for each of [`NGrams`]' products, such as its term.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NGramsTerms<S> {
+    /// Of the keys.
+    pub key: S,
+    /// Of the value.
+    pub value: S,
+}
+
 /// Weights of [`NGrams`].
 #[derive(Debug)]
 pub struct NGramsWeights<M, B: Backend, R = Infallible> {
@@ -269,6 +299,24 @@ where
     type Params = NGramsParams;
     type Weights = NGramsWeights<B::Matrix, B, R>;
     type Pending = (R::Gather, usize);
+    type Terms<P: Send + Sync> = NGramsTerms<TermSlot<P>>;
+
+    fn borrow<P: Send + Sync>(terms: &Self::Terms<P>) -> Self::Terms<&P> {
+        NGramsTerms {
+            key: borrow_slot(&terms.key),
+            value: borrow_slot(&terms.value),
+        }
+    }
+
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        _: &NGramsParams,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+    ) -> Result<()> {
+        weights.key.check_slot::<Q, T>(backend, &terms.key)?;
+        weights.value.check_slot::<Q, T>(backend, &terms.value)
+    }
 
     fn check(
         params: &NGramsParams,
@@ -314,11 +362,11 @@ where
         Ok(())
     }
 
-    fn encode(
+    fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         p: &NGramsParams,
-        weights: &Self::Weights,
+        (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
         (tokens, gathered): (&B::Buffer, Option<&B::Buffer>),
         streams: &B::Buffer,
         states: &mut [Held<'_, B, S>],
@@ -359,14 +407,10 @@ where
             }
         };
         let wide = p.widths()?.1;
-        let stored = WeightArithmetic::Stored;
+        let stored = (t, WeightArithmetic::Stored);
         let (mut key, mut value) = (alloc(wide)?, alloc(p.hidden)?);
-        weights
-            .key
-            .encode::<Q>(b, batch, t, stored, embedded, &mut key)?;
-        weights
-            .value
-            .encode::<Q>(b, batch, t, stored, embedded, &mut value)?;
+        (weights.key).encode_slot::<Q, T>(b, batch, stored, terms.key, embedded, &mut key)?;
+        (weights.value).encode_slot::<Q, T>(b, batch, stored, terms.value, embedded, &mut value)?;
         let norm = NormParams {
             dtype: t,
             width: p.hidden,

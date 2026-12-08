@@ -12,12 +12,15 @@ mod keys;
 mod reading;
 
 pub use attention::{
-    Attention, AttentionParams, AttentionWeights, HeadNorms, NoNorms, NoRotation, PartialRotary,
-    RmsHeads, RmsHeadsWeights, Rotary, Rotation, Which,
+    Attention, AttentionParams, AttentionTerms, AttentionWeights, HeadNorms, NoNorms, NoRotation,
+    PartialRotary, RmsHeads, RmsHeadsWeights, Rotary, Rotation, Which,
 };
 pub use delta::{GatedDelta, GatedDeltaLayer};
-pub use indexed::{Indexed, IndexedParams, IndexedWeights};
-pub use keys::{GatedGrouped, GatedGroupedWeights, Grouped, GroupedWeights, Keys, KeysCx};
+pub use indexed::{Indexed, IndexedParams, IndexedTerms, IndexedWeights};
+pub use keys::{
+    GatedGrouped, GatedGroupedTerms, GatedGroupedWeights, Grouped, GroupedTerms, GroupedWeights,
+    Keys, KeysCx,
+};
 pub use reading::Reading;
 pub use rheon_states::{Either, Or};
 
@@ -27,6 +30,7 @@ use rheon_core::{
     Backend, Error, QuantFormat, Result,
     ir::{Effect, StepShape},
 };
+use rheon_layers_base::Term;
 use rheon_states::{Held, State};
 
 /// What reads the past, with weights in format `Q`.
@@ -41,6 +45,19 @@ pub trait Mixer<B: Backend, Q: QuantFormat>: 'static {
     type State: State<B>;
     /// What a layer keeps.
     type Weights: Send + Sync;
+    /// Each of its products' term, if it has one, of records `R`; none by default.
+    type Terms<R: Send + Sync>: Default + Send + Sync;
+
+    /// `terms`, their records borrowed.
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R>;
+
+    /// Fails unless each of `terms` fits a product that a layer of `params` and `weights` runs, using its state as `effect` says.
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        layer: (&Self::Params, &Self::Weights),
+        terms: &Self::Terms<T::Record>,
+        effect: Effect,
+    ) -> Result<()>;
 
     /// Whether a layer fits a state with settings `state`, which it uses as `effect` says. Asked when a model is made.
     fn check(
@@ -50,13 +67,13 @@ pub trait Mixer<B: Backend, Q: QuantFormat>: 'static {
         effect: Effect,
     ) -> Result<()>;
 
-    /// Encodes a layer, for all sequences of a step: rows of the first one come first in `x` and `out`.
+    /// Encodes a layer of weights and terms `layer`, for all sequences of a step: rows of the first one come first in `x` and `out`.
     #[expect(clippy::too_many_arguments, reason = "the operands of a layer")]
-    fn encode(
+    fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        weights: &Self::Weights,
+        layer: (&Self::Weights, &Self::Terms<&T::Record>),
         shape: StepShape,
         x: &B::Buffer,
         states: &mut [Held<'_, B, Self::State>],
@@ -74,6 +91,20 @@ where
     type Params = Or<A::Params, C::Params>;
     type State = Either<A::State, C::State>;
     type Weights = Or<A::Weights, C::Weights>;
+    type Terms<R: Send + Sync> = Option<ArmTerms<B, Q, A, C, R>>;
+
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R> {
+        borrow_either::<B, Q, A, C, R>(terms.as_ref())
+    }
+
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        layer: (&Self::Params, &Self::Weights),
+        terms: &Self::Terms<T::Record>,
+        effect: Effect,
+    ) -> Result<()> {
+        check_either::<B, Q, A, C, T>(backend, layer.0, layer.1, terms.as_ref(), effect)
+    }
 
     fn check(
         params: &Self::Params,
@@ -88,11 +119,11 @@ where
         }
     }
 
-    fn encode(
+    fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        weights: &Self::Weights,
+        (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
         shape: StepShape,
         x: &B::Buffer,
         states: &mut [Held<'_, B, Self::State>],
@@ -105,12 +136,13 @@ where
                 Or::Second(own) => second.push(own),
             }
         }
-        match (params, weights) {
-            (Or::First(p), Or::First(w)) if second.is_empty() => {
-                A::encode(backend, batch, p, w, shape, x, &mut first, out)
+        let empty = (A::Terms::default(), C::Terms::default());
+        match (params, weights, arms(terms.as_ref(), (&empty.0, &empty.1))) {
+            (Or::First(p), Or::First(w), (Some(t), _)) if second.is_empty() => {
+                A::encode::<T>(backend, batch, p, (w, t), shape, x, &mut first, out)
             }
-            (Or::Second(p), Or::Second(w)) if first.is_empty() => {
-                C::encode(backend, batch, p, w, shape, x, &mut second, out)
+            (Or::Second(p), Or::Second(w), (_, Some(t))) if first.is_empty() => {
+                C::encode::<T>(backend, batch, p, (w, t), shape, x, &mut second, out)
             }
             _ => Err(mixed()),
         }
@@ -130,6 +162,20 @@ where
     type Params = Or<A::Params, C::Params>;
     type State = A::State;
     type Weights = Or<A::Weights, C::Weights>;
+    type Terms<R: Send + Sync> = Option<ArmTerms<B, Q, A, C, R>>;
+
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R> {
+        borrow_either::<B, Q, A, C, R>(terms.as_ref())
+    }
+
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        layer: (&Self::Params, &Self::Weights),
+        terms: &Self::Terms<T::Record>,
+        effect: Effect,
+    ) -> Result<()> {
+        check_either::<B, Q, A, C, T>(backend, layer.0, layer.1, terms.as_ref(), effect)
+    }
 
     fn check(
         params: &Self::Params,
@@ -144,23 +190,85 @@ where
         }
     }
 
-    fn encode(
+    fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        weights: &Self::Weights,
+        (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
         shape: StepShape,
         x: &B::Buffer,
         states: &mut [Held<'_, B, Self::State>],
         out: &mut B::Buffer,
     ) -> Result<()> {
-        match (params, weights) {
-            (Or::First(p), Or::First(w)) => A::encode(backend, batch, p, w, shape, x, states, out),
-            (Or::Second(p), Or::Second(w)) => {
-                C::encode(backend, batch, p, w, shape, x, states, out)
+        let empty = (A::Terms::default(), C::Terms::default());
+        match (params, weights, arms(terms.as_ref(), (&empty.0, &empty.1))) {
+            (Or::First(p), Or::First(w), (Some(t), _)) => {
+                A::encode::<T>(backend, batch, p, (w, t), shape, x, states, out)
+            }
+            (Or::Second(p), Or::Second(w), (_, Some(t))) => {
+                C::encode::<T>(backend, batch, p, (w, t), shape, x, states, out)
             }
             _ => Err(mixed()),
         }
+    }
+}
+
+/// The terms of a layer of one of two kinds, `A` or `C`.
+type ArmTerms<B, Q, A, C, R> = Or<<A as Mixer<B, Q>>::Terms<R>, <C as Mixer<B, Q>>::Terms<R>>;
+
+/// Terms of two kinds of layers, borrowed.
+fn borrow_either<B, Q, A, C, R>(
+    terms: Option<&ArmTerms<B, Q, A, C, R>>,
+) -> Option<ArmTerms<B, Q, A, C, &R>>
+where
+    B: Backend,
+    Q: QuantFormat,
+    A: Mixer<B, Q>,
+    C: Mixer<B, Q>,
+    R: Send + Sync,
+{
+    terms.map(|terms| match terms {
+        Or::First(terms) => Or::First(A::borrow(terms)),
+        Or::Second(terms) => Or::Second(C::borrow(terms)),
+    })
+}
+
+/// Fails unless `terms`, if any, are of the kind of layer that `params` and `weights` are, and fit it.
+fn check_either<B, Q, A, C, T>(
+    backend: &B,
+    params: &Or<A::Params, C::Params>,
+    weights: &Or<A::Weights, C::Weights>,
+    terms: Option<&ArmTerms<B, Q, A, C, T::Record>>,
+    effect: Effect,
+) -> Result<()>
+where
+    B: Backend,
+    Q: QuantFormat,
+    A: Mixer<B, Q>,
+    C: Mixer<B, Q>,
+    T: Term<B>,
+{
+    match (params, weights, terms) {
+        (_, _, None) => Ok(()),
+        (Or::First(p), Or::First(w), Some(Or::First(t))) => {
+            A::check_terms::<T>(backend, (p, w), t, effect)
+        }
+        (Or::Second(p), Or::Second(w), Some(Or::Second(t))) => {
+            C::check_terms::<T>(backend, (p, w), t, effect)
+        }
+        _ => Err(mixed()),
+    }
+}
+
+/// Each arm's terms: those given, the other arm's none; or, if none are given, `empty`.
+const fn arms<'t, F, S>(
+    terms: Option<&'t Or<F, S>>,
+    empty: (&'t F, &'t S),
+) -> (Option<&'t F>, Option<&'t S>) {
+    match terms {
+        None => (Some(empty.0), Some(empty.1)),
+        Some(Or::First(terms)) => (Some(terms), None),
+        Some(Or::Second(terms)) => (None, Some(terms)),
     }
 }
 

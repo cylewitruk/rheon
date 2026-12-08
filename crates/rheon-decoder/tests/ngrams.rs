@@ -8,8 +8,10 @@ use rheon_core::{
     Backend as _, Completion as _, DType, Dense, DenseMatrix, Queue as _, ReadBack as _, Result,
     TableRows, TensorDesc, TensorSource as _, TensorView, WeightArithmetic, ir::Effect,
 };
-use rheon_decoder::{NGrams, NGramsParams, NGramsWeights, Tables, TokenPart};
-use rheon_layers_base::{Embedding, KeptTensor, Linear, NormParams, Product, RmsNormOnce as _};
+use rheon_decoder::{NGrams, NGramsParams, NGramsTerms, NGramsWeights, Tables, TokenPart};
+use rheon_layers_base::{
+    Embedding, KeptTensor, Linear, NoTerm, NormParams, Product, RmsNormOnce as _,
+};
 use rheon_layers_embed::{GateParams, NGramHash, NGramIds as _, StreamGate as _};
 use rheon_layers_residual::Streams;
 use rheon_states::{Access, Held, Place, Recurrent, State as _};
@@ -214,11 +216,11 @@ fn run_with<R: TableRows>(
             )?)
         };
         let mut batch = queue.batch();
-        <Part<R> as TokenPart<Backend, Dense, Recurrent>>::encode(
+        <Part<R> as TokenPart<Backend, Dense, Recurrent>>::encode::<NoTerm>(
             &b,
             &mut batch,
             &params,
-            &weights,
+            (&weights, &NGramsTerms::default()),
             (&tokens, gathered.as_ref()),
             &streams,
             &mut held,

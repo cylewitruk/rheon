@@ -12,11 +12,11 @@ use rheon_layers_attn::{
     AttendParams, CacheRows, PickBlocks as _, PoolKeys as _, PooledIndex, PooledRows, Rotate as _,
     RotateParams, Softmax, Span, UNPICKED,
 };
-use rheon_layers_base::{Loader, NormParams, Product, RmsNormOnce as _};
+use rheon_layers_base::{Loader, NoTerm, NormParams, Product, RmsNormOnce as _};
 use rheon_mixers::{
-    Attention, AttentionParams, AttentionWeights, GatedGrouped, GatedGroupedWeights, Grouped,
-    GroupedWeights, Indexed, IndexedParams, IndexedWeights, Mixer, PartialRotary, RmsHeads,
-    RmsHeadsWeights,
+    Attention, AttentionParams, AttentionTerms, AttentionWeights, GatedGrouped,
+    GatedGroupedWeights, Grouped, GroupedWeights, Indexed, IndexedParams, IndexedWeights, Mixer,
+    PartialRotary, RmsHeads, RmsHeadsWeights,
 };
 use rheon_states::{Access, Held, Place, State};
 use rheon_weights_safetensors::Safetensors;
@@ -210,11 +210,11 @@ fn run(case: &Case, topk: usize, cuts: &[usize]) -> Result<Vec<f32>> {
             at,
         }];
         let shape = StepShape::Prefill { tokens: at.rows };
-        <Layer as Mixer<Backend, Dense>>::encode(
+        <Layer as Mixer<Backend, Dense>>::encode::<NoTerm>(
             &b,
             &mut batch,
             &params,
-            &weights,
+            (&weights, &AttentionTerms::default()),
             shape,
             &case.rows(start..end),
             &mut held,

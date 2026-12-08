@@ -9,7 +9,7 @@ use rheon_core::{
     TensorDesc, TensorSource as _, TensorView,
 };
 use rheon_decoder::{Feed, Gated, GatedWeights, Scaled, ScaledParams, ScaledWeights};
-use rheon_layers_base::Linear;
+use rheon_layers_base::{Linear, NoTerm};
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_weights_safetensors::Safetensors;
 
@@ -61,11 +61,12 @@ fn a_shared_expert_scaled_by_its_gate_is_the_authors() {
     let queue = backend.new_queue().unwrap();
     let mut batch = queue.batch();
     let arithmetic = RecordArithmetic::default();
-    <Scaled<Gated> as Feed<Backend, Dense>>::encode(
+    <Scaled<Gated> as Feed<Backend, Dense>>::encode::<NoTerm>(
         &backend,
         &mut batch,
         &params,
         &weights,
+        &ScaledWeights::default(),
         &arithmetic,
         &x,
         &mut out,

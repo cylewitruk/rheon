@@ -3,7 +3,9 @@ use std::{fmt, marker::PhantomData, sync::Arc};
 use rheon_core::{
     Backend, CacheRows, DType, Error, QuantFormat, Result, TensorDesc, WeightArithmetic,
 };
-use rheon_layers_base::{CopyRows, Embedding};
+use rheon_layers_base::{
+    CopyRows, Embedding, Term, TermSlot, TermUse, borrow_slot, check_slot, product_with,
+};
 
 use crate::stats::AtOnce;
 
@@ -17,6 +19,19 @@ pub trait Ends<B: Backend, Q: QuantFormat>: 'static {
     type Params: Clone + fmt::Debug + PartialEq + Send + Sync;
     /// What a model keeps.
     type Weights: Send + Sync;
+    /// Each of its products' term, if it has one, of records `R`; none by default.
+    type Terms<R: Send + Sync>: Default + Send + Sync;
+
+    /// `terms`, their records borrowed.
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R>;
+
+    /// Fails unless each of `terms` fits its product in ends of `params` and `weights`.
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+    ) -> Result<()>;
 
     /// Encodes the rows of `tokens`, which are `u32`.
     fn embed(
@@ -31,12 +46,20 @@ pub trait Ends<B: Backend, Q: QuantFormat>: 'static {
     /// Descriptor of the scores of `rows` rows.
     fn scores(params: &Self::Params, rows: usize) -> TensorDesc;
 
-    /// Encodes scores of rows, which are normed.
-    fn score(
+    /// The bytes that `terms` hold beside the scores, in a call of [`score`](Self::score) over `shape`'s rows (`[rows, hidden]`).
+    /// Fails if that is more than a number holds.
+    fn scratch<T: Term<B>>(
+        params: &Self::Params,
+        terms: &Self::Terms<&T::Record>,
+        shape: [usize; 2],
+    ) -> Result<usize>;
+
+    /// Encodes scores of rows, which are normed, with weights and terms `ends`.
+    fn score<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        weights: &Self::Weights,
+        ends: (&Self::Weights, &Self::Terms<&T::Record>),
         x: &B::Buffer,
         out: &mut B::Buffer,
     ) -> Result<()>;
@@ -148,6 +171,21 @@ pub struct TableWeights<M> {
 impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>, S: 'static> Ends<B, Q> for Table<P, S> {
     type Params = TableParams;
     type Weights = TableWeights<B::Matrix>;
+    /// The head's: the embedding's rows take none yet, also where the head is the same table.
+    type Terms<R: Send + Sync> = TermSlot<R>;
+
+    fn borrow<R: Send + Sync>(terms: &TermSlot<R>) -> TermSlot<&R> {
+        borrow_slot(terms)
+    }
+
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        _: &TableParams,
+        weights: &Self::Weights,
+        terms: &TermSlot<T::Record>,
+    ) -> Result<()> {
+        check_slot::<B, Q, T>(backend, &weights.head, terms)
+    }
 
     fn embed(
         backend: &B,
@@ -164,16 +202,33 @@ impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>, S: 'static> Ends<B, Q> for 
         TensorDesc::new(params.dtype, [rows, params.vocab])
     }
 
-    fn score(
+    fn scratch<T: Term<B>>(
+        params: &TableParams,
+        head: &TermSlot<&T::Record>,
+        [rows, hidden]: [usize; 2],
+    ) -> Result<usize> {
+        head.map_or(Ok(0), |(record, at)| {
+            let usage = TermUse {
+                dtype: params.dtype,
+                arithmetic: WeightArithmetic::Stored,
+                at,
+                inputs: hidden,
+                outputs: params.vocab,
+            };
+            T::scratch(record, usage, rows)
+        })
+    }
+
+    fn score<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &TableParams,
-        weights: &Self::Weights,
+        (weights, head): (&Self::Weights, &TermSlot<&T::Record>),
         x: &B::Buffer,
         out: &mut B::Buffer,
     ) -> Result<()> {
-        let stored = WeightArithmetic::Stored;
-        backend.matmul(batch, params.dtype, stored, &weights.head, x, out)
+        let stored = (params.dtype, WeightArithmetic::Stored);
+        product_with::<B, Q, T>(backend, batch, stored, &weights.head, *head, x, out)
     }
 
     fn picks(backend: &B, width: usize) -> bool {

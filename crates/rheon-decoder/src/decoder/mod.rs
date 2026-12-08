@@ -14,6 +14,7 @@ use rheon_core::{
     lower::LowerCx,
     sequence::{Boundary, Cut},
 };
+use rheon_layers_base::{ExactTerm, NoTerm, Term};
 use rheon_layers_moe::RouteBoundary;
 use rheon_layers_residual::{Residual, ResidualKind, Streams as _};
 use rheon_mixers::Mixer;
@@ -47,6 +48,110 @@ type TokenWeights<M, B> =
     <<M as Model>::Tokens as TokenPart<B, <M as Model>::Quant, StateOf<M, B>>>::Weights;
 type EndParams<M, B> = <<M as Model>::Ends as Ends<B, <M as Model>::Quant>>::Params;
 type EndWeights<M, B> = <<M as Model>::Ends as Ends<B, <M as Model>::Quant>>::Weights;
+
+type MixerTerms<M, B, R> = <<M as Model>::Mixer as Mixer<B, <M as Model>::Quant>>::Terms<R>;
+type FeedTerms<M, B, R> = <<M as Model>::Feed as Feed<B, <M as Model>::Quant>>::Terms<R>;
+type TokenTerms<M, B, R> =
+    <<M as Model>::Tokens as TokenPart<B, <M as Model>::Quant, StateOf<M, B>>>::Terms<R>;
+type EndTerms<M, B, R> = <<M as Model>::Ends as Ends<B, <M as Model>::Quant>>::Terms<R>;
+type JoinTerms<M, B, R> = <<M as Model>::Join as DraftJoin<B, <M as Model>::Quant>>::Terms<R>;
+
+/// The terms of a part's products, of records `R`, as its kind takes them: of the feed beside routed experts, if any.
+pub type PartTerms<M, B, R> = Work<MixerTerms<M, B, R>, FeedTerms<M, B, R>, TokenTerms<M, B, R>>;
+
+/// The terms of a model's products, of term `T`.
+pub struct DecoderTerms<M: Model, B: Backend, T: Term<B>>
+where
+    M::Mixer: Mixer<B, M::Quant>,
+    M::Feed: Feed<B, M::Quant>,
+    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Ends: Ends<B, M::Quant>,
+    M::Join: DraftJoin<B, M::Quant>,
+{
+    /// Each part's, as the model's parts are numbered: the layer that guesses' after the layers'.
+    pub parts: Vec<PartTerms<M, B, T::Record>>,
+    /// The head's.
+    pub ends: EndTerms<M, B, T::Record>,
+    /// The layer that guesses' join's, if it has one and they have any.
+    pub join: Option<JoinTerms<M, B, T::Record>>,
+}
+
+impl<M: Model, B: Backend, T: Term<B>> DecoderTerms<M, B, T>
+where
+    M::Mixer: Mixer<B, M::Quant>,
+    M::Feed: Feed<B, M::Quant>,
+    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Ends: Ends<B, M::Quant>,
+    M::Join: DraftJoin<B, M::Quant>,
+{
+    /// None, for the parts of `loaded`.
+    pub fn empty(loaded: &Loaded<M, B>) -> Self {
+        let draft = loaded.draft.iter().flat_map(|draft| &draft.parts);
+        let parts = (loaded.parts.iter().chain(draft))
+            .map(|part| match &part.work {
+                Work::Mixer(_) => Work::Mixer(Default::default()),
+                Work::Feed(_) => Work::Feed(Default::default()),
+                Work::Experts(layer, _) => Work::Experts(*layer, None),
+                Work::Tokens(_) => Work::Tokens(Default::default()),
+            })
+            .collect();
+        Self {
+            parts,
+            ends: Default::default(),
+            join: None,
+        }
+    }
+
+    /// Fails unless they are one for each part of `loaded`, of its kind, and each fits its product.
+    fn check(&self, backend: &B, loaded: &Loaded<M, B>) -> Result<()> {
+        let draft = loaded.draft.iter().flat_map(|draft| &draft.parts);
+        let parts: Vec<_> = loaded.parts.iter().chain(draft).collect();
+        if parts.len() != self.parts.len() {
+            return Err(Error::InvalidConfig(format!(
+                "terms of {} parts for a model of {}",
+                self.parts.len(),
+                parts.len()
+            )));
+        }
+        for (at, (part, terms)) in parts.into_iter().zip(&self.parts).enumerate() {
+            match (&part.work, terms) {
+                (Work::Mixer((used, params, weights)), Work::Mixer(terms)) => {
+                    let layer = (params, weights);
+                    M::Mixer::check_terms::<T>(backend, layer, terms, used.effect)?;
+                }
+                (Work::Feed((params, weights)), Work::Feed(terms)) => {
+                    M::Feed::check_terms::<T>(backend, params, weights, terms)?;
+                }
+                (
+                    Work::Experts(layer, Some((params, weights))),
+                    Work::Experts(own, Some(terms)),
+                ) if layer == own => {
+                    M::Feed::check_terms::<T>(backend, params, weights, terms)?;
+                }
+                (Work::Experts(layer, _), Work::Experts(own, None)) if layer == own => {}
+                (Work::Tokens((_, params, weights)), Work::Tokens(terms)) => {
+                    M::Tokens::check_terms::<T>(backend, params, weights, terms)?;
+                }
+                _ => {
+                    return Err(Error::InvalidConfig(format!(
+                        "terms of another kind of part for part {at}"
+                    )));
+                }
+            }
+        }
+        let (params, weights) = &loaded.ends;
+        M::Ends::check_terms::<T>(backend, params, weights, &self.ends)?;
+        match (&self.join, &loaded.draft) {
+            (None, _) => Ok(()),
+            (Some(terms), Some(draft)) => {
+                M::Join::check_terms::<T>(backend, &draft.join.0, &draft.join.1, terms)
+            }
+            (Some(_), None) => Err(Error::InvalidConfig(
+                "terms of a join for a model without a layer that guesses".into(),
+            )),
+        }
+    }
+}
 
 /// Settings and weights of what a part does.
 pub type WorkOf<M, B> = Work<
@@ -109,8 +214,8 @@ where
     pub last: <M::Shortcut as ResidualKind>::Last<B>,
 }
 
-/// A decoder with the choices of `M`, and routed experts `E` if it has any.
-pub struct Decoder<M: Model, B: Backend, E = NoExperts>
+/// A decoder with the choices of `M`, routed experts `E` if it has any, and terms `T` on its products, which give each row alone.
+pub struct Decoder<M: Model, B: Backend, E = NoExperts, T: Term<B> = NoTerm>
 where
     M::Mixer: Mixer<B, M::Quant>,
     M::Feed: Feed<B, M::Quant>,
@@ -126,6 +231,7 @@ where
     experts: E,
     /// The layer that guesses, if it has one: the number of its first part, and its layout.
     guessing: Option<(u16, DraftLayout)>,
+    terms: DecoderTerms<M, B, T>,
 }
 
 impl<M: Model, B: Backend> Decoder<M, B>
@@ -245,6 +351,7 @@ where
                 Work::Feed(_) => {}
             }
         }
+        let terms = DecoderTerms::empty(&loaded);
         Ok(Self {
             backend,
             config,
@@ -252,7 +359,51 @@ where
             loaded,
             experts,
             guessing: guessing.map(|layout| (first, layout)),
+            terms,
         })
+    }
+
+    /// The model with `terms` on its products: a model of its own, so that a sequence of this one is refused by it. Fails unless
+    /// they are one for each part, of its kind, and each fits its product.
+    pub fn with_terms<T: ExactTerm<B>>(
+        self,
+        terms: DecoderTerms<M, B, T>,
+    ) -> Result<Decoder<M, B, E, T>> {
+        terms.check(&self.backend, &self.loaded)?;
+        Ok(Decoder {
+            states: self.states.to_vec().into(),
+            backend: self.backend,
+            config: self.config,
+            loaded: self.loaded,
+            experts: self.experts,
+            guessing: self.guessing,
+            terms,
+        })
+    }
+}
+
+impl<M: Model, B: Backend, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Decoder<M, B, E, T>
+where
+    M::Mixer: Mixer<B, M::Quant>,
+    M::Feed: Feed<B, M::Quant>,
+    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Ends: Ends<B, M::Quant>,
+    M::Join: DraftJoin<B, M::Quant>,
+{
+    /// The terms on its products.
+    pub const fn terms(&self) -> &DecoderTerms<M, B, T> {
+        &self.terms
+    }
+
+    /// The terms of the layer that guesses' join, borrowed: none if it has none.
+    fn join_terms(&self) -> JoinTerms<M, B, &T::Record> {
+        (self.terms.join.as_ref()).map_or_else(Default::default, M::Join::borrow)
+    }
+
+    /// The terms of part `at`'s products.
+    fn part_terms(&self, at: u16) -> Result<&PartTerms<M, B, T::Record>> {
+        (self.terms.parts.get(usize::from(at)))
+            .ok_or_else(|| Error::InvalidConfig(format!("no part {at}")))
     }
 
     /// The model's routed experts.
@@ -295,7 +446,8 @@ where
     }
 }
 
-impl<M: Model, B, E: ExpertPart<B, M::Quant>> Architecture<B> for Decoder<M, B, E>
+impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Architecture<B>
+    for Decoder<M, B, E, T>
 where
     B: Residual<M::Shortcut>,
     M::Mixer: Mixer<B, M::Quant>,
@@ -408,9 +560,17 @@ where
                 else {
                     return Err(other_kind(*sublayer));
                 };
+                let none = Default::default();
+                let terms = match self.part_terms(*sublayer)? {
+                    Work::Feed(terms) | Work::Experts(_, Some(terms)) => terms,
+                    Work::Experts(_, None) => &none,
+                    _ => return Err(other_kind(*sublayer)),
+                };
+                let terms = M::Feed::borrow(terms);
                 let mut out = b.alloc(&self.input_rows(stage, cx)?)?;
                 let x = cx.values.buffer(stage.inputs[0])?;
-                M::Feed::encode(b, cx.batch, params, weights, arithmetic, x, &mut out)?;
+                let feed = (params, weights, &terms);
+                M::Feed::encode::<T>(b, cx.batch, feed.0, feed.1, feed.2, arithmetic, x, &mut out)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(out))
             }
             block if self.experts.owns(block) => {
@@ -452,7 +612,8 @@ where
                 let read =
                     TensorDesc::count_rows(shortcut.dtype(), shortcut.hidden(), x.byte_len())?;
                 let mut scores = b.alloc(&M::Ends::scores(&ends.0, read))?;
-                M::Ends::score(b, cx.batch, &ends.0, &ends.1, x, &mut scores)?;
+                let head = M::Ends::borrow(&self.terms.ends);
+                M::Ends::score::<T>(b, cx.batch, &ends.0, (&ends.1, &head), x, &mut scores)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(scores))
             }
             _ => self.residual(stage, cx),
@@ -460,7 +621,7 @@ where
     }
 }
 
-impl<M: Model, B, E: ExpertPart<B, M::Quant>> Decoder<M, B, E>
+impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Decoder<M, B, E, T>
 where
     B: Residual<M::Shortcut>,
     M::Mixer: Mixer<B, M::Quant>,
@@ -492,6 +653,10 @@ where
         let Work::Mixer((used, params, weights)) = &self.part(sublayer)?.work else {
             return Err(other_kind(sublayer));
         };
+        let Work::Mixer(terms) = self.part_terms(sublayer)? else {
+            return Err(other_kind(sublayer));
+        };
+        let terms = M::Mixer::borrow(terms);
         if let Some((first, guessing)) = &self.guessing
             && sublayer == *first
         {
@@ -500,11 +665,11 @@ where
         let mut out = b.alloc(&self.input_rows(stage, cx)?)?;
         let (shape, x) = (cx.shape(), cx.values.buffer(stage.inputs[0])?);
         let mut states = layers(cx.sequences.held(used.state)?)?;
-        M::Mixer::encode(
+        M::Mixer::encode::<T>(
             b,
             cx.batch,
             params,
-            weights,
+            (weights, &terms),
             shape,
             x,
             &mut states,
@@ -523,6 +688,10 @@ where
         let Work::Tokens((used, params, weights)) = &self.part(sublayer)?.work else {
             return Err(other_kind(sublayer));
         };
+        let Work::Tokens(terms) = self.part_terms(sublayer)? else {
+            return Err(other_kind(sublayer));
+        };
+        let terms = M::Tokens::borrow(terms);
         let (b, shortcut) = (&*self.backend, &self.loaded.shortcut);
         let mut out = b.alloc_unset(&shortcut.streams(cx.sequences.tokens()))?;
         let v = &*cx.values;
@@ -533,11 +702,11 @@ where
             .map(|&rows| v.buffer(rows))
             .transpose()?;
         let mut states = layers(cx.sequences.held(used.state)?)?;
-        M::Tokens::encode(
+        M::Tokens::encode::<T>(
             b,
             cx.batch,
             params,
-            weights,
+            (weights, &terms),
             (tokens, rows),
             streams,
             &mut states,
@@ -705,7 +874,7 @@ fn layers<B: Backend, S: State<B>>(
 }
 
 /// Its steps are cut after each router whose route lands on the host.
-impl<M: Model, B, E: ExpertPart<B, M::Quant>> Drive<B> for Decoder<M, B, E>
+impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Drive<B> for Decoder<M, B, E, T>
 where
     B: Residual<M::Shortcut> + ReadBack,
     M::Mixer: Mixer<B, M::Quant>,

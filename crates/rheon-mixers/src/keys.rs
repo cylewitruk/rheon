@@ -4,7 +4,9 @@ use rheon_core::{
     Backend, CacheRows, Error, QuantFormat, Result, TensorDesc, WeightArithmetic, ir::Effect,
 };
 use rheon_layers_attn::{AttendParams, KeyedRows, Span};
-use rheon_layers_base::{BiasedLinear, Binary, CopyRows, Elementwise, Product, Unary};
+use rheon_layers_base::{
+    BiasedLinear, Binary, CopyRows, Elementwise, Product, Term, TermSlot, Unary, borrow_slot,
+};
 use rheon_states::{Access, Held, RowTensor, Rows, RowsParams, State};
 
 use crate::Which;
@@ -41,6 +43,19 @@ pub trait Keys<B: Backend, Q: QuantFormat>: 'static {
     type Weights: Send + Sync;
     /// What [`make`](Self::make) gives [`output`](Self::output) besides the queries, for one call.
     type Carried;
+    /// Each of its products' term, if it has one, of records `R`; none by default.
+    type Terms<R: Send + Sync>: Default + Send + Sync;
+
+    /// `terms`, their records borrowed.
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R>;
+
+    /// Fails unless each of `terms` fits a product that a layer of `weights` runs, using its state as `effect` says.
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+        effect: Effect,
+    ) -> Result<()>;
 
     /// Whether a layer fits a state with settings `state`, of which it reads `window` rows at most; all, if there is none.
     fn check(
@@ -51,12 +66,12 @@ pub trait Keys<B: Backend, Q: QuantFormat>: 'static {
         effect: Effect,
     ) -> Result<()>;
 
-    /// The queries of the rows of `x`, and what the output needs of them. A layer that writes `states` also makes their keys and
-    /// values. `norm` and `rotate` are the attention's own, given which heads or how many.
-    fn make(
+    /// The queries of the rows of `x`, and what the output needs of them, of a layer of weights and terms `layer`. A layer that
+    /// writes `states` also makes their keys and values. `norm` and `rotate` are the attention's own, given which heads or how many.
+    fn make<T: Term<B>>(
         cx: &KeysCx<'_, B>,
         batch: &mut B::Batch,
-        weights: &Self::Weights,
+        layer: (&Self::Weights, &Self::Terms<&T::Record>),
         x: &B::Buffer,
         states: &mut [Held<'_, B, Self::State>],
         norm: impl Fn(&mut B::Batch, Which, B::Buffer) -> Result<B::Buffer>,
@@ -66,11 +81,11 @@ pub trait Keys<B: Backend, Q: QuantFormat>: 'static {
     /// What each sequence reads.
     fn keyed<'a>(states: &'a [Held<'_, B, Self::State>]) -> Result<Vec<KeyedRows<'a, B>>>;
 
-    /// Encodes the layer's output, of what the heads read.
-    fn output(
+    /// Encodes the output of a layer of weights and terms `layer`, of what the heads read.
+    fn output<T: Term<B>>(
         cx: &KeysCx<'_, B>,
         batch: &mut B::Batch,
-        weights: &Self::Weights,
+        layer: (&Self::Weights, &Self::Terms<&T::Record>),
         carried: Self::Carried,
         read: &B::Buffer,
         out: &mut B::Buffer,
@@ -111,6 +126,30 @@ pub struct GroupedWeights<M, B: Backend> {
     pub output: Product<M, B>,
 }
 
+/// Something for each of [`Grouped`]'s products, such as its term.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GroupedTerms<S> {
+    /// Of the queries.
+    pub queries: S,
+    /// Of the keys.
+    pub keys: S,
+    /// Of the values.
+    pub values: S,
+    /// Of the output.
+    pub output: S,
+}
+
+impl<R> GroupedTerms<TermSlot<R>> {
+    fn borrowed(&self) -> GroupedTerms<TermSlot<&R>> {
+        GroupedTerms {
+            queries: borrow_slot(&self.queries),
+            keys: borrow_slot(&self.keys),
+            values: borrow_slot(&self.values),
+            output: borrow_slot(&self.output),
+        }
+    }
+}
+
 impl<B, Q> Keys<B, Q> for Grouped
 where
     B: BiasedLinear<Q> + CopyRows,
@@ -119,6 +158,34 @@ where
     type State = Rows;
     type Weights = GroupedWeights<B::Matrix, B>;
     type Carried = ();
+    type Terms<R: Send + Sync> = GroupedTerms<TermSlot<R>>;
+
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R> {
+        terms.borrowed()
+    }
+
+    /// A layer that doesn't write its state makes no keys or values, and takes no terms of theirs.
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+        effect: Effect,
+    ) -> Result<()> {
+        weights
+            .queries
+            .check_slot::<Q, T>(backend, &terms.queries)?;
+        weights.output.check_slot::<Q, T>(backend, &terms.output)?;
+        match &weights.keyed {
+            Some([keys, values]) if effect == Effect::Writes => {
+                keys.check_slot::<Q, T>(backend, &terms.keys)?;
+                values.check_slot::<Q, T>(backend, &terms.values)
+            }
+            _ if terms.keys.is_none() && terms.values.is_none() => Ok(()),
+            _ => Err(Error::InvalidConfig(
+                "terms of keys or values for a layer that makes none".into(),
+            )),
+        }
+    }
 
     fn check(
         p: &AttendParams,
@@ -146,30 +213,36 @@ where
         Ok(())
     }
 
-    fn make(
+    fn make<T: Term<B>>(
         cx: &KeysCx<'_, B>,
         batch: &mut B::Batch,
-        weights: &Self::Weights,
+        (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
         x: &B::Buffer,
         states: &mut [Held<'_, B, Rows>],
         norm: impl Fn(&mut B::Batch, Which, B::Buffer) -> Result<B::Buffer>,
         rotate: impl Fn(&mut B::Batch, usize, B::Buffer) -> Result<B::Buffer>,
     ) -> Result<(B::Buffer, ())> {
         let (b, p) = (cx.backend, cx.params);
-        let made = |batch: &mut B::Batch, product: &Product<B::Matrix, B>, width, which| {
+        let stored = (p.dtype, WeightArithmetic::Stored);
+        let made = |batch: &mut B::Batch,
+                    (product, slot): (&Product<B::Matrix, B>, TermSlot<&T::Record>),
+                    width,
+                    which| {
             let mut heads = cx.alloc(width)?;
-            product.encode::<Q>(b, batch, p.dtype, WeightArithmetic::Stored, x, &mut heads)?;
+            product.encode_slot::<Q, T>(b, batch, stored, slot, x, &mut heads)?;
             norm(batch, which, heads)
         };
-        let queries = made(batch, &weights.queries, p.heads * p.key, Which::Queries)?;
+        let queries = (&weights.queries, terms.queries);
+        let queries = made(batch, queries, p.heads * p.key, Which::Queries)?;
         let queries = rotate(batch, p.heads, queries)?;
         let writes = states.iter().any(|s| matches!(s.step, Access::Write(_)));
         if !writes {
             return Ok((queries, ()));
         }
         let [keys, values] = weights.keyed.as_ref().ok_or_else(no_keys)?;
-        let keys = made(batch, keys, p.key_heads * p.key, Which::Keys)?;
+        let keys = made(batch, (keys, terms.keys), p.key_heads * p.key, Which::Keys)?;
         let keys = rotate(batch, p.key_heads, keys)?;
+        let values = (values, terms.values);
         let values = made(batch, values, p.key_heads * p.value, Which::Values)?;
         let mut start = 0;
         for held in states {
@@ -205,22 +278,16 @@ where
             .collect()
     }
 
-    fn output(
+    fn output<T: Term<B>>(
         cx: &KeysCx<'_, B>,
         batch: &mut B::Batch,
-        weights: &Self::Weights,
+        (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
         (): (),
         read: &B::Buffer,
         out: &mut B::Buffer,
     ) -> Result<()> {
-        weights.output.encode::<Q>(
-            cx.backend,
-            batch,
-            cx.params.dtype,
-            WeightArithmetic::Stored,
-            read,
-            out,
-        )
+        let stored = (cx.params.dtype, WeightArithmetic::Stored);
+        (weights.output).encode_slot::<Q, T>(cx.backend, batch, stored, terms.output, read, out)
     }
 }
 
@@ -238,6 +305,15 @@ pub struct GatedGroupedWeights<M, B: Backend> {
     pub gates: Product<M, B>,
 }
 
+/// Something for each of [`GatedGrouped`]'s products, such as its term.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GatedGroupedTerms<S> {
+    /// As [`Grouped`]'s.
+    pub grouped: GroupedTerms<S>,
+    /// Of the gates.
+    pub gates: S,
+}
+
 impl<B, Q> Keys<B, Q> for GatedGrouped
 where
     B: BiasedLinear<Q> + CopyRows + Elementwise,
@@ -247,6 +323,25 @@ where
     type Weights = GatedGroupedWeights<B::Matrix, B>;
     /// The gates of the step's rows.
     type Carried = B::Buffer;
+    type Terms<R: Send + Sync> = GatedGroupedTerms<TermSlot<R>>;
+
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R> {
+        GatedGroupedTerms {
+            grouped: terms.grouped.borrowed(),
+            gates: borrow_slot(&terms.gates),
+        }
+    }
+
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+        effect: Effect,
+    ) -> Result<()> {
+        let grouped = (&weights.grouped, &terms.grouped);
+        <Grouped as Keys<B, Q>>::check_terms::<T>(backend, grouped.0, grouped.1, effect)?;
+        weights.gates.check_slot::<Q, T>(backend, &terms.gates)
+    }
 
     fn check(
         p: &AttendParams,
@@ -258,10 +353,10 @@ where
         <Grouped as Keys<B, Q>>::check(p, &weights.grouped, state, window, effect)
     }
 
-    fn make(
+    fn make<T: Term<B>>(
         cx: &KeysCx<'_, B>,
         batch: &mut B::Batch,
-        weights: &Self::Weights,
+        (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
         x: &B::Buffer,
         states: &mut [Held<'_, B, Rows>],
         norm: impl Fn(&mut B::Batch, Which, B::Buffer) -> Result<B::Buffer>,
@@ -269,10 +364,11 @@ where
     ) -> Result<(B::Buffer, B::Buffer)> {
         let (b, p) = (cx.backend, cx.params);
         let mut gates = cx.alloc(p.heads * p.value)?;
-        let stored = WeightArithmetic::Stored;
-        (weights.gates).encode::<Q>(b, batch, p.dtype, stored, x, &mut gates)?;
+        let stored = (p.dtype, WeightArithmetic::Stored);
+        (weights.gates).encode_slot::<Q, T>(b, batch, stored, terms.gates, x, &mut gates)?;
+        let grouped = (&weights.grouped, &terms.grouped);
         let (queries, ()) =
-            <Grouped as Keys<B, Q>>::make(cx, batch, &weights.grouped, x, states, norm, rotate)?;
+            <Grouped as Keys<B, Q>>::make::<T>(cx, batch, grouped, x, states, norm, rotate)?;
         Ok((queries, gates))
     }
 
@@ -280,10 +376,10 @@ where
         <Grouped as Keys<B, Q>>::keyed(states)
     }
 
-    fn output(
+    fn output<T: Term<B>>(
         cx: &KeysCx<'_, B>,
         batch: &mut B::Batch,
-        weights: &Self::Weights,
+        (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
         gates: B::Buffer,
         read: &B::Buffer,
         out: &mut B::Buffer,
@@ -293,6 +389,7 @@ where
         let (mut open, mut scaled) = (cx.alloc(width)?, cx.alloc(width)?);
         b.unary(batch, t, Unary::Sigmoid, &gates, &mut open)?;
         b.binary(batch, t, Binary::Multiply, read, &open, &mut scaled)?;
-        <Grouped as Keys<B, Q>>::output(cx, batch, &weights.grouped, (), &scaled, out)
+        let grouped = (&weights.grouped, &terms.grouped);
+        <Grouped as Keys<B, Q>>::output::<T>(cx, batch, grouped, (), &scaled, out)
     }
 }

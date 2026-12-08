@@ -3,7 +3,8 @@
 use std::convert::Infallible;
 
 use rheon_core::{
-    Backend, DType, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc, WeightArithmetic,
+    Backend, Batch as _, DType, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc,
+    WeightArithmetic,
 };
 
 use crate::Linear;
@@ -72,6 +73,13 @@ pub trait Term<B: Backend>: Send + Sync + 'static {
     /// Whether it reads the base output. A product with a bias then gives it the output without its bias.
     const READS_BASE: bool = false;
 
+    /// Fails unless `record` fits a product of `shape`, `[outputs, inputs]`.
+    fn fits(record: &Self::Record, shape: [usize; 2]) -> Result<()>;
+
+    /// Bytes of its own buffers that a call holds beside its product's output, for the rows of a product that `usage` describes,
+    /// until its batch runs; what a backend's families hold to run it is theirs. Fails if that is more than a number holds.
+    fn scratch(record: &Self::Record, usage: TermUse, rows: usize) -> Result<usize>;
+
     /// Encodes `out = T(out + t(x, out))` for the rows of `x` and of `out`, where `out` holds the product's base output, rounded
     /// to the activation type: the term added after the base's rounding. Fails unless `record` fits `usage`'s widths.
     fn add(
@@ -122,12 +130,80 @@ pub fn rounded<B: Linear<Q>, Q: QuantFormat, T: Term<B> + ?Sized>(
     T::add(backend, batch, usage, record, x, out)
 }
 
+/// A term that gives each row alone: the same bytes of a row, of its base output (or sums, inside the rounding), record and
+/// arithmetic give the same bytes, whatever the call's width. It says nothing of the base product's own rows.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` may not give each row alone on `{B}`",
+    label = "this doesn't implement `ExactTerm<{B}>`"
+)]
+pub trait ExactTerm<B: Backend>: Term<B> {}
+
+/// A product's term, if it has one, and where it is added.
+pub type TermSlot<R> = Option<(R, AddAt)>;
+
+/// `slot`, its record borrowed.
+pub fn borrow_slot<R>(slot: &TermSlot<R>) -> TermSlot<&R> {
+    slot.as_ref().map(|(record, at)| (record, *at))
+}
+
+/// Fails unless the term in `slot`, if any, fits `matrix`.
+pub fn check_slot<B: Linear<Q>, Q: QuantFormat, T: Term<B>>(
+    backend: &B,
+    matrix: &B::Matrix,
+    slot: &TermSlot<T::Record>,
+) -> Result<()> {
+    slot.as_ref()
+        .map_or(Ok(()), |(record, _)| T::fits(record, backend.shape(matrix)))
+}
+
+/// What a term in `slot` is given of a product of `matrix` on activations of `dtype`, with `arithmetic`.
+pub fn slot_use<B: Linear<Q>, Q: QuantFormat, R>(
+    backend: &B,
+    (dtype, arithmetic): (DType, WeightArithmetic),
+    matrix: &B::Matrix,
+    slot: &TermSlot<R>,
+) -> TermUse {
+    let [outputs, inputs] = backend.shape(matrix);
+    TermUse {
+        dtype,
+        arithmetic,
+        at: slot.as_ref().map_or(AddAt::Rounded, |(_, at)| *at),
+        inputs,
+        outputs,
+    }
+}
+
+/// Encodes the product of `matrix` and rows `x`, into `out`, with the term in `slot`, if any.
+pub fn product_with<B: Linear<Q>, Q: QuantFormat, T: Term<B>>(
+    backend: &B,
+    batch: &mut B::Batch,
+    (dtype, arithmetic): (DType, WeightArithmetic),
+    matrix: &B::Matrix,
+    slot: TermSlot<&T::Record>,
+    x: &B::Buffer,
+    out: &mut B::Buffer,
+) -> Result<()> {
+    let Some((record, _)) = slot else {
+        return backend.matmul(batch, dtype, arithmetic, matrix, x, out);
+    };
+    let usage = slot_use::<B, Q, _>(backend, (dtype, arithmetic), matrix, &slot);
+    batch.atomically(|batch| T::product::<Q>(backend, batch, usage, matrix, record, x, out))
+}
+
 /// No term: its record can't be made, so a product never has one.
 #[derive(Clone, Copy, Debug)]
 pub enum NoTerm {}
 
 impl<B: Backend> Term<B> for NoTerm {
     type Record = Infallible;
+
+    fn fits(record: &Infallible, _: [usize; 2]) -> Result<()> {
+        match *record {}
+    }
+
+    fn scratch(record: &Infallible, _: TermUse, _: usize) -> Result<usize> {
+        match *record {}
+    }
 
     fn add(
         _: &B,
@@ -141,10 +217,13 @@ impl<B: Backend> Term<B> for NoTerm {
     }
 }
 
+impl<B: Backend> ExactTerm<B> for NoTerm {}
+
 /// Products of rows with two low-rank factors.
 pub trait LowRankProduct: Backend {
     /// Encodes `t = ((x · aᵀ) · bᵀ) · scale` for each row of `x`, of type `dtype`, into `out`, `f32`: `factors` are `a`,
-    /// `[rank, inputs]`, and `b`, `[outputs, rank]`, both `f32`. Every sum runs over its terms in order, in `f32`.
+    /// `[rank, inputs]`, and `b`, `[outputs, rank]`, both `f32`. Every sum runs over its terms in order, in `f32`, and each row's
+    /// bytes are its own, whatever the call's width.
     fn low_rank(
         &self,
         batch: &mut Self::Batch,
@@ -187,6 +266,20 @@ pub struct LowRankRecord<B: Backend> {
     pub scale: f32,
 }
 
+impl<B: Backend> LowRankRecord<B> {
+    /// Fails unless its factors fit a product of `shape`, `[outputs, inputs]`, with a rank of one at least.
+    fn fits(&self, [outputs, inputs]: [usize; 2]) -> Result<()> {
+        if self.rank == 0 {
+            return Err(Error::Shape("a low-rank term of rank 0".into()));
+        }
+        let factor = |len: usize, [rows, cols]: [usize; 2]| {
+            TensorDesc::new(DType::F32, [rows, cols]).check_bytes(len)
+        };
+        factor(self.a.byte_len(), [self.rank, inputs])?;
+        factor(self.b.byte_len(), [outputs, self.rank])
+    }
+}
+
 impl<B: LowRankProduct> LowRankRecord<B> {
     /// Its `f32` output for rows `x` of a product that `usage` describes, writing `out`. Fails unless its factors fit the product's
     /// widths.
@@ -198,11 +291,7 @@ impl<B: LowRankProduct> LowRankRecord<B> {
         [x, out]: [&B::Buffer; 2],
     ) -> Result<B::Buffer> {
         let rows = usage.rows::<B>(x, out)?;
-        let factor = |len: usize, [rows, cols]: [usize; 2]| {
-            TensorDesc::new(DType::F32, [rows, cols]).check_bytes(len)
-        };
-        factor(self.a.byte_len(), [self.rank, usage.inputs])?;
-        factor(self.b.byte_len(), [usage.outputs, self.rank])?;
+        self.fits([usage.outputs, usage.inputs])?;
         let desc = TensorDesc::new(DType::F32, [rows, usage.outputs]);
         let mut term = backend.alloc_unset(&desc)?;
         let factors = [&self.a, &self.b];
@@ -214,6 +303,16 @@ impl<B: LowRankProduct> LowRankRecord<B> {
 
 impl<B: LowRankProduct + AddTerm> Term<B> for LowRank {
     type Record = LowRankRecord<B>;
+
+    fn fits(record: &LowRankRecord<B>, shape: [usize; 2]) -> Result<()> {
+        record.fits(shape)
+    }
+
+    /// The term, `f32`, `[rows, outputs]`.
+    fn scratch(_: &LowRankRecord<B>, usage: TermUse, rows: usize) -> Result<usize> {
+        let desc = TensorDesc::new(DType::F32, [rows, usage.outputs]);
+        (desc.checked_byte_len()).ok_or_else(|| Error::Shape(format!("a term of {:?}", desc.shape)))
+    }
 
     fn add(
         backend: &B,
@@ -249,3 +348,6 @@ impl<B: LowRankProduct + AddTerm> Term<B> for LowRank {
         backend.matmul_plus(batch, dtype, arithmetic, matrix, [x, &term], out)
     }
 }
+
+/// Each row's low-rank product and addition are its own, as [`LowRankProduct`] and [`AddTerm`] promise.
+impl<B: LowRankProduct + AddTerm> ExactTerm<B> for LowRank {}

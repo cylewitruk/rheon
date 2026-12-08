@@ -4,7 +4,10 @@ use rheon_core::{
     Backend, DType, DeviceBuffer as _, QuantFormat, RecordArithmetic, Result, TensorDesc,
     WeightArithmetic,
 };
-use rheon_layers_base::{BiasedLinear, Elementwise, Linear, Product, Unary};
+use rheon_layers_base::{
+    BiasedLinear, Elementwise, Linear, Product, Term, TermSlot, Unary, borrow_slot, check_slot,
+    product_with,
+};
 use rheon_layers_ffn::{FeedForward, SwigluParams, SwigluWeights};
 
 /// What a layer does beside reading the past, with weights in format `Q`. Rows don't depend on each other.
@@ -17,13 +20,28 @@ pub trait Feed<B: Backend, Q: QuantFormat>: 'static {
     type Params: Clone + fmt::Debug + PartialEq + Send + Sync;
     /// What a layer keeps.
     type Weights: Send + Sync;
+    /// Each of its products' term, if it has one, of records `R`; none by default.
+    type Terms<R: Send + Sync>: Default + Send + Sync;
 
-    /// Encodes a layer on the rows of `x`, whose products use the weights that `arithmetic` names.
-    fn encode(
+    /// `terms`, their records borrowed.
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R>;
+
+    /// Fails unless each of `terms` fits its product in a layer of `params` and `weights`.
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+    ) -> Result<()>;
+
+    /// Encodes a layer on the rows of `x`, whose products use the weights that `arithmetic` names and add their terms from `terms`.
+    #[expect(clippy::too_many_arguments, reason = "the operands of a layer")]
+    fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
         weights: &Self::Weights,
+        terms: &Self::Terms<&T::Record>,
         arithmetic: &RecordArithmetic,
         x: &B::Buffer,
         out: &mut B::Buffer,
@@ -50,12 +68,38 @@ where
 {
     type Params = SwigluParams;
     type Weights = GatedWeights<B::Matrix, B>;
+    type Terms<R: Send + Sync> = SwigluWeights<TermSlot<R>>;
 
-    fn encode(
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R> {
+        SwigluWeights {
+            gate: borrow_slot(&terms.gate),
+            up: borrow_slot(&terms.up),
+            down: borrow_slot(&terms.down),
+        }
+    }
+
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        _: &SwigluParams,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+    ) -> Result<()> {
+        let check = |matrix, slot| check_slot::<B, Q, T>(backend, matrix, slot);
+        let [gate, up, down] = match weights {
+            GatedWeights::Plain(w) => [&w.gate, &w.up, &w.down],
+            GatedWeights::Biased(w) => [&w.gate.matrix, &w.up.matrix, &w.down.matrix],
+        };
+        check(gate, &terms.gate)?;
+        check(up, &terms.up)?;
+        check(down, &terms.down)
+    }
+
+    fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &SwigluParams,
         weights: &Self::Weights,
+        terms: &Self::Terms<&T::Record>,
         arithmetic: &RecordArithmetic,
         x: &B::Buffer,
         out: &mut B::Buffer,
@@ -63,20 +107,22 @@ where
         let choices = SwigluWeights::<WeightArithmetic>::from(arithmetic);
         let w = match weights {
             GatedWeights::Plain(weights) => {
-                return backend.feed_forward(batch, params, weights, &choices, x, out);
+                return backend
+                    .feed_forward_with::<T>(batch, params, weights, &choices, terms, x, out);
             }
             GatedWeights::Biased(weights) => weights,
         };
         let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
         let inner = params.inner(rows);
         let (mut gate, mut up) = (backend.alloc(&inner)?, backend.alloc(&inner)?);
+        let t = params.dtype;
         w.gate
-            .encode::<Q>(backend, batch, params.dtype, choices.gate, x, &mut gate)?;
-        w.up.encode::<Q>(backend, batch, params.dtype, choices.up, x, &mut up)?;
+            .encode_slot::<Q, T>(backend, batch, (t, choices.gate), terms.gate, x, &mut gate)?;
+        w.up.encode_slot::<Q, T>(backend, batch, (t, choices.up), terms.up, x, &mut up)?;
         let mut act = backend.alloc(&inner)?;
         backend.swiglu(batch, params, &gate, &up, &mut act)?;
         w.down
-            .encode::<Q>(backend, batch, params.dtype, choices.down, &act, out)
+            .encode_slot::<Q, T>(backend, batch, (t, choices.down), terms.down, &act, out)
     }
 }
 
@@ -95,8 +141,8 @@ pub struct ScaledParams<P> {
     pub hidden: usize,
 }
 
-/// Weights of a [`Scaled`] feed.
-#[derive(Debug)]
+/// Weights of a [`Scaled`] feed, or something for each of them, such as its terms.
+#[derive(Debug, Default)]
 pub struct ScaledWeights<W, M> {
     /// Of the feed.
     pub feed: W,
@@ -112,12 +158,31 @@ where
 {
     type Params = ScaledParams<F::Params>;
     type Weights = ScaledWeights<F::Weights, B::Matrix>;
+    type Terms<R: Send + Sync> = ScaledWeights<F::Terms<R>, TermSlot<R>>;
 
-    fn encode(
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R> {
+        ScaledWeights {
+            feed: F::borrow(&terms.feed),
+            gate: borrow_slot(&terms.gate),
+        }
+    }
+
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+    ) -> Result<()> {
+        F::check_terms::<T>(backend, &params.feed, &weights.feed, &terms.feed)?;
+        check_slot::<B, Q, T>(backend, &weights.gate, &terms.gate)
+    }
+
+    fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
         weights: &Self::Weights,
+        terms: &Self::Terms<&T::Record>,
         arithmetic: &RecordArithmetic,
         x: &B::Buffer,
         out: &mut B::Buffer,
@@ -127,17 +192,26 @@ where
         let column = TensorDesc::new(t, [rows, 1]);
         let (mut gate, mut scales) = (backend.alloc_unset(&column)?, backend.alloc_unset(&column)?);
         let mut feed = backend.alloc_unset(&TensorDesc::new(t, [rows, hidden]))?;
-        F::encode(
+        F::encode::<T>(
             backend,
             batch,
             &params.feed,
             &weights.feed,
+            &terms.feed,
             arithmetic,
             x,
             &mut feed,
         )?;
-        let stored = WeightArithmetic::Stored;
-        backend.matmul(batch, t, stored, &weights.gate, x, &mut gate)?;
+        let stored = (t, WeightArithmetic::Stored);
+        product_with::<B, Q, T>(
+            backend,
+            batch,
+            stored,
+            &weights.gate,
+            terms.gate,
+            x,
+            &mut gate,
+        )?;
         backend.unary(batch, t, Unary::Sigmoid, &gate, &mut scales)?;
         backend.scale_rows(batch, t, hidden, &scales, &feed, out)
     }

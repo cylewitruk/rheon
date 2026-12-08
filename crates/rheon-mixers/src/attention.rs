@@ -5,7 +5,7 @@ use rheon_core::{
     ir::{Effect, StepShape},
 };
 use rheon_layers_attn::{AttendParams, Combine, Rotate, RotateParams, Softmax, Span, sources::All};
-use rheon_layers_base::{NormParams, RmsNormOnce};
+use rheon_layers_base::{NormParams, RmsNormOnce, Term};
 use rheon_states::{Held, State};
 
 use crate::{Grouped, Keys, KeysCx, Mixer, Reading};
@@ -57,6 +57,15 @@ pub struct AttentionWeights<K, C, N, R, A = ()> {
     pub rotation: R,
 }
 
+/// Something for each of [`Attention`]'s choices that has products, such as their terms.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AttentionTerms<K, A> {
+    /// Of the keys.
+    pub keys: K,
+    /// Of the reading.
+    pub reading: A,
+}
+
 impl<B, Q, K, A, C, N, R> Mixer<B, Q> for Attention<K, A, C, N, R>
 where
     B: Backend,
@@ -70,6 +79,24 @@ where
     type Params = AttentionParams<A::Params, C::Params, N::Params, R::Params>;
     type State = A::State<K::State>;
     type Weights = AttentionWeights<K::Weights, C::Weights, N::Weights, R::Weights, A::Weights>;
+    type Terms<T: Send + Sync> = AttentionTerms<K::Terms<T>, A::Terms<T>>;
+
+    fn borrow<T: Send + Sync>(terms: &Self::Terms<T>) -> Self::Terms<&T> {
+        AttentionTerms {
+            keys: K::borrow(&terms.keys),
+            reading: A::borrow(&terms.reading),
+        }
+    }
+
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        (_, weights): (&Self::Params, &Self::Weights),
+        terms: &Self::Terms<T::Record>,
+        effect: Effect,
+    ) -> Result<()> {
+        K::check_terms::<T>(backend, &weights.keys, &terms.keys, effect)?;
+        A::check_terms::<T>(backend, &weights.reading, &terms.reading)
+    }
 
     fn check(
         params: &Self::Params,
@@ -95,11 +122,11 @@ where
         K::check(&params.attend, &weights.keys, keys, window, effect)
     }
 
-    fn encode(
+    fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        weights: &Self::Weights,
+        (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
         _: StepShape,
         x: &B::Buffer,
         states: &mut [Held<'_, B, Self::State>],
@@ -152,22 +179,37 @@ where
             )
         };
         let make = |batch: &mut B::Batch, states: &mut [Held<'_, B, K::State>]| {
-            K::make(&cx, batch, &weights.keys, x, states, norm, rotate)
+            K::make::<T>(
+                &cx,
+                batch,
+                (&weights.keys, &terms.keys),
+                x,
+                states,
+                norm,
+                rotate,
+            )
         };
         let mut read = cx.alloc(p.widths()?.read)?;
         let combining = C::combining(&params.combine, &weights.combine);
-        let carried = A::read::<K>(
+        let carried = A::read::<K, T>(
             &cx,
             batch,
             &params.reading,
-            &weights.reading,
+            (&weights.reading, &terms.reading),
             &combining,
             x,
             states,
             make,
             &mut read,
         )?;
-        K::output(&cx, batch, &weights.keys, carried, &read, out)
+        K::output::<T>(
+            &cx,
+            batch,
+            (&weights.keys, &terms.keys),
+            carried,
+            &read,
+            out,
+        )
     }
 }
 
