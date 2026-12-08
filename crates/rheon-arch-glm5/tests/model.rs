@@ -19,7 +19,7 @@ use rheon_arch_glm5::{
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
     Architecture as _, Backend as _, Commit, Completion as _, Cut, DType, Dense, DeviceBuffer as _,
-    Error, ExpertArithmetic, ExpertCatalog, ExpertKey, Experts, Guesses, Layered, ParamUse,
+    Drive, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, Experts, Guesses, Layered, ParamUse,
     Priority, Profile, RecordArithmetic, Result, Sequence, SequenceState as _, Set, Step,
     TensorDesc, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
@@ -29,7 +29,7 @@ use rheon_core::{
     },
     lower::{Arch, Lower, LowerCx},
 };
-use rheon_experts::{Keep, OnDemand, Resident, SourceReader};
+use rheon_experts::{Keep, OnDemand, Recording, Resident, SourceReader};
 use rheon_layers_attn::CacheRows;
 use rheon_layers_base::{ChooseTokens, Choosing, ChoosingOn, ExactTerm, NoTerm, Outcome, Picker};
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
@@ -39,6 +39,7 @@ use rheon_layers_moe::{
 use rheon_parallel_expert::{
     Copied, Exchange, ExpertParallel, FromCatalog, Landing, Placement, hear,
 };
+use rheon_plan::{Pass, Takes};
 use rheon_sample::{Chooser, Limit, Mode, Penalties, Pick, Reading, Sampling, TokenEngine};
 use rheon_sched_single::{Held, Observe, Read as EngineRead, Settings as EngineSettings};
 use rheon_transport::{Requests, Serves};
@@ -2568,11 +2569,27 @@ fn guessing_model() -> Model {
 
 /// The same, of `weights`.
 fn guessing_model_of(weights: &Weights) -> Model {
+    guessing_model_holding(weights, u32::from(EXPERTS) * 3 / 2)
+}
+
+/// The same, its store holding `slots` experts at once.
+fn guessing_model_holding(weights: &Weights, slots: u32) -> Model {
+    guessing_model_recorded(weights, slots, None)
+}
+
+/// The same, its store noting its loads in `recording`, if given.
+fn guessing_model_recorded(
+    weights: &Weights,
+    slots: u32,
+    recording: Option<Arc<Recording>>,
+) -> Model {
     let config = drafting(DType::F32).with_profile(Profile::Native);
     let catalog = catalog_of(&config);
-    let slots = u32::from(EXPERTS) * 3 / 2;
     let reader = SourceReader::new(Arc::clone(&catalog), weights.clone());
-    let store = OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap();
+    let mut store = OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap();
+    if let Some(recording) = recording {
+        store = store.with_recording(recording);
+    }
     let backend = Arc::new(Backend::new());
     let model = Glm5::load(
         backend,
@@ -2623,10 +2640,33 @@ fn guess_step_as<T: ExactTerm<Backend>>(
     finished: usize,
     watch: &[Block],
 ) -> Result<Guessed> {
+    guess_step_passing(
+        model,
+        &(),
+        sequence,
+        (tokens, kept, next),
+        (finished, watch),
+    )
+}
+
+/// As [`guess_step_as`], its plan rewritten by `passes`, which lower what they insert.
+fn guess_step_passing<T, P>(
+    model: &Termed<T>,
+    passes: &P,
+    sequence: &mut Seq,
+    (tokens, kept, next): (&[u32], usize, Option<u32>),
+    (finished, watch): (usize, &[Block]),
+) -> Result<Guessed>
+where
+    T: ExactTerm<Backend>,
+    P: Pass<Backend>,
+    for<'a> P::Lower<'a, Routed>: Lower<Backend, State<Backend>> + Takes<Routed>,
+{
     let shape = guess_shape(tokens.len(), next);
     let after = sequence.state().successors(tokens, kept, next)?;
     let queue = Backend::new().new_queue()?;
-    let plan = plan(model, shape);
+    let mut plan = plan(model, shape);
+    passes.run(&mut plan)?;
     let mut values = Bindings::new(&plan);
     let watched: Vec<_> = watch
         .iter()
@@ -2650,17 +2690,17 @@ fn guess_step_as<T: ExactTerm<Backend>>(
     } else {
         step.stage(sequence, tokens.len())?;
     }
-    let boundaries = Termed::<T>::boundaries(&plan);
-    let cuts: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
-    let mut routes = boundaries.iter();
+    let (cuts, landings) = Drive::cuts(model, &plan);
+    let mut landings = landings.iter();
+    let lowerers = (Arch(model), rheon_plan::lowerer(passes, model));
     step.encode_segmented(
         &queue,
         &plan,
-        &(Arch(model),),
+        &lowerers,
         &mut values,
         &[&*sequence],
         &cuts,
-        |done, values| model.land(done, routes.next().unwrap(), values),
+        |done, values| Drive::land(model, done, landings.next().unwrap(), values),
     )?;
     step.submit(&queue)?.finish(&mut [sequence], &[finished])?;
     let mut heads = heads(&plan, &values).into_iter();
@@ -4225,7 +4265,18 @@ fn split_engine(
     placement: &Placement,
     how: How,
 ) -> (SplitEngine, Vec<thread::JoinHandle<usize>>) {
-    let (links, servers): (BTreeMap<_, _>, Vec<_>) = (1..ranks)
+    let (links, servers) = serving(ranks, placement, how);
+    (engine_asking(placement, links), servers)
+}
+
+/// Ranks `1..ranks`, each serving the experts `placement` gives it from a store of its own: the links to ask them over, and each's
+/// count of requests it answered.
+fn serving(
+    ranks: u16,
+    placement: &Placement,
+    how: How,
+) -> (BTreeMap<u16, Requester>, Vec<thread::JoinHandle<usize>>) {
+    (1..ranks)
         .map(|rank| {
             let (requester, link) = rheon_transport_inproc::link();
             let late = if how.late { ranks - rank } else { 0 };
@@ -4244,8 +4295,7 @@ fn split_engine(
             });
             ((rank, requester), server)
         })
-        .unzip();
-    (engine_asking(placement, links), servers)
+        .unzip()
 }
 
 /// An engine on rank 0 that asks the other ranks for the experts `placement` gives them, over `links`.
@@ -5108,7 +5158,13 @@ fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several() {
 /// with that product's matrix merged with it; and what the model refuses of them.
 mod terms {
     use rheon_arch_glm5::Glm5Terms;
-    use rheon_layers_base::{AddAt, LowRank, LowRankRecord, TermSlot};
+    use rheon_core::DenseMatrix;
+    use rheon_core::Queue as _;
+    use rheon_experts::recording::Event;
+    use rheon_layers_base::{
+        AddAt, Binary, CopyRows as _, Elementwise as _, Linear, LowRank, LowRankRecord, Product,
+        Term, TermSlot, TermUse, Unary,
+    };
 
     use super::*;
 
@@ -5118,12 +5174,12 @@ mod terms {
     type Lora = LowRankRecord<Backend>;
 
     /// Each product that takes a term: its tensor's name and shape, in the order of [`terms`]: each layer's gate, up and down, the
-    /// head, then the join.
+    /// head, then the join, if the model guesses.
     fn products(model: &Model) -> Vec<(String, [usize; 2])> {
         let p = "model.language_model.";
         let mut all = Vec::new();
-        for layer in 0..4 {
-            let params = model.feed_forward(layer).unwrap();
+        let layers = (0..).map_while(|layer| Some((layer, model.feed_forward(layer)?)));
+        for (layer, params) in layers {
             let mlp = match layer {
                 0 => format!("{p}layers.0.mlp"),
                 _ => format!("{p}layers.{layer}.mlp.shared_experts"),
@@ -5138,7 +5194,9 @@ mod terms {
             }
         }
         all.push(("lm_head.weight".into(), [VOCAB, HIDDEN]));
-        all.push((format!("{p}layers.3.eh_proj.weight"), [HIDDEN, 2 * HIDDEN]));
+        if model.config().guessing {
+            all.push((format!("{p}layers.3.eh_proj.weight"), [HIDDEN, 2 * HIDDEN]));
+        }
         all
     }
 
@@ -5171,36 +5229,51 @@ mod terms {
     }
 
     /// Terms of `slot` on each of `products`, by its place there and its shape.
-    fn terms(
+    fn terms<R>(
         products: &[(String, [usize; 2])],
-        mut slot: impl FnMut(usize, [usize; 2]) -> TermSlot<Lora>,
-    ) -> Glm5Terms<Lora> {
+        mut slot: impl FnMut(usize, [usize; 2]) -> TermSlot<R>,
+    ) -> Glm5Terms<R> {
         let mut each = products
             .iter()
             .enumerate()
             .map(|(k, (_, shape))| slot(k, *shape));
         let mut next = || each.next().unwrap();
-        let feed_forwards = (0..4)
+        // Three a layer, the head, and the join if there is one.
+        let (layers, join) = (products.len() / 3, products.len() % 3 == 2);
+        let feed_forwards = (0..layers)
             .map(|_| SwigluWeights {
                 gate: next(),
                 up: next(),
                 down: next(),
             })
             .collect();
+        let head = next();
         Glm5Terms {
             feed_forwards,
-            head: next(),
-            join: next(),
+            head,
+            join: if join { next() } else { None },
         }
     }
 
     /// The logits and guesses of decoding [`TOKENS`] a token a step.
     fn read<T: ExactTerm<Backend>>(model: &Termed<T>) -> Vec<f32> {
+        read_passing(model, &())
+    }
+
+    /// The same, each step's plan rewritten by `passes`.
+    fn read_passing<T, P>(model: &Termed<T>, passes: &P) -> Vec<f32>
+    where
+        T: ExactTerm<Backend>,
+        P: Pass<Backend>,
+        for<'a> P::Lower<'a, Routed>: Lower<Backend, State<Backend>> + Takes<Routed>,
+    {
         let mut sequence = sequence(model);
         let mut out = Vec::new();
         for (at, &token) in TOKENS.iter().enumerate() {
             let next = TOKENS.get(at + 1).copied().unwrap_or(4);
-            let (logits, guess) = guess_step(model, &mut sequence, &[token], 1, Some(next));
+            let step = (&[token][..], 1, Some(next));
+            let (logits, guess, _) =
+                guess_step_passing(model, passes, &mut sequence, step, (1, &[])).unwrap();
             out.extend(floats(&logits));
             out.extend(guess.as_deref().map_or_else(Vec::new, floats));
         }
@@ -5330,5 +5403,179 @@ mod terms {
             panic!("a sequence of the model without terms ran");
         };
         assert!(why.contains("another model"), "{why}");
+    }
+
+    /// A term made outside `rheon-layers-base` that reads its product's base output: `t = c · base`, of `c` its record, added as
+    /// `T(base + T(c · base))`. A value at a time, so each row alone.
+    struct Grown;
+
+    impl Term<Backend> for Grown {
+        type Record = f32;
+
+        const READS_BASE: bool = true;
+
+        fn fits(_: &f32, _: [usize; 2]) -> Result<()> {
+            Ok(())
+        }
+
+        /// Its grown values and their sum, of the activations' type.
+        fn scratch(_: &f32, usage: TermUse, rows: usize) -> Result<usize> {
+            let desc = TensorDesc::new(usage.dtype, [rows, usage.outputs]);
+            let both = desc.checked_byte_len().and_then(|len| len.checked_mul(2));
+            both.ok_or_else(|| Error::Shape(format!("a grown term of {:?}", desc.shape)))
+        }
+
+        fn add(
+            backend: &Backend,
+            batch: &mut <Backend as rheon_core::Backend>::Batch,
+            usage: TermUse,
+            &c: &f32,
+            x: &Buffer,
+            out: &mut Buffer,
+        ) -> Result<()> {
+            let rows = usage.rows::<Backend>(x, out)?;
+            let desc = TensorDesc::new(usage.dtype, [rows * usage.outputs]);
+            let (mut grown, mut sum) = (backend.alloc_unset(&desc)?, backend.alloc_unset(&desc)?);
+            backend.unary(batch, usage.dtype, Unary::Scale(c), out, &mut grown)?;
+            backend.binary(batch, usage.dtype, Binary::Add, out, &grown, &mut sum)?;
+            let all = CacheRows {
+                buffer: &sum,
+                start: 0,
+                rows,
+            };
+            let width = usage.outputs * usage.dtype.size_bytes();
+            backend.copy_rows(batch, width, &[all], out)
+        }
+    }
+
+    impl ExactTerm<Backend> for Grown {}
+
+    /// A term from outside that reads the base output: at its identity every byte; on each product alone, the model with that
+    /// product's matrix grown as the term grows its output, `(1 + c) · W`.
+    #[test]
+    fn a_term_from_outside_that_reads_the_base_output() {
+        let plain = guessing_model();
+        let want = read(&plain);
+        let products = products(&plain);
+        let zero = terms(&products, |_, _| Some((0.0, AddAt::Rounded)));
+        let got = read(&guessing_model().with_terms::<Grown>(zero).unwrap());
+        assert_eq!(bits(&got), bits(&want));
+        for (k, (name, _)) in products.iter().enumerate() {
+            let only = terms(&products, |at, _| {
+                (at == k).then_some((0.5, AddAt::Rounded))
+            });
+            let got = read(&guessing_model().with_terms::<Grown>(only).unwrap());
+            let mut grown = Weights::new();
+            let (_, bytes) = grown.0.get_mut(name).unwrap();
+            *bytes = floats(bytes)
+                .into_iter()
+                .flat_map(|w| (1.5 * w).to_le_bytes())
+                .collect();
+            let reference = read(&guessing_model_of(&grown));
+            let (near, moved) = (off(&got, &reference), off(&got, &want));
+            // Measured: at most 7.2e-7 from the grown model, at least 0.17 from the plain one.
+            assert!(near <= 2e-6, "{name}: {near} from its grown model");
+            assert!(moved >= 0.1, "{name}: {moved} from the plain model");
+        }
+    }
+
+    /// Terms with nonzero values on every product of `model`.
+    fn some(model: &Model) -> Glm5Terms<Lora> {
+        terms(&products(model), |k, shape| {
+            Some((lora(shape, 2 * k, false), AddAt::Rounded))
+        })
+    }
+
+    /// With terms on every product, a store that evicts experts and loads them again gives the bytes of one that loads each once,
+    /// guessing on.
+    #[test]
+    fn a_model_with_terms_streams_its_experts_as_it_holds_them() {
+        let made = |slots| {
+            let recording = Recording::new();
+            let model =
+                guessing_model_recorded(&Weights::new(), slots, Some(Arc::clone(&recording)));
+            let terms = some(&model);
+            let read = read(&model.with_terms::<LowRank>(terms).unwrap());
+            let mut loads: BTreeMap<(u16, u16), usize> = BTreeMap::new();
+            for line in recording.lines() {
+                if let Event::Issued { layer, expert, .. } = line.event {
+                    *loads.entry((layer, expert)).or_default() += 1;
+                }
+            }
+            (read, loads)
+        };
+        let (held, once) = made(u32::from(EXPERTS) * 4);
+        let (streamed, again) = made(5);
+        assert!(once.values().all(|&n| n == 1), "{once:?}");
+        assert!(again.values().any(|&n| n > 1), "{again:?}");
+        assert_eq!(bits(&streamed), bits(&held));
+        assert_ne!(bits(&held), bits(&read(&guessing_model())));
+    }
+
+    /// With terms on every product, experts split between 2 and 3 emulated ranks give one rank's logits and guesses, bytes and all,
+    /// which the terms change.
+    #[test]
+    fn a_model_with_terms_splits_its_experts_as_one_rank_runs_them() {
+        type Rule = fn(ExpertKey) -> u16;
+        let adapted = || {
+            let model = guessing_model();
+            let terms = some(&model);
+            model.with_terms::<LowRank>(terms).unwrap()
+        };
+        let one = read(&adapted());
+        assert_ne!(bits(&one), bits(&read(&guessing_model())));
+        let rules: [(u16, Rule); 2] = [
+            (2, |key| key.expert % 2),
+            (3, |key| (key.layer + key.expert) % 3),
+        ];
+        for (ranks, rule) in rules {
+            let placement = placed(rule);
+            let (links, servers) = serving(ranks, &placement, How::default());
+            let pass = ExpertParallel::new(Arc::new(Backend::new()), placement, links, experts());
+            let got = read_passing(&adapted(), &pass);
+            assert_eq!(bits(&got), bits(&one), "{ranks} ranks");
+            drop(pass);
+            for (rank, server) in (1..).zip(servers) {
+                assert!(server.join().unwrap() > 0, "{ranks} ranks, rank {rank}");
+            }
+        }
+    }
+
+    /// A biased product doesn't yet take a term that reads its base output.
+    #[test]
+    fn a_biased_product_refuses_a_term_that_reads_its_base_output() {
+        let backend = Backend::new();
+        let bytes: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let view = TensorView::new(TensorDesc::new(DType::F32, [2, 2]), &bytes).unwrap();
+        let matrix = Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap()).unwrap();
+        let product = Product::<_, Backend> {
+            matrix,
+            bias: Some(Buffer::from_f32s(&[0.5, 0.5])),
+        };
+        let usage = TermUse {
+            dtype: DType::F32,
+            arithmetic: WeightArithmetic::Stored,
+            at: AddAt::Rounded,
+            inputs: 2,
+            outputs: 2,
+        };
+        let (x, mut out) = (
+            Buffer::from_f32s(&[1.0, 1.0]),
+            Buffer::from_f32s(&[0.0, 0.0]),
+        );
+        let queue = backend.new_queue().unwrap();
+        let mut batch = queue.batch();
+        let got = product.encode_with::<Dense, Grown>(
+            &backend,
+            &mut batch,
+            usage,
+            Some(&0.5),
+            &x,
+            &mut out,
+        );
+        assert_matches!(got, Err(Error::Unsupported(_)));
     }
 }

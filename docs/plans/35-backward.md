@@ -800,9 +800,14 @@ and the join of its layer that guesses; its attention, one kernel, none until st
 guesses, decoding a token a step: every term at its identity leaves every byte of its logits and guesses; each of its 14 products'
 terms alone, in `f32`, gives the model with that product's matrix merged within 4e-6 (1.3e-6 measured) and moves it 0.1 at least (0.14
 measured); records of another shape, a layer too few, a feed-forward layer's on a layer without one, a join's without a layer that
-guesses, and a sequence of the model without terms are refused. Left for step 3: stacked `A`s, term files and their identity, uses
-sliced and transposed, and the model-level checks with terms on parts, routed experts frozen. Routed experts' terms are step 6's; the
-router's, steps 6 and 15's.
+guesses, and a sequence of the model without terms are refused. On that GLM-5, its layer that guesses on, with a term on each product,
+routed experts frozen: a store that evicts experts and loads them again (as its recording shows) gives the bytes of one that loads each
+once; experts split over 2 and 3 emulated ranks give one rank's logits and guesses, bitwise, which the terms change. A term made
+outside `rheon-layers-base` that reads its product's base output (`T(base + T(c · base))`) leaves every byte at `c = 0`, and on each
+product alone gives the model with that matrix grown to `(1 + c) · W` within 2e-6 (7.2e-7 measured), 0.1 at least from the plain model
+(0.17 measured); a biased product refuses it. A model with terms on a backend without `TermBack` is checked with step 4, which brings
+it. Left for step 3: stacked `A`s, term files and their identity, and uses sliced and transposed. Routed experts' terms are step 6's;
+the router's, steps 6 and 15's.
 
 ## Not in this plan
 
