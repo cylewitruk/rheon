@@ -794,8 +794,13 @@ without a layer that guesses, and of keys or values in a layer that only reads a
 model without terms is refused by the one with. A head's term gives the statistics of its scores bitwise, whole or in blocks, and its
 values count in the head's room; a blocked head refuses a term without `ExactTerm` (a compile-fail test); in `bf16` a feed-forward
 layer adds each term after the rounding or inside it, as its products do, and the two differ. On Metal the parts' families are the ones
-its tests above qualify. Left for step 3: experts' records, the router and GLM-5, uses sliced and transposed, stacked `A`s, term files,
-and the model-level checks.
+its tests above qualify. GLM-5 takes them on `Glm5<B, P, S, D, T>` (`Glm5Terms`): each layer's dense layer or shared experts, the head
+and the join of its layer that guesses; its attention, one kernel, none until step 9. On the CPU, a made-up GLM-5 with its layer that
+guesses, decoding a token a step: every term at its identity leaves every byte of its logits and guesses; each of its 14 products'
+terms alone, in `f32`, gives the model with that product's matrix merged within 4e-6 (1.3e-6 measured) and moves it 0.1 at least (0.14
+measured); records of another shape, a layer too few, a feed-forward layer's on a layer without one, a join's without a layer that
+guesses, and a sequence of the model without terms are refused. Left for step 3: experts' records, the router, uses sliced and
+transposed, stacked `A`s, term files, and the model-level checks.
 
 ## Not in this plan
 
