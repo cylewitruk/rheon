@@ -25,10 +25,12 @@ use rheon_layers_attn::{
     CacheRows, Chunk, ExactLatentAttention, IndexWeights, LatentAttention, LatentWeights, Rounding,
 };
 use rheon_layers_base::{
-    Add, CopyRows, DecideTokens, Embedding, ExactLinear, Linear, NormParams, RmsNorm,
+    Add, CopyRows, DecideTokens, Embedding, ExactLinear, ExactTerm, Linear, NoTerm, NormParams,
+    RmsNorm, Term, TermSlot, borrow_slot, check_slot,
     load::{self, check_matrix, f32s, values},
+    product_with,
 };
-use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluTerms, SwigluWeights};
 use rheon_layers_moe::{
     Best, ExactExperts, ExactRouted, ExactRoutes, Fused, MoeCombine, MoeRouter, OfScores,
     OfScoresParams, OnHost, Own, Parted, PartedParams, PartedWeights, RouteBoundary, RouteSteps,
@@ -241,11 +243,13 @@ type By<P> = <<P as Parts>::Experts as Experts>::By;
 /// What a router of a model keeps.
 type RouteWeights<P, B> = <<P as Parts>::Route as Routes<B>>::Weights;
 
-/// The model, made of parts `P`, with routed experts from store `S`. Layers that `D` runs go on without the host.
-pub struct Glm5<B, P, S, D = OnHost>
+/// The model, made of parts `P`, with routed experts from store `S`, and terms `T` on its products, which give each row alone. Layers
+/// that `D` runs go on without the host.
+pub struct Glm5<B, P, S, D = OnHost, T = NoTerm>
 where
     P: Parts<Route: Routes<B>>,
     B: Linear<Quant<P>>,
+    T: Term<B>,
 {
     backend: Arc<B>,
     config: Arc<Config>,
@@ -259,6 +263,30 @@ where
     catalog: Arc<ExpertCatalog<P::Experts>>,
     experts: S,
     routed: D,
+    terms: Glm5Terms<T::Record>,
+}
+
+/// The terms of a GLM-5's products that take them, of records `R`: each layer's dense layer or shared experts, those of the layers that
+/// guess after the model's own; the head's; and the join's of the layer that guesses. Attention, one kernel, takes none yet.
+#[derive(Debug)]
+pub struct Glm5Terms<R> {
+    /// Each layer's feed-forward layer's.
+    pub feed_forwards: Vec<SwigluWeights<TermSlot<R>>>,
+    /// The head's.
+    pub head: TermSlot<R>,
+    /// The join's of the layer that guesses.
+    pub join: TermSlot<R>,
+}
+
+impl<R> Glm5Terms<R> {
+    /// None, for a model of `layers` layers, those that guess included.
+    pub fn empty(layers: usize) -> Self {
+        Self {
+            feed_forwards: (0..layers).map(|_| SwigluWeights::default()).collect(),
+            head: None,
+            join: None,
+        }
+    }
 }
 
 /// Reads a checkpoint's tensors onto a backend.
@@ -731,6 +759,7 @@ where
         let embed = loader.matrix(&format!("{PREFIX}embed_tokens"), vocab, hidden)?;
         let head = loader.matrix("lm_head", vocab, hidden)?;
         let norm = loader.tensor(&format!("{PREFIX}norm.weight"), &[config.hidden])?;
+        let terms = Glm5Terms::empty(config.layers.len());
         Ok(Self {
             config: Arc::new(config),
             embed,
@@ -743,6 +772,7 @@ where
             experts,
             routed: OnHost,
             backend,
+            terms,
         })
     }
 }
@@ -788,21 +818,102 @@ where
         }
         let drafts = drafts.map(|layer| loader.draft::<P::Route>(&self.config, layer));
         self.drafts = drafts.collect::<Result<_>>()?;
+        self.terms = Glm5Terms::empty(self.layers.len() + self.drafts.len());
         let mut config = Config::clone(&self.config);
         config.guessing = true;
         self.config = Arc::new(config);
         Ok(self)
     }
+
+    /// The model with `terms` on its products: a model of its own, so that a sequence of this one is refused by it. Fails unless they
+    /// are one for each layer, those that guess included, none where a layer has no feed-forward layer or none guesses, and each fits
+    /// its product.
+    pub fn with_terms<T: ExactTerm<B>>(
+        self,
+        terms: Glm5Terms<T::Record>,
+    ) -> Result<Glm5<B, P, S, D, T>> {
+        let b = &*self.backend;
+        let drafts = self.drafts.iter().map(|draft| draft.layer.sublayers());
+        let layers: Vec<_> = self
+            .layers
+            .iter()
+            .map(Layer::sublayers)
+            .chain(drafts)
+            .collect();
+        if layers.len() != terms.feed_forwards.len() {
+            return Err(Error::InvalidConfig(format!(
+                "terms of {} layers for a model of {}",
+                terms.feed_forwards.len(),
+                layers.len()
+            )));
+        }
+        for (at, (layer, own)) in layers.iter().zip(&terms.feed_forwards).enumerate() {
+            match layer.feed_forward {
+                Some((_, w)) => {
+                    check_slot::<B, Quant<P>, T>(b, &w.gate, &own.gate)?;
+                    check_slot::<B, Quant<P>, T>(b, &w.up, &own.up)?;
+                    check_slot::<B, Quant<P>, T>(b, &w.down, &own.down)?;
+                }
+                None if own.gate.is_none() && own.up.is_none() && own.down.is_none() => {}
+                None => {
+                    return Err(Error::InvalidConfig(format!(
+                        "terms of layer {at}'s feed-forward layer, which it hasn't"
+                    )));
+                }
+            }
+        }
+        check_slot::<B, Quant<P>, T>(b, &self.head, &terms.head)?;
+        match (self.drafts.first(), &terms.join) {
+            (Some(draft), join) => check_slot::<B, Quant<P>, T>(b, &draft.join, join)?,
+            (None, None) => {}
+            (None, Some(_)) => {
+                return Err(Error::InvalidConfig(
+                    "terms of a join for a model without a layer that guesses".into(),
+                ));
+            }
+        }
+        Ok(Glm5 {
+            config: Arc::new(Config::clone(&self.config)),
+            backend: self.backend,
+            embed: self.embed,
+            layers: self.layers,
+            drafts: self.drafts,
+            route: self.route,
+            norm: self.norm,
+            head: self.head,
+            catalog: self.catalog,
+            experts: self.experts,
+            routed: self.routed,
+            terms,
+        })
+    }
 }
 
-impl<B, P, S, D> Glm5<B, P, S, D>
+impl<B, P, S, D, T> Glm5<B, P, S, D, T>
 where
     P: Parts<Route: Routes<B>>,
     B: Linear<Quant<P>>,
+    T: Term<B>,
 {
     /// The model's settings.
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// The terms on its products.
+    pub const fn terms(&self) -> &Glm5Terms<T::Record> {
+        &self.terms
+    }
+
+    /// The terms of `layer`'s feed-forward layer, borrowed.
+    fn feed_forward_terms(&self, layer: u16) -> Result<SwigluTerms<'_, T::Record>> {
+        let terms = self.terms.feed_forwards.get(usize::from(layer));
+        let terms = terms.ok_or_else(|| Error::InvalidConfig(format!("no layer {layer}")))?;
+        Ok(SwigluWeights {
+            gate: borrow_slot(&terms.gate),
+            up: borrow_slot(&terms.up),
+            down: borrow_slot(&terms.down),
+        })
     }
 
     /// Settings of the dense layer or shared experts of `layer`, if it has either.
@@ -816,7 +927,7 @@ where
     pub fn with_routed<E>(
         self,
         make: impl FnOnce(&B, &ExpertCatalog<P::Experts>, &S) -> Result<E>,
-    ) -> Result<Glm5<B, P, S, E>> {
+    ) -> Result<Glm5<B, P, S, E, T>> {
         let routed = make(&self.backend, &self.catalog, &self.experts)?;
         Ok(Glm5 {
             backend: self.backend,
@@ -830,6 +941,7 @@ where
             catalog: self.catalog,
             experts: self.experts,
             routed,
+            terms: self.terms,
         })
     }
 
@@ -883,8 +995,9 @@ where
     }
 }
 
-impl<B, P, S, D> Glm5<B, P, S, D>
+impl<B, P, S, D, T> Glm5<B, P, S, D, T>
 where
+    T: ExactTerm<B>,
     P: Parts<Route: Routes<B>>,
     B: Linear<Quant<P>>,
 {
@@ -935,8 +1048,9 @@ where
     }
 }
 
-impl<B, P, S, D> Architecture<B> for Glm5<B, P, S, D>
+impl<B, P, S, D, T> Architecture<B> for Glm5<B, P, S, D, T>
 where
+    T: ExactTerm<B>,
     P: Parts<Route: Routes<B>>,
     S: ExpertStore<B>,
     D: RunsRouted<B, P::Experts, P::Route>,
@@ -1160,7 +1274,9 @@ where
                 })?;
                 let mut out = b.alloc(&hyper.rows(read(cx)?))?;
                 let x = cx.values.buffer(input(0))?;
-                b.feed_forward(cx.batch, params, weights, &arithmetic.into(), x, &mut out)?;
+                let terms = self.feed_forward_terms(layer)?;
+                let choices = arithmetic.into();
+                b.feed_forward_with::<T>(cx.batch, params, weights, &choices, &terms, x, &mut out)?;
                 cx.values.bind(output(0), Bound::Buffer(out))
             }
             Block::Add => {
@@ -1185,12 +1301,15 @@ where
             }
             Block::Head => {
                 let mut logits = b.alloc_unset(&TensorDesc::new(c.dtype, [read(cx)?, c.vocab]))?;
-                b.matmul(
+                let head = (c.dtype, Choices::new(c, shape).head());
+                let (x, term) = (cx.values.buffer(input(0))?, borrow_slot(&self.terms.head));
+                product_with::<B, Quant<P>, T>(
+                    b,
                     cx.batch,
-                    c.dtype,
-                    Choices::new(c, shape).head(),
+                    head,
                     &self.head,
-                    cx.values.buffer(input(0))?,
+                    term,
+                    x,
                     &mut logits,
                 )?;
                 cx.values.bind(output(0), Bound::Buffer(logits))
@@ -1200,8 +1319,9 @@ where
     }
 }
 
-impl<B, P, S, D> Glm5<B, P, S, D>
+impl<B, P, S, D, T> Glm5<B, P, S, D, T>
 where
+    T: ExactTerm<B>,
     P: Parts<Route: Routes<B>>,
     S: ExpertStore<B>,
     D: RunsRouted<B, P::Experts, P::Route>,
@@ -1222,8 +1342,9 @@ where
     }
 }
 
-impl<B, P, S, D> Glm5<B, P, S, D>
+impl<B, P, S, D, T> Glm5<B, P, S, D, T>
 where
+    T: ExactTerm<B>,
     P: Parts<Route: Routes<B>>,
     B: Linear<Quant<P>>,
 {
@@ -1327,8 +1448,9 @@ where
     }
 }
 
-impl<B, P, S, D> Glm5<B, P, S, D>
+impl<B, P, S, D, T> Glm5<B, P, S, D, T>
 where
+    T: ExactTerm<B>,
     P: Parts<Route: Routes<B>>,
     B: Linear<Quant<P>> + DeltaAttention<Quant<P>> + LatentAttention<Quant<P>>,
 {
@@ -1394,8 +1516,9 @@ where
     }
 }
 
-impl<B, P, S, D> Glm5<B, P, S, D>
+impl<B, P, S, D, T> Glm5<B, P, S, D, T>
 where
+    T: ExactTerm<B>,
     P: Parts<Route: Routes<B>>,
     B: Linear<Quant<P>> + Residual<HyperConnections>,
 {
@@ -1477,8 +1600,9 @@ where
     }
 }
 
-impl<B, P, S, D> Glm5<B, P, S, D>
+impl<B, P, S, D, T> Glm5<B, P, S, D, T>
 where
+    T: ExactTerm<B>,
     P: Parts<Route: Routes<B>>,
     B: Embedding<Quant<P>> + CopyRows + DecideTokens + RmsNorm + Residual<Plain>,
 {
@@ -1716,8 +1840,17 @@ where
         let width = c.hidden * c.dtype.size_bytes();
         b.copy_rows(batch, width, &from.collect::<Vec<_>>(), &mut sides)?;
         let mut joined = b.alloc_unset(&desc)?;
-        let arithmetic = Choices::new(c, shape).join();
-        b.matmul(batch, c.dtype, arithmetic, &draft.join, &sides, &mut joined)?;
+        let arithmetic = (c.dtype, Choices::new(c, shape).join());
+        let term = borrow_slot(&self.terms.join);
+        product_with::<B, Quant<P>, T>(
+            b,
+            batch,
+            arithmetic,
+            &draft.join,
+            term,
+            &sides,
+            &mut joined,
+        )?;
         Ok(joined)
     }
 
@@ -1997,8 +2130,9 @@ fn push<B: Backend, const N: usize>(
 ///     exact::<Glm5<Backend, MyParts, S>>();
 /// }
 /// ```
-impl<B, P, S, D> ExactOn<B> for Glm5<B, P, S, D>
+impl<B, P, S, D, T> ExactOn<B> for Glm5<B, P, S, D, T>
 where
+    T: ExactTerm<B>,
     Self: Architecture<B>,
     P: Parts<Route: ExactRoutes<B>>,
     B: ExactLinear<Quant<P>>
@@ -2013,8 +2147,9 @@ where
 {
 }
 
-impl<B, P, S, D> Drive<B> for Glm5<B, P, S, D>
+impl<B, P, S, D, T> Drive<B> for Glm5<B, P, S, D, T>
 where
+    T: ExactTerm<B>,
     P: Parts<Route: Routes<B>>,
     S: ExpertStore<B>,
     D: RunsRouted<B, P::Experts, P::Route>,

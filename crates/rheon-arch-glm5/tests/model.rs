@@ -31,10 +31,10 @@ use rheon_core::{
 };
 use rheon_experts::{Keep, OnDemand, Resident, SourceReader};
 use rheon_layers_attn::CacheRows;
-use rheon_layers_base::{ChooseTokens, Choosing, ChoosingOn, Outcome, Picker};
+use rheon_layers_base::{ChooseTokens, Choosing, ChoosingOn, ExactTerm, NoTerm, Outcome, Picker};
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
-    Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu,
+    Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, OnHost, Own, Parted, Sigmoid, Swiglu,
 };
 use rheon_parallel_expert::{
     Copied, Exchange, ExpertParallel, FromCatalog, Landing, Placement, hear,
@@ -46,7 +46,9 @@ use rheon_transport_inproc::{Requester, Server};
 
 type Routed = <Preset<Dense> as Parts>::Experts;
 type Store = OnDemand<Backend, SourceReader<Routed, Weights>>;
-type Model = Glm5<Backend, Preset<Dense>, Store>;
+/// The model with terms `T`.
+type Termed<T> = Glm5<Backend, Preset<Dense>, Store, OnHost, T>;
+type Model = Termed<NoTerm>;
 
 const HIDDEN: usize = 8;
 const VOCAB: usize = 11;
@@ -77,7 +79,7 @@ fn config(t: DType) -> Config {
 }
 
 /// Made-up weights under the names a checkpoint has.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Weights(HashMap<String, (TensorDesc, Vec<u8>)>);
 
 impl TensorSource for Weights {
@@ -242,14 +244,18 @@ fn model_of(config: Config) -> Model {
     .unwrap()
 }
 
-fn plan(model: &Model, shape: StepShape) -> StepPlan<Backend> {
+fn plan<T: ExactTerm<Backend>>(model: &Termed<T>, shape: StepShape) -> StepPlan<Backend> {
     plan_scoring(model, shape, Scored::Every)
 }
 
-fn plan_scoring(model: &Model, shape: StepShape, scored: Scored) -> StepPlan<Backend> {
+fn plan_scoring<T: ExactTerm<Backend>>(
+    model: &Termed<T>,
+    shape: StepShape,
+    scored: Scored,
+) -> StepPlan<Backend> {
     let backend = Backend::new();
     let mut cx = PlanCtx::new(&backend).scoring(scored);
-    Model::plan(model.config(), shape, &mut cx).unwrap()
+    Termed::<T>::plan(model.config(), shape, &mut cx).unwrap()
 }
 
 type Seq = Sequence<State<Backend>, Backend>;
@@ -333,7 +339,7 @@ fn decode(model: &Model, sequence: &mut Seq, tokens: &[u32]) -> Vec<u8> {
         .collect()
 }
 
-fn sequence(model: &Model) -> Seq {
+fn sequence<T: ExactTerm<Backend>>(model: &Termed<T>) -> Seq {
     Sequence::new(model.state().unwrap())
 }
 
@@ -2557,24 +2563,29 @@ mod quantized {
 
 /// A model whose layer 3 guesses further ahead, with guessing on. In the native profile, how steps are cut changes nothing.
 fn guessing_model() -> Model {
+    guessing_model_of(&Weights::new())
+}
+
+/// The same, of `weights`.
+fn guessing_model_of(weights: &Weights) -> Model {
     let config = drafting(DType::F32).with_profile(Profile::Native);
     let catalog = catalog_of(&config);
     let slots = u32::from(EXPERTS) * 3 / 2;
-    let reader = SourceReader::new(Arc::clone(&catalog), Weights::new());
+    let reader = SourceReader::new(Arc::clone(&catalog), weights.clone());
     let store = OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap();
     let backend = Arc::new(Backend::new());
     let model = Glm5::load(
         backend,
         config,
         &Dense,
-        &Weights::new(),
+        weights,
         catalog,
         store,
         &Coverage::default(),
     );
     model
         .unwrap()
-        .with_drafts(&Dense, &Weights::new(), &Coverage::default())
+        .with_drafts(&Dense, weights, &Coverage::default())
         .unwrap()
 }
 
@@ -2605,8 +2616,8 @@ type Guessed = (Vec<u8>, Option<Vec<u8>>, Vec<Vec<u8>>);
 
 /// Runs a step of `tokens` for `sequence`, whose first `kept` are kept and after which `next` is read, and finishes it keeping
 /// `finished`.
-fn guess_step_as(
-    model: &Model,
+fn guess_step_as<T: ExactTerm<Backend>>(
+    model: &Termed<T>,
     sequence: &mut Seq,
     (tokens, kept, next): (&[u32], usize, Option<u32>),
     finished: usize,
@@ -2631,7 +2642,7 @@ fn guess_step_as(
         values.keep(value);
     }
     values.bind(plan.inputs()[0], Bound::Buffer(token_buffer(tokens)))?;
-    let (_, input) = Model::draft_input(&plan).expect("a layer that guesses");
+    let (_, input) = Termed::<T>::draft_input(&plan).expect("a layer that guesses");
     values.bind(input, Bound::Buffer(token_buffer(&after)))?;
     let mut step = Step::new(&queue);
     if matches!(shape, StepShape::Verify { .. }) {
@@ -2639,7 +2650,7 @@ fn guess_step_as(
     } else {
         step.stage(sequence, tokens.len())?;
     }
-    let boundaries = Model::boundaries(&plan);
+    let boundaries = Termed::<T>::boundaries(&plan);
     let cuts: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
     let mut routes = boundaries.iter();
     step.encode_segmented(
@@ -2801,8 +2812,8 @@ fn checks_decided_on_the_device_keep_what_the_host_would() {
 }
 
 /// The same, finished keeping what it kept.
-fn guess_step(
-    model: &Model,
+fn guess_step<T: ExactTerm<Backend>>(
+    model: &Termed<T>,
     sequence: &mut Seq,
     tokens: &[u32],
     kept: usize,
@@ -5090,5 +5101,234 @@ fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several() {
             None => one = Some(each),
             Some(one) => assert_eq!(&each, one, "{ranks} ranks"),
         }
+    }
+}
+
+/// Terms on the products of a GLM-5 whose layer 3 guesses: at their identity, every byte of the plain model; each alone, the model
+/// with that product's matrix merged with it; and what the model refuses of them.
+mod terms {
+    use rheon_arch_glm5::Glm5Terms;
+    use rheon_layers_base::{AddAt, LowRank, LowRankRecord, TermSlot};
+
+    use super::*;
+
+    const RANK: usize = 2;
+    const SCALE: f32 = 1.5;
+
+    type Lora = LowRankRecord<Backend>;
+
+    /// Each product that takes a term: its tensor's name and shape, in the order of [`terms`]: each layer's gate, up and down, the
+    /// head, then the join.
+    fn products(model: &Model) -> Vec<(String, [usize; 2])> {
+        let p = "model.language_model.";
+        let mut all = Vec::new();
+        for layer in 0..4 {
+            let params = model.feed_forward(layer).unwrap();
+            let mlp = match layer {
+                0 => format!("{p}layers.0.mlp"),
+                _ => format!("{p}layers.{layer}.mlp.shared_experts"),
+            };
+            let (hidden, inner) = (params.hidden, params.intermediate);
+            for (proj, shape) in [
+                ("gate", [inner, hidden]),
+                ("up", [inner, hidden]),
+                ("down", [hidden, inner]),
+            ] {
+                all.push((format!("{mlp}.{proj}_proj.weight"), shape));
+            }
+        }
+        all.push(("lm_head.weight".into(), [VOCAB, HIDDEN]));
+        all.push((format!("{p}layers.3.eh_proj.weight"), [HIDDEN, 2 * HIDDEN]));
+        all
+    }
+
+    /// Made-up factors `A` and `B` of a term on a product of `shape`, `B` zero if `zero`.
+    fn factors([outputs, inputs]: [usize; 2], seed: usize, zero: bool) -> [Vec<f32>; 2] {
+        let made = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    f32::from(u16::try_from((seed * 31 + i * 17 + i * i * 3) % 89).unwrap()) / 89.0
+                        - 0.5
+                })
+                .collect()
+        };
+        let b = if zero {
+            vec![0.0; outputs * RANK]
+        } else {
+            made(outputs * RANK, seed + 1)
+        };
+        [made(RANK * inputs, seed), b]
+    }
+
+    fn lora(shape: [usize; 2], seed: usize, zero: bool) -> Lora {
+        let [a, b] = factors(shape, seed, zero);
+        LowRankRecord {
+            a: Buffer::from_f32s(&a),
+            b: Buffer::from_f32s(&b),
+            rank: RANK,
+            scale: SCALE,
+        }
+    }
+
+    /// Terms of `slot` on each of `products`, by its place there and its shape.
+    fn terms(
+        products: &[(String, [usize; 2])],
+        mut slot: impl FnMut(usize, [usize; 2]) -> TermSlot<Lora>,
+    ) -> Glm5Terms<Lora> {
+        let mut each = products
+            .iter()
+            .enumerate()
+            .map(|(k, (_, shape))| slot(k, *shape));
+        let mut next = || each.next().unwrap();
+        let feed_forwards = (0..4)
+            .map(|_| SwigluWeights {
+                gate: next(),
+                up: next(),
+                down: next(),
+            })
+            .collect();
+        Glm5Terms {
+            feed_forwards,
+            head: next(),
+            join: next(),
+        }
+    }
+
+    /// The logits and guesses of decoding [`TOKENS`] a token a step.
+    fn read<T: ExactTerm<Backend>>(model: &Termed<T>) -> Vec<f32> {
+        let mut sequence = sequence(model);
+        let mut out = Vec::new();
+        for (at, &token) in TOKENS.iter().enumerate() {
+            let next = TOKENS.get(at + 1).copied().unwrap_or(4);
+            let (logits, guess) = guess_step(model, &mut sequence, &[token], 1, Some(next));
+            out.extend(floats(&logits));
+            out.extend(guess.as_deref().map_or_else(Vec::new, floats));
+        }
+        out
+    }
+
+    /// How far `got` is from `want`, of the larger of each value and one.
+    fn off(got: &[f32], want: &[f32]) -> f32 {
+        assert_eq!(got.len(), want.len());
+        assert!(got.iter().chain(want).all(|v| v.is_finite()));
+        let far = got
+            .iter()
+            .zip(want)
+            .map(|(g, w)| (g - w).abs() / w.abs().max(1.0));
+        far.fold(0.0, f32::max)
+    }
+
+    fn bits(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn at_their_identity_terms_leave_every_byte_of_the_plain_model() {
+        let plain = guessing_model();
+        let want = read(&plain);
+        let products = products(&plain);
+        assert_eq!(products.len(), 14);
+        let identity = terms(&products, |k, shape| {
+            Some((lora(shape, 2 * k, true), AddAt::Rounded))
+        });
+        let adapted = guessing_model().with_terms::<LowRank>(identity).unwrap();
+        assert_eq!(bits(&read(&adapted)), bits(&want));
+    }
+
+    /// A term on one product, as the model with that product's matrix merged (`W + s · B · A`), within the rounding of the other
+    /// order, and far from the plain model: so each term reaches its own product, the right way round.
+    #[test]
+    fn each_term_alone_is_the_model_with_its_matrix_merged() {
+        let plain = guessing_model();
+        let want = read(&plain);
+        let products = products(&plain);
+        for (k, (name, [outputs, inputs])) in products.iter().enumerate() {
+            let seed = 100 + 2 * k;
+            let only = terms(&products, |at, shape| {
+                (at == k).then(|| (lora(shape, seed, false), AddAt::Rounded))
+            });
+            let got = read(&guessing_model().with_terms::<LowRank>(only).unwrap());
+            let [down, up] = factors([*outputs, *inputs], seed, false);
+            let mut merged = Weights::new();
+            let (_, bytes) = merged.0.get_mut(name).unwrap();
+            let base = floats(bytes);
+            let values = (0..outputs * inputs).map(|at| {
+                let (o, i) = (at / inputs, at % inputs);
+                let sum: f32 = (0..RANK)
+                    .map(|r| up[o * RANK + r] * down[r * inputs + i])
+                    .sum();
+                base[at] + SCALE * sum
+            });
+            *bytes = values.flat_map(f32::to_le_bytes).collect();
+            let reference = read(&guessing_model_of(&merged));
+            let (near, moved) = (off(&got, &reference), off(&got, &want));
+            // Measured: at most 1.3e-6 from the merged model, at least 0.14 from the plain one.
+            assert!(near <= 4e-6, "{name}: {near} from its merged model");
+            assert!(moved >= 0.1, "{name}: {moved} from the plain model");
+        }
+    }
+
+    #[test]
+    fn terms_that_dont_fit_are_refused_as_the_model_is_built() {
+        let products = products(&guessing_model());
+        let identity = || {
+            terms(&products, |k, shape| {
+                Some((lora(shape, 2 * k, true), AddAt::Rounded))
+            })
+        };
+        let refused =
+            |terms: Glm5Terms<Lora>| guessing_model().with_terms::<LowRank>(terms).map(|_| ());
+        // A head's of a wider product.
+        let mut wide = identity();
+        wide.head = Some((lora([VOCAB + 1, HIDDEN], 1, true), AddAt::Rounded));
+        assert_matches!(refused(wide), Err(Error::Shape(_)));
+        // A layer too few.
+        let mut few = identity();
+        few.feed_forwards.pop();
+        assert_matches!(refused(few), Err(Error::InvalidConfig(_)));
+        // A join's for a model without a layer that guesses.
+        let mut joined = Glm5Terms::empty(3);
+        joined.join = Some((lora([HIDDEN, 2 * HIDDEN], 1, true), AddAt::Rounded));
+        let alone = model(DType::F32).with_terms::<LowRank>(joined).map(|_| ());
+        assert_matches!(alone, Err(Error::InvalidConfig(_)));
+    }
+
+    /// A layer with routed experts and no shared ones has no feed-forward layer of its own: it takes no terms of one.
+    #[test]
+    fn a_layer_without_a_feed_forward_layer_takes_no_terms_of_one() {
+        let document = document().replace("\"n_shared_experts\": 2", "\"n_shared_experts\": 0");
+        let config = serde_json::from_str::<Config>(&document)
+            .unwrap()
+            .with_dtype(DType::F32);
+        let without = || model_of(config.clone());
+        assert_eq!(without().feed_forward(1), None);
+        without()
+            .with_terms::<LowRank>(Glm5Terms::empty(3))
+            .unwrap();
+        let mut gated = Glm5Terms::empty(3);
+        gated.feed_forwards[1].gate = Some((lora([6, HIDDEN], 1, true), AddAt::Rounded));
+        let refused = without().with_terms::<LowRank>(gated).map(|_| ());
+        assert_matches!(refused, Err(Error::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn a_model_with_terms_refuses_sequences_of_the_model_without() {
+        let plain = guessing_model();
+        let mut base = sequence(&plain);
+        let identity = terms(&products(&plain), |k, shape| {
+            Some((lora(shape, 2 * k, true), AddAt::Rounded))
+        });
+        let adapted = plain.with_terms::<LowRank>(identity).unwrap();
+        let ran = guess_step_as(
+            &adapted,
+            &mut base,
+            (&TOKENS[..1], 1, Some(TOKENS[1])),
+            1,
+            &[],
+        );
+        let Err(Error::InvalidConfig(why)) = ran.map(|_| ()) else {
+            panic!("a sequence of the model without terms ran");
+        };
+        assert!(why.contains("another model"), "{why}");
     }
 }
