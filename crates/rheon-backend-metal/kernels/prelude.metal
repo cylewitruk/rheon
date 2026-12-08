@@ -7,6 +7,13 @@ using namespace metal;
 
 typedef bfloat bfloat16_t;
 
+// The index of `width` bits that starts at bit `start` of `indices`: the 4 bytes from the one it starts in hold it whole.
+inline uint palette_index(const device uint8_t* indices, size_t start, uint width) {
+  const device uint8_t* p = indices + (start >> 3);
+  const uint word = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
+  return (word >> uint(start & 7)) & ((1u << width) - 1);
+}
+
 // As MLX computes it.
 inline float sigmoid(float x) {
   const float y = 1 / (1 + metal::precise::exp(metal::abs(x)));

@@ -79,7 +79,7 @@ and where the *Native* and *Replay* profiles differ ([Numbers](numbers.md)). Thi
 
 | Crate | Families | Notes |
 | ---- | ---- | ---- |
-| `layers-base` | `Linear<Q>`, `BiasedLinear<Q>`, `Embedding<Q>`, `RmsNorm`, `RmsNormOnce`, `Add`, `Elementwise`, `CopyRows`, `BestTokens`, `DecideTokens` | `Linear<Q>::matrix` prepares a backend `Matrix` from a format's tensors; products take each row on its own ([Backends](backends.md)) |
+| `layers-base` | `Linear<Q>`, `BiasedLinear<Q>`, `Embedding<Q>`, `RmsNorm`, `RmsNormOnce`, `Add`, `Elementwise`, `CopyRows`, `BestTokens`, `DecideTokens`, `Reads<L>` | `Linear<Q>::matrix` prepares a backend `Matrix` from a format's tensors; products take each row on its own ([Backends](backends.md)). A backend declares which layouts each product reads as stored (`Reads<L>`); `checked` binds `reading`'s decision to its matrix and the backend that made it (`Operand`), and `read` and `read_all` decode the others to their plain layout first |
 | `layers-embed` | `NGramIds`, `StreamGate` | Embeddings beside a token's own: hashed n-gram ids of a row's last tokens, a gate per stream |
 | `layers-attn` | `Attend<S>` over key sources (`All`, `Window`, `Chunk`) with a combine (`Softmax`, `Sink`), `AttendPicked`, `Rotate`, `LatentAttention<Q>` (MLA, dense or sparse), `PoolKeys` and `PickBlocks` (its pooled index) | Keys are read as row ranges of a cache (`CacheRows`), oldest first |
 | `layers-ssm` | `DeltaAttention<Q>` (KDA), `GatedDelta<Q>`, `ShortConv` | Recurrent state per sequence, starting at zero |

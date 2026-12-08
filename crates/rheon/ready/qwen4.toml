@@ -82,4 +82,4 @@ weights = false
 checksums = false
 # GiB of records a shard holds.
 shard_gib = 4
-# No `encoding`: each matrix as the folder has it. Qwen4's experts run stored, which reads no palette.
+# No `encoding`: each matrix as the folder has it.

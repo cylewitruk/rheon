@@ -60,7 +60,7 @@ mod macos {
         glm5::{Config, GlmExperts, expert_names},
         metal::{Backend, Buffer, Queue},
         moe::{ExpertRows, MoeExperts, Swiglu},
-        quant_mlx::{Affine, AffineTensors, palette},
+        quant_mlx::{Affine, palette},
         ready::glm5_flash::Experts,
         safetensors::Checkpoint,
     };
@@ -257,35 +257,14 @@ mod macos {
                 .ok_or("a layer the folder holds none of")?;
             let (mut groups, mut rebuilt) = (HashMap::new(), HashSet::new());
             for name in names.iter().flatten() {
-                let AffineTensors::Paletted {
-                    shape: [rows, cols],
-                    palette: table,
-                    indices,
-                    offset,
-                    params,
-                    ..
-                } = self.format.matrix(&*self.checkpoint, name)?
-                else {
+                let Some(decoded) = self.format.matrix(&*self.checkpoint, name)?.decoded()? else {
                     continue;
                 };
-                let dtype = table.desc().dtype;
-                let width = palette::width_of(table.desc().shape[0])?;
-                let size = dtype.size_bytes();
-                let count = rows * cols / params.group_size();
-                let (mut scales, mut biases) = (
-                    Vec::with_capacity(count * size),
-                    Vec::with_capacity(count * size),
-                );
-                for group in 0..count {
-                    let bit = offset + group * usize::from(width);
-                    let at = palette::index(indices.bytes(), bit, width);
-                    let entry = &table.bytes()[2 * at * size..][..2 * size];
-                    scales.extend_from_slice(&entry[..size]);
-                    biases.extend_from_slice(&entry[size..]);
+                let [scales, biases] = decoded.groups()?;
+                for (part, view) in [("scales", scales), ("biases", biases)] {
+                    let tensor = (view.desc().clone(), view.bytes().to_vec());
+                    groups.insert(format!("{name}.{part}"), tensor);
                 }
-                let desc = TensorDesc::new(dtype, [rows, cols / params.group_size()]);
-                groups.insert(format!("{name}.scales"), (desc.clone(), scales));
-                groups.insert(format!("{name}.biases"), (desc, biases));
                 rebuilt.insert(name.clone());
             }
             let source = Rebuilt {

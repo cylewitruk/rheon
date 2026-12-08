@@ -9,7 +9,7 @@ use rheon_core::{
 };
 use rheon_experts::{Stacked, Stacks};
 use rheon_parallel_expert::{FromCatalog, Placement, agree, described, hear, tell};
-use rheon_quant_mlx::{Affine, AffineParams};
+use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, palette::Palette};
 use rheon_transport::Requests as _;
 
 /// Experts of three matrices: two of `[16, 32]`, then one of `[32, 32]`.
@@ -402,4 +402,145 @@ fn stacked_experts_keep_their_own_quantization_when_described() {
     assert!(same(&got, &want));
     requester.stop().unwrap();
     assert_eq!(serving.join().unwrap().unwrap(), None);
+}
+
+/// A checkpoint that stacks its experts, migrated to a copy of each expert's own tensors, some paletted: each matrix takes the override
+/// of its own name, an explicit dense one included, else that of its stack, else the default; locally, and as the serving rank
+/// describes them to a rank that has none. The draft's layer resolves alike.
+#[test]
+fn migrated_experts_take_their_own_overrides_then_their_stacks() {
+    let (four, eight) = (
+        AffineParams::new(4, 32).unwrap(),
+        AffineParams::new(8, 32).unwrap(),
+    );
+    let feeds = ["l0.mlp", "l1.mlp", "draft.mlp"];
+    let names: Vec<LayerNames> = (0..3_u16)
+        .map(|layer| LayerNames {
+            layer,
+            experts: (0..4)
+                .map(|e| {
+                    ["gate", "up", "down"]
+                        .map(|m| format!("{}.experts.{e}.{m}_proj", feeds[usize::from(layer)]))
+                        .into()
+                })
+                .collect(),
+            optional: false,
+        })
+        .collect();
+    // Every down matrix 8 bits by its stack; one expert's gate dense by its own name, another's down 4 bits by its own.
+    let mut overrides: BTreeMap<String, Option<AffineParams>> = feeds
+        .map(|feed| (format!("{feed}.switch_mlp.down_proj"), Some(eight)))
+        .into();
+    let dense = "l0.mlp.experts.1.gate_proj";
+    let own = "l1.mlp.experts.2.down_proj";
+    overrides.insert(dense.into(), None);
+    overrides.insert(own.into(), Some(four));
+    let format = Affine {
+        default: Some(four),
+        overrides,
+    };
+    let params = |name: &str| match name {
+        _ if name == dense => None,
+        _ if name == own => Some(four),
+        _ if name.ends_with("down_proj") => Some(eight),
+        _ => Some(four),
+    };
+    let copy = migrated(&names, params);
+    let whole = Stacked {
+        source: copy,
+        stacks: whole_stacks(),
+    };
+    let want = catalog(&format, &whole, &names);
+    for layer in &names {
+        for (expert, matrices) in (0..).zip(&layer.experts) {
+            let key = ExpertKey {
+                layer: layer.layer,
+                expert,
+            };
+            let layout = want.layout(key).unwrap();
+            for (name, matrix) in matrices.iter().zip(layout.matrices()) {
+                let paletted = expert % 2 == 1;
+                match (params(name), matrix.layout) {
+                    (None, AffineLayout::Dense(_)) => {}
+                    (Some(p), AffineLayout::Quantized { params, .. }) if !paletted => {
+                        assert_eq!(params, p, "{name}");
+                    }
+                    (Some(p), AffineLayout::Paletted { params, .. }) if paletted => {
+                        assert_eq!(params, p, "{name}");
+                    }
+                    (_, layout) => panic!("{name}: {layout:?}"),
+                }
+            }
+        }
+    }
+    let got = described_by_a_peer(&format, whole, &names);
+    assert!(same(&got, &want));
+}
+
+/// The catalog of `names` that a rank with none of their tensors builds from what a serving rank with `whole` describes, both reading
+/// `format`.
+fn described_by_a_peer(
+    format: &Affine,
+    whole: Stacked<Source>,
+    names: &[LayerNames],
+) -> ExpertCatalog<Experts<Affine>> {
+    let (requester, server) = rheon_transport_inproc::link();
+    let (theirs, held) = (format.clone(), names.to_vec());
+    let serving = thread::spawn(move || {
+        let catalog = catalog(&theirs, &whole, &held);
+        let mut answers = FromCatalog {
+            catalog: &catalog,
+            names: &held,
+            tensors: &whole,
+            agree: |_: &[u8]| Ok(()),
+            ready: |_: &Placement| Ok(()),
+        };
+        hear(&server, &mut answers)
+    });
+    let empty = Stacked {
+        source: Source::default(),
+        stacks: whole_stacks(),
+    };
+    agree(&requester, b"").unwrap();
+    let described = described(&requester, format, &empty, names).unwrap();
+    let got = catalog(format, &Layered(&empty, described), names);
+    requester.stop().unwrap();
+    assert_eq!(serving.join().unwrap().unwrap(), None);
+    got
+}
+
+/// Experts stacked as MLX stacks them.
+fn whole_stacks() -> Stacks {
+    Stacks::new("experts", "switch_mlp")
+}
+
+/// A copy of each expert of `names`' own tensors with the parameters `params` gives, or dense where it gives none: odd experts paletted,
+/// of one bit.
+fn migrated(names: &[LayerNames], params: impl Fn(&str) -> Option<AffineParams>) -> Source {
+    let mut copy = Source::default();
+    for matrices in names.iter().flat_map(|layer| &layer.experts) {
+        for (name, [rows, cols]) in matrices.iter().zip(Kind::shapes(&())) {
+            let Some(p) = params(name) else {
+                copy.put(
+                    format!("{name}.weight"),
+                    TensorDesc::new(DType::BF16, [rows, cols]),
+                );
+                continue;
+            };
+            let words = TensorDesc::new(DType::U32, [rows, cols * usize::from(p.bits()) / 32]);
+            let groups = TensorDesc::new(DType::BF16, [rows, cols / p.group_size()]);
+            copy.put(format!("{name}.weight"), words.clone());
+            if name.contains(".experts.1.") || name.contains(".experts.3.") {
+                let palette = Palette::palette_desc(DType::BF16, 1);
+                let indices =
+                    Palette::indices_desc(groups.numel(), 1, words.byte_len(), palette.byte_len());
+                copy.put(format!("{name}.palette"), palette);
+                copy.put(format!("{name}.indices"), indices.unwrap());
+            } else {
+                copy.put(format!("{name}.scales"), groups.clone());
+                copy.put(format!("{name}.biases"), groups);
+            }
+        }
+    }
+    copy
 }

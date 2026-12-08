@@ -5,6 +5,12 @@ use std::sync::Arc;
 
 use rheon_core::{DType, DenseLayout, Error, Layout, RecordPart, Result, TensorDesc, TensorView};
 
+#[cfg(feature = "quant-mlx")]
+use rheon_layers_base::{CheckedCell, Operand};
+use rheon_layers_base::{Reads, Usage};
+#[cfg(feature = "quant-mlx")]
+use rheon_quant_mlx::AffineLayout;
+
 use crate::{Backend, kernels::Arg, memory::Allocation};
 
 /// The type of stored values, as the kernels name it: weights, scales and biases may be any of these.
@@ -32,10 +38,20 @@ impl Kind {
     pub const fn arg(self) -> Arg {
         Arg::U32(self as u32)
     }
+
+    /// The type it names.
+    #[cfg(feature = "quant-mlx")]
+    pub const fn dtype(self) -> DType {
+        match self {
+            Self::F32 => DType::F32,
+            Self::Bf16 => DType::BF16,
+            Self::F16 => DType::F16,
+        }
+    }
 }
 
 /// Where values are: bytes of an allocation from a place on.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Place {
     allocation: Arc<Allocation>,
     at: usize,
@@ -63,9 +79,27 @@ impl Place {
         Self { allocation, at: 0 }
     }
 
+    /// Byte `at` of `allocation` on, which the caller has checked it to hold.
+    #[cfg(feature = "quant-mlx")]
+    pub const fn at(allocation: Arc<Allocation>, at: usize) -> Self {
+        Self { allocation, at }
+    }
+
     /// As an argument the kernel reads.
     pub fn arg(&self) -> Arg {
         Arg::At(Arc::clone(&self.allocation), self.at)
+    }
+
+    /// Where the device has it.
+    #[cfg(feature = "quant-mlx")]
+    pub fn address(&self) -> u64 {
+        self.allocation.address() + self.at as u64
+    }
+
+    /// As an argument the kernel reads through an address in a table.
+    #[cfg(feature = "quant-mlx")]
+    pub fn held(&self) -> Arg {
+        Arg::Held(Arc::clone(&self.allocation))
     }
 }
 
@@ -75,6 +109,9 @@ pub struct Matrix {
     values: Values,
     rows: usize,
     cols: usize,
+    /// How products read it in the usage it was first used in, as decided then.
+    #[cfg(feature = "quant-mlx")]
+    checked: CheckedCell,
 }
 
 /// How a matrix's values are stored.
@@ -90,7 +127,13 @@ pub enum Values {
 impl Matrix {
     /// A matrix of `values`, `[rows, cols]`, which the caller has checked them to hold.
     pub const fn new(values: Values, rows: usize, cols: usize) -> Self {
-        Self { values, rows, cols }
+        Self {
+            values,
+            rows,
+            cols,
+            #[cfg(feature = "quant-mlx")]
+            checked: CheckedCell::new(),
+        }
     }
 
     /// Its values.
@@ -125,14 +168,11 @@ impl Matrix {
             )));
         }
         let weight = rheon_core::Backend::upload(backend, view)?;
-        Ok(Self {
-            values: Values::Dense {
-                weight: Place::owned(weight.0),
-                kind,
-            },
-            rows,
-            cols,
-        })
+        let values = Values::Dense {
+            weight: Place::owned(weight.0),
+            kind,
+        };
+        Ok(Self::new(values, rows, cols))
     }
 
     /// Whether products with it can round their weights (its scales are bf16); `None` if it isn't quantized.
@@ -157,6 +197,51 @@ impl Matrix {
     }
 }
 
+/// Each of `matrices` as its usage's product reads it, if any is decoded: quantized ones as
+/// [`affine::read_all`](crate::affine::read_all) gives them, others as they are. `None`, recording and allocating nothing, if every
+/// one is read as it is.
+#[cfg(feature = "moe")]
+#[cfg_attr(
+    not(feature = "quant-mlx"),
+    expect(
+        clippy::unnecessary_wraps,
+        clippy::needless_pass_by_value,
+        unused_variables,
+        reason = "unquantized matrices are read as they are"
+    )
+)]
+pub fn read_all<'a, I>(
+    backend: &Backend,
+    batch: &mut crate::Batch,
+    matrices: I,
+) -> Result<Option<Vec<rheon_layers_base::Read<'a, Matrix>>>>
+where
+    I: IntoIterator<Item = (&'a Matrix, rheon_layers_base::Usage)>,
+    I::IntoIter: Clone,
+{
+    #[cfg(feature = "quant-mlx")]
+    return crate::affine::read_all(backend, batch, matrices);
+    #[cfg(not(feature = "quant-mlx"))]
+    Ok(None)
+}
+
+#[cfg(feature = "quant-mlx")]
+impl Operand for Matrix {
+    type Layout = AffineLayout;
+    type Reader = Backend;
+
+    fn layout(&self) -> AffineLayout {
+        match &self.values {
+            Values::Affine(packed) => packed.stored(),
+            Values::Dense { kind, .. } => AffineLayout::Dense(DenseLayout(kind.dtype())),
+        }
+    }
+
+    fn kept(&self) -> &CheckedCell {
+        &self.checked
+    }
+}
+
 /// A layout of matrices this backend reads from an expert's record.
 pub trait Stored: Layout {
     /// The matrix `[rows, cols]` whose tensors, in the order of the layout's parts, are `parts` of `record`.
@@ -168,6 +253,20 @@ pub trait Stored: Layout {
     ) -> Result<Matrix>;
     /// Whether its matrices have rounded products with `bf16` activations; `None` if they aren't quantized.
     fn rounds(&self) -> Option<bool>;
+    /// Fails unless a kernel of `backend` reads a matrix of it in `usage`, as it is stored.
+    fn reads(&self, backend: &Backend, usage: Usage) -> Result<()>;
+}
+
+/// Its kernels read what each layout says they read.
+impl<L: Stored> Reads<L> for Backend {
+    fn reads(&self, usage: Usage, layout: &L) -> Result<()> {
+        layout.reads(self, usage)
+    }
+
+    /// Every CUDA device gives the same answers.
+    fn key(&self) -> u32 {
+        0
+    }
 }
 
 impl Stored for DenseLayout {
@@ -189,17 +288,19 @@ impl Stored for DenseLayout {
                 weight.desc
             )));
         }
-        Ok(Matrix {
-            values: Values::Dense {
-                weight: Place::new(record, weight)?,
-                kind,
-            },
-            rows,
-            cols,
-        })
+        let values = Values::Dense {
+            weight: Place::new(record, weight)?,
+            kind,
+        };
+        Ok(Matrix::new(values, rows, cols))
     }
 
     fn rounds(&self) -> Option<bool> {
         None
+    }
+
+    /// Any weights are the stored ones.
+    fn reads(&self, _: &Backend, _: Usage) -> Result<()> {
+        Kind::of(self.0).map(drop)
     }
 }

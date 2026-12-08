@@ -300,8 +300,21 @@ impl<'a> Call<'a> {
         })
     }
 
-    /// Records each pick's output, unweighted, from the rows of `x`. That of one that isn't listed is zeros.
+    /// Records each pick's output, unweighted, from the rows of `x`. That of one that isn't listed is zeros. Matrices read decoded
+    /// are decoded first, together.
     fn record(&self, backend: &Backend, batch: &mut Batch, x: View, outputs: View) -> Result<()> {
+        let matrices = [0, 1, 2].map(|at| (&self.places[at], self.arithmetic[at]));
+        // SAFETY: the route holds its picks, and the list its experts.
+        let decoded = unsafe {
+            affine::decode_routed(
+                backend,
+                batch,
+                matrices,
+                self.found,
+                &self.picks,
+                self.total,
+            )
+        }?;
         let product = |batch: &mut Batch, at: usize, own, views| {
             let (places, arithmetic) = (&self.places[at], self.arithmetic[at]);
             let [outputs, inputs] = places.shape();
@@ -315,7 +328,15 @@ impl<'a> Call<'a> {
             // SAFETY: `views` hold a row per pick, or a row per row and the route's, which is checked; the list holds its experts.
             unsafe {
                 affine::routed(
-                    backend, batch, places, arithmetic, found, picks, own, views, size,
+                    backend,
+                    batch,
+                    (places, decoded[at].as_ref()),
+                    arithmetic,
+                    found,
+                    picks,
+                    own,
+                    views,
+                    size,
                 )
             }
         };

@@ -13,15 +13,15 @@ use std::{
     time::Duration,
 };
 
-use rheon_backend_metal::{Awake, Backend, Stored};
+use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{
     Error, Expert as _, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertLayout, Experts,
     RecordArithmetic, Result,
 };
 use rheon_experts::{Faded, Fading, OnDemand, Reader as _, Recording, Stacks};
 use rheon_experts_ssd::{Disks, Origin as _, Source, contiguous};
-use rheon_layers_base::OnDevice;
-use rheon_layers_moe::{Pick, Score};
+use rheon_layers_base::{OnDevice, Reads};
+use rheon_layers_moe::{Pick, Score, check_reads};
 use rheon_parallel_expert::Placement;
 use rheon_predict::{Far, Gate, Lookahead};
 use rheon_transport_jaccl::{RdmaLink, Slots, Zero};
@@ -176,8 +176,8 @@ pub fn holds(placement: &Placement, rank: u16, has: impl Fn(ExpertKey) -> bool) 
 }
 
 /// Fails if a matrix of one of the experts of `catalog` that `keys` name, those a rank runs, is stored as no kernel of `backend`
-/// reads with the weights it may use, and the activations of the expert's layer: matrix `i` of a record with the choice for it of each
-/// of the layer's choices that `arithmetic` gives. The first such is named, with the weights.
+/// reads, as stored or decoded, with the weights it may use, and the activations of the expert's layer: matrix `i` of a record with the
+/// choice for it of each of the layer's choices that `arithmetic` gives. The first such is named, with the weights.
 pub fn reads<X: Experts>(
     backend: &Backend,
     catalog: &ExpertCatalog<X>,
@@ -185,7 +185,7 @@ pub fn reads<X: Experts>(
     arithmetic: &impl ExpertArithmetic<X>,
 ) -> Result<()>
 where
-    ExpertLayout<X>: Stored,
+    Backend: Reads<ExpertLayout<X>>,
 {
     let mut layers: BTreeMap<u16, Vec<RecordArithmetic>> = BTreeMap::new();
     for key in keys {
@@ -193,15 +193,15 @@ where
         let records =
             (layers.entry(key.layer)).or_insert_with(|| arithmetic.expert_arithmetic(key.layer));
         let (layout, names) = (catalog.layout(key)?, catalog.matrices(key)?);
-        for (at, (matrix, name)) in layout.matrices().iter().zip(names).enumerate() {
-            for choice in records.iter().map(|record| record.at(at)) {
-                matrix.layout.reads(backend, dtype, choice).map_err(|e| {
-                    Error::InvalidConfig(format!(
-                        "{name}, stored as {:?}, with {choice:?} weights and {dtype:?} activations: {e}",
-                        matrix.layout
-                    ))
-                })?;
-            }
+        for record in records.iter() {
+            check_reads(backend, layout, dtype, record).map_err(|(at, e)| {
+                let (name, matrix) = (&names[at], &layout.matrices()[at]);
+                Error::InvalidConfig(format!(
+                    "{name}, stored as {:?}, with {:?} weights and {dtype:?} activations: {e}",
+                    matrix.layout,
+                    record.at(at)
+                ))
+            })?;
         }
     }
     Ok(())
@@ -491,27 +491,20 @@ mod tests {
         .unwrap()
     }
 
-    /// Expert 1 of two is paletted: only fused products read it. Both need activations of their scales' type, which Metal reads.
+    /// Expert 1 of two is paletted: products read it with any weights, decoded where they don't read it in place. Both need activations
+    /// of their scales' type, which Metal reads.
     #[test]
-    fn a_rank_that_would_run_an_expert_with_weights_that_do_not_read_it_fails() {
+    fn a_rank_runs_paletted_experts_with_any_weights_and_fails_for_scales_it_does_not_read() {
         let backend = Backend::new().unwrap();
         let catalog = fixture::experts(DType::BF16);
         let all = || fixture::KEYS;
-        reads(&backend, &catalog, all(), &fixture::flat(&[Fused])).unwrap();
-        for choice in [Stored, Rounded] {
-            let got = reads(&backend, &catalog, all(), &fixture::flat(&[Fused, choice]));
-            let Err(Error::InvalidConfig(message)) = got else {
-                panic!("{got:?}")
-            };
-            assert!(
-                message.starts_with("e1.gate, stored as Paletted"),
-                "{message}"
-            );
-            assert!(message.contains(&format!("{choice:?}")), "{message}");
-            // Another rank's.
-            let other = [fixture::KEYS[0]];
-            reads(&backend, &catalog, other, &fixture::flat(&[choice])).unwrap();
-        }
+        reads(
+            &backend,
+            &catalog,
+            all(),
+            &fixture::flat(&[Fused, Stored, Rounded]),
+        )
+        .unwrap();
         // Scales that Metal doesn't read, and scales of another type than the activations.
         for (scales, first) in [(DType::F16, "e0.gate"), (DType::F32, "e0.gate")] {
             let catalog = fixture::experts(scales);
@@ -526,23 +519,19 @@ mod tests {
                 [fixture::KEYS[1]],
                 &fixture::flat(&[Fused]),
             );
-            assert_matches!(got, Err(Error::InvalidConfig(_)), "{scales:?}");
+            assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("Paletted"), "{scales:?}");
         }
     }
 
-    /// Records of five matrices whose second and fourth are always stored, plain, and whose others are fused, paletted: each matrix
-    /// is checked with its own choice, where all of a record's choices for every matrix would refuse it.
+    /// Records of five matrices, the second and fourth plain and the others paletted, each with its own weights.
     #[test]
-    fn each_matrix_of_a_record_is_checked_with_its_own_choice() {
+    fn records_of_both_kinds_run_with_their_own_choices() {
         let backend = Backend::new().unwrap();
         let matrices = ["gate", "bias_a", "up", "bias_b", "down"];
         let paletted = |name: &str| !name.contains("bias");
         let catalog = fixture::catalog_of::<fixture::Five>((), &matrices, DType::BF16, &paletted);
-        let as_it_runs = fixture::Every(vec![[Fused, Stored, Fused, Stored, Fused].into()]);
+        let as_it_runs = fixture::Every(vec![[Fused, Stored, Rounded, Stored, Fused].into()]);
         reads(&backend, &catalog, fixture::KEYS, &as_it_runs).unwrap();
-        let union = fixture::flat(&[Fused, Stored]);
-        let got = reads(&backend, &catalog, fixture::KEYS, &union);
-        assert_matches!(got, Err(Error::InvalidConfig(m)) if m.starts_with("e0.gate"));
     }
 
     #[test]

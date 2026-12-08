@@ -1,16 +1,22 @@
-//! Matrices in MLX's affine format: packed values, and scales and biases in their stored type.
+//! Matrices in MLX's affine format: packed values, and scales and biases in their stored type, or a palette of them that products
+//! decode first.
 
 use std::sync::Arc;
 
-use rheon_core::{DType, Error, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic};
-use rheon_quant_mlx::{AffineLayout, AffineParams, AffineTensors};
+use rheon_core::{
+    DType, Error, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic,
+    backend::Backend as _,
+};
+use rheon_layers_base::{Operation, Read, Usage};
+use rheon_quant_mlx::{AffineLayout, AffineParams, AffineTensors, palette};
 
 use crate::{
-    Backend,
-    base::{Element, Family},
-    kernels::Arg,
+    Backend, Batch,
+    base::{Element, Family, kernel, record},
+    kernels::{Arg, Launch},
     matrix::{Kind, Matrix, Place, Stored, Values},
     memory::Allocation,
+    tables::table,
 };
 
 const MATMUL: Family = Family::new("affine_matmul_f32", "affine_matmul_bf16");
@@ -25,14 +31,26 @@ pub const EMBED: Family = Family::new("affine_embed_f32", "affine_embed_bf16");
 #[derive(Debug)]
 pub struct Packed {
     values: Place,
-    scales: Place,
-    biases: Place,
+    groups: Groups,
     /// The type of the scales and biases.
     kind: Kind,
-    bits: u8,
-    group: usize,
+    params: AffineParams,
     /// Whether its scales are `bf16`: then embeddings, and rounded products, round each weight to `bf16`.
     pub rounds: bool,
+}
+
+/// Where a quantized matrix's scales and biases are.
+#[derive(Debug)]
+enum Groups {
+    /// A value of each per group.
+    Arrays { scales: Place, biases: Place },
+    /// A [palette](palette) of (scale, bias) entries, and an index of `width` bits per group, the first at bit `offset` of `indices`.
+    Paletted {
+        palette: Place,
+        indices: Place,
+        width: u8,
+        offset: u8,
+    },
 }
 
 /// Checks the three tensors of a matrix against each other and `params`, and that they are `shape`; returns the scales' type.
@@ -56,37 +74,78 @@ fn checked(
     Kind::of(scales.dtype)
 }
 
+/// Checks a weight, a palette and its indices against each other and `params`, the first index at bit `offset`, and that they are
+/// `shape`; returns the scales' type and the indices' width.
+fn checked_paletted(
+    [weight, palette, indices]: [&TensorDesc; 3],
+    params: AffineParams,
+    offset: usize,
+    shape @ [rows, cols]: [usize; 2],
+) -> Result<(Kind, u8)> {
+    let groups = TensorDesc::new(palette.dtype, [rows, cols / params.group_size()]);
+    if params.shape(weight, &groups, &groups)? != shape {
+        return Err(Error::Shape(format!(
+            "the tensors of a paletted matrix, as {shape:?}"
+        )));
+    }
+    let width = palette::checked(palette, indices, offset, groups.numel())?;
+    Ok((Kind::of(palette.dtype)?, width))
+}
+
 impl Packed {
     /// The quantized matrix of `tensors`, uploaded as they are. Fails for an unquantized one, or one that isn't the shape it says.
     pub fn matrix(backend: &Backend, tensors: &AffineTensors<'_>) -> Result<Matrix> {
-        let AffineTensors::Quantized {
-            shape,
-            weight,
-            scales,
-            biases,
-            params,
-        } = tensors
-        else {
-            return Err(Error::Shape("an unquantized matrix isn't packed".into()));
-        };
-        let kind = checked(
-            [weight.desc(), scales.desc(), biases.desc()],
-            *params,
-            *shape,
-        )?;
-        let upload = |view: &TensorView<'_>| -> Result<Place> {
-            Ok(Place::owned(rheon_core::Backend::upload(backend, view)?.0))
+        let upload =
+            |view: &TensorView<'_>| -> Result<Place> { Ok(Place::owned(backend.upload(view)?.0)) };
+        let (shape, values, groups, kind, params) = match tensors {
+            AffineTensors::Quantized {
+                shape,
+                weight,
+                scales,
+                biases,
+                params,
+            } => {
+                let descs = [weight.desc(), scales.desc(), biases.desc()];
+                let kind = checked(descs, *params, *shape)?;
+                let groups = Groups::Arrays {
+                    scales: upload(scales)?,
+                    biases: upload(biases)?,
+                };
+                (shape, weight, groups, kind, params)
+            }
+            AffineTensors::Paletted {
+                shape,
+                weight,
+                palette,
+                indices,
+                offset,
+                params,
+            } => {
+                let descs = [weight.desc(), palette.desc(), indices.desc()];
+                let (kind, width) = checked_paletted(descs, *params, *offset, *shape)?;
+                // From the byte the first index starts in.
+                let bytes = &indices.bytes()[offset / 8..];
+                let indices = TensorView::new(TensorDesc::new(DType::U8, [bytes.len()]), bytes)?;
+                let groups = Groups::Paletted {
+                    palette: upload(palette)?,
+                    indices: upload(&indices)?,
+                    width,
+                    offset: u8::try_from(offset % 8).unwrap_or(0),
+                };
+                (shape, weight, groups, kind, params)
+            }
+            AffineTensors::Dense(_) => {
+                return Err(Error::Shape("an unquantized matrix isn't packed".into()));
+            }
         };
         let [rows, cols] = *shape;
         Ok(Matrix::new(
             Values::Affine(Self {
-                values: upload(weight)?,
-                scales: upload(scales)?,
-                biases: upload(biases)?,
+                values: upload(values)?,
+                groups,
                 kind,
-                bits: params.bits(),
-                group: params.group_size(),
-                rounds: scales.desc().dtype == DType::BF16,
+                params: *params,
+                rounds: kind == Kind::Bf16,
             }),
             rows,
             cols,
@@ -108,9 +167,7 @@ impl Packed {
             }));
         }
         if !(self.rounds && t == Element::Bf16) {
-            return Err(Error::Unsupported(
-                "rounded weights unless scales and activations are bf16",
-            ));
+            return Err(rounded());
         }
         Ok(if transposed {
             "affine_matmul_transposed_rounded_bf16"
@@ -119,18 +176,34 @@ impl Packed {
         })
     }
 
-    /// The matrix's buffers, as arguments: packed values, scales, biases.
-    pub fn args(&self) -> [Arg; 3] {
-        [&self.values, &self.scales, &self.biases].map(Place::arg)
+    /// The matrix's buffers, as arguments: packed values, scales, biases. Fails if they're a palette, which is decoded before.
+    pub fn args(&self) -> Result<[Arg; 3]> {
+        match &self.groups {
+            Groups::Arrays { scales, biases } => Ok([&self.values, scales, biases].map(Place::arg)),
+            Groups::Paletted { .. } => Err(paletted()),
+        }
     }
 
     /// Its layout, as arguments: bits a value, values a group, and the type of the scales.
     pub fn layout(&self) -> [Arg; 3] {
         [
-            Arg::U32(u32::from(self.bits)),
-            Arg::U64(self.group as u64),
+            Arg::U32(u32::from(self.params.bits())),
+            Arg::U64(self.params.group_size() as u64),
             self.kind.arg(),
         ]
+    }
+
+    /// How it is stored.
+    pub fn stored(&self) -> AffineLayout {
+        let (params, scales) = (self.params, self.kind.dtype());
+        match self.groups {
+            Groups::Arrays { .. } => AffineLayout::Quantized { params, scales },
+            Groups::Paletted { width, .. } => AffineLayout::Paletted {
+                params,
+                scales,
+                width,
+            },
+        }
     }
 }
 
@@ -141,32 +214,48 @@ impl Stored for AffineLayout {
         shape: [usize; 2],
         parts: &[RecordPart],
     ) -> Result<Matrix> {
-        match (self, parts) {
-            (Self::Dense(layout), _) => layout.matrix(record, shape, parts),
-            (Self::Quantized { params, scales }, [weight, scale_part, biases]) => {
-                let kind = checked(
-                    [&weight.desc, &scale_part.desc, &biases.desc],
-                    *params,
-                    shape,
-                )?;
-                let [rows, cols] = shape;
-                Ok(Matrix::new(
-                    Values::Affine(Packed {
-                        values: Place::new(record, weight)?,
-                        scales: Place::new(record, scale_part)?,
-                        biases: Place::new(record, biases)?,
-                        kind,
-                        bits: params.bits(),
-                        group: params.group_size(),
-                        rounds: *scales == DType::BF16,
-                    }),
-                    rows,
-                    cols,
-                ))
+        let (values, groups, kind, params) = match (self, parts) {
+            (Self::Dense(layout), _) => return layout.matrix(record, shape, parts),
+            (Self::Quantized { params, .. }, [weight, scales, biases]) => {
+                let descs = [&weight.desc, &scales.desc, &biases.desc];
+                let kind = checked(descs, *params, shape)?;
+                let groups = Groups::Arrays {
+                    scales: Place::new(record, scales)?,
+                    biases: Place::new(record, biases)?,
+                };
+                (weight, groups, kind, params)
             }
-            (Self::Paletted { .. }, _) => Err(paletted()),
-            _ => Err(Error::Shape("a quantized matrix is three tensors".into())),
-        }
+            (Self::Paletted { params, width, .. }, [weight, palette, indices]) => {
+                let descs = [&weight.desc, &palette.desc, &indices.desc];
+                let (kind, held) = checked_paletted(descs, *params, 0, shape)?;
+                if held != *width {
+                    return Err(Error::Shape(format!(
+                        "indices of {width} bits for a palette {:?}",
+                        palette.desc
+                    )));
+                }
+                let groups = Groups::Paletted {
+                    palette: Place::new(record, palette)?,
+                    indices: Place::new(record, indices)?,
+                    width: *width,
+                    offset: 0,
+                };
+                (weight, groups, kind, params)
+            }
+            _ => return Err(Error::Shape("a quantized matrix is three tensors".into())),
+        };
+        let [rows, cols] = shape;
+        Ok(Matrix::new(
+            Values::Affine(Packed {
+                values: Place::new(record, values)?,
+                groups,
+                kind,
+                params: *params,
+                rounds: kind == Kind::Bf16,
+            }),
+            rows,
+            cols,
+        ))
     }
 
     fn rounds(&self) -> Option<bool> {
@@ -177,9 +266,290 @@ impl Stored for AffineLayout {
             }
         }
     }
+
+    /// Every product reads a quantized matrix's scales and biases as arrays, and a palette decoded to them; rounded weights need
+    /// `bf16` scales and activations.
+    fn reads(&self, backend: &Backend, usage: Usage) -> Result<()> {
+        match self {
+            Self::Dense(layout) => layout.reads(backend, usage),
+            AffineLayout::Quantized { scales, .. } => {
+                Kind::of(*scales)?;
+                let bf16 = *scales == DType::BF16 && usage.dtype == DType::BF16;
+                if usage.arithmetic == WeightArithmetic::Rounded
+                    && usage.operation != Operation::Embedding
+                    && !bf16
+                {
+                    return Err(rounded());
+                }
+                Ok(())
+            }
+            Self::Paletted { .. } => Err(paletted()),
+        }
+    }
 }
 
-/// Matrices whose scales and biases are a palette, which no kernel here reads yet.
-pub const fn paletted() -> Error {
-    Error::Unsupported("paletted scales and biases on CUDA")
+/// `matrix` as `usage`'s product reads it: as it is, allocating nothing, or decoded as [`read_all`] decodes it.
+pub fn read<'a>(
+    backend: &Backend,
+    batch: &mut Batch,
+    usage: Usage,
+    matrix: &'a Matrix,
+) -> Result<Read<'a, Matrix>> {
+    rheon_layers_base::read(
+        rheon_layers_base::checked(backend, usage, matrix)?,
+        |matrix| {
+            let mut decoded = decode(backend, batch, &[matrix])?;
+            decoded
+                .pop()
+                .ok_or_else(|| Error::Shape("a matrix decoded".into()))
+        },
+    )
+}
+
+/// Each of `matrices` as its usage's product reads it, if any is decoded: as it is, or decoded to its plain layout. Those decoded are
+/// all decoded in one launch, into scratch that the batch holds until it has run. `None`, recording and allocating nothing, if every one
+/// is read as it is. Fails, recording nothing, if one isn't read either way.
+#[cfg(feature = "moe")]
+pub fn read_all<'a, I>(
+    backend: &Backend,
+    batch: &mut Batch,
+    matrices: I,
+) -> Result<Option<Vec<Read<'a, Matrix>>>>
+where
+    I: IntoIterator<Item = (&'a Matrix, Usage)>,
+    I::IntoIter: Clone,
+{
+    let matrices = matrices.into_iter();
+    let mut any = false;
+    for (matrix, usage) in matrices.clone() {
+        any |= rheon_layers_base::checked(backend, usage, matrix)?.decodes();
+    }
+    if !any {
+        return Ok(None);
+    }
+    let all: Vec<_> = matrices
+        .map(|(matrix, usage)| rheon_layers_base::checked(backend, usage, matrix))
+        .collect::<Result<_>>()?;
+    rheon_layers_base::read_all(all, |paletted| decode(backend, batch, paletted))
+}
+
+/// `matrices`, whose scales and biases are a palette, decoded in one launch: each one's packed values as they are, and its scales and
+/// biases in scratch, of the size of each one's own.
+fn decode(backend: &Backend, batch: &mut Batch, matrices: &[&Matrix]) -> Result<Vec<Matrix>> {
+    let too_large = || Error::Shape("palettes of matrices past 2^32 groups".into());
+    let (mut words, mut held, mut placed) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut len, mut most) = (0_usize, 1_usize);
+    for matrix in matrices {
+        let Values::Affine(
+            packed @ Packed {
+                groups:
+                    Groups::Paletted {
+                        palette,
+                        indices,
+                        width,
+                        offset,
+                    },
+                ..
+            },
+        ) = matrix.values()
+        else {
+            return Err(Error::Shape("matrices decoded are paletted".into()));
+        };
+        let size = packed.kind.dtype().size_bytes();
+        let groups = matrix.rows() * (matrix.cols() / packed.params.group_size());
+        let bytes = (groups * size).next_multiple_of(16);
+        let word = |value: usize| u32::try_from(value).map_err(|_| too_large());
+        words.extend([
+            palette.address(),
+            indices.address(),
+            u64::from(*width) | u64::from(*offset) << 32,
+            u64::from(word(groups)?) | u64::from(word(size)?) << 32,
+            u64::try_from(len).map_err(|_| too_large())?,
+            u64::try_from(len + bytes).map_err(|_| too_large())?,
+        ]);
+        held.extend([palette.held(), indices.held()]);
+        placed.push([len, len + bytes]);
+        len += 2 * bytes;
+        most = most.max(groups);
+    }
+    if matrices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let jobs = table(backend, &words)?;
+    let scratch = backend.alloc_unset(&TensorDesc::new(DType::U8, [len]))?;
+    let count = u64::try_from(matrices.len()).map_err(|_| too_large())?;
+    let most = u64::try_from(most).map_err(|_| too_large())?;
+    let mut args = vec![
+        Arg::In(jobs.0),
+        Arg::Out(Arc::clone(&scratch.0)),
+        Arg::U64(count),
+        Arg::U64(most),
+    ];
+    args.extend(held);
+    let function = kernel(backend, "affine_decode")?;
+    let launch = Launch::over(&backend.device, function, count * most, args)?;
+    record(batch, launch);
+    let mut decoded = Vec::with_capacity(matrices.len());
+    for (matrix, [scales, biases]) in matrices.iter().zip(placed) {
+        let Values::Affine(packed) = matrix.values() else {
+            return Err(Error::Shape("matrices decoded are paletted".into()));
+        };
+        let place = |at| Place::at(Arc::clone(&scratch.0), at);
+        let plain = Packed {
+            values: packed.values.clone(),
+            groups: Groups::Arrays {
+                scales: place(scales),
+                biases: place(biases),
+            },
+            kind: packed.kind,
+            params: packed.params,
+            rounds: packed.rounds,
+        };
+        decoded.push(Matrix::new(
+            Values::Affine(plain),
+            matrix.rows(),
+            matrix.cols(),
+        ));
+    }
+    Ok(decoded)
+}
+
+/// Rounded weights where the scales or activations aren't `bf16`.
+const fn rounded() -> Error {
+    Error::Unsupported("rounded weights unless scales and activations are bf16")
+}
+
+/// Matrices whose scales and biases are a palette, read in place.
+const fn paletted() -> Error {
+    Error::Unsupported("paletted scales and biases read in place on CUDA")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{assert_matches, collections::BTreeMap};
+
+    use rheon_core::{
+        Backend as _, DType, Error, QuantFormat as _, TensorDesc, TensorSource, TensorView,
+        WeightArithmetic,
+    };
+    use rheon_layers_base::{Embedding, Linear};
+    use rheon_quant_mlx::{Affine, AffineParams, palette::Palette};
+
+    use crate::Backend;
+
+    /// A matrix `q` of `[8, 64]` at 4 bits in groups of 32, `bf16` scales, and the same as `p` with a palette.
+    #[derive(Default)]
+    struct Source(BTreeMap<String, (TensorDesc, Vec<u8>)>);
+
+    impl TensorSource for Source {
+        fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+            let (desc, bytes) = self.0.get(name)?;
+            TensorView::new(desc.clone(), bytes).ok()
+        }
+    }
+
+    fn source() -> Source {
+        let mut source = Source::default();
+        let weight = (
+            TensorDesc::new(DType::U32, [8, 8]),
+            (0..256)
+                .map(|i| u8::try_from(i % 251).unwrap())
+                .collect::<Vec<u8>>(),
+        );
+        let groups = TensorDesc::new(DType::BF16, [8, 2]);
+        let values = |seed: u16| -> Vec<u8> {
+            (0..16)
+                .flat_map(|g: u16| (0x3c00 + (g * seed) % 5).to_le_bytes())
+                .collect()
+        };
+        let (scales, biases) = (values(3), values(7));
+        let view = |bytes| TensorView::new(groups.clone(), bytes).unwrap();
+        let p = Palette::new(&view(&scales), &view(&biases), 256).unwrap();
+        for (name, desc, bytes) in [
+            ("q.weight", weight.0.clone(), weight.1.clone()),
+            ("q.scales", groups.clone(), scales.clone()),
+            ("q.biases", groups.clone(), biases.clone()),
+            ("p.weight", weight.0, weight.1),
+            (
+                "p.palette",
+                Palette::palette_desc(DType::BF16, p.width),
+                p.palette,
+            ),
+            (
+                "p.indices",
+                TensorDesc::new(DType::U8, [p.indices.len()]),
+                p.indices,
+            ),
+        ] {
+            source.0.insert(name.into(), (desc, bytes));
+        }
+        source
+    }
+
+    /// A product or embedding that fails to record after its decode leaves neither recorded, and what the batch held before stays.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn a_product_that_fails_after_its_decode_records_nothing() {
+        let format = Affine {
+            default: Some(AffineParams::new(4, 32).unwrap()),
+            overrides: BTreeMap::new(),
+        };
+        let source = source();
+        for broken in ["affine_matmul_bf16", "affine_embed_bf16"] {
+            let backend = Backend::new().unwrap();
+            let [plain, paletted] = ["q", "p"].map(|name| {
+                let tensors = format.matrix(&source, name).unwrap();
+                Linear::<Affine>::matrix(&backend, &tensors).unwrap()
+            });
+            let x = backend
+                .alloc(&TensorDesc::new(DType::BF16, [2, 64]))
+                .unwrap();
+            let mut out = backend
+                .alloc(&TensorDesc::new(DType::BF16, [2, 8]))
+                .unwrap();
+            let tokens = backend
+                .upload(&TensorView::new(TensorDesc::new(DType::U32, [2]), &[0; 8]).unwrap())
+                .unwrap();
+            let mut rows = backend
+                .alloc(&TensorDesc::new(DType::BF16, [2, 64]))
+                .unwrap();
+            let queue = backend.new_queue().unwrap();
+            let mut batch = rheon_core::Queue::batch(&queue);
+            let stored = WeightArithmetic::Stored;
+            Linear::<Affine>::matmul(
+                &backend,
+                &mut batch,
+                DType::BF16,
+                stored,
+                &plain,
+                &x,
+                &mut out,
+            )
+            .unwrap();
+            let before = batch.steps.len();
+            backend.kernels.break_kernel(broken);
+            let got = if broken == "affine_matmul_bf16" {
+                Linear::<Affine>::matmul(
+                    &backend,
+                    &mut batch,
+                    DType::BF16,
+                    stored,
+                    &paletted,
+                    &x,
+                    &mut out,
+                )
+            } else {
+                Embedding::<Affine>::embed(
+                    &backend,
+                    &mut batch,
+                    DType::BF16,
+                    &paletted,
+                    &tokens,
+                    &mut rows,
+                )
+            };
+            assert_matches!(got, Err(Error::Backend(_)), "{broken}");
+            assert_eq!(batch.steps.len(), before, "{broken}");
+        }
+    }
 }

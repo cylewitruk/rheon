@@ -31,6 +31,14 @@ path = "src/bin/reads.rs"
 name = "paletted"
 path = "src/bin/paletted.rs"
 
+[[bin]]
+name = "decoding"
+path = "src/bin/decoding.rs"
+
+[[bin]]
+name = "dispatch"
+path = "src/bin/dispatch.rs"
+
 [dependencies]
 half = "2.7"
 libc = "0.2.191"

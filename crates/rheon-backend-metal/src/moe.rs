@@ -4,12 +4,13 @@ use rheon_core::{
     Activations, Batch as _, DType, Dense, DeviceBuffer as _, Error, Landed, PickId, QuantFormat,
     RecordArithmetic, Records, Result, Routing, TensorDesc, backend::Backend as _,
 };
+use rheon_layers_base::{Operation, Usage};
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
     ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced, MoeExperts,
     MoeRouter, OfScores, OfScoresParams, PackedRoutes, PartedParams, PickRows, RouterParams,
     RouterWeights, Softmax, Swiglu, check_experts, check_landed, check_packed, check_router,
-    experts_then_combine, packed_router, pick_order, swiglu_record,
+    experts_then_combine, packed_router, pick_order, served_decodes, swiglu_record,
 };
 #[cfg(feature = "quant-mlx")]
 use rheon_quant_mlx::Affine;
@@ -239,10 +240,10 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
     ) -> Result<()> {
         let scalar = Scalar::new(params.dtype)?;
         let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
-        for layout in records.layouts() {
-            swiglu_record(params, layout)?;
-        }
         let total = check_experts(records, rows, &experts)?;
+        // Whether any matrix is decoded first: decided once for each layout the experts served have.
+        let usage = |at| Usage::new(Operation::Gathered, params.dtype, arithmetic.at(at));
+        let decodes = served_decodes(self, records, &experts, |at| Some(usage(at)))?;
         params.rows(total).check_bytes(out.byte_len())?;
         let (hidden, inner) = (params.hidden, params.intermediate);
 
@@ -256,7 +257,6 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
                 .map(|m| m.layout.matrix([m.rows, m.cols], &m.parts, lease));
             served.push(([gate?, up?, down?], expert.picks.len()));
         }
-        let matrices = |at: usize| -> Vec<_> { served.iter().map(|(m, n)| (&m[at], *n)).collect() };
         let picked: Vec<_> = pick_order(&experts).iter().map(|pick| pick.row).collect();
         let in_order: Vec<_> = (0..total).collect();
         let any_rows = [0, 1].into_iter().all(|at| {
@@ -273,6 +273,22 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
             if total == 0 {
                 return Ok(());
             }
+            // Each matrix as its product reads it, those decoded decoded together.
+            let all = (served.iter())
+                .flat_map(|(matrices, _)| matrices.iter().zip(0..).map(|(m, at)| (m, usage(at))));
+            let read = if decodes {
+                base::read_all(self, batch, all)?
+            } else {
+                None
+            };
+            let matrices = |at: usize| -> Vec<_> {
+                match &read {
+                    Some(read) => (read.chunks(3).zip(&served))
+                        .map(|(matrices, (_, count))| (&*matrices[at], *count))
+                        .collect(),
+                    None => served.iter().map(|(m, n)| (&m[at], *n)).collect(),
+                }
+            };
             let (inputs, rows) = if any_rows {
                 (view(x), &picked)
             } else {

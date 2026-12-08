@@ -10,13 +10,13 @@ use std::{
 
 use rheon_backend_metal::{Backend, Buffer, Matrix};
 use rheon_core::{
-    Backend as _, CombineOrder, Completion as _, DType, DeviceBuffer as _, Error, ExpertCatalog,
+    Backend as _, Batch as _, CombineOrder, Completion as _, DType, Error, ExpertCatalog,
     ExpertKey, ExpertStore as _, HostMatrix as _, Picks, Priority, Queue as _, RecordArithmetic,
     RouteRow, Routing, Set, TensorDesc, TensorSource, TensorView,
     WeightArithmetic::{self, Fused, Rounded, Stored},
 };
 use rheon_experts::{OnDemand, Resident, SourceReader};
-use rheon_layers_base::{BiasedLinear, Linear};
+use rheon_layers_base::{BiasedLinear, Embedding, Linear, Operation, Usage, reading};
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
     MoeBlock, MoeExperts, MoeRouted, MoeRouter as _, Normalize, Own, RouterParams, RouterWeights,
@@ -253,7 +253,8 @@ fn fused_rows_read_palettes_as_quantized_matrices() {
     }
 }
 
-/// Every width of index, in both kinds of tile, with as many entries used as the width takes, up to those the matrix has.
+/// Every width of index, in both kinds of tile, read in place and decoded, with as many entries used as the width takes, up to those the
+/// matrix has.
 #[test]
 fn fused_rows_read_palettes_of_every_width() {
     let backend = Backend::new().unwrap();
@@ -299,11 +300,16 @@ fn fused_rows_read_palettes_of_every_width() {
             };
             assert_eq!(palette.desc().shape, [1 << width, 2], "{name}");
             let (want, got) = (matrix(&backend, &plain), matrix(&backend, &paletted));
-            for rows in [1, 4, 5] {
+            // Read in place, and decoded: staged whole, a column at a time, or not at all.
+            for (rows, arithmetic) in [1, 4, 5]
+                .into_iter()
+                .flat_map(|r| [(r, Fused), (r, Stored)])
+            {
                 let x = &x[..rows * row];
-                let [want, got] =
-                    [&want, &got].map(|m| forward(&backend, m, DType::BF16, Fused, x).unwrap());
-                same(&format!("{name}, {rows} rows"), &got, &want, DType::BF16);
+                let [want, got] = [&want, &got]
+                    .map(|m| forward(&backend, m, DType::BF16, arithmetic, x).unwrap());
+                let name = format!("{name}, {rows} rows, {arithmetic:?}");
+                same(&name, &got, &want, DType::BF16);
             }
             source.0.retain(|tensor, _| !tensor.starts_with("w."));
         }
@@ -394,67 +400,171 @@ fn paletted_host_tensors_that_do_not_fit_are_refused() {
     }
 }
 
-/// Only fused forward products read palettes: others fail, and record nothing.
-#[test]
-fn other_products_of_paletted_matrices_fail_and_record_nothing() {
-    let backend = Backend::new().unwrap();
-    let params = AffineParams::new(4, 64).unwrap();
-    let mut source = Source::default();
-    source.quantized("q", [8, 256], (params, DType::BF16), 9, 3);
-    source.paletted("q", "p", None);
-    let matrix = matrix(&backend, &source.matrix("p", params));
-    let queue = backend.new_queue().unwrap();
+/// A product of the rows `x` of type `dtype` with `matrix`, recorded by `record` on a timed queue: its outputs, and the kernels it
+/// launched.
+fn product(
+    backend: &Backend,
+    (dtype, rows, outputs): (DType, usize, usize),
+    record: impl FnOnce(&mut rheon_backend_metal::Batch, &mut Buffer) -> rheon_core::Result<()>,
+) -> (Vec<u8>, Vec<&'static str>) {
+    let queue = backend.new_timed_queue().unwrap();
+    let mut out = backend
+        .alloc(&TensorDesc::new(dtype, [rows, outputs]))
+        .unwrap();
     let mut batch = queue.batch();
-    let buffer = |width| {
-        backend
-            .alloc(&TensorDesc::new(DType::BF16, [2, width]))
-            .unwrap()
-    };
-    for arithmetic in [Stored, Rounded, Fused] {
-        let (wide, mut narrow) = (buffer(256), buffer(8));
-        if arithmetic != Fused {
-            let got = Linear::<Affine>::matmul(
-                &backend,
-                &mut batch,
-                DType::BF16,
-                arithmetic,
-                &matrix,
-                &wide,
-                &mut narrow,
-            );
-            assert_matches!(got, Err(Error::Unsupported(_)), "{arithmetic:?}");
-            assert!(!narrow.in_use());
+    let id = batch.id();
+    record(&mut batch, &mut out).unwrap();
+    queue.commit(batch).wait_host().unwrap();
+    let ran = queue.take_times(id);
+    let launches = ran.into_iter().flat_map(|ran| ran.launches).collect();
+    (out.to_bytes(), launches)
+}
+
+/// A matrix's parameters, shape and activations' type, its tensors, and rows of inputs for products with it.
+type Case = (AffineParams, [usize; 2], DType, Source, Vec<u8>);
+
+/// A matrix of each kind of tile, quantized as `q` and paletted as `p` and, 13 bits wide, `w`.
+fn cases() -> Vec<Case> {
+    [
+        // Fast, and rounded products split.
+        (4, 64, [24, 512], DType::BF16),
+        // A partial tile.
+        (4, 64, [9, 256], DType::BF16),
+        // `qmv_quad`, which reads scales past the rows.
+        (4, 64, [40, 64], DType::BF16),
+        (8, 32, [65, 128], DType::BF16),
+        (4, 32, [16, 768], DType::F32),
+        (2, 64, [8, 256], DType::F32),
+    ]
+    .into_iter()
+    .map(|(bits, group, shape, dtype)| {
+        let params = AffineParams::new(bits, group).unwrap();
+        let mut source = Source::default();
+        source.quantized("q", shape, (params, dtype), 300, 7);
+        source.paletted("q", "p", None);
+        source.paletted("q", "w", Some(13));
+        let mut numbers = Numbers(41);
+        let x: Vec<f32> = (0..40 * shape[0].max(shape[1]))
+            .map(|_| numbers.near(1.5))
+            .collect();
+        (params, shape, dtype, source, bytes(dtype, &x))
+    })
+    .collect()
+}
+
+/// Each product of a paletted matrix from host tensors, against the same matrix plain: forward, transposed and biased with each kind of
+/// weights, `f32` and `bf16` where they're read, one row and several, partial tiles, rounded products whole and split, and kernels that
+/// read past the rows. Fused forward products read the palette; all others decode it first.
+#[test]
+fn every_product_of_a_paletted_matrix_is_the_plain_ones() {
+    let backend = Backend::new().unwrap();
+    for (params, shape @ [outputs, inputs], dtype, source, x) in cases() {
+        let mut numbers = Numbers(43);
+        let bias: Vec<f32> = (0..outputs).map(|_| numbers.near(0.5)).collect();
+        let bias = backend
+            .upload(&view(DType::F32, 1, &bytes(DType::F32, &bias)))
+            .unwrap();
+        let arithmetics: &[WeightArithmetic] = if dtype == DType::BF16 {
+            &[Stored, Rounded, Fused]
+        } else {
+            &[Stored, Fused]
+        };
+        let plain = matrix(&backend, &source.matrix("q", params));
+        for paletted in ["p", "w"] {
+            let tensors = source.matrix(paletted, params);
+            assert_matches!(tensors, AffineTensors::Paletted { .. });
+            let got = matrix(&backend, &tensors);
+            for (rows, &arithmetic) in [1, 3, 4, 9, 40]
+                .into_iter()
+                .flat_map(|rows| arithmetics.iter().map(move |a| (rows, a)))
+            {
+                let name = format!(
+                    "{params:?}, {shape:?}, {dtype:?}, {paletted}, {rows} rows, {arithmetic:?}"
+                );
+                let run = |matrix: &Matrix, transposed: bool, biased: bool| {
+                    let (width, outs) = if transposed {
+                        (outputs, inputs)
+                    } else {
+                        (inputs, outputs)
+                    };
+                    let x = &x[..rows * width * dtype.size_bytes()];
+                    let x = backend.upload(&view(dtype, rows, x)).unwrap();
+                    product(&backend, (dtype, rows, outs), |batch, out| {
+                        match (transposed, biased) {
+                            (false, false) => Linear::<Affine>::matmul(
+                                &backend, batch, dtype, arithmetic, matrix, &x, out,
+                            ),
+                            (true, _) => Linear::<Affine>::matmul_transposed(
+                                &backend, batch, dtype, arithmetic, matrix, &x, out,
+                            ),
+                            (false, true) => BiasedLinear::<Affine>::matmul_biased(
+                                &backend, batch, dtype, arithmetic, matrix, &bias, &x, out,
+                            ),
+                        }
+                    })
+                };
+                for (transposed, biased) in [(false, false), (true, false), (false, true)] {
+                    let (want, plain_launches) = run(&plain, transposed, biased);
+                    let (got, launches) = run(&got, transposed, biased);
+                    let name = format!("{name}, transposed {transposed}, biased {biased}");
+                    same(&name, &got, &want, dtype);
+                    // Read in place by fused products of rows, else decoded first and then as plain.
+                    if arithmetic == Fused && !transposed && !biased {
+                        assert_eq!(launches, plain_launches, "{name}");
+                        assert!(
+                            launches.iter().all(|l| l.starts_with("fused_rows")),
+                            "{name}"
+                        );
+                    } else {
+                        assert!(launches[0].starts_with("decode_palette"), "{name}");
+                        assert_eq!(launches[1..], plain_launches, "{name}");
+                    }
+                }
+            }
         }
-        let (narrow, mut wide) = (buffer(8), buffer(256));
-        let got = Linear::<Affine>::matmul_transposed(
-            &backend,
-            &mut batch,
-            DType::BF16,
-            arithmetic,
-            &matrix,
-            &narrow,
-            &mut wide,
-        );
-        assert_matches!(
-            got,
-            Err(Error::Unsupported(_)),
-            "{arithmetic:?}, transposed"
-        );
-        assert!(!wide.in_use());
-        let bias = backend.alloc(&TensorDesc::new(DType::F32, [8])).unwrap();
-        let (wide, mut narrow) = (buffer(256), buffer(8));
-        let got = BiasedLinear::<Affine>::matmul_biased(
-            &backend,
-            &mut batch,
-            DType::BF16,
-            arithmetic,
-            &matrix,
-            &bias,
-            &wide,
-            &mut narrow,
-        );
-        assert_matches!(got, Err(Error::Unsupported(_)), "{arithmetic:?}, biased");
-        assert!(!narrow.in_use());
+    }
+}
+
+/// Rows of a paletted matrix, whose first index starts mid-byte, decoded first, and embeddings of its rows, which read the palette, against
+/// the plain matrix's.
+#[test]
+fn rows_and_embeddings_of_a_paletted_matrix_are_the_plain_ones() {
+    let backend = Backend::new().unwrap();
+    for (params, shape @ [outputs, inputs], dtype, source, x) in cases() {
+        let plain = source.matrix("q", params);
+        for paletted in ["p", "w"] {
+            let tensors = source.matrix(paletted, params);
+            for range in [1..outputs, 3..outputs - 1] {
+                let plain = matrix(&backend, &plain.rows(range.clone()).unwrap());
+                let got = matrix(&backend, &tensors.rows(range.clone()).unwrap());
+                let x = backend
+                    .upload(&view(dtype, 3, &x[..3 * inputs * dtype.size_bytes()]))
+                    .unwrap();
+                let [(want, _), (got, launches)] = [&plain, &got].map(|m| {
+                    product(&backend, (dtype, 3, range.len()), |batch, out| {
+                        Linear::<Affine>::matmul(&backend, batch, dtype, Stored, m, &x, out)
+                    })
+                });
+                let name = format!("{shape:?}, {paletted}, rows {range:?}");
+                same(&name, &got, &want, dtype);
+                assert!(launches[0].starts_with("decode_palette"), "{name}");
+            }
+            // The first, the last and a middle row.
+            let tokens = [0_u32, u32::try_from(outputs - 1).unwrap(), 5];
+            let tokens: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+            let tokens = backend.upload(&view(DType::U32, 3, &tokens)).unwrap();
+            let [plain, got] = [&plain, &tensors].map(|tensors| matrix(&backend, tensors));
+            for out in [DType::F32, DType::BF16] {
+                let [(want, _), (got, launches)] = [&plain, &got].map(|m| {
+                    product(&backend, (out, 3, inputs), |batch, buffer| {
+                        Embedding::<Affine>::embed(&backend, batch, out, m, &tokens, buffer)
+                    })
+                });
+                let name = format!("{shape:?}, {paletted}, embedded as {out:?}");
+                same(&name, &got, &want, out);
+                assert_eq!(launches, ["embed_affine"], "{name}");
+            }
+        }
     }
 }
 
@@ -474,9 +584,11 @@ enum Kind {
     Paletted(Option<u8>),
     /// Paletted, its down matrix with indices of a width, the others of the fewest bits.
     Wide(u8),
+    /// Paletted with indices of the fewest bits, its scales of a type rather than the activations'.
+    Scaled(DType),
 }
 
-use Kind::{Paletted, Plain, Wide};
+use Kind::{Paletted, Plain, Scaled, Wide};
 
 impl Fixture {
     /// Experts of `kinds`, whose matrices have at most `pairs` of a scale and a bias each.
@@ -492,18 +604,23 @@ impl Fixture {
             for (at, (part, shape)) in matrices.into_iter().enumerate() {
                 let plain = format!("e{expert}.{part}");
                 let seed = u32::try_from(expert * 3 + at).unwrap();
-                source.quantized(&plain, shape, (affine, params.dtype), pairs, seed);
+                let scales = match kind {
+                    Scaled(scales) => scales,
+                    _ => params.dtype,
+                };
+                source.quantized(&plain, shape, (affine, scales), pairs, seed);
                 let width = match kind {
                     Plain => continue,
                     Paletted(width) => width,
                     Wide(width) => (part == "down").then_some(width),
+                    Scaled(_) => None,
                 };
                 source.paletted(&plain, &format!("p{expert}.{part}"), width);
             }
         }
         let names = |stored: bool| -> Vec<Vec<String>> {
             let name = |expert: usize, kind| match (kind, stored) {
-                (Paletted(_) | Wide(_), true) => format!("p{expert}"),
+                (Paletted(_) | Wide(_) | Scaled(_), true) => format!("p{expert}"),
                 _ => format!("e{expert}"),
             };
             (kinds.iter().enumerate())
@@ -765,7 +882,8 @@ const KINDS: [(Kind, u32); 6] = [
     (Paletted(None), 5),
 ];
 
-/// Picks of an expert in one launch: as many as each takes, in groups of four rows and alone.
+/// Picks of an expert in one launch: as many as each takes, in groups of four rows and alone; with each kind of weights, the stored
+/// and rounded ones decoded first.
 #[test]
 fn picked_experts_of_either_kind_and_any_width_are_as_quantized_ones() {
     let backend = Backend::new().unwrap();
@@ -779,20 +897,19 @@ fn picked_experts_of_either_kind_and_any_width_are_as_quantized_ones() {
     shuffled.swap(2, 20);
     for (params, affine) in shapes() {
         let fixture = Fixture::new(params, affine, &KINDS);
-        for ids in [&ids, &shuffled] {
+        // One row, two rows of one expert, and many rows of experts named again and again.
+        for ids in [&ids, &shuffled, &vec![3], &vec![5, 5]] {
             let route = one_each(ids);
-            let want = fixture
-                .picked(&backend, &fixture.plain, Fused, &route)
-                .unwrap();
-            let got = fixture
-                .picked(&backend, &fixture.stored, Fused, &route)
-                .unwrap();
-            same(&format!("{params:?}, {ids:?}"), &got, &want, params.dtype);
-        }
-        // Weights that don't read palettes.
-        for arithmetic in [Stored, Rounded] {
-            let got = fixture.picked(&backend, &fixture.stored, arithmetic, &one_each(&ids));
-            assert_matches!(got, Err(Error::Unsupported(_)), "{arithmetic:?}");
+            for arithmetic in [Fused, Stored, Rounded] {
+                let want = fixture
+                    .picked(&backend, &fixture.plain, arithmetic, &route)
+                    .unwrap();
+                let got = fixture
+                    .picked(&backend, &fixture.stored, arithmetic, &route)
+                    .unwrap();
+                let name = format!("{params:?}, {ids:?}, {arithmetic:?}");
+                same(&name, &got, &want, params.dtype);
+            }
         }
     }
 }
@@ -838,20 +955,66 @@ fn routed_experts_of_either_kind_are_as_quantized_ones() {
                 assert_eq!(want, fixture.on_host(&backend, &fixture.plain, &route));
             }
         }
-        // Weights that don't read palettes aren't taken, and fail.
-        for arithmetic in [Stored, Rounded] {
-            let choices = RecordArithmetic::from([arithmetic; 3]);
+        // Stored weights, decoded first for the experts picked; rounded ones aren't taken, as for plain experts.
+        let stored = RecordArithmetic::from([Stored; 3]);
+        assert!(MoeRouted::<Swiglu, Affine>::takes(
+            &backend, &paletted, &stored
+        ));
+        for rows in [1, 2, 13] {
+            let route = three_each(rows, ids.len(), CombineOrder::ExpertId);
+            let order = (&route, CombineOrder::ExpertId);
+            let want = fixture.routed(&backend, &plain, Stored, order).unwrap();
+            let got = fixture.routed(&backend, &paletted, Stored, order).unwrap();
+            same(
+                &format!("{params:?}, {rows} rows, stored"),
+                &got,
+                &want,
+                params.dtype,
+            );
+        }
+        let rounded = RecordArithmetic::from([Rounded; 3]);
+        for list in [&plain, &paletted] {
             assert!(!MoeRouted::<Swiglu, Affine>::takes(
-                &backend, &paletted, &choices
+                &backend, list, &rounded
             ));
             let route = three_each(3, ids.len(), CombineOrder::Pick);
-            let got = fixture.routed(
-                &backend,
-                &paletted,
-                arithmetic,
-                (&route, CombineOrder::Pick),
-            );
+            let got = fixture.routed(&backend, list, Rounded, (&route, CombineOrder::Pick));
+            assert_matches!(got, Err(Error::Unsupported(_)));
+        }
+    }
+}
+
+/// Experts are checked as the experts a call serves are stored: picks of one that is read run beside one that isn't, and picks of that
+/// one fail.
+#[test]
+fn only_the_experts_picked_are_checked() {
+    let backend = Backend::new().unwrap();
+    let (params, affine) = shapes()[1];
+    let kinds = [(Paletted(None), 5), (Scaled(DType::F32), 5), (Plain, 5)];
+    let fixture = Fixture::new(params, affine, &kinds);
+    for arithmetic in [Stored, Rounded] {
+        let picked = |catalog, ids: &[u16]| {
+            let route = one_each(ids);
+            fixture.picked(&backend, catalog, arithmetic, &route)
+        };
+        // Picks of plain experts with these weights, if this GPU reads them.
+        let scales = params.dtype;
+        let plain = AffineLayout::Quantized {
+            params: affine,
+            scales,
+        };
+        let usage = Usage::new(Operation::Gathered, params.dtype, arithmetic);
+        if reading(&backend, usage, &plain).is_ok() {
+            let want = picked(&fixture.plain, &[0, 2, 0]).unwrap();
+            let got = picked(&fixture.stored, &[0, 2, 0]).unwrap();
+            same(&format!("{arithmetic:?}"), &got, &want, params.dtype);
+        } else {
+            let got = picked(&fixture.stored, &[0, 2, 0]);
             assert_matches!(got, Err(Error::Unsupported(_)), "{arithmetic:?}");
+        }
+        for ids in [&[1][..], &[0, 1, 2]] {
+            let got = picked(&fixture.stored, ids);
+            assert_matches!(got, Err(Error::Unsupported(_)), "{arithmetic:?}, {ids:?}");
         }
     }
 }
@@ -899,9 +1062,15 @@ fn a_layer_of_both_kinds_runs_its_picks_from_the_host() {
     }
 }
 
-/// A pick of an expert that isn't listed fails its batch, as with plain tables, and what comes after works.
+/// A pick of an expert that isn't listed fails its batch, as with plain tables, and what comes after works: read in place, and decoded.
 #[test]
 fn picks_of_paletted_experts_that_are_not_listed_fail_their_batch() {
+    for arithmetic in [Fused, Stored] {
+        unlisted_picks_fail(arithmetic);
+    }
+}
+
+fn unlisted_picks_fail(arithmetic: WeightArithmetic) {
     let backend = Backend::new().unwrap();
     let (params, affine) = shapes()[1];
     let fixture = Fixture::new(params, affine, &[(Paletted(None), 300); 4]);
@@ -930,7 +1099,7 @@ fn picks_of_paletted_experts_that_are_not_listed_fail_their_batch() {
             &mut batch,
             &params,
             &list,
-            &RecordArithmetic::from([Fused; 3]),
+            &RecordArithmetic::from([arithmetic; 3]),
             &router,
             &picks,
             &x,
@@ -947,9 +1116,13 @@ fn picks_of_paletted_experts_that_are_not_listed_fail_their_batch() {
         ids[at][at % 2] = 2;
         let (failed, _out) = commit(ids);
         let (done, out) = commit(good);
-        assert_matches!(failed.wait_host(), Err(Error::Upstream(_)));
+        assert_matches!(
+            failed.wait_host(),
+            Err(Error::Upstream(_)),
+            "{arithmetic:?}"
+        );
         done.wait_host().unwrap();
-        assert_eq!(out.to_bytes(), want.to_bytes());
+        assert_eq!(out.to_bytes(), want.to_bytes(), "{arithmetic:?}");
     }
 }
 

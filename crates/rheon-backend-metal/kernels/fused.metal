@@ -13,33 +13,6 @@ struct Beside<1> {
   typedef float type;
 };
 
-// The parts of a matrix whose scales and biases are each a value per group. All is zero if it isn't there.
-template <typename T>
-struct Parts {
-  const device uint8_t* weight;
-  const device T* scales;
-  const device T* biases;
-};
-
-static_assert(sizeof(Parts<float>) == 24, "as the host writes it");
-
-// The parts of a matrix whose scales and biases are a palette of (scale, bias) entries, with an index of `width` bits per group, low
-// bits first, the first at bit `offset` of `indices`. All is zero if it isn't there.
-template <typename T>
-struct Paletted {
-  const device uint8_t* weight;
-  const device T* palette;
-  const device uint8_t* indices;
-  uint width;
-  uint offset;
-};
-
-static_assert(sizeof(Paletted<float>) == 32, "as the host writes it");
-
-// The parts of a matrix of either kind.
-template <typename T, bool paletted>
-using PartsOf = conditional_t<paletted, Paletted<T>, Parts<T>>;
-
 // Each group's scale and bias, from a group on: those of the `at`th after it, and those from `groups` further on.
 template <typename T>
 struct Pairs {
@@ -66,11 +39,7 @@ struct Looked {
   size_t bit;
 
   METAL_FUNC float2 operator[](int at) const {
-    // The 4 bytes from the one the index starts in hold it whole.
-    const size_t start = bit + size_t(at) * width;
-    const device uint8_t* p = indices + (start >> 3);
-    const uint word = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
-    const uint index = (word >> uint(start & 7)) & ((1u << width) - 1);
+    const uint index = palette_index(indices, bit + size_t(at) * width, width);
     return float2(float(palette[2 * index]), float(palette[2 * index + 1]));
   }
 

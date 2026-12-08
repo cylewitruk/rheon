@@ -8,19 +8,20 @@ use rheon_core::{
     WeightArithmetic,
     backend::{Backend as _, Batch as _, DeviceBuffer as _},
 };
+use rheon_layers_base::{Operation, Usage};
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
     ExactMoe, ExactRouter, ExpertRows, ExpertSteps, MoeBlock, MoeCombine, MoeExperts, MoeRouter,
     PickRows, RouteSteps, RouterParams, RouterWeights, Swiglu, check_experts, check_router,
-    pick_order, swiglu_record,
+    pick_order, served_decodes, swiglu_record,
 };
 
 use crate::{
     Backend, Batch, Buffer,
-    base::{Element, Family, kernel, product_launch, record, u64_of},
+    base::{Element, Family, kernel, read_launch, record, u64_of},
     ffn::swiglu_launch,
     kernels::{Arg, Launch},
-    matrix::{Matrix, Stored, Values},
+    matrix::{Matrix, Stored, Values, read_all},
     queue::{Command, Step, copy},
     tables::table,
 };
@@ -154,27 +155,27 @@ impl<Q: QuantFormat<Layout: Stored>> ExpertSteps<Q> for Backend {
     ) -> Result<()> {
         let t = Element::new(dtype)?;
         let served = served::<Q>(t, records, experts, matrix, Some(arithmetic), [x, out])?;
-        let launches = served
-            .iter()
-            .map(|s| {
+        // Whether any is decoded first: decided once for each layout the experts served have.
+        let usage = Usage::new(Operation::Gathered, dtype, arithmetic);
+        let decodes = served_decodes(self, records, experts, |at| (at == matrix).then_some(usage))?;
+        batch.atomically(|batch| {
+            // Each matrix as its product reads it, those decoded decoded together.
+            let all = served.iter().map(|s| (&s.matrix, usage));
+            let read = if decodes {
+                read_all(self, batch, all)?
+            } else {
+                None
+            };
+            for (at, s) in served.iter().enumerate() {
+                let matrix = read.as_ref().map_or(&s.matrix, |read| &*read[at]);
                 let x = Arg::At(Arc::clone(&x.0), s.x_at);
                 let out = Arg::OutAt(Arc::clone(&out.0), s.out_at);
-                product_launch(
-                    self,
-                    t,
-                    arithmetic,
-                    false,
-                    &s.matrix,
-                    None,
-                    [x, out],
-                    s.rows,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for launch in launches {
-            record(batch, launch);
-        }
-        Ok(())
+                let args = [x, out];
+                let launch = read_launch(self, t, arithmetic, false, matrix, None, args, s.rows)?;
+                record(batch, launch);
+            }
+            Ok(())
+        })
     }
 
     fn record_sum(

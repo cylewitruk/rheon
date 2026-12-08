@@ -38,6 +38,9 @@ pub const BLOCK: u32 = 256;
 pub struct Kernels {
     module: OnceLock<std::result::Result<Arc<CudaModule>, String>>,
     functions: Mutex<HashMap<&'static str, CudaFunction>>,
+    /// A kernel that fails.
+    #[cfg(test)]
+    broken: Mutex<Option<&'static str>>,
 }
 
 impl Kernels {
@@ -53,8 +56,18 @@ impl Kernels {
             .map_err(|e| Error::Backend(e.clone()))
     }
 
+    /// Makes kernel `name` fail from now on.
+    #[cfg(all(test, feature = "quant-mlx"))]
+    pub fn break_kernel(&self, name: &'static str) {
+        *self.broken.lock().unwrap_or_else(PoisonError::into_inner) = Some(name);
+    }
+
     /// Kernel `name`, compiling the kernels first if they haven't been.
     pub fn function(&self, device: &Device, name: &'static str) -> Result<CudaFunction> {
+        #[cfg(test)]
+        if *self.broken.lock().unwrap_or_else(PoisonError::into_inner) == Some(name) {
+            return Err(Error::Backend(format!("{name} is broken")));
+        }
         let mut functions = self
             .functions
             .lock()
