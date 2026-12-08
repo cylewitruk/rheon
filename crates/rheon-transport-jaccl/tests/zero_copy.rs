@@ -3,14 +3,14 @@
 #![cfg(feature = "fake")]
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, atomic::Ordering, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use jaccl_rs::fake::FakeLink;
 use rheon_backend_cpu::Backend;
-use rheon_core::{Landed, Pins as _};
+use rheon_core::{Completion as _, Landed, Pins as _};
 use rheon_transport::{
     Lands as _, Lengths, Request as _, Requests as _, Serves as _, ServesInPlace as _,
 };
@@ -191,9 +191,19 @@ fn a_landing_nobody_claims_stops_the_link_and_its_waits() {
         thread::spawn(move || asks.wait(ticket, &mut [0; 8], None))
     };
     let (landing, placed) = land(&asks, 1).unwrap();
-    // Its reply would hold a slot nobody gives back: the link can't be trusted any more.
-    drop((landing, placed));
-    assert!(waiting.join().unwrap().is_err());
+    // Its reply would hold a slot nobody gives back: the link can't be trusted any more, and its reader is told so.
+    drop(landing);
+    let read = placed.done().wait_host();
+    assert!(
+        read.as_ref().is_err_and(rheon_core::Error::is_lost),
+        "{read:?}"
+    );
+    drop(placed);
+    let waited = waiting.join().unwrap();
+    assert!(
+        waited.as_ref().is_err_and(rheon_core::Error::is_lost),
+        "{waited:?}"
+    );
     let pack = |into: &mut [u8]| {
         into.fill(0);
         Ok(())
@@ -220,4 +230,30 @@ fn a_reply_held_past_the_links_end_is_let_go_after() {
     serving.join().unwrap();
     asks.close(until()).unwrap();
     drop(placed);
+}
+
+#[test]
+fn a_landing_whose_peer_goes_is_lost_and_tells_its_reader_so() {
+    let pins = Arc::new(Backend::new());
+    let (asks, serves) =
+        in_process_zero_copy(SLOTS, [Arc::clone(&pins), Arc::clone(&pins)]).unwrap();
+    let (landing, placed) = land(&asks, 4).unwrap();
+    drop(serves);
+    // Waits without a deadline, so that only the peer's going can end them; a watchdog bounds the test.
+    let (done, results) = mpsc::channel();
+    thread::spawn(move || {
+        done.send(asks.wait_landed(landing, None)).unwrap();
+        done.send(placed.done().wait_host()).unwrap();
+        done.send(asks.submit(5, &[0; 8], 8, None).map(drop))
+            .unwrap();
+    });
+    for what in ["the landing", "its reader", "a later request"] {
+        let got = results
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a wait that didn't end");
+        assert!(
+            got.as_ref().is_err_and(rheon_core::Error::is_lost),
+            "{what}: {got:?}"
+        );
+    }
 }

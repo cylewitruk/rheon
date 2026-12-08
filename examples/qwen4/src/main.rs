@@ -2,7 +2,8 @@
 //! and times out, one JSON object per line.
 //!
 //! ```text
-//! qwen4 --role alone|lead|helper --model DIR [--experts DIR] --tokens IDS.json --new 128 [--settings HOST.toml] [--set path=value]...
+//! qwen4 --role alone|lead --model DIR [--experts DIR] --tokens IDS.json --new 128 [--settings HOST.toml] [--set path=value]...
+//! qwen4 --role helper --model DIR [--experts DIR] [--settings HOST.toml] [--set path=value]...
 //! qwen4 --role migrate|verify --model DIR [--experts DIR] --to DEST [--checksums true] [--threads N] [--set migrate.KEY=VALUE]... [--settings HOST.toml]
 //! ```
 //!

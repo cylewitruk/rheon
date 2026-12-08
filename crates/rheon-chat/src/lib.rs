@@ -45,6 +45,8 @@ pub enum Error {
     Tokens(rheon_tokens::Error),
     /// The engine failed.
     Engine(String),
+    /// The engine failed because a link it needs stopped for good: it can't run again.
+    EngineLost(String),
     /// A setting the family's encoding can't apply, by the request's name for it.
     Unsupported {
         /// The setting.
@@ -68,7 +70,7 @@ impl fmt::Display for Error {
             Self::Template(what) => write!(f, "the chat template: {what}"),
             Self::Encode(what) => write!(f, "encoding the conversation: {what}"),
             Self::Tokens(error) => write!(f, "{error}"),
-            Self::Engine(error) => write!(f, "the engine: {error}"),
+            Self::Engine(error) | Self::EngineLost(error) => write!(f, "the engine: {error}"),
             Self::Unsupported { field, why } => write!(f, "`{field}`: {why}"),
             Self::Context { prompt, context } => {
                 write!(

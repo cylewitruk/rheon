@@ -6,6 +6,7 @@ mod common;
 use std::{
     num::NonZeroUsize,
     sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -628,6 +629,9 @@ async fn a_request_whose_client_left_while_queued_is_skipped() {
     );
     let line = lines.recv_timeout(WAIT).unwrap();
     assert_eq!(line["status"], 200, "{line}");
+    // Each choice's read and run times, the run's no shorter than its read.
+    let [read, run] = ["read_s", "run_s"].map(|key| line[key][0].as_f64().expect(key));
+    assert!(0.0 <= read && read <= run, "{line}");
     assert!(lines.try_recv().is_err(), "a second line for one request");
 }
 
@@ -961,6 +965,100 @@ async fn an_engine_failure_mid_stream_is_an_error_event_with_no_done() {
     );
     let line = lines.recv_timeout(WAIT).unwrap();
     assert_eq!(line["status"], 500, "{line}");
+}
+
+#[tokio::test]
+async fn an_engine_whose_link_is_lost_stops_and_every_request_fails() {
+    let (config, lines) = traced();
+    let (gate, chunks) = mpsc::channel();
+    let (prompts, read) = mpsc::channel();
+    let text = script("</think>abcdef<end>");
+    let server = router(config, Made::new(), move || {
+        Ok(Scripted::new(text)
+            .chunked(1, chunks)
+            .telling(prompts)
+            .losing_after(2))
+    });
+    let post_later = |server: &Router| {
+        let server = server.clone();
+        tokio::spawn(async move { post(&server, &asking(&hi())).await })
+    };
+    let first = post_later(&server);
+    // The engine reads the first, and waits for its first chunk; then two more wait for the engine.
+    let deadline = Instant::now() + WAIT;
+    while read.try_recv().is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the first request was never read"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The stream first: queued in order, it is dropped before the whole request behind it fails.
+    let queued_stream = open(&server, &streamed(&asking(&hi()))).await;
+    let queued = post_later(&server);
+    health_until(&server, |health| health["waiting"] == 2).await;
+    drop(gate);
+    for (request, which) in [(first, "first"), (queued, "queued")] {
+        let (status, body) = request.await.unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{which}: {body}");
+    }
+    // The engine has dropped what waited, the stream's job too: it goes unread.
+    drop(queued_stream);
+    let (status, body) = get(&server, "/health").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, body) = post(&server, &asking(&hi())).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    // The engine's line, and one of 500 for each request, the dropped stream's included.
+    let lines: Vec<Value> = (0..5).map(|_| lines.recv_timeout(WAIT).unwrap()).collect();
+    let stopped = lines.iter().filter(|line| line["engine"] == "stopped");
+    assert_eq!(stopped.count(), 1, "{lines:?}");
+    let failed = lines.iter().filter(|line| line["status"] == 500);
+    assert_eq!(failed.count(), 4, "{lines:?}");
+}
+
+#[tokio::test]
+async fn telemetry_times_the_prompts_read_with_no_reply_to_make() {
+    let (config, lines) = traced();
+    let (gate, chunks) = mpsc::channel();
+    let (prompts, read) = mpsc::channel();
+    let text = script("</think>a<end>");
+    let server = router(config, Made::new(), move || {
+        Ok(Scripted::new(text)
+            .chunked(usize::MAX, chunks)
+            .telling(prompts))
+    });
+    // Once the read has begun, its one chunk waits at least as long as the gate is held.
+    let held = Duration::from_millis(50);
+    let opening = thread::spawn(move || {
+        read.recv_timeout(WAIT).unwrap();
+        thread::sleep(held);
+        gate.send(()).unwrap();
+    });
+    let mut request = asking(&hi());
+    request["max_completion_tokens"] = json!(0);
+    let (status, body) = post(&server, &request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    opening.join().unwrap();
+    let line = lines.recv_timeout(WAIT).unwrap();
+    assert_eq!(line["reply"], json!([0]), "{line}");
+    let [read, run] = ["read_s", "run_s"].map(|key| line[key][0].as_f64().expect(key));
+    assert!(held.as_secs_f64() <= read && read <= run, "{line}");
+}
+
+#[tokio::test]
+async fn an_engine_failure_that_isnt_a_lost_link_leaves_it_serving() {
+    let text = script("</think>abcdef<end>");
+    let server = router(config(), Made::new(), move || {
+        Ok(Scripted::new(text).failing_after(2))
+    });
+    let (status, body) = post(&server, &asking(&hi())).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    let (status, body) = get(&server, "/health").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["status"],
+        "ready"
+    );
 }
 
 /// A server whose replies wait in a buffer of `buffer` chunks, with `budget` to wait for room, whose model writes many `x`s.

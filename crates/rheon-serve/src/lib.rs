@@ -40,7 +40,10 @@ use rheon_chat::{Format, Request, prepare};
 use rheon_sample::TokenEngine;
 use serde_json::{Value, json};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{
+        mpsc,
+        oneshot::{self, error::TryRecvError},
+    },
     task,
 };
 
@@ -238,6 +241,14 @@ impl Trace {
             .map(|counts| format!("{:?}", counts.finish))
             .collect();
         self.set("finish", json!(finishes));
+        let seconds = |of: fn(&Counts) -> Duration| -> Vec<f64> {
+            counts
+                .iter()
+                .map(|counts| of(counts).as_secs_f64())
+                .collect()
+        };
+        self.set("read_s", json!(seconds(|counts| counts.read)));
+        self.set("run_s", json!(seconds(|counts| counts.run)));
         if let Some(outcome) = outcome {
             self.set("blocked_s", json!(outcome.blocked.as_secs_f64()));
         }
@@ -471,8 +482,12 @@ impl Choices {
 
 /// The outcome of a request, or a 500 if the engine thread dropped it.
 async fn outcome(done: &mut oneshot::Receiver<Outcome>) -> Result<Outcome, ApiError> {
-    done.await
-        .map_err(|_| ApiError::engine("the engine stopped during the request"))
+    done.await.map_err(|_| stopped_during())
+}
+
+/// What a request the engine thread dropped answers, as it stopped.
+fn stopped_during() -> ApiError {
+    ApiError::engine("the engine stopped during the request")
 }
 
 /// The error a request that didn't finish answers with, if its client is still there to read it.
@@ -601,7 +616,8 @@ impl<F: Format> Drop for Streaming<F> {
 }
 
 /// Records how a request whose stream was dropped before its end ended, if the engine ended it otherwise than by the client leaving:
-/// a spent budget, known as soon as the engine spends it, or a failure it has sent. Else the line says cancelled when it drops.
+/// a spent budget, known as soon as the engine spends it, a failure it has sent, or the request dropped as the engine stopped. Else
+/// the line says cancelled when it drops.
 fn dropped(
     trace: &mut Trace,
     counts: &[Counts],
@@ -617,13 +633,20 @@ fn dropped(
         trace.refused(&ApiError::send_budget());
         return;
     }
-    if let Ok(outcome) = done.try_recv() {
-        trace.ended(counts, Some(&outcome));
-        if matches!(outcome.ended, Ended::Failed(_) | Ended::OutOfBudget)
-            && let Some(error) = unfinished(outcome.ended)
-        {
-            trace.refused(&error);
+    match done.try_recv() {
+        Ok(outcome) => {
+            trace.ended(counts, Some(&outcome));
+            if matches!(outcome.ended, Ended::Failed(_) | Ended::OutOfBudget)
+                && let Some(error) = unfinished(outcome.ended)
+            {
+                trace.refused(&error);
+            }
         }
+        Err(TryRecvError::Closed) => {
+            trace.ended(counts, None);
+            trace.refused(&stopped_during());
+        }
+        Err(TryRecvError::Empty) => {}
     }
 }
 

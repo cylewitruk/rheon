@@ -101,11 +101,29 @@ pub struct Settings {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ModelSettings {
     /// Whether the layer that guesses the token after each step's last runs.
-    pub guessing: bool,
+    pub guessing: Guessing,
     /// Bits of the routed experts, if they're read quantized from a folder of their own ([`Folder::experts`]).
     pub bits: u8,
     /// Their group size, then.
     pub group_size: usize,
+}
+
+/// Whether the layer that guesses runs.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum Guessing {
+    /// Always (`true`), refused where the checkpoint has no layer that guesses that rheon runs; or never (`false`).
+    Set(bool),
+    /// Where the checkpoint has a layer that guesses that rheon runs (`"auto"`).
+    Auto(Auto),
+}
+
+/// The word `"auto"`.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Auto {
+    /// `"auto"`.
+    Auto,
 }
 
 /// What is loaded before a host starts.
@@ -113,8 +131,8 @@ pub struct ModelSettings {
 pub struct LoadSettings {
     /// Whether the experts this host runs are loaded first, as many as its store has room for, layer by layer.
     pub preload: bool,
-    /// Whether layers whose experts are all loaded run from the route on the device, without landing. Only where the store has room
-    /// for every expert the host runs, so that none of them is dropped; then it holds them for good.
+    /// Whether layers whose experts are all loaded run from the route on the device, without landing, where the store has room for
+    /// every expert the host runs, so that none of them is dropped; then it holds them for good. Elsewhere they land.
     pub stay: bool,
 }
 
@@ -217,13 +235,25 @@ fn settled<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Resu
     })
 }
 
+/// Whether a model of `read` guesses, as `wanted`: `"auto"` where it has a layer that guesses that rheon runs.
+fn guesses(read: &Config, wanted: Guessing) -> bool {
+    match wanted {
+        Guessing::Set(guessing) => guessing,
+        Guessing::Auto(_) => {
+            let mut guessing = read.clone();
+            guessing.guessing = true;
+            guessing.validate().is_ok()
+        }
+    }
+}
+
 /// The model's settings as `config.json` in `dir` has them, as `settings` say, and that file as it is.
 fn config(dir: &Path, settings: &Settings) -> Result<(Config, Config, serde_json::Value)> {
     let document = fs::read_to_string(dir.join("config.json")).map_err(failed)?;
     let whole: serde_json::Value = serde_json::from_str(&document).map_err(failed)?;
     let read: Config = serde_json::from_str(&document).map_err(failed)?;
     let mut config = read.clone();
-    config.guessing = settings.model.guessing;
+    config.guessing = guesses(&read, settings.model.guessing);
     let tables = &settings.tables;
     let reading = Reading {
         window: bytes(tables.window_kb, 1024)?,
@@ -347,7 +377,7 @@ pub fn migrate<T: TensorSource>(
 fn every_expert<T>(folder: &Folder<'_, T>, settings: &Settings) -> Result<Settings> {
     let (read, _, _) = config(folder.dir, settings)?;
     let mut every = settings.clone();
-    every.model.guessing = !read.guesses.is_empty();
+    every.model.guessing = Guessing::Set(!read.guesses.is_empty());
     Ok(every)
 }
 
@@ -417,7 +447,7 @@ fn host<'a, T: TensorSource, L: Requests>(
         Arc::new(rheon_arch_qwen4::catalog(&config, &format, &source)?)
     };
     let disks = metal::disks(Arc::clone(&catalog), dir, &experts.stacks, &settings.store)?;
-    let store = metal::store(&backend, disks, &settings.store)?.with_stay(settings.load.stay);
+    let store = metal::store(&backend, disks, &settings.store)?;
     let saved = metal::saved(&store, &settings.store);
     Ok(Host {
         backend,
@@ -491,11 +521,7 @@ fn lead_on<'a, T: TensorSource>(
     let share = settings.placement.helper_share;
     let owner = |key: ExpertKey| u16::from(!disks.has(key) || in_share(key, share));
     let placement = Placement::by_rule(0, layers.collect::<Vec<_>>(), owner);
-    reads(&host.backend, &host.catalog, (&placement, 0), &host.config)?;
-    if settings.load.preload {
-        let owns = |key| placement.owner(key) == 0;
-        preload(&host.store, &host.catalog, owns)?;
-    }
+    load(&host, (&placement, 0), settings)?;
     let model = model(&host)?;
     let (config, state) = (host.config.clone(), model.state()?);
     let queue = host.backend.new_queue()?;
@@ -596,12 +622,7 @@ pub fn helper<T: TensorSource>(
     // Ready once its disks hold every expert that the placement gives it, and those are loaded if asked for.
     let ready = |placement: &Placement| {
         metal::holds(placement, 1, |key| disks.has(key))?;
-        reads(&host.backend, &host.catalog, (placement, 1), &host.config)?;
-        if settings.load.preload {
-            let owns = |key| placement.owner(key) == 1;
-            preload(&host.store, &host.catalog, owns)?;
-        }
-        Ok(())
+        load(&host, (placement, 1), settings).map(drop)
     };
     let answers = FromCatalog {
         catalog: &*host.catalog,
@@ -701,18 +722,19 @@ impl<T> Single<'_, T> {
     }
 }
 
-/// The guesser of the experts this host runs, as `settings` say: none if they guess nothing, or its experts stay, as splitting would
-/// land layers that run from the route on the device. Its routers rank as the model's route does: a softmax of logits of the
-/// activations' type, then the best, with no bias.
+/// The guesser of the experts this host runs, as `settings` say: none if they guess nothing, or its experts stay (`stays`), as
+/// splitting would land layers that run from the route on the device. Its routers rank as the model's route does: a softmax of logits
+/// of the activations' type, then the best, with no bias.
 fn guesser<T: TensorSource>(
     host: &Host<'_, T>,
     placement: &Placement,
     settings: &Settings,
+    stays: bool,
 ) -> Result<Guesser> {
     let FeedKind::Experts { experts, top, .. } = host.config.feed else {
         return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
     };
-    if settings.load.stay {
+    if stays {
         return Ok(None);
     }
     let gates = || {
@@ -726,6 +748,29 @@ fn guesser<T: TensorSource>(
             .collect()
     };
     metal::guesser(&host.store, gates, (placement, 0), &settings.guesses, top)
+}
+
+/// Readies the experts that `rank` runs by `placement`: fails unless the backend reads them; has them stay if `settings.load.stay`
+/// and the store has room for every one of them; preloads them if `settings.load.preload`. Returns whether they stay.
+fn load<T>(
+    host: &Host<'_, T>,
+    (placement, rank): (&Placement, u16),
+    settings: &Settings,
+) -> Result<bool> {
+    reads(
+        &host.backend,
+        &host.catalog,
+        (placement, rank),
+        &host.config,
+    )?;
+    let stays = settings.load.stay && placement.keys_of(rank).count() <= host.store.slots();
+    host.store.set_stay(stays);
+    if settings.load.preload {
+        preload(&host.store, &host.catalog, |key| {
+            placement.owner(key) == rank
+        })?;
+    }
+    Ok(stays)
 }
 
 /// Fails unless the backend reads every expert that `rank` runs by `placement`, with the weights the model's config says its routed
@@ -749,11 +794,8 @@ pub fn alone<'a, T: TensorSource>(
     let placement = metal::alone(&host.catalog);
     let disks = host.store.reader();
     metal::holds(&placement, 0, |key| disks.has(key))?;
-    reads(&host.backend, &host.catalog, (&placement, 0), &host.config)?;
-    if settings.load.preload {
-        preload(&host.store, &host.catalog, |_| true)?;
-    }
-    let guesses = guesser(&host, &placement, settings)?;
+    let stays = load(&host, (&placement, 0), settings)?;
+    let guesses = guesser(&host, &placement, settings, stays)?;
     let model = model(&host)?;
     let (config, state) = (host.config.clone(), model.state()?);
     let queue = host.backend.new_queue()?;
@@ -847,6 +889,44 @@ mod tests {
         let old = layers().set("store.gib", 24.into()).unwrap();
         let got = settings(old.change("migrate.palette=true").unwrap());
         assert_matches!(&got, Err(Error::InvalidConfig(m)) if m.contains("migrate.encoding"));
+    }
+
+    #[test]
+    fn guessing_is_auto_and_runs_where_the_checkpoint_has_a_layer_that_guesses() {
+        let read = settings(layers().set("store.gib", 24.into()).unwrap()).unwrap();
+        assert_eq!(read.settings.model.guessing, Guessing::Auto(Auto::Auto));
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../rheon-arch-qwen4/tests/fixtures/moe.json"
+        );
+        let with: Config = serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
+        let without = Config {
+            guesses: Vec::new(),
+            ..with.clone()
+        };
+        assert!(guesses(&with, Guessing::Auto(Auto::Auto)));
+        assert!(!guesses(&without, Guessing::Auto(Auto::Auto)));
+        // `true` insists: a model without one is refused, as before.
+        assert!(guesses(&without, Guessing::Set(true)));
+        assert!(
+            Config {
+                guessing: true,
+                ..without
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(!guesses(&with, Guessing::Set(false)));
+        // Each spelling reads.
+        for (given, wanted) in [
+            ("true", Guessing::Set(true)),
+            ("false", Guessing::Set(false)),
+        ] {
+            let layers = layers().set("store.gib", 24.into()).unwrap();
+            let read =
+                settings(layers.change(&format!("model.guessing={given}")).unwrap()).unwrap();
+            assert_eq!(read.settings.model.guessing, wanted);
+        }
     }
 
     #[test]

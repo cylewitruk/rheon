@@ -1,6 +1,6 @@
 //! Chat Completions: a request to the runner's, and its choices to the reply.
 
-use std::mem;
+use std::{mem, time::Duration};
 
 use rheon_chat::{
     Choosing, Conversation, Event, Finish, Format, Report, Request, Settings, Tool, ToolChoice,
@@ -762,6 +762,10 @@ pub struct Counts {
     pub reasoning: usize,
     /// Why it ended.
     pub finish: Finish,
+    /// The prompt's read, its first pick chosen.
+    pub read: Duration,
+    /// The whole run.
+    pub run: Duration,
 }
 
 impl Counts {
@@ -773,6 +777,8 @@ impl Counts {
             reply: report.reply.len(),
             reasoning: report.reasoning,
             finish: report.finish,
+            read: report.read,
+            run: report.total,
         }
     }
 }

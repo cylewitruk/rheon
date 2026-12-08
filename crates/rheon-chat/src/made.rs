@@ -192,6 +192,8 @@ pub struct Scripted {
     gate: Option<mpsc::Receiver<()>>,
     /// How many more picks it decodes before it fails.
     failing: Option<usize>,
+    /// Whether that failure is a link lost for good.
+    losing: bool,
     prompts: Option<mpsc::Sender<Vec<u32>>>,
 }
 
@@ -206,6 +208,7 @@ impl Scripted {
             chunk: usize::MAX,
             gate: None,
             failing: None,
+            losing: false,
             prompts: None,
         }
     }
@@ -221,6 +224,14 @@ impl Scripted {
     #[must_use]
     pub const fn failing_after(mut self, picks: usize) -> Self {
         self.failing = Some(picks);
+        self
+    }
+
+    /// Fails to decode after `picks` picks, as a link stopped for good.
+    #[must_use]
+    pub const fn losing_after(mut self, picks: usize) -> Self {
+        self.failing = Some(picks);
+        self.losing = true;
         self
     }
 
@@ -324,7 +335,11 @@ impl TokenEngine for Scripted {
     fn decode(&mut self, chooser: &Chooser, limit: &Limit) -> EngineResult<Pick> {
         if let Some(left) = &mut self.failing {
             if *left == 0 {
-                return Err(EngineError::Shape("a device that failed".into()));
+                return Err(if self.losing {
+                    EngineError::Lost("a peer that went".into())
+                } else {
+                    EngineError::Shape("a device that failed".into())
+                });
             }
             *left -= 1;
         }

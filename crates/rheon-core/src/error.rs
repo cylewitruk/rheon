@@ -24,6 +24,8 @@ pub enum Error {
     Upstream(Arc<Error>),
     /// A backend failure, described by the backend.
     Backend(String),
+    /// The link to a peer the engine needs has stopped for good, so the engine can't run again.
+    Lost(String),
     /// An I/O failure.
     Io(io::Error),
 }
@@ -39,7 +41,19 @@ impl fmt::Display for Error {
             Self::Abandoned => f.write_str("completion abandoned by its producer"),
             Self::Upstream(err) => write!(f, "upstream failure: {err}"),
             Self::Backend(msg) => write!(f, "backend error: {msg}"),
+            Self::Lost(msg) => write!(f, "lost the link to a peer: {msg}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
+        }
+    }
+}
+
+impl Error {
+    /// Whether this is [`Lost`](Self::Lost), itself or as the failure upstream of it.
+    pub fn is_lost(&self) -> bool {
+        match self {
+            Self::Lost(_) => true,
+            Self::Upstream(error) => error.is_lost(),
+            _ => false,
         }
     }
 }
@@ -57,5 +71,17 @@ impl error::Error for Error {
 impl From<io::Error> for Error {
     fn from(err: io::Error) -> Self {
         Self::Io(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_peer_is_seen_through_the_failures_it_caused() {
+        let lost = Arc::new(Error::Lost("gone".into()));
+        assert!(Error::Upstream(Arc::new(Error::Upstream(lost))).is_lost());
+        assert!(!Error::Upstream(Arc::new(Error::Backend("gone".into()))).is_lost());
     }
 }

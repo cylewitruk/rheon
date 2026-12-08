@@ -126,7 +126,9 @@ impl From<rheon_chat::Error> for ApiError {
                 Self::invalid(Some("messages"), error.to_string())
             }
             Error::Unsupported { field, .. } => Self::unsupported_value(field, error.to_string()),
-            Error::Tokens(_) | Error::Engine(_) => Self::engine(error.to_string()),
+            Error::Tokens(_) | Error::Engine(_) | Error::EngineLost(_) => {
+                Self::engine(error.to_string())
+            }
         }
     }
 }
