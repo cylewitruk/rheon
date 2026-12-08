@@ -103,3 +103,39 @@ extern "C" __global__ void affine_matmul_transposed_rounded_bf16(const void* x, 
     }
     store_bf16(out, i, sum);
 }
+
+// A matrix whose scales and biases are a palette, to decode: its palette and indices, the indices' width and the bit the first starts
+// at, its groups, the bytes of a scale (2 or 4), and where in the scratch its scales and its biases go, in bytes.
+struct Decoding {
+    const unsigned char* palette;
+    const unsigned char* indices;
+    u32 width;
+    u32 offset;
+    u32 groups;
+    u32 size;
+    u64 scales;
+    u64 biases;
+};
+
+// Group `i % most` of matrix `i / most` of `count`: its entry's scale and bias, their bits as they are. An index lies in the 4 bytes
+// from the one it starts in.
+extern "C" __global__ void affine_decode(const Decoding* matrices, unsigned char* scratch, u64 count, u64 most) {
+    u64 i = index();
+    if (i >= count * most) return;
+    const Decoding m = matrices[i / most];
+    u64 g = i % most;
+    if (g >= m.groups) return;
+    u64 start = (u64)m.offset + g * m.width;
+    const unsigned char* p = m.indices + (start >> 3);
+    u32 word = (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+    u64 at = (word >> (u32)(start & 7)) & ((1u << m.width) - 1u);
+    if (m.size == 2) {
+        const u16* entry = (const u16*)m.palette + 2 * at;
+        ((u16*)(scratch + m.scales))[g] = entry[0];
+        ((u16*)(scratch + m.biases))[g] = entry[1];
+    } else {
+        const u32* entry = (const u32*)m.palette + 2 * at;
+        ((u32*)(scratch + m.scales))[g] = entry[0];
+        ((u32*)(scratch + m.biases))[g] = entry[1];
+    }
+}

@@ -1,7 +1,8 @@
 //! Products with matrices in MLX's affine format.
 //!
 //! The kernels are MLX's. Which one runs depends on the weights that a call names and on the matrix, as MLX picks for a
-//! single product, but never on the GPU; nor on the number of rows, except for how a rounded forward product is split.
+//! single product, but never on the GPU; nor on the number of rows, except for how a rounded forward product is split. A matrix
+//! whose scales and biases are a palette is read in place by fused products, and decoded first for others.
 
 use std::{fmt, sync::Arc};
 
@@ -9,6 +10,11 @@ use rheon_core::{
     Batch as _, DType, Error, HostMatrix as _, RecordPart, Result, TensorDesc, TensorView,
     WeightArithmetic,
 };
+#[cfg(any(feature = "moe", feature = "attn"))]
+use rheon_layers_base::Read;
+#[cfg(feature = "moe")]
+use rheon_layers_base::Reading;
+use rheon_layers_base::{CheckedCell, Operand, Operation, Usage, checked};
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, palette};
 
 #[cfg(feature = "moe")]
@@ -23,15 +29,17 @@ use crate::{
 };
 
 /// A quantized matrix on the device.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Quantized {
     weight: View,
     groups: Groups,
     shape: Shape,
+    /// How products read it in the usage it was first used in, as decided then.
+    checked: CheckedCell,
 }
 
 /// Where a quantized matrix's scales and biases are.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Groups {
     /// A value of each per group.
     Arrays { scales: View, biases: View },
@@ -51,7 +59,7 @@ struct Shape {
     cols: usize,
     params: AffineParams,
     scalar: Scalar,
-    /// Whether the scales and biases are a palette, which only fused products read.
+    /// Whether the scales and biases are a palette.
     paletted: bool,
 }
 
@@ -99,6 +107,23 @@ const LANES: usize = 4;
 /// Outputs that `qmv_quad` computes at once.
 const QUAD: usize = 64;
 
+/// Bytes of an entry of a table of matrices to decode.
+const DECODING: usize = 48;
+
+/// Threads of a threadgroup of a decoder.
+const DECODERS: usize = 256;
+
+/// Groups that a thread of a decoder takes, as `EACH` of `palette.metal`.
+const EACH: usize = 8;
+
+/// The same of a table of routed matrices to decode.
+#[cfg(feature = "moe")]
+const ROUTED_DECODING: usize = 32;
+
+/// The most picks of a route whose decoder compares each pick with those before it, rather than listing the experts picked first.
+#[cfg(feature = "moe")]
+const SCANNED: usize = 64;
+
 impl Quantized {
     /// Rows (outputs) and columns (inputs).
     pub const fn shape(&self) -> [usize; 2] {
@@ -141,12 +166,33 @@ impl Quantized {
         place
     }
 
-    /// Its scales and biases. Fails if they're a palette, which only fused products read.
+    /// Its scales and biases. Fails if they're a palette, which is decoded before.
     fn arrays(&self) -> Result<[&View; 2]> {
         match &self.groups {
             Groups::Arrays { scales, biases } => Ok([scales, biases]),
             Groups::Paletted { .. } => Err(paletted()),
         }
+    }
+}
+
+impl Operand for Quantized {
+    type Layout = AffineLayout;
+    type Reader = Backend;
+
+    fn layout(&self) -> AffineLayout {
+        let (params, scales) = (self.shape.params, self.shape.scalar.dtype());
+        match self.groups {
+            Groups::Arrays { .. } => AffineLayout::Quantized { params, scales },
+            Groups::Paletted { width, .. } => AffineLayout::Paletted {
+                params,
+                scales,
+                width,
+            },
+        }
+    }
+
+    fn kept(&self) -> &CheckedCell {
+        &self.checked
     }
 }
 
@@ -356,17 +402,7 @@ impl Shape {
 
     /// Checks that this backend can use the weights that `arithmetic` names, with activations of type `dtype`.
     fn check(&self, dtype: DType, arithmetic: WeightArithmetic) -> Result<()> {
-        check(self.scalar, self.paletted, dtype, arithmetic)
-    }
-
-    /// Fails unless a kernel reads such scales and biases with `arithmetic`.
-    #[cfg(feature = "moe")]
-    fn reads(&self, arithmetic: WeightArithmetic) -> Result<()> {
-        if self.paletted {
-            check_paletted(arithmetic)
-        } else {
-            Ok(())
-        }
+        check(self.scalar, dtype, arithmetic)
     }
 
     /// Bytes of an entry of a table of places of such matrices.
@@ -376,9 +412,9 @@ impl Shape {
     }
 }
 
-/// Fails unless a kernel here reads a matrix whose scales are of type `scalar`, and a palette if they're `paletted`, with the weights
-/// that `arithmetic` names and activations of type `dtype`.
-fn check(scalar: Scalar, paletted: bool, dtype: DType, arithmetic: WeightArithmetic) -> Result<()> {
+/// Fails unless a kernel here reads a matrix whose scales are of type `scalar` with the weights that `arithmetic` names and activations
+/// of type `dtype`.
+fn check(scalar: Scalar, dtype: DType, arithmetic: WeightArithmetic) -> Result<()> {
     if Scalar::new(dtype)? != scalar {
         return Err(Error::Unsupported(
             "activations of another type than the scales on Metal",
@@ -389,39 +425,224 @@ fn check(scalar: Scalar, paletted: bool, dtype: DType, arithmetic: WeightArithme
             "rounded weights unless scales and activations are bf16",
         ));
     }
-    if paletted {
-        check_paletted(arithmetic)
-    } else {
-        Ok(())
-    }
+    Ok(())
 }
 
-/// As [`check`], for a quantized matrix of a record, which only `gathered` products use: those that don't round find it by address,
-/// which only a GPU that reads by `addresses` does.
-fn check_record(
-    scalar: Scalar,
-    paletted: bool,
-    dtype: DType,
-    arithmetic: WeightArithmetic,
-    addresses: bool,
-) -> Result<()> {
-    check(scalar, paletted, dtype, arithmetic)?;
-    if arithmetic == WeightArithmetic::Rounded || addresses {
-        Ok(())
+/// Fails unless a kernel here reads a matrix whose scales are of type `scalar`, and are a `palette` or not, as it is stored,
+/// in `usage`, on a GPU that reads by `addresses` or not. Fused products of rows and picks read palettes; experts' picks that don't
+/// round find their matrices by address; embeddings read a row's pairs from a palette.
+fn reads(scalar: Scalar, palette: bool, usage: Usage, addresses: bool) -> Result<()> {
+    let Usage {
+        operation,
+        dtype,
+        arithmetic,
+    } = usage;
+    if operation == Operation::Embedding {
+        Scalar::new(dtype)?;
     } else {
-        Err(Error::Unsupported(
+        check(scalar, dtype, arithmetic)?;
+    }
+    let picks = matches!(
+        operation,
+        Operation::Gathered | Operation::Picked | Operation::Routed
+    );
+    if picks && arithmetic != WeightArithmetic::Rounded && !addresses {
+        return Err(Error::Unsupported(
             "experts' products on GPUs that read nothing by address",
-        ))
+        ));
+    }
+    if operation == Operation::Routed && arithmetic == WeightArithmetic::Rounded {
+        return Err(Error::Unsupported("rounded weights of picks on the GPU"));
+    }
+    let in_place = operation == Operation::Embedding
+        || arithmetic == WeightArithmetic::Fused
+            && matches!(
+                operation,
+                Operation::Forward | Operation::Gathered | Operation::Picked | Operation::Routed
+            );
+    if palette && !in_place {
+        return Err(paletted());
+    }
+    Ok(())
+}
+
+/// The type whose bits a scale of type `scalar` is, as the decoders take it.
+const fn bits_of(scalar: Scalar) -> &'static str {
+    match scalar {
+        Scalar::F32 => "uint",
+        Scalar::Bf16 => "ushort",
     }
 }
 
-/// Fails unless the kernels that `arithmetic` names read paletted scales and biases: only fused products do.
-fn check_paletted(arithmetic: WeightArithmetic) -> Result<()> {
-    if arithmetic == WeightArithmetic::Fused {
-        Ok(())
-    } else {
-        Err(paletted())
+/// Each of `matrices` as its usage's product reads it, if any is decoded: as it is, or decoded to its plain layout. Those decoded are all
+/// decoded in one launch, into scratch that the batch holds until it completes, with as many rows more as `qmv_quad` reads past them.
+/// `None`, recording and allocating nothing, if every one is read as it is. Fails, recording nothing, if one isn't read either way.
+#[cfg(any(feature = "moe", feature = "attn"))]
+pub fn read_all<'a, I>(
+    backend: &Backend,
+    batch: &mut Batch,
+    matrices: I,
+) -> Result<Option<Vec<Read<'a, Quantized>>>>
+where
+    I: IntoIterator<Item = (&'a Quantized, Usage)>,
+    I::IntoIter: Clone,
+{
+    let matrices = matrices.into_iter();
+    let mut any = false;
+    for (matrix, usage) in matrices.clone() {
+        any |= checked(backend, usage, matrix)?.decodes();
     }
+    if !any {
+        return Ok(None);
+    }
+    let checked: Vec<_> = matrices
+        .map(|(matrix, usage)| checked(backend, usage, matrix))
+        .collect::<Result<_>>()?;
+    rheon_layers_base::read_all(checked, |paletted| decode(backend, batch, paletted))
+}
+
+/// Records `product` with `matrix` as `usage`'s product reads it: as it is, or after a decode as [`read_all`] decodes it, the two
+/// together or neither. Allocates nothing of its own for a matrix read as it is.
+fn with_read<T>(
+    backend: &Backend,
+    batch: &mut Batch,
+    usage: Usage,
+    matrix: &Quantized,
+    product: impl FnOnce(&mut Batch, &Quantized) -> Result<T>,
+) -> Result<T> {
+    let checked = checked(backend, usage, matrix)?;
+    if !checked.decodes() {
+        return product(batch, matrix);
+    }
+    batch.atomically(|batch| {
+        let read = rheon_layers_base::read(checked, |matrix| {
+            let mut decoded = decode(backend, batch, &[matrix])?;
+            (decoded.pop()).ok_or_else(|| Error::Shape("a matrix decoded".into()))
+        })?;
+        product(batch, &read)
+    })
+}
+
+/// `matrices`, whose scales and biases are a palette, decoded in one launch: each one's weight as it is, and its scales and biases
+/// in scratch, each with as many rows more as `qmv_quad` reads past them.
+fn decode(backend: &Backend, batch: &mut Batch, matrices: &[&Quantized]) -> Result<Vec<Quantized>> {
+    decode_with(backend, batch, matrices, backend.kernels.read_addresses())
+}
+
+/// [`decode`], in one launch that finds the matrices by `addresses` in a table, or else in one launch a matrix, its parts bound.
+fn decode_with(
+    backend: &Backend,
+    batch: &mut Batch,
+    matrices: &[&Quantized],
+    addresses: bool,
+) -> Result<Vec<Quantized>> {
+    let Some(first) = matrices.first() else {
+        return Ok(Vec::new());
+    };
+    let scalar = first.shape.scalar;
+    let size = scalar.dtype().size_bytes();
+    let mut table = Vec::with_capacity(matrices.len() * DECODING);
+    let mut arguments = Arguments::default();
+    // Each one's palette, indices, code, scales and biases, the last two in bytes of the scratch.
+    let mut placed = Vec::with_capacity(matrices.len());
+    let (mut len, mut most) = (0_usize, 1_usize);
+    for matrix in matrices {
+        let (
+            Groups::Paletted {
+                palette,
+                indices,
+                width,
+                offset,
+            },
+            true,
+        ) = (&matrix.groups, matrix.shape.scalar == scalar)
+        else {
+            return Err(Error::Shape(
+                "matrices decoded together are paletted, with scales of one type".into(),
+            ));
+        };
+        let Shape {
+            rows, cols, params, ..
+        } = matrix.shape;
+        let per_row = cols / params.group_size();
+        let groups = u32::try_from(rows * per_row).map_err(|_| too_large())?;
+        // Each starts on 16 bytes, as the decoders' stores need.
+        let bytes = ((rows + matrix.shape.padding()) * per_row * size).next_multiple_of(16);
+        // As the decoder's `uint4`: the fourth is unused.
+        let code = [u32::from(*width), u32::from(*offset), groups, 0];
+        placed.push((palette, indices, code, [len, len + bytes, bytes]));
+        let words = [
+            palette.address(),
+            indices.address(),
+            u64::from(code[0]) | u64::from(code[1]) << 32,
+            u64::from(groups),
+            u64::try_from(len).map_err(|_| too_large())?,
+            u64::try_from(len + bytes).map_err(|_| too_large())?,
+        ];
+        table.extend(words.into_iter().flat_map(u64::to_ne_bytes));
+        arguments = arguments.reached(palette.clone()).reached(indices.clone());
+        len += 2 * bytes;
+        most = most.max(rows * per_row);
+    }
+    debug_assert_eq!(table.len(), matrices.len() * DECODING);
+    let scratch = View::from(Arc::new(Allocation::unset(backend, len)?));
+    let part = |at, bytes| scratch.clone().part(DType::U8, at, bytes);
+    batch.atomically(|batch| {
+        if addresses {
+            let arguments =
+                (arguments.table(backend, 0, table)?).buffer(1, scratch.clone(), Use::Write);
+            let launch = decoders("decode_palettes", scalar, [most, matrices.len(), 1]);
+            // SAFETY: each entry's palette and indices are a matrix's, among the arguments, whose indices hold its groups' as it was
+            // checked; its scales and biases are within the scratch, which the launch alone writes.
+            return unsafe { base::launch(backend, batch, &launch, arguments) };
+        }
+        for (palette, indices, code, [scales, biases, bytes]) in &placed {
+            let arguments = Arguments::default()
+                .buffer(0, (*palette).clone(), Use::Read)
+                .buffer(1, (*indices).clone(), Use::Read)
+                .buffer(2, part(*scales, *bytes), Use::Write)
+                .buffer(3, part(*biases, *bytes), Use::Write)
+                .bytes(4, code.iter().flat_map(|word| word.to_ne_bytes()).collect());
+            let groups = usize::try_from(code[2]).map_err(|_| too_large())?;
+            let launch = decoders("decode_palette", scalar, [groups, 1, 1]);
+            // SAFETY: the palette and indices are the matrix's, whose indices hold its groups' as it was checked; its scales and biases
+            // are its parts of the scratch, which the launch alone writes.
+            unsafe { base::launch(backend, batch, &launch, arguments) }?;
+        }
+        Ok(())
+    })?;
+    Ok(matrices
+        .iter()
+        .zip(placed)
+        .map(|(matrix, (_, _, _, [scales, biases, bytes]))| Quantized {
+            checked: CheckedCell::new(),
+            weight: matrix.weight.clone(),
+            groups: Groups::Arrays {
+                scales: part(scales, bytes),
+                biases: part(biases, bytes),
+            },
+            shape: Shape {
+                paletted: false,
+                ..matrix.shape
+            },
+        })
+        .collect())
+}
+
+/// A launch of decoder `template` for scales of `scalar` and `[groups, …]`, `groups` the most a matrix has: a thread for each [`EACH`]
+/// groups, in threadgroups of [`DECODERS`] or fewer, each of one matrix.
+fn decoders(template: &'static str, scalar: Scalar, [groups, y, z]: [usize; 3]) -> Launch {
+    let threads = groups.div_ceil(EACH);
+    Launch {
+        kernel: Kernel::new(Family::Palette, template, &[bits_of(scalar).into()]),
+        grid: Grid::Threads([threads, y, z]),
+        group: [threads.min(DECODERS), 1, 1],
+    }
+}
+
+/// More values than a decoder takes.
+const fn too_large() -> Error {
+    Error::Unsupported("palettes of matrices past 2^32 groups on Metal")
 }
 
 /// MLX's choice of how many parts a forward product of many rows is split into along its inputs: about 512 threadgroups
@@ -457,6 +678,7 @@ fn quantized(
     };
     let padding = shape.padding() * (scales.desc().byte_len() / rows);
     Ok(Quantized {
+        checked: CheckedCell::new(),
         weight: base::copy(backend, weight, 0)?,
         groups: Groups::Arrays {
             scales: base::copy(backend, scales, padding)?,
@@ -487,6 +709,7 @@ fn paletted_matrix(
     let bytes = &indices.bytes()[offset / 8..];
     let indices = TensorView::new(TensorDesc::new(DType::U8, [bytes.len()]), bytes)?;
     Ok(Quantized {
+        checked: CheckedCell::new(),
         weight: base::copy(backend, weight, 0)?,
         groups: Groups::Paletted {
             palette: base::copy(backend, palette, 0)?,
@@ -504,7 +727,7 @@ fn paletted_matrix(
     })
 }
 
-/// Quantized matrices in a record have no padding, so only `gathered` products may use them. Paletted ones only fused products read.
+/// Quantized matrices in a record have no padding, so only `gathered` products may use them, after decoding paletted ones.
 impl Stored for AffineLayout {
     fn matrix(
         &self,
@@ -578,6 +801,7 @@ impl Stored for AffineLayout {
             _ => return Err(Error::Shape("a quantized matrix is three tensors".into())),
         };
         Ok(Matrix::from(Quantized {
+            checked: CheckedCell::new(),
             weight: view(weight)?,
             shape: Shape {
                 rows,
@@ -590,17 +814,15 @@ impl Stored for AffineLayout {
         }))
     }
 
-    fn reads(&self, backend: &Backend, dtype: DType, arithmetic: WeightArithmetic) -> Result<()> {
+    /// Fused products of rows and picks, and embeddings, read palettes in place; every other product reads the plain layout they decode to.
+    fn reads(&self, backend: &Backend, usage: Usage) -> Result<()> {
+        let (scales, paletted) = match self {
+            AffineLayout::Dense(layout) => return layout.reads(backend, usage),
+            AffineLayout::Quantized { scales, .. } => (*scales, false),
+            AffineLayout::Paletted { scales, .. } => (*scales, true),
+        };
         let addresses = backend.kernels.read_addresses();
-        match self {
-            Self::Quantized { scales, .. } => {
-                check_record(Scalar::new(*scales)?, false, dtype, arithmetic, addresses)
-            }
-            Self::Paletted { scales, .. } => {
-                check_record(Scalar::new(*scales)?, true, dtype, arithmetic, addresses)
-            }
-            Self::Dense(layout) => layout.reads(backend, dtype, arithmetic),
-        }
+        reads(Scalar::new(scales)?, paletted, usage, addresses)
     }
 }
 
@@ -630,9 +852,9 @@ matrix_families!(Affine, |backend, tensors| match tensors {
     AffineTensors::Dense(matrix) => base::dense(backend, matrix),
 });
 
-/// Matrices whose scales and biases are a palette, for other than fused products.
+/// Matrices whose scales and biases are a palette, read in place by other than fused products.
 const fn paletted() -> Error {
-    Error::Unsupported("paletted scales and biases on Metal, but in fused products")
+    Error::Unsupported("paletted scales and biases read in place by other than fused products")
 }
 
 impl Format for Affine {
@@ -648,6 +870,39 @@ impl Format for Affine {
 /// `x` and `out` must hold the rows of `size`, and the matrix must not be a record's: one kernel reads past it.
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 pub unsafe fn product(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    transposed: bool,
+    matrix: &Quantized,
+    x: View,
+    out: View,
+    size: Size,
+) -> Result<()> {
+    let operation = if transposed {
+        Operation::Transposed
+    } else {
+        Operation::Forward
+    };
+    let usage = Usage::new(operation, dtype, arithmetic);
+    with_read(backend, batch, usage, matrix, |batch, matrix| {
+        // SAFETY: as for this function; a decoded matrix has the rows that `qmv_quad` reads past it.
+        unsafe {
+            read_product(
+                backend, batch, dtype, arithmetic, transposed, matrix, x, out, size,
+            )
+        }
+    })
+}
+
+/// [`product`] with a matrix that its kernel reads as it is.
+///
+/// # Safety
+///
+/// As for [`product`].
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
+unsafe fn read_product(
     backend: &Backend,
     batch: &mut Batch,
     dtype: DType,
@@ -815,6 +1070,44 @@ pub unsafe fn picked(
     let [(Quantized { shape, .. }, _), ..] = matrices else {
         return Ok(());
     };
+    if shape.paletted && arithmetic != WeightArithmetic::Fused {
+        return Err(paletted());
+    }
+    // SAFETY: as for this function.
+    unsafe {
+        read_picked(
+            backend,
+            batch,
+            dtype,
+            arithmetic,
+            matrices,
+            (x, rows),
+            out,
+            size,
+        )
+    }
+}
+
+/// [`picked`] with matrices that its kernels read as they are.
+///
+/// # Safety
+///
+/// As for [`picked`].
+#[cfg(feature = "moe")]
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
+unsafe fn read_picked(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    matrices: &[(&Quantized, usize)],
+    (x, rows): (View, &[usize]),
+    out: View,
+    size: Size,
+) -> Result<()> {
+    let [(Quantized { shape, .. }, _), ..] = matrices else {
+        return Ok(());
+    };
     shape.check(dtype, arithmetic)?;
     // The kernel finds a row's place in 64 bits.
     shape.check_offsets(Size { rows: 1, ..size })?;
@@ -873,6 +1166,36 @@ pub unsafe fn turns(
         return Ok(false);
     };
     shape.check(dtype, WeightArithmetic::Stored)?;
+    let usage = Usage::new(Operation::Turns, dtype, WeightArithmetic::Stored);
+    batch.atomically(|batch| {
+        let all = matrices.iter().map(|matrix| (*matrix, usage));
+        let Some(read) = read_all(backend, batch, all)? else {
+            // SAFETY: as for this function.
+            return unsafe {
+                read_turns(backend, batch, (&launch, shape), matrices, [x, out], size)
+            };
+        };
+        let matrices: Vec<_> = read.iter().map(|matrix| &**matrix).collect();
+        // SAFETY: as for this function.
+        unsafe { read_turns(backend, batch, (&launch, shape), &matrices, [x, out], size) }
+    })?;
+    Ok(true)
+}
+
+/// [`turns`] with matrices that its kernel reads as they are, with `launch`.
+///
+/// # Safety
+///
+/// As for [`turns`].
+#[cfg(feature = "attn")]
+unsafe fn read_turns(
+    backend: &Backend,
+    batch: &mut Batch,
+    (launch, shape): (&Launch, &Shape),
+    matrices: &[&Quantized],
+    [x, out]: [View; 2],
+    size: Size,
+) -> Result<()> {
     // The kernel finds a row's place in 64 bits.
     shape.check_offsets(Size { rows: 1, ..size })?;
     let mut table = Vec::with_capacity(matrices.len() * PLACE);
@@ -891,8 +1214,7 @@ pub unsafe fn turns(
         arguments = arguments.reached(part.clone());
     }
     // SAFETY: as for this function: the table has an entry per matrix, whose addresses are of matrices among the arguments.
-    unsafe { base::launch(backend, batch, &launch, arguments) }?;
-    Ok(true)
+    unsafe { base::launch(backend, batch, launch, arguments) }
 }
 
 /// Where a matrix of each of a layer's experts is: the addresses of its parts, or zeros. All are [alike](Quantized::is_like).
@@ -900,6 +1222,9 @@ pub unsafe fn turns(
 #[derive(Debug)]
 pub struct Places {
     shape: Shape,
+    /// For stored, rounded and fused weights, whether routed products read them decoded, as decided when they were made; `None` if
+    /// they don't read them.
+    decodes: [Option<bool>; 3],
     count: usize,
     table: View,
 }
@@ -933,8 +1258,20 @@ impl Places {
         }
         let table = Allocation::new(backend, matrices.len() * place)?;
         table.write(0, &bytes)?;
+        let (shape, layout) = (first.shape, first.layout());
+        let decodes = [
+            WeightArithmetic::Stored,
+            WeightArithmetic::Rounded,
+            WeightArithmetic::Fused,
+        ]
+        .map(|arithmetic| {
+            let usage = Usage::new(Operation::Routed, shape.scalar.dtype(), arithmetic);
+            let read = rheon_layers_base::reading(backend, usage, &layout).ok();
+            read.map(|read| matches!(read, Reading::Decode(_)))
+        });
         Ok(Some(Self {
-            shape: first.shape,
+            shape,
+            decodes,
             count: matrices.len(),
             table: View::from(Arc::new(table)),
         }))
@@ -945,9 +1282,21 @@ impl Places {
         [self.shape.rows, self.shape.cols]
     }
 
-    /// Whether [`routed`] takes them with `arithmetic`.
+    /// Whether [`routed`] takes them with `arithmetic`, as they are or decoded.
     pub fn takes(&self, arithmetic: WeightArithmetic) -> bool {
-        arithmetic != WeightArithmetic::Rounded && self.shape.reads(arithmetic).is_ok()
+        self.decodes(arithmetic).is_ok()
+    }
+
+    /// Whether routed products with `arithmetic` read them decoded, as was decided when they were made. Fails if they don't read them.
+    fn decodes(&self, arithmetic: WeightArithmetic) -> Result<bool> {
+        let at = match arithmetic {
+            WeightArithmetic::Stored => 0,
+            WeightArithmetic::Rounded => 1,
+            WeightArithmetic::Fused => 2,
+        };
+        self.decodes[at].ok_or(Error::Unsupported(
+            "these weights of these experts by a route on the GPU",
+        ))
     }
 
     /// A table of an entry per expert, whose first word is zero if it isn't there; how many there are; and words of an entry.
@@ -970,8 +1319,132 @@ pub struct Picks {
     pub top: usize,
 }
 
-/// Forward products with the weights of experts that the kernel finds in `places`, stored or fused, one for each pick. An expert that isn't there
-/// gives zeros. The rows of `x` are picks if `own`, and those that pick otherwise.
+/// The plain places of a routed matrix whose places are paletted, for the experts that a route's picks name: a table of an entry per
+/// expert, whose picked experts' scales and biases are decoded into `scratch`.
+#[cfg(feature = "moe")]
+#[derive(Clone, Debug)]
+pub struct Decoded {
+    table: View,
+    scratch: View,
+}
+
+/// For each of `places`, with its weights, the plain places of the experts that the `total` picks of `picks` name, if routed products
+/// read it decoded: each picked expert's matrices decoded once, all in one launch, into scratch of a slot for each pick if they are few,
+/// else after a launch that lists the experts picked, a slot for each of those. `found` holds the experts.
+///
+/// # Safety
+///
+/// The route must hold `total` picks, and `found` all that `places` says.
+#[cfg(feature = "moe")]
+pub unsafe fn decode_routed<const N: usize>(
+    backend: &Backend,
+    batch: &mut Batch,
+    places: [(&Places, WeightArithmetic); N],
+    found: &Arc<Found>,
+    picks: &Picks,
+    total: usize,
+) -> Result<[Option<Decoded>; N]> {
+    let mut needs = [false; N];
+    for ((places, arithmetic), needs) in places.iter().zip(&mut needs) {
+        *needs = places.decodes(*arithmetic)?;
+    }
+    if !needs.contains(&true) {
+        return Ok([(); N].map(|()| None));
+    }
+    let paletted: Vec<&Places> = (places.iter().zip(&needs))
+        .filter(|(_, needs)| **needs)
+        .map(|((places, _), _)| *places)
+        .collect();
+    let Some(first) = paletted.first() else {
+        return Ok([(); N].map(|()| None));
+    };
+    let (count, scalar) = (first.count, first.shape.scalar);
+    if paletted
+        .iter()
+        .any(|p| (p.count, p.shape.scalar) != (count, scalar))
+    {
+        return Err(Error::Shape(
+            "routed matrices decoded together are of as many experts, with scales of one type"
+                .into(),
+        ));
+    }
+    let size = scalar.dtype().size_bytes();
+    // A route of few picks has a slot for each, those of picks of an expert picked before unused; others one for each expert picked.
+    let scanned = total <= SCANNED.min(count);
+    let slots = total.min(count);
+    let words = |count: usize| constant(count).map(i32::to_ne_bytes);
+    let mut table = Vec::with_capacity(paletted.len() * ROUTED_DECODING);
+    let (mut len, mut most) = (0_usize, 1_usize);
+    let mut arguments = Arguments::default();
+    for (at, places) in paletted.iter().enumerate() {
+        let Shape {
+            rows, cols, params, ..
+        } = places.shape;
+        let groups = rows * (cols / params.group_size());
+        let half = (groups * size).next_multiple_of(16);
+        let word = |value: usize| u32::try_from(value).map_err(|_| too_large());
+        let entries = [
+            places.table.address(),
+            u64::try_from(at * count * PLACE).map_err(|_| too_large())?,
+            u64::try_from(len).map_err(|_| too_large())?,
+            u64::from(word(groups)?) | u64::from(word(half)?) << 32,
+        ];
+        table.extend(entries.into_iter().flat_map(u64::to_ne_bytes));
+        arguments = arguments.reached(places.table.clone());
+        len += slots * 2 * half;
+        most = most.max(groups);
+    }
+    let scratch = View::from(Arc::new(Allocation::unset(backend, len)?));
+    let plain = View::from(Arc::new(Allocation::new(
+        backend,
+        paletted.len() * count * PLACE,
+    )?));
+    let arguments = (arguments.table(backend, 0, table)?)
+        .buffer(2, scratch.clone(), Use::Write)
+        .buffer(3, plain.clone(), Use::Write)
+        .constant(4, words(count)?)
+        .found(Arc::clone(found));
+    if scanned {
+        let arguments =
+            (arguments.buffer(1, picks.route.clone(), Use::Read)).constant(5, words(picks.top)?);
+        let dims = [most, slots, paletted.len()];
+        let launch = decoders("decode_route", scalar, dims);
+        // SAFETY: as for this function: a pick's expert's matrices are found where the tables say, among the arguments or found, and
+        // its slot of scratch and place in the plain tables are within them.
+        unsafe { base::launch(backend, batch, &launch, arguments) }?;
+    } else {
+        // A mark for each expert, how many are listed, and each one listed.
+        let listed = View::from(Arc::new(Allocation::new(backend, (count + 1 + slots) * 4)?));
+        let list = Arguments::default()
+            .buffer(0, picks.route.clone(), Use::Read)
+            .buffer(1, listed.clone(), Use::Write)
+            .constant(2, words(picks.top)?)
+            .constant(3, words(count)?);
+        let arguments = arguments.buffer(1, listed, Use::Read);
+        let dims = [most, slots, paletted.len()];
+        let launch = decoders("decode_routed", scalar, dims);
+        let rows = total / picks.top.max(1);
+        batch.atomically(|batch| {
+            let kernel = Kernel::new(Family::Palette, "list_picked", &["uint".into()]);
+            // SAFETY: as for this function: each thread reads a pick of the route, and lists at most one expert of each pick.
+            unsafe { base::values(backend, batch, kernel, [picks.top, rows], list) }?;
+            // SAFETY: as for this function: a listed expert's matrices are found where the tables say, among the arguments or found,
+            // and its slot of scratch and place in the plain tables are within them.
+            unsafe { base::launch(backend, batch, &launch, arguments) }
+        })?;
+    }
+    let mut tables = (0..).map(|at: usize| Decoded {
+        table: plain
+            .clone()
+            .part(DType::U8, at * count * PLACE, count * PLACE),
+        scratch: scratch.clone(),
+    });
+    Ok(needs.map(|needs| needs.then(|| tables.next()).flatten()))
+}
+
+/// Forward products with the weights of experts that the kernel finds in `places`, stored or fused, one for each pick, the plain places
+/// that `decoded` has in place of those it reads decoded. An expert that isn't there gives zeros. The rows of `x` are picks if `own`, and
+/// those that pick otherwise.
 ///
 /// # Safety
 ///
@@ -981,7 +1454,7 @@ pub struct Picks {
 pub unsafe fn routed(
     backend: &Backend,
     batch: &mut Batch,
-    places: &Places,
+    (places, decoded): (&Places, Option<&Decoded>),
     arithmetic: WeightArithmetic,
     found: &Arc<Found>,
     picks: &Picks,
@@ -989,18 +1462,26 @@ pub unsafe fn routed(
     [x, out]: [View; 2],
     size: Size,
 ) -> Result<()> {
-    let shape = &places.shape;
-    shape.reads(arithmetic)?;
+    let (table, shape, scratch) = match (places.decodes(arithmetic)?, decoded) {
+        (false, _) => (places.table.clone(), places.shape, None),
+        (true, Some(decoded)) => {
+            let shape = Shape {
+                paletted: false,
+                ..places.shape
+            };
+            (decoded.table.clone(), shape, Some(decoded.scratch.clone()))
+        }
+        (true, None) => {
+            return Err(Error::Shape("paletted routed matrices, not decoded".into()));
+        }
+    };
     // The kernel finds a row's place in 64 bits.
     shape.check_offsets(Size { rows: 1, ..size })?;
     let arguments = Arguments::in_order(
-        [
-            (places.table.clone(), Use::Read),
-            (x, Use::Read),
-            (out, Use::Write),
-        ],
+        [(table, Use::Read), (x, Use::Read), (out, Use::Write)],
         [constant(size.inputs)?, constant(size.outputs)?],
     );
+    let arguments = scratch.into_iter().fold(arguments, Arguments::reached);
     let arguments = arguments
         .buffer(5, picks.route.clone(), Use::Read)
         .constant(6, constant(picks.top)?.to_ne_bytes())
@@ -1035,6 +1516,25 @@ pub unsafe fn gathered(
     let shape = &matrix.shape;
     shape.check(dtype, WeightArithmetic::Rounded)?;
     shape.check_offsets(size)?;
+    // SAFETY: as for this function.
+    unsafe { read_gathered(backend, batch, matrix, x, out, size) }
+}
+
+/// [`gathered`] with a matrix that its kernel reads as it is.
+///
+/// # Safety
+///
+/// As for [`gathered`].
+#[cfg(feature = "moe")]
+unsafe fn read_gathered(
+    backend: &Backend,
+    batch: &mut Batch,
+    matrix: &Quantized,
+    x: View,
+    out: View,
+    size: Size,
+) -> Result<()> {
+    let shape = &matrix.shape;
     let [scales, biases] = matrix.arrays()?;
     // A stack of one, whose picks start at the first row.
     let start = Allocation::new(backend, size_of::<i32>())?;
@@ -1071,6 +1571,31 @@ pub unsafe fn biased(
     dtype: DType,
     arithmetic: WeightArithmetic,
     matrix: &Quantized,
+    views: [View; 3],
+    rows: usize,
+) -> Result<()> {
+    matrix.shape.check(dtype, arithmetic)?;
+    if rows == 0 {
+        return Ok(());
+    }
+    let usage = Usage::new(Operation::Biased, dtype, arithmetic);
+    with_read(backend, batch, usage, matrix, |batch, matrix| {
+        // SAFETY: as for this function.
+        unsafe { read_biased(backend, batch, dtype, arithmetic, matrix, views, rows) }
+    })
+}
+
+/// [`biased`] with a matrix that its kernel reads as it is.
+///
+/// # Safety
+///
+/// As for [`biased`].
+unsafe fn read_biased(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    matrix: &Quantized,
     [bias, x, out]: [View; 3],
     rows: usize,
 ) -> Result<()> {
@@ -1081,11 +1606,7 @@ pub unsafe fn biased(
         scalar,
         ..
     } = matrix.shape;
-    matrix.shape.check(dtype, arithmetic)?;
     let [scales, biases] = matrix.arrays()?;
-    if rows == 0 {
-        return Ok(());
-    }
     let launch = Launch {
         kernel: Kernel::new(
             Family::Elementwise,
@@ -1125,6 +1646,21 @@ pub fn embed(
     tokens: (&Buffer, bool),
     out: &Buffer,
 ) -> Result<()> {
+    let usage = Usage::new(Operation::Embedding, dtype, WeightArithmetic::Stored);
+    with_read(backend, batch, usage, matrix, |batch, matrix| {
+        read_embed(backend, batch, dtype, matrix, tokens, out)
+    })
+}
+
+/// [`embed`] from a matrix that its kernel reads as it is.
+fn read_embed(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    matrix: &Quantized,
+    tokens: (&Buffer, bool),
+    out: &Buffer,
+) -> Result<()> {
     let Shape {
         rows,
         cols,
@@ -1132,28 +1668,42 @@ pub fn embed(
         scalar,
         ..
     } = matrix.shape;
-    let [scales, biases] = matrix.arrays()?;
-    let kernel = Kernel::new(
-        Family::Elementwise,
-        "embed_affine",
-        &[
-            scalar.to_string(),
-            Scalar::new(dtype)?.to_string(),
-            params.group_size().to_string(),
-            params.bits().to_string(),
-        ],
-    );
+    let [weight, first, second] = matrix.parts();
+    let types = [
+        scalar.to_string(),
+        Scalar::new(dtype)?.to_string(),
+        params.group_size().to_string(),
+        params.bits().to_string(),
+    ];
+    // A plain matrix's kernel by default: without the flag for palettes.
+    let kernel = if matrix.shape.paletted {
+        let [a, b, c, d] = types;
+        Kernel::new(
+            Family::Elementwise,
+            "embed_affine",
+            &[a, b, c, d, "true".into()],
+        )
+    } else {
+        Kernel::new(Family::Elementwise, "embed_affine", &types)
+    };
     let arguments = |tokens, out, width| {
-        Arguments::in_order(
+        let arguments = Arguments::in_order(
             [
-                (matrix.weight.clone(), Use::Read),
-                (scales.clone(), Use::Read),
-                (biases.clone(), Use::Read),
+                (weight.clone(), Use::Read),
+                (first.clone(), Use::Read),
+                (second.clone(), Use::Read),
                 (tokens, Use::Read),
                 (out, Use::Write),
             ],
             [width],
-        )
+        );
+        match matrix.groups {
+            Groups::Paletted { width, offset, .. } => {
+                let code = [width, offset].map(u32::from);
+                arguments.bytes(6, code.into_iter().flat_map(u32::to_ne_bytes).collect())
+            }
+            Groups::Arrays { .. } => arguments,
+        }
     };
     // SAFETY: the kernel reads row `token` of the matrix, and writes the rows of `out`, whose size is checked.
     unsafe {
@@ -1316,10 +1866,9 @@ unsafe fn run<const N: usize>(
 mod tests {
     use std::assert_matches;
 
-    #[cfg(feature = "attn")]
     use rheon_core::Completion as _;
     use rheon_core::{
-        Backend as _, DType, Queue as _, TensorDesc, TensorView,
+        Backend as _, DType, HostMatrix as _, Queue as _, TensorDesc, TensorView,
         WeightArithmetic::{
             self, Fused as FusedWeights, Rounded as RoundedWeights, Stored as StoredWeights,
         },
@@ -1334,9 +1883,9 @@ mod tests {
     #[cfg(feature = "attn")]
     use super::turns;
     use super::{
-        AffineLayout, AffineParams, Allocation, Arc, Backend, Batch, Buffer, Error, Grid,
-        Quantized, RecordPart, Result, Rounded, Scalar, Shape, Size, Stored, Use, View,
-        check_record, parts, product, quantized,
+        AffineLayout, AffineParams, AffineTensors, Allocation, Arc, Backend, Batch, Buffer, Error,
+        Grid, Operation, Quantized, RecordPart, Result, Rounded, Scalar, Shape, Size, Stored,
+        Usage, Use, View, decode_with, paletted_matrix, parts, product, quantized, reads,
     };
 
     /// A `bf16` matrix of zeros, at 4 bits in groups of 64.
@@ -1354,14 +1903,14 @@ mod tests {
         quantized(backend, [&weight, &scales, &biases], params, [rows, cols]).unwrap()
     }
 
-    /// A matrix of made-up values.
+    /// A matrix of made-up values, its scales and biases a palette if `paletted`.
     #[cfg(feature = "attn")]
     fn made(
         backend: &Backend,
         dtype: DType,
         [rows, cols]: [usize; 2],
         params: AffineParams,
-        seed: usize,
+        (seed, paletted): (usize, bool),
     ) -> Quantized {
         let (bits, group) = (usize::from(params.bits()), params.group_size());
         let words: Vec<u8> = (0..rows * cols * bits / 32)
@@ -1380,12 +1929,20 @@ mod tests {
             TensorView::new(TensorDesc::new(dtype, [rows, width]), bytes).unwrap()
         };
         let weight = view(DType::U32, cols * bits / 32, words.as_slice());
-        let tensors = [
-            &weight,
-            &view(dtype, cols / group, scales.as_slice()),
-            &view(dtype, cols / group, biases.as_slice()),
-        ];
-        quantized(backend, tensors, params, [rows, cols]).unwrap()
+        let (scales, biases) = (
+            view(dtype, cols / group, scales.as_slice()),
+            view(dtype, cols / group, biases.as_slice()),
+        );
+        if !paletted {
+            return quantized(backend, [&weight, &scales, &biases], params, [rows, cols]).unwrap();
+        }
+        let palette = Palette::new(&scales, &biases, words.len()).unwrap();
+        let table = Palette::palette_desc(dtype, palette.width);
+        let table = TensorView::new(table, &palette.palette).unwrap();
+        let indices = TensorDesc::new(DType::U8, [palette.indices.len()]);
+        let indices = TensorView::new(indices, &palette.indices).unwrap();
+        let tensors = [&weight, &table, &indices];
+        paletted_matrix(backend, tensors, 0, params, [rows, cols]).unwrap()
     }
 
     #[cfg(feature = "attn")]
@@ -1432,9 +1989,12 @@ mod tests {
         ] {
             for dtype in [DType::F32, DType::BF16] {
                 let params = AffineParams::new(bits, group).unwrap();
-                let matrices: Vec<_> = (0..heads)
-                    .map(|seed| made(&backend, dtype, shape, params, seed * 137 + 11))
-                    .collect();
+                let [matrices, paletted] = [false, true].map(|paletted| {
+                    let made = |seed| made(&backend, dtype, shape, params, (seed, paletted));
+                    (0..heads)
+                        .map(|head| made(head * 137 + 11))
+                        .collect::<Vec<_>>()
+                });
                 let [to, from] = shape;
                 let [inputs, outputs] = if transposed { [to, from] } else { [from, to] };
                 let size = |rows| Size {
@@ -1455,25 +2015,31 @@ mod tests {
                 let x = backend
                     .upload(&TensorView::new(desc(inputs), &x).unwrap())
                     .unwrap();
-                let [all, alone] = [(); 2].map(|()| backend.alloc(&desc(outputs)).unwrap());
+                let [all, decoded, alone] =
+                    [(); 3].map(|()| backend.alloc(&desc(outputs)).unwrap());
                 let queue = backend.new_queue().unwrap();
                 let mut batch = queue.batch();
-                let of: Vec<_> = matrices.iter().collect();
-                let views = [all_of(&x), all_of(&all)];
-                // SAFETY: the buffers hold the rows.
-                let done = unsafe {
-                    turns(
-                        &backend,
-                        &mut batch,
-                        dtype,
-                        transposed,
-                        &of,
-                        views,
-                        size(rows),
-                    )
-                };
-                assert_eq!(done.unwrap(), together, "{shape:?}");
-                assert_eq!(batch.launches().len(), usize::from(together));
+                // The paletted matrices are decoded first, in one launch.
+                for (matrices, out, launches) in [(&matrices, &all, 1), (&paletted, &decoded, 2)] {
+                    let of: Vec<_> = matrices.iter().collect();
+                    let views = [all_of(&x), all_of(out)];
+                    let before = batch.launches().len();
+                    // SAFETY: the buffers hold the rows.
+                    let done = unsafe {
+                        turns(
+                            &backend,
+                            &mut batch,
+                            dtype,
+                            transposed,
+                            &of,
+                            views,
+                            size(rows),
+                        )
+                    };
+                    assert_eq!(done.unwrap(), together, "{shape:?}");
+                    let launched = batch.launches().len() - before;
+                    assert_eq!(launched, if together { launches } else { 0 }, "{shape:?}");
+                }
                 for row in 0..rows {
                     let x = all_of(&x).part(dtype, row * inputs, inputs);
                     let out = all_of(&alone).part(dtype, row * outputs, outputs);
@@ -1496,8 +2062,13 @@ mod tests {
                 }
                 queue.commit(batch).wait_host().unwrap();
                 if together {
-                    let (all, alone) = (all.to_bytes(), alone.to_bytes());
+                    let (all, decoded, alone) =
+                        (all.to_bytes(), decoded.to_bytes(), alone.to_bytes());
                     assert!(all == alone, "{transposed} {shape:?} {bits} {dtype:?}");
+                    assert!(
+                        decoded == alone,
+                        "paletted, {transposed} {shape:?} {bits} {dtype:?}"
+                    );
                     assert!(alone.iter().any(|byte| *byte != 0));
                 }
             }
@@ -1672,31 +2243,230 @@ mod tests {
         assert_matches!(got, Err(Error::Shape(_)));
     }
 
-    /// A record's quantized matrix is read by address unless its weights are rounded; and scales, activations and weights as
-    /// dispatch takes them.
+    /// Experts' picks find their matrices by address unless their weights are rounded; palettes are read in place by fused products of
+    /// rows and picks alone; scales, activations and weights as dispatch takes them.
     #[test]
-    fn records_need_what_their_products_need() {
-        for paletted in [false, true] {
+    fn matrices_are_read_as_stored_where_a_kernel_reads_them() {
+        let operations = [
+            Operation::Forward,
+            Operation::Transposed,
+            Operation::Biased,
+            Operation::Gathered,
+            Operation::Picked,
+            Operation::Routed,
+            Operation::Turns,
+            Operation::Embedding,
+        ];
+        for palette in [false, true] {
             for addresses in [false, true] {
-                for arithmetic in [StoredWeights, FusedWeights, RoundedWeights] {
-                    let got =
-                        check_record(Scalar::Bf16, paletted, DType::BF16, arithmetic, addresses);
-                    let reads = (addresses || arithmetic == RoundedWeights)
-                        && (!paletted || arithmetic == FusedWeights);
-                    assert_eq!(
-                        got.is_ok(),
-                        reads,
-                        "{paletted}, {addresses}, {arithmetic:?}"
-                    );
-                    if !reads {
-                        assert_matches!(got, Err(Error::Unsupported(_)));
+                for operation in operations {
+                    for arithmetic in [StoredWeights, FusedWeights, RoundedWeights] {
+                        let usage = Usage::new(operation, DType::BF16, arithmetic);
+                        let got = reads(Scalar::Bf16, palette, usage, addresses);
+                        let picks = matches!(
+                            operation,
+                            Operation::Gathered | Operation::Picked | Operation::Routed
+                        );
+                        let in_place = operation == Operation::Embedding
+                            || arithmetic == FusedWeights
+                                && (picks || operation == Operation::Forward);
+                        let want = (!picks || addresses || arithmetic == RoundedWeights)
+                            && !(operation == Operation::Routed && arithmetic == RoundedWeights)
+                            && (!palette || in_place);
+                        let name = format!("{palette}, {addresses}, {operation:?}, {arithmetic:?}");
+                        assert_eq!(got.is_ok(), want, "{name}");
+                        if !want {
+                            assert_matches!(got, Err(Error::Unsupported(_)), "{name}");
+                        }
                     }
                 }
             }
-            let got = check_record(Scalar::F32, paletted, DType::BF16, FusedWeights, true);
+            let usage = |dtype, arithmetic| Usage::new(Operation::Picked, dtype, arithmetic);
+            let got = reads(Scalar::F32, palette, usage(DType::BF16, FusedWeights), true);
             assert_matches!(got, Err(Error::Unsupported(_)));
-            let got = check_record(Scalar::F32, paletted, DType::F32, RoundedWeights, true);
+            let got = reads(
+                Scalar::F32,
+                palette,
+                usage(DType::F32, RoundedWeights),
+                true,
+            );
             assert_matches!(got, Err(Error::Unsupported(_)));
+            // Embeddings take activations of any type Metal has, and read palettes.
+            let embedding = Usage::new(Operation::Embedding, DType::F32, StoredWeights);
+            reads(Scalar::Bf16, palette, embedding, true).unwrap();
+        }
+    }
+
+    /// Host tensors of a matrix of `[rows, 256]` at 4 bits in groups of 64, its scales of `dtype` a palette of `width` bits of made-up
+    /// entries, its groups' indices all over it: its weight, palette and indices.
+    fn paletted_tensors(
+        rows: usize,
+        dtype: DType,
+        width: u8,
+        seed: usize,
+    ) -> [(TensorDesc, Vec<u8>); 3] {
+        let (groups, entries) = (rows * 4, 1_usize << width);
+        let made = |len: usize, by: usize| -> Vec<u8> {
+            let byte = |i: usize| u8::try_from((i * by + seed * 7) % 251).unwrap();
+            (0..len).map(byte).collect()
+        };
+        let weight = made(rows * 128, 31);
+        let palette = made(entries * 2 * dtype.size_bytes(), 131);
+        let picks = (0..groups).map(|g| (g.wrapping_mul(0x9E37_79B9) ^ seed) % entries);
+        let mut indices = rheon_quant_mlx::palette::pack(picks, groups, width).unwrap();
+        let len = rheon_quant_mlx::palette::indices_len(groups, width, weight.len(), palette.len());
+        indices.resize(len.unwrap(), 0);
+        [
+            (TensorDesc::new(DType::U32, [rows, 32]), weight),
+            (Palette::palette_desc(dtype, width), palette),
+            (TensorDesc::new(DType::U8, [indices.len()]), indices),
+        ]
+    }
+
+    /// Matrices of many widths, and rows of one that start mid-byte, decoded in one launch or in one each: their scales and biases are the
+    /// host's decoding, their weights the same views. The scratch lives until the batch has completed.
+    #[test]
+    fn decoded_matrices_are_the_hosts_decoding() {
+        let backend = Backend::new().unwrap();
+        let params = AffineParams::new(4, 64).unwrap();
+        for (dtype, widths) in [
+            (DType::BF16, &[0, 3, 12, 13, 14, 15, 16][..]),
+            (DType::F32, &[0, 11, 12, 13, 14, 15][..]),
+        ] {
+            let all: Vec<_> = (widths.iter().enumerate())
+                .map(|(seed, &width)| paletted_tensors(600 + seed, dtype, width, seed))
+                .collect();
+            let mut hosts = Vec::new();
+            let mut matrices = Vec::new();
+            for (at, tensors) in all.iter().enumerate() {
+                let [weight, palette, indices] = tensors
+                    .each_ref()
+                    .map(|(desc, bytes)| TensorView::new(desc.clone(), bytes).unwrap());
+                let rows = weight.desc().shape[0];
+                let whole = AffineTensors::Paletted {
+                    shape: [rows, 256],
+                    weight,
+                    palette,
+                    indices,
+                    offset: 0,
+                    params,
+                };
+                // Rows 3 to 7 of the second, whose indices start mid-byte.
+                let slices = [Some(0..rows), (at == 1).then_some(3..8)];
+                for range in slices.into_iter().flatten() {
+                    let tensors = whole.rows(range).unwrap();
+                    let AffineTensors::Paletted {
+                        ref weight,
+                        ref palette,
+                        ref indices,
+                        offset,
+                        ..
+                    } = tensors
+                    else {
+                        unreachable!()
+                    };
+                    let shape = tensors.shape();
+                    let parts = [weight, palette, indices];
+                    matrices.push(paletted_matrix(&backend, parts, offset, params, shape).unwrap());
+                    let decoded = tensors.decoded().unwrap().unwrap();
+                    hosts.push(decoded.groups().unwrap().map(|view| view.bytes().to_vec()));
+                }
+            }
+            // In one launch, and in one a matrix, as GPUs that read nothing by address decode them.
+            // On a GPU that reads nothing by address, only the latter.
+            let addresses = [true, false].into_iter();
+            for addresses in addresses.filter(|&by| !by || backend.kernels.read_addresses()) {
+                let queue = backend.new_queue().unwrap();
+                let mut batch = queue.batch();
+                let of: Vec<_> = matrices.iter().collect();
+                let decoded = decode_with(&backend, &mut batch, &of, addresses).unwrap();
+                let launches = if addresses { 1 } else { matrices.len() };
+                assert_eq!(batch.launches().len(), launches);
+                let scratch = Arc::downgrade(decoded[0].arrays().unwrap()[0].allocation());
+                let read = |view: &View| {
+                    let bytes = view.allocation().read();
+                    let start = view.bytes().start - view.allocation().start();
+                    bytes[start..][..view.bytes().len()].to_vec()
+                };
+                let (got, weights): (Vec<_>, Vec<_>) = decoded
+                    .iter()
+                    .map(|m| (m.arrays().unwrap().map(View::clone), m.weight.address()))
+                    .unzip();
+                drop(decoded);
+                queue.commit(batch).wait_host().unwrap();
+                for (at, ((got, host), matrix)) in got.iter().zip(&hosts).zip(&matrices).enumerate()
+                {
+                    let name = format!("{dtype:?}, {addresses}, {at}");
+                    let [scales, biases] = got.each_ref().map(&read);
+                    assert!(scales[..host[0].len()] == host[0][..], "{name}");
+                    assert!(biases[..host[1].len()] == host[1][..], "{name}");
+                    assert_eq!(weights[at], matrix.weight.address());
+                }
+                drop(got);
+                assert!(scratch.upgrade().is_none());
+            }
+        }
+    }
+
+    /// A decode, or a product after it, that fails to record leaves nothing of either recorded.
+    #[cfg(feature = "moe")]
+    #[test]
+    fn a_product_that_fails_after_its_decode_records_nothing() {
+        let params = AffineParams::new(4, 64).unwrap();
+        let tensors = paletted_tensors(24, DType::BF16, 9, 1);
+        let [weight, palette, indices] = tensors
+            .each_ref()
+            .map(|(desc, bytes)| TensorView::new(desc.clone(), bytes).unwrap());
+        for decoder in [false, true] {
+            let backend = Backend::new().unwrap();
+            // The product, or the decoder this device runs.
+            let broken = match (decoder, backend.kernels.read_addresses()) {
+                (false, _) => "affine_qmv",
+                (true, true) => "decode_palettes",
+                (true, false) => "decode_palette",
+            };
+            let matrix = paletted_matrix(
+                &backend,
+                [&weight, &palette, &indices],
+                0,
+                params,
+                [24, 256],
+            )
+            .unwrap();
+            let plain = zeros(&backend, [24, 256]);
+            let (done, batch, _, out) = record(&backend, &plain, true, StoredWeights, 2);
+            done.unwrap();
+            let mut batch = batch;
+            backend.kernels.break_kernel(broken);
+            let [x, out2] = [256, 24].map(|n| {
+                backend
+                    .alloc(&TensorDesc::new(DType::BF16, [2, n]))
+                    .unwrap()
+            });
+            let size = Size {
+                rows: 2,
+                inputs: 256,
+                outputs: 24,
+                together: 24,
+            };
+            // SAFETY: nothing is committed.
+            let got = unsafe {
+                product(
+                    &backend,
+                    &mut batch,
+                    DType::BF16,
+                    StoredWeights,
+                    false,
+                    &matrix,
+                    all_of(&x),
+                    all_of(&out2),
+                    size,
+                )
+            };
+            assert_matches!(got, Err(Error::Backend(_)), "{broken}");
+            assert_eq!(batch.launches().len(), 1, "{broken}");
+            assert!(!out2.in_use());
+            drop(out);
         }
     }
 

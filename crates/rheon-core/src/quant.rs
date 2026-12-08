@@ -55,6 +55,11 @@ pub trait Layout: Clone + fmt::Debug + PartialEq + Send + Sync + 'static {
     fn encoding(&self) -> Option<&'static str> {
         None
     }
+    /// The layout its matrices decode to, if products may read them otherwise than as they are stored: such as an affine matrix whose
+    /// scales and biases are a palette, decoded to a value of each per group. By default, none.
+    fn decoded(&self) -> Option<Self> {
+        None
+    }
 }
 
 /// A matrix stored anew: its layout, and its parts' bytes in the order of its [parts](Layout::parts).

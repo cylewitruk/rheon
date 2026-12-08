@@ -116,6 +116,17 @@ impl TryFrom<BTreeMap<String, Entry>> for Affine {
     }
 }
 
+impl Affine {
+    /// The parameters of the matrix `name`, stored under `stored`: its own override, if it has one (`None` included), else that of
+    /// `stored`, else the default.
+    pub fn params(&self, name: &str, stored: &str) -> Option<AffineParams> {
+        (self.overrides.get(name))
+            .or_else(|| self.overrides.get(stored))
+            .copied()
+            .unwrap_or(self.default)
+    }
+}
+
 impl QuantFormat for Affine {
     const NAME: &'static str = "mlx-affine";
     type Layout = AffineLayout;
@@ -137,14 +148,9 @@ impl QuantFormat for Affine {
         }
     }
 
+    /// Its parameters are the override for `name`, else that for the name the source stores it under, else the default.
     fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<AffineTensors<'a>> {
-        let stored = source.stored(name);
-        match self
-            .overrides
-            .get(&*stored)
-            .copied()
-            .unwrap_or(self.default)
-        {
+        match self.params(name, &source.stored(name)) {
             None => Ok(AffineTensors::Dense(Dense.matrix(source, name)?)),
             Some(params) if source.tensor(&format!("{name}.palette")).is_some() => {
                 let part = |part| source.require(&format!("{name}.{part}"));
@@ -260,6 +266,14 @@ impl Layout for AffineLayout {
     fn encoding(&self) -> Option<&'static str> {
         matches!(self, Self::Paletted { .. }).then_some(palette::ENCODING)
     }
+
+    /// A paletted matrix decodes to a quantized one of the same parameters and scales.
+    fn decoded(&self) -> Option<Self> {
+        match *self {
+            Self::Paletted { params, scales, .. } => Some(Self::Quantized { params, scales }),
+            Self::Quantized { .. } | Self::Dense(_) => None,
+        }
+    }
 }
 
 /// The encodings of affine matrices that copies name.
@@ -351,6 +365,69 @@ pub enum AffineTensors<'a> {
     },
     /// Left unquantized.
     Dense(DenseMatrix<'a>),
+}
+
+impl<'a> AffineTensors<'a> {
+    /// The matrix in its plain layout, if it is paletted: [`decode`](palette::decode)d from the rows' first index on. `None` for others.
+    pub fn decoded(&self) -> Result<Option<Decoded<'a>>> {
+        let Self::Paletted {
+            shape,
+            weight,
+            palette,
+            indices,
+            offset,
+            params,
+        } = self
+        else {
+            return Ok(None);
+        };
+        let groups = shape[0] * (shape[1] / params.group_size);
+        let [scales, biases] = palette::decode(palette, indices.bytes(), *offset, groups)?;
+        Ok(Some(Decoded {
+            shape: *shape,
+            weight: weight.clone(),
+            groups: TensorDesc::new(
+                palette.desc().dtype,
+                [shape[0], shape[1] / params.group_size],
+            ),
+            scales,
+            biases,
+            params: *params,
+        }))
+    }
+}
+
+/// A paletted matrix decoded: its weight as it is, and a scale and a bias per group, the palette's bits.
+#[derive(Clone, Debug)]
+pub struct Decoded<'a> {
+    shape: [usize; 2],
+    weight: TensorView<'a>,
+    groups: TensorDesc,
+    scales: Vec<u8>,
+    biases: Vec<u8>,
+    params: AffineParams,
+}
+
+impl Decoded<'_> {
+    /// Its scales and biases, `[rows, cols / group_size]` each.
+    pub fn groups(&self) -> Result<[TensorView<'_>; 2]> {
+        Ok([
+            TensorView::new(self.groups.clone(), &self.scales)?,
+            TensorView::new(self.groups.clone(), &self.biases)?,
+        ])
+    }
+
+    /// Its tensors, quantized.
+    pub fn tensors(&self) -> Result<AffineTensors<'_>> {
+        let [scales, biases] = self.groups()?;
+        Ok(AffineTensors::Quantized {
+            shape: self.shape,
+            weight: self.weight.clone(),
+            scales,
+            biases,
+            params: self.params,
+        })
+    }
 }
 
 impl HostMatrix for AffineTensors<'_> {
@@ -672,7 +749,7 @@ impl<'a> AffineWeight<'a> {
     }
 
     /// Checks a weight, a palette and its indices against each other and `params`, the first index at bit `offset` of `indices`
-    /// (which may hold more rows' than these), and reads each group's pair from the palette.
+    /// (which may hold more rows' than these), and [decodes](AffineTensors::decoded) them: the same matrix as quantized.
     pub fn paletted(
         weight: &TensorView<'a>,
         palette: &TensorView<'_>,
@@ -681,19 +758,22 @@ impl<'a> AffineWeight<'a> {
         params: AffineParams,
     ) -> Result<Self> {
         let groups = TensorDesc::new(palette.desc().dtype, [1, 1]);
-        let [rows, cols] = params.with_groups(weight.desc(), &groups)?;
-        let groups = rows * (cols / params.group_size);
+        let shape = params.with_groups(weight.desc(), &groups)?;
+        let groups = shape[0] * (shape[1] / params.group_size);
         palette::checked(palette.desc(), indices.desc(), offset, groups)?;
-        let (scales, biases) = palette::pairs(palette, indices.bytes(), offset, groups)?;
-        Ok(Self {
-            packed: Cow::Borrowed(weight.bytes()),
-            scale_dtype: palette.desc().dtype,
-            scales,
-            biases,
-            rows,
-            cols,
+        let tensors = AffineTensors::Paletted {
+            shape,
+            weight: weight.clone(),
+            palette: palette.clone(),
+            indices: indices.clone(),
+            offset,
             params,
-        })
+        };
+        let decoded = tensors
+            .decoded()?
+            .ok_or_else(|| Error::Shape("a paletted matrix".into()))?;
+        let [scales, biases] = decoded.groups()?;
+        Self::new(weight, &scales, &biases, params)
     }
 
     /// The same matrix, owning its packed values.

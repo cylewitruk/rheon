@@ -16,13 +16,13 @@ use rheon_arch_qwen35::{Qwen35, stacks};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
     Backend as BackendTrait, Completion as _, DType, Dense, Draft, Drive, ExpertCatalog, ExpertKey,
-    Layered, Sequence, Step, TensorDesc, TensorView,
+    Layered, QuantFormat, Sequence, Step, TensorDesc, TensorView,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
     lower::Arch,
 };
 use rheon_experts::{Resident, SourceReader, Stacked};
 use rheon_layers_moe::{Lists, OnHost};
-use rheon_quant_mlx::{Affine, AffineParams};
+use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, palette::Palette};
 use rheon_weights_safetensors::Safetensors;
 use std::collections::BTreeMap;
 
@@ -1000,5 +1000,149 @@ fn qwen4_layers_whose_quantized_experts_all_stay_route_on_the_device_with_the_by
                 .eq(want.iter().map(|v| v.to_bits())),
             "cuts {cuts:?}"
         );
+    }
+}
+
+/// The made-up quantized Qwen4's experts migrated to a copy of each expert's own tensors, their scales and biases palettes, over the
+/// fixture's other tensors: read with the checkpoint's format, whose overrides name the stacks.
+fn paletted_qwen4(
+    config: &rheon_arch_qwen4::Config,
+    source: &Quantized,
+    format: &Affine,
+) -> Arc<Quantized> {
+    let FeedKind::Experts { experts, .. } = config.feed else {
+        panic!("experts")
+    };
+    let mut tensors: Vec<(String, TensorDesc, Vec<u8>)> = Vec::new();
+    for layer in 0..config.layers.len() {
+        for e in 0..experts {
+            for matrix in ["gate_proj", "up_proj", "down_proj"] {
+                let name = format!("model.layers.{layer}.mlp.experts.{e}.{matrix}");
+                let AffineTensors::Quantized {
+                    weight,
+                    scales,
+                    biases,
+                    ..
+                } = QuantFormat::matrix(format, source, &name).unwrap()
+                else {
+                    panic!("{name}")
+                };
+                let p = Palette::new(&scales, &biases, weight.bytes().len()).unwrap();
+                let parts = [
+                    ("weight", weight.desc().clone(), weight.bytes().to_vec()),
+                    (
+                        "palette",
+                        Palette::palette_desc(scales.desc().dtype, p.width),
+                        p.palette,
+                    ),
+                    (
+                        "indices",
+                        TensorDesc::new(DType::U8, [p.indices.len()]),
+                        p.indices,
+                    ),
+                ];
+                for (part, desc, bytes) in parts {
+                    tensors.push((format!("{name}.{part}"), desc, bytes));
+                }
+            }
+        }
+    }
+    let views = tensors
+        .iter()
+        .map(|(name, desc, bytes)| (name.as_str(), TensorView::new(desc.clone(), bytes).unwrap()));
+    let file =
+        Safetensors::parse(rheon_weights_safetensors::write(views, &BTreeMap::new()).unwrap())
+            .unwrap();
+    let stacked = Stacked {
+        source: file,
+        stacks: rheon_arch_qwen4::mlx_stacks(),
+    };
+    Arc::new(Layered(stacked, source.1.clone()))
+}
+
+/// The made-up quantized Qwen4's logits on `backend` in steps of `cuts`, its experts read from `source` with `format`, all held, routed by
+/// what `routed` makes: as the bits of each.
+macro_rules! quantized_logits {
+    ($backend:expr, ($config:expr, $format:expr), $source:expr, $routed:expr, $cuts:expr) => {{
+        let (backend, source) = ($backend, $source);
+        let catalog = Arc::new(rheon_arch_qwen4::catalog($config, $format, &**source).unwrap());
+        let reader = SourceReader::new(Arc::clone(&catalog), Arc::clone(source));
+        let keys = catalog.layers().flat_map(|(layer, experts)| {
+            (0..experts.count()).map(move |e| ExpertKey {
+                layer,
+                expert: u16::try_from(e).unwrap(),
+            })
+        });
+        let store = Resident::load(&**backend, &reader, keys).unwrap();
+        let model = rheon_arch_qwen4::load_routed::<_, Affine, _, _, Packed>(
+            Arc::clone(backend),
+            $config,
+            $format,
+            &**source,
+            (catalog, store),
+            $routed,
+        )
+        .unwrap();
+        let tokens = tokens(&source.1);
+        let logits = read(
+            |m| m.state().unwrap(),
+            backend,
+            &model,
+            $config,
+            &tokens,
+            $cuts,
+        );
+        logits.iter().map(|v| v.to_bits()).collect::<Vec<u32>>()
+    }};
+}
+
+/// The made-up quantized Qwen4 read from a paletted copy of its experts gives the plain experts' bytes, on the CPU and on Metal, each
+/// against itself: on Metal, with routes landed and on the device, read whole and in pieces.
+#[test]
+fn qwen4_from_a_paletted_copy_gives_the_plain_bytes() {
+    let (config, source, format) = quantized_qwen4();
+    let paletted = paletted_qwen4(&config, &source, &format);
+    let catalog = rheon_arch_qwen4::catalog(&config, &format, &*paletted).unwrap();
+    let layout = catalog
+        .layout(ExpertKey {
+            layer: 0,
+            expert: 1,
+        })
+        .unwrap();
+    for matrix in layout.matrices() {
+        assert!(matches!(
+            matrix.layout,
+            rheon_quant_mlx::AffineLayout::Paletted { .. }
+        ));
+    }
+    let n = tokens(&source.1).len();
+    let mut pieces = vec![5, 6];
+    pieces.resize(pieces.len() + n - 12, 1);
+    let cpu = Arc::new(Cpu::new());
+    let [want, got] = [&source, &paletted].map(|source| {
+        quantized_logits!(
+            &cpu,
+            (&config, &format),
+            source,
+            |_, _, _| Ok(OnHost),
+            &[n - 1]
+        )
+    });
+    assert!(got == want, "on the CPU");
+    let gpu = Arc::new(metal());
+    for cuts in [vec![n - 1], pieces] {
+        let [want, got] = [&source, &paletted].map(|source| {
+            quantized_logits!(
+                &gpu,
+                (&config, &format),
+                source,
+                |_, _, _| Ok(OnHost),
+                &cuts
+            )
+        });
+        assert!(got == want, "landed, cuts {cuts:?}");
+        let [want, got] = [&source, &paletted]
+            .map(|source| quantized_logits!(&gpu, (&config, &format), source, Lists::new, &cuts));
+        assert!(got == want, "on the device, cuts {cuts:?}");
     }
 }

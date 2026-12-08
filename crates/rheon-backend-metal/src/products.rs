@@ -5,6 +5,7 @@
 use rheon_core::{
     Batch as _, DType, DeviceBuffer as _, Error, Records, Result, TensorDesc, WeightArithmetic,
 };
+use rheon_layers_base::{Operation, Usage};
 use rheon_layers_moe::ExpertRows;
 
 use crate::{
@@ -55,6 +56,15 @@ impl Backend {
             if total == 0 {
                 return Ok(());
             }
+            let usage = Usage::new(Operation::Gathered, dtype, arithmetic);
+            let all = matrices.iter().map(|(matrix, _)| (*matrix, usage));
+            let read = base::read_all(self, batch, all)?;
+            let read: Vec<_> = match &read {
+                Some(read) => (read.iter().zip(&matrices))
+                    .map(|(m, (_, n))| (&**m, *n))
+                    .collect(),
+                None => matrices.clone(),
+            };
             // SAFETY: `x` holds a row per pick, and those of a matrix follow each other; `out` holds one per pick.
             unsafe {
                 base::gathered(
@@ -62,7 +72,7 @@ impl Backend {
                     batch,
                     dtype,
                     arithmetic,
-                    &matrices,
+                    &read,
                     (&view(x), &rows),
                     &view(out),
                     [inputs, outputs],

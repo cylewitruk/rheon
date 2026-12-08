@@ -38,7 +38,7 @@ mod queue;
 mod residual;
 #[cfg(feature = "ssm")]
 mod ssm;
-#[cfg(any(feature = "attn", feature = "moe"))]
+#[cfg(any(feature = "attn", feature = "moe", feature = "quant-mlx"))]
 mod tables;
 
 use std::sync::Arc;

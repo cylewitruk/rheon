@@ -82,7 +82,9 @@ impl Backend {
                 Arg::At(Arc::clone(&x.0), head * rows * from * size),
                 Arg::OutAt(Arc::clone(&out.0), head * rows * to * size),
             ];
-            let launch = product_launch(self, t, arithmetic, transposed, matrix, None, args, rows)?;
+            let launch = product_launch(
+                self, batch, t, arithmetic, transposed, matrix, None, args, rows,
+            )?;
             record(batch, launch);
         }
         Ok(out)
@@ -557,10 +559,8 @@ where
             let values = self.per_head(batch, t, (a.values, false), &w.values, &attended, rows)?;
             let values = self.permuted(batch, t, &values, [p.heads, rows, p.value])?;
             let args = [Arg::In(values.0), Arg::Out(Arc::clone(&out.0))];
-            record(
-                batch,
-                product_launch(self, t, a.o, false, &w.o, None, args, rows)?,
-            );
+            let launch = product_launch(self, batch, t, a.o, false, &w.o, None, args, rows)?;
+            record(batch, launch);
             Ok(())
         })
     }

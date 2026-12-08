@@ -5,8 +5,9 @@
 constant bool written_tokens [[function_constant(300)]];
 constant bool checks_tokens = is_function_constant_defined(written_tokens) && written_tokens;
 
-// A row of a quantized matrix, rounded to the scales' type `E`, then to `T`.
-template <typename E, typename T, int group_size, int bits>
+// A row of a quantized matrix, rounded to the scales' type `E`, then to `T`. If it's `paletted`, its scales and biases are the palette
+// and the indices, and `code` is their width and the bit the first index starts at.
+template <typename E, typename T, int group_size, int bits, bool paletted = false>
 [[kernel]] void embed_affine(
     const device uint* weight [[buffer(0)]],
     const device E* scales [[buffer(1)]],
@@ -14,6 +15,7 @@ template <typename E, typename T, int group_size, int bits>
     const device uint* tokens [[buffer(3)]],
     device T* out [[buffer(4)]],
     const constant int& width [[buffer(5)]],
+    const constant uint2& code [[buffer(6)]],
     device atomic_uint* wrong [[buffer(8), function_constant(checks_tokens)]],
     const constant int& limit [[buffer(9), function_constant(checks_tokens)]],
     uint2 at [[thread_position_in_grid]]) {
@@ -26,7 +28,16 @@ template <typename E, typename T, int group_size, int bits>
   const size_t element = size_t(token) * size_t(width) + at.x;
   const size_t group = element / group_size;
   const uint q = (weight[element / per_word] >> (bits * (at.x % per_word))) & ((1u << bits) - 1);
-  const E value = static_cast<E>(fma(float(scales[group]), float(q), float(biases[group])));
+  float scale, bias;
+  if (paletted) {
+    const uint entry = palette_index((const device uint8_t*)biases, code.y + group * code.x, code.x);
+    scale = float(scales[2 * entry]);
+    bias = float(scales[2 * entry + 1]);
+  } else {
+    scale = float(scales[group]);
+    bias = float(biases[group]);
+  }
+  const E value = static_cast<E>(fma(scale, float(q), bias));
   out[size_t(at.y) * size_t(width) + at.x] = static_cast<T>(value);
 }
 
