@@ -9,6 +9,7 @@
 use std::fmt;
 
 use rheon_core::{Backend, Batch as _, DType, DeviceBuffer, Error, Result, TensorDesc, ir::Mix};
+use rheon_layers_base::Contribution;
 pub use rheon_layers_base::NormRounding;
 
 /// A kind of residual.
@@ -398,3 +399,57 @@ pub trait Residual<K: ResidualKind>: Backend {
 
 /// A [`Residual`] whose rows don't depend on the other rows of the call, as exact mode requires.
 pub trait ExactResidual<K: ResidualKind>: Residual<K> {}
+
+/// The gradients of residuals of kind `K`, `f32`, laid out as their forward's operands, each step's in reverse. A mix's gradient is the
+/// kind's own, as its mix is; [`Mix::Unit`] if it has none.
+pub trait ResidualBack<K: ResidualKind>: Residual<K> {
+    /// Encodes the gradient of [`start`](Residual::start)'s `x`: each row's streams' gradients, summed in stream order.
+    fn start_back(
+        &self,
+        batch: &mut Self::Batch,
+        params: &K::Params,
+        dstreams: &Self::Buffer,
+        dx: Contribution<'_, Self>,
+    ) -> Result<()>;
+
+    /// Encodes the gradient of [`enter`](Residual::enter)'s streams from its input's, `dinput`, and its mix's, `dmix`, those that are
+    /// there; with neither, it is zero.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the operands of a step's backward"
+    )]
+    fn enter_back(
+        &self,
+        batch: &mut Self::Batch,
+        params: &K::Params,
+        weights: &K::Weights<Self>,
+        streams: &Self::Buffer,
+        dinput: Option<&Self::Buffer>,
+        dmix: Option<&Mix<Self>>,
+        dstreams: Contribution<'_, Self>,
+    ) -> Result<()>;
+
+    /// Encodes the gradients asked for of [`exit`](Residual::exit)'s streams and output, in that order, from its next streams',
+    /// `dnext`, and returns its mix's. `saved` are the forward's streams and output, those the kind's backward reads, as its stage's
+    /// declaration says: [`Plain`]'s reads neither.
+    fn exit_back(
+        &self,
+        batch: &mut Self::Batch,
+        params: &K::Params,
+        saved: [Option<&Self::Buffer>; 2],
+        mix: &Mix<Self>,
+        dnext: &Self::Buffer,
+        gradients: [Option<Contribution<'_, Self>>; 2],
+    ) -> Result<Mix<Self>>;
+
+    /// Encodes the gradient of [`merge`](Residual::merge)'s streams from its output's, `dout`.
+    fn merge_back(
+        &self,
+        batch: &mut Self::Batch,
+        params: &K::Params,
+        last: &K::Last<Self>,
+        streams: &Self::Buffer,
+        dout: &Self::Buffer,
+        dstreams: Contribution<'_, Self>,
+    ) -> Result<()>;
+}

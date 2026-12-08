@@ -6,7 +6,7 @@ use rheon_core::{
     Activations, Backend, DType, DeviceBuffer as _, QuantFormat, RecordArithmetic, Result,
     TensorDesc, WeightArithmetic,
 };
-use rheon_layers_base::Linear;
+use rheon_layers_base::{AddGradient, Contribution, Linear, LinearBack};
 
 /// Sizes and activation of a SwiGLU.
 #[derive(Clone, Copy, Debug)]
@@ -150,3 +150,95 @@ pub trait FeedForward<Q: QuantFormat>: Linear<Q> + SwigluActivation {
 
 /// A [`FeedForward`] whose rows don't depend on the other rows of the call, as exact mode requires.
 pub trait ExactFeedForward<Q: QuantFormat>: FeedForward<Q> {}
+
+/// The gradients of a SwiGLU's activation.
+pub trait SwigluBack: SwigluActivation {
+    /// Encodes, for each value of the forward's `gate` and `up` (`inputs`) and of `dy`, after the forward's clamp:
+    /// `dgate = dy · up · silu'(gate)` and `dup = dy · T(silu(gate))`, the value the forward multiplied `up` by, in `f32`. A value at or
+    /// past a limit has no gradient.
+    fn swiglu_back(
+        &self,
+        batch: &mut Self::Batch,
+        params: &SwigluParams,
+        inputs: [&Self::Buffer; 2],
+        dy: &Self::Buffer,
+        gradients: [Contribution<'_, Self>; 2],
+    ) -> Result<()>;
+}
+
+/// The input gradient of a [`FeedForward`] layer with frozen weights.
+pub trait FeedForwardBack<Q: QuantFormat>:
+    FeedForward<Q> + LinearBack<Q> + SwigluBack + AddGradient
+{
+    /// Encodes the gradient of the forward's `x` from `dy`. The default makes the gate and up projections again from `x`, then
+    /// runs the down projection's, the activation's, the gate's and the up's backward, in that order, adding the up's into the
+    /// gate's; an added contribution is made whole first. Backends override it with a fused kernel with the same roundings and sums.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the operands of a layer's backward"
+    )]
+    fn feed_forward_back(
+        &self,
+        batch: &mut Self::Batch,
+        params: &SwigluParams,
+        weights: &SwigluWeights<Self::Matrix>,
+        arithmetic: &SwigluWeights<WeightArithmetic>,
+        x: &Self::Buffer,
+        dy: &Self::Buffer,
+        dx: Contribution<'_, Self>,
+    ) -> Result<()> {
+        let rows = params.count::<Self>(x);
+        params.rows(rows).check_bytes(x.byte_len())?;
+        let gradients = |width| TensorDesc::new(DType::F32, [rows, width]);
+        gradients(params.hidden).check_bytes(dy.byte_len())?;
+        let inner = params.inner(rows);
+        let [mut gate, mut up] = [self.alloc(&inner)?, self.alloc(&inner)?];
+        let dtype = params.dtype;
+        self.matmul(batch, dtype, arithmetic.gate, &weights.gate, x, &mut gate)?;
+        self.matmul(batch, dtype, arithmetic.up, &weights.up, x, &mut up)?;
+        let inner = gradients(params.intermediate);
+        let [mut dact, mut dgate, mut dup] = [
+            self.alloc(&inner)?,
+            self.alloc(&inner)?,
+            self.alloc(&inner)?,
+        ];
+        let (down, arithmetic_down) = (&weights.down, arithmetic.down);
+        self.linear_back(
+            batch,
+            dtype,
+            arithmetic_down,
+            down,
+            dy,
+            Contribution::written(&mut dact),
+        )?;
+        let written = [
+            Contribution::written(&mut dgate),
+            Contribution::written(&mut dup),
+        ];
+        self.swiglu_back(batch, params, [&gate, &up], &dact, written)?;
+        // An added contribution is made whole first.
+        let mut whole = if dx.add {
+            Some(self.alloc(&gradients(params.hidden))?)
+        } else {
+            None
+        };
+        let sum = whole.as_mut().unwrap_or(&mut *dx.out);
+        let (gate, up) = (
+            (&weights.gate, arithmetic.gate),
+            (&weights.up, arithmetic.up),
+        );
+        self.linear_back(
+            batch,
+            dtype,
+            gate.1,
+            gate.0,
+            &dgate,
+            Contribution::written(&mut *sum),
+        )?;
+        self.linear_back(batch, dtype, up.1, up.0, &dup, Contribution::added(sum))?;
+        if let Some(whole) = whole {
+            self.add_gradient(batch, &whole, dx.out)?;
+        }
+        Ok(())
+    }
+}

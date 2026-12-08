@@ -90,5 +90,13 @@ required-features = ["attn", "ffn", "moe", "quant-mlx", "ssm"]
 name = "layers"
 required-features = ["ffn", "residual"]
 
+[[test]]
+name = "backward"
+required-features = ["ffn", "residual"]
+
+[[test]]
+name = "backward_attn"
+required-features = ["attn"]
+
 [lints]
 workspace = true

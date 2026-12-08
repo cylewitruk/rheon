@@ -2,17 +2,19 @@
 
 use std::ops::Range;
 
-use rheon_core::{Error, Result};
+use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers_attn::{
-    Attend, AttendParams, AttendPicked, Combining, KeyedRows, Rotate, RotateParams, ScoreStep,
-    Sources, Span, UNPICKED, check_attend, check_attend_picked, check_rotate,
+    Attend, AttendBack, AttendGradients, AttendParams, AttendPicked, Combining, KeyedRows, Rotate,
+    RotateBack, RotateParams, ScoreStep, Sources, Span, UNPICKED, check_attend, check_attend_back,
+    check_attend_picked, check_rotate,
 };
-use rheon_layers_base::Unary;
+use rheon_layers_base::{Contribution, Unary};
 
 use crate::{
     Backend, Batch, Buffer, Command,
     attn::{self, Segment},
-    element::Element,
+    back::{Out, slope},
+    element::{Element, decode},
     math::{dot, unary},
 };
 
@@ -25,6 +27,13 @@ pub enum Op {
         x: Buffer,
         out: Buffer,
     },
+    RotateBack {
+        params: RotateParams,
+        frequencies: Buffer,
+        spans: Vec<Span>,
+        dy: Buffer,
+        dx: Out,
+    },
     Attend {
         t: Element,
         params: AttendParams,
@@ -35,7 +44,10 @@ pub enum Op {
         /// What each row reads, if another op wrote it: `u32` places, so many a row; else each sequence's `reads`.
         picks: Option<(Buffer, usize)>,
         out: Buffer,
+        /// Where each row's and head's normalization goes, if anywhere.
+        norms: Option<Buffer>,
     },
+    AttendBack(Box<Back>),
 }
 
 pub enum Step {
@@ -58,6 +70,7 @@ pub struct Keyed {
 }
 
 impl Op {
+    #[expect(clippy::too_many_lines, reason = "one arm per command")]
     pub fn run(self) -> Result<()> {
         match self {
             Self::Rotate {
@@ -68,17 +81,22 @@ impl Op {
                 x,
                 out,
             } => {
-                let frequencies = frequencies.to_f32s();
-                let places = (spans.iter())
-                    .flat_map(|s| (0..s.rows).map(move |j| s.start + params.stride * j));
-                let values = t.read(&x);
-                let values: Vec<f32> = values
-                    .chunks_exact(params.heads * params.dim)
-                    .zip(places)
-                    .flat_map(|(row, place)| rotated(row, (params.dim, &frequencies), place))
-                    .collect();
+                let values = turned(&params, &frequencies, &spans, &t.read(&x), 1.0);
                 t.write(&out, &values)
             }
+            Self::RotateBack {
+                params,
+                frequencies,
+                spans,
+                dy,
+                dx,
+            } => dx.put(turned(
+                &params,
+                &frequencies,
+                &spans,
+                &Element::F32.read(&dy),
+                -1.0,
+            )),
             Self::Attend {
                 t,
                 params,
@@ -88,16 +106,9 @@ impl Op {
                 sequences,
                 picks,
                 out,
+                norms,
             } => {
-                let steps: Vec<_> = steps
-                    .iter()
-                    .map(|step| match step {
-                        Step::Each(op) => Loaded::Each(*op),
-                        Step::Offset(buffer) => Loaded::Offset(buffer.to_f32s()),
-                        Step::Distance(buffer) => Loaded::Distance(buffer.to_f32s()),
-                    })
-                    .collect();
-                let combining = (steps, sink.map(|sink| sink.to_f32s()));
+                let combining = loaded(&steps, sink.as_ref());
                 let queries = t.read(&queries);
                 let mut rows = queries.chunks_exact(params.heads * params.key);
                 let widths = (
@@ -123,6 +134,7 @@ impl Op {
                     })
                     .transpose()?;
                 let mut values = Vec::new();
+                let mut normalized = norms.is_some().then(Vec::new);
                 for (i, s) in sequences.iter().enumerate() {
                     let Some(picked) = &picked else {
                         // Every key and value, once for all rows.
@@ -140,6 +152,7 @@ impl Op {
                                 row,
                                 (&keys, &held, place),
                                 &places,
+                                normalized.as_mut(),
                             ));
                         }
                         continue;
@@ -156,18 +169,125 @@ impl Op {
                             row,
                             (&keys, &held, place),
                             &places,
+                            normalized.as_mut(),
                         ));
                     }
                 }
+                if let (Some(norms), Some(normalized)) = (norms, normalized) {
+                    let bytes: Vec<u8> = normalized.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    norms.overwrite(&bytes)?;
+                }
                 t.write(&out, &values)
             }
+            Self::AttendBack(back) => back.run(),
         }
     }
 }
 
-/// The heads of a row at `place`, rotated.
-/// Each head of `row`, `dim` wide, with its first channels turned by `frequencies`, one per pair.
-fn rotated(row: &[f32], (dim, frequencies): (usize, &[f32]), place: usize) -> Vec<f32> {
+/// A read's backward.
+pub struct Back {
+    t: Element,
+    params: AttendParams,
+    steps: Vec<Step>,
+    sink: Option<Buffer>,
+    queries: Buffer,
+    norms: Buffer,
+    sequences: Vec<Keyed>,
+    dy: Buffer,
+    dqueries: Option<Out>,
+    /// Of each sequence's keys and values.
+    keyed: Vec<[Option<Out>; 2]>,
+}
+
+impl Back {
+    fn run(self) -> Result<()> {
+        let Self {
+            t,
+            params,
+            steps,
+            sink,
+            queries,
+            norms,
+            sequences,
+            dy,
+            dqueries,
+            keyed,
+        } = self;
+        let combining = loaded(&steps, sink.as_ref());
+        let (queries, dy) = (t.read(&queries), Element::F32.read(&dy));
+        let norms = decode(&norms.lock(), f64::from_le_bytes);
+        let mut rows = queries
+            .chunks_exact(params.heads * params.key)
+            .zip(dy.chunks_exact(params.heads * params.value))
+            .zip(norms.chunks_exact(2 * params.heads));
+        let widths = (
+            params.key_heads * params.key,
+            params.key_heads * params.value,
+        );
+        let mut dq = dqueries.as_ref().map(|_| Vec::with_capacity(queries.len()));
+        for (s, [dkeys, dvalues]) in sequences.iter().zip(keyed) {
+            let keys = attn::read(t, &s.keys, widths.0);
+            // Values are read only for the scores' gradients.
+            let scored = dqueries.is_some() || dkeys.is_some();
+            let held = if scored {
+                attn::read(t, &s.values, widths.1)
+            } else {
+                Vec::new()
+            };
+            let mut sums = (
+                dkeys.as_ref().map(|_| vec![0.0_f64; keys.len()]),
+                dvalues.as_ref().map(|_| vec![0.0_f64; s.held * widths.1]),
+            );
+            for ((reads, ((row, dy), norms)), place) in
+                s.reads.iter().zip(rows.by_ref()).zip(s.start..)
+            {
+                let places = reads.iter().cloned().flatten().map(|at| (at, s.first + at));
+                attended_back(
+                    &params,
+                    &combining,
+                    ([row, dy], norms),
+                    (&keys, &held, place),
+                    &places,
+                    [dq.as_mut(), sums.0.as_mut(), sums.1.as_mut()],
+                );
+            }
+            #[expect(clippy::cast_possible_truncation, reason = "rounded once")]
+            let narrow = |sums: Vec<f64>| sums.into_iter().map(|v| v as f32).collect();
+            for (out, sums) in [(dkeys, sums.0), (dvalues, sums.1)] {
+                if let (Some(out), Some(sums)) = (out, sums) {
+                    out.put(narrow(sums))?;
+                }
+            }
+        }
+        match (dqueries, dq) {
+            #[expect(clippy::cast_possible_truncation, reason = "rounded once")]
+            (Some(out), Some(dq)) => out.put(dq.into_iter().map(|v| v as f32).collect()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The rows of `values` of a rotation's `spans`, each turned by `frequencies` (a buffer of them) at its place, the opposite way for a
+/// `sign` of `-1`.
+fn turned(
+    params: &RotateParams,
+    frequencies: &Buffer,
+    spans: &[Span],
+    values: &[f32],
+    sign: f32,
+) -> Vec<f32> {
+    let frequencies = frequencies.to_f32s();
+    let places = (spans.iter()).flat_map(|s| (0..s.rows).map(move |j| s.start + params.stride * j));
+    values
+        .chunks_exact(params.heads * params.dim)
+        .zip(places)
+        .flat_map(|(row, place)| rotated(row, (params.dim, &frequencies), place, sign))
+        .collect()
+}
+
+/// Each head of `row`, `dim` wide, with its first channels turned by `frequencies`, one per pair, at `place`; the opposite way for a
+/// `sign` of `-1`.
+fn rotated(row: &[f32], (dim, frequencies): (usize, &[f32]), place: usize, sign: f32) -> Vec<f32> {
     let half = frequencies.len();
     let turns: Vec<(f32, f32)> = frequencies
         .iter()
@@ -176,7 +296,7 @@ fn rotated(row: &[f32], (dim, frequencies): (usize, &[f32]), place: usize) -> Ve
             let angle = f64::from(place as f32 * f);
             // Closer than `f32`'s own.
             #[expect(clippy::cast_possible_truncation, reason = "rounded")]
-            let turn = (angle.sin() as f32, angle.cos() as f32);
+            let turn = (sign * angle.sin() as f32, angle.cos() as f32);
             turn
         })
         .collect();
@@ -190,6 +310,16 @@ fn rotated(row: &[f32], (dim, frequencies): (usize, &[f32]), place: usize) -> Ve
         out.extend_from_slice(rest);
     }
     out
+}
+
+/// `steps` and `sink`, with their values.
+fn loaded(steps: &[Step], sink: Option<&Buffer>) -> (Vec<Loaded>, Option<Vec<f32>>) {
+    let steps = steps.iter().map(|step| match step {
+        Step::Each(op) => Loaded::Each(*op),
+        Step::Offset(buffer) => Loaded::Offset(buffer.to_f32s()),
+        Step::Distance(buffer) => Loaded::Distance(buffer.to_f32s()),
+    });
+    (steps.collect(), sink.map(Buffer::to_f32s))
 }
 
 /// A step with its values, one per head.
@@ -211,7 +341,7 @@ impl Loaded {
 }
 
 /// What the heads of the row at `place` read: the keys and values that `places` gives, each one's index in `keys` and `values`, and its
-/// place.
+/// place. Adds each head's normalization to `norms`, if given: its largest score and its sum.
 fn attended(
     t: Element,
     p: &AttendParams,
@@ -219,6 +349,7 @@ fn attended(
     row: &[f32],
     (keys, values, place): (&[f32], &[f32], usize),
     places: &(impl Iterator<Item = (usize, usize)> + Clone),
+    mut norms: Option<&mut Vec<f64>>,
 ) -> Vec<f32> {
     let shared = p.heads / p.key_heads;
     let of = |width: usize, at: usize, head: usize| {
@@ -237,7 +368,10 @@ fn attended(
                     .fold(score, |score, step| step.of(score, head, distance))
             })
             .collect();
-        let weights = softmax(&scores, sinks.as_ref().map(|sinks| sinks[head]));
+        let (weights, top, total) = softmax(&scores, sinks.as_ref().map(|sinks| sinks[head]));
+        if let Some(norms) = norms.as_mut() {
+            norms.extend([f64::from(top), total]);
+        }
         let mut sums = vec![0.0_f64; p.value];
         for ((at, _), weight) in places.clone().zip(&weights) {
             for (sum, v) in sums.iter_mut().zip(&values[of(p.value, at, head)]) {
@@ -256,14 +390,106 @@ fn distance(row: usize, key: usize) -> f32 {
     if key > row { -far } else { far }
 }
 
-/// The softmax of `scores` and `sink`, without the sink's. Its sum is `f64`, as one large term would swallow small ones.
-fn softmax(scores: &[f32], sink: Option<f32>) -> Vec<f64> {
+/// The softmax of `scores` and `sink`, without the sink's, and its largest score and sum. Its sum is `f64`, as one large term would
+/// swallow small ones.
+fn softmax(scores: &[f32], sink: Option<f32>) -> (Vec<f64>, f32, f64) {
     let all = || scores.iter().copied().chain(sink);
     let top = all().fold(f32::NEG_INFINITY, f32::max);
     let terms: Vec<f64> = all().map(|v| f64::from((v - top).exp())).collect();
     let total: f64 = terms.iter().sum();
     let own = terms.iter().take(scores.len());
-    own.map(|term| term / total).collect()
+    (own.map(|term| term / total).collect(), top, total)
+}
+
+/// The gradients of what the row at `place` read, `[row, dy]`: its queries and its output's gradient, from its heads'
+/// normalizations, `norms`, as [`attended`] adds them. Adds its query's gradient to `dquery`, and those of the keys and values it reads
+/// (`places`, as for [`attended`]) to `dkeys` and `dvalues`, laid out as `keys` and `values` are, each where asked for. Each weight is
+/// made again from its score and the row's normalization, and isn't kept: the scores' gradients take a scan for the weights' gradients'
+/// mean and one for themselves; the values' alone take one. In `f64`, in the order of the reads.
+fn attended_back(
+    p: &AttendParams,
+    (steps, _): &(Vec<Loaded>, Option<Vec<f32>>),
+    ([row, dy], norms): ([&[f32]; 2], &[f64]),
+    (keys, values, place): (&[f32], &[f32], usize),
+    places: &(impl Iterator<Item = (usize, usize)> + Clone),
+    [mut dquery, mut dkeys, mut dvalues]: [Option<&mut Vec<f64>>; 3],
+) {
+    let shared = p.heads / p.key_heads;
+    let of = |width: usize, at: usize, head: usize| {
+        let at = (at * p.key_heads + head / shared) * width;
+        at..at + width
+    };
+    let scored = dquery.is_some() || dkeys.is_some();
+    // The steps' slopes at a score, reused.
+    let mut slopes = Vec::with_capacity(if scored { steps.len() } else { 0 });
+    for (head, query) in row.chunks_exact(p.key).enumerate() {
+        #[expect(clippy::cast_possible_truncation, reason = "an f32, kept wider")]
+        let (top, total) = (norms[2 * head] as f32, norms[2 * head + 1]);
+        let dy = &dy[head * p.value..][..p.value];
+        // A read's weight, and each step's slope at the score it was given (none where it stops the gradient).
+        let made = |(at, key): (usize, usize), mut slopes: Option<&mut Vec<Option<f32>>>| {
+            let distance = distance(place, key);
+            let mut score = p.scale * dot(query, &keys[of(p.key, at, head)]);
+            if let Some(slopes) = slopes.as_deref_mut() {
+                slopes.clear();
+            }
+            for step in steps {
+                if let (Loaded::Each(op), Some(slopes)) = (step, slopes.as_deref_mut()) {
+                    slopes.push(slope(Element::F32, *op, score));
+                }
+                score = step.of(score, head, distance);
+            }
+            f64::from((score - top).exp()) / total
+        };
+        let dweight = |at: usize| -> f64 {
+            let value = values[of(p.value, at, head)].iter();
+            value
+                .zip(dy)
+                .map(|(v, d)| f64::from(*v) * f64::from(*d))
+                .sum()
+        };
+        let mean: f64 = if scored {
+            let weighed = places
+                .clone()
+                .map(|(at, key)| made((at, key), None) * dweight(at));
+            weighed.sum()
+        } else {
+            0.0
+        };
+        let mut dhead = dquery.is_some().then(|| vec![0.0_f64; p.key]);
+        for (at, key) in places.clone() {
+            let weight = made((at, key), scored.then_some(&mut slopes));
+            if let Some(dvalues) = dvalues.as_deref_mut() {
+                for (v, d) in dvalues[of(p.value, at, head)].iter_mut().zip(dy) {
+                    *v += weight * f64::from(*d);
+                }
+            }
+            if !scored {
+                continue;
+            }
+            // The score's gradient, back through the steps in reverse; none where one stops it.
+            let mut back = slopes.iter().rev();
+            let start = weight * (dweight(at) - mean);
+            let Some(dscore) = back.try_fold(start, |g, slope| slope.map(|s| g * f64::from(s)))
+            else {
+                continue;
+            };
+            let dscore = dscore * f64::from(p.scale);
+            if let Some(dhead) = dhead.as_mut() {
+                for (q, k) in dhead.iter_mut().zip(&keys[of(p.key, at, head)]) {
+                    *q += dscore * f64::from(*k);
+                }
+            }
+            if let Some(dkeys) = dkeys.as_deref_mut() {
+                for (k, q) in dkeys[of(p.key, at, head)].iter_mut().zip(query) {
+                    *k += dscore * f64::from(*q);
+                }
+            }
+        }
+        if let (Some(dquery), Some(dhead)) = (dquery.as_deref_mut(), dhead) {
+            dquery.extend(dhead);
+        }
+    }
 }
 
 impl Rotate for Backend {
@@ -313,6 +539,112 @@ impl<S: Sources> Attend<S> for Backend {
             sequences: keyed(sequences, |rows| reads.by_ref().take(rows).collect()),
             picks: None,
             out: out.alias(),
+            norms: None,
+        }));
+        Ok(())
+    }
+}
+
+impl<S: Sources> AttendBack<S> for Backend {
+    /// Each head's largest score and sum, two `f64`s: the sum is kept as the forward summed.
+    fn norms(&self, params: &AttendParams, rows: usize) -> TensorDesc {
+        TensorDesc::new(DType::U8, [rows, params.heads, 16])
+    }
+
+    fn attend_normalized(
+        &self,
+        batch: &mut Batch,
+        params: &AttendParams,
+        sources: &S::Params,
+        combining: &Combining<'_, Self>,
+        queries: &Buffer,
+        sequences: &[KeyedRows<'_, Self>],
+        out: &mut Buffer,
+        norms: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(params.dtype)?;
+        let reads = check_attend::<S, Self>(params, sources, combining, queries, sequences, out)?;
+        let rows = t.rows(queries, params.heads * params.key)?;
+        AttendBack::<S>::norms(self, params, rows).check_bytes(norms.byte_len())?;
+        let mut reads = reads.into_iter();
+        batch.run(Command::Attend(Op::Attend {
+            t,
+            params: *params,
+            steps: steps(combining),
+            sink: combining.sink.map(Buffer::alias),
+            queries: queries.alias(),
+            sequences: keyed(sequences, |rows| reads.by_ref().take(rows).collect()),
+            picks: None,
+            out: out.alias(),
+            norms: Some(norms.alias()),
+        }));
+        Ok(())
+    }
+
+    fn attend_back(
+        &self,
+        batch: &mut Batch,
+        params: &AttendParams,
+        sources: &S::Params,
+        combining: &Combining<'_, Self>,
+        [queries, norms]: [&Buffer; 2],
+        sequences: &[KeyedRows<'_, Self>],
+        dy: &Buffer,
+        gradients: AttendGradients<'_, Self>,
+    ) -> Result<()> {
+        let t = Element::new(params.dtype)?;
+        let saved = [queries, norms];
+        let layout = |rows| AttendBack::<S>::norms(self, params, rows);
+        let reads = check_attend_back::<S, Self>(
+            params, sources, combining, saved, sequences, dy, &gradients, layout,
+        )?;
+        let mut reads = reads.into_iter();
+        let keyed_gradients = gradients.sequences.iter();
+        batch.run(Command::Attend(Op::AttendBack(Box::new(Back {
+            t,
+            params: *params,
+            steps: steps(combining),
+            sink: combining.sink.map(Buffer::alias),
+            queries: queries.alias(),
+            norms: norms.alias(),
+            sequences: keyed(sequences, |rows| reads.by_ref().take(rows).collect()),
+            dy: dy.alias(),
+            dqueries: gradients.queries.as_ref().map(Out::new),
+            keyed: keyed_gradients
+                .map(|g| {
+                    [
+                        g.keys.as_ref().map(Out::new),
+                        g.values.as_ref().map(Out::new),
+                    ]
+                })
+                .collect(),
+        }))));
+        Ok(())
+    }
+}
+
+impl RotateBack for Backend {
+    fn rotate_back(
+        &self,
+        batch: &mut Batch,
+        params: &RotateParams,
+        frequencies: &Buffer,
+        spans: &[Span],
+        dy: &Buffer,
+        dx: Contribution<'_, Self>,
+    ) -> Result<()> {
+        // Gradients are `f32`, whatever the rows were.
+        let gradients = RotateParams {
+            dtype: DType::F32,
+            ..*params
+        };
+        check_rotate::<Self>(&gradients, frequencies, spans, dy, dx.out)?;
+        batch.run(Command::Attend(Op::RotateBack {
+            params: *params,
+            frequencies: frequencies.alias(),
+            spans: spans.to_vec(),
+            dy: dy.alias(),
+            dx: Out::new(&dx),
         }));
         Ok(())
     }
@@ -340,6 +672,7 @@ impl AttendPicked for Backend {
             sequences: keyed(sequences, |_| Vec::new()),
             picks: Some((picks.alias(), width)),
             out: out.alias(),
+            norms: None,
         }));
         Ok(())
     }

@@ -114,8 +114,19 @@ impl Matrix {
         arithmetic: WeightArithmetic,
         x: &[f32],
     ) -> Vec<f32> {
+        let out = self.transposed_sums(arithmetic, x);
+        out.into_iter().map(|v| t.round(v)).collect()
+    }
+
+    /// `x · matrix`, not rounded, with the weights a product with `arithmetic` uses: each output sums its column over the rows, in
+    /// order, in `f32`. With [`Rounded`](WeightArithmetic::Rounded) weights, `x` may hold values its type can't.
+    ///
+    /// # Panics
+    ///
+    /// If `x` isn't as wide as the matrix is tall, or the matrix can't use those weights.
+    pub fn transposed_sums(&self, arithmetic: WeightArithmetic, x: &[f32]) -> Vec<f32> {
         assert_eq!(x.len(), self.rows, "checked when encoded");
-        let out = match (&self.values, arithmetic) {
+        match (&self.values, arithmetic) {
             (Values::Dense(values), _) => {
                 let mut out = vec![0.0_f32; self.cols];
                 for (x, row) in x.iter().zip(values.chunks_exact(self.cols)) {
@@ -131,10 +142,14 @@ impl Matrix {
             }
             #[cfg(feature = "quant-mlx")]
             (Values::Affine(weight), WeightArithmetic::Rounded) => weight
-                .vecmat_rounded(&narrow(x))
+                .vecmat_rounded_weights(x)
                 .expect("checked when encoded"),
-        };
-        out.into_iter().map(|v| t.round(v)).collect()
+        }
+    }
+
+    /// Inputs.
+    pub const fn cols(&self) -> usize {
+        self.cols
     }
 
     /// Row `row`, as an embedding. Fails if there is none.

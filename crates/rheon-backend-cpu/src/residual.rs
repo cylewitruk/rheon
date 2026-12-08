@@ -1,15 +1,18 @@
 //! Residuals.
 
-use rheon_core::{DeviceBuffer as _, Error, Result, ir::Mix};
-use rheon_layers_base::{Add as _, NormParams, RmsNormOnce as _};
+use rheon_core::{DType, DeviceBuffer as _, Error, Result, TensorDesc, ir::Mix};
+use rheon_layers_base::{
+    Add as _, Contribution, NormParams, RmsNormOnce as _, RmsNormOnceBack as _,
+};
 use rheon_layers_residual::{
     ExactResidual, GatedParams, GatedStreams, GatedWeights, HyperConnections, HyperParams,
-    HyperWeights, NormRounding, Plain, PlainParams, PlainWeights, Residual, Streams, check_enter,
-    check_exit, check_gated, check_merge, check_start,
+    HyperWeights, NormRounding, Plain, PlainParams, PlainWeights, Residual, ResidualBack, Streams,
+    check_enter, check_exit, check_gated, check_merge, check_start,
 };
 
 use crate::{
     Backend, Batch, Buffer, Command,
+    back::contribute,
     element::Element,
     math::{dot, inverse_rms, rms_norm, sigmoid, silu, softmax},
 };
@@ -373,9 +376,7 @@ impl Residual<Plain> for Backend {
         mix: &Mix<Self>,
         next: &mut Buffer,
     ) -> Result<()> {
-        let Mix::Unit = mix else {
-            return Err(Error::Shape("a plain residual has no mix".into()));
-        };
+        unit(mix)?;
         check_start(params, output, streams)?;
         self.add(batch, params.dtype, streams, output, next)
     }
@@ -411,6 +412,87 @@ impl Residual<Plain> for Backend {
 
 /// Every row is computed on its own, in a fixed order.
 impl ExactResidual<Plain> for Backend {}
+
+/// Fails unless `mix` is a plain residual's, which is nothing.
+fn unit(mix: &Mix<Backend>) -> Result<()> {
+    match mix {
+        Mix::Unit => Ok(()),
+        Mix::Buffers(_) => Err(Error::Shape("a plain residual has no mix".into())),
+    }
+}
+
+impl ResidualBack<Plain> for Backend {
+    fn start_back(
+        &self,
+        batch: &mut Batch,
+        params: &PlainParams,
+        dstreams: &Buffer,
+        dx: Contribution<'_, Self>,
+    ) -> Result<()> {
+        // One stream: its gradient is the row's.
+        TensorDesc::count_rows(DType::F32, params.hidden, dstreams.byte_len())?;
+        contribute(batch, dstreams, &dx)
+    }
+
+    fn enter_back(
+        &self,
+        batch: &mut Batch,
+        params: &PlainParams,
+        weights: &PlainWeights<Self>,
+        streams: &Buffer,
+        dinput: Option<&Buffer>,
+        dmix: Option<&Mix<Self>>,
+        dstreams: Contribution<'_, Self>,
+    ) -> Result<()> {
+        dmix.map_or(Ok(()), unit)?;
+        if let Some(dinput) = dinput {
+            return self.merge_back(batch, params, &weights.norm, streams, dinput, dstreams);
+        }
+        // Nothing reached its input: a zero, which adds nothing.
+        if dstreams.add {
+            return Ok(());
+        }
+        let rows = params.stream_rows(streams)?;
+        batch.write_f32s(dstreams.out, vec![0.0; rows * params.hidden])
+    }
+
+    fn exit_back(
+        &self,
+        batch: &mut Batch,
+        params: &PlainParams,
+        _: [Option<&Buffer>; 2],
+        mix: &Mix<Self>,
+        dnext: &Buffer,
+        gradients: [Option<Contribution<'_, Self>>; 2],
+    ) -> Result<Mix<Self>> {
+        unit(mix)?;
+        TensorDesc::count_rows(DType::F32, params.hidden, dnext.byte_len())?;
+        // The next streams are the sum of both.
+        for gradient in gradients.iter().flatten() {
+            contribute(batch, dnext, gradient)?;
+        }
+        Ok(Mix::Unit)
+    }
+
+    /// Either rounding's backward is the norm's, which passes rounding through.
+    fn merge_back(
+        &self,
+        batch: &mut Batch,
+        params: &PlainParams,
+        norm: &Buffer,
+        streams: &Buffer,
+        dout: &Buffer,
+        dstreams: Contribution<'_, Self>,
+    ) -> Result<()> {
+        let norms = NormParams {
+            dtype: params.dtype,
+            width: params.hidden,
+            eps: params.norm_eps,
+        };
+        TensorDesc::new(DType::F32, [params.hidden]).check_bytes(norm.byte_len())?;
+        self.rms_norm_once_back(batch, &norms, Some(norm), streams, dout, dstreams)
+    }
+}
 
 impl Residual<GatedStreams> for Backend {
     fn start(
