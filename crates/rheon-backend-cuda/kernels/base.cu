@@ -355,3 +355,40 @@ extern "C" __global__ void decide(const u32* picks, const u32* tokens, u64 rows,
 
 ADD_ROW_AT(f32)
 ADD_ROW_AT(bf16)
+
+// A low-rank term's first product, `h[row][r] = Σ_i a[r][i] · x[row][i]`, over the inputs in order, in f32, as the CPU sums: a thread
+// for each `r` of each row.
+#define LOW_RANK_DOWN(T)                                                                                                          \
+    extern "C" __global__ void low_rank_down_##T(const void* x, const float* a, float* h, u64 rows, u64 inputs, u64 rank) {       \
+        u64 at = index();                                                                                                         \
+        if (at >= rows * rank) return;                                                                                            \
+        u64 row = at / rank, r = at % rank;                                                                                       \
+        float sum = -0.0f;                                                                                                        \
+        for (u64 i = 0; i < inputs; i++) sum += a[r * inputs + i] * load_##T(x, row * inputs + i);                                \
+        h[at] = sum;                                                                                                              \
+    }
+
+LOW_RANK_DOWN(f32)
+LOW_RANK_DOWN(bf16)
+
+// Its second, `t[row][o] = (Σ_r b[o][r] · h[row][r]) · scale`, over the rank in order, in f32: a thread for each output of each row.
+extern "C" __global__ void low_rank_up(const float* h, const float* b, float* t, u64 rows, u64 rank, u64 outputs, float scale) {
+    u64 at = index();
+    if (at >= rows * outputs) return;
+    u64 row = at / outputs, o = at % outputs;
+    float sum = -0.0f;
+    for (u64 r = 0; r < rank; r++) sum += b[o * rank + r] * h[row * rank + r];
+    t[at] = sum * scale;
+}
+
+// A term added to a product's output, `T(out + term)`, a zero of the term added as -0.0, which leaves every value's bits but a NaN's.
+#define ADD_TERM(T)                                                                                                               \
+    extern "C" __global__ void add_term_##T(const float* term, void* out, u64 n) {                                                \
+        u64 at = index();                                                                                                         \
+        if (at >= n) return;                                                                                                      \
+        float added = term[at] == 0.0f ? -0.0f : term[at];                                                                        \
+        store_##T(out, at, load_##T(out, at) + added);                                                                            \
+    }
+
+ADD_TERM(f32)
+ADD_TERM(bf16)

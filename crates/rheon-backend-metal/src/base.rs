@@ -796,7 +796,6 @@ fn record(backend: &Backend, batch: &mut Batch, dispatch: Dispatch) {
 /// # Safety
 ///
 /// As for [`launch`].
-#[cfg(any(feature = "moe", feature = "attn", feature = "residual"))]
 pub unsafe fn values(
     backend: &Backend,
     batch: &mut Batch,

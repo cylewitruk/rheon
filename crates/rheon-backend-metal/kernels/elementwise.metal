@@ -415,3 +415,55 @@ template <typename T>
     out[first + i] = static_cast<T>(gate * float(value[size_t(at.y) * hidden + i]));
   }
 }
+
+// A low-rank term's first product, `h[row][r] = Σ_i a[r][i] · x[row][i]`, over the inputs in order, in f32: a thread for each `r`
+// (x) of each row (y).
+template <typename T>
+[[kernel]] void low_rank_down(
+    const device T* x [[buffer(0)]],
+    const device float* a [[buffer(1)]],
+    device float* h [[buffer(2)]],
+    const constant int& inputs [[buffer(3)]],
+    const constant int& rank [[buffer(4)]],
+    uint2 at [[thread_position_in_grid]]) {
+  const device T* row = x + size_t(at.y) * uint(inputs);
+  const device float* factor = a + size_t(at.x) * uint(inputs);
+  float sum = -0.0f;
+  for (int i = 0; i < inputs; i++) {
+    sum += factor[i] * float(row[i]);
+  }
+  h[size_t(at.y) * uint(rank) + at.x] = sum;
+}
+
+// Its second, `t[row][o] = (Σ_r b[o][r] · h[row][r]) · scale`, over the rank in order, in `F`, f32: a thread for each output (x) of
+// each row (y).
+template <typename F>
+[[kernel]] void low_rank_up(
+    const device F* h [[buffer(0)]],
+    const device F* b [[buffer(1)]],
+    device F* t [[buffer(2)]],
+    const constant int& rank [[buffer(3)]],
+    const constant int& outputs [[buffer(4)]],
+    const constant F& scale [[buffer(5)]],
+    uint2 at [[thread_position_in_grid]]) {
+  const device F* low = h + size_t(at.y) * uint(rank);
+  const device F* factor = b + size_t(at.x) * uint(rank);
+  F sum = -0.0f;
+  for (int r = 0; r < rank; r++) {
+    sum += factor[r] * low[r];
+  }
+  t[size_t(at.y) * uint(outputs) + at.x] = sum * scale;
+}
+
+// A term added to a product's output, `T(out + term)`. A zero term, known by its bits, leaves the value as it is, as adding -0.0 does,
+// subnormals included where the device flushes them.
+template <typename T>
+[[kernel]] void add_term(
+    const device float* term [[buffer(0)]],
+    device T* out [[buffer(1)]],
+    uint at [[thread_position_in_grid]]) {
+  const float added = term[at];
+  if ((as_type<uint>(added) & 0x7FFFFFFFu) != 0) {
+    out[at] = static_cast<T>(float(out[at]) + added);
+  }
+}
