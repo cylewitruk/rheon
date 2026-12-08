@@ -19,9 +19,9 @@ pub use delta::{GatedDelta, GatedDeltaLayer};
 pub use indexed::{Indexed, IndexedParams, IndexedTerms, IndexedWeights};
 pub use keys::{
     GatedGrouped, GatedGroupedTerms, GatedGroupedWeights, Grouped, GroupedTerms, GroupedWeights,
-    Keys, KeysCx,
+    Keys, KeysCx, KeysSlots,
 };
-pub use reading::Reading;
+pub use reading::{Reading, ReadingSlots};
 pub use rheon_states::{Either, Or};
 
 use std::{fmt, marker::PhantomData};
@@ -30,7 +30,7 @@ use rheon_core::{
     Backend, Error, QuantFormat, Result,
     ir::{Effect, StepShape},
 };
-use rheon_layers_base::Term;
+use rheon_layers_base::{SlotVisit, Term};
 use rheon_states::{Held, State};
 
 /// What reads the past, with weights in format `Q`.
@@ -215,6 +215,80 @@ where
 
 /// The terms of a layer of one of two kinds, `A` or `C`.
 type ArmTerms<B, Q, A, C, R> = Or<<A as Mixer<B, Q>>::Terms<R>, <C as Mixer<B, Q>>::Terms<R>>;
+
+/// A [`Mixer`] that names its terms' slots, for term files.
+pub trait MixerSlots<B: Backend, Q: QuantFormat>: Mixer<B, Q> {
+    /// Visits each of `terms`' slots that a layer of `params` and `weights`, using its state as `effect` says, runs a product for, by
+    /// name.
+    fn slots<R: Send + Sync>(
+        layer: (&Self::Params, &Self::Weights),
+        terms: &mut Self::Terms<R>,
+        effect: Effect,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()>;
+}
+
+impl<B, Q, A, C> MixerSlots<B, Q> for Either<A, C>
+where
+    B: Backend,
+    Q: QuantFormat,
+    A: MixerSlots<B, Q>,
+    C: MixerSlots<B, Q>,
+{
+    /// The loaded arm's, without a segment of their own.
+    fn slots<R: Send + Sync>(
+        (params, weights): (&Self::Params, &Self::Weights),
+        terms: &mut Self::Terms<R>,
+        effect: Effect,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        either_slots::<B, Q, A, C, R>(params, weights, terms, effect, visit)
+    }
+}
+
+impl<B, Q, A, C> MixerSlots<B, Q> for Same<A, C>
+where
+    B: Backend,
+    Q: QuantFormat,
+    A: MixerSlots<B, Q>,
+    C: MixerSlots<B, Q, State = A::State>,
+{
+    /// The loaded arm's, without a segment of their own.
+    fn slots<R: Send + Sync>(
+        (params, weights): (&Self::Params, &Self::Weights),
+        terms: &mut Self::Terms<R>,
+        effect: Effect,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        either_slots::<B, Q, A, C, R>(params, weights, terms, effect, visit)
+    }
+}
+
+/// The slots of the arm that `params` and `weights` are of: those of `terms`, made that arm's if they are of none.
+fn either_slots<B, Q, A, C, R>(
+    params: &Or<A::Params, C::Params>,
+    weights: &Or<A::Weights, C::Weights>,
+    terms: &mut Option<ArmTerms<B, Q, A, C, R>>,
+    effect: Effect,
+    visit: &mut impl SlotVisit<R>,
+) -> Result<()>
+where
+    B: Backend,
+    Q: QuantFormat,
+    A: MixerSlots<B, Q>,
+    C: MixerSlots<B, Q>,
+    R: Send + Sync,
+{
+    let terms = terms.get_or_insert_with(|| match weights {
+        Or::First(_) => Or::First(A::Terms::default()),
+        Or::Second(_) => Or::Second(C::Terms::default()),
+    });
+    match (params, weights, terms) {
+        (Or::First(p), Or::First(w), Or::First(t)) => A::slots((p, w), t, effect, visit),
+        (Or::Second(p), Or::Second(w), Or::Second(t)) => C::slots((p, w), t, effect, visit),
+        _ => Err(mixed()),
+    }
+}
 
 /// Terms of two kinds of layers, borrowed.
 fn borrow_either<B, Q, A, C, R>(

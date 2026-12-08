@@ -4,7 +4,7 @@ use std::{fmt, num::NonZeroUsize};
 
 use rheon_core::{Backend, QuantFormat, Result, ir::Effect};
 use rheon_layers_attn::{Attend, AttendParams, Combining, Sources};
-use rheon_layers_base::Term;
+use rheon_layers_base::{SlotVisit, Term};
 use rheon_states::{Held, State};
 
 use crate::{Keys, KeysCx};
@@ -127,5 +127,27 @@ where
         let backend = cx.backend;
         backend.attend(batch, cx.params, params, combining, &queries, &keyed, out)?;
         Ok(carried)
+    }
+}
+
+/// A [`Reading`] that names its terms' slots, for term files.
+pub trait ReadingSlots<B: Backend, Q: QuantFormat>: Reading<B, Q> {
+    /// Visits each of `terms`' slots that a layer of `weights` has, by name.
+    fn slots<R: Send + Sync>(
+        weights: &Self::Weights,
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()>;
+}
+
+/// None.
+impl<B, Q, S> ReadingSlots<B, Q> for S
+where
+    B: Attend<S>,
+    Q: QuantFormat,
+    S: Sources,
+{
+    fn slots<R: Send + Sync>((): &(), (): &mut (), _: &mut impl SlotVisit<R>) -> Result<()> {
+        Ok(())
     }
 }

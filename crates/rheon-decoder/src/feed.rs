@@ -5,10 +5,10 @@ use rheon_core::{
     WeightArithmetic,
 };
 use rheon_layers_base::{
-    BiasedLinear, Elementwise, Linear, Product, Term, TermSlot, Unary, borrow_slot, check_slot,
-    product_with,
+    BiasedLinear, Elementwise, Linear, Product, SlotVisit, Term, TermSlot, Unary, borrow_slot,
+    check_slot, product_with, within,
 };
-use rheon_layers_ffn::{FeedForward, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{FeedForward, SwigluParams, SwigluWeights, swiglu_slots};
 
 /// What a layer does beside reading the past, with weights in format `Q`. Rows don't depend on each other.
 #[diagnostic::on_unimplemented(
@@ -214,5 +214,48 @@ where
         )?;
         backend.unary(batch, t, Unary::Sigmoid, &gate, &mut scales)?;
         backend.scale_rows(batch, t, hidden, &scales, &feed, out)
+    }
+}
+
+/// A [`Feed`] that names its terms' slots, for term files.
+pub trait FeedSlots<B: Backend, Q: QuantFormat>: Feed<B, Q> {
+    /// Visits each of `terms`' slots that a layer of `params` and `weights` has, by name.
+    fn slots<R: Send + Sync>(
+        layer: (&Self::Params, &Self::Weights),
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()>;
+}
+
+impl<B, Q> FeedSlots<B, Q> for Gated
+where
+    B: FeedForward<Q> + BiasedLinear<Q>,
+    Q: QuantFormat,
+{
+    /// `gate`, `up` and `down`.
+    fn slots<R: Send + Sync>(
+        _: (&SwigluParams, &Self::Weights),
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        swiglu_slots(terms, visit)
+    }
+}
+
+impl<B, Q, F> FeedSlots<B, Q> for Scaled<F>
+where
+    B: Linear<Q> + Elementwise,
+    Q: QuantFormat,
+    F: FeedSlots<B, Q>,
+{
+    /// The feed's under `feed`, and `gate`.
+    fn slots<R: Send + Sync>(
+        (params, weights): (&Self::Params, &Self::Weights),
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        let feed = (&params.feed, &weights.feed);
+        F::slots(feed, &mut terms.feed, &mut within("feed", visit))?;
+        visit.slot(&["gate"], &mut terms.gate)
     }
 }

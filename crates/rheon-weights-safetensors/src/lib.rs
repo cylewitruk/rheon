@@ -12,17 +12,20 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap, btree_map},
+    ffi::{OsStr, OsString},
     fmt,
     fs::{self, File},
     io::{self, Read as _},
     marker::PhantomData,
     ops::Range,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// The memory a mapped file or checkpoint reads from.
 pub use memmap2::Mmap;
-use rheon_core::{DType, Error, Result, TensorDesc, TensorSource, TensorView};
+use rheon_core::{DType, Error, Result, TensorDesc, TensorFile, TensorSource, TensorView};
 use serde::{
     Deserialize, Deserializer,
     de::{Error as _, MapAccess, Visitor, value::MapAccessDeserializer},
@@ -161,6 +164,109 @@ impl<S: AsRef<[u8]>> Safetensors<S> {
     /// The header's free-form metadata.
     pub const fn metadata(&self) -> &BTreeMap<String, String> {
         &self.metadata
+    }
+
+    /// Its tensors and metadata, copied. Fails on a tensor of a type that rheon has no [`DType`] for.
+    pub fn to_file(&self) -> Result<TensorFile> {
+        if let Some(name) = self.raw.keys().next() {
+            return Err(Error::InvalidConfig(format!(
+                "tensor {name} of a type rheon has none for"
+            )));
+        }
+        let mut file = TensorFile {
+            metadata: self.metadata.clone(),
+            ..TensorFile::default()
+        };
+        for name in self.tensors.keys() {
+            let view = self
+                .get(name)
+                .ok_or_else(|| Error::Shape(format!("tensor {name}")))?;
+            file.insert(name.clone(), view.desc().clone(), view.bytes().to_vec())?;
+        }
+        Ok(file)
+    }
+}
+
+/// Writes `file` at `path` whole or not at all: streamed into a file of its own beside it, synced, then renamed over it, so a write
+/// that fails or stops, or another save of the same path, leaves a whole file there. Its directory is synced last; if that fails,
+/// the new file is already in place, which the error says.
+pub fn save(path: &Path, file: &TensorFile) -> Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::InvalidConfig(format!("{} names no file", path.display())))?;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // Laid out as `write` lays them: by descending element size, then name.
+    let mut tensors: Vec<_> = file.tensors.iter().collect();
+    tensors.sort_by_key(|(name, (desc, _))| (Reverse(desc.dtype.size_bytes()), name.as_str()));
+    let mut end = 0;
+    let laid: Vec<Laid> = (tensors.iter())
+        .map(|(name, (desc, bytes))| {
+            let start = end;
+            end += bytes.len() as u64;
+            Laid::new(name.as_str(), desc, start..end)
+        })
+        .collect();
+    let (staging, out) = staged(dir, name)?;
+    let written = (|| {
+        let mut streaming = Streaming::new(io::BufWriter::new(out), &laid, &file.metadata, 8)?;
+        for (_, (_, bytes)) in &tensors {
+            streaming.write(bytes)?;
+        }
+        let out = streaming
+            .finish()?
+            .into_inner()
+            .map_err(io::IntoInnerError::into_error)?;
+        out.sync_all()?;
+        fs::rename(&staging, path)?;
+        Ok::<_, Error>(())
+    })();
+    if let Err(error) = written {
+        let _ = fs::remove_file(&staging);
+        return Err(Error::Backend(format!(
+            "writing {}: {error}",
+            path.display()
+        )));
+    }
+    let synced = File::open(dir).and_then(|dir| dir.sync_all());
+    synced.map_err(|error| {
+        Error::Backend(format!(
+            "{} is written, but its directory isn't synced: {error}",
+            path.display()
+        ))
+    })
+}
+
+/// Saves of this process so far, so that each stages its own file.
+static STAGED: AtomicU64 = AtomicU64::new(0);
+
+/// A new file beside `name` in `dir` that no other writer has, made for this call alone.
+fn staged(dir: &Path, name: &OsStr) -> Result<(PathBuf, File)> {
+    loop {
+        let mut staging = OsString::from(".");
+        staging.push(name);
+        staging.push(format!(
+            ".{}.{}.partial",
+            process::id(),
+            STAGED.fetch_add(1, Ordering::Relaxed)
+        ));
+        let staging = dir.join(staging);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+        {
+            Ok(file) => return Ok((staging, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(Error::Backend(format!(
+                    "staging {}: {error}",
+                    staging.display()
+                )));
+            }
+        }
     }
 }
 

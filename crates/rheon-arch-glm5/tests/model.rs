@@ -5157,14 +5157,17 @@ fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several() {
 /// Terms on the products of a GLM-5 whose layer 3 guesses: at their identity, every byte of the plain model; each alone, the model
 /// with that product's matrix merged with it; and what the model refuses of them.
 mod terms {
+    use std::{env, fs, process};
+
     use rheon_arch_glm5::Glm5Terms;
     use rheon_core::DenseMatrix;
     use rheon_core::Queue as _;
     use rheon_experts::recording::Event;
     use rheon_layers_base::{
-        AddAt, Binary, CopyRows as _, Elementwise as _, Linear, LowRank, LowRankRecord, Product,
-        Term, TermSlot, TermUse, Unary,
+        Adapted, AddAt, Binary, CopyRows as _, Elementwise as _, Linear, LowRank, LowRankRecord,
+        Product, Term, TermFile, TermSlot, TermUse, Unary, Version, Written, decode, encode,
     };
+    use rheon_weights_safetensors::{Safetensors, save};
 
     use super::*;
 
@@ -5450,6 +5453,65 @@ mod terms {
 
     impl ExactTerm<Backend> for Grown {}
 
+    /// Of no tensors: its `c` in its record's metadata, by its bits.
+    impl TermFile<Backend> for Grown {
+        const KIND: &'static str = "grown";
+        const FIELDS: &'static [&'static str] = &[];
+
+        fn write(_: &Backend, &c: &f32) -> Result<Written> {
+            let mut written = Written::default();
+            written.metadata.insert("c", format!("{:08x}", c.to_bits()));
+            Ok(written)
+        }
+
+        fn read(
+            _: &Backend,
+            _: &BTreeMap<&str, TensorView<'_>>,
+            metadata: &BTreeMap<&str, &str>,
+        ) -> Result<f32> {
+            let c = metadata
+                .get("c")
+                .and_then(|bits| u32::from_str_radix(bits, 16).ok());
+            c.map(f32::from_bits)
+                .ok_or_else(|| Error::InvalidConfig("a grown term without its c".into()))
+        }
+    }
+
+    /// A term kind of no tensors, its records in metadata alone, written and read back: the same model.
+    #[test]
+    fn a_term_of_metadata_alone_is_written_and_read_back() {
+        let plain = guessing_model();
+        let products = products(&plain);
+        let grown = terms(&products, |k, _| {
+            Some((
+                0.25 + 0.01 * f32::from(u8::try_from(k).unwrap()),
+                AddAt::Rounded,
+            ))
+        });
+        let adapted = guessing_model().with_terms::<Grown>(grown).unwrap();
+        let base = Version {
+            name: "made-up-glm5".into(),
+            revision: "1".into(),
+        };
+        let named = Adapted {
+            base: base.clone(),
+            terms: Version {
+                name: "grown".into(),
+                revision: "1".into(),
+            },
+        };
+        let file =
+            encode::<Backend, Grown>(&Backend::new(), &named, adapted.term_records().unwrap())
+                .unwrap();
+        assert!(file.tensors.is_empty());
+        let (_, records) = decode::<Backend, Grown>(&Backend::new(), &file, &base).unwrap();
+        assert_eq!(records.len(), 14);
+        let model = guessing_model();
+        let terms = model.terms_of(records).unwrap();
+        let again = model.with_terms::<Grown>(terms).unwrap();
+        assert_eq!(bits(&read(&again)), bits(&read(&adapted)));
+    }
+
     /// A term from outside that reads the base output: at its identity every byte; on each product alone, the model with that
     /// product's matrix grown as the term grows its output, `(1 + c) · W`.
     #[test]
@@ -5577,5 +5639,49 @@ mod terms {
             &mut out,
         );
         assert_matches!(got, Err(Error::Unsupported(_)));
+    }
+
+    /// Terms written to a file and read back give the same records and the same model, at addresses of GLM-5's own.
+    #[test]
+    fn terms_written_to_a_file_and_read_back_are_the_same() {
+        let plain = guessing_model();
+        let adapted = guessing_model()
+            .with_terms::<LowRank>(some(&plain))
+            .unwrap();
+        let want = read(&adapted);
+        let base = Version {
+            name: "made-up-glm5".into(),
+            revision: "1".into(),
+        };
+        let named = Adapted {
+            base: base.clone(),
+            terms: Version {
+                name: "lora".into(),
+                revision: "1".into(),
+            },
+        };
+        let records = adapted.term_records().unwrap();
+        let mut keys: Vec<String> = records.keys().map(ToString::to_string).collect();
+        keys.sort();
+        assert_eq!(keys.len(), 14);
+        assert!(keys.contains(&"layers.3.feed.up".to_string()));
+        assert!(keys.contains(&"join".to_string()) && keys.contains(&"head".to_string()));
+        let file = encode::<Backend, LowRank>(&Backend::new(), &named, records).unwrap();
+        let dir = env::temp_dir().join(format!("rheon-glm5-terms-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("terms.safetensors");
+        save(&path, &file).unwrap();
+        let back = Safetensors::read(&path).unwrap().to_file().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let (got_name, records) =
+            decode::<Backend, LowRank>(&Backend::new(), &back, &base).unwrap();
+        assert_eq!(got_name, named);
+        let model = guessing_model();
+        let terms = model.terms_of(records).unwrap();
+        let again = model.with_terms::<LowRank>(terms).unwrap();
+        assert_eq!(bits(&read(&again)), bits(&want));
+        let rewritten =
+            encode::<Backend, LowRank>(&Backend::new(), &named, again.term_records().unwrap());
+        assert_eq!(rewritten.unwrap(), file);
     }
 }

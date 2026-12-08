@@ -8,7 +8,7 @@ use rheon_core::{
 };
 use rheon_layers_base::{
     BiasedLinear, Binary, Elementwise, Embedding, KeptTensor, NormParams, Product, RmsNormOnce,
-    Term, TermSlot, borrow_slot,
+    SlotVisit, Term, TermSlot, borrow_slot,
 };
 use rheon_layers_embed::{GateParams, NGramHash, NGramIds, StreamGate};
 use rheon_layers_residual::Streams;
@@ -532,4 +532,48 @@ fn kept<'s, B: Backend>(
         window.push(tensor(rows, next_rows));
     }
     Ok((history, window))
+}
+
+/// A [`TokenPart`] that names its terms' slots, for term files.
+pub trait TokenSlots<B: Backend, Q: QuantFormat, S: State<B>>: TokenPart<B, Q, S> {
+    /// Visits each of `terms`' slots that a part of `params` and `weights` has, by name.
+    fn slots<R: Send + Sync>(
+        part: (&Self::Params, &Self::Weights),
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()>;
+}
+
+impl<B: Backend, Q: QuantFormat, S: State<B>> TokenSlots<B, Q, S> for NoTokens {
+    fn slots<R: Send + Sync>(
+        (params, _): (&Never, &Never),
+        (): &mut (),
+        _: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        match *params {}
+    }
+}
+
+impl<B, Q, S, R> TokenSlots<B, Q, S> for NGrams<R>
+where
+    B: NGramIds
+        + Embedding<Q>
+        + BiasedLinear<Q>
+        + RmsNormOnce
+        + StreamGate
+        + ShortConv
+        + Elementwise,
+    Q: QuantFormat,
+    S: Holds<B, Recurrent>,
+    R: TableRows,
+{
+    /// `key` and `value`.
+    fn slots<P: Send + Sync>(
+        _: (&NGramsParams, &Self::Weights),
+        terms: &mut Self::Terms<P>,
+        visit: &mut impl SlotVisit<P>,
+    ) -> Result<()> {
+        visit.slot(&["key"], &mut terms.key)?;
+        visit.slot(&["value"], &mut terms.value)
+    }
 }

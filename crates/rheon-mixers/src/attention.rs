@@ -5,10 +5,10 @@ use rheon_core::{
     ir::{Effect, StepShape},
 };
 use rheon_layers_attn::{AttendParams, Combine, Rotate, RotateParams, Softmax, Span, sources::All};
-use rheon_layers_base::{NormParams, RmsNormOnce, Term};
+use rheon_layers_base::{NormParams, RmsNormOnce, SlotVisit, Term, within};
 use rheon_states::{Held, State};
 
-use crate::{Grouped, Keys, KeysCx, Mixer, Reading};
+use crate::{Grouped, Keys, KeysCx, KeysSlots, Mixer, MixerSlots, Reading, ReadingSlots};
 
 /// Attention, made of choices:
 ///
@@ -417,5 +417,36 @@ impl<B: Backend> Rotation<B> for NoRotation {
         heads: B::Buffer,
     ) -> Result<B::Buffer> {
         Ok(heads)
+    }
+}
+
+impl<B, Q, K, A, C, N, R> MixerSlots<B, Q> for Attention<K, A, C, N, R>
+where
+    B: Backend,
+    Q: QuantFormat,
+    K: KeysSlots<B, Q>,
+    A: ReadingSlots<B, Q>,
+    C: Combine<B>,
+    N: HeadNorms<B>,
+    R: Rotation<B>,
+{
+    /// Its keys' under `keys`, its reading's under `reading`.
+    fn slots<T: Send + Sync>(
+        (_, weights): (&Self::Params, &Self::Weights),
+        terms: &mut Self::Terms<T>,
+        effect: Effect,
+        visit: &mut impl SlotVisit<T>,
+    ) -> Result<()> {
+        K::slots(
+            &weights.keys,
+            &mut terms.keys,
+            effect,
+            &mut within("keys", visit),
+        )?;
+        A::slots(
+            &weights.reading,
+            &mut terms.reading,
+            &mut within("reading", visit),
+        )
     }
 }

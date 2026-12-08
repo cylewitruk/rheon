@@ -7,6 +7,7 @@
 
 mod back;
 mod choose;
+mod files;
 pub mod load;
 mod reads;
 mod stats;
@@ -19,6 +20,10 @@ pub use back::{
 pub use choose::{
     Choices, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome, kernel_chooses,
     kernel_counts, kernel_settings,
+};
+pub use files::{
+    Adapted, Fill, Gather, SlotVisit, TermFile, TermRecords, Version, Written, decode, encode,
+    within,
 };
 pub use load::Loader;
 pub use reads::{

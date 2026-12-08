@@ -6,7 +6,9 @@ use rheon_core::{
     Activations, Backend, Batch as _, DType, DeviceBuffer as _, Error, QuantFormat,
     RecordArithmetic, Result, TensorDesc, WeightArithmetic,
 };
-use rheon_layers_base::{AddAt, AddGradient, Contribution, Linear, LinearBack, Term, TermUse};
+use rheon_layers_base::{
+    AddAt, AddGradient, Contribution, Linear, LinearBack, SlotVisit, Term, TermSlot, TermUse,
+};
 
 /// Sizes and activation of a SwiGLU.
 #[derive(Clone, Copy, Debug)]
@@ -244,6 +246,16 @@ pub fn check_weights<B: Linear<Q>, Q: QuantFormat>(
 
 /// Each product's term, if it has one, and where it is added.
 pub type SwigluTerms<'a, R> = SwigluWeights<Option<(&'a R, AddAt)>>;
+
+/// Visits a SwiGLU's term slots by name: `gate`, `up` and `down`.
+pub fn swiglu_slots<R>(
+    terms: &mut SwigluWeights<TermSlot<R>>,
+    visit: &mut impl SlotVisit<R>,
+) -> Result<()> {
+    visit.slot(&["gate"], &mut terms.gate)?;
+    visit.slot(&["up"], &mut terms.up)?;
+    visit.slot(&["down"], &mut terms.down)
+}
 
 /// A [`FeedForward`] whose rows don't depend on the other rows of the call, as exact mode requires.
 pub trait ExactFeedForward<Q: QuantFormat>: FeedForward<Q> {}

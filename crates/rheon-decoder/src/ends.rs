@@ -4,7 +4,7 @@ use rheon_core::{
     Backend, CacheRows, DType, Error, QuantFormat, Result, TensorDesc, WeightArithmetic,
 };
 use rheon_layers_base::{
-    CopyRows, Embedding, Term, TermSlot, TermUse, borrow_slot, check_slot, product_with,
+    CopyRows, Embedding, SlotVisit, Term, TermSlot, TermUse, borrow_slot, check_slot, product_with,
 };
 
 use crate::stats::AtOnce;
@@ -243,5 +243,26 @@ impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>, S: 'static> Ends<B, Q> for 
         out: &mut B::Buffer,
     ) -> Result<()> {
         P::pick(backend, batch, x, rows, out)
+    }
+}
+
+/// [`Ends`] that name their terms' slots, for term files.
+pub trait EndsSlots<B: Backend, Q: QuantFormat>: Ends<B, Q> {
+    /// Visits each of `terms`' slots that ends of `weights` have, by name.
+    fn slots<R: Send + Sync>(
+        weights: &Self::Weights,
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()>;
+}
+
+impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>, S: 'static> EndsSlots<B, Q> for Table<P, S> {
+    /// `head`.
+    fn slots<R: Send + Sync>(
+        _: &Self::Weights,
+        terms: &mut TermSlot<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        visit.slot(&["head"], terms)
     }
 }

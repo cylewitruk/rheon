@@ -14,14 +14,15 @@ use rheon_core::{
     lower::LowerCx,
     sequence::{Boundary, Cut},
 };
-use rheon_layers_base::{ExactTerm, NoTerm, Term};
+use rheon_layers_base::{ExactTerm, Fill, Gather, NoTerm, SlotVisit, Term, TermRecords, within};
 use rheon_layers_moe::RouteBoundary;
 use rheon_layers_residual::{Residual, ResidualKind, Streams as _};
-use rheon_mixers::Mixer;
+use rheon_mixers::{Mixer, MixerSlots};
 use rheon_states::{Held, Paired, Pairing, RowTensor, State, States};
 
 use crate::{
-    DraftJoin, DraftLayout, Ends, ExpertPart, Feed, Layout, Model, NoExperts, TokenPart, Work,
+    DraftJoin, DraftLayout, Ends, EndsSlots, ExpertPart, Feed, FeedSlots, JoinSlots, Layout, Model,
+    NoExperts, TokenPart, TokenSlots, Work,
 };
 
 mod draft;
@@ -151,6 +152,79 @@ where
             )),
         }
     }
+}
+
+impl<M: Model, B: Backend, T: Term<B>> DecoderTerms<M, B, T>
+where
+    M::Mixer: MixerSlots<B, M::Quant>,
+    M::Feed: FeedSlots<B, M::Quant>,
+    M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
+    M::Ends: EndsSlots<B, M::Quant>,
+    M::Join: JoinSlots<B, M::Quant>,
+{
+    /// The terms of `records` for the parts of `loaded`, each in the slot at its address: `parts.4.keys.queries`, `ends.head`,
+    /// `join.embed`. Fails on a record that no slot of theirs takes.
+    pub fn from_records(loaded: &Loaded<M, B>, records: TermRecords<T::Record>) -> Result<Self> {
+        let mut terms = Self::empty(loaded);
+        let mut fill = Fill::new(records);
+        let (parts, ends, join) = (&mut terms.parts, &mut terms.ends, &mut terms.join);
+        visit_slots::<M, B, T::Record>(loaded, parts, ends, join, &mut fill)?;
+        fill.finish()?;
+        Ok(terms)
+    }
+}
+
+/// Visits the slots of the products of `loaded`'s parts, its head and its join, by address, in `terms`.
+fn visit_slots<M: Model, B: Backend, R: Send + Sync>(
+    loaded: &Loaded<M, B>,
+    parts: &mut [PartTerms<M, B, R>],
+    ends: &mut EndTerms<M, B, R>,
+    join: &mut Option<JoinTerms<M, B, R>>,
+    visit: &mut impl SlotVisit<R>,
+) -> Result<()>
+where
+    M::Mixer: MixerSlots<B, M::Quant>,
+    M::Feed: FeedSlots<B, M::Quant>,
+    M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
+    M::Ends: EndsSlots<B, M::Quant>,
+    M::Join: JoinSlots<B, M::Quant>,
+{
+    let draft = loaded.draft.iter().flat_map(|draft| &draft.parts);
+    {
+        let mut all = within("parts", visit);
+        for (at, (part, terms)) in loaded.parts.iter().chain(draft).zip(parts).enumerate() {
+            let at = at.to_string();
+            let mut visit = within(&at, &mut all);
+            match (&part.work, terms) {
+                (Work::Mixer((used, params, weights)), Work::Mixer(terms)) => {
+                    M::Mixer::slots((params, weights), terms, used.effect, &mut visit)?;
+                }
+                (Work::Feed((params, weights)), Work::Feed(terms))
+                | (Work::Experts(_, Some((params, weights))), Work::Experts(_, Some(terms))) => {
+                    M::Feed::slots((params, weights), terms, &mut visit)?;
+                }
+                (Work::Experts(_, Some((params, weights))), Work::Experts(_, none)) => {
+                    let terms = none.get_or_insert_with(Default::default);
+                    M::Feed::slots((params, weights), terms, &mut visit)?;
+                }
+                (Work::Experts(_, None), Work::Experts(..)) => {}
+                (Work::Tokens((_, params, weights)), Work::Tokens(terms)) => {
+                    M::Tokens::slots((params, weights), terms, &mut visit)?;
+                }
+                _ => {
+                    return Err(Error::InvalidConfig(format!(
+                        "terms of another kind of part for part {at}"
+                    )));
+                }
+            }
+        }
+    }
+    M::Ends::slots(&loaded.ends.1, ends, &mut within("ends", visit))?;
+    if let Some(draft) = &loaded.draft {
+        let join = join.get_or_insert_with(Default::default);
+        M::Join::slots(&draft.join.1, join, &mut within("join", visit))?;
+    }
+    Ok(())
 }
 
 /// Settings and weights of what a part does.
@@ -398,6 +472,39 @@ where
     /// The terms of the layer that guesses' join, borrowed: none if it has none.
     fn join_terms(&self) -> JoinTerms<M, B, &T::Record> {
         (self.terms.join.as_ref()).map_or_else(Default::default, M::Join::borrow)
+    }
+
+    /// Each of its terms' records with where it is added, by its product's address, as [`DecoderTerms::from_records`] takes them.
+    pub fn term_records(&self) -> Result<TermRecords<&T::Record>>
+    where
+        M::Mixer: MixerSlots<B, M::Quant>,
+        M::Feed: FeedSlots<B, M::Quant>,
+        M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
+        M::Ends: EndsSlots<B, M::Quant>,
+        M::Join: JoinSlots<B, M::Quant>,
+    {
+        let terms = &self.terms;
+        let mut parts: Vec<PartTerms<M, B, &T::Record>> = (terms.parts.iter())
+            .map(|part| match part {
+                Work::Mixer(terms) => Work::Mixer(M::Mixer::borrow(terms)),
+                Work::Feed(terms) => Work::Feed(M::Feed::borrow(terms)),
+                Work::Experts(layer, terms) => {
+                    Work::Experts(*layer, terms.as_ref().map(M::Feed::borrow))
+                }
+                Work::Tokens(terms) => Work::Tokens(M::Tokens::borrow(terms)),
+            })
+            .collect();
+        let mut ends = M::Ends::borrow(&terms.ends);
+        let mut join = terms.join.as_ref().map(M::Join::borrow);
+        let mut gather = Gather::new();
+        visit_slots::<M, B, &T::Record>(
+            &self.loaded,
+            &mut parts,
+            &mut ends,
+            &mut join,
+            &mut gather,
+        )?;
+        Ok(gather.records())
     }
 
     /// The terms of part `at`'s products.
