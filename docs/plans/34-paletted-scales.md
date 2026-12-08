@@ -297,7 +297,7 @@ Each piece lives at the highest level that owns it, in dependency order; lower l
 | 7 | The format's decode, overrides through the stack mapping, and the contract's helper (built) | Decode inverts the paletted layout at widths 0 to 25, a palette of one, the last group, a mid-byte slice; the CPU's products of a paletted matrix equal the plain one's through it. A made-up model whose checkpoint stacks its experts reads a paletted migration with its overrides; conflicting exact and stack overrides, a draft expert among them, resolve as above, locally and described by a peer. The helper's three answers for each operation, with a counting decode primitive: decoded only where a backend doesn't read in place |
 | 8 | Metal's decoder and every product (built, [timed](#measured-decoding-before-the-product)) | Decoded parts bitwise equal to the host's decode, mixed widths in one launch. Each product (`Stored`, `Rounded`, `Fused`; forward, transposed, biased, gathered, picked, routed with device picks, turns, embedding) of a paletted matrix bitwise equal to the plain one, `f32` and `bf16` where supported, one and several rows, partial tiles, from host tensors and records, `Rounded` whole, split and gathered, the route that ran confirmed by its trace. A recording error leaves nothing recorded; a device error fails the submitted batch, as today; scratch is released when the batch completes. The made-up Qwen4 from a paletted store gives the plain store's bytes on the CPU and on Metal, compared within each backend. Timed on identical selections: plain, decoded beforehand, and decode plus product; one row, two rows sharing an expert, prompt batches with repeated ids, routed: launches, peak scratch (on the long prompt too), GPU time and time end to end |
 | 9 | CUDA's decoder (built; its tests wait for a CUDA device) | Both loaders, and each product CUDA supports, on a CUDA device (`#[ignore = "needs a CUDA device"]`); the fixtures checked once with the CPU in its place, which checks the tests, not the kernels |
-| 10 | Qwen4 on its real checkpoint, through the ready engine | The same token ids from the 4-bit expert folder, a plain contiguous copy and a paletted one; slots and ms a token reported, without a claim that paletting pays for Qwen4 |
+| 10 | Qwen4 on its real checkpoint, through the ready engine ([measured](#measured-qwen4s-real-checkpoint)) | The same token ids from the 4-bit expert folder, a plain contiguous copy and a paletted one; slots and ms a token reported, without a claim that paletting pays for Qwen4 |
 
 ### Measured: decoding before the product
 
@@ -375,6 +375,24 @@ interval; whether every run's outputs hashed alike. The host's clock ticks every
 The same harness with the `b08906e` build in both arms, 48 pairs, finds the second arm slower by as much: encoding +0.12 (+0.04 to
 +0.20) for one routed row, +0.11 (+0.06 to +0.17) for two, +0.71 (-0.02 to +1.43) for 64 picked rows, +0.03 (+0.02 to +0.04) for the
 matrix of 9 rows, +0.03 (-0.00 to +0.06) for one. Every difference above lies within that control's, and every GPU interval holds zero.
+
+### Measured: Qwen4's real checkpoint
+
+Qwen4-35B-A3B (revision `849378c8`) with its routed experts in 4 bits, through `rheon::ready::qwen4`, built from `1e032ba`, on an Apple
+silicon host with 48 GB alone, `store.gib = 6`, everything read from an external NVMe disk. Arms: F the 4-bit expert folder; P a plain
+contiguous copy of it (`store.sources`); Q a paletted one, read as the rank's experts (`--experts`), whose catalog it is. Three runs
+an arm, the order rotated each round, each from an empty store; 512 tokens after a 33-token prompt, timed over the last 128. Q's
+products run `Stored`, decoding before each.
+
+| Arm | ms a token (range) | Tokens a second | Slots at 6 GiB | Reads straight, through the buffer | GB read |
+| ---- | ---- | ---- | ---- | ---- | ---- |
+| F, the folder | 61.0 (60.6–61.4) | 16.4 | 3,640 | 0, all | 29.7 |
+| P, plain copy | 57.8 (57.3–58.3) | 17.3 | 3,640 | all, 0 | 29.7 |
+| Q, paletted copy | 59.9 (59.3–60.4) | 16.7 | 3,449 | all, 0 | 33.3 |
+
+- **The same 512 token ids in all nine runs:** Qwen4 reads a paletted copy, its experts `Stored`, with nothing in its crate changed.
+- **Paletting doesn't pay for Qwen4's 4-bit experts:** their records grow 5.6%, so the store holds 5.3% fewer and reads 12% more bytes,
+  3.5% slower than the plain copy, as the measured sizes said. Slots are the budget over each record's size.
 
 ## Not in this plan
 
