@@ -4,7 +4,10 @@ use std::{path::Path, sync::Arc};
 
 use rheon_arch_llama::{Config, Llama, load};
 use rheon_backend_cpu::Backend;
-use rheon_core::{Backend as _, Dense, Drive as _, TensorSource, TensorView};
+use rheon_core::{
+    Backend as _, Dense, Drive as _, ParamUse, TensorSource, TensorView,
+    ir::{Block, PlanCtx, Seeds, StepShape, backward},
+};
 use rheon_layers_base::OnDevice;
 use rheon_sample::{Chooser, Limit, Mode, Penalties, Sampling, TokenEngine};
 use rheon_sched_single::{Engine, Settings};
@@ -106,4 +109,61 @@ fn choices_on_the_device_are_the_host_s_with_every_row_scored() {
         // The prompt's last chunk and five rounds: none of the chunks before it.
         assert_eq!(device.device_choices(), [6, 0], "{chooser:?}");
     }
+}
+
+#[test]
+fn every_trained_stage_of_a_prompt_has_a_backward() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model_plain_f32.safetensors");
+    let file = Safetensors::read(&path).unwrap();
+    let config: Config = serde_json::from_str(&file.metadata()["config"]).unwrap();
+    let backend = Backend::new();
+    let shape = StepShape::Prefill { tokens: 4 };
+    let mut plan = <Model as rheon_core::Architecture<Backend>>::plan(
+        &config,
+        shape,
+        &mut PlanCtx::new(&backend),
+    )
+    .unwrap();
+    let uses: Vec<_> = plan
+        .stages()
+        .iter()
+        .enumerate()
+        .filter_map(|(at, s)| match s.block {
+            Block::Attention { sublayer } | Block::FeedForward { sublayer, .. } => {
+                Some((at, sublayer))
+            }
+            _ => None,
+        })
+        .collect();
+    for &(at, sublayer) in &uses {
+        plan.train(at, [ParamUse::Part(sublayer)]).unwrap();
+    }
+    let head = plan
+        .stages()
+        .iter()
+        .find(|s| s.block == Block::Head)
+        .unwrap();
+    let seeds = Seeds {
+        values: head.outputs.clone(),
+        states: Vec::new(),
+    };
+    let derived = backward(&plan, &seeds).unwrap();
+    for (at, _) in uses {
+        let origin = plan.stages()[at].origin;
+        let has_back = derived
+            .plan
+            .stages()
+            .iter()
+            .any(|s| matches!(s.block, Block::Back(_)) && s.origin == origin);
+        assert!(has_back, "stage {at} ({:?})", plan.stages()[at].block);
+    }
+    // Nothing below the first trained stage, the embedding, has a backward.
+    assert!(
+        !derived
+            .plan
+            .stages()
+            .iter()
+            .any(|s| matches!(&s.block, Block::Back(back) if back.of == Block::Embed))
+    );
 }
