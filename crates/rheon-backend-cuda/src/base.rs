@@ -8,11 +8,11 @@ use rheon_core::Profile;
 use rheon_core::{
     CacheRows, DType, Dense, Error, HostMatrix as _, QuantFormat, Result, TensorDesc,
     WeightArithmetic,
-    backend::{Batch as _, DeviceBuffer as _},
+    backend::{Backend as _, Batch as _, DeviceBuffer as _},
 };
 use rheon_layers_base::{
-    Add, BestTokens, BiasedLinear, Binary, CopyRows, DecideTokens, Elementwise, Embedding,
-    ExactLinear, Linear, NormParams, RmsNorm, RmsNormOnce, Unary,
+    Add, AddTerm, BestTokens, BiasedLinear, Binary, CopyRows, DecideTokens, Elementwise, Embedding,
+    ExactLinear, Linear, LowRankProduct, NormParams, RmsNorm, RmsNormOnce, Unary,
 };
 #[cfg(feature = "quant-mlx")]
 use rheon_layers_base::{Operation, Usage};
@@ -100,6 +100,9 @@ const SCALE_ROWS: Family = family!("scale_rows");
 const RMS_NORM: Family = family!("rms_norm");
 const BEST: Family = family!("best");
 const ADD_ROW_AT: Family = family!("add_row_at");
+const LOW_RANK_DOWN: Family = family!("low_rank_down");
+const LOW_RANK_UP: Family = Family::new("low_rank_up", "low_rank_up");
+const ADD_TERM: Family = family!("add_term");
 
 /// Records `launch` in `batch`.
 pub fn record(batch: &mut Batch, launch: Launch) {
@@ -491,6 +494,66 @@ impl DecideTokens for Backend {
         ];
         args.extend([a / bytes, width].map(|n| Arg::U64(u64_of(n))));
         record(batch, launch_over(self, t, ADD_ROW_AT, width, args)?);
+        Ok(())
+    }
+}
+
+/// Its sums in the CPU's order, with contraction off: the CPU's bytes.
+impl LowRankProduct for Backend {
+    fn low_rank(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        x: &Buffer,
+        [a, b]: [&Buffer; 2],
+        (rank, scale): (usize, f32),
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        let inputs = TensorDesc::count_rows(DType::F32, rank, a.byte_len())?;
+        let outputs = TensorDesc::count_rows(DType::F32, rank, b.byte_len())?;
+        let rows = t.rows(x, inputs)?;
+        TensorDesc::new(DType::F32, [rows, outputs]).check_bytes(out.byte_len())?;
+        let low = self.alloc_unset(&TensorDesc::new(DType::F32, [rows, rank]))?;
+        let mut args = vec![
+            Arg::In(Arc::clone(&x.0)),
+            Arg::In(Arc::clone(&a.0)),
+            Arg::Out(Arc::clone(&low.0)),
+        ];
+        args.extend([rows, inputs, rank].map(|n| Arg::U64(u64_of(n))));
+        let down = launch_over(self, t, LOW_RANK_DOWN, rows * rank, args)?;
+        let mut args = vec![
+            Arg::In(Arc::clone(&low.0)),
+            Arg::In(Arc::clone(&b.0)),
+            Arg::Out(Arc::clone(&out.0)),
+        ];
+        args.extend([rows, rank, outputs].map(|n| Arg::U64(u64_of(n))));
+        args.push(Arg::F32(scale));
+        let up = launch_over(self, t, LOW_RANK_UP, rows * outputs, args)?;
+        record(batch, down);
+        record(batch, up);
+        Ok(())
+    }
+}
+
+/// A zero added as `-0.0`, in `f32`, as the CPU's.
+impl AddTerm for Backend {
+    fn add_term(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        term: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        let n = t.rows(out, 1)?;
+        TensorDesc::new(DType::F32, [n]).check_bytes(term.byte_len())?;
+        let args = vec![
+            Arg::In(Arc::clone(&term.0)),
+            Arg::Out(Arc::clone(&out.0)),
+            Arg::U64(u64_of(n)),
+        ];
+        record(batch, launch_over(self, t, ADD_TERM, n, args)?);
         Ok(())
     }
 }

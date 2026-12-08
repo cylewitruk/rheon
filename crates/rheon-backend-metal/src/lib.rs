@@ -71,6 +71,8 @@ mod routed;
 mod ssm;
 #[cfg(feature = "moe")]
 mod steps;
+#[cfg(feature = "base")]
+mod term;
 
 use std::{path::Path, sync::Arc};
 

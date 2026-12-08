@@ -171,29 +171,16 @@ pub trait FeedForward<Q: QuantFormat>: Linear<Q> + SwigluActivation {
         if terms.gate.is_none() && terms.up.is_none() && terms.down.is_none() {
             return self.feed_forward(batch, params, weights, arithmetic, x, out);
         }
+        check_weights::<Self, Q>(self, params, weights)?;
         let (hidden, between) = (params.hidden, params.intermediate);
-        let shapes = [
-            (&weights.gate, [between, hidden]),
-            (&weights.up, [between, hidden]),
-            (&weights.down, [hidden, between]),
-        ];
-        if let Some((matrix, shape)) = shapes
-            .into_iter()
-            .find(|(m, shape)| self.shape(m) != *shape)
-        {
-            return Err(Error::Shape(format!(
-                "a {:?} matrix in a feed-forward layer where {shape:?} is needed",
-                self.shape(matrix)
-            )));
-        }
         let rows = params.count::<Self>(x);
         params.rows(rows).check_bytes(x.byte_len())?;
         params.rows(rows).check_bytes(out.byte_len())?;
         let inner = params.inner(rows);
         let [mut gate_out, mut up_out, mut act] = [
-            self.alloc(&inner)?,
-            self.alloc(&inner)?,
-            self.alloc(&inner)?,
+            self.alloc_unset(&inner)?,
+            self.alloc_unset(&inner)?,
+            self.alloc_unset(&inner)?,
         ];
         let dtype = params.dtype;
         // A product of `matrix`, `[outputs, inputs]`, with its term, if it has one.
@@ -227,6 +214,31 @@ pub trait FeedForward<Q: QuantFormat>: Linear<Q> + SwigluActivation {
             let down = (&weights.down, arithmetic.down, [hidden, between]);
             product(batch, down, terms.down, &act, out)
         })
+    }
+}
+
+/// Fails unless `weights` are the shapes a layer of `params` needs: gate and up `[intermediate, hidden]`, down
+/// `[hidden, intermediate]`.
+pub fn check_weights<B: Linear<Q>, Q: QuantFormat>(
+    backend: &B,
+    params: &SwigluParams,
+    weights: &SwigluWeights<B::Matrix>,
+) -> Result<()> {
+    let (hidden, between) = (params.hidden, params.intermediate);
+    let shapes = [
+        (&weights.gate, [between, hidden]),
+        (&weights.up, [between, hidden]),
+        (&weights.down, [hidden, between]),
+    ];
+    match shapes
+        .into_iter()
+        .find(|(m, shape)| backend.shape(m) != *shape)
+    {
+        Some((matrix, shape)) => Err(Error::Shape(format!(
+            "a {:?} matrix in a feed-forward layer where {shape:?} is needed",
+            backend.shape(matrix)
+        ))),
+        None => Ok(()),
     }
 }
 
