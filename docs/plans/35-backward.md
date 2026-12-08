@@ -366,6 +366,21 @@ not to a weight format. The base matrix keeps its format, layout, encodings and 
   add the bias as today, then the term per `AddAt`, unless the term reads `base`: then `base` is the product without its bias, the
   matrix and the bias run apart, the bias is added after the term, unscaled, and identity gives the base's bytes only where a test
   shows it, per layout and profile.
+- **A term's backward.** `TermBack<B>: Term<B>` is given the rows of the forward's `x`, the base output a term that reads it was
+  given (before the term was added), and `dy`, the gradient of the product's output (`f32`, the rounding passed through wherever the
+  term was added). Each of what it gives is asked for apart: its parameters' gradients, added to a gradient in progress
+  (`TermBack::Grads`, the term's own, made for a record, the rows of each call after those it holds, and finished once per use and
+  chunk into `TermBack::Gradient`, a partial the record's owner adds in canonical order); its share of `dx`; and, for a term that reads
+  the base output, `(∂t/∂base)ᵀ · dy`. It is always given its record and its product's use, whatever is asked for: the lowest trained
+  term makes no `dx`, and a frozen term above a trained one is asked for no parameters' gradients, but for its share of `dx` and, if
+  it reads the base output, its base gradient, both of which its product's `dx` needs. A product's backward with its term (`product_back_with`, beside `product_with`) makes its `dx` whole in `f32` and then gives
+  it as one contribution: a term that reads the base output gives its base gradient first, `dy` is added to it, and the base product's
+  `dx` is made from that sum; then the term's share is added. `LowRank`'s is what autograd makes of PEFT's forward: `g = s · dy`;
+  `h = x · Aᵀ`, made again as the forward makes it; `dh = g · B`; `dB = Σ gᵀ · h`; `dA = Σ dhᵀ · x`, `x` of the activation type;
+  `dx = dh · A`; every sum in order, in `f32`. A family, `LowRankBack`, makes `h`, `g`, `dh` and the share of `dx`; its `Grads` are
+  two of `LinearGrad`'s folds, which sum `dA` and `dB` over rows across calls as they sum a matrix's gradient. What a term keeps from
+  its forward instead of making it again (a stacked product's `h`) comes with its first user, stacked `A`s. A backend without
+  `TermBack` still runs a model with terms, as one without `Trains` still runs the model.
 - **Terms that share an input may go together.** Products that read the same input (queries, keys and values; gate and up; an expert's
   gate and up) may run their `LowRank` terms' `X · Aᵀ` as one product of the stacked `A`s, on shapes where a test shows the bytes equal
   separate products, and, under `Kept`, capture its result (`rows × Σ rank`, `f32`) for backward instead of making it again (a replay
@@ -839,9 +854,35 @@ terms written to a file, on disk, and read back give the same records' bytes and
 identity gives the plain model's; a file of some slots (an attention layer's queries, the feed beside experts, the join) reaches those
 slots; transposed factors, a rank the factors haven't, another term kind, another base, a record no slot takes and one missing a field
 are refused; two term sets name two models, and a file read again the same one. Stacked `A`s come with step 4, where `Kept` captures
-their product and what they save can be measured; with that, step 3's own work is done. Uses sliced and
-transposed come with step 9. Routed experts'
-terms are step 6's; the router's, steps 6 and 15's.
+their product and what they save can be measured; with that, step 3's own work is done. Uses sliced and transposed come with step 9.
+Routed experts' terms are step 6's; the router's, steps 6 and 15's.
+
+**Step 4, in pieces,** each a pull request of its own, in this order, each contract with its first user: (1) `TermBack`, `LowRank`'s
+on the CPU and the outside term's, and `product_back_with`; (2) the parts' backwards with their terms (attention's mixer, the gated
+feed, the head's blocked backward qualified again), called directly in tests; (3) the lowering of the backward (`Add`'s, `GradSum`'s,
+`Trains<B>` for `Decoder`) with what it reads, `ParamKey`, `ParamStore<B>` with `Resident` and `Capture` with `Kept`, then
+cross-entropy, `Adam` and `rheon-train`'s trainer with `BySequence`: LoRA on a made-up Llama, and the tiny backward run's dense
+layers; (4) saving and going on, under the manifest rule; (5) stacked `A`s, measured. Piece 1's checks: `LowRank`'s gradients against
+autograd of PEFT's forward in `torch` and against numerical gradients in `f32`; in `bf16`, after the base's rounding and inside it,
+against a host program that passes the rounding through, with a `dy` that `bf16` can't hold; `B` zero giving a nonzero `dB`; a fold
+over two calls giving one call's bytes; each gradient asked for alone giving the bytes it gives with the others; `product_back_with`
+with no term giving `LinearBack`'s bytes, and one added to a gradient that isn't zero giving the bytes of its whole `dx` added once;
+the outside term's gradients through the base output against numerical ones; and compile tests: a term without `TermBack` has no
+backward, and a product with a `LowRank` term (`product_with`) on a backend without `LowRankBack` still runs.
+
+**Step 4, piece 1 built:** `TermBack<B>` (`layers-base`), each of what it gives asked for apart (`TermGrads`), from the rows of the
+forward (`TermRows`); `NoTerm`'s, which never runs; `LowRank`'s, through `LowRankBack`, which makes only what is asked for, and two of
+`LinearGrad`'s folds, which keep the sizes of the record they were made for and refuse another's; and `product_back_with`, all
+encoded or none. On the CPU: LoRA's
+gradients against autograd of PEFT's forward in `torch`, in `f32` and of rows rounded to `bf16`, within 1e-5 of the larger of a value
+and one (4.1e-7 measured), and against numerical gradients at three shapes within 1e-4 (1.1e-5 measured; each is of a function linear
+in what it moves, so a step of 0.5); `B` zero gives a nonzero `dB`; folds over two calls give one call's bytes, in `f32` and `bf16`;
+each gradient asked for alone gives the bytes it gives with the others; a product's backward with no term is `LinearBack`'s, bitwise,
+and in `bf16`, with its term added after the rounding and inside it, a host program's that passes the rounding through, bitwise, with a
+`dy` that `bf16` can't hold and a scale that isn't a power of two; a whole `dx` added once to a gradient of one, where its base's and
+term's shares cancel, gives one; a fold for another record of as many bytes a call is refused after the base's `dx` is encoded, and
+leaves the batch as it was; GLM-5's outside term that reads the base output, through it, against numerical gradients; a base output
+given to a term that doesn't read it, or its gradient asked of one, is refused; and the compile tests.
 
 ## Not in this plan
 

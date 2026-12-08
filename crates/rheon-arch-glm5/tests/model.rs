@@ -5164,8 +5164,10 @@ mod terms {
     use rheon_core::Queue as _;
     use rheon_experts::recording::Event;
     use rheon_layers_base::{
-        Adapted, AddAt, Binary, CopyRows as _, Elementwise as _, Linear, LowRank, LowRankRecord,
-        Product, Term, TermFile, TermSlot, TermUse, Unary, Version, Written, decode, encode,
+        Adapted, AddAt, Binary, Contribution, CopyRows as _, Elementwise as _, Linear, LinearGrad,
+        LowRank, LowRankRecord, Product, Running, Term, TermBack, TermFile, TermGrads, TermRows,
+        TermSlot, TermUse, Unary, Version, Written, check_base, decode, encode, product_back_with,
+        product_with,
     };
     use rheon_weights_safetensors::{Safetensors, save};
 
@@ -5453,6 +5455,56 @@ mod terms {
 
     impl ExactTerm<Backend> for Grown {}
 
+    /// `dbase = c · dy`; `dc = Σ dy · base`, over every value in order, as a `[1, 1]` matrix's gradient; a share of `dx` of zero, as
+    /// it doesn't read `x`: written as zeros, added as nothing.
+    impl TermBack<Backend> for Grown {
+        type Grads = <Backend as LinearGrad<Running>>::Fold;
+        type Gradient = Buffer;
+
+        fn grads(backend: &Backend, _: &f32) -> Result<Self::Grads> {
+            backend.fold(1, 1)
+        }
+
+        fn back(
+            backend: &Backend,
+            batch: &mut <Backend as rheon_core::Backend>::Batch,
+            usage: TermUse,
+            &c: &f32,
+            rows: TermRows<'_, Backend>,
+            asked: TermGrads<'_, Backend, Self::Grads>,
+        ) -> Result<()> {
+            check_base::<Backend, Self>(&rows, asked.dbase.is_some())?;
+            let base = rows
+                .base
+                .ok_or(Error::Unsupported("a grown term without its base"))?;
+            let count = rows.count(usage)?;
+            if let Some(dx) = asked.dx.filter(|dx| !dx.add) {
+                let zeros = backend.alloc(&TensorDesc::new(DType::F32, [count, usage.inputs]))?;
+                let all = CacheRows {
+                    buffer: &zeros,
+                    start: 0,
+                    rows: count,
+                };
+                backend.copy_rows(batch, usage.inputs * 4, &[all], dx.out)?;
+            }
+            if let Some(dbase) = asked.dbase {
+                backend.unary(batch, DType::F32, Unary::Scale(c), rows.dy, dbase)?;
+            }
+            match asked.params {
+                Some(grads) => backend.linear_grad(batch, usage.dtype, base, rows.dy, grads),
+                None => Ok(()),
+            }
+        }
+
+        fn finish(
+            backend: &Backend,
+            batch: &mut <Backend as rheon_core::Backend>::Batch,
+            grads: Self::Grads,
+        ) -> Result<Buffer> {
+            backend.finish(batch, grads)
+        }
+    }
+
     /// Of no tensors: its `c` in its record's metadata, by its bits.
     impl TermFile<Backend> for Grown {
         const KIND: &'static str = "grown";
@@ -5683,5 +5735,153 @@ mod terms {
         let rewritten =
             encode::<Backend, LowRank>(&Backend::new(), &named, again.term_records().unwrap());
         assert_eq!(rewritten.unwrap(), file);
+    }
+
+    /// A product of a grown term, `T(base + T(c · base))` in `f32`, of rows `x`.
+    fn grown_product(matrix: &<Backend as Linear<Dense>>::Matrix, c: f32, x: &[f32]) -> Vec<f32> {
+        let backend = Backend::new();
+        let [outputs, inputs] = Linear::<Dense>::shape(&backend, matrix);
+        let mut out = Buffer::from_f32s(&vec![0.0; x.len() / inputs * outputs]);
+        let queue = backend.new_queue().unwrap();
+        let mut batch = queue.batch();
+        let (slot, types) = (
+            Some((&c, AddAt::Rounded)),
+            (DType::F32, WeightArithmetic::Stored),
+        );
+        let x = Buffer::from_f32s(x);
+        product_with::<Backend, Dense, Grown>(
+            &backend, &mut batch, types, matrix, slot, &x, &mut out,
+        )
+        .unwrap();
+        queue.commit(batch).wait_host().unwrap();
+        out.to_f32s()
+    }
+
+    /// `Σ dy · f(v)` moved along each value of `v` by central differences. `f` is linear in what it moves, so a wide step makes no
+    /// error of its own.
+    fn central(f: &dyn Fn(&[f32]) -> Vec<f32>, v: &[f32], dy: &[f32]) -> Vec<f32> {
+        const STEP: f32 = 0.5;
+        let loss = |v: &[f32]| -> f64 {
+            f(v).iter()
+                .zip(dy)
+                .map(|(y, d)| f64::from(*y) * f64::from(*d))
+                .sum()
+        };
+        (0..v.len())
+            .map(|i| {
+                let moved = |by: f32| {
+                    let mut v = v.to_vec();
+                    v[i] += by;
+                    loss(&v)
+                };
+                #[expect(clippy::cast_possible_truncation, reason = "a gradient in f32")]
+                let slope = ((moved(STEP) - moved(-STEP)) / f64::from(2.0 * STEP)) as f32;
+                slope
+            })
+            .collect()
+    }
+
+    /// Through the base output: `dx = Wᵀ · (dy + c · dy)` and `dc = Σ dy · base`, against numerical gradients within 1e-4 of the
+    /// larger of a value and one. Its share of `dx`, written, is zeros; rows of the base output other than `x`'s are refused before
+    /// anything is folded.
+    #[test]
+    fn a_term_that_reads_the_base_output_has_a_backward_through_it() {
+        let backend = Backend::new();
+        let [outputs, inputs, rows] = [4, 5, 3];
+        let made = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| f32::from(u8::try_from((i * 37 + seed * 101) % 23).unwrap()) / 11.0 - 1.0)
+                .collect()
+        };
+        let (weights, x, dy, c) = (
+            made(outputs * inputs, 1),
+            made(rows * inputs, 2),
+            made(rows * outputs, 3),
+            0.3,
+        );
+        let bytes: Vec<u8> = weights.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let view = TensorView::new(TensorDesc::new(DType::F32, [outputs, inputs]), &bytes).unwrap();
+        let matrix = Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap()).unwrap();
+        let types = (DType::F32, WeightArithmetic::Stored);
+        let (xb, dyb) = (Buffer::from_f32s(&x), Buffer::from_f32s(&dy));
+        let mut base = Buffer::from_f32s(&vec![0.0; rows * outputs]);
+        let mut dx = Buffer::from_f32s(&vec![0.0; rows * inputs]);
+        let queue = backend.new_queue().unwrap();
+        let mut batch = queue.batch();
+        let stored = WeightArithmetic::Stored;
+        Linear::<Dense>::matmul(
+            &backend,
+            &mut batch,
+            DType::F32,
+            stored,
+            &matrix,
+            &xb,
+            &mut base,
+        )
+        .unwrap();
+        let mut grads = Grown::grads(&backend, &c).unwrap();
+        let rows_of = TermRows {
+            x: &xb,
+            base: Some(&base),
+            dy: &dyb,
+        };
+        let slot = Some(((&c, Some(&mut grads)), AddAt::Rounded));
+        let written = Some(Contribution::written(&mut dx));
+        product_back_with::<Backend, Dense, Grown>(
+            &backend, &mut batch, types, &matrix, slot, rows_of, written,
+        )
+        .unwrap();
+        let dc = Grown::finish(&backend, &mut batch, grads).unwrap();
+        queue.commit(batch).wait_host().unwrap();
+        let near = |got: &[f32], want: &[f32], case: &str| {
+            for (g, w) in got.iter().zip(want) {
+                assert!(
+                    (g - w).abs() <= 1e-4 * w.abs().max(1.0),
+                    "{case}: {got:?} instead of {want:?}"
+                );
+            }
+        };
+        near(
+            &dx.to_f32s(),
+            &central(&|x| grown_product(&matrix, c, x), &x, &dy),
+            "dx",
+        );
+        near(
+            &dc.to_f32s(),
+            &central(&|c| grown_product(&matrix, c[0], &x), &[c], &dy),
+            "dc",
+        );
+
+        let usage = TermUse {
+            dtype: DType::F32,
+            arithmetic: WeightArithmetic::Stored,
+            at: AddAt::Rounded,
+            inputs,
+            outputs,
+        };
+        let mut batch = queue.batch();
+        let mut share = Buffer::from_f32s(&vec![7.0; rows * inputs]);
+        let asked = TermGrads {
+            params: None,
+            dx: Some(Contribution::written(&mut share)),
+            dbase: None,
+        };
+        Grown::back(&backend, &mut batch, usage, &c, rows_of, asked).unwrap();
+        let mut grads = Grown::grads(&backend, &c).unwrap();
+        let short = Buffer::from_f32s(&x[..inputs]);
+        let mismatched = TermRows {
+            x: &short,
+            base: Some(&base),
+            dy: &dyb,
+        };
+        let slot = Some(((&c, Some(&mut grads)), AddAt::Rounded));
+        let refused = product_back_with::<Backend, Dense, Grown>(
+            &backend, &mut batch, types, &matrix, slot, mismatched, None,
+        );
+        assert_matches!(refused, Err(Error::Shape(_)));
+        let dc = Grown::finish(&backend, &mut batch, grads).unwrap();
+        queue.commit(batch).wait_host().unwrap();
+        assert_eq!(share.to_f32s(), vec![0.0; rows * inputs]);
+        assert_eq!(dc.to_f32s(), [0.0]);
     }
 }

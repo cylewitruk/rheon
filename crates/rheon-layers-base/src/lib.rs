@@ -12,6 +12,7 @@ pub mod load;
 mod reads;
 mod stats;
 mod term;
+mod term_back;
 
 pub use back::{
     AddGradient, Contribution, ElementwiseBack, ExactLinearBack, GradOrder, LinearBack, LinearGrad,
@@ -34,6 +35,10 @@ pub use stats::{TokenStats, TokenStatsBack};
 pub use term::{
     AddAt, AddTerm, ExactTerm, LowRank, LowRankProduct, LowRankRecord, NoTerm, Term, TermSlot,
     TermUse, borrow_slot, check_slot, product_with, rounded, slot_use,
+};
+pub use term_back::{
+    LowRankBack, LowRankGradient, LowRankGrads, LowRankOuts, TermBack, TermGrads, TermRows,
+    check_base, product_back_with,
 };
 
 use rheon_core::{

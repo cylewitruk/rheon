@@ -12,6 +12,8 @@ Writes `reference_terms.safetensors` beside this file. `{case}.{dtype}.…` hold
 
 - `linear`: 5 rows, 16 inputs, 9 outputs, rank 4: inputs longer than a register.
 - `feed_forward`: a SwiGLU of 8 wide rows and 12 between, with a term on each of gate, up and down (`{gate,up,down}.{w,a,b}`).
+- `back`: autograd's gradients of the low-rank part, `lora_B(lora_A(x)) * scaling` in f32 of `x` rounded to the activation type, for
+  `linear`'s rows and factors and an output gradient `dy`, f32: `da`, `db` and `dx`.
 """
 
 from pathlib import Path
@@ -58,5 +60,14 @@ for name, dtype in [("float32", torch.float32), ("bfloat16", torch.bfloat16)]:
     act = (F.silu(gate.float()).to(dtype).float() * up.float()).to(dtype)
     out[f"{key}.out"] = lora(act.float(), *parts["down"], SCALE, dtype).float()
     out[f"{key}.scale"] = torch.tensor([SCALE])
+
+for name, dtype in [("float32", torch.float32), ("bfloat16", torch.bfloat16)]:
+    key = f"linear.{name}"
+    x = out[f"{key}.x"].to(dtype).float().requires_grad_()
+    a, b = out[f"{key}.a"].clone().requires_grad_(), out[f"{key}.b"].clone().requires_grad_()
+    dy = normal(5, 9)
+    (F.linear(F.linear(x, a), b) * SCALE).backward(dy)
+    key = f"back.{name}"
+    out.update({f"{key}.dy": dy, f"{key}.da": a.grad, f"{key}.db": b.grad, f"{key}.dx": x.grad})
 
 save_file(out, Path(__file__).parent / "reference_terms.safetensors", metadata={"torch": torch.__version__})

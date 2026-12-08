@@ -4,44 +4,21 @@ mod common;
 
 use std::assert_matches;
 
-use common::{NAMED_TYPES, bits, buffer, empty, matrix, read, round, run, values};
+use common::{
+    NAMED_TYPES, bits, buffer, empty, low_rank, matrix, read, round, rounded, run, term_usage,
+    values,
+};
 use rheon_backend_cpu::{Backend, Batch, Matrix};
 use rheon_core::{
     Backend as _, Completion as _, DType, Dense, Error, Queue as _, Result, TensorDesc,
-    WeightArithmetic,
 };
-use rheon_layers_base::{
-    AddAt, AddTerm as _, LowRank, LowRankRecord, NoTerm, Product, Term, TermUse,
-};
+use rheon_layers_base::{AddAt, AddTerm as _, LowRank, NoTerm, Product, Term};
 use rheon_layers_ffn::{
     FeedForward, SwigluActivation as _, SwigluParams, SwigluTerms, SwigluWeights,
 };
 
-const STORED: WeightArithmetic = WeightArithmetic::Stored;
-
 fn fixture(name: &str) -> Vec<f32> {
     common::fixture("reference_terms", name)
-}
-
-/// A low-rank term of factors `a` (`[rank, inputs]`) and `b` (`[outputs, rank]`).
-fn low_rank(a: &[f32], b: &[f32], rank: usize, scale: f32) -> LowRankRecord<Backend> {
-    LowRankRecord {
-        a: buffer(DType::F32, a),
-        b: buffer(DType::F32, b),
-        rank,
-        scale,
-    }
-}
-
-/// How a product `[outputs, inputs]` on rows of type `t` takes a term added `at`.
-const fn usage(t: DType, at: AddAt, [outputs, inputs]: [usize; 2]) -> TermUse {
-    TermUse {
-        dtype: t,
-        arithmetic: STORED,
-        at,
-        inputs,
-        outputs,
-    }
 }
 
 /// Encodes with `encode`, commits, and waits; fails as either does.
@@ -80,15 +57,10 @@ fn product_as<T: Term<Backend>>(
     let at = term.map_or(AddAt::Rounded, |(_, at)| at);
     let record = term.map(|(record, _)| record);
     try_run(|b, batch| {
-        let usage = usage(t, at, shape);
+        let usage = term_usage(t, at, shape);
         product.encode_with::<Dense, T>(b, batch, usage, record, &buffer(t, x), &mut out)
     })?;
     Ok(read(t, &out))
-}
-
-/// `values`, rounded to `t`, so that a matrix holds what a model of that type would.
-fn rounded(t: DType, values: &[f32]) -> Vec<f32> {
-    values.iter().map(|&v| round(t, v)).collect()
 }
 
 /// Against PEFT's forward: its base product sums in another order. Measured, of the larger of a value and one: in `f32` at most
@@ -266,7 +238,7 @@ fn a_refused_term_leaves_its_batch_as_it_was() {
         // Work before it stays.
         b.add_term(batch, t, &buffer(t, &[0.5, 0.5]), &mut before)?;
         let (usage, x) = (
-            usage(t, AddAt::Rounded, [3, 4]),
+            term_usage(t, AddAt::Rounded, [3, 4]),
             buffer(t, &values(t, 8, 17)),
         );
         let refused =

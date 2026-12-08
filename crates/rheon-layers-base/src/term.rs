@@ -267,6 +267,20 @@ pub struct LowRankRecord<B: Backend> {
 }
 
 impl<B: Backend> LowRankRecord<B> {
+    /// Its rank, and the inputs and outputs of its product, as its factors' sizes give them. Fails for rank 0, or factors of sizes
+    /// no product has.
+    pub fn sizes(&self) -> Result<[usize; 3]> {
+        if self.rank == 0 {
+            return Err(Error::Shape("a low-rank term of rank 0".into()));
+        }
+        let width = |len: usize| TensorDesc::count_rows(DType::F32, self.rank, len);
+        Ok([
+            self.rank,
+            width(self.a.byte_len())?,
+            width(self.b.byte_len())?,
+        ])
+    }
+
     /// Fails unless its factors fit a product of `shape`, `[outputs, inputs]`, with a rank of one at least.
     fn fits(&self, [outputs, inputs]: [usize; 2]) -> Result<()> {
         if self.rank == 0 {
