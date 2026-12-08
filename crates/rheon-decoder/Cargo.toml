@@ -18,13 +18,6 @@ rheon-mixers.workspace = true
 rheon-states.workspace = true
 serde = { workspace = true, features = ["std"] }
 
-[target.'cfg(unix)'.dependencies]
-rheon-experts-ssd = { workspace = true, optional = true }
-
-[features]
-# N-gram tables read from disk, as rows that the host gathers (on Unix).
-tables-on-disk = ["dep:rheon-experts-ssd"]
-
 [dev-dependencies]
 half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "ffn", "moe", "residual", "ssm"] }

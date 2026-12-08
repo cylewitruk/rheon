@@ -6,30 +6,35 @@ use std::{
     fs,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use rheon_arch_qwen4::{FeedKind, Qwen4, Qwen4Plain};
 use rheon_arch_qwen35::{Qwen35, stacks};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
-    Backend as BackendTrait, Completion as _, DType, Dense, Draft, Drive, ExpertCatalog, ExpertKey,
-    Layered, QuantFormat, Sequence, Step, TensorDesc, TensorView,
-    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
+    Backend as BackendTrait, Completion as _, Cut, DType, Dense, Draft, Drive, ExpertCatalog,
+    ExpertKey, Layered, QuantFormat, Sequence, Step, TableRows, TensorDesc, TensorView,
+    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepPlan, StepShape},
     lower::Arch,
 };
 use rheon_experts::{Resident, SourceReader, Stacked};
+use rheon_experts_ssd::{DiskRows, Reading};
 use rheon_layers_moe::{Lists, OnHost};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, palette::Palette};
 use rheon_weights_safetensors::Safetensors;
 use std::collections::BTreeMap;
 
 use both::{Read, metal, values};
+use host::HostRows;
 use rows::{floats, gpu::near};
 
 mod both;
+#[path = "../../rheon-decoder/tests/host/mod.rs"]
+mod host;
 mod rows;
 
 type Source = Arc<Safetensors<Vec<u8>>>;
@@ -78,7 +83,14 @@ fn step<B: Read, A: Drive<B>>(
     tokens: &[u32],
     next: Option<u32>,
 ) -> Vec<f32> {
-    step_as(backend, (model, config), sequence, tokens, next, None)
+    step_paced(
+        backend,
+        (model, config),
+        sequence,
+        tokens,
+        (next, None),
+        &|| {},
+    )
 }
 
 /// As [`step`], or, given how many rows it keeps, a check of the tokens after the first, whose rows are staged checked.
@@ -89,6 +101,25 @@ fn step_as<B: Read, A: Drive<B>>(
     tokens: &[u32],
     next: Option<u32>,
     kept: Option<usize>,
+) -> Vec<f32> {
+    step_paced(
+        backend,
+        (model, config),
+        sequence,
+        tokens,
+        (next, kept),
+        &|| {},
+    )
+}
+
+/// As [`step_as`], calling `before_rows` before each landing that binds a part's gathered rows.
+fn step_paced<B: Read, A: Drive<B>>(
+    backend: &Arc<B>,
+    (model, config): (&A, &A::Config),
+    sequence: &mut Sequence<A::State, B>,
+    tokens: &[u32],
+    (next, kept): (Option<u32>, Option<usize>),
+    before_rows: &impl Fn(),
 ) -> Vec<f32> {
     let shape = match (kept, tokens.len()) {
         (Some(_), n) => StepShape::Verify { draft: n - 1 },
@@ -126,7 +157,7 @@ fn step_as<B: Read, A: Drive<B>>(
         let after = words(&**backend, &after.unwrap());
         values.bind(at, Bound::Buffer(after)).unwrap();
     }
-    let mut lands = lands.iter();
+    let mut lands = lands.iter().zip(rows_landings(&plan, &cuts));
     step.encode_segmented(
         &queue,
         &plan,
@@ -134,7 +165,13 @@ fn step_as<B: Read, A: Drive<B>>(
         &mut values,
         &[&*sequence],
         &cuts,
-        |at, values| model.land(at, lands.next().unwrap(), values),
+        |at, values| {
+            let (landing, rows) = lands.next().unwrap();
+            if rows {
+                before_rows();
+            }
+            model.land(at, landing, values)
+        },
     )
     .unwrap();
     let done = step.submit(&queue).unwrap();
@@ -150,6 +187,23 @@ fn step_as<B: Read, A: Drive<B>>(
         .collect()
 }
 
+/// Whether each landing of `cuts` binds a part's gathered rows: the last landing at a stage that reads them, after any that read ids
+/// or routes there.
+fn rows_landings<B: BackendTrait>(plan: &StepPlan<B>, cuts: &[Cut]) -> Vec<bool> {
+    let lands: Vec<usize> = (cuts.iter())
+        .filter_map(|cut| match cut {
+            Cut::Land(at) => Some(*at),
+            Cut::Submit(_) => None,
+        })
+        .collect();
+    let reads_rows = |at: usize| {
+        (plan.stages().get(at)).is_some_and(|stage| matches!(stage.block, Block::TokenRows { .. }))
+    };
+    (lands.iter().enumerate())
+        .map(|(i, &at)| reads_rows(at) && lands.get(i + 1) != Some(&at))
+        .collect()
+}
+
 /// The logits of `tokens` read in steps of `cuts` tokens, from a state that `start` makes.
 fn read<B: Read, A: Drive<B>>(
     start: impl Fn(&A) -> A::State,
@@ -159,16 +213,58 @@ fn read<B: Read, A: Drive<B>>(
     tokens: &[u32],
     cuts: &[usize],
 ) -> Vec<f32> {
+    read_paced(start, backend, (model, config), (tokens, cuts), &|| {})
+}
+
+/// As [`read`], calling `before_rows` before each landing that binds a part's gathered rows.
+fn read_paced<B: Read, A: Drive<B>>(
+    start: impl Fn(&A) -> A::State,
+    backend: &Arc<B>,
+    (model, config): (&A, &A::Config),
+    (tokens, cuts): (&[u32], &[usize]),
+    before_rows: &impl Fn(),
+) -> Vec<f32> {
     let mut sequence = Sequence::new(start(model));
     let mut all = Vec::new();
     let mut at = 0;
     for &cut in cuts {
         let next = tokens.get(at + cut).copied();
         let piece = &tokens[at..at + cut];
-        all.extend(step(backend, (model, config), &mut sequence, piece, next));
+        let model = (model, config);
+        all.extend(step_paced(
+            backend,
+            model,
+            &mut sequence,
+            piece,
+            (next, None),
+            before_rows,
+        ));
         at += cut;
     }
     all
+}
+
+/// Where two steps meet, each before it binds a part's gathered rows, so that both have started their gathers before either takes
+/// one. A step that waits a minute for the other fails.
+#[derive(Default)]
+struct Meet(Mutex<usize>, Condvar);
+
+impl Meet {
+    fn meet(&self) {
+        let mut arrived = self.0.lock().unwrap();
+        *arrived += 1;
+        let round = arrived.div_ceil(2);
+        self.1.notify_all();
+        let (_arrived, waited) = (self.1)
+            .wait_timeout_while(arrived, Duration::from_mins(1), |n| *n < 2 * round)
+            .unwrap();
+        assert!(!waited.timed_out(), "the other step never came to its rows");
+    }
+
+    /// How many times steps have come to it.
+    fn met(&self) -> usize {
+        *self.0.lock().unwrap()
+    }
 }
 
 /// Picks of each row, `vocab` wide, that are clear: where the best is more than `margin` above the next.
@@ -299,7 +395,9 @@ fn qwen35_on_metal_is_the_same_however_its_steps_are_cut() {
 
 mod qwen4 {
     use super::*;
-    use rheon_arch_qwen4::{Config, Experts, Qwen4Ops, catalog, load, load_dense, load_routed};
+    use rheon_arch_qwen4::{
+        Config, Experts, Qwen4Ops, catalog, load, load_dense, load_routed, load_with_rows,
+    };
     use rheon_layers_moe::{OfScoresParams, PartedParams, PartedWeights, Routes, RunsRouted};
 
     pub fn config(kind: &str) -> Config {
@@ -368,6 +466,64 @@ mod qwen4 {
     {
         let (catalog, store) = store(&*backend, config, source);
         load(backend, config, &Dense, source, catalog, store).unwrap()
+    }
+
+    /// The model with experts, its tables' rows gathered by the host as `H`.
+    pub type WithRows<B, H> = Qwen4<B, Dense, Resident<B>, OnHost, rheon_arch_qwen35::Route, H>;
+
+    /// The same model, its tables' rows gathered by the host from what `open` makes of each layer's table names.
+    pub fn moe_with_rows<B, H: TableRows>(
+        backend: Arc<B>,
+        config: &Config,
+        source: &Source,
+        open: impl Fn(&[String]) -> rheon_core::Result<H>,
+    ) -> WithRows<B, H>
+    where
+        B: Qwen4Ops<Dense>
+            + rheon_layers_moe::RouteSteps
+            + rheon_layers_moe::MoeBlock<rheon_layers_moe::Swiglu, Dense>
+            + rheon_layers_base::Add
+            + rheon_layers_embed::NGramIds
+            + rheon_layers_embed::StreamGate
+            + rheon_layers_ssm::ShortConv,
+        Resident<B>: rheon_core::ExpertStore<B>,
+    {
+        let held = store(&*backend, config, source);
+        let routed = |_: &B, _: &ExpertCatalog<Experts<Dense>>, _: &Resident<B>| Ok(OnHost);
+        load_with_rows(backend, config, &Dense, source, held, routed, Some(&open)).unwrap()
+    }
+
+    /// The bits of the logits of `tokens`, read in steps of `cuts` tokens by the made-up Qwen4 with experts whose tables' rows the
+    /// host gathers from what `open` makes.
+    pub fn rows_read<B, H: TableRows>(
+        backend: &Arc<B>,
+        config: &Config,
+        source: &Source,
+        open: impl Fn(&[String]) -> rheon_core::Result<H>,
+        (tokens, cuts): (&[u32], &[usize]),
+    ) -> Vec<u32>
+    where
+        B: Read
+            + rheon_core::ReadBack
+            + Qwen4Ops<Dense>
+            + rheon_layers_moe::RouteSteps
+            + rheon_layers_moe::MoeBlock<rheon_layers_moe::Swiglu, Dense>
+            + rheon_layers_base::Add
+            + rheon_layers_embed::NGramIds
+            + rheon_layers_embed::StreamGate
+            + rheon_layers_ssm::ShortConv,
+        Resident<B>: rheon_core::ExpertStore<B>,
+    {
+        let model = moe_with_rows(Arc::clone(backend), config, source, open);
+        let read = read(
+            |m| m.state().unwrap(),
+            backend,
+            &model,
+            model.config(),
+            tokens,
+            cuts,
+        );
+        bits(&read)
     }
 
     pub fn dense<B: Qwen4Ops<Dense>>(
@@ -658,84 +814,68 @@ impl Drop for OnDisk {
     }
 }
 
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
 #[test]
-fn qwen4_tables_on_disk_give_the_bytes_of_tables_in_memory() {
+fn qwen4_rows_the_host_gathers_give_the_bytes_of_tables_in_memory() {
     let disk = OnDisk::new();
     let source = source("rheon-arch-qwen4", "moe");
     let tokens = tokens(&source);
     let n = tokens.len();
     let mut pieces = vec![5, 6];
     pieces.resize(pieces.len() + n - 12, 1);
+    // A small cache, so that rows are read as well as found.
+    let reading = Reading {
+        window: 4096,
+        threads: 4,
+        budget: 8 * 1024,
+    };
+    let from_disk = |names: &[String]| DiskRows::open(&disk.0, names, reading);
+    let made_up = |names: &[String]| HostRows::of(&*source, names);
+    let cpu = Arc::new(Cpu::new());
+    let gpu = Arc::new(metal());
     for guessing in [false, true] {
-        let mut memory = qwen4::config("moe");
-        memory.guessing = guessing;
-        let mut on_disk = memory.clone();
-        // A small cache, so that rows are read as well as found.
-        let reading = rheon_experts_ssd::Reading {
-            window: 4096,
-            threads: 4,
-            budget: 8 * 1024,
-        };
-        on_disk.tables = Some(rheon_arch_qwen4::TablesOnDisk {
-            dir: disk.0.clone(),
-            reading,
-        });
-        let cpu = Arc::new(Cpu::new());
-        let gpu = Arc::new(metal());
+        let mut config = qwen4::config("moe");
+        config.guessing = guessing;
         for cuts in [&[n - 1][..], &pieces] {
             let name = format!("guessing {guessing}, {} steps", cuts.len());
-            let want = read(
+            let read_by = (&tokens[..], cuts);
+            let memory = qwen4::moe(Arc::clone(&cpu), &config, &source);
+            let want = bits(&read(
                 |m| m.state().unwrap(),
                 &cpu,
-                &qwen4::moe(Arc::clone(&cpu), &memory, &source),
                 &memory,
+                &config,
                 &tokens,
                 cuts,
-            );
-            let got = read(
-                |m| m.state().unwrap(),
-                &cpu,
-                &qwen4::moe(Arc::clone(&cpu), &on_disk, &source),
-                &on_disk,
-                &tokens,
-                cuts,
-            );
-            assert!(
-                got.iter()
-                    .map(|v| v.to_bits())
-                    .eq(want.iter().map(|v| v.to_bits())),
-                "CPU, {name}"
-            );
-            let want = read(
+            ));
+            let got = qwen4::rows_read(&cpu, &config, &source, from_disk, read_by);
+            assert_eq!(got, want, "CPU, from disk, {name}");
+            let got = qwen4::rows_read(&cpu, &config, &source, made_up, read_by);
+            assert_eq!(got, want, "CPU, made up, {name}");
+            let memory = qwen4::moe(Arc::clone(&gpu), &config, &source);
+            let want = bits(&read(
                 |m| m.state().unwrap(),
                 &gpu,
-                &qwen4::moe(Arc::clone(&gpu), &memory, &source),
                 &memory,
+                &config,
                 &tokens,
                 cuts,
-            );
-            let got = read(
-                |m| m.state().unwrap(),
-                &gpu,
-                &qwen4::moe(Arc::clone(&gpu), &on_disk, &source),
-                &on_disk,
-                &tokens,
-                cuts,
-            );
-            assert!(
-                got.iter()
-                    .map(|v| v.to_bits())
-                    .eq(want.iter().map(|v| v.to_bits())),
-                "Metal, {name}"
-            );
+            ));
+            let got = qwen4::rows_read(&gpu, &config, &source, from_disk, read_by);
+            assert_eq!(got, want, "Metal, from disk, {name}");
+            let got = qwen4::rows_read(&gpu, &config, &source, made_up, read_by);
+            assert_eq!(got, want, "Metal, made up, {name}");
         }
         // A check kept in part, then a fork, as if never checked.
-        let model = qwen4::moe(Arc::clone(&gpu), &on_disk, &source);
+        let model = qwen4::moe_with_rows(Arc::clone(&gpu), &config, &source, from_disk);
         after_a_check(
             |m| m.state().unwrap(),
             &gpu,
             &model,
-            &on_disk,
+            model.config(),
             &tokens,
             (9, 3),
         );
@@ -747,42 +887,38 @@ fn steps_encoded_at_once_on_one_model_read_their_own_rows() {
     let disk = OnDisk::new();
     let source = source("rheon-arch-qwen4", "moe");
     let tokens = tokens(&source);
-    let mut config = qwen4::config("moe");
-    let reading = rheon_experts_ssd::Reading {
+    let reading = Reading {
         window: 4096,
         threads: 4,
         budget: 0,
     };
-    config.tables = Some(rheon_arch_qwen4::TablesOnDisk {
-        dir: disk.0.clone(),
-        reading,
-    });
     let gpu = Arc::new(metal());
-    let model = qwen4::moe(Arc::clone(&gpu), &config, &source);
-    // Two prompts of other tokens, each read token by token, alone and then at once on two threads.
+    let model = qwen4::moe_with_rows(
+        Arc::clone(&gpu),
+        &qwen4::config("moe"),
+        &source,
+        |names: &[String]| DiskRows::open(&disk.0, names, reading),
+    );
+    let config = model.config();
+    // Two prompts of other tokens, each read token by token, alone and then at once on two threads, which meet before each binding of
+    // rows: both steps' gathers are under way then, so one that read the other's rows would differ.
     let other: Vec<u32> = tokens.iter().rev().copied().collect();
     let cuts = vec![1; tokens.len() - 1];
-    let alone = |words: &[u32]| read(|m| m.state().unwrap(), &gpu, &model, &config, words, &cuts);
-    let (a, b) = (alone(&tokens), alone(&other));
-    for _ in 0..3 {
-        let (got_a, got_b) = std::thread::scope(|scope| {
-            let a = scope.spawn(|| alone(&tokens));
-            let b = scope.spawn(|| alone(&other));
-            (a.join().unwrap(), b.join().unwrap())
-        });
-        assert!(
-            got_a
-                .iter()
-                .map(|v| v.to_bits())
-                .eq(a.iter().map(|v| v.to_bits()))
-        );
-        assert!(
-            got_b
-                .iter()
-                .map(|v| v.to_bits())
-                .eq(b.iter().map(|v| v.to_bits()))
-        );
-    }
+    let start = |m: &qwen4::WithRows<_, DiskRows>| m.state().unwrap();
+    let paced = |words: &[u32], before_rows: &dyn Fn()| {
+        let read_by = (words, &cuts[..]);
+        read_paced(start, &gpu, (&model, config), read_by, &before_rows)
+    };
+    let (a, b) = (paced(&tokens, &|| {}), paced(&other, &|| {}));
+    let meet = Meet::default();
+    let (got_a, got_b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| paced(&tokens, &|| meet.meet()));
+        let b = scope.spawn(|| paced(&other, &|| meet.meet()));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert!(meet.met() > 0, "no rows bound");
+    assert_eq!(bits(&got_a), bits(&a));
+    assert_eq!(bits(&got_b), bits(&b));
 }
 
 /// The route of a Qwen4 with experts finished on the device.

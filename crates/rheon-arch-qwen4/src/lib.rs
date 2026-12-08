@@ -10,12 +10,10 @@ mod config;
 mod hash;
 mod model;
 
-#[cfg(unix)]
-pub use config::TablesOnDisk;
 pub use config::{Config, FeedKind, LayerKind, NGramSettings};
 pub use hash::hash;
 pub use model::{
     IndexedAttention, Mixer, Qwen4, Qwen4Dense, Qwen4Moe, Qwen4Ops, Qwen4Plain, catalog,
-    expert_names, load, load_dense, load_routed, routers, stacks, stored,
+    expert_names, load, load_dense, load_routed, load_with_rows, routers, stacks, stored,
 };
 pub use rheon_arch_qwen35::{Experts, names, stacks as mlx_stacks};

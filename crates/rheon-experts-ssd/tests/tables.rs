@@ -4,8 +4,8 @@
 
 use std::{collections::BTreeMap, fs, path::PathBuf};
 
-use rheon_core::{DType, TensorDesc, TensorView};
-use rheon_experts_ssd::{Reading, TableRows};
+use rheon_core::{DType, GatherRows as _, TableRows, TensorDesc, TensorView};
+use rheon_experts_ssd::{DiskRows, Reading};
 use rheon_weights_safetensors::write;
 
 /// Bytes of a row: 64 `bf16` values.
@@ -72,8 +72,10 @@ fn shards(folder: &Folder, rows: &[u64]) -> Vec<String> {
     names
 }
 
-fn gathered(table: &TableRows, ids: &[u64]) -> Vec<u8> {
-    let mut out = vec![0; ids.len() * table.row_bytes()];
+/// Rows `ids` of `table`, through the contract.
+fn gathered(table: &impl TableRows, ids: &[u64]) -> Vec<u8> {
+    let (dtype, width) = table.values();
+    let mut out = vec![0; ids.len() * width * dtype.size_bytes()];
     table.gather(ids).unwrap().finish(&mut out).unwrap();
     out
 }
@@ -89,7 +91,7 @@ fn rows_are_read_across_shards_of_any_length_with_any_window() {
     let names = shards(&folder, &[100, 100, 37]);
     let ids = [0, 99, 100, 101, 199, 200, 236, 5, 99, 5, 150];
     for (window, threads) in [(ROW, 1), (4096, 4), (16384, 16), (64, 2)] {
-        let table = TableRows::open(
+        let table = DiskRows::open(
             &folder.0,
             &names,
             Reading {
@@ -100,6 +102,7 @@ fn rows_are_read_across_shards_of_any_length_with_any_window() {
         )
         .unwrap();
         assert_eq!((table.rows(), table.row_bytes()), (237, ROW));
+        assert!(gathered(&table, &[]).is_empty(), "no ids, no bytes");
         assert_eq!(
             gathered(&table, &ids),
             want(&ids),
@@ -114,7 +117,7 @@ fn rows_in_memory_are_not_read_again_and_a_small_budget_keeps_bytes() {
     let names = shards(&folder, &[64, 64]);
     let ids: Vec<u64> = (0..40).map(|i| (i * 7) % 128).collect();
     // A budget of 10 rows, less than a gather's.
-    let table = TableRows::open(
+    let table = DiskRows::open(
         &folder.0,
         &names,
         Reading {
@@ -127,7 +130,7 @@ fn rows_in_memory_are_not_read_again_and_a_small_budget_keeps_bytes() {
     for _ in 0..3 {
         assert_eq!(gathered(&table, &ids), want(&ids));
     }
-    let table = TableRows::open(
+    let table = DiskRows::open(
         &folder.0,
         &names,
         Reading {
@@ -147,7 +150,7 @@ fn rows_in_memory_are_not_read_again_and_a_small_budget_keeps_bytes() {
 fn rows_past_the_table_and_failing_reads_fail() {
     let folder = Folder::new("fail");
     let names = shards(&folder, &[10, 10]);
-    let table = TableRows::open(
+    let table = DiskRows::open(
         &folder.0,
         &names,
         Reading {
@@ -192,15 +195,15 @@ fn shards_unlike_each_other_are_refused() {
         threads: 1,
         budget: 0,
     };
-    assert!(TableRows::open(&folder.0, &[names[0].clone(), "odd".into()], reading).is_err());
-    assert!(TableRows::open(&folder.0, &["missing".into()], reading).is_err());
+    assert!(DiskRows::open(&folder.0, &[names[0].clone(), "odd".into()], reading).is_err());
+    assert!(DiskRows::open(&folder.0, &["missing".into()], reading).is_err());
 }
 
 #[test]
 fn the_cache_keeps_the_rows_last_asked_for() {
     let folder = Folder::new("recent");
     let names = shards(&folder, &[8]);
-    let table = TableRows::open(
+    let table = DiskRows::open(
         &folder.0,
         &names,
         Reading {
@@ -241,8 +244,8 @@ fn windows_too_large_and_rows_of_no_bytes_are_refused_and_empty_shards_kept() {
         threads: 1,
         budget: 0,
     };
-    assert!(TableRows::open(&folder.0, &names, huge).is_err());
-    let table = TableRows::open(
+    assert!(DiskRows::open(&folder.0, &names, huge).is_err());
+    let table = DiskRows::open(
         &folder.0,
         &names,
         Reading {
@@ -267,5 +270,5 @@ fn windows_too_large_and_rows_of_no_bytes_are_refused_and_empty_shards_kept() {
         threads: 1,
         budget: 0,
     };
-    assert!(TableRows::open(&folder.0, &["flat".into()], reading).is_err());
+    assert!(DiskRows::open(&folder.0, &["flat".into()], reading).is_err());
 }

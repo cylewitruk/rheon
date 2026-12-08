@@ -1,13 +1,11 @@
 //! Parts that add to the streams what they make of the step's tokens.
 
-use std::fmt;
+use std::{convert::Infallible, fmt, marker::PhantomData};
 
 use rheon_core::{
-    Backend, DType, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc, WeightArithmetic,
-    ir::Effect,
+    Backend, DType, DeviceBuffer as _, Error, GatherRows as _, QuantFormat, Result, TableRows,
+    TensorDesc, TensorView, WeightArithmetic, ir::Effect,
 };
-#[cfg(all(unix, feature = "tables-on-disk"))]
-use rheon_experts_ssd::{Gather, TableRows};
 use rheon_layers_base::{
     BiasedLinear, Binary, Elementwise, Embedding, KeptTensor, NormParams, Product, RmsNormOnce,
 };
@@ -68,16 +66,16 @@ pub trait TokenPart<B: Backend, Q: QuantFormat, S: State<B>>: 'static {
         Err(Error::Unsupported("a part without ids of rows"))
     }
 
-    /// Starts gathering the rows that `ids`, the bytes of [`ids`](Self::ids)'s buffer, name, from tables on the host's disk.
+    /// Starts gathering the rows that `ids`, the bytes of [`ids`](Self::ids)'s buffer, name, from tables whose rows the host gathers.
     fn start(params: &Self::Params, weights: &Self::Weights, ids: &[u8]) -> Result<Self::Pending> {
         let _ = (params, weights, ids);
-        Err(Error::Unsupported("a part without tables on disk"))
+        Err(Error::Unsupported("a part without rows from the host"))
     }
 
     /// The rows of `pending`, once gathered, in a buffer of `backend`, as [`encode`](Self::encode) takes them.
     fn finish(backend: &B, params: &Self::Params, pending: Self::Pending) -> Result<B::Buffer> {
         let _ = (backend, params, pending);
-        Err(Error::Unsupported("a part without tables on disk"))
+        Err(Error::Unsupported("a part without rows from the host"))
     }
 }
 
@@ -153,9 +151,17 @@ impl<B: Backend, S: State<B>, C: State<B>> Holds<B, S> for Either<S, C> {
 ///
 /// For each row: its ids ([`NGramIds`]); the rows of `tables` they name, side by side; a key per stream and a value of that; the
 /// streams and keys normed, each stream on its own; the gate ([`StreamGate`]); that normed; its convolution ([`ShortConv`]); and the
-/// streams plus `T(gated + conv)`.
-#[derive(Clone, Copy, Debug)]
-pub struct NGrams;
+/// streams plus `T(gated + conv)`. Its tables are in memory, or rows `R` that the host gathers.
+#[derive(Debug)]
+pub struct NGrams<R = Infallible>(PhantomData<fn() -> R>);
+
+impl<R> Clone for NGrams<R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R> Copy for NGrams<R> {}
 
 /// Settings of [`NGrams`].
 #[derive(Clone, Debug, PartialEq)]
@@ -211,30 +217,28 @@ impl NGramsParams {
 
 /// Where a part's tables are.
 #[derive(Debug)]
-pub enum Tables<M> {
+pub enum Tables<M, R = Infallible> {
     /// In memory: one matrix, `[rows, width]`, which the device reads by ids it makes.
     InMemory(M),
-    /// On the host's disk: rows that the host gathers by ids the device makes, and binds.
-    #[cfg(all(unix, feature = "tables-on-disk"))]
-    OnDisk(TableRows),
+    /// Rows that the host gathers by ids the device makes, and binds.
+    FromHost(R),
 }
 
-impl<M> Tables<M> {
+impl<M, R> Tables<M, R> {
     /// The matrix, if the tables are in memory.
     pub const fn in_memory(&self) -> Option<&M> {
         match self {
             Self::InMemory(matrix) => Some(matrix),
-            #[cfg(all(unix, feature = "tables-on-disk"))]
-            Self::OnDisk(_) => None,
+            Self::FromHost(_) => None,
         }
     }
 }
 
 /// Weights of [`NGrams`].
 #[derive(Debug)]
-pub struct NGramsWeights<M, B: Backend> {
+pub struct NGramsWeights<M, B: Backend, R = Infallible> {
     /// The tables.
-    pub tables: Tables<M>,
+    pub tables: Tables<M, R>,
     /// Keys, `[streams · hidden, embedding]`.
     pub key: Product<M, B>,
     /// Value, `[hidden, embedding]`.
@@ -249,7 +253,7 @@ pub struct NGramsWeights<M, B: Backend> {
     pub conv: B::Buffer,
 }
 
-impl<B, Q, S> TokenPart<B, Q, S> for NGrams
+impl<B, Q, S, R> TokenPart<B, Q, S> for NGrams<R>
 where
     B: NGramIds
         + Embedding<Q>
@@ -260,13 +264,11 @@ where
         + Elementwise,
     Q: QuantFormat,
     S: Holds<B, Recurrent>,
+    R: TableRows,
 {
     type Params = NGramsParams;
-    type Weights = NGramsWeights<B::Matrix, B>;
-    #[cfg(all(unix, feature = "tables-on-disk"))]
-    type Pending = (Gather, usize);
-    #[cfg(not(all(unix, feature = "tables-on-disk")))]
-    type Pending = Never;
+    type Weights = NGramsWeights<B::Matrix, B, R>;
+    type Pending = (R::Gather, usize);
 
     fn check(
         params: &NGramsParams,
@@ -293,8 +295,7 @@ where
             norm.check_bytes(weight.byte_len())?;
         }
         TensorDesc::new(DType::F32, [wide, p.taps]).check_bytes(weights.conv.byte_len())?;
-        #[cfg(all(unix, feature = "tables-on-disk"))]
-        if let Tables::OnDisk(rows) = &weights.tables
+        if let Tables::FromHost(rows) = &weights.tables
             && rows.values() != (p.dtype, p.width)
         {
             return Err(Error::Shape(format!(
@@ -351,10 +352,9 @@ where
                 made = embedded;
                 &made
             }
-            #[cfg(all(unix, feature = "tables-on-disk"))]
-            (Tables::OnDisk(_), None) => {
+            (Tables::FromHost(_), None) => {
                 return Err(Error::InvalidConfig(
-                    "tables on disk without the rows gathered".into(),
+                    "tables from the host without the rows gathered".into(),
                 ));
             }
         };
@@ -440,9 +440,8 @@ where
         Ok(ids)
     }
 
-    #[cfg(all(unix, feature = "tables-on-disk"))]
-    fn start(_: &NGramsParams, weights: &Self::Weights, ids: &[u8]) -> Result<(Gather, usize)> {
-        let Tables::OnDisk(tables) = &weights.tables else {
+    fn start(_: &NGramsParams, weights: &Self::Weights, ids: &[u8]) -> Result<Self::Pending> {
+        let Tables::FromHost(tables) = &weights.tables else {
             return Err(Error::InvalidConfig("tables in memory gathered".into()));
         };
         let ids: Vec<u64> = (ids.as_chunks::<4>().0.iter())
@@ -451,16 +450,11 @@ where
         Ok((tables.gather(&ids)?, ids.len()))
     }
 
-    #[cfg(all(unix, feature = "tables-on-disk"))]
-    fn finish(
-        backend: &B,
-        p: &NGramsParams,
-        (gather, count): (Gather, usize),
-    ) -> Result<B::Buffer> {
+    fn finish(backend: &B, p: &NGramsParams, (gather, count): Self::Pending) -> Result<B::Buffer> {
         let desc = TensorDesc::new(p.dtype, [count, p.width]);
         let mut bytes = vec![0; desc.byte_len()];
         gather.finish(&mut bytes)?;
-        backend.upload(&rheon_core::TensorView::new(desc, &bytes)?)
+        backend.upload(&TensorView::new(desc, &bytes)?)
     }
 }
 

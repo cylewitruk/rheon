@@ -29,6 +29,7 @@ pub mod pins;
 pub mod quant;
 pub mod records;
 pub mod sequence;
+pub mod table;
 pub mod tensor;
 
 pub use arch::{Architecture, Commit, SequenceState};
@@ -58,6 +59,7 @@ pub use records::{
     encode_record,
 };
 pub use sequence::{Boundary, Cut, Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
+pub use table::{GatherRows, TableRows};
 pub use tensor::{Described, Layered, TensorDesc, TensorSource, TensorView};
 
 /// What [`best_token`] says of a row with a score that isn't a number.
