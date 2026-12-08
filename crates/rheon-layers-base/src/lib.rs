@@ -5,10 +5,16 @@
 
 #![forbid(unsafe_code)]
 
+mod back;
 mod choose;
 pub mod load;
 mod reads;
+mod stats;
 
+pub use back::{
+    AddGradient, Contribution, ElementwiseBack, GradOrder, LinearBack, LinearGrad, RmsNormBack,
+    RmsNormOnceBack, Running,
+};
 pub use choose::{
     Choices, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome, kernel_chooses,
     kernel_counts, kernel_settings,
@@ -18,6 +24,7 @@ pub use reads::{
     Checked, CheckedCell, Operand, Operation, Read, Reading, Reads, Usage, checked, read, read_all,
     reading,
 };
+pub use stats::{TokenStats, TokenStatsBack};
 
 use rheon_core::{
     Backend, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result, SequenceState,

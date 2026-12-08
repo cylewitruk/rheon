@@ -40,6 +40,8 @@ mod attend;
 #[cfg(feature = "attn")]
 mod attn;
 #[cfg(feature = "base")]
+mod back;
+#[cfg(feature = "base")]
 mod base;
 #[cfg(feature = "ssm")]
 mod conv;
@@ -66,6 +68,8 @@ mod residual;
 #[cfg(feature = "ssm")]
 mod ssm;
 
+#[cfg(feature = "base")]
+pub use back::Fold;
 #[cfg(feature = "base")]
 pub use base::{Matrix, Stored};
 
@@ -500,6 +504,8 @@ enum Command {
     #[cfg(feature = "attn")]
     Index(index::Op),
     #[cfg(feature = "base")]
+    Back(back::Op),
+    #[cfg(feature = "base")]
     Base(base::Op),
     #[cfg(feature = "ssm")]
     Conv(conv::Op),
@@ -507,6 +513,8 @@ enum Command {
     Embed(embed::Op),
     #[cfg(feature = "ffn")]
     Ffn(ffn::Op),
+    #[cfg(feature = "ffn")]
+    FfnBack(ffn::Back),
     #[cfg(feature = "moe")]
     Moe(Box<moe::Op>),
     #[cfg(feature = "moe")]
@@ -532,6 +540,8 @@ impl Command {
             #[cfg(feature = "attn")]
             Self::Index(op) => op.run(),
             #[cfg(feature = "base")]
+            Self::Back(op) => op.run(),
+            #[cfg(feature = "base")]
             Self::Base(op) => op.run(),
             #[cfg(feature = "ssm")]
             Self::Conv(op) => op.run(),
@@ -539,6 +549,8 @@ impl Command {
             Self::Embed(op) => op.run(),
             #[cfg(feature = "ffn")]
             Self::Ffn(op) => op.run(),
+            #[cfg(feature = "ffn")]
+            Self::FfnBack(op) => op.run(),
             #[cfg(feature = "moe")]
             Self::Moe(op) => op.run(),
             #[cfg(feature = "moe")]

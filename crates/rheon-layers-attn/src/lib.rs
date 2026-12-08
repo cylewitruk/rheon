@@ -40,13 +40,14 @@ use rheon_layers_base::Linear;
 pub use rheon_core::CacheRows;
 
 pub use attend::{
-    Attend, AttendParams, AttendPicked, Combine, Combining, HeadWidths, KeyedRows, ScoreStep, Sink,
-    Softmax, UNPICKED, check_attend, check_attend_picked,
+    Attend, AttendBack, AttendGradients, AttendParams, AttendPicked, Combine, Combining,
+    HeadWidths, KeyedGradients, KeyedRows, ScoreStep, Sink, Softmax, UNPICKED, check_attend,
+    check_attend_back, check_attend_picked,
 };
 pub use index::{
     BlockOrder, PickBlocks, PoolKeys, PooledRows, best_blocks, check_pick_blocks, check_pool_keys,
 };
-pub use rotate::{Frequencies, Rotate, RotateParams, Scaling, Span, check_rotate};
+pub use rotate::{Frequencies, Rotate, RotateBack, RotateParams, Scaling, Span, check_rotate};
 pub use sources::Sources;
 
 /// Sizes and settings of a latent-attention layer.

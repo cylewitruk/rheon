@@ -1,10 +1,18 @@
 //! Dense feed-forward layers.
 
-use rheon_core::{QuantFormat, Result, backend::DeviceBuffer as _};
-use rheon_layers_base::Linear;
-use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluActivation, SwigluParams};
+use rheon_core::{DType, QuantFormat, Result, TensorDesc, backend::DeviceBuffer as _};
+use rheon_layers_base::{Contribution, Linear, LinearBack};
+use rheon_layers_ffn::{
+    ExactFeedForward, FeedForward, FeedForwardBack, SwigluActivation, SwigluBack, SwigluParams,
+};
 
-use crate::{Backend, Batch, Buffer, Command, base::Matrix, element::Element, math::swiglu};
+use crate::{
+    Backend, Batch, Buffer, Command,
+    back::{Out, silu_slope},
+    base::Matrix,
+    element::Element,
+    math::{maximum, minimum, silu, swiglu},
+};
 
 /// The activation, elementwise.
 pub struct Op {
@@ -24,6 +32,52 @@ impl Op {
             .map(|(&gate, &up)| swiglu(self.t, gate, up, self.clamp))
             .collect();
         self.t.write(&self.out, &values)
+    }
+}
+
+/// The activation's gradients, elementwise.
+pub struct Back {
+    t: Element,
+    clamp: Option<f32>,
+    gate: Buffer,
+    up: Buffer,
+    dy: Buffer,
+    dgate: Out,
+    dup: Out,
+}
+
+impl Back {
+    pub fn run(self) -> Result<()> {
+        let (gate, up) = (self.t.read(&self.gate), self.t.read(&self.up));
+        let dy = Element::F32.read(&self.dy);
+        let limit = self.clamp.map(|limit| self.t.round(limit));
+        let mut dgate = Vec::with_capacity(dy.len());
+        let mut dup = Vec::with_capacity(dy.len());
+        for ((&g, &u), &dy) in gate.iter().zip(&up).zip(&dy) {
+            // What lies at or past a limit has no gradient.
+            let (g, u, gate_kept, up_kept) = match limit {
+                Some(limit) => (
+                    minimum(g, limit),
+                    minimum(maximum(u, -limit), limit),
+                    g < limit,
+                    u > -limit && u < limit,
+                ),
+                None => (g, u, true, true),
+            };
+            dgate.push(if gate_kept {
+                dy * u * silu_slope(g)
+            } else {
+                0.0
+            });
+            // The forward multiplies `up` by `T(silu(gate))`.
+            dup.push(if up_kept {
+                dy * self.t.round(silu(g))
+            } else {
+                0.0
+            });
+        }
+        self.dgate.put(dgate)?;
+        self.dup.put(dup)
     }
 }
 
@@ -56,3 +110,38 @@ impl<Q: QuantFormat> FeedForward<Q> for Backend where Self: Linear<Q, Matrix = M
 
 /// Every row is computed on its own, in a fixed order.
 impl<Q: QuantFormat> ExactFeedForward<Q> for Backend where Self: Linear<Q, Matrix = Matrix> {}
+
+impl SwigluBack for Backend {
+    fn swiglu_back(
+        &self,
+        batch: &mut Batch,
+        params: &SwigluParams,
+        [gate, up]: [&Buffer; 2],
+        dy: &Buffer,
+        [dgate, dup]: [Contribution<'_, Self>; 2],
+    ) -> Result<()> {
+        let t = Element::new(params.dtype)?;
+        let rows = t.rows(gate, params.intermediate)?;
+        params.inner(rows).check_bytes(up.byte_len())?;
+        let gradients = TensorDesc::new(DType::F32, [rows, params.intermediate]);
+        for buffer in [dy, &*dgate.out, &*dup.out] {
+            gradients.check_bytes(buffer.byte_len())?;
+        }
+        batch.run(Command::FfnBack(Back {
+            t,
+            clamp: params.clamp,
+            gate: gate.alias(),
+            up: up.alias(),
+            dy: dy.alias(),
+            dgate: Out::new(&dgate),
+            dup: Out::new(&dup),
+        }));
+        Ok(())
+    }
+}
+
+/// Uses the default composition.
+impl<Q: QuantFormat> FeedForwardBack<Q> for Backend where
+    Self: Linear<Q, Matrix = Matrix> + LinearBack<Q>
+{
+}
