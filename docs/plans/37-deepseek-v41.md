@@ -1,0 +1,320 @@
+# DeepSeek-V4.1
+
+DeepSeek-V4.1 keeps what GLM-5 has (hyper-connections, routed experts with a shared one, an index) and adds: one key-value head that
+keys and values both come from, a window of recent rows read beside compressed entries that an index picks, entries and picks that
+layers share, a two-level index, n-gram embeddings inside the stack, and weights in FP8 and FP4 with block scales. It is the first
+model rheon composes on the decoder with hyper-connections.
+
+What other families can use goes to the shared crates, each change held against three unlike families: formats with block scales,
+rounding in blocks, rotation options and YaRN, attention over several sources, a gated reduction, keeping the best of scores on the
+device, states and values that layers share, and arithmetic values of residuals, experts and the head. What only DeepSeek does stays in
+`arch-deepseek4`, built from those parts: its keys and reading, the compressor and index as a whole, candidate blocks, the grouped
+output, its n-gram part and gate, its token map and chat format.
+
+## What is right
+
+The authors' code: `inference/model.py`, `inference/engram.py` and `inference/kernel.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1017` at
+revision `08c8657f02291e11b6f6b63e0e16014f8e748518`, which the README calls the reference implementation. The base
+`DeepSeek-V4.1-Flash` at `314113f8a7dadb388215396ba5fbee2c610a04d6` has the same inference files, settings, tokenizer and tensor names.
+Step 1 checks whether transformers has the `deepseek_v41` type the settings name; if it does, at a pinned version, it is a second
+check, not the reference.
+
+The reference runs in two ways:
+
+- **One prompt from place 0, then one token a step.** The compressor's and the window's writes after place 0 assume one token
+  (`model.py:476`, `model.py:718`), so fixtures are made that way. Prompts cut anywhere are compared within rheon, against rheon's
+  own token-by-token path.
+- **Its kernels are TileLang, for CUDA.** The fixture generator runs `model.py` and `engram.py` as they are, with `kernel.py`'s six
+  functions replaced by torch functions that follow each kernel's arithmetic: GEMMs that scale each 32-wide block's partial sum
+  (`kernel.py:251`, `kernel.py:550`); attention as an online softmax over blocks of 64 entries, exponentials rounded to `bf16` for the
+  product with values, the sink added to the denominator, a floor of -10^30 (`kernel.py:324-382`); the quantizers and the balancing as
+  written. Until the replacements are checked against outputs captured from the six kernels on a CUDA device, results against them
+  are provisional, and the plan says so where it quotes them.
+
+No other engine is in scope for comparison.
+
+| Model type | In scope |
+| ---- | ---- |
+| `deepseek_v41`, text | Yes |
+| Its layer that guesses a block of tokens (DSpark) | No (below) |
+| Its vision encoder | No (below) |
+
+## The open checkpoint
+
+From `config.json` (`text_config`): 40 layers of 5,120; 64 query heads of 512 and one key-value head of 512, its last 64 channels
+turning; the query through a rank of 1,280; the output in 8 groups through a rank of 1,024 each; a window of 128 rows; 384 experts of
+2,304, 6 a row, one shared; `sqrtsoftplus` scores, a bias to pick, weights divided by their sum and scaled by 1.5; SwiGLU limited at
+10; RMSNorm epsilon 10^-20; 4 streams, 20 rounds of balancing, mix epsilon 10^-6; a context of 1,048,576 rows. Token ids: begin 0,
+end 1; the model's pad, which the n-gram hash uses, is 2 (`engram_pad_token_id`), apart from the tokenizer configuration's padding.
+
+| Layers (0-based) | Compression | Writes | Reads |
+| ---- | ---- | ---- | ---- |
+| 0, 1 | None: the window only | | |
+| 2 to 19 | 2 rows to 1 | 2, 8 and 14: entries, index keys, picks | The last source's entries, keys and picks |
+| 20 to 39 | 1 to 1 | 20: entries, index keys, picks, candidate blocks; 24, 28, 32 and 36: picks | Layer 20's entries, keys and candidates; the last source's picks |
+
+Every layer also writes its own window. Rotation: theta 10^4 in window-only layers; 1.6 · 10^5 with YaRN (factor 16, 65,536 rows,
+`beta_fast` 32, `beta_slow` 1) in the others, the index's included. Index: 32 heads of 128, the best 512 entries; layer 20 first keeps
+the best 2,048 blocks of 8 entries. N-gram embeddings before layers 1 and 14: n-grams of 2 to 4 tokens, 8 heads each, rows of 256,
+tables of 384,006,168 and 384,016,682 rows, a compressed vocabulary of 99,092. Optional parts the settings turn on: 3 DSpark layers
+of 128 experts, 3 a row; a vision encoder of 32 layers.
+
+Stored, from the 48 shards' headers (475.24 GiB, no `model.` prefix):
+
+| Part | Stored as | Size |
+| ---- | ---- | ---- |
+| Routed experts of the 40 layers, `layers.{l}.ffn.experts.{e}.w{1,2,3}` | FP4 E2M1, two to a byte, low nibble first, as `I8` `[out, in / 2]`; an E8M0 scale per 32 inputs, `F8_E8M0` `[out, in / 32]`; 18,800,640 bytes an expert | 268.95 GiB |
+| N-gram tables, `layers.{1,14}.engram.embed` | Values FP8 E4M3 `[rows, 256]` and scales E8M0 `[rows, 8]`, two tensors | 188.83 GiB |
+| Everything else the text model uses | FP8 E4M3 with an E8M0 scale per 32 × 32 block (attention, shared experts, n-gram projections); `bf16` (embedding, head, norms, router, compressors, the index's `wk` and `weights_proj`); `f32` (hyper-connection mixes, sinks, router biases) | 9.17 GiB |
+| DSpark and vision | | 8.3 GiB |
+
+`quantization_config`: `fp8`, activations `dynamic`, weight blocks `[32, 32]`, scales `ue8m0`, experts `fp4`.
+
+**On the hardware in scope**, two Apple silicon hosts of 64 and 48 GB: the 9.17 GiB fit either host; experts and tables are read from
+disk. A decoded row reads at most 240 experts (4.51 GB, cold) and 48 table rows of 264 bytes, so the store's hit rate decides the
+speed. Caches are small at the lengths measured: at 1,048,576 rows the compressed entries and index keys of one sequence take 3.125 GiB
+decoded in `bf16`, 0.87 GiB packed. The real checkpoint runs first from its own shards, on the 48 GB host, which alone has the disk room
+today; a contiguous copy of the text experts needs another 269 GiB. Peak memory (resident weights, slots, prompt scratch, caches) is
+budgeted and measured in step 8.
+
+## The model
+
+| | DeepSeek-V4.1 | GLM-5 |
+| ---- | ---- | ---- |
+| Built as | A `Decoder` of parts | An architecture of its own |
+| Residuals | Hyper-connections: a sublayer's input mixed by the previous sublayer's `pre`; mixes projected from the raw streams, then scaled; the head reads the streams by the last `pre` | Hyper-connections: a sublayer's own `pre`; mixes from normed streams; the head reads their mean |
+| Attention | One key-value head of 512, its last 64 channels turning; the window and picked entries in one softmax, with a sink | Latent attention without positions, per-head key and value matrices |
+| Index | Weighted `relu` scores of compressed entries with `bf16` roundings; shared keys and picks; candidate blocks in some layers | Weighted `relu` scores of pooled blocks, in two profiles |
+| Experts | FP4; the pick's weight multiplies the activation before the down product; routed and shared outputs summed in `f32`, rounded once | MLX affine; weighted outputs added in `T` |
+| Head | Logits in `f32` from rows in `bf16` | In `T` |
+| Weights | FP8 and FP4 with block scales; activations rounded to FP8 before each such product | MLX affine |
+
+### Floats with block scales
+
+**A block encoding is a value in core** (`BlockEncoding`: element type, block width, scale type, the floor of `amax`, how the scale is
+rounded), beside the other values plan stages share. It describes a row rounded or stored in blocks, whoever uses it: a format's
+weights and inputs, a state's cache, a model's own rounding. The three the reference uses:
+
+| Use | Element | Block | Scale | `amax` floor | Scale |
+| ---- | ---- | ---- | ---- | ---- | ---- |
+| Products' inputs, window rows | E4M3, clamped to ±448 | 32 | E8M0 | 10^-4 | `2^ceil(log2(amax / 448))` |
+| Index queries and keys | E2M1, clamped to ±6 | 32 | E8M0 | 6 · 2^-126 | `2^ceil(log2(amax / 6))` |
+| Compressed entries | E2M1, clamped to ±6 | 16 | E4M3 | 6 · 2^-9 | `amax / 6` rounded to E4M3, before dividing |
+
+Values are divided by the scale, clamped, rounded to the element type (to nearest, ties to even), and multiplied back in `f32`
+(`kernel.py:74-90`, `kernel.py:159-170`).
+
+- **Rounding a row in blocks** is a `layers-base` family, `RoundBlocks`, taking a `BlockEncoding`: written back decoded (`T`), or
+  packed with its scales.
+- **A format crate, `rheon-quant-fp`,** holds weights in block-scaled floats. It reads `quantization_config`, and owns the logical
+  shapes, the nibble order and the scales: FP4 stays the `I8` `[out, in / 2]` that safetensors has, read through the reader's raw
+  tensors (`Raw`), so core gains no type of half a byte. Layouts: FP8 with 32 × 32 blocks, and its exact per-row form (MXFP8, what
+  Metal's kernels read); FP4 with a scale per 32 inputs (MXFP4). Block sizes are values: DeepSeek-V3's 128 × 128 is the same layout.
+  With `dynamic` activations, a product rounds its input with `RoundBlocks` first. Products accumulate decoded values in `f32` and
+  round once, as every product does; the reference's sum of scaled block partials differs within the product's bound.
+- **Three families:** Llama in FP8 (products and their inputs only), gpt-oss (MXFP4 experts, inputs not rounded: the value turns it
+  off), Mamba (products only; its scan stays `f32`). NVFP4 is another encoding of the same kind (E4M3 scales per 16 and a scale per
+  tensor), for later.
+- **Reading the shards.** The safetensors reader opens `F8_E4M3` as a raw tensor already; `F8_E8M0` joins it (`raw_size`). `DiskRows`
+  and the expert reader in `rheon-experts-ssd` read raw tensors by the checked byte ranges `Places::raw` already gives, instead of typed
+  places; only `rheon-quant-fp` interprets the bytes.
+- **Speed:** on Metal, MLX's `mxfp4` and `mxfp8` kernels, vendored as the affine ones are. Whether the input's rounding is a pass of
+  its own or inside the product is measured first.
+
+`wo_a` is a product of this format; the authors convert it to `bf16` and round its input in place (`convert.py:157`,
+`model.py:784-789`), which gives the same values. The fixture checks that.
+
+### Rotation: the last channels, adjacent pairs, YaRN, and turning back
+
+In `rheon-layers-attn`:
+
+- **`RotateParams`** gains which channels turn (`First`, `Last`) and how they pair (`Halves`, `Adjacent`). Defaults are today's, so
+  every model's bytes stay. Three families: Llama and Qwen pair halves; GPT-J pairs adjacent channels; Mamba has no rotation.
+- **`Scaling::Yarn { factor, original, beta_fast, beta_slow }`**, as the pinned reference computes it (`model.py:376-389`): the band's
+  ends `dim · ln(original / (beta · 2π)) / (2 · ln(theta))`, floored at 0 and ceiled at `dim - 1`, at least 10^-3 wide; frequencies
+  below it kept, above it divided by `factor`, mixed linearly within it; no scaling of attention. Another family's YaRN is checked
+  against this before it is reused.
+- **Turning back:** a forward family that turns rows of `T` by the opposite angle, the arithmetic of `RotateBack` (which turns `f32`
+  gradients). A head's output carries the turned channels of the values it read; they are turned back by the query's place.
+
+### Attention over several sources, with a sink
+
+`AttendPicked` reads one cache by picks. It gains a list of sources, each a cache and each row's picks in it (places of that source,
+ascending, then `UNPICKED`), read by one softmax with an optional sink, the sources in order. Qwen4's reading is one source, its bytes
+unchanged. Three families: Gemma 3 (a window and global rows could be two sources), Qwen4 (one), Mamba (none). A row with nothing to
+read gives zeros.
+
+Speed: heads of 512, with 64 query heads on one key-value head, are measured alone on Metal, one kernel against two halves of the head.
+
+### States and values that layers share
+
+A decoder mixer names one `StateUse` today, and its stage takes one activation and returns one (`decoder/mod.rs:157`, `:1264`). A
+DeepSeek layer writes its own window, writes or reads a source's entries and index keys, and writes or reads picks and candidates. So:
+
+- **A part names a list of state uses,** each a state it writes or one it reads, as `Effect` already allows a state one writer and any
+  readers, and a `Mixer` is handed one held state per use (`rheon-mixers`' `Mixer` takes one today). Llama and Mamba name one; a Gemma 3n
+  layer that reads another's cache names two.
+- **Values of the step** that one part writes and later parts read: per-row picks, as places of the source that made them, and
+  candidate masks. The IR's mixer stage (`rheon-core` `ir`) gains values in and out beside its activation. They live from the writer to
+  the last reader, are planned like activations, and are carried across the step's cuts (a stage of rows from the host, a split for
+  experts on several hosts). A checked step's partial keep and a fork don't keep them: they are made again from the kept states.
+
+### A gated reduction of blocks of rows
+
+`PoolGated` in `rheon-layers-attn`: for each complete block of `r` rows and each channel, `Σ_j softmax_j(g_j + offset_j) · v_j`, in
+`f32`, the output rounded to `T`; the offset per place in the block optional. Its arithmetic (what its inputs are rounded to) is a value.
+DeepSeek's compressor (`model.py:464-485`: `f32` projections, no offset, rounded to `T` before its RMSNorm) and GLM-5's pooled index keys
+(rounded, layer-normed keys, rounded gates, offsets) both use it; GLM-5 moves onto it with its bytes unchanged. Qwen4's `PoolKeys` (a
+mean) stays.
+
+### Keeping the best of scores, on the device
+
+`PickBest` in `rheon-layers-attn`: each row's best `k` of given scores, by `rheon_core::rank` (higher first, the earlier among equal,
+NaN last), written ascending by place, then `UNPICKED`. Only eligible places are picked: each row's first `n` (its own count), and of
+those the ones an optional mask allows; a row with fewer than `k` eligible gets them all, then `UNPICKED`. A score of -∞ doesn't exclude
+a place; eligibility does. Qwen4's `PickBlocks` becomes its scores, `PickBest`, then its own expansion of blocks to places and its tail,
+its bytes unchanged. A row's block maximum is `RowBlockMax` (`layers-base`): the maximum of each block of `b` values,
+padded with -∞. Both are primitives named for what they do; what DeepSeek does with them is its own.
+
+### Arithmetic values of residuals, experts and the head
+
+Each with today's behaviour as its default, so older families' bytes stay:
+
+| Where | Value | Today | DeepSeek-V4.1 |
+| ---- | ---- | ---- | ---- |
+| `HyperParams` | The `pre` a sublayer's input is mixed by | Its own | The previous sublayer's; the first is `[1, 0, …, 0]` |
+| `HyperParams` | Mixes | Projected from the normed streams | Projected from the raw streams, then times their inverse RMS (`model.py:953-957`) |
+| `HyperParams` | The sublayer's norm | As built | Rounded once (`NormRounding::Once`) |
+| `HyperParams` | Write-back | `T(T(T(post) · out) + T(Σ T(comb) · stream))` | `T(post · out + Σ comb · stream)` |
+| `HyperParams` | What the head reads | `T(Σ stream / S)`, then the last norm | `T(Σ pre · stream)` by the last `pre`, then the last norm rounded once (`model.py:1271`, `:288`) |
+| `SwigluParams` | Rounding | `T(T(silu(gate)) × up)` | `T(silu(gate) · up)`, in `f32` |
+| `Swiglu` expert | The pick's weight | On the output | On the activation, in `f32`, before its rounding to the down product's input (`model.py:843-853`) |
+| `MoeCombine` | Sum | Each weighted term and addition in `T`, the shared expert added after | Routed outputs by expert id, then the shared expert's, in `f32`, rounded once (`model.py:894-906`) |
+| `TableParams` | The head's logits | In `T` | `f32`, a product of rows in `T` and the `bf16` matrix with `f32` output, as the router's logits are made (`model.py:1010-1014`) |
+
+With a `pre` from the previous sublayer, the residual carries it beside the streams: `[rows, S]` in `f32`, passed through token parts
+(the n-gram parts sit between sublayers) and selected with the streams where the decoder keeps only some rows (`LastRows`). The route's
+weights reach the experts when they apply them, on the plain path and split across hosts: the request to an owning peer
+(`rheon-parallel-expert`) carries each pick's weight. Routing on the device is left out: `Packed` takes no bias to pick, and Metal's
+device route is `Softmax`; this model routes on the host (`Parted`). Three families: GLM-5
+(the defaults), Qwen4 (`GatedStreams`, untouched), Mixtral and Qwen3 (experts weighted on their output, rounding as today), Mamba (none
+of these). The router needs nothing new: `Parted<SqrtSoftplus, Best, OfScores>` with the bias to pick, `OfScoresParams { normalize:
+Several, epsilon: 1e-20, scale: 1.5 }`, logits in `f32` from the `bf16` matrix; the SwiGLU limit is `SwigluParams::clamp` as built.
+
+### Tables with scales
+
+The n-gram tables are two tensors, values and scales. `rheon-quant-fp` gains a `TableRows` over two `TableRows` (each, on disk,
+`rheon-experts-ssd`'s `DiskRows`), gathering both planes in the same order of ids and giving decoded `bf16` rows; file reading stays in
+`rheon-experts-ssd`. The decoder uploads them as it uploads any rows from the host.
+
+### N-gram hashing
+
+`NGramHash` (`rheon-layers-embed`) gains separate `fill` and `stop`: what a history before the sequence becomes, and what blocks a
+history. DeepSeek fills with its pad's compressed id, and a real pad token in the text is history like any other; image spans would
+stop it (`engram.py:160-184`). Qwen4 uses one token for both, its bytes unchanged. It also gains an optional map of token ids, a table
+of `u32`: `NGramIds` maps the step's tokens through it before hashing them and keeping them as history, so the hash reads mapped ids
+while the embedding reads the step's own tokens, from the same buffer (`engram.py:164`, `model.py:1255-1256`). Qwen4 has none. The search for table sizes, the next unused primes
+above a number, moves from `arch-qwen4` to `rheon-layers-embed`. Three families: Qwen4 (both), DeepSeek, Mamba (none).
+
+### What `arch-deepseek4` holds
+
+- **Attention is one `Mixer` of its own,** not `Attention<K, …>`: its index needs the query's low-rank `qr`, which a `Reading` can't see
+  through `Keys`' contract, and it uses several states. Its parts move to `rheon-mixers`' choices when another family uses them (latent
+  attention would need per-head matrices around the shared head; that is unproven).
+- **The head:** `RMSNorm(kv · x)`, 512 wide, its last 64 channels turned at the row's place, then all 512 rounded to FP8 in blocks of 32;
+  both key and value of every query head. The query: `qr = RMSNorm(wq_a · x)`, then `wq_b · qr`, its last 64 turned. The output's last 64
+  turned back, then the grouped output.
+- **Reading:** the window (the last 128 rows of its own cache) and the picked entries, through `AttendPicked` with two sources and a
+  sink, scaled by `512^-1/2`.
+- **Compressor,** at a source. Ratio 1: `RMSNorm(wkv · x)`, one `bf16` product and one norm, no gate. Ratio 2: `wkv · x` and `wgate · x`
+  in `f32`, `PoolGated`, rounded to `T`, then `RMSNorm` (`model.py:461-485`). Entry `j` stands for place `j · r`, is turned there, rounded
+  to FP4 (blocks of 16, E4M3), and is visible to place `p` when `j < (p + 1) / r`. An unfinished group waits in a `Pooled` state, whose
+  kept-prefix accounting serves checks and forks.
+- **Index:** `q = wq_b · qr`, 32 heads of 128, turned and rounded to FP4; keys `RMSNorm(wk · e)` of each entry before it turns, turned
+  and rounded to FP4; scores `Σ_h relu(q_h · k) · w_h`, `w = weights_proj · x · (128 · 32)^-1/2`, with the reference's `bf16` roundings
+  (`model.py:551-558`) under the `Replay` profile (the default; CPU and Metal) and in `f32` under `Native` (CUDA's only one);
+  `PickBest` of 512, each row's eligible count its visible entries (`model.py:564-581`).
+- **Candidates:** at layer 20, `RowBlockMax` over blocks of 8 entries, the block of the newest visible entry set to +∞, `PickBest` of
+  2,048 blocks among those holding a visible entry, a mask of their entries; layers 24 to 36 pick inside it (`model.py:584-611`).
+- **Picks against the reference:** in each profile, rheon's picks are the same whatever the cuts, batches and forks. Against the
+  authors' code, the score-error rule of [reference fixtures](../../.agents/skills/reference-fixtures/SKILL.md) applies at each cutoff
+  on its own: candidate blocks first; then entries, given the same candidate mask on both sides; end to end, only with candidate
+  boundaries that aren't near a tie. A fixture has a near tie at each cutoff.
+- **The grouped output:** eight products of the format on the slices of `wo_a`, one per group of 8 heads, then `wo_b`. How the slices
+  are passed (views, or `CopyRows`) is step 2's design; a fused grouped product is a backend's choice, measured.
+- **N-gram part:** its own `TokenPart`, before layers 1 and 14. `NGramIds` maps the step's tokens to compressed ids by the model's map
+  and hashes those; its kept history holds compressed ids, as the reference's does. Two tokens that map to one compressed id keep their
+  own embedding rows and, after the same history, hash alike: a fixture case. Rows come through `TableRows`; `wkv · rows` gives a key per stream and one value; then for each stream `s`,
+  `s + sigmoid(copysign(sqrt(max(|d|, 10^-6)), d)) · value`, one rounding after the addition, where
+  `d = Σ s · (q_w · k_w) · key · (mean(s²) + ε)^-1/2 · (mean(key²) + ε)^-1/2 · 5120^-1/2` in `f32`, `ε = 10^-20` (`model.py:350-365`); a
+  zero stream or key is a fixture case. Qwen4's part (with its convolution) and `StreamGate` stay as they are.
+- **Settings it derives:** the token map, each id's decoding with special tokens kept, normalized as the authors do (NFKC, NFD,
+  accents stripped, lowercase, runs of white space to one, a lone space kept, stripped), the raw token where decoding gives U+FFFD and
+  the decoded text where normalizing empties it, numbered in order of first appearance (`engram.py:17-59`), through `rheon-tokens`'
+  tokenizer and normalizers (`rheon-tokens` gains an id's raw spelling in the vocabulary, which decoding to bytes doesn't give); the multipliers, numpy's `default_rng(10007 · layer).integers(0, bound, 4) · 2 + 1`, numpy's seeding and
+  bounded integers reproduced; the table sizes and offsets. All of them are compared whole against the reference: the map (and its
+  99,092), multipliers, offsets, and row ids with an interior pad and partial UTF-8 tokens.
+- **Chat:** the format of `encoding/encoding.py` (thinking modes, `reasoning_effort`, DSML tool calls), its `test_encoding.py` cases as
+  fixtures.
+
+## Crates
+
+| Crate | What changes |
+| ---- | ---- |
+| `rheon-core` | `BlockEncoding`; values in and out of the IR's mixer stage |
+| `rheon-weights-safetensors` | `F8_E8M0` as a raw tensor |
+| `rheon-experts-ssd` | Rows and expert records of raw tensors, by `Places::raw` |
+| `rheon-tokens` | An id's raw spelling |
+| `rheon-quant-fp` (new) | FP8 and FP4 with block scales; inputs rounded; tables of values and scales |
+| `rheon-layers-base` | `RoundBlocks`, `RowBlockMax` |
+| `rheon-layers-attn` | Rotation options, `Scaling::Yarn`, turning back; `AttendPicked` over sources; `PoolGated`; `PickBest` |
+| `rheon-layers-residual` | The values of `HyperParams`; `pre` carried with the streams |
+| `rheon-layers-ffn`, `rheon-layers-moe` | SwiGLU rounding; the weight on the activation; the `f32` sum with the shared expert |
+| `rheon-layers-embed` | `fill` and `stop`; a map of token ids; the prime search |
+| `rheon-states` | A `BlockEncoding` on a row tensor |
+| `rheon-mixers` | A mixer handed several held states |
+| `rheon-decoder` | Several state uses a part; values of the step; `HyperConnections` as a `Shortcut`; `f32` logits |
+| `rheon-parallel-expert` | Each pick's weight in the request to an owning peer |
+| `rheon-backend-cpu`, `-metal`, `-cuda` | The families above; MX products (MLX's kernels on Metal); attention of 512 |
+| `rheon-arch-deepseek4` (new) | Above |
+| `rheon-arch-glm5`, `rheon-arch-qwen4` | Onto `PoolGated`, `PickBest` and the prime search, bytes unchanged |
+| `rheon` | A `deepseek4` feature; `ready::deepseek_v41` |
+
+## Order
+
+| | What | Shows |
+| ---- | ---- | ---- |
+| 1 | The generator and its kernel replacements; whether transformers has the model; `BlockEncoding`, `RoundBlocks` and the format on the CPU, read from a fixture in the checkpoint's own form; raw tensors on disk | A tiny checkpoint with the real header dtypes opens; rows and expert records gathered from disk equal the resident ones; the loader reads FP8, FP4 (nibble order) and scales as stored; each encoding's rounding exact against the reference's, at its floor, ±0, NaN and the clamp; products within bounds |
+| 2 | On the CPU, each shared piece against the reference and its own definition: rotation options, YaRN, turning back; `AttendPicked` over sources; `PoolGated`; `PickBest` and `RowBlockMax`; the arithmetic values; `fill` and `stop`; tables with scales | Bounds calibrated apart from the inputs checked, and shown to fail a plausible wrong variant; `PickBest` with none eligible, fewer than `k`, and a partly visible newest block; the head's last norm on a row where rounding once and twice differ, and logits that tie in `bf16`; experts with unequal weights on the plain and split paths |
+| 3 | The decoder's state uses and values of the step; `HyperConnections` as a `Shortcut` with `pre` carried | A made-up decoder whose part writes its own state, reads another part's state of the same step, and passes a value made from its own input to a part three later, whole and cut before that reader |
+| 4 | `arch-deepseek4` on the CPU: a made-up model with every kind of layer in the checkpoint's pattern, budgets small enough that candidates and entries are evicted, a window shorter than the prompt | Logits per layer against the reference (provisional, above); the token map, multipliers, offsets and ids whole; a prompt cut inside a compression group and inside a candidate block; a newest block that wins only by being pinned; a change to a later entry that changes no earlier pick; each layer's picks; zero, partial and full checked prefixes, a fork inside a group, each branch continued differently, against a replay (raw rows, gates, entries, hash history); causality; a row beside another of another length |
+| 5 | GLM-5 and Qwen4 onto the shared pieces | Bytes frozen first, then unchanged: GLM-5 in both profiles on the CPU and Metal, and `Native` on CUDA (which has only that), Qwen4's picks; results with the CPU standing in for a device labelled apart from runs on it |
+| 6 | Device work measured alone: MX products and the input's rounding, attention of 512 over two sources, `PoolGated`, `PickBest`, the grouped output, launches and scratch | Alternatives at named prompt and decode sizes, then one chosen |
+| 7 | Metal, and CUDA on the CPU's terms | Near the CPU; step 4's invariances byte for byte on Metal; which tests ran on a device and which with the CPU in its place |
+| 8 | The real checkpoint on one host, from its shards: experts and tables from disk, the chat format, the ready-made engine, serving | Teacher-forced logits and picks against the reference on a cut (the same selected weights, table rows remapped, on both sides); greedy tokens, labelled apart; prompt and decode rates, peak memory, bytes read, hits |
+| 9 | Optional, each kept only if it pays: caches stored packed; rows read before the step is submitted (from the kept history after a partial check or fork); a contiguous copy of the text experts | Caches: decoded values, picks and continued logits byte for byte. Reads ahead: the same bytes, repeated ids and concurrent gathers included. The copy: records byte for byte against the shards. Each measured |
+
+## Design documents
+
+As each step lands: [Model families](../design/families.md) and [Ready-made parts](../design/ready-made.md) gain DeepSeek-V4.1's rows,
+a sparse-attention column of its own (the DeepSeek-V4 column describes overlapping windows and a second compressor, which V4.1 doesn't
+have) and its choices' states; the token-table router stays DeepSeek-V4's. [Crates](../design/crates.md) gains the format and the
+families.
+
+## Decisions for review
+
+- **Composition:** a `Decoder`, not an architecture of its own as GLM-5 is. It costs the generalizations above; it is expected to
+  cost no speed (dispatch stays static, and a backend may still fuse a composite family), which step 6 measures.
+- **The reference's FP8 and FP4 roundings** (products' inputs, caches, the index) are the model's arithmetic in both profiles: the model
+  was made with them.
+- **Fixtures without a CUDA device** are provisional until the six kernels' outputs are captured on one.
+- **The first milestone** is text alone, without DSpark and vision.
+
+## Not in this plan
+
+- **DSpark,** the layer that guesses a block of tokens: noise tokens after the row's, a low-rank Markov head sampled token by token,
+  a confidence head, reading the mean streams of layers 37 to 39. The reference has its forward pass but not the loop that checks
+  guesses, and rheon has no block drafting. A plan of its own, built off by default.
+- **Vision:** the encoder, the aligner and the router's bias for image tokens.
+- **GLM-5 as a `Decoder`,** and latent attention as a `Keys` choice: this plan makes them possible.
+- **Routing on the device** with a bias to pick and `sqrtsoftplus` scores: the route runs on the host.
