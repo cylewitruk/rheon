@@ -223,6 +223,10 @@ macro_rules! matrix_families {
                 $matrix
             }
 
+            fn shape(&self, matrix: &Matrix) -> [usize; 2] {
+                [matrix.rows(), matrix.cols()]
+            }
+
             fn matmul(
                 &self,
                 batch: &mut Batch,

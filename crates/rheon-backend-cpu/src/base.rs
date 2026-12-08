@@ -217,6 +217,15 @@ pub enum Op {
         x: Buffer,
         out: Buffer,
     },
+    /// A product with an `f32` addend added to its sums before they are rounded.
+    Plus {
+        t: Element,
+        arithmetic: WeightArithmetic,
+        matrix: Matrix,
+        x: Buffer,
+        addend: Buffer,
+        out: Buffer,
+    },
     Embed {
         t: Element,
         matrix: Matrix,
@@ -312,6 +321,31 @@ impl Op {
                     .flat_map(|x| {
                         let sums = matrix.sums(arithmetic, x);
                         sums.into_iter().zip(&bias).map(|(v, b)| v + b)
+                    })
+                    .collect();
+                t.write(&out, &values)
+            }
+            Self::Plus {
+                t,
+                arithmetic,
+                matrix,
+                x,
+                addend,
+                out,
+            } => {
+                let addend = addend.to_f32s();
+                let rows = t.read(&x);
+                let rows = rows
+                    .chunks_exact(matrix.cols)
+                    .zip(addend.chunks_exact(matrix.rows));
+                let values: Vec<f32> = rows
+                    .flat_map(|(x, addend)| {
+                        let sums = matrix.sums(arithmetic, x);
+                        // A zero is added as `-0.0`, which leaves every sum's bits as they are.
+                        let pairs = sums.into_iter().zip(addend);
+                        pairs
+                            .map(|(v, &a)| v + if a == 0.0 { -0.0 } else { a })
+                            .collect::<Vec<_>>()
                     })
                     .collect();
                 t.write(&out, &values)
@@ -482,6 +516,10 @@ macro_rules! matrix_families {
                 $matrix
             }
 
+            fn shape(&self, matrix: &Matrix) -> [usize; 2] {
+                [matrix.rows, matrix.cols]
+            }
+
             fn matmul(
                 &self,
                 batch: &mut Batch,
@@ -504,6 +542,18 @@ macro_rules! matrix_families {
                 out: &mut Buffer,
             ) -> Result<()> {
                 product(batch, dtype, arithmetic, true, matrix, x, out)
+            }
+
+            fn matmul_plus(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                arithmetic: WeightArithmetic,
+                matrix: &Matrix,
+                [x, addend]: [&Buffer; 2],
+                out: &mut Buffer,
+            ) -> Result<()> {
+                plus(batch, dtype, arithmetic, matrix, [x, addend], out)
             }
         }
 
@@ -623,6 +673,30 @@ fn biased(
         matrix: matrix.clone(),
         bias: bias.alias(),
         x: x.alias(),
+        out: out.alias(),
+    }));
+    Ok(())
+}
+
+fn plus(
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    matrix: &Matrix,
+    [x, addend]: [&Buffer; 2],
+    out: &Buffer,
+) -> Result<()> {
+    let t = Element::new(dtype)?;
+    let rows = t.rows(x, matrix.cols)?;
+    TensorDesc::new(dtype, [rows, matrix.rows]).check_bytes(out.byte_len())?;
+    TensorDesc::new(DType::F32, [rows, matrix.rows]).check_bytes(addend.byte_len())?;
+    matrix.check_arithmetic(t, arithmetic)?;
+    batch.run(Command::Base(Op::Plus {
+        t,
+        arithmetic,
+        matrix: matrix.clone(),
+        x: x.alias(),
+        addend: addend.alias(),
         out: out.alias(),
     }));
     Ok(())

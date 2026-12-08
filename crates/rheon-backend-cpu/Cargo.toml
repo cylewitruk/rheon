@@ -98,5 +98,9 @@ required-features = ["ffn", "residual"]
 name = "backward_attn"
 required-features = ["attn"]
 
+[[test]]
+name = "terms"
+required-features = ["ffn"]
+
 [lints]
 workspace = true

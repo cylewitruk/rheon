@@ -67,6 +67,8 @@ mod parts;
 mod residual;
 #[cfg(feature = "ssm")]
 mod ssm;
+#[cfg(feature = "base")]
+mod term;
 
 #[cfg(feature = "base")]
 pub use back::Fold;
@@ -525,6 +527,8 @@ enum Command {
     Ssm(Box<ssm::Op>),
     #[cfg(feature = "ssm")]
     GatedDelta(Box<gated::Op>),
+    #[cfg(feature = "base")]
+    Term(term::Op),
     #[cfg(test)]
     Panic,
 }
@@ -561,6 +565,8 @@ impl Command {
             Self::Ssm(op) => op.run(),
             #[cfg(feature = "ssm")]
             Self::GatedDelta(op) => op.run(),
+            #[cfg(feature = "base")]
+            Self::Term(op) => op.run(),
             #[cfg(test)]
             Self::Panic => panic!("test command"),
         }

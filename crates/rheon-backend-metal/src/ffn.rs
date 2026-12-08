@@ -1,10 +1,11 @@
 //! Dense feed-forward layers.
 
 use rheon_core::{
-    Batch as _, DeviceBuffer as _, Result, TensorDesc, WeightArithmetic, backend::Backend as _,
+    Batch as _, DeviceBuffer as _, Error, Result, TensorDesc, WeightArithmetic,
+    backend::Backend as _,
 };
-use rheon_layers_base::Linear;
-use rheon_layers_ffn::{FeedForward, SwigluActivation, SwigluParams, SwigluWeights};
+use rheon_layers_base::{Linear, Term};
+use rheon_layers_ffn::{FeedForward, SwigluActivation, SwigluParams, SwigluTerms, SwigluWeights};
 
 use crate::{
     Backend, Batch, Buffer,
@@ -75,6 +76,23 @@ impl<Q: Format> FeedForward<Q> for Backend
 where
     Self: Linear<Q, Matrix = Matrix>,
 {
+    /// Without terms, the fused form. Terms aren't taken yet: they would change its grouping of gate and up.
+    fn feed_forward_with<T: Term<Self>>(
+        &self,
+        batch: &mut Batch,
+        params: &SwigluParams,
+        weights: &SwigluWeights<Matrix>,
+        arithmetic: &SwigluWeights<WeightArithmetic>,
+        terms: &SwigluTerms<'_, T::Record>,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        if terms.gate.is_some() || terms.up.is_some() || terms.down.is_some() {
+            return Err(Error::Unsupported("terms on a feed-forward layer on Metal"));
+        }
+        self.feed_forward(batch, params, weights, arithmetic, x, out)
+    }
+
     fn feed_forward(
         &self,
         batch: &mut Batch,
