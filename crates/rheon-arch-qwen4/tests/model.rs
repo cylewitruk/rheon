@@ -3,7 +3,7 @@
 //! delta attention and one of indexed attention, past its budget.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
     sync::{Arc, Mutex},
@@ -17,9 +17,9 @@ use rheon_arch_qwen4::{
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Backend as _, CacheRows, Commit, Completion as _, DType, Dense, Draft, Drive, ExpertArithmetic,
-    ExpertCatalog, ExpertKey, Guesses, Queue as _, RecordArithmetic, Routing, Sequence, Step,
-    TensorDesc, TensorSource as _, TensorView, best_token,
-    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
+    ExpertCatalog, ExpertKey, Guesses, ParamUse, Queue as _, RecordArithmetic, Routing, Sequence,
+    Step, TensorDesc, TensorSource as _, TensorView, best_token,
+    ir::{Bindings, Block, Bound, PlanCtx, Scored, Seeds, StepShape, backward},
     lower::Arch,
 };
 use rheon_experts::{Resident, SourceReader};
@@ -553,13 +553,15 @@ fn last_rows_picked_after_the_last_mix_are_the_same() {
     let picks = plan.value(Block::LastRows.signature().outputs[0]);
     let head = &mut plan.stages_mut()[at];
     let rows = std::mem::replace(&mut head.inputs[0], picks);
-    let stage = rheon_core::ir::Stage {
-        block: Block::LastRows,
-        lane: rheon_core::ir::Lane::Gpu,
-        inputs: vec![rows],
-        outputs: vec![picks],
-        states: Vec::new(),
-    };
+    let origin = plan.stages()[at].origin;
+    let stage = rheon_core::ir::Stage::new(
+        Block::LastRows,
+        rheon_core::ir::Lane::Gpu,
+        vec![rows],
+        vec![picks],
+        Vec::new(),
+        origin,
+    );
     plan.stages_mut().insert(at, stage);
     let (cuts, lands) = model.cuts(&plan);
     let queue = backend.new_queue().unwrap();
@@ -1546,4 +1548,118 @@ fn routed_experts_run_stored() {
         let all = ExpertArithmetic::<Experts<Dense>>::expert_arithmetic(&config, layer);
         assert_eq!(all, [RecordArithmetic::default()]);
     }
+}
+
+#[test]
+fn every_trained_trunk_stage_of_a_prompt_has_a_backward_and_the_guessing_layer_none() {
+    let backend = Backend::new();
+    let config = guessing_config();
+    let mut one = None;
+    for ranks in [1_u16, 2, 3] {
+        let shape = StepShape::Prefill { tokens: 4 };
+        let mut plan = <Moe as rheon_core::Architecture<Backend>>::plan(
+            &config,
+            shape,
+            &mut PlanCtx::new(&backend),
+        )
+        .unwrap();
+        // Where the layer that guesses begins.
+        let draft = plan
+            .stages()
+            .iter()
+            .find(|s| matches!(s.block, Block::DraftInput { .. }))
+            .map(|s| s.origin)
+            .expect("a prompt's plan writes the guessing layer's states");
+        let uses: Vec<_> = plan
+            .stages()
+            .iter()
+            .enumerate()
+            .filter_map(|(at, s)| match s.block {
+                Block::Attention { sublayer } | Block::FeedForward { sublayer, .. } => {
+                    Some((at, ParamUse::Part(sublayer)))
+                }
+                Block::Moe { layer, .. } => Some((at, ParamUse::Experts(layer))),
+                _ => None,
+            })
+            .collect();
+        let mut trunk = BTreeSet::new();
+        for (at, used) in uses {
+            plan.train(at, [used]).unwrap();
+            let origin = plan.stages()[at].origin;
+            if origin < draft {
+                trunk.insert(origin);
+            }
+        }
+        if ranks > 1 {
+            let layers = plan.stages().iter().filter_map(|s| match s.block {
+                Block::Moe { layer, .. } => Some((layer, (0..4).map(|e| e % ranks).collect())),
+                _ => None,
+            });
+            let placement = Placement::new(0, layers.collect());
+            let links = (1..ranks)
+                .map(|rank| (rank, rheon_transport_inproc::link().0))
+                .collect();
+            let pass: ExpertParallel<
+                Backend,
+                Experts<Dense>,
+                rheon_transport_inproc::Requester,
+                (),
+            > = ExpertParallel::new(Arc::new(Backend::new()), placement, links, ());
+            rheon_plan::Pass::run(&pass, &mut plan).unwrap();
+        }
+        // The trunk's head scores; the layer that guesses has no seed here.
+        let head = plan
+            .stages()
+            .iter()
+            .find(|s| s.block == Block::Head && s.origin < draft)
+            .unwrap();
+        let seeds = Seeds {
+            values: head.outputs.clone(),
+            ..Seeds::default()
+        };
+        let derived = backward(&plan, &seeds).unwrap();
+        let with_back: BTreeSet<_> = derived
+            .plan
+            .stages()
+            .iter()
+            .filter(|s| matches!(s.block, Block::Back(_)))
+            .map(|s| s.origin)
+            .collect();
+        assert!(
+            trunk.is_subset(&with_back),
+            "{ranks} ranks: {trunk:?} not in {with_back:?}"
+        );
+        assert!(
+            with_back.iter().all(|&o| o < draft),
+            "{ranks} ranks: a backward of the guessing layer"
+        );
+        // Each value's gradient sums the same contributions, in the same order, on every count of ranks.
+        let each = sums(&derived);
+        match &one {
+            None => one = Some(each),
+            Some(one) => assert_eq!(&each, one, "{ranks} ranks"),
+        }
+    }
+}
+/// For each forward value with a gradient in `derived`, the places of its contributions, in the order they are added.
+fn sums(
+    derived: &rheon_core::ir::Backward<Backend>,
+) -> BTreeMap<rheon_core::ir::ValueId, Vec<u32>> {
+    let stages = derived.plan.stages();
+    let made = |v| {
+        stages
+            .iter()
+            .find(|s| s.outputs.contains(&v))
+            .map_or(u32::MAX, |s| s.origin)
+    };
+    let sums = derived.gradients.iter().map(|&(forward, gradient)| {
+        let places = match stages.iter().find(|s| s.outputs == [gradient]) {
+            Some(sum) if matches!(sum.block, Block::GradSum { .. }) => {
+                sum.inputs.iter().map(|&v| made(v)).collect()
+            }
+            _ => vec![made(gradient)],
+        };
+        (forward, places)
+    });
+    sums.collect()
 }

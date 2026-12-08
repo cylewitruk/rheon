@@ -1799,6 +1799,7 @@ dependencies = [
  "rheon-layers-residual",
  "rheon-layers-ssm",
  "rheon-parallel-expert",
+ "rheon-plan",
  "rheon-predict",
  "rheon-quant-mlx",
  "rheon-sample",
@@ -1881,6 +1882,7 @@ dependencies = [
  "rheon-layers-ssm",
  "rheon-mixers",
  "rheon-parallel-expert",
+ "rheon-plan",
  "rheon-predict",
  "rheon-sample",
  "rheon-sched-single",
@@ -2129,6 +2131,7 @@ dependencies = [
 name = "rheon-parallel-expert"
 version = "0.1.0"
 dependencies = [
+ "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
  "rheon-layers-moe",

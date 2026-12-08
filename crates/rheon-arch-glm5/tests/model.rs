@@ -3,7 +3,7 @@
 use std::{
     assert_matches,
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -19,11 +19,14 @@ use rheon_arch_glm5::{
 use rheon_backend_cpu::{Backend, Buffer, Writer};
 use rheon_core::{
     Architecture as _, Backend as _, Commit, Completion as _, Cut, DType, Dense, DeviceBuffer as _,
-    Error, ExpertArithmetic, ExpertCatalog, ExpertKey, Experts, Guesses, Layered, Priority,
-    Profile, RecordArithmetic, Result, Sequence, SequenceState as _, Set, Step, TensorDesc,
-    TensorSource, TensorView, WeightArithmetic,
+    Error, ExpertArithmetic, ExpertCatalog, ExpertKey, Experts, Guesses, Layered, ParamUse,
+    Priority, Profile, RecordArithmetic, Result, Sequence, SequenceState as _, Set, Step,
+    TensorDesc, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
-    ir::{Bindings, Block, Bound, PlanCtx, Scored, Stage, StateUse, StepPlan, StepShape},
+    ir::{
+        Bindings, Block, Bound, PlanCtx, Scored, Seeds, Stage, StateUse, StepPlan, StepShape,
+        backward,
+    },
     lower::{Arch, Lower, LowerCx},
 };
 use rheon_experts::{Keep, OnDemand, Resident, SourceReader};
@@ -4995,4 +4998,97 @@ fn a_lead_that_lacks_experts_learns_them_from_the_helper_and_gives_one_hosts_tok
     assert_eq!(conversation(&mut engine), want);
     drop(engine);
     assert!(helper.join().unwrap() > 0);
+}
+
+/// For each forward value with a gradient in `derived`, the places of its contributions, in the order they are added.
+fn sums(
+    derived: &rheon_core::ir::Backward<Backend>,
+) -> BTreeMap<rheon_core::ir::ValueId, Vec<u32>> {
+    let stages = derived.plan.stages();
+    let made = |v| {
+        stages
+            .iter()
+            .find(|s| s.outputs.contains(&v))
+            .map_or(u32::MAX, |s| s.origin)
+    };
+    let sums = derived.gradients.iter().map(|&(forward, gradient)| {
+        let places = match stages.iter().find(|s| s.outputs == [gradient]) {
+            Some(sum) if matches!(sum.block, Block::GradSum { .. }) => {
+                sum.inputs.iter().map(|&v| made(v)).collect()
+            }
+            _ => vec![made(gradient)],
+        };
+        (forward, places)
+    });
+    sums.collect()
+}
+
+/// Marks every attention, feed and block of experts of `plan` as trained, and returns the places of those stages.
+fn train_all(plan: &mut StepPlan<Backend>) -> BTreeSet<u32> {
+    let uses: Vec<_> = plan
+        .stages()
+        .iter()
+        .enumerate()
+        .filter_map(|(at, stage)| {
+            let used = match stage.block {
+                Block::Attention { sublayer } | Block::FeedForward { sublayer, .. } => {
+                    ParamUse::Part(sublayer)
+                }
+                Block::Moe { layer, .. } => ParamUse::Experts(layer),
+                _ => return None,
+            };
+            Some((at, used))
+        })
+        .collect();
+    let mut places = BTreeSet::new();
+    for (at, used) in uses {
+        plan.train(at, [used]).unwrap();
+        places.insert(plan.stages()[at].origin);
+    }
+    places
+}
+
+#[test]
+fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several() {
+    let model = model(DType::F32);
+    let mut one = None;
+    for ranks in [1_u16, 2, 3] {
+        let mut plan = plan(&model, StepShape::Prefill { tokens: 4 });
+        let trained = train_all(&mut plan);
+        if ranks > 1 {
+            let layers = plan.stages().iter().filter_map(|s| match s.block {
+                Block::Moe { layer, .. } => Some((layer, (0..5).map(|e| e % ranks).collect())),
+                _ => None,
+            });
+            let placement = Placement::new(0, layers.collect());
+            let links = (1..ranks)
+                .map(|rank| (rank, rheon_transport_inproc::link().0))
+                .collect();
+            let pass: ExpertParallel<Backend, Routed, Requester, ()> =
+                ExpertParallel::new(Arc::new(Backend::new()), placement, links, ());
+            rheon_plan::Pass::run(&pass, &mut plan).unwrap();
+        }
+        let heads = plan.stages().iter().filter(|s| s.block == Block::Head);
+        let seeds = Seeds {
+            values: heads.flat_map(|s| s.outputs.clone()).collect(),
+            ..Seeds::default()
+        };
+        let derived = backward(&plan, &seeds).unwrap();
+        let stages = derived.plan.stages();
+        let with_back: BTreeSet<_> = stages
+            .iter()
+            .filter(|s| matches!(s.block, Block::Back(_)))
+            .map(|s| s.origin)
+            .collect();
+        assert!(
+            trained.is_subset(&with_back),
+            "{ranks} ranks: {trained:?} not in {with_back:?}"
+        );
+        // Each value's gradient sums the same contributions, in the same order, on every count of ranks.
+        let each = sums(&derived);
+        match &one {
+            None => one = Some(each),
+            Some(one) => assert_eq!(&each, one, "{ranks} ranks"),
+        }
+    }
 }

@@ -20,6 +20,7 @@ pub mod host;
 pub mod ir;
 pub mod lower;
 pub mod ops;
+pub mod params;
 #[allow(
     unsafe_code,
     reason = "declares an `unsafe` trait and an `unsafe` method; nothing here is `unsafe` code"
@@ -45,6 +46,7 @@ pub use experts::{
     SlotStatus,
 };
 pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing};
+pub use params::ParamUse;
 pub use pins::{Landed, Pins};
 pub use quant::{
     Dense, DenseLayout, DenseMatrix, Encoded, Encoding, HostMatrix, Layout, PLAIN, QuantFormat,
