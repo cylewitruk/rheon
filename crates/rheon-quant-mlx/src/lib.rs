@@ -899,9 +899,15 @@ impl<'a> AffineWeight<'a> {
     /// `x · W` for a row of `bf16` values, with the weights of [`matvec_rounded`](Self::matvec_rounded): MLX's GPU kernels
     /// use them for 4 rows or more. The same limits apply. 4 and 8 bits in groups of 64 have been compared with MLX.
     pub fn vecmat_rounded(&self, x: &[bf16]) -> Result<Vec<f32>> {
+        let x: Vec<f32> = x.iter().map(|x| x.to_f32()).collect();
+        self.vecmat_rounded_weights(&x)
+    }
+
+    /// `x · W`, in `f32`, with the weights of [`matvec_rounded`](Self::matvec_rounded): each output sums its column over the rows.
+    pub fn vecmat_rounded_weights(&self, x: &[f32]) -> Result<Vec<f32>> {
         self.check_outputs(x)?;
         self.check_rounded()?;
-        Ok(self.sum_rows(x.iter().map(|x| x.to_f32()), |row| self.embedding(row)))
+        Ok(self.sum_rows(x.iter().copied(), |row| self.embedding(row)))
     }
 
     /// The sum of the rows that `row` gives, each times its value of `x`, in `f32` and in order.

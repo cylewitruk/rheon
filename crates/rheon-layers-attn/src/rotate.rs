@@ -3,6 +3,7 @@
 use std::f64::consts::PI;
 
 use rheon_core::{Backend, DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
+use rheon_layers_base::Contribution;
 
 /// Frequencies of a rotation, one per pair of a head's channels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +69,21 @@ pub trait Rotate: Backend {
         spans: &[Span],
         x: &Self::Buffer,
         out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// The input gradient of [`Rotate`].
+pub trait RotateBack: Rotate {
+    /// Encodes each head of each `f32` row of `dy` turned the opposite way, by `-a` where [`Rotate::rotate`] turned it by `a`:
+    /// `first · cos(a) + second · sin(a)` and `second · cos(a) - first · sin(a)`, in `f32`. The head's other channels are as they were.
+    fn rotate_back(
+        &self,
+        batch: &mut Self::Batch,
+        params: &RotateParams,
+        frequencies: &Self::Buffer,
+        spans: &[Span],
+        dy: &Self::Buffer,
+        dx: Contribution<'_, Self>,
     ) -> Result<()>;
 }
 

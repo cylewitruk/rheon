@@ -696,9 +696,34 @@ of later places read, whole or, with that gradient absent, not at all, and contr
 gradient. `Stats<B>`, `Trains<B>`, `TrainsPass<B>` and their lowerers come with compile-fail tests. Backwards are derived from
 GLM-5's, Qwen4's, Qwen3.5's and Llama's prompt plans, with every attention, feed and block of experts trained: each has a backward,
 and Qwen4's guessing layer has none; GLM-5 and Qwen4 also on two and three ranks, every value's gradient summing the same
-contributions in the same order. The contracts that have no user yet come with their first: `Replays` with step 5, `ParamStore<B>`,
-`ParamKey`, `Fold` and `Capture` with step 4, `PlanCtx`'s training request with the trainer. The tiny backward run moves to step 4,
-once step 2's families exist.
+contributions in the same order. The contracts that have no user yet come with their first: `Fold` with step 2's `LinearGrad`,
+`Replays` with step 5, `ParamStore<B>`, `ParamKey` and `Capture` with step 4, `PlanCtx`'s training request with the trainer. The tiny
+backward run moves to step 4, once step 2's families exist.
+
+**Step 2, in part:** on the CPU, `LinearBack` (dense, affine and paletted, with the weights the forward used for each arithmetic, and
+a `dY` that `bf16` can't hold), `LinearGrad` and its fold (one running sum in row order across calls; its partial's layout is the
+form's, and a second form, of fixed blocks of rows, made in a test and folded as an owner folds, gives the same bytes for two chunk
+lengths that are multiples of a block), both norms' backward, `Elementwise`'s, SwiGLU's, the feed-forward layer's by default from its
+parts', and `AddGradient`, which adds a gradient into another. Each is checked against `torch`'s autograd, within 1e-5 of the larger
+of a value and one (1.8e-6 measured, for the feed-forward layer), and against numerical gradients at several shapes, within 1e-3
+(9.5e-5 measured, for the widest product), a bound that a norm's gradient without its mean's term fails; and a contribution added in
+place, or by `AddGradient`, against the sum of two, bitwise. Where a function bends, gradients follow the reference's autograd: none
+through a clamp at or past a limit, a rectifier passes `NaN`'s. Then `RotateBack` (the opposite turn); `AttendBack` with `Softmax`,
+`Sink` and score steps, whose training forward writes each row's and head's largest score and sum in the layout and form its backend's
+arithmetic keeps them (`AttendBack::norms`; the CPU's sum in `f64`, as it summed), its output the plain read's bytes in `f32` and
+`bf16`, and whose backward makes each weight again from them, one key at a time and never kept, giving the gradients asked for of
+queries and of every key and value it reads, the cache's rows before the step included, in `f64`, none through a score step where it
+stops; `ResidualBack` with `Plain`'s, its mix's gradient returned by `exit_back` and taken by `enter_back` as the forward's mix is,
+with the saved operands each kind reads and the gradients asked for; and `TokenStats` with `TokenStatsBack`, each row's `[log p, log
+Σ]`, its `log p` unchanged by a shift of a row's scores and its `log Σ` moved by it, the backward making its normalization again from
+the scores, a target out of range failing the batch, and mean cross-entropy's seed giving the reference's gradient. Attention is
+checked against autograd within 1e-6 (2.4e-7 measured) and numerically within 1e-4 (1.4e-5), on two sequences in a call, grouped
+heads, a window, a sink and a soft cap, a bound that a read without its sink fails; equal large values give the scores no gradient, a
+row that reads nothing reads zeros and one of all `-∞` scores `NaN`, as the reference's softmax, and a `bf16` read's gradients are
+those of its values in `f32`, bitwise. Left for step 2: `HeadStats`, a composite of the model's head and `TokenStats` over blocks of
+rows, at the level of the decoder's `Ends`. `Add`'s backward, each input's gradient its output's, comes with its lowering in step 4;
+`LinearBack` joins the product contract's read decision with the first backend that makes one (Metal's, step 10), and runs on leased
+expert records with step 6.
 
 ## Not in this plan
 

@@ -8,14 +8,14 @@ use common::{TYPES, bits, buffer, empty, read, round, run, values};
 use half::{bf16, f16};
 use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
-    Activations, Backend as _, DType, Dense, DenseMatrix, Error, Expert, ExpertCatalog,
-    ExpertStore as _, HostMatrix as _, LayerExperts, Picks, Priority, QuantFormat, Queue as _,
-    RecordArithmetic, Records, Result, RouteRow, Routing, Set, TensorDesc, TensorSource,
-    TensorView, WeightArithmetic,
+    Activations, Backend as _, Completion as _, DType, Dense, DenseMatrix, Error, Expert,
+    ExpertCatalog, ExpertStore as _, HostMatrix as _, LayerExperts, Picks, Priority, QuantFormat,
+    Queue as _, RecordArithmetic, Records, Result, RouteRow, Routing, Set, TensorDesc,
+    TensorSource, TensorView, WeightArithmetic,
 };
 use rheon_experts::{OnDemand, SourceReader};
 use rheon_layers_attn::{ExactLatentAttention, LatentAttention};
-use rheon_layers_base::{Embedding, ExactLinear, Linear};
+use rheon_layers_base::{Contribution, Embedding, ExactLinear, Linear, LinearBack};
 use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
     ByParts, ExpertRows, ExpertSteps, Formula, MoeBlock, MoeExperts, Own, RunsExperts, Steps,
@@ -1080,4 +1080,80 @@ fn experts_run_from_paletted_records_as_from_quantized_ones() {
         paletted < plain,
         "records of {paletted} against {plain} bytes"
     );
+}
+
+/// `dy · W` for each row of `dy`, each input's sum over `W`'s rows in order, `W` given by its rows.
+fn back_by_rows(dy: &[f32], rows: &[Vec<f32>]) -> Vec<f32> {
+    dy.chunks(rows.len())
+        .flat_map(|dy| {
+            let mut dx = vec![0.0_f32; rows[0].len()];
+            for (dy, row) in dy.iter().zip(rows) {
+                for (dx, w) in dx.iter_mut().zip(row) {
+                    *dx += dy * w;
+                }
+            }
+            dx
+        })
+        .collect()
+}
+
+#[test]
+fn a_products_input_gradient_uses_the_weights_its_forward_used() {
+    let (outputs, rows) = (5, 3);
+    // Values `bf16` can't hold: a gradient keeps them.
+    let dy: Vec<f32> = values(DType::F32, rows * outputs, 8)
+        .iter()
+        .map(|v| v * (1.0 + 1.0 / 1024.0))
+        .collect();
+    for scales in TYPES {
+        let mut source = Source::default();
+        source.quantized("m", outputs, scales, 7);
+        source.paletted("m", "p");
+        let w = weight(&source, "m");
+        let stored: Vec<Vec<f32>> = w.dequantize().chunks(COLS).map(<[f32]>::to_vec).collect();
+        let rounded: Vec<Vec<f32>> = (0..outputs).map(|row| w.embedding(row)).collect();
+        for m in ["m", "p"] {
+            let matrix = matrix(&source, m);
+            let gradient = |t: DType, arithmetic: WeightArithmetic, dy: &[f32]| {
+                let mut dx = empty(&TensorDesc::new(DType::F32, [rows, COLS]));
+                let backend = Backend::new();
+                let queue = backend.new_queue().unwrap();
+                let mut batch = queue.batch();
+                LinearBack::<Affine>::linear_back(
+                    &backend,
+                    &mut batch,
+                    t,
+                    arithmetic,
+                    &matrix,
+                    &buffer(DType::F32, dy),
+                    Contribution::written(&mut dx),
+                )?;
+                queue.commit(batch).wait_host().unwrap();
+                Ok::<_, Error>(read(DType::F32, &dx))
+            };
+            for t in TYPES {
+                for arithmetic in [WeightArithmetic::Stored, WeightArithmetic::Fused] {
+                    let case = format!("{m}, {scales:?} scales, {t:?}, {arithmetic:?}");
+                    let got = gradient(t, arithmetic, &dy).unwrap();
+                    assert_eq!(bits(&got), bits(&back_by_rows(&dy, &stored)), "{case}");
+                }
+            }
+            let rounds = gradient(DType::BF16, WeightArithmetic::Rounded, &dy);
+            if scales == DType::BF16 {
+                let got = rounds.unwrap();
+                assert_eq!(
+                    bits(&got),
+                    bits(&back_by_rows(&dy, &rounded)),
+                    "{m}, rounded"
+                );
+                // `dy` isn't narrowed to the forward's type.
+                let narrowed: Vec<f32> = dy.iter().map(|&v| round(DType::BF16, v)).collect();
+                assert_ne!(bits(&got), bits(&back_by_rows(&narrowed, &rounded)), "{m}");
+            } else {
+                assert_matches!(rounds, Err(Error::Unsupported(_)), "{m}");
+            }
+            let refused = gradient(DType::F32, WeightArithmetic::Rounded, &dy);
+            assert_matches!(refused, Err(Error::Unsupported(_)), "{m}");
+        }
+    }
 }

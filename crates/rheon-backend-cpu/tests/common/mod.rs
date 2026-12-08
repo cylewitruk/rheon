@@ -140,3 +140,57 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 pub fn sigmoid(v: f32) -> f32 {
     1.0 / (1.0 + (-v).exp())
 }
+
+/// Tensor `name` of fixture `file`, in `tests/fixtures`, as `f32`s.
+pub fn fixture(file: &str, name: &str) -> Vec<f32> {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{file}.safetensors"));
+    let file = Safetensors::read(&path).unwrap();
+    file.require(name).unwrap().to_f32s().unwrap()
+}
+
+/// Whether `got` is within `tolerance` of `want`, relative to the larger of its size and one; or `want` itself, if it isn't finite.
+pub fn within(got: f32, want: f32, tolerance: f32) -> bool {
+    if !want.is_finite() {
+        return got.to_bits() == want.to_bits() || (want.is_nan() && got.is_nan());
+    }
+    got.is_finite() && (got - want).abs() <= tolerance * want.abs().max(1.0)
+}
+
+/// Each value within `tolerance` of `want`'s.
+pub fn near(got: &[f32], want: &[f32], tolerance: f32, case: &str) {
+    assert_eq!(got.len(), want.len(), "{case}");
+    for (n, (&g, &w)) in got.iter().zip(want).enumerate() {
+        assert!(
+            within(g, w, tolerance),
+            "{case}: value {n} is {g} instead of {w}"
+        );
+    }
+}
+
+/// `Σ dy · f(x)` in `f64`, and its derivative along each value of `x` by central differences of step `h`.
+pub fn numerical(f: &dyn Fn(&[f32]) -> Vec<f32>, x: &[f32], dy: &[f32], h: f32) -> Vec<f32> {
+    let loss = |x: &[f32]| -> f64 {
+        f(x).iter()
+            .zip(dy)
+            .map(|(y, d)| f64::from(*y) * f64::from(*d))
+            .sum()
+    };
+    (0..x.len())
+        .map(|i| {
+            let moved = |by: f32| {
+                let mut x = x.to_vec();
+                x[i] += by;
+                loss(&x)
+            };
+            #[expect(clippy::cast_possible_truncation, reason = "a gradient in f32")]
+            let slope = ((moved(h) - moved(-h)) / f64::from(2.0 * h)) as f32;
+            slope
+        })
+        .collect()
+}
+
+/// An `f32` buffer of `len` values.
+pub fn f32s(len: usize) -> Buffer {
+    empty(&TensorDesc::new(DType::F32, [len]))
+}
