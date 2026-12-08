@@ -739,21 +739,29 @@ product contract's read decision with the first backend that makes one (Metal's,
 
 **Step 3, in part:** `Term<B>` (`layers-base`): a product's term is an `Option` of its record beside its arithmetic, added where
 `AddAt` says; a term runs what it does through families its impl bounds on. `NoTerm`'s record can't be made, so a product never has
-one. A term is given its product's widths (`TermUse`), which the matrix's own shape (`Linear::shape`, new) and its record must fit,
-and makes its product (`Term::product`): after the base's rounding by default, inside it through `Linear::matmul_plus`, an addend's
-zero added as `−0.0` there too, which a backend whose kernels add there implements (the CPU's does; by default it is refused).
-`LowRank` is LoRA through `LowRankProduct` (`((x · Aᵀ) · Bᵀ) · scale`, in `f32`, its rank explicit) and `AddTerm` (`T(out + term)`, a
-term's zero added as `−0.0`); with `B` zero, and `x · Aᵀ` and the scale finite, it adds zero. `Product::encode_with` and
+one. A term is given its product's widths (`TermUse`), which the matrix's own shape (`Linear::shape`, new) and its record must fit, and
+makes its product (`Term::product`): after the base's rounding by default, inside it through `Linear::matmul_plus`, an addend's zero
+added as `−0.0` there too, which a backend whose kernels add there implements (the CPU's does; by default it is refused). `LowRank` is
+LoRA through `LowRankProduct` (`((x · Aᵀ) · Bᵀ) · scale`, in `f32`, its rank explicit) and `AddTerm` (`T(out + term)`, a term's zero
+added as `−0.0`); with `B` zero, and `x · Aᵀ` and the scale finite, it adds zero. `Product::encode_with` and
 `FeedForward::feed_forward_with` (`SwigluTerms`) are the term-aware entries, each all encoded or, if it fails, none; with no term, the
 feed-forward layer is `feed_forward` itself, and its default with terms runs the products one by one, the grouping of the CPU's and
-CUDA's forms; Metal refuses terms there until its override keeps its fused grouping. On the CPU: LoRA against PEFT's forward written
-out in `torch`, with the same weights (in `f32` within 1e-6, 2.4e-7 measured; in `bf16` within one rounding, none measured); against a
-host program bitwise, added after the rounding and inside it, with values for which the two differ; a record for another product of as
-many bytes refused; at its identity (`B` zero) every bit of the plain product, both zeros included, added after the rounding or inside
-it, and of the plain feed-forward layer; widths the matrix doesn't have refused; a biased product adds its bias, then its term,
-bitwise where the other order differs; a refused term leaves its batch as it was. A term that reads the base output of a biased
-product is refused until one needs it (DoRA, step 13). Left for step 3: Metal's and CUDA's families and fused overrides, the decoder's
-parts, experts, the router and GLM-5, uses sliced and transposed, stacked `A`s, term files, and the model-level checks.
+CUDA's forms; Metal's override keeps its fused form's grouping (gate and up each at the width of both where stacked), each term after
+its product. On the CPU: LoRA against PEFT's forward written out in `torch`, with the same weights (in `f32` within 1e-6, 2.4e-7
+measured; in `bf16` within one rounding, none measured); against a host program bitwise, added after the rounding and inside it, with
+values for which the two differ; a record for another product of as many bytes refused; at its identity (`B` zero) every bit of the
+plain product, both zeros included, added after the rounding or inside it, and of the plain feed-forward layer; widths the matrix
+doesn't have refused; a biased product adds its bias, then its term, bitwise where the other order differs; a refused term leaves its
+batch as it was. A term that reads the base output of a biased product is refused until one needs it (DoRA, step 13). Metal and CUDA
+have `LowRankProduct` and `AddTerm`, whose zero term leaves every bit but a NaN's, subnormals included; neither adds a term inside a
+product's rounding yet, which is refused. CUDA's tests take the CPU's bytes for low-rank products, additions and terms on plain and
+biased products, and for the feed-forward layer the steps its device's `exp` carries through the sums, as for the experts block; at the
+identity, every bit of its plain ones. They wait for a GPU, and pass with the CPU in CUDA's place. Metal's take the CPU's within bounds
+of the largest value (in `f32` 2e-6, 7.5e-7 measured; in `bf16` 2^-7, 2.4e-3 measured) and its additions bitwise, but where a nonzero
+term meets a subnormal or makes one, which Metal flushes; at the identity, every bit of Metal's plain product and layer, stacked or
+not, over widths among which stacking changes its bytes; a term inside a layer's product refused, its batch left as it was. Left for
+step 3: the decoder's parts, experts, the router and GLM-5, uses sliced and transposed, stacked `A`s, term files, and the model-level
+checks.
 
 ## Not in this plan
 
