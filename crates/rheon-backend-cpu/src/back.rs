@@ -7,8 +7,8 @@ use rheon_core::{
     backend::DeviceBuffer as _,
 };
 use rheon_layers_base::{
-    AddGradient, Binary, Contribution, ElementwiseBack, LinearBack, LinearGrad, NormParams,
-    RmsNormBack, RmsNormOnceBack, Running, TokenStats, TokenStatsBack, Unary,
+    AddGradient, Binary, Contribution, ElementwiseBack, ExactLinearBack, LinearBack, LinearGrad,
+    NormParams, RmsNormBack, RmsNormOnceBack, Running, TokenStats, TokenStatsBack, Unary,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -145,17 +145,19 @@ impl Op {
                 dy,
                 sum,
             } => {
-                let mut values = read(&sum);
                 let (x, dy) = (t.read(&x), read(&dy));
-                let rows = x.chunks_exact(inputs).zip(dy.chunks_exact(outputs));
-                for (x, dy) in rows {
-                    for (row, &dy) in values.chunks_exact_mut(inputs).zip(dy) {
-                        for (w, x) in row.iter_mut().zip(x) {
-                            *w += dy * x;
+                // In place: the fold is as large as its matrix.
+                sum.0.change(|bytes| {
+                    let rows = x.chunks_exact(inputs).zip(dy.chunks_exact(outputs));
+                    for (x, dy) in rows {
+                        for (row, &dy) in bytes.chunks_exact_mut(inputs * 4).zip(dy) {
+                            for (w, x) in row.as_chunks_mut::<4>().0.iter_mut().zip(x) {
+                                *w = (f32::from_le_bytes(*w) + dy * x).to_le_bytes();
+                            }
                         }
                     }
-                }
-                Element::F32.write(&sum, &values)
+                });
+                Ok(())
             }
             Self::RmsNorm {
                 t,
@@ -461,6 +463,10 @@ macro_rules! linear_back {
                 Ok(())
             }
         }
+
+        /// Every row is computed on its own, in a fixed order.
+        $(#[$cfg])*
+        impl ExactLinearBack<$format> for Backend {}
     };
 }
 

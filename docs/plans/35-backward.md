@@ -700,8 +700,8 @@ contributions in the same order. The contracts that have no user yet come with t
 `Replays` with step 5, `ParamStore<B>`, `ParamKey` and `Capture` with step 4, `PlanCtx`'s training request with the trainer. The tiny
 backward run moves to step 4, once step 2's families exist.
 
-**Step 2, in part:** on the CPU, `LinearBack` (dense, affine and paletted, with the weights the forward used for each arithmetic, and
-a `dY` that `bf16` can't hold), `LinearGrad` and its fold (one running sum in row order across calls; its partial's layout is the
+**Step 2 built:** on the CPU, `LinearBack` (dense, affine and paletted, with the weights the forward used for each arithmetic, and a
+`dY` that `bf16` can't hold), `LinearGrad` and its fold (one running sum in row order across calls; its partial's layout is the
 form's, and a second form, of fixed blocks of rows, made in a test and folded as an owner folds, gives the same bytes for two chunk
 lengths that are multiples of a block), both norms' backward, `Elementwise`'s, SwiGLU's, the feed-forward layer's by default from its
 parts', and `AddGradient`, which adds a gradient into another. Each is checked against `torch`'s autograd, within 1e-5 of the larger
@@ -720,10 +720,22 @@ the scores, a target out of range failing the batch, and mean cross-entropy's se
 checked against autograd within 1e-6 (2.4e-7 measured) and numerically within 1e-4 (1.4e-5), on two sequences in a call, grouped
 heads, a window, a sink and a soft cap, a bound that a read without its sink fails; equal large values give the scores no gradient, a
 row that reads nothing reads zeros and one of all `-∞` scores `NaN`, as the reference's softmax, and a `bf16` read's gradients are
-those of its values in `f32`, bitwise. Left for step 2: `HeadStats`, a composite of the model's head and `TokenStats` over blocks of
-rows, at the level of the decoder's `Ends`. `Add`'s backward, each input's gradient its output's, comes with its lowering in step 4;
-`LinearBack` joins the product contract's read decision with the first backend that makes one (Metal's, step 10), and runs on leased
-expert records with step 6.
+those of its values in `f32`, bitwise. And `HeadStats` at the decoder's `Ends`: `EndsStats` runs the head and `TokenStats` over a
+`Blocking` of a chunk's rows, holding one slot of buffers for each size of block, reused, and `EndsBack` makes each block's scores
+again for the rows' gradient, the head owning its own backward (`score_back`, with the rows and an optional fold of its matrix's
+gradient, going on across the blocks in row order). Blocks are a form of `Table` (`Table<_, Blocks>`, only where the backend claims
+`ExactLinear`, and `ExactLinearBack` for the backward; `Table<_, AtOnce>` elsewhere, refusing blocks), each form with implementations
+of its own, so a backend's tiled form is a type with its own. `EndsStats::path` (statistics alone) and `EndsBack::path` (a training
+step, both directions) choose before the step, against the room each pass's own layout of buffers holds (`EndsStats::room`) and the
+widths the backend copies: blocks where the head takes them for the passes that run and they fit, else the whole chunk, which copies
+and keeps nothing, where it fits. `room` counts the call's own buffers; the trainer (step 4) reserves a backend's own scratch for
+running them apart before it chooses, and checks the whole host's peak there. Blocks give the whole chunk's statistics, rows' gradient
+and head gradient bitwise, in `f32` and `bf16`, at two shapes and blocks of every size; the head's gradient against central
+differences of its weights and a fold of cancelling rows on the host, in row order, bitwise. The table head's product is the stored
+one under either profile, so *Native* and *Replay* give it the same bytes on the CPU. A backend's tiled form over the vocabulary comes
+with its kernels. `Add`'s backward, each input's gradient its output's, comes with its lowering in step 4; `LinearBack` joins the
+product contract's read decision with the first backend that makes one (Metal's, step 10), and runs on leased expert records with step
+6.
 
 ## Not in this plan
 
