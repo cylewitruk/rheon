@@ -250,7 +250,7 @@ Someone with an idea nobody thought of must be able to build it on rheon *withou
 | 2 | **Second slice: state.** A window, a cache shared by layers, shared key heads, rotation. A small Llama, which is [step 2b](../roadmap.md#order) | Llama's and Gemma 3n's ways, against public code. Guesses taken back |
 | 3 | **Composed kernels, on Metal:** one template, three pieces, against the hand-written kernel | Bytes and speed, when the GPU is free. *If pieces are slower, this plan changes* |
 | 4 | **The rest of the slots,** as the slices showed: gpt-oss's and Nemotron-H's experts, Gemma's norms, parts side by side, a made-up Mamba layer | Public code |
-| 5 | **Adapters, and the recording interface** | Against the separate products, added where it was declared. An adapter merged into its weights, unquantized in `f32`, is only a check within limits, as merging rounds differently |
+| 5 | **Adapters, and the recording interface** (adapters: [plan 35](35-backward.md), step 3) | Against the separate products, added where it was declared. An adapter merged into its weights, unquantized in `f32`, is only a check within limits, as merging rounds differently |
 
 Roadmap step 2's builder isn't fixed before slice 1 is done.
 

@@ -4,7 +4,11 @@ Step 14 of the [roadmap](../roadmap.md). So far, rheon only runs models. This pl
 
 [Pruning and training](../design/training.md#pruning-and-training) says what the rest of the engine must leave room for. This plan starts with the smallest complete case.
 
-**Needs first:** the plain engine with captured runs, and the [quality test](01-baseline.md#quality-test).
+**Needs first:** for judging what training gives, the plain engine with captured runs, and the
+[quality test](01-baseline.md#quality-test). The machinery of [backward passes](35-backward.md) needs neither.
+
+[Backward passes](35-backward.md) builds parts 1 to 4, part 5's first layer taught alone, and part 6's Metal, whole-model and
+`Dense` base-weight training, on one host or several, with experts held or read from disk. Quantized base weights don't train.
 
 ## Words used here
 

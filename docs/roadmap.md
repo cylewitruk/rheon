@@ -23,7 +23,7 @@ order here, and nothing in the design. So:
 | ---- | ---- | ---- | ---- |
 | 0 | **[Numbers and speed](plans/00-numbers-and-speed.md):** what is right, what stays the same, what is measured | In part: the native profile; checks against public code. Missing: a scoreboard, portability, accuracy limits as a contract | 26 |
 | 1 | **[Baseline and checks](plans/01-baseline.md):** the reference runs, prompts and cache states everything is compared with; how time is measured | In part: the benchmark harness and its first case. Waits for the maintainer's decisions | |
-| 1b | **[Composable models](plans/15-composable-models.md):** a model as a list of replaceable choices, with ready-made ones | In part: experts and routing as parts; shared states; composed decoders. Missing: composed kernels on Metal, adapters, the rest of the slots | |
+| 1b | **[Composable models](plans/15-composable-models.md):** a model as a list of replaceable choices, with ready-made ones | In part: experts and routing as parts; shared states; composed decoders. Missing: composed kernels on Metal, adapters ([plan 35](plans/35-backward.md)), the rest of the slots | |
 | 2 | **[Plain engine and memory](plans/02-plain-engine.md):** token ids to prompt, choice, end and continuation, on one host; memory sized to a budget | In part: `rheon-sched-single` with saved points and checked drafts. Missing: the builder, memory budgets, forks in the engine | 21 |
 | 2b | **[A second model that fits in memory](plans/18-second-model.md):** a small, common, dense family (Llama) | In part: a made-up Llama on the CPU. Missing: Metal, a real checkpoint | |
 | 3 | **[Smallest expert parallelism](plans/03-expert-parallel.md):** two unequal hosts, one link, explicit ownership | Built on two hosts, the small channel without copies. Missing: the placement from a file, memory budgets | |
@@ -37,7 +37,7 @@ order here, and nothing in the design. So:
 | 11 | **[More from several hosts](plans/11-more-hosts.md):** better shares, copies of popular experts, several links, more ranks | Not started | 15, 17, 18, 19, 20 |
 | 12 | **[Guessing ahead in batches, and other guessers](plans/12-more-guessing.md)** | Not started | 1, 5, 6, 7 |
 | 13 | **[What may change answers](plans/13-may-change-answers.md):** after the quality test, one at a time, off by default | Not started | 31, 33, 34, 35, 37 |
-| 14 | **[Training](plans/14-training.md):** adapters, one layer alone, then more | Not started | 40 |
+| 14 | **[Training](plans/14-training.md):** adapters, one layer alone, then more | Planned: [backward passes](plans/35-backward.md) | 40 |
 
 **Step 2b can be built beside step 3.** **Step 8 is tried right after step 3,** beside step 4 and before 6 and 7. Steps 4 and 5 can be
 built side by side. Steps 6 and 7 are tried side by side, and measurements order them again. Step 12 doesn't need step 11.

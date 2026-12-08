@@ -25,18 +25,26 @@ None of this is built. These are the constraints the rest of the design must lea
 - **Adapters** stay apart from base weights, in memory and on disk. A product takes an optional one beside its matrix, as it
   takes its `WeightArithmetic`; the family's contract says where its term is added and rounded. Without adapters, outputs equal
   the plain engine's bit for bit.
-- **Backward passes are optional,** like exact forms: a backend without them still runs the model, and an engine that trains
-  on it doesn't compile. Input gradients of `Y = X·Wᵀ` are `dX = dY·W`, which `Linear::matmul_transposed` computes with the
-  forward pass's weights. Parameter gradients (`dW = dYᵀ·X`, summed over every use, also inside fused expert calls) have no
-  operation yet.
+- **Backward passes are optional,** like exact forms: a backend without them still runs the model, and an update that runs
+  backwards on it doesn't compile (`Trains<B>`); an update from forwards only needs none. Each family has its own backward,
+  written by hand; each planned stage declares its backward, and the backward plan is derived from those declarations ([plan
+  35](../plans/35-backward.md#the-backward-plan) has the rules: its seeds, its sums' order, passes' fragments). Input gradients of
+  `Y = X·Wᵀ` are `dX = dY·W` with the forward pass's effective weights (`LinearBack`, in `f32`). Parameter gradients (`dW =
+  dYᵀ·X`, summed over every use, also inside fused expert calls) are `LinearGrad`'s.
+- **Trainable parameters live in parameter stores,** leased for reading and for adding gradients, never in the base checkpoint's
+  files. An expert's adapter lives with the expert, on the rank that owns it, so no parameter gradient is summed across hosts;
+  activation gradients are, on the routing rank, in the order one rank sums them. An update is current only once every owner has
+  stepped its records.
 - **A layer can run alone.** A plan must cover one layer or a range, not only the whole model from the embedding. A layer run
   alone is given, and owns until it ends, its residual streams, position, starting cache or recurrent state, and the chunk's
   weight choices and, for a replay, its picks. Values kept in `Bindings` aren't enough: they can be replaced and hold no state.
 - **Replayed picks aren't constants.** Their weights depend on the router's input, so the gradient of pick `i`'s weight,
-  `dot(dY, output_i)`, flows on through the router even when the router isn't trained.
+  `dot(dY, output_i)`, flows on through the router even when the router isn't trained. The experts' backward makes it, beside each
+  pick's input gradient.
 - **Expert leases are taken again for the backward pass;** its picks are known, so its reads can be planned. A step can keep
   values and commit nothing to its sequence.
-- **Across ranks,** the owning peer gets each pick's weighted output gradient and returns its input gradient. Today's expert
+- **Across ranks,** the owning peer gets the rows, their unweighted output gradients and the picks' weights, and returns each
+  pick's input gradient and weight gradient ([plan 35](../plans/35-backward.md#experts-from-disk-on-several-hosts)). Today's expert
   exchange (`Block::Exchange`) carries rows forward only.
 
 ## Model identity
@@ -48,8 +56,8 @@ State and caches depend on the model that made them. Today that is checked by `A
   mask, adapters, hooks that change answers (in order) and product limits.
 - Saved state of another identity is refused, and expert stores keep identities apart. Copies such as repacked records name
   the identity they were made from, and are rebuilt when it doesn't match.
-- A version never changes; a training step makes a new one. A forward pass, its recomputation and its backward pass hold one
-  version.
+- A version never changes; a training update makes a new one. A forward pass, its recomputation and its backward pass hold one
+  version. A trainer's working file isn't a version: what it changes in place is private to an update until the update publishes it.
 
 ## Writing base weights
 
@@ -63,10 +71,10 @@ State and caches depend on the model that made them. Today that is checked by `A
 - **A reader takes one version,** when it opens the manifest. Old files stay until no reader can still be opening them; mapped
   files stay valid, as files are replaced and never edited.
 - **An unfinished save is never loadable.** Today's reader (`rheon-weights-safetensors`'s `Checkpoint`) takes every
-  `*.safetensors` in a directory without an index, so a new version's files go where that search doesn't look. A first save
-  creates its directory, marks it unfinished, and syncs the mark and the parent directory before writing any weights; a marked
-  directory is refused, and the mark goes after the manifest is in place, with one more directory sync before the save reports
-  success, so a crash can't bring the mark back.
+  `*.safetensors` in a directory without an index, so a new version's files go where that search doesn't look. A first save is
+  written into a staging folder beside its destination, synced, and renamed into place, then the parent directory is synced, as
+  contiguous copies already are (their staging, lock and rename move down to `rheon-weights-safetensors` for it); a reader never
+  looks in a staging folder, so a crash leaves no checkpoint or a whole one.
 
 ## Checks
 
