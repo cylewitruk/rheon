@@ -57,6 +57,9 @@ pub trait LinearBack<Q: QuantFormat>: Linear<Q> {
     ) -> Result<()>;
 }
 
+/// A [`LinearBack`] whose rows don't depend on the other rows of the call.
+pub trait ExactLinearBack<Q: QuantFormat>: LinearBack<Q> {}
+
 /// How a matrix's gradient groups its sum over rows: a form of [`LinearGrad`].
 pub trait GradOrder: Send + Sync + 'static {}
 

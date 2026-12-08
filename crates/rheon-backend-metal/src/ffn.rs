@@ -1,10 +1,13 @@
 //! Dense feed-forward layers.
 
 use rheon_core::{
-    Batch as _, DeviceBuffer as _, Result, TensorDesc, WeightArithmetic, backend::Backend as _,
+    Batch as _, DeviceBuffer as _, Error, Result, TensorDesc, WeightArithmetic,
+    backend::Backend as _,
 };
-use rheon_layers_base::Linear;
-use rheon_layers_ffn::{FeedForward, SwigluActivation, SwigluParams, SwigluWeights};
+use rheon_layers_base::{AddAt, Linear, NoTerm, Term, TermUse};
+use rheon_layers_ffn::{
+    FeedForward, SwigluActivation, SwigluParams, SwigluTerms, SwigluWeights, check_weights,
+};
 
 use crate::{
     Backend, Batch, Buffer,
@@ -75,6 +78,21 @@ impl<Q: Format> FeedForward<Q> for Backend
 where
     Self: Linear<Q, Matrix = Matrix>,
 {
+    /// The fused form's grouping of gate and up, each product's term added after it.
+    fn feed_forward_with<T: Term<Self>>(
+        &self,
+        batch: &mut Batch,
+        params: &SwigluParams,
+        weights: &SwigluWeights<Matrix>,
+        arithmetic: &SwigluWeights<WeightArithmetic>,
+        terms: &SwigluTerms<'_, T::Record>,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_weights::<Self, Q>(self, params, weights)?;
+        grouped::<Q, T>(self, batch, (params, weights, arithmetic), terms, x, out)
+    }
+
     fn feed_forward(
         &self,
         batch: &mut Batch,
@@ -84,60 +102,110 @@ where
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
-        params.rows(rows).check_bytes(out.byte_len())?;
-        for matrix in [&weights.gate, &weights.up, &weights.down] {
-            Q::check(matrix)?;
-        }
-        let inner = params.inner(rows);
-        let [gate, up, act] = [
-            self.alloc(&inner)?,
-            self.alloc(&inner)?,
-            self.alloc(&inner)?,
-        ];
-        let (hidden, width) = (params.hidden, params.intermediate);
-        let size = |inputs, outputs, together| Size {
-            rows,
-            inputs,
-            outputs,
-            together,
-        };
-        let together = if params.stacked {
-            width.saturating_mul(2)
-        } else {
-            width
-        };
-        let wide = size(hidden, width, together);
-        let products = [
-            (&weights.gate, arithmetic.gate, x, &gate, wide),
-            (&weights.up, arithmetic.up, x, &up, wide),
-            (
-                &weights.down,
-                arithmetic.down,
-                &act,
-                &*out,
-                size(width, hidden, hidden),
-            ),
-        ];
-        let dtype = params.dtype;
-        let product = |batch: &mut Batch, matrix, arithmetic, x, out, size| {
-            // SAFETY: the buffers hold the rows of `size`, and a layer's matrices aren't a record's.
-            unsafe { base::product(self, batch, dtype, arithmetic, false, matrix, x, out, size) }
-        };
-        batch.atomically(|batch| {
-            let [first, second, last] = products;
-            for (matrix, arithmetic, x, out, size) in [first, second] {
-                let (x, out) = (view(x), view(out));
-                product(batch, matrix, arithmetic, x, out, size)?;
-            }
-            let views = [view(&gate), view(&up), view(&act)];
-            // SAFETY: all three hold the values of `inner`.
-            unsafe { activation(self, batch, params, inner.numel(), views) }?;
-            let (matrix, arithmetic, x, out, size) = last;
-            let (x, out) = (view(x), view(out));
-            product(batch, matrix, arithmetic, x, out, size)
-        })
+        let none = SwigluWeights::default();
+        grouped::<Q, NoTerm>(self, batch, (params, weights, arithmetic), &none, x, out)
     }
+}
+
+/// A feed-forward layer of `layer` (its settings, weights and each product's arithmetic) in the fused form's grouping, gate and up
+/// apart, each with the width of both where the layer is stacked, and each product's term from `terms` added after it.
+fn grouped<Q: Format, T: Term<Backend>>(
+    backend: &Backend,
+    batch: &mut Batch,
+    (params, weights, arithmetic): (
+        &SwigluParams,
+        &SwigluWeights<Matrix>,
+        &SwigluWeights<WeightArithmetic>,
+    ),
+    terms: &SwigluTerms<'_, T::Record>,
+    x: &Buffer,
+    out: &mut Buffer,
+) -> Result<()>
+where
+    Backend: Linear<Q, Matrix = Matrix>,
+{
+    let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
+    params.rows(rows).check_bytes(out.byte_len())?;
+    for matrix in [&weights.gate, &weights.up, &weights.down] {
+        Q::check(matrix)?;
+    }
+    let inner = params.inner(rows);
+    let [mut gate, mut up, act] = [
+        backend.alloc(&inner)?,
+        backend.alloc(&inner)?,
+        backend.alloc(&inner)?,
+    ];
+    let (hidden, width, dtype) = (params.hidden, params.intermediate, params.dtype);
+    let size = |inputs, outputs, together| Size {
+        rows,
+        inputs,
+        outputs,
+        together,
+    };
+    let together = if params.stacked {
+        width.saturating_mul(2)
+    } else {
+        width
+    };
+    // A product of `size`, then its term, if it has one.
+    let product = |batch: &mut Batch,
+                   (matrix, arithmetic, size): (&Matrix, WeightArithmetic, Size),
+                   term: Option<(&T::Record, AddAt)>,
+                   x: &Buffer,
+                   out: &mut Buffer| {
+        // SAFETY: the buffers hold the rows of `size`, and a layer's matrices aren't a record's.
+        unsafe {
+            base::product(
+                backend,
+                batch,
+                dtype,
+                arithmetic,
+                false,
+                matrix,
+                view(x),
+                view(out),
+                size,
+            )
+        }?;
+        let Some((record, at)) = term else {
+            return Ok(());
+        };
+        if at != AddAt::Rounded {
+            return Err(Error::Unsupported(
+                "a term inside a product's rounding on Metal",
+            ));
+        }
+        let usage = TermUse {
+            dtype,
+            arithmetic,
+            at,
+            inputs: size.inputs,
+            outputs: size.outputs,
+        };
+        T::add(backend, batch, usage, record, x, out)
+    };
+    batch.atomically(|batch| {
+        let wide = size(hidden, width, together);
+        product(
+            batch,
+            (&weights.gate, arithmetic.gate, wide),
+            terms.gate,
+            x,
+            &mut gate,
+        )?;
+        product(
+            batch,
+            (&weights.up, arithmetic.up, wide),
+            terms.up,
+            x,
+            &mut up,
+        )?;
+        let views = [view(&gate), view(&up), view(&act)];
+        // SAFETY: all three hold the values of `inner`.
+        unsafe { activation(backend, batch, params, inner.numel(), views) }?;
+        let down = (&weights.down, arithmetic.down, size(width, hidden, hidden));
+        product(batch, down, terms.down, &act, out)
+    })
 }
 
 #[cfg(test)]

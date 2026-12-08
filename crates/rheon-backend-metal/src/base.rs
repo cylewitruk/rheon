@@ -796,7 +796,6 @@ fn record(backend: &Backend, batch: &mut Batch, dispatch: Dispatch) {
 /// # Safety
 ///
 /// As for [`launch`].
-#[cfg(any(feature = "moe", feature = "attn", feature = "residual"))]
 pub unsafe fn values(
     backend: &Backend,
     batch: &mut Batch,
@@ -1203,6 +1202,10 @@ macro_rules! matrix_families {
             ) -> rheon_core::Result<$crate::base::Matrix> {
                 let $backend = self;
                 $matrix
+            }
+
+            fn shape(&self, matrix: &$crate::base::Matrix) -> [usize; 2] {
+                matrix.shape()
             }
 
             fn matmul(

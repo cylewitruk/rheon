@@ -10,10 +10,11 @@ mod choose;
 pub mod load;
 mod reads;
 mod stats;
+mod term;
 
 pub use back::{
-    AddGradient, Contribution, ElementwiseBack, GradOrder, LinearBack, LinearGrad, RmsNormBack,
-    RmsNormOnceBack, Running,
+    AddGradient, Contribution, ElementwiseBack, ExactLinearBack, GradOrder, LinearBack, LinearGrad,
+    RmsNormBack, RmsNormOnceBack, Running,
 };
 pub use choose::{
     Choices, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome, kernel_chooses,
@@ -25,10 +26,13 @@ pub use reads::{
     reading,
 };
 pub use stats::{TokenStats, TokenStatsBack};
+pub use term::{
+    AddAt, AddTerm, LowRank, LowRankProduct, LowRankRecord, NoTerm, Term, TermUse, rounded,
+};
 
 use rheon_core::{
-    Backend, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result, SequenceState,
-    TensorDesc, WeightArithmetic,
+    Backend, Batch as _, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result,
+    SequenceState, TensorDesc, WeightArithmetic,
     ir::{Block, Bound, Stage},
     lower::{Lower, LowerCx},
 };
@@ -41,6 +45,9 @@ pub trait Linear<Q: QuantFormat>: Backend {
 
     /// Copies a host matrix of `[outputs, inputs]` to the device.
     fn matrix(&self, tensors: &Q::Tensors<'_>) -> Result<Self::Matrix>;
+
+    /// The shape of `matrix`, `[outputs, inputs]`.
+    fn shape(&self, matrix: &Self::Matrix) -> [usize; 2];
 
     /// Encodes `out = T(x · matrixᵀ)`: each row of inputs to a row of outputs, accumulated in `f32`.
     fn matmul(
@@ -63,6 +70,25 @@ pub trait Linear<Q: QuantFormat>: Backend {
         x: &Self::Buffer,
         out: &mut Self::Buffer,
     ) -> Result<()>;
+
+    /// Encodes `out = T(x · matrixᵀ + addend)`, where `operands` are `x` and `addend`, `f32`, a value for each output: each output's
+    /// sum and its addend rounded once, as a term added inside its product's rounding is ([`AddAt::Inside`]). An addend's zero is
+    /// added as `−0.0`, which leaves the sum as it is, both zeros included. By default refused: a backend whose kernels add there
+    /// says so.
+    fn matmul_plus(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        arithmetic: WeightArithmetic,
+        matrix: &Self::Matrix,
+        operands: [&Self::Buffer; 2],
+        out: &mut Self::Buffer,
+    ) -> Result<()> {
+        let _ = (batch, dtype, arithmetic, matrix, operands, out);
+        Err(Error::Unsupported(
+            "adding to a product's sums before its rounding",
+        ))
+    }
 }
 
 /// Products that a bias is added to.
@@ -110,6 +136,38 @@ impl<M, B: Backend> Product<M, B> {
                 backend.matmul_biased(batch, dtype, arithmetic, &self.matrix, bias, x, out)
             }
         }
+    }
+
+    /// Encodes the product with `term`, if it has one, as [`Term::product`] does, with its bias added before a term added after the
+    /// base's rounding; without one, [`encode`](Self::encode). `usage` gives the product's arithmetic and widths. Either all of it
+    /// is encoded, or, if it fails, none. A biased product doesn't yet take a term added inside its rounding, or one that reads the
+    /// base output.
+    pub fn encode_with<Q: QuantFormat, T: Term<B>>(
+        &self,
+        backend: &B,
+        batch: &mut B::Batch,
+        usage: TermUse,
+        term: Option<&T::Record>,
+        x: &B::Buffer,
+        out: &mut B::Buffer,
+    ) -> Result<()>
+    where
+        B: BiasedLinear<Q, Matrix = M>,
+    {
+        let Some(record) = term else {
+            return self.encode::<Q>(backend, batch, usage.dtype, usage.arithmetic, x, out);
+        };
+        usage.check::<B, Q>(backend, &self.matrix)?;
+        batch.atomically(|batch| match &self.bias {
+            None => T::product::<Q>(backend, batch, usage, &self.matrix, record, x, out),
+            Some(_) if T::READS_BASE || usage.at != AddAt::Rounded => Err(Error::Unsupported(
+                "a term on a biased product added inside its rounding, or that reads its base output",
+            )),
+            Some(_) => {
+                self.encode::<Q>(backend, batch, usage.dtype, usage.arithmetic, x, out)?;
+                T::add(backend, batch, usage, record, x, out)
+            }
+        })
     }
 }
 

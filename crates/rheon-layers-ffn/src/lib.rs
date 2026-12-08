@@ -3,10 +3,10 @@
 #![forbid(unsafe_code)]
 
 use rheon_core::{
-    Activations, Backend, DType, DeviceBuffer as _, QuantFormat, RecordArithmetic, Result,
-    TensorDesc, WeightArithmetic,
+    Activations, Backend, Batch as _, DType, DeviceBuffer as _, Error, QuantFormat,
+    RecordArithmetic, Result, TensorDesc, WeightArithmetic,
 };
-use rheon_layers_base::{AddGradient, Contribution, Linear, LinearBack};
+use rheon_layers_base::{AddAt, AddGradient, Contribution, Linear, LinearBack, Term, TermUse};
 
 /// Sizes and activation of a SwiGLU.
 #[derive(Clone, Copy, Debug)]
@@ -146,7 +146,104 @@ pub trait FeedForward<Q: QuantFormat>: Linear<Q> + SwigluActivation {
             out,
         )
     }
+
+    /// Encodes [`feed_forward`](Self::feed_forward) with `terms`, each product's term `T`, if it has one: the gate's and the up
+    /// projection's added before the activation, the down projection's after. With none, it is `feed_forward` itself. The
+    /// default runs the products one by one, each with its term; backends override it with the grouping their fused form uses,
+    /// the terms after their products, so that terms at their identity give that form's bytes.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the operands of a layer and its terms"
+    )]
+    fn feed_forward_with<T: Term<Self>>(
+        &self,
+        batch: &mut Self::Batch,
+        params: &SwigluParams,
+        weights: &SwigluWeights<Self::Matrix>,
+        arithmetic: &SwigluWeights<WeightArithmetic>,
+        terms: &SwigluTerms<'_, T::Record>,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>
+    where
+        Self: Sized,
+    {
+        if terms.gate.is_none() && terms.up.is_none() && terms.down.is_none() {
+            return self.feed_forward(batch, params, weights, arithmetic, x, out);
+        }
+        check_weights::<Self, Q>(self, params, weights)?;
+        let (hidden, between) = (params.hidden, params.intermediate);
+        let rows = params.count::<Self>(x);
+        params.rows(rows).check_bytes(x.byte_len())?;
+        params.rows(rows).check_bytes(out.byte_len())?;
+        let inner = params.inner(rows);
+        let [mut gate_out, mut up_out, mut act] = [
+            self.alloc_unset(&inner)?,
+            self.alloc_unset(&inner)?,
+            self.alloc_unset(&inner)?,
+        ];
+        let dtype = params.dtype;
+        // A product of `matrix`, `[outputs, inputs]`, with its term, if it has one.
+        let product = |batch: &mut Self::Batch,
+                       (matrix, arithmetic, [outputs, inputs]): (
+            &Self::Matrix,
+            WeightArithmetic,
+            [usize; 2],
+        ),
+                       term: Option<(&T::Record, AddAt)>,
+                       x: &Self::Buffer,
+                       out: &mut Self::Buffer| match term {
+            None => self.matmul(batch, dtype, arithmetic, matrix, x, out),
+            Some((record, at)) => {
+                let usage = TermUse {
+                    dtype,
+                    arithmetic,
+                    at,
+                    inputs,
+                    outputs,
+                };
+                T::product::<Q>(self, batch, usage, matrix, record, x, out)
+            }
+        };
+        batch.atomically(|batch| {
+            let gate = (&weights.gate, arithmetic.gate, [between, hidden]);
+            product(batch, gate, terms.gate, x, &mut gate_out)?;
+            let up = (&weights.up, arithmetic.up, [between, hidden]);
+            product(batch, up, terms.up, x, &mut up_out)?;
+            self.swiglu(batch, params, &gate_out, &up_out, &mut act)?;
+            let down = (&weights.down, arithmetic.down, [hidden, between]);
+            product(batch, down, terms.down, &act, out)
+        })
+    }
 }
+
+/// Fails unless `weights` are the shapes a layer of `params` needs: gate and up `[intermediate, hidden]`, down
+/// `[hidden, intermediate]`.
+pub fn check_weights<B: Linear<Q>, Q: QuantFormat>(
+    backend: &B,
+    params: &SwigluParams,
+    weights: &SwigluWeights<B::Matrix>,
+) -> Result<()> {
+    let (hidden, between) = (params.hidden, params.intermediate);
+    let shapes = [
+        (&weights.gate, [between, hidden]),
+        (&weights.up, [between, hidden]),
+        (&weights.down, [hidden, between]),
+    ];
+    match shapes
+        .into_iter()
+        .find(|(m, shape)| backend.shape(m) != *shape)
+    {
+        Some((matrix, shape)) => Err(Error::Shape(format!(
+            "a {:?} matrix in a feed-forward layer where {shape:?} is needed",
+            backend.shape(matrix)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Each product's term, if it has one, and where it is added.
+pub type SwigluTerms<'a, R> = SwigluWeights<Option<(&'a R, AddAt)>>;
 
 /// A [`FeedForward`] whose rows don't depend on the other rows of the call, as exact mode requires.
 pub trait ExactFeedForward<Q: QuantFormat>: FeedForward<Q> {}

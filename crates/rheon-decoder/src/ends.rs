@@ -5,6 +5,8 @@ use rheon_core::{
 };
 use rheon_layers_base::{CopyRows, Embedding};
 
+use crate::stats::AtOnce;
+
 /// From tokens to rows, and from rows to scores, with weights in format `Q`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't run on `{B}` with weights in format `{Q}`",
@@ -56,9 +58,10 @@ pub trait Ends<B: Backend, Q: QuantFormat>: 'static {
     }
 }
 
-/// A matrix with a row for each token at either end, which may be one, that picks some rows of a step to score alone as `P` does.
+/// A matrix with a row for each token at either end, which may be one, that picks some rows of a step to score alone as `P` does,
+/// and takes a chunk's rows for their statistics as `S` does.
 #[derive(Clone, Copy, Debug)]
-pub struct Table<P = Whole>(PhantomData<fn() -> P>);
+pub struct Table<P = Whole, S = AtOnce>(PhantomData<fn() -> (P, S)>);
 
 /// How a [`Table`] picks some rows of a step to score alone, as [`Ends::picks`] and [`Ends::pick`] say.
 pub trait Picking<B: Backend>: 'static {
@@ -142,7 +145,7 @@ pub struct TableWeights<M> {
     pub head: Arc<M>,
 }
 
-impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>> Ends<B, Q> for Table<P> {
+impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>, S: 'static> Ends<B, Q> for Table<P, S> {
     type Params = TableParams;
     type Weights = TableWeights<B::Matrix>;
 

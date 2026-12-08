@@ -700,8 +700,8 @@ contributions in the same order. The contracts that have no user yet come with t
 `Replays` with step 5, `ParamStore<B>`, `ParamKey` and `Capture` with step 4, `PlanCtx`'s training request with the trainer. The tiny
 backward run moves to step 4, once step 2's families exist.
 
-**Step 2, in part:** on the CPU, `LinearBack` (dense, affine and paletted, with the weights the forward used for each arithmetic, and
-a `dY` that `bf16` can't hold), `LinearGrad` and its fold (one running sum in row order across calls; its partial's layout is the
+**Step 2 built:** on the CPU, `LinearBack` (dense, affine and paletted, with the weights the forward used for each arithmetic, and a
+`dY` that `bf16` can't hold), `LinearGrad` and its fold (one running sum in row order across calls; its partial's layout is the
 form's, and a second form, of fixed blocks of rows, made in a test and folded as an owner folds, gives the same bytes for two chunk
 lengths that are multiples of a block), both norms' backward, `Elementwise`'s, SwiGLU's, the feed-forward layer's by default from its
 parts', and `AddGradient`, which adds a gradient into another. Each is checked against `torch`'s autograd, within 1e-5 of the larger
@@ -720,10 +720,48 @@ the scores, a target out of range failing the batch, and mean cross-entropy's se
 checked against autograd within 1e-6 (2.4e-7 measured) and numerically within 1e-4 (1.4e-5), on two sequences in a call, grouped
 heads, a window, a sink and a soft cap, a bound that a read without its sink fails; equal large values give the scores no gradient, a
 row that reads nothing reads zeros and one of all `-∞` scores `NaN`, as the reference's softmax, and a `bf16` read's gradients are
-those of its values in `f32`, bitwise. Left for step 2: `HeadStats`, a composite of the model's head and `TokenStats` over blocks of
-rows, at the level of the decoder's `Ends`. `Add`'s backward, each input's gradient its output's, comes with its lowering in step 4;
-`LinearBack` joins the product contract's read decision with the first backend that makes one (Metal's, step 10), and runs on leased
-expert records with step 6.
+those of its values in `f32`, bitwise. And `HeadStats` at the decoder's `Ends`: `EndsStats` runs the head and `TokenStats` over a
+`Blocking` of a chunk's rows, holding one slot of buffers for each size of block, reused, and `EndsBack` makes each block's scores
+again for the rows' gradient, the head owning its own backward (`score_back`, with the rows and an optional fold of its matrix's
+gradient, going on across the blocks in row order). Blocks are a form of `Table` (`Table<_, Blocks>`, only where the backend claims
+`ExactLinear`, and `ExactLinearBack` for the backward; `Table<_, AtOnce>` elsewhere, refusing blocks), each form with implementations
+of its own, so a backend's tiled form is a type with its own. `EndsStats::path` (statistics alone) and `EndsBack::path` (a training
+step, both directions) choose before the step, against the room each pass's own layout of buffers holds (`EndsStats::room`) and the
+widths the backend copies: blocks where the head takes them for the passes that run and they fit, else the whole chunk, which copies
+and keeps nothing, where it fits. `room` counts the call's own buffers; the trainer (step 4) reserves a backend's own scratch for
+running them apart before it chooses, and checks the whole host's peak there. Blocks give the whole chunk's statistics, rows' gradient
+and head gradient bitwise, in `f32` and `bf16`, at two shapes and blocks of every size; the head's gradient against central
+differences of its weights and a fold of cancelling rows on the host, in row order, bitwise. The table head's product is the stored
+one under either profile, so *Native* and *Replay* give it the same bytes on the CPU. A backend's tiled form over the vocabulary comes
+with its kernels. `Add`'s backward, each input's gradient its output's, comes with its lowering in step 4; `LinearBack` joins the
+product contract's read decision with the first backend that makes one (Metal's, step 10), and runs on leased expert records with step
+6.
+
+**Step 3, in part:** `Term<B>` (`layers-base`): a product's term is an `Option` of its record beside its arithmetic, added where
+`AddAt` says; a term runs what it does through families its impl bounds on. `NoTerm`'s record can't be made, so a product never has
+one. A term is given its product's widths (`TermUse`), which the matrix's own shape (`Linear::shape`, new) and its record must fit, and
+makes its product (`Term::product`): after the base's rounding by default, inside it through `Linear::matmul_plus`, an addend's zero
+added as `−0.0` there too, which a backend whose kernels add there implements (the CPU's does; by default it is refused). `LowRank` is
+LoRA through `LowRankProduct` (`((x · Aᵀ) · Bᵀ) · scale`, in `f32`, its rank explicit) and `AddTerm` (`T(out + term)`, a term's zero
+added as `−0.0`); with `B` zero, and `x · Aᵀ` and the scale finite, it adds zero. `Product::encode_with` and
+`FeedForward::feed_forward_with` (`SwigluTerms`) are the term-aware entries, each all encoded or, if it fails, none; with no term, the
+feed-forward layer is `feed_forward` itself, and its default with terms runs the products one by one, the grouping of the CPU's and
+CUDA's forms; Metal's override keeps its fused form's grouping (gate and up each at the width of both where stacked), each term after
+its product. On the CPU: LoRA against PEFT's forward written out in `torch`, with the same weights (in `f32` within 1e-6, 2.4e-7
+measured; in `bf16` within one rounding, none measured); against a host program bitwise, added after the rounding and inside it, with
+values for which the two differ; a record for another product of as many bytes refused; at its identity (`B` zero) every bit of the
+plain product, both zeros included, added after the rounding or inside it, and of the plain feed-forward layer; widths the matrix
+doesn't have refused; a biased product adds its bias, then its term, bitwise where the other order differs; a refused term leaves its
+batch as it was. A term that reads the base output of a biased product is refused until one needs it (DoRA, step 13). Metal and CUDA
+have `LowRankProduct` and `AddTerm`, whose zero term leaves every bit but a NaN's, subnormals included; neither adds a term inside a
+product's rounding yet, which is refused. CUDA's tests take the CPU's bytes for low-rank products, additions and terms on plain and
+biased products, and for the feed-forward layer the steps its device's `exp` carries through the sums, as for the experts block; at the
+identity, every bit of its plain ones. They wait for a GPU, and pass with the CPU in CUDA's place. Metal's take the CPU's within bounds
+of the largest value (in `f32` 2e-6, 7.5e-7 measured; in `bf16` 2^-7, 2.4e-3 measured) and its additions bitwise, but where a nonzero
+term meets a subnormal or makes one, which Metal flushes; at the identity, every bit of Metal's plain product and layer, stacked or
+not, over widths among which stacking changes its bytes; a term inside a layer's product refused, its batch left as it was. Left for
+step 3: the decoder's parts, experts, the router and GLM-5, uses sliced and transposed, stacked `A`s, term files, and the model-level
+checks.
 
 ## Not in this plan
 
