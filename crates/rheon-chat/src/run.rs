@@ -224,6 +224,8 @@ pub struct Report {
     pub reused: usize,
     /// Prompt ids read again to choose a held pick anew.
     pub again: usize,
+    /// Where a read stopped when asked, before its prompt's end: the prompt ids the conversation then held.
+    pub stopped_at: Option<usize>,
     /// The reply's ids, its end token included.
     pub reply: Vec<u32>,
     /// Of those, the ones the reader assigned to reasoning.
@@ -250,6 +252,7 @@ impl Report {
             prefix: encoded.prefix,
             reused: read.reused,
             again: read.again,
+            stopped_at: read.stopped.then_some(read.reused + read.read),
             reply: Vec::new(),
             reasoning: 0,
             chooser: chooser.clone(),

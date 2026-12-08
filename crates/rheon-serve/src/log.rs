@@ -1,4 +1,4 @@
-//! Telemetry: one JSON line per request, written by a thread of its own so no request waits on the output.
+//! Lines of JSON, telemetry's and traces', sent on so that no request waits on their output.
 
 use std::{
     io::{self, Write as _},
@@ -8,9 +8,9 @@ use std::{
 
 use serde_json::Value;
 
-/// Where telemetry lines go.
-#[derive(Clone, Debug, Default)]
-pub enum Telemetry {
+/// Where lines of JSON go.
+#[derive(Debug, Default)]
+pub enum Lines {
     /// Standard error, one line each.
     #[default]
     Stderr,
@@ -18,16 +18,16 @@ pub enum Telemetry {
     To(mpsc::Sender<Value>),
 }
 
-/// The handle requests write telemetry through.
+/// The handle lines are written through.
 #[derive(Clone, Debug)]
 pub struct Log(mpsc::Sender<Value>);
 
 impl Log {
-    /// Starts writing to `telemetry`: to standard error by a writer thread, which ends when every `Log` is dropped.
-    pub fn start(telemetry: Telemetry) -> Self {
-        match telemetry {
-            Telemetry::To(sender) => Self(sender),
-            Telemetry::Stderr => {
+    /// Starts writing to `lines`: to standard error by a writer thread, which ends when every `Log` is dropped.
+    pub fn start(lines: Lines) -> Self {
+        match lines {
+            Lines::To(sender) => Self(sender),
+            Lines::Stderr => {
                 let (sender, lines) = mpsc::channel::<Value>();
                 thread::spawn(move || {
                     for line in lines {
