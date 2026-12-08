@@ -1205,6 +1205,10 @@ macro_rules! matrix_families {
                 $matrix
             }
 
+            fn shape(&self, matrix: &$crate::base::Matrix) -> [usize; 2] {
+                matrix.shape()
+            }
+
             fn matmul(
                 &self,
                 batch: &mut $crate::Batch,

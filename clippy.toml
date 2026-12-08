@@ -1,1 +1,1 @@
-doc-valid-idents = ["MoE", "SwiGLU", "SiLU", "RMSNorm", ".."]
+doc-valid-idents = ["MoE", "SwiGLU", "SiLU", "RMSNorm", "LoRA", "QLoRA", "DoRA", "VeRA", ".."]
