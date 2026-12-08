@@ -14,8 +14,8 @@ use std::{
 
 use rheon_core::{
     Backend, Batch as _, BufferWriter as _, DType, DeviceBuffer as _, Error, Expert as _,
-    ExpertCatalog, ExpertKey, ExpertStore, Experts, Guesses, LayerExperts, PickId, Picks, ReadBack,
-    Result, SequenceState, Signal as _, TensorDesc,
+    ExpertCatalog, ExpertKey, ExpertStore, Experts, Guesses, LayerExperts, ParamUse, PickId, Picks,
+    ReadBack, Result, SequenceState, Signal as _, TensorDesc,
     ir::{
         Back, Block, Bound, Fragment, FragmentInput, FragmentOutput, FragmentStage, Lane, Operands,
         Signature, Stage, StepPlan, ValueId, ValueKind,
@@ -230,6 +230,8 @@ where
         Self: 'a;
 
     fn run(&self, plan: &mut StepPlan<B>) -> Result<()> {
+        // Decided before any block is taken out: a plan whose experts alone train still trains.
+        let trains = plan.trains();
         let mut at = 0;
         while at < plan.stages().len() {
             let Block::Moe { layer, arithmetic } = plan.stages()[at].block.clone() else {
@@ -242,10 +244,16 @@ where
                 at += 1;
                 continue;
             }
-            let moe = plan.stages_mut().remove(at);
-            let [x, route] = moe.inputs[..] else {
+            let [x, route] = plan.stages()[at].inputs[..] else {
                 return Err(Error::InvalidConfig("a block of experts".into()));
             };
+            // Refused before this layer is changed.
+            if trains && !plan.stages()[at].states.is_empty() {
+                return Err(Error::Unsupported(
+                    "training a block of experts that uses a state, split over ranks",
+                ));
+            }
+            let moe = plan.stages_mut().remove(at);
             let parts = 1 + peers.len();
             let picks: Vec<_> = (0..parts).map(|_| plan.value(ValueKind::Picks)).collect();
             let outs: Vec<_> = (0..parts).map(|_| plan.value(ValueKind::Partial)).collect();
@@ -304,14 +312,11 @@ where
                 },
                 Lane::Gpu,
                 inputs,
-                moe.outputs,
+                moe.outputs.clone(),
             ));
-            let covers = stages
-                .iter()
-                .filter(|s| s.origin == origin)
-                .cloned()
-                .collect();
-            plan.add_fragment(fragment(covers, &stages, x, route)?);
+            if let Some(fragment) = carry(&moe, &mut stages, trains)? {
+                plan.add_fragment(fragment);
+            }
             let added = stages.len();
             plan.stages_mut().splice(at..at, stages);
             at += added;
@@ -332,15 +337,58 @@ where
     }
 }
 
-/// The backward of a block of experts split over ranks: each part, local or a peer's, gives each of its picks' input gradient and
-/// weight gradient from the rows' output gradient, and a gather in [`Block::Dispatch`]'s place adds them, in route-combine order,
-/// into one contribution to the rows' gradient and one to the route's.
-fn fragment(covers: Vec<Stage>, stages: &[Stage], x: ValueId, route: ValueId) -> Result<Fragment> {
+/// Carries what block of experts `moe` declares of its gradients onto the `stages` put in its place: the rows' through each part,
+/// the route's through the combine. For a plan that `trains`, also returns their backward.
+fn carry(moe: &Stage, stages: &mut [Stage], trains: bool) -> Result<Option<Fragment>> {
+    let (&[x, route], &[into_x, into_route]) = (&moe.inputs[..], &moe.grads.differentiable[..])
+    else {
+        return Err(Error::InvalidConfig("a block of experts".into()));
+    };
+    for stage in &mut *stages {
+        match stage.block {
+            Block::MoeLocal { .. } | Block::Exchange { .. } => {
+                stage.grads.differentiable[0] = into_x;
+            }
+            Block::Combine { .. } => stage.grads.differentiable[0] = into_route,
+            _ => {}
+        }
+    }
+    // Only a plan that trains needs the backward; inference builds none.
+    if !trains {
+        return Ok(None);
+    }
+    let into = Contributes {
+        x: into_x.then_some(x),
+        route: into_route.then_some(route),
+    };
+    fragment(moe.origin, &moe.params, stages, x, route, into).map(Some)
+}
+
+/// What a split block of experts' backward contributes to: the rows' gradient, the route's, each if the block declared it.
+#[derive(Clone, Copy)]
+struct Contributes {
+    x: Option<ValueId>,
+    route: Option<ValueId>,
+}
+
+/// The backward of a block of experts split over ranks: each part, local or a peer's, gives its picks' input gradient and weight
+/// gradient (each only if `into` has it) from the rows' output gradient, and a gather in [`Block::Dispatch`]'s place adds them, in
+/// route-combine order, into one contribution to the rows' gradient and one to the route's. A stage's signature says which it
+/// gives.
+fn fragment(
+    origin: u32,
+    params: &[ParamUse],
+    stages: &[Stage],
+    x: ValueId,
+    route: ValueId,
+    into: Contributes,
+) -> Result<Fragment> {
     use ValueKind::{Activation, Partial, Picks, Route, Weights};
     let declared = |of: &Block, inputs, outputs| {
         Block::Back(Box::new(Back {
             of: of.clone(),
             operands: Operands::Declared(Signature { inputs, outputs }),
+            states: Vec::new(),
         }))
     };
     let combine = stages
@@ -357,6 +405,12 @@ fn fragment(covers: Vec<Stage>, stages: &[Stage], x: ValueId, route: ValueId) ->
     let gradient = FragmentInput::Gradient(combine.outputs[0]);
     let mut parts = Vec::new();
     let mut gather = vec![FragmentInput::Saved(route)];
+    let mut gather_kinds = vec![Route];
+    // What each part gives: its picks' input gradient for the rows', its weights' for the route's.
+    let gives: Vec<_> = [(into.x, Partial), (into.route, Weights)]
+        .into_iter()
+        .filter_map(|(value, kind)| value.map(|_| kind))
+        .collect();
     for (n, &picks) in dispatch.outputs.iter().enumerate() {
         let part = stages
             .iter()
@@ -367,15 +421,23 @@ fn fragment(covers: Vec<Stage>, stages: &[Stage], x: ValueId, route: ValueId) ->
             .ok_or_else(|| {
                 Error::InvalidConfig("a pick set no part of a split block runs".into())
             })?;
-        let local = |k: usize| {
-            u16::try_from(2 * n + k).map_err(|_| Error::InvalidConfig("too many ranks".into()))
-        };
-        let (inputs, weights) = (local(0)?, local(1)?);
+        let mut kinds = Vec::new();
+        let mut outputs = Vec::new();
+        gather_kinds.push(Picks);
+        gather.push(FragmentInput::Saved(picks));
+        for (k, kind) in gives.iter().enumerate() {
+            let local = u32::try_from(2 * n + k)
+                .map_err(|_| Error::InvalidConfig("too many ranks".into()))?;
+            kinds.push(*kind);
+            outputs.push(FragmentOutput::Local(local));
+            gather_kinds.push(*kind);
+            gather.push(FragmentInput::Local(local));
+        }
         parts.push(FragmentStage {
             block: declared(
                 &part.block,
                 vec![Activation, Activation, Route, Picks],
-                vec![Partial, Weights],
+                kinds,
             ),
             lane: part.lane,
             inputs: vec![
@@ -384,37 +446,33 @@ fn fragment(covers: Vec<Stage>, stages: &[Stage], x: ValueId, route: ValueId) ->
                 FragmentInput::Saved(route),
                 FragmentInput::Saved(picks),
             ],
-            outputs: vec![
-                FragmentOutput::Local(inputs),
-                FragmentOutput::Local(weights),
-            ],
-            states: Vec::new(),
+            outputs,
+            params: params.to_vec(),
         });
-        gather.extend([
-            FragmentInput::Saved(picks),
-            FragmentInput::Local(inputs),
-            FragmentInput::Local(weights),
-        ]);
     }
-    let mut kinds = vec![Route];
-    kinds.extend(
-        dispatch
-            .outputs
-            .iter()
-            .flat_map(|_| [Picks, Partial, Weights]),
-    );
-    parts.push(FragmentStage {
-        block: declared(&dispatch.block, kinds, vec![Activation, Weights]),
-        lane: dispatch.lane,
-        inputs: gather,
-        outputs: vec![
-            FragmentOutput::Contribution(x),
-            FragmentOutput::Contribution(route),
-        ],
-        states: Vec::new(),
-    });
+    let contributions: Vec<_> = [into.x, into.route].into_iter().flatten().collect();
+    // With neither to contribute to, the parts give only their parameters' gradients.
+    if !contributions.is_empty() {
+        let kinds: Vec<_> = [(into.x, Activation), (into.route, Weights)]
+            .into_iter()
+            .filter_map(|(value, kind)| value.map(|_| kind))
+            .collect();
+        parts.push(FragmentStage {
+            block: declared(&dispatch.block, gather_kinds, kinds),
+            lane: dispatch.lane,
+            inputs: gather,
+            outputs: contributions
+                .into_iter()
+                .map(FragmentOutput::Contribution)
+                .collect(),
+            params: Vec::new(),
+        });
+    }
+    // Each stage put in the block's place is named by what it writes; the shared expert moved beside them isn't one.
+    let covered = stages.iter().filter(|s| s.origin == origin);
     Ok(Fragment {
-        covers,
+        covers: covered.map(|s| s.outputs[0]).collect(),
+        origin,
         stages: parts,
     })
 }

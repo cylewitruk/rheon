@@ -150,13 +150,6 @@ impl<B: Backend, A: Trains<B>> Lower<B, A::State> for ArchBack<'_, A> {
         matches!(block, Block::Back(back) if self.0.owns_back(back))
     }
 
-    fn states(&self, block: &Block) -> Vec<StateUse> {
-        match block {
-            Block::Back(back) => self.0.states(&back.of),
-            _ => Vec::new(),
-        }
-    }
-
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, A::State>) -> Result<()> {
         self.0.lower_back(stage, cx)
     }

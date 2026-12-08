@@ -6,9 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::{Backend, Error, Result};
+use crate::{Backend, Error, ParamUse, Result};
 
-use super::{Block, Effect, Lane, Signature, Stage, StateUse, StepPlan, ValueId, ValueKind};
+use super::{Block, Effect, Lane, Signature, Stage, StepPlan, ValueId, ValueKind};
 
 /// What a stage's backward needs: which of its inputs have a gradient, and which forward values it reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -41,6 +41,21 @@ impl Grads {
     }
 }
 
+/// What a backward stage does with the gradient of a state of each sequence. A forward stage that writes the step's part of a state
+/// reads its gradient, which every stage that read that part has added to before; any stage that read the kept part adds to its
+/// gradient, which the chunk before reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GradientUse {
+    /// The state's number in its model.
+    pub state: u16,
+    /// Whether it reads the gradient of the step's part: its forward stage wrote it.
+    pub reads: bool,
+    /// Whether it adds to the gradient of the step's part: its forward stage read it.
+    pub adds_step: bool,
+    /// Whether it adds to the gradient of the kept part: its forward stage read it, and an earlier chunk's parameters lie below it.
+    pub adds_kept: bool,
+}
+
 /// The backward of a stage.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Back {
@@ -48,6 +63,8 @@ pub struct Back {
     pub of: Block,
     /// What it reads and writes.
     pub operands: Operands,
+    /// The gradients of states it uses. Its stage's own [`states`](Stage::states) are empty: those are a forward's.
+    pub states: Vec<GradientUse>,
 }
 
 /// What a backward stage reads and writes.
@@ -106,10 +123,15 @@ impl Back {
         }
     }
 
-    /// Fails for the backward of a backward, and for marks that don't fit the forward block.
+    /// Fails for the backward of a backward, for marks that don't fit the forward block, and for a state used twice.
     pub fn check(&self) -> std::result::Result<(), String> {
         if matches!(self.of, Block::Back(_)) {
             return Err("is the backward of a backward".into());
+        }
+        for (n, used) in self.states.iter().enumerate() {
+            if self.states[..n].iter().any(|u| u.state == used.state) {
+                return Err("uses a state's gradient twice".into());
+            }
         }
         let Operands::Derived {
             received,
@@ -141,14 +163,15 @@ impl Back {
     }
 }
 
-/// Where a backward starts: values whose gradients are given (an objective's seeds of statistics), and states whose gradients the
-/// next chunk's backward gives.
+/// Where a backward starts, and what lies below a parameter before the chunk.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Seeds {
-    /// Forward values whose gradients are given.
+    /// Forward values whose gradients are given: an objective's seeds of statistics. Each at most once.
     pub values: Vec<ValueId>,
-    /// States the chunk leaves, whose gradients are given.
+    /// States the chunk leaves, whose step's part has a gradient the next chunk's backward gives.
     pub states: Vec<u16>,
+    /// States whose kept part an earlier chunk's parameters lie below, so that the stages that read it lie below them too.
+    pub kept: Vec<u16>,
 }
 
 /// What a fragment's stage reads.
@@ -159,16 +182,16 @@ pub enum FragmentInput {
     /// A forward value, kept for backward.
     Saved(ValueId),
     /// A value an earlier stage of the fragment wrote.
-    Local(u16),
+    Local(u32),
 }
 
 /// What a fragment's stage writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FragmentOutput {
-    /// A contribution to a forward value's gradient, in the place of the fragment's origin.
+    /// A contribution to a forward value's gradient, in the fragment's place.
     Contribution(ValueId),
-    /// A value for a later stage of the fragment.
-    Local(u16),
+    /// A value for a later stage of the fragment. Each is written once.
+    Local(u32),
 }
 
 /// A stage of a [`Fragment`]. Its block is a [`Block::Back`] with [declared](Operands::Declared) operands.
@@ -182,21 +205,24 @@ pub struct FragmentStage {
     pub inputs: Vec<FragmentInput>,
     /// What it writes, in operand order.
     pub outputs: Vec<FragmentOutput>,
-    /// States it uses.
-    pub states: Vec<StateUse>,
+    /// Trainable parameters it reads and adds gradients to.
+    pub params: Vec<ParamUse>,
 }
 
 /// The backward of the stages a pass put in a block's place, declared by the pass: its stages and the edges between them, from the
 /// replaced block's output gradient to its input gradients.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Fragment {
-    /// The forward stages it is the backward of.
-    pub covers: Vec<Stage>,
+    /// The forward stages it is the backward of, each named by a value it writes. A value is written by one stage, and stays so
+    /// whatever else is declared of the stage.
+    pub covers: Vec<ValueId>,
+    /// The place of the block the stages replaced: its contributions' place.
+    pub origin: u32,
     /// Its stages, in order.
     pub stages: Vec<FragmentStage>,
 }
 
-/// A backward plan, and how its inputs relate to the forward plan's values.
+/// A backward plan, and how its values relate to the forward plan's.
 #[derive(Debug)]
 pub struct Backward<B: Backend> {
     /// The plan.
@@ -205,38 +231,142 @@ pub struct Backward<B: Backend> {
     pub seeds: Vec<(ValueId, ValueId)>,
     /// Inputs of the plan that take kept forward values: a forward value, and the input that takes it.
     pub saved: Vec<(ValueId, ValueId)>,
+    /// The gradient of each forward value that has one, all its contributions summed: a forward value, and the plan's value.
+    pub gradients: Vec<(ValueId, ValueId)>,
 }
 
 /// Contributions to one forward value's gradient: the place of each contributor, and the value it wrote.
 type Contributions = Vec<(u32, ValueId)>;
 
+/// The place of an objective's seed: before every stage, in backward's visiting order.
+const SEEDED: u32 = u32::MAX;
+
 /// Derives the backward of `forward` from `seeds`.
 ///
-/// A stage has a backward if a gradient reaches it from the seeds and it lies below a trainable parameter: it uses one, or reads a
-/// value or the step's part of a state that a stage below one wrote. Its backward writes the gradients of its differentiable
-/// inputs that lie below one too. A value several stages read gets a gradient from each, summed by a [`Block::GradSum`] in the order
-/// backward visits its readers in the plan before passes rewrote it: by their [origins](Stage::origin), latest first.
+/// A stage has a backward if a gradient reaches it from the seeds and it lies below a trainable parameter: it uses one, or reads,
+/// through an input with a gradient or a state, what such a stage wrote, or the kept part of a state in [`Seeds::kept`]. Its
+/// backward writes the gradients of its differentiable inputs that lie below one too. A value several stages read gets a gradient
+/// from each, summed by a [`Block::GradSum`] in the order backward visits its readers in the plan before passes rewrote it: by their
+/// [origins](Stage::origin), latest first, a seed before all.
 pub fn backward<B: Backend>(forward: &StepPlan<B>, seeds: &Seeds) -> Result<Backward<B>> {
     forward.validate()?;
     let stages = forward.stages();
-    let kind = |value: ValueId| kind_of(forward, value);
-    let covered = cover(forward)?;
-    let trained = below_parameters(forward);
+    let Covered { covered, outputs } = cover(forward)?;
+    let trained = below_parameters(forward, &seeds.kept);
 
-    // What a gradient reaches, from the seeds back.
+    let order = visiting_order(forward)?;
+    let Reached {
+        seeded,
+        stages: stage_reached,
+    } = reach(forward, seeds, &covered, &outputs, &trained, &order)?;
+
+    // The plan, in backward's visiting order: a fragment where the stages it covers are.
+    let mut built = Builder {
+        plan: StepPlan::new(forward.shape()),
+        forward,
+        seeds: HashMap::new(),
+        saved: HashMap::new(),
+        contributions: HashMap::new(),
+        gradients: HashMap::new(),
+        read_absent: HashSet::new(),
+        states: seeds.states.iter().copied().collect(),
+    };
+    for (seed, gradient) in seeded {
+        let input = built.plan.input(gradient);
+        built.seeds.insert(seed, input);
+        built
+            .contributions
+            .entry(seed)
+            .or_default()
+            .push((SEEDED, input));
+    }
+    let mut fragment_built = vec![false; forward.fragments().len()];
+    for &at in &order {
+        if !stage_reached[at] {
+            continue;
+        }
+        match covered[at] {
+            Some(f) if !std::mem::replace(&mut fragment_built[f], true) => {
+                built.fragment(&forward.fragments()[f], outputs[f], &trained)?;
+            }
+            Some(_) => {}
+            None => built.stage(&stages[at], forward, &trained, &seeds.kept)?,
+        }
+    }
+    // Gradients of values no stage of the plan wrote (its inputs) are the plan's results too.
+    let mut outstanding: Vec<_> = built.contributions.keys().copied().collect();
+    outstanding.sort_unstable();
+    for value in outstanding {
+        built.gradient(value)?;
+    }
+    let Builder {
+        plan,
+        seeds,
+        saved,
+        gradients,
+        ..
+    } = built;
+    plan.validate()?;
+    let sorted = |map: HashMap<ValueId, ValueId>| {
+        let mut pairs: Vec<_> = map.into_iter().collect();
+        pairs.sort_unstable();
+        pairs
+    };
+    Ok(Backward {
+        plan,
+        seeds: sorted(seeds),
+        saved: sorted(saved),
+        gradients: sorted(gradients),
+    })
+}
+
+/// What a gradient reaches, from the seeds back.
+struct Reached {
+    /// Each seed, and its gradient's kind.
+    seeded: Vec<(ValueId, ValueKind)>,
+    /// Stages reached.
+    stages: Vec<bool>,
+}
+
+fn reach<B: Backend>(
+    forward: &StepPlan<B>,
+    seeds: &Seeds,
+    covered: &[Option<usize>],
+    outputs: &[ValueId],
+    trained: &Trained,
+    order: &[usize],
+) -> Result<Reached> {
+    let stages = forward.stages();
     let mut reached = vec![false; forward.value_count()];
-    let mut seed_kinds = Vec::with_capacity(seeds.values.len());
+    let mut seeded = Vec::with_capacity(seeds.values.len());
     for &seed in &seeds.values {
-        let gradient = kind(seed)?
+        if !forward.inputs().contains(&seed) && forward.producer(seed).is_none() {
+            return Err(Error::InvalidConfig(format!(
+                "seed {} is neither taken nor written by the plan",
+                seed.0
+            )));
+        }
+        let gradient = kind_of(forward, seed)?
             .gradient()
             .ok_or_else(|| Error::InvalidConfig(format!("seed {} has no gradient", seed.0)))?;
-        seed_kinds.push((seed, gradient));
-        reached[seed.0 as usize] = true;
+        if let Some(f) = forward.producer(seed).and_then(|at| covered[at])
+            && outputs[f] != seed
+        {
+            return Err(Error::InvalidConfig(format!(
+                "seed {} is a value a fragment covers inside it",
+                seed.0
+            )));
+        }
+        if std::mem::replace(&mut reached[seed.0 as usize], true) {
+            return Err(Error::InvalidConfig(format!("seed {} given twice", seed.0)));
+        }
+        seeded.push((seed, gradient));
     }
     let mut reached_states: HashSet<u16> = seeds.states.iter().copied().collect();
     let mut fragment_reached = vec![false; forward.fragments().len()];
     let mut stage_reached = vec![false; stages.len()];
-    for (at, stage) in stages.iter().enumerate().rev() {
+    for &at in order {
+        let stage = &stages[at];
         let by_value = stage.outputs.iter().any(|v| reached[v.0 as usize]);
         let by_state = stage
             .states
@@ -248,8 +378,7 @@ pub fn backward<B: Backend>(forward: &StepPlan<B>, seeds: &Seeds) -> Result<Back
         }
         stage_reached[at] = true;
         if let Some(f) = covered[at] {
-            if !fragment_reached[f] {
-                fragment_reached[f] = true;
+            if !std::mem::replace(&mut fragment_reached[f], true) {
                 for stage in &forward.fragments()[f].stages {
                     for output in &stage.outputs {
                         if let FragmentOutput::Contribution(v) = output {
@@ -260,10 +389,7 @@ pub fn backward<B: Backend>(forward: &StepPlan<B>, seeds: &Seeds) -> Result<Back
             }
         } else {
             for (n, &input) in stage.inputs.iter().enumerate() {
-                if stage.grads.differentiable[n]
-                    && kind(input)?.gradient().is_some()
-                    && trained.values[input.0 as usize]
-                {
+                if emits(stage, n, forward, trained)? {
                     reached[input.0 as usize] = true;
                 }
             }
@@ -275,75 +401,291 @@ pub fn backward<B: Backend>(forward: &StepPlan<B>, seeds: &Seeds) -> Result<Back
         }
     }
 
-    // The plan, in reverse.
-    let mut built = Builder {
-        plan: StepPlan::new(forward.shape()),
-        forward,
-        seeds: HashMap::new(),
-        saved: HashMap::new(),
-        contributions: HashMap::new(),
-        gradients: HashMap::new(),
-    };
-    for (seed, gradient) in seed_kinds {
-        let input = built.plan.input(gradient);
-        built.seeds.insert(seed, input);
-        built.gradients.insert(seed, input);
-    }
-    let mut fragment_built = vec![false; forward.fragments().len()];
-    for (at, stage) in stages.iter().enumerate().rev() {
-        if !stage_reached[at] {
-            continue;
-        }
-        match covered[at] {
-            Some(f) if fragment_built[f] => {}
-            Some(f) => {
-                fragment_built[f] = true;
-                built.fragment(&forward.fragments()[f], stage.origin, &trained)?;
-            }
-            None => built.stage(stage, &trained)?,
-        }
-    }
-    let Builder {
-        plan, seeds, saved, ..
-    } = built;
-    plan.validate()?;
-    let mut seeds: Vec<_> = seeds.into_iter().collect();
-    let mut saved: Vec<_> = saved.into_iter().collect();
-    seeds.sort_unstable();
-    saved.sort_unstable();
-    Ok(Backward { plan, seeds, saved })
+    Ok(Reached {
+        seeded,
+        stages: stage_reached,
+    })
 }
 
-/// For each stage, the fragment that covers it, if one does.
-fn cover<B: Backend>(forward: &StepPlan<B>) -> Result<Vec<Option<usize>>> {
+/// Whether `stage`'s backward writes the gradient of its input `n`.
+fn emits<B: Backend>(
+    stage: &Stage,
+    n: usize,
+    forward: &StepPlan<B>,
+    trained: &Trained,
+) -> Result<bool> {
+    let input = stage.inputs[n];
+    Ok(stage.grads.differentiable[n]
+        && kind_of(forward, input)?.gradient().is_some()
+        && trained.values[input.0 as usize])
+}
+
+/// The order in which backward visits `forward`'s stages: latest place first, and of one place, latest stage first. In the plan
+/// before passes a stage reads only what stages of earlier places wrote, and a pass gives what it puts in a block's place that
+/// block's place, so it is an order every gradient's dependencies keep, whatever passes moved; sums made in it follow it. Fails
+/// where a stage reads what a stage of a later place writes, as no pass that keeps places makes.
+fn visiting_order<B: Backend>(forward: &StepPlan<B>) -> Result<Vec<usize>> {
     let stages = forward.stages();
-    let mut covered = vec![None; stages.len()];
-    for (f, fragment) in forward.fragments().iter().enumerate() {
-        for stage in &fragment.covers {
-            let at = stages.iter().position(|s| s == stage).ok_or_else(|| {
-                Error::InvalidConfig(format!(
-                    "a fragment covers a stage ({:?}) that isn't in the plan",
-                    stage.block
-                ))
-            })?;
-            if covered[at].replace(f).is_some() {
+    for (at, stage) in stages.iter().enumerate() {
+        let writes_state = |state: u16| forward.writer(state);
+        let read_states = stage
+            .states
+            .iter()
+            .filter(|u| u.effect == Effect::ReadsStep)
+            .filter_map(|u| writes_state(u.state));
+        let producers = stage.inputs.iter().filter_map(|&v| forward.producer(v));
+        for before in producers.chain(read_states) {
+            if stages[before].origin > stage.origin {
                 return Err(Error::InvalidConfig(format!(
-                    "two fragments cover plan stage {at} ({:?})",
-                    stage.block
-                )));
-            }
-        }
-        for stage in &fragment.stages {
-            if !matches!(&stage.block, Block::Back(back) if matches!(back.operands, Operands::Declared(_)))
-            {
-                return Err(Error::InvalidConfig(format!(
-                    "a fragment's stage ({:?}) isn't a declared backward",
-                    stage.block
+                    "plan stage {at} ({:?}) of place {} reads what stage {before} of place {} writes",
+                    stage.block, stage.origin, stages[before].origin
                 )));
             }
         }
     }
-    Ok(covered)
+    let mut order: Vec<_> = (0..stages.len()).collect();
+    order.sort_by_key(|&at| std::cmp::Reverse((stages[at].origin, at)));
+    Ok(order)
+}
+
+/// Where a plan's fragments go.
+struct Covered {
+    /// For each stage, the fragment that covers it, if one does.
+    covered: Vec<Option<usize>>,
+    /// For each fragment, the covered value whose gradient it runs on.
+    outputs: Vec<ValueId>,
+}
+
+/// Where `forward`'s fragments go. Fails for a fragment that doesn't fit the plan.
+fn cover<B: Backend>(forward: &StepPlan<B>) -> Result<Covered> {
+    let stages = forward.stages();
+    let mut covered = vec![None; stages.len()];
+    let mut outputs = Vec::with_capacity(forward.fragments().len());
+    for (f, fragment) in forward.fragments().iter().enumerate() {
+        for &value in &fragment.covers {
+            let at = forward.producer(value).ok_or_else(|| {
+                Error::InvalidConfig(format!(
+                    "a fragment covers value {}, which no stage writes",
+                    value.0
+                ))
+            })?;
+            match covered[at] {
+                Some(other) if other != f => {
+                    return Err(Error::InvalidConfig(format!(
+                        "two fragments cover plan stage {at} ({:?})",
+                        stages[at].block
+                    )));
+                }
+                _ => covered[at] = Some(f),
+            }
+        }
+        let mine: Vec<_> = (0..stages.len())
+            .filter(|&at| covered[at] == Some(f))
+            .collect();
+        outputs.push(check_fragment(forward, fragment, &mine)?);
+    }
+    Ok(Covered { covered, outputs })
+}
+
+/// Fails unless the stages a fragment covers (`covers`, by index) are stateless, of its place, and use the parameters its stages
+/// say, and only stages of later places read what they write, of it only `output`.
+fn check_covers<B: Backend>(
+    forward: &StepPlan<B>,
+    fragment: &Fragment,
+    covers: &[usize],
+    output: ValueId,
+) -> Result<()> {
+    let stages = forward.stages();
+    let mut declared: Vec<ParamUse> = fragment
+        .stages
+        .iter()
+        .flat_map(|s| s.params.iter().copied())
+        .collect();
+    let mut current: Vec<ParamUse> = covers
+        .iter()
+        .flat_map(|&at| stages[at].params.iter().copied())
+        .collect();
+    for set in [&mut declared, &mut current] {
+        set.sort_unstable();
+        set.dedup();
+    }
+    if declared != current {
+        return Err(Error::InvalidConfig(format!(
+            "a fragment's stages use parameters {declared:?}, and the stages it covers {current:?}: it is out of date"
+        )));
+    }
+    let wrong = |what: String| Err(Error::InvalidConfig(format!("a fragment {what}")));
+    if let Some(&at) = covers
+        .iter()
+        .find(|&&at| stages[at].origin != fragment.origin)
+    {
+        return wrong(format!(
+            "of place {} covers plan stage {at}, of place {}: it covers what a pass put in one block's place",
+            fragment.origin, stages[at].origin
+        ));
+    }
+    if let Some(&at) = covers.iter().find(|&&at| !stages[at].states.is_empty()) {
+        return wrong(format!(
+            "covers plan stage {at}, which uses a state: fragments cover stateless blocks"
+        ));
+    }
+    // The block it replaced wrote one value, which stages of later places read.
+    let written: Vec<ValueId> = covers
+        .iter()
+        .flat_map(|&at| stages[at].outputs.iter().copied())
+        .collect();
+    for (at, stage) in stages
+        .iter()
+        .enumerate()
+        .filter(|(at, _)| !covers.contains(at))
+    {
+        for value in stage.inputs.iter().filter(|v| written.contains(v)) {
+            if *value != output {
+                return wrong(format!(
+                    "covers value {}, which plan stage {at} reads: only the value whose gradient it runs on is read outside it",
+                    value.0
+                ));
+            }
+            if stage.origin <= fragment.origin {
+                return wrong(format!(
+                    "covers value {}, which plan stage {at}, not of a later place, reads",
+                    value.0
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The value whose gradient `fragment` runs on: the only one whose gradient it reads.
+fn fragment_output(fragment: &Fragment) -> Result<ValueId> {
+    let mut read =
+        fragment
+            .stages
+            .iter()
+            .flat_map(|s| &s.inputs)
+            .filter_map(|input| match *input {
+                FragmentInput::Gradient(value) => Some(value),
+                _ => None,
+            });
+    let output = read
+        .next()
+        .ok_or_else(|| Error::InvalidConfig("a fragment reads no gradient".into()))?;
+    if read.any(|value| value != output) {
+        return Err(Error::InvalidConfig(
+            "a fragment reads the gradients of two values: it runs on that of the one value its block wrote".into(),
+        ));
+    }
+    Ok(output)
+}
+
+/// Fails unless each stage of `fragment` is a declared backward whose operands fit its signature and the plan: forward values
+/// declared, of the kinds it reads and writes; a gradient read of a value a covered stage writes; a kept value one the plan has;
+/// locals written once, before they are read. And it fits the stages it covers (`covers`, by index), as [`check_covers`] says.
+/// Returns the covered value whose gradient it runs on: the only one whose gradient it reads.
+fn check_fragment<B: Backend>(
+    forward: &StepPlan<B>,
+    fragment: &Fragment,
+    covers: &[usize],
+) -> Result<ValueId> {
+    let wrong = |what: String| Err(Error::InvalidConfig(format!("a fragment's stage {what}")));
+    let stages = forward.stages();
+    let output = fragment_output(fragment)?;
+    check_covers(forward, fragment, covers, output)?;
+    let has =
+        |value: ValueId| forward.inputs().contains(&value) || forward.producer(value).is_some();
+    // What the covered stages read from outside them: what the fragment may contribute to.
+    let boundary = |value: ValueId| {
+        let outside = forward
+            .producer(value)
+            .is_none_or(|at| !covers.contains(&at));
+        let differentiable = covers.iter().any(|&at| {
+            let stage = &stages[at];
+            let reads = stage.inputs.iter().zip(&stage.grads.differentiable);
+            reads.into_iter().any(|(&v, &d)| v == value && d)
+        });
+        outside && differentiable
+    };
+    let mut locals: HashMap<u32, ValueKind> = HashMap::new();
+    for stage in &fragment.stages {
+        let Block::Back(back) = &stage.block else {
+            return wrong(format!("({:?}) isn't a backward", stage.block));
+        };
+        let Operands::Declared(signature) = &back.operands else {
+            return wrong(format!("({:?}) isn't a declared backward", stage.block));
+        };
+        back.check()
+            .map_err(|e| Error::InvalidConfig(format!("a fragment's stage {e}")))?;
+        if !back.states.is_empty() {
+            return wrong(format!(
+                "({:?}) uses a state's gradient, which fragments don't",
+                stage.block
+            ));
+        }
+        if signature.inputs.len() != stage.inputs.len()
+            || signature.outputs.len() != stage.outputs.len()
+        {
+            return wrong(format!(
+                "({:?}) has operands that don't match its signature",
+                stage.block
+            ));
+        }
+        for (input, &want) in stage.inputs.iter().zip(&signature.inputs) {
+            let got = match *input {
+                FragmentInput::Gradient(value) => {
+                    let covered = forward
+                        .producer(value)
+                        .is_some_and(|at| covers.contains(&at));
+                    if !covered {
+                        return wrong(format!(
+                            "reads the gradient of value {}, which no stage it covers writes",
+                            value.0
+                        ));
+                    }
+                    kind_of(forward, value)?.gradient()
+                }
+                FragmentInput::Saved(value) => {
+                    if !has(value) {
+                        return wrong(format!(
+                            "keeps value {}, which the plan neither takes nor writes",
+                            value.0
+                        ));
+                    }
+                    Some(kind_of(forward, value)?)
+                }
+                FragmentInput::Local(n) => locals.get(&n).copied(),
+            };
+            if got != Some(want) {
+                return wrong(format!(
+                    "reads {input:?} as a {want:?}, which it isn't, or isn't yet"
+                ));
+            }
+        }
+        for (output, &want) in stage.outputs.iter().zip(&signature.outputs) {
+            match *output {
+                FragmentOutput::Contribution(value) => {
+                    if !boundary(value) {
+                        return wrong(format!(
+                            "contributes to value {}, which no stage it covers reads from outside with a gradient",
+                            value.0
+                        ));
+                    }
+                    if kind_of(forward, value)?.gradient() != Some(want) {
+                        return wrong(format!(
+                            "contributes a {want:?} to the gradient of value {}",
+                            value.0
+                        ));
+                    }
+                }
+                FragmentOutput::Local(n) => {
+                    if locals.insert(n, want).is_some() {
+                        return wrong(format!("writes its value {n} a second time"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(output)
 }
 
 /// What lies below a trainable parameter.
@@ -356,7 +698,9 @@ struct Trained {
     states: HashSet<u16>,
 }
 
-fn below_parameters<B: Backend>(forward: &StepPlan<B>) -> Trained {
+/// What lies below a trainable parameter, following inputs with gradients, the step's parts of states, and the kept parts of
+/// states in `kept`.
+fn below_parameters<B: Backend>(forward: &StepPlan<B>, kept: &[u16]) -> Trained {
     let stages = forward.stages();
     let mut trained = Trained {
         stages: vec![false; stages.len()],
@@ -364,13 +708,16 @@ fn below_parameters<B: Backend>(forward: &StepPlan<B>) -> Trained {
         states: HashSet::new(),
     };
     for (at, stage) in stages.iter().enumerate() {
-        let below = !stage.params.is_empty()
-            || stage.inputs.iter().any(|v| trained.values[v.0 as usize])
-            || stage
-                .states
-                .iter()
-                .any(|u| u.effect == Effect::ReadsStep && trained.states.contains(&u.state));
-        if below {
+        let by_input = stage.inputs.iter().enumerate().any(|(n, v)| {
+            stage.grads.differentiable[n]
+                && forward.kind(*v).and_then(ValueKind::gradient).is_some()
+                && trained.values[v.0 as usize]
+        });
+        let by_state = stage.states.iter().any(|u| {
+            (u.effect == Effect::ReadsStep && trained.states.contains(&u.state))
+                || kept.contains(&u.state)
+        });
+        if !stage.params.is_empty() || by_input || by_state {
             trained.stages[at] = true;
             for v in &stage.outputs {
                 trained.values[v.0 as usize] = true;
@@ -392,6 +739,10 @@ struct Builder<'f, B: Backend> {
     saved: HashMap<ValueId, ValueId>,
     contributions: HashMap<ValueId, Contributions>,
     gradients: HashMap<ValueId, ValueId>,
+    /// Values whose gradient was read while it had none.
+    read_absent: HashSet<ValueId>,
+    /// States whose step's part has a gradient: seeded, or added to by a reader.
+    states: HashSet<u16>,
 }
 
 /// What `plan`'s value `value` holds.
@@ -401,29 +752,26 @@ fn kind_of<B: Backend>(plan: &StepPlan<B>, value: ValueId) -> Result<ValueKind> 
 }
 
 impl<B: Backend> Builder<'_, B> {
-    fn kind(&self, value: ValueId) -> Result<ValueKind> {
-        kind_of(self.forward, value)
-    }
-
     /// The plan's input that takes forward value `value`, kept.
     fn saved(&mut self, value: ValueId) -> Result<ValueId> {
         if let Some(&input) = self.saved.get(&value) {
             return Ok(input);
         }
-        let input = self.plan.input(self.kind(value)?);
+        let input = self.plan.input(kind_of(self.forward, value)?);
         self.saved.insert(value, input);
         Ok(input)
     }
 
-    /// The gradient of forward value `value`, if it has one: its one contribution, or their sum, latest origin first.
+    /// The gradient of forward value `value`, if it has one: its one contribution, or their sum, latest place first.
     fn gradient(&mut self, value: ValueId) -> Result<Option<ValueId>> {
         if let Some(&gradient) = self.gradients.get(&value) {
             return Ok(Some(gradient));
         }
         let Some(mut parts) = self.contributions.remove(&value) else {
+            self.read_absent.insert(value);
             return Ok(None);
         };
-        // Stable: contributions of one origin keep the order they were made in.
+        // Stable: contributions of one place keep the order they were made in.
         parts.sort_by_key(|&(origin, _)| std::cmp::Reverse(origin));
         let gradient = if let [(_, only)] = parts[..] {
             only
@@ -449,12 +797,18 @@ impl<B: Backend> Builder<'_, B> {
     }
 
     fn contribute(&mut self, value: ValueId, origin: u32) -> Result<ValueId> {
-        let kind = self.kind(value)?.gradient().ok_or_else(|| {
+        let kind = kind_of(self.forward, value)?.gradient().ok_or_else(|| {
             Error::InvalidConfig(format!(
                 "value {} has no gradient to contribute to",
                 value.0
             ))
         })?;
+        if self.gradients.contains_key(&value) || self.read_absent.contains(&value) {
+            return Err(Error::InvalidConfig(format!(
+                "a contribution to value {}'s gradient after its sum was read",
+                value.0
+            )));
+        }
         let part = self.plan.value(kind);
         self.contributions
             .entry(value)
@@ -464,12 +818,17 @@ impl<B: Backend> Builder<'_, B> {
     }
 
     /// The derived backward of `stage`.
-    fn stage(&mut self, stage: &Stage, trained: &Trained) -> Result<()> {
-        let forward = stage.block.signature();
+    fn stage(
+        &mut self,
+        stage: &Stage,
+        forward: &StepPlan<B>,
+        trained: &Trained,
+        kept: &[u16],
+    ) -> Result<()> {
         let mut inputs = Vec::new();
         let mut received = Vec::with_capacity(stage.outputs.len());
         for &output in &stage.outputs {
-            let gradient = if self.kind(output)?.gradient().is_some() {
+            let gradient = if kind_of(forward, output)?.gradient().is_some() {
                 self.gradient(output)?
             } else {
                 None
@@ -477,6 +836,24 @@ impl<B: Backend> Builder<'_, B> {
             received.push(gradient.is_some());
             inputs.extend(gradient);
         }
+        let states: Vec<_> = stage
+            .states
+            .iter()
+            .map(|used| GradientUse {
+                state: used.state,
+                reads: used.effect == Effect::Writes && self.states.contains(&used.state),
+                adds_step: used.effect == Effect::ReadsStep && trained.states.contains(&used.state),
+                adds_kept: kept.contains(&used.state),
+            })
+            .filter(|used| used.reads || used.adds_step || used.adds_kept)
+            .collect();
+        // A gradient that reached it may have come to nothing (a fragment that didn't run, or a reader of a state that added
+        // nothing): with none of its outputs' or its states' gradients, its backward would give only zeros.
+        if !received.contains(&true) && !states.iter().any(|u| u.reads) {
+            return Ok(());
+        }
+        self.states
+            .extend(states.iter().filter(|u| u.adds_step).map(|u| u.state));
         for (n, &input) in stage.inputs.iter().enumerate() {
             if stage.grads.reads_inputs[n] {
                 inputs.push(self.saved(input)?);
@@ -490,9 +867,7 @@ impl<B: Backend> Builder<'_, B> {
         let mut outputs = Vec::new();
         let mut emitted = Vec::with_capacity(stage.inputs.len());
         for (n, &input) in stage.inputs.iter().enumerate() {
-            let emit = stage.grads.differentiable[n]
-                && forward.inputs[n].gradient().is_some()
-                && trained.values[input.0 as usize];
+            let emit = emits(stage, n, forward, trained)?;
             emitted.push(emit);
             if emit {
                 outputs.push(self.contribute(input, stage.origin)?);
@@ -506,68 +881,41 @@ impl<B: Backend> Builder<'_, B> {
                 inputs: stage.grads.reads_inputs.clone(),
                 outputs: stage.grads.reads_outputs.clone(),
             },
+            states,
         };
-        let at = self.plan.push_stateful(
-            Block::Back(Box::new(back)),
-            stage.lane,
-            inputs,
-            outputs,
-            stage.states.clone(),
-        );
+        let at = self
+            .plan
+            .push(Block::Back(Box::new(back)), stage.lane, inputs, outputs);
         let made = &mut self.plan.stages_mut()[at];
         made.origin = stage.origin;
         made.params.clone_from(&stage.params);
         Ok(())
     }
 
-    /// The stages of `fragment`, its contributions in the place `origin`.
-    fn fragment(&mut self, fragment: &Fragment, origin: u32, trained: &Trained) -> Result<()> {
-        let mut locals: HashMap<u16, ValueId> = HashMap::new();
-        let mut params = Vec::new();
-        for used in fragment.covers.iter().flat_map(|s| &s.params) {
-            if !params.contains(used) {
-                params.push(*used);
-            }
-        }
+    /// The stages of `fragment`, its contributions in its place, if the gradient of `output`, which it runs on, isn't absent.
+    fn fragment(&mut self, fragment: &Fragment, output: ValueId, trained: &Trained) -> Result<()> {
+        // A backward is linear in the gradients it reads: with none, it gives only zeros.
+        let Some(gradient) = self.gradient(output)? else {
+            return Ok(());
+        };
+        let mut locals: HashMap<u32, ValueId> = HashMap::new();
         for stage in &fragment.stages {
             let signature = stage.block.signature();
-            if signature.inputs.len() != stage.inputs.len()
-                || signature.outputs.len() != stage.outputs.len()
-            {
-                return Err(Error::InvalidConfig(format!(
-                    "a fragment's stage ({:?}) has operands that don't match its signature",
-                    stage.block
-                )));
-            }
             let mut inputs = Vec::with_capacity(stage.inputs.len());
             for input in &stage.inputs {
                 inputs.push(match *input {
-                    FragmentInput::Gradient(value) => self.gradient(value)?.ok_or_else(|| {
-                        Error::InvalidConfig(format!(
-                            "a fragment reads the gradient of value {}, which has none",
-                            value.0
-                        ))
-                    })?,
+                    // `check_fragment` saw that it is `output`'s.
+                    FragmentInput::Gradient(_) => gradient,
                     FragmentInput::Saved(value) => self.saved(value)?,
-                    FragmentInput::Local(n) => *locals.get(&n).ok_or_else(|| {
-                        Error::InvalidConfig(format!(
-                            "a fragment reads its value {n} before it is written"
-                        ))
-                    })?,
+                    // `check_fragment` saw it written before.
+                    FragmentInput::Local(n) => locals[&n],
                 });
             }
             let mut outputs = Vec::with_capacity(stage.outputs.len());
             for (output, &kind) in stage.outputs.iter().zip(&signature.outputs) {
                 outputs.push(match *output {
                     FragmentOutput::Contribution(value) if trained.values[value.0 as usize] => {
-                        let part = self.contribute(value, origin)?;
-                        if self.plan.kind(part) != Some(kind) {
-                            return Err(Error::InvalidConfig(format!(
-                                "a fragment contributes a {kind:?} to the gradient of value {}",
-                                value.0
-                            )));
-                        }
-                        part
+                        self.contribute(value, fragment.origin)?
                     }
                     // Nothing below a parameter wrote it: what is written goes unread.
                     FragmentOutput::Contribution(_) => self.plan.value(kind),
@@ -578,16 +926,12 @@ impl<B: Backend> Builder<'_, B> {
                     }
                 });
             }
-            let at = self.plan.push_stateful(
-                stage.block.clone(),
-                stage.lane,
-                inputs,
-                outputs,
-                stage.states.clone(),
-            );
+            let at = self
+                .plan
+                .push(stage.block.clone(), stage.lane, inputs, outputs);
             let made = &mut self.plan.stages_mut()[at];
-            made.origin = origin;
-            made.params.clone_from(&params);
+            made.origin = fragment.origin;
+            made.params.clone_from(&stage.params);
         }
         Ok(())
     }

@@ -1554,6 +1554,7 @@ fn routed_experts_run_stored() {
 fn every_trained_trunk_stage_of_a_prompt_has_a_backward_and_the_guessing_layer_none() {
     let backend = Backend::new();
     let config = guessing_config();
+    let mut one = None;
     for ranks in [1_u16, 2, 3] {
         let shape = StepShape::Prefill { tokens: 4 };
         let mut plan = <Moe as rheon_core::Architecture<Backend>>::plan(
@@ -1614,7 +1615,7 @@ fn every_trained_trunk_stage_of_a_prompt_has_a_backward_and_the_guessing_layer_n
             .unwrap();
         let seeds = Seeds {
             values: head.outputs.clone(),
-            states: Vec::new(),
+            ..Seeds::default()
         };
         let derived = backward(&plan, &seeds).unwrap();
         let with_back: BTreeSet<_> = derived
@@ -1632,5 +1633,33 @@ fn every_trained_trunk_stage_of_a_prompt_has_a_backward_and_the_guessing_layer_n
             with_back.iter().all(|&o| o < draft),
             "{ranks} ranks: a backward of the guessing layer"
         );
+        // Each value's gradient sums the same contributions, in the same order, on every count of ranks.
+        let each = sums(&derived);
+        match &one {
+            None => one = Some(each),
+            Some(one) => assert_eq!(&each, one, "{ranks} ranks"),
+        }
     }
+}
+/// For each forward value with a gradient in `derived`, the places of its contributions, in the order they are added.
+fn sums(
+    derived: &rheon_core::ir::Backward<Backend>,
+) -> BTreeMap<rheon_core::ir::ValueId, Vec<u32>> {
+    let stages = derived.plan.stages();
+    let made = |v| {
+        stages
+            .iter()
+            .find(|s| s.outputs.contains(&v))
+            .map_or(u32::MAX, |s| s.origin)
+    };
+    let sums = derived.gradients.iter().map(|&(forward, gradient)| {
+        let places = match stages.iter().find(|s| s.outputs == [gradient]) {
+            Some(sum) if matches!(sum.block, Block::GradSum { .. }) => {
+                sum.inputs.iter().map(|&v| made(v)).collect()
+            }
+            _ => vec![made(gradient)],
+        };
+        (forward, places)
+    });
+    sums.collect()
 }

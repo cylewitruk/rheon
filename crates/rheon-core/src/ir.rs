@@ -7,8 +7,8 @@
 mod backward;
 
 pub use backward::{
-    Back, Backward, Fragment, FragmentInput, FragmentOutput, FragmentStage, Grads, Operands, Seeds,
-    backward,
+    Back, Backward, Fragment, FragmentInput, FragmentOutput, FragmentStage, GradientUse, Grads,
+    Operands, Seeds, backward,
 };
 
 use std::{collections::HashSet, marker::PhantomData};
@@ -331,8 +331,9 @@ impl Block {
         let all = |count: usize| vec![true; count];
         let none = |count: usize| vec![false; count];
         let (differentiable, reads_inputs, reads_outputs) = match *self {
-            Self::Embed
-            | Self::TokenIds { .. }
+            // A trained table's rows take their gradients by the tokens' ids.
+            Self::Embed => (none(1), all(1), none(1)),
+            Self::TokenIds { .. }
             | Self::Best
             | Self::Choose
             | Self::Dispatch { .. }
@@ -467,6 +468,7 @@ pub struct StepPlan<B: Backend> {
     inputs: Vec<ValueId>,
     stages: Vec<Stage>,
     fragments: Vec<Fragment>,
+    training: bool,
     backend: PhantomData<fn() -> B>,
 }
 
@@ -479,6 +481,7 @@ impl<B: Backend> StepPlan<B> {
             inputs: Vec::new(),
             stages: Vec::new(),
             fragments: Vec::new(),
+            training: false,
             backend: PhantomData,
         }
     }
@@ -594,7 +597,9 @@ impl<B: Backend> StepPlan<B> {
         let mut read = HashSet::new();
         let mut kept = Vec::with_capacity(self.stages.len());
         for stage in self.stages.drain(..).rev() {
-            let used = !stage.states.is_empty() || stage.outputs.iter().any(|v| read.contains(v));
+            let used = !stage.states.is_empty()
+                || adds(&stage)
+                || stage.outputs.iter().any(|v| read.contains(v));
             if used {
                 read.extend(stage.inputs.iter().copied());
                 kept.push(stage);
@@ -627,7 +632,8 @@ impl<B: Backend> StepPlan<B> {
             let read = states.iter().filter(|u| u.effect == Effect::ReadsStep);
             let writers = read.filter_map(|u| self.writer(u.state));
             let producers = inputs.iter().filter_map(|&input| self.producer(input));
-            for before in producers.chain(writers) {
+            let effects = (0..at).filter(|&before| self.after_effects_of(at, before));
+            for before in producers.chain(writers).chain(effects) {
                 if before == other {
                     return true;
                 }
@@ -638,6 +644,40 @@ impl<B: Backend> StepPlan<B> {
             }
         }
         false
+    }
+
+    /// Whether backward stage `at` must follow stage `before` for their effects: it reads a state's gradient that `before` added to,
+    /// or both add to one state's gradient or to one set of parameters, which sums in plan order.
+    fn after_effects_of(&self, at: usize, before: usize) -> bool {
+        let (Block::Back(this), Block::Back(that)) =
+            (&self.stages[at].block, &self.stages[before].block)
+        else {
+            return false;
+        };
+        let by_state = this.states.iter().any(|mine| {
+            that.states.iter().any(|theirs| {
+                mine.state == theirs.state
+                    && (((mine.reads || mine.adds_step) && theirs.adds_step)
+                        || (mine.adds_kept && theirs.adds_kept))
+            })
+        });
+        let mine = &self.stages[at].params;
+        by_state
+            || self.stages[before]
+                .params
+                .iter()
+                .any(|used| mine.contains(used))
+    }
+
+    /// Declares that the plan is a training forward, also one that uses no trainable parameter itself (its states' kept parts lie
+    /// below an earlier chunk's). A planner declares it, and the parameters its stages use, as it plans, before passes.
+    pub fn for_training(&mut self) {
+        self.training = true;
+    }
+
+    /// Whether the plan is a training forward: declared so, or a stage uses a trainable parameter.
+    pub fn trains(&self) -> bool {
+        self.training || self.stages.iter().any(|stage| !stage.params.is_empty())
     }
 
     /// Number of declared values.
@@ -659,9 +699,25 @@ impl<B: Backend> StepPlan<B> {
             defined[input.0 as usize] = true;
         }
         let mut states = Vec::new();
+        let mut read_gradients = Vec::new();
         for (at, stage) in self.stages.iter().enumerate() {
             if let Block::Back(back) = &stage.block {
                 back.check().map_err(|e| invalid(at, stage, &e))?;
+                if !stage.states.is_empty() {
+                    return Err(invalid(at, stage, "is a backward with a forward's states"));
+                }
+                for used in &back.states {
+                    if used.adds_step && read_gradients.contains(&used.state) {
+                        return Err(invalid(
+                            at,
+                            stage,
+                            "adds to a state's gradient after its writer read it",
+                        ));
+                    }
+                    if used.reads {
+                        read_gradients.push(used.state);
+                    }
+                }
             }
             stage
                 .grads
@@ -670,10 +726,6 @@ impl<B: Backend> StepPlan<B> {
             for (n, used) in stage.states.iter().enumerate() {
                 if stage.states[..n].iter().any(|u| u.state == used.state) {
                     return Err(invalid(at, stage, "uses a state twice"));
-                }
-                // A backward's state uses are its forward stage's; their gradients flow in reverse.
-                if matches!(stage.block, Block::Back(_)) {
-                    continue;
                 }
                 let written = states.contains(&used.state);
                 match used.effect {
@@ -715,6 +767,12 @@ impl<B: Backend> StepPlan<B> {
         }
         Ok(())
     }
+}
+
+/// Whether `stage` is a backward that adds to trainable parameters or to a state's gradient: an effect that keeps it, read or not.
+fn adds(stage: &Stage) -> bool {
+    matches!(&stage.block, Block::Back(back)
+        if !stage.params.is_empty() || back.states.iter().any(|u| u.adds_step || u.adds_kept))
 }
 
 fn invalid(at: usize, stage: &Stage, what: &str) -> Error {

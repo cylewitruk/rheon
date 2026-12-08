@@ -334,7 +334,7 @@ fn every_trained_stage_of_a_prompt_has_a_backward() {
         .unwrap();
     let seeds = Seeds {
         values: head.outputs.clone(),
-        states: Vec::new(),
+        ..Seeds::default()
     };
     let derived = backward(&plan, &seeds).unwrap();
     for (at, _) in uses {

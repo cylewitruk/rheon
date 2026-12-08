@@ -1,7 +1,7 @@
 //! Trainable parameters, as plans name them.
 
 /// Trainable parameters a stage reads and adds gradients to. A plan names sets, as an expert's are known only once its route has landed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ParamUse {
     /// Those of part `0`: its products' terms, and its base tensors that train.
     Part(u16),

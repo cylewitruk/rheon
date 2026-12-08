@@ -685,13 +685,20 @@ cases:
 ## Where it stands
 
 **Step 1 built:** each stage's backward declaration, its place before passes and the trainable parameters it uses (`ParamUse`);
-`ir::backward`, from seeds, down to the lowest trainable parameter, with sums in backward's visiting order of the plan before passes;
-expert parallelism's fragment; `Stats<B>`, `Trains<B>`, `TrainsPass<B>` and their lowerers, with compile-fail tests. Backwards are
-derived from GLM-5's, Qwen4's, Qwen3.5's and Llama's prompt plans, with every attention, feed and block of experts trained: each has
-a backward, sums add latest place first, and Qwen4's guessing layer has none; GLM-5 and Qwen4 also on two and three ranks, with the
-same order of sums. The contracts that have no user yet come with their first: `Replays` with step 5, `ParamStore<B>`, `ParamKey`,
-`Fold` and `Capture` with step 4, `PlanCtx`'s training request with the trainer. The tiny backward run moves to step 4, once step 2's
-families exist.
+`ir::backward`, from seeds of values (each a contribution like any other) and of states, down to the lowest trainable parameter, also
+through the kept part of a state an earlier chunk trained (`Seeds::kept`). Backward visits stages latest place first, which every
+gradient's dependencies keep whatever passes moved, so every sum (of a value's gradients, a state's, a parameter's) adds in that
+order; a plan whose places a pass broke is refused. Backward stages keep their states' gradients (`GradientUse`) in their block, and a
+plan orders and keeps them, and those that add to parameters, by those effects. Expert parallelism's fragment is built only for a
+training plan (`StepPlan::for_training`, or stages that use parameters): it covers the stateless stages a pass put in one block's
+place, named by what they write, each of its stages with its own parameters. It runs on the gradient of the one covered value stages
+of later places read, whole or, with that gradient absent, not at all, and contributes only to what its covered stages read with a
+gradient. `Stats<B>`, `Trains<B>`, `TrainsPass<B>` and their lowerers come with compile-fail tests. Backwards are derived from
+GLM-5's, Qwen4's, Qwen3.5's and Llama's prompt plans, with every attention, feed and block of experts trained: each has a backward,
+and Qwen4's guessing layer has none; GLM-5 and Qwen4 also on two and three ranks, every value's gradient summing the same
+contributions in the same order. The contracts that have no user yet come with their first: `Replays` with step 5, `ParamStore<B>`,
+`ParamKey`, `Fold` and `Capture` with step 4, `PlanCtx`'s training request with the trainer. The tiny backward run moves to step 4,
+once step 2's families exist.
 
 ## Not in this plan
 
