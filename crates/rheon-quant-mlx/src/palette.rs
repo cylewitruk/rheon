@@ -226,21 +226,27 @@ pub fn check_indices(len: usize, offset: usize, groups: usize, width: u8) -> Res
     }
 }
 
-/// Every group's (scale, bias), in order, from a palette and indices whose first index starts at bit `offset`: as `f32`.
-pub fn pairs(
+/// Every group's scale, then every group's bias, in order, from a palette and indices whose first index starts at bit `offset`: the
+/// palette's values, their bits as they are.
+pub fn decode(
     palette: &TensorView<'_>,
     indices: &[u8],
     offset: usize,
     groups: usize,
-) -> Result<(Vec<f32>, Vec<f32>)> {
-    let width = width_of(palette.desc().shape.first().copied().unwrap_or(0))?;
-    let values = palette.to_f32s()?;
-    check_indices(indices.len(), offset, groups, width)?;
-    let (mut scales, mut biases) = (Vec::with_capacity(groups), Vec::with_capacity(groups));
+) -> Result<[Vec<u8>; 2]> {
+    let held = TensorDesc::new(DType::U8, [indices.len()]);
+    let width = checked(palette.desc(), &held, offset, groups)?;
+    let size = palette.desc().dtype.size_bytes();
+    let entries = palette.bytes();
+    let (mut scales, mut biases) = (
+        Vec::with_capacity(groups * size),
+        Vec::with_capacity(groups * size),
+    );
     for group in 0..groups {
         let at = index(indices, offset + group * usize::from(width), width);
-        scales.push(values[2 * at]);
-        biases.push(values[2 * at + 1]);
+        let entry = &entries[2 * at * size..][..2 * size];
+        scales.extend_from_slice(&entry[..size]);
+        biases.extend_from_slice(&entry[size..]);
     }
-    Ok((scales, biases))
+    Ok([scales, biases])
 }

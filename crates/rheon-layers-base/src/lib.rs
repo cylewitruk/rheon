@@ -7,12 +7,17 @@
 
 mod choose;
 pub mod load;
+mod reads;
 
 pub use choose::{
     Choices, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome, kernel_chooses,
     kernel_counts, kernel_settings,
 };
 pub use load::Loader;
+pub use reads::{
+    Checked, CheckedCell, Operand, Operation, Read, Reading, Reads, Usage, checked, read, read_all,
+    reading,
+};
 
 use rheon_core::{
     Backend, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result, SequenceState,

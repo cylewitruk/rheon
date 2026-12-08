@@ -7,12 +7,15 @@ use half::bf16;
 use rheon_core::Profile;
 use rheon_core::{
     CacheRows, DType, Dense, Error, HostMatrix as _, QuantFormat, Result, TensorDesc,
-    WeightArithmetic, backend::DeviceBuffer as _,
+    WeightArithmetic,
+    backend::{Batch as _, DeviceBuffer as _},
 };
 use rheon_layers_base::{
     Add, BestTokens, BiasedLinear, Binary, CopyRows, DecideTokens, Elementwise, Embedding,
     ExactLinear, Linear, NormParams, RmsNorm, RmsNormOnce, Unary,
 };
+#[cfg(feature = "quant-mlx")]
+use rheon_layers_base::{Operation, Usage};
 use rheon_queue::worker::HostCheck;
 
 use crate::{
@@ -140,19 +143,15 @@ impl Backend {
         if let Some(bias) = bias {
             TensorDesc::new(DType::F32, [matrix.rows()]).check_bytes(bias.byte_len())?;
         }
-        let x = Arg::In(Arc::clone(&x.0));
-        let launch = product_launch(
-            self,
-            t,
-            arithmetic,
-            transposed,
-            matrix,
-            bias,
-            [x, Arg::Out(Arc::clone(&out.0))],
-            rows,
-        )?;
-        record(batch, launch);
-        Ok(())
+        let args = [Arg::In(Arc::clone(&x.0)), Arg::Out(Arc::clone(&out.0))];
+        // A decode the product reads, with it or not at all.
+        batch.atomically(|batch| {
+            let launch = product_launch(
+                self, batch, t, arithmetic, transposed, matrix, bias, args, rows,
+            )?;
+            record(batch, launch);
+            Ok(())
+        })
     }
 
     /// Encodes the rows of `matrix` that `tokens` name into `out`, once the tokens are checked.
@@ -173,34 +172,42 @@ impl Backend {
             Arg::In(Arc::clone(&checked.0)),
             Arg::Out(Arc::clone(&out.0)),
         );
-        let launch = match matrix.values() {
-            Values::Dense { weight, kind } => {
-                let mut args = vec![weight.arg(), kind.arg(), ids, to];
-                args.extend(shape);
-                launch_over(self, t, EMBED, rows * matrix.cols(), args)?
-            }
-            #[cfg(feature = "quant-mlx")]
-            Values::Affine(packed) => {
-                let mut args: Vec<Arg> = packed.args().into();
-                args.extend([ids, to]);
-                args.extend(shape);
-                args.extend(packed.layout());
-                args.push(Arg::U32(u32::from(packed.rounds)));
-                Launch::over(
-                    &self.device,
-                    kernel(self, t.kernel(crate::affine::EMBED))?,
-                    u64_of(rows * matrix.cols()),
-                    args,
-                )?
-            }
-        };
-        batch.steps.push(Step::Check(Check {
-            tokens: Arc::clone(&tokens.0),
-            checked: checked.0,
-            limit: matrix.rows(),
-        }));
-        record(batch, launch);
-        Ok(())
+        // A decode the embedding reads, with it or not at all.
+        batch.atomically(|batch| {
+            let launch = match matrix.values() {
+                Values::Dense { weight, kind } => {
+                    let mut args = vec![weight.arg(), kind.arg(), ids, to];
+                    args.extend(shape);
+                    launch_over(self, t, EMBED, rows * matrix.cols(), args)?
+                }
+                #[cfg(feature = "quant-mlx")]
+                Values::Affine(_) => {
+                    let usage = Usage::new(Operation::Embedding, dtype, WeightArithmetic::Stored);
+                    let matrix = crate::affine::read(self, batch, usage, matrix)?;
+                    let Values::Affine(packed) = matrix.values() else {
+                        return Err(Error::Shape("a quantized matrix decoded".into()));
+                    };
+                    let mut args: Vec<Arg> = packed.args()?.into();
+                    args.extend([ids, to]);
+                    args.extend(shape);
+                    args.extend(packed.layout());
+                    args.push(Arg::U32(u32::from(packed.rounds)));
+                    Launch::over(
+                        &self.device,
+                        kernel(self, t.kernel(crate::affine::EMBED))?,
+                        u64_of(rows * matrix.cols()),
+                        args,
+                    )?
+                }
+            };
+            batch.steps.push(Step::Check(Check {
+                tokens: Arc::clone(&tokens.0),
+                checked: checked.0,
+                limit: matrix.rows(),
+            }));
+            record(batch, launch);
+            Ok(())
+        })
     }
 }
 
@@ -292,7 +299,9 @@ matrix_families!(
         quantized @ rheon_quant_mlx::AffineTensors::Quantized { .. } => {
             crate::affine::Packed::matrix(backend, quantized)
         }
-        rheon_quant_mlx::AffineTensors::Paletted { .. } => Err(crate::affine::paletted()),
+        paletted @ rheon_quant_mlx::AffineTensors::Paletted { .. } => {
+            crate::affine::Packed::matrix(backend, paletted)
+        }
     }
 );
 
@@ -659,17 +668,14 @@ pub fn project(
         backend,
         &TensorDesc::new(t.dtype(), [rows, matrix.rows()]),
     )?;
-    let launch = product_launch(
-        backend,
-        t,
-        arithmetic,
-        false,
-        matrix,
-        None,
-        [Arg::In(Arc::clone(&x.0)), Arg::Out(Arc::clone(&out.0))],
-        rows,
-    )?;
-    record(batch, launch);
+    let args = [Arg::In(Arc::clone(&x.0)), Arg::Out(Arc::clone(&out.0))];
+    batch.atomically(|batch| {
+        let launch = product_launch(
+            backend, batch, t, arithmetic, false, matrix, None, args, rows,
+        )?;
+        record(batch, launch);
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -690,9 +696,43 @@ pub fn launch_over(
 }
 
 /// A launch of `T(x · matrixᵀ + bias)`, or `T(x · matrix)` if `transposed` (without a bias), for `rows` rows of `x` into `out`,
-/// which may be places in buffers. Their sizes are checked by the caller.
+/// which may be places in buffers, after a decode of the matrix that `batch` gets if the product reads it decoded: the caller records
+/// both or neither. Their sizes are checked by the caller.
 #[expect(clippy::too_many_arguments, reason = "the operands of a product")]
+#[cfg_attr(
+    not(feature = "quant-mlx"),
+    expect(unused_variables, reason = "unquantized matrices are read as they are")
+)]
 pub fn product_launch(
+    backend: &Backend,
+    batch: &mut Batch,
+    t: Element,
+    arithmetic: WeightArithmetic,
+    transposed: bool,
+    matrix: &Matrix,
+    bias: Option<&Buffer>,
+    args: [Arg; 2],
+    rows: usize,
+) -> Result<Launch> {
+    #[cfg(feature = "quant-mlx")]
+    if let Values::Affine(_) = matrix.values() {
+        let operation = match (transposed, bias) {
+            (true, _) => Operation::Transposed,
+            (false, None) => Operation::Forward,
+            (false, Some(_)) => Operation::Biased,
+        };
+        let usage = Usage::new(operation, t.dtype(), arithmetic);
+        let matrix = crate::affine::read(backend, batch, usage, matrix)?;
+        return read_launch(
+            backend, t, arithmetic, transposed, &matrix, bias, args, rows,
+        );
+    }
+    read_launch(backend, t, arithmetic, transposed, matrix, bias, args, rows)
+}
+
+/// [`product_launch`] with a matrix that its kernel reads as it is.
+#[expect(clippy::too_many_arguments, reason = "the operands of a product")]
+pub fn read_launch(
     backend: &Backend,
     t: Element,
     arithmetic: WeightArithmetic,
@@ -726,7 +766,7 @@ pub fn product_launch(
         Values::Affine(packed) => {
             let name = packed.product(t, arithmetic, transposed)?;
             let mut args = vec![x];
-            args.extend(packed.args());
+            args.extend(packed.args()?);
             if !transposed {
                 args.push(bias.map_or(Arg::Null, |bias| Arg::In(Arc::clone(&bias.0))));
             }

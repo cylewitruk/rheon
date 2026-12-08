@@ -471,6 +471,9 @@ pub enum Family {
     /// rheon's quantized products, for any number of rows.
     #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     Fused,
+    /// rheon's decoding of palettes.
+    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
+    Palette,
     /// The sum of a product's parts.
     #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     SplitSum,
@@ -528,6 +531,7 @@ impl Family {
             | Self::Awake
             | Self::Choose
             | Self::Fused
+            | Self::Palette
             | Self::Ssm => &[],
             Self::Softmax => &["defines.h", "utils.h", "softmax.h"],
             Self::Matrix => &[
@@ -571,7 +575,12 @@ impl Family {
             Self::Residual => own!("residual"),
             Self::Awake => own!("awake"),
             Self::Choose => own!("choose"),
-            Self::Fused => own!("fused"),
+            Self::Fused => concat!(
+                include_str!("../kernels/prelude.metal"),
+                include_str!("../kernels/palette.metal"),
+                include_str!("../kernels/fused.metal")
+            ),
+            Self::Palette => own!("palette"),
             Self::Ssm => own!("ssm"),
             Self::Attn => own!("attn"),
             Self::Attend => own!("attend"),
@@ -604,7 +613,7 @@ impl Family {
             | Self::Elementwise
             | Self::Choose
             | Self::Ssm => true,
-            Self::Ffn | Self::Awake => false,
+            Self::Ffn | Self::Awake | Self::Palette => false,
         }
     }
 }
@@ -640,6 +649,7 @@ impl Kernel {
         match self.family {
             Family::Picked => true,
             Family::Fused => self.template != "fused_rows",
+            Family::Palette => !matches!(self.template, "list_picked" | "decode_palette"),
             _ => false,
         }
     }
@@ -725,6 +735,8 @@ fn include(path: &str, included: &mut Vec<String>, out: &mut String) -> Result<(
 #[derive(Debug)]
 pub struct Kernels {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
+    /// Whether kernels can read by address, as the device says once.
+    addresses: bool,
     compiled: Mutex<HashMap<Kernel, Pipeline>>,
     /// A template that fails.
     #[cfg(test)]
@@ -735,6 +747,7 @@ impl Kernels {
     /// No kernels yet.
     pub fn new(device: Retained<ProtocolObject<dyn MTLDevice>>) -> Self {
         Self {
+            addresses: device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2,
             device,
             compiled: Mutex::default(),
             #[cfg(test)]
@@ -756,8 +769,8 @@ impl Kernels {
     }
 
     /// Whether kernels can read by address.
-    pub fn read_addresses(&self) -> bool {
-        self.device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2
+    pub const fn read_addresses(&self) -> bool {
+        self.addresses
     }
 
     /// `kernel`, compiled.

@@ -8,8 +8,11 @@ use rheon_core::{
     CacheRows, DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _, Layout, QuantFormat,
     RecordPart, Result, TensorDesc, TensorView, WeightArithmetic, backend::DeviceBuffer as _,
 };
+#[cfg(feature = "moe")]
+use rheon_layers_base::Read;
 use rheon_layers_base::{
-    Add, BestTokens, CopyRows, DecideTokens, ExactLinear, NormParams, RmsNorm, RmsNormOnce,
+    Add, BestTokens, CopyRows, DecideTokens, ExactLinear, NormParams, Reads, RmsNorm, RmsNormOnce,
+    Usage,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -142,6 +145,15 @@ pub enum Scalar {
 }
 
 impl Scalar {
+    /// Its type.
+    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
+    pub const fn dtype(self) -> DType {
+        match self {
+            Self::F32 => DType::F32,
+            Self::Bf16 => DType::BF16,
+        }
+    }
+
     /// The type `dtype`. Fails for others than `f32` and `bf16`.
     pub fn new(dtype: DType) -> Result<Self> {
         match dtype {
@@ -294,6 +306,51 @@ pub unsafe fn product(
             }
         }
     }
+}
+
+/// Each of `matrices` as its usage's product reads it, if any is decoded: quantized ones as [`affine::read_all`] gives them, others as
+/// they are. `None`, recording and allocating nothing, if every one is read as it is.
+#[cfg(feature = "moe")]
+#[cfg_attr(
+    not(feature = "quant-mlx"),
+    expect(
+        clippy::unnecessary_wraps,
+        clippy::needless_pass_by_value,
+        unused_variables,
+        reason = "unquantized matrices are read as they are"
+    )
+)]
+pub fn read_all<'a, I>(
+    backend: &Backend,
+    batch: &mut Batch,
+    matrices: I,
+) -> Result<Option<Vec<Read<'a, Matrix>>>>
+where
+    I: IntoIterator<Item = (&'a Matrix, Usage)>,
+    I::IntoIter: Clone,
+{
+    #[cfg(feature = "quant-mlx")]
+    {
+        let matrices = matrices.into_iter();
+        let quantized = (matrices.clone())
+            .filter_map(|(matrix, usage)| matrix.quantized().map(|matrix| (matrix, usage)));
+        let Some(read) = affine::read_all(backend, batch, quantized)? else {
+            return Ok(None);
+        };
+        let mut read = read.into_iter();
+        Ok(Some(
+            matrices
+                .map(
+                    |(matrix, _)| match matrix.quantized().and_then(|_| read.next()) {
+                        Some(Read::Decoded(decoded)) => Read::Decoded(Matrix::from(decoded)),
+                        _ => Read::Stored(matrix),
+                    },
+                )
+                .collect(),
+        ))
+    }
+    #[cfg(not(feature = "quant-mlx"))]
+    Ok(None)
 }
 
 /// Whether [`gathered`] takes rows of `x` in any order.
@@ -1084,9 +1141,20 @@ pub trait Stored: Layout {
         record: &Arc<Allocation>,
     ) -> Result<Matrix>;
 
-    /// Fails if no kernel of `backend` reads such matrices of a record with the weights that `arithmetic` names and activations of
-    /// type `dtype`.
-    fn reads(&self, backend: &Backend, dtype: DType, arithmetic: WeightArithmetic) -> Result<()>;
+    /// Fails unless a kernel of `backend` reads a matrix of it in `usage`, as it is stored.
+    fn reads(&self, backend: &Backend, usage: Usage) -> Result<()>;
+}
+
+/// Its kernels read what each layout says they read.
+impl<L: Stored> Reads<L> for Backend {
+    fn reads(&self, usage: Usage, layout: &L) -> Result<()> {
+        layout.reads(self, usage)
+    }
+
+    /// Its answers depend only on whether its GPU reads by address.
+    fn key(&self) -> u32 {
+        u32::from(self.kernels.read_addresses())
+    }
 }
 
 impl Stored for DenseLayout {
@@ -1112,8 +1180,8 @@ impl Stored for DenseLayout {
     }
 
     /// Any weights are the stored ones.
-    fn reads(&self, _: &Backend, dtype: DType, _: WeightArithmetic) -> Result<()> {
-        check_dense(Scalar::new(self.0)?, dtype)
+    fn reads(&self, _: &Backend, usage: Usage) -> Result<()> {
+        check_dense(Scalar::new(self.0)?, usage.dtype)
     }
 }
 

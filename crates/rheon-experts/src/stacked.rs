@@ -142,13 +142,9 @@ impl<S: TensorSource> TensorSource for Stacked<S> {
         self.source.raw(name)
     }
 
-    /// The stacked name of an expert's tensor or matrix, unless it is stored as its own: a tensor `name`, or a matrix whose `name.weight`
-    /// is.
+    /// The stacked name of an expert's tensor or matrix, whether or not it is also stored as its own, as a copy of each expert stores
+    /// it: the name its quantization is given under, after its own.
     fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
-        let own = |name: &str| self.source.tensor(name).is_some();
-        if own(name) || own(&format!("{name}.weight")) {
-            return self.source.stored(name);
-        }
         // A matrix whose weight is a part of another's is stored as that.
         let weight = format!("{name}.weight");
         if let Some((stacked, _, Some(_))) = self.stacks.stacked(&weight) {

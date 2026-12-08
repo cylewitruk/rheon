@@ -249,16 +249,8 @@ where
                 Self::keep_last(batch, sequence, [&window, &state], lens);
                 first += sequence.rows;
             }
-            let launch = product_launch(
-                self,
-                t,
-                a.o,
-                false,
-                &w.o,
-                None,
-                [Arg::In(Arc::clone(&normed.0)), Arg::Out(Arc::clone(&out.0))],
-                rows,
-            )?;
+            let args = [Arg::In(Arc::clone(&normed.0)), Arg::Out(Arc::clone(&out.0))];
+            let launch = product_launch(self, batch, t, a.o, false, &w.o, None, args, rows)?;
             record(batch, launch);
             Ok(())
         })
@@ -366,16 +358,8 @@ where
                 Self::keep_last(batch, sequence, [&window, &state], lens);
                 first += sequence.rows;
             }
-            let launch = product_launch(
-                self,
-                t,
-                a.o,
-                false,
-                &w.o,
-                None,
-                [Arg::In(Arc::clone(&gated.0)), Arg::Out(Arc::clone(&out.0))],
-                rows,
-            )?;
+            let args = [Arg::In(Arc::clone(&gated.0)), Arg::Out(Arc::clone(&out.0))];
+            let launch = product_launch(self, batch, t, a.o, false, &w.o, None, args, rows)?;
             record(batch, launch);
             Ok(())
         })

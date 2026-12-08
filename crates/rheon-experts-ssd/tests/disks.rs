@@ -200,11 +200,19 @@ impl Expert for One {
 
 #[test]
 fn a_stack_quantized_unlike_the_default_keeps_its_own_bits() {
-    // Three experts' matrices in 8 bits, in groups of 32, where others have 4; and expert 0's own, in 4, which comes first.
-    let eight = AffineParams::new(8, 32).unwrap();
+    // Three experts' matrices in 8 bits, in groups of 32, where others have 4; and expert 0's own, which comes first, in 4 by its own
+    // override, which comes before its stack's.
+    let (four, eight) = (
+        AffineParams::new(4, 32).unwrap(),
+        AffineParams::new(8, 32).unwrap(),
+    );
     let format = Affine {
-        default: Some(AffineParams::new(4, 32).unwrap()),
-        overrides: [("l.switch.up".to_owned(), Some(eight))].into(),
+        default: Some(four),
+        overrides: [
+            ("l.switch.up".to_owned(), Some(eight)),
+            ("l.experts.0.up".to_owned(), Some(four)),
+        ]
+        .into(),
     };
     let parts = [
         ("weight", TensorDesc::new(DType::U32, [3, 2, 8])),

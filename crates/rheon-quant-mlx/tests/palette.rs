@@ -177,19 +177,95 @@ fn a_palette_rebuilds_every_pair() {
             assert_eq!(width, palette::width_for(distinct).unwrap(), "{distinct}");
             let palette = source.view("p.palette");
             assert_eq!(palette.desc().shape, [1 << width, 2]);
-            let (scales, biases) =
-                palette::pairs(&palette, source.view("p.indices").bytes(), 0, groups).unwrap();
-            assert_eq!(
-                bits(&scales),
-                bits(&source.view("m.scales").to_f32s().unwrap()),
-                "{t:?} {distinct}"
-            );
-            assert_eq!(
-                bits(&biases),
-                bits(&source.view("m.biases").to_f32s().unwrap()),
-                "{t:?} {distinct}"
-            );
+            let [scales, biases] =
+                palette::decode(&palette, source.view("p.indices").bytes(), 0, groups).unwrap();
+            assert_eq!(scales, source.view("m.scales").bytes(), "{t:?} {distinct}");
+            assert_eq!(biases, source.view("m.biases").bytes(), "{t:?} {distinct}");
         }
+    }
+}
+
+/// Each group decodes to its entry's bits, at every width, from any bit of a byte, the last group against the padding, NaN payloads
+/// and all.
+#[test]
+fn decoding_gives_each_group_its_entrys_bits_at_every_width() {
+    for width in 0..=MAX_WIDTH {
+        let entries = 1_usize << width;
+        let bits = |at: usize| u16::try_from(at * 0x9E37 % 0xFFFF).unwrap() | 0x7F80;
+        let table: Vec<u8> = (0..entries)
+            .flat_map(|at| [bits(at), !bits(at)])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let palette = TensorView::new(Palette::palette_desc(DType::BF16, width), &table).unwrap();
+        let picked = [
+            entries - 1,
+            0,
+            entries / 2,
+            entries - 1,
+            entries / 3,
+            1 % entries,
+        ];
+        // Three indices before the first, so that it starts mid-byte at most widths.
+        let all: Vec<usize> = [entries / 5, 0, entries - 1]
+            .into_iter()
+            .chain(picked)
+            .collect();
+        let indices = palette::pack(all.iter().copied(), all.len(), width).unwrap();
+        let offset = 3 * usize::from(width);
+        let [scales, biases] = palette::decode(&palette, &indices, offset, picked.len()).unwrap();
+        let want = |of: fn(u16) -> u16| -> Vec<u8> {
+            picked
+                .iter()
+                .flat_map(|&at| of(bits(at)).to_le_bytes())
+                .collect()
+        };
+        assert_eq!(scales, want(|b| b), "{width}");
+        assert_eq!(biases, want(|b| !b), "{width}");
+        // More groups than the indices hold, at widths that read any.
+        let got = palette::decode(&palette, &indices, offset, picked.len() + 1 + PADDING * 8);
+        if width > 0 {
+            assert_matches!(got, Err(Error::Shape(_)), "{width}");
+        }
+    }
+}
+
+/// A paletted matrix's rows decode to the quantized matrix's rows, from any bit; a quantized matrix has nothing to decode.
+#[test]
+fn a_paletted_matrix_decodes_to_the_quantized_one() {
+    let mut source = Source::default();
+    source.quantized("m", [7, 64], 32, DType::BF16, 5);
+    source.paletted("m", "p");
+    let format = affine(32);
+    let (plain, paletted) = (
+        format.matrix(&source, "m").unwrap(),
+        format.matrix(&source, "p").unwrap(),
+    );
+    assert!(plain.decoded().unwrap().is_none());
+    assert_eq!(plain.layout().decoded(), None);
+    assert_eq!(paletted.layout().decoded(), Some(plain.layout()));
+    for range in [0..7, 1..3, 3..4, 6..7] {
+        let decoded = paletted
+            .rows(range.clone())
+            .unwrap()
+            .decoded()
+            .unwrap()
+            .unwrap();
+        let parts = |tensors: AffineTensors<'_>| match tensors {
+            AffineTensors::Quantized {
+                shape,
+                weight,
+                scales,
+                biases,
+                params,
+            } => (
+                (shape, params),
+                [weight, scales, biases].map(|view| (view.desc().clone(), view.bytes().to_vec())),
+            ),
+            other => panic!("{other:?}"),
+        };
+        let got = parts(decoded.tensors().unwrap());
+        let want = parts(plain.rows(range.clone()).unwrap());
+        assert_eq!(got, want, "{range:?}");
     }
 }
 
@@ -210,11 +286,11 @@ fn a_corrupt_index_reads_a_repeated_entry_never_outside() {
     let palette = source.view("p.palette");
     let mut indices = source.view("p.indices").bytes().to_vec();
     indices[0] |= 0b11; // group 0 → entry 3, which repeats entry 2
-    let (scales, biases) = palette::pairs(&palette, &indices, 0, 3).unwrap();
+    let [scales, biases] = palette::decode(&palette, &indices, 0, 3).unwrap();
     let entries = palette.to_f32s().unwrap();
     assert_eq!(
-        (scales[0].to_bits(), biases[0].to_bits()),
-        (entries[4].to_bits(), entries[5].to_bits())
+        (&scales[..4], &biases[..4]),
+        (&entries[4].to_le_bytes()[..], &entries[5].to_le_bytes()[..])
     );
     assert_eq!(
         (entries[6].to_bits(), entries[7].to_bits()),
@@ -410,17 +486,14 @@ fn a_matrix_whose_weight_is_whole_blocks_ends_on_a_block_and_the_next_starts_on_
     assert!(indices >= palette::packed_len(512 * 2, 9).unwrap());
     assert!(indices < palette::packed_len(512 * 2, 9).unwrap() + COPY_BLOCK);
     // The padding changes no pair.
-    let (scales, _) = palette::pairs(
+    let [scales, _] = palette::decode(
         &source.view("p.palette"),
         source.view("p.indices").bytes(),
         0,
         1024,
     )
     .unwrap();
-    assert_eq!(
-        bits(&scales),
-        bits(&source.view("big.scales").to_f32s().unwrap())
-    );
+    assert_eq!(scales, source.view("big.scales").bytes());
 }
 
 /// Each format names its encodings: "plain" keeps every matrix, affine's "paletted" is a palette's; others aren't any.

@@ -888,9 +888,9 @@ mod tests {
         assert!(experts.source.tensor("dense").is_some());
     }
 
-    /// Its experts run stored, which reads no palette: a rank that runs a paletted one fails, one whose peer runs it doesn't.
+    /// Its experts run stored, which reads a paletted one decoded: every rank runs them.
     #[test]
-    fn a_rank_that_runs_a_paletted_expert_fails() {
+    fn a_rank_runs_paletted_experts() {
         let backend = Backend::new().unwrap();
         let catalog = metal::fixture::experts(DType::BF16);
         let config: Config = serde_json::from_str(include_str!(
@@ -899,21 +899,11 @@ mod tests {
         .unwrap();
         let layers = || [(3, 2)];
         let all = Placement::by_rule(0, layers(), |_| 0);
-        let got = reads(&backend, &catalog, (&all, 0), &config);
-        let Err(Error::InvalidConfig(message)) = got else {
-            panic!("{got:?}")
-        };
-        assert!(
-            message.starts_with("e1.gate, stored as Paletted"),
-            "{message}"
-        );
-        assert!(message.contains("Stored"), "{message}");
+        reads(&backend, &catalog, (&all, 0), &config).unwrap();
         let split = Placement::by_rule(0, layers(), |key| key.expert);
-        reads(&backend, &catalog, (&split, 0), &config).unwrap();
-        assert_matches!(
-            reads(&backend, &catalog, (&split, 1), &config),
-            Err(Error::InvalidConfig(_))
-        );
+        for rank in [0, 1] {
+            reads(&backend, &catalog, (&split, rank), &config).unwrap();
+        }
     }
 
     #[test]

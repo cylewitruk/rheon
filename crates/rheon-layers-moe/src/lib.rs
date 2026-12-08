@@ -31,7 +31,7 @@ pub use routed::{
     check_early, check_list, check_rest, check_routed,
 };
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ptr};
 
 use rheon_core::{
     Activations, Backend, Batch as _, CombineOrder, DType, DeviceBuffer as _, Error, Expert,
@@ -39,6 +39,7 @@ use rheon_core::{
     Priority, QuantFormat, RecordArithmetic, RecordLayout, RecordMatrix, Records, Result, RouteRow,
     Routing, TensorDesc,
 };
+use rheon_layers_base::{Operation, Reading, Reads, Usage, reading};
 use rheon_layers_ffn::SwigluParams;
 
 /// How a router turns scores into picks and weights.
@@ -291,6 +292,66 @@ pub fn swiglu_record<'a, L: Layout>(
     matrices
         .filter(|m| params.intermediate > 0 && m.each_ref().map(|m| [m.rows, m.cols]) == shapes)
         .ok_or_else(|| Error::Shape(format!("a record that isn't a SwiGLU of {params:?}")))
+}
+
+/// Fails unless `backend` reads every matrix of `record` in experts' products on activations of `dtype`, matrix `i` with the weights
+/// `arithmetic.at(i)`, as stored or decoded: the first it doesn't, by its place in the record, and why.
+pub fn check_reads<B: Reads<L>, L: Layout>(
+    backend: &B,
+    record: &RecordLayout<L>,
+    dtype: DType,
+    arithmetic: &RecordArithmetic,
+) -> std::result::Result<(), (usize, Error)> {
+    let usage = |at| Some(Usage::new(Operation::Gathered, dtype, arithmetic.at(at)));
+    record_decodes(backend, record, usage).map(|_| ())
+}
+
+/// Whether `backend` decodes any matrix it reads of the experts of `experts` that have picks, matrix `i` of a record in `usage(i)` if
+/// it is read, as [`reading`] decides: asked once for each distinct layout among them that is one of the layer's first 64 layouts, and
+/// for each expert of a later one, with the same answer each time. Fails for the first it reads in neither way.
+pub fn served_decodes<B: Reads<L>, L: Layout, R: Backend>(
+    backend: &B,
+    records: &impl Records<L>,
+    experts: &[ExpertRows<R>],
+    usage: impl Fn(usize) -> Option<Usage>,
+) -> Result<bool> {
+    let layouts = records.layouts();
+    // The layouts asked about, by their place among `layouts`. Once all are, there is nothing more to ask.
+    let mut asked = 0_u64;
+    let all = 1_u64.checked_shl(u32::try_from(layouts.len()).unwrap_or(u32::MAX));
+    let all = all.map(|bit| bit - 1);
+    let mut decodes = false;
+    for expert in experts.iter().filter(|expert| !expert.picks.is_empty()) {
+        if asked != 0 && all == Some(asked) {
+            break;
+        }
+        let record = records.of(expert.lease.key())?;
+        let at = layouts.iter().position(|layout| ptr::eq(layout, record));
+        let bit = at.and_then(|at| 1_u64.checked_shl(u32::try_from(at).ok()?));
+        if bit.is_some_and(|bit| asked & bit != 0) {
+            continue;
+        }
+        asked |= bit.unwrap_or(0);
+        decodes |= record_decodes(backend, record, &usage).map_err(|(_, e)| e)?;
+    }
+    Ok(decodes)
+}
+
+/// Whether `backend` decodes any matrix of `record` it reads, matrix `i` in `usage(i)` if it is read. Fails for the first it reads in
+/// neither way: its place in the record, and why.
+fn record_decodes<B: Reads<L>, L: Layout>(
+    backend: &B,
+    record: &RecordLayout<L>,
+    usage: impl Fn(usize) -> Option<Usage>,
+) -> std::result::Result<bool, (usize, Error)> {
+    let mut decodes = false;
+    for (at, matrix) in record.matrices().iter().enumerate() {
+        if let Some(usage) = usage(at) {
+            let read = reading(backend, usage, &matrix.layout).map_err(|e| (at, e))?;
+            decodes |= matches!(read, Reading::Decode(_));
+        }
+    }
+    Ok(decodes)
 }
 
 /// Checks the experts of a [`MoeExperts::moe_experts`] call on `rows` rows before anything is encoded: their leases hold
