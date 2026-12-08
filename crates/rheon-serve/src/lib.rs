@@ -19,6 +19,7 @@ mod store;
 
 use std::{
     convert::Infallible,
+    mem,
     num::NonZeroUsize,
     sync::Arc,
     time::{Duration, Instant},
@@ -48,7 +49,7 @@ use tokio::{
 };
 
 pub use error::ApiError;
-pub use log::Telemetry;
+pub use log::Lines;
 pub use stamp::Stamps;
 
 use chat::{Counts, Delta, Head, Shaping, Whole};
@@ -85,7 +86,9 @@ pub struct Config {
     /// How ids, times and sealing nonces are made.
     pub stamps: Stamps,
     /// Where telemetry goes.
-    pub telemetry: Telemetry,
+    pub telemetry: Lines,
+    /// Where traces go, if anywhere: each request's body and the ids the engine gave it, for replay.
+    pub traces: Option<Lines>,
 }
 
 impl Config {
@@ -103,7 +106,8 @@ impl Config {
             held: 256,
             sealing_key: None,
             stamps: Stamps::Random,
-            telemetry: Telemetry::Stderr,
+            telemetry: Lines::Stderr,
+            traces: None,
         }
     }
 
@@ -120,8 +124,12 @@ struct Shared<F: Format> {
     queue: Queue<F>,
     status: Arc<Status>,
     log: Log,
+    /// Where traces go, if anywhere.
+    traces: Option<Log>,
     /// When the server started, as `/v1/models` gives it.
     created: u64,
+    /// When the server started, for traces' arrival times.
+    started: Instant,
     /// Responses held for `previous_response_id`.
     store: Store,
     /// What seals reasoning in Responses.
@@ -133,7 +141,7 @@ struct Shared<F: Format> {
 /// # Panics
 ///
 /// If no sealing key is given and the OS has no random source to make one.
-pub fn router<F, E, M>(config: Config, format: F, make: M) -> Router
+pub fn router<F, E, M>(mut config: Config, format: F, make: M) -> Router
 where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
@@ -143,13 +151,14 @@ where
     let format = Arc::new(format);
     let (queue, inbox) = engine::queue(config.queue);
     let status = Arc::new(Status::default());
-    let log = Log::start(config.telemetry.clone());
+    let log = Log::start(mem::take(&mut config.telemetry));
+    let traces = config.traces.take().map(Log::start);
     engine::spawn(
         Arc::clone(&format),
         make,
         inbox,
         Arc::clone(&status),
-        log.clone(),
+        (log.clone(), traces.clone()),
         config.send_budget,
     );
     let body_limit = config
@@ -159,6 +168,8 @@ where
         .expect("a sealing key from the OS's random source");
     let shared = Arc::new(Shared {
         created: config.stamps.now(),
+        started: Instant::now(),
+        traces,
         store: Store::new(config.held),
         sealer,
         config,
@@ -174,6 +185,19 @@ where
         .route("/health", get(health::<F>))
         .layer(body_limit)
         .with_state(shared)
+}
+
+impl<F: Format> Shared<F> {
+    /// A new request's telemetry line, and its trace line if traces are written.
+    fn trace(&self, endpoint: &str) -> Trace {
+        let mut trace = Trace::new(self.log.clone(), endpoint);
+        if let Some(traces) = &self.traces {
+            let arrived = self.started.elapsed().as_secs_f64();
+            let line = json!({"id": null, "endpoint": endpoint, "arrived_s": arrived});
+            trace.record = Some((traces.clone(), line));
+        }
+        trace
+    }
 }
 
 /// `GET /health`: 200 once the engine is ready, 503 before, and once it stopped; with how many requests wait.
@@ -206,6 +230,8 @@ struct Trace {
     arrived: Instant,
     line: Value,
     written: bool,
+    /// The request's trace line, and where it goes, if traces are written.
+    record: Option<(Log, Value)>,
 }
 
 impl Trace {
@@ -215,7 +241,26 @@ impl Trace {
             arrived: Instant::now(),
             line: json!({"endpoint": endpoint, "id": null, "encoded_s": null, "unknown": []}),
             written: false,
+            record: None,
         }
+    }
+
+    /// Records `value` under `key` in the trace line, if traces are written; `value` is made only then.
+    fn traced(&mut self, key: &str, value: impl FnOnce() -> Value) {
+        if let Some((_, record)) = &mut self.record {
+            record[key] = value();
+        }
+    }
+
+    /// Whether traces are written.
+    const fn tracing(&self) -> bool {
+        self.record.is_some()
+    }
+
+    /// The request's id, for the engine's trace line, if traces are written.
+    fn traced_id(&self) -> Option<String> {
+        self.record.as_ref()?;
+        self.line["id"].as_str().map(str::to_owned)
     }
 
     /// Records `value` under `key`.
@@ -256,6 +301,11 @@ impl Trace {
 
     /// Writes the line, with how the request ended.
     fn write(&mut self, status: Value) {
+        if let Some((traces, mut record)) = self.record.take() {
+            record["id"] = self.line["id"].clone();
+            record["status"] = status.clone();
+            traces.line(record);
+        }
         self.line["status"] = status;
         self.line["ended_s"] = json!(self.arrived.elapsed().as_secs_f64());
         self.log.line(self.line.take());
@@ -318,7 +368,7 @@ where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
 {
-    let mut trace = Trace::new(shared.log.clone(), "chat.completions");
+    let mut trace = shared.trace("chat.completions");
     match admit(&shared, body, &mut trace).await {
         Err(error) => {
             trace.refused(&error);
@@ -339,7 +389,7 @@ where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
 {
-    let body = json_body(body)?;
+    let body = json_body(body, trace)?;
     trace.set("unknown", json!(chat::unknown(&body)));
     let parsed = chat::parse(&body, &shared.config)?;
     held(&*shared.format, &parsed.request)?;
@@ -363,13 +413,18 @@ where
 }
 
 /// A request body as JSON.
-fn json_body(body: Result<Bytes, BytesRejection>) -> Result<Value, ApiError> {
+/// The request's body as JSON, recorded in its trace line as received.
+fn json_body(body: Result<Bytes, BytesRejection>, trace: &mut Trace) -> Result<Value, ApiError> {
     let body = body.map_err(|rejection| ApiError {
         status: rejection.status(),
         ..ApiError::invalid(None, rejection.body_text())
     })?;
-    serde_json::from_slice(&body)
-        .map_err(|error| ApiError::invalid(None, format!("the body isn't JSON: {error}")))
+    let read = serde_json::from_slice::<Value>(&body);
+    trace.traced("body", || match &read {
+        Ok(value) => value.clone(),
+        Err(_) => json!(String::from_utf8_lossy(&body)),
+    });
+    read.map_err(|error| ApiError::invalid(None, format!("the body isn't JSON: {error}")))
 }
 
 /// Refuses a tool choice the family can't hold, naming the field that goes beyond it: `parallel_tool_calls` if the choice alone
@@ -436,6 +491,7 @@ where
             out: sender,
             done: finished,
             stop: Arc::clone(&stop),
+            traced: trace.traced_id(),
         })
         .map_err(|refused| match refused {
             Refused::Full => ApiError::busy("the server is busy: its queue is full"),
@@ -680,7 +736,7 @@ mod tests {
     #[test]
     fn a_stream_dropped_before_its_outcome_still_says_its_budget_was_spent() {
         let (lines, written) = mpsc::channel();
-        let mut trace = Trace::new(Log::start(Telemetry::To(lines)), "chat.completions");
+        let mut trace = Trace::new(Log::start(Lines::To(lines)), "chat.completions");
         let stop = Stop::default();
         stop.spend(Duration::from_millis(30));
         // The engine hasn't sent the outcome yet.

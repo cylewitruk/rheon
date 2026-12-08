@@ -576,6 +576,46 @@ fn assistant_text(item: &Value, at: &str) -> Result<Piece, ApiError> {
     Ok(Piece::Text { text, phase })
 }
 
+/// Whether `item` is a reasoning item that carries `encrypted_content`.
+fn sealed(item: &Value) -> bool {
+    item["type"] == "reasoning"
+        && item
+            .get("encrypted_content")
+            .is_some_and(|value| !value.is_null())
+}
+
+/// Whether a request's prompt depends on what this server holds or sealed: it names a previous response, or a reasoning item of its
+/// input carries `encrypted_content`.
+pub fn resolved(body: &Value) -> bool {
+    body.get("previous_response_id")
+        .is_some_and(|id| !id.is_null())
+        || body["input"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(sealed))
+}
+
+/// `history` as resolved, for a trace: each reasoning item that carries `encrypted_content` with its text in plain `content` instead.
+pub fn plain(history: &[Value], sealer: &Sealer) -> Vec<Value> {
+    let opened = |item: &Value| {
+        if !sealed(item) {
+            return None;
+        }
+        let envelope = item.get("encrypted_content")?.as_str()?;
+        let text = sealer.open(envelope)?;
+        let mut item = item.clone();
+        let fields = item.as_object_mut()?;
+        fields.remove("encrypted_content");
+        fields.insert(
+            "content".into(),
+            json!([{"type": "reasoning_text", "text": text}]),
+        );
+        Some(item)
+    };
+    (history.iter())
+        .map(|item| opened(item).unwrap_or_else(|| item.clone()))
+        .collect()
+}
+
 /// A reasoning item's reasoning: from `encrypted_content` when it has one, which must open, else from `content`; none from a
 /// summary alone.
 fn reasoning_item(item: &Value, at: &str, sealer: &Sealer) -> Result<Option<Piece>, ApiError> {

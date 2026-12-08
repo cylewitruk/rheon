@@ -10,21 +10,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{
-    Router,
-    body::Body,
-    http::{Request, StatusCode},
-};
+use axum::{Router, http::StatusCode};
 use common::{
-    BOUND, CREATED, WAIT, asking, both, config, events_of, get, hi, hi_message, post, post_raw,
-    prompt_len, serving, streamed, tools, traced, usage, with_tools,
+    BOUND, CREATED, WAIT, asking, both, config, events_of, get, health_until, hi, hi_message, open,
+    post, post_raw, prompt_len, serving, streamed, tools, traced, usage, with_tools,
 };
 use futures_util::StreamExt as _;
 use rheon_chat::made::{Made, Scripted, script};
 use rheon_sample::{Chooser, Limit, Pick, Read, TokenEngine};
 use rheon_serve::{Config, router};
 use serde_json::{Value, json};
-use tower::ServiceExt as _;
 
 #[tokio::test]
 async fn a_whole_reply_is_the_published_object_byte_for_byte() {
@@ -526,23 +521,6 @@ async fn a_body_over_the_limit_is_refused_with_the_error_body() {
     let (status, body) = post(&server, &asking(&hi())).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
     assert!(serde_json::from_str::<Value>(&body).unwrap()["error"]["message"].is_string());
-}
-
-/// Waits until the health body satisfies `ready`.
-async fn health_until(server: &Router, ready: impl Fn(&Value) -> bool) -> Value {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let (_, body) = get(server, "/health").await;
-        let body: Value = serde_json::from_str(&body).unwrap();
-        if ready(&body) {
-            return body;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "health never became ready: {body}"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
 }
 
 /// A server configured by `config` whose engine waits for word to start (`true`) or fail to (`false`), and whose model wants to
@@ -1071,20 +1049,6 @@ fn buffered(buffer: usize, budget: Option<Duration>) -> (Router, mpsc::Receiver<
     };
     let text = format!("</think>{}<end></think>ok<end>", "x".repeat(40));
     (serving(&text, config), lines)
-}
-
-/// A streamed reply's body, opened.
-async fn open(server: &Router, body: &Value) -> axum::body::BodyDataStream {
-    let request = Request::post("/v1/chat/completions")
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let response = tokio::time::timeout(WAIT, server.clone().oneshot(request))
-        .await
-        .expect("a request that didn't end")
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    response.into_body().into_data_stream()
 }
 
 /// The rest of a streamed body, as text.

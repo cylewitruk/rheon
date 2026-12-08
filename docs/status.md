@@ -53,7 +53,9 @@ tokens and more) haven't been measured.
 
 Qwen4's ready-made settings take what measured best: its layer that guesses where the checkpoint has one, the experts a host runs
 preloaded as many as fit, and layers on the device wherever the store holds every expert the host runs (elsewhere they land, as
-before). Sampled replies don't check guesses, so the layer only costs them time; skipping it for them is next.
+before). Sampled replies don't check guesses, but every decode step still runs the layer and stops for the host's choice to feed
+it, which a quick check put at 18% on one host and 15% on two; leaving the layer out of those steps means keeping its own state
+whole (its cache and the row waiting for its next token), so it waits for a measurement of where those steps' time goes.
 
 Sampled by the checkpoint's settings on one host, 4 bits held, 160 tokens: 23.9 to 25.6 ms a token choosing on the device, against
 28.5 to 29.2 with the host choosing and 37.3 to 42.5 with the host sorting the whole row as before; the same ids

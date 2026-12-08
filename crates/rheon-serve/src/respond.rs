@@ -44,7 +44,7 @@ where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
 {
-    let mut trace = Trace::new(shared.log.clone(), "responses");
+    let mut trace = shared.trace("responses");
     match admit(&shared, body, &mut trace).await {
         Err(error) => {
             trace.refused(&error);
@@ -65,7 +65,7 @@ where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
 {
-    let body = json_body(body)?;
+    let body = json_body(body, trace)?;
     trace.set("unknown", json!(responses::unknown(&body)));
     let reading = Reading {
         config: &shared.config,
@@ -74,6 +74,11 @@ where
         defaults: shared.format.defaults(),
     };
     let parsed = responses::parse(&body, &reading)?;
+    if trace.tracing() && responses::resolved(&body) {
+        trace.traced("items", || {
+            json!(responses::plain(&parsed.history, &shared.sealer))
+        });
+    }
     held(&*shared.format, &parsed.request)?;
     let id = shared.config.stamps.id("resp_");
     trace.set("id", json!(id));

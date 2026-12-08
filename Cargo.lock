@@ -2215,6 +2215,7 @@ dependencies = [
  "rheon-core",
  "rheon-sample",
  "serde_json",
+ "sha2",
  "tokio",
  "tower",
 ]

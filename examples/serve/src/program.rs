@@ -3,8 +3,10 @@
 use std::{
     env,
     error::Error,
-    fs,
+    fs::{self, OpenOptions},
+    io::{self, BufWriter, Write as _},
     num::NonZeroUsize,
+    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     process,
     sync::mpsc,
@@ -18,7 +20,7 @@ use rheon::{
     safetensors::{Checkpoint, Mmap},
     sample::{Chooser, Limit, Pick, Read, Reading, TokenEngine},
 };
-use rheon_serve::{Config, SealingKey};
+use rheon_serve::{Config, Lines, SealingKey};
 use serde_json::Value;
 
 /// Whether the engine runs alone or leads two hosts.
@@ -48,6 +50,7 @@ struct Args {
     held: Option<usize>,
     sealing_key: Option<PathBuf>,
     mark_prefix: bool,
+    traces: Option<PathBuf>,
 }
 
 impl Args {
@@ -71,6 +74,7 @@ impl Args {
             held: None,
             sealing_key: None,
             mark_prefix: false,
+            traces: None,
         };
         let (mut family, mut model) = (None, None);
         let mut given = env::args().skip(1);
@@ -105,6 +109,7 @@ impl Args {
                 "--held" => args.held = Some(value.parse()?),
                 "--sealing-key" => args.sealing_key = Some(PathBuf::from(value)),
                 "--mark-prefix" => args.mark_prefix = value.parse()?,
+                "--traces" => args.traces = Some(PathBuf::from(value)),
                 _ => return Err(format!("an argument {name}").into()),
             }
         }
@@ -154,6 +159,28 @@ fn context_of(dir: &Path) -> Result<Option<usize>, Box<dyn Error>> {
     let at = |config: &Value| config["max_position_embeddings"].as_u64();
     let found = at(&config).or_else(|| at(&config["text_config"]));
     Ok(found.map(usize::try_from).transpose()?)
+}
+
+/// Writes the lines sent to it to `file`, new and readable by its owner alone, as a run's traces hold its prompts: a thread of its
+/// own writes each line as it comes, until every sender is gone, and stops at its first error.
+fn trace_file(
+    file: &Path,
+) -> io::Result<(mpsc::Sender<Value>, thread::JoinHandle<io::Result<()>>)> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(file)?;
+    let (sender, lines) = mpsc::channel::<Value>();
+    let writer = thread::spawn(move || {
+        let mut out = BufWriter::new(file);
+        for line in lines {
+            writeln!(out, "{line}")?;
+            out.flush()?;
+        }
+        Ok(())
+    });
+    Ok((sender, writer))
 }
 
 /// The key in `file`: 64 hexadecimal digits.
@@ -253,7 +280,7 @@ fn leaked(dir: &Path) -> Result<&'static Checkpoint<Mmap>, rheon::Error> {
 /// Serves `format` at `args.address` over the engine `make` puts together on the engine thread, until Ctrl-C; then lets running
 /// requests end and waits for the engine to finish, or ends at once on a second Ctrl-C. Fails if the engine couldn't be made, failed
 /// to finish or panicked, or if its end tokens aren't the format's.
-fn serve<F, M>(args: &Args, config: Config, format: F, make: M) -> Result<(), Box<dyn Error>>
+fn serve<F, M>(args: &Args, mut config: Config, format: F, make: M) -> Result<(), Box<dyn Error>>
 where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
@@ -261,6 +288,13 @@ where
 {
     let runtime = tokio::runtime::Runtime::new()?;
     let listener = runtime.block_on(tokio::net::TcpListener::bind(&args.address))?;
+    let writer = match args.traces.as_deref().map(trace_file).transpose()? {
+        Some((sender, writer)) => {
+            config.traces = Some(Lines::To(sender));
+            Some(writer)
+        }
+        None => None,
+    };
     eprintln!(
         "{}",
         serde_json::json!({"listening": listener.local_addr()?.to_string()})
@@ -287,7 +321,7 @@ where
             Err(error)
         }
     });
-    runtime.block_on(async {
+    let served = runtime.block_on(async {
         axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
@@ -304,8 +338,13 @@ where
         // The engine finishes once the last request that holds its queue is gone.
         let outcome = tokio::task::spawn_blocking(move || ended.recv()).await?;
         outcome.map_err(|_| "the engine stopped before it was made")??;
-        Ok(())
-    })
+        Ok::<_, Box<dyn Error>>(())
+    });
+    // Every trace line sent is written before the program ends: the writer ends once the engine thread has let go of its sender.
+    if let Some(writer) = writer {
+        writer.join().map_err(|_| "the trace writer panicked")??;
+    }
+    served
 }
 
 /// Whether `a` and `b` hold the same ids, in any order.
