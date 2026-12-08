@@ -4,9 +4,16 @@
 //! values they read and write, and which states of a sequence, so dependencies (and what may overlap) follow
 //! from def-use. The IR is an `enum` interpreted by `match`, never a trait object.
 
+mod backward;
+
+pub use backward::{
+    Back, Backward, Fragment, FragmentInput, FragmentOutput, FragmentStage, Grads, Operands, Seeds,
+    backward,
+};
+
 use std::{collections::HashSet, marker::PhantomData};
 
-use crate::{Backend, Error, Lease, Picks, RecordArithmetic, Result, Routing};
+use crate::{Backend, Error, Lease, ParamUse, Picks, RecordArithmetic, Result, Routing};
 
 /// The shape a plan is built for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -72,6 +79,21 @@ pub enum ValueKind {
     Picks,
     /// Expert outputs per pick, before combination.
     Partial,
+    /// One number per pick of a route, in its pick order: the gradient of the route's weights.
+    Weights,
+}
+
+impl ValueKind {
+    /// The kind of a value's gradient, if it has one. Tokens and pick sets have none.
+    pub const fn gradient(self) -> Option<Self> {
+        match self {
+            Self::Activation => Some(Self::Activation),
+            Self::Mix => Some(Self::Mix),
+            Self::Partial => Some(Self::Partial),
+            Self::Route => Some(Self::Weights),
+            Self::Tokens | Self::Picks | Self::Weights => None,
+        }
+    }
 }
 
 /// A coarse block of work.
@@ -194,6 +216,27 @@ pub enum Block {
     Best,
     /// The last row's pick from its scores, chosen on the device with the step's chooser: the id, then a status.
     Choose,
+    /// Statistics of each row against its targets, which an objective turns into seeds: scores (or rows) and targets in, statistics
+    /// out.
+    Stats {
+        /// What the targets are: tokens, or rows.
+        targets: ValueKind,
+    },
+    /// The head and [`Stats`](Self::Stats) as one stage, so that no row of scores need be held whole: final rows and targets in,
+    /// statistics out.
+    HeadStats {
+        /// What the targets are: tokens, or rows.
+        targets: ValueKind,
+    },
+    /// The sum of a value's gradients from its several readers, in its inputs' order.
+    GradSum {
+        /// The kind of the gradients.
+        kind: ValueKind,
+        /// How many are added.
+        parts: u16,
+    },
+    /// The backward of a stage: what it reads and writes is in [`Back`].
+    Back(Box<Back>),
 }
 
 impl Block {
@@ -223,6 +266,10 @@ impl Block {
             Self::Head => "head",
             Self::Best => "best",
             Self::Choose => "choose",
+            Self::Stats { .. } => "stats",
+            Self::HeadStats { .. } => "head-stats",
+            Self::GradSum { .. } => "grad-sum",
+            Self::Back(_) => "back",
         }
     }
 
@@ -268,8 +315,72 @@ impl Block {
                 }
                 (inputs, vec![Activation])
             }
+            Self::Stats { targets } | Self::HeadStats { targets } => {
+                (vec![Activation, targets], vec![Activation])
+            }
+            Self::GradSum { kind, parts } => (vec![kind; usize::from(parts)], vec![kind]),
+            Self::Back(ref back) => return back.signature(),
         };
         Signature { inputs, outputs }
+    }
+
+    /// What this block's backward needs, by default: which inputs have a gradient, and which forward values it reads. A planner may
+    /// declare other [`Grads`] for a stage, as its choices make it need.
+    pub fn grads(&self) -> Grads {
+        let n = self.signature();
+        let all = |count: usize| vec![true; count];
+        let none = |count: usize| vec![false; count];
+        let (differentiable, reads_inputs, reads_outputs) = match *self {
+            Self::Embed
+            | Self::TokenIds { .. }
+            | Self::Best
+            | Self::Choose
+            | Self::Dispatch { .. }
+            | Self::GradSum { .. }
+            | Self::Back(_) => (
+                none(n.inputs.len()),
+                none(n.inputs.len()),
+                none(n.outputs.len()),
+            ),
+            Self::ResidualEnter { .. } => (all(1), all(1), vec![false, true]),
+            Self::ResidualStep { .. } => (all(3), all(3), vec![false, false, true]),
+            Self::ResidualExit => (all(3), all(3), none(1)),
+            Self::ResidualMerge { .. }
+            | Self::Attention { .. }
+            | Self::FeedForward { .. }
+            | Self::Head => (all(1), all(1), none(1)),
+            Self::LastRows => (all(1), none(1), none(1)),
+            Self::Add => (all(2), none(2), none(1)),
+            Self::TokenStreams { .. } | Self::DraftInput { decided: false } => {
+                (vec![true, false], all(2), none(1))
+            }
+            Self::TokenRows { .. } => (vec![true, false, false], all(3), none(1)),
+            Self::DraftInput { decided: true } => (vec![true, false, false], all(3), none(2)),
+            Self::Router { tokens, .. } => {
+                let inputs = 1 + usize::from(tokens);
+                let mut differentiable = none(inputs);
+                differentiable[0] = true;
+                (differentiable, all(inputs), all(1))
+            }
+            Self::Moe { .. } | Self::MoeShared { .. } => (all(2), all(2), none(1)),
+            Self::Combine { parts, .. } => {
+                let mut differentiable = vec![true];
+                for _ in 0..parts {
+                    differentiable.extend([false, true]);
+                }
+                let inputs = differentiable.len();
+                (differentiable, all(inputs), none(1))
+            }
+            Self::MoeLocal { .. }
+            | Self::Exchange { .. }
+            | Self::Stats { .. }
+            | Self::HeadStats { .. } => (vec![true, false], all(2), none(1)),
+        };
+        Grads {
+            differentiable,
+            reads_inputs,
+            reads_outputs,
+        }
     }
 }
 
@@ -315,6 +426,37 @@ pub struct Stage {
     pub outputs: Vec<ValueId>,
     /// States used. A pass that rewrites the stage gives each to the one new stage that has that effect.
     pub states: Vec<StateUse>,
+    /// Its place in the plan before passes rewrote it, which a backward's sums follow. A pass gives the stages it puts in a block's
+    /// place that block's.
+    pub origin: u32,
+    /// Trainable parameters it reads and adds gradients to.
+    pub params: Vec<ParamUse>,
+    /// What its backward needs.
+    pub grads: Grads,
+}
+
+impl Stage {
+    /// A stage of `block` at place `origin`, using no trainable parameters, with its block's [`Grads`].
+    pub fn new(
+        block: Block,
+        lane: Lane,
+        inputs: Vec<ValueId>,
+        outputs: Vec<ValueId>,
+        states: Vec<StateUse>,
+        origin: u32,
+    ) -> Self {
+        let grads = block.grads();
+        Self {
+            block,
+            lane,
+            inputs,
+            outputs,
+            states,
+            origin,
+            params: Vec::new(),
+            grads,
+        }
+    }
 }
 
 /// The stages of one step, for backend `B`, in a valid execution order.
@@ -324,6 +466,7 @@ pub struct StepPlan<B: Backend> {
     values: Vec<ValueKind>,
     inputs: Vec<ValueId>,
     stages: Vec<Stage>,
+    fragments: Vec<Fragment>,
     backend: PhantomData<fn() -> B>,
 }
 
@@ -335,6 +478,7 @@ impl<B: Backend> StepPlan<B> {
             values: Vec::new(),
             inputs: Vec::new(),
             stages: Vec::new(),
+            fragments: Vec::new(),
             backend: PhantomData,
         }
     }
@@ -378,7 +522,11 @@ impl<B: Backend> StepPlan<B> {
         self.push_stateful(block, lane, inputs, outputs, [])
     }
 
-    /// Appends a stage that uses states, and returns its index.
+    /// Appends a stage that uses states, and returns its index. Its place is its index.
+    ///
+    /// # Panics
+    ///
+    /// If the plan already has 2^32 stages.
     pub fn push_stateful(
         &mut self,
         block: Block,
@@ -387,14 +535,48 @@ impl<B: Backend> StepPlan<B> {
         outputs: impl Into<Vec<ValueId>>,
         states: impl Into<Vec<StateUse>>,
     ) -> usize {
-        self.stages.push(Stage {
+        let origin = u32::try_from(self.stages.len()).expect("fewer than 2^32 stages");
+        self.stages.push(Stage::new(
             block,
             lane,
-            inputs: inputs.into(),
-            outputs: outputs.into(),
-            states: states.into(),
-        });
+            inputs.into(),
+            outputs.into(),
+            states.into(),
+            origin,
+        ));
         self.stages.len() - 1
+    }
+
+    /// Declares that stage `at` reads and adds gradients to `params`.
+    pub fn train(&mut self, at: usize, params: impl Into<Vec<ParamUse>>) -> Result<()> {
+        let stage = self.stage_mut(at)?;
+        stage.params = params.into();
+        Ok(())
+    }
+
+    /// Declares what stage `at`'s backward needs, in place of its block's default.
+    pub fn declare(&mut self, at: usize, grads: Grads) -> Result<()> {
+        let stage = self.stage_mut(at)?;
+        grads.check(&stage.block.signature())?;
+        stage.grads = grads;
+        Ok(())
+    }
+
+    /// Adds the backward of stages a pass put in place of a block.
+    pub fn add_fragment(&mut self, fragment: Fragment) {
+        self.fragments.push(fragment);
+    }
+
+    /// The backwards that passes declared.
+    pub fn fragments(&self) -> &[Fragment] {
+        &self.fragments
+    }
+
+    fn stage_mut(&mut self, at: usize) -> Result<&mut Stage> {
+        let count = self.stages.len();
+        self.stages
+            .get_mut(at)
+            .ok_or_else(|| Error::InvalidConfig(format!("no stage {at} of {count}")))
     }
 
     /// The stages, in execution order.
@@ -478,9 +660,20 @@ impl<B: Backend> StepPlan<B> {
         }
         let mut states = Vec::new();
         for (at, stage) in self.stages.iter().enumerate() {
+            if let Block::Back(back) = &stage.block {
+                back.check().map_err(|e| invalid(at, stage, &e))?;
+            }
+            stage
+                .grads
+                .check(&stage.block.signature())
+                .map_err(|_| invalid(at, stage, "declares grads that don't match its signature"))?;
             for (n, used) in stage.states.iter().enumerate() {
                 if stage.states[..n].iter().any(|u| u.state == used.state) {
                     return Err(invalid(at, stage, "uses a state twice"));
+                }
+                // A backward's state uses are its forward stage's; their gradients flow in reverse.
+                if matches!(stage.block, Block::Back(_)) {
+                    continue;
                 }
                 let written = states.contains(&used.state);
                 match used.effect {

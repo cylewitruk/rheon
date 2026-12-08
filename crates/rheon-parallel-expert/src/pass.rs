@@ -16,7 +16,10 @@ use rheon_core::{
     Backend, Batch as _, BufferWriter as _, DType, DeviceBuffer as _, Error, Expert as _,
     ExpertCatalog, ExpertKey, ExpertStore, Experts, Guesses, LayerExperts, PickId, Picks, ReadBack,
     Result, SequenceState, Signal as _, TensorDesc,
-    ir::{Block, Bound, Lane, Stage, StepPlan, ValueId, ValueKind},
+    ir::{
+        Back, Block, Bound, Fragment, FragmentInput, FragmentOutput, FragmentStage, Lane, Operands,
+        Signature, Stage, StepPlan, ValueId, ValueKind,
+    },
     lower::{Lower, LowerCx},
 };
 use rheon_layers_moe::{MoeCombine, PickRows, RunsExperts};
@@ -246,12 +249,12 @@ where
             let parts = 1 + peers.len();
             let picks: Vec<_> = (0..parts).map(|_| plan.value(ValueKind::Picks)).collect();
             let outs: Vec<_> = (0..parts).map(|_| plan.value(ValueKind::Partial)).collect();
-            let stage = |block, lane, inputs: Vec<ValueId>, outputs: Vec<ValueId>| Stage {
-                block,
-                lane,
-                inputs,
-                outputs,
-                states: Vec::new(),
+            // Every stage put in the block's place takes its place in the plan before passes.
+            let origin = moe.origin;
+            let stage = |block, lane, inputs: Vec<ValueId>, outputs: Vec<ValueId>| {
+                let mut stage = Stage::new(block, lane, inputs, outputs, Vec::new(), origin);
+                stage.params.clone_from(&moe.params);
+                stage
             };
             let count =
                 u16::try_from(parts).map_err(|_| Error::InvalidConfig("too many ranks".into()))?;
@@ -303,6 +306,12 @@ where
                 inputs,
                 moe.outputs,
             ));
+            let covers = stages
+                .iter()
+                .filter(|s| s.origin == origin)
+                .cloned()
+                .collect();
+            plan.add_fragment(fragment(covers, &stages, x, route)?);
             let added = stages.len();
             plan.stages_mut().splice(at..at, stages);
             at += added;
@@ -321,6 +330,93 @@ where
             landed: Mutex::default(),
         }
     }
+}
+
+/// The backward of a block of experts split over ranks: each part, local or a peer's, gives each of its picks' input gradient and
+/// weight gradient from the rows' output gradient, and a gather in [`Block::Dispatch`]'s place adds them, in route-combine order,
+/// into one contribution to the rows' gradient and one to the route's.
+fn fragment(covers: Vec<Stage>, stages: &[Stage], x: ValueId, route: ValueId) -> Result<Fragment> {
+    use ValueKind::{Activation, Partial, Picks, Route, Weights};
+    let declared = |of: &Block, inputs, outputs| {
+        Block::Back(Box::new(Back {
+            of: of.clone(),
+            operands: Operands::Declared(Signature { inputs, outputs }),
+        }))
+    };
+    let combine = stages
+        .iter()
+        .find(|s| matches!(s.block, Block::Combine { .. }));
+    let dispatch = stages
+        .iter()
+        .find(|s| matches!(s.block, Block::Dispatch { .. }));
+    let (Some(combine), Some(dispatch)) = (combine, dispatch) else {
+        return Err(Error::InvalidConfig(
+            "a split block of experts without its dispatch or combine".into(),
+        ));
+    };
+    let gradient = FragmentInput::Gradient(combine.outputs[0]);
+    let mut parts = Vec::new();
+    let mut gather = vec![FragmentInput::Saved(route)];
+    for (n, &picks) in dispatch.outputs.iter().enumerate() {
+        let part = stages
+            .iter()
+            .find(|s| {
+                matches!(s.block, Block::MoeLocal { .. } | Block::Exchange { .. })
+                    && s.inputs[1] == picks
+            })
+            .ok_or_else(|| {
+                Error::InvalidConfig("a pick set no part of a split block runs".into())
+            })?;
+        let local = |k: usize| {
+            u16::try_from(2 * n + k).map_err(|_| Error::InvalidConfig("too many ranks".into()))
+        };
+        let (inputs, weights) = (local(0)?, local(1)?);
+        parts.push(FragmentStage {
+            block: declared(
+                &part.block,
+                vec![Activation, Activation, Route, Picks],
+                vec![Partial, Weights],
+            ),
+            lane: part.lane,
+            inputs: vec![
+                gradient,
+                FragmentInput::Saved(x),
+                FragmentInput::Saved(route),
+                FragmentInput::Saved(picks),
+            ],
+            outputs: vec![
+                FragmentOutput::Local(inputs),
+                FragmentOutput::Local(weights),
+            ],
+            states: Vec::new(),
+        });
+        gather.extend([
+            FragmentInput::Saved(picks),
+            FragmentInput::Local(inputs),
+            FragmentInput::Local(weights),
+        ]);
+    }
+    let mut kinds = vec![Route];
+    kinds.extend(
+        dispatch
+            .outputs
+            .iter()
+            .flat_map(|_| [Picks, Partial, Weights]),
+    );
+    parts.push(FragmentStage {
+        block: declared(&dispatch.block, kinds, vec![Activation, Weights]),
+        lane: dispatch.lane,
+        inputs: gather,
+        outputs: vec![
+            FragmentOutput::Contribution(x),
+            FragmentOutput::Contribution(route),
+        ],
+        states: Vec::new(),
+    });
+    Ok(Fragment {
+        covers,
+        stages: parts,
+    })
 }
 
 /// Lowers the blocks that [`ExpertParallel`] puts in a plan, for a model's experts `Y`, which have to be `X`.

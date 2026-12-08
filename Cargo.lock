@@ -2129,6 +2129,7 @@ dependencies = [
 name = "rheon-parallel-expert"
 version = "0.1.0"
 dependencies = [
+ "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
  "rheon-layers-moe",

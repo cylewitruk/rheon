@@ -1101,18 +1101,17 @@ impl Got {
 /// Inserts the device's choice of `scores`' last row right after the stage that writes them, and returns what it writes.
 fn insert_choice<B: Backend>(plan: &mut StepPlan<B>, scores: ValueId) -> Option<ValueId> {
     let at = plan.producer(scores)?;
-    let lane = plan.stages()[at].lane;
+    let (lane, origin) = (plan.stages()[at].lane, plan.stages()[at].origin);
     let chose = plan.value(ValueKind::Tokens);
-    plan.stages_mut().insert(
-        at + 1,
-        Stage {
-            block: Block::Choose,
-            lane,
-            inputs: vec![scores],
-            outputs: vec![chose],
-            states: Vec::new(),
-        },
+    let stage = Stage::new(
+        Block::Choose,
+        lane,
+        vec![scores],
+        vec![chose],
+        Vec::new(),
+        origin,
     );
+    plan.stages_mut().insert(at + 1, stage);
     Some(chose)
 }
 
