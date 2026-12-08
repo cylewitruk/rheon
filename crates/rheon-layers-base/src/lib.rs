@@ -12,8 +12,8 @@ mod reads;
 mod stats;
 
 pub use back::{
-    AddGradient, Contribution, ElementwiseBack, GradOrder, LinearBack, LinearGrad, RmsNormBack,
-    RmsNormOnceBack, Running,
+    AddGradient, Contribution, ElementwiseBack, ExactLinearBack, GradOrder, LinearBack, LinearGrad,
+    RmsNormBack, RmsNormOnceBack, Running,
 };
 pub use choose::{
     Choices, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome, kernel_chooses,

@@ -9,6 +9,7 @@ mod draft;
 mod ends;
 mod experts;
 mod feed;
+mod stats;
 mod tokens;
 
 pub use decoder::{
@@ -18,6 +19,7 @@ pub use draft::{DraftJoin, DraftLayout, NoDraft, StreamJoin, StreamJoinParams, S
 pub use ends::{Copied, Ends, Picking, Table, TableParams, TableWeights, Whole};
 pub use experts::{ExpertPart, NoExperts, Routed};
 pub use feed::{Feed, Gated, GatedWeights, Scaled, ScaledParams, ScaledWeights};
+pub use stats::{AtOnce, Blocking, Blocks, EndsBack, EndsStats, Pass};
 pub use tokens::{Holds, NGrams, NGramsParams, NGramsWeights, Never, NoTokens, Tables, TokenPart};
 
 use rheon_core::{QuantFormat, Result, ir::StateUse};
