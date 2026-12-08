@@ -9,7 +9,9 @@ use rheon_layers_attn::{
     AttendParams, AttendPicked, Combining, PickBlocks, PoolKeys, PooledIndex, PooledRows, Rotate,
     RotateParams, Span,
 };
-use rheon_layers_base::{BiasedLinear, CopyRows, NormParams, Product, RmsNormOnce};
+use rheon_layers_base::{
+    BiasedLinear, CopyRows, NormParams, Product, RmsNormOnce, Term, TermSlot, borrow_slot,
+};
 use rheon_states::{Access, Both, Held, Pooled, PooledParams, RowTensor, State};
 
 use crate::{Keys, KeysCx, Reading};
@@ -29,6 +31,15 @@ pub struct IndexedParams {
     pub rotated: usize,
     /// Epsilon of the norms.
     pub eps: f32,
+}
+
+/// Something for each of [`Indexed`]'s products, such as its term.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IndexedTerms<S> {
+    /// Of the index queries.
+    pub queries: S,
+    /// Of the index key.
+    pub key: S,
 }
 
 /// Weights of [`Indexed`].
@@ -74,6 +85,25 @@ where
     type Params = IndexedParams;
     type Weights = IndexedWeights<B::Matrix, B>;
     type State<K: State<B>> = Both<K, Pooled>;
+    type Terms<R: Send + Sync> = IndexedTerms<TermSlot<R>>;
+
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R> {
+        IndexedTerms {
+            queries: borrow_slot(&terms.queries),
+            key: borrow_slot(&terms.key),
+        }
+    }
+
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+    ) -> Result<()> {
+        weights
+            .queries
+            .check_slot::<Q, T>(backend, &terms.queries)?;
+        weights.key.check_slot::<Q, T>(backend, &terms.key)
+    }
 
     fn window(_: &IndexedParams) -> Option<NonZeroUsize> {
         None
@@ -108,11 +138,11 @@ where
         Ok(())
     }
 
-    fn read<K: Keys<B, Q>>(
+    fn read<K: Keys<B, Q>, T: Term<B>>(
         cx: &KeysCx<'_, B>,
         batch: &mut B::Batch,
         params: &IndexedParams,
-        weights: &Self::Weights,
+        (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
         combining: &Combining<'_, B>,
         x: &B::Buffer,
         states: &mut [Held<'_, B, Both<K::State, Pooled>>],
@@ -142,7 +172,7 @@ where
             format: PhantomData,
         };
         let i = &params.index;
-        let asked = index.product(batch, &weights.queries, x, i.heads)?;
+        let asked = index.product::<T>(batch, (&weights.queries, terms.queries), x, i.heads)?;
         let asked = index.turned(
             batch,
             &asked,
@@ -150,7 +180,7 @@ where
             (cx.rows, i.heads),
             (cx.spans, 1),
         )?;
-        let raw = index.product(batch, &weights.key, x, 1)?;
+        let raw = index.product::<T>(batch, (&weights.key, terms.key), x, 1)?;
         let blocks = index.pool(batch, &pooled, &raw)?;
         index.keep(batch, &mut pooled, &raw, blocks.as_ref())?;
         let picks = index.pick(batch, &asked, &pooled)?;
@@ -181,18 +211,19 @@ where
     B: PoolKeys + PickBlocks + Rotate + RmsNormOnce + CopyRows + BiasedLinear<Q>,
     Q: QuantFormat,
 {
-    /// `product · x`, `heads` of the index's width a row.
-    fn product(
+    /// `product · x`, with its term, if it has one, `heads` of the index's width a row.
+    fn product<T: Term<B>>(
         &self,
         batch: &mut B::Batch,
-        product: &Product<B::Matrix, B>,
+        (product, slot): (&Product<B::Matrix, B>, TermSlot<&T::Record>),
         x: &B::Buffer,
         heads: usize,
     ) -> Result<B::Buffer> {
         let (b, t) = (self.cx.backend, self.cx.params.dtype);
         let desc = TensorDesc::new(t, [self.cx.rows, heads * self.params.index.dim]);
         let mut out = b.alloc_unset(&desc)?;
-        product.encode::<Q>(b, batch, t, WeightArithmetic::Stored, x, &mut out)?;
+        let stored = (t, WeightArithmetic::Stored);
+        product.encode_slot::<Q, T>(b, batch, stored, slot, x, &mut out)?;
         Ok(out)
     }
 

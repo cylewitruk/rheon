@@ -27,7 +27,8 @@ pub use reads::{
 };
 pub use stats::{TokenStats, TokenStatsBack};
 pub use term::{
-    AddAt, AddTerm, LowRank, LowRankProduct, LowRankRecord, NoTerm, Term, TermUse, rounded,
+    AddAt, AddTerm, ExactTerm, LowRank, LowRankProduct, LowRankRecord, NoTerm, Term, TermSlot,
+    TermUse, borrow_slot, check_slot, product_with, rounded, slot_use,
 };
 
 use rheon_core::{
@@ -168,6 +169,38 @@ impl<M, B: Backend> Product<M, B> {
                 T::add(backend, batch, usage, record, x, out)
             }
         })
+    }
+    /// Encodes the product with the term in `slot`, if any, as [`encode_with`](Self::encode_with) does, at the matrix's widths.
+    pub fn encode_slot<Q: QuantFormat, T: Term<B>>(
+        &self,
+        backend: &B,
+        batch: &mut B::Batch,
+        arithmetic: (DType, WeightArithmetic),
+        slot: TermSlot<&T::Record>,
+        x: &B::Buffer,
+        out: &mut B::Buffer,
+    ) -> Result<()>
+    where
+        B: BiasedLinear<Q, Matrix = M>,
+    {
+        let Some((record, _)) = slot else {
+            let (dtype, arithmetic) = arithmetic;
+            return self.encode::<Q>(backend, batch, dtype, arithmetic, x, out);
+        };
+        let usage = slot_use::<B, Q, _>(backend, arithmetic, &self.matrix, &slot);
+        self.encode_with::<Q, T>(backend, batch, usage, Some(record), x, out)
+    }
+
+    /// Fails unless the term in `slot`, if any, fits the matrix.
+    pub fn check_slot<Q: QuantFormat, T: Term<B>>(
+        &self,
+        backend: &B,
+        slot: &TermSlot<T::Record>,
+    ) -> Result<()>
+    where
+        B: Linear<Q, Matrix = M>,
+    {
+        check_slot::<B, Q, T>(backend, &self.matrix, slot)
     }
 }
 

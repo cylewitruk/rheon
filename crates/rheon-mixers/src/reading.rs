@@ -4,6 +4,7 @@ use std::{fmt, num::NonZeroUsize};
 
 use rheon_core::{Backend, QuantFormat, Result, ir::Effect};
 use rheon_layers_attn::{Attend, AttendParams, Combining, Sources};
+use rheon_layers_base::Term;
 use rheon_states::{Held, State};
 
 use crate::{Keys, KeysCx};
@@ -16,6 +17,18 @@ pub trait Reading<B: Backend, Q: QuantFormat>: 'static {
     type Weights: Send + Sync;
     /// What is kept, with the keys' state `K`.
     type State<K: State<B>>: State<B>;
+    /// Each of its products' term, if it has one, of records `R`; none by default.
+    type Terms<R: Send + Sync>: Default + Send + Sync;
+
+    /// `terms`, their records borrowed.
+    fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R>;
+
+    /// Fails unless each of `terms` fits its product in a layer of `weights`.
+    fn check_terms<T: Term<B>>(
+        backend: &B,
+        weights: &Self::Weights,
+        terms: &Self::Terms<T::Record>,
+    ) -> Result<()>;
 
     /// Rows that a row reads at most, through itself; all, if there is none.
     fn window(params: &Self::Params) -> Option<NonZeroUsize>;
@@ -36,14 +49,14 @@ pub trait Reading<B: Backend, Q: QuantFormat>: 'static {
         effect: Effect,
     ) -> Result<()>;
 
-    /// Encodes what the heads read, into `out`, of the rows of `x`. `make` makes the queries, and what the output needs of them, of the
-    /// keys' states.
+    /// Encodes what the heads read, into `out`, of the rows of `x`, with weights and terms `layer`. `make` makes the queries, and
+    /// what the output needs of them, of the keys' states.
     #[expect(clippy::too_many_arguments, reason = "the operands of a layer")]
-    fn read<K: Keys<B, Q>>(
+    fn read<K: Keys<B, Q>, T: Term<B>>(
         cx: &KeysCx<'_, B>,
         batch: &mut B::Batch,
         params: &Self::Params,
-        weights: &Self::Weights,
+        layer: (&Self::Weights, &Self::Terms<&T::Record>),
         combining: &Combining<'_, B>,
         x: &B::Buffer,
         states: &mut [Held<'_, B, Self::State<K::State>>],
@@ -65,6 +78,13 @@ where
     type Params = S::Params;
     type Weights = ();
     type State<K: State<B>> = K;
+    type Terms<R: Send + Sync> = ();
+
+    fn borrow<R: Send + Sync>((): &()) {}
+
+    fn check_terms<T: Term<B>>(_: &B, (): &(), (): &()) -> Result<()> {
+        Ok(())
+    }
 
     fn window(params: &S::Params) -> Option<NonZeroUsize> {
         S::window(params)
@@ -88,11 +108,11 @@ where
         Ok(())
     }
 
-    fn read<K: Keys<B, Q>>(
+    fn read<K: Keys<B, Q>, T: Term<B>>(
         cx: &KeysCx<'_, B>,
         batch: &mut B::Batch,
         params: &S::Params,
-        (): &(),
+        _: (&(), &()),
         combining: &Combining<'_, B>,
         _: &B::Buffer,
         states: &mut [Held<'_, B, K::State>],

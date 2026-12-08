@@ -6,6 +6,7 @@ use rheon_core::{
     lower::LowerCx,
     sequence::StepSequence,
 };
+use rheon_layers_base::ExactTerm;
 use rheon_layers_residual::{Residual, Streams as _};
 use rheon_mixers::Mixer;
 use rheon_states::{Decided, Held, KeptPaired, Paired, State, States};
@@ -38,8 +39,8 @@ pub fn pair<B: Backend, S: State<B>>(
 /// The input of the layer that guesses: for each sequence, the row that waited, if one did, and the step's rows, each joined with the
 /// embedding of the token after it. Decides how many pairs there are, and keeps the row that waits after the step, if one does. The
 /// room's pairs after them are joined with an embedding of zeros: what they give isn't kept.
-pub fn input<M: Model, B, E: ExpertPart<B, M::Quant>>(
-    d: &Decoder<M, B, E>,
+pub fn input<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>>(
+    d: &Decoder<M, B, E, T>,
     stage: &Stage,
     cx: &mut Cx<'_, '_, M, B>,
 ) -> Result<()>
@@ -130,14 +131,8 @@ where
     let row = |n| TensorDesc::new(t, [n, hidden]);
     let mut embedded = b.alloc_unset(&row(count))?;
     if count > 0 {
-        M::Ends::embed(
-            b,
-            cx.batch,
-            &d.loaded.ends.0,
-            &d.loaded.ends.1,
-            after,
-            &mut embedded,
-        )?;
+        let (params, weights) = &d.loaded.ends;
+        M::Ends::embed(b, cx.batch, params, weights, after, &mut embedded)?;
     }
     let spread;
     let embedded = if count == room {
@@ -147,8 +142,16 @@ where
         &spread
     };
     let mut joined = b.alloc_unset(&shortcut.streams(room))?;
-    let (params, weights) = &draft.join;
-    M::Join::encode(b, cx.batch, params, weights, paired, embedded, &mut joined)?;
+    let ((params, weights), terms) = (&draft.join, d.join_terms());
+    M::Join::encode::<T>(
+        b,
+        cx.batch,
+        params,
+        (weights, &terms),
+        paired,
+        embedded,
+        &mut joined,
+    )?;
     cx.values.bind(stage.outputs[0], Bound::Buffer(joined))
 }
 
@@ -201,8 +204,8 @@ type Picked<B> = (<B as Backend>::Buffer, <B as Backend>::Buffer, Mix<B>);
 
 /// The streams, output and mix of the first part of the layer that guesses, of each sequence's last kept pair alone: copied, or none if
 /// they are all the rows already.
-pub fn picked<M: Model, B, E: ExpertPart<B, M::Quant>>(
-    d: &Decoder<M, B, E>,
+pub fn picked<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>>(
+    d: &Decoder<M, B, E, T>,
     stage: &Stage,
     cx: &mut Cx<'_, '_, M, B>,
 ) -> Result<Option<Picked<B>>>
@@ -232,8 +235,8 @@ where
 
 /// The streams that the layer that guesses' last mix reads, when its first part is its only one: each sequence's last kept pair's alone,
 /// copied, or none if they are all the rows already.
-pub fn picked_streams<M: Model, B, E: ExpertPart<B, M::Quant>>(
-    d: &Decoder<M, B, E>,
+pub fn picked_streams<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>>(
+    d: &Decoder<M, B, E, T>,
     stage: &Stage,
     cx: &mut Cx<'_, '_, M, B>,
 ) -> Result<Option<B::Buffer>>
@@ -298,8 +301,8 @@ fn gather<B: Backend, Q: QuantFormat, J: DraftJoin<B, Q>>(
 
 /// The tokens after the pairs' rows of a step of `tokens` that keeps its first `kept`, after which `next` is read; without `next`,
 /// its last kept row waits.
-pub fn successors<M: Model, B, E: ExpertPart<B, M::Quant>>(
-    d: &Decoder<M, B, E>,
+pub fn successors<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>>(
+    d: &Decoder<M, B, E, T>,
     state: &States<B, KeptOf<M, B>>,
     tokens: &[u32],
     kept: usize,

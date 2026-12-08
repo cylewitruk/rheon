@@ -11,15 +11,15 @@ use rheon_core::{
     lower::Arch,
 };
 use rheon_decoder::{
-    Copied, Decoder, Feed, Layout, Loaded, Model, NoTokens, Part, Table, TableParams, TableWeights,
-    Work, WorkOf,
+    Copied, Decoder, DecoderTerms, Feed, Layout, Loaded, Model, NoTokens, Part, Table, TableParams,
+    TableWeights, Work, WorkOf,
 };
 use rheon_layers_attn::{AttendParams, Frequencies, Scaling, Softmax, sources::Window};
-use rheon_layers_base::{CopyRows as _, Linear, Product};
+use rheon_layers_base::{AddAt, CopyRows as _, Linear, LowRank, LowRankRecord, Product, Term};
 use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
 use rheon_mixers::{
-    Attention, AttentionParams, AttentionWeights, Grouped, GroupedWeights, Mixer, NoNorms,
-    NoRotation, Or, Same,
+    Attention, AttentionParams, AttentionTerms, AttentionWeights, Grouped, GroupedTerms,
+    GroupedWeights, Mixer, NoNorms, NoRotation, Or, Same,
 };
 use rheon_states::RowsParams;
 
@@ -68,10 +68,18 @@ struct Echo;
 impl Feed<Backend, Dense> for Echo {
     type Params = ();
     type Weights = ();
+    type Terms<R: Send + Sync> = ();
 
-    fn encode(
+    fn borrow<R: Send + Sync>((): &()) {}
+
+    fn check_terms<T: Term<Backend>>(_: &Backend, (): &(), (): &(), (): &()) -> Result<()> {
+        Ok(())
+    }
+
+    fn encode<T: Term<Backend>>(
         b: &Backend,
         batch: &mut Batch,
+        (): &(),
         (): &(),
         (): &(),
         arithmetic: &RecordArithmetic,
@@ -484,6 +492,40 @@ fn layers_whose_settings_weights_or_effects_dont_fit_are_refused() {
     refused(pair(slides(6, true), slides(5, false), kept()));
 }
 
+/// A layer that only reads makes no keys or values, so it takes no terms of theirs, even holding their matrices.
+#[test]
+fn a_layer_that_reads_takes_no_terms_of_keys_or_values() {
+    let toy = || {
+        let state = Grouped::state(&ATTEND, NonZeroUsize::new(4)).unwrap();
+        let writer = sliding(used(0, true), 4, keys(1, true, Some(3)), true);
+        let reader = sliding(used(0, false), 2, keys(2, true, Some(3)), true);
+        pair(writer, reader, vec![state]).unwrap()
+    };
+    let lora = || {
+        let record = LowRankRecord {
+            a: Buffer::from_f32s(&values(2 * HIDDEN, 7)),
+            b: Buffer::from_f32s(&[0.0; 2 * HIDDEN]),
+            rank: 2,
+            scale: 1.0,
+        };
+        Some((record, AddAt::Rounded))
+    };
+    // A term on one of the queries, keys or values (`which`) of part `part`.
+    let with = |part: usize, which: usize| {
+        let toy = toy();
+        let mut terms = DecoderTerms::<Tiny, Backend, LowRank>::empty(toy.loaded());
+        let mut keys = GroupedTerms::default();
+        *[&mut keys.queries, &mut keys.keys, &mut keys.values][which] = lora();
+        let attention = AttentionTerms { keys, reading: () };
+        terms.parts[part] = Work::Mixer(Some(Or::Second(Some(Or::First(attention)))));
+        toy.with_terms(terms).map(|_| ())
+    };
+    with(0, 1).unwrap();
+    with(1, 0).unwrap();
+    assert_matches!(with(1, 1), Err(Error::InvalidConfig(_)));
+    assert_matches!(with(1, 2), Err(Error::InvalidConfig(_)));
+}
+
 /// A window of no rows reads nothing, at the first place too, and needs no rows of its step.
 #[test]
 fn a_layer_may_read_nothing() {
@@ -575,16 +617,28 @@ mod either {
         type Params = ();
         type State = Rows;
         type Weights = ();
+        type Terms<R: Send + Sync> = ();
+
+        fn borrow<R: Send + Sync>((): &()) {}
+
+        fn check_terms<T: Term<Backend>>(
+            _: &Backend,
+            _: (&(), &()),
+            (): &(),
+            _: Effect,
+        ) -> Result<()> {
+            Ok(())
+        }
 
         fn check((): &(), (): &(), _: &RowsParams, _: Effect) -> Result<()> {
             Ok(())
         }
 
-        fn encode(
+        fn encode<T: Term<Backend>>(
             b: &Backend,
             batch: &mut Batch,
             (): &(),
-            (): &(),
+            _: (&(), &()),
             _: StepShape,
             x: &Buffer,
             states: &mut [Held<'_, Backend, Rows>],
@@ -593,7 +647,17 @@ mod either {
             for held in states {
                 held.write(b, batch)?;
             }
-            Echo::encode(b, batch, &(), &(), &RecordArithmetic::default(), x, out)
+            let arithmetic = RecordArithmetic::default();
+            <Echo as Feed<Backend, Dense>>::encode::<T>(
+                b,
+                batch,
+                &(),
+                &(),
+                &(),
+                &arithmetic,
+                x,
+                out,
+            )
         }
     }
 

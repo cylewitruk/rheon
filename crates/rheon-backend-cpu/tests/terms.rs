@@ -13,7 +13,9 @@ use rheon_core::{
 use rheon_layers_base::{
     AddAt, AddTerm as _, LowRank, LowRankRecord, NoTerm, Product, Term, TermUse,
 };
-use rheon_layers_ffn::{FeedForward, SwigluParams, SwigluTerms, SwigluWeights};
+use rheon_layers_ffn::{
+    FeedForward, SwigluActivation as _, SwigluParams, SwigluTerms, SwigluWeights,
+};
 
 const STORED: WeightArithmetic = WeightArithmetic::Stored;
 
@@ -395,4 +397,47 @@ fn a_feed_forward_layer_without_terms_or_at_their_identity_is_the_plain_ones() {
         let got = feed_forward_with::<LowRank>(&layer, &identity, &x);
         assert_eq!(bits(&got), bits(&plain), "{t:?}");
     }
+}
+
+#[test]
+fn a_feed_forward_layer_adds_each_term_where_it_says() {
+    let t = DType::BF16;
+    let (hidden, inner, rank) = (6, 10, 2);
+    let weights = [12, 13, 14].map(|seed| values(DType::F32, inner * hidden, seed));
+    let layer = swiglu(t, weights.each_ref().map(Vec::as_slice), [hidden, inner]);
+    let x = values(t, 3 * hidden, 15);
+    let record = |cols: usize, rows: usize, seed| {
+        let (down, up) = (
+            values(DType::F32, rank * cols, seed),
+            values(DType::F32, rows * rank, seed + 1),
+        );
+        low_rank(&down, &up, rank, 0.75)
+    };
+    let records = [
+        record(hidden, inner, 16),
+        record(hidden, inner, 18),
+        record(inner, hidden, 20),
+    ];
+    let added = |at| {
+        let terms = SwigluWeights {
+            gate: Some((&records[0], at)),
+            up: Some((&records[1], at)),
+            down: Some((&records[2], at)),
+        };
+        let got = feed_forward_with::<LowRank>(&layer, &terms, &x);
+        // Each product with its term, and the activation between.
+        let (params, weights) = &layer;
+        let one =
+            |m: &Matrix, r, x: &[f32]| product::<LowRank>(t, (m, None), Some((r, at)), x).unwrap();
+        let (gate, up) = (
+            one(&weights.gate, &records[0], &x),
+            one(&weights.up, &records[1], &x),
+        );
+        let mut act = empty(&TensorDesc::new(t, [3, inner]));
+        run(|b, batch| b.swiglu(batch, params, &buffer(t, &gate), &buffer(t, &up), &mut act));
+        let want = one(&weights.down, &records[2], &read(t, &act));
+        assert_eq!(bits(&got), bits(&want), "{at:?}");
+        got
+    };
+    assert_ne!(bits(&added(AddAt::Rounded)), bits(&added(AddAt::Inside)));
 }

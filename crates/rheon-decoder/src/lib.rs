@@ -13,14 +13,20 @@ mod stats;
 mod tokens;
 
 pub use decoder::{
-    Decoder, KeptOf, Loaded, LoadedDraft, Part, StateOf, WorkOf, experts_arithmetic,
+    Decoder, DecoderTerms, KeptOf, Loaded, LoadedDraft, Part, PartTerms, StateOf, WorkOf,
+    experts_arithmetic,
 };
-pub use draft::{DraftJoin, DraftLayout, NoDraft, StreamJoin, StreamJoinParams, StreamJoinWeights};
+pub use draft::{
+    DraftJoin, DraftLayout, NoDraft, StreamJoin, StreamJoinParams, StreamJoinTerms,
+    StreamJoinWeights,
+};
 pub use ends::{Copied, Ends, Picking, Table, TableParams, TableWeights, Whole};
 pub use experts::{ExpertPart, NoExperts, Routed};
 pub use feed::{Feed, Gated, GatedWeights, Scaled, ScaledParams, ScaledWeights};
 pub use stats::{AtOnce, Blocking, Blocks, EndsBack, EndsStats, Pass};
-pub use tokens::{Holds, NGrams, NGramsParams, NGramsWeights, Never, NoTokens, Tables, TokenPart};
+pub use tokens::{
+    Holds, NGrams, NGramsParams, NGramsTerms, NGramsWeights, Never, NoTokens, Tables, TokenPart,
+};
 
 use rheon_core::{QuantFormat, Result, ir::StateUse};
 use rheon_layers_residual::ResidualKind;

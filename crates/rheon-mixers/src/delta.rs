@@ -8,6 +8,7 @@ use rheon_layers_ssm::{
 use rheon_states::{Access, Held, Recurrent, RecurrentParams};
 
 use crate::Mixer;
+use rheon_layers_base::Term;
 
 /// Gated delta attention, over a [`Recurrent`] state of its window and its state, in that order.
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +41,19 @@ where
     type Params = GatedDeltaLayer;
     type State = Recurrent;
     type Weights = GatedDeltaWeights<B::Matrix, B>;
+    /// None: one kernel, which takes no terms yet.
+    type Terms<R: Send + Sync> = ();
+
+    fn borrow<R: Send + Sync>((): &()) {}
+
+    fn check_terms<T: Term<B>>(
+        _: &B,
+        _: (&GatedDeltaLayer, &Self::Weights),
+        (): &(),
+        _: Effect,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     fn check(
         params: &GatedDeltaLayer,
@@ -61,11 +75,11 @@ where
         Ok(())
     }
 
-    fn encode(
+    fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &GatedDeltaLayer,
-        weights: &Self::Weights,
+        (weights, ()): (&Self::Weights, &()),
         _: StepShape,
         x: &B::Buffer,
         states: &mut [Held<'_, B, Recurrent>],
