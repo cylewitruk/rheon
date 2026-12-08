@@ -111,6 +111,10 @@ name = "residual"
 required-features = ["residual"]
 
 [[test]]
+name = "terms"
+required-features = ["ffn"]
+
+[[test]]
 name = "streams"
 required-features = ["residual"]
 

@@ -57,6 +57,10 @@ name = "choose"
 required-features = ["base"]
 
 [[test]]
+name = "terms"
+required-features = ["ffn"]
+
+[[test]]
 name = "affine"
 required-features = ["quant-mlx"]
 

@@ -763,7 +763,7 @@ impl Kernels {
     }
 
     /// Makes kernels fail from now on: one, or all of a template.
-    #[cfg(all(test, feature = "moe"))]
+    #[cfg(all(test, feature = "base"))]
     pub fn break_kernel(&self, name: &'static str) {
         *self.broken.lock().unwrap_or_else(PoisonError::into_inner) = Some(name);
     }
