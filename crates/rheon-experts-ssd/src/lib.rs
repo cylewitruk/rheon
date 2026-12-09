@@ -25,7 +25,7 @@ use std::{io, os::fd::AsRawFd as _};
 
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, RecordLayout, Result, TensorDesc};
 use rheon_experts::{Reader, Stacks};
-use rheon_weights_safetensors::Places;
+use rheon_weights_safetensors::{Places, value_size};
 
 mod aligned;
 pub mod contiguous;
@@ -337,20 +337,50 @@ const fn skip_cache(_: &File) -> Result<()> {
     Ok(())
 }
 
-/// Where tensor `name` is: its file, type and shape, and bytes there. It is a tensor of its own, or a slice of a stacked one.
-fn place<'a>(
-    places: &'a Places,
-    stacks: &Stacks,
-    name: &str,
-) -> Option<(usize, Cow<'a, TensorDesc>, Range<u64>)> {
-    if let Some(own) = places.get(name) {
-        return Some((own.file, Cow::Borrowed(own.desc), own.range));
+/// Where tensor `name` is. It is a tensor of its own, or a slice of a stacked one.
+fn place<'a>(places: &'a Places, stacks: &Stacks, name: &str) -> Option<Located<'a>> {
+    if let Some(own) = located(places, name) {
+        return Some(own);
     }
     let slice = stacks.resolve(name, |stacked| places.get(stacked).map(|p| p.desc.clone()))?;
     let stacked = places.get(&slice.tensor)?;
     let start = stacked.range.start + u64::try_from(slice.range.start).ok()?;
     let end = stacked.range.start + u64::try_from(slice.range.end).ok()?;
-    (end <= stacked.range.end).then_some((stacked.file, Cow::Owned(slice.desc), start..end))
+    (end <= stacked.range.end).then_some(Located {
+        file: stacked.file,
+        desc: Cow::Owned(slice.desc),
+        range: start..end,
+        raw: None,
+    })
+}
+
+/// Where a tensor of its own is: its file, type and shape, and bytes there; one of a type without a [`DType`](rheon_core::DType) is its
+/// bytes ([`TensorDesc::of_bytes`]), and that type's name.
+struct Located<'a> {
+    file: usize,
+    desc: Cow<'a, TensorDesc>,
+    range: Range<u64>,
+    raw: Option<&'a str>,
+}
+
+/// Where tensor `name` of its own is.
+fn located<'a>(places: &'a Places, name: &str) -> Option<Located<'a>> {
+    if let Some(own) = places.get(name) {
+        return Some(Located {
+            file: own.file,
+            desc: Cow::Borrowed(own.desc),
+            range: own.range,
+            raw: None,
+        });
+    }
+    let raw = places.raw(name)?;
+    let size = value_size(raw.dtype)?;
+    Some(Located {
+        file: raw.file,
+        desc: Cow::Owned(TensorDesc::of_bytes(raw.shape, size)?),
+        range: raw.range,
+        raw: Some(raw.dtype),
+    })
 }
 
 /// The tests' made-up checkpoint, shared with the integration tests.

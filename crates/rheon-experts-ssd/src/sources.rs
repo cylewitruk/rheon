@@ -18,7 +18,7 @@ use rheon_experts::Stacks;
 use rheon_weights_safetensors::Places;
 
 use crate::{
-    Added, Disks, Part,
+    Added, Disks, Located, Part,
     aligned::{self, Counts, Shard},
     contiguous::{self, Manifest, Sum},
     place, skip_cache,
@@ -247,17 +247,25 @@ impl<X: Experts> Disks<X> {
                 })?;
                 let key = ExpertKey { layer, expert };
                 let names = self.catalog.tensors(key)?;
+                let raw_types = self.catalog.raw_types(key)?;
                 let layout = self.catalog.layout(key)?;
                 let mut parts = Vec::with_capacity(names.len());
-                for (name, stored) in names.iter().zip(layout.parts()) {
-                    let Some((file, desc, range)) = place(&source.places, &source.stacks, name)
+                for ((name, stored), raw_type) in names.iter().zip(layout.parts()).zip(raw_types) {
+                    let Some(Located {
+                        file,
+                        desc,
+                        range,
+                        raw,
+                    }) = place(&source.places, &source.stacks, name)
                     else {
                         continue;
                     };
-                    if *desc != stored.desc || range.end - range.start != stored.range.len() as u64
+                    if *desc != stored.desc
+                        || range.end - range.start != stored.range.len() as u64
+                        || raw != raw_type.as_deref()
                     {
                         return Err(Error::Shape(format!(
-                            "{name} is {desc:?}, not {:?}",
+                            "{name} is {desc:?} of {raw:?}, not {:?} of {raw_type:?}",
                             stored.desc
                         )));
                     }

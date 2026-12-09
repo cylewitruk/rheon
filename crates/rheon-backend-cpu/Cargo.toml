@@ -11,6 +11,7 @@ attn = ["base", "dep:rheon-layers-attn"]
 base = ["dep:rheon-layers-base", "dep:rheon-sample"]
 embed = ["base", "dep:rheon-layers-embed"]
 ffn = ["base", "dep:rheon-layers-ffn"]
+quant-fp = ["base", "dep:rheon-quant-fp"]
 quant-mlx = ["base", "dep:rheon-quant-mlx"]
 moe = ["ffn", "dep:rheon-layers-moe"]
 residual = ["base", "dep:rheon-layers-residual"]
@@ -26,12 +27,14 @@ rheon-layers-ffn = { workspace = true, optional = true }
 rheon-layers-moe = { workspace = true, optional = true }
 rheon-layers-residual = { workspace = true, optional = true }
 rheon-layers-ssm = { workspace = true, optional = true }
+rheon-quant-fp = { workspace = true, optional = true }
 rheon-quant-mlx = { workspace = true, optional = true }
 rheon-sample = { workspace = true, optional = true }
 
 [dev-dependencies]
 half.workspace = true
 rheon-experts.workspace = true
+serde_json.workspace = true
 rheon-weights-safetensors.workspace = true
 
 [[test]]
@@ -81,6 +84,10 @@ required-features = ["residual"]
 [[test]]
 name = "load"
 required-features = ["quant-mlx"]
+
+[[test]]
+name = "blocks"
+required-features = ["quant-fp"]
 
 [[test]]
 name = "affine"

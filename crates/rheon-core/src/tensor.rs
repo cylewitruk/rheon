@@ -59,6 +59,18 @@ impl TensorDesc {
         }
     }
 
+    /// A tensor of `shape` whose values, of a type without a [`DType`], take `size` bytes each, as bytes: [`DType::U8`], its last
+    /// dimension times `size`. `None` if that overflows.
+    pub fn of_bytes(shape: &[usize], size: usize) -> Option<Self> {
+        let Some((&last, outer)) = shape.split_last() else {
+            return Some(Self::new(DType::U8, [size]));
+        };
+        Some(Self::new(
+            DType::U8,
+            [outer, &[last.checked_mul(size)?]].concat(),
+        ))
+    }
+
     /// Checks that storage of `len` bytes fits the tensor exactly.
     pub fn check_bytes(&self, len: usize) -> Result<()> {
         if self.checked_byte_len() == Some(len) {
@@ -182,6 +194,23 @@ pub trait TensorSource {
     /// The name that `name`, of a tensor or a matrix, is stored under, as a checkpoint's settings name it. By default, itself.
     fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
         Cow::Borrowed(name)
+    }
+
+    /// The tensor named `name`, typed as [`tensor`](Self::tensor) gives it, or else one of a type without a [`DType`], as its bytes
+    /// ([`TensorDesc::of_bytes`]); an empty one's values counted a byte each, as its bytes don't say.
+    fn any(&self, name: &str) -> Option<TensorView<'_>> {
+        self.tensor(name).or_else(|| {
+            let (_, shape, bytes) = self.raw(name)?;
+            let values = shape.iter().try_fold(1_usize, |n, &d| n.checked_mul(d))?;
+            let size = bytes.len().checked_div(values).unwrap_or(1);
+            TensorView::new(TensorDesc::of_bytes(shape, size)?, bytes).ok()
+        })
+    }
+
+    /// The tensor named `name` as [`any`](Self::any) gives it. Fails if there is none.
+    fn require_any(&self, name: &str) -> Result<TensorView<'_>> {
+        self.any(name)
+            .ok_or_else(|| Error::InvalidConfig(format!("no tensor named {name}")))
     }
 
     /// The tensor named `name`, if there is one of a type that has no [`DType`]: its type as stored, its shape and its bytes. By
