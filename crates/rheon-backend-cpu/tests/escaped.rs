@@ -7,7 +7,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use common::{TYPES, bits, buffer, empty, read, run, values};
 use half::bf16;
-use rheon_backend_cpu::Backend;
+use rheon_backend_cpu::{Backend, Stored as _};
 use rheon_core::{
     DType, Dense, DenseLayout, ExpertCatalog, HostMatrix as _, Layout as _, Picks, Priority,
     QuantFormat, RecordArithmetic, RouteRow, Routing, Set, TensorDesc, TensorSource, TensorView,
@@ -223,4 +223,30 @@ fn experts_run_from_escaped_records_as_from_plain_ones() {
         escaped < plain,
         "records of {escaped} against {plain} bytes"
     );
+}
+
+/// A record's escaped matrix is checked as its layout says: its parts' descriptors exactly, and its escape count.
+#[test]
+fn records_whose_parts_arent_their_layouts_are_refused() {
+    let mut source = Source::default();
+    source.plain("m", 2, 9);
+    let escapes = source.escaped("m", "e");
+    let layout = DenseLayout::Escaped { escapes };
+    let names = Dense::part_names(&layout, "e");
+    let parts: Vec<_> = names
+        .iter()
+        .map(|name| source.require(name).unwrap())
+        .collect();
+    assert!(layout.matrix([2, COLS], &parts).is_ok());
+    // Codes of another type, the same bytes.
+    let mut wrong = parts.clone();
+    let codes = &parts[1];
+    let words = TensorDesc::new(DType::U32, [2, codes.desc().shape[1] / 4]);
+    wrong[1] = TensorView::new(words, codes.bytes()).unwrap();
+    assert!(layout.matrix([2, COLS], &wrong).is_err());
+    // Another escape count than the layout's.
+    let other = DenseLayout::Escaped {
+        escapes: escapes + 1,
+    };
+    assert!(other.matrix([2, COLS], &parts).is_err());
 }

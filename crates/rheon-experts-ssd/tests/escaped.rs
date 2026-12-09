@@ -28,14 +28,14 @@ use rheon_experts_ssd::{
 use rheon_quant_mlx::{Affine, AffineEncoding, AffineLayout, AffineParams, Paletting};
 use rheon_weights_safetensors::{Checkpoint, Places, write};
 
-/// An unquantized `bf16` matrix of four rows and a quantized one of two, 128 inputs each.
+/// An unquantized `bf16` matrix of 64 rows, whole 16 KiB blocks, and a quantized one of two, 128 inputs each.
 struct Pair;
 
 impl Expert for Pair {
     type Params = ();
 
     fn shapes((): &()) -> Vec<[usize; 2]> {
-        vec![[4, 128], [2, 128]]
+        vec![[64, 128], [2, 128]]
     }
 
     fn activations((): &()) -> Activations {
@@ -62,7 +62,7 @@ fn format() -> Affine {
 /// Expert `e`'s unquantized matrix: `bf16` values of seven exponents, and an eighth, rare, `e + 1` times a row: the experts' matrices
 /// are of one shape and padded size, with different escape counts.
 fn dense(e: u8) -> (String, TensorDesc, Vec<u8>) {
-    let values: Vec<u8> = (0..4 * 128_u16)
+    let values: Vec<u8> = (0..64 * 128_u16)
         .flat_map(|i| {
             let exponent = if (3..4 + u16::from(e)).contains(&(i % 128)) {
                 40
@@ -74,7 +74,7 @@ fn dense(e: u8) -> (String, TensorDesc, Vec<u8>) {
         .collect();
     (
         format!("e{e}a.weight"),
-        TensorDesc::new(DType::BF16, [4, 128]),
+        TensorDesc::new(DType::BF16, [64, 128]),
         values,
     )
 }
@@ -198,7 +198,7 @@ fn an_escaped_copy_holds_each_record_as_the_encoding_gives_it_and_verifies() {
             .iter()
             .map(|m| m.layout)
             .collect();
-        let escapes = 4 * (usize::from(e) + 1);
+        let escapes = 64 * (usize::from(e) + 1);
         assert_matches!(
             layouts[..],
             [AffineLayout::Dense(DenseLayout::Escaped { escapes: n }), AffineLayout::Quantized { .. }] if n == escapes
@@ -212,7 +212,14 @@ fn an_escaped_copy_holds_each_record_as_the_encoding_gives_it_and_verifies() {
         .unwrap()
         .unwrap();
         assert_eq!(layout, *ours.layout(key(e)).unwrap());
-        assert!(want.len() < source_record.len());
+        // Padded to end on a block, as the plain matrix does: smaller payload, a record no larger.
+        assert!(want.len() <= source_record.len());
+        let escaped_matrix = &layout.matrices()[0];
+        let payload: usize = escaped_matrix.parts[..5]
+            .iter()
+            .map(|part| part.range.len())
+            .sum();
+        assert!(payload < 64 * 128 * 2);
         let held = checked.records[&key(e)];
         let mut got = vec![0; want.len()];
         File::open(dest.join(&places.files()[held.file]))
@@ -234,7 +241,7 @@ fn an_escaped_copy_holds_each_record_as_the_encoding_gives_it_and_verifies() {
         );
     }
 
-    // An independent reader.
+    // An independent reader: the same bytes.
     for shard in &manifest.shards {
         let bytes = fs::read(dest.join(&shard.name)).unwrap();
         let file = safetensors::SafeTensors::deserialize(&bytes).unwrap();
@@ -246,7 +253,12 @@ fn an_escaped_copy_holds_each_record_as_the_encoding_gives_it_and_verifies() {
             "escapes",
             "exponents",
         ] {
-            assert!(file.tensor(&format!("e0a.{part}")).is_ok(), "{part}");
+            let name = format!("e0a.{part}");
+            assert_eq!(
+                file.tensor(&name).unwrap().data(),
+                b.get(&name).unwrap().bytes(),
+                "{part}"
+            );
         }
     }
 
@@ -317,12 +329,20 @@ fn verify_finds_a_changed_code_count_start_fraction_escape_or_padding() {
         ("starts", 4),
         ("fractions", 9),
         ("escapes", 0),
-        ("exponents", 9),
+        ("exponents", 100),
     ] {
         let name = format!("copy-{part}");
         let (dest, _) = named(&dir, &source, &name, Some(escaped::ENCODING)).unwrap();
+        let held = Checkpoint::read(&dest)
+            .unwrap()
+            .get(&format!("e1a.{part}"))
+            .unwrap()
+            .bytes()
+            .len();
+        // Inside the tensor: the exponents' padding, for them.
+        assert!(at < held, "{part}: {at} of {held}");
         let (path, offset) = place(&dest, &format!("e1a.{part}"));
-        flip(&path, offset + at);
+        flip(&path, offset + u64::try_from(at).unwrap());
         assert_matches!(
             contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()),
             Err(_),
@@ -341,8 +361,8 @@ fn a_copy_with_nothing_to_escape_is_version_1() {
         .flat_map(|e| {
             let floats = (
                 format!("e{e}a.weight"),
-                TensorDesc::new(DType::F32, [4, 128]),
-                vec![e; 4 * 128 * 4],
+                TensorDesc::new(DType::F32, [64, 128]),
+                vec![e; 64 * 128 * 4],
             );
             std::iter::once(floats).chain(quantized(e))
         })
@@ -373,6 +393,7 @@ fn escaped_and_paletted_records_in_one_copy() {
         assert_eq!(record(&ours, &second, e), record(&ours, &first, e));
     }
     contiguous::verify(&second, &catalog(&source), &source, &Stacks::default()).unwrap();
+    contiguous::verify(&second, &catalog(&first), &first, &Stacks::default()).unwrap();
     let dest = dir.path().join("both");
     let mixed = contiguous::write_with(
         &catalog(&first),
@@ -436,6 +457,111 @@ fn the_reader_reads_escaped_records_by_parts() {
                 disks.read_into(key(e), part, at * 7, piece).unwrap();
             }
             assert_eq!(pieces, want, "{} in pieces", names[part]);
+        }
+    }
+}
+
+#[test]
+fn an_escaped_copy_of_some_experts_with_checksums_verifies() {
+    let dir = TempDir::new("escaped-some");
+    let source = checkpoint(&dir);
+    for checksums in [false, true] {
+        let writing = Writing {
+            experts: Some(vec![key(2), key(0)]),
+            checksums,
+            encoding: Some(escaped::ENCODING.into()),
+            ..Writing::default()
+        };
+        let dest = dir.path().join(format!("copy-{checksums}"));
+        contiguous::write(
+            &catalog(&source),
+            &source,
+            &Stacks::default(),
+            &dest,
+            &writing,
+        )
+        .unwrap();
+        let manifest =
+            contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+        assert_eq!(
+            (manifest.experts.as_slice(), manifest.checksummed()),
+            ([[0, 0], [0, 2]].as_slice(), checksums)
+        );
+    }
+}
+
+#[test]
+fn an_escaped_migration_with_weights_is_a_model_folder() {
+    let dir = TempDir::new("escaped-model");
+    let source = checkpoint(&dir);
+    let writing = Writing {
+        weights: true,
+        encoding: Some(escaped::ENCODING.into()),
+        ..Writing::default()
+    };
+    let dest = dir.path().join("model");
+    contiguous::write(
+        &catalog(&source),
+        &source,
+        &Stacks::default(),
+        &dest,
+        &writing,
+    )
+    .unwrap();
+    contiguous::verify_model_with(
+        &dest,
+        &catalog(&source),
+        &source,
+        &Stacks::default(),
+        &AffineEncoding::Escaped,
+    )
+    .unwrap();
+    contiguous::check(&dest, &catalog(&dest)).unwrap();
+}
+
+/// A manifest naming an encoding this binary doesn't know parses, and is refused where it resolves.
+#[test]
+fn a_manifest_of_an_unknown_encoding_is_refused_where_it_resolves() {
+    let dir = TempDir::new("escaped-unknown-manifest");
+    let source = checkpoint(&dir);
+    let (dest, _) = named(&dir, &source, "copy", Some(escaped::ENCODING)).unwrap();
+    let path = dest.join(contiguous::MANIFEST);
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    json["encodings"] = serde_json::json!(["escaped-later"]);
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+    assert!(contiguous::manifest(&dest).is_ok());
+    assert!(contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).is_err());
+    assert!(contiguous::check(&dest, &catalog(&dest)).is_err());
+}
+
+/// Whole parts of escaped, plain and quantized matrices, aligned in file and memory, are read as asked; where the host reads whole
+/// blocks, a record's first part, starting the record on a block and whole 4 KiB, is read straight into place.
+#[test]
+fn escaped_parts_are_read_straight_where_aligned() {
+    let dir = TempDir::new("escaped-straight");
+    let source = checkpoint(&dir);
+    let (dest, _) = named(&dir, &source, "copy", Some(escaped::ENCODING)).unwrap();
+    let (plain, _) = named(&dir, &source, "plain", None).unwrap();
+    for folder in [&dest, &plain] {
+        let ours = catalog(folder);
+        let disks = Disks::new(Arc::clone(&ours))
+            .with(Safetensors::open(folder).unwrap())
+            .unwrap();
+        let held = Checkpoint::read(folder).unwrap();
+        let names = ours.tensors(key(1)).unwrap();
+        let mut asked = 0;
+        for (part, range) in disks.parts(key(1)).unwrap().iter().enumerate() {
+            let mut memory = vec![0; range.len() + 4096];
+            let start = memory.as_ptr().addr().next_multiple_of(4096) - memory.as_ptr().addr();
+            let place = &mut memory[start..start + range.len()];
+            disks.read_into(key(1), part, 0, place).unwrap();
+            assert_eq!(*place, *held.get(&names[part]).unwrap().bytes());
+            asked += range.len();
+        }
+        let reads = disks.reads();
+        assert_eq!(reads.asked, u64::try_from(asked).unwrap());
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            assert!(reads.straight >= 1, "{folder:?}: {reads:?}");
         }
     }
 }

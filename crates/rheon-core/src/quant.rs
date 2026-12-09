@@ -331,7 +331,7 @@ impl HostMatrix for DenseTensors<'_> {
     fn shape(&self) -> [usize; 2] {
         match self {
             Self::Plain(matrix) => matrix.shape(),
-            Self::Escaped(matrix) => matrix.shape,
+            Self::Escaped(matrix) => matrix.shape(),
         }
     }
 
@@ -438,6 +438,11 @@ impl<'a> EscapedMatrix<'a> {
     /// Its six tensors, in order.
     pub const fn parts(&self) -> &[TensorView<'a>; 6] {
         &self.parts
+    }
+
+    /// Rows (outputs) and columns (inputs).
+    pub const fn shape(&self) -> [usize; 2] {
+        self.shape
     }
 
     /// Its values, as `bf16` bytes. Fails unless its counts agree with its codes.

@@ -3,9 +3,9 @@
 use std::{ops::Range, sync::Arc};
 
 use rheon_core::{
-    BlockEncoding, CacheRows, DType, Dense, DenseLayout, DenseTensors, Error, HostMatrix as _,
-    Layout, QuantFormat, Result, TensorDesc, TensorView, WeightArithmetic,
-    backend::DeviceBuffer as _, escaped,
+    BlockEncoding, CacheRows, DType, Dense, DenseLayout, DenseTensors, Error, EscapedMatrix,
+    HostMatrix as _, Layout, QuantFormat, Result, TensorDesc, TensorView, WeightArithmetic,
+    backend::DeviceBuffer as _,
 };
 use rheon_layers_base::{
     Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, DecideTokens,
@@ -642,14 +642,18 @@ impl Stored for DenseLayout {
     fn matrix(&self, shape: [usize; 2], parts: &[TensorView<'_>]) -> Result<Matrix> {
         match (self, parts) {
             (Self::Plain(_), [weight]) => Matrix::dense(weight.to_f32s()?, shape),
-            (Self::Escaped { escapes }, parts)
-                if parts.len() == 6 && parts[4].desc().numel() == *escapes =>
-            {
-                let parts: Vec<_> = parts.iter().map(TensorView::bytes).collect();
-                let parts: [&[u8]; 6] = parts
+            (Self::Escaped { escapes }, parts) => {
+                let parts: [TensorView<'_>; 6] = parts
+                    .to_vec()
                     .try_into()
                     .map_err(|_| Error::Shape("an escaped matrix is six tensors".into()))?;
-                let values = escaped::decode(parts, shape, true)?;
+                let matrix = EscapedMatrix::new(parts)?;
+                if matrix.parts()[4].desc().numel() != *escapes || matrix.shape() != shape {
+                    return Err(Error::Shape(format!(
+                        "parts that aren't a {shape:?} matrix of layout {self:?}"
+                    )));
+                }
+                let values = matrix.decode()?;
                 let values = TensorView::new(TensorDesc::new(DType::BF16, shape), &values)?;
                 Matrix::dense(values.to_f32s()?, shape)
             }

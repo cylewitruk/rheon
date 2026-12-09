@@ -48,7 +48,7 @@ pub fn holds(rows: usize, cols: usize, escapes: usize) -> bool {
 fn lengths(rows: usize, cols: usize, escapes: usize) -> Option<[usize; 5]> {
     let fits = |n: usize| u32::try_from(n).is_ok();
     let values = rows.checked_mul(cols)?;
-    if !cols.is_multiple_of(BLOCK) || !fits(values) || !fits(cols) || !fits(escapes) {
+    if !cols.is_multiple_of(BLOCK) || ![values, rows, cols, escapes].into_iter().all(fits) {
         return None;
     }
     // A matrix of fewer than 2^32 values: none of these overflow.
@@ -433,5 +433,6 @@ mod tests {
         let wide = parts(1, 1 << 31, 0).unwrap();
         assert_eq!(wide[1].byte_len(), 3 << 28);
         assert!(parts(0, BLOCK << 40, 0).is_err());
+        assert!(parts(1 << 62, 0, 0).is_err());
     }
 }
