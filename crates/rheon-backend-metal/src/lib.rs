@@ -37,6 +37,8 @@ mod dispatch;
 mod elementwise;
 #[cfg(feature = "embed")]
 mod embed;
+#[cfg(feature = "base")]
+mod escaped;
 #[cfg(feature = "ffn")]
 mod ffn;
 #[cfg(feature = "residual")]
