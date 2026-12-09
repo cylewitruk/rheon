@@ -6,7 +6,7 @@ mod common;
 use common::{Case, NAMED_TYPES, bits, close, empty, read, run};
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{DType, Dense, DenseMatrix, Profile, TensorDesc, TensorView};
-use rheon_layers_attn::{Frequencies, Rotate as _, RotateParams, Scaling, Span};
+use rheon_layers_attn::{Channels, Frequencies, Pairs, Rotate as _, RotateParams, Scaling, Span};
 use rheon_layers_base::Linear;
 use rheon_layers_ssm::{
     DeltaState, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights, OutputGate,
@@ -238,6 +238,8 @@ fn partial_rotation_follows_its_authors_code() {
         dim: 16,
         rotated: 4,
         stride: 1,
+        channels: Channels::First,
+        pairs: Pairs::Halves,
     };
     let frequencies = Frequencies {
         dim: 4,

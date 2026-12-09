@@ -1,7 +1,7 @@
 //! What a rank asks another for: some of a layer's experts, on some rows.
 //!
-//! A request is the layer, the rows, how each matrix's products are calculated, each pick's row and expert in expert order, then the
-//! rows' values, from a 16-byte boundary. Its reply is each pick's output row, in the request's order.
+//! A request is the layer, the rows, how each matrix's products are calculated, each pick's row, expert and weight in expert order,
+//! then the rows' values, from a 16-byte boundary. Its reply is each pick's output row, in the request's order.
 
 use std::{
     thread,
@@ -16,8 +16,8 @@ use rheon_layers_moe::{ExpertRows, request};
 
 /// Bytes before the choices: the layer, the rows, the picks, and how many choices of arithmetic follow.
 const HEAD: usize = 12;
-/// Bytes of a pick: its row and its expert.
-const PICK: usize = 6;
+/// Bytes of a pick: its row, its expert and its weight's bits.
+const PICK: usize = 10;
 
 /// A request, as [`pack`] wrote it.
 #[derive(Debug)]
@@ -56,17 +56,10 @@ fn offsets(choices: usize, picks: usize) -> Option<(usize, usize)> {
     Some((listed, end.checked_next_multiple_of(16)?))
 }
 
-/// A request for `picks` (each a pick of a route of `rows` rows, and its expert, in expert order) of `layer`'s experts, on the rows
-/// `x`.
-pub fn pack(
-    layer: u16,
-    arithmetic: &RecordArithmetic,
-    rows: usize,
-    picks: &[(PickId, u16)],
-    x: &[u8],
-) -> Option<Vec<u8>> {
-    let mut bytes = vec![0; packed_len(arithmetic, picks.len(), x.len())?];
-    pack_into(&mut bytes, layer, arithmetic, rows, picks, x)?;
+/// A request for `picks` (each a pick of a route, its expert and its weight, in expert order) of `layer`'s experts, on the rows `x`.
+pub fn pack(layer: u16, arithmetic: &RecordArithmetic, picks: &Picks, x: &[u8]) -> Option<Vec<u8>> {
+    let mut bytes = vec![0; packed_len(arithmetic, picks.picks.len(), x.len())?];
+    pack_into(&mut bytes, layer, arithmetic, picks, x)?;
     Some(bytes)
 }
 
@@ -81,10 +74,12 @@ pub fn pack_into(
     bytes: &mut [u8],
     layer: u16,
     arithmetic: &RecordArithmetic,
-    rows: usize,
-    picks: &[(PickId, u16)],
+    picks: &Picks,
     x: &[u8],
 ) -> Option<()> {
+    picks.check_weights().ok()?;
+    let (rows, weights) = (picks.rows, &picks.weights);
+    let picks = &picks.picks;
     let choices = arithmetic.choices();
     let (listed, at) = offsets(choices.len(), picks.len())?;
     if bytes.len() != at.checked_add(x.len())? {
@@ -99,9 +94,11 @@ pub fn pack_into(
         *to = code(*choice);
     }
     let (chunks, _) = bytes[listed..].as_chunks_mut::<PICK>();
-    for (to, (pick, expert)) in chunks.iter_mut().zip(picks) {
+    for (at, (to, (pick, expert))) in chunks.iter_mut().zip(picks).enumerate() {
+        let weight = weights.get(at).copied().unwrap_or(1.0);
         to[..4].copy_from_slice(&u32::try_from(pick.row).ok()?.to_le_bytes());
-        to[4..].copy_from_slice(&expert.to_le_bytes());
+        to[4..6].copy_from_slice(&expert.to_le_bytes());
+        to[6..].copy_from_slice(&weight.to_bits().to_le_bytes());
     }
     bytes[at..].copy_from_slice(x);
     Some(())
@@ -125,16 +122,19 @@ pub fn unpack(bytes: &[u8]) -> Option<Asked<'_>> {
         .as_chunks::<PICK>();
     let picks = chunks.iter().enumerate().map(|(position, pick)| {
         let row = usize::try_from(u32::from_le_bytes(pick[..4].try_into().ok()?)).ok()?;
-        let expert = u16::from_le_bytes(pick[4..].try_into().ok()?);
+        let expert = u16::from_le_bytes(pick[4..6].try_into().ok()?);
+        let weight = f32::from_bits(u32::from_le_bytes(pick[6..].try_into().ok()?));
         // A pick's place in its row means nothing here: they only have to differ.
-        Some((PickId { row, position }, expert))
+        Some(((PickId { row, position }, expert), weight))
     });
+    let (picks, weights) = picks.collect::<Option<(Vec<_>, Vec<_>)>>()?;
     Some(Asked {
         layer,
         arithmetic: RecordArithmetic::from(arithmetic),
         picks: Picks {
             rows,
-            picks: picks.collect::<Option<_>>()?,
+            picks,
+            weights,
         },
         x: bytes.get(at..)?,
     })
@@ -214,9 +214,13 @@ mod tests {
         choices[299] = WeightArithmetic::Fused;
         let arithmetic = RecordArithmetic::from(choices);
         let pick = |row, position| PickId { row, position };
-        let picks = [(pick(0, 1), 2), (pick(1, 0), 2), (pick(1, 3), 7)];
+        let picks = Picks {
+            rows: 2,
+            picks: vec![(pick(0, 1), 2), (pick(1, 0), 2), (pick(1, 3), 7)],
+            weights: vec![0.25, -1.5, f32::MIN_POSITIVE],
+        };
         let x: Vec<u8> = (0..24).collect();
-        let bytes = pack(5, &arithmetic, 2, &picks, &x).unwrap();
+        let bytes = pack(5, &arithmetic, &picks, &x).unwrap();
         let asked = unpack(&bytes).unwrap();
         assert_eq!(
             (asked.layer, &asked.arithmetic, asked.x),
@@ -225,6 +229,15 @@ mod tests {
         assert_eq!(asked.picks.rows, 2);
         let read: Vec<_> = asked.picks.picks.iter().map(|(p, e)| (*e, p.row)).collect();
         assert_eq!(read, [(2, 0), (2, 1), (7, 1)]);
+        let weights: Vec<u32> = asked.picks.weights.iter().map(|w| w.to_bits()).collect();
+        assert_eq!(
+            weights,
+            picks
+                .weights
+                .iter()
+                .map(|w| w.to_bits())
+                .collect::<Vec<_>>()
+        );
         assert!(unpack(&bytes[..12]).is_none());
     }
 }

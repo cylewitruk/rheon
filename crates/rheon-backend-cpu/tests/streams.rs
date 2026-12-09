@@ -52,7 +52,7 @@ fn a_sublayer_reads_and_writes_the_streams_as_the_authors_do() {
     let mut next = empty(&PARAMS.streams(rows));
     let y = buffer(T, &f("layer.y"));
     let inject = run(|b, batch| {
-        let mix = Residual::<GatedStreams>::enter(b, batch, &PARAMS, &layer, &x, &mut input)?;
+        let mix = Residual::<GatedStreams>::enter(b, batch, &PARAMS, &layer, &x, None, &mut input)?;
         Residual::<GatedStreams>::exit(b, batch, &PARAMS, &x, &y, &mix, &mut next)?;
         let Mix::Buffers(mut mix) = mix else {
             unreachable!("a gated mix")
@@ -71,7 +71,7 @@ fn the_last_mixer_gives_the_rows_the_head_reads() {
     let x = buffer(T, &f("layer.x"));
     let rows = f("layer.x").len() / (PARAMS.streams * PARAMS.hidden);
     let mut out = empty(&PARAMS.rows(rows));
-    run(|b, batch| Residual::<GatedStreams>::merge(b, batch, &PARAMS, &last, &x, &mut out));
+    run(|b, batch| Residual::<GatedStreams>::merge(b, batch, &PARAMS, &last, &x, None, &mut out));
     assert_eq!(bits(&read(T, &out)), bits(&f("last.out")));
 }
 
@@ -85,10 +85,10 @@ fn a_mixer_injects_in_a_sublayer_and_not_before_the_head() {
     let queue = rheon_core::Backend::new_queue(&backend).unwrap();
     let mut batch = rheon_core::Queue::batch(&queue);
     let refused =
-        Residual::<GatedStreams>::enter(&backend, &mut batch, &PARAMS, &last, &x, &mut out);
+        Residual::<GatedStreams>::enter(&backend, &mut batch, &PARAMS, &last, &x, None, &mut out);
     assert_matches!(refused.err(), Some(Error::Shape(_)));
     let refused =
-        Residual::<GatedStreams>::merge(&backend, &mut batch, &PARAMS, &layer, &x, &mut out);
+        Residual::<GatedStreams>::merge(&backend, &mut batch, &PARAMS, &layer, &x, None, &mut out);
     assert_matches!(refused, Err(Error::Shape(_)));
 }
 
@@ -119,9 +119,10 @@ fn a_row_is_the_same_whatever_rows_are_beside_it() {
             empty(&PARAMS.rows(n)),
         );
         let inject = run(|b, batch| {
-            let mix = Residual::<GatedStreams>::enter(b, batch, &PARAMS, &layer, &x, &mut input)?;
+            let mix =
+                Residual::<GatedStreams>::enter(b, batch, &PARAMS, &layer, &x, None, &mut input)?;
             Residual::<GatedStreams>::exit(b, batch, &PARAMS, &x, &y, &mix, &mut next)?;
-            Residual::<GatedStreams>::merge(b, batch, &PARAMS, &last, &x, &mut out)?;
+            Residual::<GatedStreams>::merge(b, batch, &PARAMS, &last, &x, None, &mut out)?;
             let Mix::Buffers(mut mix) = mix else {
                 unreachable!("a gated mix")
             };

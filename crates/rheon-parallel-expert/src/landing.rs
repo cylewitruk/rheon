@@ -4,7 +4,7 @@
 use std::{ops::Range, time::Instant};
 
 use rheon_core::{Activations, Backend, Frozen, Landed, PickId, Pins, Result, Routing};
-use rheon_layers_moe::{MoeCombinePlaced, PickRows};
+use rheon_layers_moe::{MoeCombinePlaced, PickRows, Sum};
 use rheon_transport::{Lands, Lengths, Requests, Serves, ServesInPlace};
 
 /// Nothing: what [`Copied`] never has.
@@ -54,6 +54,7 @@ pub trait Exchange<B: Backend, L: Requests>: Send + Sync + 'static {
         parts: &[PickRows<'_, B>],
         picks: &[PickId],
         landed: &Self::Landed,
+        sum: Sum<'_, B>,
         out: &mut B::Buffer,
     ) -> Result<()>;
 }
@@ -89,6 +90,7 @@ impl<B: Backend, L: Requests> Exchange<B, L> for Copied {
         _: &[PickRows<'_, B>],
         _: &[PickId],
         landed: &Never,
+        _: Sum<'_, B>,
         _: &mut B::Buffer,
     ) -> Result<()> {
         match *landed {}
@@ -126,9 +128,10 @@ impl<B: MoeCombinePlaced, L: Lands<B>> Exchange<B, L> for Landing {
         parts: &[PickRows<'_, B>],
         picks: &[PickId],
         landed: &Self::Landed,
+        sum: Sum<'_, B>,
         out: &mut B::Buffer,
     ) -> Result<()> {
-        backend.moe_combine_placed(batch, activations, route, parts, picks, landed, out)
+        backend.moe_combine_placed(batch, activations, route, parts, picks, landed, sum, out)
     }
 }
 

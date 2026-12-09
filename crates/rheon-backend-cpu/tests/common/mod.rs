@@ -149,6 +149,13 @@ pub fn fixture(file: &str, name: &str) -> Vec<f32> {
     file.require(name).unwrap().to_f32s().unwrap()
 }
 
+/// The distance between `a` and `b` in steps of `bf16` at the larger's size.
+pub fn bf16_steps(a: f32, b: f32) -> f32 {
+    let size = a.abs().max(b.abs()).max(f32::MIN_POSITIVE);
+    let step = bf16::from_f32(size).to_f32() * 2_f32.powi(-7);
+    (a - b).abs() / step
+}
+
 /// Whether `got` is within `tolerance` of `want`, relative to the larger of its size and one; or `want` itself, if it isn't finite.
 pub fn within(got: f32, want: f32, tolerance: f32) -> bool {
     if !want.is_finite() {

@@ -301,7 +301,7 @@ above a number, moves from `arch-qwen4` to `rheon-layers-embed`. Three families:
 ## Where it stands
 
 Step 1 is built. The generator (`rheon-quant-fp/tests/fixtures/generate.py`) runs the authors' `model.py` and `convert.py` at the
-revision above with `kernels.py` in place of their kernels; the attention and balancing replacements are first used in step 4.
+revision above with `kernels.py` in place of their kernels; the attention and balancing replacements are first used in step 2.
 
 - **Core:** `BlockEncoding`, `Minifloat` and `ScaleRule` (`rheon_core::blocks`): rounding a row, packing it with its scales,
   unpacking it, and splitting it into stored elements and scales. A tensor of a type without a `DType` is read as its bytes
@@ -326,6 +326,35 @@ revision above with `kernels.py` in place of their kernels; the attention and ba
 - **Found:** the authors' conversion of FP4 experts to FP8 (`convert.py`) is exact for every code where each scale of a 32 × 32 block
   is at least 2^-14 of the block's largest and that largest at least 2^-121, and its table of E2M1 values writes code 8, −0, as +0. The fixture's scales are within 2^6 of
   each other in a block.
+
+Step 2 is built, on the CPU; until step 7, Metal and CUDA refuse the new options their kernels don't compute (a YaRN table made on
+the host rotates there as any other). A second generator
+(`rheon-backend-cpu/tests/fixtures/generate_deepseek.py`) runs the same reference for each piece but tables with scales, whose rows
+step 1's generator records. Rotation, pooling and
+hyper-connections have a calibration draw that sets the bound and a check draw that it is held to; the head's logits are held to an
+analytic bound.
+
+- **Rotation:** `RotateParams` takes the rotated channels first or last and pairs as halves or adjacent; `Scaling::Yarn`;
+  `Unrotate` turns rows back.
+- **Attention:** `AttendPicked` reads several sources of picked rows, each by its own picks, in one softmax with the sink.
+- **Compression and picks:** `PoolGated` (a gated softmax over a block of rows, with an offset), `PickBest` (the best `k` of the
+  eligible places, ascending, then unpicked) and `RowBlockMax` (`-∞` past the row, NaN kept).
+- **Arithmetic values:** `HyperArithmetic` (`pre` from the previous sublayer, mixes from raw streams, norms and write-back rounded
+  once, the head's rows by `pre`), carried in a third mix buffer; `SwigluArithmetic` (rounding once, the pick's weight on the
+  activation), with each pick's weight in `Picks` and on the wire to an owning peer; `Sum::Added`, routed outputs and a shared one
+  summed in `f32` and rounded once; `TableParams.logits` and `Linear::matmul_wide`, scores in `f32`. Refused: steps of experts
+  (`ByParts`) of other than the default arithmetic, statistics of scores wider than the head's rows, and, until steps 3 and 4 plan
+  it, a shared expert beside experts that weigh their picks.
+- **Tokens:** `NGramHash` pads with `fill` and stops at `stop`, if any; `NGramIds` maps tokens first; `prime_sizes`, the search for
+  tables' sizes, moved from `arch-qwen4`.
+- **Tables:** `ScaledRows` gives rows of values times their block scales, in `bf16`, from two planes of any `TableRows`.
+- **Shown, against the reference:** rotation forward and back, pooling, the hyper-connection's rows of `T`, the first sublayer's
+  input, routed experts of unequal weights with the shared one, n-gram ids over a prompt and a decoded token, table rows from disk,
+  and the tables' sizes, all to the bit; YaRN frequencies within one `f32` step; `pre` within 4 `f32` steps; logits within the bound
+  of `f32` sums, two tied in `bf16` kept apart. Each choice made the other way misses: YaRN's ramp, the other pairing, values and
+  gates rounded to `bf16` before pooling, normed mixes, the input by its own `pre`, rounding twice, the mean merge, weights on
+  outputs, and stopping at the pad. `PickBest` with none eligible, fewer
+  than `k`, and a partly visible newest block. Experts that weigh their picks give one rank's rows over two, through the real pass.
 
 ## Design documents
 

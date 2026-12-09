@@ -2,8 +2,8 @@
 
 use rheon_core::{Backend, Completion as _, DType, Queue as _, ReadBack, ir::Mix};
 use rheon_layers_residual::{
-    HyperConnections, HyperParams, HyperWeights, NormRounding, Plain, PlainParams, PlainWeights,
-    Residual, Streams as _,
+    HyperArithmetic, HyperConnections, HyperParams, HyperWeights, NormRounding, Plain, PlainParams,
+    PlainWeights, Residual, Streams as _,
 };
 use values::{function_limit, pattern, same};
 
@@ -29,6 +29,7 @@ fn hyper(dtype: DType, rounds: usize) -> HyperParams {
         norm_eps: 1e-6,
         mix_eps: 1e-6,
         rounds,
+        arithmetic: HyperArithmetic::DEFAULT,
     }
 }
 
@@ -75,6 +76,7 @@ fn hyper_layer<B: Residuals>(backend: &B, p: &HyperParams, rows: usize) -> Vec<V
             p,
             &w,
             &before[layer],
+            None,
             &mut input,
         )
         .unwrap();
@@ -93,8 +95,16 @@ fn hyper_layer<B: Residuals>(backend: &B, p: &HyperParams, rows: usize) -> Vec<V
         };
         kept.push((input, mix));
     }
-    Residual::<HyperConnections>::merge(backend, &mut batch, p, &w.norm, &all[2], &mut merged)
-        .unwrap();
+    Residual::<HyperConnections>::merge(
+        backend,
+        &mut batch,
+        p,
+        &w.norm,
+        &all[2],
+        None,
+        &mut merged,
+    )
+    .unwrap();
     queue.commit(batch).wait_host().unwrap();
     let mut out = Vec::new();
     for ((input, mix), streams) in kept.iter().zip(&all[1..]) {
@@ -166,12 +176,13 @@ fn plain_layer<B: Residuals>(backend: &B, p: &PlainParams, rows: usize) -> [Vec<
     let queue = backend.new_queue().unwrap();
     let mut batch = queue.batch();
     Residual::<Plain>::start(backend, &mut batch, p, &x, &mut streams).unwrap();
-    let mix = Residual::<Plain>::enter(backend, &mut batch, p, &w, &streams, &mut input).unwrap();
+    let mix =
+        Residual::<Plain>::enter(backend, &mut batch, p, &w, &streams, None, &mut input).unwrap();
     let Mix::Unit = mix else {
         panic!("a plain residual keeps no mix")
     };
     Residual::<Plain>::exit(backend, &mut batch, p, &streams, &output, &mix, &mut next).unwrap();
-    Residual::<Plain>::merge(backend, &mut batch, p, &w.norm, &next, &mut merged).unwrap();
+    Residual::<Plain>::merge(backend, &mut batch, p, &w.norm, &next, None, &mut merged).unwrap();
     queue.commit(batch).wait_host().unwrap();
     [&input, &next, &merged].map(|b| read(backend, b))
 }
@@ -215,9 +226,10 @@ fn a_step_is_an_exit_then_an_enter() {
         let queue = cuda.new_queue().unwrap();
         let mut batch = queue.batch();
         Residual::<HyperConnections>::start(&cuda, &mut batch, &p, &x, &mut streams).unwrap();
-        let mix =
-            Residual::<HyperConnections>::enter(&cuda, &mut batch, &p, &w, &streams, &mut input)
-                .unwrap();
+        let mix = Residual::<HyperConnections>::enter(
+            &cuda, &mut batch, &p, &w, &streams, None, &mut input,
+        )
+        .unwrap();
         if fused {
             Residual::<HyperConnections>::step(
                 &cuda, &mut batch, &p, &w, &streams, &output, &mix, &mut next, &mut again,
@@ -228,7 +240,7 @@ fn a_step_is_an_exit_then_an_enter() {
                 &cuda, &mut batch, &p, &streams, &output, &mix, &mut next,
             )
             .unwrap();
-            Residual::<HyperConnections>::enter(&cuda, &mut batch, &p, &w, &next, &mut again)
+            Residual::<HyperConnections>::enter(&cuda, &mut batch, &p, &w, &next, None, &mut again)
                 .unwrap();
         }
         queue.commit(batch).wait_host().unwrap();

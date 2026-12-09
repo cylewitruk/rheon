@@ -124,7 +124,8 @@ fn ngrams() -> NGramsParams {
             multipliers: vec![3, 1_000_003, 12_345_679],
             sizes: vec![7, 11, 13, 17],
             offsets: vec![0, 7, 18, 31],
-            end: END,
+            fill: END,
+            stop: Some(END),
         },
         dtype: T,
         streams: 1,
@@ -225,6 +226,7 @@ fn loaded(from_host: bool) -> Loaded<Lexical, Backend> {
             TableParams {
                 dtype: T,
                 vocab: VOCAB,
+                logits: None,
             },
             TableWeights {
                 head: Arc::clone(&embedding),

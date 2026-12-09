@@ -5,8 +5,9 @@ use std::{
 };
 
 use rheon_core::{
-    Activations, Architecture, Backend, DType, DeviceBuffer as _, Draft, Drive, Error,
-    ExpertCatalog, ParamUse, Queue, ReadBack, RecordArithmetic, Result, Scoring, TensorDesc,
+    Activations, Architecture, Backend, DType, DeviceBuffer as _, Draft, Drive, Error, Expert as _,
+    ExpertCatalog, Experts, ParamUse, Queue, ReadBack, RecordArithmetic, Result, Scoring,
+    TensorDesc,
     ir::{
         Bindings, Block, Bound, Effect, Lane, PlanCtx, Scored, Stage, StateUse, StepPlan,
         StepShape, Training, ValueId, ValueKind,
@@ -418,7 +419,10 @@ where
                 )));
             }
             match &part.work {
-                Work::Experts(layer, _) => experts.check(*layer, rows)?,
+                Work::Experts(layer, shared) => {
+                    experts.check(*layer, rows)?;
+                    check_shared(experts.catalog(), *layer, shared.is_some())?;
+                }
                 Work::Mixer((used, params, weights)) => {
                     M::Mixer::check(params, weights, state(used)?, used.effect)?;
                 }
@@ -872,7 +876,7 @@ where
                 let weights = self.joins(sublayer)?;
                 let mut entered = b.alloc(&row)?;
                 let streams = cx.values.buffer(input[0])?;
-                let mix = b.enter(cx.batch, shortcut, weights, streams, &mut entered)?;
+                let mix = b.enter(cx.batch, shortcut, weights, streams, None, &mut entered)?;
                 cx.values.bind(output[0], Bound::Buffer(entered))?;
                 cx.values.bind(output[1], Bound::Mix(mix))
             }
@@ -947,7 +951,7 @@ where
                     (1, Some(draft)) => &draft.last,
                     _ => return Err(Error::Unsupported(stage.block.name())),
                 };
-                b.merge(cx.batch, shortcut, last, streams, &mut merged)?;
+                b.merge(cx.batch, shortcut, last, streams, None, &mut merged)?;
                 cx.values.bind(output[0], Bound::Buffer(merged))
             }
             _ => Err(Error::Unsupported(stage.block.name())),
@@ -1554,6 +1558,24 @@ fn push<B: Backend, const N: usize>(
     let outputs: Vec<_> = kinds.into_iter().map(|kind| plan.value(kind)).collect();
     plan.push_stateful(block, Lane::Gpu, inputs, outputs.as_slice(), states);
     outputs.try_into().expect("the block's outputs")
+}
+
+/// Fails if layer `layer`'s experts in `catalog` weigh their own picks and `shared` beside them: their sum takes the shared output
+/// before it rounds, which a step doesn't plan.
+fn check_shared<X: Experts>(
+    catalog: Option<&ExpertCatalog<X>>,
+    layer: u16,
+    shared: bool,
+) -> Result<()> {
+    let Some(catalog) = catalog.filter(|_| shared) else {
+        return Ok(());
+    };
+    if X::Kind::weighs(catalog.layer(layer)?.params()) {
+        return Err(Error::Unsupported(
+            "a shared expert beside experts that weigh their own picks",
+        ));
+    }
+    Ok(())
 }
 
 /// The weights a decoder's routed experts run with, at every step: as stored.

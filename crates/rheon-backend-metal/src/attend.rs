@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use rheon_core::{CacheRows, DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers_attn::{
-    Attend, AttendParams, AttendPicked, Combining, KeyedRows, ScoreStep, Sources, check_attend,
-    check_attend_picked,
+    Attend, AttendParams, AttendPicked, Combining, KeyedRows, PickedSource, ScoreStep, Sources,
+    check_attend, check_attend_picked,
 };
 
 use crate::{
@@ -323,12 +323,23 @@ impl AttendPicked for Backend {
         params: &AttendParams,
         combining: &Combining<'_, Self>,
         queries: &Buffer,
-        sequences: &[KeyedRows<'_, Self>],
-        (picks, width): (&Buffer, usize),
+        sources: &[PickedSource<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
         let scalar = Scalar::new(params.dtype)?;
-        let rows = check_attend_picked(params, combining, queries, sequences, (picks, width), out)?;
+        let rows = check_attend_picked(params, combining, queries, sources, out)?;
+        let [
+            PickedSource {
+                sequences,
+                picks: (picks, width),
+            },
+        ] = sources
+        else {
+            return Err(Error::Unsupported(
+                "a read of more than one source by picks",
+            ));
+        };
+        let (sequences, width) = (*sequences, *width);
         TensorDesc::new(DType::U32, [rows, width]).check_bytes(picks.byte_len())?;
         let reads = vec![read(0, width)?; rows];
         let reading = Reading {

@@ -4,6 +4,9 @@
 #[cfg(feature = "base")]
 use rheon_layers_base::Unary;
 
+#[cfg(feature = "ffn")]
+use rheon_layers_ffn::SwigluRounding;
+
 use crate::element::Element;
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -39,6 +42,15 @@ pub fn rms_norm(t: Element, x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
         .collect()
 }
 
+/// `T(x · inverse RMS · weight)`, rounded once.
+pub fn rms_norm_once(t: Element, x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
+    let inverse = inverse_rms(x, eps);
+    x.iter()
+        .zip(weight)
+        .map(|(x, w)| t.round(x * inverse * w))
+        .collect()
+}
+
 /// [`rheon_layers_base::softmax`] of a copy.
 #[cfg(feature = "base")]
 pub fn softmax(x: &[f32]) -> Vec<f32> {
@@ -57,13 +69,25 @@ pub fn maximum(x: f32, y: f32) -> f32 {
     if x.is_nan() || x > y { x } else { y }
 }
 
-/// SwiGLU's activation, `T(T(silu(gate)) × up)`, with the inputs clamped to a limit in `T`.
-pub fn swiglu(t: Element, gate: f32, up: f32, clamp: Option<f32>) -> f32 {
+/// SwiGLU's activation with the inputs clamped to a limit in `T`, rounded as `rounding` says, times a pick's `weight` in `f32` before
+/// its last rounding.
+#[cfg(feature = "ffn")]
+pub fn swiglu(
+    t: Element,
+    gate: f32,
+    up: f32,
+    clamp: Option<f32>,
+    rounding: SwigluRounding,
+    weight: f32,
+) -> f32 {
     let (gate, up) = match clamp.map(|limit| t.round(limit)) {
         Some(limit) => (minimum(gate, limit), minimum(maximum(up, -limit), limit)),
         None => (gate, up),
     };
-    t.round(t.round(silu(gate)) * up)
+    match rounding {
+        SwigluRounding::Twice => t.round(weight * (t.round(silu(gate)) * up)),
+        SwigluRounding::Once => t.round(weight * (silu(gate) * up)),
+    }
 }
 
 /// `op` of `v`, not rounded. Its limits are rounded to `t`.

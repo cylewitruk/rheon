@@ -9,12 +9,12 @@
 
     uv run generate.py
 
-The authors' `inference/` folder of `deepseek-ai/DeepSeek-V4.1-Flash-1017` at the revision below is downloaded, or read from
-`$DEEPSEEK_V41_INFERENCE`; its TileLang kernels are replaced by `kernels.py`. The file holds:
+The authors' code comes from `reference.py`, its TileLang kernels replaced by `kernels.py`. The file holds:
 
 - tensors under the checkpoint's names and types: FP8 (`F8_E4M3` with `F8_E8M0` scales per 32 × 32), FP4 experts (`I8` with
   `F8_E8M0` scales per 32 inputs), an n-gram table's two planes, and `bf16` ones; random codes, every value of each type;
-- `decoded.{name}`: each quantized matrix's values in `f32`, FP4 ones by the authors' `convert.py` to FP8 and back;
+- `decoded.{name}`: each quantized matrix's values in `f32`, FP4 ones by the authors' `convert.py` to FP8 and back; and
+  `decoded.table.rows`, the n-gram table's rows of `table.ids` as `ParallelEngramEmbedding` gives them;
 - `round.x`, rows in `bf16`, and for each of the model's three roundings in blocks (`fp8`: products' inputs and window rows; `fp4`:
   the index's queries and keys; `kv`: compressed entries) the rows written back (`round.{case}.decoded`), and packed, values' and
   scales' codes (`round.{case}.values`, `.scales`);
@@ -32,10 +32,12 @@ os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 import torch
 from safetensors.torch import save_file
 
-REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-REVISION = "08c8657f02291e11b6f6b63e0e16014f8e748518"
-FILES = ["model.py", "engram.py", "image_processor.py", "vision.py", "convert.py"]
 HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE))
+import kernels  # noqa: E402
+from reference import REVISION, load  # noqa: E402
+
+model, convert = load()
 
 QUANTIZATION = {
     "quant_method": "fp8",
@@ -44,24 +46,6 @@ QUANTIZATION = {
     "scale_fmt": "ue8m0",
     "expert_dtype": "fp4",
 }
-
-
-def reference() -> Path:
-    if folder := os.environ.get("DEEPSEEK_V41_INFERENCE"):
-        return Path(folder)
-    from huggingface_hub import hf_hub_download
-
-    paths = [hf_hub_download(REPO, f"inference/{name}", revision=REVISION) for name in FILES]
-    return Path(paths[0]).parent
-
-
-sys.path.insert(0, str(HERE))
-import kernels  # noqa: E402
-
-sys.modules["kernel"] = kernels
-sys.path.insert(0, str(reference()))
-import convert  # noqa: E402
-import model  # noqa: E402
 
 torch.set_default_dtype(torch.bfloat16)
 torch.manual_seed(37)
@@ -127,6 +111,13 @@ for e in range(3):
 # An n-gram table's two planes, and tensors of a type.
 tensors["layers.1.engram.embed.weight"] = e4m3_codes((10, 256))
 tensors["layers.1.engram.embed.scale"] = e8m0_codes((10, 8))
+# The table's rows as the authors' `ParallelEngramEmbedding` gives them, by ids, repeated one included.
+table = model.ParallelEngramEmbedding(10, 256)
+table.weight.data = tensors["layers.1.engram.embed.weight"]
+table.scale.data = tensors["layers.1.engram.embed.scale"]
+table_ids = torch.tensor([3, 0, 9, 3])
+decoded["table.rows"] = table(table_ids)
+table_ids = table_ids.int()
 tensors["layers.0.attn_norm.weight"] = torch.randn(64, generator=g, dtype=torch.float32).to(torch.bfloat16)
 tensors["head.weight"] = torch.randn(8, 64, generator=g, dtype=torch.float32).to(torch.bfloat16)
 
@@ -186,6 +177,7 @@ save_file(
     {
         **tensors,
         **{f"decoded.{k}": v.float().contiguous() for k, v in decoded.items()},
+        "table.ids": table_ids,
         "round.x": x,
         **{k: v.contiguous() for k, v in rows.items()},
         **{k: v.contiguous() for k, v in products.items()},

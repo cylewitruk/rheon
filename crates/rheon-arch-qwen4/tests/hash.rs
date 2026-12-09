@@ -57,7 +57,10 @@ fn each_layers_hash_is_the_authors() {
             (multipliers, sizes, offsets, rows),
             "{at}"
         );
-        assert_eq!((ours.n, ours.tables, ours.end), (3, 8, 5));
+        assert_eq!(
+            (ours.n, ours.tables, ours.fill, ours.stop),
+            (3, 8, 5, Some(5))
+        );
     }
 }
 

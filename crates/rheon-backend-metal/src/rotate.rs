@@ -1,6 +1,6 @@
 //! Rotation of heads by their row's place.
 
-use rheon_core::Result;
+use rheon_core::{Error, Result};
 use rheon_layers_attn::{Rotate, RotateParams, Span, check_rotate};
 
 use crate::{
@@ -23,6 +23,11 @@ impl Rotate for Backend {
     ) -> Result<()> {
         let scalar = Scalar::new(params.dtype)?;
         check_rotate::<Self>(params, frequencies, spans, x, out)?;
+        if !params.plain() {
+            return Err(Error::Unsupported(
+                "rotations other than of a head's first channels, paired by halves",
+            ));
+        }
         let p = params;
         let width = p.heads * p.dim;
         let threads = p.rotated / 2 + p.dim - p.rotated;

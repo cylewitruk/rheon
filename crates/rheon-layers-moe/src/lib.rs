@@ -37,10 +37,10 @@ use rheon_core::{
     Activations, Backend, Batch as _, CombineOrder, DType, DeviceBuffer as _, Error, Expert,
     ExpertLayout, ExpertParams, ExpertStore, Experts, Landed, Layout, Lease, PickId, Picks, Pins,
     Priority, QuantFormat, RecordArithmetic, RecordLayout, RecordMatrix, Records, Result, RouteRow,
-    Routing, TensorDesc,
+    Routing, TensorDesc, check_weights,
 };
 use rheon_layers_base::{Operation, Reading, Reads, Usage, reading};
-use rheon_layers_ffn::SwigluParams;
+use rheon_layers_ffn::{PickWeight, SwigluParams};
 
 /// How a router turns scores into picks and weights.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -199,6 +199,9 @@ pub struct ExpertRows<B: Backend> {
     pub lease: Lease<B>,
     /// The picks it serves, each in the row it names.
     pub picks: Vec<PickId>,
+    /// Each pick's weight in the route, in the order of `picks`, for experts that apply it themselves
+    /// ([`PickWeight::Activation`](rheon_layers_ffn::PickWeight::Activation)); none at all is a weight of 1 each.
+    pub weights: Vec<f32>,
 }
 
 /// Leases the experts that `picks` need from `store`, each once. Guesses that it leaves out aren't there.
@@ -208,18 +211,27 @@ pub fn request<B: Backend>(
     picks: &Picks,
     prio: Priority,
 ) -> Result<Vec<ExpertRows<B>>> {
+    picks.check_weights()?;
     let rows = picks.rows;
-    let mut picks = picks.by_expert();
+    let mut picks = picks.by_expert_weighted();
     let experts: Vec<_> = picks.keys().copied().collect();
     let used = picks.values().map(|picks| {
-        let rows: BTreeSet<_> = picks.iter().map(|pick| pick.row).collect();
+        let rows: BTreeSet<_> = picks.iter().map(|(pick, _)| pick.row).collect();
         rows.len()
     });
     let used: Vec<_> = used.collect();
     let leases = store.request_for(layer, &experts, rows, &used, prio)?;
-    let rows = leases.into_iter().map(|lease| ExpertRows {
-        picks: picks.remove(&lease.key().expert).unwrap_or_default(),
-        lease,
+    let rows = leases.into_iter().map(|lease| {
+        let (picks, weights) = picks
+            .remove(&lease.key().expert)
+            .unwrap_or_default()
+            .into_iter()
+            .unzip();
+        ExpertRows {
+            lease,
+            picks,
+            weights,
+        }
     });
     Ok(rows.collect())
 }
@@ -246,8 +258,14 @@ pub fn check_block<B: Backend>(
     rows.check_bytes(x.byte_len())?;
     rows.check_bytes(out.byte_len())?;
     route.locate(pick_order(experts))?;
-    for ExpertRows { lease, picks } in experts {
+    for ExpertRows {
+        lease,
+        picks,
+        weights,
+    } in experts
+    {
         let expert = lease.key().expert;
+        check_weights(picks.len(), weights.len())?;
         if let Some(pick) = picks
             .iter()
             .find(|p| route.rows[p.row].ids[p.position] != expert)
@@ -279,6 +297,10 @@ impl Expert for Swiglu {
 
     fn activations(params: &SwigluParams) -> Activations {
         params.activations()
+    }
+
+    fn weighs(params: &SwigluParams) -> bool {
+        params.arithmetic.weight == PickWeight::Activation
     }
 }
 
@@ -355,7 +377,7 @@ fn record_decodes<B: Reads<L>, L: Layout>(
 }
 
 /// Checks the experts of a [`MoeExperts::moe_experts`] call on `rows` rows before anything is encoded: their leases hold
-/// their records, and their picks' rows exist. Returns the number of picks.
+/// their records, their picks' rows exist, and their weights are none or one a pick. Returns the number of picks.
 pub fn check_experts<B: Backend, L: Layout>(
     records: &impl Records<L>,
     rows: usize,
@@ -374,6 +396,7 @@ pub fn check_experts<B: Backend, L: Layout>(
         if let Some(pick) = expert.picks.iter().find(|p| p.row >= rows) {
             return Err(Error::Shape(format!("{pick:?} of {rows} rows")));
         }
+        check_weights(expert.picks.len(), expert.weights.len())?;
         picks += expert.picks.len();
     }
     Ok(picks)
@@ -408,17 +431,59 @@ pub struct PickRows<'a, B: Backend> {
     pub rows: &'a B::Buffer,
 }
 
+/// How a combine adds a row's outputs.
+#[derive(Debug)]
+pub enum Sum<'a, B: Backend> {
+    /// Each output times its pick's weight, rounded to `T`, then added in `T`.
+    Weighted,
+    /// The outputs as they are, weighted by their experts already, added in `f32`, then `shared`'s row if given, rounded to `T` once.
+    Added {
+        /// A shared expert's outputs, a row of the activations for each row of the route.
+        shared: Option<&'a B::Buffer>,
+    },
+}
+
+impl<B: Backend> Clone for Sum<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: Backend> Copy for Sum<'_, B> {}
+
+impl<B: Backend> Sum<'_, B> {
+    /// The sum of experts of kind `K` with `params`, without a shared expert: [`Added`](Self::Added) if they [weigh](Expert::weighs)
+    /// their own picks, else [`Weighted`](Self::Weighted).
+    pub fn of<K: Expert>(params: &K::Params) -> Self {
+        if K::weighs(params) {
+            Self::Added { shared: None }
+        } else {
+            Self::Weighted
+        }
+    }
+
+    /// Checks that a shared expert's outputs, if any, are rows of `activations`, one for each of `rows`.
+    pub fn check(&self, activations: &Activations, rows: usize) -> Result<()> {
+        match self {
+            Self::Added {
+                shared: Some(shared),
+            } => activations.rows(rows).check_bytes(shared.byte_len()),
+            Self::Weighted | Self::Added { shared: None } => Ok(()),
+        }
+    }
+}
+
 /// Restores per-pick outputs to their places in the route and combines them.
 pub trait MoeCombine: Backend {
-    /// Encodes the weighted combination of `parts` into `out`, one row per row of `route`: each output times its
-    /// weight, rounded to `T`, then added in `T` in [`Routing::combine_order`]. Together the parts must cover every
-    /// pick exactly once. Outputs and parts are rows of `activations`.
+    /// Encodes the combination of `parts` into `out`, one row per row of `route`, in [`Routing::combine_order`], as `sum` says.
+    /// Together the parts must cover every pick exactly once. Outputs and parts are rows of `activations`.
     fn moe_combine(
         &self,
         batch: &mut Self::Batch,
         activations: &Activations,
         route: &Routing,
         parts: &[PickRows<'_, Self>],
+        sum: Sum<'_, Self>,
         out: &mut Self::Buffer,
     ) -> Result<()>;
 }
@@ -436,6 +501,7 @@ pub trait MoeCombinePlaced: MoeCombine + Pins {
         parts: &[PickRows<'_, Self>],
         picks: &[PickId],
         landed: &Landed<Self, H>,
+        sum: Sum<'_, Self>,
         out: &mut Self::Buffer,
     ) -> Result<()>;
 }
@@ -485,7 +551,7 @@ pub trait MoeBlock<K: Expert, Q: QuantFormat>: MoeExperts<K, Q> + MoeCombine {
             batch,
             &activations,
             x,
-            route,
+            (route, Sum::of::<K>(params)),
             experts,
             out,
             |batch, experts, rows| {
@@ -502,7 +568,7 @@ pub fn experts_then_combine<B: MoeCombine>(
     batch: &mut B::Batch,
     activations: &Activations,
     x: &B::Buffer,
-    route: &Routing,
+    (route, sum): (&Routing, Sum<'_, B>),
     experts: Vec<ExpertRows<B>>,
     out: &mut B::Buffer,
     run: impl FnOnce(&mut B::Batch, Vec<ExpertRows<B>>, &mut B::Buffer) -> Result<()>,
@@ -516,7 +582,7 @@ pub fn experts_then_combine<B: MoeCombine>(
             picks: &picks,
             rows: &rows,
         }];
-        backend.moe_combine(batch, activations, route, &parts, out)
+        backend.moe_combine(batch, activations, route, &parts, sum, out)
     })
 }
 
@@ -558,7 +624,7 @@ pub trait RunsExperts<B: MoeCombine, X: Experts>: 'static {
             batch,
             &activations,
             x,
-            route,
+            (route, Sum::of::<X::Kind>(params)),
             experts,
             out,
             |batch, experts, rows| {

@@ -7,9 +7,9 @@ use rheon_core::{
     Backend, CacheRows, Completion as _, DType, Dense, Error, Profile, Queue as _, ReadBack,
 };
 use rheon_layers_attn::{
-    Attend, AttendParams, Chunk, Combining, IndexState, IndexWeights, KeyedRows, LatentArithmetic,
-    LatentAttention, LatentParams, LatentState, LatentWeights, PooledIndex, Rotate, RotateParams,
-    Rounding, ScoreStep, Span,
+    Attend, AttendParams, Channels, Chunk, Combining, IndexState, IndexWeights, KeyedRows,
+    LatentArithmetic, LatentAttention, LatentParams, LatentState, LatentWeights, Pairs,
+    PooledIndex, Rotate, RotateParams, Rounding, ScoreStep, Span,
     sources::{All, Window},
 };
 use rheon_layers_base::Unary;
@@ -46,6 +46,8 @@ fn rotated<B: Rotate + ReadBack>(backend: &B, dtype: DType, rotated: usize) -> V
         dim: 10,
         rotated,
         stride: 1,
+        channels: Channels::First,
+        pairs: Pairs::Halves,
     };
     let spans = [
         Span { start: 0, rows: 2 },

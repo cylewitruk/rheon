@@ -101,6 +101,21 @@ pub trait Linear<Q: QuantFormat>: Backend {
             "adding to a product's sums before its rounding",
         ))
     }
+
+    /// Encodes `out = x · matrixᵀ` for rows `x` of type `dtype`, `out` `f32`, its sums accumulated in `f32` and not rounded. By default
+    /// refused: a backend whose kernels write `f32` sums says so.
+    fn matmul_wide(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        arithmetic: WeightArithmetic,
+        matrix: &Self::Matrix,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()> {
+        let _ = (batch, dtype, arithmetic, matrix, x, out);
+        Err(Error::Unsupported("products with f32 outputs"))
+    }
 }
 
 /// Products that a bias is added to.
@@ -486,6 +501,35 @@ pub trait RoundBlocks: Backend {
         values: &mut Self::Buffer,
         scales: &mut Self::Buffer,
     ) -> Result<()>;
+}
+
+/// The largest value of each block of a row.
+pub trait RowBlockMax: Backend {
+    /// Encodes `out`, `[rows, ceil(width / block)]` `f32`: of each row of `x`, `[rows, width]` `f32`, the largest of each block of
+    /// `block` values, from the first, the last block's missing values counting as -∞; NaN if one of its values isn't a number.
+    fn row_block_max(
+        &self,
+        batch: &mut Self::Batch,
+        width: usize,
+        block: usize,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Checks the sizes of a [`RowBlockMax::row_block_max`] call, before anything is encoded. Returns the number of rows.
+pub fn check_row_block_max<B: Backend>(
+    width: usize,
+    block: usize,
+    x: &B::Buffer,
+    out: &B::Buffer,
+) -> Result<usize> {
+    if block == 0 {
+        return Err(Error::Shape("blocks of no values".into()));
+    }
+    let rows = TensorDesc::count_rows(DType::F32, width, x.byte_len())?;
+    TensorDesc::new(DType::F32, [rows, width.div_ceil(block)]).check_bytes(out.byte_len())?;
+    Ok(rows)
 }
 
 /// A function of two values, computed in `f32` and rounded to `T`.

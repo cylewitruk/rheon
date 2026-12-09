@@ -55,6 +55,7 @@ impl SwigluActivation for Backend {
         up: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         let len = gate.byte_len();
         let rows = TensorDesc::count_rows(params.dtype, params.intermediate, len)?;
         let inner = params.inner(rows);
@@ -89,6 +90,7 @@ where
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         check_weights::<Self, Q>(self, params, weights)?;
         grouped::<Q, T>(self, batch, (params, weights, arithmetic), terms, x, out)
     }
@@ -102,6 +104,7 @@ where
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         let none = SwigluWeights::default();
         grouped::<Q, NoTerm>(self, batch, (params, weights, arithmetic), &none, x, out)
     }
@@ -217,6 +220,7 @@ mod tests {
         WeightArithmetic::Stored,
     };
     use rheon_layers_base::Linear;
+    use rheon_layers_ffn::SwigluArithmetic;
 
     use crate::buffer;
 
@@ -232,6 +236,7 @@ mod tests {
             intermediate: 2,
             clamp: None,
             stacked: true,
+            arithmetic: SwigluArithmetic::DEFAULT,
         }
     }
 

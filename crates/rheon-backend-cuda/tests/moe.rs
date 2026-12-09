@@ -8,10 +8,10 @@ use rheon_core::{
     ReadBack, RecordArithmetic, RecordLayout, RouteRow, Routing, TensorDesc, TensorView,
 };
 use rheon_experts::{MemoryReader, OnDemand};
-use rheon_layers_ffn::SwigluParams;
+use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
 use rheon_layers_moe::{
     ExpertSteps, MoeBlock, MoeCombine, MoeRouter, Normalize, PickRows, RouteSteps, RouterParams,
-    RouterWeights, Swiglu, pick_order, request, swiglu_shapes,
+    RouterWeights, Sum, Swiglu, pick_order, request, swiglu_shapes,
 };
 use values::{bytes, pattern, same};
 
@@ -51,6 +51,7 @@ fn params(dtype: DType) -> SwigluParams {
         intermediate: 32,
         clamp: Some(7.0),
         stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
     }
 }
 
@@ -247,7 +248,14 @@ fn combined<B: Families>(backend: &B, dtype: DType) -> Vec<u8> {
         },
     ];
     backend
-        .moe_combine(&mut batch, &activations, &route, &rows, &mut out)
+        .moe_combine(
+            &mut batch,
+            &activations,
+            &route,
+            &rows,
+            Sum::Weighted,
+            &mut out,
+        )
         .unwrap();
     queue.commit(batch).wait_host().unwrap();
     read(backend, &out)
@@ -391,6 +399,7 @@ fn unequal<B: Families>(
             picks: (0..rows)
                 .map(|row| (rheon_core::PickId { row, position: 0 }, 0))
                 .collect(),
+            weights: Vec::new(),
         };
         experts.extend(
             request(

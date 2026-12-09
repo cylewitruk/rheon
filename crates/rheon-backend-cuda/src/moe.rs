@@ -12,7 +12,7 @@ use rheon_layers_base::{Operation, Usage};
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
     ExactMoe, ExactRouter, ExpertRows, ExpertSteps, MoeBlock, MoeCombine, MoeExperts, MoeRouter,
-    PickRows, RouteSteps, RouterParams, RouterWeights, Swiglu, check_experts, check_router,
+    PickRows, RouteSteps, RouterParams, RouterWeights, Sum, Swiglu, check_experts, check_router,
     pick_order, served_decodes, swiglu_record,
 };
 
@@ -232,6 +232,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         let t = Element::new(params.dtype)?;
         let rows = t.rows(x, params.hidden)?;
         for layout in records.layouts() {
@@ -293,8 +294,12 @@ impl MoeCombine for Backend {
         activations: &Activations,
         route: &Routing,
         parts: &[PickRows<'_, Self>],
+        sum: Sum<'_, Self>,
         out: &mut Buffer,
     ) -> Result<()> {
+        if !matches!(sum, Sum::Weighted) {
+            return Err(Error::Unsupported("combines that add outputs as they are"));
+        }
         route.validate()?;
         let t = Element::new(activations.dtype)?;
         t.rows(out, activations.width)?;

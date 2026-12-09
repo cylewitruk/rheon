@@ -27,7 +27,7 @@ use rheon_decoder::{
 };
 use rheon_experts::{Resident, SourceReader, Stacked, Stacks};
 use rheon_layers_base::Linear;
-use rheon_layers_ffn::{SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{SwigluArithmetic, SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
     Best, ExpertRows, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted, PartedParams,
     PartedWeights, RunsExperts, Softmax, Swiglu,
@@ -180,6 +180,7 @@ fn routed_as(
         intermediate: INNER,
         clamp: None,
         stacked: true,
+        arithmetic: SwigluArithmetic::DEFAULT,
     };
     let mut catalog = ExpertCatalog::default();
     catalog.add(&Dense, &source, 0, params, &names).unwrap();
@@ -239,6 +240,7 @@ fn toy_of(f: &Fixture, experts: Routed<Backend, Experts, Route, Resident<Backend
             intermediate: SHARED,
             clamp: None,
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         },
         dtype: T,
         hidden: HIDDEN,
@@ -262,6 +264,7 @@ fn toy_of(f: &Fixture, experts: Routed<Backend, Experts, Route, Resident<Backend
             TableParams {
                 dtype: T,
                 vocab: VOCAB,
+                logits: None,
             },
             TableWeights {
                 embedding: Arc::new(f.matrix("decoder.embedding")),

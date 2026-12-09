@@ -176,6 +176,8 @@ impl Formula for Swiglu {
         params: &Self::Params,
         x: &Values<B>,
     ) -> Result<Values<B>> {
+        // Steps round to `T` each: the activation can't round once, nor weigh its pick.
+        params.arithmetic.check_default()?;
         let (mut gate, mut up) = (steps.product(0, x)?, steps.product(1, x)?);
         if let Some(limit) = params.clamp {
             let clamp = |low| Unary::Clamp {

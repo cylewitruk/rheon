@@ -13,10 +13,10 @@ use rheon_core::{
     RecordArithmetic, RecordLayout, Result, RouteRow, Routing, Signal as _, Slot, TensorDesc,
 };
 use rheon_experts::{MemoryReader, OnDemand};
-use rheon_layers_ffn::SwigluParams;
+use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
 use rheon_layers_moe::{
     ExactMoe, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouter as _, Normalize,
-    PickRows, RouterParams, RouterWeights, Swiglu, pick_order, request, swiglu_shapes,
+    PickRows, RouterParams, RouterWeights, Sum, Swiglu, pick_order, request, swiglu_shapes,
 };
 
 const PARAMS: SwigluParams = SwigluParams {
@@ -25,6 +25,7 @@ const PARAMS: SwigluParams = SwigluParams {
     intermediate: 1,
     clamp: None,
     stacked: false,
+    arithmetic: SwigluArithmetic::DEFAULT,
 };
 
 fn silu(v: f32) -> f32 {
@@ -250,7 +251,14 @@ fn combine_restores_split_picks_to_their_rows() {
         .collect();
     let mut out = Buffer::from_f32s(&[0.0; 4]);
     backend
-        .moe_combine(&mut batch, &PARAMS.activations(), &route, &parts, &mut out)
+        .moe_combine(
+            &mut batch,
+            &PARAMS.activations(),
+            &route,
+            &parts,
+            Sum::Weighted,
+            &mut out,
+        )
         .unwrap();
     queue.commit(batch).wait_host().unwrap();
     assert_eq!(bits(&out.to_f32s()), bits(&run(&PARAMS, &X, &route)));
@@ -278,7 +286,14 @@ fn combine_follows_the_route_order() {
             ..PARAMS
         };
         backend
-            .moe_combine(&mut batch, &params.activations(), &route, &parts, &mut out)
+            .moe_combine(
+                &mut batch,
+                &params.activations(),
+                &route,
+                &parts,
+                Sum::Weighted,
+                &mut out,
+            )
             .unwrap();
         queue.commit(batch).wait_host().unwrap();
         out.to_f32s()
@@ -301,6 +316,7 @@ fn combine_rejects_missing_repeated_and_unknown_picks() {
             &PARAMS.activations(),
             &route(),
             &parts,
+            Sum::Weighted,
             &mut out,
         )
     };
@@ -479,6 +495,7 @@ fn an_expert_that_fails_to_load_leaves_the_output_untouched() {
     let experts = vec![ExpertRows {
         lease: Slot::lease(&slot).unwrap(),
         picks: vec![pick(0, 0)],
+        weights: Vec::new(),
     }];
     let mut out = Buffer::from_f32s(&[7.0; 2]);
     let x = Buffer::from_f32s(&[1.0, 2.0]);
@@ -731,7 +748,14 @@ fn other_element_types_are_unsupported() {
         rows: &rows,
     }];
     assert_matches!(
-        backend.moe_combine(&mut batch, &params.activations(), &route, &parts, &mut out),
+        backend.moe_combine(
+            &mut batch,
+            &params.activations(),
+            &route,
+            &parts,
+            Sum::Weighted,
+            &mut out
+        ),
         Err(Error::Unsupported(_))
     );
 }
@@ -751,7 +775,14 @@ fn combine_rejects_rows_of_another_width() {
             rows: &rows,
         }];
         let mut out = Buffer::from_f32s(&vec![0.0; out]);
-        backend.moe_combine(&mut batch, &PARAMS.activations(), &route, &parts, &mut out)
+        backend.moe_combine(
+            &mut batch,
+            &PARAMS.activations(),
+            &route,
+            &parts,
+            Sum::Weighted,
+            &mut out,
+        )
     };
     combine(2, 2).unwrap();
     for (rows, out) in [(4, 4), (1, 2), (2, 4), (2, 0)] {

@@ -2047,6 +2047,7 @@ dependencies = [
 name = "rheon-experts-ssd"
 version = "0.1.0"
 dependencies = [
+ "half",
  "libc",
  "rheon-backend-cpu",
  "rheon-core",
@@ -2139,6 +2140,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
+ "rheon-layers-ffn",
  "rheon-layers-moe",
  "rheon-plan",
  "rheon-quant-mlx",

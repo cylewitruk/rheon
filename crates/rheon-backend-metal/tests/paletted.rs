@@ -17,7 +17,7 @@ use rheon_core::{
 };
 use rheon_experts::{OnDemand, Resident, SourceReader};
 use rheon_layers_base::{BiasedLinear, Embedding, Linear, Operation, Usage, reading};
-use rheon_layers_ffn::SwigluParams;
+use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
 use rheon_layers_moe::{
     MoeBlock, MoeExperts, MoeRouted, MoeRouter as _, Normalize, Own, RouterParams, RouterWeights,
     Swiglu, pick_order, request,
@@ -855,6 +855,7 @@ fn swiglu(dtype: DType, hidden: usize, intermediate: usize) -> SwigluParams {
         intermediate,
         clamp: Some(3.0),
         stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
     }
 }
 

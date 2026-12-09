@@ -1,6 +1,6 @@
 //! Hashed n-gram ids, and gates of a value per stream.
 
-use rheon_core::Result;
+use rheon_core::{Error, Result};
 use rheon_layers_base::KeptTensor;
 use rheon_layers_embed::{
     GateParams, NGramHash, NGramIds, StreamGate, check_ngram_ids, check_stream_gate,
@@ -17,6 +17,8 @@ pub enum Op {
     Ids {
         hash: NGramHash,
         tokens: Buffer,
+        /// What each token id is hashed and kept as, if anything.
+        map: Option<Buffer>,
         /// Each sequence's first place, and its tokens.
         sequences: Vec<(usize, Carried)>,
         out: Buffer,
@@ -37,10 +39,21 @@ impl Op {
             Self::Ids {
                 hash,
                 tokens,
+                map,
                 sequences,
                 out,
             } => {
-                let tokens = decode(&tokens.lock(), u32::from_le_bytes);
+                let mut tokens = decode(&tokens.lock(), u32::from_le_bytes);
+                if let Some(map) = map {
+                    let map = map.lock();
+                    let (entries, _) = map.as_chunks::<4>();
+                    for token in &mut tokens {
+                        let entry = usize::try_from(*token).ok().and_then(|at| entries.get(at));
+                        *token = u32::from_le_bytes(*entry.ok_or_else(|| {
+                            Error::Shape(format!("token {token} past a map of {}", entries.len()))
+                        })?);
+                    }
+                }
                 let mut rows = tokens.iter().copied();
                 let mut ids = Vec::with_capacity(tokens.len() * hash.ids());
                 let context = hash.n - 1;
@@ -113,12 +126,14 @@ impl NGramIds for Backend {
         hash: &NGramHash,
         tokens: &Buffer,
         sequences: &mut [KeptTensor<'_, Self>],
+        map: Option<&Buffer>,
         out: &mut Buffer,
     ) -> Result<()> {
-        check_ngram_ids::<Self>(hash, tokens, sequences, out)?;
+        check_ngram_ids::<Self>(hash, tokens, sequences, map, out)?;
         batch.run(Command::Embed(Op::Ids {
             hash: hash.clone(),
             tokens: tokens.alias(),
+            map: map.map(Buffer::alias),
             sequences: (sequences.iter())
                 .map(|s| (s.start, Carried::new(s)))
                 .collect(),

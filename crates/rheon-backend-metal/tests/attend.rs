@@ -5,8 +5,8 @@
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{CacheRows, DType, TensorDesc};
 use rheon_layers_attn::{
-    Attend, AttendParams, AttendPicked, Combining, KeyedRows, PoolKeys, PooledIndex, Rotate,
-    RotateParams, ScoreStep, Span, UNPICKED, sources::All,
+    Attend, AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickedSource,
+    PoolKeys, PooledIndex, Rotate, RotateParams, ScoreStep, Span, UNPICKED, sources::All,
 };
 
 use both::{Read, metal, output, run, upload, values};
@@ -60,6 +60,8 @@ fn rotations_agree_with_the_cpus() {
                 dim,
                 rotated,
                 stride,
+                channels: Channels::First,
+                pairs: Pairs::Halves,
             };
             let x = values(9 * heads * dim, dim, 2.0);
             let [got, want] = [turn(&metal, &p, &spans, &x), turn(&cpu, &p, &spans, &x)];
@@ -103,6 +105,8 @@ fn a_rows_rotation_does_not_depend_on_the_others() {
         dim: 64,
         rotated: 32,
         stride: 1,
+        channels: Channels::First,
+        pairs: Pairs::Halves,
     };
     let x = values(6 * 128, 5, 2.0);
     let all = turn(&metal, &p, &[Span { start: 10, rows: 6 }], &x);
@@ -359,15 +363,13 @@ fn attended_as<B: Read + Attend<All> + AttendPicked>(
     });
     let mut out = backend.alloc(&TensorDesc::new(p.dtype, [rows, w.read]))?;
     run(backend, |batch| match &picks {
-        Some((picks, width)) => backend.attend_picked(
-            batch,
-            p,
-            &combining,
-            &queries,
-            &keyed,
-            (picks, *width),
-            &mut out,
-        ),
+        Some((picks, width)) => {
+            let sources = [PickedSource {
+                sequences: &keyed,
+                picks: (picks, *width),
+            }];
+            backend.attend_picked(batch, p, &combining, &queries, &sources, &mut out)
+        }
         None => Attend::<All>::attend(
             backend,
             batch,

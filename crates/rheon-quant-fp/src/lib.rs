@@ -14,6 +14,10 @@
 
 #![forbid(unsafe_code)]
 
+mod table;
+
+pub use table::{ScaledGather, ScaledRows};
+
 use std::ops::Range;
 
 use rheon_core::{

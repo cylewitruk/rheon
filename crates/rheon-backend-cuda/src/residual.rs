@@ -93,9 +93,10 @@ impl Residual<Plain> for Backend {
         params: &PlainParams,
         weights: &PlainWeights<Self>,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         input: &mut Buffer,
     ) -> Result<Mix<Self>> {
-        Residual::<Plain>::merge(self, batch, params, &weights.norm, streams, input)?;
+        Residual::<Plain>::merge(self, batch, params, &weights.norm, streams, None, input)?;
         Ok(Mix::Unit)
     }
 
@@ -121,6 +122,7 @@ impl Residual<Plain> for Backend {
         params: &PlainParams,
         norm: &Buffer,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
         check_merge(params, norm, streams, out)?;
@@ -154,9 +156,11 @@ impl Residual<HyperConnections> for Backend {
         params: &HyperParams,
         weights: &HyperWeights<Self>,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         input: &mut Buffer,
     ) -> Result<Mix<Self>> {
         let t = Element::new(params.dtype)?;
+        params.arithmetic.check_default()?;
         let rows = check_enter(params, weights, streams, input)?;
         let (s, hidden) = (params.streams, params.hidden);
         let pre = self.alloc_unset(&TensorDesc::new(DType::F32, [rows, s]))?;
@@ -207,6 +211,7 @@ impl Residual<HyperConnections> for Backend {
         mix: &Mix<Self>,
         next: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         let t = Element::new(params.dtype)?;
         let (rows, [post, comb]) = check_exit(params, streams, output, mix, next)?;
         let (s, hidden) = (params.streams, params.hidden);
@@ -231,8 +236,10 @@ impl Residual<HyperConnections> for Backend {
         params: &HyperParams,
         norm: &Buffer,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         let t = Element::new(params.dtype)?;
         let rows = check_merge(params, norm, streams, out)?;
         let merged = self.alloc_unset(&params.rows(rows))?;

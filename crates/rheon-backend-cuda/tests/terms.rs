@@ -7,7 +7,7 @@ use rheon_core::{
 use rheon_layers_base::{
     AddAt, AddTerm, BiasedLinear, Linear, LowRank, LowRankProduct, LowRankRecord, Product, TermUse,
 };
-use rheon_layers_ffn::{FeedForward, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights};
 
 mod values;
 
@@ -211,6 +211,7 @@ fn feed_forward<B: Families>(
         intermediate: inner,
         clamp: None,
         stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
     };
     let weights = SwigluWeights {
         gate: matrix(backend, [inner, hidden], 13),

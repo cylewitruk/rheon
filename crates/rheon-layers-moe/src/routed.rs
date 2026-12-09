@@ -123,7 +123,7 @@ pub fn check_rest<B: Backend>(
         .map(|row| (row * top..(row + 1) * top).collect())
         .collect();
     let mut at = total;
-    for ExpertRows { lease, picks } in experts {
+    for ExpertRows { lease, picks, .. } in experts {
         for pick in picks {
             let id = route
                 .rows

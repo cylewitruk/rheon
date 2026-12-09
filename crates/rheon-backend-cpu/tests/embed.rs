@@ -153,7 +153,8 @@ fn ids_of_sequences_without_rows_beside_others() {
         multipliers: vec![1, 10, 100],
         sizes: vec![1_000, 10_000],
         offsets: vec![0, 1_000],
-        end: 0,
+        fill: 0,
+        stop: Some(0),
     };
     let kept = |a: u32, b: u32| {
         [a, b]
@@ -169,7 +170,7 @@ fn ids_of_sequences_without_rows_beside_others() {
         &[2, 0, 1],
         &[0, 9, 9],
         8,
-        |b, batch, s| b.ngram_ids(batch, &hash, &tokens, s, &mut ids),
+        |b, batch, s| b.ngram_ids(batch, &hash, &tokens, s, None, &mut ids),
     );
     assert_eq!(next, [kept(4, 5), kept(2, 3), kept(8, 6)]);
     let ids: Vec<u32> = ids

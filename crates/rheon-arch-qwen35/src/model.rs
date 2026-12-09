@@ -16,7 +16,7 @@ use rheon_layers_attn::{Attend, AttendParams, Rotate, sources::All};
 use rheon_layers_base::{
     Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, Product, RmsNormOnce,
 };
-use rheon_layers_ffn::{FeedForward, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
     Best, MoeBlock, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted, PartedParams,
     PartedWeights, RouteSteps, Swiglu,
@@ -129,6 +129,7 @@ pub const fn expert(config: &Config) -> SwigluParams {
         intermediate: config.inner,
         clamp: None,
         stacked: true,
+        arithmetic: SwigluArithmetic::DEFAULT,
     }
 }
 
@@ -333,6 +334,7 @@ where
             TableParams {
                 dtype: c.dtype,
                 vocab: c.vocab,
+                logits: None,
             },
             TableWeights { embedding, head },
         ),
@@ -499,6 +501,7 @@ pub fn shared<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
             intermediate: inner,
             clamp: None,
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         },
         dtype,
         hidden,

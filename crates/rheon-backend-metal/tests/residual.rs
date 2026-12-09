@@ -11,8 +11,8 @@ use rheon_core::{
 };
 use rheon_layers_base::Add;
 use rheon_layers_residual::{
-    ExactResidual, HyperConnections, HyperParams, HyperWeights, NormRounding, Plain, PlainParams,
-    PlainWeights, Residual, Streams as _,
+    ExactResidual, HyperArithmetic, HyperConnections, HyperParams, HyperWeights, NormRounding,
+    Plain, PlainParams, PlainWeights, Residual, Streams as _,
 };
 use rows::{bytes, floats, gpu::near, same};
 
@@ -123,9 +123,17 @@ fn round<B: Readable>(
     let mix = run(backend, |batch| {
         type Kind = HyperConnections;
         Residual::<Kind>::start(backend, batch, params, &x, &mut first)?;
-        let mix = Residual::<Kind>::enter(backend, batch, params, weights, &old, &mut input)?;
+        let mix = Residual::<Kind>::enter(backend, batch, params, weights, &old, None, &mut input)?;
         Residual::<Kind>::exit(backend, batch, params, &old, &x, &mix, &mut next)?;
-        Residual::<Kind>::merge(backend, batch, params, &weights.norm, &next, &mut merged)?;
+        Residual::<Kind>::merge(
+            backend,
+            batch,
+            params,
+            &weights.norm,
+            &next,
+            None,
+            &mut merged,
+        )?;
         Ok(mix)
     });
     let Mix::Buffers(mix) = mix else {
@@ -168,6 +176,7 @@ fn params(dtype: DType, at: usize) -> (HyperParams, f32) {
         // It shows wherever it's added.
         mix_eps: 0.03125,
         rounds,
+        arithmetic: HyperArithmetic::DEFAULT,
     };
     (params, most)
 }
@@ -311,14 +320,14 @@ fn step<B: Readable>(backend: &B, params: &HyperParams, fused: bool) -> [Vec<u8>
     let mut next = noise(backend, &params.streams(2));
     let mut input = noise(backend, &params.rows(2));
     let mix = run(backend, |batch| {
-        let mix = Residual::<Kind>::enter(backend, batch, params, &a, &old, &mut first)?;
+        let mix = Residual::<Kind>::enter(backend, batch, params, &a, &old, None, &mut first)?;
         if fused {
             Residual::<Kind>::step(
                 backend, batch, params, &z, &old, &output, &mix, &mut next, &mut input,
             )
         } else {
             Residual::<Kind>::exit(backend, batch, params, &old, &output, &mix, &mut next)?;
-            Residual::<Kind>::enter(backend, batch, params, &z, &next, &mut input)
+            Residual::<Kind>::enter(backend, batch, params, &z, &next, None, &mut input)
         }
     });
     let Mix::Buffers(mix) = mix else {
@@ -354,7 +363,8 @@ fn a_step_that_fails_records_nothing() {
         let mut next = noise(backend, &params.streams(2));
         let mut input = noise(backend, &params.rows(2));
         run(backend, |batch| {
-            let mix = Residual::<Kind>::enter(backend, batch, &params, &good, &old, &mut first)?;
+            let mix =
+                Residual::<Kind>::enter(backend, batch, &params, &good, &old, None, &mut first)?;
             let failed = Residual::<Kind>::step(
                 backend, batch, &params, &bad, &old, &output, &mix, &mut next, &mut input,
             );
@@ -388,7 +398,8 @@ fn plain_residuals_equal_a_copy_a_norm_and_a_sum() {
         let [streams, input, next] = &mut made;
         run(backend, |batch| {
             Residual::<Plain>::start(backend, batch, &params, &x, streams)?;
-            let mix = Residual::<Plain>::enter(backend, batch, &params, &weights, streams, input)?;
+            let mix =
+                Residual::<Plain>::enter(backend, batch, &params, &weights, streams, None, input)?;
             assert_matches!(mix, Mix::Unit);
             Residual::<Plain>::exit(backend, batch, &params, streams, &output, &mix, next)
         });
@@ -448,10 +459,20 @@ fn calls_that_do_not_fit_are_refused() {
             let mut started = alloc(n[0]);
             [
                 Residual::<Kind>::start(backend, batch, &params, &x, &mut started),
-                Residual::<Kind>::enter(backend, batch, &params, &weights, &streams, &mut out)
-                    .map(|_| ()),
+                Residual::<Kind>::enter(
+                    backend, batch, &params, &weights, &streams, None, &mut out,
+                )
+                .map(|_| ()),
                 Residual::<Kind>::exit(backend, batch, &params, &streams, &x, &mix, &mut next),
-                Residual::<Kind>::merge(backend, batch, &params, &weights.norm, &streams, &mut out),
+                Residual::<Kind>::merge(
+                    backend,
+                    batch,
+                    &params,
+                    &weights.norm,
+                    &streams,
+                    None,
+                    &mut out,
+                ),
             ]
         };
         assert!(calls(good).iter().all(Result::is_ok));

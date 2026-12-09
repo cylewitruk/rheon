@@ -10,8 +10,8 @@ use rheon_core::{
     Signal as _, Slot, SlotStatus, TensorDesc,
 };
 use rheon_experts::{MemoryReader, OnDemand};
-use rheon_layers_ffn::SwigluParams;
-use rheon_layers_moe::{MoeCombine as _, PickRows};
+use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
+use rheon_layers_moe::{MoeCombine as _, PickRows, Sum};
 
 const fn key(expert: u16) -> ExpertKey {
     ExpertKey { layer: 0, expert }
@@ -91,6 +91,7 @@ fn queued_reader_pins_the_slot_after_its_lease_drops() {
         intermediate: 1,
         clamp: None,
         stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
     };
     let route = Routing {
         rows: vec![RouteRow {
@@ -107,7 +108,14 @@ fn queued_reader_pins_the_slot_after_its_lease_drops() {
         rows: lease.buffer(),
     }];
     backend
-        .moe_combine(&mut batch, &params.activations(), &route, &rows, &mut out)
+        .moe_combine(
+            &mut batch,
+            &params.activations(),
+            &route,
+            &rows,
+            Sum::Weighted,
+            &mut out,
+        )
         .unwrap();
     drop(lease);
     let done = queue.commit(batch);

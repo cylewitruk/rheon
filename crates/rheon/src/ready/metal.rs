@@ -722,7 +722,7 @@ pub mod fixture {
         Activations, DType, Expert, ExpertArithmetic, ExpertCatalog, ExpertKey, Experts,
         RecordArithmetic, Set, TensorDesc, TensorSource, TensorView, WeightArithmetic,
     };
-    use rheon_layers_ffn::SwigluParams;
+    use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
     use rheon_layers_moe::{Own, Swiglu};
     use rheon_quant_mlx::{Affine, AffineParams, palette::Palette};
 
@@ -839,6 +839,7 @@ pub mod fixture {
             intermediate: 32,
             clamp: None,
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         };
         let names = ["gate", "up", "down"];
         catalog_of::<Swiglu>(swiglu, &names, scales, &|name| name.starts_with("e1"))

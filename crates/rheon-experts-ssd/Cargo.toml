@@ -16,6 +16,7 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+half.workspace = true
 rheon-backend-cpu.workspace = true
 rheon-quant-fp.workspace = true
 rheon-quant-mlx.workspace = true

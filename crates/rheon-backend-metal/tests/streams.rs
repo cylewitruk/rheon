@@ -109,9 +109,10 @@ fn mix<B: Readable>(
     let mut merged = backend.alloc(&p.rows(rows))?;
     let mut inject = None;
     run(backend, |batch| {
-        let mix = Residual::<GatedStreams>::enter(backend, batch, p, layer, &streams, &mut input)?;
+        let mix =
+            Residual::<GatedStreams>::enter(backend, batch, p, layer, &streams, None, &mut input)?;
         Residual::<GatedStreams>::exit(backend, batch, p, &streams, &y, &mix, &mut next)?;
-        Residual::<GatedStreams>::merge(backend, batch, p, last, &streams, &mut merged)?;
+        Residual::<GatedStreams>::merge(backend, batch, p, last, &streams, None, &mut merged)?;
         let Mix::Buffers(mut mix) = mix else {
             unreachable!("a gated mix")
         };
@@ -195,8 +196,16 @@ fn launches_apart_change_nothing_and_are_timed_each() {
     let queue = backend.new_timed_queue().unwrap();
     let mut batch = queue.batch();
     let id = batch.id();
-    Residual::<GatedStreams>::enter(&backend, &mut batch, &p, &weights[0], &streams, &mut input)
-        .unwrap();
+    Residual::<GatedStreams>::enter(
+        &backend,
+        &mut batch,
+        &p,
+        &weights[0],
+        &streams,
+        None,
+        &mut input,
+    )
+    .unwrap();
     queue.commit(batch).wait_host().unwrap();
     let launches: Vec<_> = queue
         .take_times(id)

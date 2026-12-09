@@ -250,6 +250,7 @@ fn with_states(config: Config, states: Vec<RowsParams>, works: Vec<Tied>) -> Res
             TableParams {
                 dtype: T,
                 vocab: VOCAB,
+                logits: None,
             },
             TableWeights {
                 head: Arc::clone(&embedding),
@@ -726,6 +727,7 @@ mod either {
                 TableParams {
                     dtype: T,
                     vocab: VOCAB,
+                    logits: None,
                 },
                 TableWeights {
                     head: Arc::clone(&embedding),

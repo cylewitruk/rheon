@@ -16,7 +16,9 @@ use rheon_core::{
 use rheon_experts::{OnDemand, SourceReader};
 use rheon_layers_attn::{ExactLatentAttention, LatentAttention};
 use rheon_layers_base::{Contribution, Embedding, ExactLinear, Linear, LinearBack};
-use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{
+    ExactFeedForward, FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights,
+};
 use rheon_layers_moe::{
     ByParts, ExpertRows, ExpertSteps, Formula, MoeBlock, MoeExperts, Own, RunsExperts, Steps,
     Swiglu, Values, request,
@@ -312,6 +314,7 @@ fn layers_take_quantized_matrices() {
             intermediate: COLS,
             clamp: Some(1.5),
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         };
         let x = values(t, 2 * COLS, 21);
         let mut out = empty(&params.rows(2));
@@ -380,6 +383,7 @@ fn experts_run_from_quantized_records() {
         intermediate: COLS,
         clamp: Some(1.5),
         stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
     };
     let mut catalog = ExpertCatalog::<Stored4>::default();
     catalog.add(&affine(), &source, 0, params, &names).unwrap();
@@ -496,6 +500,7 @@ const SWIGLU: SwigluParams = SwigluParams {
     intermediate: COLS,
     clamp: Some(1.5),
     stacked: false,
+    arithmetic: SwigluArithmetic::DEFAULT,
 };
 
 #[test]
@@ -797,7 +802,11 @@ fn only_served_experts_decide_what_a_call_may_do() {
                     let mut experts = request(&store, 0, &Picks::all(&route), Priority::Demand)?;
                     for lease in store.request(0, idle.as_slice(), Priority::Demand)? {
                         let picks = Vec::new();
-                        experts.push(ExpertRows { lease, picks });
+                        experts.push(ExpertRows {
+                            lease,
+                            picks,
+                            weights: Vec::new(),
+                        });
                     }
                     ways[way](
                         b,
@@ -1026,6 +1035,7 @@ fn experts_run_from_paletted_records_as_from_quantized_ones() {
         intermediate: COLS,
         clamp: Some(1.5),
         stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
     };
     let mut source = Source::default();
     let names = |prefix: &str| -> Vec<Vec<String>> {
