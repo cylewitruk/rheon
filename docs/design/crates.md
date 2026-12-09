@@ -87,7 +87,7 @@ and where the *Native* and *Replay* profiles differ ([Numbers](numbers.md)). Thi
 | `layers-ffn` | `FeedForward<Q>`, `SwigluActivation` | SwiGLU with an optional limit; dense layers and shared experts |
 | `layers-moe` | `MoeRouter`, `MoeExperts<K, Q>`, `MoeCombine`, `MoeBlock<K, Q>`, `MoeRouted`, `MoeEarly`, `RouteSteps`, `ExpertSteps<Q>` | How a model routes is a type of its own (`Routes<B>`): a fused router kernel (`Fused`), or exchangeable parts (`Parted<Score, Pick, Weigh>`, `Packed`). What runs a model's experts is `RunsExperts<B, X>` |
 | `layers-residual` | `Residual<K>` for `K` = `Plain`, `HyperConnections` or `GatedStreams` | `start`, `enter`, `exit`, `step` (fused `exit` then `enter`, same bits) and `merge`. The streams are one activation value, whatever their count |
-| `mixers` | `Mixer<B, Q>`: `Attention<K, A, C, N, R>` from choices of keys, sources, combine, head norms and rotation; `Indexed`; `GatedDelta` | Parts, not backend families: built from the families above. `Either` and `Same` put two kinds in one model |
+| `mixers` | `Mixer<B, Q>`: `Attention<K, A, C, N, R>` from choices of keys, sources, combine, head norms and rotation; `Indexed`; `GatedDelta` | Parts, not backend families: built from the families above. A layer is handed one held state per state use, and the values of the step it reads and writes. `Either` and `Same` put two kinds in one model |
 
 Each family that a model can run exactly has an `Exact*` marker beside it.
 

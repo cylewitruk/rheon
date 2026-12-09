@@ -356,6 +356,39 @@ analytic bound.
   outputs, and stopping at the pad. `PickBest` with none eligible, fewer
   than `k`, and a partly visible newest block. Experts that weigh their picks give one rank's rows over two, through the real pass.
 
+Step 3 is built, on the CPU.
+
+- **State uses:** a part that reads the past names its states, each once and each with its effect (`Uses`), and its mixer is handed one
+  held state per use, in that order (`SequenceState::held_each`, `UsedStates`). Mixers of one state take one (`one_use`). The trunk's
+  parts use the trunk's states, and the layer that guesses' its pairs'.
+- **Values of the step:** a part names the values it reads and writes by number; the mixer stage reads them after its rows and writes
+  them after its rows (`Block::Attention`'s `Passing`, `ValueKind::Passed`), and the mixer makes the ones it writes (`Passed`). The
+  model is refused if a value is read before a part writes it or written twice. They live in the step's values from the writer to the
+  last reader, across its cuts; a check kept in part and a fork make them again from the kept states.
+- **Carried mixes:** a residual says which mixes it reads once they are written back (`Streams::mix_reads`), and the model says the
+  same for its settings (`Model::mix_reads`), else it is refused. An entry after token parts, or after a training plan's write-back,
+  reads the mix of the last part that joined the streams (`ResidualEnter`'s `previous`); the merge reads the last part's
+  (`ResidualMerge`'s `previous`), whose rows `LastRows` picks with the streams' where only the last are scored (and rows are picked
+  alone only where the ends copy each of its buffers' rows). A layer that guesses enters its first part afresh. A plan is refused
+  (`Architecture::accepts`) whose mixer stages read other values than their parts, or values that other parts made, or whose entries,
+  `LastRows` and merges read mixes otherwise than the model's residual, or of other parts, or a merge whose streams and mix weren't
+  picked alike. Refused for now: the backward of a part with
+  several states or values, and of an entry or merge that reads a carried mix (at the backward's preflight), and a layer that guesses
+  beside a merge by the last mix (its merge of the last kept pairs isn't shown).
+- **Shown, on the CPU:** a part that reads another part's state of the same step and writes its own, and passes a value of its input to
+  two parts three on: logits by hand, and each part's rows, which either wrong wiring misses; the same scores whole and cut before the
+  readers by the step, by rows the host gathers and by a route that lands on the host, and with the experts between split over two
+  ranks through the real pass, the value dropped after its last reader; two sequences of unequal lengths together as alone; a check
+  kept in part, and two branches from one point, continued as replays; a prompt that scores nothing keeping its readers.
+  Hyper-connections that take the previous sublayer's `pre` and merge by the last, with n-grams between sublayers: the merged rows
+  equal the residual's own operations chained by hand, and another part's mix at either place misses; the last rows alone merged as
+  in the whole; a prompt in pieces giving the next row's scores of the whole; statistics of a prompt merging the same rows; a layer
+  that guesses beside carried entries guessing alike after a prompt in pieces. The refusals of values, states, a trunk part using
+  pairs, mixes the model and residual read otherwise, a plan of other settings, and a plan whose readers read another value or mix
+  of the same kind.
+  The backward refusals aren't run: this crate has no backward of a whole decoder.
+- **Not yet:** the shared expert's `f32` sum with experts that weigh their picks; the decoder refuses it until step 4 plans it.
+
 ## Design documents
 
 As each step lands: [Model families](../design/families.md) and [Ready-made parts](../design/ready-made.md) gain DeepSeek-V4.1's rows,

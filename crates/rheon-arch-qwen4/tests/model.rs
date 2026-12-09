@@ -493,12 +493,12 @@ fn last_rows_picked_after_the_last_mix_are_the_same() {
         .iter()
         .position(|s| s.block == Block::Head)
         .unwrap();
-    let picks = plan.value(Block::LastRows.signature().outputs[0]);
+    let picks = plan.value(Block::LastRows { mix: false }.signature().outputs[0]);
     let head = &mut plan.stages_mut()[at];
     let rows = std::mem::replace(&mut head.inputs[0], picks);
     let origin = plan.stages()[at].origin;
     let stage = rheon_core::ir::Stage::new(
-        Block::LastRows,
+        Block::LastRows { mix: false },
         rheon_core::ir::Lane::Gpu,
         vec![rows],
         vec![picks],
@@ -1511,7 +1511,7 @@ fn every_trained_trunk_stage_of_a_prompt_has_a_backward_and_the_guessing_layer_n
             .iter()
             .enumerate()
             .filter_map(|(at, s)| match s.block {
-                Block::Attention { sublayer } | Block::FeedForward { sublayer, .. } => {
+                Block::Attention { sublayer, .. } | Block::FeedForward { sublayer, .. } => {
                     Some((at, ParamUse::Part(sublayer)))
                 }
                 Block::Moe { layer, .. } => Some((at, ParamUse::Experts(layer))),

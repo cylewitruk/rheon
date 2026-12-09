@@ -48,7 +48,7 @@ impl Model for Deltas {
             state,
             effect: Effect::Writes,
         };
-        Ok((0..*layers).map(|l| Work::Mixer(used(l))).collect())
+        Ok((0..*layers).map(|l| Work::Mixer(used(l).into())).collect())
     }
 }
 
@@ -139,7 +139,7 @@ fn toy(layers: u16) -> Toy {
             10 * usize::from(l),
         );
         if l.is_multiple_of(2) {
-            return Work::Mixer((used, Or::First(LAYER), Or::First(delta(seed))));
+            return Work::Mixer((used.into(), Or::First(LAYER), Or::First(delta(seed))));
         }
         let params = AttentionParams {
             hidden: HIDDEN,
@@ -161,7 +161,7 @@ fn toy(layers: u16) -> Toy {
             norms: (),
             rotation: (),
         };
-        Work::Mixer((used, Or::Second(params), Or::Second(weights)))
+        Work::Mixer((used.into(), Or::Second(params), Or::Second(weights)))
     };
     let parts = (0..layers).map(|l| Part {
         work: work(l),

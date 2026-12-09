@@ -128,6 +128,24 @@ impl<'a, B: Backend, S: SequenceState> StageSequences<'a, B, S> {
         self.all.held(*used)
     }
 
+    /// States `ids` of each sequence, which the stage must use: one list a state, in `ids`' order, of one held state a sequence.
+    pub fn held_each(&mut self, ids: &[u16]) -> Result<Vec<Vec<S::Held<'_>>>> {
+        let used = (ids.iter())
+            .map(|&id| {
+                let used = self.uses.iter().find(|used| used.state == id);
+                used.copied()
+                    .ok_or_else(|| Error::InvalidConfig(format!("a stage doesn't use state {id}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut each: Vec<Vec<S::Held<'_>>> = ids.iter().map(|_| Vec::new()).collect();
+        for sequence in self.all.held_each(&used)? {
+            for (state, held) in each.iter_mut().zip(sequence) {
+                state.push(held);
+            }
+        }
+        Ok(each)
+    }
+
     /// State `id` of each sequence as the forward's step left it, which a backward stage reads: the step's part where its forward
     /// block wrote or read it, none where it read only what was kept.
     pub fn read(&mut self, id: u16) -> Result<Vec<S::Held<'_>>> {

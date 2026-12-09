@@ -9,8 +9,8 @@ use rheon_core::{
     capability::{Stats, Trains},
     ir::{
         Back, Block, Effect, Fragment, FragmentInput, FragmentOutput, FragmentStage, GradientUse,
-        Grads, Lane, Operands, PlanCtx, Seeds, Signature, Stage, StateUse, StepPlan, StepShape,
-        Training, ValueId, ValueKind, backward,
+        Grads, Lane, Operands, Passing, PlanCtx, Seeds, Signature, Stage, StateUse, StepPlan,
+        StepShape, Training, ValueId, ValueKind, backward,
     },
     lower::{self, Arch, ArchBack, Captures, LowerCx},
     params::Lent,
@@ -56,7 +56,10 @@ fn layer() -> Layer {
     .map(|kind| plan.value(kind));
     plan.push(Block::Embed, Lane::Gpu, [tokens], [streams]);
     plan.push(
-        Block::ResidualEnter { sublayer: 0 },
+        Block::ResidualEnter {
+            sublayer: 0,
+            previous: false,
+        },
         Lane::Gpu,
         [streams],
         [input, mix],
@@ -64,7 +67,15 @@ fn layer() -> Layer {
     let at = plan.push(feed(0), Lane::Gpu, [input], [out]);
     plan.train(at, [ParamUse::Part(0)]).unwrap();
     plan.push(Block::ResidualExit, Lane::Gpu, [streams, out, mix], [after]);
-    plan.push(Block::ResidualMerge { norm: 0 }, Lane::Gpu, [after], [last]);
+    plan.push(
+        Block::ResidualMerge {
+            norm: 0,
+            previous: false,
+        },
+        Lane::Gpu,
+        [after],
+        [last],
+    );
     plan.push(Block::Head, Lane::Gpu, [last], [scores]);
     let targets_kind = Block::Stats { targets: Tokens };
     plan.push(targets_kind, Lane::Gpu, [scores, targets], [stats]);
@@ -89,7 +100,10 @@ fn a_backward_walks_back_from_the_seeds_and_stops_below_the_lowest_parameter() {
                 targets: ValueKind::Tokens
             },
             Block::Head,
-            Block::ResidualMerge { norm: 0 },
+            Block::ResidualMerge {
+                norm: 0,
+                previous: false
+            },
             Block::ResidualExit,
             feed(0),
         ]
@@ -344,7 +358,10 @@ fn backwards_that_add_to_one_parameter_or_one_states_gradient_are_ordered() {
         effect: Effect::ReadsStep,
     };
     let at = plan.push_stateful(
-        Block::Attention { sublayer: 0 },
+        Block::Attention {
+            sublayer: 0,
+            passing: Passing::NONE,
+        },
         Lane::Gpu,
         [embedded],
         [first],
@@ -352,7 +369,10 @@ fn backwards_that_add_to_one_parameter_or_one_states_gradient_are_ordered() {
     );
     plan.train(at, [ParamUse::Part(0)]).unwrap();
     let at = plan.push_stateful(
-        Block::Attention { sublayer: 1 },
+        Block::Attention {
+            sublayer: 1,
+            passing: Passing::NONE,
+        },
         Lane::Gpu,
         [embedded],
         [second],
@@ -363,7 +383,7 @@ fn backwards_that_add_to_one_parameter_or_one_states_gradient_are_ordered() {
     let derived = backward(&plan, &seeded(vec![sum])).unwrap();
     let at = |sublayer| {
         derived.plan.stages().iter().position(
-            |s| matches!(&s.block, Block::Back(back) if back.of == Block::Attention { sublayer }),
+            |s| matches!(&s.block, Block::Back(back) if back.of == Block::Attention { sublayer, passing: Passing::NONE }),
         )
     };
     let (reader, writer) = (at(1).unwrap(), at(0).unwrap());
@@ -406,7 +426,10 @@ fn a_state_carries_gradients_from_the_next_chunk_and_to_the_one_before() {
         effect: Effect::Writes,
     };
     let at = plan.push_stateful(
-        Block::Attention { sublayer: 0 },
+        Block::Attention {
+            sublayer: 0,
+            passing: Passing::NONE,
+        },
         Lane::Gpu,
         [embedded],
         [out],
@@ -419,7 +442,13 @@ fn a_state_carries_gradients_from_the_next_chunk_and_to_the_one_before() {
         ..Seeds::default()
     };
     let derived = backward(&plan, &only_state).unwrap();
-    assert_eq!(backs(&derived.plan), [Block::Attention { sublayer: 0 }]);
+    assert_eq!(
+        backs(&derived.plan),
+        [Block::Attention {
+            sublayer: 0,
+            passing: Passing::NONE
+        }]
+    );
 
     // A frozen stage that reads what an earlier chunk's parameters lie below has a backward, adding to that gradient.
     let mut frozen = prefill();
@@ -431,7 +460,10 @@ fn a_state_carries_gradients_from_the_next_chunk_and_to_the_one_before() {
         effect: Effect::ReadsKept,
     };
     frozen.push_stateful(
-        Block::Attention { sublayer: 0 },
+        Block::Attention {
+            sublayer: 0,
+            passing: Passing::NONE,
+        },
         Lane::Gpu,
         [embedded],
         [out],
@@ -786,7 +818,10 @@ fn a_stateful_layers_backward_passes_the_lowering_check() {
         effect: Effect::Writes,
     };
     let at = plan.push_stateful(
-        Block::Attention { sublayer: 0 },
+        Block::Attention {
+            sublayer: 0,
+            passing: Passing::NONE,
+        },
         Lane::Gpu,
         [rows],
         [out],
@@ -824,7 +859,10 @@ fn stages_that_add_to_one_parameter_or_state_add_latest_place_first_wherever_a_p
             effect: Effect::ReadsStep,
         };
         let at = plan.push_stateful(
-            Block::Attention { sublayer: 0 },
+            Block::Attention {
+                sublayer: 0,
+                passing: Passing::NONE,
+            },
             Lane::Gpu,
             [x],
             [written],
@@ -832,14 +870,20 @@ fn stages_that_add_to_one_parameter_or_state_add_latest_place_first_wherever_a_p
         );
         plan.train(at, [ParamUse::Part(9)]).unwrap();
         plan.push_stateful(
-            Block::Attention { sublayer: 1 },
+            Block::Attention {
+                sublayer: 1,
+                passing: Passing::NONE,
+            },
             Lane::Gpu,
             [x],
             [first],
             [reads],
         );
         plan.push_stateful(
-            Block::Attention { sublayer: 2 },
+            Block::Attention {
+                sublayer: 2,
+                passing: Passing::NONE,
+            },
             Lane::Gpu,
             [x],
             [second],

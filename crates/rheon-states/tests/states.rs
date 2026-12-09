@@ -6,7 +6,10 @@ use rheon_backend_cpu::{Backend, Batch, Buffer, Queue, Writer};
 use rheon_core::{
     Backend as _, CacheRows, Commit, Completion as _, Cut, DType, DeviceBuffer as _, Error,
     Queue as _, Result, SequenceState, Step, TensorDesc,
-    ir::{Bindings, Block, Bound, Effect, Lane, Stage, StateUse, StepPlan, StepShape, ValueKind},
+    ir::{
+        Bindings, Block, Bound, Effect, Lane, Passing, Stage, StateUse, StepPlan, StepShape,
+        ValueKind,
+    },
     lower::{Lower, LowerCx},
 };
 use rheon_layers_attn::{Attend, AttendParams, Combine as _, KeyedRows, Softmax, Sources, sources};
@@ -153,7 +156,10 @@ impl Toy {
         for (at, layer) in self.layers.iter().enumerate() {
             let out = plan.value(ValueKind::Activation);
             let sublayer = u16::try_from(at).unwrap();
-            let block = Block::Attention { sublayer };
+            let block = Block::Attention {
+                sublayer,
+                passing: Passing::NONE,
+            };
             plan.push_stateful(block, Lane::Gpu, [x], [out], [layer.used]);
             x = out;
         }
@@ -161,7 +167,7 @@ impl Toy {
     }
 
     fn layer(&self, block: &Block) -> Layer {
-        let Block::Attention { sublayer } = block else {
+        let Block::Attention { sublayer, .. } = block else {
             unreachable!("{block:?}");
         };
         self.layers[usize::from(*sublayer)]
@@ -704,7 +710,10 @@ fn a_plans_states_are_written_once_and_read_after() {
         for (at, states) in uses.iter().enumerate() {
             let out = plan.value(ValueKind::Activation);
             let sublayer = u16::try_from(at).unwrap();
-            let block = Block::Attention { sublayer };
+            let block = Block::Attention {
+                sublayer,
+                passing: Passing::NONE,
+            };
             // No stage reads another's value, so only states order them.
             plan.push_stateful(block, Lane::Gpu, [x], [out], *states);
         }

@@ -16,7 +16,7 @@ use rheon_layers_base::{Loader, NoTerm, NormParams, Product, RmsNormOnce as _};
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, GatedGrouped,
     GatedGroupedWeights, Grouped, GroupedWeights, Indexed, IndexedParams, IndexedWeights, Mixer,
-    PartialRotary, RmsHeads, RmsHeadsWeights,
+    PartialRotary, Passed, RmsHeads, RmsHeadsWeights,
 };
 use rheon_states::{Access, Held, Place, State};
 use rheon_weights_safetensors::Safetensors;
@@ -188,8 +188,8 @@ fn run(case: &Case, topk: usize, cuts: &[usize]) -> Result<Vec<f32>> {
     <Layer as Mixer<Backend, Dense>>::check(
         &params,
         &weights,
-        &state,
-        rheon_core::ir::Effect::Writes,
+        &[(&state, rheon_core::ir::Effect::Writes)],
+        rheon_core::ir::Passing::NONE,
     )?;
     let mut kept: Kept = LayerState::empty(&b, &state)?;
     let ends = cuts.iter().copied().chain([ROWS]);
@@ -203,7 +203,7 @@ fn run(case: &Case, topk: usize, cuts: &[usize]) -> Result<Vec<f32>> {
         let mut out = b.alloc(&TensorDesc::new(case.dtype, [at.rows, HIDDEN]))?;
         let queue = b.new_queue()?;
         let mut batch = queue.batch();
-        let mut held = [Held {
+        let held = vec![Held {
             params: &state,
             kept: &kept,
             step: Access::Write(&mut step),
@@ -217,7 +217,8 @@ fn run(case: &Case, topk: usize, cuts: &[usize]) -> Result<Vec<f32>> {
             (&weights, &AttentionTerms::default(), None),
             shape,
             &case.rows(start..end),
-            &mut held,
+            &mut [held],
+            &mut Passed::none(),
             &mut out,
         )?;
         queue.commit(batch).wait_host()?;

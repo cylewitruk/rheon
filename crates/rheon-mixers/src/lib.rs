@@ -33,7 +33,7 @@ use std::{cell::RefCell, fmt, marker::PhantomData};
 
 use rheon_core::{
     Backend, Error, QuantFormat, Result,
-    ir::{Effect, StepShape},
+    ir::{Effect, Passing, StepShape},
 };
 use rheon_layers_base::{Keep, SlotVisit, Term};
 use rheon_states::{Held, State};
@@ -44,6 +44,59 @@ pub type MixerLayer<'a, 'r, 'k, B, Q, M, T> = (
     &'a <M as Mixer<B, Q>>::Terms<&'r <T as Term<B>>::Record>,
     Option<&'k RefCell<Keep<B>>>,
 );
+
+/// The states a layer uses, in its part's order: one list a state, of one held state a sequence of the step.
+pub type UsedStates<'s, 'h, B, S> = &'s mut [Vec<Held<'h, B, S>>];
+
+/// The values of the step that a layer reads and writes beside its rows, in its part's order.
+pub struct Passed<'a, B: Backend> {
+    /// Those it reads, as earlier parts wrote them.
+    pub reads: Vec<&'a B::Buffer>,
+    /// Those it writes, each pushed in order by the layer, which makes it.
+    pub writes: Vec<B::Buffer>,
+}
+
+impl<B: Backend> Passed<'_, B> {
+    /// None either way.
+    pub const fn none() -> Self {
+        Self {
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
+}
+
+/// The one use of a layer that uses one state. Fails otherwise.
+pub fn one_use<T>(uses: &[T]) -> Result<&T> {
+    match uses {
+        [one] => Ok(one),
+        _ => Err(several(uses.len())),
+    }
+}
+
+/// [`one_use`], to write.
+pub fn one_use_mut<T>(uses: &mut [T]) -> Result<&mut T> {
+    let count = uses.len();
+    match uses {
+        [one] => Ok(one),
+        _ => Err(several(count)),
+    }
+}
+
+fn several(count: usize) -> Error {
+    Error::InvalidConfig(format!("a layer of one state, given {count}"))
+}
+
+/// Fails unless `passing` is none, for a layer that passes no values of the step.
+pub fn passes_nothing(passing: Passing) -> Result<()> {
+    if passing == Passing::NONE {
+        Ok(())
+    } else {
+        Err(Error::InvalidConfig(format!(
+            "a layer that passes no values of the step, given {passing:?}"
+        )))
+    }
+}
 
 /// What reads the past, with weights in format `Q`.
 #[diagnostic::on_unimplemented(
@@ -63,24 +116,25 @@ pub trait Mixer<B: Backend, Q: QuantFormat>: 'static {
     /// `terms`, their records borrowed.
     fn borrow<R: Send + Sync>(terms: &Self::Terms<R>) -> Self::Terms<&R>;
 
-    /// Fails unless each of `terms` fits a product that a layer of `params` and `weights` runs, using its state as `effect` says.
+    /// Fails unless each of `terms` fits a product that a layer of `params` and `weights` runs, using its states as `effects` say.
     fn check_terms<T: Term<B>>(
         backend: &B,
         layer: (&Self::Params, &Self::Weights),
         terms: &Self::Terms<T::Record>,
-        effect: Effect,
+        effects: &[Effect],
     ) -> Result<()>;
 
-    /// Whether a layer fits a state with settings `state`, which it uses as `effect` says. Asked when a model is made.
+    /// Whether a layer fits `states`, each the settings of a state that it uses and how, in its part's order, and reads and writes
+    /// values of the step as `passing` says. Asked when a model is made.
     fn check(
         params: &Self::Params,
         weights: &Self::Weights,
-        state: &<Self::State as State<B>>::Params,
-        effect: Effect,
+        states: &[(&<Self::State as State<B>>::Params, Effect)],
+        passing: Passing,
     ) -> Result<()>;
 
-    /// Encodes a layer of weights and terms `layer`, for all sequences of a step: rows of the first one come first in `x` and `out`.
-    /// What its terms keep for their backward goes into `layer`'s keep, where it wants it.
+    /// Encodes a layer of weights and terms `layer`, for all sequences of a step: rows of the first one come first in `x` and `out`,
+    /// and in the values of `passed`. What its terms keep for their backward goes into `layer`'s keep, where it wants it.
     #[expect(clippy::too_many_arguments, reason = "the operands of a layer")]
     fn encode<T: Term<B>>(
         backend: &B,
@@ -89,7 +143,8 @@ pub trait Mixer<B: Backend, Q: QuantFormat>: 'static {
         layer: MixerLayer<'_, '_, '_, B, Q, Self, T>,
         shape: StepShape,
         x: &B::Buffer,
-        states: &mut [Held<'_, B, Self::State>],
+        states: UsedStates<'_, '_, B, Self::State>,
+        passed: &mut Passed<'_, B>,
         out: &mut B::Buffer,
     ) -> Result<()>;
 }
@@ -114,20 +169,27 @@ where
         backend: &B,
         layer: (&Self::Params, &Self::Weights),
         terms: &Self::Terms<T::Record>,
-        effect: Effect,
+        effects: &[Effect],
     ) -> Result<()> {
-        check_either::<B, Q, A, C, T>(backend, layer.0, layer.1, terms.as_ref(), effect)
+        check_either::<B, Q, A, C, T>(backend, layer.0, layer.1, terms.as_ref(), effects)
     }
 
     fn check(
         params: &Self::Params,
         weights: &Self::Weights,
-        state: &<Self::State as State<B>>::Params,
-        effect: Effect,
+        states: &[(&<Self::State as State<B>>::Params, Effect)],
+        passing: Passing,
     ) -> Result<()> {
-        match (params, weights, state) {
-            (Or::First(p), Or::First(w), Or::First(s)) => A::check(p, w, s, effect),
-            (Or::Second(p), Or::Second(w), Or::Second(s)) => C::check(p, w, s, effect),
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        for &(state, effect) in states {
+            match state {
+                Or::First(state) => first.push((state, effect)),
+                Or::Second(state) => second.push((state, effect)),
+            }
+        }
+        match (params, weights) {
+            (Or::First(p), Or::First(w)) if second.is_empty() => A::check(p, w, &first, passing),
+            (Or::Second(p), Or::Second(w)) if first.is_empty() => C::check(p, w, &second, passing),
             _ => Err(mixed()),
         }
     }
@@ -139,23 +201,31 @@ where
         (weights, terms, keep): MixerLayer<'_, '_, '_, B, Q, Self, T>,
         shape: StepShape,
         x: &B::Buffer,
-        states: &mut [Held<'_, B, Self::State>],
+        states: UsedStates<'_, '_, B, Self::State>,
+        passed: &mut Passed<'_, B>,
         out: &mut B::Buffer,
     ) -> Result<()> {
         let (mut first, mut second) = (Vec::new(), Vec::new());
-        for held in states {
-            match held.reborrow().split() {
-                Or::First(own) => first.push(own),
-                Or::Second(own) => second.push(own),
+        for state in states {
+            let (mut firsts, mut seconds) = (Vec::new(), Vec::new());
+            for held in state {
+                match held.reborrow().split() {
+                    Or::First(own) => firsts.push(own),
+                    Or::Second(own) => seconds.push(own),
+                }
             }
+            first.push(firsts);
+            second.push(seconds);
         }
         let empty = (A::Terms::default(), C::Terms::default());
         match (params, weights, arms(terms.as_ref(), (&empty.0, &empty.1))) {
-            (Or::First(p), Or::First(w), (Some(t), _)) if second.is_empty() => {
-                A::encode::<T>(backend, batch, p, (w, t, keep), shape, x, &mut first, out)
+            (Or::First(p), Or::First(w), (Some(t), _)) if second.iter().all(Vec::is_empty) => {
+                let layer = (w, t, keep);
+                A::encode::<T>(backend, batch, p, layer, shape, x, &mut first, passed, out)
             }
-            (Or::Second(p), Or::Second(w), (_, Some(t))) if first.is_empty() => {
-                C::encode::<T>(backend, batch, p, (w, t, keep), shape, x, &mut second, out)
+            (Or::Second(p), Or::Second(w), (_, Some(t))) if first.iter().all(Vec::is_empty) => {
+                let layer = (w, t, keep);
+                C::encode::<T>(backend, batch, p, layer, shape, x, &mut second, passed, out)
             }
             _ => Err(mixed()),
         }
@@ -185,20 +255,20 @@ where
         backend: &B,
         layer: (&Self::Params, &Self::Weights),
         terms: &Self::Terms<T::Record>,
-        effect: Effect,
+        effects: &[Effect],
     ) -> Result<()> {
-        check_either::<B, Q, A, C, T>(backend, layer.0, layer.1, terms.as_ref(), effect)
+        check_either::<B, Q, A, C, T>(backend, layer.0, layer.1, terms.as_ref(), effects)
     }
 
     fn check(
         params: &Self::Params,
         weights: &Self::Weights,
-        state: &<Self::State as State<B>>::Params,
-        effect: Effect,
+        states: &[(&<Self::State as State<B>>::Params, Effect)],
+        passing: Passing,
     ) -> Result<()> {
         match (params, weights) {
-            (Or::First(p), Or::First(w)) => A::check(p, w, state, effect),
-            (Or::Second(p), Or::Second(w)) => C::check(p, w, state, effect),
+            (Or::First(p), Or::First(w)) => A::check(p, w, states, passing),
+            (Or::Second(p), Or::Second(w)) => C::check(p, w, states, passing),
             _ => Err(mixed()),
         }
     }
@@ -210,16 +280,19 @@ where
         (weights, terms, keep): MixerLayer<'_, '_, '_, B, Q, Self, T>,
         shape: StepShape,
         x: &B::Buffer,
-        states: &mut [Held<'_, B, Self::State>],
+        states: UsedStates<'_, '_, B, Self::State>,
+        passed: &mut Passed<'_, B>,
         out: &mut B::Buffer,
     ) -> Result<()> {
         let empty = (A::Terms::default(), C::Terms::default());
         match (params, weights, arms(terms.as_ref(), (&empty.0, &empty.1))) {
             (Or::First(p), Or::First(w), (Some(t), _)) => {
-                A::encode::<T>(backend, batch, p, (w, t, keep), shape, x, states, out)
+                let layer = (w, t, keep);
+                A::encode::<T>(backend, batch, p, layer, shape, x, states, passed, out)
             }
             (Or::Second(p), Or::Second(w), (_, Some(t))) => {
-                C::encode::<T>(backend, batch, p, (w, t, keep), shape, x, states, out)
+                let layer = (w, t, keep);
+                C::encode::<T>(backend, batch, p, layer, shape, x, states, passed, out)
             }
             _ => Err(mixed()),
         }
@@ -231,12 +304,12 @@ type ArmTerms<B, Q, A, C, R> = Or<<A as Mixer<B, Q>>::Terms<R>, <C as Mixer<B, Q
 
 /// A [`Mixer`] that names its terms' slots, for term files.
 pub trait MixerSlots<B: Backend, Q: QuantFormat>: Mixer<B, Q> {
-    /// Visits each of `terms`' slots that a layer of `params` and `weights`, using its state as `effect` says, runs a product for, by
+    /// Visits each of `terms`' slots that a layer of `params` and `weights`, using its states as `effects` say, runs a product for, by
     /// name.
     fn slots<R: Send + Sync>(
         layer: (&Self::Params, &Self::Weights),
         terms: &mut Self::Terms<R>,
-        effect: Effect,
+        effects: &[Effect],
         visit: &mut impl SlotVisit<R>,
     ) -> Result<()>;
 }
@@ -252,10 +325,10 @@ where
     fn slots<R: Send + Sync>(
         (params, weights): (&Self::Params, &Self::Weights),
         terms: &mut Self::Terms<R>,
-        effect: Effect,
+        effects: &[Effect],
         visit: &mut impl SlotVisit<R>,
     ) -> Result<()> {
-        either_slots::<B, Q, A, C, R>(params, weights, terms, effect, visit)
+        either_slots::<B, Q, A, C, R>(params, weights, terms, effects, visit)
     }
 }
 
@@ -270,10 +343,10 @@ where
     fn slots<R: Send + Sync>(
         (params, weights): (&Self::Params, &Self::Weights),
         terms: &mut Self::Terms<R>,
-        effect: Effect,
+        effects: &[Effect],
         visit: &mut impl SlotVisit<R>,
     ) -> Result<()> {
-        either_slots::<B, Q, A, C, R>(params, weights, terms, effect, visit)
+        either_slots::<B, Q, A, C, R>(params, weights, terms, effects, visit)
     }
 }
 
@@ -282,7 +355,7 @@ fn either_slots<B, Q, A, C, R>(
     params: &Or<A::Params, C::Params>,
     weights: &Or<A::Weights, C::Weights>,
     terms: &mut Option<ArmTerms<B, Q, A, C, R>>,
-    effect: Effect,
+    effects: &[Effect],
     visit: &mut impl SlotVisit<R>,
 ) -> Result<()>
 where
@@ -297,8 +370,8 @@ where
         Or::Second(_) => Or::Second(C::Terms::default()),
     });
     match (params, weights, terms) {
-        (Or::First(p), Or::First(w), Or::First(t)) => A::slots((p, w), t, effect, visit),
-        (Or::Second(p), Or::Second(w), Or::Second(t)) => C::slots((p, w), t, effect, visit),
+        (Or::First(p), Or::First(w), Or::First(t)) => A::slots((p, w), t, effects, visit),
+        (Or::Second(p), Or::Second(w), Or::Second(t)) => C::slots((p, w), t, effects, visit),
         _ => Err(mixed()),
     }
 }
@@ -326,7 +399,7 @@ fn check_either<B, Q, A, C, T>(
     params: &Or<A::Params, C::Params>,
     weights: &Or<A::Weights, C::Weights>,
     terms: Option<&ArmTerms<B, Q, A, C, T::Record>>,
-    effect: Effect,
+    effects: &[Effect],
 ) -> Result<()>
 where
     B: Backend,
@@ -338,10 +411,10 @@ where
     match (params, weights, terms) {
         (_, _, None) => Ok(()),
         (Or::First(p), Or::First(w), Some(Or::First(t))) => {
-            A::check_terms::<T>(backend, (p, w), t, effect)
+            A::check_terms::<T>(backend, (p, w), t, effects)
         }
         (Or::Second(p), Or::Second(w), Some(Or::Second(t))) => {
-            C::check_terms::<T>(backend, (p, w), t, effect)
+            C::check_terms::<T>(backend, (p, w), t, effects)
         }
         _ => Err(mixed()),
     }

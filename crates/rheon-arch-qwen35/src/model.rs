@@ -66,10 +66,11 @@ impl<Q: QuantFormat> Model for Qwen35Model<Q> {
         for layer in 0..config.layers.len() {
             let layer = u16::try_from(layer)
                 .map_err(|_| Error::InvalidConfig(format!("{} layers", config.layers.len())))?;
-            layout.push(Work::Mixer(StateUse {
+            let used = StateUse {
                 state: layer,
                 effect: Effect::Writes,
-            }));
+            };
+            layout.push(Work::Mixer(used.into()));
             layout.push(Work::Experts(layer, Some(())));
         }
         Ok(layout)
@@ -296,7 +297,7 @@ where
         states.push(state);
         let norm = |which: &str| loader.tensor(&format!("{name}.{which}.weight"), &[c.hidden]);
         parts.push(Part {
-            work: Work::Mixer((used, params, weights)),
+            work: Work::Mixer((used.into(), params, weights)),
             shortcut: Some(PlainWeights {
                 norm: norm("input_layernorm")?,
             }),

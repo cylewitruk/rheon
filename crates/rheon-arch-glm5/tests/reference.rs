@@ -126,7 +126,9 @@ fn names(plan: &StepPlan<Backend>) -> Vec<Vec<String>> {
     (0..stages.len())
         .map(|at| {
             let block = &stages[at].block;
-            if let Block::ResidualEnter { sublayer: s } | Block::ResidualStep { next: s } = block {
+            if let Block::ResidualEnter { sublayer: s, .. } | Block::ResidualStep { next: s } =
+                block
+            {
                 sublayer = *s;
             }
             let own = |part: &str| format!("{}.{}.{part}", sublayer / 2, sublayer % 2);

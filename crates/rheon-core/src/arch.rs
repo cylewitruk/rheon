@@ -4,7 +4,7 @@
 use serde::de::DeserializeOwned;
 
 use crate::{
-    Backend, BufferId, ExpertCatalog, Experts, Result,
+    Backend, BufferId, Error, ExpertCatalog, Experts, Result,
     ir::{Block, PlanCtx, Stage, StateUse, StepPlan, StepShape},
     lower::LowerCx,
 };
@@ -100,6 +100,19 @@ pub trait SequenceState: Send {
     /// State `used` of this sequence and of `step`, with no more access than its effect needs. Lowering reaches a staged step only
     /// this way, so it can't swap the steps of two sequences.
     fn held<'a>(&'a self, step: &'a mut Self::Pending, used: StateUse) -> Result<Self::Held<'a>>;
+    /// The states `used` of this sequence and of `step`, in that order, each as [`held`](Self::held) gives it: for a stage that uses
+    /// several. A state is used once. By default, one state alone.
+    fn held_each<'a>(
+        &'a self,
+        step: &'a mut Self::Pending,
+        used: &[StateUse],
+    ) -> Result<Vec<Self::Held<'a>>> {
+        match used {
+            [] => Ok(Vec::new()),
+            [one] => Ok(vec![self.held(step, *one)?]),
+            _ => Err(Error::Unsupported("a stage that uses several states")),
+        }
+    }
     /// Whether nothing can write `step`'s buffers any more. Asked once its work has completed: a buffer still
     /// [in use](crate::DeviceBuffer::in_use) then may have a writer that someone kept. Work outside the step must not
     /// read them before they publish, as that also counts as use. Also, if any of its rows are `accepted`, whether all that makes them

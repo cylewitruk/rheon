@@ -14,7 +14,7 @@ use rheon_core::{
 use rheon_decoder::{
     Copied, Decoder, DraftLayout, Gated, GatedWeights, Layout, Loaded, LoadedDraft, Model, NGrams,
     NGramsParams, NGramsWeights, NoTokens, Part, Routed, Scaled, StreamJoin, StreamJoinParams,
-    StreamJoinWeights, Table, TableParams, TableWeights, Tables, Work,
+    StreamJoinWeights, Table, TableParams, TableWeights, Tables, Uses, Work,
 };
 use rheon_experts::{Part as StackedPart, Stacks};
 use rheon_layers_attn::{AttendPicked, PickBlocks, PoolKeys, Rotate, Softmax};
@@ -115,7 +115,7 @@ pub type Qwen4Plain<B, Q> = Decoder<Qwen4Dense<Q>, B>;
 const GUESSES: &str = "mtp.";
 
 /// Each layer: n-grams with a state of their own if the settings say, what reads the past with its state, then what follows it.
-fn layout(config: &Config, follows: Work<StateUse, ()>) -> Result<Layout> {
+fn layout(config: &Config, follows: &Work<Uses, (), StateUse>) -> Result<Layout> {
     config.validate()?;
     let layers = config.layers.len();
     let ngrams = config.ngrams.as_ref().map_or(&[][..], |n| &n.layers[..]);
@@ -133,10 +133,10 @@ fn layout(config: &Config, follows: Work<StateUse, ()>) -> Result<Layout> {
         if let Some(at) = ngrams.iter().position(|&l| l == layer) {
             layout.push(Work::Tokens(state(layers + at)?));
         }
-        layout.push(Work::Mixer(state(layer)?));
+        layout.push(Work::Mixer(state(layer)?.into()));
         let follows = match follows {
-            Work::Experts(_, shared) => Work::Experts(state(layer)?.state, shared),
-            other => other,
+            Work::Experts(_, shared) => Work::Experts(state(layer)?.state, *shared),
+            other => other.clone(),
         };
         layout.push(follows);
     }
@@ -145,7 +145,7 @@ fn layout(config: &Config, follows: Work<StateUse, ()>) -> Result<Layout> {
 
 /// The layer that guesses, if the settings ask for it: what reads the past over pairs, with a state after the layers' and the
 /// n-grams', then what follows it, whose experts are a layer of their own after the layers'; then the waiting row's state.
-fn draft_layout(config: &Config, follows: Work<StateUse, ()>) -> Result<Option<DraftLayout>> {
+fn draft_layout(config: &Config, follows: Work<Uses, (), StateUse>) -> Result<Option<DraftLayout>> {
     if !config.guessing {
         return Ok(None);
     }
@@ -158,7 +158,7 @@ fn draft_layout(config: &Config, follows: Work<StateUse, ()>) -> Result<Option<D
         other => other,
     };
     Ok(Some(DraftLayout {
-        parts: vec![Work::Mixer(pairs), follows],
+        parts: vec![Work::Mixer(pairs.into()), follows],
         waiting: pairs.state + 1,
     }))
 }
@@ -174,7 +174,7 @@ impl<Q: QuantFormat, H: TableRows> Model for Qwen4Moe<Q, H> {
     type Join = StreamJoin;
 
     fn layout(config: &Config) -> Result<Layout> {
-        layout(config, Work::Experts(0, Some(())))
+        layout(config, &Work::Experts(0, Some(())))
     }
 
     fn draft(config: &Config) -> Result<Option<DraftLayout>> {
@@ -204,7 +204,7 @@ impl<Q: QuantFormat> Model for Qwen4Dense<Q> {
         if config.ngrams.is_some() {
             return Err(Error::InvalidConfig("a dense Qwen4 with n-grams".into()));
         }
-        layout(config, Work::Feed(()))
+        layout(config, &Work::Feed(()))
     }
 
     fn draft(config: &Config) -> Result<Option<DraftLayout>> {
@@ -616,9 +616,10 @@ where
     Q: QuantFormat,
     T: TensorSource,
 {
+    let (used, params, weights) = mixer;
     Ok([
         Part {
-            work: Work::Mixer(mixer),
+            work: Work::Mixer((used.into(), params, weights)),
             shortcut: Some(reader.streams(&format!("{name}.attn_hyper_connection"), true)?),
         },
         Part {

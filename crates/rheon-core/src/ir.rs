@@ -81,6 +81,25 @@ pub enum ValueKind {
     Partial,
     /// One number per pick of a route, in its pick order: the gradient of the route's weights.
     Weights,
+    /// What a part passes to later parts of the step beside its rows, such as per-row picks or masks.
+    Passed,
+}
+
+/// How many values of the step a stage reads and writes beside its rows, each [`ValueKind::Passed`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Passing {
+    /// Read, as earlier stages wrote them.
+    pub reads: usize,
+    /// Written, for later stages.
+    pub writes: usize,
+}
+
+impl Passing {
+    /// None either way.
+    pub const NONE: Self = Self {
+        reads: 0,
+        writes: 0,
+    };
 }
 
 impl ValueKind {
@@ -91,7 +110,7 @@ impl ValueKind {
             Self::Mix => Some(Self::Mix),
             Self::Partial => Some(Self::Partial),
             Self::Route => Some(Self::Weights),
-            Self::Tokens | Self::Picks | Self::Weights => None,
+            Self::Tokens | Self::Picks | Self::Weights | Self::Passed => None,
         }
     }
 }
@@ -105,6 +124,8 @@ pub enum Block {
     ResidualEnter {
         /// Sublayer entered.
         sublayer: u16,
+        /// Whether it also reads the mix of the sublayer before, written back already: a second input.
+        previous: bool,
     },
     /// Writes a sublayer's output back to the streams with its mix, then enters the next sublayer.
     ResidualStep {
@@ -117,11 +138,16 @@ pub enum Block {
     ResidualMerge {
         /// The architecture's index of the norm.
         norm: u16,
+        /// Whether it also reads the last sublayer's mix: a second input.
+        previous: bool,
     },
-    /// Attention (or a recurrent mixer in its place) for the step's tokens.
+    /// Attention (or a recurrent mixer in its place) for the step's tokens: its rows, then the values it reads, in; its rows, then the
+    /// values it writes, out.
     Attention {
         /// Sublayer index.
         sublayer: u16,
+        /// The values of the step it reads and writes beside its rows.
+        passing: Passing,
     },
     /// Adds to the streams what a part makes of the step's tokens and a state of its own: streams and tokens in, streams out.
     TokenStreams {
@@ -208,8 +234,11 @@ pub enum Block {
         /// Whether the device decides.
         decided: bool,
     },
-    /// The last row of each sequence.
-    LastRows,
+    /// The last row of each sequence: of the streams, and of a mix if `mix`, a second input and output.
+    LastRows {
+        /// Whether it also picks a mix's rows.
+        mix: bool,
+    },
     /// LM head: a final row to logits.
     Head,
     /// Each row's best token from its scores, on the device ([`best_token`](crate::best_token)).
@@ -264,7 +293,7 @@ impl Block {
             Self::Combine { .. } => "combine",
             Self::MoeShared { .. } => "moe-shared",
             Self::DraftInput { .. } => "draft-input",
-            Self::LastRows => "last-rows",
+            Self::LastRows { .. } => "last-rows",
             Self::Head => "head",
             Self::Best => "best",
             Self::Choose => "choose",
@@ -277,20 +306,33 @@ impl Block {
 
     /// Kinds of the values the block reads and writes, in operand order.
     pub fn signature(&self) -> Signature {
-        use ValueKind::{Activation, Mix, Partial, Picks, Route, Tokens};
+        use ValueKind::{Activation, Mix, Partial, Passed, Picks, Route, Tokens};
         let (inputs, outputs) = match *self {
             Self::Embed => (vec![Tokens], vec![Activation]),
-            Self::ResidualEnter { .. } => (vec![Activation], vec![Activation, Mix]),
+            Self::ResidualEnter { previous, .. } => {
+                (and_mix(vec![Activation], previous), vec![Activation, Mix])
+            }
             Self::ResidualStep { .. } => (
                 vec![Activation, Activation, Mix],
                 vec![Activation, Activation, Mix],
             ),
             Self::ResidualExit => (vec![Activation, Activation, Mix], vec![Activation]),
-            Self::Attention { .. }
-            | Self::FeedForward { .. }
-            | Self::ResidualMerge { .. }
-            | Self::LastRows
-            | Self::Head => (vec![Activation], vec![Activation]),
+            Self::Attention { passing, .. } => {
+                let reads = vec![Passed; passing.reads];
+                let writes = vec![Passed; passing.writes];
+                (
+                    [Activation].into_iter().chain(reads).collect(),
+                    [Activation].into_iter().chain(writes).collect(),
+                )
+            }
+            Self::ResidualMerge { previous, .. } => {
+                (and_mix(vec![Activation], previous), vec![Activation])
+            }
+            Self::LastRows { mix } => (
+                and_mix(vec![Activation], mix),
+                and_mix(vec![Activation], mix),
+            ),
+            Self::FeedForward { .. } | Self::Head => (vec![Activation], vec![Activation]),
             Self::Add => (vec![Activation, Activation], vec![Activation]),
             Self::Best | Self::Choose => (vec![Activation], vec![Tokens]),
             Self::TokenStreams { .. } | Self::DraftInput { decided: false } => {
@@ -345,14 +387,28 @@ impl Block {
                 none(n.inputs.len()),
                 none(n.outputs.len()),
             ),
-            Self::ResidualEnter { .. } => (all(1), all(1), vec![false, true]),
+            Self::ResidualEnter { .. } => {
+                let inputs = n.inputs.len();
+                (all(inputs), all(inputs), vec![false, true])
+            }
             Self::ResidualStep { .. } => (all(3), all(3), vec![false, false, true]),
             Self::ResidualExit => (all(3), all(3), none(1)),
-            Self::ResidualMerge { .. }
-            | Self::Attention { .. }
-            | Self::FeedForward { .. }
-            | Self::Head => (all(1), all(1), none(1)),
-            Self::LastRows => (all(1), none(1), none(1)),
+            // The values a mixer passes have no gradient.
+            Self::Attention { passing, .. } => {
+                let inputs = 1 + passing.reads;
+                let mut differentiable = none(inputs);
+                differentiable[0] = true;
+                (differentiable, all(inputs), none(1 + passing.writes))
+            }
+            Self::ResidualMerge { .. } => {
+                let inputs = n.inputs.len();
+                (all(inputs), all(inputs), none(1))
+            }
+            Self::FeedForward { .. } | Self::Head => (all(1), all(1), none(1)),
+            Self::LastRows { .. } => {
+                let inputs = n.inputs.len();
+                (all(inputs), none(inputs), none(n.outputs.len()))
+            }
             Self::Add => (all(2), none(2), none(1)),
             Self::TokenStreams { .. } | Self::DraftInput { decided: false } => {
                 (vec![true, false], all(2), none(1))
@@ -385,6 +441,14 @@ impl Block {
             reads_outputs,
         }
     }
+}
+
+/// `kinds`, then a [`ValueKind::Mix`] if `mix`.
+fn and_mix(mut kinds: Vec<ValueKind>, mix: bool) -> Vec<ValueKind> {
+    if mix {
+        kinds.push(ValueKind::Mix);
+    }
+    kinds
 }
 
 /// Operand and result kinds of a block.

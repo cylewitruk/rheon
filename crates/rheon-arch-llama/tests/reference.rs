@@ -105,7 +105,7 @@ fn names(plan: &StepPlan<Backend>) -> Vec<Vec<String>> {
     blocks
         .map(|block| {
             let before = part;
-            if let Block::ResidualEnter { sublayer } | Block::ResidualStep { next: sublayer } =
+            if let Block::ResidualEnter { sublayer, .. } | Block::ResidualStep { next: sublayer } =
                 block
             {
                 part = *sublayer;

@@ -11,7 +11,7 @@ use rheon_layers_residual::{Residual, Streams as _};
 use rheon_mixers::Mixer;
 use rheon_states::{Decided, Held, KeptPaired, Paired, State, States};
 
-use super::{Decoder, KeptOf, StateOf};
+use super::{Decoder, KeptOf, StateOf, map_mix};
 use crate::{DraftJoin, Ends, ExpertPart, Feed, Model, TokenPart};
 
 type Cx<'a, 'b, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
@@ -222,14 +222,9 @@ where
     };
     let b = &*d.backend;
     let v = &*cx.values;
-    let mut pick = |buffer| gather::<B, M::Quant, M::Join>(b, cx.batch, buffer, &last);
+    let mut pick = |buffer: &B::Buffer| gather::<B, M::Quant, M::Join>(b, cx.batch, buffer, &last);
     let (streams, output) = (v.buffer(stage.inputs[0])?, v.buffer(stage.inputs[1])?);
-    let mix = match v.mix(stage.inputs[2])? {
-        Mix::Unit => Mix::Unit,
-        Mix::Buffers(buffers) => {
-            Mix::Buffers(buffers.iter().map(&mut pick).collect::<Result<_>>()?)
-        }
-    };
+    let mix = map_mix(v.mix(stage.inputs[2])?, &mut pick)?;
     Ok(Some((pick(streams)?, pick(output)?, mix)))
 }
 

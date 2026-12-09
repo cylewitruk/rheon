@@ -176,6 +176,10 @@ impl<S: SequenceState, B: Backend> StepSequence<'_, S, B> {
     fn held(&mut self, used: StateUse) -> Result<S::Held<'_>> {
         self.state.held(&mut self.staged.step, used)
     }
+
+    fn held_each(&mut self, used: &[StateUse]) -> Result<Vec<S::Held<'_>>> {
+        self.state.held_each(&mut self.staged.step, used)
+    }
 }
 
 /// The sequences of a step, in batch order, which lowering can't change.
@@ -195,6 +199,12 @@ impl<'a, S: SequenceState, B: Backend> StepSequences<'a, S, B> {
     /// State `used` of each sequence. Lowerers reach it through [`StageSequences`](lower::StageSequences).
     pub fn held(&mut self, used: StateUse) -> Result<Vec<S::Held<'_>>> {
         self.0.iter_mut().map(|s| s.held(used)).collect()
+    }
+
+    /// States `used` of each sequence, one list a sequence, in `used`'s order. Lowerers reach them through
+    /// [`StageSequences`](lower::StageSequences).
+    pub fn held_each(&mut self, used: &[StateUse]) -> Result<Vec<Vec<S::Held<'_>>>> {
+        self.0.iter_mut().map(|s| s.held_each(used)).collect()
     }
 }
 

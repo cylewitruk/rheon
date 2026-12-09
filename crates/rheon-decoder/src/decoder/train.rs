@@ -10,7 +10,7 @@ use rheon_core::{
     Backend, DType, DeviceBuffer as _, Error, ParamKey, ParamUse, ProductKey, ReadBack,
     RecordArithmetic, Result, TensorDesc, TensorFile,
     capability::{Stats, Trains},
-    ir::{Back, Block, Bound, GradientUse, Stage, Training, ValueId, ValueKind, Wiring},
+    ir::{Back, Block, Bound, GradientUse, Passing, Stage, Training, ValueId, ValueKind, Wiring},
     lower::LowerCx,
     params::Lent,
 };
@@ -262,19 +262,30 @@ where
         Ok(())
     }
 
+    /// Not of a part that uses several states or passes values, nor of an entry or merge that reads a mix written back already.
     fn owns_back(&self, back: &Back) -> bool {
-        matches!(
-            back.of,
-            Block::Attention { .. }
-                | Block::FeedForward { .. }
-                | Block::ResidualEnter { .. }
-                | Block::ResidualExit
-                | Block::ResidualMerge { norm: 0 }
-                | Block::HeadStats {
-                    targets: ValueKind::Tokens,
-                    ..
-                }
-        )
+        match back.of {
+            Block::Attention {
+                sublayer,
+                passing: Passing::NONE,
+            } => self.part(sublayer).is_ok_and(|part| {
+                matches!(&part.work, Work::Mixer((uses, ..)) if uses.states.len() == 1 && uses.passing() == Passing::NONE)
+            }),
+            Block::FeedForward { .. }
+            | Block::ResidualEnter {
+                previous: false, ..
+            }
+            | Block::ResidualExit
+            | Block::ResidualMerge {
+                norm: 0,
+                previous: false,
+            }
+            | Block::HeadStats {
+                targets: ValueKind::Tokens,
+                ..
+            } => true,
+            _ => false,
+        }
     }
 
     fn lower_back(
@@ -295,7 +306,7 @@ where
         };
         let wiring = back.wiring(&stage.inputs, &stage.outputs)?;
         match &back.of {
-            Block::Attention { sublayer } => {
+            Block::Attention { sublayer, .. } => {
                 self.attention_back(*sublayer, (back, &wiring), lent, cx)
             }
             Block::FeedForward {
@@ -435,8 +446,13 @@ where
         cx: &mut Cx<'_, '_, M, B>,
     ) -> Result<()> {
         let b = &*self.backend;
-        let Work::Mixer((used, params, weights)) = &self.part(sublayer)?.work else {
+        let Work::Mixer((mixer, params, weights)) = &self.part(sublayer)?.work else {
             return Err(super::other_kind(sublayer));
+        };
+        let ([used], Passing::NONE) = (&mixer.states[..], mixer.passing()) else {
+            return Err(Error::Unsupported(
+                "the backward of a part that uses several states or passes values",
+            ));
         };
         let Work::Mixer(terms) = self.part_terms(sublayer)? else {
             return Err(super::other_kind(sublayer));
@@ -465,7 +481,7 @@ where
         M::Mixer::slots(
             layer,
             &mut borrowed,
-            used.effect,
+            &[used.effect],
             &mut within(&at, &mut within("parts", &mut records)),
         )?;
         let records = records.records();
@@ -479,7 +495,7 @@ where
         let encoded = M::Mixer::slots(
             layer,
             &mut grads,
-            used.effect,
+            &[used.effect],
             &mut within(&at, &mut within("parts", &mut lend(lent, &records))),
         )
         .and_then(|()| {
@@ -505,7 +521,7 @@ where
         let returned = M::Mixer::slots(
             layer,
             &mut grads,
-            used.effect,
+            &[used.effect],
             &mut within(&at, &mut within("parts", &mut give_back(lent))),
         );
         encoded?;
@@ -655,7 +671,10 @@ where
         let (b, shortcut) = (&*self.backend, &self.loaded.shortcut);
         let v = &*cx.values;
         match *of {
-            Block::ResidualEnter { sublayer } => {
+            Block::ResidualEnter {
+                sublayer,
+                previous: false,
+            } => {
                 let weights = self.joins(sublayer)?;
                 let streams = v.buffer(needed(wiring.inputs[0], "streams")?)?;
                 let dinput = wiring.gradients[0].map(|d| v.buffer(d)).transpose()?;
@@ -699,7 +718,10 @@ where
                     None => Ok(()),
                 }
             }
-            Block::ResidualMerge { norm: 0 } => {
+            Block::ResidualMerge {
+                norm: 0,
+                previous: false,
+            } => {
                 let streams = v.buffer(needed(wiring.inputs[0], "streams")?)?;
                 let dout = v.buffer(needed(wiring.gradients[0], "output's gradient")?)?;
                 let Some(at) = wiring.contributions[0] else {

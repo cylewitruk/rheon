@@ -2028,7 +2028,10 @@ dependencies = [
  "rheon-layers-residual",
  "rheon-layers-ssm",
  "rheon-mixers",
+ "rheon-parallel-expert",
+ "rheon-plan",
  "rheon-states",
+ "rheon-transport-inproc",
  "rheon-weights-safetensors",
  "serde",
 ]

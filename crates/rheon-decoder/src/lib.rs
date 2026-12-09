@@ -31,8 +31,11 @@ pub use tokens::{
     TokenSlots,
 };
 
-use rheon_core::{QuantFormat, Result, ir::StateUse};
-use rheon_layers_residual::ResidualKind;
+use rheon_core::{
+    QuantFormat, Result,
+    ir::{Effect, Passing, StateUse},
+};
+use rheon_layers_residual::{MixReads, ResidualKind};
 use serde::de::DeserializeOwned;
 
 /// The choices of a model.
@@ -69,6 +72,13 @@ pub trait Model: Send + Sync + 'static {
         &[]
     }
 
+    /// Which of its parts' mixes its residual reads once they are written back, as its residual's settings for `config` say
+    /// ([`Streams::mix_reads`](rheon_layers_residual::Streams::mix_reads)): a model is refused unless they agree. By default, none.
+    fn mix_reads(config: &Self::Config) -> MixReads {
+        let _ = config;
+        MixReads::NONE
+    }
+
     /// Whether the [`Tokens`](Work::Tokens) part `part` reads rows of its tables that the host gathers, as tables kept on disk are:
     /// then its ids are made in a stage of their own first, and the step is cut after it and before the part. By default, no part.
     fn rows_from_host(config: &Self::Config, part: u16) -> bool {
@@ -78,7 +88,44 @@ pub trait Model: Send + Sync + 'static {
 }
 
 /// The parts of a model, in order.
-pub type Layout = Vec<Work<StateUse, ()>>;
+pub type Layout = Vec<Work<Uses, (), StateUse>>;
+
+/// What a part that reads the past uses: states, and values of the step that parts pass on, numbered in the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Uses {
+    /// The states it uses, each once. Its mixer is handed them in this order.
+    pub states: Vec<StateUse>,
+    /// The values it reads, each written by an earlier part.
+    pub reads: Vec<u16>,
+    /// The values it writes, each once in the model.
+    pub writes: Vec<u16>,
+}
+
+impl Uses {
+    /// What it does with each of its states, in order.
+    pub fn effects(&self) -> Vec<Effect> {
+        self.states.iter().map(|used| used.effect).collect()
+    }
+
+    /// How many values it reads and writes.
+    pub const fn passing(&self) -> Passing {
+        Passing {
+            reads: self.reads.len(),
+            writes: self.writes.len(),
+        }
+    }
+}
+
+/// One state, and no values.
+impl From<StateUse> for Uses {
+    fn from(used: StateUse) -> Self {
+        Self {
+            states: vec![used],
+            reads: Vec::new(),
+            writes: Vec::new(),
+        }
+    }
+}
 
 /// What a part does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

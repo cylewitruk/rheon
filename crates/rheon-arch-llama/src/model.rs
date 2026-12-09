@@ -37,7 +37,7 @@ impl<Q: QuantFormat> Model for LlamaModel<Q> {
             let state = u16::try_from(layer)
                 .map_err(|_| Error::InvalidConfig(format!("{} layers", config.layers)))?;
             let effect = Effect::Writes;
-            layout.push(Work::Mixer(StateUse { state, effect }));
+            layout.push(Work::Mixer(StateUse { state, effect }.into()));
             layout.push(Work::Feed(()));
         }
         Ok(layout)

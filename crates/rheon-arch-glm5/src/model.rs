@@ -15,8 +15,8 @@ use rheon_core::{
     Set, TensorDesc, TensorSource, WeightArithmetic,
     capability::ExactOn,
     ir::{
-        Bindings, Block, Bound, Effect, Lane, Mix, PlanCtx, Scored, Stage, StateUse, StepPlan,
-        StepShape, ValueId, ValueKind,
+        Bindings, Block, Bound, Effect, Lane, Mix, Passing, PlanCtx, Scored, Stage, StateUse,
+        StepPlan, StepShape, ValueId, ValueKind,
     },
     lower::LowerCx,
     sequence::StepSequence,
@@ -1160,7 +1160,10 @@ where
                         [input, mix] = push(
                             &mut plan,
                             own,
-                            Block::ResidualEnter { sublayer },
+                            Block::ResidualEnter {
+                                sublayer,
+                                previous: false,
+                            },
                             &[streams],
                         );
                     }
@@ -1171,9 +1174,15 @@ where
                     }
                 }
                 let output = match kind {
-                    None => {
-                        push::<B, 1>(&mut plan, own, Block::Attention { sublayer }, &[input])[0]
-                    }
+                    None => push::<B, 1>(
+                        &mut plan,
+                        own,
+                        Block::Attention {
+                            sublayer,
+                            passing: Passing::NONE,
+                        },
+                        &[input],
+                    )[0],
                     Some(kind) => {
                         let at = (layer, kind, input, tokens);
                         Self::feed_forward_stages(&mut plan, config, &choices, own, at)
@@ -1195,12 +1204,22 @@ where
             plan.drop_unread();
             return Ok(plan);
         }
-        let [row] = push(&mut plan, own, Block::ResidualMerge { norm: 0 }, &[streams]);
+        let [row] = push(
+            &mut plan,
+            own,
+            Block::ResidualMerge {
+                norm: 0,
+                previous: false,
+            },
+            &[streams],
+        );
         let read = match (shape, scored) {
             (_, Scored::Nothing) => None,
             // A chunk of one row is its last.
             (StepShape::Prefill { tokens: 1 }, _) | (_, Scored::Every) => Some(row),
-            (_, Scored::Last) => Some(push::<B, 1>(&mut plan, own, Block::LastRows, &[row])[0]),
+            (_, Scored::Last) => {
+                Some(push::<B, 1>(&mut plan, own, Block::LastRows { mix: false }, &[row])[0])
+            }
         };
         let mut picks = None;
         if let Some(read) = read {
@@ -1226,18 +1245,27 @@ where
         matches!(
             block,
             Block::Embed
-                | Block::ResidualEnter { .. }
+                | Block::ResidualEnter {
+                    previous: false,
+                    ..
+                }
                 | Block::ResidualStep { .. }
                 | Block::ResidualExit
-                | Block::ResidualMerge { norm: 0 | 1 }
-                | Block::Attention { .. }
+                | Block::ResidualMerge {
+                    norm: 0 | 1,
+                    previous: false
+                }
+                | Block::Attention {
+                    passing: Passing::NONE,
+                    ..
+                }
                 | Block::FeedForward { .. }
                 | Block::Add
                 | Block::Router { .. }
                 | Block::Moe { .. }
                 | Block::Head
                 | Block::DraftInput { .. }
-                | Block::LastRows
+                | Block::LastRows { mix: false }
         )
     }
 
@@ -1300,14 +1328,14 @@ where
             TensorDesc::count_rows(c.dtype, c.hidden, x.byte_len())
         };
         match &stage.block {
-            Block::ResidualEnter { sublayer } | Block::ResidualStep { next: sublayer }
+            Block::ResidualEnter { sublayer, .. } | Block::ResidualStep { next: sublayer }
                 if usize::from(sublayer / 2) >= own =>
             {
                 self.plain(stage, cx)
             }
-            Block::ResidualMerge { norm: 1 } => self.plain(stage, cx),
+            Block::ResidualMerge { norm: 1, .. } => self.plain(stage, cx),
             Block::DraftInput { decided } => self.draft_join(stage, *decided, cx),
-            Block::LastRows => self.last_rows(stage, cx),
+            Block::LastRows { .. } => self.last_rows(stage, cx),
             Block::Embed => {
                 let mut embedded = b.alloc(&row)?;
                 let tokens = cx.values.buffer(input(0))?;
@@ -1320,7 +1348,7 @@ where
             | Block::ResidualStep { .. }
             | Block::ResidualExit
             | Block::ResidualMerge { .. } => self.residual(rows, stage, cx),
-            Block::Attention { sublayer } => {
+            Block::Attention { sublayer, .. } => {
                 let rows = read(cx)?;
                 self.attention(sublayer / 2, rows, stage, cx)
             }
@@ -1476,8 +1504,24 @@ where
             );
             (x, after)
         };
-        let [input, mix] = push(plan, own, Block::ResidualEnter { sublayer }, &[x]);
-        let [attended] = push(plan, own, Block::Attention { sublayer }, &[input]);
+        let [input, mix] = push(
+            plan,
+            own,
+            Block::ResidualEnter {
+                sublayer,
+                previous: false,
+            },
+            &[x],
+        );
+        let [attended] = push(
+            plan,
+            own,
+            Block::Attention {
+                sublayer,
+                passing: Passing::NONE,
+            },
+            &[input],
+        );
         if matches!(plan.shape(), StepShape::Prefill { .. }) {
             return Ok(());
         }
@@ -1486,7 +1530,15 @@ where
         let at = (own, config.drafts[0].1, input, after);
         let output = Self::feed_forward_stages(plan, config, choices, own, at);
         let [out] = push(plan, own, Block::Add, &[sum, output]);
-        let [row] = push(plan, own, Block::ResidualMerge { norm: 1 }, &[out]);
+        let [row] = push(
+            plan,
+            own,
+            Block::ResidualMerge {
+                norm: 1,
+                previous: false,
+            },
+            &[out],
+        );
         let [guess] = push(plan, own, Block::Head, &[row]);
         if picked {
             let [_best] = push(plan, own, Block::Best, &[guess]);
@@ -1594,7 +1646,7 @@ where
         let input = |at: usize| stage.inputs[at];
         let output = |at: usize| stage.outputs[at];
         match stage.block {
-            Block::ResidualEnter { sublayer } => {
+            Block::ResidualEnter { sublayer, .. } => {
                 let weights = &self.at(sublayer / 2)?.residuals[usize::from(sublayer % 2)];
                 let mut entered = b.alloc(&row)?;
                 let streams = cx.values.buffer(input(0))?;
@@ -2125,7 +2177,7 @@ fn states(block: &Block, own: u16) -> Vec<StateUse> {
         }]
     };
     match block {
-        Block::Attention { sublayer } => vec![StateUse {
+        Block::Attention { sublayer, .. } => vec![StateUse {
             state: sublayer / 2,
             effect: Effect::Writes,
         }],
