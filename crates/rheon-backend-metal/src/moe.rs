@@ -310,9 +310,21 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
                 // SAFETY: `x` holds the rows, which follow each other unless any are taken, and `out` one per pick.
                 unsafe { base::gathered(self, batch, dtype, arithmetic, &matrices, x, out, ends) }
             };
-            for (at, out) in [(0, &gate), (1, &up)] {
-                product(batch, at, (&inputs, rows), out, [hidden, inner])?;
-            }
+            let [gates, ups] = [0, 1].map(matrices);
+            let both = [arithmetic.at(0), arithmetic.at(1)];
+            // SAFETY: `inputs` holds the rows, which follow each other unless any are taken, and `gate` and `up` one per pick.
+            unsafe {
+                base::gathered_both(
+                    self,
+                    batch,
+                    params.dtype,
+                    both,
+                    [&gates, &ups],
+                    (&inputs, rows),
+                    [&gate, &up],
+                    [hidden, inner],
+                )
+            }?;
             let views = [&gate, &up, &act].map(View::clone);
             // SAFETY: all three hold `inner` values per pick.
             unsafe { ffn::activation(self, batch, params, total * inner, views) }?;
@@ -716,9 +728,52 @@ mod tests {
         RecordLayout::new(shapes.map(|[r, c]| (r, c, DenseLayout(dtype)))).unwrap()
     }
 
+    /// Dense experts are a launch for gate and up and one for down, which read every expert by address and write their own outputs.
+    #[test]
+    fn dense_experts_are_a_launch_for_gate_and_up_and_one_for_down() {
+        let backend = Backend::new().unwrap();
+        if !backend.kernels.read_addresses() {
+            return;
+        }
+        let dtype = DType::BF16;
+        let layout = layout(dtype);
+        let (_slots, experts) = experts(&backend, &layout);
+        let records: Vec<u64> = experts.iter().map(|e| e.lease.buffer().0.id()).collect();
+        let x = buffer(&backend, dtype, [3, 4]);
+        let mut out = buffer(&backend, dtype, [2, 4]);
+        let mut batch = batch(&backend);
+        MoeExperts::<Swiglu, Dense>::moe_experts(
+            &backend,
+            &mut batch,
+            &params(dtype),
+            &layout,
+            &RecordArithmetic::default(),
+            &x,
+            experts,
+            &mut out,
+        )
+        .unwrap();
+        let launches = recorded(&batch);
+        let [take, both, act, down] = &launches[..] else {
+            panic!("{launches:?}")
+        };
+        let inputs = take[1][0];
+        // The rows, then each record each time a tile reaches it; a small table goes with the launch.
+        let [read, written] = both;
+        let reached = [inputs, records[0], records[1], records[0], records[1]];
+        assert!(read.ends_with(&reached), "{read:?}");
+        let (gate, up) = (written[0], written[1]);
+        assert_ne!(gate, up);
+        assert_eq!(act[0], [gate, up]);
+        let reached = [act[1][0], records[0], records[1]];
+        assert!(down[0].ends_with(&reached), "{down:?}");
+        assert_eq!(down[1], [out.0.id()]);
+    }
+
+    /// Without reads by address, each expert's matrix is a launch of its own.
     #[test]
     fn experts_say_what_they_read_and_write() {
-        let backend = Backend::new().unwrap();
+        let backend = Backend::new().unwrap().without_addresses();
         let dtype = DType::BF16;
         let layout = layout(dtype);
         let (_slots, experts) = experts(&backend, &layout);

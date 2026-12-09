@@ -655,6 +655,7 @@ impl Kernel {
             Family::Picked => true,
             Family::Fused => self.template != "fused_rows",
             Family::Palette => !matches!(self.template, "list_picked" | "decode_palette"),
+            Family::Rows => self.template == "gemv_listed",
             _ => false,
         }
     }
@@ -765,6 +766,15 @@ impl Kernels {
     pub fn names(&self) -> Vec<String> {
         let compiled = self.compiled.lock().unwrap_or_else(PoisonError::into_inner);
         compiled.keys().map(Kernel::to_string).collect()
+    }
+
+    /// The same device's kernels, as a device that reads nothing by address has them.
+    #[cfg(all(test, feature = "moe"))]
+    pub fn without_addresses(&self) -> Self {
+        Self {
+            addresses: false,
+            ..Self::new(self.device.clone())
+        }
     }
 
     /// Makes kernels fail from now on: one, or all of a template.

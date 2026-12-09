@@ -1888,6 +1888,92 @@ mod tests {
         Usage, Use, View, decode_with, paletted_matrix, parts, product, quantized, reads,
     };
 
+    /// A call of two dense experts and a quantized one: the dense pair is one listed launch and the quantized one another; each writes
+    /// its own rows, the bytes of a call per expert.
+    #[cfg(feature = "moe")]
+    #[test]
+    fn dense_runs_are_listed_beside_quantized_experts() {
+        use rheon_core::DenseMatrix;
+
+        use crate::base::{Matrix, dense as held, gathered};
+
+        let [rows, cols] = [32, 512];
+        let bf16 = |count: usize, seed: usize| -> Vec<u8> {
+            (0..count)
+                .flat_map(|i| {
+                    half::bf16::from_f32(
+                        f32::from(u8::try_from((i * 31 + seed * 7) % 17).unwrap()) / 16.0 - 0.5,
+                    )
+                    .to_le_bytes()
+                })
+                .collect()
+        };
+        let backend = Backend::new().unwrap();
+        if !backend.kernels.read_addresses() {
+            return;
+        }
+        // The call whole, or a call an expert.
+        let run = |whole: bool| {
+            let backend = &backend;
+            let dense = |seed| {
+                let bytes = bf16(rows * cols, seed);
+                let view =
+                    TensorView::new(TensorDesc::new(DType::BF16, [rows, cols]), &bytes).unwrap();
+                held(backend, &DenseMatrix::new(view).unwrap()).unwrap()
+            };
+            let (first, second) = (dense(1), dense(2));
+            let quantized = Matrix::from(zeros(backend, [rows, cols]));
+            let matrices = [(&first, 2), (&second, 1), (&quantized, 3)];
+            let x = backend
+                .upload(
+                    &TensorView::new(TensorDesc::new(DType::BF16, [6, cols]), &bf16(6 * cols, 3))
+                        .unwrap(),
+                )
+                .unwrap();
+            let poisoned = vec![0xa5; 6 * rows * 2];
+            let out = backend
+                .upload(
+                    &TensorView::new(TensorDesc::new(DType::BF16, [6, rows]), &poisoned).unwrap(),
+                )
+                .unwrap();
+            let queue = backend.new_queue().unwrap();
+            let mut batch = queue.batch();
+            let picked: Vec<usize> = (0..6).collect();
+            let calls: Vec<&[_]> = if whole {
+                vec![&matrices]
+            } else {
+                matrices.chunks(1).collect()
+            };
+            let mut at = 0;
+            for call in calls {
+                let count: usize = call.iter().map(|(_, count)| count).sum();
+                let out = all_of(&out).part(DType::BF16, at * rows, count * rows);
+                // SAFETY: `x` holds the rows, which follow each other, and `out` a row for each.
+                unsafe {
+                    gathered(
+                        backend,
+                        &mut batch,
+                        DType::BF16,
+                        StoredWeights,
+                        call,
+                        (&all_of(&x), &picked[at..at + count]),
+                        &out,
+                        [cols, rows],
+                    )
+                }
+                .unwrap();
+                at += count;
+            }
+            let launches = batch.launches().len();
+            queue.commit(batch).wait_host().unwrap();
+            (launches, out.to_bytes())
+        };
+        let (listed, got) = run(true);
+        let (apart, want) = run(false);
+        assert_eq!((listed, apart), (2, 3));
+        assert_eq!(got, want);
+    }
+
     /// A `bf16` matrix of zeros, at 4 bits in groups of 64.
     fn zeros(backend: &Backend, [rows, cols]: [usize; 2]) -> Quantized {
         let (words, groups) = (vec![0; rows * cols / 2], vec![0; rows * cols / 32]);
