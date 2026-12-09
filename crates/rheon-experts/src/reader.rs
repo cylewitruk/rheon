@@ -85,10 +85,14 @@ impl<X: Experts, T: TensorSource + Send + Sync> Reader for SourceReader<X, T> {
         let name = self.catalog.tensors(key)?.get(part).ok_or_else(missing)?;
         let layout = self.catalog.layout(key)?;
         let stored = layout.parts().nth(part).ok_or_else(missing)?;
-        let tensor = self.source.require(name)?;
-        if *tensor.desc() != stored.desc {
+        let tensor = self.source.require_any(name)?;
+        let raw = (self.source.tensor(name).is_none())
+            .then(|| self.source.raw(name).map(|(dtype, _, _)| dtype))
+            .flatten();
+        let raw_type = self.catalog.raw_types(key)?.get(part).ok_or_else(missing)?;
+        if *tensor.desc() != stored.desc || raw != raw_type.as_deref() {
             return Err(Error::Shape(format!(
-                "{name} is {:?}, not {:?}",
+                "{name} is {:?} of {raw:?}, not {:?} of {raw_type:?}",
                 tensor.desc(),
                 stored.desc
             )));

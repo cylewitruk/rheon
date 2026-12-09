@@ -1,0 +1,19 @@
+[package]
+name = "rheon-quant-fp"
+description = "Weights in small floats with block scales for rheon: FP8 and FP4 matrices, their layouts, values and inputs' rounding."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+
+[dev-dependencies]
+half.workspace = true
+rheon-weights-safetensors.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

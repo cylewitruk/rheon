@@ -29,6 +29,7 @@ rheon-arch-qwen35 = { path = "crates/rheon-arch-qwen35" }
 rheon-arch-qwen4 = { path = "crates/rheon-arch-qwen4" }
 rheon-backend-cpu = { path = "crates/rheon-backend-cpu" }
 rheon-backend-metal = { path = "crates/rheon-backend-metal" }
+rheon-quant-fp = { path = "crates/rheon-quant-fp" }
 rheon-quant-mlx = { path = "crates/rheon-quant-mlx" }
 rheon-experts = { path = "crates/rheon-experts" }
 rheon-layers-attn = { path = "crates/rheon-layers-attn" }

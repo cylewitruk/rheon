@@ -789,8 +789,7 @@ pub fn header(
             .end
             .checked_sub(range.start)
             .and_then(|len| usize::try_from(len).ok());
-        let size = (parse_dtype(&dtype).map(DType::size_bytes))
-            .or_else(|| raw_size(&dtype))
+        let size = value_size(&dtype)
             .ok_or_else(|| Error::InvalidConfig(format!("{name} is of an unknown type {dtype}")))?;
         let want = byte_len(size, &shape);
         if len.is_none() || want != len {
@@ -1117,10 +1116,17 @@ fn byte_len(size: usize, shape: &[usize]) -> Option<usize> {
     shape.iter().try_fold(size, |all, &n| all.checked_mul(n))
 }
 
+/// Bytes of a value of the safetensors type `name`, if the format sizes it: a [`DType`]'s, or another's.
+pub fn value_size(name: &str) -> Option<usize> {
+    parse_dtype(name)
+        .map(DType::size_bytes)
+        .or_else(|| raw_size(name))
+}
+
 /// Bytes of a value of a safetensors type that rheon has no [`DType`] for, where the format says.
 fn raw_size(name: &str) -> Option<usize> {
     Some(match name {
-        "BOOL" | "I8" | "F8_E4M3" | "F8_E5M2" => 1,
+        "BOOL" | "I8" | "F8_E4M3" | "F8_E5M2" | "F8_E8M0" => 1,
         "I16" | "U16" => 2,
         "I64" | "U64" | "F64" => 8,
         _ => return None,

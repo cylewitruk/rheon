@@ -1,0 +1,442 @@
+//! Weights in small floats with block scales.
+//!
+//! A checkpoint stores a quantized matrix `name` of `rows × cols` as two tensors of types without a [`DType`], read as their bytes:
+//!
+//! - FP8: `name.weight`, `F8_E4M3` `[rows, cols]`, and `name.scale`, `F8_E8M0`, a scale per block of `r × c`,
+//!   `[ceil(rows / r), cols / c]`, the block the settings name;
+//! - FP4: `name.weight`, `I8` `[rows, cols / 2]`, two E2M1 values to a byte as [`Minifloat::codes`] reads them, and `name.scale`,
+//!   `F8_E8M0` `[rows, cols / b]`, a scale per `b` values of a row.
+//!
+//! A matrix whose weight has a [`DType`] isn't quantized. A value is its code's times its block's scale. A product with a quantized
+//! matrix rounds its input first, as the settings say ([`BlockFloat::inputs`]); then, as the reference does, it adds each run of
+//! elements' products that share both scales and multiplies the sum by the input's scale and then the weights' ([`Split`]). A
+//! product that doesn't round its input is that of the decoded values.
+
+#![forbid(unsafe_code)]
+
+use std::ops::Range;
+
+use rheon_core::{
+    BlockEncoding, DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix, Layout, Minifloat,
+    PLAIN, QuantFormat, Result, ScaleRule, TensorDesc, TensorSource, TensorView, Unchanged,
+    unknown_encoding,
+};
+use serde::Deserialize;
+
+/// What a block's largest magnitude is raised to when a product rounds its input in blocks: as checkpoints of FP8 weights with
+/// `dynamic` inputs were made.
+pub const INPUT_FLOOR: f32 = 1e-4;
+
+/// The format, as an op-family parameter: one checkpoint's block of FP8 matrices, and how its products round their inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "Settings")]
+pub struct BlockFloat {
+    /// Rows and columns of an FP8 matrix's block.
+    pub block: [usize; 2],
+    /// How a product with a quantized matrix rounds its input; `None`, it doesn't.
+    pub inputs: Option<BlockEncoding>,
+}
+
+/// A checkpoint's `quantization_config`.
+#[derive(Deserialize)]
+struct Settings {
+    quant_method: String,
+    #[serde(default)]
+    fmt: Option<String>,
+    activation_scheme: String,
+    weight_block_size: [usize; 2],
+    #[serde(default)]
+    scale_fmt: Option<String>,
+}
+
+/// Reads `quant_method` `fp8`, `fmt` `e4m3` if named, `scale_fmt` `ue8m0` and `weight_block_size`. With `activation_scheme`
+/// `dynamic`, a product rounds its input to E4M3 in blocks of the block's columns, each scale the power of two at or above the
+/// block's largest magnitude, at least [`INPUT_FLOOR`], over 448.
+impl TryFrom<Settings> for BlockFloat {
+    type Error = Error;
+
+    fn try_from(settings: Settings) -> Result<Self> {
+        let refuse = |what: &str, value: &str| {
+            Err(Error::InvalidConfig(format!(
+                "block-scaled weights with {what} {value}"
+            )))
+        };
+        if settings.quant_method != "fp8" {
+            return refuse("quant_method", &settings.quant_method);
+        }
+        if let Some(fmt) = settings.fmt.as_deref().filter(|fmt| *fmt != "e4m3") {
+            return refuse("fmt", fmt);
+        }
+        if settings.scale_fmt.as_deref() != Some("ue8m0") {
+            return refuse(
+                "scale_fmt",
+                settings.scale_fmt.as_deref().unwrap_or("unnamed"),
+            );
+        }
+        let [rows, cols] = settings.weight_block_size;
+        if rows == 0 || cols == 0 {
+            return refuse("blocks of", &format!("{rows} × {cols}"));
+        }
+        let inputs = match settings.activation_scheme.as_str() {
+            "dynamic" => BlockEncoding::new(
+                Minifloat::E4M3,
+                cols,
+                Minifloat::E8M0,
+                INPUT_FLOOR,
+                ScaleRule::PowerUp,
+            )?,
+            other => return refuse("activation_scheme", other),
+        };
+        Ok(Self {
+            block: [rows, cols],
+            inputs: Some(inputs),
+        })
+    }
+}
+
+impl QuantFormat for BlockFloat {
+    const NAME: &'static str = "block-float";
+    type Layout = BlockLayout;
+    type Tensors<'a> = BlockTensors<'a>;
+
+    fn unquantized(matrix: DenseMatrix<'_>) -> BlockTensors<'_> {
+        BlockTensors {
+            layout: BlockLayout::Dense(matrix.layout()),
+            shape: matrix.shape(),
+            parts: vec![matrix.view().clone()],
+        }
+    }
+
+    fn part_names(layout: &BlockLayout, name: &str) -> Vec<String> {
+        match layout {
+            BlockLayout::Dense(layout) => Dense::part_names(layout, name),
+            BlockLayout::Fp8 { .. } | BlockLayout::Fp4 { .. } => ["weight", "scale"]
+                .map(|part| format!("{name}.{part}"))
+                .into(),
+        }
+    }
+
+    /// FP8 if its weight is `F8_E4M3`, FP4 if `I8`, each with `F8_E8M0` scales; unquantized if its weight has a [`DType`]. An FP4
+    /// matrix's block is its columns over its scales'.
+    fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<BlockTensors<'a>> {
+        let [weight, scale] = ["weight", "scale"].map(|part| format!("{name}.{part}"));
+        let Some((dtype, shape, _)) = source.raw(&weight) else {
+            return Ok(Self::unquantized(Dense.matrix(source, name)?));
+        };
+        let &[rows, stored] = shape else {
+            return Err(Error::Shape(format!("{weight} is {shape:?}, not a matrix")));
+        };
+        let Some(("F8_E8M0", &[_, scales], _)) = source.raw(&scale) else {
+            return Err(Error::InvalidConfig(format!(
+                "{name} has no F8_E8M0 scales of a matrix"
+            )));
+        };
+        let (layout, cols) = match dtype {
+            "F8_E4M3" => (
+                BlockLayout::Fp8 {
+                    block: self.block,
+                    offset: 0,
+                    inputs: self.inputs,
+                },
+                stored,
+            ),
+            "I8" => {
+                let cols = stored
+                    .checked_mul(2)
+                    .ok_or_else(|| Error::Shape(format!("{weight} of {stored} bytes a row")))?;
+                let block = cols
+                    .checked_div(scales)
+                    .filter(|block| block * scales == cols);
+                let block = block.ok_or_else(|| {
+                    Error::Shape(format!("{cols} columns of {name} in {scales} blocks"))
+                })?;
+                (
+                    BlockLayout::Fp4 {
+                        block,
+                        inputs: self.inputs,
+                    },
+                    cols,
+                )
+            }
+            other => return Err(Error::Shape(format!("{weight} of type {other}"))),
+        };
+        let parts = [weight, scale].map(|name| source.any(&name));
+        let [Some(values), Some(scales)] = parts else {
+            return Err(Error::Shape(format!(
+                "{name}'s tensors aren't whole values"
+            )));
+        };
+        BlockTensors::new(layout, [rows, cols], &[values, scales])
+    }
+
+    type Encoding = Unchanged;
+
+    /// [`PLAIN`] alone.
+    fn encoding(name: &str) -> Result<Unchanged> {
+        if name == PLAIN {
+            Ok(Unchanged)
+        } else {
+            Err(unknown_encoding::<Self>(name))
+        }
+    }
+}
+
+/// How one matrix of a checkpoint with [`BlockFloat`] weights is stored. Its tensors are bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockLayout {
+    /// E4M3 values, `[rows, cols]`, and an E8M0 scale per block of `block`, `[ceil((offset + rows) / block[0]), cols / block[1]]`.
+    Fp8 {
+        /// Rows and columns of a block.
+        block: [usize; 2],
+        /// Rows of the first block before the first row: 0 for a whole matrix, more for rows of one that start inside a block.
+        offset: usize,
+        /// How a product rounds its input.
+        inputs: Option<BlockEncoding>,
+    },
+    /// E2M1 values two to a byte, `[rows, cols / 2]`, and an E8M0 scale per `block` values of a row, `[rows, cols / block]`.
+    Fp4 {
+        /// Values of a row that share a scale.
+        block: usize,
+        /// How a product rounds its input.
+        inputs: Option<BlockEncoding>,
+    },
+    /// Left unquantized.
+    Dense(DenseLayout),
+}
+
+impl BlockLayout {
+    /// How a product with its matrices rounds its input; `None` for unquantized ones.
+    pub const fn inputs(&self) -> Option<BlockEncoding> {
+        match self {
+            Self::Fp8 { inputs, .. } | Self::Fp4 { inputs, .. } => *inputs,
+            Self::Dense(_) => None,
+        }
+    }
+}
+
+impl Layout for BlockLayout {
+    fn parts(&self, rows: usize, cols: usize) -> Result<Vec<TensorDesc>> {
+        let bytes = |shape: [usize; 2]| TensorDesc::new(DType::U8, shape);
+        match *self {
+            Self::Dense(layout) => layout.parts(rows, cols),
+            Self::Fp8 {
+                block: [block_rows, block_cols],
+                offset,
+                ..
+            } => {
+                let scale_rows = offset
+                    .checked_add(rows)
+                    .map(|end| end.div_ceil(block_rows.max(1)));
+                match scale_rows {
+                    Some(scale_rows)
+                        if block_rows > 0
+                            && block_cols > 0
+                            && offset < block_rows
+                            && cols.is_multiple_of(block_cols) =>
+                    {
+                        Ok(vec![
+                            bytes([rows, cols]),
+                            bytes([scale_rows, cols / block_cols]),
+                        ])
+                    }
+                    _ => Err(Error::Shape(format!(
+                        "{rows} × {cols} from row {offset} of blocks of {block_rows} × {block_cols}"
+                    ))),
+                }
+            }
+            Self::Fp4 { block, .. } => {
+                if block == 0 || !block.is_multiple_of(2) || !cols.is_multiple_of(block) {
+                    return Err(Error::Shape(format!("{cols} columns in blocks of {block}")));
+                }
+                Ok(vec![bytes([rows, cols / 2]), bytes([rows, cols / block])])
+            }
+        }
+    }
+
+    fn quantized(&self) -> bool {
+        !matches!(self, Self::Dense(_))
+    }
+
+    /// Unless an FP8 matrix's rows share scales.
+    fn row_wise(&self) -> bool {
+        match self {
+            Self::Fp8 { block, .. } => block[0] == 1,
+            Self::Fp4 { .. } | Self::Dense(_) => true,
+        }
+    }
+}
+
+/// The host tensors of one matrix in a checkpoint with [`BlockFloat`] weights, checked against its layout.
+#[derive(Clone, Debug)]
+pub struct BlockTensors<'a> {
+    layout: BlockLayout,
+    shape: [usize; 2],
+    /// In the order of the layout's [parts](Layout::parts).
+    parts: Vec<TensorView<'a>>,
+}
+
+impl<'a> BlockTensors<'a> {
+    /// The matrix of `shape` stored as `layout` in `parts`, in the order of its [parts](Layout::parts). Fails unless they are as the
+    /// layout says.
+    pub fn new(layout: BlockLayout, shape: [usize; 2], parts: &[TensorView<'a>]) -> Result<Self> {
+        let [rows, cols] = shape;
+        let wanted = layout.parts(rows, cols)?;
+        if !parts.iter().map(TensorView::desc).eq(&wanted) {
+            let got: Vec<_> = parts.iter().map(TensorView::desc).collect();
+            return Err(Error::Shape(format!(
+                "a {rows} × {cols} matrix of {layout:?} in {got:?}, not {wanted:?}"
+            )));
+        }
+        Ok(Self {
+            layout,
+            shape,
+            parts: parts.to_vec(),
+        })
+    }
+
+    /// How a product with it rounds its input; `None` if it isn't quantized.
+    pub const fn inputs(&self) -> Option<BlockEncoding> {
+        self.layout.inputs()
+    }
+
+    /// Its tensors, in the order of its layout's [parts](Layout::parts).
+    pub fn parts(&self) -> &[TensorView<'a>] {
+        &self.parts
+    }
+}
+
+impl HostMatrix for BlockTensors<'_> {
+    type Layout = BlockLayout;
+
+    fn layout(&self) -> BlockLayout {
+        self.layout
+    }
+
+    fn shape(&self) -> [usize; 2] {
+        self.shape
+    }
+
+    fn rows(&self, range: Range<usize>) -> Result<Self> {
+        let [rows, cols] = self.shape;
+        if range.start > range.end || range.end > rows {
+            return Err(Error::Shape(format!("rows {range:?} of {rows}")));
+        }
+        let (layout, parts) = match (self.layout, self.parts.as_slice()) {
+            (
+                BlockLayout::Fp8 {
+                    block,
+                    offset,
+                    inputs,
+                },
+                [values, scales],
+            ) => {
+                let (start, end) = (offset + range.start, offset + range.end);
+                let layout = BlockLayout::Fp8 {
+                    block,
+                    offset: start % block[0],
+                    inputs,
+                };
+                let scales = scales.slice(start / block[0]..end.div_ceil(block[0]))?;
+                (layout, vec![values.slice(range.clone())?, scales])
+            }
+            (layout, parts) => (
+                layout,
+                parts
+                    .iter()
+                    .map(|part| part.slice(range.clone()))
+                    .collect::<Result<_>>()?,
+            ),
+        };
+        Self::new(layout, [range.len(), cols], &parts)
+    }
+
+    /// Each value its element times its block's scale ([`split`](BlockTensors::split)), exactly.
+    fn values(&self) -> Result<Vec<f32>> {
+        let Some(split) = self.split() else {
+            return DenseMatrix::new(self.parts[0].clone())?.values();
+        };
+        if split.cols == 0 {
+            return Ok(Vec::new());
+        }
+        Ok((0..self.shape[0]).flat_map(|row| split.row(row)).collect())
+    }
+}
+
+/// A quantized matrix's values apart from their scales: each value is its element times its block's scale.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Split {
+    /// Each value's element, row-major.
+    pub elements: Vec<f32>,
+    /// Each row's blocks' scales, row-major.
+    pub scales: Vec<f32>,
+    /// Values of a row that share a scale.
+    pub block: usize,
+    /// Values of a row.
+    pub cols: usize,
+}
+
+impl Split {
+    /// Row `row`'s values, each its element times its block's scale, exactly.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such row.
+    pub fn row(&self, row: usize) -> Vec<f32> {
+        let elements = &self.elements[row * self.cols..][..self.cols];
+        let scales = &self.scales[row * (self.cols / self.block)..];
+        let scales = scales
+            .iter()
+            .flat_map(|&scale| std::iter::repeat_n(scale, self.block));
+        elements
+            .iter()
+            .zip(scales)
+            .map(|(element, scale)| element * scale)
+            .collect()
+    }
+}
+
+impl BlockTensors<'_> {
+    /// Its elements and its rows' blocks' scales, decoded; `None` if it isn't quantized. A product with the reference's order
+    /// multiplies each block's sum by its scales, so that a large scale meets the sum, not each element.
+    pub fn split(&self) -> Option<Split> {
+        let [rows, cols] = self.shape;
+        // The element type, the block, and the first row of each scale row and how many rows share it.
+        let (element, block, offset, shared) = match self.layout {
+            BlockLayout::Fp8 {
+                block: [block_rows, block_cols],
+                offset,
+                ..
+            } => (Minifloat::E4M3, block_cols, offset, block_rows),
+            BlockLayout::Fp4 { block, .. } => (Minifloat::E2M1, block, 0, 1),
+            BlockLayout::Dense(_) => return None,
+        };
+        if cols == 0 {
+            return Some(Split {
+                elements: Vec::new(),
+                scales: Vec::new(),
+                block,
+                cols,
+            });
+        }
+        let per_row = cols / block;
+        let codes = self.parts[1].bytes();
+        let scales = (0..rows)
+            .flat_map(|row| {
+                let at = (offset + row) / shared * per_row;
+                codes[at..at + per_row]
+                    .iter()
+                    .map(|&code| Minifloat::E8M0.decode(code))
+            })
+            .collect();
+        let elements = (element.codes(self.parts[0].bytes()))
+            .take(rows * cols)
+            .map(|code| element.decode(code))
+            .collect();
+        Some(Split {
+            elements,
+            scales,
+            block,
+            cols,
+        })
+    }
+}

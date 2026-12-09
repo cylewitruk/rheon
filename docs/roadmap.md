@@ -51,7 +51,7 @@ Beside the order, more models and backends:
 | [Qwen3.8-Flash-Next](plans/26-qwen38.md) | Planned |
 | [Every affine width](plans/27-affine-widths.md) | Planned |
 | [Qwen4](plans/28-qwen4.md) | Runs its real checkpoint; next tiled products and a comparison with llama.cpp |
-| [DeepSeek-V4.1](plans/37-deepseek-v41.md) | Planned: text on the decoder, FP8 and FP4 weights with block scales, experts and n-gram tables from disk |
+| [DeepSeek-V4.1](plans/37-deepseek-v41.md) | In progress: FP8 and FP4 weights with block scales built (step 1); next, the shared pieces, then text on the decoder with experts and n-gram tables from disk |
 | [Text in, text out](plans/29-text.md) | Planned: tokenizers, chat formats, reading replies, choosing tokens, stopping |
 | [An OpenAI-compatible server](plans/30-server.md) | Planned, after 29: Chat Completions, Responses and Models, every function-tool choice, then text completions; Anthropic Messages after it |
 | [Agent benchmarks](plans/31-agent-benchmarks.md) | Planned, after 30: public agent benchmarks and trace replay |

@@ -9,7 +9,7 @@ use std::{
     thread,
 };
 
-use rheon_core::{DType, Error, TensorDesc, TensorFile, TensorView};
+use rheon_core::{DType, Error, TensorDesc, TensorFile, TensorSource as _, TensorView};
 use rheon_weights_safetensors::{
     Checkpoint, Laid, Places, Safetensors, Streaming, header, save, write,
 };
@@ -411,6 +411,34 @@ fn tensors_of_other_types_are_kept_as_their_bytes() {
     );
     let checkpoint = rheon_weights_safetensors::Checkpoint::read(&dir.0).unwrap();
     assert_eq!(checkpoint.raw("a").unwrap().bytes, &data[..16]);
+}
+
+#[test]
+fn small_floats_and_their_scales_are_kept_as_their_bytes() {
+    let header = concat!(
+        r#"{"v":{"dtype":"F8_E4M3","shape":[2,3],"data_offsets":[0,6]},"#,
+        r#""s":{"dtype":"F8_E8M0","shape":[2,1],"data_offsets":[6,8]},"#,
+        r#""p":{"dtype":"I8","shape":[2,2],"data_offsets":[8,12]},"#,
+        r#""w":{"dtype":"I64","shape":[2],"data_offsets":[12,28]}}"#
+    );
+    let data: Vec<u8> = (0..28).collect();
+    let file = Safetensors::parse(raw(header, &data)).unwrap();
+    for (name, dtype, shape, bytes) in [
+        ("v", "F8_E4M3", [2, 3], 0..6),
+        ("s", "F8_E8M0", [2, 1], 6..8),
+        ("p", "I8", [2, 2], 8..12),
+    ] {
+        let found = file.raw(name).unwrap();
+        assert_eq!((found.dtype, found.shape), (dtype, &shape[..]));
+        // As bytes, each is as wide as it has values.
+        let any = file.any(name).unwrap();
+        assert_eq!(any.desc(), &TensorDesc::new(DType::U8, shape));
+        assert_eq!(any.bytes(), &data[bytes]);
+    }
+    assert_eq!(
+        file.any("w").unwrap().desc(),
+        &TensorDesc::new(DType::U8, [16])
+    );
 }
 
 fn laid(name: &str, range: std::ops::Range<u64>) -> Laid {

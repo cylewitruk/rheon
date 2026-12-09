@@ -43,8 +43,8 @@ pub use term_back::{
 };
 
 use rheon_core::{
-    Backend, Batch as _, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result,
-    SequenceState, TensorDesc, WeightArithmetic,
+    Backend, Batch as _, BlockEncoding, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat,
+    Result, SequenceState, TensorDesc, WeightArithmetic,
     ir::{Block, Bound, Stage},
     lower::{Lower, LowerCx},
 };
@@ -460,6 +460,32 @@ pub fn softmax(values: &mut [f32]) {
     for v in values {
         *v /= total;
     }
+}
+
+/// Rows rounded in blocks of small floats, each block with its scale, as a [`BlockEncoding`] says.
+pub trait RoundBlocks: Backend {
+    /// Encodes `out = T(v)` for each value of `x`, whole blocks of `encoding`, `v` the value as packing and unpacking it gives it,
+    /// but in a block with an infinity ([`BlockEncoding::round`]).
+    fn round_blocks(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        encoding: &BlockEncoding,
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+
+    /// Encodes `x`, whole blocks of `encoding`, packed ([`BlockEncoding::pack`]): its values' codes into `values` and its scales'
+    /// codes into `scales`, a byte per block.
+    fn pack_blocks(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        encoding: &BlockEncoding,
+        x: &Self::Buffer,
+        values: &mut Self::Buffer,
+        scales: &mut Self::Buffer,
+    ) -> Result<()>;
 }
 
 /// A function of two values, computed in `f32` and rounded to `T`.

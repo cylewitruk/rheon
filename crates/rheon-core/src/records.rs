@@ -226,8 +226,9 @@ pub struct LayerExperts<X: Experts> {
     params: ExpertParams<X>,
     /// Each layout once.
     layouts: Vec<RecordLayout<ExpertLayout<X>>>,
-    /// Each expert's layout, the names of its tensors in the order of the layout's parts, and its matrices' names.
-    experts: Vec<(usize, Vec<String>, Vec<String>)>,
+    /// Each expert's layout, the names of its tensors in the order of the layout's parts, its matrices' names, and its tensors'
+    /// [raw types](ExpertCatalog::raw_types).
+    experts: Vec<Named>,
 }
 
 impl<X: Experts> fmt::Debug for LayerExperts<X> {
@@ -250,7 +251,7 @@ impl<X: Experts> LayerExperts<X> {
         self.experts.len()
     }
 
-    fn expert(&self, key: ExpertKey) -> Result<&(usize, Vec<String>, Vec<String>)> {
+    fn expert(&self, key: ExpertKey) -> Result<&Named> {
         let layer = self.layer;
         let own = self.experts.get(usize::from(key.expert));
         own.filter(|_| key.layer == layer)
@@ -321,9 +322,9 @@ impl<X: Experts> ExpertCatalog<X> {
         let mut layouts: Vec<RecordLayout<_>> = Vec::new();
         let mut experts = Vec::with_capacity(names.len());
         for names in names {
-            let (layout, tensors) = expert(format, source, &shapes, names)?;
+            let (layout, tensors, raw) = expert(format, source, &shapes, names)?;
             let at = place(&mut layouts, layout);
-            experts.push((at, tensors, names.clone()));
+            experts.push((at, tensors, names.clone(), raw));
         }
         match self.layers.entry(layer) {
             Entry::Vacant(entry) => {
@@ -372,6 +373,13 @@ impl<X: Experts> ExpertCatalog<X> {
         Ok(&self.layer(key.layer)?.expert(key)?.2)
     }
 
+    /// The types of expert `key`'s tensors that have no [`DType`](crate::DType), as the source the catalog was made from names them
+    /// ([`TensorSource::raw`]), in the order of [`tensors`](Self::tensors); `None` for one of a type, or of a copy in another
+    /// [encoding](crate::Encoding).
+    pub fn raw_types(&self, key: ExpertKey) -> Result<&[Option<String>]> {
+        Ok(&self.layer(key.layer)?.expert(key)?.3)
+    }
+
     /// The same experts, each laid out as `layout` gives, if it gives one, and its tensors named for it: as a copy stores them in
     /// another [encoding](crate::Encoding). A layout must hold the expert's matrices, of their shapes, in order.
     pub fn encoded(
@@ -381,15 +389,15 @@ impl<X: Experts> ExpertCatalog<X> {
         let mut layers = BTreeMap::new();
         for (&layer, experts) in &self.layers {
             let (mut layouts, mut encoded) = (Vec::new(), Vec::with_capacity(experts.count()));
-            for (expert, (at, tensors, names)) in experts.experts.iter().enumerate() {
+            for (expert, (at, tensors, names, raw)) in experts.experts.iter().enumerate() {
                 let key = ExpertKey {
                     layer,
                     expert: u16::try_from(expert)
                         .map_err(|_| Error::Shape(format!("expert {expert}")))?,
                 };
                 let old = &experts.layouts[*at];
-                let (new, tensors) = match layout(key) {
-                    None => (old.clone(), tensors.clone()),
+                let (new, tensors, raw) = match layout(key) {
+                    None => (old.clone(), tensors.clone(), raw.clone()),
                     Some(new) => {
                         let shapes = |l: &RecordLayout<_>| {
                             l.matrices()
@@ -404,11 +412,12 @@ impl<X: Experts> ExpertCatalog<X> {
                             .flat_map(|(name, m)| {
                                 <X::Quant as QuantFormat>::part_names(&m.layout, name)
                             })
-                            .collect();
-                        (new, tensors)
+                            .collect::<Vec<_>>();
+                        let raw = vec![None; tensors.len()];
+                        (new, tensors, raw)
                     }
                 };
-                encoded.push((place(&mut layouts, new), tensors, names.clone()));
+                encoded.push((place(&mut layouts, new), tensors, names.clone(), raw));
             }
             layers.insert(
                 layer,
@@ -476,13 +485,19 @@ pub fn encode_record<Q: QuantFormat>(
     Ok(Some((encoded, bytes)))
 }
 
-/// The layout of an expert whose matrices of `shapes` are called `names`, and the names of its tensors.
+/// An expert's layout, its tensors' names in the order of the layout's parts, its matrices' names, and its tensors' raw types.
+type Named = (usize, Vec<String>, Vec<String>, RawTypes);
+
+/// Each tensor's type, if it has no [`DType`](crate::DType).
+type RawTypes = Vec<Option<String>>;
+
+/// The layout of an expert whose matrices of `shapes` are called `names`, the names of its tensors, and their raw types.
 fn expert<Q: QuantFormat>(
     format: &Q,
     source: &impl TensorSource,
     shapes: &[[usize; 2]],
     names: &[String],
-) -> Result<(RecordLayout<Q::Layout>, Vec<String>)> {
+) -> Result<(RecordLayout<Q::Layout>, Vec<String>, RawTypes)> {
     if names.len() != shapes.len() {
         return Err(Error::InvalidConfig(format!(
             "{} of {} matrices",
@@ -501,7 +516,7 @@ fn expert<Q: QuantFormat>(
         Ok((rows, cols, stored.layout()))
     });
     let layout = RecordLayout::new(matrices.collect::<Result<Vec<_>>>()?)?;
-    let mut tensors = Vec::new();
+    let (mut tensors, mut raw) = (Vec::new(), Vec::new());
     for (name, matrix) in names.iter().zip(layout.matrices()) {
         let parts = Q::part_names(&matrix.layout, name);
         if parts.len() != matrix.parts.len() {
@@ -512,17 +527,23 @@ fn expert<Q: QuantFormat>(
             )));
         }
         for (part, name) in matrix.parts.iter().zip(&parts) {
-            let desc = source.require(name)?.desc().clone();
+            let desc = source.require_any(name)?.desc().clone();
             if desc != part.desc {
                 return Err(Error::Shape(format!(
                     "{name} is {desc:?}, not {:?}",
                     part.desc
                 )));
             }
+            let typed = source.tensor(name).is_some();
+            raw.push(
+                (!typed)
+                    .then(|| source.raw(name).map(|(dtype, _, _)| dtype.to_owned()))
+                    .flatten(),
+            );
         }
         tensors.extend(parts);
     }
-    Ok((layout, tensors))
+    Ok((layout, tensors, raw))
 }
 
 #[cfg(test)]
