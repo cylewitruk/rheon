@@ -260,4 +260,12 @@ fn escaped_matrices_are_refused() {
         format(&fixture()).matrix(&tensors, "m"),
         Err(Error::Unsupported(_))
     );
+    // Nor is its layout one of this format's.
+    let views: Vec<_> = (tensors.0.iter())
+        .map(|(_, d, b)| rheon_core::TensorView::new(d.clone(), b).unwrap())
+        .collect();
+    assert_matches!(
+        BlockTensors::new(BlockLayout::Dense(layout), [1, 128], &views),
+        Err(Error::Unsupported(_))
+    );
 }

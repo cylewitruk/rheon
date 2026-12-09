@@ -1,6 +1,6 @@
 //! Weight quantization formats.
 
-use std::{fmt, ops::Range};
+use std::{borrow::Cow, fmt, ops::Range};
 
 use crate::{DType, Error, Result, TensorDesc, TensorSource, TensorView, escaped};
 
@@ -310,10 +310,10 @@ impl<'a> DenseTensors<'a> {
     }
 
     /// Its values as plain bytes of its type: an escaped matrix's decoded.
-    pub fn plain_bytes(&self) -> Result<std::borrow::Cow<'a, [u8]>> {
+    pub fn plain_bytes(&self) -> Result<Cow<'a, [u8]>> {
         match self {
-            Self::Plain(matrix) => Ok(std::borrow::Cow::Borrowed(matrix.view().bytes())),
-            Self::Escaped(matrix) => Ok(std::borrow::Cow::Owned(matrix.decode()?)),
+            Self::Plain(matrix) => Ok(Cow::Borrowed(matrix.view().bytes())),
+            Self::Escaped(matrix) => Ok(Cow::Owned(matrix.decode()?)),
         }
     }
 }
@@ -419,15 +419,13 @@ impl<'a> EscapedMatrix<'a> {
         };
         let escapes = parts[4].desc().numel();
         let wanted = escaped::parts(rows, cols, escapes)?;
-        let fits = (parts.iter().zip(&wanted).take(5)).all(|(part, want)| part.desc() == want);
-        let exponents = parts[5].desc();
-        if !fits
-            || exponents.dtype != DType::U8
-            || exponents.shape.len() != 1
-            || exponents.numel() < escaped::COMMON + 1
+        if parts
+            .iter()
+            .zip(&wanted)
+            .any(|(part, want)| part.desc() != want)
         {
             return Err(Error::Shape(format!(
-                "tensors that aren't an escaped {rows}×{cols} matrix"
+                "tensors that aren't an escaped {rows}×{cols} matrix of {escapes} escapes"
             )));
         }
         Ok(Self {

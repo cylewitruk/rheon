@@ -20,7 +20,7 @@ use half::bf16;
 
 use rheon_core::{
     DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Encoded, Encoding, Error, HostMatrix,
-    Layout, PLAIN, QuantFormat, Result, TensorDesc, TensorSource, TensorView, escaped,
+    Layout, PLAIN, QuantFormat, Result, TensorDesc, TensorSource, TensorView, escape, escaped,
     unknown_encoding,
 };
 
@@ -316,7 +316,7 @@ impl Encoding<Affine> for AffineEncoding {
                 let AffineLayout::Dense(layout) = layout else {
                     return Ok(None);
                 };
-                let escaped = rheon_core::escape(layout, shape, parts)?;
+                let escaped = escape(layout, shape, parts)?;
                 Ok(escaped.map(|(layout, parts)| (AffineLayout::Dense(layout), parts)))
             }
         }

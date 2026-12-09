@@ -178,13 +178,20 @@ fn experts_run_from_escaped_records_as_from_plain_ones() {
         source.escaped(name, &format!("e{name}"));
     }
     let route = Routing {
-        rows: vec![RouteRow {
-            ids: vec![1, 0],
-            weights: vec![0.75, 0.25],
-        }],
+        // Expert 1 serves both rows.
+        rows: vec![
+            RouteRow {
+                ids: vec![1, 0],
+                weights: vec![0.75, 0.25],
+            },
+            RouteRow {
+                ids: vec![1],
+                weights: vec![1.0],
+            },
+        ],
         ..Routing::default()
     };
-    let x = values(t, COLS, 22);
+    let x = values(t, 2 * COLS, 22);
     let through_records = |prefix: &str| {
         let mut catalog = ExpertCatalog::<Set<Swiglu, Affine, Own>>::default();
         catalog
@@ -193,7 +200,7 @@ fn experts_run_from_escaped_records_as_from_plain_ones() {
         let catalog = Arc::new(catalog);
         let reader = SourceReader::new(Arc::clone(&catalog), Source(source.0.clone()));
         let store = OnDemand::new(Arc::new(Backend::new()), 2, reader).unwrap();
-        let mut out = empty(&params.rows(1));
+        let mut out = empty(&params.rows(2));
         run(|b, batch| {
             let experts = request(&store, 0, &Picks::all(&route), Priority::Demand)?;
             MoeBlock::<Swiglu, Affine>::moe_block(

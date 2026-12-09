@@ -642,7 +642,9 @@ impl Stored for DenseLayout {
     fn matrix(&self, shape: [usize; 2], parts: &[TensorView<'_>]) -> Result<Matrix> {
         match (self, parts) {
             (Self::Plain(_), [weight]) => Matrix::dense(weight.to_f32s()?, shape),
-            (Self::Escaped { .. }, parts) if parts.len() == 6 => {
+            (Self::Escaped { escapes }, parts)
+                if parts.len() == 6 && parts[4].desc().numel() == *escapes =>
+            {
                 let parts: Vec<_> = parts.iter().map(TensorView::bytes).collect();
                 let parts: [&[u8]; 6] = parts
                     .try_into()

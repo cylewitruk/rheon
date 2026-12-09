@@ -14,7 +14,12 @@
 //! blocks when its plain form is. A range of rows slices the first four and keeps the last two whole: `starts` holds absolute
 //! positions.
 
-use crate::{DType, Error, Result, TensorDesc};
+use std::cmp::Reverse;
+
+use crate::{
+    DType, Error, Result, TensorDesc,
+    records::{COPY_BLOCK, RECORD_ALIGN},
+};
 
 /// The name copies give the encoding.
 pub const ENCODING: &str = "escaped";
@@ -24,9 +29,6 @@ pub const BLOCK: usize = 128;
 pub const COMMON: usize = 7;
 /// The code of an escaped exponent.
 pub const ESCAPE: u8 = 7;
-/// Bytes a plain matrix's whole blocks are, which an escaped one keeps whole.
-const ALIGN: usize = 16 * 1024;
-
 /// An escaped matrix's parts' bytes, in order, and how many escapes it has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Escaped {
@@ -39,40 +41,53 @@ pub struct Escaped {
 /// Whether a `bf16` matrix of `rows × cols` with `escapes` escapes can be escaped: whole blocks a row, and fewer than 2^32 values and
 /// escapes.
 pub fn holds(rows: usize, cols: usize, escapes: usize) -> bool {
-    let fits = |n: Option<usize>| n.is_some_and(|n| u32::try_from(n).is_ok());
-    cols.is_multiple_of(BLOCK) && fits(rows.checked_mul(cols)) && fits(Some(escapes))
+    lengths(rows, cols, escapes).is_some()
 }
 
-/// Descriptors of the six tensors of a `bf16` matrix of `rows × cols` with `escapes` escapes. Fails if it can't be escaped.
-pub fn parts(rows: usize, cols: usize, escapes: usize) -> Result<Vec<TensorDesc>> {
-    if !holds(rows, cols, escapes) {
-        return Err(Error::Shape(format!(
-            "a {rows}×{cols} matrix with {escapes} escapes can't be escaped"
-        )));
+/// Bytes of the first five tensors of a matrix that [`holds`]; `None` for one it doesn't.
+fn lengths(rows: usize, cols: usize, escapes: usize) -> Option<[usize; 5]> {
+    let fits = |n: usize| u32::try_from(n).is_ok();
+    let values = rows.checked_mul(cols)?;
+    if !cols.is_multiple_of(BLOCK) || !fits(values) || !fits(cols) || !fits(escapes) {
+        return None;
     }
-    Ok(vec![
-        TensorDesc::new(DType::U8, [rows, cols]),
-        TensorDesc::new(DType::U8, [rows, cols * 3 / 8]),
-        TensorDesc::new(DType::U32, [rows, cols / BLOCK]),
-        TensorDesc::new(DType::U32, [rows]),
-        TensorDesc::new(DType::U8, [escapes]),
-        TensorDesc::new(DType::U8, [COMMON + 1 + padding(rows, cols, escapes)]),
+    // A matrix of fewer than 2^32 values: none of these overflow.
+    Some([
+        values,
+        values / 8 * 3,
+        values / BLOCK * 4,
+        rows * 4,
+        escapes,
     ])
 }
 
-/// Zeros after the exponents' eight bytes: to the next 16 KiB block where the plain matrix is whole blocks.
-fn padding(rows: usize, cols: usize, escapes: usize) -> usize {
-    if !(rows * cols * 2).is_multiple_of(ALIGN) {
-        return 0;
-    }
-    let held = rows * cols
-        + rows * cols * 3 / 8
-        + rows * (cols / BLOCK) * 4
-        + rows * 4
-        + escapes
-        + COMMON
-        + 1;
-    held.next_multiple_of(ALIGN) - held
+/// Descriptors of the six tensors of a `bf16` matrix of `rows × cols` with `escapes` escapes. Fails if it can't be escaped. The
+/// exponents are padded so that, where the plain matrix is whole [`COPY_BLOCK`]s, the escaped one ends on one too, its parts placed
+/// as a record places them, each at a multiple of [`RECORD_ALIGN`].
+pub fn parts(rows: usize, cols: usize, escapes: usize) -> Result<Vec<TensorDesc>> {
+    let Some(lengths) = lengths(rows, cols, escapes) else {
+        return Err(Error::Shape(format!(
+            "a {rows}×{cols} matrix with {escapes} escapes can't be escaped"
+        )));
+    };
+    let least = COMMON + 1;
+    let exponents = if (lengths[0] * 2).is_multiple_of(COPY_BLOCK) {
+        let start = lengths
+            .iter()
+            .fold(0_usize, |end, len| end.next_multiple_of(RECORD_ALIGN) + len)
+            .next_multiple_of(RECORD_ALIGN);
+        (start + least).next_multiple_of(COPY_BLOCK) - start
+    } else {
+        least
+    };
+    Ok(vec![
+        TensorDesc::new(DType::U8, [rows, cols]),
+        TensorDesc::new(DType::U8, [rows, cols / 8 * 3]),
+        TensorDesc::new(DType::U32, [rows, cols / BLOCK]),
+        TensorDesc::new(DType::U32, [rows]),
+        TensorDesc::new(DType::U8, [escapes]),
+        TensorDesc::new(DType::U8, [exponents]),
+    ])
 }
 
 /// The exponent of a `bf16` value, and its sign and fraction as a byte.
@@ -118,7 +133,7 @@ pub fn encode(values: &[u8], [rows, cols]: [usize; 2]) -> Result<Option<Escaped>
     let mut order: Vec<u8> = (0..=u8::MAX)
         .filter(|&e| seen[usize::from(e)] > 0)
         .collect();
-    order.sort_by_key(|&e| (std::cmp::Reverse(seen[usize::from(e)]), e));
+    order.sort_by_key(|&e| (Reverse(seen[usize::from(e)]), e));
     order.truncate(COMMON);
     let mut codes_of = [ESCAPE; 256];
     for (code, &exponent) in (0..).zip(&order) {
@@ -128,7 +143,7 @@ pub fn encode(values: &[u8], [rows, cols]: [usize; 2]) -> Result<Option<Escaped>
     if !holds(rows, cols, escapes) {
         return Ok(None);
     }
-    let row_codes = cols * 3 / 8;
+    let row_codes = cols / 8 * 3;
     let mut fractions = Vec::with_capacity(count);
     let mut codes = vec![0_u8; rows * row_codes];
     let mut blocks = Vec::with_capacity(rows * (cols / BLOCK) * 4);
@@ -158,7 +173,7 @@ pub fn encode(values: &[u8], [rows, cols]: [usize; 2]) -> Result<Option<Escaped>
         }
     }
     let mut exponents = order;
-    exponents.resize(COMMON + 1 + padding(rows, cols, escapes), 0);
+    exponents.resize(parts(rows, cols, escapes)?[5].byte_len(), 0);
     Ok(Some(Escaped {
         escapes,
         parts: [fractions, codes, blocks, starts, rare, exponents],
@@ -176,7 +191,13 @@ pub fn decode(parts: [&[u8]; 6], [rows, cols]: [usize; 2], whole: bool) -> Resul
         .iter()
         .zip(&wanted)
         .all(|(&len, desc)| len == desc.byte_len());
-    if !fits || exponents.len() < COMMON + 1 {
+    // A slice's exponents are its backing's, padded for its rows.
+    let exponents_fit = if whole {
+        exponents.len() == wanted[5].byte_len()
+    } else {
+        exponents.len() > COMMON
+    };
+    if !fits || !exponents_fit {
         return Err(Error::Shape(format!(
             "parts of {lengths:?} and {} bytes of exponents for a {rows}×{cols} escaped matrix",
             exponents.len()
@@ -187,12 +208,13 @@ pub fn decode(parts: [&[u8]; 6], [rows, cols]: [usize; 2], whole: bool) -> Resul
         u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
     };
     let wrong = |what: String| Error::Shape(format!("an escaped matrix whose {what}"));
-    let (row_codes, per_row) = (cols * 3 / 8, cols / BLOCK);
+    let (row_codes, per_row) = (cols / 8 * 3, cols / BLOCK);
     let mut out = Vec::with_capacity(rows * cols * 2);
     let mut next = None;
     for row in 0..rows {
         let start = word(starts, row);
-        if next.is_some_and(|next| next != start) || (whole && row == 0 && start != 0) {
+        let misplaced = next.is_some_and(|next| next != start) || (whole && row == 0 && start != 0);
+        if misplaced || start > escapes.len() {
             return Err(wrong(format!("row {row} starts at escape {start}")));
         }
         let codes = &codes[row * row_codes..][..row_codes];
@@ -232,7 +254,7 @@ pub fn decode(parts: [&[u8]; 6], [rows, cols]: [usize; 2], whole: bool) -> Resul
 #[expect(clippy::cast_possible_truncation, reason = "made-up values, all small")]
 mod tests {
     use super::{BLOCK, COMMON, ESCAPE, decode, encode, holds, parts};
-    use crate::TensorDesc;
+    use crate::{DType, DenseLayout, RecordLayout, TensorDesc, records::COPY_BLOCK};
 
     fn bf16(values: &[u16]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -316,12 +338,22 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_matrix_of_whole_blocks_stays_whole_blocks() {
-        let shape = [64, 128];
-        let escaped = encode(&bf16(&made(64, 128, 2)), shape).unwrap().unwrap();
-        let total: usize = escaped.parts.iter().map(Vec::len).sum();
-        assert_eq!(total % (16 * 1024), 0);
+    fn a_matrix_whose_plain_form_is_whole_blocks_leaves_the_next_on_a_block() {
+        for escapes in [0, 1, 15, 16, 17, 4000] {
+            let record = RecordLayout::new([
+                (64, 128, DenseLayout::Escaped { escapes }),
+                (64, 128, DenseLayout::Plain(DType::BF16)),
+            ])
+            .unwrap();
+            let next = record.matrices()[1].parts[0].range.start;
+            assert_eq!(next % COPY_BLOCK, 0, "{escapes} escapes");
+        }
+        let escaped = encode(&bf16(&made(64, 128, 2)), [64, 128])
+            .unwrap()
+            .unwrap();
         assert!(escaped.parts[5][COMMON + 1..].iter().all(|&b| b == 0));
+        // Not whole blocks: no padding.
+        assert_eq!(parts(3, 128, 0).unwrap()[5].byte_len(), COMMON + 1);
     }
 
     #[test]
@@ -349,6 +381,18 @@ mod tests {
         let want = bf16(&values[range.start * cols..range.end * cols]);
         assert_eq!(decode(views, [3, cols], false).unwrap(), want);
         assert!(decode(views, [3, cols], true).is_err());
+        // A row start past the backing's escapes is refused, though the row has none.
+        let mut past = parts[3].clone();
+        past[..4].copy_from_slice(&u32::try_from(escapes.len() + 1).unwrap().to_le_bytes());
+        let views = [
+            &parts[0][..],
+            &parts[1],
+            &parts[2],
+            &past,
+            escapes,
+            exponents,
+        ];
+        assert!(decode(views, [3, cols], false).is_err());
     }
 
     #[test]
@@ -368,6 +412,13 @@ mod tests {
         let mut short = escaped.parts.clone();
         short[4].pop();
         assert!(decode(short.each_ref().map(Vec::as_slice), shape, true).is_err());
+        // Exponents without their padding.
+        let padded = encode(&bf16(&made(64, 128, 2)), [64, 128])
+            .unwrap()
+            .unwrap();
+        let mut unpadded = padded.parts.clone();
+        unpadded[5].truncate(COMMON + 1);
+        assert!(decode(unpadded.each_ref().map(Vec::as_slice), [64, 128], true).is_err());
     }
 
     #[test]
@@ -378,5 +429,9 @@ mod tests {
         assert!(!holds(1 << 17, 1 << 16, 0));
         assert!(!holds(1, BLOCK, 1 << 32));
         assert!(parts(1 << 17, 1 << 16, 0).is_err());
+        // A column whose code starts past bit 2^32, and columns past 2^32 with no rows.
+        let wide = parts(1, 1 << 31, 0).unwrap();
+        assert_eq!(wide[1].byte_len(), 3 << 28);
+        assert!(parts(0, BLOCK << 40, 0).is_err());
     }
 }
