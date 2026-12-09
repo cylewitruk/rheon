@@ -1,19 +1,21 @@
 //! The shared pieces that DeepSeek-V4.1 is built from, against its public code (`fixtures/generate_deepseek.py`) and their own
 //! definitions: rotation of a head's last channels by adjacent pairs, `YaRN` and turning back; reading several sources by picks with
-//! a sink; a gated reduction of blocks of rows; keeping the best of scores, and blocks' maxima.
+//! a sink; a gated reduction of blocks of rows; keeping the best of scores, blocks' maxima and their places; scores of keys by
+//! weighted heads.
 
 mod common;
 
-use std::path::Path;
+use std::{assert_matches, path::Path};
 
 use common::{bf16_steps, buffer, empty, read, run};
 use half::bf16;
 use rheon_backend_cpu::{Backend, Buffer};
-use rheon_core::{CacheRows, DType, TensorDesc, TensorSource as _};
+use rheon_core::{CacheRows, DType, DeviceBuffer as _, Profile, TensorDesc, TensorSource as _};
 use rheon_layers_attn::{
-    AttendParams, AttendPicked as _, Channels, Combining, Frequencies, KeyedRows, Pairs,
-    PickBest as _, PickParams, PickedSource, PoolGated as _, PoolParams, Rotate as _, RotateParams,
-    Scaling, Span, UNPICKED, Unrotate as _,
+    AttendParams, AttendPicked as _, Channels, Combining, Frequencies, IndexScores as _, KeyedRows,
+    MaskBlocks as _, Pairs, PickBest as _, PickParams, PickedSource, PoolGated as _, PoolParams,
+    Rotate as _, RotateParams, Scaling, ScoreParams, ScoredRows, Span, UNPICKED, Unrotate as _,
+    Weighting,
 };
 use rheon_layers_base::RowBlockMax as _;
 use rheon_weights_safetensors::Safetensors;
@@ -317,6 +319,7 @@ fn a_window_and_compressed_entries_read_in_one_softmax_with_a_sink() {
         let combining = Combining {
             steps: Vec::new(),
             sink: sink.then_some(&sinks),
+            weighting: Weighting::Wide,
         };
         let q = buffer(DType::BF16, &queries);
         let mut out = empty(&TensorDesc::new(DType::BF16, [4, heads * d]));
@@ -400,20 +403,120 @@ fn candidate_blocks_are_the_references_by_block_maxima_and_the_best_of_them() {
         keep,
     };
     run(|b, batch| b.pick_best(batch, &params, &scores, &counts, None, &mut out));
-    let kept = read_u32s(&out);
+    let mask = PickParams {
+        places: width,
+        keep,
+    };
+    let mut masked = empty(&TensorDesc::new(DType::U8, [rows, width]));
+    run(|b, batch| b.mask_blocks(batch, &mask, block, &out, &mut masked));
+    let masked = masked.to_bytes();
     for r in 0..rows {
-        let mut mask = vec![0_u8; width];
-        for &b in kept[r * keep..][..keep].iter().filter(|&&b| b != UNPICKED) {
-            let b = b as usize;
-            mask[b * block..((b + 1) * block).min(width)].fill(1);
-        }
         assert_eq!(
-            mask,
+            masked[r * width..][..width],
             want[r * width..][..width],
             "row {r} of {} entries",
             lens[r]
         );
     }
+}
+
+#[test]
+fn a_mask_of_blocks_marks_each_picked_blocks_places_before_the_last() {
+    const U: u32 = UNPICKED;
+    let picks = u32s([[2, 0, U], [U, U, U], [1, U, 3]].concat());
+    let params = PickParams { places: 7, keep: 3 };
+    let mut out = empty(&TensorDesc::new(DType::U8, [3, 7]));
+    run(|b, batch| b.mask_blocks(batch, &params, 2, &picks, &mut out));
+    let want = [[1, 1, 0, 0, 1, 1, 0], [0; 7], [0, 0, 1, 1, 0, 0, 1]].concat();
+    assert_eq!(out.to_bytes(), want);
+    // Rows of no places.
+    let params = PickParams { places: 0, keep: 3 };
+    let mut none = empty(&TensorDesc::new(DType::U8, [3, 0]));
+    run(|b, batch| b.mask_blocks(batch, &params, 2, &picks, &mut none));
+    assert_eq!(none.byte_len(), 0);
+}
+
+/// Each row's scores of keys by [`IndexScores`], `places` of them, of rows of two sequences, each with its own keys.
+fn index_scores(
+    profile: Profile,
+    places: usize,
+    (queries, weights): (&[f32], &[f32]),
+    keys: [&[f32]; 2],
+    rows: [usize; 2],
+) -> Vec<f32> {
+    let params = ScoreParams {
+        dtype: DType::BF16,
+        heads: 2,
+        dim: 2,
+        scale: 0.75,
+        profile,
+        places,
+    };
+    let (q, w) = (buffer(DType::BF16, queries), buffer(DType::BF16, weights));
+    let keys = keys.map(|k| buffer(DType::BF16, k));
+    let sequences: Vec<_> = (keys.iter().zip(rows))
+        .map(|(k, rows)| ScoredRows {
+            rows,
+            keys: vec![CacheRows {
+                buffer: k,
+                start: 0,
+                rows: k.byte_len() / 4,
+            }],
+        })
+        .collect();
+    let mut out = empty(&TensorDesc::new(DType::F32, [rows.iter().sum(), places]));
+    run(|b, batch| b.index_scores(batch, &params, &q, &w, &sequences, &mut out));
+    read(DType::F32, &out)
+}
+
+#[test]
+fn index_scores_weigh_each_heads_rectified_product_rounding_as_their_profile_says() {
+    let t = |v: f32| bf16::from_f32(v).to_f32();
+    // Two rows of the first sequence, one of the second; two heads of two.
+    let queries: Vec<f32> = [
+        [1.0, 0.5, -1.0, 2.0],
+        [0.3, 0.7, 1.1, -0.2],
+        [2.0, 1.0, 1.0, 1.0],
+    ]
+    .concat()
+    .into_iter()
+    .map(t)
+    .collect();
+    let weights: Vec<f32> = [[1.0, 0.5], [1.3, -0.9], [0.1, 0.2]]
+        .concat()
+        .into_iter()
+        .map(t)
+        .collect();
+    let first = [[1.0, 1.0], [0.25, -3.0], [f32::NAN, 0.0]].concat();
+    let second = [3.0, 0.5];
+    let scored =
+        |profile| index_scores(profile, 3, (&queries, &weights), [&first, &second], [2, 1]);
+    let (replay, native) = (scored(Profile::Replay), scored(Profile::Native));
+    let score = |round: &dyn Fn(f32) -> f32, row: usize, key: &[f32]| {
+        let (q, w) = (&queries[row * 4..][..4], &weights[row * 2..][..2]);
+        let terms = (0..2).map(|h| {
+            let dot = round(q[2 * h] * key[0] + q[2 * h + 1] * key[1]);
+            round(round(w[h] * 0.75) * dot.max(0.0))
+        });
+        round(terms.fold(0.0, |sum, term| sum + term))
+    };
+    for (round, got) in [(&t as &dyn Fn(f32) -> f32, &replay), (&|v| v, &native)] {
+        for row in 0..2 {
+            for key in 0..2 {
+                assert_eq!(
+                    got[row * 3 + key].to_bits(),
+                    score(round, row, &first[key * 2..][..2]).to_bits(),
+                    "{row} {key}"
+                );
+            }
+            // `max` keeps NaN.
+            assert!(got[row * 3 + 2].is_nan());
+        }
+        assert_eq!(got[6].to_bits(), score(round, 2, &second).to_bits());
+        // Places past the sequence's keys.
+        assert_eq!(got[7..], [f32::NEG_INFINITY; 2]);
+    }
+    assert_ne!(replay, native);
 }
 
 fn read_u32s(buffer: &Buffer) -> Vec<u32> {
@@ -566,6 +669,7 @@ fn sequences_whose_sources_start_elsewhere_read_as_each_alone() {
         let combining = Combining {
             steps: Vec::new(),
             sink: None,
+            weighting: Weighting::Wide,
         };
         let mut out = empty(&TensorDesc::new(DType::F32, [rows, heads * d]));
         run(|b, batch| b.attend_picked(batch, &params, &combining, &q, &sources, &mut out));
@@ -573,4 +677,372 @@ fn sequences_whose_sources_start_elsewhere_read_as_each_alone() {
     };
     let both = read(&[0, 1]);
     assert_eq!(both, [read(&[0]), read(&[1])].concat());
+}
+
+/// A read by picks of one row at place 200 of two heads on one key-value head, `D` wide, in `bf16`: a window of 80 rows from place
+/// 121 and entries of 40 from 0, each row's picks `window` and `entries` of widths `widths`, its weights as `weighting` says.
+mod blocks {
+    use super::*;
+
+    pub const D: usize = 8;
+    pub const PLACE: usize = 200;
+
+    pub fn params() -> AttendParams {
+        AttendParams {
+            dtype: DType::BF16,
+            heads: 2,
+            key_heads: 1,
+            key: D,
+            value: D,
+            scale: 0.5,
+        }
+    }
+
+    pub fn caches() -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let t = DType::BF16;
+        (
+            common::values(t, 80 * D, 4),
+            common::values(t, 40 * D, 5),
+            common::values(t, 2 * D, 6),
+        )
+    }
+
+    /// `picks` as a row `width` wide, then unpicked.
+    fn row(picks: &[u32], width: usize) -> Buffer {
+        u32s(
+            picks
+                .iter()
+                .copied()
+                .chain(std::iter::repeat(UNPICKED))
+                .take(width),
+        )
+    }
+
+    pub fn attended(
+        (window, entries): (&[u32], &[u32]),
+        widths: (usize, usize),
+        (weighting, sink): (Weighting, Option<[f32; 2]>),
+        keys: (&[f32], &[f32], &[f32]),
+    ) -> Vec<f32> {
+        let t = DType::BF16;
+        let (w, e, q) = (buffer(t, keys.0), buffer(t, keys.1), buffer(t, keys.2));
+        let rows = |buffer, first, held| {
+            let cache = || {
+                vec![CacheRows {
+                    buffer,
+                    start: 0,
+                    rows: held,
+                }]
+            };
+            vec![KeyedRows {
+                start: PLACE,
+                rows: 1,
+                first,
+                keys: cache(),
+                values: cache(),
+            }]
+        };
+        let (ws, es) = (rows(&w, PLACE + 1 - 80, 80), rows(&e, 0, 40));
+        let (wp, ep) = (row(window, widths.0), row(entries, widths.1));
+        let sources = [
+            PickedSource {
+                sequences: &ws,
+                picks: (&wp, widths.0),
+            },
+            PickedSource {
+                sequences: &es,
+                picks: (&ep, widths.1),
+            },
+        ];
+        let sinks = sink.map(|s| buffer(DType::F32, &s));
+        let combining = Combining {
+            steps: Vec::new(),
+            sink: sinks.as_ref(),
+            weighting,
+        };
+        let mut out = empty(&TensorDesc::new(t, [1, 2 * D]));
+        run(|b, batch| b.attend_picked(batch, &params(), &combining, &q, &sources, &mut out));
+        super::read(t, &out)
+    }
+
+    /// The same by the definition of [`Weighting::Blocks`] of 64 slots, `bf16` weights.
+    pub fn defined(
+        (window, entries): (&[u32], &[u32]),
+        widths: (usize, usize),
+        sink: Option<[f32; 2]>,
+        (wk, ek, q): (&[f32], &[f32], &[f32]),
+    ) -> Vec<f32> {
+        let bf16 = |v: f32| half::bf16::from_f32(v).to_f32();
+        // Each pick's key, and its slot.
+        let first = PLACE + 1 - 80;
+        let picks: Vec<(&[f32], usize)> = (window.iter().enumerate())
+            .map(|(rank, &p)| (&wk[(p as usize - first) * D..][..D], rank))
+            .chain(
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(rank, &p)| (&ek[p as usize * D..][..D], widths.0 + rank)),
+            )
+            .collect();
+        if picks.is_empty() {
+            return vec![0.0; 2 * D];
+        }
+        let mut out = Vec::new();
+        for head in 0..2 {
+            let query = &q[head * D..][..D];
+            let (mut largest, mut denominator, mut sums) = (-1e30_f32, 0.0_f32, [0.0_f32; D]);
+            for block in picks.chunk_by(|a, b| a.1 / 64 == b.1 / 64) {
+                let scores: Vec<f32> = block
+                    .iter()
+                    .map(|(k, _)| 0.5 * k.iter().zip(query).map(|(a, b)| a * b).sum::<f32>())
+                    .collect();
+                let top = scores.iter().copied().fold(largest, |a, b| {
+                    if a.is_nan() || b.is_nan() {
+                        f32::NAN
+                    } else {
+                        a.max(b)
+                    }
+                });
+                let rescale = (largest - top).exp();
+                let e: Vec<f32> = scores.iter().map(|s| (s - top).exp()).collect();
+                denominator = rescale * denominator + e.iter().sum::<f32>();
+                let mut products = [0.0_f32; D];
+                for ((k, _), e) in block.iter().zip(&e) {
+                    for (p, v) in products.iter_mut().zip(*k) {
+                        *p += bf16(*e) * v;
+                    }
+                }
+                for (sum, p) in sums.iter_mut().zip(products) {
+                    *sum = rescale * *sum + p;
+                }
+                largest = top;
+            }
+            if let Some(sink) = sink {
+                denominator += (sink[head] - largest).exp();
+            }
+            out.extend(sums.iter().map(|sum| bf16(sum / denominator)));
+        }
+        out
+    }
+}
+
+#[test]
+fn weights_in_blocks_of_picks_are_their_definition() {
+    let (wk, ek, q) = blocks::caches();
+    let keys = (&wk[..], &ek[..], &q[..]);
+    let all: Vec<u32> = (121..=200).collect();
+    let entries: Vec<u32> = (0..40).collect();
+    let blocked = Weighting::Blocks {
+        slots: 64,
+        rounded: DType::BF16,
+    };
+    let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let sink = Some([0.25, -0.5]);
+    // 63, 64 and 65 slots in all; a block crossing from the window to the entries.
+    for (window, k) in [(40, 23), (40, 24), (40, 25), (60, 30)] {
+        let picks = (&all[80 - window..], &entries[..k]);
+        let got = blocks::attended(picks, (window, k), (blocked, sink), keys);
+        assert_eq!(
+            bits(&got),
+            bits(&blocks::defined(picks, (window, k), sink, keys)),
+            "{window} and {k}"
+        );
+    }
+    // A larger score in a later block: a key that its queries favour, past slot 64.
+    let mut favoured = ek.clone();
+    favoured[30 * blocks::D..31 * blocks::D]
+        .iter_mut()
+        .zip(&q)
+        .for_each(|(k, q)| *k = q * 4.0);
+    let keys_later = (&wk[..], &favoured[..], &q[..]);
+    let picks = (&all[20..], &entries[..]);
+    let got = blocks::attended(picks, (60, 40), (blocked, sink), keys_later);
+    assert_eq!(
+        bits(&got),
+        bits(&blocks::defined(picks, (60, 40), sink, keys_later))
+    );
+    // Padding that moves picks across slot 64: the window 60 slots wide or 70, holding the same 50 picks, each its own definition.
+    for width in [60, 70] {
+        let picks = (&all[30..], &entries[..20]);
+        let got = blocks::attended(picks, (width, 20), (blocked, sink), keys);
+        assert_eq!(
+            bits(&got),
+            bits(&blocks::defined(picks, (width, 20), sink, keys)),
+            "{width}"
+        );
+    }
+    // Weights in blocks differ from wide ones.
+    let picks = (&all[20..], &entries[..]);
+    let wide = blocks::attended(picks, (60, 40), (Weighting::Wide, sink), keys);
+    assert_ne!(
+        bits(&wide),
+        bits(&blocks::attended(picks, (60, 40), (blocked, sink), keys))
+    );
+}
+
+#[test]
+fn a_row_with_no_pick_reads_zeros_and_a_nan_sink_only_its_heads_channels() {
+    let (wk, ek, q) = blocks::caches();
+    let keys = (&wk[..], &ek[..], &q[..]);
+    let blocked = Weighting::Blocks {
+        slots: 64,
+        rounded: DType::BF16,
+    };
+    let none = blocks::attended((&[], &[]), (4, 3), (blocked, Some([1.0, 2.0])), keys);
+    assert_eq!(none, [0.0; 2 * blocks::D]);
+    let picks = (&[150, 151, 200][..], &[3, 7][..]);
+    let got = blocks::attended(picks, (4, 3), (blocked, Some([f32::NAN, 0.5])), keys);
+    assert!(got[..blocks::D].iter().all(|v| v.is_nan()));
+    let want = blocks::defined(picks, (4, 3), Some([0.0, 0.5]), keys);
+    assert_eq!(got[blocks::D..], want[blocks::D..]);
+}
+
+#[test]
+fn weights_in_blocks_are_refused_by_other_reads_and_of_no_slots_or_types_not_floats() {
+    let (wk, _, q) = blocks::caches();
+    let (w, queries) = (buffer(DType::BF16, &wk), buffer(DType::BF16, &q));
+    for weighting in [
+        Weighting::Blocks {
+            slots: 0,
+            rounded: DType::BF16,
+        },
+        Weighting::Blocks {
+            slots: 64,
+            rounded: DType::U32,
+        },
+    ] {
+        let combining: Combining<'_, Backend> = Combining {
+            steps: Vec::new(),
+            sink: None,
+            weighting,
+        };
+        let cache = || {
+            vec![CacheRows {
+                buffer: &w,
+                start: 0,
+                rows: 80,
+            }]
+        };
+        let rows = [KeyedRows {
+            start: blocks::PLACE,
+            rows: 1,
+            first: blocks::PLACE + 1 - 80,
+            keys: cache(),
+            values: cache(),
+        }];
+        let picks = u32s([200]);
+        let sources = [PickedSource {
+            sequences: &rows,
+            picks: (&picks, 1),
+        }];
+        let out = empty(&TensorDesc::new(DType::BF16, [1, 2 * blocks::D]));
+        let checked = rheon_layers_attn::check_attend_picked(
+            &blocks::params(),
+            &combining,
+            &queries,
+            &sources,
+            &out,
+        );
+        assert!(checked.is_err(), "{weighting:?}");
+    }
+}
+
+#[test]
+fn a_decoded_row_whose_window_isnt_full_reads_its_entries_from_after_the_windows_slots() {
+    // The window 128 slots wide holding 11 picks, then empty slots, so the entries start at slot 128, two blocks on. (The reference
+    // lists a decoded row's empty window slots first; rheon's slots list picks first, as every picked read does.)
+    let (wk, ek, q) = blocks::caches();
+    let keys = (&wk[..], &ek[..], &q[..]);
+    let blocked = Weighting::Blocks {
+        slots: 64,
+        rounded: DType::BF16,
+    };
+    let window: Vec<u32> = (190..=200).collect();
+    let entries: Vec<u32> = (0..10).collect();
+    let picks = (&window[..], &entries[..]);
+    let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let got = blocks::attended(picks, (128, 40), (blocked, Some([0.0, 1.0])), keys);
+    assert_eq!(
+        bits(&got),
+        bits(&blocks::defined(picks, (128, 40), Some([0.0, 1.0]), keys))
+    );
+}
+
+#[test]
+fn a_dense_read_and_its_backward_refuse_weights_in_blocks() {
+    use rheon_core::{Backend as _, Queue as _};
+    use rheon_layers_attn::{Attend, AttendBack, AttendGradients, sources::All};
+    let b = Backend::new();
+    let blocked = Weighting::Blocks {
+        slots: 64,
+        rounded: DType::BF16,
+    };
+    let combining: Combining<'_, Backend> = Combining {
+        steps: Vec::new(),
+        sink: None,
+        weighting: blocked,
+    };
+    let (wk, _, q) = blocks::caches();
+    let (keys, queries) = (buffer(DType::BF16, &wk), buffer(DType::BF16, &q));
+    let cache = || {
+        vec![CacheRows {
+            buffer: &keys,
+            start: 0,
+            rows: 80,
+        }]
+    };
+    let rows = [KeyedRows {
+        start: 79,
+        rows: 1,
+        first: 0,
+        keys: cache(),
+        values: cache(),
+    }];
+    let params = blocks::params();
+    let (mut out, mut norms) = (
+        empty(&TensorDesc::new(DType::BF16, [1, 2 * blocks::D])),
+        empty(&AttendBack::<All>::norms(&b, &params, 1)),
+    );
+    let queue = b.new_queue().unwrap();
+    let mut batch = queue.batch();
+    let refused = |r: rheon_core::Result<()>| {
+        assert_matches!(r, Err(rheon_core::Error::Unsupported(_)));
+    };
+    refused(Attend::<All>::attend(
+        &b,
+        &mut batch,
+        &params,
+        &(),
+        &combining,
+        &queries,
+        &rows,
+        &mut out,
+    ));
+    refused(AttendBack::<All>::attend_normalized(
+        &b,
+        &mut batch,
+        &params,
+        &(),
+        &combining,
+        &queries,
+        &rows,
+        &mut out,
+        &mut norms,
+    ));
+    let gradients = AttendGradients {
+        queries: None,
+        sequences: Vec::new(),
+    };
+    let dy = empty(&TensorDesc::new(DType::F32, [1, 2 * blocks::D]));
+    refused(AttendBack::<All>::attend_back(
+        &b,
+        &mut batch,
+        &params,
+        &(),
+        &combining,
+        [&queries, &norms],
+        &rows,
+        &dy,
+        gradients,
+    ));
 }

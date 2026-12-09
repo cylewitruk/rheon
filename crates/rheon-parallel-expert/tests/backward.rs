@@ -55,6 +55,7 @@ fn routed() -> (StepPlan<Backend>, ValueId) {
     let moe = Block::Moe {
         layer: 0,
         arithmetic: arithmetic(),
+        shared: false,
     };
     let at = plan.push(moe, Lane::Gpu, [x, route], [routed]);
     plan.train(at, [ParamUse::Experts(0)]).unwrap();

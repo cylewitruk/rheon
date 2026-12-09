@@ -374,7 +374,7 @@ mod tests {
     use rheon_core::{
         Backend as _, CacheRows, DType, DeviceBuffer as _, Frozen, Queue as _, TensorDesc,
     };
-    use rheon_layers_attn::{Attend, AttendParams, Combining, KeyedRows, sources::All};
+    use rheon_layers_attn::{Attend, AttendParams, Combining, KeyedRows, Weighting, sources::All};
 
     use crate::{
         Backend, Batch, Buffer,
@@ -483,6 +483,7 @@ mod tests {
         let combining = Combining {
             steps: Vec::new(),
             sink: None,
+            weighting: Weighting::Wide,
         };
         Attend::<All>::attend(
             backend,

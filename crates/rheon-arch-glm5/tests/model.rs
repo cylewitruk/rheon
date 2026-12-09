@@ -2471,7 +2471,9 @@ mod quantized {
                         assert_eq!(*arithmetic, choices.feed_forward(layer).into());
                         found.push(*sublayer);
                     }
-                    Block::Moe { layer, arithmetic } => {
+                    Block::Moe {
+                        layer, arithmetic, ..
+                    } => {
                         assert_eq!(*arithmetic, choices.experts().into());
                         found.push(100 + layer);
                     }

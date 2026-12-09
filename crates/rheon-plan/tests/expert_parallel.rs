@@ -210,7 +210,16 @@ where
                 return Err(Error::Unsupported("steps other than decode"));
             };
             let arithmetic = arithmetic(layer, 4 * sequences);
-            plan.push(Block::Moe { layer, arithmetic }, Lane::Gpu, [x, route], [y]);
+            plan.push(
+                Block::Moe {
+                    layer,
+                    arithmetic,
+                    shared: false,
+                },
+                Lane::Gpu,
+                [x, route],
+                [y],
+            );
             x = y;
         }
         Ok(plan)
@@ -221,7 +230,10 @@ where
     }
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, ()>) -> Result<()> {
-        let Block::Moe { layer, arithmetic } = &stage.block else {
+        let Block::Moe {
+            layer, arithmetic, ..
+        } = &stage.block
+        else {
             unreachable!("owns only Moe");
         };
         let layer = *layer;
@@ -272,7 +284,10 @@ impl<B: rheon_core::Backend, F: Experts> Pass<B> for ExpertParallel<F> {
     fn run(&self, plan: &mut StepPlan<B>) -> Result<()> {
         let mut at = 0;
         while at < plan.stages().len() {
-            let Block::Moe { layer, arithmetic } = plan.stages()[at].block.clone() else {
+            let Block::Moe {
+                layer, arithmetic, ..
+            } = plan.stages()[at].block.clone()
+            else {
                 at += 1;
                 continue;
             };
@@ -313,7 +328,11 @@ impl<B: rheon_core::Backend, F: Experts> Pass<B> for ExpertParallel<F> {
                 ),
                 stage(exchange, Lane::Nic, &[x, remote], &[remote_out]),
                 stage(
-                    Block::Combine { layer, parts: 2 },
+                    Block::Combine {
+                        layer,
+                        parts: 2,
+                        shared: false,
+                    },
                     Lane::Gpu,
                     &[route, local, local_out, remote, remote_out],
                     &moe.outputs,

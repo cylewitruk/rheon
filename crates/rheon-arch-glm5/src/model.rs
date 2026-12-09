@@ -1262,7 +1262,7 @@ where
                 | Block::FeedForward { .. }
                 | Block::Add
                 | Block::Router { .. }
-                | Block::Moe { .. }
+                | Block::Moe { shared: false, .. }
                 | Block::Head
                 | Block::DraftInput { .. }
                 | Block::LastRows { mix: false }
@@ -1384,7 +1384,9 @@ where
                 let rows = read(cx)?;
                 self.router(*layer, rows, stage, cx)
             }
-            Block::Moe { layer, arithmetic } => {
+            Block::Moe {
+                layer, arithmetic, ..
+            } => {
                 let rows = read(cx)?;
                 self.moe(*layer, arithmetic, rows, stage, cx)
             }
@@ -1467,6 +1469,7 @@ where
         let moe = Block::Moe {
             layer,
             arithmetic: P::Experts::arithmetic(choices.experts()),
+            shared: false,
         };
         let [routed] = push(plan, own, moe, &[input, route]);
         if config.shared_experts == 0 {

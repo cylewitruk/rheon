@@ -1783,6 +1783,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-arch-deepseek4"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "rheon-backend-cpu",
+ "rheon-core",
+ "rheon-decoder",
+ "rheon-experts",
+ "rheon-layers-attn",
+ "rheon-layers-base",
+ "rheon-layers-embed",
+ "rheon-layers-ffn",
+ "rheon-layers-moe",
+ "rheon-layers-residual",
+ "rheon-mixers",
+ "rheon-quant-fp",
+ "rheon-states",
+ "rheon-tokens",
+ "rheon-weights-safetensors",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rheon-arch-glm5"
 version = "0.1.0"
 dependencies = [

@@ -20,7 +20,7 @@ use rheon_core::{
 use rheon_layers_attn::{
     Attend, AttendParams, AttendPicked as _, CacheRows, Channels, Combine as _, Combining,
     Frequencies, KeyedRows, Pairs, PickedSource, Rotate as _, RotateParams, Scaling, ScoreStep,
-    Sink, Softmax, Sources, Span, UNPICKED, sources,
+    Sink, Softmax, Sources, Span, UNPICKED, Weighting, sources,
 };
 use rheon_layers_base::{
     BiasedLinear, CopyRows as _, NormParams, RmsNorm as _, RmsNormOnce as _, Unary,
@@ -632,6 +632,7 @@ fn sources_of_ones_own_steps_of_scores_and_unlike_sequences_in_a_call() {
             ScoreStep::Offset(&offsets.1),
         ],
         sink: Some(&sinks.1),
+        weighting: Weighting::Wide,
     };
     let all = |head: usize, score: f32, distance: f32| {
         f32::midpoint(score, slopes.0[head] * distance).tanh() + offsets.0[head]
@@ -786,6 +787,7 @@ fn a_distance_is_exact_far_on() {
     let combining = Combining {
         steps: vec![ScoreStep::Distance(&slope)],
         sink: None,
+        weighting: Weighting::Wide,
     };
     let near = read_one(DType::F32, &[0.0, 1.0], 0, &combining);
     let far = read_one(DType::F32, &[0.0, 1.0], 1 << 24, &combining);
@@ -943,6 +945,7 @@ fn reads_at_no_place_and_heads_without_a_value_are_refused() {
     let steps = |step| Combining {
         steps: vec![step],
         sink: None,
+        weighting: Weighting::Wide,
     };
     let mut out = empty(&TensorDesc::new(t, [1, 6]));
     let mut reads = |start: usize, rows: usize, combining: &Combining<'_, Backend>| {
@@ -1144,6 +1147,7 @@ fn picks_in_runs_apart_of_unlike_sequences_read_those_rows_alone() {
         let combining = Combining {
             steps: vec![ScoreStep::Distance(&slopes)],
             sink: Some(&sinks),
+            weighting: Weighting::Wide,
         };
         let got = read_small_by(
             &readings,

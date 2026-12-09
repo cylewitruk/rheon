@@ -234,7 +234,12 @@ where
         let trains = plan.trains();
         let mut at = 0;
         while at < plan.stages().len() {
-            let Block::Moe { layer, arithmetic } = plan.stages()[at].block.clone() else {
+            let Block::Moe {
+                layer,
+                arithmetic,
+                shared: in_sum,
+            } = plan.stages()[at].block.clone()
+            else {
                 at += 1;
                 continue;
             };
@@ -244,15 +249,7 @@ where
                 at += 1;
                 continue;
             }
-            let [x, route] = plan.stages()[at].inputs[..] else {
-                return Err(Error::InvalidConfig("a block of experts".into()));
-            };
-            // Refused before this layer is changed.
-            if trains && !plan.stages()[at].states.is_empty() {
-                return Err(Error::Unsupported(
-                    "training a block of experts that uses a state, split over ranks",
-                ));
-            }
+            let (x, route, term) = operands(&plan.stages()[at], in_sum, trains)?;
             let moe = plan.stages_mut().remove(at);
             let parts = 1 + peers.len();
             let picks: Vec<_> = (0..parts).map(|_| plan.value(ValueKind::Picks)).collect();
@@ -288,10 +285,11 @@ where
                     vec![outs[i + 1]],
                 ));
             }
-            // The shared expert goes before this rank's own, which may have to be loaded.
-            let shared = plan.stages().get(at).is_some_and(|next| {
-                matches!(next.block, Block::FeedForward { .. }) && next.inputs[..] == [x]
-            });
+            // The shared expert goes before this rank's own, which may have to be loaded; one in the sum went before already.
+            let shared = !in_sum
+                && plan.stages().get(at).is_some_and(|next| {
+                    matches!(next.block, Block::FeedForward { .. }) && next.inputs[..] == [x]
+                });
             if shared {
                 stages.push(plan.stages_mut().remove(at));
             }
@@ -305,10 +303,12 @@ where
             for (picks, out) in picks.iter().zip(&outs) {
                 inputs.extend([*picks, *out]);
             }
+            inputs.extend(term);
             stages.push(stage(
                 Block::Combine {
                     layer,
                     parts: count,
+                    shared: in_sum,
                 },
                 Lane::Gpu,
                 inputs,
@@ -337,10 +337,36 @@ where
     }
 }
 
+/// The rows, the route, and the shared expert's outputs if they are a term of the sum (`in_sum`), of block of experts `moe`. Refuses,
+/// before the block is changed, what a split block can't train.
+fn operands(
+    moe: &Stage,
+    in_sum: bool,
+    trains: bool,
+) -> Result<(ValueId, ValueId, Option<ValueId>)> {
+    let operands = match moe.inputs[..] {
+        [x, route] if !in_sum => (x, route, None),
+        [x, route, term] if in_sum => (x, route, Some(term)),
+        _ => return Err(Error::InvalidConfig("a block of experts".into())),
+    };
+    if trains && !moe.states.is_empty() {
+        return Err(Error::Unsupported(
+            "training a block of experts that uses a state, split over ranks",
+        ));
+    }
+    if trains && in_sum {
+        return Err(Error::Unsupported(
+            "training a block of experts with a shared expert in their sum, split over ranks",
+        ));
+    }
+    Ok(operands)
+}
+
 /// Carries what block of experts `moe` declares of its gradients onto the `stages` put in its place: the rows' through each part,
 /// the route's through the combine. For a plan that `trains`, also returns their backward.
 fn carry(moe: &Stage, stages: &mut [Stage], trains: bool) -> Result<Option<Fragment>> {
-    let (&[x, route], &[into_x, into_route]) = (&moe.inputs[..], &moe.grads.differentiable[..])
+    let (&[x, route, ..], &[into_x, into_route, ..]) =
+        (&moe.inputs[..], &moe.grads.differentiable[..])
     else {
         return Err(Error::InvalidConfig("a block of experts".into()));
     };
@@ -739,6 +765,17 @@ where
             .inputs
             .split_first()
             .ok_or_else(|| Error::InvalidConfig("a sum of experts".into()))?;
+        // A shared expert's outputs in the sum come last.
+        let shared = match stage.block {
+            Block::Combine { shared: true, .. } => Some(
+                *stage
+                    .inputs
+                    .last()
+                    .ok_or_else(|| Error::InvalidConfig("a sum of experts".into()))?,
+            ),
+            _ => None,
+        };
+        let sets = &sets[..sets.len() - usize::from(shared.is_some())];
         let (sets, _) = sets.as_chunks::<2>();
         let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
         for [_, rows] in sets {
@@ -767,7 +804,9 @@ where
             .map(|(picks, rows)| PickRows { picks, rows: *rows })
             .collect();
         let params = self.layer(layer)?.params();
-        let (activations, sum) = (Y::Kind::activations(params), Sum::of::<Y::Kind>(params));
+        let shared = shared.map(|shared| v.buffer(shared)).transpose()?;
+        let activations = Y::Kind::activations(params);
+        let sum = Sum::of::<Y::Kind>(params).with(shared)?;
         let mut out = self
             .pass
             .backend

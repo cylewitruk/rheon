@@ -71,6 +71,40 @@ pub struct NGramHash {
 }
 
 impl NGramHash {
+    /// The hash of n-grams of up to `n` tokens, `tables` of each length, by `multipliers`: its tables' sizes the primes from `from` on
+    /// after the first `skip` of them ([`prime_sizes`]), their offsets from 0 in order; a history before the sequence is `fill`, and
+    /// `stop` blocks one. Gives it, and how many rows its tables have.
+    pub fn of_primes(
+        (n, tables): (usize, usize),
+        multipliers: Vec<u64>,
+        (from, skip): (u64, usize),
+        (fill, stop): (u32, Option<u32>),
+    ) -> Result<(Self, u64)> {
+        let count = n.checked_sub(1).and_then(|m| m.checked_mul(tables));
+        let count = count
+            .ok_or_else(|| Error::InvalidConfig(format!("{tables} tables of n-grams of {n}")))?;
+        let sizes = prime_sizes(from, skip, count)?;
+        let mut offsets = Vec::with_capacity(count);
+        let mut rows: u64 = 0;
+        for size in &sizes {
+            offsets.push(rows);
+            rows = rows
+                .checked_add(*size)
+                .ok_or_else(|| Error::InvalidConfig(format!("tables of {sizes:?}")))?;
+        }
+        let hash = Self {
+            n,
+            tables,
+            multipliers,
+            sizes,
+            offsets,
+            fill,
+            stop,
+        };
+        hash.check()?;
+        Ok((hash, rows))
+    }
+
     /// Ids a row has: `(n - 1) · tables`.
     pub fn ids(&self) -> usize {
         self.sizes.len()
@@ -218,6 +252,55 @@ pub fn check_stream_gate<B: Backend>(
         TensorDesc::new(params.dtype, [rows, width]).check_bytes(buffer.byte_len())?;
     }
     Ok(())
+}
+
+/// Sizes and settings of a [`KeyedGate`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeyedParams {
+    /// Activation type, `T`.
+    pub dtype: DType,
+    /// Streams of a row.
+    pub streams: usize,
+    /// Width of a stream.
+    pub width: usize,
+    /// Added to each mean square.
+    pub eps: f32,
+    /// The least magnitude whose root the gate takes.
+    pub floor: f32,
+}
+
+/// Each stream plus a value, gated by how well the stream matches a key of its own.
+pub trait KeyedGate: Backend {
+    /// Encodes, for each stream `s` of each row of `streams` (`[rows, streams · width]`), `T(s + g · value)`, all in `f32`: `g =
+    /// sigmoid(copysign(sqrt(max(|d|, floor)), d))`, `d = (Σ s · w · key) · (r(s) · r(key)) · width^-1/2`, `r(v) = (Σ v² / width +
+    /// eps)^-1/2`, with `w` the stream's row of `weights` (`f32` `[streams, width]`) and the sums in order. A row of `keyed` is each
+    /// stream's key, then the row's value: `[rows, (streams + 1) · width]`.
+    fn keyed_gate(
+        &self,
+        batch: &mut Self::Batch,
+        params: &KeyedParams,
+        weights: &Self::Buffer,
+        keyed: &Self::Buffer,
+        streams: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Checks the sizes of a [`KeyedGate::keyed_gate`] call, and gives its rows.
+pub fn check_keyed_gate<B: Backend>(
+    params: &KeyedParams,
+    weights: &B::Buffer,
+    keyed: &B::Buffer,
+    streams: &B::Buffer,
+    out: &B::Buffer,
+) -> Result<usize> {
+    let width = params.streams.checked_mul(params.width).filter(|&w| w > 0);
+    let width = width.ok_or_else(|| Error::Shape(format!("a gate of {params:?}")))?;
+    let rows = TensorDesc::count_rows(params.dtype, width, streams.byte_len())?;
+    TensorDesc::new(DType::F32, [params.streams, params.width]).check_bytes(weights.byte_len())?;
+    TensorDesc::new(params.dtype, [rows, width + params.width]).check_bytes(keyed.byte_len())?;
+    TensorDesc::new(params.dtype, [rows, width]).check_bytes(out.byte_len())?;
+    Ok(rows)
 }
 
 #[cfg(test)]

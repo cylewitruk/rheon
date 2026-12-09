@@ -5,7 +5,7 @@ use std::sync::Arc;
 use rheon_core::{CacheRows, DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers_attn::{
     Attend, AttendParams, AttendPicked, Combining, KeyedRows, PickedSource, ScoreStep, Sources,
-    check_attend, check_attend_picked,
+    Weighting, check_attend, check_attend_picked,
 };
 
 use crate::{
@@ -328,6 +328,9 @@ impl AttendPicked for Backend {
     ) -> Result<()> {
         let scalar = Scalar::new(params.dtype)?;
         let rows = check_attend_picked(params, combining, queries, sources, out)?;
+        if combining.weighting != Weighting::Wide {
+            return Err(Error::Unsupported("weights in blocks of picks"));
+        }
         let [
             PickedSource {
                 sequences,

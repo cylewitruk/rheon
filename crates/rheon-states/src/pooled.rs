@@ -9,7 +9,7 @@ use crate::{
 };
 
 /// Rows that stand for blocks of a sequence's rows: a row for each complete block, and the rows of the unfinished block that it is
-/// made of. Both are [`Rows`]: those of blocks count blocks.
+/// made of, each of one or more tensors. Both are [`Rows`]: those of blocks count blocks.
 pub struct Pooled;
 
 /// What [`Pooled`] keeps.
@@ -23,17 +23,32 @@ pub struct PooledParams {
 impl PooledParams {
     /// Rows `raw` of each row of the sequence, and `pooled` of each block of `block` rows.
     pub fn new(raw: RowTensor, pooled: RowTensor, block: NonZeroUsize) -> Self {
+        Self::of(vec![raw], vec![pooled], block)
+    }
+
+    /// The same, of rows of each of the tensors `raw` and `pooled`.
+    pub const fn of(raw: Vec<RowTensor>, pooled: Vec<RowTensor>, block: NonZeroUsize) -> Self {
         Self {
             raw: RowsParams {
-                tensors: vec![raw],
+                tensors: raw,
                 window: Some(block),
             },
             pooled: RowsParams {
-                tensors: vec![pooled],
+                tensors: pooled,
                 window: None,
             },
             block,
         }
+    }
+
+    /// The tensors of each row.
+    pub fn raw(&self) -> &[RowTensor] {
+        &self.raw.tensors
+    }
+
+    /// The tensors of each block.
+    pub fn pooled(&self) -> &[RowTensor] {
+        &self.pooled.tensors
     }
 
     /// Rows of a block.
@@ -58,9 +73,27 @@ pub struct KeptPooled<B: Backend> {
 }
 
 impl<B: Backend> KeptPooled<B> {
-    /// The keys of the complete blocks kept, oldest first.
+    /// The rows of the complete blocks kept, of the first pooled tensor, oldest first.
     pub fn pooled(&self) -> impl Iterator<Item = CacheRows<'_, B>> {
-        self.pooled.tensor(0)
+        self.pooled_of(0)
+    }
+
+    /// The same, of pooled tensor `tensor`.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such tensor.
+    pub fn pooled_of(&self, tensor: usize) -> impl Iterator<Item = CacheRows<'_, B>> {
+        self.pooled.tensor(tensor)
+    }
+
+    /// The raw rows kept, of raw tensor `tensor`, oldest first: at least those of the unfinished block.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such tensor.
+    pub fn raw_of(&self, tensor: usize) -> impl Iterator<Item = CacheRows<'_, B>> {
+        self.raw.tensor(tensor)
     }
 }
 
@@ -159,8 +192,8 @@ impl<B: Backend> State<B> for Pooled {
 }
 
 impl<B: Backend> Held<'_, B, Pooled> {
-    /// The step's rows, and those of the blocks they complete, if any, to be written by this stage. Also copies what is kept, if that is
-    /// due, so a stage that writes has to call it.
+    /// The step's rows, and those of the blocks they complete, if any, to be written by this stage, of a state of one tensor of each.
+    /// Also copies what is kept, if that is due, so a stage that writes has to call it.
     pub fn write(
         &mut self,
         backend: &B,
@@ -169,36 +202,57 @@ impl<B: Backend> Held<'_, B, Pooled> {
     where
         B: CopyRows,
     {
+        let p = self.params;
+        if p.raw.tensors.len() != 1 || p.pooled.tensors.len() != 1 {
+            return Err(Error::InvalidConfig(
+                "a state of several tensors, written each".into(),
+            ));
+        }
+        let (raw, pooled) = self.write_each(backend, batch)?;
+        let raw =
+            (raw.into_iter().next()).ok_or_else(|| Error::InvalidConfig("no raw tensor".into()))?;
+        Ok((raw, pooled.and_then(|pooled| pooled.into_iter().next())))
+    }
+
+    /// The same, of each tensor, in order.
+    #[expect(clippy::type_complexity, reason = "the tensors of each")]
+    pub fn write_each(
+        &mut self,
+        backend: &B,
+        batch: &mut B::Batch,
+    ) -> Result<(Vec<&mut B::Buffer>, Option<Vec<&mut B::Buffer>>)>
+    where
+        B: CopyRows,
+    {
         let Access::Write(step) = &mut self.step else {
             return Err(Error::InvalidConfig("a stage that only reads".into()));
         };
         let kept = self.kept;
-        let Ok([raw]) = <[_; 1]>::try_from(step.raw.record(&kept.raw, backend, batch)?) else {
-            unreachable!("one tensor");
-        };
+        let raw = step.raw.record(&kept.raw, backend, batch)?;
         let pooled = match &mut step.pooled {
-            Some(pooled) => {
-                let Ok([pooled]) =
-                    <[_; 1]>::try_from(pooled.record(&kept.pooled, backend, batch)?)
-                else {
-                    unreachable!("one tensor");
-                };
-                Some(pooled)
-            }
+            Some(pooled) => Some(pooled.record(&kept.pooled, backend, batch)?),
             None => None,
         };
         Ok((raw, pooled))
     }
 
-    /// The kept rows of the unfinished block, its last `start % block`, oldest first. With the step's, they make the blocks it
-    /// completes.
+    /// The kept rows of the unfinished block, its last `start % block`, of the first raw tensor, oldest first. With the step's, they
+    /// make the blocks it completes.
     pub fn unfinished(&self) -> Result<Vec<CacheRows<'_, B>>> {
+        self.unfinished_of(0)
+    }
+
+    /// The same, of raw tensor `tensor`.
+    pub fn unfinished_of(&self, tensor: usize) -> Result<Vec<CacheRows<'_, B>>> {
+        if tensor >= self.params.raw.tensors.len() {
+            return Err(Error::InvalidConfig(format!("no raw tensor {tensor}")));
+        }
         let unfinished = self.at.start % self.params.block();
         let extra = self.kept.raw.rows().checked_sub(unfinished);
         let mut extra = extra.ok_or_else(|| {
             Error::Shape(format!("{unfinished} rows of a block that aren't kept"))
         })?;
-        let mut all: Vec<_> = self.kept.raw.tensor(0).collect();
+        let mut all: Vec<_> = self.kept.raw.tensor(tensor).collect();
         all.retain_mut(|r| {
             let some = extra.min(r.rows);
             extra -= some;
@@ -209,12 +263,17 @@ impl<B: Backend> Held<'_, B, Pooled> {
         Ok(all)
     }
 
-    /// The rows of complete blocks that this stage may read, oldest first: those kept, then the step's, unless the stage doesn't use
-    /// that.
+    /// The rows of complete blocks that this stage may read, of the first pooled tensor, oldest first: those kept, then the step's,
+    /// unless the stage doesn't use that.
     pub fn pooled(&self) -> Result<Vec<CacheRows<'_, B>>> {
+        self.pooled_of(0)
+    }
+
+    /// The same, of pooled tensor `tensor`.
+    pub fn pooled_of(&self, tensor: usize) -> Result<Vec<CacheRows<'_, B>>> {
         let step = self.step.get().and_then(|step| step.pooled.as_ref());
         let blocks = self.params.blocks(self.at).rows;
-        rows::rows(&self.params.pooled, &self.kept.pooled, step, blocks, 0)
+        rows::rows(&self.params.pooled, &self.kept.pooled, step, blocks, tensor)
     }
 
     /// The first place, a block's, of the blocks that this step completes.

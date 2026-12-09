@@ -6,7 +6,8 @@ use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{CacheRows, DType, TensorDesc};
 use rheon_layers_attn::{
     Attend, AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickedSource,
-    PoolKeys, PooledIndex, Rotate, RotateParams, ScoreStep, Span, UNPICKED, sources::All,
+    PoolKeys, PooledIndex, Rotate, RotateParams, ScoreStep, Span, UNPICKED, Weighting,
+    sources::All,
 };
 
 use both::{Read, metal, output, run, upload, values};
@@ -354,6 +355,7 @@ fn attended_as<B: Read + Attend<All> + AttendPicked>(
     let combining = Combining {
         steps,
         sink: sink.as_ref(),
+        weighting: Weighting::Wide,
     };
     let picks = picks.map(|(picks, width)| {
         let bytes: Vec<u8> = picks.iter().flat_map(|w| w.to_le_bytes()).collect();

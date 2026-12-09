@@ -54,20 +54,21 @@ A layer that reads the past is a `Mixer` (`rheon-mixers`). Two kinds in one mode
 **Sparse.** The families agree on one thing: per row, a decision about which entries attention reads. How it is made differs in every
 part, so rheon's two indexes are separate choices, not one contract:
 
-| | DeepSeek-V3.2 | GLM-5 | Qwen4-Exp | Mistral-Large-4 | MiniMax-M3 | DeepSeek-V4 (CSA) |
-| ---- | ---- | ---- | ---- | ---- | ---- | ---- |
-| **Asks with** | The main query, before its heads | The same | The row | The row, scaled by a learned number for its place | The row | The main query |
-| **Keeps** | A key for each row | A key and a gate for each row; pooled keys from them | A key for each row | A key for each row | A key for each row | A compressor's own entries, and the rows and overlap of an unfinished one |
-| **Candidates** | Rows | Complete blocks, pooled by learned gates | Complete blocks, averaged, then normed | Rows | Blocks | Complete entries, of windows that overlap |
-| **Rotation in the index** | By halves | None | Keys at a block's first row, queries at their own | In pairs, or none | On every row | Entries at theirs, queries at their own |
-| **Score** | Weighed sum over heads of `relu(q · k)` | The same | Sum of `relu`, not weighed | As V3.2 | `q · k` of each row; a block has its best *visible* row's | As V3.2 |
-| **Select** | The best `k` | The best; the unfinished block, if its config says so | The best, and the unfinished block | The best `k` | The best, with local blocks in the count | The best |
-| **Shared by heads** | All | All | All | All | Those of one key head | All |
-| **Other layers** | | May use an earlier layer's picks | | May use its picks, its keys, or both | | |
-| **Read** | Latent | Latent | Grouped | Latent | Grouped | Rows of a window, and the chosen entries of a *second* compressor |
+| | DeepSeek-V3.2 | GLM-5 | Qwen4-Exp | Mistral-Large-4 | MiniMax-M3 | DeepSeek-V4 (CSA) | DeepSeek-V4.1 |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| **Asks with** | The main query, before its heads | The same | The row | The row, scaled by a learned number for its place | The row | The main query | The low-rank query, its own heads rounded to FP4 |
+| **Keeps** | A key for each row | A key and a gate for each row; pooled keys from them | A key for each row | A key for each row | A key for each row | A compressor's own entries, and the rows and overlap of an unfinished one | An entry and a key for each group of one or two rows, gated pooled; the rows of an unfinished group |
+| **Candidates** | Rows | Complete blocks, pooled by learned gates | Complete blocks, averaged, then normed | Rows | Blocks | Complete entries, of windows that overlap | Complete entries; later layers only those in the candidate source's best blocks of entries, its newest pinned |
+| **Rotation in the index** | By halves | None | Keys at a block's first row, queries at their own | In pairs, or none | On every row | Entries at theirs, queries at their own | Keys at their group's first row, queries at their own; adjacent pairs |
+| **Score** | Weighed sum over heads of `relu(q · k)` | The same | Sum of `relu`, not weighed | As V3.2 | `q · k` of each row; a block has its best *visible* row's | As V3.2 | As V3.2, in `bf16` (`Replay`) or `f32` (`Native`) |
+| **Select** | The best `k` | The best; the unfinished block, if its config says so | The best, and the unfinished block | The best `k` | The best, with local blocks in the count | The best | The best `k` (`PickBest`) |
+| **Shared by heads** | All | All | All | All | Those of one key head | All | All |
+| **Other layers** | | May use an earlier layer's picks | | May use its picks, its keys, or both | | | Read a source's entries and keys, and an index's picks, as states and values of the step |
+| **Read** | Latent | Latent | Grouped | Latent | Grouped | Rows of a window, and the chosen entries of a *second* compressor | Rows of a window and the chosen entries, one key-value head, in one softmax with a sink |
 
 GLM-5's latent attention with its index is one op family that each backend implements whole. Qwen4's index runs as parts that any
-backend may have (`PoolKeys`, `PickBlocks`, `AttendPicked`).
+backend may have (`PoolKeys`, `PickBlocks`, `AttendPicked`), and so does DeepSeek-V4.1's (`PoolGated`, `IndexScores`, `PickBest`,
+`RowBlockMax`, `MaskBlocks`, `AttendPicked`), in its own mixer (`arch-deepseek4`'s `Sparse`).
 
 **Linear.** Delta (GLM-5, Kimi Linear), gated delta (Qwen3-Next, Qwen3.5, Qwen4) and lightning (MiniMax-01) each keep a memory and
 change it row by row. Delta and gated delta are separate op families in `rheon-layers-ssm`; what they share is the kind of state, a
@@ -124,7 +125,7 @@ A residual is a `ResidualKind` (`rheon-layers-residual`).
 | Norms before and after | Both | Gemma 2, GLM-4 | Not built |
 | Parallel | Both parts read the same row, and are added together | GPT-NeoX, Cohere | Not built |
 | Scaled | A number on each addition | Granite | Not built |
-| `HyperConnections` | Several streams, mixed by weights from the streams | GLM-5, DeepSeek-V4 | Built |
+| `HyperConnections` | Several streams, mixed by weights from the streams | GLM-5, DeepSeek-V4, DeepSeek-V4.1 | Built |
 | `GatedStreams` | Several streams; a part reads their gated mean, and its output is added to each, weighed | Qwen4 | CPU, Metal |
 | Sides | Two mixers in one layer, with a join | Falcon-H1 | Not built |
 | One's own | A `ResidualKind` | | Built |

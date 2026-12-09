@@ -5,9 +5,10 @@ use std::ops::Range;
 use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers_attn::{
     Attend, AttendBack, AttendGradients, AttendParams, AttendPicked, BlockOrder, Combining,
-    KeyedRows, PickBest, PickParams, PickedSource, PoolGated, PoolParams, Rotate, RotateBack,
-    RotateParams, ScoreStep, Sources, Span, UNPICKED, Unrotate, best_blocks, check_attend,
-    check_attend_back, check_attend_picked, check_pick_best, check_pool_gated, check_rotate,
+    KeyedRows, MaskBlocks, PickBest, PickParams, PickedSource, PoolGated, PoolParams, Rotate,
+    RotateBack, RotateParams, ScoreStep, Sources, Span, UNPICKED, Unrotate, Weighting, best_blocks,
+    check_attend, check_attend_back, check_attend_picked, check_mask_blocks, check_pick_best,
+    check_pool_gated, check_rotate,
 };
 use rheon_layers_base::{Contribution, Unary};
 
@@ -16,7 +17,7 @@ use crate::{
     attn::{self, Segment},
     back::{Out, slope},
     element::{Element, decode},
-    math::{dot, unary},
+    math::{dot, maximum, unary},
 };
 
 pub enum Op {
@@ -53,6 +54,12 @@ pub enum Op {
         mask: Option<Buffer>,
         out: Buffer,
     },
+    MaskBlocks {
+        params: PickParams,
+        block: usize,
+        picks: Buffer,
+        out: Buffer,
+    },
     Attend {
         t: Element,
         params: AttendParams,
@@ -66,6 +73,8 @@ pub enum Op {
         out: Buffer,
         /// Where each row's and head's normalization goes, if anywhere.
         norms: Option<Buffer>,
+        /// How weights meet values: in blocks of picks only by a read of picks.
+        weighting: Weighting,
     },
     AttendBack(Box<Back>),
 }
@@ -135,6 +144,7 @@ impl Op {
                 picks,
                 out,
                 norms,
+                weighting,
             } => {
                 let combining = loaded(&steps, sink.as_ref());
                 let queries = t.read(&queries);
@@ -186,21 +196,36 @@ impl Op {
                     // Only the keys and values that a row picks, of each source in order.
                     for (r, (row, place)) in rows.by_ref().take(s.rows).zip(s.start..).enumerate() {
                         let (mut keys, mut held, mut places) = (Vec::new(), Vec::new(), Vec::new());
+                        // Each pick's slot: the widths of the sources before its own, and its rank there.
+                        let (mut slots, mut before) = (Vec::new(), 0);
                         for (source, picked) in picks.iter().zip(&picked) {
                             let (s, at) = (&source.sequences[i], &picked[i][r]);
                             keys.extend(attn::read_rows(t, &s.keys, widths.0, at));
                             held.extend(attn::read_rows(t, &s.values, widths.1, at));
                             places.extend(at.iter().map(|&at| s.first + at));
+                            slots.extend((0..at.len()).map(|rank| before + rank));
+                            before += source.width;
                         }
-                        values.extend(attended(
-                            t,
-                            &params,
-                            &combining,
-                            row,
-                            (&keys, &held, place),
-                            &places.iter().copied().enumerate(),
-                            normalized.as_mut(),
-                        ));
+                        let read = (&keys[..], &held[..], place);
+                        values.extend(match weighting {
+                            Weighting::Wide => attended(
+                                t,
+                                &params,
+                                &combining,
+                                row,
+                                read,
+                                &places.iter().copied().enumerate(),
+                                normalized.as_mut(),
+                            ),
+                            Weighting::Blocks {
+                                slots: block,
+                                rounded,
+                            } => {
+                                let rounded = Element::new(rounded)?;
+                                let at = (&places[..], &slots[..]);
+                                blocked(t, &params, &combining, row, read, at, (block, rounded))
+                            }
+                        });
                     }
                 }
                 if let (Some(norms), Some(normalized)) = (norms, normalized) {
@@ -266,6 +291,29 @@ impl Op {
                     words.extend(row.iter().flat_map(|w| w.to_le_bytes()));
                 }
                 out.overwrite(&words)
+            }
+            Self::MaskBlocks {
+                params,
+                block,
+                picks,
+                out,
+            } => {
+                let picks = decode(&picks.lock(), u32::from_le_bytes);
+                let mut mask = vec![0u8; out.byte_len()];
+                if params.places == 0 {
+                    return out.overwrite(&mask);
+                }
+                for (row, picks) in mask
+                    .chunks_exact_mut(params.places)
+                    .zip(picks.chunks_exact(params.keep))
+                {
+                    for &pick in picks.iter().filter(|&&p| p != UNPICKED) {
+                        let first = (pick as usize).saturating_mul(block).min(params.places);
+                        let last = first.saturating_add(block).min(params.places);
+                        row[first..last].fill(1);
+                    }
+                }
+                out.overwrite(&mask)
             }
         }
     }
@@ -494,6 +542,67 @@ fn attended(
     out
 }
 
+/// What the heads of the row at `place` read, as [`Weighting::Blocks`] weighs it: the keys and values at each index of `places`, each
+/// pick's place, in the slots `slots`, in blocks of `block` slots, each weight rounded to `rounded`.
+fn blocked(
+    t: Element,
+    p: &AttendParams,
+    (steps, sinks): &(Vec<Loaded>, Option<Vec<f32>>),
+    row: &[f32],
+    (keys, values, place): (&[f32], &[f32], usize),
+    (places, slots): (&[usize], &[usize]),
+    (block, rounded): (usize, Element),
+) -> Vec<f32> {
+    if places.is_empty() {
+        return vec![0.0; p.heads * p.value];
+    }
+    let shared = p.heads / p.key_heads;
+    let of = |width: usize, at: usize, head: usize| {
+        let at = (at * p.key_heads + head / shared) * width;
+        at..at + width
+    };
+    let picks: Vec<(usize, usize, usize)> = (places.iter().zip(slots).enumerate())
+        .map(|(at, (&key, &slot))| (at, key, slot))
+        .collect();
+    let mut out = Vec::with_capacity(p.heads * p.value);
+    for (head, query) in row.chunks_exact(p.key).enumerate() {
+        let (mut largest, mut denominator) = (-1e30_f32, 0.0_f32);
+        let mut sums = vec![0.0_f32; p.value];
+        for picked in picks.chunk_by(|a, b| a.2 / block == b.2 / block) {
+            let scores: Vec<f32> = (picked.iter())
+                .map(|&(at, key, _)| {
+                    let score = p.scale * dot(query, &keys[of(p.key, at, head)]);
+                    let distance = distance(place, key);
+                    steps
+                        .iter()
+                        .fold(score, |score, step| step.of(score, head, distance))
+                })
+                .collect();
+            let top = scores.iter().copied().fold(largest, maximum);
+            let rescale = (largest - top).exp();
+            let weights: Vec<f32> = scores.iter().map(|score| (score - top).exp()).collect();
+            let sum: f32 = weights.iter().sum();
+            denominator = rescale * denominator + sum;
+            let mut products = vec![0.0_f32; p.value];
+            for (&(at, _, _), weight) in picked.iter().zip(&weights) {
+                let weight = rounded.round(*weight);
+                for (product, value) in products.iter_mut().zip(&values[of(p.value, at, head)]) {
+                    *product += weight * value;
+                }
+            }
+            for (total, product) in sums.iter_mut().zip(products) {
+                *total = rescale * *total + product;
+            }
+            largest = top;
+        }
+        if let Some(sinks) = sinks {
+            denominator += (sinks[head] - largest).exp();
+        }
+        out.extend(sums.into_iter().map(|total| t.round(total / denominator)));
+    }
+    out
+}
+
 /// How many places `key` is before `row`, or less than zero after it.
 #[expect(clippy::cast_precision_loss, reason = "rounded once")]
 fn distance(row: usize, key: usize) -> f32 {
@@ -678,6 +787,7 @@ impl<S: Sources> Attend<S> for Backend {
             picks: Vec::new(),
             out: out.alias(),
             norms: None,
+            weighting: Weighting::Wide,
         }));
         Ok(())
     }
@@ -715,6 +825,7 @@ impl<S: Sources> AttendBack<S> for Backend {
             picks: Vec::new(),
             out: out.alias(),
             norms: Some(norms.alias()),
+            weighting: Weighting::Wide,
         }));
         Ok(())
     }
@@ -818,6 +929,7 @@ impl AttendPicked for Backend {
             picks,
             out: out.alias(),
             norms: None,
+            weighting: combining.weighting,
         }));
         Ok(())
     }
@@ -915,6 +1027,26 @@ impl PickBest for Backend {
             scores: scores.alias(),
             counts: counts.alias(),
             mask: mask.map(Buffer::alias),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+}
+
+impl MaskBlocks for Backend {
+    fn mask_blocks(
+        &self,
+        batch: &mut Batch,
+        params: &PickParams,
+        block: usize,
+        picks: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_mask_blocks::<Self>(params, block, picks, out)?;
+        batch.run(Command::Attend(Op::MaskBlocks {
+            params: *params,
+            block,
+            picks: picks.alias(),
             out: out.alias(),
         }));
         Ok(())
