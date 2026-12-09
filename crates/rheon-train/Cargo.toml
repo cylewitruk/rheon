@@ -1,0 +1,17 @@
+[package]
+name = "rheon-train"
+description = "Training updates for rheon: objectives, optimizers and the trainer that runs a model's backward."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+rheon-layers-base.workspace = true
+
+[dev-dependencies]
+rheon-backend-cpu = { workspace = true, features = ["base"] }
+
+[lints]
+workspace = true

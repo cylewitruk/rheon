@@ -6,10 +6,10 @@ use std::{
 
 use rheon_core::{
     Activations, Architecture, Backend, DType, DeviceBuffer as _, Draft, Drive, Error,
-    ExpertCatalog, Queue, ReadBack, RecordArithmetic, Result, Scoring, TensorDesc,
+    ExpertCatalog, ParamUse, Queue, ReadBack, RecordArithmetic, Result, Scoring, TensorDesc,
     ir::{
         Bindings, Block, Bound, Effect, Lane, PlanCtx, Scored, Stage, StateUse, StepPlan,
-        StepShape, ValueId, ValueKind,
+        StepShape, Training, ValueId, ValueKind,
     },
     lower::LowerCx,
     sequence::{Boundary, Cut},
@@ -21,11 +21,12 @@ use rheon_mixers::{Mixer, MixerSlots};
 use rheon_states::{Held, Paired, Pairing, RowTensor, State, States};
 
 use crate::{
-    DraftJoin, DraftLayout, Ends, EndsSlots, ExpertPart, Feed, FeedSlots, JoinSlots, Layout, Model,
-    NoExperts, TokenPart, TokenSlots, Work,
+    Blocking, DraftJoin, DraftLayout, Ends, EndsSlots, ExpertPart, Feed, FeedSlots, JoinSlots,
+    Layout, Model, NoExperts, TokenPart, TokenSlots, Work,
 };
 
 mod draft;
+mod train;
 
 /// What a model's layers keep of a sequence.
 pub type StateOf<M, B> = <<M as Model>::Mixer as Mixer<B, <M as Model>::Quant>>::State;
@@ -306,6 +307,8 @@ where
     /// The layer that guesses, if it has one: the number of its first part, and its layout.
     guessing: Option<(u16, DraftLayout)>,
     terms: DecoderTerms<M, B, T>,
+    /// How its head's statistics take a chunk's rows where they can: a wanted blocking, and a budget of bytes for them.
+    head: (Blocking, usize),
 }
 
 impl<M: Model, B: Backend> Decoder<M, B>
@@ -385,7 +388,8 @@ where
         // Any shape has the same states.
         let shape = StepShape::Decode { sequences: 1 };
         let tokens = (E::TOKENS, |part| M::rows_from_host(&config, part));
-        let plan = plan::<B>(&layout, guessing.as_ref(), shape, tokens, Scored::Every)?;
+        let scoring = (Scored::Every, None);
+        let plan = plan::<B>(&layout, guessing.as_ref(), shape, tokens, scoring)?;
         plan.validate()?;
         let written = |state| u16::try_from(state).is_ok_and(|s| plan.writer(s).is_some());
         if let Some(state) = (0..states.len()).find(|&state| !written(state)) {
@@ -425,15 +429,15 @@ where
                 Work::Feed(_) => {}
             }
         }
-        let terms = DecoderTerms::empty(&loaded);
         Ok(Self {
             backend,
             config,
             states: states.into(),
+            terms: DecoderTerms::empty(&loaded),
             loaded,
             experts,
             guessing: guessing.map(|layout| (first, layout)),
-            terms,
+            head: (Blocking::Whole, usize::MAX),
         })
     }
 
@@ -452,6 +456,7 @@ where
             experts: self.experts,
             guessing: self.guessing,
             terms,
+            head: self.head,
         })
     }
 }
@@ -467,6 +472,14 @@ where
     /// The terms on its products.
     pub const fn terms(&self) -> &DecoderTerms<M, B, T> {
         &self.terms
+    }
+
+    /// The same, its head's statistics taking a chunk's rows in `wanted` blocks where they can, their room within `budget` bytes;
+    /// by default the chunk at once, unbounded.
+    #[must_use]
+    pub const fn with_head(mut self, wanted: Blocking, budget: usize) -> Self {
+        self.head = (wanted, budget);
+        self
     }
 
     /// The terms of the layer that guesses' join, borrowed: none if it has none.
@@ -582,7 +595,7 @@ where
             guessing.as_ref(),
             shape,
             (E::TOKENS, hosted),
-            cx.scored(),
+            (cx.scored(), cx.trained()),
         )
     }
 
@@ -1252,7 +1265,7 @@ fn plan<B: Backend>(
     guessing: Option<&DraftLayout>,
     shape: StepShape,
     (tokens, hosted): (bool, impl Fn(u16) -> bool),
-    scored: Scored,
+    (scored, training): (Scored, Option<&Training>),
 ) -> Result<StepPlan<B>> {
     let mut plan = StepPlan::new(shape);
     let input = plan.input(ValueKind::Tokens);
@@ -1301,16 +1314,7 @@ fn plan<B: Backend>(
             continue;
         }
         let (entered, mix);
-        match pending {
-            None => {
-                let enter = Block::ResidualEnter { sublayer: part };
-                [entered, mix] = push(&mut plan, enter, &[streams], &[]);
-            }
-            Some((output, before)) => {
-                let step = Block::ResidualStep { next: part };
-                [streams, entered, mix] = push(&mut plan, step, &[streams, output, before], &[]);
-            }
-        }
+        [streams, entered, mix] = enter(&mut plan, part, (streams, pending), training.is_some());
         let output = part_stages(
             &mut plan,
             part,
@@ -1323,6 +1327,9 @@ fn plan<B: Backend>(
     }
     if let Some((output, mix)) = pending {
         [streams] = push(&mut plan, Block::ResidualExit, &[streams, output, mix], &[]);
+    }
+    if let Some(training) = training {
+        return statistics(plan, streams, training);
     }
     let first =
         u16::try_from(layout.len()).map_err(|_| Error::InvalidConfig("too many parts".into()))?;
@@ -1348,6 +1355,77 @@ fn plan<B: Backend>(
         draft_stages(&mut plan, first, guessing, streams, tokens)?;
     }
     Ok(plan)
+}
+
+/// Enters part `part` from `streams` and, if there is one, the part before's output and mix: in one stage, or, for a training plan,
+/// in two, so that a layer begins and ends with streams. Gives the streams, the part's input and its mix.
+fn enter<B: Backend>(
+    plan: &mut StepPlan<B>,
+    part: u16,
+    (mut streams, before): (ValueId, Option<(ValueId, ValueId)>),
+    training: bool,
+) -> [ValueId; 3] {
+    let enter = Block::ResidualEnter { sublayer: part };
+    match before {
+        None => {
+            let [entered, mix] = push(plan, enter, &[streams], &[]);
+            [streams, entered, mix]
+        }
+        Some((output, mix)) if training => {
+            [streams] = push(plan, Block::ResidualExit, &[streams, output, mix], &[]);
+            let [entered, mix] = push(plan, enter, &[streams], &[]);
+            [streams, entered, mix]
+        }
+        Some((output, mix)) => {
+            let step = Block::ResidualStep { next: part };
+            push(plan, step, &[streams, output, mix], &[])
+        }
+    }
+}
+
+/// Ends a training plan on its `streams`: every row's statistics against targets, as `training` asks, and its stages that train
+/// marked. The layer that guesses trains with its own step.
+fn statistics<B: Backend>(
+    mut plan: StepPlan<B>,
+    streams: ValueId,
+    training: &Training,
+) -> Result<StepPlan<B>> {
+    let [row] = push(&mut plan, Block::ResidualMerge { norm: 0 }, &[streams], &[]);
+    let targets = plan.input(ValueKind::Tokens);
+    let head = Block::HeadStats {
+        targets: ValueKind::Tokens,
+        block: training.head,
+    };
+    push::<B, 1>(&mut plan, head, &[row, targets], &[]);
+    train(&mut plan, &training.uses)?;
+    plan.for_training();
+    Ok(plan)
+}
+
+/// Marks the stages of `plan` that run the products `uses` names as using them: a part's mixer or feed, and the head's statistics.
+fn train<B: Backend>(plan: &mut StepPlan<B>, uses: &[ParamUse]) -> Result<()> {
+    let marked: Vec<(usize, ParamUse)> = (plan.stages().iter().enumerate())
+        .filter_map(|(at, stage)| {
+            let param = match stage.block {
+                Block::Attention { sublayer } | Block::FeedForward { sublayer, .. } => {
+                    ParamUse::Part(sublayer)
+                }
+                Block::HeadStats { .. } => ParamUse::Ends,
+                _ => return None,
+            };
+            uses.contains(&param).then_some((at, param))
+        })
+        .collect();
+    if let Some(unused) = (uses.iter()).find(|&used| !marked.iter().any(|(_, param)| param == used))
+    {
+        return Err(Error::InvalidConfig(format!(
+            "{unused:?}, which no stage of the plan runs"
+        )));
+    }
+    for (at, used) in marked {
+        plan.train(at, [used])?;
+    }
+    Ok(())
 }
 
 /// Appends the stages of part `part`, which does `work` on `entered`, its routers reading `tokens` if they do, and returns its

@@ -1,18 +1,19 @@
 //! Backward plans derived from forward ones.
 
-use std::{assert_matches, collections::BTreeSet};
+use std::{assert_matches, collections::BTreeSet, convert::Infallible};
 
-use rheon_backend_cpu::Backend;
+use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Activations, Architecture, DType, Dense, Error, Expert, ParamUse, RecordArithmetic, Result,
-    Set,
+    Activations, Architecture, DType, Dense, Error, Expert, ParamKey, ParamUse, RecordArithmetic,
+    Result, Set,
     capability::{Stats, Trains},
     ir::{
         Back, Block, Effect, Fragment, FragmentInput, FragmentOutput, FragmentStage, GradientUse,
         Grads, Lane, Operands, PlanCtx, Seeds, Signature, Stage, StateUse, StepPlan, StepShape,
-        ValueId, ValueKind, backward,
+        Training, ValueId, ValueKind, backward,
     },
     lower::{self, Arch, ArchBack, LowerCx},
+    params::Lent,
 };
 
 fn prefill() -> StepPlan<Backend> {
@@ -249,6 +250,7 @@ fn a_backward_of_a_backward_is_refused() {
             outputs: vec![ValueKind::Activation],
         }),
         states: Vec::new(),
+        reads: Vec::new(),
     };
     let outer = Back {
         of: Block::Back(Box::new(inner)),
@@ -257,6 +259,7 @@ fn a_backward_of_a_backward_is_refused() {
             outputs: vec![ValueKind::Activation],
         }),
         states: Vec::new(),
+        reads: Vec::new(),
     };
     plan.push(Block::Back(Box::new(outer)), Lane::Gpu, [input], [dy]);
     assert_matches!(plan.validate(), Err(Error::InvalidConfig(_)));
@@ -470,7 +473,10 @@ fn a_trained_table_keeps_the_tokens_it_read() {
     let [embedded, stats] = [Activation; 2].map(|kind| plan.value(kind));
     let at = plan.push(Block::Embed, Lane::Gpu, [tokens], [embedded]);
     plan.train(at, [ParamUse::Rows(0)]).unwrap();
-    let head = Block::HeadStats { targets: Tokens };
+    let head = Block::HeadStats {
+        targets: Tokens,
+        block: None,
+    };
     plan.push(head, Lane::Gpu, [embedded, targets], [stats]);
     let derived = backward(&plan, &seeded(vec![stats])).unwrap();
     let saved: BTreeSet<_> = derived.saved.iter().map(|&(forward, _)| forward).collect();
@@ -478,7 +484,13 @@ fn a_trained_table_keeps_the_tokens_it_read() {
     assert_eq!(saved, BTreeSet::from([tokens, targets, embedded]));
     assert_eq!(
         backs(&derived.plan),
-        [Block::HeadStats { targets: Tokens }, Block::Embed]
+        [
+            Block::HeadStats {
+                targets: Tokens,
+                block: None,
+            },
+            Block::Embed,
+        ]
     );
 }
 
@@ -500,6 +512,7 @@ fn declared(inputs: Vec<ValueKind>, outputs: Vec<ValueKind>) -> Block {
         of: feed(1),
         operands: Operands::Declared(Signature { inputs, outputs }),
         states: Vec::new(),
+        reads: Vec::new(),
     }))
 }
 
@@ -679,16 +692,85 @@ impl Stats<Backend> for Stateful {
     fn lower_stats(&self, _: &Stage, _: &mut LowerCx<'_, Backend, ()>) -> Result<()> {
         Err(Error::Unsupported("encoded by no test"))
     }
+
+    fn statistics(&self, _: usize) -> Result<Training> {
+        Ok(Training::default())
+    }
 }
 
 impl Trains<Backend> for Stateful {
+    type Grads = Infallible;
+    type Gradient = Infallible;
+    type Record = Infallible;
+    type Written = Infallible;
+
+    fn state(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn uses(&self, _: &[ParamKey], _: usize) -> Result<Training> {
+        Err(Error::Unsupported("trained by no test"))
+    }
+
+    fn grads(&self, _: &ParamKey) -> Result<Infallible> {
+        Err(Error::Unsupported("trained by no test"))
+    }
+
+    fn finish(
+        &self,
+        _: &mut <Backend as rheon_core::Backend>::Batch,
+        grads: Infallible,
+    ) -> Result<Infallible> {
+        match grads {}
+    }
+
+    fn gradients(gradient: &Infallible) -> Vec<&Buffer> {
+        match *gradient {}
+    }
+
+    fn params(&self, _: &ParamKey) -> Result<Vec<&Buffer>> {
+        Err(Error::Unsupported("trained by no test"))
+    }
+
+    fn rebuilt(&self, _: &ParamKey, _: Vec<Buffer>) -> Result<Infallible> {
+        Err(Error::Unsupported("trained by no test"))
+    }
+
+    fn publish(&mut self, _: Vec<(ParamKey, Infallible)>) -> Result<()> {
+        Ok(())
+    }
+
     fn owns_back(&self, back: &Back) -> bool {
         matches!(back.of, Block::Attention { .. })
     }
 
-    fn lower_back(&self, _: &Stage, _: &mut LowerCx<'_, Backend, ()>) -> Result<()> {
+    fn lower_back(
+        &self,
+        _: &Stage,
+        _: &impl Lent<Infallible, Infallible>,
+        _: &mut LowerCx<'_, Backend, ()>,
+    ) -> Result<()> {
         Err(Error::Unsupported("encoded by no test"))
     }
+}
+
+/// Lends nothing.
+struct Nothing;
+
+impl Lent<Infallible, Infallible> for Nothing {
+    fn take(&self, _: &ParamKey) -> Option<Infallible> {
+        None
+    }
+
+    fn give(&self, _: &ParamKey, grads: Infallible) {
+        match grads {}
+    }
+
+    fn places(&self, _: u16, _: usize) -> Vec<Option<Infallible>> {
+        Vec::new()
+    }
+
+    fn give_places(&self, _: u16, _: Vec<Option<Infallible>>) {}
 }
 
 #[test]
@@ -715,7 +797,7 @@ fn a_stateful_layers_backward_passes_the_lowering_check() {
         ..Seeds::default()
     };
     let derived = backward(&plan, &seeds).unwrap();
-    lower::check(&derived.plan, &ArchBack(&Stateful)).unwrap();
+    lower::check(&derived.plan, &ArchBack(&Stateful, &Nothing)).unwrap();
 }
 
 #[test]

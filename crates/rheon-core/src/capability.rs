@@ -6,9 +6,10 @@
 //! configuration is checked when the engine is built.
 
 use crate::{
-    Architecture, Backend, ExpertStore, Result, SequenceState,
-    ir::{Back, Block, Stage},
+    Architecture, Backend, ExpertStore, ParamKey, Result, SequenceState,
+    ir::{Back, Block, Stage, Training},
     lower::LowerCx,
+    params::Lent,
 };
 
 /// An architecture with a multi-token-prediction head, which speculative MTP decoding drafts with. Its state
@@ -116,6 +117,9 @@ pub trait Stats<B: Backend>: Architecture<B> {
 
     /// Encodes `stage`. Only called for a block this architecture [owns](Self::owns_stats).
     fn lower_stats(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<()>;
+
+    /// What a plan of statistics alone over `rows` rows asks of it, as its plan's context takes it: how its head takes the rows.
+    fn statistics(&self, rows: usize) -> Result<Training>;
 }
 
 /// An architecture whose stages' backwards run on backend `B`: it lowers the [`Block::Back`] stages of its own blocks. A separate
@@ -136,9 +140,50 @@ pub trait Stats<B: Backend>: Architecture<B> {
     label = "an update that runs backward needs `Trains` for this model, its parts and this backend"
 )]
 pub trait Trains<B: Backend>: Stats<B> {
+    /// A use's gradient in progress, of one trained record.
+    type Grads: Send;
+    /// A use's gradient over one step, its partial: tensors in `f32`.
+    type Gradient: Send;
+    /// A trained record, as an update rebuilds it.
+    type Record: Send;
+    /// The gradient of what one sequence's step wrote of a state.
+    type Written: Send;
+
+    /// An empty sequence's state, of its current version.
+    fn state(&self) -> Result<Self::State>;
+
+    /// What a training plan over `rows` rows that trains `keys` asks of it, as its plan's context takes it: where its plans use
+    /// them, and how its head takes the rows for what the backward is asked. Fails on a key it has no record for, or whose record has
+    /// no tensors to step and rebuild.
+    fn uses(&self, keys: &[ParamKey], rows: usize) -> Result<Training>;
+
+    /// A gradient in progress for `key`'s record, with no rows yet.
+    fn grads(&self, key: &ParamKey) -> Result<Self::Grads>;
+
+    /// Encodes the end of `grads`, and gives its partial.
+    fn finish(&self, batch: &mut B::Batch, grads: Self::Grads) -> Result<Self::Gradient>;
+
+    /// The tensors of `gradient`, in the order of its record's [`params`](Self::params).
+    fn gradients(gradient: &Self::Gradient) -> Vec<&B::Buffer>;
+
+    /// The trainable tensors of `key`'s record, `f32`.
+    fn params(&self, key: &ParamKey) -> Result<Vec<&B::Buffer>>;
+
+    /// `key`'s record rebuilt with new tensors `params`, in the order of [`params`](Self::params).
+    fn rebuilt(&self, key: &ParamKey, params: Vec<B::Buffer>) -> Result<Self::Record>;
+
+    /// Takes `records` in place of its own, all of them or, if one fails, none, and with them an identity of its own.
+    fn publish(&mut self, records: Vec<(ParamKey, Self::Record)>) -> Result<()>;
+
     /// Whether `back`, the backward of a stage, is one this architecture lowers.
     fn owns_back(&self, back: &Back) -> bool;
 
-    /// Encodes `stage`, a backward. Only called for one this architecture [owns](Self::owns_back).
-    fn lower_back(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<()>;
+    /// Encodes `stage`, a backward, adding its parameters' gradients to those `grads` lends. Only called for one this architecture
+    /// [owns](Self::owns_back).
+    fn lower_back(
+        &self,
+        stage: &Stage,
+        grads: &impl Lent<Self::Grads, Self::Written>,
+        cx: &mut LowerCx<'_, B, Self::State>,
+    ) -> Result<()>;
 }

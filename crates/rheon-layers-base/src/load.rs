@@ -128,6 +128,13 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Loader<'_, B, Q, T> {
     }
 }
 
+/// `values` as a buffer of little-endian `u32`s, as token ids are.
+pub fn u32s<B: Backend>(backend: &B, values: &[u32]) -> Result<B::Buffer> {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let desc = TensorDesc::new(DType::U32, [values.len()]);
+    backend.upload(&TensorView::new(desc, &bytes)?)
+}
+
 /// `values` as a buffer of `f32`.
 pub fn f32s<B: Backend>(backend: &B, values: &[f32]) -> Result<B::Buffer> {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();

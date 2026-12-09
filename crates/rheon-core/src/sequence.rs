@@ -375,6 +375,36 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         Ok(())
     }
 
+    /// Lowers a training step into the step's batch, once: the `forward` plan, then `between`, which takes the forward's bindings
+    /// and the backward's (to move what the backward reads), then the `backward` plan, each with its lowerers and bindings.
+    /// `sequences` are as for [`encode`](Self::encode). Both plans are validated and checked before anything is encoded; if either
+    /// fails, nothing is encoded and encoding may be retried. If lowering fails partway, the step is poisoned.
+    pub fn encode_training(
+        &mut self,
+        (forward, lowerers, values): (&StepPlan<B>, &impl Lower<B, S>, &mut Bindings<B>),
+        backward: (&StepPlan<B>, &impl Lower<B, S>, &mut Bindings<B>),
+        sequences: &[&Sequence<S, B>],
+        between: impl FnOnce(&mut Bindings<B>, &mut Bindings<B>) -> Result<()>,
+    ) -> Result<()> {
+        let (back_plan, back_lowerers, back_values) = backward;
+        self.preflight(forward, lowerers, sequences, &[])?;
+        self.preflight(back_plan, back_lowerers, sequences, &[])?;
+        self.state = StepState::Poisoned;
+        self.lower_stages(
+            forward,
+            0..forward.stages().len(),
+            lowerers,
+            values,
+            sequences,
+        )?;
+        between(values, back_values)?;
+        let all = 0..back_plan.stages().len();
+        self.lower_stages(back_plan, all, back_lowerers, back_values, sequences)?;
+        self.state = StepState::Encoded;
+        self.writes = written(forward).next().is_some();
+        Ok(())
+    }
+
     /// Lowers all of `plan` in segments, committing to `queue` at each of `cuts`, whose stages (strictly
     /// increasing, inside the plan) begin the next segment. After a [`Cut::Land`], `at_boundary` gets the
     /// [`Boundary`] and the bindings: the host may start work early, wait for the segment, read results (a route) and bind
@@ -812,6 +842,14 @@ impl<S: SequenceState, B: Backend> Drop for Submitted<S, B> {
 }
 
 impl<S: SequenceState, B: Backend> Submitted<S, B> {
+    /// Waits for every segment, and publishes nothing: the staged steps are dropped, and their sequences are as they were. Gives the
+    /// first failure, if any.
+    pub fn discard(self) -> Result<()> {
+        self.completions()
+            .map(Completion::wait_host)
+            .fold(Ok(()), Result::and)
+    }
+
     /// The last batch's completion.
     pub const fn done(&self) -> &B::Completion {
         &self.done

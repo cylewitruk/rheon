@@ -225,7 +225,8 @@ fn at_of(name: &str) -> Result<AddAt> {
     }
 }
 
-/// A visit of term slots by their place in what is visited, for writing or reading them.
+/// A visit of term slots by their place in what is visited, for writing or reading them. A layer's visit of terms of its own kind
+/// fails only when this fails, and visits the same addresses whatever this puts in its slots.
 pub trait SlotVisit<R> {
     /// Visits the slot at `path`.
     fn slot(&mut self, path: &[&str], slot: &mut TermSlot<R>) -> Result<()>;

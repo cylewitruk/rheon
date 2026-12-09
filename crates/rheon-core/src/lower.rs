@@ -10,7 +10,8 @@ use std::ops::Range;
 use crate::{
     Architecture, Backend, Error, Result, SequenceState,
     capability::{Stats, Trains},
-    ir::{Bindings, Block, Stage, StateUse, StepPlan, StepShape},
+    ir::{Bindings, Block, Effect, Stage, StateUse, StepPlan, StepShape},
+    params::Lent,
     sequence::{StepSequence, StepSequences},
 };
 
@@ -28,6 +29,8 @@ pub struct LowerCx<'a, B: Backend, S: SequenceState> {
 /// The sequences of a step, as far as the stage that is lowered may use them.
 pub struct StageSequences<'a, B: Backend, S: SequenceState> {
     uses: Vec<StateUse>,
+    /// A backward stage's: what its forward block used, read only.
+    reads: Vec<StateUse>,
     all: &'a mut StepSequences<'a, S, B>,
 }
 
@@ -48,6 +51,20 @@ impl<'a, B: Backend, S: SequenceState> StageSequences<'a, B, S> {
         let used =
             used.ok_or_else(|| Error::InvalidConfig(format!("a stage doesn't use state {id}")))?;
         self.all.held(*used)
+    }
+
+    /// State `id` of each sequence as the forward's step left it, which a backward stage reads: the step's part where its forward
+    /// block wrote or read it, none where it read only what was kept.
+    pub fn read(&mut self, id: u16) -> Result<Vec<S::Held<'_>>> {
+        let used = self.reads.iter().find(|used| used.state == id);
+        let used = used.ok_or_else(|| {
+            Error::InvalidConfig(format!("a backward stage doesn't read state {id}"))
+        })?;
+        let effect = match used.effect {
+            Effect::Writes | Effect::ReadsStep => Effect::ReadsStep,
+            Effect::ReadsKept => Effect::ReadsKept,
+        };
+        self.all.held(StateUse { effect, ..*used })
     }
 }
 
@@ -142,16 +159,26 @@ impl<B: Backend, A: Stats<B>> Lower<B, A::State> for ArchStats<'_, A> {
     }
 }
 
-/// An architecture as a lowerer of its stages' backwards.
-pub struct ArchBack<'a, A>(pub &'a A);
+/// An architecture as a lowerer of its stages' backwards, adding its parameters' gradients to those the second lends.
+pub struct ArchBack<'a, A, L>(pub &'a A, pub &'a L);
 
-impl<B: Backend, A: Trains<B>> Lower<B, A::State> for ArchBack<'_, A> {
+impl<B: Backend, A: Trains<B>, L: Lent<A::Grads, A::Written>> Lower<B, A::State>
+    for ArchBack<'_, A, L>
+{
     fn owns(&self, block: &Block) -> bool {
         matches!(block, Block::Back(back) if self.0.owns_back(back))
     }
 
+    /// Those its forward block uses, which it reads.
+    fn states(&self, block: &Block) -> Vec<StateUse> {
+        match block {
+            Block::Back(back) => self.0.states(&back.of),
+            _ => Vec::new(),
+        }
+    }
+
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, A::State>) -> Result<()> {
-        self.0.lower_back(stage, cx)
+        self.0.lower_back(stage, self.1, cx)
     }
 }
 
@@ -216,10 +243,15 @@ pub fn check<B: Backend, S: SequenceState>(
             return Err(Error::Unsupported(stage.block.name()));
         }
         let states = lowerers.states(&stage.block);
-        if stage.states != states {
+        // A backward's are what its forward block used, which it reads.
+        let used = match &stage.block {
+            Block::Back(back) => &back.reads,
+            _ => &stage.states,
+        };
+        if *used != states {
             return Err(Error::InvalidConfig(format!(
-                "plan stage {at} ({:?}) uses states {:?} and not {states:?}",
-                stage.block, stage.states
+                "plan stage {at} ({:?}) uses states {used:?} and not {states:?}",
+                stage.block
             )));
         }
     }
@@ -246,6 +278,7 @@ pub fn encode<'a, B: Backend, S: SequenceState>(
         batch,
         sequences: StageSequences {
             uses: Vec::new(),
+            reads: Vec::new(),
             all: sequences,
         },
     };
@@ -258,6 +291,10 @@ pub fn encode<'a, B: Backend, S: SequenceState>(
             return Err(Error::Unsupported(stage.block.name()));
         }
         cx.sequences.uses.clone_from(&stage.states);
+        match &stage.block {
+            Block::Back(back) => cx.sequences.reads.clone_from(&back.reads),
+            _ => cx.sequences.reads.clear(),
+        }
         lowerers.lower(stage, cx)?;
     }
     Ok(())

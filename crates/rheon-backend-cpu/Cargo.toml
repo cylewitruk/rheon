@@ -103,6 +103,10 @@ name = "terms"
 required-features = ["ffn"]
 
 [[test]]
+name = "optim"
+required-features = ["base"]
+
+[[test]]
 name = "term_back"
 required-features = ["base"]
 

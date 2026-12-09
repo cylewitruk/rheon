@@ -1,0 +1,588 @@
+//! LoRA on the `plain_f32` Llama: its gradients against its authors' code differentiated by `torch` and against numerical ones, one
+//! update against `torch.optim.Adam`'s, and what an update keeps and refuses. `fixtures/generate_train.py` records the reference.
+
+#[path = "../../rheon-backend-cpu/tests/common/mod.rs"]
+mod common;
+
+use std::{assert_matches, cell::Cell, collections::BTreeMap, path::Path, sync::Arc};
+
+use common::{bits, fixture, near};
+use rheon_arch_llama::{Config, Llama, LlamaModel, load};
+use rheon_backend_cpu::{Backend, Buffer};
+use rheon_core::{
+    Architecture, Backend as Device, Completion as _, DType, Dense, Error, ParamKey, ParamUse,
+    ProductKey, Queue as _, Result, Sequence, Step, TensorSource, TensorView,
+    capability::{Stats as _, Trains},
+    ir::{Bindings, Block, Bound, PlanCtx, Seeds, StepPlan, StepShape, backward},
+    lower::{self, Arch, ArchBack, ArchStats, Lower},
+};
+use rheon_decoder::{Decoder, DecoderTerms, NoExperts};
+use rheon_layers_base::{AddAt, LowRank, LowRankRecord, TermRecords, TokenStats as _};
+use rheon_train::{Adam, CrossEntropy, Example, Folds, Optimizer, Trainer};
+use rheon_weights_safetensors::Safetensors;
+
+type Adapted = Decoder<LlamaModel<Dense>, Backend, NoExperts, LowRank>;
+type Queue = <Backend as Device>::Queue;
+
+const FILE: &str = "train_plain_f32";
+const RANK: usize = 2;
+const SCALE: f32 = 0.5;
+const RATE: f64 = 1e-2;
+
+/// The fixture's weights, named without their prefix.
+struct Weights(Safetensors<Vec<u8>>);
+
+impl TensorSource for Weights {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        self.0.get(&format!("w.{name}"))
+    }
+}
+
+/// The `plain_f32` model and its settings.
+fn base() -> (Llama<Backend, Dense>, Config) {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model_plain_f32.safetensors");
+    let file = Safetensors::read(&path).unwrap();
+    let config: Config = serde_json::from_str(&file.metadata()["config"]).unwrap();
+    let model = load(
+        Arc::new(Backend::new()),
+        config.clone(),
+        &Dense,
+        &Weights(file),
+    )
+    .unwrap();
+    (model, config)
+}
+
+/// Every product's address that the fixture gives a term.
+fn products() -> Vec<String> {
+    let mut all = Vec::new();
+    for layer in 0..3 {
+        let (attention, feed) = (2 * layer, 2 * layer + 1);
+        for name in ["queries", "keys", "values", "output"] {
+            all.push(format!("parts.{attention}.keys.{name}"));
+        }
+        for name in ["gate", "up", "down"] {
+            all.push(format!("parts.{feed}.{name}"));
+        }
+    }
+    all.push("ends.head".into());
+    all
+}
+
+fn key(product: &str) -> ParamKey {
+    ParamKey::Term(ProductKey::parse(product).unwrap())
+}
+
+/// The model with the fixture's terms, each made by `factors` of the fixture's `a` and `b`.
+fn adapted(
+    factors: impl Fn(&str, Vec<f32>, Vec<f32>) -> (Vec<f32>, Vec<f32>),
+) -> (Adapted, Config) {
+    let (model, config) = base();
+    let mut records: TermRecords<LowRankRecord<Backend>> = BTreeMap::new();
+    for product in products() {
+        let (a, b) = factors(
+            &product,
+            fixture(FILE, &format!("{product}.a")),
+            fixture(FILE, &format!("{product}.b")),
+        );
+        let record = LowRankRecord {
+            a: Buffer::from_f32s(&a),
+            b: Buffer::from_f32s(&b),
+            rank: RANK,
+            scale: SCALE,
+        };
+        records.insert(
+            ProductKey::parse(&product).unwrap(),
+            (record, AddAt::Rounded),
+        );
+    }
+    let terms = DecoderTerms::from_records(model.loaded(), records).unwrap();
+    (model.with_terms(terms).unwrap(), config)
+}
+
+/// The model with the fixture's terms as they are.
+fn fixture_model() -> (Adapted, Config) {
+    adapted(|_, a, b| (a, b))
+}
+
+/// The fixture's update.
+fn update() -> Vec<Example> {
+    (0..2)
+        .map(|n| {
+            let floats = |name: &str| fixture(FILE, &format!("seq{n}.{name}"));
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "token ids the fixture keeps as floats"
+            )]
+            let ids = |values: Vec<f32>| values.into_iter().map(|v| v as u32).collect();
+            Example {
+                tokens: ids(floats("tokens")),
+                targets: ids(floats("targets")),
+                mask: floats("mask").into_iter().map(|m| m != 0.0).collect(),
+            }
+        })
+        .collect()
+}
+
+/// A trainer of `model` that trains `keys` with Adam at the fixture's rate, by `optimizer`.
+fn trainer<P: Optimizer<Backend>>(
+    (model, config): (Adapted, Config),
+    keys: &[String],
+    optimizer: P,
+) -> Trainer<Backend, Adapted, Queue, CrossEntropy, P> {
+    let backend = Arc::new(Backend::new());
+    let queue = backend.new_queue().unwrap();
+    let keys = keys.iter().map(|k| key(k)).collect();
+    Trainer::new(
+        (backend, queue),
+        (model, config),
+        keys,
+        (CrossEntropy, optimizer),
+    )
+}
+
+fn adam() -> Adam {
+    Adam {
+        rate: RATE,
+        ..Adam::default()
+    }
+}
+
+/// `sums`' tensors of `product`, joined.
+fn joined(sums: &BTreeMap<ParamKey, Vec<Buffer>>, product: &str) -> Vec<f32> {
+    sums[&key(product)]
+        .iter()
+        .flat_map(Buffer::to_f32s)
+        .collect()
+}
+
+/// The fixture's `A` and `B` of `product` under `suffix`, joined.
+fn factors(product: &str, [a, b]: [&str; 2]) -> Vec<f32> {
+    let mut all = fixture(FILE, &format!("{product}.{a}"));
+    all.extend(fixture(FILE, &format!("{product}.{b}")));
+    all
+}
+
+/// The model's `A` and `B` of `product`, joined.
+fn records(model: &Adapted, product: &str) -> Vec<f32> {
+    let params = model.params(&key(product)).unwrap();
+    params.into_iter().flat_map(Buffer::to_f32s).collect()
+}
+
+#[test]
+fn every_terms_gradient_is_autograds_of_the_authors_model() {
+    let trainer = trainer(fixture_model(), &products(), adam());
+    let gradients = trainer.gradients(&update()).unwrap().unwrap();
+    near(&[gradients.loss], &fixture(FILE, "loss"), 1e-5, "loss");
+    for product in products() {
+        let want = factors(&product, ["da", "db"]);
+        near(&joined(&gradients.sums, &product), &want, 1e-5, &product);
+    }
+}
+
+#[test]
+fn one_update_is_torchs_adam_step() {
+    let mut trainer = trainer(fixture_model(), &products(), adam());
+    let loss = trainer.update(&update()).unwrap().unwrap();
+    near(&[loss], &fixture(FILE, "loss"), 1e-5, "loss");
+    assert_eq!(trainer.count(), 1);
+    for product in products() {
+        let want = factors(&product, ["a1", "b1"]);
+        near(&records(trainer.model(), &product), &want, 1e-6, &product);
+    }
+}
+
+#[test]
+fn gradients_agree_with_numerical_ones() {
+    let examples = update();
+    // A deep term's `A` and a late one's `B`, and the head's `A`.
+    for (product, which) in [
+        ("parts.0.keys.queries", 0),
+        ("parts.5.down", 1),
+        ("ends.head", 0),
+    ] {
+        let trained = [product.to_owned()];
+        let got = trainer(fixture_model(), &trained, adam())
+            .gradients(&examples)
+            .unwrap()
+            .unwrap();
+        let got = &got.sums[&key(product)][which].to_f32s();
+        let start = fixture(FILE, &format!("{product}.{}", ["a", "b"][which]));
+        let loss = |values: &[f32]| -> f64 {
+            let moved = adapted(|name, a, b| match (name == product, which) {
+                (true, 0) => (values.to_vec(), b),
+                (true, _) => (a, values.to_vec()),
+                (false, _) => (a, b),
+            });
+            let loss = trainer(moved, &trained, adam())
+                .gradients(&examples)
+                .unwrap()
+                .unwrap()
+                .loss;
+            f64::from(loss)
+        };
+        let h = 1e-2_f32;
+        let want: Vec<f32> = (0..start.len())
+            .map(|n| {
+                let at = |by: f32| {
+                    let mut moved = start.clone();
+                    moved[n] += by;
+                    loss(&moved)
+                };
+                #[expect(clippy::cast_possible_truncation, reason = "a gradient in f32")]
+                let slope = ((at(h) - at(-h)) / f64::from(2.0 * h)) as f32;
+                slope
+            })
+            .collect();
+        near(got, &want, 1e-3, product);
+    }
+}
+
+#[test]
+fn b_at_zero_gives_bs_gradient_and_none_of_a() {
+    let zero_b = adapted(|_, a, b| (a, vec![0.0; b.len()]));
+    let gradients = trainer(zero_b, &products(), adam())
+        .gradients(&update())
+        .unwrap()
+        .unwrap();
+    for product in products() {
+        let [da, db] = [0, 1].map(|n| gradients.sums[&key(&product)][n].to_f32s());
+        assert!(da.iter().all(|&v| v == 0.0), "{product}: dA {da:?}");
+        assert!(db.iter().any(|&v| v != 0.0), "{product}: dB is zero");
+    }
+}
+
+#[test]
+fn terms_of_the_last_layer_alone_have_no_backward_below_them() {
+    let last = ["parts.4.keys.values", "parts.5.up"].map(str::to_owned);
+    let (model, config) = fixture_model();
+    let keys: Vec<ParamKey> = last.iter().map(|k| key(k)).collect();
+    let rows = update()[0].tokens.len();
+    let training = model.uses(&keys, rows).unwrap();
+    let backend = Backend::new();
+    let mut ctx = PlanCtx::new(&backend).training(training);
+    let plan = Adapted::plan(&config, StepShape::Prefill { tokens: rows }, &mut ctx).unwrap();
+    let stats = plan
+        .stages()
+        .iter()
+        .find(|s| matches!(s.block, Block::HeadStats { .. }))
+        .unwrap();
+    let seeds = Seeds {
+        values: vec![stats.outputs[0]],
+        ..Seeds::default()
+    };
+    let derived = backward(&plan, &seeds).unwrap();
+    let below = derived
+        .plan
+        .stages()
+        .iter()
+        .any(|stage| match &stage.block {
+            Block::Back(back) => matches!(
+                back.of,
+                Block::Attention { sublayer } | Block::FeedForward { sublayer, .. } if sublayer < 4
+            ),
+            _ => false,
+        });
+    assert!(!below, "a backward below the lowest trained part");
+    let gradients = trainer((model, config), &last, adam())
+        .gradients(&update())
+        .unwrap()
+        .unwrap();
+    for product in &last {
+        near(
+            &joined(&gradients.sums, product),
+            &factors(product, ["da", "db"]),
+            1e-5,
+            product,
+        );
+    }
+    // The head's term alone.
+    let head = ["ends.head".to_owned()];
+    let gradients = trainer(fixture_model(), &head, adam())
+        .gradients(&update())
+        .unwrap()
+        .unwrap();
+    near(
+        &joined(&gradients.sums, "ends.head"),
+        &factors("ends.head", ["da", "db"]),
+        1e-5,
+        "head",
+    );
+}
+
+#[test]
+fn an_update_with_nothing_to_learn_changes_nothing() {
+    let mut trainer = trainer(fixture_model(), &products(), adam());
+    let before = records(trainer.model(), "parts.1.gate");
+    let masked: Vec<Example> = update()
+        .into_iter()
+        .map(|mut e| {
+            e.mask.fill(false);
+            e
+        })
+        .collect();
+    assert_eq!(trainer.update(&masked).unwrap(), None);
+    assert_eq!(trainer.count(), 0);
+    assert_eq!(
+        bits(&records(trainer.model(), "parts.1.gate")),
+        bits(&before)
+    );
+}
+
+/// Adam that fails on the step of its `n`th record, after the ones before were stepped.
+struct Failing(usize, Cell<usize>);
+
+impl Optimizer<Backend> for Failing {
+    type State = <Adam as Optimizer<Backend>>::State;
+
+    fn state(&self, backend: &Backend, params: &[&Buffer]) -> Result<Self::State> {
+        adam().state(backend, params)
+    }
+
+    fn step(
+        &self,
+        backend: &Backend,
+        batch: &mut <Backend as Device>::Batch,
+        numbered: (u32, &Self::State),
+        params: &[&Buffer],
+        gradients: &[&Buffer],
+    ) -> Result<(Vec<Buffer>, Self::State)> {
+        let at = self.1.get();
+        self.1.set(at + 1);
+        if at == self.0 {
+            return Err(Error::Unsupported("a step that fails"));
+        }
+        adam().step(backend, batch, numbered, params, gradients)
+    }
+}
+
+#[test]
+fn a_failed_update_leaves_the_model_and_the_count_as_they_were() {
+    let all = products();
+    let snapshot = |model: &Adapted| -> Vec<Vec<u32>> {
+        all.iter().map(|p| bits(&records(model, p))).collect()
+    };
+    // A failure in the step after a record was stepped.
+    let mut failing = trainer(fixture_model(), &all, Failing(1, Cell::new(0)));
+    let before = snapshot(failing.model());
+    assert_matches!(failing.update(&update()), Err(Error::Unsupported(_)));
+    assert_eq!(failing.count(), 0);
+    assert_eq!(snapshot(failing.model()), before);
+    // A failure in the second sequence's step after the first's ran: a token the model has no row of.
+    let mut trainer = trainer(fixture_model(), &all, adam());
+    let mut broken = update();
+    broken[1].tokens[2] = u32::MAX;
+    assert_matches!(trainer.update(&broken), Err(_));
+    assert_eq!(trainer.count(), 0);
+    assert_eq!(snapshot(trainer.model()), before);
+    // Then on each, a whole update goes on as if the failure had not been tried: bitwise a clean trainer's.
+    let mut clean = self::trainer(fixture_model(), &all, adam());
+    clean.update(&update()).unwrap();
+    failing.update(&update()).unwrap();
+    assert_eq!(
+        (failing.count(), snapshot(failing.model())),
+        (1, snapshot(clean.model()))
+    );
+    trainer.update(&update()).unwrap();
+    assert_eq!(
+        (trainer.count(), snapshot(trainer.model())),
+        (1, snapshot(clean.model()))
+    );
+    near(
+        &records(clean.model(), "parts.1.gate"),
+        &factors("parts.1.gate", ["a1", "b1"]),
+        1e-6,
+        "gate",
+    );
+}
+
+/// A step of two tokens of `model` in a sequence of `state`.
+fn run_in(model: &Adapted, state: <Adapted as Architecture<Backend>>::State) -> Result<()> {
+    let (backend, config) = (Backend::new(), model.config().clone());
+    let plan = Adapted::plan(
+        &config,
+        StepShape::Prefill { tokens: 2 },
+        &mut PlanCtx::new(&backend),
+    )?;
+    let queue = backend.new_queue()?;
+    let mut sequence = Sequence::new(state);
+    let mut step = Step::new(&queue);
+    step.stage(&mut sequence, 2)?;
+    let mut values = Bindings::new(&plan);
+    let tokens = Buffer::from_bytes([1_u32, 2].iter().flat_map(|t| t.to_le_bytes()).collect());
+    values.bind(plan.inputs()[0], Bound::Buffer(tokens))?;
+    step.encode(&plan, &Arch(model), &mut values, &[&sequence])
+}
+
+#[test]
+fn a_sequence_of_the_model_before_an_update_is_refused_after_it() {
+    let mut trainer = trainer(fixture_model(), &products(), adam());
+    let old = trainer.model().state().unwrap();
+    trainer.update(&update()).unwrap();
+    let Err(Error::InvalidConfig(why)) = run_in(trainer.model(), old) else {
+        panic!("a sequence of the model before the update ran");
+    };
+    assert!(why.contains("another model"), "{why}");
+}
+
+#[test]
+fn a_publication_with_a_record_of_other_sizes_changes_nothing() {
+    let (mut model, _) = fixture_model();
+    let old = model.state().unwrap();
+    let all = products();
+    let before: Vec<_> = all.iter().map(|p| bits(&records(&model, p))).collect();
+    let (gate, up) = ("parts.1.gate", "parts.1.up");
+    // Each product's factors, as the model has them.
+    let held: BTreeMap<&str, [Vec<f32>; 2]> = [gate, up]
+        .map(|product| {
+            let params = model.params(&key(product)).unwrap();
+            let factors: Vec<_> = params.into_iter().map(Buffer::to_f32s).collect();
+            (product, <[_; 2]>::try_from(factors).unwrap())
+        })
+        .into();
+    let record = |[a, b]: [Vec<f32>; 2], rank| LowRankRecord {
+        a: Buffer::from_f32s(&a),
+        b: Buffer::from_f32s(&b),
+        rank,
+        scale: SCALE,
+    };
+    let factored = |product| held[product].clone();
+    // One whose `b` has a value more, and one of the same tensors of rank zero.
+    let [a, mut b] = factored(up);
+    b.push(0.0);
+    for other in [record([a, b], RANK), record(factored(up), 0)] {
+        // After a first record that fits.
+        let [a, b] = factored(gate);
+        let fits = record([a.iter().map(|v| v + 1.0).collect(), b], RANK);
+        let published = model.publish(vec![(key(gate), fits), (key(up), other)]);
+        assert_matches!(published, Err(Error::Shape(_)));
+        let after: Vec<_> = all.iter().map(|p| bits(&records(&model, p))).collect();
+        assert_eq!(after, before);
+    }
+    // The model's sequences are still its own.
+    run_in(&model, old).unwrap();
+}
+
+#[test]
+fn a_backward_of_a_stage_without_one_is_refused_before_encoding() {
+    // A plan that steps from one part into the next in one stage, which has no backward, seeded at the second part's output.
+    let (model, config) = fixture_model();
+    let backend = Backend::new();
+    let mut ctx = PlanCtx::new(&backend);
+    let mut plan = Adapted::plan(&config, StepShape::Prefill { tokens: 3 }, &mut ctx).unwrap();
+    let at = (plan.stages().iter())
+        .position(|s| matches!(s.block, Block::FeedForward { sublayer: 1, .. }))
+        .unwrap();
+    let seeds = Seeds {
+        values: vec![plan.stages()[at].outputs[0]],
+        ..Seeds::default()
+    };
+    // Part 0 trains too, so the gradient goes back through the step into part 1.
+    let attention = (plan.stages().iter())
+        .position(|s| matches!(s.block, Block::Attention { sublayer: 0 }))
+        .unwrap();
+    plan.train(attention, [ParamUse::Part(0)]).unwrap();
+    plan.train(at, [ParamUse::Part(1)]).unwrap();
+    let derived = backward(&plan, &seeds).unwrap();
+    let folds: Folds<<Adapted as Trains<Backend>>::Grads, <Adapted as Trains<Backend>>::Written> =
+        Folds::new(BTreeMap::new());
+    let lowerer = ArchBack(&model, &folds);
+    let checked = lower::check(&derived.plan, &lowerer);
+    assert_matches!(checked, Err(Error::Unsupported(_)));
+    // The one stage refused is the step's backward.
+    let refused: Vec<_> = (derived.plan.stages().iter())
+        .filter(|s| !Lower::<Backend, _>::owns(&lowerer, &s.block))
+        .map(|s| &s.block)
+        .collect();
+    assert_matches!(refused[..], [Block::Back(back)] if matches!(back.of, Block::ResidualStep { next: 1 }));
+}
+
+#[test]
+fn a_model_learns_a_sequence_its_context_decides() {
+    // Each token's next is decided by it, so the best loss is zero.
+    let tokens: Vec<u32> = [3, 17, 8, 41, 29, 3, 17, 8].to_vec();
+    let examples = [Example::next_tokens(tokens)];
+    let mut trainer = trainer(fixture_model(), &products(), adam());
+    let first = trainer.update(&examples).unwrap().unwrap();
+    let mut loss = first;
+    for _ in 0..300 {
+        loss = trainer.update(&examples).unwrap().unwrap();
+        if loss < 1e-2 {
+            break;
+        }
+    }
+    assert!(
+        loss < 1e-2,
+        "loss {loss} after {} updates, from {first}",
+        trainer.count()
+    );
+}
+
+/// Runs `plan` of `model`'s on `tokens` (and `targets`, if it reads them), and gives what its last stage writes.
+fn run(
+    model: &Adapted,
+    plan: &StepPlan<Backend>,
+    tokens: &[u32],
+    targets: Option<&[u32]>,
+) -> Vec<f32> {
+    let backend = Backend::new();
+    let queue = backend.new_queue().unwrap();
+    let mut sequence = Sequence::new(model.state().unwrap());
+    let mut step = Step::new(&queue);
+    step.stage(&mut sequence, tokens.len()).unwrap();
+    let mut values = Bindings::new(plan);
+    let ids = |ids: &[u32]| Buffer::from_bytes(ids.iter().flat_map(|t| t.to_le_bytes()).collect());
+    values
+        .bind(plan.inputs()[0], Bound::Buffer(ids(tokens)))
+        .unwrap();
+    if let Some(targets) = targets {
+        values
+            .bind(plan.inputs()[1], Bound::Buffer(ids(targets)))
+            .unwrap();
+    }
+    let last = plan.stages().last().unwrap().outputs[0];
+    values.keep(last);
+    let lowerers = (Arch(model), ArchStats(model));
+    step.encode(plan, &lowerers, &mut values, &[&sequence])
+        .unwrap();
+    step.submit(&queue).unwrap().discard().unwrap();
+    values.buffer(last).unwrap().to_f32s()
+}
+
+#[test]
+fn a_training_plans_statistics_are_the_plain_plans_scores_statistics() {
+    let (model, config) = fixture_model();
+    let example = &update()[0];
+    let rows = example.tokens.len();
+    let backend = Backend::new();
+    let shape = StepShape::Prefill { tokens: rows };
+    let mut ctx = PlanCtx::new(&backend).training(model.statistics(rows).unwrap());
+    let training = Adapted::plan(&config, shape, &mut ctx).unwrap();
+    let stats = run(&model, &training, &example.tokens, Some(&example.targets));
+    let plain = Adapted::plan(&config, shape, &mut PlanCtx::new(&backend)).unwrap();
+    let scores = run(&model, &plain, &example.tokens, None);
+    let mut want = Buffer::from_f32s(&vec![0.0; rows * 2]);
+    let queue = backend.new_queue().unwrap();
+    let mut batch = queue.batch();
+    let ids = Buffer::from_bytes(
+        example
+            .targets
+            .iter()
+            .flat_map(|t| t.to_le_bytes())
+            .collect(),
+    );
+    let vocab = scores.len() / rows;
+    backend
+        .token_stats(
+            &mut batch,
+            DType::F32,
+            vocab,
+            [&Buffer::from_f32s(&scores), &ids],
+            &mut want,
+        )
+        .unwrap();
+    queue.commit(batch).wait_host().unwrap();
+    assert_eq!(bits(&stats), bits(&want.to_f32s()));
+}

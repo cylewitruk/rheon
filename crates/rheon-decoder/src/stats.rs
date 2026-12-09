@@ -758,13 +758,13 @@ pub struct AtOnce;
 /// scored::<Table<Whole, Blocks>>();
 /// ```
 ///
-/// Its backward takes, in blocks, a term whose backward gives each row alone ([`ExactTermBack`]), not only its forward:
+/// Its backward takes, in blocks, a term whose backward gives each row alone ([`ExactTermBack`]), not only its forward. At once, it
+/// takes any term with a backward:
 ///
-/// ```compile_fail
-/// # use std::convert::Infallible;
+/// ```
 /// # use rheon_backend_cpu::Backend;
 /// # use rheon_core::{Backend as _, Dense, Result};
-/// # use rheon_decoder::{Blocks, EndsBack, Table, Whole};
+/// # use rheon_decoder::{AtOnce, Blocks, EndsBack, Table, Whole};
 /// # use rheon_layers_base::{ExactTerm, Term, TermAsked, TermBack, TermGrads, TermRows, TermUse};
 /// # type Batch = <Backend as rheon_core::Backend>::Batch;
 /// # type Buffer = <Backend as rheon_core::Backend>::Buffer;
@@ -787,6 +787,48 @@ pub struct AtOnce;
 /// #   fn back(_: &Backend, _: &mut Batch, _: TermUse, (): &(), _: TermRows<'_, Backend>, _: TermGrads<'_, Backend, ()>)
 /// #       -> Result<()> { Ok(()) }
 /// #   fn finish(_: &Backend, _: &mut Batch, (): ()) -> Result<()> { Ok(()) }
+/// #   fn params((): &()) -> Vec<&Buffer> { Vec::new() }
+/// #   fn gradients((): &()) -> Vec<&Buffer> { Vec::new() }
+/// #   fn rebuilt((): &(), _: Vec<Buffer>) -> Result<()> { Ok(()) }
+/// #   fn fits_as((): &(), (): &()) -> Result<()> { Ok(()) }
+/// }
+///
+/// fn trained<E: EndsBack<Backend, Dense, Forward>>() {}
+/// trained::<Table<Whole, AtOnce>>();
+/// ```
+///
+/// and in blocks, not one whose backward gives rows only together:
+///
+/// ```compile_fail
+/// # use rheon_backend_cpu::Backend;
+/// # use rheon_core::{Backend as _, Dense, Result};
+/// # use rheon_decoder::{AtOnce, Blocks, EndsBack, Table, Whole};
+/// # use rheon_layers_base::{ExactTerm, Term, TermAsked, TermBack, TermGrads, TermRows, TermUse};
+/// # type Batch = <Backend as rheon_core::Backend>::Batch;
+/// # type Buffer = <Backend as rheon_core::Backend>::Buffer;
+/// struct Forward;
+///
+/// impl Term<Backend> for Forward {
+///     type Record = ();
+/// #   fn fits((): &(), _: [usize; 2]) -> Result<()> { Ok(()) }
+/// #   fn scratch((): &(), _: TermUse, _: usize) -> Result<usize> { Ok(0) }
+/// #   fn add(_: &Backend, _: &mut Batch, _: TermUse, (): &(), _: &Buffer, _: &mut Buffer) -> Result<()> { Ok(()) }
+/// }
+///
+/// impl ExactTerm<Backend> for Forward {}
+///
+/// impl TermBack<Backend> for Forward {
+///     type Grads = ();
+///     type Gradient = ();
+/// #   fn grads(_: &Backend, (): &()) -> Result<()> { Ok(()) }
+/// #   fn scratch_back((): &(), _: TermUse, _: usize, _: TermAsked) -> Result<usize> { Ok(0) }
+/// #   fn back(_: &Backend, _: &mut Batch, _: TermUse, (): &(), _: TermRows<'_, Backend>, _: TermGrads<'_, Backend, ()>)
+/// #       -> Result<()> { Ok(()) }
+/// #   fn finish(_: &Backend, _: &mut Batch, (): ()) -> Result<()> { Ok(()) }
+/// #   fn params((): &()) -> Vec<&Buffer> { Vec::new() }
+/// #   fn gradients((): &()) -> Vec<&Buffer> { Vec::new() }
+/// #   fn rebuilt((): &(), _: Vec<Buffer>) -> Result<()> { Ok(()) }
+/// #   fn fits_as((): &(), (): &()) -> Result<()> { Ok(()) }
 /// }
 ///
 /// fn trained<E: EndsBack<Backend, Dense, Forward>>() {}

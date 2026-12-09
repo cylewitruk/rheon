@@ -7,8 +7,9 @@ use rheon_core::{
     backend::DeviceBuffer as _,
 };
 use rheon_layers_base::{
-    AddGradient, Binary, Contribution, ElementwiseBack, ExactLinearBack, LinearBack, LinearGrad,
-    NormParams, RmsNormBack, RmsNormOnceBack, Running, TokenStats, TokenStatsBack, Unary,
+    AdamParams, AdamStep, AddGradient, Binary, Contribution, ElementwiseBack, ExactLinearBack,
+    LinearBack, LinearGrad, NormParams, RmsNormBack, RmsNormOnceBack, Running, TokenStats,
+    TokenStatsBack, Unary,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -56,6 +57,11 @@ pub struct Fold {
 }
 
 pub enum Op {
+    Adam {
+        params: AdamParams,
+        inputs: [Buffer; 4],
+        next: [Buffer; 3],
+    },
     LinearBack {
         arithmetic: WeightArithmetic,
         matrix: Matrix,
@@ -126,6 +132,11 @@ impl Op {
     pub fn run(self) -> Result<()> {
         let read = |buffer: &Buffer| Element::F32.read(buffer);
         match self {
+            Self::Adam {
+                params,
+                inputs,
+                next,
+            } => adam(&params, &inputs, &next),
             Self::LinearBack {
                 arithmetic,
                 matrix,
@@ -689,4 +700,71 @@ impl ElementwiseBack for Backend {
         }));
         Ok(())
     }
+}
+
+impl AdamStep for Backend {
+    fn adam_step(
+        &self,
+        batch: &mut Batch,
+        params: &AdamParams,
+        inputs: [&Buffer; 4],
+        next: [&mut Buffer; 3],
+    ) -> Result<()> {
+        let len = inputs[0].byte_len();
+        let sizes = inputs
+            .iter()
+            .map(|b| b.byte_len())
+            .chain(next.iter().map(|b| b.byte_len()));
+        if !len.is_multiple_of(4) || sizes.into_iter().any(|other| other != len) {
+            return Err(Error::Shape(
+                "an Adam step of tensors of other sizes".into(),
+            ));
+        }
+        batch.run(Command::Back(Op::Adam {
+            params: *params,
+            inputs: inputs.map(Buffer::alias),
+            next: next.map(|b| b.alias()),
+        }));
+        Ok(())
+    }
+}
+
+/// Adam's step of each element, as `torch.optim.Adam`'s single-tensor path computes it on the CPU.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the step's scalars are made in f64 and rounded to f32 once, as the reference does"
+)]
+fn adam(params: &AdamParams, inputs: &[Buffer; 4], next: &[Buffer; 3]) -> Result<()> {
+    let [param, grad, m, v] = inputs.each_ref().map(|b| Element::F32.read(b));
+    let step = f64::from(params.step);
+    let [beta1, beta2] = params.betas;
+    let weight = (1.0 - beta1) as f32;
+    let (decay, keep) = (beta2 as f32, (1.0 - beta2) as f32);
+    let size = (params.rate / (1.0 - beta1.powf(step))) as f32;
+    let root = (1.0 - beta2.powf(step)).sqrt() as f32;
+    let eps = params.eps as f32;
+    let len = param.len();
+    let (mut next_m, mut next_v, mut next_p) = (
+        Vec::with_capacity(len),
+        Vec::with_capacity(len),
+        Vec::with_capacity(len),
+    );
+    for (((&p, &g), &m), &v) in param.iter().zip(&grad).zip(&m).zip(&v) {
+        // `lerp`'s two forms, as the reference picks them by the weight.
+        let m = if weight < 0.5 {
+            m + weight * (g - m)
+        } else {
+            g - (g - m) * (1.0 - weight)
+        };
+        let v = v * decay + keep * g * g;
+        let denom = v.sqrt() / root + eps;
+        next_m.push(m);
+        next_v.push(v);
+        // As the reference's `addcdiv`: the value scaled, then divided.
+        next_p.push(p + -size * m / denom);
+    }
+    let [m_out, v_out, p_out] = next;
+    Element::F32.write(m_out, &next_m)?;
+    Element::F32.write(v_out, &next_v)?;
+    Element::F32.write(p_out, &next_p)
 }

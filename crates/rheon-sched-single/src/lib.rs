@@ -13,13 +13,12 @@ use std::sync::{
 use half::{bf16, f16};
 use rheon_core::{
     Architecture, Backend, Commit, Completion as _, DType, Draft, Drive, EngineApi, Error,
-    NOT_A_NUMBER, Queue, ReadBack, Result, Sequence, SequenceState, Step, Submitted, TensorDesc,
-    TensorView, best_token,
+    NOT_A_NUMBER, Queue, ReadBack, Result, Sequence, SequenceState, Step, Submitted, best_token,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, Stage, StepPlan, StepShape, ValueId, ValueKind},
     lower::{Arch, Lower},
     sequence::Cut,
 };
-use rheon_layers_base::{BestTokens, Choices, Choosing, ChoosingOn, OnHost, Outcome, Picker};
+use rheon_layers_base::{BestTokens, Choices, Choosing, ChoosingOn, OnHost, Outcome, Picker, load};
 use rheon_plan::{Pass, Takes};
 pub use rheon_sample::Read;
 use rheon_sample::{
@@ -726,7 +725,7 @@ where
         let (plan, planned) = self.plan(shape, scored)?;
         let picking = planned.picking;
         let mut values = Bindings::new(&plan);
-        let upload = |tokens: &[u32]| upload(&*self.backend, tokens);
+        let upload = |tokens: &[u32]| load::u32s(&*self.backend, tokens);
         let input = (self.model.input(&plan))
             .ok_or_else(|| Error::InvalidConfig("a plan without tokens".into()))?;
         values.bind(input, Bound::Buffer(upload(tokens)?))?;
@@ -953,7 +952,7 @@ where
         match self.model.draft(plan, picking) {
             Some(Draft::Known { after }) => {
                 let known = self.model.known_after(self.sequence.state(), tokens)?;
-                values.bind(after, Bound::Buffer(upload(&*self.backend, &known)?))?;
+                values.bind(after, Bound::Buffer(load::u32s(&*self.backend, &known)?))?;
                 Ok((None, None))
             }
             Some(Draft::Decided {
@@ -1218,15 +1217,6 @@ impl<B: ReadBack> Reader<'_, B> {
             picks(bytes, self.dtype, self.width)
         }
     }
-}
-
-/// `tokens` on the device.
-fn upload<B: Backend>(backend: &B, tokens: &[u32]) -> Result<B::Buffer> {
-    let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-    backend.upload(&TensorView::new(
-        TensorDesc::new(DType::U32, [tokens.len()]),
-        &bytes,
-    )?)
 }
 
 /// A pick that a decision uses: there, and of scores that are numbers.

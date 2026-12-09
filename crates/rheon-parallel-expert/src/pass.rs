@@ -389,6 +389,7 @@ fn fragment(
             of: of.clone(),
             operands: Operands::Declared(Signature { inputs, outputs }),
             states: Vec::new(),
+            reads: Vec::new(),
         }))
     };
     let combine = stages

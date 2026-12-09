@@ -8,10 +8,10 @@ mod backward;
 
 pub use backward::{
     Back, Backward, Fragment, FragmentInput, FragmentOutput, FragmentStage, GradientUse, Grads,
-    Operands, Seeds, backward,
+    Operands, Seeds, Wiring, backward,
 };
 
-use std::{collections::HashSet, marker::PhantomData};
+use std::{collections::HashSet, marker::PhantomData, num::NonZeroUsize};
 
 use crate::{Backend, Error, Lease, ParamUse, Picks, RecordArithmetic, Result, Routing};
 
@@ -227,6 +227,8 @@ pub enum Block {
     HeadStats {
         /// What the targets are: tokens, or rows.
         targets: ValueKind,
+        /// Rows of each block it scores at once, the last one shorter; none for the whole chunk.
+        block: Option<NonZeroUsize>,
     },
     /// The sum of a value's gradients from its several readers, in its inputs' order.
     GradSum {
@@ -315,7 +317,7 @@ impl Block {
                 }
                 (inputs, vec![Activation])
             }
-            Self::Stats { targets } | Self::HeadStats { targets } => {
+            Self::Stats { targets } | Self::HeadStats { targets, .. } => {
                 (vec![Activation, targets], vec![Activation])
             }
             Self::GradSum { kind, parts } => (vec![kind; usize::from(parts)], vec![kind]),
@@ -963,6 +965,16 @@ fn unbound(value: ValueId, what: &str) -> Error {
     Error::InvalidConfig(format!("value {} {what}", value.0))
 }
 
+/// What a training plan is asked for, as its model resolved it: the parameters that train, by where the plan uses them, and the
+/// rows of each block its head's statistics take, none for the whole chunk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Training {
+    /// The parameters that train.
+    pub uses: Vec<ParamUse>,
+    /// The rows of each block of the head's statistics.
+    pub head: Option<NonZeroUsize>,
+}
+
 /// Context available to an architecture while it builds its plan.
 #[derive(Debug)]
 pub struct PlanCtx<'b, B: Backend> {
@@ -970,6 +982,7 @@ pub struct PlanCtx<'b, B: Backend> {
     scored: Scored,
     picked: bool,
     decided: bool,
+    training: Option<Training>,
 }
 
 impl<'b, B: Backend> PlanCtx<'b, B> {
@@ -980,7 +993,20 @@ impl<'b, B: Backend> PlanCtx<'b, B> {
             scored: Scored::Every,
             picked: false,
             decided: false,
+            training: None,
         }
+    }
+
+    /// The same, for a training plan of what `training` asks: statistics in place of scores, and the backward's parameters.
+    #[must_use]
+    pub fn training(mut self, training: Training) -> Self {
+        self.training = Some(training);
+        self
+    }
+
+    /// What a training plan is asked for, if it is one.
+    pub const fn trained(&self) -> Option<&Training> {
+        self.training.as_ref()
     }
 
     /// The same, for plans of checks whose kept rows the device decides, if `decided`. They pick too.
