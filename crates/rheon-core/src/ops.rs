@@ -86,6 +86,15 @@ impl Routing {
     }
 }
 
+/// Fails unless `weights`, of `picks` picks, are none, each pick's being 1, or one for each pick.
+pub fn check_weights(picks: usize, weights: usize) -> Result<()> {
+    if weights == 0 || weights == picks {
+        Ok(())
+    } else {
+        Err(Error::Shape(format!("{weights} weights for {picks} picks")))
+    }
+}
+
 /// One pick of a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PickId {
@@ -96,12 +105,14 @@ pub struct PickId {
 }
 
 /// A subset of a route's picks with their experts, e.g. those one rank owns, by row, then position.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Picks {
     /// Rows in the route they come from.
     pub rows: usize,
     /// Each pick and the expert it names.
     pub picks: Vec<(PickId, u16)>,
+    /// Each pick's weight in the route, in the order of `picks`, for experts that apply it themselves.
+    pub weights: Vec<f32>,
 }
 
 impl Picks {
@@ -110,21 +121,22 @@ impl Picks {
         Self::select(route, |_| true)
     }
 
-    /// The picks of `route` whose expert ids satisfy `keep`.
+    /// The picks of `route` whose expert ids satisfy `keep`, with their weights.
     pub fn select(route: &Routing, mut keep: impl FnMut(u16) -> bool) -> Self {
-        let picks = route
+        let (picks, weights) = route
             .rows
             .iter()
             .enumerate()
             .flat_map(|(row, r)| {
-                let ids = r.ids.iter().enumerate();
-                ids.map(move |(position, &id)| (PickId { row, position }, id))
+                let ids = r.ids.iter().zip(&r.weights).enumerate();
+                ids.map(move |(position, (&id, &weight))| ((PickId { row, position }, id), weight))
             })
-            .filter(|&(_, id)| keep(id))
-            .collect();
+            .filter(|&((_, id), _)| keep(id))
+            .unzip();
         Self {
             rows: route.rows.len(),
             picks,
+            weights,
         }
     }
 
@@ -133,6 +145,21 @@ impl Picks {
         let mut experts = BTreeMap::<_, Vec<_>>::new();
         for &(pick, expert) in &self.picks {
             experts.entry(expert).or_default().push(pick);
+        }
+        experts
+    }
+
+    /// Fails unless there are no weights, each pick's being 1, or one for each pick.
+    pub fn check_weights(&self) -> Result<()> {
+        check_weights(self.picks.len(), self.weights.len())
+    }
+
+    /// The picks each expert serves and their weights, by ascending expert id; with no weights, 1 each.
+    pub fn by_expert_weighted(&self) -> BTreeMap<u16, Vec<(PickId, f32)>> {
+        let mut experts = BTreeMap::<_, Vec<_>>::new();
+        for (at, &(pick, expert)) in self.picks.iter().enumerate() {
+            let weight = self.weights.get(at).copied().unwrap_or(1.0);
+            experts.entry(expert).or_default().push((pick, weight));
         }
         experts
     }

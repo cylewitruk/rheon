@@ -86,7 +86,8 @@ impl Case {
             multipliers: self.ints::<8>("multipliers"),
             sizes: self.ints::<8>("sizes"),
             offsets: self.ints::<8>("offsets"),
-            end: 5,
+            fill: 5,
+            stop: Some(5),
         }
     }
 
@@ -275,6 +276,7 @@ fn ids_are_the_authors() {
             &hash,
             &case.buffer("tokens"),
             &mut sequences,
+            None,
             &mut ids,
         )
         .unwrap();

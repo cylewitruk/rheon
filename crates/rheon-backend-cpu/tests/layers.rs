@@ -11,10 +11,12 @@ use rheon_core::{
     ir::Mix,
 };
 use rheon_layers_base::{DecideTokens as _, Embedding, Linear, NormParams, RmsNorm as _};
-use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{
+    ExactFeedForward, FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights,
+};
 use rheon_layers_residual::{
-    ExactResidual, HyperConnections, HyperParams, HyperWeights, NormRounding, Plain, PlainParams,
-    PlainWeights, Residual, Streams as _,
+    ExactResidual, HyperArithmetic, HyperConnections, HyperParams, HyperWeights, NormRounding,
+    Plain, PlainParams, PlainWeights, Residual, Streams as _,
 };
 
 #[test]
@@ -165,6 +167,7 @@ fn a_feed_forward_layer_rounds_each_projection_and_the_activation() {
                 intermediate: 3,
                 clamp,
                 stacked: false,
+                arithmetic: SwigluArithmetic::DEFAULT,
             };
             let x = values(t, 4, 9);
             let mut out = empty(&params.rows(2));
@@ -229,7 +232,8 @@ fn a_plain_residual_normalizes_then_adds() {
         let (mut input, mut next) = (empty(&params.rows(2)), empty(&params.streams(2)));
         run(|b, batch| {
             Residual::<Plain>::start(b, batch, &params, &buffer(t, &x), &mut streams)?;
-            let mix = Residual::<Plain>::enter(b, batch, &params, &weights, &streams, &mut input)?;
+            let mix =
+                Residual::<Plain>::enter(b, batch, &params, &weights, &streams, None, &mut input)?;
             Residual::<Plain>::exit(b, batch, &params, &streams, &buffer(t, &y), &mix, &mut next)
         });
         let twice: Vec<f32> = x.chunks(3).flat_map(|x| rms(t, x, &norm, 1e-5)).collect();
@@ -261,6 +265,7 @@ const fn hyper(t: DType) -> HyperParams {
         norm_eps: 1e-5,
         mix_eps: 1e-6,
         rounds: 4,
+        arithmetic: HyperArithmetic::DEFAULT,
     }
 }
 
@@ -338,6 +343,7 @@ fn enter(t: DType, streams: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
             &params,
             &hyper_weights(15),
             &buffer(t, streams),
+            None,
             &mut input,
         )
     });
@@ -394,6 +400,7 @@ fn hyper_connections_write_back_from_the_old_streams() {
                 &params,
                 &hyper_weights(15),
                 &old,
+                None,
                 &mut input,
             )?;
             let output = buffer(t, &output);
@@ -427,7 +434,8 @@ fn a_step_is_an_exit_then_an_enter() {
         let output = buffer(t, &output);
         let mut first = empty(&params.rows(2));
         let (a, z) = (hyper_weights(15), hyper_weights(22));
-        let mix = Residual::<HyperConnections>::enter(b, batch, &params, &a, &old, &mut first)?;
+        let mix =
+            Residual::<HyperConnections>::enter(b, batch, &params, &a, &old, None, &mut first)?;
         let fused = Residual::<HyperConnections>::step(
             b,
             batch,
@@ -440,8 +448,15 @@ fn a_step_is_an_exit_then_an_enter() {
             &mut input,
         )?;
         Residual::<HyperConnections>::exit(b, batch, &params, &old, &output, &mix, &mut exited)?;
-        let split =
-            Residual::<HyperConnections>::enter(b, batch, &params, &z, &exited, &mut entered)?;
+        let split = Residual::<HyperConnections>::enter(
+            b,
+            batch,
+            &params,
+            &z,
+            &exited,
+            None,
+            &mut entered,
+        )?;
         Ok((fused, split))
     });
     assert_eq!(stepped.to_bytes(), exited.to_bytes());
@@ -468,6 +483,7 @@ fn merge_averages_the_streams_in_order_then_normalizes() {
                 &params,
                 &weight,
                 &buffer(t, &streams),
+                None,
                 &mut out,
             )
         });
@@ -527,6 +543,7 @@ fn layers_reject_sizes_that_do_not_fit() {
             &params,
             &hyper_weights(15),
             &x(streams),
+            None,
             &mut x(input),
         );
         assert_matches!(got, Err(Error::Shape(_)), "{streams} {input}");

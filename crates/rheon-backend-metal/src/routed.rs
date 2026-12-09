@@ -111,9 +111,11 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
         &list.table
     }
 
+    /// Not experts of other than the default arithmetic, which its kernels don't compute.
     fn takes(&self, list: &List, arithmetic: &RecordArithmetic) -> bool {
         let places = list.table.places.as_ref();
-        places.is_some_and(|places| (0..3).all(|at| places[at].takes(arithmetic.at(at))))
+        let plain = list.table.params.arithmetic.check_default().is_ok();
+        plain && places.is_some_and(|places| (0..3).all(|at| places[at].takes(arithmetic.at(at))))
     }
 
     fn moe_routed(
@@ -127,6 +129,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         let scalar = Scalar::new(params.dtype)?;
         let count = list.table.experts.len();
         let rows = check_routed::<Self>(router, count, picks, x, out)?;
@@ -218,6 +221,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeEarly<Swiglu, Q> for Backend {
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         let scalar = Scalar::new(params.dtype)?;
         let activations = params.activations();
         let found = check_rest(&activations, x, route, outputs, &experts, out)?;

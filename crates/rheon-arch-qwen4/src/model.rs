@@ -22,7 +22,7 @@ use rheon_layers_base::{
     Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, Product, RmsNormOnce,
 };
 use rheon_layers_embed::{NGramHash, NGramIds, StreamGate};
-use rheon_layers_ffn::{FeedForward, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
     MoeBlock, Normalize, OfScoresParams, OnHost, PartedParams, PartedWeights, RouteSteps, Routes,
     RunsRouted, Swiglu,
@@ -593,6 +593,7 @@ where
             TableParams {
                 dtype: c.streams.dtype,
                 vocab: c.vocab,
+                logits: None,
             },
             TableWeights { embedding, head },
         ),
@@ -674,6 +675,7 @@ const fn expert(dtype: DType, hidden: usize, inner: usize) -> SwigluParams {
         intermediate: inner,
         clamp: None,
         stacked: true,
+        arithmetic: SwigluArithmetic::DEFAULT,
     }
 }
 
@@ -916,6 +918,7 @@ where
             intermediate: inner,
             clamp: None,
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         };
         let weights = GatedWeights::Plain(SwigluWeights {
             gate: matrix("gate", inner, c.hidden)?,

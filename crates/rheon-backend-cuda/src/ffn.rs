@@ -29,6 +29,7 @@ impl SwigluActivation for Backend {
         up: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         let t = Element::new(params.dtype)?;
         let rows = t.rows(gate, params.intermediate)?;
         let inner = params.inner(rows);
@@ -59,6 +60,7 @@ where
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         let (hidden, inner) = (params.hidden, params.intermediate);
         weights.gate.check(inner, hidden)?;
         weights.up.check(inner, hidden)?;

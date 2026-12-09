@@ -526,6 +526,7 @@ fn layout<B: Backend, Q: QuantFormat, E: Ends<B, Q> + ?Sized>(
     blocking: Blocking,
     pass: Pass,
 ) -> Result<Layout> {
+    E::check_statistics(params)?;
     let scores = E::scores(params, 1);
     let [1, vocab] = scores.shape[..] else {
         return Err(Error::Shape(format!("scores of {:?}", scores.shape)));

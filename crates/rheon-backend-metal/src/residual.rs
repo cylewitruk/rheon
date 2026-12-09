@@ -57,9 +57,10 @@ impl Residual<Plain> for Backend {
         params: &PlainParams,
         weights: &PlainWeights<Self>,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         input: &mut Buffer,
     ) -> Result<Mix<Self>> {
-        Residual::<Plain>::merge(self, batch, params, &weights.norm, streams, input)?;
+        Residual::<Plain>::merge(self, batch, params, &weights.norm, streams, None, input)?;
         Ok(Mix::Unit)
     }
 
@@ -85,6 +86,7 @@ impl Residual<Plain> for Backend {
         params: &PlainParams,
         norm: &Buffer,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
         check_merge(params, norm, streams, out)?;
@@ -120,9 +122,11 @@ impl Residual<HyperConnections> for Backend {
         params: &HyperParams,
         weights: &HyperWeights<Self>,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         input: &mut Buffer,
     ) -> Result<Mix<Self>> {
         let layer = Layer::new(self, params)?;
+        params.arithmetic.check_default()?;
         let rows = check_enter(params, weights, streams, input)?;
         let rounds = constant(params.rounds)?;
         let (width, mixes) = (params.streams * params.hidden, params.mixes());
@@ -163,6 +167,7 @@ impl Residual<HyperConnections> for Backend {
         mix: &Mix<Self>,
         next: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         let layer = Layer::new(self, params)?;
         let (rows, [post, comb]) = check_exit(params, streams, output, mix, next)?;
         let expand = Launch {
@@ -184,8 +189,10 @@ impl Residual<HyperConnections> for Backend {
         params: &HyperParams,
         norm: &Buffer,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         let layer = Layer::new(self, params)?;
         let rows = check_merge(params, norm, streams, out)?;
         let mean = self.alloc(&params.rows(rows))?;
@@ -335,6 +342,8 @@ mod tests {
 
     use crate::buffer;
 
+    use rheon_layers_residual::HyperArithmetic;
+
     use super::{
         Backend, Batch, Buffer, DType, Error, HyperConnections, HyperParams, HyperWeights, Mix,
         Residual, Result, Streams as _, Use,
@@ -347,6 +356,7 @@ mod tests {
         norm_eps: 1e-5,
         mix_eps: 1e-6,
         rounds: 2,
+        arithmetic: HyperArithmetic::DEFAULT,
     };
 
     /// A sublayer's buffers, and what entering and leaving it records.
@@ -376,7 +386,7 @@ mod tests {
         let mut next = of(PARAMS.streams(2));
         let mut batch = backend.new_queue().unwrap().batch();
         let done = Residual::<Kind>::enter(
-            &backend, &mut batch, &PARAMS, &weights, &streams, &mut input,
+            &backend, &mut batch, &PARAMS, &weights, &streams, None, &mut input,
         )
         .and_then(|mix| {
             let batch = &mut batch;

@@ -10,7 +10,7 @@ use rheon_core::{
 };
 use rheon_decoder::{Feed, Gated, GatedWeights, Scaled, ScaledParams, ScaledWeights};
 use rheon_layers_base::{AddAt, Keep, Linear, LowRank, LowRankRecord, NoTerm, Stacked};
-use rheon_layers_ffn::{SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{SwigluArithmetic, SwigluParams, SwigluWeights};
 use rheon_weights_safetensors::Safetensors;
 
 const T: DType = DType::BF16;
@@ -43,6 +43,7 @@ fn a_shared_expert_scaled_by_its_gate_is_the_authors() {
             intermediate: SHARED,
             clamp: None,
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         },
         dtype: T,
         hidden: HIDDEN,
@@ -99,6 +100,7 @@ fn a_scaled_feed_whose_keeping_is_refused_writes_nothing_and_its_retry_keeps_all
             intermediate: SHARED,
             clamp: None,
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         },
         dtype: T,
         hidden: HIDDEN,

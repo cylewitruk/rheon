@@ -92,6 +92,7 @@ fn head(shape: Shape, t: DType, head: &[f32]) -> (TableParams, TableWeights<Matr
     let params = TableParams {
         dtype: t,
         vocab: shape.vocab,
+        logits: None,
     };
     let weights = TableWeights {
         embedding: Arc::clone(&table),
@@ -852,4 +853,54 @@ fn a_backwards_room_counts_what_its_terms_hold() {
     );
     let below = path(&backend, (&params, &low_rank), size, (two, budget - 1), all);
     assert_matches!(below, Err(Error::Unsupported(_)));
+}
+
+#[test]
+fn a_head_scores_in_its_rows_type_or_f32_and_takes_statistics_only_of_its_rows_type() {
+    let shape = Shape {
+        rows: 2,
+        hidden: 4,
+        vocab: 8,
+    };
+    let x = values(DType::BF16, shape.rows * shape.hidden, 3);
+    let (mut params, weights) = head(shape, DType::BF16, &head_values(shape));
+    let scored = |params: &TableParams| {
+        let ends = <Blocked as Ends<Backend, Dense>>::scores(params, shape.rows);
+        let mut scores = Backend::new().alloc(&ends).unwrap();
+        run(|b, batch| {
+            <Blocked as Ends<Backend, Dense>>::score::<NoTerm>(
+                b,
+                batch,
+                params,
+                (&weights, &None),
+                &buffer(DType::BF16, &x),
+                &mut scores,
+            )
+        })
+        .map(|()| scores)
+    };
+    // Wide scores are the narrow ones before they round.
+    let narrow = scored(&params).unwrap();
+    params.logits = Some(DType::F32);
+    let wide = scored(&params).unwrap().to_f32s();
+    let rounded: Vec<u8> = (wide.iter())
+        .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+        .collect();
+    assert_eq!(rounded, narrow.to_bytes());
+    let room = <Blocked as EndsStats<Backend, Dense>>::room;
+    let size = [shape.rows, shape.hidden];
+    assert_matches!(
+        room(&params, &None, size, Blocking::Whole, Pass::Forward),
+        Err(Error::Unsupported(_))
+    );
+    // Nor does it take a term, from when the term is given.
+    let term = Some((head_term(shape), AddAt::Rounded));
+    let check = <Blocked as Ends<Backend, Dense>>::check_terms::<LowRank>;
+    assert_matches!(
+        check(&Backend::new(), &params, &weights, &term),
+        Err(Error::Unsupported(_))
+    );
+    // No other type scores.
+    params.logits = Some(DType::I32);
+    assert_matches!(scored(&params), Err(Error::Unsupported(_)));
 }

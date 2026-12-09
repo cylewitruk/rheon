@@ -6,15 +6,16 @@ use rheon_layers_base::{
 };
 use rheon_layers_residual::{
     ExactResidual, GatedParams, GatedStreams, GatedWeights, HyperConnections, HyperParams,
-    HyperWeights, NormRounding, Plain, PlainParams, PlainWeights, Residual, ResidualBack, Streams,
-    check_enter, check_exit, check_gated, check_merge, check_start,
+    HyperWeights, Merge, MixesFrom, NormRounding, Plain, PlainParams, PlainWeights, PreFrom,
+    Residual, ResidualBack, Streams, WriteBack, check_enter, check_exit, check_gated, check_merge,
+    check_start, previous_pre,
 };
 
 use crate::{
     Backend, Batch, Buffer, Command,
     back::contribute,
     element::Element,
-    math::{dot, inverse_rms, rms_norm, sigmoid, silu, softmax},
+    math::{dot, inverse_rms, rms_norm, rms_norm_once, sigmoid, silu, softmax},
 };
 
 pub enum Op {
@@ -51,6 +52,8 @@ pub enum Op {
         params: HyperParams,
         weight: Buffer,
         streams: Buffer,
+        /// The last sublayer's `pre`, if the streams join by it and there was one.
+        pre: Option<Buffer>,
         out: Buffer,
     },
 }
@@ -66,6 +69,10 @@ pub struct Split {
     input: Buffer,
     post: Buffer,
     comb: Buffer,
+    /// Its own `pre`, which the next sublayer reads, if it reads the previous one's.
+    pre: Option<Buffer>,
+    /// The previous sublayer's `pre`, if it reads it and there was one.
+    previous: Option<Buffer>,
 }
 
 pub struct GatedMix {
@@ -205,27 +212,9 @@ impl Op {
                 params,
                 weight,
                 streams,
+                pre,
                 out,
-            } => {
-                let weight = weight.to_f32s();
-                #[expect(clippy::cast_precision_loss, reason = "a handful of streams")]
-                let share = 1.0 / params.streams as f32;
-                let (streams, width) = (t.read(&streams), params.streams * params.hidden);
-                let values: Vec<f32> = streams
-                    .chunks_exact(width)
-                    .flat_map(|row| {
-                        let merged: Vec<f32> = (0..params.hidden)
-                            .map(|i| {
-                                let column = row.iter().skip(i).step_by(params.hidden);
-                                let sum = column.copied().reduce(|a, b| a + b).unwrap_or(0.0);
-                                t.round(sum * share)
-                            })
-                            .collect();
-                        rms_norm(t, &merged, &weight, params.norm_eps)
-                    })
-                    .collect();
-                t.write(&out, &values)
-            }
+            } => merge(t, &params, &weight, &streams, pre.as_ref(), &out),
         }
     }
 }
@@ -238,6 +227,7 @@ impl Split {
             norm_eps,
             mix_eps: eps,
             rounds,
+            arithmetic,
             ..
         } = self.params;
         let norm = self.norm.to_f32s();
@@ -246,36 +236,106 @@ impl Split {
             self.base.to_f32s(),
             self.scale.to_f32s(),
         );
+        let previous = self.previous.as_ref().map(Buffer::to_f32s);
         let width = s * hidden;
-        let (mut input, mut post, mut comb) = (Vec::new(), Vec::new(), Vec::new());
-        for row in self.t.read(&self.streams).chunks_exact(width) {
+        let (mut input, mut post, mut comb, mut own) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (r, row) in self.t.read(&self.streams).chunks_exact(width).enumerate() {
             let inverse = inverse_rms(row, norm_eps);
             let z: Vec<f32> = row.iter().map(|x| x * inverse).collect();
             let mixes: Vec<f32> = mix
                 .chunks_exact(width)
                 .zip(&base)
                 .enumerate()
-                .map(|(i, (w, base))| dot(w, &z) * scale[(i / s).min(2)] + base)
+                .map(|(i, (w, base))| {
+                    let mixed = match arithmetic.mixes {
+                        MixesFrom::Normed => dot(w, &z),
+                        MixesFrom::Raw => dot(w, row) * inverse,
+                    };
+                    mixed * scale[(i / s).min(2)] + base
+                })
                 .collect();
             let pre: Vec<f32> = mixes[..s].iter().map(|&m| sigmoid(m) + eps).collect();
             post.extend(mixes[s..2 * s].iter().map(|&m| 2.0 * sigmoid(m)));
             comb.extend(balance(&mixes[2 * s..], s, eps, rounds));
-            let collapsed: Vec<f32> = (0..hidden)
-                .map(|i| {
-                    let sum = pre
-                        .iter()
-                        .enumerate()
-                        .map(|(s, pre)| pre * row[s * hidden + i])
-                        .reduce(|a, b| a + b);
-                    self.t.round(sum.unwrap_or(0.0))
-                })
-                .collect();
-            input.extend(rms_norm(self.t, &collapsed, &norm, norm_eps));
+            let reads = match (arithmetic.pre, &previous) {
+                (PreFrom::Own, _) => pre.clone(),
+                (PreFrom::Previous, Some(previous)) => previous[r * s..][..s].to_vec(),
+                (PreFrom::Previous, None) => first_pre(s),
+            };
+            let collapsed = collapsed(self.t, row, &reads, hidden);
+            input.extend(match arithmetic.norm {
+                NormRounding::Twice => rms_norm(self.t, &collapsed, &norm, norm_eps),
+                NormRounding::Once => rms_norm_once(self.t, &collapsed, &norm, norm_eps),
+            });
+            own.extend(pre);
         }
         self.t.write(&self.input, &input)?;
         Element::F32.write(&self.post, &post)?;
-        Element::F32.write(&self.comb, &comb)
+        Element::F32.write(&self.comb, &comb)?;
+        match &self.pre {
+            Some(pre) => Element::F32.write(pre, &own),
+            None => Ok(()),
+        }
     }
+}
+
+/// Encodes into `out` the rows the head reads, joined from `streams` as `params` say, by the last sublayer's `pre` if they join by
+/// it, then normed by `weight`.
+fn merge(
+    t: Element,
+    params: &HyperParams,
+    weight: &Buffer,
+    streams: &Buffer,
+    pre: Option<&Buffer>,
+    out: &Buffer,
+) -> Result<()> {
+    let (weight, pre) = (weight.to_f32s(), pre.map(Buffer::to_f32s));
+    #[expect(clippy::cast_precision_loss, reason = "a handful of streams")]
+    let share = 1.0 / params.streams as f32;
+    let (streams, width) = (t.read(streams), params.streams * params.hidden);
+    let values: Vec<f32> = (streams.chunks_exact(width).enumerate())
+        .flat_map(|(r, row)| {
+            let merged: Vec<f32> = match (params.arithmetic.merge, &pre) {
+                (Merge::Mean, _) => (0..params.hidden)
+                    .map(|i| {
+                        let column = row.iter().skip(i).step_by(params.hidden);
+                        let sum = column.copied().reduce(|a, b| a + b).unwrap_or(0.0);
+                        t.round(sum * share)
+                    })
+                    .collect(),
+                (Merge::ByPre, Some(pre)) => {
+                    let pre = &pre[r * params.streams..][..params.streams];
+                    collapsed(t, row, pre, params.hidden)
+                }
+                (Merge::ByPre, None) => {
+                    collapsed(t, row, &first_pre(params.streams), params.hidden)
+                }
+            };
+            match params.arithmetic.norm {
+                NormRounding::Twice => rms_norm(t, &merged, &weight, params.norm_eps),
+                NormRounding::Once => rms_norm_once(t, &merged, &weight, params.norm_eps),
+            }
+        })
+        .collect();
+    t.write(out, &values)
+}
+
+/// The `pre` of a sublayer that reads the previous one's and comes first: `[1, 0, …, 0]` of `s` streams.
+fn first_pre(s: usize) -> Vec<f32> {
+    (0..s).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect()
+}
+
+/// `T(Σ pre[s] · stream[s])` of each of a row's `hidden` channels, in stream order, in `f32`.
+fn collapsed(t: Element, row: &[f32], pre: &[f32], hidden: usize) -> Vec<f32> {
+    (0..hidden)
+        .map(|i| {
+            let sum = (pre.iter().enumerate())
+                .map(|(s, pre)| pre * row[s * hidden + i])
+                .reduce(|a, b| a + b);
+            t.round(sum.unwrap_or(0.0))
+        })
+        .collect()
 }
 
 /// The mixing matrix of one row: a softmax over each row, balanced by dividing columns, then rows and columns in
@@ -316,14 +376,17 @@ impl Expand {
             let output = &output[row * hidden..][..hidden];
             let post = &post[row * s..][..s];
             let comb = &comb[row * s * s..][..s * s];
+            let once = self.params.arithmetic.write_back == WriteBack::Once;
+            // Rounded to `T` unless the write-back rounds once.
+            let part = |v: f32| if once { v } else { t.round(v) };
             for stream in 0..s {
-                let weight = t.round(post[stream]);
+                let weight = part(post[stream]);
                 for i in 0..hidden {
                     let mixed = (0..s)
-                        .map(|from| t.round(comb[from * s + stream]) * old[from * hidden + i])
+                        .map(|from| part(comb[from * s + stream]) * old[from * hidden + i])
                         .reduce(|a, b| a + b)
                         .unwrap_or(0.0);
-                    next.push(t.round(t.round(weight * output[i]) + t.round(mixed)));
+                    next.push(t.round(part(weight * output[i]) + part(mixed)));
                 }
             }
         }
@@ -361,9 +424,10 @@ impl Residual<Plain> for Backend {
         params: &PlainParams,
         weights: &PlainWeights<Self>,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         input: &mut Buffer,
     ) -> Result<Mix<Self>> {
-        Residual::<Plain>::merge(self, batch, params, &weights.norm, streams, input)?;
+        Residual::<Plain>::merge(self, batch, params, &weights.norm, streams, None, input)?;
         Ok(Mix::Unit)
     }
 
@@ -387,6 +451,7 @@ impl Residual<Plain> for Backend {
         params: &PlainParams,
         norm: &Buffer,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
         check_merge(params, norm, streams, out)?;
@@ -511,6 +576,7 @@ impl Residual<GatedStreams> for Backend {
         params: &GatedParams,
         weights: &GatedWeights<Self>,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         input: &mut Buffer,
     ) -> Result<Mix<Self>> {
         let rows = check_gated(params, weights, true, streams, input)?;
@@ -555,6 +621,7 @@ impl Residual<GatedStreams> for Backend {
         params: &GatedParams,
         last: &GatedWeights<Self>,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
         check_gated(params, last, false, streams, out)?;
@@ -607,12 +674,23 @@ impl Residual<HyperConnections> for Backend {
         params: &HyperParams,
         weights: &HyperWeights<Self>,
         streams: &Buffer,
+        previous: Option<&Mix<Self>>,
         input: &mut Buffer,
     ) -> Result<Mix<Self>> {
         let t = Element::new(params.dtype)?;
         let rows = check_enter(params, weights, streams, input)?;
+        let reads = params.arithmetic.pre == PreFrom::Previous;
+        let previous = if reads {
+            previous_pre(params, rows, previous)?
+        } else {
+            None
+        };
+        let carries = params.arithmetic.carries_pre();
         let post = rheon_core::Backend::alloc(self, &params.post(rows))?;
         let comb = rheon_core::Backend::alloc(self, &params.comb(rows))?;
+        let pre = carries
+            .then(|| rheon_core::Backend::alloc(self, &params.post(rows)))
+            .transpose()?;
         batch.run(Command::Residual(Op::Split(Split {
             t,
             params: *params,
@@ -624,8 +702,10 @@ impl Residual<HyperConnections> for Backend {
             input: input.alias(),
             post: post.alias(),
             comb: comb.alias(),
+            pre: pre.as_ref().map(Buffer::alias),
+            previous: previous.map(Buffer::alias),
         })));
-        Ok(Mix::Buffers(vec![post, comb]))
+        Ok(Mix::Buffers([post, comb].into_iter().chain(pre).collect()))
     }
 
     fn exit(
@@ -657,15 +737,23 @@ impl Residual<HyperConnections> for Backend {
         params: &HyperParams,
         norm: &Buffer,
         streams: &Buffer,
+        previous: Option<&Mix<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
-        check_merge(params, norm, streams, out)?;
+        let rows = check_merge(params, norm, streams, out)?;
+        let by_pre = params.arithmetic.merge == Merge::ByPre;
+        let pre = if by_pre {
+            previous_pre(params, rows, previous)?
+        } else {
+            None
+        };
         batch.run(Command::Residual(Op::Merge {
             t,
             params: *params,
             weight: norm.alias(),
             streams: streams.alias(),
+            pre: pre.map(Buffer::alias),
             out: out.alias(),
         }));
         Ok(())

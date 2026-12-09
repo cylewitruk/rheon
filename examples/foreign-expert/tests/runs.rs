@@ -13,7 +13,7 @@ use rheon_core::{
     lower::Arch,
 };
 use rheon_experts::{OnDemand, SourceReader};
-use rheon_layers_moe::{ByParts, MoeCombine as _, PickRows, RunsExperts, pick_order, request};
+use rheon_layers_moe::{ByParts, MoeCombine as _, PickRows, RunsExperts, Sum, pick_order, request};
 
 const HIDDEN: usize = 8;
 const INNER: usize = 3;
@@ -207,6 +207,7 @@ fn experts_stored_in_two_ways_run_whole_and_split() {
             &Squared::activations(&params()),
             &route,
             &parts,
+            Sum::Weighted,
             &mut split,
         )
         .unwrap();

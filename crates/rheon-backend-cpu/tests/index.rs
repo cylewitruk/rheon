@@ -6,8 +6,8 @@ use common::{Case, NAMED_TYPES, bits, buffer, empty, read, run};
 use rheon_backend_cpu::Buffer;
 use rheon_core::{DType, Error, TensorDesc};
 use rheon_layers_attn::{
-    CacheRows, PickBlocks as _, PoolKeys as _, PooledIndex, PooledRows, Rotate as _, RotateParams,
-    Span, UNPICKED,
+    CacheRows, Channels, Pairs, PickBlocks as _, PoolKeys as _, PooledIndex, PooledRows,
+    Rotate as _, RotateParams, Span, UNPICKED,
 };
 use rheon_layers_base::{NormParams, RmsNormOnce as _};
 
@@ -63,6 +63,8 @@ fn normed_and_turned(
         dim: DIM,
         rotated: 8,
         stride,
+        channels: Channels::First,
+        pairs: Pairs::Halves,
     };
     let desc = TensorDesc::new(t, [rows, heads * DIM]);
     let (mut normed, mut out) = (empty(&desc), empty(&desc));

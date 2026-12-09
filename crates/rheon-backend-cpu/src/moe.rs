@@ -8,10 +8,10 @@ use rheon_core::{
     backend::{Backend as _, Batch as _, DeviceBuffer as _},
     rank,
 };
-use rheon_layers_ffn::{SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{PickWeight, SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
     ExactMoe, ExactMoeRouted, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced,
-    MoeEarly, MoeExperts, MoeRouted, MoeRouter, PickRows, RouterParams, RouterWeights, Swiglu,
+    MoeEarly, MoeExperts, MoeRouted, MoeRouter, PickRows, RouterParams, RouterWeights, Sum, Swiglu,
     check_early, check_experts, check_landed, check_list, check_rest, check_routed, check_router,
     swiglu_record,
 };
@@ -83,14 +83,17 @@ impl Route {
     }
 }
 
+/// An expert's record, its gate, up and down in it, the picks it serves and their weights.
+type Served = (Buffer, [Stored; 3], Vec<PickId>, Vec<f32>);
+
 /// Runs experts on the rows their picks name.
 pub struct Experts {
     t: Element,
     params: SwigluParams,
     arithmetic: SwigluWeights<WeightArithmetic>,
     x: Buffer,
-    /// Each expert's record, its gate, up and down in it, and the picks it serves. The batch holds the leases.
-    served: Vec<(Buffer, [Stored; 3], Vec<PickId>)>,
+    /// Each expert's record, its gate, up and down in it, the picks it serves and their weights. The batch holds the leases.
+    served: Vec<Served>,
     out: Buffer,
 }
 
@@ -137,33 +140,40 @@ impl Experts {
         let rows = t.read(&self.x);
         let rows: Vec<_> = rows.chunks_exact(self.params.hidden).collect();
         let mut out = Vec::new();
-        for (record, matrices, picks) in &self.served {
+        for (record, matrices, picks, weights) in &self.served {
             let [gate, up, down] = {
                 let record = record.lock();
                 let [gate, up, down] = matrices.each_ref().map(|m| m.load(&record));
                 [gate?, up?, down?]
             };
-            for pick in picks {
+            for (at, pick) in picks.iter().enumerate() {
                 let matrices = [&gate, &up, &down];
-                out.extend(output(t, &self.params, a, matrices, rows[pick.row]));
+                let weight = weights.get(at).copied().unwrap_or(1.0);
+                out.extend(output(t, &self.params, a, matrices, rows[pick.row], weight));
             }
         }
         t.write(&self.out, &out)
     }
 }
 
-/// An expert's output for a row: of its gate, up and down matrices.
+/// An expert's output for a row: of its gate, up and down matrices, its pick's `weight` on the activation if `params` say so.
 fn output(
     t: Element,
     params: &SwigluParams,
     arithmetic: SwigluWeights<WeightArithmetic>,
     [gate, up, down]: [&Matrix; 3],
     x: &[f32],
+    weight: f32,
 ) -> Vec<f32> {
+    let weight = match params.arithmetic.weight {
+        PickWeight::Output => 1.0,
+        PickWeight::Activation => weight,
+    };
+    let rounding = params.arithmetic.rounding;
     let gate = gate.product(t, arithmetic.gate, x).into_iter();
     let both = gate.zip(up.product(t, arithmetic.up, x));
     let act: Vec<f32> = both
-        .map(|(gate, up)| swiglu(t, gate, up, params.clamp))
+        .map(|(gate, up)| swiglu(t, gate, up, params.clamp, rounding, weight))
         .collect();
     down.product(t, arithmetic.down, &act)
 }
@@ -212,7 +222,7 @@ pub struct Routed {
 
 impl Routed {
     /// A pick's output, if its expert is listed.
-    fn pick(&self, id: u16, x: &[f32]) -> Result<Option<Vec<f32>>> {
+    fn pick(&self, id: u16, x: &[f32], weight: f32) -> Result<Option<Vec<f32>>> {
         let (id, table) = (usize::from(id), &self.list.table);
         let places = [table.experts.get(id).and_then(Option::as_ref)];
         let ([Some((_, matrices))], Some(Some(lease))) = (places, self.list.leases.get(id)) else {
@@ -227,6 +237,7 @@ impl Routed {
             self.arithmetic,
             matrices,
             x,
+            weight,
         )))
     }
 
@@ -237,7 +248,8 @@ impl Routed {
         let mut out = Vec::with_capacity(rows.len());
         for (at, x) in rows.chunks_exact(hidden).enumerate() {
             let picked = &route.rows[at];
-            let outputs = picked.ids.iter().map(|&id| match self.pick(id, x)? {
+            let picks = picked.ids.iter().zip(&picked.weights);
+            let outputs = picks.map(|(&id, &weight)| match self.pick(id, x, weight)? {
                 Some(output) => Ok(output),
                 None if self.sums => {
                     Err(Error::Backend(format!("a pick of expert {id}, not listed")))
@@ -271,6 +283,11 @@ impl Backend {
         sums: bool,
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
+        if params.arithmetic.weight == PickWeight::Activation {
+            return Err(Error::Unsupported(
+                "experts routed on the device that weigh their own picks",
+            ));
+        }
         let own = (router.dtype, router.hidden) == (params.dtype, params.hidden);
         if list.table.params != *params || !own {
             return Err(Error::InvalidConfig("a list of other experts".into()));
@@ -343,10 +360,14 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeRouted<Swiglu, Q> for Backend {
         &list.table
     }
 
+    /// Not experts that weigh their own picks, which the device's route leaves to the host.
     fn takes(&self, list: &List, arithmetic: &RecordArithmetic) -> bool {
         let Ok(t) = Element::new(list.table.params.dtype) else {
             return false;
         };
+        if list.table.params.arithmetic.weight == PickWeight::Activation {
+            return false;
+        }
         list.table.rounds.iter().all(|matrices| {
             let mut matrices = matrices.iter().enumerate();
             matrices.all(|(at, rounds)| base::check_rounded(t, arithmetic.at(at), *rounds).is_ok())
@@ -403,6 +424,12 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeEarly<Swiglu, Q> for Backend {
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
+        // The rest's outputs are weighed as they are combined.
+        if params.arithmetic.weight == PickWeight::Activation {
+            return Err(Error::Unsupported(
+                "the rest of experts that weigh their own picks",
+            ));
+        }
         let activations = params.activations();
         let sources = check_rest(&activations, x, route, outputs, &experts, out)?;
         let left = experts.iter().map(|expert| expert.picks.len()).sum();
@@ -418,6 +445,7 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeEarly<Swiglu, Q> for Backend {
                 sources,
                 parts: vec![outputs.alias(), rest.alias()],
                 placed: None,
+                adding: Adding::Weighted,
                 out: out.alias(),
             }))));
             Ok(())
@@ -435,6 +463,8 @@ pub struct Combine {
     parts: Vec<Buffer>,
     /// Outputs after the parts', in pinned memory where a word says when the step runs.
     placed: Option<InArena>,
+    /// How the outputs are added.
+    adding: Adding,
     out: Buffer,
 }
 
@@ -467,6 +497,10 @@ impl Combine {
         if let Some(placed) = &self.placed {
             outputs.extend(placed.read(t)?);
         }
+        let shared = match &self.adding {
+            Adding::Weighted => None,
+            Adding::Added(shared) => Some(shared.as_ref().map(|s| t.read(s))),
+        };
         let mut out = Vec::with_capacity(self.route.rows.len() * hidden);
         for (row, (route, sources)) in self.route.rows.iter().zip(&self.sources).enumerate() {
             let order = self.route.combine_order(row).into_iter();
@@ -474,7 +508,19 @@ impl Combine {
                 let values = &outputs[sources[position] * hidden..][..hidden];
                 (route.weights[position], values)
             });
-            out.extend(add_up(t, hidden, picks));
+            match &shared {
+                None => out.extend(add_up(t, hidden, picks)),
+                Some(shared) => {
+                    let mut sum = vec![0.0_f32; hidden];
+                    let shared = shared.as_ref().map(|s| &s[row * hidden..][..hidden]);
+                    for values in picks.map(|(_, values)| values).chain(shared) {
+                        for (s, v) in sum.iter_mut().zip(values) {
+                            *s += v;
+                        }
+                    }
+                    out.extend(sum.into_iter().map(|v| t.round(v)));
+                }
+            }
         }
         t.write(&self.out, &out)
     }
@@ -527,22 +573,28 @@ impl<Q: QuantFormat<Layout: base::Stored>> MoeExperts<Swiglu, Q> for Backend {
         params.rows(picks).check_bytes(out.byte_len())?;
         let served = experts
             .into_iter()
-            .map(|ExpertRows { lease, picks }| {
-                let record = swiglu_record(params, records.of(lease.key())?)?;
-                // Without picks, nothing is read.
-                for (at, matrix) in record.iter().enumerate().filter(|_| !picks.is_empty()) {
-                    let rounds = base::Stored::rounds(&matrix.layout);
-                    base::check_rounded(t, arithmetic.at(at), rounds)?;
-                }
-                Ok((lease, record.each_ref().map(Stored::new), picks))
-            })
+            .map(
+                |ExpertRows {
+                     lease,
+                     picks,
+                     weights,
+                 }| {
+                    let record = swiglu_record(params, records.of(lease.key())?)?;
+                    // Without picks, nothing is read.
+                    for (at, matrix) in record.iter().enumerate().filter(|_| !picks.is_empty()) {
+                        let rounds = base::Stored::rounds(&matrix.layout);
+                        base::check_rounded(t, arithmetic.at(at), rounds)?;
+                    }
+                    Ok((lease, record.each_ref().map(Stored::new), picks, weights))
+                },
+            )
             .collect::<Result<Vec<_>>>()?
             .into_iter()
-            .filter_map(|(lease, matrices, picks)| {
-                let weights = lease.buffer().alias();
+            .filter_map(|(lease, matrices, picks, weights)| {
+                let record = lease.buffer().alias();
                 batch.wait(lease.loaded());
                 batch.retain(lease);
-                (!picks.is_empty()).then_some((weights, matrices, picks))
+                (!picks.is_empty()).then_some((record, matrices, picks, weights))
             })
             .collect();
         batch.run(Command::Moe(Box::new(Op::Experts(Experts {
@@ -564,9 +616,11 @@ impl MoeCombine for Backend {
         activations: &Activations,
         route: &Routing,
         parts: &[PickRows<'_, Self>],
+        sum: Sum<'_, Self>,
         out: &mut Buffer,
     ) -> Result<()> {
         route.validate()?;
+        sum.check(activations, route.rows.len())?;
         let t = Element::new(activations.dtype)?;
         t.rows(out, activations.width)?;
         activations
@@ -585,9 +639,25 @@ impl MoeCombine for Backend {
             sources,
             parts: parts.iter().map(|p| p.rows.alias()).collect(),
             placed: None,
+            adding: sum.into(),
             out: out.alias(),
         }))));
         Ok(())
+    }
+}
+
+/// How a combine adds its outputs: weighted, or as they are with a shared expert's rows after them, if any.
+enum Adding {
+    Weighted,
+    Added(Option<Buffer>),
+}
+
+impl From<Sum<'_, Backend>> for Adding {
+    fn from(sum: Sum<'_, Backend>) -> Self {
+        match sum {
+            Sum::Weighted => Self::Weighted,
+            Sum::Added { shared } => Self::Added(shared.map(Buffer::alias)),
+        }
     }
 }
 
@@ -600,9 +670,11 @@ impl MoeCombinePlaced for Backend {
         parts: &[PickRows<'_, Self>],
         picks: &[PickId],
         landed: &Landed<Self, H>,
+        sum: Sum<'_, Self>,
         out: &mut Buffer,
     ) -> Result<()> {
         route.validate()?;
+        sum.check(activations, route.rows.len())?;
         check_landed(activations, picks, landed)?;
         let t = Element::new(activations.dtype)?;
         t.rows(out, activations.width)?;
@@ -633,6 +705,7 @@ impl MoeCombinePlaced for Backend {
                 place: landed.place().alias(),
                 values: picks.len() * activations.width,
             }),
+            adding: sum.into(),
             out: out.alias(),
         }))));
         batch.keep(landed.hold().clone());

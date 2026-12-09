@@ -17,11 +17,13 @@ use rheon_core::{
 };
 use rheon_experts::{MemoryReader, OnDemand, Resident};
 use rheon_layers_base::Linear;
-use rheon_layers_ffn::{FeedForward, SwigluActivation as _, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{
+    FeedForward, SwigluActivation as _, SwigluArithmetic, SwigluParams, SwigluWeights,
+};
 use rheon_layers_moe::{
     ExpertRows, MoeBlock, MoeCombine as _, MoeCombinePlaced as _, MoeEarly, MoeExperts, MoeRouted,
-    MoeRouter as _, Normalize, PickRows, RouterParams, RouterWeights, Swiglu, pick_order, request,
-    swiglu_shapes,
+    MoeRouter as _, Normalize, PickRows, RouterParams, RouterWeights, Sum, Swiglu, pick_order,
+    request, swiglu_shapes,
 };
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
@@ -42,6 +44,7 @@ fn params(dtype: DType, hidden: usize, intermediate: usize, clamp: Option<f32>) 
         intermediate,
         clamp,
         stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
     }
 }
 
@@ -1124,7 +1127,14 @@ fn blocks_are_the_same_split_or_whole_and_for_a_row_alone() {
         // Split over ranks, whose parts come in any order, one of them empty.
         let combine = |parts: &[PickRows<'_, Backend>]| {
             run(&backend, &stack.params.rows(4), 0xee, |batch, out| {
-                backend.moe_combine(batch, &stack.params.activations(), &route, parts, out)
+                backend.moe_combine(
+                    batch,
+                    &stack.params.activations(),
+                    &route,
+                    parts,
+                    Sum::Weighted,
+                    out,
+                )
             })
         };
         let split = [0_u16, 1, 2].map(|rank| {
@@ -1198,7 +1208,14 @@ fn combinations_equal_the_references() {
                 rows: &outputs,
             }];
             run(&backend, &params.rows(rows), 0xee, |batch, out| {
-                backend.moe_combine(batch, &params.activations(), &route(order), &parts, out)
+                backend.moe_combine(
+                    batch,
+                    &params.activations(),
+                    &route(order),
+                    &parts,
+                    Sum::Weighted,
+                    out,
+                )
             })
         };
         let got = combine(CombineOrder::ExpertId);
@@ -1219,7 +1236,14 @@ fn combinations_equal_the_references() {
             .map(|(picks, rows)| PickRows { picks, rows });
         let split = run(&backend, &params.rows(rows), 0xee, |batch, out| {
             let route = route(CombineOrder::ExpertId);
-            backend.moe_combine(batch, &params.activations(), &route, &parts, out)
+            backend.moe_combine(
+                batch,
+                &params.activations(),
+                &route,
+                &parts,
+                Sum::Weighted,
+                out,
+            )
         });
         same(name, &split, &got, dtype);
         let case = Combined {
@@ -1262,7 +1286,14 @@ fn combinations_take_any_number_of_picks() {
         rows: &rows,
     }];
     let got = run(&backend, &params.rows(1), 0xee, |batch, out| {
-        backend.moe_combine(batch, &params.activations(), &route, &parts, out)
+        backend.moe_combine(
+            batch,
+            &params.activations(),
+            &route,
+            &parts,
+            Sum::Weighted,
+            out,
+        )
     });
     let want: f32 = values.iter().map(|v| v * 0.5).sum();
     assert_eq!(floats(DType::F32, &got), [want]);
@@ -1660,6 +1691,7 @@ fn blocks_that_do_not_fit_record_nothing() {
     let experts = vec![ExpertRows {
         lease: Slot::lease(&slot).unwrap(),
         picks: vec![pick(0, 0), pick(1, 0)],
+        weights: Vec::new(),
     }];
     let got = call(&mut batch, &stack.params, experts, &mut out, Stored);
     assert_matches!(got, Err(Error::Shape(_)));
@@ -1677,6 +1709,7 @@ fn blocks_that_do_not_fit_record_nothing() {
         &stack.params.activations(),
         &route,
         &parts,
+        Sum::Weighted,
         &mut out,
     );
     assert_matches!(got, Err(Error::Shape(_)));
@@ -1699,7 +1732,14 @@ fn blocks_that_do_not_fit_record_nothing() {
         (&route, &full, &mut none),
         (&unpaired, &full, &mut long),
     ] {
-        let got = backend.moe_combine(&mut batch, &stack.params.activations(), route, parts, out);
+        let got = backend.moe_combine(
+            &mut batch,
+            &stack.params.activations(),
+            route,
+            parts,
+            Sum::Weighted,
+            out,
+        );
         assert_matches!(got, Err(Error::Shape(_)));
     }
     assert!(!out.in_use() && !short.in_use() && !two.in_use());
@@ -1727,6 +1767,7 @@ fn experts_wait_for_their_loads_and_hold_their_leases() {
             .map(|(row, slot)| ExpertRows {
                 lease: Slot::lease(slot).unwrap(),
                 picks: vec![pick(row, 0)],
+                weights: Vec::new(),
             })
             .collect();
         let filled = vec![0xee; stack.params.rows(2).byte_len()];
@@ -1780,6 +1821,7 @@ fn queued_experts_hold_their_leases() {
     let experts = vec![ExpertRows {
         lease: Slot::lease(&slot).unwrap(),
         picks: Vec::new(),
+        weights: Vec::new(),
     }];
     let mut none = backend.alloc(&stack.params.rows(0)).unwrap();
     let mut batch = queue.batch();
@@ -2455,9 +2497,12 @@ impl Combined<'_> {
                     parts,
                     picks,
                     landed,
+                    Sum::Weighted,
                     out,
                 ),
-                None => backend.moe_combine(batch, &activations, self.route, parts, out),
+                None => {
+                    backend.moe_combine(batch, &activations, self.route, parts, Sum::Weighted, out)
+                }
             },
         )
     }
@@ -2570,6 +2615,7 @@ fn a_place_written_after_its_combine_is_committed_is_read() {
             &parts,
             &[second],
             &token,
+            Sum::Weighted,
             &mut out,
         )
         .unwrap();

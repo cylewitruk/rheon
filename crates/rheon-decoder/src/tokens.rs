@@ -386,7 +386,7 @@ where
         let alloc = |width| b.alloc_unset(&TensorDesc::new(t, [rows, width]));
         let mut ids = b.alloc_unset(&TensorDesc::new(DType::U32, [rows, p.hash.ids()]))?;
         let mut history = history;
-        b.ngram_ids(batch, &p.hash, tokens, &mut history, &mut ids)?;
+        b.ngram_ids(batch, &p.hash, tokens, &mut history, None, &mut ids)?;
         let embedded_rows = TensorDesc::new(t, [rows * p.hash.ids(), p.width]);
         let made;
         let embedded = match (&weights.tables, gathered) {
@@ -480,7 +480,7 @@ where
             })
             .collect();
         let mut ids = b.alloc_unset(&TensorDesc::new(DType::U32, [rows, p.hash.ids()]))?;
-        b.ngram_ids(batch, &p.hash, tokens, &mut history, &mut ids)?;
+        b.ngram_ids(batch, &p.hash, tokens, &mut history, None, &mut ids)?;
         Ok(ids)
     }
 

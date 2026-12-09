@@ -9,7 +9,7 @@ use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
     ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced, MoeExperts,
     MoeRouter, OfScores, OfScoresParams, PackedRoutes, PartedParams, PickRows, RouterParams,
-    RouterWeights, Softmax, Swiglu, check_experts, check_landed, check_packed, check_router,
+    RouterWeights, Softmax, Sum, Swiglu, check_experts, check_landed, check_packed, check_router,
     experts_then_combine, packed_router, pick_order, served_decodes, swiglu_record,
 };
 #[cfg(feature = "quant-mlx")]
@@ -238,6 +238,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         let scalar = Scalar::new(params.dtype)?;
         let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
         let total = check_experts(records, rows, &experts)?;
@@ -331,8 +332,12 @@ impl MoeCombine for Backend {
         activations: &Activations,
         route: &Routing,
         parts: &[PickRows<'_, Self>],
+        sum: Sum<'_, Self>,
         out: &mut Buffer,
     ) -> Result<()> {
+        if !matches!(sum, Sum::Weighted) {
+            return Err(Error::Unsupported("combines that add outputs as they are"));
+        }
         combine(self, batch, activations, route, parts, None, out)
     }
 }
@@ -353,8 +358,12 @@ impl MoeCombinePlaced for Backend {
         parts: &[PickRows<'_, Self>],
         picks: &[PickId],
         landed: &Landed<Self, H>,
+        sum: Sum<'_, Self>,
         out: &mut Buffer,
     ) -> Result<()> {
+        if !matches!(sum, Sum::Weighted) {
+            return Err(Error::Unsupported("combines that add outputs as they are"));
+        }
         check_landed(activations, picks, landed)?;
         let placed = InArena {
             picks,
@@ -473,6 +482,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeBlock<Swiglu, Q> for Backend {
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
+        params.arithmetic.check_default()?;
         batch.atomically(|batch| {
             let activations = params.activations();
             experts_then_combine(
@@ -480,7 +490,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeBlock<Swiglu, Q> for Backend {
                 batch,
                 &activations,
                 x,
-                route,
+                (route, Sum::Weighted),
                 experts,
                 out,
                 |batch, experts, rows| {
@@ -511,7 +521,8 @@ mod tests {
         Backend as _, Batch as _, CombineOrder, Completion as _, DenseLayout, Error, ExpertKey,
         Layout, PickId, Queue as _, RecordLayout, RouteRow, Slot, TensorView,
     };
-    use rheon_layers_moe::{Normalize, Swiglu, swiglu_shapes};
+    use rheon_layers_ffn::SwigluArithmetic;
+    use rheon_layers_moe::{Normalize, Sum, Swiglu, swiglu_shapes};
     #[cfg(feature = "quant-mlx")]
     use rheon_quant_mlx::{AffineLayout, AffineParams};
     use rheon_weights_safetensors::Safetensors;
@@ -629,6 +640,7 @@ mod tests {
             intermediate: 2,
             clamp: None,
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         }
     }
 
@@ -692,6 +704,7 @@ mod tests {
                 let rows = ExpertRows {
                     lease: Slot::lease(&slot).unwrap(),
                     picks: vec![PickId { row: 1, position }],
+                    weights: Vec::new(),
                 };
                 (slot, rows)
             })
@@ -761,6 +774,7 @@ mod tests {
             intermediate: 128,
             clamp: None,
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         };
         let quantized = AffineLayout::Quantized {
             params: AffineParams::new(4, 64).unwrap(),
@@ -886,6 +900,7 @@ mod tests {
                     &params(DType::F32).activations(),
                     &route,
                     &parts,
+                    Sum::Weighted,
                     &mut out,
                 )
                 .unwrap();

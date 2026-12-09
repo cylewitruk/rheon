@@ -332,6 +332,7 @@ mod macos {
             .map(|(position, ((_, rows), lease))| ExpertRows {
                 lease,
                 picks: rows.iter().map(|&row| PickId { row, position }).collect(),
+                weights: Vec::new(),
             })
             .collect())
     }
@@ -848,7 +849,7 @@ mod macos {
 
         use rheon::{
             DType, ExpertCatalog, TensorDesc, TensorSource, TensorView,
-            ffn::SwigluParams,
+            ffn::{SwigluArithmetic, SwigluParams},
             quant_mlx::{Affine, AffineParams, palette::Palette},
         };
         use serde_json::json;
@@ -999,6 +1000,7 @@ mod macos {
                 intermediate: 32,
                 clamp: None,
                 stacked: false,
+                arithmetic: SwigluArithmetic::DEFAULT,
             };
             let format = Affine {
                 default: Some(AffineParams::new(4, 32).unwrap()),

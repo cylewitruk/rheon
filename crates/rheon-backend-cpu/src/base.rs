@@ -10,7 +10,7 @@ use rheon_core::{
 use rheon_layers_base::{
     Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, DecideTokens,
     Elementwise, Embedding, ExactLinear, Linear, NormParams, Outcome, RmsNorm, RmsNormOnce,
-    RoundBlocks, Unary,
+    RoundBlocks, RowBlockMax, Unary, check_row_block_max,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -319,6 +319,14 @@ pub enum Op {
         addend: Buffer,
         out: Buffer,
     },
+    /// A product of rows of `t` with `f32` outputs, not rounded.
+    Wide {
+        t: Element,
+        arithmetic: WeightArithmetic,
+        matrix: Matrix,
+        x: Buffer,
+        out: Buffer,
+    },
     Embed {
         t: Element,
         matrix: Matrix,
@@ -368,6 +376,12 @@ pub enum Op {
         t: Element,
         params: NormParams,
         weight: Option<Buffer>,
+        x: Buffer,
+        out: Buffer,
+    },
+    RowBlockMax {
+        width: usize,
+        block: usize,
         x: Buffer,
         out: Buffer,
     },
@@ -456,6 +470,18 @@ impl Op {
                     .collect();
                 t.write(&out, &values)
             }
+            Self::Wide {
+                t,
+                arithmetic,
+                matrix,
+                x,
+                out,
+            } => {
+                let values: Vec<f32> = (t.read(&x).chunks_exact(matrix.cols))
+                    .flat_map(|x| matrix.sums(arithmetic, x))
+                    .collect();
+                Element::F32.write(&out, &values)
+            }
             Self::Embed {
                 t,
                 matrix,
@@ -515,6 +541,28 @@ impl Op {
                     })
                     .collect();
                 t.write(&out, &values)
+            }
+            Self::RowBlockMax {
+                width,
+                block,
+                x,
+                out,
+            } => {
+                let values: Vec<f32> = (x.to_f32s().chunks_exact(width))
+                    .flat_map(|row| {
+                        row.chunks(block).map(|values| {
+                            // NaN if any value isn't one; a missing value is -∞, which changes no maximum.
+                            values.iter().fold(f32::NEG_INFINITY, |top, &v| {
+                                if v.is_nan() || top.is_nan() {
+                                    f32::NAN
+                                } else {
+                                    top.max(v)
+                                }
+                            })
+                        })
+                    })
+                    .collect();
+                Element::F32.write(&out, &values)
             }
             Self::RoundBlocks {
                 t,
@@ -706,6 +754,18 @@ macro_rules! matrix_families {
             ) -> Result<()> {
                 plus(batch, dtype, arithmetic, matrix, [x, addend], out)
             }
+
+            fn matmul_wide(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                arithmetic: WeightArithmetic,
+                matrix: &Matrix,
+                x: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                wide(batch, dtype, arithmetic, matrix, x, out)
+            }
         }
 
         $(#[$cfg])*
@@ -777,6 +837,29 @@ matrix_families!(
     BlockFloat,
     |tensors| Matrix::blocks(tensors)
 );
+
+/// Encodes `out = x · matrixᵀ`, `x` of type `dtype`, `out` `f32`, not rounded.
+fn wide(
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    matrix: &Matrix,
+    x: &Buffer,
+    out: &mut Buffer,
+) -> Result<()> {
+    let t = Element::new(dtype)?;
+    let rows = t.rows(x, matrix.cols)?;
+    TensorDesc::new(DType::F32, [rows, matrix.rows]).check_bytes(out.byte_len())?;
+    matrix.check_arithmetic(t, arithmetic)?;
+    batch.run(Command::Base(Op::Wide {
+        t,
+        arithmetic,
+        matrix: matrix.clone(),
+        x: x.alias(),
+        out: out.alias(),
+    }));
+    Ok(())
+}
 
 fn dense(tensors: &DenseMatrix<'_>) -> Result<Matrix> {
     Matrix::dense(tensors.view().to_f32s()?, tensors.shape())
@@ -1301,6 +1384,26 @@ pub fn same_size(t: Element, buffers: &[&Buffer]) -> Result<()> {
             "{len} and {} bytes",
             other.byte_len()
         ))),
+    }
+}
+
+impl RowBlockMax for Backend {
+    fn row_block_max(
+        &self,
+        batch: &mut Batch,
+        width: usize,
+        block: usize,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_row_block_max::<Self>(width, block, x, out)?;
+        batch.run(Command::Base(Op::RowBlockMax {
+            width,
+            block,
+            x: x.alias(),
+            out: out.alias(),
+        }));
+        Ok(())
     }
 }
 

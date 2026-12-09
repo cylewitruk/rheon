@@ -9,8 +9,8 @@ use rheon_core::{
     TensorView, WeightArithmetic, ir::StepShape,
 };
 use rheon_layers_attn::{
-    AttendParams, CacheRows, PickBlocks as _, PoolKeys as _, PooledIndex, PooledRows, Rotate as _,
-    RotateParams, Softmax, Span, UNPICKED,
+    AttendParams, CacheRows, Channels, Pairs, PickBlocks as _, PoolKeys as _, PooledIndex,
+    PooledRows, Rotate as _, RotateParams, Softmax, Span, UNPICKED,
 };
 use rheon_layers_base::{Loader, NoTerm, NormParams, Product, RmsNormOnce as _};
 use rheon_mixers::{
@@ -326,6 +326,8 @@ fn the_index_picks_what_the_authors_index_picks() {
                 dim: i.dim,
                 rotated: INDEX.rotated,
                 stride,
+                channels: Channels::First,
+                pairs: Pairs::Halves,
             };
             let spans = [Span { start, rows }];
             b.rotate(batch, &sizes, &index.frequencies, &spans, &normed, &mut out)

@@ -1,7 +1,7 @@
 //! The hash of n-gram embeddings, as the authors derive it from the settings.
 
 use rheon_core::{Error, Result};
-use rheon_layers_embed::NGramHash;
+use rheon_layers_embed::{NGramHash, prime_sizes};
 
 use crate::config::NGramSettings;
 
@@ -13,24 +13,6 @@ fn splitmix64(value: u64) -> u64 {
     v = (v ^ (v >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     v = (v ^ (v >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     v ^ (v >> 31)
-}
-
-/// Whether `v` is prime.
-fn prime(v: u64) -> bool {
-    if v < 2 {
-        return false;
-    }
-    if v.is_multiple_of(2) {
-        return v == 2;
-    }
-    let mut d = 3;
-    while d * d <= v {
-        if v.is_multiple_of(d) {
-            return false;
-        }
-        d += 2;
-    }
-    true
 }
 
 /// The hash of n-gram layer `at` (its place among them) of `settings`, of a vocabulary of `vocab` tokens; and the rows of its tables'
@@ -66,22 +48,7 @@ pub fn hash(settings: &NGramSettings, vocab: usize, at: usize) -> Result<(NGramH
         .map(|i| 2 * (splitmix64(base.wrapping_add(GAMMA.wrapping_mul(i))) % half) + 1)
         .collect();
     // Sizes: the primes from the base on, numbered over all layers' tables; this layer's are the `tables` after `at · tables`.
-    let mut sizes = Vec::new();
-    sizes
-        .try_reserve_exact(tables)
-        .map_err(|e| Error::InvalidConfig(format!("{tables} tables: {e}")))?;
-    let (mut candidate, mut seen) = (s.base, 0);
-    while sizes.len() < tables {
-        if prime(candidate) {
-            if seen >= first {
-                sizes.push(candidate);
-            }
-            seen += 1;
-        }
-        candidate = candidate
-            .checked_add(1)
-            .ok_or_else(|| Error::InvalidConfig(format!("primes after {}", s.base)))?;
-    }
+    let sizes = prime_sizes(s.base, first, tables)?;
     let too_many = || Error::InvalidConfig(format!("tables of {s:?}"));
     let mut offsets = Vec::with_capacity(tables);
     let mut total: u64 = 0;
@@ -100,7 +67,8 @@ pub fn hash(settings: &NGramSettings, vocab: usize, at: usize) -> Result<(NGramH
         multipliers,
         sizes,
         offsets,
-        end: s.end,
+        fill: s.end,
+        stop: Some(s.end),
     };
     hash.check()?;
     Ok((hash, rows))

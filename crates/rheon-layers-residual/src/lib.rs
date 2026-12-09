@@ -104,6 +104,8 @@ impl ResidualKind for Plain {
 /// - *Input.* `T(Σ pre[s] · stream[s])`, then the sublayer's RMSNorm.
 /// - *Write-back.* `T(T(T(post[s]) · output) + T(Σ_t T(comb[t][s]) · stream[t]))`, all from the old streams.
 /// - *Merge.* `T(Σ stream[s] · (1/S))`, summed in stream order, then the selected RMSNorm.
+///
+/// Those are the defaults; [`HyperArithmetic`] names the other choices of each.
 #[derive(Clone, Copy, Debug)]
 pub struct HyperConnections;
 
@@ -122,6 +124,63 @@ pub struct HyperParams {
     pub mix_eps: f32,
     /// Rounds of balancing.
     pub rounds: usize,
+    /// Where it reads what, and rounds.
+    pub arithmetic: HyperArithmetic,
+}
+
+/// The choices of a [`HyperConnections`] residual's arithmetic, each by default as its type's documentation says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HyperArithmetic {
+    /// The `pre` that a sublayer's input mixes the streams by.
+    pub pre: PreFrom,
+    /// What the mixes are projected from.
+    pub mixes: MixesFrom,
+    /// Where the sublayers' and the last norms round.
+    pub norm: NormRounding,
+    /// How the write-back rounds.
+    pub write_back: WriteBack,
+    /// How the streams join into the rows the head reads.
+    pub merge: Merge,
+}
+
+/// The `pre` that a sublayer's input mixes the streams by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PreFrom {
+    /// Its own.
+    #[default]
+    Own,
+    /// The previous sublayer's, which its [`Mix`] carries ([`HyperArithmetic::carries_pre`]); the first sublayer's is `[1, 0, …, 0]`.
+    Previous,
+}
+
+/// What a sublayer's mixes are projected from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MixesFrom {
+    /// The streams RMS-normalized without weights.
+    #[default]
+    Normed,
+    /// The streams as they are, each mix then times their inverse RMS.
+    Raw,
+}
+
+/// How a sublayer's write-back rounds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WriteBack {
+    /// `T(T(T(post[s]) · output) + T(Σ_t T(comb[t][s]) · stream[t]))`.
+    #[default]
+    Rounded,
+    /// `T(post[s] · output + Σ_t comb[t][s] · stream[t])`, the sum in stream order, all in `f32`.
+    Once,
+}
+
+/// How the streams join into the rows the head reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Merge {
+    /// `T(Σ stream[s] · (1/S))`.
+    #[default]
+    Mean,
+    /// `T(Σ pre[s] · stream[s])`, by the last sublayer's `pre`, which its [`Mix`] carries, in `f32`.
+    ByPre,
 }
 
 impl HyperParams {
@@ -326,12 +385,65 @@ pub fn check_exit<'a, B: Backend>(
     let Mix::Buffers(mix) = mix else {
         return Err(Error::Shape("a hyper-connection needs its mix".into()));
     };
-    let [post, comb] = &mix[..] else {
+    let (Some(post), Some(comb)) = (mix.first(), mix.get(1)) else {
         return Err(Error::Shape("a mix is its post and comb buffers".into()));
     };
     params.post(rows).check_bytes(post.byte_len())?;
     params.comb(rows).check_bytes(comb.byte_len())?;
     Ok((rows, [post, comb]))
+}
+
+impl Default for HyperArithmetic {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl HyperArithmetic {
+    /// Each choice's default.
+    pub const DEFAULT: Self = Self {
+        pre: PreFrom::Own,
+        mixes: MixesFrom::Normed,
+        norm: NormRounding::Twice,
+        write_back: WriteBack::Rounded,
+        merge: Merge::Mean,
+    };
+
+    /// Whether a sublayer's mix carries its `pre`, as a third buffer `[rows, S]` `f32`: for the next sublayer to read
+    /// ([`PreFrom::Previous`]), or the head ([`Merge::ByPre`]).
+    pub fn carries_pre(&self) -> bool {
+        self.pre == PreFrom::Previous || self.merge == Merge::ByPre
+    }
+
+    /// Fails unless it is the default, for a backend that computes no other.
+    pub fn check_default(&self) -> Result<()> {
+        if *self == Self::DEFAULT {
+            Ok(())
+        } else {
+            Err(Error::Unsupported(
+                "hyper-connections of other than the default arithmetic",
+            ))
+        }
+    }
+}
+
+/// The `pre` that `previous`, a [`HyperConnections`] sublayer's mix of `rows` rows, carries for the next ([`PreFrom::Previous`]), if
+/// it is given. Fails if it doesn't carry one.
+pub fn previous_pre<'a, B: Backend>(
+    params: &HyperParams,
+    rows: usize,
+    previous: Option<&'a Mix<B>>,
+) -> Result<Option<&'a B::Buffer>> {
+    let Some(previous) = previous else {
+        return Ok(None);
+    };
+    let pre = match previous {
+        Mix::Buffers(mix) => mix.get(2),
+        Mix::Unit => None,
+    };
+    let pre = pre.ok_or_else(|| Error::Shape("a previous mix without its pre".into()))?;
+    params.post(rows).check_bytes(pre.byte_len())?;
+    Ok(Some(pre))
 }
 
 /// Residuals of kind `K`.
@@ -345,13 +457,15 @@ pub trait Residual<K: ResidualKind>: Backend {
         streams: &mut Self::Buffer,
     ) -> Result<()>;
 
-    /// Encodes a sublayer's normalized input, and returns its mix.
+    /// Encodes a sublayer's normalized input, and returns its mix. `previous` is the previous sublayer's mix, for a residual whose
+    /// sublayers read it; none for the first.
     fn enter(
         &self,
         batch: &mut Self::Batch,
         params: &K::Params,
         weights: &K::Weights<Self>,
         streams: &Self::Buffer,
+        previous: Option<&Mix<Self>>,
         input: &mut Self::Buffer,
     ) -> Result<Mix<Self>>;
 
@@ -382,17 +496,19 @@ pub trait Residual<K: ResidualKind>: Backend {
     ) -> Result<Mix<Self>> {
         batch.atomically(|batch| {
             self.exit(batch, params, streams, output, mix, next)?;
-            self.enter(batch, params, weights, next, input)
+            self.enter(batch, params, weights, next, Some(mix), input)
         })
     }
 
-    /// Encodes the rows that the head reads, joined from the streams by `last`, which the architecture selects.
+    /// Encodes the rows that the head reads, joined from the streams by `last`, which the architecture selects. `previous` is the
+    /// last sublayer's mix, for a residual that joins by it.
     fn merge(
         &self,
         batch: &mut Self::Batch,
         params: &K::Params,
         last: &K::Last<Self>,
         streams: &Self::Buffer,
+        previous: Option<&Mix<Self>>,
         out: &mut Self::Buffer,
     ) -> Result<()>;
 }

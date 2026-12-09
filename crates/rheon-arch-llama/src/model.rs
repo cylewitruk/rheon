@@ -10,7 +10,7 @@ use rheon_decoder::{
 };
 use rheon_layers_attn::{Attend, AttendParams, Rotate, sources::All};
 use rheon_layers_base::{BiasedLinear, CopyRows, Embedding, Linear, Loader, load::check_matrix};
-use rheon_layers_ffn::{FeedForward, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights};
 use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
 use rheon_mixers::{Attention, AttentionParams, AttentionWeights, Grouped, GroupedWeights, Mixer};
 
@@ -126,6 +126,7 @@ where
             TableParams {
                 dtype,
                 vocab: c.vocab,
+                logits: None,
             },
             ends,
         ),
@@ -262,6 +263,7 @@ fn feed<B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
         intermediate: c.intermediate,
         clamp: None,
         stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
     };
     let weights = if c.feed_bias {
         GatedWeights::Biased(weights)

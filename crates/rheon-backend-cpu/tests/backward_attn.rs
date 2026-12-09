@@ -6,8 +6,8 @@ use common::{bits, buffer, empty, f32s, near, numerical, read, run, values, with
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{CacheRows, DType, TensorDesc};
 use rheon_layers_attn::{
-    Attend, AttendBack, AttendGradients, AttendParams, Combining, KeyedGradients, KeyedRows,
-    Rotate as _, RotateBack as _, RotateParams, ScoreStep, Sources, Span,
+    Attend, AttendBack, AttendGradients, AttendParams, Channels, Combining, KeyedGradients,
+    KeyedRows, Pairs, Rotate as _, RotateBack as _, RotateParams, ScoreStep, Sources, Span,
     sources::{All, Window},
 };
 use rheon_layers_base::{Contribution, Unary};
@@ -33,6 +33,8 @@ fn rotation() -> (RotateParams, Vec<Span>) {
         dim: 8,
         rotated: 6,
         stride: 1,
+        channels: Channels::First,
+        pairs: Pairs::Halves,
     };
     (params, vec![Span { start: 5, rows: 3 }])
 }

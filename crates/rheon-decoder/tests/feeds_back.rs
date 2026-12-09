@@ -16,7 +16,7 @@ use rheon_decoder::{Feed, FeedBack, Gated, GatedWeights};
 use rheon_layers_base::{
     AddAt, Contribution, LowRank, LowRankGradient, LowRankRecord, Product, TermBack, TermSlot,
 };
-use rheon_layers_ffn::{FeedForwardBack, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{FeedForwardBack, SwigluArithmetic, SwigluParams, SwigluWeights};
 
 /// A layer's terms' gradients in progress.
 type Grads = SwigluWeights<TermSlot<<LowRank as TermBack<Backend>>::Grads>>;
@@ -98,6 +98,7 @@ impl Layer {
                 intermediate: shape.inner,
                 clamp: None,
                 stacked: false,
+                arithmetic: SwigluArithmetic::DEFAULT,
             },
             weights,
             records: [record(0), record(1), record(2)],

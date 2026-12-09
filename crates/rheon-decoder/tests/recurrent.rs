@@ -189,6 +189,7 @@ fn toy(layers: u16) -> Toy {
             TableParams {
                 dtype: T,
                 vocab: VOCAB,
+                logits: None,
             },
             TableWeights {
                 head: Arc::clone(&embedding),

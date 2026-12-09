@@ -11,7 +11,7 @@ use rheon_core::{
     WeightArithmetic,
 };
 use rheon_experts::{Keep, MemoryReader, OnDemand, Resident};
-use rheon_layers_ffn::SwigluParams;
+use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
 use rheon_layers_moe::{
     ExpertRows, MoeBlock, MoeEarly, MoeRouted, Normalize, RouterParams, Swiglu, request,
     swiglu_shapes,
@@ -27,6 +27,7 @@ const fn params(dtype: DType) -> SwigluParams {
         intermediate: 3,
         clamp: Some(2.0),
         stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
     }
 }
 
@@ -558,4 +559,39 @@ fn kept_experts_leave_the_room_that_is_needed() {
     let store = OnDemand::new(Arc::new(Backend::new()), 5, reader(DType::F32)).unwrap();
     drop(store.request(3, &[0], Priority::Demand).unwrap());
     assert!(store.kept(3, 0).unwrap().is_empty());
+}
+
+/// The rest's outputs are weighed as they are combined: experts that weigh their own picks are refused there.
+#[test]
+fn the_rest_of_experts_that_weigh_their_own_picks_is_refused() {
+    let backend = Backend::new();
+    let (dtype, order) = (DType::F32, CombineOrder::ExpertId);
+    let all = resident(backend, dtype, &ALL);
+    let rest = request(&all, 3, &Picks::all(&on_host(order)), Priority::Demand).unwrap();
+    let params = SwigluParams {
+        arithmetic: SwigluArithmetic {
+            rounding: SwigluRounding::Once,
+            weight: PickWeight::Activation,
+        },
+        ..params(dtype)
+    };
+    let rows = ROUTE.len();
+    let x = upload(backend, dtype, rows, &bytes(dtype, made(rows * 4, 9)));
+    let outputs = backend.alloc(&x_desc(dtype, rows * TOP)).unwrap();
+    let mut out = backend.alloc(&x_desc(dtype, rows)).unwrap();
+    let queue = backend.new_queue().unwrap();
+    let mut batch = queue.batch();
+    let rest = MoeEarly::<Swiglu, Dense>::moe_rest(
+        &backend,
+        &mut batch,
+        &params,
+        &layout(dtype),
+        &RecordArithmetic::default(),
+        &x,
+        &on_host(order),
+        &outputs,
+        rest,
+        &mut out,
+    );
+    assert_matches!(rest, Err(Error::Unsupported(_)));
 }

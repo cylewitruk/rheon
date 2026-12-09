@@ -153,6 +153,12 @@ pub trait Expert: 'static {
 
     /// The rows it reads and makes.
     fn activations(params: &Self::Params) -> Activations;
+
+    /// Whether its experts apply each pick's weight themselves, so that their outputs are added as they are. By default not.
+    fn weighs(params: &Self::Params) -> bool {
+        let _ = params;
+        false
+    }
 }
 
 /// Everything that goes with a model's experts wherever they go: into the catalog, to what runs them, and to the hosts that run

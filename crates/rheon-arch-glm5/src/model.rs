@@ -1604,6 +1604,7 @@ where
                     &hyper,
                     weights,
                     streams,
+                    None,
                     &mut entered,
                 )?;
                 cx.values.bind(output(0), Bound::Buffer(entered))?;
@@ -1652,6 +1653,7 @@ where
                     &hyper,
                     &self.norm,
                     streams,
+                    None,
                     &mut merged,
                 )?;
                 cx.values.bind(output(0), Bound::Buffer(merged))
@@ -1933,7 +1935,8 @@ where
             Block::ResidualEnter { .. } => {
                 let mut input = b.alloc_unset(&desc(rows))?;
                 let weights = &draft.layer.residuals[0];
-                let mix = Residual::<Plain>::enter(b, cx.batch, &params, weights, x, &mut input)?;
+                let mix =
+                    Residual::<Plain>::enter(b, cx.batch, &params, weights, x, None, &mut input)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(input))?;
                 cx.values.bind(stage.outputs[1], Bound::Mix(mix))
             }
@@ -1955,7 +1958,7 @@ where
                     let mix = cx.batch.atomically(|batch| {
                         let rows = [x, attended];
                         b.add_row_at(batch, c.dtype, c.hidden, rows, (*record, 3), &mut sum)?;
-                        Residual::<Plain>::enter(b, batch, &params, weights, &sum, &mut input)
+                        Residual::<Plain>::enter(b, batch, &params, weights, &sum, None, &mut input)
                     })?;
                     drop(held);
                     cx.values.bind(stage.outputs[0], Bound::Buffer(sum))?;
@@ -2010,7 +2013,7 @@ where
             }
             Block::ResidualMerge { .. } => {
                 let mut out = b.alloc_unset(&desc(rows))?;
-                Residual::<Plain>::merge(b, cx.batch, &params, &draft.out_norm, x, &mut out)?;
+                Residual::<Plain>::merge(b, cx.batch, &params, &draft.out_norm, x, None, &mut out)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(out))
             }
             _ => Err(Error::Unsupported(stage.block.name())),

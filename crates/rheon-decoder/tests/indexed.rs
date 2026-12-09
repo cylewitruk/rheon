@@ -177,6 +177,7 @@ fn toy_with(layers: u16, index: PooledIndex, state: &PooledParams) -> Result<Toy
             TableParams {
                 dtype: T,
                 vocab: VOCAB,
+                logits: None,
             },
             TableWeights {
                 head: Arc::clone(&embedding),

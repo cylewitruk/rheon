@@ -217,6 +217,7 @@ impl Residual<GatedStreams> for Backend {
         params: &GatedParams,
         weights: &GatedWeights<Self>,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         input: &mut Buffer,
     ) -> Result<Mix<Self>> {
         let rows = check_gated(params, weights, true, streams, input)?;
@@ -267,6 +268,7 @@ impl Residual<GatedStreams> for Backend {
         params: &GatedParams,
         last: &GatedWeights<Self>,
         streams: &Buffer,
+        _: Option<&Mix<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
         let rows = check_gated(params, last, false, streams, out)?;

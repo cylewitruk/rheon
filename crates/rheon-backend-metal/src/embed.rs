@@ -1,6 +1,6 @@
 //! Hashed n-gram ids, and gates of a value per stream.
 
-use rheon_core::{DType, Result, TensorDesc, backend::DeviceBuffer as _};
+use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers_base::KeptTensor;
 use rheon_layers_embed::{
     GateParams, NGramHash, NGramIds, StreamGate, check_ngram_ids, check_stream_gate,
@@ -26,9 +26,16 @@ impl NGramIds for Backend {
         hash: &NGramHash,
         tokens: &Buffer,
         sequences: &mut [KeptTensor<'_, Self>],
+        map: Option<&Buffer>,
         out: &mut Buffer,
     ) -> Result<()> {
-        check_ngram_ids::<Self>(hash, tokens, sequences, out)?;
+        check_ngram_ids::<Self>(hash, tokens, sequences, map, out)?;
+        // Its kernel fills with the token that stops a history, and maps nothing.
+        let Some(end) = hash.stop.filter(|&stop| stop == hash.fill && map.is_none()) else {
+            return Err(Error::Unsupported(
+                "n-gram ids that fill with other than their stop, or map their tokens",
+            ));
+        };
         let (context, ids) = (hash.n - 1, hash.ids());
         let mut first = 0;
         for state in &*sequences {
@@ -61,7 +68,7 @@ impl NGramIds for Backend {
                     .into_iter()
                     .enumerate()
                     .fold(arguments, |a, (i, v)| a.constant(6 + i, v.to_ne_bytes()))
-                    .constant(10, hash.end.to_ne_bytes());
+                    .constant(10, end.to_ne_bytes());
                 // SAFETY: the step's tokens and ids are the sequence's rows, its kept tokens `context` from its slot, and the hash is
                 // checked: its ids fit in 32 bits.
                 unsafe { base::launch(self, batch, &launch, arguments) }?;

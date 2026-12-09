@@ -14,7 +14,7 @@ use rheon_core::{
 };
 use rheon_layers_base::{AddAt, AddTerm as _, LowRank, NoTerm, Product, Term};
 use rheon_layers_ffn::{
-    FeedForward, SwigluActivation as _, SwigluParams, SwigluTerms, SwigluWeights,
+    FeedForward, SwigluActivation as _, SwigluArithmetic, SwigluParams, SwigluTerms, SwigluWeights,
 };
 
 fn fixture(name: &str) -> Vec<f32> {
@@ -263,6 +263,7 @@ fn swiglu(
         intermediate: inner,
         clamp: None,
         stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
     };
     let weights = SwigluWeights {
         gate: matrix(inner, hidden, &rounded(t, gate)),

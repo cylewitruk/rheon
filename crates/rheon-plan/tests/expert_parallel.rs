@@ -23,23 +23,24 @@ use rheon_core::{
     lower::{Arch, Lower, LowerCx},
 };
 use rheon_experts::{OnDemand, Reader, SourceReader};
-use rheon_layers_ffn::SwigluParams;
+use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
 use rheon_layers_moe::{
-    ExactExperts, MoeCombine as _, Own, PickRows, RunsExperts, Swiglu, pick_order, request,
+    ExactExperts, MoeCombine as _, Own, PickRows, RunsExperts, Sum, Swiglu, pick_order, request,
 };
 use rheon_plan::{Pass, Takes};
 
 const HIDDEN: usize = 4;
 const INTER: usize = 2;
 
-/// Parameters of each layer. The clamp is low enough that it changes the result.
-fn params() -> [SwigluParams; 2] {
+/// Parameters of each layer, of `arithmetic`. The clamp is low enough that it changes the result.
+fn params(arithmetic: SwigluArithmetic) -> [SwigluParams; 2] {
     [Some(0.5), None].map(|clamp| SwigluParams {
         dtype: DType::F32,
         hidden: HIDDEN,
         intermediate: INTER,
         clamp,
         stacked: false,
+        arithmetic,
     })
 }
 
@@ -134,8 +135,13 @@ trait OfSwigluShape: Experts<Kind: Expert<Params = SwigluParams>, Quant = Dense>
 
 impl<X: Experts<Kind: Expert<Params = SwigluParams>, Quant = Dense>> OfSwigluShape for X {}
 
-fn catalog_layer<X: OfSwigluShape>(catalog: &mut ExpertCatalog<X>, weights: &Weights, layer: u16) {
-    let params = params()[usize::from(layer)];
+fn catalog_layer<X: OfSwigluShape>(
+    catalog: &mut ExpertCatalog<X>,
+    weights: &Weights,
+    layer: u16,
+    arithmetic: SwigluArithmetic,
+) {
+    let params = params(arithmetic)[usize::from(layer)];
     let names: Vec<Vec<String>> = (0..8)
         .map(|e| {
             ["gate", "up", "down"]
@@ -150,7 +156,7 @@ fn store(ids: impl Iterator<Item = u16>) -> Store {
     let weights = Weights::new();
     let mut catalog = ExpertCatalog::default();
     for layer in 0..2 {
-        catalog_layer(&mut catalog, &weights, layer);
+        catalog_layer(&mut catalog, &weights, layer, SwigluArithmetic::DEFAULT);
     }
     let reader = Owned {
         reader: SourceReader::new(Arc::new(catalog), weights),
@@ -429,9 +435,11 @@ where
                         rows: v.buffer(remote_rows)?,
                     },
                 ];
-                let activations = X::Kind::activations(self.layer(*layer)?.params());
+                let params = self.layer(*layer)?.params();
+                let activations = X::Kind::activations(params);
                 let mut out = Backend.alloc(&activations.rows(route.rows.len()))?;
-                Backend.moe_combine(cx.batch, &activations, route, &parts, &mut out)?;
+                let sum = Sum::of::<X::Kind>(params);
+                Backend.moe_combine(cx.batch, &activations, route, &parts, sum, &mut out)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(out))?;
             }
             _ => unreachable!("owns only the blocks it inserts"),
@@ -449,7 +457,7 @@ fn model() -> Model {
     let weights = Weights::new();
     let mut catalog = ExpertCatalog::default();
     for layer in 0..2 {
-        catalog_layer(&mut catalog, &weights, layer);
+        catalog_layer(&mut catalog, &weights, layer, SwigluArithmetic::DEFAULT);
     }
     Model {
         catalog: Arc::new(catalog),
@@ -602,6 +610,7 @@ fn served_picks_follow_the_experts() {
         picks: [(0, 5), (1, 2), (2, 5)]
             .map(|(position, id)| (rheon_core::PickId { row: 0, position }, id))
             .into(),
+        weights: Vec::new(),
     };
     let rows = request(&experts, 0, &picks, Priority::Demand).unwrap();
     assert_eq!(pick_order(&rows), served(&picks));
@@ -658,6 +667,7 @@ mod quantized {
             intermediate: WIDE,
             clamp,
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         })
     }
 
@@ -811,41 +821,44 @@ mod mixed {
         Weights::stored(|_, expert| [DType::F32, DType::F32, DType::F16][usize::from(expert % 3)])
     }
 
-    fn catalog<X: OfSwigluShape>() -> Arc<ExpertCatalog<X>> {
+    fn catalog<X: OfSwigluShape>(arithmetic: SwigluArithmetic) -> Arc<ExpertCatalog<X>> {
         let mut catalog = ExpertCatalog::default();
         for layer in 0..2 {
-            catalog_layer(&mut catalog, &weights(), layer);
+            catalog_layer(&mut catalog, &weights(), layer, arithmetic);
         }
         Arc::new(catalog)
     }
 
-    fn store<X: OfSwigluShape>(ids: impl Iterator<Item = u16>) -> Store<X> {
+    fn store<X: OfSwigluShape>(
+        arithmetic: SwigluArithmetic,
+        ids: impl Iterator<Item = u16>,
+    ) -> Store<X> {
         let reader = Owned {
-            reader: SourceReader::new(catalog(), weights()),
+            reader: SourceReader::new(catalog(arithmetic), weights()),
             ids: ids.collect(),
         };
         OnDemand::new(Arc::new(Backend::new()), 16, reader).unwrap()
     }
 
-    fn model<X: OfSwigluShape>() -> Model<X> {
+    fn model<X: OfSwigluShape>(arithmetic: SwigluArithmetic) -> Model<X> {
         Model {
-            catalog: catalog(),
-            experts: store(0..8),
+            catalog: catalog(arithmetic),
+            experts: store(arithmetic, 0..8),
         }
     }
 
-    /// What one rank and two ranks make of the same rows.
-    fn on_one_and_two<X: OfSwigluShape>() -> [Vec<u32>; 2]
+    /// What one rank and two ranks make of the same rows, with experts of `arithmetic`.
+    fn on_one_and_two<X: OfSwigluShape>(arithmetic: SwigluArithmetic) -> [Vec<u32>; 2]
     where
         X::By: RunsExperts<Backend, X>,
     {
         let mut plan = decode_plan();
-        let model = model::<X>();
+        let model = model::<X>(arithmetic);
         let single = run(&plan, &(Arch(&model),), &super::X).unwrap();
         let pass = ExpertParallel::<X> {
             peer: 1,
-            local: store((0..8).filter(|e| e % 2 == 0)),
-            remote: store((0..8).filter(|e| e % 2 == 1)),
+            local: store(arithmetic, (0..8).filter(|e| e % 2 == 0)),
+            remote: store(arithmetic, (0..8).filter(|e| e % 2 == 1)),
         };
         pass.run(&mut plan).unwrap();
         let lowerer = rheon_plan::lowerer::<Backend, Model<X>, _>(&pass, &model);
@@ -855,12 +868,40 @@ mod mixed {
 
     #[test]
     fn two_ranks_give_what_one_does_and_what_the_kernels_do() {
-        let layouts = |layer| catalog::<Plain>().layer(layer).unwrap().layouts().len();
+        let layouts = |layer| {
+            let catalog = catalog::<Plain>(SwigluArithmetic::DEFAULT);
+            catalog.layer(layer).unwrap().layouts().len()
+        };
         assert_eq!([0, 1].map(layouts), [2, 2]);
-        let kernels = on_one_and_two::<Plain>();
+        let kernels = on_one_and_two::<Plain>(SwigluArithmetic::DEFAULT);
         assert_eq!(kernels[0], kernels[1]);
-        assert_eq!(on_one_and_two::<Stepped>(), kernels);
+        assert_eq!(
+            on_one_and_two::<Stepped>(SwigluArithmetic::DEFAULT),
+            kernels
+        );
     }
+
+    /// Experts that weigh their picks' activations, of unequal weights: the owning peer weighs each pick as the routing rank does.
+    #[test]
+    fn two_ranks_weigh_each_pick_as_one_does() {
+        let [single, split] = on_one_and_two::<Plain>(WEIGHING);
+        assert_eq!(single, split);
+        let plain = on_one_and_two::<Plain>(SwigluArithmetic::DEFAULT);
+        assert_ne!(single, plain[0]);
+    }
+
+    /// Steps round each to `T` and have no weight of a pick: they refuse such experts.
+    #[test]
+    fn steps_refuse_experts_that_weigh_their_picks() {
+        let model = model::<Stepped>(WEIGHING);
+        let run = run(&decode_plan(), &(Arch(&model),), &super::X);
+        assert_matches!(run, Err(Error::Unsupported(_)));
+    }
+
+    const WEIGHING: SwigluArithmetic = SwigluArithmetic {
+        rounding: SwigluRounding::Once,
+        weight: PickWeight::Activation,
+    };
 
     /// An expert that no crate of rheon has: `down · (relu(gate · x) + up · x)`.
     struct Foreign;
@@ -893,7 +934,8 @@ mod mixed {
     /// Each rank's store has only its own experts, so each runs the foreign kind on them.
     #[test]
     fn a_foreign_kind_stays_itself_on_both_ranks() {
-        let [single, split] = on_one_and_two::<Set<Foreign, Dense, ByParts>>();
+        let [single, split] =
+            on_one_and_two::<Set<Foreign, Dense, ByParts>>(SwigluArithmetic::DEFAULT);
         assert_eq!(single, split);
         // As its definition says.
         let product = |m: &[f32], x: &[f32]| -> Vec<f32> {

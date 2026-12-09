@@ -6,7 +6,7 @@ use rheon_core::{
 use rheon_layers_base::{Contribution, Keep, Linear, LinearBack, Term};
 use rheon_layers_ffn::{
     ExactFeedForward, FeedForward, FeedForwardBack, SwigluActivation, SwigluBack, SwigluParams,
-    SwigluTerms, SwigluWeights, swiglu_with,
+    SwigluRounding, SwigluTerms, SwigluWeights, swiglu_with,
 };
 
 use crate::{
@@ -21,6 +21,7 @@ use crate::{
 pub struct Op {
     t: Element,
     clamp: Option<f32>,
+    rounding: SwigluRounding,
     gate: Buffer,
     up: Buffer,
     out: Buffer,
@@ -32,7 +33,7 @@ impl Op {
         let values: Vec<f32> = gate
             .iter()
             .zip(&up)
-            .map(|(&gate, &up)| swiglu(self.t, gate, up, self.clamp))
+            .map(|(&gate, &up)| swiglu(self.t, gate, up, self.clamp, self.rounding, 1.0))
             .collect();
         self.t.write(&self.out, &values)
     }
@@ -42,6 +43,7 @@ impl Op {
 pub struct Back {
     t: Element,
     clamp: Option<f32>,
+    rounding: SwigluRounding,
     gate: Buffer,
     up: Buffer,
     dy: Buffer,
@@ -72,12 +74,12 @@ impl Back {
             } else {
                 0.0
             });
-            // The forward multiplies `up` by `T(silu(gate))`.
-            dup.push(if up_kept {
-                dy * self.t.round(silu(g))
-            } else {
-                0.0
-            });
+            // The forward multiplies `up` by `T(silu(gate))`, or `silu(gate)` rounding once.
+            let factor = match self.rounding {
+                SwigluRounding::Twice => self.t.round(silu(g)),
+                SwigluRounding::Once => silu(g),
+            };
+            dup.push(if up_kept { dy * factor } else { 0.0 });
         }
         self.dgate.put(dgate)?;
         self.dup.put(dup)
@@ -100,6 +102,7 @@ impl SwigluActivation for Backend {
         batch.run(Command::Ffn(Op {
             t,
             clamp: params.clamp,
+            rounding: params.arithmetic.rounding,
             gate: gate.alias(),
             up: up.alias(),
             out: out.alias(),
@@ -150,6 +153,7 @@ impl SwigluBack for Backend {
         batch.run(Command::FfnBack(Back {
             t,
             clamp: params.clamp,
+            rounding: params.arithmetic.rounding,
             gate: gate.alias(),
             up: up.alias(),
             dy: dy.alias(),

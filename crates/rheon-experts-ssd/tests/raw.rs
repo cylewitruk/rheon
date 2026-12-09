@@ -11,7 +11,7 @@ use rheon_core::{
 };
 use rheon_experts::{Reader as _, SourceReader};
 use rheon_experts_ssd::{DiskRows, Disks, Reading, Safetensors};
-use rheon_quant_fp::BlockFloat;
+use rheon_quant_fp::{BlockFloat, ScaledRows};
 use rheon_weights_safetensors::{Checkpoint, Laid, header};
 
 mod common;
@@ -247,4 +247,48 @@ fn an_empty_table_shard_has_rows_as_wide_as_its_type_makes_them() {
     };
     let rows = DiskRows::open(dir.path(), &["table.0".into(), "table.1".into()], reading).unwrap();
     assert_eq!((rows.rows(), rows.values()), (1, (DType::U8, 32)));
+}
+
+#[test]
+fn table_rows_of_values_and_scales_from_disk_are_the_references_decoded_rows() {
+    let dir = checkpoint("raw-scaled");
+    let resident = Checkpoint::read(dir.path()).unwrap();
+    let reading = Reading {
+        window: 4096,
+        threads: 2,
+        budget: 1 << 20,
+    };
+    let plane = |name: &str| {
+        DiskRows::open(
+            dir.path(),
+            slice::from_ref(&format!("layers.1.engram.embed.{name}")),
+            reading,
+        )
+        .unwrap()
+    };
+    let table = ScaledRows::new(plane("weight"), plane("scale")).unwrap();
+    assert_eq!((table.rows(), table.values()), (10, (DType::BF16, 256)));
+    let ids: Vec<u64> = (resident
+        .require("table.ids")
+        .unwrap()
+        .bytes()
+        .as_chunks::<4>()
+        .0
+        .iter())
+    .map(|&b| u64::from(u32::from_le_bytes(b)))
+    .collect();
+    let mut out = vec![0; ids.len() * 256 * 2];
+    table.gather(&ids).unwrap().finish(&mut out).unwrap();
+    let want: Vec<u8> = (resident
+        .require("decoded.table.rows")
+        .unwrap()
+        .to_f32s()
+        .unwrap()
+        .iter())
+    .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+    .collect();
+    assert_eq!(out, want);
+    // Planes of other rows aren't a table.
+    let other = DiskRows::open(dir.path(), &["layers.0.attn.wq_a.scale".into()], reading).unwrap();
+    assert!(ScaledRows::new(plane("weight"), other).is_err());
 }

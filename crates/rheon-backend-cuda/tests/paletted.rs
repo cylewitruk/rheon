@@ -10,7 +10,7 @@ use rheon_core::{
 };
 use rheon_experts::{MemoryReader, OnDemand, SourceReader};
 use rheon_layers_base::{BiasedLinear, Embedding, Linear};
-use rheon_layers_ffn::SwigluParams;
+use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
 use rheon_layers_moe::{MoeBlock, Own, Swiglu, request, swiglu_shapes};
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, palette::Palette};
 use values::{bytes, pattern};
@@ -310,6 +310,7 @@ fn records_on<B: Families>(backend: &Arc<B>) {
             intermediate: 64,
             clamp: Some(7.0),
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         };
         let mut arithmetics = vec![WeightArithmetic::Stored];
         if dtype == DType::BF16 {
@@ -398,6 +399,7 @@ fn mixed_block<B: Families>(
         intermediate: 64,
         clamp: Some(7.0),
         stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
     };
     let mut source = Source::default();
     let mut names = Vec::new();

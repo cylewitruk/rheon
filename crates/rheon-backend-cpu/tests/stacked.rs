@@ -16,7 +16,9 @@ use rheon_layers_base::{
     AddAt, Contribution, Keep, Linear, LowRank, LowRankProduct as _, LowRankRecord,
     LowRankStacked as _, Stacked, Term, TermBack, TermSlot, TermUse,
 };
-use rheon_layers_ffn::{FeedForward, FeedForwardBack, SwigluParams, SwigluTerms, SwigluWeights};
+use rheon_layers_ffn::{
+    FeedForward, FeedForwardBack, SwigluArithmetic, SwigluParams, SwigluTerms, SwigluWeights,
+};
 
 /// `A`s, their ranks unequal, of `inputs` values a row, and their `B`s of `outputs`.
 fn factors(inputs: usize, outputs: usize) -> Vec<LowRankRecord<Backend>> {
@@ -78,6 +80,7 @@ fn swiglu(t: DType, [hidden, inner]: [usize; 2]) -> (SwigluParams, SwigluWeights
         intermediate: inner,
         clamp: None,
         stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
     };
     let weight = |rows, cols, seed| {
         matrix(

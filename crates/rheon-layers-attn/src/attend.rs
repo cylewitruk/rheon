@@ -345,38 +345,63 @@ pub fn check_attend_back<S: Sources, B: Backend>(
 /// A place that a row of picks doesn't name: what follows its last pick. So the last place that a pick can name is `u32::MAX - 1`.
 pub const UNPICKED: u32 = u32::MAX;
 
+/// One source that a step's rows read by picks: each sequence's keys and values in it, and each row's picks there.
+#[derive(Debug)]
+pub struct PickedSource<'a, B: Backend> {
+    /// Each sequence's rows of the step, as every source has them, and its keys and values in this source.
+    pub sequences: &'a [KeyedRows<'a, B>],
+    /// Each row's picks, `width` of them, little-endian `u32`: ascending places of this source, from its first key through the row's
+    /// own place, then [`UNPICKED`] to the end of the row. Which places a row may see is for what makes the picks to say: such as
+    /// entries that stand for blocks of rows, of which a row sees those whose blocks it has passed. A read checks only that a pick
+    /// is held and not after the row.
+    pub picks: (&'a B::Buffer, usize),
+}
+
 /// Reading the rows that each row of a step picks, as an index on the device chose them.
 pub trait AttendPicked: Backend {
-    /// As [`Attend::attend`], where each row reads the places that its row of `picks` names, `width` of them, little-endian `u32`:
-    /// ascending places of its sequence, from its first key through its own place, then [`UNPICKED`] to the end of the row. A row of
-    /// picks that names another place fails the batch.
-    #[expect(clippy::too_many_arguments, reason = "the operands of a read")]
+    /// As [`Attend::attend`], where each row reads the places that its row of picks names in each of `sources`: those of the first
+    /// source, then the second's, and so on, in one softmax. A row that reads nothing gives zeros. A row of picks that names another
+    /// place fails the batch.
     fn attend_picked(
         &self,
         batch: &mut Self::Batch,
         params: &AttendParams,
         combining: &Combining<'_, Self>,
         queries: &Self::Buffer,
-        sequences: &[KeyedRows<'_, Self>],
-        picks: (&Self::Buffer, usize),
+        sources: &[PickedSource<'_, Self>],
         out: &mut Self::Buffer,
     ) -> Result<()>;
 }
 
-/// Checks the sizes of an [`AttendPicked::attend_picked`] call, before anything is encoded. Returns the number of rows.
+/// Checks the sizes of an [`AttendPicked::attend_picked`] call, before anything is encoded: at least one source, each of the same rows
+/// of the same sequences. Returns the number of rows.
 pub fn check_attend_picked<B: Backend>(
     params: &AttendParams,
     combining: &Combining<'_, B>,
     queries: &B::Buffer,
-    sequences: &[KeyedRows<'_, B>],
-    (picks, width): (&B::Buffer, usize),
+    sources: &[PickedSource<'_, B>],
     out: &B::Buffer,
 ) -> Result<usize> {
-    let (rows, _) = check_read(params, combining, queries, sequences)?;
-    TensorDesc::new(params.dtype, [rows, params.widths()?.read]).check_bytes(out.byte_len())?;
-    if width == 0 {
-        return Err(Error::Shape("rows that pick nothing".into()));
+    let first = sources
+        .first()
+        .ok_or_else(|| Error::Shape("a read of no sources".into()))?;
+    let spans = |source: &PickedSource<'_, B>| -> Vec<(usize, usize)> {
+        source.sequences.iter().map(|s| (s.start, s.rows)).collect()
+    };
+    let mut rows = 0;
+    for source in sources {
+        if spans(source) != spans(first) {
+            return Err(Error::Shape(
+                "sources of a read with other rows of the step".into(),
+            ));
+        }
+        (rows, _) = check_read(params, combining, queries, source.sequences)?;
+        let (picks, width) = source.picks;
+        if width == 0 {
+            return Err(Error::Shape("rows that pick nothing".into()));
+        }
+        TensorDesc::new(DType::U32, [rows, width]).check_bytes(picks.byte_len())?;
     }
-    TensorDesc::new(DType::U32, [rows, width]).check_bytes(picks.byte_len())?;
+    TensorDesc::new(params.dtype, [rows, params.widths()?.read]).check_bytes(out.byte_len())?;
     Ok(rows)
 }

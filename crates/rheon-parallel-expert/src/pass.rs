@@ -22,7 +22,7 @@ use rheon_core::{
     },
     lower::{Lower, LowerCx},
 };
-use rheon_layers_moe::{MoeCombine, PickRows, RunsExperts};
+use rheon_layers_moe::{MoeCombine, PickRows, RunsExperts, Sum};
 use rheon_plan::{Pass, Takes};
 use rheon_transport::{Lengths, Requests};
 
@@ -529,6 +529,7 @@ where
         cx: &mut LowerCx<'_, B, T>,
     ) -> Result<()> {
         let route = cx.values.route(stage.inputs[0])?;
+        route.validate()?;
         self.pass.guesses.picked(layer, route);
         let placement = &self.pass.placement;
         let peers = placement.peers(layer);
@@ -544,13 +545,19 @@ where
                     .iter()
                     .position(|&peer| peer == owner)
                     .map_or(0, |at| at + 1);
-                sets[part].push((PickId { row, position }, expert));
+                sets[part].push(((PickId { row, position }, expert), picked.weights[position]));
             }
         }
         let rows = route.rows.len();
-        for (mut picks, &out) in sets.into_iter().zip(&stage.outputs) {
-            picks.sort_by_key(|&(_, expert)| expert);
-            cx.values.bind(out, Bound::Picks(Picks { rows, picks }))?;
+        for (mut set, &out) in sets.into_iter().zip(&stage.outputs) {
+            set.sort_by_key(|&((_, expert), _)| expert);
+            let (picks, weights) = set.into_iter().unzip();
+            let picks = Picks {
+                rows,
+                picks,
+                weights,
+            };
+            cx.values.bind(out, Bound::Picks(picks))?;
         }
         Ok(())
     }
@@ -636,7 +643,7 @@ where
         }
         let mut rows = self.pass.backend.alloc_unset(&desc)?;
         // The route is on the host, so the rows it was made from are done.
-        let pack = |x: &[u8]| pack(layer, arithmetic, picks.rows, &picks.picks, x);
+        let pack = |x: &[u8]| pack(layer, arithmetic, picks, x);
         let asked = (self.pass.backend.read_with(cx.values.buffer(x)?, pack)?)
             .ok_or_else(|| Error::Shape("a request too large to send".into()))?;
         let (signal, completion) = self.pass.backend.host_completion()?;
@@ -693,7 +700,7 @@ where
         // The route is on the host, so the rows it was made from are done.
         let submitted = self.pass.backend.read_with(x, |x| {
             let pack = |into: &mut [u8]| {
-                pack_into(into, layer, arithmetic, picks.rows, &picks.picks, x)
+                pack_into(into, layer, arithmetic, picks, x)
                     .ok_or_else(|| Error::Shape("a request that doesn't fit its bytes".into()))
             };
             M::submit(link, u64::from(layer), lengths, pack, Some(until))
@@ -759,7 +766,8 @@ where
             .filter(|(picks, _)| !picks.is_empty())
             .map(|(picks, rows)| PickRows { picks, rows: *rows })
             .collect();
-        let activations = Y::Kind::activations(self.layer(layer)?.params());
+        let params = self.layer(layer)?.params();
+        let (activations, sum) = (Y::Kind::activations(params), Sum::of::<Y::Kind>(params));
         let mut out = self
             .pass
             .backend
@@ -782,13 +790,19 @@ where
                     &parts,
                     &picks,
                     &landed,
+                    sum,
                     &mut out,
                 )?;
             }
             None => {
-                self.pass
-                    .backend
-                    .moe_combine(cx.batch, &activations, route, &parts, &mut out)?;
+                self.pass.backend.moe_combine(
+                    cx.batch,
+                    &activations,
+                    route,
+                    &parts,
+                    sum,
+                    &mut out,
+                )?;
             }
         }
         cx.values.bind(stage.outputs[0], Bound::Buffer(out))

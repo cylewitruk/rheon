@@ -7,11 +7,51 @@
 use rheon_core::{Backend, DType, DeviceBuffer as _, Error, Result, TensorDesc};
 use rheon_layers_base::KeptTensor;
 
+/// The `count` primes from `base` on, after the first `skip` of them: the sizes of tables that each take the smallest primes from `base`
+/// on that no table before them took.
+pub fn prime_sizes(base: u64, skip: usize, count: usize) -> Result<Vec<u64>> {
+    let mut sizes = Vec::new();
+    sizes
+        .try_reserve_exact(count)
+        .map_err(|e| Error::InvalidConfig(format!("{count} tables: {e}")))?;
+    let (mut candidate, mut seen) = (base, 0);
+    while sizes.len() < count {
+        if prime(candidate) {
+            if seen >= skip {
+                sizes.push(candidate);
+            }
+            seen += 1;
+        }
+        candidate = candidate
+            .checked_add(1)
+            .ok_or_else(|| Error::InvalidConfig(format!("primes after {base}")))?;
+    }
+    Ok(sizes)
+}
+
+/// Whether `v` is prime.
+fn prime(v: u64) -> bool {
+    if v < 2 {
+        return false;
+    }
+    if v.is_multiple_of(2) {
+        return v == 2;
+    }
+    let mut d = 3;
+    while d <= v / d {
+        if v.is_multiple_of(d) {
+            return false;
+        }
+        d += 2;
+    }
+    true
+}
+
 /// How a row's last tokens hash to ids of rows of tables, a table an id.
 ///
 /// For each `m` of `2..=n`, a row's last `m` tokens, shifted by `s` of `0..m`, are mixed as `xor` over `s` of `token · multiplier[s]`,
-/// in `u64`; an id of table `j` of those of `m` is `mixed % sizes[j] + offsets[j]`. A shifted token is `end` where the shift reaches
-/// before the sequence's first row or over an `end` token; a row's own token is itself, `end` or not.
+/// in `u64`; an id of table `j` of those of `m` is `mixed % sizes[j] + offsets[j]`. A shifted token is `fill` where the shift reaches
+/// before the sequence's first row, or over a `stop` token if there is one; a row's own token is itself, `stop` or not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NGramHash {
     /// The longest n-gram, `n`, at least 2.
@@ -24,8 +64,10 @@ pub struct NGramHash {
     pub sizes: Vec<u64>,
     /// The first row of each table among all.
     pub offsets: Vec<u64>,
-    /// The token that ends a history.
-    pub end: u32,
+    /// What a token before the sequence, or past a `stop`, becomes.
+    pub fill: u32,
+    /// The token that blocks a history, if any.
+    pub stop: Option<u32>,
 }
 
 impl NGramHash {
@@ -37,13 +79,16 @@ impl NGramHash {
     /// Appends to `ids` those of the row at `at` of `history`, a sequence's tokens from its first that are known; ids that are checked
     /// to fit `u32`.
     pub fn row_ids(&self, history: &[u32], at: usize, ids: &mut Vec<u32>) {
-        // The row's token shifted by `s`: `end` past the first known token or over an end token.
+        // The row's token shifted by `s`: `fill` past the first known token or over a stop.
         let shifted = |s: usize| {
             let Some(from) = at.checked_sub(s) else {
-                return self.end;
+                return self.fill;
             };
-            if history[from..at].contains(&self.end) {
-                self.end
+            if self
+                .stop
+                .is_some_and(|stop| history[from..at].contains(&stop))
+            {
+                self.fill
             } else {
                 history[from]
             }
@@ -88,15 +133,17 @@ impl NGramHash {
 
 /// Ids of hashed n-grams.
 pub trait NGramIds: Backend {
-    /// Encodes each row's ids, as [`NGramHash`] says, `[rows, ids]` little-endian `u32`, of `tokens`, `u32`. A sequence's tokens before its
-    /// step are its kept ones, [`NGramHash::history`], the last before it last; those before its first row are none. Its last
-    /// tokens after its rows go in its `next`.
+    /// Encodes each row's ids, as [`NGramHash`] says, `[rows, ids]` little-endian `u32`, of `tokens`, `u32`, each first mapped through
+    /// `map` if given: a `u32` for each token id, which the tokens are hashed and kept as. A sequence's tokens before its step are its
+    /// kept ones, [`NGramHash::history`], the last before it last; those before its first row are none. Its last tokens after its rows
+    /// go in its `next`. A token past the map fails the batch.
     fn ngram_ids(
         &self,
         batch: &mut Self::Batch,
         hash: &NGramHash,
         tokens: &Self::Buffer,
         sequences: &mut [KeptTensor<'_, Self>],
+        map: Option<&Self::Buffer>,
         out: &mut Self::Buffer,
     ) -> Result<()>;
 }
@@ -106,9 +153,13 @@ pub fn check_ngram_ids<B: Backend>(
     hash: &NGramHash,
     tokens: &B::Buffer,
     sequences: &[KeptTensor<'_, B>],
+    map: Option<&B::Buffer>,
     out: &B::Buffer,
 ) -> Result<()> {
     hash.check()?;
+    if let Some(map) = map {
+        TensorDesc::count_rows(DType::U32, 1, map.byte_len())?;
+    }
     let rows = TensorDesc::count_rows(DType::U32, 1, tokens.byte_len())?;
     TensorDesc::new(DType::U32, [rows, hash.ids()]).check_bytes(out.byte_len())?;
     let bytes = hash.history().byte_len();
@@ -167,4 +218,17 @@ pub fn check_stream_gate<B: Backend>(
         TensorDesc::new(params.dtype, [rows, width]).check_bytes(buffer.byte_len())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prime_sizes;
+
+    #[test]
+    fn tables_take_the_primes_from_the_base_that_those_before_them_did_not() {
+        assert_eq!(prime_sizes(10, 0, 2).unwrap(), [11, 13]);
+        assert_eq!(prime_sizes(10, 2, 3).unwrap(), [17, 19, 23]);
+        assert_eq!(prime_sizes(2, 0, 1).unwrap(), [2]);
+        assert!(prime_sizes(u64::MAX - 1, 0, 1).is_err());
+    }
 }

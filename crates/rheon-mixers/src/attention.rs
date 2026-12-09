@@ -4,7 +4,9 @@ use rheon_core::{
     Backend, Batch as _, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc,
     ir::{Effect, StepShape},
 };
-use rheon_layers_attn::{AttendParams, Combine, Rotate, RotateParams, Softmax, Span, sources::All};
+use rheon_layers_attn::{
+    AttendParams, Channels, Combine, Pairs, Rotate, RotateParams, Softmax, Span, sources::All,
+};
 use rheon_layers_base::{NormParams, RmsNormOnce, SlotVisit, Term, within};
 use rheon_states::{Held, State};
 
@@ -435,6 +437,8 @@ pub fn rotate_params<B: Backend, R: Rotation<B>>(
         dim: p.key,
         rotated: R::rotated(rotation, p.key),
         stride: 1,
+        channels: Channels::First,
+        pairs: Pairs::Halves,
     }
 }
 

@@ -46,6 +46,12 @@ pub trait Ends<B: Backend, Q: QuantFormat>: 'static {
     /// Descriptor of the scores of `rows` rows.
     fn scores(params: &Self::Params, rows: usize) -> TensorDesc;
 
+    /// Fails if statistics can't be taken of its scores, such as scores wider than its rows. By default they can.
+    fn check_statistics(params: &Self::Params) -> Result<()> {
+        let _ = params;
+        Ok(())
+    }
+
     /// The bytes that `terms` hold beside the scores, in a call of [`score`](Self::score) over `shape`'s rows (`[rows, hidden]`).
     /// Fails if that is more than a number holds.
     fn scratch<T: Term<B>>(
@@ -157,6 +163,16 @@ pub struct TableParams {
     pub dtype: DType,
     /// Tokens in the vocabulary.
     pub vocab: usize,
+    /// The type of the head's scores: `f32`, a product of rows of the activation type with `f32` outputs
+    /// ([`Linear::matmul_wide`]); none, the activation type. No other type scores.
+    pub logits: Option<DType>,
+}
+
+impl TableParams {
+    /// The type of the head's scores.
+    pub fn logits(&self) -> DType {
+        self.logits.unwrap_or(self.dtype)
+    }
 }
 
 /// The matrices of a [`Table`], `[vocab, hidden]`. Tied ones are the same.
@@ -180,10 +196,11 @@ impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>, S: 'static> Ends<B, Q> for 
 
     fn check_terms<T: Term<B>>(
         backend: &B,
-        _: &TableParams,
+        params: &TableParams,
         weights: &Self::Weights,
         terms: &TermSlot<T::Record>,
     ) -> Result<()> {
+        check_logits(params, terms.is_some())?;
         check_slot::<B, Q, T>(backend, &weights.head, terms)
     }
 
@@ -199,7 +216,18 @@ impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>, S: 'static> Ends<B, Q> for 
     }
 
     fn scores(params: &TableParams, rows: usize) -> TensorDesc {
-        TensorDesc::new(params.dtype, [rows, params.vocab])
+        TensorDesc::new(params.logits(), [rows, params.vocab])
+    }
+
+    /// Not of scores wider than its rows: statistics read the rows as of the scores' type.
+    fn check_statistics(params: &TableParams) -> Result<()> {
+        if params.logits() == params.dtype {
+            Ok(())
+        } else {
+            Err(Error::Unsupported(
+                "statistics of a head whose scores are wider than its rows",
+            ))
+        }
     }
 
     fn scratch<T: Term<B>>(
@@ -227,8 +255,13 @@ impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>, S: 'static> Ends<B, Q> for 
         x: &B::Buffer,
         out: &mut B::Buffer,
     ) -> Result<()> {
-        let stored = (params.dtype, WeightArithmetic::Stored);
-        product_with::<B, Q, T>(backend, batch, stored, &weights.head, *head, x, out)
+        check_logits(params, head.is_some())?;
+        if params.logits() == params.dtype {
+            let stored = (params.dtype, WeightArithmetic::Stored);
+            return product_with::<B, Q, T>(backend, batch, stored, &weights.head, *head, x, out);
+        }
+        let stored = WeightArithmetic::Stored;
+        backend.matmul_wide(batch, params.dtype, stored, &weights.head, x, out)
     }
 
     fn picks(backend: &B, width: usize) -> bool {
@@ -264,5 +297,19 @@ impl<B: Embedding<Q>, Q: QuantFormat, P: Picking<B>, S: 'static> EndsSlots<B, Q>
         visit: &mut impl SlotVisit<R>,
     ) -> Result<()> {
         visit.slot(&["head"], terms)
+    }
+}
+
+/// Fails unless a table head of `params` scores in its rows' type, or in `f32` without a term (`termed`).
+fn check_logits(params: &TableParams, termed: bool) -> Result<()> {
+    match params.logits() {
+        logits if logits == params.dtype => Ok(()),
+        DType::F32 if termed => Err(Error::Unsupported(
+            "a term on a head whose scores are wider than its rows",
+        )),
+        DType::F32 => Ok(()),
+        _ => Err(Error::Unsupported(
+            "a head's scores of other than its rows' type or f32",
+        )),
     }
 }

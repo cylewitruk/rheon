@@ -16,8 +16,8 @@ use rheon_layers_base::{
     RmsNormOnceBack as _, Running, TokenStats as _, TokenStatsBack as _, Unary,
 };
 use rheon_layers_ffn::{
-    FeedForward, FeedForwardBack, SwigluActivation as _, SwigluBack as _, SwigluParams,
-    SwigluWeights,
+    FeedForward, FeedForwardBack, SwigluActivation as _, SwigluArithmetic, SwigluBack as _,
+    SwigluParams, SwigluWeights,
 };
 use rheon_layers_residual::{
     NormRounding, Plain, PlainParams, PlainWeights, Residual, ResidualBack as _,
@@ -183,6 +183,7 @@ fn swiglu_params(intermediate: usize, clamp: Option<f32>) -> SwigluParams {
         intermediate,
         clamp,
         stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
     }
 }
 
@@ -924,8 +925,16 @@ fn a_plain_residuals_steps_agree_with_autograd_and_numerical_gradients() {
                     let weights = PlainWeights::<Backend> {
                         norm: buffer(F32, &get("weight")),
                     };
-                    Residual::<Plain>::enter(b, batch, &params, &weights, &buffer(F32, x), out)
-                        .map(drop)
+                    Residual::<Plain>::enter(
+                        b,
+                        batch,
+                        &params,
+                        &weights,
+                        &buffer(F32, x),
+                        None,
+                        out,
+                    )
+                    .map(drop)
                 })
             };
             let want = numerical(&entered, &get("x"), &get("dy"), STEP);

@@ -2,9 +2,9 @@
 
 use rheon_core::{CombineOrder, DType, Error, Profile, Result};
 use rheon_layers_attn::{LatentParams, PooledIndex};
-use rheon_layers_ffn::SwigluParams;
+use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
 use rheon_layers_moe::{Normalize, RouterParams};
-use rheon_layers_residual::HyperParams;
+use rheon_layers_residual::{HyperArithmetic, HyperParams};
 use rheon_layers_ssm::DeltaParams;
 use serde::{Deserialize, Deserializer};
 
@@ -90,6 +90,7 @@ impl Config {
             norm_eps: self.norm_eps,
             mix_eps: self.mix_eps,
             rounds: self.rounds,
+            arithmetic: HyperArithmetic::DEFAULT,
         }
     }
 
@@ -101,6 +102,7 @@ impl Config {
             intermediate,
             clamp: self.clamp,
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         }
     }
 

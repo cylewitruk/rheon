@@ -29,6 +29,63 @@ pub struct SwigluParams {
     /// Whether gate and up are one product of both widths, as a reference may compute them. How a backend groups a product's
     /// terms may depend on it.
     pub stacked: bool,
+    /// Where its activation rounds, and where an expert's pick's weight applies.
+    pub arithmetic: SwigluArithmetic,
+}
+
+/// The choices of a SwiGLU's arithmetic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SwigluArithmetic {
+    /// Where the activation rounds.
+    pub rounding: SwigluRounding,
+    /// Where an expert's pick's weight applies.
+    pub weight: PickWeight,
+}
+
+impl SwigluArithmetic {
+    /// Each choice's default.
+    pub const DEFAULT: Self = Self {
+        rounding: SwigluRounding::Twice,
+        weight: PickWeight::Output,
+    };
+
+    /// Fails unless it is the default, for a backend that computes no other.
+    pub fn check_default(&self) -> Result<()> {
+        if *self == Self::DEFAULT {
+            Ok(())
+        } else {
+            Err(Error::Unsupported(
+                "a SwiGLU of other than the default arithmetic",
+            ))
+        }
+    }
+}
+
+impl Default for SwigluArithmetic {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Where a SwiGLU's activation rounds to `T`, after the clamp.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SwigluRounding {
+    /// `T(T(silu(gate)) × up)`.
+    #[default]
+    Twice,
+    /// `T(silu(gate) · up)`, in `f32`.
+    Once,
+}
+
+/// Where an expert's pick's weight applies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PickWeight {
+    /// On the expert's output, where the experts' outputs are combined.
+    #[default]
+    Output,
+    /// On the activation, in `f32`, before it rounds to the down product's input: `T(w · silu(gate) · up)`, or `T(w · T(silu(gate))
+    /// × up)` rounding twice. The combine then adds the outputs as they are.
+    Activation,
 }
 
 /// Limits are compared by their bits.
@@ -36,7 +93,14 @@ impl PartialEq for SwigluParams {
     fn eq(&self, other: &Self) -> bool {
         let sizes = |p: &Self| {
             let clamp = p.clamp.map(f32::to_bits);
-            (p.dtype, p.hidden, p.intermediate, clamp, p.stacked)
+            (
+                p.dtype,
+                p.hidden,
+                p.intermediate,
+                clamp,
+                p.stacked,
+                p.arithmetic,
+            )
         };
         sizes(self) == sizes(other)
     }
@@ -100,7 +164,8 @@ impl From<&RecordArithmetic> for SwigluWeights<WeightArithmetic> {
 
 /// The activation of a SwiGLU.
 pub trait SwigluActivation: Backend {
-    /// Encodes `out = T(T(silu(gate)) × up)` elementwise, after the clamp; SiLU is computed in `f32`.
+    /// Encodes `out` elementwise, after the clamp: `T(T(silu(gate)) × up)`, or `T(silu(gate) · up)` as its
+    /// [rounding](SwigluArithmetic::rounding) says; SiLU is computed in `f32`.
     fn swiglu(
         &self,
         batch: &mut Self::Batch,

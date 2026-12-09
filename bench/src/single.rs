@@ -309,6 +309,7 @@ mod metal {
                     p,
                     weights,
                     streams,
+                    None,
                     &mut input,
                 )
             })?;

@@ -6,8 +6,8 @@ use rheon_core::{
     Backend, CacheRows, DType, Error, QuantFormat, Result, TensorDesc, WeightArithmetic, ir::Effect,
 };
 use rheon_layers_attn::{
-    AttendParams, AttendPicked, Combining, PickBlocks, PoolKeys, PooledIndex, PooledRows, Rotate,
-    RotateParams, Span,
+    AttendParams, AttendPicked, Channels, Combining, Pairs, PickBlocks, PickedSource, PoolKeys,
+    PooledIndex, PooledRows, Rotate, RotateParams, Span,
 };
 use rheon_layers_base::{
     BiasedLinear, CopyRows, NormParams, Product, RmsNormOnce, SlotVisit, Term, TermSlot,
@@ -186,15 +186,12 @@ where
         index.keep(batch, &mut pooled, &raw, blocks.as_ref())?;
         let picks = index.pick(batch, &asked, &pooled)?;
         let keyed = K::keyed(&keyed)?;
-        cx.backend.attend_picked(
-            batch,
-            cx.params,
-            combining,
-            &queries,
-            &keyed,
-            (&picks, i.picks()),
-            out,
-        )?;
+        let sources = [PickedSource {
+            sequences: &keyed,
+            picks: (&picks, i.picks()),
+        }];
+        cx.backend
+            .attend_picked(batch, cx.params, combining, &queries, &sources, out)?;
         Ok(carried)
     }
 }
@@ -252,6 +249,8 @@ where
             dim: p.index.dim,
             rotated: p.rotated,
             stride,
+            channels: Channels::First,
+            pairs: Pairs::Halves,
         };
         let mut out = b.alloc_unset(&desc)?;
         let frequencies = &self.weights.frequencies;

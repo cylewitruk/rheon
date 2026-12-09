@@ -48,7 +48,7 @@ pub use experts::{
     ExpertKey, ExpertStore, Fill, Guesses, Lease, LeaseTag, Priority, Released, RequestScope, Slot,
     SlotStatus,
 };
-pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing};
+pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing, check_weights};
 pub use params::{ParamKey, ParamUse, ProductKey};
 pub use pins::{Landed, Pins};
 pub use quant::{

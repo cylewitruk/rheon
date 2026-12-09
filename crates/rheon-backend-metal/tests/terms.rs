@@ -14,7 +14,7 @@ use rheon_layers_base::{
     AddAt, AddTerm, BiasedLinear, Keep, Linear, LowRank, LowRankProduct, LowRankRecord, Product,
     TermUse,
 };
-use rheon_layers_ffn::{FeedForward, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights};
 
 use both::{Read, metal, output, upload, values};
 use rows::{bytes, floats, gpu::near};
@@ -169,6 +169,7 @@ fn layer(
         intermediate: inner,
         clamp: None,
         stacked,
+        arithmetic: SwigluArithmetic::DEFAULT,
     };
     let most = 1.0 / f32::from(u16::try_from(hidden.max(inner)).unwrap()).sqrt();
     let w = [

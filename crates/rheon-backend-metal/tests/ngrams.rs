@@ -71,7 +71,8 @@ fn hash() -> NGramHash {
         ],
         sizes,
         offsets,
-        end: 7,
+        fill: 7,
+        stop: Some(7),
     }
 }
 
@@ -135,7 +136,7 @@ fn ids<B: Read + NGramIds>(
                     every_row: p.every_row,
                 })
                 .collect();
-            backend.ngram_ids(batch, hash, &tokens_buffer, &mut sequences, out)
+            backend.ngram_ids(batch, hash, &tokens_buffer, &mut sequences, None, out)
         },
     )
     .unwrap();

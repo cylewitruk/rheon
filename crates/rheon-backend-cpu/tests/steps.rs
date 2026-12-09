@@ -18,9 +18,9 @@ use rheon_core::{
     Queue as _, Result, TensorDesc, WeightArithmetic,
 };
 use rheon_layers_attn::{
-    Attend, AttendParams, AttendPicked as _, CacheRows, Combine as _, Combining, Frequencies,
-    KeyedRows, Rotate as _, RotateParams, Scaling, ScoreStep, Sink, Softmax, Sources, Span,
-    UNPICKED, sources,
+    Attend, AttendParams, AttendPicked as _, CacheRows, Channels, Combine as _, Combining,
+    Frequencies, KeyedRows, Pairs, PickedSource, Rotate as _, RotateParams, Scaling, ScoreStep,
+    Sink, Softmax, Sources, Span, UNPICKED, sources,
 };
 use rheon_layers_base::{
     BiasedLinear, CopyRows as _, NormParams, RmsNorm as _, RmsNormOnce as _, Unary,
@@ -179,6 +179,8 @@ fn rotated(dtype: DType, frequencies: &Buffer, spans: &[Span], x: &Buffer) -> Re
         dim: DIM,
         rotated: DIM,
         stride: 1,
+        channels: Channels::First,
+        pairs: Pairs::Halves,
     };
     let mut out = Buffer::from_bytes(x.to_bytes());
     encoded(|b, batch| b.rotate(batch, &params, frequencies, spans, x, &mut out))?;
@@ -249,6 +251,8 @@ fn rotate_by(case: &Step, frequencies: &Buffer, spans: &[Span], stride: usize) -
         dim: DIM,
         rotated: DIM,
         stride,
+        channels: Channels::First,
+        pairs: Pairs::Halves,
     };
     let (x, mut out) = (case.buffer("x"), case.out());
     run(|b, batch| b.rotate(batch, &params, frequencies, spans, &x, &mut out));
@@ -346,15 +350,12 @@ fn attend_picked(
         first,
         cuts,
         |b, batch, p, sequence, queries, out| {
-            b.attend_picked(
-                batch,
-                p,
-                &softmax(),
-                queries,
-                &[sequence],
-                (&picks, width),
-                out,
-            )
+            let sequences = [sequence];
+            let sources = [PickedSource {
+                sequences: &sequences,
+                picks: (&picks, width),
+            }];
+            b.attend_picked(batch, p, &softmax(), queries, &sources, out)
         },
     )
 }
@@ -815,6 +816,8 @@ fn calls_whose_sizes_dont_fit_are_refused() {
         dim: 3,
         rotated: 3,
         stride: 1,
+        channels: Channels::First,
+        pairs: Pairs::Halves,
     };
     let mut out = empty(&TensorDesc::new(t, [1, 6]));
     let refused = encoded(|b, batch| {
@@ -1147,15 +1150,11 @@ fn picks_in_runs_apart_of_unlike_sequences_read_those_rows_alone() {
             [&buffers[0], &buffers[1]],
             out.unwrap().unwrap(),
             |b, batch, queries, sequences, out| {
-                b.attend_picked(
-                    batch,
-                    &SMALL,
-                    &combining,
-                    queries,
+                let sources = [PickedSource {
                     sequences,
-                    (&picks, 4),
-                    out,
-                )
+                    picks: (&picks, 4),
+                }];
+                b.attend_picked(batch, &SMALL, &combining, queries, &sources, out)
             },
         );
         sent.send(got).unwrap();

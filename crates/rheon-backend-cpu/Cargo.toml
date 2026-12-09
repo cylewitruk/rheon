@@ -90,6 +90,14 @@ name = "blocks"
 required-features = ["quant-fp"]
 
 [[test]]
+name = "deepseek"
+required-features = ["attn"]
+
+[[test]]
+name = "deepseek_values"
+required-features = ["embed", "moe", "residual"]
+
+[[test]]
 name = "affine"
 required-features = ["attn", "ffn", "moe", "quant-mlx", "ssm"]
 

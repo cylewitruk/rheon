@@ -91,6 +91,11 @@ impl Rotate for Backend {
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
         check_rotate::<Self>(params, frequencies, spans, x, out)?;
+        if !params.plain() {
+            return Err(Error::Unsupported(
+                "rotations other than of a head's first channels, paired by halves",
+            ));
+        }
         let places: Vec<u64> = spans
             .iter()
             .flat_map(|s| (s.start..s.start + s.rows).map(u64_of))

@@ -4,9 +4,10 @@ use std::ops::Range;
 
 use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers_attn::{
-    Attend, AttendBack, AttendGradients, AttendParams, AttendPicked, Combining, KeyedRows, Rotate,
-    RotateBack, RotateParams, ScoreStep, Sources, Span, UNPICKED, check_attend, check_attend_back,
-    check_attend_picked, check_rotate,
+    Attend, AttendBack, AttendGradients, AttendParams, AttendPicked, BlockOrder, Combining,
+    KeyedRows, PickBest, PickParams, PickedSource, PoolGated, PoolParams, Rotate, RotateBack,
+    RotateParams, ScoreStep, Sources, Span, UNPICKED, Unrotate, best_blocks, check_attend,
+    check_attend_back, check_attend_picked, check_pick_best, check_pool_gated, check_rotate,
 };
 use rheon_layers_base::{Contribution, Unary};
 
@@ -19,6 +20,7 @@ use crate::{
 };
 
 pub enum Op {
+    /// Turned by each angle, or by its opposite for a `sign` of `-1`.
     Rotate {
         t: Element,
         params: RotateParams,
@@ -26,6 +28,7 @@ pub enum Op {
         spans: Vec<Span>,
         x: Buffer,
         out: Buffer,
+        sign: f32,
     },
     RotateBack {
         params: RotateParams,
@@ -34,6 +37,22 @@ pub enum Op {
         dy: Buffer,
         dx: Out,
     },
+    PoolGated {
+        t: Element,
+        inputs: Element,
+        params: PoolParams,
+        values: Buffer,
+        gates: Buffer,
+        offset: Option<Buffer>,
+        out: Buffer,
+    },
+    PickBest {
+        params: PickParams,
+        scores: Buffer,
+        counts: Buffer,
+        mask: Option<Buffer>,
+        out: Buffer,
+    },
     Attend {
         t: Element,
         params: AttendParams,
@@ -41,8 +60,9 @@ pub enum Op {
         sink: Option<Buffer>,
         queries: Buffer,
         sequences: Vec<Keyed>,
-        /// What each row reads, if another op wrote it: `u32` places, so many a row; else each sequence's `reads`.
-        picks: Option<(Buffer, usize)>,
+        /// What each row reads, if another op wrote it: of each source, its sequences, and `u32` places of them, so many a row; else
+        /// each of `sequences`' `reads`.
+        picks: Vec<Picked>,
         out: Buffer,
         /// Where each row's and head's normalization goes, if anywhere.
         norms: Option<Buffer>,
@@ -57,6 +77,13 @@ pub enum Step {
 }
 
 /// One sequence's keys and values, and what each of its rows reads of them.
+/// One source that rows read by picks: its sequences, and each row's picks in them, `width` a row.
+pub struct Picked {
+    sequences: Vec<Keyed>,
+    picks: Buffer,
+    width: usize,
+}
+
 pub struct Keyed {
     start: usize,
     rows: usize,
@@ -80,8 +107,9 @@ impl Op {
                 spans,
                 x,
                 out,
+                sign,
             } => {
-                let values = turned(&params, &frequencies, &spans, &t.read(&x), 1.0);
+                let values = turned(&params, &frequencies, &spans, &t.read(&x), sign);
                 t.write(&out, &values)
             }
             Self::RotateBack {
@@ -115,14 +143,12 @@ impl Op {
                     params.key_heads * params.key,
                     params.key_heads * params.value,
                 );
-                // Owned, so that no lock is held while others are taken.
-                let picked = picks
-                    .as_ref()
-                    .map(|(buffer, width)| {
-                        let words = buffer.lock();
-                        let mut rows = words.chunks_exact(width * 4);
-                        sequences
-                            .iter()
+                // Owned, so that no lock is held while others are taken. Of each source, each sequence's rows' picks.
+                let picked = (picks.iter())
+                    .map(|source| {
+                        let words = source.picks.lock();
+                        let mut rows = words.chunks_exact(source.width * 4);
+                        (source.sequences.iter())
                             .map(|s| {
                                 let places = s.start..s.start + s.rows;
                                 // Places first: `zip` takes a row of picks before it finds the places ended.
@@ -132,11 +158,11 @@ impl Op {
                             })
                             .collect::<Result<Vec<_>>>()
                     })
-                    .transpose()?;
+                    .collect::<Result<Vec<_>>>()?;
                 let mut values = Vec::new();
                 let mut normalized = norms.is_some().then(Vec::new);
                 for (i, s) in sequences.iter().enumerate() {
-                    let Some(picked) = &picked else {
+                    if picked.is_empty() {
                         // Every key and value, once for all rows.
                         let keys = attn::read(t, &s.keys, widths.0);
                         let held = attn::read(t, &s.values, widths.1);
@@ -156,19 +182,23 @@ impl Op {
                             ));
                         }
                         continue;
-                    };
-                    // Only the keys and values that a row picks.
-                    for ((at, row), place) in picked[i].iter().zip(rows.by_ref()).zip(s.start..) {
-                        let keys = attn::read_rows(t, &s.keys, widths.0, at);
-                        let held = attn::read_rows(t, &s.values, widths.1, at);
-                        let places = at.iter().enumerate().map(|(i, &at)| (i, s.first + at));
+                    }
+                    // Only the keys and values that a row picks, of each source in order.
+                    for (r, (row, place)) in rows.by_ref().take(s.rows).zip(s.start..).enumerate() {
+                        let (mut keys, mut held, mut places) = (Vec::new(), Vec::new(), Vec::new());
+                        for (source, picked) in picks.iter().zip(&picked) {
+                            let (s, at) = (&source.sequences[i], &picked[i][r]);
+                            keys.extend(attn::read_rows(t, &s.keys, widths.0, at));
+                            held.extend(attn::read_rows(t, &s.values, widths.1, at));
+                            places.extend(at.iter().map(|&at| s.first + at));
+                        }
                         values.extend(attended(
                             t,
                             &params,
                             &combining,
                             row,
                             (&keys, &held, place),
-                            &places,
+                            &places.iter().copied().enumerate(),
                             normalized.as_mut(),
                         ));
                     }
@@ -180,6 +210,63 @@ impl Op {
                 t.write(&out, &values)
             }
             Self::AttendBack(back) => back.run(),
+            Self::PoolGated {
+                t,
+                inputs,
+                params,
+                values,
+                gates,
+                offset,
+                out,
+            } => {
+                let (values, gates) = (inputs.read(&values), inputs.read(&gates));
+                let offset =
+                    offset.map_or_else(|| vec![0.0; params.block * params.width], |o| o.to_f32s());
+                let block = params.block * params.width;
+                let pooled: Vec<f32> = (values.chunks_exact(block).zip(gates.chunks_exact(block)))
+                    .flat_map(|(v, g)| pooled(&params, v, g, &offset))
+                    .collect();
+                t.write(&out, &pooled)
+            }
+            Self::PickBest {
+                params,
+                scores,
+                counts,
+                mask,
+                out,
+            } => {
+                let (scores, counts) =
+                    (scores.to_f32s(), decode(&counts.lock(), u32::from_le_bytes));
+                let mask = mask.map(|mask| mask.to_bytes());
+                let (mut ranked, mut kept, mut words) = (Vec::new(), Vec::new(), Vec::new());
+                for (r, (row, &count)) in
+                    scores.chunks_exact(params.places).zip(&counts).enumerate()
+                {
+                    let count = (count as usize).min(params.places);
+                    let allowed = |place: &usize| {
+                        mask.as_ref()
+                            .is_none_or(|m| m[r * params.places + place] != 0)
+                    };
+                    let eligible: Vec<usize> = (0..count).filter(allowed).collect();
+                    best_blocks(
+                        eligible.len(),
+                        params.keep,
+                        BlockOrder::ByPlace,
+                        |i| row[eligible[i]],
+                        &mut ranked,
+                        &mut kept,
+                    );
+                    let picks = kept
+                        .iter()
+                        .map(|&i| u32::try_from(eligible[i]).unwrap_or(UNPICKED));
+                    let row: Vec<u32> = picks
+                        .chain(std::iter::repeat(UNPICKED))
+                        .take(params.keep)
+                        .collect();
+                    words.extend(row.iter().flat_map(|w| w.to_le_bytes()));
+                }
+                out.overwrite(&words)
+            }
         }
     }
 }
@@ -281,14 +368,18 @@ fn turned(
     values
         .chunks_exact(params.heads * params.dim)
         .zip(places)
-        .flat_map(|(row, place)| rotated(row, (params.dim, &frequencies), place, sign))
+        .flat_map(|(row, place)| rotated(row, (params, &frequencies), place, sign))
         .collect()
 }
 
-/// Each head of `row`, `dim` wide, with its first channels turned by `frequencies`, one per pair, at `place`; the opposite way for a
-/// `sign` of `-1`.
-fn rotated(row: &[f32], (dim, frequencies): (usize, &[f32]), place: usize, sign: f32) -> Vec<f32> {
-    let half = frequencies.len();
+/// Each head of `row` with the channels `params` turns turned by `frequencies`, one per pair, at `place`; the opposite way for a `sign` of
+/// `-1`.
+fn rotated(
+    row: &[f32],
+    (params, frequencies): (&RotateParams, &[f32]),
+    place: usize,
+    sign: f32,
+) -> Vec<f32> {
     let turns: Vec<(f32, f32)> = frequencies
         .iter()
         .map(|f| {
@@ -300,16 +391,36 @@ fn rotated(row: &[f32], (dim, frequencies): (usize, &[f32]), place: usize, sign:
             turn
         })
         .collect();
-    let mut out = Vec::with_capacity(row.len());
-    for head in row.chunks_exact(dim) {
-        let (turned, rest) = head.split_at(2 * half);
-        let (first, second) = turned.split_at(half);
-        let pairs = || first.iter().zip(second).zip(&turns);
-        out.extend(pairs().map(|((x, y), (sin, cos))| x * cos - y * sin));
-        out.extend(pairs().map(|((x, y), (sin, cos))| y * cos + x * sin));
-        out.extend_from_slice(rest);
+    let mut out = row.to_vec();
+    for (head, turned) in row
+        .chunks_exact(params.dim)
+        .zip(out.chunks_exact_mut(params.dim))
+    {
+        for (i, (sin, cos)) in turns.iter().enumerate() {
+            let (a, b) = params.pair(i);
+            let (x, y) = (head[a], head[b]);
+            turned[a] = x * cos - y * sin;
+            turned[b] = y * cos + x * sin;
+        }
     }
     out
+}
+
+/// A block's rows, `values` and `gates`, pooled: each channel weighted by a softmax over the block of its gates plus `offset`, as
+/// [`PoolGated`] says.
+fn pooled(params: &PoolParams, values: &[f32], gates: &[f32], offset: &[f32]) -> Vec<f32> {
+    let w = params.width;
+    (0..w)
+        .map(|c| {
+            let logits: Vec<f32> = (0..params.block)
+                .map(|j| gates[j * w + c] + offset[j * w + c])
+                .collect();
+            let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = logits.iter().map(|g| (g - top).exp()).collect();
+            let total: f32 = exps.iter().sum();
+            (exps.iter().enumerate()).fold(0.0, |sum, (j, e)| sum + e / total * values[j * w + c])
+        })
+        .collect()
 }
 
 /// `steps` and `sink`, with their values.
@@ -502,18 +613,45 @@ impl Rotate for Backend {
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        let t = Element::new(params.dtype)?;
-        check_rotate::<Self>(params, frequencies, spans, x, out)?;
-        batch.run(Command::Attend(Op::Rotate {
-            t,
-            params: *params,
-            frequencies: frequencies.alias(),
-            spans: spans.to_vec(),
-            x: x.alias(),
-            out: out.alias(),
-        }));
-        Ok(())
+        turn(batch, params, frequencies, spans, [x, out], 1.0)
     }
+}
+
+impl Unrotate for Backend {
+    fn unrotate(
+        &self,
+        batch: &mut Batch,
+        params: &RotateParams,
+        frequencies: &Buffer,
+        spans: &[Span],
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        turn(batch, params, frequencies, spans, [x, out], -1.0)
+    }
+}
+
+/// Encodes `x`'s rows turned into `out`, by each angle, or its opposite for a `sign` of `-1`.
+fn turn(
+    batch: &mut Batch,
+    params: &RotateParams,
+    frequencies: &Buffer,
+    spans: &[Span],
+    [x, out]: [&Buffer; 2],
+    sign: f32,
+) -> Result<()> {
+    let t = Element::new(params.dtype)?;
+    check_rotate::<Backend>(params, frequencies, spans, x, out)?;
+    batch.run(Command::Attend(Op::Rotate {
+        t,
+        params: *params,
+        frequencies: frequencies.alias(),
+        spans: spans.to_vec(),
+        x: x.alias(),
+        out: out.alias(),
+        sign,
+    }));
+    Ok(())
 }
 
 impl<S: Sources> Attend<S> for Backend {
@@ -537,7 +675,7 @@ impl<S: Sources> Attend<S> for Backend {
             sink: combining.sink.map(Buffer::alias),
             queries: queries.alias(),
             sequences: keyed(sequences, |rows| reads.by_ref().take(rows).collect()),
-            picks: None,
+            picks: Vec::new(),
             out: out.alias(),
             norms: None,
         }));
@@ -574,7 +712,7 @@ impl<S: Sources> AttendBack<S> for Backend {
             sink: combining.sink.map(Buffer::alias),
             queries: queries.alias(),
             sequences: keyed(sequences, |rows| reads.by_ref().take(rows).collect()),
-            picks: None,
+            picks: Vec::new(),
             out: out.alias(),
             norms: Some(norms.alias()),
         }));
@@ -657,20 +795,27 @@ impl AttendPicked for Backend {
         params: &AttendParams,
         combining: &Combining<'_, Self>,
         queries: &Buffer,
-        sequences: &[KeyedRows<'_, Self>],
-        (picks, width): (&Buffer, usize),
+        sources: &[PickedSource<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(params.dtype)?;
-        check_attend_picked(params, combining, queries, sequences, (picks, width), out)?;
+        check_attend_picked(params, combining, queries, sources, out)?;
+        let picks: Vec<Picked> = (sources.iter())
+            .map(|source| Picked {
+                sequences: keyed(source.sequences, |_| Vec::new()),
+                picks: source.picks.0.alias(),
+                width: source.picks.1,
+            })
+            .collect();
+        let first = sources.first().map_or(&[][..], |source| source.sequences);
         batch.run(Command::Attend(Op::Attend {
             t,
             params: *params,
             steps: steps(combining),
             sink: combining.sink.map(Buffer::alias),
             queries: queries.alias(),
-            sequences: keyed(sequences, |_| Vec::new()),
-            picks: Some((picks.alias(), width)),
+            sequences: keyed(first, |_| Vec::new()),
+            picks,
             out: out.alias(),
             norms: None,
         }));
@@ -727,6 +872,53 @@ fn row_picks(words: &[u8], place: usize, s: &Keyed) -> Result<Vec<usize>> {
         return Err(Error::Shape(format!("row {place} picks after its last")));
     }
     Ok(at)
+}
+
+impl PoolGated for Backend {
+    fn pool_gated(
+        &self,
+        batch: &mut Batch,
+        params: &PoolParams,
+        values: &Buffer,
+        gates: &Buffer,
+        offset: Option<&Buffer>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let (t, inputs) = (Element::new(params.dtype)?, Element::new(params.inputs)?);
+        check_pool_gated::<Self>(params, values, gates, offset, out)?;
+        batch.run(Command::Attend(Op::PoolGated {
+            t,
+            inputs,
+            params: *params,
+            values: values.alias(),
+            gates: gates.alias(),
+            offset: offset.map(Buffer::alias),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+}
+
+impl PickBest for Backend {
+    fn pick_best(
+        &self,
+        batch: &mut Batch,
+        params: &PickParams,
+        scores: &Buffer,
+        counts: &Buffer,
+        mask: Option<&Buffer>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_pick_best::<Self>(params, scores, counts, mask, out)?;
+        batch.run(Command::Attend(Op::PickBest {
+            params: *params,
+            scores: scores.alias(),
+            counts: counts.alias(),
+            mask: mask.map(Buffer::alias),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ use rheon_core::{
     WeightArithmetic,
 };
 use rheon_experts::{OnDemand, Reader, SourceReader};
-use rheon_layers_ffn::SwigluParams;
+use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
 use rheon_layers_moe::{
     MoeCombine, MoeRouter, Normalize, RouterParams, RunsExperts, Swiglu, request,
 };
@@ -199,6 +199,7 @@ where
             intermediate: sizes.inner,
             clamp: case.clamp,
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         };
         let stored = AffineParams::new(case.weights.bits, case.weights.group)?;
         let format = Affine {

@@ -4955,6 +4955,7 @@ fn guesses_give_way_to_what_is_needed() {
                 },
                 expert,
             )],
+            weights: Vec::new(),
         };
         let needed = rheon_parallel_expert::needed(&*store, &guesses, 2, &picks);
         assert_eq!(needed.unwrap().len(), 1, "expert {expert}");
