@@ -61,7 +61,7 @@ impl Case {
 
     fn matrix(&self, name: &str) -> Matrix {
         let view = self.view(name);
-        Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap()
+        Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap()
     }
 
     /// Little-endian integers of `N` bytes.

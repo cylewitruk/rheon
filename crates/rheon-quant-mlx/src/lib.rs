@@ -19,8 +19,9 @@ use std::{borrow::Cow, collections::BTreeMap, iter, ops::Range};
 use half::bf16;
 
 use rheon_core::{
-    DType, Dense, DenseLayout, DenseMatrix, Encoded, Encoding, Error, HostMatrix, Layout, PLAIN,
-    QuantFormat, Result, TensorDesc, TensorSource, TensorView, unknown_encoding,
+    DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Encoded, Encoding, Error, HostMatrix,
+    Layout, PLAIN, QuantFormat, Result, TensorDesc, TensorSource, TensorView, escaped,
+    unknown_encoding,
 };
 
 use crate::palette::Palette;
@@ -133,7 +134,7 @@ impl QuantFormat for Affine {
     type Tensors<'a> = AffineTensors<'a>;
 
     fn unquantized(matrix: DenseMatrix<'_>) -> AffineTensors<'_> {
-        AffineTensors::Dense(matrix)
+        AffineTensors::Dense(matrix.into())
     }
 
     fn part_names(layout: &AffineLayout, name: &str) -> Vec<String> {
@@ -183,11 +184,12 @@ impl QuantFormat for Affine {
 
     type Encoding = AffineEncoding;
 
-    /// [`PLAIN`], and [`palette::ENCODING`].
+    /// [`PLAIN`], [`palette::ENCODING`] and [`escaped::ENCODING`].
     fn encoding(name: &str) -> Result<AffineEncoding> {
         match name {
             PLAIN => Ok(AffineEncoding::Plain),
             palette::ENCODING => Ok(AffineEncoding::Paletted),
+            escaped::ENCODING => Ok(AffineEncoding::Escaped),
             _ => Err(unknown_encoding::<Self>(name)),
         }
     }
@@ -260,18 +262,27 @@ impl Layout for AffineLayout {
 
     /// Values, scales and biases are each by row; a palette is the whole matrix's.
     fn row_wise(&self) -> bool {
-        !matches!(self, Self::Paletted { .. })
+        match self {
+            Self::Paletted { .. } => false,
+            Self::Quantized { .. } => true,
+            Self::Dense(layout) => layout.row_wise(),
+        }
     }
 
     fn encoding(&self) -> Option<&'static str> {
-        matches!(self, Self::Paletted { .. }).then_some(palette::ENCODING)
+        match self {
+            Self::Paletted { .. } => Some(palette::ENCODING),
+            Self::Quantized { .. } => None,
+            Self::Dense(layout) => layout.encoding(),
+        }
     }
 
-    /// A paletted matrix decodes to a quantized one of the same parameters and scales.
+    /// A paletted matrix decodes to a quantized one of the same parameters and scales; an unquantized one as its layout does.
     fn decoded(&self) -> Option<Self> {
         match *self {
             Self::Paletted { params, scales, .. } => Some(Self::Quantized { params, scales }),
-            Self::Quantized { .. } | Self::Dense(_) => None,
+            Self::Quantized { .. } => None,
+            Self::Dense(layout) => layout.decoded().map(Self::Dense),
         }
     }
 }
@@ -283,6 +294,8 @@ pub enum AffineEncoding {
     Plain,
     /// Quantized matrices with palettes, as [`Paletting`]: [`palette::ENCODING`].
     Paletted,
+    /// Unquantized `bf16` matrices [escaped](rheon_core::escaped): [`escaped::ENCODING`].
+    Escaped,
 }
 
 impl Encoding<Affine> for AffineEncoding {
@@ -299,6 +312,13 @@ impl Encoding<Affine> for AffineEncoding {
         match self {
             Self::Plain => Ok(None),
             Self::Paletted => Paletting.encode(layout, shape, parts),
+            Self::Escaped => {
+                let AffineLayout::Dense(layout) = layout else {
+                    return Ok(None);
+                };
+                let escaped = rheon_core::escape(layout, shape, parts)?;
+                Ok(escaped.map(|(layout, parts)| (AffineLayout::Dense(layout), parts)))
+            }
         }
     }
 }
@@ -363,8 +383,8 @@ pub enum AffineTensors<'a> {
         /// The layout's parameters.
         params: AffineParams,
     },
-    /// Left unquantized.
-    Dense(DenseMatrix<'a>),
+    /// Left unquantized: plain or escaped.
+    Dense(DenseTensors<'a>),
 }
 
 impl<'a> AffineTensors<'a> {

@@ -221,3 +221,43 @@ fn rows_pack_as_the_reference_packs_them() {
         }
     }
 }
+
+/// Tensors in memory.
+struct Tensors(Vec<(String, rheon_core::TensorDesc, Vec<u8>)>);
+
+impl rheon_core::TensorSource for Tensors {
+    fn tensor(&self, name: &str) -> Option<rheon_core::TensorView<'_>> {
+        let (_, desc, bytes) = self.0.iter().find(|(n, ..)| n == name)?;
+        rheon_core::TensorView::new(desc.clone(), bytes).ok()
+    }
+}
+
+/// An escaped matrix is the dense format's, not this one's: it is refused when it's read.
+#[test]
+fn escaped_matrices_are_refused() {
+    use rheon_core::{DType, Dense, DenseLayout, Layout as _, escape};
+    let bytes: Vec<u8> = (0..128_u16)
+        .flat_map(|i| bf16::from_f32(f32::from(i)).to_le_bytes())
+        .collect();
+    let view =
+        rheon_core::TensorView::new(rheon_core::TensorDesc::new(DType::BF16, [1, 128]), &bytes)
+            .unwrap();
+    let (layout, parts) = escape(&DenseLayout::Plain(DType::BF16), [1, 128], &[view])
+        .unwrap()
+        .unwrap();
+    let names = Dense::part_names(&layout, "m");
+    let descs = layout.parts(1, 128).unwrap();
+    let tensors = Tensors(
+        names
+            .into_iter()
+            .zip(descs)
+            .zip(parts)
+            .map(|((n, d), b)| (n, d, b))
+            .collect(),
+    );
+    assert!(Dense.matrix(&tensors, "m").is_ok());
+    assert_matches!(
+        format(&fixture()).matrix(&tensors, "m"),
+        Err(Error::Unsupported(_))
+    );
+}

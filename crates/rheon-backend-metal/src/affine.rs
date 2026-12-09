@@ -1919,7 +1919,7 @@ mod tests {
                 let bytes = bf16(rows * cols, seed);
                 let view =
                     TensorView::new(TensorDesc::new(DType::BF16, [rows, cols]), &bytes).unwrap();
-                held(backend, &DenseMatrix::new(view).unwrap()).unwrap()
+                held(backend, &DenseMatrix::new(view).unwrap().into()).unwrap()
             };
             let (first, second) = (dense(1), dense(2));
             let quantized = Matrix::from(zeros(backend, [rows, cols]));

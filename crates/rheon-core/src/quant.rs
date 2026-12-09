@@ -2,7 +2,7 @@
 
 use std::{fmt, ops::Range};
 
-use crate::{DType, Error, Result, TensorDesc, TensorSource, TensorView};
+use crate::{DType, Error, Result, TensorDesc, TensorSource, TensorView, escaped};
 
 /// A weight quantization format. Op families are generic over it, so a backend opts into each format. A value of
 /// the type states how one checkpoint uses the format, e.g. which tensors it leaves unquantized.
@@ -116,54 +116,241 @@ pub trait HostMatrix: Sized {
     fn values(&self) -> Result<Vec<f32>>;
 }
 
-/// Unquantized weights, stored in the tensor's own dtype.
+/// Unquantized weights, stored in the tensor's own dtype, or `bf16` ones [escaped](crate::escaped).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Dense;
 
 impl QuantFormat for Dense {
     const NAME: &'static str = "dense";
     type Layout = DenseLayout;
-    type Tensors<'a> = DenseMatrix<'a>;
+    type Tensors<'a> = DenseTensors<'a>;
 
-    fn unquantized(matrix: DenseMatrix<'_>) -> DenseMatrix<'_> {
-        matrix
+    fn unquantized(matrix: DenseMatrix<'_>) -> DenseTensors<'_> {
+        DenseTensors::Plain(matrix)
     }
 
-    fn part_names(_: &DenseLayout, name: &str) -> Vec<String> {
-        vec![format!("{name}.weight")]
+    fn part_names(layout: &DenseLayout, name: &str) -> Vec<String> {
+        match layout {
+            DenseLayout::Plain(_) => vec![format!("{name}.weight")],
+            DenseLayout::Escaped { .. } => ESCAPED_PARTS
+                .iter()
+                .map(|part| format!("{name}.{part}"))
+                .collect(),
+        }
     }
 
-    fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<DenseMatrix<'a>> {
-        DenseMatrix::new(source.require(&format!("{name}.weight"))?)
+    /// Plain where `source` has its weight, else escaped.
+    fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<DenseTensors<'a>> {
+        if let Some(weight) = source.tensor(&format!("{name}.weight")) {
+            return Ok(DenseTensors::Plain(DenseMatrix::new(weight)?));
+        }
+        if source
+            .tensor(&format!("{name}.{}", ESCAPED_PARTS[0]))
+            .is_none()
+        {
+            return Err(Error::InvalidConfig(format!(
+                "no tensor named {name}.weight"
+            )));
+        }
+        let parts = ESCAPED_PARTS
+            .iter()
+            .map(|part| source.require(&format!("{name}.{part}")));
+        let parts: Vec<_> = parts.collect::<Result<_>>()?;
+        let parts: [TensorView<'a>; 6] = parts
+            .try_into()
+            .map_err(|_| Error::Shape(format!("{name}: an escaped matrix is six tensors")))?;
+        Ok(DenseTensors::Escaped(Box::new(EscapedMatrix::new(parts)?)))
     }
 
-    type Encoding = Unchanged;
+    type Encoding = DenseEncoding;
 
-    /// [`PLAIN`] alone: unquantized matrices have nothing else to encode.
-    fn encoding(name: &str) -> Result<Unchanged> {
-        if name == PLAIN {
-            Ok(Unchanged)
-        } else {
-            Err(unknown_encoding::<Self>(name))
+    /// [`PLAIN`], or [`escaped::ENCODING`].
+    fn encoding(name: &str) -> Result<DenseEncoding> {
+        match name {
+            PLAIN => Ok(DenseEncoding::Plain),
+            escaped::ENCODING => Ok(DenseEncoding::Escaped),
+            _ => Err(unknown_encoding::<Self>(name)),
         }
     }
 }
 
-/// An unquantized matrix, row-major, with elements of one type.
+/// The tensors of an escaped matrix, after its name, in order.
+const ESCAPED_PARTS: [&str; 6] = [
+    "fractions",
+    "codes",
+    "blocks",
+    "starts",
+    "escapes",
+    "exponents",
+];
+
+/// The encodings of unquantized matrices that copies name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DenseLayout(pub DType);
+pub enum DenseEncoding {
+    /// Every matrix as it is: [`PLAIN`].
+    Plain,
+    /// `bf16` matrices [escaped](crate::escaped), where they can be.
+    Escaped,
+}
+
+impl Encoding<Dense> for DenseEncoding {
+    fn keeps(&self) -> bool {
+        *self == Self::Plain
+    }
+
+    fn encode(
+        &self,
+        layout: &DenseLayout,
+        shape: [usize; 2],
+        parts: &[TensorView<'_>],
+    ) -> Result<Option<Encoded<DenseLayout>>> {
+        match self {
+            Self::Plain => Ok(None),
+            Self::Escaped => escape(layout, shape, parts),
+        }
+    }
+}
+
+/// A plain `bf16` matrix of `shape`, stored as `layout` in `parts`, escaped; `None` for any other, or one that can't be. Each is
+/// decoded again and compared with its source.
+pub fn escape(
+    layout: &DenseLayout,
+    shape: [usize; 2],
+    parts: &[TensorView<'_>],
+) -> Result<Option<Encoded<DenseLayout>>> {
+    let (DenseLayout::Plain(DType::BF16), [values]) = (layout, parts) else {
+        return Ok(None);
+    };
+    let Some(encoded) = escaped::encode(values.bytes(), shape)? else {
+        return Ok(None);
+    };
+    let decoded = escaped::decode(encoded.parts.each_ref().map(Vec::as_slice), shape, true)?;
+    if decoded != values.bytes() {
+        return Err(Error::Backend(
+            "an escaped matrix that doesn't decode to its source".into(),
+        ));
+    }
+    let layout = DenseLayout::Escaped {
+        escapes: encoded.escapes,
+    };
+    Ok(Some((layout, encoded.parts.into())))
+}
+
+/// An unquantized matrix: row-major, with elements of one type; or `bf16` [escaped](crate::escaped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenseLayout {
+    /// Row-major, with elements of the type.
+    Plain(DType),
+    /// `bf16`, escaped, with this many escapes.
+    Escaped {
+        /// Escaped exponents.
+        escapes: usize,
+    },
+}
+
+impl DenseLayout {
+    /// The type of its values, as products take them: `bf16` for an escaped matrix.
+    pub const fn dtype(&self) -> DType {
+        match self {
+            Self::Plain(dtype) => *dtype,
+            Self::Escaped { .. } => DType::BF16,
+        }
+    }
+}
 
 impl Layout for DenseLayout {
     fn parts(&self, rows: usize, cols: usize) -> Result<Vec<TensorDesc>> {
-        Ok(vec![TensorDesc::new(self.0, [rows, cols])])
+        match self {
+            Self::Plain(dtype) => Ok(vec![TensorDesc::new(*dtype, [rows, cols])]),
+            Self::Escaped { escapes } => escaped::parts(rows, cols, *escapes),
+        }
     }
 
     fn quantized(&self) -> bool {
         false
     }
 
+    /// Plain: escapes and exponents are the whole matrix's.
     fn row_wise(&self) -> bool {
-        true
+        matches!(self, Self::Plain(_))
+    }
+
+    fn encoding(&self) -> Option<&'static str> {
+        matches!(self, Self::Escaped { .. }).then_some(escaped::ENCODING)
+    }
+
+    /// An escaped matrix decodes to a plain `bf16` one.
+    fn decoded(&self) -> Option<Self> {
+        matches!(self, Self::Escaped { .. }).then_some(Self::Plain(DType::BF16))
+    }
+}
+
+/// An unquantized matrix in host memory, plain or escaped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DenseTensors<'a> {
+    /// Row-major values.
+    Plain(DenseMatrix<'a>),
+    /// [Escaped](crate::escaped).
+    Escaped(Box<EscapedMatrix<'a>>),
+}
+
+impl<'a> From<DenseMatrix<'a>> for DenseTensors<'a> {
+    fn from(matrix: DenseMatrix<'a>) -> Self {
+        Self::Plain(matrix)
+    }
+}
+
+impl<'a> DenseTensors<'a> {
+    /// The matrix, if it's plain.
+    pub const fn plain(&self) -> Option<&DenseMatrix<'a>> {
+        match self {
+            Self::Plain(matrix) => Some(matrix),
+            Self::Escaped(_) => None,
+        }
+    }
+
+    /// Its values as plain bytes of its type: an escaped matrix's decoded.
+    pub fn plain_bytes(&self) -> Result<std::borrow::Cow<'a, [u8]>> {
+        match self {
+            Self::Plain(matrix) => Ok(std::borrow::Cow::Borrowed(matrix.view().bytes())),
+            Self::Escaped(matrix) => Ok(std::borrow::Cow::Owned(matrix.decode()?)),
+        }
+    }
+}
+
+impl HostMatrix for DenseTensors<'_> {
+    type Layout = DenseLayout;
+
+    fn layout(&self) -> DenseLayout {
+        match self {
+            Self::Plain(matrix) => matrix.layout(),
+            Self::Escaped(matrix) => matrix.layout(),
+        }
+    }
+
+    fn shape(&self) -> [usize; 2] {
+        match self {
+            Self::Plain(matrix) => matrix.shape(),
+            Self::Escaped(matrix) => matrix.shape,
+        }
+    }
+
+    fn rows(&self, range: Range<usize>) -> Result<Self> {
+        match self {
+            Self::Plain(matrix) => matrix.rows(range).map(Self::Plain),
+            Self::Escaped(matrix) => matrix.rows(range).map(|rows| Self::Escaped(Box::new(rows))),
+        }
+    }
+
+    fn values(&self) -> Result<Vec<f32>> {
+        match self {
+            Self::Plain(matrix) => matrix.values(),
+            Self::Escaped(matrix) => TensorView::new(
+                TensorDesc::new(DType::BF16, matrix.shape),
+                &matrix.decode()?,
+            )?
+            .to_f32s(),
+        }
     }
 }
 
@@ -196,7 +383,7 @@ impl HostMatrix for DenseMatrix<'_> {
     type Layout = DenseLayout;
 
     fn layout(&self) -> DenseLayout {
-        DenseLayout(self.view.desc().dtype)
+        DenseLayout::Plain(self.view.desc().dtype)
     }
 
     fn shape(&self) -> [usize; 2] {
@@ -209,5 +396,84 @@ impl HostMatrix for DenseMatrix<'_> {
 
     fn values(&self) -> Result<Vec<f32>> {
         self.view.to_f32s()
+    }
+}
+
+/// A `bf16` matrix in host memory, [escaped](crate::escaped): its six tensors, which hold all its rows if it's `whole`, else some of a
+/// larger one's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscapedMatrix<'a> {
+    parts: [TensorView<'a>; 6],
+    shape: [usize; 2],
+    whole: bool,
+}
+
+impl<'a> EscapedMatrix<'a> {
+    /// Checks that `parts` are an escaped matrix's, by their descriptors.
+    pub fn new(parts: [TensorView<'a>; 6]) -> Result<Self> {
+        let [rows, cols] = *parts[0].desc().shape else {
+            return Err(Error::Shape(format!(
+                "{:?} is not a matrix's fractions",
+                parts[0].desc()
+            )));
+        };
+        let escapes = parts[4].desc().numel();
+        let wanted = escaped::parts(rows, cols, escapes)?;
+        let fits = (parts.iter().zip(&wanted).take(5)).all(|(part, want)| part.desc() == want);
+        let exponents = parts[5].desc();
+        if !fits
+            || exponents.dtype != DType::U8
+            || exponents.shape.len() != 1
+            || exponents.numel() < escaped::COMMON + 1
+        {
+            return Err(Error::Shape(format!(
+                "tensors that aren't an escaped {rows}×{cols} matrix"
+            )));
+        }
+        Ok(Self {
+            parts,
+            shape: [rows, cols],
+            whole: true,
+        })
+    }
+
+    /// Its six tensors, in order.
+    pub const fn parts(&self) -> &[TensorView<'a>; 6] {
+        &self.parts
+    }
+
+    /// Its values, as `bf16` bytes. Fails unless its counts agree with its codes.
+    pub fn decode(&self) -> Result<Vec<u8>> {
+        escaped::decode(
+            self.parts.each_ref().map(TensorView::bytes),
+            self.shape,
+            self.whole,
+        )
+    }
+
+    fn layout(&self) -> DenseLayout {
+        DenseLayout::Escaped {
+            escapes: self.parts[4].desc().numel(),
+        }
+    }
+
+    /// Rows `range`: its fractions, codes, blocks and starts sliced, its escapes and exponents whole.
+    fn rows(&self, range: Range<usize>) -> Result<Self> {
+        let whole = self.whole && range == (0..self.shape[0]);
+        let [fractions, codes, blocks, starts, escapes, exponents] = &self.parts;
+        let sliced = [fractions, codes, blocks, starts].map(|part| part.slice(range.clone()));
+        let [fractions, codes, blocks, starts] = sliced;
+        Ok(Self {
+            parts: [
+                fractions?,
+                codes?,
+                blocks?,
+                starts?,
+                escapes.clone(),
+                exponents.clone(),
+            ],
+            shape: [range.len(), self.shape[1]],
+            whole,
+        })
     }
 }

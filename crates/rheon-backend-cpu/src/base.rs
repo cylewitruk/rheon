@@ -3,9 +3,9 @@
 use std::{ops::Range, sync::Arc};
 
 use rheon_core::{
-    BlockEncoding, CacheRows, DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _,
+    BlockEncoding, CacheRows, DType, Dense, DenseLayout, DenseTensors, Error, HostMatrix as _,
     Layout, QuantFormat, Result, TensorDesc, TensorView, WeightArithmetic,
-    backend::DeviceBuffer as _,
+    backend::DeviceBuffer as _, escaped,
 };
 use rheon_layers_base::{
     Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, DecideTokens,
@@ -637,12 +637,24 @@ impl Loader {
     }
 }
 
+/// An escaped matrix is decoded, as its products' values.
 impl Stored for DenseLayout {
     fn matrix(&self, shape: [usize; 2], parts: &[TensorView<'_>]) -> Result<Matrix> {
-        let [weight] = parts else {
-            return Err(Error::Shape("an unquantized matrix is one tensor".into()));
-        };
-        Matrix::dense(weight.to_f32s()?, shape)
+        match (self, parts) {
+            (Self::Plain(_), [weight]) => Matrix::dense(weight.to_f32s()?, shape),
+            (Self::Escaped { .. }, parts) if parts.len() == 6 => {
+                let parts: Vec<_> = parts.iter().map(TensorView::bytes).collect();
+                let parts: [&[u8]; 6] = parts
+                    .try_into()
+                    .map_err(|_| Error::Shape("an escaped matrix is six tensors".into()))?;
+                let values = escaped::decode(parts, shape, true)?;
+                let values = TensorView::new(TensorDesc::new(DType::BF16, shape), &values)?;
+                Matrix::dense(values.to_f32s()?, shape)
+            }
+            _ => Err(Error::Shape(format!(
+                "parts that aren't a matrix of layout {self:?}"
+            ))),
+        }
     }
 
     fn loader(&self) -> Loader {
@@ -861,8 +873,8 @@ fn wide(
     Ok(())
 }
 
-fn dense(tensors: &DenseMatrix<'_>) -> Result<Matrix> {
-    Matrix::dense(tensors.view().to_f32s()?, tensors.shape())
+fn dense(tensors: &DenseTensors<'_>) -> Result<Matrix> {
+    Matrix::dense(tensors.values()?, tensors.shape())
 }
 
 fn product(

@@ -245,7 +245,7 @@ mod tests {
         let desc = TensorDesc::new(dtype, shape);
         let bytes = vec![0; desc.byte_len()];
         let matrix = DenseMatrix::new(TensorView::new(desc, &bytes).unwrap()).unwrap();
-        Linear::<Dense>::matrix(backend, &matrix).unwrap()
+        Linear::<Dense>::matrix(backend, &matrix.into()).unwrap()
     }
 
     fn weights(backend: &Backend, [gate, up, down]: [DType; 3]) -> SwigluWeights<Matrix> {

@@ -233,7 +233,7 @@ impl Operand for Matrix {
     fn layout(&self) -> AffineLayout {
         match &self.values {
             Values::Affine(packed) => packed.stored(),
-            Values::Dense { kind, .. } => AffineLayout::Dense(DenseLayout(kind.dtype())),
+            Values::Dense { kind, .. } => AffineLayout::Dense(DenseLayout::Plain(kind.dtype())),
         }
     }
 
@@ -276,8 +276,8 @@ impl Stored for DenseLayout {
         [rows, cols]: [usize; 2],
         parts: &[RecordPart],
     ) -> Result<Matrix> {
-        let [weight] = parts else {
-            return Err(Error::Shape("an unquantized matrix is one tensor".into()));
+        let (Self::Plain(_), [weight]) = (self, parts) else {
+            return Err(Error::Unsupported("escaped matrices on CUDA"));
         };
         let kind = Kind::of(weight.desc.dtype)?;
         if TensorDesc::new(weight.desc.dtype, [rows, cols]).checked_byte_len()
@@ -301,6 +301,9 @@ impl Stored for DenseLayout {
 
     /// Any weights are the stored ones.
     fn reads(&self, _: &Backend, _: Usage) -> Result<()> {
-        Kind::of(self.0).map(drop)
+        match self {
+            Self::Plain(dtype) => Kind::of(*dtype).map(drop),
+            Self::Escaped { .. } => Err(Error::Unsupported("escaped matrices on CUDA")),
+        }
     }
 }

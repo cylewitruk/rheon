@@ -291,18 +291,12 @@ macro_rules! matrix_families {
     };
 }
 
-matrix_families!(Dense, |backend, tensors| Matrix::dense(
-    backend,
-    tensors.view(),
-    tensors.shape()
-));
+matrix_families!(Dense, |backend, tensors| dense(backend, tensors));
 matrix_families!(
     #[cfg(feature = "quant-mlx")]
     rheon_quant_mlx::Affine,
     |backend, tensors| match tensors {
-        rheon_quant_mlx::AffineTensors::Dense(matrix) => {
-            Matrix::dense(backend, matrix.view(), matrix.shape())
-        }
+        rheon_quant_mlx::AffineTensors::Dense(matrix) => dense(backend, matrix),
         quantized @ rheon_quant_mlx::AffineTensors::Quantized { .. } => {
             crate::affine::Packed::matrix(backend, quantized)
         }
@@ -883,4 +877,14 @@ pub fn record_norm(
         Launch::rows(&backend.device, function, u64_of(rows), args)?,
     );
     Ok(())
+}
+
+/// An unquantized matrix: an escaped one decoded on the host.
+fn dense(backend: &Backend, tensors: &rheon_core::DenseTensors<'_>) -> Result<Matrix> {
+    let values = tensors.plain_bytes()?;
+    let view = rheon_core::TensorView::new(
+        TensorDesc::new(tensors.layout().dtype(), tensors.shape()),
+        &values,
+    )?;
+    Matrix::dense(backend, &view, tensors.shape())
 }

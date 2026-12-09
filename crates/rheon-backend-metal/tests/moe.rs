@@ -120,7 +120,7 @@ fn upload(backend: &Backend, file: &File, name: &str, [rows, cols]: [usize; 2]) 
         let dtype = table.desc().dtype;
         let bytes = pattern(table.bytes(), dtype.size_bytes(), rows, cols);
         let matrix = DenseMatrix::new(view(dtype, rows, &bytes)).unwrap();
-        return Linear::<Affine>::matrix(backend, &AffineTensors::Dense(matrix)).unwrap();
+        return Linear::<Affine>::matrix(backend, &AffineTensors::Dense(matrix.into())).unwrap();
     }
     let table = |part: &str| get(part).unwrap().bytes();
     let words = pattern(table("words"), 4, rows, cols / 8);
@@ -257,7 +257,7 @@ fn feed_forward_layers_that_do_not_fit_are_refused() {
     let matrix = |rows, cols| {
         let bytes = vec![0; rows * cols * 4];
         let matrix = DenseMatrix::new(view(DType::F32, rows, &bytes)).unwrap();
-        Linear::<Dense>::matrix(&backend, &matrix).unwrap()
+        Linear::<Dense>::matrix(&backend, &matrix.into()).unwrap()
     };
     let stored = SwigluWeights::<WeightArithmetic>::default();
     let shapes = [[4, 6], [4, 6], [6, 4]];
@@ -345,7 +345,7 @@ impl Stack {
         };
         let matrices = swiglu_shapes(&params).map(|[rows, cols]| {
             let whole = cols.is_multiple_of(group);
-            let dense = AffineLayout::Dense(DenseLayout(DType::BF16));
+            let dense = AffineLayout::Dense(DenseLayout::Plain(DType::BF16));
             (rows, cols, if whole { quantized } else { dense })
         });
         let layout = RecordLayout::new(matrices).unwrap();
@@ -415,7 +415,7 @@ impl Stack {
         reader.add(0, &self.layout, records).unwrap();
         // Another layer's larger record sets the size of the slots.
         let larger = self.layout.size() + extra;
-        let larger = RecordLayout::new([(1, larger, DenseLayout(DType::U8))]).unwrap();
+        let larger = RecordLayout::new([(1, larger, DenseLayout::Plain(DType::U8))]).unwrap();
         let record = vec![0xff; larger.size()];
         reader.add(1, &larger, [(0, record)]).unwrap();
         OnDemand::new(Arc::new(backend.clone()), 4, reader).unwrap()
@@ -761,7 +761,7 @@ fn unquantized_picks_are_independent() {
         (DType::F32, 24, 100),
     ] {
         let params = params(dtype, hidden, inner, Some(3.0));
-        let layout = DenseLayout(dtype);
+        let layout = DenseLayout::Plain(dtype);
         let shapes = swiglu_shapes(&params);
         let layout = RecordLayout::new(shapes.map(|[r, c]| (r, c, layout))).unwrap();
         let values = |count: usize, step: usize, seed: usize, scale: f32| {
@@ -905,7 +905,7 @@ fn experts_agree_with_the_cpus_arithmetic() {
 fn unquantized_experts_run_from_their_records() {
     let backend = Backend::new().unwrap();
     let params = params(DType::F32, 3, 2, None);
-    let layout = DenseLayout(DType::F32);
+    let layout = DenseLayout::Plain(DType::F32);
     let layout = RecordLayout::new(swiglu_shapes(&params).map(|[r, c]| (r, c, layout))).unwrap();
     let weights =
         |seed: f32| -> Vec<f32> { (0..18_u8).map(|i| (f32::from(i) * seed).sin()).collect() };

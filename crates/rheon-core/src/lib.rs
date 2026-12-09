@@ -16,6 +16,7 @@ pub mod drive;
 pub mod dtype;
 pub mod engine;
 pub mod error;
+pub mod escaped;
 pub mod experts;
 pub mod host;
 pub mod ir;
@@ -52,8 +53,8 @@ pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing, check_weights};
 pub use params::{ParamKey, ParamUse, ProductKey};
 pub use pins::{Landed, Pins};
 pub use quant::{
-    Dense, DenseLayout, DenseMatrix, Encoded, Encoding, HostMatrix, Layout, PLAIN, QuantFormat,
-    Unchanged, unknown_encoding,
+    Dense, DenseEncoding, DenseLayout, DenseMatrix, DenseTensors, Encoded, Encoding, EscapedMatrix,
+    HostMatrix, Layout, PLAIN, QuantFormat, Unchanged, escape, unknown_encoding,
 };
 pub use records::{
     Activations, EncodedRecord, Expert, ExpertCatalog, ExpertLayout, ExpertParams, Experts,

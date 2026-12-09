@@ -1073,8 +1073,8 @@ fn a_tensor_that_changed_since_the_catalog_is_a_failed_read() {
 #[test]
 fn records_in_memory_must_be_whole() {
     let layout = RecordLayout::new([
-        (1, 3, DenseLayout(DType::U8)),
-        (1, 4, DenseLayout(DType::U8)),
+        (1, 3, DenseLayout::Plain(DType::U8)),
+        (1, 4, DenseLayout::Plain(DType::U8)),
     ])
     .unwrap();
     let whole = layout.pack([&[1; 3][..], &[2; 4]]).unwrap();
@@ -1093,7 +1093,7 @@ fn records_in_memory_must_be_whole() {
 
 #[test]
 fn a_layer_in_memory_is_added_once() {
-    let byte = DenseLayout(DType::U8);
+    let byte = DenseLayout::Plain(DType::U8);
     let long = RecordLayout::new([(1, 3, byte), (1, 4, byte)]).unwrap();
     let short = RecordLayout::new([(1, 2, byte)]).unwrap();
     let mut reader = MemoryReader::new();

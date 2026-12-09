@@ -38,7 +38,7 @@ type MatrixOf<B> = <B as Linear<Dense>>::Matrix;
 fn matrix<B: Families>(backend: &B, t: DType, shape: [usize; 2], w: &[f32]) -> MatrixOf<B> {
     let bytes = bytes(t, w);
     let view = TensorView::new(TensorDesc::new(t, shape), &bytes).unwrap();
-    Linear::<Dense>::matrix(backend, &DenseMatrix::new(view).unwrap()).unwrap()
+    Linear::<Dense>::matrix(backend, &DenseMatrix::new(view).unwrap().into()).unwrap()
 }
 
 /// A low-rank term's factors on the host: `a`, `[rank, inputs]`, and `b`, `[outputs, rank]`.

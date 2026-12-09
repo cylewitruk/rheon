@@ -35,7 +35,7 @@ const PARAMS: SwigluParams = SwigluParams {
 
 fn layout() -> RecordLayout<DenseLayout> {
     RecordLayout::new(
-        swiglu_shapes(&PARAMS).map(|[rows, cols]| (rows, cols, DenseLayout(DType::F32))),
+        swiglu_shapes(&PARAMS).map(|[rows, cols]| (rows, cols, DenseLayout::Plain(DType::F32))),
     )
     .unwrap()
 }

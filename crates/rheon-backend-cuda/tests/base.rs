@@ -72,7 +72,9 @@ fn run<B: Families>(
 fn matrix<B: Families>(backend: &B, [rows, cols]: [usize; 2], seed: u32) -> B::Matrix {
     let values = bytes(DType::F32, &pattern(rows * cols, seed));
     let view = TensorView::new(TensorDesc::new(DType::F32, [rows, cols]), &values).unwrap();
-    backend.matrix(&DenseMatrix::new(view).unwrap()).unwrap()
+    backend
+        .matrix(&DenseMatrix::new(view).unwrap().into())
+        .unwrap()
 }
 
 /// Which product.

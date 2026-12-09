@@ -128,7 +128,7 @@ impl Fixture {
     fn matrix(&self, name: &str) -> Matrix {
         let (desc, bytes) = self.bf16(name);
         let view = TensorView::new(desc, &bytes).unwrap();
-        Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap()
+        Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap()
     }
 
     fn f32s(&self, name: &str) -> Buffer {

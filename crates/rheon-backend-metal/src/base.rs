@@ -5,8 +5,9 @@ use std::{fmt, sync::Arc};
 use objc2_metal::MTLComputePipelineState as _;
 
 use rheon_core::{
-    CacheRows, DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _, Layout, QuantFormat,
-    RecordPart, Result, TensorDesc, TensorView, WeightArithmetic, backend::DeviceBuffer as _,
+    CacheRows, DType, Dense, DenseLayout, DenseTensors, Error, HostMatrix as _, Layout,
+    QuantFormat, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic,
+    backend::DeviceBuffer as _,
 };
 #[cfg(feature = "moe")]
 use rheon_layers_base::Read;
@@ -263,20 +264,22 @@ pub fn copy(backend: &Backend, tensor: &TensorView<'_>, padding: usize) -> Resul
     Ok(View::from(Arc::new(allocation)))
 }
 
-/// An unquantized matrix.
-pub fn dense(backend: &Backend, tensors: &DenseMatrix<'_>) -> Result<Matrix> {
+/// An unquantized matrix: an escaped one decoded on the host.
+pub fn dense(backend: &Backend, tensors: &DenseTensors<'_>) -> Result<Matrix> {
     let [rows, cols] = tensors.shape();
     if rows == 0 || cols == 0 {
         return Err(Error::Shape(format!("an empty [{rows}, {cols}] matrix")));
     }
-    let view = tensors.view();
+    let dtype = tensors.layout().dtype();
+    let values = tensors.plain_bytes()?;
+    let view = TensorView::new(TensorDesc::new(dtype, [rows, cols]), &values)?;
     Ok(Matrix(Kind::Dense(Unquantized {
         shape: Shape {
             rows,
             cols,
-            scalar: Scalar::new(view.desc().dtype)?,
+            scalar: Scalar::new(dtype)?,
         },
-        weight: copy(backend, view, 0)?,
+        weight: copy(backend, &view, 0)?,
     })))
 }
 
@@ -1438,25 +1441,33 @@ impl Stored for DenseLayout {
         parts: &[RecordPart],
         record: &Arc<Allocation>,
     ) -> Result<Matrix> {
-        let [weight] = parts else {
-            return Err(Error::Shape("an unquantized matrix is one tensor".into()));
+        let (Self::Plain(dtype), [weight]) = (self, parts) else {
+            return Err(escaped_unread());
         };
         weight.desc.check_bytes(weight.range.len())?;
-        TensorDesc::new(self.0, [rows, cols]).check_bytes(weight.range.len())?;
+        TensorDesc::new(*dtype, [rows, cols]).check_bytes(weight.range.len())?;
         Ok(Matrix(Kind::Dense(Unquantized {
             weight: View::from(Arc::clone(record)).range(&weight.range)?,
             shape: Shape {
                 rows,
                 cols,
-                scalar: Scalar::new(self.0)?,
+                scalar: Scalar::new(*dtype)?,
             },
         })))
     }
 
     /// Any weights are the stored ones.
     fn reads(&self, _: &Backend, usage: Usage) -> Result<()> {
-        check_dense(Scalar::new(self.0)?, usage.dtype)
+        match self {
+            Self::Plain(dtype) => check_dense(Scalar::new(*dtype)?, usage.dtype),
+            Self::Escaped { .. } => Err(escaped_unread()),
+        }
     }
+}
+
+/// Escaped matrices, which kernels here don't read yet.
+const fn escaped_unread() -> Error {
+    Error::Unsupported("escaped matrices on Metal")
 }
 
 /// A format whose matrices are [`Matrix`].
@@ -1846,9 +1857,10 @@ mod tests {
     #[cfg(feature = "moe")]
     use super::Matrix;
     use super::{
-        Backend, Batch, Buffer, DType, DenseMatrix, Error, Family, Grid, Kind, Result, Scalar,
-        Shape, Size, Step, TensorDesc, TensorView, Unquantized, Use, View, dense_product, norm,
+        Backend, Batch, Buffer, DType, Error, Family, Grid, Kind, Result, Scalar, Shape, Size,
+        Step, TensorDesc, TensorView, Unquantized, Use, View, dense_product, norm,
     };
+    use rheon_core::DenseMatrix;
 
     fn shape([rows, cols]: [usize; 2]) -> Shape {
         Shape {
@@ -2012,7 +2024,7 @@ mod tests {
         let bytes = [0; 2 * 4 * 2];
         let view = TensorView::new(TensorDesc::new(DType::BF16, [2, 4]), &bytes).unwrap();
         let matrix = DenseMatrix::new(view).unwrap();
-        let matrix = Linear::<Dense>::matrix(&backend, &matrix).unwrap();
+        let matrix = Linear::<Dense>::matrix(&backend, &matrix.into()).unwrap();
         let weight = match &matrix.0 {
             Kind::Dense(matrix) => matrix.weight.allocation().id(),
             #[cfg(feature = "quant-mlx")]
@@ -2093,7 +2105,7 @@ mod tests {
         let values: Vec<u8> = (0..4_u8).flat_map(|v| f32::from(v).to_le_bytes()).collect();
         let view = TensorView::new(TensorDesc::new(DType::F32, [4, 1]), &values).unwrap();
         let matrix = DenseMatrix::new(view).unwrap();
-        let matrix = Linear::<Dense>::matrix(&backend, &matrix).unwrap();
+        let matrix = Linear::<Dense>::matrix(&backend, &matrix.into()).unwrap();
         let mut ids = buffer(&backend, DType::U32, [2]);
         let mut out = buffer(&backend, DType::F32, [2]);
         ids.overwrite(&[3, 0, 0, 0, 1, 0, 0, 0]).unwrap();
@@ -2194,7 +2206,8 @@ mod tests {
         #[cfg(feature = "moe")]
         if together == outputs {
             let view = TensorView::new(TensorDesc::new(dtype, [outputs, inputs]), matrix).unwrap();
-            let held = Linear::<Dense>::matrix(backend, &DenseMatrix::new(view).unwrap()).unwrap();
+            let held =
+                Linear::<Dense>::matrix(backend, &DenseMatrix::new(view).unwrap().into()).unwrap();
             let picked: Vec<usize> = (0..rows).collect();
             let gathered = written(backend, out(), 0xc3, |batch, out| {
                 // SAFETY: the buffers hold the matrix and the rows of `size`, which fits it.
@@ -2609,7 +2622,7 @@ mod tests {
         let total: usize = counts.iter().sum();
         let matrix = |bytes: &&[u8]| {
             let view = TensorView::new(TensorDesc::new(dtype, [outputs, inputs]), bytes).unwrap();
-            Linear::<Dense>::matrix(backend, &DenseMatrix::new(view).unwrap()).unwrap()
+            Linear::<Dense>::matrix(backend, &DenseMatrix::new(view).unwrap().into()).unwrap()
         };
         let [gates, ups]: [Vec<_>; 2] = matrices.map(|list| list.iter().map(matrix).collect());
         let mut x = buffer(backend, dtype, [total, inputs]);
@@ -2780,7 +2793,8 @@ mod tests {
                         let view =
                             TensorView::new(TensorDesc::new(dtype, [outputs, inputs]), &bytes)
                                 .unwrap();
-                        Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap()).unwrap()
+                        Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap().into())
+                            .unwrap()
                     };
                     let [gates, ups]: [Vec<_>; 2] = [0, 1].map(|at| {
                         (0..counts.len() as u64)

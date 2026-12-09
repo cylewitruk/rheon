@@ -5586,7 +5586,8 @@ mod terms {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         let view = TensorView::new(TensorDesc::new(DType::F32, [2, 2]), &bytes).unwrap();
-        let matrix = Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap()).unwrap();
+        let matrix =
+            Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap().into()).unwrap();
         let product = Product::<_, Backend> {
             matrix,
             bias: Some(Buffer::from_f32s(&[0.5, 0.5])),
@@ -5723,7 +5724,8 @@ mod terms {
         );
         let bytes: Vec<u8> = weights.iter().flat_map(|v| v.to_le_bytes()).collect();
         let view = TensorView::new(TensorDesc::new(DType::F32, [outputs, inputs]), &bytes).unwrap();
-        let matrix = Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap()).unwrap();
+        let matrix =
+            Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap().into()).unwrap();
         let types = (DType::F32, WeightArithmetic::Stored);
         let (xb, dyb) = (Buffer::from_f32s(&x), Buffer::from_f32s(&dy));
         let mut base = Buffer::from_f32s(&vec![0.0; rows * outputs]);

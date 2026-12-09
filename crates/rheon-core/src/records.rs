@@ -580,8 +580,13 @@ mod tests {
     type Plain = Set<Shapes, Dense, ()>;
 
     fn layout() -> RecordLayout<DenseLayout> {
-        let byte = DenseLayout(DType::U8);
-        RecordLayout::new([(1, 3, byte), (2, 2, byte), (1, 1, DenseLayout(DType::F32))]).unwrap()
+        let byte = DenseLayout::Plain(DType::U8);
+        RecordLayout::new([
+            (1, 3, byte),
+            (2, 2, byte),
+            (1, 1, DenseLayout::Plain(DType::F32)),
+        ])
+        .unwrap()
     }
 
     #[test]
@@ -609,7 +614,7 @@ mod tests {
 
     #[test]
     fn an_empty_part_still_needs_a_tensor() {
-        let byte = DenseLayout(DType::U8);
+        let byte = DenseLayout::Plain(DType::U8);
         let layout = RecordLayout::new([(1, 2, byte), (0, 3, byte)]).unwrap();
         layout.pack([&[1, 2][..], &[]]).unwrap();
         assert_matches!(layout.pack([&[1, 2][..]]), Err(Error::Shape(_)));
@@ -617,15 +622,15 @@ mod tests {
 
     #[test]
     fn a_record_too_large_to_hold_is_refused() {
-        let layout = RecordLayout::new([(usize::MAX, 1, DenseLayout(DType::U8))]).unwrap();
+        let layout = RecordLayout::new([(usize::MAX, 1, DenseLayout::Plain(DType::U8))]).unwrap();
         assert_matches!(layout.pack([&[][..]]), Err(Error::Shape(_)));
     }
 
     #[test]
     fn records_that_overflow_are_refused() {
         let huge = RecordLayout::new([
-            (usize::MAX, 1, DenseLayout(DType::U8)),
-            (1, 1, DenseLayout(DType::U8)),
+            (usize::MAX, 1, DenseLayout::Plain(DType::U8)),
+            (1, 1, DenseLayout::Plain(DType::U8)),
         ]);
         assert_matches!(huge, Err(Error::Shape(_)));
     }

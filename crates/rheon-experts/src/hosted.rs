@@ -349,8 +349,8 @@ mod tests {
     /// Three experts of a layer, each two parts of 8 and 4 bytes, holding their number throughout; reads pass at once.
     fn reader() -> Counted {
         let layout = RecordLayout::new([
-            (2, 1, DenseLayout(DType::F32)),
-            (1, 1, DenseLayout(DType::F32)),
+            (2, 1, DenseLayout::Plain(DType::F32)),
+            (1, 1, DenseLayout::Plain(DType::F32)),
         ])
         .unwrap();
         let mut reader = MemoryReader::new();

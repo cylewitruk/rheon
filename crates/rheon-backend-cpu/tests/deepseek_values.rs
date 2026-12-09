@@ -230,7 +230,7 @@ type Store = OnDemand<Backend, MemoryReader>;
 /// The fixture's 8 routed experts, and its shared one as expert 8, in `bf16`.
 fn store(file: &Safetensors<Vec<u8>>, params: &SwigluParams) -> Store {
     let layout = RecordLayout::new(
-        swiglu_shapes(params).map(|[rows, cols]| (rows, cols, DenseLayout(DType::BF16))),
+        swiglu_shapes(params).map(|[rows, cols]| (rows, cols, DenseLayout::Plain(DType::BF16))),
     )
     .unwrap();
     let record = |name: &str| -> Vec<u8> {
@@ -275,7 +275,7 @@ struct Made {
 fn moe(file: &Safetensors<Vec<u8>>, params: &SwigluParams, added: bool) -> Made {
     let (route, store, backend) = (route(file), store(file, params), Backend::new());
     let layout = RecordLayout::new(
-        swiglu_shapes(params).map(|[rows, cols]| (rows, cols, DenseLayout(DType::BF16))),
+        swiglu_shapes(params).map(|[rows, cols]| (rows, cols, DenseLayout::Plain(DType::BF16))),
     )
     .unwrap();
     let x = buffer(DType::BF16, &floats(file, "moe.x"));
@@ -402,7 +402,7 @@ fn the_heads_logits_are_f32_sums_of_bf16_rows_and_keep_apart_what_ties_in_bf16()
         .collect();
     let view = TensorView::new(TensorDesc::new(DType::BF16, [12, 32]), &bytes).unwrap();
     let matrix =
-        Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap();
+        Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap();
     let rows = buffer(DType::BF16, &x);
     let mut out = empty(&TensorDesc::new(DType::F32, [3, 12]));
     let stored = WeightArithmetic::Stored;
