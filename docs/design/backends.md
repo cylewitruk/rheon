@@ -122,10 +122,13 @@ encoders don't, and stay on the queue's worker.
 ### Kernels
 
 - **Compiled at run time,** when first used, and cached for the backend's lifetime: Metal 3.2, safe math mode, precise math functions.
+  Fast math gained nothing on dense expert products, plain or escaped, at 1 to 16 rows (0.998 to 1.003 times the time), nor relaxed or
+  fast math on quantized ones.
   Kernels need macOS 15 and SIMD groups of 32; kernels that read matrices by address need tier-2 argument buffers. Otherwise they are
   unsupported. A kernel's identity includes its template arguments and function constants.
 - **Contraction is written out.** rheon's kernels say where a product and a sum join (`fma`) and turn contraction off elsewhere
-  (`#pragma METAL fp contract(off)`): the compiler joins them in `f32` even in safe math.
+  (`#pragma METAL fp contract(off)`): the compiler joins them in `f32` even in safe math. Ports of MLX's kernels (`gemv_rows`) keep
+  MLX's: they are compiled after its headers, as its kernels are, to give its bytes.
 - **MLX's kernels, vendored.** MLX 0.32.4 headers at a pinned commit, unmodified, checksummed (`vendor/mlx/SHA256SUMS`, checked by a
   test). They are joined in MLX's include order, and patched at load (`PATCHES` in `src/kernels.rs`) only where their code isn't
   defined: one writer per output, barriers that every thread reaches, no pointers formed past the data. No patch changes an answer. An
@@ -140,7 +143,8 @@ encoders don't, and stay on the queue's worker.
 
 ### Which kernel
 
-The declared arithmetic picks a kernel, never the number of rows or the GPU.
+The declared arithmetic picks a kernel, never the number of rows or the GPU. The number of rows may only pick between kernels of the
+same arithmetic, which give each row the same bytes.
 
 | Product | Kernel |
 | ---- | ---- |
@@ -148,7 +152,8 @@ The declared arithmetic picks a kernel, never the number of rows or the GPU.
 | Quantized, forward, `Rounded` | `qmm_t_splitk` with MLX's parts for the call's size, summed by MLX's kernel; `qmm_t` for one part |
 | Quantized, forward, `Fused` | rheon's kernel: one order for any number of rows, which share each read of the weights |
 | Quantized, transposed | `qvm` for stored or fused weights, `qmm_n` for rounded ones |
-| Dense | MLX's `gemv` and `gemv_t`, chosen as for one row; several rows are the kernel's batch. One output keeps `gemv`, not MLX's `dot` |
+| Dense, forward, a matrix stored by outputs | From three rows, rheon's `gemv_rows`, a port of MLX's `gemv` with the one-row arithmetic its logical shape picks; rows share a read of the weights, in tiles of up to 8. One and two rows: `gemv` itself, a batch for each row, as fast there. One output keeps `gemv`'s arithmetic, not MLX's `dot` |
+| Dense, transposed | MLX's `gemv_t`, chosen as for one row; several rows are the kernel's batch |
 | A matrix that is computed (attention) | MLX's selector for the measured GPU class: `gemv`, `steel_gemm_splitk` or `steel_gemm_fused` |
 | Per-head maps | One launch for all heads, each with its own matrix |
 | Quantized experts | One launch per matrix for all picks, which reads each record by address, so there is no stack to gather. Stored weights run MLX's `qmv_fast` or `qmv` per pick, never `qmv_quad`, which reads past a record; rounded ones its sorted gather's kernel as a stack of one |

@@ -1,0 +1,218 @@
+# Escaped experts
+
+A `bf16` weight's exponent carries far fewer than its 8 bits. An escaped matrix stores each weight's sign and fraction as a byte, and
+its exponent as one of the matrix's seven most frequent (a 3-bit code) or an escape, whose exponent is stored apart. Qwen4's experts' payload
+is about 72% of their bytes: more fit in the same room, each read is smaller, and products read them in place, decoding each weight in
+registers. It is opt-in, through a copy a migration writes, as [palettes](34-paletted-scales.md) are, and changes no byte of any output.
+Once a rank holds every expert it runs, the route of its `bf16` experts can stay on the device, as affine experts' does. First, plain
+and escaped alike, a call's dense experts run in one launch a projection, as affine experts' picks already do.
+
+Prior art ([sources](../design/sources.md#prior-art-and-vendored-code)): DFloat11 ([arXiv:2504.11651](https://arxiv.org/abs/2504.11651))
+entropy-codes `bf16` exponents and decompresses a transformer block's weights on the GPU before using them; ZipNN and NeuZip separate the
+exponents as a low-entropy stream; patched frame of reference stores a few bits a value with exceptions apart. Here the decode happens
+inside the product, and the room it makes is spent on an expert store.
+
+## Why: measured
+
+**Room, live.** Qwen4-35B-A3B in `bf16` (revision `849378c8`) through the ready-made engine (rheon `48eacfe`) on an Apple silicon host
+with 64 GB, one host, a plain contiguous copy, its layer that guesses on. Plain records throughout: the middle arm has the slots that
+escaped records would give at 24 GiB (`store.slots`, about 33 GiB of plain records), so this is the room alone, without smaller reads
+or escaped products. The file cache was observed, not purged. Decode: the 33-token prompt and 512 greedy tokens, six runs an arm in
+counterbalanced orders, the same 512 token ids in all 18, ms a token after the first eight rounds. Prompt: 2,266 tokens read warm, then
+32 tokens, three runs an arm, the same ids in all nine.
+
+| Store | Slots | Decode, ms a token (median, range) | Long prompt, s (median, range) | Long prompt, tokens read a second |
+| ---- | ----: | ---- | ---- | ----: |
+| 24 GiB | 4,096 | 49.5 (49.2–49.6) | 24.1 (23.6–24.3) | 94 |
+| Escaped records' count at 24 GiB | 5,657 | 36.1 (36.0–36.2) | 17.0 (16.9–17.3) | 133 |
+| 38 GiB, the host's tuning | 6,485 | 31.8 (31.2–32.2) | 15.4 (14.1–20.8) | 147 |
+
+**Smaller reads.** A prototype outside the engine (not in this repository) read whole records, its own record-level layout of the
+payload, as the store reads them (12 threads, 512 KiB pieces, demand before
+guesses, aligned pieces straight into the slot), the system's cache purged before every run, three rounds in rotated order, on the
+48 GB host from an external disk, and from it and the internal disk together. Burst: 1,500 random experts queued at once, wall time.
+Replay: the loads the 24 GiB run made while decoding, at their recorded times, the sum of each request's wait.
+
+| Records | One disk: burst, s | One disk: replay, s | Two disks: burst, s | Two disks: replay, s |
+| ---- | ----: | ----: | ----: | ----: |
+| Plain | 1.81 | 43.6 | 0.92 | 21.6 |
+| Escaped, records starting on 16 KiB blocks | 1.27 | 25.5 | 0.68 | 18.6 |
+
+Read time follows bytes. Escaped records packed on 16 bytes instead read nearly every piece through a thread's buffer, were slower
+(1.64 s) and stalled twice: records keep starting on blocks.
+
+**Products.** One layer's eight experts as the engine launches them (gate and up from each expert's own rows, a barrier, then down),
+median GPU time over four processes, µs. Both columns read each weight once for a tile of rows ([plan 38](38-shared-reads.md)); the
+escaped one decodes in registers. Outputs equal `gemv`'s for all 10,496 routed experts at 1, 2 and 16 rows.
+
+| Rows an expert | 64 GB: plain | 64 GB: escaped | 48 GB: plain | 48 GB: escaped |
+| ----: | ----: | ----: | ----: | ----: |
+| 1 | 108 | 102 | 202 | 175 |
+| 2 | 108 | 105 | 203 | 182 |
+| 4 | 109 | 116 | 205 | 198 |
+| 8 | 113 | 145 | 208 | 243 |
+| 16 | 133 | 235 | 255 | 428 |
+
+Escaped products gain at decode's one and two rows, more where memory is slower, and cost more from four rows on the faster host and
+eight on the other: prompts pay for the room. Decoding into scratch before a plain product lost at every count (286 to 325 µs on the
+64 GB host).
+
+**Projected room.** The prototype's payload (not this plan's records, whose headers and padding step 2 measures): 71.8% of the plain
+bytes on average, the largest 4,551,563 bytes, so about 5,657 slots at 24 GiB and 8,958 at 38 GiB, against 4,096 and 6,485. Replaying the
+engine's store recordings through the store's rules at those counts (exact at the recorded ones): loads while decoding fall from 13,038
+to 6,751 at 24 GiB and from 4,735 to 1,944 at 38 GiB. All of Qwen4's escaped experts take about 44 GiB, so a 64 GB host whose GPU may use
+that much could hold every one.
+
+## The layout
+
+- **Parts a descriptor shows.** `DenseLayout` becomes an enum: `Plain(DType)`, today's, and `Escaped { escapes }`, for `bf16`
+  matrices whose inputs are a multiple of 128. An escaped matrix of `rows × cols` is six tensors, in this order:
+
+  | Tensor | Type, shape | Holds |
+  | ---- | ---- | ---- |
+  | `fractions` | `U8 [rows, cols]` | Each weight's sign and 7 fraction bits |
+  | `codes` | `U8 [rows, cols × 3 / 8]` | Each weight's code, 3 bits, low bits first |
+  | `blocks` | `U32 [rows, cols / 128]` | Escapes in the row before each block of 128 weights |
+  | `starts` | `U32 [rows]` | Escapes before each row |
+  | `escapes` | `U8 [escapes]` | The escaped exponents in order |
+  | `exponents` | `U8 [8 + padding]` | The seven common exponents, then 0, then zeros |
+
+  The layout follows from descriptors alone, both ways: `parts(rows, cols)` gives them from `escapes`, and `escapes`' length gives
+  `escapes`, so catalogs, peers that only describe an expert (`Described`, whose bytes are zeros) and verify need no data. The padding
+  follows from the other parts: when the matrix's plain form is whole 16 KiB blocks, the escaped one is too, so a matrix that starts on a
+  block leaves the next one on a block ([plan 32](32-aligned-reads.md#aligned-reads)); the parts within it don't start on blocks.
+- **Deterministic.** Common exponents by frequency, ties to the lower exponent; little-endian; padding zero. A matrix with more than
+  `u32::MAX` escapes or values can't be held, and stays plain.
+- **Every lookup stays inside.** Code 7 takes the escape at `starts[row] + blocks[row][block] +` the escapes before it in its block,
+  summed in 64 bits, as are codes' bit offsets; a kernel clamps that index to the escapes, and a matrix without escapes reads
+  `exponents[7]`, a zero. So a corrupt count or code reads a wrong exponent, never outside a tensor. The host's decode fails a matrix
+  whose codes and counts disagree: every block's count against its codes, every row's start and, for a whole matrix, the total; a slice
+  keeps its backing's escape count and is checked within it. A code changed to another common one leaves them agreeing; verify, which
+  compares with the source, finds it.
+- **Rows.** Not `row_wise`: a range of rows slices `fractions`, `codes`, `blocks` and `starts`, and keeps `exponents` and `escapes`
+  whole; `starts` holds absolute positions, so slices of slices need nothing more.
+- **One codec, owned by the dense format.** `Dense` and its layout live in `rheon-core`, so the codec does too: a module beside
+  `DenseLayout`, safe code, no dependency. `Dense::encoding("escaped")`; the affine format's dense matrices (Qwen4's `bf16` experts are
+  `AffineLayout::Dense`) take the same encoding, and `AffineLayout` delegates `row_wise`, `encoding` and `decoded` to the dense layout.
+- **Plain and escaped matrices are different types.** `DenseMatrix` stays a plain view, and what `QuantFormat::unquantized` takes; an
+  `EscapedMatrix` holds the six parts, and `values()` decodes. `Dense`'s host tensors are either. So block-scaled formats
+  (`rheon-quant-fp`), which take `DenseMatrix`, never see an escaped matrix, and a copy that would give them one is refused when its
+  matrix is read.
+- **Decoding belongs to the format.** The host's decode is the reference every device decoder is tested against, and defines the CPU's
+  products of an escaped matrix; `Layout::decoded` gives `Plain(BF16)`. The writer decodes every matrix it escapes and compares the
+  bits with the source before the record is written.
+- **Families.** Any family whose experts are `bf16` dense matrices reads an escaped copy with nothing in its crate changed: Qwen4 in
+  `bf16` here; Qwen3.5's and Llama's experts once they run from checkpoints. GLM-5.3's 4-bit experts and DeepSeek's FP8 and FP4 ones have
+  other formats and see nothing. The block of 128 is the format's, not a GPU's.
+
+## Copies
+
+- **A migration writes it.** `migrate.encoding = "escaped"` writes each routed expert's dense `bf16` matrices escaped, in a contiguous
+  copy laid out as plan 32's. The manifest is version 2 and lists `escaped` among the encodings its records use; a binary that doesn't
+  know the name parses it and refuses it when it resolves the encoding or opens the catalog. A copy of an escaped copy keeps its layouts;
+  a copy that holds no encoded layout, as when its selected matrices are all ineligible and none was encoded before, is version 1; one copy may hold escaped dense and
+  paletted affine matrices.
+- **Verify** regenerates the expected layouts from the source and each record from it, padding included, and compares bytes.
+- **Ranks choose apart,** as with palettes.
+
+## The kernels
+
+- **A call's experts in one launch.** Today each dense expert a call serves launches `gemv` (or `gemv_rows`) on its own for each of gate,
+  up and down, three launches for every expert a round picks in each of Qwen4's 40 layers (8 a row; a round that checks a guess has
+  two rows). In the 48 GB host's trace, guessing on, a round (1.9 tokens) ran about 2,830 launches; its command buffers averaged 64
+  launches, 43 of them `gemv`. The listed form of `gemv_rows` runs a call's compatible matrices in one launch:
+  - **Its table** has an entry a tile: the matrix's address (one part for plain; six for escaped, with that matrix's escape count for
+    the clamp), the address of the tile's first row of `x`, which of the launch's outputs it writes and its first row there, and the tile's rows,
+    which the tile masks itself: an expert's last tile may be short whatever the call's total. Rows keep today's packed order.
+    Addresses and offsets are 64-bit, checked on the host.
+  - **Its bytes.** Matrices are compatible when they share a layout kind, scalar and `Size` (inputs, outputs, together), and so the
+    template `Shape::launch` picks; each tile keeps it, and the output tail's single writer (`first_row`) is each matrix's own. Each row
+    gets the bytes its own launch gave.
+  - **Outputs are bound, not reached.** Each output a launch writes (gate's and up's buffers, or down's) is a writable argument of
+    the launch, so its writes reach the barriers before the activation and the combine; tables only address what is read (`reached`
+    views are reads).
+  - **Grouping.** `gathered` groups a call's dense matrices by compatibility, as it groups affine ones (`is_picked_with`), and keeps
+    each entry's output range; gate and up of a swiglu expert are compatible, so a compatible group's experts take two launches (gate
+    and up, then down after the activation) instead of three an expert. Every view a table reaches is registered with the launch
+    (`reached`, as affine `picked` does), and the table, any decoded scratch and the experts' leases are held until the batch
+    completes. Devices that don't read by address (`read_addresses`) launch each expert as today.
+  - **The trace** (`host.gpu_times`) counts each command buffer's steps, the launches that wait for earlier ones (every launch where
+    the encoder runs them in order; a run it may overlap counts one, plus one a barrier; each copy one), beside its launches. Step 3 is measured against plan 38's build with both; a
+    dependent launch's cost in `launch_cost` doesn't multiply by the launches removed.
+- **Metal reads escaped matrices in place** in [plan 38](38-shared-reads.md)'s `gemv_rows`, through a weight reader chosen by the
+  layout: for a lane's four weights, their codes and fractions, the block's count, a prefix sum over the SIMD group, the clamped escapes;
+  then the same multiply and sums. A SIMD group's 32 lanes read a block of 128 weights of a row in every template an escaped matrix can
+  pick (`sn = 32`, `tn = 4`; inputs of 64 or fewer, the other template, can't be escaped). Where `bn = 8` spans more columns than
+  the inputs, the SIMD groups past them add zeros, read no block, and still reach the barrier.
+- **The reader by rows.** Slots hold escaped records in every phase; how a call reads them may differ. Where an expert of a call
+  listed on the host serves more rows than a threshold, the call decodes it once into scratch released with the batch, and lists its
+  plain weights for all its rows; below it, the escaped reader runs in place. Device-routed calls (below) don't know their experts'
+  counts on the host and read in place. Both give `gemv`'s bytes, so the threshold is a launch's
+  choice, not arithmetic, set per host class from measurements with the listed kernel (with the scratch's peak), and the plain path
+  is taken only above it; where no crossover is measured, experts are read in place. The prototype on the 64 GB
+  host, a layer's eight experts, µs: in place against decoded first, 234 against 317 at 16 rows, 419 against 406 at 32, 795 against 593
+  at 64, 1,541 against 979 at 128. Prompt chunks of 512 rows give an expert about 16; larger calls would cross.
+- **Dense experts routed on the device.** A step of its own, which serves resident plain experts too:
+  - **Tables.** `Places` takes dense records as well as affine ones, per projection: an entry of the parts' addresses (one for plain,
+    six for escaped), the escape count, its stride in `u64` words given to `order_route`, a nonzero first address for a present expert.
+    Entries of one projection share a layout kind; escape counts may differ. A layer mixing plain and escaped experts lands. Building a
+    table checks that the device reads by address; `Found` keeps the leases.
+  - **The kernel.** `order_route`'s order is the combine's within each token, so neighbouring picks may name different experts: the
+    routed form of `gemv_rows` shares the listed form's weight reader and arithmetic, but runs one pick per row of a tile, each finding its expert by address (`gemv`'s one-row arithmetic, plain or
+    escaped). Gate and up read `x[pick / top]`, down reads `act[pick]` (`own`); each pick's output stays unweighted, and the existing
+    weighted combine adds them.
+  - **When the route stays.** As for affine experts today: a rank whose slots hold every expert it runs (`load.stay`, after preloading,
+    under its placement) keeps whole layers, `Lists` holds them, and the backend takes all three projections; otherwise the layer lands.
+- **Everywhere else** an escaped matrix is decoded before the product through the product contract's helper ([plan
+  34](34-paletted-scales.md#palettes-in-every-product)): transposed, biased, turns and embeddings, by a Metal decode kernel for a call's
+  distinct matrices at once, each decoded once into scratch released with the batch. CUDA decodes, then runs its products as today.
+
+## Order
+
+| | What | Shows |
+| ---- | ---- | ---- |
+| 1 | The layout, the codec and the CPU | Encode and decode: no escapes, a block whose escapes straddle lanes, every weight escaped (a decoder fixture: the encoder never makes it), bit offsets past 32 bits (computed, not allocated), zeros, subnormals, infinities and NaNs (bits kept), the last block, ties between exponents; descriptors from `parts`; `rows` of ranges, empty, nested and last; codes inconsistent with the counts, counts, starts and a truncated tensor refused by the host's decode. Through both loaders the CPU's products of an escaped matrix bitwise equal the plain one's, one and several rows; the affine format's dense matrices too; block-scaled formats refuse it |
+| 2 | Copies | An escaped copy round-trips through rheon's reader and an independent safetensors reader, opens, verifies, and fails verify for a changed code, count, start, fraction, escape or padding; two matrices of one shape and one padded size with different escape counts, through a local catalog and through `Described`; a copy of a copy against its parent and the original, a subset, a whole model folder, with and without checksums; mixed escaped and paletted records; an all-ineligible selection (version 1); a version-1-only reader and an unknown encoding name refused where they resolve. Through the real reader by parts: bytes read straight and through the buffer, for escaped, plain and mixed records, and by whole records apart. On hardware: Qwen4's experts migrated and verified; each rank's largest record and its slots at each budget, from which the replay above is rerun |
+| 3 | Metal: a call's experts in one launch | The listed form, for plain records: every template `Shape::launch` picks, `f32` and `bf16`, 1 to 33 rows an expert, experts of different row counts in one call (3 and 5 rows, whose total fills a tile), gate and up in one launch to their own buffers, an expert with no picks, incompatible matrices in one call (separate launches, each output range kept), offsets past 32 bits (computed, not allocated); bitwise equal to a launch per expert, outputs filled with a byte of their own first; a device that doesn't read by address launches per expert. Every model fixture on Metal gives its bytes; then every routed expert of Qwen4 through production dispatch at 1, 2 and 16 rows. Measured: decode and prompts on both host classes and two hosts, at each setup's tuning, against plan 38's build, with launches and steps a token from the trace |
+| 4 | Metal: the escaped reader and the decoder | Every product `gemv_rows` serves, on escaped matrices, bitwise equal to plain, mixed escaped and plain experts in one call; each fallback (transposed, biased, turns, embedding) through the helper, one decode per distinct matrix, scratch released; the decoder equal to the host's; a corrupt count reads within the tensor. Then every routed expert of Qwen4 through production dispatch at 1, 2 and 16 rows |
+| 4b | The reader by rows | Escaped in place against decoded-then-plain, both listed, at 16, 32, 64 and 128 rows an expert, on both host classes, the same selections, with the scratch's peak; the threshold set from where decoding first is faster, both paths bitwise equal to plain at every count; scratch a call takes and releases |
+| 5 | Dense experts routed on the device | Plain and escaped dense experts picked on the device bitwise equal to the same picks read on the host: an id repeated across rows, different ids in one tile, both combine orders, escape counts that differ; a layer of mixed layouts lands; a full route's absent expert fails and an early route's gives zeros, as today |
+| 6 | Ranks | A made-up model on 2 and 3 emulated ranks with uneven budgets, escaped records on some ranks and not others, both ways, and experts one rank only describes: logits bitwise equal to plain at every step, drafts and rejected checks included, the same token ids, and decoding goes on after a rejection |
+| 7 | CUDA's decoder (its tests wait for a CUDA device) | As step 4's decoder tests; checking them once with the CPU in the device's place checks the tests, not the kernels |
+| 8 | Measured | Below |
+
+## Measuring
+
+As the [measuring skill](../../.agents/skills/bench-protocol/SKILL.md) says, with plan 38's build and step 3's launches in every arm. Qwen4-35B-A3B in `bf16`,
+the ready-made tuning: the 33-token prompt with 512 tokens, the 2,266-token prompt, and the 24 mixed prompts; every run the same token
+ids; each host's file cache purged before every run where the host allows it, else its cached pages reported.
+
+| Arm | Records | Slots | Compares |
+| ---- | ---- | ---- | ---- |
+| A | Plain copies | The budget's | The control |
+| B | Escaped copies | Exactly A's (`store.slots`) | B against A: smaller reads and escaped products, at equal room |
+| C | Escaped copies | The budget's | C against B: more room, with what it changes (routing, guessing). C against A: what a user sees |
+
+- **Where.** One host at each host class's tuning (38 GiB with 64 GB, 24 GiB with 48 GB); two hosts with every expert preloaded, where
+  only products differ, then at budgets where misses return; and one 64 GB host holding every escaped expert, if the host's GPU may use
+  that much (a setting of the host's, not rheon's).
+- **Routing apart from compression.** Crossing into residency changes the route and may turn guessing off, so A, B and C run with
+  routing as it falls for their room, reported per layer; a claim about room alone holds routing and guessing fixed across the arms it
+  compares. A pair of its own isolates the route: the same escaped copy, the same slots and guessing, every expert held, landed against
+  routed on the device. Each run's landings, placement, misses and peak memory are checked.
+- **Reported.** Decode ms a token over a fixed window, launches and steps a token, prompt tokens a second warm, time to the first token cold, loads, bytes and
+  straight reads per disk, the GPU's waits for experts, the rows each expert served per prompt chunk, peak memory, each rank's slots and
+  largest record; residency and placement checked in each run's report.
+- **Deciding** as plan 34 decides: C wins a workload if the 95% interval of its difference from A lies below zero, beyond the drift
+  between A's runs, and the interval of prompts' relative change excludes a loss of more than 1%. The preset's copies become escaped for a host class, and for two hosts, only where
+  C wins there.
+
+## Not in this plan
+
+- **Entropy-coded exponents** (Huffman): records 66.5% of plain, but each restart decodes serially, and no in-register form fits the
+  product's lanes; decoding and then multiplying took 289 µs an expert on the 48 GB host, against 26 for the plain product.
+- **GLM-5.3's 4-bit experts:** their codes carry 3.75 bits of 4, so Huffman makes records 5.2% smaller, but decoding one expert took
+  longer than reading the bytes it saves; palettes stay its encoding.
+- **Delta and frame-of-reference codings** of exponents gave larger records than escapes.
+- **A product arithmetic chosen for a faster decode** (other lanes or sums): a separate decision under [numbers](../design/numbers.md).
+- **Escaped non-expert weights,** read once and resident, and **two tiers** of records, which give back the room.

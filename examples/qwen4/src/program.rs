@@ -6,6 +6,7 @@ use rheon::{
     Backend, Drive, Queue, ReadBack, SequenceState, TensorSource,
     base::{BestTokens, ChoosingOn},
     chat::{Choosing, Defaults},
+    experts_ssd::RowReads,
     experts_store::Recording,
     lower::Lower,
     plan::{Pass, Takes},
@@ -146,7 +147,8 @@ pub fn main() -> Result<(), Box<dyn Error>> {
             println!(
                 "{}",
                 json!({"read_bytes": single.read(), "reads": single.reads(), "landings_per_decode_and_check": single.landings()?,
-                    "layers_asked_ready_late": single.marks().layers(), "guessed_new": single.guessed(), "accuracy": single.accuracy()})
+                    "layers_asked_ready_late": single.marks().layers(), "guessed_new": single.guessed(), "accuracy": single.accuracy(),
+                    "tables": tables(single.table_reads())})
             );
             single.finish()?;
         }
@@ -160,7 +162,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
             println!(
                 "{}",
                 json!({"marks_count_us": lead.marks().means(), "layers_asked_ready_late": lead.marks().layers(),
-                    "read_bytes": lead.read(), "reads": lead.reads()})
+                    "read_bytes": lead.read(), "reads": lead.reads(), "tables": tables(lead.table_reads())})
             );
             // The run's outcome first; then whether the helper stopped and the link closed.
             lead.finish(done.map_err(|e| rheon::Error::Backend(e.to_string())))?;
@@ -252,6 +254,13 @@ where
             "calls_ms": done.calls_ms, "device_choices": [chosen_after - chosen, left_after - left]})
     );
     Ok(())
+}
+
+/// What the n-gram tables read from disk did: gathers, rows found in memory and read, bytes read, and the milliseconds that finishing
+/// gathers waited for reads.
+fn tables(reads: RowReads) -> serde_json::Value {
+    json!({"gathers": reads.gathers, "hits": reads.hits, "misses": reads.misses, "bytes": reads.bytes,
+        "waited_ms": reads.waited.as_secs_f64() * 1e3})
 }
 
 /// How the lead's exchanges went: `counts` of its link, and `policy`, those copied as the other's of a layer landed.

@@ -34,3 +34,9 @@ directory.
 | `metrale-*` | MIT OR Apache-2.0 | Ideas only: crate split, expert LRU with priorities and epoch pins, speculative policies, Python golden generators |
 | `mlx-native` | Unchecked | Ideas only: command scheduling. Check its license before taking code |
 | libp2p | MIT | Ideas only: builder and transport composition |
+| DFloat11 ([arXiv:2504.11651](https://arxiv.org/abs/2504.11651)) | Paper | Ideas only: lossless entropy coding of `bf16` exponents, decoded on the GPU |
+| ZipNN ([arXiv:2411.05239](https://arxiv.org/abs/2411.05239)), NeuZip ([arXiv:2410.20650](https://arxiv.org/abs/2410.20650)) | Papers | Ideas only: floating-point exponents as a separate, low-entropy stream |
+| PFOR, "Super-Scalar RAM-CPU Cache Compression" (Zukowski, Héman, Nes, Boncz; ICDE 2006) | Paper | Ideas only: patched frame of reference, a few bits a value with exceptions stored apart |
+| QMoE ([arXiv:2310.16795](https://arxiv.org/abs/2310.16795)) | Paper | Ideas only: a compressed expert format decoded inside the GPU's kernels |
+| LLM in a flash ([arXiv:2312.11514](https://arxiv.org/abs/2312.11514)) | Paper | Ideas only: weights streamed from flash, laid out so that each read is larger and contiguous |
+| Mixtral offloading ([arXiv:2312.17238](https://arxiv.org/abs/2312.17238)) | Paper | Ideas only: a cache of experts with loads guessed ahead, for a model larger than the device |

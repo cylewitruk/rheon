@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::Path,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, PoisonError, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -22,7 +22,7 @@ use rheon_core::{
 };
 use rheon_experts::{Recording, Stacked, Stacks};
 use rheon_experts_ssd::{
-    DiskRows, Reading, Reads,
+    DiskRows, Reading, Reads, RowReads,
     contiguous::{self, Manifest, Progress},
 };
 use rheon_layers_moe::{Best, Lists, OfScores, Packed, Softmax};
@@ -192,8 +192,27 @@ struct Host<'a, T> {
     tensors: Tensors<'a, T>,
     catalog: Arc<ExpertCatalog<Experts>>,
     store: Arc<Store>,
+    /// The n-gram tables read from disk, as the model opened them.
+    tables: Mutex<Vec<DiskRows>>,
     /// Last, so that if it isn't saved before, it saves what the rest let go of.
     saved: Option<metal::Saved>,
+}
+
+impl<T> Host<'_, T> {
+    /// What its tables read from disk have done so far, together.
+    fn table_reads(&self) -> RowReads {
+        let tables = self.tables.lock().unwrap_or_else(PoisonError::into_inner);
+        tables
+            .iter()
+            .map(DiskRows::reads)
+            .fold(RowReads::default(), |all, one| RowReads {
+                gathers: all.gathers + one.gathers,
+                hits: all.hits + one.hits,
+                misses: all.misses + one.misses,
+                bytes: all.bytes + one.bytes,
+                waited: all.waited + one.waited,
+            })
+    }
 }
 
 impl<T> Host<'_, T> {
@@ -445,6 +464,7 @@ fn host<'a, T: TensorSource, L: Requests>(
         tensors,
         catalog,
         store: Arc::new(store),
+        tables: Mutex::default(),
         saved,
     })
 }
@@ -456,7 +476,12 @@ fn model<T: TensorSource>(host: &Host<'_, T>, dir: &Path, tables: &TableSettings
         threads: tables.threads,
         budget: bytes(tables.cache_mib, 1 << 20)?,
     };
-    let open = |names: &[String]| DiskRows::open(dir, names, reading);
+    let open = |names: &[String]| {
+        let rows = DiskRows::open(dir, names, reading)?;
+        let mut tables = host.tables.lock().unwrap_or_else(PoisonError::into_inner);
+        tables.push(rows.clone());
+        Ok(rows)
+    };
     load_with_rows(
         Arc::clone(&host.backend),
         &host.config,
@@ -539,6 +564,11 @@ fn lead_on<'a, T: TensorSource>(
 }
 
 impl<T> Lead<'_, T> {
+    /// What its n-gram tables read from disk have done so far.
+    pub fn table_reads(&self) -> RowReads {
+        self.host.table_reads()
+    }
+
     /// The engine.
     pub const fn engine(&mut self) -> &mut Leading {
         self.routing.engine()
@@ -666,6 +696,11 @@ impl<T> Single<'_, T> {
     /// Of each layer's experts, how many were loaded already when asked for, if it guesses.
     pub fn marks(&self) -> &Marks {
         self.routing.marks()
+    }
+
+    /// What its n-gram tables read from disk have done so far.
+    pub fn table_reads(&self) -> RowReads {
+        self.host.table_reads()
     }
 
     /// How many experts it guessed, and how many of them weren't loaded yet; none if it doesn't guess.
