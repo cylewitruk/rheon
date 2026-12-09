@@ -17,11 +17,13 @@ rheon-mixers.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
-rheon-backend-cpu = { workspace = true, features = ["attn", "ffn", "residual"] }
+half.workspace = true
+rheon-backend-cpu = { workspace = true, features = ["attn", "base", "ffn", "residual"] }
 rheon-sample.workspace = true
 rheon-sched-single.workspace = true
 rheon-settings.workspace = true
 rheon-states.workspace = true
+rheon-train.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
 

@@ -170,6 +170,18 @@ pub trait TermBack<B: Backend>: Term<B> {
 
     /// Encodes the end of `grads`, and gives the record's gradient.
     fn finish(backend: &B, batch: &mut B::Batch, grads: Self::Grads) -> Result<Self::Gradient>;
+
+    /// `record`'s trainable tensors, `f32`: none where its parameters aren't buffers, which leaves it nothing to step.
+    fn params(record: &Self::Record) -> Vec<&B::Buffer>;
+
+    /// The tensors of `gradient`, in the order of its record's [`params`](Self::params).
+    fn gradients(gradient: &Self::Gradient) -> Vec<&B::Buffer>;
+
+    /// `record` rebuilt with new tensors `params`, in the order of [`params`](Self::params). Fails unless they fit it.
+    fn rebuilt(record: &Self::Record, params: Vec<B::Buffer>) -> Result<Self::Record>;
+
+    /// Fails unless `record` fits every product that `old` fits.
+    fn fits_as(record: &Self::Record, old: &Self::Record) -> Result<()>;
 }
 
 /// Fails unless `rows` hold a base output exactly when term `T` reads it, and `dbase` is asked for only of a term that does.
@@ -334,6 +346,40 @@ where
         })
     }
 
+    /// `a`, then `b`.
+    fn params(record: &LowRankRecord<B>) -> Vec<&B::Buffer> {
+        vec![&record.a, &record.b]
+    }
+
+    fn gradients(gradient: &LowRankGradient<B>) -> Vec<&B::Buffer> {
+        vec![&gradient.a, &gradient.b]
+    }
+
+    fn rebuilt(record: &LowRankRecord<B>, params: Vec<B::Buffer>) -> Result<LowRankRecord<B>> {
+        let [a, b]: [B::Buffer; 2] = params
+            .try_into()
+            .map_err(|_| Error::Shape("a low-rank term of other than two factors".into()))?;
+        let rebuilt = LowRankRecord {
+            a,
+            b,
+            rank: record.rank,
+            scale: record.scale,
+        };
+        Self::fits_as(&rebuilt, record)?;
+        Ok(rebuilt)
+    }
+
+    /// Of the same rank and factors' sizes.
+    fn fits_as(record: &LowRankRecord<B>, old: &LowRankRecord<B>) -> Result<()> {
+        let (sizes, old) = (record.sizes()?, old.sizes()?);
+        if sizes != old {
+            return Err(Error::Shape(format!(
+                "low-rank factors of {sizes:?} for a term of {old:?}"
+            )));
+        }
+        Ok(())
+    }
+
     fn finish(backend: &B, batch: &mut B::Batch, grads: Self::Grads) -> Result<LowRankGradient<B>> {
         batch.atomically(|batch| {
             Ok(LowRankGradient {
@@ -370,6 +416,22 @@ impl<B: Backend> TermBack<B> for NoTerm {
 
     fn finish(_: &B, _: &mut B::Batch, grads: Infallible) -> Result<Infallible> {
         match grads {}
+    }
+
+    fn params(record: &Infallible) -> Vec<&B::Buffer> {
+        match *record {}
+    }
+
+    fn gradients(gradient: &Infallible) -> Vec<&B::Buffer> {
+        match *gradient {}
+    }
+
+    fn rebuilt(record: &Infallible, _: Vec<B::Buffer>) -> Result<Infallible> {
+        match *record {}
+    }
+
+    fn fits_as(record: &Infallible, _: &Infallible) -> Result<()> {
+        match *record {}
     }
 }
 

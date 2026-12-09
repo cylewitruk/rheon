@@ -1818,6 +1818,7 @@ dependencies = [
 name = "rheon-arch-llama"
 version = "0.1.0"
 dependencies = [
+ "half",
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-decoder",
@@ -1830,6 +1831,7 @@ dependencies = [
  "rheon-sched-single",
  "rheon-settings",
  "rheon-states",
+ "rheon-train",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
@@ -2252,6 +2254,15 @@ dependencies = [
  "serde_json",
  "tiktoken-rs",
  "tokenizers",
+]
+
+[[package]]
+name = "rheon-train"
+version = "0.1.0"
+dependencies = [
+ "rheon-backend-cpu",
+ "rheon-core",
+ "rheon-layers-base",
 ]
 
 [[package]]

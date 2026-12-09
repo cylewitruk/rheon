@@ -47,7 +47,7 @@ pub use experts::{
     SlotStatus,
 };
 pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing};
-pub use params::{ParamUse, ProductKey};
+pub use params::{ParamKey, ParamUse, ProductKey};
 pub use pins::{Landed, Pins};
 pub use quant::{
     Dense, DenseLayout, DenseMatrix, Encoded, Encoding, HostMatrix, Layout, PLAIN, QuantFormat,

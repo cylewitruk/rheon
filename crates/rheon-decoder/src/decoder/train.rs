@@ -1,0 +1,665 @@
+//! A decoder's statistics and backward: its training plans' own stages lowered, and its terms' records trained.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+    sync::Arc,
+};
+
+use rheon_core::{
+    Backend, DType, DeviceBuffer as _, Error, ParamKey, ParamUse, ProductKey, RecordArithmetic,
+    Result, TensorDesc,
+    capability::{Stats, Trains},
+    ir::{Back, Block, Bound, GradientUse, Stage, Training, ValueId, ValueKind, Wiring},
+    lower::LowerCx,
+    params::Lent,
+};
+use rheon_layers_base::{
+    AddGradient, Contribution, CopyRows, ExactTerm, Gather, LinearGrad, ProductGrads, SlotVisit,
+    TermBack, TermRecords, TermSlot, TokenStats, TokenStatsBack, within,
+};
+use rheon_layers_residual::{Residual, ResidualBack, Streams as _};
+use rheon_mixers::{Mixer, MixerBack, MixerSlots, StatesBack};
+use rheon_states::{StateBack, States};
+
+use super::{Decoder, KeptOf, StateOf, layers};
+use crate::{
+    Asked, Blocking, DraftJoin, Ends, EndsBack, EndsSlots, EndsStats, ExpertPart, Feed, FeedBack,
+    FeedSlots, JoinSlots, Model, TokenPart, TokenSlots, Work,
+};
+
+/// The rows of each block of `blocking`, none for the whole chunk.
+const fn rows_a_block(blocking: Blocking) -> Option<NonZeroUsize> {
+    match blocking {
+        Blocking::Whole => None,
+        Blocking::Rows(rows) => Some(rows),
+    }
+}
+
+/// The blocking of a head's statistics that take `block` rows at once, or the whole chunk.
+const fn blocking(block: Option<NonZeroUsize>) -> Blocking {
+    match block {
+        None => Blocking::Whole,
+        Some(rows) => Blocking::Rows(rows),
+    }
+}
+
+/// Its head's statistics, of its training plans.
+impl<M: Model, B, E: ExpertPart<B, M::Quant>, T: ExactTerm<B>> Stats<B> for Decoder<M, B, E, T>
+where
+    B: Residual<M::Shortcut> + TokenStats + CopyRows,
+    M::Mixer: Mixer<B, M::Quant>,
+    M::Feed: Feed<B, M::Quant>,
+    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Ends: EndsStats<B, M::Quant, T>,
+    M::Join: DraftJoin<B, M::Quant>,
+{
+    fn owns_stats(&self, block: &Block) -> bool {
+        matches!(
+            block,
+            Block::HeadStats {
+                targets: ValueKind::Tokens,
+                ..
+            }
+        )
+    }
+
+    fn lower_stats(&self, stage: &Stage, cx: &mut LowerCx<'_, B, Self::State>) -> Result<()> {
+        let Block::HeadStats { block, .. } = stage.block else {
+            return Err(Error::Unsupported(stage.block.name()));
+        };
+        let (b, ends) = (&*self.backend, &self.loaded.ends);
+        let (x, targets) = (
+            cx.values.buffer(stage.inputs[0])?,
+            cx.values.buffer(stage.inputs[1])?,
+        );
+        let rows = TensorDesc::count_rows(DType::U32, 1, targets.byte_len())?;
+        let mut stats = b.alloc_unset(&TensorDesc::new(DType::F32, [rows, 2]))?;
+        let head = M::Ends::borrow(&self.terms.ends);
+        let inputs = [x, targets];
+        let ends = (&ends.1, &head);
+        <M::Ends as EndsStats<B, M::Quant, T>>::score_stats(
+            b,
+            cx.batch,
+            &self.loaded.ends.0,
+            ends,
+            blocking(block),
+            inputs,
+            &mut stats,
+        )?;
+        cx.values.bind(stage.outputs[0], Bound::Buffer(stats))
+    }
+
+    fn statistics(&self, rows: usize) -> Result<Training> {
+        let (b, ends) = (&*self.backend, &self.loaded.ends);
+        let head = M::Ends::borrow(&self.terms.ends);
+        let shape = [rows, self.loaded.shortcut.hidden()];
+        let (wanted, budget) = self.head;
+        let path = <M::Ends as EndsStats<B, M::Quant, T>>::path(
+            b,
+            (&ends.0, &head),
+            shape,
+            wanted,
+            budget,
+        )?;
+        Ok(Training {
+            uses: Vec::new(),
+            head: rows_a_block(path),
+        })
+    }
+}
+
+/// Where a trained term's product is used: its part's, or the head's.
+fn used(product: &ProductKey) -> Result<ParamUse> {
+    match product.segments() {
+        [parts, at, ..] if parts == "parts" => at
+            .parse()
+            .map(ParamUse::Part)
+            .map_err(|_| Error::InvalidConfig(format!("a term of no part, at {product}"))),
+        [ends, ..] if ends == "ends" => Ok(ParamUse::Ends),
+        _ => Err(Error::Unsupported(
+            "training a term of the layer that guesses' join",
+        )),
+    }
+}
+
+/// A visit that puts in each slot whose term `records` has the gradient in progress that `lent` lends for its address.
+fn lend<'a, R, G, W>(
+    lent: &'a impl Lent<G, W>,
+    records: &'a TermRecords<&R>,
+) -> impl SlotVisit<G> + 'a {
+    move |path: &[&str], slot: &mut TermSlot<G>| {
+        let key = ProductKey::new(path)?;
+        if let Some((_, at)) = records.get(&key)
+            && let Some(grads) = lent.take(&ParamKey::Term(key))
+        {
+            *slot = Some((grads, *at));
+        }
+        Ok(())
+    }
+}
+
+/// A visit that gives each slot's gradient in progress back to `lent`.
+fn give_back<G, W>(lent: &impl Lent<G, W>) -> impl SlotVisit<G> + '_ {
+    move |path: &[&str], slot: &mut TermSlot<G>| {
+        if let Some((grads, _)) = slot.take() {
+            lent.give(&ParamKey::Term(ProductKey::new(path)?), grads);
+        }
+        Ok(())
+    }
+}
+
+/// An `f32` gradient of `rows` rows of `width` values, to be written.
+fn gradient<B: Backend>(backend: &B, [rows, width]: [usize; 2]) -> Result<B::Buffer> {
+    backend.alloc_unset(&TensorDesc::new(DType::F32, [rows, width]))
+}
+
+/// What the gradient of rows of `desc`'s shape is: the same shape, `f32`.
+fn gradient_of<B: Backend>(backend: &B, desc: &TensorDesc) -> Result<B::Buffer> {
+    backend.alloc_unset(&TensorDesc::new(DType::F32, desc.shape.clone()))
+}
+
+/// Value `id` of the wiring, which the stage must have.
+fn needed(value: Option<ValueId>, what: &str) -> Result<ValueId> {
+    value.ok_or_else(|| Error::InvalidConfig(format!("a backward without its {what}")))
+}
+
+impl<M: Model, B, E: ExpertPart<B, M::Quant>, T> Trains<B> for Decoder<M, B, E, T>
+where
+    B: Residual<M::Shortcut>
+        + ResidualBack<M::Shortcut>
+        + TokenStatsBack
+        + CopyRows
+        + AddGradient
+        + LinearGrad,
+    T: ExactTerm<B> + TermBack<B>,
+    M::Mixer: MixerBack<B, M::Quant> + MixerSlots<B, M::Quant>,
+    <M::Mixer as Mixer<B, M::Quant>>::State: StateBack<B>,
+    M::Feed: FeedBack<B, M::Quant> + FeedSlots<B, M::Quant>,
+    M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
+    M::Ends: EndsBack<B, M::Quant, T> + EndsSlots<B, M::Quant>,
+    M::Join: JoinSlots<B, M::Quant>,
+{
+    type Grads = T::Grads;
+    type Gradient = T::Gradient;
+    type Record = T::Record;
+    type Written = <<M::Mixer as Mixer<B, M::Quant>>::State as StateBack<B>>::Written;
+
+    fn state(&self) -> Result<Self::State> {
+        Decoder::state(self)
+    }
+
+    fn uses(&self, keys: &[ParamKey], rows: usize) -> Result<Training> {
+        let records = self.term_records()?;
+        let mut uses = BTreeSet::new();
+        for key in keys {
+            let ParamKey::Term(product) = key;
+            let (record, _) = records
+                .get(product)
+                .ok_or_else(|| Error::InvalidConfig(format!("no term at {product} to train")))?;
+            if T::params(record).is_empty() {
+                return Err(Error::InvalidConfig(format!(
+                    "a term at {product} with nothing to step"
+                )));
+            }
+            uses.insert(used(product)?);
+        }
+        let asked = Asked {
+            dx: uses
+                .iter()
+                .any(|used| matches!(used, ParamUse::Part(_)))
+                .then_some(false),
+            head: false,
+            terms: uses.contains(&ParamUse::Ends),
+        };
+        let (b, ends) = (&*self.backend, &self.loaded.ends);
+        let head = M::Ends::borrow(&self.terms.ends);
+        let shape = [rows, self.loaded.shortcut.hidden()];
+        let path = <M::Ends as EndsBack<B, M::Quant, T>>::path(
+            b,
+            (&ends.0, &head),
+            shape,
+            self.head,
+            asked,
+        )?;
+        Ok(Training {
+            uses: uses.into_iter().collect(),
+            head: rows_a_block(path),
+        })
+    }
+
+    fn grads(&self, key: &ParamKey) -> Result<T::Grads> {
+        T::grads(&self.backend, self.record(key)?)
+    }
+
+    fn finish(&self, batch: &mut B::Batch, grads: T::Grads) -> Result<T::Gradient> {
+        T::finish(&self.backend, batch, grads)
+    }
+
+    fn gradients(gradient: &T::Gradient) -> Vec<&B::Buffer> {
+        T::gradients(gradient)
+    }
+
+    fn params(&self, key: &ParamKey) -> Result<Vec<&B::Buffer>> {
+        Ok(T::params(self.record(key)?))
+    }
+
+    fn rebuilt(&self, key: &ParamKey, params: Vec<B::Buffer>) -> Result<T::Record> {
+        T::rebuilt(self.record(key)?, params)
+    }
+
+    fn publish(&mut self, records: Vec<(ParamKey, T::Record)>) -> Result<()> {
+        let mut new = BTreeMap::new();
+        for (ParamKey::Term(product), record) in records {
+            if new.insert(product.clone(), record).is_some() {
+                return Err(Error::InvalidConfig(format!("two terms for {product}")));
+            }
+        }
+        self.replace_records(new)?;
+        // A model of its own: sequences of the one before are refused.
+        self.states = self.states.to_vec().into();
+        Ok(())
+    }
+
+    fn owns_back(&self, back: &Back) -> bool {
+        matches!(
+            back.of,
+            Block::Attention { .. }
+                | Block::FeedForward { .. }
+                | Block::ResidualEnter { .. }
+                | Block::ResidualExit
+                | Block::ResidualMerge { norm: 0 }
+                | Block::HeadStats {
+                    targets: ValueKind::Tokens,
+                    ..
+                }
+        )
+    }
+
+    fn lower_back(
+        &self,
+        stage: &Stage,
+        lent: &impl Lent<T::Grads, Self::Written>,
+        cx: &mut LowerCx<'_, B, Self::State>,
+    ) -> Result<()> {
+        if !cx
+            .sequences
+            .iter()
+            .all(|s| Arc::ptr_eq(s.model(), &self.states))
+        {
+            return Err(Error::InvalidConfig("a sequence of another model".into()));
+        }
+        let Block::Back(back) = &stage.block else {
+            return Err(Error::Unsupported(stage.block.name()));
+        };
+        let wiring = back.wiring(&stage.inputs, &stage.outputs)?;
+        match &back.of {
+            Block::Attention { sublayer } => {
+                self.attention_back(*sublayer, (back, &wiring), lent, cx)
+            }
+            Block::FeedForward {
+                sublayer,
+                arithmetic,
+            } => self.feed_back((*sublayer, arithmetic), &wiring, lent, cx),
+            Block::HeadStats { block, .. } => self.head_back(*block, &wiring, lent, cx),
+            _ => self.residual_back(&back.of, &wiring, cx),
+        }
+    }
+}
+
+/// The context a decoder's stages lower in.
+type Cx<'a, 'c, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
+
+impl<M: Model, B, E: ExpertPart<B, M::Quant>, T> Decoder<M, B, E, T>
+where
+    B: Residual<M::Shortcut>
+        + ResidualBack<M::Shortcut>
+        + TokenStatsBack
+        + CopyRows
+        + AddGradient
+        + LinearGrad,
+    T: ExactTerm<B> + TermBack<B>,
+    M::Mixer: MixerBack<B, M::Quant> + MixerSlots<B, M::Quant>,
+    <M::Mixer as Mixer<B, M::Quant>>::State: StateBack<B>,
+    M::Feed: FeedBack<B, M::Quant> + FeedSlots<B, M::Quant>,
+    M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
+    M::Ends: EndsBack<B, M::Quant, T> + EndsSlots<B, M::Quant>,
+    M::Join: JoinSlots<B, M::Quant>,
+{
+    /// Puts each of `records` in its product's slot, a slot of a term that it fits as. Fails, changing nothing, if the slots' visit
+    /// fails, or a record has no slot or doesn't fit as the one there.
+    fn replace_records(&mut self, mut records: BTreeMap<ProductKey, T::Record>) -> Result<()> {
+        // First the visit of the terms borrowed, which changes nothing: slots of other kinds fail here, and each record is checked
+        // against the one it replaces.
+        let full = self.term_records()?;
+        for (product, record) in &records {
+            let (old, _) = full
+                .get(product)
+                .ok_or_else(|| Error::InvalidConfig(format!("no term at {product} to replace")))?;
+            T::fits_as(record, old)?;
+        }
+        // Then the visit that replaces, whose visitor never fails, so neither does the visit.
+        self.visit_records(&mut |path: &[&str], slot: &mut TermSlot<T::Record>| {
+            if let (Some((own, _)), Ok(product)) = (slot.as_mut(), ProductKey::new(path))
+                && let Some(record) = records.remove(&product)
+            {
+                *own = record;
+            }
+            Ok(())
+        })
+    }
+
+    /// Visits the slots of the model's own terms with `visit`.
+    fn visit_records(&mut self, visit: &mut impl SlotVisit<T::Record>) -> Result<()> {
+        let terms = &mut self.terms;
+        super::visit_slots::<M, B, T::Record>(
+            &self.loaded,
+            &mut terms.parts,
+            &mut terms.ends,
+            &mut terms.join,
+            visit,
+        )
+    }
+
+    /// The record of the term at `key`.
+    fn record(&self, key: &ParamKey) -> Result<&T::Record> {
+        let ParamKey::Term(product) = key;
+        let records = self.term_records()?;
+        let found = records.get(product).map(|(record, _)| *record);
+        found.ok_or_else(|| Error::InvalidConfig(format!("no term at {product}")))
+    }
+
+    /// The backward of part `sublayer`'s mixer.
+    fn attention_back(
+        &self,
+        sublayer: u16,
+        (back, wiring): (&Back, &Wiring),
+        lent: &impl Lent<T::Grads, <Self as Trains<B>>::Written>,
+        cx: &mut Cx<'_, '_, M, B>,
+    ) -> Result<()> {
+        let b = &*self.backend;
+        let Work::Mixer((used, params, weights)) = &self.part(sublayer)?.work else {
+            return Err(super::other_kind(sublayer));
+        };
+        let Work::Mixer(terms) = self.part_terms(sublayer)? else {
+            return Err(super::other_kind(sublayer));
+        };
+        let at = sublayer.to_string();
+        let layer = (params, weights);
+        let x = cx.values.buffer(needed(wiring.inputs[0], "input")?)?;
+        let dy = wiring.gradients[0]
+            .map(|dy| cx.values.buffer(dy))
+            .transpose()?;
+        let rows = TensorDesc::count_rows(
+            self.loaded.shortcut.dtype(),
+            self.loaded.shortcut.hidden(),
+            x.byte_len(),
+        )?;
+        let mut dx = match wiring.contributions[0] {
+            Some(_) => Some(gradient(b, [rows, self.loaded.shortcut.hidden()])?),
+            None => None,
+        };
+        let shape = cx.shape();
+        let sequences = cx.sequences.iter().len();
+        let mut states = layers(cx.sequences.read(used.state)?)?;
+        let mut records = Gather::new();
+        let mut borrowed = M::Mixer::borrow(terms);
+        M::Mixer::slots(
+            layer,
+            &mut borrowed,
+            used.effect,
+            &mut within(&at, &mut within("parts", &mut records)),
+        )?;
+        let records = records.records();
+        let terms = M::Mixer::borrow(terms);
+        // The places of what the step wrote, where this stage adds there or takes them.
+        let given = (back.states.iter())
+            .any(|g: &GradientUse| g.state == used.state && (g.reads || g.adds_step));
+        let mut places = given.then(|| lent.places(used.state, sequences));
+        // Whatever lending or encoding gives, every loan goes back.
+        let mut grads = <M::Mixer as Mixer<B, M::Quant>>::Terms::<T::Grads>::default();
+        let encoded = M::Mixer::slots(
+            layer,
+            &mut grads,
+            used.effect,
+            &mut within(&at, &mut within("parts", &mut lend(lent, &records))),
+        )
+        .and_then(|()| {
+            let states = StatesBack {
+                effect: used.effect,
+                held: &mut states,
+                written: places.as_deref_mut(),
+            };
+            M::Mixer::encode_back::<T>(
+                b,
+                cx.batch,
+                params,
+                (weights, &terms, &mut grads),
+                shape,
+                states,
+                (x, dy),
+                dx.as_mut().map(Contribution::written),
+            )
+        });
+        if let Some(places) = places {
+            lent.give_places(used.state, places);
+        }
+        let returned = M::Mixer::slots(
+            layer,
+            &mut grads,
+            used.effect,
+            &mut within(&at, &mut within("parts", &mut give_back(lent))),
+        );
+        encoded?;
+        returned?;
+        match (wiring.contributions[0], dx) {
+            (Some(at), Some(dx)) => cx.values.bind(at, Bound::Buffer(dx)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The backward of part `sublayer`'s feed, of products of `arithmetic`.
+    fn feed_back(
+        &self,
+        (sublayer, arithmetic): (u16, &RecordArithmetic),
+        wiring: &Wiring,
+        lent: &impl Lent<T::Grads, <Self as Trains<B>>::Written>,
+        cx: &mut Cx<'_, '_, M, B>,
+    ) -> Result<()> {
+        let b = &*self.backend;
+        let (Work::Feed((params, weights)) | Work::Experts(_, Some((params, weights)))) =
+            &self.part(sublayer)?.work
+        else {
+            return Err(super::other_kind(sublayer));
+        };
+        let none = Default::default();
+        let terms = match self.part_terms(sublayer)? {
+            Work::Feed(terms) | Work::Experts(_, Some(terms)) => terms,
+            Work::Experts(_, None) => &none,
+            _ => return Err(super::other_kind(sublayer)),
+        };
+        let at = sublayer.to_string();
+        let layer = (params, weights);
+        let x = cx.values.buffer(needed(wiring.inputs[0], "input")?)?;
+        let dy = cx
+            .values
+            .buffer(needed(wiring.gradients[0], "output's gradient")?)?;
+        let rows = TensorDesc::count_rows(
+            self.loaded.shortcut.dtype(),
+            self.loaded.shortcut.hidden(),
+            x.byte_len(),
+        )?;
+        let mut dx = match wiring.contributions[0] {
+            Some(_) => Some(gradient(b, [rows, self.loaded.shortcut.hidden()])?),
+            None => None,
+        };
+        let mut records = Gather::new();
+        let mut borrowed = M::Feed::borrow(terms);
+        M::Feed::slots(
+            layer,
+            &mut borrowed,
+            &mut within(&at, &mut within("parts", &mut records)),
+        )?;
+        let records = records.records();
+        let terms = M::Feed::borrow(terms);
+        // Whatever lending or encoding gives, every loan goes back.
+        let mut grads = <M::Feed as Feed<B, M::Quant>>::Terms::<T::Grads>::default();
+        let encoded = M::Feed::slots(
+            layer,
+            &mut grads,
+            &mut within(&at, &mut within("parts", &mut lend(lent, &records))),
+        )
+        .and_then(|()| {
+            M::Feed::encode_back::<T>(
+                b,
+                cx.batch,
+                params,
+                weights,
+                (&terms, &mut grads),
+                arithmetic,
+                [x, dy],
+                dx.as_mut().map(Contribution::written),
+            )
+        });
+        let returned = M::Feed::slots(
+            layer,
+            &mut grads,
+            &mut within(&at, &mut within("parts", &mut give_back(lent))),
+        );
+        encoded?;
+        returned?;
+        match (wiring.contributions[0], dx) {
+            (Some(at), Some(dx)) => cx.values.bind(at, Bound::Buffer(dx)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The backward of the head's statistics, over blocks of `block` rows.
+    fn head_back(
+        &self,
+        block: Option<NonZeroUsize>,
+        wiring: &Wiring,
+        lent: &impl Lent<T::Grads, <Self as Trains<B>>::Written>,
+        cx: &mut Cx<'_, '_, M, B>,
+    ) -> Result<()> {
+        let (b, ends) = (&*self.backend, &self.loaded.ends);
+        let x = cx.values.buffer(needed(wiring.inputs[0], "rows")?)?;
+        let targets = cx.values.buffer(needed(wiring.inputs[1], "targets")?)?;
+        let dstats = cx
+            .values
+            .buffer(needed(wiring.gradients[0], "statistics' gradient")?)?;
+        let rows = TensorDesc::count_rows(DType::U32, 1, targets.byte_len())?;
+        let mut dx = match wiring.contributions[0] {
+            Some(_) => Some(gradient(b, [rows, self.loaded.shortcut.hidden()])?),
+            None => None,
+        };
+        let mut records = Gather::new();
+        let mut borrowed = M::Ends::borrow(&self.terms.ends);
+        M::Ends::slots(&ends.1, &mut borrowed, &mut within("ends", &mut records))?;
+        let records = records.records();
+        let head = M::Ends::borrow(&self.terms.ends);
+        // Whatever lending or encoding gives, every loan goes back.
+        let mut grads = <M::Ends as Ends<B, M::Quant>>::Terms::<T::Grads>::default();
+        let encoded = M::Ends::slots(
+            &ends.1,
+            &mut grads,
+            &mut within("ends", &mut lend(lent, &records)),
+        )
+        .and_then(|()| {
+            let asked = ProductGrads::input(dx.as_mut().map(Contribution::written));
+            <M::Ends as EndsBack<B, M::Quant, T>>::score_stats_back(
+                b,
+                cx.batch,
+                &ends.0,
+                (&ends.1, &head, &mut grads),
+                blocking(block),
+                [x, targets],
+                dstats,
+                asked,
+            )
+        });
+        let returned = M::Ends::slots(
+            &ends.1,
+            &mut grads,
+            &mut within("ends", &mut give_back(lent)),
+        );
+        encoded?;
+        returned?;
+        match (wiring.contributions[0], dx) {
+            (Some(at), Some(dx)) => cx.values.bind(at, Bound::Buffer(dx)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The backward of a residual stage, `of`.
+    fn residual_back(&self, of: &Block, wiring: &Wiring, cx: &mut Cx<'_, '_, M, B>) -> Result<()> {
+        let (b, shortcut) = (&*self.backend, &self.loaded.shortcut);
+        let v = &*cx.values;
+        match *of {
+            Block::ResidualEnter { sublayer } => {
+                let weights = self.joins(sublayer)?;
+                let streams = v.buffer(needed(wiring.inputs[0], "streams")?)?;
+                let dinput = wiring.gradients[0].map(|d| v.buffer(d)).transpose()?;
+                let dmix = wiring.gradients[1].map(|d| v.mix(d)).transpose()?;
+                let Some(at) = wiring.contributions[0] else {
+                    return Ok(());
+                };
+                let rows = shortcut.stream_rows(streams)?;
+                let mut dstreams = gradient_of(b, &shortcut.streams(rows))?;
+                let written = Contribution::written(&mut dstreams);
+                b.enter_back(cx.batch, shortcut, weights, streams, dinput, dmix, written)?;
+                cx.values.bind(at, Bound::Buffer(dstreams))
+            }
+            Block::ResidualExit => {
+                let streams = v.buffer(needed(wiring.inputs[0], "streams")?)?;
+                let output = v.buffer(needed(wiring.inputs[1], "output")?)?;
+                let mix = v.mix(needed(wiring.inputs[2], "mix")?)?;
+                let dnext = v.buffer(needed(wiring.gradients[0], "next streams' gradient")?)?;
+                let rows = shortcut.stream_rows(streams)?;
+                let mut dstreams = match wiring.contributions[0] {
+                    Some(_) => Some(gradient_of(b, &shortcut.streams(rows))?),
+                    None => None,
+                };
+                let mut doutput = match wiring.contributions[1] {
+                    Some(_) => Some(gradient_of(b, &shortcut.rows(rows))?),
+                    None => None,
+                };
+                let gradients = [
+                    dstreams.as_mut().map(Contribution::written),
+                    doutput.as_mut().map(Contribution::written),
+                ];
+                let saved = [Some(streams), Some(output)];
+                let dmix = b.exit_back(cx.batch, shortcut, saved, mix, dnext, gradients)?;
+                for (at, buffer) in wiring.contributions.iter().zip([dstreams, doutput]) {
+                    if let (Some(at), Some(buffer)) = (at, buffer) {
+                        cx.values.bind(*at, Bound::Buffer(buffer))?;
+                    }
+                }
+                match wiring.contributions[2] {
+                    Some(at) => cx.values.bind(at, Bound::Mix(dmix)),
+                    None => Ok(()),
+                }
+            }
+            Block::ResidualMerge { norm: 0 } => {
+                let streams = v.buffer(needed(wiring.inputs[0], "streams")?)?;
+                let dout = v.buffer(needed(wiring.gradients[0], "output's gradient")?)?;
+                let Some(at) = wiring.contributions[0] else {
+                    return Ok(());
+                };
+                let rows = shortcut.stream_rows(streams)?;
+                let mut dstreams = gradient_of(b, &shortcut.streams(rows))?;
+                let written = Contribution::written(&mut dstreams);
+                b.merge_back(
+                    cx.batch,
+                    shortcut,
+                    &self.loaded.last,
+                    streams,
+                    dout,
+                    written,
+                )?;
+                cx.values.bind(at, Bound::Buffer(dstreams))
+            }
+            _ => Err(Error::Unsupported(of.name())),
+        }
+    }
+}

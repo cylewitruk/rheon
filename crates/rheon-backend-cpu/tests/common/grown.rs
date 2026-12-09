@@ -104,6 +104,30 @@ impl TermBack<Backend> for Grown {
         }
     }
 
+    /// None: its `c` is a host value, so nothing steps it.
+    fn params(_: &f32) -> Vec<&Buffer> {
+        Vec::new()
+    }
+
+    fn gradients(_: &Buffer) -> Vec<&Buffer> {
+        Vec::new()
+    }
+
+    fn rebuilt(&c: &f32, params: Vec<Buffer>) -> Result<f32> {
+        if params.is_empty() {
+            Ok(c)
+        } else {
+            Err(Error::Shape(
+                "tensors for a grown term, which has none".into(),
+            ))
+        }
+    }
+
+    /// Any growth fits wherever another does.
+    fn fits_as(_: &f32, _: &f32) -> Result<()> {
+        Ok(())
+    }
+
     fn finish(
         backend: &Backend,
         batch: &mut <Backend as rheon_core::Backend>::Batch,

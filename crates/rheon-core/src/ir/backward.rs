@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{Backend, Error, ParamUse, Result};
 
-use super::{Block, Effect, Lane, Signature, Stage, StepPlan, ValueId, ValueKind};
+use super::{Block, Effect, Lane, Signature, Stage, StateUse, StepPlan, ValueId, ValueKind};
 
 /// What a stage's backward needs: which of its inputs have a gradient, and which forward values it reads.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -65,6 +65,75 @@ pub struct Back {
     pub operands: Operands,
     /// The gradients of states it uses. Its stage's own [`states`](Stage::states) are empty: those are a forward's.
     pub states: Vec<GradientUse>,
+    /// The states its forward block used, which it reads as the forward's step left them and never writes: its lowering's
+    /// [read-only view](crate::lower::StageSequences::read).
+    pub reads: Vec<StateUse>,
+}
+
+/// Where a derived backward stage's operands are, by what each is of its forward stage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Wiring {
+    /// The gradient of each forward output, where it reads one.
+    pub gradients: Vec<Option<ValueId>>,
+    /// Each forward input, where it reads it.
+    pub inputs: Vec<Option<ValueId>>,
+    /// Each forward output, where it reads it.
+    pub outputs: Vec<Option<ValueId>>,
+    /// Its contribution to the gradient of each forward input, where it gives one.
+    pub contributions: Vec<Option<ValueId>>,
+}
+
+impl Back {
+    /// Where its stage's operands, `inputs` and `outputs`, are, as [`Operands::Derived`] orders them. Fails for a declared
+    /// backward, or operands of other counts than it says.
+    pub fn wiring(&self, inputs: &[ValueId], outputs: &[ValueId]) -> Result<Wiring> {
+        let Operands::Derived {
+            received,
+            emitted,
+            inputs: reads_inputs,
+            outputs: reads_outputs,
+        } = &self.operands
+        else {
+            return Err(Error::Unsupported("the wiring of a declared backward"));
+        };
+        let mut read = inputs.iter().copied();
+        let mut take = |marks: &[bool]| -> Vec<Option<ValueId>> {
+            marks
+                .iter()
+                .map(|&m| if m { read.next() } else { None })
+                .collect()
+        };
+        let gradients = take(received);
+        let inputs_read = take(reads_inputs);
+        let outputs_read = take(reads_outputs);
+        let mut written = outputs.iter().copied();
+        let contributions: Vec<_> = (emitted.iter())
+            .map(|&m| if m { written.next() } else { None })
+            .collect();
+        let counted = |marks: &[bool], got: &[Option<ValueId>]| {
+            marks.iter().filter(|&&m| m).count() == got.iter().flatten().count()
+        };
+        let whole = counted(received, &gradients)
+            && counted(reads_inputs, &inputs_read)
+            && counted(reads_outputs, &outputs_read)
+            && counted(emitted, &contributions)
+            && read.next().is_none()
+            && written.next().is_none();
+        if !whole {
+            return Err(Error::InvalidConfig(format!(
+                "a backward of {} with {} inputs and {} outputs",
+                self.of.name(),
+                inputs.len(),
+                outputs.len()
+            )));
+        }
+        Ok(Wiring {
+            gradients,
+            inputs: inputs_read,
+            outputs: outputs_read,
+            contributions,
+        })
+    }
 }
 
 /// What a backward stage reads and writes.
@@ -882,6 +951,7 @@ impl<B: Backend> Builder<'_, B> {
                 outputs: stage.grads.reads_outputs.clone(),
             },
             states,
+            reads: stage.states.clone(),
         };
         let at = self
             .plan

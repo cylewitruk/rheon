@@ -13,6 +13,40 @@ pub enum ParamUse {
     Experts(u16),
     /// Rows of table `0` that the step's tokens name.
     Rows(u16),
+    /// Those of the model's ends: its head's term.
+    Ends,
+}
+
+/// What a step's backward lends its stages: its trained records' gradients in progress `G`, by key, and the places of the gradient
+/// of what each sequence's step wrote of a state, `W` each, for the stages that add there or take them. A stage that fails may not
+/// give back what it took: a step that fails to encode drops its lender.
+pub trait Lent<G, W> {
+    /// Takes `key`'s, if it trains; a stage gives it back once it is encoded.
+    fn take(&self, key: &ParamKey) -> Option<G>;
+
+    /// Gives back `key`'s.
+    fn give(&self, key: &ParamKey, grads: G);
+
+    /// Takes state `state`'s places, one for each of the step's `sequences`, empty where nothing came yet; a stage gives them back.
+    fn places(&self, state: u16, sequences: usize) -> Vec<Option<W>>;
+
+    /// Gives back state `state`'s places.
+    fn give_places(&self, state: u16, places: Vec<Option<W>>);
+}
+
+/// A trainable parameter record of a model.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ParamKey {
+    /// A product's term.
+    Term(ProductKey),
+}
+
+impl fmt::Display for ParamKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Term(product) => product.fmt(f),
+        }
+    }
 }
 
 /// A product's address in its model: a path of segments, the model's own first (the decoder's `parts.4`, GLM-5's `layers.2`), its

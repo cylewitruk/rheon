@@ -15,8 +15,8 @@ mod term;
 mod term_back;
 
 pub use back::{
-    AddGradient, Contribution, ElementwiseBack, ExactLinearBack, GradOrder, LinearBack, LinearGrad,
-    RmsNormBack, RmsNormOnceBack, Running, Shares,
+    AdamParams, AdamStep, AddGradient, Contribution, ElementwiseBack, ExactLinearBack, GradOrder,
+    LinearBack, LinearGrad, RmsNormBack, RmsNormOnceBack, Running, Shares,
 };
 pub use choose::{
     Choices, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome, kernel_chooses,

@@ -245,3 +245,32 @@ impl<'a, B: Backend> Shares<'a, B> {
         }
     }
 }
+
+/// What an Adam step is given: its rate, its moments' decays, its `eps`, and the step's number, from one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdamParams {
+    /// The learning rate.
+    pub rate: f64,
+    /// The decays of the first and second moments.
+    pub betas: [f64; 2],
+    /// What is added to the second moment's root.
+    pub eps: f64,
+    /// The step's number, from one.
+    pub step: u32,
+}
+
+/// Adam's step of `f32` tensors.
+pub trait AdamStep: Backend {
+    /// Encodes, for each element of a parameter, its gradient and its moments (`inputs`: parameter, gradient, first moment, second
+    /// moment), its next moments and parameter, into `next` (first moment, second moment, parameter), as `torch.optim.Adam`'s
+    /// single-tensor path computes them on the CPU: `m.lerp_(g, 1 − β₁)`, `v.mul_(β₂).addcmul_(g, g, 1 − β₂)` and
+    /// `p.addcdiv_(m, v.sqrt() / √(1 − β₂ᵗ) + eps, −rate / (1 − β₁ᵗ))`, the scalars made in `f64` and rounded to `f32` once. Fails
+    /// unless every tensor is the parameter's size.
+    fn adam_step(
+        &self,
+        batch: &mut Self::Batch,
+        params: &AdamParams,
+        inputs: [&Self::Buffer; 4],
+        next: [&mut Self::Buffer; 3],
+    ) -> Result<()>;
+}
