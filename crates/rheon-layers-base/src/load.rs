@@ -172,7 +172,63 @@ fn check_shape(name: &str, got: &[usize], want: &[usize]) -> Result<()> {
 /// The tensors of matrices stored in shards by rows, each of a shard's parts joined, under the names of the first shard's.
 struct Joined<'a, T> {
     source: &'a T,
-    tensors: HashMap<String, (TensorDesc, Vec<u8>)>,
+    tensors: HashMap<String, Held>,
+}
+
+/// A tensor copied from a source: its descriptor, or its bytes' if its type has no [`DType`](rheon_core::DType), with that type's name
+/// and the tensor's shape.
+struct Held {
+    desc: TensorDesc,
+    raw: Option<RawType>,
+    bytes: Vec<u8>,
+}
+
+/// The name of a tensor's type without a [`DType`](rheon_core::DType), and its shape.
+type RawType = (String, Vec<usize>);
+
+impl Held {
+    /// Tensor `name` of `source`, as [`require_any`](TensorSource::require_any) gives it, and its type's name and its shape if raw.
+    fn find<'s>(
+        source: &'s impl TensorSource,
+        name: &str,
+    ) -> Result<(TensorView<'s>, Option<RawType>)> {
+        let raw = (source.tensor(name).is_none())
+            .then(|| source.raw(name))
+            .flatten()
+            .map(|(dtype, shape, _)| (dtype.to_owned(), shape.to_vec()));
+        Ok((source.require_any(name)?, raw))
+    }
+
+    /// `bytes`, of `rows` rows of a tensor like `desc` and `raw`.
+    fn with_rows(
+        mut desc: TensorDesc,
+        mut raw: Option<RawType>,
+        rows: usize,
+        bytes: Vec<u8>,
+    ) -> Self {
+        desc.shape[0] = rows;
+        if let Some((_, shape)) = &mut raw {
+            shape[0] = rows;
+            let values = shape.iter().try_fold(1_usize, |n, &d| n.checked_mul(d));
+            let size = values.and_then(|values| bytes.len().checked_div(values));
+            if let Some(bytes) = size.and_then(|size| TensorDesc::of_bytes(shape, size)) {
+                desc = bytes;
+            }
+        }
+        Self { desc, raw, bytes }
+    }
+
+    fn tensor(&self) -> Option<TensorView<'_>> {
+        self.raw
+            .is_none()
+            .then(|| TensorView::new(self.desc.clone(), &self.bytes).ok())
+            .flatten()
+    }
+
+    fn raw(&self) -> Option<(&str, &[usize], &[u8])> {
+        let (dtype, shape) = self.raw.as_ref()?;
+        Some((dtype, shape, &self.bytes))
+    }
 }
 
 impl<'a, T: TensorSource> Joined<'a, T> {
@@ -183,22 +239,40 @@ impl<'a, T: TensorSource> Joined<'a, T> {
             .ok_or_else(|| Error::Shape("a matrix of no shards".into()))?;
         let mut tensors = HashMap::with_capacity(first.len());
         for (part, name) in first.iter().enumerate() {
-            let views = (shards.iter())
+            let found = (shards.iter())
                 .map(|shard| {
                     let name = shard.get(part);
                     let name =
                         name.ok_or_else(|| Error::Shape(format!("{shard:?} lacks part {part}")))?;
-                    source.require(name)
+                    Held::find(source, name)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let raw = found[0].1.clone();
+            if let Some((other, _)) = found.iter().find(|(_, other)| {
+                other.as_ref().map(|(dtype, _)| dtype) != raw.as_ref().map(|(dtype, _)| dtype)
+            }) {
+                return Err(Error::Shape(format!(
+                    "{name}: {:?} beside {:?}",
+                    other.desc(),
+                    found[0].0.desc()
+                )));
+            }
+            // A raw part's rows are those of its own shape, as an empty one's bytes don't give its rows' width.
+            let shapes: Vec<(DType, Vec<usize>)> = (found.iter())
+                .map(|(view, raw)| match raw {
+                    Some((_, shape)) => (DType::U8, shape.clone()),
+                    None => (view.desc().dtype, view.desc().shape.clone()),
+                })
+                .collect();
+            let views: Vec<TensorView<'_>> = found.into_iter().map(|(view, _)| view).collect();
             let first_desc = views[0].desc().clone();
+            let (first_dtype, first_shape) = shapes[0].clone();
             let mut rows: usize = 0;
             let mut len: usize = 0;
-            for view in &views {
+            for (view, (dtype, shape)) in views.iter().zip(&shapes) {
                 let desc = view.desc();
-                let fits = desc.dtype == first_desc.dtype
-                    && desc.shape.get(1..) == first_desc.shape.get(1..);
-                let some = desc.shape.first().copied().filter(|_| fits);
+                let fits = *dtype == first_dtype && shape.get(1..) == first_shape.get(1..);
+                let some = shape.first().copied().filter(|_| fits);
                 let some = some.ok_or_else(|| {
                     Error::Shape(format!("{name}: {desc:?} beside {first_desc:?}"))
                 })?;
@@ -216,9 +290,7 @@ impl<'a, T: TensorSource> Joined<'a, T> {
             for view in &views {
                 bytes.extend_from_slice(view.bytes());
             }
-            let mut desc = first_desc;
-            desc.shape[0] = rows;
-            tensors.insert(name.clone(), (desc, bytes));
+            tensors.insert(name.clone(), Held::with_rows(first_desc, raw, rows, bytes));
         }
         Ok(Self { source, tensors })
     }
@@ -226,8 +298,11 @@ impl<'a, T: TensorSource> Joined<'a, T> {
 
 impl<T: TensorSource> TensorSource for Joined<'_, T> {
     fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-        let (desc, bytes) = self.tensors.get(name)?;
-        TensorView::new(desc.clone(), bytes).ok()
+        self.tensors.get(name)?.tensor()
+    }
+
+    fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+        self.tensors.get(name)?.raw()
     }
 
     fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
@@ -238,7 +313,7 @@ impl<T: TensorSource> TensorSource for Joined<'_, T> {
 /// Rows of some of a source's tensors, each of the same rows, one after another.
 struct Gathered<'a, T> {
     source: &'a T,
-    tensors: HashMap<String, (TensorDesc, Vec<u8>)>,
+    tensors: HashMap<String, Held>,
 }
 
 impl<'a, T: TensorSource> Gathered<'a, T> {
@@ -251,7 +326,7 @@ impl<'a, T: TensorSource> Gathered<'a, T> {
         });
         let picked = picked.ok_or_else(|| Error::Shape(format!("rows {ranges:?} of {rows}")))?;
         let tensors = names.iter().map(|name| {
-            let view = source.require(name)?;
+            let (view, raw) = Held::find(source, name)?;
             let desc = view.desc();
             let row = (desc.shape.first() == Some(&rows) && rows > 0)
                 .then(|| view.bytes().len() / rows)
@@ -265,9 +340,10 @@ impl<'a, T: TensorSource> Gathered<'a, T> {
             for range in ranges {
                 bytes.extend_from_slice(&view.bytes()[range.start * row..range.end * row]);
             }
-            let mut shape = desc.shape.clone();
-            shape[0] = picked;
-            Ok((name.clone(), (TensorDesc::new(desc.dtype, shape), bytes)))
+            Ok((
+                name.clone(),
+                Held::with_rows(desc.clone(), raw, picked, bytes),
+            ))
         });
         Ok(Self {
             source,
@@ -278,11 +354,58 @@ impl<'a, T: TensorSource> Gathered<'a, T> {
 
 impl<T: TensorSource> TensorSource for Gathered<'_, T> {
     fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-        let (desc, bytes) = self.tensors.get(name)?;
-        TensorView::new(desc.clone(), bytes).ok()
+        self.tensors.get(name)?.tensor()
+    }
+
+    fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+        self.tensors.get(name)?.raw()
     }
 
     fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
         self.source.stored(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use rheon_core::{DType, TensorDesc, TensorSource, TensorView};
+
+    use super::Joined;
+
+    /// Tensors of a type without a `DType`, by name: their type, shape and bytes.
+    struct Raw(HashMap<&'static str, (&'static str, Vec<usize>, Vec<u8>)>);
+
+    impl TensorSource for Raw {
+        fn tensor(&self, _: &str) -> Option<TensorView<'_>> {
+            None
+        }
+
+        fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+            let (dtype, shape, bytes) = self.0.get(name)?;
+            Some((dtype, shape, bytes))
+        }
+    }
+
+    #[test]
+    fn raw_shards_join_by_their_type_and_shape_an_empty_one_first() {
+        let source = Raw(HashMap::from([
+            ("a", ("I64", vec![0, 4], vec![])),
+            ("b", ("I64", vec![1, 4], vec![3; 32])),
+            ("c", ("I32", vec![1, 4], vec![3; 16])),
+        ]));
+        let shards = |names: &[&str]| -> Vec<Vec<String>> {
+            names.iter().map(|n| vec![(*n).to_owned()]).collect()
+        };
+        let joined = Joined::new(&source, &shards(&["a", "b"])).unwrap();
+        let (dtype, shape, bytes) = joined.raw("a").unwrap();
+        assert_eq!((dtype, shape, bytes.len()), ("I64", &[1, 4][..], 32));
+        assert_eq!(
+            joined.any("a").unwrap().desc(),
+            &TensorDesc::new(DType::U8, [1, 32])
+        );
+        assert!(joined.tensor("a").is_none());
+        assert!(Joined::new(&source, &shards(&["b", "c"])).is_err());
     }
 }

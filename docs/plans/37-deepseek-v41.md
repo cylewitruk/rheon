@@ -16,8 +16,8 @@ output, its n-gram part and gate, its token map and chat format.
 The authors' code: `inference/model.py`, `inference/engram.py` and `inference/kernel.py` of `deepseek-ai/DeepSeek-V4.1-Flash-1017` at
 revision `08c8657f02291e11b6f6b63e0e16014f8e748518`, which the README calls the reference implementation. The base
 `DeepSeek-V4.1-Flash` at `314113f8a7dadb388215396ba5fbee2c610a04d6` has the same inference files, settings, tokenizer and tensor names.
-Step 1 checks whether transformers has the `deepseek_v41` type the settings name; if it does, at a pinned version, it is a second
-check, not the reference.
+Transformers has no `deepseek_v41` type, the one the settings name (5.27.0, and its main branch on 2026-12-09), so the authors' code
+is the only reference.
 
 The reference runs in two ways:
 
@@ -102,16 +102,20 @@ weights and inputs, a state's cache, a model's own rounding. The three the refer
 | Compressed entries | E2M1, clamped to ±6 | 16 | E4M3 | 6 · 2^-9 | `amax / 6` rounded to E4M3, before dividing |
 
 Values are divided by the scale, clamped, rounded to the element type (to nearest, ties to even), and multiplied back in `f32`
-(`kernel.py:74-90`, `kernel.py:159-170`).
+(`kernel.py:74-90`, `kernel.py:159-170`). TileLang's `clamp` is `min(max(x, lo), hi)`, whose NaN follows the target's: on CUDA both
+ignore NaN, so a value that isn't a number becomes the least. Under scales that are powers of two, a block with an infinity has an
+infinite scale, which E8M0 stores as its largest, as CUDA's conversions to FP8 types saturate; a scale rounded to E4M3 is at most 448.
+A product reads its input as stored: each block's sum times the stored scale.
 
 - **Rounding a row in blocks** is a `layers-base` family, `RoundBlocks`, taking a `BlockEncoding`: written back decoded (`T`), or
   packed with its scales.
 - **A format crate, `rheon-quant-fp`,** holds weights in block-scaled floats. It reads `quantization_config`, and owns the logical
-  shapes, the nibble order and the scales: FP4 stays the `I8` `[out, in / 2]` that safetensors has, read through the reader's raw
-  tensors (`Raw`), so core gains no type of half a byte. Layouts: FP8 with 32 × 32 blocks, and its exact per-row form (MXFP8, what
+  shapes and the scales; the order of two values in a byte is core's (`Minifloat::codes`), which packed rows share. FP4 stays
+  the `I8` `[out, in / 2]` that safetensors has, read through the reader's raw tensors (`Raw`), so core gains no type of half a byte. Layouts: FP8 with 32 × 32 blocks, and its exact per-row form (MXFP8, what
   Metal's kernels read); FP4 with a scale per 32 inputs (MXFP4). Block sizes are values: DeepSeek-V3's 128 × 128 is the same layout.
-  With `dynamic` activations, a product rounds its input with `RoundBlocks` first. Products accumulate decoded values in `f32` and
-  round once, as every product does; the reference's sum of scaled block partials differs within the product's bound.
+  With `dynamic` activations, a product rounds its input with `RoundBlocks` first and adds as the reference does: each run of
+  elements that share both scales summed, times the input's scale, times the weights', in `f32`, rounded once. A product that
+  doesn't round its input is that of the decoded values.
 - **Three families:** Llama in FP8 (products and their inputs only), gpt-oss (MXFP4 experts, inputs not rounded: the value turns it
   off), Mamba (products only; its scan stays `f32`). NVFP4 is another encoding of the same kind (E4M3 scales per 16 and a scale per
   tensor), for later.
@@ -122,7 +126,7 @@ Values are divided by the scale, clamped, rounded to the element type (to neares
   its own or inside the product is measured first.
 
 `wo_a` is a product of this format; the authors convert it to `bf16` and round its input in place (`convert.py:157`,
-`model.py:784-789`), which gives the same values. The fixture checks that.
+`model.py:784-789`), which gives the same values. The model's fixture checks that (step 4).
 
 ### Rotation: the last channels, adjacent pairs, YaRN, and turning back
 
@@ -293,6 +297,35 @@ above a number, moves from `arch-qwen4` to `rheon-layers-embed`. Three families:
 | 7 | Metal, and CUDA on the CPU's terms | Near the CPU; step 4's invariances byte for byte on Metal; which tests ran on a device and which with the CPU in its place |
 | 8 | The real checkpoint on one host, from its shards: experts and tables from disk, the chat format, the ready-made engine, serving | Teacher-forced logits and picks against the reference on a cut (the same selected weights, table rows remapped, on both sides); greedy tokens, labelled apart; prompt and decode rates, peak memory, bytes read, hits |
 | 9 | Optional, each kept only if it pays: caches stored packed; rows read before the step is submitted (from the kept history after a partial check or fork); a contiguous copy of the text experts | Caches: decoded values, picks and continued logits byte for byte. Reads ahead: the same bytes, repeated ids and concurrent gathers included. The copy: records byte for byte against the shards. Each measured |
+
+## Where it stands
+
+Step 1 is built. The generator (`rheon-quant-fp/tests/fixtures/generate.py`) runs the authors' `model.py` and `convert.py` at the
+revision above with `kernels.py` in place of their kernels; the attention and balancing replacements are first used in step 4.
+
+- **Core:** `BlockEncoding`, `Minifloat` and `ScaleRule` (`rheon_core::blocks`): rounding a row, packing it with its scales,
+  unpacking it, and splitting it into stored elements and scales. A tensor of a type without a `DType` is read as its bytes
+  (`TensorDesc::of_bytes`, `TensorSource::any` and `require_any`), which the expert catalog and the in-memory reader use; the catalog
+  keeps such tensors' type names (`raw_types`), which a disk source must match.
+- **Reading:** the safetensors reader keeps `F8_E8M0` as a raw tensor. `rheon-experts-ssd` reads raw tensors' records and table rows
+  by the ranges `Places::raw` gives.
+- **`RoundBlocks`** in `layers-base`, decoded or packed, on the CPU.
+- **`rheon-quant-fp`:** `BlockFloat` from `quantization_config`, FP8 with blocks of any rows and columns, FP4 with a scale per block
+  of a row, and unquantized matrices, each checked against its layout; rows of an FP8 matrix that start inside a block keep their
+  place in it (the layout's `offset`). The CPU keeps each quantized matrix once, its elements apart from its scales. A product
+  rounds its input as the settings say and sums each run of stored elements that share both scales, times the input's scale, then
+  the weights', so values past what decoding holds are as the reference has them; one that doesn't round its input, and a
+  transposed one, is that of the decoded values; products with rounded weights are refused. The loader's rows of several ranges and
+  joined shards keep a raw tensor's type.
+- **Shown, on the CPU, against the generator:** a file the authors' safetensors writes with the checkpoint's types opens; FP8 and FP4
+  values exactly as stored, nibble order included; the three roundings bit for bit, decoded and packed, at the floors, at ±0, with a
+  NaN, with an infinity, and where the E4M3 scale clamps; products inside the `bf16` interval of adding the same exact products in any
+  order, which rounding no input, rounding it in blocks of 64, or an answer one step away misses for most outputs; FP4 experts'
+  records and an FP8 table's two planes from disk equal to the stored bytes; table shards of two raw types, and a mirror whose raw
+  type differs from the checkpoint's, refused; inputs at `bf16`'s largest and with an infinity as the reference gives them.
+- **Found:** the authors' conversion of FP4 experts to FP8 (`convert.py`) is exact for every code where each scale of a 32 × 32 block
+  is at least 2^-14 of the block's largest and that largest at least 2^-121, and its table of E2M1 values writes code 8, −0, as +0. The fixture's scales are within 2^6 of
+  each other in a block.
 
 ## Design documents
 

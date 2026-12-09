@@ -9,7 +9,7 @@ All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-expo
 | ---- | ---- | ---- |
 | Core | `core` (dtypes, tensors, errors, the step IR and its values, backend, store, sequence, architecture and capability traits), `plan` (plan passes) | No op families and no heavy dependencies. The IR lives in core because `Architecture::plan` returns it |
 | Backends | `backend-cpu` (reference and tests), `backend-metal` (objc2-metal, vendored MLX kernels plus rheon's own; see [Backends](backends.md)), `backend-cuda` (cudarc; not yet run on a GPU), `queue` (what GPU queues share apart from encoding) | No `backend-mlx`: MLX's runtime stays out of rheon |
-| Formats | `quant-mlx` (MLX affine quantization), `weights-safetensors` (read, or memory-mapped with memmap2) | |
+| Formats | `quant-mlx` (MLX affine quantization), `quant-fp` (FP8 and FP4 with E8M0 block scales), `weights-safetensors` (read, or memory-mapped with memmap2) | |
 | Layers | `layers-base`, `layers-embed`, `layers-attn`, `layers-ssm`, `layers-ffn`, `layers-moe`, `layers-residual` | Op-family traits and their default compositions. See [Layer families](#layer-families) |
 | Composed models | `states` (what a layer keeps of a sequence), `mixers` (what reads the past), `decoder` (a model made of parts) | Parts over the op families. See [Ready-made parts](ready-made.md) |
 | Architectures | `arch-glm5`, `arch-llama`, `arch-qwen35`, `arch-qwen4` | One per model family |
@@ -37,7 +37,7 @@ doesn't change for it unless the model needs a new block in the plan ([Execution
 | `core` | What every engine needs: backends, buffers and completions, the plan and its values (`Routing`, `Picks`, `CombineOrder`), leases and stores, sequence state, `Architecture` | nothing in rheon |
 | `layers-*` | Op-family traits (with `Backend` as supertrait), their default compositions, and the weight, state and shape descriptions they take. No kernels, no model names | `core`, and other `layers-*` for a family that spans them, without cycles |
 | `states`, `mixers`, `decoder` | Parts a model is composed of, generic over backend and format, built from op families | `core`, `layers-*`, each other |
-| `backend-*` | Kernels: an implementation of each family it supports, for each format it supports | `core`, `queue`; each `layers-*` and `quant-mlx` behind a cargo feature |
+| `backend-*` | Kernels: an implementation of each family it supports, for each format it supports | `core`, `queue`; each `layers-*`, `quant-mlx` and `quant-fp` behind a cargo feature |
 | `arch-*` | One model family: config, weight names, layer order, sequence state, lowering of its own blocks, and its arithmetic contract | `core`, `layers-*`, the composed-model crates, `experts` for stacked records, another `arch-*` it extends. Never a backend or a concrete format |
 | Passes (`parallel-*`) | A rewrite of the plan and the lowering of the blocks it inserts | `core`, `plan`, the `layers-*` whose families it calls, `transport` |
 
@@ -80,7 +80,7 @@ and where the *Native* and *Replay* profiles differ ([Numbers](numbers.md)). Thi
 
 | Crate | Families | Notes |
 | ---- | ---- | ---- |
-| `layers-base` | `Linear<Q>`, `BiasedLinear<Q>`, `Embedding<Q>`, `RmsNorm`, `RmsNormOnce`, `Add`, `Elementwise`, `CopyRows`, `BestTokens`, `DecideTokens`, `Reads<L>` | `Linear<Q>::matrix` prepares a backend `Matrix` from a format's tensors; products take each row on its own ([Backends](backends.md)). A backend declares which layouts each product reads as stored (`Reads<L>`); `checked` binds `reading`'s decision to its matrix and the backend that made it (`Operand`), and `read` and `read_all` decode the others to their plain layout first |
+| `layers-base` | `Linear<Q>`, `BiasedLinear<Q>`, `Embedding<Q>`, `RmsNorm`, `RmsNormOnce`, `Add`, `Elementwise`, `RoundBlocks`, `CopyRows`, `BestTokens`, `DecideTokens`, `Reads<L>` | `Linear<Q>::matrix` prepares a backend `Matrix` from a format's tensors; products take each row on its own ([Backends](backends.md)). A backend declares which layouts each product reads as stored (`Reads<L>`); `checked` binds `reading`'s decision to its matrix and the backend that made it (`Operand`), and `read` and `read_all` decode the others to their plain layout first |
 | `layers-embed` | `NGramIds`, `StreamGate` | Embeddings beside a token's own: hashed n-gram ids of a row's last tokens, a gate per stream |
 | `layers-attn` | `Attend<S>` over key sources (`All`, `Window`, `Chunk`) with a combine (`Softmax`, `Sink`), `AttendPicked`, `Rotate`, `LatentAttention<Q>` (MLA, dense or sparse), `PoolKeys` and `PickBlocks` (its pooled index) | Keys are read as row ranges of a cache (`CacheRows`), oldest first |
 | `layers-ssm` | `DeltaAttention<Q>` (KDA), `GatedDelta<Q>`, `ShortConv` | Recurrent state per sequence, starting at zero |

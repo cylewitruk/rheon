@@ -3,16 +3,20 @@
 use std::{ops::Range, sync::Arc};
 
 use rheon_core::{
-    CacheRows, DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _, Layout, QuantFormat,
-    Result, TensorDesc, TensorView, WeightArithmetic, backend::DeviceBuffer as _,
+    BlockEncoding, CacheRows, DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _,
+    Layout, QuantFormat, Result, TensorDesc, TensorView, WeightArithmetic,
+    backend::DeviceBuffer as _,
 };
 use rheon_layers_base::{
     Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, DecideTokens,
-    Elementwise, Embedding, ExactLinear, Linear, NormParams, Outcome, RmsNorm, RmsNormOnce, Unary,
+    Elementwise, Embedding, ExactLinear, Linear, NormParams, Outcome, RmsNorm, RmsNormOnce,
+    RoundBlocks, Unary,
 };
 
 #[cfg(feature = "quant-mlx")]
 use half::bf16;
+#[cfg(feature = "quant-fp")]
+use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors, Split};
 #[cfg(feature = "quant-mlx")]
 use rheon_quant_mlx::{Affine, AffineLayout, AffineTensors, AffineWeight};
 use rheon_sample::{Chooser, Limit, choose_counted};
@@ -37,6 +41,13 @@ enum Values {
     Dense(Arc<[f32]>),
     #[cfg(feature = "quant-mlx")]
     Affine(Arc<AffineWeight<'static>>),
+    /// Small floats with block scales, apart from their scales; a product that rounds its input, as `inputs` says, follows
+    /// [`blocks_product`], and one that doesn't is that of the decoded values.
+    #[cfg(feature = "quant-fp")]
+    Blocks {
+        split: Arc<Split>,
+        inputs: Option<BlockEncoding>,
+    },
 }
 
 impl Matrix {
@@ -50,6 +61,30 @@ impl Matrix {
         }
         Ok(Self {
             values: Values::Dense(values.into()),
+            rows,
+            cols,
+        })
+    }
+
+    /// The matrix of `tensors`: apart from its scales, if quantized; else decoded.
+    #[cfg(feature = "quant-fp")]
+    fn blocks(tensors: &BlockTensors<'_>) -> Result<Self> {
+        let [rows, cols] = tensors.shape();
+        if rows == 0 || cols == 0 {
+            return Err(Error::Shape(format!("a [{rows}, {cols}] matrix")));
+        }
+        let Some(split) = tensors.split() else {
+            return Self::dense(tensors.values()?, [rows, cols]);
+        };
+        let inputs = tensors.inputs();
+        if let Some(inputs) = inputs {
+            inputs.packed(cols)?;
+        }
+        Ok(Self {
+            values: Values::Blocks {
+                split: Arc::new(split),
+                inputs,
+            },
             rows,
             cols,
         })
@@ -70,6 +105,8 @@ impl Matrix {
             Values::Dense(_) => None,
             #[cfg(feature = "quant-mlx")]
             Values::Affine(weight) => Some(weight.rounds()),
+            #[cfg(feature = "quant-fp")]
+            Values::Blocks { .. } => Some(false),
         };
         check_rounded(t, arithmetic, rounds)
     }
@@ -92,6 +129,18 @@ impl Matrix {
                 .chunks_exact(self.cols)
                 .map(|row| dot(row, x))
                 .collect(),
+            #[cfg(feature = "quant-fp")]
+            (Values::Blocks { split, inputs }, arithmetic) => {
+                assert_ne!(
+                    arithmetic,
+                    WeightArithmetic::Rounded,
+                    "checked when encoded"
+                );
+                match inputs {
+                    Some(inputs) => blocks_product(split, inputs, x),
+                    None => (0..self.rows).map(|row| dot(&split.row(row), x)).collect(),
+                }
+            }
             #[cfg(feature = "quant-mlx")]
             (Values::Affine(weight), WeightArithmetic::Stored | WeightArithmetic::Fused) => {
                 weight.matvec(x).expect("checked when encoded")
@@ -119,7 +168,8 @@ impl Matrix {
     }
 
     /// `x · matrix`, not rounded, with the weights a product with `arithmetic` uses: each output sums its column over the rows, in
-    /// order, in `f32`. With [`Rounded`](WeightArithmetic::Rounded) weights, `x` may hold values its type can't.
+    /// order, in `f32`. With [`Rounded`](WeightArithmetic::Rounded) weights, `x` may hold values its type can't. A matrix whose products
+    /// round their input in blocks doesn't round `x`.
     ///
     /// # Panics
     ///
@@ -127,14 +177,15 @@ impl Matrix {
     pub fn transposed_sums(&self, arithmetic: WeightArithmetic, x: &[f32]) -> Vec<f32> {
         assert_eq!(x.len(), self.rows, "checked when encoded");
         match (&self.values, arithmetic) {
-            (Values::Dense(values), _) => {
-                let mut out = vec![0.0_f32; self.cols];
-                for (x, row) in x.iter().zip(values.chunks_exact(self.cols)) {
-                    for (o, w) in out.iter_mut().zip(row) {
-                        *o += x * w;
-                    }
-                }
-                out
+            (Values::Dense(values), _) => transposed(values.chunks_exact(self.cols), self.cols, x),
+            #[cfg(feature = "quant-fp")]
+            (Values::Blocks { split, .. }, arithmetic) => {
+                assert_ne!(
+                    arithmetic,
+                    WeightArithmetic::Rounded,
+                    "checked when encoded"
+                );
+                transposed((0..self.rows).map(|row| split.row(row)), self.cols, x)
             }
             #[cfg(feature = "quant-mlx")]
             (Values::Affine(weight), WeightArithmetic::Stored | WeightArithmetic::Fused) => {
@@ -159,6 +210,8 @@ impl Matrix {
         }
         Ok(match &self.values {
             Values::Dense(values) => values[row * self.cols..][..self.cols].to_vec(),
+            #[cfg(feature = "quant-fp")]
+            Values::Blocks { split, .. } => split.row(row),
             #[cfg(feature = "quant-mlx")]
             Values::Affine(weight) => weight.embedding(row),
         })
@@ -180,6 +233,46 @@ impl Matrix {
             )))
         }
     }
+}
+
+/// `split · x`, `x` rounded by `inputs`: as the reference's block-scaled products, for each run of a row's elements that share both
+/// the input's scale and the weights', ending at the nearer of their blocks' ends, the sum of the elements' products, times the
+/// input's scale, times the weights', added in order in `f32`.
+#[cfg(feature = "quant-fp")]
+fn blocks_product(split: &Split, inputs: &BlockEncoding, x: &[f32]) -> Vec<f32> {
+    let (cols, block) = (split.cols, inputs.block());
+    let (mut elements, mut scales) = (vec![0.0; cols], vec![0.0; cols / block]);
+    inputs
+        .split(x, &mut elements, &mut scales)
+        .expect("checked when encoded");
+    let per_row = cols / split.block;
+    let rows = split
+        .elements
+        .chunks_exact(cols)
+        .zip(split.scales.chunks_exact(per_row));
+    rows.map(|(row, weight_scales)| {
+        let (mut sum, mut at) = (0.0, 0);
+        while at < cols {
+            let end = (at / block + 1) * block;
+            let end = end.min((at / split.block + 1) * split.block);
+            let run = dot(&row[at..end], &elements[at..end]);
+            sum += run * scales[at / block] * weight_scales[at / split.block];
+            at = end;
+        }
+        sum
+    })
+    .collect()
+}
+
+/// `x · rows`, rows of `cols` columns: each output sums its column over the rows, in order, in `f32`.
+fn transposed<R: AsRef<[f32]>>(rows: impl Iterator<Item = R>, cols: usize, x: &[f32]) -> Vec<f32> {
+    let mut out = vec![0.0_f32; cols];
+    for (x, row) in x.iter().zip(rows) {
+        for (o, w) in out.iter_mut().zip(row.as_ref()) {
+            *o += x * w;
+        }
+    }
+    out
 }
 
 /// `x`, whose values are `bf16` ones.
@@ -277,6 +370,19 @@ pub enum Op {
         weight: Option<Buffer>,
         x: Buffer,
         out: Buffer,
+    },
+    RoundBlocks {
+        t: Element,
+        encoding: BlockEncoding,
+        x: Buffer,
+        out: Buffer,
+    },
+    PackBlocks {
+        t: Element,
+        encoding: BlockEncoding,
+        x: Buffer,
+        values: Buffer,
+        scales: Buffer,
     },
 }
 
@@ -410,6 +516,30 @@ impl Op {
                     .collect();
                 t.write(&out, &values)
             }
+            Self::RoundBlocks {
+                t,
+                encoding,
+                x,
+                out,
+            } => {
+                let mut values = t.read(&x);
+                encoding.round(&mut values)?;
+                t.write(&out, &values)
+            }
+            Self::PackBlocks {
+                t,
+                encoding,
+                x,
+                values,
+                scales,
+            } => {
+                let row = t.read(&x);
+                let (mut packed, mut codes) =
+                    (vec![0; values.byte_len()], vec![0; scales.byte_len()]);
+                encoding.pack(&row, &mut packed, &mut codes)?;
+                values.overwrite(&packed)?;
+                scales.overwrite(&codes)
+            }
         }
     }
 }
@@ -441,6 +571,9 @@ pub enum Loader {
     /// In MLX's affine format.
     #[cfg(feature = "quant-mlx")]
     Affine(AffineLayout),
+    /// In small floats with block scales.
+    #[cfg(feature = "quant-fp")]
+    Blocks(BlockLayout),
 }
 
 impl Loader {
@@ -450,6 +583,8 @@ impl Loader {
             Self::Dense(layout) => layout.matrix(shape, parts),
             #[cfg(feature = "quant-mlx")]
             Self::Affine(layout) => layout.matrix(shape, parts),
+            #[cfg(feature = "quant-fp")]
+            Self::Blocks(layout) => layout.matrix(shape, parts),
         }
     }
 }
@@ -502,6 +637,22 @@ impl Stored for AffineLayout {
                 Some(*scales == DType::BF16)
             }
         }
+    }
+}
+
+#[cfg(feature = "quant-fp")]
+impl Stored for BlockLayout {
+    fn matrix(&self, shape: [usize; 2], parts: &[TensorView<'_>]) -> Result<Matrix> {
+        Matrix::blocks(&BlockTensors::new(*self, shape, parts)?)
+    }
+
+    fn loader(&self) -> Loader {
+        Loader::Blocks(*self)
+    }
+
+    /// Products with quantized matrices use their decoded values alone.
+    fn rounds(&self) -> Option<bool> {
+        self.quantized().then_some(false)
     }
 }
 
@@ -619,6 +770,12 @@ matrix_families!(
             weight, palette, indices, *offset, *params
         )?)),
     }
+);
+
+matrix_families!(
+    #[cfg(feature = "quant-fp")]
+    BlockFloat,
+    |tensors| Matrix::blocks(tensors)
 );
 
 fn dense(tensors: &DenseMatrix<'_>) -> Result<Matrix> {
@@ -1144,6 +1301,57 @@ pub fn same_size(t: Element, buffers: &[&Buffer]) -> Result<()> {
             "{len} and {} bytes",
             other.byte_len()
         ))),
+    }
+}
+
+impl RoundBlocks for Backend {
+    fn round_blocks(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        encoding: &BlockEncoding,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        same_size(t, &[x, out])?;
+        encoding.packed(x.byte_len() / dtype.size_bytes())?;
+        batch.run(Command::Base(Op::RoundBlocks {
+            t,
+            encoding: *encoding,
+            x: x.alias(),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+
+    fn pack_blocks(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        encoding: &BlockEncoding,
+        x: &Buffer,
+        values: &mut Buffer,
+        scales: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        let count = TensorDesc::count_rows(dtype, 1, x.byte_len())?;
+        let packed = encoding.packed(count)?;
+        if packed != (values.byte_len(), scales.byte_len()) {
+            return Err(Error::Shape(format!(
+                "{count} values packed in {packed:?} bytes, not {} and {}",
+                values.byte_len(),
+                scales.byte_len()
+            )));
+        }
+        batch.run(Command::Base(Op::PackBlocks {
+            t,
+            encoding: *encoding,
+            x: x.alias(),
+            values: values.alias(),
+            scales: scales.alias(),
+        }));
+        Ok(())
     }
 }
 

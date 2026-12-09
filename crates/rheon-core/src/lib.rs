@@ -10,6 +10,7 @@
 pub mod arch;
 pub mod arithmetic;
 pub mod backend;
+pub mod blocks;
 pub mod capability;
 pub mod drive;
 pub mod dtype;
@@ -38,6 +39,7 @@ pub use backend::{
     Backend, Batch, BatchId, BufferId, BufferWriter, CacheRows, Completion, DeviceBuffer, Frozen,
     Queue, QueueId, ReadBack, Signal,
 };
+pub use blocks::{BlockEncoding, Minifloat, ScaleRule};
 pub use drive::{Draft, Drive, Scoring};
 pub use dtype::DType;
 pub use engine::{EngineApi, TokenId, token_ids};

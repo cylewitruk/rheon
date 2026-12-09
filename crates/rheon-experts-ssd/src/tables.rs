@@ -19,7 +19,7 @@ use std::{
 use rheon_core::{DType, Error, GatherRows, Result, TableRows};
 use rheon_weights_safetensors::Places;
 
-use crate::skip_cache;
+use crate::{Located, located, skip_cache};
 
 /// The most bytes that a reader keeps for its windows.
 const MOST_SCRATCH: usize = 1 << 30;
@@ -78,36 +78,37 @@ impl fmt::Debug for DiskRows {
 
 impl DiskRows {
     /// The table whose rows are the tensors `shards` of the checkpoint in `dir`, in that order: 2-D, of one type and width, of rows of
-    /// some bytes, their rows as many as each has.
+    /// some bytes, their rows as many as each has. A tensor of a type without a [`DType`] is its bytes ([`of_bytes`](rheon_core::TensorDesc::of_bytes)),
+    /// and its shards all of that type.
     pub fn open(dir: &Path, shards: &[String], reading: Reading) -> Result<Self> {
         let (places, files) = Places::open(dir)?;
         let mut kind = None;
         let mut table = Vec::with_capacity(shards.len());
         let mut end = 0_u64;
         for name in shards {
-            let place = places
-                .get(name)
+            let Located {
+                file,
+                desc,
+                range,
+                raw,
+            } = located(&places, name)
                 .ok_or_else(|| Error::InvalidConfig(format!("no {name} in {}", dir.display())))?;
-            let &[rows, width] = place.desc.shape.as_slice() else {
-                return Err(Error::Shape(format!(
-                    "{name} is {:?}, not rows",
-                    place.desc
-                )));
+            let &[rows, width] = desc.shape.as_slice() else {
+                return Err(Error::Shape(format!("{name} is {desc:?}, not rows")));
             };
-            let this = (place.desc.dtype, width);
+            let this = (desc.dtype, width, raw);
             if *kind.get_or_insert(this) != this {
                 return Err(Error::Shape(format!(
-                    "{name} is {:?}, unlike the shards before",
-                    place.desc
+                    "{name} is {desc:?}, unlike the shards before"
                 )));
             }
             let rows = u64::try_from(rows).ok();
             end = rows
                 .and_then(|rows| end.checked_add(rows))
                 .ok_or_else(|| Error::Shape("rows past 2^64".into()))?;
-            table.push((place.file, place.range.start, end));
+            table.push((file, range.start, end));
         }
-        let (dtype, width) =
+        let (dtype, width, _) =
             kind.ok_or_else(|| Error::InvalidConfig("a table of no shards".into()))?;
         let row_bytes = width
             .checked_mul(dtype.size_bytes())
