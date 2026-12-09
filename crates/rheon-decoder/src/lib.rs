@@ -17,15 +17,18 @@ pub use decoder::{
     experts_arithmetic,
 };
 pub use draft::{
-    DraftJoin, DraftLayout, NoDraft, StreamJoin, StreamJoinParams, StreamJoinTerms,
+    DraftJoin, DraftLayout, JoinSlots, NoDraft, StreamJoin, StreamJoinParams, StreamJoinTerms,
     StreamJoinWeights,
 };
-pub use ends::{Copied, Ends, Picking, Table, TableParams, TableWeights, Whole};
+pub use ends::{Copied, Ends, EndsSlots, Picking, Table, TableParams, TableWeights, Whole};
 pub use experts::{ExpertPart, NoExperts, Routed};
-pub use feed::{Feed, Gated, GatedWeights, Scaled, ScaledParams, ScaledWeights};
-pub use stats::{AtOnce, Blocking, Blocks, EndsBack, EndsStats, Pass};
+pub use feed::{
+    Feed, FeedBack, FeedSlots, Gated, GatedWeights, Scaled, ScaledParams, ScaledWeights,
+};
+pub use stats::{Asked, AtOnce, Blocking, Blocks, EndsBack, EndsStats, Pass, Trained};
 pub use tokens::{
     Holds, NGrams, NGramsParams, NGramsTerms, NGramsWeights, Never, NoTokens, Tables, TokenPart,
+    TokenSlots,
 };
 
 use rheon_core::{QuantFormat, Result, ir::StateUse};

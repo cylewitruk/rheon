@@ -10,11 +10,12 @@ use rheon_layers_attn::{
     RotateParams, Span,
 };
 use rheon_layers_base::{
-    BiasedLinear, CopyRows, NormParams, Product, RmsNormOnce, Term, TermSlot, borrow_slot,
+    BiasedLinear, CopyRows, NormParams, Product, RmsNormOnce, SlotVisit, Term, TermSlot,
+    borrow_slot,
 };
 use rheon_states::{Access, Both, Held, Pooled, PooledParams, RowTensor, State};
 
-use crate::{Keys, KeysCx, Reading};
+use crate::{Keys, KeysCx, Reading, ReadingSlots};
 
 /// Each row reads the best blocks of the rows it sees, by an index of their mean keys, and its unfinished block. The index has query
 /// heads and a key of its own, normed and turned as the attention's are, by as many channels; a block's key is the mean of its rows'
@@ -365,4 +366,20 @@ fn starts<B: Backend>(pooled: &[Held<'_, B, Pooled>]) -> Vec<usize> {
             first
         })
         .collect()
+}
+
+impl<B, Q> ReadingSlots<B, Q> for Indexed
+where
+    B: AttendPicked + PoolKeys + PickBlocks + Rotate + RmsNormOnce + BiasedLinear<Q> + CopyRows,
+    Q: QuantFormat,
+{
+    /// `queries` and `key`.
+    fn slots<R: Send + Sync>(
+        _: &Self::Weights,
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        visit.slot(&["queries"], &mut terms.queries)?;
+        visit.slot(&["key"], &mut terms.key)
+    }
 }

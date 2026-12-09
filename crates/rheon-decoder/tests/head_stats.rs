@@ -9,13 +9,19 @@ use rheon_core::{
     TensorDesc, TensorView,
 };
 use rheon_decoder::{
-    AtOnce, Blocking, Blocks, Ends, EndsBack, EndsStats, Pass, Table, TableParams, TableWeights,
-    Whole,
+    Asked, AtOnce, Blocking, Blocks, Ends, EndsBack, EndsStats, Pass, Table, TableParams,
+    TableWeights, Whole,
 };
 use rheon_layers_base::{
-    AddAt, Contribution, Linear, LinearGrad, LowRank, LowRankRecord, NoTerm, Running, Term,
-    TermSlot, TokenStats as _, TokenStatsBack as _,
+    AddAt, Contribution, ExactTerm, ExactTermBack, Linear, LinearGrad, LowRank, LowRankGradient,
+    LowRankRecord, NoTerm, ProductGrads, Running, Term, TermBack, TermSlot, TokenStats as _,
+    TokenStatsBack as _,
 };
+
+#[path = "../../rheon-backend-cpu/tests/common/grown.rs"]
+mod grown;
+
+use grown::Grown;
 
 /// A head that takes blocks, and one that doesn't.
 type Blocked = Table<Whole, Blocks>;
@@ -182,16 +188,13 @@ fn back(
         };
         let inputs = [&buffer(t, x), &ids(&targets(shape))];
         let dstats = buffer(DType::F32, dstats);
+        let asked = ProductGrads {
+            dx: Some(dx),
+            fold: Some(&mut fold),
+        };
+        let ends = (&weights, &None, &mut None);
         <Blocked as EndsBack<Backend, Dense>>::score_stats_back(
-            b,
-            batch,
-            &params,
-            &weights,
-            blocking,
-            inputs,
-            &dstats,
-            dx,
-            Some(&mut fold),
+            b, batch, &params, ends, blocking, inputs, &dstats, asked,
         )?;
         LinearGrad::<Running>::finish(b, batch, fold)
     })
@@ -404,7 +407,12 @@ fn the_path_takes_blocks_only_where_the_head_does_and_they_fit() {
         let room = <Blocked as EndsStats<Backend, Dense>>::room;
         room(&params, &None, size, blocking, pass).unwrap()
     };
-    let (forward, added) = (Pass::Forward, Pass::Backward { added: true });
+    let asked = Asked {
+        dx: Some(true),
+        head: true,
+        terms: false,
+    };
+    let (forward, added) = (Pass::Forward, Pass::Backward(asked));
     // Blocks of two: copied rows (8 bytes a row) and targets (4), and scores (256); in the backward seeds (8) and the scores'
     // gradient (256) too; and what the blocks give until joined, their statistics (8 a row), or their rows' gradient (8 a row) and
     // the whole one added.
@@ -443,7 +451,7 @@ fn the_path_takes_blocks_only_where_the_head_does_and_they_fit() {
         two
     );
     assert_eq!(
-        training(&backend, &params, size, (two, budget), true).unwrap(),
+        training(&backend, (&params, &None), size, (two, budget), asked).unwrap(),
         two
     );
     // Statistics alone aren't charged the backward's room.
@@ -453,18 +461,18 @@ fn the_path_takes_blocks_only_where_the_head_does_and_they_fit() {
         two
     );
     assert_matches!(
-        training(&backend, &params, size, (two, small), true),
+        training(&backend, (&params, &None), size, (two, small), asked),
         Err(Error::Unsupported(_))
     );
     // A head that doesn't take blocks: the whole chunk if it fits, else nothing; and blocks are refused.
     let at_once = <AtOnceHead as EndsBack<Backend, Dense>>::path;
     assert_matches!(
-        at_once(&backend, &params, size, (two, budget), true),
+        at_once(&backend, (&params, &None), size, (two, budget), asked),
         Err(Error::Unsupported(_))
     );
     let whole = room(Blocking::Whole, added);
     assert_eq!(
-        at_once(&backend, &params, size, (two, whole), true).unwrap(),
+        at_once(&backend, (&params, &None), size, (two, whole), asked).unwrap(),
         Blocking::Whole
     );
     let x = values(DType::F32, shape.rows * shape.hidden, 10);
@@ -557,12 +565,291 @@ fn the_path_takes_a_forms_own_room_and_refuses_sizes_past_a_number() {
     assert_matches!(blocked, Err(Error::Unsupported(_)));
     // Rows too wide for a number of bytes: a shape error, before anything is made.
     let wide = [shape.rows, usize::MAX / 2];
+    let asked = Asked {
+        dx: Some(false),
+        ..Asked::default()
+    };
     let path = <Blocked as EndsBack<Backend, Dense>>::path(
         &backend,
-        &params,
+        (&params, &None),
         wide,
         (two, usize::MAX),
-        true,
+        asked,
     );
     assert_matches!(path, Err(Error::Shape(_)));
+}
+
+/// The statistics of rows `x` against `shape`'s targets, scored by a head of weights `w` with term `record`, in blocks.
+fn termed_stats<T: ExactTerm<Backend>>(
+    shape: Shape,
+    (x, w): (&[f32], &[f32]),
+    record: &T::Record,
+    blocking: Blocking,
+) -> Vec<f32>
+where
+    Blocked: EndsStats<Backend, Dense, T>,
+{
+    let t = DType::F32;
+    let (params, weights) = head(shape, t, w);
+    let term = Some((record, AddAt::Rounded));
+    let mut out = f32s(shape.rows * 2);
+    run(|b, batch| {
+        let inputs = [&buffer(t, x), &ids(&targets(shape))];
+        let head = (&weights, &term);
+        <Blocked as EndsStats<Backend, Dense, T>>::score_stats(
+            b, batch, &params, head, blocking, inputs, &mut out,
+        )
+    })
+    .unwrap();
+    out.to_f32s()
+}
+
+/// What the backward of a head of weights `w` with term `record` gives from `dstats`, in blocks: the rows' gradient, if
+/// `dx_asked`, else none; the head's; and the term's, as `read` reads it.
+fn termed_back<T: ExactTermBack<Backend>>(
+    (shape, t): (Shape, DType),
+    (x, w, dstats): (&[f32], &[f32], &[f32]),
+    (record, read): (&T::Record, Reader<T>),
+    blocking: Blocking,
+    dx_asked: bool,
+) -> [Vec<f32>; 3]
+where
+    Blocked: EndsBack<Backend, Dense, T>,
+{
+    let (params, weights) = head(shape, t, w);
+    let mut dx = f32s(shape.rows * shape.hidden);
+    let (dhead, dterm) = run(|b, batch| {
+        let mut fold = LinearGrad::<Running>::fold(b, shape.vocab, shape.hidden)?;
+        let mut grads = Some((T::grads(b, record)?, AddAt::Rounded));
+        let inputs = [&buffer(t, x), &ids(&targets(shape))];
+        let dstats = buffer(DType::F32, dstats);
+        let terms = Some((record, AddAt::Rounded));
+        let asked = ProductGrads {
+            dx: dx_asked.then(|| Contribution::written(&mut dx)),
+            fold: Some(&mut fold),
+        };
+        let ends = (&weights, &terms, &mut grads);
+        <Blocked as EndsBack<Backend, Dense, T>>::score_stats_back(
+            b, batch, &params, ends, blocking, inputs, &dstats, asked,
+        )?;
+        let (grads, _) = grads.expect("a gradient given back");
+        Ok((
+            LinearGrad::<Running>::finish(b, batch, fold)?,
+            T::finish(b, batch, grads)?,
+        ))
+    })
+    .unwrap();
+    let dx = if dx_asked { dx.to_f32s() } else { Vec::new() };
+    [dx, dhead.to_f32s(), read(&dterm)]
+}
+
+/// How a test reads a term's gradient.
+type Reader<T> = fn(&<T as TermBack<Backend>>::Gradient) -> Vec<f32>;
+
+fn low_rank_gradient(gradient: &LowRankGradient<Backend>) -> Vec<f32> {
+    let mut all = gradient.a.to_f32s();
+    all.extend(gradient.b.to_f32s());
+    all
+}
+
+fn grown_gradient(gradient: &Buffer) -> Vec<f32> {
+    gradient.to_f32s()
+}
+
+#[test]
+fn a_heads_terms_gradients_are_the_same_whole_or_in_blocks() {
+    for shape in SHAPES {
+        for t in [DType::F32, DType::BF16] {
+            let (x, w) = (values(t, shape.rows * shape.hidden, 3), head_values(shape));
+            let dstats = values(DType::F32, shape.rows * 2, 4);
+            let operands = (&x[..], &w[..], &dstats[..]);
+            let record = head_term(shape);
+            let low_rank = |blocking, dx| {
+                let term = (&record, low_rank_gradient as fn(&_) -> _);
+                termed_back::<LowRank>((shape, t), operands, term, blocking, dx)
+            };
+            let grown = |blocking, dx| {
+                let term = (&0.3_f32, grown_gradient as fn(&_) -> _);
+                termed_back::<Grown>((shape, t), operands, term, blocking, dx)
+            };
+            for (name, back) in [
+                ("low rank", &low_rank as &dyn Fn(_, _) -> _),
+                ("grown", &grown),
+            ] {
+                let whole = back(Blocking::Whole, true);
+                for blocking in blockings() {
+                    let got = back(blocking, true);
+                    let case = format!("{name}, {shape:?}, {t:?}, {blocking:?}");
+                    for (got, want) in got.iter().zip(&whole) {
+                        assert_eq!(bits(got), bits(want), "{case}");
+                    }
+                }
+                // Without the rows' gradient: the head's and the term's, the same bytes.
+                let without = back(Blocking::Rows(NonZeroUsize::new(3).unwrap()), false);
+                assert_eq!(
+                    bits(&without[1]),
+                    bits(&whole[1]),
+                    "{name}, {shape:?}, {t:?}"
+                );
+                assert_eq!(
+                    bits(&without[2]),
+                    bits(&whole[2]),
+                    "{name}, {shape:?}, {t:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_heads_terms_gradients_agree_with_numerical_ones() {
+    let (dtype, blocking) = (DType::F32, Blocking::Rows(NonZeroUsize::new(3).unwrap()));
+    for shape in SHAPES {
+        let (x, w) = (
+            values(dtype, shape.rows * shape.hidden, 6),
+            head_values(shape),
+        );
+        let dstats = values(dtype, shape.rows * 2, 7);
+        let seeded = |stats: Vec<f32>| -> f64 {
+            let seeded = stats.iter().zip(&dstats);
+            seeded.map(|(s, d)| f64::from(*s) * f64::from(*d)).sum()
+        };
+        let record = head_term(shape);
+        let (factor_a, factor_b) = (record.a.to_f32s(), record.b.to_f32s());
+        let low_rank = |x: &[f32], w: &[f32], a: &[f32], b: &[f32]| {
+            let record = LowRankRecord {
+                a: Buffer::from_f32s(a),
+                b: Buffer::from_f32s(b),
+                rank: 2,
+                scale: 0.5,
+            };
+            seeded(termed_stats::<LowRank>(shape, (x, w), &record, blocking))
+        };
+        let term = (&record, low_rank_gradient as fn(&_) -> _);
+        let [dx, dw, dab] =
+            termed_back::<LowRank>((shape, dtype), (&x, &w, &dstats), term, blocking, true);
+        near(
+            &dx,
+            &numerical(&|x| low_rank(x, &w, &factor_a, &factor_b), &x, 1e-2),
+            &format!("{shape:?}, low rank, rows"),
+        );
+        near(
+            &dw,
+            &numerical(&|w| low_rank(&x, w, &factor_a, &factor_b), &w, 1e-2),
+            &format!("{shape:?}, low rank, head"),
+        );
+        let da = numerical(&|a| low_rank(&x, &w, a, &factor_b), &factor_a, 1e-2);
+        let db = numerical(&|b| low_rank(&x, &w, &factor_a, b), &factor_b, 1e-2);
+        near(
+            &dab,
+            &[da, db].concat(),
+            &format!("{shape:?}, low rank, term"),
+        );
+        // A term that reads the base output: the head's gradient is of the base output's whole gradient.
+        let grow = 0.3_f32;
+        let grown = |x: &[f32], w: &[f32], grow: f32| {
+            seeded(termed_stats::<Grown>(shape, (x, w), &grow, blocking))
+        };
+        let term = (&grow, grown_gradient as fn(&_) -> _);
+        let [dx, dw, dc] =
+            termed_back::<Grown>((shape, dtype), (&x, &w, &dstats), term, blocking, true);
+        near(
+            &dx,
+            &numerical(&|x| grown(x, &w, grow), &x, 1e-2),
+            &format!("{shape:?}, grown, rows"),
+        );
+        near(
+            &dw,
+            &numerical(&|w| grown(&x, w, grow), &w, 1e-2),
+            &format!("{shape:?}, grown, head"),
+        );
+        near(
+            &dc,
+            &numerical(&|g| grown(&x, &w, g[0]), &[grow], 1e-2),
+            &format!("{shape:?}, grown, term"),
+        );
+    }
+}
+
+#[test]
+fn a_backwards_room_counts_what_its_terms_hold() {
+    let shape = Shape {
+        rows: 8,
+        hidden: 2,
+        vocab: 64,
+    };
+    let (backend, size) = (Backend::new(), [shape.rows, shape.hidden]);
+    let (params, _) = head(shape, DType::F32, &head_values(shape));
+    let two = Blocking::Rows(NonZeroUsize::new(2).unwrap());
+    let all = Asked {
+        dx: Some(true),
+        head: true,
+        terms: true,
+    };
+    let plain = |blocking, asked| {
+        let room = <Blocked as EndsBack<Backend, Dense>>::room_back;
+        room(&params, &None, size, blocking, asked).unwrap()
+    };
+    let record = head_term(shape);
+    let low_rank = Some((&record, AddAt::Rounded));
+    let termed = |blocking, asked| {
+        let room = <Blocked as EndsBack<Backend, Dense, LowRank>>::room_back;
+        room(&params, &low_rank, size, blocking, asked).unwrap()
+    };
+    // Each block of two rows, which the batch keeps until it runs: its term's values, scored again (2 · 64 · 4 bytes), and its
+    // backward's `h`, `g` and `dh` ((2 + 64 + 2) · 2 · 4), once. The chunk at once holds them for its eight rows, and the whole
+    // `dx` it adds (8 · 2 · 4).
+    let block = 2 * 64 * 4 + (2 + 64 + 2) * 2 * 4;
+    assert_eq!(termed(two, all), plain(two, all) + 4 * block);
+    assert_eq!(
+        termed(Blocking::Whole, all),
+        plain(Blocking::Whole, all) + 4 * block + 8 * 2 * 4
+    );
+    // Without the rows' gradient: no parts joined and nothing added, the term's backward still once a block.
+    let terms_only = Asked {
+        dx: None,
+        head: false,
+        terms: true,
+    };
+    assert_eq!(termed(two, terms_only), plain(two, terms_only) + 4 * block);
+    // A frozen term, the rows' gradient written, in blocks of three: its values scored again (3 · 64 · 4 a block, 2 · 64 · 4 for
+    // the last of two rows), and nothing for its backward, which makes only its share of `dx`.
+    let three = Blocking::Rows(NonZeroUsize::new(3).unwrap());
+    let frozen = Asked {
+        dx: Some(false),
+        head: false,
+        terms: false,
+    };
+    assert_eq!(
+        termed(three, frozen),
+        plain(three, frozen) + 2 * 3 * 64 * 4 + 2 * 64 * 4
+    );
+    // A term that reads the base output, of each block: its grown values and their sum (2 · 2 · 64 · 4), the base output scored
+    // again (2 · 64 · 4) and its gradient (2 · 64 · 4); its backward's calls write nothing of their own, its share of `dx` added.
+    let grow = 0.3_f32;
+    let grown = Some((&grow, AddAt::Rounded));
+    let room = <Blocked as EndsBack<Backend, Dense, Grown>>::room_back;
+    let grown_block = 2 * 2 * 64 * 4 + 2 * 64 * 4 + 2 * 64 * 4;
+    assert_eq!(
+        room(&params, &grown, size, two, all).unwrap(),
+        plain(two, all) + 4 * grown_block
+    );
+    // A path takes blocks at their room, and nothing a byte below it, where the whole chunk doesn't fit either.
+    let path = <Blocked as EndsBack<Backend, Dense, LowRank>>::path;
+    let budget = termed(two, all).max(
+        <Blocked as EndsStats<Backend, Dense, LowRank>>::room(
+            &params,
+            &low_rank,
+            size,
+            two,
+            Pass::Forward,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        path(&backend, (&params, &low_rank), size, (two, budget), all).unwrap(),
+        two
+    );
+    let below = path(&backend, (&params, &low_rank), size, (two, budget - 1), all);
+    assert_matches!(below, Err(Error::Unsupported(_)));
 }

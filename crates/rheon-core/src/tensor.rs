@@ -140,6 +140,34 @@ impl<'a> TensorView<'a> {
     }
 }
 
+/// Tensors by name, with free-form metadata, as one file holds them, in host memory: what a file is written from and read into.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TensorFile {
+    /// Each tensor's descriptor and bytes, by name.
+    pub tensors: BTreeMap<String, (TensorDesc, Vec<u8>)>,
+    /// The file's metadata.
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl TensorFile {
+    /// Adds tensor `name` of `desc` and `bytes`. Fails unless `bytes` hold `desc`'s values, or if it has a tensor of that name.
+    pub fn insert(&mut self, name: String, desc: TensorDesc, bytes: Vec<u8>) -> Result<()> {
+        desc.check_bytes(bytes.len())?;
+        if self.tensors.contains_key(&name) {
+            return Err(Error::InvalidConfig(format!("two tensors named {name}")));
+        }
+        self.tensors.insert(name, (desc, bytes));
+        Ok(())
+    }
+}
+
+impl TensorSource for TensorFile {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        let (desc, bytes) = self.tensors.get(name)?;
+        TensorView::new(desc.clone(), bytes).ok()
+    }
+}
+
 /// Host tensors by name: a checkpoint, or tensors made up in memory.
 pub trait TensorSource {
     /// The tensor named `name`, if there is one.

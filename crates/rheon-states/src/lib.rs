@@ -99,6 +99,13 @@ pub trait State<B: Backend>: 'static {
     ) -> Self::Kept;
 }
 
+/// A state's gradients, as a backward has them.
+pub trait StateBack<B: Backend>: State<B> {
+    /// The gradient of what one sequence's step wrote, `f32`. A stage that reads the step's rows adds to it; the stage that wrote
+    /// them takes it.
+    type Written: Send;
+}
+
 /// The step's part of a state, as far as a stage may use it.
 #[derive(Debug)]
 pub enum Access<'a, T> {

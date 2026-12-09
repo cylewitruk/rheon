@@ -7,18 +7,24 @@
 
 mod back;
 mod choose;
+mod files;
 pub mod load;
 mod reads;
 mod stats;
 mod term;
+mod term_back;
 
 pub use back::{
     AddGradient, Contribution, ElementwiseBack, ExactLinearBack, GradOrder, LinearBack, LinearGrad,
-    RmsNormBack, RmsNormOnceBack, Running,
+    RmsNormBack, RmsNormOnceBack, Running, Shares,
 };
 pub use choose::{
     Choices, ChooseTokens, Choosing, ChoosingOn, OnDevice, OnHost, Outcome, kernel_chooses,
     kernel_counts, kernel_settings,
+};
+pub use files::{
+    Adapted, Fill, Gather, SlotVisit, TermFile, TermRecords, Version, Written, decode, encode,
+    within,
 };
 pub use load::Loader;
 pub use reads::{
@@ -29,6 +35,11 @@ pub use stats::{TokenStats, TokenStatsBack};
 pub use term::{
     AddAt, AddTerm, ExactTerm, LowRank, LowRankProduct, LowRankRecord, NoTerm, Term, TermSlot,
     TermUse, borrow_slot, check_slot, product_with, rounded, slot_use,
+};
+pub use term_back::{
+    ExactTermBack, LowRankBack, LowRankGradient, LowRankGrads, LowRankOuts, ProductGrads,
+    TermAsked, TermBack, TermGrads, TermRows, TrainedSlot, check_base, product_again_with,
+    product_back_with, record_slot, trained_slot, trains,
 };
 
 use rheon_core::{

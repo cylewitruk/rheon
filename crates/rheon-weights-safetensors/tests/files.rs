@@ -6,10 +6,13 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    thread,
 };
 
-use rheon_core::{DType, Error, TensorDesc, TensorView};
-use rheon_weights_safetensors::{Checkpoint, Laid, Places, Safetensors, Streaming, header, write};
+use rheon_core::{DType, Error, TensorDesc, TensorFile, TensorView};
+use rheon_weights_safetensors::{
+    Checkpoint, Laid, Places, Safetensors, Streaming, header, save, write,
+};
 
 /// A file with `header` (JSON) and `data`, framed as safetensors.
 fn raw(header: &str, data: &[u8]) -> Vec<u8> {
@@ -537,4 +540,59 @@ fn a_tensor_of_a_type_rheon_has_no_dtype_for_is_written_as_the_format_names_it()
         };
         header([empty], &BTreeMap::new(), 8).unwrap();
     }
+}
+
+/// A file saved over another replaces it whole, leaves nothing beside it, and reads back as the same tensors and metadata.
+#[test]
+fn a_saved_file_replaces_the_one_there_and_reads_back_the_same() {
+    let dir = TempDir::new("saved");
+    let path = dir.0.join("terms.safetensors");
+    let mut file = TensorFile::default();
+    let floats: Vec<u8> = [1.5_f32, -2.0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    file.insert("a.b".into(), TensorDesc::new(DType::F32, [2]), floats)
+        .unwrap();
+    file.metadata.insert("kind".into(), "low_rank".into());
+    fs::write(&path, b"what was there").unwrap();
+    save(&path, &file).unwrap();
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    let read = Safetensors::read(&path).unwrap();
+    assert_eq!(read.to_file().unwrap(), file);
+    // Two tensors of one name can't be.
+    let again = file.insert("a.b".into(), TensorDesc::new(DType::F32, [0]), Vec::new());
+    assert_matches!(again, Err(Error::InvalidConfig(_)));
+}
+
+/// Saves of one path at once, of files of other lengths, each leave a whole file there, and nothing beside it.
+#[test]
+fn saves_at_once_each_leave_a_whole_file() {
+    let dir = TempDir::new("at-once");
+    let path = dir.0.join("terms.safetensors");
+    let files: Vec<TensorFile> = [1000_usize, 10]
+        .into_iter()
+        .map(|n| {
+            let mut file = TensorFile::default();
+            let floats: Vec<u8> = (0..n)
+                .flat_map(|v| f32::from(u16::try_from(v).unwrap()).to_le_bytes())
+                .collect();
+            file.insert("w".into(), TensorDesc::new(DType::F32, [n]), floats)
+                .unwrap();
+            file
+        })
+        .collect();
+    thread::scope(|scope| {
+        for file in &files {
+            let path = &path;
+            scope.spawn(move || {
+                for _ in 0..20 {
+                    save(path, file).unwrap();
+                }
+            });
+        }
+    });
+    let read = Safetensors::read(&path).unwrap().to_file().unwrap();
+    assert!(files.contains(&read));
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
 }

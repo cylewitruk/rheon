@@ -102,5 +102,9 @@ required-features = ["attn"]
 name = "terms"
 required-features = ["ffn"]
 
+[[test]]
+name = "term_back"
+required-features = ["base"]
+
 [lints]
 workspace = true

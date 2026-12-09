@@ -6,7 +6,13 @@ use rheon_core::{
     Activations, Backend, Batch as _, DType, DeviceBuffer as _, Error, QuantFormat,
     RecordArithmetic, Result, TensorDesc, WeightArithmetic,
 };
-use rheon_layers_base::{AddAt, AddGradient, Contribution, Linear, LinearBack, Term, TermUse};
+use std::marker::PhantomData;
+
+use rheon_layers_base::{
+    AddAt, AddGradient, Contribution, CopyRows, Linear, LinearBack, LinearGrad, ProductGrads,
+    Shares, SlotVisit, Term, TermBack, TermRows, TermSlot, TermUse, TrainedSlot,
+    product_again_with, product_back_with, record_slot, trained_slot, trains,
+};
 
 /// Sizes and activation of a SwiGLU.
 #[derive(Clone, Copy, Debug)]
@@ -245,6 +251,16 @@ pub fn check_weights<B: Linear<Q>, Q: QuantFormat>(
 /// Each product's term, if it has one, and where it is added.
 pub type SwigluTerms<'a, R> = SwigluWeights<Option<(&'a R, AddAt)>>;
 
+/// Visits a SwiGLU's term slots by name: `gate`, `up` and `down`.
+pub fn swiglu_slots<R>(
+    terms: &mut SwigluWeights<TermSlot<R>>,
+    visit: &mut impl SlotVisit<R>,
+) -> Result<()> {
+    visit.slot(&["gate"], &mut terms.gate)?;
+    visit.slot(&["up"], &mut terms.up)?;
+    visit.slot(&["down"], &mut terms.down)
+}
+
 /// A [`FeedForward`] whose rows don't depend on the other rows of the call, as exact mode requires.
 pub trait ExactFeedForward<Q: QuantFormat>: FeedForward<Q> {}
 
@@ -338,4 +354,246 @@ pub trait FeedForwardBack<Q: QuantFormat>:
         }
         Ok(())
     }
+
+    /// Encodes [`feed_forward_back`](Self::feed_forward_back) of a layer with `terms`, each product's term `T`, if it has one, and
+    /// their gradients in progress, `grads`, of those that train: the gradient of the forward's `x` from `dy` (`operands`), if
+    /// `dx` is given, and the terms' gradients. With no terms, it is `feed_forward_back` itself. The default runs
+    /// [`swiglu_back_with`] on the layer's products.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the operands of a layer's backward and its terms"
+    )]
+    fn feed_forward_back_with<T: TermBack<Self>>(
+        &self,
+        batch: &mut Self::Batch,
+        params: &SwigluParams,
+        weights: &SwigluWeights<Self::Matrix>,
+        arithmetic: &SwigluWeights<WeightArithmetic>,
+        (terms, grads): (&SwigluTerms<'_, T::Record>, &mut SwigluGrads<T::Grads>),
+        operands: [&Self::Buffer; 2],
+        dx: Option<Contribution<'_, Self>>,
+    ) -> Result<()>
+    where
+        Self: Sized + LinearGrad + CopyRows,
+    {
+        let slots = trained::<T::Record, T::Grads>(terms, grads)?;
+        if slots.gate.is_none() && slots.up.is_none() && slots.down.is_none() {
+            let [x, dy] = operands;
+            return dx.map_or(Ok(()), |dx| {
+                batch.atomically(|batch| {
+                    self.feed_forward_back(batch, params, weights, arithmetic, x, dy, dx)
+                })
+            });
+        }
+        check_weights::<Self, Q>(self, params, weights)?;
+        let products = Plain::<Self, Q> {
+            weights,
+            arithmetic,
+            dtype: params.dtype,
+            format: PhantomData,
+        };
+        swiglu_back_with::<Self, T, _>(self, batch, params, &products, slots, operands, dx)
+    }
+}
+
+/// Each product's term's gradient in progress, if it trains, and where the term is added.
+pub type SwigluGrads<G> = SwigluWeights<TermSlot<G>>;
+
+/// A SwiGLU's terms, each with its gradient in progress, if it trains.
+pub type SwigluTrained<'a, R, G> = SwigluWeights<TrainedSlot<'a, R, G>>;
+
+/// Each of `terms` with its gradient in progress from `grads`. Fails, before anything is encoded, for a gradient whose term's slot
+/// is empty or says another place.
+pub fn trained<'a, R, G>(
+    terms: &SwigluTerms<'a, R>,
+    grads: &'a mut SwigluGrads<G>,
+) -> Result<SwigluTrained<'a, R, G>> {
+    Ok(SwigluWeights {
+        gate: trained_slot(terms.gate, &mut grads.gate)?,
+        up: trained_slot(terms.up, &mut grads.up)?,
+        down: trained_slot(terms.down, &mut grads.down)?,
+    })
+}
+
+/// A SwiGLU's products.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Projection {
+    /// The gate.
+    Gate,
+    /// The up projection.
+    Up,
+    /// The down projection.
+    Down,
+}
+
+impl<M> SwigluWeights<M> {
+    /// The product `which`'s.
+    pub const fn of(&self, which: Projection) -> &M {
+        match which {
+            Projection::Gate => &self.gate,
+            Projection::Up => &self.up,
+            Projection::Down => &self.down,
+        }
+    }
+}
+
+/// What [`swiglu_back_with`] runs of each of a SwiGLU's products: made again with its term, as its forward made it, and its
+/// backward with its term.
+pub trait SwigluProducts<B: LinearGrad, T: TermBack<B>> {
+    /// Encodes the product `which` of rows `x` again, with the term in `slot`, into `out`, and gives the base output a term that
+    /// reads it read.
+    fn again(
+        &self,
+        backend: &B,
+        batch: &mut B::Batch,
+        which: Projection,
+        slot: TermSlot<&T::Record>,
+        x: &B::Buffer,
+        out: &mut B::Buffer,
+    ) -> Result<Option<B::Buffer>>;
+
+    /// Encodes the product `which`'s backward with the term in `slot`, as [`product_back_with`] does.
+    fn back(
+        &self,
+        backend: &B,
+        batch: &mut B::Batch,
+        which: Projection,
+        slot: TrainedSlot<'_, T::Record, T::Grads>,
+        rows: TermRows<'_, B>,
+        asked: ProductGrads<'_, B>,
+    ) -> Result<()>;
+}
+
+/// A layer's plain products, of matrices in format `Q`.
+struct Plain<'a, B: Linear<Q>, Q: QuantFormat> {
+    weights: &'a SwigluWeights<B::Matrix>,
+    arithmetic: &'a SwigluWeights<WeightArithmetic>,
+    dtype: DType,
+    format: PhantomData<Q>,
+}
+
+impl<B, Q, T> SwigluProducts<B, T> for Plain<'_, B, Q>
+where
+    B: LinearBack<Q> + LinearGrad + AddGradient,
+    Q: QuantFormat,
+    T: TermBack<B>,
+{
+    fn again(
+        &self,
+        backend: &B,
+        batch: &mut B::Batch,
+        which: Projection,
+        slot: TermSlot<&T::Record>,
+        x: &B::Buffer,
+        out: &mut B::Buffer,
+    ) -> Result<Option<B::Buffer>> {
+        let types = (self.dtype, *self.arithmetic.of(which));
+        product_again_with::<B, Q, T>(backend, batch, types, self.weights.of(which), slot, x, out)
+    }
+
+    fn back(
+        &self,
+        backend: &B,
+        batch: &mut B::Batch,
+        which: Projection,
+        slot: TrainedSlot<'_, T::Record, T::Grads>,
+        rows: TermRows<'_, B>,
+        asked: ProductGrads<'_, B>,
+    ) -> Result<()> {
+        let (types, matrix) = (
+            (self.dtype, *self.arithmetic.of(which)),
+            self.weights.of(which),
+        );
+        product_back_with::<B, Q, T>(backend, batch, types, matrix, slot, rows, asked)
+    }
+}
+/// Encodes a SwiGLU's backward with terms, `slots`, from its products' and its activation's: the gradient of the forward's `x` from
+/// `dy` (`operands`), if `dx` is given, and the gradients of the terms that train. It makes the gate and up products and the
+/// activation again; then runs the down product's backward, and, where `dx` or the gate's or the up's term needs them, the
+/// activation's, the gate's and the up's. The up's share of `dx` is added to the gate's, and the whole is then added once. Either all
+/// of it is encoded, or, if it fails, none.
+pub fn swiglu_back_with<B, T, P>(
+    backend: &B,
+    batch: &mut B::Batch,
+    params: &SwigluParams,
+    products: &P,
+    slots: SwigluTrained<'_, T::Record, T::Grads>,
+    [x, dy]: [&B::Buffer; 2],
+    dx: Option<Contribution<'_, B>>,
+) -> Result<()>
+where
+    B: SwigluBack + AddGradient + CopyRows + LinearGrad,
+    T: TermBack<B>,
+    P: SwigluProducts<B, T>,
+{
+    let rows = params.count::<B>(x);
+    params.rows(rows).check_bytes(x.byte_len())?;
+    let gradients = |width| TensorDesc::new(DType::F32, [rows, width]);
+    gradients(params.hidden).check_bytes(dy.byte_len())?;
+    let mut shares = Shares::new(backend, dx, [rows, params.hidden])?;
+    let SwigluWeights { gate, up, down } = slots;
+    let inner_asked = shares.asked() || trains(&gate) || trains(&up);
+    if !inner_asked && !trains(&down) {
+        return Ok(());
+    }
+    let alloc = |desc: &TensorDesc| backend.alloc_unset(desc);
+    let inner = params.inner(rows);
+    let [mut gate_out, mut up_out, mut act] = [alloc(&inner)?, alloc(&inner)?, alloc(&inner)?];
+    let inner = gradients(params.intermediate);
+    let [mut dact, mut dgate, mut dup] = [alloc(&inner)?, alloc(&inner)?, alloc(&inner)?];
+    batch.atomically(|batch| {
+        let gate_base = products.again(
+            backend,
+            batch,
+            Projection::Gate,
+            record_slot(&gate),
+            x,
+            &mut gate_out,
+        )?;
+        let up_base = products.again(
+            backend,
+            batch,
+            Projection::Up,
+            record_slot(&up),
+            x,
+            &mut up_out,
+        )?;
+        backend.swiglu(batch, params, &gate_out, &up_out, &mut act)?;
+        let down_base = match record_slot(&down) {
+            Some(slot) if T::READS_BASE => {
+                let mut out = alloc(&params.rows(rows))?;
+                products.again(backend, batch, Projection::Down, Some(slot), &act, &mut out)?
+            }
+            _ => None,
+        };
+        let asked = ProductGrads::input(inner_asked.then(|| Contribution::written(&mut dact)));
+        let base = down_base.as_ref();
+        let rows_of = TermRows { x: &act, base, dy };
+        products.back(backend, batch, Projection::Down, down, rows_of, asked)?;
+        if !inner_asked {
+            return Ok(());
+        }
+        let written = [
+            Contribution::written(&mut dgate),
+            Contribution::written(&mut dup),
+        ];
+        backend.swiglu_back(batch, params, [&gate_out, &up_out], &dact, written)?;
+        let parts = [
+            (Projection::Gate, gate, gate_base, &dgate),
+            (Projection::Up, up, up_base, &dup),
+        ];
+        for (which, slot, base, dy) in parts {
+            if !shares.asked() && !trains(&slot) {
+                continue;
+            }
+            let rows_of = TermRows {
+                x,
+                base: base.as_ref(),
+                dy,
+            };
+            let asked = ProductGrads::input(shares.share());
+            products.back(backend, batch, which, slot, rows_of, asked)?;
+        }
+        shares.finish(backend, batch)
+    })
 }

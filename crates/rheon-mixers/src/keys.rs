@@ -5,7 +5,8 @@ use rheon_core::{
 };
 use rheon_layers_attn::{AttendParams, KeyedRows, Span};
 use rheon_layers_base::{
-    BiasedLinear, Binary, CopyRows, Elementwise, Product, Term, TermSlot, Unary, borrow_slot,
+    BiasedLinear, Binary, CopyRows, Elementwise, Product, SlotVisit, Term, TermSlot, Unary,
+    borrow_slot,
 };
 use rheon_states::{Access, Held, RowTensor, Rows, RowsParams, State};
 
@@ -111,7 +112,7 @@ impl Grouped {
     }
 }
 
-fn no_keys() -> Error {
+pub fn no_keys() -> Error {
     Error::InvalidConfig("a layer that writes keys has none".into())
 }
 
@@ -391,5 +392,55 @@ where
         b.binary(batch, t, Binary::Multiply, read, &open, &mut scaled)?;
         let grouped = (&weights.grouped, &terms.grouped);
         <Grouped as Keys<B, Q>>::output::<T>(cx, batch, grouped, (), &scaled, out)
+    }
+}
+
+/// [`Keys`] that name their terms' slots, for term files.
+pub trait KeysSlots<B: Backend, Q: QuantFormat>: Keys<B, Q> {
+    /// Visits each of `terms`' slots that a layer of `weights`, using its state as `effect` says, runs a product for, by name.
+    fn slots<R: Send + Sync>(
+        weights: &Self::Weights,
+        terms: &mut Self::Terms<R>,
+        effect: Effect,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()>;
+}
+
+impl<B, Q> KeysSlots<B, Q> for Grouped
+where
+    B: BiasedLinear<Q> + CopyRows,
+    Q: QuantFormat,
+{
+    /// `queries`, `keys` and `values` where the layer makes them, and `output`.
+    fn slots<R: Send + Sync>(
+        weights: &Self::Weights,
+        terms: &mut Self::Terms<R>,
+        effect: Effect,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        visit.slot(&["queries"], &mut terms.queries)?;
+        if weights.keyed.is_some() && effect == Effect::Writes {
+            visit.slot(&["keys"], &mut terms.keys)?;
+            visit.slot(&["values"], &mut terms.values)?;
+        }
+        visit.slot(&["output"], &mut terms.output)
+    }
+}
+
+impl<B, Q> KeysSlots<B, Q> for GatedGrouped
+where
+    B: BiasedLinear<Q> + CopyRows + Elementwise,
+    Q: QuantFormat,
+{
+    /// As [`Grouped`]'s, and `gates`.
+    fn slots<R: Send + Sync>(
+        weights: &Self::Weights,
+        terms: &mut Self::Terms<R>,
+        effect: Effect,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        let grouped = (&weights.grouped, &mut terms.grouped);
+        <Grouped as KeysSlots<B, Q>>::slots(grouped.0, grouped.1, effect, visit)?;
+        visit.slot(&["gates"], &mut terms.gates)
     }
 }

@@ -5,10 +5,10 @@ use rheon_core::{
     ir::{Effect, StepShape},
 };
 use rheon_layers_attn::{AttendParams, Combine, Rotate, RotateParams, Softmax, Span, sources::All};
-use rheon_layers_base::{NormParams, RmsNormOnce, Term};
+use rheon_layers_base::{NormParams, RmsNormOnce, SlotVisit, Term, within};
 use rheon_states::{Held, State};
 
-use crate::{Grouped, Keys, KeysCx, Mixer, Reading};
+use crate::{Grouped, Keys, KeysCx, KeysSlots, Mixer, MixerSlots, Reading, ReadingSlots};
 
 /// Attention, made of choices:
 ///
@@ -161,13 +161,7 @@ where
             )
         };
         let rotate = |batch: &mut B::Batch, heads, buffer: B::Buffer| {
-            let sizes = RotateParams {
-                dtype: p.dtype,
-                heads,
-                dim: p.key,
-                rotated: R::rotated(&params.rotation, p.key),
-                stride: 1,
-            };
+            let sizes = rotate_params::<B, R>(p, &params.rotation, heads);
             R::rotate(
                 backend,
                 batch,
@@ -292,21 +286,46 @@ impl<B: RmsNormOnce> HeadNorms<B> for RmsHeads {
         which: Which,
         heads: B::Buffer,
     ) -> Result<B::Buffer> {
-        let weight = match which {
-            Which::Queries => &weights.queries,
-            Which::Keys => &weights.keys,
-            Which::Values => return Ok(heads),
-        };
-        let params = NormParams {
-            dtype: attend.dtype,
-            width: attend.key,
-            eps,
-        };
-        let rows = TensorDesc::count_rows(attend.dtype, attend.key, heads.byte_len())?;
-        let mut out = backend.alloc(&params.rows(rows))?;
-        backend.rms_norm_once(batch, &params, Some(weight), &heads, &mut out)?;
-        Ok(out)
+        let normed = rms_heads(backend, batch, (attend, eps), weights, which, &heads)?;
+        Ok(normed.unwrap_or(heads))
     }
+}
+
+/// The weight of [`RmsHeads`]' `which` heads, and the norm's sizes, if it norms them.
+pub fn rms_heads_norm<'w, B: Backend>(
+    (attend, eps): (&AttendParams, f32),
+    weights: &'w RmsHeadsWeights<B>,
+    which: Which,
+) -> Option<(&'w B::Buffer, NormParams)> {
+    let weight = match which {
+        Which::Queries => &weights.queries,
+        Which::Keys => &weights.keys,
+        Which::Values => return None,
+    };
+    let params = NormParams {
+        dtype: attend.dtype,
+        width: attend.key,
+        eps,
+    };
+    Some((weight, params))
+}
+
+/// [`RmsHeads`]' `which` heads normed into new memory, or none if it doesn't norm them.
+pub fn rms_heads<B: RmsNormOnce>(
+    backend: &B,
+    batch: &mut B::Batch,
+    norm: (&AttendParams, f32),
+    weights: &RmsHeadsWeights<B>,
+    which: Which,
+    heads: &B::Buffer,
+) -> Result<Option<B::Buffer>> {
+    let Some((weight, params)) = rms_heads_norm(norm, weights, which) else {
+        return Ok(None);
+    };
+    let rows = TensorDesc::count_rows(params.dtype, params.width, heads.byte_len())?;
+    let mut out = backend.alloc(&params.rows(rows))?;
+    backend.rms_norm_once(batch, &params, Some(weight), heads, &mut out)?;
+    Ok(Some(out))
 }
 
 /// How the place of a row gets into its queries and keys.
@@ -383,6 +402,21 @@ impl<B: Rotate> Rotation<B> for PartialRotary {
     }
 }
 
+/// The sizes of a rotation of `heads` heads of attention of sizes `p`, by rotation `R` of settings `rotation`.
+pub fn rotate_params<B: Backend, R: Rotation<B>>(
+    p: &AttendParams,
+    rotation: &R::Params,
+    heads: usize,
+) -> RotateParams {
+    RotateParams {
+        dtype: p.dtype,
+        heads,
+        dim: p.key,
+        rotated: R::rotated(rotation, p.key),
+        stride: 1,
+    }
+}
+
 /// `heads` rotated by `table`, in new memory.
 fn rotated<B: Rotate>(
     backend: &B,
@@ -417,5 +451,36 @@ impl<B: Backend> Rotation<B> for NoRotation {
         heads: B::Buffer,
     ) -> Result<B::Buffer> {
         Ok(heads)
+    }
+}
+
+impl<B, Q, K, A, C, N, R> MixerSlots<B, Q> for Attention<K, A, C, N, R>
+where
+    B: Backend,
+    Q: QuantFormat,
+    K: KeysSlots<B, Q>,
+    A: ReadingSlots<B, Q>,
+    C: Combine<B>,
+    N: HeadNorms<B>,
+    R: Rotation<B>,
+{
+    /// Its keys' under `keys`, its reading's under `reading`.
+    fn slots<T: Send + Sync>(
+        (_, weights): (&Self::Params, &Self::Weights),
+        terms: &mut Self::Terms<T>,
+        effect: Effect,
+        visit: &mut impl SlotVisit<T>,
+    ) -> Result<()> {
+        K::slots(
+            &weights.keys,
+            &mut terms.keys,
+            effect,
+            &mut within("keys", visit),
+        )?;
+        A::slots(
+            &weights.reading,
+            &mut terms.reading,
+            &mut within("reading", visit),
+        )
     }
 }

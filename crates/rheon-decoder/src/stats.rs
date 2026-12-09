@@ -3,12 +3,14 @@
 use std::num::NonZeroUsize;
 
 use rheon_core::{
-    Backend, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc,
-    WeightArithmetic,
+    Backend, Batch as _, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result,
+    TensorDesc, WeightArithmetic,
 };
 use rheon_layers_base::{
     AddGradient, Contribution, CopyRows, Embedding, ExactLinear, ExactLinearBack, ExactTerm,
-    LinearBack, LinearGrad, NoTerm, Term, TokenStats, TokenStatsBack,
+    ExactTermBack, Linear, LinearBack, LinearGrad, NoTerm, ProductGrads, Term, TermAsked, TermBack,
+    TermRows, TermSlot, TermUse, TokenStats, TokenStatsBack, product_again_with, product_back_with,
+    trained_slot,
 };
 
 use crate::ends::{Ends, Picking, Table, TableParams, TableWeights};
@@ -51,16 +53,39 @@ impl Blocking {
     }
 }
 
-/// What a call over a chunk does: its statistics, or their gradient, written or added.
+/// What a call over a chunk does: its statistics, or their gradients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pass {
     /// The statistics.
     Forward,
-    /// Their gradient: written, or added to what is there if `added`.
-    Backward {
-        /// Whether the rows' gradient is added.
-        added: bool,
-    },
+    /// Their gradients, of those asked for.
+    Backward(Asked),
+}
+
+impl Pass {
+    /// What decides a call's copies: its direction, and in a backward the rows' gradient, if it is asked for.
+    #[must_use]
+    pub const fn copying(self) -> Self {
+        match self {
+            Self::Forward => Self::Forward,
+            Self::Backward(asked) => Self::Backward(Asked {
+                dx: asked.dx,
+                head: false,
+                terms: false,
+            }),
+        }
+    }
+}
+
+/// What a head's backward is asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Asked {
+    /// The rows' gradient, if it is asked for: added to what is there if `true`, else written.
+    pub dx: Option<bool>,
+    /// The head's own gradient.
+    pub head: bool,
+    /// The gradients of the head's terms.
+    pub terms: bool,
 }
 
 /// A call over a chunk: its sizes, and what it allocates and copies, so that its room and its copies are known before it runs.
@@ -87,7 +112,15 @@ struct SlotDescs {
 
 impl Layout {
     const fn backward(&self) -> bool {
-        matches!(self.pass, Pass::Backward { .. })
+        matches!(self.pass, Pass::Backward(_))
+    }
+
+    /// Whether it gives rows of its own: the statistics, or the rows' gradient if it is asked for.
+    const fn gives(&self) -> bool {
+        match self.pass {
+            Pass::Forward => true,
+            Pass::Backward(asked) => asked.dx.is_some(),
+        }
     }
 
     /// Whether the chunk is one block, which reads its operands and writes its output in place.
@@ -123,7 +156,7 @@ impl Layout {
     }
 
     /// The widths of rows, in bytes, that it copies: none for one block; else each block's rows, targets and, in a backward,
-    /// seeds, and the rows of what the blocks give, joined.
+    /// seeds, and the rows of what the blocks give, if anything, joined.
     /// Fails if a width is more than a number holds.
     fn copied(&self) -> Result<Vec<usize>> {
         if self.single() {
@@ -133,15 +166,18 @@ impl Layout {
             let width = self.hidden.checked_mul(size);
             width.ok_or_else(|| Error::Shape(format!("rows of {} values", self.hidden)))
         };
-        let given = if self.backward() { wide(4)? } else { 8 };
-        let mut widths = vec![wide(self.dtype.size_bytes())?, 4, given];
+        let mut widths = vec![wide(self.dtype.size_bytes())?, 4];
+        if self.gives() {
+            widths.push(if self.backward() { wide(4)? } else { 8 });
+        }
         widths.extend(self.backward().then_some(8));
         Ok(widths)
     }
 
     /// The bytes it holds at once, beside its operands and output: each size's slot, each block's `scratch`, which its batch keeps
-    /// until it runs, and, for several blocks, what they give until joined and, for a contribution added, the whole one it adds.
-    /// `scores` gives a block's scores, and `scratch` what its head's terms hold. Fails if that is more than a number holds.
+    /// until it runs, and, for several blocks, what they give until joined, if anything, and, for a contribution added, the whole
+    /// one it adds. `scores` gives a block's scores, and `scratch` what a call over a block's rows holds of its own: its head's
+    /// terms' and, in a backward, its products'. Fails if that is more than a number holds.
     fn room(
         &self,
         scores: impl Fn(usize) -> TensorDesc,
@@ -172,10 +208,10 @@ impl Layout {
         if tail != 0 {
             add(scratch(tail)?)?;
         }
-        if !self.single() {
+        if !self.single() && self.gives() {
             let given = bytes(self.given(self.rows))?;
             add(given)?;
-            if self.pass == (Pass::Backward { added: true }) {
+            if let Pass::Backward(Asked { dx: Some(true), .. }) = self.pass {
                 add(given)?;
             }
         }
@@ -209,7 +245,7 @@ pub trait EndsStats<B: TokenStats + CopyRows, Q: QuantFormat, T: Term<B> = NoTer
             .room(|rows| Self::scores(params, rows), scratch)
     }
 
-    /// The widths of rows, in bytes, that such a call copies with [`CopyRows`].
+    /// The widths of rows, in bytes, that such a call copies with [`CopyRows`], given what decides them ([`Pass::copying`]).
     fn copied(
         params: &Self::Params,
         shape: [usize; 2],
@@ -229,12 +265,14 @@ pub trait EndsStats<B: TokenStats + CopyRows, Q: QuantFormat, T: Term<B> = NoTer
         wanted: Blocking,
         budget: usize,
     ) -> Result<Blocking> {
+        let room = |blocking, pass| Self::room(params, terms, shape, blocking, pass);
         chosen::<B, Q, T, Self>(
             backend,
-            (params, terms),
+            params,
             shape,
             (wanted, Self::blocks()),
             (budget, &[Pass::Forward]),
+            room,
         )
     }
 
@@ -278,52 +316,104 @@ pub trait EndsStats<B: TokenStats + CopyRows, Q: QuantFormat, T: Term<B> = NoTer
     }
 }
 
-/// The gradients of [`EndsStats`], of a head without terms: a term's share of them comes with its backward.
-pub trait EndsBack<B, Q: QuantFormat>: EndsStats<B, Q>
+/// The gradients of [`EndsStats`], with the head's terms `T`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no backward on `{B}` with weights in format `{Q}` and terms `{T}`",
+    label = "this doesn't implement `EndsBack<{B}, {Q}, {T}>`"
+)]
+pub trait EndsBack<B, Q: QuantFormat, T: TermBack<B> = NoTerm>: EndsStats<B, Q, T>
 where
     B: TokenStatsBack + CopyRows + AddGradient + LinearGrad,
 {
     /// Whether blocks of rows give the whole chunk's gradients too: a row's gradients don't depend on the call's width.
     fn blocks_back() -> bool;
 
-    /// Encodes the gradients of a block of the head's scores, `dscores`, `f32` rows: the input's, of rows `x`, into `dx`, and, if
-    /// `head` is given, the head's own, going on in that fold after the rows it holds.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the operands of a head's backward"
-    )]
+    /// Encodes the scores of rows `x` again, with weights and terms `ends`, into `out`, as [`score`](Ends::score) made them, and
+    /// gives the base output a term that reads it read.
+    fn score_again(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &Self::Params,
+        ends: (&Self::Weights, &Self::Terms<&T::Record>),
+        x: &B::Buffer,
+        out: &mut B::Buffer,
+    ) -> Result<Option<B::Buffer>>;
+
+    /// The bytes of its own that a call of [`score_again`](Self::score_again) and [`score_back`](Self::score_back) over `shape`'s
+    /// rows (`[rows, hidden]`), with the head's `terms`, holds beside its operands until its batch runs, asked `asked`. Fails if
+    /// that is more than a number holds.
+    fn scratch_back(
+        params: &Self::Params,
+        terms: &Self::Terms<&T::Record>,
+        shape: [usize; 2],
+        asked: Asked,
+    ) -> Result<usize>;
+
+    /// Encodes the gradients of a block of the head's scores, `rows.dy`, `f32` rows, of the rows `rows.x`, with the base output a
+    /// term that reads it read: what `asked` asks for, the input's and the head's own, going on in that fold after the rows it
+    /// holds, and the gradients in progress of the terms that train, each beside its term (`ends`). Fails, before anything is
+    /// encoded, for a gradient whose term's slot is empty or says another place.
     fn score_back(
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        weights: &Self::Weights,
-        x: &B::Buffer,
-        dscores: &B::Buffer,
-        dx: Contribution<'_, B>,
-        head: Option<&mut B::Fold>,
+        ends: Trained<'_, '_, '_, B, Q, T, Self>,
+        rows: TermRows<'_, B>,
+        asked: ProductGrads<'_, B>,
     ) -> Result<()>;
 
-    /// The path of a training step's statistics and their gradient over `shape`'s rows (`[rows, hidden]`), chosen before the step
-    /// and taken by both: as [`EndsStats::path`], where blocks are taken for both directions and the room of each, the gradient
-    /// added if `added`, fits `budget`.
-    fn path(
-        backend: &B,
+    /// The bytes a backward over `shape`'s rows (`[rows, hidden]`) with the head's `terms` holds at once with `blocking`, asked
+    /// `asked`, beside its operands and its output. A backend's own scratch for running the call is its own, which a budget
+    /// reserves apart.
+    fn room_back(
         params: &Self::Params,
+        terms: &Self::Terms<&T::Record>,
         shape: [usize; 2],
-        (wanted, budget): (Blocking, usize),
-        added: bool,
-    ) -> Result<Blocking> {
-        let takes = Self::blocks() && Self::blocks_back();
-        let passes = [Pass::Forward, Pass::Backward { added }];
-        let none = Self::Terms::default();
-        let head = (params, &none);
-        chosen::<B, Q, NoTerm, Self>(backend, head, shape, (wanted, takes), (budget, &passes))
+        blocking: Blocking,
+        asked: Asked,
+    ) -> Result<usize> {
+        let scratch = |rows| {
+            // Blocks give their rows' gradients written; the chunk at once gives it as asked.
+            let dx = asked.dx.map(|added| added && rows == shape[0]);
+            Self::scratch_back(params, terms, [rows, shape[1]], Asked { dx, ..asked })
+        };
+        let pass = Pass::Backward(asked);
+        layout::<B, Q, Self>(params, shape, blocking, pass)?
+            .room(|rows| Self::scores(params, rows), scratch)
     }
 
-    /// Encodes the gradient of the rows `x` (`inputs`, with their targets, as for [`EndsStats::score_stats`]) from their statistics'
-    /// gradient `dstats`, `f32`, `[rows, 2]`, block by block, each block's scores made again. If `head` is given, the head's own
-    /// gradient goes on in that fold, block after block, in row order, so that its bytes don't depend on the blocks. Fails for
-    /// blocks that the head doesn't take for both directions or `backend` doesn't copy.
+    /// The path of a training step's statistics and their gradients over `shape`'s rows (`[rows, hidden]`), with the head's
+    /// `terms`, chosen before the step and taken by both: as [`EndsStats::path`], where blocks are taken for both directions and
+    /// the room of each, the backward asked `asked`, fits `budget`.
+    fn path(
+        backend: &B,
+        (params, terms): (&Self::Params, &Self::Terms<&T::Record>),
+        shape: [usize; 2],
+        (wanted, budget): (Blocking, usize),
+        asked: Asked,
+    ) -> Result<Blocking> {
+        let takes = Self::blocks() && Self::blocks_back();
+        let passes = [Pass::Forward, Pass::Backward(asked)];
+        let room = |blocking, pass| match pass {
+            Pass::Forward => Self::room(params, terms, shape, blocking, pass),
+            Pass::Backward(asked) => Self::room_back(params, terms, shape, blocking, asked),
+        };
+        chosen::<B, Q, T, Self>(
+            backend,
+            params,
+            shape,
+            (wanted, takes),
+            (budget, &passes),
+            room,
+        )
+    }
+
+    /// Encodes the gradients of the rows `x` (`inputs`, with their targets, as for [`EndsStats::score_stats`]) from their statistics'
+    /// gradient `dstats`, `f32`, `[rows, 2]`, block by block, each block's scores made again with the head's terms: what `asked`
+    /// asks for, the rows' gradient and the head's own, and the gradients in progress of the terms that train (`ends`). The head's
+    /// gradient and its terms' go on block after block, in row order, so that their bytes don't depend on the blocks. Fails for
+    /// blocks that the head doesn't take for both directions or `backend` doesn't copy; either all of it is encoded, or, if it
+    /// fails, none.
     #[expect(
         clippy::too_many_arguments,
         reason = "the operands of a head's statistics' backward"
@@ -332,67 +422,101 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        weights: &Self::Weights,
+        (weights, terms, grads): Trained<'_, '_, '_, B, Q, T, Self>,
         blocking: Blocking,
         inputs: [&B::Buffer; 2],
         dstats: &B::Buffer,
-        dx: Contribution<'_, B>,
-        mut head: Option<&mut B::Fold>,
+        asked: ProductGrads<'_, B>,
     ) -> Result<()> {
-        let pass = Pass::Backward { added: dx.add };
+        let ProductGrads { dx, fold: mut head } = asked;
+        // What decides the copies; only rooms read what else is asked.
+        let pass = Pass::Backward(Asked {
+            dx: dx.as_ref().map(|dx| dx.add),
+            ..Asked::default()
+        });
         let takes = Self::blocks() && Self::blocks_back();
-        let chunk = Chunk::of::<Q, NoTerm, Self>(backend, params, inputs, (blocking, pass), takes)?;
+        let chunk = Chunk::of::<Q, T, Self>(backend, params, inputs, (blocking, pass), takes)?;
         let layout = chunk.layout;
         TensorDesc::new(DType::F32, [layout.rows, 2]).check_bytes(dstats.byte_len())?;
-        layout.given(layout.rows).check_bytes(dx.out.byte_len())?;
+        if let Some(dx) = &dx {
+            layout.given(layout.rows).check_bytes(dx.out.byte_len())?;
+        }
         let (dtype, vocab) = (layout.dtype, layout.vocab);
-        let mut held = Held::default();
-        let mut parts = Vec::new();
-        for (start, rows) in blocking.blocks(layout.rows) {
-            let slot = held.slot::<Q, Self>(backend, batch, params, &chunk, (start, rows))?;
-            let Slot {
-                copied,
-                scores,
-                seeds,
-                dscores,
-                ..
-            } = slot;
-            let (x, targets) = operands(copied.as_ref(), &chunk);
-            let none = Self::Terms::default();
-            Self::score::<NoTerm>(backend, batch, params, (weights, &none), x, scores)?;
-            if let Some(seeds) = seeds.as_mut() {
-                let from = [CacheRows {
-                    buffer: dstats,
-                    start,
-                    rows,
-                }];
-                backend.copy_rows(batch, 8, &from, seeds)?;
+        batch.atomically(|batch| {
+            let mut dx = dx;
+            let mut held = Held::default();
+            let mut parts = Vec::new();
+            for (start, rows) in blocking.blocks(layout.rows) {
+                let slot = held.slot::<Q, Self>(backend, batch, params, &chunk, (start, rows))?;
+                let Slot {
+                    copied,
+                    scores,
+                    seeds,
+                    dscores,
+                    ..
+                } = slot;
+                let (x, targets) = operands(copied.as_ref(), &chunk);
+                let base = Self::score_again(backend, batch, params, (weights, terms), x, scores)?;
+                if let Some(seeds) = seeds.as_mut() {
+                    let from = [CacheRows {
+                        buffer: dstats,
+                        start,
+                        rows,
+                    }];
+                    backend.copy_rows(batch, 8, &from, seeds)?;
+                }
+                let seeds = seeds.as_ref().unwrap_or(dstats);
+                let dscores = dscores
+                    .as_mut()
+                    .ok_or_else(|| Error::Shape("a backward's slot without its gradient".into()))?;
+                let written = Contribution::written(&mut *dscores);
+                backend.token_stats_back(batch, dtype, vocab, [scores, targets], seeds, written)?;
+                let rows_of = TermRows {
+                    x,
+                    base: base.as_ref(),
+                    dy: dscores,
+                };
+                let ends = (weights, terms, &mut *grads);
+                let fold = head.as_deref_mut();
+                if layout.single() {
+                    let asked = ProductGrads {
+                        dx: dx.take(),
+                        fold,
+                    };
+                    return Self::score_back(backend, batch, params, ends, rows_of, asked);
+                }
+                let mut part = match dx {
+                    Some(_) => Some(backend.alloc_unset(&layout.given(rows))?),
+                    None => None,
+                };
+                let asked = ProductGrads {
+                    dx: part.as_mut().map(Contribution::written),
+                    fold,
+                };
+                Self::score_back(backend, batch, params, ends, rows_of, asked)?;
+                parts.extend(part);
             }
-            let seeds = seeds.as_ref().unwrap_or(dstats);
-            let dscores = dscores
-                .as_mut()
-                .ok_or_else(|| Error::Shape("a backward's slot without its gradient".into()))?;
-            let written = Contribution::written(&mut *dscores);
-            backend.token_stats_back(batch, dtype, vocab, [scores, targets], seeds, written)?;
-            let fold = head.as_deref_mut();
-            if layout.single() {
-                return Self::score_back(backend, batch, params, weights, x, dscores, dx, fold);
+            let Some(dx) = dx else {
+                return Ok(());
+            };
+            let width = layout.hidden * 4;
+            // An added contribution is made whole first.
+            if dx.add {
+                let mut whole = backend.alloc_unset(&layout.given(layout.rows))?;
+                joined(backend, batch, &parts, width, &mut whole)?;
+                return backend.add_gradient(batch, &whole, dx.out);
             }
-            let mut part = backend.alloc_unset(&layout.given(rows))?;
-            let into = Contribution::written(&mut part);
-            Self::score_back(backend, batch, params, weights, x, dscores, into, fold)?;
-            parts.push(part);
-        }
-        let width = layout.hidden * 4;
-        // An added contribution is made whole first.
-        if dx.add {
-            let mut whole = backend.alloc_unset(&layout.given(layout.rows))?;
-            joined(backend, batch, &parts, width, &mut whole)?;
-            return backend.add_gradient(batch, &whole, dx.out);
-        }
-        joined(backend, batch, &parts, width, dx.out)
+            joined(backend, batch, &parts, width, dx.out)
+        })
     }
 }
+
+/// A head's weights, its terms, and the gradients in progress of those that train.
+pub type Trained<'a, 'r, 'g, B, Q, T, E> = (
+    &'a <E as Ends<B, Q>>::Weights,
+    &'a <E as Ends<B, Q>>::Terms<&'r <T as Term<B>>::Record>,
+    &'g mut <E as Ends<B, Q>>::Terms<<T as TermBack<B>>::Grads>,
+);
 
 /// The layout of a call of `E` over `[rows, hidden]` rows with `blocking`, for `pass`.
 fn layout<B: Backend, Q: QuantFormat, E: Ends<B, Q> + ?Sized>(
@@ -421,13 +545,15 @@ fn copies<B: CopyRows>(backend: &B, widths: &[usize]) -> bool {
 }
 
 /// The path of `E` over `shape`'s rows for each of `passes`: `wanted`, if `takes` (the head takes blocks for them), `backend`
-/// copies their rows and each's room fits `budget`; else the whole chunk, if each's room does. Rooms and copies are `E`'s own.
+/// copies their rows and each's room, as `room` gives it, fits `budget`; else the whole chunk, if each's room does. Copies are
+/// `E`'s own.
 fn chosen<B, Q, T, E>(
     backend: &B,
-    (params, terms): (&E::Params, &E::Terms<&T::Record>),
+    params: &E::Params,
     shape: [usize; 2],
     (wanted, takes): (Blocking, bool),
     (budget, passes): (usize, &[Pass]),
+    room: impl Fn(Blocking, Pass) -> Result<usize>,
 ) -> Result<Blocking>
 where
     B: TokenStats + CopyRows,
@@ -437,9 +563,8 @@ where
 {
     let fits = |blocking| {
         for &pass in passes {
-            let widths = E::copied(params, shape, blocking, pass)?;
-            let room = E::room(params, terms, shape, blocking, pass)?;
-            if !copies(backend, &widths) || room > budget {
+            let widths = E::copied(params, shape, blocking, pass.copying())?;
+            if !copies(backend, &widths) || room(blocking, pass)? > budget {
                 return Ok::<_, Error>(false);
             }
         }
@@ -484,7 +609,7 @@ impl<'a, B: TokenStats + CopyRows> Chunk<'a, B> {
             )));
         }
         layout.hidden = width / size;
-        let copied = E::copied(params, [rows, layout.hidden], blocking, pass)?;
+        let copied = E::copied(params, [rows, layout.hidden], blocking, pass.copying())?;
         let blocks = takes && copies(backend, &copied);
         if !(layout.single() || blocks) {
             return Err(Error::Unsupported(
@@ -632,6 +757,41 @@ pub struct AtOnce;
 /// fn scored<E: EndsStats<Backend, Dense, Wide>>() {}
 /// scored::<Table<Whole, Blocks>>();
 /// ```
+///
+/// Its backward takes, in blocks, a term whose backward gives each row alone ([`ExactTermBack`]), not only its forward:
+///
+/// ```compile_fail
+/// # use std::convert::Infallible;
+/// # use rheon_backend_cpu::Backend;
+/// # use rheon_core::{Backend as _, Dense, Result};
+/// # use rheon_decoder::{Blocks, EndsBack, Table, Whole};
+/// # use rheon_layers_base::{ExactTerm, Term, TermAsked, TermBack, TermGrads, TermRows, TermUse};
+/// # type Batch = <Backend as rheon_core::Backend>::Batch;
+/// # type Buffer = <Backend as rheon_core::Backend>::Buffer;
+/// struct Forward;
+///
+/// impl Term<Backend> for Forward {
+///     type Record = ();
+/// #   fn fits((): &(), _: [usize; 2]) -> Result<()> { Ok(()) }
+/// #   fn scratch((): &(), _: TermUse, _: usize) -> Result<usize> { Ok(0) }
+/// #   fn add(_: &Backend, _: &mut Batch, _: TermUse, (): &(), _: &Buffer, _: &mut Buffer) -> Result<()> { Ok(()) }
+/// }
+///
+/// impl ExactTerm<Backend> for Forward {}
+///
+/// impl TermBack<Backend> for Forward {
+///     type Grads = ();
+///     type Gradient = ();
+/// #   fn grads(_: &Backend, (): &()) -> Result<()> { Ok(()) }
+/// #   fn scratch_back((): &(), _: TermUse, _: usize, _: TermAsked) -> Result<usize> { Ok(0) }
+/// #   fn back(_: &Backend, _: &mut Batch, _: TermUse, (): &(), _: TermRows<'_, Backend>, _: TermGrads<'_, Backend, ()>)
+/// #       -> Result<()> { Ok(()) }
+/// #   fn finish(_: &Backend, _: &mut Batch, (): ()) -> Result<()> { Ok(()) }
+/// }
+///
+/// fn trained<E: EndsBack<Backend, Dense, Forward>>() {}
+/// trained::<Table<Whole, Blocks>>();
+/// ```
 #[derive(Clone, Copy, Debug)]
 pub struct Blocks;
 
@@ -654,7 +814,7 @@ where
     }
 }
 
-impl<B, Q: QuantFormat, P: Picking<B>> EndsBack<B, Q> for Table<P, AtOnce>
+impl<B, Q: QuantFormat, P: Picking<B>, T: TermBack<B>> EndsBack<B, Q, T> for Table<P, AtOnce>
 where
     B: Embedding<Q> + LinearBack<Q> + TokenStatsBack + CopyRows + AddGradient + LinearGrad,
 {
@@ -662,21 +822,40 @@ where
         false
     }
 
+    fn score_again(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &TableParams,
+        (weights, head): (&Self::Weights, &TermSlot<&T::Record>),
+        x: &B::Buffer,
+        out: &mut B::Buffer,
+    ) -> Result<Option<B::Buffer>> {
+        table_again::<B, Q, T>(backend, batch, (params, weights), *head, x, out)
+    }
+
+    fn scratch_back(
+        params: &TableParams,
+        head: &TermSlot<&T::Record>,
+        shape: [usize; 2],
+        asked: Asked,
+    ) -> Result<usize> {
+        table_scratch_back::<B, T>(params, *head, shape, asked)
+    }
+
     fn score_back(
         backend: &B,
         batch: &mut B::Batch,
         params: &TableParams,
-        weights: &TableWeights<B::Matrix>,
-        x: &B::Buffer,
-        dscores: &B::Buffer,
-        dx: Contribution<'_, B>,
-        head: Option<&mut B::Fold>,
+        ends: Trained<'_, '_, '_, B, Q, T, Self>,
+        rows: TermRows<'_, B>,
+        asked: ProductGrads<'_, B>,
     ) -> Result<()> {
-        table_back(backend, batch, (params, weights), [x, dscores], dx, head)
+        table_back::<B, Q, T>(backend, batch, params, ends, rows, asked)
     }
 }
 
-impl<B, Q: QuantFormat, P: Picking<B>> EndsBack<B, Q> for Table<P, Blocks>
+/// Blocks take a head and terms whose rows' gradients don't depend on the call's width.
+impl<B, Q: QuantFormat, P: Picking<B>, T: ExactTermBack<B>> EndsBack<B, Q, T> for Table<P, Blocks>
 where
     B: Embedding<Q>
         + ExactLinear<Q>
@@ -690,33 +869,141 @@ where
         true
     }
 
+    fn score_again(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &TableParams,
+        (weights, head): (&Self::Weights, &TermSlot<&T::Record>),
+        x: &B::Buffer,
+        out: &mut B::Buffer,
+    ) -> Result<Option<B::Buffer>> {
+        table_again::<B, Q, T>(backend, batch, (params, weights), *head, x, out)
+    }
+
+    fn scratch_back(
+        params: &TableParams,
+        head: &TermSlot<&T::Record>,
+        shape: [usize; 2],
+        asked: Asked,
+    ) -> Result<usize> {
+        table_scratch_back::<B, T>(params, *head, shape, asked)
+    }
+
     fn score_back(
         backend: &B,
         batch: &mut B::Batch,
         params: &TableParams,
-        weights: &TableWeights<B::Matrix>,
-        x: &B::Buffer,
-        dscores: &B::Buffer,
-        dx: Contribution<'_, B>,
-        head: Option<&mut B::Fold>,
+        ends: Trained<'_, '_, '_, B, Q, T, Self>,
+        rows: TermRows<'_, B>,
+        asked: ProductGrads<'_, B>,
     ) -> Result<()> {
-        table_back(backend, batch, (params, weights), [x, dscores], dx, head)
+        table_back::<B, Q, T>(backend, batch, params, ends, rows, asked)
     }
 }
 
-/// A table head's backward: its stored weights, as its forward uses, for the rows' gradient; `dscoresᵀ · x` for its own.
-fn table_back<B: LinearBack<Q> + LinearGrad, Q: QuantFormat>(
+/// A table head's scores made again, with its term, as it made them.
+fn table_again<B: Linear<Q>, Q: QuantFormat, T: TermBack<B>>(
     backend: &B,
     batch: &mut B::Batch,
     (params, weights): (&TableParams, &TableWeights<B::Matrix>),
-    [x, dscores]: [&B::Buffer; 2],
-    dx: Contribution<'_, B>,
-    head: Option<&mut B::Fold>,
-) -> Result<()> {
-    let stored = WeightArithmetic::Stored;
-    backend.linear_back(batch, params.dtype, stored, &weights.head, dscores, dx)?;
-    if let Some(fold) = head {
-        backend.linear_grad(batch, params.dtype, x, dscores, fold)?;
-    }
-    Ok(())
+    head: TermSlot<&T::Record>,
+    x: &B::Buffer,
+    out: &mut B::Buffer,
+) -> Result<Option<B::Buffer>> {
+    let stored = (params.dtype, WeightArithmetic::Stored);
+    product_again_with::<B, Q, T>(backend, batch, stored, &weights.head, head, x, out)
 }
+
+/// What a table head's call of `score_again` and `score_back` holds of its own, asked `asked`: its term's scratch and the base
+/// output it reads, made again; its term's backward, each call of it; and its product's backward's, the base output's gradient for
+/// a term that reads it and a whole `dx` that is added. A head without a term holds none.
+fn table_scratch_back<B: Backend, T: TermBack<B>>(
+    params: &TableParams,
+    head: TermSlot<&T::Record>,
+    [rows, hidden]: [usize; 2],
+    asked: Asked,
+) -> Result<usize> {
+    let Some((record, at)) = head else {
+        return Ok(0);
+    };
+    let usage = TermUse {
+        dtype: params.dtype,
+        arithmetic: WeightArithmetic::Stored,
+        at,
+        inputs: hidden,
+        outputs: params.vocab,
+    };
+    let dx = asked.dx.is_some();
+    let dbase = T::READS_BASE && (dx || asked.head);
+    // The calls `product_back_with` makes of the term's backward: for the base output's gradient, with the parameters'; for its
+    // share of `dx`, added; or for the parameters' alone.
+    let mut calls = Vec::new();
+    if dbase {
+        calls.push(TermAsked {
+            params: asked.terms,
+            dx: None,
+            dbase: true,
+        });
+    }
+    if dx {
+        calls.push(TermAsked {
+            params: asked.terms && !dbase,
+            dx: Some(true),
+            dbase: false,
+        });
+    } else if asked.terms && !dbase {
+        calls.push(TermAsked {
+            params: true,
+            ..TermAsked::default()
+        });
+    }
+    let overflow = || Error::Shape(format!("a head's backward of {rows} rows"));
+    let wide = |width: usize, size: usize| {
+        let bytes = rows.checked_mul(width).and_then(|n| n.checked_mul(size));
+        bytes.ok_or_else(overflow)
+    };
+    let mut room = T::scratch(record, usage, rows)?;
+    let mut add = |bytes: usize| {
+        room = room.checked_add(bytes).ok_or_else(overflow)?;
+        Ok::<_, Error>(())
+    };
+    if T::READS_BASE {
+        add(wide(params.vocab, params.dtype.size_bytes())?)?;
+    }
+    for call in calls {
+        add(T::scratch_back(record, usage, rows, call)?)?;
+    }
+    if dbase {
+        add(wide(params.vocab, 4)?)?;
+    }
+    if asked.dx == Some(true) {
+        add(wide(hidden, 4)?)?;
+    }
+    Ok(room)
+}
+
+/// A table head's backward, through its product's with its term: its stored weights, as its forward uses.
+fn table_back<B, Q, T>(
+    backend: &B,
+    batch: &mut B::Batch,
+    params: &TableParams,
+    (weights, head, grads): TableTrained<'_, '_, '_, B, Q, T>,
+    rows: TermRows<'_, B>,
+    asked: ProductGrads<'_, B>,
+) -> Result<()>
+where
+    B: LinearBack<Q> + LinearGrad + AddGradient,
+    Q: QuantFormat,
+    T: TermBack<B>,
+{
+    let slot = trained_slot(*head, grads)?;
+    let stored = (params.dtype, WeightArithmetic::Stored);
+    product_back_with::<B, Q, T>(backend, batch, stored, &weights.head, slot, rows, asked)
+}
+
+/// A table head's weights, its term, and its gradient in progress, if it trains.
+type TableTrained<'a, 'r, 'g, B, Q, T> = (
+    &'a TableWeights<<B as Linear<Q>>::Matrix>,
+    &'a TermSlot<&'r <T as Term<B>>::Record>,
+    &'g mut TermSlot<<T as TermBack<B>>::Grads>,
+);

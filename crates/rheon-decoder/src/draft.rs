@@ -5,8 +5,8 @@ use rheon_core::{
     WeightArithmetic,
 };
 use rheon_layers_base::{
-    Binary, CopyRows, Elementwise, Linear, NormParams, RmsNormOnce, Term, TermSlot, borrow_slot,
-    check_slot, product_with,
+    Binary, CopyRows, Elementwise, Linear, NormParams, RmsNormOnce, SlotVisit, Term, TermSlot,
+    borrow_slot, check_slot, product_with,
 };
 use rheon_layers_residual::Streams;
 
@@ -261,5 +261,37 @@ where
         let mut spread = b.alloc_unset(&desc(wide))?;
         b.copy_rows(batch, hidden * t.size_bytes(), &beside, &mut spread)?;
         b.binary(batch, t, Binary::Add, &turned, &spread, out)
+    }
+}
+
+/// A [`DraftJoin`] that names its terms' slots, for term files.
+pub trait JoinSlots<B: Backend, Q: QuantFormat>: DraftJoin<B, Q> {
+    /// Visits each of `terms`' slots that a join of `weights` has, by name.
+    fn slots<R: Send + Sync>(
+        weights: &Self::Weights,
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()>;
+}
+
+impl<B: Backend, Q: QuantFormat> JoinSlots<B, Q> for NoDraft {
+    fn slots<R: Send + Sync>((): &(), (): &mut (), _: &mut impl SlotVisit<R>) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl<B, Q> JoinSlots<B, Q> for StreamJoin
+where
+    B: Linear<Q> + RmsNormOnce + CopyRows + Elementwise,
+    Q: QuantFormat,
+{
+    /// `embed` and `stream`.
+    fn slots<R: Send + Sync>(
+        _: &Self::Weights,
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        visit.slot(&["embed"], &mut terms.embed)?;
+        visit.slot(&["stream"], &mut terms.stream)
     }
 }

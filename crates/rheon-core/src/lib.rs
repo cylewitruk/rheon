@@ -47,7 +47,7 @@ pub use experts::{
     SlotStatus,
 };
 pub use ops::{CombineOrder, PickId, Picks, RouteRow, Routing};
-pub use params::ParamUse;
+pub use params::{ParamUse, ProductKey};
 pub use pins::{Landed, Pins};
 pub use quant::{
     Dense, DenseLayout, DenseMatrix, Encoded, Encoding, HostMatrix, Layout, PLAIN, QuantFormat,
@@ -60,7 +60,7 @@ pub use records::{
 };
 pub use sequence::{Boundary, Cut, Sequence, Staged, Step, StepSequence, StepSequences, Submitted};
 pub use table::{GatherRows, TableRows};
-pub use tensor::{Described, Layered, TensorDesc, TensorSource, TensorView};
+pub use tensor::{Described, Layered, TensorDesc, TensorFile, TensorSource, TensorView};
 
 /// What [`best_token`] says of a row with a score that isn't a number.
 pub const NOT_A_NUMBER: u32 = u32::MAX;
