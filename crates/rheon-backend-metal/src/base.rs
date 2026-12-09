@@ -89,6 +89,20 @@ impl Matrix {
         }
     }
 
+    /// The matrix, if it's dense.
+    #[cfg(feature = "moe")]
+    #[cfg_attr(
+        not(feature = "quant-mlx"),
+        expect(clippy::unnecessary_wraps, reason = "every matrix is unquantized")
+    )]
+    const fn dense(&self) -> Option<&Unquantized> {
+        match &self.0 {
+            Kind::Dense(matrix) => Some(matrix),
+            #[cfg(feature = "quant-mlx")]
+            Kind::Quantized(_) => None,
+        }
+    }
+
     /// The matrix, if it's quantized.
     #[cfg(all(any(feature = "moe", feature = "attn"), feature = "quant-mlx"))]
     pub const fn quantized(&self) -> Option<&Quantized> {
@@ -128,7 +142,7 @@ struct Unquantized {
 }
 
 /// What a dense product's kernel depends on, besides the call.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     pub rows: usize,
     pub cols: usize,
@@ -381,9 +395,22 @@ pub unsafe fn gathered(
     out: &View,
     [inputs, outputs]: [usize; 2],
 ) -> Result<()> {
+    // Dense matrices of one shape that follow each other are listed in one launch, on a device that reads by address.
+    let addresses = backend.kernels.read_addresses();
+    let listable = |a: &Matrix, b: &Matrix| {
+        addresses
+            && a.dense()
+                .zip(b.dense())
+                .is_some_and(|(a, b)| a.shape == b.shape)
+    };
     let mut at = 0;
-    for alike in matrices.chunk_by(|(a, _), (b, _)| a.is_picked_with(b, arithmetic)) {
+    for alike in
+        matrices.chunk_by(|(a, _), (b, _)| a.is_picked_with(b, arithmetic) || listable(a, b))
+    {
         let count = alike.iter().map(|(_, count)| count).sum();
+        if count == 0 {
+            continue;
+        }
         let taken = &rows[at..at + count];
         let size = Size {
             rows: count,
@@ -399,10 +426,28 @@ pub unsafe fn gathered(
         at += count;
         let (matrix, _) = alike[0];
         match &matrix.0 {
-            Kind::Dense(matrix) => {
-                let x = x.clone().skip(dtype, taken[0] * inputs);
-                // SAFETY: as for this function: the rows follow each other, and the size is checked.
-                unsafe { dense_product(backend, batch, dtype, false, matrix, x, out, size) }?;
+            Kind::Dense(_) => {
+                let ends = [inputs, outputs];
+                // SAFETY: as for this function: each matrix's rows follow each other, and the sizes are checked.
+                if unsafe { listed(backend, batch, dtype, &[(alike, &out)], (x, taken), ends) }? {
+                    continue;
+                }
+                // A launch a matrix, of its own rows.
+                let mut own = 0;
+                for &(matrix, count) in alike.iter().filter(|(_, count)| *count > 0) {
+                    let matrix = matrix
+                        .dense()
+                        .ok_or(Error::Unsupported("a quantized matrix among dense ones"))?;
+                    let x = x.clone().skip(dtype, taken[own] * inputs);
+                    let out = out.clone().part(dtype, own * outputs, count * outputs);
+                    let size = Size {
+                        rows: count,
+                        ..size
+                    };
+                    // SAFETY: as for this function: the rows follow each other, and the size is checked.
+                    unsafe { dense_product(backend, batch, dtype, false, matrix, x, out, size) }?;
+                    own += count;
+                }
             }
             #[cfg(feature = "quant-mlx")]
             Kind::Quantized(matrix) if arithmetic == WeightArithmetic::Rounded => {
@@ -426,6 +471,46 @@ pub unsafe fn gathered(
                 }?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Two [`gathered`] products of the same rows into `outs`, in one launch where [`listed`] can.
+///
+/// # Safety
+///
+/// As for [`gathered`], for each.
+#[cfg(feature = "moe")]
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
+pub unsafe fn gathered_both(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: [WeightArithmetic; 2],
+    matrices: [&[(&Matrix, usize)]; 2],
+    (x, rows): (&View, &[usize]),
+    outs: [&View; 2],
+    ends: [usize; 2],
+) -> Result<()> {
+    let products = [(matrices[0], outs[0]), (matrices[1], outs[1])];
+    // SAFETY: as for this function.
+    if unsafe { listed(backend, batch, dtype, &products, (x, rows), ends) }? {
+        return Ok(());
+    }
+    for ((matrices, out), arithmetic) in products.into_iter().zip(arithmetic) {
+        // SAFETY: as for this function.
+        unsafe {
+            gathered(
+                backend,
+                batch,
+                dtype,
+                arithmetic,
+                matrices,
+                (x, rows),
+                out,
+                ends,
+            )
+        }?;
     }
     Ok(())
 }
@@ -1150,18 +1235,33 @@ const SHARED_FROM: usize = 3;
 /// The function constant of `gemv_rows` that says its last tile has fewer rows than the others.
 const ROWS_PARTIAL: usize = 360;
 
+/// The function constant of `gemv_listed` that says it writes two outputs.
+#[cfg(feature = "moe")]
+const LISTED_BOTH: usize = 361;
+
 impl Shape {
     /// `gemv_rows` for `tiles` tiles of `rows` rows each, of a forward product of `size`.
     fn rows_launch(&self, size: Size, rows: usize, tiles: usize) -> Launch {
+        let partial = !size.rows.is_multiple_of(rows);
+        self.tiles_launch("gemv_rows", size, [rows, tiles], &[(ROWS_PARTIAL, partial)])
+    }
+
+    /// `template`, `gemv_rows` or `gemv_listed`, for `tiles` tiles of up to `rows` rows each, of a forward product of `size`, with
+    /// function `constants`.
+    fn tiles_launch(
+        &self,
+        template: &'static str,
+        size: Size,
+        [rows, tiles]: [usize; 2],
+        constants: &[(usize, bool)],
+    ) -> Launch {
         let (blocks, per_group) = forward_blocks(size);
         let [bm, bn, ..] = blocks;
         let mut arguments = vec![self.scalar.to_string()];
         arguments.extend(blocks.map(|block| block.to_string()));
         arguments.push(rows.to_string());
-        let partial = !size.rows.is_multiple_of(rows);
         Launch {
-            kernel: Kernel::new(Family::Rows, "gemv_rows", &arguments)
-                .with_constants(&[(ROWS_PARTIAL, partial)]),
+            kernel: Kernel::new(Family::Rows, template, &arguments).with_constants(constants),
             grid: Grid::Groups([size.outputs.div_ceil(per_group), 1, tiles]),
             group: [32, bn, bm],
         }
@@ -1201,6 +1301,108 @@ unsafe fn forward_rows(
     let chosen = shape.rows_launch(size, tile, size.rows.div_ceil(tile));
     // SAFETY: as for this function: the last tile reads and writes only the rows there are.
     unsafe { launch(backend, batch, &chosen, arguments) }
+}
+
+/// Bytes of a tile of `gemv_listed`: its matrix's address, its first row of `x` and of its output (64 bits each), then which output and
+/// its rows (32 bits each).
+#[cfg(feature = "moe")]
+const LISTED: usize = 32;
+
+/// Forward products with dense matrices of one shape that each take fewer than [`SHARED_FROM`] rows, in one launch of `gemv_listed`:
+/// each of `products` (one or two) writes its own `out`, a row of `outputs` values a row its matrices take, in order. Each matrix takes
+/// the next of `rows`, as many as its count, which follow each other in `x`, in one tile, each row with the bytes `gemv` gives it alone.
+/// Records nothing, and returns `false`, unless the device reads by address and every matrix is dense, of the product's shape, and takes
+/// fewer rows than that: from it, a matrix's own launch shares each read among its rows, which listed tiles were slower at.
+///
+/// # Safety
+///
+/// `x` must hold the rows that are named, and each `out` a row for each of its product's rows.
+#[cfg(feature = "moe")]
+unsafe fn listed<'a>(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    products: &[(&[(&'a Matrix, usize)], &View)],
+    (x, rows): (&View, &[usize]),
+    [inputs, outputs]: [usize; 2],
+) -> Result<bool> {
+    let dense = |&(matrix, count): &(&'a Matrix, usize)| Some((matrix.dense()?, count));
+    let lists: Option<Vec<Vec<_>>> = (products.iter())
+        .map(|(matrices, _)| matrices.iter().map(dense).collect())
+        .collect();
+    let Some(lists) = lists.filter(|_| backend.kernels.read_addresses() && products.len() <= 2)
+    else {
+        return Ok(false);
+    };
+    let mut all = lists.iter().flatten();
+    let Some(&(first, _)) = all.clone().next() else {
+        return Ok(true);
+    };
+    let shape = first.shape;
+    if all.any(|(matrix, _)| matrix.shape != shape) || [shape.rows, shape.cols] != [outputs, inputs]
+    {
+        return Ok(false);
+    }
+    check_dense(shape.scalar, dtype)?;
+    let most = lists
+        .iter()
+        .flatten()
+        .map(|&(_, count)| count)
+        .max()
+        .unwrap_or(0);
+    if most >= SHARED_FROM {
+        return Ok(false);
+    }
+    let written: Vec<usize> = (lists.iter())
+        .map(|list| list.iter().map(|&(_, count)| count).sum())
+        .collect();
+    if most == 0 {
+        return Ok(true);
+    }
+    // A tile's offsets are 32-bit from where its rows start, which the table holds in 64 bits.
+    let size = Size {
+        rows: most,
+        inputs,
+        outputs,
+        together: outputs,
+    };
+    size.check_offsets(shape.rows, shape.cols.checked_mul(8))?;
+    let (mut table, mut partial) = (Vec::new(), false);
+    let mut arguments = Arguments::default();
+    for (list, out) in lists.iter().zip(0_usize..) {
+        let mut at = 0;
+        for &(matrix, count) in list.iter().filter(|(_, count)| *count > 0) {
+            partial |= count < most;
+            table.extend(matrix.weight.address().to_ne_bytes());
+            for base in [rows[at], at].map(u64::try_from) {
+                let base = base.map_err(|_| Error::Shape("a row past 2^64".into()))?;
+                table.extend(base.to_ne_bytes());
+            }
+            for value in [out, count].map(u32::try_from) {
+                let value = value.map_err(|_| Error::Shape("a tile past 2^32".into()))?;
+                table.extend(value.to_ne_bytes());
+            }
+            arguments = arguments.reached(matrix.weight.clone());
+            at += count;
+        }
+    }
+    let tiles = table.len() / LISTED;
+    let mut arguments = arguments
+        .table(backend, 0, table)?
+        .buffer(1, x.clone(), Use::Read)
+        .constant(4, constant(inputs)?.to_ne_bytes())
+        .constant(5, constant(outputs)?.to_ne_bytes())
+        .constant(6, constant(shape.cols)?.to_ne_bytes());
+    // Each output as the rows it holds, so that launches beside it may run with it.
+    for (((_, out), written), index) in products.iter().zip(written).zip(2..) {
+        let out = (*out).clone().part(dtype, 0, written * outputs);
+        arguments = arguments.buffer(index, out, Use::Write);
+    }
+    let constants = [(ROWS_PARTIAL, partial), (LISTED_BOTH, products.len() == 2)];
+    let chosen = shape.tiles_launch("gemv_listed", size, [most, tiles], &constants);
+    // SAFETY: as for this function: each tile's rows are of `x`'s and its output's, and its matrix is among the arguments.
+    unsafe { launch(backend, batch, &chosen, arguments) }?;
+    Ok(true)
 }
 
 /// A layout of matrices this backend reads from a record.
@@ -1641,6 +1843,8 @@ mod tests {
 
     use crate::buffer;
 
+    #[cfg(feature = "moe")]
+    use super::Matrix;
     use super::{
         Backend, Batch, Buffer, DType, DenseMatrix, Error, Family, Grid, Kind, Result, Scalar,
         Shape, Size, Step, TensorDesc, TensorView, Unquantized, Use, View, dense_product, norm,
@@ -2299,7 +2503,8 @@ mod tests {
     }
 
     /// Every `bf16` matrix, or matrix of a stack, of the checkpoint in the folder `RHEON_CHECKPOINT` whose name contains `RHEON_MATCH`, at
-    /// 1, 2 and 16 rows, as [`shared_reads_give_gemvs_bytes`] checks made-up ones.
+    /// 1, 2 and 16 rows, as [`shared_reads_give_gemvs_bytes`] checks made-up ones; and a stack's matrices listed as experts, as
+    /// [`listed_experts_give_gemvs_bytes`] checks made-up ones.
     #[test]
     #[ignore = "needs a checkpoint, its folder named by RHEON_CHECKPOINT and its tensors chosen by RHEON_MATCH"]
     fn shared_reads_give_gemvs_bytes_for_a_checkpoint() {
@@ -2315,7 +2520,8 @@ mod tests {
             .filter(|name| name.contains(&wanted))
             .map(str::to_string)
             .collect();
-        let mut matrices = 0;
+        #[cfg_attr(not(feature = "moe"), allow(unused_mut))]
+        let (mut matrices, mut listed) = (0, 0);
         for name in &names {
             let tensor = checkpoint.tensor(name).unwrap();
             let (stack, [outputs, inputs]) = match tensor.desc().shape[..] {
@@ -2344,12 +2550,346 @@ mod tests {
                 }
                 matrices += 1;
             }
+            // A stack's matrices as the experts of one call, 64 at a time (more tiles than go inline), at 1, 2 and 16 rows each (listed
+            // at 1 and 2, an expert's own launch at 16): whole, as down
+            // is, and each matrix's halves as gate and up, as a stack of both is.
+            #[cfg(feature = "moe")]
+            if stack > 1 {
+                let slices: Vec<&[u8]> = tensor.bytes().chunks_exact(bytes).collect();
+                for group in slices.chunks(64) {
+                    for rows in [1, 2, 16] {
+                        let counts = vec![rows; group.len()];
+                        listed_same_as_gemv(
+                            &backend,
+                            dtype,
+                            [outputs, inputs],
+                            [group, group],
+                            &counts,
+                        );
+                        if outputs.is_multiple_of(2) {
+                            let half = bytes / 2;
+                            let [gates, ups]: [Vec<&[u8]>; 2] = [0, 1]
+                                .map(|h| group.iter().map(|m| &m[h * half..][..half]).collect());
+                            let shape = [outputs / 2, inputs];
+                            listed_same_as_gemv(&backend, dtype, shape, [&gates, &ups], &counts);
+                        }
+                    }
+                    listed += group.len();
+                }
+            }
         }
         assert!(matrices > 0, "no bf16 matrix named like {wanted:?}");
         println!(
-            "{matrices} matrices of {} tensors, each at 1, 2 and 16 rows: gemv's bytes",
+            "{matrices} matrices of {} tensors, each at 1, 2 and 16 rows: gemv's bytes; {listed} of stacks as calls' experts, whole and in halves",
             names.len()
         );
+    }
+
+    /// Each matrix with its count.
+    #[cfg(feature = "moe")]
+    fn listed<'m>(matrices: &'m [Matrix], counts: &[usize]) -> Vec<(&'m Matrix, usize)> {
+        matrices.iter().zip(counts.iter().copied()).collect()
+    }
+
+    /// Experts' gate and up (`matrices`, each `[outputs, inputs]` of `dtype`, `counts` rows each) in one listed launch, each to its own
+    /// output, and the gates alone in another: every row gets the bytes `gemv` gives it alone with its expert's matrix, outputs filled
+    /// with a byte of their own first. Fails unless all are equal.
+    #[cfg(feature = "moe")]
+    fn listed_same_as_gemv(
+        backend: &Backend,
+        dtype: DType,
+        [outputs, inputs]: [usize; 2],
+        matrices: [&[&[u8]]; 2],
+        counts: &[usize],
+    ) {
+        let named = format!(
+            "{dtype:?} {outputs}x{inputs}, {counts:?} rows, addresses {}",
+            backend.kernels.read_addresses()
+        );
+        let total: usize = counts.iter().sum();
+        let matrix = |bytes: &&[u8]| {
+            let view = TensorView::new(TensorDesc::new(dtype, [outputs, inputs]), bytes).unwrap();
+            Linear::<Dense>::matrix(backend, &DenseMatrix::new(view).unwrap()).unwrap()
+        };
+        let [gates, ups]: [Vec<_>; 2] = matrices.map(|list| list.iter().map(matrix).collect());
+        let mut x = buffer(backend, dtype, [total, inputs]);
+        x.overwrite(&values(dtype, total * inputs, 99)).unwrap();
+        let rows: Vec<usize> = (0..total).collect();
+        let run = |record: &dyn Fn(&mut Batch, [View; 2]) -> Result<()>| {
+            let outs = [0xa5, 0x5a].map(|poison| {
+                let mut out = buffer(backend, dtype, [total, outputs]);
+                out.overwrite(&vec![poison; total * outputs * dtype.size_bytes()])
+                    .unwrap();
+                out
+            });
+            let queue = backend.new_queue().unwrap();
+            let mut batch = queue.batch();
+            record(&mut batch, [&outs[0], &outs[1]].map(super::view)).unwrap();
+            queue.commit(batch).wait_host().unwrap();
+            outs.map(|out| out.to_bytes())
+        };
+        // Each expert's rows alone, with `gemv` and a batch of each row.
+        let want = run(&|batch, outs| {
+            let mut at = 0;
+            for (e, &count) in counts.iter().enumerate().filter(|(_, count)| **count > 0) {
+                for (matrices, out) in [(&gates, &outs[0]), (&ups, &outs[1])] {
+                    let size = Size {
+                        rows: count,
+                        inputs,
+                        outputs,
+                        together: outputs,
+                    };
+                    let dense = matrices[e].dense().unwrap();
+                    let x = super::view(&x).skip(dtype, at * inputs);
+                    let out = out.clone().part(dtype, at * outputs, count * outputs);
+                    let arguments =
+                        super::vector_arguments(dense.weight.clone(), x, out, size, inputs)?;
+                    let chosen = dense.shape.launch(Family::Vector, false, size);
+                    // SAFETY: the buffers hold the matrix and the expert's rows.
+                    unsafe { super::launch(backend, batch, &chosen, arguments) }?;
+                }
+                at += count;
+            }
+            Ok(())
+        });
+        let [gates, ups] = [listed(&gates, counts), listed(&ups, counts)];
+        let got = run(&|batch, outs| {
+            // SAFETY: `x` holds every row, which follow each other, and each output a row for each.
+            unsafe {
+                super::gathered_both(
+                    backend,
+                    batch,
+                    dtype,
+                    [Stored; 2],
+                    [&gates, &ups],
+                    (&super::view(&x), &rows),
+                    [&outs[0], &outs[1]],
+                    [inputs, outputs],
+                )
+            }
+        });
+        assert_eq!(want, got, "gate and up, {named}");
+        let alone = run(&|batch, outs| {
+            // SAFETY: as above.
+            unsafe {
+                super::gathered(
+                    backend,
+                    batch,
+                    dtype,
+                    Stored,
+                    &gates,
+                    (&super::view(&x), &rows),
+                    &outs[0],
+                    [inputs, outputs],
+                )
+            }
+        });
+        assert_eq!(want[0], alone[0], "one product, {named}");
+    }
+
+    /// [`listed_same_as_gemv`] for every template, both types: experts of 0 to 2 rows, listed, one launch a call; of 0 to 17, which
+    /// launch an expert from 3 rows; and without reads by address, where the experts launch one by one.
+    #[cfg(feature = "moe")]
+    #[test]
+    fn listed_experts_give_gemvs_bytes() {
+        let calls = [[1, 2, 0, 2, 1, 1, 2, 1], [3, 0, 5, 1, 9, 2, 17, 8]];
+        // More tiles than a launch takes inline.
+        let many = [1; 200];
+        for backend in [
+            Backend::new().unwrap(),
+            Backend::new().unwrap().without_addresses(),
+        ] {
+            for dtype in [DType::F32, DType::BF16] {
+                for [outputs, inputs] in [
+                    [40, 64],
+                    [3, 48],
+                    [20, 330],
+                    [5, 1025],
+                    [48, 512],
+                    [64, 4096],
+                    [4096, 130],
+                ] {
+                    let bytes: Vec<_> = (0..16)
+                        .map(|seed| values(dtype, outputs * inputs, seed))
+                        .collect();
+                    let slices: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+                    let (gates, ups) = slices.split_at(8);
+                    for counts in &calls {
+                        listed_same_as_gemv(
+                            &backend,
+                            dtype,
+                            [outputs, inputs],
+                            [gates, ups],
+                            counts,
+                        );
+                    }
+                    if [outputs, inputs] == [40, 64] {
+                        let lists = [gates, ups].map(|list| list.repeat(25));
+                        listed_same_as_gemv(
+                            &backend,
+                            dtype,
+                            [outputs, inputs],
+                            [&lists[0], &lists[1]],
+                            &many,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// GPU time of a call of experts' gate and up, as dispatched (listed where every expert takes fewer than [`SHARED_FROM`] rows)
+    /// against a launch per expert (the device read as if it couldn't by address),
+    /// for Qwen4's expert shapes: a prompt chunk's picks (512 rows, 8 picks each over 256 experts, counts from a fixed draw) and a
+    /// decode round's (16 experts of one or two rows). Medians of 20 rounds after 5.
+    #[cfg(feature = "moe")]
+    #[test]
+    #[ignore = "a measurement, in release"]
+    fn listed_time_like_per_expert() {
+        let dtype = DType::BF16;
+        let mut state = 7_u64;
+        let mut prompt = vec![0_usize; 256];
+        for _ in 0..512 * 8 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            // Skewed: lower experts picked more often.
+            let draw = (state >> 33) % 65_536;
+            prompt[usize::try_from(draw * draw / 65_536 * 256 / 65_536).unwrap()] += 1;
+        }
+        let decode: Vec<usize> = (0..16).map(|e| 1 + e % 2).collect();
+        let backend_lists = Backend::new().unwrap().kernels.read_addresses();
+        let cases = [
+            ("prompt", prompt),
+            ("decode", decode),
+            ("16 each", vec![16; 256]),
+            ("8 each", vec![8; 256]),
+            ("1 each", vec![1; 64]),
+        ];
+        for (name, counts) in cases {
+            let total: usize = counts.iter().sum();
+            for [outputs, inputs] in [[512, 2048], [2048, 512]] {
+                let mut times = Vec::new();
+                for backend in [
+                    Backend::new().unwrap(),
+                    Backend::new().unwrap().without_addresses(),
+                ] {
+                    let queue = backend.new_timed_queue().unwrap();
+                    let matrix = |seed| {
+                        let bytes = values(dtype, outputs * inputs, seed);
+                        let view =
+                            TensorView::new(TensorDesc::new(dtype, [outputs, inputs]), &bytes)
+                                .unwrap();
+                        Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap()).unwrap()
+                    };
+                    let [gates, ups]: [Vec<_>; 2] = [0, 1].map(|at| {
+                        (0..counts.len() as u64)
+                            .map(|e| matrix(e * 2 + at))
+                            .collect()
+                    });
+                    let mut x = buffer(&backend, dtype, [total, inputs]);
+                    x.overwrite(&values(dtype, total * inputs, 9)).unwrap();
+                    let outs = [0, 1].map(|_| buffer(&backend, dtype, [total, outputs]));
+                    let rows: Vec<usize> = (0..total).collect();
+                    let [gates, ups] = [listed(&gates, &counts), listed(&ups, &counts)];
+                    let mut gpu = Vec::new();
+                    for round in 0..25 {
+                        let mut batch = queue.batch();
+                        // SAFETY: `x` holds every row, which follow each other, and each output a row for each.
+                        unsafe {
+                            super::gathered_both(
+                                &backend,
+                                &mut batch,
+                                dtype,
+                                [Stored; 2],
+                                [&gates, &ups],
+                                (&super::view(&x), &rows),
+                                [&outs[0], &outs[1]].map(super::view).each_ref(),
+                                [inputs, outputs],
+                            )
+                        }
+                        .unwrap();
+                        let id = batch.id();
+                        queue.commit(batch).wait_host().unwrap();
+                        let ran = queue.take_times(id);
+                        if round >= 5 {
+                            gpu.push(
+                                ran.iter()
+                                    .map(|ran| {
+                                        ran.gpu.map(|[a, b]| (b - a) * 1e6).expect("GPU times")
+                                    })
+                                    .sum::<f64>(),
+                            );
+                        }
+                    }
+                    gpu.sort_by(f64::total_cmp);
+                    times.push(gpu[gpu.len() / 2]);
+                }
+                println!(
+                    "{name}, {outputs}x{inputs}, {total} rows over {} experts: {} {:.1} µs, per expert {:.1} µs, {:+.1}%",
+                    counts.iter().filter(|&&c| c > 0).count(),
+                    if backend_lists && counts.iter().all(|&c| c < super::SHARED_FROM) {
+                        "listed"
+                    } else {
+                        "an expert's own launch (as dispatched)"
+                    },
+                    times[0],
+                    times[1],
+                    100.0 * (times[0] / times[1] - 1.0)
+                );
+            }
+        }
+    }
+
+    /// Listed experts whose matrix's offsets don't fit record nothing; experts whose rows only together pass 2^31 bytes of `x`, or
+    /// start at row 2^31, are listed, as each tile's offsets start at its own rows. Nothing is committed: no buffer holds those rows.
+    #[cfg(feature = "moe")]
+    #[test]
+    fn listed_offsets_are_a_matrix_and_a_tile() {
+        let backend = Backend::new().unwrap();
+        let small = buffer(&backend, DType::BF16, [1]);
+        // Room for each expert's outputs.
+        let out = buffer(&backend, DType::BF16, [2, 65_536]);
+        let matrix = |[rows, cols]: [usize; 2]| {
+            Matrix(Kind::Dense(Unquantized {
+                weight: super::view(&small),
+                shape: shape([rows, cols]),
+            }))
+        };
+        let far = [600_000, 1 << 31];
+        let cases = [
+            ([65_536, 65_536], 0, false),
+            ([4096, 4096], far[0], true),
+            ([16, 16], far[1], true),
+        ];
+        for (ends, far, listed) in cases {
+            // Without reads by address, each expert's rows are a view of `x`'s own, which this one doesn't hold.
+            if listed && !backend.kernels.read_addresses() {
+                continue;
+            }
+            let matrix = matrix(ends);
+            let mut batch = backend.new_queue().unwrap().batch();
+            // SAFETY: nothing is committed.
+            let got = unsafe {
+                super::gathered(
+                    &backend,
+                    &mut batch,
+                    DType::BF16,
+                    Stored,
+                    &[(&matrix, 1), (&matrix, 1)],
+                    (&super::view(&small), &[0, far]),
+                    &super::view(&out),
+                    ends,
+                )
+            };
+            if listed {
+                got.unwrap();
+                assert_eq!(batch.launches().len(), 1);
+            } else {
+                assert_matches!(got, Err(Error::Unsupported(_)));
+                assert!(batch.steps.is_empty());
+            }
+        }
     }
 
     /// The shape is far larger than the buffer, so a launch would go out of bounds.

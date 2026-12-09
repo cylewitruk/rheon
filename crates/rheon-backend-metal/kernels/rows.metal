@@ -243,3 +243,55 @@ template <
   kernel_t::run(
       mat, in_vec, out_vec, in_vec_size, out_vec_size, matrix_ld, in_stride, rows_here, tgp_memory, tid, simd_gid, simd_lid);
 }
+
+// Whether a listed launch writes two outputs, `first` and `second`; otherwise only `first` is bound.
+constant bool listed_both_given [[function_constant(361)]];
+constant bool listed_both = is_function_constant_defined(listed_both_given) && listed_both_given;
+
+// A tile of a listed launch: its matrix, the first of its rows of `x`, which output it writes and its first row there, and its rows.
+template <typename T>
+struct Listed {
+  const device T* mat;
+  ulong x_row;
+  ulong out_row;
+  uint out;
+  uint rows;
+};
+
+static_assert(sizeof(Listed<float>) == 32, "as the host writes it");
+
+// Tile `tid.z` of `tiles`, each with a matrix of its own of `out_vec_size × in_vec_size`, `matrix_ld` values apart; rows of `x` are
+// `in_vec_size` values apart, and of each output `out_vec_size`. Each tile is `gemv_rows`' tile with that matrix alone.
+template <
+    typename T,
+    const int BM,
+    const int BN,
+    const int SM,
+    const int SN,
+    const int TM,
+    const int TN,
+    const int R>
+[[kernel, max_total_threads_per_threadgroup(BM * BN * 32)]] void gemv_listed(
+    const device Listed<T>* tiles [[buffer(0)]],
+    const device T* x [[buffer(1)]],
+    device T* first [[buffer(2)]],
+    device T* second [[buffer(3), function_constant(listed_both)]],
+    const constant int& in_vec_size [[buffer(4)]],
+    const constant int& out_vec_size [[buffer(5)]],
+    const constant int& matrix_ld [[buffer(6)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  using kernel_t = GemvRows<T, BM, BN, SM, SN, TM, TN, R>;
+  threadgroup typename kernel_t::acc_type tgp_memory[kernel_t::tgp_mem_size == 0 ? 1 : kernel_t::tgp_mem_size];
+  const Listed<T> tile = tiles[tid.z];
+  const int64_t in_stride = in_vec_size;
+  const device T* in_vec = x + int64_t(tile.x_row) * in_stride;
+  device T* out_vec = first;
+  if (listed_both && tile.out != 0) {
+    out_vec = second;
+  }
+  out_vec += int64_t(tile.out_row) * out_vec_size;
+  kernel_t::run(
+      tile.mat, in_vec, out_vec, in_vec_size, out_vec_size, matrix_ld, in_stride, int(tile.rows), tgp_memory, tid, simd_gid, simd_lid);
+}

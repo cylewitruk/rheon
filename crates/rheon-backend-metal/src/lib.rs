@@ -150,6 +150,14 @@ impl Backend {
         self
     }
 
+    /// The same backend, as on a device that reads nothing by address.
+    #[cfg(all(test, feature = "moe"))]
+    #[must_use]
+    pub fn without_addresses(mut self) -> Self {
+        self.kernels = Arc::new(self.kernels.without_addresses());
+        self
+    }
+
     /// Keeps memory that is freed, to be used for buffers of the same size: at most `most` bytes, as Metal counts them, for this
     /// backend and its clones. At first, none is kept.
     pub fn keep_freed(&self, most: usize) {
