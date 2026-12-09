@@ -122,7 +122,7 @@ impl Layer {
                 &terms,
                 &RecordArithmetic::default(),
                 &buffer(t, &self.x),
-                &mut out,
+                (&mut out, None),
             )
         });
         read(t, &out)
@@ -178,7 +178,7 @@ impl Layer {
                 batch,
                 &self.params,
                 &self.weights,
-                (&terms, grads),
+                (&terms, grads, None),
                 &RecordArithmetic::default(),
                 [&x, &dy],
                 dx,
@@ -389,7 +389,7 @@ fn without_terms_the_feeds_backward_is_feed_forward_backs() {
                 &layer.params,
                 weights,
                 &arithmetic,
-                (&none, &mut grads),
+                (&none, &mut grads, None),
                 [&x, &dy],
                 written,
             )?;
@@ -490,7 +490,7 @@ fn a_gradient_for_a_product_without_a_term_is_refused() {
             &mut batch,
             &without.params,
             &without.weights,
-            (&terms, &mut grads),
+            (&terms, &mut grads, None),
             &RecordArithmetic::default(),
             [&x, &dy],
             Some(Contribution::written(&mut dx)),

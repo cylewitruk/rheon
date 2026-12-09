@@ -7,7 +7,7 @@ use rheon_layers_ssm::{
 };
 use rheon_states::{Access, Held, Recurrent, RecurrentParams};
 
-use crate::{Mixer, MixerSlots};
+use crate::{Mixer, MixerLayer, MixerSlots};
 use rheon_layers_base::{SlotVisit, Term};
 
 /// Gated delta attention, over a [`Recurrent`] state of its window and its state, in that order.
@@ -79,7 +79,7 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &GatedDeltaLayer,
-        (weights, ()): (&Self::Weights, &()),
+        (weights, (), _): MixerLayer<'_, '_, '_, B, Q, Self, T>,
         _: StepShape,
         x: &B::Buffer,
         states: &mut [Held<'_, B, Recurrent>],

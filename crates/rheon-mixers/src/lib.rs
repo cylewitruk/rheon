@@ -29,14 +29,21 @@ pub use keys::{
 pub use reading::{Reading, ReadingSlots};
 pub use rheon_states::{Either, Or};
 
-use std::{fmt, marker::PhantomData};
+use std::{cell::RefCell, fmt, marker::PhantomData};
 
 use rheon_core::{
     Backend, Error, QuantFormat, Result,
     ir::{Effect, StepShape},
 };
-use rheon_layers_base::{SlotVisit, Term};
+use rheon_layers_base::{Keep, SlotVisit, Term};
 use rheon_states::{Held, State};
+
+/// A layer as [`Mixer::encode`] takes it: its weights, its terms, and where its terms keep what their backward reads, if anywhere.
+pub type MixerLayer<'a, 'r, 'k, B, Q, M, T> = (
+    &'a <M as Mixer<B, Q>>::Weights,
+    &'a <M as Mixer<B, Q>>::Terms<&'r <T as Term<B>>::Record>,
+    Option<&'k RefCell<Keep<B>>>,
+);
 
 /// What reads the past, with weights in format `Q`.
 #[diagnostic::on_unimplemented(
@@ -73,12 +80,13 @@ pub trait Mixer<B: Backend, Q: QuantFormat>: 'static {
     ) -> Result<()>;
 
     /// Encodes a layer of weights and terms `layer`, for all sequences of a step: rows of the first one come first in `x` and `out`.
+    /// What its terms keep for their backward goes into `layer`'s keep, where it wants it.
     #[expect(clippy::too_many_arguments, reason = "the operands of a layer")]
     fn encode<T: Term<B>>(
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        layer: (&Self::Weights, &Self::Terms<&T::Record>),
+        layer: MixerLayer<'_, '_, '_, B, Q, Self, T>,
         shape: StepShape,
         x: &B::Buffer,
         states: &mut [Held<'_, B, Self::State>],
@@ -128,7 +136,7 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
+        (weights, terms, keep): MixerLayer<'_, '_, '_, B, Q, Self, T>,
         shape: StepShape,
         x: &B::Buffer,
         states: &mut [Held<'_, B, Self::State>],
@@ -144,10 +152,10 @@ where
         let empty = (A::Terms::default(), C::Terms::default());
         match (params, weights, arms(terms.as_ref(), (&empty.0, &empty.1))) {
             (Or::First(p), Or::First(w), (Some(t), _)) if second.is_empty() => {
-                A::encode::<T>(backend, batch, p, (w, t), shape, x, &mut first, out)
+                A::encode::<T>(backend, batch, p, (w, t, keep), shape, x, &mut first, out)
             }
             (Or::Second(p), Or::Second(w), (_, Some(t))) if first.is_empty() => {
-                C::encode::<T>(backend, batch, p, (w, t), shape, x, &mut second, out)
+                C::encode::<T>(backend, batch, p, (w, t, keep), shape, x, &mut second, out)
             }
             _ => Err(mixed()),
         }
@@ -199,7 +207,7 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
+        (weights, terms, keep): MixerLayer<'_, '_, '_, B, Q, Self, T>,
         shape: StepShape,
         x: &B::Buffer,
         states: &mut [Held<'_, B, Self::State>],
@@ -208,10 +216,10 @@ where
         let empty = (A::Terms::default(), C::Terms::default());
         match (params, weights, arms(terms.as_ref(), (&empty.0, &empty.1))) {
             (Or::First(p), Or::First(w), (Some(t), _)) => {
-                A::encode::<T>(backend, batch, p, (w, t), shape, x, states, out)
+                A::encode::<T>(backend, batch, p, (w, t, keep), shape, x, states, out)
             }
             (Or::Second(p), Or::Second(w), (_, Some(t))) => {
-                C::encode::<T>(backend, batch, p, (w, t), shape, x, states, out)
+                C::encode::<T>(backend, batch, p, (w, t, keep), shape, x, states, out)
             }
             _ => Err(mixed()),
         }

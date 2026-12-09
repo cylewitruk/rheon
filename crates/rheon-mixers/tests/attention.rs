@@ -214,7 +214,7 @@ fn run(case: &Case, topk: usize, cuts: &[usize]) -> Result<Vec<f32>> {
             &b,
             &mut batch,
             &params,
-            (&weights, &AttentionTerms::default()),
+            (&weights, &AttentionTerms::default(), None),
             shape,
             &case.rows(start..end),
             &mut held,

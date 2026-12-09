@@ -24,6 +24,8 @@ pub struct TermRows<'a, B: Backend> {
     pub base: Option<&'a B::Buffer>,
     /// The gradient of the product's output, `f32`.
     pub dy: &'a B::Buffer,
+    /// What the term's forward kept for its backward, if it kept anything ([`StacksTerms`](crate::StacksTerms)).
+    pub kept: Option<&'a B::Buffer>,
 }
 
 impl<B: Backend> TermRows<'_, B> {
@@ -126,16 +128,17 @@ pub trait TermBack<B: Backend>: Term<B> {
     ) -> Result<usize>;
 
     /// Encodes the product of `matrix` and rows `x` with the term into `out` again, as [`Term::product`] made it, for its
-    /// backward, and gives the base output it read, if it [reads one](Term::READS_BASE). By default a term that doesn't runs
-    /// `product`; one that does runs the base product into new memory and again into `out`, then [`Term::add`], as [`rounded`]
-    /// makes it, and refuses a term added inside the rounding. A term that overrides `product` overrides this with it.
+    /// backward, and gives the base output it read, if it [reads one](Term::READS_BASE): from what its forward `kept`, where it
+    /// kept anything and can. By default a term that doesn't read its base runs `product`; one that does runs the base product into
+    /// new memory and again into `out`, then [`Term::add`], as [`rounded`] makes it, and refuses a term added inside the rounding.
+    /// A term that overrides `product` overrides this with it.
     fn again<Q: QuantFormat>(
         backend: &B,
         batch: &mut B::Batch,
         usage: TermUse,
         matrix: &<B as Linear<Q>>::Matrix,
         record: &Self::Record,
-        x: &B::Buffer,
+        (x, _kept): (&B::Buffer, Option<&B::Buffer>),
         out: &mut B::Buffer,
     ) -> Result<Option<B::Buffer>>
     where
@@ -204,7 +207,7 @@ pub fn check_base<B: Backend, T: Term<B> + ?Sized>(
 pub trait LowRankBack: LowRankProduct {
     /// Encodes, for each row of the forward's `x`, of type `dtype`, and of `dy`, `f32`, what `outs` asks for: `h = x · aᵀ`, as
     /// [`low_rank`](LowRankProduct::low_rank) makes it, `g = dy · scale` and `dh = g · b`, for its factors' gradients, each written
-    /// into its own buffer, `f32`; and `dx = dh · a`, as a contribution. `factors` are `a`, `[rank, inputs]`, and `b`, `[outputs, rank]`, both
+    /// into its own buffer, `f32`; and `dx = dh · a`, as a contribution. `x` is read only for `h`. `factors` are `a`, `[rank, inputs]`, and `b`, `[outputs, rank]`, both
     /// `f32`. Every sum runs over its terms in order, in `f32`, and each row's bytes are its own, whatever the call's width.
     fn low_rank_back(
         &self,
@@ -220,8 +223,10 @@ pub trait LowRankBack: LowRankProduct {
 /// What [`LowRankBack::low_rank_back`] is asked to write, each apart.
 #[derive(Debug)]
 pub struct LowRankOuts<'a, B: Backend> {
-    /// `h`, `[rows, rank]`, `g`, `[rows, outputs]`, and `dh`, `[rows, rank]`, all `f32`.
-    pub folds: Option<[&'a mut B::Buffer; 3]>,
+    /// `h`, `[rows, rank]`, `f32`: none where the forward kept it.
+    pub h: Option<&'a mut B::Buffer>,
+    /// `g`, `[rows, outputs]`, and `dh`, `[rows, rank]`, both `f32`.
+    pub folds: Option<[&'a mut B::Buffer; 2]>,
     /// `dh · a`.
     pub dx: Option<Contribution<'a, B>>,
 }
@@ -326,21 +331,38 @@ where
         let rank = record.rank;
         let alloc =
             |width: usize| backend.alloc_unset(&TensorDesc::new(DType::F32, [count, width]));
+        if let Some(kept) = rows.kept {
+            TensorDesc::new(DType::F32, [count, rank]).check_bytes(kept.byte_len())?;
+        }
+        // `h`, unless the forward kept it, `g` and `dh`.
         let mut folds = match params {
-            Some(_) => Some([alloc(rank)?, alloc(usage.outputs)?, alloc(rank)?]),
+            Some(_) => Some((
+                rows.kept
+                    .map_or_else(|| alloc(rank).map(Some), |_| Ok(None))?,
+                [alloc(usage.outputs)?, alloc(rank)?],
+            )),
             None => None,
         };
         batch.atomically(|batch| {
+            let (h, asked) = match folds.as_mut() {
+                Some((h, [g, dh])) => (h.as_mut(), Some([g, dh])),
+                None => (None, None),
+            };
             let outs = LowRankOuts {
-                folds: folds.as_mut().map(|[h, g, dh]| [h, g, dh]),
+                h,
+                folds: asked,
                 dx,
             };
             let (inputs, factors) = ([rows.x, rows.dy], [&record.a, &record.b]);
             let rank_and_scale = (rank, record.scale);
             backend.low_rank_back(batch, usage.dtype, inputs, factors, rank_and_scale, outs)?;
-            let (Some(grads), Some([h, g, dh])) = (params, folds.as_ref()) else {
+            let (Some(grads), Some((made, [g, dh]))) = (params, folds.as_ref()) else {
                 return Ok(());
             };
+            let h = made
+                .as_ref()
+                .or(rows.kept)
+                .ok_or_else(|| Error::Shape("no h".into()))?;
             backend.linear_grad(batch, DType::F32, h, g, &mut grads.b)?;
             backend.linear_grad(batch, usage.dtype, rows.x, dh, &mut grads.a)
         })
@@ -564,14 +586,15 @@ where
 }
 
 /// Encodes the product of `matrix` and rows `x` with the term in `slot`, if any, again, into `out`, as [`product_with`](crate::product_with)
-/// made it, for its backward, and gives the base output a term that reads it read ([`TermBack::again`]).
+/// made it, for its backward, from what its forward kept, if anything, and gives the base output a term that reads it read
+/// ([`TermBack::again`]).
 pub fn product_again_with<B: Linear<Q>, Q: QuantFormat, T: TermBack<B>>(
     backend: &B,
     batch: &mut B::Batch,
     (dtype, arithmetic): (DType, WeightArithmetic),
     matrix: &B::Matrix,
     slot: TermSlot<&T::Record>,
-    x: &B::Buffer,
+    (x, kept): (&B::Buffer, Option<&B::Buffer>),
     out: &mut B::Buffer,
 ) -> Result<Option<B::Buffer>> {
     let Some((record, _)) = slot else {
@@ -580,19 +603,20 @@ pub fn product_again_with<B: Linear<Q>, Q: QuantFormat, T: TermBack<B>>(
             .map(|()| None);
     };
     let usage = slot_use::<B, Q, _>(backend, (dtype, arithmetic), matrix, &slot);
-    batch.atomically(|batch| T::again::<Q>(backend, batch, usage, matrix, record, x, out))
+    batch.atomically(|batch| T::again::<Q>(backend, batch, usage, matrix, record, (x, kept), out))
 }
 
 impl<M, B: Backend> Product<M, B> {
     /// Encodes the product with the term in `slot`, if any, again, as [`encode_slot`](Self::encode_slot) made it, for its backward,
-    /// and gives the base output a term that reads it read. A biased product refuses the terms its forward refuses.
+    /// from what its forward kept, if anything, and gives the base output a term that reads it read. A biased product refuses the
+    /// terms its forward refuses, and doesn't read what was kept.
     pub fn again_slot<Q: QuantFormat, T: TermBack<B>>(
         &self,
         backend: &B,
         batch: &mut B::Batch,
         arithmetic: (DType, WeightArithmetic),
         slot: TermSlot<&T::Record>,
-        x: &B::Buffer,
+        (x, kept): (&B::Buffer, Option<&B::Buffer>),
         out: &mut B::Buffer,
     ) -> Result<Option<B::Buffer>>
     where
@@ -605,7 +629,7 @@ impl<M, B: Backend> Product<M, B> {
                 arithmetic,
                 &self.matrix,
                 slot,
-                x,
+                (x, kept),
                 out,
             ),
             Some(_) => self

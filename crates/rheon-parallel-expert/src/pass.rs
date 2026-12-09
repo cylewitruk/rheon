@@ -390,6 +390,7 @@ fn fragment(
             operands: Operands::Declared(Signature { inputs, outputs }),
             states: Vec::new(),
             reads: Vec::new(),
+            forward: None,
         }))
     };
     let combine = stages

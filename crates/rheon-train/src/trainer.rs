@@ -1,13 +1,19 @@
 //! The trainer: updates of a model's trained records, one sequence at a time.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use rheon_core::{
     Architecture, Backend, Completion as _, Error, ParamKey, Queue, ReadBack, Result, Sequence,
     Step,
     capability::Trains,
     ir::{self, Bindings, Block, Bound, PlanCtx, Seeds, StepPlan, StepShape, ValueId},
-    lower::{Arch, ArchBack, ArchStats},
+    lower::{Arch, ArchBack, ArchStats, Captures},
 };
 use rheon_layers_base::{AddGradient, CopyRows, load};
 
@@ -40,6 +46,8 @@ pub struct Trainer<B: Backend, A: Architecture<B>, Q, O, P: Optimizer<B>> {
     optimizer: P,
     states: BTreeMap<ParamKey, P::State>,
     count: u32,
+    captured: [AtomicUsize; 2],
+    kept: bool,
 }
 
 impl<B, A, Q, O, P> Trainer<B, A, Q, O, P>
@@ -66,7 +74,16 @@ where
             optimizer,
             states: BTreeMap::new(),
             count: 0,
+            captured: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            kept: true,
         }
+    }
+
+    /// The same, its forwards keeping what their terms' backwards read only if `kept`: by default they do.
+    #[must_use]
+    pub const fn keeping(mut self, kept: bool) -> Self {
+        self.kept = kept;
+        self
     }
 
     /// The model, as the last update published it.
@@ -77,6 +94,13 @@ where
     /// The updates published.
     pub const fn count(&self) -> u32 {
         self.count
+    }
+
+    /// How many buffers its forwards kept for their backwards so far, and how many those took.
+    pub fn captured(&self) -> [usize; 2] {
+        self.captured
+            .each_ref()
+            .map(|count| count.load(Ordering::Relaxed))
     }
 }
 
@@ -174,14 +198,19 @@ where
         let forward = (&plan, &(Arch(model), ArchStats(model)), &mut values);
         let back_lowerers = (ArchBack(model, &folds), Sums(b));
         let back = (&backward.plan, &back_lowerers, &mut back_values);
-        // Under `Kept`, every value the backward reads is the forward's own.
-        let capture = |forward: &mut Bindings<B>, back: &mut Bindings<B>| {
+        // Under `Kept`, every value the backward reads is the forward's own, and what the forward's terms keep for it.
+        let moved = |forward: &mut Bindings<B>, back: &mut Bindings<B>| {
             for &(saved, input) in &backward.saved {
                 back.bind(input, forward.take(saved)?)?;
             }
             Ok(())
         };
-        step.encode_training(forward, back, &[&sequence], capture)?;
+        let kept: &[ParamKey] = if self.kept { &self.keys } else { &[] };
+        let mut captures = Captures::new(&backward.plan, kept);
+        step.encode_training(forward, back, (&[&sequence], &mut captures), moved)?;
+        let [puts, takes] = captures.counts();
+        self.captured[0].fetch_add(puts, Ordering::Relaxed);
+        self.captured[1].fetch_add(takes, Ordering::Relaxed);
         // The step's batch finishes each partial and adds it to the update's sums, in data order.
         let batch = step.batch_mut()?;
         for (key, grads) in folds.into_grads()? {

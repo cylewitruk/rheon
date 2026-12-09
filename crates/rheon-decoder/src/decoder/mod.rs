@@ -1,13 +1,14 @@
 use std::{
-    collections::HashMap,
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
     fmt, mem,
     sync::{Arc, Mutex, PoisonError},
 };
 
 use rheon_core::{
     Activations, Architecture, Backend, DType, DeviceBuffer as _, Draft, Drive, Error, Expert as _,
-    ExpertCatalog, Experts, ParamUse, Queue, ReadBack, RecordArithmetic, Result, Scoring,
-    TensorDesc,
+    ExpertCatalog, Experts, ParamKey, ParamUse, ProductKey, Queue, ReadBack, RecordArithmetic,
+    Result, Scoring, SequenceState, TensorDesc,
     ir::{
         Bindings, Block, Bound, Effect, Lane, PlanCtx, Scored, Stage, StateUse, StepPlan,
         StepShape, Training, ValueId, ValueKind,
@@ -15,7 +16,9 @@ use rheon_core::{
     lower::LowerCx,
     sequence::{Boundary, Cut},
 };
-use rheon_layers_base::{ExactTerm, Fill, Gather, NoTerm, SlotVisit, Term, TermRecords, within};
+use rheon_layers_base::{
+    ExactTerm, Fill, Gather, Keep, NoTerm, SlotVisit, Term, TermRecords, within,
+};
 use rheon_layers_moe::RouteBoundary;
 use rheon_layers_residual::{Residual, ResidualKind, Streams as _};
 use rheon_mixers::{Mixer, MixerSlots};
@@ -692,9 +695,12 @@ where
                 };
                 let terms = M::Feed::borrow(terms);
                 let mut out = b.alloc(&self.input_rows(stage, cx)?)?;
+                let mut keep = keep_of(cx, *sublayer);
                 let x = cx.values.buffer(stage.inputs[0])?;
                 let feed = (params, weights, &terms);
-                M::Feed::encode::<T>(b, cx.batch, feed.0, feed.1, feed.2, arithmetic, x, &mut out)?;
+                let into = (&mut out, keep.as_mut());
+                M::Feed::encode::<T>(b, cx.batch, feed.0, feed.1, feed.2, arithmetic, x, into)?;
+                capture(cx, *sublayer, keep)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(out))
             }
             block if self.experts.owns(block) => {
@@ -788,17 +794,20 @@ where
         }
         let mut out = b.alloc(&self.input_rows(stage, cx)?)?;
         let (shape, x) = (cx.shape(), cx.values.buffer(stage.inputs[0])?);
+        let keep = keep_of(cx, sublayer).map(RefCell::new);
         let mut states = layers(cx.sequences.held(used.state)?)?;
         M::Mixer::encode::<T>(
             b,
             cx.batch,
             params,
-            (weights, &terms),
+            (weights, &terms, keep.as_ref()),
             shape,
             x,
             &mut states,
             &mut out,
         )?;
+        drop(states);
+        capture(cx, sublayer, keep.map(RefCell::into_inner))?;
         cx.values.bind(stage.outputs[0], Bound::Buffer(out))
     }
 
@@ -1581,4 +1590,65 @@ fn check_shared<X: Experts>(
 /// The weights a decoder's routed experts run with, at every step: as stored.
 pub fn experts_arithmetic() -> RecordArithmetic {
     RecordArithmetic::default()
+}
+
+/// The segments before a part's slots' names in its products' addresses.
+fn part_of(part: u16) -> [String; 2] {
+    ["parts".into(), part.to_string()]
+}
+
+/// What part `part`'s terms keep in the stage `cx` lowers: the names in the part of the trained keys its captures want there;
+/// none if they want nothing.
+fn keep_of<B: Backend, S: SequenceState>(cx: &LowerCx<'_, B, S>, part: u16) -> Option<Keep<B>> {
+    let captures = cx.captures.as_deref()?;
+    let prefix = part_of(part);
+    let wanted: Vec<String> = (captures.wanted(cx.at))
+        .filter_map(|ParamKey::Term(product)| {
+            let rest = product.segments().strip_prefix(&prefix[..])?;
+            Some(rest.join("."))
+        })
+        .collect();
+    (!wanted.is_empty()).then(|| Keep::wanting(wanted))
+}
+
+/// Gives what part `part`'s terms kept in `keep` to the captures of the stage `cx` lowers.
+fn capture<B: Backend, S: SequenceState>(
+    cx: &mut LowerCx<'_, B, S>,
+    part: u16,
+    keep: Option<Keep<B>>,
+) -> Result<()> {
+    let (Some(keep), Some(captures)) = (keep, cx.captures.as_deref_mut()) else {
+        return Ok(());
+    };
+    for (name, buffer) in keep.into_kept() {
+        let path = part_of(part)
+            .into_iter()
+            .chain(name.split('.').map(str::to_owned));
+        let key = ParamKey::Term(ProductKey::new(path)?);
+        captures.put(cx.at, key, buffer)?;
+    }
+    Ok(())
+}
+
+/// What part `part`'s forward stage, at `forward`, kept for its backward, taken from the captures of the step `cx` lowers.
+fn kept_of<B: Backend, S: SequenceState>(
+    cx: &mut LowerCx<'_, B, S>,
+    forward: Option<usize>,
+    part: u16,
+) -> Result<Option<Keep<B>>> {
+    let (Some(at), Some(captures)) = (forward, cx.captures.as_deref_mut()) else {
+        return Ok(None);
+    };
+    let prefix = part_of(part);
+    let mut kept = BTreeMap::new();
+    for (ParamKey::Term(product), buffer) in captures.take(at) {
+        let rest = product
+            .segments()
+            .strip_prefix(&prefix[..])
+            .ok_or_else(|| {
+                Error::InvalidConfig(format!("a capture of {product} at part {part}'s stage"))
+            })?;
+        kept.insert(rest.join("."), buffer);
+    }
+    Ok((!kept.is_empty()).then(|| Keep::kept(kept)))
 }

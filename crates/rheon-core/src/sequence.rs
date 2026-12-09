@@ -30,7 +30,7 @@ use crate::{
     Backend, Batch as _, BatchId, BufferId, Commit, Completion, Error, Queue, QueueId, Result,
     SequenceState,
     ir::{Bindings, Effect, StateUse, StepPlan, StepShape},
-    lower::{self, Lower},
+    lower::{self, Captures, Lower},
 };
 
 /// Shared between a sequence and its outstanding step.
@@ -369,21 +369,27 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
     ) -> Result<()> {
         self.preflight(plan, lowerers, sequences, &[])?;
         self.state = StepState::Poisoned;
-        self.lower_stages(plan, 0..plan.stages().len(), lowerers, values, sequences)?;
+        self.lower_stages(
+            plan,
+            0..plan.stages().len(),
+            lowerers,
+            values,
+            (sequences, None),
+        )?;
         self.state = StepState::Encoded;
         self.writes = written(plan).next().is_some();
         Ok(())
     }
 
     /// Lowers a training step into the step's batch, once: the `forward` plan, then `between`, which takes the forward's bindings
-    /// and the backward's (to move what the backward reads), then the `backward` plan, each with its lowerers and bindings.
-    /// `sequences` are as for [`encode`](Self::encode). Both plans are validated and checked before anything is encoded; if either
+    /// and the backward's (to move what the backward reads), then the `backward` plan, each with its lowerers and bindings, both
+    /// with `captures`, what the forward's lowerers keep for the backward's. `sequences` are as for [`encode`](Self::encode). Both plans are validated and checked before anything is encoded; if either
     /// fails, nothing is encoded and encoding may be retried. If lowering fails partway, the step is poisoned.
     pub fn encode_training(
         &mut self,
         (forward, lowerers, values): (&StepPlan<B>, &impl Lower<B, S>, &mut Bindings<B>),
         backward: (&StepPlan<B>, &impl Lower<B, S>, &mut Bindings<B>),
-        sequences: &[&Sequence<S, B>],
+        (sequences, captures): (&[&Sequence<S, B>], &mut Captures<B>),
         between: impl FnOnce(&mut Bindings<B>, &mut Bindings<B>) -> Result<()>,
     ) -> Result<()> {
         let (back_plan, back_lowerers, back_values) = backward;
@@ -395,10 +401,11 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             0..forward.stages().len(),
             lowerers,
             values,
-            sequences,
+            (sequences, Some(&mut *captures)),
         )?;
         between(values, back_values)?;
         let all = 0..back_plan.stages().len();
+        let sequences = (sequences, Some(captures));
         self.lower_stages(back_plan, all, back_lowerers, back_values, sequences)?;
         self.state = StepState::Encoded;
         self.writes = written(forward).next().is_some();
@@ -451,7 +458,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         for &cut in cuts {
             let end = cut.stage();
             self.wait_ahead(self.most_ahead - 1)?;
-            self.lower_stages(plan, start..end, lowerers, values, sequences)?;
+            self.lower_stages(plan, start..end, lowerers, values, (sequences, None))?;
             let done = self.commit_segment(queue)?;
             match cut {
                 Cut::Land(_) => {
@@ -484,7 +491,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
             start..plan.stages().len(),
             lowerers,
             values,
-            sequences,
+            (sequences, None),
         )?;
         self.state = StepState::Encoded;
         self.writes = written(plan).next().is_some();
@@ -539,7 +546,7 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
         stages: Range<usize>,
         lowerers: &impl Lower<B, S>,
         values: &mut Bindings<B>,
-        sequences: &[&Sequence<S, B>],
+        (sequences, captures): (&[&Sequence<S, B>], Option<&mut Captures<B>>),
     ) -> Result<()> {
         let mut members = StepSequences(
             sequences
@@ -552,7 +559,14 @@ impl<S: SequenceState, B: Backend> Step<S, B> {
                 .collect(),
         );
         let batch = own_batch::<B>(&mut self.batch, self.id)?;
-        lower::encode(plan, stages, lowerers, values, batch, &mut members)?;
+        lower::encode(
+            plan,
+            stages,
+            lowerers,
+            values,
+            batch,
+            (&mut members, captures),
+        )?;
         own_batch::<B>(&mut self.batch, self.id).map(|_| ())
     }
 
@@ -713,7 +727,7 @@ pub fn encode_stateless<B: Backend, S: SequenceState>(
         lowerers,
         values,
         batch,
-        &mut StepSequences(Vec::new()),
+        (&mut StepSequences(Vec::new()), None),
     )
 }
 

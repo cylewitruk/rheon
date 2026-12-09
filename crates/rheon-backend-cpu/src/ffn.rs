@@ -1,10 +1,12 @@
 //! Dense feed-forward layers.
 
-use rheon_core::{DType, QuantFormat, Result, TensorDesc, backend::DeviceBuffer as _};
-use rheon_layers_base::{Contribution, Linear, LinearBack};
+use rheon_core::{
+    DType, QuantFormat, Result, TensorDesc, WeightArithmetic, backend::DeviceBuffer as _,
+};
+use rheon_layers_base::{Contribution, Keep, Linear, LinearBack, Term};
 use rheon_layers_ffn::{
     ExactFeedForward, FeedForward, FeedForwardBack, SwigluActivation, SwigluBack, SwigluParams,
-    SwigluRounding,
+    SwigluRounding, SwigluTerms, SwigluWeights, swiglu_with,
 };
 
 use crate::{
@@ -109,8 +111,25 @@ impl SwigluActivation for Backend {
     }
 }
 
-/// Uses the default composition.
-impl<Q: QuantFormat> FeedForward<Q> for Backend where Self: Linear<Q, Matrix = Matrix> {}
+/// Uses the default composition, keeping what its terms keep where asked.
+impl<Q: QuantFormat> FeedForward<Q> for Backend
+where
+    Self: Linear<Q, Matrix = Matrix>,
+{
+    fn feed_forward_kept<T: Term<Self>>(
+        &self,
+        batch: &mut Batch,
+        params: &SwigluParams,
+        weights: &SwigluWeights<Matrix>,
+        arithmetic: &SwigluWeights<WeightArithmetic>,
+        terms: &SwigluTerms<'_, T::Record>,
+        x: &Buffer,
+        (out, keep): (&mut Buffer, &mut Keep<Self>),
+    ) -> Result<()> {
+        let layer = (params, weights, arithmetic, terms);
+        swiglu_with::<Self, Q, T>(self, batch, layer, x, out, Some(keep))
+    }
+}
 
 /// Every row is computed on its own, in a fixed order.
 impl<Q: QuantFormat> ExactFeedForward<Q> for Backend where Self: Linear<Q, Matrix = Matrix> {}

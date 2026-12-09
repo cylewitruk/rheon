@@ -1210,6 +1210,94 @@ its own, refused; a retry on the same handle removing the failed save's folders;
 the run again, refused; a commit whose manifest can be neither replaced nor read stopping the handle until reopened; an owner's file
 of a name that isn't plain, is the run's own, or is one already written, refused, also by case on a volume that ignores it.
 
+**Step 4, piece 5: stacked `A`s, measured.** Its first users are the made-up Llama's attention (queries, keys and values) and gated
+feed (gate and up), with `LowRank` terms on the CPU; Metal's and CUDA's kernels, and their launches and time, are step 10's, and
+Metal's fused feed override stays as it is until then.
+
+- **Two halves of a low-rank product.** `LowRankStacked: LowRankProduct` (`layers-base`, new): `low_rank_down`, `h = x · Aᵀ`, `f32`
+  `[rows, rank]`, for several `A`s in one pass over `x`, each term's `h` in a buffer of its own; and `low_rank_up`, `t = (h · Bᵀ) ·
+  scale`. Each sum runs over its terms in order in `f32`, so `low_rank_up` of `low_rank_down`'s `h` is `low_rank`'s bytes, each row's
+  its own, however many `A`s a call stacks; with `B` zero it adds zero for finite `h` and scale, NaN payloads outside the bitwise
+  promise, as `LowRank`'s contract says. The CPU implements it; a backend without it runs each term as today.
+- **A group of terms on one input, opt-in.** `StacksTerms<B>: Term<B>` (new): a term kind that promises that, added after its
+  product's rounding, its product is the base and then [`add`](#trainable-terms), and that runs a group of such terms on one input
+  together (`add_group`), keeping each term's `h` where asked (`Kept`). `Stacked<T>` (new) is a term kind that is `T` in every way
+  (record, file, backward, `ExactTerm`) and implements `StacksTerms` where `T` does: `LowRank` on a `LowRankStacked` backend, one
+  `low_rank_down` of the group's `A`s, then each term's `low_rank_up` and `add_term`. A model chooses it as its term type (`Decoder<…,
+  Stacked<LowRank>>`), as it would any capability. A part reaches it through `Term::group` (provided): given the slots of its group
+  that are added after the rounding, unbiased and not reading their base output, and a closure that encodes their base products as
+  today, it either declines, encoding nothing (the default, so every other term kind runs exactly as today), or encodes the bases
+  through the closure and then the group's terms; `Stacked<T>` overrides it where `T: StacksTerms<B>`. A part that is declined, and
+  every other slot (a term added inside its rounding, a biased product's), runs its own product call as today. Groups, in each part's
+  canonical order: gate and up (`feed_forward_with`'s default), queries, keys and values (`Grouped` and `GatedGrouped` keys, keys and
+  values where the layer writes them).
+- **Capture under `Kept`.** `Captures<B>` (`rheon-core`, new), one for each `Step::encode_training`, which gives it to both passes
+  through `LowerCx` (`cx.captures`): buffers keyed by the forward stage's index in the plan the step runs (its occurrence after every
+  pass, not its `origin`, which pass replacements share) and a name the part gives its slot. It is made from the backward plan
+  (`Back::forward`, that index, new, set by `ir::backward`) and the trainer's keys (`ParamKey`, each a product's address; the plan's
+  uses name a part, not its products), and wants only stages whose backward the plan runs, and in them only slots whose product
+  address is a trained key, which the part matches as it names its slots: a pruned frozen prefix keeps nothing, and a frozen term's
+  remake makes its `h` again. A part asks it which of its slots are wanted before keeping anything; a plain step carries none. A
+  backward takes its stage's captures; what is left at the end of the step is dropped with it; one that finds none makes `h` again, as
+  a replay will. Its bytes, `rows × Σ rank × 4` a group, count in the step's room. It records what was put and taken, so a fallback
+  shows.
+- **Kept `h` in a backward.** `TermRows` gains `kept: Option<&B::Buffer>`, the term's own `h`, taken once and lent to both of its
+  readers: `TermBack::again`, which gives the product again from it (base, `low_rank_up`, `add_term`, no `x · Aᵀ`), and
+  `LowRankBack::low_rank_back`, whose `dB` fold reads it in place of a new `h`. A biased product's remake (`again_slot` through its
+  slot) doesn't group or keep. `dA` still reads `x`, each product's `dx` is made whole (base share, then term share) before it adds
+  into the part's sum, in the canonical order, as today, so every gradient's bytes are the same as without them.
+- **Checks,** on the CPU: `low_rank_down` then `low_rank_up` bitwise `low_rank`, for one `A` and for two and three stacked of unequal
+  ranks, at several widths; each part's forward with `Stacked<LowRank>` bitwise with `LowRank`, terms at their identity bitwise the
+  base part, also with keys and values not written, a term overriding its rounded product and a group mixing terms added after and
+  inside the rounding each running as today; a part's backward with kept `h` bitwise one making it again: raw `dA`, `dB` and `dx`,
+  unequal ranks, `dx` added onto a nonzero destination where shares cancel; the Llama's update with `Stacked<LowRank>` under `Kept`
+  bitwise with `LowRank`, every record, moment and the loss; `Captures` keyed by occurrence, two stages of one origin and one name
+  apart, put twice refused, a frozen prefix pruned from the backward keeping zero bytes, and a layer training only its queries' term
+  keeping only that `h`. **Measured,** on the CPU, of a made-up Llama large enough to time (sizes given with the numbers), three arms:
+  separate terms, stacked with nothing kept, and stacked with `h` kept and taken; each update's time over alternating repeated runs,
+  with their spread; in an untimed run of each arm, `Captures`' puts and takes and the CPU's low-rank down products counted by where
+  they ran (forward, by group width; remake; backward), so a fallback, or an `h` taken and made again anyway, shows; and each arm's
+  peak CPU heap above a warmed baseline, by a counting allocator in a measurement of its own.
+
+**Step 4, piece 5 built:** as its design above says, but for counting the kept bytes in the step's room: a training step has no room
+of its own yet, so they are measured below instead. `rheon-layers-base`: `LowRankStacked`, `Term::group` with `GroupTerm`,
+`StacksTerms` with `LowRank`'s, `Stacked<T>`, `Keep`, `encode_group` and `Member`, `TermRows::kept` and `TermBack::again` from it,
+`LowRankOuts::h`; the CPU's `low_rank_down` and `low_rank_up`, its low-rank operations counted on the encoding thread
+(`low_rank_counts`), and its feed keeping what its terms keep (`feed_forward_kept`, by default `feed_forward_with`, so Metal's grouping stays); `rheon-layers-ffn`:
+`swiglu_with` and `FeedForward::feed_forward_kept`, and `swiglu_back_with` reading kept `h`; `rheon-mixers`: `Grouped`'s queries, keys
+and values as a group, `KeysCx`'s `keep` and `kept`, `MixerLayer` and `LayerBack` carrying them; `rheon-core`: `Captures`,
+`LowerCx::at` and `captures`, `Back::forward`, and `Step::encode_training` with them; `rheon-decoder`: a part's keep from its stage's
+captures and its backward's from them; `rheon-train`: `Trainer::captured` and `keeping`. Checks, on the CPU: `low_rank_down` then
+`low_rank_up` bitwise `low_rank`, for one `A` and two and three of ranks 1, 3 and 2, at three widths, in `f32` and `bf16`; the gated
+feed with `Stacked<LowRank>` bitwise with `LowRank`, its terms at their identity bitwise the plain feed, and a gate or an up added inside
+its rounding running alone while the other is stacked; its backward from kept `h`, `dA`, `dB` and `dx` added onto a destination that
+isn't zero, bitwise the one making them again, with no `x · Aᵀ` of the gate or up made again; attention with `Stacked<LowRank>` bitwise
+with `LowRank`, its queries, keys and values stacked, also a gated one, a writer under a window, and a reader that makes no keys or
+values; the `plain_f32` Llama's two updates with `Stacked<LowRank>`, keeping and not, every loss, record and moment bitwise with
+`LowRank`'s, sixty `h` kept and taken, and the CPU's low-rank operations counted to the one; its last layer's queries alone trained,
+one `h` a sequence kept, none below; `Captures` by place and key, two stages of one origin apart, refused where no backward reads or twice, taken once; a
+term kind that declines its group running each product through its own call, in the members' order; a feed whose keeping is refused
+leaving its keep and its batch as they were; an attention whose output fails after its keys' group ran keeping nothing,
+and its retry with the same keep keeping all, a part's keeping staged until all of it is encoded; an attention and a scaled
+feed whose keeping is refused, a name kept already, writing nothing of their output and keeping what was kept; and, on Metal, a feed asked to keep running Metal's grouping, keeping nothing.
+
+**Measured,** on the CPU of an Apple silicon host, in release: one update of two sequences of 256 rows each, of a made-up Llama of 4
+layers, 256 values a row, 768 between, 8 query heads and 2 of keys and values, 512 tokens, with a `LowRank` term of rank 16 on each of
+its 29 products, all trained, Adam. Time (`stacked_measure`): nine rounds after one untimed update of each arm, each round every arm
+once, the first a round after the last's; heap (`stacked_heap`, a counting allocator, which the timing doesn't run under): one update
+after a warming one; the low-rank operations, as the CPU counts them on the encoding thread, of the untimed update:
+
+| Arm | Median update | Fastest | Slowest | Peak heap above a warmed baseline | `x · Aᵀ` made whole, stacked calls (of `A`s), from `h`, in a backward | `h` kept and taken |
+| ---- | ---- | ---- | ---- | ---- | ---- | ---- |
+| Terms one by one (`LowRank`) | 1393.8 ms | 1388.4 ms | 1397.3 ms | 92.92 MiB | 100, 0 (0), 0, 58 | 0 |
+| `Stacked<LowRank>`, nothing kept | 1394.7 ms | 1386.5 ms | 1396.9 ms | 93.24 MiB | 60, 16 (40), 40, 58 | 0 |
+| `Stacked<LowRank>`, `h` kept | 1367.5 ms | 1360.6 ms | 1370.9 ms | 92.92 MiB | 20, 16 (40), 80, 18 | 40 |
+
+The loss is the same in every arm. On the CPU, stacking alone changes nothing measurable, its one product for a group's `A`s being
+the same work in one pass; keeping `h` makes an update 1.9% faster (the median, the arms' ranges apart) at the same peak, as each kept
+`h` stands for two `x · Aᵀ` (the remake's and the backward's). Both stay: neither changes an answer, and stacking's launches are a GPU's,
+step 10's.
+
 ## Not in this plan
 
 Each kept possible, and tried, as [what stays open](#what-stays-open) says: data parallelism; pipelines over hosts; gradients

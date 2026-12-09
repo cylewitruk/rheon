@@ -301,7 +301,7 @@ where
             Block::FeedForward {
                 sublayer,
                 arithmetic,
-            } => self.feed_back((*sublayer, arithmetic), &wiring, lent, cx),
+            } => self.feed_back((*sublayer, arithmetic), (back.forward, &wiring), lent, cx),
             Block::HeadStats { block, .. } => self.head_back(*block, &wiring, lent, cx),
             _ => self.residual_back(&back.of, &wiring, cx),
         }
@@ -441,6 +441,7 @@ where
         let Work::Mixer(terms) = self.part_terms(sublayer)? else {
             return Err(super::other_kind(sublayer));
         };
+        let kept = super::kept_of(cx, back.forward, sublayer)?;
         let at = sublayer.to_string();
         let layer = (params, weights);
         let x = cx.values.buffer(needed(wiring.inputs[0], "input")?)?;
@@ -491,7 +492,7 @@ where
                 b,
                 cx.batch,
                 params,
-                (weights, &terms, &mut grads),
+                (weights, &terms, &mut grads, kept.as_ref()),
                 shape,
                 states,
                 (x, dy),
@@ -515,11 +516,11 @@ where
         }
     }
 
-    /// The backward of part `sublayer`'s feed, of products of `arithmetic`.
+    /// The backward of part `sublayer`'s feed, of products of `arithmetic`, whose forward stage is at `forward`.
     fn feed_back(
         &self,
         (sublayer, arithmetic): (u16, &RecordArithmetic),
-        wiring: &Wiring,
+        (forward, wiring): (Option<usize>, &Wiring),
         lent: &impl Lent<T::Grads, <Self as Trains<B>>::Written>,
         cx: &mut Cx<'_, '_, M, B>,
     ) -> Result<()> {
@@ -535,6 +536,7 @@ where
             Work::Experts(_, None) => &none,
             _ => return Err(super::other_kind(sublayer)),
         };
+        let kept = super::kept_of(cx, forward, sublayer)?;
         let at = sublayer.to_string();
         let layer = (params, weights);
         let x = cx.values.buffer(needed(wiring.inputs[0], "input")?)?;
@@ -572,7 +574,7 @@ where
                 cx.batch,
                 params,
                 weights,
-                (&terms, &mut grads),
+                (&terms, &mut grads, kept.as_ref()),
                 arithmetic,
                 [x, dy],
                 dx.as_mut().map(Contribution::written),

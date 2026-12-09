@@ -1,6 +1,6 @@
 //! A made-up model of two kinds of attention, which share a state or don't, and a part of one's own.
 
-use std::{assert_matches, num::NonZeroUsize, sync::Arc};
+use std::{assert_matches, cell::RefCell, num::NonZeroUsize, sync::Arc};
 
 use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
@@ -15,7 +15,9 @@ use rheon_decoder::{
     TableWeights, Work, WorkOf,
 };
 use rheon_layers_attn::{AttendParams, Frequencies, Scaling, Softmax, sources::Window};
-use rheon_layers_base::{AddAt, CopyRows as _, Linear, LowRank, LowRankRecord, Product, Term};
+use rheon_layers_base::{
+    AddAt, CopyRows as _, Keep, Linear, LowRank, LowRankRecord, Product, Term,
+};
 use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, Grouped, GroupedTerms,
@@ -84,7 +86,7 @@ impl Feed<Backend, Dense> for Echo {
         (): &(),
         arithmetic: &RecordArithmetic,
         x: &Buffer,
-        out: &mut Buffer,
+        (out, _): (&mut Buffer, Option<&mut Keep<Backend>>),
     ) -> Result<()> {
         let all = CacheRows {
             buffer: x,
@@ -639,7 +641,7 @@ mod either {
             b: &Backend,
             batch: &mut Batch,
             (): &(),
-            _: (&(), &()),
+            _: (&(), &(), Option<&RefCell<Keep<Backend>>>),
             _: StepShape,
             x: &Buffer,
             states: &mut [Held<'_, Backend, Rows>],
@@ -657,7 +659,7 @@ mod either {
                 &(),
                 &arithmetic,
                 x,
-                out,
+                (out, None),
             )
         }
     }
