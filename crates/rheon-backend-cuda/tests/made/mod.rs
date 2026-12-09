@@ -57,7 +57,7 @@ where
     }
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, B, State<B>>) -> Result<()> {
-        if let Block::Attention { sublayer } = stage.block {
+        if let Block::Attention { sublayer, .. } = stage.block {
             let config = self.config;
             let size = config.dtype.size_bytes();
             let index = config.latent.index.map_or(1, |index| index.dim);

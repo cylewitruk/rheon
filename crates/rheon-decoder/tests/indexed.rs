@@ -47,7 +47,7 @@ impl Model for Picked {
             state,
             effect: Effect::Writes,
         };
-        Ok((0..*layers).map(|l| Work::Mixer(used(l))).collect())
+        Ok((0..*layers).map(|l| Work::Mixer(used(l).into())).collect())
     }
 }
 
@@ -155,7 +155,7 @@ fn toy_with(layers: u16, index: PooledIndex, state: &PooledParams) -> Result<Toy
             norms: (),
             rotation: (),
         };
-        Work::Mixer((used, params, weights))
+        Work::Mixer((used.into(), params, weights))
     };
     let parts = (0..layers).map(|l| Part {
         work: work(l),

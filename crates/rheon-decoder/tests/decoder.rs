@@ -4,10 +4,9 @@ use std::{assert_matches, cell::RefCell, num::NonZeroUsize, sync::Arc};
 
 use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
-    Architecture as _, Backend as _, CacheRows, Completion as _, DType, Dense, DenseMatrix,
-    DeviceBuffer as _, Error, RecordArithmetic, Result, Step, TensorDesc, TensorView,
-    WeightArithmetic,
-    ir::{Bindings, Block, Bound, Effect, PlanCtx, Scored, StateUse, StepShape},
+    Architecture as _, Backend as _, Completion as _, DType, Dense, DenseMatrix, Error,
+    RecordArithmetic, Result, Step, TensorDesc, TensorView, WeightArithmetic,
+    ir::{Bindings, Block, Bound, Effect, Passing, PlanCtx, Scored, StateUse, StepShape},
     lower::Arch,
 };
 use rheon_decoder::{
@@ -15,15 +14,17 @@ use rheon_decoder::{
     TableWeights, Work, WorkOf,
 };
 use rheon_layers_attn::{AttendParams, Frequencies, Scaling, Softmax, sources::Window};
-use rheon_layers_base::{
-    AddAt, CopyRows as _, Keep, Linear, LowRank, LowRankRecord, Product, Term,
-};
+use rheon_layers_base::{AddAt, Keep, Linear, LowRank, LowRankRecord, Product, Term};
 use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, Grouped, GroupedTerms,
     GroupedWeights, Mixer, NoNorms, NoRotation, Or, Same,
 };
 use rheon_states::RowsParams;
+
+mod made;
+
+use made::Echo;
 
 const T: DType = DType::F32;
 const HIDDEN: usize = 8;
@@ -51,52 +52,9 @@ impl Model for Tiny {
     fn layout(config: &Config) -> Result<Layout> {
         let used = |&work: &Option<(u16, bool)>| match work {
             None => Work::Feed(()),
-            Some((state, writes)) => Work::Mixer(StateUse {
-                state,
-                effect: if writes {
-                    Effect::Writes
-                } else {
-                    Effect::ReadsStep
-                },
-            }),
+            Some((state, writes)) => Work::Mixer(used(state, writes).into()),
         };
         Ok(config.iter().map(used).collect())
-    }
-}
-
-/// A part of one's own: its input.
-struct Echo;
-
-impl Feed<Backend, Dense> for Echo {
-    type Params = ();
-    type Weights = ();
-    type Terms<R: Send + Sync> = ();
-
-    fn borrow<R: Send + Sync>((): &()) {}
-
-    fn check_terms<T: Term<Backend>>(_: &Backend, (): &(), (): &(), (): &()) -> Result<()> {
-        Ok(())
-    }
-
-    fn encode<T: Term<Backend>>(
-        b: &Backend,
-        batch: &mut Batch,
-        (): &(),
-        (): &(),
-        (): &(),
-        arithmetic: &RecordArithmetic,
-        x: &Buffer,
-        (out, _): (&mut Buffer, Option<&mut Keep<Backend>>),
-    ) -> Result<()> {
-        let all = CacheRows {
-            buffer: x,
-            start: 0,
-            rows: x.byte_len() / 4,
-        };
-        if arithmetic.at(0) == WeightArithmetic::Rounded {
-            return Err(Error::Unsupported("rounded"));
-        }
-        b.copy_rows(batch, 4, &[all], out)
     }
 }
 
@@ -186,7 +144,7 @@ fn full(used: StateUse, keys: GroupedWeights<Matrix, Backend>) -> Tied {
         norms: (),
         rotation: table(),
     };
-    Work::Mixer((used, Or::First(params(())), Or::First(weights)))
+    Work::Mixer((used.into(), Or::First(params(())), Or::First(weights)))
 }
 
 /// Attention over the last `window` rows, which rotates or doesn't.
@@ -206,7 +164,7 @@ fn sliding(
             rotation: table(),
         };
         return Work::Mixer((
-            used,
+            used.into(),
             Or::Second(Or::First(params)),
             Or::Second(Or::First(weights)),
         ));
@@ -219,7 +177,7 @@ fn sliding(
         rotation: (),
     };
     Work::Mixer((
-        used,
+        used.into(),
         Or::Second(Or::Second(params)),
         Or::Second(Or::Second(weights)),
     ))
@@ -480,7 +438,10 @@ fn layers_whose_settings_weights_or_effects_dont_fit_are_refused() {
     let state_of = state(None);
     let check = |effect| {
         <<Tiny as Model>::Mixer as Mixer<Backend, Dense>>::check(
-            &params, &weights, &state_of, effect,
+            &params,
+            &weights,
+            &[(&state_of, effect)],
+            Passing::NONE,
         )
     };
     assert!(check(Effect::ReadsStep).is_ok());
@@ -553,8 +514,8 @@ fn a_layer_may_read_nothing() {
         let got = <<Tiny as Model>::Mixer as Mixer<Backend, Dense>>::check(
             &params,
             &weights,
-            &state,
-            Effect::ReadsKept,
+            &[(&state, Effect::ReadsKept)],
+            Passing::NONE,
         );
         assert_eq!(got.is_ok(), fits, "{window}");
     }
@@ -609,8 +570,8 @@ fn a_plans_choice_of_weights_is_used() {
 mod either {
     //! Attention, and a sum of one's own, which keeps its own.
 
-    use rheon_mixers::Either;
-    use rheon_states::{Held, Rows, RowsParams};
+    use rheon_mixers::{Either, Passed, UsedStates};
+    use rheon_states::{Rows, RowsParams};
 
     use super::*;
 
@@ -628,12 +589,12 @@ mod either {
             _: &Backend,
             _: (&(), &()),
             (): &(),
-            _: Effect,
+            _: &[Effect],
         ) -> Result<()> {
             Ok(())
         }
 
-        fn check((): &(), (): &(), _: &RowsParams, _: Effect) -> Result<()> {
+        fn check((): &(), (): &(), _: &[(&RowsParams, Effect)], _: Passing) -> Result<()> {
             Ok(())
         }
 
@@ -644,10 +605,11 @@ mod either {
             _: (&(), &(), Option<&RefCell<Keep<Backend>>>),
             _: StepShape,
             x: &Buffer,
-            states: &mut [Held<'_, Backend, Rows>],
+            states: UsedStates<'_, '_, Backend, Rows>,
+            _: &mut Passed<'_, Backend>,
             out: &mut Buffer,
         ) -> Result<()> {
-            for held in states {
+            for held in states.iter_mut().flatten() {
                 held.write(b, batch)?;
             }
             let arithmetic = RecordArithmetic::default();
@@ -697,9 +659,9 @@ mod either {
                 rotation: table(),
             };
             let work = if attends {
-                Work::Mixer((used, Or::Second(params(())), Or::Second(weights)))
+                Work::Mixer((used.into(), Or::Second(params(())), Or::Second(weights)))
             } else {
-                Work::Mixer((used, Or::First(()), Or::First(())))
+                Work::Mixer((used.into(), Or::First(()), Or::First(())))
             };
             Part {
                 work,
@@ -799,12 +761,12 @@ fn decode(toy: &Toy, sequences: &mut [&mut Seq], tokens: &[u32], picked: bool) -
             .iter()
             .position(|s| s.block == Block::Head)
             .unwrap();
-        let picks = plan.value(Block::LastRows.signature().outputs[0]);
+        let picks = plan.value(Block::LastRows { mix: false }.signature().outputs[0]);
         let head = &mut plan.stages_mut()[at];
         let rows = std::mem::replace(&mut head.inputs[0], picks);
         let origin = plan.stages()[at].origin;
         let stage = rheon_core::ir::Stage::new(
-            Block::LastRows,
+            Block::LastRows { mix: false },
             rheon_core::ir::Lane::Gpu,
             vec![rows],
             vec![picks],

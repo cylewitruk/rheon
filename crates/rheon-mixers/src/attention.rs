@@ -2,7 +2,7 @@ use std::{cell::RefCell, fmt, marker::PhantomData, sync::Arc};
 
 use rheon_core::{
     Backend, Batch as _, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc,
-    ir::{Effect, StepShape},
+    ir::{Effect, Passing, StepShape},
 };
 use rheon_layers_attn::{
     AttendParams, Channels, Combine, Pairs, Rotate, RotateParams, Softmax, Span, sources::All,
@@ -11,7 +11,8 @@ use rheon_layers_base::{NormParams, RmsNormOnce, SlotVisit, Term, within};
 use rheon_states::{Held, State};
 
 use crate::{
-    Grouped, Keys, KeysCx, KeysSlots, Mixer, MixerLayer, MixerSlots, Reading, ReadingSlots,
+    Grouped, Keys, KeysCx, KeysSlots, Mixer, MixerLayer, MixerSlots, Passed, Reading, ReadingSlots,
+    UsedStates, one_use, one_use_mut, passes_nothing,
 };
 
 /// Attention, made of choices:
@@ -96,8 +97,9 @@ where
         backend: &B,
         (_, weights): (&Self::Params, &Self::Weights),
         terms: &Self::Terms<T::Record>,
-        effect: Effect,
+        effects: &[Effect],
     ) -> Result<()> {
+        let &effect = one_use(effects)?;
         K::check_terms::<T>(backend, &weights.keys, &terms.keys, effect)?;
         A::check_terms::<T>(backend, &weights.reading, &terms.reading)
     }
@@ -105,9 +107,11 @@ where
     fn check(
         params: &Self::Params,
         weights: &Self::Weights,
-        state: &<Self::State as State<B>>::Params,
-        effect: Effect,
+        states: &[(&<Self::State as State<B>>::Params, Effect)],
+        passing: Passing,
     ) -> Result<()> {
+        let &(state, effect) = one_use(states)?;
+        passes_nothing(passing)?;
         let window = A::window(&params.reading);
         params.attend.widths()?;
         if effect == Effect::ReadsKept && A::read_the_step(&params.reading) {
@@ -133,9 +137,11 @@ where
         (weights, terms, keep): MixerLayer<'_, '_, '_, B, Q, Self, T>,
         _: StepShape,
         x: &B::Buffer,
-        states: &mut [Held<'_, B, Self::State>],
+        states: UsedStates<'_, '_, B, Self::State>,
+        _: &mut Passed<'_, B>,
         out: &mut B::Buffer,
     ) -> Result<()> {
+        let states = one_use_mut(states)?;
         let p = &params.attend;
         let rows = TensorDesc::count_rows(p.dtype, params.hidden, x.byte_len())?;
         let spans = KeysCx::<B>::spans(states, params.shift);
@@ -493,9 +499,10 @@ where
     fn slots<T: Send + Sync>(
         (_, weights): (&Self::Params, &Self::Weights),
         terms: &mut Self::Terms<T>,
-        effect: Effect,
+        effects: &[Effect],
         visit: &mut impl SlotVisit<T>,
     ) -> Result<()> {
+        let &effect = one_use(effects)?;
         K::slots(
             &weights.keys,
             &mut terms.keys,

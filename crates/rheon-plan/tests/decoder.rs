@@ -6,7 +6,7 @@ use std::assert_matches;
 use rheon_backend_cpu::Backend;
 use rheon_core::{
     Error, RecordArithmetic,
-    ir::{Bindings, Block, Bound, Lane, Mix, StepPlan, StepShape, ValueId, ValueKind},
+    ir::{Bindings, Block, Bound, Lane, Mix, Passing, StepPlan, StepShape, ValueId, ValueKind},
 };
 
 /// Builds a plan whose sublayers are joined by residual blocks.
@@ -22,7 +22,10 @@ impl Builder {
     fn new(first: u16, make: impl FnOnce(&mut StepPlan<Backend>) -> ValueId) -> Self {
         let mut plan = StepPlan::new(StepShape::Decode { sequences: 1 });
         let streams = make(&mut plan);
-        let enter = Block::ResidualEnter { sublayer: first };
+        let enter = Block::ResidualEnter {
+            sublayer: first,
+            previous: false,
+        };
         let [input, mix] = push(&mut plan, enter, &[streams]);
         Self {
             plan,
@@ -49,7 +52,14 @@ impl Builder {
     fn finish(mut self, output: ValueId, norm: u16) -> (StepPlan<Backend>, ValueId) {
         let inputs = [self.streams, output, self.mix];
         let [streams] = push(&mut self.plan, Block::ResidualExit, &inputs);
-        let [row] = push(&mut self.plan, Block::ResidualMerge { norm }, &[streams]);
+        let [row] = push(
+            &mut self.plan,
+            Block::ResidualMerge {
+                norm,
+                previous: false,
+            },
+            &[streams],
+        );
         let [_logits] = push(&mut self.plan, Block::Head, &[row]);
         (self.plan, row)
     }
@@ -78,14 +88,20 @@ fn backbone() -> (StepPlan<Backend>, ValueId) {
         let [streams] = push(plan, Block::Embed, &[tokens]);
         streams
     });
-    let attention = b.sublayer(Block::Attention { sublayer: 0 });
+    let attention = b.sublayer(Block::Attention {
+        sublayer: 0,
+        passing: Passing::NONE,
+    });
     b.step(attention, 1);
     let dense = b.sublayer(Block::FeedForward {
         sublayer: 1,
         arithmetic: RecordArithmetic::default(),
     });
     b.step(dense, 2);
-    let attention = b.sublayer(Block::Attention { sublayer: 2 });
+    let attention = b.sublayer(Block::Attention {
+        sublayer: 2,
+        passing: Passing::NONE,
+    });
     b.step(attention, 3);
 
     let route = b.sublayer(Block::Router {
@@ -154,7 +170,10 @@ fn a_draft_starts_from_the_final_row_and_has_its_own_norm() {
         let [joined] = push(plan, Block::DraftInput { decided: false }, &[row, next]);
         joined
     });
-    let attention = b.sublayer(Block::Attention { sublayer: 0 });
+    let attention = b.sublayer(Block::Attention {
+        sublayer: 0,
+        passing: Passing::NONE,
+    });
     b.step(attention, 1);
     let dense = b.sublayer(Block::FeedForward {
         sublayer: 1,
@@ -162,11 +181,11 @@ fn a_draft_starts_from_the_final_row_and_has_its_own_norm() {
     });
     let (plan, _) = b.finish(dense, 1);
     plan.validate().unwrap();
-    assert!(
-        plan.stages()
-            .iter()
-            .any(|s| s.block == Block::ResidualMerge { norm: 1 })
-    );
+    assert!(plan.stages().iter().any(|s| s.block
+        == Block::ResidualMerge {
+            norm: 1,
+            previous: false
+        }));
 }
 
 #[test]

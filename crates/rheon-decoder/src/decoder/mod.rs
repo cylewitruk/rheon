@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
-    fmt, mem,
+    fmt, mem, ptr,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -10,8 +10,8 @@ use rheon_core::{
     ExpertCatalog, Experts, ParamKey, ParamUse, ProductKey, Queue, ReadBack, RecordArithmetic,
     Result, Scoring, SequenceState, TensorDesc,
     ir::{
-        Bindings, Block, Bound, Effect, Lane, PlanCtx, Scored, Stage, StateUse, StepPlan,
-        StepShape, Training, ValueId, ValueKind,
+        Bindings, Block, Bound, Effect, Lane, Mix, Passing, PlanCtx, Scored, Stage, StateUse,
+        StepPlan, StepShape, Training, ValueId, ValueKind,
     },
     lower::LowerCx,
     sequence::{Boundary, Cut},
@@ -20,13 +20,13 @@ use rheon_layers_base::{
     ExactTerm, Fill, Gather, Keep, NoTerm, SlotVisit, Term, TermRecords, within,
 };
 use rheon_layers_moe::RouteBoundary;
-use rheon_layers_residual::{Residual, ResidualKind, Streams as _};
-use rheon_mixers::{Mixer, MixerSlots};
+use rheon_layers_residual::{MixReads, Residual, ResidualKind, Streams as _};
+use rheon_mixers::{Mixer, MixerSlots, Passed};
 use rheon_states::{Held, Paired, Pairing, RowTensor, State, States};
 
 use crate::{
     Blocking, DraftJoin, DraftLayout, Ends, EndsSlots, ExpertPart, Feed, FeedSlots, JoinSlots,
-    Layout, Model, NoExperts, TokenPart, TokenSlots, Work,
+    Layout, Model, NoExperts, TokenPart, TokenSlots, Uses, Work,
 };
 
 mod draft;
@@ -121,9 +121,9 @@ where
         }
         for (at, (part, terms)) in parts.into_iter().zip(&self.parts).enumerate() {
             match (&part.work, terms) {
-                (Work::Mixer((used, params, weights)), Work::Mixer(terms)) => {
+                (Work::Mixer((uses, params, weights)), Work::Mixer(terms)) => {
                     let layer = (params, weights);
-                    M::Mixer::check_terms::<T>(backend, layer, terms, used.effect)?;
+                    M::Mixer::check_terms::<T>(backend, layer, terms, &uses.effects())?;
                 }
                 (Work::Feed((params, weights)), Work::Feed(terms)) => {
                     M::Feed::check_terms::<T>(backend, params, weights, terms)?;
@@ -201,8 +201,8 @@ where
             let at = at.to_string();
             let mut visit = within(&at, &mut all);
             match (&part.work, terms) {
-                (Work::Mixer((used, params, weights)), Work::Mixer(terms)) => {
-                    M::Mixer::slots((params, weights), terms, used.effect, &mut visit)?;
+                (Work::Mixer((uses, params, weights)), Work::Mixer(terms)) => {
+                    M::Mixer::slots((params, weights), terms, &uses.effects(), &mut visit)?;
                 }
                 (Work::Feed((params, weights)), Work::Feed(terms))
                 | (Work::Experts(_, Some((params, weights))), Work::Experts(_, Some(terms))) => {
@@ -234,7 +234,7 @@ where
 
 /// Settings and weights of what a part does.
 pub type WorkOf<M, B> = Work<
-    (StateUse, MixerParams<M, B>, MixerWeights<M, B>),
+    (Uses, MixerParams<M, B>, MixerWeights<M, B>),
     (FeedParams<M, B>, FeedWeights<M, B>),
     (StateUse, TokenParams<M, B>, TokenWeights<M, B>),
 >;
@@ -389,9 +389,16 @@ where
                 "a model's parts aren't those of its settings".into(),
             ));
         }
+        let reads = M::mix_reads(&config);
+        if reads != loaded.shortcut.mix_reads() {
+            return Err(Error::InvalidConfig(format!(
+                "a model whose settings read mixes as {reads:?} and whose residual reads them as {:?}",
+                loaded.shortcut.mix_reads()
+            )));
+        }
         // Any shape has the same states.
         let shape = StepShape::Decode { sequences: 1 };
-        let tokens = (E::TOKENS, |part| M::rows_from_host(&config, part));
+        let tokens = (E::TOKENS, |part| M::rows_from_host(&config, part), reads);
         let scoring = (Scored::Every, None);
         let plan = plan::<B>(&layout, guessing.as_ref(), shape, tokens, scoring)?;
         plan.validate()?;
@@ -401,41 +408,7 @@ where
                 "no part writes state {state}"
             )));
         }
-        let rows = Activations {
-            dtype: loaded.shortcut.dtype(),
-            width: loaded.shortcut.hidden(),
-        };
-        let state = |used: &StateUse| match states.get(usize::from(used.state)) {
-            Some(Pairing::Plain(p) | Pairing::Pairs(p)) => Ok(p),
-            _ => Err(Error::InvalidConfig(format!(
-                "state {} of {}",
-                used.state,
-                states.len()
-            ))),
-        };
-        let draft_parts = loaded.draft.iter().flat_map(|draft| &draft.parts);
-        for (at, part) in loaded.parts.iter().chain(draft_parts).enumerate() {
-            let tokens = matches!(part.work, Work::Tokens(_));
-            if tokens == part.shortcut.is_some() {
-                return Err(Error::InvalidConfig(format!(
-                    "part {at} with weights of joining the streams that it doesn't, or without those that it does"
-                )));
-            }
-            match &part.work {
-                Work::Experts(layer, shared) => {
-                    experts.check(*layer, rows)?;
-                    check_shared(experts.catalog(), *layer, shared.is_some())?;
-                }
-                Work::Mixer((used, params, weights)) => {
-                    M::Mixer::check(params, weights, state(used)?, used.effect)?;
-                }
-                Work::Tokens((used, params, weights)) => {
-                    let streams = &loaded.shortcut;
-                    M::Tokens::check(params, weights, streams, state(used)?, used.effect)?;
-                }
-                Work::Feed(_) => {}
-            }
-        }
+        check_parts(&loaded, &states, &experts)?;
         Ok(Self {
             backend,
             config,
@@ -601,9 +574,69 @@ where
             &M::layout(config)?,
             guessing.as_ref(),
             shape,
-            (E::TOKENS, hosted),
+            (E::TOKENS, hosted, M::mix_reads(config)),
             (cx.scored(), cx.trained()),
         )
+    }
+
+    /// Fails unless each of `plan`'s mixer stages reads the values its part does, as the parts that write them made them, and writes
+    /// those its part does; and each of its entries, `LastRows` and merges reads the mix that this model's residual reads, of the part
+    /// it reads, a merge's streams and mix picked alike.
+    fn accepts(&self, plan: &StepPlan<B>) -> Result<()> {
+        let reads = self.loaded.shortcut.mix_reads();
+        let trunk = &self.loaded.parts;
+        // The last part of the trunk before `part` that joins the streams.
+        let before = |part: usize| {
+            (0..part.min(trunk.len()))
+                .rev()
+                .find(|&at| trunk[at].shortcut.is_some())
+        };
+        let last = before(trunk.len()).and_then(|at| u16::try_from(at).ok());
+        let made = Made::of(plan);
+        // Whether `stage` reads, as its second input, the mix of `part` if it is given and `previous` says so, and none if neither.
+        let mix = |stage: &Stage, previous: bool, part: Option<u16>| match (previous, part) {
+            (false, None) => true,
+            (true, Some(part)) => stage
+                .inputs
+                .get(1)
+                .is_some_and(|&mix| made.mix(mix) == Some(part)),
+            _ => false,
+        };
+        let ours = |stage: &Stage| match stage.block {
+            Block::Attention { sublayer, passing } => {
+                let Ok(Work::Mixer((uses, ..))) = self.part(sublayer).map(|part| &part.work) else {
+                    return false;
+                };
+                // The number of each value it reads, as the part that wrote it numbers it.
+                let number = |value| {
+                    let (part, at) = made.written(value)?;
+                    let Ok(Work::Mixer((uses, ..))) = self.part(part).map(|part| &part.work) else {
+                        return None;
+                    };
+                    uses.writes.get(at).copied()
+                };
+                let values = stage.inputs.iter().skip(1).map(|&value| number(value));
+                uses.passing() == passing && values.eq(uses.reads.iter().map(|&value| Some(value)))
+            }
+            Block::ResidualEnter { sublayer, previous } => {
+                let part = before(usize::from(sublayer)).filter(|_| reads.entries);
+                let part = part.filter(|_| usize::from(sublayer) < trunk.len());
+                mix(stage, previous, part.and_then(|at| u16::try_from(at).ok()))
+            }
+            Block::ResidualMerge { norm: 0, previous } => {
+                mix(stage, previous, last.filter(|_| reads.merge)) && made.picked_alike(stage)
+            }
+            Block::LastRows { mix: previous } => mix(stage, previous, last.filter(|_| reads.merge)),
+            Block::ResidualMerge { previous, .. } => !previous,
+            _ => true,
+        };
+        match plan.stages().iter().position(|stage| !ours(stage)) {
+            None => Ok(()),
+            Some(at) => Err(Error::InvalidConfig(format!(
+                "plan stage {at} ({:?}) isn't of this model's settings",
+                plan.stages()[at].block
+            ))),
+        }
     }
 
     fn owns(&self, block: &Block) -> bool {
@@ -613,19 +646,19 @@ where
                 | Block::ResidualEnter { .. }
                 | Block::ResidualStep { .. }
                 | Block::ResidualExit
-                | Block::ResidualMerge { norm: 0 }
+                | Block::ResidualMerge { norm: 0, .. }
                 | Block::Attention { .. }
                 | Block::TokenStreams { .. }
                 | Block::TokenIds { .. }
                 | Block::TokenRows { .. }
                 | Block::FeedForward { .. }
-                | Block::LastRows
+                | Block::LastRows { .. }
                 | Block::Head
         );
         let guesses = self.guessing.is_some()
             && matches!(
                 block,
-                Block::DraftInput { decided: false } | Block::ResidualMerge { norm: 1 }
+                Block::DraftInput { decided: false } | Block::ResidualMerge { norm: 1, .. }
             );
         own || guesses || self.experts.owns(block)
     }
@@ -639,7 +672,7 @@ where
                 state: guessing.waiting,
                 effect: Effect::Writes,
             }],
-            Block::Attention { sublayer } if sublayer == first => {
+            Block::Attention { sublayer, .. } if sublayer == first => {
                 let mut used = self.layer_states(block);
                 used.push(StateUse {
                     state: guessing.waiting,
@@ -648,7 +681,7 @@ where
                 used
             }
             Block::ResidualStep { next } if *next == first + 1 => picks(guessing),
-            Block::ResidualMerge { norm: 1 } if guessing.parts.len() == 1 => picks(guessing),
+            Block::ResidualMerge { norm: 1, .. } if guessing.parts.len() == 1 => picks(guessing),
             _ => self.layer_states(block),
         }
     }
@@ -673,7 +706,7 @@ where
                 b.start(cx.batch, shortcut, &embedded, &mut streams)?;
                 cx.values.bind(stage.outputs[0], Bound::Buffer(streams))
             }
-            Block::Attention { sublayer } => self.attention(*sublayer, stage, cx),
+            Block::Attention { sublayer, .. } => self.attention(*sublayer, stage, cx),
             Block::TokenStreams { sublayer } | Block::TokenRows { sublayer } => {
                 self.tokens(*sublayer, stage, cx)
             }
@@ -708,34 +741,35 @@ where
                 self.experts.lower(b, &row, stage, cx)
             }
             Block::DraftInput { decided: false } => draft::input(self, stage, cx),
-            Block::LastRows => {
+            Block::LastRows { mix } => {
                 let x = cx.values.buffer(stage.inputs[0])?;
-                // A row of what it picks from: the streams, or rows already merged.
-                let width = (x.byte_len().checked_div(rows))
-                    .filter(|&w| w > 0 && w * rows == x.byte_len())
-                    .ok_or_else(|| {
-                        Error::Shape(format!("{} bytes of {rows} rows", x.byte_len()))
-                    })?;
+                let mut sequences = cx.sequences.iter();
                 let last = |at: usize| {
                     let last = at.checked_sub(1);
                     last.ok_or_else(|| Error::Shape("no last row of no rows".into()))
                 };
-                let mut sequences = cx.sequences.iter();
-                let t = shortcut.dtype();
-                let out = TensorDesc::new(t, [sequences.len(), width / t.size_bytes()]);
-                let mut out = b.alloc_unset(&out)?;
-                if sequences.len() == 1 {
-                    M::Ends::pick(b, cx.batch, x, (width, &[last(rows)?]), &mut out)?;
+                let ends = if sequences.len() == 1 {
+                    vec![last(rows)?]
                 } else {
                     let mut at = 0_usize;
                     let ends = sequences.by_ref().map(|sequence| {
                         at += sequence.tokens();
                         last(at)
                     });
-                    let ends = ends.collect::<Result<Vec<_>>>()?;
-                    M::Ends::pick(b, cx.batch, x, (width, &ends), &mut out)?;
+                    ends.collect::<Result<Vec<_>>>()?
+                };
+                let mut pick = |x: &B::Buffer| self.pick_rows(cx.batch, x, rows, &ends);
+                let out = pick(x)?;
+                let picked = if *mix {
+                    Some(map_mix(cx.values.mix(stage.inputs[1])?, &mut pick)?)
+                } else {
+                    None
+                };
+                cx.values.bind(stage.outputs[0], Bound::Buffer(out))?;
+                match picked {
+                    Some(mix) => cx.values.bind(stage.outputs[1], Bound::Mix(mix)),
+                    None => Ok(()),
                 }
-                cx.values.bind(stage.outputs[0], Bound::Buffer(out))
             }
             Block::Head => {
                 let x = cx.values.buffer(stage.inputs[0])?;
@@ -780,7 +814,7 @@ where
         cx: &mut LowerCx<'_, B, States<B, KeptOf<M, B>>>,
     ) -> Result<()> {
         let b = &*self.backend;
-        let Work::Mixer((used, params, weights)) = &self.part(sublayer)?.work else {
+        let Work::Mixer((uses, params, weights)) = &self.part(sublayer)?.work else {
             return Err(other_kind(sublayer));
         };
         let Work::Mixer(terms) = self.part_terms(sublayer)? else {
@@ -789,13 +823,22 @@ where
         let terms = M::Mixer::borrow(terms);
         if let Some((first, guessing)) = &self.guessing
             && sublayer == *first
+            && let Some(used) = uses.states.first()
         {
             draft::pair(cx, guessing.waiting, used.state)?;
         }
         let mut out = b.alloc(&self.input_rows(stage, cx)?)?;
-        let (shape, x) = (cx.shape(), cx.values.buffer(stage.inputs[0])?);
+        let (shape, v) = (cx.shape(), &*cx.values);
+        let x = v.buffer(stage.inputs[0])?;
+        let reads = (stage.inputs[1..].iter()).map(|&value| v.buffer(value));
+        let mut passed = Passed {
+            reads: reads.collect::<Result<_>>()?,
+            writes: Vec::new(),
+        };
         let keep = keep_of(cx, sublayer).map(RefCell::new);
-        let mut states = layers(cx.sequences.held(used.state)?)?;
+        let ids: Vec<_> = uses.states.iter().map(|used| used.state).collect();
+        let held = cx.sequences.held_each(&ids)?;
+        let mut states = held.into_iter().map(layers).collect::<Result<Vec<_>>>()?;
         M::Mixer::encode::<T>(
             b,
             cx.batch,
@@ -804,11 +847,42 @@ where
             shape,
             x,
             &mut states,
+            &mut passed,
             &mut out,
         )?;
         drop(states);
+        let written = passed.writes;
+        if written.len() != stage.outputs.len() - 1 {
+            return Err(Error::InvalidConfig(format!(
+                "part {sublayer} wrote {} values of the step, not {}",
+                written.len(),
+                stage.outputs.len() - 1
+            )));
+        }
         capture(cx, sublayer, keep.map(RefCell::into_inner))?;
-        cx.values.bind(stage.outputs[0], Bound::Buffer(out))
+        cx.values.bind(stage.outputs[0], Bound::Buffer(out))?;
+        for (&value, buffer) in stage.outputs[1..].iter().zip(written) {
+            cx.values.bind(value, Bound::Buffer(buffer))?;
+        }
+        Ok(())
+    }
+
+    /// Rows `ends` of `x`, which holds `rows` rows, as the ends pick them.
+    fn pick_rows(
+        &self,
+        batch: &mut B::Batch,
+        x: &B::Buffer,
+        rows: usize,
+        ends: &[usize],
+    ) -> Result<B::Buffer> {
+        let bytes = x.byte_len();
+        let width = (bytes.checked_div(rows))
+            .filter(|&w| w > 0 && w * rows == bytes)
+            .ok_or_else(|| Error::Shape(format!("{bytes} bytes of {rows} rows")))?;
+        let desc = TensorDesc::new(DType::U8, [ends.len(), width]);
+        let mut out = self.backend.alloc_unset(&desc)?;
+        M::Ends::pick(&self.backend, batch, x, (width, ends), &mut out)?;
+        Ok(out)
     }
 
     /// Encodes token part `sublayer`.
@@ -881,11 +955,12 @@ where
         let rows = shortcut.stream_rows(cx.values.buffer(input[0])?)?;
         let row = shortcut.rows(rows);
         match stage.block {
-            Block::ResidualEnter { sublayer } => {
+            Block::ResidualEnter { sublayer, previous } => {
                 let weights = self.joins(sublayer)?;
                 let mut entered = b.alloc(&row)?;
                 let streams = cx.values.buffer(input[0])?;
-                let mix = b.enter(cx.batch, shortcut, weights, streams, None, &mut entered)?;
+                let previous = previous.then(|| cx.values.mix(input[1])).transpose()?;
+                let mix = b.enter(cx.batch, shortcut, weights, streams, previous, &mut entered)?;
                 cx.values.bind(output[0], Bound::Buffer(entered))?;
                 cx.values.bind(output[1], Bound::Mix(mix))
             }
@@ -941,17 +1016,19 @@ where
                 b.exit(cx.batch, shortcut, old, out, v.mix(input[2])?, &mut streams)?;
                 cx.values.bind(output[0], Bound::Buffer(streams))
             }
-            Block::ResidualMerge { norm } => {
+            Block::ResidualMerge { norm, previous } => {
                 // Of the layer that guesses, when its first part is its only one: its last kept pairs alone.
                 let picked = if stage.states.is_empty() {
                     None
                 } else {
                     draft::picked_streams(self, stage, cx)?
                 };
+                let v = &*cx.values;
                 let streams = match &picked {
                     Some(streams) => streams,
-                    None => cx.values.buffer(input[0])?,
+                    None => v.buffer(input[0])?,
                 };
+                let mix = previous.then(|| v.mix(input[1])).transpose()?;
                 let row = shortcut.rows(shortcut.stream_rows(streams)?);
                 // Every row's, or the last rows' that a prompt chunk scores; the layer that guesses has its own.
                 let mut merged = b.alloc(&row)?;
@@ -960,7 +1037,7 @@ where
                     (1, Some(draft)) => &draft.last,
                     _ => return Err(Error::Unsupported(stage.block.name())),
                 };
-                b.merge(cx.batch, shortcut, last, streams, None, &mut merged)?;
+                b.merge(cx.batch, shortcut, last, streams, mix, &mut merged)?;
                 cx.values.bind(output[0], Bound::Buffer(merged))
             }
             _ => Err(Error::Unsupported(stage.block.name())),
@@ -969,7 +1046,7 @@ where
 
     /// The states that a layer's `block` uses.
     fn layer_states(&self, block: &Block) -> Vec<StateUse> {
-        let (Block::Attention { sublayer }
+        let (Block::Attention { sublayer, .. }
         | Block::TokenStreams { sublayer }
         | Block::TokenRows { sublayer }
         | Block::TokenIds { sublayer }) = block
@@ -982,21 +1059,92 @@ where
                 effect: Effect::ReadsKept,
                 ..*used
             }],
-            Ok(Work::Mixer((used, ..)) | Work::Tokens((used, ..))) => vec![*used],
+            Ok(Work::Mixer((uses, ..))) => uses.states.clone(),
+            Ok(Work::Tokens((used, ..))) => vec![*used],
             _ => Vec::new(),
         }
     }
 }
 
+/// Checks each part of `loaded`, and of its layer that guesses: that it joins the streams unless it is of tokens, that `experts` have
+/// its experts, and that its mixer or token part fits the states it uses, of `states`.
+fn check_parts<M: Model, B: Backend, E: ExpertPart<B, M::Quant>>(
+    loaded: &Loaded<M, B>,
+    states: &[Pairing<StateParams<M, B>>],
+    experts: &E,
+) -> Result<()>
+where
+    M::Mixer: Mixer<B, M::Quant>,
+    M::Feed: Feed<B, M::Quant>,
+    M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
+    M::Ends: Ends<B, M::Quant>,
+    M::Join: DraftJoin<B, M::Quant>,
+{
+    let rows = Activations {
+        dtype: loaded.shortcut.dtype(),
+        width: loaded.shortcut.hidden(),
+    };
+    // The trunk's parts use its states, and the layer that guesses' its pairs'.
+    let trunk = loaded.parts.len();
+    let draft_parts = loaded.draft.iter().flat_map(|draft| &draft.parts);
+    for (at, part) in loaded.parts.iter().chain(draft_parts).enumerate() {
+        let state = |used: &StateUse| match (states.get(usize::from(used.state)), at < trunk) {
+            (Some(Pairing::Plain(p)), true) | (Some(Pairing::Pairs(p)), false) => Ok(p),
+            _ => Err(Error::InvalidConfig(format!(
+                "part {at} uses state {}, which isn't of its layers",
+                used.state
+            ))),
+        };
+        let tokens = matches!(part.work, Work::Tokens(_));
+        if tokens == part.shortcut.is_some() {
+            return Err(Error::InvalidConfig(format!(
+                "part {at} with weights of joining the streams that it doesn't, or without those that it does"
+            )));
+        }
+        match &part.work {
+            Work::Experts(layer, shared) => {
+                experts.check(*layer, rows)?;
+                check_shared(experts.catalog(), *layer, shared.is_some())?;
+            }
+            Work::Mixer((uses, params, weights)) => {
+                let states = (uses.states.iter())
+                    .map(|used| Ok((state(used)?, used.effect)))
+                    .collect::<Result<Vec<_>>>()?;
+                M::Mixer::check(params, weights, &states, uses.passing())?;
+            }
+            Work::Tokens((used, params, weights)) => {
+                let streams = &loaded.shortcut;
+                M::Tokens::check(params, weights, streams, state(used)?, used.effect)?;
+            }
+            Work::Feed(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// The state that the stage that picks each sequence's last kept pair of `guessing` reads: its first part's.
 fn picks(guessing: &DraftLayout) -> Vec<StateUse> {
     match guessing.parts.first() {
-        Some(Work::Mixer(used)) => vec![StateUse {
-            state: used.state,
-            effect: Effect::ReadsStep,
-        }],
+        Some(Work::Mixer(uses)) => (uses.states.first())
+            .map(|used| StateUse {
+                state: used.state,
+                effect: Effect::ReadsStep,
+            })
+            .into_iter()
+            .collect(),
         _ => Vec::new(),
     }
+}
+
+/// `mix`, each of its buffers made into another by `f`.
+fn map_mix<B: Backend>(
+    mix: &Mix<B>,
+    f: impl FnMut(&B::Buffer) -> Result<B::Buffer>,
+) -> Result<Mix<B>> {
+    Ok(match mix {
+        Mix::Unit => Mix::Unit,
+        Mix::Buffers(buffers) => Mix::Buffers(buffers.iter().map(f).collect::<Result<_>>()?),
+    })
 }
 
 /// Layers' states, each at its rows.
@@ -1022,10 +1170,14 @@ where
         M::ends(&self.config)
     }
 
+    /// Rows are picked alone where the ends pick rows as wide as the streams', and as each buffer of a mix that the merge reads.
     fn scoring(&self) -> Scoring {
-        let width = self.loaded.shortcut.streams(1).byte_len();
+        let shortcut = &self.loaded.shortcut;
+        let mut widths = [shortcut.streams(1).byte_len()]
+            .into_iter()
+            .chain(shortcut.mix_widths());
         Scoring {
-            last_only: M::Ends::picks(&self.backend, width),
+            last_only: widths.all(|width| M::Ends::picks(&self.backend, width)),
             picks: false,
         }
     }
@@ -1238,12 +1390,12 @@ where
     M::Tokens: TokenPart<B, M::Quant, StateOf<M, B>>,
 {
     let parts = parts.iter().map(|part| match &part.work {
-        Work::Mixer((used, ..)) => Work::Mixer(*used),
+        Work::Mixer((uses, ..)) => Work::Mixer(uses.clone()),
         Work::Feed(_) => Work::Feed(()),
         Work::Experts(layer, feed) => Work::Experts(*layer, feed.as_ref().map(|_| ())),
         Work::Tokens((used, ..)) => Work::Tokens(*used),
     });
-    parts.eq(layout.iter().copied())
+    parts.eq(layout.iter().cloned())
 }
 
 /// Checks that a layer that guesses, whose first part is `first`, reads the past only in its first part, over pairs, and that the
@@ -1251,10 +1403,13 @@ where
 fn check_draft<P>(first: u16, guessing: &DraftLayout, states: &[Pairing<P>]) -> Result<()> {
     let pairs =
         |used: &StateUse| matches!(states.get(usize::from(used.state)), Some(Pairing::Pairs(_)));
+    let writes_pairs = |uses: &Uses| {
+        uses.passing() == Passing::NONE
+            && matches!(&uses.states[..], [used] if pairs(used) && used.effect == Effect::Writes)
+    };
     match &guessing.parts[..] {
-        [Work::Mixer(used), rest @ ..]
-            if pairs(used)
-                && used.effect == Effect::Writes
+        [Work::Mixer(uses), rest @ ..]
+            if writes_pairs(uses)
                 && rest
                     .iter()
                     .all(|work| matches!(work, Work::Feed(()) | Work::Experts(..))) =>
@@ -1272,44 +1427,34 @@ fn other_kind(part: u16) -> Error {
 }
 
 /// The plan of a model that is made of `layout`, and of `guessing` after it if it guesses, whose routers read the rows' tokens if
-/// `tokens`. A prompt chunk scores the rows that `scored` says; other steps score every row.
+/// `tokens`, and whose residual reads mixes as `reads` says. A prompt chunk scores the rows that `scored` says; other steps score
+/// every row.
 fn plan<B: Backend>(
     layout: &Layout,
     guessing: Option<&DraftLayout>,
     shape: StepShape,
-    (tokens, hosted): (bool, impl Fn(u16) -> bool),
+    (tokens, hosted, reads): (bool, impl Fn(u16) -> bool, MixReads),
     (scored, training): (Scored, Option<&Training>),
 ) -> Result<StepPlan<B>> {
+    if guessing.is_some() && reads.merge {
+        return Err(Error::Unsupported(
+            "a layer that guesses beside a residual whose merge reads the last mix",
+        ));
+    }
     let mut plan = StepPlan::new(shape);
     let input = plan.input(ValueKind::Tokens);
-    // Ids of rows that the host gathers come first, so that it reads while the layers before run; the rows are bound at a cut.
-    let mut gathered = HashMap::new();
-    for (at, work) in layout.iter().enumerate() {
-        let part = u16::try_from(at).map_err(|_| Error::InvalidConfig("too many parts".into()))?;
-        if let Work::Tokens(used) = work
-            && hosted(part)
-        {
-            let reads = StateUse {
-                effect: Effect::ReadsKept,
-                ..*used
-            };
-            let [_ids] = push(
-                &mut plan,
-                Block::TokenIds { sublayer: part },
-                &[input],
-                &[reads],
-            );
-            gathered.insert(part, plan.input(ValueKind::Activation));
-        }
-    }
+    let gathered = gathered(&mut plan, layout, input, hosted)?;
     let [mut streams] = push(&mut plan, Block::Embed, &[input], &[]);
-    // The part before: its output and mix.
-    let mut pending: Option<(ValueId, ValueId)> = None;
+    let mut parts = Parts {
+        pending: None,
+        last: None,
+        passed: HashMap::new(),
+    };
     for (at, work) in layout.iter().enumerate() {
         let part = u16::try_from(at).map_err(|_| Error::InvalidConfig("too many parts".into()))?;
         if let Work::Tokens(used) = work {
             // The part before leaves the streams first; the next enters them after.
-            if let Some((output, mix)) = pending.take() {
+            if let Some((output, mix)) = parts.pending.take() {
                 [streams] = push(&mut plan, Block::ResidualExit, &[streams, output, mix], &[]);
             }
             [streams] = match gathered.get(&part) {
@@ -1326,29 +1471,36 @@ fn plan<B: Backend>(
             };
             continue;
         }
+        let previous = parts.last.filter(|_| reads.entries);
+        let entering = (streams, parts.pending, previous);
         let (entered, mix);
-        [streams, entered, mix] = enter(&mut plan, part, (streams, pending), training.is_some());
+        [streams, entered, mix] = enter(&mut plan, part, entering, training.is_some());
+        let tokens = tokens.then_some(input);
         let output = part_stages(
             &mut plan,
             part,
-            *work,
+            work,
             entered,
-            tokens.then_some(input),
+            tokens,
             &[],
-        );
-        pending = Some((output, mix));
+            &mut parts.passed,
+        )?;
+        parts.pending = Some((output, mix));
+        parts.last = Some(mix);
     }
-    if let Some((output, mix)) = pending {
+    if let Some((output, mix)) = parts.pending {
         [streams] = push(&mut plan, Block::ResidualExit, &[streams, output, mix], &[]);
     }
+    // The mix that the merge reads, if it reads one.
+    let last = parts.last.filter(|_| reads.merge);
     if let Some(training) = training {
-        return statistics(plan, streams, training);
+        return statistics(plan, (streams, last), training);
     }
     let first =
         u16::try_from(layout.len()).map_err(|_| Error::InvalidConfig("too many parts".into()))?;
     let merged = match (shape, scored) {
         (StepShape::Prefill { .. }, Scored::Nothing) => {
-            push::<B, 1>(&mut plan, Block::ResidualMerge { norm: 0 }, &[streams], &[]);
+            merge::<B>(&mut plan, 0, (streams, last), &[]);
             if let Some(guessing) = guessing {
                 draft_stages(&mut plan, first, guessing, streams, tokens)?;
             }
@@ -1356,13 +1508,19 @@ fn plan<B: Backend>(
             plan.drop_unread();
             return Ok(plan);
         }
-        // Each sequence's last row of the streams, so the last mix runs on those alone. A chunk of one row is its last.
+        // Each sequence's last row of the streams, and of the mix that the merge reads, so that the last mix runs on those alone. A
+        // chunk of one row is its last.
         (StepShape::Prefill { tokens }, Scored::Last) if tokens > 1 => {
-            push::<B, 1>(&mut plan, Block::LastRows, &[streams], &[])[0]
+            let block = Block::LastRows {
+                mix: last.is_some(),
+            };
+            let inputs: Vec<_> = [streams].into_iter().chain(last).collect();
+            let picked = push_all(&mut plan, block, &inputs, &[]);
+            (picked[0], picked.get(1).copied())
         }
-        _ => streams,
+        _ => (streams, last),
     };
-    let [row] = push(&mut plan, Block::ResidualMerge { norm: 0 }, &[merged], &[]);
+    let [row] = merge::<B>(&mut plan, 0, merged, &[]);
     let [_scores] = push(&mut plan, Block::Head, &[row], &[]);
     if let Some(guessing) = guessing {
         draft_stages(&mut plan, first, guessing, streams, tokens)?;
@@ -1370,23 +1528,140 @@ fn plan<B: Backend>(
     Ok(plan)
 }
 
+/// The rows that the host gathers for the token parts of `layout` that `hosted` says, by part, read by ids of the step's `tokens`. The
+/// ids come first, so that the host reads while the layers before run; the rows are bound at a cut.
+fn gathered<B: Backend>(
+    plan: &mut StepPlan<B>,
+    layout: &Layout,
+    tokens: ValueId,
+    hosted: impl Fn(u16) -> bool,
+) -> Result<HashMap<u16, ValueId>> {
+    let mut gathered = HashMap::new();
+    for (at, work) in layout.iter().enumerate() {
+        let part = u16::try_from(at).map_err(|_| Error::InvalidConfig("too many parts".into()))?;
+        if let Work::Tokens(used) = work
+            && hosted(part)
+        {
+            let reads = StateUse {
+                effect: Effect::ReadsKept,
+                ..*used
+            };
+            let [_ids] = push(
+                plan,
+                Block::TokenIds { sublayer: part },
+                &[tokens],
+                &[reads],
+            );
+            gathered.insert(part, plan.input(ValueKind::Activation));
+        }
+    }
+    Ok(gathered)
+}
+
+/// Where each value of a plan is made: the stage, and its place among the stage's outputs.
+struct Made<'p>(HashMap<ValueId, (&'p Stage, usize)>);
+
+impl<'p> Made<'p> {
+    fn of<B: Backend>(plan: &'p StepPlan<B>) -> Self {
+        let outputs = (plan.stages().iter()).flat_map(|stage| {
+            stage
+                .outputs
+                .iter()
+                .enumerate()
+                .map(move |(at, &value)| (value, (stage, at)))
+        });
+        Self(outputs.collect())
+    }
+
+    /// The part whose mix `value` is: as its entry or the step into it made it, or rows of it picked.
+    fn mix(&self, value: ValueId) -> Option<u16> {
+        match self.0.get(&value)? {
+            (stage, 1) => match stage.block {
+                Block::ResidualEnter { sublayer, .. } => Some(sublayer),
+                Block::LastRows { mix: true } => self.mix(*stage.inputs.get(1)?),
+                _ => None,
+            },
+            (stage, 2) => match stage.block {
+                Block::ResidualStep { next } => Some(next),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `stage`'s streams and mix, its first two inputs, are both rows that one stage picked, or neither is.
+    fn picked_alike(&self, stage: &Stage) -> bool {
+        let picker = |value: Option<&ValueId>| {
+            let &(stage, _) = self.0.get(value?)?;
+            matches!(stage.block, Block::LastRows { mix: true }).then_some(stage)
+        };
+        match (picker(stage.inputs.first()), picker(stage.inputs.get(1))) {
+            (None, None) => true,
+            (Some(streams), Some(mix)) => ptr::eq(streams, mix),
+            _ => false,
+        }
+    }
+
+    /// The part whose mixer wrote `value`, a value of the step, and its place among the values that part writes.
+    fn written(&self, value: ValueId) -> Option<(u16, usize)> {
+        let &(stage, at) = self.0.get(&value)?;
+        match stage.block {
+            Block::Attention { sublayer, .. } => Some((sublayer, at.checked_sub(1)?)),
+            _ => None,
+        }
+    }
+}
+
+/// What a plan carries from its parts to those after them.
+struct Parts {
+    /// The output and mix of the part before, not written back yet.
+    pending: Option<(ValueId, ValueId)>,
+    /// The mix of the last part that joined the streams.
+    last: Option<ValueId>,
+    /// The values of the step that parts wrote, by number.
+    passed: HashMap<u16, ValueId>,
+}
+
+/// Merges `streams` into the rows that head `norm` reads, by `mix` if the residual reads one.
+fn merge<B: Backend>(
+    plan: &mut StepPlan<B>,
+    norm: u16,
+    (streams, mix): (ValueId, Option<ValueId>),
+    states: &[StateUse],
+) -> [ValueId; 1] {
+    let block = Block::ResidualMerge {
+        norm,
+        previous: mix.is_some(),
+    };
+    let inputs: Vec<_> = [streams].into_iter().chain(mix).collect();
+    push(plan, block, &inputs, states)
+}
+
 /// Enters part `part` from `streams` and, if there is one, the part before's output and mix: in one stage, or, for a training plan,
-/// in two, so that a layer begins and ends with streams. Gives the streams, the part's input and its mix.
+/// in two, so that a layer begins and ends with streams. An entry of its own reads `previous`, the mix of the last part that joined the
+/// streams, if it is given. Gives the streams, the part's input and its mix.
 fn enter<B: Backend>(
     plan: &mut StepPlan<B>,
     part: u16,
-    (mut streams, before): (ValueId, Option<(ValueId, ValueId)>),
+    (mut streams, before, previous): (ValueId, Option<(ValueId, ValueId)>, Option<ValueId>),
     training: bool,
 ) -> [ValueId; 3] {
-    let enter = Block::ResidualEnter { sublayer: part };
+    let enter = |plan: &mut StepPlan<B>, streams: ValueId| {
+        let block = Block::ResidualEnter {
+            sublayer: part,
+            previous: previous.is_some(),
+        };
+        let inputs: Vec<_> = [streams].into_iter().chain(previous).collect();
+        push::<B, 2>(plan, block, &inputs, &[])
+    };
     match before {
         None => {
-            let [entered, mix] = push(plan, enter, &[streams], &[]);
+            let [entered, mix] = enter(plan, streams);
             [streams, entered, mix]
         }
         Some((output, mix)) if training => {
             [streams] = push(plan, Block::ResidualExit, &[streams, output, mix], &[]);
-            let [entered, mix] = push(plan, enter, &[streams], &[]);
+            let [entered, mix] = enter(plan, streams);
             [streams, entered, mix]
         }
         Some((output, mix)) => {
@@ -1396,14 +1671,14 @@ fn enter<B: Backend>(
     }
 }
 
-/// Ends a training plan on its `streams`: every row's statistics against targets, as `training` asks, and its stages that train
-/// marked. The layer that guesses trains with its own step.
+/// Ends a training plan on its `streams`, merged by `mix` if the residual reads one: every row's statistics against targets, as
+/// `training` asks, and its stages that train marked. The layer that guesses trains with its own step.
 fn statistics<B: Backend>(
     mut plan: StepPlan<B>,
-    streams: ValueId,
+    streams: (ValueId, Option<ValueId>),
     training: &Training,
 ) -> Result<StepPlan<B>> {
-    let [row] = push(&mut plan, Block::ResidualMerge { norm: 0 }, &[streams], &[]);
+    let [row] = merge(&mut plan, 0, streams, &[]);
     let targets = plan.input(ValueKind::Tokens);
     let head = Block::HeadStats {
         targets: ValueKind::Tokens,
@@ -1420,7 +1695,7 @@ fn train<B: Backend>(plan: &mut StepPlan<B>, uses: &[ParamUse]) -> Result<()> {
     let marked: Vec<(usize, ParamUse)> = (plan.stages().iter().enumerate())
         .filter_map(|(at, stage)| {
             let param = match stage.block {
-                Block::Attention { sublayer } | Block::FeedForward { sublayer, .. } => {
+                Block::Attention { sublayer, .. } | Block::FeedForward { sublayer, .. } => {
                     ParamUse::Part(sublayer)
                 }
                 Block::HeadStats { .. } => ParamUse::Ends,
@@ -1442,15 +1717,16 @@ fn train<B: Backend>(plan: &mut StepPlan<B>, uses: &[ParamUse]) -> Result<()> {
 }
 
 /// Appends the stages of part `part`, which does `work` on `entered`, its routers reading `tokens` if they do, and returns its
-/// output. A part that reads the past also uses `more` states.
+/// output. A part that reads the past also uses the `reading` states, and reads and writes values of the step in `passed`, by number.
 fn part_stages<B: Backend>(
     plan: &mut StepPlan<B>,
     part: u16,
-    work: Work<StateUse, ()>,
+    work: &Work<Uses, (), StateUse>,
     entered: ValueId,
     tokens: Option<ValueId>,
     reading: &[StateUse],
-) -> ValueId {
+    passed: &mut HashMap<u16, ValueId>,
+) -> Result<ValueId> {
     let feed = |plan: &mut StepPlan<B>| {
         let block = Block::FeedForward {
             sublayer: part,
@@ -1459,32 +1735,50 @@ fn part_stages<B: Backend>(
         push::<B, 1>(plan, block, &[entered], &[])[0]
     };
     match work {
-        Work::Mixer(used) => {
-            let block = Block::Attention { sublayer: part };
-            if reading.is_empty() {
-                return push::<B, 1>(plan, block, &[entered], &[used])[0];
+        Work::Mixer(uses) => {
+            let read = |value: &u16| {
+                passed.get(value).copied().ok_or_else(|| {
+                    Error::InvalidConfig(format!(
+                        "part {part} reads value {value}, which no part before it writes"
+                    ))
+                })
+            };
+            let reads = uses.reads.iter().map(read);
+            let inputs = [Ok(entered)].into_iter().chain(reads);
+            let inputs = inputs.collect::<Result<Vec<_>>>()?;
+            let states: Vec<_> = uses.states.iter().chain(reading).copied().collect();
+            let block = Block::Attention {
+                sublayer: part,
+                passing: uses.passing(),
+            };
+            let outputs = push_all(plan, block, &inputs, &states);
+            for (&value, &id) in uses.writes.iter().zip(&outputs[1..]) {
+                if passed.insert(value, id).is_some() {
+                    return Err(Error::InvalidConfig(format!(
+                        "value {value} written twice, again by part {part}"
+                    )));
+                }
             }
-            let used: Vec<_> = [used].into_iter().chain(reading.iter().copied()).collect();
-            push::<B, 1>(plan, block, &[entered], &used)[0]
+            Ok(outputs[0])
         }
-        Work::Feed(()) => feed(plan),
+        Work::Feed(()) => Ok(feed(plan)),
         Work::Experts(layer, shared) => {
             let reads: Vec<_> = [entered].into_iter().chain(tokens).collect();
             let picks = Block::Router {
-                layer,
+                layer: *layer,
                 tokens: tokens.is_some(),
             };
             let [route] = push(plan, picks, &reads, &[]);
             let moe = Block::Moe {
-                layer,
+                layer: *layer,
                 arithmetic: experts_arithmetic(),
             };
             let [experts] = push(plan, moe, &[entered, route], &[]);
             if shared.is_some() {
                 let beside = feed(plan);
-                push::<B, 1>(plan, Block::Add, &[experts, beside], &[])[0]
+                Ok(push::<B, 1>(plan, Block::Add, &[experts, beside], &[])[0])
             } else {
-                experts
+                Ok(experts)
             }
         }
         Work::Tokens(_) => unreachable!("planned apart"),
@@ -1492,7 +1786,8 @@ fn part_stages<B: Backend>(
 }
 
 /// Appends the layer that guesses, `guessing`, whose first part is `first`, on the trunk's `streams` of every row, before the last
-/// mix. Every pair goes through its first part; in a check or a decode, each sequence's last kept pair goes on to the head.
+/// mix. Every pair goes through its first part; in a check or a decode, each sequence's last kept pair goes on to the head. Its
+/// routers read the rows' tokens if `tokens`.
 fn draft_stages<B: Backend>(
     plan: &mut StepPlan<B>,
     first: u16,
@@ -1511,6 +1806,7 @@ fn draft_stages<B: Backend>(
     let block = Block::DraftInput { decided: false };
     let [mut streams] = push(plan, block, &[streams, after], &[waiting(Effect::Writes)]);
     let mut pending: Option<(ValueId, ValueId)> = None;
+    let mut passed = HashMap::new();
     for (at, work) in guessing.parts.iter().enumerate() {
         let part = u16::try_from(at)
             .ok()
@@ -1519,7 +1815,10 @@ fn draft_stages<B: Backend>(
         let (entered, mix);
         match pending {
             None => {
-                let enter = Block::ResidualEnter { sublayer: part };
+                let enter = Block::ResidualEnter {
+                    sublayer: part,
+                    previous: false,
+                };
                 [entered, mix] = push(plan, enter, &[streams], &[]);
             }
             Some((output, before)) => {
@@ -1529,14 +1828,8 @@ fn draft_stages<B: Backend>(
                 [streams, entered, mix] = push(plan, step, &[streams, output, before], &picks);
             }
         }
-        let output = part_stages(
-            plan,
-            part,
-            *work,
-            entered,
-            None,
-            &[waiting(Effect::ReadsStep)],
-        );
+        let more = [waiting(Effect::ReadsStep)];
+        let output = part_stages(plan, part, work, entered, None, &more, &mut passed)?;
         if at == 0 && matches!(plan.shape(), StepShape::Prefill { .. }) {
             return Ok(());
         }
@@ -1546,12 +1839,12 @@ fn draft_stages<B: Backend>(
         [streams] = push(plan, Block::ResidualExit, &[streams, output, mix], &[]);
     }
     // With no part after the first, its last mix picks the pairs that go on.
-    let last = if guessing.parts.len() == 1 {
+    let picking = if guessing.parts.len() == 1 {
         picks(guessing)
     } else {
         Vec::new()
     };
-    let [row] = push(plan, Block::ResidualMerge { norm: 1 }, &[streams], &last);
+    let [row] = merge(plan, 1, (streams, None), &picking);
     let [_guess] = push(plan, Block::Head, &[row], &[]);
     Ok(())
 }
@@ -1563,10 +1856,22 @@ fn push<B: Backend, const N: usize>(
     inputs: &[ValueId],
     states: &[StateUse],
 ) -> [ValueId; N] {
+    push_all(plan, block, inputs, states)
+        .try_into()
+        .expect("the block's outputs")
+}
+
+/// Appends `block` with fresh outputs, as many as it has.
+fn push_all<B: Backend>(
+    plan: &mut StepPlan<B>,
+    block: Block,
+    inputs: &[ValueId],
+    states: &[StateUse],
+) -> Vec<ValueId> {
     let kinds = block.signature().outputs;
     let outputs: Vec<_> = kinds.into_iter().map(|kind| plan.value(kind)).collect();
     plan.push_stateful(block, Lane::Gpu, inputs, outputs.as_slice(), states);
-    outputs.try_into().expect("the block's outputs")
+    outputs
 }
 
 /// Fails if layer `layer`'s experts in `catalog` weigh their own picks and `shared` beside them: their sum takes the shared output

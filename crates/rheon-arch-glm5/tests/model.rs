@@ -24,8 +24,8 @@ use rheon_core::{
     TensorDesc, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{
-        Bindings, Block, Bound, PlanCtx, Scored, Seeds, Stage, StateUse, StepPlan, StepShape,
-        backward,
+        Bindings, Block, Bound, Passing, PlanCtx, Scored, Seeds, Stage, StateUse, StepPlan,
+        StepShape, backward,
     },
     lower::{Arch, Lower, LowerCx},
 };
@@ -363,7 +363,12 @@ fn a_prompt_scored_at_its_last_row_gives_that_rows_scores() {
     let verify = plan_scoring(&model, StepShape::Verify { draft: 2 }, Scored::Last);
     let one = plan_scoring(&model, StepShape::Prefill { tokens: 1 }, Scored::Last);
     for plan in [verify, one] {
-        assert!(!plan.stages().iter().any(|s| s.block == Block::LastRows));
+        assert!(
+            !plan
+                .stages()
+                .iter()
+                .any(|s| s.block == Block::LastRows { mix: false })
+        );
     }
     // A chunk that another follows scores nothing, and goes on the same.
     let mut none = sequence(&model);
@@ -1080,7 +1085,7 @@ impl Lower<Backend, State<Backend>> for Copying<'_> {
     }
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, State<Backend>>) -> Result<()> {
-        if let Block::Attention { sublayer } = stage.block {
+        if let Block::Attention { sublayer, .. } = stage.block {
             let size = self.0.config().dtype.size_bytes();
             let rows = |segments: &[CacheRows<'_, Backend>], width: usize| -> Vec<u8> {
                 let row = width * size;
@@ -1120,7 +1125,7 @@ impl Lower<Backend, State<Backend>> for IndexRows<'_> {
     }
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, State<Backend>>) -> Result<()> {
-        if let Block::Attention { sublayer } = stage.block
+        if let Block::Attention { sublayer, .. } = stage.block
             && let LayerView::Latent(view) = cx.sequences.held(sublayer / 2)?.remove(0)
         {
             let cache = view.record(&Backend::new(), cx.batch)?;
@@ -1777,7 +1782,12 @@ impl Lower<Backend, State<Backend>> for Keeping<'_> {
     }
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, State<Backend>>) -> Result<()> {
-        if stage.block == (Block::Attention { sublayer: 0 }) {
+        if stage.block
+            == (Block::Attention {
+                sublayer: 0,
+                passing: Passing::NONE,
+            })
+        {
             let LayerView::Delta(own) = cx.sequences.held(0)?.remove(0) else {
                 unreachable!("layer 0 is recurrent");
             };
@@ -3215,7 +3225,10 @@ fn the_extra_layers_input_is_its_formula() {
     let model = guessing_model();
     let mut sequence = sequence(&model);
     let watch = [
-        Block::ResidualMerge { norm: 0 },
+        Block::ResidualMerge {
+            norm: 0,
+            previous: false,
+        },
         Block::DraftInput { decided: false },
     ];
     let prompt = (&TOKENS[..5], 5, None);
@@ -5093,7 +5106,7 @@ fn train_all(plan: &mut StepPlan<Backend>) -> BTreeSet<u32> {
         .enumerate()
         .filter_map(|(at, stage)| {
             let used = match stage.block {
-                Block::Attention { sublayer } | Block::FeedForward { sublayer, .. } => {
+                Block::Attention { sublayer, .. } | Block::FeedForward { sublayer, .. } => {
                     ParamUse::Part(sublayer)
                 }
                 Block::Moe { layer, .. } => ParamUse::Experts(layer),

@@ -59,9 +59,10 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
 - **Blocks are roles, not algorithms.** Delta attention and latent attention are both `Attention`; a plain residual and
   hyper-connections are both `ResidualStep`. The architecture that lowers a block knows which it is, so a new
   algorithm doesn't extend the enum; a new role does, and that is a change to core.
-- **Signatures.** Each block has a fixed operand signature (value kinds read and written, in order); `validate`
-  rejects a stage whose operands don't match. Value kinds: tokens, activations, residual mixes, routes, pick sets and
-  per-pick outputs.
+- **Signatures.** Each block has an operand signature (value kinds read and written, in order), fixed by its fields: how
+  many values a mixer passes, whether a residual stage reads a carried mix; `validate` rejects a stage whose operands
+  don't match. Value kinds: tokens, activations, residual mixes, routes, pick sets, per-pick outputs, and values a part
+  passes to later parts of the step.
 - **Residual blocks** carry what a hyper-connection computes before a sublayer and uses after it: `ResidualEnter`
   writes `[input, mix]`, `ResidualStep` reads `[streams, output, mix]` and writes `[streams, input, mix]`,
   `ResidualExit` writes `[streams]`.

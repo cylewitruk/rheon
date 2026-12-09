@@ -87,6 +87,34 @@ impl<B: Backend, S: State<B>> States<B, S> {
     }
 }
 
+impl<B: Backend, S: State<B>> States<B, S> {
+    /// State `used`, of which `own` is the step's part, at `at`.
+    fn held_in<'a>(
+        &'a self,
+        own: Option<&'a mut S::Step>,
+        at: Place,
+        used: StateUse,
+    ) -> Result<Held<'a, B, S>> {
+        let state = usize::from(used.state);
+        let state = self.params.get(state).zip(self.kept.get(state)).zip(own);
+        let ((params, kept), own) = state.ok_or_else(|| no_state(used.state))?;
+        Ok(Held {
+            params,
+            kept,
+            step: match used.effect {
+                Effect::Writes => Access::Write(own),
+                Effect::ReadsStep => Access::Read(own),
+                Effect::ReadsKept => Access::None,
+            },
+            at,
+        })
+    }
+}
+
+fn no_state(state: u16) -> Error {
+    Error::InvalidConfig(format!("no state {state}"))
+}
+
 impl<B: Backend, S: State<B>> Clone for StatesCheckpoint<B, S> {
     fn clone(&self) -> Self {
         Self {
@@ -158,21 +186,39 @@ impl<B: Backend, S: State<B>> SequenceState for States<B, S> {
     }
 
     fn held<'a>(&'a self, step: &'a mut Self::Pending, used: StateUse) -> Result<Self::Held<'a>> {
-        let at = usize::from(used.state);
-        let state = self.params.get(at).zip(self.kept.get(at));
-        let state = state.zip(step.steps.get_mut(at));
-        let ((params, kept), own) =
-            state.ok_or_else(|| Error::InvalidConfig(format!("no state {at}")))?;
-        Ok(Held {
-            params,
-            kept,
-            step: match used.effect {
-                Effect::Writes => Access::Write(own),
-                Effect::ReadsStep => Access::Read(own),
-                Effect::ReadsKept => Access::None,
-            },
-            at: step.at,
-        })
+        let own = step.steps.get_mut(usize::from(used.state));
+        self.held_in(own, step.at, used)
+    }
+
+    fn held_each<'a>(
+        &'a self,
+        step: &'a mut Self::Pending,
+        used: &[StateUse],
+    ) -> Result<Vec<Self::Held<'a>>> {
+        if let [one] = used {
+            return Ok(vec![self.held(step, *one)?]);
+        }
+        // Each state's step, split off in the order of their numbers, then put in `used`'s.
+        let mut order: Vec<usize> = (0..used.len()).collect();
+        order.sort_by_key(|&at| used[at].state);
+        let mut steps: Vec<Option<&mut S::Step>> = used.iter().map(|_| None).collect();
+        let (mut rest, mut first) = (&mut step.steps[..], 0);
+        for at in order {
+            let state = usize::from(used[at].state);
+            let skip = state
+                .checked_sub(first)
+                .ok_or_else(|| Error::InvalidConfig(format!("state {state} used twice")))?;
+            let tail = mem::take(&mut rest).get_mut(skip..).unwrap_or_default();
+            let (own, tail) = tail
+                .split_first_mut()
+                .ok_or_else(|| no_state(used[at].state))?;
+            steps[at] = Some(own);
+            (rest, first) = (tail, state + 1);
+        }
+        let at = step.at;
+        (used.iter().zip(steps))
+            .map(|(&used, own)| self.held_in(own, at, used))
+            .collect()
     }
 
     fn accepts(step: &Self::Pending, accepted: usize) -> bool {

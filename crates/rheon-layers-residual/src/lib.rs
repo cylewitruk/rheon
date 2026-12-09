@@ -46,6 +46,34 @@ pub trait Streams: fmt::Debug + Send + Sync + 'static {
         let width = self.count().checked_mul(self.hidden()).unwrap_or(0);
         TensorDesc::count_rows(self.dtype(), width, buffer.byte_len())
     }
+
+    /// Which of its sublayers' mixes it reads once they are written back. By default, none.
+    fn mix_reads(&self) -> MixReads {
+        MixReads::NONE
+    }
+
+    /// The bytes of a row of each buffer of a sublayer's mix, in order, where the merge reads the last one ([`MixReads::merge`]); none
+    /// otherwise.
+    fn mix_widths(&self) -> Vec<usize> {
+        Vec::new()
+    }
+}
+
+/// Which of its sublayers' mixes a residual reads once they are written back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MixReads {
+    /// A sublayer's entry reads the mix of the sublayer before; the first's reads none.
+    pub entries: bool,
+    /// The merge into the rows that the head reads reads the last sublayer's.
+    pub merge: bool,
+}
+
+impl MixReads {
+    /// None.
+    pub const NONE: Self = Self {
+        entries: false,
+        merge: false,
+    };
 }
 
 /// One stream: the sublayer reads its norm, and its output is added.
@@ -211,6 +239,26 @@ impl Streams for HyperParams {
 
     fn count(&self) -> usize {
         self.streams
+    }
+
+    fn mix_reads(&self) -> MixReads {
+        MixReads {
+            entries: self.arithmetic.pre == PreFrom::Previous,
+            merge: self.arithmetic.merge == Merge::ByPre,
+        }
+    }
+
+    /// Its post, comb and pre.
+    fn mix_widths(&self) -> Vec<usize> {
+        if !self.mix_reads().merge {
+            return Vec::new();
+        }
+        let width = |desc: TensorDesc| desc.byte_len();
+        vec![
+            width(self.post(1)),
+            width(self.comb(1)),
+            width(self.post(1)),
+        ]
     }
 }
 

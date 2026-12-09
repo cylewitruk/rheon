@@ -1,0 +1,372 @@
+//! Made-up parts that move rows, so that where each row came from is plain: a feed that gives its input, and a mixer that writes its
+//! input into its states and values and gives what it reads. Also made-up values, and a way to run a step and look at what it wrote.
+
+#![allow(dead_code, reason = "each test uses some of it")]
+
+use std::cell::RefCell;
+
+use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
+use rheon_core::{
+    Backend as _, CacheRows, Commit, Completion as _, DType, Dense, DenseMatrix, DeviceBuffer as _,
+    Drive, Error, RecordArithmetic, Result, Sequence, Step, TensorDesc, TensorView,
+    WeightArithmetic,
+    ir::{Bindings, Block, Bound, Effect, Passing, Stage, StepPlan, StepShape, ValueId},
+    lower::Lower,
+    sequence::Cut,
+};
+use rheon_decoder::{Feed, NGramsParams};
+use rheon_layers_base::{CopyRows, Keep, Linear, Product, Term};
+use rheon_layers_embed::NGramHash;
+use rheon_mixers::{Mixer, Passed, UsedStates};
+use rheon_states::{Access, Rows, RowsParams};
+
+/// A feed that gives its input.
+pub struct Echo;
+
+impl Feed<Backend, Dense> for Echo {
+    type Params = ();
+    type Weights = ();
+    type Terms<R: Send + Sync> = ();
+
+    fn borrow<R: Send + Sync>((): &()) {}
+
+    fn check_terms<T: Term<Backend>>(_: &Backend, (): &(), (): &(), (): &()) -> Result<()> {
+        Ok(())
+    }
+
+    fn encode<T: Term<Backend>>(
+        b: &Backend,
+        batch: &mut Batch,
+        (): &(),
+        (): &(),
+        (): &(),
+        arithmetic: &RecordArithmetic,
+        x: &Buffer,
+        (out, _): (&mut Buffer, Option<&mut Keep<Backend>>),
+    ) -> Result<()> {
+        if arithmetic.at(0) == WeightArithmetic::Rounded {
+            return Err(Error::Unsupported("rounded"));
+        }
+        copy(b, batch, 4, x, out)
+    }
+}
+
+/// All rows of `x`, `width` bytes each, into `out`.
+fn copy<B: CopyRows>(
+    b: &B,
+    batch: &mut B::Batch,
+    width: usize,
+    x: &B::Buffer,
+    out: &mut B::Buffer,
+) -> Result<()> {
+    let all = CacheRows {
+        buffer: x,
+        start: 0,
+        rows: x.byte_len() / width,
+    };
+    b.copy_rows(batch, width, &[all], out)
+}
+
+/// A mixer that moves rows: it writes its input as the step's rows of each state it writes, and as each value of the step it writes, of
+/// which its settings say how many. Its output is the first value it reads; else the step's rows of the first state it reads that
+/// another part writes; else its input. Its states are of one tensor, as wide as its rows.
+pub struct Probe;
+
+impl Mixer<Backend, Dense> for Probe {
+    type Params = usize;
+    type State = Rows;
+    type Weights = ();
+    type Terms<R: Send + Sync> = ();
+
+    fn borrow<R: Send + Sync>((): &()) {}
+
+    fn check_terms<T: Term<Backend>>(
+        _: &Backend,
+        _: (&usize, &()),
+        (): &(),
+        _: &[Effect],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check(
+        &writes: &usize,
+        (): &(),
+        states: &[(&RowsParams, Effect)],
+        passing: Passing,
+    ) -> Result<()> {
+        if states.is_empty() || passing.writes != writes {
+            return Err(Error::InvalidConfig(format!(
+                "a probe of {writes} values given {} states and {passing:?}",
+                states.len()
+            )));
+        }
+        Ok(())
+    }
+
+    fn encode<T: Term<Backend>>(
+        b: &Backend,
+        batch: &mut Batch,
+        &writes: &usize,
+        _: (&(), &(), Option<&RefCell<Keep<Backend>>>),
+        _: StepShape,
+        x: &Buffer,
+        states: UsedStates<'_, '_, Backend, Rows>,
+        passed: &mut Passed<'_, Backend>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let tensor = (states.first().and_then(|state| state.first()))
+            .map(|held| held.params.tensors[0])
+            .ok_or_else(|| Error::InvalidConfig("a probe without a state".into()))?;
+        let width = tensor.width * tensor.dtype.size_bytes();
+        for state in states.iter_mut() {
+            let mut start = 0;
+            for held in state {
+                let rows = held.at.rows;
+                if matches!(held.step, Access::Write(_)) {
+                    let from = CacheRows {
+                        buffer: x,
+                        start,
+                        rows,
+                    };
+                    let mut written = held.write(b, batch)?;
+                    b.copy_rows(batch, width, &[from], written[0])?;
+                }
+                start += rows;
+            }
+        }
+        let read = (states.iter())
+            .find(|state| (state.first()).is_some_and(|held| matches!(held.step, Access::Read(_))));
+        match (passed.reads.first(), read) {
+            (Some(value), _) => copy(b, batch, width, value, out)?,
+            (None, Some(state)) => {
+                let mut from = Vec::new();
+                for held in state {
+                    let rows = held.rows(0)?;
+                    let step = rows.last().ok_or_else(|| Error::Shape("no rows".into()))?;
+                    from.push(CacheRows {
+                        buffer: step.buffer,
+                        start: step.start,
+                        rows: step.rows,
+                    });
+                }
+                b.copy_rows(batch, width, &from, out)?;
+            }
+            (None, None) => copy(b, batch, width, x, out)?,
+        }
+        for _ in 0..writes {
+            let mut value = Buffer::from_bytes(vec![0; x.byte_len()]);
+            copy(b, batch, width, x, &mut value)?;
+            passed.writes.push(value);
+        }
+        Ok(())
+    }
+}
+
+/// The activations' type.
+pub const T: DType = DType::F32;
+
+/// Made-up values. A matrix called `seed` is always the same.
+pub fn values(n: usize, seed: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            let v = (i * 37 + seed * 101 + i * i * 7) % 97;
+            f32::from(u16::try_from(v).unwrap()) / 97.0 - 0.45
+        })
+        .collect()
+}
+
+pub fn bytes(n: usize, seed: usize) -> Vec<u8> {
+    values(n, seed)
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect()
+}
+
+pub fn matrix(rows: usize, cols: usize, seed: usize) -> Matrix {
+    let bytes = bytes(rows * cols, seed);
+    let view = TensorView::new(TensorDesc::new(T, [rows, cols]), &bytes).unwrap();
+    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap()
+}
+
+pub fn product(rows: usize, cols: usize, seed: usize) -> Product<Matrix, Backend> {
+    Product {
+        matrix: matrix(rows, cols, seed),
+        bias: None,
+    }
+}
+
+/// N-grams of three tokens, of two tables of each length, of 7, 11, 13 and 17 rows, of `streams` streams of `hidden`; `end` fills a
+/// history and stops it.
+pub fn ngrams(streams: usize, hidden: usize, end: u32) -> NGramsParams {
+    NGramsParams {
+        hash: NGramHash {
+            n: 3,
+            tables: 2,
+            multipliers: vec![3, 1_000_003, 12_345_679],
+            sizes: vec![7, 11, 13, 17],
+            offsets: vec![0, 7, 18, 31],
+            fill: end,
+            stop: Some(end),
+        },
+        dtype: T,
+        streams,
+        hidden,
+        width: 2,
+        taps: 4,
+        dilation: 3,
+        eps: 1e-6,
+    }
+}
+
+/// A step's shape: a token of each of several sequences, or all of one, checked or not.
+pub fn shape(sequences: usize, tokens: usize, checked: bool) -> StepShape {
+    match (sequences, checked) {
+        (1, true) => StepShape::Verify { draft: tokens - 1 },
+        (1, false) => StepShape::Prefill { tokens },
+        (n, _) => StepShape::Decode { sequences: n },
+    }
+}
+
+/// How a step runs: checked or not; how many rows of each sequence it keeps, all if not said; where else it is cut, where it only
+/// waits; the targets of a plan of statistics; and whether every value its stages write is kept to be looked at, or each is dropped
+/// after its last reader as usual.
+#[derive(Default)]
+pub struct How<'a> {
+    pub checked: bool,
+    pub pinned: bool,
+    pub accepted: Option<usize>,
+    pub more: &'a [Cut],
+    pub targets: Option<&'a [u32]>,
+}
+
+/// What a step gives: its plan, the values left of it, and how its first sequence was kept.
+pub struct Ran {
+    pub plan: StepPlan<Backend>,
+    pub values: Bindings<Backend>,
+    pub commit: Commit,
+}
+
+impl Ran {
+    /// The bits of the plan's last output.
+    pub fn scores(&self) -> Vec<u32> {
+        let last = self.plan.stages().last().unwrap().outputs[0];
+        self.bits(last)
+    }
+
+    /// Whether `value` is still bound.
+    pub fn bound(&self, value: ValueId) -> bool {
+        self.values.buffer(value).is_ok()
+    }
+
+    pub fn bits(&self, value: ValueId) -> Vec<u32> {
+        let buffer = self.values.buffer(value).unwrap();
+        buffer.to_f32s().iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// The first stage whose block `block` is.
+    pub fn stage(&self, block: impl Fn(&Block) -> bool) -> &Stage {
+        let at = self
+            .plan
+            .stages()
+            .iter()
+            .position(|stage| block(&stage.block));
+        &self.plan.stages()[at.unwrap()]
+    }
+
+    /// The stage of part `part`'s mixer.
+    pub fn mixer(&self, part: u16) -> &Stage {
+        self.stage(|block| matches!(block, Block::Attention { sublayer, .. } if *sublayer == part))
+    }
+
+    /// Part `part`'s mixer's input.
+    pub fn input(&self, part: u16) -> Vec<u32> {
+        self.bits(self.mixer(part).inputs[0])
+    }
+
+    /// Output `at` of part `part`'s mixer: its rows, then the values it writes.
+    pub fn output(&self, part: u16, at: usize) -> Vec<u32> {
+        self.bits(self.mixer(part).outputs[at])
+    }
+
+    /// The place of part `part`'s mixer in the plan.
+    pub fn at(&self, part: u16) -> usize {
+        let mixer = self.mixer(part);
+        self.plan.stages().iter().position(|s| s == mixer).unwrap()
+    }
+}
+
+/// Runs `tokens` of `sequences` as one step of `model`, of `plan`, lowered by `lowerers`, cut where the model cuts it, as `how` says.
+pub fn run<D: Drive<Backend>>(
+    model: &D,
+    lowerers: &impl Lower<Backend, D::State>,
+    plan: StepPlan<Backend>,
+    (sequences, tokens): (&mut [&mut Sequence<D::State, Backend>], &[u32]),
+    how: &How<'_>,
+) -> Ran {
+    let queue = Backend::new().new_queue().unwrap();
+    let mut step = Step::new(&queue);
+    let each = tokens.len() / sequences.len();
+    for sequence in sequences.iter_mut() {
+        if how.checked {
+            step.stage_checked(sequence, each).unwrap();
+        } else {
+            step.stage(sequence, each).unwrap();
+        }
+    }
+    let mut values = Bindings::new(&plan);
+    for stage in plan.stages().iter().filter(|_| how.pinned) {
+        for &value in &stage.outputs {
+            values.keep(value);
+        }
+    }
+    let ids = |tokens: &[u32]| {
+        let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        Bound::Buffer(Buffer::from_bytes(bytes))
+    };
+    values.bind(plan.inputs()[0], ids(tokens)).unwrap();
+    if let Some(targets) = how.targets {
+        let last = *plan.inputs().last().unwrap();
+        values.bind(last, ids(targets)).unwrap();
+    }
+    let (cuts, lands) = model.cuts(&plan);
+    let mut all: Vec<_> = (cuts.into_iter())
+        .map(|cut| (cut, true))
+        .chain(how.more.iter().map(|&cut| (cut, false)))
+        .collect();
+    all.sort_by_key(|(cut, _)| cut.stage());
+    // At each cut where the host takes part: whether the model lands there, or the step only waits.
+    let mut landed = (all.iter())
+        .filter(|(cut, _)| matches!(cut, Cut::Land(_)))
+        .map(|&(_, own)| own)
+        .collect::<Vec<_>>()
+        .into_iter();
+    let cuts: Vec<_> = all.into_iter().map(|(cut, _)| cut).collect();
+    let mut lands = lands.iter();
+    let held: Vec<_> = sequences.iter().map(|s| &**s).collect();
+    step.encode_segmented(
+        &queue,
+        &plan,
+        lowerers,
+        &mut values,
+        &held,
+        &cuts,
+        |at, values| {
+            if landed.next().unwrap() {
+                model.land(at, lands.next().unwrap(), values)
+            } else {
+                at.wait()
+            }
+        },
+    )
+    .unwrap();
+    let done = step.submit(&queue).unwrap();
+    done.done().wait_host().unwrap();
+    let accepted = how.accepted.unwrap_or(each);
+    let commits = done.finish(sequences, &vec![accepted; sequences.len()]);
+    Ran {
+        plan,
+        values,
+        commit: commits.unwrap()[0],
+    }
+}

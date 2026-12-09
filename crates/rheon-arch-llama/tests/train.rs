@@ -344,7 +344,7 @@ fn terms_of_the_last_layer_alone_have_no_backward_below_them() {
         .any(|stage| match &stage.block {
             Block::Back(back) => matches!(
                 back.of,
-                Block::Attention { sublayer } | Block::FeedForward { sublayer, .. } if sublayer < 4
+                Block::Attention { sublayer, .. } | Block::FeedForward { sublayer, .. } if sublayer < 4
             ),
             _ => false,
         });
@@ -544,7 +544,7 @@ fn a_backward_of_a_stage_without_one_is_refused_before_encoding() {
     };
     // Part 0 trains too, so the gradient goes back through the step into part 1.
     let attention = (plan.stages().iter())
-        .position(|s| matches!(s.block, Block::Attention { sublayer: 0 }))
+        .position(|s| matches!(s.block, Block::Attention { sublayer: 0, .. }))
         .unwrap();
     plan.train(attention, [ParamUse::Part(0)]).unwrap();
     plan.train(at, [ParamUse::Part(1)]).unwrap();

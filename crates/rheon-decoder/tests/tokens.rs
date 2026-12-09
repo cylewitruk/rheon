@@ -4,20 +4,18 @@
 
 use std::sync::Arc;
 
-use rheon_backend_cpu::{Backend, Buffer, Matrix};
+use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Architecture as _, Backend as _, Commit, Completion as _, DType, Dense, DenseMatrix,
-    Drive as _, Result, Sequence, Step, TensorDesc, TensorView,
+    Architecture as _, Backend as _, Commit, Completion as _, Dense, Drive as _, Result, Sequence,
+    Step,
     ir::{Bindings, Bound, Effect, PlanCtx, StateUse, StepShape},
     lower::Arch,
 };
 use rheon_decoder::{
-    Decoder, Gated, KeptOf, Layout, Loaded, Model, NGrams, NGramsParams, NGramsWeights, Part,
-    Table, TableParams, TableWeights, Tables, Work,
+    Decoder, Gated, KeptOf, Layout, Loaded, Model, NGrams, NGramsWeights, Part, Table, TableParams,
+    TableWeights, Tables, Work,
 };
 use rheon_layers_attn::{AttendParams, Softmax, sources::All};
-use rheon_layers_base::{Linear, Product};
-use rheon_layers_embed::NGramHash;
 use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Either, GatedDelta, Grouped, GroupedWeights,
@@ -26,10 +24,11 @@ use rheon_mixers::{
 use rheon_states::States;
 
 use host::HostRows;
+use made::{T, bytes, matrix, ngrams, product, values};
 
 mod host;
+mod made;
 
-const T: DType = DType::F32;
 const HIDDEN: usize = 8;
 const VOCAB: usize = 12;
 const END: u32 = 5;
@@ -62,7 +61,7 @@ impl Model for Lexical {
             if tokens {
                 Work::Tokens(used)
             } else {
-                Work::Mixer(used)
+                Work::Mixer(used.into())
             }
         };
         Ok(KINDS.iter().enumerate().map(work).collect())
@@ -85,58 +84,6 @@ const ATTEND: AttendParams = AttendParams {
     scale: 0.5,
 };
 
-/// Made-up values. A matrix called `seed` is always the same.
-fn values(n: usize, seed: usize) -> Vec<f32> {
-    (0..n)
-        .map(|i| {
-            let v = (i * 37 + seed * 101 + i * i * 7) % 97;
-            f32::from(u16::try_from(v).unwrap()) / 97.0 - 0.45
-        })
-        .collect()
-}
-
-fn bytes(n: usize, seed: usize) -> Vec<u8> {
-    values(n, seed)
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect()
-}
-
-fn matrix(rows: usize, cols: usize, seed: usize) -> Matrix {
-    let bytes = bytes(rows * cols, seed);
-    let view = TensorView::new(TensorDesc::new(T, [rows, cols]), &bytes).unwrap();
-    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap()
-}
-
-fn product(rows: usize, cols: usize, seed: usize) -> Product<Matrix, Backend> {
-    Product {
-        matrix: matrix(rows, cols, seed),
-        bias: None,
-    }
-}
-
-/// Two tables of each n-gram length, of 7, 11, 13 and 17 rows.
-fn ngrams() -> NGramsParams {
-    NGramsParams {
-        hash: NGramHash {
-            n: 3,
-            tables: 2,
-            multipliers: vec![3, 1_000_003, 12_345_679],
-            sizes: vec![7, 11, 13, 17],
-            offsets: vec![0, 7, 18, 31],
-            fill: END,
-            stop: Some(END),
-        },
-        dtype: T,
-        streams: 1,
-        hidden: HIDDEN,
-        width: 2,
-        taps: 4,
-        dilation: 3,
-        eps: 1e-6,
-    }
-}
-
 /// The model, its tables' rows the host's if `from_host`.
 fn toy(from_host: bool) -> Toy {
     Decoder::new(Arc::new(Backend::new()), from_host, loaded(from_host)).unwrap()
@@ -147,7 +94,7 @@ const WHERE: [bool; 2] = [false, true];
 
 /// The model's parts and ends.
 fn loaded(from_host: bool) -> Loaded<Lexical, Backend> {
-    let p = ngrams();
+    let p = ngrams(1, HIDDEN, END);
     let work = |(at, &tokens): (usize, &bool)| {
         let used = StateUse {
             state: u16::try_from(at).unwrap(),
@@ -198,7 +145,7 @@ fn loaded(from_host: bool) -> Loaded<Lexical, Backend> {
             rotation: (),
         };
         Part {
-            work: Work::Mixer((used, Or::Second(params), Or::Second(weights))),
+            work: Work::Mixer((used.into(), Or::Second(params), Or::Second(weights))),
             shortcut: Some(PlainWeights {
                 norm: Buffer::from_f32s(&[1.0; HIDDEN]),
             }),

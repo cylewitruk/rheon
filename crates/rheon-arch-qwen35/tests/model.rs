@@ -313,7 +313,7 @@ fn every_trained_stage_of_a_prompt_has_a_backward() {
         .iter()
         .enumerate()
         .filter_map(|(at, s)| match s.block {
-            Block::Attention { sublayer } | Block::FeedForward { sublayer, .. } => {
+            Block::Attention { sublayer, .. } | Block::FeedForward { sublayer, .. } => {
                 Some((at, ParamUse::Part(sublayer)))
             }
             Block::Moe { layer, .. } => Some((at, ParamUse::Experts(layer))),

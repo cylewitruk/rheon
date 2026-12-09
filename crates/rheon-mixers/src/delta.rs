@@ -1,13 +1,15 @@
 use rheon_core::{
     Error, QuantFormat, Result,
-    ir::{Effect, StepShape},
+    ir::{Effect, Passing, StepShape},
 };
 use rheon_layers_ssm::{
     self as ssm, DeltaState, GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights,
 };
-use rheon_states::{Access, Held, Recurrent, RecurrentParams};
+use rheon_states::{Access, Recurrent, RecurrentParams};
 
-use crate::{Mixer, MixerLayer, MixerSlots};
+use crate::{
+    Mixer, MixerLayer, MixerSlots, Passed, UsedStates, one_use, one_use_mut, passes_nothing,
+};
 use rheon_layers_base::{SlotVisit, Term};
 
 /// Gated delta attention, over a [`Recurrent`] state of its window and its state, in that order.
@@ -50,7 +52,7 @@ where
         _: &B,
         _: (&GatedDeltaLayer, &Self::Weights),
         (): &(),
-        _: Effect,
+        _: &[Effect],
     ) -> Result<()> {
         Ok(())
     }
@@ -58,9 +60,11 @@ where
     fn check(
         params: &GatedDeltaLayer,
         _: &Self::Weights,
-        state: &RecurrentParams,
-        effect: Effect,
+        states: &[(&RecurrentParams, Effect)],
+        passing: Passing,
     ) -> Result<()> {
+        let &(state, effect) = one_use(states)?;
+        passes_nothing(passing)?;
         if effect != Effect::Writes {
             return Err(Error::InvalidConfig(
                 "gated delta attention that doesn't write its own state".into(),
@@ -82,10 +86,11 @@ where
         (weights, (), _): MixerLayer<'_, '_, '_, B, Q, Self, T>,
         _: StepShape,
         x: &B::Buffer,
-        states: &mut [Held<'_, B, Recurrent>],
+        states: UsedStates<'_, '_, B, Recurrent>,
+        _: &mut Passed<'_, B>,
         out: &mut B::Buffer,
     ) -> Result<()> {
-        let mut sequences = states
+        let mut sequences = one_use_mut(states)?
             .iter_mut()
             .map(|held| {
                 let (Access::Write(step), [window, state]) =
@@ -131,7 +136,7 @@ where
     fn slots<R: Send + Sync>(
         _: (&GatedDeltaLayer, &Self::Weights),
         (): &mut (),
-        _: Effect,
+        _: &[Effect],
         _: &mut impl SlotVisit<R>,
     ) -> Result<()> {
         Ok(())

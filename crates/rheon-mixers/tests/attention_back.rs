@@ -24,7 +24,7 @@ use rheon_layers_base::{
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, Either, GatedGrouped,
     GatedGroupedTerms, GatedGroupedWeights, Grouped, GroupedTerms, GroupedWeights, Mixer,
-    MixerBack, NoNorms, PartialRotary, RmsHeads, RmsHeadsWeights, Rotary, StatesBack,
+    MixerBack, NoNorms, PartialRotary, Passed, RmsHeads, RmsHeadsWeights, Rotary, StatesBack,
 };
 use rheon_states::{Access, Held, Or, Place, Rows, RowsParams, State};
 
@@ -351,7 +351,7 @@ where
     let b = Backend::new();
     let params = Grouped::state(&attend(), window.and_then(std::num::NonZeroUsize::new))?;
     let encode = |layer: &Layer<M>,
-                  held: &mut [Held<'_, Backend, Rows>],
+                  held: Vec<Held<'_, Backend, Rows>>,
                   (x, keep): (&[f32], Option<&RefCell<Keep<Backend>>>),
                   rows: usize|
      -> Result<Vec<f32>> {
@@ -368,7 +368,8 @@ where
             (&layer.weights, &terms, keep),
             shape,
             &Buffer::from_f32s(x),
-            held,
+            &mut [held],
+            &mut Passed::none(),
             &mut out,
         );
         queue.commit(batch).wait_host()?;
@@ -389,13 +390,13 @@ where
         if rows > 0 {
             let at = Place { start: 0, rows };
             let mut step = Rows::stage(&b, &params, &state, at)?;
-            let mut held = [Held {
+            let held = vec![Held {
                 params: &params,
                 kept: &state,
                 step: Access::Write(&mut step),
                 at,
             }];
-            encode(before, &mut held, (prefix, None), rows)?;
+            encode(before, held, (prefix, None), rows)?;
             state = Rows::kept(&b, &params, state, step, at, rows);
         }
         kept.push(state);
@@ -411,7 +412,7 @@ where
     for (kept, &at) in kept.iter().zip(&at) {
         steps.push(Rows::stage(&b, &params, kept, at)?);
     }
-    let mut held: Vec<_> = kept
+    let held: Vec<_> = kept
         .iter()
         .zip(&mut steps)
         .zip(&at)
@@ -423,8 +424,7 @@ where
         })
         .collect();
     let rows = at.iter().map(|at| at.rows).sum();
-    let out = encode(layer, &mut held, (x, keep), rows)?;
-    drop(held);
+    let out = encode(layer, held, (x, keep), rows)?;
     Ok((
         out,
         Steps {
@@ -1045,7 +1045,7 @@ where
     T: Term<Backend, Record = LowRankRecord<Backend>>,
 {
     let b = Backend::new();
-    let mut held: Vec<_> = (steps.kept.iter().zip(&steps.staged).zip(&steps.at))
+    let held: Vec<_> = (steps.kept.iter().zip(&steps.staged).zip(&steps.at))
         .map(|((kept, step), &at)| Held {
             params: &steps.params,
             kept,
@@ -1068,7 +1068,8 @@ where
         layer_of,
         shape,
         &x,
-        &mut held,
+        &mut [held],
+        &mut Passed::none(),
         &mut out,
     )
     .unwrap();
