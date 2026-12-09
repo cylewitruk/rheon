@@ -4,7 +4,7 @@
 //! with what is timed by the wall clock. Then one line a command buffer:
 //!
 //! ```text
-//! {"queue":0,"batch":12,"committed":63355.97,"gpu":[63356.03,63356.16],"waited":[0],"launches":["fused_picked","swiglu"]}
+//! {"queue":0,"batch":12,"committed":63355.97,"gpu":[63356.03,63356.16],"waited":[0],"launches":["fused_picked","swiglu"],"steps":2}
 //! ```
 //!
 //! Times are in seconds of [`host_time`]; `gpu` is null for a buffer that failed or whose times the device doesn't tell. A thread of
@@ -65,6 +65,7 @@ impl Sink {
             "gpu": ran.gpu,
             "waited": ran.waited,
             "launches": ran.launches,
+            "steps": ran.steps,
         });
         let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(lines) = lines.as_ref() {
@@ -109,6 +110,7 @@ mod tests {
             gpu: Some([2.0, 2.25]),
             waited: vec![0, 2],
             launches: vec!["fused_picked", "swiglu"],
+            steps: 2,
         };
         sink.note(queue, batch, &ran);
         sink.note(queue, batch, &Ran { gpu: None, ..ran });
@@ -127,6 +129,7 @@ mod tests {
         assert_eq!(lines[1]["committed"], 1.5);
         assert_eq!(lines[1]["gpu"], serde_json::json!([2.0, 2.25]));
         assert_eq!(lines[1]["waited"], serde_json::json!([0, 2]));
+        assert_eq!(lines[1]["steps"], 2);
         assert_eq!(
             lines[1]["launches"],
             serde_json::json!(["fused_picked", "swiglu"])

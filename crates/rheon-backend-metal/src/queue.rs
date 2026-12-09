@@ -95,31 +95,37 @@ impl Command {
 }
 
 /// Encodes launches in a row. If some use parts of allocations, those that don't depend on each other run together. Others run one
-/// after another, as they mostly depend on the one before.
-fn launch(dispatches: &[&Dispatch], commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
+/// after another, as they mostly depend on the one before. Returns how many steps they take, each waiting for the one before.
+fn launch(
+    dispatches: &[&Dispatch],
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Result<usize> {
     let missing = || Error::Backend("no Metal command encoder".into());
     if !dispatches.iter().any(|d| d.has_parts()) {
         let encoder = commands.computeCommandEncoder().ok_or_else(missing)?;
         Dispatch::encode_all(dispatches, &encoder, |_| ());
         encoder.endEncoding();
-        return Ok(());
+        return Ok(dispatches.len());
     }
     let encoder = commands
         .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
         .ok_or_else(missing)?;
     let mut running = Running::default();
+    let mut steps = usize::from(!dispatches.is_empty());
     Dispatch::encode_all(dispatches, &encoder, |dispatch| {
         if running.add(dispatch.spans()) {
             encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            steps += 1;
         }
     });
     encoder.endEncoding();
-    Ok(())
+    Ok(steps)
 }
 
-/// Encodes `part`.
-fn encode(part: &[Command], commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
+/// Encodes `part`; returns how many steps it takes, each waiting for the one before.
+fn encode(part: &[Command], commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<usize> {
     let missing = || Error::Backend("no Metal command encoder".into());
+    let mut steps = 0;
     let mut part = part.iter().peekable();
     while let Some(command) = part.next() {
         match command {
@@ -130,7 +136,7 @@ fn encode(part: &[Command], commands: &ProtocolObject<dyn MTLCommandBuffer>) -> 
                 {
                     dispatches.push(next);
                 }
-                launch(&dispatches, commands)?;
+                steps += launch(&dispatches, commands)?;
             }
             Command::Copy {
                 from,
@@ -152,12 +158,13 @@ fn encode(part: &[Command], commands: &ProtocolObject<dyn MTLCommandBuffer>) -> 
                     );
                 }
                 encoder.endEncoding();
+                steps += 1;
             }
             #[cfg(test)]
             Command::Panic => {}
         }
     }
-    Ok(())
+    Ok(steps)
 }
 
 /// Checks tokens on the host and copies them, for a kernel that can't reject any.
@@ -275,6 +282,9 @@ pub struct Ran {
     pub waited: Vec<usize>,
     /// The kernels it launched, in order.
     pub launches: Vec<&'static str>,
+    /// How many steps they took, each waiting for the one before: a launch after a barrier starts one, and so does a launch or copy
+    /// that runs alone.
+    pub steps: usize,
 }
 
 /// Now, in seconds of the clock that Metal's GPU times are on.
@@ -433,6 +443,8 @@ struct Encoded {
     /// Every allocation the part uses, once for its strongest use.
     wanted: Wanted,
     held: Held,
+    /// How many steps it takes, each waiting for the one before.
+    steps: usize,
     /// Kept until the part is committed.
     _part: Vec<Command>,
 }
@@ -445,7 +457,7 @@ impl Parts<Command> for Encoding<'_> {
             let commands = (self.worker.metal)
                 .commandBuffer()
                 .ok_or_else(|| Error::Backend("no Metal command buffer".into()))?;
-            encode(&part, &commands)?;
+            let steps = encode(&part, &commands)?;
             let uses = part.iter().flat_map(Command::uses);
             let uses =
                 strongest(uses.map(|(allocation, mode)| (allocation.id(), allocation, mode)));
@@ -456,6 +468,7 @@ impl Parts<Command> for Encoding<'_> {
                 commands,
                 wanted: Wanted::new(self.worker.user, uses),
                 held: Held::new(&part),
+                steps,
                 _part: part,
             })
         })
@@ -472,6 +485,7 @@ impl Parts<Command> for Encoding<'_> {
             commands,
             wanted,
             mut held,
+            steps,
             _part: part,
         } = encoded;
         held.grants = wanted.grant();
@@ -484,6 +498,7 @@ impl Parts<Command> for Encoding<'_> {
             committed: host_time(),
             waited,
             launches: part.iter().filter_map(Command::launched).collect(),
+            steps,
         });
         let at = self.committed;
         self.committed += 1;
@@ -547,6 +562,7 @@ struct Noting {
     committed: f64,
     waited: Vec<usize>,
     launches: Vec<&'static str>,
+    steps: usize,
 }
 
 /// When `commands` complete: ends their access, resolves `signal`, and drops the share in the batch, in that order.
@@ -576,6 +592,7 @@ fn on_completed(
                     committed,
                     waited,
                     launches,
+                    steps,
                 }) = times
                 {
                     let gpu = outcome.is_ok().then(|| ran(commands)).flatten();
@@ -584,6 +601,7 @@ fn on_completed(
                         gpu,
                         waited,
                         launches,
+                        steps,
                     };
                     if let Some((sink, queue)) = sink {
                         sink.note(queue, id, &ran);

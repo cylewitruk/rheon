@@ -35,7 +35,7 @@ mod tables;
 pub use aligned::Reads;
 use aligned::{Counts, Shard};
 pub use sources::{Contiguous, Origin, Safetensors, Source};
-pub use tables::{DiskRows, Gather, Reading};
+pub use tables::{DiskRows, Gather, Reading, RowReads};
 
 /// Reads the experts of a catalog from the sources added to it: folders of safetensors files, and contiguous copies.
 pub struct Disks<X: Experts> {

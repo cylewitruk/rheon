@@ -14,6 +14,7 @@ use std::{
         mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use rheon_core::{DType, Error, GatherRows, Result, TableRows};
@@ -46,6 +47,24 @@ struct Inner {
     /// Rows asked for that were in memory, and that weren't.
     hits: AtomicU64,
     misses: AtomicU64,
+    /// Gathers, and the time their finishing waited for reads.
+    gathers: AtomicU64,
+    waited_ns: AtomicU64,
+}
+
+/// What a [`DiskRows`] has done so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowReads {
+    /// Gathers.
+    pub gathers: u64,
+    /// Rows asked for that were in memory, and that weren't, each counted once a gather.
+    pub hits: u64,
+    /// See `hits`.
+    pub misses: u64,
+    /// Bytes read from the files.
+    pub bytes: u64,
+    /// Time that finishing gathers waited for their reads.
+    pub waited: Duration,
 }
 
 /// What the readers share: the files, where each shard's rows are, and how much to read.
@@ -166,6 +185,8 @@ impl DiskRows {
             cache: Mutex::new(Cache::new(reading.budget)),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            gathers: AtomicU64::new(0),
+            waited_ns: AtomicU64::new(0),
         })))
     }
 
@@ -182,6 +203,18 @@ impl DiskRows {
     /// Rows asked for so far that were in memory, and that weren't, each counted once a gather.
     pub fn hits(&self) -> [u64; 2] {
         [&self.0.hits, &self.0.misses].map(|n| n.load(Ordering::Relaxed))
+    }
+
+    /// What it has done so far.
+    pub fn reads(&self) -> RowReads {
+        let [hits, misses] = self.hits();
+        RowReads {
+            gathers: self.0.gathers.load(Ordering::Relaxed),
+            hits,
+            misses,
+            bytes: self.bytes_read(),
+            waited: Duration::from_nanos(self.0.waited_ns.load(Ordering::Relaxed)),
+        }
     }
 }
 
@@ -221,6 +254,7 @@ impl TableRows for DiskRows {
             }
         }
         drop(cache);
+        self.0.gathers.fetch_add(1, Ordering::Relaxed);
         self.0.hits.fetch_add(held.len() as u64, Ordering::Relaxed);
         self.0
             .misses
@@ -268,6 +302,7 @@ impl GatherRows for Gather {
     fn finish(self, out: &mut [u8]) -> Result<()> {
         let row = self.rows.row_bytes();
         if !self.job.asked.is_empty() {
+            let began = Instant::now();
             let mut left = self.job.left.lock().unwrap_or_else(PoisonError::into_inner);
             while *left > 0 {
                 left = self
@@ -276,6 +311,8 @@ impl GatherRows for Gather {
                     .wait(left)
                     .unwrap_or_else(PoisonError::into_inner);
             }
+            let waited = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.rows.0.waited_ns.fetch_add(waited, Ordering::Relaxed);
         }
         if out.len() != self.bytes {
             return Err(Error::Shape(format!(
