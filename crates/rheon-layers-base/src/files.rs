@@ -33,6 +33,21 @@ pub trait TermFile<B: Backend>: Term<B> {
     ) -> Result<Self::Record>;
 }
 
+/// A model whose terms are written to a term file, and read from one in place of its own.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't write or read its terms' file on backend `{B}`",
+    label = "saving and going on need `SavesTerms` for this model, its term kind and this backend"
+)]
+pub trait SavesTerms<B: Backend> {
+    /// The file of its terms, every one, for model `adapted` ([`encode`]).
+    fn write_terms(&self, adapted: &Adapted) -> Result<TensorFile>;
+
+    /// Takes the terms of `file` in place of its own, all or none, and with them an identity of its own; gives the model the file
+    /// names. Fails, changing nothing, unless they are for base model `base`, one for each of its own terms, frozen ones included,
+    /// each added where its own is and fitting as it.
+    fn read_terms(&mut self, file: &TensorFile, base: &Version) -> Result<Adapted>;
+}
+
 /// A record as a file holds it: its fields, by name, and its metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Written {
@@ -95,10 +110,7 @@ where
     let mut file = TensorFile::default();
     let meta = &mut file.metadata;
     meta.insert(KIND.into(), T::KIND.into());
-    for (keys, version) in [(BASE, &adapted.base), (TERMS, &adapted.terms)] {
-        meta.insert(keys[0].into(), version.name.clone());
-        meta.insert(keys[1].into(), version.revision.clone());
-    }
+    name_adapted(meta, adapted);
     for (key, (record, at)) in records {
         if key.segments()[0] == RESERVED {
             return Err(Error::InvalidConfig(format!(
@@ -133,27 +145,14 @@ pub fn decode<B: Backend, T: TermFile<B>>(
     file: &TensorFile,
     base: &Version,
 ) -> Result<(Adapted, TermRecords<T::Record>)> {
-    let meta = |key: &str| {
-        (file.metadata.get(key))
-            .ok_or_else(|| Error::InvalidConfig(format!("a term file without {key}")))
-    };
-    if meta(KIND)? != T::KIND {
+    let kind = meta(file, KIND)?;
+    if kind != T::KIND {
         return Err(Error::InvalidConfig(format!(
-            "a term file of {}, not {}",
-            meta(KIND)?,
+            "a term file of {kind}, not {}",
             T::KIND
         )));
     }
-    let version = |keys: [&str; 2]| {
-        Ok::<_, Error>(Version {
-            name: meta(keys[0])?.clone(),
-            revision: meta(keys[1])?.clone(),
-        })
-    };
-    let adapted = Adapted {
-        base: version(BASE)?,
-        terms: version(TERMS)?,
-    };
+    let adapted = adapted_of(file)?;
     if adapted.base != *base {
         return Err(Error::InvalidConfig(format!(
             "terms for {}, not {base}",
@@ -200,6 +199,33 @@ pub fn decode<B: Backend, T: TermFile<B>>(
         records.insert(key, (record, at));
     }
     Ok((adapted, records))
+}
+
+/// Names model `adapted` in a file's `metadata`, as [`adapted_of`] reads it.
+pub fn name_adapted(metadata: &mut BTreeMap<String, String>, adapted: &Adapted) {
+    for (keys, version) in [(BASE, &adapted.base), (TERMS, &adapted.terms)] {
+        metadata.insert(keys[0].into(), version.name.clone());
+        metadata.insert(keys[1].into(), version.revision.clone());
+    }
+}
+
+/// The model a file's metadata names, as a term file's terms make it.
+pub fn adapted_of(file: &TensorFile) -> Result<Adapted> {
+    let version = |keys: [&str; 2]| {
+        Ok::<_, Error>(Version {
+            name: meta(file, keys[0])?.clone(),
+            revision: meta(file, keys[1])?.clone(),
+        })
+    };
+    Ok(Adapted {
+        base: version(BASE)?,
+        terms: version(TERMS)?,
+    })
+}
+
+/// A file's metadata `key`.
+fn meta<'f>(file: &'f TensorFile, key: &str) -> Result<&'f String> {
+    (file.metadata.get(key)).ok_or_else(|| Error::InvalidConfig(format!("a file without {key}")))
 }
 
 /// A tensor's or metadata's name, as its record's address and its own field.

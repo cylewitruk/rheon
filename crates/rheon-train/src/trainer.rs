@@ -13,6 +13,10 @@ use rheon_layers_base::{AddGradient, CopyRows, load};
 
 use crate::{Example, Folds, Objective, Optimizer, Sums, add_partial};
 
+mod saving;
+
+pub use saving::{OWNER, STATE, TERMS};
+
 /// A model's trainer: its backend, queue and model, the records that train and what its optimizer keeps of each, its objective and
 /// optimizer, and how many updates it has published.
 ///

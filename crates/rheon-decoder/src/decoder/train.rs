@@ -7,16 +7,17 @@ use std::{
 };
 
 use rheon_core::{
-    Backend, DType, DeviceBuffer as _, Error, ParamKey, ParamUse, ProductKey, RecordArithmetic,
-    Result, TensorDesc,
+    Backend, DType, DeviceBuffer as _, Error, ParamKey, ParamUse, ProductKey, ReadBack,
+    RecordArithmetic, Result, TensorDesc, TensorFile,
     capability::{Stats, Trains},
     ir::{Back, Block, Bound, GradientUse, Stage, Training, ValueId, ValueKind, Wiring},
     lower::LowerCx,
     params::Lent,
 };
 use rheon_layers_base::{
-    AddGradient, Contribution, CopyRows, ExactTerm, Gather, LinearGrad, ProductGrads, SlotVisit,
-    TermBack, TermRecords, TermSlot, TokenStats, TokenStatsBack, within,
+    Adapted, AddGradient, Contribution, CopyRows, ExactTerm, Gather, LinearGrad, ProductGrads,
+    SavesTerms, SlotVisit, TermBack, TermFile, TermRecords, TermSlot, TokenStats, TokenStatsBack,
+    Version, decode, encode, within,
 };
 use rheon_layers_residual::{Residual, ResidualBack, Streams as _};
 use rheon_mixers::{Mixer, MixerBack, MixerSlots, StatesBack};
@@ -307,23 +308,14 @@ where
     }
 }
 
-/// The context a decoder's stages lower in.
-type Cx<'a, 'c, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
-
-impl<M: Model, B, E: ExpertPart<B, M::Quant>, T> Decoder<M, B, E, T>
+/// A decoder's terms, replaced and saved.
+impl<M: Model, B: Backend, E: ExpertPart<B, M::Quant>, T> Decoder<M, B, E, T>
 where
-    B: Residual<M::Shortcut>
-        + ResidualBack<M::Shortcut>
-        + TokenStatsBack
-        + CopyRows
-        + AddGradient
-        + LinearGrad,
     T: ExactTerm<B> + TermBack<B>,
-    M::Mixer: MixerBack<B, M::Quant> + MixerSlots<B, M::Quant>,
-    <M::Mixer as Mixer<B, M::Quant>>::State: StateBack<B>,
-    M::Feed: FeedBack<B, M::Quant> + FeedSlots<B, M::Quant>,
+    M::Mixer: MixerSlots<B, M::Quant>,
+    M::Feed: FeedSlots<B, M::Quant>,
     M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
-    M::Ends: EndsBack<B, M::Quant, T> + EndsSlots<B, M::Quant>,
+    M::Ends: EndsSlots<B, M::Quant>,
     M::Join: JoinSlots<B, M::Quant>,
 {
     /// Puts each of `records` in its product's slot, a slot of a term that it fits as. Fails, changing nothing, if the slots' visit
@@ -360,7 +352,72 @@ where
             visit,
         )
     }
+}
 
+impl<M: Model, B: ReadBack, E: ExpertPart<B, M::Quant>, T> SavesTerms<B> for Decoder<M, B, E, T>
+where
+    T: ExactTerm<B> + TermBack<B> + TermFile<B>,
+    M::Mixer: MixerSlots<B, M::Quant>,
+    M::Feed: FeedSlots<B, M::Quant>,
+    M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
+    M::Ends: EndsSlots<B, M::Quant>,
+    M::Join: JoinSlots<B, M::Quant>,
+{
+    fn write_terms(&self, adapted: &Adapted) -> Result<TensorFile> {
+        encode::<B, T>(&self.backend, adapted, self.term_records()?)
+    }
+
+    fn read_terms(&mut self, file: &TensorFile, base: &Version) -> Result<Adapted> {
+        let (adapted, read) = decode::<B, T>(&self.backend, file, base)?;
+        let own = self.term_records()?;
+        let names = |products: Vec<&ProductKey>| -> Vec<String> {
+            products.iter().map(ToString::to_string).collect()
+        };
+        let extra = names(read.keys().filter(|p| !own.contains_key(*p)).collect());
+        let missing = names(own.keys().filter(|p| !read.contains_key(*p)).collect());
+        if !extra.is_empty() || !missing.is_empty() {
+            return Err(Error::InvalidConfig(format!(
+                "terms at {extra:?}, which the model hasn't, and none at the model's {missing:?}"
+            )));
+        }
+        for (product, (_, at)) in &read {
+            let (_, own_at) = own[product];
+            if *at != own_at {
+                return Err(Error::InvalidConfig(format!(
+                    "the term at {product} added {at:?}, not {own_at:?} as the model's"
+                )));
+            }
+        }
+        let records = read
+            .into_iter()
+            .map(|(product, (record, _))| (product, record))
+            .collect();
+        self.replace_records(records)?;
+        // A model of its own: sequences of the one before are refused.
+        self.states = self.states.to_vec().into();
+        Ok(adapted)
+    }
+}
+
+/// The context a decoder's stages lower in.
+type Cx<'a, 'c, M, B> = LowerCx<'a, B, States<B, KeptOf<M, B>>>;
+
+impl<M: Model, B, E: ExpertPart<B, M::Quant>, T> Decoder<M, B, E, T>
+where
+    B: Residual<M::Shortcut>
+        + ResidualBack<M::Shortcut>
+        + TokenStatsBack
+        + CopyRows
+        + AddGradient
+        + LinearGrad,
+    T: ExactTerm<B> + TermBack<B>,
+    M::Mixer: MixerBack<B, M::Quant> + MixerSlots<B, M::Quant>,
+    <M::Mixer as Mixer<B, M::Quant>>::State: StateBack<B>,
+    M::Feed: FeedBack<B, M::Quant> + FeedSlots<B, M::Quant>,
+    M::Tokens: TokenSlots<B, M::Quant, StateOf<M, B>>,
+    M::Ends: EndsBack<B, M::Quant, T> + EndsSlots<B, M::Quant>,
+    M::Join: JoinSlots<B, M::Quant>,
+{
     /// The record of the term at `key`.
     fn record(&self, key: &ParamKey) -> Result<&T::Record> {
         let ParamKey::Term(product) = key;

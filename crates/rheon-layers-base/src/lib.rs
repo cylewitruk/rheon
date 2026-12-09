@@ -23,8 +23,8 @@ pub use choose::{
     kernel_counts, kernel_settings,
 };
 pub use files::{
-    Adapted, Fill, Gather, SlotVisit, TermFile, TermRecords, Version, Written, decode, encode,
-    within,
+    Adapted, Fill, Gather, SavesTerms, SlotVisit, TermFile, TermRecords, Version, Written,
+    adapted_of, decode, encode, name_adapted, within,
 };
 pub use load::Loader;
 pub use reads::{

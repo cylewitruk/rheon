@@ -1100,6 +1100,116 @@ measured), and one case bitwise, whose first moment is scaled before it is divid
 partials that cancel. Not checked yet: a model whose layer reads the step's rows
 another writes, through the decoder (piece 2 checks it at the mixer); that waits for a model whose layers share a step's rows.
 
+**Step 4, piece 4: saving and going on.** Its first user is piece 3's trainer, LoRA on the made-up Llama on the CPU, with one owner;
+several owners are simulated here and run end to end in step 8. Trainable base tensors come with their step.
+
+- **Staged folders, moved down.** The contiguous copy's way of publishing a folder (a lock held by one writer, the staging folder
+  named in it before it is made, an owner file with the writer's token, a folder left by a writer that died removed by the next, the
+  rename that refuses to replace, the parent synced, a guard that removes the staging folder on failure) moves to
+  `rheon-weights-safetensors` as `Staging`, as [training.md](../design/training.md#writing-base-weights) says it will, taking the lock
+  file it records in and its staging folders' prefix. The contiguous copy moves onto it with its lock, names and bytes unchanged, and
+  its tests unchanged: its destination's rename is still what commits it. A file replaced whole (`save`'s staged file, synced, renamed
+  over, the folder synced, and the error that says so when only that last sync failed) takes bytes as well as a `TensorFile`
+  (`replace`), so a manifest is written the same way.
+- **A run's folder.** `Run` (`rheon-train`) is a folder the caller names, made for a run's name and its base model's `Version`
+  (`Run::create`), and opened for that base (`Run::open`, refusing a run of another): a writer's lock (`.lock`), held while it is
+  open; a manifest (`manifest.json`), replaced whole, the one record of which version is current; and a folder per saved version and
+  owner, `g{generation}.{owner}`, the generation zero-padded to ten digits, each owner staging under a lock of its own
+  (`.{owner}.lock`) and a prefix of its own (`.{owner}.staging.`) whatever the generation, so no owner's record overwrites another's.
+  `Run::create` makes the run's folder whole, as `Staging` publishes one, with a manifest of generation zero, no owners and the run's
+  own random id: a run always has a manifest, and one that can't be read is refused, never taken as empty. Each owner's folder holds a
+  file naming the run's id and the owner, which proves it theirs. A generation is the save's own number, past every one the manifest
+  or a folder names, apart from the update count, so a run may save again without an update (one with nothing to learn moves the data
+  place, not the count). The manifest holds its format's version, the run's name and base, the generation, the count, and each owner's
+  folder with each file's name, size and sha256, as training.md's manifest rule asks, since a saved version is copied and shared;
+  reading refuses another format's version, and going on checks each file it reads against its size and sum. The sum is made as the
+  file is written: the copy's hashing writer (`Hashing`) moves down to `rheon-weights-safetensors`, which gains `sha2`, and wraps the
+  file before its header, so it covers header, padding and data; `save` and `replace` give the bytes written and their sum, and keep
+  the error that says only the folder's sync failed. Saving reads nothing back. Going on reads each file once into memory, checks that
+  buffer's length and sum, and parses the same buffer (`Safetensors::parse`), so the bytes checked are the bytes decoded. The copy's
+  own sums are unchanged. Updates and forwards never hash. Saving a version: each owner stages its folder, writes its files into it,
+  each synced, publishes it and reports it; once every owner has, the manifest is replaced, naming them all. Until that rename the
+  version before is current, after it this one.
+- **The manifest decides what is removed.** A folder is removed only as the manifest says: one of a generation past the manifest's is
+  of a save that never became current. A save that fails before the manifest's rename removes its own folders; one whose rename
+  happened or may have happened (its directory's sync failed, the process died) removes nothing. An owner, on opening the run, first
+  removes its staging folder a dead writer left, as `Staging` does, then its folders of generations past the manifest's whose file
+  proves them the run's and its own; any other folder is left as it is. In step 8, an owner on another host does the same only inside
+  a request of the routing rank's to save or to go on, before it takes it, never as a message of its own. That request carries the
+  run's attempt, its own number, which grows with every request of the run, and the manifest's generation, which may be older than one
+  the owner prepared (going on from generation 4 after 5 was prepared and never became current); an owner refuses a request of an
+  older attempt, or whose number isn't past the last it took, as every late message is, so a late request can't remove a version saved
+  after it. Versions the manifest no longer names stay: removing them is the caller's, outside the run.
+- **What a version holds,** for one owner: its terms (`terms.safetensors`), written by step 3's codec (`files::encode`) for model
+  `Adapted { base, terms }`, the run's base, and its name with the generation as the terms' revision; and the trainer's state
+  (`trainer.safetensors`): each trained record's optimizer state, by key, with the update count, the generation, the trained keys, the
+  optimizer's kind and settings, the same `Adapted`, and the caller's place in the data, a string the trainer gives back and doesn't
+  read. The trainer draws no random numbers yet; the first that does saves its generator's state here. The masters are the records
+  themselves, which are `f32` (`LowRank`), so a saved version holds them exactly; a record whose model type isn't `f32` keeps an `f32`
+  master, saved here, with the first such record.
+- **A model's terms, written and read.** `SavesTerms<B>` (`rheon-layers-base`, beside `TermFile`), the model's capability for its term
+  file: `write_terms(&self, &Adapted) -> TensorFile` (`term_records`, then `encode`) and `read_terms(&mut self, &TensorFile, base:
+  &Version) -> Adapted`, which decodes, then refuses, before anything changes, a file of another base, one whose products aren't
+  exactly the model's occupied slots, frozen terms included, a record added at another place (`AddAt`) than its slot's, and a record
+  of other sizes (`TermBack::fits_as`); then takes them all and a new identity, so a sequence of the model before is refused.
+  `Decoder` implements it from `term_records`, `decode` and `replace_records`; GLM-5's comes with its first run.
+- **An optimizer's state, written and read.** `SavesState<B>: Optimizer<B>` (`rheon-train`), a capability of its own that `save` and
+  `go_on` need, so an optimizer that never saves needs no codec: its kind (`KIND`), its settings as metadata, `write(backend, &State)
+  -> Vec<(field, TensorDesc, bytes)>`, read back, and `read(backend, params, fields) -> State`, checking each field's descriptor
+  against the record's tensors. `Adam`: its rate, betas and `eps` by their bits, and each tensor's `m` and `v`, `f32`, its element
+  count. Going on with other settings is refused, since its next step would differ; a schedule that changes them is a capability of
+  its own, saved with the run.
+- **Saving and going on.** `Trainer::save(&mut Run, data: &str)`, between updates: the trainer's own owner, its two files, then the
+  manifest; it gives the generation. `Trainer::go_on(&Run)` reads the current version whole and checks it before anything changes: the
+  manifest; the trainer's file, whose generation, count, name and base are the manifest's and whose `Adapted` is the terms file's, of
+  the trainer's optimizer kind and settings, of exactly the trainer's keys, with a state for every key when the count isn't zero
+  (every update steps each one) and none when it is; each state's fields against the model's records; then the terms (`read_terms`),
+  whose own checks run before it changes anything; then it takes the states and the count, and gives back the place in the data. A
+  refusal leaves the model, its identity, the states and the count as they were. Going on from the version before a failed update is
+  piece 3's recovery from a failed attempt.
+- **Checks,** on the CPU, the `plain_f32` Llama with piece 3's terms and fixture update: two updates, a save, two more; and a new
+  trainer of the base model with terms of the same products at their identity, gone on from that save, two more: records, moments and
+  count bitwise the first's, and the data place given back; a second save at the same count, after an update with nothing to learn,
+  gives back its own data place. The saved terms file, read as a serving model reads it (`decode`, `from_records`, `with_terms`),
+  gives the trained model's statistics bitwise. Saves that stop: after the terms file; with a second simulated owner failing after the
+  first published and synced its folder; with the writer gone just before the manifest's rename and just after it, and with the
+  directory's sync failing after it (each as the save's steps, driven by the test): the manifest names the version before or this one
+  as the rename did or didn't happen, going on from it is bitwise a run that saved there, a version the manifest names is never
+  removed, and the next open removes the rest, each owner its own; a staging folder and lock record a writer left behind are removed
+  by the next save, which succeeds; a first save that stops after an owner published, then a retry that succeeds, with a folder in the
+  run that isn't an owner's, which is kept; and, with owners simulated, a new attempt going on from generation 4 after an owner
+  prepared 5, then the old attempt's late request refused, and the run going on from 4 and saving again. Refused, each leaving the
+  model usable as it was, its states and count: another optimizer's state or settings, a missing state at a nonzero count, other keys,
+  a terms file of another base, products or `AddAt`, two files consistent with each other but of another generation than the
+  manifest's, moments of other sizes, a manifest naming a missing file, one of another size, or one with a data byte changed, its size
+  and header still valid, a manifest of another format's version, a run of another base. The base checkpoint's files are the same
+  bytes after training and saving. The contiguous copy's tests pass unchanged on `Staging`.
+
+**Step 4, piece 4 built:** as its design above says, but for the request numbers that fence an owner on another host, which come with
+step 8's requests, the first that carry them: on one host an owner cleans up only when the run is opened. `rheon-weights-safetensors`:
+`Staging`, `Published` and `Stage` (moved from the contiguous copy, whose files, names and tests are unchanged), `Hashing`, `FileSum`,
+`plain_name`, `replace`, `save` giving each file's length and sha256, and `save_new`, which never renames over a file, also one the
+file system takes for the same name; `rheon-layers-base`: `SavesTerms`, `adapted_of` and `name_adapted`; `rheon-decoder`: `SavesTerms`
+for `Decoder`; `rheon-train`: `SavesState` and `Adam`'s, `Run` with `Manifest`, `Owned`, `Owning` and `Receipt`, and `Trainer::files`,
+`save` and `go_on`. A commit takes only receipts of its run, its save attempt (a random id, new with each save and each opening) and
+its generation; a commit whose outcome it can't read back stops the run handle, reads included, until the run is opened again; each
+save first removes the folders of saves that never became current. Checks, on the CPU, on the `plain_f32` Llama with a `LowRank` term
+on each of its 21 products and its head: two updates, a save, two more, against a new trainer of terms at their identity gone on from
+the save and updated twice: every record, every moment and the count bitwise; a second save after an update with nothing to learn
+gives back its own data place; the saved terms file read as a serving model reads it gives the trained records and the update's loss
+bitwise; a save that stopped after its terms file, and one whose second simulated owner failed after the first published, leave the
+version before, gone on from bitwise as a run that saved there; going on from another optimizer's kind or settings, other keys, a
+missing state, moments of other sizes, a terms file of another base, products or place, and files of another generation than the
+manifest's, each refused for that reason, leaving the records, the count and the model's sequences as they were; the base checkpoint's
+bytes unchanged. And `rheon-train`'s run folder: a version current all at once; one writer at a time; a run of another base refused; a
+second owner's failure, and a writer gone before the manifest's rename, leaving the version before, the next open removing the rest;
+after the rename, kept; a manifest renamed whose folder then fails to sync is current and nothing is removed; a first save that
+stopped, then a retry, with folders not the run's kept; a staging folder a dead writer left, removed by the next save; a file with a
+data byte changed, of another size or missing, and a manifest of another format, unreadable, missing, or naming a folder or file not
+its own, refused; a retry on the same handle removing the failed save's folders; a receipt of an earlier attempt, also across opening
+the run again, refused; a commit whose manifest can be neither replaced nor read stopping the handle until reopened; an owner's file
+of a name that isn't plain, is the run's own, or is one already written, refused, also by case on a volume that ignores it.
+
 ## Not in this plan
 
 Each kept possible, and tried, as [what stays open](#what-stays-open) says: data parallelism; pipelines over hosts; gradients

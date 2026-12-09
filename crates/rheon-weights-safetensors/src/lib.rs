@@ -13,7 +13,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap, btree_map},
     ffi::{OsStr, OsString},
-    fmt,
+    fmt::{self, Write as _},
     fs::{self, File},
     io::{self, Read as _},
     marker::PhantomData,
@@ -27,13 +27,18 @@ use std::{
 pub use memmap2::Mmap;
 use rheon_core::{DType, Error, Result, TensorDesc, TensorFile, TensorSource, TensorView};
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize,
     de::{Error as _, MapAccess, Visitor, value::MapAccessDeserializer},
 };
 use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
 
 /// Header key holding free-form string metadata rather than a tensor.
 const METADATA_KEY: &str = "__metadata__";
+
+mod staging;
+
+pub use staging::{Published, Stage, Staging, nonce, parent_and_name, rename_new, write_synced};
 
 /// Index file naming the shard that holds each tensor.
 const INDEX_FILE: &str = "model.safetensors.index.json";
@@ -187,17 +192,27 @@ impl<S: AsRef<[u8]>> Safetensors<S> {
     }
 }
 
-/// Writes `file` at `path` whole or not at all: streamed into a file of its own beside it, synced, then renamed over it, so a write
-/// that fails or stops, or another save of the same path, leaves a whole file there. Its directory is synced last; if that fails,
-/// the new file is already in place, which the error says.
-pub fn save(path: &Path, file: &TensorFile) -> Result<()> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| Error::InvalidConfig(format!("{} names no file", path.display())))?;
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+/// Writes `file` at `path` whole or not at all, as [`replace`] does; gives its length and sha256.
+pub fn save(path: &Path, file: &TensorFile) -> Result<(u64, String)> {
+    saved(path, file, Placing::Over)
+}
+
+/// Writes `file` at `path` as [`save`] does, but refuses to replace anything there, whatever name the file system takes it for.
+pub fn save_new(path: &Path, file: &TensorFile) -> Result<(u64, String)> {
+    saved(path, file, Placing::New)
+}
+
+/// How a written file takes its place.
+#[derive(Clone, Copy, Debug)]
+enum Placing {
+    /// Renamed over what is there.
+    Over,
+    /// Renamed only where nothing is.
+    New,
+}
+
+/// Writes `file` at `path`, placed as `placing` says.
+fn saved(path: &Path, file: &TensorFile, placing: Placing) -> Result<(u64, String)> {
     // Laid out as `write` lays them: by descending element size, then name.
     let mut tensors: Vec<_> = file.tensors.iter().collect();
     tensors.sort_by_key(|(name, (desc, _))| (Reverse(desc.dtype.size_bytes()), name.as_str()));
@@ -209,34 +224,147 @@ pub fn save(path: &Path, file: &TensorFile) -> Result<()> {
             Laid::new(name.as_str(), desc, start..end)
         })
         .collect();
-    let (staging, out) = staged(dir, name)?;
-    let written = (|| {
-        let mut streaming = Streaming::new(io::BufWriter::new(out), &laid, &file.metadata, 8)?;
+    replaced(path, placing, |out| {
+        let mut streaming = Streaming::new(out, &laid, &file.metadata, 8)?;
         for (_, (_, bytes)) in &tensors {
             streaming.write(bytes)?;
         }
-        let out = streaming
-            .finish()?
-            .into_inner()
-            .map_err(io::IntoInnerError::into_error)?;
+        streaming.finish().map(drop)
+    })
+}
+
+/// Writes `bytes` at `path` whole or not at all: streamed into a file of its own beside it, synced, then renamed over it, so a
+/// write that fails or stops, or another of the same path, leaves a whole file there. Its directory is synced last; if that fails,
+/// the new file is already in place, which the error says. Gives its length and sha256.
+pub fn replace(path: &Path, bytes: &[u8]) -> Result<(u64, String)> {
+    replaced(path, Placing::Over, |out| {
+        Ok(io::Write::write_all(out, bytes)?)
+    })
+}
+
+/// Writes at `path` what `write` writes, as [`replace`] does, hashing it, placed as `placing` says.
+fn replaced(
+    path: &Path,
+    placing: Placing,
+    write: impl FnOnce(&mut Hashing<io::BufWriter<File>>) -> Result<()>,
+) -> Result<(u64, String)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::InvalidConfig(format!("{} names no file", path.display())))?;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (staging, out) = staged(dir, name)?;
+    let written = (|| {
+        let mut out = Hashing::new(io::BufWriter::new(out), true);
+        write(&mut out)?;
+        let len = out.len();
+        let (out, sum) = out.finish();
+        let out = out.into_inner().map_err(io::IntoInnerError::into_error)?;
         out.sync_all()?;
-        fs::rename(&staging, path)?;
-        Ok::<_, Error>(())
+        match placing {
+            Placing::Over => fs::rename(&staging, path)?,
+            Placing::New => rename_new(&staging, path)?,
+        }
+        Ok::<_, Error>((len, sum.expect("hashed")))
     })();
-    if let Err(error) = written {
-        let _ = fs::remove_file(&staging);
-        return Err(Error::Backend(format!(
-            "writing {}: {error}",
-            path.display()
-        )));
-    }
+    let written = match written {
+        Ok(written) => written,
+        Err(error) => {
+            let _ = fs::remove_file(&staging);
+            return Err(Error::Backend(format!(
+                "writing {}: {error}",
+                path.display()
+            )));
+        }
+    };
     let synced = File::open(dir).and_then(|dir| dir.sync_all());
     synced.map_err(|error| {
         Error::Backend(format!(
             "{} is written, but its directory isn't synced: {error}",
             path.display()
         ))
-    })
+    })?;
+    Ok(written)
+}
+
+/// A file a manifest names: its path within its folder, with `/` between its parts, its length, and its whole-file checksum if
+/// written with one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileSum {
+    /// Its path within the folder.
+    pub name: String,
+    /// Its length in bytes.
+    pub len: u64,
+    /// The sha256 of the whole file, if written with checksums.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+/// A writer that counts what it writes, and hashes it if told to.
+#[derive(Debug)]
+pub struct Hashing<W> {
+    out: W,
+    len: u64,
+    hash: Option<Sha256>,
+}
+
+impl<W> Hashing<W> {
+    /// A writer to `out`, hashing if `hashing`.
+    pub fn new(out: W, hashing: bool) -> Self {
+        Self {
+            out,
+            len: 0,
+            hash: hashing.then(Sha256::new),
+        }
+    }
+
+    /// The bytes written so far.
+    pub const fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether none are.
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The writer, and the sha256 of what was written, if hashing.
+    pub fn finish(self) -> (W, Option<String>) {
+        (self.out, self.hash.map(|hash| hex(&hash.finalize())))
+    }
+}
+
+impl<W: io::Write> io::Write for Hashing<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.out.write(bytes)?;
+        self.len += n as u64;
+        if let Some(hash) = &mut self.hash {
+            hash.update(&bytes[..n]);
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// The sha256 of `bytes`, as lowercase hex.
+pub fn sha256(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// `bytes` as lowercase hex.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .fold(String::with_capacity(2 * bytes.len()), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 /// Saves of this process so far, so that each stages its own file.
@@ -1064,15 +1192,19 @@ fn read_index(path: &Path) -> Result<BTreeMap<String, String>> {
         .map_err(|e| in_file(path, e))?;
     let files = index.0.weight_map.0;
     for file in files.values() {
-        let mut parts = Path::new(file).components();
-        let plain = matches!(parts.next(), Some(Component::Normal(name)) if name == file.as_str());
-        if !plain || parts.next().is_some() {
+        if !plain_name(file) {
             return Err(Error::InvalidConfig(format!(
                 "{INDEX_FILE}: {file} isn't a plain file name"
             )));
         }
     }
     Ok(files)
+}
+
+/// Whether `name` is a plain file name: one path component of its own, so it can't reach outside its folder.
+pub fn plain_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(Component::Normal(own)) if own == name) && parts.next().is_none()
 }
 
 fn parse_dtype(name: &str) -> Option<DType> {

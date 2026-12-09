@@ -26,6 +26,7 @@ rheon-states.workspace = true
 rheon-train.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
+tempfile = "3.27"
 
 [lints]
 workspace = true

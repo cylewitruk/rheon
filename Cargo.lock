@@ -1835,6 +1835,7 @@ dependencies = [
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2277,6 +2278,10 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-layers-base",
+ "rheon-weights-safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2309,10 +2314,12 @@ dependencies = [
 name = "rheon-weights-safetensors"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "memmap2",
  "rheon-core",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
