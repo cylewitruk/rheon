@@ -479,6 +479,8 @@ pub enum Family {
     SplitSum,
     /// Dense products of one row.
     Vector,
+    /// rheon's dense forward products of tiles of rows that share each read of the matrix, each row with `Vector`'s arithmetic.
+    Rows,
     /// rheon's embeddings and sums.
     Elementwise,
     /// rheon's norms, after MLX's.
@@ -520,7 +522,7 @@ impl Family {
     /// MLX's headers.
     const fn roots(self) -> &'static [&'static str] {
         match self {
-            Self::Vector | Self::Exchanged => &["gemv.h"],
+            Self::Vector | Self::Exchanged | Self::Rows => &["gemv.h"],
             Self::Elementwise
             | Self::Norm
             | Self::Ffn
@@ -585,6 +587,8 @@ impl Family {
             Self::Attn => own!("attn"),
             Self::Attend => own!("attend"),
             Self::Picked => include_str!("../kernels/picked.metal"),
+            // After gemv.h, whose helpers it uses, and without the prelude, whose types MLX's headers define too.
+            Self::Rows => include_str!("../kernels/rows.metal"),
             Self::Quantized
             | Self::SplitSum
             | Self::Vector
@@ -602,6 +606,7 @@ impl Family {
             | Self::Fused
             | Self::SplitSum
             | Self::Vector
+            | Self::Rows
             | Self::Exchanged
             | Self::Norm
             | Self::Moe

@@ -57,6 +57,25 @@ before). Sampled replies don't check guesses, but every decode step still runs t
 it, which a quick check put at 18% on one host and 15% on two; leaving the layer out of those steps means keeping its own state
 whole (its cache and the row waiting for its next token), so it waits for a measurement of where those steps' time goes.
 
+With `bf16` read from disk on one host, the layer that guesses gains at both host classes' tunings, ms a token after the first
+eight rounds, four runs an arm: 31.4 to 32.3 against 38.7 to 39.3 on the 64 GB host (38 GiB), 53.8 to 54.6 against 67.8 to 68.2 on the
+48 GB one (24 GiB, copies on two disks); the 33-token prompt, 512 tokens.
+
+The n-gram tables' rows, read with the file cache bypassed and kept in rheon's own cache (512 MiB a table), cost little. On the 48 GB
+host, its file cache purged before each of three runs, whole runs counted: the 33-token prompt and 512 tokens asked for 9,176 rows in
+273 gathers, 16% already in memory, and gathers waited 9 to 48 ms for reads in all, against about 28 s; the 2,266-token prompt (after a
+one-token warm-up) and 32 tokens asked for 33,848 rows and waited 0.46 s, against 20.2 s for the timed prompt alone. A table
+holds far more rows than were asked, so none was dropped: every row read was the first ask for it, and a different keeping rule
+wouldn't change these reads. Reading a prompt's rows sooner could hide at most the time gathers waited.
+
+Where decode's time goes there, from every command buffer's GPU times (`host.gpu_times`), guessing on, over a window of 400 tokens'
+time (400 × the ms a token) ending at the last buffer's end: 53.4 ms a token, 25.4 of them inside the engine's command buffers (1,505
+launches in 23 buffers) and 28.0 outside them. Of that 28.0, 24.7 came before buffers that had to wait, when the host reached them, for
+something not done yet (experts still being read, the store's waits), and 3.3 before buffers that didn't. A buffer started about 30
+µs after it was committed. With guessing off: 68.3 ms, 37.0 inside buffers, 25.5 before buffers that waited, 5.8 before others.
+The GPU time of a command buffer of 32 × 32 `gemv`s of one row, over their count, on that host (the ignored test `launch_cost`): 3.4
+to 7.4 µs a launch when each reads the one before (10 to 1,000 launches), 0.2 to 0.4 when none does (10 to 1,000).
+
 Sampled by the checkpoint's settings on one host, 4 bits held, 160 tokens: 23.9 to 25.6 ms a token choosing on the device, against
 28.5 to 29.2 with the host choosing and 37.3 to 42.5 with the host sorting the whole row as before; the same ids
 ([plan 29](plans/29-text.md#where-it-stands)).
@@ -77,7 +96,8 @@ Sampled by the checkpoint's settings on one host, 4 bits held, 160 tokens: 23.9 
 | [Paletted scales and biases](plans/34-paletted-scales.md) | Steps 1–4 built: command-buffer times for diagnostics, the `Paletted` affine layout (the CPU's and Metal's fused kernels read it, bitwise equal to the quantized matrix on every real expert of GLM-5.3, on both hosts), paletted copies (`migrate.encoding = "paletted"`), slots sized by the records a rank holds, `store.slots`. Measured on two hosts: decode 12.8% faster (95.4 to 83.4 ms a token), prompts 6.9% faster, the same tokens; over 24 other prompts 12.6% and 8.6%, the same tokens. The GLM-5 preset migrates to paletted copies. Steps 7–9 built: palettes in every product, on the CPU, Metal and CUDA (whose tests wait for a GPU), decoded before products that don't read them in place (fused products and embeddings do), [timed](plans/34-paletted-scales.md#measured-decoding-before-the-product); plain products cost what they did. Qwen4's real checkpoint reads a paletted copy with the same tokens; its records grow 5.6%, so it runs 3.5% slower than a plain copy ([step 10](plans/34-paletted-scales.md#measured-qwen4s-real-checkpoint)) |
 | [DeepSeek-V4.1](plans/37-deepseek-v41.md) | Steps 1 to 3 built: FP8 and FP4 weights with block scales (`rheon-quant-fp`), rounding in blocks, raw tensors read from disk; rotation options and YaRN, attention over several sources, gated pooling and picking the best blocks, the arithmetic values of residuals, experts and the head, n-gram `fill` and `stop`, and tables with scales; on the CPU against the authors' code. The decoder's parts use several states and pass values of the step, and its hyper-connections carry `pre` past token parts and to the head. Next: the model on the CPU (step 4) |
 | [Backward passes](plans/35-backward.md) | Step 1 built: backward plans derived from forward ones, expert parallelism's fragment, and the `Stats`, `Trains` and `TrainsPass` capabilities. Step 2 built: the CPU's backward of products, norms, elementwise functions, feed-forward layers, rotations, attention's reads, plain residuals, token statistics and the head's statistics in blocks, against autograd and numerical gradients. Step 3 built: terms on products, feed-forward layers, a composed model's parts and GLM-5's, and term files, LoRA on the CPU against PEFT's forward and on Metal and CUDA against the CPU. Step 4 started: terms' backward, LoRA's on the CPU against autograd and numerical gradients; the parts' backwards with their terms (attention, the gated feed, the head in blocks) on the CPU against autograd and numerical gradients; the trainer (`rheon-train`): LoRA on a made-up Llama on the CPU, one sequence at a time, its gradients and an Adam update against its authors' code in `torch`; saving and going on, bitwise a run that never stopped, under a run's manifest; stacked `A`s and `x · Aᵀ` kept for the backward, bitwise the terms one by one, an update 1.9% faster on the CPU ([where it stands](plans/35-backward.md#where-it-stands)) |
-| Planned | [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [agent benchmarks](plans/31-agent-benchmarks.md); [loaded picks first](plans/33-loaded-picks-first.md), an experiment after paletted scales |
+| [Shared reads](plans/38-shared-reads.md) | Built and measured: dense forward products of three rows or more read each weight once for up to 8 rows, `gemv`'s bytes; Qwen4 `bf16` prompts 9 to 25% faster (16% on the 48 GB host with the final build), decode within 1% on the 48 GB host and two hosts ([measured](plans/38-shared-reads.md#measured)) |
+| Planned | [escaped experts](plans/39-escaped-experts.md) (`bf16` experts with escaped exponents, about 72% of their bytes, read in place; meant to change no byte), from a prototype's measurements; [Qwen3.8-Flash-Next](plans/26-qwen38.md); [every affine width](plans/27-affine-widths.md) (3, 5 and 6 bits); [agent benchmarks](plans/31-agent-benchmarks.md); [loaded picks first](plans/33-loaded-picks-first.md), an experiment after paletted scales |
 
 ## Waiting for decisions
 

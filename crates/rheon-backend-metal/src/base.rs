@@ -515,10 +515,8 @@ pub unsafe fn by_outputs(
         cols: size.inputs,
         scalar,
     };
-    let chosen = shape.launch(Family::Vector, false, size);
-    let arguments = vector_arguments(matrix, x, out, size, size.inputs)?;
-    // SAFETY: as for this function. Unused arguments are as for `dense_product`.
-    unsafe { launch(backend, batch, &chosen, arguments) }
+    // SAFETY: as for this function.
+    unsafe { forward_rows(backend, batch, &shape, [matrix, x, out], size, size.inputs) }
 }
 
 /// A product as [`by_inputs`] has it, of an unquantized matrix, and an ordinary one of any other.
@@ -596,6 +594,11 @@ unsafe fn dense_product(
     let Shape { rows, cols, scalar } = matrix.shape;
     check_dense(scalar, dtype)?;
     size.check_offsets(rows, cols.checked_mul(8))?;
+    if !transposed {
+        let views = [matrix.weight.clone(), x, out];
+        // SAFETY: as for this function.
+        return unsafe { forward_rows(backend, batch, &matrix.shape, views, size, cols) };
+    }
     let chosen = matrix.shape.launch(Family::Vector, transposed, size);
     let arguments = vector_arguments(matrix.weight.clone(), x, out, size, cols)?;
     // SAFETY: the matrix holds `rows × cols` values, `x` and `out` hold the rows of `size`, which fits the matrix, the kernel
@@ -1093,9 +1096,9 @@ impl Shape {
             outputs,
             together,
         } = size;
-        // Outputs that a thread has, or one if there are fewer.
-        let tile = if outputs < 4 { 1 } else { 4 };
         let (template, blocks, per_group) = if transposed {
+            // Outputs that a thread has, or one if there are fewer.
+            let tile = if outputs < 4 { 1 } else { 4 };
             let (sm, sn) = if inputs >= 8192 && together >= 2048 {
                 (4, 8)
             } else {
@@ -1108,14 +1111,8 @@ impl Shape {
             };
             ("gemv_t", [1, bn, sm, sn, 4, tile], bn * sn * tile)
         } else {
-            let [bm, bn, sm, sn] = if inputs <= 64 {
-                [1, 1, 8, 4]
-            } else if inputs >= together.saturating_mul(16) {
-                [1, 8, 1, 32]
-            } else {
-                [if together >= 4096 { 8 } else { 4 }, 1, 1, 32]
-            };
-            ("gemv", [bm, bn, sm, sn, tile, 4], bm * sm * tile)
+            let (blocks, per_group) = forward_blocks(size);
+            ("gemv", blocks, per_group)
         };
         let [bm, bn, ..] = blocks;
         let mut arguments = vec![self.scalar.to_string()];
@@ -1128,6 +1125,82 @@ impl Shape {
             group: [32, bn, bm],
         }
     }
+}
+
+/// `gemv`'s blocks for one row of a forward product of `size` (`[bm, bn, sm, sn, tm, tn]`), and the outputs a threadgroup has: the
+/// logical product's width decides how terms are grouped, the matrix's own outputs how many a thread has.
+fn forward_blocks(size: Size) -> ([usize; 6], usize) {
+    let tile = if size.outputs < 4 { 1 } else { 4 };
+    let [bm, bn, sm, sn] = if size.inputs <= 64 {
+        [1, 1, 8, 4]
+    } else if size.inputs >= size.together.saturating_mul(16) {
+        [1, 8, 1, 32]
+    } else {
+        [if size.together >= 4096 { 8 } else { 4 }, 1, 1, 32]
+    };
+    ([bm, bn, sm, sn, tile, 4], bm * sm * tile)
+}
+
+/// Rows that share each read of a matrix in [`forward_rows`]: the fastest measured.
+const TILE: usize = 8;
+
+/// Fewer rows than this run `gemv` with a batch of each row, whose extra threadgroups were as fast or faster at one and two rows.
+const SHARED_FROM: usize = 3;
+
+/// The function constant of `gemv_rows` that says its last tile has fewer rows than the others.
+const ROWS_PARTIAL: usize = 360;
+
+impl Shape {
+    /// `gemv_rows` for `tiles` tiles of `rows` rows each, of a forward product of `size`.
+    fn rows_launch(&self, size: Size, rows: usize, tiles: usize) -> Launch {
+        let (blocks, per_group) = forward_blocks(size);
+        let [bm, bn, ..] = blocks;
+        let mut arguments = vec![self.scalar.to_string()];
+        arguments.extend(blocks.map(|block| block.to_string()));
+        arguments.push(rows.to_string());
+        let partial = !size.rows.is_multiple_of(rows);
+        Launch {
+            kernel: Kernel::new(Family::Rows, "gemv_rows", &arguments)
+                .with_constants(&[(ROWS_PARTIAL, partial)]),
+            grid: Grid::Groups([size.outputs.div_ceil(per_group), 1, tiles]),
+            group: [32, bn, bm],
+        }
+    }
+}
+
+/// Records the forward product of the rows of `x` with `matrix`, stored by outputs `ld` values apart, into `out`, in one launch: from
+/// [`SHARED_FROM`] rows, tiles of up to [`TILE`] rows that share each read of the matrix; below, `gemv` with a batch of each row. Each row
+/// gets the bytes `gemv` gives one row of `size`.
+///
+/// # Safety
+///
+/// As for [`launch`]: `matrix` holds the matrix, and `x` and `out` the rows of `size`, which fits it.
+unsafe fn forward_rows(
+    backend: &Backend,
+    batch: &mut Batch,
+    shape: &Shape,
+    [matrix, x, out]: [View; 3],
+    size: Size,
+    ld: usize,
+) -> Result<()> {
+    if size.rows < SHARED_FROM {
+        let arguments = vector_arguments(matrix, x, out, size, ld)?;
+        // SAFETY: as for this function.
+        return unsafe {
+            launch(
+                backend,
+                batch,
+                &shape.launch(Family::Vector, false, size),
+                arguments,
+            )
+        };
+    }
+    let tile = size.rows.min(TILE);
+    let arguments =
+        vector_arguments(matrix, x, out, size, ld)?.constant(7, constant(size.rows)?.to_ne_bytes());
+    let chosen = shape.rows_launch(size, tile, size.rows.div_ceil(tile));
+    // SAFETY: as for this function: the last tile reads and writes only the rows there are.
+    unsafe { launch(backend, batch, &chosen, arguments) }
 }
 
 /// A layout of matrices this backend reads from a record.
@@ -1560,15 +1633,17 @@ impl RmsNormOnce for Backend {
 mod tests {
     use std::assert_matches;
 
-    use rheon_core::{Backend as _, Completion as _, Dense, Queue as _, WeightArithmetic::Stored};
+    use rheon_core::{
+        Backend as _, Batch as _, Completion as _, Dense, Queue as _, WeightArithmetic::Stored,
+    };
     use rheon_layers_base::{Add as _, Embedding, Linear, NormParams, RmsNorm as _};
     use rheon_queue::worker::HostCheck as _;
 
     use crate::buffer;
 
     use super::{
-        Backend, Batch, DType, DenseMatrix, Error, Family, Grid, Kind, Result, Scalar, Shape, Size,
-        Step, TensorDesc, TensorView, Unquantized, Use, dense_product, norm,
+        Backend, Batch, Buffer, DType, DenseMatrix, Error, Family, Grid, Kind, Result, Scalar,
+        Shape, Size, Step, TensorDesc, TensorView, Unquantized, Use, View, dense_product, norm,
     };
 
     fn shape([rows, cols]: [usize; 2]) -> Shape {
@@ -1828,6 +1903,453 @@ mod tests {
         ids.overwrite(&[2, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         queue.commit(batch).wait_host().unwrap();
         assert_eq!(out.to_bytes(), [&values[12..], &values[4..8]].concat());
+    }
+
+    /// Values of `dtype`, about 1, from a fixed sequence.
+    fn values(dtype: DType, count: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        (0..count)
+            .flat_map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                #[expect(clippy::cast_precision_loss, reason = "a value about 1")]
+                let v = ((state >> 40) as f32 / (1 << 23) as f32) * 2.0 - 1.0;
+                match dtype {
+                    DType::F32 => v.to_le_bytes().to_vec(),
+                    _ => half::bf16::from_f32(v).to_le_bytes().to_vec(),
+                }
+            })
+            .collect()
+    }
+
+    /// `out`'s bytes after `record` writes it, from a buffer filled with `poison`.
+    fn written(
+        backend: &Backend,
+        mut out: Buffer,
+        poison: u8,
+        record: impl FnOnce(&mut Batch, View) -> Result<()>,
+    ) -> Vec<u8> {
+        out.overwrite(&vec![poison; out.to_bytes().len()]).unwrap();
+        let queue = backend.new_queue().unwrap();
+        let mut batch = queue.batch();
+        record(&mut batch, super::view(&out)).unwrap();
+        queue.commit(batch).wait_host().unwrap();
+        out.to_bytes()
+    }
+
+    /// The forward product of `x`'s rows with `matrix` (its bytes, `[outputs, inputs]` of `dtype`, a part of a stack `together` wide)
+    /// by `gemv` with a batch of each row, and by each path that now runs `gemv_rows`: `forward_rows` itself, experts' gathered
+    /// products where the matrix is whole, and the residual's projection by outputs. Each output is first filled with a byte of its
+    /// own. Fails unless all are equal.
+    fn same_as_gemv(
+        backend: &Backend,
+        dtype: DType,
+        matrix: &[u8],
+        [outputs, inputs, together]: [usize; 3],
+        x: &Buffer,
+        rows: usize,
+    ) {
+        let scalar = Scalar::new(dtype).unwrap();
+        let mut weights = buffer(backend, dtype, [outputs, inputs]);
+        weights.overwrite(matrix).unwrap();
+        let shape = Shape {
+            rows: outputs,
+            cols: inputs,
+            scalar,
+        };
+        let size = Size {
+            rows,
+            inputs,
+            outputs,
+            together,
+        };
+        let out = || buffer(backend, dtype, [rows, outputs]);
+        let views = |out: View| [super::view(&weights), super::view(x), out];
+        let want = written(backend, out(), 0xa5, |batch, out| {
+            let [matrix, x, out] = views(out);
+            let arguments = super::vector_arguments(matrix, x, out, size, inputs)?;
+            let chosen = shape.launch(Family::Vector, false, size);
+            // SAFETY: the buffers hold the matrix and the rows of `size`, which fits it.
+            unsafe { super::launch(backend, batch, &chosen, arguments) }
+        });
+        let named = format!("{dtype:?} {outputs}x{inputs} of {together}, {rows} rows");
+        let shared = written(backend, out(), 0x5a, |batch, out| {
+            // SAFETY: the buffers hold the matrix and the rows of `size`, which fits it.
+            unsafe { super::forward_rows(backend, batch, &shape, views(out), size, inputs) }
+        });
+        assert_eq!(want, shared, "forward_rows, {named}");
+        #[cfg(feature = "residual")]
+        {
+            let projected = written(backend, out(), 0x3c, |batch, out| {
+                // SAFETY: the buffers hold the matrix and the rows of `size`, which fits it.
+                unsafe { super::by_outputs(backend, batch, scalar, views(out), size) }
+            });
+            assert_eq!(want, projected, "by outputs, {named}");
+        }
+        #[cfg(feature = "moe")]
+        if together == outputs {
+            let view = TensorView::new(TensorDesc::new(dtype, [outputs, inputs]), matrix).unwrap();
+            let held = Linear::<Dense>::matrix(backend, &DenseMatrix::new(view).unwrap()).unwrap();
+            let picked: Vec<usize> = (0..rows).collect();
+            let gathered = written(backend, out(), 0xc3, |batch, out| {
+                // SAFETY: the buffers hold the matrix and the rows of `size`, which fits it.
+                unsafe {
+                    super::gathered(
+                        backend,
+                        batch,
+                        dtype,
+                        Stored,
+                        &[(&held, rows)],
+                        (&super::view(x), &picked),
+                        &out,
+                        [inputs, outputs],
+                    )
+                }
+            });
+            assert_eq!(want, gathered, "gathered, {named}");
+        }
+    }
+
+    /// `gemv_rows` against `gemv` for every template `Shape::launch` picks for a forward product, with full input blocks and tails, both
+    /// types Metal's products take, tiles whole and partial, one output, and slices of stacks (`together` above the outputs).
+    #[test]
+    fn shared_reads_give_gemvs_bytes() {
+        let backend = Backend::new().unwrap();
+        // [outputs, inputs, together], and the template each picks.
+        let cases = [
+            ([40, 64, 40], "1, 1, 8, 4, 4, 4"),
+            ([40, 63, 40], "1, 1, 8, 4, 4, 4"),
+            ([3, 48, 3], "1, 1, 8, 4, 1, 4"),
+            ([20, 330, 20], "1, 8, 1, 32, 4, 4"),
+            ([5, 1025, 5], "1, 8, 1, 32, 4, 4"),
+            ([3, 100, 3], "1, 8, 1, 32, 1, 4"),
+            ([1, 128, 1], "1, 8, 1, 32, 1, 4"),
+            ([40, 65, 40], "4, 1, 1, 32, 4, 4"),
+            ([37, 200, 37], "4, 1, 1, 32, 4, 4"),
+            ([20, 320, 40], "4, 1, 1, 32, 4, 4"),
+            ([3, 320, 40], "4, 1, 1, 32, 1, 4"),
+            ([4100, 129, 4100], "8, 1, 1, 32, 4, 4"),
+            ([3, 129, 4100], "8, 1, 1, 32, 1, 4"),
+        ];
+        for dtype in [DType::F32, DType::BF16] {
+            let scalar = Scalar::new(dtype).unwrap();
+            for ([outputs, inputs, together], template) in cases {
+                let matrix = values(dtype, outputs * inputs, 7);
+                for rows in (1..=17).chain([24, 33]) {
+                    let size = Size {
+                        rows,
+                        inputs,
+                        outputs,
+                        together,
+                    };
+                    let shape = Shape {
+                        rows: outputs,
+                        cols: inputs,
+                        scalar,
+                    };
+                    let launch = shape.launch(Family::Vector, false, size);
+                    assert!(launch.kernel.to_string().contains(template), "{launch:?}");
+                    let mut x = buffer(&backend, dtype, [rows, inputs]);
+                    x.overwrite(&values(dtype, rows * inputs, 11 + rows as u64))
+                        .unwrap();
+                    same_as_gemv(
+                        &backend,
+                        dtype,
+                        &matrix,
+                        [outputs, inputs, together],
+                        &x,
+                        rows,
+                    );
+                }
+            }
+        }
+    }
+
+    /// A timed command buffer counts its steps: launches on whole buffers each take one; launches on parts of a buffer take one
+    /// together, and one more after a barrier; a copy between launches takes one, and so starts the next launches' step.
+    #[test]
+    fn steps_count_launches_that_wait() {
+        /// A launch from a row to a row: whole buffers, or the parts of `outs` at these rows (`None` reads the whole first row).
+        enum Op {
+            Whole(usize),
+            Parts(Option<usize>, usize),
+            Copy,
+        }
+        let backend = Backend::new().unwrap();
+        let queue = backend.new_timed_queue().unwrap();
+        let dtype = DType::F32;
+        let n = 8;
+        let mut weights = buffer(&backend, dtype, [n, n]);
+        weights.overwrite(&values(dtype, n * n, 3)).unwrap();
+        let shape = Shape {
+            rows: n,
+            cols: n,
+            scalar: Scalar::new(dtype).unwrap(),
+        };
+        let size = Size {
+            rows: 1,
+            inputs: n,
+            outputs: n,
+            together: n,
+        };
+        let mut rows = [0, 1].map(|_| buffer(&backend, dtype, [1, n]));
+        let outs = buffer(&backend, dtype, [3, n]);
+        let cases = [
+            (vec![Op::Whole(0), Op::Whole(1), Op::Whole(0)], 3),
+            (
+                vec![Op::Parts(None, 0), Op::Parts(None, 1), Op::Parts(None, 2)],
+                1,
+            ),
+            (vec![Op::Parts(None, 0), Op::Parts(Some(0), 1)], 2),
+            (vec![Op::Parts(None, 0), Op::Copy, Op::Parts(None, 1)], 3),
+        ];
+        for (ops, steps) in cases {
+            let mut batch = queue.batch();
+            for op in &ops {
+                let (x, out) = match *op {
+                    Op::Whole(at) => (super::view(&rows[at]), super::view(&rows[1 - at])),
+                    Op::Parts(from, to) => {
+                        let part = |row| super::view(&outs).part(dtype, row * n, n);
+                        (from.map_or_else(|| super::view(&rows[0]), part), part(to))
+                    }
+                    Op::Copy => {
+                        let [from, to] = &mut rows;
+                        batch.copy(from, to).unwrap();
+                        continue;
+                    }
+                };
+                let arguments =
+                    super::vector_arguments(super::view(&weights), x, out, size, n).unwrap();
+                let chosen = shape.launch(Family::Vector, false, size);
+                // SAFETY: the buffers hold the matrix and a row of `size`, and `outs` a row for each launch.
+                unsafe { super::launch(&backend, &mut batch, &chosen, arguments).unwrap() };
+            }
+            let id = batch.id();
+            queue.commit(batch).wait_host().unwrap();
+            let ran = queue.take_times(id);
+            let counted: usize = ran.iter().map(|ran| ran.steps).sum();
+            assert_eq!(counted, steps, "{} operations", ops.len());
+        }
+    }
+
+    /// The GPU time of a command buffer of 1 to 1,000 launches of `gemv` of one row with a 32 × 32 matrix, over their count: each
+    /// launch reading the one before it (a barrier between) or all reading the same row (none); and the time from committing the buffer
+    /// until the host sees it done. Medians of 30 rounds after 5.
+    #[test]
+    #[ignore = "a measurement, in release"]
+    fn launch_cost() {
+        let backend = Backend::new().unwrap();
+        let queue = backend.new_timed_queue().unwrap();
+        let dtype = DType::BF16;
+        let n = 32;
+        let mut weights = buffer(&backend, dtype, [n, n]);
+        weights.overwrite(&values(dtype, n * n, 3)).unwrap();
+        let shape = Shape {
+            rows: n,
+            cols: n,
+            scalar: Scalar::new(dtype).unwrap(),
+        };
+        let size = Size {
+            rows: 1,
+            inputs: n,
+            outputs: n,
+            together: n,
+        };
+        let mut rows = [0, 1].map(|_| buffer(&backend, dtype, [1, n]));
+        for row in &mut rows {
+            row.overwrite(&values(dtype, n, 5)).unwrap();
+        }
+        let outs = buffer(&backend, dtype, [1000, n]);
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        for chained in [true, false] {
+            for launches in [1, 10, 100, 1000] {
+                let (mut gpu, mut wall) = (Vec::new(), Vec::new());
+                for round in 0..35 {
+                    let mut batch = queue.batch();
+                    for at in 0..launches {
+                        let (x, out) = if chained {
+                            (super::view(&rows[at % 2]), super::view(&rows[1 - at % 2]))
+                        } else {
+                            let out = super::view(&outs).part(dtype, at * n, n);
+                            (super::view(&rows[0]), out)
+                        };
+                        let arguments =
+                            super::vector_arguments(super::view(&weights), x, out, size, n)
+                                .unwrap();
+                        let chosen = shape.launch(Family::Vector, false, size);
+                        // SAFETY: the buffers hold the matrix and a row of `size`, and `outs` a row for each launch.
+                        unsafe { super::launch(&backend, &mut batch, &chosen, arguments).unwrap() };
+                    }
+                    let id = batch.id();
+                    let began = std::time::Instant::now();
+                    queue.commit(batch).wait_host().unwrap();
+                    let took = began.elapsed().as_secs_f64() * 1e6;
+                    let ran = queue.take_times(id);
+                    if round >= 5 {
+                        let times: Vec<_> =
+                            ran.iter().map(|ran| ran.gpu.expect("GPU times")).collect();
+                        assert!(!times.is_empty(), "no command buffer timed");
+                        gpu.push(
+                            times
+                                .iter()
+                                .map(|[start, end]| (end - start) * 1e6)
+                                .sum::<f64>(),
+                        );
+                        wall.push(took);
+                    }
+                }
+                let [gpu, wall] = [gpu, wall].map(median);
+                println!(
+                    "{}, {launches} launches: GPU {gpu:.1} µs ({:.2} a launch), commit to done {wall:.1} µs",
+                    if chained { "chained" } else { "independent" },
+                    gpu / f64::from(u32::try_from(launches).unwrap())
+                );
+            }
+        }
+    }
+
+    /// Time a launch of `gemv` with a batch of each row against `gemv_rows`, for the shapes decoding runs most, which sets
+    /// [`SHARED_FROM`]: from committing a batch of 200 launches of one matrix (20 of the largest) until it has run, the two kernels'
+    /// batches alternating, medians of 40 rounds after 10.
+    #[test]
+    #[ignore = "a measurement, in release"]
+    fn shared_reads_time_like_gemv_for_few_rows() {
+        let backend = Backend::new().unwrap();
+        let queue = backend.new_queue().unwrap();
+        let dtype = DType::BF16;
+        let scalar = Scalar::new(dtype).unwrap();
+        for [outputs, inputs] in [
+            [512, 2048],
+            [2048, 512],
+            [2048, 2048],
+            [4096, 2048],
+            [2048, 4096],
+            [151_936, 2048],
+        ] {
+            let mut weights = buffer(&backend, dtype, [outputs, inputs]);
+            weights
+                .overwrite(&values(dtype, outputs * inputs, 3))
+                .unwrap();
+            let shape = Shape {
+                rows: outputs,
+                cols: inputs,
+                scalar,
+            };
+            for rows in [1, 2, 3, 4, 6] {
+                let size = Size {
+                    rows,
+                    inputs,
+                    outputs,
+                    together: outputs,
+                };
+                let mut x = buffer(&backend, dtype, [rows, inputs]);
+                x.overwrite(&values(dtype, rows * inputs, 5)).unwrap();
+                let out = buffer(&backend, dtype, [rows, outputs]);
+                let launches = if outputs > 100_000 { 20 } else { 200 };
+                let time = |shared: bool| {
+                    let mut batch = queue.batch();
+                    for _ in 0..launches {
+                        let [matrix, x, out] = [&weights, &x, &out].map(super::view);
+                        let arguments =
+                            super::vector_arguments(matrix, x, out, size, inputs).unwrap();
+                        let chosen = if shared {
+                            let tile = rows.min(super::TILE);
+                            let arguments =
+                                arguments.constant(7, super::constant(rows).unwrap().to_ne_bytes());
+                            (
+                                shape.rows_launch(size, tile, rows.div_ceil(tile)),
+                                arguments,
+                            )
+                        } else {
+                            (shape.launch(Family::Vector, false, size), arguments)
+                        };
+                        // SAFETY: the buffers hold the matrix and the rows of `size`, which fits it.
+                        unsafe {
+                            super::launch(&backend, &mut batch, &chosen.0, chosen.1).unwrap();
+                        };
+                    }
+                    let began = std::time::Instant::now();
+                    queue.commit(batch).wait_host().unwrap();
+                    began.elapsed().as_secs_f64() * 1e6 / f64::from(launches)
+                };
+                let mut times = [Vec::new(), Vec::new()];
+                for round in 0..50 {
+                    for shared in [round % 2 == 0, round % 2 != 0] {
+                        let t = time(shared);
+                        if round >= 10 {
+                            times[usize::from(shared)].push(t);
+                        }
+                    }
+                }
+                let median = |v: &mut Vec<f64>| {
+                    v.sort_by(f64::total_cmp);
+                    v[v.len() / 2]
+                };
+                let [plain, shared] = times.each_mut().map(median);
+                println!(
+                    "{outputs}x{inputs}, {rows} rows: gemv {plain:.2} µs, gemv_rows {shared:.2} µs a launch, {:+.2}%",
+                    100.0 * (shared / plain - 1.0)
+                );
+            }
+        }
+    }
+
+    /// Every `bf16` matrix, or matrix of a stack, of the checkpoint in the folder `RHEON_CHECKPOINT` whose name contains `RHEON_MATCH`, at
+    /// 1, 2 and 16 rows, as [`shared_reads_give_gemvs_bytes`] checks made-up ones.
+    #[test]
+    #[ignore = "needs a checkpoint, its folder named by RHEON_CHECKPOINT and its tensors chosen by RHEON_MATCH"]
+    fn shared_reads_give_gemvs_bytes_for_a_checkpoint() {
+        use rheon_core::TensorSource as _;
+        let dir = std::path::PathBuf::from(std::env::var("RHEON_CHECKPOINT").unwrap());
+        let wanted = std::env::var("RHEON_MATCH").unwrap();
+        // SAFETY: nothing changes the checkpoint's files while the test runs.
+        let checkpoint = unsafe { rheon_weights_safetensors::Checkpoint::map(&dir) }.unwrap();
+        let backend = Backend::new().unwrap();
+        let dtype = DType::BF16;
+        let names: Vec<String> = checkpoint
+            .names()
+            .filter(|name| name.contains(&wanted))
+            .map(str::to_string)
+            .collect();
+        let mut matrices = 0;
+        for name in &names {
+            let tensor = checkpoint.tensor(name).unwrap();
+            let (stack, [outputs, inputs]) = match tensor.desc().shape[..] {
+                [outputs, inputs] => (1, [outputs, inputs]),
+                [stack, outputs, inputs] => (stack, [outputs, inputs]),
+                _ => continue,
+            };
+            if tensor.desc().dtype != dtype {
+                continue;
+            }
+            let bytes = outputs * inputs * dtype.size_bytes();
+            for at in 0..stack {
+                let matrix = &tensor.bytes()[at * bytes..(at + 1) * bytes];
+                for rows in [1, 2, 16] {
+                    let mut x = buffer(&backend, dtype, [rows, inputs]);
+                    x.overwrite(&values(dtype, rows * inputs, (at * 3 + rows) as u64))
+                        .unwrap();
+                    same_as_gemv(
+                        &backend,
+                        dtype,
+                        matrix,
+                        [outputs, inputs, outputs],
+                        &x,
+                        rows,
+                    );
+                }
+                matrices += 1;
+            }
+        }
+        assert!(matrices > 0, "no bf16 matrix named like {wanted:?}");
+        println!(
+            "{matrices} matrices of {} tensors, each at 1, 2 and 16 rows: gemv's bytes",
+            names.len()
+        );
     }
 
     /// The shape is far larger than the buffer, so a launch would go out of bounds.
