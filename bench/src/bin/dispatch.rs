@@ -34,7 +34,7 @@ mod macos {
         TensorDesc, TensorSource, TensorView, WeightArithmetic,
         base::{Embedding, Linear},
         experts_store::{Resident, SourceReader},
-        ffn::SwigluParams,
+        ffn::{SwigluArithmetic, SwigluParams},
         metal::{Backend, Batch, Buffer, Queue},
         moe::{ExpertRows, MoeExperts, MoeRouted, Normalize, Own, RouterParams, Swiglu},
         quant_mlx::{Affine, AffineParams},
@@ -167,6 +167,7 @@ mod macos {
             intermediate: INNER,
             clamp: None,
             stacked: false,
+            arithmetic: SwigluArithmetic::DEFAULT,
         };
         let mut source = Source::default();
         let mut draws = Draws::new(7);
@@ -254,6 +255,7 @@ mod macos {
                         .map(|(position, (rows, lease))| ExpertRows {
                             lease,
                             picks: rows.iter().map(|&row| PickId { row, position }).collect(),
+                            weights: Vec::new(),
                         })
                         .collect();
                     let out = backend_.alloc(&params.rows(total))?;

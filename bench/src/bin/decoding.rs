@@ -41,7 +41,7 @@ mod macos {
         ExpertStore as _, PickId, Priority, Queue as _, RecordArithmetic, Set, TensorDesc,
         TensorSource, TensorView, WeightArithmetic,
         experts_store::{Resident, SourceReader},
-        ffn::SwigluParams,
+        ffn::{SwigluArithmetic, SwigluParams},
         metal::{Backend, Buffer, Queue},
         moe::{ExpertRows, MoeExperts, MoeRouted, Normalize, Own, RouterParams, Swiglu},
         quant_mlx::{Affine, AffineParams, palette::Palette},
@@ -146,6 +146,7 @@ mod macos {
                 intermediate: INNER,
                 clamp: None,
                 stacked: false,
+                arithmetic: SwigluArithmetic::DEFAULT,
             };
             let mut source = Source::default();
             let mut draws = Draws::new(7);
@@ -282,6 +283,7 @@ mod macos {
             .map(|(position, (rows, lease))| ExpertRows {
                 lease,
                 picks: rows.iter().map(|&row| PickId { row, position }).collect(),
+                weights: Vec::new(),
             })
             .collect();
         let total = leased.iter().map(|e| e.picks.len()).sum();

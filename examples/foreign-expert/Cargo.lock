@@ -69,6 +69,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_philox"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c320ebe803f035edeb8355eaf8972981a18d7e3e78e33e06f96dca314be53f6e"
+
+[[package]]
 name = "rheon-arch-glm5"
 version = "0.1.0"
 dependencies = [
@@ -95,6 +101,7 @@ dependencies = [
  "rheon-layers-moe",
  "rheon-layers-residual",
  "rheon-layers-ssm",
+ "rheon-sample",
 ]
 
 [[package]]
@@ -110,6 +117,8 @@ name = "rheon-experts"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -125,6 +134,7 @@ name = "rheon-layers-base"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
+ "rheon-sample",
 ]
 
 [[package]]
@@ -159,6 +169,15 @@ version = "0.1.0"
 dependencies = [
  "rheon-core",
  "rheon-layers-base",
+]
+
+[[package]]
+name = "rheon-sample"
+version = "0.1.0"
+dependencies = [
+ "rand_philox",
+ "rheon-core",
+ "serde_json",
 ]
 
 [[package]]
