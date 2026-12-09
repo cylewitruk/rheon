@@ -1,12 +1,12 @@
-use std::num::NonZeroUsize;
+use std::{cell::RefCell, num::NonZeroUsize};
 
 use rheon_core::{
     Backend, CacheRows, Error, QuantFormat, Result, TensorDesc, WeightArithmetic, ir::Effect,
 };
 use rheon_layers_attn::{AttendParams, KeyedRows, Span};
 use rheon_layers_base::{
-    BiasedLinear, Binary, CopyRows, Elementwise, Product, SlotVisit, Term, TermSlot, Unary,
-    borrow_slot,
+    BiasedLinear, Binary, CopyRows, Elementwise, Keep, Member, Product, SlotVisit, Term, TermSlot,
+    Unary, borrow_slot, encode_group, slot_use,
 };
 use rheon_states::{Access, Held, RowTensor, Rows, RowsParams, State};
 
@@ -26,9 +26,51 @@ pub struct KeysCx<'a, B: Backend> {
     pub spans: &'a [Span],
     /// Places that a row is turned past its own ([`AttentionParams::shift`](crate::AttentionParams::shift)).
     pub shift: usize,
+    /// Where a forward keeps what its terms keep for their backward, by [`kept_name`](Self::kept_name), where it wants it.
+    pub keep: Option<&'a RefCell<Keep<B>>>,
+    /// What the forward kept, for a backward.
+    pub kept: Option<&'a Keep<B>>,
 }
 
 impl<B: Backend> KeysCx<'_, B> {
+    /// Each sequence's rows of `held`, at the places they are turned at, `shift` past their own.
+    pub fn spans<S: State<B>>(held: &[Held<'_, B, S>], shift: usize) -> Vec<Span> {
+        held.iter()
+            .map(|held| Span {
+                start: held.at.start + shift,
+                rows: held.at.rows,
+            })
+            .collect()
+    }
+
+    /// Values of a row of heads `which`.
+    pub const fn width(&self, which: Which) -> usize {
+        let p = self.params;
+        match which {
+            Which::Queries => p.heads * p.key,
+            Which::Keys => p.key_heads * p.key,
+            Which::Values => p.key_heads * p.value,
+        }
+    }
+
+    /// The name in its part of the keys' slot `name`, as [`Keep`] names it.
+    pub fn kept_name(name: &str) -> String {
+        format!("keys.{name}")
+    }
+
+    /// Keeps `kept` where the forward keeps, all or none.
+    pub fn keep_all(&self, kept: Vec<(String, B::Buffer)>) -> Result<()> {
+        match self.keep {
+            Some(keep) if !kept.is_empty() => keep.borrow_mut().keep_all(kept),
+            _ => Ok(()),
+        }
+    }
+
+    /// What the forward kept of the keys' slot `name`.
+    pub fn kept(&self, name: &str) -> Option<&B::Buffer> {
+        self.kept.and_then(|kept| kept.get(&Self::kept_name(name)))
+    }
+
     /// Room for the rows of the step, `width` values wide.
     pub fn alloc(&self, width: usize) -> Result<B::Buffer> {
         let desc = TensorDesc::new(self.params.dtype, [self.rows, width]);
@@ -225,26 +267,60 @@ where
     ) -> Result<(B::Buffer, ())> {
         let (b, p) = (cx.backend, cx.params);
         let stored = (p.dtype, WeightArithmetic::Stored);
-        let made = |batch: &mut B::Batch,
-                    (product, slot): (&Product<B::Matrix, B>, TermSlot<&T::Record>),
-                    width,
-                    which| {
-            let mut heads = cx.alloc(width)?;
-            product.encode_slot::<Q, T>(b, batch, stored, slot, x, &mut heads)?;
-            norm(batch, which, heads)
-        };
-        let queries = (&weights.queries, terms.queries);
-        let queries = made(batch, queries, p.heads * p.key, Which::Queries)?;
-        let queries = rotate(batch, p.heads, queries)?;
         let writes = states.iter().any(|s| matches!(s.step, Access::Write(_)));
-        if !writes {
-            return Ok((queries, ()));
+        let keyed = if writes {
+            Some(weights.keyed.as_ref().ok_or_else(no_keys)?)
+        } else {
+            None
+        };
+        // Its products, in the order it runs them: the queries, then the keys and values where it writes them.
+        let mut products = vec![(&weights.queries, terms.queries, Which::Queries)];
+        if let Some([keys, values]) = keyed {
+            products.push((keys, terms.keys, Which::Keys));
+            products.push((values, terms.values, Which::Values));
         }
-        let [keys, values] = weights.keyed.as_ref().ok_or_else(no_keys)?;
-        let keys = made(batch, (keys, terms.keys), p.key_heads * p.key, Which::Keys)?;
+        let mut outs = (products.iter())
+            .map(|&(.., which)| cx.alloc(cx.width(which)))
+            .collect::<Result<Vec<_>>>()?;
+        let mut members: Vec<Member<'_, B, T::Record>> = (products.iter())
+            .zip(outs.iter_mut())
+            .map(|(&(product, slot, which), out)| Member {
+                name: KeysCx::<B>::kept_name(which.slot()),
+                usage: slot_use::<B, Q, _>(b, stored, &product.matrix, &slot),
+                slot,
+                biased: product.bias.is_some(),
+                out,
+            })
+            .collect();
+        let keep = cx.keep.map(RefCell::borrow);
+        let kept = encode_group::<B, T>(
+            b,
+            batch,
+            x,
+            &mut members,
+            keep.as_deref(),
+            |batch, i, out| {
+                let (product, slot, _) = products[i];
+                product.encode_slot::<Q, T>(b, batch, stored, slot, x, out)
+            },
+            |batch, i, out| {
+                let (product, ..) = products[i];
+                product.encode_slot::<Q, T>(b, batch, stored, None, x, out)
+            },
+        )?;
+        drop(keep);
+        let mut made = Vec::with_capacity(outs.len());
+        for (&(.., which), heads) in products.iter().zip(outs) {
+            made.push(norm(batch, which, heads)?);
+        }
+        let mut made = made.into_iter();
+        let queries = made.next().ok_or_else(no_keys)?;
+        let queries = rotate(batch, p.heads, queries)?;
+        let (Some(keys), Some(values)) = (made.next(), made.next()) else {
+            cx.keep_all(kept)?;
+            return Ok((queries, ()));
+        };
         let keys = rotate(batch, p.key_heads, keys)?;
-        let values = (values, terms.values);
-        let values = made(batch, values, p.key_heads * p.value, Which::Values)?;
         let mut start = 0;
         for held in states {
             let rows = held.at.rows;
@@ -261,6 +337,8 @@ where
             }
             start += rows;
         }
+        // Kept only once all of it is encoded.
+        cx.keep_all(kept)?;
         Ok((queries, ()))
     }
 

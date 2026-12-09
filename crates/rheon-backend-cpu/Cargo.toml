@@ -110,6 +110,10 @@ name = "terms"
 required-features = ["ffn"]
 
 [[test]]
+name = "stacked"
+required-features = ["ffn"]
+
+[[test]]
 name = "optim"
 required-features = ["base"]
 

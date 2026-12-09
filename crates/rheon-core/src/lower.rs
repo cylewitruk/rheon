@@ -5,10 +5,13 @@
 //! order, and share one [`Bindings`](crate::ir::Bindings) table, so values flow between them by
 //! [`ValueId`](crate::ir::ValueId).
 
-use std::ops::Range;
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map},
+    ops::Range,
+};
 
 use crate::{
-    Architecture, Backend, Error, Result, SequenceState,
+    Architecture, Backend, Error, ParamKey, Result, SequenceState,
     capability::{Stats, Trains},
     ir::{Bindings, Block, Effect, Stage, StateUse, StepPlan, StepShape},
     params::Lent,
@@ -24,6 +27,78 @@ pub struct LowerCx<'a, B: Backend, S: SequenceState> {
     pub batch: &'a mut B::Batch,
     /// Sequences in the step.
     pub sequences: StageSequences<'a, B, S>,
+    /// The place in its plan of the stage being lowered.
+    pub at: usize,
+    /// What a training step's forward keeps for its backward: none in any other step.
+    pub captures: Option<&'a mut Captures<B>>,
+}
+
+/// What a training step's forward keeps for its backward, beside the values of its plans: each buffer by its forward stage's place
+/// in the plan the step runs and a trained record's key. It wants only what the backward reads: the trained keys a stage's
+/// lowering names, of stages whose backward the backward plan runs.
+pub struct Captures<B: Backend> {
+    stages: BTreeSet<usize>,
+    keys: BTreeSet<ParamKey>,
+    kept: BTreeMap<usize, BTreeMap<ParamKey, B::Buffer>>,
+    puts: usize,
+    takes: usize,
+}
+
+impl<B: Backend> Captures<B> {
+    /// What `backward`, the backward plan of a step that trains `keys`, reads.
+    pub fn new(backward: &StepPlan<B>, keys: &[ParamKey]) -> Self {
+        let stages = (backward.stages().iter())
+            .filter_map(|stage| match &stage.block {
+                Block::Back(back) => back.forward,
+                _ => None,
+            })
+            .collect();
+        Self {
+            stages,
+            keys: keys.iter().cloned().collect(),
+            kept: BTreeMap::new(),
+            puts: 0,
+            takes: 0,
+        }
+    }
+
+    /// The keys wanted of the stage at `at`.
+    pub fn wanted(&self, at: usize) -> impl Iterator<Item = &ParamKey> {
+        let wanted = self.stages.contains(&at).then_some(&self.keys);
+        wanted.into_iter().flatten()
+    }
+
+    /// Keeps `buffer` for the stage at `at` and `key`. Fails if it isn't wanted, or something is kept there.
+    pub fn put(&mut self, at: usize, key: ParamKey, buffer: B::Buffer) -> Result<()> {
+        if !self.stages.contains(&at) || !self.keys.contains(&key) {
+            return Err(Error::InvalidConfig(format!(
+                "a capture of {key} at stage {at}, which no backward reads"
+            )));
+        }
+        match self.kept.entry(at).or_default().entry(key) {
+            btree_map::Entry::Occupied(entry) => Err(Error::InvalidConfig(format!(
+                "{} captured twice at stage {at}",
+                entry.key()
+            ))),
+            btree_map::Entry::Vacant(entry) => {
+                entry.insert(buffer);
+                self.puts += 1;
+                Ok(())
+            }
+        }
+    }
+
+    /// What is kept for the stage at `at`, by key, taken.
+    pub fn take(&mut self, at: usize) -> BTreeMap<ParamKey, B::Buffer> {
+        let own = self.kept.remove(&at).unwrap_or_default();
+        self.takes += own.len();
+        own
+    }
+
+    /// How many buffers were kept, and how many taken.
+    pub const fn counts(&self) -> [usize; 2] {
+        [self.puts, self.takes]
+    }
 }
 
 /// The sequences of a step, as far as the stage that is lowered may use them.
@@ -266,7 +341,7 @@ pub fn encode<'a, B: Backend, S: SequenceState>(
     lowerers: &impl Lower<B, S>,
     values: &'a mut Bindings<B>,
     batch: &'a mut B::Batch,
-    sequences: &'a mut StepSequences<'a, S, B>,
+    (sequences, captures): (&'a mut StepSequences<'a, S, B>, Option<&'a mut Captures<B>>),
 ) -> Result<()> {
     let first = stages.start;
     let Some(stages) = plan.stages().get(stages) else {
@@ -281,8 +356,11 @@ pub fn encode<'a, B: Backend, S: SequenceState>(
             reads: Vec::new(),
             all: sequences,
         },
+        at: first,
+        captures,
     };
     for (at, stage) in (first..).zip(stages) {
+        cx.at = at;
         // Not before: the host may look at what the last one before a cut read.
         if let Some(before) = at.checked_sub(1) {
             cx.values.drop_read(before, &plan.stages()[before]);

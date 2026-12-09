@@ -11,7 +11,8 @@ use rheon_core::{
     TensorView, WeightArithmetic::Stored,
 };
 use rheon_layers_base::{
-    AddAt, AddTerm, BiasedLinear, Linear, LowRank, LowRankProduct, LowRankRecord, Product, TermUse,
+    AddAt, AddTerm, BiasedLinear, Keep, Linear, LowRank, LowRankProduct, LowRankRecord, Product,
+    TermUse,
 };
 use rheon_layers_ffn::{FeedForward, SwigluParams, SwigluWeights};
 
@@ -400,4 +401,54 @@ fn a_term_inside_a_products_rounding_is_refused_on_metal() {
     assert_matches!(refused, Err(Error::Unsupported(_)));
     queue.commit(batch).wait_host().unwrap();
     assert_eq!(Metal::read(&out), bytes(t, &sentinel));
+}
+
+#[test]
+fn a_feed_asked_to_keep_runs_metals_grouping_and_keeps_nothing() {
+    let metal = metal();
+    // Widths where stacking changes the layer's bytes, in one type at least.
+    let (hidden, inner) = (2048, 100);
+    let mut grouped = false;
+    for t in TYPES {
+        let factors = [
+            Factors::new([inner, hidden], 4, 14, false),
+            Factors::new([inner, hidden], 4, 15, false),
+            Factors::new([hidden, inner], 4, 16, false),
+        ];
+        let [apart, want] = [false, true].map(|stacked| {
+            let (params, w, x) = layer(t, [hidden, inner], stacked, 3);
+            feed_forward(&metal, (&params, &w), Some((&factors, AddAt::Rounded)), &x).unwrap()
+        });
+        grouped |= apart != want;
+        let (params, w, x) = layer(t, [hidden, inner], true, 3);
+        let weights = SwigluWeights {
+            gate: matrix(&metal, t, [inner, hidden], &w[0]),
+            up: matrix(&metal, t, [inner, hidden], &w[1]),
+            down: matrix(&metal, t, [hidden, inner], &w[2]),
+        };
+        let input = upload(&metal, t, &[3, hidden], &x);
+        let records = factors.each_ref().map(|f| f.record(&metal));
+        let terms = SwigluWeights {
+            gate: Some((&records[0], AddAt::Rounded)),
+            up: Some((&records[1], AddAt::Rounded)),
+            down: Some((&records[2], AddAt::Rounded)),
+        };
+        let mut keep = Keep::wanting(["gate".to_owned(), "up".to_owned()]);
+        let got = output(&metal, &params.rows(3), |batch, out| {
+            FeedForward::<Dense>::feed_forward_kept::<LowRank>(
+                &metal,
+                batch,
+                &params,
+                &weights,
+                &SwigluWeights::default(),
+                &terms,
+                &input,
+                (out, &mut keep),
+            )
+        })
+        .unwrap();
+        assert_eq!(got, want, "{t:?}");
+        assert!(keep.into_kept().is_empty(), "{t:?}");
+    }
+    assert!(grouped, "stacking changes nothing here");
 }

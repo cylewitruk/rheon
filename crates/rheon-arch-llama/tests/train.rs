@@ -5,8 +5,16 @@
 mod common;
 #[path = "train/resume.rs"]
 mod resume;
+#[path = "train/stacked.rs"]
+mod stacked;
 
-use std::{assert_matches, cell::Cell, collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    assert_matches,
+    cell::Cell,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use common::{bits, fixture, near};
 use rheon_arch_llama::{Config, Llama, LlamaModel, load};
@@ -19,8 +27,10 @@ use rheon_core::{
     lower::{self, Arch, ArchBack, ArchStats, Lower},
 };
 use rheon_decoder::{Decoder, DecoderTerms, NoExperts};
-use rheon_layers_base::{AddAt, LowRank, LowRankRecord, TermRecords, TokenStats as _};
-use rheon_train::{Adam, CrossEntropy, Example, Folds, Optimizer, Trainer};
+use rheon_layers_base::{
+    AddAt, ExactTerm, LowRank, LowRankRecord, SavesTerms, TermRecords, TokenStats as _, Version,
+};
+use rheon_train::{Adam, CrossEntropy, Example, Folds, Optimizer, Run, SavesState, Trainer};
 use rheon_weights_safetensors::Safetensors;
 
 type Adapted = Decoder<LlamaModel<Dense>, Backend, NoExperts, LowRank>;
@@ -80,6 +90,16 @@ fn key(product: &str) -> ParamKey {
 fn adapted(
     factors: impl Fn(&str, Vec<f32>, Vec<f32>) -> (Vec<f32>, Vec<f32>),
 ) -> (Adapted, Config) {
+    adapted_as::<LowRank>(factors)
+}
+
+/// As [`adapted`], of term kind `T`.
+fn adapted_as<T>(
+    factors: impl Fn(&str, Vec<f32>, Vec<f32>) -> (Vec<f32>, Vec<f32>),
+) -> (Decoder<LlamaModel<Dense>, Backend, NoExperts, T>, Config)
+where
+    T: ExactTerm<Backend, Record = LowRankRecord<Backend>>,
+{
     let (model, config) = base();
     let mut records: TermRecords<LowRankRecord<Backend>> = BTreeMap::new();
     for product in products() {
@@ -129,11 +149,11 @@ fn update() -> Vec<Example> {
 }
 
 /// A trainer of `model` that trains `keys` with Adam at the fixture's rate, by `optimizer`.
-fn trainer<P: Optimizer<Backend>>(
-    (model, config): (Adapted, Config),
+fn trainer<A: Architecture<Backend>, P: Optimizer<Backend>>(
+    (model, config): (A, A::Config),
     keys: &[String],
     optimizer: P,
-) -> Trainer<Backend, Adapted, Queue, CrossEntropy, P> {
+) -> Trainer<Backend, A, Queue, CrossEntropy, P> {
     let backend = Arc::new(Backend::new());
     let queue = backend.new_queue().unwrap();
     let keys = keys.iter().map(|k| key(k)).collect();
@@ -143,6 +163,47 @@ fn trainer<P: Optimizer<Backend>>(
         keys,
         (CrossEntropy, optimizer),
     )
+}
+
+/// The fixture's base model's version, as runs name it.
+fn version() -> Version {
+    Version {
+        name: "plain_f32".into(),
+        revision: "fixture".into(),
+    }
+}
+
+/// A new run in a folder of its own.
+fn new_run() -> (tempfile::TempDir, PathBuf, Run) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run");
+    let run = Run::create(&path, "lora", &version()).unwrap();
+    (dir, path, run)
+}
+
+/// Every term's records, as bits.
+fn snapshot<A: Trains<Backend>>(model: &A) -> Vec<Vec<u32>> {
+    products()
+        .iter()
+        .map(|p| bits(&records(model, p)))
+        .collect()
+}
+
+/// The optimizer's state of every record, as `trainer` would save it into `run`.
+fn moments<A, P>(
+    trainer: &Trainer<Backend, A, Queue, CrossEntropy, P>,
+    run: &Run,
+) -> BTreeMap<String, Vec<u8>>
+where
+    A: Trains<Backend> + SavesTerms<Backend>,
+    P: SavesState<Backend>,
+{
+    let [_, (_, state)] = trainer.files(run, 0, "").unwrap();
+    state
+        .tensors
+        .into_iter()
+        .map(|(name, (_, bytes))| (name, bytes))
+        .collect()
 }
 
 fn adam() -> Adam {
@@ -168,7 +229,7 @@ fn factors(product: &str, [a, b]: [&str; 2]) -> Vec<f32> {
 }
 
 /// The model's `A` and `B` of `product`, joined.
-fn records(model: &Adapted, product: &str) -> Vec<f32> {
+fn records<A: Trains<Backend>>(model: &A, product: &str) -> Vec<f32> {
     let params = model.params(&key(product)).unwrap();
     params.into_iter().flat_map(Buffer::to_f32s).collect()
 }

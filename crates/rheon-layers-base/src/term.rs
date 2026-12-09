@@ -107,7 +107,42 @@ pub trait Term<B: Backend>: Send + Sync + 'static {
     {
         rounded::<B, Q, Self>(backend, batch, usage, matrix, record, x, out)
     }
+
+    /// Encodes a group of products of rows `x`, each with its term in `terms` added after the base's rounding, unbiased and not
+    /// reading its base output, into `outs`: `bases` encodes their base products, then the terms are added together, each keeping
+    /// what its backward reads where `terms` asks. Declines by default, encoding nothing and not calling `bases`: the caller then
+    /// runs each product alone. Gives what each term kept, or none if it declined.
+    fn group(
+        _: &B,
+        _: &mut B::Batch,
+        _: &B::Buffer,
+        _: &[GroupTerm<'_, Self::Record>],
+        _: &mut [&mut B::Buffer],
+        _: impl FnOnce(&mut B::Batch, &mut [&mut B::Buffer]) -> Result<()>,
+    ) -> Result<Option<Vec<Option<B::Buffer>>>> {
+        Ok(None)
+    }
 }
+
+/// A term of a group on one input, as [`Term::group`] takes it: what it is given of its product, its record, and whether it keeps
+/// what its backward reads.
+#[derive(Debug)]
+pub struct GroupTerm<'a, R> {
+    /// What it is given of its product.
+    pub usage: TermUse,
+    /// Its record.
+    pub record: &'a R,
+    /// Whether it keeps what its backward reads.
+    pub keep: bool,
+}
+
+impl<R> Clone for GroupTerm<'_, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R> Copy for GroupTerm<'_, R> {}
 
 /// The product of `matrix` and rows `x` with term `T` added after the base's rounding: the base, then [`Term::add`]. Fails for a
 /// term added inside the rounding.
@@ -230,6 +265,32 @@ pub trait LowRankProduct: Backend {
         dtype: DType,
         x: &Self::Buffer,
         factors: [&Self::Buffer; 2],
+        rank_and_scale: (usize, f32),
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Low-rank products in two halves, the first of several terms' `A`s in one pass over their rows.
+pub trait LowRankStacked: LowRankProduct {
+    /// Encodes `h = x · aᵀ` for each row of `x`, of type `dtype`, and each of `factors`, an `a`, `[rank, inputs]`, `f32`, with its
+    /// rank, into the matching one of `outs`, `f32`, `[rows, rank]`. Each sum runs over its terms in order, in `f32`, as
+    /// [`low_rank`](LowRankProduct::low_rank) makes it, each row's bytes its own, however many `a`s a call takes.
+    fn low_rank_down(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        x: &Self::Buffer,
+        factors: &[(&Self::Buffer, usize)],
+        outs: &mut [&mut Self::Buffer],
+    ) -> Result<()>;
+
+    /// Encodes `t = (h · bᵀ) · scale` for each row of `h`, `f32`, `[rows, rank]`, into `out`, `f32`: `b` is `[outputs, rank]`,
+    /// `f32`. Of [`low_rank_down`](Self::low_rank_down)'s `h`, it is [`low_rank`](LowRankProduct::low_rank)'s bytes.
+    fn low_rank_up(
+        &self,
+        batch: &mut Self::Batch,
+        h: &Self::Buffer,
+        b: &Self::Buffer,
         rank_and_scale: (usize, f32),
         out: &mut Self::Buffer,
     ) -> Result<()>;

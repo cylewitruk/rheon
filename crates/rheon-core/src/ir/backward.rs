@@ -68,6 +68,8 @@ pub struct Back {
     /// The states its forward block used, which it reads as the forward's step left them and never writes: its lowering's
     /// [read-only view](crate::lower::StageSequences::read).
     pub reads: Vec<StateUse>,
+    /// Its forward stage's place in the plan it was derived from, after every pass; none for a declared backward.
+    pub forward: Option<usize>,
 }
 
 /// Where a derived backward stage's operands are, by what each is of its forward stage.
@@ -359,7 +361,7 @@ pub fn backward<B: Backend>(forward: &StepPlan<B>, seeds: &Seeds) -> Result<Back
                 built.fragment(&forward.fragments()[f], outputs[f], &trained)?;
             }
             Some(_) => {}
-            None => built.stage(&stages[at], forward, &trained, &seeds.kept)?,
+            None => built.stage((at, &stages[at]), forward, &trained, &seeds.kept)?,
         }
     }
     // Gradients of values no stage of the plan wrote (its inputs) are the plan's results too.
@@ -889,7 +891,7 @@ impl<B: Backend> Builder<'_, B> {
     /// The derived backward of `stage`.
     fn stage(
         &mut self,
-        stage: &Stage,
+        (at, stage): (usize, &Stage),
         forward: &StepPlan<B>,
         trained: &Trained,
         kept: &[u16],
@@ -952,6 +954,7 @@ impl<B: Backend> Builder<'_, B> {
             },
             states,
             reads: stage.states.clone(),
+            forward: Some(at),
         };
         let at = self
             .plan

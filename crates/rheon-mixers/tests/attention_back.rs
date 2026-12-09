@@ -4,16 +4,23 @@
 #[path = "../../rheon-backend-cpu/tests/common/mod.rs"]
 mod common;
 
-use std::{assert_matches, sync::Arc};
+use std::{
+    assert_matches,
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 
 use common::{bits, f32s, fixture, matrix, near, numerical};
-use rheon_backend_cpu::{Backend, Buffer};
+use rheon_backend_cpu::{Backend, Batch, Buffer, low_rank_counts};
 use rheon_core::{
-    Backend as _, Completion as _, DType, Dense, Error, Queue as _, Result,
+    Backend as _, Completion as _, DType, Dense, Error, QuantFormat, Queue as _, Result,
     ir::{Effect, StepShape},
 };
 use rheon_layers_attn::{AttendParams, Sink, Softmax, sources::All, sources::Window};
-use rheon_layers_base::{AddAt, Contribution, LowRank, LowRankRecord, Product, TermBack, TermSlot};
+use rheon_layers_base::{
+    AddAt, Contribution, GroupTerm, Keep, Linear, LowRank, LowRankRecord, Product, Stacked, Term,
+    TermBack, TermSlot, TermUse,
+};
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, Either, GatedGrouped,
     GatedGroupedTerms, GatedGroupedWeights, Grouped, GroupedTerms, GroupedWeights, Mixer,
@@ -327,30 +334,53 @@ fn forward_after<M>(
 where
     M: Mixer<Backend, Dense, State = Rows>,
 {
+    forward_as::<M, LowRank>((before, layer), window, sequences, (x, None))
+}
+
+/// As [`forward_after`], of terms `T`, the step's terms keeping in `keep`, if given.
+fn forward_as<M, T>(
+    (before, layer): (&Layer<M>, &Layer<M>),
+    window: Option<usize>,
+    sequences: &[(Vec<f32>, usize)],
+    (x, keep): (&[f32], Option<&RefCell<Keep<Backend>>>),
+) -> Result<(Vec<f32>, Steps)>
+where
+    M: Mixer<Backend, Dense, State = Rows>,
+    T: Term<Backend, Record = LowRankRecord<Backend>>,
+{
     let b = Backend::new();
     let params = Grouped::state(&attend(), window.and_then(std::num::NonZeroUsize::new))?;
     let encode = |layer: &Layer<M>,
                   held: &mut [Held<'_, Backend, Rows>],
-                  x: &[f32],
+                  (x, keep): (&[f32], Option<&RefCell<Keep<Backend>>>),
                   rows: usize|
      -> Result<Vec<f32>> {
         let terms = M::borrow(&layer.terms);
-        let mut out = f32s(rows * HIDDEN);
+        let sentinel = vec![3.5; rows * HIDDEN];
+        let mut out = Buffer::from_f32s(&sentinel);
         let queue = b.new_queue()?;
         let mut batch = queue.batch();
         let shape = StepShape::Prefill { tokens: rows };
-        M::encode::<LowRank>(
+        let encoded = M::encode::<T>(
             &b,
             &mut batch,
             &layer.params,
-            (&layer.weights, &terms),
+            (&layer.weights, &terms, keep),
             shape,
             &Buffer::from_f32s(x),
             held,
             &mut out,
-        )?;
+        );
         queue.commit(batch).wait_host()?;
-        Ok(out.to_f32s())
+        // A refusal leaves its batch as it was: nothing of it written.
+        if encoded.is_err() {
+            assert_eq!(
+                bits(&out.to_f32s()),
+                bits(&sentinel),
+                "a refused layer wrote its output"
+            );
+        }
+        encoded.map(|()| out.to_f32s())
     };
     let mut kept = Vec::new();
     for (prefix, _) in sequences {
@@ -365,7 +395,7 @@ where
                 step: Access::Write(&mut step),
                 at,
             }];
-            encode(before, &mut held, prefix, rows)?;
+            encode(before, &mut held, (prefix, None), rows)?;
             state = Rows::kept(&b, &params, state, step, at, rows);
         }
         kept.push(state);
@@ -393,7 +423,7 @@ where
         })
         .collect();
     let rows = at.iter().map(|at| at.rows).sum();
-    let out = encode(layer, &mut held, x, rows)?;
+    let out = encode(layer, &mut held, (x, keep), rows)?;
     drop(held);
     Ok((
         out,
@@ -461,7 +491,7 @@ where
         &b,
         &mut batch,
         &layer.params,
-        (&layer.weights, &terms, grads),
+        (&layer.weights, &terms, grads, None),
         shape,
         states,
         (&x, dy.as_ref()),
@@ -810,7 +840,7 @@ fn either_runs_its_arms_backward() {
             tokens: x.len() / HIDDEN,
         };
         let dx = Some(Contribution::written(&mut out));
-        let layer = (&weights, &terms, grads);
+        let layer = (&weights, &terms, grads, None);
         <Both as MixerBack<Backend, Dense>>::encode_back::<LowRank>(
             &b,
             &mut batch,
@@ -1006,4 +1036,191 @@ fn a_writer_training_its_queries_alone_gives_their_gradients() {
     let (all, queries) = (finished(&mut all), finished(&mut queries));
     assert_eq!(queries.len(), 1);
     assert_eq!(bits(&queries[0].1), bits(&all[0].1));
+}
+
+/// `layer`'s forward with terms `T` on rows `x`, reading what `steps` wrote, without writing.
+fn read_forward<M, T>(layer: &Layer<M>, steps: &Steps, x: &[f32]) -> Vec<f32>
+where
+    M: Mixer<Backend, Dense, State = Rows>,
+    T: Term<Backend, Record = LowRankRecord<Backend>>,
+{
+    let b = Backend::new();
+    let mut held: Vec<_> = (steps.kept.iter().zip(&steps.staged).zip(&steps.at))
+        .map(|((kept, step), &at)| Held {
+            params: &steps.params,
+            kept,
+            step: Access::Read(step),
+            at,
+        })
+        .collect();
+    let rows = steps.at.iter().map(|at| at.rows).sum();
+    let terms = M::borrow(&layer.terms);
+    let mut out = f32s(rows * HIDDEN);
+    let queue = b.new_queue().unwrap();
+    let mut batch = queue.batch();
+    let shape = StepShape::Prefill { tokens: rows };
+    let layer_of = (&layer.weights, &terms, None);
+    let x = Buffer::from_f32s(x);
+    M::encode::<T>(
+        &b,
+        &mut batch,
+        &layer.params,
+        layer_of,
+        shape,
+        &x,
+        &mut held,
+        &mut out,
+    )
+    .unwrap();
+    queue.commit(batch).wait_host().unwrap();
+    out.to_f32s()
+}
+
+#[test]
+fn an_attention_with_stacked_terms_is_the_one_with_its_terms_one_by_one() {
+    let (prefix, x) = sequences("grouped");
+    let both = |layer: &Layer<Plain>| {
+        let before = low_rank_counts().down;
+        let stacked =
+            forward_as::<Plain, Stacked<LowRank>>((layer, layer), None, &prefix, (&x, None))
+                .unwrap()
+                .0;
+        let one = forward_as::<Plain, LowRank>((layer, layer), None, &prefix, (&x, None))
+            .unwrap()
+            .0;
+        assert_eq!(bits(&stacked), bits(&one), "plain");
+        // Queries, keys and values together, once a forward.
+        assert!(low_rank_counts().down[1] > before[1], "nothing stacked");
+    };
+    both(&plain());
+    let gated = gated();
+    let (prefix, x) = sequences("gated");
+    let stacked =
+        forward_as::<Gated, Stacked<LowRank>>((&gated, &gated), None, &prefix, (&x, None))
+            .unwrap()
+            .0;
+    let one = forward_as::<Gated, LowRank>((&gated, &gated), None, &prefix, (&x, None))
+        .unwrap()
+        .0;
+    assert_eq!(bits(&stacked), bits(&one), "gated");
+    // A reader, whose keys and values another layer wrote: its queries alone.
+    let (writer, reader, steps, [_, xr, _]) = shared();
+    let stacked = read_forward::<Windowed, Stacked<LowRank>>(&reader, &steps, &xr);
+    let one = read_forward::<Windowed, LowRank>(&reader, &steps, &xr);
+    assert_eq!(bits(&stacked), bits(&one), "a reader");
+    let kept = fixture(FILE, "shared.writer.kept");
+    let xw = fixture(FILE, "shared.writer.x");
+    let sequences = [(kept, xw.len() / HIDDEN)];
+    let pair = (&writer, &writer);
+    let stacked = forward_as::<Windowed, Stacked<LowRank>>(pair, Some(3), &sequences, (&xw, None))
+        .unwrap()
+        .0;
+    let one = forward_as::<Windowed, LowRank>(pair, Some(3), &sequences, (&xw, None))
+        .unwrap()
+        .0;
+    assert_eq!(bits(&stacked), bits(&one), "a writer");
+}
+
+thread_local! {
+    /// Whether [`LateFail`]'s next output product fails.
+    static FAIL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// [`Stacked<LowRank>`], whose output product fails once when told to: after the keys' group kept what it keeps.
+struct LateFail;
+
+impl Term<Backend> for LateFail {
+    type Record = LowRankRecord<Backend>;
+
+    fn fits(record: &Self::Record, shape: [usize; 2]) -> Result<()> {
+        <Stacked<LowRank> as Term<Backend>>::fits(record, shape)
+    }
+
+    fn scratch(record: &Self::Record, usage: TermUse, rows: usize) -> Result<usize> {
+        <Stacked<LowRank> as Term<Backend>>::scratch(record, usage, rows)
+    }
+
+    fn add(
+        backend: &Backend,
+        batch: &mut Batch,
+        usage: TermUse,
+        record: &Self::Record,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        <Stacked<LowRank> as Term<Backend>>::add(backend, batch, usage, record, x, out)
+    }
+
+    fn product<Q: QuantFormat>(
+        backend: &Backend,
+        batch: &mut Batch,
+        usage: TermUse,
+        matrix: &<Backend as Linear<Q>>::Matrix,
+        record: &Self::Record,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()>
+    where
+        Backend: Linear<Q>,
+    {
+        // The output's product reads what the heads read, not a row of the layer's input.
+        if usage.inputs != HIDDEN && FAIL.replace(false) {
+            return Err(Error::Unsupported("an output that fails"));
+        }
+        <Stacked<LowRank> as Term<Backend>>::product::<Q>(
+            backend, batch, usage, matrix, record, x, out,
+        )
+    }
+
+    fn group(
+        backend: &Backend,
+        batch: &mut Batch,
+        x: &Buffer,
+        terms: &[GroupTerm<'_, Self::Record>],
+        outs: &mut [&mut Buffer],
+        bases: impl FnOnce(&mut Batch, &mut [&mut Buffer]) -> Result<()>,
+    ) -> Result<Option<Vec<Option<Buffer>>>> {
+        <Stacked<LowRank> as Term<Backend>>::group(backend, batch, x, terms, outs, bases)
+    }
+}
+
+#[test]
+fn an_attention_that_fails_after_its_keys_group_keeps_nothing_and_its_retry_keeps_all() {
+    let (prefix, x) = sequences("grouped");
+    let layer = plain();
+    let names = ["queries", "keys", "values"].map(|n| format!("keys.{n}"));
+    let keep = RefCell::new(Keep::wanting(names.clone()));
+    FAIL.set(true);
+    let failed = forward_as::<Plain, LateFail>((&layer, &layer), None, &prefix, (&x, Some(&keep)));
+    assert_matches!(failed.map(|(out, _)| out), Err(Error::Unsupported(_)));
+    assert!(
+        names.iter().all(|n| keep.borrow().get(n).is_none()),
+        "kept after a failure"
+    );
+    let (out, _) =
+        forward_as::<Plain, LateFail>((&layer, &layer), None, &prefix, (&x, Some(&keep))).unwrap();
+    assert!(
+        names.iter().all(|n| keep.borrow().get(n).is_some()),
+        "not kept on the retry"
+    );
+    let one = forward_as::<Plain, LowRank>((&layer, &layer), None, &prefix, (&x, None))
+        .unwrap()
+        .0;
+    assert_eq!(bits(&out), bits(&one));
+}
+
+#[test]
+fn an_attention_whose_keeping_is_refused_writes_nothing_and_keeps_what_was_kept() {
+    let (prefix, x) = sequences("grouped");
+    let layer = plain();
+    let names = ["queries", "keys", "values"].map(|n| format!("keys.{n}"));
+    let keep = RefCell::new(Keep::wanting(names.clone()));
+    keep.borrow_mut()
+        .put("keys.queries", Buffer::from_f32s(&[7.0]))
+        .unwrap();
+    let refused =
+        forward_as::<Plain, Stacked<LowRank>>((&layer, &layer), None, &prefix, (&x, Some(&keep)));
+    assert_matches!(refused.map(|(out, _)| out), Err(Error::InvalidConfig(_)));
+    assert_eq!(keep.borrow().get("keys.queries").unwrap().to_f32s(), [7.0]);
+    assert!(keep.borrow().get("keys.keys").is_none());
 }

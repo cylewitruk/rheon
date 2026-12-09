@@ -1,51 +1,18 @@
 //! Saving and going on: a run that stops goes on as if it hadn't, and a version that doesn't fit is refused, changing nothing.
 
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{collections::BTreeMap, fs};
 
 use rheon_core::{Error, Result, TensorDesc, TensorFile};
-use rheon_layers_base::{Version, decode};
+use rheon_layers_base::decode;
 use rheon_train::{OWNER, Run, STATE, SavesState, TERMS};
 
 use super::*;
 
 type Lora<P = Adam> = Trainer<Backend, Adapted, Queue, CrossEntropy, P>;
 
-fn version() -> Version {
-    Version {
-        name: "plain_f32".into(),
-        revision: "fixture".into(),
-    }
-}
-
-/// A new run in a folder of its own.
-fn new_run() -> (tempfile::TempDir, PathBuf, Run) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("run");
-    let run = Run::create(&path, "lora", &version()).unwrap();
-    (dir, path, run)
-}
-
 /// The model with each term at its identity: `B` zero.
 fn identity() -> (Adapted, Config) {
     adapted(|_, a, b| (a, vec![0.0; b.len()]))
-}
-
-/// Every term's records, as bits.
-fn snapshot(model: &Adapted) -> Vec<Vec<u32>> {
-    products()
-        .iter()
-        .map(|p| bits(&records(model, p)))
-        .collect()
-}
-
-/// The optimizer's state of every record, as the trainer would save it.
-fn moments<P: SavesState<Backend>>(trainer: &Lora<P>, run: &Run) -> BTreeMap<String, Vec<u8>> {
-    let [_, (_, state)] = trainer.files(run, 0, "").unwrap();
-    state
-        .tensors
-        .into_iter()
-        .map(|(name, (_, bytes))| (name, bytes))
-        .collect()
 }
 
 /// `n` updates of the fixture's.

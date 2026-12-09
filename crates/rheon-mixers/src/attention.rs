@@ -1,14 +1,16 @@
-use std::{fmt, marker::PhantomData, sync::Arc};
+use std::{cell::RefCell, fmt, marker::PhantomData, sync::Arc};
 
 use rheon_core::{
-    Backend, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc,
+    Backend, Batch as _, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc,
     ir::{Effect, StepShape},
 };
 use rheon_layers_attn::{AttendParams, Combine, Rotate, RotateParams, Softmax, Span, sources::All};
 use rheon_layers_base::{NormParams, RmsNormOnce, SlotVisit, Term, within};
 use rheon_states::{Held, State};
 
-use crate::{Grouped, Keys, KeysCx, KeysSlots, Mixer, MixerSlots, Reading, ReadingSlots};
+use crate::{
+    Grouped, Keys, KeysCx, KeysSlots, Mixer, MixerLayer, MixerSlots, Reading, ReadingSlots,
+};
 
 /// Attention, made of choices:
 ///
@@ -126,7 +128,7 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        (weights, terms): (&Self::Weights, &Self::Terms<&T::Record>),
+        (weights, terms, keep): MixerLayer<'_, '_, '_, B, Q, Self, T>,
         _: StepShape,
         x: &B::Buffer,
         states: &mut [Held<'_, B, Self::State>],
@@ -134,13 +136,9 @@ where
     ) -> Result<()> {
         let p = &params.attend;
         let rows = TensorDesc::count_rows(p.dtype, params.hidden, x.byte_len())?;
-        let spans: Vec<Span> = states
-            .iter()
-            .map(|held| Span {
-                start: held.at.start + params.shift,
-                rows: held.at.rows,
-            })
-            .collect();
+        let spans = KeysCx::<B>::spans(states, params.shift);
+        // What its keys' terms keep, staged until all of the layer is encoded.
+        let staged = keep.map(|keep| RefCell::new(keep.borrow().staged()));
         let cx = KeysCx {
             backend,
             params: p,
@@ -148,6 +146,8 @@ where
             rows,
             spans: &spans,
             shift: params.shift,
+            keep: staged.as_ref(),
+            kept: None,
         };
         let norm = |batch: &mut B::Batch, which, heads: B::Buffer| {
             N::norm(
@@ -185,25 +185,35 @@ where
         };
         let mut read = cx.alloc(p.widths()?.read)?;
         let combining = C::combining(&params.combine, &weights.combine);
-        let carried = A::read::<K, T>(
-            &cx,
-            batch,
-            &params.reading,
-            (&weights.reading, &terms.reading),
-            &combining,
-            x,
-            states,
-            make,
-            &mut read,
-        )?;
-        K::output::<T>(
-            &cx,
-            batch,
-            (&weights.keys, &terms.keys),
-            carried,
-            &read,
-            out,
-        )
+        // All of it, its keeping included, or none.
+        batch.atomically(|batch| {
+            let carried = A::read::<K, T>(
+                &cx,
+                batch,
+                &params.reading,
+                (&weights.reading, &terms.reading),
+                &combining,
+                x,
+                states,
+                make,
+                &mut read,
+            )?;
+            K::output::<T>(
+                &cx,
+                batch,
+                (&weights.keys, &terms.keys),
+                carried,
+                &read,
+                out,
+            )?;
+            match (keep, staged.as_ref()) {
+                (Some(keep), Some(staged)) => {
+                    let empty = staged.borrow().staged();
+                    keep.borrow_mut().merge(staged.replace(empty))
+                }
+                _ => Ok(()),
+            }
+        })
     }
 }
 
@@ -216,6 +226,17 @@ pub enum Which {
     Keys,
     /// Values.
     Values,
+}
+
+impl Which {
+    /// The name of the keys' slot of their product.
+    pub const fn slot(self) -> &'static str {
+        match self {
+            Self::Queries => "queries",
+            Self::Keys => "keys",
+            Self::Values => "values",
+        }
+    }
 }
 
 /// Norms of heads, before their rotation.
