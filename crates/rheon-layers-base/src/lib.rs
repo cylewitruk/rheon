@@ -10,6 +10,7 @@ mod choose;
 mod files;
 pub mod load;
 mod reads;
+mod stacked;
 mod stats;
 mod term;
 mod term_back;
@@ -31,10 +32,11 @@ pub use reads::{
     Checked, CheckedCell, Operand, Operation, Read, Reading, Reads, Usage, checked, read, read_all,
     reading,
 };
+pub use stacked::{Keep, Member, Stacked, StacksTerms, encode_group};
 pub use stats::{TokenStats, TokenStatsBack};
 pub use term::{
-    AddAt, AddTerm, ExactTerm, LowRank, LowRankProduct, LowRankRecord, NoTerm, Term, TermSlot,
-    TermUse, borrow_slot, check_slot, product_with, rounded, slot_use,
+    AddAt, AddTerm, ExactTerm, GroupTerm, LowRank, LowRankProduct, LowRankRecord, LowRankStacked,
+    NoTerm, Term, TermSlot, TermUse, borrow_slot, check_slot, product_with, rounded, slot_use,
 };
 pub use term_back::{
     ExactTermBack, LowRankBack, LowRankGradient, LowRankGrads, LowRankOuts, ProductGrads,

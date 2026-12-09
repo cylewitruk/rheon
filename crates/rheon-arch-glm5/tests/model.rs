@@ -5732,6 +5732,7 @@ mod terms {
             x: &xb,
             base: Some(&base),
             dy: &dyb,
+            kept: None,
         };
         let slot = Some(((&c, Some(&mut grads)), AddAt::Rounded));
         let back = product_back_with::<Backend, Dense, Grown>;
@@ -5779,6 +5780,7 @@ mod terms {
             x: &short,
             base: Some(&base),
             dy: &dyb,
+            kept: None,
         };
         let slot = Some(((&c, Some(&mut grads)), AddAt::Rounded));
         let asked = ProductGrads::input(None);

@@ -475,6 +475,7 @@ where
                     x,
                     base: base.as_ref(),
                     dy: dscores,
+                    kept: None,
                 };
                 let ends = (weights, terms, &mut *grads);
                 let fold = head.as_deref_mut();
@@ -953,7 +954,7 @@ fn table_again<B: Linear<Q>, Q: QuantFormat, T: TermBack<B>>(
     out: &mut B::Buffer,
 ) -> Result<Option<B::Buffer>> {
     let stored = (params.dtype, WeightArithmetic::Stored);
-    product_again_with::<B, Q, T>(backend, batch, stored, &weights.head, head, x, out)
+    product_again_with::<B, Q, T>(backend, batch, stored, &weights.head, head, (x, None), out)
 }
 
 /// What a table head's call of `score_again` and `score_back` holds of its own, asked `asked`: its term's scratch and the base

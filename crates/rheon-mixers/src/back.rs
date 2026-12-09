@@ -12,7 +12,7 @@ use rheon_layers_attn::{
     RotateBack, RotateParams, Sources, Span,
 };
 use rheon_layers_base::{
-    AddGradient, BiasedLinear, Binary, Contribution, CopyRows, ElementwiseBack, LinearBack,
+    AddGradient, BiasedLinear, Binary, Contribution, CopyRows, ElementwiseBack, Keep, LinearBack,
     LinearGrad, Product, ProductGrads, RmsNormOnceBack, Shares, TermBack, TermRows, TermSlot,
     TrainedSlot, Unary, record_slot, trained_slot, trains,
 };
@@ -47,6 +47,7 @@ pub type LayerBack<'a, 'r, 'g, B, Q, M, T> = (
     &'a <M as Mixer<B, Q>>::Weights,
     &'a <M as Mixer<B, Q>>::Terms<&'r <T as rheon_layers_base::Term<B>>::Record>,
     &'g mut <M as Mixer<B, Q>>::Terms<<T as TermBack<B>>::Grads>,
+    Option<&'a Keep<B>>,
 );
 
 /// The backward of a [`Mixer`].
@@ -92,7 +93,7 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        (weights, terms, grads): LayerBack<'_, '_, '_, B, Q, Self, T>,
+        (weights, terms, grads, kept): LayerBack<'_, '_, '_, B, Q, Self, T>,
         shape: StepShape,
         states: StatesBack<'_, '_, B, Self::State>,
         operands: (&B::Buffer, Option<&B::Buffer>),
@@ -126,7 +127,7 @@ where
                             backend,
                             batch,
                             p,
-                            (w, t, g),
+                            (w, t, g, kept),
                             shape,
                             states,
                             operands,
@@ -149,7 +150,7 @@ where
                             backend,
                             batch,
                             p,
-                            (w, t, g),
+                            (w, t, g, kept),
                             shape,
                             states,
                             operands,
@@ -176,7 +177,7 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        (weights, terms, grads): LayerBack<'_, '_, '_, B, Q, Self, T>,
+        (weights, terms, grads, kept): LayerBack<'_, '_, '_, B, Q, Self, T>,
         shape: StepShape,
         states: StatesBack<'_, '_, B, Self::State>,
         operands: (&B::Buffer, Option<&B::Buffer>),
@@ -187,13 +188,31 @@ where
             (Or::First(p), Or::First(w)) => {
                 let t = first_of(terms.as_ref(), &empty.0)?;
                 with_first(grads, |g| {
-                    A::encode_back::<T>(backend, batch, p, (w, t, g), shape, states, operands, dx)
+                    A::encode_back::<T>(
+                        backend,
+                        batch,
+                        p,
+                        (w, t, g, kept),
+                        shape,
+                        states,
+                        operands,
+                        dx,
+                    )
                 })
             }
             (Or::Second(p), Or::Second(w)) => {
                 let t = second_of(terms.as_ref(), &empty.1)?;
                 with_second(grads, |g| {
-                    C::encode_back::<T>(backend, batch, p, (w, t, g), shape, states, operands, dx)
+                    C::encode_back::<T>(
+                        backend,
+                        batch,
+                        p,
+                        (w, t, g, kept),
+                        shape,
+                        states,
+                        operands,
+                        dx,
+                    )
                 })
             }
             _ => Err(mixed()),
@@ -695,7 +714,7 @@ where
             batch,
             stored,
             terms.gates,
-            x,
+            (x, None),
             &mut gates,
         )?;
         let grouped = (&weights.grouped, &terms.grouped);
@@ -772,7 +791,12 @@ where
                 batch,
                 &weights.gates,
                 slot,
-                (x, base.as_ref(), dgates),
+                TermRows {
+                    x,
+                    base: base.as_ref(),
+                    dy: dgates,
+                    kept: None,
+                },
                 &mut shares,
             )?;
         }
@@ -814,7 +838,9 @@ where
                 width: usize,
                 which: Which| {
         let mut out = cx.alloc(width)?;
-        let base = product.again_slot::<Q, T>(cx.backend, batch, stored, slot, x, &mut out)?;
+        let kept = cx.kept(which.slot());
+        let base =
+            product.again_slot::<Q, T>(cx.backend, batch, stored, slot, (x, kept), &mut out)?;
         Ok::<_, Error>(match norm(batch, which, &out)? {
             Some(normed) => (
                 normed,
@@ -887,7 +913,12 @@ where
             batch,
             product,
             slot,
-            (x, remade.base.as_ref(), &dq),
+            TermRows {
+                x,
+                base: remade.base.as_ref(),
+                dy: &dq,
+                kept: cx.kept("queries"),
+            },
             shares,
         )?;
     }
@@ -906,7 +937,12 @@ where
         batch,
         keys,
         slots.keys,
-        (x, remade_keys.base.as_ref(), &dk),
+        TermRows {
+            x,
+            base: remade_keys.base.as_ref(),
+            dy: &dk,
+            kept: cx.kept("keys"),
+        },
         shares,
     )?;
     let dv = norm_back(batch, Which::Values, remade_values.pre.as_ref(), dv)?;
@@ -915,19 +951,24 @@ where
         batch,
         values,
         slots.values,
-        (x, remade_values.base.as_ref(), &dv),
+        TermRows {
+            x,
+            base: remade_values.base.as_ref(),
+            dy: &dv,
+            kept: cx.kept("values"),
+        },
         shares,
     )
 }
 
-/// A product's backward, from `dy`, of rows `x` and the base output its term read (`rows`): its share of the input's gradient, to
-/// `shares`, if it is asked for, and its term's gradients, if it trains.
+/// A product's backward of `rows`: its share of the input's gradient, to `shares`, if it is asked for, and its term's gradients, if
+/// it trains.
 fn share<B, Q, T>(
     cx: &KeysCx<'_, B>,
     batch: &mut B::Batch,
     product: &Product<B::Matrix, B>,
     slot: TrainedSlot<'_, T::Record, T::Grads>,
-    (x, base, dy): (&B::Buffer, Option<&B::Buffer>, &B::Buffer),
+    rows: TermRows<'_, B>,
     shares: &mut Shares<'_, B>,
 ) -> Result<()>
 where
@@ -939,7 +980,6 @@ where
         return Ok(());
     }
     let stored = (cx.params.dtype, WeightArithmetic::Stored);
-    let rows = TermRows { x, base, dy };
     let asked = ProductGrads::input(shares.share());
     product.back_slot::<Q, T>(cx.backend, batch, stored, slot, rows, asked)
 }
@@ -967,7 +1007,7 @@ where
     let base = match record_slot(&slot) {
         Some(record) if T::READS_BASE => {
             let mut out = cx.alloc(cx.hidden)?;
-            product.again_slot::<Q, T>(b, batch, stored, Some(record), x, &mut out)?
+            product.again_slot::<Q, T>(b, batch, stored, Some(record), (x, None), &mut out)?
         }
         _ => None,
     };
@@ -981,6 +1021,7 @@ where
         x,
         base: base.as_ref(),
         dy,
+        kept: None,
     };
     let asked = ProductGrads::input(dx.as_mut().map(Contribution::written));
     product.back_slot::<Q, T>(b, batch, stored, slot, rows, asked)?;
@@ -1002,7 +1043,7 @@ where
         backend: &B,
         batch: &mut B::Batch,
         params: &Self::Params,
-        (weights, terms, grads): LayerBack<'_, '_, '_, B, Q, Self, T>,
+        (weights, terms, grads, kept): LayerBack<'_, '_, '_, B, Q, Self, T>,
         _: StepShape,
         states: StatesBack<'_, '_, B, Rows>,
         (x, dy): (&B::Buffer, Option<&B::Buffer>),
@@ -1016,13 +1057,7 @@ where
             held,
             mut written,
         } = states;
-        let spans: Vec<Span> = held
-            .iter()
-            .map(|held| Span {
-                start: held.at.start + params.shift,
-                rows: held.at.rows,
-            })
-            .collect();
+        let spans = KeysCx::<B>::spans(held, params.shift);
         let cx = KeysCx {
             backend,
             params: p,
@@ -1030,6 +1065,8 @@ where
             rows,
             spans: &spans,
             shift: params.shift,
+            keep: None,
+            kept,
         };
         let (rotation, turns) = (&params.rotation, &weights.rotation);
         let sizes = |heads| rotate_params::<B, R>(p, rotation, heads);

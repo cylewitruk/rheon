@@ -74,6 +74,8 @@ mod term;
 pub use back::Fold;
 #[cfg(feature = "base")]
 pub use base::{Matrix, Stored};
+#[cfg(feature = "base")]
+pub use term::{LowRankCounts, low_rank_counts};
 
 /// The CPU backend.
 #[derive(Clone, Copy, Debug, Default)]

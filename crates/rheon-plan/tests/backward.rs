@@ -4,15 +4,15 @@ use std::{assert_matches, collections::BTreeSet, convert::Infallible};
 
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Activations, Architecture, DType, Dense, Error, Expert, ParamKey, ParamUse, RecordArithmetic,
-    Result, Set,
+    Activations, Architecture, DType, Dense, Error, Expert, ParamKey, ParamUse, ProductKey,
+    RecordArithmetic, Result, Set,
     capability::{Stats, Trains},
     ir::{
         Back, Block, Effect, Fragment, FragmentInput, FragmentOutput, FragmentStage, GradientUse,
         Grads, Lane, Operands, PlanCtx, Seeds, Signature, Stage, StateUse, StepPlan, StepShape,
         Training, ValueId, ValueKind, backward,
     },
-    lower::{self, Arch, ArchBack, LowerCx},
+    lower::{self, Arch, ArchBack, Captures, LowerCx},
     params::Lent,
 };
 
@@ -251,6 +251,7 @@ fn a_backward_of_a_backward_is_refused() {
         }),
         states: Vec::new(),
         reads: Vec::new(),
+        forward: None,
     };
     let outer = Back {
         of: Block::Back(Box::new(inner)),
@@ -260,6 +261,7 @@ fn a_backward_of_a_backward_is_refused() {
         }),
         states: Vec::new(),
         reads: Vec::new(),
+        forward: None,
     };
     plan.push(Block::Back(Box::new(outer)), Lane::Gpu, [input], [dy]);
     assert_matches!(plan.validate(), Err(Error::InvalidConfig(_)));
@@ -513,6 +515,7 @@ fn declared(inputs: Vec<ValueKind>, outputs: Vec<ValueKind>) -> Block {
         operands: Operands::Declared(Signature { inputs, outputs }),
         states: Vec::new(),
         reads: Vec::new(),
+        forward: None,
     }))
 }
 
@@ -1078,4 +1081,49 @@ fn a_fragment_that_doesnt_stand_for_one_stateless_block_is_refused() {
         let at = split.plan.push(Block::Best, Lane::Gpu, [split.out], [best]);
         split.plan.stages_mut()[at].origin = 2;
     });
+}
+
+#[test]
+fn captures_are_kept_by_their_forward_stages_place_and_key_and_taken_once() {
+    let Layer {
+        mut plan, stats, ..
+    } = layer();
+    // The exit at the feed's origin, as a pass's replacements share theirs: captures are kept by place, not origin.
+    plan.stages_mut()[3].origin = plan.stages()[2].origin;
+    let seeds = Seeds {
+        values: vec![stats],
+        ..Seeds::default()
+    };
+    let derived = backward(&plan, &seeds).unwrap();
+    // Each backward names its forward stage's place: the feed is the plan's third stage.
+    let of_feed = (derived.plan.stages().iter()).find_map(|s| match &s.block {
+        Block::Back(back) if back.of == feed(0) => back.forward,
+        _ => None,
+    });
+    assert_eq!(of_feed, Some(2));
+    let [gate, up] =
+        ["parts.0.gate", "parts.0.up"].map(|p| ParamKey::Term(ProductKey::parse(p).unwrap()));
+    let mut captures = Captures::<Backend>::new(&derived.plan, &[gate.clone(), up.clone()]);
+    assert_eq!(captures.wanted(2).count(), 2);
+    // The embedding and the entry have no backward: nothing of theirs is wanted.
+    assert_eq!(captures.wanted(0).count(), 0);
+    assert_eq!(captures.wanted(1).count(), 0);
+    let one = |v: f32| Buffer::from_f32s(&[v]);
+    assert_matches!(
+        captures.put(0, gate.clone(), one(0.0)),
+        Err(Error::InvalidConfig(_))
+    );
+    captures.put(2, gate.clone(), one(1.0)).unwrap();
+    assert_matches!(
+        captures.put(2, gate.clone(), one(9.0)),
+        Err(Error::InvalidConfig(_))
+    );
+    // The same key at another stage of the same origin is apart.
+    captures.put(3, gate.clone(), one(2.0)).unwrap();
+    let taken = captures.take(2);
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[&gate].to_f32s(), [1.0]);
+    assert!(captures.take(2).is_empty());
+    assert_eq!(captures.take(3)[&gate].to_f32s(), [2.0]);
+    assert_eq!(captures.counts(), [2, 2]);
 }

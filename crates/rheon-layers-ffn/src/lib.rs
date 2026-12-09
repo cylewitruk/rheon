@@ -9,9 +9,9 @@ use rheon_core::{
 use std::marker::PhantomData;
 
 use rheon_layers_base::{
-    AddAt, AddGradient, Contribution, CopyRows, Linear, LinearBack, LinearGrad, ProductGrads,
-    Shares, SlotVisit, Term, TermBack, TermRows, TermSlot, TermUse, TrainedSlot,
-    product_again_with, product_back_with, record_slot, trained_slot, trains,
+    AddAt, AddGradient, Contribution, CopyRows, Keep, Linear, LinearBack, LinearGrad, Member,
+    ProductGrads, Shares, SlotVisit, Term, TermBack, TermRows, TermSlot, TermUse, TrainedSlot,
+    encode_group, product_again_with, product_back_with, record_slot, trained_slot, trains,
 };
 
 /// Sizes and activation of a SwiGLU.
@@ -155,8 +155,8 @@ pub trait FeedForward<Q: QuantFormat>: Linear<Q> + SwigluActivation {
 
     /// Encodes [`feed_forward`](Self::feed_forward) with `terms`, each product's term `T`, if it has one: the gate's and the up
     /// projection's added before the activation, the down projection's after. With none, it is `feed_forward` itself. The
-    /// default runs the products one by one, each with its term; backends override it with the grouping their fused form uses,
-    /// the terms after their products, so that terms at their identity give that form's bytes.
+    /// default runs [`swiglu_with`]; backends override it with the grouping their fused form uses, the terms after their products,
+    /// so that terms at their identity give that form's bytes.
     #[expect(
         clippy::too_many_arguments,
         reason = "the operands of a layer and its terms"
@@ -174,53 +174,124 @@ pub trait FeedForward<Q: QuantFormat>: Linear<Q> + SwigluActivation {
     where
         Self: Sized,
     {
-        if terms.gate.is_none() && terms.up.is_none() && terms.down.is_none() {
-            return self.feed_forward(batch, params, weights, arithmetic, x, out);
-        }
-        check_weights::<Self, Q>(self, params, weights)?;
-        let (hidden, between) = (params.hidden, params.intermediate);
-        let rows = params.count::<Self>(x);
-        params.rows(rows).check_bytes(x.byte_len())?;
-        params.rows(rows).check_bytes(out.byte_len())?;
-        let inner = params.inner(rows);
-        let [mut gate_out, mut up_out, mut act] = [
-            self.alloc_unset(&inner)?,
-            self.alloc_unset(&inner)?,
-            self.alloc_unset(&inner)?,
-        ];
-        let dtype = params.dtype;
-        // A product of `matrix`, `[outputs, inputs]`, with its term, if it has one.
-        let product = |batch: &mut Self::Batch,
-                       (matrix, arithmetic, [outputs, inputs]): (
-            &Self::Matrix,
-            WeightArithmetic,
-            [usize; 2],
-        ),
-                       term: Option<(&T::Record, AddAt)>,
-                       x: &Self::Buffer,
-                       out: &mut Self::Buffer| match term {
-            None => self.matmul(batch, dtype, arithmetic, matrix, x, out),
-            Some((record, at)) => {
-                let usage = TermUse {
-                    dtype,
-                    arithmetic,
-                    at,
-                    inputs,
-                    outputs,
-                };
-                T::product::<Q>(self, batch, usage, matrix, record, x, out)
-            }
-        };
-        batch.atomically(|batch| {
-            let gate = (&weights.gate, arithmetic.gate, [between, hidden]);
-            product(batch, gate, terms.gate, x, &mut gate_out)?;
-            let up = (&weights.up, arithmetic.up, [between, hidden]);
-            product(batch, up, terms.up, x, &mut up_out)?;
-            self.swiglu(batch, params, &gate_out, &up_out, &mut act)?;
-            let down = (&weights.down, arithmetic.down, [hidden, between]);
-            product(batch, down, terms.down, &act, out)
-        })
+        let layer = (params, weights, arithmetic, terms);
+        swiglu_with::<Self, Q, T>(self, batch, layer, x, out, None)
     }
+
+    /// Encodes [`feed_forward_with`](Self::feed_forward_with), keeping in `keep` what the gate's and the up's terms keep for their
+    /// backward where it wants it. By default it is `feed_forward_with`, keeping nothing, so a backend's override of that keeps
+    /// its grouping; a backend whose form is [`swiglu_with`]'s opts in by running it with `keep`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the operands of a layer and its terms"
+    )]
+    fn feed_forward_kept<T: Term<Self>>(
+        &self,
+        batch: &mut Self::Batch,
+        params: &SwigluParams,
+        weights: &SwigluWeights<Self::Matrix>,
+        arithmetic: &SwigluWeights<WeightArithmetic>,
+        terms: &SwigluTerms<'_, T::Record>,
+        x: &Self::Buffer,
+        (out, _): (&mut Self::Buffer, &mut Keep<Self>),
+    ) -> Result<()>
+    where
+        Self: Sized,
+    {
+        self.feed_forward_with::<T>(batch, params, weights, arithmetic, terms, x, out)
+    }
+}
+
+/// Encodes a SwiGLU with terms, `layer`, on rows `x`, into `out`: with none, [`FeedForward::feed_forward`] itself; else its
+/// products one by one, each with its term, but the gate's and the up's that its term kind runs together ([`encode_group`]), which
+/// keep what their backward reads in `keep` where it wants it.
+pub fn swiglu_with<B: FeedForward<Q>, Q: QuantFormat, T: Term<B>>(
+    backend: &B,
+    batch: &mut B::Batch,
+    (params, weights, arithmetic, terms): SwigluLayer<'_, B::Matrix, T::Record>,
+    x: &B::Buffer,
+    out: &mut B::Buffer,
+    keep: Option<&mut Keep<B>>,
+) -> Result<()> {
+    if terms.gate.is_none() && terms.up.is_none() && terms.down.is_none() {
+        return backend.feed_forward(batch, params, weights, arithmetic, x, out);
+    }
+    check_weights::<B, Q>(backend, params, weights)?;
+    let (hidden, between) = (params.hidden, params.intermediate);
+    let rows = params.count::<B>(x);
+    params.rows(rows).check_bytes(x.byte_len())?;
+    params.rows(rows).check_bytes(out.byte_len())?;
+    let inner = params.inner(rows);
+    let [mut gate_out, mut up_out, mut act] = [
+        backend.alloc_unset(&inner)?,
+        backend.alloc_unset(&inner)?,
+        backend.alloc_unset(&inner)?,
+    ];
+    let dtype = params.dtype;
+    let usage = |which: Projection, [outputs, inputs]: [usize; 2]| TermUse {
+        dtype,
+        arithmetic: *arithmetic.of(which),
+        at: terms.of(which).map_or(AddAt::Rounded, |(_, at)| at),
+        inputs,
+        outputs,
+    };
+    // Product `which` of `x`, `[outputs, inputs]`, with its term, if it has one.
+    let product = |batch: &mut B::Batch,
+                   which: Projection,
+                   shape: [usize; 2],
+                   x: &B::Buffer,
+                   out: &mut B::Buffer| {
+        let (matrix, arithmetic) = (weights.of(which), *arithmetic.of(which));
+        match *terms.of(which) {
+            None => backend.matmul(batch, dtype, arithmetic, matrix, x, out),
+            Some((record, _)) => {
+                T::product::<Q>(backend, batch, usage(which, shape), matrix, record, x, out)
+            }
+        }
+    };
+    let inner_shape = [between, hidden];
+    let pair = [Projection::Gate, Projection::Up];
+    batch.atomically(|batch| {
+        let mut members = [
+            Member {
+                name: "gate".into(),
+                usage: usage(Projection::Gate, inner_shape),
+                slot: terms.gate,
+                biased: false,
+                out: &mut gate_out,
+            },
+            Member {
+                name: "up".into(),
+                usage: usage(Projection::Up, inner_shape),
+                slot: terms.up,
+                biased: false,
+                out: &mut up_out,
+            },
+        ];
+        let kept = encode_group::<B, T>(
+            backend,
+            batch,
+            x,
+            &mut members,
+            keep.as_deref(),
+            |batch, i, out| product(batch, pair[i], inner_shape, x, out),
+            |batch, i, out| {
+                let which = pair[i];
+                backend.matmul(
+                    batch,
+                    dtype,
+                    *arithmetic.of(which),
+                    weights.of(which),
+                    x,
+                    out,
+                )
+            },
+        )?;
+        backend.swiglu(batch, params, &gate_out, &up_out, &mut act)?;
+        product(batch, Projection::Down, [hidden, between], &act, out)?;
+        // Kept only once the whole layer is encoded.
+        keep.map_or(Ok(()), |keep| keep.keep_all(kept))
+    })
 }
 
 /// Fails unless `weights` are the shapes a layer of `params` needs: gate and up `[intermediate, hidden]`, down
@@ -250,6 +321,25 @@ pub fn check_weights<B: Linear<Q>, Q: QuantFormat>(
 
 /// Each product's term, if it has one, and where it is added.
 pub type SwigluTerms<'a, R> = SwigluWeights<Option<(&'a R, AddAt)>>;
+
+/// A SwiGLU with terms: its parameters, its products' matrices `M`, the weights each uses, and their terms of records `R`.
+pub type SwigluLayer<'a, M, R> = (
+    &'a SwigluParams,
+    &'a SwigluWeights<M>,
+    &'a SwigluWeights<WeightArithmetic>,
+    &'a SwigluTerms<'a, R>,
+);
+
+/// A SwiGLU's terms of records `R` in a backward: the terms, the gradients in progress `G` of those that train, and what their
+/// forward kept, if anything.
+pub type SwigluTermsBack<'a, 'g, B, R, G> = (
+    &'a SwigluTerms<'a, R>,
+    &'g mut SwigluGrads<G>,
+    Option<&'a Keep<B>>,
+);
+
+/// A SwiGLU's terms with their gradients in progress, and what their forward kept, if anything.
+pub type SwigluKept<'a, B, R, G> = (SwigluTrained<'a, R, G>, Option<&'a Keep<B>>);
 
 /// Visits a SwiGLU's term slots by name: `gate`, `up` and `down`.
 pub fn swiglu_slots<R>(
@@ -356,8 +446,8 @@ pub trait FeedForwardBack<Q: QuantFormat>:
     }
 
     /// Encodes [`feed_forward_back`](Self::feed_forward_back) of a layer with `terms`, each product's term `T`, if it has one, and
-    /// their gradients in progress, `grads`, of those that train: the gradient of the forward's `x` from `dy` (`operands`), if
-    /// `dx` is given, and the terms' gradients. With no terms, it is `feed_forward_back` itself. The default runs
+    /// their gradients in progress, `grads`, of those that train, and what their forward `kept`, if anything: the gradient of the
+    /// forward's `x` from `dy` (`operands`), if `dx` is given, and the terms' gradients. With no terms, it is `feed_forward_back` itself. The default runs
     /// [`swiglu_back_with`] on the layer's products.
     #[expect(
         clippy::too_many_arguments,
@@ -369,7 +459,7 @@ pub trait FeedForwardBack<Q: QuantFormat>:
         params: &SwigluParams,
         weights: &SwigluWeights<Self::Matrix>,
         arithmetic: &SwigluWeights<WeightArithmetic>,
-        (terms, grads): (&SwigluTerms<'_, T::Record>, &mut SwigluGrads<T::Grads>),
+        (terms, grads, kept): SwigluTermsBack<'_, '_, Self, T::Record, T::Grads>,
         operands: [&Self::Buffer; 2],
         dx: Option<Contribution<'_, Self>>,
     ) -> Result<()>
@@ -392,7 +482,7 @@ pub trait FeedForwardBack<Q: QuantFormat>:
             dtype: params.dtype,
             format: PhantomData,
         };
-        swiglu_back_with::<Self, T, _>(self, batch, params, &products, slots, operands, dx)
+        swiglu_back_with::<Self, T, _>(self, batch, params, &products, (slots, kept), operands, dx)
     }
 }
 
@@ -440,15 +530,15 @@ impl<M> SwigluWeights<M> {
 /// What [`swiglu_back_with`] runs of each of a SwiGLU's products: made again with its term, as its forward made it, and its
 /// backward with its term.
 pub trait SwigluProducts<B: LinearGrad, T: TermBack<B>> {
-    /// Encodes the product `which` of rows `x` again, with the term in `slot`, into `out`, and gives the base output a term that
-    /// reads it read.
+    /// Encodes the product `which` of rows `x` again, with the term in `slot`, into `out`, from what its forward kept, if
+    /// anything, and gives the base output a term that reads it read.
     fn again(
         &self,
         backend: &B,
         batch: &mut B::Batch,
         which: Projection,
         slot: TermSlot<&T::Record>,
-        x: &B::Buffer,
+        x: (&B::Buffer, Option<&B::Buffer>),
         out: &mut B::Buffer,
     ) -> Result<Option<B::Buffer>>;
 
@@ -484,7 +574,7 @@ where
         batch: &mut B::Batch,
         which: Projection,
         slot: TermSlot<&T::Record>,
-        x: &B::Buffer,
+        x: (&B::Buffer, Option<&B::Buffer>),
         out: &mut B::Buffer,
     ) -> Result<Option<B::Buffer>> {
         let types = (self.dtype, *self.arithmetic.of(which));
@@ -509,7 +599,7 @@ where
 }
 /// Encodes a SwiGLU's backward with terms, `slots`, from its products' and its activation's: the gradient of the forward's `x` from
 /// `dy` (`operands`), if `dx` is given, and the gradients of the terms that train. It makes the gate and up products and the
-/// activation again; then runs the down product's backward, and, where `dx` or the gate's or the up's term needs them, the
+/// activation again, from what the gate's and up's terms kept in `kept`, if anything; then runs the down product's backward, and, where `dx` or the gate's or the up's term needs them, the
 /// activation's, the gate's and the up's. The up's share of `dx` is added to the gate's, and the whole is then added once. Either all
 /// of it is encoded, or, if it fails, none.
 pub fn swiglu_back_with<B, T, P>(
@@ -517,7 +607,7 @@ pub fn swiglu_back_with<B, T, P>(
     batch: &mut B::Batch,
     params: &SwigluParams,
     products: &P,
-    slots: SwigluTrained<'_, T::Record, T::Grads>,
+    (slots, kept): SwigluKept<'_, B, T::Record, T::Grads>,
     [x, dy]: [&B::Buffer; 2],
     dx: Option<Contribution<'_, B>>,
 ) -> Result<()>
@@ -542,12 +632,13 @@ where
     let inner = gradients(params.intermediate);
     let [mut dact, mut dgate, mut dup] = [alloc(&inner)?, alloc(&inner)?, alloc(&inner)?];
     batch.atomically(|batch| {
+        let kept = |name: &str| kept.and_then(|kept| kept.get(name));
         let gate_base = products.again(
             backend,
             batch,
             Projection::Gate,
             record_slot(&gate),
-            x,
+            (x, kept("gate")),
             &mut gate_out,
         )?;
         let up_base = products.again(
@@ -555,20 +646,26 @@ where
             batch,
             Projection::Up,
             record_slot(&up),
-            x,
+            (x, kept("up")),
             &mut up_out,
         )?;
         backend.swiglu(batch, params, &gate_out, &up_out, &mut act)?;
         let down_base = match record_slot(&down) {
             Some(slot) if T::READS_BASE => {
                 let mut out = alloc(&params.rows(rows))?;
-                products.again(backend, batch, Projection::Down, Some(slot), &act, &mut out)?
+                let act = (&act, None);
+                products.again(backend, batch, Projection::Down, Some(slot), act, &mut out)?
             }
             _ => None,
         };
         let asked = ProductGrads::input(inner_asked.then(|| Contribution::written(&mut dact)));
         let base = down_base.as_ref();
-        let rows_of = TermRows { x: &act, base, dy };
+        let rows_of = TermRows {
+            x: &act,
+            base,
+            dy,
+            kept: None,
+        };
         products.back(backend, batch, Projection::Down, down, rows_of, asked)?;
         if !inner_asked {
             return Ok(());
@@ -579,10 +676,10 @@ where
         ];
         backend.swiglu_back(batch, params, [&gate_out, &up_out], &dact, written)?;
         let parts = [
-            (Projection::Gate, gate, gate_base, &dgate),
-            (Projection::Up, up, up_base, &dup),
+            (Projection::Gate, gate, gate_base, &dgate, kept("gate")),
+            (Projection::Up, up, up_base, &dup, kept("up")),
         ];
-        for (which, slot, base, dy) in parts {
+        for (which, slot, base, dy, kept) in parts {
             if !shares.asked() && !trains(&slot) {
                 continue;
             }
@@ -590,6 +687,7 @@ where
                 x,
                 base: base.as_ref(),
                 dy,
+                kept,
             };
             let asked = ProductGrads::input(shares.share());
             products.back(backend, batch, which, slot, rows_of, asked)?;

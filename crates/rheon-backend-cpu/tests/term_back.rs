@@ -64,6 +64,7 @@ fn low_rank_back(
                 x: &x,
                 base: None,
                 dy: &dy,
+                kept: None,
             };
             let asked = TermGrads {
                 params: (asked != Asked::Dx).then_some(&mut grads),
@@ -225,6 +226,7 @@ fn product_back(
             x: &x,
             base: None,
             dy: &dy,
+            kept: None,
         };
         let dx = Some(if onto.is_some() {
             Contribution::added(&mut dx)
@@ -252,6 +254,7 @@ fn a_products_backward_without_a_term_is_linear_backs() {
             x: &xb,
             base: None,
             dy: &dyb,
+            kept: None,
         };
         let dx = Some(Contribution::written(&mut got));
         let asked = ProductGrads { dx, fold: None };
@@ -351,6 +354,7 @@ fn a_term_is_given_a_base_output_only_if_it_reads_it() {
             x: &ones,
             base,
             dy: &ones,
+            kept: None,
         };
         run(|b, batch| {
             let mut grads = LowRank::grads(b, &record)?;
@@ -387,6 +391,7 @@ fn a_refused_backward_leaves_its_batch_as_it_was() {
             x: &xb,
             base: None,
             dy: &dyb,
+            kept: None,
         };
         let slot = Some(((&record, Some(&mut grads)), AddAt::Rounded));
         let written = Some(Contribution::written(&mut dx));
@@ -421,6 +426,7 @@ fn a_matrix_gradient_of_other_sizes_is_refused_with_nothing_encoded() {
             x: &xb,
             base: None,
             dy: &dyb,
+            kept: None,
         };
         let slot = Some(((&record, Some(&mut grads)), AddAt::Rounded));
         let asked = ProductGrads {
