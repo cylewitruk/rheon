@@ -194,6 +194,10 @@ pub struct Scripted {
     failing: Option<usize>,
     /// Whether that failure is a link lost for good.
     losing: bool,
+    /// After how many chunks of a prompt a read stops, as if asked to.
+    stopping: Option<usize>,
+    /// The ids each read says it reused and read again, as an engine with saved points says.
+    reporting: (usize, usize),
     prompts: Option<mpsc::Sender<Vec<u32>>>,
 }
 
@@ -209,6 +213,8 @@ impl Scripted {
             gate: None,
             failing: None,
             losing: false,
+            stopping: None,
+            reporting: (0, 0),
             prompts: None,
         }
     }
@@ -235,12 +241,33 @@ impl Scripted {
         self
     }
 
+    /// Stops each read after `chunks` chunks of its prompt, as a read stops when asked to.
+    #[must_use]
+    pub const fn stopping_after(mut self, chunks: usize) -> Self {
+        self.stopping = Some(chunks);
+        self
+    }
+
+    /// Says each read reused `reused` of its prompt's ids and read `again` of the rest again, as an engine with saved points says, the
+    /// rest read; it reads the same as without.
+    #[must_use]
+    pub const fn reporting(mut self, reused: usize, again: usize) -> Self {
+        self.reporting = (reused, again);
+        self
+    }
+
+    /// Reads prompts in chunks of `chunk` ids.
+    #[must_use]
+    pub fn reading_in(mut self, chunk: usize) -> Self {
+        self.chunk = chunk.max(1);
+        self
+    }
+
     /// Reads prompts in chunks of `chunk` ids, each after a word from `gate`.
     #[must_use]
     pub fn chunked(mut self, chunk: usize, gate: mpsc::Receiver<()>) -> Self {
-        self.chunk = chunk.max(1);
         self.gate = Some(gate);
-        self
+        self.reading_in(chunk)
     }
 
     /// The pick under `limit`, with log probabilities if `chooser` asks for them.
@@ -309,11 +336,12 @@ impl TokenEngine for Scripted {
             let _ = prompts.send(ids.to_vec());
         }
         let mut read = 0;
-        for chunk in ids.chunks(self.chunk) {
+        for (n, chunk) in ids.chunks(self.chunk).enumerate() {
             if let Some(gate) = &self.gate {
                 let _ = gate.recv();
             }
-            if how.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            if how.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) || self.stopping == Some(n)
+            {
                 return Ok(Read {
                     reused: 0,
                     read,
@@ -324,10 +352,13 @@ impl TokenEngine for Scripted {
             read += chunk.len();
         }
         self.held = Some(self.choose(chooser, limit));
+        // What it says it reused it didn't read, as an engine with saved points: `reused` and `read` make the prompt.
+        let (reused, again) = self.reporting;
+        let reused = reused.min(read);
         Ok(Read {
-            reused: 0,
-            read,
-            again: 0,
+            reused,
+            read: read - reused,
+            again: again.min(read - reused),
             stopped: false,
         })
     }

@@ -1,7 +1,10 @@
 //! What the server's tests share: a server on the made-up format, requests to it, and its replies read back.
 #![allow(dead_code, reason = "each test uses a part of it")]
 
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Router,
@@ -12,7 +15,7 @@ use rheon_chat::{
     Conversation, Format as _, Settings,
     made::{Made, Scripted, script},
 };
-use rheon_serve::{Config, Stamps, Telemetry, router};
+use rheon_serve::{Config, Lines, Stamps, router};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 
@@ -114,7 +117,7 @@ pub fn tools() -> Vec<Value> {
 pub fn traced() -> (Config, mpsc::Receiver<Value>) {
     let (lines, receiver) = mpsc::channel();
     let config = Config {
-        telemetry: Telemetry::To(lines),
+        telemetry: Lines::To(lines),
         ..config()
     };
     (config, receiver)
@@ -221,4 +224,35 @@ pub async fn both(text: &str, request: &Value) -> Value {
     assert_eq!(Value::Array(choices), whole["choices"], "{text}");
     assert_eq!(usage, whole["usage"], "{text}");
     whole
+}
+
+/// Waits until the health body satisfies `ready`.
+pub async fn health_until(server: &Router, ready: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let (_, body) = get(server, "/health").await;
+        let body: Value = serde_json::from_str(&body).unwrap();
+        if ready(&body) {
+            return body;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "health never became ready: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A streamed reply's body, opened.
+pub async fn open(server: &Router, body: &Value) -> axum::body::BodyDataStream {
+    let request = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = tokio::time::timeout(WAIT, server.clone().oneshot(request))
+        .await
+        .expect("a request that didn't end")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().into_data_stream()
 }

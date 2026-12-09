@@ -1,6 +1,7 @@
 //! The engine thread: it owns the engine and runs one admitted request at a time, in order of arrival.
 
 use std::{
+    fmt::Write as _,
     num::NonZeroUsize,
     panic::{self, AssertUnwindSafe},
     sync::{
@@ -13,7 +14,8 @@ use std::{
 
 use rheon_chat::{Error, Event, Finish, Format, Listen, Prepared, Report, run_prepared};
 use rheon_sample::{Pick, TokenEngine};
-use serde_json::json;
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tokio::{
     runtime::{self, Runtime},
     sync::{mpsc, oneshot},
@@ -36,6 +38,8 @@ pub struct Job<F: Format> {
     pub done: oneshot::Sender<Outcome>,
     /// Set when the client leaves; the engine sets it too when the send budget runs out.
     pub stop: Arc<Stop>,
+    /// The request's id, if traces are written: the engine writes its own line for the request once it has run it.
+    pub traced: Option<String>,
 }
 
 /// A request's stop flag, and whether the engine set it for want of budget, with the time it had waited: known to the request's
@@ -252,7 +256,7 @@ pub fn spawn<F, E, M>(
     make: M,
     mut inbox: Inbox<F>,
     status: Arc<Status>,
-    log: Log,
+    (log, traces): (Log, Option<Log>),
     budget: Option<Duration>,
 ) where
     F: Format + Send + Sync + 'static,
@@ -269,8 +273,17 @@ pub fn spawn<F, E, M>(
                 .map_err(|error| error.to_string())?;
             let mut engine = make()?;
             status.set(Status::READY);
+            let mut served = 0;
             while let Some(job) = inbox.next() {
-                work(&*format, &mut engine, job, (&runtime, &status), budget)?;
+                let tracing = (traces.as_ref(), &mut served);
+                work(
+                    &*format,
+                    &mut engine,
+                    job,
+                    (&runtime, &status),
+                    budget,
+                    tracing,
+                )?;
             }
             Ok(())
         }));
@@ -288,17 +301,24 @@ pub fn spawn<F, E, M>(
 }
 
 /// Runs `job`'s choices one after another, sending what they give, unless its client left while it waited; then its outcome. If the
-/// engine can't run again, marks it stopped before the outcome is sent, and fails.
+/// engine can't run again, marks it stopped before the outcome is sent, and fails. A job it runs is the `served`th, which it counts;
+/// with `traces`, it writes the job's trace line.
 fn work<F: Format, E: TokenEngine>(
     format: &F,
     engine: &mut E,
     job: Job<F>,
     (runtime, status): (&Runtime, &Status),
     budget: Option<Duration>,
+    (traces, served): (Option<&Log>, &mut u64),
 ) -> Result<(), String> {
     if job.out.is_closed() || job.stop.is_set() {
         return Ok(());
     }
+    let mut line = (traces.zip(job.traced.as_deref())).map(|(traces, id)| {
+        let line = traced(id, *served, &job.prepared);
+        (traces, line)
+    });
+    *served += 1;
     let mut sink = Sink {
         out: &job.out,
         stop: &job.stop,
@@ -321,11 +341,18 @@ fn work<F: Format, E: TokenEngine>(
             &mut sink,
         ) {
             Ok(report) if report.finish == Finish::Cancelled => {
+                ran(&mut line, &report);
                 ended = Ended::Cancelled;
                 break;
             }
-            Ok(report) => sink.send(Out::Ended(choice, Box::new(report))),
+            Ok(report) => {
+                ran(&mut line, &report);
+                sink.send(Out::Ended(choice, Box::new(report)));
+            }
             Err(error) => {
+                if let Some((_, line)) = &mut line {
+                    line["failed"] = json!(true);
+                }
                 if let Error::EngineLost(_) = error {
                     lost = Some(error.to_string());
                 }
@@ -345,8 +372,43 @@ fn work<F: Format, E: TokenEngine>(
     if lost.is_some() {
         status.set(Status::STOPPED);
     }
+    if let Some((traces, line)) = line {
+        traces.line(line);
+    }
     let _ = job.done.send(Outcome { ended, blocked });
     lost.map_or(Ok(()), Err)
+}
+
+/// The engine's trace line of the request `id`, the `served`th it runs, before its choices: its prompt's digest and its seed.
+fn traced<F: Format>(id: &str, served: u64, prepared: &Prepared<F>) -> Value {
+    let mut digest = Sha256::new();
+    for id in &prepared.encoded().ids {
+        digest.update(id.to_le_bytes());
+    }
+    let digest = digest
+        .finalize()
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        });
+    let seed = prepared.request().choosing.seed.map(u64::cast_signed);
+    json!({"id": id, "served": served, "prompt_sha256": digest, "seed": seed, "replies": [], "stopped_at": null})
+}
+
+/// Adds a choice that `report` ran to the trace `line`, if one is written: its ids and how it finished, and where its read stopped.
+fn ran(line: &mut Option<(&Log, Value)>, report: &Report) {
+    let Some((_, line)) = line else {
+        return;
+    };
+    let reply = json!({"ids": report.reply, "finish": format!("{:?}", report.finish), "reused": report.reused,
+        "again": report.again});
+    if let Some(replies) = line["replies"].as_array_mut() {
+        replies.push(reply);
+    }
+    if let Some(at) = report.stopped_at {
+        line["stopped_at"] = json!(at);
+    }
 }
 
 /// Sends what a run gives to its request's buffer, waiting for room within the send budget; once the client has left or the budget
@@ -495,6 +557,7 @@ mod tests {
                     prefix: 0,
                     reused: 0,
                     again: 0,
+                    stopped_at: None,
                     reply: Vec::new(),
                     reasoning: 0,
                     chooser: rheon_sample::Chooser::greedy(),

@@ -295,7 +295,21 @@ reasoning, else one made per process.
   malformed and schema-valid, ignored field names. No prompts, tool arguments, other headers or raw parser output.
 - **Traces, only when asked for:** full request bodies and the replies' ids, and for Responses requests that name a previous response
   or carry `encrypted_content`, their resolved items with reasoning in plain text, for [plan 31](31-agent-benchmarks.md)'s replay,
-  written to a folder the run names.
+  written to a file the run names (`Config::traces`, a channel of lines; the program's `--traces FILE`, created new and readable by its
+  owner alone, as it holds prompts and tool output, and written out before the program ends). Each line is JSON with
+  the request's `id`, which joins it to its telemetry line; each side writes what it alone knows, when it knows it, so a cancelled
+  request's lines are exact without waiting on each other:
+  - The request's line, written with its telemetry line, refusals and cancellations included: `endpoint`, `status` (as
+    telemetry's), `arrived_s` (seconds since the server started), `body` (as received; one that isn't JSON as text, any bytes that
+    aren't UTF-8 replaced, as replay doesn't resend refusals; none for a body refused unread, as one over the limit; a request
+    refused before it has an id has none), and for
+    those Responses requests `items`: the history the request went on from and its input, as resolved, each reasoning item's text
+    in plain `content`, with no `encrypted_content` (earlier instructions aren't in it, as they aren't carried).
+  - The engine's line, written once it has run the request (none for one it skipped): `served`, its service order from 0;
+    `prompt_sha256`, the rendered prompt's ids, each as 4 little-endian bytes, hashed; `seed`, as resolved; `replies`, each choice
+    it ran with its `ids`, `finish` (`Cancelled` for one stopped), and the prompt ids it `reused` and read `again`; `stopped_at`,
+    where a read stopped during its prompt: the prompt ids the conversation then held; `failed`, if the engine failed, the failing
+    choice's ids not kept (replay is of runs that completed). An engine that panics writes none.
 
 ## Anthropic Messages (after this plan)
 
@@ -443,7 +457,13 @@ health `stopped` (503) and the next request 500, as `Lost` says the link is gone
 its request, a queued one and a later one answering 500 and a queued stream dropped unread logged as 500; another failure leaves
 it ready; on in-process links a peer gone is `Lost` on both channels with no deadline to end the waits, a landing's reader and a
 landing nobody claims included, and a failure the peer reports isn't. Telemetry gives each choice's read and run times
-(`read_s`, `run_s`). Not yet: GLM-5.3-Flash; traces; the rest of the telemetry's times.
+(`read_s`, `run_s`). Traces, when asked for (`--traces FILE`): each request's line (its body as received, arrival, status, and the
+resolved items of Responses requests that go on from what the server holds or sealed, reasoning in plain text) and, for each
+request the engine ran, its line (service order, prompt digest, seed, each choice's ids and finish, where a stopped read ended),
+joined by id. Tests on the made-up format: both lines of whole requests in order, with their exact ids and reuse; a refusal and a
+body that isn't JSON with the request's line alone; a read stopped after two chunks; a chain and sealed reasoning traced in plain
+text, and a message's stray envelope left as it came. Not yet: GLM-5.3-Flash; the rest of the telemetry's times and its run label
+(a request header the harness can set).
 
 ## Not in this plan
 
