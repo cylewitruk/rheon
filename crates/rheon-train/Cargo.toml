@@ -9,9 +9,13 @@ repository.workspace = true
 [dependencies]
 rheon-core.workspace = true
 rheon-layers-base.workspace = true
+rheon-weights-safetensors.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
 
 [dev-dependencies]
 rheon-backend-cpu = { workspace = true, features = ["base"] }
+tempfile = "3.27"
 
 [lints]
 workspace = true

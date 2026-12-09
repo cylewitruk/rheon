@@ -1,6 +1,10 @@
 //! How an update steps a record.
 
-use rheon_core::{Backend, DType, DeviceBuffer as _, Error, Result, TensorDesc};
+use std::collections::BTreeMap;
+
+use rheon_core::{
+    Backend, DType, DeviceBuffer as _, Error, ReadBack, Result, TensorDesc, TensorView,
+};
 use rheon_layers_base::{AdamParams, AdamStep};
 
 /// How an update steps each trained record, from its gradient, into new memory: the record's parameters as they are, until the
@@ -22,6 +26,32 @@ pub trait Optimizer<B: Backend> {
         params: &[&B::Buffer],
         gradients: &[&B::Buffer],
     ) -> Result<(Vec<B::Buffer>, Self::State)>;
+}
+
+/// An optimizer whose state is written to a file and read from one, so that a run stops and goes on.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` can't write or read its state on backend `{B}`",
+    label = "saving and going on need `SavesState` for this optimizer and backend"
+)]
+pub trait SavesState<B: Backend>: Optimizer<B> {
+    /// Its name in a file.
+    const KIND: &'static str;
+
+    /// Its settings, by name, each as its file keeps it: a state goes on only under the same.
+    fn settings(&self) -> BTreeMap<String, String>;
+
+    /// The fields of `state`, by name, none with a `.`, each with its descriptor and bytes, read back.
+    fn write(backend: &B, state: &Self::State) -> Result<Vec<(String, TensorDesc, Vec<u8>)>>
+    where
+        B: ReadBack;
+
+    /// The state of a record of `params` from its `fields`, by name, uploaded. Fails unless they are exactly its fields, each of
+    /// the descriptor its tensor asks.
+    fn read(
+        backend: &B,
+        params: &[&B::Buffer],
+        fields: &BTreeMap<&str, TensorView<'_>>,
+    ) -> Result<Self::State>;
 }
 
 /// Adam, as `torch.optim.Adam` steps (its single-tensor path), without weight decay.
@@ -101,5 +131,70 @@ impl<B: AdamStep> Optimizer<B> for Adam {
             moments.push([next_m, next_v]);
         }
         Ok((next, moments))
+    }
+}
+
+impl<B: AdamStep> SavesState<B> for Adam {
+    const KIND: &'static str = "adam";
+
+    /// Its rate, betas and `eps`, each by its bits.
+    fn settings(&self) -> BTreeMap<String, String> {
+        let bits = |v: f64| format!("{:016x}", v.to_bits());
+        BTreeMap::from([
+            ("rate".into(), bits(self.rate)),
+            ("beta1".into(), bits(self.betas[0])),
+            ("beta2".into(), bits(self.betas[1])),
+            ("eps".into(), bits(self.eps)),
+        ])
+    }
+
+    /// Each tensor's moments, `m{i}` and `v{i}`, `f32`.
+    fn write(backend: &B, state: &Self::State) -> Result<Vec<(String, TensorDesc, Vec<u8>)>>
+    where
+        B: ReadBack,
+    {
+        let mut fields = Vec::with_capacity(2 * state.len());
+        for (i, moments) in state.iter().enumerate() {
+            for (name, moment) in ["m", "v"].into_iter().zip(moments) {
+                let desc = TensorDesc::new(DType::F32, [moment.byte_len() / 4]);
+                fields.push((format!("{name}{i}"), desc, backend.read_back(moment)?));
+            }
+        }
+        Ok(fields)
+    }
+
+    fn read(
+        backend: &B,
+        params: &[&B::Buffer],
+        fields: &BTreeMap<&str, TensorView<'_>>,
+    ) -> Result<Self::State> {
+        if fields.len() != 2 * params.len() {
+            return Err(Error::InvalidConfig(format!(
+                "{} fields of Adam's state, not {}",
+                fields.len(),
+                2 * params.len()
+            )));
+        }
+        let mut state = Vec::with_capacity(params.len());
+        for (i, param) in params.iter().enumerate() {
+            let want = TensorDesc::new(DType::F32, [param.byte_len() / 4]);
+            let moment = |name: &str| {
+                let name = format!("{name}{i}");
+                let view = fields
+                    .get(name.as_str())
+                    .ok_or_else(|| Error::InvalidConfig(format!("Adam's state without {name}")))?;
+                if *view.desc() != want {
+                    return Err(Error::Shape(format!(
+                        "Adam's {name} of {:?}, not {want:?}",
+                        view.desc()
+                    )));
+                }
+                // Held as bytes, as `state` makes them.
+                let bytes = TensorDesc::new(DType::U8, [param.byte_len()]);
+                backend.upload(&TensorView::new(bytes, view.bytes())?)
+            };
+            state.push([moment("m")?, moment("v")?]);
+        }
+        Ok(state)
     }
 }

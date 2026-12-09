@@ -6,14 +6,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
-    fmt::Write as _,
-    fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Read as _, Seek as _, SeekFrom, Write},
+    fs::{self, File},
+    io::{self, BufWriter, Read as _},
     num::NonZero,
     ops::Range,
-    os::unix::fs::{FileExt as _, OpenOptionsExt as _},
-    path::{Path, PathBuf},
-    process,
+    os::unix::fs::FileExt as _,
+    path::Path,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -27,7 +25,9 @@ use rheon_core::{
     records::{COPY_BLOCK, RECORD_ALIGN},
 };
 use rheon_experts::{Reader as _, Stacks};
-use rheon_weights_safetensors::{Laid, Place, Places, Streaming};
+use rheon_weights_safetensors::{
+    Hashing, Laid, Place, Places, Stage, Staging, Streaming, hex, parent_and_name, write_synced,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -37,7 +37,7 @@ use crate::{Disks, Source};
 mod ambiguity;
 mod weights;
 
-pub use weights::FileSum;
+pub use rheon_weights_safetensors::FileSum;
 
 /// The manifest's file name, beside the copy's shards.
 pub const MANIFEST: &str = "rheon-copy.json";
@@ -223,182 +223,23 @@ pub fn write_with<X: Experts, E: Encoding<X::Quant>>(
     encoding: &E,
 ) -> Result<Manifest> {
     let (parent, name) = parent_and_name(dest)?;
-    let mut lock = (OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true))
-    .custom_flags(libc::O_NOFOLLOW)
-    .open(parent.join(format!(".{name}.lock")))?;
-    lock.lock()?;
+    let lock = parent.join(format!(".{name}.lock"));
     let prefix = format!(".{name}.staging.");
-    // The staging folder the lock file names was made by a writer that died: under the lock, none lives.
-    let mut recorded = String::new();
-    lock.read_to_string(&mut recorded).map_err(|_| {
-        Error::InvalidConfig(format!(
-            "the lock file for {} isn't this tool's",
-            dest.display()
-        ))
-    })?;
-    match Record::parse(&recorded) {
-        Record::Unknown => {
-            return Err(Error::InvalidConfig(format!(
-                "the lock file for {} isn't this tool's",
-                dest.display()
-            )));
-        }
-        Record::Staged(token) => {
-            left_behind(&parent.join(format!("{prefix}{token}")), token, source)?;
-        }
-        Record::None => {}
-    }
-    if fs::symlink_metadata(dest).is_ok() {
-        return Err(Error::InvalidConfig(format!(
-            "{} exists already",
-            dest.display()
-        )));
-    }
-    // A staging folder of this run's own, named in the lock file before it exists; one already there is someone else's.
-    let mut tried = 0u32;
-    let (staging, token) = loop {
-        // A fresh random nonce each attempt, so that no other folder, a published copy's included, holds this token.
-        let nonce = nonce()?;
-        let token = format!("{}-{tried}-{nonce}", process::id());
-        let staging = parent.join(format!("{prefix}{token}"));
-        record(&mut lock, &token)?;
+    let stage = Stage {
+        lock: &lock,
+        prefix: &prefix,
+        owner: OWNER,
+    };
+    let staging = Staging::begin(&stage, dest, &[source], || {
         progress(writing, Progress::Naming);
-        match fs::create_dir(&staging) {
-            Ok(()) => break (staging, token),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && tried < 64 => {
-                record(&mut lock, "")?;
-                tried += 1;
-            }
-            Err(error) => {
-                record(&mut lock, "")?;
-                return Err(error.into());
-            }
-        }
-    };
-    let mut staged = Staged(Some(staging.clone()));
-    // The proof that this run made the folder, for a later run that finds it left behind.
-    write_synced(&staging.join(OWNER), token.as_bytes())?;
-    File::open(&staging)?.sync_all()?;
+    })?;
     progress(writing, Progress::Staged);
-    let manifest = fill(catalog, source, stacks, &staging, writing, encoding)?;
+    let manifest = fill(catalog, source, stacks, staging.path(), writing, encoding)?;
     progress(writing, Progress::Publishing);
-    rename_new(&staging, dest)?;
-    staged.0 = None;
-    if let Err(error) = File::open(&parent).and_then(|parent| parent.sync_all()) {
-        return Err(Error::Backend(format!(
-            "{} is published, but syncing its folder failed: {error}",
-            dest.display()
-        )));
-    }
+    let published = staging.publish()?;
     progress(writing, Progress::Published);
-    if let Err(error) = record(&mut lock, "") {
-        return Err(Error::Backend(format!(
-            "{} is published, but clearing its lock file's record failed: {error}",
-            dest.display()
-        )));
-    }
+    published.finish()?;
     Ok(manifest)
-}
-
-/// Names the staging folder of token `token` in the lock file, synced, as a line `staging TOKEN`; none if empty: the folder a
-/// later run removes if this one dies.
-fn record(lock: &mut File, token: &str) -> Result<()> {
-    lock.set_len(0)?;
-    lock.seek(SeekFrom::Start(0))?;
-    if !token.is_empty() {
-        lock.write_all(format!("staging {token}\n").as_bytes())?;
-    }
-    lock.sync_all()?;
-    Ok(())
-}
-
-/// A random number from the system.
-fn nonce() -> Result<u64> {
-    let mut bytes = [0; 8];
-    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
-}
-
-/// Removes the staging folder `left` of token `token`, which a writer that died left behind: whole if its owner file proves this
-/// tool made it, or if it is empty, since the writer may have died before writing that file; otherwise it is someone else's, and
-/// is kept. A checkpoint in it is refused.
-fn left_behind(left: &Path, token: &str, source: &Path) -> Result<()> {
-    let found = match fs::symlink_metadata(left) {
-        Ok(found) => found,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    // A file or a link in its place was never this tool's folder.
-    if !found.is_dir() {
-        return Ok(());
-    }
-    if fs::canonicalize(source)?.starts_with(fs::canonicalize(left)?) {
-        return Err(Error::InvalidConfig(format!(
-            "the checkpoint {} is in a staging folder left behind",
-            source.display()
-        )));
-    }
-    if fs::read_to_string(left.join(OWNER)).is_ok_and(|owner| owner == token) {
-        fs::remove_dir_all(left)?;
-    } else if fs::read_dir(left)?.next().is_none() {
-        fs::remove_dir(left)?;
-    }
-    Ok(())
-}
-
-/// What a lock file says.
-#[derive(Debug, PartialEq, Eq)]
-enum Record<'a> {
-    /// No staging folder: empty, or a record cut short by a writer that died while writing it, before it made the folder.
-    None,
-    /// A staging folder, by its token, `PID-N-NONCE`.
-    Staged(&'a str),
-    /// Something this tool doesn't write.
-    Unknown,
-}
-
-impl<'a> Record<'a> {
-    /// A lock file's contents, `staging PID-N-NONCE` and a newline as [`record`] writes them, or a prefix of that.
-    fn parse(contents: &'a str) -> Self {
-        const HEAD: &str = "staging ";
-        // A token, or the start of one: three runs of digits joined by dashes, each but the last whole.
-        let token = |token: &str, whole: bool| {
-            let parts: Vec<&str> = token.split('-').collect();
-            let (last, before) = parts.split_last().expect("split yields one at least");
-            parts.len() <= 3
-                && parts
-                    .iter()
-                    .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
-                && before.iter().all(|part| !part.is_empty())
-                && (!whole || (parts.len() == 3 && !last.is_empty()))
-        };
-        if contents.is_empty() || HEAD.starts_with(contents) {
-            return Self::None;
-        }
-        let Some(rest) = contents.strip_prefix(HEAD) else {
-            return Self::Unknown;
-        };
-        match rest.strip_suffix('\n') {
-            Some(whole) if token(whole, true) => Self::Staged(whole),
-            None if token(rest, false) => Self::None,
-            _ => Self::Unknown,
-        }
-    }
-}
-
-/// A staging folder this run made, removed when dropped unless published.
-struct Staged(Option<PathBuf>);
-
-impl Drop for Staged {
-    fn drop(&mut self) {
-        if let Some(staging) = self.0.take() {
-            drop(fs::remove_dir_all(staging));
-        }
-    }
 }
 
 /// Where a copy's writing is.
@@ -1779,67 +1620,6 @@ fn hash_open(
     Ok((at, hex(&whole.finalize()), parts))
 }
 
-/// A writer that hashes what it writes, if told to.
-struct Hashing<W> {
-    out: W,
-    hash: Option<Sha256>,
-}
-
-impl<W> Hashing<W> {
-    fn new(out: W, hashing: bool) -> Self {
-        Self {
-            out,
-            hash: hashing.then(Sha256::new),
-        }
-    }
-
-    fn finish(self) -> (W, Option<String>) {
-        (self.out, self.hash.map(|hash| hex(&hash.finalize())))
-    }
-}
-
-impl<W: Write> Write for Hashing<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let n = self.out.write(bytes)?;
-        if let Some(hash) = &mut self.hash {
-            hash.update(&bytes[..n]);
-        }
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
-    }
-}
-
-/// Writes `bytes` to a new file at `path`, and syncs it.
-fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(2 * bytes.len()), |mut out, b| {
-            let _ = write!(out, "{b:02x}");
-            out
-        })
-}
-
-fn parent_and_name(dest: &Path) -> Result<(PathBuf, String)> {
-    let name = (dest.file_name())
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| Error::InvalidConfig(format!("{} names no folder", dest.display())))?;
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    Ok((parent.to_path_buf(), name.to_owned()))
-}
-
 fn refused(dir: &Path, why: &str) -> Error {
     Error::InvalidConfig(format!(
         "{} isn't a usable contiguous copy: {why}",
@@ -1849,92 +1629,4 @@ fn refused(dir: &Path, why: &str) -> Error {
 
 fn too_large(_: impl std::fmt::Debug) -> Error {
     Error::Shape("a size past this platform's".into())
-}
-
-/// Renames `from` to `to`, refusing to replace anything at `to`.
-#[cfg(target_os = "macos")]
-fn rename_new(from: &Path, to: &Path) -> Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
-    let c = |path: &Path| {
-        CString::new(path.as_os_str().as_bytes()).map_err(|e| Error::InvalidConfig(e.to_string()))
-    };
-    let (from, to) = (c(from)?, c(to)?);
-    // SAFETY: both paths are NUL-terminated strings that live through the call.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-/// The same, on Linux.
-#[cfg(target_os = "linux")]
-fn rename_new(from: &Path, to: &Path) -> Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
-    let c = |path: &Path| {
-        CString::new(path.as_os_str().as_bytes()).map_err(|e| Error::InvalidConfig(e.to_string()))
-    };
-    let (from, to) = (c(from)?, c(to)?);
-    // SAFETY: both paths are NUL-terminated strings that live through the call, relative to the working folder.
-    let done = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if done != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(())
-}
-
-/// The same, elsewhere: refused, for want of a rename that never replaces.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn rename_new(_: &Path, to: &Path) -> Result<()> {
-    Err(Error::InvalidConfig(format!(
-        "no rename that refuses to replace {} here",
-        to.display()
-    )))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Record;
-
-    #[test]
-    fn a_lock_files_record_is_whole_cut_short_or_not_this_tools() {
-        assert_eq!(Record::parse(""), Record::None);
-        assert_eq!(
-            Record::parse("staging 12-0-99\n"),
-            Record::Staged("12-0-99")
-        );
-        // Cut short while it was written: before the folder was made.
-        for cut in [
-            "st",
-            "staging ",
-            "staging 1",
-            "staging 12-",
-            "staging 12-0",
-            "staging 12-0-",
-            "staging 12-0-9",
-        ] {
-            assert_eq!(Record::parse(cut), Record::None, "{cut}");
-        }
-        for other in [
-            "notes",
-            "staging notes",
-            "staging notes\n",
-            "staging -",
-            "staging -7",
-            "staging 12--",
-            "staging 12-0\n",
-            "staging 1-2-3-4\n",
-            "staging 12-0-9\nmore",
-        ] {
-            assert_eq!(Record::parse(other), Record::Unknown, "{other}");
-        }
-    }
 }

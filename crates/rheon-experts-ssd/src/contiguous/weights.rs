@@ -11,27 +11,12 @@ use std::{
 };
 
 use rheon_core::{ExpertCatalog, ExpertKey, Experts, Result};
-use rheon_weights_safetensors::{Laid, Places, Streaming};
-use serde::{Deserialize, Serialize};
+use rheon_weights_safetensors::{FileSum, Laid, Places, Streaming};
 
 use super::{
     CHUNK, Hashing, INDEX, MANIFEST, Model, OWNER, PADDING, Sum, Writing, checksum_of,
     expert_names, hash_file, header_sum, keys, manifest, origin_of_files, refused,
 };
-
-/// A file of the model's other than its shards, copied: its path within the folder, with `/` between its parts, its length, and
-/// its whole-file checksum if written with checksums.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileSum {
-    /// Its path within the folder.
-    pub name: String,
-    /// Its length in bytes.
-    pub len: u64,
-    /// The sha256 of the whole file, if written with checksums.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sha256: Option<String>,
-}
 
 /// One of a folder's tensors as laid out in its shard, and that shard, of [`Places::files`].
 struct Other {

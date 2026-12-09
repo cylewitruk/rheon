@@ -3,6 +3,8 @@
 
 #[path = "../../rheon-backend-cpu/tests/common/mod.rs"]
 mod common;
+#[path = "train/resume.rs"]
+mod resume;
 
 use std::{assert_matches, cell::Cell, collections::BTreeMap, path::Path, sync::Arc};
 
