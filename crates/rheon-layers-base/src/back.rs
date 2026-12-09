@@ -3,9 +3,11 @@
 //! Gradients are `f32`, whatever the forward's activation type; a forward's rounding to it is passed through as if it weren't there.
 //! Each family's sums run in the order its rustdoc says.
 
-use rheon_core::{Backend, DType, QuantFormat, Result, WeightArithmetic};
+use rheon_core::{
+    Backend, CacheRows, DType, DeviceBuffer as _, QuantFormat, Result, TensorDesc, WeightArithmetic,
+};
 
-use crate::{Binary, Elementwise, Linear, NormParams, RmsNorm, RmsNormOnce, Unary};
+use crate::{Binary, CopyRows, Elementwise, Linear, NormParams, RmsNorm, RmsNormOnce, Unary};
 
 /// Where a backward puts its contribution to a gradient, `f32`: written, as the first contribution is, or added to what is there, as
 /// each next one is. An added contribution is made whole in `f32` first and added once, element by element, with no fused
@@ -76,6 +78,9 @@ pub trait LinearGrad<O: GradOrder = Running>: Backend {
 
     /// A fold of the gradient of an `[outputs, inputs]` matrix, with no rows yet. Fails for an empty matrix.
     fn fold(&self, outputs: usize, inputs: usize) -> Result<Self::Fold>;
+
+    /// The sizes of the matrix that `fold` is of, `[outputs, inputs]`.
+    fn sizes(&self, fold: &Self::Fold) -> [usize; 2];
 
     /// Encodes the rows of `x` (of type `dtype`) and of `dy` (`f32`) into `fold`, after the rows it holds.
     fn linear_grad(
@@ -156,4 +161,87 @@ pub trait ElementwiseBack: Elementwise {
         dy: &Self::Buffer,
         gradients: [Option<Contribution<'_, Self>>; 2],
     ) -> Result<()>;
+}
+
+/// Where a part's products' shares of its input gradient go, in order: the first written, each next added; made whole first, and
+/// then added once, where the part's own contribution is added. With no gradient asked for, there is nowhere.
+#[derive(Debug)]
+pub struct Shares<'a, B: Backend> {
+    dx: Option<Contribution<'a, B>>,
+    whole: Option<B::Buffer>,
+    given: bool,
+    rows: usize,
+}
+
+impl<'a, B: Backend> Shares<'a, B> {
+    /// Shares of `dx`, if it is asked for, of `rows` rows of `width` values, `f32`. Fails unless `dx` holds them.
+    pub fn new(
+        backend: &B,
+        dx: Option<Contribution<'a, B>>,
+        [rows, width]: [usize; 2],
+    ) -> Result<Self> {
+        let desc = TensorDesc::new(DType::F32, [rows, width]);
+        let whole = match &dx {
+            Some(dx) => {
+                desc.check_bytes(dx.out.byte_len())?;
+                dx.add.then(|| backend.alloc_unset(&desc)).transpose()?
+            }
+            None => None,
+        };
+        Ok(Self {
+            dx,
+            whole,
+            given: false,
+            rows,
+        })
+    }
+
+    /// Whether a gradient is asked for.
+    pub const fn asked(&self) -> bool {
+        self.dx.is_some()
+    }
+
+    /// Where the next share goes, if a gradient is asked for.
+    pub fn share(&mut self) -> Option<Contribution<'_, B>> {
+        let Self {
+            dx, whole, given, ..
+        } = self;
+        let out = match whole {
+            Some(whole) => whole,
+            None => &mut *dx.as_mut()?.out,
+        };
+        let first = !*given;
+        *given = true;
+        Some(if first {
+            Contribution::written(out)
+        } else {
+            Contribution::added(out)
+        })
+    }
+
+    /// Encodes the end: the whole added once, where the part's contribution is added; zeros written, where it is written and no
+    /// share came.
+    pub fn finish(self, backend: &B, batch: &mut B::Batch) -> Result<()>
+    where
+        B: AddGradient + CopyRows,
+    {
+        let Some(dx) = self.dx else {
+            return Ok(());
+        };
+        match self.whole {
+            Some(whole) if self.given => backend.add_gradient(batch, &whole, dx.out),
+            Some(_) => Ok(()),
+            None if self.given || self.rows == 0 => Ok(()),
+            None => {
+                let width = dx.out.byte_len() / self.rows;
+                let zeros = backend.alloc(&TensorDesc::new(DType::U8, [self.rows, width]))?;
+                let all = CacheRows {
+                    buffer: &zeros,
+                    start: 0,
+                    rows: self.rows,
+                };
+                backend.copy_rows(batch, width, &[all], dx.out)
+            }
+        }
+    }
 }

@@ -7,8 +7,8 @@ use rheon_layers_ssm::{
 };
 use rheon_states::{Access, Held, Recurrent, RecurrentParams};
 
-use crate::Mixer;
-use rheon_layers_base::Term;
+use crate::{Mixer, MixerSlots};
+use rheon_layers_base::{SlotVisit, Term};
 
 /// Gated delta attention, over a [`Recurrent`] state of its window and its state, in that order.
 #[derive(Clone, Copy, Debug)]
@@ -119,5 +119,21 @@ where
             &mut sequences,
             out,
         )
+    }
+}
+
+/// None.
+impl<B, Q> MixerSlots<B, Q> for GatedDelta
+where
+    B: ssm::GatedDelta<Q>,
+    Q: QuantFormat,
+{
+    fn slots<R: Send + Sync>(
+        _: (&GatedDeltaLayer, &Self::Weights),
+        (): &mut (),
+        _: Effect,
+        _: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        Ok(())
     }
 }

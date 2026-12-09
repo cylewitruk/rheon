@@ -4,24 +4,27 @@
 use std::{
     assert_matches,
     collections::BTreeMap,
-    fs,
+    env, fs,
     panic::{self, AssertUnwindSafe},
+    process,
     sync::Arc,
 };
 
 use rheon_arch_qwen4::{Config, Qwen4Moe};
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
-    DType, Dense, Drive, Error, Sequence, WeightArithmetic,
+    DType, Dense, Drive, Error, ProductKey, Sequence, TensorDesc, TensorFile, WeightArithmetic,
     ir::{Scored, StepShape},
 };
 use rheon_decoder::{
     DecoderTerms, GatedWeights, NGramsTerms, ScaledWeights, StreamJoinTerms, Work,
 };
-use rheon_layers_base::{AddAt, Linear, LowRank, LowRankRecord, TermSlot};
+use rheon_layers_base::{
+    Adapted, AddAt, Linear, LowRank, LowRankRecord, TermSlot, Version, decode, encode,
+};
 use rheon_layers_ffn::SwigluWeights;
 use rheon_mixers::{AttentionTerms, GatedGroupedTerms, GroupedTerms, IndexedTerms, Or};
-use rheon_weights_safetensors::Safetensors;
+use rheon_weights_safetensors::{Safetensors, save};
 use serde_json::{Map, Value};
 
 mod common;
@@ -67,7 +70,16 @@ fn shape(matrix: &Matrix) -> [usize; 2] {
 
 /// A low-rank term of [`factors`] for `matrix`.
 fn lora(matrix: &Matrix, seed: usize, zero: bool) -> Lora {
-    let [a, b] = factors(shape(matrix), seed, zero);
+    lora_zero(shape(matrix), seed, zero)
+}
+
+/// A low-rank term of nonzero [`factors`] for a product of `shape`.
+fn lora_of(shape: [usize; 2], seed: usize) -> Lora {
+    lora_zero(shape, seed, false)
+}
+
+fn lora_zero(shape: [usize; 2], seed: usize, zero: bool) -> Lora {
+    let [a, b] = factors(shape, seed, zero);
     LowRankRecord {
         a: Buffer::from_f32s(&a),
         b: Buffer::from_f32s(&b),
@@ -473,4 +485,274 @@ fn each_term_is_added_where_its_slot_says() {
         })
         .collect();
     assert_eq!(alike, [3, 9, 15, 21, 22, 26, 32, 33]);
+}
+
+/// The made-up model's version, as its caller names it.
+fn base() -> Version {
+    Version {
+        name: "made-up-qwen4".into(),
+        revision: "moe".into(),
+    }
+}
+
+/// A term set's version.
+fn set(revision: &str) -> Adapted {
+    Adapted {
+        base: base(),
+        terms: Version {
+            name: "lora".into(),
+            revision: revision.into(),
+        },
+    }
+}
+
+/// `file` written at `name` in a folder of its own, and read back.
+fn through_disk(file: &TensorFile, name: &str) -> TensorFile {
+    let dir = env::temp_dir().join(format!("rheon-terms-{name}-{}", process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.safetensors"));
+    save(&path, file).unwrap();
+    let read = Safetensors::read(&path).unwrap().to_file().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    read
+}
+
+/// What `file`'s terms make of the model `source` and `config` load: its name, its reading of `tokens`, and its records written
+/// again.
+fn from_file(
+    (source, config): (&Source, &Config),
+    file: &TensorFile,
+    tokens: &[u32],
+) -> rheon_core::Result<(Adapted, Vec<f32>, TensorFile)> {
+    let model = moe(source, config);
+    let (adapted, records) = decode::<Backend, LowRank>(&Backend::new(), file, &base())?;
+    let terms = Terms::from_records(model.loaded(), records)?;
+    let model = model.with_terms(terms)?;
+    let out = read(&model, config, tokens, || model.state().unwrap());
+    let again = encode::<Backend, LowRank>(&Backend::new(), &adapted, model.term_records()?)?;
+    Ok((adapted, out, again))
+}
+
+#[test]
+fn terms_written_to_a_file_and_read_back_are_the_same() {
+    let (source, config) = (source("moe"), settings(DType::BF16));
+    let tokens = tokens(&source);
+    let plain = moe(&source, &config);
+    let mut seed = 0;
+    let some = terms(&plain, &mut |matrix| {
+        seed += 2;
+        Some((lora(matrix, seed, false), AddAt::Rounded))
+    });
+    let adapted = moe(&source, &config).with_terms(some).unwrap();
+    let want = read(&adapted, &config, &tokens, || adapted.state().unwrap());
+    let records = adapted.term_records().unwrap();
+    assert_eq!(records.len(), 41);
+    let file = encode::<Backend, LowRank>(&Backend::new(), &set("1"), records).unwrap();
+    let back = through_disk(&file, "same");
+    assert_eq!(back, file);
+    let (named, got, rewritten) = from_file((&source, &config), &back, &tokens).unwrap();
+    assert_eq!(named, set("1"));
+    assert_eq!(bits(&got), bits(&want));
+    // Its records, written again, are the same bytes.
+    assert_eq!(rewritten, file);
+}
+
+#[test]
+fn a_file_of_terms_at_their_identity_gives_the_plain_model() {
+    let (source, config) = (source("moe"), settings(DType::BF16));
+    let tokens = tokens(&source);
+    let plain = moe(&source, &config);
+    let want = read(&plain, &config, &tokens, || plain.state().unwrap());
+    let adapted = moe(&source, &config).with_terms(identity(&plain)).unwrap();
+    let file =
+        encode::<Backend, LowRank>(&Backend::new(), &set("0"), adapted.term_records().unwrap())
+            .unwrap();
+    let (_, got, _) = from_file(
+        (&source, &config),
+        &through_disk(&file, "identity"),
+        &tokens,
+    )
+    .unwrap();
+    assert_eq!(bits(&got), bits(&want));
+}
+
+/// A file written by hand: the metadata its version needs, and each record's fields and metadata at `records`' addresses, of
+/// [`factors`] of `seed`s for products of these shapes.
+fn by_hand(records: &[(String, [usize; 2], usize)]) -> TensorFile {
+    let mut file = TensorFile::default();
+    let adapted = set("hand");
+    for (key, value) in [
+        ("rheon.term", "low_rank"),
+        ("rheon.base.name", &adapted.base.name),
+        ("rheon.base.revision", &adapted.base.revision),
+        ("rheon.terms.name", &adapted.terms.name),
+        ("rheon.terms.revision", &adapted.terms.revision),
+    ] {
+        file.metadata.insert(key.into(), value.to_string());
+    }
+    for (key, [outputs, inputs], seed) in records {
+        let [a, b] = factors([*outputs, *inputs], *seed, false);
+        let f32s = |values: &[f32]| values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let a_desc = TensorDesc::new(DType::F32, [RANK, *inputs]);
+        let b_desc = TensorDesc::new(DType::F32, [*outputs, RANK]);
+        file.insert(format!("{key}.a"), a_desc, f32s(&a)).unwrap();
+        file.insert(format!("{key}.b"), b_desc, f32s(&b)).unwrap();
+        for (field, value) in [
+            ("at", "rounded".to_string()),
+            ("rank", RANK.to_string()),
+            ("scale", format!("{:08x}", SCALE.to_bits())),
+        ] {
+            file.metadata.insert(format!("{key}.{field}"), value);
+        }
+    }
+    file
+}
+
+/// A file written by hand of some slots only (an attention layer's queries, the gate of the feed beside a layer's experts, and the
+/// join's embedding) gives the model with those records in those typed slots; one of no records, the plain model.
+#[test]
+fn a_file_of_some_slots_reaches_those_slots() {
+    let (source, config) = (source("moe"), settings(DType::BF16));
+    let tokens = tokens(&source);
+    let plain = moe(&source, &config);
+    let loaded = plain.loaded();
+    let attention = (loaded.parts.iter())
+        .position(|part| matches!(part.work, Work::Mixer((_, _, Or::Second(_)))))
+        .unwrap();
+    let experts = (loaded.parts.iter())
+        .position(|part| matches!(part.work, Work::Experts(_, Some(_))))
+        .unwrap();
+    let (Work::Mixer((_, _, Or::Second(w))), Work::Experts(layer, Some((_, feed)))) =
+        (&loaded.parts[attention].work, &loaded.parts[experts].work)
+    else {
+        unreachable!()
+    };
+    let GatedWeights::Plain(feed_weights) = &feed.feed else {
+        panic!("a plain feed beside experts")
+    };
+    let queries = shape(&w.keys.grouped.queries.matrix);
+    let gate = shape(&feed_weights.gate);
+    let embed = shape(&loaded.draft.as_ref().unwrap().join.1.embed);
+    let file = by_hand(&[
+        (format!("parts.{attention}.keys.queries"), queries, 700),
+        (format!("parts.{experts}.feed.gate"), gate, 702),
+        ("join.embed".into(), embed, 704),
+    ]);
+    let (_, got, _) = from_file((&source, &config), &file, &tokens).unwrap();
+    // The same records, put in their typed slots.
+    let record = |shape, seed| Some((lora_of(shape, seed), AddAt::Rounded));
+    let mut typed = Terms::empty(loaded);
+    let keys = GatedGroupedTerms {
+        grouped: GroupedTerms {
+            queries: record(queries, 700),
+            ..GroupedTerms::default()
+        },
+        gates: None,
+    };
+    let reading = IndexedTerms::default();
+    typed.parts[attention] = Work::Mixer(Some(Or::Second(AttentionTerms { keys, reading })));
+    let feed = SwigluWeights {
+        gate: record(gate, 702),
+        ..SwigluWeights::default()
+    };
+    typed.parts[experts] = Work::Experts(*layer, Some(ScaledWeights { feed, gate: None }));
+    typed.join = Some(StreamJoinTerms {
+        embed: record(embed, 704),
+        stream: None,
+    });
+    let want = moe(&source, &config).with_terms(typed).unwrap();
+    assert_eq!(
+        bits(&got),
+        bits(&read(&want, &config, &tokens, || want.state().unwrap()))
+    );
+    // A file of no records: the plain model.
+    let (_, none, _) = from_file((&source, &config), &by_hand(&[]), &tokens).unwrap();
+    assert_eq!(
+        bits(&none),
+        bits(&read(&plain, &config, &tokens, || plain.state().unwrap()))
+    );
+}
+
+#[test]
+fn files_that_dont_fit_are_refused() {
+    let (source, config) = (source("moe"), settings(DType::BF16));
+    let plain = moe(&source, &config);
+    let adapted = moe(&source, &config).with_terms(identity(&plain)).unwrap();
+    let file =
+        encode::<Backend, LowRank>(&Backend::new(), &set("0"), adapted.term_records().unwrap())
+            .unwrap();
+    let tokens = tokens(&source);
+    let refused = |file: &TensorFile| from_file((&source, &config), file, &tokens).map(|_| ());
+    // Transposed factors, a rank it doesn't have, another term kind, another base.
+    let mut transposed = file.clone();
+    let (desc, _) = transposed.tensors.get_mut("ends.head.a").unwrap();
+    desc.shape.reverse();
+    assert_matches!(refused(&transposed), Err(Error::Shape(_)));
+    let mut ranked = file.clone();
+    ranked.metadata.insert("ends.head.rank".into(), "3".into());
+    assert_matches!(refused(&ranked), Err(Error::Shape(_)));
+    let mut kind = file.clone();
+    kind.metadata
+        .insert("rheon.term".into(), "decomposed".into());
+    assert_matches!(refused(&kind), Err(Error::InvalidConfig(_)));
+    let mut other = file.clone();
+    other
+        .metadata
+        .insert("rheon.base.revision".into(), "dense".into());
+    assert_matches!(refused(&other), Err(Error::InvalidConfig(_)));
+    // A key of rheon's own it doesn't write.
+    let mut unknown_global = file.clone();
+    unknown_global
+        .metadata
+        .insert("rheon.made".into(), "today".into());
+    assert_matches!(refused(&unknown_global), Err(Error::InvalidConfig(_)));
+    // Factors of the right rank for a wider product: read, then refused by the model.
+    let mut wide = file.clone();
+    let (desc, bytes) = wide.tensors.get_mut("ends.head.a").unwrap();
+    desc.shape[1] += 1;
+    bytes.resize(desc.byte_len(), 0);
+    assert_matches!(refused(&wide), Err(Error::Shape(_)));
+    // An address that starts with rheon's own prefix isn't written.
+    let records = adapted.term_records().unwrap();
+    let (_, head) = records.iter().next().unwrap();
+    let own = [(ProductKey::parse("rheon.head").unwrap(), *head)];
+    let written = encode::<Backend, LowRank>(&Backend::new(), &set("0"), own);
+    assert_matches!(written, Err(Error::InvalidConfig(_)));
+    // A record no slot of the model takes, and one missing a field.
+    let mut unknown = file.clone();
+    for (name, field) in [
+        ("parts.999.gate.a", "ends.head.a"),
+        ("parts.999.gate.b", "ends.head.b"),
+    ] {
+        let tensor = unknown.tensors[field].clone();
+        unknown.tensors.insert(name.into(), tensor);
+    }
+    for field in ["at", "rank", "scale"] {
+        let value = unknown.metadata[&format!("ends.head.{field}")].clone();
+        unknown
+            .metadata
+            .insert(format!("parts.999.gate.{field}"), value);
+    }
+    assert_matches!(refused(&unknown), Err(Error::InvalidConfig(_)));
+    let mut missing = file.clone();
+    missing.tensors.remove("ends.head.b");
+    assert_matches!(refused(&missing), Err(Error::InvalidConfig(_)));
+}
+
+/// Two term sets on one base are two models; a file renamed and read again is the same one.
+#[test]
+fn term_sets_name_their_models() {
+    let (source, config) = (source("moe"), settings(DType::BF16));
+    let plain = moe(&source, &config);
+    let adapted = moe(&source, &config).with_terms(identity(&plain)).unwrap();
+    let records = || adapted.term_records().unwrap();
+    let one = encode::<Backend, LowRank>(&Backend::new(), &set("1"), records()).unwrap();
+    let two = encode::<Backend, LowRank>(&Backend::new(), &set("2"), records()).unwrap();
+    let named = |file: &TensorFile| {
+        decode::<Backend, LowRank>(&Backend::new(), file, &base())
+            .unwrap()
+            .0
+    };
+    assert_ne!(named(&one), named(&two));
+    assert_eq!(named(&through_disk(&one, "renamed")), set("1"));
 }

@@ -750,6 +750,10 @@ impl LinearGrad<Blocks> for Backend {
         })
     }
 
+    fn sizes(&self, fold: &BlockFold) -> [usize; 2] {
+        [fold.outputs, fold.inputs]
+    }
+
     fn linear_grad(
         &self,
         _: &mut Batch,

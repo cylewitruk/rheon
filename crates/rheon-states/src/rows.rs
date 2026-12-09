@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use rheon_core::{Backend, CacheRows, DType, Error, Result};
 use rheon_layers_base::CopyRows;
 
-use crate::{Access, Grown, GrownStep, Held, Place, State};
+use crate::{Access, Grown, GrownStep, Held, Place, State, StateBack};
 
 /// Keeps every row, or the last ones that any reader needs, of each of its tensors as [`Grown`] rows: in one memory where the backend
 /// puts buffers behind each other, moved only when it's full.
@@ -107,6 +107,11 @@ impl<B: Backend> RowsStep<B> {
         let next = tensors.map(|(step, kept)| Ok(step.record(kept, backend, batch)?.1));
         next.collect()
     }
+}
+
+/// For each of its tensors, in order, the gradient of the step's rows, `[rows, width]`.
+impl<B: Backend> StateBack<B> for Rows {
+    type Written = Vec<B::Buffer>;
 }
 
 impl<B: Backend> State<B> for Rows {

@@ -7,9 +7,9 @@ use half::bf16;
 use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
     Backend as _, Completion as _, DType, Dense, DenseMatrix, Queue as _, Result, TensorDesc,
-    TensorSource as _, TensorView,
+    TensorSource as _, TensorView, WeightArithmetic,
 };
-use rheon_layers_base::Linear;
+use rheon_layers_base::{AddAt, Linear, LowRankRecord, TermUse};
 use rheon_weights_safetensors::Safetensors;
 
 pub const TYPES: [DType; 2] = [DType::F32, DType::BF16];
@@ -193,4 +193,30 @@ pub fn numerical(f: &dyn Fn(&[f32]) -> Vec<f32>, x: &[f32], dy: &[f32], h: f32) 
 /// An `f32` buffer of `len` values.
 pub fn f32s(len: usize) -> Buffer {
     empty(&TensorDesc::new(DType::F32, [len]))
+}
+
+/// `values`, rounded to `t`, so that a matrix holds what a model of that type would.
+pub fn rounded(t: DType, values: &[f32]) -> Vec<f32> {
+    values.iter().map(|&v| round(t, v)).collect()
+}
+
+/// A low-rank term of factors `a` (`[rank, inputs]`) and `b` (`[outputs, rank]`).
+pub fn low_rank(a: &[f32], b: &[f32], rank: usize, scale: f32) -> LowRankRecord<Backend> {
+    LowRankRecord {
+        a: buffer(DType::F32, a),
+        b: buffer(DType::F32, b),
+        rank,
+        scale,
+    }
+}
+
+/// How a product `[outputs, inputs]` of stored weights, on rows of type `t`, takes a term added `at`.
+pub const fn term_usage(t: DType, at: AddAt, [outputs, inputs]: [usize; 2]) -> TermUse {
+    TermUse {
+        dtype: t,
+        arithmetic: WeightArithmetic::Stored,
+        at,
+        inputs,
+        outputs,
+    }
 }

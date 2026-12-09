@@ -2,7 +2,7 @@ use std::marker::PhantomData;
 
 use rheon_core::{Backend, Result};
 
-use crate::{Access, Held, Place, State};
+use crate::{Access, Held, Place, State, StateBack};
 
 /// One of two kinds. Which one a state is, is data.
 pub struct Either<A, C>(PhantomData<(A, C)>);
@@ -18,6 +18,11 @@ pub enum Or<A, C> {
 
 /// A state's params, what is kept and its step are always of the same kind, as [`State::empty`] and [`State::stage`] make them so.
 const MIXED: &str = "a state is of one kind";
+
+/// Its kind's.
+impl<B: Backend, A: StateBack<B>, C: StateBack<B>> StateBack<B> for Either<A, C> {
+    type Written = Or<A::Written, C::Written>;
+}
 
 impl<B: Backend, A: State<B>, C: State<B>> State<B> for Either<A, C> {
     type Params = Or<A::Params, C::Params>;

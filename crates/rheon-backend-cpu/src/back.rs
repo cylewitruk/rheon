@@ -493,6 +493,10 @@ impl LinearGrad<Running> for Backend {
         })
     }
 
+    fn sizes(&self, fold: &Fold) -> [usize; 2] {
+        [fold.outputs, fold.inputs]
+    }
+
     fn linear_grad(
         &self,
         batch: &mut Batch,

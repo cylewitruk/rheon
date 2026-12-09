@@ -25,12 +25,14 @@ use rheon_layers_attn::{
     CacheRows, Chunk, ExactLatentAttention, IndexWeights, LatentAttention, LatentWeights, Rounding,
 };
 use rheon_layers_base::{
-    Add, CopyRows, DecideTokens, Embedding, ExactLinear, ExactTerm, Linear, NoTerm, NormParams,
-    RmsNorm, Term, TermSlot, borrow_slot, check_slot,
+    Add, CopyRows, DecideTokens, Embedding, ExactLinear, ExactTerm, Fill, Gather, Linear, NoTerm,
+    NormParams, RmsNorm, SlotVisit, Term, TermRecords, TermSlot, borrow_slot, check_slot,
     load::{self, check_matrix, f32s, values},
-    product_with,
+    product_with, within,
 };
-use rheon_layers_ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluTerms, SwigluWeights};
+use rheon_layers_ffn::{
+    ExactFeedForward, FeedForward, SwigluParams, SwigluTerms, SwigluWeights, swiglu_slots,
+};
 use rheon_layers_moe::{
     Best, ExactExperts, ExactRouted, ExactRoutes, Fused, MoeCombine, MoeRouter, OfScores,
     OfScoresParams, OnHost, Own, Parted, PartedParams, PartedWeights, RouteBoundary, RouteSteps,
@@ -903,6 +905,65 @@ where
     /// The terms on its products.
     pub const fn terms(&self) -> &Glm5Terms<T::Record> {
         &self.terms
+    }
+
+    /// Each of its terms' records with where it is added, by its product's address: `layers.2.feed.up`, `head`, `join`.
+    pub fn term_records(&self) -> Result<TermRecords<&T::Record>> {
+        let terms = &self.terms;
+        let mut borrowed = Glm5Terms {
+            feed_forwards: (terms.feed_forwards.iter())
+                .map(|t| SwigluWeights {
+                    gate: borrow_slot(&t.gate),
+                    up: borrow_slot(&t.up),
+                    down: borrow_slot(&t.down),
+                })
+                .collect(),
+            head: borrow_slot(&terms.head),
+            join: borrow_slot(&terms.join),
+        };
+        let mut gather = Gather::new();
+        self.visit_slots(&mut borrowed, &mut gather)?;
+        Ok(gather.records())
+    }
+
+    /// The terms of `records`, each in the slot at its address, as [`term_records`](Self::term_records) gives them, for
+    /// [`with_terms`](Glm5::with_terms). Fails on a record that no slot of this model takes.
+    pub fn terms_of<R: Send + Sync>(&self, records: TermRecords<R>) -> Result<Glm5Terms<R>> {
+        let mut terms = Glm5Terms::empty(self.layers.len() + self.drafts.len());
+        let mut fill = Fill::new(records);
+        self.visit_slots(&mut terms, &mut fill)?;
+        fill.finish()?;
+        Ok(terms)
+    }
+
+    /// Visits the slots of the products it has, by address, in `terms`.
+    fn visit_slots<R>(
+        &self,
+        terms: &mut Glm5Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        let count = self.layers.len() + self.drafts.len();
+        if terms.feed_forwards.len() != count {
+            return Err(Error::InvalidConfig(format!(
+                "terms of {} layers for a model of {count}",
+                terms.feed_forwards.len()
+            )));
+        }
+        for (at, own) in terms.feed_forwards.iter_mut().enumerate() {
+            let layer =
+                u16::try_from(at).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
+            if self.sublayers(layer)?.feed_forward.is_some() {
+                let at = at.to_string();
+                let mut layers = within("layers", visit);
+                let mut layer = within(&at, &mut layers);
+                swiglu_slots(own, &mut within("feed", &mut layer))?;
+            }
+        }
+        visit.slot(&["head"], &mut terms.head)?;
+        if !self.drafts.is_empty() {
+            visit.slot(&["join"], &mut terms.join)?;
+        }
+        Ok(())
     }
 
     /// The terms of `layer`'s feed-forward layer, borrowed.

@@ -15,6 +15,7 @@ rheon-states.workspace = true
 
 
 [dev-dependencies]
+half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["attn"] }
 rheon-weights-safetensors.workspace = true
 

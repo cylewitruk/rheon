@@ -5,10 +5,14 @@ use rheon_core::{
     WeightArithmetic,
 };
 use rheon_layers_base::{
-    BiasedLinear, Elementwise, Linear, Product, Term, TermSlot, Unary, borrow_slot, check_slot,
-    product_with,
+    AddGradient, BiasedLinear, Contribution, CopyRows, Elementwise, Linear, LinearBack, LinearGrad,
+    Product, ProductGrads, SlotVisit, Term, TermBack, TermRows, TermSlot, TrainedSlot, Unary,
+    borrow_slot, check_slot, product_with, within,
 };
-use rheon_layers_ffn::{FeedForward, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{
+    FeedForward, FeedForwardBack, Projection, SwigluParams, SwigluProducts, SwigluWeights,
+    swiglu_back_with, swiglu_slots, trained,
+};
 
 /// What a layer does beside reading the past, with weights in format `Q`. Rows don't depend on each other.
 #[diagnostic::on_unimplemented(
@@ -126,6 +130,125 @@ where
     }
 }
 
+/// The backward of a [`Feed`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no backward on `{B}` with weights in format `{Q}`",
+    label = "this doesn't implement `FeedBack<{B}, {Q}>`"
+)]
+pub trait FeedBack<B: LinearGrad, Q: QuantFormat>: Feed<B, Q> {
+    /// Encodes a layer's backward from `dy`, `f32`, the gradient of its output (`operands`: the forward's rows `x`, then `dy`): the
+    /// gradient of `x`, if `dx` is given, and the gradients in progress `grads` of the terms that train, each beside its term in
+    /// `terms`. Its products use the weights that `arithmetic` names. Fails, before anything is encoded, for a gradient whose
+    /// term's slot is empty or says another place.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the operands of a layer's backward"
+    )]
+    fn encode_back<T: TermBack<B>>(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &Self::Params,
+        weights: &Self::Weights,
+        terms: FeedTerms<'_, '_, '_, B, Q, Self, T>,
+        arithmetic: &RecordArithmetic,
+        operands: [&B::Buffer; 2],
+        dx: Option<Contribution<'_, B>>,
+    ) -> Result<()>;
+}
+
+/// A feed's terms, and the gradients in progress of those that train.
+pub type FeedTerms<'a, 'r, 'g, B, Q, F, T> = (
+    &'a <F as Feed<B, Q>>::Terms<&'r <T as Term<B>>::Record>,
+    &'g mut <F as Feed<B, Q>>::Terms<<T as TermBack<B>>::Grads>,
+);
+
+/// Plain weights through [`FeedForwardBack::feed_forward_back_with`]; biased ones through the same composed steps over their
+/// products.
+impl<B, Q> FeedBack<B, Q> for Gated
+where
+    B: FeedForwardBack<Q> + BiasedLinear<Q> + LinearGrad + CopyRows,
+    Q: QuantFormat,
+{
+    fn encode_back<T: TermBack<B>>(
+        backend: &B,
+        batch: &mut B::Batch,
+        params: &SwigluParams,
+        weights: &Self::Weights,
+        (terms, grads): FeedTerms<'_, '_, '_, B, Q, Self, T>,
+        arithmetic: &RecordArithmetic,
+        operands: [&B::Buffer; 2],
+        dx: Option<Contribution<'_, B>>,
+    ) -> Result<()> {
+        let arithmetic = SwigluWeights::<WeightArithmetic>::from(arithmetic);
+        let weights = match weights {
+            GatedWeights::Plain(weights) => {
+                let terms = (terms, grads);
+                return backend.feed_forward_back_with::<T>(
+                    batch,
+                    params,
+                    weights,
+                    &arithmetic,
+                    terms,
+                    operands,
+                    dx,
+                );
+            }
+            GatedWeights::Biased(weights) => weights,
+        };
+        let slots = trained::<T::Record, T::Grads>(terms, grads)?;
+        let products = Biased::<B, Q> {
+            weights,
+            arithmetic,
+            dtype: params.dtype,
+            format: PhantomData,
+        };
+        swiglu_back_with::<B, T, _>(backend, batch, params, &products, slots, operands, dx)
+    }
+}
+
+/// A layer's biased products, of matrices in format `Q`.
+struct Biased<'a, B: Linear<Q>, Q: QuantFormat> {
+    weights: &'a SwigluWeights<Product<B::Matrix, B>>,
+    arithmetic: SwigluWeights<WeightArithmetic>,
+    dtype: DType,
+    format: PhantomData<Q>,
+}
+
+impl<B, Q, T> SwigluProducts<B, T> for Biased<'_, B, Q>
+where
+    B: BiasedLinear<Q> + LinearBack<Q> + LinearGrad + AddGradient,
+    Q: QuantFormat,
+    T: TermBack<B>,
+{
+    fn again(
+        &self,
+        backend: &B,
+        batch: &mut B::Batch,
+        which: Projection,
+        slot: TermSlot<&T::Record>,
+        x: &B::Buffer,
+        out: &mut B::Buffer,
+    ) -> Result<Option<B::Buffer>> {
+        let types = (self.dtype, *self.arithmetic.of(which));
+        let product = self.weights.of(which);
+        product.again_slot::<Q, T>(backend, batch, types, slot, x, out)
+    }
+
+    fn back(
+        &self,
+        backend: &B,
+        batch: &mut B::Batch,
+        which: Projection,
+        slot: TrainedSlot<'_, T::Record, T::Grads>,
+        rows: TermRows<'_, B>,
+        asked: ProductGrads<'_, B>,
+    ) -> Result<()> {
+        let types = (self.dtype, *self.arithmetic.of(which));
+        let product = self.weights.of(which);
+        product.back_slot::<Q, T>(backend, batch, types, slot, rows, asked)
+    }
+}
+
 /// A feed `F` whose output is scaled per row by `T(sigmoid(T(gate · x)))`, as a shared expert is in Qwen's blocks of experts.
 #[derive(Clone, Copy, Debug)]
 pub struct Scaled<F>(PhantomData<fn() -> F>);
@@ -214,5 +337,48 @@ where
         )?;
         backend.unary(batch, t, Unary::Sigmoid, &gate, &mut scales)?;
         backend.scale_rows(batch, t, hidden, &scales, &feed, out)
+    }
+}
+
+/// A [`Feed`] that names its terms' slots, for term files.
+pub trait FeedSlots<B: Backend, Q: QuantFormat>: Feed<B, Q> {
+    /// Visits each of `terms`' slots that a layer of `params` and `weights` has, by name.
+    fn slots<R: Send + Sync>(
+        layer: (&Self::Params, &Self::Weights),
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()>;
+}
+
+impl<B, Q> FeedSlots<B, Q> for Gated
+where
+    B: FeedForward<Q> + BiasedLinear<Q>,
+    Q: QuantFormat,
+{
+    /// `gate`, `up` and `down`.
+    fn slots<R: Send + Sync>(
+        _: (&SwigluParams, &Self::Weights),
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        swiglu_slots(terms, visit)
+    }
+}
+
+impl<B, Q, F> FeedSlots<B, Q> for Scaled<F>
+where
+    B: Linear<Q> + Elementwise,
+    Q: QuantFormat,
+    F: FeedSlots<B, Q>,
+{
+    /// The feed's under `feed`, and `gate`.
+    fn slots<R: Send + Sync>(
+        (params, weights): (&Self::Params, &Self::Weights),
+        terms: &mut Self::Terms<R>,
+        visit: &mut impl SlotVisit<R>,
+    ) -> Result<()> {
+        let feed = (&params.feed, &weights.feed);
+        F::slots(feed, &mut terms.feed, &mut within("feed", visit))?;
+        visit.slot(&["gate"], &mut terms.gate)
     }
 }

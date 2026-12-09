@@ -366,15 +366,55 @@ not to a weight format. The base matrix keeps its format, layout, encodings and 
   add the bias as today, then the term per `AddAt`, unless the term reads `base`: then `base` is the product without its bias, the
   matrix and the bias run apart, the bias is added after the term, unscaled, and identity gives the base's bytes only where a test
   shows it, per layout and profile.
+- **A term's backward.** `TermBack<B>: Term<B>` is given the rows of the forward's `x`, the base output a term that reads it was
+  given (before the term was added), and `dy`, the gradient of the product's output (`f32`, the rounding passed through wherever the
+  term was added). Each of what it gives is asked for apart: its parameters' gradients, added to a gradient in progress
+  (`TermBack::Grads`, the term's own, made for a record, the rows of each call after those it holds, and finished once per use and
+  chunk into `TermBack::Gradient`, a partial the record's owner adds in canonical order); its share of `dx`; and, for a term that reads
+  the base output, `(∂t/∂base)ᵀ · dy`. It is always given its record and its product's use, whatever is asked for: the lowest trained
+  term makes no `dx`, and a frozen term above a trained one is asked for no parameters' gradients, but for its share of `dx` and, if
+  it reads the base output, its base gradient, both of which its product's `dx` needs. A product's backward with its term (`product_back_with`, beside `product_with`) makes its `dx` whole in `f32` and then gives
+  it as one contribution: a term that reads the base output gives its base gradient first, `dy` is added to it, and the base product's
+  `dx` is made from that sum; then the term's share is added. `LowRank`'s is what autograd makes of PEFT's forward: `g = s · dy`;
+  `h = x · Aᵀ`, made again as the forward makes it; `dh = g · B`; `dB = Σ gᵀ · h`; `dA = Σ dhᵀ · x`, `x` of the activation type;
+  `dx = dh · A`; every sum in order, in `f32`. A family, `LowRankBack`, makes `h`, `g`, `dh` and the share of `dx`; its `Grads` are
+  two of `LinearGrad`'s folds, which sum `dA` and `dB` over rows across calls as they sum a matrix's gradient. What a term keeps from
+  its forward instead of making it again (a stacked product's `h`) comes with its first user, stacked `A`s. A backend without
+  `TermBack` still runs a model with terms, as one without `Trains` still runs the model.
 - **Terms that share an input may go together.** Products that read the same input (queries, keys and values; gate and up; an expert's
   gate and up) may run their `LowRank` terms' `X · Aᵀ` as one product of the stacked `A`s, on shapes where a test shows the bytes equal
   separate products, and, under `Kept`, capture its result (`rows × Σ rank`, `f32`) for backward instead of making it again (a replay
-  makes it again otherwise); `dA` still reads `X`. Their shares of `dX` add into one buffer in the canonical order.
+  makes it again otherwise); `dA` still reads `X`. Their shares of `dX` add into one buffer in the canonical order. They come with step
+  4, where `Kept` captures their product: stacked against separate products, both under `Kept`, their CPU work and peak bytes measured
+  there, and their launches and time on a GPU with step 10.
 - **Whole kernels.** A family that is one kernel without a composed default (`LatentAttention`, `DeltaAttention`, `GatedDelta`) has
   terms on its inner matrices only once a backend's kernel takes them; that is part of step 9 for each, not of step 3.
 - **One logical matrix, many uses.** A matrix used in slices or transposed (GLM-5 slices one key-and-value map per head and applies the
   key part transposed) has one term: each use applies its slice and orientation of it, and every use adds to the one record's
-  gradients, `A`'s shared ones included.
+  gradients, `A`'s shared ones included. Its only user today is GLM-5's key-and-value map, inside latent attention's one kernel, so it
+  comes with step 9, as that kernel takes terms.
+- **Term files.** A model's terms are one safetensors file of rheon's own names (`rheon-weights-safetensors`' streaming writer), each
+  record's tensors under its product's address, `ProductKey` (`rheon-core`, new): a path whose first segments its model owns (the
+  decoder's part numbers, `parts.4`; GLM-5's layers, `layers.2`; `ends`, `join`) and whose last the part kind owns (`keys.queries`,
+  `feed.gate`, `head`), rendered with dots, then the record's own fields (`a`, `b`); a segment or field name holds no dot, and one that
+  would is refused, and no address starts with `rheon`, which the file's own metadata keeps. `ParamKey` (step 4) wraps it, and gains
+  experts' and rows' forms with their users. A part kind names its slots from its loaded weights, so `Either` and `Same` name only the
+  arm that was loaded, and the feed beside experts and the join only where they are; one declaration of names serves reading and
+  writing. That naming is a trait of its own beside each part kind's, which file operations bound on, so a kind from another crate runs
+  without it. A term kind reads and writes its record through `TermFile`, beside `Term`: writing reads its buffers back (`ReadBack`),
+  reading uploads them after checking their descriptors (`LowRank`: `f32`, `a` `[rank, inputs]`, `b` `[outputs, rank]`, the rank their
+  own and matching the metadata's). The metadata holds the term kind's name and each record's `AddAt`, with what the kind's codec adds
+  (`LowRank`: rank and scale, by its bits); the base model it is for, by a name and revision its caller gives, which reading compares
+  with the loaded model's; and the term set's own name and revision, given when it is written. The adapted model is named for both, so
+  two term sets on one base are two models, and a file renamed and read again is the same one. A file may hold no terms or some; a
+  record missing a field, a tensor no slot takes, or metadata of another kind is refused, so nothing is dropped unseen, and
+  `with_terms` checks the rest as today: reading checks a record's kind, fields, types, rank and where it is added before uploading it,
+  and the model its product's widths when it takes it. A file is written beside its destination and renamed into place, so a failed
+  write leaves the one before; step 4's saved versions write terms with the same codec under their manifest. Checks: a hand-written
+  file of some slots (an arm of `Either`, the feed beside experts, the join) reads into those slots; a written file read back gives the
+  same records' bytes; a file of terms at their identity gives the plain model's bytes; two term sets name two adapted models, and a
+  renamed file the same one; transposed factors, a wrong rank, a tensor no slot takes, a name with a dot in a segment, another term
+  kind and another base model are refused.
 - **Experts:** the feed beside routed experts takes terms in step 3, routed experts in step 6, with the leases of
   [parameters](#parameters). The base record comes from the expert store, the term's from the parameter store, under the same key,
   asked for together so their waits overlap, and each matrix's term is added inside the expert, where its product is: gate and up
@@ -634,13 +674,13 @@ And routers that differ (Qwen3.5's softmax, parted; Qwen4's, packed on the devic
 | ---- | ---- | ---- |
 | 1 | The contracts (`Grads`, `ir::backward`, `Stats<B>`, `lower::ArchStats`, `GradSum`, `ParamUse`, `Capture`, `Trains<B>`, `TrainsPass<B>` and its fragments, `Replays`, `ParamStore<B>`, `Fold`), and a tiny backward on the CPU (run in step 4, its routed layer in step 6): `Linear`, `RmsNorm`, `Add` and a made-up routed layer, through a cut, a shared state and an expert picked by several rows | Derived plans for every architecture's forward, with and without expert parallelism on 2 and 3 emulated ranks: signatures and the expert fragment's edges valid, sums in backward's visiting order of the unrewritten plan, with each stage's place kept through the pass, draft stages left out without a root there, a masked chunk's backward kept for its state, nothing walked below the lowest trainable parameter. The tiny run against numerical gradients. Compile-fail doctests: for `Backward`, a model without `Trains`, a pass without `TrainsPass`, an expert kind without a backward, a backend without a family's backward, `Recomputed` and `Spilled` with a state without `Replays`; a model without `Stats`, in either update; and a plain engine on that backend still compiles |
 | 2 | Backward of the base families on the CPU: `LinearBack` (dense, affine, paletted), `LinearGrad`, norms, `Elementwise`, SwiGLU, `Rotate`, `Attend` with `Softmax` and `Sink`, `Residual<Plain>`, `TokenStats`, `HeadStats` | Each against numerical gradients in `f32`, at several shapes, and against the authors' framework on the same inputs; `LinearBack` with each arithmetic against the forward's effective weights, with a `dY` that `bf16` can't hold against weights the forward rounded, leased experts too (with step 6); a family that adds into its output against a `GradSum`, bitwise; `HeadStats` in blocks against the head on whole chunks, in *Native* and *Replay*, a trainable head's gradient blocked against whole, bitwise, and a budget between the blocked and the whole-chunk path's peaks; cross-entropy's seed's sign against the authors' framework |
-| 3 | Terms forward: `Term<B>`, `NoTerm`, `LowRank`, `AddAt`, terms in the families composed of products (`Linear`, `BiasedLinear`, `FeedForward`, the mixers' products, the feed beside experts; routed experts' in step 6), stacked `A`s, term files and their identity | No terms and terms at their identity: the plain engine's bytes, fused kernels included, as the *Forward unchanged* promise says, with base outputs of both zeros, and the reference that switches terms off; a nonzero term against a separate simple program, with values for which the two places to add differ; stacked against separate, bitwise, where claimed; a sliced and transposed use; streaming, two hosts and guessing on, routed experts frozen, the same bytes; a model with terms runs on a backend without `TermBack`; a second term kind, made outside the crate, that reads the base output |
-| 4 | The trainer, one host, `BySequence`, `Kept`, `Resident`, cross-entropy, `Adam`, `TermBack` for `LowRank`: LoRA on a made-up Llama on the CPU | Whole-model gradients against numerical ones and the authors' framework; `B` zero gives a nonzero `dB`; the outside term's backward, through the base output; a term on a use it doesn't implement fails to compile; a made-up layer reaches a known best result; an objective over whole sequences against the authors' framework, its reference over several chunks against a separate base forward; an empty token mask with a live auxiliary root updates, and an update with no observation at any root is skipped; a frozen prefix feeding the only term, and a frozen layer whose cache rows a trained one reads; stop and go on; a crash while saving, and one owner failing after another has synced its files (owners simulated here, end to end in step 8), going on from the manifest before; base files unchanged |
+| 3 | Terms forward: `Term<B>`, `NoTerm`, `LowRank`, `AddAt`, terms in the families composed of products (`Linear`, `BiasedLinear`, `FeedForward`, the mixers' products, the feed beside experts; routed experts' in step 6), term files and their identity | No terms and terms at their identity: the plain engine's bytes, fused kernels included, as the *Forward unchanged* promise says, with base outputs of both zeros, and the reference that switches terms off; a nonzero term against a separate simple program, with values for which the two places to add differ; streaming, two hosts and guessing on, routed experts frozen, the same bytes; a second term kind, made outside the crate, that reads the base output |
+| 4 | The trainer, one host, `BySequence`, `Kept`, `Resident`, cross-entropy, `Adam`, `TermBack` for `LowRank`: LoRA on a made-up Llama on the CPU; stacked `A`s with their capture under `Kept` | Whole-model gradients against numerical ones and the authors' framework; `B` zero gives a nonzero `dB`; the outside term's backward, through the base output; a made-up layer reaches a known best result; an objective over whole sequences against the authors' framework, its reference over several chunks against a separate base forward; an empty token mask with a live auxiliary root updates, and an update with no observation at any root is skipped; a frozen prefix feeding the only term, and a frozen layer whose cache rows a trained one reads; stop and go on; a crash while saving, and one owner failing after another has synced its files (owners simulated here, end to end in step 8), going on from the manifest before; base files unchanged; stacked `A`s against separate products, both under `Kept`, bitwise, forward and backward, their CPU work and peak bytes measured; a model with terms runs on a backend without `TermBack` |
 | 5 | `Replays`, `Recomputed`, `Spilled`, and sequences longer than a chunk (`StateBack` of rows and of a recurrent state) | A layer replayed alone equals its part of the full run, a layer that reads another's rows too, and a chunk longer than a cache's sliding window; gradients bitwise equal to `Kept`; a spill whose writes are held back by their bound; a shared cache and a recurrence over several rows through two chunks against one chunk, within limits; a masked first chunk whose only gradient comes through its state; peak memory of each policy, and runs one byte below it and at it |
 | 6 | Experts: their families' backward, `RoutesBack`, terms of parts and of experts in a resident parameter store; a made-up decoder with grouped attention and routed experts | Routed experts' terms, forward and backward, through the parameter leases: no terms and terms at their identity, the plain bytes on qualified paths; nonzero gate, up and down terms against a reference of each product; recomputed routes equal captured ones; step 1's tiny routed backward, through a cut, an expert picked by several rows. Against numerical gradients and the authors' framework, through the router too; an expert picked by several rows; a pick of weight zero; an expert no row picked keeps its bytes under `LazyAdam`, and a touched zero gradient against an untouched record; a router term on `Parted` against the authors' framework |
 | 7 | From disk: backward's known reads, `Planned`, `OnDemand` parameter stores with write-back | With nonzero expert terms, streamed outputs bitwise equal to resident ones through eviction. Gradients and updates bitwise equal to step 6 for every store kind, keep rule and guessing, and for slot counts from the least that holds one layer's request, through eviction and resume; recordings show, with prefetches, evictions and parameter reads and writes counted apart, physical bytes, demand waits and reads again per owner: at most one demand read of each expert in the reverse visit with room for one layer; `Planned` against the other rules on the same trace |
 | 8 | Expert parallelism's backward; updates across owners | With a nonzero term on an expert a peer owns that rows pick, and guessing on, logits and guesses bitwise equal to one rank's on 2 and 3 emulated ranks with unequal budgets. 2 and 3 emulated ranks, uneven budgets, other placements, replies delayed and reversed, `Kept` and `Recomputed` with a made-up residual whose backward reads the MoE block's output (hyper-connections themselves once step 9 has them): gradients and updates bitwise equal to one rank, with inputs whose sums cancel and a remote pick of weight zero; a lost answer after one owner stepped, after an earlier update that succeeded and wasn't saved: going on from the saved version gives the parameters, moments and place in the data of a run without the failure; a save where one owner fails after another has synced resumes from the manifest before |
-| 9 | Other layers, one at a time: `GatedDelta`, `DeltaAttention`, Qwen4's n-gram part, `GatedStreams`, `HyperConnections`, gated keys, latent attention | Each against numerical gradients and the authors' framework, then made-up Qwen3.5, Qwen4 and GLM-5 with their ready-made routes |
+| 9 | Other layers, one at a time: `GatedDelta`, `DeltaAttention`, Qwen4's n-gram part, `GatedStreams`, `HyperConnections`, gated keys, latent attention; terms on their inner matrices, GLM-5's key-and-value map as one term over its sliced and transposed uses | Each against numerical gradients and the authors' framework, then made-up Qwen3.5, Qwen4 and GLM-5 with their ready-made routes; a term over sliced and transposed uses against the same model with that matrix merged, both uses' gradients reaching the one record's factors (`A`'s shared), and a term on a use it doesn't implement failing to compile |
 | 10 | Metal's kernels for the backward families, `LinearBack` on plain and paletted matrices first; then CUDA's (tested on the CPU's terms until a GPU) | Each against the CPU within its limits; bitwise against itself across row counts where an `Exact` backward is claimed; *Native* and *Replay* apart |
 | 11 | `ByLayer`, on plan 8's windows, and stepping on completion | The cases [below the table](#step-11) |
 | 12 | Real checkpoints, measured: QLoRA, terms on parts first and routed experts frozen, on Qwen4-35B-A3B in 4 bits on one host, then on GLM-5.3-Flash in 4 bits with experts from disk on two hosts | Loss and the first updates against the CPU on a few rows; then the numbers below |
@@ -760,7 +800,7 @@ with its kernels. `Add`'s backward, each input's gradient its output's, comes wi
 product contract's read decision with the first backend that makes one (Metal's, step 10), and runs on leased expert records with step
 6.
 
-**Step 3, in part:** `Term<B>` (`layers-base`): a product's term is an `Option` of its record beside its arithmetic, added where
+**Step 3 built:** `Term<B>` (`layers-base`): a product's term is an `Option` of its record beside its arithmetic, added where
 `AddAt` says; a term runs what it does through families its impl bounds on. `NoTerm`'s record can't be made, so a product never has
 one. A term is given its product's widths (`TermUse`), which the matrix's own shape (`Linear::shape`, new) and its record must fit, and
 makes its product (`Term::product`): after the base's rounding by default, inside it through `Linear::matmul_plus`, an addend's zero
@@ -806,8 +846,159 @@ once; experts split over 2 and 3 emulated ranks give one rank's logits and guess
 outside `rheon-layers-base` that reads its product's base output (`T(base + T(c · base))`) leaves every byte at `c = 0`, and on each
 product alone gives the model with that matrix grown to `(1 + c) · W` within 2e-6 (7.2e-7 measured), 0.1 at least from the plain model
 (0.17 measured); a biased product refuses it. A model with terms on a backend without `TermBack` is checked with step 4, which brings
-it. Left for step 3: stacked `A`s, term files and their identity, and uses sliced and transposed. Routed experts' terms are step 6's;
-the router's, steps 6 and 15's.
+it. Term files as their bullet says: `ProductKey` (`rheon-core`), `TensorFile` and `rheon-weights-safetensors`' `save` (beside its
+destination, then renamed), `TermFile` with `encode` and `decode` (`rheon-layers-base`), and each part kind's naming trait
+(`MixerSlots`, `KeysSlots`, `ReadingSlots`, `FeedSlots`, `TokenSlots`, `EndsSlots`, `JoinSlots`); models give their records
+(`term_records`) and take them (`DecoderTerms::from_records`, `Glm5::terms_of`), never a file. On the CPU, the made-up Qwen4 and GLM-5:
+terms written to a file, on disk, and read back give the same records' bytes and the same model's bytes; a file of terms at their
+identity gives the plain model's; a file of some slots (an attention layer's queries, the feed beside experts, the join) reaches those
+slots; transposed factors, a rank the factors haven't, another term kind, another base, a record no slot takes and one missing a field
+are refused; two term sets name two models, and a file read again the same one. Stacked `A`s come with step 4, where `Kept` captures
+their product and what they save can be measured; with that, step 3's own work is done. Uses sliced and transposed come with step 9.
+Routed experts' terms are step 6's; the router's, steps 6 and 15's.
+
+**Step 4, in pieces,** each a pull request of its own, in this order, each contract with its first user: (1) `TermBack`, `LowRank`'s
+on the CPU and the outside term's, and `product_back_with`; (2) the parts' backwards with their terms (attention's mixer, the gated
+feed, the head's blocked backward qualified again), called directly in tests; (3) the lowering of the backward (`Add`'s, `GradSum`'s,
+`Trains<B>` for `Decoder`) with what it reads, `ParamKey`, `ParamStore<B>` with `Resident` and `Capture` with `Kept`, then
+cross-entropy, `Adam` and `rheon-train`'s trainer with `BySequence`: LoRA on a made-up Llama, and the tiny backward run's dense
+layers; (4) saving and going on, under the manifest rule; (5) stacked `A`s, measured. Piece 1's checks: `LowRank`'s gradients against
+autograd of PEFT's forward in `torch` and against numerical gradients in `f32`; in `bf16`, after the base's rounding and inside it,
+against a host program that passes the rounding through, with a `dy` that `bf16` can't hold; `B` zero giving a nonzero `dB`; a fold
+over two calls giving one call's bytes; each gradient asked for alone giving the bytes it gives with the others; `product_back_with`
+with no term giving `LinearBack`'s bytes, and one added to a gradient that isn't zero giving the bytes of its whole `dx` added once;
+the outside term's gradients through the base output against numerical ones; and compile tests: a term without `TermBack` has no
+backward, and a product with a `LowRank` term (`product_with`) on a backend without `LowRankBack` still runs.
+
+**Step 4, piece 1 built:** `TermBack<B>` (`layers-base`), each of what it gives asked for apart (`TermGrads`), from the rows of the
+forward (`TermRows`); `NoTerm`'s, which never runs; `LowRank`'s, through `LowRankBack`, which makes only what is asked for, and two of
+`LinearGrad`'s folds, which keep the sizes of the record they were made for and refuse another's; and `product_back_with`, all
+encoded or none. On the CPU: LoRA's
+gradients against autograd of PEFT's forward in `torch`, in `f32` and of rows rounded to `bf16`, within 1e-5 of the larger of a value
+and one (4.1e-7 measured), and against numerical gradients at three shapes within 1e-4 (1.1e-5 measured; each is of a function linear
+in what it moves, so a step of 0.5); `B` zero gives a nonzero `dB`; folds over two calls give one call's bytes, in `f32` and `bf16`;
+each gradient asked for alone gives the bytes it gives with the others; a product's backward with no term is `LinearBack`'s, bitwise,
+and in `bf16`, with its term added after the rounding and inside it, a host program's that passes the rounding through, bitwise, with a
+`dy` that `bf16` can't hold and a scale that isn't a power of two; a whole `dx` added once to a gradient of one, where its base's and
+term's shares cancel, gives one; a fold for another record of as many bytes a call is refused after the base's `dx` is encoded, and
+leaves the batch as it was; GLM-5's outside term that reads the base output, through it, against numerical gradients; a base output
+given to a term that doesn't read it, or its gradient asked of one, is refused; and the compile tests.
+
+**Step 4, piece 2: the parts' backwards with their terms.** Called directly in tests; their lowering is piece 3's.
+
+- **Terms in a backward.** A part's backward takes its terms as its forward does (`Terms<&T::Record>`), and beside them the
+  gradients in progress of those that train, `&mut Terms<T::Grads>`: a slot there is a term that trains. Before anything is
+  encoded, a gradient whose term's slot is empty, says another place, or is of an arm that didn't run is refused. Each product's
+  pair goes to `product_back_with` as piece 1 has it, reborrowed for each call. `TermBack::Grads` becomes `Send + Sync`, as a
+  part's `Terms<R>` asks of a tree of them (`LowRank`'s where its backend's fold is `Sync`); `LinearGrad::Fold` stays `Send`. Making a model's gradients for its terms comes with piece 3, their first user.
+- **What is asked.** Each part's backward takes `dx: Option<Contribution>` and the gradients of the terms that train. Inside it,
+  a gradient is made where `dx` or a term's gradient needs it: with only the gate's term training and no `dx`, the down product's
+  and the activation's backward still run, the gate's product gives only its term's gradients, and the up product's backward
+  doesn't run. A part adds its `dx` once, its products' shares summed in `f32` first.
+- **Made again, as the forward made it.** A part's backward makes what is inside it again from its input rows and its states,
+  through the forward's own code with its terms. `product_again_with` (new, beside `product_with`) writes the product's output and,
+  for a term that reads the base output, gives that base output, through `TermBack::again` (new): by default, the base product
+  into new memory and again into the output, then `Term::add`, as `rounded` makes it, the only form that gives such a term a base
+  output, inside the rounding refused until a term needs it; a term that overrides its `product` overrides `again` with it. `Product`
+  (biased) gains `again_slot` and `back_slot`, whose `dx` is its matrix's, the frozen bias giving none; the terms it refuses in its
+  forward (inside its rounding, or reading its base output) it refuses here too. A backend whose forward override groups products
+  otherwise (Metal's stacked gate and up) overrides the backward with it, or that backward isn't qualified there (step 10).
+- **The base product's gradient.** `product_back_with` gains the base matrix's fold, `LinearGrad` going on in it, its sizes
+  (`LinearGrad::sizes`, new) checked against the matrix's before anything is encoded: so a trainable
+  head (and step 18's base matrices) folds the base output's whole gradient, `dy` plus what a term that reads the base output
+  gives, made once for the fold and for `dx`, whichever is asked. The head's `table_back` runs through it.
+- **The gated feed.** `FeedForwardBack::feed_forward_back_with<T: TermBack<Self>>`, beside `feed_forward_with`: with no terms it is
+  `feed_forward_back` (when `dx` is asked), so a backend's fused override stays. Its default makes the gate and up products again
+  with their terms, and the activation, which the down product's term reads, only when that has one; then runs the down product's,
+  the activation's, the gate's and the up's backward, as asked, the up's `dx` added to the gate's, then the whole added once. The
+  decoder's part gains `FeedBack<B, Q>: Feed<B, Q>` (`encode_back<T: TermBack<B>>`): `Gated`'s plain weights through
+  `feed_forward_back_with`, its biased ones through the same composed steps over its `Product`s, one code for both. `Scaled` waits
+  for its first model's training.
+- **States' gradients within a step.** `StateBack<B>: State<B>` (`rheon-states`) begins here with its first part,
+  `StateBack::Written`, the gradient of what one sequence's step wrote: for `Rows`, an `f32` tensor of the step's rows for each of
+  its tensors; `Either` takes its arm's. The caller owns one place for it per sequence, state and step, empty until a contribution
+  comes, and gives it to a part only where the backward plan has it add or read there (`GradientUse`'s `adds_step`, `reads`). A
+  part that reads the step's rows (`Effect::ReadsStep`) and is given it adds its contribution, the first written, each next added,
+  in backward's visiting order; the part that wrote them (`Effect::Writes`) takes the sum, if any, adds its own read's gradient
+  last, and runs it back through its products. The gradient of kept rows, the incoming state's, is step 5's, as is the outgoing
+  state's; until then a read makes it and drops it.
+- **Attention's mixer.** `MixerBack<B, Q>: Mixer<B, Q>` with `encode_back<T: TermBack<B>>`, given the forward's input rows `x`, `dy`
+  if its output has a gradient (a writer whose only gradient is its readers' has none), how it used its state (`Effect`), its
+  states as the forward's step left them, unpublished (each `Held` with its step's part as `Access::Read`, or `Access::None` for
+  `ReadsKept`; under `Kept`, piece 3's captured step), and each sequence's place for `Written`, if given. `Either` and `Same` take their arm's.
+  `Attention` with a reading by `Sources` runs its choices' backwards:
+  - `KeysBack` (`Grouped`, `GatedGrouped`): `again` makes the queries (normed, then rotated) and what `output` needs (the gates),
+    keeping what their backward reads (each product's output before its norm, and the base outputs its terms read); `output_back`
+    gives the read's gradient, the output product's terms' gradients, and the gates' (`T(read · T(sigmoid(gate)))`'s, by
+    `ElementwiseBack`); `make_back` takes the queries' gradient and, for a writer, the step's keys' and values' (`Written`, joined
+    over its sequences), and gives `dx`: queries and keys back through their rotation, then each through its norm (`RmsHeads`
+    leaves values as they are), then its product; the products' shares summed in the order the forward runs them (gates,
+    queries, keys, values), then added once.
+  - The reading's backward, for a reading by `Sources`: `attend_normalized` (the read and its norms) made again, then
+    `attend_back`; a trait of its own for it comes with a second reading (step 9's index),
+    asking for keys' and values' gradients of a writer that needs its own (for `dx`, or a key's or value's term) and of a reader
+    given a place for `Written`; a reader without one asks for none. They cover every row the step read: each sequence's last
+    rows, the step's, go to its `Written`, or straight to `make_back` for a writer given none; the rows before them are kept rows.
+  - `HeadNormsBack` (`NoNorms` gives the gradient back as it is; `RmsHeads` through `RmsNormOnceBack`) and `RotationBack`
+    (`NoRotation` as it is; `Rotary`, `PartialRotary` through `RotateBack`). Their weights and tables don't train.
+  - An indexed reading, gated delta and latent attention come with step 9.
+- **The head.** `EndsBack<B, Q, T: TermBack<B> = NoTerm>`: `score_back` and `score_stats_back` take the head's terms and their
+  gradients, and `dx` as asked, scoring each block again with its terms; the term's gradients go on block after block in row
+  order, as the head's own fold does. Blocks take a term that claims them for its backward, `ExactTermBack<B>: TermBack<B> +
+  ExactTerm<B>` (new; `NoTerm` and `LowRank` claim it): a row's share of `dx` and of the base output's gradient are its own whatever the
+  call's width, and its gradients summed over rows in order across calls give the same bytes however the rows are split. A
+  backward's room and path come from one layout of what is asked (`dx`, the term's and the head's gradients), the layout the
+  encoding runs: for each block its batch keeps, what the term's backward holds (`TermBack::scratch_back`, new: `LowRank`'s `h`,
+  `g` and `dh`), the base output it reads, made again, and what `product_back_with` holds (the base output's gradient for a term
+  that reads it, a whole `dx` when added); the joined `dx` only when asked.
+- **Checks**, on the CPU: the feed, plain and biased, with a `LowRank` term on each product: `dx` and the terms' gradients against
+  autograd of PEFT's forward in `torch` (`f32`, and rows rounded to `bf16`) and numerical gradients at several shapes; without
+  terms, `feed_forward_back`'s bytes; the gate's term alone training, without `dx`, against autograd. Attention's mixer, `Grouped`
+  with `NoNorms`, `Rotary` and a sink, and `GatedGrouped` with `RmsHeads` and `PartialRotary`, grouped heads, key and value widths
+  apart, two sequences in a call with kept rows before the step, and a `LowRank` term on every product: `dx` and every term's
+  gradients against autograd in `torch` and numerical gradients; a layer that reads the step's rows of another, the loss on the
+  reader alone and terms on the writer's keys and values, a chunk longer than the sliding window, against autograd of the two;
+  a reader not given the place adds nothing, and two readers and the writer whose contributions cancel give the sum in
+  visiting order; each `Either` arm. For every part: the terms' gradients without `dx` give the bytes they give with it; `dx` added to a nonzero
+  gradient where its shares cancel gives the bytes of its whole added once; a gradient for an empty slot, another place or an arm
+  not run is refused, with nothing encoded. The head with a `LowRank` term and one made in the test that reads the base output:
+  blocks against the whole chunk, bitwise, in `f32` and `bf16` and blocks of every size, for the rows' gradient, the head's and
+  the term's, with and without `dx`; the head's and the terms' gradients against numerical ones; the room counted by hand, scoring the
+  head again, a term that reads the base output and a short last block included, and a budget at it taking blocks and one byte below
+  not; the base matrix's fold of another shape refused, the fold and batch as they were; a term that overrides its product, through
+  `again`; and compile-fail tests of a blocked backward with a term without `ExactTermBack`,
+  one that has `ExactTerm` among them.
+
+**Step 4, piece 2 built:** the parts' backwards with their terms, as its design above says, called directly in tests on the CPU.
+`layers-base`: `TermBack::scratch_back` (of each call, as `TermAsked` says what it is asked) and `again`, `ExactTermBack`, `product_again_with`, `Product`'s `again_slot` and
+`back_slot`, `product_back_with` with the base matrix's fold (`ProductGrads`, checked by `LinearGrad::sizes`), `trained_slot`
+(`TrainedSlot`), and `Shares`, the part's input gradient summed in its products' order and added once, zeros where no share comes.
+`layers-ffn`: `feed_forward_back_with` and `swiglu_back_with`, which runs a SwiGLU's products as `SwigluProducts` gives them, plain
+or biased, one code; `rheon-decoder`: `FeedBack` for `Gated`, `EndsBack<B, Q, T>` with `score_again`, `scratch_back`, `room_back`
+and `Asked`; `rheon-states`: `StateBack::Written`, for `Rows` and `Either`; `rheon-mixers`: `MixerBack` for `Attention` by
+`Sources` over keys kept as rows, `Either` and `Same`, with `KeysBack` (`Grouped`, `GatedGrouped`), `HeadNormsBack` and
+`RotationBack`, and `StatesBack`. Attention checks every term's gradient and the places of what a step wrote before encoding, reads
+back only to what is asked (a term of its output alone stops at the read, and keys and values are asked only of a writer that needs
+theirs or of a reader given a place), and changes those places only once all is encoded. The term made in GLM-5's tests that reads the base output is shared by the tests that need one
+(`rheon-backend-cpu/tests/common/grown.rs`). Checks, on the CPU, in `f32` against autograd within 1e-5 and against numerical
+gradients within 1e-3 of the larger of a value and one: the feed, plain and biased, with LoRA on each product, against autograd of
+PEFT's forward (2.4e-7 measured) and numerically at two shapes (2.3e-5); its gate's term alone training without `dx`; without terms,
+`feed_forward_back`'s bytes; in `f32` and `bf16`, the terms' gradients without `dx` their bytes with it, and `dx` added to a
+gradient its whole added once; a gradient of another place or for a product without a term refused, `dx` as it was. Attention,
+`Grouped` with `Rotary` and a sink and `GatedGrouped` with `RmsHeads` and `PartialRotary`, four query heads to two, keys 6 wide and
+values 4, two sequences of kept rows and steps in one call, LoRA on every product: `dx` and every term's gradients against autograd
+(4.2e-7) and, for the first, numerically (6.2e-5), the kept rows held as the incoming state; the terms' gradients without `dx` their
+bytes with it; a layer reading the step's rows another writes, under a window of 3 rows and a step of 5, the loss on the reader
+alone and terms on the writer's keys and values, against autograd of the two; a reader not given the place adds nothing, two
+whose contributions cancel give their writer zeros, and two large ones that cancel, then the writer's own, its bytes alone;
+`dx` added to a gradient, its whole added once; a refusal once a read's or a writer's backward is encoded leaves the places as
+they were; `Either`'s first arm its bytes, the other arm's gradients refused; a gradient for a reader's keys refused with nothing
+encoded, the batch run. The head with a `LowRank` term and one that reads the base output: blocks of
+every size against the whole chunk, bitwise, in `f32` and `bf16`, for the rows', head's and term's gradients, and those without
+`dx` their bytes with it; against numerical gradients (9.8e-5), the head's of the base output's whole gradient; rooms counted by
+hand, a frozen term's with a short last block among them, a budget at the blocked room taking blocks and one byte below not; a
+base matrix's fold of other sizes refused, nothing encoded; and the compile-fail test. Not checked here: against
+autograd in `bf16`, and a term that overrides its product (there is none yet).
 
 ## Not in this plan
 

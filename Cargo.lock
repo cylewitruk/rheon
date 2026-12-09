@@ -2116,6 +2116,7 @@ dependencies = [
 name = "rheon-mixers"
 version = "0.1.0"
 dependencies = [
+ "half",
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-layers-attn",
