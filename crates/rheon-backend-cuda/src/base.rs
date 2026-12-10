@@ -12,10 +12,8 @@ use rheon_core::{
 };
 use rheon_layers_base::{
     Add, AddTerm, BestTokens, BiasedLinear, Binary, CopyRows, DecideTokens, Elementwise, Embedding,
-    ExactLinear, Linear, LowRankProduct, NormParams, RmsNorm, RmsNormOnce, Unary,
+    ExactLinear, Linear, LowRankProduct, NormParams, Operation, RmsNorm, RmsNormOnce, Unary, Usage,
 };
-#[cfg(feature = "quant-mlx")]
-use rheon_layers_base::{Operation, Usage};
 use rheon_queue::worker::HostCheck;
 
 use crate::{
@@ -177,19 +175,17 @@ impl Backend {
         );
         // A decode the embedding reads, with it or not at all.
         batch.atomically(|batch| {
+            let usage = Usage::new(Operation::Embedding, dtype, WeightArithmetic::Stored);
+            let matrix = crate::matrix::read(self, batch, usage, matrix)?;
             let launch = match matrix.values() {
                 Values::Dense { weight, kind } => {
                     let mut args = vec![weight.arg(), kind.arg(), ids, to];
                     args.extend(shape);
                     launch_over(self, t, EMBED, rows * matrix.cols(), args)?
                 }
+                Values::Escaped(_) => return Err(stored_escaped()),
                 #[cfg(feature = "quant-mlx")]
-                Values::Affine(_) => {
-                    let usage = Usage::new(Operation::Embedding, dtype, WeightArithmetic::Stored);
-                    let matrix = crate::affine::read(self, batch, usage, matrix)?;
-                    let Values::Affine(packed) = matrix.values() else {
-                        return Err(Error::Shape("a quantized matrix decoded".into()));
-                    };
+                Values::Affine(packed) => {
                     let mut args: Vec<Arg> = packed.args()?.into();
                     args.extend([ids, to]);
                     args.extend(shape);
@@ -291,18 +287,12 @@ macro_rules! matrix_families {
     };
 }
 
-matrix_families!(Dense, |backend, tensors| Matrix::dense(
-    backend,
-    tensors.view(),
-    tensors.shape()
-));
+matrix_families!(Dense, |backend, tensors| dense(backend, tensors));
 matrix_families!(
     #[cfg(feature = "quant-mlx")]
     rheon_quant_mlx::Affine,
     |backend, tensors| match tensors {
-        rheon_quant_mlx::AffineTensors::Dense(matrix) => {
-            Matrix::dense(backend, matrix.view(), matrix.shape())
-        }
+        rheon_quant_mlx::AffineTensors::Dense(matrix) => dense(backend, matrix),
         quantized @ rheon_quant_mlx::AffineTensors::Quantized { .. } => {
             crate::affine::Packed::matrix(backend, quantized)
         }
@@ -766,10 +756,6 @@ pub fn launch_over(
 /// which may be places in buffers, after a decode of the matrix that `batch` gets if the product reads it decoded: the caller records
 /// both or neither. Their sizes are checked by the caller.
 #[expect(clippy::too_many_arguments, reason = "the operands of a product")]
-#[cfg_attr(
-    not(feature = "quant-mlx"),
-    expect(unused_variables, reason = "unquantized matrices are read as they are")
-)]
 pub fn product_launch(
     backend: &Backend,
     batch: &mut Batch,
@@ -781,20 +767,16 @@ pub fn product_launch(
     args: [Arg; 2],
     rows: usize,
 ) -> Result<Launch> {
-    #[cfg(feature = "quant-mlx")]
-    if let Values::Affine(_) = matrix.values() {
-        let operation = match (transposed, bias) {
-            (true, _) => Operation::Transposed,
-            (false, None) => Operation::Forward,
-            (false, Some(_)) => Operation::Biased,
-        };
-        let usage = Usage::new(operation, t.dtype(), arithmetic);
-        let matrix = crate::affine::read(backend, batch, usage, matrix)?;
-        return read_launch(
-            backend, t, arithmetic, transposed, &matrix, bias, args, rows,
-        );
-    }
-    read_launch(backend, t, arithmetic, transposed, matrix, bias, args, rows)
+    let operation = match (transposed, bias) {
+        (true, _) => Operation::Transposed,
+        (false, None) => Operation::Forward,
+        (false, Some(_)) => Operation::Biased,
+    };
+    let usage = Usage::new(operation, t.dtype(), arithmetic);
+    let matrix = crate::matrix::read(backend, batch, usage, matrix)?;
+    read_launch(
+        backend, t, arithmetic, transposed, &matrix, bias, args, rows,
+    )
 }
 
 /// [`product_launch`] with a matrix that its kernel reads as it is.
@@ -829,6 +811,7 @@ pub fn read_launch(
             let _ = arithmetic;
             launch_over(backend, t, family, rows * to, args)
         }
+        Values::Escaped(_) => Err(stored_escaped()),
         #[cfg(feature = "quant-mlx")]
         Values::Affine(packed) => {
             let name = packed.product(t, arithmetic, transposed)?;
@@ -883,4 +866,19 @@ pub fn record_norm(
         Launch::rows(&backend.device, function, u64_of(rows), args)?,
     );
     Ok(())
+}
+
+/// An escaped matrix where one is read as stored: products decode it first.
+pub fn stored_escaped() -> Error {
+    Error::Shape("an escaped matrix read as stored".into())
+}
+
+/// An unquantized matrix: an escaped one decoded on the host.
+fn dense(backend: &Backend, tensors: &rheon_core::DenseTensors<'_>) -> Result<Matrix> {
+    let values = tensors.plain_bytes()?;
+    let view = rheon_core::TensorView::new(
+        TensorDesc::new(tensors.layout().dtype(), tensors.shape()),
+        &values,
+    )?;
+    Matrix::dense(backend, &view, tensors.shape())
 }

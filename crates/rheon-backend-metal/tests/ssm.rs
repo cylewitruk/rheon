@@ -94,7 +94,7 @@ impl<'a> Case<'a> {
                     biases,
                     params: AffineParams::new(4, 64).unwrap(),
                 },
-                _ => AffineTensors::Dense(DenseMatrix::new(weight).unwrap()),
+                _ => AffineTensors::Dense(DenseMatrix::new(weight).unwrap().into()),
             };
             backend.matrix(&tensors).unwrap()
         };
@@ -487,7 +487,9 @@ fn made<B: Linear<Affine>>(
     let matrix = |rows: usize, cols: usize, step: usize| {
         let bytes = rows::bytes(params.dtype, &values(rows * cols, step, 150.0));
         let matrix = DenseMatrix::new(view(params.dtype, rows, &bytes)).unwrap();
-        backend.matrix(&AffineTensors::Dense(matrix)).unwrap()
+        backend
+            .matrix(&AffineTensors::Dense(matrix.into()))
+            .unwrap()
     };
     let buffer = |len: usize, step: usize| {
         let bytes = rows::bytes(DType::F32, &values(len, step, 120.0));
@@ -596,7 +598,7 @@ fn calls_that_do_not_fit_are_refused() {
     let matrix = |rows: usize, cols: usize| {
         let bytes = vec![0; rows * cols * 2];
         let matrix = DenseMatrix::new(view(DType::BF16, rows, &bytes)).unwrap();
-        Linear::<Affine>::matrix(&backend, &AffineTensors::Dense(matrix)).unwrap()
+        Linear::<Affine>::matrix(&backend, &AffineTensors::Dense(matrix.into())).unwrap()
     };
     let width = case.params.width();
     let changes: [&dyn Fn(&mut Weights); 14] = [

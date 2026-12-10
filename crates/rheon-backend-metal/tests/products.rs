@@ -72,7 +72,9 @@ impl Tensors {
         };
         if !self.quantized {
             return AffineTensors::Dense(
-                DenseMatrix::new(view(self.dtype, &[outputs, inputs], &self.weight)).unwrap(),
+                DenseMatrix::new(view(self.dtype, &[outputs, inputs], &self.weight))
+                    .unwrap()
+                    .into(),
             );
         }
         AffineTensors::Quantized {

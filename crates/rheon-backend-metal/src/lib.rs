@@ -37,6 +37,8 @@ mod dispatch;
 mod elementwise;
 #[cfg(feature = "embed")]
 mod embed;
+#[cfg(feature = "base")]
+mod escaped;
 #[cfg(feature = "ffn")]
 mod ffn;
 #[cfg(feature = "residual")]
@@ -112,6 +114,9 @@ pub struct Backend {
     apart: bool,
     /// Where every queue's command buffers' times are written, if anywhere.
     gpu_times: Option<Arc<Sink>>,
+    /// Rows from which a forward product decodes an escaped matrix first, rather than reading it in place; none reads it in place.
+    #[cfg_attr(not(feature = "base"), allow(dead_code))]
+    decode_from: Option<usize>,
 }
 
 impl Backend {
@@ -126,6 +131,7 @@ impl Backend {
             freed: Arc::default(),
             apart: false,
             gpu_times: None,
+            decode_from: None,
         })
     }
 
@@ -147,6 +153,15 @@ impl Backend {
     #[must_use]
     pub const fn with_launches_apart(mut self, apart: bool) -> Self {
         self.apart = apart;
+        self
+    }
+
+    /// The same backend, whose forward products of `rows` rows or more launched for one matrix (an expert's own launch, as experts of
+    /// 3 rows or more have) decode an escaped matrix into scratch first and read it plain, rather than reading it in place: the same
+    /// bytes, a choice of speed. Listed and routed products read it in place. None reads every one in place.
+    #[must_use]
+    pub const fn with_escaped_decoded_from(mut self, rows: Option<usize>) -> Self {
+        self.decode_from = rows;
         self
     }
 

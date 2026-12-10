@@ -219,7 +219,7 @@ mod tests {
         let desc = TensorDesc::new(DType::F32, shape);
         let bytes = vec![0; desc.byte_len()];
         let matrix = DenseMatrix::new(TensorView::new(desc, &bytes).unwrap()).unwrap();
-        Linear::<Dense>::matrix(backend, &matrix).unwrap()
+        Linear::<Dense>::matrix(backend, &matrix.into()).unwrap()
     }
 
     /// The layer's buffers and what a call records. `o` is the shape of its last matrix.

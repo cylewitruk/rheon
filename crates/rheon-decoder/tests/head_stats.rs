@@ -83,7 +83,7 @@ fn bits(values: &[f32]) -> Vec<u32> {
 fn matrix(rows: usize, cols: usize, values: &[f32]) -> Matrix {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let view = TensorView::new(TensorDesc::new(DType::F32, [rows, cols]), &bytes).unwrap();
-    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap()
+    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap()
 }
 
 /// A table head of `shape`, its rows of type `t`, of weights `head`.

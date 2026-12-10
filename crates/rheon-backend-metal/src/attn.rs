@@ -1282,7 +1282,7 @@ mod tests {
         let desc = TensorDesc::new(DType::F32, shape);
         let bytes = vec![0; desc.byte_len()];
         let matrix = DenseMatrix::new(TensorView::new(desc, &bytes).unwrap()).unwrap();
-        Linear::<Dense>::matrix(backend, &matrix).unwrap()
+        Linear::<Dense>::matrix(backend, &matrix.into()).unwrap()
     }
 
     /// A step of two rows after three, with an index. `o` is the shape of the layer's last matrix. Returns the call's result, what it

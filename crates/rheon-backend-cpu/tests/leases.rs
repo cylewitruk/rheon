@@ -37,7 +37,7 @@ fn bytes(values: &[f32]) -> Vec<u8> {
 }
 
 fn store(slots: u32, experts: u16) -> OnDemand<Backend, MemoryReader> {
-    let layout = RecordLayout::new([(1, 3, DenseLayout(DType::F32))]).unwrap();
+    let layout = RecordLayout::new([(1, 3, DenseLayout::Plain(DType::F32))]).unwrap();
     let mut reader = MemoryReader::new();
     let records = (0..experts).map(|e| (e, bytes(&[f32::from(e); 3])));
     reader.add(0, &layout, records).unwrap();

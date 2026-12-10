@@ -4,8 +4,9 @@ use std::{assert_matches, collections::BTreeMap};
 
 use half::bf16;
 use rheon_core::{
-    DType, Dense, Encoding, Error, HostMatrix as _, Layout as _, QuantFormat as _, RecordLayout,
-    TensorDesc, TensorSource, TensorView, records::COPY_BLOCK,
+    DType, Dense, DenseEncoding, DenseLayout, Encoding, Error, HostMatrix as _, Layout as _,
+    QuantFormat as _, RecordLayout, TensorDesc, TensorSource, TensorView, escaped,
+    records::COPY_BLOCK,
 };
 use rheon_quant_mlx::{
     Affine, AffineEncoding, AffineLayout, AffineParams, AffineTensors, AffineWeight,
@@ -515,4 +516,44 @@ fn formats_resolve_encodings_by_name() {
         );
     }
     assert_matches!(Dense::encoding("paletted"), Err(Error::InvalidConfig(_)));
+    // Both formats escape their unquantized `bf16` matrices.
+    assert_eq!(
+        Affine::encoding(escaped::ENCODING).unwrap(),
+        AffineEncoding::Escaped
+    );
+    assert_eq!(
+        Dense::encoding(escaped::ENCODING).unwrap(),
+        DenseEncoding::Escaped
+    );
+    assert!(!Encoding::<Dense>::keeps(&DenseEncoding::Escaped));
+}
+
+/// The affine format escapes its unquantized `bf16` matrices, leaves quantized ones and other types as they are, and its layouts say
+/// so as the dense layout does.
+#[test]
+fn the_affine_format_escapes_its_dense_bf16_matrices() {
+    let (rows, cols) = (2, 128);
+    let bytes: Vec<u8> = (0..u16::try_from(rows * cols).unwrap())
+        .flat_map(|i| half::bf16::from_f32(f32::from(i) / 7.0).to_le_bytes())
+        .collect();
+    let view = TensorView::new(TensorDesc::new(DType::BF16, [rows, cols]), &bytes).unwrap();
+    let plain = AffineLayout::Dense(DenseLayout::Plain(DType::BF16));
+    let (layout, parts) = AffineEncoding::Escaped
+        .encode(&plain, [rows, cols], &[view])
+        .unwrap()
+        .unwrap();
+    assert_matches!(layout, AffineLayout::Dense(DenseLayout::Escaped { .. }));
+    assert_eq!(parts.len(), 6);
+    assert_eq!(layout.encoding(), Some(escaped::ENCODING));
+    assert_eq!(layout.decoded(), Some(plain));
+    assert!(!layout.row_wise() && plain.row_wise());
+    let floats = AffineLayout::Dense(DenseLayout::Plain(DType::F32));
+    let f32s = vec![0; rows * cols * 4];
+    let view = TensorView::new(TensorDesc::new(DType::F32, [rows, cols]), &f32s).unwrap();
+    assert_eq!(
+        AffineEncoding::Escaped
+            .encode(&floats, [rows, cols], &[view])
+            .unwrap(),
+        None
+    );
 }

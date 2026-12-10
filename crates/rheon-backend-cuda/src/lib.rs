@@ -22,6 +22,8 @@ mod base;
 #[cfg(feature = "base")]
 mod choose;
 mod device;
+#[cfg(feature = "base")]
+mod escaped;
 #[cfg(feature = "ffn")]
 mod ffn;
 #[cfg(feature = "base")]
@@ -38,7 +40,7 @@ mod queue;
 mod residual;
 #[cfg(feature = "ssm")]
 mod ssm;
-#[cfg(any(feature = "attn", feature = "moe", feature = "quant-mlx"))]
+#[cfg(feature = "base")]
 mod tables;
 
 use std::sync::Arc;

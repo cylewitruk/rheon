@@ -5,13 +5,11 @@ use std::sync::Arc;
 
 use rheon_core::{DType, DenseLayout, Error, Layout, RecordPart, Result, TensorDesc, TensorView};
 
-#[cfg(feature = "quant-mlx")]
-use rheon_layers_base::{CheckedCell, Operand};
-use rheon_layers_base::{Reads, Usage};
+use rheon_layers_base::{CheckedCell, Operand, Read, Reads, Usage};
 #[cfg(feature = "quant-mlx")]
 use rheon_quant_mlx::AffineLayout;
 
-use crate::{Backend, kernels::Arg, memory::Allocation};
+use crate::{Backend, Batch, escaped::Escaped, kernels::Arg, memory::Allocation};
 
 /// The type of stored values, as the kernels name it: weights, scales and biases may be any of these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +38,6 @@ impl Kind {
     }
 
     /// The type it names.
-    #[cfg(feature = "quant-mlx")]
     pub const fn dtype(self) -> DType {
         match self {
             Self::F32 => DType::F32,
@@ -80,7 +77,6 @@ impl Place {
     }
 
     /// Byte `at` of `allocation` on, which the caller has checked it to hold.
-    #[cfg(feature = "quant-mlx")]
     pub const fn at(allocation: Arc<Allocation>, at: usize) -> Self {
         Self { allocation, at }
     }
@@ -91,13 +87,11 @@ impl Place {
     }
 
     /// Where the device has it.
-    #[cfg(feature = "quant-mlx")]
     pub fn address(&self) -> u64 {
         self.allocation.address() + self.at as u64
     }
 
     /// As an argument the kernel reads through an address in a table.
-    #[cfg(feature = "quant-mlx")]
     pub fn held(&self) -> Arg {
         Arg::Held(Arc::clone(&self.allocation))
     }
@@ -110,7 +104,6 @@ pub struct Matrix {
     rows: usize,
     cols: usize,
     /// How products read it in the usage it was first used in, as decided then.
-    #[cfg(feature = "quant-mlx")]
     checked: CheckedCell,
 }
 
@@ -119,6 +112,8 @@ pub struct Matrix {
 pub enum Values {
     /// Row-major, in their stored type.
     Dense { weight: Place, kind: Kind },
+    /// `bf16`, [escaped](rheon_core::escaped).
+    Escaped(Escaped),
     /// MLX's affine format.
     #[cfg(feature = "quant-mlx")]
     Affine(crate::affine::Packed),
@@ -131,7 +126,6 @@ impl Matrix {
             values,
             rows,
             cols,
-            #[cfg(feature = "quant-mlx")]
             checked: CheckedCell::new(),
         }
     }
@@ -178,7 +172,7 @@ impl Matrix {
     /// Whether products with it can round their weights (its scales are bf16); `None` if it isn't quantized.
     pub fn rounds(&self) -> Option<bool> {
         match &self.values {
-            Values::Dense { .. } => None,
+            Values::Dense { .. } | Values::Escaped(_) => None,
             #[cfg(feature = "quant-mlx")]
             Values::Affine(packed) => Some(packed.rounds),
         }
@@ -197,49 +191,113 @@ impl Matrix {
     }
 }
 
-/// Each of `matrices` as its usage's product reads it, if any is decoded: quantized ones as
-/// [`affine::read_all`](crate::affine::read_all) gives them, others as they are. `None`, recording and allocating nothing, if every
-/// one is read as it is.
-#[cfg(feature = "moe")]
-#[cfg_attr(
-    not(feature = "quant-mlx"),
-    expect(
-        clippy::unnecessary_wraps,
-        clippy::needless_pass_by_value,
-        unused_variables,
-        reason = "unquantized matrices are read as they are"
-    )
-)]
-pub fn read_all<'a, I>(
-    backend: &Backend,
-    batch: &mut crate::Batch,
-    matrices: I,
-) -> Result<Option<Vec<rheon_layers_base::Read<'a, Matrix>>>>
-where
-    I: IntoIterator<Item = (&'a Matrix, rheon_layers_base::Usage)>,
-    I::IntoIter: Clone,
-{
-    #[cfg(feature = "quant-mlx")]
-    return crate::affine::read_all(backend, batch, matrices);
-    #[cfg(not(feature = "quant-mlx"))]
-    Ok(None)
+/// The layout products read a matrix in: the affine format's, which holds the dense one, where it is built.
+#[cfg(feature = "quant-mlx")]
+pub type MatrixLayout = AffineLayout;
+/// The layout products read a matrix in.
+#[cfg(not(feature = "quant-mlx"))]
+pub type MatrixLayout = DenseLayout;
+
+/// `layout` as a [`MatrixLayout`].
+#[cfg(feature = "quant-mlx")]
+const fn dense_layout(layout: DenseLayout) -> MatrixLayout {
+    AffineLayout::Dense(layout)
 }
 
-#[cfg(feature = "quant-mlx")]
+/// `layout` as a [`MatrixLayout`].
+#[cfg(not(feature = "quant-mlx"))]
+const fn dense_layout(layout: DenseLayout) -> MatrixLayout {
+    layout
+}
+
 impl Operand for Matrix {
-    type Layout = AffineLayout;
+    type Layout = MatrixLayout;
     type Reader = Backend;
 
-    fn layout(&self) -> AffineLayout {
+    fn layout(&self) -> MatrixLayout {
         match &self.values {
+            Values::Dense { kind, .. } => dense_layout(DenseLayout::Plain(kind.dtype())),
+            Values::Escaped(escaped) => dense_layout(DenseLayout::Escaped {
+                escapes: escaped.escapes(),
+            }),
+            #[cfg(feature = "quant-mlx")]
             Values::Affine(packed) => packed.stored(),
-            Values::Dense { kind, .. } => AffineLayout::Dense(DenseLayout(kind.dtype())),
         }
     }
 
     fn kept(&self) -> &CheckedCell {
         &self.checked
     }
+}
+
+/// `matrix` as `usage`'s product reads it: as it is, allocating nothing, or decoded as [`read_all`] decodes it.
+pub fn read<'a>(
+    backend: &Backend,
+    batch: &mut Batch,
+    usage: Usage,
+    matrix: &'a Matrix,
+) -> Result<Read<'a, Matrix>> {
+    rheon_layers_base::read(
+        rheon_layers_base::checked(backend, usage, matrix)?,
+        |matrix| {
+            let mut decoded = decode(backend, batch, &[matrix])?;
+            decoded
+                .pop()
+                .ok_or_else(|| Error::Shape("a matrix decoded".into()))
+        },
+    )
+}
+
+/// Each of `matrices` as its usage's product reads it, if any is decoded: as it is, or decoded to its plain layout, those decoded
+/// decoded at once, into scratch that the batch holds until it has run. `None`, recording and allocating nothing, if every one is read
+/// as it is. Fails, recording nothing, if one isn't read either way.
+#[cfg(feature = "moe")]
+pub fn read_all<'a, I>(
+    backend: &Backend,
+    batch: &mut Batch,
+    matrices: I,
+) -> Result<Option<Vec<Read<'a, Matrix>>>>
+where
+    I: IntoIterator<Item = (&'a Matrix, Usage)>,
+    I::IntoIter: Clone,
+{
+    let matrices = matrices.into_iter();
+    let mut any = false;
+    for (matrix, usage) in matrices.clone() {
+        any |= rheon_layers_base::checked(backend, usage, matrix)?.decodes();
+    }
+    if !any {
+        return Ok(None);
+    }
+    let all: Vec<_> = matrices
+        .map(|(matrix, usage)| rheon_layers_base::checked(backend, usage, matrix))
+        .collect::<Result<_>>()?;
+    rheon_layers_base::read_all(all, |decoded| decode(backend, batch, decoded))
+}
+
+/// `matrices`, each decoded to its plain layout, in their order: the escaped ones in one launch, the paletted ones in another.
+fn decode(backend: &Backend, batch: &mut Batch, matrices: &[&Matrix]) -> Result<Vec<Matrix>> {
+    let is_escaped = |matrix: &Matrix| matches!(matrix.values(), Values::Escaped(_));
+    let (escaped, others): (Vec<&Matrix>, Vec<&Matrix>) =
+        matrices.iter().partition(|matrix| is_escaped(matrix));
+    let mut escaped = crate::escaped::decode(backend, batch, &escaped)?.into_iter();
+    #[cfg(feature = "quant-mlx")]
+    let mut others = crate::affine::decode(backend, batch, &others)?.into_iter();
+    #[cfg(not(feature = "quant-mlx"))]
+    let mut others = match others[..] {
+        [] => Vec::<Matrix>::new().into_iter(),
+        _ => return Err(Error::Shape("matrices decoded are escaped".into())),
+    };
+    (matrices.iter())
+        .map(|matrix| {
+            if is_escaped(matrix) {
+                escaped.next()
+            } else {
+                others.next()
+            }
+        })
+        .map(|decoded| decoded.ok_or_else(|| Error::Shape("a matrix decoded".into())))
+        .collect()
 }
 
 /// A layout of matrices this backend reads from an expert's record.
@@ -276,8 +334,13 @@ impl Stored for DenseLayout {
         [rows, cols]: [usize; 2],
         parts: &[RecordPart],
     ) -> Result<Matrix> {
-        let [weight] = parts else {
-            return Err(Error::Shape("an unquantized matrix is one tensor".into()));
+        let weight = match (self, parts) {
+            (Self::Plain(_), [weight]) => weight,
+            (Self::Plain(_), _) => return Err(Error::Shape("a plain matrix is one tensor".into())),
+            (Self::Escaped { escapes }, _) => {
+                let escaped = Escaped::new(record, [rows, cols], *escapes, parts)?;
+                return Ok(Matrix::new(Values::Escaped(escaped), rows, cols));
+            }
         };
         let kind = Kind::of(weight.desc.dtype)?;
         if TensorDesc::new(weight.desc.dtype, [rows, cols]).checked_byte_len()
@@ -299,8 +362,11 @@ impl Stored for DenseLayout {
         None
     }
 
-    /// Any weights are the stored ones.
+    /// Plain weights are the stored ones; every product reads an escaped matrix decoded.
     fn reads(&self, _: &Backend, _: Usage) -> Result<()> {
-        Kind::of(self.0).map(drop)
+        match self {
+            Self::Plain(dtype) => Kind::of(*dtype).map(drop),
+            Self::Escaped { .. } => Err(Error::Unsupported("escaped matrices read as stored")),
+        }
     }
 }

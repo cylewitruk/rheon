@@ -130,7 +130,7 @@ pub fn close(got: &[f32], want: &[f32], tolerance: f32) {
 pub fn matrix(rows: usize, cols: usize, values: &[f32]) -> Matrix {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let view = TensorView::new(TensorDesc::new(DType::F32, [rows, cols]), &bytes).unwrap();
-    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap()
+    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap()
 }
 
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {

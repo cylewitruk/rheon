@@ -725,7 +725,7 @@ mod tests {
 
     fn layout(dtype: DType) -> RecordLayout<DenseLayout> {
         let shapes = swiglu_shapes(&params(dtype));
-        RecordLayout::new(shapes.map(|[r, c]| (r, c, DenseLayout(dtype)))).unwrap()
+        RecordLayout::new(shapes.map(|[r, c]| (r, c, DenseLayout::Plain(dtype)))).unwrap()
     }
 
     /// Dense experts are a launch for gate and up and one for down, which read every expert by address and write their own outputs.

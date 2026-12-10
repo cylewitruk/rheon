@@ -21,9 +21,9 @@ pub use table::{ScaledGather, ScaledRows};
 use std::ops::Range;
 
 use rheon_core::{
-    BlockEncoding, DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix, Layout, Minifloat,
-    PLAIN, QuantFormat, Result, ScaleRule, TensorDesc, TensorSource, TensorView, Unchanged,
-    unknown_encoding,
+    BlockEncoding, DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Error, HostMatrix, Layout,
+    Minifloat, PLAIN, QuantFormat, Result, ScaleRule, TensorDesc, TensorSource, TensorView,
+    Unchanged, unknown_encoding,
 };
 use serde::Deserialize;
 
@@ -125,7 +125,10 @@ impl QuantFormat for BlockFloat {
     fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<BlockTensors<'a>> {
         let [weight, scale] = ["weight", "scale"].map(|part| format!("{name}.{part}"));
         let Some((dtype, shape, _)) = source.raw(&weight) else {
-            return Ok(Self::unquantized(Dense.matrix(source, name)?));
+            return match Dense.matrix(source, name)? {
+                DenseTensors::Plain(matrix) => Ok(Self::unquantized(matrix)),
+                DenseTensors::Escaped(_) => Err(escaped_refused()),
+            };
         };
         let &[rows, stored] = shape else {
             return Err(Error::Shape(format!("{weight} is {shape:?}, not a matrix")));
@@ -222,7 +225,8 @@ impl Layout for BlockLayout {
     fn parts(&self, rows: usize, cols: usize) -> Result<Vec<TensorDesc>> {
         let bytes = |shape: [usize; 2]| TensorDesc::new(DType::U8, shape);
         match *self {
-            Self::Dense(layout) => layout.parts(rows, cols),
+            Self::Dense(layout @ DenseLayout::Plain(_)) => layout.parts(rows, cols),
+            Self::Dense(DenseLayout::Escaped { .. }) => Err(escaped_refused()),
             Self::Fp8 {
                 block: [block_rows, block_cols],
                 offset,
@@ -443,4 +447,9 @@ impl BlockTensors<'_> {
             cols,
         })
     }
+}
+
+/// Escaped matrices are the dense format's: block-scaled checkpoints don't hold them.
+const fn escaped_refused() -> Error {
+    Error::Unsupported("escaped matrices in a block-scaled checkpoint")
 }

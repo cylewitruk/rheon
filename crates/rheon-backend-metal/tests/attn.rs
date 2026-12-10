@@ -125,7 +125,7 @@ impl<'a> Layer<'a> {
                     biases,
                     params: AffineParams::new(4, 64).unwrap(),
                 },
-                _ => AffineTensors::Dense(DenseMatrix::new(weight).unwrap()),
+                _ => AffineTensors::Dense(DenseMatrix::new(weight).unwrap().into()),
             };
             backend.matrix(&tensors).unwrap()
         };
@@ -798,7 +798,7 @@ fn heads_of_two_kinds_equal_the_references() {
     let bytes = rows::bytes(p.dtype, &values);
     let dense = || {
         let matrix = DenseMatrix::new(view(p.dtype, p.query, &bytes)).unwrap();
-        AffineTensors::Dense(matrix)
+        AffineTensors::Dense(matrix.into())
     };
     weights.keys[1] = Linear::<Affine>::matrix(&backend, &dense()).unwrap();
     host.keys[1] = Linear::<Affine>::matrix(&other, &dense()).unwrap();
@@ -947,7 +947,9 @@ fn made<B: Linear<Affine>>(
     let matrix = |rows: usize, cols: usize, step: usize| {
         let bytes = rows::bytes(p.dtype, &values(rows * cols, step, 150.0));
         let matrix = DenseMatrix::new(view(p.dtype, rows, &bytes)).unwrap();
-        backend.matrix(&AffineTensors::Dense(matrix)).unwrap()
+        backend
+            .matrix(&AffineTensors::Dense(matrix.into()))
+            .unwrap()
     };
     let buffer = |len: usize, step: usize| {
         let bytes = rows::bytes(DType::F32, &values(len, step, 120.0));
@@ -1118,7 +1120,7 @@ fn weights_that_do_not_fit_are_refused() {
     let matrix = |rows: usize, cols: usize| {
         let bytes = vec![0; rows * cols * 2];
         let matrix = DenseMatrix::new(view(DType::BF16, rows, &bytes)).unwrap();
-        Linear::<Affine>::matrix(&backend, &AffineTensors::Dense(matrix)).unwrap()
+        Linear::<Affine>::matrix(&backend, &AffineTensors::Dense(matrix.into())).unwrap()
     };
     let changes: [&dyn Fn(&mut Weights); 20] = [
         &|w| w.q_a = matrix(9, 31),

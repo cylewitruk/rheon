@@ -45,7 +45,7 @@ const fn router(dtype: DType, order: CombineOrder) -> RouterParams {
 
 fn layout(dtype: DType) -> RecordLayout<DenseLayout> {
     let shapes = swiglu_shapes(&params(dtype));
-    RecordLayout::new(shapes.map(|[rows, cols]| (rows, cols, DenseLayout(dtype)))).unwrap()
+    RecordLayout::new(shapes.map(|[rows, cols]| (rows, cols, DenseLayout::Plain(dtype)))).unwrap()
 }
 
 fn bytes(dtype: DType, values: impl IntoIterator<Item = f32>) -> Vec<u8> {

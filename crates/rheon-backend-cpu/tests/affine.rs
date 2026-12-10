@@ -211,7 +211,8 @@ fn a_checkpoint_may_leave_a_matrix_unquantized() {
     let m = matrix(&source, "plain");
     let bytes = encode(DType::F32, &w);
     let view = TensorView::new(TensorDesc::new(DType::F32, [2, COLS]), &bytes).unwrap();
-    let dense = Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap();
+    let dense =
+        Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap();
     let t = DType::BF16;
     let x = buffer(t, &values(t, COLS, 8));
     let product = |m: &Matrix| {

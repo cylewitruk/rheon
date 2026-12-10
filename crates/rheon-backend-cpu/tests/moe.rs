@@ -72,7 +72,8 @@ fn store() -> Store {
 /// A dense `f32` expert's record layout.
 fn dense_layout(params: &SwigluParams) -> RecordLayout<DenseLayout> {
     let shapes = swiglu_shapes(params);
-    RecordLayout::new(shapes.map(|[rows, cols]| (rows, cols, DenseLayout(DType::F32)))).unwrap()
+    RecordLayout::new(shapes.map(|[rows, cols]| (rows, cols, DenseLayout::Plain(DType::F32))))
+        .unwrap()
 }
 
 /// A dense `f32` expert's record: gate, up and down, one after the other in `weights`.

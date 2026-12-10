@@ -73,7 +73,7 @@ type Seq = Sequence<States<Backend, KeptOf<Summed, Backend>>, Backend>;
 fn matrix(rows: usize, cols: usize, seed: usize) -> Matrix {
     let bytes = typed(T, &values(rows * cols, seed));
     let view = TensorView::new(TensorDesc::new(T, [rows, cols]), &bytes).unwrap();
-    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap()
+    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap()
 }
 
 /// `SwiGLUs` that round once, and weigh their picks on the activation if `weigh`.
