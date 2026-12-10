@@ -518,10 +518,11 @@ the radix select above, from counts on the device) and `ExpandBlocks`, and Metal
 - **Bytes:** recorded from the code before the move, on an Apple silicon host's GPU and CPU
   (`rheon-backend-metal/tests/fixtures/recorded`, with the revision and toolchain): GLM-5's logits in both profiles, `f32` and `bf16`,
   dense and 4-bit, and each fixture layer's output and kept state with its pooled keys; Qwen4's logits; the mixer's picks for six
-  indexes, ties, NaN and both zeros. After the move all are the same byte for byte on both. Metal's `PickBest` and `ExpandBlocks` equal
-  the CPU's for counts of none, under, equal to and over the budget and past the places, by counting and by a threshold; a pooled
-  channel of `-0` keeps the zero its sum starts from on the CPU, on Metal, and on CUDA's test run once with the CPU in the device's
-  place. CUDA's `Native` bytes on a device are still to be shown.
+  indexes, ties, NaN and both zeros. After the move all are the same byte for byte on both, on two hosts; the GPU's bytes are checked
+  on the kind of GPU they were recorded on (`gpu.txt`), as another kind's `exp` rounds otherwise, and elsewhere held near the CPU's.
+  Metal's `PickBest` and `ExpandBlocks` equal the CPU's for counts of none, under, equal to and over the budget and past the places, by
+  counting and by a threshold; a pooled channel of `-0` keeps the zero its sum starts from on the CPU, on Metal, and on CUDA's test run
+  once with the CPU in the device's place. CUDA's `Native` bytes on a device are still to be shown.
 - **Speed,** Qwen4's picks on Metal, the scan benchmark's harness built from the code before the move and after, the new time over the
   old for a fixed workload (95% interval of 6 blocks of 100 samples each, 12 or 24 where 6 left it across the 5% bar), on an Apple
   silicon host: with the checkpoint's index (4 heads of 128), decode and batches of four that rank by counting (2,051 and 3,071 places)

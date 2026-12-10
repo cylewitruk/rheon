@@ -640,7 +640,7 @@ fn qwen4_logits_are_those_recorded() {
             ]
         };
         recorded::check(&format!("qwen4_{kind}_cpu"), &bytes(on_cpu));
-        recorded::check(&format!("qwen4_{kind}_metal"), &bytes(on_metal));
+        recorded::check_gpu(&format!("qwen4_{kind}_metal"), &bytes(on_metal));
     }
 }
 

@@ -122,7 +122,7 @@ fn logits_are_those_recorded() {
                 want.extend(cpu.run(shape, &mut on_cpu, piece).unwrap());
             }
             let name = format!("glm5_{dtype:?}_{format:?}_{profile:?}");
-            recorded::check(&format!("{name}_metal"), &got);
+            recorded::check_gpu(&format!("{name}_metal"), &got);
             recorded::check(&format!("{name}_cpu"), &want);
         }
     }

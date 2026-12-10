@@ -685,7 +685,7 @@ fn layers_agree_with_the_cpus() {
                 out.iter().copied().chain(held).collect()
             };
             let file = format!("latent_{at}_{chunks_at}");
-            recorded::check(&format!("{file}_metal"), &all(&got, &left[0]));
+            recorded::check_gpu(&format!("{file}_metal"), &all(&got, &left[0]));
             recorded::check(&format!("{file}_cpu"), &all(&want, &kept[0]));
         }
     }
