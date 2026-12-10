@@ -443,6 +443,8 @@ fn reads_refuse_plain_weights_that_arent_floats() {
     let plain = |dtype| BlockLayout::Dense(DenseLayout::Plain(dtype));
     backend.reads(usage, &plain(DType::BF16)).unwrap();
     assert!(backend.reads(usage, &plain(DType::U8)).is_err());
+    let escaped = BlockLayout::Dense(DenseLayout::Escaped { escapes: 0 });
+    assert!(backend.reads(usage, &escaped).is_err());
     let fp8 = BlockLayout::Fp8 {
         block: [128, 128],
         offset: 0,

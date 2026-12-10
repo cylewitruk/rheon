@@ -7,7 +7,6 @@
     feature = "builder",
     feature = "cpu",
     feature = "inproc",
-    feature = "glm5",
     feature = "llama",
     feature = "qwen4",
     feature = "quant-mlx"
@@ -35,7 +34,6 @@ use rheon::{
     qwen4::{Config, FeedKind},
     ready::{
         builder::Requesting,
-        glm5::Glm5,
         llama::Llama,
         qwen4::{Qwen4, Qwen4Dense, Route, Settings},
     },
@@ -46,7 +44,7 @@ use rheon::{
 };
 mod common;
 
-use common::{Folder as Made, fixture, glm5_folder, qwen4_folder, qwen4_folder_of};
+use common::{Folder as Made, fixture, qwen4_folder, qwen4_folder_of};
 use rheon_parallel_expert::Copied;
 use rheon_transport::Requests;
 
@@ -520,7 +518,15 @@ fn a_routing_rank_whose_folder_fails_lets_the_other_go() {
         experts: None,
     };
     fails_after_linking!(Qwen4, qwen4_settings(&[]), &made.0, lead);
-    // A folder of experts that GLM-5 doesn't read, refused once it has linked.
+}
+
+/// A folder of experts that GLM-5 doesn't read is refused once the routing rank has linked.
+#[cfg(feature = "glm5")]
+#[test]
+fn a_routing_rank_refusing_its_folder_lets_the_other_go() {
+    use common::glm5_folder;
+    use rheon::ready::glm5::Glm5;
+
     let glm5 = glm5_folder();
     let lead = Lead {
         dir: &glm5.0,

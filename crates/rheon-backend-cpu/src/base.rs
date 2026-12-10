@@ -764,8 +764,12 @@ impl Stored for BlockLayout {
         self.quantized().then_some(false)
     }
 
+    /// Escaped matrices aren't a block layout's.
     fn values(&self) -> Result<()> {
         match self {
+            Self::Dense(DenseLayout::Escaped { .. }) => {
+                Err(Error::Unsupported("escaped matrices in a block layout"))
+            }
             Self::Dense(layout) => layout.values(),
             _ => Ok(()),
         }
