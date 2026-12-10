@@ -19,9 +19,10 @@ use std::{
     process,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
+    time::Instant,
 };
 
 use rheon::{
@@ -33,6 +34,7 @@ use rheon::{
     quant_mlx::Affine,
     qwen4::{Config, FeedKind},
     ready::{
+        builder::Requesting,
         llama::Llama,
         qwen4::{Qwen4, Qwen4Dense, Route, Settings},
     },
@@ -41,6 +43,8 @@ use rheon::{
     sched_single::{self, Settings as EngineSettings},
     transport_inproc,
 };
+use rheon_parallel_expert::Copied;
+use rheon_transport::Requests;
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
@@ -455,16 +459,90 @@ fn a_qwen4_without_experts_builds_from_its_preset() {
     assert_eq!(picks(built.engine()), want);
 }
 
+/// What was done with a [`Watched`] link.
+#[derive(Default)]
+struct Seen {
+    made: AtomicBool,
+    stopped: AtomicBool,
+    closed: AtomicBool,
+}
+
+/// A link to a rank in the same process that tells what was done with it.
+struct Watched(transport_inproc::Requester, Arc<Seen>);
+
+impl Requests for Watched {
+    type Ticket = <transport_inproc::Requester as Requests>::Ticket;
+
+    fn submit(
+        &self,
+        tag: u64,
+        request: &[u8],
+        reply: usize,
+        until: Option<Instant>,
+    ) -> Result<Self::Ticket> {
+        self.0.submit(tag, request, reply, until)
+    }
+
+    fn wait(&self, ticket: Self::Ticket, into: &mut [u8], until: Option<Instant>) -> Result<usize> {
+        self.0.wait(ticket, into, until)
+    }
+
+    fn stop(&self) -> Result<()> {
+        self.1.stopped.store(true, Ordering::Relaxed);
+        self.0.stop()
+    }
+}
+
+impl Requesting<Backend> for Watched {
+    type Exchange = Copied;
+    type Counts = ();
+
+    fn counts(&self) -> Option<Arc<()>> {
+        None
+    }
+
+    fn close(self) -> Result<()> {
+        self.1.closed.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// A routing rank that fails reading its folder has linked first, and tells the other rank to stop, then closes the link.
 #[test]
 fn a_routing_rank_whose_folder_fails_lets_the_other_go() {
     let made = qwen4_folder(|_| false);
     let broken = qwen4_folder(|_| false);
     fs::write(broken.0.join("config.json"), "{ not json").unwrap();
-    let (got, served) = two_ranks(
-        (&broken.0, qwen4_settings(&[])),
-        (&made.0, qwen4_settings(&[])),
+    let (asks, answers) = transport_inproc::link();
+    let seen = Arc::new(Seen::default());
+    let (broken_tensors, tensors) = (
+        Checkpoint::read(&broken.0).unwrap(),
+        Checkpoint::read(&made.0).unwrap(),
     );
+    let (got, served) = thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            Engine::builder()
+                .with_backend(Backend::new())
+                .with_model::<Qwen4, _>(Folder::new(&made.0, &tensors))
+                .with_settings(qwen4_settings(&[]))
+                .serving(move |_: &_, _: &_| Ok(answers))
+                .serve_experts()
+        });
+        let watched = Arc::clone(&seen);
+        let routing = Engine::builder()
+            .with_backend(Backend::new())
+            .with_model::<Qwen4, _>(Folder::new(&broken.0, &broken_tensors))
+            .with_settings(qwen4_settings(&[]))
+            .routing(move |_: &_, _: &_| {
+                watched.made.store(true, Ordering::Relaxed);
+                Ok(Watched(asks, watched))
+            })
+            .build();
+        (routing.map(drop), serving.join().unwrap())
+    });
     assert!(got.is_err());
+    let flags = [&seen.made, &seen.stopped, &seen.closed].map(|flag| flag.load(Ordering::Relaxed));
+    assert_eq!(flags, [true; 3]);
     let served = served.unwrap_err().to_string();
     assert!(served.contains("stopped first"), "{served}");
 }

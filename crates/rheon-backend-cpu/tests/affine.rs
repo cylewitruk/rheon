@@ -1203,4 +1203,6 @@ fn reads_say_what_products_take() {
     let plain = AffineLayout::Dense(DenseLayout::Plain(DType::BF16));
     backend.reads(usage(DType::F32, rounded), &plain).unwrap();
     assert!(backend.reads(usage(DType::F16, stored), &plain).is_err());
+    let bytes = AffineLayout::Dense(DenseLayout::Plain(DType::U8));
+    assert!(backend.reads(usage(DType::BF16, stored), &bytes).is_err());
 }

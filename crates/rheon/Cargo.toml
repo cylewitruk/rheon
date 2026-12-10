@@ -88,6 +88,10 @@ rheon-weights-safetensors = { workspace = true, optional = true }
 serde = { workspace = true, optional = true, features = ["derive", "std"] }
 serde_json = { workspace = true, optional = true }
 
+[dev-dependencies]
+rheon-parallel-expert.workspace = true
+rheon-transport.workspace = true
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-metal = { workspace = true, features = ["MTLDevice", "MTLAllocation"] }
 

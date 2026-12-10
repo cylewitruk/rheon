@@ -223,10 +223,10 @@ impl<'a, B: Prepare, F: LoadRouted<B>, T> Builder<Backed<B>, Modeled<'a, F, T>, 
 }
 
 impl<Bk, M, R> Builder<Bk, M, R> {
-    /// Builds the engine: reads the settings; reads and checks the config, and prepares the folder; prepares the backend; for several
-    /// ranks, links to the other and agrees with it, then takes its experts' descriptions; makes the catalog, then the store; places,
-    /// preloads and lets layers stay; loads the model; makes the engine; tells the other rank the placement. Once a link is up, a
-    /// failure lets the other rank go.
+    /// Builds the engine: reads the settings; reads and checks the config, and prepares the folder; prepares the backend; makes the
+    /// catalog, then the store; places, preloads and lets layers stay; loads the model; makes the engine. The rank that routes prepares
+    /// the backend and links to the other rank first, then reads its folder, agrees with the other and takes its experts'
+    /// descriptions, and once its engine is made tells the other the placement; any failure once it is linked lets the other rank go.
     pub fn build<Ready>(self) -> Result<Ready>
     where
         Self: Builds<Ready>,
@@ -419,6 +419,7 @@ where
 
     fn alone(backend: B, model: Modeled<'a, F, T>) -> Result<Self::Ready> {
         let settings = settings_of(&model)?;
+        reads_folder::<F, T>(&model.folder)?;
         let (backend, hold) = backend.prepare(F::host(&settings), 0)?;
         let Loaded {
             model: loaded,
@@ -466,16 +467,21 @@ impl<B: Prepare, F: LoadDense<B>> ReadyDense<B, F> {
     }
 }
 
-/// The settings given, else the preset's; refused for a folder of experts given to a family that reads none.
+/// The settings given, else the preset's.
 fn settings_of<F: Family, T>(model: &Modeled<'_, F, T>) -> Result<F::Settings> {
-    if model.folder.experts.is_some() && !F::OWN_EXPERTS {
+    let given = model.settings.clone();
+    given.map_or_else(|| Ok(F::settings(F::layers())?.settings), Ok)
+}
+
+/// Fails for a folder of experts given to a family that reads none.
+fn reads_folder<F: Family, T>(folder: &Folder<'_, T>) -> Result<()> {
+    if folder.experts.is_some() && !F::OWN_EXPERTS {
         return Err(rheon_core::Error::InvalidConfig(format!(
             "{} reads no folder of experts of their own",
             F::NAME
         )));
     }
-    let given = model.settings.clone();
-    given.map_or_else(|| Ok(F::settings(F::layers())?.settings), Ok)
+    Ok(())
 }
 
 /// A routed family's model over the builder's store.
@@ -644,6 +650,7 @@ where
 
     fn alone(backend: B, model: Modeled<'a, F, T>) -> Result<Self::Ready> {
         let settings = settings_of(&model)?;
+        reads_folder::<F, T>(&model.folder)?;
         let mut prepared = F::prepare(&model.folder, &settings)?;
         let made = prepare::<B, F>(backend, &settings)?;
         let host = host::<B, F, T, Unlinked>(&mut prepared, &settings, made, None)?;
@@ -720,6 +727,7 @@ where
     <F::Experts as Experts>::By: RunsExperts<B, F::Experts>,
     Slot: ChoosingOn<B>,
 {
+    reads_folder::<F, T>(folder)?;
     let prepared = &mut F::prepare(folder, settings)?;
     let host = host::<B, F, T, L>(prepared, settings, made, Some(&**link))?;
     let disks = host.store.reader();
@@ -920,6 +928,7 @@ where
     <F::Experts as Experts>::By: RunsExperts<B, F::Experts>,
 {
     let settings = settings_of(model)?;
+    reads_folder::<F, T>(&model.folder)?;
     let mut prepared = F::prepare(&model.folder, &settings)?;
     let made = prepare::<B, F>(backend, &settings)?;
     let host = host::<B, F, T, Unlinked>(&mut prepared, &settings, made, None)?;

@@ -609,6 +609,10 @@ pub trait Stored: Layout {
     fn loader(&self) -> Loader;
     /// Whether its matrices have rounded products with `bf16` activations; `None` if they aren't quantized.
     fn rounds(&self) -> Option<bool>;
+    /// Fails unless its values are of a type this backend reads.
+    fn values(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// A layout of matrices, held by a queued command.
@@ -637,9 +641,10 @@ impl Loader {
     }
 }
 
-/// Its products read every layout it stores, as their activations' type and the matrix's rounding allow.
+/// Its products read every layout it stores whose values it reads, as their activations' type and the matrix's rounding allow.
 impl<L: Stored> Reads<L> for Backend {
     fn reads(&self, usage: Usage, layout: &L) -> Result<()> {
+        layout.values()?;
         check_rounded(
             Element::new(usage.dtype)?,
             usage.arithmetic,
@@ -685,6 +690,16 @@ impl Stored for DenseLayout {
     fn rounds(&self) -> Option<bool> {
         None
     }
+
+    /// Plain values in a float type; escaped ones decode to `bf16`.
+    fn values(&self) -> Result<()> {
+        match self {
+            Self::Plain(DType::F32 | DType::F16 | DType::BF16) | Self::Escaped { .. } => Ok(()),
+            Self::Plain(_) => Err(Error::Unsupported(
+                "plain weights other than f32, f16 and bf16",
+            )),
+        }
+    }
 }
 
 #[cfg(feature = "quant-mlx")]
@@ -717,6 +732,13 @@ impl Stored for AffineLayout {
             Self::Quantized { scales, .. } | Self::Paletted { scales, .. } => {
                 Some(*scales == DType::BF16)
             }
+        }
+    }
+
+    fn values(&self) -> Result<()> {
+        match self {
+            Self::Dense(layout) => layout.values(),
+            Self::Quantized { .. } | Self::Paletted { .. } => Ok(()),
         }
     }
 }
