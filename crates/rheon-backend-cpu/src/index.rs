@@ -1,9 +1,9 @@
 //! An index's steps: the mean keys of blocks, and the rows each row reads.
 
-use rheon_core::{DType, Result};
+use rheon_core::{DType, Profile, Result};
 use rheon_layers_attn::{
-    BlockOrder, CacheRows, PickBlocks, PoolKeys, PooledIndex, PooledRows, UNPICKED, best_blocks,
-    check_pick_blocks, check_pool_keys,
+    BlockOrder, CacheRows, IndexScores, PickBlocks, PoolKeys, PooledIndex, PooledRows, ScoreParams,
+    ScoredRows, UNPICKED, best_blocks, check_index_scores, check_pick_blocks, check_pool_keys,
 };
 
 use crate::{
@@ -25,6 +25,15 @@ pub enum Op {
         index: PooledIndex,
         queries: Buffer,
         sequences: Vec<(usize, usize, Vec<Segment>)>,
+        out: Buffer,
+    },
+    Scores {
+        t: Element,
+        params: ScoreParams,
+        queries: Buffer,
+        weights: Buffer,
+        /// Each sequence's rows and keys.
+        sequences: Vec<(usize, Vec<Segment>)>,
         out: Buffer,
     },
 }
@@ -55,6 +64,26 @@ impl Op {
                     }
                 }
                 t.write(&out, &means)
+            }
+            Self::Scores {
+                t,
+                params,
+                queries,
+                weights,
+                sequences,
+                out,
+            } => {
+                let (queries, weights) = (t.read(&queries), t.read(&weights));
+                let mut rows = (queries.chunks_exact(params.heads * params.dim))
+                    .zip(weights.chunks_exact(params.heads));
+                let mut scored = Vec::new();
+                for (count, keys) in sequences {
+                    let keys = attn::read_first(t, &keys, params.dim, usize::MAX);
+                    for row in rows.by_ref().take(count) {
+                        scored.extend(scores(t, &params, row, &keys));
+                    }
+                }
+                Element::new(DType::F32)?.write(&out, &scored)
             }
             Self::Pick {
                 t,
@@ -133,6 +162,56 @@ impl PoolKeys for Backend {
                 .iter()
                 .map(|rows| attn::alias(rows))
                 .zip(blocks)
+                .collect(),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+}
+
+/// A row's scores of `keys`, `places` of them, from its heads' queries and weights, as [`IndexScores`] says.
+fn scores(
+    t: Element,
+    params: &ScoreParams,
+    (queries, weights): (&[f32], &[f32]),
+    keys: &[f32],
+) -> Vec<f32> {
+    let replay = params.profile == Profile::Replay;
+    let round = |v: f32| if replay { t.round(v) } else { v };
+    let weights: Vec<f32> = weights.iter().map(|w| round(w * params.scale)).collect();
+    let mut row: Vec<f32> = keys
+        .chunks_exact(params.dim)
+        .map(|key| {
+            let terms = queries.chunks_exact(params.dim).zip(&weights);
+            let sum = terms.fold(0.0, |sum, (q, w)| {
+                sum + round(w * maximum(round(dot(q, key)), 0.0))
+            });
+            round(sum)
+        })
+        .collect();
+    row.resize(params.places, f32::NEG_INFINITY);
+    row
+}
+
+impl IndexScores for Backend {
+    fn index_scores(
+        &self,
+        batch: &mut Batch,
+        params: &ScoreParams,
+        queries: &Buffer,
+        weights: &Buffer,
+        sequences: &[ScoredRows<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(params.dtype)?;
+        check_index_scores::<Self>(params, queries, weights, sequences, out)?;
+        batch.run(Command::Index(Op::Scores {
+            t,
+            params: *params,
+            queries: queries.alias(),
+            weights: weights.alias(),
+            sequences: (sequences.iter())
+                .map(|s| (s.rows, attn::alias(&s.keys)))
                 .collect(),
             out: out.alias(),
         }));

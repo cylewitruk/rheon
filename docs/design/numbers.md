@@ -45,6 +45,9 @@ For supported models and settings. What anyone plugs in has the promises its tes
 
 - A model's config chooses the profile and passes it to its families; the router's rule for a single pick follows it. GLM-5's
   config defaults to `Replay`; the ready-made GLM-5.3-Flash engine runs `Native`; Qwen3.5 is built `Native`.
+- DeepSeek-V4.1's config defaults to `Replay`: its index rounds as the authors' code does, and its read weighs picks in blocks of 64,
+  each weight rounded to `bf16` for its product with the value, as the authors' kernel does. `Native` scores the index in `f32` and
+  reads `Wide`.
 - In `Native`, GLM-5's forward products are `Fused`, except those of heads' maps, and attention rounds `Once` for every row.
   Native attention that rounds `Staged` is refused (`rheon-layers-attn`).
 - Rounded weights and product limits belong to replays. A native config with product limits is refused.

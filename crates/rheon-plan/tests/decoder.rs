@@ -114,6 +114,7 @@ fn backbone() -> (StepPlan<Backend>, ValueId) {
         Block::Moe {
             layer: 0,
             arithmetic: RecordArithmetic::default(),
+            shared: false,
         },
         &[input, route],
     );
@@ -143,6 +144,7 @@ fn a_decoder_with_dense_and_expert_layers_is_valid() {
         &Block::Moe {
             layer: 0,
             arithmetic: RecordArithmetic::default(),
+            shared: false,
         },
     );
     let shared = index(
@@ -194,6 +196,7 @@ fn fused_shared_experts_take_the_place_of_the_routed_block() {
         Block::Moe {
             layer: 0,
             arithmetic: RecordArithmetic::default(),
+            shared: false,
         },
         Block::MoeShared {
             layer: 0,

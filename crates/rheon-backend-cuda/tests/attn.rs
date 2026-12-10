@@ -9,7 +9,7 @@ use rheon_core::{
 use rheon_layers_attn::{
     Attend, AttendParams, Channels, Chunk, Combining, IndexState, IndexWeights, KeyedRows,
     LatentArithmetic, LatentAttention, LatentParams, LatentState, LatentWeights, Pairs,
-    PooledIndex, Rotate, RotateParams, Rounding, ScoreStep, Span,
+    PooledIndex, Rotate, RotateParams, Rounding, ScoreStep, Span, Weighting,
     sources::{All, Window},
 };
 use rheon_layers_base::Unary;
@@ -143,6 +143,7 @@ fn attended<B: Attend<All> + Attend<Window> + ReadBack>(
     let combining = Combining {
         steps,
         sink: sink.then_some(&sinks),
+        weighting: Weighting::Wide,
     };
     run(
         backend,

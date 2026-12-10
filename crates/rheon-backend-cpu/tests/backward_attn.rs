@@ -8,6 +8,7 @@ use rheon_core::{CacheRows, DType, TensorDesc};
 use rheon_layers_attn::{
     Attend, AttendBack, AttendGradients, AttendParams, Channels, Combining, KeyedGradients,
     KeyedRows, Pairs, Rotate as _, RotateBack as _, RotateParams, ScoreStep, Sources, Span,
+    Weighting,
     sources::{All, Window},
 };
 use rheon_layers_base::{Contribution, Unary};
@@ -163,6 +164,7 @@ impl Case {
         let combining = Combining {
             steps: self.steps.iter().map(|&op| ScoreStep::Each(op)).collect(),
             sink: sink.as_ref(),
+            weighting: Weighting::Wide,
         };
         f(&combining, &sequences)
     }

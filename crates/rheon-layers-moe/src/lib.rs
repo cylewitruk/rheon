@@ -451,7 +451,7 @@ impl<B: Backend> Clone for Sum<'_, B> {
 
 impl<B: Backend> Copy for Sum<'_, B> {}
 
-impl<B: Backend> Sum<'_, B> {
+impl<'a, B: Backend> Sum<'a, B> {
     /// The sum of experts of kind `K` with `params`, without a shared expert: [`Added`](Self::Added) if they [weigh](Expert::weighs)
     /// their own picks, else [`Weighted`](Self::Weighted).
     pub fn of<K: Expert>(params: &K::Params) -> Self {
@@ -459,6 +459,20 @@ impl<B: Backend> Sum<'_, B> {
             Self::Added { shared: None }
         } else {
             Self::Weighted
+        }
+    }
+
+    /// The same, with `shared`, a shared expert's outputs, a term of the sum if given. Fails for a sum of outputs weighted by the
+    /// combine, which has no such term.
+    pub fn with(self, shared: Option<&'a B::Buffer>) -> Result<Self> {
+        match (self, shared) {
+            (sum, None) => Ok(sum),
+            (Self::Added { shared: None }, Some(shared)) => Ok(Self::Added {
+                shared: Some(shared),
+            }),
+            _ => Err(Error::Unsupported(
+                "a shared expert in a sum that doesn't take one",
+            )),
         }
     }
 

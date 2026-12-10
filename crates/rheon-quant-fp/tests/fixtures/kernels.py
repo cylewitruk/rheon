@@ -127,6 +127,11 @@ def fp4_gemm(a, a_s, b, b_s, scale_dtype=torch.float32, act_block_size=128):
     return acc.to(torch.get_default_dtype()).view(*a.size()[:-1], n)
 
 
+# Whether `sparse_attn` rounds its weights to `bf16` for the product with values, as the authors' kernel does. A generator turns it off
+# to record a run whose read keeps them in `f32`, as rheon's does.
+WEIGHTS_BF16 = True
+
+
 def sparse_attn(q, kv, attn_sink, topk_idxs, softmax_scale):
     """Over blocks of 64 indices, an online softmax from a floor of -10^30; exponentials rounded to `bf16` for the product with
     values; the sink added to the denominator at the end."""
@@ -153,7 +158,8 @@ def sparse_attn(q, kv, attn_sink, topk_idxs, softmax_scale):
                 rescale = torch.exp(before - top)
                 scores = torch.exp(scores - top[:, None])
                 total = total * rescale + scores.sum(-1)
-                acc = acc * rescale[:, None] + scores.to(torch.bfloat16).float() @ rows
+                weights = scores.to(torch.bfloat16).float() if WEIGHTS_BF16 else scores
+                acc = acc * rescale[:, None] + weights @ rows
             total = total + torch.exp(attn_sink.float() - top)
             o[bi, mi] = (acc / total[:, None]).to(o.dtype)
     return o

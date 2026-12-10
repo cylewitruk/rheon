@@ -398,9 +398,14 @@ where
         }
         // Any shape has the same states.
         let shape = StepShape::Decode { sequences: 1 };
-        let tokens = (E::TOKENS, |part| M::rows_from_host(&config, part), reads);
+        let settings = Settings {
+            tokens: E::TOKENS,
+            hosted: |part| M::rows_from_host(&config, part),
+            reads,
+            in_sum: |layer| M::shared_in_sum(&config, layer),
+        };
         let scoring = (Scored::Every, None);
-        let plan = plan::<B>(&layout, guessing.as_ref(), shape, tokens, scoring)?;
+        let plan = plan::<B>(&layout, guessing.as_ref(), shape, &settings, scoring)?;
         plan.validate()?;
         let written = |state| u16::try_from(state).is_ok_and(|s| plan.writer(s).is_some());
         if let Some(state) = (0..states.len()).find(|&state| !written(state)) {
@@ -408,7 +413,9 @@ where
                 "no part writes state {state}"
             )));
         }
-        check_parts(&loaded, &states, &experts)?;
+        check_parts(&loaded, &states, &experts, |layer| {
+            M::shared_in_sum(&config, layer)
+        })?;
         Ok(Self {
             backend,
             config,
@@ -537,6 +544,32 @@ where
             .ok_or_else(|| Error::InvalidConfig(format!("no part {at}")))
     }
 
+    /// Whether `stage`, layer `layer`'s experts' sum or its combine, takes a shared expert's outputs as a term (`shared`) exactly where
+    /// this model's settings say, for the use of the layer whose rows its experts read: without one, if that use has no shared expert
+    /// or one added after; with one, as the feed of that same use, made of those rows.
+    fn shared_term(&self, stage: &Stage, layer: u16, shared: bool, made: &Made<'_>) -> bool {
+        let in_sum = M::shared_in_sum(&self.config, layer);
+        let read = made.read_by_experts(stage, layer);
+        let owner = read.and_then(|rows| made.entered(rows));
+        let beside = match owner.map(|owner| self.part(owner).map(|part| &part.work)) {
+            Some(Ok(Work::Experts(own, feed))) if *own == layer => feed.is_some(),
+            _ => return false,
+        };
+        if !shared {
+            return !(in_sum && beside);
+        }
+        let Some((feed, 0)) = stage
+            .inputs
+            .last()
+            .and_then(|term| made.0.get(term).copied())
+        else {
+            return false;
+        };
+        let of_owner =
+            matches!(feed.block, Block::FeedForward { sublayer, .. } if Some(sublayer) == owner);
+        in_sum && beside && of_owner && feed.inputs.first().copied() == read
+    }
+
     /// The weights of how part `at` joins the streams.
     fn joins(&self, at: u16) -> Result<&<M::Shortcut as ResidualKind>::Weights<B>> {
         self.part(at)?
@@ -569,12 +602,17 @@ where
             return Err(Error::Unsupported("plans that pick the best tokens"));
         }
         let guessing = M::draft(config)?;
-        let hosted = |part| M::rows_from_host(config, part);
+        let settings = Settings {
+            tokens: E::TOKENS,
+            hosted: |part| M::rows_from_host(config, part),
+            reads: M::mix_reads(config),
+            in_sum: |layer| M::shared_in_sum(config, layer),
+        };
         plan(
             &M::layout(config)?,
             guessing.as_ref(),
             shape,
-            (E::TOKENS, hosted, M::mix_reads(config)),
+            &settings,
             (cx.scored(), cx.trained()),
         )
     }
@@ -628,6 +666,9 @@ where
             }
             Block::LastRows { mix: previous } => mix(stage, previous, last.filter(|_| reads.merge)),
             Block::ResidualMerge { previous, .. } => !previous,
+            Block::Moe { layer, shared, .. } | Block::Combine { layer, shared, .. } => {
+                self.shared_term(stage, layer, shared, &made)
+            }
             _ => true,
         };
         match plan.stages().iter().position(|stage| !ours(stage)) {
@@ -1067,11 +1108,13 @@ where
 }
 
 /// Checks each part of `loaded`, and of its layer that guesses: that it joins the streams unless it is of tokens, that `experts` have
-/// its experts, and that its mixer or token part fits the states it uses, of `states`.
+/// its experts and its shared expert is in their sum where `in_sum` says, and that its mixer or token part fits the states it uses,
+/// of `states`.
 fn check_parts<M: Model, B: Backend, E: ExpertPart<B, M::Quant>>(
     loaded: &Loaded<M, B>,
     states: &[Pairing<StateParams<M, B>>],
     experts: &E,
+    in_sum: impl Fn(u16) -> bool,
 ) -> Result<()>
 where
     M::Mixer: Mixer<B, M::Quant>,
@@ -1104,7 +1147,8 @@ where
         match &part.work {
             Work::Experts(layer, shared) => {
                 experts.check(*layer, rows)?;
-                check_shared(experts.catalog(), *layer, shared.is_some())?;
+                let in_sum = in_sum(*layer);
+                check_shared(experts.catalog(), *layer, (shared.is_some(), in_sum))?;
             }
             Work::Mixer((uses, params, weights)) => {
                 let states = (uses.states.iter())
@@ -1426,16 +1470,28 @@ fn other_kind(part: u16) -> Error {
     Error::InvalidConfig(format!("part {part} is of another kind"))
 }
 
-/// The plan of a model that is made of `layout`, and of `guessing` after it if it guesses, whose routers read the rows' tokens if
-/// `tokens`, and whose residual reads mixes as `reads` says. A prompt chunk scores the rows that `scored` says; other steps score
-/// every row.
+/// What a model's settings say of its plans beyond its layout.
+struct Settings<H, S> {
+    /// Whether its routers read the rows' tokens.
+    tokens: bool,
+    /// Whether the host gathers the rows of a token part's tables, by part.
+    hosted: H,
+    /// Which mixes its residual reads once they are written back.
+    reads: MixReads,
+    /// Whether a layer's shared expert is a term of its experts' sum, by layer ([`Model::shared_in_sum`]).
+    in_sum: S,
+}
+
+/// The plan of a model that is made of `layout`, and of `guessing` after it if it guesses, as `settings` say. A prompt chunk scores
+/// the rows that `scored` says; other steps score every row.
 fn plan<B: Backend>(
     layout: &Layout,
     guessing: Option<&DraftLayout>,
     shape: StepShape,
-    (tokens, hosted, reads): (bool, impl Fn(u16) -> bool, MixReads),
+    settings: &Settings<impl Fn(u16) -> bool, impl Fn(u16) -> bool>,
     (scored, training): (Scored, Option<&Training>),
 ) -> Result<StepPlan<B>> {
+    let (tokens, hosted, reads) = (settings.tokens, &settings.hosted, settings.reads);
     if guessing.is_some() && reads.merge {
         return Err(Error::Unsupported(
             "a layer that guesses beside a residual whose merge reads the last mix",
@@ -1478,10 +1534,8 @@ fn plan<B: Backend>(
         let tokens = tokens.then_some(input);
         let output = part_stages(
             &mut plan,
-            part,
-            work,
-            entered,
-            tokens,
+            (part, work, entered),
+            (tokens, &settings.in_sum),
             &[],
             &mut parts.passed,
         )?;
@@ -1502,7 +1556,7 @@ fn plan<B: Backend>(
         (StepShape::Prefill { .. }, Scored::Nothing) => {
             merge::<B>(&mut plan, 0, (streams, last), &[]);
             if let Some(guessing) = guessing {
-                draft_stages(&mut plan, first, guessing, streams, tokens)?;
+                draft_stages(&mut plan, first, guessing, streams, settings)?;
             }
             // Nothing after each state's last writer is read.
             plan.drop_unread();
@@ -1523,7 +1577,7 @@ fn plan<B: Backend>(
     let [row] = merge::<B>(&mut plan, 0, merged, &[]);
     let [_scores] = push(&mut plan, Block::Head, &[row], &[]);
     if let Some(guessing) = guessing {
-        draft_stages(&mut plan, first, guessing, streams, tokens)?;
+        draft_stages(&mut plan, first, guessing, streams, settings)?;
     }
     Ok(plan)
 }
@@ -1599,6 +1653,87 @@ impl<'p> Made<'p> {
             (None, None) => true,
             (Some(streams), Some(mix)) => ptr::eq(streams, mix),
             _ => false,
+        }
+    }
+
+    /// The rows that the experts of `stage`, layer `layer`'s sum or a split block's combine, read, if they and the route are of one
+    /// router of that layer: the sum's rows and route are those the router read and made; a combine's route is, and its parts are
+    /// that layer's experts on each of the picks the route was dispatched into, once, all of the same rows.
+    fn read_by_experts(&self, stage: &Stage, layer: u16) -> Option<ValueId> {
+        let of_layer = |block: &Block| match *block {
+            Block::Router { layer: own, .. }
+            | Block::Dispatch { layer: own, .. }
+            | Block::MoeLocal { layer: own, .. }
+            | Block::Exchange { layer: own, .. } => own == layer,
+            _ => false,
+        };
+        let (route, rows) = match stage.block {
+            Block::Moe { .. } => (*stage.inputs.get(1)?, *stage.inputs.first()?),
+            Block::Combine { parts, .. } => {
+                let route = *stage.inputs.first()?;
+                let pairs = stage.inputs.get(1..1 + 2 * usize::from(parts))?;
+                let mut read = None;
+                for &[picks, partial] in pairs.as_chunks::<2>().0 {
+                    let (dispatch, _) = self.0.get(&picks)?;
+                    let (part, 0) = *self.0.get(&partial)? else {
+                        return None;
+                    };
+                    let dispatched = matches!(dispatch.block, Block::Dispatch { .. })
+                        && dispatch.inputs.first() == Some(&route);
+                    let local =
+                        matches!(part.block, Block::MoeLocal { .. } | Block::Exchange { .. })
+                            && part.inputs.get(1) == Some(&picks);
+                    let rows = *part.inputs.first()?;
+                    let alike = read.replace(rows).is_none_or(|before| before == rows);
+                    if !(dispatched
+                        && local
+                        && of_layer(&dispatch.block)
+                        && of_layer(&part.block)
+                        && alike)
+                    {
+                        return None;
+                    }
+                }
+                // The parts are those of one dispatch, each once.
+                let mut picks: Vec<_> = (pairs.as_chunks::<2>().0.iter())
+                    .map(|&[picks, _]| picks)
+                    .collect();
+                let (dispatch, _) = self.0.get(picks.first()?)?;
+                let mut outputs = dispatch.outputs.clone();
+                picks.sort_unstable();
+                outputs.sort_unstable();
+                if picks != outputs {
+                    return None;
+                }
+                (route, read?)
+            }
+            _ => return None,
+        };
+        let (router, 0) = *self.0.get(&route)? else {
+            return None;
+        };
+        let of_router = matches!(router.block, Block::Router { .. }) && of_layer(&router.block);
+        (of_router && router.inputs.first() == Some(&rows)).then_some(rows)
+    }
+
+    /// The part whose rows `value` is, as the streams entered it.
+    fn entered(&self, value: ValueId) -> Option<u16> {
+        match *self.0.get(&value)? {
+            (
+                &Stage {
+                    block: Block::ResidualEnter { sublayer, .. },
+                    ..
+                },
+                0,
+            )
+            | (
+                &Stage {
+                    block: Block::ResidualStep { next: sublayer },
+                    ..
+                },
+                1,
+            ) => Some(sublayer),
+            _ => None,
         }
     }
 
@@ -1716,14 +1851,13 @@ fn train<B: Backend>(plan: &mut StepPlan<B>, uses: &[ParamUse]) -> Result<()> {
     Ok(())
 }
 
-/// Appends the stages of part `part`, which does `work` on `entered`, its routers reading `tokens` if they do, and returns its
-/// output. A part that reads the past also uses the `reading` states, and reads and writes values of the step in `passed`, by number.
+/// Appends the stages of part `part`, which does `work` on `entered`, its routers reading `tokens` if they do, its shared expert a
+/// term of its experts' sum where `in_sum` says, and returns its output. A part that reads the past also uses the `reading` states,
+/// and reads and writes values of the step in `passed`, by number.
 fn part_stages<B: Backend>(
     plan: &mut StepPlan<B>,
-    part: u16,
-    work: &Work<Uses, (), StateUse>,
-    entered: ValueId,
-    tokens: Option<ValueId>,
+    (part, work, entered): (u16, &Work<Uses, (), StateUse>, ValueId),
+    (tokens, in_sum): (Option<ValueId>, &impl Fn(u16) -> bool),
     reading: &[StateUse],
     passed: &mut HashMap<u16, ValueId>,
 ) -> Result<ValueId> {
@@ -1769,12 +1903,17 @@ fn part_stages<B: Backend>(
                 tokens: tokens.is_some(),
             };
             let [route] = push(plan, picks, &reads, &[]);
+            let term = shared.is_some() && in_sum(*layer);
+            // A shared expert in the sum runs first, its outputs the block's last input; else it is added after.
+            let term = term.then(|| feed(plan));
             let moe = Block::Moe {
                 layer: *layer,
                 arithmetic: experts_arithmetic(),
+                shared: term.is_some(),
             };
-            let [experts] = push(plan, moe, &[entered, route], &[]);
-            if shared.is_some() {
+            let inputs: Vec<_> = [entered, route].into_iter().chain(term).collect();
+            let [experts] = push(plan, moe, &inputs, &[]);
+            if shared.is_some() && term.is_none() {
                 let beside = feed(plan);
                 Ok(push::<B, 1>(plan, Block::Add, &[experts, beside], &[])[0])
             } else {
@@ -1793,9 +1932,9 @@ fn draft_stages<B: Backend>(
     first: u16,
     guessing: &DraftLayout,
     streams: ValueId,
-    tokens: bool,
+    settings: &Settings<impl Fn(u16) -> bool, impl Fn(u16) -> bool>,
 ) -> Result<()> {
-    if tokens {
+    if settings.tokens {
         return Err(Error::Unsupported("guessing with routes that read tokens"));
     }
     let waiting = |effect| StateUse {
@@ -1829,7 +1968,13 @@ fn draft_stages<B: Backend>(
             }
         }
         let more = [waiting(Effect::ReadsStep)];
-        let output = part_stages(plan, part, work, entered, None, &more, &mut passed)?;
+        let output = part_stages(
+            plan,
+            (part, work, entered),
+            (None, &settings.in_sum),
+            &more,
+            &mut passed,
+        )?;
         if at == 0 && matches!(plan.shape(), StepShape::Prefill { .. }) {
             return Ok(());
         }
@@ -1874,20 +2019,23 @@ fn push_all<B: Backend>(
     outputs
 }
 
-/// Fails if layer `layer`'s experts in `catalog` weigh their own picks and `shared` beside them: their sum takes the shared output
-/// before it rounds, which a step doesn't plan.
+/// Fails unless a shared expert beside layer `layer`'s experts in `catalog`, if `shared`, is a term of their sum (`in_sum`) exactly
+/// where they weigh their own picks: their sum takes it before it rounds, and a sum of outputs weighted by the combine adds it after.
 fn check_shared<X: Experts>(
     catalog: Option<&ExpertCatalog<X>>,
     layer: u16,
-    shared: bool,
+    (shared, in_sum): (bool, bool),
 ) -> Result<()> {
     let Some(catalog) = catalog.filter(|_| shared) else {
         return Ok(());
     };
-    if X::Kind::weighs(catalog.layer(layer)?.params()) {
-        return Err(Error::Unsupported(
-            "a shared expert beside experts that weigh their own picks",
-        ));
+    let weighs = X::Kind::weighs(catalog.layer(layer)?.params());
+    if weighs != in_sum {
+        return Err(Error::InvalidConfig(format!(
+            "layer {layer}'s shared expert {} the sum of experts that {} their own picks",
+            if in_sum { "in" } else { "added after" },
+            if weighs { "weigh" } else { "don't weigh" },
+        )));
     }
     Ok(())
 }

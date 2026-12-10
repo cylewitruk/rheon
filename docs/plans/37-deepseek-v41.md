@@ -150,6 +150,38 @@ read gives zeros.
 
 Speed: heads of 512, with 64 query heads on one key-value head, are measured alone on Metal, one kernel against two halves of the head.
 
+### Weights rounded in blocks of picks
+
+The reference's attention kernel (`kernel.py:324-382`) reads a row's picks in blocks of 64 slots, as an online softmax, the blocks in
+order. `Combining` gains how weights meet values (`Weighting`): `Wide` (the default, today's: the softmax and its products in `f32` or
+wider, in an order fixed by the row's reads alone), or `Blocks { slots, rounded }`, the kernel's, `slots` above 0 and `rounded` a
+float type. For each head of a row, all in `f32`:
+
+1. `m = -10^30`, `D = 0`, and `N = 0` for each channel of the value.
+2. Each pick's score is its query's product with the key, times the scale, once; then the score steps, in order.
+3. For each block of `slots` slots, in order: `m' = max(m, the block's largest score)`, `a = exp(m - m')`, each pick's
+   `e = exp(score - m')`; `D = a · D + (the block's sum of its e)`, that sum taken before it is added; `N = a · N + Σ round(e) · value`,
+   each `e` rounded to `rounded` for its product; then `m = m'`.
+4. `D += exp(sink - m)`, if there is a sink, once; the output is `N / D`, rounded to `T`.
+
+An empty slot takes a slot, weighs nothing and reads no value; a block with no pick leaves `m`, `D` and `N` as they were. A row with no
+pick gives zeros, sink or none, as every picked read does. Otherwise a NaN score or sink makes that head's channels NaN, and only
+those. Only
+`AttendPicked` reads by blocks: `Attend`, its normalized forward and every backward refuse them before anything is encoded, until a
+family needs them.
+
+A row's slots are its sources in order, each `width` slots wide (its picks' width): its picks ascending, then empty slots. So a pick's
+slot is the widths of the sources before its own plus its rank among the row's picks there, fixed by the row alone, the same whatever
+the cuts and whatever shares the step. The reference lays slots out by how it was run: a prompt's window is as wide as the prompt if
+that is shorter than the window, and a decoded row whose window isn't full lists its empty slots first. rheon's layout is the
+reference's for a prompt at least as long as the window, and for every row decoded after it; for shorter ones the blocks can differ,
+and with them a weight's rounding.
+
+Three families: DeepSeek-V4.1 (`Replay`), Qwen4 (`Wide`), Llama 3's reference (rounds normalized probabilities to its type before the
+values: a third choice, not built). On a device, the blocks are logical: a kernel may load and reduce as it likes, as long as each
+weight is taken against the largest score of its own and earlier blocks, and a row's reductions are fixed by its reads alone, so cuts
+and batches change no byte on one backend. Equal bytes across backends are claimed where measured, as for every read that uses `exp`.
+
 ### States and values that layers share
 
 A decoder mixer names one `StateUse` today, and its stage takes one activation and returns one (`decoder/mod.rs:157`, `:1264`). A
@@ -229,7 +261,9 @@ above a number, moves from `arch-qwen4` to `rheon-layers-embed`. Three families:
   both key and value of every query head. The query: `qr = RMSNorm(wq_a · x)`, then `wq_b · qr`, its last 64 turned. The output's last 64
   turned back, then the grouped output.
 - **Reading:** the window (the last 128 rows of its own cache) and the picked entries, through `AttendPicked` with two sources and a
-  sink, scaled by `512^-1/2`.
+  sink, scaled by `512^-1/2`; the window `128` slots wide and the entries `512`. Under `Replay` (the default) the weights are
+  `Blocks { slots: 64, rounded: bf16 }`, as the reference's kernel; under `Native`, `Wide`. One setting, the model's profile, chooses
+  both this and the index's arithmetic.
 - **Compressor,** at a source. Ratio 1: `RMSNorm(wkv · x)`, one `bf16` product and one norm, no gate. Ratio 2: `wkv · x` and `wgate · x`
   in `f32`, `PoolGated`, rounded to `T`, then `RMSNorm` (`model.py:461-485`). Entry `j` stands for place `j · r`, is turned there, rounded
   to FP4 (blocks of 16, E4M3), and is visible to place `p` when `j < (p + 1) / r`. An unfinished group waits in a `Pooled` state, whose
@@ -291,7 +325,7 @@ above a number, moves from `arch-qwen4` to `rheon-layers-embed`. Three families:
 | 1 | The generator and its kernel replacements; whether transformers has the model; `BlockEncoding`, `RoundBlocks` and the format on the CPU, read from a fixture in the checkpoint's own form; raw tensors on disk | A tiny checkpoint with the real header dtypes opens; rows and expert records gathered from disk equal the resident ones; the loader reads FP8, FP4 (nibble order) and scales as stored; each encoding's rounding exact against the reference's, at its floor, ±0, NaN and the clamp; products within bounds |
 | 2 | On the CPU, each shared piece against the reference and its own definition: rotation options, YaRN, turning back; `AttendPicked` over sources; `PoolGated`; `PickBest` and `RowBlockMax`; the arithmetic values; `fill` and `stop`; tables with scales | Bounds calibrated apart from the inputs checked, and shown to fail a plausible wrong variant; `PickBest` with none eligible, fewer than `k`, and a partly visible newest block; the head's last norm on a row where rounding once and twice differ, and logits that tie in `bf16`; experts with unequal weights on the plain and split paths |
 | 3 | The decoder's state uses and values of the step; `HyperConnections` as a `Shortcut` with `pre` carried | A made-up decoder whose part writes its own state, reads another part's state of the same step, and passes a value made from its own input to a part three later, whole and cut before that reader |
-| 4 | `arch-deepseek4` on the CPU: a made-up model with every kind of layer in the checkpoint's pattern, budgets small enough that candidates and entries are evicted, a window shorter than the prompt | Logits per layer against the reference (provisional, above); the token map, multipliers, offsets and ids whole; a prompt cut inside a compression group and inside a candidate block; a newest block that wins only by being pinned; a change to a later entry that changes no earlier pick; each layer's picks; zero, partial and full checked prefixes, a fork inside a group, each branch continued differently, against a replay (raw rows, gates, entries, hash history); causality; a row beside another of another length |
+| 4 | `arch-deepseek4` on the CPU: a made-up model with every kind of layer in the checkpoint's pattern, budgets small enough that candidates and entries are evicted, a window shorter than the prompt; the read's weights in blocks (`Weighting`) | Under `Replay`: each layer's attention, from the reference's own inputs, its heads' values (before the grouped output rounds them) within a step of `T` of the reference's and its output the reference's to the bit in every row whose heads' values are; every layer's logits whole, finite, each within `E = 10^-6 · max_i abs(reference logit_i)` of the row, a row past it only with its difference traced to its first value and explained, and held to its measurement, and the best token the same in every row whose two best reference logits are more than `2E` apart. Under `Native`: each index alone, on the reference's inputs, its candidate blocks and then, under the same candidates, its picks by the score-error rule, each score's allowance `c · Σ_h abs(w_h · relu(q_h · k))` plus a floor, `c` and the floor calibrated on a draw apart from the fixture; the whole model by the invariances; the read by its definition at 63, 64 and 65 total slots of blocks of 64, a block crossing from the window to the entries, a larger score in a later block, padding that moves a pick across slot 64 (a short prompt, a decoded row whose window isn't full), each layout against its own definition, a row with no pick, a NaN sink of one of two heads, and a case where `Blocks` and `Wide` differ; the token map, multipliers, offsets and ids whole; a prompt cut inside a compression group and inside a candidate block; a newest block that wins only by being pinned; a change to a later entry that changes no earlier pick; each layer's picks; zero, partial and full checked prefixes, a fork inside a group, each branch continued differently, against a replay (raw rows, gates, entries, hash history); causality; a row beside another of another length; the invariances in both profiles |
 | 5 | GLM-5 and Qwen4 onto the shared pieces | Bytes frozen first, then unchanged: GLM-5 in both profiles on the CPU and Metal, and `Native` on CUDA (which has only that), Qwen4's picks; results with the CPU standing in for a device labelled apart from runs on it |
 | 6 | Device work measured alone: MX products and the input's rounding, attention of 512 over two sources, `PoolGated`, `PickBest`, the grouped output, launches and scratch | Alternatives at named prompt and decode sizes, then one chosen |
 | 7 | Metal, and CUDA on the CPU's terms | Near the CPU; step 4's invariances byte for byte on Metal; which tests ran on a device and which with the CPU in its place |
@@ -387,7 +421,43 @@ Step 3 is built, on the CPU.
   pairs, mixes the model and residual read otherwise, a plan of other settings, and a plan whose readers read another value or mix
   of the same kind.
   The backward refusals aren't run: this crate has no backward of a whole decoder.
-- **Not yet:** the shared expert's `f32` sum with experts that weigh their picks; the decoder refuses it until step 4 plans it.
+- **Not yet:** the shared expert's `f32` sum with experts that weigh their picks, which step 4 builds.
+
+Step 4 is built, on the CPU. A third generator (`rheon-arch-deepseek4/tests/fixtures/generate.py`) writes a made-up model of ten layers
+in the checkpoint's form and settings (`config.json`'s keys checked against the checkpoint's), runs it as the authors' `convert.py`
+makes it, and records each step's logits and each layer's streams, logits, attention inputs, window rows, entries, keys, index scores
+and picks, candidates, heads' values and outputs.
+
+- **The model:** `DeepSeek4` on the decoder: `Sparse`, a mixer of a window, and at a source its entries and keys (`Pooled` at a ratio
+  of 2, `Rows` at 1), an index whose picks and candidates later layers read as values of the step, `AttendPicked` over the window and
+  the picked entries with the sink, turning back and the grouped output; the n-grams' part with its tables' rows from the host; the
+  routed experts (`Parted<SqrtSoftplus, Best, OfScores>`, the bias to pick by, logits in `f32`) and the shared one in their `f32` sum
+  (`Moe { shared }`, `Combine { shared }`, the shared feed planned before the experts; a sum takes it only of the use whose rows its
+  experts and route read); hyper-connections with DeepSeek's arithmetic; the head in `f32`. `Config` reads the checkpoint's own
+  `config.json`; the loader reads its tensors as named.
+- **New pieces:** `IndexScores` (weighted, rectified heads, in both profiles), `MaskBlocks` and `Weighting` (`layers-attn`, the
+  CPU; Metal refuses `Blocks` until step 7); a pin by
+  overwriting the newest block's best through `CopyRows`; `Pooled` of several tensors, written each; the token map by the
+  tokenizer's own decoder, numpy's draws of the multipliers, the tables' primes from the base on.
+- **Shown, against the reference:** the token map whole (the checkpoint's too, 99,092 ids), multipliers, sizes, offsets and each row's
+  ids; window rows, entries and index keys to the bit, every layer; index scores to the bit, picks and candidates the authors' (the
+  generator refuses a fixture with an exact tie at a cutoff, which torch's `topk` breaks as it likes); the grouped output to the bit,
+  which its input's rounding changes; every layer's attention to the bit (its heads before the grouped output, which could hide an
+  error, within a step of `bf16`, and are the reference's), its read weighing picks in blocks as the authors' kernel
+  does (`Weighting::Blocks`, under `Replay`), and every row's logits within 10^-6 of its largest but one, the best tokens the same:
+  in that row (layer 8, row 6) one value of the streams is a step of `bf16` apart after a write-back, its experts and attention the
+  reference's to the bit, the write-back's mixes being `f32` sums in another order; it is held to twice its measured 2.9·10^-5; read `Wide`, every layer's attention is that of a second run of the reference whose
+  kernel keeps its weights in `f32`, to the bit. The read in blocks is its definition to the bit at 63, 64 and 65 slots, across
+  sources, with a larger score in a later block and with padding that moves picks across a block, gives zeros for a row with no pick
+  and NaN only in a head whose sink is; `Attend` and the backward refuse it. Under `Native`, each index's candidates and picks are
+  the authors' by the score-error rule, and each eligible score within its allowance: 0.017 of its terms' magnitude, frozen from
+  twice the largest share that `Native` and `Replay` differ by on draws apart (0.0163), with no floor (a score of no magnitude is 0
+  in both).
+- **Shown, within rheon, in both profiles:** writes, picks and the whole model's logits the same whatever the cuts, inside a group
+  and a candidate block; checks kept in none, part and all, and a branch from inside a group, each continued as a replay (raw rows, gates, entries,
+  keys and the n-grams' history, as the logits after them); a later entry or token changing no earlier pick or row; sequences of
+  other places and lengths side by side as alone; writes into states of other tensors or groups, and keys short of what rows see,
+  refused.
 
 ## Design documents
 
@@ -402,6 +472,9 @@ families.
   cost no speed (dispatch stays static, and a backend may still fuse a composite family), which step 6 measures.
 - **The reference's FP8 and FP4 roundings** (products' inputs, caches, the index) are the model's arithmetic in both profiles: the model
   was made with them.
+- **The reference kernel's `bf16` weights** in blocks of 64 picks are `Replay`'s, not `Native`'s: they are how the authors' code reads,
+  which "Right" is measured against, and in a made-up model a step of `bf16` there, through the grouped output's FP8 rounding,
+  changes later layers enough to move greedy tokens. `Native` keeps the read `Wide`.
 - **Fixtures without a CUDA device** are provisional until the six kernels' outputs are captured on one.
 - **The first milestone** is text alone, without DSpark and vision.
 

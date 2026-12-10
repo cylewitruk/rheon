@@ -28,7 +28,7 @@ pub use feed::{
 pub use stats::{Asked, AtOnce, Blocking, Blocks, EndsBack, EndsStats, Pass, Trained};
 pub use tokens::{
     Holds, NGrams, NGramsParams, NGramsTerms, NGramsWeights, Never, NoTokens, Tables, TokenPart,
-    TokenSlots,
+    TokenSlots, finish_gather, hashed_ids, start_gather, table_rows,
 };
 
 use rheon_core::{
@@ -77,6 +77,13 @@ pub trait Model: Send + Sync + 'static {
     fn mix_reads(config: &Self::Config) -> MixReads {
         let _ = config;
         MixReads::NONE
+    }
+
+    /// Whether layer `layer`'s shared expert, beside its routed experts, is a term of their sum before it rounds, rather than added
+    /// after: as it must be where the experts weigh their own picks, and mustn't be where they don't. By default, never.
+    fn shared_in_sum(config: &Self::Config, layer: u16) -> bool {
+        let _ = (config, layer);
+        false
     }
 
     /// Whether the [`Tokens`](Work::Tokens) part `part` reads rows of its tables that the host gathers, as tables kept on disk are:

@@ -74,6 +74,37 @@ pub struct Combining<'a, B: Backend> {
     pub steps: Vec<ScoreStep<'a, B>>,
     /// The head's score of nothing, which takes part in the softmax that comes then. It's after the steps.
     pub sink: Option<&'a B::Buffer>,
+    /// How weights meet values.
+    pub weighting: Weighting,
+}
+
+/// How a read's weights meet its values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Weighting {
+    /// The softmax and its products in `f32` or wider, in an order fixed by the row's reads alone.
+    #[default]
+    Wide,
+    /// An online softmax over a row's picks in blocks of `slots` slots, in order, all in `f32`, for each head: from `m = -10^30` and
+    /// sums `D = 0` and `N = 0`, each block's `m' = max(m, its largest score)`, `a = exp(m - m')` and each pick's `e = exp(score -
+    /// m')`, then `D = a · D + Σ e`, the block's sum taken first, and `N = a · N + Σ round(e) · value`, each `e` rounded to `rounded`;
+    /// then `D += exp(sink - m)` once, and the output `T(N / D)`. A row's slots are its sources in order, each its picks' width: its
+    /// picks, then empty slots, which weigh nothing. A row with no pick gives zeros. Read only by [`AttendPicked`].
+    Blocks {
+        /// Slots of a block, above 0.
+        slots: usize,
+        /// What each weight is rounded to for its product with a value: a float.
+        rounded: DType,
+    },
+}
+
+/// Fails unless `combining` reads `Wide`, for a read that has no other way.
+fn wide_only<B: Backend>(combining: &Combining<'_, B>) -> Result<()> {
+    match combining.weighting {
+        Weighting::Wide => Ok(()),
+        Weighting::Blocks { .. } => Err(Error::Unsupported(
+            "weights in blocks of a read other than by picks",
+        )),
+    }
 }
 
 /// A way from scores to weights, made of steps.
@@ -99,6 +130,7 @@ impl<B: Backend> Combine<B> for Softmax {
         Combining {
             steps: Vec::new(),
             sink: None,
+            weighting: Weighting::Wide,
         }
     }
 }
@@ -116,6 +148,7 @@ impl<B: Backend> Combine<B> for Sink {
         Combining {
             steps: Vec::new(),
             sink: Some(sinks),
+            weighting: Weighting::Wide,
         }
     }
 }
@@ -165,6 +198,7 @@ pub fn check_attend<S: Sources, B: Backend>(
     sequences: &[KeyedRows<'_, B>],
     out: &B::Buffer,
 ) -> Result<Vec<Vec<Range<usize>>>> {
+    wide_only(combining)?;
     let (rows, held) = check_read(params, combining, queries, sequences)?;
     TensorDesc::new(params.dtype, [rows, params.widths()?.read]).check_bytes(out.byte_len())?;
     reads::<S, B>(sources, sequences, &held)
@@ -317,6 +351,7 @@ pub fn check_attend_back<S: Sources, B: Backend>(
     gradients: &AttendGradients<'_, B>,
     layout: impl FnOnce(usize) -> TensorDesc,
 ) -> Result<Vec<Vec<Range<usize>>>> {
+    wide_only(combining)?;
     let (rows, held) = check_read(params, combining, queries, sequences)?;
     let w = params.widths()?;
     layout(rows).check_bytes(norms.byte_len())?;
@@ -360,8 +395,8 @@ pub struct PickedSource<'a, B: Backend> {
 /// Reading the rows that each row of a step picks, as an index on the device chose them.
 pub trait AttendPicked: Backend {
     /// As [`Attend::attend`], where each row reads the places that its row of picks names in each of `sources`: those of the first
-    /// source, then the second's, and so on, in one softmax. A row that reads nothing gives zeros. A row of picks that names another
-    /// place fails the batch.
+    /// source, then the second's, and so on, in one softmax, its weights as `combining`'s [`Weighting`] says. A row that reads nothing
+    /// gives zeros. A row of picks that names another place fails the batch.
     fn attend_picked(
         &self,
         batch: &mut Self::Batch,
@@ -382,6 +417,14 @@ pub fn check_attend_picked<B: Backend>(
     sources: &[PickedSource<'_, B>],
     out: &B::Buffer,
 ) -> Result<usize> {
+    if let Weighting::Blocks { slots, rounded } = combining.weighting {
+        let float = matches!(rounded, DType::F32 | DType::F16 | DType::BF16);
+        if slots == 0 || !float {
+            return Err(Error::InvalidConfig(format!(
+                "weights in blocks of {slots} slots, rounded to {rounded:?}"
+            )));
+        }
+    }
     let first = sources
         .first()
         .ok_or_else(|| Error::Shape("a read of no sources".into()))?;

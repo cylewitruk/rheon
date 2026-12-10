@@ -106,6 +106,18 @@ pub trait StateBack<B: Backend>: State<B> {
     type Written: Send;
 }
 
+/// Where each sequence's rows begin among a step's, of `held`, each sequence's state.
+pub fn starts<B: Backend, S: State<B>>(held: &[Held<'_, B, S>]) -> Vec<usize> {
+    let mut start = 0;
+    (held.iter())
+        .map(|held| {
+            let first = start;
+            start += held.at.rows;
+            first
+        })
+        .collect()
+}
+
 /// The step's part of a state, as far as a stage may use it.
 #[derive(Debug)]
 pub enum Access<'a, T> {
