@@ -8,7 +8,8 @@ use rheon_core::{
 };
 use rheon_layers_attn::{
     CacheRows, ExactLatentAttention, IndexState, LatentArithmetic, LatentAttention, LatentParams,
-    LatentState, LatentWeights, PooledIndex, Rounding, check_latent, check_rounding,
+    LatentState, LatentWeights, PoolGated, PoolParams, PooledIndex, Rounding, SumFrom,
+    check_latent, check_pool_gated, check_rounding,
 };
 use rheon_layers_base::{Linear, NormParams, RmsNorm as _};
 
@@ -97,11 +98,11 @@ struct Scratch {
 }
 
 /// The ranking of a row's blocks.
-pub struct Lane {
+struct Lane {
     /// Their scores.
-    pub scores: View,
+    scores: View,
     /// Lists of blocks.
-    pub ids: [View; 2],
+    ids: [View; 2],
 }
 
 /// What a row's blocks are ranked by.
@@ -343,24 +344,11 @@ impl Layer<'_> {
         batch: &mut Batch,
         index: &PooledIndex,
         blocks: usize,
-        [keys, gates, offsets, out]: [View; 4],
+        views: [View; 4],
     ) -> Result<()> {
-        let launch = Launch {
-            kernel: self.kernel("pool"),
-            grid: Grid::Threads([index.dim, blocks, 1]),
-            group: [index.dim.min(32), 1, 1],
-        };
-        let arguments = Arguments::in_order(
-            [
-                (keys, Use::Read),
-                (gates, Use::Read),
-                (offsets, Use::Read),
-                (out, Use::Write),
-            ],
-            [constant(index.dim)?, constant(index.block)?],
-        );
+        let sizes = [index.dim, index.block, blocks];
         // SAFETY: as for this function.
-        unsafe { base::launch(self.backend, batch, &launch, arguments) }
+        unsafe { pool(self.backend, batch, self.scalar, sizes, views) }
     }
 
     /// Records the pooled keys of the blocks that a sequence completes, and returns those of all its blocks.
@@ -756,6 +744,65 @@ impl Layer<'_> {
     }
 }
 
+/// Records the pooled rows of `blocks` whole blocks of `block` rows, `width` wide, as [`PoolGated`] pools them: values and gates of
+/// the scalar, offsets of a block, the weighted sum from `-0`.
+///
+/// # Safety
+///
+/// `values` and `gates` must hold the blocks' rows, `offsets` a block's, and `out` the pooled rows.
+unsafe fn pool(
+    backend: &Backend,
+    batch: &mut Batch,
+    scalar: Scalar,
+    [width, block, blocks]: [usize; 3],
+    [values, gates, offsets, out]: [View; 4],
+) -> Result<()> {
+    let launch = Launch {
+        kernel: Kernel::new(Family::Attn, "pool", &[scalar.to_string()]),
+        grid: Grid::Threads([width, blocks, 1]),
+        group: [width.min(32), 1, 1],
+    };
+    let arguments = Arguments::in_order(
+        [
+            (values, Use::Read),
+            (gates, Use::Read),
+            (offsets, Use::Read),
+            (out, Use::Write),
+        ],
+        [constant(width)?, constant(block)?],
+    );
+    // SAFETY: as for this function.
+    unsafe { base::launch(backend, batch, &launch, arguments) }
+}
+
+impl PoolGated for Backend {
+    fn pool_gated(
+        &self,
+        batch: &mut Batch,
+        params: &PoolParams,
+        values: &Buffer,
+        gates: &Buffer,
+        offset: Option<&Buffer>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let blocks = check_pool_gated::<Self>(params, values, gates, offset, out)?;
+        let Some(offset) =
+            offset.filter(|_| params.inputs == params.dtype && params.from == SumFrom::Negative)
+        else {
+            return Err(Error::Unsupported(
+                "pooling other than of values and gates of the output's type, with offsets, from -0, on Metal",
+            ));
+        };
+        if blocks == 0 {
+            return Ok(());
+        }
+        let sizes = [params.width, params.block, blocks];
+        let views = [values, gates, offset, &*out].map(view);
+        // SAFETY: the checked sizes say that the buffers hold the blocks.
+        unsafe { pool(self, batch, Scalar::new(params.dtype)?, sizes, views) }
+    }
+}
+
 /// The last `rows` rows of `cached`.
 fn last<'a>(cached: &[CacheRows<'a, Backend>], rows: usize) -> Vec<CacheRows<'a, Backend>> {
     let mut left = rows;
@@ -957,7 +1004,7 @@ impl ExactLatentAttention<Dense> for Backend {}
 /// # Safety
 ///
 /// A row's lane must hold a score per block, and each of its lists an id.
-pub unsafe fn best(
+unsafe fn best(
     backend: &Backend,
     batch: &mut Batch,
     scalar: Scalar,

@@ -1,7 +1,8 @@
 //! The kind `index-scan`: the places that rows read, from an index of pooled keys, past a context.
 //!
 //! Inputs: `index.safetensors`, [`BATCHES`] sets of rows' index queries, `queries`, and every block's pooled key, `pooled`. Sample `i`
-//! picks for set `i % BATCHES`, whose rows are at places `context..context + rows` of one sequence. Its output is the picks, `picks`.
+//! picks for set `i % BATCHES`, whose rows are at places `context..context + rows` of one sequence, then, if there is one beside it,
+//! those of another that reads the same keys. Its output is the picks, `picks`.
 
 use std::path::Path;
 
@@ -29,6 +30,9 @@ pub struct Case {
     pub context: usize,
     /// Rows of a call.
     pub rows: usize,
+    /// Another sequence of the call, if any: the place of its first row, and its rows.
+    #[serde(default)]
+    pub beside: Option<[usize; 2]>,
     /// How the pooled keys are kept: `one` buffer, or `grown` as decoding grows them.
     pub layout: Layout,
     /// The type of queries and keys.
@@ -59,9 +63,32 @@ pub enum Layout {
 }
 
 impl Case {
-    /// Blocks of pooled keys there are.
-    pub const fn blocks(&self) -> usize {
-        (self.context + self.rows) / self.index.block
+    /// Each sequence's first place and rows, in order.
+    pub fn sequences(&self) -> Vec<[usize; 2]> {
+        [[self.context, self.rows]]
+            .into_iter()
+            .chain(self.beside)
+            .collect()
+    }
+
+    /// Rows of a call, of all its sequences.
+    pub fn all_rows(&self) -> usize {
+        self.sequences().iter().map(|[_, rows]| rows).sum()
+    }
+
+    /// The place of each row of a call, in order.
+    pub fn places(&self) -> Vec<usize> {
+        (self.sequences().into_iter())
+            .flat_map(|[start, rows]| start..start + rows)
+            .collect()
+    }
+
+    /// Blocks of pooled keys there are: as many as the sequence that sees most sees.
+    pub fn blocks(&self) -> usize {
+        (self.sequences().iter())
+            .map(|[start, rows]| (start + rows) / self.index.block)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Places a row reads at most.
@@ -96,7 +123,7 @@ pub fn segments(layout: Layout, blocks: usize) -> Vec<usize> {
 pub fn generate(case: &Case, folder: &Path) -> Result<()> {
     let (i, mut draws) = (case.index, Draws::new(case.seed));
     let width = i.heads * i.dim;
-    let queries = evens(&mut draws, BATCHES * case.rows * width, 1.0);
+    let queries = evens(&mut draws, BATCHES * case.all_rows() * width, 1.0);
     let pooled = evens(&mut draws, case.blocks() * i.dim, 1.0);
     let dtype = case.activations.dtype();
     save(
@@ -105,7 +132,7 @@ pub fn generate(case: &Case, folder: &Path) -> Result<()> {
             Named::new(
                 "queries",
                 dtype,
-                &[BATCHES * case.rows, width],
+                &[BATCHES * case.all_rows(), width],
                 bytes(case.activations, &queries),
             ),
             Named::new(
@@ -132,7 +159,8 @@ fn scores(case: &Case, folder: &Path, id: usize) -> Result<Vec<Vec<f64>>> {
     let (queries, pooled) = (get("queries")?, get("pooled")?);
     let width = i.heads * i.dim;
     let root = (i.dim as f64).sqrt();
-    let set = &queries[id % BATCHES * case.rows * width..][..case.rows * width];
+    let rows = case.all_rows();
+    let set = &queries[id % BATCHES * rows * width..][..rows * width];
     Ok(set
         .chunks_exact(width)
         .map(|row| {
@@ -212,7 +240,7 @@ pub fn check(
         let file = open(&output.file)?;
         let view = file.get("picks").ok_or_else(|| Error::new("no picks"))?;
         let desc = view.desc();
-        if desc.dtype != rheon_core::DType::U32 || desc.shape != [case.rows, case.picks()] {
+        if desc.dtype != rheon_core::DType::U32 || desc.shape != [case.all_rows(), case.picks()] {
             return Ok(wrong(format!(
                 "sample {}: picks of {:?} {:?}",
                 output.id, desc.dtype, desc.shape
@@ -225,9 +253,8 @@ pub fn check(
             .iter()
             .map(|w| u32::from_le_bytes(*w))
             .collect();
-        let rows = got.chunks_exact(case.picks());
-        for ((r, got), scores) in rows.enumerate().zip(scores(case, folder, output.id)?) {
-            let place = case.context + r;
+        let rows = got.chunks_exact(case.picks()).zip(case.places());
+        for ((r, (got, place)), scores) in rows.enumerate().zip(scores(case, folder, output.id)?) {
             let seen = (place + 1) / i.block;
             let Some(kept) = blocks_of(case, place, got, keep.min(seen)) else {
                 return Ok(wrong(format!(
@@ -281,6 +308,7 @@ mod tests {
             },
             context: 13,
             rows: 1,
+            beside: None,
             layout: Layout::One,
             activations: Float::F32,
             seed: 1,

@@ -1,19 +1,10 @@
-//! An index that scores blocks of keys by their mean key, apart from the attention that reads what it picks.
+//! Indexes: keys of blocks, their scores, and the places of the blocks a row reads, apart from the attention that reads them.
+
+use std::slice;
 
 use rheon_core::{Backend, DType, DeviceBuffer as _, Error, Profile, Result, TensorDesc, rank};
 
-use crate::{CacheRows, PooledIndex, UNPICKED, check_rows};
-
-/// Rows of a step of one sequence, and the pooled keys of its blocks, oldest first.
-#[derive(Debug)]
-pub struct PooledRows<'a, B: Backend> {
-    /// Place of the first row of the step.
-    pub start: usize,
-    /// Rows of the step.
-    pub rows: usize,
-    /// A key for each block, from the first, through the last that the step completes, or more.
-    pub pooled: Vec<CacheRows<'a, B>>,
-}
+use crate::{CacheRows, PooledIndex, Span, UNPICKED, check_rows};
 
 /// The order in which a row reads the blocks it keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,57 +80,140 @@ pub fn check_pool_keys<B: Backend>(
     Ok(blocks)
 }
 
-/// Picking the rows that each row reads.
-pub trait PickBlocks: Backend {
-    /// Encodes `out`, `[rows, `[`picks`](PooledIndex::picks)`]` little-endian `u32`: for each row of `queries` (`[rows, heads · dim]`,
-    /// `T`), at place `p` of its sequence, the places it reads, ascending, then [`UNPICKED`]. It reads the best `topk / block` of the
-    /// `(p + 1) / block` complete blocks it sees, or all of them if there are no more, and, if `tail` says so, the places of its
-    /// unfinished block through `p`. A block's score is `(Σ_heads max(q · k, 0)) / f32(√dim)`, all in `f32`, the root taken in `f64`,
-    /// of its key `k` in `pooled`; `max` keeps NaN. The best are [`best_blocks`]' in [`BlockOrder::ByPlace`].
-    fn pick_blocks(
+/// Places of the blocks that each row reads.
+pub trait ExpandBlocks: Backend {
+    /// Encodes `out`, `[rows, `[`picks`](PooledIndex::picks)`]` little-endian `u32`: for each row, at place `p` of its sequence
+    /// (`spans`, in order), the places of each block it reads, in order, then, if `index.tail`, those of its unfinished block through
+    /// `p`, then [`UNPICKED`]. A row that sees more of its `(p + 1) / block` complete blocks than `keep = topk / block > 0` reads its row of
+    /// `ids` up to its first [`UNPICKED`] or id of a block it doesn't see; `ids` has a row of `keep` `u32` for each such row, in order,
+    /// and is given if there is one. Any other row reads its first `min((p + 1) / block, keep)`.
+    fn expand_blocks(
         &self,
         batch: &mut Self::Batch,
-        dtype: DType,
         index: &PooledIndex,
-        queries: &Self::Buffer,
-        sequences: &[PooledRows<'_, Self>],
+        spans: &[Span],
+        ids: Option<&Self::Buffer>,
         out: &mut Self::Buffer,
     ) -> Result<()>;
 }
 
-/// Checks the sizes of a [`PickBlocks::pick_blocks`] call.
-pub fn check_pick_blocks<B: Backend>(
-    dtype: DType,
+/// Checks the sizes of an [`ExpandBlocks::expand_blocks`] call, before anything is encoded. Returns the number of rows.
+pub fn check_expand_blocks<B: Backend>(
     index: &PooledIndex,
-    queries: &B::Buffer,
-    sequences: &[PooledRows<'_, B>],
+    spans: &[Span],
+    ids: Option<&B::Buffer>,
     out: &B::Buffer,
-) -> Result<()> {
+) -> Result<usize> {
     index.check()?;
-    let width = index.heads.checked_mul(index.dim);
-    let width = width.ok_or_else(|| Error::Shape(format!("{index:?}")))?;
-    let rows = TensorDesc::count_rows(dtype, width, queries.byte_len())?;
-    TensorDesc::new(DType::U32, [rows, index.picks()]).check_bytes(out.byte_len())?;
-    let mut total: usize = 0;
-    for s in sequences {
-        let end = s.start.checked_add(s.rows);
+    let keep = index.topk / index.block;
+    let (mut rows, mut ranked): (usize, usize) = (0, 0);
+    for span in spans {
         // The last place must fit a pick.
-        let end = end.filter(|&end| end <= UNPICKED as usize);
-        let end = end.ok_or_else(|| Error::Shape(format!("rows {} + {}", s.start, s.rows)))?;
-        let held = check_rows(dtype, &s.pooled, index.dim)?;
-        if held < end / index.block {
-            return Err(Error::Shape(format!(
-                "{held} pooled keys for rows through {end}"
-            )));
+        let end = span.start.checked_add(span.rows);
+        if end.is_none_or(|end| end > UNPICKED as usize) {
+            return Err(Error::Shape(format!("rows {} + {}", span.start, span.rows)));
         }
-        total = total.saturating_add(s.rows);
+        rows = rows.saturating_add(span.rows);
+        ranked += (span.start..span.start + span.rows)
+            .filter(|p| keep > 0 && (p + 1) / index.block > keep)
+            .count();
     }
+    match ids {
+        Some(ids) => TensorDesc::new(DType::U32, [ranked, keep]).check_bytes(ids.byte_len())?,
+        None if ranked > 0 => {
+            return Err(Error::Shape(format!("no ids for {ranked} rows that rank")));
+        }
+        None => {}
+    }
+    TensorDesc::new(DType::U32, [rows, index.picks()]).check_bytes(out.byte_len())?;
+    Ok(rows)
+}
+
+/// Sizes and arithmetic of [`RectifiedScores`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RectifiedParams {
+    /// Type of queries and keys, `T`.
+    pub dtype: DType,
+    /// Heads of a query.
+    pub heads: usize,
+    /// Width of a head and a key.
+    pub dim: usize,
+    /// What a row's sum is divided by.
+    pub divisor: f32,
+    /// Scores of a row.
+    pub places: usize,
+}
+
+/// Scores of keys by the sum of a row's rectified heads.
+pub trait RectifiedScores: Backend {
+    /// Encodes `out`, `[rows, places]` `f32`: of each row `r` of `queries` (rows of `heads · dim`, `T`), the row of a sequence of
+    /// `sequences` in their order, the score of each of that sequence's first `min(counts[r], keys)` keys `k`: `(Σ_h max(q_h · k,
+    /// 0)) / divisor`, the heads added in `f32` from the first, `max` keeping NaN. Its other places are unspecified.
+    fn rectified_scores(
+        &self,
+        batch: &mut Self::Batch,
+        params: &RectifiedParams,
+        queries: &CacheRows<'_, Self>,
+        sequences: &[ScoredRows<'_, Self>],
+        counts: &[usize],
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Checks the sizes of a [`RectifiedScores::rectified_scores`] call, before anything is encoded. Returns the number of rows.
+pub fn check_rectified_scores<B: Backend>(
+    params: &RectifiedParams,
+    queries: &CacheRows<'_, B>,
+    sequences: &[ScoredRows<'_, B>],
+    counts: &[usize],
+    out: &B::Buffer,
+) -> Result<usize> {
+    let width = params.heads.checked_mul(params.dim).filter(|&w| w > 0);
+    let width = width.ok_or_else(|| Error::Shape(format!("{params:?}")))?;
+    let rows = check_rows(params.dtype, slice::from_ref(queries), width)?;
+    TensorDesc::new(DType::F32, [rows, params.places]).check_bytes(out.byte_len())?;
+    let keys = check_sequences(params.dtype, params.dim, sequences, rows)?;
+    if counts.len() != rows {
+        return Err(Error::Shape(format!(
+            "{} counts for {rows} rows",
+            counts.len()
+        )));
+    }
+    // Each row's scores fit its row of the output.
+    let mut counts = counts.iter();
+    for (s, keys) in sequences.iter().zip(keys) {
+        for &count in counts.by_ref().take(s.rows) {
+            if count.min(keys) > params.places {
+                return Err(Error::Shape(format!(
+                    "{} scores for {} places",
+                    count.min(keys),
+                    params.places
+                )));
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Checks `sequences`' keys, `dim` wide, against their buffers, and that their rows are `rows` in all. Returns each one's keys.
+fn check_sequences<B: Backend>(
+    dtype: DType,
+    dim: usize,
+    sequences: &[ScoredRows<'_, B>],
+    rows: usize,
+) -> Result<Vec<usize>> {
+    let keys = (sequences.iter())
+        .map(|s| check_rows(dtype, &s.keys, dim))
+        .collect::<Result<Vec<_>>>()?;
+    let total = sequences
+        .iter()
+        .fold(0_usize, |n, s| n.saturating_add(s.rows));
     if total != rows {
         return Err(Error::Shape(format!(
             "{total} rows of sequences for {rows} rows"
         )));
     }
-    Ok(())
+    Ok(keys)
 }
 
 /// Sizes and arithmetic of [`IndexScores`].
@@ -199,20 +273,11 @@ pub fn check_index_scores<B: Backend>(
     let rows = TensorDesc::count_rows(params.dtype, width, queries.byte_len())?;
     TensorDesc::new(params.dtype, [rows, params.heads]).check_bytes(weights.byte_len())?;
     TensorDesc::new(DType::F32, [rows, params.places]).check_bytes(out.byte_len())?;
-    let mut total: usize = 0;
-    for s in sequences {
-        let keys = check_rows(params.dtype, &s.keys, params.dim)?;
-        if keys > params.places {
-            return Err(Error::Shape(format!(
-                "{keys} keys for {} places",
-                params.places
-            )));
-        }
-        total = total.saturating_add(s.rows);
-    }
-    if total != rows {
+    let keys = check_sequences(params.dtype, params.dim, sequences, rows)?;
+    if let Some(&most) = keys.iter().max().filter(|&&most| most > params.places) {
         return Err(Error::Shape(format!(
-            "{total} rows of sequences for {rows} rows"
+            "{most} keys for {} places",
+            params.places
         )));
     }
     Ok(rows)

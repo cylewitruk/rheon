@@ -5,13 +5,13 @@ use std::ops::Range;
 use rheon_core::{Profile, QuantFormat, Result};
 use rheon_layers_attn::{
     BlockOrder, CacheRows, Chunk, ExactLatentAttention, LatentArithmetic, LatentAttention,
-    LatentParams, LatentState, LatentWeights, PooledIndex, Rounding, best_blocks, check_latent,
-    check_rounding,
+    LatentParams, LatentState, LatentWeights, PoolParams, PooledIndex, Rounding, SumFrom,
+    best_blocks, check_latent, check_rounding,
 };
 use rheon_layers_base::Linear;
 
 use crate::{
-    Backend, Batch, Buffer, Command,
+    Backend, Batch, Buffer, Command, attend,
     base::Matrix,
     element::Element,
     math::{self, dot, rms_norm, softmax},
@@ -175,20 +175,18 @@ impl Op {
         let keys = unfinished(&index.keys, &next_keys);
         let gates = unfinished(&index.gates, &next_gates);
         let offsets = weights.offsets.to_f32s();
+        let pool = PoolParams {
+            dtype: t.dtype(),
+            inputs: t.dtype(),
+            width: params.dim,
+            block: params.block,
+            from: SumFrom::Negative,
+        };
         let block = params.block * params.dim;
         let mut completed = Vec::new();
         for (keys, gates) in keys.chunks_exact(block).zip(gates.chunks_exact(block)) {
-            completed.extend((0..params.dim).map(|c| {
-                let channel = |values: &[f32]| -> Vec<f32> {
-                    values.iter().skip(c).step_by(params.dim).copied().collect()
-                };
-                let logits: Vec<f32> = channel(gates)
-                    .iter()
-                    .zip(channel(&offsets))
-                    .map(|(gate, offset)| gate + offset)
-                    .collect();
-                t.round(dot(&softmax(&logits), &channel(keys)))
-            }));
+            let pooled = attend::pooled(&pool, keys, gates, &offsets);
+            completed.extend(pooled.into_iter().map(|v| t.round(v)));
         }
         t.write(out, &completed)?;
         pooled.extend(completed);

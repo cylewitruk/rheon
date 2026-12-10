@@ -66,9 +66,10 @@ part, so rheon's two indexes are separate choices, not one contract:
 | **Other layers** | | May use an earlier layer's picks | | May use its picks, its keys, or both | | | Read a source's entries and keys, and an index's picks, as states and values of the step |
 | **Read** | Latent | Latent | Grouped | Latent | Grouped | Rows of a window, and the chosen entries of a *second* compressor | Rows of a window and the chosen entries, one key-value head, in one softmax with a sink |
 
-GLM-5's latent attention with its index is one op family that each backend implements whole. Qwen4's index runs as parts that any
-backend may have (`PoolKeys`, `PickBlocks`, `AttendPicked`), and so does DeepSeek-V4.1's (`PoolGated`, `IndexScores`, `PickBest`,
-`RowBlockMax`, `MaskBlocks`, `AttendPicked`), in its own mixer (`arch-deepseek4`'s `Sparse`).
+GLM-5's latent attention with its index is one op family that each backend implements whole, pooling the index's keys through its
+own `PoolGated`. Qwen4's index runs as parts that any backend may have (`PoolKeys`, `RectifiedScores`, `PickBest`, `ExpandBlocks`,
+`AttendPicked`), and so does DeepSeek-V4.1's (`PoolGated`, `IndexScores`, `PickBest`, `RowBlockMax`, `MaskBlocks`, `AttendPicked`),
+in its own mixer (`arch-deepseek4`'s `Sparse`).
 
 **Linear.** Delta (GLM-5, Kimi Linear), gated delta (Qwen3-Next, Qwen3.5, Qwen4) and lightning (MiniMax-01) each keep a memory and
 change it row by row. Delta and gated delta are separate op families in `rheon-layers-ssm`; what they share is the kind of state, a

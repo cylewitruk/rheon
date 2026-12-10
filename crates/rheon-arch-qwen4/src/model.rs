@@ -17,7 +17,9 @@ use rheon_decoder::{
     StreamJoinWeights, Table, TableParams, TableWeights, Tables, Uses, Work,
 };
 use rheon_experts::{Part as StackedPart, Stacks};
-use rheon_layers_attn::{AttendPicked, PickBlocks, PoolKeys, Rotate, Softmax};
+use rheon_layers_attn::{
+    AttendPicked, ExpandBlocks, PickBest, PoolKeys, RectifiedScores, Rotate, Softmax,
+};
 use rheon_layers_base::{
     Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, Product, RmsNormOnce,
 };
@@ -66,7 +68,9 @@ pub trait Qwen4Ops<Q: QuantFormat>:
     DeltaOps<Q>
     + AttendPicked
     + PoolKeys
-    + PickBlocks
+    + RectifiedScores
+    + PickBest
+    + ExpandBlocks
     + Rotate
     + BiasedLinear<Q>
     + CopyRows
@@ -82,7 +86,9 @@ impl<B, Q: QuantFormat> Qwen4Ops<Q> for B where
     B: DeltaOps<Q>
         + AttendPicked
         + PoolKeys
-        + PickBlocks
+        + RectifiedScores
+        + PickBest
+        + ExpandBlocks
         + Rotate
         + BiasedLinear<Q>
         + CopyRows

@@ -9,7 +9,8 @@ use rheon_core::{
 };
 use rheon_layers_attn::{
     ExactLatentAttention, IndexWeights, LatentArithmetic, LatentAttention, LatentParams,
-    LatentState, LatentWeights, PooledIndex, check_latent, check_rounding,
+    LatentState, LatentWeights, PoolGated, PoolParams, PooledIndex, SumFrom, check_latent,
+    check_pool_gated, check_rounding,
 };
 use rheon_layers_base::{Linear, NormParams};
 
@@ -202,6 +203,54 @@ impl Reads {
 }
 
 impl Backend {
+    /// Records the pooled rows of `blocks` whole blocks of `block` rows, `width` wide, as [`PoolGated`] pools them: values and gates
+    /// of `t`, offsets of a block, the weighted sum from `-0`.
+    fn pool(
+        &self,
+        batch: &mut Batch,
+        t: Element,
+        [width, block, blocks]: [usize; 3],
+        [values, gates, offsets, out]: [&Buffer; 4],
+    ) -> Result<()> {
+        let mut args = vec![
+            Arg::In(Arc::clone(&values.0)),
+            Arg::In(Arc::clone(&gates.0)),
+            Arg::In(Arc::clone(&offsets.0)),
+            Arg::Out(Arc::clone(&out.0)),
+        ];
+        args.extend([blocks, block, width].map(|n| Arg::U64(u64_of(n))));
+        record(batch, launch_over(self, t, POOL, blocks * width, args)?);
+        Ok(())
+    }
+}
+
+impl PoolGated for Backend {
+    fn pool_gated(
+        &self,
+        batch: &mut Batch,
+        params: &PoolParams,
+        values: &Buffer,
+        gates: &Buffer,
+        offset: Option<&Buffer>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let blocks = check_pool_gated::<Self>(params, values, gates, offset, out)?;
+        let glm = params.inputs == params.dtype && params.from == SumFrom::Negative;
+        let Some(offset) = offset.filter(|_| glm) else {
+            return Err(Error::Unsupported(
+                "pooling other than of values and gates of the output's type, with offsets, from -0, on CUDA",
+            ));
+        };
+        if blocks == 0 {
+            return Ok(());
+        }
+        let t = Element::new(params.dtype)?;
+        let sizes = [params.width, params.block, blocks];
+        self.pool(batch, t, sizes, [values, gates, offset, out])
+    }
+}
+
+impl Backend {
     /// Records the step's index keys and gates, and the pooled keys of the blocks it completes, into each sequence's buffers.
     /// Returns where the device has each sequence's pooled keys, and what is read there.
     #[expect(clippy::too_many_arguments, reason = "the operands of an index")]
@@ -271,14 +320,8 @@ impl Backend {
                 let block_keys = unfinished(&parts(&own.keys), &keys)?;
                 let block_gates = unfinished(&parts(&own.gates), &gates)?;
                 let completed = index.completed(s.start, s.rows);
-                let mut args = vec![
-                    Arg::In(block_keys.0),
-                    Arg::In(block_gates.0),
-                    Arg::In(Arc::clone(&weights.offsets.0)),
-                    Arg::Out(Arc::clone(&out.0)),
-                ];
-                args.extend([completed, index.block, dim].map(|n| Arg::U64(u64_of(n))));
-                record(batch, launch_over(self, t, POOL, completed * dim, args)?);
+                let views = [&block_keys, &block_gates, &weights.offsets, out];
+                self.pool(batch, t, [dim, index.block, completed], views)?;
                 held.push(Part {
                     buffer: out,
                     start: 0,

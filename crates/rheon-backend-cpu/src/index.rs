@@ -1,9 +1,12 @@
-//! An index's steps: the mean keys of blocks, and the rows each row reads.
+//! An index's steps: the mean keys of blocks, scores of keys, and the places of the blocks each row reads.
+
+use std::slice;
 
 use rheon_core::{DType, Profile, Result};
 use rheon_layers_attn::{
-    BlockOrder, CacheRows, IndexScores, PickBlocks, PoolKeys, PooledIndex, PooledRows, ScoreParams,
-    ScoredRows, UNPICKED, best_blocks, check_index_scores, check_pick_blocks, check_pool_keys,
+    CacheRows, ExpandBlocks, IndexScores, PoolKeys, PooledIndex, RectifiedParams, RectifiedScores,
+    ScoreParams, ScoredRows, Span, UNPICKED, check_expand_blocks, check_index_scores,
+    check_pool_keys, check_rectified_scores,
 };
 
 use crate::{
@@ -20,11 +23,19 @@ pub enum Op {
         sequences: Vec<(Vec<Segment>, usize)>,
         out: Buffer,
     },
-    Pick {
+    Rectified {
         t: Element,
+        params: RectifiedParams,
+        queries: Vec<Segment>,
+        /// Each sequence's rows and keys.
+        sequences: Vec<(usize, Vec<Segment>)>,
+        counts: Vec<usize>,
+        out: Buffer,
+    },
+    Expand {
         index: PooledIndex,
-        queries: Buffer,
-        sequences: Vec<(usize, usize, Vec<Segment>)>,
+        spans: Vec<Span>,
+        ids: Option<Buffer>,
         out: Buffer,
     },
     Scores {
@@ -85,63 +96,82 @@ impl Op {
                 }
                 Element::new(DType::F32)?.write(&out, &scored)
             }
-            Self::Pick {
+            Self::Rectified {
                 t,
-                index,
+                params,
                 queries,
                 sequences,
+                counts,
                 out,
             } => {
-                let queries = t.read(&queries);
-                let mut rows = queries.chunks_exact(index.heads * index.dim);
-                let (mut words, mut scored, mut blocks) = (Vec::new(), Vec::new(), Vec::new());
-                let best = index.topk / index.block;
-                // The authors' `f32` division, by a root taken in `f64`.
-                #[expect(
-                    clippy::cast_precision_loss,
-                    clippy::cast_possible_truncation,
-                    reason = "rounded"
-                )]
-                let root = (index.dim as f64).sqrt() as f32;
-                for (start, count, pooled) in sequences {
-                    let seen = (start + count) / index.block;
-                    // Only if a row scores.
-                    let keys = if count > 0 && best > 0 && seen > best {
-                        attn::read_first(t, &pooled, index.dim, seen)
-                    } else {
-                        Vec::new()
-                    };
-                    for (place, row) in (start..start + count).zip(rows.by_ref()) {
-                        let picked = words.len();
-                        let seen = (place + 1) / index.block;
-                        let score = |b: usize| {
-                            let k = &keys[b * index.dim..(b + 1) * index.dim];
-                            let heads = row.chunks_exact(index.dim);
-                            heads.map(|q| maximum(dot(q, k), 0.0)).sum::<f32>() / root
-                        };
-                        best_blocks(
-                            seen,
-                            best,
-                            BlockOrder::ByPlace,
-                            score,
-                            &mut scored,
-                            &mut blocks,
-                        );
-                        let block = |b: &usize| b * index.block..(b + 1) * index.block;
-                        words.extend(blocks.iter().flat_map(block));
-                        if index.tail {
-                            words.extend(seen * index.block..=place);
-                        }
-                        words.resize(picked + index.picks(), UNPICKED as usize);
+                let width = params.heads * params.dim;
+                let queries = attn::read(t, &queries, width);
+                let mut rows = queries.chunks_exact(width).zip(&counts);
+                let mut scored = Vec::new();
+                let mut first = 0;
+                for (count, keys) in sequences {
+                    // As many keys as its rows score.
+                    let most = counts[first..first + count].iter().max().copied();
+                    first += count;
+                    let keys = attn::read_first(t, &keys, params.dim, most.unwrap_or(0));
+                    for (row, &count) in rows.by_ref().take(count) {
+                        let at = scored.len();
+                        let keys = keys.chunks_exact(params.dim).take(count);
+                        scored.extend(keys.map(|k| rectified(&params, row, k)));
+                        scored.resize(at + params.places, f32::NEG_INFINITY);
                     }
                 }
-                let bytes: Vec<u8> = (words.into_iter())
-                    .flat_map(|w| u32::try_from(w).unwrap_or(UNPICKED).to_le_bytes())
-                    .collect();
-                out.overwrite(&bytes)
+                Element::new(DType::F32)?.write(&out, &scored)
             }
+            Self::Expand {
+                index,
+                spans,
+                ids,
+                out,
+            } => out.overwrite(&expanded(&index, &spans, ids.map(|ids| ids.to_bytes()))),
         }
     }
+}
+
+/// The places of the blocks each row of `spans` reads, as [`ExpandBlocks`] says, in bytes; `ids`' too.
+fn expanded(index: &PooledIndex, spans: &[Span], ids: Option<Vec<u8>>) -> Vec<u8> {
+    let keep = index.topk / index.block;
+    let ids: Option<Vec<u32>> = ids.map(|ids| {
+        ids.as_chunks()
+            .0
+            .iter()
+            .map(|&w| u32::from_le_bytes(w))
+            .collect()
+    });
+    let mut words = Vec::new();
+    let mut ranked = 0;
+    for place in spans.iter().flat_map(|s| s.start..s.start + s.rows) {
+        let at = words.len();
+        let seen = (place + 1) / index.block;
+        let blocks: Vec<usize> = match &ids {
+            Some(ids) if keep > 0 && seen > keep => (ids[ranked * keep..(ranked + 1) * keep]
+                .iter())
+            .map_while(|&id| usize::try_from(id).ok().filter(|&id| id < seen))
+            .collect(),
+            _ => (0..seen.min(keep)).collect(),
+        };
+        ranked += usize::from(keep > 0 && seen > keep);
+        let block = |b: &usize| b * index.block..(b + 1) * index.block;
+        words.extend(blocks.iter().flat_map(block));
+        if index.tail {
+            words.extend(seen * index.block..=place);
+        }
+        words.resize(at + index.picks(), UNPICKED as usize);
+    }
+    (words.into_iter())
+        .flat_map(|w| u32::try_from(w).unwrap_or(UNPICKED).to_le_bytes())
+        .collect()
+}
+
+/// A row's score of key `k`, as [`RectifiedScores`] says.
+fn rectified(params: &RectifiedParams, row: &[f32], k: &[f32]) -> f32 {
+    let heads = row.chunks_exact(params.dim);
+    heads.map(|q| maximum(dot(q, k), 0.0)).sum::<f32>() / params.divisor
 }
 
 impl PoolKeys for Backend {
@@ -219,25 +249,46 @@ impl IndexScores for Backend {
     }
 }
 
-impl PickBlocks for Backend {
-    fn pick_blocks(
+impl RectifiedScores for Backend {
+    fn rectified_scores(
         &self,
         batch: &mut Batch,
-        dtype: DType,
-        index: &PooledIndex,
-        queries: &Buffer,
-        sequences: &[PooledRows<'_, Self>],
+        params: &RectifiedParams,
+        queries: &CacheRows<'_, Self>,
+        sequences: &[ScoredRows<'_, Self>],
+        counts: &[usize],
         out: &mut Buffer,
     ) -> Result<()> {
-        let t = Element::new(dtype)?;
-        check_pick_blocks::<Self>(dtype, index, queries, sequences, out)?;
-        batch.run(Command::Index(Op::Pick {
+        let t = Element::new(params.dtype)?;
+        check_rectified_scores::<Self>(params, queries, sequences, counts, out)?;
+        batch.run(Command::Index(Op::Rectified {
             t,
-            index: *index,
-            queries: queries.alias(),
+            params: *params,
+            queries: attn::alias(slice::from_ref(queries)),
             sequences: (sequences.iter())
-                .map(|s| (s.start, s.rows, attn::alias(&s.pooled)))
+                .map(|s| (s.rows, attn::alias(&s.keys)))
                 .collect(),
+            counts: counts.to_vec(),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+}
+
+impl ExpandBlocks for Backend {
+    fn expand_blocks(
+        &self,
+        batch: &mut Batch,
+        index: &PooledIndex,
+        spans: &[Span],
+        ids: Option<&Buffer>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_expand_blocks::<Self>(index, spans, ids, out)?;
+        batch.run(Command::Index(Op::Expand {
+            index: *index,
+            spans: spans.to_vec(),
+            ids: ids.map(Buffer::alias),
             out: out.alias(),
         }));
         Ok(())

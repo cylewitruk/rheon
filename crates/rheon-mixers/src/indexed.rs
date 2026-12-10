@@ -3,15 +3,17 @@
 use std::{marker::PhantomData, num::NonZeroUsize, sync::Arc};
 
 use rheon_core::{
-    Backend, CacheRows, DType, Error, QuantFormat, Result, TensorDesc, WeightArithmetic, ir::Effect,
+    Backend, Batch as _, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result,
+    TensorDesc, WeightArithmetic, ir::Effect,
 };
 use rheon_layers_attn::{
-    AttendParams, AttendPicked, Channels, Combining, Pairs, PickBlocks, PickedSource, PoolKeys,
-    PooledIndex, PooledRows, Rotate, RotateParams, Span,
+    AttendParams, AttendPicked, Channels, Combining, ExpandBlocks, Pairs, PickBest, PickParams,
+    PickedSource, PoolKeys, PooledIndex, RectifiedParams, RectifiedScores, Rotate, RotateParams,
+    ScoredRows, Span, UNPICKED, check_rows,
 };
 use rheon_layers_base::{
     BiasedLinear, CopyRows, NormParams, Product, RmsNormOnce, SlotVisit, Term, TermSlot,
-    borrow_slot,
+    borrow_slot, load,
 };
 use rheon_states::{Access, Both, Held, Pooled, PooledParams, RowTensor, State, starts};
 
@@ -80,7 +82,15 @@ impl Indexed {
 
 impl<B, Q> Reading<B, Q> for Indexed
 where
-    B: AttendPicked + PoolKeys + PickBlocks + Rotate + RmsNormOnce + BiasedLinear<Q> + CopyRows,
+    B: AttendPicked
+        + PoolKeys
+        + RectifiedScores
+        + PickBest
+        + ExpandBlocks
+        + Rotate
+        + RmsNormOnce
+        + BiasedLinear<Q>
+        + CopyRows,
     Q: QuantFormat,
 {
     type Params = IndexedParams;
@@ -206,7 +216,14 @@ struct Index<'a, B: BiasedLinear<Q>, Q: QuantFormat> {
 
 impl<B, Q> Index<'_, B, Q>
 where
-    B: PoolKeys + PickBlocks + Rotate + RmsNormOnce + CopyRows + BiasedLinear<Q>,
+    B: PoolKeys
+        + RectifiedScores
+        + PickBest
+        + ExpandBlocks
+        + Rotate
+        + RmsNormOnce
+        + CopyRows
+        + BiasedLinear<Q>,
     Q: QuantFormat,
 {
     /// `product · x`, with its term, if it has one, `heads` of the index's width a row.
@@ -342,22 +359,173 @@ where
         let sequences = pooled
             .iter()
             .map(|held| {
-                Ok(PooledRows {
-                    start: held.at.start,
-                    rows: held.at.rows,
+                Ok(IndexedRows {
+                    span: Span {
+                        start: held.at.start,
+                        rows: held.at.rows,
+                    },
                     pooled: held.pooled()?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut picks = b.alloc_unset(&TensorDesc::new(DType::U32, [self.cx.rows, i.picks()]))?;
-        b.pick_blocks(batch, t, i, asked, &sequences, &mut picks)?;
-        Ok(picks)
+        pick_places(b, batch, t, i, asked, &sequences)
     }
+}
+
+/// One sequence's rows of a step, and the pooled keys of its blocks, oldest first, through the last that the step completes, or more.
+#[derive(Debug)]
+pub struct IndexedRows<'a, B: Backend> {
+    /// The step's rows.
+    pub span: Span,
+    /// A key for each block.
+    pub pooled: Vec<CacheRows<'a, B>>,
+}
+
+/// The places each row of `sequences` reads, `[rows, index.picks()]` `u32`: its best `topk / block` of the `(p + 1) / block` complete
+/// blocks it sees at place `p`, or all of them if there are no more, ascending, then its unfinished block's places through `p` if
+/// `index.tail` says so, then [`UNPICKED`]. A block's score is [`RectifiedScores`]' of its pooled key, by `f32(√dim)` taken in `f64`;
+/// the best are [`PickBest`]'s. Only rows that see more blocks than they keep are scored, in groups of at most 64. The
+/// queries are `T`, `dtype`.
+pub fn pick_places<B: RectifiedScores + PickBest + ExpandBlocks + CopyRows>(
+    b: &B,
+    batch: &mut B::Batch,
+    dtype: DType,
+    index: &PooledIndex,
+    queries: &B::Buffer,
+    sequences: &[IndexedRows<'_, B>],
+) -> Result<B::Buffer> {
+    index.check()?;
+    let mut rows: usize = 0;
+    for s in sequences {
+        let Span { start, rows: count } = s.span;
+        // The last place must fit a pick.
+        let end = start
+            .checked_add(count)
+            .filter(|&end| end <= UNPICKED as usize);
+        let end = end.ok_or_else(|| Error::Shape(format!("rows {start} + {count}")))?;
+        let held = check_rows(dtype, &s.pooled, index.dim)?;
+        if held < end / index.block {
+            return Err(Error::Shape(format!(
+                "{held} pooled keys for rows through {end}"
+            )));
+        }
+        rows = rows.saturating_add(count);
+    }
+    let width = index.heads * index.dim;
+    if TensorDesc::count_rows(dtype, width, queries.byte_len())? != rows {
+        return Err(Error::Shape(format!("queries of other than {rows} rows")));
+    }
+    let spans: Vec<Span> = sequences.iter().map(|s| s.span).collect();
+    let mut out = b.alloc_unset(&TensorDesc::new(DType::U32, [rows, index.picks()]))?;
+    batch.atomically(|batch| {
+        let ids = best_blocks(b, batch, (dtype, index), queries, sequences)?;
+        b.expand_blocks(batch, index, &spans, ids.as_ref(), &mut out)
+    })?;
+    Ok(out)
+}
+
+/// Ranking rows scored and picked together, at most.
+const GROUP: usize = 64;
+
+/// The ids of the best `keep = topk / block` blocks of each row that sees more, ascending, in order; none if no row does. Each
+/// sequence's rows that rank are scored and picked in groups of at most [`GROUP`], each as wide as its last row sees.
+fn best_blocks<B: RectifiedScores + PickBest + CopyRows>(
+    b: &B,
+    batch: &mut B::Batch,
+    (dtype, index): (DType, &PooledIndex),
+    queries: &B::Buffer,
+    sequences: &[IndexedRows<'_, B>],
+) -> Result<Option<B::Buffer>> {
+    let keep = index.topk / index.block;
+    if keep == 0 {
+        return Ok(None);
+    }
+    // The authors' `f32` division, by a root taken in `f64`.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "rounded"
+    )]
+    let divisor = (index.dim as f64).sqrt() as f32;
+    let mut picked = Vec::new();
+    let mut at = 0;
+    for s in sequences {
+        let Span { start, rows } = s.span;
+        let end = start + rows;
+        // Those from the first place that sees `keep + 1` blocks on.
+        let first = ((keep + 1) * index.block - 1).clamp(start, end);
+        let from = at + (first - start);
+        at += rows;
+        for group in (first..end).step_by(GROUP) {
+            let places: Vec<usize> = (group..group + (end - group).min(GROUP)).collect();
+            let counts: Vec<usize> = places.iter().map(|p| (p + 1) / index.block).collect();
+            let widest = counts.last().copied().unwrap_or(0);
+            let params = RectifiedParams {
+                dtype,
+                heads: index.heads,
+                dim: index.dim,
+                divisor,
+                places: widest,
+            };
+            let asked = CacheRows {
+                buffer: queries,
+                start: from + (group - first),
+                rows: counts.len(),
+            };
+            let keyed = [ScoredRows {
+                rows: counts.len(),
+                keys: (s.pooled.iter())
+                    .map(|p| CacheRows {
+                        buffer: p.buffer,
+                        start: p.start,
+                        rows: p.rows,
+                    })
+                    .collect(),
+            }];
+            let desc = TensorDesc::new(DType::F32, [counts.len(), widest]);
+            let mut scores = b.alloc_unset(&desc)?;
+            b.rectified_scores(batch, &params, &asked, &keyed, &counts, &mut scores)?;
+            let words: Vec<u32> = (counts.iter())
+                .map(|&c| u32::try_from(c).map_err(|_| Error::Shape(format!("{c} blocks"))))
+                .collect::<Result<_>>()?;
+            let held = load::u32s(b, &words)?;
+            let mut ids = b.alloc_unset(&TensorDesc::new(DType::U32, [counts.len(), keep]))?;
+            let pick = PickParams {
+                places: widest,
+                keep,
+            };
+            b.pick_best(batch, &pick, &scores, &held, None, &mut ids)?;
+            picked.push((ids, counts.len()));
+        }
+    }
+    // Each group's ids, one after another.
+    if picked.len() < 2 {
+        return Ok(picked.pop().map(|(ids, _)| ids));
+    }
+    let ranked = picked.iter().map(|(_, rows)| rows).sum();
+    let parts: Vec<_> = (picked.iter())
+        .map(|(ids, rows)| CacheRows {
+            buffer: ids,
+            start: 0,
+            rows: *rows,
+        })
+        .collect();
+    let mut ids = b.alloc_unset(&TensorDesc::new(DType::U32, [ranked, keep]))?;
+    b.copy_rows(batch, keep * DType::U32.size_bytes(), &parts, &mut ids)?;
+    Ok(Some(ids))
 }
 
 impl<B, Q> ReadingSlots<B, Q> for Indexed
 where
-    B: AttendPicked + PoolKeys + PickBlocks + Rotate + RmsNormOnce + BiasedLinear<Q> + CopyRows,
+    B: AttendPicked
+        + PoolKeys
+        + RectifiedScores
+        + PickBest
+        + ExpandBlocks
+        + Rotate
+        + RmsNormOnce
+        + BiasedLinear<Q>
+        + CopyRows,
     Q: QuantFormat,
 {
     /// `queries` and `key`.

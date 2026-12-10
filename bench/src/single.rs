@@ -81,8 +81,9 @@ mod metal {
         Backend as _, Batch as _, CacheRows, Completion as _, DType, DeviceBuffer as _, Queue as _,
         TensorDesc, TensorView, ir::Mix,
     };
-    use rheon_layers_attn::{PickBlocks as _, PooledIndex, PooledRows};
+    use rheon_layers_attn::{PooledIndex, Span};
     use rheon_layers_residual::{GatedParams, GatedStreams, GatedWeights, Residual, Streams as _};
+    use rheon_mixers::{IndexedRows, pick_places};
     use serde_json::json;
 
     use super::{case_of, hello, output};
@@ -387,12 +388,13 @@ mod metal {
             let dtype = case.activations.dtype();
             let width = i.heads * i.dim;
             let queries = get("queries")?;
-            let set = case.rows * width * dtype.size_bytes();
+            let rows = case.all_rows();
+            let set = rows * width * dtype.size_bytes();
             let sets = (0..BATCHES)
                 .map(|b| {
                     self.device.upload(
                         dtype,
-                        &[case.rows, width],
+                        &[rows, width],
                         &queries.bytes()[b * set..(b + 1) * set],
                     )
                 })
@@ -450,33 +452,36 @@ mod metal {
             let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
             let case = &ready.case;
             let dtype = case.activations.dtype();
-            let pooled = ready
-                .pooled
-                .iter()
-                .map(|buffer| CacheRows {
-                    buffer,
-                    start: 0,
-                    rows: buffer.byte_len() / (case.index.dim * dtype.size_bytes()),
+            let pooled = || {
+                (ready.pooled.iter())
+                    .map(|buffer| CacheRows {
+                        buffer,
+                        start: 0,
+                        rows: buffer.byte_len() / (case.index.dim * dtype.size_bytes()),
+                    })
+                    .collect()
+            };
+            let sequences: Vec<_> = (case.sequences().into_iter())
+                .map(|[start, rows]| IndexedRows {
+                    span: Span { start, rows },
+                    pooled: pooled(),
                 })
                 .collect();
-            let sequences = [PooledRows {
-                start: case.context,
-                rows: case.rows,
-                pooled,
-            }];
-            let desc = TensorDesc::new(DType::U32, [case.rows, case.picks()]);
-            let mut out = self.device.backend.alloc_unset(&desc).map_err(told)?;
             let queries = &ready.sets[id % BATCHES];
+            let mut out = None;
             self.device.run(&ready.queue, times, |batch| {
-                self.device.backend.pick_blocks(
+                let backend = &self.device.backend;
+                out = Some(pick_places(
+                    backend,
                     batch,
                     dtype,
                     &ready.index,
                     queries,
                     &sequences,
-                    &mut out,
-                )
+                )?);
+                Ok(())
             })?;
+            let out = out.ok_or_else(|| Error::new("no picks"))?;
             if let Some(ready) = &mut self.ready {
                 ready.out = Some((id, out));
             }
@@ -488,7 +493,7 @@ mod metal {
             let Some((_, out)) = ready.out.as_ref().filter(|out| out.0 == id) else {
                 return Err(Error::new(format!("sample {id} wasn't the last")));
             };
-            let shape = vec![ready.case.rows, ready.case.picks()];
+            let shape = vec![ready.case.all_rows(), ready.case.picks()];
             output(to, &[("picks", DType::U32, shape, out.to_bytes())])
         }
     }

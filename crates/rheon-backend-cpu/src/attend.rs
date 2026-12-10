@@ -456,7 +456,7 @@ fn rotated(
 
 /// A block's rows, `values` and `gates`, pooled: each channel weighted by a softmax over the block of its gates plus `offset`, as
 /// [`PoolGated`] says.
-fn pooled(params: &PoolParams, values: &[f32], gates: &[f32], offset: &[f32]) -> Vec<f32> {
+pub fn pooled(params: &PoolParams, values: &[f32], gates: &[f32], offset: &[f32]) -> Vec<f32> {
     let w = params.width;
     (0..w)
         .map(|c| {
@@ -466,7 +466,9 @@ fn pooled(params: &PoolParams, values: &[f32], gates: &[f32], offset: &[f32]) ->
             let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let exps: Vec<f32> = logits.iter().map(|g| (g - top).exp()).collect();
             let total: f32 = exps.iter().sum();
-            (exps.iter().enumerate()).fold(0.0, |sum, (j, e)| sum + e / total * values[j * w + c])
+            (exps.iter().enumerate()).fold(params.from.zero(), |sum, (j, e)| {
+                sum + e / total * values[j * w + c]
+            })
         })
         .collect()
 }

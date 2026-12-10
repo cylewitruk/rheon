@@ -21,6 +21,7 @@ use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
 use rheon_weights_safetensors::Safetensors;
 use rows::{desc, floats, gpu, view};
 
+mod recorded;
 mod rows;
 
 type File = Safetensors<&'static [u8]>;
@@ -658,7 +659,7 @@ fn layers_agree_with_the_cpus() {
                 [chunk(2, Staged), chunk(case.rows - 2, Once)].concat(),
             ),
         ];
-        for (profile, chunks) in chunks {
+        for (chunks_at, (profile, chunks)) in chunks.into_iter().enumerate() {
             let name = format!("{}, {profile:?}, {chunks:?}", case.name);
             let steps = [Step {
                 chunks,
@@ -678,6 +679,14 @@ fn layers_agree_with_the_cpus() {
             for (got, want) in left[0].iter().zip(&kept[0]).filter(|(got, _)| got.rows > 0) {
                 close(&name, case.params.dtype, &got.bytes, &want.bytes);
             }
+            // The output, then the latents, index keys, gates and pooled keys kept.
+            let all = |out: &[u8], held: &[Held; 4]| -> Vec<u8> {
+                let held = held.iter().flat_map(|h| h.bytes.iter().copied());
+                out.iter().copied().chain(held).collect()
+            };
+            let file = format!("latent_{at}_{chunks_at}");
+            recorded::check(&format!("{file}_metal"), &all(&got, &left[0]));
+            recorded::check(&format!("{file}_cpu"), &all(&want, &kept[0]));
         }
     }
 }
