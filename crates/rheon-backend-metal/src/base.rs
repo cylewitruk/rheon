@@ -12,8 +12,8 @@ use rheon_core::{
 #[cfg(feature = "moe")]
 use rheon_layers_base::Read;
 use rheon_layers_base::{
-    Add, BestTokens, CopyRows, DecideTokens, ExactLinear, NormParams, Reads, RmsNorm, RmsNormOnce,
-    Usage,
+    Add, BestTokens, CopyRows, DecideTokens, ExactLinear, NormParams, Operation, Reads, RmsNorm,
+    RmsNormOnce, Usage,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -715,6 +715,13 @@ unsafe fn dense_product(
         (Weight::Plain(weight), false) => {
             let views = [weight.clone(), x, out];
             // SAFETY: as for this function.
+            return unsafe { forward_rows(backend, batch, &matrix.shape, views, size, cols) };
+        }
+        (Weight::Escaped(_), false)
+            if backend.decode_from.is_some_and(|from| size.rows >= from) =>
+        {
+            let views = [matrix.plain(backend, batch)?, x, out];
+            // SAFETY: as for this function, the matrix decoded.
             return unsafe { forward_rows(backend, batch, &matrix.shape, views, size, cols) };
         }
         (Weight::Escaped(parts), false) => {
@@ -1473,6 +1480,120 @@ unsafe fn listed<'a>(
     Ok(true)
 }
 
+/// Where a projection's dense matrices of a layer's experts are, for routes on the device: an entry an expert of `stride` 64-bit
+/// words, whose first is zero where the expert isn't there. A plain matrix's entry is its address; an escaped one's, its six parts'
+/// addresses (its exponents' for its escapes where it has none) and its escape count.
+#[cfg(all(feature = "moe", feature = "quant-mlx"))]
+#[derive(Debug)]
+pub struct DensePlaces {
+    shape: Shape,
+    escaped: bool,
+    count: usize,
+    table: View,
+}
+
+#[cfg(all(feature = "moe", feature = "quant-mlx"))]
+impl DensePlaces {
+    /// Where `matrices` are. `None` if there are none, or one isn't dense, of the others' shape and kind, or for activations of type
+    /// `dtype`.
+    pub fn new(
+        backend: &Backend,
+        dtype: DType,
+        matrices: &[Option<&Matrix>],
+    ) -> Result<Option<Self>> {
+        let dense: Vec<Option<Option<&Unquantized>>> =
+            matrices.iter().map(|m| m.map(Matrix::dense)).collect();
+        let Some(first) = dense.iter().flatten().copied().flatten().next() else {
+            return Ok(None);
+        };
+        let (shape, escaped) = (first.shape, first.escaped());
+        let alike =
+            |m: Option<&Unquantized>| m.is_some_and(|m| m.shape == shape && m.escaped() == escaped);
+        let read = backend.kernels.read_addresses();
+        if !read
+            || !dense.iter().flatten().copied().all(alike)
+            || Scalar::new(dtype)? != shape.scalar
+        {
+            return Ok(None);
+        }
+        let words = if escaped { 7 } else { 1 };
+        let mut bytes = Vec::with_capacity(matrices.len() * words * 8);
+        for matrix in &dense {
+            match matrix.flatten().map(|m| &m.weight) {
+                Some(Weight::Plain(view)) => bytes.extend(view.address().to_ne_bytes()),
+                Some(Weight::Escaped(parts)) => {
+                    let (addresses, count) = parts.place();
+                    bytes.extend(addresses);
+                    bytes.extend(u64::from(count).to_ne_bytes());
+                }
+                None => bytes.resize(bytes.len() + words * 8, 0),
+            }
+        }
+        let table = Allocation::new(backend, bytes.len())?;
+        table.write(0, &bytes)?;
+        Ok(Some(Self {
+            shape,
+            escaped,
+            count: matrices.len(),
+            table: View::from(Arc::new(table)),
+        }))
+    }
+
+    /// Outputs and inputs of each.
+    pub const fn shape(&self) -> [usize; 2] {
+        [self.shape.rows, self.shape.cols]
+    }
+
+    /// The table, how many experts it has, and the 64-bit words of each one's entry.
+    pub const fn table(&self) -> (&View, usize, usize) {
+        (&self.table, self.count, if self.escaped { 7 } else { 1 })
+    }
+}
+
+/// Records each pick's product with its expert's matrix in `places`, unweighted, `gemv`'s bytes for one row: from row `pick / top`
+/// of `x`, or row `pick` if `own`, into row `pick` of `out`. An expert that isn't there gives zeros.
+///
+/// # Safety
+///
+/// `x` and `out` must hold the rows of `size` (a row a pick), and `found` the experts the table holds.
+#[cfg(all(feature = "moe", feature = "quant-mlx"))]
+#[expect(clippy::too_many_arguments, reason = "one call's arguments")]
+pub unsafe fn dense_routed(
+    backend: &Backend,
+    batch: &mut Batch,
+    places: &DensePlaces,
+    found: &Arc<crate::dispatch::Found>,
+    (route, top): (&View, usize),
+    own: bool,
+    [x, out]: [View; 2],
+    size: Size,
+) -> Result<()> {
+    // The kernel finds a pick's place in 64 bits.
+    Size { rows: 1, ..size }.check_offsets(places.shape.rows, places.shape.cols.checked_mul(8))?;
+    let arguments = Arguments::default()
+        .buffer(0, places.table.clone(), Use::Read)
+        .buffer(1, x, Use::Read)
+        .buffer(2, out, Use::Write)
+        .constant(3, constant(size.inputs)?.to_ne_bytes())
+        .constant(4, constant(size.outputs)?.to_ne_bytes())
+        .buffer(5, route.clone(), Use::Read)
+        .constant(6, constant(top)?.to_ne_bytes())
+        .constant(7, constant(places.count)?.to_ne_bytes())
+        .found(Arc::clone(found));
+    let (blocks, per_group) = forward_blocks(size);
+    let [bm, bn, ..] = blocks;
+    let mut kinds = vec![places.shape.scalar.to_string()];
+    kinds.extend(blocks.map(|block| block.to_string()));
+    kinds.extend([own.to_string(), places.escaped.to_string()]);
+    let launched = Launch {
+        kernel: Kernel::new(Family::Rows, "gemv_routed", &kinds),
+        grid: Grid::Groups([size.outputs.div_ceil(per_group), 1, size.rows]),
+        group: [32, bn, bm],
+    };
+    // SAFETY: as for this function: the kernel reads no address but the table's, whose experts `found` holds.
+    unsafe { launch(backend, batch, &launched, arguments) }
+}
+
 /// A layout of matrices this backend reads from a record.
 pub trait Stored: Layout {
     /// The matrix of `rows × cols` whose tensors are `parts` of `record`.
@@ -1507,6 +1628,9 @@ impl Stored for DenseLayout {
         parts: &[RecordPart],
         record: &Arc<Allocation>,
     ) -> Result<Matrix> {
+        if rows == 0 || cols == 0 {
+            return Err(Error::Shape(format!("an empty [{rows}, {cols}] matrix")));
+        }
         let wanted = self.parts(rows, cols)?;
         let fits = parts.len() == wanted.len()
             && (parts.iter().zip(&wanted))
@@ -1541,8 +1665,22 @@ impl Stored for DenseLayout {
         })))
     }
 
-    /// Any weights are the stored ones, or as they decode.
-    fn reads(&self, _: &Backend, usage: Usage) -> Result<()> {
+    /// Plain weights are read as stored. Escaped ones, which only records hold, are read in place by forward, gathered and routed
+    /// products; others read them decoded ([`Layout::decoded`]), which this backend does once a call. Routes on the device read either
+    /// kind by address, which the GPU must do.
+    fn reads(&self, backend: &Backend, usage: Usage) -> Result<()> {
+        if usage.operation == Operation::Routed && !backend.kernels.read_addresses() {
+            return Err(Error::Unsupported("GPUs that read nothing by address"));
+        }
+        let in_place = matches!(
+            usage.operation,
+            Operation::Forward | Operation::Gathered | Operation::Routed
+        );
+        if matches!(self, Self::Escaped { .. }) && !in_place {
+            return Err(Error::Unsupported(
+                "escaped matrices, but decoded, in this product on Metal",
+            ));
+        }
         check_dense(Scalar::new(self.dtype())?, usage.dtype)
     }
 }
@@ -2826,94 +2964,102 @@ mod tests {
     }
 
     /// Every product of an escaped `bf16` matrix gives the plain one's bytes: forward in place, at every template an escaped matrix
-    /// picks, its last tile whole and partial; transposed, biased and as embeddings decoded first.
+    /// picks, its last tile whole and partial, and decoded first from a number of rows; transposed, biased and as embeddings decoded
+    /// first.
     #[test]
     fn escaped_products_give_the_plain_ones_bytes() {
-        let backend = Backend::new().unwrap();
-        let dtype = DType::BF16;
-        for [outputs, inputs] in [[20, 128], [5, 1152], [3, 256], [48, 2048], [4096, 128]] {
-            let bytes = escaping(outputs * inputs, 7);
-            let view = TensorView::new(TensorDesc::new(dtype, [outputs, inputs]), &bytes).unwrap();
-            let plain =
-                Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap().into()).unwrap();
-            let escaped = escaped_matrix(&backend, dtype, &bytes, [outputs, inputs]).unwrap();
-            let named = format!("{outputs}x{inputs}");
-            for rows in [1, 2, 3, 8, 9, 17] {
-                for transposed in [false, true] {
-                    let [ins, outs] = if transposed {
-                        [outputs, inputs]
-                    } else {
-                        [inputs, outputs]
-                    };
-                    let mut x = buffer(&backend, dtype, [rows, ins]);
-                    x.overwrite(&values(dtype, rows * ins, 3)).unwrap();
-                    let size = Size {
-                        rows,
-                        inputs: ins,
-                        outputs: outs,
-                        together: outs,
-                    };
-                    let product = |matrix: &Matrix, poison| {
-                        written(
-                            &backend,
-                            buffer(&backend, dtype, [rows, outs]),
-                            poison,
-                            |batch, out| {
-                                // SAFETY: the buffers hold the matrix and the rows of `size`, which fits it.
-                                unsafe {
-                                    super::dense_product(
-                                        &backend,
-                                        batch,
-                                        dtype,
-                                        transposed,
-                                        matrix.dense().unwrap(),
-                                        super::view(&x),
-                                        out,
-                                        size,
-                                    )
-                                }
-                            },
-                        )
-                    };
-                    assert_eq!(
-                        product(&escaped, 0x5a),
-                        product(&plain, 0xa5),
-                        "{named}, {rows} rows, transposed {transposed}"
-                    );
+        // Read in place, and decoded first from 4 rows.
+        for backend in [
+            Backend::new().unwrap(),
+            Backend::new().unwrap().with_escaped_decoded_from(Some(4)),
+        ] {
+            let dtype = DType::BF16;
+            for [outputs, inputs] in [[20, 128], [5, 1152], [3, 256], [48, 2048], [4096, 128]] {
+                let bytes = escaping(outputs * inputs, 7);
+                let view =
+                    TensorView::new(TensorDesc::new(dtype, [outputs, inputs]), &bytes).unwrap();
+                let plain =
+                    Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap().into())
+                        .unwrap();
+                let escaped = escaped_matrix(&backend, dtype, &bytes, [outputs, inputs]).unwrap();
+                let named = format!("{outputs}x{inputs}");
+                for rows in [1, 2, 3, 8, 9, 17] {
+                    for transposed in [false, true] {
+                        let [ins, outs] = if transposed {
+                            [outputs, inputs]
+                        } else {
+                            [inputs, outputs]
+                        };
+                        let mut x = buffer(&backend, dtype, [rows, ins]);
+                        x.overwrite(&values(dtype, rows * ins, 3)).unwrap();
+                        let size = Size {
+                            rows,
+                            inputs: ins,
+                            outputs: outs,
+                            together: outs,
+                        };
+                        let product = |matrix: &Matrix, poison| {
+                            written(
+                                &backend,
+                                buffer(&backend, dtype, [rows, outs]),
+                                poison,
+                                |batch, out| {
+                                    // SAFETY: the buffers hold the matrix and the rows of `size`, which fits it.
+                                    unsafe {
+                                        super::dense_product(
+                                            &backend,
+                                            batch,
+                                            dtype,
+                                            transposed,
+                                            matrix.dense().unwrap(),
+                                            super::view(&x),
+                                            out,
+                                            size,
+                                        )
+                                    }
+                                },
+                            )
+                        };
+                        assert_eq!(
+                            product(&escaped, 0x5a),
+                            product(&plain, 0xa5),
+                            "{named}, {rows} rows, transposed {transposed}"
+                        );
+                    }
                 }
+                // Biased, and rows as embeddings.
+                let mut x = buffer(&backend, dtype, [2, inputs]);
+                x.overwrite(&values(dtype, 2 * inputs, 5)).unwrap();
+                let mut bias = buffer(&backend, DType::F32, [outputs]);
+                bias.overwrite(&values(DType::F32, outputs, 6)).unwrap();
+                let biased = |matrix: &Matrix| {
+                    let out = buffer(&backend, dtype, [2, outputs]);
+                    let queue = backend.new_queue().unwrap();
+                    let mut batch = queue.batch();
+                    super::biased(&backend, &mut batch, dtype, Stored, matrix, &bias, &x, &out)
+                        .unwrap();
+                    queue.commit(batch).wait_host().unwrap();
+                    out.to_bytes()
+                };
+                assert_eq!(biased(&escaped), biased(&plain), "{named}, biased");
+                let tokens = buffer(&backend, DType::U32, [3]);
+                let ids: Vec<u8> = [0_u32, u32::try_from(outputs - 1).unwrap(), 1]
+                    .iter()
+                    .flat_map(|t| t.to_le_bytes())
+                    .collect();
+                let mut tokens = tokens;
+                tokens.overwrite(&ids).unwrap();
+                let embedded = |matrix: &Matrix| {
+                    let out = buffer(&backend, dtype, [3, inputs]);
+                    let queue = backend.new_queue().unwrap();
+                    let mut batch = queue.batch();
+                    super::embed_rows(&backend, &mut batch, dtype, matrix, (&tokens, false), &out)
+                        .unwrap();
+                    queue.commit(batch).wait_host().unwrap();
+                    out.to_bytes()
+                };
+                assert_eq!(embedded(&escaped), embedded(&plain), "{named}, embedded");
             }
-            // Biased, and rows as embeddings.
-            let mut x = buffer(&backend, dtype, [2, inputs]);
-            x.overwrite(&values(dtype, 2 * inputs, 5)).unwrap();
-            let mut bias = buffer(&backend, DType::F32, [outputs]);
-            bias.overwrite(&values(DType::F32, outputs, 6)).unwrap();
-            let biased = |matrix: &Matrix| {
-                let out = buffer(&backend, dtype, [2, outputs]);
-                let queue = backend.new_queue().unwrap();
-                let mut batch = queue.batch();
-                super::biased(&backend, &mut batch, dtype, Stored, matrix, &bias, &x, &out)
-                    .unwrap();
-                queue.commit(batch).wait_host().unwrap();
-                out.to_bytes()
-            };
-            assert_eq!(biased(&escaped), biased(&plain), "{named}, biased");
-            let tokens = buffer(&backend, DType::U32, [3]);
-            let ids: Vec<u8> = [0_u32, u32::try_from(outputs - 1).unwrap(), 1]
-                .iter()
-                .flat_map(|t| t.to_le_bytes())
-                .collect();
-            let mut tokens = tokens;
-            tokens.overwrite(&ids).unwrap();
-            let embedded = |matrix: &Matrix| {
-                let out = buffer(&backend, dtype, [3, inputs]);
-                let queue = backend.new_queue().unwrap();
-                let mut batch = queue.batch();
-                super::embed_rows(&backend, &mut batch, dtype, matrix, (&tokens, false), &out)
-                    .unwrap();
-                queue.commit(batch).wait_host().unwrap();
-                out.to_bytes()
-            };
-            assert_eq!(embedded(&escaped), embedded(&plain), "{named}, embedded");
         }
     }
 
@@ -2976,6 +3122,120 @@ mod tests {
         }
     }
 
+    /// GPU time of 16 escaped experts' gate projections (two layers' worth of picks' gate and up), each an expert's own launch, read in place against decoded first and
+    /// then read plain, at 16 to 128 rows an expert, Qwen4's expert shape; and the decode alone. Medians of 20 rounds after 5.
+    #[test]
+    #[ignore = "a measurement, in release"]
+    fn escaped_in_place_against_decoded_first() {
+        let backend = Backend::new().unwrap();
+        let queue = backend.new_timed_queue().unwrap();
+        let (dtype, [outputs, inputs]) = (DType::BF16, [512, 2048]);
+        let experts: Vec<Matrix> = (0..16_u64)
+            .map(|seed| {
+                escaped_matrix(
+                    &backend,
+                    dtype,
+                    &escaping(outputs * inputs, seed),
+                    [outputs, inputs],
+                )
+                .unwrap()
+            })
+            .collect();
+        let time = |record: &dyn Fn(&mut Batch) -> Result<()>| {
+            let mut times = Vec::new();
+            for round in 0..25 {
+                let mut batch = queue.batch();
+                record(&mut batch).unwrap();
+                let id = batch.id();
+                queue.commit(batch).wait_host().unwrap();
+                let ran = queue.take_times(id);
+                if round >= 5 {
+                    times.push(
+                        ran.iter()
+                            .map(|ran| ran.gpu.map(|[a, b]| (b - a) * 1e6).expect("GPU times"))
+                            .sum::<f64>(),
+                    );
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            times[times.len() / 2]
+        };
+        for rows in [16, 32, 64, 128] {
+            let mut x = buffer(&backend, dtype, [rows, inputs]);
+            x.overwrite(&values(dtype, rows * inputs, 2)).unwrap();
+            let out = buffer(&backend, dtype, [16 * rows, outputs]);
+            let part = |e: usize| super::view(&out).part(dtype, e * rows * outputs, rows * outputs);
+            let size = Size {
+                rows,
+                inputs,
+                outputs,
+                together: outputs,
+            };
+            let in_place = time(&|batch| {
+                for (e, matrix) in experts.iter().enumerate() {
+                    // SAFETY: the buffers hold the rows of `size`, which fits the matrix.
+                    unsafe {
+                        super::dense_product(
+                            &backend,
+                            batch,
+                            dtype,
+                            false,
+                            matrix.dense().unwrap(),
+                            super::view(&x),
+                            part(e),
+                            size,
+                        )
+                    }?;
+                }
+                Ok(())
+            });
+            let decoded = time(&|batch| {
+                for (e, matrix) in experts.iter().enumerate() {
+                    let dense = matrix.dense().unwrap();
+                    let weight = dense.plain(&backend, batch)?;
+                    // SAFETY: as above, the weight decoded.
+                    unsafe {
+                        super::forward_rows(
+                            &backend,
+                            batch,
+                            &dense.shape,
+                            [weight, super::view(&x), part(e)],
+                            size,
+                            inputs,
+                        )
+                    }?;
+                }
+                Ok(())
+            });
+            println!(
+                "{rows} rows an expert: in place {in_place:.0} µs, decoded first {decoded:.0} µs, {:+.1}%",
+                100.0 * (decoded / in_place - 1.0)
+            );
+        }
+    }
+
+    /// Dense experts' places for routes on the device need a GPU that reads by address; without, there are none, and the route lands.
+    #[cfg(all(feature = "moe", feature = "quant-mlx"))]
+    #[test]
+    fn dense_places_need_reads_by_address() {
+        let backend = Backend::new().unwrap();
+        let (dtype, shape) = (DType::BF16, [16, 128]);
+        let bytes = escaping(shape[0] * shape[1], 1);
+        let matrix = escaped_matrix(&backend, dtype, &bytes, shape).unwrap();
+        let matrices = [Some(&matrix), None];
+        let with = super::DensePlaces::new(&backend, dtype, &matrices).unwrap();
+        assert_eq!(with.is_some(), backend.kernels.read_addresses());
+        let without = backend.clone().without_addresses();
+        assert!(
+            super::DensePlaces::new(&without, dtype, &matrices)
+                .unwrap()
+                .is_none()
+        );
+        let usage = super::Usage::new(super::Operation::Routed, dtype, Stored);
+        let layout = rheon_core::DenseLayout::Plain(dtype);
+        assert!(super::Stored::reads(&layout, &without, usage).is_err());
+    }
+
     /// The decoder gives the host's decode; a corrupt count reads a wrong exponent but stays within the escapes.
     #[test]
     fn the_decoder_is_the_hosts_and_stays_within_the_escapes() {
@@ -3021,7 +3281,151 @@ mod tests {
             corrupt[3][row * 4..][..4].copy_from_slice(&u32::MAX.to_le_bytes());
         }
         let got = decode(&corrupt);
-        assert_ne!(got, bytes);
+        let last = *parts[4].last().unwrap();
+        let host = |codes: &[u8], at: usize| {
+            let next = codes.get(at * 3 / 8 + 1).copied().unwrap_or(0);
+            ((u16::from(codes[at * 3 / 8]) | (u16::from(next) << 8)) >> (at * 3 % 8)) & 7
+        };
+        let row_codes = shape[1] / 8 * 3;
+        for (at, (got, want)) in got
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(bytes.as_chunks::<2>().0)
+            .enumerate()
+        {
+            let (row, col) = (at / shape[1], at % shape[1]);
+            let code = host(&parts[1][row * row_codes..], col);
+            let want = u16::from_le_bytes(*want);
+            let want = if code == 7 {
+                (want & 0x807f) | (u16::from(last) << 7)
+            } else {
+                want
+            };
+            assert_eq!(u16::from_le_bytes(*got), want, "{row}, {col}");
+        }
+    }
+
+    /// A matrix without escapes whose code says escape reads exponents[7], a zero.
+    #[test]
+    fn a_matrix_without_escapes_reads_a_zero_exponent_for_a_corrupt_code() {
+        let backend = Backend::new().unwrap();
+        let (dtype, shape) = (DType::BF16, [2, 128]);
+        let bytes: Vec<u8> = (0..256_u16)
+            .flat_map(|i| ((120 + i % 7) << 7 | (i % 128)).to_le_bytes())
+            .collect();
+        let view = TensorView::new(TensorDesc::new(dtype, shape), &bytes).unwrap();
+        let (layout, mut parts) =
+            rheon_core::escape(&rheon_core::DenseLayout::Plain(dtype), shape, &[view])
+                .unwrap()
+                .unwrap();
+        assert_eq!(layout, rheon_core::DenseLayout::Escaped { escapes: 0 });
+        // Weight 0's code, 7.
+        parts[1][0] |= 7;
+        let descs = rheon_core::escaped::parts(shape[0], shape[1], 0).unwrap();
+        let views: Vec<View> = (descs.into_iter().zip(&parts))
+            .map(|(desc, bytes)| {
+                super::copy(&backend, &TensorView::new(desc, bytes).unwrap(), 0).unwrap()
+            })
+            .collect();
+        let parts_on = crate::escaped::Parts::new(views.try_into().unwrap(), shape, 0).unwrap();
+        let queue = backend.new_queue().unwrap();
+        let mut batch = queue.batch();
+        let matrix_shape = Shape {
+            rows: shape[0],
+            cols: shape[1],
+            scalar: Scalar::Bf16,
+        };
+        // SAFETY: the parts are a matrix of the shape.
+        let out =
+            unsafe { crate::escaped::decoded(&backend, &mut batch, &matrix_shape, &parts_on) }
+                .unwrap();
+        queue.commit(batch).wait_host().unwrap();
+        let got = out.allocation().read();
+        assert_eq!(
+            u16::from_le_bytes([got[0], got[1]]),
+            u16::from_le_bytes([bytes[0], bytes[1]]) & 0x807f
+        );
+        assert_eq!(got[2..], bytes[2..]);
+    }
+
+    /// An escaped record, its parts packed as a record lays them out, read through the loader, gives the plain matrix's products.
+    #[test]
+    fn a_packed_escaped_record_gives_the_plain_products() {
+        let backend = Backend::new().unwrap();
+        let (dtype, shape) = (DType::BF16, [64, 256]);
+        let bytes = escaping(shape[0] * shape[1], 12);
+        let view = TensorView::new(TensorDesc::new(dtype, shape), &bytes).unwrap();
+        let (layout, parts) = rheon_core::escape(
+            &rheon_core::DenseLayout::Plain(dtype),
+            shape,
+            std::slice::from_ref(&view),
+        )
+        .unwrap()
+        .unwrap();
+        let record = rheon_core::RecordLayout::new([(shape[0], shape[1], layout)]).unwrap();
+        let packed = record.pack(parts.iter().map(Vec::as_slice)).unwrap();
+        let allocation =
+            std::sync::Arc::new(super::Allocation::new(&backend, packed.len()).unwrap());
+        allocation.write(0, &packed).unwrap();
+        let matrix =
+            super::Stored::matrix(&layout, shape, &record.matrices()[0].parts, &allocation)
+                .unwrap();
+        let plain =
+            Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap().into()).unwrap();
+        for rows in [1, 2, 5, 16] {
+            let mut x = buffer(&backend, dtype, [rows, shape[1]]);
+            x.overwrite(&values(dtype, rows * shape[1], 3)).unwrap();
+            let size = Size {
+                rows,
+                inputs: shape[1],
+                outputs: shape[0],
+                together: shape[0],
+            };
+            let product = |matrix: &Matrix, poison| {
+                written(
+                    &backend,
+                    buffer(&backend, dtype, [rows, shape[0]]),
+                    poison,
+                    |batch, out| {
+                        // SAFETY: the buffers hold the matrix and the rows of `size`, which fits it.
+                        unsafe {
+                            super::dense_product(
+                                &backend,
+                                batch,
+                                dtype,
+                                false,
+                                matrix.dense().unwrap(),
+                                super::view(&x),
+                                out,
+                                size,
+                            )
+                        }
+                    },
+                )
+            };
+            assert_eq!(product(&matrix, 0x5a), product(&plain, 0xa5), "{rows} rows");
+        }
+        // Read in place where dispatch reads it in place; elsewhere decoded, to a plain bf16 matrix.
+        let usage = |operation| super::Usage::new(operation, dtype, Stored);
+        for (operation, in_place) in [
+            (super::Operation::Forward, true),
+            (super::Operation::Gathered, true),
+            (super::Operation::Routed, true),
+            (super::Operation::Transposed, false),
+            (super::Operation::Biased, false),
+            (super::Operation::Embedding, false),
+            (super::Operation::Turns, false),
+            (super::Operation::Picked, false),
+        ] {
+            let read = rheon_layers_base::reading(&backend, usage(operation), &layout).unwrap();
+            let want = if in_place {
+                rheon_layers_base::Reading::Direct
+            } else {
+                rheon_layers_base::Reading::Decode(rheon_core::DenseLayout::Plain(dtype))
+            };
+            assert_eq!(read, want, "{operation:?}");
+        }
     }
 
     /// The matrix of `bytes`, `shape` of `dtype`, escaped, its parts each a buffer of its own; `None` if it can't be.

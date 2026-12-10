@@ -163,6 +163,10 @@ pub struct HostSettings {
     /// A file on this host to write every command buffer's times to, as it completes, for diagnostics; none writes nothing.
     #[serde(default)]
     pub gpu_times: Option<PathBuf>,
+    /// Rows an expert from which a forward product decodes escaped weights first instead of reading them in place; none reads them in
+    /// place. Measured per host class.
+    #[serde(default)]
+    pub escaped_decoded_from: Option<usize>,
 }
 
 /// Whether rank `rank` has, by `has`, every expert that `placement` gives it; if not, the first it lacks is named.
@@ -328,6 +332,7 @@ pub fn backend(
     host: &HostSettings,
 ) -> Result<(Arc<Backend>, Option<Awake>)> {
     let mut backend = Backend::new()?;
+    backend = backend.with_escaped_decoded_from(host.escaped_decoded_from);
     if let Some(path) = &host.gpu_times {
         backend = backend.with_gpu_times(path)?;
     }

@@ -38,8 +38,8 @@ pub struct Escaped {
     pub parts: [Vec<u8>; 6],
 }
 
-/// Whether a `bf16` matrix of `rows × cols` with `escapes` escapes can be escaped: whole blocks a row, and fewer than 2^32 values and
-/// escapes.
+/// Whether a `bf16` matrix of `rows × cols` with `escapes` escapes can be escaped: whole blocks a row, at least one, and fewer than 2^32
+/// values and escapes.
 pub fn holds(rows: usize, cols: usize, escapes: usize) -> bool {
     lengths(rows, cols, escapes).is_some()
 }
@@ -48,7 +48,10 @@ pub fn holds(rows: usize, cols: usize, escapes: usize) -> bool {
 fn lengths(rows: usize, cols: usize, escapes: usize) -> Option<[usize; 5]> {
     let fits = |n: usize| u32::try_from(n).is_ok();
     let values = rows.checked_mul(cols)?;
-    if !cols.is_multiple_of(BLOCK) || ![values, rows, cols, escapes].into_iter().all(fits) {
+    if cols == 0
+        || !cols.is_multiple_of(BLOCK)
+        || ![values, rows, cols, escapes].into_iter().all(fits)
+    {
         return None;
     }
     // A matrix of fewer than 2^32 values: none of these overflow.

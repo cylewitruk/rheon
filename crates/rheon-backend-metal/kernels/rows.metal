@@ -71,7 +71,7 @@ struct EscapedWeights {
     uint word = 0;
     if (here) {
       const device uchar* row_codes = codes + r * ulong(cols / 8 * 3);
-      const uint bit = uint(bn) * 3;
+      const ulong bit = ulong(bn) * 3;
       word = (uint(row_codes[bit / 8]) | (uint(row_codes[bit / 8 + 1]) << 8)) >> (bit % 8);
     }
     uint found = 0;
@@ -329,6 +329,10 @@ template <
   kernel_t::run(weights, in_vec, out_vec, in_vec_size, out_vec_size, in_stride, rows_here, tgp_memory, tid, simd_gid, simd_lid);
 }
 
+// Whether an escaped matrix bound directly has escapes; otherwise its escapes aren't bound, and none is read.
+constant bool escapes_bound_given [[function_constant(362)]];
+constant bool escapes_bound = is_function_constant_defined(escapes_bound_given) && escapes_bound_given;
+
 // Whether a listed launch writes two outputs, `first` and `second`; otherwise only `first` is bound.
 constant bool listed_both_given [[function_constant(361)]];
 constant bool listed_both = is_function_constant_defined(listed_both_given) && listed_both_given;
@@ -401,7 +405,7 @@ template <
     const constant int& rows [[buffer(7)]],
     const device uint* blocks [[buffer(8)]],
     const device uint* starts [[buffer(9)]],
-    const device uchar* escapes [[buffer(10)]],
+    const device uchar* escapes [[buffer(10), function_constant(escapes_bound)]],
     const constant int64_t* vector_batch_stride [[buffer(11)]],
     const device uchar* exponents [[buffer(12)]],
     const constant uint& count [[buffer(13)]],
@@ -415,7 +419,11 @@ template <
   in_vec += int64_t(tid.z) * R * in_stride;
   out_vec += int64_t(tid.z) * R * out_vec_size;
   const int rows_here = min(R, rows - int(tid.z) * R);
-  const EscapedWeights weights{fractions, codes, blocks, starts, escapes, exponents, count, in_vec_size, 0};
+  const device uchar* bound = exponents;
+  if (escapes_bound) {
+    bound = escapes;
+  }
+  const EscapedWeights weights{fractions, codes, blocks, starts, bound, exponents, count, in_vec_size, 0};
   kernel_t::run(weights, in_vec, out_vec, in_vec_size, out_vec_size, in_stride, rows_here, tgp_memory, tid, simd_gid, simd_lid);
 }
 
@@ -483,12 +491,16 @@ template <typename T>
     const constant int& cols [[buffer(4)]],
     const device uint* blocks [[buffer(8)]],
     const device uint* starts [[buffer(9)]],
-    const device uchar* escapes [[buffer(10)]],
+    const device uchar* escapes [[buffer(10), function_constant(escapes_bound)]],
     const device uchar* exponents [[buffer(12)]],
     const constant uint& count [[buffer(13)]],
     uint2 tid [[threadgroup_position_in_grid]],
     uint simd_lid [[thread_index_in_simdgroup]]) {
-  EscapedWeights weights{fractions, codes, blocks, starts, escapes, exponents, count, cols, 0};
+  const device uchar* bound = exponents;
+  if (escapes_bound) {
+    bound = escapes;
+  }
+  EscapedWeights weights{fractions, codes, blocks, starts, bound, exponents, count, cols, 0};
   weights.at(int(tid.y));
   const int bn = int(tid.x) * 128 + int(simd_lid) * 4;
   thread bfloat16_t values[4];
@@ -496,5 +508,65 @@ template <typename T>
   device T* row = out + ulong(tid.y) * ulong(cols) + ulong(bn);
   for (int i = 0; i < 4; i++) {
     row[i] = values[i];
+  }
+}
+
+// Pick `tid.z` of a route on the device, `top` a row, its expert's matrix found in `places`, `stride` words an expert: one address for
+// a plain matrix; six and the escape count for an escaped one. Gate and up read row `pick / top` of `x`, down (`own`) row `pick`; the
+// output is the pick's, unweighted. An expert that isn't there gives zeros.
+template <typename T, const int BM, const int BN, const int SM, const int SN, const int TM, const int TN, bool own, bool escaped>
+[[kernel, max_total_threads_per_threadgroup(BM * BN * 32)]] void gemv_routed(
+    const device ulong* places [[buffer(0)]],
+    const device T* x [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    const constant int& in_vec_size [[buffer(3)]],
+    const constant int& out_vec_size [[buffer(4)]],
+    const device uint* route [[buffer(5)]],
+    const constant int& top [[buffer(6)]],
+    const constant int& experts [[buffer(7)]],
+    uint3 tid [[threadgroup_position_in_grid]],
+    uint3 local [[thread_position_in_threadgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]],
+    uint simd_lid [[thread_index_in_simdgroup]]) {
+  using kernel_t = GemvRows<T, BM, BN, SM, SN, TM, TN, 1>;
+  threadgroup typename kernel_t::acc_type tgp_memory[kernel_t::tgp_mem_size == 0 ? 1 : kernel_t::tgp_mem_size];
+  constexpr int stride = escaped ? 7 : 1;
+  const uint pick = tid.z;
+  const uint row = pick / uint(top);
+  const uint id = route[size_t(row) * 2 * top + pick % uint(top)];
+  device T* out_vec = out + int64_t(pick) * out_vec_size;
+  const bool there = id < uint(experts) && places[size_t(id) * stride] != 0;
+  if (!there) {
+    // Zeros for this threadgroup's outputs.
+    constexpr int outputs = BM * SM * TM;
+    const int threads = BM * BN * 32;
+    const int first = int(local.z) * (BN * 32) + int(local.y) * 32 + int(local.x);
+    for (int at = first; at < outputs; at += threads) {
+      const int o = int(tid.x) * outputs + at;
+      if (o < out_vec_size) {
+        out_vec[o] = T(0);
+      }
+    }
+    return;
+  }
+  const device ulong* place = places + size_t(id) * stride;
+  const device T* in_vec = x + int64_t(own ? pick : row) * in_vec_size;
+  const uint3 group = uint3(tid.x, tid.y, 0);
+  if constexpr (escaped) {
+    static_assert(SN == 32 && TN == 4, "an escaped matrix's SIMD group reads a block of 128");
+    const EscapedWeights weights{
+        (const device uchar*)place[0],
+        (const device uchar*)place[1],
+        (const device uint*)place[2],
+        (const device uint*)place[3],
+        (const device uchar*)place[4],
+        (const device uchar*)place[5],
+        uint(place[6]),
+        in_vec_size,
+        0};
+    kernel_t::run(weights, in_vec, out_vec, in_vec_size, out_vec_size, in_vec_size, 1, tgp_memory, group, simd_gid, simd_lid);
+  } else {
+    const PlainWeights<T, TN> weights{(const device T*)place[0], in_vec_size};
+    kernel_t::run(weights, in_vec, out_vec, in_vec_size, out_vec_size, in_vec_size, 1, tgp_memory, group, simd_gid, simd_lid);
   }
 }

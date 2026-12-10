@@ -11,6 +11,9 @@ use crate::{
     memory::{Allocation, View},
 };
 
+/// The function constant of the escaped kernels bound directly that says the matrix has escapes, which are then bound.
+const ESCAPES_BOUND: usize = 362;
+
 /// An escaped matrix's six parts, as views, in order, and its escapes' count.
 #[derive(Clone, Debug)]
 pub struct Parts {
@@ -33,36 +36,45 @@ impl Parts {
         &self.views
     }
 
-    /// The view bound for the escapes: the exponents where there are none, which a kernel then doesn't read.
-    fn escapes(&self) -> View {
-        let at = if self.count == 0 { 5 } else { 4 };
-        self.views[at].clone()
+    /// Where a tile finds its escapes: the exponents' address where there are none, which a kernel then doesn't read.
+    #[cfg(feature = "moe")]
+    fn escapes(&self) -> &View {
+        &self.views[if self.count == 0 { 5 } else { 4 }]
     }
 
-    /// The arguments `gemv_rows_escaped` and `decode_escaped` read it by: every part but the fractions' at its index, and the count.
+    /// The arguments `gemv_rows_escaped` and `decode_escaped` read it by, at their indices: the escapes only if it has any (function
+    /// constant [`ESCAPES_BOUND`]), and the count.
     fn bound(&self, arguments: Arguments) -> Arguments {
-        let [fractions, codes, blocks, starts, _, exponents] = self.views.clone();
-        arguments
+        let [fractions, codes, blocks, starts, escapes, exponents] = self.views.clone();
+        let arguments = arguments
             .buffer(0, fractions, Use::Read)
             .buffer(2, codes, Use::Read)
             .buffer(8, blocks, Use::Read)
             .buffer(9, starts, Use::Read)
-            .buffer(10, self.escapes(), Use::Read)
             .buffer(12, exponents, Use::Read)
-            .constant(13, self.count.to_ne_bytes())
+            .constant(13, self.count.to_ne_bytes());
+        if self.count == 0 {
+            arguments
+        } else {
+            arguments.buffer(10, escapes, Use::Read)
+        }
+    }
+
+    /// Its kernels' function constant.
+    const fn constants(&self) -> (usize, bool) {
+        (ESCAPES_BOUND, self.count > 0)
     }
 
     /// Its part's addresses, then its escapes' count: the first and last fields of a listed tile.
     #[cfg(feature = "moe")]
     pub fn place(&self) -> ([u8; 48], u32) {
         let mut addresses = [0; 48];
-        let escapes = self.escapes();
         let views = [
             &self.views[0],
             &self.views[1],
             &self.views[2],
             &self.views[3],
-            &escapes,
+            self.escapes(),
             &self.views[5],
         ];
         for (at, view) in views.into_iter().enumerate() {
@@ -105,7 +117,7 @@ pub unsafe fn forward(
         "gemv_rows_escaped",
         size,
         [tile, size.rows.div_ceil(tile)],
-        &[(base::ROWS_PARTIAL, partial)],
+        &[(base::ROWS_PARTIAL, partial), parts.constants()],
     );
     // SAFETY: as for this function: the last tile reads and writes only the rows there are, and every part is an argument.
     unsafe { base::launch(backend, batch, &chosen, arguments) }
@@ -136,7 +148,8 @@ pub unsafe fn decoded(
         .buffer(3, out.clone(), Use::Write)
         .constant(4, base::constant(shape.cols)?.to_ne_bytes());
     let launched = Launch {
-        kernel: Kernel::new(Family::Rows, "decode_escaped", &[Scalar::Bf16.to_string()]),
+        kernel: Kernel::new(Family::Rows, "decode_escaped", &[Scalar::Bf16.to_string()])
+            .with_constants(&[parts.constants()]),
         grid: Grid::Groups([shape.cols / escaped::BLOCK, shape.rows, 1]),
         group: [32, 1, 1],
     };
