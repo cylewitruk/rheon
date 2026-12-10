@@ -254,6 +254,39 @@ skill](../../.agents/skills/bench-protocol/SKILL.md) says, alternating, four pai
 rounds) and the long prompt. The program adds nothing if each difference's 95% interval lies within ±1%; otherwise the result is
 reported as it is, inconclusive or not.
 
+## Steps 1 and 2, built
+
+**The freeze.** Greedy picks and their top four log probabilities, from a ten-token prompt, of the ready-made engines on made-up
+folders on Metal: Qwen4 with experts (every expert held, then room for twelve that land, guessing ahead) and GLM-5 (every expert,
+then room for four). Each family's budgets gave the same bytes, so one recording a family holds every budget. Ranks are held to
+one rank in one process on the CPU (below); the jaccl link needs two hosts, which step 4 runs. The reference prompts as `.tok`
+move to step 5: they are the sets' inputs, read for private details there.
+
+**The builder,** as above, but:
+
+- `LoadRouted`'s model is over the builder's store, not any store; its prepared folder is the family's own type. Each family loads
+  on the CPU and Metal through an impl for each, as the families' models name their states only for a backend.
+- `routing` and `serving` take a connector, which makes the link once the backend is prepared, of the link's settings. The
+  builder's links are `Requesting` and `ServingLink`: jaccl's lands replies where the GPU reads them, `rheon-transport-inproc`'s
+  copies them. The routing rank links before it reads its folder, so that a folder that fails lets the other rank go.
+- Qwen4's weights' format is made once known: from its own folder, or from the other rank's descriptions when its folder of experts
+  holds none, so a quantization that the descriptions make moot isn't checked. Qwen4 without experts has its own settings root and
+  preset, with no store.
+- A folder of experts given to a family that reads none is refused. The ranks of Qwen4 that route or serve guess as `guesses`
+  says, as the one alone did; its tuning guesses nothing, so its ranks run as before.
+- The CPU says which products it reads (`Reads`): activations it computes in, and rounded weights only where scales and
+  activations are `bf16`, as its products check, so the builder checks the same on every backend.
+- The end-id checks come with text (step 3), and `tagged` with detection (step 4).
+
+**Shown:** through the builder, the recorded bytes on Metal, for both families at every budget. On the CPU: made-up Llama and
+Qwen4 folders give their engines made by hand; two Qwen4 ranks in one process give one rank's, with even and uneven budgets, and
+with the routing rank's disks lacking layer 0's first four experts, which the other runs; the serving rank stops once the routing
+rank does; two ranks guessing ahead give one rank's too. A Qwen4 without experts gives its engine made by hand. Ranks whose models
+differ (a norm's epsilon) both fail, naming the settings; ranks whose model settings differ (the experts' bits), or whose inferred
+activations differ (one rank's embedding in `f32`), both fail at the hello, before descriptions are taken. A routing rank whose
+folder fails lets the other go, and one whose folder of experts holds none takes their storage from the other's descriptions. Settings: a host's file, a typo named, a wrong type and a
+retired key refused. Each missing step, `routing` on a dense family and `build` after `serving` fail to compile, naming why.
+
 ## Not in this plan
 
 - A dynamic adapter (`rheon-dyn`) and Python bindings: the program's `match` is the only runtime choice.

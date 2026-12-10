@@ -61,7 +61,7 @@ mod macos {
         metal::{Backend, Buffer, Queue},
         moe::{ExpertRows, MoeExperts, Swiglu},
         quant_mlx::{Affine, palette},
-        ready::glm5_flash::Experts,
+        ready::glm5::Experts,
         safetensors::Checkpoint,
     };
     use rheon_bench::{protocol::Device, stats};

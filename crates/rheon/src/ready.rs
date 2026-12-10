@@ -1,17 +1,25 @@
 //! Ready-made engines: the parts of rheon put together in the order they need, for any architecture, backend, store and link.
 //!
 //! [`routing`] is the rank that runs the conversation: it splits the experts with [`ExpertParallel`] over links to the other ranks
-//! and tells them the placement. [`serving`] is a rank that runs experts for it. `glm5_flash` is the first target.
+//! and tells them the placement. [`serving`] is a rank that runs experts for it. The builder (`builder`) puts them together for a
+//! family (`family`) from its folder.
 
-#[cfg(all(feature = "ready-glm5", target_os = "macos"))]
-pub mod glm5_flash;
-#[cfg(all(
-    any(feature = "ready-glm5", feature = "ready-qwen4"),
-    target_os = "macos"
-))]
-mod metal;
-#[cfg(all(feature = "ready-qwen4", target_os = "macos"))]
+#[cfg(all(feature = "builder", unix))]
+pub mod builder;
+#[cfg(all(feature = "builder", unix))]
+pub mod family;
+#[cfg(all(feature = "builder", unix, feature = "glm5", feature = "quant-mlx"))]
+pub mod glm5;
+#[cfg(all(feature = "builder", unix, feature = "llama"))]
+pub mod llama;
+#[cfg(all(feature = "builder", feature = "metal", target_os = "macos"))]
+pub mod metal;
+#[cfg(all(feature = "builder", unix))]
+pub mod parts;
+#[cfg(all(feature = "builder", unix, feature = "qwen4", feature = "quant-mlx"))]
 pub mod qwen4;
+#[cfg(all(feature = "builder", unix))]
+pub mod sections;
 
 use std::{
     collections::BTreeMap,

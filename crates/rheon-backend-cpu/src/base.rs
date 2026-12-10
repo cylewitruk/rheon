@@ -9,8 +9,8 @@ use rheon_core::{
 };
 use rheon_layers_base::{
     Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, DecideTokens,
-    Elementwise, Embedding, ExactLinear, Linear, NormParams, Outcome, RmsNorm, RmsNormOnce,
-    RoundBlocks, RowBlockMax, Unary, check_row_block_max,
+    Elementwise, Embedding, ExactLinear, Linear, NormParams, Outcome, Reads, RmsNorm, RmsNormOnce,
+    RoundBlocks, RowBlockMax, Unary, Usage, check_row_block_max,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -609,6 +609,16 @@ pub trait Stored: Layout {
     fn loader(&self) -> Loader;
     /// Whether its matrices have rounded products with `bf16` activations; `None` if they aren't quantized.
     fn rounds(&self) -> Option<bool>;
+    /// Fails unless its values are of a type this backend reads.
+    fn values(&self) -> Result<()>;
+}
+
+/// Fails unless `dtype`, of a matrix's `what`, is a float type this backend reads.
+fn floats(dtype: DType, what: &'static str) -> Result<()> {
+    match dtype {
+        DType::F32 | DType::F16 | DType::BF16 => Ok(()),
+        _ => Err(Error::Unsupported(what)),
+    }
 }
 
 /// A layout of matrices, held by a queued command.
@@ -634,6 +644,22 @@ impl Loader {
             #[cfg(feature = "quant-fp")]
             Self::Blocks(layout) => layout.matrix(shape, parts),
         }
+    }
+}
+
+/// Its products read every layout it stores whose values it reads, as their activations' type and the matrix's rounding allow.
+impl<L: Stored> Reads<L> for Backend {
+    fn reads(&self, usage: Usage, layout: &L) -> Result<()> {
+        layout.values()?;
+        check_rounded(
+            Element::new(usage.dtype)?,
+            usage.arithmetic,
+            layout.rounds(),
+        )
+    }
+
+    fn key(&self) -> u32 {
+        0
     }
 }
 
@@ -670,6 +696,14 @@ impl Stored for DenseLayout {
     fn rounds(&self) -> Option<bool> {
         None
     }
+
+    /// Plain values in a float type; escaped ones decode to `bf16`.
+    fn values(&self) -> Result<()> {
+        match self {
+            Self::Plain(dtype) => floats(*dtype, "plain weights other than f32, f16 and bf16"),
+            Self::Escaped { .. } => Ok(()),
+        }
+    }
 }
 
 #[cfg(feature = "quant-mlx")]
@@ -704,6 +738,15 @@ impl Stored for AffineLayout {
             }
         }
     }
+
+    fn values(&self) -> Result<()> {
+        match self {
+            Self::Dense(layout) => layout.values(),
+            Self::Quantized { scales, .. } | Self::Paletted { scales, .. } => {
+                floats(*scales, "scales other than f32, f16 and bf16")
+            }
+        }
+    }
 }
 
 #[cfg(feature = "quant-fp")]
@@ -719,6 +762,17 @@ impl Stored for BlockLayout {
     /// Products with quantized matrices use their decoded values alone.
     fn rounds(&self) -> Option<bool> {
         self.quantized().then_some(false)
+    }
+
+    /// Escaped matrices aren't a block layout's.
+    fn values(&self) -> Result<()> {
+        match self {
+            Self::Dense(DenseLayout::Escaped { .. }) => {
+                Err(Error::Unsupported("escaped matrices in a block layout"))
+            }
+            Self::Dense(layout) => layout.values(),
+            _ => Ok(()),
+        }
     }
 }
 

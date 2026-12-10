@@ -1748,6 +1748,7 @@ dependencies = [
 name = "rheon"
 version = "0.1.0"
 dependencies = [
+ "objc2-metal",
  "rheon-arch-glm5",
  "rheon-arch-llama",
  "rheon-arch-qwen4",
@@ -1776,6 +1777,7 @@ dependencies = [
  "rheon-states",
  "rheon-tokens",
  "rheon-transport",
+ "rheon-transport-inproc",
  "rheon-transport-jaccl",
  "rheon-weights-safetensors",
  "serde",

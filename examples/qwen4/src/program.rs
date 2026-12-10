@@ -8,11 +8,14 @@ use rheon::{
     chat::{Choosing, Defaults},
     experts_ssd::RowReads,
     experts_store::Recording,
+    family::{Family as _, Folder},
     lower::Lower,
+    metal,
     plan::{Pass, Takes},
     ready::{
         self,
-        qwen4::{self, Folder},
+        metal::connect,
+        qwen4::{self, Qwen4},
     },
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
@@ -91,14 +94,14 @@ impl Args {
 
 pub fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::read()?;
-    let mut layers = qwen4::layers();
+    let mut layers = Qwen4::layers();
     if let Some(file) = &args.settings {
         layers = layers.file(file);
     }
     for change in &args.changes {
         layers = layers.change(change)?;
     }
-    let read = qwen4::settings(layers)?;
+    let read = Qwen4::settings(layers)?;
     let settings = read.settings;
     println!(
         "{}",
@@ -111,9 +114,14 @@ pub fn main() -> Result<(), Box<dyn Error>> {
         .map(|dir| unsafe { Checkpoint::map(dir) })
         .transpose()?;
     let folder = Folder {
-        dir: &args.model,
-        tensors: &checkpoint,
         experts: args.experts.as_deref().zip(experts.as_ref()),
+        ..Folder::new(&args.model, &checkpoint)
+    };
+    let builder = || -> rheon::Result<_> {
+        Ok(rheon::Engine::builder()
+            .with_backend(metal::Backend::new()?)
+            .with_model::<Qwen4, _>(Folder { ..folder })
+            .with_settings(settings.clone()))
     };
     let chooser = match args.sample {
         Some((seed, top_k)) => Defaults::from_folder(&args.model)?.resolve(
@@ -139,7 +147,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
     match args.role.as_str() {
         "migrate" | "verify" => migrating(&args, &folder, &settings)?,
         "alone" => {
-            let mut single = qwen4::alone(&folder, &settings)?;
+            let mut single = builder()?.build()?;
             mark("alone");
             let recording = single.recording();
             let warm = (args.warm, recording);
@@ -150,10 +158,10 @@ pub fn main() -> Result<(), Box<dyn Error>> {
                     "layers_asked_ready_late": single.marks().layers(), "guessed_new": single.guessed(), "accuracy": single.accuracy(),
                     "tables": tables(single.table_reads()), "room": single.room()})
             );
-            single.finish()?;
+            single.finish(Ok(()))?;
         }
         "lead" => {
-            let mut lead = qwen4::lead(&folder, &settings, |linking| linking.connect(true))?;
+            let mut lead = builder()?.routing(connect(true)).build()?;
             mark("lead");
             let recording = lead.recording();
             let warm = (args.warm, recording);
@@ -173,15 +181,17 @@ pub fn main() -> Result<(), Box<dyn Error>> {
             );
         }
         "helper" => {
-            let served = qwen4::helper(&folder, &settings, |linking| {
-                let link = linking.connect(false);
-                mark("connected");
-                link
-            })?;
+            let served = builder()?
+                .serving(|backend: &_, link: &_| {
+                    let link = connect(false)(backend, link);
+                    mark("connected");
+                    link
+                })
+                .serve_experts()?;
             println!(
                 "{}",
                 json!({"served": served.answered, "marks_count_us": served.marks, "layers_asked_ready_late": served.layers,
-                    "read_bytes": served.read, "reads": served.reads, "requests_in_place": served.in_place, "room": served.room})
+                    "guessed_new": served.guessed, "read_bytes": served.read, "reads": served.reads, "requests_in_place": served.in_place, "room": served.room})
             );
         }
         other => return Err(format!("a role {other:?}").into()),

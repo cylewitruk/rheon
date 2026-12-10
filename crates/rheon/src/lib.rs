@@ -22,10 +22,13 @@
 //! | `residual` | [`residual`] | `rheon-layers-residual` |
 //! | `settings` | [`settings`] | `rheon-settings` |
 //! | `safetensors` | [`safetensors`] | `rheon-weights-safetensors` |
-//! | `ready` | [`ready`] | Ready-made engines, over `rheon-sched-single`, `rheon-parallel-expert` and `rheon-predict` |
-//! | `migrate` | `migrate` (Unix) | Migrations of a model's folder to contiguous copies, with any backend: their settings and verify |
-//! | `ready-glm5` | `ready::glm5_flash` (macOS) | The first target: GLM-5.3-Flash on Metal, alone or on two hosts |
+//! | `ready` | [`ready`] | Ready-made engines, over `rheon-sched-single` and `rheon-parallel-expert` |
+//! | `builder` | `Engine`, `ready::{builder, family}` (Unix) | The builder, and each enabled family's adapter (`ready::{glm5, llama, qwen4}`) |
+//! | `builder` and `metal` | `ready::metal` (macOS) | The builder on Metal; with `ready-metal`, the link between hosts over Thunderbolt |
+//! | `ready-glm5` | `ready::glm5` (macOS) | The first target: GLM-5.3-Flash on Metal, alone or on two hosts |
 //! | `ready-qwen4` | `ready::qwen4` (macOS) | Qwen4 on Metal, its experts and n-gram tables read from disk, alone or on two hosts |
+//! | `inproc` | [`transport_inproc`] | Links between ranks in one process |
+//! | `migrate` | `migrate` (Unix) | Migrations of a model's folder to contiguous copies, with any backend: their settings and verify |
 //! | `states` | [`states`] | `rheon-states` |
 //! | `ssm` | [`ssm`] | `rheon-layers-ssm` |
 //!
@@ -39,6 +42,10 @@ pub use rheon_core::*;
 pub mod migrate;
 #[cfg(feature = "ready")]
 pub mod ready;
+#[cfg(all(feature = "builder", unix))]
+pub use ready::builder::Engine;
+#[cfg(all(feature = "builder", unix))]
+pub use ready::family;
 #[cfg(feature = "chat")]
 pub use rheon_chat as chat;
 #[cfg(any(feature = "chat", feature = "ready"))]
@@ -47,6 +54,8 @@ pub use rheon_sample as sample;
 pub use rheon_sched_single as sched_single;
 #[cfg(feature = "chat")]
 pub use rheon_tokens as tokens;
+#[cfg(feature = "inproc")]
+pub use rheon_transport_inproc as transport_inproc;
 #[cfg(feature = "ready-metal")]
 pub use rheon_transport_jaccl as transport_jaccl;
 #[cfg(feature = "safetensors")]

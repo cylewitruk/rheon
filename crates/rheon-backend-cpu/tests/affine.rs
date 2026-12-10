@@ -1168,3 +1168,46 @@ fn a_products_input_gradient_uses_the_weights_its_forward_used() {
         }
     }
 }
+
+/// What a product may read is what it does read: rounded weights only where scales and activations are `bf16`, and activations of
+/// the types the CPU computes in.
+#[test]
+fn reads_say_what_products_take() {
+    use rheon_core::DenseLayout;
+    use rheon_layers_base::{Operation, Reads as _, Usage};
+    use rheon_quant_mlx::{AffineLayout, AffineParams};
+
+    let backend = Backend::new();
+    let quantized = |scales| AffineLayout::Quantized {
+        params: AffineParams::new(4, 32).unwrap(),
+        scales,
+    };
+    let usage = |dtype, arithmetic| Usage::new(Operation::Gathered, dtype, arithmetic);
+    let (rounded, stored) = (WeightArithmetic::Rounded, WeightArithmetic::Stored);
+    backend
+        .reads(usage(DType::BF16, rounded), &quantized(DType::BF16))
+        .unwrap();
+    backend
+        .reads(usage(DType::F32, stored), &quantized(DType::BF16))
+        .unwrap();
+    assert!(
+        backend
+            .reads(usage(DType::F32, rounded), &quantized(DType::BF16))
+            .is_err()
+    );
+    assert!(
+        backend
+            .reads(usage(DType::BF16, rounded), &quantized(DType::F32))
+            .is_err()
+    );
+    let plain = AffineLayout::Dense(DenseLayout::Plain(DType::BF16));
+    backend.reads(usage(DType::F32, rounded), &plain).unwrap();
+    assert!(backend.reads(usage(DType::F16, stored), &plain).is_err());
+    let bytes = AffineLayout::Dense(DenseLayout::Plain(DType::U8));
+    assert!(backend.reads(usage(DType::BF16, stored), &bytes).is_err());
+    assert!(
+        backend
+            .reads(usage(DType::BF16, stored), &quantized(DType::U8))
+            .is_err()
+    );
+}
