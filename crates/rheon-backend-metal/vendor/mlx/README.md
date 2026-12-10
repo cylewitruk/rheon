@@ -7,6 +7,9 @@ Headers from [MLX](https://github.com/ml-explore/mlx) 0.32.4, commit `36969c0943
 To update, copy the same files from another release, update the version, commit and checksums here, and run the byte
 fixtures again.
 
+`fp_quantized.h`, `fp4.h` and `fp8.h` come from an installed 0.32.4 wheel, whose other headers match the checksums here. Their
+products of small floats add otherwise than the format, so rheon only times them beside its own (`Form::Mlx`), a diagnostic.
+
 rheon applies small patches when it loads these headers (`PATCHES` in `src/kernels.rs`), where the code isn't defined. None
 changes an answer. In `quantized.h`:
 

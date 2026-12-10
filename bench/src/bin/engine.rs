@@ -3,7 +3,9 @@
 //! use it again.
 //!
 //! Of single parts: `engine mix` and `engine scan`, each with any of `times` for the device's times, `apart` for each launch's,
-//! `awake` to keep the GPU awake and `kept` to use freed memory again; `engine reads <bytes> <threads>`.
+//! `awake` to keep the GPU awake and `kept` to use freed memory again; `engine fp <form>`, a product with a matrix of small floats
+//! in form `packed` or `mlx`, with the same flags, and
+//! for groups that take turns `grouped` (one call, the default) or `copied` (each group's rows copied out and back); `engine reads <bytes> <threads>`.
 
 use std::{
     env,
@@ -12,7 +14,7 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
-use bench_experts::{Flags, RheonMix, RheonScan};
+use bench_experts::{Flags, Grouping, RheonFp, RheonMix, RheonScan};
 use bench_experts::{RheonExperts, RheonRows};
 use rheon_bench::{Error, Result, serve};
 use rheon_core::Set;
@@ -61,6 +63,30 @@ fn run(which: Option<&str>, keeps: Option<&str>, more: Option<&str>, flags: &[&s
             } else {
                 serve(&mut RheonScan::new("rheon-scan", flags)?, input, output)
             }
+        }
+        #[cfg(target_os = "macos")]
+        Some("fp") => {
+            let form = match keeps {
+                Some("packed") => rheon_backend_metal::Form::Packed,
+                Some("mlx") => rheon_backend_metal::Form::Mlx,
+                other => {
+                    return Err(Error::new(format!("no form {other:?}: packed or mlx")));
+                }
+            };
+            let grouping = if flags.contains(&"copied") {
+                Grouping::Copied
+            } else {
+                Grouping::Grouped
+            };
+            let flags: Vec<&str> = (flags.iter().copied())
+                .filter(|word| !matches!(*word, "grouped" | "copied"))
+                .collect();
+            let flags = Flags::new(&flags)?;
+            serve(
+                &mut RheonFp::new("rheon-fp", form, grouping, flags)?,
+                input,
+                output,
+            )
         }
         Some("reads") => {
             let number = |arg: Option<&str>| {

@@ -79,10 +79,12 @@ dependencies = [
  "rheon-experts",
  "rheon-experts-ssd",
  "rheon-layers-attn",
+ "rheon-layers-base",
  "rheon-layers-ffn",
  "rheon-layers-moe",
  "rheon-layers-residual",
  "rheon-mixers",
+ "rheon-quant-fp",
  "rheon-quant-mlx",
  "rheon-weights-safetensors",
  "serde",
@@ -619,6 +621,7 @@ dependencies = [
  "rheon-layers-moe",
  "rheon-layers-residual",
  "rheon-layers-ssm",
+ "rheon-quant-fp",
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
@@ -752,6 +755,15 @@ dependencies = [
  "half",
  "rheon-core",
  "rheon-layers-moe",
+]
+
+[[package]]
+name = "rheon-quant-fp"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "rheon-core",
+ "serde",
 ]
 
 [[package]]

@@ -12,7 +12,7 @@ use rheon_core::{
     BlockEncoding, DType, Dense, DenseMatrix, Error, HostMatrix as _, Minifloat, QuantFormat as _,
     ScaleRule, TensorDesc, TensorSource as _, TensorView, WeightArithmetic,
 };
-use rheon_layers_base::{Linear, Loader, RoundBlocks as _};
+use rheon_layers_base::{GroupedLinear, Linear, Loader, RoundBlocks as _};
 use rheon_quant_fp::BlockFloat;
 use rheon_weights_safetensors::Safetensors;
 
@@ -451,4 +451,62 @@ fn reads_refuse_plain_weights_that_arent_floats() {
         inputs: None,
     };
     backend.reads(usage, &fp8).unwrap();
+}
+
+/// Groups that take turns, `[rows, groups, inputs]`: each group's rows the bytes of its own matrix's product.
+#[test]
+fn grouped_products_are_each_groups_own() {
+    let (groups, outputs, cols, rows) = (3, 5, 64, 4);
+    let inputs = new(
+        Minifloat::E4M3,
+        32,
+        Minifloat::E8M0,
+        1e-4,
+        ScaleRule::PowerUp,
+    );
+    let format = BlockFloat {
+        block: [32, 32],
+        inputs: Some(inputs),
+    };
+    let matrices: Vec<Matrix> = (0..groups)
+        .map(|group| {
+            let weight: Vec<u8> = (0..outputs * cols)
+                .map(|i| u8::try_from((i * 37 + group * 61) % 256).unwrap())
+                .map(|c| if c & 0x7f == 0x7f { c ^ 1 } else { c })
+                .collect();
+            let source = Raw(vec![
+                ("m.weight", "F8_E4M3", vec![outputs, cols], weight),
+                ("m.scale", "F8_E8M0", vec![1, 2], vec![124, 126]),
+            ]);
+            let tensors = format.matrix(&source, "m").unwrap();
+            Linear::<BlockFloat>::matrix(&Backend::new(), &tensors).unwrap()
+        })
+        .collect();
+    let x = common::values(DType::BF16, rows * groups * cols, 3);
+    let xs = buffer(DType::BF16, &x);
+    let mut out = empty(&TensorDesc::new(DType::BF16, [rows, groups * outputs]));
+    run(|backend, batch| {
+        GroupedLinear::<BlockFloat>::matmul_grouped(
+            backend,
+            batch,
+            DType::BF16,
+            WeightArithmetic::Stored,
+            &matrices,
+            &xs,
+            &mut out,
+        )
+    });
+    let got = read(DType::BF16, &out);
+    for (group, matrix) in matrices.iter().enumerate() {
+        let own: Vec<f32> = (x.chunks_exact(cols).skip(group).step_by(groups))
+            .flatten()
+            .copied()
+            .collect();
+        let want = product(matrix, DType::BF16, false, &own);
+        let got: Vec<f32> = (got.chunks_exact(outputs).skip(group).step_by(groups))
+            .flatten()
+            .copied()
+            .collect();
+        assert_eq!(bits(&got), bits(&want), "group {group}");
+    }
 }

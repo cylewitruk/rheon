@@ -39,6 +39,9 @@ const HEADERS: &[(&str, &str)] = headers![
     "bf16_math.h",
     "complex.h",
     "defines.h",
+    "fp4.h",
+    "fp8.h",
+    "fp_quantized.h",
     "gemv.h",
     "logging.h",
     "quantized.h",
@@ -85,6 +88,34 @@ const PATCHES: &[Patch] = &[
 }
 
 // Affine analog of fp_qmv_wide.",
+    },
+    // `fp_qmv_impl` moves the last tile back over outputs that another SIMD group writes too.
+    Patch {
+        path: "fp_quantized.h",
+        old: "      if (simd_lid == 0) {
+        if constexpr (has_global_scale) {
+          y[row] = static_cast<T>(result[row] * inv_scale_enc);
+        } else {
+          y[row] = static_cast<T>(result[row]);
+        }
+      }
+    }
+  }
+}
+
+// Quantized matrix-vector for a small batch",
+        new: "      if (simd_lid == 0 && used_out_row + row >= out_row) {
+        if constexpr (has_global_scale) {
+          y[row] = static_cast<T>(result[row] * inv_scale_enc);
+        } else {
+          y[row] = static_cast<T>(result[row]);
+        }
+      }
+    }
+  }
+}
+
+// Quantized matrix-vector for a small batch",
     },
     // `qvm_impl` reads the weights of lanes without an input.
     Patch {
@@ -513,6 +544,15 @@ pub enum Family {
     Awake,
     /// rheon's choices of picks.
     Choose,
+    /// rheon's rows in blocks of small floats.
+    #[cfg_attr(not(feature = "base"), allow(dead_code))]
+    Blocks,
+    /// rheon's products with matrices of small floats in blocks.
+    #[cfg_attr(not(feature = "quant-fp"), allow(dead_code))]
+    Fp,
+    /// MLX's products with matrices of small floats in blocks, which add otherwise than the format: a diagnostic.
+    #[cfg_attr(not(feature = "quant-fp"), allow(dead_code))]
+    FpMlx,
     /// rheon's recurrences.
     #[cfg_attr(not(feature = "ssm"), allow(dead_code))]
     Ssm,
@@ -532,6 +572,8 @@ impl Family {
             | Self::Residual
             | Self::Awake
             | Self::Choose
+            | Self::Blocks
+            | Self::Fp
             | Self::Fused
             | Self::Palette
             | Self::Ssm => &[],
@@ -546,6 +588,12 @@ impl Family {
                 "steel/gemm/gemm.h",
                 "quantized_utils.h",
                 "quantized.h",
+            ],
+            Self::FpMlx => &[
+                "utils.h",
+                "steel/gemm/gemm.h",
+                "quantized_utils.h",
+                "fp_quantized.h",
             ],
             Self::SplitSum => &[
                 "utils.h",
@@ -577,6 +625,12 @@ impl Family {
             Self::Residual => own!("residual"),
             Self::Awake => own!("awake"),
             Self::Choose => own!("choose"),
+            Self::Blocks => own!("blocks"),
+            Self::Fp => concat!(
+                include_str!("../kernels/prelude.metal"),
+                include_str!("../kernels/blocks.metal"),
+                include_str!("../kernels/fp.metal")
+            ),
             Self::Fused => concat!(
                 include_str!("../kernels/prelude.metal"),
                 include_str!("../kernels/palette.metal"),
@@ -590,6 +644,7 @@ impl Family {
             // After gemv.h, whose helpers it uses, and without the prelude, whose types MLX's headers define too.
             Self::Rows => include_str!("../kernels/rows.metal"),
             Self::Quantized
+            | Self::FpMlx
             | Self::SplitSum
             | Self::Vector
             | Self::Exchanged
@@ -602,6 +657,7 @@ impl Family {
     const fn needs_simd(self) -> bool {
         match self {
             Self::Quantized
+            | Self::FpMlx
             | Self::Picked
             | Self::Fused
             | Self::SplitSum
@@ -617,6 +673,8 @@ impl Family {
             | Self::Residual
             | Self::Elementwise
             | Self::Choose
+            | Self::Blocks
+            | Self::Fp
             | Self::Ssm => true,
             Self::Ffn | Self::Awake | Self::Palette => false,
         }
@@ -747,6 +805,9 @@ pub struct Kernels {
     /// Whether kernels can read by address, as the device says once.
     addresses: bool,
     compiled: Mutex<HashMap<Kernel, Pipeline>>,
+    /// Whether the SIMD groups' matrices compute as tiles of small floats take them to, once it's asked.
+    #[cfg(feature = "quant-fp")]
+    tiles: Mutex<Option<bool>>,
     /// A template that fails.
     #[cfg(test)]
     broken: Mutex<Option<&'static str>>,
@@ -759,9 +820,24 @@ impl Kernels {
             addresses: device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2,
             device,
             compiled: Mutex::default(),
+            #[cfg(feature = "quant-fp")]
+            tiles: Mutex::default(),
             #[cfg(test)]
             broken: Mutex::default(),
         }
+    }
+
+    /// Whether the SIMD groups' matrices compute as tiles of small floats take them to: `qualify`'s answer, asked once, others
+    /// waiting.
+    #[cfg(feature = "quant-fp")]
+    pub fn tiles(&self, qualify: impl FnOnce() -> Result<bool>) -> Result<bool> {
+        let mut tiles = self.tiles.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(tiles) = *tiles {
+            return Ok(tiles);
+        }
+        let qualified = qualify()?;
+        *tiles = Some(qualified);
+        Ok(qualified)
     }
 
     /// The names of the kernels compiled so far.

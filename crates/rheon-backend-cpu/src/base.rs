@@ -9,8 +9,9 @@ use rheon_core::{
 };
 use rheon_layers_base::{
     Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, DecideTokens,
-    Elementwise, Embedding, ExactLinear, Linear, NormParams, Outcome, Reads, RmsNorm, RmsNormOnce,
-    RoundBlocks, RowBlockMax, Unary, Usage, check_row_block_max,
+    Elementwise, Embedding, ExactLinear, GroupedLinear, Linear, NormParams, Outcome, Reads,
+    RmsNorm, RmsNormOnce, RoundBlocks, RowBlockMax, Unary, Usage, check_pack_blocks,
+    check_round_blocks, check_row_block_max,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -310,6 +311,14 @@ pub enum Op {
         x: Buffer,
         out: Buffer,
     },
+    /// Products of groups that take turns, a matrix a group.
+    Grouped {
+        t: Element,
+        arithmetic: WeightArithmetic,
+        matrices: Vec<Matrix>,
+        x: Buffer,
+        out: Buffer,
+    },
     /// A product with an `f32` addend added to its sums before they are rounded.
     Plus {
         t: Element,
@@ -423,6 +432,20 @@ impl Op {
                             matrix.product(t, arithmetic, x)
                         }
                     })
+                    .collect();
+                t.write(&out, &values)
+            }
+            Self::Grouped {
+                t,
+                arithmetic,
+                matrices,
+                x,
+                out,
+            } => {
+                let width = matrices.first().map_or(1, |matrix| matrix.cols);
+                let values: Vec<f32> = (t.read(&x).chunks_exact(width))
+                    .zip(matrices.iter().cycle())
+                    .flat_map(|(x, matrix)| matrix.product(t, arithmetic, x))
                     .collect();
                 t.write(&out, &values)
             }
@@ -841,6 +864,21 @@ macro_rules! matrix_families {
         }
 
         $(#[$cfg])*
+        impl GroupedLinear<$format> for Backend {
+            fn matmul_grouped(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                arithmetic: WeightArithmetic,
+                matrices: &[Matrix],
+                x: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                grouped(batch, dtype, arithmetic, matrices, x, out)
+            }
+        }
+
+        $(#[$cfg])*
         impl BiasedLinear<$format> for Backend {
             fn matmul_biased(
                 &self,
@@ -960,6 +998,40 @@ fn product(
         arithmetic,
         transposed,
         matrix: matrix.clone(),
+        x: x.alias(),
+        out: out.alias(),
+    }));
+    Ok(())
+}
+
+fn grouped(
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    matrices: &[Matrix],
+    x: &Buffer,
+    out: &Buffer,
+) -> Result<()> {
+    let t = Element::new(dtype)?;
+    let Some(first) = matrices.first() else {
+        return Err(Error::Shape("grouped products of no groups".into()));
+    };
+    if matrices
+        .iter()
+        .any(|m| [m.rows, m.cols] != [first.rows, first.cols])
+    {
+        return Err(Error::Shape("groups' matrices of unlike shapes".into()));
+    }
+    let groups = matrices.len();
+    let rows = t.rows(x, first.cols * groups)?;
+    TensorDesc::new(dtype, [rows, groups * first.rows]).check_bytes(out.byte_len())?;
+    for matrix in matrices {
+        matrix.check_arithmetic(t, arithmetic)?;
+    }
+    batch.run(Command::Base(Op::Grouped {
+        t,
+        arithmetic,
+        matrices: matrices.to_vec(),
         x: x.alias(),
         out: out.alias(),
     }));
@@ -1489,8 +1561,7 @@ impl RoundBlocks for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(dtype)?;
-        same_size(t, &[x, out])?;
-        encoding.packed(x.byte_len() / dtype.size_bytes())?;
+        check_round_blocks::<Self>(dtype, encoding, x, out)?;
         batch.run(Command::Base(Op::RoundBlocks {
             t,
             encoding: *encoding,
@@ -1510,15 +1581,7 @@ impl RoundBlocks for Backend {
         scales: &mut Buffer,
     ) -> Result<()> {
         let t = Element::new(dtype)?;
-        let count = TensorDesc::count_rows(dtype, 1, x.byte_len())?;
-        let packed = encoding.packed(count)?;
-        if packed != (values.byte_len(), scales.byte_len()) {
-            return Err(Error::Shape(format!(
-                "{count} values packed in {packed:?} bytes, not {} and {}",
-                values.byte_len(),
-                scales.byte_len()
-            )));
-        }
+        check_pack_blocks::<Self>(dtype, encoding, x, values, scales)?;
         batch.run(Command::Base(Op::PackBlocks {
             t,
             encoding: *encoding,

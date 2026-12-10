@@ -28,6 +28,8 @@ mod awake;
 #[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod barrier;
 #[cfg(feature = "base")]
+mod blocks;
+#[cfg(feature = "base")]
 mod choose;
 #[cfg(feature = "ssm")]
 mod conv;
@@ -41,6 +43,8 @@ mod embed;
 mod escaped;
 #[cfg(feature = "ffn")]
 mod ffn;
+#[cfg(feature = "quant-fp")]
+mod fp;
 #[cfg(feature = "residual")]
 mod gated;
 #[cfg(feature = "ssm")]
@@ -94,6 +98,8 @@ use rheon_queue::{access, freed::Freed};
 pub use awake::Awake;
 #[cfg(feature = "base")]
 pub use base::{Format, Matrix, Stored};
+#[cfg(feature = "quant-fp")]
+pub use fp::{Form, product_in, tiles};
 pub use queue::{Queue, Ran, host_time};
 pub use rheon_core::host::{Completion, Signal};
 
@@ -163,6 +169,11 @@ impl Backend {
     pub const fn with_escaped_decoded_from(mut self, rows: Option<usize>) -> Self {
         self.decode_from = rows;
         self
+    }
+
+    /// Whether its GPU reads by address, which listed products (experts', groups that take turns) need.
+    pub fn reads_addresses(&self) -> bool {
+        self.kernels.read_addresses()
     }
 
     /// The same backend, as on a device that reads nothing by address.

@@ -15,6 +15,7 @@ moe = ["ffn", "dep:rheon-layers-moe"]
 residual = ["base", "dep:rheon-layers-residual"]
 ssm = ["base", "dep:rheon-layers-ssm"]
 quant-mlx = ["base", "dep:rheon-quant-mlx"]
+quant-fp = ["base", "dep:rheon-quant-fp"]
 # A diagnostic: one matrix of experts' records alone, as experts' products launch it, for tools that compare encodings. Engines
 # don't need it.
 matrix-products = ["moe"]
@@ -23,6 +24,7 @@ matrix-products = ["moe"]
 rheon-core.workspace = true
 rheon-queue.workspace = true
 rheon-layers-attn = { workspace = true, optional = true }
+rheon-quant-fp = { workspace = true, optional = true }
 rheon-layers-base = { workspace = true, optional = true }
 rheon-layers-embed = { workspace = true, optional = true }
 rheon-layers-ffn = { workspace = true, optional = true }
@@ -62,14 +64,27 @@ half.workspace = true
 rheon-arch-glm5.workspace = true
 rheon-arch-qwen35.workspace = true
 rheon-arch-qwen4.workspace = true
-rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "moe", "quant-mlx", "residual", "ssm"] }
+rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "moe", "quant-fp", "quant-mlx", "residual", "ssm"] }
 rheon-experts.workspace = true
 rheon-mixers.workspace = true
+rheon-quant-fp.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rheon-experts-ssd.workspace = true
+
+[[test]]
+name = "fp"
+required-features = ["quant-fp"]
+
+[[test]]
+name = "blocks"
+required-features = ["base"]
+
+[[test]]
+name = "experts_fp"
+required-features = ["moe", "quant-fp"]
 
 [[test]]
 name = "base"
