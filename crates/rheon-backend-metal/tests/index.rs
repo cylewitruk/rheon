@@ -8,10 +8,35 @@ use rheon_backend_metal::Backend;
 use rheon_core::{
     Backend as BackendTrait, CacheRows, Completion as _, DType, Queue as _, TensorDesc, TensorView,
 };
-use rheon_layers_attn::{PickBlocks, PooledIndex, PooledRows};
+use rheon_layers_attn::{
+    ExpandBlocks, PickBest, PickParams, PooledIndex, RectifiedScores, Span, UNPICKED,
+};
+use rheon_layers_base::{CopyRows, load};
+use rheon_mixers::{IndexedRows, pick_places};
 use rows::bytes;
 
+mod recorded;
 mod rows;
+
+/// Picks as runs of consecutive places, or of [`UNPICKED`], each its first word and length, in bytes.
+fn runs(values: &[u32]) -> Vec<u8> {
+    let mut runs: Vec<[u32; 2]> = Vec::new();
+    for &w in values {
+        match runs.last_mut() {
+            Some([UNPICKED, length]) if w == UNPICKED => *length += 1,
+            Some([first, length])
+                if *first != UNPICKED && first.checked_add(*length) == Some(w) =>
+            {
+                *length += 1;
+            }
+            _ => runs.push([w, 1]),
+        }
+    }
+    runs.iter()
+        .flatten()
+        .flat_map(|w| w.to_le_bytes())
+        .collect()
+}
 
 /// Values in eighths from -2 to 2, some of them repeating, so that blocks tie.
 fn values(count: usize, seed: usize) -> Vec<f32> {
@@ -41,7 +66,7 @@ struct Step {
     apart: bool,
 }
 
-const STEPS: [Step; 6] = [
+const STEPS: [Step; 8] = [
     Step {
         start: 0,
         rows: 3,
@@ -78,9 +103,22 @@ const STEPS: [Step; 6] = [
         cuts: &[700],
         apart: true,
     },
+    // Across the budget of 2,048 places in blocks of 4, then decoded rows.
+    Step {
+        start: 2040,
+        rows: 20,
+        cuts: &[],
+        apart: false,
+    },
+    Step {
+        start: 2060,
+        rows: 1,
+        cuts: &[300],
+        apart: false,
+    },
 ];
 
-fn picks<B: BackendTrait + PickBlocks>(
+fn picks<B: BackendTrait + RectifiedScores + PickBest + ExpandBlocks + CopyRows>(
     backend: &B,
     index: &PooledIndex,
     dtype: DType,
@@ -111,7 +149,7 @@ where
             }
         })
         .collect();
-    let sequences: Vec<PooledRows<'_, B>> = (steps.iter().zip(&keys))
+    let sequences: Vec<IndexedRows<'_, B>> = (steps.iter().zip(&keys))
         .map(|(s, buffers)| {
             let blocks = (s.start + s.rows) / index.block + 3;
             let mut edges: Vec<usize> = s.cuts.to_vec();
@@ -131,22 +169,20 @@ where
                     }
                 })
                 .collect();
-            PooledRows {
-                start: s.start,
-                rows: s.rows,
+            IndexedRows {
+                span: Span {
+                    start: s.start,
+                    rows: s.rows,
+                },
                 pooled,
             }
         })
         .collect();
-    let mut out = backend
-        .alloc(&TensorDesc::new(DType::U32, [rows, index.picks()]))
-        .unwrap();
     let queue = backend.new_queue().unwrap();
     let mut batch = queue.batch();
-    backend
-        .pick_blocks(&mut batch, dtype, index, &queries, &sequences, &mut out)
-        .unwrap();
+    let out = pick_places(backend, &mut batch, dtype, index, &queries, &sequences).unwrap();
     queue.commit(batch).wait_host().unwrap();
+    assert_eq!(rows, out.bytes().len() / 4 / index.picks().max(1));
     let bytes = out.bytes();
     bytes
         .as_chunks::<4>()
@@ -204,11 +240,27 @@ fn picks_equal_the_cpus() {
             block: 4,
             tail: true,
         },
+        // The checkpoint's, and the dense default.
+        PooledIndex {
+            heads: 4,
+            dim: 128,
+            topk: 2048,
+            block: 4,
+            tail: true,
+        },
+        PooledIndex {
+            heads: 16,
+            dim: 256,
+            topk: 2048,
+            block: 4,
+            tail: true,
+        },
     ];
-    for index in indexes {
+    for (at, index) in indexes.iter().enumerate() {
         for dtype in [DType::F32, DType::BF16] {
-            let got = picks(&metal, &index, dtype, &STEPS);
-            let want = picks(&cpu, &index, dtype, &STEPS);
+            let got = picks(&metal, index, dtype, &STEPS);
+            let want = picks(&cpu, index, dtype, &STEPS);
+            recorded::check(&format!("picks_{at}_{dtype:?}"), &runs(&want));
             let rows = got.chunks(index.picks()).zip(want.chunks(index.picks()));
             for (row, (got, want)) in rows.enumerate() {
                 assert_eq!(got, want, "{index:?}, {dtype:?}, row {row}");
@@ -219,7 +271,7 @@ fn picks_equal_the_cpus() {
 
 /// The picks of one row at `place` whose queries are all `query`, of blocks whose pooled keys are `key(block)` in their first channel
 /// and zero elsewhere: exact scores, ties as the keys tie.
-fn exact_picks<B: BackendTrait + PickBlocks>(
+fn exact_picks<B: BackendTrait + RectifiedScores + PickBest + ExpandBlocks + CopyRows>(
     backend: &B,
     index: &PooledIndex,
     place: usize,
@@ -240,23 +292,20 @@ where
         .map(|(b, d)| if d == 0 { key(b) } else { 0.0 })
         .collect();
     let keys = upload(backend, dtype, &[blocks, index.dim], &keys);
-    let sequences = [PooledRows {
-        start: place,
-        rows: 1,
+    let sequences = [IndexedRows {
+        span: Span {
+            start: place,
+            rows: 1,
+        },
         pooled: vec![CacheRows {
             buffer: &keys,
             start: 0,
             rows: blocks,
         }],
     }];
-    let mut out = backend
-        .alloc(&TensorDesc::new(DType::U32, [1, index.picks()]))
-        .unwrap();
     let queue = backend.new_queue().unwrap();
     let mut batch = queue.batch();
-    backend
-        .pick_blocks(&mut batch, dtype, index, &queries, &sequences, &mut out)
-        .unwrap();
+    let out = pick_places(backend, &mut batch, dtype, index, &queries, &sequences).unwrap();
     queue.commit(batch).wait_host().unwrap();
     out.bytes()
         .as_chunks::<4>()
@@ -302,6 +351,212 @@ fn ties_nan_and_zeros_are_ranked_as_the_cpu_ranks_them() {
     ] {
         let got = exact_picks(&metal, &index, place, key);
         let want = exact_picks(&cpu, &index, place, key);
+        let file = name.replace(", ", "_");
+        recorded::check(&format!("ranked_{file}"), &runs(&want));
         assert_eq!(got, want, "{name}");
     }
+}
+
+/// `backend`'s picks of `out_width` words a row, from `record`.
+fn words_of<B: BackendTrait>(
+    backend: &B,
+    rows: usize,
+    out_width: usize,
+    record: impl FnOnce(&mut B::Batch, &mut B::Buffer) -> rheon_core::Result<()>,
+) -> Vec<u32>
+where
+    B::Buffer: Readable,
+{
+    let mut out = backend
+        .alloc(&TensorDesc::new(DType::U32, [rows, out_width]))
+        .unwrap();
+    let queue = backend.new_queue().unwrap();
+    let mut batch = queue.batch();
+    record(&mut batch, &mut out).unwrap();
+    queue.commit(batch).wait_host().unwrap();
+    let bytes = out.bytes();
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect()
+}
+
+/// Each row's best of `scores` by its count, as `backend` keeps them.
+fn kept<B: BackendTrait + PickBest>(
+    backend: &B,
+    params: PickParams,
+    scores: &[f32],
+    counts: &[u32],
+) -> Vec<u32>
+where
+    B::Buffer: Readable,
+{
+    let rows = counts.len();
+    let scores = upload(backend, DType::F32, &[rows, params.places], scores);
+    let counts = load::u32s(backend, counts).unwrap();
+    words_of(backend, rows, params.keep, |batch, out| {
+        backend.pick_best(batch, &params, &scores, &counts, None, out)
+    })
+}
+
+/// Rows of no count, fewer than kept, as many, more, all places and past them, by counting and by a threshold: the CPU's, ties, NaN
+/// and both zeros included.
+#[test]
+fn the_best_of_each_rows_count_are_the_cpus() {
+    let (metal, cpu) = (Backend::new().unwrap(), Cpu::new());
+    let pattern = [
+        3.0,
+        1.0,
+        0.0,
+        -1.0,
+        2.0,
+        f32::NAN,
+        3.0,
+        -0.0,
+        f32::NEG_INFINITY,
+    ];
+    // Keeping more than there are places, by counting and by a threshold, too.
+    for (places, keep) in [
+        (300, 16),
+        (768, 512),
+        (769, 512),
+        (5000, 64),
+        (100, 128),
+        (800, 1024),
+    ] {
+        let counts = [
+            0,
+            1,
+            keep - 1,
+            keep,
+            keep + 1,
+            places / 2,
+            places,
+            places + 7,
+        ];
+        let counts: Vec<u32> = counts.iter().map(|&c| u32::try_from(c).unwrap()).collect();
+        let scores: Vec<f32> = (0..counts.len() * places)
+            .map(|i| pattern[(i * 7 + i / 13) % pattern.len()])
+            .collect();
+        let params = PickParams { places, keep };
+        let got = kept(&metal, params, &scores, &counts);
+        let want = kept(&cpu, params, &scores, &counts);
+        assert_eq!(got, want, "{params:?}");
+    }
+}
+
+/// Rows that rank, among rows that don't, read their ids up to the first unpicked, then their tail: as the CPU expands them.
+#[test]
+fn blocks_expand_to_the_cpus_places() {
+    let (metal, cpu) = (Backend::new().unwrap(), Cpu::new());
+    let index = PooledIndex {
+        heads: 1,
+        dim: 1,
+        topk: 8,
+        block: 4,
+        tail: true,
+    };
+    // Places 6 and 9 see 1 and 2 blocks; 13, 14 and 23 see 3, 3 and 6, and rank; 23's second id is of a block it doesn't see.
+    let spans = [
+        Span { start: 6, rows: 1 },
+        Span { start: 9, rows: 1 },
+        Span { start: 13, rows: 2 },
+        Span { start: 23, rows: 1 },
+    ];
+    let ids = [0, 2, UNPICKED, UNPICKED, 1, 6];
+    let got = words_of(&metal, 5, index.picks(), |batch, out| {
+        let ids = load::u32s(&metal, &ids)?;
+        metal.expand_blocks(batch, &index, &spans, Some(&ids), out)
+    });
+    let want = words_of(&cpu, 5, index.picks(), |batch, out| {
+        let ids = load::u32s(&cpu, &ids)?;
+        cpu.expand_blocks(batch, &index, &spans, Some(&ids), out)
+    });
+    assert_eq!(got, want);
+    let row = |r: usize| &want[r * index.picks()..][..index.picks()];
+    assert_eq!(row(0)[..4], [0, 1, 2, 3]);
+    assert_eq!(row(2)[..4], [0, 1, 2, 3]);
+    assert_eq!(row(2)[4..10], [8, 9, 10, 11, 12, 13]);
+    // Its ids begin unpicked: its tail alone.
+    assert_eq!(row(3)[..3], [12, 13, 14]);
+    assert_eq!(row(3)[3], UNPICKED);
+    // Its first id; its unfinished block is empty.
+    assert_eq!(row(4)[..4], [4, 5, 6, 7]);
+    assert_eq!(row(4)[4], UNPICKED);
+}
+
+/// The picks of one sequence's rows from `start`, of `bf16` `queries` and pooled `keys`, through the mixer's function.
+fn chosen<B: BackendTrait + RectifiedScores + PickBest + ExpandBlocks + CopyRows>(
+    backend: &B,
+    index: &PooledIndex,
+    start: usize,
+    (queries, keys): (&[f32], &[f32]),
+) -> Vec<u32>
+where
+    B::Buffer: Readable,
+{
+    let rows = queries.len() / (index.heads * index.dim);
+    let blocks = keys.len() / index.dim;
+    let asked = upload(
+        backend,
+        DType::BF16,
+        &[rows, index.heads * index.dim],
+        queries,
+    );
+    let pooled = upload(backend, DType::BF16, &[blocks, index.dim], keys);
+    let sequences = [IndexedRows {
+        span: Span { start, rows },
+        pooled: vec![CacheRows {
+            buffer: &pooled,
+            start: 0,
+            rows: blocks,
+        }],
+    }];
+    let queue = backend.new_queue().unwrap();
+    let mut batch = queue.batch();
+    let out = pick_places(backend, &mut batch, DType::BF16, index, &asked, &sequences).unwrap();
+    queue.commit(batch).wait_host().unwrap();
+    let bytes = out.bytes();
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect()
+}
+
+/// A step whose later rows rank and earlier ones don't, its `bf16` queries 6 bytes wide, each ranking row choosing another block by
+/// its own query: the CPU's picks, and the blocks the queries choose. Then 70 rows that rank, in two groups: the CPU's.
+#[test]
+fn rows_that_rank_after_rows_that_dont_pick_as_the_cpu_picks() {
+    let index = PooledIndex {
+        heads: 1,
+        dim: 3,
+        topk: 2,
+        block: 2,
+        tail: true,
+    };
+    let unit = |c: usize| (0..3).map(move |i| if i == c { 1.0 } else { 0.0 });
+    // Block `b`'s key is one in channel `b`. Places 2 to 5 see 1, 2, 2 and 3 blocks and keep 1: 3, 4 and 5 rank, choosing blocks 1,
+    // 0 and 2 by their queries.
+    let keys: Vec<f32> = (0..3).flat_map(unit).collect();
+    let queries: Vec<f32> = [0, 1, 0, 2].into_iter().flat_map(unit).collect();
+    let got = chosen(&Backend::new().unwrap(), &index, 2, (&queries, &keys));
+    let want = chosen(&Cpu::new(), &index, 2, (&queries, &keys));
+    assert_eq!(got, want);
+    let u = UNPICKED;
+    assert_eq!(want, [0, 1, 2, 2, 3, u, 0, 1, 4, 4, 5, u]);
+    // Many rows that rank, in two groups.
+    let steps = [Step {
+        start: 10,
+        rows: 70,
+        cuts: &[],
+        apart: false,
+    }];
+    let many = PooledIndex { topk: 4, ..index };
+    let got = picks(&Backend::new().unwrap(), &many, DType::BF16, &steps);
+    let want = picks(&Cpu::new(), &many, DType::BF16, &steps);
+    assert_eq!(got, want);
 }

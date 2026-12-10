@@ -14,8 +14,8 @@ use rheon_core::{CacheRows, DType, DeviceBuffer as _, Profile, TensorDesc, Tenso
 use rheon_layers_attn::{
     AttendParams, AttendPicked as _, Channels, Combining, Frequencies, IndexScores as _, KeyedRows,
     MaskBlocks as _, Pairs, PickBest as _, PickParams, PickedSource, PoolGated as _, PoolParams,
-    Rotate as _, RotateParams, Scaling, ScoreParams, ScoredRows, Span, UNPICKED, Unrotate as _,
-    Weighting,
+    Rotate as _, RotateParams, Scaling, ScoreParams, ScoredRows, Span, SumFrom, UNPICKED,
+    Unrotate as _, Weighting,
 };
 use rheon_layers_base::RowBlockMax as _;
 use rheon_weights_safetensors::Safetensors;
@@ -167,6 +167,7 @@ fn pooled(file: &Safetensors<Vec<u8>>, case: &str, inputs: DType) -> Vec<f32> {
         inputs,
         width: 16,
         block: 2,
+        from: SumFrom::Positive,
     };
     let rounded =
         |name: &str| common::rounded(inputs, &floats(file, &format!("{case}.pool.{name}")));
@@ -215,6 +216,7 @@ fn pairs_of_rows_pool_as_the_compressor_does() {
         inputs: DType::F32,
         width: 16,
         block: 2,
+        from: SumFrom::Positive,
     };
     let run_with = |gates: &[f32], offset: Option<&[f32]>| {
         let (v, g) = (buffer(DType::F32, &values), buffer(DType::F32, gates));
@@ -224,6 +226,32 @@ fn pairs_of_rows_pool_as_the_compressor_does() {
         read(DType::BF16, &out)
     };
     assert_eq!(run_with(&gates, Some(&offset)), run_with(&shifted, None));
+}
+
+/// A channel whose values are all `-0` pools to `+0` from `+0`, as torch adds, and to `-0` from `-0`; other channels alike.
+#[test]
+fn a_channel_of_negative_zeros_keeps_the_zero_its_sum_starts_from() {
+    let values: Vec<f32> = (0..8_u8)
+        .map(|i| if i % 4 == 0 { -0.0 } else { f32::from(i) })
+        .collect();
+    let gates: Vec<f32> = (0..8_u8).map(|i| 0.25 * f32::from(i)).collect();
+    let pooled = |from| {
+        let params = PoolParams {
+            dtype: DType::BF16,
+            inputs: DType::F32,
+            width: 4,
+            block: 2,
+            from,
+        };
+        let (v, g) = (buffer(DType::F32, &values), buffer(DType::F32, &gates));
+        let mut out = empty(&TensorDesc::new(DType::BF16, [1, 4]));
+        run(|b, batch| b.pool_gated(batch, &params, &v, &g, None, &mut out));
+        out.to_bytes()
+    };
+    let (positive, negative) = (pooled(SumFrom::Positive), pooled(SumFrom::Negative));
+    assert_eq!(positive[..2], bf16::from_f32(0.0).to_le_bytes());
+    assert_eq!(negative[..2], bf16::from_f32(-0.0).to_le_bytes());
+    assert_eq!(positive[2..], negative[2..]);
 }
 
 /// Picks of `name`, a row of each row, with -1 for none, as `u32` places then [`UNPICKED`].

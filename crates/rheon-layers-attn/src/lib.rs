@@ -46,12 +46,13 @@ pub use attend::{
     Weighting, check_attend, check_attend_back, check_attend_picked,
 };
 pub use index::{
-    BlockOrder, IndexScores, PickBlocks, PoolKeys, PooledRows, ScoreParams, ScoredRows,
-    best_blocks, check_index_scores, check_pick_blocks, check_pool_keys,
+    BlockOrder, ExpandBlocks, IndexScores, PoolKeys, RectifiedParams, RectifiedScores, ScoreParams,
+    ScoredRows, best_blocks, check_expand_blocks, check_index_scores, check_pool_keys,
+    check_rectified_scores,
 };
 pub use pool::{
-    MaskBlocks, PickBest, PickParams, PoolGated, PoolParams, check_mask_blocks, check_pick_best,
-    check_pool_gated,
+    MaskBlocks, PickBest, PickParams, PoolGated, PoolParams, SumFrom, check_mask_blocks,
+    check_pick_best, check_pool_gated,
 };
 pub use rotate::{
     Channels, Frequencies, Pairs, Rotate, RotateBack, RotateParams, Scaling, Span, Unrotate,
@@ -290,7 +291,11 @@ pub fn reciprocal_root(sizes: &[usize]) -> f32 {
 }
 
 /// Checks cached rows of `width` against their buffers, and returns how many there are.
-fn check_rows<B: Backend>(dtype: DType, rows: &[CacheRows<'_, B>], width: usize) -> Result<usize> {
+pub fn check_rows<B: Backend>(
+    dtype: DType,
+    rows: &[CacheRows<'_, B>],
+    width: usize,
+) -> Result<usize> {
     let mut total: usize = 0;
     for r in rows.iter().filter(|r| r.rows > 0) {
         let held = TensorDesc::count_rows(dtype, width, r.buffer.byte_len())?;

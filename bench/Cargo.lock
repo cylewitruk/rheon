@@ -82,6 +82,7 @@ dependencies = [
  "rheon-layers-ffn",
  "rheon-layers-moe",
  "rheon-layers-residual",
+ "rheon-mixers",
  "rheon-quant-mlx",
  "rheon-weights-safetensors",
  "serde",
@@ -714,6 +715,17 @@ version = "0.1.0"
 dependencies = [
  "rheon-core",
  "rheon-layers-base",
+]
+
+[[package]]
+name = "rheon-mixers"
+version = "0.1.0"
+dependencies = [
+ "rheon-core",
+ "rheon-layers-attn",
+ "rheon-layers-base",
+ "rheon-layers-ssm",
+ "rheon-states",
 ]
 
 [[package]]

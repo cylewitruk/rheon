@@ -9,14 +9,14 @@ use rheon_core::{
     TensorView, WeightArithmetic, ir::StepShape,
 };
 use rheon_layers_attn::{
-    AttendParams, CacheRows, Channels, Pairs, PickBlocks as _, PoolKeys as _, PooledIndex,
-    PooledRows, Rotate as _, RotateParams, Softmax, Span, UNPICKED,
+    AttendParams, CacheRows, Channels, Pairs, PoolKeys as _, PooledIndex, Rotate as _,
+    RotateParams, Softmax, Span, UNPICKED,
 };
 use rheon_layers_base::{Loader, NoTerm, NormParams, Product, RmsNormOnce as _};
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, GatedGrouped,
-    GatedGroupedWeights, Grouped, GroupedWeights, Indexed, IndexedParams, IndexedWeights, Mixer,
-    PartialRotary, Passed, RmsHeads, RmsHeadsWeights,
+    GatedGroupedWeights, Grouped, GroupedWeights, Indexed, IndexedParams, IndexedRows,
+    IndexedWeights, Mixer, PartialRotary, Passed, RmsHeads, RmsHeadsWeights, pick_places,
 };
 use rheon_states::{Access, Held, Place, State};
 use rheon_weights_safetensors::Safetensors;
@@ -306,7 +306,6 @@ fn the_index_picks_what_the_authors_index_picks() {
         let rows = |heads| TensorDesc::new(dt, [ROWS, heads * i.dim]);
         let (mut asked, mut raw) = (empty(&rows(i.heads)), empty(&rows(1)));
         let (mut means, blocks) = (empty(&i.keys(dt, ROWS / i.block)), ROWS / i.block);
-        let mut picks = empty(&TensorDesc::new(DType::U32, [ROWS, i.picks()]));
         let b = Backend::new();
         let queue = b.new_queue().unwrap();
         let mut batch = queue.batch();
@@ -352,17 +351,18 @@ fn the_index_picks_what_the_authors_index_picks() {
         }];
         b.pool_keys(&mut batch, dt, i, &[&all], &mut means).unwrap();
         let pooled = turned(&mut batch, &means, &index.k_norm, (blocks, 1), (0, i.block));
-        let sequences = [PooledRows {
-            start: 0,
-            rows: ROWS,
+        let sequences = [IndexedRows {
+            span: Span {
+                start: 0,
+                rows: ROWS,
+            },
             pooled: vec![CacheRows {
                 buffer: &pooled,
                 start: 0,
                 rows: blocks,
             }],
         }];
-        b.pick_blocks(&mut batch, dt, i, &asked, &sequences, &mut picks)
-            .unwrap();
+        let picks = pick_places(&b, &mut batch, dt, i, &asked, &sequences).unwrap();
         queue.commit(batch).wait_host().unwrap();
         let words = |bytes: &[u8]| -> Vec<u32> {
             bytes

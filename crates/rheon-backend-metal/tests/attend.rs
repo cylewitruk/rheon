@@ -3,11 +3,13 @@
 #![cfg(target_os = "macos")]
 
 use rheon_backend_cpu::Backend as Cpu;
-use rheon_core::{CacheRows, DType, TensorDesc};
+use std::assert_matches;
+
+use rheon_core::{CacheRows, DType, Error, TensorDesc};
 use rheon_layers_attn::{
     Attend, AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickedSource,
-    PoolKeys, PooledIndex, Rotate, RotateParams, ScoreStep, Span, UNPICKED, Weighting,
-    sources::All,
+    PoolGated, PoolKeys, PoolParams, PooledIndex, Rotate, RotateParams, ScoreStep, Span, SumFrom,
+    UNPICKED, Weighting, sources::All,
 };
 
 use both::{Read, metal, output, run, upload, values};
@@ -207,6 +209,73 @@ fn pooled_keys_are_the_cpus() {
                     dtype,
                 );
             }
+        }
+    }
+}
+
+/// `blocks` blocks of `values` and `gates` pooled by `params`, with `offset`.
+fn gated<B: Read + PoolGated>(
+    backend: &B,
+    params: &PoolParams,
+    blocks: usize,
+    [values, gates, offset]: [&[f32]; 3],
+) -> rheon_core::Result<Vec<u8>> {
+    let rows = blocks * params.block;
+    let (v, g) = (
+        upload(backend, params.inputs, &[rows, params.width], values),
+        upload(backend, params.inputs, &[rows, params.width], gates),
+    );
+    let o = upload(backend, DType::F32, &[params.block, params.width], offset);
+    let out = TensorDesc::new(params.dtype, [blocks, params.width]);
+    output(backend, &out, |batch, out| {
+        backend.pool_gated(batch, params, &v, &g, Some(&o), out)
+    })
+}
+
+/// GLM-5's pooling, values and gates of `T` with offsets, from `-0`: near the CPU's, and a channel of `-0` values `-0` on both. Other
+/// forms are refused until Metal computes them.
+#[test]
+fn gated_pools_are_near_the_cpus() {
+    let (cpu, metal) = (Cpu::new(), metal());
+    let (width, block, blocks) = (12, 4, 5);
+    let mut v = values(blocks * block * width, 1, 2.0);
+    for row in 0..blocks * block {
+        v[row * width] = -0.0;
+    }
+    let (g, o) = (values(v.len(), 2, 4.0), values(block * width, 3, 1.0));
+    for dtype in TYPES {
+        let params = PoolParams {
+            dtype,
+            inputs: dtype,
+            width,
+            block,
+            from: SumFrom::Negative,
+        };
+        let name = format!("{dtype:?}");
+        let got = gated(&metal, &params, blocks, [&v, &g, &o]).unwrap();
+        let want = gated(&cpu, &params, blocks, [&v, &g, &o]).unwrap();
+        let (got, want) = (floats(dtype, &got), floats(dtype, &want));
+        near(&name, &got, &want, 1e-2);
+        for (got, want) in got.iter().zip(&want).step_by(width) {
+            assert_eq!(
+                [got.to_bits(), want.to_bits()],
+                [(-0.0_f32).to_bits(); 2],
+                "{name}"
+            );
+        }
+        for other in [
+            PoolParams {
+                inputs: DType::F32,
+                dtype: DType::BF16,
+                ..params
+            },
+            PoolParams {
+                from: SumFrom::Positive,
+                ..params
+            },
+        ] {
+            let got = gated(&metal, &other, blocks, [&v, &g, &o]);
+            assert_matches!(got, Err(Error::Unsupported(_)), "{other:?}");
         }
     }
 }

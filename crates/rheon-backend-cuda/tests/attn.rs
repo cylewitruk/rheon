@@ -8,8 +8,8 @@ use rheon_core::{
 };
 use rheon_layers_attn::{
     Attend, AttendParams, Channels, Chunk, Combining, IndexState, IndexWeights, KeyedRows,
-    LatentArithmetic, LatentAttention, LatentParams, LatentState, LatentWeights, Pairs,
-    PooledIndex, Rotate, RotateParams, Rounding, ScoreStep, Span, Weighting,
+    LatentArithmetic, LatentAttention, LatentParams, LatentState, LatentWeights, Pairs, PoolGated,
+    PoolParams, PooledIndex, Rotate, RotateParams, Rounding, ScoreStep, Span, SumFrom, Weighting,
     sources::{All, Window},
 };
 use rheon_layers_base::Unary;
@@ -69,6 +69,64 @@ fn rotated<B: Rotate + ReadBack>(backend: &B, dtype: DType, rotated: usize) -> V
             .rotate(batch, &params, &frequencies, &spans, &x, out)
             .unwrap();
     })
+}
+
+/// `blocks` blocks of `values` and `gates` pooled by `params`, with `offset`.
+fn gated<B: PoolGated + ReadBack>(
+    backend: &B,
+    params: &PoolParams,
+    blocks: usize,
+    [values, gates, offset]: [&[f32]; 3],
+) -> Vec<u8> {
+    let (v, g) = (
+        upload(backend, params.inputs, values),
+        upload(backend, params.inputs, gates),
+    );
+    let o = upload(backend, DType::F32, offset);
+    let len = blocks * params.width * params.dtype.size_bytes();
+    run(backend, len, |batch, out| {
+        backend
+            .pool_gated(batch, params, &v, &g, Some(&o), out)
+            .unwrap();
+    })
+}
+
+/// GLM-5's pooling, values and gates of `T` with offsets, from `-0`: near the CPU's, a channel of `-0` values `-0` on both.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn gated_pools_are_near_the_cpus() {
+    let cuda = Cuda::new().unwrap();
+    let (width, block, blocks) = (12, 4, 5);
+    let mut v = layers::values(blocks * block * width, 1, 2.0);
+    for row in 0..blocks * block {
+        v[row * width] = -0.0;
+    }
+    let (g, o) = (
+        layers::values(v.len(), 2, 4.0),
+        layers::values(block * width, 3, 1.0),
+    );
+    for dtype in DTYPES {
+        let params = PoolParams {
+            dtype,
+            inputs: dtype,
+            width,
+            block,
+            from: SumFrom::Negative,
+        };
+        let got = gated(&cuda, &params, blocks, [&v, &g, &o]);
+        let want = gated(&Cpu::new(), &params, blocks, [&v, &g, &o]);
+        close(&format!("{dtype:?}"), dtype, &got, &want);
+        let negative = match dtype {
+            DType::F32 => (-0.0_f32).to_le_bytes().to_vec(),
+            _ => half::bf16::from_f32(-0.0).to_le_bytes().to_vec(),
+        };
+        let size = dtype.size_bytes();
+        for out in [&got, &want] {
+            for channel in out.chunks(width * size) {
+                assert_eq!(channel[..size], negative[..], "{dtype:?}");
+            }
+        }
+    }
 }
 
 #[test]

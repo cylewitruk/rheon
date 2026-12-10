@@ -3,13 +3,16 @@
 mod common;
 
 use common::{Case, NAMED_TYPES, bits, buffer, empty, read, run};
+use std::assert_matches;
+
 use rheon_backend_cpu::Buffer;
-use rheon_core::{DType, Error, TensorDesc};
+use rheon_core::{Completion as _, DType, Error, TensorDesc};
 use rheon_layers_attn::{
-    CacheRows, Channels, Pairs, PickBlocks as _, PoolKeys as _, PooledIndex, PooledRows,
-    Rotate as _, RotateParams, Span, UNPICKED,
+    CacheRows, Channels, ExpandBlocks as _, Pairs, PoolKeys as _, PooledIndex, RectifiedParams,
+    RectifiedScores as _, Rotate as _, RotateParams, ScoredRows, Span, UNPICKED,
 };
 use rheon_layers_base::{NormParams, RmsNormOnce as _};
+use rheon_mixers::{IndexedRows, pick_places};
 
 const ROWS: usize = 27;
 const HEADS: usize = 3;
@@ -104,12 +107,13 @@ fn places(picks: &Buffer, width: usize) -> Vec<Vec<usize>> {
 fn picked(case: &Case, queries: &[f32], pooled: &[f32], starts: &[usize]) -> Vec<Vec<usize>> {
     let t = case.dtype;
     let (queries, pooled) = (buffer(t, queries), buffer(t, pooled));
-    let mut out = empty(&TensorDesc::new(DType::U32, [ROWS, INDEX.picks()]));
     let ends = starts.iter().skip(1).copied().chain([ROWS]);
     let sequences: Vec<_> = (starts.iter().zip(ends))
-        .map(|(&start, end)| PooledRows {
-            start,
-            rows: end - start,
+        .map(|(&start, end)| IndexedRows {
+            span: Span {
+                start,
+                rows: end - start,
+            },
             pooled: vec![CacheRows {
                 buffer: &pooled,
                 start: 0,
@@ -117,7 +121,7 @@ fn picked(case: &Case, queries: &[f32], pooled: &[f32], starts: &[usize]) -> Vec
             }],
         })
         .collect();
-    run(|b, batch| b.pick_blocks(batch, t, &INDEX, &queries, &sequences, &mut out));
+    let out = run(|b, batch| pick_places(b, batch, t, &INDEX, &queries, &sequences));
     places(&out, INDEX.picks())
 }
 
@@ -206,17 +210,15 @@ fn one_of_two(pooled: &[f32], dim: usize) -> usize {
         tail: true,
     };
     let (pooled, queries) = (buffer(t, pooled), buffer(t, &vec![1.0; dim]));
-    let mut out = empty(&TensorDesc::new(DType::U32, [1, index.picks()]));
-    let sequences = [PooledRows {
-        start: 1,
-        rows: 1,
+    let sequences = [IndexedRows {
+        span: Span { start: 1, rows: 1 },
         pooled: vec![CacheRows {
             buffer: &pooled,
             start: 0,
             rows: 2,
         }],
     }];
-    run(|b, batch| b.pick_blocks(batch, t, &index, &queries, &sequences, &mut out));
+    let out = run(|b, batch| pick_places(b, batch, t, &index, &queries, &sequences));
     let [picked] = &places(&out, index.picks())[..] else {
         panic!("one row")
     };
@@ -244,10 +246,8 @@ fn without_a_budget_a_row_reads_its_unfinished_block_alone() {
         tail: true,
     };
     let (pooled, queries) = (buffer(t, &[1.0; 3]), buffer(t, &[1.0; 2]));
-    let mut out = empty(&TensorDesc::new(DType::U32, [2, index.picks()]));
-    let rows = |start, rows| PooledRows {
-        start,
-        rows,
+    let rows = |start, rows| IndexedRows {
+        span: Span { start, rows },
         pooled: vec![CacheRows {
             buffer: &pooled,
             start: 0,
@@ -256,7 +256,7 @@ fn without_a_budget_a_row_reads_its_unfinished_block_alone() {
     };
     // A sequence without rows beside one of two.
     let sequences = [rows(0, 0), rows(4, 2)];
-    run(|b, batch| b.pick_blocks(batch, t, &index, &queries, &sequences, &mut out));
+    let out = run(|b, batch| pick_places(b, batch, t, &index, &queries, &sequences));
     assert_eq!(places(&out, index.picks()), [vec![4], vec![]]);
 }
 
@@ -282,55 +282,52 @@ fn calls_whose_sizes_dont_fit_are_refused() {
         empty(&TensorDesc::new(t, [4, HEADS * DIM])),
         empty(&INDEX.keys(t, 1)),
     );
-    let mut out = empty(&TensorDesc::new(DType::U32, [4, INDEX.picks()]));
-    let rows = |rows| PooledRows {
-        start: 4,
-        rows,
+    let rows = |rows| IndexedRows {
+        span: Span { start: 4, rows },
         pooled: vec![CacheRows {
             buffer: &pooled,
             start: 0,
             rows: 1,
         }],
     };
-    let refused = |index: &PooledIndex, sequences: &[PooledRows<'_, _>], out: &mut Buffer| {
-        let backend = rheon_backend_cpu::Backend::new();
-        let queue = rheon_core::Backend::new_queue(&backend).unwrap();
+    let backend = rheon_backend_cpu::Backend::new();
+    let queue = rheon_core::Backend::new_queue(&backend).unwrap();
+    let refused = |index: &PooledIndex, sequences: &[IndexedRows<'_, _>]| {
         let mut batch = rheon_core::Queue::batch(&queue);
-        backend.pick_blocks(&mut batch, t, index, &queries, sequences, out)
+        pick_places(&backend, &mut batch, t, index, &queries, sequences).map(|_| ())
     };
-    // A block's key short, rows short, a budget of part of a block.
-    for (index, sequences) in [
-        (INDEX, vec![rows(4)]),
-        (INDEX, vec![rows(3)]),
-        (PooledIndex { topk: 6, ..INDEX }, vec![rows(3)]),
-    ] {
-        let got = refused(&index, &sequences, &mut out);
-        assert!(matches!(got, Err(Error::Shape(_))), "{index:?}");
-    }
-    let mut short = empty(&TensorDesc::new(DType::U32, [4, INDEX.picks() - 1]));
-    assert!(matches!(
-        refused(&INDEX, &[rows(3)], &mut short),
-        Err(Error::Shape(_))
-    ));
-    // Sizes that overflow: a row of picks, and a block's keys.
+    // A block's key short, rows short, a budget of part of a block, and sizes that overflow a row of picks.
     let wide = PooledIndex {
         topk: usize::MAX,
         block: 3,
         ..INDEX
     };
-    assert!(matches!(
-        refused(&wide, &[rows(3)], &mut short),
+    for (index, sequences) in [
+        (INDEX, vec![rows(4)]),
+        (INDEX, vec![rows(3)]),
+        (PooledIndex { topk: 6, ..INDEX }, vec![rows(3)]),
+        (wide, vec![rows(4)]),
+    ] {
+        assert_matches!(
+            refused(&index, &sequences),
+            Err(Error::Shape(_)),
+            "{index:?}"
+        );
+    }
+    // Places short of a row's.
+    let mut short = empty(&TensorDesc::new(DType::U32, [4, INDEX.picks() - 1]));
+    let mut batch = rheon_core::Queue::batch(&queue);
+    let spans = [Span { start: 4, rows: 4 }];
+    assert_matches!(
+        backend.expand_blocks(&mut batch, &INDEX, &spans, None, &mut short),
         Err(Error::Shape(_))
-    ));
+    );
     let long = PooledIndex {
         block: usize::MAX / 2,
         topk: 0,
         ..INDEX
     };
     let one = empty(&INDEX.keys(t, 1));
-    let backend = rheon_backend_cpu::Backend::new();
-    let queue = rheon_core::Backend::new_queue(&backend).unwrap();
-    let mut batch = rheon_core::Queue::batch(&queue);
     let rows = [CacheRows {
         buffer: &one,
         start: 0,
@@ -338,5 +335,52 @@ fn calls_whose_sizes_dont_fit_are_refused() {
     }];
     let mut out = empty(&INDEX.keys(t, 0));
     let got = backend.pool_keys(&mut batch, t, &long, &[&rows], &mut out);
-    assert!(matches!(got, Err(Error::Shape(_))));
+    assert_matches!(got, Err(Error::Shape(_)));
+}
+
+/// A row scores the first of its keys that its count says, however many its sequence holds; more than fit its places are refused.
+#[test]
+fn a_row_scores_its_count_of_the_keys_held() {
+    let t = DType::F32;
+    let params = RectifiedParams {
+        dtype: t,
+        heads: 1,
+        dim: 2,
+        divisor: 1.0,
+        places: 2,
+    };
+    let (asked, keys) = (buffer(t, &[1.0, 0.0]), buffer(t, &vec![2.0; 200]));
+    let queries = CacheRows {
+        buffer: &asked,
+        start: 0,
+        rows: 1,
+    };
+    let scored = |count: usize| {
+        let mut out = empty(&TensorDesc::new(DType::F32, [1, 2]));
+        let sequences = [ScoredRows {
+            rows: 1,
+            keys: vec![CacheRows {
+                buffer: &keys,
+                start: 0,
+                rows: 100,
+            }],
+        }];
+        let backend = rheon_backend_cpu::Backend::new();
+        let queue = rheon_core::Backend::new_queue(&backend).unwrap();
+        let mut batch = rheon_core::Queue::batch(&queue);
+        let got = backend.rectified_scores(
+            &mut batch,
+            &params,
+            &queries,
+            &sequences,
+            &[count],
+            &mut out,
+        );
+        rheon_core::Queue::commit(&queue, batch)
+            .wait_host()
+            .unwrap();
+        got.map(|()| read(DType::F32, &out))
+    };
+    assert_eq!(scored(2).unwrap(), [2.0, 2.0]);
+    assert_matches!(scored(3), Err(Error::Shape(_)));
 }

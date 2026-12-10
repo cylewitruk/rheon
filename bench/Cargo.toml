@@ -48,6 +48,7 @@ rheon-bench = { path = "../crates/rheon-bench" }
 rheon-core = { path = "../crates/rheon-core" }
 rheon-experts = { path = "../crates/rheon-experts" }
 rheon-layers-attn = { path = "../crates/rheon-layers-attn" }
+rheon-mixers = { path = "../crates/rheon-mixers" }
 rheon-layers-ffn = { path = "../crates/rheon-layers-ffn" }
 rheon-layers-residual = { path = "../crates/rheon-layers-residual" }
 rheon-layers-moe = { path = "../crates/rheon-layers-moe" }

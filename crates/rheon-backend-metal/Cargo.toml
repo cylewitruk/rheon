@@ -64,6 +64,7 @@ rheon-arch-qwen35.workspace = true
 rheon-arch-qwen4.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "moe", "quant-mlx", "residual", "ssm"] }
 rheon-experts.workspace = true
+rheon-mixers.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
 

@@ -1,346 +1,121 @@
-//! An index of pooled keys: the rows each row reads.
+//! An index of pooled keys: their scores, each row's best, and the places each row reads.
 
-use rheon_core::{
-    Batch as _, CacheRows, DType, Error, Result, TensorDesc, TensorView, backend::Backend as _,
-};
+use rheon_core::{Batch as _, CacheRows, DType, Error, Result, TensorDesc, backend::Backend as _};
 use rheon_layers_attn::{
-    PickBlocks, PoolKeys, PooledIndex, PooledRows, check_pick_blocks, check_pool_keys,
+    ExpandBlocks, PickBest, PickParams, PoolKeys, PooledIndex, RectifiedParams, RectifiedScores,
+    ScoredRows, Span, check_expand_blocks, check_pick_best, check_pool_keys,
+    check_rectified_scores,
 };
 
 use crate::{
     Backend, Batch, Buffer,
     access::Use,
-    attn::{Lane, best},
     base::{self, Launch, Scalar, constant, view},
     dispatch::{Arguments, Grid},
     kernels::{Family, Kernel},
     memory::View,
 };
 
-/// Rows whose scores are made with one read of the pooled keys.
+/// Rows whose scores are made with one read of the keys.
 const ROWS: usize = 8;
 
 /// Values of queries that a threadgroup of `pooled_scores` holds.
 const ASKED: usize = 4096;
 
-/// Blocks that a threadgroup of `pooled_scores` scores.
+/// Keys that a threadgroup of `pooled_scores` scores.
 const SCORED: usize = 32;
 
-/// Threads that write a row's picks, and that keep a row's best blocks.
+/// Threads that write a row's places, and that keep a row's best.
 const WRITERS: usize = 1024;
 
 /// Scores that a threadgroup of `radix_count` counts.
 const CHUNK: usize = 4096;
 
-/// Blocks that a tile's rows see at most past which they're ranked by a threshold; below, counting is faster. Both pick the same.
+/// Places of a row past which its best are found by a threshold; up to it, by counting. Both pick the same.
 const BY_THRESHOLD: usize = 768;
 
-/// Records the picks of one sequence's rows.
-struct Sequence<'a> {
-    backend: &'a Backend,
-    index: &'a PooledIndex,
+/// The keys `..count` of `keys`, each run of adjacent segments as one view, with the key it starts at.
+fn runs(
+    keys: &[CacheRows<'_, Backend>],
     dtype: DType,
-    scalar: Scalar,
+    dim: usize,
+    count: usize,
+) -> Vec<(View, usize, usize)> {
+    let mut runs: Vec<(View, usize, usize)> = Vec::new();
+    let mut first = 0;
+    for part in keys.iter().filter(|part| part.rows > 0) {
+        let taken = part.rows.min(count.saturating_sub(first));
+        if taken == 0 {
+            break;
+        }
+        let rows = view(part.buffer).part(dtype, part.start * dim, taken * dim);
+        let joined = runs.last().and_then(|(last, start, held)| {
+            let bytes = held * dim * dtype.size_bytes();
+            last.joined(bytes, &rows, taken * dim * dtype.size_bytes())
+                .map(|both| (both, *start, held + taken))
+        });
+        match (joined, runs.last_mut()) {
+            (Some(both), Some(last)) => *last = both,
+            _ => runs.push((rows, first, taken)),
+        }
+        first += taken;
+    }
+    runs
 }
 
-impl Sequence<'_> {
-    /// The pooled keys of blocks `..blocks`, each run of adjacent segments as one view, with the block it starts at.
-    fn runs(&self, pooled: &[CacheRows<'_, Backend>], blocks: usize) -> Vec<(View, usize, usize)> {
-        let (dim, dtype) = (self.index.dim, self.dtype);
-        let mut runs: Vec<(View, usize, usize)> = Vec::new();
-        let mut first = 0;
-        for part in pooled.iter().filter(|part| part.rows > 0) {
-            let count = part.rows.min(blocks.saturating_sub(first));
-            if count == 0 {
-                break;
-            }
-            let rows = view(part.buffer).part(dtype, part.start * dim, count * dim);
-            let joined = runs.last().and_then(|(last, start, held)| {
-                let bytes = held * dim * dtype.size_bytes();
-                last.joined(bytes, &rows, count * dim * dtype.size_bytes())
-                    .map(|both| (both, *start, held + count))
-            });
-            match (joined, runs.last_mut()) {
-                (Some(both), Some(last)) => *last = both,
-                _ => runs.push((rows, first, count)),
-            }
-            first += count;
+/// Records the scores of `rows` rows of `queries` for keys `..keys` of `runs`, into `scores`, rows `stride` apart.
+///
+/// # Safety
+///
+/// The views must hold them.
+unsafe fn score(
+    backend: &Backend,
+    batch: &mut Batch,
+    (params, scalar): (&RectifiedParams, Scalar),
+    (queries, runs): (&View, &[(View, usize, usize)]),
+    [rows, keys, stride]: [usize; 3],
+    scores: &View,
+) -> Result<()> {
+    for (pooled, first, count) in runs {
+        let count = (*count).min(keys.saturating_sub(*first));
+        if count == 0 {
+            continue;
         }
-        runs
-    }
-
-    /// Records the scores of `rows` rows of `queries`, from those at `from`, for blocks `..blocks`, into `scores`, `blocks` apart.
-    ///
-    /// # Safety
-    ///
-    /// The views must hold them.
-    unsafe fn score(
-        &self,
-        batch: &mut Batch,
-        queries: &View,
-        runs: &[(View, usize, usize)],
-        rows: usize,
-        blocks: usize,
-        scores: &View,
-    ) -> Result<()> {
-        let index = self.index;
-        // The authors' `f32` division, by a root taken in `f64`.
-        #[expect(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            reason = "rounded"
-        )]
-        let root = (index.dim as f64).sqrt() as f32;
-        for (pooled, first, count) in runs {
-            // Only the blocks that the rows see.
-            let count = (*count).min(blocks.saturating_sub(*first));
-            if count == 0 {
-                continue;
-            }
-            let launch = Launch {
-                kernel: Kernel::new(Family::Attn, "pooled_scores", &[self.scalar.to_string()]),
-                grid: Grid::Groups([count.div_ceil(SCORED), 1, 1]),
-                group: [8 * SCORED, 1, 1],
-            };
-            let buffers = [
-                (queries.clone(), Use::Read),
-                (pooled.clone(), Use::Read),
-                (scores.clone(), Use::Write),
-            ];
-            let sizes = [index.heads, index.dim, rows, blocks, *first, count].map(constant);
-            let [heads, dim, rows, stride, first, count] = sizes;
-            let arguments =
-                Arguments::in_order(buffers, [heads?, dim?, rows?, stride?, first?, count?])
-                    .constant(9, root.to_ne_bytes());
-            // SAFETY: as for this function.
-            unsafe { base::launch(self.backend, batch, &launch, arguments) }?;
-        }
-        Ok(())
-    }
-
-    /// Records the picks of the row at `place` into `out`: `kept` blocks, from `ids` if given (by place if they say so, else best
-    /// first), else the first. Without ids, `other` is bound in their place, and not read.
-    ///
-    /// # Safety
-    ///
-    /// `ids` must hold `kept` ids, and `out` a row of picks.
-    unsafe fn place(
-        &self,
-        batch: &mut Batch,
-        [ids, other]: [Option<(View, bool)>; 2],
-        out: View,
-        place: usize,
-        kept: usize,
-    ) -> Result<()> {
-        let index = self.index;
-        let listed = ids
-            .as_ref()
-            .map_or(0, |(_, by_place)| 1 + usize::from(*by_place));
-        let (ids, other) = (ids.map(|(ids, _)| ids), other.map(|(other, _)| other));
         let launch = Launch {
-            kernel: Kernel::new(Family::Attn, "place_picks", &["uint".into()]),
-            grid: Grid::Groups([1, 1, 1]),
-            group: [WRITERS, 1, 1],
-        };
-        let bound = ids
-            .or(other)
-            .ok_or_else(|| Error::Shape("picks without ids".into()))?;
-        let buffers = [(bound, Use::Read), (out, Use::Write)];
-        // Kernels count through the place after it.
-        constant(place + 1)?;
-        let sizes = [
-            place,
-            kept,
-            index.block,
-            index.picks(),
-            usize::from(index.tail),
-            // 1 for ids best first, 2 for ids by place.
-            listed,
-        ];
-        let [place, kept, block, picks, tail, listed] = sizes.map(constant);
-        let arguments =
-            Arguments::in_order(buffers, [place?, kept?, block?, picks?, tail?, listed?]);
-        // SAFETY: as for this function.
-        unsafe { base::launch(self.backend, batch, &launch, arguments) }
-    }
-}
-
-impl Sequence<'_> {
-    /// Records, for each of `ranking`'s rows of `scores` (row and blocks it sees), the ids of its best `keep` blocks, by place, into its
-    /// row of `ids`, by a radix select over the scores' keys. Rows of scores and of ids are `strides` apart.
-    ///
-    /// # Safety
-    ///
-    /// Each row of `scores` must hold a score per block it sees, and of `ids` room for `keep`.
-    unsafe fn select(
-        &self,
-        batch: &mut Batch,
-        [scores, ids]: [&Buffer; 2],
-        ranking: &[(usize, usize)],
-        keep: usize,
-        [stride, kept]: [usize; 2],
-    ) -> Result<()> {
-        let rows = ranking.len();
-        let words =
-            |values: Vec<u32>| -> Vec<u8> { values.iter().flat_map(|w| w.to_ne_bytes()).collect() };
-        let mut start = Vec::with_capacity(4 * rows);
-        let word = |v: usize| {
-            u32::try_from(v).map_err(|_| Error::Unsupported("more than 2^32 blocks, on Metal"))
-        };
-        for &(row, seen) in ranking {
-            start.extend([0, word(keep)?, word(seen)?, word(row)?]);
-        }
-        let state = self.backend.upload(&TensorView::new(
-            TensorDesc::new(DType::U32, [rows, 4]),
-            &words(start),
-        )?)?;
-        let counts = self
-            .backend
-            .alloc(&TensorDesc::new(DType::U32, [rows, 256]))?;
-        let most = ranking.iter().map(|&(_, seen)| seen).max().unwrap_or(0);
-        let chunks = most.div_ceil(CHUNK);
-        let kernel = |name| Kernel::new(Family::Attn, name, &["float".into()]);
-        for shift in [24, 16, 8, 0] {
-            let count = Launch {
-                kernel: kernel("radix_count"),
-                grid: Grid::Groups([chunks, rows, 1]),
-                group: [256, 1, 1],
-            };
-            let buffers = [
-                (view(scores), Use::Read),
-                (view(&state), Use::Read),
-                (view(&counts), Use::Write),
-            ];
-            let arguments =
-                Arguments::in_order(buffers, [constant(stride)?, shift, constant(CHUNK)?]);
-            // SAFETY: as for this function; each row's counts are its own 256 words.
-            unsafe { base::launch(self.backend, batch, &count, arguments) }?;
-            let pick = Launch {
-                kernel: kernel("radix_pick"),
-                grid: Grid::Groups([rows, 1, 1]),
-                group: [1, 1, 1],
-            };
-            let arguments = Arguments::default()
-                .buffer(1, view(&state), Use::Write)
-                .buffer(2, view(&counts), Use::Write)
-                .constant(4, shift.to_ne_bytes());
-            // SAFETY: as above.
-            unsafe { base::launch(self.backend, batch, &pick, arguments) }?;
-        }
-        let keep = Launch {
-            kernel: kernel("radix_keep"),
-            grid: Grid::Groups([rows, 1, 1]),
-            group: [WRITERS, 1, 1],
+            kernel: Kernel::new(Family::Attn, "pooled_scores", &[scalar.to_string()]),
+            grid: Grid::Groups([count.div_ceil(SCORED), 1, 1]),
+            group: [8 * SCORED, 1, 1],
         };
         let buffers = [
-            (view(scores), Use::Read),
-            (view(&state), Use::Read),
-            (view(ids), Use::Write),
+            (queries.clone(), Use::Read),
+            (pooled.clone(), Use::Read),
+            (scores.clone(), Use::Write),
         ];
-        let arguments = Arguments::in_order(buffers, [constant(stride)?, constant(kept)?]);
-        // SAFETY: as for this function; each row writes `keep` ids into its own row.
-        unsafe { base::launch(self.backend, batch, &keep, arguments) }
+        let sizes = [params.heads, params.dim, rows, stride, *first, count].map(constant);
+        let [heads, dim, rows, stride, first, count] = sizes;
+        let arguments =
+            Arguments::in_order(buffers, [heads?, dim?, rows?, stride?, first?, count?])
+                .constant(9, params.divisor.to_ne_bytes());
+        // SAFETY: as for this function.
+        unsafe { base::launch(backend, batch, &launch, arguments) }?;
     }
-
-    /// Records the picks of `rows` rows of a sequence from place `first` on: queries from row `at` of `queries`, picks to row `at` of
-    /// `out`. Rows that see more blocks than they keep score them, from `runs`, as far as the tile's last row sees.
-    ///
-    /// # Safety
-    ///
-    /// The buffers must hold the rows, and the runs the blocks they see.
-    unsafe fn tile(
-        &self,
-        batch: &mut Batch,
-        queries: &Buffer,
-        runs: &[(View, usize, usize)],
-        out: &Buffer,
-        [at, first, rows]: [usize; 3],
-    ) -> Result<()> {
-        let index = self.index;
-        let most = (first + rows) / index.block;
-        let (width, picks) = (index.heads * index.dim, index.picks());
-        let keep = index.topk / index.block;
-        let seen = |r: usize| (first + r + 1) / index.block;
-        let ranks = |r: &usize| keep > 0 && seen(*r) > keep;
-        let mut lists = vec![None; rows];
-        if (0..rows).any(|r| ranks(&r)) {
-            let values = |dtype, width| self.backend.alloc(&TensorDesc::new(dtype, [rows, width]));
-            let scores = values(DType::F32, most)?;
-            let asked = view(queries).part(self.dtype, at * width, rows * width);
-            // SAFETY: as for this function, and the scores hold a row of `most` each.
-            unsafe { self.score(batch, &asked, runs, rows, most, &view(&scores)) }?;
-            let ranking: Vec<_> = (0..rows).filter(ranks).map(|r| (r, seen(r))).collect();
-            let part = |buffer: &Buffer, r: usize, dtype, width| {
-                view(buffer).part(dtype, r * width, width)
-            };
-            if most > BY_THRESHOLD {
-                let ids = values(DType::U32, keep)?;
-                // SAFETY: each row's scores hold a score per block it sees, and its ids room for `keep`.
-                unsafe { self.select(batch, [&scores, &ids], &ranking, keep, [most, keep]) }?;
-                for &(r, _) in &ranking {
-                    lists[r] = Some((part(&ids, r, DType::U32, keep), true));
-                }
-            } else {
-                let (ids, more) = (values(DType::U32, most)?, values(DType::U32, most)?);
-                let lanes: Vec<_> = ranking
-                    .iter()
-                    .map(|&(r, seen)| {
-                        let ids = [
-                            part(&ids, r, DType::U32, most),
-                            part(&more, r, DType::U32, most),
-                        ];
-                        let scores = part(&scores, r, DType::F32, most);
-                        ([seen, keep], Lane { scores, ids })
-                    })
-                    .collect();
-                let ranked: Vec<_> = lanes.iter().map(|(sizes, lane)| (*sizes, lane)).collect();
-                // SAFETY: each lane holds a score per block it sees, and room for as many ids.
-                let best = unsafe { best(self.backend, batch, Scalar::F32, &ranked) }?;
-                for (&(r, _), list) in ranking.iter().zip(best) {
-                    lists[r] = Some((list, false));
-                }
-            }
-        }
-        for (r, ids) in lists.into_iter().enumerate() {
-            let kept = if ids.is_some() {
-                keep
-            } else {
-                seen(r).min(keep)
-            };
-            let row = view(out).part(DType::U32, (at + r) * picks, picks);
-            // SAFETY: the ids hold the row's best, and the row its picks.
-            unsafe {
-                self.place(
-                    batch,
-                    [ids, Some((view(queries), false))],
-                    row,
-                    first + r,
-                    kept,
-                )
-            }?;
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
-impl PickBlocks for Backend {
-    fn pick_blocks(
+impl RectifiedScores for Backend {
+    fn rectified_scores(
         &self,
         batch: &mut Batch,
-        dtype: DType,
-        index: &PooledIndex,
-        queries: &Buffer,
-        sequences: &[PooledRows<'_, Self>],
+        params: &RectifiedParams,
+        queries: &CacheRows<'_, Self>,
+        sequences: &[ScoredRows<'_, Self>],
+        counts: &[usize],
         out: &mut Buffer,
     ) -> Result<()> {
-        check_pick_blocks::<Self>(dtype, index, queries, sequences, out)?;
-        let sequence = Sequence {
-            backend: self,
-            index,
-            dtype,
-            scalar: Scalar::new(dtype)?,
-        };
-        let per = (ASKED / (index.heads * index.dim)).min(ROWS);
+        check_rectified_scores::<Self>(params, queries, sequences, counts, out)?;
+        let scalar = Scalar::new(params.dtype)?;
+        let width = params.heads * params.dim;
+        let per = (ASKED / width).min(ROWS);
         if per == 0 {
             return Err(Error::Unsupported(
                 "index queries of more than 4,096 values, on Metal",
@@ -349,14 +124,211 @@ impl PickBlocks for Backend {
         batch.atomically(|batch| {
             let mut at = 0;
             for s in sequences {
-                let most = (s.start + s.rows) / index.block;
-                let runs = sequence.runs(&s.pooled, most);
+                let held: usize = s.keys.iter().map(|k| k.rows).sum();
+                let most = counts[at..at + s.rows].iter().copied().max().unwrap_or(0);
+                let runs = runs(&s.keys, params.dtype, params.dim, most.min(held));
                 for tile in (0..s.rows).step_by(per) {
-                    let sizes = [at + tile, s.start + tile, per.min(s.rows - tile)];
-                    // SAFETY: the checked sizes say that the buffers hold the rows, and the runs the blocks.
-                    unsafe { sequence.tile(batch, queries, &runs, out, sizes) }?;
+                    let rows = per.min(s.rows - tile);
+                    let first = at + tile;
+                    // Each tile through the most keys any of its rows scores.
+                    let keys = counts[first..first + rows]
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(0);
+                    let keys = keys.min(held);
+                    if keys == 0 {
+                        continue;
+                    }
+                    let asked = view(queries.buffer).part(
+                        params.dtype,
+                        (queries.start + first) * width,
+                        rows * width,
+                    );
+                    let scores =
+                        view(out).part(DType::F32, first * params.places, rows * params.places);
+                    let sizes = [rows, keys, params.places];
+                    // SAFETY: the checked sizes say that the buffers hold the rows, and the runs the keys.
+                    unsafe {
+                        score(
+                            self,
+                            batch,
+                            (params, scalar),
+                            (&asked, &runs),
+                            sizes,
+                            &scores,
+                        )
+                    }?;
                 }
                 at += s.rows;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Records each row's best `keep` of its first `counts` of `places` scores, ascending, then unpicked, by a radix select over the
+/// scores' keys.
+///
+/// # Safety
+///
+/// The buffers must hold `rows` rows of scores, counts and picks.
+unsafe fn select(
+    backend: &Backend,
+    batch: &mut Batch,
+    [scores, counts, out]: [&Buffer; 3],
+    rows: usize,
+    PickParams { places, keep }: PickParams,
+) -> Result<()> {
+    let kernel = |name, kind: &str| Kernel::new(Family::Attn, name, &[kind.into()]);
+    let state = backend.alloc(&TensorDesc::new(DType::U32, [rows, 4]))?;
+    // Zeros, as each pass leaves them.
+    let bins = backend.alloc(&TensorDesc::new(DType::U32, [rows, 256]))?;
+    let start = Launch {
+        kernel: kernel("radix_start", "uint"),
+        grid: Grid::Groups([rows, 1, 1]),
+        group: [keep.min(WRITERS), 1, 1],
+    };
+    let buffers = [
+        (view(counts), Use::Read),
+        (view(&state), Use::Write),
+        (view(out), Use::Write),
+    ];
+    let arguments = Arguments::in_order(buffers, [constant(places)?, constant(keep)?]);
+    // SAFETY: as for this function.
+    unsafe { base::launch(backend, batch, &start, arguments) }?;
+    for shift in [24, 16, 8, 0] {
+        let count = Launch {
+            kernel: kernel("radix_count", "float"),
+            grid: Grid::Groups([places.div_ceil(CHUNK), rows, 1]),
+            group: [256, 1, 1],
+        };
+        let buffers = [
+            (view(scores), Use::Read),
+            (view(&state), Use::Read),
+            (view(&bins), Use::Write),
+        ];
+        let arguments = Arguments::in_order(buffers, [constant(places)?, shift, constant(CHUNK)?]);
+        // SAFETY: as for this function; each row's bins are its own 256 words.
+        unsafe { base::launch(backend, batch, &count, arguments) }?;
+        let pick = Launch {
+            kernel: kernel("radix_pick", "float"),
+            grid: Grid::Groups([rows, 1, 1]),
+            group: [1, 1, 1],
+        };
+        let arguments = Arguments::default()
+            .buffer(1, view(&state), Use::Write)
+            .buffer(2, view(&bins), Use::Write)
+            .constant(4, shift.to_ne_bytes());
+        // SAFETY: as above.
+        unsafe { base::launch(backend, batch, &pick, arguments) }?;
+    }
+    let kept = Launch {
+        kernel: kernel("radix_keep", "float"),
+        grid: Grid::Groups([rows, 1, 1]),
+        group: [WRITERS, 1, 1],
+    };
+    let buffers = [
+        (view(scores), Use::Read),
+        (view(&state), Use::Read),
+        (view(out), Use::Write),
+    ];
+    let arguments = Arguments::in_order(buffers, [constant(places)?, constant(keep)?]);
+    // SAFETY: as for this function; each row writes its ids into its own row.
+    unsafe { base::launch(backend, batch, &kept, arguments) }
+}
+
+impl PickBest for Backend {
+    fn pick_best(
+        &self,
+        batch: &mut Batch,
+        params: &PickParams,
+        scores: &Buffer,
+        counts: &Buffer,
+        mask: Option<&Buffer>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let rows = check_pick_best::<Self>(params, scores, counts, mask, out)?;
+        if mask.is_some() {
+            return Err(Error::Unsupported("a mask of eligible places, on Metal"));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        if params.places > BY_THRESHOLD {
+            // SAFETY: the checked sizes say that the buffers hold the rows.
+            return batch.atomically(|batch| unsafe {
+                select(self, batch, [scores, counts, out], rows, *params)
+            });
+        }
+        let launch = Launch {
+            kernel: Kernel::new(Family::Attn, "pick_counted", &["float".into()]),
+            grid: Grid::Groups([rows, 1, 1]),
+            group: [params.places, 1, 1],
+        };
+        let buffers = [
+            (view(scores), Use::Read),
+            (view(counts), Use::Read),
+            (view(out), Use::Write),
+        ];
+        let arguments =
+            Arguments::in_order(buffers, [constant(params.places)?, constant(params.keep)?]);
+        // SAFETY: the checked sizes say that the buffers hold the rows, and a row's places fit a threadgroup.
+        unsafe { base::launch(self, batch, &launch, arguments) }
+    }
+}
+
+impl ExpandBlocks for Backend {
+    fn expand_blocks(
+        &self,
+        batch: &mut Batch,
+        index: &PooledIndex,
+        spans: &[Span],
+        ids: Option<&Buffer>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_expand_blocks::<Self>(index, spans, ids, out)?;
+        let (keep, picks) = (index.topk / index.block, index.picks());
+        // Kernels count through the place after each row's.
+        let end = (spans.iter().filter(|s| s.rows > 0))
+            .map(|s| s.start + s.rows)
+            .max()
+            .unwrap_or(0);
+        for n in [end, picks, keep, index.block] {
+            constant(n)?;
+        }
+        batch.atomically(|batch| {
+            let places = spans.iter().flat_map(|s| s.start..s.start + s.rows);
+            let mut ranked = 0;
+            for (r, place) in places.enumerate() {
+                let seen = (place + 1) / index.block;
+                let kept = seen.min(keep);
+                let ranks = keep > 0 && seen > keep;
+                let listed = (ids.filter(|_| ranks))
+                    .map(|ids| view(ids).part(DType::U32, ranked * keep, keep));
+                ranked += usize::from(ranks);
+                let launch = Launch {
+                    kernel: Kernel::new(Family::Attn, "place_picks", &["uint".into()]),
+                    grid: Grid::Groups([1, 1, 1]),
+                    group: [WRITERS, 1, 1],
+                };
+                let row = view(out).part(DType::U32, r * picks, picks);
+                // Without ids, the output is bound in their place, and not read.
+                let bound = listed.clone().unwrap_or_else(|| row.clone());
+                let buffers = [(bound, Use::Read), (row, Use::Write)];
+                let sizes = [
+                    place,
+                    kept,
+                    index.block,
+                    picks,
+                    usize::from(index.tail),
+                    usize::from(listed.is_some()),
+                ];
+                let [place, kept, block, picks, tail, listed] = sizes.map(constant);
+                let arguments =
+                    Arguments::in_order(buffers, [place?, kept?, block?, picks?, tail?, listed?]);
+                // SAFETY: the checked sizes say that the ids hold the row's, and the output its places.
+                unsafe { base::launch(self, batch, &launch, arguments) }?;
             }
             Ok(())
         })
@@ -414,11 +386,11 @@ impl PoolKeys for Backend {
 #[cfg(test)]
 mod tests {
     use rheon_core::{Backend as _, Completion as _, DType, Queue as _, TensorDesc, TensorView};
-    use rheon_layers_attn::{BlockOrder, PooledIndex, best_blocks};
+    use rheon_layers_attn::{BlockOrder, PickParams, UNPICKED, best_blocks};
 
-    use super::{Backend, Scalar, Sequence};
+    use super::{Backend, select};
 
-    /// Each row's best `keep` blocks by place, as `select` picks them from `rows` of scores.
+    /// Each row's best `keep` blocks by place, as `select` picks them from `rows` of scores, then unpicked.
     fn selected(backend: &Backend, rows: &[Vec<f32>], keep: usize) -> Vec<Vec<u32>> {
         let most = rows.iter().map(Vec::len).max().unwrap();
         let mut all = vec![0.0_f32; rows.len() * most];
@@ -430,32 +402,30 @@ mod tests {
         let scores = backend
             .upload(&TensorView::new(desc, &bytes).unwrap())
             .unwrap();
+        let counts: Vec<u8> = (rows.iter())
+            .flat_map(|row| u32::try_from(row.len()).unwrap().to_le_bytes())
+            .collect();
+        let desc = TensorDesc::new(DType::U32, [rows.len()]);
+        let counts = backend
+            .upload(&TensorView::new(desc, &counts).unwrap())
+            .unwrap();
         let ids = backend
             .alloc(&TensorDesc::new(DType::U32, [rows.len(), keep]))
             .unwrap();
-        let index = PooledIndex {
-            heads: 1,
-            dim: 1,
-            topk: keep,
-            block: 1,
-            tail: false,
-        };
-        let sequence = Sequence {
-            backend,
-            index: &index,
-            dtype: DType::F32,
-            scalar: Scalar::F32,
-        };
-        let ranking: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .map(|(r, row)| (r, row.len()))
-            .collect();
+        let params = PickParams { places: most, keep };
         let queue = backend.new_queue().unwrap();
         let mut batch = queue.batch();
-        // SAFETY: each row of scores holds a score per block it sees, and of ids room for `keep`.
-        unsafe { sequence.select(&mut batch, [&scores, &ids], &ranking, keep, [most, keep]) }
-            .unwrap();
+        // SAFETY: the buffers hold the rows' scores, counts and picks.
+        unsafe {
+            select(
+                backend,
+                &mut batch,
+                [&scores, &counts, &ids],
+                rows.len(),
+                params,
+            )
+        }
+        .unwrap();
         queue.commit(batch).wait_host().unwrap();
         let words: Vec<u32> = ids
             .to_bytes()
@@ -480,7 +450,9 @@ mod tests {
                     &mut scratch,
                     &mut out,
                 );
-                out.iter().map(|&b| u32::try_from(b).unwrap()).collect()
+                let mut ids: Vec<u32> = out.iter().map(|&b| u32::try_from(b).unwrap()).collect();
+                ids.resize(keep, UNPICKED);
+                ids
             })
             .collect()
     }
@@ -514,7 +486,11 @@ mod tests {
                 }
             })
             .collect();
-        let rows = [zeros, nan, ties];
+        // Fewer than kept, all of them kept whatever their scores.
+        let few: Vec<f32> = (0..40)
+            .map(|b| if b % 3 == 0 { f32::NAN } else { -(b as f32) })
+            .collect();
+        let rows = [zeros, nan, ties, few];
         let backend = Backend::new().unwrap();
         assert_eq!(selected(&backend, &rows, keep), best(&rows, keep));
     }

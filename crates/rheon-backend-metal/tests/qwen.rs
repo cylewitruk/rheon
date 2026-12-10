@@ -35,6 +35,7 @@ use rows::{floats, gpu::near};
 mod both;
 #[path = "../../rheon-decoder/tests/host/mod.rs"]
 mod host;
+mod recorded;
 mod rows;
 
 type Source = Arc<Safetensors<Vec<u8>>>;
@@ -585,6 +586,61 @@ fn qwen4_is_near_the_cpus() {
             )
         };
         agree(&format!("qwen4 {kind}"), &got, &want, config.vocab);
+    }
+}
+
+/// Qwen4's logits on Metal and the CPU, a prompt then decoded tokens, as recorded.
+#[test]
+fn qwen4_logits_are_those_recorded() {
+    let bytes =
+        |values: Vec<f32>| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    for kind in ["moe", "dense"] {
+        let (config, source) = (qwen4::config(kind), source("rheon-arch-qwen4", kind));
+        let tokens = tokens(&source);
+        let n = tokens.len();
+        let cuts = [n - 2, 1, 1];
+        let (cpu, gpu) = (Arc::new(Cpu::new()), Arc::new(metal()));
+        let [on_cpu, on_metal] = if kind == "moe" {
+            [
+                read(
+                    |m| m.state().unwrap(),
+                    &cpu,
+                    &qwen4::moe(Arc::clone(&cpu), &config, &source),
+                    &config,
+                    &tokens,
+                    &cuts,
+                ),
+                read(
+                    |m| m.state().unwrap(),
+                    &gpu,
+                    &qwen4::moe(Arc::clone(&gpu), &config, &source),
+                    &config,
+                    &tokens,
+                    &cuts,
+                ),
+            ]
+        } else {
+            [
+                read(
+                    |m| m.state().unwrap(),
+                    &cpu,
+                    &qwen4::dense(Arc::clone(&cpu), &config, &source),
+                    &config,
+                    &tokens,
+                    &cuts,
+                ),
+                read(
+                    |m| m.state().unwrap(),
+                    &gpu,
+                    &qwen4::dense(Arc::clone(&gpu), &config, &source),
+                    &config,
+                    &tokens,
+                    &cuts,
+                ),
+            ]
+        };
+        recorded::check(&format!("qwen4_{kind}_cpu"), &bytes(on_cpu));
+        recorded::check_gpu(&format!("qwen4_{kind}_metal"), &bytes(on_metal));
     }
 }
 

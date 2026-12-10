@@ -295,6 +295,57 @@ above a number, moves from `arch-qwen4` to `rheon-layers-embed`. Three families:
 - **Chat:** the format of `encoding/encoding.py` (thinking modes, `reasoning_effort`, DSML tool calls), its `test_encoding.py` cases as
   fixtures.
 
+### GLM-5 and Qwen4 on the shared pieces
+
+Each family's bytes are recorded before anything moves, then held.
+
+- **GLM-5's pooled keys.** Its index lives in each backend's `LatentAttention`, which pools there through that backend's `PoolGated`,
+  given exactly the rows of the blocks a step completes: the CPU with the function its `pool_gated` runs, Metal and CUDA with their
+  `pool` kernels, which become their `PoolGated`. `PoolParams` gains the zero its weighted sum starts from (`SumFrom`): `Positive`,
+  as torch adds (DeepSeek's reference), or `Negative`, as adding from the first term does (GLM-5's, on every backend); they differ
+  only where every term is `-0`. Each backend keeps its own `exp` and maximum (the CPU's drops NaN, Metal's keeps it). Until step 7,
+  Metal and CUDA pool only GLM-5's form, values and gates of `T` with offsets, and refuse others. `arch-glm5` doesn't change, and its
+  choice of blocks stays its own: it reads them best first, which `PickBest` doesn't give.
+- **Qwen4's picks.** `PickBlocks` gives way to three steps, put together in one public function of `rheon-mixers`' `indexed`
+  module (`pick_places`) that the `Indexed` mixer calls, each step a contract of `layers-attn`. A row at place `p` sees its
+  `(p + 1) / block` complete blocks and keeps `keep = topk / block`; it ranks if `keep > 0` and it sees more. Only rows that rank are
+  scored and picked, within a sequence the step's last, in groups of at most 64 rows, each as wide as its last row sees; their
+  queries are read where they are.
+  1. `RectifiedScores` (new): `[rows, places]` `f32`, of each row of the queries (rows of a buffer), the score of each of its
+     sequence's first `min(count, keys)` keys `k`, `(Σ_h max(q_h · k, 0)) / divisor`, in `f32` from the first head, `max` keeping NaN,
+     `count` the row's own, given on the host; its other places are unspecified. Qwen4's divisor is `f32(√dim)`, the root taken in
+     `f64`. `IndexScores` stays DeepSeek's, weighted, with its profiles; GLM-5's scores are of neither form.
+  2. `PickBest` of `keep`, each ranking row's count its complete blocks, uploaded as DeepSeek's are.
+  3. `ExpandBlocks` (new): each row's blocks to places, `[rows, picks]` `u32`, `picks = keep · block + (tail ? block - 1 : 0)` as
+     `PooledIndex::picks` gives it: the places of each block it reads, in the order given, then at once, if `tail`, those of its
+     unfinished block through its own, then `UNPICKED` to the end. A row that ranks reads its row of ids (`[ranking rows, keep]`, in
+     order) up to the first `UNPICKED` or block it doesn't see (none if it begins with one); any other reads its first `min((p + 1) /
+     block, keep)`. Rows are given as spans (`Span`), each place representable as a pick.
+
+  With no row that ranks, scores and `PickBest` don't run. `PickBlocks` and `PooledRows` go, the scan benchmark moving onto the
+  function; `best_blocks` stays, for GLM-5. The bytes stay: `rank` decides both choices, both write blocks ascending, and a row with
+  no more blocks than it keeps keeps them all. Scores take the scratch of `PickBlocks`' tiles of rows held together, with groups of
+  64 rows for its tiles of 8.
+- **On Metal:** `RectifiedScores` from `pooled_scores`, tiles of rows of one sequence, each scoring through the largest count of its
+  rows; `PickBest` from a selection by counting, all rows at once, up to 768 places (`pick_counted`, which writes the kept ascending),
+  and the radix select above, each row's count read on the device (a mask refused until step 7); `ExpandBlocks` from `place_picks`,
+  which stops at a row's first `UNPICKED`. Speed, with the scan benchmark built from the code before the move and after, as two
+  executables on one harness, their picks checked: the checkpoint's index (4 heads of 128) and the dense default (16 of 256), one-row
+  decode, four-row batches, contiguous and grown keys, tiles across 768 and 769 blocks, a decoded row beside sequences of other
+  lengths, prompts of several tiles. A paired 95% interval of new elapsed time over old for a fixed workload wholly above `1/0.95` is
+  a slowdown, fixed before this lands; one across it takes more pairs.
+- **On CUDA:** GLM-5's `pool` kernels become CUDA's `PoolGated`. Qwen4 has no CUDA path.
+- **Recorded bytes.** From the code before the move, on an Apple silicon host, Metal's tests record: GLM-5's made-up model's logits, a
+  prompt in pieces, a draft and decoded tokens, in both profiles, `f32` and `bf16`, dense and 4-bit, on the CPU and Metal; each fixture
+  layer's output, latents, index keys, gates and pooled keys on both; Qwen4's made-up models' logits on both; and the padded `u32`
+  picks of the mixer's function (calling `PickBlocks` then) on the CPU (Metal's are held equal to them row by row) for several indexes,
+  the budget of none and the tail on and off, sequences of unequal lengths with keys cut into segments, rows of ties, NaN and both
+  zeros, a step across the budget and a decoded row. Focused cases join them: a pooled channel of `-0` keys under each `SumFrom`, and
+  counts of none, equal to the budget and over it. Beside them, the revision, device class and toolchain they were recorded with. After
+  the move the same runs give them byte for byte. CUDA's kernels keep their arithmetic and change only which trait encodes them; their
+  tests run once with the CPU in the device's place, labelled so, and CUDA's `Native` bytes stay unproven until the old and new code
+  run on one device.
+
 ## Crates
 
 | Crate | What changes |
@@ -305,7 +356,7 @@ above a number, moves from `arch-qwen4` to `rheon-layers-embed`. Three families:
 | `rheon-tokens` | An id's raw spelling |
 | `rheon-quant-fp` (new) | FP8 and FP4 with block scales; inputs rounded; tables of values and scales |
 | `rheon-layers-base` | `RoundBlocks`, `RowBlockMax` |
-| `rheon-layers-attn` | Rotation options, `Scaling::Yarn`, turning back; `AttendPicked` over sources; `PoolGated`; `PickBest` |
+| `rheon-layers-attn` | Rotation options, `Scaling::Yarn`, turning back; `AttendPicked` over sources; `PoolGated` (`SumFrom`); `PickBest`; `RectifiedScores`, `ExpandBlocks` |
 | `rheon-layers-residual` | The values of `HyperParams`; `pre` carried with the streams |
 | `rheon-layers-ffn`, `rheon-layers-moe` | SwiGLU rounding; the weight on the activation; the `f32` sum with the shared expert |
 | `rheon-layers-embed` | `fill` and `stop`; a map of token ids; the prime search |
@@ -315,7 +366,7 @@ above a number, moves from `arch-qwen4` to `rheon-layers-embed`. Three families:
 | `rheon-parallel-expert` | Each pick's weight in the request to an owning peer |
 | `rheon-backend-cpu`, `-metal`, `-cuda` | The families above; MX products (MLX's kernels on Metal); attention of 512 |
 | `rheon-arch-deepseek4` (new) | Above |
-| `rheon-arch-glm5`, `rheon-arch-qwen4` | Onto `PoolGated`, `PickBest` and the prime search, bytes unchanged |
+| `rheon-arch-glm5`, `rheon-arch-qwen4` | GLM-5's pooling onto `PoolGated` in each backend; Qwen4's picks through `RectifiedScores`, `PickBest` and `ExpandBlocks` in `rheon-mixers`' `Indexed` (`PickBlocks` gone, `Qwen4Ops` bounds); bytes unchanged |
 | `rheon` | A `deepseek4` feature; `ready::deepseek_v41` |
 
 ## Order
@@ -326,7 +377,7 @@ above a number, moves from `arch-qwen4` to `rheon-layers-embed`. Three families:
 | 2 | On the CPU, each shared piece against the reference and its own definition: rotation options, YaRN, turning back; `AttendPicked` over sources; `PoolGated`; `PickBest` and `RowBlockMax`; the arithmetic values; `fill` and `stop`; tables with scales | Bounds calibrated apart from the inputs checked, and shown to fail a plausible wrong variant; `PickBest` with none eligible, fewer than `k`, and a partly visible newest block; the head's last norm on a row where rounding once and twice differ, and logits that tie in `bf16`; experts with unequal weights on the plain and split paths |
 | 3 | The decoder's state uses and values of the step; `HyperConnections` as a `Shortcut` with `pre` carried | A made-up decoder whose part writes its own state, reads another part's state of the same step, and passes a value made from its own input to a part three later, whole and cut before that reader |
 | 4 | `arch-deepseek4` on the CPU: a made-up model with every kind of layer in the checkpoint's pattern, budgets small enough that candidates and entries are evicted, a window shorter than the prompt; the read's weights in blocks (`Weighting`) | Under `Replay`: each layer's attention, from the reference's own inputs, its heads' values (before the grouped output rounds them) within a step of `T` of the reference's and its output the reference's to the bit in every row whose heads' values are; every layer's logits whole, finite, each within `E = 10^-6 · max_i abs(reference logit_i)` of the row, a row past it only with its difference traced to its first value and explained, and held to its measurement, and the best token the same in every row whose two best reference logits are more than `2E` apart. Under `Native`: each index alone, on the reference's inputs, its candidate blocks and then, under the same candidates, its picks by the score-error rule, each score's allowance `c · Σ_h abs(w_h · relu(q_h · k))` plus a floor, `c` and the floor calibrated on a draw apart from the fixture; the whole model by the invariances; the read by its definition at 63, 64 and 65 total slots of blocks of 64, a block crossing from the window to the entries, a larger score in a later block, padding that moves a pick across slot 64 (a short prompt, a decoded row whose window isn't full), each layout against its own definition, a row with no pick, a NaN sink of one of two heads, and a case where `Blocks` and `Wide` differ; the token map, multipliers, offsets and ids whole; a prompt cut inside a compression group and inside a candidate block; a newest block that wins only by being pinned; a change to a later entry that changes no earlier pick; each layer's picks; zero, partial and full checked prefixes, a fork inside a group, each branch continued differently, against a replay (raw rows, gates, entries, hash history); causality; a row beside another of another length; the invariances in both profiles |
-| 5 | GLM-5 and Qwen4 onto the shared pieces | Bytes frozen first, then unchanged: GLM-5 in both profiles on the CPU and Metal, and `Native` on CUDA (which has only that), Qwen4's picks; results with the CPU standing in for a device labelled apart from runs on it |
+| 5 | GLM-5 and Qwen4 onto the shared pieces | Bytes frozen first, then unchanged: GLM-5 in both profiles on the CPU and Metal, and `Native` on CUDA (which has only that; pending a device), Qwen4's picks; results with the CPU standing in for a device labelled apart from runs on it; Qwen4's index on Metal no slower |
 | 6 | Device work measured alone: MX products and the input's rounding, attention of 512 over two sources, `PoolGated`, `PickBest`, the grouped output, launches and scratch | Alternatives at named prompt and decode sizes, then one chosen |
 | 7 | Metal, and CUDA on the CPU's terms | Near the CPU; step 4's invariances byte for byte on Metal; which tests ran on a device and which with the CPU in its place |
 | 8 | The real checkpoint on one host, from its shards: experts and tables from disk, the chat format, the ready-made engine, serving | Teacher-forced logits and picks against the reference on a cut (the same selected weights, table rows remapped, on both sides); greedy tokens, labelled apart; prompt and decode rates, peak memory, bytes read, hits |
@@ -458,6 +509,29 @@ and picks, candidates, heads' values and outputs.
   keys and the n-grams' history, as the logits after them); a later entry or token changing no earlier pick or row; sequences of
   other places and lengths side by side as alone; writes into states of other tensors or groups, and keys short of what rows see,
   refused.
+
+Step 5 is built. GLM-5's latent attention pools its index keys through each backend's `PoolGated` (`SumFrom::Negative`; DeepSeek's is
+`Positive`), and Qwen4's picks run through `rheon-mixers`' `pick_places`: `RectifiedScores` of the rows that rank, `PickBest`, and
+`ExpandBlocks`. `PickBlocks` and `PooledRows` are gone; Metal gained `RectifiedScores`, `PickBest` (`pick_counted` up to 768 places,
+the radix select above, from counts on the device) and `ExpandBlocks`, and Metal and CUDA a `PoolGated` of GLM-5's form.
+
+- **Bytes:** recorded from the code before the move, on an Apple silicon host's GPU and CPU
+  (`rheon-backend-metal/tests/fixtures/recorded`, with the revision and toolchain): GLM-5's logits in both profiles, `f32` and `bf16`,
+  dense and 4-bit, and each fixture layer's output and kept state with its pooled keys; Qwen4's logits; the mixer's picks for six
+  indexes, ties, NaN and both zeros. After the move all are the same byte for byte on both, on two hosts; the GPU's bytes are checked
+  on the kind of GPU they were recorded on (`gpu.txt`), as another kind's `exp` rounds otherwise, and elsewhere held near the CPU's.
+  Metal's `PickBest` and `ExpandBlocks` equal the CPU's for counts of none, under, equal to and over the budget and past the places, by
+  counting and by a threshold; a pooled channel of `-0` keeps the zero its sum starts from on the CPU, on Metal, and on CUDA's test run
+  once with the CPU in the device's place. CUDA's `Native` bytes on a device are still to be shown.
+- **Speed,** Qwen4's picks on Metal, the scan benchmark's harness built from the code before the move and after, the new time over the
+  old for a fixed workload (95% interval of 6 blocks of 100 samples each, 12 or 24 where 6 left it across the 5% bar), on an Apple
+  silicon host: with the checkpoint's index (4 heads of 128), decode and batches of four that rank by counting (2,051 and 3,071 places)
+  0.82 to 0.89, and from 3,075 to 131,072 places, contiguous and grown keys, the same, the largest upper end 1.050 (one row at 32,768
+  places, grown keys); below the budget (2,047) the same; the dense default's index (16 of 256) one row the same or 0.83 by counting,
+  four rows 0.44 to 0.66; prompts of 64 rows 0.29 to 0.61; a decoded row beside other sequences the same, or 0.91 beside four rows at
+  8,000. A first build was 10 to 20% slower decoding past the budget, from scanning a row's ids for `UNPICKED` with one thread, and 4%
+  slower counting at 768 places, from placing each kept id by counting those before it; scanning with the row's threads and placing by
+  a SIMD prefix sum removed both. A host with more GPU cores measured the build before its scores were grouped by 64 rows alike.
 
 ## Design documents
 

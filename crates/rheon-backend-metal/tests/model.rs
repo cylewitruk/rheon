@@ -24,6 +24,7 @@ use rheon_layers_moe::{Kept, Lists, OnHost};
 use rows::{floats, gpu::near};
 
 mod made;
+mod recorded;
 mod rows;
 
 const KINDS: [(DType, Format); 4] = [
@@ -88,6 +89,41 @@ fn logits_agree_with_the_cpus() {
                     near(&name, got, want, part);
                 }
             }
+        }
+    }
+}
+
+/// Each kind's logits on Metal and the CPU in both profiles, over a prompt in pieces, a draft and decoded tokens, as recorded.
+#[test]
+fn logits_are_those_recorded() {
+    let tokens = tokens(40);
+    let pieces = [(0..9, false), (9..30, false), (30..34, true)];
+    let decoded = (34..40).map(|at| (at..at + 1, false));
+    let shape = |range: &std::ops::Range<usize>, draft| {
+        if draft {
+            StepShape::Verify {
+                draft: range.len() - 1,
+            }
+        } else {
+            made::shape(range.len())
+        }
+    };
+    for (dtype, format) in KINDS {
+        for profile in [Replay, Native] {
+            let made = Made::new(dtype, format);
+            let config = || config(dtype).with_profile(profile);
+            let metal = metal(dtype, format, profile);
+            let cpu = Engine::on_demand(Arc::new(Cpu::new()), config(), &made, 12);
+            let (mut on_metal, mut on_cpu) = (metal.start(), cpu.start());
+            let (mut got, mut want) = (Vec::new(), Vec::new());
+            for (range, draft) in pieces.clone().into_iter().chain(decoded.clone()) {
+                let (piece, shape) = (&tokens[range.clone()], shape(&range, draft));
+                got.extend(metal.run(shape, &mut on_metal, piece).unwrap());
+                want.extend(cpu.run(shape, &mut on_cpu, piece).unwrap());
+            }
+            let name = format!("glm5_{dtype:?}_{format:?}_{profile:?}");
+            recorded::check_gpu(&format!("{name}_metal"), &got);
+            recorded::check(&format!("{name}_cpu"), &want);
         }
     }
 }

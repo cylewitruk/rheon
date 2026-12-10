@@ -21,7 +21,7 @@ pub use back::{
     Remade, RotationBack, StatesBack, Turn, WrittenGrads,
 };
 pub use delta::{GatedDelta, GatedDeltaLayer};
-pub use indexed::{Indexed, IndexedParams, IndexedTerms, IndexedWeights};
+pub use indexed::{Indexed, IndexedParams, IndexedRows, IndexedTerms, IndexedWeights, pick_places};
 pub use keys::{
     GatedGrouped, GatedGroupedTerms, GatedGroupedWeights, Grouped, GroupedTerms, GroupedWeights,
     Keys, KeysCx, KeysSlots,

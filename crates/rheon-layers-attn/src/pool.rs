@@ -15,6 +15,27 @@ pub struct PoolParams {
     pub width: usize,
     /// Rows of a block.
     pub block: usize,
+    /// The zero its weighted sums start from.
+    pub from: SumFrom,
+}
+
+/// The zero a sum starts from, which it keeps where every term is `-0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SumFrom {
+    /// `+0`, as torch adds.
+    Positive,
+    /// `-0`, the same as adding from the first term.
+    Negative,
+}
+
+impl SumFrom {
+    /// The zero itself.
+    pub const fn zero(self) -> f32 {
+        match self {
+            Self::Positive => 0.0,
+            Self::Negative => -0.0,
+        }
+    }
 }
 
 impl PoolParams {
@@ -28,8 +49,8 @@ impl PoolParams {
 pub trait PoolGated: Backend {
     /// Encodes, for each block of `block` consecutive rows of `values` and `gates`, `[blocks · block, width]` of type `inputs`, and
     /// each channel `c`, `T(Σ_j w_j · v_j)`, where `w = softmax_j(g_j + offset_j)` over the block's rows `j`: the largest of the
-    /// block's `g + offset` taken from each, then `exp`, their sum in order, and each divided by it, the weighted sum in order, all in
-    /// `f32`. `offset`, `[block, width]` `f32`, adds row `j`'s value to the block's row `j`; none adds nothing.
+    /// block's `g + offset` taken from each, then `exp`, their sum in order, and each divided by it, the weighted sum in order from
+    /// [`PoolParams::from`], all in `f32`. `offset`, `[block, width]` `f32`, adds row `j`'s value to the block's row `j`; none adds nothing.
     fn pool_gated(
         &self,
         batch: &mut Self::Batch,
