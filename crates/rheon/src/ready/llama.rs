@@ -5,9 +5,10 @@ use std::{fs, sync::Arc};
 use rheon_arch_llama::{Config, load};
 use rheon_core::{Dense as Stored, Result, TensorSource};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::{
-    family::{Dense, Family, Folder, LoadDense, Loaded},
+    family::{Dense, Family, Folder, LoadDense, Loaded, tagged_as},
     parts::failed,
     sections::{EngineSettings, HostSettings},
 };
@@ -41,6 +42,10 @@ impl Family for Llama {
     const PRESET: &'static str = PRESET;
     type Config = Config;
     type Kind = Dense;
+
+    fn tagged(document: &Value) -> bool {
+        tagged_as(document, &["llama"], &[])
+    }
 
     fn engine(settings: &Settings) -> &EngineSettings {
         &settings.engine
@@ -77,3 +82,22 @@ macro_rules! llama_on {
 llama_on!(rheon_backend_cpu::Backend);
 #[cfg(all(feature = "metal", target_os = "macos"))]
 llama_on!(rheon_backend_metal::Backend);
+
+/// Llama's text files: its `tokenizer.json`. Its chat format isn't ported, so it takes raw text only.
+#[cfg(feature = "chat")]
+mod text_files {
+    use std::path::Path;
+
+    use rheon_tokens::Tokens;
+
+    use super::{
+        super::text::{HasTokenizer, tokenizer_json},
+        Llama,
+    };
+
+    impl HasTokenizer for Llama {
+        fn tokenizer(dir: &Path) -> rheon_chat::Result<Tokens> {
+            tokenizer_json(dir)
+        }
+    }
+}

@@ -89,6 +89,7 @@ serde = { workspace = true, optional = true, features = ["derive", "std"] }
 serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
+rheon-chat = { workspace = true, features = ["made"] }
 rheon-parallel-expert.workspace = true
 rheon-transport.workspace = true
 

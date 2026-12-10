@@ -75,10 +75,11 @@ Rules:
 ## Builder
 
 `rheon::Engine::builder()` puts an engine together from a family's folder ([plan 40](../plans/40-text-runner.md)): its steps
-collect a backend (`with_backend`), a family and its folder (`with_model::<F>`), its settings (`with_settings`) and a rank's
-role (`routing` or `serving`, over the link a connector makes); `build` (or `serve_experts`) does the work, in order. A family
-(`rheon::family`) is what turns a folder into a model: `Family` apart from any backend, `LoadDense` or `LoadRouted` for each
-backend it loads on. Engines are still made directly too (`rheon_sched_single::Engine::new`); `rheon::ready::{routing, serving}`
+collect a backend (`with_backend`), a family and its folder (`with_model::<F>`), its settings (`with_settings`), its text files
+(`with_text` for its chat format, `with_tokenizer` for raw text; neither, and the engine takes ids) and a rank's role (`routing` or
+`serving`, over the link a connector makes); `build` (or `serve_experts`) does the work, in order. A family (`rheon::family`) is
+what turns a folder into a model: `Family` apart from any backend, `LoadDense` or `LoadRouted` for each backend it loads on, and
+`HasText` or `HasTokenizer` for what its text files hold. Engines are still made directly too (`rheon_sched_single::Engine::new`); `rheon::ready::{routing, serving}`
 put a rank together for any architecture, backend, store and link, and the builder over them.
 
 What it keeps:

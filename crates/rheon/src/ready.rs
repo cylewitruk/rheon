@@ -6,6 +6,15 @@
 
 #[cfg(all(feature = "builder", unix))]
 pub mod builder;
+#[cfg(all(
+    feature = "builder",
+    unix,
+    any(
+        feature = "llama",
+        all(any(feature = "glm5", feature = "qwen4"), feature = "quant-mlx")
+    )
+))]
+pub mod detect;
 #[cfg(all(feature = "builder", unix))]
 pub mod family;
 #[cfg(all(feature = "builder", unix, feature = "glm5", feature = "quant-mlx"))]
@@ -20,6 +29,8 @@ pub mod parts;
 pub mod qwen4;
 #[cfg(all(feature = "builder", unix))]
 pub mod sections;
+#[cfg(all(feature = "builder", feature = "chat", unix))]
+pub mod text;
 
 use std::{
     collections::BTreeMap,
@@ -38,7 +49,7 @@ use rheon_parallel_expert::{
     Answers, Copied, Exchange, ExpertParallel, ExpertTensors, Marks, Placement, Reads,
 };
 use rheon_plan::{Pass, Takes};
-use rheon_sample::{Chooser, Limit, TokenEngine};
+use rheon_sample::{Chooser, Limit, Pick, Reading, TokenEngine};
 use rheon_sched_single::{Engine, Held, Settings};
 use rheon_transport::{Requests, Serves};
 
@@ -304,6 +315,8 @@ pub struct Decoded {
     pub ms_per_call_after_8: Option<f64>,
     /// Each call's milliseconds, in order.
     pub calls_ms: Vec<f64>,
+    /// Whether each call ran a round: a pick that was held needs none.
+    pub calls_rounds: Vec<bool>,
 }
 
 /// Rounds that warm up before a run is timed.
@@ -360,51 +373,157 @@ where
     for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
     Q: Queue<B>,
 {
-    let begun = Instant::now();
-    let read = TokenEngine::read(engine, tokens, chooser, &Limit::None)?;
-    let prompt_s = begun.elapsed().as_secs_f64();
-    decoding();
-    // Each call's time, and whether it ran a round (a pick that was held needs none).
-    let (mut ids, mut calls, mut checked, mut right) = (Vec::new(), Vec::new(), 0, 0);
+    let mut timed = Timed::marked(engine, decoding);
+    timed.read(tokens, chooser, &Limit::None)?;
+    let mut ids = Vec::new();
     for _ in 0..new {
-        let round = matches!(engine.held(), Held::Returned(_));
-        // A guess is checked only with a chooser that allows it.
-        let guess = engine.guess().filter(|_| round && chooser.guesses());
-        let begun = Instant::now();
-        let pick = TokenEngine::decode(engine, chooser, &Limit::None)?.token;
-        calls.push((round, begun.elapsed().as_secs_f64() * 1e3));
-        checked += usize::from(guess.is_some());
-        right += usize::from(guess.is_some() && guess == Some(pick));
+        let pick = timed.decode(chooser, &Limit::None)?.token;
         ids.push(pick);
-        if engine.ends().contains(&pick) {
+        if timed.ends().contains(&pick) {
             break;
         }
     }
-    let mut rounds = 0;
-    let later: Vec<f64> = (calls.iter())
-        .filter_map(|&(round, ms)| {
-            rounds += usize::from(round);
-            (rounds > WARM).then_some(ms)
-        })
-        .collect();
-    // The tokens those rounds made: the calls, and a last pick that a right guess left held.
-    let made = later.len() + usize::from(matches!(engine.held(), Held::Ready(_)));
-    let spent: f64 = later.iter().sum();
-    #[expect(clippy::cast_precision_loss, reason = "a mean for people to read")]
-    let (ms_after_8, ms_per_call_after_8) = (
-        (made > 0).then(|| spent / made as f64),
-        (!later.is_empty()).then(|| spent / later.len() as f64),
-    );
-    Ok(Decoded {
-        reused: read.reused,
-        read: read.read,
-        prompt_s,
-        ids,
-        rounds,
-        checked,
-        right,
-        ms_after_8,
-        ms_per_call_after_8,
-        calls_ms: calls.iter().map(|&(_, ms)| ms).collect(),
-    })
+    Ok(timed.decoded(ids))
+}
+
+/// An engine whose decoding can be timed: what it holds, and the guess it checks next.
+pub trait Timing: TokenEngine {
+    /// What is held after the conversation.
+    fn held(&self) -> Held;
+
+    /// The model's own guess of the token after the held one, which the next round checks, if it made one.
+    fn guess(&self) -> Option<u32>;
+}
+
+impl<B, A, P, Q, C> Timing for Engine<B, A, P, Q, (), C>
+where
+    B: Backend + BestTokens + ReadBack,
+    A: Drive<B>,
+    <A::State as SequenceState>::Checkpoint: Clone,
+    P: Pass<B>,
+    for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
+    Q: Queue<B>,
+    C: ChoosingOn<B>,
+{
+    fn held(&self) -> Held {
+        Engine::held(self)
+    }
+
+    fn guess(&self) -> Option<u32> {
+        Engine::guess(self)
+    }
+}
+
+/// An engine timed as it runs: its last prompt's read, and each decode since, whether it ran a round, and the guesses it checked.
+/// It calls `M` once its first prompt is read: to mark where decoding starts.
+pub struct Timed<'e, E, M = fn()> {
+    engine: &'e mut E,
+    read: Option<(rheon_sample::Read, f64)>,
+    calls: Vec<(bool, f64)>,
+    checked: usize,
+    right: usize,
+    decoding: Option<M>,
+}
+
+impl<'e, E: Timing> Timed<'e, E> {
+    /// `engine`, timed.
+    pub fn new(engine: &'e mut E) -> Self {
+        Timed::marked(engine, || {})
+    }
+}
+
+impl<'e, E: Timing, M: FnOnce()> Timed<'e, E, M> {
+    /// `engine`, timed, calling `decoding` once its first prompt is read.
+    pub const fn marked(engine: &'e mut E, decoding: M) -> Self {
+        Self {
+            engine,
+            read: None,
+            calls: Vec::new(),
+            checked: 0,
+            right: 0,
+            decoding: Some(decoding),
+        }
+    }
+
+    /// What it did, `ids` the tokens made.
+    pub fn decoded(self, ids: Vec<u32>) -> Decoded {
+        let (reused, read, prompt_s) =
+            (self.read).map_or((0, 0, 0.0), |(read, s)| (read.reused, read.read, s));
+        let mut rounds = 0;
+        let later: Vec<f64> = (self.calls.iter())
+            .filter_map(|&(round, ms)| {
+                rounds += usize::from(round);
+                (rounds > WARM).then_some(ms)
+            })
+            .collect();
+        // The tokens those rounds made: the calls, and a last pick that a right guess left held; none if no call was timed.
+        let made = later.len() + usize::from(matches!(self.engine.held(), Held::Ready(_)));
+        let spent: f64 = later.iter().sum();
+        #[expect(clippy::cast_precision_loss, reason = "a mean for people to read")]
+        let (ms_after_8, ms_per_call_after_8) = (
+            (!later.is_empty()).then(|| spent / made as f64),
+            (!later.is_empty()).then(|| spent / later.len() as f64),
+        );
+        Decoded {
+            reused,
+            read,
+            prompt_s,
+            ids,
+            rounds,
+            checked: self.checked,
+            right: self.right,
+            ms_after_8,
+            ms_per_call_after_8,
+            calls_ms: self.calls.iter().map(|&(_, ms)| ms).collect(),
+            calls_rounds: self.calls.iter().map(|&(round, _)| round).collect(),
+        }
+    }
+}
+
+impl<E: Timing, M: FnOnce()> TokenEngine for Timed<'_, E, M> {
+    fn read(
+        &mut self,
+        ids: &[u32],
+        chooser: &Chooser,
+        limit: &Limit,
+    ) -> Result<rheon_sample::Read> {
+        self.read_with(ids, chooser, limit, Reading::default())
+    }
+
+    fn read_with(
+        &mut self,
+        ids: &[u32],
+        chooser: &Chooser,
+        limit: &Limit,
+        how: Reading<'_>,
+    ) -> Result<rheon_sample::Read> {
+        let begun = Instant::now();
+        let read = self.engine.read_with(ids, chooser, limit, how)?;
+        self.read = Some((read, begun.elapsed().as_secs_f64()));
+        self.calls.clear();
+        (self.checked, self.right) = (0, 0);
+        if let Some(decoding) = self.decoding.take() {
+            decoding();
+        }
+        Ok(read)
+    }
+
+    fn decode(&mut self, chooser: &Chooser, limit: &Limit) -> Result<Pick> {
+        // Each call's time, and whether it ran a round (a pick that was held needs none); a guess is checked only with a chooser that
+        // allows it, under no limit.
+        let round = matches!(self.engine.held(), Held::Returned(_));
+        let guess =
+            (self.engine.guess()).filter(|_| round && chooser.guesses() && *limit == Limit::None);
+        let begun = Instant::now();
+        let pick = self.engine.decode(chooser, limit)?;
+        self.calls
+            .push((round, begun.elapsed().as_secs_f64() * 1e3));
+        self.checked += usize::from(guess.is_some());
+        self.right += usize::from(guess.is_some() && guess == Some(pick.token));
+        Ok(pick)
+    }
+
+    fn ends(&self) -> &[u32] {
+        self.engine.ends()
+    }
 }

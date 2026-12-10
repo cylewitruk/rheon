@@ -48,28 +48,32 @@ pub struct Qwen4 {
     whitespace: Vec<u32>,
 }
 
+/// The tokenizer of the checkpoint in `folder`: its ranks (`tiktoken.model`), split pattern and the special or reserved slots after
+/// them, named from `tokenizer_config.json` or `<|reserved_token_{id}|>`, as the authors' tokenizer names them.
+pub fn tokens(folder: &Path) -> Result<Tokens> {
+    let read = |name: &str| {
+        fs::read_to_string(folder.join(name))
+            .map_err(|error| Error::Request(format!("{name}: {error}")))
+    };
+    let config: Value = serde_json::from_str(&read("tokenizer_config.json")?)
+        .map_err(|error| Error::Request(format!("tokenizer_config.json: {error}")))?;
+    let pattern = config["pretokenize_regex"]
+        .as_str()
+        .ok_or_else(|| Error::Request("tokenizer_config.json has no pretokenize_regex".into()))?;
+    let known = &config["added_tokens_decoder"];
+    let specials = (BASE..BASE + RESERVED).map(|id| {
+        let name = known[id.to_string()]["content"]
+            .as_str()
+            .map_or_else(|| format!("<|reserved_token_{id}|>"), str::to_owned);
+        (name, id)
+    });
+    Tokens::from_ranks(folder.join("tiktoken.model"), pattern, specials).map_err(Error::Tokens)
+}
+
 impl Qwen4 {
-    /// The format of the checkpoint in `folder`: its ranks (`tiktoken.model`), split pattern and the special or reserved slots after
-    /// them, named from `tokenizer_config.json` or `<|reserved_token_{id}|>`, as the authors' tokenizer names them.
+    /// The format of the checkpoint in `folder`: its [`tokens`], and its choosing defaults and end tokens.
     pub fn from_folder(folder: &Path) -> Result<Self> {
-        let read = |name: &str| {
-            fs::read_to_string(folder.join(name))
-                .map_err(|error| Error::Request(format!("{name}: {error}")))
-        };
-        let config: Value = serde_json::from_str(&read("tokenizer_config.json")?)
-            .map_err(|error| Error::Request(format!("tokenizer_config.json: {error}")))?;
-        let pattern = config["pretokenize_regex"].as_str().ok_or_else(|| {
-            Error::Request("tokenizer_config.json has no pretokenize_regex".into())
-        })?;
-        let known = &config["added_tokens_decoder"];
-        let specials = (BASE..BASE + RESERVED).map(|id| {
-            let name = known[id.to_string()]["content"]
-                .as_str()
-                .map_or_else(|| format!("<|reserved_token_{id}|>"), str::to_owned);
-            (name, id)
-        });
-        let tokens = Tokens::from_ranks(folder.join("tiktoken.model"), pattern, specials)
-            .map_err(Error::Tokens)?;
+        let tokens = tokens(folder)?;
         let tags = Tags {
             think: Some((tag(&tokens, THINK_O)?, tag(&tokens, THINK_C)?)),
             call: (tag(&tokens, TOOL_CALL_O)?, tag(&tokens, TOOL_CALL_C)?),

@@ -25,6 +25,7 @@
 //! | `ready` | [`ready`] | Ready-made engines, over `rheon-sched-single` and `rheon-parallel-expert` |
 //! | `builder` | `Engine`, `ready::{builder, family}` (Unix) | The builder, and each enabled family's adapter (`ready::{glm5, llama, qwen4}`) |
 //! | `builder` and `metal` | `ready::metal` (macOS) | The builder on Metal; with `ready-metal`, the link between hosts over Thunderbolt |
+//! | `builder` and `chat` | `ready::text` (Unix) | Text through the builder: each family's chat format (`with_text`) or tokenizer (`with_tokenizer`) |
 //! | `ready-glm5` | `ready::glm5` (macOS) | The first target: GLM-5.3-Flash on Metal, alone or on two hosts |
 //! | `ready-qwen4` | `ready::qwen4` (macOS) | Qwen4 on Metal, its experts and n-gram tables read from disk, alone or on two hosts |
 //! | `inproc` | [`transport_inproc`] | Links between ranks in one process |

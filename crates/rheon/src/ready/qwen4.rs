@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    family::{Dense, ExpertParts, Family, Folder, LoadDense, LoadRouted, Loaded, Routed, Tables},
+    family::{
+        Dense, ExpertParts, Family, Folder, LoadDense, LoadRouted, Loaded, Migrate, Routed, Tables,
+        tagged_as,
+    },
     parts::{self, bytes, failed},
     sections::{
         EngineSettings, GuessSettings, HostSettings, LinkSettings, LoadSettings, PlacementSettings,
@@ -128,6 +131,18 @@ impl Family for Qwen4 {
     const OWN_EXPERTS: bool = true;
     type Kind = Routed;
 
+    fn tagged(document: &Value) -> bool {
+        tagged_as(
+            document,
+            &["qwen4_moe", "qwen4_exp"],
+            &["qwen4_moe_text", "qwen4_exp_text"],
+        )
+    }
+
+    fn fits(config: &Config) -> bool {
+        matches!(config.feed, FeedKind::Experts { .. })
+    }
+
     fn engine(settings: &Settings) -> &EngineSettings {
         &settings.engine
     }
@@ -175,6 +190,14 @@ impl Family for Qwen4Dense {
     const PRESET: &'static str = DENSE;
     type Config = Config;
     type Kind = Dense;
+
+    fn tagged(document: &Value) -> bool {
+        tagged_as(document, &["qwen4"], &["qwen4_text"])
+    }
+
+    fn fits(config: &Config) -> bool {
+        matches!(config.feed, FeedKind::Dense { .. })
+    }
 
     fn engine(settings: &DenseSettings) -> &EngineSettings {
         &settings.engine
@@ -649,6 +672,27 @@ pub fn verify_experts<T: TensorSource>(
     (settings.migrate).verify(dest, &Arc::new(catalog), dir, &stacks)
 }
 
+impl Migrate for Qwen4 {
+    fn migrate<T: TensorSource>(
+        folder: &Folder<'_, T>,
+        settings: &Settings,
+        dest: &Path,
+        progress: Option<fn(Progress)>,
+    ) -> Result<Manifest> {
+        folder.read_by::<Self>()?;
+        migrate(folder, settings, dest, progress)
+    }
+
+    fn verify<T: TensorSource>(
+        folder: &Folder<'_, T>,
+        settings: &Settings,
+        dest: &Path,
+    ) -> Result<Manifest> {
+        folder.read_by::<Self>()?;
+        verify_experts(folder, settings, dest)
+    }
+}
+
 /// The catalog of the experts `folder` holds, as a rank's store reads them, with no other rank's descriptions: the folder they are
 /// read from, and the stacks their names resolve through.
 fn local_catalog<'a, T: TensorSource>(
@@ -884,4 +928,39 @@ mod tests {
         catalog(false).unwrap();
         assert!(catalog(true).is_err());
     }
+}
+
+/// Qwen4's text files, with experts or without: its authors' encoder over their tokenizer.
+#[cfg(feature = "chat")]
+mod text_files {
+    use std::path::Path;
+
+    use rheon_arch_qwen4::chat;
+    use rheon_tokens::Tokens;
+
+    use super::{
+        super::text::{HasText, HasTokenizer},
+        Qwen4, Qwen4Dense,
+    };
+
+    /// Qwen4's text files for each of its families.
+    macro_rules! qwen4_text {
+        ($($family:ty),*) => {$(
+            impl HasTokenizer for $family {
+                fn tokenizer(dir: &Path) -> rheon_chat::Result<Tokens> {
+                    chat::tokens(dir)
+                }
+            }
+
+            impl HasText for $family {
+                type Format = chat::Qwen4;
+
+                fn format(dir: &Path) -> rheon_chat::Result<chat::Qwen4> {
+                    chat::Qwen4::from_folder(dir)
+                }
+            }
+        )*};
+    }
+
+    qwen4_text!(Qwen4, Qwen4Dense);
 }

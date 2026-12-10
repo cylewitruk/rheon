@@ -276,7 +276,7 @@ move to step 5: they are the sets' inputs, read for private details there.
   says, as the one alone did; its tuning guesses nothing, so its ranks run as before.
 - The CPU says which products it reads (`Reads`): activations it computes in, and rounded weights only where scales and
   activations are `bf16`, as its products check, so the builder checks the same on every backend.
-- The end-id checks come with text (step 3), and `tagged` with detection (step 4).
+- The end-id checks come with text (step 3, below), and `tagged` with detection (step 4).
 
 **Shown:** through the builder, the recorded bytes on Metal, for both families at every budget. On the CPU: made-up Llama and
 Qwen4 folders give their engines made by hand; two Qwen4 ranks in one process give one rank's, with even and uneven budgets, and
@@ -286,6 +286,85 @@ differ (a norm's epsilon) both fail, naming the settings; ranks whose model sett
 activations differ (one rank's embedding in `f32`), both fail at the hello, before descriptions are taken. A routing rank whose
 folder fails lets the other go, and one whose folder of experts holds none takes their storage from the other's descriptions. Settings: a host's file, a typo named, a wrong type and a
 retired key refused. Each missing step, `routing` on a dense family and `build` after `serving` fail to compile, naming why.
+
+## Step 3, built
+
+**Text,** as above, but:
+
+- `with_text` and `with_tokenizer` (and `…_from(dir)`) exist for `F: HasText` or `F: HasTokenizer` (`rheon::ready::text`), on
+  a rank alone or the one that routes; `serving` exists only without them. GLM-5 and Qwen4, with experts and without, have both; Llama has a tokenizer only, its
+  chat format not being ported. A step without text reads no text files, and the engine takes ids.
+- The text files are read once the folder is prepared, before the ranks agree; a dense family reads its config as it loads its
+  model, so its text files are read first. Once the model is loaded, before the engine is made, the engine's end ids (its
+  settings', else the model's; `rheon_sched_single::Settings::ends_for`) must be the chat format's, as sets; the raw path has no
+  format's ends to hold them to. A checkpoint's config with ends only in its `text_config`, as GLM-5's, gives them to both sides.
+- The ready engines run conversations (`run`, `reply_to`) on the chat path and continue text (`complete`) on the raw path. The raw
+  path's loop is `rheon_chat::complete`, beside `run`: the prompt through the tokenizer, control tokens' spellings as those tokens,
+  choosing as the generation settings beside the tokenizer say unless asked otherwise (as the chat path's come from its text
+  files), and the reply decoded as the tokenizer spells it, its end token left out; a prompt's read stopped when asked takes no
+  decode.
+- The fixture is a tokenizer written for the test, shaped as GLM-5's (its pre-tokenizer, decoder and added tokens over the 256
+  bytes), with GLM-5's template; its expected ids are transformers'. Qwen4's authors' tokenizer numbers its control tokens after
+  however many ranks its file has, and the port at 248,044, so a small file can't give their ids: Qwen4's are checked with the
+  checkpoint's text files, when the cache has them.
+
+**Shown,** on the CPU: every conversation of the shared cases through GLM-5's chat path has the ids transformers gives (a developer
+message as a system one, as GLM-5's format renders it); a reply written by a scripted model comes apart into reasoning, content and
+a call as GLM-5's reader reads it, through `run` and `reply_to`; a folder without a template is refused for chat, naming the raw
+path, and the raw path reads the rendered text as the chat path's ids and replies the same ids, decoded as the tokenizer spells
+them; a scripted reply's end token is in its ids and not its text, a limit of zero reads only, and a stopped read decodes
+nothing; with no text files the engine reads those ids and replies the same. The generation settings' ends override the model's, on
+both sides, and without them the text model's config gives both; text files with other ends are refused; a routing rank refusing them, with a serving rank connected in one process,
+lets it go. `with_text` on Llama fails to compile, naming the raw path, as does text with `serving` in either order. With Qwen4's text files in the cache (on an Apple silicon
+host), every conversation's ids through the builder are those its authors' code gives.
+
+## Step 4, built
+
+**The program,** `rheon` (`crates/rheon-cli`), as above, but:
+
+- **Detection.** Each family says whether a `config.json` carries its tags (`Family::tagged`), reads it with its arch crate's
+  parser (`Family::config`) and says whether that config is one it loads (`Family::fits`), which picks Qwen4's routed or dense
+  adapter. `rheon::ready::detect` asks the families built in; with `--family`, only those of that name, the parser checking the
+  folder either way. Built-in tags don't overlap, so no folder is two families; the refusal is there if one ever were.
+- **Dispatch.** `Detected` is the facade's list; the program's `match` over it calls each command for the family's type. Each
+  family's commands are implemented for each backend by one of two macros, routed or dense, as the facade's adapters are.
+- **Running a ready engine.** `rheon::ready::builder::Ready` gives the program a built rank of either kind: its engine and text
+  together, its counters for the report, and its link's once it has finished. `rheon::ready::Timed` times any path's reads and
+  decodes as `decode_marked` did, which now runs through it. The ids path's loop is `rheon_chat::generate`, which `complete` uses.
+- **Before the engine.** A run reads its input and opens its outputs before it builds the engine, so that what fails there
+  fails before a rank links. Outputs are opened first, and a regular file is emptied only once they are seen to be apart from
+  each other and from the files of the folders the engine reads (the model's, its experts', its text files', the store's
+  sources); the files the engine writes itself (the store's recording, and the GPU times a Metal backend writes), made if they
+  don't exist yet (and removed again if the check fails), are held apart from those too, on `run`, a helper and `serve`, whose
+  traces are then made new. Their writers open them again by path: as the mapped files themselves, the paths are taken not to
+  change while the program runs. Every path refuses a prompt its context can't hold.
+- **Serving** reads the format once, for the server; the engine thread maps the tensors, builds the engine and checks its ends
+  against that format (`rheon::ready::text::ends_agree`, which the builder's check uses), and keeps the tensors until the
+  engine has finished. One generic wrapper replaces the example's `enum` of engines.
+- **Options.** Each command refuses another's options. `--thinking off` turns thinking off and any other level is the format's
+  reasoning effort, over the conversation file's; template arguments the file gives still reach the template as given. GLM-5's
+  format now refuses thinking off and an effort other than `low`, `high` or `max`, where its template would think at `max`.
+  The report's chooser is its fields, and each turn's ids and each call's round are in it. A helper writes its
+  counters to `--report`, else standard error. Off macOS, the program runs `run` of a dense family alone on the CPU; the library
+  runs every family on the CPU, for tests.
+- **Not run yet:** the timed comparisons on Metal, and the two-host roles (`lead`, `helper`) on two hosts; both need the hosts,
+  and the timed runs wait until no other session is measuring. The examples stay until step 6.
+
+**Shown,** on the CPU through the program's library, with the made-up GLM-5 and Qwen4 folders: a prompt from a file and from
+standard input give the same ids, with the reasoning, the output ids and a report (version, program and revision, family, role,
+folder, settings, each turn's chooser, finish, ids and times, and the rank's counters); a conversation runs its later turns; raw
+text and the same ids, as lines or a JSON array, give the same reply, decoded with `--text` and not without; a model whose first
+pick is its end keeps that id among the output ids; inputs that exclude each other are refused, and an input that can't be read
+fails before the engine is built; `--output` writes the content, and `--warm` changes no id; outputs over the model's files, its text
+files or the store's sources (a shard, a link to it) or onto each other (one name, or a link to a file not made yet) are refused,
+as is a recording over either, and a sink that isn't a regular file is written, not emptied; a prompt longer than the context is refused on every path; the options
+override the conversation's choosing; `--thinking` takes GLM-5's levels and refuses the rest; options of another command, and a
+folder of experts that GLM-5 doesn't read, are refused. Calls go to `--calls`, else to
+standard error, a malformed or unfinished one marked so. Detection: nested and outer tags, a flat config's text-model tag (no `text_config`, or a null one), a name of two adapters, none (naming
+`--family`), a foreign tag (and its parser's error, named), a known tag over invalid settings, a family not built in. A dense
+family refuses `lead` and `helper`; the CPU refuses them for a routed family. `serve` answers a chat completion. `migrate` then
+`verify` for GLM-5, and for Qwen4 with `--experts`; a dense family has nothing to migrate. In CI, on Linux, the program itself
+runs a made-up dense folder.
 
 ## Not in this plan
 

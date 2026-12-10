@@ -12,12 +12,15 @@ use rheon_core::{
     LayerNames, Result, TensorSource,
 };
 use rheon_experts::Stacks;
-use rheon_experts_ssd::{DiskRows, RowReads};
+use rheon_experts_ssd::{
+    DiskRows, RowReads,
+    contiguous::{Manifest, Progress},
+};
 use rheon_layers_moe::{Pick, Score};
 use rheon_predict::Gate;
 use rheon_settings::{Layers, Read};
 use rheon_transport::Requests;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize as _, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 pub use super::builder::{Dense, Routed};
@@ -50,6 +53,17 @@ impl<'a, T> Folder<'a, T> {
             experts: None,
         }
     }
+
+    /// Fails for a folder of experts given to family `F`, if it reads none.
+    pub fn read_by<F: Family>(&self) -> Result<()> {
+        if self.experts.is_some() && !F::OWN_EXPERTS {
+            return Err(Error::InvalidConfig(format!(
+                "{} reads no folder of experts of their own",
+                F::NAME
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// What every family is, apart from any backend.
@@ -61,11 +75,26 @@ pub trait Family {
     /// Its preset, in TOML: a host's file and the caller's changes go after it.
     const PRESET: &'static str;
     /// Its config, as its architecture's crate parses it.
-    type Config: Clone;
+    type Config: Clone + DeserializeOwned;
     /// Whether it reads routed experts from a folder of their own ([`Folder::experts`]).
     const OWN_EXPERTS: bool = false;
     /// Whether it is dense ([`Dense`]) or routes to experts ([`Routed`]), which says how it builds.
     type Kind;
+
+    /// Whether `config.json`, `document`, carries its tags: its outer and inner `model_type`.
+    fn tagged(document: &Value) -> bool;
+
+    /// `config.json`, `document`, read by its architecture's crate.
+    fn config(document: &Value) -> Result<Self::Config> {
+        Self::Config::deserialize(document)
+            .map_err(|error| Error::InvalidConfig(format!("{}'s config: {error}", Self::NAME)))
+    }
+
+    /// Whether it loads a model of `config`: of a family's adapters, the one that does.
+    fn fits(config: &Self::Config) -> bool {
+        let _ = config;
+        true
+    }
 
     /// The settings' layers, beginning with the preset.
     fn layers() -> Layers {
@@ -86,6 +115,42 @@ pub trait Family {
 
     /// The host.
     fn host(settings: &Self::Settings) -> &HostSettings;
+}
+
+/// Whether `document`, a `config.json`, is tagged as one of `outer` and, if it says, one of `inner` (its `text_config`'s); or, with no
+/// outer tag, as one of `inner`; or, a flat config with no `text_config` (or a null one), as one of either.
+pub fn tagged_as(document: &Value, outer: &[&str], inner: &[&str]) -> bool {
+    if document["text_config"].is_null()
+        && let Some(tag) = document["model_type"].as_str()
+    {
+        return outer.contains(&tag) || inner.contains(&tag);
+    }
+    let (outer_tag, inner_tag) = (
+        document["model_type"].as_str(),
+        document["text_config"]["model_type"].as_str(),
+    );
+    match (outer_tag, inner_tag) {
+        (None, None) => false,
+        (o, i) => o.is_none_or(|o| outer.contains(&o)) && i.is_none_or(|i| inner.contains(&i)),
+    }
+}
+
+/// A family that migrates its routed experts to contiguous copies, as its `migrate` settings say, and verifies them.
+pub trait Migrate: Family {
+    /// Migrates the experts of `folder`, which must describe every expert, to `dest`, telling `progress` how it goes.
+    fn migrate<T: TensorSource>(
+        folder: &Folder<'_, T>,
+        settings: &Self::Settings,
+        dest: &Path,
+        progress: Option<fn(Progress)>,
+    ) -> Result<Manifest>;
+
+    /// Reads a migration in `dest` against its manifest and `folder`'s experts.
+    fn verify<T: TensorSource>(
+        folder: &Folder<'_, T>,
+        settings: &Self::Settings,
+        dest: &Path,
+    ) -> Result<Manifest>;
 }
 
 /// A model, its config, and its first state; and the n-gram tables it reads from disk, if it does.

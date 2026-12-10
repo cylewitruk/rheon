@@ -17,6 +17,7 @@ All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-expo
 | Cluster | `transport` (link traits), `transport-jaccl` (over `jaccl-rs`), `transport-inproc` (both ends in one process, for tests), `parallel-expert` | Parallelism crates are plan passes. See [Cluster](cluster.md) |
 | Scheduling | `sched-single` (one conversation on one host: the plain engine) | |
 | Support | `settings` (layered settings, read strictly), `bench` (times, checks and compares parts of models) | |
+| Text and the program | `tokens` (tokenizers), `chat` (chat formats and the conversation runner), `serve` (`OpenAI`'s HTTP APIs over one engine thread), `cli` (the `rheon` program: `run`, `serve`, `migrate`, `verify`) | The program detects a folder's family and builds it with the facade's builder |
 | Facade | `rheon` | Cargo features, and the ready-made engines in `rheon::ready` |
 
 `examples/glm5-flash` and `examples/qwen4` are workspace members that run the ready-made engines; `examples/serve`, the program

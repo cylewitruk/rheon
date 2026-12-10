@@ -38,6 +38,13 @@ pub struct Settings {
     pub ends: Option<Vec<u32>>,
 }
 
+impl Settings {
+    /// The tokens that end a reply of a model whose own are `model`: these settings' if given.
+    pub fn ends_for<'a>(&'a self, model: &'a [u32]) -> &'a [u32] {
+        self.ends.as_deref().unwrap_or(model)
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -328,10 +335,7 @@ where
 
     /// The tokens that end a reply.
     pub fn ends(&self) -> &[u32] {
-        self.settings
-            .ends
-            .as_deref()
-            .unwrap_or_else(|| self.model.ends())
+        self.settings.ends_for(self.model.ends())
     }
 
     /// Brings the conversation to `tokens`, choosing greedily: [`TokenEngine::read`] with today's greedy chooser.

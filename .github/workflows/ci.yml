@@ -139,10 +139,25 @@ jobs:
           RHEON_DIRECT_READS: "1"
           TMPDIR: ${{ runner.temp }}
 
+  # The program on Linux: `run` of a made-up dense folder alone on the CPU, and the program's other tests there.
+  linux-program:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          build-warnings: warn
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest
+      - run: cargo clippy -p rheon-cli --all-targets -- -D warnings
+      - run: cargo nextest run -p rheon-cli --no-fail-fast
+
   # The check that `main` requires: passes only if every job above did.
   ci:
     if: always()
-    needs: [lint, build, test, outside, features, linux-reads]
+    needs: [lint, build, test, outside, features, linux-reads, linux-program]
     runs-on: ubuntu-latest
     steps:
       - run: '[ "$(jq -r ''[.[].result] | all(. == "success")'' <<< "$NEEDS")" = true ]'

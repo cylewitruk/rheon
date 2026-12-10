@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    family::{ExpertParts, Family, Folder, LoadRouted, Loaded, Routed},
+    family::{ExpertParts, Family, Folder, LoadRouted, Loaded, Migrate, Routed, tagged_as},
     parts::{self, failed},
     sections::{
         EngineSettings, GuessSettings, HostSettings, LinkSettings, LoadSettings, PlacementSettings,
@@ -87,6 +87,10 @@ impl Family for Glm5 {
     const PRESET: &'static str = REFERENCE;
     type Config = Config;
     type Kind = Routed;
+
+    fn tagged(document: &Value) -> bool {
+        tagged_as(document, &["glm5_next"], &["glm5_next_text"])
+    }
 
     fn engine(settings: &Settings) -> &EngineSettings {
         &settings.engine
@@ -335,6 +339,27 @@ pub fn verify_experts<T: TensorSource>(
     (settings.migrate).verify(dest, &catalog, folder.dir, &Stacks::default())
 }
 
+impl Migrate for Glm5 {
+    fn migrate<T: TensorSource>(
+        folder: &Folder<'_, T>,
+        settings: &Settings,
+        dest: &Path,
+        progress: Option<fn(Progress)>,
+    ) -> Result<Manifest> {
+        folder.read_by::<Self>()?;
+        migrate(folder, settings, dest, progress)
+    }
+
+    fn verify<T: TensorSource>(
+        folder: &Folder<'_, T>,
+        settings: &Settings,
+        dest: &Path,
+    ) -> Result<Manifest> {
+        folder.read_by::<Self>()?;
+        verify_experts(folder, settings, dest)
+    }
+}
+
 /// The experts of a model's folder, as an engine holds them: the backend, their catalog and their store, which records only if
 /// `settings.store.record` names a file, saved there when this is dropped. For a program that drives the store alone, such as a replay
 /// of a recording.
@@ -409,5 +434,33 @@ mod tests {
             timed.unwrap().settings.host.gpu_times,
             Some("/a/file".into())
         );
+    }
+}
+
+/// GLM-5's text files: its checkpoint's template and `tokenizer.json`.
+#[cfg(feature = "chat")]
+mod text_files {
+    use std::path::Path;
+
+    use rheon_arch_glm5::chat;
+    use rheon_tokens::Tokens;
+
+    use super::{
+        super::text::{HasText, HasTokenizer, tokenizer_json},
+        Glm5,
+    };
+
+    impl HasTokenizer for Glm5 {
+        fn tokenizer(dir: &Path) -> rheon_chat::Result<Tokens> {
+            tokenizer_json(dir)
+        }
+    }
+
+    impl HasText for Glm5 {
+        type Format = chat::Glm5;
+
+        fn format(dir: &Path) -> rheon_chat::Result<chat::Glm5> {
+            chat::format(dir)
+        }
     }
 }

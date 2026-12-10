@@ -14,6 +14,7 @@ use rheon_sample::{
     Chooser, Limit, Logprobs, Mode, Penalties, Pick, Read, Reading, Sampling, TokenEngine,
     ends_after, settings,
 };
+use rheon_tokens::{Specials, Tokens};
 use serde_json::Value;
 
 use crate::{
@@ -326,15 +327,6 @@ pub fn run<F: Format, E: TokenEngine>(
     run_from(format, engine, &prepared, &run, &mut events)
 }
 
-/// The engine's `error`, as a run reports it: [`Error::EngineLost`] if a link it needs stopped for good.
-fn engine_failure(error: &rheon_core::Error) -> Error {
-    if error.is_lost() {
-        Error::EngineLost(error.to_string())
-    } else {
-        Error::Engine(error.to_string())
-    }
-}
-
 /// Runs choice `choice` of `prepared` on `engine` with `format`, telling `listen` what it does as it goes. Once `stop` is set, it
 /// stops after the prompt's chunk in flight or before its next pick, and ends as [`Finish::Cancelled`].
 pub fn run_prepared<F: Format, E: TokenEngine>(
@@ -351,6 +343,88 @@ pub fn run_prepared<F: Format, E: TokenEngine>(
         stop,
     };
     run_from(format, engine, prepared, &run, listen)
+}
+
+/// A completion of raw text: its prompt read through the tokenizer, control tokens' spellings as those tokens, with no template.
+#[derive(Clone, Debug)]
+pub struct Completion {
+    /// The prompt's ids.
+    pub prompt: Vec<u32>,
+    /// The reply's ids, its end token included.
+    pub reply: Vec<u32>,
+    /// The reply's text, as the tokenizer spells its ids, control tokens included and its end token not.
+    pub text: String,
+    /// The resolved chooser, its seed included.
+    pub chooser: Chooser,
+    /// Why it ended: an end token, its limit, or its prompt's read stopped when asked.
+    pub finish: Finish,
+}
+
+/// Continues `text` on `engine`: its ids through `tokens` with control tokens' spellings read as those tokens, then picks as
+/// `choosing` asks and the checkpoint's `defaults` say otherwise, until an end token or `max_tokens` ids.
+pub fn complete<E: TokenEngine>(
+    tokens: &Tokens,
+    defaults: &Defaults,
+    engine: &mut E,
+    text: &str,
+    choosing: &Choosing,
+    max_tokens: Option<usize>,
+) -> Result<Completion> {
+    let prompt = tokens
+        .encode(text, Specials::Allowed)
+        .map_err(Error::Tokens)?;
+    complete_ids(tokens, defaults, engine, prompt, choosing, max_tokens)
+}
+
+/// As [`complete`], of `prompt`'s ids.
+pub fn complete_ids<E: TokenEngine>(
+    tokens: &Tokens,
+    defaults: &Defaults,
+    engine: &mut E,
+    prompt: Vec<u32>,
+    choosing: &Choosing,
+    max_tokens: Option<usize>,
+) -> Result<Completion> {
+    let chooser = defaults.resolve(choosing, prompt.len(), true);
+    let (reply, finish) = generate(engine, &prompt, &chooser, max_tokens)?;
+    let shown = match finish {
+        Finish::End(_) => &reply[..reply.len() - 1],
+        _ => &reply[..],
+    };
+    let text = tokens.decode_kept(shown).map_err(Error::Tokens)?;
+    Ok(Completion {
+        prompt,
+        reply,
+        text,
+        chooser,
+        finish,
+    })
+}
+
+/// Reads `prompt` on `engine` and picks with `chooser` until an end token or `max_tokens` ids: the ids, the end token included, and
+/// why it ended. A read stopped when asked takes no decode, and ends as [`Finish::Cancelled`].
+pub fn generate<E: TokenEngine>(
+    engine: &mut E,
+    prompt: &[u32],
+    chooser: &Chooser,
+    max_tokens: Option<usize>,
+) -> Result<(Vec<u32>, Finish)> {
+    let ends = engine.ends().to_vec();
+    let mut reply = Vec::new();
+    let read = engine.read(prompt, chooser, &Limit::None)?;
+    let mut finish = if read.stopped {
+        Finish::Cancelled
+    } else {
+        Finish::Limit
+    };
+    while finish == Finish::Limit && max_tokens.is_none_or(|max| reply.len() < max) {
+        let pick = engine.decode(chooser, &Limit::None)?;
+        reply.push(pick.token);
+        if ends.contains(&pick.token) {
+            finish = Finish::End(pick.token);
+        }
+    }
+    Ok((reply, finish))
 }
 
 /// Which choice a run is, when its times count from, and its stop flag.
@@ -405,9 +479,7 @@ fn run_from<F: Format, E: TokenEngine>(
     };
     // The limit first, so that the read alone is timed.
     let (first_limit, from) = (next_limit(&limits), Instant::now());
-    let read = engine
-        .read_with(&encoded.ids, &chooser, &first_limit, reading)
-        .map_err(|error| engine_failure(&error))?;
+    let read = engine.read_with(&encoded.ids, &chooser, &first_limit, reading)?;
     let mut report = Report::read(encoded, (read, from.elapsed()), &chooser);
     let mut delivery = Delivery {
         stops: Stops::new(&request.stop),
@@ -428,9 +500,7 @@ fn run_from<F: Format, E: TokenEngine>(
         if run.stopped() {
             return cancelled(report);
         }
-        let pick = engine
-            .decode(&chooser, &next_limit(&limits))
-            .map_err(|error| engine_failure(&error))?;
+        let pick = engine.decode(&chooser, &next_limit(&limits))?;
         if report.reply.is_empty() {
             report.first = start.elapsed();
         }

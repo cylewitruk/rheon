@@ -69,9 +69,18 @@ pub fn qwen4_folder_of(kind: &str, drop: impl Fn(&str) -> bool) -> Folder {
 
 /// The made-up GLM-5, its weights rounded to `bf16`, unquantized, as a checkpoint's folder.
 pub fn glm5_folder() -> Folder {
+    glm5_folder_of(made::VOCAB)
+}
+
+/// [`glm5_folder`], with `vocab` ids.
+pub fn glm5_folder_of(vocab: usize) -> Folder {
     let folder = Folder::new("glm5");
     let mut document: serde_json::Value = serde_json::from_str(&made::document()).unwrap();
-    let weights = made::Weights::new();
+    document["text_config"]["vocab_size"] = vocab.into();
+    let mut weights = made::Weights::new();
+    for name in ["model.language_model.embed_tokens.weight", "lm_head.weight"] {
+        weights.add(name, &[vocab, made::HIDDEN]);
+    }
     // A block that quantizes nothing: every matrix, by its tensors' names without the last part, isn't.
     let mut quantization = serde_json::json!({"bits": 4, "group_size": 32});
     for name in weights.0.keys() {
@@ -102,4 +111,38 @@ pub fn glm5_folder() -> Folder {
     let file = write(views, &BTreeMap::new()).unwrap();
     fs::write(folder.0.join("model.safetensors"), file).unwrap();
     folder
+}
+
+/// The file `name` of the text tests' fixtures: a tokenizer written for them, shaped as GLM-5's, and what transformers makes of it.
+pub fn text_fixture(name: &str) -> PathBuf {
+    // From the crate that includes this, whichever it is.
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rheon/tests/fixtures/text")
+        .join(name)
+}
+
+/// Every text file of [`glm5_text_folder`].
+pub const TEXT_FILES: [&str; 4] = [
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "generation_config.json",
+    "chat_template.jinja",
+];
+
+/// The made-up GLM-5 with the text fixtures' vocabulary, and those of [`TEXT_FILES`] that `files` names beside it: GLM-5's template,
+/// the others from [`text_fixture`].
+pub fn glm5_text_folder(files: &[&str]) -> Folder {
+    let expected: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(text_fixture("text.json")).unwrap()).unwrap();
+    let vocab = expected["vocab"].as_u64().unwrap();
+    let made = glm5_folder_of(usize::try_from(vocab).unwrap());
+    for &name in files {
+        let from = if name == "chat_template.jinja" {
+            fixture("rheon-arch-glm5", "chat/chat_template.jinja")
+        } else {
+            text_fixture(name)
+        };
+        fs::copy(from, made.0.join(name)).unwrap();
+    }
+    made
 }

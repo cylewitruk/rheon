@@ -57,8 +57,23 @@ impl Glm5 {
     }
 }
 
-/// GLM-5.3-Flash's template arguments for `settings`.
+/// GLM-5.3-Flash's template arguments for `settings`. It always thinks, at an effort of `low`, `high` or `max`: thinking turned off
+/// or another effort is refused, where its template would think at `max`.
 pub fn args(settings: &Settings) -> rheon_chat::Result<Map<String, Value>> {
+    if settings.thinking == Some(false) {
+        return Err(Error::Unsupported {
+            field: "thinking",
+            why: "GLM-5.3-Flash always thinks".into(),
+        });
+    }
+    if let Some(effort) =
+        (settings.reasoning_effort.as_deref()).filter(|e| !["low", "high", "max"].contains(e))
+    {
+        return Err(Error::Unsupported {
+            field: "reasoning_effort",
+            why: format!("GLM-5.3-Flash's efforts are low, high and max, not {effort:?}"),
+        });
+    }
     let mut out = Map::new();
     if let Some(effort) = &settings.reasoning_effort {
         out.insert("reasoning_effort".into(), effort.clone().into());

@@ -1,0 +1,10 @@
+{
+ "eos_token_id": [
+  259,
+  266,
+  268
+ ],
+ "pad_token_id": 259,
+ "temperature": 1.0,
+ "top_p": 0.95
+}
