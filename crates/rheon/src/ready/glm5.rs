@@ -301,14 +301,11 @@ glm5_on!(rheon_backend_metal::Backend);
 /// The catalog of every expert `folder` holds, as it reads them alone.
 fn local_catalog<T: TensorSource>(
     folder: &Folder<'_, T>,
-    settings: &Settings,
+    prepared: &Prepared<'_, T>,
 ) -> Result<Arc<ExpertCatalog<Experts>>> {
-    let Prepared { config, format, .. } = prepared(folder, settings)?;
-    Ok(Arc::new(rheon_arch_glm5::catalog::<Experts>(
-        &config,
-        &format,
-        folder.tensors,
-    )?))
+    let catalog =
+        rheon_arch_glm5::catalog::<Experts>(&prepared.config, &prepared.format, folder.tensors);
+    Ok(Arc::new(catalog?))
 }
 
 /// Migrates `folder`'s model to `dest` as `settings.migrate` says: its experts laid out contiguously, and with `weights`, its other
@@ -322,7 +319,7 @@ pub fn migrate<T: TensorSource>(
     dest: &Path,
     progress: Option<fn(Progress)>,
 ) -> Result<Manifest> {
-    let catalog = local_catalog(folder, settings)?;
+    let catalog = local_catalog(folder, &prepared(folder, settings)?)?;
     let stacks = Stacks::default();
     let writing = settings.migrate.writing(&catalog, &stacks, progress)?;
     contiguous::write(&catalog, folder.dir, &stacks, dest, &writing)
@@ -334,12 +331,13 @@ pub fn verify_experts<T: TensorSource>(
     settings: &Settings,
     dest: &Path,
 ) -> Result<Manifest> {
-    let catalog = local_catalog(folder, settings)?;
+    let catalog = local_catalog(folder, &prepared(folder, settings)?)?;
     (settings.migrate).verify(dest, &catalog, folder.dir, &Stacks::default())
 }
 
 /// The experts of a model's folder, as an engine holds them: the backend, their catalog and their store, which records only if
-/// `settings.store.record` names a file. For a program that drives the store alone, such as a replay of a recording.
+/// `settings.store.record` names a file, saved there when this is dropped. For a program that drives the store alone, such as a replay
+/// of a recording.
 pub struct Stored<B: Backend> {
     /// The backend.
     pub backend: Arc<B>,
@@ -349,6 +347,8 @@ pub struct Stored<B: Backend> {
     pub store: Arc<parts::Store<B, Experts>>,
     /// Experts each token uses.
     pub per_token: usize,
+    /// Last, so that it saves what the rest let go of.
+    _saved: Option<parts::Saved>,
 }
 
 /// Builds the experts of `folder`'s model on `backend` as the engines do, with `settings`.
@@ -357,8 +357,8 @@ pub fn stored<B: Backend, T: TensorSource>(
     folder: &Folder<'_, T>,
     settings: &Settings,
 ) -> Result<Stored<B>> {
-    let catalog = local_catalog(folder, settings)?;
-    let per_token = prepared(folder, settings)?.config.router.top;
+    let prepared = prepared(folder, settings)?;
+    let catalog = local_catalog(folder, &prepared)?;
     let disks = parts::disks(
         Arc::clone(&catalog),
         folder.dir,
@@ -366,11 +366,13 @@ pub fn stored<B: Backend, T: TensorSource>(
         &settings.store,
     )?;
     let store = parts::store(&backend, disks, &settings.store)?;
+    let saved = parts::saved(&store, &settings.store);
     Ok(Stored {
         backend,
         catalog,
         store: Arc::new(store),
-        per_token,
+        per_token: prepared.config.router.top,
+        _saved: saved,
     })
 }
 

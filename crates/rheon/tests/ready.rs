@@ -8,6 +8,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use rheon::{
@@ -37,7 +38,9 @@ struct Folder(PathBuf);
 
 impl Folder {
     fn new(name: &str) -> Self {
-        let dir = env::temp_dir().join(format!("rheon-ready-{}-{name}", process::id()));
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let at = MADE.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("rheon-ready-{}-{at}-{name}", process::id()));
         drop(fs::remove_dir_all(&dir));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)

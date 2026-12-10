@@ -137,18 +137,50 @@ impl Family for Qwen4 {
     }
 }
 
+/// The settings of Qwen4 without experts.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DenseSettings {
+    /// The model.
+    pub model: DenseModelSettings,
+    /// The engine.
+    pub engine: EngineSettings,
+    /// The host.
+    pub host: HostSettings,
+}
+
+/// How Qwen4 without experts runs.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DenseModelSettings {
+    /// Whether the layer that guesses the token after each step's last runs.
+    pub guessing: Guessing,
+}
+
+/// The preset of Qwen4 without experts, in TOML: [`TUNING`]'s sections that it reads.
+pub const DENSE: &str = "
+[model]
+guessing = \"auto\"
+
+[engine]
+chunk = 512
+picks_on_device = false
+choose_on_device = true
+
+[host]
+awake = true
+";
+
 impl Family for Qwen4Dense {
     const NAME: &'static str = "qwen4";
-    type Settings = Settings;
-    const PRESET: &'static str = TUNING;
+    type Settings = DenseSettings;
+    const PRESET: &'static str = DENSE;
     type Config = Config;
     type Kind = Dense;
 
-    fn engine(settings: &Settings) -> &EngineSettings {
+    fn engine(settings: &DenseSettings) -> &EngineSettings {
         &settings.engine
     }
 
-    fn host(settings: &Settings) -> &HostSettings {
+    fn host(settings: &DenseSettings) -> &HostSettings {
         &settings.host
     }
 }
@@ -166,8 +198,9 @@ pub struct Prepared<'a, T> {
     quantized: Option<bool>,
     /// `config.json` as it is.
     whole: Value,
-    /// How its matrices are stored, once its experts are cataloged.
-    format: Affine,
+    /// How its matrices are stored, once known: from its own folder, or from the other rank's descriptions once its experts are
+    /// cataloged.
+    format: Option<Affine>,
     /// Its tensors as the engine reads them.
     tensors: Tensors<'a, T>,
     model: ModelSettings,
@@ -212,18 +245,15 @@ macro_rules! qwen4_on {
                 folder: &Folder<'a, T>,
                 settings: &Settings,
             ) -> Result<Prepared<'a, T>> {
-                let (read, config, whole) = config(folder.dir, settings)?;
+                let (read, config, whole) = config(folder.dir, settings.model.guessing)?;
                 let activations =
                     (read.dtype).map_or_else(|| rheon_arch_qwen4::stored(folder.tensors), Ok)?;
                 let quantized = quantized(folder, &config)?;
                 let shared = shared(settings, quantized, activations)?;
                 let tensors = tensors_of(folder);
-                let format = format(
-                    &config,
-                    &tensors,
-                    &settings.model,
-                    quantized.unwrap_or(true),
-                )?;
+                let format = (quantized)
+                    .map(|quantized| format(&config, &tensors, &settings.model, quantized))
+                    .transpose()?;
                 Ok(Prepared {
                     folder: Folder { ..*folder },
                     read,
@@ -279,21 +309,25 @@ macro_rules! qwen4_on {
                 prepared: &mut Prepared<'a, T>,
                 described: Described,
             ) -> Result<Arc<ExpertCatalog<Experts>>> {
-                let names = rheon_arch_qwen4::expert_names(&prepared.config, &prepared.tensors)?;
-                let quantized = prepared.quantized.or_else(|| packed(&described, &names));
-                prepared.format = format(
-                    &prepared.config,
-                    &prepared.tensors,
-                    &prepared.model,
-                    quantized.unwrap_or(true),
-                )?;
+                if prepared.format.is_none() {
+                    let names =
+                        rheon_arch_qwen4::expert_names(&prepared.config, &prepared.tensors)?;
+                    let quantized = packed(&described, &names).unwrap_or(true);
+                    let format = format(
+                        &prepared.config,
+                        &prepared.tensors,
+                        &prepared.model,
+                        quantized,
+                    )?;
+                    prepared.format = Some(format);
+                }
                 // Experts are described as the store reads them: from where `experts_of` says, never the checkpoint's in place of the
                 // quantized folder's.
                 let (_, experts) = experts_of(&prepared.folder);
                 let source = cataloged(&experts, described, &prepared.tensors);
                 Ok(Arc::new(rheon_arch_qwen4::catalog(
                     &prepared.config,
-                    &prepared.format,
+                    format_of(prepared)?,
                     &source,
                 )?))
             }
@@ -335,7 +369,7 @@ macro_rules! qwen4_on {
                 };
                 let (dtype, routers) = rheon_arch_qwen4::routers(
                     &prepared.config,
-                    &prepared.format,
+                    format_of(prepared)?,
                     &prepared.tensors,
                 )?;
                 (routers.into_iter())
@@ -368,7 +402,7 @@ macro_rules! qwen4_on {
                 let model = load_with_rows(
                     backend,
                     &prepared.config,
-                    &prepared.format,
+                    format_of(prepared)?,
                     &prepared.tensors,
                     parts,
                     Lists::new,
@@ -398,9 +432,9 @@ macro_rules! qwen4_dense_on {
             fn load<T: TensorSource>(
                 backend: Arc<$b>,
                 folder: &Folder<'_, T>,
-                settings: &Settings,
+                settings: &DenseSettings,
             ) -> Result<Loaded<$b, Self::Model>> {
-                let (_, config, _) = config(folder.dir, settings)?;
+                let (_, config, _) = config(folder.dir, settings.model.guessing)?;
                 let tensors = Stacked {
                     source: folder.tensors,
                     stacks: stacks(),
@@ -422,6 +456,12 @@ qwen4_dense_on!(rheon_backend_cpu::Backend);
 #[cfg(all(feature = "metal", target_os = "macos"))]
 qwen4_dense_on!(rheon_backend_metal::Backend);
 
+/// How `prepared`'s matrices are stored, once its experts are cataloged.
+fn format_of<'p, T>(prepared: &'p Prepared<'_, T>) -> Result<&'p Affine> {
+    (prepared.format.as_ref())
+        .ok_or_else(|| Error::InvalidConfig("experts read before they are cataloged".into()))
+}
+
 /// Whether a model of `read` guesses, as `wanted`: `"auto"` where it has a layer that guesses that rheon runs.
 fn guesses(read: &Config, wanted: Guessing) -> bool {
     match wanted {
@@ -434,13 +474,13 @@ fn guesses(read: &Config, wanted: Guessing) -> bool {
     }
 }
 
-/// The model's settings as `config.json` in `dir` has them, as `settings` say, and that file as it is.
-fn config(dir: &Path, settings: &Settings) -> Result<(Config, Config, Value)> {
+/// The model's settings as `config.json` in `dir` has them, as read and guessing as `guessing` says, and that file as it is.
+fn config(dir: &Path, guessing: Guessing) -> Result<(Config, Config, Value)> {
     let document = fs::read_to_string(dir.join("config.json")).map_err(failed)?;
     let whole: Value = serde_json::from_str(&document).map_err(failed)?;
     let read: Config = serde_json::from_str(&document).map_err(failed)?;
     let mut config = read.clone();
-    config.guessing = guesses(&read, settings.model.guessing);
+    config.guessing = guesses(&read, guessing);
     Ok((read, config, whole))
 }
 
@@ -592,7 +632,7 @@ pub fn migrate<T: TensorSource>(
 /// `settings`, cataloging every expert `folder`'s checkpoint holds: the layer that guesses' too, where it has one, whether or not
 /// the engine guesses.
 fn every_expert<T>(folder: &Folder<'_, T>, settings: &Settings) -> Result<Settings> {
-    let (read, _, _) = config(folder.dir, settings)?;
+    let (read, _, _) = config(folder.dir, settings.model.guessing)?;
     let mut every = settings.clone();
     every.model.guessing = Guessing::Set(!read.guesses.is_empty());
     Ok(every)
@@ -615,7 +655,7 @@ fn local_catalog<'a, T: TensorSource>(
     folder: &Folder<'a, T>,
     settings: &Settings,
 ) -> Result<(ExpertCatalog<Experts>, &'a Path, Stacks)> {
-    let (_, config, _) = config(folder.dir, settings)?;
+    let (_, config, _) = config(folder.dir, settings.model.guessing)?;
     let tensors = tensors_of(folder);
     let format = format(
         &config,
@@ -640,7 +680,9 @@ mod tests {
 
     fn settings(changes: &[&str]) -> Result<rheon_settings::Read<Settings>> {
         let failed = |e: rheon_settings::Error| Error::InvalidConfig(e.to_string());
-        let mut layers = Qwen4::layers().set("store.gib", 24.into()).map_err(failed)?;
+        let mut layers = Qwen4::layers()
+            .set("store.gib", 24.into())
+            .map_err(failed)?;
         for change in changes {
             layers = layers.change(change).map_err(failed)?;
         }

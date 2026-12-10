@@ -9,9 +9,9 @@ What runs today, the latest numbers, and what is being worked on. The [roadmap](
 
 | Model | CPU | Metal | CUDA | Real checkpoint |
 | ---- | ---- | ---- | ---- | ---- |
-| GLM-5 | Made-up, whole | Made-up, whole | Made-up, whole; not run on a GPU yet | GLM-5.3-Flash, 4 bits, through the builder (`rheon::ready::glm5`), on one host or two |
+| GLM-5 | Made-up, whole | Made-up, whole | Made-up, whole; not run on a GPU yet | GLM-5.3-Flash, 4 bits, through `rheon::ready::glm5_flash` (now the builder's GLM-5, not yet run on it), on one host or two |
 | Qwen3.5 with experts | Made-up, whole | Made-up, whole | Made-up, whole; not run on a GPU yet | Not yet |
-| Qwen4 | Made-up, whole, with its layer that guesses | Made-up, whole | No | Qwen4-35B-A3B, `bf16` or 4 bits, through the builder (`rheon::ready::qwen4`), on one host or two |
+| Qwen4 | Made-up, whole, with its layer that guesses | Made-up, whole | No | Qwen4-35B-A3B, `bf16` or 4 bits, through `rheon::ready::qwen4` (now on the builder, not yet run on it), on one host or two |
 | Llama | Made-up, whole | No | Made-up, whole; not run on a GPU yet | Not yet |
 | DeepSeek-V4.1 | Made-up, whole | No | No | Not yet |
 

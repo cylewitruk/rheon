@@ -48,6 +48,7 @@ mod macos {
         ready::{
             builder::Prepare as _,
             glm5::{self, Glm5},
+            parts,
         },
         safetensors::Checkpoint,
     };
@@ -139,7 +140,7 @@ mod macos {
         // SAFETY: nothing changes the model's files while this runs.
         let checkpoint = unsafe { Checkpoint::map(&args.model) }?;
         let folder = Folder::new(&args.model, &checkpoint);
-        let keep_freed = settings.store.keep_freed_mib << 20;
+        let keep_freed = parts::bytes(settings.store.keep_freed_mib, 1 << 20)?;
         let (backend, _awake) = Backend::new()?.prepare(&settings.host, keep_freed)?;
         let stored = glm5::stored(backend, &folder, &settings)?;
         if let Some(random) = args.random {

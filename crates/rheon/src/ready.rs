@@ -12,7 +12,7 @@ pub mod family;
 pub mod glm5;
 #[cfg(all(feature = "builder", unix, feature = "llama"))]
 pub mod llama;
-#[cfg(all(feature = "ready-metal", target_os = "macos"))]
+#[cfg(all(feature = "builder", feature = "metal", target_os = "macos"))]
 pub mod metal;
 #[cfg(all(feature = "builder", unix))]
 pub mod parts;

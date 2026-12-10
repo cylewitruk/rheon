@@ -34,7 +34,7 @@ use rheon::{
     qwen4::{Config, FeedKind},
     ready::{
         llama::Llama,
-        qwen4::{Qwen4, Route, Settings},
+        qwen4::{Qwen4, Qwen4Dense, Route, Settings},
     },
     safetensors::{Checkpoint, Safetensors, write},
     sample::{Chooser, Limit, TokenEngine},
@@ -79,13 +79,19 @@ fn fixture(krate: &str, name: &str) -> PathBuf {
 
 /// The made-up Qwen4 with experts, as a checkpoint's folder, but for the tensors `drop` names.
 fn qwen4_folder(drop: impl Fn(&str) -> bool) -> Made {
+    qwen4_folder_of("moe", drop)
+}
+
+/// The made-up Qwen4 `kind` (`moe` or `dense`), as a checkpoint's folder, but for the tensors `drop` names.
+fn qwen4_folder_of(kind: &str, drop: impl Fn(&str) -> bool) -> Made {
     let made = Made::new("qwen4");
     fs::copy(
-        fixture("rheon-arch-qwen4", "moe.json"),
+        fixture("rheon-arch-qwen4", &format!("{kind}.json")),
         made.0.join("config.json"),
     )
     .unwrap();
-    let file = Safetensors::read(&fixture("rheon-arch-qwen4", "moe.safetensors")).unwrap();
+    let file =
+        Safetensors::read(&fixture("rheon-arch-qwen4", &format!("{kind}.safetensors"))).unwrap();
     let kept = (file.names())
         .filter(|name| !drop(name))
         .map(|name| (name, file.get(name).unwrap()));
@@ -260,11 +266,24 @@ fn two_ranks(
     (lead, lead_settings): (&Path, Settings),
     (helper, helper_settings): (&Path, Settings),
 ) -> (Result<Vec<u8>>, Result<rheon::ready::builder::Served>) {
+    two_ranks_reading((lead, None, lead_settings), (helper, helper_settings))
+}
+
+/// As [`two_ranks`], the routing rank reading its experts from `experts` if given.
+fn two_ranks_reading(
+    (lead, experts, lead_settings): (&Path, Option<&Path>, Settings),
+    (helper, helper_settings): (&Path, Settings),
+) -> (Result<Vec<u8>>, Result<rheon::ready::builder::Served>) {
     let (requester, server) = transport_inproc::link();
     let (lead_tensors, helper_tensors) = (
         Checkpoint::read(lead).unwrap(),
         Checkpoint::read(helper).unwrap(),
     );
+    let experts = experts.map(|dir| (dir, Checkpoint::read(dir).unwrap()));
+    let lead_folder = Folder {
+        experts: experts.as_ref().map(|(dir, tensors)| (*dir, tensors)),
+        ..Folder::new(lead, &lead_tensors)
+    };
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
             Engine::builder()
@@ -276,7 +295,7 @@ fn two_ranks(
         });
         let routing = Engine::builder()
             .with_backend(Backend::new())
-            .with_model::<Qwen4, _>(Folder::new(lead, &lead_tensors))
+            .with_model::<Qwen4, _>(lead_folder)
             .with_settings(lead_settings)
             .routing(move |_: &_, _: &_| Ok(requester))
             .build()
@@ -400,5 +419,141 @@ fn a_folder_of_experts_is_refused_by_a_family_that_reads_none() {
     assert!(
         error.contains("llama reads no folder of experts"),
         "{error}"
+    );
+}
+
+#[test]
+fn a_qwen4_without_experts_builds_from_its_preset() {
+    let made = qwen4_folder_of("dense", |_| false);
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let mut built = Engine::builder()
+        .with_backend(Backend::new())
+        .with_model::<Qwen4Dense, _>(Folder::new(&made.0, &tensors))
+        .build()
+        .unwrap();
+    let config: Config =
+        serde_json::from_str(&fs::read_to_string(made.0.join("config.json")).unwrap()).unwrap();
+    let tensors = Stacked {
+        source: &tensors,
+        stacks: rheon::qwen4::stacks(),
+    };
+    let format = Affine {
+        default: None,
+        overrides: BTreeMap::new(),
+    };
+    let backend = Arc::new(Backend::new());
+    let model = rheon::qwen4::load_dense(Arc::clone(&backend), &config, &format, &tensors).unwrap();
+    let (config, state) = (model.config().clone(), model.state().unwrap());
+    let queue = backend.new_queue().unwrap();
+    let settings = engine_settings(&made.0, 512);
+    let mut by_hand =
+        sched_single::Engine::new(backend, model, config, state, queue, (), settings, ())
+            .unwrap()
+            .choosing(Some(OnDevice));
+    let want = picks(&mut by_hand);
+    assert!(want.len() > 4 * 40, "{} bytes", want.len());
+    assert_eq!(picks(built.engine()), want);
+}
+
+#[test]
+fn a_routing_rank_whose_folder_fails_lets_the_other_go() {
+    let made = qwen4_folder(|_| false);
+    let broken = qwen4_folder(|_| false);
+    fs::write(broken.0.join("config.json"), "{ not json").unwrap();
+    let (got, served) = two_ranks(
+        (&broken.0, qwen4_settings(&[])),
+        (&made.0, qwen4_settings(&[])),
+    );
+    assert!(got.is_err());
+    let served = served.unwrap_err().to_string();
+    assert!(served.contains("stopped first"), "{served}");
+}
+
+#[test]
+fn ranks_whose_activations_differ_fail_before_descriptions() {
+    // Neither config says the activations' type: each rank takes its embedding's, and the serving rank's is `f32`.
+    let unsaid = |made: &Made| {
+        let path = made.0.join("config.json");
+        let document = fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"dtype\": \"bfloat16\",", "");
+        fs::write(&path, document).unwrap();
+    };
+    let lead = qwen4_folder(|_| false);
+    unsaid(&lead);
+    let helper = Made::new("f32-embedding");
+    fs::copy(lead.0.join("config.json"), helper.0.join("config.json")).unwrap();
+    let file = Safetensors::read(&lead.0.join("model.safetensors")).unwrap();
+    let embedding = "model.embed_tokens.weight";
+    let view = file.get(embedding).unwrap();
+    let widened: Vec<u8> = (view.bytes().as_chunks::<2>().0.iter())
+        .flat_map(|&b| f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16).to_le_bytes())
+        .collect();
+    let desc = rheon::TensorDesc::new(rheon::DType::F32, view.desc().shape.clone());
+    let wide = rheon::TensorView::new(desc, &widened).unwrap();
+    let tensors = (file.names()).map(|name| {
+        (
+            name,
+            if name == embedding {
+                wide.clone()
+            } else {
+                file.get(name).unwrap()
+            },
+        )
+    });
+    fs::write(
+        helper.0.join("model.safetensors"),
+        write(tensors, &BTreeMap::new()).unwrap(),
+    )
+    .unwrap();
+    let (got, served) = two_ranks(
+        (&lead.0, qwen4_settings(&[])),
+        (&helper.0, qwen4_settings(&[])),
+    );
+    let (got, served) = (
+        got.unwrap_err().to_string(),
+        served.unwrap_err().to_string(),
+    );
+    assert!(got.contains("activations differ"), "{got}");
+    assert!(served.contains("activations differ"), "{served}");
+}
+
+/// A routing rank whose folder of experts holds none of them takes how they are stored from the other's descriptions: plain, so a
+/// quantization its settings can't make is never made.
+#[test]
+fn a_routing_rank_holding_no_expert_quantizes_none_it_cant() {
+    let made = qwen4_folder(|_| false);
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let want = qwen4_alone(&made.0, &tensors, qwen4_settings(&[]));
+    let lead = qwen4_folder(|name| name.contains(".experts."));
+    let none = Made::new("no-experts");
+    fs::write(
+        none.0.join("model.safetensors"),
+        write([], &BTreeMap::new()).unwrap(),
+    )
+    .unwrap();
+    // A group size that quantizes nothing; both ranks share their model settings.
+    let settings = || qwen4_settings(&["model.group_size=7"]);
+    let (got, served) =
+        two_ranks_reading((&lead.0, Some(&none.0), settings()), (&made.0, settings()));
+    assert_eq!(got.unwrap(), want);
+    assert!(served.unwrap().answered > 0);
+}
+
+#[test]
+fn two_qwen4_ranks_guessing_ahead_are_one() {
+    let made = qwen4_folder(|_| false);
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let want = qwen4_alone(&made.0, &tensors, qwen4_settings(&[]));
+    let guessing = ["store.slots=16", "load.stay=false", "guesses.ahead=[4, 2]"];
+    let (got, served) = two_ranks(
+        (&made.0, qwen4_settings(&guessing)),
+        (&made.0, qwen4_settings(&guessing)),
+    );
+    assert_eq!(got.unwrap(), want);
+    let served = served.unwrap();
+    assert!(
+        served.answered > 0 && served.guessed.is_some(),
+        "{served:?}"
     );
 }

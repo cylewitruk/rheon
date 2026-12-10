@@ -191,7 +191,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
             println!(
                 "{}",
                 json!({"served": served.answered, "marks_count_us": served.marks, "layers_asked_ready_late": served.layers,
-                    "read_bytes": served.read, "reads": served.reads, "requests_in_place": served.in_place, "room": served.room})
+                    "guessed_new": served.guessed, "read_bytes": served.read, "reads": served.reads, "requests_in_place": served.in_place, "room": served.room})
             );
         }
         other => return Err(format!("a role {other:?}").into()),

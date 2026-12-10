@@ -637,10 +637,14 @@ impl Loader {
     }
 }
 
-/// Every layout it stores is decoded to its products' values as it is uploaded: its products read any of them.
+/// Its products read every layout it stores, as their activations' type and the matrix's rounding allow.
 impl<L: Stored> Reads<L> for Backend {
-    fn reads(&self, _: Usage, _: &L) -> Result<()> {
-        Ok(())
+    fn reads(&self, usage: Usage, layout: &L) -> Result<()> {
+        check_rounded(
+            Element::new(usage.dtype)?,
+            usage.arithmetic,
+            layout.rounds(),
+        )
     }
 
     fn key(&self) -> u32 {

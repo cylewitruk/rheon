@@ -4,7 +4,7 @@
 //! ```ignore
 //! let mut ready = rheon::Engine::builder()
 //!     .with_backend(metal::Backend::new()?)
-//!     .with_model::<Qwen4>(Folder::new(&dir, &tensors))
+//!     .with_model::<Qwen4, _>(Folder::new(&dir, &tensors))
 //!     .with_settings(settings)
 //!     .build()?;
 //! ```
@@ -14,7 +14,7 @@
 //! ```compile_fail,E0277
 //! # use rheon::{Engine, cpu, ready::{family::Folder, llama::Llama}, safetensors::Checkpoint};
 //! # fn no_backend(folder: Folder<'_, Checkpoint<Vec<u8>>>) {
-//! let ready = Engine::builder().with_model::<Llama>(folder).build();
+//! let ready = Engine::builder().with_model::<Llama, _>(folder).build();
 //! # }
 //! ```
 //!
@@ -30,7 +30,7 @@
 //! # fn dense(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport_inproc::Requester) {
 //! let ready = Engine::builder()
 //!     .with_backend(cpu::Backend::new())
-//!     .with_model::<Llama>(folder)
+//!     .with_model::<Llama, _>(folder)
 //!     .routing(move |_: &_, _: &_| Ok(link));
 //! # }
 //! ```
@@ -42,7 +42,7 @@
 //! # fn serving(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport_inproc::Server) {
 //! let ready = Engine::builder()
 //!     .with_backend(cpu::Backend::new())
-//!     .with_model::<Qwen4>(folder)
+//!     .with_model::<Qwen4, _>(folder)
 //!     .serving(move |_: &_, _: &_| Ok(link))
 //!     .build();
 //! # }
@@ -121,7 +121,7 @@ pub struct ServingOver<C>(C);
 pub mod step {
     /// A backend: `with_backend`.
     pub struct Backend;
-    /// A model: `with_model::<F>(folder)`.
+    /// A model: `with_model::<F, _>(folder)`.
     pub struct Model;
 }
 
@@ -129,7 +129,7 @@ pub mod step {
 #[diagnostic::on_unimplemented(
     message = "this builder has no {S} step yet",
     label = "taken before every step it needs",
-    note = "call `with_backend(…)`, then `with_model::<F>(folder)`, before `build`"
+    note = "call `with_backend(…)` and `with_model::<F, _>(folder)` before `build`"
 )]
 pub trait Given<S> {
     /// What the step gave.
@@ -155,13 +155,13 @@ impl<F: Family, T> Given<step::Model> for Modeled<'_, F, T> {
     }
 }
 
-impl Builder<Unset, Unset, Alone> {
+impl<M, R> Builder<Unset, M, R> {
     /// Runs everything on `backend`, which the host's settings prepare once they are read.
-    pub fn with_backend<B: Prepare>(self, backend: B) -> Builder<Backed<B>, Unset, Alone> {
+    pub fn with_backend<B: Prepare>(self, backend: B) -> Builder<Backed<B>, M, R> {
         Builder {
             backend: Backed(backend),
-            model: Unset,
-            role: Alone,
+            model: self.model,
+            role: self.role,
         }
     }
 }
@@ -595,8 +595,9 @@ impl<B: Prepare, F: LoadRouted<B>, L: Requesting<B>> ReadyRouted<B, F, L> {
         } = self;
         let finished = routing.finish(outcome, L::close);
         drop(guesses);
-        host.save()?;
-        finished
+        let saved = host.save();
+        let outcome = finished?;
+        saved.map(|()| outcome)
     }
 }
 
@@ -680,11 +681,11 @@ where
 
     fn build(self, backend: B, model: Modeled<'a, F, T>) -> Result<Self::Ready> {
         let settings = settings_of(&model)?;
-        let mut prepared = F::prepare(&model.folder, &settings)?;
         let made = prepare::<B, F>(backend, &settings)?;
-        // After the backend, whose memory the link's small channel may use.
+        // After the backend, whose memory the link's small channel may use; before the folder is read, so that a folder that fails
+        // lets the other rank go.
         let link = Arc::new((self.0)(&made.0, F::link(&settings))?);
-        let built = routing::<B, F, T, L>(&mut prepared, &settings, made, &link, model.folder.dir);
+        let built = routing::<B, F, T, L>(&model.folder, &settings, made, &link);
         match built {
             Ok(ready) => Ok(ready),
             Err(error) => give_up([link], L::close, error),
@@ -704,11 +705,10 @@ fn prepare<B: Prepare, F: LoadRouted<B>>(
 /// The rank that routes, over `link`, once connected. Each expert is run on the other rank if this rank's disks lack it or the
 /// placement's share gives it there.
 fn routing<'a, B, F, T, L>(
-    prepared: &mut F::Prepared<'a, T>,
+    folder: &Folder<'a, T>,
     settings: &F::Settings,
     made: (Arc<B>, B::Hold),
     link: &Arc<L>,
-    dir: &std::path::Path,
 ) -> Result<ReadyRouted<B, F, L>>
 where
     B: RoutedBackend<F::Experts>,
@@ -720,6 +720,7 @@ where
     <F::Experts as Experts>::By: RunsExperts<B, F::Experts>,
     Slot: ChoosingOn<B>,
 {
+    let prepared = &mut F::prepare(folder, settings)?;
     let host = host::<B, F, T, L>(prepared, settings, made, Some(&**link))?;
     let disks = host.store.reader();
     let layers = (host.catalog.layers()).map(|(layer, experts)| (layer, experts.count()));
@@ -732,7 +733,7 @@ where
     let (routing, tables) = engine::<B, F, T, L>(
         &host,
         prepared,
-        dir,
+        folder.dir,
         (placement, links, guesses.clone()),
         settings,
     )?;

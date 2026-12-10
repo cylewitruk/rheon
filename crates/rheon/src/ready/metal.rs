@@ -1,26 +1,14 @@
 //! What is Metal's: the backend prepared as the host's settings say (GPU times, the hold that keeps it awake, the memory it keeps), and
-//! the link between hosts over Thunderbolt RDMA.
+//! with `ready-metal`, the link between hosts over Thunderbolt RDMA.
 
-use std::{
-    sync::{Arc, atomic::Ordering},
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::Result;
-use rheon_parallel_expert::Landing;
-use rheon_transport_jaccl::{Counts, RdmaLink, Slots, Zero};
 
-use super::{
-    builder::{Prepare, Requesting, ServingLink},
-    sections::{HostSettings, LinkSettings},
-};
-
-/// A link to the other host, its small channel without copies.
-pub type Link = rheon_transport_jaccl::Link<RdmaLink, Zero<Backend, RdmaLink>>;
-
-/// How long closing a link may take.
-const CLOSING: Duration = Duration::from_secs(10);
+use super::{builder::Prepare, sections::HostSettings};
+#[cfg(feature = "ready-metal")]
+pub use link::{Link, connect};
 
 impl Prepare for Backend {
     type Hold = Option<Awake>;
@@ -37,42 +25,67 @@ impl Prepare for Backend {
     }
 }
 
-/// The link's slots, as `settings` say.
-const fn slots(settings: &LinkSettings) -> Slots {
-    Slots {
-        large: settings.large_frames,
-        small: settings.small_frames,
-    }
-}
+/// The link between hosts over Thunderbolt RDMA.
+#[cfg(feature = "ready-metal")]
+mod link {
+    use std::{
+        sync::{Arc, atomic::Ordering},
+        time::{Duration, Instant},
+    };
 
-/// What makes the link over Thunderbolt RDMA, as JACCL's environment says, its small channel without copies landing in `backend`'s
-/// memory; `asks` says whether this end sends requests: for the builder's `routing` and `serving`.
-pub fn connect(asks: bool) -> impl FnOnce(&Arc<Backend>, &LinkSettings) -> Result<Link> {
-    move |backend, settings| Link::connect_zero_copy(slots(settings), asks, backend)
-}
+    use rheon_backend_metal::Backend;
+    use rheon_core::Result;
+    use rheon_parallel_expert::Landing;
+    use rheon_transport_jaccl::{Counts, RdmaLink, Slots, Zero};
 
-impl Requesting<Backend> for Link {
-    type Exchange = Landing;
-    type Counts = Counts;
+    use crate::ready::{
+        builder::{Requesting, ServingLink},
+        sections::LinkSettings,
+    };
 
-    fn counts(&self) -> Option<Arc<Counts>> {
-        Self::counts(self)
-    }
+    /// A link to the other host, its small channel without copies.
+    pub type Link = rheon_transport_jaccl::Link<RdmaLink, Zero<Backend, RdmaLink>>;
 
-    fn close(self) -> Result<()> {
-        Self::close(self, Some(Instant::now() + CLOSING))
-    }
-}
+    /// How long closing a link may take.
+    const CLOSING: Duration = Duration::from_secs(10);
 
-impl ServingLink<Backend> for Link {
-    type Reads = Landing;
-
-    fn in_place(&self) -> u64 {
-        Self::counts(self).map_or(0, |counts| counts.in_place.load(Ordering::Relaxed))
+    /// The link's slots, as `settings` say.
+    const fn slots(settings: &LinkSettings) -> Slots {
+        Slots {
+            large: settings.large_frames,
+            small: settings.small_frames,
+        }
     }
 
-    fn close(self) -> Result<()> {
-        Self::close(self, Some(Instant::now() + CLOSING))
+    /// What makes the link over Thunderbolt RDMA, as JACCL's environment says, its small channel without copies landing in `backend`'s
+    /// memory; `asks` says whether this end sends requests: for the builder's `routing` and `serving`.
+    pub fn connect(asks: bool) -> impl FnOnce(&Arc<Backend>, &LinkSettings) -> Result<Link> {
+        move |backend, settings| Link::connect_zero_copy(slots(settings), asks, backend)
+    }
+
+    impl Requesting<Backend> for Link {
+        type Exchange = Landing;
+        type Counts = Counts;
+
+        fn counts(&self) -> Option<Arc<Counts>> {
+            Self::counts(self)
+        }
+
+        fn close(self) -> Result<()> {
+            Self::close(self, Some(Instant::now() + CLOSING))
+        }
+    }
+
+    impl ServingLink<Backend> for Link {
+        type Reads = Landing;
+
+        fn in_place(&self) -> u64 {
+            Self::counts(self).map_or(0, |counts| counts.in_place.load(Ordering::Relaxed))
+        }
+
+        fn close(self) -> Result<()> {
+            Self::close(self, Some(Instant::now() + CLOSING))
+        }
     }
 }
 
