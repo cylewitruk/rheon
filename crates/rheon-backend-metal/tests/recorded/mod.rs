@@ -37,6 +37,12 @@ fn architecture() -> String {
     device.architecture().name().to_string()
 }
 
+/// Whether this is the kind of GPU that `gpu.txt` names.
+pub fn on_recorded_gpu() -> bool {
+    let recorded = fs::read_to_string(folder().join("gpu.txt"));
+    recorded.is_ok_and(|recorded| recorded.trim() == architecture())
+}
+
 /// As [`check`], for bytes the GPU made, which other kinds of GPU round otherwise: checked only on the kind they were recorded on,
 /// named in `gpu.txt` beside them.
 pub fn check_gpu(name: &str, bytes: &[u8]) {

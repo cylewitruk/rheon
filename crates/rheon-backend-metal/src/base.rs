@@ -18,6 +18,8 @@ use rheon_layers_base::{
 
 #[cfg(feature = "quant-mlx")]
 use crate::affine::{self, Quantized};
+#[cfg(feature = "quant-fp")]
+use crate::fp::{self, Blocks};
 use crate::{
     Backend, Batch, Buffer,
     access::Use,
@@ -37,6 +39,8 @@ enum Kind {
     Dense(Unquantized),
     #[cfg(feature = "quant-mlx")]
     Quantized(Quantized),
+    #[cfg(feature = "quant-fp")]
+    Blocks(Blocks),
 }
 
 impl Matrix {
@@ -46,6 +50,8 @@ impl Matrix {
             Kind::Dense(matrix) => [matrix.shape.rows, matrix.shape.cols],
             #[cfg(feature = "quant-mlx")]
             Kind::Quantized(matrix) => matrix.shape(),
+            #[cfg(feature = "quant-fp")]
+            Kind::Blocks(matrix) => matrix.shape(),
         }
     }
 
@@ -94,12 +100,35 @@ impl Matrix {
     /// The matrix, if it's dense.
     #[cfg(any(test, feature = "moe"))]
     #[cfg_attr(
-        not(feature = "quant-mlx"),
+        not(any(feature = "quant-mlx", feature = "quant-fp")),
         expect(clippy::unnecessary_wraps, reason = "every matrix is unquantized")
     )]
     const fn dense(&self) -> Option<&Unquantized> {
         match &self.0 {
             Kind::Dense(matrix) => Some(matrix),
+            #[cfg(feature = "quant-mlx")]
+            Kind::Quantized(_) => None,
+            #[cfg(feature = "quant-fp")]
+            Kind::Blocks(_) => None,
+        }
+    }
+
+    /// Whether it's one of small floats.
+    #[cfg(feature = "moe")]
+    const fn is_blocks(&self) -> bool {
+        match &self.0 {
+            #[cfg(feature = "quant-fp")]
+            Kind::Blocks(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The matrix, if it's one of small floats.
+    #[cfg(feature = "quant-fp")]
+    pub const fn blocks(&self) -> Option<&Blocks> {
+        match &self.0 {
+            Kind::Blocks(matrix) => Some(matrix),
+            Kind::Dense(_) => None,
             #[cfg(feature = "quant-mlx")]
             Kind::Quantized(_) => None,
         }
@@ -111,13 +140,15 @@ impl Matrix {
         match &self.0 {
             Kind::Quantized(matrix) => Some(matrix),
             Kind::Dense(_) => None,
+            #[cfg(feature = "quant-fp")]
+            Kind::Blocks(_) => None,
         }
     }
 
     /// Fails if the matrix is quantized: the rows of such a product may depend on each other, which [`ExactLinear<Dense>`]
     /// rules out.
     #[cfg_attr(
-        not(feature = "quant-mlx"),
+        not(any(feature = "quant-mlx", feature = "quant-fp")),
         expect(clippy::unnecessary_wraps, reason = "every matrix is unquantized")
     )]
     fn unquantized(&self) -> Result<()> {
@@ -125,7 +156,16 @@ impl Matrix {
             Kind::Dense(_) => Ok(()),
             #[cfg(feature = "quant-mlx")]
             Kind::Quantized(_) => Err(Error::Unsupported("a quantized matrix as a dense one")),
+            #[cfg(feature = "quant-fp")]
+            Kind::Blocks(_) => Err(Error::Unsupported("a quantized matrix as a dense one")),
         }
+    }
+}
+
+#[cfg(feature = "quant-fp")]
+impl From<Blocks> for Matrix {
+    fn from(matrix: Blocks) -> Self {
+        Self(Kind::Blocks(matrix))
     }
 }
 
@@ -319,7 +359,7 @@ pub fn dense(backend: &Backend, tensors: &DenseTensors<'_>) -> Result<Matrix> {
 /// `x` and `out` must hold the rows of `size`, and the matrix must not be a record's.
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 #[cfg_attr(
-    not(feature = "quant-mlx"),
+    not(any(feature = "quant-mlx", feature = "quant-fp")),
     expect(
         unused_variables,
         reason = "unquantized matrices have one kind of weights"
@@ -348,6 +388,23 @@ pub unsafe fn product(
             unsafe {
                 affine::product(
                     backend, batch, dtype, arithmetic, transposed, matrix, x, out, size,
+                )
+            }
+        }
+        #[cfg(feature = "quant-fp")]
+        Kind::Blocks(matrix) => {
+            // SAFETY: as for this function, and the size is checked.
+            unsafe {
+                fp::product(
+                    backend,
+                    batch,
+                    dtype,
+                    arithmetic,
+                    transposed,
+                    matrix,
+                    [x, out],
+                    size,
+                    fp::Form::Packed,
                 )
             }
         }
@@ -399,13 +456,25 @@ where
     Ok(None)
 }
 
-/// Whether [`gathered`] takes rows of `x` in any order.
+/// Whether [`gathered`] takes rows of `x` in any order: of quantized matrices but small floats, unless their weights are rounded.
 #[cfg(feature = "moe")]
 pub fn takes_any_rows<'a>(
     arithmetic: WeightArithmetic,
     mut matrices: impl Iterator<Item = &'a Matrix>,
 ) -> bool {
-    arithmetic != WeightArithmetic::Rounded && matrices.all(|m| m.unquantized().is_err())
+    arithmetic != WeightArithmetic::Rounded
+        && matrices.all(|m| m.unquantized().is_err() && !m.is_blocks())
+}
+
+/// Whether [`gathered`] lists `a` and `b` in one launch: dense matrices of one shape, or matrices of small floats alike, on a device
+/// that reads by address.
+#[cfg(feature = "moe")]
+fn listable(backend: &Backend, a: &Matrix, b: &Matrix) -> bool {
+    let dense = (a.dense().zip(b.dense()))
+        .is_some_and(|(a, b)| a.shape == b.shape && a.escaped() == b.escaped());
+    #[cfg(feature = "quant-fp")]
+    let dense = dense || (a.blocks().zip(b.blocks())).is_some_and(|(a, b)| a.is_like(b));
+    backend.kernels.read_addresses() && dense
 }
 
 /// Forward products with experts' matrices, whose rows are picks: with the kernels that MLX's gathers use. Each matrix has the next
@@ -427,14 +496,7 @@ pub unsafe fn gathered(
     out: &View,
     [inputs, outputs]: [usize; 2],
 ) -> Result<()> {
-    // Dense matrices of one shape that follow each other are listed in one launch, on a device that reads by address.
-    let addresses = backend.kernels.read_addresses();
-    let listable = |a: &Matrix, b: &Matrix| {
-        addresses
-            && a.dense()
-                .zip(b.dense())
-                .is_some_and(|(a, b)| a.shape == b.shape && a.escaped() == b.escaped())
-    };
+    let listable = |a: &Matrix, b: &Matrix| listable(backend, a, b);
     let mut at = 0;
     for alike in
         matrices.chunk_by(|(a, _), (b, _)| a.is_picked_with(b, arithmetic) || listable(a, b))
@@ -494,12 +556,22 @@ pub unsafe fn gathered(
                     .filter_map(|(matrix, count)| match &matrix.0 {
                         Kind::Quantized(matrix) => Some((matrix, *count)),
                         Kind::Dense(_) => None,
+                        #[cfg(feature = "quant-fp")]
+                        Kind::Blocks(_) => None,
                     })
                     .collect();
                 let x = (x.clone(), taken);
                 // SAFETY: as for this function: all that are alike are quantized, and the size is checked.
                 unsafe {
                     affine::picked(backend, batch, dtype, arithmetic, &matrices, x, out, size)
+                }?;
+            }
+            #[cfg(feature = "quant-fp")]
+            Kind::Blocks(_) => {
+                let rows = (x, taken);
+                // SAFETY: as for this function: each matrix's rows follow each other, and the sizes are checked.
+                unsafe {
+                    fp::gathered(backend, batch, dtype, arithmetic, alike, rows, &out, size)
                 }?;
             }
         }
@@ -529,6 +601,14 @@ pub unsafe fn gathered_both(
     if unsafe { listed(backend, batch, dtype, &products, (x, rows), ends) }? {
         return Ok(());
     }
+    // One packing of the rows for both.
+    #[cfg(feature = "quant-fp")]
+    if !arithmetic.contains(&WeightArithmetic::Rounded)
+        // SAFETY: as for this function.
+        && unsafe { fp::listed(backend, batch, dtype, &products, (x, rows), ends) }?
+    {
+        return Ok(());
+    }
     for ((matrices, out), arithmetic) in products.into_iter().zip(arithmetic) {
         // SAFETY: as for this function.
         unsafe {
@@ -555,12 +635,19 @@ pub unsafe fn gathered_both(
 #[cfg(feature = "attn")]
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 #[cfg_attr(
-    not(feature = "quant-mlx"),
+    not(any(feature = "quant-mlx", feature = "quant-fp")),
     expect(
         unused_variables,
         clippy::needless_pass_by_value,
         clippy::unnecessary_wraps,
         reason = "no kernel does it for unquantized matrices"
+    )
+)]
+#[cfg_attr(
+    all(feature = "quant-fp", not(feature = "quant-mlx")),
+    expect(
+        clippy::needless_pass_by_value,
+        reason = "small floats' products take the views as they are"
     )
 )]
 pub unsafe fn turns(
@@ -573,6 +660,16 @@ pub unsafe fn turns(
     views: [View; 2],
     size: Size,
 ) -> Result<bool> {
+    #[cfg(feature = "quant-fp")]
+    if !transposed && arithmetic != WeightArithmetic::Rounded {
+        for matrix in matrices {
+            matrix.check_size(transposed, size)?;
+        }
+        // SAFETY: as for this function, and the size is checked.
+        if unsafe { fp::turns(backend, batch, dtype, matrices, &views, size) }? {
+            return Ok(true);
+        }
+    }
     #[cfg(feature = "quant-mlx")]
     if arithmetic == WeightArithmetic::Stored {
         for matrix in matrices {
@@ -639,7 +736,7 @@ pub unsafe fn by_outputs(
 /// A product as [`by_inputs`] has it, of an unquantized matrix, and an ordinary one of any other.
 #[cfg(feature = "attn")]
 #[cfg_attr(
-    not(feature = "quant-mlx"),
+    not(any(feature = "quant-mlx", feature = "quant-fp")),
     expect(
         unused_variables,
         reason = "unquantized matrices have one kind of weights"
@@ -668,6 +765,8 @@ pub fn exchanged(
         Kind::Quantized(_) => {
             whole_product(backend, batch, dtype, arithmetic, false, matrix, x, out)
         }
+        #[cfg(feature = "quant-fp")]
+        Kind::Blocks(_) => whole_product(backend, batch, dtype, arithmetic, false, matrix, x, out),
     }
 }
 
@@ -776,6 +875,77 @@ pub fn whole_product(
             backend, batch, dtype, arithmetic, transposed, matrix, x, out, size,
         )
     }
+}
+
+/// Products of groups that take turns, a matrix a group, as [`GroupedLinear`](rheon_layers_base::GroupedLinear) says: in one launch
+/// where a kernel does that, else a launch a group of a row's groups. Fails for several rows without such a kernel.
+pub fn grouped(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    arithmetic: WeightArithmetic,
+    matrices: &[Matrix],
+    x: &Buffer,
+    out: &Buffer,
+) -> Result<()> {
+    let Some(first) = matrices.first() else {
+        return Err(Error::Shape("grouped products of no groups".into()));
+    };
+    let [outputs, inputs] = first.shape();
+    if matrices.iter().any(|m| m.shape() != [outputs, inputs]) {
+        return Err(Error::Shape("groups' matrices of unlike shapes".into()));
+    }
+    let groups = matrices.len();
+    // A row of each group is a row here.
+    let size = Size::new(dtype, [inputs, outputs], x, out)?;
+    if !size.rows.is_multiple_of(groups) {
+        return Err(Error::Shape(format!(
+            "{} rows of {inputs} values as rows of {groups} groups",
+            size.rows
+        )));
+    }
+    let views = [view(x), view(out)];
+    #[cfg(feature = "quant-fp")]
+    if arithmetic != WeightArithmetic::Rounded
+        // SAFETY: `size` is what both hold.
+        && unsafe { fp::turns(backend, batch, dtype, matrices, &views, size) }?
+    {
+        return Ok(());
+    }
+    #[cfg(feature = "attn")]
+    // SAFETY: `size` is what both hold, and matrices of records don't leave this crate.
+    if unsafe {
+        turns(
+            backend,
+            batch,
+            dtype,
+            arithmetic,
+            false,
+            matrices,
+            views.clone(),
+            size,
+        )
+    }? {
+        return Ok(());
+    }
+    if size.rows != groups {
+        return Err(Error::Unsupported(
+            "grouped products of several rows of these matrices, on Metal",
+        ));
+    }
+    let [x, out] = views;
+    for (group, matrix) in matrices.iter().enumerate() {
+        let x = x.clone().part(dtype, group * inputs, inputs);
+        let out = out.clone().part(dtype, group * outputs, outputs);
+        let size = Size { rows: 1, ..size };
+        // SAFETY: the views hold the group's row, and the matrix isn't a record's.
+        unsafe {
+            product(
+                backend, batch, dtype, arithmetic, false, matrix, x, out, size,
+            )
+        }?;
+    }
+    Ok(())
 }
 
 /// Rows that a SIMD group's products read the weights once for.
@@ -898,6 +1068,10 @@ pub fn biased(
             // SAFETY: the sizes are checked.
             unsafe { affine::biased(backend, batch, dtype, arithmetic, quantized, views, rows) }
         }
+        #[cfg(feature = "quant-fp")]
+        Kind::Blocks(_) => Err(Error::Unsupported(
+            "biased products of small floats, on Metal",
+        )),
     }
 }
 
@@ -1161,6 +1335,8 @@ pub fn embed_rows(
         }
         #[cfg(feature = "quant-mlx")]
         Kind::Quantized(matrix) => affine::embed(backend, batch, dtype, matrix, tokens, out),
+        #[cfg(feature = "quant-fp")]
+        Kind::Blocks(_) => Err(Error::Unsupported("embeddings of small floats, on Metal")),
     }
 }
 
@@ -1736,6 +1912,23 @@ macro_rules! matrix_families {
             }
         }
 
+        impl rheon_layers_base::GroupedLinear<$format> for $crate::Backend {
+            fn matmul_grouped(
+                &self,
+                batch: &mut $crate::Batch,
+                dtype: rheon_core::DType,
+                arithmetic: rheon_core::WeightArithmetic,
+                matrices: &[$crate::base::Matrix],
+                x: &$crate::Buffer,
+                out: &mut $crate::Buffer,
+            ) -> rheon_core::Result<()> {
+                for matrix in matrices {
+                    <$format as $crate::base::Format>::check(matrix)?;
+                }
+                $crate::base::grouped(self, batch, dtype, arithmetic, matrices, x, out)
+            }
+        }
+
         impl rheon_layers_base::BiasedLinear<$format> for $crate::Backend {
             fn matmul_biased(
                 &self,
@@ -2239,15 +2432,14 @@ mod tests {
         let view = TensorView::new(TensorDesc::new(DType::BF16, [2, 4]), &bytes).unwrap();
         let matrix = DenseMatrix::new(view).unwrap();
         let matrix = Linear::<Dense>::matrix(&backend, &matrix.into()).unwrap();
-        let weight = match &matrix.0 {
-            Kind::Dense(Unquantized {
-                weight: super::Weight::Plain(weight),
-                ..
-            }) => weight.allocation().id(),
-            Kind::Dense(_) => panic!("{matrix:?}"),
-            #[cfg(feature = "quant-mlx")]
-            Kind::Quantized(_) => panic!("{matrix:?}"),
+        let Kind::Dense(Unquantized {
+            weight: super::Weight::Plain(weight),
+            ..
+        }) = &matrix.0
+        else {
+            panic!("{matrix:?}")
         };
+        let weight = weight.allocation().id();
         let (wide, mut narrow) = (
             buffer(&backend, DType::BF16, [4]),
             buffer(&backend, DType::BF16, [2]),

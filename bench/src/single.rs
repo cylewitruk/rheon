@@ -66,31 +66,33 @@ fn output(to: &Path, tensors: &[(&str, rheon_core::DType, Vec<usize>, Vec<u8>)])
 }
 
 #[cfg(target_os = "macos")]
-pub use metal::{Flags, RheonMix, RheonScan};
+pub use metal::{Flags, Grouping, RheonFp, RheonMix, RheonScan};
 
 #[cfg(target_os = "macos")]
 mod metal {
     use std::path::Path;
 
-    use rheon_backend_metal::{Backend, Buffer, Queue};
+    use rheon_backend_metal::{Backend, Buffer, Form, Matrix, Queue, product_in};
     use rheon_bench::{
         Engine, Error, Result, Times,
         protocol::{self, Hello, NotRun, Prepared},
     };
     use rheon_core::{
-        Backend as _, Batch as _, CacheRows, Completion as _, DType, DeviceBuffer as _, Queue as _,
-        TensorDesc, TensorView, ir::Mix,
+        Backend as _, Batch as _, CacheRows, Completion as _, DType, DeviceBuffer as _,
+        HostMatrix as _, Queue as _, TensorDesc, TensorView, WeightArithmetic, ir::Mix,
     };
     use rheon_layers_attn::{PooledIndex, Span};
+    use rheon_layers_base::{CopyRows as _, GroupedLinear, Linear};
     use rheon_layers_residual::{GatedParams, GatedStreams, GatedWeights, Residual, Streams as _};
     use rheon_mixers::{IndexedRows, pick_places};
+    use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors};
     use serde_json::json;
 
     use super::{case_of, hello, output};
     use crate::{
         engine::device,
         files::told,
-        mix,
+        fp, mix,
         parts::{BATCHES, launch_times, open},
         scan,
     };
@@ -353,6 +355,236 @@ mod metal {
     }
 
     /// The index of pooled keys on Metal.
+    /// How products of groups that take turns are computed.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Grouping {
+        /// One call of [`GroupedLinear`].
+        Grouped,
+        /// Each group's rows copied out, its own product, and the products copied together, as a model without grouped calls does.
+        Copied,
+    }
+
+    /// Products with a matrix of small floats on Metal, in one form; with several, a group each, as `grouping` says.
+    pub struct RheonFp {
+        name: &'static str,
+        form: Form,
+        grouping: Grouping,
+        device: Device,
+        ready: Option<FpReady>,
+    }
+
+    struct FpReady {
+        case: fp::Case,
+        /// A group's each.
+        matrices: Vec<Matrix>,
+        sets: Vec<Buffer>,
+        queue: Queue,
+        out: Option<(usize, Buffer)>,
+    }
+
+    impl RheonFp {
+        /// The engine `name`, which computes in `form` and groups as `grouping` says, and runs as `flags` say.
+        pub fn new(
+            name: &'static str,
+            form: Form,
+            grouping: Grouping,
+            flags: Flags,
+        ) -> Result<Self> {
+            Ok(Self {
+                name,
+                form,
+                grouping,
+                device: Device::new(Backend::new().map_err(told)?, flags)?,
+                ready: None,
+            })
+        }
+
+        fn load(&self, case: &fp::Case, folder: &Path) -> Result<FpReady> {
+            let file = open(&folder.join("product.safetensors"))?;
+            let get = |name: &str| {
+                file.get(name)
+                    .ok_or_else(|| Error::new(format!("no {name}")))
+            };
+            let inputs = Some(fp::inputs());
+            let layout = match case.weights {
+                fp::Weights::E4m3 => BlockLayout::Fp8 {
+                    block: [1, fp::RUN],
+                    offset: 0,
+                    inputs,
+                },
+                fp::Weights::E2m1 => BlockLayout::Fp4 {
+                    block: fp::RUN,
+                    inputs,
+                },
+            };
+            let parts = [get("codes")?.clone(), get("scales")?.clone()];
+            let whole = [case.groups * case.outputs, case.inputs];
+            let tensors = BlockTensors::new(layout, whole, &parts).map_err(told)?;
+            let matrices = (0..case.groups)
+                .map(|g| {
+                    let own = tensors
+                        .rows(g * case.outputs..(g + 1) * case.outputs)
+                        .map_err(told)?;
+                    Linear::<BlockFloat>::matrix(&self.device.backend, &own).map_err(told)
+                })
+                .collect::<Result<_>>()?;
+            let dtype = case.activations.dtype();
+            let x = get("x")?;
+            let width = case.groups * case.inputs;
+            let set = case.rows * width * dtype.size_bytes();
+            let sets = (0..BATCHES)
+                .map(|b| {
+                    self.device.upload(
+                        dtype,
+                        &[case.rows, width],
+                        &x.bytes()[b * set..(b + 1) * set],
+                    )
+                })
+                .collect::<Result<_>>()?;
+            Ok(FpReady {
+                case: case.clone(),
+                matrices,
+                sets,
+                queue: self.device.queue()?,
+                out: None,
+            })
+        }
+    }
+
+    impl Engine for RheonFp {
+        fn hello(&self) -> Hello {
+            hello(self.name, "Metal")
+        }
+
+        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared, NotRun> {
+            let (said, folder): (fp::Case, _) = case_of(case, fp::KIND)?;
+            let ready = self
+                .load(&said, &folder)
+                .map_err(|e| NotRun { why: e.to_string() })?;
+            // What the form allocates beside the output: the input packed, or rounded; and copied, each group's rows and products.
+            let rows = said.rows * said.groups;
+            let packed = rows * (said.inputs + said.inputs / fp::RUN);
+            let mut scratch = match self.form {
+                Form::Packed => packed,
+                Form::Mlx => rows * said.inputs * said.activations.dtype().size_bytes(),
+            };
+            // Grouped calls take the packed form alone.
+            if said.groups > 1
+                && matches!(self.grouping, Grouping::Grouped)
+                && self.form != Form::Packed
+            {
+                return Err(NotRun {
+                    why: format!("grouped products in form {:?}", self.form),
+                });
+            }
+            if said.groups > 1 && matches!(self.grouping, Grouping::Copied) {
+                let size = said.activations.dtype().size_bytes();
+                scratch += rows * (said.inputs + said.outputs) * size;
+            }
+            self.ready = Some(ready);
+            Ok(Prepared {
+                what: json!({
+                    "form": format!("{:?}", self.form),
+                    "grouping": format!("{:?}", self.grouping),
+                    "scratch_bytes": scratch,
+                    "runs": self.device.flags(),
+                    "language": "Rust",
+                }),
+            })
+        }
+
+        fn clear(&mut self) {
+            if let Some(ready) = &mut self.ready {
+                ready.out = None;
+            }
+        }
+
+        fn sample(&mut self, id: usize, times: &mut Times) -> Result<()> {
+            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let case = &ready.case;
+            let dtype = case.activations.dtype();
+            let desc = TensorDesc::new(dtype, [case.rows, case.groups * case.outputs]);
+            let mut out = self.device.backend.alloc_unset(&desc).map_err(told)?;
+            let x = &ready.sets[id % BATCHES];
+            let backend = &self.device.backend;
+            self.device.run(&ready.queue, times, |batch| {
+                match (&ready.matrices[..], self.grouping) {
+                    ([matrix], _) => {
+                        product_in(backend, batch, self.form, dtype, matrix, x, &mut out)
+                    }
+                    (matrices, Grouping::Grouped) => GroupedLinear::<BlockFloat>::matmul_grouped(
+                        backend,
+                        batch,
+                        dtype,
+                        WeightArithmetic::Stored,
+                        matrices,
+                        x,
+                        &mut out,
+                    ),
+                    (matrices, Grouping::Copied) => copied(
+                        backend,
+                        batch,
+                        (self.form, dtype),
+                        case,
+                        matrices,
+                        x,
+                        &mut out,
+                    ),
+                }
+            })?;
+            if let Some(ready) = &mut self.ready {
+                ready.out = Some((id, out));
+            }
+            Ok(())
+        }
+
+        fn output(&mut self, id: usize, to: &Path) -> Result<()> {
+            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let Some((_, out)) = ready.out.as_ref().filter(|out| out.0 == id) else {
+                return Err(Error::new(format!("sample {id} wasn't the last")));
+            };
+            let shape = vec![ready.case.rows, ready.case.groups * ready.case.outputs];
+            output(
+                to,
+                &[("y", ready.case.activations.dtype(), shape, out.to_bytes())],
+            )
+        }
+    }
+
+    /// Products of groups that take turns, as a model without grouped calls computes them: each group's rows copied out, its product in
+    /// `form`, and the products copied together.
+    fn copied(
+        backend: &Backend,
+        batch: &mut rheon_backend_metal::Batch,
+        (form, dtype): (Form, DType),
+        case: &fp::Case,
+        matrices: &[Matrix],
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> rheon_core::Result<()> {
+        let (rows, groups, size) = (case.rows, case.groups, dtype.size_bytes());
+        let row_of = |buffer, start| CacheRows {
+            buffer,
+            start,
+            rows: 1,
+        };
+        let mut products = Vec::with_capacity(groups);
+        for (group, matrix) in matrices.iter().enumerate() {
+            let picked: Vec<_> = (0..rows)
+                .map(|row| row_of(x, row * groups + group))
+                .collect();
+            let mut own = backend.alloc_unset(&TensorDesc::new(dtype, [rows, case.inputs]))?;
+            backend.copy_rows(batch, case.inputs * size, &picked, &mut own)?;
+            let mut product = backend.alloc_unset(&TensorDesc::new(dtype, [rows, case.outputs]))?;
+            product_in(backend, batch, form, dtype, matrix, &own, &mut product)?;
+            products.push(product);
+        }
+        let beside: Vec<_> = (0..rows)
+            .flat_map(|row| products.iter().map(move |product| row_of(product, row)))
+            .collect();
+        backend.copy_rows(batch, case.outputs * size, &beside, out)
+    }
+
     pub struct RheonScan {
         name: &'static str,
         device: Device,

@@ -136,6 +136,22 @@ pub trait BiasedLinear<Q: QuantFormat>: Linear<Q> {
     ) -> Result<()>;
 }
 
+/// Products of groups that take turns: group `g` of each row of `x`, `[rows, groups, inputs]`, times `matrices[g]` (`[outputs,
+/// inputs]` each) into group `g` of the row's output, `[rows, groups, outputs]`, accumulated in `f32`. Each group's rows have the
+/// bytes [`Linear::matmul`] gives them alone.
+pub trait GroupedLinear<Q: QuantFormat>: Linear<Q> {
+    /// Encodes the products of `x`'s groups with `matrices`, one a group, into `out`.
+    fn matmul_grouped(
+        &self,
+        batch: &mut Self::Batch,
+        dtype: DType,
+        arithmetic: WeightArithmetic,
+        matrices: &[Self::Matrix],
+        x: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
 /// A matrix, and what is added to its products, if anything.
 #[derive(Debug)]
 pub struct Product<M, B: Backend> {
@@ -503,6 +519,47 @@ pub trait RoundBlocks: Backend {
         values: &mut Self::Buffer,
         scales: &mut Self::Buffer,
     ) -> Result<()>;
+}
+
+/// Checks the sizes of a [`RoundBlocks::round_blocks`] call, before anything is encoded: `x` and `out` values of `dtype` alike, whole
+/// blocks of `encoding`. Returns the number of values.
+pub fn check_round_blocks<B: Backend>(
+    dtype: DType,
+    encoding: &BlockEncoding,
+    x: &B::Buffer,
+    out: &B::Buffer,
+) -> Result<usize> {
+    let count = TensorDesc::count_rows(dtype, 1, x.byte_len())?;
+    if out.byte_len() != x.byte_len() {
+        return Err(Error::Shape(format!(
+            "{} and {} bytes",
+            x.byte_len(),
+            out.byte_len()
+        )));
+    }
+    encoding.packed(count)?;
+    Ok(count)
+}
+
+/// Checks the sizes of a [`RoundBlocks::pack_blocks`] call, before anything is encoded: `x` values of `dtype`, whole blocks of
+/// `encoding`, and `values` and `scales` as long as their packing. Returns the number of values.
+pub fn check_pack_blocks<B: Backend>(
+    dtype: DType,
+    encoding: &BlockEncoding,
+    x: &B::Buffer,
+    values: &B::Buffer,
+    scales: &B::Buffer,
+) -> Result<usize> {
+    let count = TensorDesc::count_rows(dtype, 1, x.byte_len())?;
+    let packed = encoding.packed(count)?;
+    if packed != (values.byte_len(), scales.byte_len()) {
+        return Err(Error::Shape(format!(
+            "{count} values packed in {packed:?} bytes, not {} and {}",
+            values.byte_len(),
+            scales.byte_len()
+        )));
+    }
+    Ok(count)
 }
 
 /// The largest value of each block of a row.

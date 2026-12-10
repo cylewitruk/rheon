@@ -12,6 +12,7 @@
 mod check;
 mod engine;
 mod files;
+pub mod fp;
 mod inputs;
 pub mod mix;
 mod parts;
@@ -29,7 +30,7 @@ pub use inputs::generate;
 pub use parts::outputs;
 pub use single::RheonRows;
 #[cfg(target_os = "macos")]
-pub use single::{Flags, RheonMix, RheonScan};
+pub use single::{Flags, Grouping, RheonFp, RheonMix, RheonScan};
 
 /// The name of this kind of cases.
 pub const KIND: &str = "routed-experts";

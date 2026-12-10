@@ -53,6 +53,8 @@ rheon-layers-ffn = { path = "../crates/rheon-layers-ffn" }
 rheon-layers-residual = { path = "../crates/rheon-layers-residual" }
 rheon-layers-moe = { path = "../crates/rheon-layers-moe" }
 rheon-quant-mlx = { path = "../crates/rheon-quant-mlx" }
+rheon-quant-fp = { path = "../crates/rheon-quant-fp" }
+rheon-layers-base = { path = "../crates/rheon-layers-base" }
 rheon-weights-safetensors = { path = "../crates/rheon-weights-safetensors" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -60,7 +62,7 @@ sha2 = "0.10.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rheon = { path = "../crates/rheon", features = ["ready-glm5", "safetensors"] }
-rheon-backend-metal = { path = "../crates/rheon-backend-metal", features = ["attn", "matrix-products", "moe", "quant-mlx", "residual"] }
+rheon-backend-metal = { path = "../crates/rheon-backend-metal", features = ["attn", "matrix-products", "moe", "quant-fp", "quant-mlx", "residual"] }
 
 [dev-dependencies]
 rheon-experts-ssd = { path = "../crates/rheon-experts-ssd" }

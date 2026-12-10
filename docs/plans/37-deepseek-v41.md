@@ -122,8 +122,8 @@ A product reads its input as stored: each block's sum times the stored scale.
 - **Reading the shards.** The safetensors reader opens `F8_E4M3` as a raw tensor already; `F8_E8M0` joins it (`raw_size`). `DiskRows`
   and the expert reader in `rheon-experts-ssd` read raw tensors by the checked byte ranges `Places::raw` already gives, instead of typed
   places; only `rheon-quant-fp` interprets the bytes.
-- **Speed:** on Metal, MLX's `mxfp4` and `mxfp8` kernels, vendored as the affine ones are. Whether the input's rounding is a pass of
-  its own or inside the product is measured first.
+- **Speed:** on Metal, products computing this arithmetic, the input's rounding a pass of its own or inside the product, measured
+  in step 6; MLX's `mxfp4` and `mxfp8` kernels, which don't, are timed beside them.
 
 `wo_a` is a product of this format; the authors convert it to `bf16` and round its input in place (`convert.py:157`,
 `model.py:784-789`), which gives the same values. The model's fixture checks that (step 4).
@@ -346,6 +346,80 @@ Each family's bytes are recorded before anything moves, then held.
   tests run once with the CPU in the device's place, labelled so, and CUDA's `Native` bytes stay unproven until the old and new code
   run on one device.
 
+### Device work measured alone
+
+Step 6 builds DeepSeek-V4.1's device work on Metal, each piece's forms measured alone at the checkpoint's sizes, and keeps one form
+per piece (or one per shape where measurements cross). A form is timed only once it is qualified: it computes the contract's
+arithmetic, checked against the CPU at the backend's entry points (exact where the contract owes bytes: picks, masks, maxima, rounding
+in blocks; within a stated bound elsewhere). Each piece lands as Metal's implementation of its op family; losing forms are removed.
+Step 7 runs the whole model on Metal on the CPU's terms, with its invariances, and CUDA.
+
+- **Measuring:** a kind in `bench/` per piece: its inputs generated, its outputs checked by an independent checker (`f64` or exact
+  bytes), the arms paired by `rheon-bench`'s driver, on an Apple silicon host with nothing else on it; results and the host class
+  recorded in the plan and `docs/status.md`. Decode is one row and four independent rows; prompts are 64 rows and 512. Caches are
+  timed contiguous and grown (segments), with scattered picks. Each piece records its launches, its copies and its peak live scratch
+  as a callable component; a whole layer's peak is step 7's.
+- **Choosing:** for the paired elapsed time of form B over form A, an upper end of the 95% interval at most 0.95 chooses B, a lower
+  end at least `1/0.95` chooses A, an interval wholly between chooses the simpler. An interval across either bound is run again with
+  24 blocks; if it still is, it is reported inconclusive and the simpler form kept. A crossover by rows (one form for decode, another
+  for prompts) is kept only if a row's bytes are the same alone, in a batch and across the switch.
+- **Order:** three parts, each its own change, landed in turn: products (6a), the read (6b), the index (6c).
+
+**6a, products in blocks of floats.** Metal gains `RoundBlocks` (decoded and packed) and `Linear` for `rheon-quant-fp`'s matrices:
+FP8 in blocks of 32 × 32 as its exact per-row form, and FP4 with a scale per 32 inputs, experts gathered as the affine ones are.
+MLX 0.32.4's `fp_quantized.h`, `fp4.h` and `fp8.h` are vendored unmodified beside its other headers, from an installed 0.32.4 wheel
+whose other headers match the vendored checksums. Its products (`fp_qmv` scales each lane's partial sums; `fp_qmm_t` dequantizes
+the weights to `T` first) don't compute the format's arithmetic: they are a diagnostic, timed beside, never chosen. The forms both
+compute the format's: each run of products of codes that share the input's and the weight's scale summed in `f32`, times the input's
+scale, then the weight's. Each adds every row's terms in one order, so that a row's bytes don't depend on the rows beside it, nor on
+which kernel its count takes: a run's 32 products as a chain of multiply-adds from zero, in order; lane `l` of 32 adds the scaled sums of
+runs `l`, `l + 32`, … from zero; the lanes' sums are added as a butterfly (lanes `l ^ 16`, then `l ^ 8`, … `l ^ 1`). Up to 8 rows take
+a SIMD group's lanes, a run a lane; more take tiles of the SIMD groups' 8 × 8 matrices, whose multiply-add is that chain on the GPUs
+the tests qualify (bytes compared in `f32`), the residues taken in the order of their bits reversed so that each pair the butterfly
+adds is complete when its second half is.
+
+| Piece | Forms | Cases `[out, in]` |
+| ---- | ---- | ---- |
+| A product whose input rounds in blocks (`dynamic`) | The input packed by `RoundBlocks` (codes and scales), then a product reading the packed input; or one kernel rounding each block of the input as it reads it | `wq_a` 1280 × 5120, `wq_b` 32768 × 1280, `wkv` 512 × 5120, the index's `wq_b` 4096 × 1280, `wo_b` 5120 × 8192, the shared expert 2304 × 5120 (gate and up on one rounding of their input) and 5120 × 2304, the n-grams' `wkv` 25600 × 6144 |
+| Routed experts, FP4 | The same two, gathered: six picks a row, over rows with repeated and distinct experts, gate and up on one rounding of their input | 2304 × 5120 (twice), 5120 × 2304, of 384 |
+| The grouped output | Eight products on rows gathered by `CopyRows`, their outputs copied together, as the model does now; or one grouped call | `wo_a` 8 × (1024 × 4096) |
+
+The grouped call is a new `layers-base` family (`GroupedLinear`): matrices as loaded, one a group, `[out, in]` each, group `g` taking
+slice `g` of each row's input, `[rows, groups · in]`, and writing slice `g` of its output, `[rows, groups · out]`. On Metal it extends
+`turns`, the one launch that per-head products of separate matrices already take (affine today), to the format: one launch listing the
+groups, the vector form up to 8 rows and tiles past that, a group's rows `groups` rows apart; without such a kernel, one row's groups
+take a launch each. Both arms are timed from the interleaved heads to the interleaved outputs, copies included, decode and prompt; the
+CPU gains it too, and the model takes the winner in step 7.
+
+Products are checked against `f64`: each output within the interval of adding the same exact products in any order, both ends
+rounded to `bf16`, on ordinary finite inputs; and against the CPU's fixtures that tell the operations apart (inputs at `bf16`'s
+largest, a block with an infinity, the scale's clamp).
+
+**6b, the read.** On Metal: `AttendPicked` over several sources with a sink and `Weighting::Blocks`; `Rotate` of the last channels in
+adjacent pairs; `Unrotate`. Heads of 512, 64 query heads on one key-value head (keys and values aliased), scaled by `512^-1/2`, the
+window 128 wide and the entries 512 (the window alone at layers 0 and 1). Forms: a threadgroup per head reading all 512 channels; or a
+pass of scores and normalization, then two threadgroups per head reading 256 channels of the values each, by the same scores. Both
+under `Blocks { 64, bf16 }` and `Wide`. Checked before the grouped output: `Blocks` against the ordered 64-slot recurrence and `Wide`
+against its own definition, each within one `bf16` step of its oracle on the reference's fixture; at production shapes within a bound
+frozen on separate draws and shown to reject the other weighting; with 63, 64 and 65 slots, padding across sources, a later maximum,
+a row with nothing to read and a NaN sink. Timed on contiguous and grown caches, scattered picks; the cost of preparing a segmented
+cache is counted.
+
+**6c, the index.** On Metal: `IndexScores` with given weights (32 heads of 128, both profiles), `RowBlockMax`, `MaskBlocks`,
+`PickBest` with a mask, and `PoolGated`'s other forms (values and gates of `f32`, no offset, from `+0`). Picks are exact on identical
+scores; the score-error rule applies at each cutoff apart.
+
+| Piece | Forms | Cases |
+| ---- | ---- | ---- |
+| `PickBest` | By counting (a thread a place, at most 1,024) or by a threshold | Unmasked, as entries and candidate blocks are picked: 512 of 512, 768, 769 and 1,024 places, and of 524,288 and 1,048,576 (ratios of 2 and 1 at the longest context) by a threshold; 2,048 blocks of up to 131,072. Masked, as the readers of candidates pick: 512 of 1,048,576 places of which at most 16,384 are eligible |
+| Candidates | As the model builds them: maxima of blocks of 8, the newest pinned, 2,048 blocks picked, a mask | Entries either side of 16,384 (where candidates start to evict) and at the longest context |
+| `IndexScores` | One row to a read of the keys, or eight | Four independent decoded rows apart from eight adjacent prompt rows; entries as above |
+| `PoolGated` | The general reduction, or one specialized to blocks of two rows | Width 512: a decode step completing one group, prompts of 64 and 512 rows (32 and 256 groups), with the cost of gathering the unfinished rows; a step completing none launches nothing |
+
+**Not in step 6:** the dense products in `f32` (compressor and head), hyper-connections with a carried `pre`, SwiGLU with weighted
+activations and the shared expert's `f32` sum, mapped n-gram ids and `KeyedGate` on Metal are step 7's; caches stored packed are
+step 9's.
+
 ## Crates
 
 | Crate | What changes |
@@ -355,7 +429,7 @@ Each family's bytes are recorded before anything moves, then held.
 | `rheon-experts-ssd` | Rows and expert records of raw tensors, by `Places::raw` |
 | `rheon-tokens` | An id's raw spelling |
 | `rheon-quant-fp` (new) | FP8 and FP4 with block scales; inputs rounded; tables of values and scales |
-| `rheon-layers-base` | `RoundBlocks`, `RowBlockMax` |
+| `rheon-layers-base` | `RoundBlocks`, `RowBlockMax`, `GroupedLinear` |
 | `rheon-layers-attn` | Rotation options, `Scaling::Yarn`, turning back; `AttendPicked` over sources; `PoolGated` (`SumFrom`); `PickBest`; `RectifiedScores`, `ExpandBlocks` |
 | `rheon-layers-residual` | The values of `HyperParams`; `pre` carried with the streams |
 | `rheon-layers-ffn`, `rheon-layers-moe` | SwiGLU rounding; the weight on the activation; the `f32` sum with the shared expert |
@@ -364,7 +438,7 @@ Each family's bytes are recorded before anything moves, then held.
 | `rheon-mixers` | A mixer handed several held states |
 | `rheon-decoder` | Several state uses a part; values of the step; `HyperConnections` as a `Shortcut`; `f32` logits |
 | `rheon-parallel-expert` | Each pick's weight in the request to an owning peer |
-| `rheon-backend-cpu`, `-metal`, `-cuda` | The families above; MX products (MLX's kernels on Metal); attention of 512 |
+| `rheon-backend-cpu`, `-metal`, `-cuda` | The families above; MX products (MLX's MX headers vendored on Metal); attention of 512 |
 | `rheon-arch-deepseek4` (new) | Above |
 | `rheon-arch-glm5`, `rheon-arch-qwen4` | GLM-5's pooling onto `PoolGated` in each backend; Qwen4's picks through `RectifiedScores`, `PickBest` and `ExpandBlocks` in `rheon-mixers`' `Indexed` (`PickBlocks` gone, `Qwen4Ops` bounds); bytes unchanged |
 | `rheon` | A `deepseek4` feature; `ready::deepseek_v41` |
@@ -532,6 +606,71 @@ the radix select above, from counts on the device) and `ExpandBlocks`, and Metal
   8,000. A first build was 10 to 20% slower decoding past the budget, from scanning a row's ids for `UNPICKED` with one thread, and 4%
   slower counting at 768 places, from placing each kept id by counting those before it; scanning with the row's threads and placing by
   a SIMD prefix sum removed both. A host with more GPU cores measured the build before its scores were grouped by 64 rows alike.
+
+Step 6a is built: products in blocks of floats on Metal.
+
+- **Built:** `RoundBlocks` on Metal, decoded and packed, the CPU's bytes for each encoding. `Linear` for `rheon-quant-fp`'s
+  matrices: FP8 with its blocks' scales a row each, and FP4. The product reads its input packed by `RoundBlocks`, and takes a SIMD
+  group's lanes, a run a lane, up to 8 rows, and tiles of the SIMD groups' 8 × 8 matrices past that, in the order the design gives.
+  A GPU takes tiles only once `fp::tiles` finds its 8 × 8 multiply-add is that chain, a kernel run once a device; elsewhere every
+  row count takes the vector form, with the same bytes. Experts' matrices of small floats are read from their records in place (FP4,
+  and FP8 with a scale per row's run) and listed in one launch a form, gate and up on one packing of their input. `GroupedLinear`
+  (`layers-base`): the CPU's, and Metal's through `turns`, one launch listing the groups, without it a launch a group of a row.
+  MLX's `fp_quantized.h`, `fp4.h` and `fp8.h` are vendored for the diagnostic.
+- **Shown, on an Apple silicon host's GPU:** the product within the `bf16` interval of the exact products on the fixture's matrices
+  and on made-up ones; the edge fixture's bytes (inputs at `bf16`'s largest, an infinity, the clamp); a row's `f32` bytes the same
+  alone and among 4, 9, 33 and 40 rows, past one run a lane and past two, and across the switch at 8 rows; grouped products in `f32`
+  and `bf16` each group's own product's bytes; codes of no number among the weights NaN by lanes and by tiles alike, as the one NaN;
+  each output where its weights put it, at odd sizes; experts of 5 rows and of 30 the same bytes as each one's 40 rows alone, near
+  the CPU's; one expert of 20 rows beside four of 5 sharing launches (two packings, a launch a form a product); the GPU the recorded
+  bytes come from qualifies, and a wrong mapping doesn't.
+- **Found:** on that GPU a SIMD group's 8 × 8 `float` multiply-add equals a chain of multiply-adds over `k` from the accumulator, in
+  order, bit for bit (3.84 million values of three spreads; a tree, the reverse and pairs miss). The decode form's first build,
+  tiles of the SIMD groups' matrices with 7 of 8 rows padding, was 4 to 6 times slower than the vector form.
+- **Chosen,** each plain product timed alone with the rheon-bench driver, `bf16` activations, on this change's tree before the fused
+  form was removed (the packed form's kernels then checked the inputs' codes for NaN too, which the final build doesn't, and
+  measured 1 to 2% faster on prompts without): each sample's elapsed time on the host, from the call to completion (the output's
+  allocation, the packing and encoding included); for each case, the time of the form rounding the input as it reads it (fused) over
+  the packed form's, the geometric mean of 6 blocks' ratios of medians of 100 samples, each 95% interval past `1/0.95`, on that
+  host. The 56 cases are the model's projections and, where the sweep crossed their sizes, others (marked):
+
+| Case `[out, in]`, weights | 1 row | 4 rows | 64 rows | 512 rows |
+| ---- | ---- | ---- | ---- | ---- |
+| `wq_a` 1280 × 5120, FP8 | 1.24 | 1.44 | 1.87 | 2.19 |
+| `wkv` 512 × 5120, FP8 | 1.22 | 1.64 | 1.73 | 1.88 |
+| `wq_b` 32768 × 1280, FP8 | 1.31 | 1.38 | 2.19 | 2.31 |
+| the index's `wq_b` 4096 × 1280, FP8 | 1.20 * | 1.39 | 1.72 | 2.14 |
+| `wo_b` 5120 × 8192, FP8 | 1.30 | 1.40 | 2.35 | 2.44 |
+| shared expert 2304 × 5120, FP8 | 1.30 | 1.48 | 2.10 | 2.33 |
+| another size, 5120 × 5120, FP8 | 1.28 | 1.41 | 2.19 | 2.41 |
+| another size, 2304 × 2304, FP8 | 1.21 | 1.44 | 1.84 | 2.16 |
+| shared expert 5120 × 2304, FP8 | 1.27 | 1.45 | 2.03 | 2.29 |
+| n-grams' `wkv` 25600 × 6144, FP8 | 1.11 | 1.26 | 2.44 | 2.49 |
+| expert 2304 × 5120, FP4 | 1.37 | 1.75 | 2.10 | 2.33 |
+| another size, 5120 × 5120, FP4 | 1.35 | 1.68 | 2.20 | 2.42 |
+| another size, 2304 × 2304, FP4 | 1.13 * | 1.60 | 1.81 | 2.18 |
+| expert 5120 × 2304, FP4 | 1.32 | 1.64 | 2.05 | 2.30 |
+
+  \* Across the bar with 6 blocks; these are of 24 (1.15 to 1.25, and 1.09 to 1.18). The packed form is kept, and the fused one
+  removed. Timed beside it, never chosen: MLX's products after a rounding pass took 0.64 to 0.99 of the packed form's time (0.85 to
+  0.99 for one row, 0.64 to 0.84 for four, 0.72 to 0.88 for 64 and 512), adding otherwise than the format; and the scales carried in
+  the operands, one chain a lane, 0.95 to 1.06, which overflows where the format's arithmetic doesn't (the edge fixture) and was
+  removed. GPU time of the product kernel alone, MLX's against the packed form's, a block of 50 samples: the same for decode of the
+  larger matrices, and for 64 rows about 0.79 (the n-grams' `wkv`: the packed form's 4.0 ms, MLX's 3.2). In the tiled form there, as
+  first built, leaving out the staging of tiles (reading codes and scales, decoding, writing) took 78% of its time off, and leaving
+  out the products 42%; reading each run's codes ahead then took 8% off, and a tile stored by columns, contiguous runs a lane and
+  tiles of 64 rows didn't help.
+- **The grouped output,** `wo_a` (8 groups of 1024 × 4096, FP8), from the interleaved heads to the interleaved outputs: one grouped
+  call against each group's rows copied out, its product and the products copied together, as the model does now; the grouped call's
+  time over the copies', as above: 0.57 for one row, 0.66 for four, 0.44 for 64 and 0.49 for 512. The model takes the grouped call
+  in step 7.
+- **Launches, copies and scratch:** a plain product packs its input (one launch, `rows · (in + in / 32)` bytes) and launches once;
+  experts' products of one shape pack once a stage (gate and up together) and launch once a form that takes their rows, up to two;
+  the grouped call packs once and launches once a form, and the copies' way adds a copy of each group's rows out and one of the
+  products together (`groups + 1` calls, a command a row of each), and keeps each group's rows and products (`rows · (in + out)`
+  values a group). No copies otherwise.
+- **Not yet:** a kind of its own timing experts gathered, as a route picks them (the experts' sizes are timed as plain products, and
+  their launches counted); four decoded rows are where MLX's products are furthest ahead.
 
 ## Design documents
 

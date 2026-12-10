@@ -1997,6 +1997,7 @@ dependencies = [
  "rheon-layers-residual",
  "rheon-layers-ssm",
  "rheon-mixers",
+ "rheon-quant-fp",
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
