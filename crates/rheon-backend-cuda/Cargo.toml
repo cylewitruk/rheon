@@ -69,6 +69,10 @@ name = "moe"
 required-features = ["moe"]
 
 [[test]]
+name = "escaped"
+required-features = ["moe"]
+
+[[test]]
 name = "paletted"
 required-features = ["moe", "quant-mlx"]
 

@@ -1,12 +1,12 @@
 //! Matrices whose scales and biases are a palette, decoded first, against the same matrices quantized: from host tensors and from
-//! experts' records, byte for byte.
+//! experts' records, byte for byte; and beside escaped experts, decoded in the same call.
 
 use std::{collections::BTreeMap, sync::Arc};
 
 use rheon_core::{
-    Backend, CombineOrder, Completion as _, DType, ExpertCatalog, Picks, Priority, Queue as _,
-    ReadBack, RecordArithmetic, RecordLayout, RouteRow, Routing, Set, TensorDesc, TensorSource,
-    TensorView, WeightArithmetic,
+    Backend, CombineOrder, Completion as _, DType, DenseLayout, ExpertCatalog, Picks, Priority,
+    Queue as _, ReadBack, RecordArithmetic, RecordLayout, RouteRow, Routing, Set, TensorDesc,
+    TensorSource, TensorView, WeightArithmetic, escape, named,
 };
 use rheon_experts::{MemoryReader, OnDemand, SourceReader};
 use rheon_layers_base::{BiasedLinear, Embedding, Linear};
@@ -474,6 +474,101 @@ fn mixed_on<B: Families>(backend: &Arc<B>) {
 #[ignore = "needs a CUDA device"]
 fn paletted_experts_of_two_scale_types_in_one_call_are_the_quantized_ones() {
     mixed_on(&Arc::new(Cuda::new().unwrap()));
+}
+
+/// The experts block's outputs for a route over four experts 128 wide, in one call: quantized, paletted or quantized, `bf16` escaped
+/// or plain, and `bf16` plain; `encoded` says which of the two in the middle.
+fn kinds_block<B: Families>(backend: &Arc<B>, encoded: bool) -> Vec<u8> {
+    let params = SwigluParams {
+        dtype: DType::F32,
+        hidden: 128,
+        intermediate: 128,
+        clamp: None,
+        stacked: false,
+        arithmetic: SwigluArithmetic::DEFAULT,
+    };
+    let mut source = Source::default();
+    let mut names = Vec::new();
+    for expert in 0..4_u16 {
+        let mut matrices = Vec::new();
+        for ((shape, matrix), at) in swiglu_shapes(&params)
+            .into_iter()
+            .zip(["gate", "up", "down"])
+            .zip(0_u8..)
+        {
+            let seed = u32::from(expert) * 3 + u32::from(at);
+            let name = format!("e{expert}.{matrix}");
+            if expert < 2 {
+                let host = Host::new(shape, (4, 32), DType::BF16, (5, seed));
+                source.add(&name, &host, encoded && expert == 1);
+            } else {
+                let values = bytes(DType::BF16, &pattern(shape[0] * shape[1], seed));
+                let plain = DenseLayout::Plain(DType::BF16);
+                let (layout, parts) = if encoded && expert == 2 {
+                    let view =
+                        TensorView::new(TensorDesc::new(DType::BF16, shape), &values).unwrap();
+                    escape(&plain, shape, &[view]).unwrap().unwrap()
+                } else {
+                    (plain, vec![values])
+                };
+                let layout = AffineLayout::Dense(layout);
+                for (name, desc, bytes) in named::<Affine>(&name, &layout, shape, parts).unwrap() {
+                    source.0.insert(name, (desc, bytes));
+                }
+            }
+            matrices.push(name);
+        }
+        names.push(matrices);
+    }
+    // The dense experts' matrices are unquantized.
+    let dense = names[2..].iter().flatten().map(|name| (name.clone(), None));
+    let format = Affine {
+        default: Some(AffineParams::new(4, 32).unwrap()),
+        overrides: dense.collect(),
+    };
+    let mut catalog = ExpertCatalog::<Experts>::default();
+    catalog.add(&format, &source, 0, params, &names).unwrap();
+    let catalog = Arc::new(catalog);
+    let reader = SourceReader::new(Arc::clone(&catalog), Arc::new(source));
+    let store = OnDemand::new(Arc::clone(backend), 4, reader).unwrap();
+    let row = |ids: &[u16]| RouteRow {
+        ids: ids.to_vec(),
+        weights: vec![0.5; ids.len()],
+    };
+    let route = Routing {
+        rows: vec![row(&[2, 1]), row(&[0, 3]), row(&[1, 2, 3])],
+        order: CombineOrder::ExpertId,
+    };
+    let x = upload(&**backend, params.dtype, &pattern(3 * params.hidden, 17));
+    let mut out = backend.alloc(&params.rows(3)).unwrap();
+    let experts = request(&store, 0, &Picks::all(&route), Priority::Demand).unwrap();
+    let queue = backend.new_queue().unwrap();
+    let mut batch = queue.batch();
+    MoeBlock::<Swiglu, Affine>::moe_block(
+        &**backend,
+        &mut batch,
+        &params,
+        catalog.layer(0).unwrap(),
+        &RecordArithmetic::default(),
+        &x,
+        &route,
+        experts,
+        &mut out,
+    )
+    .unwrap();
+    queue.commit(batch).wait_host().unwrap();
+    backend.read_back(&out).unwrap()
+}
+
+/// Paletted and escaped experts decoded in one call, beside quantized and plain ones, give the bytes of all four read as stored.
+fn kinds_on<B: Families>(backend: &Arc<B>) {
+    assert_eq!(kinds_block(backend, true), kinds_block(backend, false));
+}
+
+#[test]
+#[ignore = "needs a CUDA device"]
+fn paletted_and_escaped_experts_in_one_call_are_the_plain_ones() {
+    kinds_on(&Arc::new(Cuda::new().unwrap()));
 }
 
 /// Only the experts picked are checked: rounded weights of the experts with `bf16` scales run, as quantized ones, beside experts with

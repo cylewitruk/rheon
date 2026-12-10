@@ -7,7 +7,7 @@ use rheon_core::{
     DType, Error, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic,
     backend::Backend as _,
 };
-use rheon_layers_base::{Operation, Read, Usage};
+use rheon_layers_base::{Operation, Usage};
 use rheon_quant_mlx::{AffineLayout, AffineParams, AffineTensors, palette};
 
 use crate::{
@@ -288,54 +288,9 @@ impl Stored for AffineLayout {
     }
 }
 
-/// `matrix` as `usage`'s product reads it: as it is, allocating nothing, or decoded as [`read_all`] decodes it.
-pub fn read<'a>(
-    backend: &Backend,
-    batch: &mut Batch,
-    usage: Usage,
-    matrix: &'a Matrix,
-) -> Result<Read<'a, Matrix>> {
-    rheon_layers_base::read(
-        rheon_layers_base::checked(backend, usage, matrix)?,
-        |matrix| {
-            let mut decoded = decode(backend, batch, &[matrix])?;
-            decoded
-                .pop()
-                .ok_or_else(|| Error::Shape("a matrix decoded".into()))
-        },
-    )
-}
-
-/// Each of `matrices` as its usage's product reads it, if any is decoded: as it is, or decoded to its plain layout. Those decoded are
-/// all decoded in one launch, into scratch that the batch holds until it has run. `None`, recording and allocating nothing, if every one
-/// is read as it is. Fails, recording nothing, if one isn't read either way.
-#[cfg(feature = "moe")]
-pub fn read_all<'a, I>(
-    backend: &Backend,
-    batch: &mut Batch,
-    matrices: I,
-) -> Result<Option<Vec<Read<'a, Matrix>>>>
-where
-    I: IntoIterator<Item = (&'a Matrix, Usage)>,
-    I::IntoIter: Clone,
-{
-    let matrices = matrices.into_iter();
-    let mut any = false;
-    for (matrix, usage) in matrices.clone() {
-        any |= rheon_layers_base::checked(backend, usage, matrix)?.decodes();
-    }
-    if !any {
-        return Ok(None);
-    }
-    let all: Vec<_> = matrices
-        .map(|(matrix, usage)| rheon_layers_base::checked(backend, usage, matrix))
-        .collect::<Result<_>>()?;
-    rheon_layers_base::read_all(all, |paletted| decode(backend, batch, paletted))
-}
-
 /// `matrices`, whose scales and biases are a palette, decoded in one launch: each one's packed values as they are, and its scales and
 /// biases in scratch, of the size of each one's own.
-fn decode(backend: &Backend, batch: &mut Batch, matrices: &[&Matrix]) -> Result<Vec<Matrix>> {
+pub fn decode(backend: &Backend, batch: &mut Batch, matrices: &[&Matrix]) -> Result<Vec<Matrix>> {
     let too_large = || Error::Shape("palettes of matrices past 2^32 groups".into());
     let (mut words, mut held, mut placed) = (Vec::new(), Vec::new(), Vec::new());
     let (mut len, mut most) = (0_usize, 1_usize);
