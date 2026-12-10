@@ -112,3 +112,34 @@ pub fn check_pick_best<B: Backend>(
     TensorDesc::new(DType::U32, [rows, params.keep]).check_bytes(out.byte_len())?;
     Ok(rows)
 }
+
+/// Marking the places of picked blocks, on the device.
+pub trait MaskBlocks: Backend {
+    /// Encodes `out`, `[rows, places]` `u8`: of each row, 1 at the places of each block it picks in `picks` (`[rows, keep]` `u32`,
+    /// blocks of `block` places, [`UNPICKED`] none), those before `places`, and 0 at the others.
+    fn mask_blocks(
+        &self,
+        batch: &mut Self::Batch,
+        params: &PickParams,
+        block: usize,
+        picks: &Self::Buffer,
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Checks the sizes of a [`MaskBlocks::mask_blocks`] call, before anything is encoded. Returns the number of rows.
+pub fn check_mask_blocks<B: Backend>(
+    params: &PickParams,
+    block: usize,
+    picks: &B::Buffer,
+    out: &B::Buffer,
+) -> Result<usize> {
+    if block == 0 || params.keep == 0 {
+        return Err(Error::Shape(format!(
+            "blocks of {block} places, {params:?}"
+        )));
+    }
+    let rows = TensorDesc::count_rows(DType::U32, params.keep, picks.byte_len())?;
+    TensorDesc::new(DType::U8, [rows, params.places]).check_bytes(out.byte_len())?;
+    Ok(rows)
+}

@@ -13,7 +13,7 @@ use rheon_layers_base::{
     BiasedLinear, CopyRows, NormParams, Product, RmsNormOnce, SlotVisit, Term, TermSlot,
     borrow_slot,
 };
-use rheon_states::{Access, Both, Held, Pooled, PooledParams, RowTensor, State};
+use rheon_states::{Access, Both, Held, Pooled, PooledParams, RowTensor, State, starts};
 
 use crate::{Keys, KeysCx, Reading, ReadingSlots};
 
@@ -353,18 +353,6 @@ where
         b.pick_blocks(batch, t, i, asked, &sequences, &mut picks)?;
         Ok(picks)
     }
-}
-
-/// Where each sequence's rows begin among the step's.
-fn starts<B: Backend>(pooled: &[Held<'_, B, Pooled>]) -> Vec<usize> {
-    let mut start = 0;
-    (pooled.iter())
-        .map(|held| {
-            let first = start;
-            start += held.at.rows;
-            first
-        })
-        .collect()
 }
 
 impl<B, Q> ReadingSlots<B, Q> for Indexed

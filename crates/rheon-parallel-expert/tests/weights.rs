@@ -226,6 +226,7 @@ impl Architecture<Backend> for Model {
         let block = Block::Moe {
             layer: 0,
             arithmetic: RecordArithmetic::default(),
+            shared: false,
         };
         plan.push(block, Lane::Gpu, [x, route], [y]);
         Ok(plan)
@@ -236,7 +237,10 @@ impl Architecture<Backend> for Model {
     }
 
     fn lower(&self, stage: &Stage, cx: &mut LowerCx<'_, Backend, ()>) -> Result<()> {
-        let Block::Moe { layer, arithmetic } = &stage.block else {
+        let Block::Moe {
+            layer, arithmetic, ..
+        } = &stage.block
+        else {
             unreachable!("owns only Moe");
         };
         let route = cx.values.route(stage.inputs[1])?;

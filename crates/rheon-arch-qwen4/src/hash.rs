@@ -1,7 +1,7 @@
 //! The hash of n-gram embeddings, as the authors derive it from the settings.
 
 use rheon_core::{Error, Result};
-use rheon_layers_embed::{NGramHash, prime_sizes};
+use rheon_layers_embed::NGramHash;
 
 use crate::config::NGramSettings;
 
@@ -48,28 +48,18 @@ pub fn hash(settings: &NGramSettings, vocab: usize, at: usize) -> Result<(NGramH
         .map(|i| 2 * (splitmix64(base.wrapping_add(GAMMA.wrapping_mul(i))) % half) + 1)
         .collect();
     // Sizes: the primes from the base on, numbered over all layers' tables; this layer's are the `tables` after `at · tables`.
-    let sizes = prime_sizes(s.base, first, tables)?;
+    let tables_of = (s.n, s.tables);
+    let (hash, total) = NGramHash::of_primes(
+        tables_of,
+        multipliers,
+        (s.base, first),
+        (s.end, Some(s.end)),
+    )?;
     let too_many = || Error::InvalidConfig(format!("tables of {s:?}"));
-    let mut offsets = Vec::with_capacity(tables);
-    let mut total: u64 = 0;
-    for size in &sizes {
-        offsets.push(total);
-        total = total.checked_add(*size).ok_or_else(too_many)?;
-    }
     let rows = total
         .div_ceil(s.divisible)
         .checked_mul(s.divisible)
         .ok_or_else(too_many)?;
     let rows = usize::try_from(rows).map_err(|_| too_many())?;
-    let hash = NGramHash {
-        n: s.n,
-        tables: s.tables,
-        multipliers,
-        sizes,
-        offsets,
-        fill: s.end,
-        stop: Some(s.end),
-    };
-    hash.check()?;
     Ok((hash, rows))
 }

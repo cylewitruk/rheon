@@ -3,7 +3,8 @@
 use rheon_core::{Error, Result};
 use rheon_layers_base::KeptTensor;
 use rheon_layers_embed::{
-    GateParams, NGramHash, NGramIds, StreamGate, check_ngram_ids, check_stream_gate,
+    GateParams, KeyedGate, KeyedParams, NGramHash, NGramIds, StreamGate, check_keyed_gate,
+    check_ngram_ids, check_stream_gate,
 };
 
 use crate::{
@@ -29,6 +30,14 @@ pub enum Op {
         keys: Buffer,
         streams: Buffer,
         value: Buffer,
+        out: Buffer,
+    },
+    Keyed {
+        t: Element,
+        params: KeyedParams,
+        weights: Buffer,
+        keyed: Buffer,
+        streams: Buffer,
         out: Buffer,
     },
 }
@@ -115,8 +124,80 @@ impl Op {
                     .collect();
                 t.write(&out, &gated)
             }
+            Self::Keyed {
+                t,
+                params,
+                weights,
+                keyed: k,
+                streams,
+                out,
+            } => keyed(t, &params, &weights, (&k, &streams), &out),
         }
     }
+}
+
+impl KeyedGate for Backend {
+    fn keyed_gate(
+        &self,
+        batch: &mut Batch,
+        params: &KeyedParams,
+        weights: &Buffer,
+        keyed: &Buffer,
+        streams: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let t = Element::new(params.dtype)?;
+        check_keyed_gate::<Self>(params, weights, keyed, streams, out)?;
+        batch.run(Command::Embed(Op::Keyed {
+            t,
+            params: *params,
+            weights: weights.alias(),
+            keyed: keyed.alias(),
+            streams: streams.alias(),
+            out: out.alias(),
+        }));
+        Ok(())
+    }
+}
+
+/// Each stream plus the value, gated by its key, as [`KeyedGate::keyed_gate`] says.
+fn keyed(
+    t: Element,
+    p: &KeyedParams,
+    weights: &Buffer,
+    (keyed, streams): (&Buffer, &Buffer),
+    out: &Buffer,
+) -> Result<()> {
+    let weights = decode(&weights.lock(), f32::from_le_bytes);
+    let (keyed, streams) = (t.read(keyed), t.read(streams));
+    let width = p.streams * p.width;
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "rounded"
+    )]
+    let (count, scale) = (p.width as f32, (p.width as f64).powf(-0.5) as f32);
+    let rms = |v: &[f32]| 1.0 / (v.iter().map(|v| v * v).sum::<f32>() / count + p.eps).sqrt();
+    let rows = keyed
+        .chunks_exact(width + p.width)
+        .zip(streams.chunks_exact(width));
+    let gated: Vec<f32> = rows
+        .flat_map(|(keyed, streams)| {
+            let (keys, value) = keyed.split_at(width);
+            let each = (streams.chunks_exact(p.width))
+                .zip(keys.chunks_exact(p.width))
+                .zip(weights.chunks_exact(p.width));
+            each.flat_map(move |((s, key), w)| {
+                let dot: f32 = (s.iter().zip(w).zip(key))
+                    .map(|((s, w), k)| s * w * k)
+                    .sum();
+                let d = dot * (rms(s) * rms(key)) * scale;
+                let gate = sigmoid(maximum(d.abs(), p.floor).sqrt().copysign(d));
+                s.iter().zip(value).map(move |(s, v)| s + gate * v)
+            })
+        })
+        .collect();
+    t.write(out, &gated)
 }
 
 impl NGramIds for Backend {

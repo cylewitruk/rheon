@@ -8,7 +8,7 @@ use rheon_core::{
     sequence::{Boundary, Cut},
 };
 
-use crate::{MoeCombine, Routes, RunsExperts, RunsRouted, request};
+use crate::{MoeCombine, Routes, RunsExperts, RunsRouted, Sum, experts_then_combine, request};
 
 /// A plan stage after which a segment ends: unless the route stays on the device, the stages that follow need it on the host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,7 +69,13 @@ fn only_reader<B: Backend>(
     let (Some(stage), None) = (readers.next(), readers.next()) else {
         return None;
     };
-    let Block::Moe { layer, arithmetic } = &stage.block else {
+    // A shared expert in the sum takes the block's last input: only the block itself sums it.
+    let Block::Moe {
+        layer,
+        arithmetic,
+        shared: false,
+    } = &stage.block
+    else {
         return None;
     };
     let input = stage.inputs[0];
@@ -228,6 +234,32 @@ where
         let records = self.catalog.layer(layer)?;
         let mut early = cx.values.take_early(output);
         let x = cx.values.buffer(stage.inputs[0])?;
+        // A shared expert's outputs in the sum: the experts' rows, then the combine with them.
+        if let Some(&shared) = stage.inputs.get(2) {
+            if early.is_some() || cx.values.device_route(stage.inputs[1]).is_ok() {
+                return Err(Error::Unsupported(
+                    "a shared expert in the sum of experts started early or routed on the device",
+                ));
+            }
+            let (params, v) = (records.params(), &*cx.values);
+            let route = v.route(stage.inputs[1])?;
+            let experts = request(self.store, layer, &Picks::all(route), Priority::Demand)?;
+            let sum = Sum::of::<X::Kind>(params).with(Some(v.buffer(shared)?))?;
+            let activations = X::Kind::activations(params);
+            experts_then_combine(
+                b,
+                cx.batch,
+                &activations,
+                x,
+                (route, sum),
+                experts,
+                &mut out,
+                |batch, experts, rows| {
+                    E::experts(b, batch, params, records, arithmetic, x, experts, rows)
+                },
+            )?;
+            return cx.values.bind(output, Bound::Buffer(out));
+        }
         if let Ok(picks) = cx.values.device_route(stage.inputs[1]) {
             let (params, route) = (records.params(), self.route);
             (self.routed).block(

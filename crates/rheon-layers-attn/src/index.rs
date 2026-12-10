@@ -1,6 +1,6 @@
 //! An index that scores blocks of keys by their mean key, apart from the attention that reads what it picks.
 
-use rheon_core::{Backend, DType, DeviceBuffer as _, Error, Result, TensorDesc, rank};
+use rheon_core::{Backend, DType, DeviceBuffer as _, Error, Profile, Result, TensorDesc, rank};
 
 use crate::{CacheRows, PooledIndex, UNPICKED, check_rows};
 
@@ -140,4 +140,80 @@ pub fn check_pick_blocks<B: Backend>(
         )));
     }
     Ok(())
+}
+
+/// Sizes and arithmetic of [`IndexScores`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScoreParams {
+    /// Type of queries, weights and keys, `T`.
+    pub dtype: DType,
+    /// Heads of a query.
+    pub heads: usize,
+    /// Width of a head and a key.
+    pub dim: usize,
+    /// What the head weights are scaled by.
+    pub scale: f32,
+    /// How it rounds.
+    pub profile: Profile,
+    /// Scores of a row.
+    pub places: usize,
+}
+
+/// Rows of a step of one sequence, and the keys they score, oldest first.
+#[derive(Debug)]
+pub struct ScoredRows<'a, B: Backend> {
+    /// Rows of the step.
+    pub rows: usize,
+    /// Keys, `dim` wide.
+    pub keys: Vec<CacheRows<'a, B>>,
+}
+
+/// Scores of keys, each row's, by weighted heads.
+pub trait IndexScores: Backend {
+    /// Encodes `out`, `[rows, places]` `f32`: of each row of `queries` (`[rows, heads · dim]`, `T`) and `weights` (`[rows, heads]`,
+    /// `T`), the row of a sequence of `sequences` in their order, the score of each of that sequence's keys `k`: `Σ_h w_h · max(q_h ·
+    /// k, 0)`, `w = weights · scale`, `max` keeping NaN. [`Profile::Replay`] rounds each `q_h · k`, `w_h` and term to `T`, adds the
+    /// terms in `f32` from the first head and rounds the sum to `T`; [`Profile::Native`] keeps all in `f32`. Places past a sequence's
+    /// keys score -∞.
+    fn index_scores(
+        &self,
+        batch: &mut Self::Batch,
+        params: &ScoreParams,
+        queries: &Self::Buffer,
+        weights: &Self::Buffer,
+        sequences: &[ScoredRows<'_, Self>],
+        out: &mut Self::Buffer,
+    ) -> Result<()>;
+}
+
+/// Checks the sizes of an [`IndexScores::index_scores`] call, before anything is encoded. Returns the number of rows.
+pub fn check_index_scores<B: Backend>(
+    params: &ScoreParams,
+    queries: &B::Buffer,
+    weights: &B::Buffer,
+    sequences: &[ScoredRows<'_, B>],
+    out: &B::Buffer,
+) -> Result<usize> {
+    let width = params.heads.checked_mul(params.dim).filter(|&w| w > 0);
+    let width = width.ok_or_else(|| Error::Shape(format!("{params:?}")))?;
+    let rows = TensorDesc::count_rows(params.dtype, width, queries.byte_len())?;
+    TensorDesc::new(params.dtype, [rows, params.heads]).check_bytes(weights.byte_len())?;
+    TensorDesc::new(DType::F32, [rows, params.places]).check_bytes(out.byte_len())?;
+    let mut total: usize = 0;
+    for s in sequences {
+        let keys = check_rows(params.dtype, &s.keys, params.dim)?;
+        if keys > params.places {
+            return Err(Error::Shape(format!(
+                "{keys} keys for {} places",
+                params.places
+            )));
+        }
+        total = total.saturating_add(s.rows);
+    }
+    if total != rows {
+        return Err(Error::Shape(format!(
+            "{total} rows of sequences for {rows} rows"
+        )));
+    }
+    Ok(rows)
 }

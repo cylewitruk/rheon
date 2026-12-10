@@ -43,12 +43,16 @@ pub use rheon_core::CacheRows;
 pub use attend::{
     Attend, AttendBack, AttendGradients, AttendParams, AttendPicked, Combine, Combining,
     HeadWidths, KeyedGradients, KeyedRows, PickedSource, ScoreStep, Sink, Softmax, UNPICKED,
-    check_attend, check_attend_back, check_attend_picked,
+    Weighting, check_attend, check_attend_back, check_attend_picked,
 };
 pub use index::{
-    BlockOrder, PickBlocks, PoolKeys, PooledRows, best_blocks, check_pick_blocks, check_pool_keys,
+    BlockOrder, IndexScores, PickBlocks, PoolKeys, PooledRows, ScoreParams, ScoredRows,
+    best_blocks, check_index_scores, check_pick_blocks, check_pool_keys,
 };
-pub use pool::{PickBest, PickParams, PoolGated, PoolParams, check_pick_best, check_pool_gated};
+pub use pool::{
+    MaskBlocks, PickBest, PickParams, PoolGated, PoolParams, check_mask_blocks, check_pick_best,
+    check_pool_gated,
+};
 pub use rotate::{
     Channels, Frequencies, Pairs, Rotate, RotateBack, RotateParams, Scaling, Span, Unrotate,
     check_rotate,
@@ -276,7 +280,8 @@ pub struct IndexState<'a, B: Backend> {
 }
 
 /// The product of `n^-1/2` for each size, computed in `f64`.
-fn reciprocal_root(sizes: &[usize]) -> f32 {
+/// `∏ n^-1/2` of `sizes`, in `f64`, rounded to `f32`.
+pub fn reciprocal_root(sizes: &[usize]) -> f32 {
     #[expect(clippy::cast_precision_loss, reason = "head sizes are far below 2^53")]
     let product: f64 = sizes.iter().map(|&n| (n as f64).sqrt().recip()).product();
     #[expect(clippy::cast_possible_truncation, reason = "rounded to f32")]

@@ -188,6 +188,8 @@ pub enum Block {
         layer: u16,
         /// Weights the experts' products use. Chosen for the whole step, so a pass that splits the block copies it.
         arithmetic: RecordArithmetic,
+        /// Whether the shared expert's output is a term of the experts' sum, before it rounds: a last input.
+        shared: bool,
     },
     /// Splits a route into `parts` sets of picks (local first, then one per peer).
     Dispatch {
@@ -218,6 +220,8 @@ pub enum Block {
         layer: u16,
         /// Number of (picks, outputs) pairs.
         parts: u16,
+        /// As [`Moe`](Self::Moe)'s: the shared expert's output a last input.
+        shared: bool,
     },
     /// Routed experts, then the shared experts' output added, fused on one rank.
     MoeShared {
@@ -345,18 +349,24 @@ impl Block {
             }
             Self::Router { tokens: false, .. } => (vec![Activation], vec![Route]),
             Self::Router { tokens: true, .. } => (vec![Activation, Tokens], vec![Route]),
-            Self::Moe { .. } | Self::MoeShared { .. } => {
-                (vec![Activation, Route], vec![Activation])
-            }
+            Self::Moe { shared, .. } => (
+                [Activation, Route]
+                    .into_iter()
+                    .chain(shared.then_some(Activation))
+                    .collect(),
+                vec![Activation],
+            ),
+            Self::MoeShared { .. } => (vec![Activation, Route], vec![Activation]),
             Self::Dispatch { parts, .. } => (vec![Route], vec![Picks; usize::from(parts)]),
             Self::MoeLocal { .. } | Self::Exchange { .. } => {
                 (vec![Activation, Picks], vec![Partial])
             }
-            Self::Combine { parts, .. } => {
+            Self::Combine { parts, shared, .. } => {
                 let mut inputs = vec![Route];
                 for _ in 0..parts {
                     inputs.extend([Picks, Partial]);
                 }
+                inputs.extend(shared.then_some(Activation));
                 (inputs, vec![Activation])
             }
             Self::Stats { targets } | Self::HeadStats { targets, .. } => {
@@ -400,10 +410,6 @@ impl Block {
                 differentiable[0] = true;
                 (differentiable, all(inputs), none(1 + passing.writes))
             }
-            Self::ResidualMerge { .. } => {
-                let inputs = n.inputs.len();
-                (all(inputs), all(inputs), none(1))
-            }
             Self::FeedForward { .. } | Self::Head => (all(1), all(1), none(1)),
             Self::LastRows { .. } => {
                 let inputs = n.inputs.len();
@@ -421,12 +427,16 @@ impl Block {
                 differentiable[0] = true;
                 (differentiable, all(inputs), all(1))
             }
-            Self::Moe { .. } | Self::MoeShared { .. } => (all(2), all(2), none(1)),
-            Self::Combine { parts, .. } => {
+            Self::ResidualMerge { .. } | Self::Moe { .. } | Self::MoeShared { .. } => {
+                let inputs = n.inputs.len();
+                (all(inputs), all(inputs), none(1))
+            }
+            Self::Combine { parts, shared, .. } => {
                 let mut differentiable = vec![true];
                 for _ in 0..parts {
                     differentiable.extend([false, true]);
                 }
+                differentiable.extend(shared.then_some(true));
                 let inputs = differentiable.len();
                 (differentiable, all(inputs), none(1))
             }

@@ -2,17 +2,12 @@
 //! passes a value of its input to parts 4 and 5, which write their own states. Between them: feeds, n-grams whose rows are in memory or
 //! the host gathers, or experts whose route lands on the host, on one rank or split over two.
 
-use std::{
-    assert_matches,
-    collections::{BTreeMap, HashMap},
-    sync::Arc,
-    thread,
-};
+use std::{assert_matches, collections::BTreeMap, sync::Arc, thread};
 
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
-    Architecture as _, Backend as _, CombineOrder, Commit, Dense, Drive as _, Error, ExpertCatalog,
-    ExpertKey, Result, Sequence, Set, TensorDesc, TensorSource, TensorView,
+    Architecture as _, Backend as _, CombineOrder, Commit, Dense, Drive as _, Error, Result,
+    Sequence,
     ir::{Block, Effect, PlanCtx, Scored, StateUse, StepPlan, StepShape},
     lower::Arch,
     sequence::Cut,
@@ -22,11 +17,10 @@ use rheon_decoder::{
     NGramsWeights, Part, Routed, StreamJoin, StreamJoinParams, StreamJoinWeights, Table,
     TableParams, TableWeights, Tables, Uses, Work,
 };
-use rheon_experts::{Resident, SourceReader};
+use rheon_experts::Resident;
 use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
 use rheon_layers_moe::{
-    Best, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted, PartedParams, PartedWeights,
-    Softmax, Swiglu,
+    Best, Normalize, OfScores, OfScoresParams, OnHost, Parted, PartedParams, PartedWeights, Softmax,
 };
 use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
 use rheon_mixers::{Either, GatedDelta, Or};
@@ -35,7 +29,10 @@ use rheon_plan::Pass as _;
 use rheon_states::{RecurrentParams, RowTensor, RowsParams, States};
 
 use host::HostRows;
-use made::{Echo, How, Probe, Ran, T, bytes, matrix, ngrams, product, run, shape, values};
+use made::{
+    Echo, Experts, How, Probe, Ran, T, bytes, experts, matrix, ngrams, product, run, shape, store,
+    values,
+};
 
 mod host;
 mod made;
@@ -139,7 +136,6 @@ impl Model for Relay {
 }
 
 type Toy = Decoder<Relay, Backend>;
-type Experts = Set<Swiglu, Dense, Own>;
 type Route = Parted<Softmax, Best, OfScores>;
 type RoutedToy = Decoder<Relay, Backend, Routed<Backend, Experts, Route, Resident<Backend>>>;
 type State = States<Backend, KeptOf<Relay, Backend>>;
@@ -278,63 +274,20 @@ fn toy(between: u8) -> Toy {
     Decoder::new(Arc::new(Backend::new()), [between, 0], loaded([between, 0])).unwrap()
 }
 
-/// Tensors in memory.
-struct Source(HashMap<String, (TensorDesc, Vec<u8>)>);
-
-impl TensorSource for Source {
-    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-        let (desc, bytes) = self.0.get(name)?;
-        TensorView::new(desc.clone(), bytes).ok()
-    }
-}
-
-/// Layer 0's made-up experts.
-fn source() -> Source {
-    let mut tensors = HashMap::new();
-    for e in 0..EXPERTS {
-        let parts = [
-            ("gate", [INNER, HIDDEN]),
-            ("up", [INNER, HIDDEN]),
-            ("down", [HIDDEN, INNER]),
-        ];
-        for (at, (part, shape)) in parts.into_iter().enumerate() {
-            let desc = TensorDesc::new(T, shape);
-            let bytes = bytes(INNER * HIDDEN, 40 + 3 * e + at);
-            tensors.insert(format!("0.{e}.{part}.weight"), (desc, bytes));
-        }
-    }
-    Source(tensors)
-}
-
-fn catalog() -> Arc<ExpertCatalog<Experts>> {
-    let names: Vec<Vec<String>> = (0..EXPERTS)
-        .map(|e| ["gate", "up", "down"].map(|p| format!("0.{e}.{p}")).into())
-        .collect();
-    let params = SwigluParams {
+/// The made-up experts' settings.
+const fn params() -> SwigluParams {
+    SwigluParams {
         dtype: T,
         hidden: HIDDEN,
         intermediate: INNER,
         clamp: None,
         stacked: false,
         arithmetic: SwigluArithmetic::DEFAULT,
-    };
-    let mut catalog = ExpertCatalog::default();
-    catalog.add(&Dense, &source(), 0, params, &names).unwrap();
-    Arc::new(catalog)
-}
-
-/// Every expert of `catalog`, loaded.
-fn store(catalog: &Arc<ExpertCatalog<Experts>>) -> Resident<Backend> {
-    let reader = SourceReader::new(Arc::clone(catalog), source());
-    let keys = (0..EXPERTS).map(|e| ExpertKey {
-        layer: 0,
-        expert: u16::try_from(e).unwrap(),
-    });
-    Resident::load(&Backend::new(), &reader, keys).unwrap()
+    }
 }
 
 fn routed_toy() -> RoutedToy {
-    let catalog = catalog();
+    let catalog = experts(params(), EXPERTS);
     let route = PartedParams {
         dtype: T,
         logits: T,
@@ -356,7 +309,7 @@ fn routed_toy() -> RoutedToy {
         eligible: Vec::new(),
     };
     let experts = Routed {
-        store: store(&catalog),
+        store: store(&catalog, EXPERTS),
         catalog,
         route,
         routers: [(0, router)].into(),
@@ -565,15 +518,21 @@ fn experts_between_the_writer_and_its_readers_split_over_two_ranks_give_one_rank
         cuts.iter()
             .any(|cut| matches!(cut, Cut::Land(at) if (single.at(1)..single.at(4)).contains(at)))
     );
-    let catalog = catalog();
+    let catalog = experts(params(), EXPERTS);
     let (requester, link) = rheon_transport_inproc::link();
     let serving = {
         let catalog = Arc::clone(&catalog);
         thread::spawn(move || {
             let backend = Backend::new();
             let queue = backend.new_queue().unwrap();
-            rheon_parallel_expert::serve(&link, &backend, &queue, &catalog, &store(&catalog))
-                .unwrap()
+            rheon_parallel_expert::serve(
+                &link,
+                &backend,
+                &queue,
+                &catalog,
+                &store(&catalog, EXPERTS),
+            )
+            .unwrap()
         })
     };
     let placement = Placement::by_rule(0, [(0, EXPERTS)], |key| key.expert % 2);
@@ -581,7 +540,7 @@ fn experts_between_the_writer_and_its_readers_split_over_two_ranks_give_one_rank
         Arc::new(Backend::new()),
         placement,
         BTreeMap::from([(1, requester)]),
-        store(&catalog),
+        store(&catalog, EXPERTS),
     );
     let mut split = plan();
     pass.run(&mut split).unwrap();

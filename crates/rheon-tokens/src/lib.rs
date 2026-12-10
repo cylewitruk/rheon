@@ -109,16 +109,24 @@ impl Tokens {
         let size = tokenizer.get_vocab_size(true);
         let unicode = unicode_to_byte();
         let mut bytes = vec![Vec::new(); size];
+        let added_tokens = tokenizer.get_added_tokens_decoder();
         for (spelling, id) in tokenizer.get_vocab(false) {
             let raw: Option<Vec<u8>> = spelling.chars().map(|c| unicode.get(&c).copied()).collect();
-            let raw = raw.ok_or_else(|| {
-                Error::Format(format!("token {id} isn't byte-level: {spelling:?}"))
-            })?;
+            // An added token may be in the vocabulary too, as it is spelled; its content is its bytes.
+            let raw = match raw {
+                Some(raw) => raw,
+                None if added_tokens.contains_key(&id) => continue,
+                None => {
+                    return Err(Error::Format(format!(
+                        "token {id} isn't byte-level: {spelling:?}"
+                    )));
+                }
+            };
             *slot(&mut bytes, id)? = raw;
         }
         let mut added = HashMap::new();
         let mut special = HashSet::new();
-        for (id, token) in tokenizer.get_added_tokens_decoder() {
+        for (id, token) in added_tokens {
             *slot(&mut bytes, id)? = token.content.clone().into_bytes();
             added.insert(token.content.clone(), id);
             if token.special {
@@ -210,9 +218,29 @@ impl Tokens {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// The text of `ids` as the tokenizer's own decoder gives it, special tokens kept: a `tokenizer.json`'s decoder, which reads added
+    /// tokens' content as it reads the vocabulary's spellings; for ranked BPE, [`decode`](Self::decode).
+    pub fn decode_kept(&self, ids: &[u32]) -> Result<String> {
+        match &self.kind {
+            Kind::Json(tokenizer) => {
+                (tokenizer.decode(ids, false)).map_err(|error| Error::Format(error.to_string()))
+            }
+            Kind::Ranked(..) => Ok(self.decode(ids)),
+        }
+    }
+
     /// An id's bytes; none for an id past the vocabulary.
     pub fn bytes(&self, id: u32) -> &[u8] {
         self.bytes.get(id as usize).map_or(&[], Vec::as_slice)
+    }
+
+    /// An id's spelling in the vocabulary, as `tokenizer.json` writes it (a byte-level token's characters, an added token's
+    /// content); none for an id past it. Ranked BPE has no spellings but its bytes.
+    pub fn spelling(&self, id: u32) -> Result<Option<String>> {
+        match &self.kind {
+            Kind::Json(tokenizer) => Ok(tokenizer.id_to_token(id)),
+            Kind::Ranked(..) => Err(Error::Unsupported("spellings of ranked BPE")),
+        }
     }
 
     /// The id of a token outside the ordinary vocabulary (an added or special token), by its spelling.
@@ -241,6 +269,74 @@ impl Tokens {
             tokens: self,
             held: Vec::new(),
         }
+    }
+}
+
+/// A step of a [`Normalizer`]: the `tokenizers` crate's own normalizer of the same name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Normal {
+    /// Unicode compatibility composition.
+    Nfkc,
+    /// Unicode canonical decomposition.
+    Nfd,
+    /// Combining marks removed.
+    StripAccents,
+    /// Lowercase.
+    Lowercase,
+    /// Each match of a regular expression replaced by a text.
+    ReplaceRegex(String, String),
+    /// Each occurrence of a text replaced by another.
+    Replace(String, String),
+    /// White space removed from both ends.
+    Strip,
+}
+
+/// Text normalized by a sequence of steps, as the `tokenizers` crate normalizes it.
+pub struct Normalizer(tokenizers::normalizers::Sequence);
+
+impl fmt::Debug for Normalizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Normalizer").finish_non_exhaustive()
+    }
+}
+
+impl Normalizer {
+    /// The steps `steps`, in order.
+    pub fn new(steps: &[Normal]) -> Result<Self> {
+        use tokenizers::normalizers::{
+            Lowercase, NFD, NFKC, NormalizerWrapper as W, Replace, Strip, StripAccents,
+            replace::ReplacePattern,
+        };
+        let format = |error: tokenizers::Error| Error::Format(error.to_string());
+        let steps = (steps.iter())
+            .map(|step| {
+                Ok(match step {
+                    Normal::Nfkc => W::NFKC(NFKC),
+                    Normal::Nfd => W::NFD(NFD),
+                    Normal::StripAccents => W::StripAccents(StripAccents),
+                    Normal::Lowercase => W::Lowercase(Lowercase),
+                    Normal::ReplaceRegex(pattern, with) => W::Replace(
+                        Replace::new(ReplacePattern::Regex(pattern.clone()), with.as_str())
+                            .map_err(format)?,
+                    ),
+                    Normal::Replace(text, with) => {
+                        W::Replace(Replace::new(text.as_str(), with.as_str()).map_err(format)?)
+                    }
+                    Normal::Strip => W::StripNormalizer(Strip::new(true, true)),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self(tokenizers::normalizers::Sequence::new(steps)))
+    }
+
+    /// `text`, normalized.
+    pub fn normalize(&self, text: &str) -> Result<String> {
+        use tokenizers::{NormalizedString, Normalizer as _};
+        let mut normalized = NormalizedString::from(text);
+        (self.0)
+            .normalize(&mut normalized)
+            .map_err(|error| Error::Format(error.to_string()))?;
+        Ok(normalized.get().to_owned())
     }
 }
 

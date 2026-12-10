@@ -194,7 +194,9 @@ where
                 let count = rows.shape.first().copied().unwrap_or(0);
                 parts.router(self.router_of(*layer)?, count, stage, cx)
             }
-            Block::Moe { layer, arithmetic } => {
+            Block::Moe {
+                layer, arithmetic, ..
+            } => {
                 let out = backend.alloc(rows)?;
                 parts.moe::<X::By, T>((*layer, arithmetic), out, stage, cx)
             }

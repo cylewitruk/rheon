@@ -3,20 +3,25 @@
 
 #![allow(dead_code, reason = "each test uses some of it")]
 
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::HashMap, sync::Arc};
+
+use half::bf16;
 
 use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
     Backend as _, CacheRows, Commit, Completion as _, DType, Dense, DenseMatrix, DeviceBuffer as _,
-    Drive, Error, RecordArithmetic, Result, Sequence, Step, TensorDesc, TensorView,
-    WeightArithmetic,
+    Drive, Error, ExpertCatalog, ExpertKey, RecordArithmetic, Result, Sequence, Set, Step,
+    TensorDesc, TensorSource, TensorView, WeightArithmetic,
     ir::{Bindings, Block, Bound, Effect, Passing, Stage, StepPlan, StepShape, ValueId},
     lower::Lower,
     sequence::Cut,
 };
 use rheon_decoder::{Feed, NGramsParams};
+use rheon_experts::{Resident, SourceReader};
 use rheon_layers_base::{CopyRows, Keep, Linear, Product, Term};
 use rheon_layers_embed::NGramHash;
+use rheon_layers_ffn::SwigluParams;
+use rheon_layers_moe::{Own, Swiglu};
 use rheon_mixers::{Mixer, Passed, UsedStates};
 use rheon_states::{Access, Rows, RowsParams};
 
@@ -369,4 +374,69 @@ pub fn run<D: Drive<Backend>>(
         values,
         commit: commits.unwrap()[0],
     }
+}
+
+/// Made-up experts of layer 0, with their own kernels.
+pub type Experts = Set<Swiglu, Dense, Own>;
+
+/// Tensors in memory.
+pub struct Source(HashMap<String, (TensorDesc, Vec<u8>)>);
+
+impl TensorSource for Source {
+    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        let (desc, bytes) = self.0.get(name)?;
+        TensorView::new(desc.clone(), bytes).ok()
+    }
+}
+
+/// `values` as bytes of `dtype`.
+pub fn typed(dtype: DType, values: &[f32]) -> Vec<u8> {
+    match dtype {
+        DType::BF16 => values
+            .iter()
+            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+            .collect(),
+        _ => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    }
+}
+
+/// Layer 0's `count` made-up experts of `params`, as named tensors.
+pub fn expert_tensors(params: &SwigluParams, count: usize) -> Source {
+    let (hidden, inner) = (params.hidden, params.intermediate);
+    let mut tensors = HashMap::new();
+    for e in 0..count {
+        let parts = [
+            ("gate", [inner, hidden]),
+            ("up", [inner, hidden]),
+            ("down", [hidden, inner]),
+        ];
+        for (at, (part, shape)) in parts.into_iter().enumerate() {
+            let desc = TensorDesc::new(params.dtype, shape);
+            let bytes = typed(params.dtype, &values(inner * hidden, 40 + 3 * e + at));
+            tensors.insert(format!("0.{e}.{part}.weight"), (desc, bytes));
+        }
+    }
+    Source(tensors)
+}
+
+/// The catalog of layer 0's `count` made-up experts of `params`.
+pub fn experts(params: SwigluParams, count: usize) -> Arc<ExpertCatalog<Experts>> {
+    let names: Vec<Vec<String>> = (0..count)
+        .map(|e| ["gate", "up", "down"].map(|p| format!("0.{e}.{p}")).into())
+        .collect();
+    let source = expert_tensors(&params, count);
+    let mut catalog = ExpertCatalog::default();
+    catalog.add(&Dense, &source, 0, params, &names).unwrap();
+    Arc::new(catalog)
+}
+
+/// Every one of `catalog`'s `count` experts, loaded.
+pub fn store(catalog: &Arc<ExpertCatalog<Experts>>, count: usize) -> Resident<Backend> {
+    let params = *catalog.layer(0).unwrap().params();
+    let reader = SourceReader::new(Arc::clone(catalog), expert_tensors(&params, count));
+    let keys = (0..count).map(|e| ExpertKey {
+        layer: 0,
+        expert: u16::try_from(e).unwrap(),
+    });
+    Resident::load(&Backend::new(), &reader, keys).unwrap()
 }

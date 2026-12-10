@@ -387,25 +387,9 @@ where
         let mut ids = b.alloc_unset(&TensorDesc::new(DType::U32, [rows, p.hash.ids()]))?;
         let mut history = history;
         b.ngram_ids(batch, &p.hash, tokens, &mut history, None, &mut ids)?;
-        let embedded_rows = TensorDesc::new(t, [rows * p.hash.ids(), p.width]);
-        let made;
-        let embedded = match (&weights.tables, gathered) {
-            (_, Some(rows)) => {
-                embedded_rows.check_bytes(rows.byte_len())?;
-                rows
-            }
-            (Tables::InMemory(tables), None) => {
-                let mut embedded = b.alloc_unset(&embedded_rows)?;
-                b.embed_written(batch, t, tables, &ids, &mut embedded)?;
-                made = embedded;
-                &made
-            }
-            (Tables::FromHost(_), None) => {
-                return Err(Error::InvalidConfig(
-                    "tables from the host without the rows gathered".into(),
-                ));
-            }
-        };
+        let mut made = None;
+        let read = (&weights.tables, gathered);
+        let embedded = table_rows::<B, Q, R>(b, batch, (t, p.width), read, &ids, &mut made)?;
         let wide = p.widths()?.1;
         let stored = (t, WeightArithmetic::Stored);
         let (mut key, mut value) = (alloc(wide)?, alloc(p.hidden)?);
@@ -454,52 +438,111 @@ where
         tokens: &B::Buffer,
         states: &mut [Held<'_, B, S>],
     ) -> Result<B::Buffer> {
-        let b = backend;
-        let held = (states.iter_mut())
-            .map(|held| {
-                S::held(held.reborrow()).ok_or_else(|| {
-                    Error::InvalidConfig("n-grams with a state of another kind".into())
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let rows: usize = held.iter().map(|h| h.at.rows).sum();
-        // The kept tokens are only read: the tokens after the step go where nobody looks.
-        let mut scratch = (held.iter())
-            .map(|_| b.alloc_unset(&p.hash.history()))
-            .collect::<Result<Vec<_>>>()?;
-        let mut history: Vec<KeptTensor<'_, B>> = held
-            .iter()
-            .zip(&mut scratch)
-            .map(|(held, next)| KeptTensor {
-                start: held.at.start,
-                rows: held.at.rows,
-                kept: &held.kept.tensors[0],
-                slot: held.kept.slot,
-                next,
-                every_row: false,
-            })
-            .collect();
-        let mut ids = b.alloc_unset(&TensorDesc::new(DType::U32, [rows, p.hash.ids()]))?;
-        b.ngram_ids(batch, &p.hash, tokens, &mut history, None, &mut ids)?;
-        Ok(ids)
+        hashed_ids(backend, batch, (&p.hash, None), tokens, states)
     }
 
     fn start(_: &NGramsParams, weights: &Self::Weights, ids: &[u8]) -> Result<Self::Pending> {
-        let Tables::FromHost(tables) = &weights.tables else {
-            return Err(Error::InvalidConfig("tables in memory gathered".into()));
-        };
-        let ids: Vec<u64> = (ids.as_chunks::<4>().0.iter())
-            .map(|word| u64::from(u32::from_le_bytes(*word)))
-            .collect();
-        Ok((tables.gather(&ids)?, ids.len()))
+        start_gather(&weights.tables, ids)
     }
 
-    fn finish(backend: &B, p: &NGramsParams, (gather, count): Self::Pending) -> Result<B::Buffer> {
-        let desc = TensorDesc::new(p.dtype, [count, p.width]);
-        let mut bytes = vec![0; desc.byte_len()];
-        gather.finish(&mut bytes)?;
-        backend.upload(&TensorView::new(desc, &bytes)?)
+    fn finish(backend: &B, p: &NGramsParams, pending: Self::Pending) -> Result<B::Buffer> {
+        finish_gather::<B, R>(backend, (p.dtype, p.width), pending)
     }
+}
+
+/// The ids of the rows of tables that each row of a step reads, hashed by `hash` from `tokens`, mapped by `map` first if given, and the
+/// history kept in tensor `0` of each sequence's state in `states`, which is only read: what the step would keep goes nowhere.
+pub fn hashed_ids<B: NGramIds, S: Holds<B, Recurrent>>(
+    b: &B,
+    batch: &mut B::Batch,
+    (hash, map): (&NGramHash, Option<&B::Buffer>),
+    tokens: &B::Buffer,
+    states: &mut [Held<'_, B, S>],
+) -> Result<B::Buffer> {
+    let held = (states.iter_mut())
+        .map(|held| {
+            S::held(held.reborrow())
+                .ok_or_else(|| Error::InvalidConfig("n-grams with a state of another kind".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let rows: usize = held.iter().map(|h| h.at.rows).sum();
+    let mut scratch = (held.iter())
+        .map(|_| b.alloc_unset(&hash.history()))
+        .collect::<Result<Vec<_>>>()?;
+    let mut history: Vec<KeptTensor<'_, B>> = held
+        .iter()
+        .zip(&mut scratch)
+        .map(|(held, next)| KeptTensor {
+            start: held.at.start,
+            rows: held.at.rows,
+            kept: &held.kept.tensors[0],
+            slot: held.kept.slot,
+            next,
+            every_row: false,
+        })
+        .collect();
+    let mut ids = b.alloc_unset(&TensorDesc::new(DType::U32, [rows, hash.ids()]))?;
+    b.ngram_ids(batch, hash, tokens, &mut history, map, &mut ids)?;
+    Ok(ids)
+}
+
+/// The rows of `tables` that `ids` name, each `width` values of `dtype`: `gathered` by the host, if given, which tables from the host
+/// need; else read from tables in memory into `made`.
+pub fn table_rows<'a, B: Embedding<Q>, Q: QuantFormat, R: TableRows>(
+    b: &B,
+    batch: &mut B::Batch,
+    (dtype, width): (DType, usize),
+    (tables, gathered): (&Tables<B::Matrix, R>, Option<&'a B::Buffer>),
+    ids: &B::Buffer,
+    made: &'a mut Option<B::Buffer>,
+) -> Result<&'a B::Buffer> {
+    let count = TensorDesc::count_rows(DType::U32, 1, ids.byte_len())?;
+    let rows = TensorDesc::new(dtype, [count, width]);
+    match (tables, gathered) {
+        (_, Some(gathered)) => {
+            rows.check_bytes(gathered.byte_len())?;
+            Ok(gathered)
+        }
+        (Tables::InMemory(tables), None) => {
+            let mut embedded = b.alloc_unset(&rows)?;
+            b.embed_written(batch, dtype, tables, ids, &mut embedded)?;
+            Ok(made.insert(embedded))
+        }
+        (Tables::FromHost(_), None) => Err(Error::InvalidConfig(
+            "tables from the host without the rows gathered".into(),
+        )),
+    }
+}
+
+/// Starts gathering the rows of `tables`, which must be the host's, that `ids` (`u32`, little-endian) name; gives the gather and how
+/// many rows it reads.
+pub fn start_gather<M, R: TableRows>(
+    tables: &Tables<M, R>,
+    ids: &[u8],
+) -> Result<(R::Gather, usize)> {
+    let Tables::FromHost(tables) = tables else {
+        return Err(Error::InvalidConfig("tables in memory gathered".into()));
+    };
+    let (words, rest) = ids.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err(Error::Shape(format!("{} bytes of u32 ids", ids.len())));
+    }
+    let ids: Vec<u64> = (words.iter())
+        .map(|word| u64::from(u32::from_le_bytes(*word)))
+        .collect();
+    Ok((tables.gather(&ids)?, ids.len()))
+}
+
+/// The rows a gather that [`start_gather`] began read, each `width` values of `dtype`, uploaded once it finishes.
+pub fn finish_gather<B: Backend, R: TableRows>(
+    backend: &B,
+    (dtype, width): (DType, usize),
+    (gather, count): (R::Gather, usize),
+) -> Result<B::Buffer> {
+    let desc = TensorDesc::new(dtype, [count, width]);
+    let mut bytes = vec![0; desc.byte_len()];
+    gather.finish(&mut bytes)?;
+    backend.upload(&TensorView::new(desc, &bytes)?)
 }
 
 /// Each sequence's kept tokens and window, as the ops take them.
