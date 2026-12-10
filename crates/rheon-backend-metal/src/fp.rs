@@ -5,7 +5,7 @@ use std::sync::Arc;
 use rheon_core::{
     BlockEncoding, DType, DenseMatrix, DenseTensors, Error, HostMatrix as _, Layout as _,
     Minifloat, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic,
-    backend::{Backend as _, Batch as _, Completion as _, Queue as _},
+    backend::{Backend as _, Batch as _},
 };
 use rheon_layers_base::{Operation, Usage};
 use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors};
@@ -226,7 +226,7 @@ pub unsafe fn product(
     }
     // SAFETY: as for this function.
     let (codes, scales) = unsafe { packed(backend, batch, dtype, matrix, &x, size.rows) }?;
-    let launch = launch_of(tiles(backend)?, dtype, [outputs, size.rows])?;
+    let launch = launch_of(base::tiles(backend)?, dtype, [outputs, size.rows])?;
     let weights = match matrix.weights {
         Minifloat::E2M1 => 1_u32,
         _ => 0,
@@ -470,7 +470,7 @@ unsafe fn launch_listed(
     let Some(first) = entries.first().map(|entry| entry.matrix) else {
         return Ok(());
     };
-    let tiles = tiles(backend)?;
+    let tiles = base::tiles(backend)?;
     let word = |n: usize| u32::try_from(n).map_err(|_| Error::Shape("sizes past 2^32".into()));
     // Of the matrices that take at most a tile of the vector form's rows, and of the others; and the most rows one of each takes.
     let (mut tables, mut most) = ([Vec::new(), Vec::new()], [0, 0]);
@@ -608,31 +608,6 @@ fn launch_of(tiles: bool, dtype: DType, [outputs, rows]: [usize; 2]) -> Result<L
         kernel: Kernel::new(Family::Fp, "blocks_product", &arguments),
         grid: Grid::Groups([outputs.div_ceil(OUTPUTS * GROUPS), rows.div_ceil(tile), 1]),
         group: [32 * GROUPS, 1, 1],
-    })
-}
-
-/// Whether `backend`'s GPU computes the SIMD groups' matrices as the tiled form takes them to (a kernel that compares them with the
-/// vector form's chain of multiply-adds, run once a device); if not, or if that kernel doesn't compile there, every product takes the
-/// vector form.
-pub fn tiles(backend: &Backend) -> Result<bool> {
-    backend.kernels.tiles(|| {
-        let kernel = Kernel::new(Family::Fp, "blocks_qualify", &["float".into()]);
-        if backend.kernels.get(kernel.clone()).is_err() {
-            return Ok(false);
-        }
-        let differed = backend.alloc(&TensorDesc::new(DType::U32, [32]))?;
-        let launch = Launch {
-            kernel,
-            grid: Grid::Groups([1, 1, 1]),
-            group: [32, 1, 1],
-        };
-        let arguments = Arguments::default().buffer(0, base::view(&differed), Use::Write);
-        let queue = backend.new_queue()?;
-        let mut batch = queue.batch();
-        // SAFETY: the kernel writes a word a lane, of the 32 the buffer holds.
-        unsafe { base::launch(backend, &mut batch, &launch, arguments) }?;
-        queue.commit(batch).wait_host()?;
-        Ok(differed.to_bytes().iter().all(|&byte| byte == 0))
     })
 }
 

@@ -95,11 +95,13 @@ use rheon_core::CacheRows;
 use rheon_core::{BatchId, DType, Error, Frozen, Pins, Result, TensorDesc, TensorView, backend};
 use rheon_queue::{access, freed::Freed};
 
+#[cfg(feature = "attn")]
+pub use attend::{ReadForm, attend_picked_in};
 pub use awake::Awake;
 #[cfg(feature = "base")]
-pub use base::{Format, Matrix, Stored};
+pub use base::{Format, Matrix, Stored, tiles};
 #[cfg(feature = "quant-fp")]
-pub use fp::{Form, product_in, tiles};
+pub use fp::{Form, product_in};
 pub use queue::{Queue, Ran, host_time};
 pub use rheon_core::host::{Completion, Signal};
 
@@ -169,6 +171,12 @@ impl Backend {
     pub const fn with_escaped_decoded_from(mut self, rows: Option<usize>) -> Self {
         self.decode_from = rows;
         self
+    }
+
+    /// Bytes of threadgroup memory a threadgroup of its GPU may hold.
+    #[must_use]
+    pub fn threadgroup_memory(&self) -> usize {
+        self.device.maxThreadgroupMemoryLength()
     }
 
     /// Whether its GPU reads by address, which listed products (experts', groups that take turns) need.

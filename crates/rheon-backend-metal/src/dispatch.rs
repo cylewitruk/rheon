@@ -120,7 +120,7 @@ impl Flag {
 }
 
 /// A launch's arguments, with their indices.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Arguments {
     buffers: Vec<(usize, View, Use)>,
     /// What kernels read by address.

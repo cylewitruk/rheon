@@ -1,8 +1,8 @@
-//! Reading keys and values: by a range of places for each row, or by the places that its row of picks names.
+//! Reading keys and values: by a range of places for each row, or by the places that its rows of picks name, of one source or more.
 
-use std::sync::Arc;
+use std::{ptr, sync::Arc};
 
-use rheon_core::{CacheRows, DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
+use rheon_core::{CacheRows, DType, Error, Result};
 use rheon_layers_attn::{
     Attend, AttendParams, AttendPicked, Combining, KeyedRows, PickedSource, ScoreStep, Sources,
     Weighting, check_attend, check_attend_picked,
@@ -30,11 +30,32 @@ const PICKS: usize = 350;
 const SINKS: usize = 351;
 const STEPS: usize = 352;
 
+/// The function constant that says a read by blocks is read `Wide`.
+const WIDE: usize = 354;
+
 /// Where the word goes that a bad pick raises.
 const WRONG: usize = 8;
 
+/// Where a read by blocks finds how it goes, and where its scores are, read once.
+const BLOCK_READ: usize = 25;
+const SCORED: usize = 26;
+
+/// The function constants that say a pass of a read with scores made once makes them, or reads them.
+const SCORING: usize = 355;
+const WEIGHING: usize = 356;
+
+/// Positions of a block of a read by blocks.
+const BLOCK: usize = 64;
+
 /// Steps that a call may have.
 const MOST_STEPS: usize = 4;
+
+/// Sources that a call may read by picks.
+const MOST_SOURCES: usize = 4;
+
+/// Where the sources' table goes, and the buffers of sources past the first: picks, keys and values each.
+const TABLE: usize = 15;
+const MORE: usize = 16;
 
 /// What a row reads: the first read's index among its sequence's keys, how many (with picks, which the kernels count, their most), and
 /// `k`, which its values are
@@ -52,12 +73,173 @@ const fn runs(count: usize) -> usize {
     count.div_ceil(LEAF).div_ceil(RUN)
 }
 
+/// How a read by picks goes on Metal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadForm {
+    /// Leaves of 32 reads, a threadgroup a head and run of 1,024 of them, merged as a tree: `Wide` alone.
+    Tree,
+    /// Blocks of 64 positions in order, a threadgroup a head, its value channels split `splits` ways.
+    ByHead {
+        /// Threadgroups that share a head's value channels.
+        splits: usize,
+    },
+    /// Blocks of 64 positions in order, a threadgroup for 8 heads of one key head, scores and weighted values as products of 8 × 8
+    /// matrices, its value channels split `splits` ways.
+    Heads {
+        /// Threadgroups that share the heads' value channels.
+        splits: usize,
+    },
+    /// As [`Heads`](Self::Heads), its scores made once: a pass writes every head's weights of each position, which a pass for each
+    /// split of the value channels reads.
+    ScoresOnce {
+        /// Threadgroups that share the heads' value channels.
+        splits: usize,
+    },
+}
+
+/// Heads of a threadgroup of [`ReadForm::Heads`], and its threads.
+const TOGETHER: usize = 8;
+const TOGETHER_THREADS: usize = 128;
+
+impl ReadForm {
+    /// The form a sequence of `rows` rows takes, of a call of `all` rows, on `backend`'s GPU, unless asked for another. `Wide` of one
+    /// source, the tree. `Blocks`, and `Wide` of more, by the call's shape and the GPU first: 8 heads together where they [fit](fits),
+    /// else by head (`Blocks`) or the tree. Within heads together, which all give a row the same bytes, a sequence of 8 rows or more
+    /// with its scores once, split 2 ways; others split 4 ways for a call of one row, 2 ways for 2 or 3, else whole; each the most
+    /// splits up to those the value's channels take.
+    ///
+    /// # Errors
+    ///
+    /// If the GPU can't be asked whether it takes tiles.
+    pub fn chosen(
+        backend: &Backend,
+        params: &AttendParams,
+        combining: &Combining<'_, Backend>,
+        sources: usize,
+        rows: [usize; 2],
+    ) -> Result<Self> {
+        Ok(Self::chosen_on(
+            Gpu::of(backend)?,
+            params,
+            combining,
+            sources,
+            rows,
+        ))
+    }
+
+    fn chosen_on(
+        gpu: Gpu,
+        params: &AttendParams,
+        combining: &Combining<'_, Backend>,
+        sources: usize,
+        [rows, all]: [usize; 2],
+    ) -> Self {
+        let weighting = combining.weighting;
+        let wide = weighting == Weighting::Wide;
+        if wide && sources == 1 {
+            return Self::Tree;
+        }
+        if fits(Self::Heads { splits: 1 }, params, weighting, gpu).is_err() {
+            return if wide {
+                Self::Tree
+            } else {
+                Self::ByHead { splits: 1 }
+            };
+        }
+        let most = |want: usize| {
+            (1..=want)
+                .rev()
+                .find(|&splits| fits(Self::Heads { splits }, params, weighting, gpu).is_ok())
+                .unwrap_or(1)
+        };
+        match (rows, all) {
+            (8.., _) => Self::ScoresOnce { splits: most(2) },
+            (_, 0 | 1) => Self::Heads { splits: most(4) },
+            (_, 2 | 3) => Self::Heads { splits: most(2) },
+            _ => Self::Heads { splits: 1 },
+        }
+    }
+}
+
+/// What a read's form depends on of its GPU: whether its 8 × 8 multiply-adds are as tiles take them, and its threadgroup memory.
+#[derive(Clone, Copy, Debug)]
+struct Gpu {
+    tiles: bool,
+    memory: usize,
+}
+
+impl Gpu {
+    fn of(backend: &Backend) -> Result<Self> {
+        Ok(Self {
+            tiles: base::tiles(backend)?,
+            memory: backend.threadgroup_memory(),
+        })
+    }
+}
+
+/// Bytes of threadgroup memory of `attend_blocks` and of `attend_heads`, as `attend.metal` declares it, for keys of `key` channels.
+const fn threadgroup_bytes(form: ReadForm, key: usize) -> usize {
+    match form {
+        ReadForm::Heads { .. } | ReadForm::ScoresOnce { .. } => {
+            4 * TOGETHER * key
+                + 2 * 4 * TOGETHER * BLOCK
+                + 8 * BLOCK
+                + 4 * TOGETHER
+                + TOGETHER
+                + 8 * TOGETHER
+                + 4 * (1 + MOST_SOURCES)
+        }
+        _ => 4 * key + 2 * 4 * BLOCK + 8 * BLOCK + 4 + 4 + 8 + 4 * (1 + MOST_SOURCES),
+    }
+}
+
+/// Fails unless a read of `params` weighed by `weighting` can take `form` on `gpu`.
+fn fits(form: ReadForm, params: &AttendParams, weighting: Weighting, gpu: Gpu) -> Result<()> {
+    match (form, weighting) {
+        (ReadForm::Tree, Weighting::Blocks { .. }) => {
+            Err(Error::Unsupported("weights in blocks of picks, as a tree"))
+        }
+        (_, Weighting::Blocks { slots, .. }) if slots != BLOCK => Err(Error::Unsupported(
+            "blocks of other than 64 slots, on Metal",
+        )),
+        (
+            ReadForm::ByHead { splits }
+            | ReadForm::Heads { splits }
+            | ReadForm::ScoresOnce { splits },
+            _,
+        ) if splits == 0 || !params.value.is_multiple_of(splits) => Err(Error::Shape(format!(
+            "value channels of {} split {splits} ways",
+            params.value
+        ))),
+        (ReadForm::Heads { splits } | ReadForm::ScoresOnce { splits }, _)
+            if !(params.heads / params.key_heads).is_multiple_of(TOGETHER)
+                || !params.key.is_multiple_of(8)
+                || !(params.value / splits).is_multiple_of(8) =>
+        {
+            Err(Error::Unsupported(
+                "heads read together other than 8 of a key head, channels in 8s, on Metal",
+            ))
+        }
+        (ReadForm::Heads { .. } | ReadForm::ScoresOnce { .. }, _) if !gpu.tiles => {
+            Err(Error::Unsupported(
+                "heads read together on a GPU whose 8 × 8 multiply-adds aren't as tiles take them",
+            ))
+        }
+        (ReadForm::Tree, _) => Ok(()),
+        _ if threadgroup_bytes(form, params.key) > gpu.memory => Err(Error::Unsupported(
+            "a read by blocks of keys too wide for the GPU's threadgroup memory",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Records one sequence's reads.
 struct Reading<'a> {
     backend: &'a Backend,
     params: &'a AttendParams,
     combining: &'a Combining<'a, Backend>,
     scalar: Scalar,
+    form: ReadForm,
 }
 
 impl Reading<'_> {
@@ -87,8 +269,8 @@ impl Reading<'_> {
         Ok((bytes, buffers))
     }
 
-    /// What both launches of a sequence's rows read and write: each row's reads, the call's sizes, the answers and the runs' parts. Also
-    /// the keys and values, as one view each, and the runs that a row has at most.
+    /// What both launches of a sequence's rows read and write: each row's reads, the call's sizes, the answers and the runs' parts.
+    /// Also each source's keys and values, as one view each, and the runs that a row has at most.
     ///
     /// # Safety
     ///
@@ -96,28 +278,26 @@ impl Reading<'_> {
     unsafe fn prepare(
         &self,
         batch: &mut Batch,
-        s: &KeyedRows<'_, Backend>,
+        sources: &[&KeyedRows<'_, Backend>],
         out: &Buffer,
         at: usize,
-        (reads, width): (&[[u32; 3]], usize),
+        (reads, widths): (&[[u32; 3]], &[usize]),
     ) -> Result<Prepared> {
         let p = self.params;
         let (dtype, w) = (p.dtype, p.widths()?);
-        let parts = |cached: &[CacheRows<'_, Backend>], width: usize| -> Vec<(View, usize)> {
-            let part = |part: &CacheRows<'_, Backend>| {
-                (view(part.buffer).skip(dtype, part.start * width), part.rows)
+        let s = sources[0];
+        let mut cached = Vec::with_capacity(sources.len());
+        for source in sources {
+            // SAFETY: the keys and values are checked.
+            let keys = unsafe { self.joined(batch, &source.keys, w.keys) }?;
+            let values = if same_rows(&source.keys, &source.values) && w.keys == w.values {
+                keys.clone()
+            } else {
+                // SAFETY: as above.
+                unsafe { self.joined(batch, &source.values, w.values) }?
             };
-            cached.iter().map(part).collect()
-        };
-        let (keys, values) = (parts(&s.keys, w.keys), parts(&s.values, w.values));
-        // SAFETY: the keys and values are checked.
-        let together = |batch: &mut Batch, parts: &[(View, usize)], width| unsafe {
-            base::together(self.backend, batch, dtype, width, parts)
-        };
-        let (keys, values) = (
-            together(batch, &keys, w.keys)?,
-            together(batch, &values, w.values)?,
-        );
+            cached.push((keys, values));
+        }
         let most = reads
             .iter()
             .map(|r| runs(r[1] as usize))
@@ -125,14 +305,14 @@ impl Reading<'_> {
             .unwrap_or(0)
             .max(1);
         let answers = view(out).part(dtype, at * w.read, s.rows * w.read);
-        let partial = if most > 1 {
+        let partial = if most > 1 && self.form == ReadForm::Tree {
             let floats = s.rows * p.heads * most * (2 + p.value.div_ceil(32) * 32);
             View::from(Arc::new(Allocation::new(self.backend, floats * 4)?))
         } else {
             // Not written: every row has one run.
             answers.clone()
         };
-        let held: usize = s.keys.iter().map(|part| part.rows).sum();
+        let held = |source: &KeyedRows<'_, Backend>| source.keys.iter().map(|part| part.rows).sum();
         let word = |v: usize| {
             u32::try_from(v).map_err(|_| Error::Unsupported("sizes past 2^32, on Metal"))
         };
@@ -141,26 +321,139 @@ impl Reading<'_> {
         sizes.extend(place(s.start)?.to_ne_bytes());
         sizes.extend(place(s.first)?.to_ne_bytes());
         let steps = self.combining.steps.len();
-        for v in [p.heads, p.key_heads, most, held, width, steps] {
+        let width = widths.iter().sum();
+        for v in [p.heads, p.key_heads, most, held(s), width, steps] {
             sizes.extend(word(v)?.to_ne_bytes());
         }
         sizes.extend(p.scale.to_ne_bytes());
-        // `AttendSizes` is padded to its 8-byte words.
-        sizes.extend([0; 4]);
+        sizes.extend(word(widths.len())?.to_ne_bytes());
+        let mut sources_table = Vec::new();
+        for at in 0..MOST_SOURCES {
+            let (first, held, width) = match (sources.get(at), widths.get(at)) {
+                (Some(source), Some(&width)) => (source.first, held(source), width),
+                _ => (0, 0, 0),
+            };
+            sources_table.extend(place(first)?.to_ne_bytes());
+            sources_table.extend(word(held)?.to_ne_bytes());
+            sources_table.extend(word(width)?.to_ne_bytes());
+        }
         let table = reads
             .iter()
             .flatten()
             .flat_map(|w| w.to_ne_bytes())
             .collect();
         Ok(Prepared {
-            keys,
-            values,
+            cached,
             answers,
             partial,
             sizes,
             table,
+            sources: sources_table,
             most,
         })
+    }
+
+    /// The rows of `parts`, `width` wide, as one view.
+    ///
+    /// # Safety
+    ///
+    /// The parts must hold their rows.
+    unsafe fn joined(
+        &self,
+        batch: &mut Batch,
+        parts: &[CacheRows<'_, Backend>],
+        width: usize,
+    ) -> Result<View> {
+        let dtype = self.params.dtype;
+        let parts: Vec<(View, usize)> = (parts.iter())
+            .map(|part| (view(part.buffer).skip(dtype, part.start * width), part.rows))
+            .collect();
+        // SAFETY: as for this function.
+        unsafe { base::together(self.backend, batch, dtype, width, &parts) }
+    }
+
+    /// Launches the blocks' read of `rows` rows with `arguments`, its value channels split `splits` ways.
+    ///
+    /// # Safety
+    ///
+    /// As for [`sequence`](Self::sequence), whose arguments these are.
+    unsafe fn blocks(
+        &self,
+        batch: &mut Batch,
+        arguments: Arguments,
+        template: &[String],
+        rows: usize,
+        splits: usize,
+        room: usize,
+    ) -> Result<()> {
+        let rounded = match self.combining.weighting {
+            Weighting::Blocks {
+                rounded: DType::F16,
+                ..
+            } => 1_u32,
+            Weighting::Blocks {
+                rounded: DType::BF16,
+                ..
+            } => 2,
+            _ => 0,
+        };
+        let splits_word = u32::try_from(splits).map_err(|_| Error::Shape("splits".into()))?;
+        let read = [rounded, splits_word]
+            .iter()
+            .flat_map(|w| w.to_ne_bytes())
+            .collect();
+        let arguments = arguments.bytes(BLOCK_READ, read);
+        let constants = [
+            (SINKS, self.combining.sink.is_some()),
+            (STEPS, !self.combining.steps.is_empty()),
+            (WIDE, self.combining.weighting == Weighting::Wide),
+        ];
+        let heads = self.params.heads;
+        let launch = |name, grid, group, more: &[(usize, bool)]| Launch {
+            kernel: Kernel::new(Family::Attend, name, template)
+                .with_constants(&[&constants[..], more].concat()),
+            grid: Grid::Groups(grid),
+            group: [group, 1, 1],
+        };
+        let together = [splits, heads / TOGETHER, rows];
+        let launches = match self.form {
+            ReadForm::Heads { .. } => vec![(
+                launch("attend_heads", together, TOGETHER_THREADS, &[]),
+                arguments,
+            )],
+            ReadForm::ScoresOnce { .. } => {
+                let blocks = room.div_ceil(BLOCK);
+                let floats = rows * heads * (room + blocks + 2);
+                let scored = View::from(Arc::new(Allocation::new(self.backend, floats * 4)?));
+                let scoring = [(SCORING, true), (WEIGHING, false)];
+                let weighing = [(SCORING, false), (WEIGHING, true)];
+                vec![
+                    (
+                        launch(
+                            "attend_heads",
+                            [1, heads / TOGETHER, rows],
+                            TOGETHER_THREADS,
+                            &scoring,
+                        ),
+                        arguments.clone().buffer(SCORED, scored.clone(), Use::Write),
+                    ),
+                    (
+                        launch("attend_heads", together, TOGETHER_THREADS, &weighing),
+                        arguments.buffer(SCORED, scored, Use::Read),
+                    ),
+                ]
+            }
+            _ => vec![(
+                launch("attend_blocks", [splits, heads, rows], THREADS, &[]),
+                arguments,
+            )],
+        };
+        for (launch, arguments) in launches {
+            // SAFETY: as for this function: each view holds what the kernel reads of it, and it writes the rows' answers alone, or the
+            // scores' scratch, which the next launch reads.
+            unsafe { base::launch(self.backend, batch, &launch, arguments) }?;
+        }
+        Ok(())
     }
 
     /// The arguments that both launches share.
@@ -176,7 +469,8 @@ impl Reading<'_> {
         Ok(arguments)
     }
 
-    /// Records the rows of `s`, from row `at` of the call: what each reads, and its picks, if it reads by them.
+    /// Records the rows of a sequence, as each source has it, from row `at` of the call: what each reads, and each source's picks, if it
+    /// reads by them.
     ///
     /// # Safety
     ///
@@ -184,30 +478,36 @@ impl Reading<'_> {
     unsafe fn sequence(
         &self,
         batch: &mut Batch,
-        s: &KeyedRows<'_, Backend>,
+        sources: &[&KeyedRows<'_, Backend>],
         [queries, out]: [&Buffer; 2],
         at: usize,
         reads: &[[u32; 3]],
-        picks: Option<(&Buffer, usize)>,
+        picks: Option<&[(&Buffer, usize)]>,
     ) -> Result<()> {
-        let (p, rows) = (self.params, s.rows);
+        let (p, rows) = (self.params, sources[0].rows);
         if rows == 0 {
             return Ok(());
         }
         let (dtype, w) = (p.dtype, p.widths()?);
-        let width = picks.map_or(0, |(_, width)| width);
+        let widths: Vec<usize> = picks.map_or_else(Vec::new, |picks| {
+            picks.iter().map(|&(_, width)| width).collect()
+        });
         // SAFETY: as for this function.
-        let prepared = unsafe { self.prepare(batch, s, out, at, (reads, width)) }?;
+        let prepared = unsafe { self.prepare(batch, sources, out, at, (reads, &widths)) }?;
         let rows_of = |buffer, width| view(buffer).part(dtype, at * width, rows * width);
+        let (keys, values) = prepared.cached[0].clone();
         let mut arguments = self
             .shared(&prepared)?
             .buffer(0, rows_of(queries, w.queries), Use::Read)
-            .buffer(1, prepared.keys.clone(), Use::Read)
-            .buffer(2, prepared.values.clone(), Use::Read);
-        let own =
-            picks.map(|(picks, width)| view(picks).part(DType::U32, at * width, rows * width));
+            .buffer(1, keys, Use::Read)
+            .buffer(2, values, Use::Read);
+        let own: Option<Vec<View>> = picks.map(|picks| {
+            (picks.iter())
+                .map(|&(picks, width)| view(picks).part(DType::U32, at * width, rows * width))
+                .collect()
+        });
         if let Some(own) = &own {
-            arguments = arguments.buffer(7, own.clone(), Use::Read).flag(
+            arguments = picked(arguments, &prepared, own, true).flag(
                 self.backend,
                 WRONG,
                 "a pick that its row can't read",
@@ -231,6 +531,14 @@ impl Reading<'_> {
             p.value.to_string(),
         ];
         let sunk = self.combining.sink.is_some();
+        if let ReadForm::ByHead { splits }
+        | ReadForm::Heads { splits }
+        | ReadForm::ScoresOnce { splits } = self.form
+        {
+            let room = widths.iter().sum();
+            // SAFETY: as for this function.
+            return unsafe { self.blocks(batch, arguments, &template, rows, splits, room) };
+        }
         let constants = [
             (PICKS, picks.is_some()),
             (SINKS, sunk),
@@ -254,22 +562,55 @@ impl Reading<'_> {
             group: [32, 1, 1],
         };
         let mut arguments = self.shared(&prepared)?;
-        if let Some(own) = own {
-            arguments = arguments.buffer(7, own, Use::Read);
+        if let Some(own) = &own {
+            arguments = picked(arguments, &prepared, own, false);
         }
         // SAFETY: as above; the parts hold each row's runs.
         unsafe { base::launch(self.backend, batch, &launch, arguments) }
     }
 }
 
+/// `arguments` with each source's picks of the rows, `own`, and the sources' table, and, if `keyed`, the keys and values of sources past
+/// the first; sources past the call's take the first's.
+fn picked(arguments: Arguments, prepared: &Prepared, own: &[View], keyed: bool) -> Arguments {
+    let mut arguments = arguments
+        .buffer(7, own[0].clone(), Use::Read)
+        .bytes(TABLE, prepared.sources.clone());
+    for index in 0..MOST_SOURCES - 1 {
+        let picks = own.get(index + 1).unwrap_or(&own[0]).clone();
+        arguments = arguments.buffer(MORE + 3 * index, picks, Use::Read);
+        if keyed {
+            let (keys, values) = prepared
+                .cached
+                .get(index + 1)
+                .unwrap_or(&prepared.cached[0])
+                .clone();
+            arguments = arguments
+                .buffer(MORE + 3 * index + 1, keys, Use::Read)
+                .buffer(MORE + 3 * index + 2, values, Use::Read);
+        }
+    }
+    arguments
+}
+
+/// Whether two lists of rows are the same rows of the same buffers.
+fn same_rows(a: &[CacheRows<'_, Backend>], b: &[CacheRows<'_, Backend>]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| ptr::eq(a.buffer, b.buffer) && (a.start, a.rows) == (b.start, b.rows))
+}
+
 /// What both launches of a sequence's rows use.
 struct Prepared {
-    keys: View,
-    values: View,
+    /// Each source's keys and values.
+    cached: Vec<(View, View)>,
     answers: View,
     partial: View,
     sizes: Vec<u8>,
     table: Vec<u8>,
+    /// The sources' table, as `AttendSource`s.
+    sources: Vec<u8>,
     most: usize,
 }
 
@@ -303,12 +644,20 @@ impl<S: Sources> Attend<S> for Backend {
             params,
             combining,
             scalar,
+            form: ReadForm::Tree,
         };
         let mut at = 0;
         for s in sequences {
             // SAFETY: the call is checked, and the reads are the rows'.
             unsafe {
-                reading.sequence(batch, s, [queries, out], at, &reads[at..at + s.rows], None)
+                reading.sequence(
+                    batch,
+                    &[s],
+                    [queries, out],
+                    at,
+                    &reads[at..at + s.rows],
+                    None,
+                )
             }?;
             at += s.rows;
         }
@@ -326,46 +675,69 @@ impl AttendPicked for Backend {
         sources: &[PickedSource<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
-        let scalar = Scalar::new(params.dtype)?;
-        let rows = check_attend_picked(params, combining, queries, sources, out)?;
-        if combining.weighting != Weighting::Wide {
-            return Err(Error::Unsupported("weights in blocks of picks"));
-        }
-        let [
-            PickedSource {
-                sequences,
-                picks: (picks, width),
-            },
-        ] = sources
-        else {
-            return Err(Error::Unsupported(
-                "a read of more than one source by picks",
-            ));
-        };
-        let (sequences, width) = (*sequences, *width);
-        TensorDesc::new(DType::U32, [rows, width]).check_bytes(picks.byte_len())?;
-        let reads = vec![read(0, width)?; rows];
+        attend_picked_in(self, batch, None, params, combining, queries, sources, out)
+    }
+}
+
+/// [`AttendPicked::attend_picked`] in a given form, or each sequence's [chosen](ReadForm::chosen) one.
+///
+/// # Errors
+///
+/// As [`AttendPicked::attend_picked`], and if the read can't take `form`: `Blocks` as a tree, blocks other than of 64 slots, value
+/// channels that don't split `splits` ways, or heads together where they can't be, or on a GPU that doesn't take tiles.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the operands of a read, and its form"
+)]
+pub fn attend_picked_in(
+    backend: &Backend,
+    batch: &mut Batch,
+    form: Option<ReadForm>,
+    params: &AttendParams,
+    combining: &Combining<'_, Backend>,
+    queries: &Buffer,
+    sources: &[PickedSource<'_, Backend>],
+    out: &mut Buffer,
+) -> Result<()> {
+    let scalar = Scalar::new(params.dtype)?;
+    let rows = check_attend_picked(params, combining, queries, sources, out)?;
+    let gpu = Gpu::of(backend)?;
+    let forms: Vec<ReadForm> = (sources[0].sequences.iter())
+        .map(|s| {
+            let chosen =
+                || ReadForm::chosen_on(gpu, params, combining, sources.len(), [s.rows, rows]);
+            form.unwrap_or_else(chosen)
+        })
+        .collect();
+    for &form in &forms {
+        fits(form, params, combining.weighting, gpu)?;
+    }
+    if sources.len() > MOST_SOURCES {
+        return Err(Error::Unsupported(
+            "a read of more than four sources by picks, on Metal",
+        ));
+    }
+    let width: usize = sources.iter().map(|source| source.picks.1).sum();
+    let reads = vec![read(0, width)?; rows];
+    let picks: Vec<(&Buffer, usize)> = sources.iter().map(|source| source.picks).collect();
+    let mut at = 0;
+    for ((index, s), form) in sources[0].sequences.iter().enumerate().zip(forms) {
         let reading = Reading {
-            backend: self,
+            backend,
             params,
             combining,
             scalar,
+            form,
         };
-        let mut at = 0;
-        for s in sequences {
-            // SAFETY: the call is checked; each row reads at most `width` places, which the kernel checks before it loads by them.
-            unsafe {
-                reading.sequence(
-                    batch,
-                    s,
-                    [queries, out],
-                    at,
-                    &reads[at..at + s.rows],
-                    Some((picks, width)),
-                )
-            }?;
-            at += s.rows;
-        }
-        Ok(())
+        let own: Vec<&KeyedRows<'_, Backend>> = sources
+            .iter()
+            .map(|source| &source.sequences[index])
+            .collect();
+        let reads = &reads[at..at + s.rows];
+        // SAFETY: the call is checked; each row reads at most each source's width of places, which the kernel checks before it loads
+        // by them.
+        unsafe { reading.sequence(batch, &own, [queries, out], at, reads, Some(&picks)) }?;
+        at += s.rows;
     }
+    Ok(())
 }
