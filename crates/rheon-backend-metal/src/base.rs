@@ -2983,7 +2983,7 @@ mod tests {
                         .unwrap();
                 let escaped = escaped_matrix(&backend, dtype, &bytes, [outputs, inputs]).unwrap();
                 let named = format!("{outputs}x{inputs}");
-                for rows in [1, 2, 3, 8, 9, 17] {
+                for rows in [1, 2, 3, 8, 9, 16, 17, 32, 64, 128] {
                     for transposed in [false, true] {
                         let [ins, outs] = if transposed {
                             [outputs, inputs]
@@ -3123,7 +3123,7 @@ mod tests {
     }
 
     /// GPU time of 16 escaped experts' gate projections (two layers' worth of picks' gate and up), each an expert's own launch, read in place against decoded first and
-    /// then read plain, at 16 to 128 rows an expert, Qwen4's expert shape; and the decode alone. Medians of 20 rounds after 5.
+    /// then read plain, at 4 to 128 rows an expert, Qwen4's expert shape. Medians of 20 rounds after 5, from a second pass over the counts.
     #[test]
     #[ignore = "a measurement, in release"]
     fn escaped_in_place_against_decoded_first() {
@@ -3160,7 +3160,10 @@ mod tests {
             times.sort_by(f64::total_cmp);
             times[times.len() / 2]
         };
-        for rows in [16, 32, 64, 128] {
+        for (pass, rows) in [0, 1]
+            .into_iter()
+            .flat_map(|pass| [4, 8, 12, 16, 24, 32, 64, 128].map(|rows| (pass, rows)))
+        {
             let mut x = buffer(&backend, dtype, [rows, inputs]);
             x.overwrite(&values(dtype, rows * inputs, 2)).unwrap();
             let out = buffer(&backend, dtype, [16 * rows, outputs]);
@@ -3207,6 +3210,9 @@ mod tests {
                 }
                 Ok(())
             });
+            if pass == 0 {
+                continue;
+            }
             println!(
                 "{rows} rows an expert: in place {in_place:.0} µs, decoded first {decoded:.0} µs, {:+.1}%",
                 100.0 * (decoded / in_place - 1.0)
