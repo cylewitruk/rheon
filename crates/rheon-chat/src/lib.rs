@@ -23,7 +23,8 @@ pub use message::{
 };
 pub use reply::{Call, Cause, Event, Grammar, Reader, Region, Reply, Tagged, Tags, Trim};
 pub use run::{
-    Choosing, Defaults, Finish, Listen, Prepared, Report, Request, prepare, run, run_prepared,
+    Choosing, Completion, Defaults, Finish, Listen, Prepared, Report, Request, complete,
+    complete_ids, generate, prepare, run, run_prepared,
 };
 pub use template::{Args, DeveloperAs, Template};
 pub use tool::{
@@ -83,6 +84,17 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// The engine's error, as a run reports it: [`Error::EngineLost`] if a link it needs stopped for good.
+impl From<rheon_core::Error> for Error {
+    fn from(error: rheon_core::Error) -> Self {
+        if error.is_lost() {
+            Self::EngineLost(error.to_string())
+        } else {
+            Self::Engine(error.to_string())
+        }
+    }
+}
 
 /// A result of this crate.
 pub type Result<T> = std::result::Result<T, Error>;

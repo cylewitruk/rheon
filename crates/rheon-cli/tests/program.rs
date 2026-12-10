@@ -1,0 +1,921 @@
+//! The program on the CPU, on made-up folders: every input and output, `.tok` files both ways, the end id among the output ids;
+//! detection; roles a family refuses; `serve` answering a request; `migrate` then `verify` for each family with routed experts.
+
+#![cfg(unix)]
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read as _, Write as _},
+    net::TcpStream,
+    path::Path,
+    sync::mpsc,
+    thread,
+};
+
+use rheon::{
+    TensorDesc, TensorView, cpu,
+    ready::detect::Detected,
+    safetensors::{Safetensors, write},
+    tokens::{Specials, Tokens},
+};
+use rheon_cli::{Failure, Io, args, family_of, main_on, tok};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+#[path = "../../rheon/tests/common/mod.rs"]
+mod common;
+
+use common::{Folder as Made, TEXT_FILES, glm5_text_folder, qwen4_folder_of, text_fixture};
+
+/// What a run of the program wrote, and how it ended.
+struct Ran {
+    outcome: Result<(), Failure>,
+    stdout: String,
+}
+
+/// The program, on the CPU, with `args` and `stdin`.
+fn program(args: &[&str], stdin: &str) -> Ran {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut io = Io {
+        stdin: &mut stdin.as_bytes(),
+        stdout: &mut stdout,
+        stderr: &mut stderr,
+        stop: None,
+        listening: None,
+    };
+    let outcome = args::read(args.iter().map(|&arg| arg.to_owned()))
+        .and_then(|command| main_on::<cpu::Backend>(&command, &mut io));
+    drop(stderr);
+    Ran {
+        outcome,
+        stdout: String::from_utf8(stdout).unwrap(),
+    }
+}
+
+/// `path` as a string.
+fn at(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+/// The made-up GLM-5's settings: room for every expert, no extra layer.
+const GLM5: [&str; 6] = [
+    "--set",
+    "store.gib=1",
+    "--set",
+    "store.slots=15",
+    "--set",
+    "model.drafts=false",
+];
+
+/// The made-up GLM-5 with the text files `files`, its config tagged as GLM-5's.
+fn glm5(files: &[&str]) -> Made {
+    let made = glm5_text_folder(files);
+    retag(&made, Some("glm5_next"), Some("glm5_next_text"));
+    made
+}
+
+/// `made`'s config with `outer` and `inner` as its tags.
+fn retag(made: &Made, outer: Option<&str>, inner: Option<&str>) {
+    edit(made, |document| {
+        document["model_type"] = json!(outer);
+        document["text_config"]["model_type"] = json!(inner);
+    });
+}
+
+/// `made`'s config, changed by `change`; a tag set to null is left out.
+fn edit(made: &Made, change: impl FnOnce(&mut Value)) {
+    let path = made.0.join("config.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    change(&mut document);
+    let unset = |value: &mut Value| {
+        if let Value::Object(fields) = value {
+            fields.retain(|_, field| !field.is_null());
+        }
+    };
+    unset(&mut document["text_config"]);
+    unset(&mut document);
+    fs::write(path, document.to_string()).unwrap();
+}
+
+/// GLM-5 run with `args` after its settings and folder.
+fn glm5_run(made: &Made, args: &[&str], stdin: &str) -> Ran {
+    let mut all = vec!["run", "--model", at(&made.0)];
+    all.extend(GLM5);
+    all.extend(args);
+    program(&all, stdin)
+}
+
+/// The report in `path`.
+fn report(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+/// The text fixtures' tokenizer.
+fn tokens() -> Tokens {
+    Tokens::from_tokenizer_json(text_fixture("tokenizer.json")).unwrap()
+}
+
+#[test]
+fn a_prompt_from_a_file_or_standard_input_runs_through_the_chat_format() {
+    let made = glm5(&TEXT_FILES);
+    let out = Made::new("out");
+    let prompt = out.0.join("prompt.txt");
+    fs::write(&prompt, "Hello there!").unwrap();
+    let (ids, reasoning, written) = (
+        out.0.join("ids.tok"),
+        out.0.join("reasoning.txt"),
+        out.0.join("report.json"),
+    );
+    let args = [
+        "--greedy",
+        "--max-tokens",
+        "6",
+        "--output-tokens",
+        at(&ids),
+        "--reasoning",
+        at(&reasoning),
+        "--report",
+        at(&written),
+    ];
+    let from_file = glm5_run(&made, &[&["--prompt", at(&prompt)][..], &args].concat(), "");
+    from_file.outcome.unwrap();
+    let picked = tok::read(&ids).unwrap();
+    assert_eq!(picked.len(), 6);
+    // GLM-5 begins its reply reasoning: the made-up model never closes it, so no content.
+    assert_eq!(from_file.stdout, "");
+    assert_ne!(fs::read_to_string(&reasoning).unwrap(), "");
+    let read = report(&written);
+    assert_eq!(read["version"], 1);
+    assert_eq!(
+        (read["family"].as_str(), read["role"].as_str()),
+        (Some("glm5"), Some("alone"))
+    );
+    assert_eq!(read["turns"][0]["finish"], "limit");
+    assert_eq!(read["turns"][0]["reply_tokens"], 6);
+    assert_eq!(read["turns"][0]["reasoning_tokens"], 6);
+    assert_eq!(read["turns"][0]["chooser"]["mode"], "greedy");
+    assert_eq!(
+        tok::parse(&read["turns"][0]["ids"].to_string()).unwrap(),
+        picked
+    );
+    assert!(read["rank"]["room"].is_array());
+    assert!(read["program"]["revision"].is_string());
+
+    let from_stdin = glm5_run(&made, &args, "Hello there!");
+    from_stdin.outcome.unwrap();
+    assert_eq!(tok::read(&ids).unwrap(), picked);
+}
+
+#[test]
+fn a_conversation_runs_its_later_turns() {
+    let made = glm5(&TEXT_FILES);
+    let out = Made::new("out");
+    let conversation = out.0.join("conversation.json");
+    let file = json!({
+        "messages": [{"role": "system", "content": "You are terse."}, {"role": "user", "content": "Hello there!"}],
+        "max_tokens": 3, "temperature": 0,
+        "then": [[{"role": "user", "content": "And again."}]],
+    });
+    fs::write(&conversation, file.to_string()).unwrap();
+    let (ids, written) = (out.0.join("ids.tok"), out.0.join("report.json"));
+    let ran = glm5_run(
+        &made,
+        &[
+            "--conversation",
+            at(&conversation),
+            "--output-tokens",
+            at(&ids),
+            "--report",
+            at(&written),
+        ],
+        "",
+    );
+    ran.outcome.unwrap();
+    let turns = report(&written)["turns"].as_array().unwrap().clone();
+    assert_eq!(turns.len(), 2);
+    // The second turn's prompt holds the first, its reply and the new message.
+    assert!(turns[1]["prompt_tokens"].as_u64() > turns[0]["prompt_tokens"].as_u64());
+    assert_eq!(tok::read(&ids).unwrap().len(), 6);
+}
+
+#[test]
+fn raw_text_and_ids_give_the_same_reply() {
+    let made = glm5(&TEXT_FILES);
+    let out = Made::new("out");
+    // The rendered conversation, as raw text: its control tokens' spellings are those tokens.
+    let expected: Value =
+        serde_json::from_slice(&fs::read(text_fixture("text.json")).unwrap()).unwrap();
+    let rendered = expected["cases"]["plain"]["text"].as_str().unwrap();
+    let prompt = out.0.join("prompt.txt");
+    fs::write(&prompt, rendered).unwrap();
+    let raw_ids = out.0.join("raw.tok");
+    let raw = glm5_run(
+        &made,
+        &[
+            "--prompt",
+            at(&prompt),
+            "--raw",
+            "--greedy",
+            "--max-tokens",
+            "5",
+            "--output-tokens",
+            at(&raw_ids),
+        ],
+        "",
+    );
+    raw.outcome.unwrap();
+    let reply = tok::read(&raw_ids).unwrap();
+    assert_eq!(raw.stdout, tokens().decode_kept(&reply).unwrap());
+
+    // The same ids in, as lines and as a JSON array: the same ids out, decoded with `--text`, or not at all without.
+    let ids = tokens().encode(rendered, Specials::Allowed).unwrap();
+    let (lines, array) = (out.0.join("lines.tok"), out.0.join("array.tok"));
+    tok::write(&lines, &ids).unwrap();
+    fs::write(&array, serde_json::to_string(&ids).unwrap()).unwrap();
+    for input in [&lines, &array] {
+        let got = out.0.join("got.tok");
+        let base = [
+            "--input-tokens",
+            at(input),
+            "--greedy",
+            "--max-tokens",
+            "5",
+            "--output-tokens",
+            at(&got),
+        ];
+        let decoded = glm5_run(&made, &[&base[..], &["--text", at(&made.0)]].concat(), "");
+        decoded.outcome.unwrap();
+        assert_eq!(tok::read(&got).unwrap(), reply);
+        assert_eq!(decoded.stdout, raw.stdout);
+        let plain = glm5_run(&made, &base, "");
+        plain.outcome.unwrap();
+        assert_eq!(tok::read(&got).unwrap(), reply);
+        assert_eq!(plain.stdout, "");
+    }
+}
+
+#[test]
+fn ids_need_no_text_files_and_keep_the_end_id() {
+    let made = glm5(&[]);
+    let out = Made::new("out");
+    let (input, got, written) = (
+        out.0.join("in.tok"),
+        out.0.join("got.tok"),
+        out.0.join("report.json"),
+    );
+    tok::write(&input, &[261, 263, 100, 101]).unwrap();
+    let args = [
+        "--input-tokens",
+        at(&input),
+        "--greedy",
+        "--max-tokens",
+        "4",
+        "--output-tokens",
+        at(&got),
+        "--report",
+        at(&written),
+    ];
+    glm5_run(&made, &args, "").outcome.unwrap();
+    let first = tok::read(&got).unwrap()[0];
+    // The model's first pick made its end: the reply is that id alone, kept among the output ids.
+    fs::write(
+        made.0.join("generation_config.json"),
+        json!({"eos_token_id": [first]}).to_string(),
+    )
+    .unwrap();
+    glm5_run(&made, &args, "").outcome.unwrap();
+    assert_eq!(tok::read(&got).unwrap(), [first]);
+    assert_eq!(
+        report(&written)["turns"][0]["finish"],
+        json!({"end": first})
+    );
+}
+
+#[test]
+fn inputs_exclude_each_other_and_raw_reads_a_prompt() {
+    let made = glm5(&TEXT_FILES);
+    let both = glm5_run(&made, &["--prompt", "a.txt", "--input-tokens", "b.tok"], "");
+    assert!(
+        both.outcome
+            .unwrap_err()
+            .to_string()
+            .contains("exclude each other")
+    );
+    let raw = glm5_run(&made, &["--input-tokens", "b.tok", "--raw"], "");
+    assert!(
+        raw.outcome
+            .unwrap_err()
+            .to_string()
+            .contains("--raw reads a prompt")
+    );
+}
+
+#[test]
+fn a_family_is_found_by_its_tags_or_its_name() {
+    let detected = |made: &Made, family: Option<&str>| {
+        let mut args = vec!["run", "--model", at(&made.0)];
+        if let Some(family) = family {
+            args.extend(["--family", family]);
+        }
+        family_of(&args::read(args.iter().map(|&arg| arg.to_owned())).unwrap())
+            .map_err(|error| error.to_string())
+    };
+    // Nested tags, outer and inner.
+    let glm5 = glm5(&[]);
+    assert_eq!(detected(&glm5, None), Ok(Detected::Glm5));
+    let routed = qwen4_folder_of("moe", |_| false);
+    assert_eq!(detected(&routed, None), Ok(Detected::Qwen4));
+    // An outer tag alone.
+    let dense = qwen4_folder_of("dense", |_| false);
+    retag(&dense, Some("qwen4"), None);
+    assert_eq!(detected(&dense, None), Ok(Detected::Qwen4Dense));
+    // A name of two adapters: the config picks one.
+    assert_eq!(detected(&dense, Some("qwen4")), Ok(Detected::Qwen4Dense));
+    assert_eq!(detected(&routed, Some("qwen4")), Ok(Detected::Qwen4));
+    // No tags: refused, naming `--family`; named, the family's parser reads it.
+    retag(&glm5, None, None);
+    let untagged = detected(&glm5, None).unwrap_err();
+    assert!(untagged.contains("--family"), "{untagged}");
+    assert_eq!(detected(&glm5, Some("glm5")), Ok(Detected::Glm5));
+    // A foreign tag on a valid Qwen4: refused; named, Qwen4's parser refuses it, its error kept.
+    retag(&routed, Some("mistral"), Some("mistral_text"));
+    let foreign = detected(&routed, None).unwrap_err();
+    assert!(foreign.contains("\"mistral\""), "{foreign}");
+    let parsed = detected(&routed, Some("qwen4")).unwrap_err();
+    assert!(parsed.contains("a model of type mistral"), "{parsed}");
+    // A known tag over settings its parser refuses: its error kept.
+    retag(&routed, Some("qwen4_moe"), Some("qwen4_moe_text"));
+    edit(&routed, |document| {
+        document["text_config"]["hidden_size"] = json!("wide");
+    });
+    let invalid = detected(&routed, None).unwrap_err();
+    assert!(invalid.contains("qwen4's config"), "{invalid}");
+    // A family that isn't built in.
+    let unknown = detected(&dense, Some("mistral")).unwrap_err();
+    assert!(unknown.contains("isn't built in"), "{unknown}");
+}
+
+#[test]
+fn roles_a_family_or_backend_doesnt_take_are_refused() {
+    let dense = qwen4_folder_of("dense", |_| false);
+    let lead = program(&["run", "--model", at(&dense.0), "--role", "lead"], "");
+    assert!(lead.outcome.unwrap_err().to_string().contains("is dense"));
+    let glm5 = glm5(&TEXT_FILES);
+    let helper = glm5_run(&glm5, &["--role", "helper"], "");
+    assert!(
+        helper
+            .outcome
+            .unwrap_err()
+            .to_string()
+            .contains("lead and helper link hosts")
+    );
+    let serve = program(&["serve", "--model", at(&glm5.0), "--role", "helper"], "");
+    assert!(
+        serve
+            .outcome
+            .unwrap_err()
+            .to_string()
+            .contains("a helper runs")
+    );
+}
+
+#[test]
+fn serve_answers_a_chat_completion() {
+    let made = glm5(&TEXT_FILES);
+    let (stop, stopped) = oneshot::channel();
+    let (listening, address) = mpsc::channel();
+    let dir = made.0.clone();
+    let server = thread::spawn(move || {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut io = Io {
+            stdin: &mut &b""[..],
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stop: Some(stopped),
+            listening: Some(listening),
+        };
+        let mut args = vec![
+            "serve",
+            "--model",
+            at(&dir),
+            "--id",
+            "made",
+            "--address",
+            "127.0.0.1:0",
+        ];
+        args.extend(GLM5);
+        let command = args::read(args.iter().map(|&arg| arg.to_owned())).unwrap();
+        main_on::<cpu::Backend>(&command, &mut io)
+    });
+    let address = address.recv().unwrap();
+    let body = json!({"model": "made", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 2, "temperature": 0}).to_string();
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: made\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let (_, json) = answer.split_once("\r\n\r\n").unwrap();
+    let answer: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(answer["choices"][0]["finish_reason"], "length");
+    stop.send(()).unwrap();
+    server.join().unwrap().unwrap();
+}
+
+/// `made`'s experts, stacked as an MLX folder of experts stores them, in a folder of their own.
+fn stacked_experts(made: &Made) -> Made {
+    let file = Safetensors::read(&made.0.join("model.safetensors")).unwrap();
+    let mut stacks: BTreeMap<(String, String), BTreeMap<usize, String>> = BTreeMap::new();
+    for name in file.names() {
+        let Some((feed, rest)) = name.split_once(".experts.") else {
+            continue;
+        };
+        let mut parts = rest.split('.');
+        let (Some(expert), Some(matrix)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        stacks
+            .entry((feed.to_owned(), matrix.to_owned()))
+            .or_default()
+            .insert(expert.parse().unwrap(), name.to_owned());
+    }
+    let mut stacked = Vec::new();
+    for ((feed, matrix), experts) in &stacks {
+        let first = file.get(&experts[&0]).unwrap();
+        let mut shape = vec![experts.len()];
+        shape.extend(&first.desc().shape);
+        let bytes: Vec<u8> = (experts.values())
+            .flat_map(|name| file.get(name).unwrap().bytes().to_vec())
+            .collect();
+        stacked.push((
+            format!("{feed}.switch_mlp.{matrix}.weight"),
+            TensorDesc::new(first.desc().dtype, shape),
+            bytes,
+        ));
+    }
+    let views = (stacked.iter())
+        .map(|(name, desc, bytes)| (name.as_str(), TensorView::new(desc.clone(), bytes).unwrap()));
+    let folder = Made::new("experts");
+    fs::write(
+        folder.0.join("model.safetensors"),
+        write(views, &BTreeMap::new()).unwrap(),
+    )
+    .unwrap();
+    folder
+}
+
+#[test]
+fn migrate_then_verify_each_family_with_routed_experts() {
+    // Each migration goes to a folder of its own, made by it.
+    let to = Made::new("to");
+    let (glm5_copy, qwen4_copy) = (to.0.join("glm5"), to.0.join("qwen4"));
+    let glm5 = glm5(&[]);
+    let migrate = |command: &str, model: &Made, rest: &[&str]| {
+        let mut args = vec![command, "--model", at(&model.0), "--to", at(&glm5_copy)];
+        args.extend(rest);
+        program(&args, "")
+    };
+    let migrated = migrate("migrate", &glm5, &GLM5);
+    migrated.outcome.unwrap();
+    let wrote: Value = serde_json::from_str(&migrated.stdout).unwrap();
+    let verified = migrate("verify", &glm5, &GLM5);
+    verified.outcome.unwrap();
+    let read: Value = serde_json::from_str(&verified.stdout).unwrap();
+    assert_eq!(read["verified"], wrote["migrated"]);
+    assert!(wrote["migrated"].as_u64() > Some(0));
+
+    let qwen4 = qwen4_folder_of("moe", |_| false);
+    let experts = stacked_experts(&qwen4);
+    let both = [
+        "--experts",
+        at(&experts.0),
+        "--to",
+        at(&qwen4_copy),
+        "--set",
+        "store.gib=1",
+    ];
+    let migrated = program(
+        &[&["migrate", "--model", at(&qwen4.0)][..], &both].concat(),
+        "",
+    );
+    migrated.outcome.unwrap();
+    let wrote: Value = serde_json::from_str(&migrated.stdout).unwrap();
+    let verified = program(
+        &[&["verify", "--model", at(&qwen4.0)][..], &both].concat(),
+        "",
+    );
+    verified.outcome.unwrap();
+    let read: Value = serde_json::from_str(&verified.stdout).unwrap();
+    assert_eq!(read["verified"], wrote["migrated"]);
+    assert!(wrote["migrated"].as_u64() > Some(0));
+
+    let dense = qwen4_folder_of("dense", |_| false);
+    let refused = program(
+        &[
+            "migrate",
+            "--model",
+            at(&dense.0),
+            "--to",
+            at(&to.0.join("dense")),
+        ],
+        "",
+    );
+    assert!(
+        refused
+            .outcome
+            .unwrap_err()
+            .to_string()
+            .contains("no routed experts")
+    );
+}
+
+/// The program itself, off macOS: a dense family's ids alone, on the CPU.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn the_program_runs_a_dense_family_alone() {
+    use std::process::Command;
+
+    let dense = qwen4_folder_of("dense", |_| false);
+    let out = Made::new("out");
+    let (input, got) = (out.0.join("in.tok"), out.0.join("got.tok"));
+    tok::write(&input, &[1, 7, 3, 2]).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_rheon"))
+        .args([
+            "run",
+            "--model",
+            at(&dense.0),
+            "--input-tokens",
+            at(&input),
+            "--greedy",
+            "--max-tokens",
+            "4",
+        ])
+        .args(["--output-tokens", at(&got)])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(tok::read(&got).unwrap().len(), 4);
+    let refused = Command::new(env!("CARGO_BIN_EXE_rheon"))
+        .args(["migrate", "--model", at(&dense.0), "--to", at(&out.0)])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+}
+
+#[test]
+fn outputs_go_where_they_are_asked_and_never_over_the_model() {
+    let made = glm5(&TEXT_FILES);
+    let out = Made::new("out");
+    let prompt = out.0.join("prompt.txt");
+    fs::write(&prompt, "Hello there!").unwrap();
+    let (content, ids, warm_ids) = (
+        out.0.join("content.txt"),
+        out.0.join("ids.tok"),
+        out.0.join("warm.tok"),
+    );
+    let raw = [
+        "--prompt",
+        at(&prompt),
+        "--raw",
+        "--greedy",
+        "--max-tokens",
+        "4",
+    ];
+    let to_file = glm5_run(
+        &made,
+        &[
+            &raw[..],
+            &["--output", at(&content), "--output-tokens", at(&ids)],
+        ]
+        .concat(),
+        "",
+    );
+    to_file.outcome.unwrap();
+    assert_eq!(to_file.stdout, "");
+    let reply = tok::read(&ids).unwrap();
+    assert_eq!(
+        fs::read_to_string(&content).unwrap(),
+        tokens().decode_kept(&reply).unwrap()
+    );
+    // Reading the prompt's first id before the run changes no id.
+    let warm = glm5_run(
+        &made,
+        &[&raw[..], &["--warm", "--output-tokens", at(&warm_ids)]].concat(),
+        "",
+    );
+    warm.outcome.unwrap();
+    assert_eq!(tok::read(&warm_ids).unwrap(), reply);
+
+    // An output that is a file of the model's, by any path, or two outputs that are one file: refused before anything is written.
+    let shard = made.0.join("model.safetensors");
+    let before = fs::read(&shard).unwrap();
+    let alias = out.0.join("alias");
+    std::os::unix::fs::symlink(&shard, &alias).unwrap();
+    for path in [&shard, &alias] {
+        let over = glm5_run(&made, &[&raw[..], &["--output", at(path)]].concat(), "");
+        let error = over.outcome.unwrap_err().to_string();
+        assert!(
+            error.contains("is a file the model is read from"),
+            "{error}"
+        );
+    }
+    assert_eq!(fs::read(&shard).unwrap(), before);
+    let same = out.0.join("same.json");
+    let twice = glm5_run(
+        &made,
+        &[
+            &raw[..],
+            &["--report", at(&same), "--output-tokens", at(&same)],
+        ]
+        .concat(),
+        "",
+    );
+    assert!(
+        twice
+            .outcome
+            .unwrap_err()
+            .to_string()
+            .contains("are one file")
+    );
+}
+
+#[test]
+fn input_fails_before_the_engine_is_built() {
+    let made = glm5(&TEXT_FILES);
+    let missing = made.0.join("missing.tok");
+    let ran = glm5_run(&made, &["--input-tokens", at(&missing)], "");
+    assert!(ran.outcome.unwrap_err().to_string().contains("missing.tok"));
+    let conversation = glm5_run(&made, &["--conversation", at(&missing)], "");
+    assert!(
+        conversation
+            .outcome
+            .unwrap_err()
+            .to_string()
+            .contains("missing.tok")
+    );
+}
+
+#[test]
+fn a_prompt_longer_than_the_context_is_refused_on_every_path() {
+    let made = glm5(&TEXT_FILES);
+    edit(&made, |document| {
+        document["text_config"]["max_position_embeddings"] = json!(3);
+    });
+    let out = Made::new("out");
+    let (prompt, input) = (out.0.join("prompt.txt"), out.0.join("in.tok"));
+    fs::write(&prompt, "Hello there!").unwrap();
+    tok::write(&input, &[261, 263, 100, 101]).unwrap();
+    for args in [
+        &["--prompt", at(&prompt)][..],
+        &["--prompt", at(&prompt), "--raw"],
+        &["--input-tokens", at(&input)],
+    ] {
+        let ran = glm5_run(&made, args, "");
+        let error = ran.outcome.unwrap_err().to_string();
+        assert!(
+            error.contains("which a context of 3 can't hold"),
+            "{args:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn choosing_options_override_the_conversation() {
+    let made = glm5(&TEXT_FILES);
+    let out = Made::new("out");
+    let (conversation, written) = (out.0.join("conversation.json"), out.0.join("report.json"));
+    let file = json!({"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 2, "temperature": 0.7, "top_k": 9, "seed": 1});
+    fs::write(&conversation, file.to_string()).unwrap();
+    let base = [
+        "--conversation",
+        at(&conversation),
+        "--report",
+        at(&written),
+    ];
+    glm5_run(&made, &base, "").outcome.unwrap();
+    let chose = report(&written)["turns"][0]["chooser"]["mode"].clone();
+    assert_eq!(
+        (chose["top_k"].clone(), chose["seed"].clone()),
+        (json!(9), json!(1))
+    );
+    glm5_run(
+        &made,
+        &[&base[..], &["--seed", "7", "--top-k", "3"]].concat(),
+        "",
+    )
+    .outcome
+    .unwrap();
+    let chose = report(&written)["turns"][0]["chooser"]["mode"].clone();
+    assert_eq!(
+        (chose["top_k"].clone(), chose["seed"].clone()),
+        (json!(3), json!(7))
+    );
+    glm5_run(&made, &[&base[..], &["--greedy"]].concat(), "")
+        .outcome
+        .unwrap();
+    assert_eq!(report(&written)["turns"][0]["chooser"]["mode"], "greedy");
+}
+
+#[test]
+fn thinking_takes_the_formats_levels() {
+    let made = glm5(&TEXT_FILES);
+    let base = ["--greedy", "--max-tokens", "1"];
+    glm5_run(&made, &[&base[..], &["--thinking", "low"]].concat(), "Hi")
+        .outcome
+        .unwrap();
+    // A level GLM-5's template can't express is refused, where the template would think at `max`.
+    for (level, refusal) in [
+        ("off", "always thinks"),
+        ("medium", "efforts are low, high and max"),
+    ] {
+        let ran = glm5_run(&made, &[&base[..], &["--thinking", level]].concat(), "Hi");
+        let error = ran.outcome.unwrap_err().to_string();
+        assert!(error.contains(refusal), "{level}: {error}");
+    }
+}
+
+#[test]
+fn options_of_another_command_and_folders_a_family_doesnt_read_are_refused() {
+    let made = glm5(&TEXT_FILES);
+    let serve = program(&["serve", "--model", at(&made.0), "--raw"], "");
+    assert!(
+        serve
+            .outcome
+            .unwrap_err()
+            .to_string()
+            .contains("--raw isn't an option of `serve`")
+    );
+    let verify = program(
+        &[
+            "verify",
+            "--model",
+            at(&made.0),
+            "--to",
+            "x",
+            "--role",
+            "helper",
+        ],
+        "",
+    );
+    assert!(
+        verify
+            .outcome
+            .unwrap_err()
+            .to_string()
+            .contains("--role isn't an option of `verify`")
+    );
+    let to = Made::new("to");
+    let mut args = vec![
+        "migrate",
+        "--model",
+        at(&made.0),
+        "--experts",
+        at(&made.0),
+        "--to",
+    ];
+    let copy = to.0.join("copy");
+    args.push(at(&copy));
+    args.extend(GLM5);
+    let migrate = program(&args, "");
+    assert!(
+        migrate
+            .outcome
+            .unwrap_err()
+            .to_string()
+            .contains("reads no folder of experts")
+    );
+}
+
+#[test]
+fn a_flat_config_is_found_by_its_text_models_tag() {
+    let flat = qwen4_folder_of("dense", |_| false);
+    edit(&flat, |document| {
+        let text = document["text_config"].take();
+        *document = text;
+        document["model_type"] = json!("qwen4_text");
+    });
+    let command = args::read(["run", "--model", at(&flat.0)].map(str::to_owned)).unwrap();
+    assert_eq!(family_of(&command).unwrap(), Detected::Qwen4Dense);
+    // A null `text_config` is none.
+    let path = flat.0.join("config.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    document["text_config"] = Value::Null;
+    fs::write(&path, document.to_string()).unwrap();
+    assert_eq!(family_of(&command).unwrap(), Detected::Qwen4Dense);
+}
+
+#[test]
+fn outputs_never_write_over_text_files_sources_or_each_other_through_links() {
+    let made = glm5(&TEXT_FILES);
+    let out = Made::new("out");
+    let prompt = out.0.join("prompt.txt");
+    fs::write(&prompt, "Hello there!").unwrap();
+    let raw = [
+        "--prompt",
+        at(&prompt),
+        "--raw",
+        "--greedy",
+        "--max-tokens",
+        "2",
+    ];
+    let refused = |args: &[&str]| {
+        let ran = glm5_run(&made, &[&raw[..], args].concat(), "");
+        ran.outcome.unwrap_err().to_string()
+    };
+    // A link to a file not made yet is that file.
+    let (target, dangling) = (out.0.join("target.tok"), out.0.join("dangling.tok"));
+    std::os::unix::fs::symlink(&target, &dangling).unwrap();
+    let linked = refused(&["--report", at(&target), "--output-tokens", at(&dangling)]);
+    assert!(linked.contains("are one file"), "{linked}");
+    // The text files are read too.
+    let text = glm5(&TEXT_FILES);
+    let tokenizer = text.0.join("tokenizer.json");
+    let over = refused(&["--text", at(&text.0), "--output", at(&tokenizer)]);
+    assert!(over.contains("is a file the model is read from"), "{over}");
+    assert_eq!(
+        fs::read(&tokenizer).unwrap(),
+        fs::read(text_fixture("tokenizer.json")).unwrap()
+    );
+    // So are the store's sources, and the store's recording is written over neither them nor an output.
+    let source = Made::new("source");
+    let shard = source.0.join("experts.safetensors");
+    fs::write(&shard, b"records").unwrap();
+    let sources = format!("store.sources=[{:?}, {:?}]", at(&made.0), at(&source.0));
+    let over = refused(&["--set", &sources, "--output", at(&shard)]);
+    assert!(over.contains("is a file the model is read from"), "{over}");
+    let record = format!("store.record={:?}", at(&shard));
+    let over = refused(&["--set", &sources, "--set", &record]);
+    assert!(over.contains("store.record"), "{over}");
+    assert_eq!(fs::read(&shard).unwrap(), b"records");
+    let report = out.0.join("report.json");
+    fs::write(&report, "{}").unwrap();
+    let record = format!("store.record={:?}", at(&report));
+    let over = refused(&["--report", at(&report), "--set", &record]);
+    assert!(
+        over.contains("--report and store.record are one file"),
+        "{over}"
+    );
+    // A sink that isn't a regular file is written, not emptied.
+    glm5_run(&made, &[&raw[..], &["--output", "/dev/null"]].concat(), "")
+        .outcome
+        .unwrap();
+}
+
+#[test]
+fn serve_refused_for_its_files_leaves_nothing_behind() {
+    let made = glm5(&TEXT_FILES);
+    let out = Made::new("out");
+    let (traces, record) = (out.0.join("traces.jsonl"), out.0.join("record.bin"));
+    let serve = |record: &Path,
+                 stop: Option<oneshot::Receiver<()>>,
+                 listening: Option<mpsc::Sender<std::net::SocketAddr>>| {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let mut io = Io {
+            stdin: &mut &b""[..],
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stop,
+            listening,
+        };
+        let record = format!("store.record={:?}", at(record));
+        let mut args = vec![
+            "serve",
+            "--model",
+            at(&made.0),
+            "--id",
+            "made",
+            "--address",
+            "127.0.0.1:0",
+        ];
+        args.extend(GLM5);
+        args.extend(["--traces", at(&traces), "--set", &record]);
+        let command = args::read(args.iter().map(|&arg| arg.to_owned())).unwrap();
+        main_on::<cpu::Backend>(&command, &mut io)
+    };
+    // The recording and the traces in one file not made yet: refused, and the file isn't left there.
+    let refused = serve(&traces, None, None).unwrap_err().to_string();
+    assert!(refused.contains("traces.jsonl"), "{refused}");
+    assert!(!traces.exists());
+    // The same through a link not yet leading anywhere: the link stays, the file it would lead to doesn't.
+    let link = out.0.join("record.link");
+    std::os::unix::fs::symlink(&traces, &link).unwrap();
+    let refused = serve(&link, None, None).unwrap_err().to_string();
+    assert!(refused.contains("traces.jsonl"), "{refused}");
+    assert!(!traces.exists());
+    assert!(fs::symlink_metadata(&link).is_ok());
+    // With the recording elsewhere, it serves.
+    let (stop, stopped) = oneshot::channel();
+    let (listening, address) = mpsc::channel();
+    thread::scope(|scope| {
+        let server = scope.spawn(|| serve(&record, Some(stopped), Some(listening)));
+        address.recv().unwrap();
+        stop.send(()).unwrap();
+        server.join().unwrap().unwrap();
+    });
+    assert!(traces.exists());
+}

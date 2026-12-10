@@ -6,20 +6,24 @@ use rheon_core::{Error, Result};
 use serde_json::Value;
 
 /// The end tokens of the checkpoint in `folder`, read once from the checkpoint: `generation_config.json`'s `eos_token_id`, else
-/// `config.json`'s, as transformers' `generate` resolves them; `None` if neither names any. A file that exists but isn't a JSON
+/// `config.json`'s (its own, else its text model's), as transformers' `generate` resolves them; `None` if neither names any. A file that exists but isn't a JSON
 /// object, or an id that isn't one, is an error.
 pub fn checkpoint_ends(folder: &Path) -> Result<Option<Vec<u32>>> {
     let generation = settings(folder, "generation_config.json")?.unwrap_or(Value::Null);
     ends_after(folder, &generation)
 }
 
-/// The end tokens given the checkpoint's `generation_config.json` already read (or null): its own, else `config.json`'s.
+/// The end tokens given the checkpoint's `generation_config.json` already read (or null): its own, else `config.json`'s, else its
+/// `text_config`'s.
 pub fn ends_after(folder: &Path, generation: &Value) -> Result<Option<Vec<u32>>> {
     if let Some(ids) = ends_in(generation, "generation_config.json")? {
         return Ok(Some(ids));
     }
     match settings(folder, "config.json")? {
-        Some(config) => ends_in(&config, "config.json"),
+        Some(config) => match ends_in(&config, "config.json")? {
+            Some(ids) => Ok(Some(ids)),
+            None => ends_in(&config["text_config"], "config.json's text_config"),
+        },
         None => Ok(None),
     }
 }
@@ -74,7 +78,17 @@ mod tests {
         let dir = env::temp_dir().join(format!("rheon-ends-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(checkpoint_ends(&dir).unwrap(), None);
-        fs::write(dir.join("config.json"), r#"{"eos_token_id": 5}"#).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            r#"{"text_config": {"eos_token_id": 3}}"#,
+        )
+        .unwrap();
+        assert_eq!(checkpoint_ends(&dir).unwrap(), Some(vec![3]));
+        fs::write(
+            dir.join("config.json"),
+            r#"{"eos_token_id": 5, "text_config": {"eos_token_id": 3}}"#,
+        )
+        .unwrap();
         assert_eq!(checkpoint_ends(&dir).unwrap(), Some(vec![5]));
         fs::write(
             dir.join("generation_config.json"),

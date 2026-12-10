@@ -29,7 +29,10 @@ impl Prepare for Backend {
 #[cfg(feature = "ready-metal")]
 mod link {
     use std::{
-        sync::{Arc, atomic::Ordering},
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
         time::{Duration, Instant},
     };
 
@@ -37,6 +40,7 @@ mod link {
     use rheon_core::Result;
     use rheon_parallel_expert::Landing;
     use rheon_transport_jaccl::{Counts, RdmaLink, Slots, Zero};
+    use serde_json::{Value, json};
 
     use crate::ready::{
         builder::{Requesting, ServingLink},
@@ -69,6 +73,12 @@ mod link {
 
         fn counts(&self) -> Option<Arc<Counts>> {
             Self::counts(self)
+        }
+
+        fn report(counts: &Counts) -> Value {
+            let n = |count: &AtomicU64| count.load(Ordering::Relaxed);
+            json!({"landed": n(&counts.landed), "no_credit": n(&counts.no_credit), "no_part": n(&counts.no_part),
+                "moved_to_large": n(&counts.moved), "parts_lost": n(&counts.lost)})
         }
 
         fn close(self) -> Result<()> {

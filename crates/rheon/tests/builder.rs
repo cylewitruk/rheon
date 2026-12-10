@@ -47,6 +47,11 @@ mod common;
 use common::{Folder as Made, fixture, qwen4_folder, qwen4_folder_of};
 use rheon_parallel_expert::Copied;
 use rheon_transport::Requests;
+#[cfg(all(feature = "glm5", feature = "chat"))]
+use {
+    common::{TEXT_FILES, glm5_text_folder},
+    rheon::ready::glm5::Glm5,
+};
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
@@ -458,10 +463,10 @@ impl Requesting<Backend> for Watched {
     }
 }
 
-/// Runs a rank of family `$family` that serves experts from the folder `$helper`, and a routing rank whose folder `$lead` fails: it has
-/// linked first, and tells the other rank to stop, then closes the link.
+/// Runs a rank of family `$family` that serves experts from the folder `$helper`, and a routing rank of the folder `$lead`, with any
+/// further steps, that fails: it has linked first, and tells the other rank to stop, then closes the link.
 macro_rules! fails_after_linking {
-    ($family:ty, $settings:expr, $helper:expr, $lead:expr) => {{
+    ($family:ty, $settings:expr, $helper:expr, $lead:expr $(, $step:ident($($arg:expr),*))*) => {{
         let (asks, answers) = transport_inproc::link();
         let seen = Arc::new(Seen::default());
         let (lead_tensors, tensors) = (
@@ -486,6 +491,7 @@ macro_rules! fails_after_linking {
                 .with_backend(Backend::new())
                 .with_model::<$family, _>(lead)
                 .with_settings($settings)
+                $(.$step($($arg),*))*
                 .routing(move |_: &_, _: &_| {
                     watched.made.store(true, Ordering::Relaxed);
                     Ok(Watched(asks, watched))
@@ -540,6 +546,33 @@ fn a_routing_rank_refusing_its_folder_lets_the_other_go() {
     };
     let got = fails_after_linking!(Glm5, settings(), &glm5.0, lead);
     assert!(got.contains("glm5 reads no folder of experts"), "{got}");
+}
+
+/// A routing rank whose text files end at other ids than its engine fails once it has loaded its model, and lets the other go.
+#[cfg(all(feature = "glm5", feature = "chat"))]
+#[test]
+fn a_routing_rank_whose_ends_differ_lets_the_other_go() {
+    let glm5 = glm5_text_folder(&TEXT_FILES);
+    let text = glm5_text_folder(&TEXT_FILES);
+    // `<|endoftext|>` alone, where the folder's generation settings end at three.
+    fs::write(
+        text.0.join("generation_config.json"),
+        r#"{"eos_token_id": [259]}"#,
+    )
+    .unwrap();
+    let lead = Lead {
+        dir: &glm5.0,
+        experts: None,
+    };
+    let settings = || {
+        let mut layers = Glm5::layers();
+        for change in ["store.gib=1", "store.slots=15", "model.drafts=false"] {
+            layers = layers.change(change).unwrap();
+        }
+        Glm5::settings(layers).unwrap().settings
+    };
+    let got = fails_after_linking!(Glm5, settings(), &glm5.0, lead, with_text_from(&text.0));
+    assert!(got.contains("the engine ends at"), "{got}");
 }
 
 #[test]

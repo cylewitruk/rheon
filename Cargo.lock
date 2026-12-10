@@ -2034,6 +2034,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rheon-cli"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "rheon",
+ "rheon-core",
+ "rheon-serve",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "rheon-core"
 version = "0.1.0"
 dependencies = [

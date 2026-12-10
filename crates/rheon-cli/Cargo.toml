@@ -1,0 +1,28 @@
+[package]
+name = "rheon-cli"
+description = "rheon, the program: a model's folder, text in and out; serving it; migrating its experts."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "rheon"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+rheon = { path = "../rheon", features = ["builder", "chat", "cpu", "glm5", "llama", "qwen4", "quant-mlx"] }
+rheon-serve = { path = "../rheon-serve" }
+serde_json.workspace = true
+tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rheon = { path = "../rheon", features = ["ready-metal"] }
+
+[dev-dependencies]
+rheon-core.workspace = true
+
+[lints]
+workspace = true

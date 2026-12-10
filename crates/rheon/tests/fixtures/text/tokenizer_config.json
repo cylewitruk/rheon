@@ -1,0 +1,5 @@
+{
+ "tokenizer_class": "PreTrainedTokenizerFast",
+ "eos_token": "<|endoftext|>",
+ "pad_token": "<|endoftext|>"
+}
