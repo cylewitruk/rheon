@@ -1,0 +1,1 @@
+I have two tables: orders(id, customer_id, total, created_at) and customers(id, name, country). Write a SQL query that returns, for each country, the customer with the highest total spend in 2025, with ties broken by name. Explain each part of the query.

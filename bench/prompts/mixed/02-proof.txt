@@ -1,0 +1,1 @@
+Prove that the square root of 2 is irrational, then explain in plain words why the same argument fails for the square root of 4.

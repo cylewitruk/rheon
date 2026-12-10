@@ -1,0 +1,1 @@
+A train leaves a station at 9:00 travelling at 80 km/h. A second train leaves the same station on the same track at 9:30 travelling at 110 km/h. At what time does the second train catch up with the first, and how far from the station? Show your working step by step.
