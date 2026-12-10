@@ -52,8 +52,9 @@ Beside the order, more models and backends:
 | [Every affine width](plans/27-affine-widths.md) | Planned |
 | [Qwen4](plans/28-qwen4.md) | Runs its real checkpoint; next tiled products and a comparison with llama.cpp |
 | [DeepSeek-V4.1](plans/37-deepseek-v41.md) | In progress: FP8 and FP4 weights with block scales (step 1), the shared pieces on the CPU (step 2) and the decoder's states, values of the step and carried mixes (step 3) built; next, text on the decoder with experts and n-gram tables from disk |
-| [Text in, text out](plans/29-text.md) | Planned: tokenizers, chat formats, reading replies, choosing tokens, stopping |
-| [An OpenAI-compatible server](plans/30-server.md) | Planned, after 29: Chat Completions, Responses and Models, every function-tool choice, then text completions; Anthropic Messages after it |
+| [Text in, text out](plans/29-text.md) | Done: tokenizers, chat formats, reading replies, choosing tokens, stopping |
+| [An OpenAI-compatible server](plans/30-server.md) | Steps 1–4 built (Chat Completions, Responses, Models, every function-tool choice, on a made-up model); step 5, the program on real models, under way; text completions, then Anthropic Messages, after it |
+| [From a folder, text in and out](plans/40-text-runner.md) | Planned: the builder, from a model folder, over a family contract; text prompts and replies by default; one program, `rheon`, in place of the model-specific examples |
 | [Agent benchmarks](plans/31-agent-benchmarks.md) | Planned, after 30: public agent benchmarks and trace replay |
 | [Paletted scales and biases](plans/34-paletted-scales.md) | Steps 1–4 built; two hosts decode 12.8% faster with it, the same tokens: an opt-in copy whose experts are about 8% smaller, for more slots in the same room; the mixed prompts agree (12.6% faster decode, 8.6% faster prompts); the GLM-5 preset's default |
 | [Loaded picks first](plans/33-loaded-picks-first.md) | Planned, after paletted scales: an experiment, off by default; on in the preset if two hosts decode faster and prompts lose nothing |
@@ -64,7 +65,7 @@ What the design leaves room for, with no plan yet:
 
 | Area | Work |
 | ---- | ---- |
-| Engine | A typestate builder; plans reused per shape; observability and captures; Python bindings; a dynamic-dispatch adapter (text to text and serving are plans 29 and 30) |
+| Engine | Plans reused per shape; observability and captures; Python bindings; a dynamic-dispatch adapter (text to text and serving are plans 29 and 30) |
 | Numbers | (A Portable profile, its portability probes and a versioned arithmetic contract are step 0's.) Qualifying Native at real sizes, on compressed weights and over long runs; comparing picked blocks directly with the authors' code |
 | Backends | Kernels compiled ahead of time (`.metallib`, PTX); waits on the device; a fused shared expert; byte fixtures on other GPU generations; `f16` scales; Replay's prompt-chunk recipes |
 | Experts | More cache rules and predictors; hints from the routing rank to every rank; mapped files against direct reads, measured; a locked slot pool; GGUF and NVFP4 formats |
