@@ -223,10 +223,11 @@ impl<'a, B: Prepare, F: LoadRouted<B>, T> Builder<Backed<B>, Modeled<'a, F, T>, 
 }
 
 impl<Bk, M, R> Builder<Bk, M, R> {
-    /// Builds the engine: reads the settings; reads and checks the config, and prepares the folder; prepares the backend; makes the
-    /// catalog, then the store; places, preloads and lets layers stay; loads the model; makes the engine. The rank that routes prepares
-    /// the backend and links to the other rank first, then reads its folder, agrees with the other and takes its experts'
-    /// descriptions, and once its engine is made tells the other the placement; any failure once it is linked lets the other rank go.
+    /// Builds the engine: reads the settings; reads and checks the config, and prepares the folder; prepares the backend; for a
+    /// family with routed experts, makes the catalog, then the store, places the experts, lets them stay and preloads them; loads the
+    /// model; makes the engine. The rank that routes prepares the backend and links to the other rank first, then reads its folder,
+    /// agrees with the other and takes its experts' descriptions, and once its engine is made tells the other the placement; any
+    /// failure once it is linked lets the other rank go.
     pub fn build<Ready>(self) -> Result<Ready>
     where
         Self: Builds<Ready>,

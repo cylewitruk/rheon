@@ -3,28 +3,21 @@
 
 #![cfg(all(target_os = "macos", feature = "ready-qwen4", feature = "ready-glm5"))]
 
-use std::{
-    collections::BTreeMap,
-    env, fs,
-    path::{Path, PathBuf},
-    process,
-    sync::atomic::{AtomicUsize, Ordering},
-};
-
 use rheon::{
-    DType, Engine, Result, TensorDesc, TensorView,
+    Engine, Result,
     family::{Family as _, Folder as ModelFolder},
     metal,
     ready::{glm5::Glm5, qwen4::Qwen4},
-    safetensors::{Checkpoint, write},
+    safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single,
 };
 
-#[path = "../../rheon-arch-glm5/tests/made/mod.rs"]
-mod made;
+mod common;
 #[path = "../../rheon-backend-metal/tests/recorded/mod.rs"]
 mod recorded;
+
+use common::{glm5_folder, qwen4_folder};
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
@@ -32,76 +25,6 @@ const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
 const NEW: usize = 24;
 /// The most likely tokens reported with each pick.
 const TOP: u8 = 4;
-
-/// A model's folder in the system's temporary folder, removed when dropped.
-struct Folder(PathBuf);
-
-impl Folder {
-    fn new(name: &str) -> Self {
-        static MADE: AtomicUsize = AtomicUsize::new(0);
-        let at = MADE.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("rheon-ready-{}-{at}-{name}", process::id()));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.0));
-    }
-}
-
-/// The made-up Qwen4 with experts and a layer that guesses, as a checkpoint's folder.
-fn qwen4_folder() -> Folder {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rheon-arch-qwen4/tests/fixtures");
-    let folder = Folder::new("qwen4");
-    fs::copy(fixtures.join("moe.json"), folder.0.join("config.json")).unwrap();
-    fs::copy(
-        fixtures.join("moe.safetensors"),
-        folder.0.join("model.safetensors"),
-    )
-    .unwrap();
-    folder
-}
-
-/// The made-up GLM-5, its weights rounded to `bf16`, unquantized, as a checkpoint's folder.
-fn glm5_folder() -> Folder {
-    let folder = Folder::new("glm5");
-    let mut document: serde_json::Value = serde_json::from_str(&made::document()).unwrap();
-    let weights = made::Weights::new();
-    // A block that quantizes nothing: every matrix, by its tensors' names without the last part, isn't.
-    let mut quantization = serde_json::json!({"bits": 4, "group_size": 32});
-    for name in weights.0.keys() {
-        let matrix = name
-            .rsplit_once('.')
-            .map_or(name.as_str(), |(matrix, _)| matrix);
-        quantization[matrix] = false.into();
-    }
-    document["quantization"] = quantization;
-    fs::write(folder.0.join("config.json"), document.to_string()).unwrap();
-    let rounded: BTreeMap<&str, (TensorDesc, Vec<u8>)> = (weights.0.iter())
-        .map(|(name, (desc, bytes))| {
-            let floats = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| f32::from_le_bytes(b));
-            // The top half of a value rounded to `bf16` is its bits.
-            let bf16 = floats
-                .flat_map(|f| DType::BF16.round(f).to_bits().to_le_bytes()[2..].to_vec())
-                .collect();
-            let desc = TensorDesc::new(DType::BF16, desc.shape.clone());
-            (name.as_str(), (desc, bf16))
-        })
-        .collect();
-    let views = (rounded.iter())
-        .map(|(name, (desc, bytes))| (*name, TensorView::new(desc.clone(), bytes).unwrap()));
-    let file = write(views, &BTreeMap::new()).unwrap();
-    fs::write(folder.0.join("model.safetensors"), file).unwrap();
-    folder
-}
 
 /// The picks of a greedy run of `engine` over [`PROMPT`], then, after a reset, those of a run reporting log probabilities: each pick's
 /// token, then the second run's log probabilities, as bytes.

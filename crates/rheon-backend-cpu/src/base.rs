@@ -610,8 +610,14 @@ pub trait Stored: Layout {
     /// Whether its matrices have rounded products with `bf16` activations; `None` if they aren't quantized.
     fn rounds(&self) -> Option<bool>;
     /// Fails unless its values are of a type this backend reads.
-    fn values(&self) -> Result<()> {
-        Ok(())
+    fn values(&self) -> Result<()>;
+}
+
+/// Fails unless `dtype`, of a matrix's `what`, is a float type this backend reads.
+fn floats(dtype: DType, what: &'static str) -> Result<()> {
+    match dtype {
+        DType::F32 | DType::F16 | DType::BF16 => Ok(()),
+        _ => Err(Error::Unsupported(what)),
     }
 }
 
@@ -694,10 +700,8 @@ impl Stored for DenseLayout {
     /// Plain values in a float type; escaped ones decode to `bf16`.
     fn values(&self) -> Result<()> {
         match self {
-            Self::Plain(DType::F32 | DType::F16 | DType::BF16) | Self::Escaped { .. } => Ok(()),
-            Self::Plain(_) => Err(Error::Unsupported(
-                "plain weights other than f32, f16 and bf16",
-            )),
+            Self::Plain(dtype) => floats(*dtype, "plain weights other than f32, f16 and bf16"),
+            Self::Escaped { .. } => Ok(()),
         }
     }
 }
@@ -738,7 +742,9 @@ impl Stored for AffineLayout {
     fn values(&self) -> Result<()> {
         match self {
             Self::Dense(layout) => layout.values(),
-            Self::Quantized { .. } | Self::Paletted { .. } => Ok(()),
+            Self::Quantized { scales, .. } | Self::Paletted { scales, .. } => {
+                floats(*scales, "scales other than f32, f16 and bf16")
+            }
         }
     }
 }
@@ -756,6 +762,13 @@ impl Stored for BlockLayout {
     /// Products with quantized matrices use their decoded values alone.
     fn rounds(&self) -> Option<bool> {
         self.quantized().then_some(false)
+    }
+
+    fn values(&self) -> Result<()> {
+        match self {
+            Self::Dense(layout) => layout.values(),
+            _ => Ok(()),
+        }
     }
 }
 

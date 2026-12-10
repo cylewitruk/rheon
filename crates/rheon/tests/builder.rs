@@ -7,6 +7,7 @@
     feature = "builder",
     feature = "cpu",
     feature = "inproc",
+    feature = "glm5",
     feature = "llama",
     feature = "qwen4",
     feature = "quant-mlx"
@@ -14,12 +15,11 @@
 
 use std::{
     collections::BTreeMap,
-    env, fs,
-    path::{Path, PathBuf},
-    process,
+    fs,
+    path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::Instant,
@@ -35,6 +35,7 @@ use rheon::{
     qwen4::{Config, FeedKind},
     ready::{
         builder::Requesting,
+        glm5::Glm5,
         llama::Llama,
         qwen4::{Qwen4, Qwen4Dense, Route, Settings},
     },
@@ -43,6 +44,9 @@ use rheon::{
     sched_single::{self, Settings as EngineSettings},
     transport_inproc,
 };
+mod common;
+
+use common::{Folder as Made, fixture, glm5_folder, qwen4_folder, qwen4_folder_of};
 use rheon_parallel_expert::Copied;
 use rheon_transport::Requests;
 
@@ -52,57 +56,6 @@ const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
 const NEW: usize = 12;
 /// The most likely tokens reported with each pick.
 const TOP: u8 = 4;
-
-/// A model's folder in the system's temporary folder, removed when dropped.
-struct Made(PathBuf);
-
-impl Made {
-    fn new(name: &str) -> Self {
-        static MADE: AtomicUsize = AtomicUsize::new(0);
-        let at = MADE.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("rheon-builder-{}-{at}-{name}", process::id()));
-        drop(fs::remove_dir_all(&dir));
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for Made {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.0));
-    }
-}
-
-fn fixture(krate: &str, name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join(krate)
-        .join("tests/fixtures")
-        .join(name)
-}
-
-/// The made-up Qwen4 with experts, as a checkpoint's folder, but for the tensors `drop` names.
-fn qwen4_folder(drop: impl Fn(&str) -> bool) -> Made {
-    qwen4_folder_of("moe", drop)
-}
-
-/// The made-up Qwen4 `kind` (`moe` or `dense`), as a checkpoint's folder, but for the tensors `drop` names.
-fn qwen4_folder_of(kind: &str, drop: impl Fn(&str) -> bool) -> Made {
-    let made = Made::new("qwen4");
-    fs::copy(
-        fixture("rheon-arch-qwen4", &format!("{kind}.json")),
-        made.0.join("config.json"),
-    )
-    .unwrap();
-    let file =
-        Safetensors::read(&fixture("rheon-arch-qwen4", &format!("{kind}.safetensors"))).unwrap();
-    let kept = (file.names())
-        .filter(|name| !drop(name))
-        .map(|name| (name, file.get(name).unwrap()));
-    let bytes = write(kept, &BTreeMap::new()).unwrap();
-    fs::write(made.0.join("model.safetensors"), bytes).unwrap();
-    made
-}
 
 /// The made-up Llama of the `plain_f32` fixture, as a checkpoint's folder.
 fn llama_folder() -> Made {
@@ -250,7 +203,7 @@ fn qwen4_alone(dir: &Path, tensors: &Checkpoint<Vec<u8>>, settings: Settings) ->
 
 #[test]
 fn a_qwen4_through_the_builder_is_the_qwen4_made_by_hand() {
-    let made = qwen4_folder(|_| false);
+    let made = qwen4_folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let want = qwen4_by_hand(&made.0, &tensors);
     assert!(want.len() > 4 * 40, "{} bytes", want.len());
@@ -313,7 +266,7 @@ fn two_ranks_reading(
 
 #[test]
 fn two_qwen4_ranks_in_one_process_are_one() {
-    let made = qwen4_folder(|_| false);
+    let made = qwen4_folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let want = qwen4_alone(&made.0, &tensors, qwen4_settings(&[]));
     // Even budgets, then uneven ones, the serving rank's too small to hold what it runs.
@@ -330,13 +283,13 @@ fn two_qwen4_ranks_in_one_process_are_one() {
 
 #[test]
 fn a_routing_rank_holding_part_of_its_experts_takes_the_rest_from_the_other() {
-    let made = qwen4_folder(|_| false);
+    let made = qwen4_folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let want = qwen4_alone(&made.0, &tensors, qwen4_settings(&[]));
     // Layer 0's first four experts aren't on the routing rank's disks.
     let lacks =
         |name: &str| (0..4).any(|e| name.starts_with(&format!("model.layers.0.mlp.experts.{e}.")));
-    let part = qwen4_folder(lacks);
+    let part = qwen4_folder_of("moe", lacks);
     let (got, served) = two_ranks(
         (&part.0, qwen4_settings(&["placement.helper_share=0.0"])),
         (&made.0, qwen4_settings(&["placement.helper_share=0.0"])),
@@ -347,9 +300,9 @@ fn a_routing_rank_holding_part_of_its_experts_takes_the_rest_from_the_other() {
 
 #[test]
 fn ranks_that_dont_run_the_same_model_both_fail() {
-    let made = qwen4_folder(|_| false);
+    let made = qwen4_folder();
     // Another model: its norms' epsilon differs.
-    let other = qwen4_folder(|_| false);
+    let other = qwen4_folder();
     let path = other.0.join("config.json");
     let document = fs::read_to_string(&path).unwrap().replace("1e-06", "1e-05");
     fs::write(&path, document).unwrap();
@@ -507,44 +460,80 @@ impl Requesting<Backend> for Watched {
     }
 }
 
-/// A routing rank that fails reading its folder has linked first, and tells the other rank to stop, then closes the link.
+/// Runs a rank of family `$family` that serves experts from the folder `$helper`, and a routing rank whose folder `$lead` fails: it has
+/// linked first, and tells the other rank to stop, then closes the link.
+macro_rules! fails_after_linking {
+    ($family:ty, $settings:expr, $helper:expr, $lead:expr) => {{
+        let (asks, answers) = transport_inproc::link();
+        let seen = Arc::new(Seen::default());
+        let (lead_tensors, tensors) = (
+            Checkpoint::read($lead.dir).unwrap(),
+            Checkpoint::read($helper).unwrap(),
+        );
+        let lead = Folder {
+            experts: $lead.experts.map(|dir| (dir, &lead_tensors)),
+            ..Folder::new($lead.dir, &lead_tensors)
+        };
+        let (got, served) = thread::scope(|scope| {
+            let serving = scope.spawn(|| {
+                Engine::builder()
+                    .with_backend(Backend::new())
+                    .with_model::<$family, _>(Folder::new($helper, &tensors))
+                    .with_settings($settings)
+                    .serving(move |_: &_, _: &_| Ok(answers))
+                    .serve_experts()
+            });
+            let watched = Arc::clone(&seen);
+            let routing = Engine::builder()
+                .with_backend(Backend::new())
+                .with_model::<$family, _>(lead)
+                .with_settings($settings)
+                .routing(move |_: &_, _: &_| {
+                    watched.made.store(true, Ordering::Relaxed);
+                    Ok(Watched(asks, watched))
+                })
+                .build();
+            (routing.map(drop), serving.join().unwrap())
+        });
+        let flags =
+            [&seen.made, &seen.stopped, &seen.closed].map(|flag| flag.load(Ordering::Relaxed));
+        assert_eq!(flags, [true; 3]);
+        let served = served.unwrap_err().to_string();
+        assert!(served.contains("stopped first"), "{served}");
+        got.unwrap_err().to_string()
+    }};
+}
+
+/// A routing rank's folder, and a folder of experts beside it.
+struct Lead<'a> {
+    dir: &'a Path,
+    experts: Option<&'a Path>,
+}
+
 #[test]
 fn a_routing_rank_whose_folder_fails_lets_the_other_go() {
-    let made = qwen4_folder(|_| false);
-    let broken = qwen4_folder(|_| false);
+    let made = qwen4_folder();
+    let broken = qwen4_folder();
     fs::write(broken.0.join("config.json"), "{ not json").unwrap();
-    let (asks, answers) = transport_inproc::link();
-    let seen = Arc::new(Seen::default());
-    let (broken_tensors, tensors) = (
-        Checkpoint::read(&broken.0).unwrap(),
-        Checkpoint::read(&made.0).unwrap(),
-    );
-    let (got, served) = thread::scope(|scope| {
-        let serving = scope.spawn(|| {
-            Engine::builder()
-                .with_backend(Backend::new())
-                .with_model::<Qwen4, _>(Folder::new(&made.0, &tensors))
-                .with_settings(qwen4_settings(&[]))
-                .serving(move |_: &_, _: &_| Ok(answers))
-                .serve_experts()
-        });
-        let watched = Arc::clone(&seen);
-        let routing = Engine::builder()
-            .with_backend(Backend::new())
-            .with_model::<Qwen4, _>(Folder::new(&broken.0, &broken_tensors))
-            .with_settings(qwen4_settings(&[]))
-            .routing(move |_: &_, _: &_| {
-                watched.made.store(true, Ordering::Relaxed);
-                Ok(Watched(asks, watched))
-            })
-            .build();
-        (routing.map(drop), serving.join().unwrap())
-    });
-    assert!(got.is_err());
-    let flags = [&seen.made, &seen.stopped, &seen.closed].map(|flag| flag.load(Ordering::Relaxed));
-    assert_eq!(flags, [true; 3]);
-    let served = served.unwrap_err().to_string();
-    assert!(served.contains("stopped first"), "{served}");
+    let lead = Lead {
+        dir: &broken.0,
+        experts: None,
+    };
+    fails_after_linking!(Qwen4, qwen4_settings(&[]), &made.0, lead);
+    // A folder of experts that GLM-5 doesn't read, refused once it has linked.
+    let glm5 = glm5_folder();
+    let lead = Lead {
+        dir: &glm5.0,
+        experts: Some(&glm5.0),
+    };
+    let settings = || {
+        let layers = Glm5::layers().change("store.slots=15").unwrap();
+        Glm5::settings(layers.change("store.gib=1").unwrap())
+            .unwrap()
+            .settings
+    };
+    let got = fails_after_linking!(Glm5, settings(), &glm5.0, lead);
+    assert!(got.contains("glm5 reads no folder of experts"), "{got}");
 }
 
 #[test]
@@ -557,7 +546,7 @@ fn ranks_whose_activations_differ_fail_before_descriptions() {
             .replace("\"dtype\": \"bfloat16\",", "");
         fs::write(&path, document).unwrap();
     };
-    let lead = qwen4_folder(|_| false);
+    let lead = qwen4_folder();
     unsaid(&lead);
     let helper = Made::new("f32-embedding");
     fs::copy(lead.0.join("config.json"), helper.0.join("config.json")).unwrap();
@@ -600,10 +589,10 @@ fn ranks_whose_activations_differ_fail_before_descriptions() {
 /// quantization its settings can't make is never made.
 #[test]
 fn a_routing_rank_holding_no_expert_quantizes_none_it_cant() {
-    let made = qwen4_folder(|_| false);
+    let made = qwen4_folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let want = qwen4_alone(&made.0, &tensors, qwen4_settings(&[]));
-    let lead = qwen4_folder(|name| name.contains(".experts."));
+    let lead = qwen4_folder_of("moe", |name| name.contains(".experts."));
     let none = Made::new("no-experts");
     fs::write(
         none.0.join("model.safetensors"),
@@ -620,7 +609,7 @@ fn a_routing_rank_holding_no_expert_quantizes_none_it_cant() {
 
 #[test]
 fn two_qwen4_ranks_guessing_ahead_are_one() {
-    let made = qwen4_folder(|_| false);
+    let made = qwen4_folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let want = qwen4_alone(&made.0, &tensors, qwen4_settings(&[]));
     let guessing = ["store.slots=16", "load.stay=false", "guesses.ahead=[4, 2]"];

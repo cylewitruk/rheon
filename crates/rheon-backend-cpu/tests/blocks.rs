@@ -430,3 +430,23 @@ fn blocks_of_inputs_and_weights_that_dont_nest_end_each_run_at_the_nearer() {
         assert!(inside(got[o], bounds), "{o}: {} in {bounds:?}", got[o]);
     }
 }
+
+/// Plain weights it can't read as floats are refused before a product reads them; FP8 blocks are read.
+#[test]
+fn reads_refuse_plain_weights_that_arent_floats() {
+    use rheon_core::{DType, DenseLayout, WeightArithmetic};
+    use rheon_layers_base::{Operation, Reads as _, Usage};
+    use rheon_quant_fp::BlockLayout;
+
+    let backend = rheon_backend_cpu::Backend::new();
+    let usage = Usage::new(Operation::Forward, DType::BF16, WeightArithmetic::Stored);
+    let plain = |dtype| BlockLayout::Dense(DenseLayout::Plain(dtype));
+    backend.reads(usage, &plain(DType::BF16)).unwrap();
+    assert!(backend.reads(usage, &plain(DType::U8)).is_err());
+    let fp8 = BlockLayout::Fp8 {
+        block: [128, 128],
+        offset: 0,
+        inputs: None,
+    };
+    backend.reads(usage, &fp8).unwrap();
+}

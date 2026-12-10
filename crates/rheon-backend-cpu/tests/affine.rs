@@ -1205,4 +1205,9 @@ fn reads_say_what_products_take() {
     assert!(backend.reads(usage(DType::F16, stored), &plain).is_err());
     let bytes = AffineLayout::Dense(DenseLayout::Plain(DType::U8));
     assert!(backend.reads(usage(DType::BF16, stored), &bytes).is_err());
+    assert!(
+        backend
+            .reads(usage(DType::BF16, stored), &quantized(DType::U8))
+            .is_err()
+    );
 }
