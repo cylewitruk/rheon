@@ -1,0 +1,1 @@
+Compare PostgreSQL and SQLite for a small web application with about a thousand users. When would you choose each?

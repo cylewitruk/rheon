@@ -1,0 +1,1 @@
+Explain the difference between Box<dyn Trait>, &dyn Trait and impl Trait in Rust, with a short example of when you would choose each one.

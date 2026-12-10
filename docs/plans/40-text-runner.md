@@ -366,6 +366,25 @@ family refuses `lead` and `helper`; the CPU refuses them for a routed family. `s
 `verify` for GLM-5, and for Qwen4 with `--experts`; a dense family has nothing to migrate. In CI, on Linux, the program itself
 runs a made-up dense folder.
 
+## Step 5, built
+
+**The sets,** in `bench/prompts`, as above:
+
+- **`reference`:** the two prompts' ids decode to one user's turn at Qwen4's defaults (reasoning effort `high`, no tools); that text
+  through Qwen4's format gives the kept ids, every one, so the text and the ids are one workload.
+- **`mixed`:** the 24 prompts' text is the user's turn of the conversations their GLM-5 ids were made from. Through GLM-5's format,
+  each gives those ids with the template's system turn (`Reasoning Effort: Max`, 7 ids after `[gMASK]<sop>`) that the ids made
+  outside the engine lack, and the format gives what transformers gives with the checkpoint's template. The kept ids stay plan
+  34's replay input; the text through the format is that workload with the system turn.
+- **What the pasted files are:** seven are the start of a file of the repository at one commit, named in the sets' README; one is a
+  state of a file that no commit holds. Every prompt was read for private details.
+- **The measuring skill** names the sets; `run-set.sh` runs a set through `rheon` as text or kept ids, and `same-ids.py` compares
+  two runs' `.tok` files.
+
+**Shown,** with the checkpoints' text files in the cache: the reference text gives its kept ids; the mixed text gives plan 34's ids
+but for the system turn, and GLM-5's format gives the checkpoint template's ids through transformers (`tests/prompts.rs`, the
+fixture from `tests/fixtures/prompts/generate.py`).
+
 ## Not in this plan
 
 - A dynamic adapter (`rheon-dyn`) and Python bindings: the program's `match` is the only runtime choice.

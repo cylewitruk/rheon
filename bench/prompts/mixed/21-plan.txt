@@ -1,0 +1,106 @@
+Summarise what was measured in this plan and which ideas worked, in a short table.
+
+File docs/plans/06-loading-experts.md
+
+# Loading experts
+
+Step 6 of the [roadmap](../roadmap.md). The model is larger than memory, so some experts are read from disk when they are needed. Meanwhile the GPU often waits.
+
+First a solid base is built. Then six ideas are tried on it, one at a time. The base also *runs a mask* that the user gives: hidden experts are never picked, read or kept.
+
+**Needs first:** the [plain engine](02-plain-engine.md), [two hosts](03-expert-parallel.md), and marks that show where time goes.
+
+## What counts
+
+For the first target, one expert is 14.2 MB. At 6 GB/s, that takes 2.4 ms in the ideal case. A token uses 8 experts in each of 42 layers.
+
+The goal isn't faster reading. It is **less waiting**: how long a token was held up because a load wasn't done.
+
+## The base
+
+### Reading
+
+| Part | Rule |
+| ---- | ---- |
+| **Where things are** | A checked list: for each *part* of each matrix (weights, scales and biases are stored apart), its file, place and length, and where it goes in the slot. Made from the file headers |
+| **How** | Straight from the file into the slot, not through the system's file cache. Reads come back short sometimes; the rest is read, and an early end is a failure |
+| **Who** | A few threads, one slot each, to begin with. Several threads on one slot only if that is faster |
+| **Pieces** | About 1 MB. Between pieces, a thread takes the most urgent one. The size is tried out |
+| **Counting** | Bytes asked for, and bytes the disk really read. Pages that happen to be in the file cache may still be used |
+
+**A new right for slots.** Today's writer copies bytes in, and promises that a write that doesn't fit changes nothing. A direct read can't promise that: a failed one leaves half of it behind. So there is a second, optional right: *the slot's memory is yours until you give it back*. It lends checked ranges that don't overlap.
+
+It is given back only when every thread that had a range has stopped, also after an error or a cancel. Only then is the load reported, once. Nothing reads a failed slot. Backends that must copy keep today's writer.
+
+**Built so far.** `OnDemand::with_workers` has threads that read, and a request returns at once. A load's parts are read by several of them, if they go to different bytes. A reader can read straight into the slot (`Reader::read_into`, `BufferWriter::write_with`). `with_all_ready` keeps the memory of all slots ready for the GPU.
+
+A *guess* (`Priority::Prefetch`) is read when nothing else is. One that is needed meanwhile waits behind what was needed before, no longer behind other guesses. It's left out if there is no room. The caller holds its lease until the layer has run. If it lets go before the read begins, nothing is read, and the room is free once no thread looks at it any more.
+
+| Measured with the first target's checkpoint | |
+| ---- | ---- |
+| One expert of 14.2 MB, by one thread, by eight | 3.8 to 4.1 ms, 2.3 to 2.5 ms, on two hosts' disks |
+| A prompt of 283 tokens on one host with 24 GiB of slots, whose memory isn't kept ready, and is | Over 418 s (in small chunks), and 32 s (in one). Without it, the system had compressed 25 GB of the slots |
+
+**Guesses, measured** on two hosts with the first target's checkpoint (32 and 33 GiB of slots, 64 tokens after a prompt of 283, one run each, the same answer every time). A guess is the next layer's own router, on what this layer's router saw.
+
+| Guessed, for the next layer and the one after | Per token | Reads on the lead per token |
+| ---- | ---- | ---- |
+| Nothing | 177 ms | 38 |
+| 8 experts | 170 ms | 56 |
+| 8, then 6 | 164 ms | 62 |
+| 12 | 179 ms | 76 |
+
+Of the experts that were guessed for the next layer, about 69% were right, among 8. But such a guess comes only about 1.5 ms before it's needed, and a read takes 2.5 ms. With 38 GiB on the lead, no guesses gave 163 to 167 ms, and 8 then 6 gave 152 to 153. The disks are busy for about 75 ms of a token, so better rules of what to keep may save more than better guesses.
+
+For prompts, the whole share of the next layer is read while this one runs: a prompt of 283 tokens took 13.9 s instead of 17.3.
+
+**Rows of a prompt count.** A request says how many rows of a step use each expert (`ExpertStore::request_for`), and the rules that count uses count rows as if they had come one after another, each with every expert's share. Before, a prompt chunk counted every expert that it used once, so what was loaded last stayed: the last layers, whole. The slow count then has many more uses in it than the fast one, so its weight matters more. Two hosts, 38 and 33 GiB, guesses as below, one run each:
+
+| Half after, and the slow count's weight | 64 tokens after a prompt of 1,973 | 128 tokens after 283 |
+| ---- | ---- | ---- |
+| 32 and 1,024 steps, 1, chunks as one step | 190 ms | about 150 ms, for 64 tokens |
+| 32 and 1,024, 1, rows | 177 to 179 | 150 |
+| 32 and 256, 0.1, rows | 175 | 145 |
+| 64 and 1,024, 0.05, rows | **171** | **144** |
+
+**Pieces.** `OnDemand::with_pieces(bytes)` reads parts in pieces of at most that size; between them, a thread takes the most urgent
+one, so a needed expert no longer waits behind a whole guessed tensor. The queue holds each load once, with where its next piece
+starts. Whole parts stay the default: the best size depends on the disk. Measured on two hosts with GLM-5.3-Flash, the GPU picking,
+128 tokens after a prompt of 283, the same text in every run, in turn and reversed:
+
+| Pieces | ms a token | The lead's waits for its own experts, a token |
+| ---- | ---- | ---- |
+| Whole tensors | 127.2, 125.3 | 60.8, 60.2 ms |
+| 2 MB | 121.3, 122.8 | 58.0, 59.5 |
+| 1 MB | 113.4, 117.2, 116.7, 113.3 | 54.6 to 56.6 |
+| **512 KB** | **113.8, 111.5** | **54.3, 55.0** |
+| 256 KB | 136.5, 133.6 | 72.7, 72.4 |
+| 1 MB on the helper only | 128.6, 120.0 | 70.2, 60.6 |
+
+**Reading from disk** (`rheon-experts-ssd`). `Disks` finds each expert's tensors once, from the shards' headers alone
+(`rheon_weights_safetensors::Places`), and checks them against the catalog; an expert with only some of them is refused. It reads
+straight into slots, past the system's cache on macOS, in whatever pieces the store asks for. It can read from copies of the files on
+other disks, whose headers must be the same: each read goes to the copy with the fewest reads under way, the first on a tie. On the
+helper's host, the internal disk alone read 8.4 GB/s, and with a copy on an external one 11.8 GB/s (7.2 and 4.6), with 12 threads.
+On two hosts, with pieces of 512 KB, the helper reading from one disk against two, in turn and reversed, the same text in every run:
+115.5 and 116.0 ms a token on one, 109.6 and 111.8 on two. The lead waited 49.6 to 49.8 ms a token for the helper's answers instead of
+58.5 to 59.0; it read 84 GB from the internal disk and 50 from the external one.
+
+**Open: the reader in whole runs.** Against the trial's own reader before it, on one disk, `Disks` was slower in all eight pairs of
+runs over three sessions, by 0.7 to 6.7 ms a token (about 2 in the middle), with both hosts freshly restarted and the helper's file
+cache flushed before each run. Alone, the two read at the same speed: 12 threads in pieces of 512 KB, 6.2 to 6.3 GB/s and about
+900 us a read each. The runs did the same work: the same experts owned, requests answered and experts read. No cause is known. Runs
+later that day were also 4 to 6 ms slower than earlier ones with either reader.
+
+Not built: room that guesses may not take.
+
+### Requests
+
+| Rule | Detail |
+| ---- | ---- |
+| **One step to reserve** | Find it, join a load, or start one, under one lock. Reading happens outside it |
+| **Same order back** | Also if an expert is asked for twice |
+| **Returns at once** | The GPU's work is submitted once its loads have succeeded |
+| **Needed first** | A needed expert that is already being read as a guess moves to the front, with the pieces that are left |
+| **Joined loads stay** | If one who waits gives up, the load goes on for the others |
+| **Room for what is needed** |

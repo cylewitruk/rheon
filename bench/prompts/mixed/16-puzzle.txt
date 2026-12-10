@@ -1,0 +1,1 @@
+Three boxes are labelled "apples", "oranges" and "apples and oranges", and every label is wrong. You may take one fruit from one box without looking inside. How do you relabel all three boxes correctly? Explain the reasoning.

@@ -1,0 +1,223 @@
+Explain what this Rust module does, how its thread works, and what could go wrong.
+
+File crates/rheon-predict/src/lib.rs
+
+//! Guesses of what a model will ask for next.
+//!
+//! [`Lookahead`] guesses later layers' experts with their own routers, on the rows an earlier layer's router saw, and asks a store
+//! for them as guesses, held until their layer asks for its own. See plan 7.
+
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+};
+
+use half::{bf16, f16};
+use rheon_core::{
+    Backend, Completion as _, DType, Error, ExpertKey, ExpertStore, Guesses, Lease, Priority,
+    Result, Routing,
+};
+
+/// How many layers ahead guesses are measured: [`Far::measure`].
+pub const MEASURED: usize = 4;
+
+/// The most rows of a step that is measured: a decoded token and its check.
+const DECODED: usize = 2;
+
+/// A layer's router, as a sigmoid of each expert's product with a row, plus its bias.
+#[derive(Clone, Debug)]
+pub struct Gate {
+    /// A row of `width` per expert.
+    weight: Vec<f32>,
+    bias: Vec<f32>,
+    width: usize,
+}
+
+impl Gate {
+    /// A router of `bias.len()` experts, each with a row of `weight`.
+    pub fn new(weight: Vec<f32>, bias: Vec<f32>) -> Result<Self> {
+        let width = weight.len() / bias.len().max(1);
+        if bias.is_empty() || width == 0 || width * bias.len() != weight.len() {
+            return Err(Error::Shape(format!(
+                "a router of {} weights for {} experts",
+                weight.len(),
+                bias.len()
+            )));
+        }
+        Ok(Self {
+            weight,
+            bias,
+            width,
+        })
+    }
+
+    /// How many experts it ranks.
+    pub fn experts(&self) -> usize {
+        self.bias.len()
+    }
+
+    /// The experts that `row` ranks first, best first: at most `count`. None for a row of another width.
+    pub fn best(&self, row: &[f32], count: usize) -> Vec<u16> {
+        if row.len() != self.width {
+            return Vec::new();
+        }
+        let rows = self.weight.chunks_exact(self.width).zip(&self.bias);
+        let scores = rows.map(|(weights, bias)| {
+            // In parts that the compiler can add side by side.
+            let mut sums = [0.0_f32; 16];
+            let (whole, rest) = weights.as_chunks::<16>();
+            let (rows, tail) = row.as_chunks::<16>();
+            for (a, b) in whole.iter().zip(rows) {
+                for i in 0..16 {
+                    sums[i] += a[i] * b[i];
+                }
+            }
+            let tail: f32 = rest.iter().zip(tail).map(|(a, b)| a * b).sum();
+            let logit = sums.iter().sum::<f32>() + tail;
+            1.0 / (1.0 + (-logit).exp()) + bias
+        });
+        let mut ranked: Vec<(f32, u16)> = scores.zip(0..=u16::MAX).collect();
+        let count = count.min(ranked.len());
+        if count < ranked.len() {
+            ranked.select_nth_unstable_by(count, |a, b| b.0.total_cmp(&a.0));
+        }
+        let best = &mut ranked[..count];
+        best.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        best.iter().map(|&(_, id)| id).collect()
+    }
+}
+
+/// What to guess: for each later layer, how many experts (the next layer's first), and from which rows.
+#[derive(Clone, Debug)]
+pub struct Far {
+    /// Experts guessed for the next layers, in order: for a step, or for each of its rows if `per_row`.
+    pub counts: Vec<usize>,
+    /// Whether each row of a step guessed from gets the counts, rather than all of them together.
+    pub per_row: bool,
+    /// Whether every row of a step is guessed from, in turns, or only the first.
+    pub every_row: bool,
+    /// Rows from which a step asks for all of the next layer's experts instead: a prompt's.
+    pub many: usize,
+    /// Whether a guess that comes once its layer has asked for its own is held anyway, as the trial does, until the next layer asks;
+    /// else it is let go at once.
+    pub keep_late: bool,
+    /// If set, how many experts a row picks: in decoded steps, each row's that many best of all experts, from 1 to [`MEASURED`]
+    /// layers ahead, are measured against what the same row of that layer picks ([`Lookahead::accuracy`]), apart from what is
+    /// guessed. On the rank that routes; steps of at least `many` rows aren't measured.
+    pub measure: Option<usize>,
+}
+
+/// How many experts to guess of `experts`: `count`, for each of `rows` if `per_row`.
+fn budget(count: usize, (rows, per_row): (usize, bool), experts: usize) -> usize {
+    let all = if per_row {
+        count.saturating_mul(rows)
+    } else {
+        count
+    };
+    all.min(experts)
+}
+
+/// Up to `count` of `lists`' items without repeats: each list's first, then each one's second, and so on.
+fn in_turns(lists: &[Vec<u16>], count: usize) -> Vec<u16> {
+    let mut ids = Vec::with_capacity(count);
+    let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
+    for rank in 0..longest {
+        for id in lists.iter().filter_map(|list| list.get(rank)) {
+            if ids.len() < count && !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+    }
+    ids
+}
+
+/// The rows a layer's router saw, as they were, in which step: converted on the guesser's thread. The first `guessed` are guessed
+/// from; all of them are measured, if `measured`.
+struct Saw {
+    layer: u16,
+    step: u64,
+    guessed: usize,
+    measured: bool,
+    x: Vec<u8>,
+    dtype: DType,
+    rows: usize,
+}
+
+/// What the guesser's thread hears, in order: so a layer's picks come after every guess of it, and a reading of the measures after
+/// everything before it.
+enum Heard {
+    Saw(Saw),
+    /// The experts each row of a layer picked in a step.
+    Picked {
+        layer: u16,
+        step: u64,
+        rows: Vec<Vec<u16>>,
+    },
+    /// Where to send what was measured.
+    Read(mpsc::Sender<Accuracy>),
+}
+
+/// For each layer, and each distance from 1 to [`MEASURED`] layers ahead: of each row's picks, those that were among that row's
+/// measured best, and all of them; then the same over the step, without repeats.
+pub type Accuracy = BTreeMap<u16, [[u64; 4]; MEASURED]>;
+
+/// What guesses pin until their layers ask for their own, and how they went.
+struct Held<B: Backend> {
+    pinned: Mutex<Pinned<B>>,
+    /// Guessed, those that weren't loaded yet when asked for.
+    counts: [AtomicU64; 2],
+}
+
+/// Guesses' leases by layer, and where the steps are: a layer that asks for no later one than the last begins a step.
+struct Pinned<B: Backend> {
+    leases: BTreeMap<u16, Vec<Lease<B>>>,
+    step: u64,
+    asked: Option<u16>,
+    /// Let go of for what needs their room: no guesses until the next layer asks.
+    paused: bool,
+}
+
+impl<B: Backend> Pinned<B> {
+    /// The step that `layer` asks in, if it asks next.
+    fn step_of(&self, layer: u16) -> u64 {
+        self.step + u64::from(self.asked.is_some_and(|asked| layer <= asked))
+    }
+}
+
+/// Guesses later layers' experts of a rank, on a thread of its own, and asks its store for them.
+pub struct Lookahead<B: Backend, S> {
+    saw: Mutex<mpsc::Sender<Heard>>,
+    held: Arc<Held<B>>,
+    store: Arc<S>,
+    far: Far,
+    /// Each layer that can be guessed, and the experts of it that this rank runs, by ascending number.
+    own: Arc<BTreeMap<u16, Vec<u16>>>,
+}
+
+impl<B, S> Lookahead<B, S>
+where
+    B: Backend,
+    S: ExpertStore<B> + Send + Sync + 'static,
+{
+    /// Guesses for `store` with `gates`, the routers of the layers that can be guessed, of the experts that `owns` says this rank runs.
+    pub fn new(
+        store: Arc<S>,
+        gates: BTreeMap<u16, Gate>,
+        far: Far,
+        owns: impl Fn(ExpertKey) -> bool,
+    ) -> Result<Self> {
+        let own: BTreeMap<u16, Vec<u16>> = (gates.iter())
+            .map(|(&layer, gate)| {
+                let experts = (0..gate.bias.len()).map(|expert| {
+                    u16::try_from(expert).map_err(|_| Error::Shape("too many experts".into()))
+                });
+                let experts = experts.collect::<Result<Vec<_>>>()?;
+                let mine = experts
+                    .into_iter

@@ -56,6 +56,19 @@ capabilities off is the baseline for an ablation ladder (all on, then one off at
 - When a result surprises, add a control that isolates one cause before explaining it.
 - One prompt is an anecdote: say so, and use a prompt set of several lengths and kinds for claims.
 
+## Prompt sets
+
+Name prompts by set and name, from [`bench/prompts`](../../../bench/prompts/README.md): `reference` (Qwen4's short and long prompts,
+the decode and prompt workloads of its measurements) and `mixed` (24 prompts of other kinds, 26 to 2,277 ids). A prompt is its text;
+a `NN-name.FAMILY.tok` beside it holds the ids earlier measurements read, the replay input that keeps a run comparable with them.
+
+- [`scripts/run-set.sh`](scripts/run-set.sh) `SET OUT [--ids FAMILY] -- ARGS…` runs each prompt through `rheon run ARGS…`, as text or
+  as its kept ids, into a new run folder: each reply's ids (`NN-name.tok`) and report (`NN-name.json`), and its content, calls and
+  reasoning in folders of their own.
+- [`scripts/same-ids.py`](scripts/same-ids.py) `A B --set SET` (run with `python3 -I`) compares two run folders' `.tok` files, each
+  prompt of the set in both (or `A B`, two files): the same ids, or where they part. Arms that owe the same tokens are checked with
+  it before their times are compared.
+
 ## Results
 
 One folder per comparison session, never changed afterwards. The driver in `crates/rheon-bench` writes this layout for the programs

@@ -1,0 +1,1 @@
+Write a Python function that merges overlapping intervals in a list of (start, end) tuples. Include type hints, a docstring, and three test cases using pytest.

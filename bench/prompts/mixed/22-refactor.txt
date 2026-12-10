@@ -1,0 +1,261 @@
+Suggest how to simplify this Rust module without changing its behaviour.
+
+File crates/rheon-settings/src/lib.rs
+
+//! Settings in layers, read strictly.
+//!
+//! A later layer wins. Tables are merged, other values replaced. No value is converted, so 2.7 isn't a count, and what no struct
+//! read is listed. A date in TOML is text.
+
+#![forbid(unsafe_code)]
+
+use std::{
+    error, fmt,
+    path::{Path, PathBuf},
+    result,
+};
+
+use config::{Config, ConfigError, File, FileFormat, Map, Source, ValueKind};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+/// What went wrong, for a reader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error(String);
+
+/// A result of this crate.
+pub type Result<T, E = Error> = result::Result<T, E>;
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl error::Error for Error {}
+
+impl From<ConfigError> for Error {
+    fn from(error: ConfigError) -> Self {
+        Self(error.to_string())
+    }
+}
+
+/// Settings that were read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Read<T> {
+    /// The settings.
+    pub settings: T,
+    /// Paths of those that nobody read.
+    pub unread: Vec<String>,
+}
+
+/// Layers of settings, the first one first.
+#[derive(Clone, Debug, Default)]
+pub struct Layers(Vec<Layer>);
+
+impl Layers {
+    /// No layers.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a file, JSON or TOML by its extension.
+    #[must_use]
+    pub fn file(self, file: &Path) -> Self {
+        self.with(Layer::File(file.into()))
+    }
+
+    /// Adds settings written in TOML, as a file of them would be: for settings built into a program.
+    #[must_use]
+    pub fn toml(self, text: &'static str) -> Self {
+        self.with(Layer::Toml(text))
+    }
+
+    /// Adds one setting, by its path: `run.blocks`, `case[0].name`.
+    pub fn set(self, path: &str, value: Value) -> Result<Self> {
+        let value = plain(value)?;
+        // Added as a layer, a path that isn't one would become a name.
+        drop(Config::builder().set_override(path, value.clone())?);
+        Ok(self.with(Layer::One(One(path.into(), value))))
+    }
+
+    /// Adds one setting, as `path=value`, where a value is JSON, or else text.
+    pub fn change(self, change: &str) -> Result<Self> {
+        let (path, value) = change
+            .split_once('=')
+            .ok_or_else(|| Error(format!("{change:?} isn't path=value")))?;
+        self.set(path, json_or_text(value))
+    }
+
+    /// Adds every setting among `variables` whose name starts with `prefix`, as [`Self::change`] would. The rest of a name is
+    /// its path in lower case, with `__` between its steps.
+    pub fn environment<V>(self, prefix: &str, variables: V) -> Result<Self>
+    where
+        V: IntoIterator<Item = (String, String)>,
+    {
+        variables
+            .into_iter()
+            .try_fold(self, |layers, (name, value)| {
+                match name.strip_prefix(prefix) {
+                    Some(rest) => layers.set(
+                        &rest.to_lowercase().replace("__", "."),
+                        json_or_text(&value),
+                    ),
+                    None => Ok(layers),
+                }
+            })
+    }
+
+    /// Reads all layers.
+    pub fn read<T: DeserializeOwned>(self) -> Result<Read<T>> {
+        let mut all = config::Value::from(Map::<String, config::Value>::new());
+        for layer in self.0 {
+            match layer {
+                Layer::File(file) => {
+                    merge(
+                        &mut all,
+                        read(&File::from(file.as_path()), &file.display())?,
+                    );
+                }
+                Layer::Toml(text) => merge(
+                    &mut all,
+                    read(
+                        &File::from_str(text, FileFormat::Toml),
+                        &"settings built in",
+                    )?,
+                ),
+                Layer::One(one) => one.collect_to(&mut all)?,
+            }
+        }
+        strictly(&all.try_deserialize()?)
+    }
+
+    fn with(mut self, layer: Layer) -> Self {
+        self.0.push(layer);
+        self
+    }
+}
+
+/// Reads `value` without converting anything.
+pub fn strictly<T: DeserializeOwned>(value: &Value) -> Result<Read<T>> {
+    let mut unread = Vec::new();
+    let mut note = |path: serde_ignored::Path<'_>| unread.push(path.to_string());
+    let mut track = serde_path_to_error::Track::new();
+    let layered = serde_path_to_error::Deserializer::new(value, &mut track);
+    let settings: result::Result<T, _> = serde_ignored::deserialize(layered, &mut note);
+    match settings {
+        Ok(settings) => Ok(Read { settings, unread }),
+        Err(error) => Err(Error(format!("setting {}: {error}", track.path()))),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Layer {
+    /// A file. Its names are names, also where they look like paths.
+    File(PathBuf),
+    /// The same, as text.
+    Toml(&'static str),
+    One(One),
+}
+
+fn read(source: &impl Source, name: &dyn fmt::Display) -> Result<config::Value> {
+    let table = config::Value::from(source.collect()?);
+    check_numbers(&table, &mut Vec::new()).map_err(|e| Error(format!("{name}: {e}")))?;
+    Ok(table)
+}
+
+fn merge(under: &mut config::Value, over: config::Value) {
+    match (&mut under.kind, over.kind) {
+        (ValueKind::Table(under), ValueKind::Table(over)) => {
+            for (name, over) in over {
+                match under.get_mut(&name) {
+                    Some(under) => merge(under, over),
+                    None => drop(under.insert(name, over)),
+                }
+            }
+        }
+        (under, over) => *under = over,
+    }
+}
+
+/// Fails on a number that JSON doesn't have, which would become nothing.
+fn check_numbers<'a>(value: &'a config::Value, path: &mut Vec<&'a str>) -> Result<()> {
+    match &value.kind {
+        ValueKind::Float(v) if !v.is_finite() => {
+            Err(Error(format!("setting {} is {v}", path.join("."))))
+        }
+        ValueKind::Table(table) => table.iter().try_for_each(|(name, value)| {
+            path.push(name);
+            check_numbers(value, path)?;
+            path.pop();
+            Ok(())
+        }),
+        ValueKind::Array(values) => values.iter().try_for_each(|v| check_numbers(v, path)),
+        _ => Ok(()),
+    }
+}
+
+/// A setting, by its path.
+#[derive(Clone, Debug)]
+struct One(String, config::Value);
+
+impl Source for One {
+    fn clone_into_box(&self) -> Box<dyn Source + Send + Sync> {
+        Box::new(self.clone())
+    }
+
+    fn collect(&self) -> Result<Map<String, config::Value>, ConfigError> {
+        Ok(Map::from_iter([(self.0.clone(), self.1.clone())]))
+    }
+}
+
+fn json_or_text(value: &str) -> Value {
+    serde_json::from_str(value).unwrap_or_else(|_| Value::from(value))
+}
+
+/// `value` as `config` has it.
+fn plain(value: Value) -> Result<config::Value> {
+    let kind = match value {
+        Value::Null => ValueKind::Nil,
+        Value::Bool(v) => v.into(),
+        Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+            (Some(v), ..) => v.into(),
+            (_, Some(v), _) => v.into(),
+            (.., Some(v)) => v.into(),
+            _ => return Err(Error(format!("{n} is too large"))),
+        },
+        Value::String(v) => v.into(),
+        Value::Array(v) => ValueKind::Array(v.into_iter().map(plain).collect::<Result<_>>()?),
+        Value::Object(v) => ValueKind::Table(
+            v.into_iter()
+                .map(|(k, v)| Ok((k, plain(v)?)))
+                .collect::<Result<_>>()?,
+        ),
+    };
+    Ok(kind.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, fs};
+
+    use serde::Deserialize;
+    use serde_json::json;
+
+    use super::*;
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Settings {
+        count: usize,
+        #[serde(default)]
+        share: f64,
+        #[serde(default)]
+        large: u64,
+        #[serde(default)]
+        inner: BTreeMap<String, Option<u32>>,
+        #[serde(default)]
+        list: Vec<Item>,
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Item {

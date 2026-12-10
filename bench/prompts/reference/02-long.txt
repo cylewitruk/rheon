@@ -1,0 +1,94 @@
+Summarize the following design document in five bullet points.
+
+# rheon: design and plan
+
+Status: draft, revised 2026-12-02: rheon is a hardware- and model-agnostic engine of composable capabilities,
+made to be fast, with models that fit in memory and with models that don't. What is right is decided by each model's
+public reference code ([Numbers and speed](plans/00-numbers-and-speed.md), which this document follows where the two differ). Phase 0 (workspace scaffold) is
+implemented. Phase 2 is under way. **[Status](status.md) is the list of what is done, in progress and dropped.** Where this document and a newer
+plan differ, the plan holds.
+
+## Goals
+
+- **Fast** inference of language models, on one host and across several: those that are fully in memory, and those that
+  aren't, for which storage, CPU, accelerator and network are kept busy at the same time rather than taking turns. What a
+  model doesn't need (streaming, a network) costs it nothing. Apple silicon first.
+- **Composable capabilities.** Every feature, strategy and optimization (expert streaming, a cache policy,
+  expert parallelism, batching, speculative decoding, …) is its own crate, assembled through a typestate builder
+  (the libp2p model). A build compiles only what it uses, and the compiler rejects combinations that can't work
+  ([Capabilities and composition](#capabilities-and-composition)).
+- **Agnostic.** No assumption about the number of hosts, their memory, storage or links, or the model. Hardware is
+  described as data; architectures are crates. Models of any family are the goal, and [Model families](families.md) says what they need.
+- **Full static dispatch.** The engine is monomorphized from the builder down to the kernel launch. Dynamic
+  dispatch is an opt-in adapter crate, added later (see [Dispatch boundaries](#dispatch-boundaries)).
+- **Right, and the same every time.** Close to the model's public reference code, within published limits. On qualified
+  paths, how a prompt is cut, who shares a step and which host computes a part changes no byte ([Numbers](#numbers)).
+- Memory safety: `unsafe` lives only in FFI and backend crates, each block with its invariant written down. The
+  one exception is mapping a weights file, an `unsafe fn` whose caller promises the file won't change; reading
+  the file instead is safe.
+  `rheon-core`, `rheon-plan` and the facade currently `#![forbid(unsafe_code)]`; that is a default, to be lifted
+  if a measured optimization needs it.
+
+## Non-goals (for now)
+
+- Automatic differentiation. Training comes later ([Pruning and training](#pruning-and-training)).
+- A general graph compiler. The plan IR stays coarse (blocks, not ops).
+- Backends other than CPU and Metal before Phase 6.
+- Compatibility with the reference prototype's wire protocols, file formats, checkpoints or code structure.
+  rheon has its own; the two meet only at inputs and outputs.
+
+## Reference prototype
+
+A Python + MLX prototype is where features, strategies and optimizations were tried first. It is experimental
+and no longer developed, but stays available, so rheon runs comparisons against it whenever it needs them. rheon
+takes from it:
+
+- **which capabilities are worth building**, from measured effects;
+- **Replay outputs**: a recorded run that the *Replay* profile reproduces byte for byte. It is a test tool and a known
+  baseline, and not what decides what is right ([Numbers](#numbers));
+- **performance baselines**: the same capability set on the same hardware and workload.
+
+rheon reimplements each capability from its idea, not by porting the prototype's
+structure, and keeps one only if its effect is measured in rheon. Training is the exception,
+as the prototype has none: it is checked against numerical gradients instead.
+
+### Capabilities proven there
+
+Numbers are the prototype's, measured on the first target hardware (below). They rank work and set baselines;
+they don't shape rheon's interfaces.
+
+| Capability | Evidence from the prototype | rheon crate |
+| ---- | ---- | ---- |
+| SSD expert streaming: slot pool, pinned leases, demand and prefetch reads | Runs a model whose routed experts (≈159.5 GiB) exceed both hosts' memory; ~6 GB/s of reads per host | `experts`, `experts-ssd` |
+| Several storage devices per host, reads routed to the least-loaded | A mirror on a second SSD with least-in-flight routing | `experts-ssd` |
+| Cache policies | Phase LFU (used in the measured runs) and Least-Stale (implemented) | `cache-policy` |
+| Prefetch from router lookahead, including hints from another rank | Hints sent by the routing rank, together with two other serving-side cuts: +5% (one sequence) and +16% (four) decode. On one long-context trace with a pruning mask and timely reads, perfect next-layer prediction could save at most ~17% of decode, so prediction is pluggable, not foundational | `predict` |
+| Expert subsets (pruning masks applied at load and routing) | A mask keeping 144 of 288 experts per layer: 9.79 tok/s decode against 6.04 unmasked (eight sequences) | `experts` |
+| Expert parallelism with weighted ownership | Ownership as data; a synthetic resident-model test shows outputs equal single-rank. Its full-model runs always use two ranks | `parallel-expert` |
+| Lockstep batched decode | Eight sequences: 6.04 tok/s decode unmasked, against a profiled 312 ms/token for one; every sequence equal to its solo run | `sched-batch` |
+| Two-batch pipelining | Opt-in; slower so far (3.77 against 4.46 tok/s batched with four sequences) | `sched-batch` (later) |
+| Attention data-parallel by sequence, one merged expert call per layer | −5.4%, −6%, −8.4% and −18% span at 8, 10, 12 and 16 sequences (masked; the larger runs also change ownership); unmerged calls were slower. At 16 sequences, data parallelism kept a larger expert pool on the routing host, which otherwise had to shrink to fit | `parallel-data` |
+| MTP speculative decoding, verification with rollback | Within one sequence, a two-token verify step costs ~1.65× a serial step for ~1.8 accepted tokens; MTP inside batches is not built yet | `spec-mtp` |
+| Durable checkpoints, resume and forks | Restore then continue matches uninterrupted decode bitwise; children forked from a compatible shared-prefix checkpoint reuse its prefill | `checkpoint` |
+| Chunk-overlapped prefill: the next chunk's attention runs while experts for the current chunk are computed elsewhere | −12.7% prefill on a long-context benchmark prompt, exact. The prototype's prefill computes every routed expert on every host and discards what it doesn't own (ownership only splits the SSD loads), so its prefill numbers don't reflect expert-parallel prefill | `sched-*` (prefill) |
+| Fewer host syncs per layer (deferred attention syncs) | Opt-in and exact; its effect is unmeasured (the only test exercised an attention path the runs didn't use) | `backend-metal`, lanes |
+| Replies received straight into the destination buffer | ~3% decode and prefill, measured together with vectorized reply handling | `transport-jaccl` |
+| Native, in-place expert-pool bookkeeping | Updating the slot list in place instead of copying it per call: −2.5% decode, exact (one host only) | `experts` |
+| Memory budgets | Sizes pools and caches to a budget; counts and reports use, swap and pressure, without refusing | `resources` |
+| Critical-path decode profiler | Per-rank attribution of compute, reads and waits | `observe` |
+
+Where time goes there, for ranking. A single-sequence decode token in a long-context benchmark takes ~210 ms,
+~4.95 ms per MoE layer. The parts below are averages over layers and don't add up to that total (they leave ~0.9
+ms per layer unattributed): attention, dense work and routing on the routing rank (serial; ~1.9 ms on average, but
+varying several-fold by layer type, from ~1.3 ms for most layers to ~4.9 ms for one); then two branches in
+parallel, ~2.0 ms each on average; then ~0.15 ms of restore and combine. The local branch is the routing rank's
+own expert call (~1.05 ms of host pool work, of which ~0.4 ms remains even when every expert hits, then ~0.9 ms
+elapsed from the host's answer to the outputs). The peer branch is a 0.21 ms submit, the peer's expert call (~1.54
+ms, the same pattern) and ~0.18 ms to receive and post. What is left unexplained after subtracting those is small;
+it is a residual, not a measured network round trip. A ~1 ms stall on the routing rank and a ~0.5 ms start delay
+on the peer are real, with causes unresolved. So the expert call is the cost: ~2 ms per layer on each host for
+~0.15 ms of weight traffic, in host bookkeeping, the host–GPU handshake and small kernels. Token time tracks the
+routing rank's expert-cache misses closely (correlation 0.86), although 84% of its expert calls miss nothing. The
+slower branch changes from layer to layer, so shortening either branch alone gives about half the gain of
+shortening both: an estimated 20% faster expert call saves ~8–9.5 ms per token on one host alone and ~20 ms on
+both. Moving the local pool's bookkeeping to in-place updates, on the routing
