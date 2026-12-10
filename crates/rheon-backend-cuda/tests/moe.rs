@@ -57,8 +57,10 @@ fn params(dtype: DType) -> SwigluParams {
 
 /// The layout of an expert whose matrices are stored as `weights`.
 fn layout(params: &SwigluParams, weights: DType) -> RecordLayout<DenseLayout> {
-    RecordLayout::new(swiglu_shapes(params).map(|[rows, cols]| (rows, cols, DenseLayout(weights))))
-        .unwrap()
+    RecordLayout::new(
+        swiglu_shapes(params).map(|[rows, cols]| (rows, cols, DenseLayout::Plain(weights))),
+    )
+    .unwrap()
 }
 
 fn upload<B: Backend>(backend: &B, dtype: DType, values: &[f32]) -> B::Buffer {
@@ -376,7 +378,7 @@ fn unequal<B: Families>(
 ) -> Vec<u8> {
     let layouts: Vec<_> = shapes
         .iter()
-        .map(|&[r, c]| RecordLayout::new([(r, c, DenseLayout(DType::F32))]).unwrap())
+        .map(|&[r, c]| RecordLayout::new([(r, c, DenseLayout::Plain(DType::F32))]).unwrap())
         .collect();
     let mut reader = MemoryReader::new();
     for (layer, (layout, [r, c])) in layouts.iter().zip(shapes).enumerate() {

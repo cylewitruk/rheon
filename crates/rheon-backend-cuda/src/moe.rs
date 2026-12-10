@@ -195,6 +195,7 @@ impl<Q: QuantFormat<Layout: Stored>> ExpertSteps<Q> for Backend {
             .map(|s| {
                 let (weight, kind) = match s.matrix.values() {
                     Values::Dense { weight, kind } => (weight, kind),
+                    Values::Escaped(_) => return Err(Error::Unsupported("an escaped vector")),
                     #[cfg(feature = "quant-mlx")]
                     Values::Affine(_) => return Err(Error::Unsupported("a quantized vector")),
                 };

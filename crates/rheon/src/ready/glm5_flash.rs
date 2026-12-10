@@ -461,7 +461,7 @@ pub fn helper<T: TensorSource>(
         catalog: &*host.catalog,
         names: &names,
         tensors: folder.tensors,
-        agree: |theirs: &[u8]| metal::check(theirs, &read, &shared),
+        agree: |theirs: &[u8]| metal::check(theirs, &read, &shared, &[]),
         ready,
     };
     let guesses =

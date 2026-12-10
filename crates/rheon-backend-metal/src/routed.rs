@@ -18,7 +18,7 @@ use crate::{
     Backend, Batch, Buffer,
     access::Use,
     affine::{self, Picks, Places},
-    base::{self, Scalar, Size, Stored, constant, view},
+    base::{self, DensePlaces, Scalar, Size, Stored, constant, view},
     dispatch::{Arguments, Found},
     ffn,
     kernels::{Family, Kernel},
@@ -33,7 +33,34 @@ pub struct Table {
     /// Each one's buffer.
     experts: Vec<Option<BufferId>>,
     /// Gates, ups and downs, if the GPU can look them up.
-    places: Option<[Places; 3]>,
+    places: Option<Projections>,
+}
+
+/// Where a layer's experts' gates, ups and downs are, by their kind.
+#[derive(Debug)]
+enum Projections {
+    /// Quantized.
+    Affine([Places; 3]),
+    /// Dense, plain or escaped.
+    Dense([DensePlaces; 3]),
+}
+
+impl Projections {
+    /// Projection `at`'s table, its experts and each one's words.
+    fn table(&self, at: usize) -> (&View, usize, usize) {
+        match self {
+            Self::Affine(places) => places[at].table(),
+            Self::Dense(places) => places[at].table(),
+        }
+    }
+
+    /// Whether routed products take projection `at`'s weights with `arithmetic`. Dense weights give the same product with each.
+    fn takes(&self, at: usize, arithmetic: WeightArithmetic) -> bool {
+        match self {
+            Self::Affine(places) => places[at].takes(arithmetic),
+            Self::Dense(_) => true,
+        }
+    }
 }
 
 /// A table with its experts' leases.
@@ -85,16 +112,22 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
             Err(Error::Unsupported(_)) => Vec::new(),
             matrices => matrices?,
         };
-        let places = [0, 1, 2].map(|at| {
-            let of = matrices
-                .iter()
-                .map(|matrices| matrices.as_ref().map(|all| &all[at]));
-            Places::new(self, params.dtype, &of.collect::<Vec<_>>())
-        });
-        let [gate, up, down] = places;
-        let places = match (gate?, up?, down?) {
-            (Some(gate), Some(up), Some(down)) => Some([gate, up, down]),
-            _ => None,
+        let of = |at: usize| -> Vec<_> {
+            (matrices.iter())
+                .map(|matrices| matrices.as_ref().map(|all| &all[at]))
+                .collect()
+        };
+        let [gate, up, down] = [0, 1, 2].map(|at| Places::new(self, params.dtype, &of(at)));
+        let places = if let (Some(gate), Some(up), Some(down)) = (gate?, up?, down?) {
+            Some(Projections::Affine([gate, up, down]))
+        } else {
+            let [gate, up, down] =
+                [0, 1, 2].map(|at| DensePlaces::new(self, params.dtype, &of(at)));
+            if let (Some(gate), Some(up), Some(down)) = (gate?, up?, down?) {
+                Some(Projections::Dense([gate, up, down]))
+            } else {
+                None
+            }
         };
         let table = Table {
             params: *params,
@@ -115,7 +148,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
     fn takes(&self, list: &List, arithmetic: &RecordArithmetic) -> bool {
         let places = list.table.places.as_ref();
         let plain = list.table.params.arithmetic.check_default().is_ok();
-        plain && places.is_some_and(|places| (0..3).all(|at| places[at].takes(arithmetic.at(at))))
+        plain && places.is_some_and(|places| (0..3).all(|at| places.takes(at, arithmetic.at(at))))
     }
 
     fn moe_routed(
@@ -143,7 +176,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeRouted<Swiglu, Q> for Backend {
         let (sources, weights) = (table(0, total), table(total, total));
         let starts = table(2 * total, rows + 1);
         batch.atomically(|batch| {
-            let (table, count, stride) = call.places[0].table();
+            let (table, count, stride) = call.places.table(0);
             let order = Arguments::in_order(
                 [
                     (call.picks.route.clone(), Use::Read),
@@ -253,7 +286,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeEarly<Swiglu, Q> for Backend {
 /// The picks of a route on the device.
 struct Call<'a> {
     params: &'a SwigluParams,
-    places: &'a [Places; 3],
+    places: &'a Projections,
     arithmetic: [WeightArithmetic; 3],
     found: &'a Arc<Found>,
     picks: Picks,
@@ -307,7 +340,13 @@ impl<'a> Call<'a> {
     /// Records each pick's output, unweighted, from the rows of `x`. That of one that isn't listed is zeros. Matrices read decoded
     /// are decoded first, together.
     fn record(&self, backend: &Backend, batch: &mut Batch, x: View, outputs: View) -> Result<()> {
-        let matrices = [0, 1, 2].map(|at| (&self.places[at], self.arithmetic[at]));
+        let places = match self.places {
+            Projections::Affine(places) => places,
+            Projections::Dense(places) => {
+                return self.record_dense(backend, batch, places, x, outputs);
+            }
+        };
+        let matrices = [0, 1, 2].map(|at| (&places[at], self.arithmetic[at]));
         // SAFETY: the route holds its picks, and the list its experts.
         let decoded = unsafe {
             affine::decode_routed(
@@ -320,7 +359,7 @@ impl<'a> Call<'a> {
             )
         }?;
         let product = |batch: &mut Batch, at: usize, own, views| {
-            let (places, arithmetic) = (&self.places[at], self.arithmetic[at]);
+            let (places, arithmetic) = (&places[at], self.arithmetic[at]);
             let [outputs, inputs] = places.shape();
             let size = Size {
                 rows: self.total,
@@ -338,6 +377,52 @@ impl<'a> Call<'a> {
                     arithmetic,
                     found,
                     picks,
+                    own,
+                    views,
+                    size,
+                )
+            }
+        };
+        let [gate, up, act] = self.scratch.clone();
+        product(batch, 0, false, [x.clone(), gate.clone()])?;
+        product(batch, 1, false, [x, up.clone()])?;
+        let (views, values) = (
+            [gate, up, act.clone()],
+            self.total * self.params.intermediate,
+        );
+        // SAFETY: all three hold `intermediate` values per pick.
+        unsafe { ffn::activation(backend, batch, self.params, values, views) }?;
+        product(batch, 2, true, [act, outputs])
+    }
+}
+
+impl Call<'_> {
+    /// [`Call::record`] for dense experts, plain or escaped, read in place.
+    fn record_dense(
+        &self,
+        backend: &Backend,
+        batch: &mut Batch,
+        places: &[DensePlaces; 3],
+        x: View,
+        outputs: View,
+    ) -> Result<()> {
+        let product = |batch: &mut Batch, at: usize, own, views| {
+            let [outputs, inputs] = places[at].shape();
+            let size = Size {
+                rows: self.total,
+                inputs,
+                outputs,
+                together: outputs,
+            };
+            let route = (&self.picks.route, self.picks.top);
+            // SAFETY: `views` hold a row per pick, or a row per row and the route's, which is checked; the list holds its experts.
+            unsafe {
+                base::dense_routed(
+                    backend,
+                    batch,
+                    &places[at],
+                    self.found,
+                    route,
                     own,
                     views,
                     size,

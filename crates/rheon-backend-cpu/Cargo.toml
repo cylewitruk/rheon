@@ -102,6 +102,10 @@ name = "affine"
 required-features = ["attn", "ffn", "moe", "quant-mlx", "ssm"]
 
 [[test]]
+name = "escaped"
+required-features = ["ffn", "moe", "quant-mlx"]
+
+[[test]]
 name = "layers"
 required-features = ["ffn", "residual"]
 

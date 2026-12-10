@@ -37,7 +37,9 @@ fn matrix<B: Linear<Dense>>(
         &values(rows * cols, seed, 2.0 / (cols as f32).sqrt()),
     );
     let view = TensorView::new(TensorDesc::new(dtype, [rows, cols]), &bytes).unwrap();
-    backend.matrix(&DenseMatrix::new(view).unwrap()).unwrap()
+    backend
+        .matrix(&DenseMatrix::new(view).unwrap().into())
+        .unwrap()
 }
 
 /// Weights; with `tail`, decay inputs of zero, an offset of −20 and `A_log` of 20, so that the softplus is deep in its tail.
@@ -56,7 +58,9 @@ fn weights<B: Linear<Dense>>(
     let a = if tail {
         let bytes = bytes(t, &vec![0.0; heads * p.hidden]);
         let view = TensorView::new(TensorDesc::new(t, [heads, p.hidden]), &bytes).unwrap();
-        backend.matrix(&DenseMatrix::new(view).unwrap()).unwrap()
+        backend
+            .matrix(&DenseMatrix::new(view).unwrap().into())
+            .unwrap()
     } else {
         matrix(backend, t, [heads, p.hidden], 4)
     };

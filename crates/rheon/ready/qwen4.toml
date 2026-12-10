@@ -76,6 +76,9 @@ helper_share = 0.5
 [host]
 # Keeps the GPU from sleeping between steps.
 awake = true
+# Escaped experts that a call gives 32 rows or more, each in its own launch, are decoded first, then read plain: on both Apple host
+# classes, decoding first took 16 to 21% less GPU time at 32 rows an expert, about the same at 24, and more below.
+escaped_decoded_from = 32
 # A host may set `gpu_times` to a file of its own, to write every command buffer's times to: for diagnostics.
 
 [migrate]

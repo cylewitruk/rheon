@@ -381,10 +381,12 @@ fn experts(dtype: DType, format: Format, profile: Profile) {
     let listed = Engine::new(Arc::clone(&backend), config(), &made, store, Lists::new);
     let (cuts, lands) = listed.cuts(made::shape(1));
     assert_eq!(cuts.len(), LAYERS - 1);
-    // Unquantized matrices aren't found by the GPU.
-    let found = format == Format::FourBit;
-    assert_eq!(cuts.iter().all(|cut| matches!(cut, Cut::Submit(_))), found);
-    assert_eq!(lands.is_empty(), found);
+    // Quantized and unquantized experts alike are found by the GPU.
+    assert!(
+        cuts.iter().all(|cut| matches!(cut, Cut::Submit(_))),
+        "{format:?}"
+    );
+    assert!(lands.is_empty(), "{format:?}");
     let mut sequence = listed.start();
     let got = [
         listed
@@ -416,7 +418,7 @@ fn experts(dtype: DType, format: Format, profile: Profile) {
             got.extend(logits);
         }
         assert!(got == want, "{dtype:?}, {format:?}, {below}, {slots}");
-        assert_eq!(early > 0, found && below > 0, "{format:?}, {below}");
+        assert_eq!(early > 0, below > 0, "{format:?}, {below}");
     }
 }
 

@@ -655,7 +655,10 @@ impl Kernel {
             Family::Picked => true,
             Family::Fused => self.template != "fused_rows",
             Family::Palette => !matches!(self.template, "list_picked" | "decode_palette"),
-            Family::Rows => self.template == "gemv_listed",
+            Family::Rows => matches!(
+                self.template,
+                "gemv_listed" | "gemv_listed_escaped" | "gemv_routed"
+            ),
             _ => false,
         }
     }

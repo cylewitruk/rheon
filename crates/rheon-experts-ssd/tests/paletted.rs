@@ -367,7 +367,7 @@ impl Encoding<Affine> for Zeroed {
         [rows, cols]: [usize; 2],
         _: &[TensorView<'_>],
     ) -> Result<Option<Encoded<AffineLayout>>> {
-        let layout = AffineLayout::Dense(DenseLayout(DType::BF16));
+        let layout = AffineLayout::Dense(DenseLayout::Plain(DType::BF16));
         Ok(Some((layout, vec![vec![0; rows * cols * 2]])))
     }
 }

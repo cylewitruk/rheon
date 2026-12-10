@@ -92,7 +92,7 @@ fn matrix(rows: usize, cols: usize, seed: usize) -> Matrix {
         .flat_map(|v| v.to_le_bytes())
         .collect();
     let view = TensorView::new(TensorDesc::new(T, [rows, cols]), &bytes).unwrap();
-    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap()
+    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap()
 }
 
 fn product(rows: usize, seed: usize) -> Product<Matrix, Backend> {

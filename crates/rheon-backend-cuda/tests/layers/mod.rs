@@ -55,7 +55,9 @@ pub fn matrix_of<B: Linear<Dense>>(
 ) -> B::Matrix {
     let bytes = bytes(dtype, values);
     let view = TensorView::new(TensorDesc::new(dtype, [rows, cols]), &bytes).unwrap();
-    backend.matrix(&DenseMatrix::new(view).unwrap()).unwrap()
+    backend
+        .matrix(&DenseMatrix::new(view).unwrap().into())
+        .unwrap()
 }
 
 /// An `f32` buffer of `len` made-up values.

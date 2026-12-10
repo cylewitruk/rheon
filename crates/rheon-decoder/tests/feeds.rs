@@ -34,7 +34,7 @@ fn a_shared_expert_scaled_by_its_gate_is_the_authors() {
     let matrix = |name: &str, rows: usize, cols: usize| -> Matrix {
         let bytes = bf16s(&floats(name));
         let view = TensorView::new(TensorDesc::new(T, [rows, cols]), &bytes).unwrap();
-        Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap()).unwrap()
+        Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap().into()).unwrap()
     };
     let params = ScaledParams {
         feed: SwigluParams {
@@ -91,7 +91,7 @@ fn a_scaled_feed_whose_keeping_is_refused_writes_nothing_and_its_retry_keeps_all
             .collect();
         let bytes = bf16s(&values);
         let view = TensorView::new(TensorDesc::new(T, [rows, cols]), &bytes).unwrap();
-        Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap()).unwrap()
+        Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap().into()).unwrap()
     };
     let params = ScaledParams {
         feed: SwigluParams {

@@ -10,16 +10,19 @@ use std::{
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Architecture, Backend as _, CombineOrder, Completion as _, DType, Dense, DenseLayout,
-    DeviceBuffer as _, ExpertCatalog, Picks, Priority, Queue as _, RecordArithmetic, RecordLayout,
-    Result, RouteRow, Routing, Sequence, Set, Step, TensorDesc, TensorSource, TensorView,
+    Described, DeviceBuffer as _, ExpertCatalog, ExpertKey, Layered, Picks, Priority, Queue as _,
+    RecordArithmetic, RecordLayout, Result, RouteRow, Routing, Sequence, Set, Step, TensorDesc,
+    TensorSource, TensorView,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueKind},
     lower::{Arch, Lower, LowerCx},
+    quant,
 };
 use rheon_experts::{MemoryReader, OnDemand, SourceReader};
 use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
 use rheon_layers_moe::{MoeExperts, Own, RunsExperts, Swiglu, pick_order, request, swiglu_shapes};
 use rheon_parallel_expert::{ExpertParallel, Placement, pack, unpack};
 use rheon_plan::Pass as _;
+use rheon_transport_inproc::Requester;
 
 const PARAMS: SwigluParams = SwigluParams {
     dtype: DType::F32,
@@ -35,7 +38,7 @@ const PARAMS: SwigluParams = SwigluParams {
 
 fn layout() -> RecordLayout<DenseLayout> {
     RecordLayout::new(
-        swiglu_shapes(&PARAMS).map(|[rows, cols]| (rows, cols, DenseLayout(DType::F32))),
+        swiglu_shapes(&PARAMS).map(|[rows, cols]| (rows, cols, DenseLayout::Plain(DType::F32))),
     )
     .unwrap()
 }
@@ -150,6 +153,7 @@ fn a_peers_experts_weigh_each_pick_as_the_routing_ranks_own() {
 type Plain = Set<Swiglu, Dense, Own>;
 
 /// The four experts of [`store`], as named tensors of layer 0.
+#[derive(Clone)]
 struct Tensors(HashMap<String, (TensorDesc, Vec<u8>)>);
 
 impl Tensors {
@@ -347,4 +351,200 @@ fn the_pass_over_ranks_gives_one_ranks_rows_of_experts_that_weigh_their_picks() 
         ..PARAMS
     };
     assert_ne!(on_one_and_two(plain, &x, &route)[0], single);
+}
+
+/// Experts of `bf16` weights, 128 wide, with rare exponents that escape, each stored escaped or not as `escaped` says: the tensors of
+/// those `held` names, and the others described by their tensors' descriptors alone, as a rank describes a peer's.
+fn wide(escaped: impl Fn(u16) -> bool, held: impl Fn(u16) -> bool) -> (Tensors, Described) {
+    let (mut tensors, mut described) = (HashMap::new(), Vec::new());
+    for e in 0..4_u16 {
+        for (part, shape) in [
+            ("gate", [128, 128]),
+            ("up", [128, 128]),
+            ("down", [128, 128]),
+        ] {
+            let name = format!("0.{e}.{part}");
+            let seed = usize::from(e) * 7 + part.len();
+            let values: Vec<u8> = (0..128 * 128)
+                .flat_map(|i| {
+                    let v =
+                        f32::from(u16::try_from((i * 13 + seed * 31) % 89).unwrap()) / 89.0 - 0.5;
+                    u16::try_from((if i % (17 + seed) == 3 { v * 1e-7 } else { v }).to_bits() >> 16)
+                        .unwrap()
+                        .to_le_bytes()
+                })
+                .collect();
+            let plain = DenseLayout::Plain(DType::BF16);
+            let (layout, parts) = if escaped(e) {
+                let view = TensorView::new(TensorDesc::new(DType::BF16, shape), &values).unwrap();
+                quant::escape(&plain, shape, &[view]).unwrap().unwrap()
+            } else {
+                (plain, vec![values])
+            };
+            for (n, desc, bytes) in quant::named::<Dense>(&name, &layout, shape, parts).unwrap() {
+                if held(e) {
+                    tensors.insert(n, (desc, bytes));
+                } else {
+                    described.push((n, desc));
+                }
+            }
+        }
+    }
+    (Tensors(tensors), Described::new(described, Vec::new()))
+}
+
+/// Every expert of `wide`, plain or escaped.
+fn all_wide(escaped: bool) -> Tensors {
+    wide(|_| escaped, |_| true).0
+}
+
+const WIDE: SwigluParams = SwigluParams {
+    dtype: DType::F32,
+    hidden: 128,
+    intermediate: 128,
+    clamp: None,
+    stacked: false,
+    arithmetic: SwigluArithmetic::DEFAULT,
+};
+
+/// The catalog of `source`'s four experts.
+fn wide_catalog(source: &impl TensorSource) -> Arc<ExpertCatalog<Plain>> {
+    let names: Vec<Vec<String>> = (0..4)
+        .map(|e| ["gate", "up", "down"].map(|p| format!("0.{e}.{p}")).into())
+        .collect();
+    let mut catalog = ExpertCatalog::default();
+    catalog.add(&Dense, source, 0, WIDE, &names).unwrap();
+    Arc::new(catalog)
+}
+
+/// Ranks that hold their experts plain or escaped, each as it chooses, give one plain rank's rows: on 2 and 3 ranks, with uneven
+/// budgets, the routing rank holding the even experts and cataloging the others from a peer's descriptions alone.
+#[test]
+fn ranks_of_plain_and_escaped_experts_give_one_plain_ranks_rows() {
+    let route = Routing {
+        rows: vec![
+            RouteRow {
+                ids: vec![2, 1, 0],
+                weights: vec![0.75, 0.25, -0.5],
+            },
+            RouteRow {
+                ids: vec![1, 3, 2],
+                weights: vec![1.5, -0.5, 0.125],
+            },
+        ],
+        order: CombineOrder::ExpertId,
+    };
+    let x: Vec<f32> = (0..2 * 128)
+        .map(|i| f32::from(u16::try_from(i % 23).unwrap()) / 23.0 - 0.5)
+        .collect();
+    let shape = StepShape::Decode { sequences: 2 };
+    let rows = |catalog: Arc<ExpertCatalog<Plain>>, tensors: Tensors, slots: u32| {
+        OnDemand::new(
+            Arc::new(Backend::new()),
+            slots,
+            SourceReader::new(catalog, tensors),
+        )
+        .unwrap()
+    };
+    // One rank, every expert plain.
+    let whole = wide_catalog(&all_wide(false));
+    let model = Model {
+        catalog: Arc::clone(&whole),
+        experts: rows(Arc::clone(&whole), all_wide(false), 4),
+    };
+    let plan = Model::plan(&(), shape, &mut PlanCtx::new(&Backend::new())).unwrap();
+    let want = run(&plan, &(Arch(&model),), &x, &route);
+    // The routing rank's escaping, then each peer's, by rank; each peer's budget.
+    for (ours, peers, slots) in [
+        (false, vec![true], vec![2]),
+        (true, vec![false], vec![3]),
+        (true, vec![true, false], vec![1, 3]),
+        (false, vec![true, true], vec![2, 1]),
+    ] {
+        let ranks = u16::try_from(peers.len() + 1).unwrap();
+        let (links, servers) = serving(&peers, &slots);
+        // Odd experts are the peers'; the routing rank describes each as its owner stores it.
+        let owner = move |e: u16| {
+            if e.is_multiple_of(2) {
+                0
+            } else {
+                1 + e / 2 % (ranks - 1)
+            }
+        };
+        let escaping = |e: u16| match owner(e) {
+            0 => ours,
+            rank => peers[usize::from(rank) - 1],
+        };
+        let (own, described) = wide(escaping, |e| owner(e) == 0);
+        let catalog = wide_catalog(&Layered(&own, &described));
+        // Every expert is laid out as its owner holds it, escapes and all.
+        for expert in 0..4 {
+            let key = ExpertKey { layer: 0, expert };
+            let layouts = |catalog: &ExpertCatalog<Plain>| {
+                let layout = catalog.layout(key).unwrap();
+                layout
+                    .matrices()
+                    .iter()
+                    .map(|m| m.layout)
+                    .collect::<Vec<_>>()
+            };
+            let got = layouts(&catalog);
+            assert_eq!(got, layouts(&wide_catalog(&all_wide(escaping(expert)))));
+            let escaped =
+                |l: &DenseLayout| matches!(l, DenseLayout::Escaped { escapes } if *escapes > 0);
+            assert!(
+                got.iter().all(|l| escaped(l) == escaping(expert)),
+                "{expert}: {got:?}"
+            );
+        }
+        let placement = Placement::by_rule(0, [(0, 4)], move |key| owner(key.expert));
+        let store = || {
+            OnDemand::new(
+                Arc::new(Backend::new()),
+                4,
+                SourceReader::new(Arc::clone(&catalog), own.clone()),
+            )
+        };
+        let model = Model {
+            catalog: Arc::clone(&catalog),
+            experts: store().unwrap(),
+        };
+        let mut plan = Model::plan(&(), shape, &mut PlanCtx::new(&Backend::new())).unwrap();
+        let pass = ExpertParallel::<Backend, Plain, _, _>::new(
+            Arc::new(Backend::new()),
+            placement,
+            links,
+            store().unwrap(),
+        );
+        pass.run(&mut plan).unwrap();
+        let lowerer = rheon_plan::lowerer::<Backend, Model, _>(&pass, &model);
+        let got = run(&plan, &(Arch(&model), lowerer), &x, &route);
+        drop(pass);
+        let answered: Vec<usize> = servers.into_iter().map(|s| s.join().unwrap()).collect();
+        assert_eq!(got, want, "ours escaped {ours}, peers {peers:?}");
+        assert!(answered.iter().all(|&n| n > 0), "{answered:?}");
+    }
+}
+
+/// Ranks `1..` serving every expert, each escaped or not as `escaped` says, with `slots` slots: their links and threads.
+fn serving(
+    escaped: &[bool],
+    slots: &[u32],
+) -> (BTreeMap<u16, Requester>, Vec<thread::JoinHandle<usize>>) {
+    (1..)
+        .zip(escaped.iter().zip(slots))
+        .map(|(rank, (&escaped, &slots))| {
+            let (requester, link) = rheon_transport_inproc::link();
+            let server = thread::spawn(move || {
+                let tensors = all_wide(escaped);
+                let catalog = wide_catalog(&tensors);
+                let backend = Backend::new();
+                let queue = backend.new_queue().unwrap();
+                let reader = SourceReader::new(Arc::clone(&catalog), tensors);
+                let store = OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap();
+                rheon_parallel_expert::serve(&link, &backend, &queue, &catalog, &store).unwrap()
+            });
+            ((rank, requester), server)
+        })
+        .unzip()
 }

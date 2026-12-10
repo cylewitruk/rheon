@@ -3,8 +3,8 @@
 use std::{ops::Range, sync::Arc};
 
 use rheon_core::{
-    BlockEncoding, CacheRows, DType, Dense, DenseLayout, DenseMatrix, Error, HostMatrix as _,
-    Layout, QuantFormat, Result, TensorDesc, TensorView, WeightArithmetic,
+    BlockEncoding, CacheRows, DType, Dense, DenseLayout, DenseTensors, Error, EscapedMatrix,
+    HostMatrix as _, Layout, QuantFormat, Result, TensorDesc, TensorView, WeightArithmetic,
     backend::DeviceBuffer as _,
 };
 use rheon_layers_base::{
@@ -637,12 +637,30 @@ impl Loader {
     }
 }
 
+/// An escaped matrix is decoded, as its products' values.
 impl Stored for DenseLayout {
     fn matrix(&self, shape: [usize; 2], parts: &[TensorView<'_>]) -> Result<Matrix> {
-        let [weight] = parts else {
-            return Err(Error::Shape("an unquantized matrix is one tensor".into()));
-        };
-        Matrix::dense(weight.to_f32s()?, shape)
+        match (self, parts) {
+            (Self::Plain(_), [weight]) => Matrix::dense(weight.to_f32s()?, shape),
+            (Self::Escaped { escapes }, parts) => {
+                let parts: [TensorView<'_>; 6] = parts
+                    .to_vec()
+                    .try_into()
+                    .map_err(|_| Error::Shape("an escaped matrix is six tensors".into()))?;
+                let matrix = EscapedMatrix::new(parts)?;
+                if matrix.parts()[4].desc().numel() != *escapes || matrix.shape() != shape {
+                    return Err(Error::Shape(format!(
+                        "parts that aren't a {shape:?} matrix of layout {self:?}"
+                    )));
+                }
+                let values = matrix.decode()?;
+                let values = TensorView::new(TensorDesc::new(DType::BF16, shape), &values)?;
+                Matrix::dense(values.to_f32s()?, shape)
+            }
+            _ => Err(Error::Shape(format!(
+                "parts that aren't a matrix of layout {self:?}"
+            ))),
+        }
     }
 
     fn loader(&self) -> Loader {
@@ -861,8 +879,8 @@ fn wide(
     Ok(())
 }
 
-fn dense(tensors: &DenseMatrix<'_>) -> Result<Matrix> {
-    Matrix::dense(tensors.view().to_f32s()?, tensors.shape())
+fn dense(tensors: &DenseTensors<'_>) -> Result<Matrix> {
+    Matrix::dense(tensors.values()?, tensors.shape())
 }
 
 fn product(

@@ -191,7 +191,7 @@ pub fn bytes(n: usize, seed: usize) -> Vec<u8> {
 pub fn matrix(rows: usize, cols: usize, seed: usize) -> Matrix {
     let bytes = bytes(rows * cols, seed);
     let view = TensorView::new(TensorDesc::new(T, [rows, cols]), &bytes).unwrap();
-    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap()
+    Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap()
 }
 
 pub fn product(rows: usize, cols: usize, seed: usize) -> Product<Matrix, Backend> {

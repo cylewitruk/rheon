@@ -24,6 +24,7 @@ const SOURCES: &[&str] = &[
     include_str!("../kernels/base.cu"),
     include_str!("../kernels/choose.cu"),
     include_str!("../kernels/affine.cu"),
+    include_str!("../kernels/escaped.cu"),
     include_str!("../kernels/ssm.cu"),
     include_str!("../kernels/attn.cu"),
     include_str!("../kernels/latent.cu"),

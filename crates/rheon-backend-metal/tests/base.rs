@@ -46,7 +46,7 @@ fn dense_product(
     x: &TensorView<'_>,
 ) -> Vec<u8> {
     let tensors = DenseMatrix::new(weight.clone()).unwrap();
-    let matrix = Linear::<Dense>::matrix(backend, &tensors).unwrap();
+    let matrix = Linear::<Dense>::matrix(backend, &tensors.clone().into()).unwrap();
     let [outputs, inputs] = weight.desc().shape[..] else {
         panic!("not a matrix")
     };
@@ -319,7 +319,7 @@ fn unquantized_embeddings_are_the_stored_rows() {
     .into();
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let matrix = DenseMatrix::new(view(DType::F32, 2, &bytes)).unwrap();
-    let matrix = Linear::<Dense>::matrix(&backend, &matrix).unwrap();
+    let matrix = Linear::<Dense>::matrix(&backend, &matrix.into()).unwrap();
     let ids = tokens(&backend, &[1, 0, 1]);
     let rows = [&values[4..], &values[..4], &values[4..]].concat();
     for dtype in [DType::F32, DType::BF16] {
@@ -336,7 +336,11 @@ fn unquantized_embeddings_are_the_stored_rows() {
         same("dense embedding", &got, &want, dtype);
     }
     // Also through a checkpoint's format that leaves some matrices unquantized.
-    let tensors = AffineTensors::Dense(DenseMatrix::new(view(DType::F32, 2, &bytes)).unwrap());
+    let tensors = AffineTensors::Dense(
+        DenseMatrix::new(view(DType::F32, 2, &bytes))
+            .unwrap()
+            .into(),
+    );
     let got = embed(&backend, &tensors, DType::F32, &ids, 4);
     assert_eq!(floats(DType::F32, &got), rows);
 }
@@ -532,7 +536,7 @@ fn operations_check_their_types_and_sizes() {
 
     let bytes = [0; 16];
     let matrix = DenseMatrix::new(view(DType::BF16, 2, &bytes)).unwrap();
-    let matrix = Linear::<Dense>::matrix(&backend, &matrix).unwrap();
+    let matrix = Linear::<Dense>::matrix(&backend, &matrix.into()).unwrap();
     let (x, mut y) = (buffer(DType::F32, 4), buffer(DType::F32, 2));
     let got = Linear::<Dense>::matmul(
         &backend,
@@ -560,7 +564,7 @@ fn operations_check_their_types_and_sizes() {
     assert_matches!(got, Err(Error::Shape(_)));
 
     let half = DenseMatrix::new(view(DType::F16, 2, &bytes)).unwrap();
-    let got = Linear::<Dense>::matrix(&backend, &half);
+    let got = Linear::<Dense>::matrix(&backend, &half.clone().into());
     assert_matches!(got.map(|_| ()), Err(Error::Unsupported(_)));
     // Nothing was recorded.
     assert!(!a.in_use() && !out.in_use() && !ids.in_use());
@@ -750,7 +754,7 @@ fn written_tokens_are_checked_on_the_gpu() {
         .collect();
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let matrix = DenseMatrix::new(view(DType::F32, 3, &bytes)).unwrap();
-    let matrix = Linear::<Dense>::matrix(&backend, &matrix).unwrap();
+    let matrix = Linear::<Dense>::matrix(&backend, &matrix.into()).unwrap();
     let embed = |ids: &[u32], written: bool| {
         let ids = tokens(&backend, ids);
         let queue = backend.new_queue().unwrap();

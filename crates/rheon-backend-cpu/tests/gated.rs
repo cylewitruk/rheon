@@ -49,7 +49,7 @@ fn weights(case: &Case, p: &GatedDeltaParams) -> GatedDeltaWeights<Matrix, Backe
         let desc = TensorDesc::new(p.dtype, [rows, cols]);
         let bytes = common::buffer(p.dtype, &case.floats(name)).to_bytes();
         let view = TensorView::new(desc, &bytes).unwrap();
-        Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap()).unwrap()
+        Linear::<Dense>::matrix(&Backend::new(), &DenseMatrix::new(view).unwrap().into()).unwrap()
     };
     GatedDeltaWeights {
         qkv: m("qkv", p.channels(), HIDDEN),

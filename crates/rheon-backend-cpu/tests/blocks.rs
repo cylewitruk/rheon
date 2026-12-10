@@ -213,7 +213,8 @@ fn products_without_rounded_inputs_or_transposed_are_those_of_the_decoded_matrix
             .flat_map(|v| v.to_le_bytes())
             .collect();
         let view = TensorView::new(TensorDesc::new(DType::F32, [rows, cols]), &decoded).unwrap();
-        let dense = Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap()).unwrap();
+        let dense =
+            Linear::<Dense>::matrix(&backend, &DenseMatrix::new(view).unwrap().into()).unwrap();
         let unrounded = Linear::<BlockFloat>::matrix(&backend, &tensors).unwrap();
         let rounds = rounding.matrix(&file, name).unwrap();
         let rounds = Linear::<BlockFloat>::matrix(&backend, &rounds).unwrap();

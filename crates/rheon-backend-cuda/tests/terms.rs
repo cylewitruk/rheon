@@ -56,7 +56,7 @@ fn run<B: Families>(
 fn matrix<B: Families>(backend: &B, shape: [usize; 2], seed: u32) -> <B as Linear<Dense>>::Matrix {
     let values = bytes(DType::F32, &pattern(shape[0] * shape[1], seed));
     let view = TensorView::new(TensorDesc::new(DType::F32, shape), &values).unwrap();
-    Linear::<Dense>::matrix(backend, &DenseMatrix::new(view).unwrap()).unwrap()
+    Linear::<Dense>::matrix(backend, &DenseMatrix::new(view).unwrap().into()).unwrap()
 }
 
 /// A low-rank term for a product `[outputs, inputs]`; `b` zero if `zero`, as LoRA starts.
