@@ -439,11 +439,13 @@ pub fn agreement(config: &Value, shared: &Value) -> Vec<u8> {
 }
 
 /// Checks `theirs`, as [`agreement`] wrote it, against this rank's own: the model's settings as it reads them, `config` (so that
-/// formatting doesn't count), and each of `shared`'s settings. Fails naming the first part that differs.
+/// formatting doesn't count), and each of `shared`'s settings, a setting of `waived` that either host sends as `null` (it can't tell)
+/// agreeing. Fails naming the first part that differs.
 pub fn check<C: DeserializeOwned + PartialEq>(
     theirs: &[u8],
     config: &C,
     shared: &Value,
+    waived: &[&str],
 ) -> Result<()> {
     let theirs: Value = serde_json::from_slice(theirs).map_err(failed)?;
     let model = C::deserialize(&theirs["config"]).map_err(failed)?;
@@ -461,10 +463,13 @@ pub fn check<C: DeserializeOwned + PartialEq>(
     let keys = ours
         .keys()
         .chain(theirs.keys().filter(|key| !ours.contains_key(*key)));
-    match keys
-        .into_iter()
-        .find(|key| ours.get(*key) != theirs.get(*key))
-    {
+    let differ = |key: &&String| {
+        let (a, b) = (ours.get(*key), theirs.get(*key));
+        let unknown = waived.contains(&key.as_str())
+            && a.zip(b).is_some_and(|(a, b)| a.is_null() || b.is_null());
+        !unknown && a != b
+    };
+    match keys.into_iter().find(differ) {
         Some(key) => Err(Error::InvalidConfig(format!(
             "the hosts' {key} differ: {} here, {} there",
             ours.get(key).unwrap_or(&Value::Null),
@@ -678,23 +683,37 @@ mod tests {
         let shared = json!({"model": {"profile": "native"}, "quantization": {"bits": 4}});
         // The same, however written.
         let theirs = agreement(&json!({"layers": [1, 2], "hidden": 8}), &shared);
-        check(&theirs, &config, &shared).unwrap();
+        check(&theirs, &config, &shared, &[]).unwrap();
         let other = agreement(&json!({"hidden": 16, "layers": [1, 2]}), &shared);
-        let error = check(&other, &config, &shared).unwrap_err().to_string();
+        let error = check(&other, &config, &shared, &[])
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("model settings"), "{error}");
         let other = agreement(
             &config,
             &json!({"model": {"profile": "replay"}, "quantization": {"bits": 4}}),
         );
-        let error = check(&other, &config, &shared).unwrap_err().to_string();
+        let error = check(&other, &config, &shared, &[])
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("model differ"), "{error}");
         let more = agreement(
             &config,
             &json!({"model": {"profile": "native"}, "quantization": {"bits": 4}, "x": 1}),
         );
-        let error = check(&more, &config, &shared).unwrap_err().to_string();
+        let error = check(&more, &config, &shared, &[]).unwrap_err().to_string();
         assert!(error.contains("x differ"), "{error}");
-        assert!(check(b"not json", &config, &shared).is_err());
+        assert!(check(b"not json", &config, &shared, &[]).is_err());
+        // A setting sent as `null` agrees only where it is waived, and only with a value of it, not with a setting left out.
+        let unknown = json!({"model": {"profile": "native"}, "quantization": null});
+        let theirs = agreement(&config, &unknown);
+        check(&theirs, &config, &shared, &["quantization"]).unwrap();
+        assert!(check(&theirs, &config, &shared, &[]).is_err());
+        // Left out by either host, it differs.
+        let without = json!({"model": {"profile": "native"}});
+        let waived = &["quantization"];
+        assert!(check(&agreement(&config, &without), &config, &unknown, waived).is_err());
+        assert!(check(&theirs, &config, &without, waived).is_err());
     }
 
     #[test]

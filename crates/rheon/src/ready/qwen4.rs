@@ -17,7 +17,7 @@ use rheon_arch_qwen4::{Config, FeedKind, Qwen4, load_with_rows, mlx_stacks, name
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::{
     Backend as _, Completion as _, DType, Described, Error, ExpertCatalog, ExpertKey,
-    ExpertStore as _, Layered, Priority, Result, TensorSource, TensorView,
+    ExpertStore as _, LayerNames, Layered, Priority, Result, TensorSource, TensorView,
     ir::{Scored, StepShape},
 };
 use rheon_experts::{Recording, Stacked, Stacks};
@@ -175,8 +175,8 @@ pub struct Folder<'a, T> {
     pub dir: &'a Path,
     /// Its tensors, as stored.
     pub tensors: &'a T,
-    /// A folder of the routed experts quantized, as MLX stacks them (`mlp.switch_mlp.*`), read in place of the checkpoint's, and its
-    /// tensors; as `qwen4-quantize` writes them.
+    /// A folder of the routed experts, read in place of the checkpoint's, and its tensors: quantized, as MLX stacks them
+    /// (`mlp.switch_mlp.*`) and `qwen4-quantize` writes them, or a copy, such as an escaped one.
     pub experts: Option<(&'a Path, &'a T)>,
 }
 
@@ -235,6 +235,8 @@ struct Settled {
     config: Config,
     /// What both hosts must share, but `read`.
     shared: serde_json::Value,
+    /// Whether its routed experts are quantized, if its folder tells.
+    quantized: Option<bool>,
     /// `config.json` as it is.
     whole: serde_json::Value,
 }
@@ -243,11 +245,13 @@ struct Settled {
 fn settled<T: TensorSource>(folder: &Folder<'_, T>, settings: &Settings) -> Result<Settled> {
     let (read, config, whole) = config(folder.dir, settings)?;
     let activations = (read.dtype).map_or_else(|| rheon_arch_qwen4::stored(folder.tensors), Ok)?;
-    let shared = shared(settings, folder.experts.is_some(), activations)?;
+    let quantized = quantized(folder, &config)?;
+    let shared = shared(settings, quantized, activations)?;
     Ok(Settled {
         read,
         config,
         shared,
+        quantized,
         whole,
     })
 }
@@ -274,14 +278,48 @@ fn config(dir: &Path, settings: &Settings) -> Result<(Config, Config, serde_json
     Ok((read, config, whole))
 }
 
-/// What both hosts must share, but the model's settings: the `model` section, whether the experts are read quantized, and the type
+/// Whether `folder`'s routed experts are quantized: those of a folder of their own whose first matrix it holds has scales or a palette.
+/// An encoding of the checkpoint's `bf16` experts in a folder of their own, such as an escaped copy, is not. `None` for a folder of
+/// their own holding none of them, which can't tell.
+fn quantized<T: TensorSource>(folder: &Folder<'_, T>, config: &Config) -> Result<Option<bool>> {
+    if folder.experts.is_none() {
+        return Ok(Some(false));
+    }
+    let names = rheon_arch_qwen4::expert_names(config, &tensors_of(folder))?;
+    Ok(packed(&experts_of(folder).1, &names))
+}
+
+/// Whether the first expert matrix of `names` that `tensors` holds has scales or a palette; `None` if it holds none.
+fn packed(tensors: &impl TensorSource, names: &[LayerNames]) -> Option<bool> {
+    let held = |name: &str, parts: &[&str]| {
+        (parts.iter()).any(|part| tensors.tensor(&format!("{name}.{part}")).is_some())
+    };
+    let firsts = (names.iter()).flat_map(|layer| layer.experts.iter().filter_map(|e| e.first()));
+    firsts
+        .map(|name| {
+            (
+                held(name, &["scales", "palette"]),
+                held(name, &["weight", "fractions"]),
+            )
+        })
+        .find(|&(packed, dense)| packed || dense)
+        .map(|(packed, _)| packed)
+}
+
+/// The setting of [`shared`] that a host whose folder can't tell sends as `null`, agreeing with either.
+const QUANTIZED: &str = "quantized experts";
+
+/// What both hosts must share, but the model's settings: the `model` section, whether the experts are read quantized (`null` where a
+/// host can't tell, which agrees with either), and the type
 /// of the activations they exchange, which a host may take from its checkpoint.
-fn shared(settings: &Settings, quantized: bool, activations: DType) -> Result<serde_json::Value> {
+fn shared(
+    settings: &Settings,
+    quantized: Option<bool>,
+    activations: DType,
+) -> Result<serde_json::Value> {
     let model = serde_json::to_value(&settings.model).map_err(failed)?;
     let activations = format!("{activations:?}");
-    Ok(
-        serde_json::json!({"model": model, "quantized experts": quantized, "activations": activations}),
-    )
+    Ok(serde_json::json!({"model": model, QUANTIZED: quantized, "activations": activations}))
 }
 
 /// How `tensors`' matrices are stored: the routed experts of `config` quantized as `settings` say if `quantized`, everything else
@@ -407,7 +445,12 @@ fn local_catalog<'a, T: TensorSource>(
 ) -> Result<(ExpertCatalog<Experts>, &'a Path, Stacks)> {
     let (_, config, _) = config(folder.dir, settings)?;
     let tensors = tensors_of(folder);
-    let format = format(&config, &tensors, &settings.model, folder.experts.is_some())?;
+    let format = format(
+        &config,
+        &tensors,
+        &settings.model,
+        quantized(folder, &config)?.unwrap_or(true),
+    )?;
     let (dir, experts) = experts_of(folder);
     let source = cataloged(&experts, Described::default(), &tensors);
     let catalog = rheon_arch_qwen4::catalog(&config, &format, &source)?;
@@ -436,19 +479,24 @@ fn host<'a, T: TensorSource, L: Requests>(
 ) -> Result<Host<'a, T>> {
     let config = settled.config;
     let tensors = tensors_of(folder);
-    let format = format(&config, &tensors, &settings.model, folder.experts.is_some())?;
     // Experts are described as the store reads them: from where `experts_of` says, never the checkpoint's in place of the
     // quantized folder's.
     let (dir, experts) = experts_of(folder);
-    let described = match link {
+    let format_of = |quantized| format(&config, &tensors, &settings.model, quantized);
+    let (described, quantized) = match link {
         Some(link) => {
             let agreed = metal::agreement(&settled.whole, &settled.shared);
             rheon_parallel_expert::agree(link, &agreed)?;
             let names = rheon_arch_qwen4::expert_names(&config, &tensors)?;
-            rheon_parallel_expert::described(link, &format, &experts, &names)?
+            // A folder holding no expert reads none, either way; the serving rank's descriptions then tell.
+            let held = format_of(settled.quantized.unwrap_or(false))?;
+            let described = rheon_parallel_expert::described(link, &held, &experts, &names)?;
+            let quantized = settled.quantized.or_else(|| packed(&described, &names));
+            (described, quantized)
         }
-        None => Described::default(),
+        None => (Described::default(), settled.quantized),
     };
+    let format = format_of(quantized.unwrap_or(true))?;
     let catalog = {
         let source = cataloged(&experts, described, &tensors);
         Arc::new(rheon_arch_qwen4::catalog(&config, &format, &source)?)
@@ -584,6 +632,11 @@ impl<T> Lead<'_, T> {
         self.routing.marks()
     }
 
+    /// This host's store's room: its slots, and bytes of each.
+    pub fn room(&self) -> [usize; 2] {
+        [self.host.store.slots(), self.host.store.slot_bytes()]
+    }
+
     /// Bytes this host's store read from each source, in the order of `store.sources`.
     pub fn read(&self) -> Vec<u64> {
         self.host.store.reader().bytes()
@@ -626,6 +679,8 @@ pub struct Served {
     pub reads: Vec<Reads>,
     /// Requests read where they landed.
     pub in_place: u64,
+    /// The store's room: its slots, and bytes of each.
+    pub room: [usize; 2],
 }
 
 /// Runs the helper until the lead stops: everything this host runs first, then the link to the lead that `connect` makes from the
@@ -653,7 +708,7 @@ pub fn helper<T: TensorSource>(
         catalog: &*host.catalog,
         names: &names,
         tensors: &host.tensors,
-        agree: |theirs: &[u8]| metal::check(theirs, &read, &shared),
+        agree: |theirs: &[u8]| metal::check(theirs, &read, &shared, &[QUANTIZED]),
         ready,
     };
     let served = serving::<Landing, _, _, _, _, _>(
@@ -677,6 +732,7 @@ pub fn helper<T: TensorSource>(
         read: host.store.reader().bytes(),
         reads: host.store.reader().reads_by_source(),
         in_place,
+        room: [host.store.slots(), host.store.slot_bytes()],
     })
 }
 
@@ -711,6 +767,11 @@ impl<T> Single<'_, T> {
     /// What its guesser measured, if `guesses.measure` is set.
     pub fn accuracy(&self) -> Accuracy {
         (self.guesses.as_ref()).map_or_else(Accuracy::new, |guesses| guesses.accuracy())
+    }
+
+    /// The store's room: its slots, and bytes of each.
+    pub fn room(&self) -> [usize; 2] {
+        [self.host.store.slots(), self.host.store.slot_bytes()]
     }
 
     /// Bytes the store read from each source, in the order of `store.sources`.
@@ -955,12 +1016,12 @@ mod tests {
     #[test]
     fn hosts_whose_activations_differ_disagree() {
         let read = settings(layers().set("store.gib", 24.into()).unwrap()).unwrap();
-        let shared = |dtype| shared(&read.settings, true, dtype).unwrap();
+        let shared = |dtype| shared(&read.settings, Some(true), dtype).unwrap();
         let config = serde_json::json!({"hidden": 8});
         let theirs = metal::agreement(&config, &shared(DType::F16));
-        let error = metal::check(&theirs, &config, &shared(DType::BF16)).unwrap_err();
+        let error = metal::check(&theirs, &config, &shared(DType::BF16), &[QUANTIZED]).unwrap_err();
         assert!(error.to_string().contains("activations differ"), "{error}");
-        metal::check(&theirs, &config, &shared(DType::F16)).unwrap();
+        metal::check(&theirs, &config, &shared(DType::F16), &[QUANTIZED]).unwrap();
     }
 
     #[test]
@@ -989,6 +1050,119 @@ mod tests {
         let (at, experts) = experts_of(&folder);
         assert_eq!(at, dir);
         assert!(experts.source.tensor("dense").is_some());
+    }
+
+    /// Experts in a folder of their own are quantized only if they are read so: an encoding of the `bf16` experts isn't, so a rank
+    /// reading one agrees with a rank reading the checkpoint's.
+    #[test]
+    fn a_folder_of_bf16_experts_is_not_quantized() {
+        let config: Config = serde_json::from_str(include_str!(
+            "../../../rheon-arch-qwen4/tests/fixtures/moe.json"
+        ))
+        .unwrap();
+        let of = |names: &[(&str, DType, &[usize])]| {
+            let desc = |(name, dtype, shape): &(&str, DType, &[usize])| {
+                ((*name).to_owned(), TensorDesc::new(*dtype, shape.to_vec()))
+            };
+            Described::new(names.iter().map(desc), [])
+        };
+        let checkpoint = of(&[("model.embed_tokens.weight", DType::BF16, &[64, 32])]);
+        let expert = "model.layers.0.mlp.experts.0.gate_proj";
+        let plain = of(&[(&format!("{expert}.weight"), DType::BF16, &[16, 32])]);
+        let stacked = "model.layers.0.mlp.switch_mlp.gate_proj";
+        let packed = of(&[
+            (&format!("{stacked}.weight"), DType::U32, &[8, 16, 4]),
+            (&format!("{stacked}.scales"), DType::BF16, &[8, 16, 1]),
+            (&format!("{stacked}.biases"), DType::BF16, &[8, 16, 1]),
+        ]);
+        let quantized = |experts: Option<&Described>| {
+            let folder = Folder {
+                dir: Path::new("checkpoint"),
+                tensors: &checkpoint,
+                experts: experts.map(|tensors| (Path::new("experts"), tensors)),
+            };
+            quantized(&folder, &config).unwrap()
+        };
+        assert_eq!(quantized(None), Some(false));
+        assert_eq!(quantized(Some(&plain)), Some(false));
+        assert_eq!(quantized(Some(&packed)), Some(true));
+        // A folder without layer 0's first expert: the first it holds decides.
+        let later = "model.layers.1.mlp.experts.3.gate_proj";
+        let plain_later = of(&[(&format!("{later}.fractions"), DType::U8, &[16, 32])]);
+        let packed_later = of(&[(&format!("{later}.palette"), DType::BF16, &[2, 2])]);
+        assert_eq!(quantized(Some(&plain_later)), Some(false));
+        assert_eq!(quantized(Some(&packed_later)), Some(true));
+        // A folder holding none can't tell, and agrees with a peer's either way; a peer's of each kind disagree.
+        assert_eq!(quantized(Some(&of(&[]))), None);
+        let read = settings(layers().set("store.gib", 24.into()).unwrap()).unwrap();
+        let shared = |quantized| shared(&read.settings, quantized, DType::BF16).unwrap();
+        let model = serde_json::json!({"hidden": 8});
+        for theirs in [Some(true), Some(false)] {
+            let agreed = metal::agreement(&model, &shared(theirs));
+            metal::check(&agreed, &model, &shared(None), &[QUANTIZED]).unwrap();
+            metal::check(&agreed, &model, &shared(theirs), &[QUANTIZED]).unwrap();
+            let other = theirs.map(|q| !q);
+            assert!(metal::check(&agreed, &model, &shared(other), &[QUANTIZED]).is_err());
+        }
+    }
+
+    /// A routing rank holding no expert takes how they are stored from the serving rank's descriptions: plain `bf16` ones that a
+    /// stacked folder stores, escaped ones, or packed ones; and catalogs plain ones as dense matrices.
+    #[test]
+    fn a_rank_holding_no_expert_reads_them_as_its_peer_describes() {
+        let mut config: Config = serde_json::from_str(include_str!(
+            "../../../rheon-arch-qwen4/tests/fixtures/moe.json"
+        ))
+        .unwrap();
+        config.guessing = false;
+        let checkpoint = Described::new(
+            [(
+                "model.embed_tokens.weight".to_owned(),
+                TensorDesc::new(DType::BF16, [64, 32]),
+            )],
+            [],
+        );
+        let names = rheon_arch_qwen4::expert_names(&config, &checkpoint).unwrap();
+        let described = |parts: &[&str]| {
+            let mut descs = Vec::new();
+            let mut stored = Vec::new();
+            for name in names.iter().flat_map(|l| l.experts.iter().flatten()) {
+                let shape = if name.ends_with("down_proj") {
+                    [32, 16]
+                } else {
+                    [16, 32]
+                };
+                for part in parts {
+                    descs.push((
+                        format!("{name}.{part}"),
+                        TensorDesc::new(DType::BF16, shape),
+                    ));
+                }
+                // As a stacked folder stores each matrix: under its stack's name.
+                let (layer, rest) = name.split_once(".experts.").unwrap();
+                let (_, matrix) = rest.split_once('.').unwrap();
+                stored.push((name.clone(), format!("{layer}.switch_mlp.{matrix}")));
+            }
+            Described::new(descs, stored)
+        };
+        let plain = described(&["weight"]);
+        assert_eq!(packed(&plain, &names), Some(false));
+        assert_eq!(packed(&described(&["fractions"]), &names), Some(false));
+        assert_eq!(
+            packed(&described(&["weight", "scales"]), &names),
+            Some(true)
+        );
+        assert_eq!(packed(&described(&[]), &names), None);
+        // Cataloged as dense, not as the affine matrices a folder of its own once assumed.
+        let read = settings(layers().set("store.gib", 24.into()).unwrap()).unwrap();
+        let empty = Described::default();
+        let catalog = |quantized| {
+            let format = format(&config, &checkpoint, &read.settings.model, quantized).unwrap();
+            let source = Layered(&empty, Layered(&plain, &checkpoint));
+            rheon_arch_qwen4::catalog(&config, &format, &source)
+        };
+        catalog(false).unwrap();
+        assert!(catalog(true).is_err());
     }
 
     /// Its experts run stored, which reads a paletted one decoded: every rank runs them.
