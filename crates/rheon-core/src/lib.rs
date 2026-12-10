@@ -54,7 +54,7 @@ pub use params::{ParamKey, ParamUse, ProductKey};
 pub use pins::{Landed, Pins};
 pub use quant::{
     Dense, DenseEncoding, DenseLayout, DenseMatrix, DenseTensors, Encoded, Encoding, EscapedMatrix,
-    HostMatrix, Layout, PLAIN, QuantFormat, Unchanged, escape, unknown_encoding,
+    HostMatrix, Layout, PLAIN, QuantFormat, Unchanged, escape, named, unknown_encoding,
 };
 pub use records::{
     Activations, EncodedRecord, Expert, ExpertCatalog, ExpertLayout, ExpertParams, Experts,

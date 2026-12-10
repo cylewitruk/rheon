@@ -236,6 +236,30 @@ pub fn escape(
     Ok(Some((layout, encoded.parts.into())))
 }
 
+/// The tensors of a matrix called `name` of `shape`, stored in `Q` as `layout` in `parts`: each one's name, descriptor and bytes,
+/// in order, as a folder of tensors holds them. Fails unless `parts` are the layout's.
+pub fn named<Q: QuantFormat>(
+    name: &str,
+    layout: &Q::Layout,
+    [rows, cols]: [usize; 2],
+    parts: Vec<Vec<u8>>,
+) -> Result<Vec<(String, TensorDesc, Vec<u8>)>> {
+    let descs = layout.parts(rows, cols)?;
+    let names = Q::part_names(layout, name);
+    if descs.len() != parts.len() || names.len() != parts.len() {
+        return Err(Error::Shape(format!(
+            "{} parts of {name} for {layout:?}",
+            parts.len()
+        )));
+    }
+    for (desc, bytes) in descs.iter().zip(&parts) {
+        desc.check_bytes(bytes.len())?;
+    }
+    Ok((names.into_iter().zip(descs).zip(parts))
+        .map(|((name, desc), bytes)| (name, desc, bytes))
+        .collect())
+}
+
 /// An unquantized matrix: row-major, with elements of one type; or `bf16` [escaped](crate::escaped).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenseLayout {
@@ -478,5 +502,28 @@ impl<'a> EscapedMatrix<'a> {
             shape: [range.len(), self.shape[1]],
             whole,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_parts_are_the_layouts_and_hold_their_bytes() {
+        let plain = DenseLayout::Plain(DType::BF16);
+        let got = named::<Dense>("m", &plain, [2, 3], vec![vec![0; 12]]).unwrap();
+        assert_eq!(
+            got,
+            [(
+                "m.weight".into(),
+                TensorDesc::new(DType::BF16, [2, 3]),
+                vec![0; 12]
+            )]
+        );
+        // Too few bytes, too many parts, and a shape whose size overflows: refused, nothing allocated.
+        assert!(named::<Dense>("m", &plain, [2, 3], vec![vec![0; 11]]).is_err());
+        assert!(named::<Dense>("m", &plain, [2, 3], vec![vec![0; 12], Vec::new()]).is_err());
+        assert!(named::<Dense>("m", &plain, [usize::MAX, 2], vec![Vec::new()]).is_err());
     }
 }

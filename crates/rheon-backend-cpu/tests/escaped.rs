@@ -11,7 +11,7 @@ use rheon_backend_cpu::{Backend, Stored as _};
 use rheon_core::{
     DType, Dense, DenseLayout, ExpertCatalog, HostMatrix as _, Layout as _, Picks, Priority,
     QuantFormat, RecordArithmetic, RouteRow, Routing, Set, TensorDesc, TensorSource, TensorView,
-    WeightArithmetic, escape, escaped,
+    WeightArithmetic, escape, escaped, named,
 };
 use rheon_experts::{OnDemand, SourceReader};
 use rheon_layers_base::Linear;
@@ -58,9 +58,7 @@ impl Source {
         let (layout, parts) = escape(&DenseLayout::Plain(DType::BF16), shape, &[weight])
             .unwrap()
             .unwrap();
-        let descs = layout.parts(shape[0], shape[1]).unwrap();
-        let names = Dense::part_names(&layout, to);
-        for ((name, desc), bytes) in names.into_iter().zip(descs).zip(parts) {
+        for (name, desc, bytes) in named::<Dense>(to, &layout, shape, parts).unwrap() {
             self.0.insert(name, (desc, bytes));
         }
         match layout {

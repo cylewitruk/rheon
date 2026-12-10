@@ -196,6 +196,150 @@ impl Weights {
     }
 }
 
+/// Widths of a wider made-up model: its hidden size, and its feeds' intermediate size.
+#[derive(Clone, Copy)]
+struct Widths {
+    hidden: usize,
+    inner: usize,
+}
+
+/// The wider model's document, with a layer that guesses further ahead if `drafts`.
+fn wide_document(Widths { hidden, inner }: Widths, drafts: bool) -> String {
+    let (layers, feeds, nextn) = if drafts {
+        (
+            r#""linear_attention", "deepseek_sparse_attention", "deepseek_sparse_attention""#,
+            r#""dense", "sparse", "sparse""#,
+            r#", "num_nextn_predict_layers": 1"#,
+        )
+    } else {
+        (
+            r#""linear_attention", "deepseek_sparse_attention""#,
+            r#""dense", "sparse""#,
+            "",
+        )
+    };
+    format!(
+        r#"{{
+            "hidden_size": {hidden}, "num_hidden_layers": 2{nextn}, "vocab_size": 11, "rms_norm_eps": 1e-5,
+            "layer_types": [{layers}], "mlp_layer_types": [{feeds}],
+            "num_attention_heads": 2, "q_lora_rank": 32, "kv_lora_rank": 32, "qk_nope_head_dim": 4, "v_head_dim": 16,
+            "index_n_heads": 2, "index_head_dim": 3, "index_topk": 4, "index_kpool": 2,
+            "linear_attn_config": {{"num_heads": 2, "head_dim": 16, "short_conv_kernel_size": 3}},
+            "n_routed_experts": 5, "num_experts_per_tok": 2, "moe_intermediate_size": {inner}, "intermediate_size": {inner},
+            "n_shared_experts": 1, "routed_scaling_factor": 1.5, "swiglu_limit": 2.0, "hc_mult": 3
+        }}"#
+    )
+}
+
+impl Weights {
+    /// The wider model's weights, with a layer that guesses further ahead if `drafts`: each matrix stored as `matrix` stores it, the
+    /// routed experts' as `expert` does.
+    #[expect(clippy::type_complexity, reason = "a table of names and shapes")]
+    fn wide(
+        Widths { hidden, inner }: Widths,
+        drafts: bool,
+        matrix: fn(&mut Self, &str, usize, usize),
+        expert: fn(&mut Self, &str, usize, usize),
+    ) -> Self {
+        let mut w = Self::default();
+        let p = "model.language_model.";
+        matrix(&mut w, &format!("{p}embed_tokens"), VOCAB, hidden);
+        matrix(&mut w, "lm_head", VOCAB, hidden);
+        w.add(&format!("{p}norm.weight"), &[hidden]);
+        for layer in 0..2 + usize::from(drafts) {
+            let l = format!("{p}layers.{layer}");
+            for norm in ["input_layernorm", "post_attention_layernorm"] {
+                w.add(&format!("{l}.{norm}.weight"), &[hidden]);
+            }
+            for part in ["attn", "ffn"].into_iter().filter(|_| layer < 2) {
+                w.add(&format!("{l}.hc_{part}_fn"), &[15, 3 * hidden]);
+                w.add(&format!("{l}.hc_{part}_base"), &[15]);
+                w.add(&format!("{l}.hc_{part}_scale"), &[3]);
+            }
+            let a = format!("{l}.self_attn");
+            let (matrices, tensors): (&[(&str, usize, usize)], &[(&str, &[usize])]) = if layer == 0
+            {
+                (
+                    &[
+                        ("q_proj", 32, hidden),
+                        ("k_proj", 32, hidden),
+                        ("v_proj", 32, hidden),
+                        ("f_a_proj", 32, hidden),
+                        ("f_b_proj", 32, 32),
+                        ("g_a_proj", 32, hidden),
+                        ("g_b_proj", 32, 32),
+                        ("b_proj", 2, hidden),
+                        ("o_proj", hidden, 32),
+                    ],
+                    &[
+                        ("q_conv1d.weight", &[32, 1, 3]),
+                        ("k_conv1d.weight", &[32, 1, 3]),
+                        ("v_conv1d.weight", &[32, 1, 3]),
+                        ("A_log", &[2]),
+                        ("dt_bias", &[32]),
+                        ("o_norm.weight", &[16]),
+                    ],
+                )
+            } else {
+                (
+                    &[
+                        ("q_a_proj", 32, hidden),
+                        ("q_b_proj", 8, 32),
+                        ("kv_a_proj_with_mqa", 32, hidden),
+                        ("kv_b_proj", 40, 32),
+                        ("o_proj", hidden, 32),
+                        ("indexer.wq_b", 6, 32),
+                        ("indexer.wk", 3, hidden),
+                        ("indexer.weights_proj", 2, hidden),
+                    ],
+                    &[
+                        ("q_a_layernorm.weight", &[32]),
+                        ("kv_a_layernorm.weight", &[32]),
+                        ("indexer.k_norm.weight", &[3]),
+                        ("indexer.k_norm.bias", &[3]),
+                        ("indexer.index_kpool_compress_gate", &[3, hidden]),
+                        ("indexer.index_kpool_compress_ape", &[2, 3]),
+                    ],
+                )
+            };
+            for (name, rows, cols) in matrices {
+                matrix(&mut w, &format!("{a}.{name}"), *rows, *cols);
+            }
+            for (name, shape) in tensors {
+                w.add(&format!("{a}.{name}"), shape);
+            }
+            let swiglu = |w: &mut Self, name: &str, store: fn(&mut Self, &str, usize, usize)| {
+                store(w, &format!("{name}.gate_proj"), inner, hidden);
+                store(w, &format!("{name}.up_proj"), inner, hidden);
+                store(w, &format!("{name}.down_proj"), hidden, inner);
+            };
+            if layer == 2 {
+                for norm in ["enorm", "hnorm", "shared_head.norm"] {
+                    w.add(&format!("{l}.{norm}.weight"), &[hidden]);
+                }
+                matrix(&mut w, &format!("{l}.eh_proj"), hidden, 2 * hidden);
+            }
+            if layer == 0 {
+                swiglu(&mut w, &format!("{l}.mlp"), matrix);
+            } else {
+                swiglu(&mut w, &format!("{l}.mlp.shared_experts"), matrix);
+                for e in 0..EXPERTS {
+                    swiglu(&mut w, &format!("{l}.mlp.experts.{e}"), expert);
+                }
+                w.add(
+                    &format!("{l}.mlp.gate.weight"),
+                    &[usize::from(EXPERTS), hidden],
+                );
+                let bias = format!("{l}.mlp.gate.e_score_correction_bias");
+                let desc = TensorDesc::new(DType::F32, [usize::from(EXPERTS)]);
+                let zeros = vec![0; desc.byte_len()];
+                w.0.insert(bias, (desc, zeros));
+            }
+        }
+        w
+    }
+}
+
 /// The document, with a layer that guesses further ahead.
 fn drafting(t: DType) -> Config {
     let document = document().replace(
@@ -1852,7 +1996,10 @@ mod quantized {
 
     use super::*;
 
-    const WIDE: usize = 64;
+    const WIDTHS: Widths = Widths {
+        hidden: 64,
+        inner: 32,
+    };
     const GROUP: usize = 32;
 
     type Packed = <Preset<Affine> as Parts>::Experts;
@@ -1878,19 +2025,6 @@ mod quantized {
                 .fetch_add(usize::from(part == 0), Ordering::SeqCst);
             self.reader.read(key, part)
         }
-    }
-
-    fn document() -> String {
-        r#"{
-            "hidden_size": 64, "num_hidden_layers": 2, "vocab_size": 11, "rms_norm_eps": 1e-5,
-            "layer_types": ["linear_attention", "deepseek_sparse_attention"], "mlp_layer_types": ["dense", "sparse"],
-            "num_attention_heads": 2, "q_lora_rank": 32, "kv_lora_rank": 32, "qk_nope_head_dim": 4, "v_head_dim": 16,
-            "index_n_heads": 2, "index_head_dim": 3, "index_topk": 4, "index_kpool": 2,
-            "linear_attn_config": {"num_heads": 2, "head_dim": 16, "short_conv_kernel_size": 3},
-            "n_routed_experts": 5, "num_experts_per_tok": 2, "moe_intermediate_size": 32, "intermediate_size": 32,
-            "n_shared_experts": 1, "routed_scaling_factor": 1.5, "swiglu_limit": 2.0, "hc_mult": 3
-        }"#
-        .into()
     }
 
     fn format() -> Affine {
@@ -1924,101 +2058,13 @@ mod quantized {
             }
         }
 
-        #[expect(clippy::type_complexity, reason = "a table of names and shapes")]
         fn quantized() -> Self {
-            let mut w = Self::default();
-            let p = "model.language_model.";
-            w.add_quantized(&format!("{p}embed_tokens"), VOCAB, WIDE);
-            w.add_quantized("lm_head", VOCAB, WIDE);
-            w.add(&format!("{p}norm.weight"), &[WIDE]);
-            for layer in 0..2 {
-                let l = format!("{p}layers.{layer}");
-                for norm in ["input_layernorm", "post_attention_layernorm"] {
-                    w.add(&format!("{l}.{norm}.weight"), &[WIDE]);
-                }
-                for part in ["attn", "ffn"] {
-                    w.add(&format!("{l}.hc_{part}_fn"), &[15, 3 * WIDE]);
-                    w.add(&format!("{l}.hc_{part}_base"), &[15]);
-                    w.add(&format!("{l}.hc_{part}_scale"), &[3]);
-                }
-                let a = format!("{l}.self_attn");
-                let (matrices, tensors): (&[(&str, usize, usize)], &[(&str, &[usize])]) =
-                    if layer == 0 {
-                        (
-                            &[
-                                ("q_proj", 32, WIDE),
-                                ("k_proj", 32, WIDE),
-                                ("v_proj", 32, WIDE),
-                                ("f_a_proj", 32, WIDE),
-                                ("f_b_proj", 32, 32),
-                                ("g_a_proj", 32, WIDE),
-                                ("g_b_proj", 32, 32),
-                                ("b_proj", 2, WIDE),
-                                ("o_proj", WIDE, 32),
-                            ],
-                            &[
-                                ("q_conv1d.weight", &[32, 1, 3]),
-                                ("k_conv1d.weight", &[32, 1, 3]),
-                                ("v_conv1d.weight", &[32, 1, 3]),
-                                ("A_log", &[2]),
-                                ("dt_bias", &[32]),
-                                ("o_norm.weight", &[16]),
-                            ],
-                        )
-                    } else {
-                        (
-                            &[
-                                ("q_a_proj", 32, WIDE),
-                                ("q_b_proj", 8, 32),
-                                ("kv_a_proj_with_mqa", 32, WIDE),
-                                ("kv_b_proj", 40, 32),
-                                ("o_proj", WIDE, 32),
-                                ("indexer.wq_b", 6, 32),
-                                ("indexer.wk", 3, WIDE),
-                                ("indexer.weights_proj", 2, WIDE),
-                            ],
-                            &[
-                                ("q_a_layernorm.weight", &[32]),
-                                ("kv_a_layernorm.weight", &[32]),
-                                ("indexer.k_norm.weight", &[3]),
-                                ("indexer.k_norm.bias", &[3]),
-                                ("indexer.index_kpool_compress_gate", &[3, WIDE]),
-                                ("indexer.index_kpool_compress_ape", &[2, 3]),
-                            ],
-                        )
-                    };
-                for (name, rows, cols) in matrices {
-                    w.add_quantized(&format!("{a}.{name}"), *rows, *cols);
-                }
-                for (name, shape) in tensors {
-                    w.add(&format!("{a}.{name}"), shape);
-                }
-                let mut swiglu = |name: &str| {
-                    w.add_quantized(&format!("{name}.gate_proj"), 32, WIDE);
-                    w.add_quantized(&format!("{name}.up_proj"), 32, WIDE);
-                    w.add_quantized(&format!("{name}.down_proj"), WIDE, 32);
-                };
-                if layer == 0 {
-                    swiglu(&format!("{l}.mlp"));
-                } else {
-                    swiglu(&format!("{l}.mlp.shared_experts"));
-                    (0..EXPERTS).for_each(|expert| swiglu(&format!("{l}.mlp.experts.{expert}")));
-                    w.add(
-                        &format!("{l}.mlp.gate.weight"),
-                        &[usize::from(EXPERTS), WIDE],
-                    );
-                    let bias = format!("{l}.mlp.gate.e_score_correction_bias");
-                    let desc = TensorDesc::new(DType::F32, [usize::from(EXPERTS)]);
-                    let zeros = vec![0; desc.byte_len()];
-                    w.0.insert(bias, (desc, zeros));
-                }
-            }
-            w
+            Self::wide(WIDTHS, false, Self::add_quantized, Self::add_quantized)
         }
     }
 
     fn config(t: DType) -> Config {
-        serde_json::from_str::<Config>(&document())
+        serde_json::from_str::<Config>(&wide_document(WIDTHS, false))
             .unwrap()
             .with_dtype(t)
     }
@@ -2205,7 +2251,7 @@ mod quantized {
         for (layer, name) in [(0, "0.mlp"), (1, "1.mlp.shared_experts")] {
             let name = format!("model.language_model.layers.{name}.up_proj");
             let mut weights = Weights::quantized();
-            weights.add(&format!("{name}.weight"), &[32, WIDE]);
+            weights.add(&format!("{name}.weight"), &[32, WIDTHS.hidden]);
             let mut format = format();
             format.overrides.insert(name, None);
             let mut want = [true, true];
@@ -2224,7 +2270,8 @@ mod quantized {
         };
         let name = "model.language_model.layers.1.mlp.experts.3";
         assert_eq!(name, EXPERT);
-        let sideways = refused(|w| w.add_quantized(&format!("{EXPERT}.gate_proj"), WIDE, 32));
+        let sideways =
+            refused(|w| w.add_quantized(&format!("{EXPERT}.gate_proj"), WIDTHS.hidden, 32));
         assert_matches!(sideways, Error::Shape(_));
         let other = refused(|w| w.add(&format!("{EXPERT}.up_proj.scales"), &[32, 2]));
         assert_matches!(other, Error::Shape(_));
@@ -5808,5 +5855,332 @@ mod terms {
         queue.commit(batch).wait_host().unwrap();
         assert_eq!(share.to_f32s(), vec![0.0; rows * inputs]);
         assert_eq!(dc.to_f32s(), [0.0]);
+    }
+}
+
+mod escaped {
+    //! The wider model with a layer that guesses, its experts in `bf16`, plain or [escaped](rheon_core::escaped), split over ranks.
+
+    use std::mem;
+
+    use rheon_core::{DenseLayout, Described, escape, named};
+
+    use super::*;
+
+    const WIDTHS: Widths = Widths {
+        hidden: 128,
+        inner: 128,
+    };
+
+    /// A matrix of `f32` values.
+    fn plain(w: &mut Weights, name: &str, rows: usize, cols: usize) {
+        w.add(&format!("{name}.weight"), &[rows, cols]);
+    }
+
+    /// A matrix's `bf16` values, some far smaller than the rest, so that some exponents escape.
+    fn values(name: &str, rows: usize, cols: usize) -> Vec<u8> {
+        let seed: usize = name.bytes().map(usize::from).sum();
+        (0..rows * cols)
+            .flat_map(|i| {
+                let v = f32::from(u16::try_from((seed * 13 + i * 37 + i * i * 7) % 97).unwrap());
+                let v = v / 60.0 - 0.8;
+                let v = if (i + seed) % 29 == 3 { v * 1e-9 } else { v };
+                half::bf16::from_f32(v).to_le_bytes()
+            })
+            .collect()
+    }
+
+    /// A matrix of `bf16` values.
+    fn bf16(w: &mut Weights, name: &str, rows: usize, cols: usize) {
+        let desc = TensorDesc::new(DType::BF16, [rows, cols]);
+        w.0.insert(format!("{name}.weight"), (desc, values(name, rows, cols)));
+    }
+
+    /// The same matrix, escaped.
+    fn escaped(w: &mut Weights, name: &str, rows: usize, cols: usize) {
+        let bytes = values(name, rows, cols);
+        let view = TensorView::new(TensorDesc::new(DType::BF16, [rows, cols]), &bytes).unwrap();
+        let (layout, parts) = escape(&DenseLayout::Plain(DType::BF16), [rows, cols], &[view])
+            .unwrap()
+            .unwrap();
+        for (name, desc, bytes) in named::<Dense>(name, &layout, [rows, cols], parts).unwrap() {
+            w.0.insert(name, (desc, bytes));
+        }
+    }
+
+    /// The model's weights, its routed experts escaped or not.
+    fn weights(escaping: bool) -> Weights {
+        let expert = if escaping { escaped } else { bf16 };
+        Weights::wide(WIDTHS, true, plain, expert)
+    }
+
+    fn config() -> Config {
+        serde_json::from_str::<Config>(&wide_document(WIDTHS, true))
+            .unwrap()
+            .with_dtype(DType::F32)
+            .with_profile(Profile::Native)
+    }
+
+    fn catalog(weights: &impl TensorSource) -> Arc<ExpertCatalog<Routed>> {
+        Arc::new(rheon_arch_glm5::catalog(&config(), &Dense, weights).unwrap())
+    }
+
+    /// The expert a tensor of `name` is part of, if any.
+    fn expert_of(name: &str) -> Option<ExpertKey> {
+        let (_, rest) = name.split_once(".layers.")?;
+        let (layer, rest) = rest.split_once('.')?;
+        let (_, rest) = rest.split_once("mlp.experts.")?;
+        let (expert, _) = rest.split_once('.')?;
+        Some(ExpertKey {
+            layer: layer.parse().ok()?,
+            expert: expert.parse().ok()?,
+        })
+    }
+
+    /// Of `weights`, those `here` keeps, and the names and descriptors alone of the experts' tensors it doesn't.
+    fn split(
+        weights: Weights,
+        here: impl Fn(ExpertKey) -> bool,
+    ) -> (Weights, Vec<(String, TensorDesc)>) {
+        let (kept, others): (HashMap<_, _>, HashMap<_, _>) =
+            (weights.0.into_iter()).partition(|(name, _)| expert_of(name).is_none_or(&here));
+        let descs = others.into_iter().map(|(name, (desc, _))| (name, desc));
+        (Weights(kept), descs.collect())
+    }
+
+    /// Ranks `1..` serving every expert from stores of their own: each escaped or not as `escaping` says, with `slots` slots.
+    fn serving(
+        escaping: &[bool],
+        slots: &[u32],
+    ) -> (BTreeMap<u16, Requester>, Vec<thread::JoinHandle<usize>>) {
+        (1..)
+            .zip(escaping.iter().zip(slots))
+            .map(|(rank, (&escaping, &slots))| {
+                let (requester, link) = rheon_transport_inproc::link();
+                let server = thread::spawn(move || {
+                    let (backend, weights) = (Backend::new(), weights(escaping));
+                    let queue = backend.new_queue().unwrap();
+                    let catalog = catalog(&weights);
+                    let reader = SourceReader::new(Arc::clone(&catalog), weights);
+                    let store = OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap();
+                    rheon_parallel_expert::serve(&link, &backend, &queue, &catalog, &store).unwrap()
+                });
+                ((rank, requester), server)
+            })
+            .unzip()
+    }
+
+    /// Rank 0 of `1 + peers.len()`: the odd experts on the peers if any, each escaped or not as `peers` says, with the budgets
+    /// `slots`; rank 0 holds the even ones, escaped if `ours`, and describes the others as their owner stores them.
+    struct Routing {
+        own: Weights,
+        described: Described,
+        placement: Placement,
+        links: BTreeMap<u16, Requester>,
+        servers: Vec<thread::JoinHandle<usize>>,
+    }
+
+    impl Routing {
+        fn new(ours: bool, peers: &[bool], slots: &[u32]) -> Self {
+            let ranks = u16::try_from(peers.len() + 1).unwrap();
+            let owner = move |key: ExpertKey| match key.expert % 2 {
+                1 if ranks > 1 => 1 + key.expert / 2 % (ranks - 1),
+                _ => 0,
+            };
+            let (own, _) = split(weights(ours), |key| owner(key) == 0);
+            // Each peer's experts as that peer stores them.
+            let descs = (1..ranks).flat_map(|rank| {
+                let escaping = peers[usize::from(rank) - 1];
+                split(weights(escaping), |key| owner(key) != rank).1
+            });
+            let described = Described::new(descs, Vec::new());
+            let catalog = catalog(&Layered(&own, &described));
+            let layers = (catalog.layers()).map(|(layer, experts)| (layer, experts.count()));
+            let placement = Placement::by_rule(0, layers, owner);
+            let (links, servers) = serving(peers, slots);
+            Self {
+                own,
+                described,
+                placement,
+                links,
+                servers,
+            }
+        }
+
+        fn catalog(&self) -> Arc<ExpertCatalog<Routed>> {
+            catalog(&Layered(&self.own, &self.described))
+        }
+
+        /// A store of rank 0's own experts.
+        fn store(&self) -> Store {
+            let reader = SourceReader::new(self.catalog(), self.own.clone());
+            OnDemand::new(Arc::new(Backend::new()), 8, reader).unwrap()
+        }
+
+        /// The model on rank 0, with drafts, its experts in `experts`.
+        fn model<S>(&self, experts: S) -> Glm5<Backend, Preset<Dense>, S> {
+            let source = Layered(&self.own, &self.described);
+            let backend = Arc::new(Backend::new());
+            let catalog = self.catalog();
+            let coverage = Coverage::default();
+            Glm5::load(
+                backend,
+                config(),
+                &Dense,
+                &source,
+                catalog,
+                experts,
+                &coverage,
+            )
+            .unwrap()
+            .with_drafts(&Dense, &source, &coverage)
+            .unwrap()
+        }
+
+        /// The pass that asks the peers for theirs, rank 0's own from `experts`.
+        fn pass<S>(&mut self, experts: S) -> ExpertParallel<Backend, Routed, Requester, S> {
+            let links = mem::take(&mut self.links);
+            ExpertParallel::new(
+                Arc::new(Backend::new()),
+                self.placement.clone(),
+                links,
+                experts,
+            )
+        }
+
+        /// An engine of the model, asking the peers.
+        fn engine(&mut self) -> SplitEngine {
+            let store = Arc::new(self.store());
+            let model: SharedModel = self.model(Arc::clone(&store));
+            let config = model.config().clone();
+            let pass = self.pass(store);
+            let state = model.state().unwrap();
+            let backend = Arc::new(Backend::new());
+            let queue = backend.new_queue().unwrap();
+            rheon_sched_single::Engine::new(
+                backend,
+                model,
+                config,
+                state,
+                queue,
+                pass,
+                settings(),
+                (),
+            )
+            .unwrap()
+        }
+
+        /// The raw logits of every head of a conversation run a step at a time, asking the peers: a prompt in two chunks, a decode,
+        /// a check kept whole, one kept only to its first token, and a decode after it.
+        fn logits(&mut self) -> Vec<Vec<u8>> {
+            let model: Model = self.model(self.store());
+            let store = self.store();
+            let pass = self.pass(store);
+            let mut sequence = sequence(&model);
+            let mut out = Vec::new();
+            for (tokens, kept, next) in [
+                (&TOKENS[..5], 5, None),
+                (&TOKENS[5..], 4, None),
+                (&[7][..], 1, Some(2)),
+                (&[2, 8, 4][..], 3, Some(1)),
+                (&[1, 6, 3][..], 1, Some(5)),
+                (&[5][..], 1, Some(0)),
+            ] {
+                let step = (tokens, kept, next);
+                let (rows, guess, _) =
+                    guess_step_passing(&model, &pass, &mut sequence, step, (kept, &[])).unwrap();
+                // A prompt chunk guesses nothing; a decode and a check guess the next token.
+                assert_eq!(guess.is_some(), next.is_some());
+                out.push(rows);
+                out.extend(guess);
+            }
+            out
+        }
+
+        /// How many requests each peer answered, once what asked them is gone.
+        fn answered(self) -> Vec<usize> {
+            self.servers
+                .into_iter()
+                .map(|s| s.join().unwrap())
+                .collect()
+        }
+    }
+
+    /// Each pick of a conversation, with the log probabilities it reports as bits: the prompt, picks, a given draft and picks again.
+    fn talk(engine: &mut SplitEngine) -> Vec<Vec<u32>> {
+        let all = Chooser {
+            logprobs: Some(u8::try_from(VOCAB - 1).unwrap()),
+            ..Chooser::greedy()
+        };
+        let pick = |engine: &mut SplitEngine| {
+            let pick = TokenEngine::decode(engine, &all, &Limit::None).unwrap();
+            let logprobs = pick.logprobs.unwrap();
+            let mut bits = vec![pick.token, logprobs.chosen.to_bits()];
+            bits.extend(
+                logprobs
+                    .top
+                    .iter()
+                    .flat_map(|l| [l.token, l.logprob.to_bits()]),
+            );
+            bits
+        };
+        engine.read(&TOKENS).unwrap();
+        let mut said: Vec<Vec<u32>> = (0..4).map(|_| pick(engine)).collect();
+        // Greedy picks, the model checking its own drafts.
+        said.extend((0..4).map(|_| vec![engine.decode().unwrap()]));
+        // A given draft it agrees with: its own next picks, found and gone back from. A held pick comes before the draft.
+        let ready = usize::from(matches!(engine.held(), Held::Ready(_)));
+        let point = engine.checkpoint();
+        let right: Vec<u32> = (0..4).map(|_| engine.decode().unwrap()).collect();
+        engine.restore(point).unwrap();
+        let kept = engine.check(&right[ready..ready + 2]).unwrap();
+        assert_eq!(kept, right[..ready + 3], "{right:?}");
+        said.push(kept);
+        // A given draft it turns down; then picks again.
+        said.push(engine.check(&[0, 0, 0]).unwrap());
+        said.extend((0..4).map(|_| pick(engine)));
+        said
+    }
+
+    #[test]
+    fn ranks_of_plain_and_escaped_experts_give_one_plain_ranks_logits() {
+        // Every routed expert's matrices escape some exponents.
+        let escaping = catalog(&weights(true));
+        for (layer, experts) in escaping.layers() {
+            for expert in 0..u16::try_from(experts.count()).unwrap() {
+                let layout = escaping.layout(ExpertKey { layer, expert }).unwrap();
+                let escapes = layout.matrices().iter().map(|m| match m.layout {
+                    DenseLayout::Escaped { escapes } => escapes,
+                    DenseLayout::Plain(_) => 0,
+                });
+                assert!(escapes.clone().all(|n| n > 0), "{layer}.{expert}");
+            }
+        }
+        let cases = [
+            (true, &[][..], &[][..]),
+            (false, &[true][..], &[3][..]),
+            (true, &[false][..], &[10][..]),
+            (true, &[true, false][..], &[2, 6][..]),
+            (false, &[true, true][..], &[5, 1][..]),
+        ];
+        // Every head's logits, step by step.
+        let want = Routing::new(false, &[], &[]).logits();
+        for (ours, peers, slots) in cases {
+            let mut routing = Routing::new(ours, peers, slots);
+            assert_eq!(routing.logits(), want, "ours {ours}, peers {peers:?}");
+            let answered = routing.answered();
+            assert!(answered.iter().all(|&n| n > 0), "{answered:?}");
+        }
+        // Through the engine: its picks, their log probabilities, the model's own drafts, and a given draft it turns down.
+        let want = talk(&mut Routing::new(false, &[], &[]).engine());
+        assert!(want[9].len() < 4, "the draft is taken: {:?}", want[9]);
+        for (ours, peers, slots) in cases {
+            let mut routing = Routing::new(ours, peers, slots);
+            let mut engine = routing.engine();
+            assert_eq!(talk(&mut engine), want, "ours {ours}, peers {peers:?}");
+            drop(engine);
+            let answered = routing.answered();
+            assert!(answered.iter().all(|&n| n > 0), "{answered:?}");
+        }
     }
 }
