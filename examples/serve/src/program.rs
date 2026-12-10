@@ -15,8 +15,16 @@ use std::{
 };
 
 use rheon::{
+    Engine,
     chat::Format,
-    ready::{glm5_flash, qwen4},
+    family::{Family as _, Folder},
+    metal::Backend,
+    ready::{
+        builder::{ReadyAlone, ReadyRouted},
+        glm5::Glm5,
+        metal::{Link, connect},
+        qwen4::Qwen4,
+    },
     safetensors::{Checkpoint, Mmap},
     sample::{Chooser, Limit, Pick, Read, Reading, TokenEngine},
 };
@@ -203,14 +211,14 @@ pub fn main() -> Result<(), Box<dyn Error>> {
     let text = args.text().to_path_buf();
     match args.family.as_str() {
         "glm5" => {
-            let mut layers = glm5_flash::layers();
+            let mut layers = Glm5::layers();
             if let Some(file) = &args.settings {
                 layers = layers.file(file);
             }
             for change in &args.changes {
                 layers = layers.change(change)?;
             }
-            let settings = glm5_flash::settings(layers)?.settings;
+            let settings = Glm5::settings(layers)?.settings;
             let (model, role) = (args.model.clone(), args.role);
             serve(
                 &args,
@@ -218,30 +226,26 @@ pub fn main() -> Result<(), Box<dyn Error>> {
                 rheon::glm5::chat::format(&text)?,
                 move || {
                     let checkpoint = leaked(&model)?;
-                    let folder = glm5_flash::Folder {
-                        dir: &model,
-                        tensors: checkpoint,
-                    };
+                    let builder = Engine::builder()
+                        .with_backend(Backend::new()?)
+                        .with_model::<Glm5, _>(Folder::new(&model, checkpoint))
+                        .with_settings(settings);
                     Ok(match role {
-                        Role::Alone => Ready::Glm5Alone(glm5_flash::alone(&folder, &settings)?),
-                        Role::Lead => {
-                            Ready::Glm5Lead(glm5_flash::lead(&folder, &settings, |linking| {
-                                linking.connect(true)
-                            })?)
-                        }
+                        Role::Alone => Ready::Glm5Alone(builder.build()?),
+                        Role::Lead => Ready::Glm5Lead(builder.routing(connect(true)).build()?),
                     })
                 },
             )
         }
         "qwen4" => {
-            let mut layers = qwen4::layers();
+            let mut layers = Qwen4::layers();
             if let Some(file) = &args.settings {
                 layers = layers.file(file);
             }
             for change in &args.changes {
                 layers = layers.change(change)?;
             }
-            let settings = qwen4::settings(layers)?.settings;
+            let settings = Qwen4::settings(layers)?.settings;
             let (model, experts, role) = (args.model.clone(), args.experts.clone(), args.role);
             let format = rheon::qwen4::chat::Qwen4::from_folder(&text)?;
             serve(&args, config, format, move || {
@@ -253,16 +257,17 @@ pub fn main() -> Result<(), Box<dyn Error>> {
                     }
                     None => None,
                 };
-                let folder = qwen4::Folder {
-                    dir,
-                    tensors: leaked(dir)?,
+                let folder = Folder {
                     experts,
+                    ..Folder::new(dir, leaked(dir)?)
                 };
+                let builder = Engine::builder()
+                    .with_backend(Backend::new()?)
+                    .with_model::<Qwen4, _>(folder)
+                    .with_settings(settings);
                 Ok(match role {
-                    Role::Alone => Ready::Qwen4Alone(qwen4::alone(&folder, &settings)?),
-                    Role::Lead => Ready::Qwen4Lead(qwen4::lead(&folder, &settings, |linking| {
-                        linking.connect(true)
-                    })?),
+                    Role::Alone => Ready::Qwen4Alone(builder.build()?),
+                    Role::Lead => Ready::Qwen4Lead(builder.routing(connect(true)).build()?),
                 })
             })
         }
@@ -360,10 +365,10 @@ fn same(a: &[u32], b: &[u32]) -> bool {
 
 /// A family's ready-made engine, alone or leading.
 enum Ready {
-    Glm5Alone(glm5_flash::Single),
-    Glm5Lead(glm5_flash::Lead),
-    Qwen4Alone(qwen4::Single<'static, Checkpoint<Mmap>>),
-    Qwen4Lead(qwen4::Lead<'static, Checkpoint<Mmap>>),
+    Glm5Alone(ReadyAlone<Backend, Glm5>),
+    Glm5Lead(ReadyRouted<Backend, Glm5, Link>),
+    Qwen4Alone(ReadyAlone<Backend, Qwen4>),
+    Qwen4Lead(ReadyRouted<Backend, Qwen4, Link>),
 }
 
 /// `$body` with `$engine` bound to `$ready`'s engine, whichever it is.
@@ -394,9 +399,9 @@ impl Ready {
     /// Lets go of what it holds, closing a lead's link to the serving rank.
     fn finish(self) -> Result<(), rheon::Error> {
         match self {
-            Self::Glm5Alone(single) => single.finish(),
+            Self::Glm5Alone(single) => single.finish(Ok(())),
             Self::Glm5Lead(lead) => lead.finish(Ok(())),
-            Self::Qwen4Alone(single) => single.finish(),
+            Self::Qwen4Alone(single) => single.finish(Ok(())),
             Self::Qwen4Lead(lead) => lead.finish(Ok(())),
         }
     }

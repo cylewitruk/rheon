@@ -6,11 +6,14 @@ use rheon::{
     Backend, Drive, Queue, ReadBack, SequenceState, TensorSource,
     base::{BestTokens, ChoosingOn},
     experts_store::Recording,
+    family::{Family as _, Folder},
     lower::Lower,
+    metal,
     plan::{Pass, Takes},
     ready::{
         self,
-        glm5_flash::{self, Folder},
+        glm5::{self, Glm5},
+        metal::connect,
     },
     safetensors::Checkpoint,
     sample::Chooser,
@@ -74,14 +77,14 @@ impl Args {
 
 pub fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::read()?;
-    let mut layers = glm5_flash::layers();
+    let mut layers = Glm5::layers();
     if let Some(file) = &args.settings {
         layers = layers.file(file);
     }
     for change in &args.changes {
         layers = layers.change(change)?;
     }
-    let read = glm5_flash::settings(layers)?;
+    let read = Glm5::settings(layers)?;
     let settings = read.settings;
     println!(
         "{}",
@@ -89,9 +92,12 @@ pub fn main() -> Result<(), Box<dyn Error>> {
     );
     // SAFETY: nothing changes the model's files while this runs.
     let checkpoint = unsafe { Checkpoint::map(&args.model) }?;
-    let folder = Folder {
-        dir: &args.model,
-        tensors: &checkpoint,
+    let folder = Folder::new(&args.model, &checkpoint);
+    let builder = || -> rheon::Result<_> {
+        Ok(rheon::Engine::builder()
+            .with_backend(metal::Backend::new()?)
+            .with_model::<Glm5, _>(Folder::new(&args.model, &checkpoint))
+            .with_settings(settings.clone()))
     };
     let begun = Instant::now();
     let mark = |what: &str| {
@@ -103,7 +109,7 @@ pub fn main() -> Result<(), Box<dyn Error>> {
     match args.role.as_str() {
         "migrate" | "verify" => migrating(&args, &folder, &settings)?,
         "alone" => {
-            let mut single = glm5_flash::alone(&folder, &settings)?;
+            let mut single = builder()?.build()?;
             mark("alone");
             let recording = single.recording();
             run(single.engine(), &args.tokens, args.new, recording)?;
@@ -112,10 +118,10 @@ pub fn main() -> Result<(), Box<dyn Error>> {
                 json!({"layers_asked_ready_late": single.marks().layers(), "guessed_new": single.guessed(), "accuracy": single.accuracy(),
                     "read_bytes": single.read(), "reads": single.reads(), "room": single.room()})
             );
-            single.finish()?;
+            single.finish(Ok(()))?;
         }
         "lead" => {
-            let mut lead = glm5_flash::lead(&folder, &settings, |linking| linking.connect(true))?;
+            let mut lead = builder()?.routing(connect(true)).build()?;
             mark("lead");
             let recording = lead.recording();
             let done = run(lead.engine(), &args.tokens, args.new, recording);
@@ -134,11 +140,13 @@ pub fn main() -> Result<(), Box<dyn Error>> {
             );
         }
         "helper" => {
-            let served = glm5_flash::helper(&folder, &settings, |linking| {
-                let link = linking.connect(false);
-                mark("connected");
-                link
-            })?;
+            let served = builder()?
+                .serving(|backend: &_, link: &_| {
+                    let link = connect(false)(backend, link);
+                    mark("connected");
+                    link
+                })
+                .serve_experts()?;
             println!(
                 "{}",
                 json!({"served": served.answered, "marks_count_us": served.marks, "layers_asked_ready_late": served.layers,
@@ -155,15 +163,15 @@ pub fn main() -> Result<(), Box<dyn Error>> {
 fn migrating<T: TensorSource>(
     args: &Args,
     folder: &Folder<'_, T>,
-    settings: &glm5_flash::Settings,
+    settings: &glm5::Settings,
 ) -> Result<(), Box<dyn Error>> {
     let to = args.to.as_deref().ok_or("--to")?;
     if args.role == "verify" {
-        let manifest = glm5_flash::verify_experts(folder, settings, to)?;
+        let manifest = glm5::verify_experts(folder, settings, to)?;
         println!("{}", json!({"verified": manifest.experts.len()}));
         return Ok(());
     }
-    let manifest = glm5_flash::migrate(folder, settings, to, Some(|at| eprintln!("{at:?}")))?;
+    let manifest = glm5::migrate(folder, settings, to, Some(|at| eprintln!("{at:?}")))?;
     println!(
         "{}",
         json!({"migrated": manifest.experts.len(), "shards": manifest.shards.len(), "weights": manifest.model.as_ref().map(|model| model.weights.len()), "files": manifest.model.as_ref().map(|model| model.files.len())})

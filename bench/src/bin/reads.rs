@@ -43,14 +43,19 @@ mod macos {
             Recording, SourceReader,
             recording::{self, Line},
         },
-        ready::glm5_flash::{self, Folder},
+        family::{Family as _, Folder},
+        metal::Backend,
+        ready::{
+            builder::Prepare as _,
+            glm5::{self, Glm5},
+        },
         safetensors::Checkpoint,
     };
     use rheon_bench::stats::Draws;
     use serde_json::json;
 
     /// Lets go of the store's checker when dropped.
-    struct Stopping<'a>(&'a glm5_flash::Store);
+    struct Stopping<'a>(&'a rheon::ready::builder::Store<Backend, glm5::Experts>);
 
     impl Drop for Stopping<'_> {
         fn drop(&mut self) {
@@ -121,23 +126,22 @@ mod macos {
 
     pub fn main() -> Result<(), Box<dyn Error>> {
         let args = Args::read()?;
-        let mut layers = glm5_flash::layers();
+        let mut layers = Glm5::layers();
         if let Some(file) = &args.settings {
             layers = layers.file(file);
         }
         for change in &args.changes {
             layers = layers.change(change)?;
         }
-        let mut settings = glm5_flash::settings(layers)?.settings;
+        let mut settings = Glm5::settings(layers)?.settings;
         // The replay's own recording stays in memory: the input's file is never its output.
         settings.store.record = None;
         // SAFETY: nothing changes the model's files while this runs.
         let checkpoint = unsafe { Checkpoint::map(&args.model) }?;
-        let folder = Folder {
-            dir: &args.model,
-            tensors: &checkpoint,
-        };
-        let stored = glm5_flash::stored(&folder, &settings)?;
+        let folder = Folder::new(&args.model, &checkpoint);
+        let keep_freed = settings.store.keep_freed_mib << 20;
+        let (backend, _awake) = Backend::new()?.prepare(&settings.host, keep_freed)?;
+        let stored = glm5::stored(backend, &folder, &settings)?;
         if let Some(random) = args.random {
             return asked_at_random(&stored, random);
         }
@@ -208,7 +212,7 @@ mod macos {
     /// Asks `stored` for random experts, seeded: `warm` requests untimed, then `timed` that are; prints how the timed ones went, with
     /// the bytes and reads of each copy over them.
     fn asked_at_random(
-        stored: &glm5_flash::Stored,
+        stored: &glm5::Stored<Backend>,
         (seed, warm, timed): (u64, usize, usize),
     ) -> Result<(), Box<dyn Error>> {
         let per_token = stored.per_token;

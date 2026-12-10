@@ -1777,6 +1777,7 @@ dependencies = [
  "rheon-states",
  "rheon-tokens",
  "rheon-transport",
+ "rheon-transport-inproc",
  "rheon-transport-jaccl",
  "rheon-weights-safetensors",
  "serde",

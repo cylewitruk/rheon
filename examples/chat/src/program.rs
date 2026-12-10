@@ -3,11 +3,14 @@
 use std::{env, error::Error, fs, path::PathBuf};
 
 use rheon::{
+    Engine,
     chat::{
         Choosing, Conversation, Event, Finish, Format, Message, Reply, Report, Request, Settings,
         ToolChoice, run,
     },
-    ready::{glm5_flash, qwen4},
+    family::{Family as _, Folder},
+    metal::Backend,
+    ready::{glm5::Glm5, qwen4::Qwen4},
     safetensors::Checkpoint,
     sample::{Penalties, TokenEngine},
 };
@@ -67,19 +70,19 @@ pub fn main() -> Result<(), Box<dyn Error>> {
     let checkpoint = unsafe { Checkpoint::map(&args.model) }?;
     match args.family.as_str() {
         "glm5" => {
-            let mut layers = glm5_flash::layers();
+            let mut layers = Glm5::layers();
             if let Some(file) = &args.settings {
                 layers = layers.file(file);
             }
             for change in &args.changes {
                 layers = layers.change(change)?;
             }
-            let settings = glm5_flash::settings(layers)?.settings;
-            let folder = glm5_flash::Folder {
-                dir: &args.model,
-                tensors: &checkpoint,
-            };
-            let mut single = glm5_flash::alone(&folder, &settings)?;
+            let settings = Glm5::settings(layers)?.settings;
+            let mut single = Engine::builder()
+                .with_backend(Backend::new()?)
+                .with_model::<Glm5, _>(Folder::new(&args.model, &checkpoint))
+                .with_settings(settings)
+                .build()?;
             talk(
                 &rheon::glm5::chat::format(&text)?,
                 single.engine(),
@@ -88,26 +91,29 @@ pub fn main() -> Result<(), Box<dyn Error>> {
             )
         }
         "qwen4" => {
-            let mut layers = qwen4::layers();
+            let mut layers = Qwen4::layers();
             if let Some(file) = &args.settings {
                 layers = layers.file(file);
             }
             for change in &args.changes {
                 layers = layers.change(change)?;
             }
-            let settings = qwen4::settings(layers)?.settings;
+            let settings = Qwen4::settings(layers)?.settings;
             // SAFETY: nor the quantized experts'.
             let experts = args
                 .experts
                 .as_deref()
                 .map(|dir| unsafe { Checkpoint::map(dir) })
                 .transpose()?;
-            let folder = qwen4::Folder {
-                dir: &args.model,
-                tensors: &checkpoint,
+            let folder = Folder {
                 experts: args.experts.as_deref().zip(experts.as_ref()),
+                ..Folder::new(&args.model, &checkpoint)
             };
-            let mut single = qwen4::alone(&folder, &settings)?;
+            let mut single = Engine::builder()
+                .with_backend(Backend::new()?)
+                .with_model::<Qwen4, _>(folder)
+                .with_settings(settings)
+                .build()?;
             talk(
                 &rheon::qwen4::chat::Qwen4::from_folder(&text)?,
                 single.engine(),

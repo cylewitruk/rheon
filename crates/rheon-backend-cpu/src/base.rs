@@ -9,8 +9,8 @@ use rheon_core::{
 };
 use rheon_layers_base::{
     Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, DecideTokens,
-    Elementwise, Embedding, ExactLinear, Linear, NormParams, Outcome, RmsNorm, RmsNormOnce,
-    RoundBlocks, RowBlockMax, Unary, check_row_block_max,
+    Elementwise, Embedding, ExactLinear, Linear, NormParams, Outcome, Reads, RmsNorm, RmsNormOnce,
+    RoundBlocks, RowBlockMax, Unary, Usage, check_row_block_max,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -634,6 +634,17 @@ impl Loader {
             #[cfg(feature = "quant-fp")]
             Self::Blocks(layout) => layout.matrix(shape, parts),
         }
+    }
+}
+
+/// Every layout it stores is decoded to its products' values as it is uploaded: its products read any of them.
+impl<L: Stored> Reads<L> for Backend {
+    fn reads(&self, _: Usage, _: &L) -> Result<()> {
+        Ok(())
+    }
+
+    fn key(&self) -> u32 {
+        0
     }
 }
 

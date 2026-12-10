@@ -27,23 +27,27 @@ settings = ["dep:rheon-settings"]
 safetensors = ["dep:rheon-weights-safetensors"]
 # Ready-made engines, for any architecture, backend, store and link.
 ready = ["plan", "moe", "dep:rheon-sched-single", "dep:rheon-sample", "dep:rheon-parallel-expert", "dep:rheon-transport"]
-# What ready-made engines on Metal share: experts read from disk, settings, the link between hosts.
-ready-metal = [
+# The builder, and the families built in: a model from its folder, on any backend, alone or over links to other ranks. On Unix.
+builder = [
     "ready",
-    "metal",
     "experts",
     "settings",
-    "dep:rheon-transport-jaccl",
+    "migrate",
     "safetensors",
     "dep:serde",
     "dep:serde_json",
+    "dep:rheon-predict",
 ]
+# What the builder needs on Metal: the link between hosts over Thunderbolt.
+ready-metal = ["builder", "metal", "dep:rheon-transport-jaccl"]
+# Links between ranks in one process, for tests of several ranks.
+inproc = ["dep:rheon-transport-inproc"]
 # Migrations of a model's folder to contiguous copies, with any backend: their settings and verify. On Unix.
 migrate = ["experts", "safetensors", "dep:rheon-experts-ssd", "dep:serde"]
 # The first target: GLM-5.3-Flash on Metal, alone or on two hosts over Thunderbolt.
-ready-glm5 = ["ready-metal", "migrate", "glm5", "quant-mlx", "dep:rheon-predict"]
+ready-glm5 = ["ready-metal", "glm5", "quant-mlx"]
 # Qwen4 on Metal, its experts and n-gram tables read from disk, alone or on two hosts over Thunderbolt.
-ready-qwen4 = ["ready-metal", "migrate", "qwen4", "quant-mlx", "dep:rheon-predict"]
+ready-qwen4 = ["ready-metal", "qwen4", "quant-mlx"]
 states = ["base", "dep:rheon-states"]
 # Text in, text out: tokenizers, chat formats, the chooser and the conversation runner, with each enabled family's format.
 chat = ["dep:rheon-chat", "dep:rheon-sample", "dep:rheon-tokens", "rheon-arch-glm5?/chat", "rheon-arch-qwen4?/chat"]
@@ -77,6 +81,7 @@ rheon-tokens = { workspace = true, optional = true }
 rheon-parallel-expert = { workspace = true, optional = true }
 rheon-transport = { workspace = true, optional = true }
 rheon-transport-jaccl = { workspace = true, optional = true }
+rheon-transport-inproc = { workspace = true, optional = true }
 rheon-predict = { workspace = true, optional = true }
 rheon-experts-ssd = { workspace = true, optional = true }
 rheon-weights-safetensors = { workspace = true, optional = true }

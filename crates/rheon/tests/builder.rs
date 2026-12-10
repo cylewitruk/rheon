@@ -1,0 +1,404 @@
+//! The builder on the CPU: made-up Llama and Qwen4 folders through it give the bytes of their engines made by hand; two Qwen4 ranks in
+//! one process, of uneven budgets and with the routing rank holding part of its experts, give one rank's; ranks that don't run the
+//! same model fail, both of them, before descriptions are taken; settings read as each family's root says.
+
+#![cfg(all(
+    unix,
+    feature = "builder",
+    feature = "cpu",
+    feature = "inproc",
+    feature = "llama",
+    feature = "qwen4",
+    feature = "quant-mlx"
+))]
+
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::{Path, PathBuf},
+    process,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+};
+
+use rheon::{
+    Backend as _, Dense, Engine, ExpertKey, Result,
+    base::OnDevice,
+    cpu::Backend,
+    experts_store::{Resident, SourceReader, Stacked},
+    family::{Family as _, Folder},
+    quant_mlx::Affine,
+    qwen4::{Config, FeedKind},
+    ready::{
+        llama::Llama,
+        qwen4::{Qwen4, Route, Settings},
+    },
+    safetensors::{Checkpoint, Safetensors, write},
+    sample::{Chooser, Limit, TokenEngine},
+    sched_single::{self, Settings as EngineSettings},
+    transport_inproc,
+};
+
+/// The prompt every run reads.
+const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
+/// Tokens decoded after it, at most.
+const NEW: usize = 12;
+/// The most likely tokens reported with each pick.
+const TOP: u8 = 4;
+
+/// A model's folder in the system's temporary folder, removed when dropped.
+struct Made(PathBuf);
+
+impl Made {
+    fn new(name: &str) -> Self {
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let at = MADE.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("rheon-builder-{}-{at}-{name}", process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+fn fixture(krate: &str, name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(krate)
+        .join("tests/fixtures")
+        .join(name)
+}
+
+/// The made-up Qwen4 with experts, as a checkpoint's folder, but for the tensors `drop` names.
+fn qwen4_folder(drop: impl Fn(&str) -> bool) -> Made {
+    let made = Made::new("qwen4");
+    fs::copy(
+        fixture("rheon-arch-qwen4", "moe.json"),
+        made.0.join("config.json"),
+    )
+    .unwrap();
+    let file = Safetensors::read(&fixture("rheon-arch-qwen4", "moe.safetensors")).unwrap();
+    let kept = (file.names())
+        .filter(|name| !drop(name))
+        .map(|name| (name, file.get(name).unwrap()));
+    let bytes = write(kept, &BTreeMap::new()).unwrap();
+    fs::write(made.0.join("model.safetensors"), bytes).unwrap();
+    made
+}
+
+/// The made-up Llama of the `plain_f32` fixture, as a checkpoint's folder.
+fn llama_folder() -> Made {
+    let made = Made::new("llama");
+    let file =
+        Safetensors::read(&fixture("rheon-arch-llama", "model_plain_f32.safetensors")).unwrap();
+    fs::write(made.0.join("config.json"), &file.metadata()["config"]).unwrap();
+    let weights =
+        (file.names()).filter_map(|name| Some((name.strip_prefix("w.")?, file.get(name).unwrap())));
+    let bytes = write(weights, &BTreeMap::new()).unwrap();
+    fs::write(made.0.join("model.safetensors"), bytes).unwrap();
+    made
+}
+
+/// Each pick of a greedy run of `engine` over [`PROMPT`], with its log probabilities, as bytes.
+fn picks(engine: &mut impl TokenEngine) -> Vec<u8> {
+    let chooser = Chooser {
+        logprobs: Some(TOP),
+        ..Chooser::greedy()
+    };
+    let mut bytes = Vec::new();
+    engine.read(&PROMPT, &chooser, &Limit::None).unwrap();
+    for _ in 0..NEW {
+        let pick = engine.decode(&chooser, &Limit::None).unwrap();
+        bytes.extend(pick.token.to_le_bytes());
+        let logprobs = pick.logprobs.expect("log probabilities");
+        bytes.extend(logprobs.chosen.to_bits().to_le_bytes());
+        for likely in &logprobs.top {
+            bytes.extend(likely.token.to_le_bytes());
+            bytes.extend(likely.logprob.to_bits().to_le_bytes());
+        }
+        if engine.ends().contains(&pick.token) {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Qwen4's tuning with each of `changes`: room for every expert unless they say.
+fn qwen4_settings(changes: &[&str]) -> Settings {
+    let mut layers = Qwen4::layers()
+        .change("store.gib=1")
+        .unwrap()
+        .change("store.slots=40")
+        .unwrap();
+    for change in changes {
+        layers = layers.change(change).unwrap();
+    }
+    Qwen4::settings(layers).unwrap().settings
+}
+
+/// The engine's settings as the builder makes them of a family's `engine` section, with the ends of the checkpoint in `dir`.
+fn engine_settings(dir: &Path, chunk: usize) -> EngineSettings {
+    EngineSettings {
+        chunk,
+        picks_on_device: false,
+        points: 8,
+        ends: rheon::sample::checkpoint_ends(dir).unwrap(),
+    }
+}
+
+#[test]
+fn a_llama_through_the_builder_is_the_llama_made_by_hand() {
+    let made = llama_folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let mut built = Engine::builder()
+        .with_backend(Backend::new())
+        .with_model::<Llama, _>(Folder::new(&made.0, &tensors))
+        .build()
+        .unwrap();
+    let config = serde_json::from_str(&fs::read_to_string(made.0.join("config.json")).unwrap());
+    let backend = Arc::new(Backend::new());
+    let model =
+        rheon::llama::load(Arc::clone(&backend), config.unwrap(), &Dense, &tensors).unwrap();
+    let (config, state) = (model.config().clone(), model.state().unwrap());
+    let queue = backend.new_queue().unwrap();
+    let settings = engine_settings(&made.0, 512);
+    let mut by_hand =
+        sched_single::Engine::new(backend, model, config, state, queue, (), settings, ()).unwrap();
+    let want = picks(&mut by_hand);
+    assert!(want.len() > 4 * 40, "{} bytes", want.len());
+    assert_eq!(picks(built.engine()), want);
+    built.finish(Ok(())).unwrap();
+}
+
+/// The made-up Qwen4 made by hand: every expert resident, its tables in memory, on one rank with no pass.
+fn qwen4_by_hand(dir: &Path, tensors: &Checkpoint<Vec<u8>>) -> Vec<u8> {
+    let mut config: Config =
+        serde_json::from_str(&fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    config.guessing = true;
+    let tensors = Stacked {
+        source: tensors,
+        stacks: rheon::qwen4::stacks(),
+    };
+    let format = Affine {
+        default: None,
+        overrides: BTreeMap::new(),
+    };
+    let backend = Arc::new(Backend::new());
+    let catalog = Arc::new(rheon::qwen4::catalog(&config, &format, &tensors).unwrap());
+    let FeedKind::Experts { experts, .. } = config.feed else {
+        panic!("experts")
+    };
+    let layers = config.layers.len() + 1;
+    let keys = (0..layers).flat_map(|layer| {
+        (0..experts).map(move |expert| ExpertKey {
+            layer: u16::try_from(layer).unwrap(),
+            expert: u16::try_from(expert).unwrap(),
+        })
+    });
+    let reader = SourceReader::new(Arc::clone(&catalog), &tensors);
+    let store = Resident::load(&*backend, &reader, keys).unwrap();
+    let model = rheon::qwen4::load_with_rows::<_, _, _, _, Route, rheon::experts_ssd::DiskRows>(
+        Arc::clone(&backend),
+        &config,
+        &format,
+        &tensors,
+        (catalog, store),
+        rheon::moe::Lists::new,
+        None::<&fn(&[String]) -> Result<rheon::experts_ssd::DiskRows>>,
+    )
+    .unwrap();
+    let (config, state) = (model.config().clone(), model.state().unwrap());
+    let queue = backend.new_queue().unwrap();
+    let settings = engine_settings(dir, 512);
+    let mut engine =
+        sched_single::Engine::new(backend, model, config, state, queue, (), settings, ())
+            .unwrap()
+            .choosing(Some(OnDevice));
+    picks(&mut engine)
+}
+
+/// Qwen4 through the builder alone, with `settings`.
+fn qwen4_alone(dir: &Path, tensors: &Checkpoint<Vec<u8>>, settings: Settings) -> Vec<u8> {
+    let mut ready = Engine::builder()
+        .with_backend(Backend::new())
+        .with_model::<Qwen4, _>(Folder::new(dir, tensors))
+        .with_settings(settings)
+        .build()
+        .unwrap();
+    let got = picks(ready.engine());
+    ready.finish(Ok(())).unwrap();
+    got
+}
+
+#[test]
+fn a_qwen4_through_the_builder_is_the_qwen4_made_by_hand() {
+    let made = qwen4_folder(|_| false);
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let want = qwen4_by_hand(&made.0, &tensors);
+    assert!(want.len() > 4 * 40, "{} bytes", want.len());
+    // Every expert held, then room for a few that land, guessed ahead; its tables read from disk.
+    for changes in [
+        &[][..],
+        &["store.slots=12", "load.stay=false", "guesses.ahead=[4, 2]"],
+    ] {
+        let got = qwen4_alone(&made.0, &tensors, qwen4_settings(changes));
+        assert_eq!(got, want, "{changes:?}");
+    }
+}
+
+/// Runs the rank that routes over `lead`'s folder with `lead_settings` and a rank that serves over `helper`'s with
+/// `helper_settings`, in one process: the routing rank's picks, and what the serving rank did, or why each failed.
+fn two_ranks(
+    (lead, lead_settings): (&Path, Settings),
+    (helper, helper_settings): (&Path, Settings),
+) -> (Result<Vec<u8>>, Result<rheon::ready::builder::Served>) {
+    let (requester, server) = transport_inproc::link();
+    let (lead_tensors, helper_tensors) = (
+        Checkpoint::read(lead).unwrap(),
+        Checkpoint::read(helper).unwrap(),
+    );
+    thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            Engine::builder()
+                .with_backend(Backend::new())
+                .with_model::<Qwen4, _>(Folder::new(helper, &helper_tensors))
+                .with_settings(helper_settings)
+                .serving(move |_: &_, _: &_| Ok(server))
+                .serve_experts()
+        });
+        let routing = Engine::builder()
+            .with_backend(Backend::new())
+            .with_model::<Qwen4, _>(Folder::new(lead, &lead_tensors))
+            .with_settings(lead_settings)
+            .routing(move |_: &_, _: &_| Ok(requester))
+            .build()
+            .and_then(|mut ready| {
+                let got = picks(ready.engine());
+                ready.finish(Ok(got))
+            });
+        (routing, serving.join().unwrap())
+    })
+}
+
+#[test]
+fn two_qwen4_ranks_in_one_process_are_one() {
+    let made = qwen4_folder(|_| false);
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let want = qwen4_alone(&made.0, &tensors, qwen4_settings(&[]));
+    // Even budgets, then uneven ones, the serving rank's too small to hold what it runs.
+    for helper in [&[][..], &["store.slots=12", "load.stay=false"]] {
+        let (got, served) = two_ranks(
+            (&made.0, qwen4_settings(&[])),
+            (&made.0, qwen4_settings(helper)),
+        );
+        assert_eq!(got.unwrap(), want, "{helper:?}");
+        // It stopped once the routing rank did, having answered its requests.
+        assert!(served.unwrap().answered > 0, "{helper:?}");
+    }
+}
+
+#[test]
+fn a_routing_rank_holding_part_of_its_experts_takes_the_rest_from_the_other() {
+    let made = qwen4_folder(|_| false);
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let want = qwen4_alone(&made.0, &tensors, qwen4_settings(&[]));
+    // Layer 0's first four experts aren't on the routing rank's disks.
+    let lacks =
+        |name: &str| (0..4).any(|e| name.starts_with(&format!("model.layers.0.mlp.experts.{e}.")));
+    let part = qwen4_folder(lacks);
+    let (got, served) = two_ranks(
+        (&part.0, qwen4_settings(&["placement.helper_share=0.0"])),
+        (&made.0, qwen4_settings(&["placement.helper_share=0.0"])),
+    );
+    assert_eq!(got.unwrap(), want);
+    assert!(served.unwrap().answered > 0);
+}
+
+#[test]
+fn ranks_that_dont_run_the_same_model_both_fail() {
+    let made = qwen4_folder(|_| false);
+    // Another model: its norms' epsilon differs.
+    let other = qwen4_folder(|_| false);
+    let path = other.0.join("config.json");
+    let document = fs::read_to_string(&path).unwrap().replace("1e-06", "1e-05");
+    fs::write(&path, document).unwrap();
+    let (got, served) = two_ranks(
+        (&made.0, qwen4_settings(&[])),
+        (&other.0, qwen4_settings(&[])),
+    );
+    let (got, served) = (
+        got.unwrap_err().to_string(),
+        served.unwrap_err().to_string(),
+    );
+    assert!(got.contains("model settings differ"), "{got}");
+    assert!(served.contains("model settings differ"), "{served}");
+    // The same model, its routed experts read in another quantization: refused at the hello, before descriptions are taken.
+    let (got, served) = two_ranks(
+        (&made.0, qwen4_settings(&[])),
+        (&made.0, qwen4_settings(&["model.bits=8"])),
+    );
+    let (got, served) = (
+        got.unwrap_err().to_string(),
+        served.unwrap_err().to_string(),
+    );
+    assert!(got.contains("model differ"), "{got}");
+    assert!(served.contains("model differ"), "{served}");
+}
+
+#[test]
+fn settings_read_as_the_familys_root_says() {
+    let made = Made::new("settings");
+    let host = made.0.join("host.toml");
+    fs::write(&host, "[store]\ngib = 24\nslots = 12\n").unwrap();
+    let read = Qwen4::settings(Qwen4::layers().file(&host)).unwrap();
+    assert_eq!(
+        (read.settings.store.gib, read.settings.store.slots),
+        (24, Some(12))
+    );
+    assert!(read.unread.is_empty(), "{:?}", read.unread);
+    // A typo is read as nothing, and named.
+    let typo =
+        Qwen4::settings(Qwen4::layers().file(&host).change("store.slotz=3").unwrap()).unwrap();
+    assert_eq!(typo.unread, ["store.slotz"]);
+    // A wrong type, and a setting that is gone, fail.
+    let wrong = Qwen4::layers()
+        .file(&host)
+        .change("store.slots=\"many\"")
+        .unwrap();
+    assert!(Qwen4::settings(wrong).is_err());
+    let gone = Qwen4::layers()
+        .file(&host)
+        .change("migrate.palette=true")
+        .unwrap();
+    let error = Qwen4::settings(gone).unwrap_err().to_string();
+    assert!(error.contains("migrate.encoding"), "{error}");
+    // A family without a host's room has none to read, and builds with its preset.
+    Llama::settings(Llama::layers()).unwrap();
+}
+
+#[test]
+fn a_folder_of_experts_is_refused_by_a_family_that_reads_none() {
+    let made = llama_folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let folder = Folder {
+        experts: Some((made.0.as_path(), &tensors)),
+        ..Folder::new(&made.0, &tensors)
+    };
+    let got = Engine::builder()
+        .with_backend(Backend::new())
+        .with_model::<Llama, _>(folder)
+        .build();
+    let error = got.err().expect("refused").to_string();
+    assert!(
+        error.contains("llama reads no folder of experts"),
+        "{error}"
+    );
+}
