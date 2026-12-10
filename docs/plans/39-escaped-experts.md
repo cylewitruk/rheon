@@ -294,6 +294,28 @@ in prompt rounds only, is C reading every escaped expert in place.
 - **The same 512 and 32 token ids in every run;** every layer landed in every arm (44 landings a decode and check), so routing didn't
   change between arms.
 
+### The 64 GB host alone
+
+38 GiB, each copy on the host's one disk. This host can't purge its file cache without a password, so each run logs the host's
+file-backed pages first: 7.3 to 9.2 GB before timed runs. B, C and D read one copy, so pages one leaves may serve the next. 8 decode
+rounds and 4 prompt rounds; D as above.
+
+| Arm | Slots × bytes | Decode, ms a token | Prompt, s | Peak memory, GB (decode / prompt) | GB requested (decode / prompt) | Launches / steps a token |
+| ---- | ---- | ----: | ----: | ----: | ----: | ----: |
+| A | 6,485 × 6.0 MiB | 31.09 (30.84–31.30) | 12.11 (12.10–12.15) | 47.5 / 48.2 | 77.9 / 93.3 | 772 / 615 |
+| B | 6,485 × 4.375 MiB | 33.22 (32.86–33.57) | 12.30 (12.29–12.63) | 36.6 / 37.7 | 56.5 / 67.7 | 767 / 611 |
+| C | 8,894 × 4.375 MiB | 28.00 (27.59–29.28) | 7.70 (7.64–7.91) | 47.7 / 48.7 | 51.7 / 51.5 | 777 / 619 |
+| D | 8,894 × 4.375 MiB | | 8.37 (8.31–8.43) | – / 48.4 | – / 51.5 | |
+
+- **C against A: decode −9.40% (−10.91 to −7.88), prompts −36.17% (−37.87 to −34.47).** A's runs spread over 0.5 ms, less than the
+  2.9 ms difference. By the rule above, C wins on this host.
+- **The room, C against B: decode −15.16% (−16.97 to −13.35), prompts −37.72% (−38.48 to −36.96).**
+- **The layout at equal room, B against A: decode +6.80% (+6.18 to +7.42), prompts +2.12% (−0.21 to +4.45).** Decode takes longer
+  at equal room; prompts are inconclusive. The comparison is end to end and doesn't isolate the products' time.
+- **Decoding first, C against D: prompts −7.55% (−9.32 to −5.79),** at 0.35 GB more peak memory.
+- **Warm prompt throughput:** A 187, B 184, C 294, D 271 tokens a second.
+- **The same 512 and 32 token ids in every run;** every layer landed in every arm.
+
 ### Two hosts, every expert preloaded
 
 The 64 GB host routes, 33 GiB, its copy on its disk (escaped: a copy of the experts it runs); the 48 GB host serves, 31 GiB, its copies
@@ -332,13 +354,13 @@ preload. Every arm's routes land, as above.
 
 ### What it shows
 
-Escaped records pay where their room changes what a host holds, as on the 48 GB host alone and on two hosts at 24 GiB each. Where
+Escaped records pay where their room changes what a host holds, as on either host class alone and on two hosts at 24 GiB each. Where
 every plain expert is already held they cost: two hosts holding every expert took 9.2% more time a token and 25% more a prompt, as
-only the products differ there. At equal room, the 48 GB host's B against A is inconclusive. Escaped copies are for a host whose
-room doesn't hold every plain expert; two hosts holding every expert stay plain. The preset is unchanged until the mixed prompts check C's
-wins, as plan 34 did.
+only the products differ there. At equal room, B against A is inconclusive on the 48 GB host and 6.8% slower in decode on the 64 GB
+host. Escaped copies are for a host whose room doesn't hold every plain expert (both host classes alone at their tuning); two hosts
+holding every expert stay plain. The preset is unchanged until the mixed prompts check C's wins, as plan 34 did.
 
-Not measured yet: the 64 GB host alone (it lacks the disk room for an escaped copy of every expert); one 64 GB host holding every
+Not measured yet: one 64 GB host holding every
 escaped expert, and with it the pair of every expert held, landed against routed on the device (two hosts' split layers always land);
 the mixed prompts; and of what "Reported" lists, two hosts' launches and steps, loads and straight reads per disk, the GPU's waits for
 experts, the rows each expert served per prompt chunk, the routing host's cached pages, and time to the first token cold.
