@@ -58,6 +58,10 @@ inline void balance(Values held, int rounds, float eps) {
   }
 }
 
+// Whether a row's mixes were projected from its raw streams, and are multiplied by its inverse RMS first.
+constant bool weigh_raw_c [[function_constant(375)]];
+constant bool weigh_raw = is_function_constant_defined(weigh_raw_c) && weigh_raw_c;
+
 // What a row's mixes say: the weights that its streams are read with, those that a sublayer's output is written with, and the
 // matrix that mixes the streams. A thread per row, which balances the matrix in its own memory, or, if that is too much, in place.
 template <int S, bool in_place>
@@ -70,14 +74,16 @@ template <int S, bool in_place>
     device float* comb [[buffer(5)]],
     const constant int& rounds [[buffer(6)]],
     const constant float& eps [[buffer(7)]],
+    const device float* inverses [[buffer(8), function_constant(weigh_raw)]],
     uint row [[thread_position_in_grid]]) {
   constexpr size_t MATRIX = size_t(S) * S;
+  const float inverse = weigh_raw ? inverses[row] : 1;
   mixes += row * (2 * size_t(S) + MATRIX);
   pre += row * size_t(S);
   post += row * size_t(S);
   comb += row * MATRIX;
   auto mix = [&](size_t at, int part) {
-    const float scaled = mixes[at] * scale[part];
+    const float scaled = (weigh_raw ? mixes[at] * inverse : mixes[at]) * scale[part];
     return scaled + base[at];
   };
   for (int s = 0; s < S; s++) {
@@ -121,7 +127,11 @@ template <typename T, int S>
   out[at.y * size_t(hidden) + at.x] = static_cast<T>(sum);
 }
 
-// The streams after a sublayer.
+// Whether the streams after a sublayer round once, `T(post · out + Σ comb · stream)`.
+constant bool expand_once_c [[function_constant(376)]];
+constant bool expand_once = is_function_constant_defined(expand_once_c) && expand_once_c;
+
+// The streams after a sublayer: `T(T(T(post) · out) + T(Σ T(comb) · stream))`, or rounded once if `expand_once`.
 template <typename T, int S>
 [[kernel]] void expand(
     const device T* streams [[buffer(0)]],
@@ -133,6 +143,16 @@ template <typename T, int S>
     uint3 at [[thread_position_in_grid]]) {
   const size_t first = at.z * (size_t(S) * hidden) + at.x;
   comb += at.z * (size_t(S) * S) + at.y;
+  if (expand_once) {
+    float mixed = comb[0] * float(streams[first]);
+    for (int from = 1; from < S; from++) {
+      const float term = comb[from * size_t(S)] * float(streams[first + from * size_t(hidden)]);
+      mixed = mixed + term;
+    }
+    const float own = post[at.z * size_t(S) + at.y] * float(output[at.z * size_t(hidden) + at.x]);
+    next[first + at.y * size_t(hidden)] = static_cast<T>(own + mixed);
+    return;
+  }
   float mixed = float(static_cast<T>(comb[0])) * float(streams[first]);
   for (int from = 1; from < S; from++) {
     const float term = float(static_cast<T>(comb[from * size_t(S)])) * float(streams[first + from * size_t(hidden)]);

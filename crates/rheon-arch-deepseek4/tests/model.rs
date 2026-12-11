@@ -2,198 +2,15 @@
 //! and within rheon, the same whatever the cuts, checks and sequences beside.
 
 mod common;
-#[path = "../../rheon-decoder/tests/host/mod.rs"]
-mod host;
 
-use std::{assert_matches, fs, sync::Arc};
+use std::{assert_matches, fs};
 
-use common::{fixture, fixtures, ints};
-use host::HostRows;
-use rheon_arch_deepseek4::{Config, DeepSeek, Experts, attention, catalog, load, token_map};
-use rheon_backend_cpu::{Backend, Buffer};
-use rheon_core::{
-    Architecture as _, Backend as _, Completion as _, DType, Drive as _, ExpertCatalog, ExpertKey,
-    Profile, Sequence, Step, TensorSource as _, TensorView,
-    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape},
-    lower::Arch,
-};
-use rheon_experts::{Resident, SourceReader};
+use common::{fixture, whole};
+use rheon_arch_deepseek4::{Config, attention};
+use rheon_backend_cpu::Backend;
+use rheon_core::{DType, Profile, TensorSource as _};
 use rheon_layers_attn::Weighting;
-use rheon_layers_moe::OnHost;
-use rheon_quant_fp::{BlockFloat, ScaledRows};
-use rheon_states::{KeptPaired, Or};
-use rheon_tokens::Tokens;
-
-/// The made-up model, its n-gram tables' rows gathered by the host.
-type Model =
-    DeepSeek<Backend, BlockFloat, Resident<Backend>, OnHost, ScaledRows<HostRows, HostRows>>;
-
-/// The fixture's settings, cut to their first `layers` layers.
-fn config(layers: usize) -> Config {
-    let text = fs::read_to_string(fixtures().join("model.json")).unwrap();
-    let mut config: Config = serde_json::from_str(&text).unwrap();
-    config.layers.truncate(layers);
-    if let Some(n) = &mut config.ngrams {
-        let kept: Vec<_> = (n.layers.iter().zip(&n.rows))
-            .filter(|&(&l, _)| l < layers)
-            .map(|(&l, &r)| (l, r))
-            .collect();
-        (n.layers, n.rows) = kept.into_iter().unzip();
-    }
-    if config.ngrams.as_ref().is_some_and(|n| n.layers.is_empty()) {
-        config.ngrams = None;
-    }
-    config.candidates = config.candidates.filter(|&(at, _)| at < layers);
-    config
-}
-
-/// The made-up model of `config`, every expert held.
-fn model(config: &Config) -> Model {
-    loaded(config, |map, count| (map, count), |rows| rows).unwrap()
-}
-
-/// The made-up model of `config`, its token map and count as `map` makes them of the tokenizer's, its tables' rows as `rows` makes
-/// them of the checkpoint's.
-fn loaded(
-    config: &Config,
-    map: impl FnOnce(Vec<u32>, u32) -> (Vec<u32>, u32),
-    rows: impl Fn(Vec<u8>) -> Vec<u8>,
-) -> rheon_core::Result<Model> {
-    let source = Arc::new(fixture("model.safetensors"));
-    let format = common::format();
-    let catalog = Arc::new(catalog(config, &format, &*source)?);
-    let reader = SourceReader::new(Arc::clone(&catalog), Arc::clone(&source));
-    let keys = catalog.layers().flat_map(|(layer, experts)| {
-        (0..experts.count()).map(move |e| ExpertKey {
-            layer,
-            expert: u16::try_from(e).unwrap(),
-        })
-    });
-    let store = Resident::load(&Backend::new(), &reader, keys)?;
-    let tokens = Tokens::from_tokenizer_json(fixtures().join("tokenizer.json"))
-        .map_err(|e| rheon_core::Error::InvalidConfig(e.to_string()))?;
-    let (ids, count) = token_map(&tokens)?;
-    let (ids, count) = map(ids, count);
-    let plane = |name: &String| -> rheon_core::Result<HostRows> {
-        let view = source.require_any(name)?;
-        let width = view.desc().shape[1];
-        Ok(HostRows::new(DType::U8, width, rows(view.bytes().to_vec())))
-    };
-    let open = |names: &[String]| ScaledRows::new(plane(&names[0])?, plane(&names[1])?);
-    let routed =
-        |_: &Backend, _: &ExpertCatalog<Experts<BlockFloat>>, _: &Resident<Backend>| Ok(OnHost);
-    let model = (catalog, store);
-    load(
-        Arc::new(Backend::new()),
-        config,
-        (&format, &*source),
-        model,
-        routed,
-        ((&ids, count), &open),
-    )
-}
-
-/// A sequence of the model.
-type Seq = Sequence<<Model as rheon_core::Architecture<Backend>>::State, Backend>;
-
-/// The scores of every row of a step of `shape` of `sequences`, each of its `tokens`, each keeping its first `accepted`; staged as a
-/// check stages its rows if `checked`.
-fn step_of(
-    (model, config): (&Model, &Config),
-    sequences: &mut [&mut Seq],
-    tokens: &[&[u32]],
-    (shape, accepted, checked): (StepShape, &[usize], bool),
-) -> Vec<f32> {
-    let backend = Backend::new();
-    let plan = Model::plan(
-        config,
-        shape,
-        &mut PlanCtx::new(&backend).scoring(Scored::Every),
-    )
-    .unwrap();
-    let (cuts, lands) = model.cuts(&plan);
-    let queue = backend.new_queue().unwrap();
-    let mut step = Step::new(&queue);
-    for (sequence, tokens) in sequences.iter_mut().zip(tokens) {
-        if checked {
-            step.stage_checked(sequence, tokens.len()).unwrap();
-        } else {
-            step.stage(sequence, tokens.len()).unwrap();
-        }
-    }
-    let mut values = Bindings::new(&plan);
-    let bytes = tokens
-        .iter()
-        .flat_map(|t| t.iter())
-        .flat_map(|t| t.to_le_bytes())
-        .collect();
-    values
-        .bind(plan.inputs()[0], Bound::Buffer(Buffer::from_bytes(bytes)))
-        .unwrap();
-    let mut lands = lands.iter();
-    let staged: Vec<&Seq> = sequences.iter().map(|s| &**s).collect();
-    step.encode_segmented(
-        &queue,
-        &plan,
-        &Arch(model),
-        &mut values,
-        &staged,
-        &cuts,
-        |at, values| model.land(at, lands.next().unwrap(), values),
-    )
-    .unwrap();
-    let done = step.submit(&queue).unwrap();
-    done.done().wait_host().unwrap();
-    done.finish(sequences, accepted).unwrap();
-    let (t, _) = model.scores();
-    let head = plan
-        .stages()
-        .iter()
-        .find(|stage| stage.block == Block::Head)
-        .unwrap();
-    let bytes = values.buffer(head.outputs[0]).unwrap().to_bytes();
-    let desc = rheon_core::TensorDesc::new(t, [bytes.len() / t.size_bytes()]);
-    TensorView::new(desc, &bytes).unwrap().to_f32s().unwrap()
-}
-
-/// The scores of every row of `tokens`, a step of `sequence`, which keeps them all: a prompt chunk, or a token decoded.
-fn step(model: (&Model, &Config), sequence: &mut Seq, tokens: &[u32]) -> Vec<f32> {
-    let shape = if tokens.len() == 1 {
-        StepShape::Decode { sequences: 1 }
-    } else {
-        StepShape::Prefill {
-            tokens: tokens.len(),
-        }
-    };
-    step_of(
-        model,
-        &mut [sequence],
-        &[tokens],
-        (shape, &[tokens.len()], false),
-    )
-}
-
-/// The fixture's tokens and the rows of its prompt.
-fn tokens() -> (Vec<u32>, usize) {
-    let r = fixture("model_run.safetensors");
-    let tokens = ints(&r, "tokens")
-        .into_iter()
-        .map(|t| u32::try_from(t).unwrap())
-        .collect();
-    (tokens, usize::try_from(ints(&r, "prompt")[0]).unwrap())
-}
-
-/// The logits of every row of `config`'s model over the fixture's tokens, a prompt then a token at a time.
-fn logits(config: &Config) -> Vec<f32> {
-    let model = model(config);
-    let mut sequence = Sequence::new(model.state().unwrap());
-    let (tokens, prompt) = tokens();
-    let mut scores = step((&model, config), &mut sequence, &tokens[..prompt]);
-    for &token in &tokens[prompt..] {
-        scores.extend(step((&model, config), &mut sequence, &[token]));
-    }
-    scores
-}
+use whole::config;
 
 /// Each row's best token.
 fn best(scores: &[f32], vocab: usize) -> Vec<u32> {
@@ -203,186 +20,53 @@ fn best(scores: &[f32], vocab: usize) -> Vec<u32> {
         .collect()
 }
 
-fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|v| v.to_bits()).collect()
-}
-
-fn a_prompt_in_pieces_then_decoding_is_the_whole_as(profile: Profile) {
-    let c = Config {
-        profile,
-        ..config(usize::MAX)
-    };
-    let model = model(&c);
-    let (tokens, _) = tokens();
-    let all = step(
-        (&model, &c),
-        &mut Sequence::new(model.state().unwrap()),
-        &tokens,
-    );
-    // Cuts inside a group of two rows (at 5 and 9) and inside a candidate block (at 9, of entries 8 and 9).
-    let mut pieces = Sequence::new(model.state().unwrap());
-    let mut got = Vec::new();
-    for (from, to) in [(0, 5), (5, 9), (9, 16)] {
-        got.extend(step((&model, &c), &mut pieces, &tokens[from..to]));
-    }
-    for &token in &tokens[16..] {
-        got.extend(step((&model, &c), &mut pieces, &[token]));
-    }
-    assert_eq!(bits(&got), bits(&all));
-}
+const PROFILES: [Profile; 2] = [Profile::Replay, Profile::Native];
 
 #[test]
 fn a_prompt_in_pieces_then_decoding_is_the_whole() {
-    for profile in [Profile::Replay, Profile::Native] {
-        a_prompt_in_pieces_then_decoding_is_the_whole_as(profile);
-    }
-}
-
-fn a_check_kept_in_none_part_or_whole_goes_on_as_a_replay_of_what_it_kept_as(profile: Profile) {
-    let c = Config {
-        profile,
-        ..config(usize::MAX)
-    };
-    let model = model(&c);
-    let (tokens, _) = tokens();
-    for kept in [0, 1, 2, 4] {
-        let mut checked = Sequence::new(model.state().unwrap());
-        step((&model, &c), &mut checked, &tokens[..9]);
-        // A check of four rows from inside a group, the last two not the prompt's.
-        let mut guesses = tokens[9..13].to_vec();
-        guesses[2..].iter_mut().for_each(|t| *t = (*t + 7) % 277);
-        let check = (StepShape::Verify { draft: 3 }, &[kept][..], true);
-        step_of((&model, &c), &mut [&mut checked], &[&guesses], check);
-        let mut replayed = Sequence::new(model.state().unwrap());
-        step(
-            (&model, &c),
-            &mut replayed,
-            &[&tokens[..9], &guesses[..kept]].concat(),
-        );
-        // Each goes on the same, a token at a time.
-        for &token in &tokens[20..26] {
-            let (got, want) = (
-                step((&model, &c), &mut checked, &[token]),
-                step((&model, &c), &mut replayed, &[token]),
-            );
-            assert_eq!(bits(&got), bits(&want), "{kept} kept");
-        }
+    for profile in PROFILES {
+        whole::a_prompt_in_pieces_then_decoding_is_the_whole(&Backend::new(), profile);
     }
 }
 
 #[test]
 fn a_check_kept_in_none_part_or_whole_goes_on_as_a_replay_of_what_it_kept() {
-    for profile in [Profile::Replay, Profile::Native] {
-        a_check_kept_in_none_part_or_whole_goes_on_as_a_replay_of_what_it_kept_as(profile);
-    }
-}
-
-fn branches_from_inside_a_group_go_on_each_as_a_replay_of_its_own_as(profile: Profile) {
-    let c = Config {
-        profile,
-        ..config(usize::MAX)
-    };
-    let model = model(&c);
-    let (tokens, _) = tokens();
-    let mut whole = Sequence::new(model.state().unwrap());
-    let all = step((&model, &c), &mut whole, &tokens);
-    let mut trunk = Sequence::new(model.state().unwrap());
-    step((&model, &c), &mut trunk, &tokens[..9]);
-    let made = trunk.checkpoint();
-    // The trunk goes on with other tokens; a branch from its checkpoint with the fixture's.
-    let other = [5, 17, 2, 40];
-    let trunk_rows = step((&model, &c), &mut trunk, &other);
-    let mut replay = Sequence::new(model.state().unwrap());
-    let replayed = step(
-        (&model, &c),
-        &mut replay,
-        &[&tokens[..9], &other[..]].concat(),
-    );
-    assert_eq!(bits(&trunk_rows), bits(&replayed[9 * c.vocab..]));
-    assert_eq!(histories(&c, &trunk), histories(&c, &replay));
-    let mut branch = Sequence::new(model.state().unwrap());
-    branch.restore(made).ok().unwrap();
-    let rest = step((&model, &c), &mut branch, &tokens[9..]);
-    assert_eq!(bits(&rest), bits(&all[9 * c.vocab..]));
-    assert_eq!(histories(&c, &branch), histories(&c, &whole));
-}
-
-#[test]
-fn branches_from_inside_a_group_go_on_each_as_a_replay_of_its_own() {
-    for profile in [Profile::Replay, Profile::Native] {
-        branches_from_inside_a_group_go_on_each_as_a_replay_of_its_own_as(profile);
-    }
-}
-
-fn a_later_token_changes_no_earlier_row_as(profile: Profile) {
-    let c = Config {
-        profile,
-        ..config(usize::MAX)
-    };
-    let model = model(&c);
-    let (mut tokens, _) = tokens();
-    let all = step(
-        (&model, &c),
-        &mut Sequence::new(model.state().unwrap()),
-        &tokens,
-    );
-    tokens[20] = (tokens[20] + 1) % 277;
-    let changed = step(
-        (&model, &c),
-        &mut Sequence::new(model.state().unwrap()),
-        &tokens,
-    );
-    assert_eq!(bits(&changed[..20 * c.vocab]), bits(&all[..20 * c.vocab]));
-    assert_ne!(bits(&changed[20 * c.vocab..]), bits(&all[20 * c.vocab..]));
-}
-
-#[test]
-fn a_later_token_changes_no_earlier_row() {
-    for profile in [Profile::Replay, Profile::Native] {
-        a_later_token_changes_no_earlier_row_as(profile);
-    }
-}
-
-fn rows_beside_rows_of_other_lengths_decode_as_each_alone_as(profile: Profile) {
-    let c = Config {
-        profile,
-        ..config(usize::MAX)
-    };
-    let model = model(&c);
-    let (tokens, _) = tokens();
-    // Sequences of 23, 11 and 4 rows, inside and at the ends of groups and blocks, then a token each.
-    let lengths = [23, 11, 4];
-    let made = |length: usize| {
-        let mut sequence = Sequence::new(model.state().unwrap());
-        step((&model, &c), &mut sequence, &tokens[..length]);
-        sequence
-    };
-    let mut together: Vec<Seq> = lengths.iter().map(|&l| made(l)).collect();
-    let next: Vec<[u32; 1]> = lengths.iter().map(|&l| [tokens[l]]).collect();
-    let rows: Vec<&[u32]> = next.iter().map(|t| &t[..]).collect();
-    let shape = (
-        StepShape::Decode {
-            sequences: lengths.len(),
-        },
-        &[1, 1, 1][..],
-        false,
-    );
-    let mut refs: Vec<&mut Seq> = together.iter_mut().collect();
-    let got = step_of((&model, &c), &mut refs, &rows, shape);
-    for (at, &length) in lengths.iter().enumerate() {
-        let alone = step((&model, &c), &mut made(length), &next[at]);
-        assert_eq!(
-            bits(&got[at * c.vocab..][..c.vocab]),
-            bits(&alone),
-            "{length} rows"
+    for profile in PROFILES {
+        whole::a_check_kept_in_none_part_or_whole_goes_on_as_a_replay_of_what_it_kept(
+            &Backend::new(),
+            profile,
         );
     }
 }
 
 #[test]
+fn branches_from_inside_a_group_go_on_each_as_a_replay_of_its_own() {
+    for profile in PROFILES {
+        whole::branches_from_inside_a_group_go_on_each_as_a_replay_of_its_own(
+            &Backend::new(),
+            profile,
+        );
+    }
+}
+
+#[test]
+fn a_later_token_changes_no_earlier_row() {
+    for profile in PROFILES {
+        whole::a_later_token_changes_no_earlier_row(&Backend::new(), profile);
+    }
+}
+
+#[test]
 fn rows_beside_rows_of_other_lengths_decode_as_each_alone() {
-    for profile in [Profile::Replay, Profile::Native] {
-        rows_beside_rows_of_other_lengths_decode_as_each_alone_as(profile);
+    for profile in PROFILES {
+        whole::rows_beside_rows_of_other_lengths_decode_as_each_alone(&Backend::new(), profile);
+    }
+}
+
+#[test]
+fn a_check_kept_in_part_keeps_the_n_grams_history_of_a_replay() {
+    for profile in PROFILES {
+        whole::a_check_kept_in_part_keeps_the_n_grams_history_of_a_replay(&Backend::new(), profile);
     }
 }
 
@@ -471,60 +155,23 @@ fn the_checkpoints_settings_read() {
 #[test]
 fn a_token_map_or_tables_other_than_the_settings_are_refused() {
     let c = config(usize::MAX);
-    let refused = |made: rheon_core::Result<Model>| {
+    let refused = |made: rheon_core::Result<whole::Model<Backend>>| {
         assert_matches!(made.err(), Some(rheon_core::Error::InvalidConfig(_)));
     };
-    refused(loaded(&c, |map, count| (map, count + 1), |rows| rows));
+    let b = Backend::new();
+    refused(whole::loaded(
+        &b,
+        &c,
+        |map, count| (map, count + 1),
+        |rows| rows,
+    ));
     // A row short.
-    refused(loaded(
+    refused(whole::loaded(
+        &b,
         &c,
         |map, count| (map, count),
         |rows| rows[..rows.len() - rows.len() / 240].to_vec(),
     ));
-}
-
-/// The n-grams' history each part keeps of `sequence`, by its state's number.
-fn histories(c: &Config, sequence: &Seq) -> Vec<Vec<u8>> {
-    let n = c.ngrams.as_ref().unwrap();
-    let first = c.layers.len() + (0..c.layers.len()).filter(|&l| c.writes_entries(l)).count();
-    let size = (n.longest - 1) * 4;
-    (0..n.layers.len())
-        .map(|at| match sequence.state().kept(first + at) {
-            Some(KeptPaired::Plain(Or::First(kept))) => {
-                kept.tensors[0].to_bytes()[kept.slot * size..][..size].to_vec()
-            }
-            _ => panic!("no history {at}"),
-        })
-        .collect()
-}
-
-fn a_check_kept_in_part_keeps_the_n_grams_history_of_a_replay_as(profile: Profile) {
-    let c = Config {
-        profile,
-        ..config(usize::MAX)
-    };
-    let model = model(&c);
-    let (tokens, _) = tokens();
-    for kept in [0, 1, 2, 4] {
-        let mut checked = Sequence::new(model.state().unwrap());
-        step((&model, &c), &mut checked, &tokens[..9]);
-        let check = (StepShape::Verify { draft: 3 }, &[kept][..], true);
-        step_of((&model, &c), &mut [&mut checked], &[&tokens[9..13]], check);
-        let mut replayed = Sequence::new(model.state().unwrap());
-        step((&model, &c), &mut replayed, &tokens[..9 + kept]);
-        assert_eq!(
-            histories(&c, &checked),
-            histories(&c, &replayed),
-            "{kept} kept"
-        );
-    }
-}
-
-#[test]
-fn a_check_kept_in_part_keeps_the_n_grams_history_of_a_replay() {
-    for profile in [Profile::Replay, Profile::Native] {
-        a_check_kept_in_part_keeps_the_n_grams_history_of_a_replay_as(profile);
-    }
 }
 
 /// The rows whose logits are allowed more than a millionth of their largest, by layer, and how much more, as measured and explained.
@@ -539,7 +186,7 @@ fn each_layers_logits_are_the_authors() {
     let layers = config(usize::MAX).layers.len();
     for layer in 0..layers {
         let c = config(layer + 1);
-        let got = logits(&c);
+        let got = whole::logits(&Backend::new(), &c);
         let want = r
             .require(&format!("layers.{layer}.logits"))
             .unwrap()

@@ -3,13 +3,13 @@
 
 #![cfg(target_os = "macos")]
 
-use std::{assert_matches, path::Path};
+use std::path::Path;
 
 use half::bf16;
 use rheon_backend_metal::{Backend, Form, Matrix, product_in, tiles};
 use rheon_core::{
-    Backend as _, BlockEncoding, DType, Error, HostMatrix as _, Minifloat, QuantFormat as _,
-    TensorDesc, TensorSource as _, TensorView, WeightArithmetic,
+    Backend as _, BlockEncoding, DType, HostMatrix as _, Minifloat, QuantFormat as _, TensorDesc,
+    TensorSource as _, TensorView, WeightArithmetic,
 };
 use rheon_layers_base::{GroupedLinear, Linear};
 use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors};
@@ -345,11 +345,7 @@ fn grouped_products_are_each_groups_own() {
                 &mut out,
             )
         });
-        // Without reading by address, a row's groups take a launch each, and several rows are refused.
-        if rows > 1 && !metal.reads_addresses() {
-            assert_matches!(done, Err(Error::Unsupported(_)));
-            continue;
-        }
+        // Without reading by address, a row's groups take a launch each, and several rows' groups are copied out and back.
         done.unwrap();
         let got = floats(dtype, &Backend::read(&out));
         for (group, matrix) in matrices.iter().enumerate() {

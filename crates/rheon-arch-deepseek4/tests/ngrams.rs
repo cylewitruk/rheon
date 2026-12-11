@@ -19,12 +19,9 @@ use rheon_states::{Access, Held, Place, Recurrent, State as _};
 use rheon_tokens::Tokens;
 use rheon_weights_safetensors::Safetensors;
 
-use common::{HIDDEN, bf16s, fixture, fixtures, format, steps_apart};
-use host::HostRows;
+use common::{HIDDEN, bf16s, fixture, fixtures, format, steps_apart, whole::host::HostRows};
 
 mod common;
-#[path = "../../rheon-decoder/tests/host/mod.rs"]
-mod host;
 
 const STREAMS: usize = 4;
 const WIDTH: usize = 32;

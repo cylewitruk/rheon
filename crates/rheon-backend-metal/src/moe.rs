@@ -5,7 +5,7 @@ use rheon_core::{
     RecordArithmetic, Records, Result, Routing, TensorDesc, backend::Backend as _,
 };
 use rheon_layers_base::{Operation, Usage};
-use rheon_layers_ffn::SwigluParams;
+use rheon_layers_ffn::{PickWeight, SwigluParams};
 use rheon_layers_moe::{
     ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced, MoeExperts,
     MoeRouter, OfScores, OfScoresParams, PackedRoutes, PartedParams, PickRows, RouterParams,
@@ -24,6 +24,10 @@ use crate::{
     kernels::{Family, Kernel},
     memory::View,
 };
+
+/// The kernels' constants: whether a combine adds outputs as they are, and whether it adds a shared row.
+const COMBINE_ADDED: usize = 370;
+const COMBINE_SHARED: usize = 371;
 
 /// For each row, in combine order: where its picks' outputs are, and their weights; and where each row's picks start.
 pub struct Sums {
@@ -55,11 +59,12 @@ impl Sums {
         })
     }
 
-    /// Records the sums of outputs of `hidden` values, to `out`. From a number of sources on, they are of other outputs, if there are.
+    /// Records the sums of outputs of `hidden` values, to `out`, as `sum` says. From a number of sources on, they are of other
+    /// outputs, if there are.
     ///
     /// # Safety
     ///
-    /// The outputs must hold what the sums are of, and `out` a row for each.
+    /// The outputs must hold what the sums are of, and `out` and a shared expert's outputs, if any, a row for each.
     pub unsafe fn record(
         self,
         backend: &Backend,
@@ -67,7 +72,12 @@ impl Sums {
         (scalar, hidden): (Scalar, usize),
         [outputs, out]: [View; 2],
         rest: Option<Rest>,
+        sum: Sum<'_, Backend>,
     ) -> Result<()> {
+        let (added, shared) = match sum {
+            Sum::Weighted => (false, None),
+            Sum::Added { shared } => (true, shared),
+        };
         let mut arguments = Arguments::default()
             .buffer(0, outputs, Use::Read)
             .table(backend, 1, self.sources)?
@@ -98,7 +108,11 @@ impl Sums {
                     .constant(9, constant(limit)?.to_ne_bytes());
             }
         }
-        let kernel = Kernel::new(Family::Moe, template, &[scalar.to_string()]);
+        if let Some(shared) = shared {
+            arguments = arguments.buffer(10, view(shared), Use::Read);
+        }
+        let kernel = Kernel::new(Family::Moe, template, &[scalar.to_string()])
+            .with_constants(&[(COMBINE_ADDED, added), (COMBINE_SHARED, shared.is_some())]);
         // SAFETY: as for this function, and `starts` has an entry per row and one more.
         unsafe { base::values(backend, batch, kernel, [hidden, self.rows], arguments) }
     }
@@ -227,6 +241,20 @@ impl PackedRoutes<Softmax, OfScores> for Backend {
     }
 }
 
+/// Each pick's weight, in the order of [`pick_order`], where the activation applies it: an expert without weights weighs its picks
+/// by 1.
+fn pick_weights(params: &SwigluParams, experts: &[ExpertRows<Backend>]) -> Option<Vec<f32>> {
+    let weighs = params.arithmetic.weight == PickWeight::Activation;
+    weighs.then(|| {
+        (experts.iter())
+            .flat_map(|expert| match &expert.weights[..] {
+                [] => vec![1.0; expert.picks.len()],
+                given => given.to_vec(),
+            })
+            .collect()
+    })
+}
+
 impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
     fn moe_experts(
         &self,
@@ -238,7 +266,6 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
-        params.arithmetic.check_default()?;
         let scalar = Scalar::new(params.dtype)?;
         let rows = TensorDesc::count_rows(params.dtype, params.hidden, x.byte_len())?;
         let total = check_experts(records, rows, &experts)?;
@@ -259,6 +286,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
             served.push(([gate?, up?, down?], expert.picks.len()));
         }
         let picked: Vec<_> = pick_order(&experts).iter().map(|pick| pick.row).collect();
+        let weights = pick_weights(params, &experts);
         let in_order: Vec<_> = (0..total).collect();
         let any_rows = [0, 1].into_iter().all(|at| {
             let matrices = served.iter().map(|(matrices, _)| &matrices[at]);
@@ -294,15 +322,17 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
                 (view(x), &picked)
             } else {
                 let inputs = view(&self.alloc(&params.rows(total))?);
-                let arguments = Arguments::default()
-                    .buffer(0, view(x), Use::Read)
-                    .table(self, 1, counts(&picked)?)?
-                    .buffer(2, inputs.clone(), Use::Write)
-                    .constant(3, constant(hidden)?.to_ne_bytes());
-                let kinds = [scalar, scalar].map(|scalar| scalar.to_string());
-                let take = Kernel::new(Family::Elementwise, "embed_dense", &kinds);
                 // SAFETY: every row taken is one of `x`, and `inputs` holds a row per pick.
-                unsafe { base::values(self, batch, take, [hidden, total], arguments) }?;
+                unsafe {
+                    base::take_rows(
+                        self,
+                        batch,
+                        scalar,
+                        hidden,
+                        (view(x), &picked),
+                        inputs.clone(),
+                    )
+                }?;
                 (inputs, &in_order)
             };
             let product = |batch: &mut Batch, at, x, out, ends| {
@@ -327,7 +357,16 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
             }?;
             let views = [&gate, &up, &act].map(View::clone);
             // SAFETY: all three hold `inner` values per pick.
-            unsafe { ffn::activation(self, batch, params, total * inner, views) }?;
+            unsafe {
+                ffn::activation(
+                    self,
+                    batch,
+                    params,
+                    total * inner,
+                    views,
+                    weights.as_deref(),
+                )
+            }?;
             product(batch, 2, (&act, &in_order), &view(out), [inner, hidden])
         })?;
         for expert in experts {
@@ -347,10 +386,7 @@ impl MoeCombine for Backend {
         sum: Sum<'_, Self>,
         out: &mut Buffer,
     ) -> Result<()> {
-        if !matches!(sum, Sum::Weighted) {
-            return Err(Error::Unsupported("combines that add outputs as they are"));
-        }
-        combine(self, batch, activations, route, parts, None, out)
+        combine(self, batch, activations, (route, sum), parts, None, out)
     }
 }
 
@@ -373,9 +409,6 @@ impl MoeCombinePlaced for Backend {
         sum: Sum<'_, Self>,
         out: &mut Buffer,
     ) -> Result<()> {
-        if !matches!(sum, Sum::Weighted) {
-            return Err(Error::Unsupported("combines that add outputs as they are"));
-        }
         check_landed(activations, picks, landed)?;
         let placed = InArena {
             picks,
@@ -386,24 +419,33 @@ impl MoeCombinePlaced for Backend {
         batch.atomically(|batch| {
             // Only once the values are there, which says where they are.
             batch.wait(landed.done());
-            combine(self, batch, activations, route, parts, Some(&placed), out)?;
+            combine(
+                self,
+                batch,
+                activations,
+                (route, sum),
+                parts,
+                Some(&placed),
+                out,
+            )?;
             batch.keep(landed.hold().clone());
             Ok(())
         })
     }
 }
 
-/// Combines the outputs of `parts`, and of `placed` after them.
+/// Combines the outputs of `parts`, and of `placed` after them, as `sum` says.
 fn combine(
     backend: &Backend,
     batch: &mut Batch,
     activations: &Activations,
-    route: &Routing,
+    (route, sum): (&Routing, Sum<'_, Backend>),
     parts: &[PickRows<'_, Backend>],
     placed: Option<&InArena<'_>>,
     out: &mut Buffer,
 ) -> Result<()> {
     route.validate()?;
+    sum.check(activations, route.rows.len())?;
     let (dtype, hidden) = (activations.dtype, activations.width);
     let scalar = Scalar::new(dtype)?;
     TensorDesc::count_rows(dtype, hidden, out.byte_len())?;
@@ -450,7 +492,16 @@ fn combine(
     if let Some((outputs, rest)) = direct {
         return batch.atomically(|batch| {
             // SAFETY: every source is an output of one or the other, and `out` holds the rows.
-            unsafe { sums.record(backend, batch, (scalar, hidden), [outputs, view(out)], rest) }
+            unsafe {
+                sums.record(
+                    backend,
+                    batch,
+                    (scalar, hidden),
+                    [outputs, view(out)],
+                    rest,
+                    sum,
+                )
+            }
         });
     }
     let joined = backend.alloc_unset(&activations.rows(total))?;
@@ -477,7 +528,16 @@ fn combine(
             view(&joined)
         };
         // SAFETY: every source is an output, and `out` holds the rows.
-        unsafe { sums.record(backend, batch, (scalar, hidden), [outputs, view(out)], None) }
+        unsafe {
+            sums.record(
+                backend,
+                batch,
+                (scalar, hidden),
+                [outputs, view(out)],
+                None,
+                sum,
+            )
+        }
     })
 }
 
@@ -494,7 +554,6 @@ impl<Q: QuantFormat<Layout: Stored>> MoeBlock<Swiglu, Q> for Backend {
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
-        params.arithmetic.check_default()?;
         batch.atomically(|batch| {
             let activations = params.activations();
             experts_then_combine(
@@ -502,7 +561,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeBlock<Swiglu, Q> for Backend {
                 batch,
                 &activations,
                 x,
-                (route, Sum::Weighted),
+                (route, Sum::of::<Swiglu>(params)),
                 experts,
                 out,
                 |batch, experts, rows| {
@@ -610,7 +669,7 @@ mod tests {
                 &backend,
                 &mut batch,
                 &activations,
-                &route,
+                (&route, Sum::Weighted),
                 &[],
                 Some(&placed),
                 &mut out,

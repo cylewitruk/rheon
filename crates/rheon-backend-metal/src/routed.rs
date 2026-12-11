@@ -9,8 +9,8 @@ use rheon_core::{
 };
 use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
-    ExactMoeRouted, ExpertRows, MoeEarly, MoeExperts, MoeRouted, RouterParams, Swiglu, check_early,
-    check_list, check_rest, check_routed, swiglu_record,
+    ExactMoeRouted, ExpertRows, MoeEarly, MoeExperts, MoeRouted, RouterParams, Sum, Swiglu,
+    check_early, check_list, check_rest, check_routed, swiglu_record,
 };
 use rheon_quant_mlx::Affine;
 
@@ -278,7 +278,7 @@ impl<Q: QuantFormat<Layout: Stored>> MoeEarly<Swiglu, Q> for Backend {
             }
             let (kind, views) = ((scalar, params.hidden), [view(outputs), view(out)]);
             // SAFETY: every source is an output of one or the other, and `out` holds the rows.
-            unsafe { sums.record(self, batch, kind, views, rest) }
+            unsafe { sums.record(self, batch, kind, views, rest, Sum::Weighted) }
         })
     }
 }
@@ -391,7 +391,7 @@ impl<'a> Call<'a> {
             self.total * self.params.intermediate,
         );
         // SAFETY: all three hold `intermediate` values per pick.
-        unsafe { ffn::activation(backend, batch, self.params, values, views) }?;
+        unsafe { ffn::activation(backend, batch, self.params, values, views, None) }?;
         product(batch, 2, true, [act, outputs])
     }
 }
@@ -437,7 +437,7 @@ impl Call<'_> {
             self.total * self.params.intermediate,
         );
         // SAFETY: all three hold `intermediate` values per pick.
-        unsafe { ffn::activation(backend, batch, self.params, values, views) }?;
+        unsafe { ffn::activation(backend, batch, self.params, values, views, None) }?;
         product(batch, 2, true, [act, outputs])
     }
 }

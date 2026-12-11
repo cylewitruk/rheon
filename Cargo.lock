@@ -2003,6 +2003,7 @@ dependencies = [
  "rheon-queue",
  "rheon-sample",
  "rheon-states",
+ "rheon-tokens",
  "rheon-weights-safetensors",
  "serde_json",
 ]

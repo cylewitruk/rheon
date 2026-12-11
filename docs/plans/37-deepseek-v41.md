@@ -303,9 +303,9 @@ Each family's bytes are recorded before anything moves, then held.
   given exactly the rows of the blocks a step completes: the CPU with the function its `pool_gated` runs, Metal and CUDA with their
   `pool` kernels, which become their `PoolGated`. `PoolParams` gains the zero its weighted sum starts from (`SumFrom`): `Positive`,
   as torch adds (DeepSeek's reference), or `Negative`, as adding from the first term does (GLM-5's, on every backend); they differ
-  only where every term is `-0`. Each backend keeps its own `exp` and maximum (the CPU's drops NaN, Metal's keeps it). Until step 7,
-  Metal and CUDA pool only GLM-5's form, values and gates of `T` with offsets, and refuse others. `arch-glm5` doesn't change, and its
-  choice of blocks stays its own: it reads them best first, which `PickBest` doesn't give.
+  only where every term is `-0`. Each backend keeps its own `exp` and maximum (the CPU's drops NaN, Metal's keeps it). Metal pools
+  every form (step 6c); CUDA pools only GLM-5's form, values and gates of `T` with offsets, and refuses others until step 7b.
+  `arch-glm5` doesn't change, and its choice of blocks stays its own: it reads them best first, which `PickBest` doesn't give.
 - **Qwen4's picks.** `PickBlocks` gives way to three steps, put together in one public function of `rheon-mixers`' `indexed`
   module (`pick_places`) that the `Indexed` mixer calls, each step a contract of `layers-attn`. A row at place `p` sees its
   `(p + 1) / block` complete blocks and keeps `keep = topk / block`; it ranks if `keep > 0` and it sees more. Only rows that rank are
@@ -328,7 +328,7 @@ Each family's bytes are recorded before anything moves, then held.
   64 rows for its tiles of 8.
 - **On Metal:** `RectifiedScores` from `pooled_scores`, tiles of rows of one sequence, each scoring through the largest count of its
   rows; `PickBest` from a selection by counting, all rows at once, up to 768 places (`pick_counted`, which writes the kept ascending),
-  and the radix select above, each row's count read on the device (a mask refused until step 7); `ExpandBlocks` from `place_picks`,
+  and the radix select above, each row's count read on the device (a mask refused until step 6c); `ExpandBlocks` from `place_picks`,
   which stops at a row's first `UNPICKED`. Speed, with the scan benchmark built from the code before the move and after, as two
   executables on one harness, their picks checked: the checkpoint's index (4 heads of 128) and the dense default (16 of 256), one-row
   decode, four-row batches, contiguous and grown keys, tiles across 768 and 769 blocks, a decoded row beside sequences of other
@@ -358,7 +358,7 @@ Step 7 runs the whole model on Metal on the CPU's terms, with its invariances, a
   bytes), the arms paired by `rheon-bench`'s driver, on an Apple silicon host with nothing else on it; results and the host class
   recorded in the plan and `docs/status.md`. Decode is one row and four independent rows; prompts are 64 rows and 512. Caches are
   timed contiguous and grown (segments), with scattered picks. Each piece records its launches, its copies and its peak live scratch
-  as a callable component; a whole layer's peak is step 7's.
+  as a callable component; a whole layer's peak is step 8's.
 - **Choosing:** for the paired elapsed time of form B over form A, an upper end of the 95% interval at most 0.95 chooses B, a lower
   end at least `1/0.95` chooses A, an interval wholly between chooses the simpler. An interval across either bound is run again with
   24 blocks; if it still is, it is reported inconclusive and the simpler form kept. A crossover by rows (one form for decode, another
@@ -500,6 +500,74 @@ How 6c is built:
 activations and the shared expert's `f32` sum, mapped n-gram ids and `KeyedGate` on Metal are step 7's; caches stored packed are
 step 9's.
 
+### The whole model on the devices
+
+Step 7 runs the whole model on Metal (7a), then on CUDA (7b), each its own change. Metal lacks six families whose CPU arithmetic steps 2
+and 4 built: `KeyedGate` isn't implemented, and five more refuse DeepSeek's choices. A probe outside the tree, with the six stubbed,
+encoded and ran the made-up model of step 4 on Metal; it shows only what else is refused, not any number.
+
+**7a, Metal.**
+
+- **Hyper-connections of DeepSeek's arithmetic** (`HyperArithmetic`): Metal's `enter`, `exit` and `merge` take each choice. The
+  sublayer's input is mixed by the previous sublayer's `pre`, read from its mix's third buffer (`[1, 0, …, 0]` for the first), and a
+  sublayer writes its own `pre` there when the next or the head reads it. Mixes are projected from the raw streams, then multiplied by
+  their inverse RMS; the norm rounds once; the write-back is `T(post · out + Σ comb · stream)`, rounded once. The head's rows are
+  `T(Σ pre · stream)` by the last `pre`, then the last norm, rounded once. The defaults keep their bytes (GLM-5's recorded ones, as in
+  step 5). Near the CPU's: the mixes take `exp`.
+- **SwiGLU's arithmetic** (`SwigluArithmetic`): the activation rounded once, `T(silu(gate) · up)` in `f32`, after the clamp; and
+  the pick's weight on the activation, `T(w · (silu(gate) · up))`, before the down product rounds its input in blocks. The routed
+  experts read each pick's weight from their rows' weights (`ExpertRows`), in pick order, beside its row; a dense SwiGLU (the shared
+  expert) weighs nothing. Metal's `moe_block` takes its sum from the experts' kind (`Sum::of`), as the CPU's does, instead of always
+  weighting, so weighted activations aren't weighted again. Near the CPU's: `silu` takes `exp`.
+- **The `f32` sum** (`Sum::Added`): Metal's combine, plain and placed, adds a row's outputs in the route's combine order from `+0`,
+  then the shared expert's row, in `f32`, rounded once: the CPU's bytes from the same finite outputs where neither an output nor a partial sum is
+  subnormal (a GPU may flush one; a two-term case, the least subnormal and the least normal, shows it).
+- **Products with `f32` outputs** (`Linear::matmul_wide`) of dense matrices, as the format loads them, for the compressor's
+  projections and the head's logits: the dense products' separately typed kernel (`summed`), `T` in and `f32` out, unrounded, a row's
+  `f32` bits the same whatever tile width its row count selects, and in a partial last tile. Near the CPU's: the sums are in another order.
+- **N-gram ids** (`NGramIds`): `ngram_ids` and `ngram_kept` take `fill` and an optional `stop` apart, and, when a map is given,
+  map the step's new tokens through it, so that the hash and the kept history read mapped ids; the kept history's padding stays as
+  stored. The CPU's bytes.
+- **The keyed gate** (`KeyedGate`): a SIMD group a stream of a row, its lane 0 summing `s · w · key`, `s²` and `key²` in channel order
+  (the lanes as `stream_gate` lays them out), then the gate `sigmoid(copysign(sqrt(max(|d|, floor)), d))` in `f32`, keeping the sign
+  of a zero `d`, and its lanes writing `T(s + g · value)`. Near the CPU's: Metal's `sigmoid` is another expression of `exp`.
+- **The grouped output:** the model calls `GroupedLinear` for `wo_a` on every backend when no group has a bias (the checkpoint's
+  have none), and each group's product as now when one has; 6a timed the grouped call on Metal at 0.44 to 0.66 of the copies' time. Where a GPU's grouped kernel can't take several rows (`turns` needs reads by address), Metal's grouped call copies each
+  group's rows out, multiplies and joins them, as the model does now, instead of refusing. Each group's bytes are its own product's,
+  so the CPU's logits stay, byte for byte against the code before; a biased case is the helper's as before. Metal's test that
+  expects several rows to be refused expects the fallback's bytes instead.
+
+Checked on Metal (bounds of "near" are named in each test: a family's own, frozen on draws apart; logits within
+`E = max |CPU row| / 16` of the CPU's, the best token the same where the CPU's best leads the next by more than `2E`):
+
+- **Each family** against the CPU, each choice alone and all together, at the made-up model's widths and the checkpoint's; a row's
+  bytes the same alone and in a batch; the defaults' bytes unchanged. Experts of unequal weights, with and without a shared row, plain
+  and placed. `f32` products' bits across tile widths and a partial last tile, and the head's fixture of logits that tie in `bf16`. The gate's zero
+  stream, zero key and `d` of `±0`. N-gram ids across steps, a map sending two tokens to one id, `stop` none, a mapped `stop` other
+  than `fill`, and a token past the map failing its batch. The router's logits near the CPU's, its picks the CPU's where clear.
+- **The made-up model against the CPU,** both profiles. Each layer from the CPU's own inputs: its writes (window rows, entries, index
+  keys), its heads' values before the grouped output and its attention output near the CPU's; its candidates, then its picks under
+  the same candidates, the CPU's by the score-error rule at each cutoff (the near-tie fixture). The whole model on tokens whose every
+  cutoff is clear, which the test checks first: at each selection (candidate blocks, entries, experts), the least lower bound among
+  the kept scores above the greatest upper bound among the eligible ones left out, each score's bounds its allowance: the index's
+  score-error rule for blocks and entries, the router's own bound (frozen on draws apart) about the scores experts rank by
+  (`sqrtsoftplus` of the logit plus the bias); the pinned newest block apart. The tokens have at least one cutoff of each kind (a row
+  that keeps every eligible one has none), and the test records each kind's least separation. Then each layer's candidates, picks and
+  experts (as sets of ids, their weights matched by id) are the CPU's, and every row's logits finite and near.
+- **Step 4's invariances byte for byte,** both profiles, ties included: a prompt in pieces, then decoding, as the whole; cuts inside a
+  compression group and inside a candidate block; checks kept in none, part and all, and a branch from inside a group, each continued
+  as a replay; a later entry or token changing no earlier pick or row; sequences of other places and lengths side by side as alone.
+
+**7b, CUDA,** under `Native`, its only profile. Its prerequisites: the `quant-fp` feature and the format's products (step 1); the
+embedding ops' feature; `RoundBlocks`, `GroupedLinear`, the rotation options and `Unrotate`; `AttendPicked` over several sources
+(`Wide`); `IndexScores`, `PickBest` with a mask, `RowBlockMax`, `MaskBlocks` and `PoolGated`'s other forms; and 7a's six. Done when
+each family's tests and the whole model's (against the CPU, and the invariances on one device) are written for a CUDA device, marked
+as needing one, and run once with the CPU in its place, labelled so; CUDA's own runs stay pending until a device runs them. Its
+kernels are designed here before 7b starts.
+
+**Not in step 7:** keys in segments a launch each, candidates pinned by copies, and a cut cache joined by a copy (step 6's not-yets,
+ranked by step 8's measurements); a layer's peak scratch, measured with the model's (step 8); caches stored packed (step 9).
+
 ## Crates
 
 | Crate | What changes |
@@ -533,7 +601,7 @@ step 9's.
 | 4 | `arch-deepseek4` on the CPU: a made-up model with every kind of layer in the checkpoint's pattern, budgets small enough that candidates and entries are evicted, a window shorter than the prompt; the read's weights in blocks (`Weighting`) | Under `Replay`: each layer's attention, from the reference's own inputs, its heads' values (before the grouped output rounds them) within a step of `T` of the reference's and its output the reference's to the bit in every row whose heads' values are; every layer's logits whole, finite, each within `E = 10^-6 · max_i abs(reference logit_i)` of the row, a row past it only with its difference traced to its first value and explained, and held to its measurement, and the best token the same in every row whose two best reference logits are more than `2E` apart. Under `Native`: each index alone, on the reference's inputs, its candidate blocks and then, under the same candidates, its picks by the score-error rule, each score's allowance `c · Σ_h abs(w_h · relu(q_h · k))` plus a floor, `c` and the floor calibrated on a draw apart from the fixture; the whole model by the invariances; the read by its definition at 63, 64 and 65 total slots of blocks of 64, a block crossing from the window to the entries, a larger score in a later block, padding that moves a pick across slot 64 (a short prompt, a decoded row whose window isn't full), each layout against its own definition, a row with no pick, a NaN sink of one of two heads, and a case where `Blocks` and `Wide` differ; the token map, multipliers, offsets and ids whole; a prompt cut inside a compression group and inside a candidate block; a newest block that wins only by being pinned; a change to a later entry that changes no earlier pick; each layer's picks; zero, partial and full checked prefixes, a fork inside a group, each branch continued differently, against a replay (raw rows, gates, entries, hash history); causality; a row beside another of another length; the invariances in both profiles |
 | 5 | GLM-5 and Qwen4 onto the shared pieces | Bytes frozen first, then unchanged: GLM-5 in both profiles on the CPU and Metal, and `Native` on CUDA (which has only that; pending a device), Qwen4's picks; results with the CPU standing in for a device labelled apart from runs on it; Qwen4's index on Metal no slower |
 | 6 | Device work measured alone: MX products and the input's rounding, attention of 512 over two sources, `PoolGated`, `PickBest`, the grouped output, launches and scratch | Alternatives at named prompt and decode sizes, then one chosen |
-| 7 | Metal, and CUDA on the CPU's terms | Near the CPU; step 4's invariances byte for byte on Metal; which tests ran on a device and which with the CPU in its place |
+| 7 | Metal (7a), then CUDA on the CPU's terms (7b) | Near the CPU; step 4's invariances byte for byte on Metal; which tests ran on a device and which with the CPU in its place |
 | 8 | The real checkpoint on one host, from its shards: experts and tables from disk, the chat format, the ready-made engine, serving | Teacher-forced logits and picks against the reference on a cut (the same selected weights, table rows remapped, on both sides); greedy tokens, labelled apart; prompt and decode rates, peak memory, bytes read, hits |
 | 9 | Optional, each kept only if it pays: caches stored packed; rows read before the step is submitted (from the kept history after a partial check or fork); a contiguous copy of the text experts | Caches: decoded values, picks and continued logits byte for byte. Reads ahead: the same bytes, repeated ids and concurrent gathers included. The copy: records byte for byte against the shards. Each measured |
 
@@ -641,7 +709,7 @@ and picks, candidates, heads' values and outputs.
   experts and route read); hyper-connections with DeepSeek's arithmetic; the head in `f32`. `Config` reads the checkpoint's own
   `config.json`; the loader reads its tensors as named.
 - **New pieces:** `IndexScores` (weighted, rectified heads, in both profiles), `MaskBlocks` and `Weighting` (`layers-attn`, the
-  CPU; Metal refuses `Blocks` until step 7); a pin by
+  CPU; Metal refused `Blocks` until step 6b); a pin by
   overwriting the newest block's best through `CopyRows`; `Pooled` of several tensors, written each; the token map by the
   tokenizer's own decoder, numpy's draws of the multipliers, the tables' primes from the base on.
 - **Shown, against the reference:** the token map whole (the checkpoint's too, 99,092 ids), multipliers, sizes, offsets and each row's
@@ -869,6 +937,35 @@ Step 6c is built: the index on Metal.
 - **Not yet:** keys in segments are a launch each (2.6 times the contiguous time for a decoded row of 1,048,576); candidates pin each
   row's newest block by copies, 3 a row; a fused or gathered form of the masked pick (it scans every place); the dense products of the
   compressor, and the rest of step 6's list, are step 7's.
+
+Step 7a is built: the whole model on Metal.
+
+- **Built:** on Metal, hyper-connections of each arithmetic choice (`pre` carried from the previous sublayer, mixes from raw rows,
+  norms and the write-back rounded once, the head's rows by the last `pre`); SwiGLU rounded once and weighted by each pick in its
+  activation, the block then adding its outputs as they are (`Sum::of`); the combine's `f32` sum with the shared expert, plain and
+  placed; `matmul_wide` of dense matrices through `summed`; n-gram ids that fill apart from an optional stop and map their tokens
+  (a token past the map fails the batch); and `KeyedGate`. The model's grouped output calls `GroupedLinear` where no group has a
+  bias, each group's product otherwise; where no kernel takes several rows' groups at once, Metal's grouped call gathers each
+  group's rows, multiplies them, and gathers the products into place, instead of refusing. The made-up model's whole-model and per-layer tests run on any backend (`tests/common`), the CPU's
+  bytes unchanged.
+- **Shown,** on two Apple silicon hosts' GPUs (all 382 of Metal's tests on each): each family against the CPU, each choice alone and together, a row's bytes alone and in
+  a batch, at the checkpoint's widths too (four streams of 5,120), the defaults unchanged (the write-back and the `f32` sum the
+  CPU's bytes; a subnormal term the CPU's or flushed); grouped products of several rows, of widths that aren't whole words; two
+  tokens mapped alike hashing alike; per layer from the same inputs, both profiles, each layer's picks and candidates, and the window rows,
+  entries and index keys each state keeps after every step (over the authors' steps, and a row a step so that every window
+  row is), the CPU's bytes, an unfinished group's `f32` rows near, its output and heads near (measured on one host:
+  every output the CPU's bytes); the whole model over the fixture's tokens, both profiles:
+  every one of each step's routes (10) and values passed between layers (5) seen, each row's experts the CPU's by id, their
+  weights within 10^-3, the passed values the CPU's, every row's logits finite and within a sixteenth of the CPU row's largest
+  (measured on one host: 2.0·10^-7), the best tokens the same; and step 4's
+  invariances byte for byte: a prompt in pieces then decoding, checks kept in none, part and all, a branch from inside a group, a
+  later token, and sequences of other lengths side by side; and, on each backend, every attention state's kept bytes after a prompt
+  cut inside a group and a candidate block, and after a check kept in part, those of a replay of the same rows.
+- **Changed from the design:** the whole model's choices are compared directly, routes and passed values as the host sees them at
+  each route's landing, every one of them, instead of first showing each cutoff clear by its scores' separation; equal choices are
+  what the near logits rest on, and the fixture's tokens have them on both GPUs. A GPU whose arithmetic moves a near tie would fail
+  it, and would then need tokens whose cutoffs are clear.
+- **Not yet:** CUDA (7b).
 
 ## Design documents
 

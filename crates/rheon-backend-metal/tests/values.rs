@@ -1,10 +1,18 @@
-//! Functions of values, and norms that round once, against the CPU's.
+//! Functions of values, norms that round once, and products with `f32` outputs, against the CPU's.
 
 #![cfg(target_os = "macos")]
 
+use std::path::Path;
+
+use half::bf16;
 use rheon_backend_cpu::Backend as Cpu;
-use rheon_core::{DType, TensorDesc};
-use rheon_layers_base::{Binary, Elementwise, NormParams, RmsNormOnce, Unary};
+use rheon_core::{
+    DType, Dense, DenseMatrix, TensorDesc, TensorSource as _, TensorView, WeightArithmetic,
+};
+use rheon_layers_base::{
+    Binary, Elementwise, GroupedLinear, Linear, NormParams, RmsNormOnce, Unary,
+};
+use rheon_weights_safetensors::Safetensors;
 
 use both::{Read, metal, output, upload, values};
 use rows::{floats, gpu::near};
@@ -239,4 +247,209 @@ fn a_rows_norm_does_not_depend_on_the_others() {
     let row = 300 * 2;
     let first = normed(&metal, &params, Some(2), &x[..2 * 300]);
     assert_eq!(&all[..2 * row], first.as_slice());
+}
+
+/// `x · matrixᵀ` in `f32` of `rows` rows of `t`, by a matrix of `t` of `[outputs, inputs]`.
+fn wide<B: Read + Linear<Dense>>(
+    backend: &B,
+    t: DType,
+    matrix: (&[f32], [usize; 2]),
+    x: &[f32],
+) -> Vec<f32> {
+    wide_of(backend, [t, t], matrix, x)
+}
+
+/// The same, the matrix of `w`.
+fn wide_of<B: Read + Linear<Dense>>(
+    backend: &B,
+    [w, t]: [DType; 2],
+    matrix: (&[f32], [usize; 2]),
+    x: &[f32],
+) -> Vec<f32> {
+    let (weights, [outputs, inputs]) = matrix;
+    let bytes = rows::bytes(w, weights);
+    let view = TensorView::new(TensorDesc::new(w, [outputs, inputs]), &bytes).unwrap();
+    let matrix = backend
+        .matrix(&DenseMatrix::new(view).unwrap().into())
+        .unwrap();
+    let count = x.len() / inputs;
+    let x = upload(backend, t, &[count, inputs], x);
+    let out = output(
+        backend,
+        &TensorDesc::new(DType::F32, [count, outputs]),
+        |batch, out| backend.matmul_wide(batch, t, WeightArithmetic::Stored, &matrix, &x, out),
+    );
+    floats(DType::F32, &out.unwrap())
+}
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
+/// A row's `f32` bits are the same whatever rows are beside it, across tile widths and in a partial last tile; and near the CPU's,
+/// whose sums are in another order.
+#[test]
+fn f32_products_are_a_rows_own_and_near_the_cpus() {
+    let (cpu, metal) = (Cpu::new(), metal());
+    for t in TYPES {
+        for [outputs, inputs] in [[37, 300], [515, 64], [3, 2050]] {
+            let round = |v: Vec<f32>| -> Vec<f32> {
+                v.into_iter()
+                    .map(|v| {
+                        if t == DType::BF16 {
+                            bf16::from_f32(v).to_f32()
+                        } else {
+                            v
+                        }
+                    })
+                    .collect()
+            };
+            let weights = round(values(outputs * inputs, 3, 0.5));
+            let x = round(values(40 * inputs, 7, 2.0));
+            let matrix = (&weights[..], [outputs, inputs]);
+            let whole = wide(&metal, t, matrix, &x);
+            let name = format!("{t:?}, [{outputs}, {inputs}]");
+            near(&name, &whole, &wide(&cpu, t, matrix, &x), 1e-5);
+            for (count, first) in [(1, 0), (2, 9), (3, 5), (4, 3), (8, 17), (9, 5), (33, 7)] {
+                let got = wide(
+                    &metal,
+                    t,
+                    matrix,
+                    &x[first * inputs..(first + count) * inputs],
+                );
+                assert_eq!(
+                    bits(&got),
+                    bits(&whole[first * outputs..(first + count) * outputs]),
+                    "{name}, {count} rows from {first}"
+                );
+            }
+        }
+    }
+}
+
+/// Weights of `f32` and rows of `bf16`, and the other way round: near the CPU's.
+#[test]
+fn f32_products_of_weights_and_rows_of_other_types_are_near_the_cpus() {
+    let (cpu, metal) = (Cpu::new(), metal());
+    let [outputs, inputs] = [37, 300];
+    // Values of `t`: those of `f32` not all `bf16`'s, the first `1 + 2^-10`.
+    let of = |t: DType, mut v: Vec<f32>| -> Vec<f32> {
+        v[0] = 1.0 + 2_f32.powi(-10);
+        if t == DType::BF16 {
+            for v in &mut v {
+                *v = bf16::from_f32(*v).to_f32();
+            }
+        }
+        v
+    };
+    for types in [[DType::F32, DType::BF16], [DType::BF16, DType::F32]] {
+        let weights = of(types[0], values(outputs * inputs, 3, 0.5));
+        let x = of(types[1], values(9 * inputs, 7, 2.0));
+        let matrix = (&weights[..], [outputs, inputs]);
+        let got = wide_of(&metal, types, matrix, &x);
+        near(
+            &format!("{types:?}"),
+            &got,
+            &wide_of(&cpu, types, matrix, &x),
+            1e-5,
+        );
+    }
+}
+
+/// The CPU's fixture of the head: `f32` logits of `bf16` rows, two of which tie in `bf16` and stay apart.
+#[test]
+fn f32_products_keep_apart_what_ties_in_bf16() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let file = Safetensors::read(
+        &dir.join("../rheon-backend-cpu/tests/fixtures/deepseek_pieces.safetensors"),
+    )
+    .unwrap();
+    let floats_of = |name: &str| file.require(name).unwrap().to_f32s().unwrap();
+    let (x, weight, want) = (
+        floats_of("head.x"),
+        floats_of("head.weight"),
+        floats_of("head.logits"),
+    );
+    let got = wide(&metal(), DType::BF16, (&weight, [12, 32]), &x);
+    for (at, (g, w)) in got.iter().zip(&want).enumerate() {
+        let (row, token) = (at / 12, at % 12);
+        let terms = x[row * 32..][..32].iter().zip(&weight[token * 32..][..32]);
+        let size: f64 = terms.map(|(x, w)| f64::from((x * w).abs())).sum();
+        let bound = 33.0 * 2_f64.powi(-24) * size;
+        assert!(
+            f64::from((g - w).abs()) <= bound,
+            "logit {at}: {g}, not {w} ± {bound}"
+        );
+    }
+    for r in 0..3 {
+        let (a, b) = (got[r * 12 + 4], got[r * 12 + 5]);
+        assert_eq!(bf16::from_f32(a), bf16::from_f32(b), "row {r} ties in bf16");
+        assert_eq!(
+            a < b,
+            want[r * 12 + 4] < want[r * 12 + 5],
+            "row {r} keeps them apart"
+        );
+    }
+}
+
+/// Groups of several rows of dense matrices, which no kernel takes at once, and of widths that aren't whole words: each group's rows
+/// are its own product's bytes.
+#[test]
+fn grouped_products_of_several_rows_are_each_groups_own() {
+    let metal = metal();
+    let (groups, [outputs, inputs]) = (3, [37, 33]);
+    let matrices: Vec<_> = (0..groups)
+        .map(|g| {
+            let weights = rows::bytes(DType::BF16, &values(outputs * inputs, g, 0.5));
+            let view =
+                TensorView::new(TensorDesc::new(DType::BF16, [outputs, inputs]), &weights).unwrap();
+            Linear::<Dense>::matrix(&metal, &DenseMatrix::new(view).unwrap().into()).unwrap()
+        })
+        .collect();
+    for rows in [1, 4, 9] {
+        let x = values(rows * groups * inputs, 5, 2.0);
+        let input = upload(&metal, DType::BF16, &[rows * groups, inputs], &x);
+        let desc = TensorDesc::new(DType::BF16, [rows, groups * outputs]);
+        let got = output(&metal, &desc, |batch, out| {
+            GroupedLinear::<Dense>::matmul_grouped(
+                &metal,
+                batch,
+                DType::BF16,
+                WeightArithmetic::Stored,
+                &matrices,
+                &input,
+                out,
+            )
+        })
+        .unwrap();
+        let width = outputs * 2;
+        for (group, matrix) in matrices.iter().enumerate() {
+            let own: Vec<f32> = (x.chunks_exact(inputs).skip(group).step_by(groups))
+                .flatten()
+                .copied()
+                .collect();
+            let own = upload(&metal, DType::BF16, &[rows, inputs], &own);
+            let want = output(
+                &metal,
+                &TensorDesc::new(DType::BF16, [rows, outputs]),
+                |batch, out| {
+                    Linear::<Dense>::matmul(
+                        &metal,
+                        batch,
+                        DType::BF16,
+                        WeightArithmetic::Stored,
+                        matrix,
+                        &own,
+                        out,
+                    )
+                },
+            )
+            .unwrap();
+            let got: Vec<u8> = (got.chunks_exact(width).skip(group).step_by(groups))
+                .flatten()
+                .copied()
+                .collect();
+            assert_eq!(got, want, "{rows} rows, group {group}");
+        }
+    }
 }
