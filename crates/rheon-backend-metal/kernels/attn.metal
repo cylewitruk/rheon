@@ -86,18 +86,22 @@ template <typename T>
   }
 }
 
-// The pooled key of each block: a softmax over its positions, each channel on its own.
-template <typename T>
+// Each block's pooled row: a softmax over its rows of gates `I`, each channel on its own, plus row `j`'s offset if `OFFSET`; the
+// weighted sum from `+0` if `POSITIVE`, else from the first term (as from `-0`), rounded to `T`.
+template <typename T, typename I, bool OFFSET, bool POSITIVE>
 [[kernel]] void pool(
-    const device T* keys [[buffer(0)]],
-    const device T* gates [[buffer(1)]],
+    const device I* keys [[buffer(0)]],
+    const device I* gates [[buffer(1)]],
     const device float* offsets [[buffer(2)]],
     device T* out [[buffer(3)]],
     const constant int& width [[buffer(4)]],
     const constant int& block [[buffer(5)]],
     uint2 at [[thread_position_in_grid]]) {
   const size_t first = at.y * (size_t(block) * width) + at.x;
-  auto logit = [&](int j) { return float(gates[first + j * size_t(width)]) + offsets[j * size_t(width) + at.x]; };
+  auto logit = [&](int j) {
+    const float gate = float(gates[first + j * size_t(width)]);
+    return OFFSET ? gate + offsets[j * size_t(width) + at.x] : gate;
+  };
   float top = logit(0);
   for (int j = 1; j < block; j++) {
     const float value = logit(j);
@@ -107,7 +111,8 @@ template <typename T>
   for (int j = 1; j < block; j++) {
     total = total + metal::precise::exp(logit(j) - top);
   }
-  float sum = (metal::precise::exp(logit(0) - top) / total) * float(keys[first]);
+  const float term = (metal::precise::exp(logit(0) - top) / total) * float(keys[first]);
+  float sum = POSITIVE ? 0.0f + term : term;
   for (int j = 1; j < block; j++) {
     const float weight = metal::precise::exp(logit(j) - top) / total;
     const float term = weight * float(keys[first + j * size_t(width)]);
@@ -292,6 +297,125 @@ template <typename T>
       out[size_t(r) * stride + first + block] = total / root;
     }
   }
+}
+
+// `v` rounded to `T` if `ROUND`, NaN kept as NaN.
+template <typename T, bool ROUND>
+inline float rounded_to(float v) {
+  return ROUND && !isnan(v) ? float(static_cast<T>(v)) : v;
+}
+
+// A key's term of head `h`: `w_h · max(q_h · k, 0)`, `w_h = weight · scale`, `dot` the head's product; rounded to `T` where `REPLAY`
+// rounds: the product, the weight and the term.
+template <typename T, bool REPLAY>
+inline float index_term(float dot, float weight, float scale) {
+  const float w = rounded_to<T, REPLAY>(weight * scale);
+  return rounded_to<T, REPLAY>(w * maximum(rounded_to<T, REPLAY>(dot), 0));
+}
+
+// Index scores of rows of a sequence, of the keys `keys` holds, which are its keys `first..first + count`: `Σ_h w_h · max(q_h · k,
+// 0)`, the heads' terms (`index_term`) added in order from `+0`, the sum rounded to `T` if `REPLAY`. Row `r`'s queries, `heads · DIM`,
+// and weights, `heads`, follow its previous row's; its scores are at `out + r · stride`. Each `q_h · k` is a chain of the SIMD groups'
+// 8 × 8 products, keys by heads, over the channels in order from `+0`. A threadgroup of 4 SIMD groups scores 32 keys (`at.x`) of row
+// `at.y`, 8 keys a group.
+template <typename T, int DIM, bool REPLAY>
+[[kernel]] void index_scores(
+    const device T* queries [[buffer(0)]],
+    const device T* weights [[buffer(1)]],
+    const device T* keys [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    const constant int& heads [[buffer(4)]],
+    const constant int& stride [[buffer(5)]],
+    const constant int& first [[buffer(6)]],
+    const constant int& count [[buffer(7)]],
+    const constant float& scale [[buffer(8)]],
+    uint2 at [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint group [[simdgroup_index_in_threadgroup]]) {
+  // Each group's products of 8 keys by 8 heads.
+  threadgroup float dots[4][8][8];
+  const uint qid = lane / 4;
+  const uint fm = (qid & 4) + (lane / 2) % 4;
+  const uint fn = (qid & 2) * 2 + (lane % 2) * 2;
+  const int own = int(at.x) * 32 + int(group) * 8;
+  // Key `own + fm`, channels `fn` and `fn + 1` of each 8; zeros past the keys.
+  float2 held[DIM / 8];
+  if (own + int(fm) < count) {
+    const device T* key = keys + size_t(own + int(fm)) * DIM;
+    for (int c = 0; c < DIM / 8; c++) {
+      held[c] = float2(float(key[c * 8 + fn]), float(key[c * 8 + fn + 1]));
+    }
+  } else {
+    for (int c = 0; c < DIM / 8; c++) {
+      held[c] = float2(0);
+    }
+  }
+  const size_t r = at.y;
+  const device T* query = queries + r * heads * DIM;
+  const device T* weight = weights + r * heads;
+  float total = 0;
+  for (int h = 0; h < heads; h += 8) {
+    simdgroup_matrix<float, 8, 8> sum = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const device T* asked = query + size_t(h + fn) * DIM + fm;
+    for (int c = 0; c < DIM / 8; c++) {
+      simdgroup_matrix<float, 8, 8> a_keys, b_queries;
+      reinterpret_cast<thread float2&>(a_keys.thread_elements()) = held[c];
+      reinterpret_cast<thread float2&>(b_queries.thread_elements()) =
+          float2(float(asked[c * 8]), float(asked[DIM + c * 8]));
+      simdgroup_multiply_accumulate(sum, a_keys, b_queries, sum);
+    }
+    const float2 d = reinterpret_cast<thread float2&>(sum.thread_elements());
+    dots[group][fm][fn] = d.x;
+    dots[group][fm][fn + 1] = d.y;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 8) {
+      for (int e = 0; e < 8; e++) {
+        total = total + index_term<T, REPLAY>(dots[group][lane][e], float(weight[h + e]), scale);
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (lane < 8 && own + int(lane) < count) {
+    out[r * stride + first + own + lane] = rounded_to<T, REPLAY>(total);
+  }
+}
+
+// `index_scores`' arithmetic, a thread a key and row (`at`), each `q_h · k` added from `-0` in order, a product then a sum, as the CPU
+// adds them.
+template <typename T, bool REPLAY>
+[[kernel]] void index_scores_lanes(
+    const device T* queries [[buffer(0)]],
+    const device T* weights [[buffer(1)]],
+    const device T* keys [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    const constant int& heads [[buffer(4)]],
+    const constant int& dim [[buffer(5)]],
+    const constant int& stride [[buffer(6)]],
+    const constant int& first [[buffer(7)]],
+    const constant float& scale [[buffer(8)]],
+    uint2 at [[thread_position_in_grid]]) {
+  const device T* query = queries + size_t(at.y) * heads * dim;
+  const device T* key = keys + size_t(at.x) * dim;
+  float total = 0;
+  for (int h = 0; h < heads; h++) {
+    float dot = -0.0f;
+    for (int i = 0; i < dim; i++) {
+      const float product = float(query[size_t(h) * dim + i]) * float(key[i]);
+      dot = dot + product;
+    }
+    total = total + index_term<T, REPLAY>(dot, float(weights[size_t(at.y) * heads + size_t(h)]), scale);
+  }
+  out[size_t(at.y) * stride + first + at.x] = rounded_to<T, REPLAY>(total);
+}
+
+// -∞ at places `from..` of each row `at.y`, `at.x` past `from`, rows `stride` apart.
+template <typename S>
+[[kernel]] void scores_past(
+    device S* out [[buffer(0)]],
+    const constant int& stride [[buffer(1)]],
+    const constant int& from [[buffer(2)]],
+    uint2 at [[thread_position_in_grid]]) {
+  out[size_t(at.y) * stride + from + at.x] = S(-INFINITY);
 }
 
 // What a row at `place` reads: its `kept` blocks, `block` places each, from `ids` by place, up to the first it doesn't see, if `listed`,
@@ -486,34 +610,52 @@ template <typename T>
   out[size_t(at.y) * dim + at.x] = static_cast<T>(sum / float(block));
 }
 
-// Each row's best `keep` of its first `min(counts[row], places)` scores, as `before` ranks them, ascending by place, then `UNPICKED`. A
-// threadgroup per row, a thread per place, `places` at most 1,024.
-template <typename S>
+// A score's key, from its bits alone, so that no comparison of floats flushes a subnormal: in an order that `rank` agrees with, `−0`
+// as `+0`, every NaN one key below `−∞`.
+inline uint ordered(float score) {
+  uint bits = as_type<uint>(score);
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return 0;
+  }
+  bits = (bits & 0x7fffffffu) == 0 ? 0 : bits;
+  return (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
+}
+
+// Each row's best `keep` of its eligible places, as their keys (`ordered`) rank them, the earlier of equal first, ascending by place, then `UNPICKED`: its first `min(counts[row],
+// places)`, and of those, if `MASKED`, the ones whose byte of `mask` isn't zero. A threadgroup per row, a thread per place, `places` at
+// most 1,024.
+template <typename S, bool MASKED>
 [[kernel, max_total_threads_per_threadgroup(1024)]] void pick_counted(
     const device S* scores [[buffer(0)]],
     const device uint* counts [[buffer(1)]],
     device uint* out [[buffer(2)]],
     const constant uint& places [[buffer(3)]],
     const constant uint& keep [[buffer(4)]],
+    const device uchar* mask [[buffer(5)]],
     uint row [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint threads [[threads_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float held[1024];
+  threadgroup uint held[1024];
+  threadgroup bool eligible[MASKED ? 1024 : 1];
   // How many each SIMD group keeps.
   threadgroup uint kept[32];
   const uint count = min(counts[row], places);
   if (tid < count) {
-    held[tid] = float(scores[size_t(row) * places + tid]);
+    held[tid] = ordered(scores[size_t(row) * places + tid]);
+    if (MASKED) {
+      eligible[tid] = mask[size_t(row) * places + tid] != 0;
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   bool mine = false;
-  if (tid < count) {
-    const float score = held[tid];
+  if (tid < count && (!MASKED || eligible[tid])) {
+    const uint key = held[tid];
     uint rank = 0;
     for (uint other = 0; other < count; other++) {
-      rank += before(held[other], other, score, tid);
+      const uint theirs = held[other];
+      rank += (!MASKED || eligible[other]) && (theirs > key || (theirs == key && other < tid));
     }
     mine = rank < keep;
   }
@@ -531,14 +673,22 @@ template <typename S>
     }
     own[at] = tid;
   }
-  for (uint i = min(count, keep) + tid; i < keep; i += threads) {
+  uint taken = min(count, keep);
+  if (MASKED) {
+    taken = 0;
+    for (uint g = 0; g < (threads + 31) / 32; g++) {
+      taken += kept[g];
+    }
+  }
+  for (uint i = taken + tid; i < keep; i += threads) {
     own[i] = 0xFFFFFFFFu;
   }
 }
 
 // Each row's state for ranking by a threshold, from its count `C`: nothing found, `min(seen, keep)` to find, `seen = min(count,
-// places)`, and the row; its picks past those it finds `UNPICKED`. A threadgroup per row.
-template <typename C>
+// places)`, and the row; its picks past those it finds `UNPICKED`, unless `MASKED`, where the first pass finds how many it keeps and
+// `radix_keep` writes them. A threadgroup per row.
+template <typename C, bool MASKED>
 [[kernel]] void radix_start(
     const device C* counts [[buffer(0)]],
     device uint4* state [[buffer(1)]],
@@ -552,7 +702,7 @@ template <typename C>
   if (tid == 0) {
     state[row] = uint4(0, taken, seen, row);
   }
-  for (uint i = taken + tid; i < keep; i += threads) {
+  for (uint i = MASKED ? keep : taken + tid; i < keep; i += threads) {
     out[size_t(row) * keep + i] = 0xFFFFFFFFu;
   }
 }
@@ -561,16 +711,10 @@ template <typename C>
 // below `−∞`. Four passes of 8 bits find the key of a row's `keep`-th block, the highest first: each counts, of the keys whose higher
 // bits are those found so far, how many have each next 8 bits, and then picks the bits. `state` has, for each row that ranks, the bits
 // found, how many of the keep are left to find, how many blocks it sees, and its row of scores.
-inline uint ordered(float score) {
-  if (isnan(score)) {
-    return 0;
-  }
-  const uint bits = as_type<uint>(score == 0 ? 0.0f : score);
-  return (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
-}
 
-// Of chunk `at.x` of the keys of ranking row `at.y`, how many have each next 8 bits, added to `counts`. `S` is the scores' type.
-template <typename S>
+// Of chunk `at.x` of the keys of ranking row `at.y`, how many have each next 8 bits, added to `counts`: if `MASKED`, of the places whose
+// byte of `mask` isn't zero alone. `S` is the scores' type.
+template <typename S, bool MASKED>
 [[kernel]] void radix_count(
     const device S* scores [[buffer(0)]],
     const device uint4* state [[buffer(1)]],
@@ -578,6 +722,7 @@ template <typename S>
     const constant uint& stride [[buffer(3)]],
     const constant uint& shift [[buffer(4)]],
     const constant uint& chunk [[buffer(5)]],
+    const device uchar* mask [[buffer(6)]],
     uint2 at [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 size [[threads_per_threadgroup]]) {
@@ -590,8 +735,12 @@ template <typename S>
   const uint4 own = state[at.y];
   const uint found = own.x, seen = own.z;
   const device S* row = scores + size_t(own.w) * stride;
+  const device uchar* allowed = mask + size_t(own.w) * stride;
   const uint from = at.x * chunk, to = min(from + chunk, seen);
   for (uint i = from + tid; i < to; i += threads) {
+    if (MASKED && allowed[i] == 0) {
+      continue;
+    }
     const uint key = ordered(row[i]);
     const bool matches = shift == 24 || (key >> (shift + 8)) == (found >> (shift + 8));
     if (matches) {
@@ -607,9 +756,9 @@ template <typename S>
   }
 }
 
-// For ranking row `at`, the next 8 bits: those of the highest bin whose keys, with all above them, reach how many are left to find.
-// Leaves the counts zero for the next pass.
-template <typename S>
+// For ranking row `at`, the next 8 bits: those of the highest bin whose keys, with all above them, reach how many are left to find;
+// if `MASKED`, the first pass first takes as many to find as there are eligible keys, if fewer. Leaves the counts zero for the next pass.
+template <typename S, bool MASKED>
 [[kernel]] void radix_pick(
     device uint4* state [[buffer(1)]],
     device uint* counts [[buffer(2)]],
@@ -617,6 +766,13 @@ template <typename S>
     uint at [[threadgroup_position_in_grid]]) {
   uint4 own = state[at];
   device uint* bins = counts + size_t(at) * 256;
+  if (MASKED && shift == 24) {
+    uint eligible = 0;
+    for (uint b = 0; b < 256; b++) {
+      eligible += bins[b];
+    }
+    own.y = min(own.y, eligible);
+  }
   uint above = 0;
   int bin = 255;
   for (; bin > 0; bin--) {
@@ -634,26 +790,33 @@ template <typename S>
 }
 
 // The blocks that ranking row `at` keeps, ascending: those whose keys are above the one found, and of those equal to it, the first
-// that are left to find. A threadgroup per row: each thread counts a part of the blocks in order, the parts' counts are added in order,
-// then each thread writes its part's ids.
-template <typename S>
+// that are left to find; if `MASKED`, of the eligible alone, and then `UNPICKED`. A threadgroup per row: each thread counts a part of the
+// blocks in order, the parts' counts are added in order, then each thread writes its part's ids.
+template <typename S, bool MASKED>
 [[kernel, max_total_threads_per_threadgroup(1024)]] void radix_keep(
     const device S* scores [[buffer(0)]],
     const device uint4* state [[buffer(1)]],
     device uint* kept [[buffer(2)]],
     const constant uint& stride [[buffer(3)]],
     const constant uint& kept_stride [[buffer(4)]],
+    const device uchar* mask [[buffer(5)]],
     uint at [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint threads [[threads_per_threadgroup]]) {
   threadgroup uint above[1024];
   threadgroup uint equal[1024];
+  threadgroup uint taken;
   const uint4 own = state[at];
   const uint key = own.x, ties = own.y, seen = own.z;
   const device S* row = scores + size_t(own.w) * stride;
+  const device uchar* allowed = mask + size_t(own.w) * stride;
+  auto skipped = [&](uint i) { return MASKED && allowed[i] == 0; };
   const uint part = (seen + threads - 1) / threads, from = min(tid * part, seen), to = min(from + part, seen);
   uint up = 0, same = 0;
   for (uint i = from; i < to; i++) {
+    if (skipped(i)) {
+      continue;
+    }
     const uint k = ordered(row[i]);
     up += k > key;
     same += k == key;
@@ -670,11 +833,20 @@ template <typename S>
       u += a;
       e += b;
     }
+    taken = u + min(e, ties);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint before = above[tid], tied = equal[tid];
   device uint* out = kept + size_t(own.w) * kept_stride;
+  if (MASKED) {
+    for (uint i = taken + tid; i < kept_stride; i += threads) {
+      out[i] = 0xFFFFFFFFu;
+    }
+  }
   for (uint i = from; i < to; i++) {
+    if (skipped(i)) {
+      continue;
+    }
     const uint k = ordered(row[i]);
     if (k > key || (k == key && tied < ties)) {
       out[before + min(tied, ties)] = i;
@@ -682,4 +854,31 @@ template <typename S>
     }
     tied += k == key;
   }
+}
+
+// Marks each block that row `at.y` picks, pick `at.x` of `keep`, in `marks`, a word a block of `blocks`, zero before: `UNPICKED` and
+// blocks past the row's marks none. An atomic store, so that a block picked twice is one write. `P` is the picks' type.
+template <typename P>
+[[kernel]] void mask_mark(
+    const device P* picks [[buffer(0)]],
+    device atomic_uint* marks [[buffer(1)]],
+    const constant uint& blocks [[buffer(2)]],
+    const constant uint& keep [[buffer(3)]],
+    uint2 at [[thread_position_in_grid]]) {
+  const uint pick = uint(picks[size_t(at.y) * keep + at.x]);
+  if (pick < blocks) {
+    atomic_store_explicit(&marks[size_t(at.y) * blocks + pick], 1u, memory_order_relaxed);
+  }
+}
+
+// Each place of row `at.y`: 1 if its block is marked, else 0.
+template <typename M>
+[[kernel]] void mask_places(
+    const device uint* marks [[buffer(0)]],
+    device M* out [[buffer(1)]],
+    const constant uint& places [[buffer(2)]],
+    const constant uint& blocks [[buffer(3)]],
+    const constant uint& block [[buffer(4)]],
+    uint2 at [[thread_position_in_grid]]) {
+  out[size_t(at.y) * places + at.x] = M(marks[size_t(at.y) * blocks + at.x / block] != 0);
 }

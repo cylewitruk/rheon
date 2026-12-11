@@ -622,6 +622,16 @@ fn a_block_maximum_pads_with_minus_infinity_and_keeps_nan() {
 }
 
 #[test]
+fn a_block_maximum_takes_plus_zero_over_minus_zero_in_either_order() {
+    let x = [-0.0, 0.0, 0.0, -0.0, -0.0, -0.0];
+    let mut out = empty(&TensorDesc::new(DType::F32, [3]));
+    let input = buffer(DType::F32, &x);
+    run(|b, batch| b.row_block_max(batch, 6, 2, &input, &mut out));
+    let got: Vec<u32> = read(DType::F32, &out).iter().map(|v| v.to_bits()).collect();
+    assert_eq!(got, [0, 0, (-0.0_f32).to_bits()]);
+}
+
+#[test]
 fn sequences_whose_sources_start_elsewhere_read_as_each_alone() {
     let (heads, d) = (2, 4);
     let params = AttendParams {

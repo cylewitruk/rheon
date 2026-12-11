@@ -1,9 +1,9 @@
 //! The programs of the kinds of single parts: `parts generate <case> <folder>`, and `parts check <limit> <case> <outputs>`. The case
-//! says its kind: `fp-product`, `gated-mix`, `index-scan`, `picked-read` or `table-rows`.
+//! says its kind: `fp-product`, `gated-mix`, `index-scan`, `picked-read`, `table-rows` or `weighted-index`.
 
 use std::{fs, path::Path, process::ExitCode};
 
-use bench_experts::{fp, mix, outputs, read, scan, table};
+use bench_experts::{fp, mix, outputs, read, scan, table, weighted};
 use rheon_bench::{Error, Result, protocol};
 use serde::de::DeserializeOwned;
 use serde_json::{from_slice, from_value};
@@ -25,6 +25,7 @@ fn generate(case: &protocol::Case, folder: &Path) -> Result<()> {
         mix::KIND => mix::generate(&generated(case)?.0, folder),
         read::KIND => read::generate(&generated(case)?.0, folder),
         scan::KIND => scan::generate(&generated(case)?.0, folder),
+        weighted::KIND => weighted::generate(&generated(case)?.0, folder),
         table::KIND => {
             let (said, samples) = generated(case)?;
             table::generate(&said, samples, folder)
@@ -48,6 +49,7 @@ fn check(
         read::KIND => read::check(&from_value(case.with.clone())?, folder, list, limit),
         scan::KIND => scan::check(&from_value(case.with.clone())?, folder, list, limit),
         table::KIND => table::check(&from_value(case.with.clone())?, folder, list),
+        weighted::KIND => weighted::check(&from_value(case.with.clone())?, folder, list, limit),
         other => Err(Error::new(format!("no kind {other}"))),
     }
 }

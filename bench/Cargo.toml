@@ -54,6 +54,8 @@ rheon-layers-residual = { path = "../crates/rheon-layers-residual" }
 rheon-layers-moe = { path = "../crates/rheon-layers-moe" }
 rheon-quant-mlx = { path = "../crates/rheon-quant-mlx" }
 rheon-quant-fp = { path = "../crates/rheon-quant-fp" }
+rheon-arch-deepseek4 = { path = "../crates/rheon-arch-deepseek4" }
+rheon-states = { path = "../crates/rheon-states" }
 rheon-layers-base = { path = "../crates/rheon-layers-base" }
 rheon-weights-safetensors = { path = "../crates/rheon-weights-safetensors" }
 serde = { version = "1", features = ["derive"] }

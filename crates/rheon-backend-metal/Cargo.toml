@@ -61,6 +61,7 @@ objc2-metal = { workspace = true, features = [
 
 [dev-dependencies]
 half.workspace = true
+rheon-arch-deepseek4.workspace = true
 rheon-arch-glm5.workspace = true
 rheon-arch-qwen35.workspace = true
 rheon-arch-qwen4.workspace = true
@@ -68,6 +69,7 @@ rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "moe", "qua
 rheon-experts.workspace = true
 rheon-mixers.workspace = true
 rheon-quant-fp.workspace = true
+rheon-states.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
 
@@ -144,6 +146,10 @@ required-features = ["attn", "quant-mlx"]
 
 [[test]]
 name = "index"
+required-features = ["attn"]
+
+[[test]]
+name = "weighted"
 required-features = ["attn"]
 
 [[test]]

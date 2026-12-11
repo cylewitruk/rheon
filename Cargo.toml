@@ -23,6 +23,7 @@ rheon-transport = { path = "crates/rheon-transport" }
 rheon-transport-inproc = { path = "crates/rheon-transport-inproc" }
 rheon-parallel-expert = { path = "crates/rheon-parallel-expert" }
 rheon-predict = { path = "crates/rheon-predict" }
+rheon-arch-deepseek4 = { path = "crates/rheon-arch-deepseek4" }
 rheon-arch-glm5 = { path = "crates/rheon-arch-glm5" }
 rheon-arch-llama = { path = "crates/rheon-arch-llama" }
 rheon-arch-qwen35 = { path = "crates/rheon-arch-qwen35" }
