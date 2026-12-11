@@ -18,8 +18,8 @@ use rheon_tokens::{Specials, Tokens};
 use serde_json::Value;
 
 use crate::{
-    Cause, Conversation, Encoded, Error, Event, Format, Limits, Reader, Region, Result, Settings,
-    ToolChoice, tool::permitted,
+    Cause, Conversation, Encoded, Error, Event, Format, Limits, Plain, Reader, Region, Result,
+    Settings, ToolChoice, tool::permitted,
 };
 
 /// How a request asks for tokens to be chosen; what it leaves out comes from the checkpoint.
@@ -274,6 +274,8 @@ pub struct Prepared<F: Format> {
     encoded: Encoded,
     limit: Option<usize>,
     limits: Option<F::Limits>,
+    /// Whether the prompt is raw, its reply read as plain text.
+    raw: bool,
     format: PhantomData<fn() -> F>,
 }
 
@@ -306,6 +308,57 @@ pub fn prepare<F: Format>(format: &F, request: &Request) -> Result<Prepared<F>> 
         encoded,
         limit,
         limits,
+        raw: false,
+        format: PhantomData,
+    })
+}
+
+/// A prompt read as it is, with no template.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Raw {
+    /// Text, control tokens' spellings read as those tokens.
+    Text(String),
+    /// Ids of the tokenizer's vocabulary.
+    Ids(Vec<u32>),
+}
+
+/// Prepares `prompt`, read as it is, to be continued as `request` asks: its reply is plain text, control tokens included. The
+/// request's conversation, tool choice and mark aren't read; an empty prompt, an id not in the vocabulary and a prompt longer than
+/// the context are refused.
+pub fn prepare_raw<F: Format>(format: &F, prompt: &Raw, request: &Request) -> Result<Prepared<F>> {
+    let tokens = format.tokens();
+    let ids = match prompt {
+        Raw::Text(text) => tokens
+            .encode(text, Specials::Allowed)
+            .map_err(Error::Tokens)?,
+        Raw::Ids(ids) => ids.clone(),
+    };
+    if ids.is_empty() {
+        return Err(Error::Request("the prompt is empty".into()));
+    }
+    if let Some(id) = ids.iter().find(|&&id| !tokens.contains(id)) {
+        return Err(Error::Request(format!(
+            "the prompt's id {id} isn't in the vocabulary"
+        )));
+    }
+    let encoded = Encoded {
+        prefix: ids.len(),
+        ids,
+    };
+    let limit = limit(request, &encoded)?;
+    let mut request = Request {
+        conversation: Conversation::default(),
+        tool_choice: ToolChoice::None,
+        mark_prefix: false,
+        ..request.clone()
+    };
+    request.choosing.seed.get_or_insert_with(random_seed);
+    Ok(Prepared {
+        request,
+        encoded,
+        limit,
+        limits: None,
+        raw: true,
         format: PhantomData,
     })
 }
@@ -324,7 +377,7 @@ pub fn run<F: Format, E: TokenEngine>(
         start,
         stop: &AtomicBool::new(false),
     };
-    run_from(format, engine, &prepared, &run, &mut events)
+    run_choice(format, engine, &prepared, &run, &mut events)
 }
 
 /// Runs choice `choice` of `prepared` on `engine` with `format`, telling `listen` what it does as it goes. Once `stop` is set, it
@@ -342,7 +395,25 @@ pub fn run_prepared<F: Format, E: TokenEngine>(
         start: Instant::now(),
         stop,
     };
-    run_from(format, engine, prepared, &run, listen)
+    run_choice(format, engine, prepared, &run, listen)
+}
+
+/// Runs `run`'s choice of `prepared`, its reply read by the family's reader, or as plain text if its prompt is raw.
+fn run_choice<F: Format, E: TokenEngine>(
+    format: &F,
+    engine: &mut E,
+    prepared: &Prepared<F>,
+    run: &Run<'_>,
+    listen: &mut impl Listen,
+) -> Result<Report> {
+    if prepared.raw {
+        let reader = Plain::new(format.tokens());
+        run_from(format, engine, prepared, run, listen, reader)
+    } else {
+        let tools = &prepared.request.conversation.tools;
+        let reader = format.reply(&prepared.encoded, tools)?;
+        run_from(format, engine, prepared, run, listen, reader)
+    }
 }
 
 /// A completion of raw text: its prompt read through the tokenizer, control tokens' spellings as those tokens, with no template.
@@ -449,17 +520,17 @@ impl Run<'_> {
     }
 }
 
-/// Runs `run`'s choice of `prepared`.
+/// Runs `run`'s choice of `prepared`, its reply read by `reader`.
 fn run_from<F: Format, E: TokenEngine>(
     format: &F,
     engine: &mut E,
     prepared: &Prepared<F>,
     run: &Run<'_>,
     listen: &mut impl Listen,
+    mut reader: impl Reader,
 ) -> Result<Report> {
     let (choice, start) = (run.choice, run.start);
     let request = &prepared.request;
-    let tools = &request.conversation.tools;
     let (encoded, limit) = (&prepared.encoded, prepared.limit);
     let mut limits = prepared.limits.clone();
     let choosing = Choosing {
@@ -469,7 +540,6 @@ fn run_from<F: Format, E: TokenEngine>(
     let chooser = format
         .defaults()
         .resolve(&choosing, encoded.ids.len(), limits.is_none());
-    let mut reader = format.reply(encoded, tools)?;
     let ends = engine.ends().to_vec();
     let next_limit =
         |limits: &Option<F::Limits>| limits.as_ref().map_or(Limit::None, Limits::limit);

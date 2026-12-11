@@ -172,8 +172,8 @@ impl Format for Made {
         &self.defaults
     }
 
-    fn bytes(&self, id: u32) -> &[u8] {
-        self.tokens.bytes(id)
+    fn tokens(&self) -> &Tokens {
+        &self.tokens
     }
 }
 

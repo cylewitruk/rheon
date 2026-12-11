@@ -3,9 +3,9 @@
 use std::assert_matches;
 
 use rheon_chat::{
-    Choosing, Conversation, Defaults, Event, Finish, Listen, Reply, Request, Tool, ToolChoice,
+    Choosing, Conversation, Defaults, Event, Finish, Listen, Raw, Reply, Request, Tool, ToolChoice,
     made::{CALL, END, Made, Scripted, script},
-    prepare, run, run_prepared,
+    prepare, prepare_raw, run, run_prepared,
 };
 use rheon_sample::{Limit, Mode, Pick};
 use serde_json::json;
@@ -431,4 +431,24 @@ fn a_run_stopped_at_its_last_pick_is_cancelled_and_releases_nothing_held() {
     let report = run_prepared(&format, &mut engine, &prepared, 0, &stop, &mut listen).unwrap();
     assert_eq!(report.finish, Finish::Cancelled);
     assert_eq!(listen.after, Vec::<Event>::new());
+}
+
+#[test]
+fn a_raw_prompt_is_read_as_it_is_with_no_mark_and_its_seed_resolved() {
+    let format = Made::new();
+    let request = Request {
+        mark_prefix: true,
+        ..Request::default()
+    };
+    let prepared = prepare_raw(&format, &Raw::Text("a<think>".into()), &request).unwrap();
+    assert_eq!(prepared.encoded().ids, script("a<think>"));
+    assert_eq!(prepared.encoded().prefix, 2);
+    assert!(!prepared.request().mark_prefix);
+    assert!(prepared.request().choosing.seed.is_some());
+    for prompt in [Raw::Ids(Vec::new()), Raw::Ids(vec![u32::from(b'a'), 9999])] {
+        assert_matches!(
+            prepare_raw(&format, &prompt, &request).err(),
+            Some(rheon_chat::Error::Request(_))
+        );
+    }
 }

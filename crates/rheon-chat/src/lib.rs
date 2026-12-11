@@ -21,10 +21,10 @@ pub use message::{
     Arguments, Assistant, Content, Conversation, Message, Part, Phase, Piece, Settings, Tool,
     ToolCall, ToolResult,
 };
-pub use reply::{Call, Cause, Event, Grammar, Reader, Region, Reply, Tagged, Tags, Trim};
+pub use reply::{Call, Cause, Event, Grammar, Plain, Reader, Region, Reply, Tagged, Tags, Trim};
 pub use run::{
-    Choosing, Completion, Defaults, Finish, Listen, Prepared, Report, Request, complete,
-    complete_ids, generate, prepare, run, run_prepared,
+    Choosing, Completion, Defaults, Finish, Listen, Prepared, Raw, Report, Request, complete,
+    complete_ids, generate, prepare, prepare_raw, run, run_prepared,
 };
 pub use template::{Args, DeveloperAs, Template};
 pub use tool::{
@@ -140,8 +140,13 @@ pub trait Format {
     /// The checkpoint's choosing defaults and end tokens.
     fn defaults(&self) -> &Defaults;
 
+    /// Its tokenizer.
+    fn tokens(&self) -> &Tokens;
+
     /// An id's bytes, as its tokenizer spells it; none past the vocabulary.
-    fn bytes(&self, id: u32) -> &[u8];
+    fn bytes(&self, id: u32) -> &[u8] {
+        self.tokens().bytes(id)
+    }
 }
 
 /// The id of a token the family's reader needs, by its spelling.

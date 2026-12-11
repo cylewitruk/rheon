@@ -45,11 +45,6 @@ impl Qwen35 {
             whitespace,
         })
     }
-
-    /// The tokenizer.
-    pub const fn tokens(&self) -> &Tokens {
-        &self.templated.tokens
-    }
 }
 
 /// Qwen3.5's template arguments for `settings`; its template has no reasoning effort, so one is refused.
@@ -102,8 +97,8 @@ impl Format for Qwen35 {
         &self.defaults
     }
 
-    fn bytes(&self, id: u32) -> &[u8] {
-        self.tokens().bytes(id)
+    fn tokens(&self) -> &Tokens {
+        &self.templated.tokens
     }
 
     fn encode(&self, conversation: &Conversation, settings: &Settings) -> Result<Encoded> {

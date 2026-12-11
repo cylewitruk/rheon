@@ -8,8 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use rheon_tokens::{Error, Specials, Tokens, cached};
-use serde_json::Value;
+use rheon_tokens::{Error, Specials, Tokens, Utf8, cached};
+use serde_json::{Value, json};
 
 fn fixture() -> Value {
     let text = fs::read_to_string(
@@ -182,4 +182,47 @@ fn streaming_releases_only_whole_characters() {
     assert_eq!(decoder.push(second), "\u{fffd}");
     assert_eq!(tokens.decode(&[first]), "\u{fffd}");
     assert_eq!(tokens.bytes(9999), b"");
+}
+
+#[test]
+fn a_hole_in_the_vocabulary_isnt_in_it() {
+    let dir = env::temp_dir().join(format!("rheon-tokens-holes-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("ranks.model");
+    let lines: Vec<String> = (0..=255_u8).map(|b| format!("{} {b}", b64(&[b]))).collect();
+    fs::write(&path, lines.join("\n")).unwrap();
+    let tokens = Tokens::from_ranks(&path, r"\S+|\s+", [("<|end|>".to_owned(), 300)]).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(tokens.len(), 301);
+    let members: Vec<bool> = [255, 256, 299, 300, 301]
+        .map(|id| tokens.contains(id))
+        .to_vec();
+    assert_eq!(members, [true, false, false, true, false]);
+}
+
+#[test]
+fn text_after_an_invalid_byte_is_released_with_it() {
+    let mut utf8 = Utf8::default();
+    assert_eq!(utf8.push(&[0xff, b'a', 0xc3]), "\u{fffd}a");
+    assert!(utf8.holds());
+    assert!(!utf8.breaks(&[0xa9]) && utf8.breaks(b"a"));
+    assert_eq!(utf8.push(&[0xa9]), "é");
+    assert!(!utf8.breaks(b"a"));
+}
+
+#[test]
+fn an_empty_token_is_in_the_vocabulary() {
+    let json = json!({
+        "version": "1.0", "truncation": null, "padding": null, "added_tokens": [], "normalizer": null,
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        "post_processor": null,
+        "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+        "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+            "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "vocab": {"": 0, "a": 1},
+            "merges": []},
+    });
+    let tokens = Tokens::from_tokenizer_json_str(&json.to_string()).unwrap();
+    let members: Vec<bool> = [0, 1, 2].map(|id| tokens.contains(id)).to_vec();
+    assert_eq!(members, [true, true, false]);
+    assert_eq!(tokens.bytes(0), b"");
 }

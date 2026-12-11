@@ -662,6 +662,47 @@ impl<G: Grammar> Reader for Tagged<'_, G> {
     }
 }
 
+/// A reader of raw text: every id is visible text, spelled by its bytes, control tokens included.
+pub struct Plain<'t> {
+    decoder: Decoder<'t>,
+    pushed: usize,
+}
+
+impl<'t> Plain<'t> {
+    /// A reader spelling ids with `tokens`.
+    pub fn new(tokens: &'t Tokens) -> Self {
+        Self {
+            decoder: tokens.decoder(),
+            pushed: 0,
+        }
+    }
+}
+
+impl Reader for Plain<'_> {
+    fn push(&mut self, id: u32) -> Vec<Event> {
+        self.pushed += 1;
+        let text = self.decoder.push(id);
+        if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Event::Content(text)]
+        }
+    }
+
+    fn end(&mut self, _cause: Cause) -> Vec<Event> {
+        let text = self.decoder.finish();
+        if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Event::Content(text)]
+        }
+    }
+
+    fn settle(&mut self) -> Vec<Region> {
+        vec![Region::Text; std::mem::take(&mut self.pushed)]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;

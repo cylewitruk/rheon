@@ -150,10 +150,7 @@ pub fn parse(body: &Value, config: &Config) -> Result<Parsed, ApiError> {
             .ok_or_else(|| not("top_logprobs", &format!("from 0 to {MOST_TOP_LOGPROBS}")))?,
         None => 0,
     };
-    let n = fields.uint("n")?.unwrap_or(1);
-    if !(1..=MOST_CHOICES).contains(&n) {
-        return Err(not("n", &format!("from 1 to {MOST_CHOICES}")));
-    }
+    let n = choices(&fields)?;
     let request = Request {
         conversation,
         settings: settings(&fields)?,
@@ -170,15 +167,36 @@ pub fn parse(body: &Value, config: &Config) -> Result<Parsed, ApiError> {
     };
     Ok(Parsed {
         request,
-        n: u32::try_from(n).unwrap_or(1),
+        n,
         stream,
         include_usage,
     })
 }
 
+/// How many choices: `n`, from 1 to the reference's most.
+pub fn choices(fields: &Fields<'_>) -> Result<u32, ApiError> {
+    let n = fields.uint("n")?.unwrap_or(1);
+    (1..=MOST_CHOICES)
+        .contains(&n)
+        .then(|| u32::try_from(n).ok())
+        .flatten()
+        .ok_or_else(|| not("n", &format!("from 1 to {MOST_CHOICES}")))
+}
+
+/// Refuses a logit bias that biases anything.
+pub fn logit_bias(fields: &Fields<'_>) -> Result<(), ApiError> {
+    if fields
+        .get("logit_bias")
+        .is_some_and(|bias| bias.as_object().is_none_or(|bias| !bias.is_empty()))
+    {
+        return Err(ApiError::unsupported("logit_bias"));
+    }
+    Ok(())
+}
+
 /// Whether a streamed reply ends with a usage chunk: `stream_options.include_usage`, only with `stream: true`.
 /// `include_obfuscation` is accepted and changes nothing: nothing is padded.
-fn stream_options(fields: &Fields<'_>, stream: bool) -> Result<bool, ApiError> {
+pub fn stream_options(fields: &Fields<'_>, stream: bool) -> Result<bool, ApiError> {
     let Some(options) = fields.get("stream_options") else {
         return Ok(false);
     };
@@ -211,12 +229,7 @@ fn refuse(fields: &Fields<'_>) -> Result<(), ApiError> {
     if let Some(&name) = REFUSED.iter().find(|name| fields.get(name).is_some()) {
         return Err(ApiError::unsupported(name));
     }
-    if fields
-        .get("logit_bias")
-        .is_some_and(|bias| bias.as_object().is_none_or(|bias| !bias.is_empty()))
-    {
-        return Err(ApiError::unsupported("logit_bias"));
-    }
+    logit_bias(fields)?;
     if fields
         .get("modalities")
         .is_some_and(|modalities| modalities != &json!(["text"]))
@@ -497,7 +510,7 @@ fn settings(fields: &Fields<'_>) -> Result<Settings, ApiError> {
 }
 
 /// How to choose.
-fn choosing(fields: &Fields<'_>) -> Result<Choosing, ApiError> {
+pub fn choosing(fields: &Fields<'_>) -> Result<Choosing, ApiError> {
     let seed = fields
         .get("seed")
         .map(|seed| {
@@ -520,7 +533,7 @@ fn choosing(fields: &Fields<'_>) -> Result<Choosing, ApiError> {
 }
 
 /// Up to four stop strings.
-fn stop(given: Option<&Value>) -> Result<Vec<String>, ApiError> {
+pub fn stop(given: Option<&Value>) -> Result<Vec<String>, ApiError> {
     let stops = match given {
         None => Vec::new(),
         Some(Value::String(stop)) => vec![stop.clone()],
@@ -843,7 +856,7 @@ pub fn usage_chunk(head: &Head<'_>, counts: &[Counts]) -> Value {
 
 /// The request's usage: the prompt once, every generated id of every choice, what the first choice's read reused, and the ids
 /// read as reasoning.
-fn usage(counts: &[Counts]) -> Value {
+pub fn usage(counts: &[Counts]) -> Value {
     let prompt = counts.first().map_or(0, |counts| counts.prompt);
     let cached = counts.first().map_or(0, |counts| counts.reused);
     let completion: usize = counts.iter().map(|counts| counts.reply).sum();

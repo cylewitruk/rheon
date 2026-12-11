@@ -50,11 +50,6 @@ impl Glm5 {
             whitespace,
         })
     }
-
-    /// The tokenizer.
-    pub const fn tokens(&self) -> &Tokens {
-        &self.templated.tokens
-    }
 }
 
 /// GLM-5.3-Flash's template arguments for `settings`. It always thinks, at an effort of `low`, `high` or `max`: thinking turned off
@@ -126,8 +121,8 @@ impl Format for Glm5 {
         &self.defaults
     }
 
-    fn bytes(&self, id: u32) -> &[u8] {
-        self.tokens().bytes(id)
+    fn tokens(&self) -> &Tokens {
+        &self.templated.tokens
     }
 
     fn encode(&self, conversation: &Conversation, settings: &Settings) -> Result<Encoded> {

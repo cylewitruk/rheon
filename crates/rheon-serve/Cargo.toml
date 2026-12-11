@@ -1,6 +1,6 @@
 [package]
 name = "rheon-serve"
-description = "An OpenAI-compatible HTTP server for rheon's engines: Chat Completions, Models and health over one engine thread."
+description = "An OpenAI-compatible HTTP server for rheon's engines: Chat Completions, Responses, text completions, Models and health over one engine thread."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,12 +14,13 @@ futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.3"
 rheon-chat.workspace = true
 rheon-sample.workspace = true
+rheon-tokens.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
 tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-async-openai = { version = "0.43.0", default-features = false, features = ["chat-completion", "model", "responses"] }
+async-openai = { version = "0.43.0", default-features = false, features = ["chat-completion", "completions", "model", "responses"] }
 rheon-chat = { workspace = true, features = ["made"] }
 rheon-core.workspace = true
 tokio = { version = "1.48", features = ["time"] }

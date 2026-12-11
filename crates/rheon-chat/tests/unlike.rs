@@ -228,8 +228,8 @@ impl Format for JsonText {
         &self.defaults
     }
 
-    fn bytes(&self, id: u32) -> &[u8] {
-        self.tokens.bytes(id)
+    fn tokens(&self) -> &Tokens {
+        &self.tokens
     }
 }
 
@@ -471,8 +471,8 @@ impl Format for Headed {
         &self.defaults
     }
 
-    fn bytes(&self, id: u32) -> &[u8] {
-        self.tokens.bytes(id)
+    fn tokens(&self) -> &Tokens {
+        &self.tokens
     }
 }
 
