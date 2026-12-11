@@ -2,7 +2,7 @@
 # `store.sources` (the folders experts are read from, the experts' folder first if it is read).
 #
 # Each host reads paletted copies: its model folder migrated from the checkpoint with its experts' scales and biases as palettes
-# (`--role migrate --model CHECKPOINT --to FOLDER --set migrate.weights=true`, with `migrate.experts_of` for a rank that holds some
+# (`rheon migrate --model CHECKPOINT --to FOLDER --set migrate.weights=true`, with `migrate.experts_of` for a rank that holds some
 # experts), and any `store.sources` copies of it on its other disks. Two hosts decode 12.6% faster with them, the same text.
 # `--set migrate.encoding=plain` keeps the source's matrices as they are.
 

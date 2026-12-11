@@ -1,14 +1,14 @@
-# Agent harnesses against `rheon-serve`
+# Agent harnesses against `rheon serve`
 
 Pinned configurations that complete a tool call, its result and a final reply on Qwen4, alone and as the routing rank of two
-hosts, with the server at `http://127.0.0.1:8000/v1` serving the id `qwen4`. Each runs with an empty home folder, so no user
+hosts, with `rheon serve --id qwen4` at `http://127.0.0.1:8000/v1`. Each runs with an empty home folder, so no user
 skills, instructions or settings reach the prompt, and its own configuration folder:
 
 ```bash
 export HOME=$(mktemp -d)
 ```
 
-The server's tests replay their captured requests ([`tests/harnesses`](../../crates/rheon-serve/tests/harnesses)).
+The server's tests replay their captured requests ([`tests/harnesses`](tests/harnesses)).
 
 | Harness | Version | API |
 | ---- | ---- | ---- |

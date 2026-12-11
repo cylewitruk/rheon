@@ -358,14 +358,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chat"
-version = "0.1.0"
-dependencies = [
- "rheon",
- "serde_json",
-]
-
-[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -840,14 +832,6 @@ dependencies = [
  "libc",
  "r-efi 6.0.0",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "glm5-flash"
-version = "0.1.0"
-dependencies = [
- "rheon",
- "serde_json",
 ]
 
 [[package]]
@@ -2510,17 +2494,6 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
-]
-
-[[package]]
-name = "serve"
-version = "0.1.0"
-dependencies = [
- "axum",
- "rheon",
- "rheon-serve",
- "serde_json",
- "tokio",
 ]
 
 [[package]]

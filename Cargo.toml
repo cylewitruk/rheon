@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/chat", "examples/glm5-flash", "examples/qwen4", "examples/serve"]
+members = ["crates/*", "examples/qwen4"]
 
 [workspace.package]
 version = "0.1.0"

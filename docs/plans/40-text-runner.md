@@ -432,6 +432,19 @@ Raw results: `p40-step4-metal`.
 but for the system turn, and GLM-5's format gives the checkpoint template's ids through transformers (`tests/prompts.rs`, the
 fixture from `tests/fixtures/prompts/generate.py`).
 
+## Step 6, built
+
+**The examples go,** as [step 4's comparisons](#step-4-measured-on-metal) allow: through `rheon`, the same ids, guesses and link
+counts as through the examples, and no cost seen. `examples/glm5-flash`, `examples/chat` and `examples/serve` are gone;
+`examples/qwen4` keeps only `qwen4-quantize` and its helpers. `rheon-serve` stays a library, and the harnesses' configurations
+moved beside it (`crates/rheon-serve/harnesses.md`), served by `rheon serve`. No script, skill or CI job ran the examples, the
+measuring skill's having moved onto `rheon` in step 5.
+
+**Docs:** [crates](../design/crates.md) names what is left of the examples; [composition](../design/composition.md#builder) names
+the program over the builder, and the engine's slots, six with where it chooses tokens (`OnHost` or `OnDevice`); a migration is
+`rheon migrate` in [experts](../design/experts.md) and GLM-5's preset; [status](../status.md) and the [roadmap](../roadmap.md)
+mark the plan done.
+
 ## Not in this plan
 
 - A dynamic adapter (`rheon-dyn`) and Python bindings: the program's `match` is the only runtime choice.
