@@ -560,10 +560,80 @@ Checked on Metal (bounds of "near" are named in each test: a family's own, froze
 
 **7b, CUDA,** under `Native`, its only profile. Its prerequisites: the `quant-fp` feature and the format's products (step 1); the
 embedding ops' feature; `RoundBlocks`, `GroupedLinear`, the rotation options and `Unrotate`; `AttendPicked` over several sources
-(`Wide`); `IndexScores`, `PickBest` with a mask, `RowBlockMax`, `MaskBlocks` and `PoolGated`'s other forms; and 7a's six. Done when
-each family's tests and the whole model's (against the CPU, and the invariances on one device) are written for a CUDA device, marked
-as needing one, and run once with the CPU in its place, labelled so; CUDA's own runs stay pending until a device runs them. Its
-kernels are designed here before 7b starts.
+(`Wide`); `IndexScores`, `PickBest` with a mask, `RowBlockMax`, `MaskBlocks` and `PoolGated`'s other forms; and 7a's six.
+
+CUDA's kernels compute the CPU's arithmetic: a thread an output (a block a row where a row's threads share a value), sums in the
+CPU's order from the CPU's starting zeros, contraction to fused multiply-adds off and subnormals kept (`fmad` and `ftz` off). So
+each family below is the CPU's bytes, NaN as NaN (a payload the CPU fixes, such as `RowBlockMax`'s canonical one, written as it),
+except where a value goes through the device's `exp`, `tanh`, `sin` or `cos` (near the CPU's, within the family's bound). With no device to
+time on, each piece is one kernel, chosen for being the CPU's loop: no forms; speed is step 8's, on a device.
+
+- **The format** (`quant-fp`): `rheon-quant-fp`'s matrices held as codes and scales, FP8's 32 × 32 blocks given a scale per row and
+  block of 32 columns at load (the scales of a slice of rows taken from its own first row), as on Metal; FP4 has a scale a row and
+  block of 32 columns as stored. A product is the CPU's `blocks_product`: the input split once by `RoundBlocks` into codes and
+  scales (a launch of its own), then a thread an output adding each run's products in order from `-0` (the CPU's `dot`), times the
+  input's scale, times the weight's, the runs added in order from `+0`. Routed experts (FP4) are gathered as the affine ones are and read in place from
+  their records (`Stored` for `BlockLayout`: FP4 and FP8 of a scale a row; FP8 of shared-row scales from a record refused, as on
+  Metal). Products of blocks transposed, of rounded weights, with a bias, or as embeddings are refused, as on Metal; the model has
+  none. A matrix's layout, by which reads are checked, becomes an enum of the built formats' layouts (dense, with its escaped
+  form; affine, with its paletted one; blocks), each checked as its own format's is now, in place of today's alias of the affine one
+  or the dense one by feature; the expert records' layout stays each format's own (`Stored`).
+- **`RoundBlocks`,** decoded and packed, of any `BlockEncoding`: a thread a block, the encoding's width, element type, scale type
+  and rule each read apart; the block's largest magnitude, its scale by the rule and each value's code computed in bits as the CPU's
+  conversions do; a block whose scale is infinite decodes by it and packs its saturated code, as the CPU's. The CPU's bytes, tested
+  on the model's three encodings (window rows and inputs: E4M3 by 32, E8M0 `PowerUp`; index keys: E2M1 by 32, the same scales;
+  entries: E2M1 by 16, E4M3 `Nearest`) and on others the constructor allows.
+- **Products with `f32` outputs** (`matmul_wide`) of dense matrices: `matmul` writing `f32` unrounded.
+- **`GroupedLinear`:** the dense and block products take a column offset and a row stride for their input and output, so a group is
+  one launch reading its slice of each row and writing its slice in place, no copies; a block product's packing of its input reads
+  the same slice. Each group's bytes are its own product's.
+- **Rotation:** `rotate` takes the channels first or last, the pairs halves or adjacent, the place `start + stride · j` (today's
+  kernel takes `start + j`, wrong for a stride other than 1, which no caller on CUDA passes yet), and a sign: `Unrotate` is `rotate`
+  with the sine negated. Plain rotations keep their bytes. Near the CPU's: the angle's `sin` and `cos` in `f64` are the device's.
+- **`AttendPicked`** (`Wide`, a sink, several sources): today's `attend_weights` and `attend_values`, the CPU's `attended`, over reads
+  made from the picks. A pick is a place in its sequence; a row's reads are each source's picks in order, each the row `pick - first`
+  of that source's keys and values and at place `pick` for the score's steps, both in tables a read each, so one softmax spans the
+  sources (`exp` in `f32`, the sums and the values' in `f64`, rounded once). The picks may be written earlier in the same batch, so
+  the tables are made by a host check recorded after them, as the token check is (the queue runs it once the work before it is
+  done): it reads the rows' picks of each source, checks them as the CPU does (ascending, held, not after the row, then only
+  `UNPICKED`), and writes the tables the two kernels read, sized when the call is recorded; a wrong pick fails the batch before
+  anything is read by it. `Blocks` is refused (`Native` reads `Wide`).
+- **`IndexScores`** (`f32`): a thread a row and key, the CPU's loop: `w_h = weight_h · scale` in `f32`, each head's `q_h · k` added
+  in channel order from the CPU's start, `max` with `+0` keeping NaN, `w_h · max(...)` added from `+0` in head order. Keys in
+  segments take a launch per run of adjacent segments, each with its first key's place among the sequence's and the rows' stride;
+  places past a sequence's held keys are written `-∞` by a launch of their own.
+- **`PickBest`** with a mask: a block a row, over its first `min(count, places)` places strided by thread, the eligible ones (a
+  mask byte other than 0) ranked by keys made from the scores' bits as Metal's are (the signed zeros tied, every NaN below `-∞`):
+  the `keep`-th largest key found by four 8-bit passes of a 256-bin histogram in shared memory, then the places above it and the
+  earliest at it written in ascending place order (a block-wide scan, tile by tile), `UNPICKED` for the rest; `min(eligible, keep)`
+  of them where fewer are eligible. One form for every count.
+- **`RowBlockMax`** (a thread a block, by the scores' bits: NaN if either is, `+0` over `-0`, missing ones `-∞`) and **`MaskBlocks`**
+  (a thread a pick marking its block in zeroed scratch by an atomic word, then a thread a place writing its byte): Metal's rules and
+  launches.
+- **`PoolGated`:** `pool` takes values and gates of `T` or `f32`, the offset optional and the zero its sums start from, so GLM-5's
+  form keeps its bytes. Near the CPU's: the softmax takes `exp`.
+- **Hyper-connections of DeepSeek's arithmetic:** `enter`, `exit` and `merge` take each choice as Metal's do (`pre` carried in the
+  mix's third buffer, raw mixes times their inverse RMS, the norm and write-back rounded once, the head by the last `pre`). Near:
+  the mixes take `exp`.
+- **SwiGLU's arithmetic, the `f32` sum:** `swiglu` rounds once, in the experts and the dense feed-forward, and in routed experts of
+  `PickWeight::Activation` takes a weight per row, each pick's from its rows' weights in pick order (a dense or shared SwiGLU weighs
+  nothing); `combine` (which `MoeBlock`'s default calls with `Sum::of`'s sum) adds a row's
+  outputs from `+0` in combine order, then
+  the shared expert's row, in `f32`, rounded once, the CPU's bytes. Near where `silu` takes `exp`.
+- **`NGramIds`, `KeyedGate`** (the `embed` feature): Metal's `ngram_ids` and `ngram_kept`, the CPU's bytes; the gate a block a row
+  and stream, thread 0 summing `s · w · key`, `s²` and `key²` in channel order from `-0`, the gate `sigmoid(copysign(sqrt(max(|d|,
+  floor)), d))`, and each thread writing `T(s + g · value)`. Near: `sigmoid` takes `exp`.
+
+Checked as on Metal, under `Native`: each family against the CPU (bytes where the CPU's are claimed above, a family's own bound where
+`exp` enters), at the made-up model's widths and the checkpoint's; a row alone and in a batch; the defaults' bytes unchanged. The
+made-up model against the CPU through `rheon-arch-deepseek4`'s shared test harness, as Metal's are: each layer from the CPU's inputs,
+then the whole model, its choices compared directly with the CPU's (routes and passed values as observed) as 7a's test does, then
+step 4's invariances byte for byte on one device. The CUDA crate's `quant-fp` feature takes `rheon-quant-fp` as an optional
+dependency and `embed` takes `rheon-layers-embed`; a `deepseek` test target needs the families' features; the model and the tokens are
+dev-dependencies, and the CPU dev-dependency gains the `embed` and `quant-fp` features. Tests are marked as
+needing a CUDA device and run once with the CPU in its place, labelled so; CUDA's own runs stay pending until a device runs them.
+Without a device the joined kernel sources are compiled to PTX by clang's NVPTX target, NVRTC's built-ins declared, with contraction
+off: a check that they compile, not NVRTC's; NVRTC's compile, loading and numbers are a device host's.
 
 **Not in step 7:** keys in segments a launch each, candidates pinned by copies, and a cut cache joined by a copy (step 6's not-yets,
 ranked by step 8's measurements); a layer's peak scratch, measured with the model's (step 8); caches stored packed (step 9).
@@ -966,6 +1036,24 @@ Step 7a is built: the whole model on Metal.
   what the near logits rest on, and the fixture's tokens have them on both GPUs. A GPU whose arithmetic moves a near tie would fail
   it, and would then need tokens whose cutoffs are clear.
 - **Not yet:** CUDA (7b).
+
+Step 7b is built: the whole model on CUDA, on the CPU's terms, not yet run on a GPU.
+
+- **Built:** on CUDA, under `quant-fp`, matrices in blocks of floats (FP8 and FP4), their products the CPU's `blocks_product` on an
+  input packed by `RoundBlocks`, gathered FP4 experts read in place from records, and a matrix layout of each built format's;
+  `RoundBlocks` of any encoding (under `base`); `matmul_wide` of dense matrices; `GroupedLinear`, a launch a group on its slice
+  (affine matrices a launch a row); rotations of every channel choice and pairing at places `start + stride · j` (today's kernel
+  ignored the stride) and `Unrotate`; `AttendPicked` (`Wide`, a sink, several sources) through the existing reads, its tables made
+  by a host check in the batch after the picks are written, which fails the batch on a wrong pick before any read by it;
+  `IndexScores` in both profiles, `PickBest` with a mask by a threshold of four 8-bit passes, `RowBlockMax`, `MaskBlocks` and every
+  `PoolGated` form; hyper-connections of each arithmetic choice; SwiGLU rounded once and weighted by each pick, the combine's
+  `f32` sum with the shared expert; and, under `embed`, mapped n-gram ids and `KeyedGate`. `pick_weights` moved to
+  `rheon-layers-moe`, which Metal and CUDA share.
+- **Shown:** CUDA's 141 device tests (100 before) are written, each family's against the CPU and the made-up model's (each layer
+  from the CPU's inputs, the whole model's choices and logits, step 4's invariances on one device); with the CPU in CUDA's place
+  every new and changed one runs and passes, but those that check refusals the CPU doesn't make. The joined kernel
+  sources compile to PTX by clang's NVPTX target, NVRTC's built-ins declared. No kernel has run on a GPU.
+- **Not yet:** CUDA's runs on a device: NVRTC's compile, loading, and every number above.
 
 ## Design documents
 

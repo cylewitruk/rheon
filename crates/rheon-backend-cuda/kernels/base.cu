@@ -107,15 +107,27 @@ __device__ __forceinline__ float wide_f32(double v) { return (float)v; }
 __device__ __forceinline__ float wide_bf16(double v) { return round_bf16(to_odd(v)); }
 
 #define FAMILIES(T)                                                                                                               \
-    /* out[r, o] = T(x[r] . w[o]), the sum from -0, in input order. */                                                           \
-    extern "C" __global__ void matmul_##T(const void* x, const void* w, u32 kind, void* out, u64 rows, u64 inputs,             \
-                                          u64 outputs) {                                                                          \
+    /* x[r] . w[o], row r from value `first` of `x` on: the sum from -0, in input order. */                                       \
+    __device__ __forceinline__ float dense_dot_##T(const void* x, u64 first, const void* w, u32 kind, u64 o, u64 inputs) {        \
+        float sum = -0.0f;                                                                                                        \
+        for (u64 k = 0; k < inputs; ++k) sum += load_kind(w, o * inputs + k, kind) * load_##T(x, first + k);                      \
+        return sum;                                                                                                               \
+    }                                                                                                                             \
+    /* out[r, o] = T(x[r] . w[o]), row r of `x` from value `r * x_stride` on, of `out` from `r * out_stride`. */                  \
+    extern "C" __global__ void matmul_##T(const void* x, const void* w, u32 kind, void* out, u64 rows, u64 inputs, u64 outputs,   \
+                                          u64 x_stride, u64 out_stride) {                                                         \
         u64 i = index();                                                                                                          \
         if (i >= rows * outputs) return;                                                                                          \
         u64 r = i / outputs, o = i % outputs;                                                                                     \
-        float sum = -0.0f;                                                                                                        \
-        for (u64 k = 0; k < inputs; ++k) sum += load_kind(w, o * inputs + k, kind) * load_##T(x, r * inputs + k);                 \
-        store_##T(out, i, sum);                                                                                                   \
+        store_##T(out, r * out_stride + o, dense_dot_##T(x, r * x_stride, w, kind, o, inputs));                                   \
+    }                                                                                                                             \
+    /* out[r, o] = x[r] . w[o] in f32, not rounded. */                                                                            \
+    extern "C" __global__ void matmul_wide_##T(const void* x, const void* w, u32 kind, float* out, u64 rows, u64 inputs,          \
+                                               u64 outputs) {                                                                     \
+        u64 i = index();                                                                                                          \
+        if (i >= rows * outputs) return;                                                                                          \
+        u64 r = i / outputs, o = i % outputs;                                                                                     \
+        out[i] = dense_dot_##T(x, r * inputs, w, kind, o, inputs);                                                                \
     }                                                                                                                             \
     /* out[r, o] = T(x[r] . w[o] + bias[o]). */                                                                                   \
     extern "C" __global__ void matmul_biased_##T(const void* x, const void* w, u32 kind, const float* bias, void* out, u64 rows,  \
@@ -123,9 +135,7 @@ __device__ __forceinline__ float wide_bf16(double v) { return round_bf16(to_odd(
         u64 i = index();                                                                                                          \
         if (i >= rows * outputs) return;                                                                                          \
         u64 r = i / outputs, o = i % outputs;                                                                                     \
-        float sum = -0.0f;                                                                                                        \
-        for (u64 k = 0; k < inputs; ++k) sum += load_kind(w, o * inputs + k, kind) * load_##T(x, r * inputs + k);                 \
-        store_##T(out, i, sum + bias[o]);                                                                                         \
+        store_##T(out, i, dense_dot_##T(x, r * inputs, w, kind, o, inputs) + bias[o]);                                            \
     }                                                                                                                             \
     /* out[r, c] = T(sum over o of x[r, o] w[o, c]), from +0, in row order. */                                                    \
     extern "C" __global__ void matmul_transposed_##T(const void* x, const void* w, u32 kind, void* out, u64 rows, u64 outputs,    \
@@ -151,8 +161,10 @@ __device__ __forceinline__ float wide_bf16(double v) { return round_bf16(to_odd(
         float vector = -0.0f + load_kind(v, i % width, kind) * 1.0f;                                                              \
         store_##T(out, i, load_##T(x, i) + vector);                                                                               \
     }                                                                                                                             \
-    /* SwiGLU's activation, T(T(silu(gate)) up), the inputs clamped to `limit` (rounded to T on the host) if `clamped`. */       \
-    extern "C" __global__ void swiglu_##T(const void* gate, const void* up, void* out, u64 n, float limit, u32 clamped) {         \
+    /* SwiGLU's activation, the inputs clamped to `limit` (rounded to T on the host) if `clamped`: T(T(silu(gate)) up), or */     \
+    /* T(silu(gate) up) in f32 if `once`; with `weights`, each row of `inner` values times its weight before it rounds. */        \
+    extern "C" __global__ void swiglu_##T(const void* gate, const void* up, void* out, u64 n, float limit, u32 clamped,           \
+                                          u32 once, const float* weights, u64 inner) {                                            \
         u64 i = index();                                                                                                          \
         if (i >= n) return;                                                                                                       \
         float g = load_##T(gate, i), u = load_##T(up, i);                                                                         \
@@ -160,18 +172,27 @@ __device__ __forceinline__ float wide_bf16(double v) { return round_bf16(to_odd(
             g = minimum(g, limit);                                                                                                \
             u = minimum(maximum(u, -limit), limit);                                                                               \
         }                                                                                                                         \
-        store_##T(out, i, round_##T(g * sigmoid(g)) * u);                                                                         \
+        float silu = g * sigmoid(g);                                                                                              \
+        float v = (once ? silu : round_##T(silu)) * u;                                                                            \
+        if (weights) v = weights[i / inner] * v;                                                                                  \
+        store_##T(out, i, v);                                                                                                     \
     }                                                                                                                             \
-    /* Weighted sums of per-pick outputs: row r adds its picks from `starts[r]` to `starts[r + 1]`, in combine order, each output */\
-    /* row `sources[k]` of `outputs` times `weights[k]`, from +0, each product and each sum rounded. */                          \
+    /* Sums of per-pick outputs: row r adds its picks from `starts[r]` to `starts[r + 1]`, in combine order, each output row */   \
+    /* `sources[k]` of `outputs`, from +0. With `weights`, each output times `weights[k]`, each product and each sum rounded; */  \
+    /* else the outputs as they are, then row r of `shared` if given, in f32, rounded once. */                                    \
     extern "C" __global__ void combine_##T(const void* outputs, const u32* starts, const u32* sources, const float* weights,      \
-                                           void* out, u64 rows, u64 width) {                                                      \
+                                           const void* shared, void* out, u64 rows, u64 width) {                                  \
         u64 i = index();                                                                                                          \
         if (i >= rows * width) return;                                                                                            \
         u64 r = i / width, c = i % width;                                                                                         \
         float sum = 0.0f;                                                                                                         \
-        for (u32 k = starts[r]; k < starts[r + 1]; ++k) {                                                                         \
-            sum = round_##T(sum + round_##T(weights[k] * load_##T(outputs, (u64)sources[k] * width + c)));                      \
+        if (weights) {                                                                                                            \
+            for (u32 k = starts[r]; k < starts[r + 1]; ++k) {                                                                     \
+                sum = round_##T(sum + round_##T(weights[k] * load_##T(outputs, (u64)sources[k] * width + c)));                    \
+            }                                                                                                                     \
+        } else {                                                                                                                  \
+            for (u32 k = starts[r]; k < starts[r + 1]; ++k) sum += load_##T(outputs, (u64)sources[k] * width + c);                \
+            if (shared) sum += load_##T(shared, i);                                                                               \
         }                                                                                                                         \
         store_##T(out, i, sum);                                                                                                   \
     }                                                                                                                             \

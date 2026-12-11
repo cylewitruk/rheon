@@ -1,9 +1,11 @@
-//! Values of activations, as bytes, and how close two sets of them are.
+//! Values of activations, as bytes, how close two sets of them are, and the bytes a call writes.
 
 #![allow(dead_code, reason = "each test uses some of these")]
 
 use half::{bf16, f16};
-use rheon_core::DType;
+use rheon_core::{
+    Backend, Completion as _, DType, Queue as _, ReadBack, Result, TensorDesc, TensorView,
+};
 
 /// Values of every sign and size, the same each time.
 pub fn pattern(n: usize, seed: u32) -> Vec<f32> {
@@ -97,4 +99,48 @@ pub fn same(dtype: DType, got: &[u8], want: &[u8], limit: u64, what: &str) {
 /// How far the device's own `exp` and `tanh` may take a function: `f32` within 4 steps, `bf16` within 1.
 pub const fn function_limit(dtype: DType) -> u64 {
     if matches!(dtype, DType::F32) { 4 } else { 1 }
+}
+
+/// Checks that `got` is within `part` of the largest finite magnitude of `want`, NaN where it is NaN.
+#[track_caller]
+pub fn near(name: &str, got: &[f32], want: &[f32], part: f32) {
+    assert_eq!(got.len(), want.len(), "{name}");
+    let finite = want.iter().filter(|v| v.is_finite());
+    let most = part * finite.fold(0.0_f32, |largest, v| largest.max(v.abs()));
+    for (at, (got, want)) in got.iter().zip(want).enumerate() {
+        let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
+        assert!(
+            same || (got - want).abs() <= most,
+            "{name}, {at}: {got} instead of {want}"
+        );
+    }
+}
+
+/// `values` of `dtype` in a new buffer.
+pub fn upload<B: Backend>(backend: &B, dtype: DType, values: &[f32]) -> B::Buffer {
+    let bytes = bytes(dtype, values);
+    let view = TensorView::new(TensorDesc::new(dtype, [values.len()]), &bytes).unwrap();
+    backend.upload(&view).unwrap()
+}
+
+/// Records one call into a new buffer of `out`, and gives its bytes.
+pub fn output<B: Backend + ReadBack>(
+    backend: &B,
+    out: &TensorDesc,
+    record: impl FnOnce(&mut B::Batch, &mut B::Buffer) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut buffer = backend.alloc(out)?;
+    let queue = backend.new_queue()?;
+    let mut batch = queue.batch();
+    record(&mut batch, &mut buffer)?;
+    queue.commit(batch).wait_host()?;
+    backend.read_back(&buffer)
+}
+
+/// Group `group` of each row of `all`, rows of `groups` groups of `width`.
+pub fn group_of<T: Copy>(all: &[T], width: usize, groups: usize, group: usize) -> Vec<T> {
+    (all.chunks_exact(width).skip(group).step_by(groups))
+        .flatten()
+        .copied()
+        .collect()
 }

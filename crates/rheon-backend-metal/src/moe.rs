@@ -5,12 +5,12 @@ use rheon_core::{
     RecordArithmetic, Records, Result, Routing, TensorDesc, backend::Backend as _,
 };
 use rheon_layers_base::{Operation, Usage};
-use rheon_layers_ffn::{PickWeight, SwigluParams};
+use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
     ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced, MoeExperts,
     MoeRouter, OfScores, OfScoresParams, PackedRoutes, PartedParams, PickRows, RouterParams,
     RouterWeights, Softmax, Sum, Swiglu, check_experts, check_landed, check_packed, check_router,
-    experts_then_combine, packed_router, pick_order, served_decodes, swiglu_record,
+    experts_then_combine, packed_router, pick_order, pick_weights, served_decodes, swiglu_record,
 };
 #[cfg(feature = "quant-mlx")]
 use rheon_quant_mlx::Affine;
@@ -239,20 +239,6 @@ impl PackedRoutes<Softmax, OfScores> for Backend {
         // SAFETY: `logits` holds a value per expert and row, and `out` the route of `rows`.
         unsafe { base::launch(self, batch, &launch, arguments) }
     }
-}
-
-/// Each pick's weight, in the order of [`pick_order`], where the activation applies it: an expert without weights weighs its picks
-/// by 1.
-fn pick_weights(params: &SwigluParams, experts: &[ExpertRows<Backend>]) -> Option<Vec<f32>> {
-    let weighs = params.arithmetic.weight == PickWeight::Activation;
-    weighs.then(|| {
-        (experts.iter())
-            .flat_map(|expert| match &expert.weights[..] {
-                [] => vec![1.0; expert.picks.len()],
-                given => given.to_vec(),
-            })
-            .collect()
-    })
 }
 
 impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {

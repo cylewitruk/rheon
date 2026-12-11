@@ -13,7 +13,7 @@ use rheon_layers_ffn::SwigluParams;
 use rheon_layers_moe::{
     ExactMoe, ExactRouter, ExpertRows, ExpertSteps, MoeBlock, MoeCombine, MoeExperts, MoeRouter,
     PickRows, RouteSteps, RouterParams, RouterWeights, Sum, Swiglu, check_experts, check_router,
-    pick_order, served_decodes, swiglu_record,
+    pick_order, pick_weights, served_decodes, swiglu_record,
 };
 
 use crate::{
@@ -171,7 +171,9 @@ impl<Q: QuantFormat<Layout: Stored>> ExpertSteps<Q> for Backend {
                 let x = Arg::At(Arc::clone(&x.0), s.x_at);
                 let out = Arg::OutAt(Arc::clone(&out.0), s.out_at);
                 let args = [x, out];
-                let launch = read_launch(self, t, arithmetic, false, matrix, None, args, s.rows)?;
+                let launch = read_launch(
+                    self, batch, t, arithmetic, false, matrix, None, args, s.rows,
+                )?;
                 record(batch, launch);
             }
             Ok(())
@@ -198,6 +200,8 @@ impl<Q: QuantFormat<Layout: Stored>> ExpertSteps<Q> for Backend {
                     Values::Escaped(_) => return Err(Error::Unsupported("an escaped vector")),
                     #[cfg(feature = "quant-mlx")]
                     Values::Affine(_) => return Err(Error::Unsupported("a quantized vector")),
+                    #[cfg(feature = "quant-fp")]
+                    Values::Blocks(_) => return Err(Error::Unsupported("a quantized vector")),
                 };
                 let width = s.matrix.rows();
                 Launch::over(
@@ -233,7 +237,6 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
         experts: Vec<ExpertRows<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
-        params.arithmetic.check_default()?;
         let t = Element::new(params.dtype)?;
         let rows = t.rows(x, params.hidden)?;
         for layout in records.layouts() {
@@ -247,6 +250,10 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
         let mut gate = self.alloc_unset(&params.inner(picks))?;
         let mut up = self.alloc_unset(&params.inner(picks))?;
         let act = self.alloc_unset(&params.inner(picks))?;
+        let weights = match pick_weights(params, &experts) {
+            Some(weights) if picks > 0 => Arg::In(table(self, &weights)?.0),
+            _ => Arg::Null,
+        };
         let product = |batch: &mut Batch, at: usize, x: &Buffer, out: &mut Buffer| {
             ExpertSteps::<Q>::record_product(
                 self,
@@ -273,10 +280,8 @@ impl<Q: QuantFormat<Layout: Stored>> MoeExperts<Swiglu, Q> for Backend {
                     Arg::In(Arc::clone(&up.0)),
                     Arg::Out(Arc::clone(&act.0)),
                 ];
-                record(
-                    batch,
-                    swiglu_launch(self, params, args, picks * params.intermediate)?,
-                );
+                let n = picks * params.intermediate;
+                record(batch, swiglu_launch(self, params, args, n, weights)?);
                 product(batch, 2, &act, out)?;
             }
             Ok(())
@@ -298,10 +303,8 @@ impl MoeCombine for Backend {
         sum: Sum<'_, Self>,
         out: &mut Buffer,
     ) -> Result<()> {
-        if !matches!(sum, Sum::Weighted) {
-            return Err(Error::Unsupported("combines that add outputs as they are"));
-        }
         route.validate()?;
+        sum.check(activations, route.rows.len())?;
         let t = Element::new(activations.dtype)?;
         t.rows(out, activations.width)?;
         activations
@@ -326,11 +329,15 @@ impl MoeCombine for Backend {
                 u32::try_from(from.len()).map_err(|_| Error::Shape("too many picks".into()))?,
             );
         }
-        let (starts, from_rows, weights) = (
-            table(self, &starts)?,
-            table(self, &from)?,
-            table(self, &weights)?,
-        );
+        let (starts, from_rows) = (table(self, &starts)?, table(self, &from)?);
+        // Weights for a weighted sum, else a shared expert's rows, if any.
+        let (weights, shared) = match sum {
+            Sum::Weighted => (Arg::In(table(self, &weights)?.0), Arg::Null),
+            Sum::Added { shared } => (
+                Arg::Null,
+                shared.map_or(Arg::Null, |shared| Arg::In(Arc::clone(&shared.0))),
+            ),
+        };
         // Every output in one buffer: the only part's, or the parts' one after another.
         // Recorded once the launch is ready, so a failure leaves the batch as it was.
         let mut joins = Vec::new();
@@ -356,7 +363,8 @@ impl MoeCombine for Backend {
                 Arg::In(outputs),
                 Arg::In(starts.0),
                 Arg::In(from_rows.0),
-                Arg::In(weights.0),
+                weights,
+                shared,
                 Arg::Out(Arc::clone(&out.0)),
                 Arg::U64(u64_of(rows)),
                 Arg::U64(u64_of(activations.width)),

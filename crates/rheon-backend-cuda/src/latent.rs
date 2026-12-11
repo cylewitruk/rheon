@@ -203,23 +203,29 @@ impl Reads {
 }
 
 impl Backend {
-    /// Records the pooled rows of `blocks` whole blocks of `block` rows, `width` wide, as [`PoolGated`] pools them: values and gates
-    /// of `t`, offsets of a block, the weighted sum from `-0`.
+    /// Records the pooled rows of `blocks` whole blocks of `values` and `gates`, as [`PoolGated`] pools them.
     fn pool(
         &self,
         batch: &mut Batch,
-        t: Element,
-        [width, block, blocks]: [usize; 3],
-        [values, gates, offsets, out]: [&Buffer; 4],
+        params: &PoolParams,
+        blocks: usize,
+        [values, gates, out]: [&Buffer; 3],
+        offset: Option<&Buffer>,
     ) -> Result<()> {
+        let (t, inputs) = (Element::new(params.dtype)?, Element::new(params.inputs)?);
         let mut args = vec![
             Arg::In(Arc::clone(&values.0)),
             Arg::In(Arc::clone(&gates.0)),
-            Arg::In(Arc::clone(&offsets.0)),
+            Arg::U32(u32::from(inputs == Element::Bf16)),
+            offset.map_or(Arg::Null, |offset| Arg::In(Arc::clone(&offset.0))),
+            Arg::F32(params.from.zero()),
             Arg::Out(Arc::clone(&out.0)),
         ];
-        args.extend([blocks, block, width].map(|n| Arg::U64(u64_of(n))));
-        record(batch, launch_over(self, t, POOL, blocks * width, args)?);
+        args.extend([blocks, params.block, params.width].map(|n| Arg::U64(u64_of(n))));
+        record(
+            batch,
+            launch_over(self, t, POOL, blocks * params.width, args)?,
+        );
         Ok(())
     }
 }
@@ -235,18 +241,7 @@ impl PoolGated for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         let blocks = check_pool_gated::<Self>(params, values, gates, offset, out)?;
-        let glm = params.inputs == params.dtype && params.from == SumFrom::Negative;
-        let Some(offset) = offset.filter(|_| glm) else {
-            return Err(Error::Unsupported(
-                "pooling other than of values and gates of the output's type, with offsets, from -0, on CUDA",
-            ));
-        };
-        if blocks == 0 {
-            return Ok(());
-        }
-        let t = Element::new(params.dtype)?;
-        let sizes = [params.width, params.block, blocks];
-        self.pool(batch, t, sizes, [values, gates, offset, out])
+        self.pool(batch, params, blocks, [values, gates, out], offset)
     }
 }
 
@@ -320,8 +315,15 @@ impl Backend {
                 let block_keys = unfinished(&parts(&own.keys), &keys)?;
                 let block_gates = unfinished(&parts(&own.gates), &gates)?;
                 let completed = index.completed(s.start, s.rows);
-                let views = [&block_keys, &block_gates, &weights.offsets, out];
-                self.pool(batch, t, [dim, index.block, completed], views)?;
+                let params = PoolParams {
+                    dtype: t.dtype(),
+                    inputs: t.dtype(),
+                    width: dim,
+                    block: index.block,
+                    from: SumFrom::Negative,
+                };
+                let views = [&block_keys, &block_gates, out];
+                self.pool(batch, &params, completed, views, Some(&weights.offsets))?;
                 held.push(Part {
                     buffer: out,
                     start: 0,

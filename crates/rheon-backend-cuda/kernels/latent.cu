@@ -40,22 +40,29 @@ PERMUTE(bf16)
 LAYER_NORM(f32)
 LAYER_NORM(bf16)
 
-// Channel `c` of each of `blocks` blocks of `block` positions: `T(softmax(gate + offset) · key)` over the block's positions, the
-// softmax's top a max from -inf, its sum and the dot product from -0, in order.
+// A pooled block's logit of position `p`, channel `c`: its gate plus its offset, or +0 without offsets.
+__device__ __forceinline__ float pool_logit(const void* gates, u32 kind, const float* offsets, u64 first, u64 p, u64 dim, u64 c) {
+    return load_kind(gates, (first + p) * dim + c, kind) + (offsets ? offsets[p * dim + c] : 0.0f);
+}
+
+// Channel `c` of each of `blocks` blocks of `block` positions: `T(softmax(gate + offset) · value)` over the block's positions, values
+// and gates bf16 if `bf16_inputs`, else f32, no offsets adding +0; the softmax's top a max from -inf, its sum from -0 and the weighted
+// sum from `from`, in order.
 #define POOL(T)                                                                                                                   \
-    extern "C" __global__ void pool_##T(const void* keys, const void* gates, const float* offsets, void* out, u64 blocks,       \
-                                        u64 block, u64 dim) {                                                                     \
+    extern "C" __global__ void pool_##T(const void* values, const void* gates, u32 bf16_inputs, const float* offsets, float from,  \
+                                        void* out, u64 blocks, u64 block, u64 dim) {                                              \
         u64 i = index();                                                                                                          \
         if (i >= blocks * dim) return;                                                                                            \
         u64 b = i / dim, c = i % dim, first = b * block;                                                                          \
+        u32 kind = bf16_inputs ? KIND_BF16 : KIND_F32;                                                                            \
         float top = -INFINITY;                                                                                                    \
-        for (u64 p = 0; p < block; ++p) top = fmaxf(top, load_##T(gates, (first + p) * dim + c) + offsets[p * dim + c]);          \
+        for (u64 p = 0; p < block; ++p) top = fmaxf(top, pool_logit(gates, kind, offsets, first, p, dim, c));                     \
         float total = -0.0f;                                                                                                      \
-        for (u64 p = 0; p < block; ++p) total += expf(load_##T(gates, (first + p) * dim + c) + offsets[p * dim + c] - top);       \
-        float sum = -0.0f;                                                                                                        \
+        for (u64 p = 0; p < block; ++p) total += expf(pool_logit(gates, kind, offsets, first, p, dim, c) - top);                  \
+        float sum = from;                                                                                                         \
         for (u64 p = 0; p < block; ++p) {                                                                                         \
-            float weight = expf(load_##T(gates, (first + p) * dim + c) + offsets[p * dim + c] - top) / total;                     \
-            sum += weight * load_##T(keys, (first + p) * dim + c);                                                                \
+            float weight = expf(pool_logit(gates, kind, offsets, first, p, dim, c) - top) / total;                                \
+            sum += weight * load_kind(values, (first + p) * dim + c, kind);                                                       \
         }                                                                                                                         \
         store_##T(out, i, sum);                                                                                                   \
     }

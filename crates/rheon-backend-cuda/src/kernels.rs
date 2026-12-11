@@ -29,6 +29,9 @@ const SOURCES: &[&str] = &[
     include_str!("../kernels/attn.cu"),
     include_str!("../kernels/latent.cu"),
     include_str!("../kernels/residual.cu"),
+    include_str!("../kernels/fp.cu"),
+    include_str!("../kernels/index.cu"),
+    include_str!("../kernels/embed.cu"),
 ];
 
 /// Threads in a block of a launch over values.
