@@ -434,9 +434,10 @@ template <typename T, int D>
   }
 }
 
-// Each head of each row of a span, turned by the row's place: of its first `rotated` channels, channel `i` of the first half with
-// channel `i` of the second, by `a = place · frequencies[i]`, in `f32`; the other channels as they were. Row `at.z` of the span is at
-// `start + stride · at.z`. `at.x` is a pair, or a channel that doesn't turn; `at.y` is the head.
+// Each head of each row of a span, turned by the row's place: of its `rotated` channels from `first`, pair `i` (channel `i` of the
+// first half with channel `i` of the second, or channels `2i` and `2i + 1` if `adjacent`) by `a = place · frequencies[i]`, in `f32`,
+// the other way if `back`; the other channels as they were. Row `at.z` of the span is at `start + stride · at.z`. `at.x` is a pair,
+// or a channel that doesn't turn; `at.y` is the head.
 template <typename T>
 [[kernel]] void rotate(
     const device T* x [[buffer(0)]],
@@ -447,19 +448,26 @@ template <typename T>
     const constant uint& rotated [[buffer(5)]],
     const constant uint& start [[buffer(6)]],
     const constant uint& stride [[buffer(7)]],
+    const constant uint& first [[buffer(8)]],
+    const constant uint& adjacent [[buffer(9)]],
+    const constant uint& back [[buffer(10)]],
     uint3 at [[thread_position_in_grid]]) {
   const uint pairs = rotated / 2;
   const size_t head = (size_t(at.z) * heads + at.y) * dim;
   if (at.x >= pairs) {
-    const size_t channel = head + rotated + (at.x - pairs);
+    const uint unturned = at.x - pairs;
+    const size_t channel = head + (unturned < first ? unturned : unturned + rotated);
     out[channel] = x[channel];
     return;
   }
   const float angle = float(start + stride * at.z) * frequencies[at.x];
-  const float turn_sin = metal::precise::sin(angle), turn_cos = metal::precise::cos(angle);
-  const float first = float(x[head + at.x]), second = float(x[head + pairs + at.x]);
-  out[head + at.x] = static_cast<T>(first * turn_cos - second * turn_sin);
-  out[head + pairs + at.x] = static_cast<T>(second * turn_cos + first * turn_sin);
+  const float sine = metal::precise::sin(angle), turn_cos = metal::precise::cos(angle);
+  const float turn_sin = back != 0 ? -sine : sine;
+  const size_t a = head + first + (adjacent != 0 ? 2 * at.x : at.x);
+  const size_t b = adjacent != 0 ? a + 1 : a + pairs;
+  const float one = float(x[a]), two = float(x[b]);
+  out[a] = static_cast<T>(one * turn_cos - two * turn_sin);
+  out[b] = static_cast<T>(two * turn_cos + one * turn_sin);
 }
 
 // Each complete block's mean key, `T(Σ / block)`, summed in `f32` from the block's first row on: channel `at.x` of block `at.y`.

@@ -7,7 +7,7 @@ use objc2_metal::MTLComputePipelineState as _;
 use rheon_core::{
     CacheRows, DType, Dense, DenseLayout, DenseTensors, Error, HostMatrix as _, Layout,
     QuantFormat, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic,
-    backend::DeviceBuffer as _,
+    backend::{Backend as _, Completion as _, DeviceBuffer as _, Queue as _},
 };
 #[cfg(feature = "moe")]
 use rheon_layers_base::Read;
@@ -2248,6 +2248,31 @@ impl RmsNormOnce for Backend {
         // kernel writes `out` alone.
         unsafe { launch(self, batch, &launched, arguments) }
     }
+}
+
+/// Whether `backend`'s GPU computes the SIMD groups' 8 × 8 matrices as tiled kernels take them to: a lane holding row `fm`, columns
+/// `fn` and `fn + 1`, and each output the chain of multiply-adds over `k` in order (a kernel that compares them, run once a device).
+/// False if that kernel doesn't compile there. Kernels that tile take other forms where it is false.
+pub fn tiles(backend: &Backend) -> Result<bool> {
+    backend.kernels.tiles(|| {
+        let kernel = Kernel::new(Family::Elementwise, "tiles_qualify", &["float".into()]);
+        if backend.kernels.get(kernel.clone()).is_err() {
+            return Ok(false);
+        }
+        let differed = backend.alloc(&TensorDesc::new(DType::U32, [32]))?;
+        let probe = Launch {
+            kernel,
+            grid: Grid::Groups([1, 1, 1]),
+            group: [32, 1, 1],
+        };
+        let arguments = Arguments::default().buffer(0, view(&differed), Use::Write);
+        let queue = backend.new_queue()?;
+        let mut batch = queue.batch();
+        // SAFETY: the kernel writes a word a lane, of the 32 the buffer holds.
+        unsafe { launch(backend, &mut batch, &probe, arguments) }?;
+        queue.commit(batch).wait_host()?;
+        Ok(differed.to_bytes().iter().all(|&byte| byte == 0))
+    })
 }
 
 #[cfg(test)]

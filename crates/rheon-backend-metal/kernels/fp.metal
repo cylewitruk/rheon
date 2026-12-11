@@ -543,39 +543,3 @@ template <typename T>
       tile.xy,
       thread_at, group, lane);
 }
-
-// A value of a matrix of `blocks_qualify`'s trial `trial`: `which` of the three, at `[i, j]`, from a hash; of either sign, with
-// exponents 2^-12 to 2^12, so that sums in another order give other bytes.
-inline float trial_value(uint trial, uint which, uint i, uint j) {
-  const uint h = (trial * 977u + which * 131u + i * 8u + j + 1u) * 2654435761u;
-  const uint exponent = 115u + (h >> 24) % 25u;
-  return as_type<float>((h & 0x80000000u) | (exponent << 23) | (h & 0x7fffffu));
-}
-
-// Whether a SIMD group's 8 × 8 products are what `prefill_tile` takes them for, on this GPU: a lane holds row `fm`, columns `fn` and
-// `fn + 1` of each matrix, and each output is the chain of multiply-adds over `k`, in order, from the accumulator. Each lane writes
-// whether any of its values in 64 trials differed. `T` is the matrices' type, `float`.
-template <typename T>
-[[kernel]] void blocks_qualify(device uint* differed [[buffer(0)]], uint lane [[thread_index_in_simdgroup]]) {
-  const uint qid = lane / 4;
-  const uint fm = (qid & 4) + (lane / 2) % 4;
-  const uint fn = (qid & 2) * 2 + (lane % 2) * 2;
-  uint wrong = 0;
-  for (uint trial = 0; trial < 64; trial++) {
-    simdgroup_matrix<T, 8, 8> m[3];
-    for (uint which = 0; which < 3; which++) {
-      reinterpret_cast<thread float2&>(m[which].thread_elements()) =
-          float2(trial_value(trial, which, fm, fn), trial_value(trial, which, fm, fn + 1));
-    }
-    simdgroup_multiply_accumulate(m[2], m[0], m[1], m[2]);
-    const float2 got = reinterpret_cast<thread float2&>(m[2].thread_elements());
-    for (uint e = 0; e < 2; e++) {
-      float want = trial_value(trial, 2, fm, fn + e);
-      for (uint k = 0; k < 8; k++) {
-        want = fma(trial_value(trial, 0, fm, k), trial_value(trial, 1, k, fn + e), want);
-      }
-      wrong |= uint(as_type<uint>(want) != as_type<uint>(got[e]));
-    }
-  }
-  differed[lane] = wrong;
-}

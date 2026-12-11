@@ -5,7 +5,9 @@
 //! Of single parts: `engine mix` and `engine scan`, each with any of `times` for the device's times, `apart` for each launch's,
 //! `awake` to keep the GPU awake and `kept` to use freed memory again; `engine fp <form>`, a product with a matrix of small floats
 //! in form `packed` or `mlx`, with the same flags, and
-//! for groups that take turns `grouped` (one call, the default) or `copied` (each group's rows copied out and back); `engine reads <bytes> <threads>`.
+//! for groups that take turns `grouped` (one call, the default) or `copied` (each group's rows copied out and back); `engine read <form>`,
+//! rows reading by picks in the form chosen for each sequence (`chosen`), or in form `tree`, `head<splits>` (by head), `heads<splits>` (8 heads together) or
+//! `once<splits>` (their scores once), with the same flags; `engine reads <bytes> <threads>`.
 
 use std::{
     env,
@@ -14,7 +16,7 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
-use bench_experts::{Flags, Grouping, RheonFp, RheonMix, RheonScan};
+use bench_experts::{Flags, Grouping, RheonFp, RheonMix, RheonRead, RheonScan};
 use bench_experts::{RheonExperts, RheonRows};
 use rheon_bench::{Error, Result, serve};
 use rheon_core::Set;
@@ -84,6 +86,40 @@ fn run(which: Option<&str>, keeps: Option<&str>, more: Option<&str>, flags: &[&s
             let flags = Flags::new(&flags)?;
             serve(
                 &mut RheonFp::new("rheon-fp", form, grouping, flags)?,
+                input,
+                output,
+            )
+        }
+        #[cfg(target_os = "macos")]
+        Some("read") => {
+            let splits = |word: &str, prefix: &str| word[prefix.len()..].parse().unwrap_or(1);
+            let form = match keeps {
+                Some("chosen") => None,
+                Some("tree") => Some(rheon_backend_metal::ReadForm::Tree),
+                Some(word) if word.starts_with("heads") => {
+                    Some(rheon_backend_metal::ReadForm::Heads {
+                        splits: splits(word, "heads"),
+                    })
+                }
+                Some(word) if word.starts_with("head") => {
+                    Some(rheon_backend_metal::ReadForm::ByHead {
+                        splits: splits(word, "head"),
+                    })
+                }
+                Some(word) if word.starts_with("once") => {
+                    Some(rheon_backend_metal::ReadForm::ScoresOnce {
+                        splits: splits(word, "once"),
+                    })
+                }
+                other => {
+                    return Err(Error::new(format!(
+                        "no form {other:?}: chosen, tree, head<splits>, heads<splits> or once<splits>"
+                    )));
+                }
+            };
+            let flags = Flags::new(flags)?;
+            serve(
+                &mut RheonRead::new("rheon-read", form, flags)?,
                 input,
                 output,
             )

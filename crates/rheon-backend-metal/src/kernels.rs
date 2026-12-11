@@ -805,8 +805,8 @@ pub struct Kernels {
     /// Whether kernels can read by address, as the device says once.
     addresses: bool,
     compiled: Mutex<HashMap<Kernel, Pipeline>>,
-    /// Whether the SIMD groups' matrices compute as tiles of small floats take them to, once it's asked.
-    #[cfg(feature = "quant-fp")]
+    /// Whether the SIMD groups' matrices compute as tiled kernels take them to, once it's asked.
+    #[cfg(feature = "base")]
     tiles: Mutex<Option<bool>>,
     /// A template that fails.
     #[cfg(test)]
@@ -820,16 +820,16 @@ impl Kernels {
             addresses: device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2,
             device,
             compiled: Mutex::default(),
-            #[cfg(feature = "quant-fp")]
+            #[cfg(feature = "base")]
             tiles: Mutex::default(),
             #[cfg(test)]
             broken: Mutex::default(),
         }
     }
 
-    /// Whether the SIMD groups' matrices compute as tiles of small floats take them to: `qualify`'s answer, asked once, others
+    /// Whether the SIMD groups' matrices compute as tiled kernels take them to: `qualify`'s answer, asked once, others
     /// waiting.
-    #[cfg(feature = "quant-fp")]
+    #[cfg(feature = "base")]
     pub fn tiles(&self, qualify: impl FnOnce() -> Result<bool>) -> Result<bool> {
         let mut tiles = self.tiles.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(tiles) = *tiles {

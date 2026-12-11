@@ -405,6 +405,37 @@ frozen on separate draws and shown to reject the other weighting; with 63, 64 an
 a row with nothing to read and a NaN sink. Timed on contiguous and grown caches, scattered picks; the cost of preparing a segmented
 cache is counted.
 
+How 6b is built:
+
+- **Rotation:** Metal's `rotate` takes any channels and pairs, pair `i`'s two channels by `RotateParams::pair`'s rule, and a sign;
+  `unrotate` is it with the sine negated, which is the opposite turn's arithmetic exactly. Plain rotations keep their bytes.
+- **Sources:** each source's keys and values of a sequence are one view each, as one source's are now: a cut cache joined, once
+  when keys and values are the same rows, its copy timed. A launch binds up to four sources, as it binds up to four score steps;
+  more are refused as unsupported on Metal, as no family reads more than two. Each source's picks are checked apart before
+  anything is loaded by them.
+- **`Wide`:** today's kernel over a row's reads, the picks of each source in order, ranked among them alone, so padding in one
+  source moves no leaf of another; its values scaled by `2^-k` for the reads' count. With one source those are the reads it has now,
+  so Qwen4's bytes stay.
+- **`Blocks`:** a kernel that steps through a row's blocks in order, by slots, each source its declared width, each weight against
+  the largest score of its own and earlier blocks, as the definition has it; a block of no pick passes. Each head's `e` are summed
+  by a fixed tree; `Σ round(e) · value` and the scores are chains in slot and channel order. `Wide` in this kernel, to time it, takes
+  blocks of 64 of the row's reads as `Wide`'s tree ranks them, starts from no score (`-∞`) instead of `-10^30`, takes `e` unrounded, scales values by `2^-k` and joins the sink as a score as today's
+  kernel does, so one pick of a score below `-10^30` reads its value and a large sink doesn't overflow; a block whose scores are all `-∞`
+  adds nothing, and a later finite score still reads.
+- **Forms, both weightings:** *by head*, a threadgroup a head, all 512 channels; *heads together*, a threadgroup for 8 heads of one
+  key head, each block's 64 keys loaded once for its heads, scores and weighted values as the SIMD groups' 8 × 8 matrix products,
+  the value's channels split across 1, 2 or 4 threadgroups that each make the block's scores themselves; and the plan's *scores
+  once*, a pass of every head's scores and blocks' normalization (`f32`, 160 KiB a row) and then threadgroups of 256 channels that
+  read them, piloted at decode and prompt sizes. One form per weighting, for every row count, unless forms give the same bytes
+  alone, cut and in mixed batches.
+- **Measured:** a `read` kind in `bench/`: decode at 1 row and 4 independent sequences, prompts at 64 and 512 rows; the window
+  alone (layers 0 and 1), and with 512 entries picked of 1,024, 16,384 and 131,072; caches contiguous and grown. A form chosen for
+  `Wide` other than today's kernel applies only to reads of several sources, so no other model's bytes change.
+- **Checked beyond the 6b paragraph:** a source's padding moving no other source's reads; distinct `first` of each source, an
+  empty middle source; one pick below `-10^30` under `Wide`; 64 scores of `-∞` then one finite, and a row of `-∞` under a finite and a `-∞` sink, in
+  every form; rotations both ways (done: every channel choice and pairing against the
+  CPU, unturned channels byte for byte).
+
 **6c, the index.** On Metal: `IndexScores` with given weights (32 heads of 128, both profiles), `RowBlockMax`, `MaskBlocks`,
 `PickBest` with a mask, and `PoolGated`'s other forms (values and gates of `f32`, no offset, from `+0`). Picks are exact on identical
 scores; the score-error rule applies at each cutoff apart.
@@ -671,6 +702,65 @@ Step 6a is built: products in blocks of floats on Metal.
   values a group). No copies otherwise.
 - **Not yet:** a kind of its own timing experts gathered, as a route picks them (the experts' sizes are timed as plain products, and
   their launches counted); four decoded rows are where MLX's products are furthest ahead.
+
+Step 6b is built: the read on Metal.
+
+- **Built:** `Rotate` of any channels and pairing, and `Unrotate`, its sine negated. `AttendPicked` of up to four sources: today's
+  kernel (`Wide`) over a row's reads of each source in order, ranked among them alone, so Qwen4's one source keeps its bytes; and
+  `Blocks` by a kernel that steps through a row's blocks in order, in three forms (`ReadForm`): by head; 8 heads of one key head
+  together, each block's keys read once for them, scores and weighted values as the SIMD groups' 8 × 8 multiply-adds, the value's
+  channels split 1, 2 or 4 ways; and that with its scores once, a pass writing every head's weights and each block's `a` and a pass
+  for each split reading them. `Wide` of several sources takes the same kernel, from no score, `e` unrounded, values scaled by
+  `2^-k`. `attend_picked_in` reads in a given form; `AttendPicked` chooses by the call's shape and the GPU first: 8 heads together
+  where a key head has 8 heads each, channels go in 8s and the GPU's 8 × 8 multiply-adds pass 6a's probe (now in `base`), else by head
+  (`Wide` of several sources, the tree); then, within heads together, each sequence's: 8 rows or more with its scores once, split 2
+  ways, others split 4 ways for a call of one row, 2 ways for 2 or 3, else whole, each as far as the value's channels split in 8s.
+  A `picked-read` kind in `bench/` times them.
+- **Shown, on an Apple silicon host's GPU:** rotations of every channel choice and pairing, both ways, near the CPU's, the channels
+  that don't turn byte for byte; reads of two and three sources with a sink near the CPU's, a source's padding moving no other
+  source's reads, a wrong pick of a later source failing its batch; every form of `Blocks` and of `Wide` in the blocks kernel near the
+  CPU's definition at 4, 8 and 16 heads, in `f32` and `bf16`, whole and split, with and without a sink, across one, two and three
+  blocks; a row's bytes the same alone and in a batch in every form; heads together and their scores once the same bytes in every
+  split, so the choice by rows changes no byte; the forms as chosen, a prompt of 9 rows and a decoded row in one call and the decoded
+  row alone, those bytes, at the model's shape and at one whose channels split 2 ways at most; on the reference's fixture every form,
+  and the forms as chosen, within a `bf16` step of the definition in every value, both weightings; 64 scores of `-∞` then one finite, a
+  row of `-∞` under a finite, a `-∞` and no sink, one score below `-10^30`, and a NaN score, as the CPU's; a block of no score beside
+  infinite values adding nothing, heads together as by head.
+- **Found:** by head reads every key once a head, 2.0 to 3.6 times the tree's time, more split; 8 heads together 4 to 7 times faster
+  than by head. A prompt's scores once beat making them in each split from 8 rows of a sequence; decode wants the call's rows
+  split, not each sequence's. Checked against its definition at production shapes, a read by blocks has about 2 · 10^-4 of its values
+  more than a `bf16` step from it (a score added in another order rounds an `e` the other way), `Wide`'s weights 0.12; the bound of
+  `10^-3` was frozen on draws of their own. One such value can be up to 2^8 steps off beside an output near zero, so the most steps
+  isn't the measure.
+- **Chosen,** each read timed alone with the rheon-bench driver, `bf16`, 64 heads of 512 on one key head, a window of 128 and 512
+  entries picked, with a sink: each sample's elapsed time on the host, from the call to completion (the output's allocation, a cut
+  cache's joining and the scratch included); for each case, the chosen forms' time over today's tree's (`Wide`) or by head's
+  (`Blocks`), the geometric mean of 6 blocks' ratios of medians of 50 samples, and its 95% interval; decode of 1 row and of 4
+  sequences of a row, prompts of 64 and 512 rows of one sequence:
+
+| `Wide`, entries | 1 row | 4 sequences | 64 rows | 512 rows |
+| ---- | ---- | ---- | ---- | ---- |
+| 1,024 | 1.28 (0.40 ms) | 0.95 | 0.46 | 0.43 |
+| 16,384 | 1.29 (0.40 ms) | 0.95 | 0.54 | 0.48 (29.8 ms) |
+| 131,072 | 1.34 (0.40 ms) | 0.96 | 0.57 | 0.51 |
+| 16,384, grown | 1.12 | – | 0.56 | – |
+| 131,072, grown | 1.03 (4.5 ms) | – | 0.72 | – |
+
+| `Blocks`, entries | 1 row | 4 sequences | 64 rows | 512 rows |
+| ---- | ---- | ---- | ---- | ---- |
+| the window alone | 0.80 (0.21 ms) | 0.59 | 0.19 | 0.14 |
+| 1,024 | 0.71 (0.39 ms) | 0.28 | 0.14 | 0.13 |
+| 16,384 | 0.70 (0.39 ms) | 0.25 (0.61 ms) | 0.16 (4.0 ms) | 0.14 (28.3 ms) |
+| 131,072 | 0.70 (0.39 ms) | 0.24 | 0.16 | 0.14 (30.0 ms) |
+
+  The window alone is one source, read by the tree as before. Every interval is past a bound (0.95 or `1/0.95`) but those of 4
+  sequences (0.92 to 0.98: faster, not known whether by enough) and of one row of grown 131,072 entries (1.02 to 1.03: no difference
+  worth anything).
+- **Launches, copies and scratch:** a launch a sequence, two with scores once; the scores' scratch `rows · heads · (slots + blocks
+  + 2)` floats (85 MB for 512 rows); a cache cut into segments joined by a copy each call, once when keys and values are the same
+  rows (128 MB a sequence at 131,072 entries, 4.4 ms of a decoded row).
+- **Not yet:** one decoded row is 1.3 times the tree's time (8 threadgroups a row, 32 split); each sequence is its own launch; reads
+  of more than four sources; a cut cache read in place.
 
 ## Design documents
 

@@ -66,13 +66,15 @@ fn output(to: &Path, tensors: &[(&str, rheon_core::DType, Vec<usize>, Vec<u8>)])
 }
 
 #[cfg(target_os = "macos")]
-pub use metal::{Flags, Grouping, RheonFp, RheonMix, RheonScan};
+pub use metal::{Flags, Grouping, RheonFp, RheonMix, RheonRead, RheonScan};
 
 #[cfg(target_os = "macos")]
 mod metal {
     use std::path::Path;
 
-    use rheon_backend_metal::{Backend, Buffer, Form, Matrix, Queue, product_in};
+    use rheon_backend_metal::{
+        Backend, Buffer, Form, Matrix, Queue, ReadForm, attend_picked_in, product_in,
+    };
     use rheon_bench::{
         Engine, Error, Result, Times,
         protocol::{self, Hello, NotRun, Prepared},
@@ -81,7 +83,9 @@ mod metal {
         Backend as _, Batch as _, CacheRows, Completion as _, DType, DeviceBuffer as _,
         HostMatrix as _, Queue as _, TensorDesc, TensorView, WeightArithmetic, ir::Mix,
     };
-    use rheon_layers_attn::{PooledIndex, Span};
+    use rheon_layers_attn::{
+        AttendParams, Combining, KeyedRows, PickedSource, PooledIndex, Span, Weighting,
+    };
     use rheon_layers_base::{CopyRows as _, GroupedLinear, Linear};
     use rheon_layers_residual::{GatedParams, GatedStreams, GatedWeights, Residual, Streams as _};
     use rheon_mixers::{IndexedRows, pick_places};
@@ -94,7 +98,7 @@ mod metal {
         files::told,
         fp, mix,
         parts::{BATCHES, launch_times, open},
-        scan,
+        read, scan,
     };
 
     /// How an engine on Metal runs: whether it notes what the GPU ran, each launch apart, and keeps the GPU awake.
@@ -583,6 +587,289 @@ mod metal {
             .flat_map(|row| products.iter().map(move |product| row_of(product, row)))
             .collect();
         backend.copy_rows(batch, case.outputs * size, &beside, out)
+    }
+
+    /// Rows reading by picks on Metal, in one form, or each sequence in the form chosen for it.
+    pub struct RheonRead {
+        name: &'static str,
+        form: Option<ReadForm>,
+        device: Device,
+        ready: Option<ReadReady>,
+    }
+
+    /// A sequence's cache: its segments' buffers, each a number of rows.
+    type Cache = Vec<(Buffer, usize)>;
+
+    struct ReadReady {
+        case: read::Case,
+        params: AttendParams,
+        /// Each sequence's window and entries.
+        windows: Vec<Cache>,
+        entries: Vec<Cache>,
+        /// Each set's queries, window picks and entry picks.
+        sets: Vec<[Buffer; 3]>,
+        sink: Buffer,
+        queue: Queue,
+        out: Option<(usize, Buffer)>,
+    }
+
+    impl RheonRead {
+        /// The engine `name`, which reads in `form`, or as chosen, and runs as `flags` say.
+        pub fn new(name: &'static str, form: Option<ReadForm>, flags: Flags) -> Result<Self> {
+            Ok(Self {
+                name,
+                form,
+                device: Device::new(Backend::new().map_err(told)?, flags)?,
+                ready: None,
+            })
+        }
+
+        /// A sequence's `rows` rows of `all`, `dim` wide, from row `first`, as the layout holds them.
+        fn cache(
+            &self,
+            case: &read::Case,
+            bytes: &[u8],
+            (first, rows): (usize, usize),
+        ) -> Result<Cache> {
+            let (dtype, dim) = (case.activations.dtype(), case.dim);
+            let row = dim * dtype.size_bytes();
+            let own = &bytes[first * row..(first + rows) * row];
+            let segment = match case.layout {
+                read::Layout::Contiguous => rows.max(1),
+                read::Layout::Grown => read::SEGMENT,
+            };
+            own.chunks(segment * row)
+                .map(|part| {
+                    let buffer = self.device.upload(dtype, &[part.len() / row, dim], part)?;
+                    Ok((buffer, part.len() / row))
+                })
+                .collect()
+        }
+
+        fn load(&self, case: &read::Case, folder: &Path) -> Result<ReadReady> {
+            let file = open(&folder.join("read.safetensors"))?;
+            let get = |name: &str| {
+                file.get(name)
+                    .ok_or_else(|| Error::new(format!("no {name}")))
+            };
+            let dtype = case.activations.dtype();
+            #[expect(clippy::cast_precision_loss, reason = "small")]
+            let scale = (case.dim as f32).sqrt().recip();
+            let params = AttendParams {
+                dtype,
+                heads: case.heads,
+                key_heads: 1,
+                key: case.dim,
+                value: case.dim,
+                scale,
+            };
+            let window = get("window")?;
+            let windows = (0..case.sequences)
+                .map(|s| self.cache(case, window.bytes(), (s * case.held(), case.held())))
+                .collect::<Result<_>>()?;
+            let entries = if case.entries == 0 {
+                Vec::new()
+            } else {
+                let entries = get("entries")?;
+                (0..case.sequences)
+                    .map(|s| self.cache(case, entries.bytes(), (s * case.entries, case.entries)))
+                    .collect::<Result<_>>()?
+            };
+            // Each set's rows of `name`, `width` values of `dtype` a row; none if `width` is 0, a word a row standing in.
+            let set = |name: &str, width: usize, dtype: DType| -> Result<Vec<Buffer>> {
+                let all = (width > 0).then(|| get(name)).transpose()?;
+                let size = case.rows * width * dtype.size_bytes();
+                (0..BATCHES)
+                    .map(|b| match &all {
+                        Some(all) => {
+                            let bytes = &all.bytes()[b * size..][..size];
+                            self.device.upload(dtype, &[case.rows, width], bytes)
+                        }
+                        None => {
+                            self.device
+                                .upload(DType::U32, &[case.rows, 1], &vec![0; case.rows * 4])
+                        }
+                    })
+                    .collect()
+            };
+            let width = case.heads * case.dim;
+            let queries = set("queries", width, dtype)?;
+            let window_picks = set("window_picks", case.window, DType::U32)?;
+            let topk = if case.entries == 0 { 0 } else { case.topk };
+            let entry_picks = set("entry_picks", topk, DType::U32)?;
+            let sets = (queries.into_iter().zip(window_picks).zip(entry_picks))
+                .map(|((q, w), e)| [q, w, e])
+                .collect();
+            let sink = get("sink")?;
+            Ok(ReadReady {
+                case: case.clone(),
+                params,
+                windows,
+                entries,
+                sets,
+                sink: self
+                    .device
+                    .upload(DType::F32, &[case.heads], sink.bytes())?,
+                queue: self.device.queue()?,
+                out: None,
+            })
+        }
+    }
+
+    /// Each sequence's rows of the call and its keys and values in `caches`, its first at `first`.
+    fn keyed<'a>(
+        case: &read::Case,
+        caches: &'a [Cache],
+        first: usize,
+    ) -> Vec<KeyedRows<'a, Backend>> {
+        let rows = |cache: &'a Cache| -> Vec<CacheRows<'a, Backend>> {
+            (cache.iter())
+                .map(|(buffer, rows)| CacheRows {
+                    buffer,
+                    start: 0,
+                    rows: *rows,
+                })
+                .collect()
+        };
+        (caches.iter())
+            .map(|cache| KeyedRows {
+                start: case.start(),
+                rows: case.own_rows(),
+                first,
+                keys: rows(cache),
+                values: rows(cache),
+            })
+            .collect()
+    }
+
+    /// How a case's reads weigh.
+    const fn weighting(weigh: read::Weigh) -> Weighting {
+        match weigh {
+            read::Weigh::Wide => Weighting::Wide,
+            read::Weigh::Blocks => Weighting::Blocks {
+                slots: read::BLOCK,
+                rounded: DType::BF16,
+            },
+        }
+    }
+
+    impl Engine for RheonRead {
+        fn hello(&self) -> Hello {
+            hello(self.name, "Metal")
+        }
+
+        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared, NotRun> {
+            let (said, folder): (read::Case, _) = case_of(case, read::KIND)?;
+            if self.form == Some(ReadForm::Tree) && said.weighting == read::Weigh::Blocks {
+                return Err(NotRun {
+                    why: "weights in blocks, as a tree".into(),
+                });
+            }
+            let ready = self
+                .load(&said, &folder)
+                .map_err(|e| NotRun { why: e.to_string() })?;
+            // What the read allocates beside the output: a cut cache joined, once for its keys and values; scores made once.
+            let grown = said.layout == read::Layout::Grown;
+            let joined = |rows: usize| {
+                if grown && rows > read::SEGMENT {
+                    rows
+                } else {
+                    0
+                }
+            };
+            let mut scratch = said.sequences
+                * (joined(said.held()) + joined(said.entries))
+                * said.dim
+                * said.activations.dtype().size_bytes();
+            // Scores once, asked for or chosen.
+            let combining = Combining {
+                steps: Vec::new(),
+                sink: None,
+                weighting: weighting(said.weighting),
+            };
+            let sources = if said.entries > 0 { 2 } else { 1 };
+            let rows = [said.own_rows(), said.rows];
+            let form = match self.form {
+                Some(form) => form,
+                None => ReadForm::chosen(
+                    &self.device.backend,
+                    &ready.params,
+                    &combining,
+                    sources,
+                    rows,
+                )
+                .map_err(|e| NotRun { why: e.to_string() })?,
+            };
+            let once = matches!(form, ReadForm::ScoresOnce { .. });
+            if once {
+                let room = said.window + if said.entries > 0 { said.topk } else { 0 };
+                scratch += said.rows * said.heads * (room + room.div_ceil(read::BLOCK) + 2) * 4;
+            }
+            self.ready = Some(ready);
+            Ok(Prepared {
+                what: json!({
+                    "form": format!("{:?}", self.form),
+                    "scratch_bytes": scratch,
+                    "runs": self.device.flags(),
+                    "language": "Rust",
+                }),
+            })
+        }
+
+        fn clear(&mut self) {
+            if let Some(ready) = &mut self.ready {
+                ready.out = None;
+            }
+        }
+
+        fn sample(&mut self, id: usize, times: &mut Times) -> Result<()> {
+            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let case = &ready.case;
+            let p = &ready.params;
+            let desc = TensorDesc::new(p.dtype, [case.rows, case.heads * case.dim]);
+            let mut out = self.device.backend.alloc_unset(&desc).map_err(told)?;
+            let [queries, window_picks, entry_picks] = &ready.sets[id % BATCHES];
+            let window = keyed(case, &ready.windows, case.first());
+            let entries = keyed(case, &ready.entries, 0);
+            let mut sources = vec![PickedSource {
+                sequences: &window,
+                picks: (window_picks, case.window),
+            }];
+            if case.entries > 0 {
+                sources.push(PickedSource {
+                    sequences: &entries,
+                    picks: (entry_picks, case.topk),
+                });
+            }
+            let combining = Combining {
+                steps: Vec::new(),
+                sink: Some(&ready.sink),
+                weighting: weighting(case.weighting),
+            };
+            let backend = &self.device.backend;
+            self.device.run(&ready.queue, times, |batch| {
+                attend_picked_in(
+                    backend, batch, self.form, p, &combining, queries, &sources, &mut out,
+                )
+            })?;
+            if let Some(ready) = &mut self.ready {
+                ready.out = Some((id, out));
+            }
+            Ok(())
+        }
+
+        fn output(&mut self, id: usize, to: &Path) -> Result<()> {
+            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let Some((_, out)) = ready.out.as_ref().filter(|out| out.0 == id) else {
+                return Err(Error::new(format!("sample {id} wasn't the last")));
+            };
+            let case = &ready.case;
+            let shape = vec![case.rows, case.heads * case.dim];
+            output(
+                to,
+                &[("y", case.activations.dtype(), shape, out.to_bytes())],
+            )
+        }
     }
 
     pub struct RheonScan {
