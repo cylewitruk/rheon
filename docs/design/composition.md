@@ -3,8 +3,8 @@
 ## Capabilities and composition
 
 A capability is a crate exporting types that plug into a slot of an engine. The plain engine,
-`rheon_sched_single::Engine<B, A, P, Q, O>`, has five: backend `B`, model `A`, plan passes `P` (parallelism, and the
-links and expert stores it uses), queue `Q` and observer `O`. Each capability states its structural requirements as
+`rheon_sched_single::Engine<B, A, P, Q, O, C>`, has six: backend `B`, model `A`, plan passes `P` (parallelism, and the
+links and expert stores it uses), queue `Q`, observer `O` and where it chooses tokens `C` (`OnHost` or `OnDevice`). Each capability states its structural requirements as
 trait bounds on the others, so a combination that can't work doesn't compile. What depends on the actual model, hardware
 or configuration is checked when the engine is made, and numerical promises are proven by fixtures, not by types.
 
@@ -80,7 +80,9 @@ collect a backend (`with_backend`), a family and its folder (`with_model::<F>`),
 `serving`, over the link a connector makes); `build` (or `serve_experts`) does the work, in order. A family (`rheon::family`) is
 what turns a folder into a model: `Family` apart from any backend, `LoadDense` or `LoadRouted` for each backend it loads on, and
 `HasText` or `HasTokenizer` for what its text files hold. Engines are still made directly too (`rheon_sched_single::Engine::new`); `rheon::ready::{routing, serving}`
-put a rank together for any architecture, backend, store and link, and the builder over them.
+put a rank together for any architecture, backend, store and link, and the builder over them. The `rheon` program
+(`crates/rheon-cli`) detects a folder's family, runs or serves it through the builder, and migrates or verifies its experts, in place
+of a program for each family.
 
 What it keeps:
 

@@ -449,7 +449,7 @@ engine alone or as the routing rank of two hosts, with the serving rank running 
 CLI 0.171.0 over Responses, and Pi 0.73.1 and mini-swe-agent 2.4.6 (through LiteLLM 1.112.3) over Chat Completions, each fixed a
 bug with a tool call, read its result and gave a final reply, on Qwen4 alone and on two hosts, every request answered 200, prompts
 reused across turns. Codex sends function tools only with web search and subagents off; Pi's `minimal` and `medium` efforts,
-which Qwen4 doesn't have, are marked unsupported ([the configurations](../../examples/serve/harnesses.md)). Their requests,
+which Qwen4 doesn't have, are marked unsupported ([the configurations](../../crates/rheon-serve/harnesses.md)). Their requests,
 captured with an empty home folder, are fixtures each read and answered: each harness's first request, and Codex's and Pi's
 first tool result. Two hosts: health is `starting` until the serving rank answers, and requests wait; Ctrl-C lets running
 requests end, then closes the link, and the serving rank returns; with the serving rank killed mid-reply, the reply answers 500,

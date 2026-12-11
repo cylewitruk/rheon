@@ -1,6 +1,6 @@
 [package]
 name = "qwen4"
-description = "Runs Qwen4 with experts with rheon's ready-made engine, alone or on two hosts: token ids in, token ids and times out."
+description = "Quantizes a Qwen4 checkpoint's routed experts to MLX's affine format (`qwen4-quantize`), until a migration writes them."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,9 +10,6 @@ publish = false
 [dependencies]
 rheon = { path = "../../crates/rheon", features = ["qwen4", "quant-mlx", "safetensors", "experts"] }
 serde_json.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-rheon = { path = "../../crates/rheon", features = ["ready-qwen4", "chat"] }
 
 [lints]
 workspace = true
