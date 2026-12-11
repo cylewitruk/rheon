@@ -12,7 +12,7 @@ use rheon_layers_attn::{
     AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickedSource, RotateParams,
     Span, UNPICKED, Unrotate, Weighting, reciprocal_root,
 };
-use rheon_layers_base::{NormParams, Product, SlotVisit, Term, load::u32s};
+use rheon_layers_base::{GroupedLinear, NormParams, Product, SlotVisit, Term, load::u32s};
 use rheon_mixers::{KeysCx, Mixer, MixerLayer, MixerSlots, Or, Passed, UsedStates};
 use rheon_states::{
     Either, Held, Place, Pooled, PooledParams, Recurrent, RecurrentParams, RowTensor, Rows,
@@ -189,10 +189,13 @@ pub struct SparseWeights<M, B: Backend> {
 }
 
 /// The backend's operations that a layer of [`Sparse`] takes.
-pub trait SparseOps<Q: QuantFormat>: WriteOps<Q> + IndexOps<Q> + AttendPicked + Unrotate {}
+pub trait SparseOps<Q: QuantFormat>:
+    WriteOps<Q> + IndexOps<Q> + AttendPicked + Unrotate + GroupedLinear<Q>
+{
+}
 
 impl<B, Q: QuantFormat> SparseOps<Q> for B where
-    B: WriteOps<Q> + IndexOps<Q> + AttendPicked + Unrotate
+    B: WriteOps<Q> + IndexOps<Q> + AttendPicked + Unrotate + GroupedLinear<Q>
 {
 }
 

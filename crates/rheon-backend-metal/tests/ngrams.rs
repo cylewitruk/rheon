@@ -5,7 +5,7 @@
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{DType, TensorDesc, TensorView};
 use rheon_layers_base::KeptTensor;
-use rheon_layers_embed::{GateParams, NGramHash, NGramIds, StreamGate};
+use rheon_layers_embed::{GateParams, KeyedGate, KeyedParams, NGramHash, NGramIds, StreamGate};
 use rheon_layers_ssm::{ShortConv, ShortConvParams};
 
 use both::{Read, metal, output, upload, values};
@@ -87,14 +87,16 @@ fn u32s<B: Read>(backend: &B, values: &[u32]) -> B::Buffer {
         .unwrap()
 }
 
-/// Each part's kept tensor: 3 slots of `width` values; its next one; then the call.
+/// Each part's kept tensor: 3 slots of `width` values; its next one; then the call, its tokens mapped by `map` if given.
 fn ids<B: Read + NGramIds>(
     backend: &B,
     hash: &NGramHash,
     tokens: &[u32],
-) -> (Vec<u8>, Vec<Vec<u8>>) {
+    map: Option<&[u32]>,
+) -> rheon_core::Result<(Vec<u8>, Vec<Vec<u8>>)> {
     let context = hash.n - 1;
     let tokens_buffer = u32s(backend, tokens);
+    let map = map.map(|map| u32s(backend, map));
     let kept: Vec<B::Buffer> = PARTS
         .iter()
         .enumerate()
@@ -136,11 +138,17 @@ fn ids<B: Read + NGramIds>(
                     every_row: p.every_row,
                 })
                 .collect();
-            backend.ngram_ids(batch, hash, &tokens_buffer, &mut sequences, None, out)
+            backend.ngram_ids(
+                batch,
+                hash,
+                &tokens_buffer,
+                &mut sequences,
+                map.as_ref(),
+                out,
+            )
         },
-    )
-    .unwrap();
-    (out, next.iter().map(B::read).collect())
+    )?;
+    Ok((out, next.iter().map(B::read).collect()))
 }
 
 #[test]
@@ -152,12 +160,177 @@ fn ngram_ids_are_the_cpus() {
     let tokens: Vec<u32> = (0..u32::try_from(rows).unwrap())
         .map(|t| if t % 4 == 2 { 7 } else { 1000 + t * 7919 })
         .collect();
-    let (got, got_next) = ids(&metal, &hash, &tokens);
-    let (want, want_next) = ids(&cpu, &hash, &tokens);
+    let (got, got_next) = ids(&metal, &hash, &tokens, None).unwrap();
+    let (want, want_next) = ids(&cpu, &hash, &tokens, None).unwrap();
     same("ids", &got, &want, DType::U32);
     for (i, (got, want)) in got_next.iter().zip(&want_next).enumerate() {
         same(&format!("kept tokens of part {i}"), got, want, DType::U32);
     }
+}
+
+/// A map of 64 ids in which tokens 3 and 10 are one id, and token 12 is 5.
+fn map() -> Vec<u32> {
+    (0..64)
+        .map(|t| match t {
+            3 | 10 => 33,
+            12 => 5,
+            t => (t * 7) % 23 + 30,
+        })
+        .collect()
+}
+
+#[test]
+fn ngram_ids_that_fill_apart_from_their_stop_or_map_their_tokens_are_the_cpus() {
+    let (cpu, metal) = (Cpu::new(), metal());
+    let rows: usize = PARTS.iter().map(|p| p.rows).sum();
+    // Tokens 3 and 10, which map alike; 12, which maps to the stop; and 5, the stop itself.
+    let tokens: Vec<u32> = (0..rows).map(|t| [3, 10, 12, 5, 40, 61][t % 6]).collect();
+    let map = map();
+    for (fill, stop) in [(2, None), (2, Some(5)), (5, Some(5)), (2, Some(40))] {
+        for map in [None, Some(&map[..])] {
+            let hash = NGramHash {
+                fill,
+                stop,
+                ..hash()
+            };
+            let name = format!("fill {fill}, stop {stop:?}, mapped {}", map.is_some());
+            let (got, got_next) = ids(&metal, &hash, &tokens, map).unwrap();
+            let (want, want_next) = ids(&cpu, &hash, &tokens, map).unwrap();
+            same(&name, &got, &want, DType::U32);
+            for (i, (got, want)) in got_next.iter().zip(&want_next).enumerate() {
+                same(
+                    &format!("{name}: kept tokens of part {i}"),
+                    got,
+                    want,
+                    DType::U32,
+                );
+            }
+        }
+    }
+}
+
+/// Two tokens that map to one id hash alike, and are kept alike.
+#[test]
+fn tokens_that_map_alike_hash_alike() {
+    let rows: usize = PARTS.iter().map(|p| p.rows).sum();
+    let tokens: Vec<u32> = (0..rows).map(|t| [3, 12, 40, 61][t % 4]).collect();
+    let other: Vec<u32> = tokens
+        .iter()
+        .map(|&t| if t == 3 { 10 } else { t })
+        .collect();
+    let map = map();
+    let hash = NGramHash {
+        fill: 2,
+        stop: Some(5),
+        ..hash()
+    };
+    let metal = metal();
+    let got = ids(&metal, &hash, &tokens, Some(&map)).unwrap();
+    assert_eq!(got, ids(&metal, &hash, &other, Some(&map)).unwrap());
+    let unmapped = |tokens| ids(&metal, &hash, tokens, None).unwrap();
+    assert_ne!(unmapped(&tokens), unmapped(&other));
+}
+
+#[test]
+fn a_token_past_the_map_fails_its_batch() {
+    let rows: usize = PARTS.iter().map(|p| p.rows).sum();
+    let tokens: Vec<u32> = (0..u32::try_from(rows).unwrap())
+        .map(|t| if t == 4 { 64 } else { t })
+        .collect();
+    let map = map();
+    let hash = NGramHash {
+        fill: 2,
+        stop: None,
+        ..hash()
+    };
+    assert!(ids(&metal(), &hash, &tokens, Some(&map)).is_err());
+    assert!(ids(&Cpu::new(), &hash, &tokens, Some(&map)).is_err());
+}
+
+/// Each stream of `rows` rows plus a value, gated by its key: streams and keys from `values` unless given.
+fn keyed<B: Read + KeyedGate>(
+    backend: &B,
+    p: &KeyedParams,
+    rows: usize,
+    given: Option<[&[f32]; 3]>,
+) -> Vec<u8> {
+    let width = p.streams * p.width;
+    let made = [
+        values(p.streams * p.width, 4, 0.5),
+        values(rows * (width + p.width), 5, 1.5),
+        values(rows * width, 6, 2.0),
+    ];
+    let [weights, keyed, streams] = given.unwrap_or([&made[0], &made[1], &made[2]]);
+    let weights = upload(backend, DType::F32, &[p.streams, p.width], weights);
+    let keyed = upload(backend, p.dtype, &[rows, width + p.width], keyed);
+    let streams = upload(backend, p.dtype, &[rows, width], streams);
+    output(
+        backend,
+        &TensorDesc::new(p.dtype, [rows, width]),
+        |batch, out| backend.keyed_gate(batch, p, &weights, &keyed, &streams, out),
+    )
+    .unwrap()
+}
+
+#[test]
+fn keyed_gates_agree_with_the_cpus() {
+    let (cpu, metal) = (Cpu::new(), metal());
+    for dtype in TYPES {
+        for (streams, width) in [(4, 5120), (4, 2048), (3, 37), (1, 64)] {
+            for rows in [1, 6] {
+                let p = KeyedParams {
+                    dtype,
+                    streams,
+                    width,
+                    eps: 1e-20,
+                    floor: 1e-6,
+                };
+                let name = format!("{dtype:?}, {streams} streams of {width}, {rows} rows");
+                let [got, want] = [keyed(&metal, &p, rows, None), keyed(&cpu, &p, rows, None)]
+                    .map(|b| floats(dtype, &b));
+                let part = if dtype == DType::F32 {
+                    1e-5
+                } else {
+                    1.0 / 128.0
+                };
+                near(&name, &got, &want, part);
+            }
+        }
+    }
+}
+
+/// A case's name, stream, key and weights.
+type Case = (&'static str, [f32; 4], [f32; 4], [f32; 4]);
+
+/// A zero stream, a zero key, and sums of `+0` and of `-0`, whose gates are `sigmoid(±sqrt(floor))`.
+#[test]
+fn a_keyed_gate_keeps_the_sign_of_a_zero() {
+    let (cpu, metal) = (Cpu::new(), metal());
+    let p = KeyedParams {
+        dtype: DType::F32,
+        streams: 1,
+        width: 4,
+        eps: 1e-20,
+        floor: 1e-6,
+    };
+    let value = [1.0, 2.0, -3.0, 4.0];
+    let key = [0.5, 1.0, 0.25, 2.0];
+    let cases: [Case; 4] = [
+        ("a zero stream, +0", [0.0; 4], key, [1.0; 4]),
+        ("a zero stream, -0", [0.0; 4], key, [-1.0; 4]),
+        ("a zero key", [0.5, -1.0, 2.0, 1.0], [0.0; 4], [1.0; 4]),
+        ("a stream of -0", [-0.0; 4], key, [1.0; 4]),
+    ];
+    for (name, stream, key, weights) in cases {
+        let keyed: Vec<f32> = key.iter().chain(&value).copied().collect();
+        let given = [&weights[..], &keyed[..], &stream[..]];
+        let [got, want] = [keyed_of(&metal, &p, given), keyed_of(&cpu, &p, given)];
+        near(name, &got, &want, 1e-6);
+    }
+}
+
+fn keyed_of<B: Read + KeyedGate>(backend: &B, p: &KeyedParams, given: [&[f32]; 3]) -> Vec<f32> {
+    floats(p.dtype, &keyed(backend, p, 1, Some(given)))
 }
 
 #[expect(clippy::cast_precision_loss, reason = "small sizes")]

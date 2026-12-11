@@ -125,13 +125,19 @@ template <typename T>
   }
 }
 
-// A row's norm in `f32`, without weights: the sums of both kernels above, at their widths.
+// Whether `rms_flat` writes a row as it is, and its inverse RMS apart.
+constant bool flat_raw_c [[function_constant(374)]];
+constant bool flat_raw = is_function_constant_defined(flat_raw_c) && flat_raw_c;
+
+// A row's norm in `f32`, without weights: the sums of both kernels above, at their widths. If `flat_raw`, the row in `f32` as it is,
+// and its inverse RMS in `inverses`.
 template <typename T>
 [[kernel]] void rms_flat(
     const device T* x [[buffer(0)]],
     device float* out [[buffer(1)]],
     const constant float& eps [[buffer(2)]],
     const constant uint& width [[buffer(3)]],
+    device float* inverses [[buffer(4), function_constant(flat_raw)]],
     uint gid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint lsize [[threads_per_threadgroup]],
@@ -151,9 +157,12 @@ template <typename T>
     }
   }
   finish_rms(acc, sums, inverse, eps, width, simd_lane_id, simd_group_id);
+  if (flat_raw && lid == 0) {
+    inverses[gid] = inverse[0];
+  }
   for (uint r = lid * N_READS; r < width; r += lsize * N_READS) {
     for (uint i = r; i < min(r + N_READS, width); i++) {
-      out[i] = static_cast<float>(x[i]) * inverse[0];
+      out[i] = flat_raw ? static_cast<float>(x[i]) : static_cast<float>(x[i]) * inverse[0];
     }
   }
 }

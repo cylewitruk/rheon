@@ -28,7 +28,7 @@ use rheon_layers_residual::{
 use rheon_mixers::Or;
 
 use crate::{
-    Candidates, Config, HashSettings, IndexParams, IndexWeights, NGrams, NGramsParams,
+    Candidates, Config, Groups, HashSettings, IndexParams, IndexWeights, NGrams, NGramsParams,
     NGramsWeights, OutputParams, OutputWeights, SourceWeights, Sparse, SparseOps, SparseParams,
     SparseWeights, WindowWeights, WriteParams, hash,
 };
@@ -482,7 +482,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
                 })
                 .transpose()?,
             output: OutputWeights {
-                wo_a,
+                wo_a: Groups::new(wo_a),
                 wo_b: l.product(&name("wo_b"), [c.hidden, groups * c.o_lora], false)?,
             },
         };

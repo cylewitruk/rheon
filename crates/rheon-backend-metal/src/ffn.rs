@@ -6,7 +6,8 @@ use rheon_core::{
 };
 use rheon_layers_base::{AddAt, Linear, NoTerm, Term, TermUse};
 use rheon_layers_ffn::{
-    FeedForward, SwigluActivation, SwigluParams, SwigluTerms, SwigluWeights, check_weights,
+    FeedForward, SwigluActivation, SwigluParams, SwigluRounding, SwigluTerms, SwigluWeights,
+    check_weights,
 };
 
 use crate::{
@@ -18,7 +19,12 @@ use crate::{
     memory::View,
 };
 
-/// Records the activation of `values` values.
+/// The kernel's constants: whether the activation rounds once, and whether rows' weights multiply it.
+const SWIGLU_ONCE: usize = 372;
+const SWIGLU_WEIGHTED: usize = 373;
+
+/// Records the activation of `values` values, rounded as `params` say. Each row's weight, if `weights` gives one for each row of
+/// `params.intermediate` values, multiplies it before its last rounding.
 ///
 /// # Safety
 ///
@@ -29,19 +35,41 @@ pub unsafe fn activation(
     params: &SwigluParams,
     values: usize,
     [gate, up, out]: [View; 3],
+    weights: Option<&[f32]>,
 ) -> Result<()> {
     let scalar = Scalar::new(params.dtype)?;
+    let rounding = params.arithmetic.rounding;
+    if let Some(weights) = weights {
+        let rows = values.checked_div(params.intermediate).unwrap_or(0);
+        if weights.len() != rows {
+            return Err(Error::Shape(format!(
+                "{} weights for {rows} rows of an activation",
+                weights.len()
+            )));
+        }
+    }
+    let constants = [
+        (SWIGLU_ONCE, rounding == SwigluRounding::Once),
+        (SWIGLU_WEIGHTED, weights.is_some()),
+    ];
     let launch = Launch {
-        kernel: Kernel::new(Family::Ffn, "swiglu", &[scalar.to_string()]),
+        kernel: Kernel::new(Family::Ffn, "swiglu", &[scalar.to_string()])
+            .with_constants(&constants),
         grid: Grid::Threads([values, 1, 1]),
         group: [values.min(32), 1, 1],
     };
     let limit = params.clamp.unwrap_or(f32::INFINITY);
-    let arguments = Arguments::default()
+    let mut arguments = Arguments::default()
         .buffer(0, gate, Use::Read)
         .buffer(1, up, Use::Read)
         .buffer(2, out, Use::Write)
         .constant(3, limit.to_ne_bytes());
+    if let Some(weights) = weights {
+        let bytes: Vec<u8> = weights.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        arguments = arguments
+            .table(backend, 4, bytes)?
+            .constant(5, base::constant(params.intermediate)?.to_ne_bytes());
+    }
     // SAFETY: the kernel uses one value of each buffer per thread.
     unsafe { base::launch(backend, batch, &launch, arguments) }
 }
@@ -55,7 +83,6 @@ impl SwigluActivation for Backend {
         up: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        params.arithmetic.check_default()?;
         let len = gate.byte_len();
         let rows = TensorDesc::count_rows(params.dtype, params.intermediate, len)?;
         let inner = params.inner(rows);
@@ -69,6 +96,7 @@ impl SwigluActivation for Backend {
                 params,
                 inner.numel(),
                 [view(gate), view(up), view(out)],
+                None,
             )
         }
     }
@@ -90,7 +118,6 @@ where
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        params.arithmetic.check_default()?;
         check_weights::<Self, Q>(self, params, weights)?;
         grouped::<Q, T>(self, batch, (params, weights, arithmetic), terms, x, out)
     }
@@ -104,7 +131,6 @@ where
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        params.arithmetic.check_default()?;
         let none = SwigluWeights::default();
         grouped::<Q, NoTerm>(self, batch, (params, weights, arithmetic), &none, x, out)
     }
@@ -205,7 +231,7 @@ where
         )?;
         let views = [view(&gate), view(&up), view(&act)];
         // SAFETY: all three hold the values of `inner`.
-        unsafe { activation(backend, batch, params, inner.numel(), views) }?;
+        unsafe { activation(backend, batch, params, inner.numel(), views, None) }?;
         let down = (&weights.down, arithmetic.down, size(width, hidden, hidden));
         product(batch, down, terms.down, &act, out)
     })
