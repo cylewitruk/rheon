@@ -247,69 +247,83 @@ fn pooled_keys_are_the_cpus() {
     }
 }
 
-/// `blocks` blocks of `values` and `gates` pooled by `params`, with `offset`.
+/// `blocks` blocks of `values` and `gates` pooled by `params`, with `offset` if given, by `record`.
 fn gated<B: Read + PoolGated>(
     backend: &B,
     params: &PoolParams,
     blocks: usize,
-    [values, gates, offset]: [&[f32]; 3],
+    [values, gates]: [&[f32]; 2],
+    offset: Option<&[f32]>,
+    record: impl FnOnce(
+        &mut B::Batch,
+        [&B::Buffer; 2],
+        Option<&B::Buffer>,
+        &mut B::Buffer,
+    ) -> rheon_core::Result<()>,
 ) -> rheon_core::Result<Vec<u8>> {
     let rows = blocks * params.block;
     let (v, g) = (
         upload(backend, params.inputs, &[rows, params.width], values),
         upload(backend, params.inputs, &[rows, params.width], gates),
     );
-    let o = upload(backend, DType::F32, &[params.block, params.width], offset);
+    let o = offset.map(|o| upload(backend, DType::F32, &[params.block, params.width], o));
     let out = TensorDesc::new(params.dtype, [blocks, params.width]);
     output(backend, &out, |batch, out| {
-        backend.pool_gated(batch, params, &v, &g, Some(&o), out)
+        record(batch, [&v, &g], o.as_ref(), out)
     })
 }
 
-/// GLM-5's pooling, values and gates of `T` with offsets, from `-0`: near the CPU's, and a channel of `-0` values `-0` on both. Other
-/// forms are refused until Metal computes them.
+/// Every pooling: values and gates of `T` or `f32`, with offsets or none, from `-0` or `+0`, blocks of two rows and four: near the
+/// CPU's, and a channel of `-0` values the zero its sum starts from on both.
 #[test]
 fn gated_pools_are_near_the_cpus() {
     let (cpu, metal) = (Cpu::new(), metal());
-    let (width, block, blocks) = (12, 4, 5);
-    let mut v = values(blocks * block * width, 1, 2.0);
-    for row in 0..blocks * block {
-        v[row * width] = -0.0;
-    }
-    let (g, o) = (values(v.len(), 2, 4.0), values(block * width, 3, 1.0));
-    for dtype in TYPES {
+    let width = 12;
+    for (dtype, inputs, block, offset, from) in TYPES
+        .into_iter()
+        .flat_map(|t| [(t, t), (t, DType::F32)])
+        .flat_map(|(t, i)| [2, 4].map(|b| (t, i, b)))
+        .flat_map(|(t, i, b)| [true, false].map(|o| (t, i, b, o)))
+        .flat_map(|(t, i, b, o)| [SumFrom::Negative, SumFrom::Positive].map(|f| (t, i, b, o, f)))
+    {
+        let blocks = 5;
+        let mut v = values(blocks * block * width, 1, 2.0);
+        for row in 0..blocks * block {
+            v[row * width] = -0.0;
+        }
+        let (g, o) = (values(v.len(), 2, 4.0), values(block * width, 3, 1.0));
         let params = PoolParams {
             dtype,
-            inputs: dtype,
+            inputs,
             width,
             block,
-            from: SumFrom::Negative,
+            from,
         };
-        let name = format!("{dtype:?}");
-        let got = gated(&metal, &params, blocks, [&v, &g, &o]).unwrap();
-        let want = gated(&cpu, &params, blocks, [&v, &g, &o]).unwrap();
+        let offset = offset.then_some(&o[..]);
+        let name = format!("{params:?} {}", offset.is_some());
+        let want = gated(
+            &cpu,
+            &params,
+            blocks,
+            [&v, &g],
+            offset,
+            |batch, [v, g], o, out| cpu.pool_gated(batch, &params, v, g, o, out),
+        )
+        .unwrap();
+        let got = gated(
+            &metal,
+            &params,
+            blocks,
+            [&v, &g],
+            offset,
+            |batch, [v, g], o, out| metal.pool_gated(batch, &params, v, g, o, out),
+        )
+        .unwrap();
         let (got, want) = (floats(dtype, &got), floats(dtype, &want));
         near(&name, &got, &want, 1e-2);
         for (got, want) in got.iter().zip(&want).step_by(width) {
-            assert_eq!(
-                [got.to_bits(), want.to_bits()],
-                [(-0.0_f32).to_bits(); 2],
-                "{name}"
-            );
-        }
-        for other in [
-            PoolParams {
-                inputs: DType::F32,
-                dtype: DType::BF16,
-                ..params
-            },
-            PoolParams {
-                from: SumFrom::Positive,
-                ..params
-            },
-        ] {
-            let got = gated(&metal, &other, blocks, [&v, &g, &o]);
-            assert_matches!(got, Err(Error::Unsupported(_)), "{other:?}");
+            let zero = from.zero().to_bits();
+            assert_eq!([got.to_bits(), want.to_bits()], [zero; 2], "{name}");
         }
     }
 }

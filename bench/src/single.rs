@@ -66,14 +66,16 @@ fn output(to: &Path, tensors: &[(&str, rheon_core::DType, Vec<usize>, Vec<u8>)])
 }
 
 #[cfg(target_os = "macos")]
-pub use metal::{Flags, Grouping, RheonFp, RheonMix, RheonRead, RheonScan};
+pub use metal::{Flags, Grouping, IndexArm, RheonFp, RheonIndex, RheonMix, RheonRead, RheonScan};
 
 #[cfg(target_os = "macos")]
 mod metal {
     use std::path::Path;
 
+    use rheon_arch_deepseek4::{CandidateParams, Picked, candidates};
     use rheon_backend_metal::{
-        Backend, Buffer, Form, Matrix, Queue, ReadForm, attend_picked_in, product_in,
+        Backend, Buffer, Form, Matrix, PickForm, Queue, ReadForm, attend_picked_in, pick_best_in,
+        product_in,
     };
     use rheon_bench::{
         Engine, Error, Result, Times,
@@ -84,12 +86,14 @@ mod metal {
         HostMatrix as _, Queue as _, TensorDesc, TensorView, WeightArithmetic, ir::Mix,
     };
     use rheon_layers_attn::{
-        AttendParams, Combining, KeyedRows, PickedSource, PooledIndex, Span, Weighting,
+        AttendParams, Combining, IndexScores as _, KeyedRows, PickParams, PickedSource,
+        PoolGated as _, PoolParams, PooledIndex, ScoreParams, ScoredRows, Span, SumFrom, Weighting,
     };
     use rheon_layers_base::{CopyRows as _, GroupedLinear, Linear};
     use rheon_layers_residual::{GatedParams, GatedStreams, GatedWeights, Residual, Streams as _};
     use rheon_mixers::{IndexedRows, pick_places};
     use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors};
+    use rheon_states::Place;
     use serde_json::json;
 
     use super::{case_of, hello, output};
@@ -98,7 +102,7 @@ mod metal {
         files::told,
         fp, mix,
         parts::{BATCHES, launch_times, open},
-        read, scan,
+        read, scan, weighted,
     };
 
     /// How an engine on Metal runs: whether it notes what the GPU ran, each launch apart, and keeps the GPU awake.
@@ -869,6 +873,426 @@ mod metal {
                 to,
                 &[("y", case.activations.dtype(), shape, out.to_bytes())],
             )
+        }
+    }
+
+    /// The form an index engine runs its piece in: as chosen, or one asked for.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum IndexArm {
+        Chosen,
+        Pick(PickForm),
+    }
+
+    /// The pieces of an index of weighted heads on Metal, each alone.
+    pub struct RheonIndex {
+        name: &'static str,
+        arm: IndexArm,
+        device: Device,
+        ready: Option<IndexReady>,
+    }
+
+    struct IndexReady {
+        case: weighted::Case,
+        /// Each set's inputs: queries and weights; scores and the mask; held and step values and gates.
+        sets: Vec<Vec<Buffer>>,
+        /// Each sequence's keys, in segments.
+        keys: Vec<Cache>,
+        /// Each set's scores for candidates, with each row's count.
+        picked: Vec<Picked<Backend>>,
+        counts: Buffer,
+        queue: Queue,
+        out: Option<(usize, Buffer)>,
+    }
+
+    impl RheonIndex {
+        /// The engine `name`, which runs in `arm`, and as `flags` say.
+        pub fn new(name: &'static str, arm: IndexArm, flags: Flags) -> Result<Self> {
+            Ok(Self {
+                name,
+                arm,
+                device: Device::new(Backend::new().map_err(told)?, flags)?,
+                ready: None,
+            })
+        }
+
+        fn load(&self, case: &weighted::Case, folder: &Path) -> Result<IndexReady> {
+            let file = open(&folder.join("index.safetensors"))?;
+            let get = |name: &str| {
+                file.get(name)
+                    .ok_or_else(|| Error::new(format!("no {name}")))
+            };
+            let dtype = case.activations.dtype();
+            // Set `b` of `name`, `rows` rows of `width` values of `dtype` a set.
+            let set =
+                |name: &str, b: usize, rows: usize, width: usize, dtype: DType| -> Result<Buffer> {
+                    let size = rows * width * dtype.size_bytes();
+                    self.device.upload(
+                        dtype,
+                        &[rows, width],
+                        &get(name)?.bytes()[b * size..][..size],
+                    )
+                };
+            let (rows, mut keys) = (case.rows, Vec::new());
+            let sets = (0..BATCHES)
+                .map(|b| match case.piece {
+                    weighted::Piece::Scores => Ok(vec![
+                        set("queries", b, rows, case.heads * case.dim, dtype)?,
+                        set("weights", b, rows, case.heads, dtype)?,
+                    ]),
+                    weighted::Piece::Pick => {
+                        let mut inputs = vec![set("scores", b, rows, case.entries, DType::F32)?];
+                        if case.eligible.is_some() {
+                            inputs.push(set("mask", b, rows, case.entries, DType::U8)?);
+                        }
+                        Ok(inputs)
+                    }
+                    weighted::Piece::Candidates => Ok(Vec::new()),
+                    weighted::Piece::Pool => {
+                        let all = case.sequences * case.pooled_rows();
+                        let values = set("values", b, all, case.width, DType::F32)?;
+                        let gates = set("gates", b, all, case.width, DType::F32)?;
+                        Ok(vec![values, gates])
+                    }
+                })
+                .collect::<Result<_>>()?;
+            if case.piece == weighted::Piece::Scores {
+                let row = case.dim * dtype.size_bytes();
+                let all = get("keys")?;
+                for s in 0..case.sequences {
+                    let own = &all.bytes()[s * case.entries * row..][..case.entries * row];
+                    let segment = match case.layout {
+                        weighted::Layout::Contiguous => case.entries.max(1),
+                        weighted::Layout::Grown => weighted::SEGMENT,
+                    };
+                    let cache = (own.chunks(segment * row))
+                        .map(|part| {
+                            let n = part.len() / row;
+                            Ok((self.device.upload(dtype, &[n, case.dim], part)?, n))
+                        })
+                        .collect::<Result<_>>()?;
+                    keys.push(cache);
+                }
+            }
+            let seen: Vec<u8> = match case.piece {
+                weighted::Piece::Pick => vec![case.entries; rows],
+                weighted::Piece::Candidates => case.seen(),
+                _ => vec![0; rows],
+            }
+            .into_iter()
+            .flat_map(|n| u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes())
+            .collect();
+            let picked = if case.piece == weighted::Piece::Candidates {
+                (0..BATCHES)
+                    .map(|b| {
+                        Ok(Picked {
+                            scores: set("scores", b, rows, case.entries, DType::F32)?,
+                            places: case.entries,
+                            counts: self.device.upload(DType::U32, &[rows], &seen)?,
+                            // Unread.
+                            picks: self.device.upload(DType::U32, &[1], &[0; 4])?,
+                        })
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                Vec::new()
+            };
+            Ok(IndexReady {
+                case: case.clone(),
+                sets,
+                keys,
+                picked,
+                counts: self.device.upload(DType::U32, &[rows], &seen)?,
+                queue: self.device.queue()?,
+                out: None,
+            })
+        }
+
+        /// What a sample launches, copies (a blit a span `CopyRows` copies) and allocates beside its output, as the forms record them.
+        fn launches(&self, case: &weighted::Case) -> (usize, usize, usize) {
+            let (rows, places) = (case.rows, case.entries);
+            let threshold = |places: usize, form: Option<PickForm>| {
+                let chosen = PickForm::chosen(
+                    PickParams {
+                        places,
+                        keep: case.keep,
+                    },
+                    rows,
+                );
+                form.unwrap_or(chosen) == PickForm::Threshold
+            };
+            // A pick: one launch counting, or a start, four passes of two and the writes; their state and bins.
+            let pick = |places: usize, form| {
+                if threshold(places, form) {
+                    (10, 0, rows * (16 + 1024))
+                } else {
+                    (1, 0, 0)
+                }
+            };
+            match case.piece {
+                weighted::Piece::Scores => {
+                    // A launch a run of keys of a sequence, all its rows.
+                    let runs = match case.layout {
+                        weighted::Layout::Contiguous => 1,
+                        weighted::Layout::Grown => case.entries.div_ceil(weighted::SEGMENT),
+                    };
+                    (case.sequences * runs, 0, 0)
+                }
+                weighted::Piece::Pick => pick(
+                    places,
+                    match self.arm {
+                        IndexArm::Pick(form) => Some(form),
+                        _ => None,
+                    },
+                ),
+                weighted::Piece::Candidates => {
+                    let blocks = places.div_ceil(case.block);
+                    let (launches, _, scratch) = pick(blocks, None);
+                    // Each row's maxima pinned: those before its newest block, +∞, those after, each a span if any.
+                    let copies: usize = (case.seen().iter())
+                        .map(|seen| {
+                            let newest = (seen - 1) / case.block;
+                            1 + usize::from(newest > 0) + usize::from(newest + 1 < blocks)
+                        })
+                        .sum();
+                    // Maxima, the pick, a mark and the mask's places; the maxima, their pinned copy, the kept blocks and their marks, the
+                    // blocks each row holds and the +∞ it pins.
+                    (
+                        3 + launches,
+                        copies,
+                        scratch + rows * blocks * 4 * 3 + rows * case.keep * 4 + rows * 4 + 4,
+                    )
+                }
+                weighted::Piece::Pool => {
+                    // Each sequence's held rows and its own, of those its groups take, for values and gates.
+                    let taken = case.groups() * case.block;
+                    let spans =
+                        usize::from(case.held.min(taken) > 0) + usize::from(taken > case.held);
+                    let gathered = case.sequences * taken;
+                    let launches = usize::from(gathered > 0);
+                    (
+                        launches,
+                        2 * case.sequences * spans,
+                        2 * gathered * case.width * 4,
+                    )
+                }
+            }
+        }
+    }
+
+    impl Engine for RheonIndex {
+        fn hello(&self) -> Hello {
+            hello(self.name, "Metal")
+        }
+
+        fn prepare(&mut self, case: &protocol::Case) -> Result<Prepared, NotRun> {
+            let (said, folder): (weighted::Case, _) = case_of(case, weighted::KIND)?;
+            let fits = matches!(
+                (self.arm, said.piece),
+                (IndexArm::Chosen, _) | (IndexArm::Pick(_), weighted::Piece::Pick)
+            );
+            if !fits {
+                return Err(NotRun {
+                    why: format!("{:?} of {:?}", self.arm, said.piece),
+                });
+            }
+            let ready = self
+                .load(&said, &folder)
+                .map_err(|e| NotRun { why: e.to_string() })?;
+            let (launches, copies, scratch) = self.launches(&said);
+            self.ready = Some(ready);
+            Ok(Prepared {
+                what: json!({
+                    "arm": format!("{:?}", self.arm),
+                    "launches": launches,
+                    "copies": copies,
+                    "scratch_bytes": scratch,
+                    "runs": self.device.flags(),
+                    "language": "Rust",
+                }),
+            })
+        }
+
+        fn clear(&mut self) {
+            if let Some(ready) = &mut self.ready {
+                ready.out = None;
+            }
+        }
+
+        fn sample(&mut self, id: usize, times: &mut Times) -> Result<()> {
+            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let case = &ready.case;
+            let inputs = &ready.sets[id % BATCHES];
+            let backend = &self.device.backend;
+            let dtype = case.activations.dtype();
+            let rows = case.rows;
+            let mut out = match case.piece {
+                weighted::Piece::Scores => TensorDesc::new(DType::F32, [rows, case.entries.max(1)]),
+                weighted::Piece::Pick => TensorDesc::new(DType::U32, [rows, case.keep]),
+                weighted::Piece::Candidates => TensorDesc::new(DType::U8, [rows, case.entries]),
+                // A word stands in for a pool of no groups.
+                weighted::Piece::Pool => {
+                    TensorDesc::new(dtype, [(case.sequences * case.groups()).max(1), case.width])
+                }
+            };
+            if case.piece == weighted::Piece::Candidates {
+                out = TensorDesc::new(DType::U32, [1]);
+            }
+            let mut out = backend.alloc_unset(&out).map_err(told)?;
+            let arm = self.arm;
+            self.device
+                .run(&ready.queue, times, |batch| match case.piece {
+                    weighted::Piece::Scores => {
+                        #[expect(clippy::cast_precision_loss, reason = "small")]
+                        let scale = ((case.heads * case.dim) as f32).sqrt().recip();
+                        let params = ScoreParams {
+                            dtype,
+                            heads: case.heads,
+                            dim: case.dim,
+                            scale,
+                            profile: match case.profile {
+                                weighted::Rounds::Replay => rheon_core::Profile::Replay,
+                                weighted::Rounds::Native => rheon_core::Profile::Native,
+                            },
+                            places: case.entries.max(1),
+                        };
+                        let sequences: Vec<_> = (ready.keys.iter())
+                            .map(|cache| ScoredRows {
+                                rows: case.own_rows(),
+                                keys: (cache.iter())
+                                    .map(|(buffer, rows)| CacheRows {
+                                        buffer,
+                                        start: 0,
+                                        rows: *rows,
+                                    })
+                                    .collect(),
+                            })
+                            .collect();
+                        backend.index_scores(
+                            batch, &params, &inputs[0], &inputs[1], &sequences, &mut out,
+                        )
+                    }
+                    weighted::Piece::Pick => {
+                        let params = PickParams {
+                            places: case.entries,
+                            keep: case.keep,
+                        };
+                        let form = match arm {
+                            IndexArm::Pick(form) => Some(form),
+                            _ => None,
+                        };
+                        let scores = [&inputs[0], &ready.counts];
+                        pick_best_in(
+                            backend,
+                            batch,
+                            form,
+                            &params,
+                            scores,
+                            inputs.get(1),
+                            &mut out,
+                        )
+                    }
+                    weighted::Piece::Candidates => {
+                        let picked = &ready.picked[id % BATCHES];
+                        let places: Vec<Place> = (0..case.sequences)
+                            .map(|_| Place {
+                                start: case.entries - case.own_rows(),
+                                rows: case.own_rows(),
+                            })
+                            .collect();
+                        let params = CandidateParams {
+                            block: case.block,
+                            keep: case.keep,
+                        };
+                        out = candidates::<_, rheon_core::Dense>(
+                            backend,
+                            batch,
+                            (&params, 1),
+                            picked,
+                            &places,
+                        )?;
+                        Ok(())
+                    }
+                    weighted::Piece::Pool => {
+                        let (w, pooled) = (case.width, case.pooled_rows());
+                        let taken = case.groups() * case.block;
+                        // A step completing no group gathers nothing and launches nothing.
+                        if taken == 0 {
+                            return Ok(());
+                        }
+                        let width = w * DType::F32.size_bytes();
+                        let params = PoolParams {
+                            dtype,
+                            inputs: DType::F32,
+                            width: w,
+                            block: case.block,
+                            from: SumFrom::Positive,
+                        };
+                        let grouped = TensorDesc::new(DType::F32, [case.sequences * taken, w]);
+                        // As the model gathers them: each sequence's rows held before, then its own, of those its groups take.
+                        let mut gathered = Vec::new();
+                        for all in [&inputs[0], &inputs[1]] {
+                            let parts: Vec<_> = (0..case.sequences)
+                                .flat_map(|s| {
+                                    let (first, held) = (s * pooled, case.held.min(taken));
+                                    [
+                                        CacheRows {
+                                            buffer: all,
+                                            start: first,
+                                            rows: held,
+                                        },
+                                        CacheRows {
+                                            buffer: all,
+                                            start: first + case.held,
+                                            rows: taken - held,
+                                        },
+                                    ]
+                                })
+                                .filter(|part| part.rows > 0)
+                                .collect();
+                            let mut into = backend.alloc_unset(&grouped)?;
+                            backend.copy_rows(batch, width, &parts, &mut into)?;
+                            gathered.push(into);
+                        }
+                        backend.pool_gated(
+                            batch,
+                            &params,
+                            &gathered[0],
+                            &gathered[1],
+                            None,
+                            &mut out,
+                        )
+                    }
+                })?;
+            if let Some(ready) = &mut self.ready {
+                ready.out = Some((id, out));
+            }
+            Ok(())
+        }
+
+        fn output(&mut self, id: usize, to: &Path) -> Result<()> {
+            let ready = self.ready.as_ref().ok_or_else(|| Error::new("not ready"))?;
+            let Some((_, out)) = ready.out.as_ref().filter(|out| out.0 == id) else {
+                return Err(Error::new(format!("sample {id} wasn't the last")));
+            };
+            let case = &ready.case;
+            let (name, dtype, shape) = match case.piece {
+                weighted::Piece::Scores => {
+                    ("scores", DType::F32, vec![case.rows, case.entries.max(1)])
+                }
+                weighted::Piece::Pick => ("picks", DType::U32, vec![case.rows, case.keep]),
+                weighted::Piece::Candidates => ("mask", DType::U8, vec![case.rows, case.entries]),
+                weighted::Piece::Pool => (
+                    "pooled",
+                    case.activations.dtype(),
+                    vec![case.sequences * case.groups(), case.width],
+                ),
+            };
+            let bytes = if shape.contains(&0) {
+                Vec::new()
+            } else {
+                out.to_bytes()
+            };
+            output(to, &[(name, dtype, shape, bytes)])
         }
     }
 

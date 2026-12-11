@@ -11,8 +11,8 @@ use rheon_core::{
 };
 use rheon_layers_base::Add;
 use rheon_layers_residual::{
-    ExactResidual, HyperArithmetic, HyperConnections, HyperParams, HyperWeights, NormRounding,
-    Plain, PlainParams, PlainWeights, Residual, Streams as _,
+    ExactResidual, HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom,
+    NormRounding, Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams as _, WriteBack,
 };
 use rows::{bytes, floats, gpu::near, same};
 
@@ -90,16 +90,66 @@ fn weights<B: Readable>(
     }
 }
 
-/// What entering and leaving a sublayer gives.
-#[derive(Debug, PartialEq)]
+/// What entering and leaving a sublayer gives, then entering the next and merging after it.
+#[derive(Debug, Default, PartialEq)]
 struct Round {
     streams: Vec<u8>,
     input: Vec<u8>,
     post: Vec<u8>,
     comb: Vec<u8>,
+    pre: Vec<u8>,
     next: Vec<u8>,
+    second: Vec<u8>,
     merged: Vec<u8>,
 }
+
+impl Round {
+    fn extend(&mut self, row: Self) {
+        self.streams.extend(row.streams);
+        self.input.extend(row.input);
+        self.post.extend(row.post);
+        self.comb.extend(row.comb);
+        self.pre.extend(row.pre);
+        self.next.extend(row.next);
+        self.second.extend(row.second);
+        self.merged.extend(row.merged);
+    }
+}
+
+/// The arithmetic choices: the default, each other one alone, and all of them.
+const ARITHMETICS: [HyperArithmetic; 7] = {
+    let d = HyperArithmetic::DEFAULT;
+    [
+        d,
+        HyperArithmetic {
+            pre: PreFrom::Previous,
+            ..d
+        },
+        HyperArithmetic {
+            mixes: MixesFrom::Raw,
+            ..d
+        },
+        HyperArithmetic {
+            norm: NormRounding::Once,
+            ..d
+        },
+        HyperArithmetic {
+            write_back: WriteBack::Once,
+            ..d
+        },
+        HyperArithmetic {
+            merge: Merge::ByPre,
+            ..d
+        },
+        HyperArithmetic {
+            pre: PreFrom::Previous,
+            mixes: MixesFrom::Raw,
+            norm: NormRounding::Once,
+            write_back: WriteBack::Once,
+            merge: Merge::ByPre,
+        },
+    ]
+};
 
 /// Runs rows of `x` through a sublayer whose streams start as `streams`.
 fn round<B: Readable>(
@@ -116,7 +166,8 @@ fn round<B: Readable>(
         noise(backend, &params.streams(rows)),
         noise(backend, &params.streams(rows)),
     );
-    let (mut input, mut merged) = (
+    let (mut input, mut second, mut merged) = (
+        noise(backend, &params.rows(rows)),
         noise(backend, &params.rows(rows)),
         noise(backend, &params.rows(rows)),
     );
@@ -125,13 +176,17 @@ fn round<B: Readable>(
         Residual::<Kind>::start(backend, batch, params, &x, &mut first)?;
         let mix = Residual::<Kind>::enter(backend, batch, params, weights, &old, None, &mut input)?;
         Residual::<Kind>::exit(backend, batch, params, &old, &x, &mix, &mut next)?;
+        let after = Some(&mix);
+        let then =
+            Residual::<Kind>::enter(backend, batch, params, weights, &next, after, &mut second)?;
+        let norm = &weights.norm;
         Residual::<Kind>::merge(
             backend,
             batch,
             params,
-            &weights.norm,
+            norm,
             &next,
-            None,
+            Some(&then),
             &mut merged,
         )?;
         Ok(mix)
@@ -144,13 +199,15 @@ fn round<B: Readable>(
         input: B::read(&input),
         post: B::read(&mix[0]),
         comb: B::read(&mix[1]),
+        pre: mix.get(2).map_or_else(Vec::new, B::read),
         next: B::read(&next),
+        second: B::read(&second),
         merged: B::read(&merged),
     }
 }
 
 /// Shapes: streams, their width, rounds, and the sizes of the mixes.
-const SHAPES: [(usize, usize, usize, f32); 11] = [
+const SHAPES: [(usize, usize, usize, f32); 12] = [
     (1, 5, 1, 1.0),
     (2, 1, 2, 1.0),
     (3, 8, 4, 2.0),
@@ -164,9 +221,15 @@ const SHAPES: [(usize, usize, usize, f32); 11] = [
     (17, 9, 4, 1.0),
     // Where `exp` saturates.
     (3, 12, 20, 300.0),
+    // The checkpoint's.
+    (4, 5120, 20, 1.0),
 ];
 
 fn params(dtype: DType, at: usize) -> (HyperParams, f32) {
+    arithmetic_params(dtype, at, HyperArithmetic::DEFAULT)
+}
+
+fn arithmetic_params(dtype: DType, at: usize, arithmetic: HyperArithmetic) -> (HyperParams, f32) {
     let (streams, hidden, rounds, most) = SHAPES[at];
     let params = HyperParams {
         dtype,
@@ -176,7 +239,7 @@ fn params(dtype: DType, at: usize) -> (HyperParams, f32) {
         // It shows wherever it's added.
         mix_eps: 0.03125,
         rounds,
-        arithmetic: HyperArithmetic::DEFAULT,
+        arithmetic,
     };
     (params, most)
 }
@@ -192,11 +255,11 @@ fn inputs(params: &HyperParams, rows: usize) -> (Vec<f32>, Vec<f32>) {
 #[test]
 fn hyper_connections_agree_with_the_cpus() {
     let (metal, cpu) = (Backend::new().unwrap(), Cpu::new());
-    for dtype in TYPES {
-        for at in 0..SHAPES.len() {
-            let (params, most) = params(dtype, at);
+    for (arithmetic, dtype, at) in cases() {
+        {
+            let (params, most) = arithmetic_params(dtype, at, arithmetic);
             let (x, streams) = inputs(&params, 3);
-            let of = |name: &str| format!("{dtype:?}, {at}, {name}");
+            let of = |name: &str| format!("{arithmetic:?}, {dtype:?}, {at}, {name}");
             let got = round(
                 &metal,
                 &params,
@@ -220,14 +283,25 @@ fn hyper_connections_agree_with_the_cpus() {
             for (name, dtype, part, got, want) in [
                 ("post", DType::F32, 2e-4, &got.post, &want.post),
                 ("comb", DType::F32, 2e-4, &got.comb, &want.comb),
+                ("pre", DType::F32, 2e-4, &got.pre, &want.pre),
                 ("input", dtype, part, &got.input, &want.input),
                 ("next", dtype, part, &got.next, &want.next),
+                ("second", dtype, part, &got.second, &want.second),
                 ("merged", dtype, part, &got.merged, &want.merged),
             ] {
                 near(&of(name), &floats(dtype, got), &floats(dtype, want), part);
             }
         }
     }
+}
+
+/// Each arithmetic choice with each type and shape.
+fn cases() -> impl Iterator<Item = (HyperArithmetic, DType, usize)> {
+    ARITHMETICS.into_iter().flat_map(|arithmetic| {
+        TYPES
+            .into_iter()
+            .flat_map(move |dtype| (0..SHAPES.len()).map(move |at| (arithmetic, dtype, at)))
+    })
 }
 
 /// Products, sums and roundings alone, from the same mix.
@@ -256,16 +330,21 @@ fn streams_after_a_sublayer_equal_the_cpus() {
         B::read(&next)
     }
     let (metal, cpu) = (Backend::new().unwrap(), Cpu::new());
-    for dtype in TYPES {
-        for at in 0..SHAPES.len() {
-            let (params, _) = params(dtype, at);
+    for (arithmetic, dtype, at) in cases() {
+        {
+            let (params, _) = arithmetic_params(dtype, at, arithmetic);
             let (output, streams) = inputs(&params, 2);
             let post = values(2 * params.streams, 31, 1.7);
             let comb = values(2 * params.streams * params.streams, 37, 1.3);
             let mix = [&post[..], &comb[..]];
             let got = exit(&metal, &params, mix, &output, &streams);
             let want = exit(&cpu, &params, mix, &output, &streams);
-            same(&format!("{dtype:?}, {at}"), &got, &want, dtype);
+            same(
+                &format!("{arithmetic:?}, {dtype:?}, {at}"),
+                &got,
+                &want,
+                dtype,
+            );
         }
     }
 }
@@ -275,33 +354,20 @@ fn a_row_does_not_depend_on_the_others() {
     fn exact<B: ExactResidual<HyperConnections> + ExactResidual<Plain>>(_: &B) {}
     let metal = Backend::new().unwrap();
     exact(&metal);
-    for dtype in TYPES {
-        for at in 0..SHAPES.len() {
-            let (params, most) = params(dtype, at);
+    for (arithmetic, dtype, at) in cases() {
+        {
+            let (params, most) = arithmetic_params(dtype, at, arithmetic);
             let weights = weights(&metal, &params, 3, most);
             // More rows than a threadgroup of those that make the mixes.
             let rows = if params.hidden < 100 { 35 } else { 4 };
             let (x, streams) = inputs(&params, rows);
             let all = round(&metal, &params, &weights, &x, &streams);
             let width = params.hidden * params.streams;
-            let mut alone = Round {
-                streams: Vec::new(),
-                input: Vec::new(),
-                post: Vec::new(),
-                comb: Vec::new(),
-                next: Vec::new(),
-                merged: Vec::new(),
-            };
+            let mut alone = Round::default();
             for (x, streams) in x.chunks(params.hidden).zip(streams.chunks(width)) {
-                let row = round(&metal, &params, &weights, x, streams);
-                alone.streams.extend(row.streams);
-                alone.input.extend(row.input);
-                alone.post.extend(row.post);
-                alone.comb.extend(row.comb);
-                alone.next.extend(row.next);
-                alone.merged.extend(row.merged);
+                alone.extend(round(&metal, &params, &weights, x, streams));
             }
-            assert!(all == alone, "{dtype:?}, {at}");
+            assert!(all == alone, "{arithmetic:?}, {dtype:?}, {at}");
         }
     }
 }

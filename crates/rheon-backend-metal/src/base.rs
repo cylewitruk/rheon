@@ -7,7 +7,7 @@ use objc2_metal::MTLComputePipelineState as _;
 use rheon_core::{
     CacheRows, DType, Dense, DenseLayout, DenseTensors, Error, HostMatrix as _, Layout,
     QuantFormat, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic,
-    backend::{Backend as _, Completion as _, DeviceBuffer as _, Queue as _},
+    backend::{Backend as _, Batch as _, Completion as _, DeviceBuffer as _, Queue as _},
 };
 #[cfg(feature = "moe")]
 use rheon_layers_base::Read;
@@ -878,7 +878,8 @@ pub fn whole_product(
 }
 
 /// Products of groups that take turns, a matrix a group, as [`GroupedLinear`](rheon_layers_base::GroupedLinear) says: in one launch
-/// where a kernel does that, else a launch a group of a row's groups. Fails for several rows without such a kernel.
+/// where a kernel does that, else a launch a group of a row's groups, and for several rows each group's rows taken out, multiplied,
+/// and put back.
 pub fn grouped(
     backend: &Backend,
     batch: &mut Batch,
@@ -929,9 +930,19 @@ pub fn grouped(
         return Ok(());
     }
     if size.rows != groups {
-        return Err(Error::Unsupported(
-            "grouped products of several rows of these matrices, on Metal",
-        ));
+        return batch.atomically(|batch| {
+            apart(
+                backend,
+                batch,
+                (dtype, arithmetic),
+                matrices,
+                [x, out],
+                Size {
+                    rows: size.rows / groups,
+                    ..size
+                },
+            )
+        });
     }
     let [x, out] = views;
     for (group, matrix) in matrices.iter().enumerate() {
@@ -946,6 +957,90 @@ pub fn grouped(
         }?;
     }
     Ok(())
+}
+
+/// Grouped products of `size`'s rows, each group's apart: its rows taken out of `x` and multiplied, then every group's products taken
+/// into their places in `out`.
+fn apart(
+    backend: &Backend,
+    batch: &mut Batch,
+    (dtype, arithmetic): (DType, WeightArithmetic),
+    matrices: &[Matrix],
+    [x, out]: [&Buffer; 2],
+    size: Size,
+) -> Result<()> {
+    let (scalar, groups, rows) = (Scalar::new(dtype)?, matrices.len(), size.rows);
+    let products = backend.alloc_unset(&TensorDesc::new(dtype, [groups * rows, size.outputs]))?;
+    for (group, matrix) in matrices.iter().enumerate() {
+        let own = backend.alloc_unset(&TensorDesc::new(dtype, [rows, size.inputs]))?;
+        let taken: Vec<_> = (0..rows).map(|row| row * groups + group).collect();
+        let into = view(&products).part(dtype, group * rows * size.outputs, rows * size.outputs);
+        // SAFETY: `x` holds each group's rows, `own` and the group's part of `products` its `rows` rows, and the matrix isn't a
+        // record's.
+        unsafe {
+            take_rows(
+                backend,
+                batch,
+                scalar,
+                size.inputs,
+                (view(x), &taken),
+                view(&own),
+            )?;
+            product(
+                backend,
+                batch,
+                dtype,
+                arithmetic,
+                false,
+                matrix,
+                view(&own),
+                into,
+                size,
+            )?;
+        }
+    }
+    let placed: Vec<_> = (0..rows)
+        .flat_map(|row| (0..groups).map(move |group| group * rows + row))
+        .collect();
+    // SAFETY: `products` holds every group's rows, and `out` a row of each group for each row.
+    unsafe {
+        take_rows(
+            backend,
+            batch,
+            scalar,
+            size.outputs,
+            (view(&products), &placed),
+            view(out),
+        )
+    }
+}
+
+/// Records `to`'s rows of `width` values: row `rows[r]` of `from` for each `r`.
+///
+/// # Safety
+///
+/// `from` must hold each row named, and `to` a row for each.
+pub unsafe fn take_rows(
+    backend: &Backend,
+    batch: &mut Batch,
+    scalar: Scalar,
+    width: usize,
+    (from, rows): (View, &[usize]),
+    to: View,
+) -> Result<()> {
+    let table: Result<Vec<_>> = rows
+        .iter()
+        .map(|&row| constant(row).map(i32::to_ne_bytes))
+        .collect();
+    let arguments = Arguments::default()
+        .buffer(0, from, Use::Read)
+        .table(backend, 1, table?.concat())?
+        .buffer(2, to, Use::Write)
+        .constant(3, constant(width)?.to_ne_bytes());
+    let kinds = [scalar, scalar].map(|scalar| scalar.to_string());
+    let take = Kernel::new(Family::Elementwise, "embed_dense", &kinds);
+    // SAFETY: as for this function.
+    unsafe { values(backend, batch, take, [width, rows.len()], arguments) }
 }
 
 /// Rows that a SIMD group's products read the weights once for.
@@ -1019,6 +1114,53 @@ pub unsafe fn summed(
     }
     // SAFETY: as for this function.
     unsafe { launch(backend, batch, &chosen, arguments) }
+}
+
+/// What [`wide`] refuses.
+#[cfg(any(feature = "quant-mlx", feature = "quant-fp"))]
+const WIDE_QUANTIZED: &str = "products with f32 outputs of quantized matrices, on Metal";
+
+/// Records `out = x · matrixᵀ` in `f32`, unrounded, for rows `x` of `dtype`: a row's bits are the same whatever the rows beside it.
+pub fn wide(
+    backend: &Backend,
+    batch: &mut Batch,
+    dtype: DType,
+    matrix: &Matrix,
+    x: &Buffer,
+    out: &Buffer,
+) -> Result<()> {
+    let scalar = Scalar::new(dtype)?;
+    let [outputs, inputs] = matrix.shape();
+    let rows = TensorDesc::count_rows(dtype, inputs, x.byte_len())?;
+    TensorDesc::new(DType::F32, [rows, outputs]).check_bytes(out.byte_len())?;
+    #[cfg_attr(
+        not(any(feature = "quant-mlx", feature = "quant-fp")),
+        expect(
+            clippy::infallible_destructuring_match,
+            reason = "the formats' features add other kinds"
+        )
+    )]
+    let dense = match &matrix.0 {
+        Kind::Dense(dense) => dense,
+        #[cfg(feature = "quant-mlx")]
+        Kind::Quantized(_) => return Err(Error::Unsupported(WIDE_QUANTIZED)),
+        #[cfg(feature = "quant-fp")]
+        Kind::Blocks(_) => return Err(Error::Unsupported(WIDE_QUANTIZED)),
+    };
+    let (sizes, weight) = ([inputs, outputs, rows], dense.plain(backend, batch)?);
+    // SAFETY: the sizes are checked, and the matrix holds its weights.
+    unsafe {
+        summed(
+            backend,
+            batch,
+            [dense.shape.scalar, scalar, Scalar::F32],
+            sizes,
+            weight,
+            None,
+            x,
+            out,
+        )
+    }
 }
 
 /// Records `out = T(x · matrixᵀ + bias)`, the `f32` bias added before the one rounding.
@@ -1909,6 +2051,20 @@ macro_rules! matrix_families {
             ) -> rheon_core::Result<()> {
                 <$format as $crate::base::Format>::check(matrix)?;
                 $crate::base::whole_product(self, batch, dtype, arithmetic, true, matrix, x, out)
+            }
+
+            fn matmul_wide(
+                &self,
+                batch: &mut $crate::Batch,
+                dtype: rheon_core::DType,
+                _: rheon_core::WeightArithmetic,
+                matrix: &$crate::base::Matrix,
+                x: &$crate::Buffer,
+                out: &mut $crate::Buffer,
+            ) -> rheon_core::Result<()> {
+                <$format as $crate::base::Format>::check(matrix)?;
+                // Dense weights give the same product with either arithmetic.
+                $crate::base::wide(self, batch, dtype, matrix, x, out)
             }
         }
 

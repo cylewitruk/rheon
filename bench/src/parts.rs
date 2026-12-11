@@ -49,6 +49,16 @@ pub fn floats(dtype: DType, bytes: &[u8]) -> Result<Vec<f64>> {
     })
 }
 
+/// A step of `dtype` at `value`: the distance to the next value of its type.
+pub fn step(dtype: DType, value: f64) -> f64 {
+    let bits = match dtype {
+        DType::BF16 => 8,
+        _ => 24,
+    };
+    let exponent = value.abs().max(f64::MIN_POSITIVE).log2().floor();
+    2_f64.powf(exponent + 1.0 - f64::from(bits))
+}
+
 /// A tensor to write: its name, type, shape and bytes.
 pub struct Named {
     pub name: String,

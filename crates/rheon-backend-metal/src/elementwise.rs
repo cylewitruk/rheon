@@ -1,7 +1,7 @@
 //! Functions of each value.
 
 use rheon_core::{DType, Result, TensorDesc, backend::DeviceBuffer as _};
-use rheon_layers_base::{Binary, Elementwise, Unary};
+use rheon_layers_base::{Binary, Elementwise, RowBlockMax, Unary, check_row_block_max};
 
 use crate::{
     Backend, Batch, Buffer,
@@ -151,6 +151,32 @@ impl Elementwise for Backend {
         let arguments =
             Arguments::in_order(buffers, []).constant(3, constant(width)?.to_ne_bytes());
         // SAFETY: `x` and `out` hold `rows` rows of `width` values, and `scales` one a row.
+        unsafe { base::launch(self, batch, &launch, arguments) }
+    }
+}
+
+impl RowBlockMax for Backend {
+    fn row_block_max(
+        &self,
+        batch: &mut Batch,
+        width: usize,
+        block: usize,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let rows = check_row_block_max::<Self>(width, block, x, out)?;
+        let blocks = width.div_ceil(block);
+        if rows == 0 || blocks == 0 {
+            return Ok(());
+        }
+        let launch = Launch {
+            kernel: Kernel::new(Family::Elementwise, "row_block_max", &["float".into()]),
+            grid: Grid::Threads([blocks, rows, 1]),
+            group: [blocks.min(GROUP), 1, 1],
+        };
+        let buffers = [(view(x), Use::Read), (view(out), Use::Write)];
+        let arguments = Arguments::in_order(buffers, [constant(width)?, constant(block)?]);
+        // SAFETY: the checked sizes say that the buffers hold the rows and their blocks.
         unsafe { base::launch(self, batch, &launch, arguments) }
     }
 }

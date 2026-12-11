@@ -137,8 +137,37 @@ inline T add_pick(T sum, float weight, float value) {
   return static_cast<T>(float(sum) + float(static_cast<T>(weight * value)));
 }
 
-// Adds each row's picks, in order: each product and each sum is rounded to `T`. Row `r` has picks `starts[r]` to
-// `starts[r + 1]`.
+// Whether a combine adds its outputs as they are, in `f32` from `+0`, rounded once; and whether it then adds a shared row.
+constant bool combine_added_c [[function_constant(370)]];
+constant bool combine_added = is_function_constant_defined(combine_added_c) && combine_added_c;
+constant bool combine_shared_c [[function_constant(371)]];
+constant bool combine_shared = is_function_constant_defined(combine_shared_c) && combine_shared_c;
+
+// A row's sum of its picks: each weighted output and each sum rounded to `T`; or, if `combine_added`, the outputs as they are added
+// in `f32` from `+0`, then the shared row's value if `combine_shared`, rounded once.
+template <typename T>
+struct Combined {
+  T rounded = T(0);
+  float wide = 0.0f;
+
+  void add(float weight, float value) {
+    if (combine_added) {
+      wide = wide + value;
+    } else {
+      rounded = add_pick(rounded, weight, value);
+    }
+  }
+
+  T done(const device T* shared, size_t at) const {
+    if (!combine_added) {
+      return rounded;
+    }
+    return static_cast<T>(combine_shared ? wide + float(shared[at]) : wide);
+  }
+};
+
+// Adds each row's picks, in order, as `Combined` does. Row `r` has picks `starts[r]` to `starts[r + 1]`; `shared`, if read, a row
+// for each row.
 template <typename T>
 [[kernel]] void combine(
     const device T* outputs [[buffer(0)]],
@@ -147,13 +176,15 @@ template <typename T>
     const device uint* starts [[buffer(3)]],
     device T* out [[buffer(4)]],
     const constant int& width [[buffer(5)]],
+    const device T* shared [[buffer(10), function_constant(combine_shared)]],
     uint2 at [[thread_position_in_grid]]) {
-  T sum = T(0);
+  Combined<T> sum;
   for (uint pick = starts[at.y]; pick < starts[at.y + 1]; pick++) {
     const float value = outputs[size_t(sources[pick]) * width + at.x];
-    sum = add_pick(sum, weights[pick], value);
+    sum.add(weights[pick], value);
   }
-  out[size_t(at.y) * width + at.x] = sum;
+  const size_t to = size_t(at.y) * width + at.x;
+  out[to] = sum.done(shared, to);
 }
 
 // The same for outputs in two places: from `split` on, sources are of `rest`.
@@ -167,16 +198,18 @@ template <typename T>
     const constant int& width [[buffer(5)]],
     const device T* rest [[buffer(6)]],
     const constant int& split [[buffer(7)]],
+    const device T* shared [[buffer(10), function_constant(combine_shared)]],
     uint2 at [[thread_position_in_grid]]) {
-  T sum = T(0);
+  Combined<T> sum;
   for (uint pick = starts[at.y]; pick < starts[at.y + 1]; pick++) {
     const uint source = sources[pick];
     const bool early = source < uint(split);
     const device T* from = early ? outputs : rest;
     const size_t row = early ? source : source - uint(split);
-    sum = add_pick(sum, weights[pick], float(from[row * width + at.x]));
+    sum.add(weights[pick], float(from[row * width + at.x]));
   }
-  out[size_t(at.y) * width + at.x] = sum;
+  const size_t to = size_t(at.y) * width + at.x;
+  out[to] = sum.done(shared, to);
 }
 
 // The same, with `rest` read from the value whose index the first word of `place` holds when it runs. Values of `rest` past `limit`
@@ -193,9 +226,10 @@ template <typename T>
     const constant int& split [[buffer(7)]],
     const device uint* place [[buffer(8)]],
     const constant int& limit [[buffer(9)]],
+    const device T* shared [[buffer(10), function_constant(combine_shared)]],
     uint2 at [[thread_position_in_grid]]) {
   const ulong start = place[0];
-  T sum = T(0);
+  Combined<T> sum;
   for (uint pick = starts[at.y]; pick < starts[at.y + 1]; pick++) {
     const uint source = sources[pick];
     float value;
@@ -205,9 +239,10 @@ template <typename T>
       const ulong index = start + ulong(source - uint(split)) * ulong(width) + at.x;
       value = index < ulong(limit) ? float(rest[index]) : 0.0f;
     }
-    sum = add_pick(sum, weights[pick], value);
+    sum.add(weights[pick], value);
   }
-  out[size_t(at.y) * width + at.x] = sum;
+  const size_t to = size_t(at.y) * width + at.x;
+  out[to] = sum.done(shared, to);
 }
 
 // Says if a pick isn't an expert. A pick has `words` words: its id, and its weight.

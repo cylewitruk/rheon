@@ -7,7 +7,9 @@
 //! in form `packed` or `mlx`, with the same flags, and
 //! for groups that take turns `grouped` (one call, the default) or `copied` (each group's rows copied out and back); `engine read <form>`,
 //! rows reading by picks in the form chosen for each sequence (`chosen`), or in form `tree`, `head<splits>` (by head), `heads<splits>` (8 heads together) or
-//! `once<splits>` (their scores once), with the same flags; `engine reads <bytes> <threads>`.
+//! `once<splits>` (their scores once), with the same flags; `engine index <form>`, a piece of an index of weighted heads in the form
+//! chosen (`chosen`), or picks by `counting` or a `threshold`,
+//! with the same flags; `engine reads <bytes> <threads>`.
 
 use std::{
     env,
@@ -16,7 +18,9 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
-use bench_experts::{Flags, Grouping, RheonFp, RheonMix, RheonRead, RheonScan};
+use bench_experts::{
+    Flags, Grouping, IndexArm, RheonFp, RheonIndex, RheonMix, RheonRead, RheonScan,
+};
 use bench_experts::{RheonExperts, RheonRows};
 use rheon_bench::{Error, Result, serve};
 use rheon_core::Set;
@@ -120,6 +124,26 @@ fn run(which: Option<&str>, keeps: Option<&str>, more: Option<&str>, flags: &[&s
             let flags = Flags::new(flags)?;
             serve(
                 &mut RheonRead::new("rheon-read", form, flags)?,
+                input,
+                output,
+            )
+        }
+        #[cfg(target_os = "macos")]
+        Some("index") => {
+            use rheon_backend_metal::PickForm;
+            let arm = match keeps {
+                Some("chosen") => IndexArm::Chosen,
+                Some("counting") => IndexArm::Pick(PickForm::Counting),
+                Some("threshold") => IndexArm::Pick(PickForm::Threshold),
+                other => {
+                    return Err(Error::new(format!(
+                        "no form {other:?}: chosen, counting or threshold"
+                    )));
+                }
+            };
+            let flags = Flags::new(flags)?;
+            serve(
+                &mut RheonIndex::new("rheon-index", arm, flags)?,
                 input,
                 output,
             )

@@ -21,6 +21,7 @@ pub mod reads;
 pub mod scan;
 mod single;
 pub mod table;
+pub mod weighted;
 
 use serde::Deserialize;
 
@@ -31,7 +32,7 @@ pub use inputs::generate;
 pub use parts::outputs;
 pub use single::RheonRows;
 #[cfg(target_os = "macos")]
-pub use single::{Flags, Grouping, RheonFp, RheonMix, RheonRead, RheonScan};
+pub use single::{Flags, Grouping, IndexArm, RheonFp, RheonIndex, RheonMix, RheonRead, RheonScan};
 
 /// The name of this kind of cases.
 pub const KIND: &str = "routed-experts";

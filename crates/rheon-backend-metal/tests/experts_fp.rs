@@ -14,7 +14,7 @@ use rheon_core::{
     WeightArithmetic,
 };
 use rheon_experts::{MemoryReader, OnDemand};
-use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
+use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
 use rheon_layers_moe::{MoeExperts, Swiglu, pick_order, request, swiglu_shapes};
 use rheon_quant_fp::{BlockFloat, BlockLayout};
 use rows::{bytes, floats, same, view};
@@ -29,13 +29,17 @@ const EXPERTS: u16 = 8;
 const ROWS: usize = 40;
 
 fn params() -> SwigluParams {
+    params_with(SwigluArithmetic::DEFAULT)
+}
+
+fn params_with(arithmetic: SwigluArithmetic) -> SwigluParams {
     SwigluParams {
         dtype: DType::BF16,
         hidden: 64,
         intermediate: 96,
         clamp: None,
         stacked: false,
-        arithmetic: SwigluArithmetic::DEFAULT,
+        arithmetic,
     }
 }
 
@@ -95,7 +99,19 @@ fn outputs<B>(backend: &B, route: &Routing) -> Vec<((u16, usize), Vec<u8>)>
 where
     B: Read + MoeExperts<Swiglu, BlockFloat> + Clone,
 {
-    let (layout, params) = (layout(), params());
+    outputs_with(backend, route, SwigluArithmetic::DEFAULT)
+}
+
+/// The same, with `arithmetic`.
+fn outputs_with<B>(
+    backend: &B,
+    route: &Routing,
+    arithmetic: SwigluArithmetic,
+) -> Vec<((u16, usize), Vec<u8>)>
+where
+    B: Read + MoeExperts<Swiglu, BlockFloat> + Clone,
+{
+    let (layout, params) = (layout(), params_with(arithmetic));
     let mut reader = MemoryReader::new();
     let records = (0..EXPERTS).map(|id| (id, record(&layout, id)));
     reader.add(0, &layout, records).unwrap();
@@ -189,6 +205,58 @@ fn experts_are_close_to_the_cpus() {
                     (g - w).abs() <= largest / 64.0,
                     "{picks} picks, {key:?}: {g} instead of {w}"
                 );
+            }
+        }
+    }
+}
+
+/// Experts that round once and weigh their activations by their picks' unequal weights, near the CPU's.
+#[test]
+fn experts_that_weigh_their_picks_are_close_to_the_cpus() {
+    let (metal, cpu) = (Backend::new().unwrap(), Cpu::new());
+    let arithmetics = [
+        SwigluArithmetic {
+            rounding: SwigluRounding::Once,
+            ..SwigluArithmetic::DEFAULT
+        },
+        SwigluArithmetic {
+            weight: PickWeight::Activation,
+            ..SwigluArithmetic::DEFAULT
+        },
+        SwigluArithmetic {
+            rounding: SwigluRounding::Once,
+            weight: PickWeight::Activation,
+        },
+    ];
+    for arithmetic in arithmetics {
+        for picks in [1, 6] {
+            let mut route = route(picks);
+            for (r, row) in route.rows.iter_mut().enumerate() {
+                for (k, weight) in row.weights.iter_mut().enumerate() {
+                    #[expect(clippy::cast_precision_loss, reason = "small numbers")]
+                    let at = (r * 7 + k * 3) as f32;
+                    *weight = 0.05 + (at * 0.37).sin().abs();
+                }
+            }
+            let got = outputs_with(&metal, &route, arithmetic);
+            let want = outputs_with(&cpu, &route, arithmetic);
+            for ((key, got), (_, want)) in got.iter().zip(&want) {
+                let (got, want) = (floats(DType::BF16, got), floats(DType::BF16, want));
+                let largest = want.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+                for (g, w) in got.iter().zip(&want) {
+                    assert!(
+                        (g - w).abs() <= largest / 64.0,
+                        "{arithmetic:?}, {picks} picks, {key:?}: {g} instead of {w}"
+                    );
+                }
+            }
+            // Weighed, the outputs aren't the unweighted ones.
+            if arithmetic.weight == PickWeight::Activation {
+                let plain = SwigluArithmetic {
+                    weight: PickWeight::Output,
+                    ..arithmetic
+                };
+                assert_ne!(got, outputs_with(&metal, &route, plain), "{arithmetic:?}");
             }
         }
     }

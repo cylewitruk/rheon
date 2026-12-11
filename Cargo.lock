@@ -1982,6 +1982,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
+ "rheon-arch-deepseek4",
  "rheon-arch-glm5",
  "rheon-arch-qwen35",
  "rheon-arch-qwen4",
@@ -2001,6 +2002,8 @@ dependencies = [
  "rheon-quant-mlx",
  "rheon-queue",
  "rheon-sample",
+ "rheon-states",
+ "rheon-tokens",
  "rheon-weights-safetensors",
  "serde_json",
 ]

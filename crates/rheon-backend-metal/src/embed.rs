@@ -1,9 +1,10 @@
 //! Hashed n-gram ids, and gates of a value per stream.
 
-use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
+use rheon_core::{DType, Result, TensorDesc, backend::DeviceBuffer as _};
 use rheon_layers_base::KeptTensor;
 use rheon_layers_embed::{
-    GateParams, NGramHash, NGramIds, StreamGate, check_ngram_ids, check_stream_gate,
+    GateParams, KeyedGate, KeyedParams, NGramHash, NGramIds, StreamGate, check_keyed_gate,
+    check_ngram_ids, check_stream_gate,
 };
 
 use crate::{
@@ -13,6 +14,9 @@ use crate::{
     dispatch::{Arguments, Grid},
     kernels::{Family, Kernel},
 };
+
+/// The kernels' constant: whether the step's tokens are hashed through a map.
+const NGRAM_MAPPED: usize = 377;
 
 /// The bytes of `values`.
 fn longs(values: &[u64]) -> Vec<u8> {
@@ -30,13 +34,19 @@ impl NGramIds for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         check_ngram_ids::<Self>(hash, tokens, sequences, map, out)?;
-        // Its kernel fills with the token that stops a history, and maps nothing.
-        let Some(end) = hash.stop.filter(|&stop| stop == hash.fill && map.is_none()) else {
-            return Err(Error::Unsupported(
-                "n-gram ids that fill with other than their stop, or map their tokens",
-            ));
-        };
         let (context, ids) = (hash.n - 1, hash.ids());
+        let mapped = [(NGRAM_MAPPED, map.is_some())];
+        let ends = (hash.stop.unwrap_or(0), i32::from(hash.stop.is_some()));
+        // The map, if there is one, at `first` on: its ids, how many, and the flag a token past it raises.
+        let mapping = |arguments: Arguments, first: usize| -> Result<Arguments> {
+            let Some(map) = map else {
+                return Ok(arguments);
+            };
+            arguments
+                .buffer(first, view(map), Use::Read)
+                .constant(first + 1, constant(map.byte_len() / 4)?.to_ne_bytes())
+                .flag(self, first + 2, "a token past the map of n-gram ids")
+        };
         let mut first = 0;
         for state in &*sequences {
             let real = state.start.min(context);
@@ -53,7 +63,8 @@ impl NGramIds for Backend {
             let [n, tables, context_, real_] = [n?, tables?, context_?, real_?];
             if state.rows > 0 {
                 let launch = Launch {
-                    kernel: Kernel::new(Family::Elementwise, "ngram_ids", &["uint".into()]),
+                    kernel: Kernel::new(Family::Elementwise, "ngram_ids", &["uint".into()])
+                        .with_constants(&mapped),
                     grid: Grid::Threads([state.rows, 1, 1]),
                     group: [state.rows.min(32), 1, 1],
                 };
@@ -68,7 +79,10 @@ impl NGramIds for Backend {
                     .into_iter()
                     .enumerate()
                     .fold(arguments, |a, (i, v)| a.constant(6 + i, v.to_ne_bytes()))
-                    .constant(10, end.to_ne_bytes());
+                    .constant(10, hash.fill.to_ne_bytes())
+                    .constant(11, ends.0.to_ne_bytes())
+                    .constant(12, ends.1.to_ne_bytes());
+                let arguments = mapping(arguments, 13)?;
                 // SAFETY: the step's tokens and ids are the sequence's rows, its kept tokens `context` from its slot, and the hash is
                 // checked: its ids fit in 32 bits.
                 unsafe { base::launch(self, batch, &launch, arguments) }?;
@@ -76,7 +90,8 @@ impl NGramIds for Backend {
             let slots = state.slots();
             if context > 0 && slots > 0 {
                 let launch = Launch {
-                    kernel: Kernel::new(Family::Elementwise, "ngram_kept", &["uint".into()]),
+                    kernel: Kernel::new(Family::Elementwise, "ngram_kept", &["uint".into()])
+                        .with_constants(&mapped),
                     grid: Grid::Threads([context, slots, 1]),
                     group: [context.min(32), 1, 1],
                 };
@@ -90,6 +105,7 @@ impl NGramIds for Backend {
                     buffers,
                     [context_, real_, constant(state.rows)?, every_row],
                 );
+                let arguments = mapping(arguments, 7)?;
                 // SAFETY: as above; each slot of `next` holds `context` tokens.
                 unsafe { base::launch(self, batch, &launch, arguments) }?;
             }
@@ -142,6 +158,50 @@ impl StreamGate for Backend {
         )
         .constant(6, root.to_ne_bytes());
         // SAFETY: the buffers hold `rows` rows of all streams, and of one value.
+        unsafe { base::launch(self, batch, &launch, arguments) }
+    }
+}
+
+impl KeyedGate for Backend {
+    fn keyed_gate(
+        &self,
+        batch: &mut Batch,
+        params: &KeyedParams,
+        weights: &Buffer,
+        keyed: &Buffer,
+        streams: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let scalar = Scalar::new(params.dtype)?;
+        let rows = check_keyed_gate::<Self>(params, weights, keyed, streams, out)?;
+        if rows == 0 {
+            return Ok(());
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "rounded, as the contract says"
+        )]
+        let scale = (params.width as f64).powf(-0.5) as f32;
+        let launch = Launch {
+            kernel: Kernel::new(Family::Elementwise, "keyed_gate", &[scalar.to_string()]),
+            grid: Grid::Groups([params.streams, rows, 1]),
+            group: [32, 1, 1],
+        };
+        let buffers = [
+            (view(weights), Use::Read),
+            (view(keyed), Use::Read),
+            (view(streams), Use::Read),
+            (view(out), Use::Write),
+        ];
+        let arguments = Arguments::in_order(
+            buffers,
+            [constant(params.width)?, constant(params.streams)?],
+        )
+        .constant(6, params.eps.to_ne_bytes())
+        .constant(7, params.floor.to_ne_bytes())
+        .constant(8, scale.to_ne_bytes());
+        // SAFETY: the buffers hold `rows` rows: of every stream, of each stream's key and the value, and the weights a stream's.
         unsafe { base::launch(self, batch, &launch, arguments) }
     }
 }

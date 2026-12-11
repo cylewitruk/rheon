@@ -1,10 +1,13 @@
 //! Residuals.
 
-use rheon_core::{Batch as _, DType, Error, Result, TensorDesc, backend::Backend as _, ir::Mix};
+use rheon_core::{
+    Batch as _, DType, Error, Result, TensorDesc, TensorView, backend::Backend as _, ir::Mix,
+};
 use rheon_layers_base::{Add as _, NormParams, RmsNorm as _, RmsNormOnce as _};
 use rheon_layers_residual::{
-    ExactResidual, HyperConnections, HyperParams, HyperWeights, NormRounding, Plain, PlainParams,
-    PlainWeights, Residual, Streams, check_enter, check_exit, check_merge, check_start,
+    ExactResidual, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom, NormRounding,
+    Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams, WriteBack, check_enter,
+    check_exit, check_merge, check_start, previous_pre,
 };
 
 use crate::{
@@ -17,6 +20,11 @@ use crate::{
 
 /// Streams whose matrix a thread has room for.
 const OWN: usize = 16;
+
+/// The kernels' constants: a flat norm that writes rows as they are, mixes of raw rows, and a write-back rounded once.
+const FLAT_RAW: usize = 374;
+const WEIGH_RAW: usize = 375;
+const EXPAND_ONCE: usize = 376;
 
 /// Records the first streams.
 pub fn start(
@@ -122,12 +130,18 @@ impl Residual<HyperConnections> for Backend {
         params: &HyperParams,
         weights: &HyperWeights<Self>,
         streams: &Buffer,
-        _: Option<&Mix<Self>>,
+        previous: Option<&Mix<Self>>,
         input: &mut Buffer,
     ) -> Result<Mix<Self>> {
         let layer = Layer::new(self, params)?;
-        params.arithmetic.check_default()?;
         let rows = check_enter(params, weights, streams, input)?;
+        let arithmetic = params.arithmetic;
+        let previous = if arithmetic.pre == PreFrom::Previous {
+            Some(layer.previous(rows, previous)?)
+        } else {
+            None
+        };
+        let raw = arithmetic.mixes == MixesFrom::Raw;
         let rounds = constant(params.rounds)?;
         let (width, mixes) = (params.streams * params.hidden, params.mixes());
         let size = Size {
@@ -144,18 +158,24 @@ impl Residual<HyperConnections> for Backend {
             self.alloc(&params.comb(rows))?,
         );
         let collapsed = self.alloc(&params.rows(rows))?;
+        let inverses = raw.then(|| values(1)).transpose()?;
         batch.atomically(|batch| {
             let views = [&weights.mix, &flat, &product].map(view);
+            let mixes = [&product, &pre, &post, &comb];
+            let reads = previous.as_ref().map_or(&pre, Pre::buffer);
             // SAFETY: the buffers hold `rows` rows of what they are for, and the weights are checked.
             unsafe {
-                layer.flatten(batch, rows, streams, &flat)?;
+                layer.flatten(batch, rows, streams, &flat, inverses.as_ref())?;
                 base::by_outputs(self, batch, Scalar::F32, views, size)?;
-                layer.weigh(batch, rows, rounds, weights, [&product, &pre, &post, &comb])?;
-                layer.collapse(batch, rows, [streams, &pre, &collapsed])?;
+                layer.weigh(batch, rows, rounds, weights, mixes, inverses.as_ref())?;
+                layer.collapse(batch, rows, [streams, reads, &collapsed])?;
             }
-            self.rms_norm(batch, &layer.norms(), &weights.norm, &collapsed, input)
+            layer.norm(batch, &weights.norm, &collapsed, input)
         })?;
-        Ok(Mix::Buffers(vec![post, comb]))
+        let carried = arithmetic.carries_pre().then_some(pre);
+        Ok(Mix::Buffers(
+            [post, comb].into_iter().chain(carried).collect(),
+        ))
     }
 
     fn exit(
@@ -167,11 +187,13 @@ impl Residual<HyperConnections> for Backend {
         mix: &Mix<Self>,
         next: &mut Buffer,
     ) -> Result<()> {
-        params.arithmetic.check_default()?;
         let layer = Layer::new(self, params)?;
         let (rows, [post, comb]) = check_exit(params, streams, output, mix, next)?;
+        let once = params.arithmetic.write_back == WriteBack::Once;
         let expand = Launch {
-            kernel: layer.kernel("expand"),
+            kernel: layer
+                .kernel("expand")
+                .with_constants(&[(EXPAND_ONCE, once)]),
             grid: Grid::Threads([params.hidden, params.streams, rows]),
             group: [params.hidden.min(32), 1, 1],
         };
@@ -189,25 +211,49 @@ impl Residual<HyperConnections> for Backend {
         params: &HyperParams,
         norm: &Buffer,
         streams: &Buffer,
-        _: Option<&Mix<Self>>,
+        previous: Option<&Mix<Self>>,
         out: &mut Buffer,
     ) -> Result<()> {
-        params.arithmetic.check_default()?;
         let layer = Layer::new(self, params)?;
         let rows = check_merge(params, norm, streams, out)?;
-        let mean = self.alloc(&params.rows(rows))?;
-        let buffers = [(view(streams), Use::Read), (view(&mean), Use::Write)];
-        let arguments = Arguments::in_order(buffers, [constant(params.hidden)?]);
+        let merged = self.alloc(&params.rows(rows))?;
+        let pre = match params.arithmetic.merge {
+            Merge::Mean => None,
+            Merge::ByPre => Some(layer.previous(rows, previous)?),
+        };
         batch.atomically(|batch| {
-            // SAFETY: the buffers hold `rows` rows, of all streams and of one.
-            unsafe { layer.values(batch, "merge", rows, arguments) }?;
-            self.rms_norm(batch, &layer.norms(), norm, &mean, out)
+            if let Some(pre) = &pre {
+                let buffers = [streams, pre.buffer(), &merged];
+                // SAFETY: the buffers hold `rows` rows of what they are for.
+                unsafe { layer.collapse(batch, rows, buffers) }?;
+            } else {
+                let buffers = [(view(streams), Use::Read), (view(&merged), Use::Write)];
+                let arguments = Arguments::in_order(buffers, [constant(params.hidden)?]);
+                // SAFETY: the buffers hold `rows` rows, of all streams and of one.
+                unsafe { layer.values(batch, "merge", rows, arguments) }?;
+            }
+            layer.norm(batch, norm, &merged, out)
         })
     }
 }
 
 /// Every row is a launch's thread, or a threadgroup of its own.
 impl ExactResidual<HyperConnections> for Backend {}
+
+/// The `pre` a sublayer's streams are read by: one a mix carries, or the first sublayer's.
+enum Pre<'a> {
+    Carried(&'a Buffer),
+    First(Buffer),
+}
+
+impl Pre<'_> {
+    fn buffer(&self) -> &Buffer {
+        match self {
+            Self::Carried(buffer) => buffer,
+            Self::First(buffer) => buffer,
+        }
+    }
+}
 
 /// Records the launches of hyper-connections.
 struct Layer<'a> {
@@ -233,6 +279,34 @@ impl<'a> Layer<'a> {
         }
     }
 
+    /// Records `x` normed by `weight`, rounded as the arithmetic says.
+    fn norm(&self, batch: &mut Batch, weight: &Buffer, x: &Buffer, out: &mut Buffer) -> Result<()> {
+        let (backend, norms) = (self.backend, self.norms());
+        match self.params.arithmetic.norm {
+            NormRounding::Twice => backend.rms_norm(batch, &norms, weight, x, out),
+            NormRounding::Once => backend.rms_norm_once(batch, &norms, Some(weight), x, out),
+        }
+    }
+
+    /// The `pre` of `rows` rows that the previous sublayer's mix carries, or, without one, the first sublayer's: `[1, 0, …, 0]`.
+    fn previous<'m>(&self, rows: usize, previous: Option<&'m Mix<Backend>>) -> Result<Pre<'m>> {
+        if let Some(pre) = previous_pre(self.params, rows, previous)? {
+            return Ok(Pre::Carried(pre));
+        }
+        let first = (0..rows * self.params.streams).map(|at| {
+            if at % self.params.streams == 0 {
+                1.0_f32
+            } else {
+                0.0
+            }
+        });
+        let bytes: Vec<u8> = first.flat_map(f32::to_ne_bytes).collect();
+        let desc = TensorDesc::new(DType::F32, [rows, self.params.streams]);
+        Ok(Pre::First(
+            self.backend.upload(&TensorView::new(desc, &bytes)?)?,
+        ))
+    }
+
     fn kernel(&self, template: &'static str) -> Kernel {
         let arguments = [self.scalar.to_string(), self.params.streams.to_string()];
         Kernel::new(Family::Residual, template, &arguments)
@@ -255,7 +329,8 @@ impl<'a> Layer<'a> {
         unsafe { base::values(self.backend, batch, self.kernel(template), grid, arguments) }
     }
 
-    /// Records the norm of `rows` rows' streams, each row as one, in `f32`.
+    /// Records the norm of `rows` rows' streams, each row as one, in `f32`; or, with `inverses`, the rows as they are, in `f32`, and
+    /// each one's inverse RMS there.
     ///
     /// # Safety
     ///
@@ -266,19 +341,26 @@ impl<'a> Layer<'a> {
         rows: usize,
         streams: &Buffer,
         out: &Buffer,
+        inverses: Option<&Buffer>,
     ) -> Result<()> {
         let width = self.params.streams * self.params.hidden;
-        let launch = base::flat_norm(self.scalar, width, rows);
-        let arguments = Arguments::default()
+        let mut launch = base::flat_norm(self.scalar, width, rows);
+        launch.kernel = launch
+            .kernel
+            .with_constants(&[(FLAT_RAW, inverses.is_some())]);
+        let mut arguments = Arguments::default()
             .buffer(0, view(streams), Use::Read)
             .buffer(1, view(out), Use::Write)
             .constant(2, self.params.norm_eps.to_ne_bytes())
             .constant(3, constant(width)?.to_ne_bytes());
+        if let Some(inverses) = inverses {
+            arguments = arguments.buffer(4, view(inverses), Use::Write);
+        }
         // SAFETY: as for this function.
         unsafe { base::launch(self.backend, batch, &launch, arguments) }
     }
 
-    /// Records what `rows` rows' mixes say: `pre`, `post` and `comb`.
+    /// Records what `rows` rows' mixes say: `pre`, `post` and `comb`; each mix first times its row's inverse RMS, with `inverses`.
     ///
     /// # Safety
     ///
@@ -290,11 +372,13 @@ impl<'a> Layer<'a> {
         rounds: i32,
         weights: &HyperWeights<Backend>,
         [mixes, pre, post, comb]: [&Buffer; 4],
+        inverses: Option<&Buffer>,
     ) -> Result<()> {
         let streams = self.params.streams;
         let template = [streams.to_string(), (streams > OWN).to_string()];
         let launch = Launch {
-            kernel: Kernel::new(Family::Residual, "weigh", &template),
+            kernel: Kernel::new(Family::Residual, "weigh", &template)
+                .with_constants(&[(WEIGH_RAW, inverses.is_some())]),
             grid: Grid::Threads([rows, 1, 1]),
             group: [rows.min(32), 1, 1],
         };
@@ -306,8 +390,11 @@ impl<'a> Layer<'a> {
             (view(post), Use::Write),
             (view(comb), Use::Write),
         ];
-        let arguments =
+        let mut arguments =
             Arguments::in_order(buffers, [rounds]).constant(7, self.params.mix_eps.to_ne_bytes());
+        if let Some(inverses) = inverses {
+            arguments = arguments.buffer(8, view(inverses), Use::Read);
+        }
         // SAFETY: as for this function.
         unsafe { base::launch(self.backend, batch, &launch, arguments) }
     }

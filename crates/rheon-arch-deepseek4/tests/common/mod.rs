@@ -2,7 +2,10 @@
 
 #![allow(dead_code, reason = "each test uses some")]
 
-use std::path::Path;
+pub mod layers;
+pub mod whole;
+
+use std::path::{Path, PathBuf};
 
 use half::bf16;
 use rheon_backend_cpu::Buffer;
@@ -26,9 +29,9 @@ pub const T: DType = DType::BF16;
 /// The compression ratio of each layer.
 pub const RATIOS: [usize; 10] = [0, 0, 2, 2, 2, 2, 1, 1, 1, 1];
 
-/// The directory of the fixtures.
-pub fn fixtures() -> &'static Path {
-    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures"))
+/// The directory of the fixtures, from this crate's tests or another's that include these.
+pub fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../rheon-arch-deepseek4/tests/fixtures")
 }
 
 /// Fixture `name`.

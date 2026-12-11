@@ -19,7 +19,8 @@ use rheon_core::{
 use rheon_experts::{MemoryReader, OnDemand, Resident};
 use rheon_layers_base::Linear;
 use rheon_layers_ffn::{
-    FeedForward, SwigluActivation as _, SwigluArithmetic, SwigluParams, SwigluWeights,
+    FeedForward, PickWeight, SwigluActivation as _, SwigluArithmetic, SwigluParams, SwigluRounding,
+    SwigluWeights,
 };
 use rheon_layers_moe::{
     ExpertRows, MoeBlock, MoeCombine as _, MoeCombinePlaced as _, MoeEarly, MoeExperts, MoeRouted,
@@ -1094,6 +1095,38 @@ fn blocks_agree_with_the_cpus_and_with_themselves() {
     }
 }
 
+/// Experts that weigh their activations by their picks' weights, and a block that then adds their outputs as they are, near the
+/// CPU's: weighing them again would miss, as the route's weights aren't one.
+#[test]
+fn blocks_that_weigh_their_activations_agree_with_the_cpus() {
+    let backend = Backend::new().unwrap();
+    let file = open();
+    let route = mixed_route();
+    let arithmetic = SwigluArithmetic {
+        rounding: SwigluRounding::Once,
+        weight: PickWeight::Activation,
+    };
+    for (case, (name, ..)) in CASES.into_iter().enumerate() {
+        let mut stack = Stack::open(&file, case);
+        stack.params.arithmetic = arithmetic;
+        let x = file.get(&format!("experts.{name}.x")).unwrap();
+        let x = x.slice(0..4).unwrap();
+        let choices = choices(Stored);
+        let got = block_on(&backend, &stack, &choices, &x, &route, Buffer::to_bytes);
+        let read = rheon_backend_cpu::Buffer::to_bytes;
+        let want = block_on(&Cpu::new(), &stack, &choices, &x, &route, read);
+        let [got, want] = [got, want].map(|bytes| floats(DType::BF16, &bytes));
+        let width = stack.params.hidden;
+        for (got, want) in got.chunks(width).zip(want.chunks(width)) {
+            let largest = want.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+            for (g, w) in got.iter().zip(want) {
+                let close = (g - w).abs() <= largest / 32.0;
+                assert!(close, "{name}: {g} instead of {w}");
+            }
+        }
+    }
+}
+
 #[test]
 fn blocks_are_the_same_split_or_whole_and_for_a_row_alone() {
     let backend = Backend::new().unwrap();
@@ -1258,10 +1291,162 @@ fn combinations_equal_the_references() {
             picks: &picks,
             y: y.bytes(),
             rows,
+            sum: Sum::Weighted,
         };
         placed_combinations(&case, parts[0].rows, &got);
         assert_ne!(combine(CombineOrder::Pick), got, "{name}");
     }
+}
+
+/// Outputs added as they are, in `f32` from `+0` in the route's order, then a shared row if there is one, rounded once: the CPU's
+/// bytes, whole, in parts, and placed.
+#[test]
+fn added_combinations_are_the_cpus() {
+    let (backend, cpu) = (Backend::new().unwrap(), Cpu::new());
+    let file = open();
+    for (name, dtype) in [("bf16", DType::BF16), ("f32", DType::F32)] {
+        let get = |part: &str| file.get(&format!("combine.{name}.{part}")).unwrap();
+        let (ids, weights, y) = (u32s(&get("ids")), get("weights"), get("y"));
+        let weights = weights.to_f32s().unwrap();
+        let [rows, top, hidden] = y.desc().shape[..] else {
+            panic!("not picks")
+        };
+        let route = Routing {
+            rows: (ids.chunks(top).zip(weights.chunks(top)))
+                .map(|(ids, weights)| RouteRow {
+                    ids: ids.iter().map(|&id| u16::try_from(id).unwrap()).collect(),
+                    weights: weights.to_vec(),
+                })
+                .collect(),
+            order: CombineOrder::ExpertId,
+        };
+        let picks: Vec<_> = (0..rows)
+            .flat_map(|row| (0..top).map(move |position| pick(row, position)))
+            .collect();
+        let params = params(dtype, hidden, 1, None);
+        let shared: Vec<f32> = (0..rows * hidden)
+            .map(|i| f32::from(u8::try_from((i * 37) % 23).unwrap()) / 7.0 - 1.5)
+            .collect();
+        let shared_bytes = bytes(dtype, &shared);
+        let shared = view(dtype, rows, &shared_bytes);
+        for with_shared in [false, true] {
+            let name = format!("{name}, shared {with_shared}");
+            let want = {
+                let outputs = cpu.upload(&y).unwrap();
+                let shared = cpu.upload(&shared).unwrap();
+                let mut out = cpu.alloc(&params.rows(rows)).unwrap();
+                let parts = [PickRows {
+                    picks: &picks,
+                    rows: &outputs,
+                }];
+                let sum = Sum::Added {
+                    shared: with_shared.then_some(&shared),
+                };
+                let queue = cpu.new_queue().unwrap();
+                let mut batch = queue.batch();
+                cpu.moe_combine(
+                    &mut batch,
+                    &params.activations(),
+                    &route,
+                    &parts,
+                    sum,
+                    &mut out,
+                )
+                .unwrap();
+                queue.commit(batch).wait_host().unwrap();
+                out.to_bytes()
+            };
+            let (outputs, shared) = (
+                backend.upload(&y).unwrap(),
+                backend.upload(&shared).unwrap(),
+            );
+            let case = Combined {
+                backend: &backend,
+                name: &name,
+                dtype,
+                params: &params,
+                route: &route,
+                picks: &picks,
+                y: y.bytes(),
+                rows,
+                sum: Sum::Added {
+                    shared: with_shared.then_some(&shared),
+                },
+            };
+            let whole = [PickRows {
+                picks: &picks,
+                rows: &outputs,
+            }];
+            let got = case.run(&whole, None);
+            same(&name, &got, &want, dtype);
+            let rest = rows_from(&backend, dtype, &y, hidden, 5..picks.len());
+            let first = rows_from(&backend, dtype, &y, hidden, 0..5);
+            let parts = [
+                PickRows {
+                    picks: &picks[5..],
+                    rows: &rest,
+                },
+                PickRows {
+                    picks: &picks[..5],
+                    rows: &first,
+                },
+            ];
+            same(&name, &case.run(&parts, None), &want, dtype);
+            placed_combinations(&case, &rest, &want);
+        }
+    }
+}
+
+/// Rows `range` of the outputs `y`, in a buffer of their own.
+fn rows_from(
+    backend: &Backend,
+    dtype: DType,
+    y: &TensorView<'_>,
+    hidden: usize,
+    range: Range<usize>,
+) -> Buffer {
+    let rows = y.bytes().chunks(hidden * dtype.size_bytes());
+    let bytes = rows
+        .skip(range.start)
+        .take(range.len())
+        .collect::<Vec<_>>()
+        .concat();
+    backend.upload(&view(dtype, range.len(), &bytes)).unwrap()
+}
+
+/// The least subnormal added to the least normal is a normal sum a step above it; a GPU that flushes the subnormal gives the least
+/// normal.
+#[test]
+fn an_added_combination_of_a_subnormal_is_the_cpus_or_flushed() {
+    let backend = Backend::new().unwrap();
+    let params = params(DType::F32, 1, 1, None);
+    let route = Routing {
+        rows: vec![RouteRow {
+            ids: vec![0, 1],
+            weights: vec![0.5, 0.5],
+        }],
+        order: CombineOrder::ExpertId,
+    };
+    let values = [f32::from_bits(1), f32::MIN_POSITIVE];
+    let rows = backend
+        .upload(&view(DType::F32, 2, &bytes(DType::F32, &values)))
+        .unwrap();
+    let picks = [pick(0, 0), pick(0, 1)];
+    let parts = [PickRows {
+        picks: &picks,
+        rows: &rows,
+    }];
+    let got = run(&backend, &params.rows(1), 0xee, |batch, out| {
+        let sum = Sum::Added { shared: None };
+        backend.moe_combine(batch, &params.activations(), &route, &parts, sum, out)
+    });
+    let got = floats(DType::F32, &got)[0];
+    let cpu = f32::from_bits(f32::MIN_POSITIVE.to_bits() + 1);
+    let bits = got.to_bits();
+    assert!(
+        bits == cpu.to_bits() || bits == f32::MIN_POSITIVE.to_bits(),
+        "{got:e}"
+    );
 }
 
 /// More picks than fit an inline argument.
@@ -2478,6 +2663,7 @@ struct Combined<'a> {
     /// Every pick's output, in order.
     y: &'a [u8],
     rows: usize,
+    sum: Sum<'a, Backend>,
 }
 
 impl Combined<'_> {
@@ -2500,12 +2686,10 @@ impl Combined<'_> {
                     parts,
                     picks,
                     landed,
-                    Sum::Weighted,
+                    self.sum,
                     out,
                 ),
-                None => {
-                    backend.moe_combine(batch, &activations, self.route, parts, Sum::Weighted, out)
-                }
+                None => backend.moe_combine(batch, &activations, self.route, parts, self.sum, out),
             },
         )
     }

@@ -17,7 +17,7 @@ use serde::Deserialize;
 
 use crate::{
     Float,
-    parts::{BATCHES, Named, bytes, evens, floats, open, save},
+    parts::{BATCHES, Named, bytes, evens, floats, open, save, step},
 };
 
 /// The name of this kind.
@@ -310,16 +310,6 @@ fn read(case: &Case, x: &Inputs, (set, row, head): (usize, usize, usize)) -> Vec
             sums.iter().map(|s| s / total).collect()
         }
     }
-}
-
-/// A step of `dtype` at `value`: the distance to the next value of its type.
-fn step(dtype: DType, value: f64) -> f64 {
-    let bits = match dtype {
-        DType::BF16 => 8,
-        _ => 24,
-    };
-    let exponent = value.abs().max(f64::MIN_POSITIVE).log2().floor();
-    2_f64.powf(exponent + 1.0 - f64::from(bits))
 }
 
 /// Terms a check computes, about: of large cases, every row's heads at a stride.
