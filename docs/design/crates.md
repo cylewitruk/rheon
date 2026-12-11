@@ -20,12 +20,13 @@ All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-expo
 | Text and the program | `tokens` (tokenizers), `chat` (chat formats and the conversation runner), `serve` (`OpenAI`'s HTTP APIs over one engine thread), `cli` (the `rheon` program: `run`, `serve`, `migrate`, `verify`) | The program detects a folder's family and builds it with the facade's builder |
 | Facade | `rheon` | Cargo features, and the ready-made engines in `rheon::ready` |
 
-`examples/qwen4`, a workspace member, quantizes a Qwen4 checkpoint's experts (`qwen4-quantize`) until a migration writes them.
+`rheon` (`cli`) runs, serves and migrates every family built in, in place of a program for each. `examples/qwen4`, a workspace
+member, quantizes a Qwen4 checkpoint's experts (`qwen4-quantize`) until a migration writes them.
 `examples/foreign-expert`, outside the workspace, is a crate that brings its own expert and its own way to pick.
 
 Planned, not built: more formats (GGUF, NVFP4), a `Topology`, a TCP transport, data,
 pipeline and tensor parallelism, paged and quantized KV caches, batching, durable checkpoints, memory budgets, an
-observer crate, conformance fixtures, serving, Python bindings and a `dyn` adapter.
+observer crate, conformance fixtures, Python bindings and a `dyn` adapter.
 
 ## Layer and model crates
 

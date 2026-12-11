@@ -245,7 +245,7 @@ Measurements name their prompts as text, in the repository: `bench/prompts/<set>
 | 3 | Text | On small offline fixtures (a tokenizer and template written for the test, and the arch crates' existing format fixtures): a text prompt's ids equal ids derived from the authors' code, not only the format's own `encode`; the reader's content, reasoning and calls; the raw path with the template removed; the ids path with no text files; a folder without a template refused for chat, naming the raw path |
 | 4 | `rheon` | On the CPU, in CI (the existing jobs, and one Linux run of the program on a made-up dense folder): every input and output option, `.tok` both ways, the end id in `--output-tokens`, calls with and without `--calls`; detection: flat and nested tags, a foreign tag on otherwise valid dimensions, a known tag with invalid settings, none, two, a family not built in, `--family`. `serve`'s library tests unchanged and a smoke test of the command; `migrate` then `verify` for each routed family, Qwen4 with `--experts`. On Metal, below |
 | 5 | Prompt sets | The `reference` and `mixed` sets in, read for private details; the GLM-5 comparison; the skill and its scripts on `rheon` |
-| 6 | The examples go | Nothing runs them; [crates](../design/crates.md), [composition](../design/composition.md#builder) (the builder, and its five slots with the choosing one), [status](../status.md) and the [roadmap](../roadmap.md) say what replaced them |
+| 6 | The examples go | Nothing runs them; [crates](../design/crates.md), [composition](../design/composition.md#builder) (the builder, and its six slots with the choosing one), [status](../status.md) and the [roadmap](../roadmap.md) say what replaced them |
 
 **On Metal (step 4):** Qwen4 `bf16` alone and on two hosts (a helper in its own process over jaccl), and GLM-5 on two hosts, each at
 its tuning: each family's reference `.tok` through `rheon --greedy` against the example it replaces, the same length and warm-up on
@@ -435,13 +435,14 @@ fixture from `tests/fixtures/prompts/generate.py`).
 ## Step 6, built
 
 **The examples go,** as [step 4's comparisons](#step-4-measured-on-metal) allow: through `rheon`, the same ids, guesses and link
-counts as through the examples, and no cost seen. `examples/glm5-flash`, `examples/chat` and `examples/serve` are gone;
+counts as through the examples, and every difference's mean below zero (Qwen4's prompt on one host within ±1%, the other five
+intervals inconclusive). `examples/glm5-flash`, `examples/chat` and `examples/serve` are gone;
 `examples/qwen4` keeps only `qwen4-quantize` and its helpers. `rheon-serve` stays a library, and the harnesses' configurations
 moved beside it (`crates/rheon-serve/harnesses.md`), served by `rheon serve`. No script, skill or CI job ran the examples, the
 measuring skill's having moved onto `rheon` in step 5.
 
 **Docs:** [crates](../design/crates.md) names what is left of the examples; [composition](../design/composition.md#builder) names
-the program over the builder, and the engine's slots, six with where it chooses tokens (`OnHost` or `OnDevice`); a migration is
+the program over the builder, and the engine's six slots, where it chooses tokens (`OnHost` or `OnDevice`) among them; a migration is
 `rheon migrate` in [experts](../design/experts.md) and GLM-5's preset; [status](../status.md) and the [roadmap](../roadmap.md)
 mark the plan done.
 

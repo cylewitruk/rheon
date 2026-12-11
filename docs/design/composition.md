@@ -81,8 +81,8 @@ collect a backend (`with_backend`), a family and its folder (`with_model::<F>`),
 what turns a folder into a model: `Family` apart from any backend, `LoadDense` or `LoadRouted` for each backend it loads on, and
 `HasText` or `HasTokenizer` for what its text files hold. Engines are still made directly too (`rheon_sched_single::Engine::new`); `rheon::ready::{routing, serving}`
 put a rank together for any architecture, backend, store and link, and the builder over them. The `rheon` program
-(`crates/rheon-cli`) detects a folder's family and runs, serves, migrates or verifies it through the builder, in place of a
-program for each family.
+(`crates/rheon-cli`) detects a folder's family, runs or serves it through the builder, and migrates or verifies its experts, in place
+of a program for each family.
 
 What it keeps:
 
