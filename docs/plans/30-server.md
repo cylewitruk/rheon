@@ -22,9 +22,11 @@ every function-tool choice, then legacy text completions. Messages comes after t
 | | Does |
 | ---- | ---- |
 | Plan 29's runner (`rheon-chat`) | Encoding, choosing, stopping (including ending at the first closed call when asked), reading the reply, token counts per field, reuse counts, log probabilities |
-| `rheon-serve` | HTTP, validation, the queue and the engine thread, wire ids and timestamps, request and reply mapping, streaming, errors, logs, the program |
+| `rheon-serve` | HTTP, validation, the queue and the engine thread, wire ids and timestamps, request and reply mapping, streaming, errors, logs |
+| `rheon-cli` | The program, `rheon serve` |
 
-`rheon-serve` depends on `rheon` (the ready-made engines) and `rheon-chat`; the facade doesn't re-export it.
+`rheon-cli` depends on `rheon` (the ready-made engines) and `rheon-serve`; `rheon-serve` depends on `rheon-chat` and `rheon-sample`;
+the facade doesn't re-export it.
 
 ## Endpoints
 
@@ -283,7 +285,7 @@ The engine is synchronous and owned by one thread; the HTTP side is asynchronous
 
 ## Configuration and logs
 
-A program, `rheon-serve`, takes the model folder, the family, the role and host settings as the ready-made examples do (layered TOML,
+The program, `rheon serve`, takes the model folder, the family, the role and host settings as `rheon run` does (layered TOML,
 `--set`), the served model id and aliases, and the address (local by default). No authentication: a bearer token is accepted and not
 checked, as harnesses send one. The request body limit (`axum`'s default is 2 MB, which long agent conversations pass) is a setting
 too, and can be turned off. So is how many Responses are held for `previous_response_id`, 256 until measured, or none; and the key that seals
@@ -365,7 +367,7 @@ Completions, tested before it is claimed.
 
 | Crate | What changes |
 | ---- | ---- |
-| `rheon-serve` (new) | The server and its program |
+| `rheon-serve` (new) | The server; its program is `rheon serve`, in `rheon-cli` |
 | `rheon-sample` | `TokenEngine::read_with`, a read with a mark and a stop flag, in place of `read_marked`; `Read.stopped` |
 | `rheon-core` | `Error::Lost`, a link stopped for good, and `Error::is_lost`, through `Upstream` |
 | `rheon-transport-jaccl` | A stopped channel's fault is `Lost`, and a landing's reader is told so |
@@ -444,14 +446,20 @@ choice, a first call closing on the limit's last id, and calls then one the limi
 joined; 25 refusals, none reaching the engine; a send budget spent mid-stream failing with what was sent. `async-openai` reads a response, a call and its continuation, and
 each terminal event of a stream.
 
-**Step 5 under way: Qwen4, one host and two.** The program, `rheon-serve` (in `examples/serve`), serves a family's ready-made
-engine alone or as the routing rank of two hosts, with the serving rank running the family's example as `--role helper`. Codex
+**Step 5 done: Qwen4 and GLM-5.3-Flash, one host and two.** The program, now `rheon serve`, serves a family's ready-made engine
+alone or as the routing rank of two hosts, with the serving rank running `rheon run --role helper`. Codex
 CLI 0.171.0 over Responses, and Pi 0.73.1 and mini-swe-agent 2.4.6 (through LiteLLM 1.112.3) over Chat Completions, each fixed a
 bug with a tool call, read its result and gave a final reply, on Qwen4 alone and on two hosts, every request answered 200, prompts
 reused across turns. Codex sends function tools only with web search and subagents off; Pi's `minimal` and `medium` efforts,
-which Qwen4 doesn't have, are marked unsupported ([the configurations](../../crates/rheon-serve/harnesses.md)). Their requests,
+which Qwen4 doesn't have, are marked unsupported ([the configurations](../../crates/rheon-serve/harnesses.md)). The same three
+did the same on GLM-5.3-Flash (4 bits, paletted copies, experts read from disk), with a task of their own, alone on a 48 GB Apple
+silicon host and on two hosts with expert stores of 24 and 33 GiB: 13 and 14 harness requests, every one answered 200, later turns
+going on from the earlier ones' prompts (Pi ran at `high`; GLM-5's efforts are `low`, `high` and `max`). On two hosts, health was
+`starting` until the serving rank answered. With the serving rank killed mid-reply, the stream, already answered 200, ended with its
+error event and no `[DONE]` (its telemetry line 500), then health was `stopped` (503) and the next request 500. Killed between
+requests, health stayed `ready` until the next request found the link gone (500). Ctrl-C between requests ended both ranks. Qwen4's requests,
 captured with an empty home folder, are fixtures each read and answered: each harness's first request, and Codex's and Pi's
-first tool result. Two hosts: health is `starting` until the serving rank answers, and requests wait; Ctrl-C lets running
+first tool result. Qwen4 on two hosts: health is `starting` until the serving rank answers, and requests wait; Ctrl-C lets running
 requests end, then closes the link, and the serving rank returns; with the serving rank killed mid-reply, the reply answers 500,
 health `stopped` (503) and the next request 500, as `Lost` says the link is gone. Emulated: an engine failing with `Lost` stops,
 its request, a queued one and a later one answering 500 and a queued stream dropped unread logged as 500; another failure leaves
@@ -462,7 +470,7 @@ resolved items of Responses requests that go on from what the server holds or se
 request the engine ran, its line (service order, prompt digest, seed, each choice's ids and finish, where a stopped read ended),
 joined by id. Tests on the made-up format: both lines of whole requests in order, with their exact ids and reuse; a refusal and a
 body that isn't JSON with the request's line alone; a read stopped after two chunks; a chain and sealed reasoning traced in plain
-text, and a message's stray envelope left as it came. Not yet: GLM-5.3-Flash; the rest of the telemetry's times and its run label
+text, and a message's stray envelope left as it came. Still open, apart from the step: the rest of the telemetry's times and its run label
 (a request header the harness can set).
 
 ## Not in this plan
