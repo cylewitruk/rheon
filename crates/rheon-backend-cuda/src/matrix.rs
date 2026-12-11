@@ -6,6 +6,8 @@ use std::sync::Arc;
 use rheon_core::{DType, DenseLayout, Error, Layout, RecordPart, Result, TensorDesc, TensorView};
 
 use rheon_layers_base::{CheckedCell, Operand, Read, Reads, Usage};
+#[cfg(feature = "quant-fp")]
+use rheon_quant_fp::BlockLayout;
 #[cfg(feature = "quant-mlx")]
 use rheon_quant_mlx::AffineLayout;
 
@@ -117,6 +119,9 @@ pub enum Values {
     /// MLX's affine format.
     #[cfg(feature = "quant-mlx")]
     Affine(crate::affine::Packed),
+    /// Small floats with block scales.
+    #[cfg(feature = "quant-fp")]
+    Blocks(crate::fp::Blocks),
 }
 
 impl Matrix {
@@ -175,6 +180,8 @@ impl Matrix {
             Values::Dense { .. } | Values::Escaped(_) => None,
             #[cfg(feature = "quant-mlx")]
             Values::Affine(packed) => Some(packed.rounds),
+            #[cfg(feature = "quant-fp")]
+            Values::Blocks(_) => Some(false),
         }
     }
 
@@ -191,23 +198,78 @@ impl Matrix {
     }
 }
 
-/// The layout products read a matrix in: the affine format's, which holds the dense one, where it is built.
-#[cfg(feature = "quant-mlx")]
-pub type MatrixLayout = AffineLayout;
-/// The layout products read a matrix in.
-#[cfg(not(feature = "quant-mlx"))]
-pub type MatrixLayout = DenseLayout;
-
-/// `layout` as a [`MatrixLayout`].
-#[cfg(feature = "quant-mlx")]
-const fn dense_layout(layout: DenseLayout) -> MatrixLayout {
-    AffineLayout::Dense(layout)
+/// The layout products read a matrix in: one of the built formats', each checked as its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatrixLayout {
+    /// Unquantized, plain or escaped.
+    Dense(DenseLayout),
+    /// MLX's affine format, quantized or paletted.
+    #[cfg(feature = "quant-mlx")]
+    Affine(AffineLayout),
+    /// Small floats with block scales.
+    #[cfg(feature = "quant-fp")]
+    Blocks(BlockLayout),
 }
 
-/// `layout` as a [`MatrixLayout`].
-#[cfg(not(feature = "quant-mlx"))]
-const fn dense_layout(layout: DenseLayout) -> MatrixLayout {
-    layout
+/// `$body`, with `$layout` the layout that `$matrix_layout` holds.
+macro_rules! each_layout {
+    ($matrix_layout:expr, |$layout:ident| $body:expr) => {
+        match $matrix_layout {
+            MatrixLayout::Dense($layout) => $body,
+            #[cfg(feature = "quant-mlx")]
+            MatrixLayout::Affine($layout) => $body,
+            #[cfg(feature = "quant-fp")]
+            MatrixLayout::Blocks($layout) => $body,
+        }
+    };
+}
+
+impl Layout for MatrixLayout {
+    fn parts(&self, rows: usize, cols: usize) -> Result<Vec<TensorDesc>> {
+        each_layout!(self, |layout| layout.parts(rows, cols))
+    }
+
+    fn quantized(&self) -> bool {
+        each_layout!(self, |layout| layout.quantized())
+    }
+
+    fn row_wise(&self) -> bool {
+        each_layout!(self, |layout| layout.row_wise())
+    }
+
+    fn encoding(&self) -> Option<&'static str> {
+        each_layout!(self, |layout| layout.encoding())
+    }
+
+    fn decoded(&self) -> Option<Self> {
+        match self {
+            Self::Dense(layout) => layout.decoded().map(Self::Dense),
+            #[cfg(feature = "quant-mlx")]
+            Self::Affine(layout) => layout.decoded().map(Self::Affine),
+            #[cfg(feature = "quant-fp")]
+            Self::Blocks(layout) => layout.decoded().map(Self::Blocks),
+        }
+    }
+}
+
+/// Each layout as its own format reads it.
+impl Stored for MatrixLayout {
+    fn matrix(
+        &self,
+        record: &Arc<Allocation>,
+        shape: [usize; 2],
+        parts: &[RecordPart],
+    ) -> Result<Matrix> {
+        each_layout!(self, |layout| layout.matrix(record, shape, parts))
+    }
+
+    fn rounds(&self) -> Option<bool> {
+        each_layout!(self, |layout| layout.rounds())
+    }
+
+    fn reads(&self, backend: &Backend, usage: Usage) -> Result<()> {
+        each_layout!(self, |layout| layout.reads(backend, usage))
+    }
 }
 
 impl Operand for Matrix {
@@ -216,12 +278,14 @@ impl Operand for Matrix {
 
     fn layout(&self) -> MatrixLayout {
         match &self.values {
-            Values::Dense { kind, .. } => dense_layout(DenseLayout::Plain(kind.dtype())),
-            Values::Escaped(escaped) => dense_layout(DenseLayout::Escaped {
+            Values::Dense { kind, .. } => MatrixLayout::Dense(DenseLayout::Plain(kind.dtype())),
+            Values::Escaped(escaped) => MatrixLayout::Dense(DenseLayout::Escaped {
                 escapes: escaped.escapes(),
             }),
             #[cfg(feature = "quant-mlx")]
-            Values::Affine(packed) => packed.stored(),
+            Values::Affine(packed) => MatrixLayout::Affine(packed.stored()),
+            #[cfg(feature = "quant-fp")]
+            Values::Blocks(blocks) => MatrixLayout::Blocks(blocks.stored()),
         }
     }
 

@@ -3,20 +3,33 @@
 use rheon_core::{
     Backend, Completion as _, DType, Queue as _, ReadBack, TensorDesc, TensorView, WeightArithmetic,
 };
-use rheon_layers_base::{BiasedLinear, Embedding, Linear};
+use rheon_layers_base::{BiasedLinear, Embedding, GroupedLinear, Linear};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
 
 mod values;
 
-use values::bytes;
+use values::{bytes, group_of, output, upload};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;
 
-trait Families: Backend + ReadBack + Linear<Affine> + BiasedLinear<Affine> + Embedding<Affine> {}
+trait Families:
+    Backend
+    + ReadBack
+    + Linear<Affine>
+    + BiasedLinear<Affine>
+    + Embedding<Affine>
+    + GroupedLinear<Affine>
+{
+}
 
 impl<B> Families for B where
-    B: Backend + ReadBack + Linear<Affine> + BiasedLinear<Affine> + Embedding<Affine>
+    B: Backend
+        + ReadBack
+        + Linear<Affine>
+        + BiasedLinear<Affine>
+        + Embedding<Affine>
+        + GroupedLinear<Affine>
 {
 }
 
@@ -54,15 +67,27 @@ struct Host {
 
 impl Host {
     fn new(rows: usize, cols: usize, bits: u8, group: usize, scale_type: DType) -> Self {
+        Self::seeded(rows, cols, bits, group, scale_type, 0)
+    }
+
+    /// The same, of other values for each `seed`.
+    fn seeded(
+        rows: usize,
+        cols: usize,
+        bits: u8,
+        group: usize,
+        scale_type: DType,
+        seed: u32,
+    ) -> Self {
         let words = rows * cols * usize::from(bits) / 32;
         let groups = rows * cols / group;
         Self {
-            weight: noise(words, 3)
+            weight: noise(words, 3 + seed)
                 .iter()
                 .flat_map(|w| w.to_le_bytes())
                 .collect(),
-            scales: bytes(scale_type, &floats(groups, 5, 0.05)),
-            biases: bytes(scale_type, &floats(groups, 7, 0.5)),
+            scales: bytes(scale_type, &floats(groups, 5 + seed, 0.05)),
+            biases: bytes(scale_type, &floats(groups, 7 + seed, 0.5)),
             rows,
             cols,
             params: AffineParams::new(bits, group).unwrap(),
@@ -95,13 +120,6 @@ impl Host {
             params: self.params,
         }
     }
-}
-
-fn upload<B: Backend>(backend: &B, dtype: DType, values: &[f32]) -> B::Buffer {
-    let bytes = bytes(dtype, values);
-    backend
-        .upload(&TensorView::new(TensorDesc::new(dtype, [values.len()]), &bytes).unwrap())
-        .unwrap()
 }
 
 /// Which product: plain, transposed, or with a bias.
@@ -275,5 +293,77 @@ fn a_row_is_the_same_alone_and_with_others() {
     let all = run(&x);
     for (at, row) in x.chunks(128).enumerate() {
         assert_eq!(run(row), all[at * 16..(at + 1) * 16], "row {at}");
+    }
+}
+
+/// The products of `x`'s groups, `[rows, groups, cols]`, with the matrices of `hosts`, one a group: `[rows, groups, outputs]`.
+fn grouped<B: Families>(backend: &B, hosts: &[Host], dtype: DType, x: &[f32]) -> Vec<u8> {
+    let matrices: Vec<_> = (hosts.iter())
+        .map(|host| Linear::<Affine>::matrix(backend, &host.tensors()).unwrap())
+        .collect();
+    let rows = x.len() / (hosts.len() * hosts[0].cols);
+    let input = upload(backend, dtype, x);
+    let desc = TensorDesc::new(dtype, [rows, hosts.len() * hosts[0].rows]);
+    output(backend, &desc, |batch, out| {
+        GroupedLinear::<Affine>::matmul_grouped(
+            backend,
+            batch,
+            dtype,
+            WeightArithmetic::Stored,
+            &matrices,
+            &input,
+            out,
+        )
+    })
+    .unwrap()
+}
+
+/// Groups of several rows, each of its own matrix, whose kernel takes rows one after another: the CPU's bytes, and each group's rows
+/// those of its own matrix's product.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn grouped_products_are_each_groups_own() {
+    let (cuda, cpu) = (Cuda::new().unwrap(), Cpu::new());
+    let (outputs, cols) = (8, 128);
+    let hosts: Vec<Host> = (0..3)
+        .map(|g| Host::seeded(outputs, cols, 4, 64, DType::BF16, 10 * g))
+        .collect();
+    assert_ne!(hosts[0].weight, hosts[1].weight);
+    let groups = hosts.len();
+    for dtype in [DType::F32, DType::BF16] {
+        let width = outputs * dtype.size_bytes();
+        for rows in [2, 5] {
+            let name = format!("{dtype:?}, {rows} rows");
+            let x = floats(rows * groups * cols, 17, 2.0);
+            let want = grouped(&cpu, &hosts, dtype, &x);
+            assert!(want.iter().any(|b| *b != 0), "{name}: zeros");
+            let got = grouped(&cuda, &hosts, dtype, &x);
+            assert_eq!(got, want, "{name}");
+            for (group, host) in hosts.iter().enumerate() {
+                let matrix = Linear::<Affine>::matrix(&cuda, &host.tensors()).unwrap();
+                let own = upload(&cuda, dtype, &group_of(&x, cols, groups, group));
+                let own = output(
+                    &cuda,
+                    &TensorDesc::new(dtype, [rows, outputs]),
+                    |batch, out| {
+                        Linear::<Affine>::matmul(
+                            &cuda,
+                            batch,
+                            dtype,
+                            WeightArithmetic::Stored,
+                            &matrix,
+                            &own,
+                            out,
+                        )
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    group_of(&got, width, groups, group),
+                    own,
+                    "{name}, group {group}"
+                );
+            }
+        }
     }
 }

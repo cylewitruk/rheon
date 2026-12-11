@@ -19,7 +19,7 @@ use rheon_core::{
 use rheon_experts::{Hosted, OnDemand, Reader, Resident};
 use rheon_experts_ssd::{Disks, Safetensors};
 use rheon_layers_moe::OnHost;
-use values::floats;
+use values::{floats, near};
 
 mod made;
 mod values;
@@ -51,24 +51,6 @@ fn on_device(dtype: DType, format: Format) -> OnDevice {
         &made,
         12,
     )
-}
-
-/// Each value within `part` of the row's largest, or the same bits.
-#[track_caller]
-fn near(name: &str, got: &[f32], want: &[f32], part: f32) {
-    assert_eq!(got.len(), want.len(), "{name}");
-    let most = part
-        * want
-            .iter()
-            .filter(|v| v.is_finite())
-            .fold(0.0_f32, |m, v| m.max(v.abs()));
-    for (at, (got, want)) in got.iter().zip(want).enumerate() {
-        let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
-        assert!(
-            same || (got - want).abs() <= most,
-            "{name}, {at}: {got} instead of {want}"
-        );
-    }
 }
 
 fn part(dtype: DType) -> f32 {

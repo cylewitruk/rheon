@@ -9,10 +9,12 @@ repository.workspace = true
 [features]
 attn = ["base", "dep:rheon-layers-attn"]
 base = ["dep:half", "dep:rheon-layers-base", "dep:rheon-sample"]
+embed = ["base", "dep:rheon-layers-embed"]
 ffn = ["base", "dep:rheon-layers-ffn"]
 moe = ["ffn", "dep:rheon-layers-moe"]
 residual = ["base", "dep:rheon-layers-residual"]
 ssm = ["base", "dep:rheon-layers-ssm"]
+quant-fp = ["base", "dep:rheon-quant-fp"]
 quant-mlx = ["base", "dep:rheon-quant-mlx"]
 
 [dependencies]
@@ -21,28 +23,32 @@ half = { workspace = true, optional = true }
 rheon-core.workspace = true
 rheon-layers-attn = { workspace = true, optional = true }
 rheon-layers-base = { workspace = true, optional = true }
+rheon-layers-embed = { workspace = true, optional = true }
 rheon-sample = { workspace = true, optional = true }
 rheon-layers-ffn = { workspace = true, optional = true }
 rheon-layers-moe = { workspace = true, optional = true }
 rheon-layers-residual = { workspace = true, optional = true }
 rheon-layers-ssm = { workspace = true, optional = true }
+rheon-quant-fp = { workspace = true, optional = true }
 rheon-quant-mlx = { workspace = true, optional = true }
 rheon-queue.workspace = true
 
 [dev-dependencies]
 half.workspace = true
 rheon-sample.workspace = true
+rheon-arch-deepseek4.workspace = true
 rheon-arch-glm5.workspace = true
 rheon-arch-llama.workspace = true
 rheon-arch-qwen35.workspace = true
 rheon-experts-ssd.workspace = true
 rheon-mixers.workspace = true
 rheon-states.workspace = true
+rheon-tokens.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
 tempfile = "3.27"
 rheon-experts.workspace = true
-rheon-backend-cpu = { workspace = true, features = ["attn", "moe", "quant-mlx", "residual", "ssm"] }
+rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "moe", "quant-fp", "quant-mlx", "residual", "ssm"] }
 
 [[test]]
 name = "base"
@@ -102,3 +108,27 @@ required-features = ["attn", "ffn", "moe", "residual", "ssm"]
 [[test]]
 name = "grown"
 required-features = ["base"]
+
+[[test]]
+name = "deepseek"
+required-features = ["attn", "embed", "ffn", "moe", "quant-fp", "residual"]
+
+[[test]]
+name = "fp"
+required-features = ["quant-fp"]
+
+[[test]]
+name = "blocks"
+required-features = ["base"]
+
+[[test]]
+name = "index"
+required-features = ["attn"]
+
+[[test]]
+name = "picked"
+required-features = ["attn"]
+
+[[test]]
+name = "ngrams"
+required-features = ["embed"]

@@ -1,0 +1,195 @@
+//! Scores of an index, picks of the best, maxima of blocks and masks of picked blocks.
+
+use std::sync::Arc;
+
+use rheon_core::{CacheRows, DType, Profile, Result, TensorDesc, backend::Backend as _};
+use rheon_layers_attn::{
+    IndexScores, MaskBlocks, PickBest, PickParams, ScoreParams, ScoredRows, check_index_scores,
+    check_mask_blocks, check_pick_best,
+};
+use rheon_layers_base::{RowBlockMax, check_row_block_max};
+
+use crate::{
+    Backend, Batch, Buffer,
+    attn::{Part, adjacent, parts},
+    base::{Element, Family, kernel, launch_over, record, u64_of},
+    kernels::{Arg, Launch},
+};
+
+const INDEX_SCORES: Family = Family::new("index_scores_f32", "index_scores_bf16");
+
+/// Threads of a block of `pick_best`, which picks a row's best.
+const PICKERS: u32 = 1024;
+
+/// Keys' rows of one sequence, each run of adjacent ones as the address of its first row, what else it reads there, and its rows.
+fn runs(keys: &[CacheRows<'_, Backend>], width: usize) -> Vec<(Arg, Vec<Arg>, usize)> {
+    let mut runs: Vec<Vec<Part<'_>>> = Vec::new();
+    for part in parts(keys).into_iter().filter(|p| p.rows > 0) {
+        match runs.last_mut() {
+            Some(run) if run.last().is_some_and(|&last| adjacent(last, part, width)) => {
+                run.push(part);
+            }
+            _ => runs.push(vec![part]),
+        }
+    }
+    (runs.iter())
+        .map(|run| {
+            let first = &run[0];
+            let held = run[1..]
+                .iter()
+                .map(|p| Arg::Held(Arc::clone(&p.buffer.0)))
+                .collect();
+            let at = Arg::At(Arc::clone(&first.buffer.0), first.start * width);
+            (at, held, run.iter().map(|p| p.rows).sum())
+        })
+        .collect()
+}
+
+/// Its sums in the CPU's order, a thread a row and key, with contraction off: the CPU's bytes, in both profiles.
+impl IndexScores for Backend {
+    fn index_scores(
+        &self,
+        batch: &mut Batch,
+        params: &ScoreParams,
+        queries: &Buffer,
+        weights: &Buffer,
+        sequences: &[ScoredRows<'_, Self>],
+        out: &mut Buffer,
+    ) -> Result<()> {
+        check_index_scores::<Self>(params, queries, weights, sequences, out)?;
+        let t = Element::new(params.dtype)?;
+        let replay = u32::from(params.profile == Profile::Replay);
+        let width = params.dim * params.dtype.size_bytes();
+        let mut launches = Vec::new();
+        let mut row = 0;
+        for s in sequences.iter().filter(|s| s.rows > 0) {
+            let mut first = 0;
+            for (keys, held, count) in runs(&s.keys, width) {
+                let mut args = vec![
+                    Arg::In(Arc::clone(&queries.0)),
+                    Arg::In(Arc::clone(&weights.0)),
+                    keys,
+                    Arg::Out(Arc::clone(&out.0)),
+                ];
+                let sizes = [row, s.rows, count, params.heads, params.dim];
+                args.extend(sizes.map(|n| Arg::U64(u64_of(n))));
+                args.extend([params.places, first].map(|n| Arg::U64(u64_of(n))));
+                args.extend([Arg::F32(params.scale), Arg::U32(replay)]);
+                args.extend(held);
+                launches.push(launch_over(self, t, INDEX_SCORES, s.rows * count, args)?);
+                first += count;
+            }
+            if first < params.places {
+                let past = params.places - first;
+                let mut args = vec![Arg::Out(Arc::clone(&out.0))];
+                let sizes = [row, s.rows, past, params.places, first];
+                args.extend(sizes.map(|n| Arg::U64(u64_of(n))));
+                let function = kernel(self, "scores_past")?;
+                launches.push(Launch::over(
+                    &self.device,
+                    function,
+                    u64_of(s.rows * past),
+                    args,
+                )?);
+            }
+            row += s.rows;
+        }
+        for launch in launches {
+            record(batch, launch);
+        }
+        Ok(())
+    }
+}
+
+/// A block a row: a radix select of the `keep`-th best key, then the places it keeps in order. The CPU's picks.
+impl PickBest for Backend {
+    fn pick_best(
+        &self,
+        batch: &mut Batch,
+        params: &PickParams,
+        scores: &Buffer,
+        counts: &Buffer,
+        mask: Option<&Buffer>,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let rows = check_pick_best::<Self>(params, scores, counts, mask, out)?;
+        let args = vec![
+            Arg::In(Arc::clone(&scores.0)),
+            Arg::In(Arc::clone(&counts.0)),
+            mask.map_or(Arg::Null, |mask| Arg::In(Arc::clone(&mask.0))),
+            Arg::Out(Arc::clone(&out.0)),
+            Arg::U64(u64_of(params.places)),
+            Arg::U64(u64_of(params.keep)),
+        ];
+        let function = kernel(self, "pick_best")?;
+        let launch = Launch::blocks(&self.device, function, u64_of(rows), PICKERS, args)?;
+        record(batch, launch);
+        Ok(())
+    }
+}
+
+impl MaskBlocks for Backend {
+    fn mask_blocks(
+        &self,
+        batch: &mut Batch,
+        params: &PickParams,
+        block: usize,
+        picks: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let rows = check_mask_blocks::<Self>(params, block, picks, out)?;
+        let blocks = params.places.div_ceil(block);
+        if rows == 0 || blocks == 0 {
+            return Ok(());
+        }
+        // Zeros, as allocated.
+        let marks = self.alloc(&TensorDesc::new(DType::U32, [rows, blocks]))?;
+        let mut args = vec![
+            Arg::In(Arc::clone(&picks.0)),
+            Arg::Out(Arc::clone(&marks.0)),
+        ];
+        args.extend([rows, params.keep, blocks].map(|n| Arg::U64(u64_of(n))));
+        let mark = Launch::over(
+            &self.device,
+            kernel(self, "mask_mark")?,
+            u64_of(rows * params.keep),
+            args,
+        )?;
+        let mut args = vec![Arg::In(marks.0), Arg::Out(Arc::clone(&out.0))];
+        args.extend([rows, params.places, blocks, block].map(|n| Arg::U64(u64_of(n))));
+        let places = Launch::over(
+            &self.device,
+            kernel(self, "mask_places")?,
+            u64_of(rows * params.places),
+            args,
+        )?;
+        record(batch, mark);
+        record(batch, places);
+        Ok(())
+    }
+}
+
+/// A thread a block, by the values' bits: the CPU's bytes.
+impl RowBlockMax for Backend {
+    fn row_block_max(
+        &self,
+        batch: &mut Batch,
+        width: usize,
+        block: usize,
+        x: &Buffer,
+        out: &mut Buffer,
+    ) -> Result<()> {
+        let rows = check_row_block_max::<Self>(width, block, x, out)?;
+        let blocks = width.div_ceil(block);
+        let mut args = vec![Arg::In(Arc::clone(&x.0)), Arg::Out(Arc::clone(&out.0))];
+        args.extend([rows, width, block, blocks].map(|n| Arg::U64(u64_of(n))));
+        let launch = Launch::over(
+            &self.device,
+            kernel(self, "row_block_max")?,
+            u64_of(rows * blocks),
+            args,
+        )?;
+        record(batch, launch);
+        Ok(())
+    }
+}

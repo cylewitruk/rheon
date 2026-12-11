@@ -20,12 +20,20 @@ mod attn;
 #[cfg(feature = "base")]
 mod base;
 #[cfg(feature = "base")]
+mod blocks;
+#[cfg(feature = "base")]
 mod choose;
 mod device;
+#[cfg(feature = "embed")]
+mod embed;
 #[cfg(feature = "base")]
 mod escaped;
 #[cfg(feature = "ffn")]
 mod ffn;
+#[cfg(feature = "quant-fp")]
+mod fp;
+#[cfg(feature = "attn")]
+mod index;
 #[cfg(feature = "base")]
 mod kernels;
 #[cfg(feature = "attn")]

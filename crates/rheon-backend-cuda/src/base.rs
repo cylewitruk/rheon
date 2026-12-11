@@ -12,14 +12,15 @@ use rheon_core::{
 };
 use rheon_layers_base::{
     Add, AddTerm, BestTokens, BiasedLinear, Binary, CopyRows, DecideTokens, Elementwise, Embedding,
-    ExactLinear, Linear, LowRankProduct, NormParams, Operation, RmsNorm, RmsNormOnce, Unary, Usage,
+    ExactLinear, GroupedLinear, Linear, LowRankProduct, NormParams, Operation, RmsNorm,
+    RmsNormOnce, Unary, Usage,
 };
 use rheon_queue::worker::HostCheck;
 
 use crate::{
     Backend, Batch, Buffer,
     kernels::{Arg, Launch},
-    matrix::{Matrix, Values},
+    matrix::{self, Matrix, Values},
     memory::Allocation,
     queue::{Command, Step},
 };
@@ -89,6 +90,7 @@ macro_rules! family {
 }
 
 const MATMUL: Family = family!("matmul");
+const MATMUL_WIDE: Family = family!("matmul_wide");
 const MATMUL_BIASED: Family = family!("matmul_biased");
 const MATMUL_TRANSPOSED: Family = family!("matmul_transposed");
 const EMBED: Family = family!("embed");
@@ -155,6 +157,99 @@ impl Backend {
         })
     }
 
+    /// Encodes `out = x · matrixᵀ` in `f32`, not rounded, for a dense matrix.
+    fn wide(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        arithmetic: WeightArithmetic,
+        matrix: &Matrix,
+        [x, out]: [&Buffer; 2],
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        let rows = t.rows(x, matrix.cols())?;
+        TensorDesc::new(DType::F32, [rows, matrix.rows()]).check_bytes(out.byte_len())?;
+        let usage = Usage::new(Operation::Forward, dtype, arithmetic);
+        // A decode the product reads, with it or not at all.
+        batch.atomically(|batch| {
+            let matrix = matrix::read(self, batch, usage, matrix)?;
+            let Values::Dense { weight, kind } = matrix.values() else {
+                return Err(Error::Unsupported(
+                    "products with f32 outputs of quantized matrices, on CUDA",
+                ));
+            };
+            let mut args = vec![
+                Arg::In(Arc::clone(&x.0)),
+                weight.arg(),
+                kind.arg(),
+                Arg::Out(Arc::clone(&out.0)),
+            ];
+            args.extend([rows, matrix.cols(), matrix.rows()].map(|n| Arg::U64(u64_of(n))));
+            let launch = launch_over(self, t, MATMUL_WIDE, rows * matrix.rows(), args)?;
+            record(batch, launch);
+            Ok(())
+        })
+    }
+
+    /// Encodes the products of `x`'s groups, `[rows, groups, inputs]`, with `matrices`, one a group, into `out`, `[rows, groups,
+    /// outputs]`: a launch a group, on its slice of each row, or a launch a row of it for a format whose kernel takes rows only one
+    /// after another.
+    fn grouped(
+        &self,
+        batch: &mut Batch,
+        dtype: DType,
+        arithmetic: WeightArithmetic,
+        matrices: &[Matrix],
+        [x, out]: [&Buffer; 2],
+    ) -> Result<()> {
+        let t = Element::new(dtype)?;
+        let Some(first) = matrices.first() else {
+            return Err(Error::Shape("grouped products of no groups".into()));
+        };
+        let [outputs, inputs] = [first.rows(), first.cols()];
+        if matrices
+            .iter()
+            .any(|m| [m.rows(), m.cols()] != [outputs, inputs])
+        {
+            return Err(Error::Shape("groups' matrices of unlike shapes".into()));
+        }
+        let groups = matrices.len();
+        let rows = t.rows(x, groups * inputs)?;
+        TensorDesc::new(dtype, [rows, groups * outputs]).check_bytes(out.byte_len())?;
+        let (size, strides) = (dtype.size_bytes(), [groups * inputs, groups * outputs]);
+        let usage = Usage::new(Operation::Turns, dtype, arithmetic);
+        // Decodes the products read, with them or not at all.
+        batch.atomically(|batch| {
+            for (group, matrix) in matrices.iter().enumerate() {
+                let matrix = matrix::read(self, batch, usage, matrix)?;
+                let (launches, each) = if takes_strides(matrix.values()) {
+                    (1, rows)
+                } else {
+                    (rows, 1)
+                };
+                for row in 0..launches {
+                    let at = |stride: usize, width: usize| (row * stride + group * width) * size;
+                    let [x_at, out_at] = [at(strides[0], inputs), at(strides[1], outputs)];
+                    let args = [
+                        Arg::At(Arc::clone(&x.0), x_at),
+                        Arg::OutAt(Arc::clone(&out.0), out_at),
+                    ];
+                    let launch = launch_of(
+                        self,
+                        batch,
+                        (t, arithmetic),
+                        (false, None),
+                        &matrix,
+                        args,
+                        (each, strides),
+                    )?;
+                    record(batch, launch);
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Encodes the rows of `matrix` that `tokens` name into `out`, once the tokens are checked.
     fn embedding(
         &self,
@@ -176,7 +271,7 @@ impl Backend {
         // A decode the embedding reads, with it or not at all.
         batch.atomically(|batch| {
             let usage = Usage::new(Operation::Embedding, dtype, WeightArithmetic::Stored);
-            let matrix = crate::matrix::read(self, batch, usage, matrix)?;
+            let matrix = matrix::read(self, batch, usage, matrix)?;
             let launch = match matrix.values() {
                 Values::Dense { weight, kind } => {
                     let mut args = vec![weight.arg(), kind.arg(), ids, to];
@@ -184,6 +279,10 @@ impl Backend {
                     launch_over(self, t, EMBED, rows * matrix.cols(), args)?
                 }
                 Values::Escaped(_) => return Err(stored_escaped()),
+                #[cfg(feature = "quant-fp")]
+                Values::Blocks(_) => {
+                    return Err(crate::fp::refused(Operation::Embedding));
+                }
                 #[cfg(feature = "quant-mlx")]
                 Values::Affine(packed) => {
                     let mut args: Vec<Arg> = packed.args()?.into();
@@ -199,11 +298,11 @@ impl Backend {
                     )?
                 }
             };
-            batch.steps.push(Step::Check(Check {
-                tokens: Arc::clone(&tokens.0),
+            batch.steps.push(Step::Check(Check::Tokens(Tokens {
+                written: Arc::clone(&tokens.0),
                 checked: checked.0,
                 limit: matrix.rows(),
-            }));
+            })));
             record(batch, launch);
             Ok(())
         })
@@ -248,6 +347,33 @@ macro_rules! matrix_families {
                 out: &mut Buffer,
             ) -> Result<()> {
                 self.product(batch, dtype, arithmetic, true, matrix, None, [x, out])
+            }
+
+            fn matmul_wide(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                arithmetic: WeightArithmetic,
+                matrix: &Matrix,
+                x: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                self.wide(batch, dtype, arithmetic, matrix, [x, out])
+            }
+        }
+
+        $(#[$cfg])*
+        impl GroupedLinear<$format> for Backend {
+            fn matmul_grouped(
+                &self,
+                batch: &mut Batch,
+                dtype: DType,
+                arithmetic: WeightArithmetic,
+                matrices: &[Matrix],
+                x: &Buffer,
+                out: &mut Buffer,
+            ) -> Result<()> {
+                self.grouped(batch, dtype, arithmetic, matrices, [x, out])
             }
         }
 
@@ -301,6 +427,11 @@ matrix_families!(
         }
     }
 );
+matrix_families!(
+    #[cfg(feature = "quant-fp")]
+    rheon_quant_fp::BlockFloat,
+    |backend, tensors| crate::fp::matrix(backend, tensors)
+);
 
 impl CopyRows for Backend {
     fn copy_rows(
@@ -343,18 +474,36 @@ impl CopyRows for Backend {
     }
 }
 
-/// Checks tokens on the host and copies them, for a kernel that can't reject any.
+/// A check on the host, in a batch, of what the work before it wrote: it fails the batch, or writes what kernels after it read.
 #[derive(Debug)]
-pub struct Check {
-    tokens: Arc<Allocation>,
-    checked: Arc<Allocation>,
-    /// What every token has to be below.
-    limit: usize,
+pub enum Check {
+    Tokens(Tokens),
+    #[cfg(feature = "attn")]
+    Picked(crate::attn::Picked),
 }
 
 impl HostCheck for Check {
     fn run(&self) -> Result<()> {
-        let bytes = self.tokens.read()?;
+        match self {
+            Self::Tokens(tokens) => tokens.run(),
+            #[cfg(feature = "attn")]
+            Self::Picked(picked) => picked.run(),
+        }
+    }
+}
+
+/// Checks tokens on the host and copies them, for a kernel that can't reject any.
+#[derive(Debug)]
+pub struct Tokens {
+    pub written: Arc<Allocation>,
+    pub checked: Arc<Allocation>,
+    /// What every token has to be below.
+    pub limit: usize,
+}
+
+impl Tokens {
+    fn run(&self) -> Result<()> {
+        let bytes = self.written.read()?;
         for token in bytes.as_chunks().0 {
             let token = u32::from_le_bytes(*token);
             if usize::try_from(token).is_ok_and(|token| token < self.limit) {
@@ -753,8 +902,8 @@ pub fn launch_over(
 }
 
 /// A launch of `T(x · matrixᵀ + bias)`, or `T(x · matrix)` if `transposed` (without a bias), for `rows` rows of `x` into `out`,
-/// which may be places in buffers, after a decode of the matrix that `batch` gets if the product reads it decoded: the caller records
-/// both or neither. Their sizes are checked by the caller.
+/// which may be places in buffers, after a decode of the matrix that `batch` gets if the product reads it decoded, and a packing of
+/// the input if it reads it packed: the caller records all or none. Their sizes are checked by the caller.
 #[expect(clippy::too_many_arguments, reason = "the operands of a product")]
 pub fn product_launch(
     backend: &Backend,
@@ -773,47 +922,85 @@ pub fn product_launch(
         (false, Some(_)) => Operation::Biased,
     };
     let usage = Usage::new(operation, t.dtype(), arithmetic);
-    let matrix = crate::matrix::read(backend, batch, usage, matrix)?;
+    let matrix = matrix::read(backend, batch, usage, matrix)?;
     read_launch(
-        backend, t, arithmetic, transposed, &matrix, bias, args, rows,
+        backend, batch, t, arithmetic, transposed, &matrix, bias, args, rows,
     )
 }
 
-/// [`product_launch`] with a matrix that its kernel reads as it is.
+/// [`product_launch`] with a matrix that its kernel reads as it is: a packing of the input, if it reads one, `batch` gets.
 #[expect(clippy::too_many_arguments, reason = "the operands of a product")]
 pub fn read_launch(
     backend: &Backend,
+    batch: &mut Batch,
     t: Element,
     arithmetic: WeightArithmetic,
     transposed: bool,
     matrix: &Matrix,
     bias: Option<&Buffer>,
-    [x, out]: [Arg; 2],
+    args: [Arg; 2],
     rows: usize,
+) -> Result<Launch> {
+    let ends = if transposed {
+        [matrix.rows(), matrix.cols()]
+    } else {
+        [matrix.cols(), matrix.rows()]
+    };
+    launch_of(
+        backend,
+        batch,
+        (t, arithmetic),
+        (transposed, bias),
+        matrix,
+        args,
+        (rows, ends),
+    )
+}
+
+/// [`read_launch`] of rows `strides` values apart in the input and in the output: a dense or block product's forward rows may be
+/// any, others' follow each other.
+fn launch_of(
+    backend: &Backend,
+    batch: &mut Batch,
+    (t, arithmetic): (Element, WeightArithmetic),
+    (transposed, bias): (bool, Option<&Buffer>),
+    matrix: &Matrix,
+    [x, out]: [Arg; 2],
+    (rows, strides): (usize, [usize; 2]),
 ) -> Result<Launch> {
     let (from, to) = if transposed {
         (matrix.rows(), matrix.cols())
     } else {
         (matrix.cols(), matrix.rows())
     };
+    let apart = rows > 1 && strides != [from, to];
     let shape = [rows, from, to].map(|n| Arg::U64(u64_of(n)));
     match matrix.values() {
         Values::Dense { weight, kind } => {
-            let family = match (transposed, bias) {
-                (true, _) => MATMUL_TRANSPOSED,
-                (false, None) => MATMUL,
-                (false, Some(_)) => MATMUL_BIASED,
+            let (family, any_rows) = match (transposed, bias) {
+                (true, _) => (MATMUL_TRANSPOSED, false),
+                (false, None) => (MATMUL, true),
+                (false, Some(_)) => (MATMUL_BIASED, false),
             };
+            if apart && !any_rows {
+                return Err(rows_apart());
+            }
             let mut args = vec![x, weight.arg(), kind.arg()];
             args.extend(bias.map(|bias| Arg::In(Arc::clone(&bias.0))));
             args.push(out);
             args.extend(shape);
-            let _ = arithmetic;
+            if any_rows {
+                args.extend(strides.map(|n| Arg::U64(u64_of(n))));
+            }
+            let _ = (arithmetic, &batch);
             launch_over(backend, t, family, rows * to, args)
         }
         Values::Escaped(_) => Err(stored_escaped()),
         #[cfg(feature = "quant-mlx")]
         Values::Affine(packed) => {
+            if apart {
+                return Err(rows_apart());
+            }
             let name = packed.product(t, arithmetic, transposed)?;
             let mut args = vec![x];
             args.extend(packed.args()?);
@@ -830,7 +1017,37 @@ pub fn read_launch(
                 args,
             )
         }
+        #[cfg(feature = "quant-fp")]
+        Values::Blocks(blocks) => match (transposed, bias) {
+            (true, _) => Err(crate::fp::refused(Operation::Transposed)),
+            (false, Some(_)) => Err(crate::fp::refused(Operation::Biased)),
+            (false, None) => blocks.product(
+                backend,
+                batch,
+                (t, arithmetic),
+                [to, from],
+                [x, out],
+                (rows, strides),
+            ),
+        },
     }
+}
+
+/// Whether forward products of `values` take rows any number of values apart.
+const fn takes_strides(values: &Values) -> bool {
+    match values {
+        Values::Dense { .. } => true,
+        Values::Escaped(_) => false,
+        #[cfg(feature = "quant-mlx")]
+        Values::Affine(_) => false,
+        #[cfg(feature = "quant-fp")]
+        Values::Blocks(_) => true,
+    }
+}
+
+/// Rows that don't follow each other, in a product whose kernel takes only those that do.
+const fn rows_apart() -> Error {
+    Error::Unsupported("rows apart in this product, on CUDA")
 }
 
 /// Records the RMS norm of each row of `x` into `out`: `T(weight · T(x · r))`, or with one rounding unless `twice`.
@@ -874,7 +1091,7 @@ pub fn stored_escaped() -> Error {
 }
 
 /// An unquantized matrix: an escaped one decoded on the host.
-fn dense(backend: &Backend, tensors: &rheon_core::DenseTensors<'_>) -> Result<Matrix> {
+pub fn dense(backend: &Backend, tensors: &rheon_core::DenseTensors<'_>) -> Result<Matrix> {
     let values = tensors.plain_bytes()?;
     let view = rheon_core::TensorView::new(
         TensorDesc::new(tensors.layout().dtype(), tensors.shape()),
