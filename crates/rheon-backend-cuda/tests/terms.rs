@@ -1,4 +1,5 @@
-//! Terms on products and feed-forward layers against the CPU backend: its bytes, but where the device's `exp` differs.
+//! Terms on products, feed-forward layers and SwiGLU's activation against the CPU backend: its bytes, but where the device's `exp`
+//! differs.
 
 use rheon_core::{
     Backend, Completion as _, DType, Dense, DenseMatrix, Queue as _, ReadBack, TensorDesc,
@@ -7,11 +8,13 @@ use rheon_core::{
 use rheon_layers_base::{
     AddAt, AddTerm, BiasedLinear, Linear, LowRank, LowRankProduct, LowRankRecord, Product, TermUse,
 };
-use rheon_layers_ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights};
+use rheon_layers_ffn::{
+    FeedForward, PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding, SwigluWeights,
+};
 
 mod values;
 
-use values::{bytes, pattern, same};
+use values::{bytes, function_limit, pattern, same};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;
@@ -29,8 +32,11 @@ impl<B> Families for B where
 
 const TYPES: [DType; 2] = [DType::F32, DType::BF16];
 
-fn cuda() -> Cuda {
-    Cuda::new().unwrap()
+/// The backend checked against the CPU.
+type Device = Cuda;
+
+fn cuda() -> Device {
+    Device::new().unwrap()
 }
 
 fn upload<B: Backend>(backend: &B, dtype: DType, values: &[f32]) -> B::Buffer {
@@ -204,6 +210,7 @@ fn feed_forward<B: Families>(
     backend: &B,
     (t, rows, [hidden, inner]): (DType, usize, [usize; 2]),
     terms: Option<bool>,
+    arithmetic: SwigluArithmetic,
 ) -> Vec<u8> {
     let params = SwigluParams {
         dtype: t,
@@ -211,7 +218,7 @@ fn feed_forward<B: Families>(
         intermediate: inner,
         clamp: None,
         stacked: false,
-        arithmetic: SwigluArithmetic::DEFAULT,
+        arithmetic,
     };
     let weights = SwigluWeights {
         gate: matrix(backend, [inner, hidden], 13),
@@ -272,16 +279,89 @@ fn a_feed_forward_layers_terms_agree_with_the_cpus_and_at_their_identity_are_the
         for (rows, widths) in [(1, [8, 12]), (3, [64, 96])] {
             let call = (t, rows, widths);
             let name = format!("{t:?}, {widths:?}");
-            let got = feed_forward(&cuda, call, Some(false));
+            let default = SwigluArithmetic::DEFAULT;
+            let got = feed_forward(&cuda, call, Some(false), default);
             same(
                 t,
                 &got,
-                &feed_forward(&cpu, call, Some(false)),
+                &feed_forward(&cpu, call, Some(false), default),
                 limit,
                 &name,
             );
-            let plain = feed_forward(&cuda, call, None);
-            assert_eq!(feed_forward(&cuda, call, Some(true)), plain, "{name}");
+            let plain = feed_forward(&cuda, call, None, default);
+            assert_eq!(
+                feed_forward(&cuda, call, Some(true), default),
+                plain,
+                "{name}"
+            );
+        }
+    }
+}
+
+/// SwiGLU's activation of `arithmetic` on rows of gate and up values of `t`, of every sign and size, clamped at `clamp` if given.
+fn activation<B: Families>(
+    backend: &B,
+    t: DType,
+    arithmetic: SwigluArithmetic,
+    clamp: Option<f32>,
+) -> Vec<u8> {
+    let (rows, inner) = (5, 96);
+    let params = SwigluParams {
+        dtype: t,
+        hidden: 8,
+        intermediate: inner,
+        clamp,
+        stacked: false,
+        arithmetic,
+    };
+    let gate = upload(backend, t, &pattern(rows * inner, 23));
+    let up = upload(backend, t, &pattern(rows * inner, 24));
+    let out = backend.alloc(&params.inner(rows)).unwrap();
+    run(backend, out, |batch, out| {
+        backend.swiglu(batch, &params, &gate, &up, out).unwrap();
+    })
+}
+
+/// Each choice of SwiGLU's arithmetic, its activation alone and in a layer, near the CPU's where `silu` takes the device's `exp`:
+/// the activation within that through two products, and in `bf16` nine values in ten its very bytes, which the other rounding
+/// misses. A dense layer weighs nothing: either place of a pick's weight is the same layer.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn each_arithmetic_of_a_swiglu_agrees_with_the_cpus() {
+    let (cuda, cpu) = (cuda(), Cpu::new());
+    for t in TYPES {
+        for rounding in [SwigluRounding::Twice, SwigluRounding::Once] {
+            for weight in [PickWeight::Output, PickWeight::Activation] {
+                let arithmetic = SwigluArithmetic { rounding, weight };
+                for clamp in [None, Some(7.0)] {
+                    let name = format!("{t:?}, {arithmetic:?}, clamp {clamp:?}");
+                    let want = activation(&cpu, t, arithmetic, clamp);
+                    assert!(want.iter().any(|b| *b != 0), "{name}: zeros");
+                    let got = activation(&cuda, t, arithmetic, clamp);
+                    same(t, &got, &want, 2 * function_limit(t), &name);
+                    if t == DType::BF16 {
+                        let (got, want) = (got.as_chunks::<2>().0, want.as_chunks::<2>().0);
+                        let equal = got.iter().zip(want).filter(|(g, w)| g == w).count();
+                        assert!(equal * 10 >= want.len() * 9, "{name}: {equal} the CPU's");
+                    }
+                }
+                let limit = if t == DType::F32 { 64 } else { 2 };
+                let call = (t, 3, [64, 96]);
+                let name = format!("{t:?}, {arithmetic:?}, a layer");
+                let got = feed_forward(&cuda, call, None, arithmetic);
+                same(
+                    t,
+                    &got,
+                    &feed_forward(&cpu, call, None, arithmetic),
+                    limit,
+                    &name,
+                );
+                let unweighted = SwigluArithmetic {
+                    rounding,
+                    weight: PickWeight::Output,
+                };
+                assert_eq!(got, feed_forward(&cuda, call, None, unweighted), "{name}");
+            }
         }
     }
 }

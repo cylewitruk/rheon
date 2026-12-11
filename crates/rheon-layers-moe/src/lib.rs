@@ -236,6 +236,23 @@ pub fn request<B: Backend>(
     Ok(rows.collect())
 }
 
+/// Each pick's weight, in [`pick_order`], where a SwiGLU's activation applies it ([`PickWeight::Activation`]); `None` where it
+/// doesn't. An expert without weights weighs its picks by 1.
+pub fn pick_weights<B: Backend>(
+    params: &SwigluParams,
+    experts: &[ExpertRows<B>],
+) -> Option<Vec<f32>> {
+    let weighs = params.arithmetic.weight == PickWeight::Activation;
+    weighs.then(|| {
+        (experts.iter())
+            .flat_map(|expert| match &expert.weights[..] {
+                [] => vec![1.0; expert.picks.len()],
+                given => given.to_vec(),
+            })
+            .collect()
+    })
+}
+
 /// The picks that `experts` serve, in the order [`MoeExperts::moe_experts`] writes their outputs.
 pub fn pick_order<B: Backend>(experts: &[ExpertRows<B>]) -> Vec<PickId> {
     experts

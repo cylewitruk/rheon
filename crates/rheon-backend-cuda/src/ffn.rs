@@ -8,7 +8,7 @@ use rheon_core::{
 };
 use rheon_layers_base::Linear;
 use rheon_layers_ffn::{
-    ExactFeedForward, FeedForward, SwigluActivation, SwigluParams, SwigluWeights,
+    ExactFeedForward, FeedForward, SwigluActivation, SwigluParams, SwigluRounding, SwigluWeights,
 };
 
 use crate::{
@@ -29,7 +29,6 @@ impl SwigluActivation for Backend {
         up: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        params.arithmetic.check_default()?;
         let t = Element::new(params.dtype)?;
         let rows = t.rows(gate, params.intermediate)?;
         let inner = params.inner(rows);
@@ -40,7 +39,7 @@ impl SwigluActivation for Backend {
             Arg::In(Arc::clone(&up.0)),
             Arg::Out(Arc::clone(&out.0)),
         ];
-        let launch = swiglu_launch(self, params, args, rows * params.intermediate)?;
+        let launch = swiglu_launch(self, params, args, rows * params.intermediate, Arg::Null)?;
         record(batch, launch);
         Ok(())
     }
@@ -60,7 +59,6 @@ where
         x: &Buffer,
         out: &mut Buffer,
     ) -> Result<()> {
-        params.arithmetic.check_default()?;
         let (hidden, inner) = (params.hidden, params.intermediate);
         weights.gate.check(inner, hidden)?;
         weights.up.check(inner, hidden)?;
@@ -97,12 +95,15 @@ where
 /// Every output is computed by one thread, in a fixed order.
 impl<Q: QuantFormat> ExactFeedForward<Q> for Backend where Self: Linear<Q, Matrix = Matrix> {}
 
-/// A launch of SwiGLU's activation on `n` values of `gate` and `up` into `out`, which may be places in buffers.
+/// A launch of SwiGLU's activation on `n` values of `gate` and `up` into `out`, which may be places in buffers, rounded as `params`
+/// say; `weights`, unless null, an `f32` table of a weight for each row of `params.intermediate` values, which multiplies it before
+/// its last rounding.
 pub fn swiglu_launch(
     backend: &Backend,
     params: &SwigluParams,
     [gate, up, out]: [Arg; 3],
     n: usize,
+    weights: Arg,
 ) -> Result<Launch> {
     let t = Element::new(params.dtype)?;
     let limit = params.clamp.map_or(0.0, |limit| t.round(limit));
@@ -117,6 +118,11 @@ pub fn swiglu_launch(
             Arg::U64(u64_of(n)),
             Arg::F32(limit),
             Arg::U32(u32::from(params.clamp.is_some())),
+            Arg::U32(u32::from(
+                params.arithmetic.rounding == SwigluRounding::Once,
+            )),
+            weights,
+            Arg::U64(u64_of(params.intermediate)),
         ],
     )
 }
