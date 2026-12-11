@@ -346,9 +346,26 @@ impl Layer<'_> {
         blocks: usize,
         views: [View; 4],
     ) -> Result<()> {
-        let sizes = [index.dim, index.block, blocks];
+        let dtype = self.scalar.dtype();
+        let params = PoolParams {
+            dtype,
+            inputs: dtype,
+            width: index.dim,
+            block: index.block,
+            from: SumFrom::Negative,
+        };
+        let [values, gates, offsets, out] = views;
         // SAFETY: as for this function.
-        unsafe { pool(self.backend, batch, self.scalar, sizes, views) }
+        unsafe {
+            pool(
+                self.backend,
+                batch,
+                &params,
+                blocks,
+                [values, gates, out],
+                Some(offsets),
+            )
+        }
     }
 
     /// Records the pooled keys of the blocks that a sequence completes, and returns those of all its blocks.
@@ -744,8 +761,7 @@ impl Layer<'_> {
     }
 }
 
-/// Records the pooled rows of `blocks` whole blocks of `block` rows, `width` wide, as [`PoolGated`] pools them: values and gates of
-/// the scalar, offsets of a block, the weighted sum from `-0`.
+/// Records the pooled rows of `blocks` whole blocks of `params`, as [`PoolGated`] pools them, with the `offsets` of a block if given.
 ///
 /// # Safety
 ///
@@ -753,15 +769,25 @@ impl Layer<'_> {
 unsafe fn pool(
     backend: &Backend,
     batch: &mut Batch,
-    scalar: Scalar,
-    [width, block, blocks]: [usize; 3],
-    [values, gates, offsets, out]: [View; 4],
+    params: &PoolParams,
+    blocks: usize,
+    [values, gates, out]: [View; 3],
+    offsets: Option<View>,
 ) -> Result<()> {
+    let [width, block] = [params.width, params.block];
+    let arguments = [
+        Scalar::new(params.dtype)?.to_string(),
+        Scalar::new(params.inputs)?.to_string(),
+        offsets.is_some().to_string(),
+        (params.from == SumFrom::Positive).to_string(),
+    ];
     let launch = Launch {
-        kernel: Kernel::new(Family::Attn, "pool", &[scalar.to_string()]),
+        kernel: Kernel::new(Family::Attn, "pool", &arguments),
         grid: Grid::Threads([width, blocks, 1]),
         group: [width.min(32), 1, 1],
     };
+    // Without offsets, the kernel reads none: the values stand in for them.
+    let offsets = offsets.unwrap_or_else(|| values.clone());
     let arguments = Arguments::in_order(
         [
             (values, Use::Read),
@@ -786,20 +812,12 @@ impl PoolGated for Backend {
         out: &mut Buffer,
     ) -> Result<()> {
         let blocks = check_pool_gated::<Self>(params, values, gates, offset, out)?;
-        let Some(offset) =
-            offset.filter(|_| params.inputs == params.dtype && params.from == SumFrom::Negative)
-        else {
-            return Err(Error::Unsupported(
-                "pooling other than of values and gates of the output's type, with offsets, from -0, on Metal",
-            ));
-        };
         if blocks == 0 {
             return Ok(());
         }
-        let sizes = [params.width, params.block, blocks];
-        let views = [values, gates, offset, &*out].map(view);
+        let views = [values, gates, &*out].map(view);
         // SAFETY: the checked sizes say that the buffers hold the blocks.
-        unsafe { pool(self, batch, Scalar::new(params.dtype)?, sizes, views) }
+        unsafe { pool(self, batch, params, blocks, views, offset.map(view)) }
     }
 }
 

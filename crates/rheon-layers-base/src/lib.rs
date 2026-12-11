@@ -565,7 +565,8 @@ pub fn check_pack_blocks<B: Backend>(
 /// The largest value of each block of a row.
 pub trait RowBlockMax: Backend {
     /// Encodes `out`, `[rows, ceil(width / block)]` `f32`: of each row of `x`, `[rows, width]` `f32`, the largest of each block of
-    /// `block` values, from the first, the last block's missing values counting as -∞; NaN if one of its values isn't a number.
+    /// `block` values, from the first, the last block's missing values counting as -∞, `+0` larger than `-0`; NaN if one of its
+    /// values isn't a number.
     fn row_block_max(
         &self,
         batch: &mut Self::Batch,

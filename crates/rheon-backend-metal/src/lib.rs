@@ -102,6 +102,8 @@ pub use awake::Awake;
 pub use base::{Format, Matrix, Stored, tiles};
 #[cfg(feature = "quant-fp")]
 pub use fp::{Form, product_in};
+#[cfg(feature = "attn")]
+pub use index::{PickForm, pick_best_in};
 pub use queue::{Queue, Ran, host_time};
 pub use rheon_core::host::{Completion, Signal};
 

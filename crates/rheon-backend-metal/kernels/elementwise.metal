@@ -467,3 +467,28 @@ template <typename T>
     out[at] = static_cast<T>(float(out[at]) + added);
   }
 }
+
+// The largest of each block of `block` values of each row, `width` wide, from the first: NaN if either is NaN (`f32`'s canonical one),
+// else the larger, `+0` over `-0`; a missing value -∞. Compared by their bits alone, so that no comparison of floats flushes a
+// subnormal. A thread a block, `at.y` the row.
+template <typename S>
+[[kernel]] void row_block_max(
+    const device S* x [[buffer(0)]],
+    device S* out [[buffer(1)]],
+    const constant uint& width [[buffer(2)]],
+    const constant uint& block [[buffer(3)]],
+    uint2 at [[thread_position_in_grid]],
+    uint2 size [[threads_per_grid]]) {
+  const device S* row = x + size_t(at.y) * width;
+  const ulong first = ulong(at.x) * block, last = min(first + block, ulong(width));
+  // The bits of the largest, and its key in the values' order.
+  uint top = as_type<uint>(-INFINITY);
+  bool nan = false;
+  auto key = [](uint bits) { return (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u; };
+  for (ulong i = first; i < last; i++) {
+    const uint v = as_type<uint>(row[i]);
+    nan = nan || (v & 0x7fffffffu) > 0x7f800000u;
+    top = key(v) > key(top) ? v : top;
+  }
+  out[size_t(at.y) * size.x + at.x] = as_type<S>(nan ? 0x7fc00000u : top);
+}

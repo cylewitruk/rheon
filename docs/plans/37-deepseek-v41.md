@@ -447,6 +447,55 @@ scores; the score-error rule applies at each cutoff apart.
 | `IndexScores` | One row to a read of the keys, or eight | Four independent decoded rows apart from eight adjacent prompt rows; entries as above |
 | `PoolGated` | The general reduction, or one specialized to blocks of two rows | Width 512: a decode step completing one group, prompts of 64 and 512 rows (32 and 256 groups), with the cost of gathering the unfinished rows; a step completing none launches nothing |
 
+How 6c is built:
+
+- **`IndexScores`:** a kernel whose threadgroups each take 32 keys of a sequence and `R` of its rows, `R` 1 or 8 (the two forms;
+  measured, one row won and eight are gone). Each of 4 SIMD groups holds 8 keys' fragments in registers, loaded once for the rows; each
+  row's `q_h · k` are 8 × 8 products, heads by keys,
+  over the channels in order: the chain of multiply-adds from zero that the tile probe qualifies. A product of `bf16` values whose
+  magnitudes are both in `(2^-63, 2^63)`, or zero, is exact in `f32`, so there the chain is the CPU's sum of products in order (its
+  `-0` start is lost to the `max` with `+0`); a product past `f32`'s range rounds on the CPU and not in a fused add, which the contract
+  allows (it doesn't fix how `q_h · k` is summed). Then, as the CPU has it: `max` keeping NaN, `w_h = weights_h · scale`, each term
+  `w_h · max(...)` multiplied and then added to a sum from `+0` in head order, rounded where `Replay` rounds. So a score is the CPU's
+  bytes (NaN as NaN) where every input is in that range, `±∞` or NaN, and no product, term or sum is subnormal, which a GPU may
+  flush to zero. Where the probe fails, or `T` is `f32`, a lane form adds the products as the CPU does (`acc + q · k`, unfused), and
+  is the CPU's bytes on every input but those where a GPU flushes a subnormal. A row's bytes are its own: alone or beside others, they
+  are the same. Keys in segments take a launch per run of adjacent segments, as Qwen4's index does, for all
+  the sequence's rows; places past a sequence's held keys are written -∞ by a launch of their own (rows' visibility is
+  `PickBest`'s counts). Threadgroup memory: each SIMD group's 8 keys by 8 heads, 1 KiB.
+- **`PickBest` with a mask:** both forms take the mask by a template flag, and both rank scores by keys made from their bits alone
+  (as the threshold did), so that no GPU's flush of a subnormal changes a pick. Counting ranks each eligible place among the eligible alone
+  and writes `UNPICKED` from the number kept, the SIMD groups' kept counts added. The threshold scans the visible prefix, counts only
+  eligible places' keys, takes `min(eligible, keep)` to find from the first pass's total, applies the mask in the last pass's counts
+  and writes too, and writes the rest of a row `UNPICKED` itself. Without a mask both keep today's bytes. A public entry takes a form,
+  so both are timed at the same places: 512 of 512, 768, 769 and 1,024, at 1 to 64 rows, which sets the crossover (768 places before
+  6c; now counting up to 1,024 places for calls of at most 16 rows and up to 768 for more, `PickForm::chosen`); the threshold alone
+  past 1,024, masked or not.
+- **`RowBlockMax`:** a thread per block, its values from the first, compared by their bits: NaN (`f32`'s canonical one) if either is NaN, else the larger,
+  `+0` over `-0`; the missing ones -∞. The CPU's executor, which took `f32::max` (open on zeros), and the contract
+  now state the same rule.
+- **`MaskBlocks`:** in one atomic recording, a thread per pick marks its block in a zeroed scratch of a word a block (an atomic store, so duplicate picks are
+  one write each), skipping `UNPICKED` and blocks past `places`; then a thread per place writes its byte from its block's mark, so each
+  byte has one writer. Two launches; scratch `[rows, ceil(places / block)]` `u32`.
+- **`PoolGated`:** today's `pool` kernel takes values and gates of `T` or `f32`, the offset optional and the zero its sums start
+  from, by template arguments, so GLM-5's form keeps its bytes; the block's rows fixed at two is the form specialized to pairs
+  (measured, it didn't pay and is gone). Near the CPU's within GLM-5's bound (`exp` rounds by GPU); a channel of `-0` gives `+0` from
+  `+0` and `-0` from `-0`.
+- **Candidates:** timed as the model builds them (`RowBlockMax`, the newest block pinned by `CopyRows` across rows, `PickBest`,
+  `MaskBlocks`), a call each, with nothing fused; their launches, copies and scratch recorded.
+- **Measured:** an `index` kind in `bench/` with a piece each (`scores`, `pick`, `candidates`, `pool`), the table's cases; keys
+  contiguous and grown; the pool with each sequence's held rows, timed with both of its gathers, and a step completing no group shown
+  to gather and launch nothing; launches and copies (a blit a span) counted apart.
+- **Checked:** scores equal the CPU's bytes in both profiles, both forms, rows alone, in batches and beside other sequences, keys in
+  segments, zero keys, a partial tile and unequal key counts, with NaN, `-0` and `±∞` among the inputs; a sum whose fused add differs
+  from the CPU's (`q = [-2^127, 2^127]`, `k = [1, 2]`) shown to differ only there, the lane form the CPU's on it; a subnormal term
+  (`q = k = 2^-62`, weight `2^-8`) the CPU's or flushed to zero. Picks with and
+  without a mask equal the CPU's on identical scores, by counting and by a threshold at the same places: masks of none, some and all,
+  a byte other than 1, ties masked out, counts under and over, none and fewer eligible than `keep`, NaN and -∞. `RowBlockMax` and
+  `MaskBlocks` the CPU's bytes: a partial last block, both orders of `±0`, all `-0`, a NaN of another payload, picks past `places`, a
+  valid pick after `UNPICKED`, a duplicate. Picks from scores within the score-error rule at each cutoff; entries picked under the
+  same candidate mask on both sides.
+
 **Not in step 6:** the dense products in `f32` (compressor and head), hyper-connections with a carried `pre`, SwiGLU with weighted
 activations and the shared expert's `f32` sum, mapped n-gram ids and `KeyedGate` on Metal are step 7's; caches stored packed are
 step 9's.
@@ -761,6 +810,65 @@ Step 6b is built: the read on Metal.
   rows (128 MB a sequence at 131,072 entries, 4.4 ms of a decoded row).
 - **Not yet:** one decoded row is 1.3 times the tree's time (8 threadgroups a row, 32 split); each sequence is its own launch; reads
   of more than four sources; a cut cache read in place.
+
+Step 6c is built: the index on Metal.
+
+- **Built:** `IndexScores` in both profiles, a threadgroup scoring 32 keys of a row as the SIMD groups' 8 × 8 products where the tile
+  probe passes (`bf16`), and by lanes otherwise (`f32`, or a GPU that fails the probe); `PickBest` with a mask, by counting and by a
+  threshold, both ranking keys made from the scores' bits, chosen by places and rows (`PickForm::chosen`); `RowBlockMax` and
+  `MaskBlocks`; `PoolGated` of values and gates of `T` or `f32`, with or without offsets, from `+0` or `-0`. The CPU's `RowBlockMax`
+  and the contract now state `+0` over `-0`.
+- **Shown:** on two Apple silicon hosts' GPUs, all 360 Metal tests: scores the CPU's bytes in both profiles, rows alone and beside
+  other sequences, keys in segments, NaN, `±0` and `±∞` among the inputs; a sum past `f32`'s range differing only where the fused add
+  keeps it, and a subnormal term the CPU's or flushed; masked picks the CPU's by both forms at 300 to 5,000 places (masks of none,
+  some, all, bytes other than 1, ties, NaN, -∞, `±` subnormals); block maxima and masks of blocks the CPU's bytes; the model's
+  candidates and the entries picked under them the CPU's, from the same scores and from each backend's own; every pooling near the
+  CPU's. The bench's checkers: picks, candidates and masks exact; scores against their definition (`Replay`'s arithmetic, a step of
+  the score; `Native` in `f64`); pools within a step of their type and `2^-16` of the row's largest. Every case right on both hosts.
+- **Chosen** (paired elapsed time, the second form over the first, 95% interval of 6 blocks of 50 samples, 24 where 6 left it across
+  a bar; one Apple silicon host; the other host agrees where its intervals decide):
+
+  | Piece | Forms | Cases | Ratio | Kept |
+  | ---- | ---- | ---- | ---- | ---- |
+  | `IndexScores` | a threadgroup a row; eight rows | 1, 4 and 8 rows, 16,000 to 1,048,576 keys | 0.97 (contiguous prompts) to 1.16–1.19 (grown keys, 8 rows) | a row |
+  | `PickBest` | counting; threshold | 512 to 1,024 places, 1 to 16 rows | 1.11–1.36 unmasked; masked 1,024 not decided (0.87–1.08) | counting up to 1,024 places |
+  | `PickBest` | counting; threshold | 512 to 1,024 places, 32 and 64 rows | 1.18–1.25 at 512; 0.50–0.83 at 1,024 but 32 rows unmasked; 32 rows at 769 the same (1.01–1.05); 768, and 64 rows at 769, not decided | threshold past 768 |
+  | `PoolGated` | general; pairs | width 512, 1 to 512 rows | 0.93 (0.90–0.96, one decoded row) to 1.03 | general |
+
+  Picks were run again with 24 blocks, as most intervals at 1,024 places crossed a bar after 6; the table gives those. Where a
+  cutoff's places stayed undecided (masked 1,024 for few rows; 768, and 769 at 64 rows, for many) or no different (769 at 32 rows), the side of today's cutoff
+  stays. The
+  pairs form was across the bar for one decoded row after 24 blocks too (0.90 to 0.96), so the simpler stays; eight rows a
+  threadgroup, timed on the build before it was removed, lost on grown keys (fewer threadgroups a launch) and never won by 5%. Before
+  6c, every call counted up to 768 places.
+- **Timed** (the chosen forms, median of one call; queries of 32 heads of 128, `Replay` unless said; keys contiguous unless said):
+
+  | Scores of entries | 1 row | 4 sequences | 8 rows |
+  | ---- | ---- | ---- | ---- |
+  | 16,000 | 0.16 ms | 0.25 ms | 0.31 ms |
+  | 524,288 | 0.92 ms | 3.32 ms | 6.49 ms |
+  | 1,048,576 | 1.71 ms | 6.58 ms | 12.87 ms (`Native` 11.38) |
+  | 1,048,576 in segments of 4,096 | 4.48 ms | – | 15.11 ms |
+
+  `f32` (the lane form): 4 sequences of 16,800 keys 2.96 ms, against 0.24 ms in `bf16`. The other host, with more GPU cores, scores a
+  row of 1,048,576 in 0.92 ms and 8 rows in 6.50 ms.
+
+  | Picks and candidates | 1 row | 4 rows | 64 rows |
+  | ---- | ---- | ---- | ---- |
+  | 512 of 524,288 / 1,048,576 places | 0.40 / 0.68 ms | 0.48 / 0.92 ms | – |
+  | 512 of 1,048,576, 16,384 eligible | 0.62 ms | 0.70 ms | – |
+  | 2,048 blocks of 131,072 | 0.28 ms | 0.29 ms | – |
+  | candidates of 16,000 / 1,048,576 entries | 0.27 / 0.34 ms | 0.27 / 0.48 ms | 0.49 ms (16,000) |
+
+  A pool of width 512 takes 0.14 ms for a decoded row completing a group, and for 512 rows; a step completing none gathers and
+  launches nothing.
+- **Launches, copies and scratch:** scores a launch a run of a sequence's keys (256 for 1,048,576 in segments of 4,096), no scratch;
+  a pick by counting one launch, by a threshold ten and 1,040 bytes a row; candidates 13 launches and up to 3 copies a row (184 for 64
+  rows), scratch `rows · (12 · blocks + 4 · keep + 4)` bytes and the pick's (6.3 MB for 4 rows of 1,048,576 entries); a mask two
+  launches; a pool one launch and two copies a gathered span.
+- **Not yet:** keys in segments are a launch each (2.6 times the contiguous time for a decoded row of 1,048,576); candidates pin each
+  row's newest block by copies, 3 a row; a fused or gathered form of the masked pick (it scans every place); the dense products of the
+  compressor, and the rest of step 6's list, are step 7's.
 
 ## Design documents
 

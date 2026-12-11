@@ -574,12 +574,14 @@ impl Op {
                 let values: Vec<f32> = (x.to_f32s().chunks_exact(width))
                     .flat_map(|row| {
                         row.chunks(block).map(|values| {
-                            // NaN if any value isn't one; a missing value is -∞, which changes no maximum.
+                            // NaN if any value isn't one; `+0` over `-0`; a missing value is -∞, which changes no maximum.
                             values.iter().fold(f32::NEG_INFINITY, |top, &v| {
                                 if v.is_nan() || top.is_nan() {
                                     f32::NAN
+                                } else if v.total_cmp(&top).is_gt() {
+                                    v
                                 } else {
-                                    top.max(v)
+                                    top
                                 }
                             })
                         })
