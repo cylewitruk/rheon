@@ -182,7 +182,7 @@ synchronization. These are size and time estimates. Measure reuse between tokens
 
 1. Record real Qwen4 and GLM-5 runs at several lengths across prompts, warm decode and divergent continuations.
    Capture ordered per-source reads, visible lengths, writes, version lifetimes and when selections become available.
-   Tap GLM's existing internal choices in diagnostic runs. Time the unchanged path with recording off.
+   Collect traces in diagnostic runs. Disable recording for all timing comparisons, including the landing control.
 2. Replay those traces over page sizes, pool budgets and replacement rules. Count distinct pages, reuse distances,
    misses, dirty evictions, aligned bytes and repeated reads across tiles. Replay the resulting I/O on the target
    storage, alone and beside expert reads. Separate simulated occupancy and projected stalls from measured I/O.
@@ -190,22 +190,45 @@ synchronization. These are size and time estimates. Measure reuse between tokens
    [Plan 28](28-qwen4.md) measured the whole resident route path without this control. The difference estimates
    synchronization overhead. Measure compaction, readback and split kernels separately once built.
 
-**Proposed targets for the maintainer to decide**
+#### Recording GLM-5 reads
+
+Keep the resident op fused. Check the trace on CPU fixtures against the row IDs that
+[`Op::choose`](../../crates/rheon-backend-cpu/src/attn.rs) passes to attention. Trace the first real checkpoint on
+Metal. Copy the ranked block IDs returned by [`Layer::choose`](../../crates/rheon-backend-metal/src/attn.rs) into
+dedicated trace storage in the same batch before the scratch lanes are reused. After device qualification, capture
+CUDA's [`Backend::choose`](../../crates/rheon-backend-cuda/src/latent.rs) output the same way.
+
+Record dense ranges and unfinished tails too. Check that expanding the trace reproduces the reader's exact row
+order. Read device traces after batch completion without adding a host landing per layer. With recording off,
+verify that tracing adds no allocations, copies or synchronization.
+
+#### Performance targets
+
+Apply these initial targets per workload and backend after checking bitwise equality on qualified paths.
 
 | Comparison | Target |
 | ---- | ---- |
-| Resident against the engine before step 1 | Decode overhead within run-to-run noise, aiming for ≤1% |
+| Resident against the engine before step 1 | ≤1% decode overhead and within run-to-run noise |
 | Paged resident against resident, same context | ≤5% warm decode overhead |
 | Backed against paged resident, same KV memory budget and concurrency | At least twice as many usable history tokens, including the cost of tables, staging and pinned memory in the budget |
 | Backed against paged resident, same context where both fit | Warm time per token increases by ≤15% at the median and ≤25% at p95 |
 
-Use the traces and empty landings to project the cost against resident while paging is being built. Check the
-projection against step 2 before starting 2b. Where only backing fits, report throughput and latency against
-the workload's needs. Proceed to 2b–4 only if the maintainer accepts the evidence for a workload and budget,
-including shared-disk contention. Otherwise ship paging independently and record what would change the decision.
-Verify the projections end to end in step 3.
+Investigate and remove reproducible resident regressions before landing step 1. Paging stays opt-in even when
+it meets its target. Above 5% overhead, recommend resident for that workload, report memory savings alongside the slowdown
+and profile the overhead. Measure uninterrupted decode and rewinds separately. Consider automatic selection only
+where qualified runs show a benefit.
 
-**Early fetch experiment.** In [DeepSeek-V4.1](37-deepseek-v41.md) at `8b0462a`, layer 20 keeps up to 2,048
+Use the traces and empty landings to project the cost against resident while paging is being built. Check the
+projection against step 2 before starting 2b. If backing falls short of doubling usable history, reconsider
+the investment. If either latency target is missed, recommend backing only where the extra
+capacity justifies the cost. Where only backing fits, report throughput and latency against the workload's needs.
+Proceed to 2b–4 only if the maintainer accepts the evidence for a workload and budget, including shared-disk
+contention. Otherwise ship paging independently and record what would change the decision. Verify the projections
+end to end in step 3.
+
+#### Early fetch experiment
+
+In [DeepSeek-V4.1](37-deepseek-v41.md) at `8b0462a`, layer 20 keeps up to 2,048
 blocks of eight entries. Layers 24, 28, 32 and 36 pick up to 512 entries each inside that mask. This gives
 4–16 layers of lead time but up to 16,384 candidates. Compare fetching on demand, reusing exact picks and warming
 candidate pages within spare capacity. Count unused bytes, displaced hits and exposed waits. Preserve the actual
@@ -279,7 +302,7 @@ of sealed pages with deferred writeback under pressure, including bytes written 
 
 | Step | Work | Evidence before moving on |
 | ---- | ---- | ---- |
-| 1. Resident | Factor logical reads and appends from `rheon-states` (`Rows`, `Pooled`, `Grown`), GLM-5's state and `rheon-layers-attn`. Keep direct kernels. Record exact reads and check against fixtures. | Compare resident bytes, allocations and decode time with today's engine on qualified CPU and device paths. Check resident training gradients. |
+| 1. Resident | Factor logical reads and appends from `rheon-states` (`Rows`, `Pooled`, `Grown`), GLM-5's state and `rheon-layers-attn`. Keep direct kernels. Record exact reads, including [GLM-5's fused choices](#recording-glm-5-reads), and check against fixtures. | Compare resident bytes, allocations and decode time with today's engine on qualified CPU and device paths. Check resident training gradients. |
 | 2. Paged | After 1, build paging regardless of 2a. Add region ownership, builder choice and storage description in `PlanCtx`. Wire range, picked and multi-source reads into the attention families. | CPU first, then qualify devices per op. Check growth, rewinds, concurrent fills, GLM's ranked picks and DeepSeek's padded reductions. |
 | 2a. Decide on NVMe | After 1, [replay reads and measure empty landings](#deciding-whether-to-build-file-backing). | Record the workload, budget, estimates, measurements and decision on 2b–4. |
 | 2b. Plan and schedule a fetch | After 2 and a positive decision, implement Select, Resolve, Consume and the tile join over memory first. Validate operands and state uses. Add optional cuts and typed pass landings. Start with Qwen4. For backed GLM split pick/consume with fixed shapes and best-first order, keeping resident fused. | Whole, split and tiled calls give identical bytes on the CPU. Shared boundaries commit once. Abandonment releases pins. Actual landings stay within the reported bound. |
