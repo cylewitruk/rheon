@@ -62,6 +62,11 @@ design documents (training.md, experts.md), and this plan is retired.
 | `weights-safetensors` | Writing a checkpoint of trained base weights, as training.md says, with the staging, lock, sync and rename that contiguous copies use, moved down from `experts-ssd`, which then uses them from here | `Checkpoint::save` |
 | `rheon` | Ready-made trainers | `rheon::ready::train` |
 
+This plan owns the shared keyed stores, replacement primitives, range requests and direct I/O above.
+If [live KV backing](41-kv-cache.md#code-and-order-of-work) needs them first, build that part here with plan 41
+and record it in both plans. Training keeps resident `Rows` and its `StateBack`. Qualify backward and replay over
+paged or backed rows separately against the resident gradients.
+
 ## The backward plan
 
 **Declared per stage, derived in core.** Each planned stage carries its backward declaration (`Grads`), set by whoever plans it, since
@@ -1042,7 +1047,7 @@ one step here: sequences longer than a step, and states' gradients between steps
   store of their own (`Resident`, `rheon-train`): each trained record's optimizer state and count, read while work is pending and
   replaced only when an update publishes; the parameters stay the model's records. A term kind rebuilds its record from new
   parameter tensors (`TermBack::rebuilt`, beside `params` and `gradients`); one whose parameters aren't buffers gives none, and has
-  nothing to step. Generalizing the expert stores over a key comes with `OnDemand` (step 7).
+  nothing to step. `OnDemand` (step 7) needs the shared keyed stores, which may land earlier with [plan 41](41-kv-cache.md).
 - **Sums of partials.** A record's partials are summed in two levels, as [the same bytes](#order-of-work) says: for each use, the
   sequences' partials in data order, the first written, each next added; then the uses' sums in backward's visiting order. Each
   record here has one use, so the second level's first user is GLM-5's key-and-value map of two uses (step 9).

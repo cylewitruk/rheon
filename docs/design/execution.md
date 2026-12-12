@@ -17,7 +17,7 @@ adapter can box any engine.
 | `Lower` | `rheon-core` (`lower`) | Encodes the stages it owns; lowerers compose as tuples and share one `Bindings` table |
 | `ExpertStore`, `Guesses` | `rheon-core` (`experts`) | Leases of expert slots; what a lowering tells a guesser of experts ([Experts](experts.md)) |
 | `MtpHead`, `Persist`, `ExactOn`, `Hinted` | `rheon-core` (`capability`) | Capability bounds, each with a compile-fail test |
-| `Pass` | `rheon-plan` | A plan rewrite that names the lowerer for the blocks it inserts; passes compose as tuples (`(A, B)` runs `A` then `B`, `()` is the identity) |
+| `Pass` | `rheon-plan` | A plan rewrite that names the lowerer for the blocks it inserts. Plan 41 adds optional cut preparation and landing callbacks. Passes compose as tuples (`(A, B)` runs `A` then `B`, `()` is the identity) |
 | `MoeExperts`, `MoeCombine`, `MoeBlock`, `MoeRouted`, `MoeEarly` | `rheon-layers-moe` | MoE op families. Outputs are `&mut`, so a leased expert buffer is never an output. `MoeBlock` defaults to experts into scratch, then combine; backends override it with fused kernels |
 | `Model` | `rheon-decoder` | A decoder's choices (mixer, feed-forward, experts, residual, ends) as types; `Decoder<M>` implements `Architecture` and `Drive` for any `Model` |
 | `State` | `rheon-states` | What a layer keeps of a sequence; `States` keeps all of a model's and publishes all or nothing |
@@ -80,6 +80,35 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
 - **Values go after their last reader.** `Bindings` drops a value once the stage after its last reader is lowered,
   unless a driver keeps it. About 4 GB less in a 1,024-token prompt chunk of GLM-5.3-Flash, counted from tensor sizes.
 
+### Planned attention stages for tiered storage
+
+[Plan 41](../plans/41-kv-cache.md#from-the-builder-to-the-plan) proposes a read-only storage description in `PlanCtx`.
+Paging can ship independently. The split stages and storage landings below depend on the
+[file-backing decision](../plans/41-kv-cache.md#deciding-whether-to-build-file-backing).
+The scheduler passes the builder's per-tensor choices into `Architecture::plan` before running the passes. An
+in-memory call keeps one `Attention` stage, with direct or paged operands. When a tensor needs fetching, the
+architecture declares the read and its consumer, and the storage pass inserts Resolve before that consumer.
+
+| Role and owner | Reads | Produces |
+| ---- | ---- | ---- |
+| Select, architecture | The original activation, passed inputs and any resolved index ranges | Prepared query operands, an exact read set over named sources, and the original passed outputs available at selection |
+| Resolve, storage pass on the I/O lane | A known range or a read set for a query tile | A binding for readable extents, their readiness and pins |
+| Consume, architecture | Prepared operands, the original read set and the tile's resolved binding | The tile's attention output |
+| Join, architecture | Tile outputs in query order | The complete attention output and any remaining passed outputs |
+
+The read set describes ranges or references device picks with their reader-defined shape. Give it and the resolved
+binding distinct value kinds and validate their def-use. Keep query/intermediate buffers as activation or passed
+operands with counts declared by the split form. Each original state write has one owner (normally Select). Consume
+can read staged rows. Derive indices of later users from the rewritten plan. In particular, shared picks keep their
+original consumers and lifetime. A known range can be a plan input, including a range needed before Select.
+
+For [tiled prefill](../plans/41-kv-cache.md#prefill-in-query-tiles), one Select feeds a sequence of Resolve/Consume
+pairs. Each tile produces a distinct value. The architecture joins those rows in order and emits any remaining passed
+outputs once. Use disjoint views of a reserved output where supported. A single tile can produce the final output
+directly. The CPU fixture compares whole, split and tiled forms before adding I/O.
+Each query keeps its full reduction. For dense reads the entire visible range across sources must fit at once.
+Different layers or histories can reuse that capacity once earlier consumers retire.
+
 ### Cuts and landings
 
 A router's route is produced on the device during the step. `Drive::cuts` says where a plan is cut, and
@@ -97,6 +126,23 @@ A router's route is produced on the device during the step. `Drive::cuts` says w
   listed experts before the route reaches the host and finishes the rest after it, with the same bytes.
 
 Plan, lowerers and bindings are the same across segments, and publication waits for every segment.
+
+**Planned pass landings (plan 41).** Extend `Pass` with optional preparation of cuts on the final rewritten plan
+and a typed landing handler. The defaults contribute no cuts and do no work. After staging, preparation declares
+candidate boundaries without pinning future reads. Tuple composition merges the passes' requests with
+`Drive::cuts` and the decision cut in stage order. At a shared boundary commit once, run all owners' callbacks in
+dependency order and retain the strongest cut (`Land` if any callback needs it). Dispatch each owner's payload to
+its own handler. Existing model payloads keep their type. Report potential landings as an upper bound in `landings()`
+and count actual boundaries in the run.
+
+Extend segmented encoding to decide each optional storage cut at the boundary before Resolve. Try to pin the
+resident range under [admission](../plans/41-kv-cache.md#budget-and-admission). Success removes only that pass's
+landing request. Recompute the strongest remaining cut, continuing in the open batch if none remains. Transfer the
+pin to the consuming batch or release it on abandonment. Otherwise commit the preceding segment, wait for the
+selection and initiate lookup and I/O. Reuse an already landed list for later tiles of the same selection.
+Resolve binds the result so Consume waits for readiness. A submission boundary can
+release a previous tile's pins before the next tile needs its slots. Keep the existing segmented-step failure and
+retirement rules.
 
 ## Sequence state
 
@@ -139,7 +185,9 @@ Plan, lowerers and bindings are the same across segments, and publication waits 
   its router, unless the route stays on the device. Other landings are separate (a model with tables read from disk lands
   for their token ids and gathered rows even when its expert routes stay on the device). At a route landing the host reads and
   binds the picks; lowering what follows sends each owning peer its rows, issues demand reads for local misses and
-  guesses for later layers, and lets the rest of the layer go on. Nothing else in the layer, attention included, reads a value back to the host.
+  guesses for later layers, and lets the rest of the layer go on. [Planned file-backed KV](../plans/41-kv-cache.md#paying-for-a-read)
+  can add a storage landing between an exact device selection and its consumer. Count backend-internal synchronization
+  separately, including host validation of device picks inside a batch.
 - **Judge by the latest branch.** Sending peer requests as soon as the route is known is measured, not a rule: staging
   them later shortened local work but lengthened the peer branch more, and decode got 15% slower on two Apple silicon
   hosts. A scheduling change is judged by the latest branch finish time per layer.

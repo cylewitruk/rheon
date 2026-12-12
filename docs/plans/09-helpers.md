@@ -71,14 +71,14 @@ Before a helper starts, each host checks the worst mix: its longest length, the 
 - If it doesn't fit now, it waits. Smaller ones may pass it.
 - Saved points that may go are dropped first. Nothing in use is.
 
-Caches made of pages (`kv-paged`) come here too, for conversations that outgrow their space. Each new page is counted.
+For [paged caches](41-kv-cache.md#budget-and-admission), count shared allocations once and reserve room for
+diverging tails and simultaneous reads. Plan 41 supplies the pool. This plan admits helpers against the combined peak.
 
 ## Code
 
 | Crate | Holds |
 | ---- | ---- |
 | `rheon-sched-batch` | Who takes part, shares of time, measuring |
-| `rheon-kv-paged` | Caches that grow without moving |
 | `rheon-checkpoint` | Branches that aren't complete yet |
 
 ## Tests
