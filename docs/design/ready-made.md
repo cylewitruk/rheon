@@ -49,6 +49,7 @@ A layer that reads the past is a `Mixer` (`rheon-mixers`). Two kinds in one mode
 | **Combine** (`Combine`): scores to weights | `Softmax`, `Sink` (a learned score of nothing). One's own, from steps before the softmax: a function of each score, an offset or a slope times distance per head (enough for Gemma's soft cap and ALiBi) |
 | **Head norms** (`HeadNorms`) | `NoNorms`, `RmsHeads` (queries and keys). One's own |
 | **Rotation** (`Rotation`) | `Rotary`, `PartialRotary`, `NoRotation`. See positions below |
+| **Cache storage** (planned) | Resident buffers, shared pages in memory, or pages backed by NVMe. Placement is per tensor of a source. Its reader supplies the logical order. [Composable KV caches](../plans/41-kv-cache.md) |
 | **Cache:** whose it is | A state has one layer that writes it and any number that read it (`Effect`): a layer's own, or another's. A state keeps every row, or the last that any reader needs |
 
 **Sparse.** The families agree on one thing: per row, a decision about which entries attention reads. How it is made differs in every

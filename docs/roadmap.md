@@ -57,6 +57,7 @@ Beside the order, more models and backends:
 | [From a folder, text in and out](plans/40-text-runner.md) | Done: the builder, from a model folder, over a family contract; text prompts and replies by default; one program, `rheon`, in place of the model-specific examples, which are gone |
 | [Agent benchmarks](plans/31-agent-benchmarks.md) | Planned, after 30: public agent benchmarks and trace replay |
 | [Paletted scales and biases](plans/34-paletted-scales.md) | Steps 1–4 built; two hosts decode 12.8% faster with it, the same tokens: an opt-in copy whose experts are about 8% smaller, for more slots in the same room; the mixed prompts agree (12.6% faster decode, 8.6% faster prompts); the GLM-5 preset's default |
+| [Composable KV caches](plans/41-kv-cache.md) | Planned: resident and paged state, then a budgeted NVMe backing store for live attention reads |
 | [Loaded picks first](plans/33-loaded-picks-first.md) | Planned, after paletted scales: an experiment, off by default; on in the preset if two hosts decode faster and prompts lose nothing |
 
 ## Not yet planned
@@ -70,7 +71,7 @@ What the design leaves room for, with no plan yet:
 | Backends | Kernels compiled ahead of time (`.metallib`, PTX); waits on the device; a fused shared expert; byte fixtures on other GPU generations; `f16` scales; Replay's prompt-chunk recipes |
 | Experts | More cache rules and predictors; hints from the routing rank to every rank; mapped files against direct reads, measured; a locked slot pool; GGUF and NVFP4 formats |
 | Several hosts | (A `Topology` and placement read from a file are step 3's; placement from measured rates is step 11's.) Data, pipeline and tensor parallelism; a rank that routes and serves; a group-wide failure domain; a TCP transport; a remote expert tier |
-| Caches | Paged, compressed and spilled caches |
+| Caches | Lossy cache representations |
 | Toolchain | A minimum Rust version policy |
 
 Open risks: the effort of Metal kernels for every attention kind, and testing on few kinds of hardware.
