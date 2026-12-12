@@ -74,6 +74,26 @@ counted, and the count ends with its last owner. Memory of the GPU driver and pa
 
 **Room to grow is set aside first.** Slots get what is left *after* the longest conversation that was asked for. Otherwise the first long prompt would find no memory left.
 
+### Sizing the expert pool
+
+**Open.** At `8b0462a`, `ready::parts::store` takes `store.slots` or divides `store.gib` by the largest
+local record size. Those settings describe the pool. Keep explicit sizing available as the control.
+
+From each memory budget subtract the simultaneous peak **excluding expert slots** and any allowance for the
+OS and driver still to be reserved. Include retained scratch, table caches, pinned staging and
+[link buffers](03-expert-parallel.md#memory). Count shared allocations once and separate host and device
+pools where they differ. For plan 41's paged KV, count the physical pool, tables, tails, staging and any
+writeback buffers. Keep per-read admission in plan 41 and helper admission in [plan 9](09-helpers.md#memory).
+Size the remainder in whole local slots. A rank with no local records needs none. Report any shortfall
+against the minimum above, even if a single required slot exceeds the remainder.
+
+Revisit the pressure seen in plan 40's Metal comparison. Sweep budgets and context lengths on each rank,
+varying one budget at a time and then both together. Compare cold prompts, growth across a cache allocation
+and sustained decode. Record compression, swap and pressure where available alongside GPU start delays,
+read waits, misses, bytes and token latency over the same intervals. A smaller pool can remove compression
+and spend the saving on reads. Check estimates against measured peaks and test rounding around a slot
+boundary with uneven emulated budgets. Feed the measured trade-off to [placement](11-more-hosts.md#1-better-shares).
+
 ### When memory runs out
 
 Only a real allocation that the device refuses fails a step; nothing is committed, and the error shows the table of what is in use.
