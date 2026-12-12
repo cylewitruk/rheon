@@ -1,6 +1,6 @@
 //! Chat Completions: a request to the runner's, and its choices to the reply.
 
-use std::{mem, time::Duration};
+use std::mem;
 
 use rheon_chat::{
     Choosing, Conversation, Event, Finish, Format, Report, Request, Settings, Tool, ToolChoice,
@@ -579,6 +579,16 @@ pub struct Delta {
     pub finish: Option<&'static str>,
 }
 
+impl Delta {
+    /// Whether it shows anything: text, reasoning or a call, not a role or an end alone.
+    pub fn shows(&self) -> bool {
+        self.object.get("tool_calls").is_some()
+            || ["content", "reasoning_content"]
+                .iter()
+                .any(|key| (self.object.get(*key)).is_some_and(|text| text != ""))
+    }
+}
+
 /// A choice as it is made: its events and picks of visible text become deltas, so what a stream sends and what the whole reply
 /// holds are the same deltas. Text goes in place, an unreadable call's raw text as content, a closed call as one entry with its
 /// index; an unfinished call's text is held and sent last, as content; a choice that showed nothing sends empty content.
@@ -762,7 +772,7 @@ pub struct Head<'a> {
     pub logprobs: bool,
 }
 
-/// What usage and telemetry keep of a choice once it ended.
+/// What usage keeps of a choice once it ended.
 #[derive(Clone, Copy, Debug)]
 pub struct Counts {
     /// The prompt's ids.
@@ -775,10 +785,6 @@ pub struct Counts {
     pub reasoning: usize,
     /// Why it ended.
     pub finish: Finish,
-    /// The prompt's read, its first pick chosen.
-    pub read: Duration,
-    /// The whole run.
-    pub run: Duration,
 }
 
 impl Counts {
@@ -790,8 +796,6 @@ impl Counts {
             reply: report.reply.len(),
             reasoning: report.reasoning,
             finish: report.finish,
-            read: report.read,
-            run: report.total,
         }
     }
 }

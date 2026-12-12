@@ -12,6 +12,7 @@ mod engine;
 mod error;
 mod fields;
 mod log;
+mod progress;
 mod respond;
 mod responses;
 mod seal;
@@ -30,8 +31,8 @@ use std::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, State, rejection::BytesRejection},
-    http::StatusCode,
+    extract::{self, DefaultBodyLimit, FromRequest as _, State, rejection::BytesRejection},
+    http::{HeaderValue, StatusCode},
     response::{
         IntoResponse as _, Response,
         sse::{self, KeepAlive, Sse},
@@ -40,7 +41,7 @@ use axum::{
 };
 use futures_util::{StreamExt as _, stream};
 use rheon_chat::{Format, Prepared, Request, prepare, prepare_raw};
-use rheon_sample::TokenEngine;
+use rheon_sample::{Mode, TokenEngine};
 use serde_json::{Value, json};
 use tokio::{
     sync::{
@@ -55,11 +56,15 @@ pub use log::Lines;
 pub use stamp::Stamps;
 
 use chat::{Counts, Delta, Head, Shaping, Whole};
-use engine::{Ended, Job, Out, Outcome, Queue, Refused, Status, Stop};
+use engine::{Ended, Job, Out, Queue, Refused, Status, Stop};
 use log::Log;
+use progress::Progress;
 use seal::Sealer;
 pub use seal::SealingKey;
 use store::Store;
+
+/// The request header whose value a request's telemetry line gives as its label, so that a run's requests can be told from others'.
+pub const LABEL: &str = "x-rheon-label";
 
 /// How the server serves.
 #[derive(Debug)]
@@ -191,11 +196,28 @@ where
 }
 
 impl<F: Format> Shared<F> {
-    /// A new request's telemetry line, and its trace line if traces are written.
-    fn trace(&self, endpoint: &str) -> Trace {
+    /// Starts `request`'s telemetry line, labelled as its header asks, and its trace line if traces are written; then reads its body.
+    async fn receive(
+        &self,
+        endpoint: &str,
+        request: extract::Request,
+    ) -> (Trace, Result<Bytes, BytesRejection>) {
+        let mut trace = self.trace(endpoint, request.headers().get(LABEL));
+        let body = Bytes::from_request(request, &()).await;
+        if body.is_ok() {
+            trace.mark("received_s");
+        }
+        (trace, body)
+    }
+
+    /// The telemetry line of a request arriving now, labelled `label`, and its trace line if traces are written.
+    fn trace(&self, endpoint: &str, label: Option<&HeaderValue>) -> Trace {
         let mut trace = Trace::new(self.log.clone(), endpoint);
+        let arrived = (trace.arrived - self.started).as_secs_f64();
+        trace.set("arrived_s", json!(arrived));
+        let label = label.map(|label| String::from_utf8_lossy(label.as_bytes()));
+        trace.set("label", json!(label));
         if let Some(traces) = &self.traces {
-            let arrived = self.started.elapsed().as_secs_f64();
             let line = json!({"id": null, "endpoint": endpoint, "arrived_s": arrived});
             trace.record = Some((traces.clone(), line));
         }
@@ -233,6 +255,8 @@ struct Trace {
     arrived: Instant,
     line: Value,
     written: bool,
+    /// What the engine has done of the request, once it is admitted.
+    progress: Option<Arc<Progress>>,
     /// The request's trace line, and where it goes, if traces are written.
     record: Option<(Log, Value)>,
 }
@@ -244,6 +268,7 @@ impl Trace {
             arrived: Instant::now(),
             line: json!({"endpoint": endpoint, "id": null, "encoded_s": null, "unknown": []}),
             written: false,
+            progress: None,
             record: None,
         }
     }
@@ -278,39 +303,25 @@ impl Trace {
         }
     }
 
-    /// Records what the choices did and how the request ended.
-    fn ended(&mut self, counts: &[Counts], outcome: Option<&Outcome>) {
-        let first = counts.first();
-        self.set("prompt", json!(first.map(|counts| counts.prompt)));
-        self.set("reused", json!(first.map(|counts| counts.reused)));
-        let replies: Vec<usize> = counts.iter().map(|counts| counts.reply).collect();
-        self.set("reply", json!(replies));
-        let finishes: Vec<String> = (counts.iter())
-            .map(|counts| format!("{:?}", counts.finish))
-            .collect();
-        self.set("finish", json!(finishes));
-        let seconds = |of: fn(&Counts) -> Duration| -> Vec<f64> {
-            counts
-                .iter()
-                .map(|counts| of(counts).as_secs_f64())
-                .collect()
-        };
-        self.set("read_s", json!(seconds(|counts| counts.read)));
-        self.set("run_s", json!(seconds(|counts| counts.run)));
-        if let Some(outcome) = outcome {
-            self.set("blocked_s", json!(outcome.blocked.as_secs_f64()));
-        }
+    /// Records a request admitted to the queue at `at`, whose runs `progress` follows.
+    fn admitted(&mut self, at: Instant, progress: Arc<Progress>) {
+        self.set("admitted_s", json!((at - self.arrived).as_secs_f64()));
+        self.progress = Some(progress);
     }
 
     /// Writes the line, with how the request ended.
     fn write(&mut self, status: Value) {
+        let ended = match self.progress.take() {
+            Some(progress) => progress.record(self.arrived, &mut self.line),
+            None => Instant::now(),
+        };
         if let Some((traces, mut record)) = self.record.take() {
             record["id"] = self.line["id"].clone();
             record["status"] = status.clone();
             traces.line(record);
         }
         self.line["status"] = status;
-        self.line["ended_s"] = json!(self.arrived.elapsed().as_secs_f64());
+        self.line["ended_s"] = json!((ended - self.arrived).as_secs_f64());
         self.log.line(self.line.take());
         self.written = true;
     }
@@ -422,16 +433,13 @@ impl Envelope for TextApi {
     }
 }
 
-/// A request admitted to the queue: what its reply says of it, and where its choices and outcome come from.
+/// What the reply to a request admitted to the queue says of it.
 struct Admitted {
     id: String,
     created: u64,
     logprobs: bool,
     stream: bool,
     include_usage: bool,
-    out: mpsc::Receiver<Out>,
-    done: oneshot::Receiver<Outcome>,
-    stop: StopOnDrop,
 }
 
 impl Admitted {
@@ -448,40 +456,42 @@ impl Admitted {
 /// `POST /v1/chat/completions`, whole or streamed, writing one telemetry line however it ends.
 async fn chat_completions<F>(
     State(shared): State<Arc<Shared<F>>>,
-    body: Result<Bytes, BytesRejection>,
+    request: extract::Request,
 ) -> Response
 where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
 {
-    let mut trace = shared.trace("chat.completions");
+    let (mut trace, body) = shared.receive("chat.completions", request).await;
     match admit(&shared, body, &mut trace).await {
         Err(error) => {
             trace.refused(&error);
             error.into_response()
         }
-        Ok(admitted) if admitted.stream => streamed::<F, ChatApi>(shared, admitted, trace),
-        Ok(admitted) => whole::<F, ChatApi>(&shared, admitted, trace).await,
+        Ok((admitted, queued)) => {
+            answer::<F, ChatApi>(shared, admitted, queued.answering(trace)).await
+        }
     }
 }
 
 /// `POST /v1/completions`, whole or streamed, writing one telemetry line however it ends.
 async fn text_completions<F>(
     State(shared): State<Arc<Shared<F>>>,
-    body: Result<Bytes, BytesRejection>,
+    request: extract::Request,
 ) -> Response
 where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
 {
-    let mut trace = shared.trace("completions");
+    let (mut trace, body) = shared.receive("completions", request).await;
     match admit_text(&shared, body, &mut trace).await {
         Err(error) => {
             trace.refused(&error);
             error.into_response()
         }
-        Ok(admitted) if admitted.stream => streamed::<F, TextApi>(shared, admitted, trace),
-        Ok(admitted) => whole::<F, TextApi>(&shared, admitted, trace).await,
+        Ok((admitted, queued)) => {
+            answer::<F, TextApi>(shared, admitted, queued.answering(trace)).await
+        }
     }
 }
 
@@ -490,7 +500,7 @@ async fn admit_text<F>(
     shared: &Shared<F>,
     body: Result<Bytes, BytesRejection>,
     trace: &mut Trace,
-) -> Result<Admitted, ApiError>
+) -> Result<(Admitted, Queued), ApiError>
 where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
@@ -511,16 +521,14 @@ where
     )
     .await
     .map_err(completions::respelled)?;
-    Ok(Admitted {
+    let admitted = Admitted {
         id,
         created,
         logprobs: queued.logprobs,
         stream: parsed.stream,
         include_usage: parsed.include_usage,
-        out: queued.out,
-        done: queued.done,
-        stop: queued.stop,
-    })
+    };
+    Ok((admitted, queued))
 }
 
 /// Reads, checks, encodes and admits a Chat Completions request.
@@ -528,7 +536,7 @@ async fn admit<F>(
     shared: &Shared<F>,
     body: Result<Bytes, BytesRejection>,
     trace: &mut Trace,
-) -> Result<Admitted, ApiError>
+) -> Result<(Admitted, Queued), ApiError>
 where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
@@ -550,16 +558,14 @@ where
         trace,
     )
     .await?;
-    Ok(Admitted {
+    let admitted = Admitted {
         id,
         created,
         logprobs: queued.logprobs,
         stream,
         include_usage,
-        out: queued.out,
-        done: queued.done,
-        stop: queued.stop,
-    })
+    };
+    Ok((admitted, queued))
 }
 
 /// A request body as JSON.
@@ -597,13 +603,64 @@ fn held<F: Format>(format: &F, request: &Request) -> Result<(), ApiError> {
     ))
 }
 
-/// A request in the queue: where its choices and outcome come from, and its stop flag.
+/// A request being answered, whole or streamed: where its outcome comes from, its stop flag and its telemetry. Dropped before its
+/// line is written (its client left), it records how the engine ended the request, if otherwise than by that: a spent budget, known as
+/// soon as the engine spends it, a failure it has sent, or the request dropped as the engine stopped. Else the line says cancelled.
+struct Answering {
+    done: oneshot::Receiver<Ended>,
+    stop: StopOnDrop,
+    trace: Trace,
+}
+
+impl Answering {
+    /// How the engine ended the request, once its choices have all come: the error it answers with, if it didn't finish.
+    async fn outcome(&mut self) -> Option<ApiError> {
+        match (&mut self.done).await {
+            Ok(ended) => unfinished(ended),
+            Err(_) => Some(stopped_during()),
+        }
+    }
+}
+
+impl Drop for Answering {
+    fn drop(&mut self) {
+        if self.trace.written {
+            return;
+        }
+        let error = if self.stop.0.spent() {
+            Some(ApiError::send_budget())
+        } else {
+            match self.done.try_recv() {
+                Ok(Ended::Done | Ended::Cancelled) | Err(TryRecvError::Empty) => None,
+                Ok(ended) => unfinished(ended),
+                Err(TryRecvError::Closed) => Some(stopped_during()),
+            }
+        };
+        if let Some(error) = error {
+            self.trace.refused(&error);
+        }
+    }
+}
+
+/// A request in the queue: where its choices come from, and what answering it takes.
 struct Queued {
     /// Whether log probabilities were asked for.
     logprobs: bool,
     out: mpsc::Receiver<Out>,
-    done: oneshot::Receiver<Outcome>,
+    done: oneshot::Receiver<Ended>,
     stop: StopOnDrop,
+}
+
+impl Queued {
+    /// Where its choices come from, and what answers it, its telemetry in `trace`.
+    fn answering(self, trace: Trace) -> (mpsc::Receiver<Out>, Answering) {
+        let answering = Answering {
+            done: self.done,
+            stop: self.stop,
+            trace,
+        };
+        (self.out, answering)
+    }
 }
 
 /// Encodes and checks a request with `prepare` off the async side, then admits `n` choices of it to the queue.
@@ -619,21 +676,30 @@ where
 {
     let prepared = {
         let format = Arc::clone(&shared.format);
-        task::spawn_blocking(move || prepare(&*format))
-            .await
-            .map_err(|error| ApiError::engine(error.to_string()))??
+        let (prepared, took) = task::spawn_blocking(move || {
+            let started = Instant::now();
+            (prepare(&*format), started.elapsed())
+        })
+        .await
+        .map_err(|error| ApiError::engine(error.to_string()))?;
+        trace.set("encoding_s", json!(took.as_secs_f64()));
+        prepared?
     };
     let logprobs = prepared.request().choosing.logprobs.is_some();
     trace.mark("encoded_s");
     // As a request would give it, so it can be sent again.
     let seed = prepared.request().choosing.seed.map(u64::cast_signed);
     trace.set("seed", json!(seed));
+    trace.set("settings", settings(&*shared.format, &prepared));
+    trace.set("prompt", json!(prepared.encoded().ids.len()));
     if shared.status.stopped() {
         return Err(ApiError::engine("the engine has stopped"));
     }
     let (sender, out) = mpsc::channel(shared.config.buffer.get());
     let (finished, done) = oneshot::channel();
     let stop = Arc::new(Stop::default());
+    let progress = Arc::new(Progress::default());
+    let admitted = Instant::now();
     shared
         .queue
         .admit(Job {
@@ -643,18 +709,40 @@ where
             out: sender,
             done: finished,
             stop: Arc::clone(&stop),
+            progress: Arc::clone(&progress),
             traced: trace.traced_id(),
         })
         .map_err(|refused| match refused {
             Refused::Full => ApiError::busy("the server is busy: its queue is full"),
             Refused::Stopped => ApiError::engine("the engine has stopped"),
         })?;
+    trace.admitted(admitted, progress);
     Ok(Queued {
         logprobs,
         out,
         done,
         stop: StopOnDrop(stop),
     })
+}
+
+/// How `prepared` chooses, resolved with `format`'s defaults, and the most ids a reply may have.
+fn settings<F: Format>(format: &F, prepared: &Prepared<F>) -> Value {
+    // As the shortest decimal that reads back the same, so as it was given.
+    let number = |x: f32| json!(x.to_string().parse::<f64>().ok());
+    let chooser = prepared.chooser(format, 0);
+    let mut settings = match chooser.mode {
+        Mode::Greedy => json!({"temperature": 0.0}),
+        Mode::Sampled(sampling) => json!({
+            "temperature": number(sampling.temperature),
+            "top_p": number(sampling.top_p),
+            "top_k": sampling.top_k,
+            "min_p": number(sampling.min_p),
+        }),
+    };
+    settings["presence_penalty"] = number(chooser.penalties.presence);
+    settings["frequency_penalty"] = number(chooser.penalties.frequency);
+    settings["max_tokens"] = json!(prepared.limit());
+    settings
 }
 
 /// A request's choices as they are made: each one's shaping, and its counts once it ended.
@@ -697,11 +785,6 @@ impl Choices {
     }
 }
 
-/// The outcome of a request, or a 500 if the engine thread dropped it.
-async fn outcome(done: &mut oneshot::Receiver<Outcome>) -> Result<Outcome, ApiError> {
-    done.await.map_err(|_| stopped_during())
-}
-
 /// What a request the engine thread dropped answers, as it stopped.
 fn stopped_during() -> ApiError {
     ApiError::engine("the engine stopped during the request")
@@ -717,15 +800,33 @@ fn unfinished(ended: Ended) -> Option<ApiError> {
     }
 }
 
+/// The reply to an admitted request, whole or streamed as it asked.
+async fn answer<F, A>(
+    shared: Arc<Shared<F>>,
+    admitted: Admitted,
+    queued: (mpsc::Receiver<Out>, Answering),
+) -> Response
+where
+    F: Format + Send + Sync + 'static,
+    F::Limits: Send + 'static,
+    A: Envelope,
+{
+    if admitted.stream {
+        streamed::<F, A>(shared, admitted, queued)
+    } else {
+        whole::<F, A>(&shared, &admitted, queued).await
+    }
+}
+
 /// A whole reply: every chunk read as it comes, then the outcome.
 async fn whole<F: Format, A: Envelope>(
     shared: &Shared<F>,
-    mut admitted: Admitted,
-    mut trace: Trace,
+    admitted: &Admitted,
+    (mut out, mut answering): (mpsc::Receiver<Out>, Answering),
 ) -> Response {
     let mut choices = Choices::default();
     let mut wholes: Vec<A::Choice> = Vec::new();
-    while let Some(out) = admitted.out.recv().await {
+    while let Some(out) = out.recv().await {
         let (choice, deltas) = choices.take(&*shared.format, &shared.config.stamps, out, A::ROLE);
         let at = choice as usize;
         wholes.resize_with(wholes.len().max(at + 1), A::Choice::default);
@@ -733,16 +834,8 @@ async fn whole<F: Format, A: Envelope>(
             A::add(&mut wholes[at], delta);
         }
     }
-    let outcome = match outcome(&mut admitted.done).await {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            trace.refused(&error);
-            return error.into_response();
-        }
-    };
-    trace.ended(&choices.counts, Some(&outcome));
-    if let Some(error) = unfinished(outcome.ended) {
-        trace.refused(&error);
+    if let Some(error) = answering.outcome().await {
+        answering.trace.refused(&error);
         return error.into_response();
     }
     let reply = A::whole(
@@ -750,17 +843,18 @@ async fn whole<F: Format, A: Envelope>(
         wholes,
         &choices.counts,
     );
-    trace.write(json!(200));
+    answering.trace.write(json!(200));
     Json(reply).into_response()
 }
 
-/// A streamed reply, its state: the request, what its choices have given, and its telemetry, which go with the stream.
+/// A streamed reply, its state: the request, what its choices have given, and what answering it takes, which go with the stream.
 struct Streaming<F: Format, A: Envelope> {
     shared: Arc<Shared<F>>,
     admitted: Admitted,
+    out: mpsc::Receiver<Out>,
+    answering: Answering,
     choices: Choices,
     sent: Vec<A::Choice>,
-    trace: Trace,
     over: bool,
     envelope: PhantomData<A>,
 }
@@ -771,7 +865,7 @@ impl<F: Format, A: Envelope> Streaming<F, A> {
         if self.over {
             return None;
         }
-        let events = if let Some(out) = self.admitted.out.recv().await {
+        let events = if let Some(out) = self.out.recv().await {
             self.chunks(out)
         } else {
             self.over = true;
@@ -789,31 +883,22 @@ impl<F: Format, A: Envelope> Streaming<F, A> {
             .resize_with(self.sent.len().max(at + 1), A::Choice::default);
         let sent = &mut self.sent[at];
         let include_usage = self.admitted.include_usage;
-        let events: Vec<sse::Event> = deltas
+        if deltas.iter().any(Delta::shows) {
+            self.answering.trace.mark("first_delta_s");
+        }
+        deltas
             .into_iter()
             .map(|delta| {
                 let chunk = A::chunk(&head, choice, &delta, sent, include_usage);
                 sse::Event::default().data(chunk.to_string())
             })
-            .collect();
-        if !events.is_empty() {
-            self.trace.mark("first_chunk_s");
-        }
-        events
+            .collect()
     }
 
     /// After the last chunk: usage and `[DONE]`, or the error, with no `[DONE]` after it.
     async fn end(&mut self) -> Vec<sse::Event> {
-        let outcome = outcome(&mut self.admitted.done).await;
-        let ended = match outcome {
-            Ok(outcome) => {
-                self.trace.ended(&self.choices.counts, Some(&outcome));
-                unfinished(outcome.ended)
-            }
-            Err(error) => Some(error),
-        };
-        if let Some(error) = ended {
-            self.trace.refused(&error);
+        if let Some(error) = self.answering.outcome().await {
+            self.answering.trace.refused(&error);
             return vec![sse::Event::default().data(error.body().to_string())];
         }
         let mut events = Vec::new();
@@ -823,59 +908,17 @@ impl<F: Format, A: Envelope> Streaming<F, A> {
             events.push(sse::Event::default().data(chunk.to_string()));
         }
         events.push(sse::Event::default().data("[DONE]"));
-        self.trace.write(json!(200));
+        self.answering.trace.write(json!(200));
         events
     }
 }
 
-impl<F: Format, A: Envelope> Drop for Streaming<F, A> {
-    fn drop(&mut self) {
-        dropped(
-            &mut self.trace,
-            &self.choices.counts,
-            &self.admitted.stop.0,
-            &mut self.admitted.done,
-        );
-    }
-}
-
-/// Records how a request whose stream was dropped before its end ended, if the engine ended it otherwise than by the client leaving:
-/// a spent budget, known as soon as the engine spends it, a failure it has sent, or the request dropped as the engine stopped. Else
-/// the line says cancelled when it drops.
-fn dropped(
-    trace: &mut Trace,
-    counts: &[Counts],
-    stop: &Stop,
-    done: &mut oneshot::Receiver<Outcome>,
-) {
-    if trace.written {
-        return;
-    }
-    if let Some(blocked) = stop.spent() {
-        trace.ended(counts, None);
-        trace.set("blocked_s", json!(blocked.as_secs_f64()));
-        trace.refused(&ApiError::send_budget());
-        return;
-    }
-    match done.try_recv() {
-        Ok(outcome) => {
-            trace.ended(counts, Some(&outcome));
-            if matches!(outcome.ended, Ended::Failed(_) | Ended::OutOfBudget)
-                && let Some(error) = unfinished(outcome.ended)
-            {
-                trace.refused(&error);
-            }
-        }
-        Err(TryRecvError::Closed) => {
-            trace.ended(counts, None);
-            trace.refused(&stopped_during());
-        }
-        Err(TryRecvError::Empty) => {}
-    }
-}
-
 /// A streamed reply: its chunks as the engine makes them, with comment lines while it waits.
-fn streamed<F, A>(shared: Arc<Shared<F>>, admitted: Admitted, trace: Trace) -> Response
+fn streamed<F, A>(
+    shared: Arc<Shared<F>>,
+    admitted: Admitted,
+    (out, answering): (mpsc::Receiver<Out>, Answering),
+) -> Response
 where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
@@ -884,9 +927,10 @@ where
     let streaming = Streaming::<F, A> {
         shared,
         admitted,
+        out,
+        answering,
         choices: Choices::default(),
         sent: Vec::new(),
-        trace,
         over: false,
         envelope: PhantomData,
     };
@@ -904,24 +948,43 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_stream_dropped_before_its_outcome_still_says_its_budget_was_spent() {
+    /// The line of a request dropped unanswered, its engine having ended it as `ended`, if it has, with `stop` set as it is.
+    fn dropped(stop: Stop, ended: Option<Ended>) -> Value {
         let (lines, written) = mpsc::channel();
-        let mut trace = Trace::new(Log::start(Lines::To(lines)), "chat.completions");
-        let stop = Stop::default();
-        stop.spend(Duration::from_millis(30));
-        // The engine hasn't sent the outcome yet.
-        let (_outcome, mut done) = oneshot::channel();
-        dropped(&mut trace, &[], &stop, &mut done);
-        drop(trace);
+        let trace = Trace::new(Log::start(Lines::To(lines)), "chat.completions");
+        let (outcome, done) = oneshot::channel();
+        // Kept if the engine hasn't sent the outcome yet.
+        let _pending = match ended {
+            Some(ended) => {
+                outcome.send(ended).unwrap();
+                None
+            }
+            None => Some(outcome),
+        };
+        drop(Answering {
+            done,
+            stop: StopOnDrop(Arc::new(stop)),
+            trace,
+        });
         let line = written.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(written.recv().is_err(), "a second line");
+        line
+    }
+
+    #[test]
+    fn a_reply_dropped_unanswered_says_how_the_engine_ended_it() {
+        // A budget spent is known before the outcome comes.
+        let stop = Stop::default();
+        stop.spend();
+        let line = dropped(stop, None);
         assert_eq!(
-            (&line["status"], &line["error"]["code"], &line["blocked_s"]),
-            (&json!(503), &json!("send_budget"), &json!(0.03))
+            (&line["status"], &line["error"]["code"]),
+            (&json!(503), &json!("send_budget"))
         );
-        assert!(
-            written.recv_timeout(Duration::from_millis(100)).is_err(),
-            "a second line"
-        );
+        let failed = Some(Ended::Failed("the engine failed".into()));
+        assert_eq!(dropped(Stop::default(), failed)["status"], 500);
+        for ended in [None, Some(Ended::Done), Some(Ended::Cancelled)] {
+            assert_eq!(dropped(Stop::default(), ended)["status"], "cancelled");
+        }
     }
 }

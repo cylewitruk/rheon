@@ -24,7 +24,7 @@ stays unattributed, and is counted as such.
 | Measure | From |
 | ---- | ---- |
 | Task success | The benchmark's official scorer, unchanged: its numerator, denominator and treatment of every attempt |
-| Native tool calls recognized, malformed, schema-valid, and executed | The server's telemetry, and the harness's trajectory for execution; emulated tools (commands parsed from text) from the trajectory alone |
+| Native tool calls recognized, malformed, schema-valid, and executed | The server's telemetry for recognized and malformed; a full JSON Schema check of the trajectory's calls for schema-valid, as the server's own count leaves out some keywords; the harness's trajectory for execution; emulated tools (commands parsed from text) from the trajectory alone |
 | Time per request: encoding, queue, prompt read, first and last generated id, first shown delta, blocked sending | The server's telemetry |
 | Decode speed against the context length | Engine throughput: kept ids divided by active decode time per context bin. Each decode or checked round is timed by the scheduler's observer (`begun`, `finished` with the ids it kept) and binned by the context it started at, counted once (a checked round can give two ids at once); a rejected guess's state repair, which runs after `finished`, is added to the round that caused it, its kept ids not counted again; prompt reads apart; the benchmark collector gathers this, without changing the server. Delivered-token cadence reported apart; sample counts and the longest context reached |
 | Prompt, reused and read-again tokens per turn | The server's telemetry |

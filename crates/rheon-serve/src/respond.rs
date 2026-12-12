@@ -5,7 +5,7 @@ use std::{convert::Infallible, sync::Arc};
 use axum::{
     Json,
     body::Bytes,
-    extract::{State, rejection::BytesRejection},
+    extract::{self, State, rejection::BytesRejection},
     response::{
         IntoResponse as _, Response,
         sse::{self, KeepAlive, Sse},
@@ -14,44 +14,41 @@ use axum::{
 use futures_util::{StreamExt as _, stream};
 use rheon_chat::{Finish, Format, prepare};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use crate::{
-    ApiError, Queued, Shared, Trace,
+    Answering, ApiError, Queued, Shared, Trace,
     chat::Counts,
-    dropped,
     engine::Out,
-    enqueue, held, json_body, outcome,
+    enqueue, held, json_body,
     responses::{self, Head, Make, Named, Outputs, Reading},
-    unfinished,
 };
 
-/// A Responses request admitted to the queue.
+/// What the response to a request admitted to the queue says of it, and keeps.
 struct Admitted {
     head: Head,
     stream: bool,
     store: bool,
     history: Vec<Value>,
     outputs: Outputs,
-    queued: Queued,
 }
 
 /// `POST /v1/responses`, whole or streamed, writing one telemetry line however it ends.
-pub async fn create<F>(
-    State(shared): State<Arc<Shared<F>>>,
-    body: Result<Bytes, BytesRejection>,
-) -> Response
+pub async fn create<F>(State(shared): State<Arc<Shared<F>>>, request: extract::Request) -> Response
 where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
 {
-    let mut trace = shared.trace("responses");
+    let (mut trace, body) = shared.receive("responses", request).await;
     match admit(&shared, body, &mut trace).await {
         Err(error) => {
             trace.refused(&error);
             error.into_response()
         }
-        Ok(admitted) if admitted.stream => streamed(shared, admitted, trace),
-        Ok(admitted) => whole(&shared, admitted, trace).await,
+        Ok((admitted, queued)) if admitted.stream => {
+            streamed(shared, admitted, queued.answering(trace))
+        }
+        Ok((admitted, queued)) => whole(&shared, admitted, queued.answering(trace)).await,
     }
 }
 
@@ -60,7 +57,7 @@ async fn admit<F>(
     shared: &Shared<F>,
     body: Result<Bytes, BytesRejection>,
     trace: &mut Trace,
-) -> Result<Admitted, ApiError>
+) -> Result<(Admitted, Queued), ApiError>
 where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
@@ -99,14 +96,14 @@ where
     )
     .await
     .map_err(responses::respelled)?;
-    Ok(Admitted {
+    let admitted = Admitted {
         head,
         stream: parsed.stream,
         store: parsed.store,
         history: parsed.history,
         outputs,
-        queued,
-    })
+    };
+    Ok((admitted, queued))
 }
 
 /// A response as it is made: its output, its counts once its reply ended, and why it ended.
@@ -176,48 +173,42 @@ impl Making {
         );
         (closing, response)
     }
-
-    fn counts(&self) -> Vec<Counts> {
-        self.counts.into_iter().collect()
-    }
 }
 
 /// A whole response: every event read as it comes, then the outcome.
-async fn whole<F: Format>(shared: &Shared<F>, admitted: Admitted, mut trace: Trace) -> Response {
+async fn whole<F: Format>(
+    shared: &Shared<F>,
+    admitted: Admitted,
+    (mut out, mut answering): (mpsc::Receiver<Out>, Answering),
+) -> Response {
     let mut making = Making {
         admitted,
         counts: None,
     };
     let mut sealing = None;
-    while let Some(out) = making.admitted.queued.out.recv().await {
+    while let Some(out) = out.recv().await {
         if let Err(error) = making.take(shared, out) {
             // The response can't be sent: the engine stops, so the next request starts.
             sealing.get_or_insert(error);
-            making.admitted.queued.stop.0.set();
+            answering.stop.0.set();
         }
     }
-    let outcome = match outcome(&mut making.admitted.queued.done).await {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            trace.refused(&error);
-            return error.into_response();
-        }
-    };
-    trace.ended(&making.counts(), Some(&outcome));
-    if let Some(error) = sealing.map(ApiError::engine).or(unfinished(outcome.ended)) {
-        trace.refused(&error);
+    let unfinished = answering.outcome().await;
+    if let Some(error) = sealing.map(ApiError::engine).or(unfinished) {
+        answering.trace.refused(&error);
         return error.into_response();
     }
     let response = making.finished(shared);
-    trace.write(json!(200));
+    answering.trace.write(json!(200));
     Json(response).into_response()
 }
 
-/// A streamed response, its state: the request, its output, its telemetry and the next sequence number.
+/// A streamed response, its state: the request, its output, what answering it takes and the next sequence number.
 struct Streaming<F: Format> {
     shared: Arc<Shared<F>>,
     making: Making,
-    trace: Trace,
+    out: mpsc::Receiver<Out>,
+    answering: Answering,
     sequence: u64,
     started: bool,
     over: bool,
@@ -242,10 +233,10 @@ impl<F: Format> Streaming<F> {
                 Named::new("response.created", json!({"response": response})),
                 Named::new("response.in_progress", json!({"response": response})),
             ]
-        } else if let Some(out) = self.making.admitted.queued.out.recv().await {
+        } else if let Some(out) = self.out.recv().await {
             self.making.take(&self.shared, out).unwrap_or_else(|error| {
                 self.over = true;
-                self.making.admitted.queued.stop.0.set();
+                self.answering.stop.0.set();
                 self.fail(&ApiError::engine(error))
             })
         } else {
@@ -261,7 +252,7 @@ impl<F: Format> Streaming<F> {
             )
         };
         if named.iter().any(|named| delta(named.kind)) {
-            self.trace.mark("first_chunk_s");
+            self.answering.trace.mark("first_delta_s");
         }
         let events = named.into_iter().map(|named| self.sse(named)).collect();
         Some((events, self))
@@ -278,18 +269,11 @@ impl<F: Format> Streaming<F> {
 
     /// The terminal event.
     async fn end(&mut self) -> Vec<Named> {
-        let ended = match outcome(&mut self.making.admitted.queued.done).await {
-            Ok(outcome) => {
-                self.trace.ended(&self.making.counts(), Some(&outcome));
-                unfinished(outcome.ended)
-            }
-            Err(error) => Some(error),
-        };
-        if let Some(error) = ended {
+        if let Some(error) = self.answering.outcome().await {
             return self.fail(&error);
         }
         let response = self.making.finished(&self.shared);
-        self.trace.write(json!(200));
+        self.answering.trace.write(json!(200));
         let kind = if response["status"] == "incomplete" {
             "response.incomplete"
         } else {
@@ -300,23 +284,19 @@ impl<F: Format> Streaming<F> {
 
     /// The events of a failure after the stream started: open items closed, then `response.failed`.
     fn fail(&mut self, error: &ApiError) -> Vec<Named> {
-        self.trace.refused(error);
+        self.answering.trace.refused(error);
         let (mut named, response) = self.making.failed(&self.shared, error);
         named.push(Named::new("response.failed", json!({"response": response})));
         named
     }
 }
 
-impl<F: Format> Drop for Streaming<F> {
-    fn drop(&mut self) {
-        let counts = self.making.counts();
-        let queued = &mut self.making.admitted.queued;
-        dropped(&mut self.trace, &counts, &queued.stop.0, &mut queued.done);
-    }
-}
-
 /// A streamed response: its events as the engine makes them, with comment lines while it waits.
-fn streamed<F>(shared: Arc<Shared<F>>, admitted: Admitted, trace: Trace) -> Response
+fn streamed<F>(
+    shared: Arc<Shared<F>>,
+    admitted: Admitted,
+    (out, answering): (mpsc::Receiver<Out>, Answering),
+) -> Response
 where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
@@ -327,7 +307,8 @@ where
             admitted,
             counts: None,
         },
-        trace,
+        out,
+        answering,
         sequence: 0,
         started: false,
         over: false,

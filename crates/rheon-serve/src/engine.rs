@@ -6,7 +6,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -22,7 +22,7 @@ use tokio::{
     time,
 };
 
-use crate::log::Log;
+use crate::{log::Log, progress::Progress};
 
 /// A request admitted to the queue, encoded and checked by a format of type `F`, waiting for the engine.
 pub struct Job<F: Format> {
@@ -34,21 +34,22 @@ pub struct Job<F: Format> {
     pub logprobs: bool,
     /// Where the choices go as they are made: a bounded buffer, closed if the client left.
     pub out: mpsc::Sender<Out>,
-    /// Where the request's outcome goes, once everything else is sent.
-    pub done: oneshot::Sender<Outcome>,
+    /// Where how the request ended goes, once everything else is sent.
+    pub done: oneshot::Sender<Ended>,
     /// Set when the client leaves; the engine sets it too when the send budget runs out.
     pub stop: Arc<Stop>,
+    /// What the engine has done of it so far, for its telemetry.
+    pub progress: Arc<Progress>,
     /// The request's id, if traces are written: the engine writes its own line for the request once it has run it.
     pub traced: Option<String>,
 }
 
-/// A request's stop flag, and whether the engine set it for want of budget, with the time it had waited: known to the request's
-/// connection as soon as the engine sets it.
+/// A request's stop flag, and whether the engine set it for want of budget: known to the request's connection as soon as the engine
+/// sets it.
 #[derive(Debug, Default)]
 pub struct Stop {
     flag: AtomicBool,
     spent: AtomicBool,
-    blocked: AtomicU64,
 }
 
 impl Stop {
@@ -67,19 +68,15 @@ impl Stop {
         self.flag.load(Ordering::Acquire)
     }
 
-    /// Sets the flag as the budget ran out, having waited `blocked`.
-    pub fn spend(&self, blocked: Duration) {
-        let nanos = u64::try_from(blocked.as_nanos()).unwrap_or(u64::MAX);
-        self.blocked.store(nanos, Ordering::Release);
+    /// Sets the flag as the budget ran out.
+    pub fn spend(&self) {
         self.spent.store(true, Ordering::Release);
         self.set();
     }
 
-    /// The time waited, if the budget ran out.
-    pub fn spent(&self) -> Option<Duration> {
-        self.spent
-            .load(Ordering::Acquire)
-            .then(|| Duration::from_nanos(self.blocked.load(Ordering::Acquire)))
+    /// Whether the budget ran out.
+    pub fn spent(&self) -> bool {
+        self.spent.load(Ordering::Acquire)
     }
 }
 
@@ -104,15 +101,6 @@ pub enum Ended {
     Cancelled,
     /// Its client didn't read within the send budget.
     OutOfBudget,
-}
-
-/// A request's outcome.
-#[derive(Debug)]
-pub struct Outcome {
-    /// How it ended.
-    pub ended: Ended,
-    /// The time the engine spent waiting for room in its buffer.
-    pub blocked: Duration,
 }
 
 /// Why a request wasn't admitted.
@@ -312,6 +300,7 @@ fn work<F: Format, E: TokenEngine>(
     (traces, served): (Option<&Log>, &mut u64),
 ) -> Result<(), String> {
     if job.out.is_closed() || job.stop.is_set() {
+        let _ = job.done.send(Ended::Cancelled);
         return Ok(());
     }
     let mut line = (traces.zip(job.traced.as_deref())).map(|(traces, id)| {
@@ -327,19 +316,23 @@ fn work<F: Format, E: TokenEngine>(
         blocked: Duration::ZERO,
         logprobs: job.logprobs,
         choice: 0,
+        progress: &job.progress,
     };
     let mut ended = Ended::Done;
     let mut lost = None;
     for choice in 0..job.n {
         sink.choice = choice;
-        match run_prepared(
+        let running = job.progress.start();
+        let run = run_prepared(
             format,
             engine,
             &job.prepared,
             choice,
             job.stop.flag(),
             &mut sink,
-        ) {
+        );
+        running.end(run.as_ref().ok().map(|report| report.finish));
+        match run {
             Ok(report) if report.finish == Finish::Cancelled => {
                 ran(&mut line, &report);
                 ended = Ended::Cancelled;
@@ -365,17 +358,16 @@ fn work<F: Format, E: TokenEngine>(
             break;
         }
     }
-    if job.stop.spent().is_some() {
+    if job.stop.spent() {
         ended = Ended::OutOfBudget;
     }
-    let blocked = sink.blocked;
     if lost.is_some() {
         status.set(Status::STOPPED);
     }
     if let Some((traces, line)) = line {
         traces.line(line);
     }
-    let _ = job.done.send(Outcome { ended, blocked });
+    let _ = job.done.send(ended);
     lost.map_or(Ok(()), Err)
 }
 
@@ -422,6 +414,7 @@ struct Sink<'a> {
     blocked: Duration,
     logprobs: bool,
     choice: u32,
+    progress: &'a Progress,
 }
 
 impl Sink<'_> {
@@ -443,6 +436,7 @@ impl Sink<'_> {
             .budget
             .map(|budget| budget.saturating_sub(self.blocked));
         let waited = Instant::now();
+        self.progress.waiting();
         let room = self.runtime.block_on(async {
             match left {
                 Some(left) => time::timeout(left, self.out.reserve()).await.ok(),
@@ -450,6 +444,7 @@ impl Sink<'_> {
             }
         });
         self.blocked += waited.elapsed();
+        self.progress.waited(self.blocked);
         self.place(room, item);
     }
 
@@ -464,13 +459,14 @@ impl Sink<'_> {
             Some(Err(_)) => self.stop.set(),
             Some(Ok(permit)) if within => permit.send(item),
             // Out of time, or room came just as it ran out: nothing more is sent.
-            _ => self.stop.spend(self.blocked),
+            _ => self.stop.spend(),
         }
     }
 }
 
 impl Listen for Sink<'_> {
     fn event(&mut self, event: Event) {
+        self.progress.event(&event);
         self.send(Out::Event(self.choice, event));
     }
 
@@ -479,10 +475,26 @@ impl Listen for Sink<'_> {
             self.send(Out::Text(self.choice, pick.clone()));
         }
     }
+
+    fn read(&mut self, report: &Report) {
+        self.progress.read(report);
+    }
+
+    fn picked(&mut self) {
+        self.progress.picked();
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
+    use rheon_chat::{
+        Request,
+        made::{Made, Scripted},
+        prepare,
+    };
+
     use super::*;
 
     fn runtime() -> Runtime {
@@ -496,7 +508,7 @@ mod tests {
     fn sink<'a>(
         out: &'a mpsc::Sender<Out>,
         stop: &'a Stop,
-        runtime: &'a Runtime,
+        (runtime, progress): (&'a Runtime, &'a Progress),
         budget: Duration,
         blocked: Duration,
     ) -> Sink<'a> {
@@ -508,11 +520,35 @@ mod tests {
             blocked,
             logprobs: false,
             choice: 0,
+            progress,
         }
     }
 
     fn content(text: &str) -> Out {
         Out::Event(0, Event::Content(text.into()))
+    }
+
+    #[test]
+    fn a_request_skipped_is_cancelled_not_failed() {
+        let format = Made::new();
+        let (out, inbox) = mpsc::channel(1);
+        let (done, mut ended) = oneshot::channel();
+        // Its client has left, though what answers it still waits for how it ended.
+        drop(inbox);
+        let job = Job {
+            prepared: prepare(&format, &Request::default()).unwrap(),
+            n: 1,
+            logprobs: false,
+            out,
+            done,
+            stop: Arc::default(),
+            progress: Arc::default(),
+            traced: None,
+        };
+        let mut engine = Scripted::new(Vec::new());
+        let on = (&runtime(), &Status::default());
+        work(&format, &mut engine, job, on, None, (None, &mut 0)).unwrap();
+        assert_matches!(ended.try_recv(), Ok(Ended::Cancelled));
     }
 
     #[test]
@@ -523,7 +559,8 @@ mod tests {
             .unwrap_or_else(|_| panic!("a full buffer"));
         let stop = Stop::default();
         let budget = Duration::from_millis(20);
-        let mut sink = sink(&out, &stop, &runtime, budget, Duration::ZERO);
+        let progress = Progress::default();
+        let mut sink = sink(&out, &stop, (&runtime, &progress), budget, Duration::ZERO);
         // The reader makes room only after the budget has run out.
         let reader = thread::spawn(move || {
             thread::sleep(Duration::from_millis(80));
@@ -534,8 +571,7 @@ mod tests {
             got
         });
         sink.send(content("late"));
-        let blocked = stop.spent().expect("the budget wasn't spent");
-        assert!(blocked >= budget && stop.is_set());
+        assert!(sink.blocked >= budget && stop.spent() && stop.is_set());
         drop(out);
         assert_eq!(reader.join().unwrap(), 1, "the late item was sent");
     }
@@ -546,7 +582,8 @@ mod tests {
         let (out, mut inbox) = mpsc::channel(1);
         let stop = Stop::default();
         let budget = Duration::from_millis(20);
-        let sink = sink(&out, &stop, &runtime, budget, budget);
+        let progress = Progress::default();
+        let sink = sink(&out, &stop, (&runtime, &progress), budget, budget);
         let permit = out.try_reserve().unwrap_or_else(|_| panic!("no room"));
         sink.place(
             Some(Ok(permit)),
@@ -569,7 +606,7 @@ mod tests {
                 }),
             ),
         );
-        assert_eq!(stop.spent(), Some(budget));
+        assert!(stop.spent());
         drop(out);
         assert!(
             inbox.try_recv().is_err(),

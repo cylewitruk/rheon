@@ -452,3 +452,40 @@ fn a_raw_prompt_is_read_as_it_is_with_no_mark_and_its_seed_resolved() {
         );
     }
 }
+
+/// What a run tells, in order.
+#[derive(Default)]
+struct Told(Vec<String>);
+
+impl Listen for Told {
+    fn event(&mut self, event: Event) {
+        self.0.push(format!("{event:?}"));
+    }
+
+    fn read(&mut self, report: &rheon_chat::Report) {
+        self.0.push(format!("read {}", report.reused));
+    }
+
+    fn picked(&mut self) {
+        self.0.push("picked".into());
+    }
+}
+
+#[test]
+fn a_listener_hears_the_read_then_each_id_before_what_it_releases() {
+    let format = Made::new();
+    let prepared = prepare(&format, &asking(vec![], ToolChoice::Auto)).unwrap();
+    let told = |mut engine: Scripted| {
+        let mut told = Told::default();
+        let stop = AtomicBool::new(false);
+        run_prepared(&format, &mut engine, &prepared, 0, &stop, &mut told).unwrap();
+        told.0
+    };
+    let engine = || Scripted::new(script("</think>a<end>")).reporting(2, 0);
+    assert_eq!(
+        told(engine()),
+        ["read 2", "picked", "picked", "Content(\"a\")", "picked"]
+    );
+    // A read stopped is told, and nothing after it.
+    assert_eq!(told(engine().stopping_after(0)), ["read 0"]);
+}
