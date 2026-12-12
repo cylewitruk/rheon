@@ -2,6 +2,10 @@
 
 **Recorded, not scheduled:** a protection for after a first release.
 
+**The bar until then.** Two copies of a file with the same length and the same first and last kilobyte are taken to be the
+same file. Today's check is already near that: for each shard that both sides name, it compares the length and a hash of the
+header. What follows goes past that bar, and is recorded only.
+
 Two ranks with disjoint experts need a way to show that they loaded parts of the same checkpoint.
 So do two disks that can supply different pieces of one expert. This is the weights part of
 [model identity](../design/training.md#model-identity).
