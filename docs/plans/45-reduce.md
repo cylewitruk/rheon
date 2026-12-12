@@ -75,8 +75,8 @@ candidate, and every size an estimate, until a build and the tests agree.
 | 7 | [Numbers measured again](#7-numbers-measured-again) | Steps 4 and 5 |
 | 8 | [Plans closed](#8-plans-closed) | Steps 2 and 7 |
 
-One pull request a row of a step's table, or a few rows that touch the same files. Numbers 42 to 45 belong to plans drafted and not
-yet on `main`; if they don't land first, this plan takes the next free number, as the agent guide says.
+One pull request a row of a step's table, or a few rows that touch the same files. Numbers 42 to 44 belong to plans in a pull
+request of their own; if they don't land first, this plan takes the next free number, as the agent guide says.
 
 ## 1. Frozen
 
