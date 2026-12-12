@@ -60,8 +60,8 @@ pub enum Specials {
 /// A checkpoint's tokenizer.
 pub struct Tokens {
     kind: Kind,
-    /// Each id's bytes.
-    bytes: Vec<Vec<u8>>,
+    /// Each id's bytes; none for a hole in the vocabulary.
+    bytes: Vec<Option<Vec<u8>>>,
     /// Ids whose spelling is one token outside the ordinary vocabulary: added and special tokens.
     added: HashMap<String, u32>,
     /// Ids of special tokens.
@@ -108,7 +108,7 @@ impl Tokens {
             .map_err(|error: tokenizers::Error| Error::Format(error.to_string()))?;
         let size = tokenizer.get_vocab_size(true);
         let unicode = unicode_to_byte();
-        let mut bytes = vec![Vec::new(); size];
+        let mut bytes = vec![None; size];
         let added_tokens = tokenizer.get_added_tokens_decoder();
         for (spelling, id) in tokenizer.get_vocab(false) {
             let raw: Option<Vec<u8>> = spelling.chars().map(|c| unicode.get(&c).copied()).collect();
@@ -122,12 +122,12 @@ impl Tokens {
                     )));
                 }
             };
-            *slot(&mut bytes, id)? = raw;
+            *slot(&mut bytes, id)? = Some(raw);
         }
         let mut added = HashMap::new();
         let mut special = HashSet::new();
         for (id, token) in added_tokens {
-            *slot(&mut bytes, id)? = token.content.clone().into_bytes();
+            *slot(&mut bytes, id)? = Some(token.content.clone().into_bytes());
             added.insert(token.content.clone(), id);
             if token.special {
                 special.insert(id);
@@ -172,12 +172,12 @@ impl Tokens {
             .chain(specials.values())
             .max()
             .map_or(0, |&id| id as usize + 1);
-        let mut bytes = vec![Vec::new(); size];
+        let mut bytes = vec![None; size];
         for (token, &rank) in &ranks {
-            slot(&mut bytes, rank)?.clone_from(token);
+            *slot(&mut bytes, rank)? = Some(token.clone());
         }
         for (spelling, &id) in &specials {
-            *slot(&mut bytes, id)? = spelling.clone().into_bytes();
+            *slot(&mut bytes, id)? = Some(spelling.clone().into_bytes());
         }
         let names = specials.keys().cloned().collect();
         let core = CoreBPE::new(ranks, specials.clone(), pattern)
@@ -229,9 +229,17 @@ impl Tokens {
         }
     }
 
-    /// An id's bytes; none for an id past the vocabulary.
+    /// An id's bytes; none for an id not in the vocabulary.
     pub fn bytes(&self, id: u32) -> &[u8] {
-        self.bytes.get(id as usize).map_or(&[], Vec::as_slice)
+        self.bytes
+            .get(id as usize)
+            .and_then(Option::as_deref)
+            .unwrap_or_default()
+    }
+
+    /// Whether `id` is in the vocabulary: below [`len`](Self::len) and not a hole in it.
+    pub fn contains(&self, id: u32) -> bool {
+        self.bytes.get(id as usize).is_some_and(Option::is_some)
     }
 
     /// An id's spelling in the vocabulary, as `tokenizer.json` writes it (a byte-level token's characters, an added token's
@@ -253,7 +261,7 @@ impl Tokens {
         self.special.contains(&id)
     }
 
-    /// How many ids there are.
+    /// One past the highest id.
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
@@ -267,7 +275,7 @@ impl Tokens {
     pub fn decoder(&self) -> Decoder<'_> {
         Decoder {
             tokens: self,
-            held: Vec::new(),
+            utf8: Utf8::default(),
         }
     }
 }
@@ -362,7 +370,7 @@ pub fn cached(repo: &str, revision: &str) -> PathBuf {
         .join(revision)
 }
 
-fn slot(bytes: &mut [Vec<u8>], id: u32) -> Result<&mut Vec<u8>> {
+fn slot(bytes: &mut [Option<Vec<u8>>], id: u32) -> Result<&mut Option<Vec<u8>>> {
     bytes
         .get_mut(id as usize)
         .ok_or_else(|| Error::Format(format!("id {id} past the vocabulary")))
@@ -391,22 +399,54 @@ fn unicode_to_byte() -> HashMap<char, u8> {
 #[derive(Debug)]
 pub struct Decoder<'a> {
     tokens: &'a Tokens,
-    held: Vec<u8>,
+    utf8: Utf8,
 }
 
 impl Decoder<'_> {
-    /// Takes `id`, and returns the text that is now whole. A byte sequence that can't begin a character is released replaced at
-    /// once.
+    /// Takes `id`, and returns the text that is now whole, as [`Utf8::push`] does of its bytes.
     pub fn push(&mut self, id: u32) -> String {
-        self.held.extend_from_slice(self.tokens.bytes(id));
-        let whole = match std::str::from_utf8(&self.held) {
-            Ok(_) => self.held.len(),
-            Err(error) => match error.error_len() {
-                // Invalid, not merely cut short: release up to and including it, replaced as at the end.
-                Some(len) => error.valid_up_to() + len,
-                None => error.valid_up_to(),
-            },
-        };
+        self.utf8.push(self.tokens.bytes(id))
+    }
+
+    /// The text held at the end, as [`Utf8::finish`] gives it.
+    pub fn finish(&mut self) -> String {
+        self.utf8.finish()
+    }
+
+    /// Whether text is held: bytes of a character not yet whole.
+    pub fn holds(&self) -> bool {
+        self.utf8.holds()
+    }
+}
+
+/// Decodes bytes as they come, releasing text only up to the last whole UTF-8 character.
+#[derive(Debug, Default)]
+pub struct Utf8 {
+    held: Vec<u8>,
+}
+
+impl Utf8 {
+    /// Takes `bytes`, and returns the text that is now whole. A byte sequence that can't begin a character is released replaced at
+    /// once.
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        self.held.extend_from_slice(bytes);
+        // Everything but a character cut short at the end; an invalid sequence is released, replaced as at the end.
+        let mut whole = 0;
+        loop {
+            match std::str::from_utf8(&self.held[whole..]) {
+                Ok(_) => {
+                    whole = self.held.len();
+                    break;
+                }
+                Err(error) => {
+                    whole += error.valid_up_to();
+                    match error.error_len() {
+                        Some(len) => whole += len,
+                        None => break,
+                    }
+                }
+            }
+        }
         let out = String::from_utf8_lossy(&self.held[..whole]).into_owned();
         self.held.drain(..whole);
         out
@@ -422,6 +462,18 @@ impl Decoder<'_> {
     /// Whether text is held: bytes of a character not yet whole.
     pub fn holds(&self) -> bool {
         !self.held.is_empty()
+    }
+
+    /// Whether `bytes` break the held character off: it is released replaced before them, instead of going on with them.
+    pub fn breaks(&self, bytes: &[u8]) -> bool {
+        let held = self.held.len();
+        if held == 0 || bytes.is_empty() {
+            return false;
+        }
+        let joined = [self.held.as_slice(), bytes].concat();
+        std::str::from_utf8(&joined).is_err_and(|error| {
+            error.valid_up_to() == 0 && error.error_len().is_some_and(|len| len <= held)
+        })
     }
 }
 

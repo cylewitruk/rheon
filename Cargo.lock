@@ -2269,6 +2269,7 @@ dependencies = [
  "rheon-chat",
  "rheon-core",
  "rheon-sample",
+ "rheon-tokens",
  "serde_json",
  "sha2",
  "tokio",

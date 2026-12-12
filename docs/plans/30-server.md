@@ -36,7 +36,7 @@ the facade doesn't re-export it.
 | `POST /v1/responses` | Whole and streamed ([below](#responses)) | |
 | `GET /v1/models` | `{"object": "list", "data": [{"id", "object": "model", "created", "owned_by"}]}`, the one served model | |
 | `GET /health` | Ready once the engine is, and on two hosts once the serving ranks have answered; with how many requests wait | |
-| `POST /v1/completions` | | A raw prompt in, text out ([below](#text-completions)) |
+| `POST /v1/completions` | A raw prompt in, text out, whole and streamed ([below](#text-completions)) | |
 | `POST /v1/messages`, `POST /v1/messages/count_tokens` | | After this plan ([below](#anthropic-messages-after-this-plan)) |
 
 ## Chat Completions
@@ -230,12 +230,20 @@ and the reply's shaping differ.
 
 ## Text completions
 
-A later step: `POST /v1/completions` reads a `prompt` as it is, with no template, so evaluation tools that render their own prompts can
-use rheon. One prompt per request, a string or a list of ids (rheon's subset; a list of prompts is refused). `max_tokens` (16 when
-absent, as the reference says), `temperature`, `top_p`, `seed`, the penalties, `stop`, `n` and `stream` map as in Chat Completions;
-`logprobs` is an integer from 0 to 5, in the legacy shape (`tokens`, `token_logprobs`, `top_logprobs`, `text_offset`). Replies are
-`object: "text_completion"` with `choices[]` of `text`, `index`, `logprobs` and `finish_reason` (`stop` or `length`), streamed as chunks
-of the same object, then `[DONE]`. `echo: false` is accepted; `echo: true`, `best_of` above `n` and `suffix` are refused by name.
+`POST /v1/completions` reads a `prompt` as it is, with no template, so evaluation tools that render their own prompts can use rheon.
+One prompt per request, a string or a list of ids (rheon's subset; a list of prompts is refused), and required: rheon has no default
+document start. Text is read through the tokenizer with control tokens' spellings as those tokens and nothing added; an empty prompt
+and an id not in the tokenizer's vocabulary are refused, as is a prompt longer than the context, each naming `prompt`. The reply is plain text: each id's bytes, control tokens included, the
+end token not; nothing is reasoning or a call. `max_tokens` (16 when absent, as the reference says), `temperature`, `top_p`, `seed`,
+the penalties, `top_k` and `min_p`, `stop`, `n`, `stream` and `stream_options` map as in Chat Completions, and `logit_bias` is refused
+as there; `logprobs` is an integer from 0 to 5, in the legacy shape: `tokens`, `token_logprobs`, `top_logprobs` (each id's
+alternatives by text, the likelier kept where two spell the same) and `text_offset`, where each id's bytes start in the text of the
+ids before it, in characters, decoded as the reply is (an invalid byte, or a character the next id cuts short, is one replaced
+character; an id that starts inside a character starts where the character does); an id whose bytes aren't text alone is spelled `bytes:` and each byte as `\xNN`. The reference
+leaves the offset's unit unspecified; the pinned client reads unsigned 32-bit integers. Replies are `object: "text_completion"` with `choices[]` of
+`text`, `index`, `logprobs` and `finish_reason` (`stop` or `length`), streamed as chunks of the same object, then usage when asked and
+`[DONE]`; usage is Chat Completions'. `echo: false` and `best_of` equal to `n` (at most 20) are accepted; `echo: true`, `best_of` above `n` and
+`suffix` are refused by name.
 
 ## Errors
 
@@ -373,7 +381,8 @@ Completions, tested before it is claimed.
 | `rheon-transport-jaccl` | A stopped channel's fault is `Lost`, and a landing's reader is told so |
 | `rheon-transport-inproc` | A request to a peer gone is `Lost` |
 | `rheon-sched-single` | `read` stops between chunks when asked |
-| `rheon-chat` | `prepare`, which encodes and checks a request before it waits, and `run_prepared`; a context refusal of its own; the made-up format and scripted engine of its tests, behind the `made` feature, for the server's; `Reader::settle`, in place of `Reader::reasoning`; `Format::bytes`; a runner that takes a stop flag and a listener (`Listen`: each event, and each pick of visible text once settled), and ends a stopped run as `Finish::Cancelled`; `Error::EngineLost`, an engine failure that is `Lost` |
+| `rheon-tokens` | `Utf8`, the decoder's rule for whole characters, over bytes, releasing text after an invalid byte at once; `Utf8::breaks`; `Tokens::contains`, a hole in the vocabulary not in it, an empty token in it |
+| `rheon-chat` | `prepare`, which encodes and checks a request before it waits, and `run_prepared`; `prepare_raw`, of a raw prompt (`Raw`) whose reply a plain reader (`Plain`) reads; `Format::tokens`, the tokenizer, with `bytes` from it; a context refusal of its own; the made-up format and scripted engine of its tests, behind the `made` feature, for the server's; `Reader::settle`, in place of `Reader::reasoning`; `Format::bytes`; a runner that takes a stop flag and a listener (`Listen`: each event, and each pick of visible text once settled), and ends a stopped run as `Finish::Cancelled`; `Error::EngineLost`, an engine failure that is `Lost` |
 
 Outside crates, used where they fit, rheon's own code where they don't:
 
@@ -470,8 +479,20 @@ resolved items of Responses requests that go on from what the server holds or se
 request the engine ran, its line (service order, prompt digest, seed, each choice's ids and finish, where a stopped read ended),
 joined by id. Tests on the made-up format: both lines of whole requests in order, with their exact ids and reuse; a refusal and a
 body that isn't JSON with the request's line alone; a read stopped after two chunks; a chain and sealed reasoning traced in plain
-text, and a message's stray envelope left as it came. Still open, apart from the step: the rest of the telemetry's times and its run label
-(a request header the harness can set).
+text, and a message's stray envelope left as it came.
+
+**Step 6 done.** `POST /v1/completions`, whole and streamed: a raw prompt of text or ids prepared by `rheon-chat`'s `prepare_raw` and run
+as every request is, its reply read as plain text, shaped by the same deltas as Chat Completions and sent in the legacy envelope.
+Tests on the made-up format: the whole reply and the streamed chunks byte for byte; a prompt of ids and the same text, a control
+token's spelling among it, reading the same ids, with no template; tags and call markup in the reply as text; 16 ids with no limit; a
+stop string; streamed pieces joined equal to the whole reply for a plain answer, two choices with log probabilities, a stop string and
+a character in two ids; legacy log probabilities, their escaped bytes and text offsets, those of ids held as the start of a stop string
+and after an invalid byte or a character cut short; refusals naming their field (`echo`, `suffix`,
+`best_of`, a list of prompts and a mixed list, `logprobs`, `n`, `logit_bias`, `stream_options`, the model), and an empty prompt, an id past the
+vocabulary and an overlong prompt naming `prompt`; a raw prompt prepared with its seed and no mark, and its read stopped, traced with
+its digest, seed and where it stopped; a failure mid-stream as an error event with no `[DONE]`; and `async-openai` reading a
+completion whole and streamed over a socket. Still open, apart from the steps: the rest of the telemetry's times and its run label (a
+request header the harness can set).
 
 ## Not in this plan
 

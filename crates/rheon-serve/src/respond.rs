@@ -12,7 +12,7 @@ use axum::{
     },
 };
 use futures_util::{StreamExt as _, stream};
-use rheon_chat::{Finish, Format};
+use rheon_chat::{Finish, Format, prepare};
 use serde_json::{Value, json};
 
 use crate::{
@@ -90,9 +90,15 @@ where
         echo: parsed.echo,
     };
     let outputs = Outputs::new(parsed.include.sealed, parsed.include.logprobs);
-    let queued = enqueue(shared, parsed.request, 1, trace)
-        .await
-        .map_err(responses::respelled)?;
+    let request = parsed.request;
+    let queued = enqueue(
+        shared,
+        move |format: &F| prepare(format, &request),
+        1,
+        trace,
+    )
+    .await
+    .map_err(responses::respelled)?;
     Ok(Admitted {
         head,
         stream: parsed.stream,

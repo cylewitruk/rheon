@@ -87,11 +87,6 @@ impl Qwen4 {
         })
     }
 
-    /// The tokenizer.
-    pub const fn tokens(&self) -> &Tokens {
-        &self.tokens
-    }
-
     /// The segments of `conversation`, with a generation prompt, as the authors' `Qwen4ChatEncoder.encode` writes them.
     pub fn segments(conversation: &Conversation, settings: &Settings) -> Result<Vec<Segment>> {
         let effort = effort(settings.thinking, settings.reasoning_effort.as_deref())?;
@@ -161,8 +156,8 @@ impl Format for Qwen4 {
         &self.defaults
     }
 
-    fn bytes(&self, id: u32) -> &[u8] {
-        self.tokens.bytes(id)
+    fn tokens(&self) -> &Tokens {
+        &self.tokens
     }
 
     fn reply<'a>(&'a self, encoded: &Encoded, tools: &'a [Tool]) -> Result<Self::Reader<'a>> {

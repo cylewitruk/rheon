@@ -1,6 +1,6 @@
 //! A Rust `OpenAI` client, `async-openai`, against the server over a socket: it reads the whole reply and a streamed one, the model
 //! list, and a refusal and a failure mid-stream as errors; it makes a call, sends its result back and reads the answer; in Responses,
-//! a response, a call and its continuation, and each terminal event of a stream.
+//! a response, a call and its continuation, and each terminal event of a stream; a text completion, whole and streamed.
 
 use std::{assert_matches, time::Duration};
 
@@ -12,9 +12,10 @@ use async_openai::{
         ChatCompletionMessageToolCalls, ChatCompletionNamedToolChoice,
         ChatCompletionRequestAssistantMessageArgs, ChatCompletionRequestToolMessageArgs,
         ChatCompletionRequestUserMessageArgs, ChatCompletionTool, ChatCompletionToolChoiceOption,
-        ChatCompletionTools, CreateChatCompletionRequestArgs, FinishReason, FunctionName,
-        FunctionObjectArgs, ToolChoiceOptions,
+        ChatCompletionTools, CompletionFinishReason, CreateChatCompletionRequestArgs, FinishReason,
+        FunctionName, FunctionObjectArgs, ToolChoiceOptions,
     },
+    types::completions::CreateCompletionRequestArgs,
     types::responses::{CreateResponse, ReasoningEffort, ResponseStreamEvent},
 };
 use futures_util::StreamExt as _;
@@ -331,4 +332,46 @@ async fn the_client_reads_each_terminal_event_of_a_stream() {
     )
     .await;
     assert_matches!(events.last(), Some(ResponseStreamEvent::ResponseFailed(_)));
+}
+
+#[tokio::test]
+async fn the_client_reads_a_text_completion_whole_and_streamed() {
+    let client = serving("Hello.<end>Hi<end>").await;
+    let request = |stream: bool| {
+        CreateCompletionRequestArgs::default()
+            .model("made")
+            .prompt("hi")
+            .max_tokens(64_u32)
+            .logprobs(1_u8)
+            .stream(stream)
+            .build()
+            .unwrap()
+    };
+    let reply = tokio::time::timeout(WAIT, client.completions().create(request(false)))
+        .await
+        .unwrap()
+        .unwrap();
+    let choice = &reply.choices[0];
+    assert_eq!(choice.text, "Hello.");
+    assert_eq!(choice.finish_reason, Some(CompletionFinishReason::Stop));
+    let logprobs = choice.logprobs.as_ref().unwrap();
+    assert_eq!(logprobs.text_offset, [0, 1, 2, 3, 4, 5]);
+    assert_eq!(reply.usage.unwrap().completion_tokens, 7);
+    let mut stream = client
+        .completions()
+        .create_stream(request(true))
+        .await
+        .unwrap();
+    let mut text = String::new();
+    let mut finish = None;
+    while let Some(chunk) = tokio::time::timeout(WAIT, stream.next()).await.unwrap() {
+        for choice in chunk.unwrap().choices {
+            text.push_str(&choice.text);
+            finish = choice.finish_reason.or(finish);
+        }
+    }
+    assert_eq!(
+        (text.as_str(), finish),
+        ("Hi", Some(CompletionFinishReason::Stop))
+    );
 }

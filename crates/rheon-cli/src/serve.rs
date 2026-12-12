@@ -1,4 +1,4 @@
-//! `serve`: the model over `OpenAI`'s HTTP APIs (Chat Completions, Responses, Models, health), its engine made on the server's engine
+//! `serve`: the model over `OpenAI`'s HTTP APIs (Chat Completions, Responses, text completions, Models, health), its engine made on the server's engine
 //! thread.
 
 use std::{

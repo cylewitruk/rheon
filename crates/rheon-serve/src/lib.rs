@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod chat;
+mod completions;
 mod engine;
 mod error;
 mod fields;
@@ -19,6 +20,7 @@ mod store;
 
 use std::{
     convert::Infallible,
+    marker::PhantomData,
     mem,
     num::NonZeroUsize,
     sync::Arc,
@@ -37,7 +39,7 @@ use axum::{
     routing::{get, post},
 };
 use futures_util::{StreamExt as _, stream};
-use rheon_chat::{Format, Request, prepare};
+use rheon_chat::{Format, Prepared, Request, prepare, prepare_raw};
 use rheon_sample::TokenEngine;
 use serde_json::{Value, json};
 use tokio::{
@@ -180,6 +182,7 @@ where
     });
     Router::new()
         .route("/v1/chat/completions", post(chat_completions::<F>))
+        .route("/v1/completions", post(text_completions::<F>))
         .route("/v1/responses", post(respond::create::<F>))
         .route("/v1/models", get(models::<F>))
         .route("/health", get(health::<F>))
@@ -336,6 +339,89 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// How an API shaped as Chat Completions wraps its choices' deltas, whole and streamed.
+trait Envelope: Send + 'static {
+    /// What a choice keeps as it goes.
+    type Choice: Default + Send;
+    /// Whether a choice starts with its role.
+    const ROLE: bool;
+    /// The chunk of choice `index`'s `delta`.
+    fn chunk(
+        head: &Head<'_>,
+        index: u32,
+        delta: &Delta,
+        choice: &mut Self::Choice,
+        include_usage: bool,
+    ) -> Value;
+    /// Adds `delta` to a whole choice.
+    fn add(choice: &mut Self::Choice, delta: Delta);
+    /// The whole reply.
+    fn whole(head: &Head<'_>, choices: Vec<Self::Choice>, counts: &[Counts]) -> Value;
+    /// The last chunk of a stream that ends with usage.
+    fn usage_chunk(head: &Head<'_>, counts: &[Counts]) -> Value;
+}
+
+/// Chat Completions' envelope.
+struct ChatApi;
+
+impl Envelope for ChatApi {
+    type Choice = Whole;
+    const ROLE: bool = true;
+
+    fn chunk(
+        head: &Head<'_>,
+        index: u32,
+        delta: &Delta,
+        _choice: &mut Whole,
+        include_usage: bool,
+    ) -> Value {
+        chat::chunk(head, index, delta, include_usage)
+    }
+
+    fn add(choice: &mut Whole, delta: Delta) {
+        choice.add(delta);
+    }
+
+    fn whole(head: &Head<'_>, choices: Vec<Whole>, counts: &[Counts]) -> Value {
+        chat::whole(head, choices, counts)
+    }
+
+    fn usage_chunk(head: &Head<'_>, counts: &[Counts]) -> Value {
+        chat::usage_chunk(head, counts)
+    }
+}
+
+/// Text completions' envelope.
+struct TextApi;
+
+impl Envelope for TextApi {
+    type Choice = completions::Choice;
+    const ROLE: bool = false;
+
+    fn chunk(
+        head: &Head<'_>,
+        index: u32,
+        delta: &Delta,
+        choice: &mut completions::Choice,
+        include_usage: bool,
+    ) -> Value {
+        let piece = choice.piece(index, delta, head.logprobs);
+        completions::chunk(head, piece, include_usage)
+    }
+
+    fn add(choice: &mut completions::Choice, delta: Delta) {
+        choice.add(&delta);
+    }
+
+    fn whole(head: &Head<'_>, choices: Vec<completions::Choice>, counts: &[Counts]) -> Value {
+        completions::whole(head, choices, counts)
+    }
+
+    fn usage_chunk(head: &Head<'_>, counts: &[Counts]) -> Value {
+        completions::usage_chunk(head, counts)
+    }
+}
+
 /// A request admitted to the queue: what its reply says of it, and where its choices and outcome come from.
 struct Admitted {
     id: String,
@@ -374,9 +460,67 @@ where
             trace.refused(&error);
             error.into_response()
         }
-        Ok(admitted) if admitted.stream => streamed(shared, admitted, trace),
-        Ok(admitted) => whole(&shared, admitted, trace).await,
+        Ok(admitted) if admitted.stream => streamed::<F, ChatApi>(shared, admitted, trace),
+        Ok(admitted) => whole::<F, ChatApi>(&shared, admitted, trace).await,
     }
+}
+
+/// `POST /v1/completions`, whole or streamed, writing one telemetry line however it ends.
+async fn text_completions<F>(
+    State(shared): State<Arc<Shared<F>>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response
+where
+    F: Format + Send + Sync + 'static,
+    F::Limits: Send + 'static,
+{
+    let mut trace = shared.trace("completions");
+    match admit_text(&shared, body, &mut trace).await {
+        Err(error) => {
+            trace.refused(&error);
+            error.into_response()
+        }
+        Ok(admitted) if admitted.stream => streamed::<F, TextApi>(shared, admitted, trace),
+        Ok(admitted) => whole::<F, TextApi>(&shared, admitted, trace).await,
+    }
+}
+
+/// Reads, checks, encodes and admits a completions request.
+async fn admit_text<F>(
+    shared: &Shared<F>,
+    body: Result<Bytes, BytesRejection>,
+    trace: &mut Trace,
+) -> Result<Admitted, ApiError>
+where
+    F: Format + Send + Sync + 'static,
+    F::Limits: Send + 'static,
+{
+    let body = json_body(body, trace)?;
+    trace.set("unknown", json!(completions::unknown(&body)));
+    let parsed = completions::parse(&body, &shared.config)?;
+    let id = shared.config.stamps.id("cmpl-");
+    trace.set("id", json!(id));
+    trace.set("stream", json!(parsed.stream));
+    let created = shared.config.stamps.now();
+    let (prompt, request) = (parsed.prompt, parsed.request);
+    let queued = enqueue(
+        shared,
+        move |format: &F| prepare_raw(format, &prompt, &request),
+        parsed.n,
+        trace,
+    )
+    .await
+    .map_err(completions::respelled)?;
+    Ok(Admitted {
+        id,
+        created,
+        logprobs: queued.logprobs,
+        stream: parsed.stream,
+        include_usage: parsed.include_usage,
+        out: queued.out,
+        done: queued.done,
+        stop: queued.stop,
+    })
 }
 
 /// Reads, checks, encodes and admits a Chat Completions request.
@@ -398,12 +542,18 @@ where
     trace.set("stream", json!(parsed.stream));
     let created = shared.config.stamps.now();
     let (stream, include_usage) = (parsed.stream, parsed.include_usage);
-    let logprobs = parsed.request.choosing.logprobs.is_some();
-    let queued = enqueue(shared, parsed.request, parsed.n, trace).await?;
+    let request = parsed.request;
+    let queued = enqueue(
+        shared,
+        move |format: &F| prepare(format, &request),
+        parsed.n,
+        trace,
+    )
+    .await?;
     Ok(Admitted {
         id,
         created,
-        logprobs,
+        logprobs: queued.logprobs,
         stream,
         include_usage,
         out: queued.out,
@@ -449,15 +599,17 @@ fn held<F: Format>(format: &F, request: &Request) -> Result<(), ApiError> {
 
 /// A request in the queue: where its choices and outcome come from, and its stop flag.
 struct Queued {
+    /// Whether log probabilities were asked for.
+    logprobs: bool,
     out: mpsc::Receiver<Out>,
     done: oneshot::Receiver<Outcome>,
     stop: StopOnDrop,
 }
 
-/// Encodes and checks `request` off the async side, then admits `n` choices of it to the queue.
+/// Encodes and checks a request with `prepare` off the async side, then admits `n` choices of it to the queue.
 async fn enqueue<F>(
     shared: &Shared<F>,
-    request: Request,
+    prepare: impl FnOnce(&F) -> rheon_chat::Result<Prepared<F>> + Send + 'static,
     n: u32,
     trace: &mut Trace,
 ) -> Result<Queued, ApiError>
@@ -465,13 +617,13 @@ where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
 {
-    let logprobs = request.choosing.logprobs.is_some();
     let prepared = {
         let format = Arc::clone(&shared.format);
-        task::spawn_blocking(move || prepare(&*format, &request))
+        task::spawn_blocking(move || prepare(&*format))
             .await
             .map_err(|error| ApiError::engine(error.to_string()))??
     };
+    let logprobs = prepared.request().choosing.logprobs.is_some();
     trace.mark("encoded_s");
     // As a request would give it, so it can be sent again.
     let seed = prepared.request().choosing.seed.map(u64::cast_signed);
@@ -498,6 +650,7 @@ where
             Refused::Stopped => ApiError::engine("the engine has stopped"),
         })?;
     Ok(Queued {
+        logprobs,
         out,
         done,
         stop: StopOnDrop(stop),
@@ -512,8 +665,14 @@ struct Choices {
 }
 
 impl Choices {
-    /// The deltas of `out`, and the choice they belong to, if they have any; the choice's role first, when it starts.
-    fn take<F: Format>(&mut self, format: &F, stamps: &Stamps, out: Out) -> (u32, Vec<Delta>) {
+    /// The deltas of `out`, and the choice they belong to, if they have any; with `role`, the choice's role first, when it starts.
+    fn take<F: Format>(
+        &mut self,
+        format: &F,
+        stamps: &Stamps,
+        out: Out,
+        role: bool,
+    ) -> (u32, Vec<Delta>) {
         let choice = match &out {
             Out::Event(choice, _) | Out::Text(choice, _) | Out::Ended(choice, _) => *choice,
         };
@@ -521,7 +680,9 @@ impl Choices {
         let at = choice as usize;
         while self.shaping.len() <= at {
             self.shaping.push(Shaping::default());
-            deltas.push(chat::role());
+            if role {
+                deltas.push(chat::role());
+            }
         }
         let shaping = &mut self.shaping[at];
         match out {
@@ -557,19 +718,19 @@ fn unfinished(ended: Ended) -> Option<ApiError> {
 }
 
 /// A whole reply: every chunk read as it comes, then the outcome.
-async fn whole<F: Format>(
+async fn whole<F: Format, A: Envelope>(
     shared: &Shared<F>,
     mut admitted: Admitted,
     mut trace: Trace,
 ) -> Response {
     let mut choices = Choices::default();
-    let mut wholes: Vec<Whole> = Vec::new();
+    let mut wholes: Vec<A::Choice> = Vec::new();
     while let Some(out) = admitted.out.recv().await {
-        let (choice, deltas) = choices.take(&*shared.format, &shared.config.stamps, out);
+        let (choice, deltas) = choices.take(&*shared.format, &shared.config.stamps, out, A::ROLE);
         let at = choice as usize;
-        wholes.resize_with(wholes.len().max(at + 1), Whole::default);
+        wholes.resize_with(wholes.len().max(at + 1), A::Choice::default);
         for delta in deltas {
-            wholes[at].add(delta);
+            A::add(&mut wholes[at], delta);
         }
     }
     let outcome = match outcome(&mut admitted.done).await {
@@ -584,7 +745,7 @@ async fn whole<F: Format>(
         trace.refused(&error);
         return error.into_response();
     }
-    let reply = chat::whole(
+    let reply = A::whole(
         &admitted.head(&shared.config.model),
         wholes,
         &choices.counts,
@@ -594,15 +755,17 @@ async fn whole<F: Format>(
 }
 
 /// A streamed reply, its state: the request, what its choices have given, and its telemetry, which go with the stream.
-struct Streaming<F: Format> {
+struct Streaming<F: Format, A: Envelope> {
     shared: Arc<Shared<F>>,
     admitted: Admitted,
     choices: Choices,
+    sent: Vec<A::Choice>,
     trace: Trace,
     over: bool,
+    envelope: PhantomData<A>,
 }
 
-impl<F: Format> Streaming<F> {
+impl<F: Format, A: Envelope> Streaming<F, A> {
     /// The next events: a chunk's deltas as they come, then the end.
     async fn next(mut self) -> Option<(Vec<sse::Event>, Self)> {
         if self.over {
@@ -619,12 +782,17 @@ impl<F: Format> Streaming<F> {
 
     fn chunks(&mut self, out: Out) -> Vec<sse::Event> {
         let (format, stamps) = (&*self.shared.format, &self.shared.config.stamps);
-        let (choice, deltas) = self.choices.take(format, stamps, out);
+        let (choice, deltas) = self.choices.take(format, stamps, out, A::ROLE);
         let head = self.admitted.head(&self.shared.config.model);
+        let at = choice as usize;
+        self.sent
+            .resize_with(self.sent.len().max(at + 1), A::Choice::default);
+        let sent = &mut self.sent[at];
+        let include_usage = self.admitted.include_usage;
         let events: Vec<sse::Event> = deltas
             .into_iter()
             .map(|delta| {
-                let chunk = chat::chunk(&head, choice, &delta, self.admitted.include_usage);
+                let chunk = A::chunk(&head, choice, &delta, sent, include_usage);
                 sse::Event::default().data(chunk.to_string())
             })
             .collect();
@@ -651,7 +819,7 @@ impl<F: Format> Streaming<F> {
         let mut events = Vec::new();
         if self.admitted.include_usage {
             let head = self.admitted.head(&self.shared.config.model);
-            let chunk = chat::usage_chunk(&head, &self.choices.counts);
+            let chunk = A::usage_chunk(&head, &self.choices.counts);
             events.push(sse::Event::default().data(chunk.to_string()));
         }
         events.push(sse::Event::default().data("[DONE]"));
@@ -660,7 +828,7 @@ impl<F: Format> Streaming<F> {
     }
 }
 
-impl<F: Format> Drop for Streaming<F> {
+impl<F: Format, A: Envelope> Drop for Streaming<F, A> {
     fn drop(&mut self) {
         dropped(
             &mut self.trace,
@@ -707,17 +875,20 @@ fn dropped(
 }
 
 /// A streamed reply: its chunks as the engine makes them, with comment lines while it waits.
-fn streamed<F>(shared: Arc<Shared<F>>, admitted: Admitted, trace: Trace) -> Response
+fn streamed<F, A>(shared: Arc<Shared<F>>, admitted: Admitted, trace: Trace) -> Response
 where
     F: Format + Send + Sync + 'static,
     F::Limits: Send + 'static,
+    A: Envelope,
 {
-    let streaming = Streaming {
+    let streaming = Streaming::<F, A> {
         shared,
         admitted,
         choices: Choices::default(),
+        sent: Vec::new(),
         trace,
         over: false,
+        envelope: PhantomData,
     };
     let events = stream::unfold(streaming, Streaming::next)
         .flat_map(stream::iter)

@@ -241,3 +241,31 @@ async fn responses_resolved_from_what_the_server_holds_or_sealed_trace_their_ite
     let [request, _] = <[Value; 2]>::try_from(next(&traces, 2)).unwrap();
     assert!(request.get("items").is_none(), "{request}");
 }
+
+#[tokio::test]
+async fn a_raw_prompt_s_read_stopped_traces_its_ids_seed_and_where_it_stopped() {
+    let (config, _telemetry, traces) = tracing();
+    let text = script("a<end>");
+    let server = router(config, Made::new(), move || {
+        Ok(Scripted::new(text).reading_in(3).stopping_after(2))
+    });
+    let prompt = script("a raw prompt");
+    let body = json!({"model": "made", "prompt": "a raw prompt", "seed": 7});
+    let (status, _) = post_at(&server, "/v1/completions", body.to_string()).await;
+    assert_eq!(status.as_u16(), 500);
+    let [request, engine] = <[Value; 2]>::try_from(next(&traces, 2)).unwrap();
+    assert_eq!(request["endpoint"], "completions");
+    assert_eq!(
+        (
+            &engine["prompt_sha256"],
+            &engine["seed"],
+            &engine["stopped_at"]
+        ),
+        (&json!(digest(&prompt)), &json!(7), &json!(6)),
+        "{engine}"
+    );
+    assert_eq!(
+        engine["replies"],
+        json!([{"ids": [], "finish": "Cancelled", "reused": 0, "again": 0}])
+    );
+}
