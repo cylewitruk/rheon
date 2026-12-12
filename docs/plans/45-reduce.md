@@ -1,0 +1,202 @@
+# Reduce: fewer plans, copies, crates and features
+
+rheon's first weeks built many pieces at once, on purpose: enough unlike models, backends, formats and stores to show where the
+seams of a composable engine have to be. This plan is the pass after that. It corrects the documents, gives measurements a lasting
+home, shares test support, retires experiments that lost, folds crates and features that buy nothing, and measures the headline
+numbers again. It builds nothing new, and for a configuration that is valid before and after it, it changes no output byte.
+
+## Decided
+
+By the maintainer, on 2026-12-12:
+
+- **A crate is something a user chooses or leaves out:** a backend, a model family, a format, a store, a transport, a strategy.
+  Contracts that are always used together are modules of one crate.
+- **Features are a convenience of the facade.** Every crate can be depended on directly and composed through the engine's generics.
+  Elsewhere a feature exists only where it keeps a dependency out of a build.
+- **One `rheon-layers` crate** holds every built-in layer family, and nothing of a model or a model family.
+- **Every crate has a readme:** what it is, how it is used, its state.
+- **`rheon-backend-cuda` stays,** marked as a placeholder that has never run on a GPU. It is the third backend, there so that the
+  backend contract is shaped by three unlike ones.
+- **Measurements live in `docs/benchmarks/<subject>/`,** with a `README.md` as that subject's index.
+- **An experiment is retired only after it is verified:** every caller found, and the record that shows it lost.
+- **Before a release, a rule is here only if breaking it would lose work.** No freezes, checklists or sign-offs beyond the four
+  [below](#what-must-not-be-lost).
+- **Kept:** the store's recording and replay, the Replay arithmetic profile, the plans not started, reads past the cache on Linux,
+  the facade's one-call conversation, and settings as they are read today.
+- **Put off until this plan is closed:** what [After this plan](#after-this-plan) lists.
+
+## What was found
+
+An inventory of the tree at `deb038d`, by reading and name search; nothing was built or run for it. Every "unused" here is a
+candidate, and every size an estimate, until a build agrees.
+
+| What | Found |
+| ---- | ---- |
+| Rust | About 227,000 tracked lines, 216,000 of them in 41 crates; tests are 59 to 63% of the three backends |
+| Crates changed by one merged change | A median of 5, of the crates there are today, over the 77 of `main`'s 93 commits that touch code. `rheon-core` changed in 36, and in 13 of the 14 that changed `rheon-experts` |
+| Features | 28 on the facade; 9 or 10 on each backend; `chat` on three model crates; none of the 41 crates has a readme |
+| Plans | 42; a first reading finds 8 that may be ready to close |
+| Headline numbers | GLM-5's decode stands in status as four figures from four comparisons; Qwen4's table was measured through programs since removed |
+| The same test text twice | About 1,900 lines match between Metal's and CUDA's tests; one backend contract is tested in 2,264 lines over three backends |
+
+## What must not be lost
+
+- **Measurements.** A plan's measured sections move into `docs/benchmarks/` before the plan is closed or cut down.
+- **Designs that aren't built.** The pull request that closes or cuts down a plan says where each thing still open in it went:
+  kept, moved to a named plan, or dropped. Dropping is the maintainer's call.
+- **Tests of behavior that stays.** A test goes only with the experiment it tested. Fixtures don't change in any diff here, and
+  compile-fail tests move with the code they check.
+- **Work in flight.** The transport over RDMA and DeepSeek-V4.1's real checkpoint are left alone until they land.
+
+Beyond that, CI passing is the bar.
+
+## Order
+
+| | What | Waits for |
+| ---- | ---- | ---- |
+| 1 | [The documents corrected](#1-the-documents-corrected), and a home for measurements | Nothing |
+| 2 | [Test support shared](#2-test-support-shared) | Nothing |
+| 3 | [Experiments retired](#3-experiments-retired) | Nothing, but a row whose callers or tests step 2 moves |
+| 4 | [Crates and features](#4-crates-and-features) | The same |
+| 5 | [A readme for every crate](#5-a-readme-for-every-crate) | Step 4, so they describe the crates that stay |
+| 6 | [Numbers measured again](#6-numbers-measured-again) | Steps 3 and 4 |
+| 7 | [Plans closed](#7-plans-closed) | Step 1; a plan whose numbers are measured again, step 6 |
+
+Numbers 42 to 44 belong to plans in a pull request of their own; if they don't land first, this plan takes the next free
+number, as the agent guide says.
+
+## 1. The documents corrected
+
+Corrections only; nothing is deleted in this step.
+
+| Where | What it says | What is so |
+| ---- | ---- | ---- |
+| `README.md` | Two families, no real model run | Five families; two real checkpoints |
+| [Roadmap](../roadmap.md) | Training planned; DeepSeek-V4.1 at step 3; paletted scales at step 4; adapters missing | [Status](../status.md) and the plans have each further |
+| [Status](../status.md) | "Last checked" before thirteen later edits; finished work under "In progress"; Qwen4 "the same greedy picks as transformers" | The record has the prompt's picks and ten decoded tokens the same, then a difference |
+| [Training](../design/training.md) | "None of this is built" | Backward plans, LoRA on three backends, a trainer |
+| [Ready-made parts](../design/ready-made.md) | YaRN, sampling and adapters not built | All three are built |
+| [Families](../design/families.md) | DeepSeek-V4.1 at its first steps, on the CPU | Whole on the CPU and Metal |
+| [Crates](../design/crates.md) | No `rheon-sample` or `rheon-train`; the facade's "ready-made engines" | Both exist; the module holds the builder |
+| [Overview](../design/overview.md) | Every crate but the backends has `#![forbid(unsafe_code)]` | The program, core, the disk reader, the RDMA transport and safetensors don't |
+| [Cluster](../design/cluster.md) | The link over RDMA copies messages | Its small channel doesn't; the large one still does |
+| [Execution](../design/execution.md) | A 15% slowdown, as if rheon's | A prototype's; the roadmap says so |
+| Older plans | "Lead" and "helper"; chip models | The routing and serving ranks; a hardware class |
+
+**Measurements.** `docs/benchmarks/<subject>/` (experts, backends, each family, text and serving) takes a plan's measured sections
+whole, each with its workload, hardware class and revision where one was recorded. The subject's `README.md` indexes them; a
+design document keeps the conclusion and links the record.
+
+**A plan's life,** added to the agent guide; the port-model template and the two skills that say where results are written change
+with it:
+
+- A plan is open while something designed in it isn't built.
+- It closes in the change that moves its contracts into `docs/design/` and its measurements into `docs/benchmarks/`, and says
+  where what was still open went. Links to it move in the same change.
+- A new plan takes the number after the highest ever used, so that a number in history means one plan.
+- Code and its comments don't cite plans. The 17 lines that do are reworded as their plans close.
+
+## 2. Test support shared
+
+- **One tests-only crate,** not published. It holds the made-up model of each family, tensor sources over `rheon_core::TensorFile`,
+  value and temporary-folder helpers, `rheon-chat`'s test doubles (its `made` feature), the backend contract's suite generic over
+  `B: Backend`, and "a device gives the CPU's bytes, or is near it" for each layer family. The recorded-bytes helper is handed the
+  calling crate's fixture folder, which it finds today from its own manifest.
+- **Each backend's `tests/`** keeps what is its own (launch shapes, MLX's recorded bytes) and names its constructor for the rest.
+  The 13 test modules included from another crate by `#[path]` go, with the dev-dependencies that exist only for them.
+- **The engine's tests leave the first model's crate.** About 1,800 lines of `rheon-arch-glm5/tests/model.rs` and 500 of Qwen4's
+  test the scheduler, the expert-parallel pass, the links and the predictor. They move to those crates, over one made-up model.
+
+## 3. Experiments retired
+
+Each row is verified before its pull request, by a reader who didn't write this plan: every caller found (other crates, `bench/`,
+`examples/`, tests, features, kernel names as strings), and the record that shows it lost cited, a measurement or a written
+decision. Without that record, it stays.
+
+| What | Said to have lost | Reached from |
+| ---- | ---- | ---- |
+| `Form::Mlx` and `Family::FpMlx`: MLX's product for block floats, with the three vendored headers only it reaches | Faster, but with other arithmetic, so never chosen | `bench`'s `engine` and `single`; Metal's `tests/fp.rs`; `kernels.rs`, the checksum lists and the vendor notes |
+| `store.whole_records` | Measured slower | Both presets; `Disks::whole_records`. Tests of reads that both paths share stay |
+| `bench`'s programs `paletted`, `decoding` and `dispatch`, each on its own | Their plan used them; whether each is finished with is what verifying settles | `bench/` only |
+| The two-rank prototype of the expert-parallel pass, kept as a test | The real pass replaced it | `rheon-plan/tests/expert_parallel.rs`. First the real pass's tests cover what only it covers |
+
+**Unused, by name search,** removed once a build of every feature and of `bench/` and `examples/foreign-expert` agrees: the free
+function `routing` and `decode`, `decode_with`, `decode_marked` in the facade; `Bindings::take_buffer`; dependencies declared and
+not imported in `rheon-arch-qwen35`, and in `rheon-predict` if step 2's tests don't use them. Made private, as nothing outside
+their file names them: `feed_forward_of`, `belongs_to`, `kept_name`, `reads_entries`, `is_py_space`, `py_repr`.
+
+**Kept on purpose:** `store.soonest`, which its record keeps as a setting, off; the messages for `store.copies` and
+`migrate.palette`; `bench`'s three kinds without a config, which get one; a slot's second implementors, which show the slot is one
+(the `Popular` keep rule; the route choices `RoundedSoftmax`, `SoftmaxOfPicks` and `Table`; the mixer choices `Same`, `NoRotation`
+and `Window`); public controls that a design names (`Decoder::with_head`, `Step::run_ahead`, `Writer::reserve`,
+`Layers::environment`); the exactness marker `ExactGatedDelta`.
+
+## 4. Crates and features
+
+A move lands with its consumers, `bench/` and `examples/foreign-expert` among them. The agent guide, the
+design documents and the skills that name a moved crate or a removed feature change with the move that makes them wrong.
+
+| Move | What changes |
+| ---- | ---- |
+| `rheon-plan` into `rheon-core`, as a module | The first: 247 lines, and it changed with core in 15 changes of 15. The facade re-exports all of core, so its `plan` feature goes. It waits for step 3's row on the prototype in its tests |
+| `rheon-layers-base`, `-embed`, `-attn`, `-ssm`, `-ffn`, `-moe` and `-residual` into `rheon-layers`; the backends' seven layer-family features; the facade's forwarding of them | One change. About 11,000 lines, a module a family, no features, depending on core, `rheon-sample` and `half`: no cycle, and backends implement its traits for their own types, as now. A model's bounds still name the families it needs. In the backends, 61 test targets lose a required feature, `row_align` stops asking for `base`, and Metal's `matrix-products` function and its test stay, without the feature. The format features (`quant-mlx`, `quant-fp`) stay: each keeps a format's crate out of a build |
+| `rheon-transport-inproc` into `rheon-transport`, as a module | 193 lines of links for tests, their types and implementations together; the facade's `inproc` goes or only names the module |
+| Chat formats out of the model crates, into `rheon-chat` | Their three `chat` features go, with the optional `regex` two of them use; each format uses nothing of its model crate. Their tests keep reading fixtures from the model crates' folders |
+| The facade | Features are named sets of crates and nothing else: a backend, a family, a format, the builder. The aliases `ready-glm5` and `ready-qwen4` go. The builder's module is no longer named `ready`, in the program, `bench/` and its own compile-fail examples too. It re-exports every rheon crate it depends on |
+
+**Weighed after these land, not decided here:** `rheon-mixers` with `rheon-decoder` (it has users without the decoder);
+`rheon-arch-qwen35` with `rheon-arch-qwen4` (one family or two); shared parsing of Hugging Face configs; the copy writer and
+verifier out of `rheon-experts-ssd`; one owner for staging and hashing; GPU plumbing that Metal and CUDA both write, into
+`rheon-queue`; `examples/qwen4` into the program.
+
+## 5. A readme for every crate
+
+Each crate's `README.md`, short: what it is, how it is used (the slot it fills, or a few lines that compose it), its state (what is
+built, what it was tested on and where it ran, what is measured), and what a reader must know besides. `rheon-backend-cuda`'s says
+it is a placeholder whose kernels have never run on a GPU. [Crates](../design/crates.md) becomes their index, and `bench/` and the
+examples get one too.
+
+## 6. Numbers measured again
+
+On the tree steps 3 and 4 leave, through the `rheon` program, as the
+[measuring skill](../../.agents/skills/bench-protocol/SKILL.md) says, each arm at its best measured settings.
+
+| Measured again | Why |
+| ---- | ---- |
+| GLM-5.3-Flash on two hosts, decode and prompt | Status gives 109, 98.3, 83.4 and 93 ms a token, each from another comparison |
+| Paletted copies against plain ones, at equal slots and at equal budgets | Their gain is quoted in four places; [plan 40](40-text-runner.md#step-4-measured-on-metal) found the earlier figure slower with the earlier binary too, and did not repeat the matched pair |
+| Qwen4's table, with precision, what is held, where it routes, the timing window and cache state as before | It predates escaped experts and shared reads |
+| Where decode's time goes: launches and command buffers a token | In status, with no record of its own |
+
+Status then gives each current number once, with a link to its record.
+
+## 7. Plans closed
+
+A first reading; the pull request that closes or cuts down each plan settles it.
+
+| Group | Plans |
+| ---- | ---- |
+| May close, once what they left unmeasured or waiting has gone somewhere | 17, 22, 23, 29, 30, 34, 36, 40 |
+| Overtaken: what is open in them moves into the plan that goes on | 12 into 07; 14 into 35; 16 and 18 into 15; 19, 20 and 21 into 05 |
+| Built in part: cut down to what is open | 00, 01, 02, 03, 04, 05, 06, 15, 24, 25, 26, 28, 32, 38, 39 |
+| In progress | 07, 35, 37 |
+| Not started: kept as they are | 08, 09, 10, 11, 13, 27, 31, 33, 41 |
+
+## After this plan
+
+Put off, each for a design of its own, written against the tree this plan leaves:
+
+- **GLM-5 on the decoder.** The first model is the one family that isn't composed: about 2,200 of its 4,200 lines of source do by
+  hand what `rheon-decoder` and `rheon-states` do for the others.
+- **Families and backends, registered once.** Which families a folder may be, and how the program builds each on each backend, are
+  closed lists, so `rheon run` can't reach DeepSeek-V4.1, Qwen3.5 or CUDA.
+- **`Topology` and configuration.** The guide rests "hardware is data" on a `Topology`, and no such type exists. With it: a host's
+  settings apart from a family's, so that hosts and links are described once for every model, and then whether a name nobody reads
+  is refused.
+- **Where training lives,** and the capability traits nothing implements (`MtpHead`, `Hinted`, `Persist`).
+
+## Not in this plan
+
+- **New capabilities,** and anything that could change an answer.
+- **Speed,** beyond measuring again what the documents claim.
+- **The transport over RDMA,** until the work on it lands.
