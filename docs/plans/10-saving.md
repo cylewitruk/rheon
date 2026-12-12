@@ -11,7 +11,9 @@ Step 10 of the [roadmap](../roadmap.md). Reading a long conversation again can t
 | `save(branch)` | Writes one point of one branch to one file |
 | `load(file)` | Makes a branch from it |
 
-Each file stands alone and never changes. The engine saves only when it is told to. Sharing parts between files, saving by itself, and spilling a cache that is in use come later, if measurements ask for them.
+Each file stands alone and never changes. The engine saves only when it is told to. Sharing parts between files
+and saving automatically come later if measurements warrant them. [Plan 41](41-kv-cache.md#backing-file-lifetime)
+covers temporary backing for live caches. Those files cannot restore a conversation.
 
 ## What is in a file
 

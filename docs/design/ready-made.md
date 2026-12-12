@@ -49,7 +49,7 @@ A layer that reads the past is a `Mixer` (`rheon-mixers`). Two kinds in one mode
 | **Combine** (`Combine`): scores to weights | `Softmax`, `Sink` (a learned score of nothing). One's own, from steps before the softmax: a function of each score, an offset or a slope times distance per head (enough for Gemma's soft cap and ALiBi) |
 | **Head norms** (`HeadNorms`) | `NoNorms`, `RmsHeads` (queries and keys). One's own |
 | **Rotation** (`Rotation`) | `Rotary`, `PartialRotary`, `NoRotation`. See positions below |
-| **Cache storage** (planned) | Resident buffers, shared pages in memory, or pages backed by NVMe. Placement is per tensor of a source. Its reader supplies the logical order. [Composable KV caches](../plans/41-kv-cache.md) |
+| **Cache storage** | Resident by default, growing in place where supported, otherwise a buffer per step. [Plan 41](../plans/41-kv-cache.md) adds shared pages per tensor and evaluates NVMe backing from read traces. The reader supplies the logical order. [Lossy formats](../plans/13-may-change-answers.md) are separate. |
 | **Cache:** whose it is | A state has one layer that writes it and any number that read it (`Effect`): a layer's own, or another's. A state keeps every row, or the last that any reader needs |
 
 **Sparse.** The families agree on one thing: per row, a decision about which entries attention reads. How it is made differs in every
@@ -171,7 +171,6 @@ With greedy picks, and for widths and arithmetic that are proven, a guess change
 | Slot | Choices |
 | ---- | ---- |
 | **Picking a token** | The best, on the device or the host. Temperature, top-k, top-p, min-p, penalties, grammars: not built. One's own |
-| **Cache storage** | Rows that steps add to, in one memory where the backend places buffers behind each other, else a buffer per step. In pages, fewer bits, spilled to disk: not built |
 | **Saved conversations** | Points in memory, which a read goes back to. On disk: not built (`Persist` has no implementation) |
 | **Weight encoding** | Unquantized; MLX's affine at 1, 2, 4 or 8 bits, groups of 32, 64 or 128, set per matrix. 3, 5 and 6 bits, GGUF's, GPTQ, NVFP4: not built. One's own `QuantFormat` |
 | **Files** | Safetensors, read or memory-mapped. GGUF: not built. One's own |

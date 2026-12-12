@@ -82,7 +82,9 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
 
 ### Planned attention stages for tiered storage
 
-[Plan 41](../plans/41-kv-cache.md#from-the-builder-to-the-plan) adds a read-only storage description to `PlanCtx`.
+[Plan 41](../plans/41-kv-cache.md#from-the-builder-to-the-plan) proposes a read-only storage description in `PlanCtx`.
+Paging can ship independently. The split stages and storage landings below depend on the
+[file-backing decision](../plans/41-kv-cache.md#deciding-whether-to-build-file-backing).
 The scheduler passes the builder's per-tensor choices into `Architecture::plan` before running the passes. An
 in-memory call keeps one `Attention` stage, with direct or paged operands. When a tensor needs fetching, the
 architecture declares the read and its consumer, and the storage pass inserts Resolve before that consumer.
@@ -104,6 +106,8 @@ For [tiled prefill](../plans/41-kv-cache.md#prefill-in-query-tiles), one Select 
 pairs. Each tile produces a distinct value. The architecture joins those rows in order and emits any remaining passed
 outputs once. Use disjoint views of a reserved output where supported. A single tile can produce the final output
 directly. The CPU fixture compares whole, split and tiled forms before adding I/O.
+Each query keeps its full reduction. For dense reads the entire visible range across sources must fit at once.
+Different layers or histories can reuse that capacity once earlier consumers retire.
 
 ### Cuts and landings
 
