@@ -679,9 +679,16 @@ impl TokenEngine for Panics {
 
 #[tokio::test]
 async fn an_engine_that_panics_answers_500_and_every_later_request_too() {
-    let server = router(config(), Made::new(), || Ok(Panics));
+    let (config, lines) = traced();
+    let server = router(config, Made::new(), || Ok(Panics));
     let (status, body) = post(&server, &asking(&hi())).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    // Its line says its choice failed, and after how long.
+    let line = std::iter::from_fn(|| lines.recv_timeout(WAIT).ok())
+        .find(|line| line.get("engine").is_none())
+        .unwrap();
+    assert_eq!(line["finish"], json!(["Failed"]), "{line}");
+    assert!(line["run_s"][0].is_number(), "{line}");
     health_until(&server, |body| {
         body["status"] == "stopped" && body["waiting"] == 0
     })

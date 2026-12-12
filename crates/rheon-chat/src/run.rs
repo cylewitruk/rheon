@@ -202,6 +202,14 @@ pub trait Listen {
     /// An event, as it is released.
     fn event(&mut self, event: Event);
 
+    /// The prompt's read ended, stopped or whole: `report` so far.
+    fn read(&mut self, report: &Report) {
+        let _ = report;
+    }
+
+    /// An id was generated, the reply's end token included, before anything it releases.
+    fn picked(&mut self) {}
+
     /// A pick the reader settled as visible text, before the events released with it.
     fn text(&mut self, pick: &Pick) {
         let _ = pick;
@@ -293,6 +301,15 @@ impl<F: Format> Prepared<F> {
     /// The most ids a reply may have.
     pub const fn limit(&self) -> Option<usize> {
         self.limit
+    }
+
+    /// The chooser of choice `choice`, resolved against the defaults of `format`.
+    pub fn chooser(&self, format: &F, choice: u32) -> Chooser {
+        let choosing = Choosing {
+            choice,
+            ..self.request.choosing.clone()
+        };
+        (format.defaults()).resolve(&choosing, self.encoded.ids.len(), self.limits.is_none())
     }
 }
 
@@ -533,13 +550,7 @@ fn run_from<F: Format, E: TokenEngine>(
     let request = &prepared.request;
     let (encoded, limit) = (&prepared.encoded, prepared.limit);
     let mut limits = prepared.limits.clone();
-    let choosing = Choosing {
-        choice,
-        ..request.choosing.clone()
-    };
-    let chooser = format
-        .defaults()
-        .resolve(&choosing, encoded.ids.len(), limits.is_none());
+    let chooser = prepared.chooser(format, choice);
     let ends = engine.ends().to_vec();
     let next_limit =
         |limits: &Option<F::Limits>| limits.as_ref().map_or(Limit::None, Limits::limit);
@@ -551,6 +562,7 @@ fn run_from<F: Format, E: TokenEngine>(
     let (first_limit, from) = (next_limit(&limits), Instant::now());
     let read = engine.read_with(&encoded.ids, &chooser, &first_limit, reading)?;
     let mut report = Report::read(encoded, (read, from.elapsed()), &chooser);
+    listen.read(&report);
     let mut delivery = Delivery {
         stops: Stops::new(&request.stop),
         stopped: false,
@@ -571,6 +583,7 @@ fn run_from<F: Format, E: TokenEngine>(
             return cancelled(report);
         }
         let pick = engine.decode(&chooser, &next_limit(&limits))?;
+        listen.picked();
         if report.reply.is_empty() {
             report.first = start.elapsed();
         }

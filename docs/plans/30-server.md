@@ -299,10 +299,25 @@ checked, as harnesses send one. The request body limit (`axum`'s default is 2 MB
 too, and can be turned off. So is how many Responses are held for `previous_response_id`, 256 until measured, or none; and the key that seals
 reasoning, else one made per process.
 
-- **Telemetry, always:** one JSON line per request with its endpoint, its run label (from a request header the harness can set, if any), times
-  (arrived, encoded, admitted, started, prompt read, first and last generated id, first shown delta, ended, time blocked sending),
-  prompt, reused, read-again and reply tokens, the resolved settings and seed, each generated id's time and context length (compact, relative), why it ended, counts of tool calls recognized,
-  malformed and schema-valid, ignored field names. No prompts, tool arguments, other headers or raw parser output.
+- **Telemetry, always:** one JSON line per request, however it ends; a field it never got to is null or absent. No prompts, tool
+  arguments, other headers or raw parser output. Times ending in `_s` are in seconds, since the request arrived unless said otherwise:
+  - Of the request: `endpoint`, `id`, `label` (the request's `x-rheon-label` header, whatever the harness puts there; null without
+    one), `stream`, `unknown` (ignored field names), `status` (its HTTP status, or `cancelled`) and a refusal's or failure's `error`.
+  - Its times: `arrived_s` (its head, before its body, since the server started), `received_s` (its body), `encoded_s`, with
+    `encoding_s` how long encoding and checking its prompt took, `admitted_s`, `first_delta_s` (the first streamed text, reasoning or
+    call), `blocked_s` (how long the engine waited for room in its buffer) and `ended_s`.
+  - What it asked, resolved: `prompt` (its tokens), `seed`, and `settings`: `temperature` (0 for greedy), `top_p`, `top_k` and `min_p`
+    if sampled, the penalties, and `max_tokens`, the limit with what the context leaves.
+  - What the engine did: `reused` and `again`, the prompt tokens the first choice's read took from a saved point and read again; then a
+    list each, one entry a choice started: `started_s`, `read_s` (how long its prompt's read took), `run_s` (how long it ran),
+    `reply` (its tokens), `finish` (why it ended, or `Failed`; an end token's id is in traces alone), `calls` (`recognized`, the
+    closed calls read; `passed`, those of them that pass the runner's checks against the offered tools, which leave out schema keywords
+    such as `pattern`; `malformed`, those closed but unreadable) and `ids_us`, the whole microseconds from each generated id to the next, the first
+    from the choice's start. So id `k` (from 0) came at `started_s` plus the first `k + 1` gaps, chosen with `prompt + k` tokens before it,
+    and the first and last ids' times follow.
+
+  The engine writes what it does into a record the request's connection shares, so a request cancelled or failed midway has what was done
+  when its line was written: a choice still running then has a null `run_s` and `finish`.
 - **Traces, only when asked for:** full request bodies and the replies' ids, and for Responses requests that name a previous response
   or carry `encrypted_content`, their resolved items with reasoning in plain text, for [plan 31](31-agent-benchmarks.md)'s replay,
   written to a file the run names (`Config::traces`, a channel of lines; the program's `--traces FILE`, created new and readable by its
@@ -382,7 +397,7 @@ Completions, tested before it is claimed.
 | `rheon-transport-inproc` | A request to a peer gone is `Lost` |
 | `rheon-sched-single` | `read` stops between chunks when asked |
 | `rheon-tokens` | `Utf8`, the decoder's rule for whole characters, over bytes, releasing text after an invalid byte at once; `Utf8::breaks`; `Tokens::contains`, a hole in the vocabulary not in it, an empty token in it |
-| `rheon-chat` | `prepare`, which encodes and checks a request before it waits, and `run_prepared`; `prepare_raw`, of a raw prompt (`Raw`) whose reply a plain reader (`Plain`) reads; `Format::tokens`, the tokenizer, with `bytes` from it; a context refusal of its own; the made-up format and scripted engine of its tests, behind the `made` feature, for the server's; `Reader::settle`, in place of `Reader::reasoning`; `Format::bytes`; a runner that takes a stop flag and a listener (`Listen`: each event, and each pick of visible text once settled), and ends a stopped run as `Finish::Cancelled`; `Error::EngineLost`, an engine failure that is `Lost` |
+| `rheon-chat` | `prepare`, which encodes and checks a request before it waits, and `run_prepared`; `prepare_raw`, of a raw prompt (`Raw`) whose reply a plain reader (`Plain`) reads; `Listen` told of the prompt's read and of each generated id; `Prepared::chooser`, the resolved chooser; `Format::tokens`, the tokenizer, with `bytes` from it; a context refusal of its own; the made-up format and scripted engine of its tests, behind the `made` feature, for the server's; `Reader::settle`, in place of `Reader::reasoning`; `Format::bytes`; a runner that takes a stop flag and a listener (`Listen`: each event, and each pick of visible text once settled), and ends a stopped run as `Finish::Cancelled`; `Error::EngineLost`, an engine failure that is `Lost` |
 
 Outside crates, used where they fit, rheon's own code where they don't:
 
@@ -491,8 +506,16 @@ and after an invalid byte or a character cut short; refusals naming their field 
 `best_of`, a list of prompts and a mixed list, `logprobs`, `n`, `logit_bias`, `stream_options`, the model), and an empty prompt, an id past the
 vocabulary and an overlong prompt naming `prompt`; a raw prompt prepared with its seed and no mark, and its read stopped, traced with
 its digest, seed and where it stopped; a failure mid-stream as an error event with no `[DONE]`; and `async-openai` reading a
-completion whole and streamed over a socket. Still open, apart from the steps: the rest of the telemetry's times and its run label (a
-request header the harness can set).
+completion whole and streamed over a socket.
+
+**Telemetry done.** Every field above, for the three endpoints that generate. Tests on the made-up format: a labelled request's settings, counts and calls
+(passing, not offered, unreadable) over two choices, its bearer token absent; a call that breaks only an unchecked keyword; a stream that
+shows nothing, with no first delta; a client gone while the engine waits for it, the wait on its line; one gone while sending
+its body; an engine that panics, its choice `Failed` with its time; a reply dropped after the engine
+ended it, whole and streamed alike; a label on each endpoint and on its refusals, and none;
+times in order through a held queue and a held read, the ids' gaps adding up within the run; a request cancelled while decoding, one
+cancelled in the queue and one whose engine failed, each with what was done; a greedy request's limit as the context leaves it; and
+the runner telling its listener of the read, then of each id before what it releases.
 
 ## Not in this plan
 

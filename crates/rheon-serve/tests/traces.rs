@@ -5,7 +5,7 @@ mod common;
 use std::{fmt::Write as _, sync::mpsc};
 
 use common::{CREATED, WAIT, asking, hi, open, post, post_at, post_raw, streamed, traced};
-use rheon_chat::made::{Made, Scripted, script};
+use rheon_chat::made::{END, Made, Scripted, script};
 use rheon_serve::{Config, Lines, SealingKey, Stamps, router};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -73,7 +73,11 @@ async fn a_request_and_its_run_each_write_a_line_joined_by_its_id() {
         assert_eq!(engine["seed"], line["seed"]);
         let choice = &engine["replies"][0];
         assert_eq!(choice["ids"], json!(script(reply_text)));
-        assert_eq!(choice["finish"], line["finish"][0]);
+        // The end token's id is in the trace alone.
+        assert_eq!(
+            (&choice["finish"], &line["finish"][0]),
+            (&json!(format!("End({END})")), &json!("End"))
+        );
         assert_eq!(
             (&choice["reused"], &choice["again"]),
             (&line["reused"], &json!(0))
