@@ -21,7 +21,7 @@ order here, and nothing in the design. So:
 
 | Step | What it settles | State | Ideas |
 | ---- | ---- | ---- | ---- |
-| 0 | **[Numbers and speed](plans/00-numbers-and-speed.md):** what is right, what stays the same, what is measured | In part: the native profile; checks against public code. Missing: a scoreboard, portability, accuracy limits as a contract | 26 |
+| 0 | **[Numbers and speed](plans/00-numbers-and-speed.md):** what is right, what stays the same, what is measured | In part: the native profile and checks against public code. Open work includes [real checkpoints over long contexts](plans/00-numbers-and-speed.md#real-checkpoints-over-long-contexts), the scoreboard, portability and accuracy limits | 26 |
 | 1 | **[Baseline and checks](plans/01-baseline.md):** the reference runs, prompts and cache states everything is compared with; how time is measured | In part: the benchmark harness and its first case. Waits for the maintainer's decisions | |
 | 1b | **[Composable models](plans/15-composable-models.md):** a model as a list of replaceable choices, with ready-made ones | In part: experts and routing as parts; shared states; composed decoders. Missing: composed kernels on Metal, adapters ([plan 35](plans/35-backward.md)), the rest of the slots | |
 | 2 | **[Plain engine and memory](plans/02-plain-engine.md):** token ids to prompt, choice, end and continuation, on one host; memory sized to a budget | In part: `rheon-sched-single` with saved points and checked drafts, and the builder ([plan 40](plans/40-text-runner.md)). Missing: memory budgets, forks in the engine | 21 |
@@ -60,9 +60,14 @@ Beside the order, more models and backends:
 | [Composable KV caches](plans/41-kv-cache.md) | Planned. Page resident state for growth and rewinds. Decide on NVMe backing from read traces and landing costs |
 | [Loaded picks first](plans/33-loaded-picks-first.md) | Planned, after paletted scales: an experiment, off by default; on in the preset if two hosts decode faster and prompts lose nothing |
 
-## Not yet planned
+The [inference follow-ups](status.md#inference-follow-ups) include [checkpoint identity](plans/42-checkpoint-identity.md)
+before [mirror failover](plans/43-mirror-failover.md) and [decode cost prediction](plans/44-decode-cost.md)
+for placement.
 
-What the design leaves room for, with no plan yet:
+## Remaining work by area
+
+The numerical checks belong to [step 0](plans/00-numbers-and-speed.md#real-checkpoints-over-long-contexts).
+The other items await plans except where noted.
 
 | Area | Work |
 | ---- | ---- |

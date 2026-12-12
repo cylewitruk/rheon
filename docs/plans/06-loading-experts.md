@@ -91,6 +91,25 @@ later that day were also 4 to 6 ms slower than earlier ones with either reader.
 
 Not built: room that guesses may not take.
 
+### Choosing a disk
+
+**Open.** In `Disks` at `8b0462a`, both part and whole-record reads call `least_busy` before `Busy::of`.
+Several workers can see the same minimum. One piece counts once even when it takes several file reads.
+
+1. Keep today's first-on-ties count as the control. First make choosing and reserving one operation among
+   eligible sources. Then compare outstanding bytes and predicted finish time from measured service by size
+   and queue depth. Vary tie breaking separately. Release each reservation on success, error or cancellation.
+2. Synchronize competing workers on a fake disk. Reverse the source order, vary rates and latency, give one
+   source only some experts and mix contiguous and scattered pieces. Check assigned work and final counts.
+3. Replay the same loads on asymmetric disks, then alternate live runs. Sweep pieces below and above the
+   presets' 512 KiB, with guesses off and on. Report bytes requested and read per source, queue depth,
+   demand p50/p95/p99 wait, wasted guesses, throughput and time per kept token. Check slot bytes and qualified
+   outputs. Keep the simpler rule if gains disappear in whole runs. [Read failures](43-mirror-failover.md)
+   have their own tests.
+
+If plan 41's KV backing shares a device with experts, include both clients in the device's outstanding
+work. Preserve its queue priority for demand and writes needed to free slots. Test contention separately.
+
 ### Requests
 
 | Rule | Detail |
@@ -120,7 +139,7 @@ Reads that the disk already has, and other urgent ones, still come first. So the
 
 The engine records what happened: which experts were needed, which were guessed and when that guess could first be made, how long computing took, when slots were free again, and what other hosts did. A program plays it back with other rules, using the store's own code and a pretend disk.
 
-**Its clock has to react.** If a rule saves a millisecond, the next layer asks a millisecond earlier. So times are worked out again from what depends on what, not taken from the recording. The pretend disk gets its speed, and how that changes with many reads at once, from measurements of the real one.
+**Its clock has to react** ([plan 44](44-decode-cost.md) builds it). If a rule saves a millisecond, the next layer asks a millisecond earlier. So times are worked out again from what depends on what, not taken from the recording. The pretend disk gets its speed, and how that changes with many reads at once, from measurements of the real one.
 
 Two limits show whether an idea can be worth it:
 
@@ -168,6 +187,29 @@ A large chunk may use most experts of a layer. How many is measured. If it is mo
   A long memory, or a group of nearly all the room, can load more than least recently used. Nothing is a default yet: one session isn't enough, and loads aren't waits.
 - Guesses start simple: the last token's experts, and the model's own router on an earlier state. Making a guess costs time too, and that is counted. A trained guesser is built only if replay says it would pay.
 - How many guesses may be on the way goes down when they are wrong.
+
+### Choosing victims in a full pool
+
+**Open.** At `8b0462a`, `Shared::reserve` locks the pool for `place`. For each distinct miss,
+`Pool::next_free` walks the slots, collecting eligible positions and keys. On a full pool `Faded` then
+scans the keys again. With M misses and S slots that can take O(M × S) work under the lock.
+
+- Establish the baseline first. In a release build use CPU `OnDemand` with `Faded`, all slots kept ready,
+  16-byte records and 43 layers. Time hits and single misses separately over 256, 1,024, 2,696, 3,268 and
+  6,536 full slots, five runs of 1,000 calls each. Then vary misses per call and contention. Record revision,
+  allocations, slots examined, lock wait and hold time. Time `update_ready` separately when readiness varies.
+- Compare selecting several victims in one pass with maintaining an index. Charge for index updates and
+  memory. A layer's clock advances even for experts it didn't use. Check both fading rates and rank changes
+  among untouched entries. Keep the sequential path for arbitrary stateful `Keep` rules. Recheck
+  `Slot::is_busy` before assignment. Leases and queued device uses can end outside the pool lock.
+- Compare victim order at fixed events, including ties by slot, hits pinned before eviction, loading and
+  leased slots, free and failed slots, duplicates, demand promotion, abandoned guesses, partial prefetch
+  and `Pinned`. Check the counts after each request. Use the [real store replay](32-aligned-reads.md#the-replay)
+  and paired live decodes with identical routes. Report exposed waits, misses, output equality and token
+  latency. Only time on the critical path can be saved.
+
+Coordinate shared replacement primitives with [plan 35](35-backward.md). Keep fading by expert layer
+and demand counts in the expert policy.
 
 ### Guesses on one host, for any router
 

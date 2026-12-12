@@ -125,6 +125,8 @@ Every run records CPU, GPU clock and power, disk, memory pressure, swap and file
 
 Marks for several hosts come with [step 3](../roadmap.md#order). The reference's own profile is taken with its own tools, as Phase 1 asks, and uses the same names.
 
+Use these measurements to [predict changes in decode time](44-decode-cost.md) and check them on held-out runs.
+
 ## Quality test
 
 For steps 13 and 14 of the roadmap, and for a new arithmetic before it becomes the default. Its baseline is taken with the unmodified model.
