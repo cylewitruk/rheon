@@ -33,7 +33,7 @@ candidate, and every size an estimate, until a build agrees.
 | What | Found |
 | ---- | ---- |
 | Rust | About 227,000 tracked lines, 216,000 of them in 41 crates; tests are 59 to 63% of the three backends |
-| Crates changed by one merged change | A median of 5, over the 77 of `main`'s 93 commits that touch code. `rheon-core` changed in 36, and in 13 of the 14 that changed `rheon-experts` |
+| Crates changed by one merged change | A median of 5, of the crates there are today, over the 77 of `main`'s 93 commits that touch code. `rheon-core` changed in 36, and in 13 of the 14 that changed `rheon-experts` |
 | Features | 28 on the facade; 9 or 10 on each backend; `chat` on three model crates; none of the 41 crates has a readme |
 | Plans | 42; a first reading finds 8 that may be ready to close |
 | Headline numbers | GLM-5's decode stands in status as four figures from four comparisons; Qwen4's table was measured through programs since removed |
@@ -56,14 +56,14 @@ Beyond that, CI passing is the bar.
 | ---- | ---- | ---- |
 | 1 | [The documents corrected](#1-the-documents-corrected), and a home for measurements | Nothing |
 | 2 | [Test support shared](#2-test-support-shared) | Nothing |
-| 3 | [Experiments retired](#3-experiments-retired) | Step 2, so callers move first |
-| 4 | [Crates and features](#4-crates-and-features) | Step 2 |
+| 3 | [Experiments retired](#3-experiments-retired) | Nothing, but a row whose callers or tests step 2 moves |
+| 4 | [Crates and features](#4-crates-and-features) | The same |
 | 5 | [A readme for every crate](#5-a-readme-for-every-crate) | Step 4, so they describe the crates that stay |
 | 6 | [Numbers measured again](#6-numbers-measured-again) | Steps 3 and 4 |
-| 7 | [Plans closed](#7-plans-closed) | Steps 1 and 6 |
+| 7 | [Plans closed](#7-plans-closed) | Step 1; a plan whose numbers are measured again, step 6 |
 
-One pull request a row of a step's table, or a few rows that touch the same files. Numbers 42 to 44 belong to plans in a pull
-request of their own; if they don't land first, this plan takes the next free number, as the agent guide says.
+Numbers 42 to 44 belong to plans in a pull request of their own; if they don't land first, this plan takes the next free
+number, as the agent guide says.
 
 ## 1. The documents corrected
 
@@ -79,7 +79,7 @@ Corrections only; nothing is deleted in this step.
 | [Families](../design/families.md) | DeepSeek-V4.1 at its first steps, on the CPU | Whole on the CPU and Metal |
 | [Crates](../design/crates.md) | No `rheon-sample` or `rheon-train`; the facade's "ready-made engines" | Both exist; the module holds the builder |
 | [Overview](../design/overview.md) | Every crate but the backends has `#![forbid(unsafe_code)]` | The program, core, the disk reader, the RDMA transport and safetensors don't |
-| [Cluster](../design/cluster.md) | The link over RDMA copies messages | The engine connects without copies |
+| [Cluster](../design/cluster.md) | The link over RDMA copies messages | Its small channel doesn't; the large one still does |
 | [Execution](../design/execution.md) | A 15% slowdown, as if rheon's | A prototype's; the roadmap says so |
 | Older plans | "Lead" and "helper"; chip models | The routing and serving ranks; a hardware class |
 
@@ -133,12 +133,12 @@ and `Window`); public controls that a design names (`Decoder::with_head`, `Step:
 
 ## 4. Crates and features
 
-Every commit builds: a move lands with its consumers, `bench/` and `examples/foreign-expert` among them. The agent guide, the
+A move lands with its consumers, `bench/` and `examples/foreign-expert` among them. The agent guide, the
 design documents and the skills that name a moved crate or a removed feature change with the move that makes them wrong.
 
 | Move | What changes |
 | ---- | ---- |
-| `rheon-plan` into `rheon-core`, as a module | The first and smallest: 247 lines, and it changed with core in 15 changes of 15. The facade re-exports all of core, so its `plan` feature goes. It waits for step 3's row on the prototype in its tests |
+| `rheon-plan` into `rheon-core`, as a module | The first: 247 lines, and it changed with core in 15 changes of 15. The facade re-exports all of core, so its `plan` feature goes. It waits for step 3's row on the prototype in its tests |
 | `rheon-layers-base`, `-embed`, `-attn`, `-ssm`, `-ffn`, `-moe` and `-residual` into `rheon-layers`; the backends' seven layer-family features; the facade's forwarding of them | One change. About 11,000 lines, a module a family, no features, depending on core, `rheon-sample` and `half`: no cycle, and backends implement its traits for their own types, as now. A model's bounds still name the families it needs. In the backends, 61 test targets lose a required feature, `row_align` stops asking for `base`, and Metal's `matrix-products` function and its test stay, without the feature. The format features (`quant-mlx`, `quant-fp`) stay: each keeps a format's crate out of a build |
 | `rheon-transport-inproc` into `rheon-transport`, as a module | 193 lines of links for tests, their types and implementations together; the facade's `inproc` goes or only names the module |
 | Chat formats out of the model crates, into `rheon-chat` | Their three `chat` features go, with the optional `regex` two of them use; each format uses nothing of its model crate. Their tests keep reading fixtures from the model crates' folders |
