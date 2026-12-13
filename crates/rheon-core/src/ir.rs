@@ -955,17 +955,6 @@ impl<B: Backend> Bindings<B> {
             .ok_or_else(|| unbound(value, "is not bound"))
     }
 
-    /// Removes and returns `value`'s buffer.
-    pub fn take_buffer(&mut self, value: ValueId) -> Result<B::Buffer> {
-        match self.take(value)? {
-            Bound::Buffer(buffer) => Ok(buffer),
-            other => {
-                self.bind(value, other)?;
-                Err(unbound(value, "is not a buffer"))
-            }
-        }
-    }
-
     /// `value`'s buffer.
     pub fn buffer(&self, value: ValueId) -> Result<&B::Buffer> {
         match self.get(value)? {
