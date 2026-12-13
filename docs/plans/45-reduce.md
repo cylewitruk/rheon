@@ -172,7 +172,7 @@ design documents and the skills that name a moved crate or a removed feature cha
 | `rheon-plan` into `rheon-core`, as a module | The first: 247 lines, and it changed with core in 15 changes of 15. The facade re-exports all of core, so its `plan` feature goes. It waits for step 3's row on the prototype in its tests. Done: it is core's `pass` module, `rheon_core::pass`, and the facade's `plan` is gone |
 | `rheon-layers-base`, `-embed`, `-attn`, `-ssm`, `-ffn`, `-moe` and `-residual` into `rheon-layers`; the backends' seven layer-family features; the facade's forwarding of them | One change. About 11,000 lines, a module a family, no features, depending on core, `rheon-sample` and `half`: no cycle, and backends implement its traits for their own types, as now. A model's bounds still name the families it needs. In the backends, 61 test targets lose a required feature, `row_align` stops asking for `base`, and Metal's `matrix-products` function and its test stay, without the feature. The format features (`quant-mlx`, `quant-fp`) stay: each keeps a format's crate out of a build. Done: it is `rheon-layers`, with `rheon_layers::{base, embed, attn, ssm, ffn, moe, residual}`, and `half` only for its tests; a backend's features are its two formats; the facade's seven are one, `layers`, which names the crate as `rheon::layers` |
 | `rheon-transport-inproc` into `rheon-transport`, as a module | 193 lines of links for tests, their types and implementations together; the facade's `inproc` goes or only names the module. Done: it is `rheon_transport::inproc`, behind no feature, as it brings no dependency and the facade's builder implements its link traits for these links; the facade's `inproc` is gone, and `rheon::transport` names the crate |
-| The facade | Features are named sets of crates and nothing else: a backend, a family, a format, the builder; but `chat`, which also turns on each enabled family's own `chat`, where its format stays. The aliases `ready-glm5` and `ready-qwen4` go. The builder's module is no longer named `ready`, in the program, `bench/` and its own compile-fail examples too. It re-exports every rheon crate it depends on |
+| The facade | Not done here: [plan 46](46-families-depend-up.md) takes it. A rename of features that kept each family's wiring in the facade behind a feature would be undone by turning the dependency, so that families depend on `rheon` |
 
 **Weighed after these land, not decided here:** `rheon-mixers` with `rheon-decoder` (it has users without the decoder);
 `rheon-arch-qwen35` with `rheon-arch-qwen4` (one family or two); shared parsing of Hugging Face configs; the copy writer and
@@ -219,15 +219,14 @@ A first reading; the pull request that closes or cuts down each plan settles it.
 
 Put off, each for a design of its own, written against the tree this plan leaves:
 
-- **A made-up model that belongs to no family,** the first follow-up. The engine's test suites become generic over a model, which
-  each family's crate instantiates, as backends do the contract suite; then the engine's own tests run over the made-up model, and
-  the matrix of engine and family stays in the families, with Metal's and CUDA's tests that run a family's model or its pieces, so
-  that no backend dev-depends on a family. With it, a stand-in backend that holds and runs nothing, so that core's tests of plans
-  and passes come home: `rheon-backend-cpu`'s tests hold them now, and 32 of the 34 use a backend only as a type.
+- **Families depend up,** the first follow-up, in [plan 46](46-families-depend-up.md): a family's wiring in its own crate and
+  none in `rheon`; a made-up family that belongs to none, and the engine's suites generic over a family, so that the engine tests
+  alone and each family runs the matrix from its side, Metal's and CUDA's family tests with it; families listed once by the program;
+  and a stand-in backend, so that core's tests of plans and passes come home from `rheon-backend-cpu`, which holds them now.
 - **GLM-5 on the decoder.** The first model is the one family that isn't composed: about 2,200 of its 4,200 lines of source do by
   hand what `rheon-decoder` and `rheon-states` do for the others.
-- **Families and backends, registered once.** Which families a folder may be, and how the program builds each on each backend, are
-  closed lists, so `rheon run` can't reach DeepSeek-V4.1, Qwen3.5 or CUDA.
+- **A backend's own wiring out of `rheon`.** Plan 46 lists families and backends once in the program, so that `rheon run` reaches
+  CUDA; `rheon` still holds how each backend is prepared, and the link between Apple hosts.
 - **`Topology` and configuration.** The guide rests "hardware is data" on a `Topology`, and no such type exists. With it: a host's
   settings apart from a family's, so that hosts and links are described once for every model, and then whether a name nobody reads
   is refused.
