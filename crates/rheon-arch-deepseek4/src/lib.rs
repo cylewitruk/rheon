@@ -17,8 +17,8 @@ pub use attention::{
 };
 pub use config::{Config, ExpertSettings, Layer, NGramSettings, Rotation};
 pub use model::{
-    DeepSeek, DeepSeek4, DeepSeekOps, Experts, Route, attention, catalog, expert_names, hyper,
-    load, uses,
+    DeepSeek, DeepSeek4, DeepSeekOps, Experts, HostRouter, Route, attention, catalog, expert_names,
+    hyper, load, routers, uses,
 };
 pub use ngrams::{NGrams, NGramsParams, NGramsWeights};
 pub use tokens::{HashSettings, hash, token_map};

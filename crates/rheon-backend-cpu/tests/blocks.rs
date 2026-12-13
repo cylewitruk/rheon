@@ -181,6 +181,21 @@ fn products_round_their_inputs_as_the_reference_does() {
 }
 
 #[test]
+fn a_rows_product_is_the_same_alone_and_among_rows_that_cores_share() {
+    let file = fixture();
+    let tensors = format(&file).matrix(&file, "layers.0.attn.wq_a").unwrap();
+    let matrix = Linear::<BlockFloat>::matrix(&Backend::new(), &tensors).unwrap();
+    // Work for several cores, and a count that doesn't share out evenly.
+    let rows = (1 << 22) / (matrix.rows() * matrix.cols()) + 3;
+    let x = common::values(DType::BF16, rows * matrix.cols(), 7);
+    let alone: Vec<f32> = (x.chunks_exact(matrix.cols()))
+        .flat_map(|x| product(&matrix, DType::BF16, false, x))
+        .collect();
+    let together = product(&matrix, DType::BF16, false, &x);
+    assert_eq!(bits(&together), bits(&alone));
+}
+
+#[test]
 fn inputs_past_what_their_decoded_values_hold_are_as_stored() {
     let file = fixture();
     let format = format(&file);

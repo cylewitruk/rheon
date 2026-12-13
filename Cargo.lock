@@ -1732,7 +1732,9 @@ dependencies = [
 name = "rheon"
 version = "0.1.0"
 dependencies = [
+ "half",
  "objc2-metal",
+ "rheon-arch-deepseek4",
  "rheon-arch-glm5",
  "rheon-arch-llama",
  "rheon-arch-qwen4",
@@ -1754,6 +1756,7 @@ dependencies = [
  "rheon-parallel-expert",
  "rheon-plan",
  "rheon-predict",
+ "rheon-quant-fp",
  "rheon-quant-mlx",
  "rheon-sample",
  "rheon-sched-single",
@@ -1777,6 +1780,7 @@ dependencies = [
  "rheon-core",
  "rheon-decoder",
  "rheon-experts",
+ "rheon-experts-ssd",
  "rheon-layers-attn",
  "rheon-layers-base",
  "rheon-layers-embed",

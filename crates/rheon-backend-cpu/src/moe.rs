@@ -1,6 +1,6 @@
 //! Mixture-of-experts kernels. An expert's buffer holds its record: its gate, up and down matrices.
 
-use std::sync::Arc;
+use std::{iter, sync::Arc};
 
 use rheon_core::{
     Activations, BufferId, Error, Landed, Lease, PickId, QuantFormat, RecordArithmetic,
@@ -19,6 +19,7 @@ use rheon_layers_moe::{
 use crate::{
     Backend, Batch, Buffer, Command, Pinning,
     base::{self, Loader, Matrix},
+    cores,
     element::Element,
     math::{dot, sigmoid, swiglu},
 };
@@ -146,11 +147,13 @@ impl Experts {
                 let [gate, up, down] = matrices.each_ref().map(|m| m.load(&record));
                 [gate?, up?, down?]
             };
-            for (at, pick) in picks.iter().enumerate() {
-                let matrices = [&gate, &up, &down];
-                let weight = weights.get(at).copied().unwrap_or(1.0);
-                out.extend(output(t, &self.params, a, matrices, rows[pick.row], weight));
-            }
+            let matrices = [&gate, &up, &down];
+            let weights = weights.iter().copied().chain(iter::repeat(1.0));
+            let picks: Vec<_> = picks.iter().zip(weights).collect();
+            let work = (matrices.iter()).fold(0, |sum: usize, m| sum.saturating_add(m.work()));
+            out.extend(cores::flat_map(&picks, work, |(pick, weight)| {
+                output(t, &self.params, a, matrices, rows[pick.row], weight)
+            }));
         }
         t.write(&self.out, &out)
     }
