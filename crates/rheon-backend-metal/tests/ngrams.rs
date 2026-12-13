@@ -7,12 +7,14 @@ use rheon_core::{DType, TensorDesc, TensorView};
 use rheon_layers_base::KeptTensor;
 use rheon_layers_embed::{GateParams, KeyedGate, KeyedParams, NGramHash, NGramIds, StreamGate};
 use rheon_layers_ssm::{ShortConv, ShortConvParams};
+use rheon_testing::{
+    device::{output, shaped as upload},
+    values::{around as values, floats, near_largest as near, same},
+};
 
-use both::{Read, metal, output, upload, values};
-use rows::{floats, gpu::near, same};
+use both::{Read, metal};
 
 mod both;
-mod rows;
 
 const TYPES: [DType; 2] = [DType::F32, DType::BF16];
 

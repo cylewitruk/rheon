@@ -8,27 +8,41 @@ repository.workspace = true
 
 [features]
 chat = ["dep:rheon-chat", "dep:rheon-tokens", "dep:serde_json"]
+# Made-up models with their weights and folders, steps of one on any backend and engines of one on the CPU's, for tests of what
+# runs a model.
+testing = [
+    "dep:rheon-experts",
+    "dep:rheon-quant-mlx",
+    "dep:rheon-testing",
+    "dep:rheon-weights-safetensors",
+    "dep:serde_json",
+]
 
 [dependencies]
 rheon-tokens = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 rheon-chat = { workspace = true, optional = true }
 rheon-core.workspace = true
+rheon-experts = { workspace = true, optional = true }
 rheon-layers-attn.workspace = true
 rheon-layers-base.workspace = true
 rheon-layers-ffn.workspace = true
 rheon-layers-moe.workspace = true
 rheon-layers-residual.workspace = true
 rheon-layers-ssm.workspace = true
+rheon-quant-mlx = { workspace = true, optional = true }
 rheon-states.workspace = true
+rheon-testing = { workspace = true, optional = true }
+rheon-weights-safetensors = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
+rheon-arch-glm5 = { path = ".", features = ["testing"] }
 rheon-tokens.workspace = true
 half.workspace = true
-jaccl-rs.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["attn", "ffn", "moe", "quant-mlx", "residual", "ssm"] }
 rheon-experts.workspace = true
+jaccl-rs.workspace = true
 rheon-parallel-expert.workspace = true
 rheon-plan.workspace = true
 rheon-predict.workspace = true
@@ -38,6 +52,7 @@ rheon-sched-single.workspace = true
 rheon-transport.workspace = true
 rheon-transport-inproc.workspace = true
 rheon-transport-jaccl = { path = "../rheon-transport-jaccl", features = ["fake"] }
+rheon-testing.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
 

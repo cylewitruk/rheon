@@ -16,8 +16,11 @@ use rheon_layers_ssm::{
     DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
 };
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
+use rheon_testing::values::{
+    bytes as as_bytes, floats, rows_desc as desc, rows_view as view, same,
+};
 use rheon_weights_safetensors::Safetensors;
-use rows::{desc, floats, gpu, same, view};
+use rows::gpu;
 
 mod rows;
 
@@ -434,10 +437,10 @@ fn any_width_works() {
             let values = (0..count).map(|i| u8::try_from((i * step + count) % 197).unwrap());
             values.map(|v| (f32::from(v) - 98.0) / scale).collect()
         };
-        let x = rows::bytes(dtype, &values(4 * 10, 29, 60.0));
+        let x = as_bytes(dtype, &values(4 * 10, 29, 60.0));
         let start = Memory {
-            window: rows::bytes(dtype, &values(2 * 3 * width, 31, 90.0)),
-            state: rows::bytes(DType::F32, &values(width * dim, 37, 400.0)),
+            window: as_bytes(dtype, &values(2 * 3 * width, 31, 90.0)),
+            state: as_bytes(DType::F32, &values(width * dim, 37, 400.0)),
         };
         let run = |sequences: &[(Vec<u8>, Memory)]| {
             let weights = made(&backend, &params, values);
@@ -485,14 +488,14 @@ fn made<B: Linear<Affine>>(
 ) -> DeltaWeights<B::Matrix, B> {
     let width = params.width();
     let matrix = |rows: usize, cols: usize, step: usize| {
-        let bytes = rows::bytes(params.dtype, &values(rows * cols, step, 150.0));
+        let bytes = as_bytes(params.dtype, &values(rows * cols, step, 150.0));
         let matrix = DenseMatrix::new(view(params.dtype, rows, &bytes)).unwrap();
         backend
             .matrix(&AffineTensors::Dense(matrix.into()))
             .unwrap()
     };
     let buffer = |len: usize, step: usize| {
-        let bytes = rows::bytes(DType::F32, &values(len, step, 120.0));
+        let bytes = as_bytes(DType::F32, &values(len, step, 120.0));
         backend.upload(&view(DType::F32, 1, &bytes)).unwrap()
     };
     DeltaWeights {

@@ -11,6 +11,8 @@ mod config;
 mod limits;
 mod model;
 mod state;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 pub use config::{AttentionKind, Config, FeedForwardKind};
 pub use limits::{Choices, Coverage, ExpertLimits, ProductLimits};

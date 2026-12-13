@@ -11,10 +11,10 @@ use rheon_layers_base::{
     Add, BiasedLinear, Binary, Elementwise, Embedding, Linear, NormParams, RmsNorm, RmsNormOnce,
     Unary,
 };
-
-mod values;
-
-use values::{bytes, floats, function_limit, pattern, same};
+use rheon_testing::{
+    device::upload,
+    values::{bytes, floats, function_limit, pattern, within_steps as same},
+};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;
@@ -44,12 +44,6 @@ impl<B> Families for B where
         + RmsNorm
         + RmsNormOnce
 {
-}
-
-fn upload<B: Backend>(backend: &B, dtype: DType, values: &[f32]) -> B::Buffer {
-    let bytes = bytes(dtype, values);
-    let view = TensorView::new(TensorDesc::new(dtype, [values.len()]), &bytes).unwrap();
-    backend.upload(&view).unwrap()
 }
 
 fn zeros<B: Backend>(backend: &B, dtype: DType, n: usize) -> B::Buffer {

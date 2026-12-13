@@ -42,15 +42,15 @@ use rheon::{
     sched_single::{self, Settings as EngineSettings},
     transport_inproc,
 };
-mod common;
-
-use common::{Folder as Made, fixture, qwen4_folder, qwen4_folder_of};
+use rheon_arch_qwen4::testing::{folder as qwen4_folder, folder_of as qwen4_folder_of};
 use rheon_parallel_expert::Copied;
+use rheon_testing::{fixtures::Fixtures, folder::Folder as Made};
 use rheon_transport::Requests;
 #[cfg(all(feature = "glm5", feature = "chat"))]
 use {
-    common::{TEXT_FILES, glm5_text_folder},
     rheon::ready::glm5::Glm5,
+    rheon_arch_glm5::testing::{TEXT_FILES, text_folder as glm5_text_folder},
+    rheon_testing::fixtures,
 };
 
 /// The prompt every run reads.
@@ -63,8 +63,10 @@ const TOP: u8 = 4;
 /// The made-up Llama of the `plain_f32` fixture, as a checkpoint's folder.
 fn llama_folder() -> Made {
     let made = Made::new("llama");
-    let file =
-        Safetensors::read(&fixture("rheon-arch-llama", "model_plain_f32.safetensors")).unwrap();
+    let file = Safetensors::read(
+        &Fixtures::of_crate("rheon-arch-llama").path("model_plain_f32.safetensors"),
+    )
+    .unwrap();
     fs::write(made.0.join("config.json"), &file.metadata()["config"]).unwrap();
     let weights =
         (file.names()).filter_map(|name| Some((name.strip_prefix("w.")?, file.get(name).unwrap())));
@@ -530,8 +532,8 @@ fn a_routing_rank_whose_folder_fails_lets_the_other_go() {
 #[cfg(feature = "glm5")]
 #[test]
 fn a_routing_rank_refusing_its_folder_lets_the_other_go() {
-    use common::glm5_folder;
     use rheon::ready::glm5::Glm5;
+    use rheon_arch_glm5::testing::folder as glm5_folder;
 
     let glm5 = glm5_folder();
     let lead = Lead {
@@ -552,8 +554,9 @@ fn a_routing_rank_refusing_its_folder_lets_the_other_go() {
 #[cfg(all(feature = "glm5", feature = "chat"))]
 #[test]
 fn a_routing_rank_whose_ends_differ_lets_the_other_go() {
-    let glm5 = glm5_text_folder(&TEXT_FILES);
-    let text = glm5_text_folder(&TEXT_FILES);
+    let fixtures = fixtures!().path("text");
+    let glm5 = glm5_text_folder(&fixtures, &TEXT_FILES);
+    let text = glm5_text_folder(&fixtures, &TEXT_FILES);
     // `<|endoftext|>` alone, where the folder's generation settings end at three.
     fs::write(
         text.0.join("generation_config.json"),

@@ -26,9 +26,10 @@ use rheon_quant_mlx::{
     Affine, AffineLayout, AffineParams, AffineTensors,
     palette::{self, Palette},
 };
-use rows::{bytes, run, same, view};
-
-mod rows;
+use rheon_testing::{
+    device::output_over as run,
+    values::{bytes, rows_view as view, same},
+};
 
 type Experts = Set<Swiglu, Affine, Own>;
 

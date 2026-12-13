@@ -94,8 +94,11 @@ serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 half.workspace = true
-rheon-chat = { workspace = true, features = ["made"] }
+rheon-arch-glm5 = { workspace = true, features = ["testing"] }
+rheon-arch-qwen4 = { workspace = true, features = ["testing"] }
+rheon-chat = { workspace = true, features = ["testing"] }
 rheon-parallel-expert.workspace = true
+rheon-testing.workspace = true
 rheon-transport.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

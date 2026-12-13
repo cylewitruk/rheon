@@ -13,14 +13,16 @@ use rheon_core::{
 };
 use rheon_layers_base::{GroupedLinear, Linear};
 use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors};
+use rheon_testing::{
+    device::{run, shaped as upload},
+    values::{around as values, floats},
+};
 use rheon_weights_safetensors::Safetensors;
 
-use both::{Read as _, metal, run, upload, values};
-use rows::floats;
+use both::{Read as _, metal};
 
 mod both;
 mod recorded;
-mod rows;
 
 const FORMS: [Form; 1] = [Form::Packed];
 

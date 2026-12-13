@@ -3,7 +3,6 @@
 
 use std::{
     assert_matches,
-    collections::HashMap,
     path::Path,
     sync::{
         Arc,
@@ -16,7 +15,7 @@ use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
     Architecture as _, Backend as _, CombineOrder, Completion as _, DType, Dense, DenseMatrix,
     Drive as _, Error, ExpertCatalog, ExpertKey, ExpertLayout, ExpertParams, RecordArithmetic,
-    Records, Result, Sequence, Set, Step, TensorDesc, TensorSource, TensorView,
+    Records, Result, Sequence, Set, Step, TensorDesc, TensorFile, TensorSource as _, TensorView,
     ir::{Bindings, Bound, PlanCtx, StepShape},
     lower::Arch,
     sequence::Cut,
@@ -90,16 +89,6 @@ type Route = Parted<Softmax, Best, OfScores>;
 type Toy = Decoder<Block, Backend, Routed<Backend, Experts, Route, Resident<Backend>>>;
 type Seq = Sequence<States<Backend, KeptOf<Block, Backend>>, Backend>;
 
-/// Tensors in memory.
-struct Source(HashMap<String, (TensorDesc, Vec<u8>)>);
-
-impl TensorSource for Source {
-    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-        let (desc, bytes) = self.0.get(name)?;
-        TensorView::new(desc.clone(), bytes).ok()
-    }
-}
-
 fn bf16s(values: &[f32]) -> Vec<u8> {
     values
         .iter()
@@ -164,7 +153,10 @@ fn routed_as(
     };
     let stacked = parts.map(|part| (format!("mlp.switch_mlp.{part}_proj.weight"), tensor(part)));
     let source = Arc::new(Stacked {
-        source: Source(stacked.into_iter().collect()),
+        source: TensorFile {
+            tensors: stacked.into_iter().collect(),
+            ..TensorFile::default()
+        },
         stacks: Stacks::new("experts", "switch_mlp"),
     });
     let names: Vec<Vec<String>> = (0..EXPERTS)

@@ -13,11 +13,17 @@ use rheon::{
     sched_single,
 };
 
-mod common;
-#[path = "../../rheon-backend-metal/tests/recorded/mod.rs"]
-mod recorded;
+use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
+use rheon_arch_glm5::testing as glm5;
+use rheon_arch_qwen4::testing as qwen4;
+use rheon_testing::{fixtures, recorded::Recorded};
 
-use common::{glm5_folder, qwen4_folder};
+/// Checks `bytes`, which the GPU made, against those recorded as `name`, on the kind of GPU they were recorded on.
+fn check_gpu(name: &str, bytes: &[u8]) {
+    let device = MTLCreateSystemDefaultDevice().expect("a Metal device");
+    let gpu = device.architecture().name().to_string();
+    Recorded::new(fixtures!().path("recorded")).check_gpu(&gpu, name, bytes);
+}
 
 /// The prompt every run reads.
 const PROMPT: [u32; 10] = [1, 7, 3, 2, 8, 4, 6, 1, 3, 5];
@@ -59,7 +65,7 @@ fn picks<E: TokenEngine>(engine: &mut E, reset: impl Fn(&mut E) -> Result<()>) -
 
 /// Qwen4 alone, with its tuning and each of `changes`.
 fn qwen4_alone(changes: &[&str]) -> Vec<u8> {
-    let folder = qwen4_folder();
+    let folder = qwen4::folder();
     let tensors = Checkpoint::read(&folder.0).unwrap();
     // Room for every expert, its layers' and the layer that guesses'.
     let mut layers = Qwen4::layers()
@@ -84,7 +90,7 @@ fn qwen4_alone(changes: &[&str]) -> Vec<u8> {
 
 /// GLM-5 alone, with the reference's tuning, without its extra layer, and each of `changes`.
 fn glm5_alone(changes: &[&str]) -> Vec<u8> {
-    let folder = glm5_folder();
+    let folder = glm5::folder();
     let tensors = Checkpoint::read(&folder.0).unwrap();
     // Room for every expert.
     let mut layers = Glm5::layers()
@@ -110,25 +116,25 @@ fn glm5_alone(changes: &[&str]) -> Vec<u8> {
 /// Every expert held for good, and preloaded.
 #[test]
 fn qwen4_alone_with_every_expert() {
-    recorded::check_gpu("qwen4_alone_metal", &qwen4_alone(&[]));
+    check_gpu("qwen4_alone_metal", &qwen4_alone(&[]));
 }
 
 /// Room for a few experts, which land, and guesses of those of the next layers.
 #[test]
 fn qwen4_alone_with_room_for_a_few() {
     let changes = ["store.slots=12", "load.stay=false", "guesses.ahead=[4, 2]"];
-    recorded::check_gpu("qwen4_alone_metal", &qwen4_alone(&changes));
+    check_gpu("qwen4_alone_metal", &qwen4_alone(&changes));
 }
 
 /// Every expert, and guesses of those of the next layers.
 #[test]
 fn glm5_alone_with_every_expert() {
-    recorded::check_gpu("glm5_alone_metal", &glm5_alone(&[]));
+    check_gpu("glm5_alone_metal", &glm5_alone(&[]));
 }
 
 /// Room for a few experts.
 #[test]
 fn glm5_alone_with_room_for_a_few() {
     let changes = ["store.slots=4"];
-    recorded::check_gpu("glm5_alone_metal", &glm5_alone(&changes));
+    check_gpu("glm5_alone_metal", &glm5_alone(&changes));
 }

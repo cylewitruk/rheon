@@ -8,7 +8,7 @@ use std::{num::NonZeroUsize, sync::mpsc, time::Duration};
 use axum::{Router, http::StatusCode};
 use common::{CREATED, config, hi, post, post_at, prompt_len, tools};
 use futures_util::StreamExt as _;
-use rheon_chat::made::{Made, Scripted, script};
+use rheon_chat::testing::{Made, Scripted, script};
 use rheon_serve::{Config, SealingKey, router};
 use serde_json::{Value, json};
 

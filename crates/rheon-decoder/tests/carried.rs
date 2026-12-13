@@ -22,11 +22,10 @@ use rheon_layers_residual::{
 };
 use rheon_mixers::{Either, GatedDelta, Or};
 use rheon_states::{RecurrentParams, RowTensor, RowsParams, States};
+use rheon_testing::host::HostRows;
 
-use host::HostRows;
 use made::{Echo, How, Probe, Ran, T, matrix, ngrams, product, run, shape, values};
 
-mod host;
 mod made;
 
 const HIDDEN: usize = 8;

@@ -8,12 +8,10 @@ use rheon_layers_ssm::{
     DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, GatedDelta,
     GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights, OutputGate,
 };
-
-mod layers;
-mod values;
-
-use layers::{close, matrix, noise, read, upload_bytes, weights};
-use values::{bytes, pattern};
+use rheon_testing::{
+    device::{noise, read_bytes as read, seeded_matrix as matrix, upload_bytes, weights},
+    values::{bytes, close_to_largest as close, pattern},
+};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;

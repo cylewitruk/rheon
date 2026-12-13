@@ -32,10 +32,7 @@ use rheon_states::{KeptPaired, Or};
 use rheon_weights_safetensors::Safetensors;
 use serde_json::Value;
 
-use host::HostRows;
-
-#[path = "../../rheon-decoder/tests/host/mod.rs"]
-mod host;
+use rheon_testing::host::HostRows;
 
 /// The same, its tables' rows the host's if it was loaded so.
 type WithRows =

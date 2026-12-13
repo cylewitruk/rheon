@@ -13,6 +13,7 @@ use rheon_core::{
     lower::Arch,
 };
 use rheon_experts::{Resident, SourceReader, Stacked};
+use rheon_testing::values::{bits, floats};
 use rheon_weights_safetensors::Safetensors;
 
 /// A fixture of another crate's tests.
@@ -29,15 +30,6 @@ fn shape(rows: usize) -> StepShape {
         1 => StepShape::Decode { sequences: 1 },
         tokens => StepShape::Prefill { tokens },
     }
-}
-
-fn floats(dtype: DType, bytes: &[u8]) -> Vec<f32> {
-    let desc = TensorDesc::new(dtype, [bytes.len() / dtype.size_bytes()]);
-    TensorView::new(desc, bytes).unwrap().to_f32s().unwrap()
-}
-
-fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|v| v.to_bits()).collect()
 }
 
 /// How far apart two lists are, relative to the largest of the second; infinite if one has a NaN.

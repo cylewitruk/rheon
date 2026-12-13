@@ -5,10 +5,10 @@ use rheon_core::{
 };
 use rheon_layers_base::{BiasedLinear, Embedding, GroupedLinear, Linear};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
-
-mod values;
-
-use values::{bytes, group_of, output, upload};
+use rheon_testing::{
+    device::{output, upload},
+    values::{bytes, group_of},
+};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;

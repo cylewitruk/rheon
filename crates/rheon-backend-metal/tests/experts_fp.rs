@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use both::{Read, run};
+use both::Read;
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_metal::{Backend, tiles};
 use rheon_core::{
@@ -17,10 +17,12 @@ use rheon_experts::{MemoryReader, OnDemand};
 use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
 use rheon_layers_moe::{MoeExperts, Swiglu, pick_order, request, swiglu_shapes};
 use rheon_quant_fp::{BlockFloat, BlockLayout};
-use rows::{bytes, floats, same, view};
+use rheon_testing::{
+    device::run,
+    values::{bytes, floats, rows_view as view, same},
+};
 
 mod both;
-mod rows;
 
 /// Experts of a layer.
 const EXPERTS: u16 = 8;

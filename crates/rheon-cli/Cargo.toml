@@ -22,7 +22,9 @@ tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "sig
 rheon = { path = "../rheon", features = ["ready-metal"] }
 
 [dev-dependencies]
-rheon-core.workspace = true
+rheon-arch-glm5 = { workspace = true, features = ["testing"] }
+rheon-arch-qwen4 = { workspace = true, features = ["testing"] }
+rheon-testing.workspace = true
 
 [lints]
 workspace = true

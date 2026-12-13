@@ -16,10 +16,11 @@ use rheon_layers_base::{Loader, NoTerm};
 use rheon_layers_embed::{KeyedGate as _, KeyedParams};
 use rheon_quant_fp::{BlockFloat, ScaledRows};
 use rheon_states::{Access, Held, Place, Recurrent, State as _};
+use rheon_testing::host::HostRows;
 use rheon_tokens::Tokens;
 use rheon_weights_safetensors::Safetensors;
 
-use common::{HIDDEN, bf16s, fixture, fixtures, format, steps_apart, whole::host::HostRows};
+use common::{HIDDEN, bf16s, fixture, fixtures, format, steps_apart};
 
 mod common;
 

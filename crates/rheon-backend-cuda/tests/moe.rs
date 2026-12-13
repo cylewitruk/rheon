@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rheon_core::{
     Backend, CombineOrder, Completion as _, DType, Dense, DenseLayout, Picks, Priority, Queue as _,
-    ReadBack, RecordArithmetic, RecordLayout, RouteRow, Routing, TensorDesc, TensorView,
+    ReadBack, RecordArithmetic, RecordLayout, RouteRow, Routing, TensorDesc,
 };
 use rheon_experts::{MemoryReader, OnDemand};
 use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
@@ -13,9 +13,10 @@ use rheon_layers_moe::{
     ExpertSteps, MoeBlock, MoeCombine, MoeExperts, MoeRouter, Normalize, PickRows, RouteSteps,
     RouterParams, RouterWeights, Sum, Swiglu, pick_order, request, swiglu_shapes,
 };
-use values::{bytes, pattern, same};
-
-mod values;
+use rheon_testing::{
+    device::{read_bytes as read, upload},
+    values::{bytes, pattern, within_steps as same},
+};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;
@@ -68,17 +69,6 @@ fn layout(params: &SwigluParams, weights: DType) -> RecordLayout<DenseLayout> {
         swiglu_shapes(params).map(|[rows, cols]| (rows, cols, DenseLayout::Plain(weights))),
     )
     .unwrap()
-}
-
-fn upload<B: Backend>(backend: &B, dtype: DType, values: &[f32]) -> B::Buffer {
-    let bytes = bytes(dtype, values);
-    backend
-        .upload(&TensorView::new(TensorDesc::new(dtype, [values.len()]), &bytes).unwrap())
-        .unwrap()
-}
-
-fn read<B: Families>(backend: &B, buffer: &B::Buffer) -> Vec<u8> {
-    backend.read_back(buffer).unwrap()
 }
 
 /// A store of every expert, each with weights of its own, stored as `weights`.

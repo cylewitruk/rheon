@@ -18,8 +18,9 @@ use rheon_layers_attn::{
 };
 use rheon_layers_base::Linear;
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
+use rheon_testing::values::{bytes as as_bytes, floats, rows_desc as desc, rows_view as view};
 use rheon_weights_safetensors::Safetensors;
-use rows::{desc, floats, gpu, view};
+use rows::gpu;
 
 mod recorded;
 mod rows;
@@ -804,7 +805,7 @@ fn heads_of_two_kinds_equal_the_references() {
     let values: Vec<f32> = (0..p.query * p.latent)
         .map(|i| f32::from(u8::try_from((i * 31 + i / 9) % 199).unwrap()) / 4000.0 - 0.02)
         .collect();
-    let bytes = rows::bytes(p.dtype, &values);
+    let bytes = as_bytes(p.dtype, &values);
     let dense = || {
         let matrix = DenseMatrix::new(view(p.dtype, p.query, &bytes)).unwrap();
         AffineTensors::Dense(matrix.into())
@@ -847,7 +848,7 @@ fn each_product_has_its_own_arithmetic() {
         })
         .collect();
     let steps = [Step {
-        x: rows::bytes(case.params.dtype, &x),
+        x: as_bytes(case.params.dtype, &x),
         chunks: chunk(count, case.rounding),
         cache: Cache::default(),
     }];
@@ -918,7 +919,7 @@ fn any_width_works() {
         ] {
             let rows = 11;
             let steps = [Step {
-                x: rows::bytes(dtype, &values(rows * 12, 29, 60.0)),
+                x: as_bytes(dtype, &values(rows * 12, 29, 60.0)),
                 chunks: chunk(rows, rounding),
                 cache: Cache::default(),
             }];
@@ -954,14 +955,14 @@ fn made<B: Linear<Affine>>(
 ) -> LatentWeights<B::Matrix, B> {
     let (p, rank) = (params, 6);
     let matrix = |rows: usize, cols: usize, step: usize| {
-        let bytes = rows::bytes(p.dtype, &values(rows * cols, step, 150.0));
+        let bytes = as_bytes(p.dtype, &values(rows * cols, step, 150.0));
         let matrix = DenseMatrix::new(view(p.dtype, rows, &bytes)).unwrap();
         backend
             .matrix(&AffineTensors::Dense(matrix.into()))
             .unwrap()
     };
     let buffer = |len: usize, step: usize| {
-        let bytes = rows::bytes(DType::F32, &values(len, step, 120.0));
+        let bytes = as_bytes(DType::F32, &values(len, step, 120.0));
         backend.upload(&view(DType::F32, 1, &bytes)).unwrap()
     };
     let heads = |rows: usize, step: usize| {
@@ -1026,7 +1027,7 @@ fn long_caches(dtype: DType) -> usize {
                 (f32::from(u16::try_from(v).unwrap()) - 5000.0) / 2500.0
             })
             .collect();
-        rows::bytes(dtype, &values)
+        as_bytes(dtype, &values)
     };
     let choices = LatentArithmetic::default();
     let native = self::choices(Profile::Native);
@@ -1342,7 +1343,7 @@ fn head_weights_are_scaled() {
         })
         .collect();
     let steps = [Step {
-        x: rows::bytes(DType::F32, &x),
+        x: as_bytes(DType::F32, &x),
         chunks: chunk(40, Once),
         cache: Cache::default(),
     }];

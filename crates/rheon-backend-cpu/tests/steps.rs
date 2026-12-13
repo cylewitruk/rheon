@@ -39,7 +39,7 @@ impl Deref for Step {
 
 impl Step {
     fn new(case: &str, t: (&str, DType)) -> Self {
-        Self(Case::new("reference_steps", case, t))
+        Self(common::case("reference_steps", case, t))
     }
 
     fn exact(&self) -> Vec<f64> {
@@ -102,7 +102,7 @@ fn biases_are_added_before_the_rounding() {
         let (weight, bias, x) = (
             matrix(10, 12, &case.floats("weight")),
             case.f32s("bias"),
-            case.buffer("x"),
+            case.buffer(&Backend::new(), "x"),
         );
         let mut out = case.out();
         run(|b, batch| {
@@ -130,7 +130,11 @@ fn norms_are_the_authors() {
             eps: 1e-5,
         };
         let case = Step::new("norm", t);
-        let (x, weight, mut out) = (case.buffer("x"), case.f32s("weight"), case.out());
+        let (x, weight, mut out) = (
+            case.buffer(&Backend::new(), "x"),
+            case.f32s("weight"),
+            case.out(),
+        );
         run(|b, batch| b.rms_norm(batch, &params, &weight, &x, &mut out));
         // It rounds where they do.
         if t.1 == DType::BF16 {
@@ -145,7 +149,11 @@ fn norms_are_the_authors() {
         }
         for (name, scaled) in [("norm_once", true), ("norm_bare", false)] {
             let case = Step::new(name, t);
-            let (x, weight, mut out) = (case.buffer("x"), case.f32s("weight"), case.out());
+            let (x, weight, mut out) = (
+                case.buffer(&Backend::new(), "x"),
+                case.f32s("weight"),
+                case.out(),
+            );
             run(|b, batch| {
                 b.rms_norm_once(batch, &params, scaled.then_some(&weight), &x, &mut out)
             });
@@ -254,7 +262,7 @@ fn rotate_by(case: &Step, frequencies: &Buffer, spans: &[Span], stride: usize) -
         channels: Channels::First,
         pairs: Pairs::Halves,
     };
-    let (x, mut out) = (case.buffer("x"), case.out());
+    let (x, mut out) = (case.buffer(&Backend::new(), "x"), case.out());
     run(|b, batch| b.rotate(batch, &params, frequencies, spans, &x, &mut out));
     out
 }
@@ -377,7 +385,7 @@ fn read_cut(
 ) -> Result<Buffer> {
     let p = params(case.dtype, key_heads);
     let cut = |name: &str, width: usize, cuts: &[usize]| -> Vec<(Buffer, usize)> {
-        let all = read(case.dtype, &case.buffer(name));
+        let all = read(case.dtype, &case.buffer(&Backend::new(), name));
         let ends = cuts.iter().copied().chain([PAST + NEW]);
         let starts = [first].into_iter().chain(cuts.iter().copied());
         starts
@@ -394,7 +402,7 @@ fn read_cut(
     // Keys and values may be cut apart from each other.
     let held = cut("values", VALUE, &cuts[..cuts.len().min(1)]);
     let keys = cut("keys", KEY, cuts);
-    let (queries, mut out) = (case.buffer("queries"), case.out());
+    let (queries, mut out) = (case.buffer(&Backend::new(), "queries"), case.out());
     let backend = Backend::new();
     let queue = backend.new_queue()?;
     let mut batch = queue.batch();

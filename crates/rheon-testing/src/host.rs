@@ -1,6 +1,4 @@
-//! A made-up table whose rows the host gathers, from memory: the contract without a disk. Also included by the Qwen4 and Metal tests.
-
-#![allow(dead_code, reason = "each test uses some of it")]
+//! A made-up table whose rows the host gathers, from memory: the contract without a disk.
 
 use rheon_core::{DType, Error, GatherRows, Result, TableRows, TensorSource};
 
@@ -16,6 +14,7 @@ pub struct HostRows {
 pub struct Copied(Vec<u8>);
 
 impl HostRows {
+    /// Rows of `width` values of `dtype`, in `bytes`.
     pub const fn new(dtype: DType, width: usize, bytes: Vec<u8>) -> Self {
         Self {
             bytes,

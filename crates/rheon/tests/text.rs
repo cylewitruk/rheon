@@ -13,7 +13,10 @@
     feature = "quant-mlx"
 ))]
 
-use std::{assert_matches, fs, path::Path};
+use std::{
+    assert_matches, fs,
+    path::{Path, PathBuf},
+};
 
 use rheon::{
     Engine,
@@ -30,20 +33,26 @@ use rheon::{
     sample::{Chooser, Limit, TokenEngine},
     tokens::Specials,
 };
-use rheon_chat::made::{self, Scripted};
+use rheon_arch_glm5::testing::{TEXT_FILES as ALL, text_folder};
+use rheon_chat::testing::{self as made, Scripted};
+use rheon_testing::{fixtures, fixtures::Fixtures, folder::Folder as Made};
 use serde_json::{Value, json};
-
-mod common;
-
-use common::{
-    Folder as Made, TEXT_FILES as ALL, fixture, glm5_text_folder as folder, text_fixture,
-};
 
 /// Ids decoded after each prompt, at most.
 const NEW: usize = 8;
 
 fn read(path: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// The file `name` of the text fixtures.
+fn text_fixture(name: &str) -> PathBuf {
+    fixtures!().path("text").join(name)
+}
+
+/// The made-up GLM-5 with the text files `files`.
+fn folder(files: &[&str]) -> Made {
+    text_folder(&fixtures!().path("text"), files)
 }
 
 /// What transformers made of each conversation with the tokenizer written for the test.
@@ -62,7 +71,7 @@ fn settings() -> Glm5Settings {
 
 /// Each conversation of `rheon-chat`'s shared cases, its settings passed as template arguments, as the generator passes them.
 fn cases() -> Vec<(String, Conversation, Settings)> {
-    let all = read(&fixture("rheon-chat", "conversations.json"));
+    let all = read(&Fixtures::of_crate("rheon-chat").path("conversations.json"));
     let tools = all["tools"].as_object().unwrap();
     (all["cases"].as_array().unwrap().iter())
         .map(|case| {
@@ -406,13 +415,16 @@ mod qwen4 {
     };
     use serde_json::Value;
 
-    use super::{fixture, read};
-    use crate::common::qwen4_folder_of;
+    use rheon_testing::fixtures::Fixtures;
+
+    use rheon_arch_qwen4::testing::folder_of as qwen4_folder_of;
+
+    use super::read;
 
     /// Each case of the shared conversations with the ids Qwen4's authors' code gives it (none where it refuses it), its thinking
     /// settings mapped as their generator passes them.
     fn cases(fixture_ids: &Value) -> Vec<(String, Conversation, Settings, Option<Vec<u32>>)> {
-        let all = read(&fixture("rheon-chat", "conversations.json"));
+        let all = read(&Fixtures::of_crate("rheon-chat").path("conversations.json"));
         let tools = all["tools"].as_object().unwrap();
         (all["cases"].as_array().unwrap().iter())
             .map(|case| {
@@ -439,7 +451,7 @@ mod qwen4 {
     #[test]
     #[ignore = "needs Qwen4's text files in the Hugging Face cache"]
     fn a_conversations_ids_are_those_its_authors_code_gives() {
-        let authors = read(&fixture("rheon-arch-qwen4", "chat/chat.json"));
+        let authors = read(&Fixtures::of_crate("rheon-arch-qwen4").path("chat/chat.json"));
         let text = tokens::cached(
             authors["repo"].as_str().unwrap(),
             authors["revision"].as_str().unwrap(),

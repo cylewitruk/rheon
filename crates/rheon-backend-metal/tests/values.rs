@@ -12,13 +12,15 @@ use rheon_core::{
 use rheon_layers_base::{
     Binary, Elementwise, GroupedLinear, Linear, NormParams, RmsNormOnce, Unary,
 };
+use rheon_testing::{
+    device::{output, shaped as upload},
+    values::{around as values, bits, bytes as as_bytes, floats, near_largest as near},
+};
 use rheon_weights_safetensors::Safetensors;
 
-use both::{Read, metal, output, upload, values};
-use rows::{floats, gpu::near};
+use both::{Read, metal};
 
 mod both;
-mod rows;
 
 const TYPES: [DType; 2] = [DType::F32, DType::BF16];
 
@@ -267,7 +269,7 @@ fn wide_of<B: Read + Linear<Dense>>(
     x: &[f32],
 ) -> Vec<f32> {
     let (weights, [outputs, inputs]) = matrix;
-    let bytes = rows::bytes(w, weights);
+    let bytes = as_bytes(w, weights);
     let view = TensorView::new(TensorDesc::new(w, [outputs, inputs]), &bytes).unwrap();
     let matrix = backend
         .matrix(&DenseMatrix::new(view).unwrap().into())
@@ -280,10 +282,6 @@ fn wide_of<B: Read + Linear<Dense>>(
         |batch, out| backend.matmul_wide(batch, t, WeightArithmetic::Stored, &matrix, &x, out),
     );
     floats(DType::F32, &out.unwrap())
-}
-
-fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|v| v.to_bits()).collect()
 }
 
 /// A row's `f32` bits are the same whatever rows are beside it, across tile widths and in a partial last tile; and near the CPU's,
@@ -400,7 +398,7 @@ fn grouped_products_of_several_rows_are_each_groups_own() {
     let (groups, [outputs, inputs]) = (3, [37, 33]);
     let matrices: Vec<_> = (0..groups)
         .map(|g| {
-            let weights = rows::bytes(DType::BF16, &values(outputs * inputs, g, 0.5));
+            let weights = as_bytes(DType::BF16, &values(outputs * inputs, g, 0.5));
             let view =
                 TensorView::new(TensorDesc::new(DType::BF16, [outputs, inputs]), &weights).unwrap();
             Linear::<Dense>::matrix(&metal, &DenseMatrix::new(view).unwrap().into()).unwrap()

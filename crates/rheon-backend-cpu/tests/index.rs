@@ -28,7 +28,7 @@ const INDEX: PooledIndex = PooledIndex {
 };
 
 fn case(t: (&str, DType)) -> Case {
-    Case::new("reference_index", "index", t)
+    common::case("reference_index", "index", t)
 }
 
 /// The fixture's index queries and keys, apart.

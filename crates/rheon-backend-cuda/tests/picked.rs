@@ -9,9 +9,7 @@ use rheon_layers_attn::{
     AttendParams, AttendPicked, Combining, KeyedRows, PickedSource, ScoreStep, UNPICKED, Weighting,
 };
 use rheon_layers_base::CopyRows;
-use values::{bytes, function_limit, pattern, same};
-
-mod values;
+use rheon_testing::values::{bytes, function_limit, pattern, within_steps as same};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Device = rheon_backend_cuda::Backend;

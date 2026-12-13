@@ -3,7 +3,7 @@
 use std::{
     assert_matches,
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -21,7 +21,7 @@ use rheon_core::{
     Architecture as _, Backend as _, Commit, Completion as _, Cut, DType, Dense, DeviceBuffer as _,
     Drive, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, Experts, Guesses, Layered, ParamUse,
     Priority, Profile, RecordArithmetic, Result, Sequence, SequenceState as _, Set, Step,
-    TensorDesc, TensorSource, TensorView, WeightArithmetic,
+    TensorDesc, TensorFile, TensorSource, TensorView, WeightArithmetic,
     capability::ExactOn,
     ir::{
         Bindings, Block, Bound, Passing, PlanCtx, Scored, Seeds, Stage, StateUse, StepPlan,
@@ -31,10 +31,12 @@ use rheon_core::{
 };
 use rheon_experts::{Keep, OnDemand, Recording, Resident, SourceReader};
 use rheon_layers_attn::CacheRows;
-use rheon_layers_base::{ChooseTokens, Choosing, ChoosingOn, ExactTerm, NoTerm, Outcome, Picker};
+use rheon_layers_base::{
+    ChooseTokens, Choosing, ChoosingOn, ExactTerm, NoTerm, Outcome, Picker, load,
+};
 use rheon_layers_ffn::{SwigluParams, SwigluWeights};
 use rheon_layers_moe::{
-    Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, OnHost, Own, Parted, Sigmoid, Swiglu,
+    Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu,
 };
 use rheon_parallel_expert::{
     Copied, Exchange, ExpertParallel, FromCatalog, Landing, Placement, hear,
@@ -45,21 +47,24 @@ use rheon_sched_single::{Held, Observe, Read as EngineRead, Settings as EngineSe
 use rheon_transport::{Requests, Serves};
 use rheon_transport_inproc::{Requester, Server};
 
-type Routed = <Preset<Dense> as Parts>::Experts;
-type Store = OnDemand<Backend, SourceReader<Routed, Weights>>;
+use rheon_testing::grown::Grown;
+
+use rheon_arch_glm5::testing::{
+    self as made, EXPERTS, HIDDEN, VOCAB, document,
+    loaded::{
+        self, Routed, TOKENS, catalog, catalog_of, config, decode, drafting, plan, plan_scoring,
+        sequence, step, step_of,
+    },
+};
+
+type Store = loaded::Store<Backend>;
 /// The model with terms `T`.
-type Termed<T> = Glm5<Backend, Preset<Dense>, Store, OnHost, T>;
+type Termed<T> = loaded::Termed<Backend, T>;
 type Model = Termed<NoTerm>;
+type Seq = loaded::Seq<Backend>;
 
-mod made;
-
-use made::{EXPERTS, HIDDEN, VOCAB, Weights, document};
-
-fn config(t: DType) -> Config {
-    serde_json::from_str::<Config>(&document())
-        .unwrap()
-        .with_dtype(t)
-}
+/// Made-up weights under the names a checkpoint has.
+type Weights = TensorFile;
 
 /// Widths of a wider made-up model: its hidden size, and its feeds' intermediate size.
 #[derive(Clone, Copy)]
@@ -96,269 +101,117 @@ fn wide_document(Widths { hidden, inner }: Widths, drafts: bool) -> String {
     )
 }
 
-impl Weights {
-    /// The wider model's weights, with a layer that guesses further ahead if `drafts`: each matrix stored as `matrix` stores it, the
-    /// routed experts' as `expert` does.
-    #[expect(clippy::type_complexity, reason = "a table of names and shapes")]
-    fn wide(
-        Widths { hidden, inner }: Widths,
-        drafts: bool,
-        matrix: fn(&mut Self, &str, usize, usize),
-        expert: fn(&mut Self, &str, usize, usize),
-    ) -> Self {
-        let mut w = Self::default();
-        let p = "model.language_model.";
-        matrix(&mut w, &format!("{p}embed_tokens"), VOCAB, hidden);
-        matrix(&mut w, "lm_head", VOCAB, hidden);
-        w.add(&format!("{p}norm.weight"), &[hidden]);
-        for layer in 0..2 + usize::from(drafts) {
-            let l = format!("{p}layers.{layer}");
-            for norm in ["input_layernorm", "post_attention_layernorm"] {
-                w.add(&format!("{l}.{norm}.weight"), &[hidden]);
-            }
-            for part in ["attn", "ffn"].into_iter().filter(|_| layer < 2) {
-                w.add(&format!("{l}.hc_{part}_fn"), &[15, 3 * hidden]);
-                w.add(&format!("{l}.hc_{part}_base"), &[15]);
-                w.add(&format!("{l}.hc_{part}_scale"), &[3]);
-            }
-            let a = format!("{l}.self_attn");
-            let (matrices, tensors): (&[(&str, usize, usize)], &[(&str, &[usize])]) = if layer == 0
-            {
-                (
-                    &[
-                        ("q_proj", 32, hidden),
-                        ("k_proj", 32, hidden),
-                        ("v_proj", 32, hidden),
-                        ("f_a_proj", 32, hidden),
-                        ("f_b_proj", 32, 32),
-                        ("g_a_proj", 32, hidden),
-                        ("g_b_proj", 32, 32),
-                        ("b_proj", 2, hidden),
-                        ("o_proj", hidden, 32),
-                    ],
-                    &[
-                        ("q_conv1d.weight", &[32, 1, 3]),
-                        ("k_conv1d.weight", &[32, 1, 3]),
-                        ("v_conv1d.weight", &[32, 1, 3]),
-                        ("A_log", &[2]),
-                        ("dt_bias", &[32]),
-                        ("o_norm.weight", &[16]),
-                    ],
-                )
-            } else {
-                (
-                    &[
-                        ("q_a_proj", 32, hidden),
-                        ("q_b_proj", 8, 32),
-                        ("kv_a_proj_with_mqa", 32, hidden),
-                        ("kv_b_proj", 40, 32),
-                        ("o_proj", hidden, 32),
-                        ("indexer.wq_b", 6, 32),
-                        ("indexer.wk", 3, hidden),
-                        ("indexer.weights_proj", 2, hidden),
-                    ],
-                    &[
-                        ("q_a_layernorm.weight", &[32]),
-                        ("kv_a_layernorm.weight", &[32]),
-                        ("indexer.k_norm.weight", &[3]),
-                        ("indexer.k_norm.bias", &[3]),
-                        ("indexer.index_kpool_compress_gate", &[3, hidden]),
-                        ("indexer.index_kpool_compress_ape", &[2, 3]),
-                    ],
-                )
-            };
-            for (name, rows, cols) in matrices {
-                matrix(&mut w, &format!("{a}.{name}"), *rows, *cols);
-            }
-            for (name, shape) in tensors {
-                w.add(&format!("{a}.{name}"), shape);
-            }
-            let swiglu = |w: &mut Self, name: &str, store: fn(&mut Self, &str, usize, usize)| {
-                store(w, &format!("{name}.gate_proj"), inner, hidden);
-                store(w, &format!("{name}.up_proj"), inner, hidden);
-                store(w, &format!("{name}.down_proj"), hidden, inner);
-            };
-            if layer == 2 {
-                for norm in ["enorm", "hnorm", "shared_head.norm"] {
-                    w.add(&format!("{l}.{norm}.weight"), &[hidden]);
-                }
-                matrix(&mut w, &format!("{l}.eh_proj"), hidden, 2 * hidden);
-            }
-            if layer == 0 {
-                swiglu(&mut w, &format!("{l}.mlp"), matrix);
-            } else {
-                swiglu(&mut w, &format!("{l}.mlp.shared_experts"), matrix);
-                for e in 0..EXPERTS {
-                    swiglu(&mut w, &format!("{l}.mlp.experts.{e}"), expert);
-                }
-                w.add(
-                    &format!("{l}.mlp.gate.weight"),
-                    &[usize::from(EXPERTS), hidden],
-                );
-                let bias = format!("{l}.mlp.gate.e_score_correction_bias");
-                let desc = TensorDesc::new(DType::F32, [usize::from(EXPERTS)]);
-                let zeros = vec![0; desc.byte_len()];
-                w.0.insert(bias, (desc, zeros));
-            }
+/// The wider model's weights, with a layer that guesses further ahead if `drafts`: each matrix stored as `matrix` stores it, the
+/// routed experts' as `expert` does.
+#[expect(clippy::type_complexity, reason = "a table of names and shapes")]
+fn wide(
+    Widths { hidden, inner }: Widths,
+    drafts: bool,
+    matrix: fn(&mut Weights, &str, usize, usize),
+    expert: fn(&mut Weights, &str, usize, usize),
+) -> Weights {
+    let mut w = Weights::default();
+    let p = "model.language_model.";
+    matrix(&mut w, &format!("{p}embed_tokens"), VOCAB, hidden);
+    matrix(&mut w, "lm_head", VOCAB, hidden);
+    made::add(&mut w, &format!("{p}norm.weight"), &[hidden]);
+    for layer in 0..2 + usize::from(drafts) {
+        let l = format!("{p}layers.{layer}");
+        for norm in ["input_layernorm", "post_attention_layernorm"] {
+            made::add(&mut w, &format!("{l}.{norm}.weight"), &[hidden]);
         }
-        w
-    }
-}
-
-/// The document, with a layer that guesses further ahead.
-fn drafting(t: DType) -> Config {
-    let document = document().replace(
-        "\"num_hidden_layers\": 3",
-        "\"num_hidden_layers\": 3, \"num_nextn_predict_layers\": 1",
-    );
-    serde_json::from_str::<Config>(&document)
-        .unwrap()
-        .with_dtype(t)
-}
-
-fn catalog() -> Arc<ExpertCatalog<Routed>> {
-    catalog_of(&config(DType::F32))
-}
-
-fn catalog_of(config: &Config) -> Arc<ExpertCatalog<Routed>> {
-    Arc::new(rheon_arch_glm5::catalog(config, &Dense, &Weights::new()).unwrap())
-}
-
-/// A store with room for one layer's experts and a half, so some are evicted.
-fn experts() -> Store {
-    let slots = u32::from(EXPERTS) * 3 / 2;
-    OnDemand::new(
-        Arc::new(Backend::new()),
-        slots,
-        SourceReader::new(catalog(), Weights::new()),
-    )
-    .unwrap()
-}
-
-fn model(t: DType) -> Model {
-    model_of(config(t))
-}
-
-fn model_of(config: Config) -> Model {
-    let backend = Arc::new(Backend::new());
-    let catalog = catalog_of(&config);
-    Glm5::load(
-        backend,
-        config,
-        &Dense,
-        &Weights::new(),
-        catalog,
-        experts(),
-        &Coverage::default(),
-    )
-    .unwrap()
-}
-
-fn plan<T: ExactTerm<Backend>>(model: &Termed<T>, shape: StepShape) -> StepPlan<Backend> {
-    plan_scoring(model, shape, Scored::Every)
-}
-
-fn plan_scoring<T: ExactTerm<Backend>>(
-    model: &Termed<T>,
-    shape: StepShape,
-    scored: Scored,
-) -> StepPlan<Backend> {
-    let backend = Backend::new();
-    let mut cx = PlanCtx::new(&backend).scoring(scored);
-    Termed::<T>::plan(model.config(), shape, &mut cx).unwrap()
-}
-
-type Seq = Sequence<State<Backend>, Backend>;
-
-/// Runs a step of `tokens`, which holds `each[i]` tokens for sequence `i`. Returns the logits' bytes, and how the
-/// step kept its first `accepted` tokens.
-fn step(
-    model: &Model,
-    shape: StepShape,
-    tokens: &[u32],
-    sequences: &mut [&mut Seq],
-    each: &[usize],
-    accepted: &[usize],
-) -> Result<(Vec<u8>, Vec<Commit>)> {
-    let plan = plan(model, shape);
-    step_of(model, &plan, tokens, sequences, (each, accepted))
-}
-
-/// The same, of `plan`.
-fn step_of(
-    model: &Model,
-    plan: &StepPlan<Backend>,
-    tokens: &[u32],
-    sequences: &mut [&mut Seq],
-    (each, accepted): (&[usize], &[usize]),
-) -> Result<(Vec<u8>, Vec<Commit>)> {
-    let shape = plan.shape();
-    let queue = Backend::new().new_queue()?;
-    let mut values = Bindings::new(plan);
-    let bytes = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-    values.bind(plan.inputs()[0], Bound::Buffer(Buffer::from_bytes(bytes)))?;
-    let mut step = Step::new(&queue);
-    for (sequence, &tokens) in sequences.iter_mut().zip(each) {
-        // A check's rows may be kept in part.
-        if matches!(shape, StepShape::Verify { .. }) {
-            step.stage_checked(sequence, tokens)?;
+        for part in ["attn", "ffn"].into_iter().filter(|_| layer < 2) {
+            made::add(&mut w, &format!("{l}.hc_{part}_fn"), &[15, 3 * hidden]);
+            made::add(&mut w, &format!("{l}.hc_{part}_base"), &[15]);
+            made::add(&mut w, &format!("{l}.hc_{part}_scale"), &[3]);
+        }
+        let a = format!("{l}.self_attn");
+        let (matrices, tensors): (&[(&str, usize, usize)], &[(&str, &[usize])]) = if layer == 0 {
+            (
+                &[
+                    ("q_proj", 32, hidden),
+                    ("k_proj", 32, hidden),
+                    ("v_proj", 32, hidden),
+                    ("f_a_proj", 32, hidden),
+                    ("f_b_proj", 32, 32),
+                    ("g_a_proj", 32, hidden),
+                    ("g_b_proj", 32, 32),
+                    ("b_proj", 2, hidden),
+                    ("o_proj", hidden, 32),
+                ],
+                &[
+                    ("q_conv1d.weight", &[32, 1, 3]),
+                    ("k_conv1d.weight", &[32, 1, 3]),
+                    ("v_conv1d.weight", &[32, 1, 3]),
+                    ("A_log", &[2]),
+                    ("dt_bias", &[32]),
+                    ("o_norm.weight", &[16]),
+                ],
+            )
         } else {
-            step.stage(sequence, tokens)?;
+            (
+                &[
+                    ("q_a_proj", 32, hidden),
+                    ("q_b_proj", 8, 32),
+                    ("kv_a_proj_with_mqa", 32, hidden),
+                    ("kv_b_proj", 40, 32),
+                    ("o_proj", hidden, 32),
+                    ("indexer.wq_b", 6, 32),
+                    ("indexer.wk", 3, hidden),
+                    ("indexer.weights_proj", 2, hidden),
+                ],
+                &[
+                    ("q_a_layernorm.weight", &[32]),
+                    ("kv_a_layernorm.weight", &[32]),
+                    ("indexer.k_norm.weight", &[3]),
+                    ("indexer.k_norm.bias", &[3]),
+                    ("indexer.index_kpool_compress_gate", &[3, hidden]),
+                    ("indexer.index_kpool_compress_ape", &[2, 3]),
+                ],
+            )
+        };
+        for (name, rows, cols) in matrices {
+            matrix(&mut w, &format!("{a}.{name}"), *rows, *cols);
+        }
+        for (name, shape) in tensors {
+            made::add(&mut w, &format!("{a}.{name}"), shape);
+        }
+        let swiglu = |w: &mut Weights, name: &str, store: fn(&mut Weights, &str, usize, usize)| {
+            store(w, &format!("{name}.gate_proj"), inner, hidden);
+            store(w, &format!("{name}.up_proj"), inner, hidden);
+            store(w, &format!("{name}.down_proj"), hidden, inner);
+        };
+        if layer == 2 {
+            for norm in ["enorm", "hnorm", "shared_head.norm"] {
+                made::add(&mut w, &format!("{l}.{norm}.weight"), &[hidden]);
+            }
+            matrix(&mut w, &format!("{l}.eh_proj"), hidden, 2 * hidden);
+        }
+        if layer == 0 {
+            swiglu(&mut w, &format!("{l}.mlp"), matrix);
+        } else {
+            swiglu(&mut w, &format!("{l}.mlp.shared_experts"), matrix);
+            for e in 0..EXPERTS {
+                swiglu(&mut w, &format!("{l}.mlp.experts.{e}"), expert);
+            }
+            made::add(
+                &mut w,
+                &format!("{l}.mlp.gate.weight"),
+                &[usize::from(EXPERTS), hidden],
+            );
+            let bias = format!("{l}.mlp.gate.e_score_correction_bias");
+            let desc = TensorDesc::new(DType::F32, [usize::from(EXPERTS)]);
+            let zeros = vec![0; desc.byte_len()];
+            w.tensors.insert(bias, (desc, zeros));
         }
     }
-    let boundaries = Model::boundaries(plan);
-    let stages: Vec<_> = boundaries.iter().map(|b| Cut::Land(b.stage)).collect();
-    let mut routes = boundaries.iter();
-    let members: Vec<&Seq> = sequences.iter().map(|s| &**s).collect();
-    let picker = Picker {
-        backend: &Backend::new(),
-        dtype: model.config().dtype,
-        width: model.config().vocab,
-    };
-    step.encode_segmented(
-        &queue,
-        plan,
-        &(Arch(model), picker),
-        &mut values,
-        &members,
-        &stages,
-        |done, values| {
-            let route = routes.next().expect("a boundary per route");
-            model.land(done, route, values)
-        },
-    )?;
-    drop(members);
-    let commits = step.submit(&queue)?.finish(sequences, accepted)?;
-    // A plan without a head scores nothing; one that picks gives its best tokens.
-    let best = plan.stages().iter().find(|s| s.block == Block::Best);
-    let head = best.or_else(|| plan.stages().iter().find(|s| s.block == Block::Head));
-    let logits = head.map(|head| values.buffer(head.outputs[0]).map(Buffer::to_bytes));
-    Ok((logits.transpose()?.unwrap_or_default(), commits))
+    w
 }
-
-/// Decodes `tokens` one by one, and returns all their logits.
-fn decode(model: &Model, sequence: &mut Seq, tokens: &[u32]) -> Vec<u8> {
-    tokens
-        .iter()
-        .flat_map(|&token| {
-            let shape = StepShape::Decode { sequences: 1 };
-            step(model, shape, &[token], &mut [&mut *sequence], &[1], &[1])
-                .unwrap()
-                .0
-        })
-        .collect()
-}
-
-fn sequence<T: ExactTerm<Backend>>(model: &Termed<T>) -> Seq {
-    Sequence::new(model.state().unwrap())
-}
-
-const TOKENS: [u32; 9] = [3, 1, 4, 1, 5, 9, 2, 6, 10];
 
 /// A prompt chunk that scores only its last row gives that row's scores, and leaves the same state.
 #[test]
 fn a_prompt_scored_at_its_last_row_gives_that_rows_scores() {
-    let model = model(DType::BF16);
+    let model = loaded::model::<Backend>(DType::BF16);
     let shape = StepShape::Prefill { tokens: 5 };
     let row = VOCAB * DType::BF16.size_bytes();
     let (mut every, mut last) = (sequence(&model), sequence(&model));
@@ -396,17 +249,28 @@ fn layers_that_guess_are_loaded_on_request() {
     assert_eq!((config.layers.len(), config.drafts.len()), (3, 1));
     assert_eq!(config_reads_layers(&catalog_of(&config)), [1, 2, 3]);
     assert_eq!(config_reads_layers(&catalog()), [1, 2]);
-    let loaded = model_of(config).with_drafts(&Dense, &Weights::new(), &Coverage::default());
+    let loaded = loaded::model_of::<Backend>(config).with_drafts(
+        &Dense,
+        &made::weights(),
+        &Coverage::default(),
+    );
     assert!(loaded.is_ok());
     // Without its weights, or for a model that has none.
-    let mut missing = Weights::new();
+    let mut missing = made::weights();
     missing
-        .0
+        .tensors
         .retain(|name, _| !name.contains("layers.3.eh_proj"));
-    let refused =
-        model_of(drafting(DType::F32)).with_drafts(&Dense, &missing, &Coverage::default());
+    let refused = loaded::model_of::<Backend>(drafting(DType::F32)).with_drafts(
+        &Dense,
+        &missing,
+        &Coverage::default(),
+    );
     assert_matches!(refused.map(|_| ()), Err(Error::InvalidConfig(_)));
-    let none = model(DType::F32).with_drafts(&Dense, &Weights::new(), &Coverage::default());
+    let none = loaded::model::<Backend>(DType::F32).with_drafts(
+        &Dense,
+        &made::weights(),
+        &Coverage::default(),
+    );
     assert_matches!(none.map(|_| ()), Err(Error::InvalidConfig(_)));
 }
 
@@ -440,7 +304,7 @@ fn config_reads_a_checkpoints_document() {
 
 #[test]
 fn the_plan_is_valid_and_ends_a_segment_after_each_router() {
-    let model = model(DType::F32);
+    let model = loaded::model::<Backend>(DType::F32);
     let plan = plan(&model, StepShape::Decode { sequences: 1 });
     plan.validate().unwrap();
     let boundaries = Model::boundaries(&plan);
@@ -460,7 +324,7 @@ fn the_plan_is_valid_and_ends_a_segment_after_each_router() {
 fn a_prompt_matches_decoding_it_token_by_token() {
     fn exact<A: ExactOn<Backend>>(_: &A) {}
     for t in [DType::F32, DType::BF16] {
-        let model = model(t);
+        let model = loaded::model::<Backend>(t);
         exact(&model);
         let mut whole = sequence(&model);
         let shape = StepShape::Prefill { tokens: 9 };
@@ -511,13 +375,13 @@ fn layers_whose_experts_stay_go_on() {
         (layers, values.buffer(logits).unwrap().to_bytes())
     };
     for t in [DType::F32, DType::BF16] {
-        let slow = model(t);
+        let slow = loaded::model::<Backend>(t);
         // All experts; all of the first layer's; and one of those is missing.
         for (first, second, stops) in [(5, 5, &[][..]), (5, 4, &[2]), (4, 5, &[1]), (4, 4, &[1, 2])]
         {
             let config = config(t);
             let catalog = catalog_of(&config);
-            let reader = SourceReader::new(Arc::clone(&catalog), Weights::new());
+            let reader = SourceReader::new(Arc::clone(&catalog), made::weights());
             let keys = [(1, first), (2, second)].into_iter();
             let keys =
                 keys.flat_map(|(layer, n)| (0..n).map(move |expert| ExpertKey { layer, expert }));
@@ -528,7 +392,7 @@ fn layers_whose_experts_stay_go_on() {
                 shared,
                 config,
                 &Dense,
-                &Weights::new(),
+                &made::weights(),
                 catalog,
                 store,
                 &coverage,
@@ -597,13 +461,13 @@ fn layers_that_start_early_give_the_same() {
         for (below, slots) in [(0, 5), (1, 8), (3, 10), (5, 10), (5, 12), (5, 5)] {
             let config = config(t);
             let catalog = catalog_of(&config);
-            let reader = SourceReader::new(Arc::clone(&catalog), Weights::new());
+            let reader = SourceReader::new(Arc::clone(&catalog), made::weights());
             let told = Arc::default();
             let rule = Noting(below, Arc::clone(&told));
             let shared = Arc::new(backend);
             let store = OnDemand::with_rule(Arc::clone(&shared), slots, reader, rule).unwrap();
             let coverage = Coverage::default();
-            let weights = Weights::new();
+            let weights = made::weights();
             let model = Glm5::load(shared, config, &Dense, &weights, catalog, store, &coverage);
             let model: Early = model.unwrap().with_routed(Kept::new).unwrap();
             exact(&model);
@@ -656,7 +520,7 @@ fn layers_that_start_early_give_the_same() {
 /// Only the block's own layer and activations count, not the router's.
 #[test]
 fn a_block_starts_early_with_its_own_experts_once_its_rows_are_there() {
-    let model = model(DType::F32);
+    let model = loaded::model::<Backend>(DType::F32);
     let mut plan = plan(&model, StepShape::Decode { sequences: 1 });
     let blocks = |plan: &StepPlan<Backend>| -> Vec<_> {
         let boundaries = Model::boundaries(plan).into_iter();
@@ -689,7 +553,7 @@ fn a_block_starts_early_with_its_own_experts_once_its_rows_are_there() {
 /// may be one that would have moved.
 #[test]
 fn a_conversation_that_outgrows_its_memory_goes_on_the_same() {
-    let model = model(DType::F32);
+    let model = loaded::model::<Backend>(DType::F32);
     let tokens: Vec<u32> = (0..530).map(|i| (i * 7 + i / 5) % 11).collect();
     let shape = |tokens| StepShape::Prefill { tokens };
     let mut whole = sequence(&model);
@@ -768,16 +632,19 @@ fn layers_that_stop_and_those_that_go_on_mix() {
     let backend = Backend::new();
     let config = config(DType::BF16);
     let catalog = catalog_of(&config);
-    let reader = SourceReader::new(Arc::clone(&catalog), Weights::new());
+    let reader = SourceReader::new(Arc::clone(&catalog), made::weights());
     let keys = (0..EXPERTS).map(|expert| ExpertKey { layer: 1, expert });
-    let store = First(experts(), Resident::load(&backend, &reader, keys).unwrap());
+    let store = First(
+        loaded::experts::<Backend>(),
+        Resident::load(&backend, &reader, keys).unwrap(),
+    );
     let shared = Arc::new(backend);
     let coverage = Coverage::default();
     let model: Finding = Glm5::load(
         shared,
         config,
         &Dense,
-        &Weights::new(),
+        &made::weights(),
         catalog,
         store,
         &coverage,
@@ -811,7 +678,7 @@ fn layers_that_stop_and_those_that_go_on_mix() {
     let running = pass.submit(&queue).unwrap();
     running.finish(&mut [&mut sequence], &[9]).unwrap();
     let logits = plan.stages().last().unwrap().outputs[0];
-    let slow = self::model(DType::BF16);
+    let slow = loaded::model::<Backend>(DType::BF16);
     let mut other = self::sequence(&slow);
     let (want, _) = step(&slow, shape, &TOKENS, &mut [&mut other], &[9], &[9]).unwrap();
     assert_eq!(values.buffer(logits).unwrap().to_bytes(), want);
@@ -837,20 +704,20 @@ fn parts_give_what_the_kernels_give() {
     ] {
         let config = config(t).with_profile(profile);
         let catalog: Arc<ExpertCatalog<Mine>> =
-            Arc::new(rheon_arch_glm5::catalog(&config, &Dense, &Weights::new()).unwrap());
-        let reader = SourceReader::new(Arc::clone(&catalog), Weights::new());
+            Arc::new(rheon_arch_glm5::catalog(&config, &Dense, &made::weights()).unwrap());
+        let reader = SourceReader::new(Arc::clone(&catalog), made::weights());
         let store = OnDemand::new(Arc::new(Backend::new()), 7, reader).unwrap();
         let slow: Slow = Glm5::load(
             Arc::new(Backend::new()),
             config.clone(),
             &Dense,
-            &Weights::new(),
+            &made::weights(),
             catalog,
             store,
             &Coverage::default(),
         )
         .unwrap();
-        let fast = model_of(config);
+        let fast = loaded::model_of::<Backend>(config);
         let shape = StepShape::Prefill { tokens: 9 };
         let tokens = TOKENS
             .iter()
@@ -892,7 +759,7 @@ fn parts_give_what_the_kernels_give() {
 
 #[test]
 fn logits_depend_on_earlier_tokens() {
-    let model = model(DType::F32);
+    let model = loaded::model::<Backend>(DType::F32);
     let last =
         |tokens: &[u32]| decode(&model, &mut sequence(&model), tokens).split_off(8 * VOCAB * 4);
     let mut other = TOKENS;
@@ -902,7 +769,7 @@ fn logits_depend_on_earlier_tokens() {
 
 #[test]
 fn sequences_in_one_step_equal_their_solo_runs() {
-    let model = model(DType::BF16);
+    let model = loaded::model::<Backend>(DType::BF16);
     let (mut a, mut b) = (sequence(&model), sequence(&model));
     decode(&model, &mut a, &TOKENS[..6]);
     decode(&model, &mut b, &TOKENS[6..8]);
@@ -929,7 +796,7 @@ fn sequences_in_one_step_equal_their_solo_runs() {
 /// fork from it go on the same way.
 #[test]
 fn checked_rows_are_kept_in_part() {
-    let model = model(DType::BF16);
+    let model = loaded::model::<Backend>(DType::BF16);
     for kept in 1..=3 {
         let mut checked = sequence(&model);
         decode(&model, &mut checked, &TOKENS[..5]);
@@ -958,7 +825,7 @@ fn checked_rows_are_kept_in_part() {
 /// A step that wasn't staged as a check keeps nothing of fewer rows: they are asked for again.
 #[test]
 fn a_step_that_is_not_a_check_replays_when_cut_short() {
-    let model = model(DType::BF16);
+    let model = loaded::model::<Backend>(DType::BF16);
     let mut draft = sequence(&model);
     decode(&model, &mut draft, &TOKENS[..5]);
     let checkpoint = draft.checkpoint();
@@ -979,7 +846,7 @@ fn a_step_that_is_not_a_check_replays_when_cut_short() {
 /// Nothing is computed, so nothing is kept.
 #[test]
 fn a_step_without_tokens_changes_nothing() {
-    let model = model(DType::BF16);
+    let model = loaded::model::<Backend>(DType::BF16);
     let (mut empty, mut plain) = (sequence(&model), sequence(&model));
     for sequence in [&mut empty, &mut plain] {
         decode(&model, sequence, &TOKENS[..5]);
@@ -998,7 +865,7 @@ fn a_step_without_tokens_changes_nothing() {
 
 #[test]
 fn a_fork_does_not_change_the_sequence_it_came_from() {
-    let model = model(DType::BF16);
+    let model = loaded::model::<Backend>(DType::BF16);
     let mut parent = sequence(&model);
     decode(&model, &mut parent, &TOKENS[..5]);
     let mut child = sequence(&model);
@@ -1015,9 +882,9 @@ fn a_fork_does_not_change_the_sequence_it_came_from() {
 
 #[test]
 fn a_missing_weight_is_named() {
-    let mut weights = Weights::new();
+    let mut weights = made::weights();
     weights
-        .0
+        .tensors
         .remove("model.language_model.layers.1.self_attn.q_a_proj.weight");
     let backend = Arc::new(Backend::new());
     let loaded = Model::load(
@@ -1026,7 +893,7 @@ fn a_missing_weight_is_named() {
         &Dense,
         &weights,
         catalog(),
-        experts(),
+        loaded::experts::<Backend>(),
         &Coverage::default(),
     );
     assert_matches!(loaded.err(), Some(Error::InvalidConfig(e)) if e.contains("layers.1.self_attn.q_a_proj"));
@@ -1034,7 +901,7 @@ fn a_missing_weight_is_named() {
 
 #[test]
 fn a_sequence_does_not_depend_on_how_many_share_its_step() {
-    let model = model(DType::BF16);
+    let model = loaded::model::<Backend>(DType::BF16);
     // Past `topk`, where the index chooses keys.
     let start = |seed: u32| {
         let mut s = sequence(&model);
@@ -1069,7 +936,7 @@ fn a_long_prompt_chunk_rounds_in_stages() {
     // Longer than the rows that keep decode's arithmetic, so it differs from decoding in bf16 only.
     let tokens: Vec<u32> = (0..20).map(|i| (i * 7 + 2) % 11).collect();
     for (t, same) in [(DType::F32, true), (DType::BF16, false)] {
-        let model = model(t);
+        let model = loaded::model::<Backend>(t);
         let shape = StepShape::Prefill { tokens: 20 };
         let mut whole = sequence(&model);
         let (prompt, _) = step(&model, shape, &tokens, &mut [&mut whole], &[20], &[20]).unwrap();
@@ -1151,7 +1018,7 @@ impl Lower<Backend, State<Backend>> for IndexRows<'_> {
 /// Only the rows of the unfinished block, of two, are kept for the index, whether they came one by one or in a prompt.
 #[test]
 fn index_rows_of_finished_blocks_are_dropped() {
-    let model = model(DType::F32);
+    let model = loaded::model::<Backend>(DType::F32);
     for (prompt, begun) in [(1, 1), (4, 0), (7, 1), (0, 1), (0, 0)] {
         let mut sequence = sequence(&model);
         if prompt > 0 {
@@ -1230,7 +1097,7 @@ fn held(model: &Model, sequence: &mut Seq) -> Vec<Vec<u8>> {
 fn how_a_prompt_is_cut_changes_nothing_in_the_native_profile() {
     let tokens: Vec<u32> = (0..40).map(|i| (i * 7 + i * i) % 11).collect();
     for t in [DType::F32, DType::BF16] {
-        let model = model_of(config(t).with_profile(Profile::Native));
+        let model = loaded::model_of::<Backend>(config(t).with_profile(Profile::Native));
         // The logits of every row, and what the sequence holds afterwards.
         let read = |cuts: &[usize]| {
             let mut sequence = sequence(&model);
@@ -1265,7 +1132,7 @@ fn how_a_prompt_is_cut_changes_nothing_in_the_native_profile() {
 
 #[test]
 fn verified_rows_equal_decoded_ones_in_the_native_profile() {
-    let model = model_of(config(DType::BF16).with_profile(Profile::Native));
+    let model = loaded::model_of::<Backend>(config(DType::BF16).with_profile(Profile::Native));
     let (mut verified, mut decoded) = (sequence(&model), sequence(&model));
     decode(&model, &mut verified, &TOKENS[..5]);
     decode(&model, &mut decoded, &TOKENS[..5]);
@@ -1324,9 +1191,9 @@ fn a_catalog_made_for_other_settings_is_refused() {
             Arc::new(Backend::new()),
             config,
             &Dense,
-            &Weights::new(),
+            &made::weights(),
             catalog_of(&self::config(DType::F32)),
-            experts(),
+            loaded::experts::<Backend>(),
             &Coverage::default(),
         )
         .map(|_| ())
@@ -1339,7 +1206,7 @@ fn a_catalog_made_for_other_settings_is_refused() {
     // A setting that isn't a number is still the same setting.
     let mut strange = config(DType::F32);
     strange.clamp = Some(f32::NAN);
-    model_of(strange);
+    loaded::model_of::<Backend>(strange);
 }
 
 /// The model's experts, whose record has a vector between its matrices.
@@ -1419,13 +1286,13 @@ fn choices_reach_the_matrices_that_the_expert_names() {
         },
     });
     let catalog: Arc<ExpertCatalog<Longer>> =
-        Arc::new(rheon_arch_glm5::catalog(&config, &Dense, &Weights::new()).unwrap());
-    let reader = SourceReader::new(Arc::clone(&catalog), Weights::new());
+        Arc::new(rheon_arch_glm5::catalog(&config, &Dense, &made::weights()).unwrap());
+    let reader = SourceReader::new(Arc::clone(&catalog), made::weights());
     let model = Mine::load(
         Arc::new(Backend::new()),
         config.clone(),
         &Dense,
-        &Weights::new(),
+        &made::weights(),
         catalog,
         OnDemand::new(Arc::new(Backend::new()), 1, reader).unwrap(),
         &Coverage::default(),
@@ -1465,9 +1332,9 @@ fn the_rank_of_the_query_is_checked_if_it_is_given() {
             Arc::new(Backend::new()),
             config.with_dtype(DType::F32),
             &Dense,
-            &Weights::new(),
+            &made::weights(),
             catalog(),
-            experts(),
+            loaded::experts::<Backend>(),
             &Coverage::default(),
         );
         Some(loaded.map(|_| ()))
@@ -1576,7 +1443,10 @@ fn a_profile_decides_what_a_single_pick_weighs() {
 
 #[test]
 fn a_checkpoint_of_another_model_is_refused() {
-    let (one, other) = (model(DType::F32), model(DType::F32));
+    let (one, other) = (
+        loaded::model::<Backend>(DType::F32),
+        loaded::model::<Backend>(DType::F32),
+    );
     let mut from = sequence(&one);
     decode(&one, &mut from, &TOKENS[..3]);
     let mut into = sequence(&other);
@@ -1592,7 +1462,10 @@ fn a_checkpoint_of_another_model_is_refused() {
 
 #[test]
 fn a_sequence_of_another_model_is_refused() {
-    let (one, other) = (model(DType::F32), model(DType::F32));
+    let (one, other) = (
+        loaded::model::<Backend>(DType::F32),
+        loaded::model::<Backend>(DType::F32),
+    );
     let mut foreign = sequence(&other);
     let shape = StepShape::Decode { sequences: 1 };
     let got = step(&one, shape, &[1], &mut [&mut foreign], &[1], &[1]);
@@ -1611,9 +1484,9 @@ fn weights_with_swapped_axes_are_refused() {
         ("mlp.shared_experts.gate_proj.weight", [3, 4]),
         ("mlp.shared_experts.down_proj.weight", [6, HIDDEN]),
     ] {
-        let mut weights = Weights::new();
+        let mut weights = made::weights();
         let name = format!("model.language_model.layers.1.{name}");
-        weights.add(&name, &shape);
+        made::add(&mut weights, &name, &shape);
         let backend = Arc::new(Backend::new());
         let loaded = Model::load(
             backend,
@@ -1621,14 +1494,14 @@ fn weights_with_swapped_axes_are_refused() {
             &Dense,
             &weights,
             catalog(),
-            experts(),
+            loaded::experts::<Backend>(),
             &Coverage::default(),
         );
         assert_matches!(loaded.err(), Some(Error::Shape(e)) if e.contains(name.trim_end_matches(".weight")), "{name}");
     }
-    let mut weights = Weights::new();
+    let mut weights = made::weights();
     let name = "model.language_model.layers.0.self_attn.q_conv1d.weight";
-    weights.add(name, &[3, 1, 6]);
+    made::add(&mut weights, name, &[3, 1, 6]);
     let backend = Arc::new(Backend::new());
     let loaded = Model::load(
         backend,
@@ -1636,7 +1509,7 @@ fn weights_with_swapped_axes_are_refused() {
         &Dense,
         &weights,
         catalog(),
-        experts(),
+        loaded::experts::<Backend>(),
         &Coverage::default(),
     );
     assert_matches!(loaded.err(), Some(Error::Shape(_)));
@@ -1645,12 +1518,12 @@ fn weights_with_swapped_axes_are_refused() {
 #[test]
 fn a_decay_offset_may_be_flat_or_by_head() {
     let decoded = |shape: &[usize]| {
-        let mut weights = Weights::new();
+        let mut weights = made::weights();
         for layer in [0, 2] {
             let name = format!("model.language_model.layers.{layer}.self_attn.dt_bias");
-            let (_, bytes) = weights.0[&name].clone();
+            let (_, bytes) = weights.tensors[&name].clone();
             weights
-                .0
+                .tensors
                 .insert(name, (TensorDesc::new(DType::F32, shape), bytes));
         }
         let backend = Arc::new(Backend::new());
@@ -1660,15 +1533,19 @@ fn a_decay_offset_may_be_flat_or_by_head() {
             &Dense,
             &weights,
             catalog(),
-            experts(),
+            loaded::experts::<Backend>(),
             &Coverage::default(),
         )
         .unwrap();
         decode(&model, &mut sequence(&model), &TOKENS)
     };
     assert_eq!(decoded(&[6]), decoded(&[2, 3]));
-    let mut weights = Weights::new();
-    weights.add("model.language_model.layers.0.self_attn.dt_bias", &[3, 2]);
+    let mut weights = made::weights();
+    made::add(
+        &mut weights,
+        "model.language_model.layers.0.self_attn.dt_bias",
+        &[3, 2],
+    );
     let backend = Arc::new(Backend::new());
     let loaded = Model::load(
         backend,
@@ -1676,7 +1553,7 @@ fn a_decay_offset_may_be_flat_or_by_head() {
         &Dense,
         &weights,
         catalog(),
-        experts(),
+        loaded::experts::<Backend>(),
         &Coverage::default(),
     );
     assert_matches!(loaded.err(), Some(Error::Shape(_)));
@@ -1691,9 +1568,9 @@ fn settings_changed_after_parsing_are_checked_when_loading() {
             Arc::new(Backend::new()),
             config,
             &Dense,
-            &Weights::new(),
+            &made::weights(),
             catalog(),
-            experts(),
+            loaded::experts::<Backend>(),
             &Coverage::default(),
         )
         .err()
@@ -1719,18 +1596,22 @@ fn a_matrix_on_its_side_is_refused_even_with_one_row() {
         config
     };
     let load = |gate: [usize; 2]| {
-        let mut weights = Weights::new();
+        let mut weights = made::weights();
         let mlp = "model.language_model.layers.0.mlp";
-        weights.add(&format!("{mlp}.gate_proj.weight"), &gate);
-        weights.add(&format!("{mlp}.up_proj.weight"), &[1, HIDDEN]);
-        weights.add(&format!("{mlp}.down_proj.weight"), &[HIDDEN, 1]);
+        made::add(&mut weights, &format!("{mlp}.gate_proj.weight"), &gate);
+        made::add(&mut weights, &format!("{mlp}.up_proj.weight"), &[1, HIDDEN]);
+        made::add(
+            &mut weights,
+            &format!("{mlp}.down_proj.weight"),
+            &[HIDDEN, 1],
+        );
         Model::load(
             Arc::new(Backend::new()),
             narrow(),
             &Dense,
             &weights,
             catalog(),
-            experts(),
+            loaded::experts::<Backend>(),
             &Coverage::default(),
         )
         .err()
@@ -1808,7 +1689,7 @@ impl Lower<Backend, State<Backend>> for Keeping<'_> {
 
 #[test]
 fn a_step_with_a_writer_left_does_not_publish() {
-    let model = model(DType::F32);
+    let model = loaded::model::<Backend>(DType::F32);
     let queue = Backend::new().new_queue().unwrap();
     let plan = plan(&model, StepShape::Decode { sequences: 1 });
     let run = |keep: bool| {
@@ -1896,36 +1777,34 @@ mod quantized {
         serde_json::from_str(r#"{"bits": 4, "group_size": 32, "mode": "affine"}"#).unwrap()
     }
 
-    impl Weights {
-        /// A 4-bit matrix.
-        fn add_quantized(&mut self, name: &str, rows: usize, cols: usize) {
-            let seed: usize = name.bytes().map(usize::from).sum();
-            let words = (0..rows * cols / 8).flat_map(|i| {
-                let word = u32::try_from((seed + i * 7919) % 65_537)
-                    .unwrap()
-                    .wrapping_mul(0x9E37_79B9);
-                word.to_le_bytes()
+    /// A 4-bit matrix.
+    fn add_quantized(w: &mut Weights, name: &str, rows: usize, cols: usize) {
+        let seed: usize = name.bytes().map(usize::from).sum();
+        let words = (0..rows * cols / 8).flat_map(|i| {
+            let word = u32::try_from((seed + i * 7919) % 65_537)
+                .unwrap()
+                .wrapping_mul(0x9E37_79B9);
+            word.to_le_bytes()
+        });
+        let weight = TensorDesc::new(DType::U32, [rows, cols / 8]);
+        w.tensors
+            .insert(format!("{name}.weight"), (weight, words.collect()));
+        for (part, spread, base) in [("scales", 400.0, 0.002), ("biases", -300.0, -0.1)] {
+            let n = rows * cols / GROUP;
+            let values = (0..n).map(|i| {
+                let v = f32::from(u16::try_from((seed + i * 31) % 23).unwrap());
+                half::bf16::from_f32(base + v / spread / 23.0)
             });
-            let weight = TensorDesc::new(DType::U32, [rows, cols / 8]);
-            self.0
-                .insert(format!("{name}.weight"), (weight, words.collect()));
-            for (part, spread, base) in [("scales", 400.0, 0.002), ("biases", -300.0, -0.1)] {
-                let n = rows * cols / GROUP;
-                let values = (0..n).map(|i| {
-                    let v = f32::from(u16::try_from((seed + i * 31) % 23).unwrap());
-                    half::bf16::from_f32(base + v / spread / 23.0)
-                });
-                let desc = TensorDesc::new(DType::BF16, [rows, cols / GROUP]);
-                self.0.insert(
-                    format!("{name}.{part}"),
-                    (desc, values.flat_map(half::bf16::to_le_bytes).collect()),
-                );
-            }
+            let desc = TensorDesc::new(DType::BF16, [rows, cols / GROUP]);
+            w.tensors.insert(
+                format!("{name}.{part}"),
+                (desc, values.flat_map(half::bf16::to_le_bytes).collect()),
+            );
         }
+    }
 
-        fn quantized() -> Self {
-            Self::wide(WIDTHS, false, Self::add_quantized, Self::add_quantized)
-        }
+    fn quantized() -> Weights {
+        wide(WIDTHS, false, add_quantized, add_quantized)
     }
 
     fn config(t: DType) -> Config {
@@ -1962,7 +1841,7 @@ mod quantized {
             config(t),
             &Coverage::default(),
             &format(),
-            Weights::quantized(),
+            quantized(),
             slots,
         )
         .unwrap()
@@ -2044,14 +1923,15 @@ mod quantized {
     fn a_four_bit_model_matches_its_dequantized_copy_closely() {
         // The same weights, written out in full: the products add up in another order, so the match isn't exact.
         let mut full = Weights::default();
-        let quantized = Weights::quantized();
-        for (name, (desc, bytes)) in &quantized.0 {
+        let quantized = quantized();
+        for (name, (desc, bytes)) in &quantized.tensors {
             let Some(matrix) = name
                 .strip_suffix(".weight")
                 .filter(|_| desc.dtype == DType::U32)
             else {
                 if !name.ends_with(".scales") && !name.ends_with(".biases") {
-                    full.0.insert(name.clone(), (desc.clone(), bytes.clone()));
+                    full.tensors
+                        .insert(name.clone(), (desc.clone(), bytes.clone()));
                 }
                 continue;
             };
@@ -2072,7 +1952,7 @@ mod quantized {
                 weight.dequantize()
             };
             let desc = TensorDesc::new(DType::F32, [weight.rows(), weight.cols()]);
-            full.0.insert(
+            full.tensors.insert(
                 name.clone(),
                 (
                     desc,
@@ -2112,11 +1992,15 @@ mod quantized {
             assert_eq!(model.feed_forward(2), None);
             [0, 1].map(|layer| model.feed_forward(layer).unwrap().stacked)
         };
-        assert_eq!(stacked(&format(), Weights::quantized()), [true, true]);
+        assert_eq!(stacked(&format(), quantized()), [true, true]);
         for (layer, name) in [(0, "0.mlp"), (1, "1.mlp.shared_experts")] {
             let name = format!("model.language_model.layers.{name}.up_proj");
-            let mut weights = Weights::quantized();
-            weights.add(&format!("{name}.weight"), &[32, WIDTHS.hidden]);
+            let mut weights = quantized();
+            made::add(
+                &mut weights,
+                &format!("{name}.weight"),
+                &[32, WIDTHS.hidden],
+            );
             let mut format = format();
             format.overrides.insert(name, None);
             let mut want = [true, true];
@@ -2128,7 +2012,7 @@ mod quantized {
     #[test]
     fn an_expert_on_its_side_or_in_another_format_is_refused() {
         let refused = |change: fn(&mut Weights)| {
-            let mut weights = Weights::quantized();
+            let mut weights = quantized();
             change(&mut weights);
             let config = config(DType::F32);
             rheon_arch_glm5::catalog::<Packed>(&config, &format(), &weights).unwrap_err()
@@ -2136,12 +2020,12 @@ mod quantized {
         let name = "model.language_model.layers.1.mlp.experts.3";
         assert_eq!(name, EXPERT);
         let sideways =
-            refused(|w| w.add_quantized(&format!("{EXPERT}.gate_proj"), WIDTHS.hidden, 32));
+            refused(|w| add_quantized(w, &format!("{EXPERT}.gate_proj"), WIDTHS.hidden, 32));
         assert_matches!(sideways, Error::Shape(_));
-        let other = refused(|w| w.add(&format!("{EXPERT}.up_proj.scales"), &[32, 2]));
+        let other = refused(|w| made::add(w, &format!("{EXPERT}.up_proj.scales"), &[32, 2]));
         assert_matches!(other, Error::Shape(_));
         let missing = refused(|w| {
-            w.0.remove(&format!("{EXPERT}.down_proj.biases"));
+            w.tensors.remove(&format!("{EXPERT}.down_proj.biases"));
         });
         assert_matches!(missing, Error::InvalidConfig(_));
     }
@@ -2179,12 +2063,12 @@ mod quantized {
 
     /// The weights of a model whose matrices have values of both signs, so that each has an effect on the logits.
     fn centered() -> Weights {
-        let mut weights = Weights::quantized();
-        let names: Vec<String> = weights.0.keys().cloned().collect();
+        let mut weights = quantized();
+        let names: Vec<String> = weights.tensors.keys().cloned().collect();
         for name in names.iter().filter_map(|n| n.strip_suffix(".scales")) {
             let of = |part: &str| format!("{name}.{part}");
             let scales: Vec<f32> = {
-                let (_, bytes) = &weights.0[&of("scales")];
+                let (_, bytes) = &weights.tensors[&of("scales")];
                 let values = bytes.as_chunks().0.iter();
                 values
                     .map(|&b| half::bf16::from_le_bytes(b).to_f32() * 10.0)
@@ -2193,7 +2077,7 @@ mod quantized {
             for (part, factor) in [("scales", 1.0), ("biases", -7.4)] {
                 let values = scales.iter().map(|v| half::bf16::from_f32(v * factor));
                 let bytes = values.flat_map(half::bf16::to_le_bytes).collect();
-                weights.0.get_mut(&of(part)).unwrap().1 = bytes;
+                weights.tensors.get_mut(&of(part)).unwrap().1 = bytes;
             }
         }
         weights
@@ -2206,7 +2090,7 @@ mod quantized {
         for name in names {
             format[name] = false.into();
             let [packed, scales, biases] = ["weight", "scales", "biases"]
-                .map(|part| weights.0.remove(&format!("{name}.{part}")).unwrap());
+                .map(|part| weights.tensors.remove(&format!("{name}.{part}")).unwrap());
             let [packed, scales, biases] = [&packed, &scales, &biases]
                 .map(|(desc, bytes)| TensorView::new(desc.clone(), bytes).unwrap());
             let params = AffineParams::new(4, GROUP).unwrap();
@@ -2215,7 +2099,7 @@ mod quantized {
             let desc = TensorDesc::new(DType::BF16, [matrix.rows(), matrix.cols()]);
             let bytes = values.flat_map(|v| half::bf16::from_f32(v).to_le_bytes());
             let tensor = (desc, bytes.collect());
-            weights.0.insert(format!("{name}.weight"), tensor);
+            weights.tensors.insert(format!("{name}.weight"), tensor);
         }
         (serde_json::from_value(format).unwrap(), weights)
     }
@@ -2445,7 +2329,7 @@ mod quantized {
         let (with, without) = (limited(), config(DType::BF16));
         let pairs = [(&with, &without), (&without, &with)];
         for (own, other) in pairs {
-            let loaded = load(own.clone(), &coverage(), &format(), Weights::quantized(), 5);
+            let loaded = load(own.clone(), &coverage(), &format(), quantized(), 5);
             let model = loaded.unwrap().0;
             let mut sequence = Sequence::new(model.state().unwrap());
             let foreign = Quantized::plan(other, shape, &mut PlanCtx::new(&backend)).unwrap();
@@ -2484,54 +2368,6 @@ mod quantized {
             RecordArithmetic::default()
         }
     }
-}
-
-/// A model whose layer 3 guesses further ahead, with guessing on. In the native profile, how steps are cut changes nothing.
-fn guessing_model() -> Model {
-    guessing_model_of(&Weights::new())
-}
-
-/// The same, of `weights`.
-fn guessing_model_of(weights: &Weights) -> Model {
-    guessing_model_holding(weights, u32::from(EXPERTS) * 3 / 2)
-}
-
-/// The same, its store holding `slots` experts at once.
-fn guessing_model_holding(weights: &Weights, slots: u32) -> Model {
-    guessing_model_recorded(weights, slots, None)
-}
-
-/// The same, its store noting its loads in `recording`, if given.
-fn guessing_model_recorded(
-    weights: &Weights,
-    slots: u32,
-    recording: Option<Arc<Recording>>,
-) -> Model {
-    let config = drafting(DType::F32).with_profile(Profile::Native);
-    let catalog = catalog_of(&config);
-    let reader = SourceReader::new(Arc::clone(&catalog), weights.clone());
-    let mut store = OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap();
-    if let Some(recording) = recording {
-        store = store.with_recording(recording);
-    }
-    let backend = Arc::new(Backend::new());
-    let model = Glm5::load(
-        backend,
-        config,
-        &Dense,
-        weights,
-        catalog,
-        store,
-        &Coverage::default(),
-    );
-    model
-        .unwrap()
-        .with_drafts(&Dense, weights, &Coverage::default())
-        .unwrap()
-}
-
-fn token_buffer(tokens: &[u32]) -> Buffer {
-    Buffer::from_bytes(tokens.iter().flat_map(|t| t.to_le_bytes()).collect())
 }
 
 /// The shape of a step of `rows` tokens, after which `next` is read; without it, a prompt chunk.
@@ -2605,9 +2441,12 @@ where
     for &value in &watched {
         values.keep(value);
     }
-    values.bind(plan.inputs()[0], Bound::Buffer(token_buffer(tokens)))?;
+    values.bind(
+        plan.inputs()[0],
+        Bound::Buffer(load::u32s(&Backend::new(), tokens)?),
+    )?;
     let (_, input) = Termed::<T>::draft_input(&plan).expect("a layer that guesses");
-    values.bind(input, Bound::Buffer(token_buffer(&after)))?;
+    values.bind(input, Bound::Buffer(load::u32s(&Backend::new(), &after)?))?;
     let mut step = Step::new(&queue);
     if matches!(shape, StepShape::Verify { .. }) {
         step.stage_checked(sequence, tokens.len())?;
@@ -2660,7 +2499,10 @@ fn device_check(
     let guess = stage(Block::Best).nth(1).unwrap().outputs[0];
     values.keep(record);
     values.keep(guess);
-    values.bind(plan.inputs()[0], Bound::Buffer(token_buffer(tokens)))?;
+    values.bind(
+        plan.inputs()[0],
+        Bound::Buffer(load::u32s(&Backend::new(), tokens)?),
+    )?;
     let queue = backend.new_queue()?;
     let waited = sequence.state().waits();
     let mut step = Step::new(&queue);
@@ -2705,7 +2547,7 @@ fn device_check(
 /// finish with another count is refused, and one with none keeps nothing.
 #[test]
 fn checks_decided_on_the_device_keep_what_the_host_would() {
-    let model = guessing_model();
+    let model = loaded::guessing_model::<Backend>();
     let history = |sequence: &mut Seq| {
         guess_step(&model, sequence, &TOKENS[..5], 5, None);
         guess_step(&model, sequence, &[7], 1, Some(2));
@@ -2792,7 +2634,7 @@ fn guess_step<T: ExactTerm<Backend>>(
 /// waiting where it finishes a block of the index in the next chunk.
 #[test]
 fn guesses_do_not_depend_on_how_a_prompt_is_cut() {
-    let model = guessing_model();
+    let model = loaded::guessing_model::<Backend>();
     let tokens: Vec<u32> = (0..12).map(|i| (i * 7 + i * i) % 11).collect();
     let read = |cuts: &[usize]| {
         let mut sequence = sequence(&model);
@@ -2839,16 +2681,17 @@ fn layers_that_guess_load_alone_with_limits() {
             per_expert: 4,
         },
     });
-    let mut alone = Weights::new();
-    alone.0.retain(|name, _| name.contains("layers.3."));
-    let loaded = model_of(config).with_drafts(&Dense, &alone, &Coverage::default());
+    let mut alone = made::weights();
+    alone.tensors.retain(|name, _| name.contains("layers.3."));
+    let loaded =
+        loaded::model_of::<Backend>(config).with_drafts(&Dense, &alone, &Coverage::default());
     assert!(loaded.is_ok());
 }
 
 /// A check that keeps some of its rows guesses as they would, read a token at a time, and leaves the same state.
 #[test]
 fn a_check_guesses_as_its_kept_rows_one_by_one() {
-    let model = guessing_model();
+    let model = loaded::guessing_model::<Backend>();
     let rows = [9, 2, 0];
     for kept in 1..=3 {
         let mut checked = sequence(&model);
@@ -2874,7 +2717,7 @@ fn a_check_guesses_as_its_kept_rows_one_by_one() {
 /// A check that decided how many rows it keeps refuses another count. Keeping none changes nothing.
 #[test]
 fn a_check_keeps_only_what_it_decided() {
-    let model = guessing_model();
+    let model = loaded::guessing_model::<Backend>();
     let mut checked = sequence(&model);
     guess_step(&model, &mut checked, &TOKENS[..5], 5, None);
     let rows: &[u32] = &[9, 2, 0];
@@ -2895,7 +2738,7 @@ fn a_check_keeps_only_what_it_decided() {
 /// A fork of a sequence whose last row waits pairs that row with its own next token.
 #[test]
 fn a_fork_pairs_the_row_that_waits_with_its_own_token() {
-    let model = guessing_model();
+    let model = loaded::guessing_model::<Backend>();
     let mut first = sequence(&model);
     guess_step(&model, &mut first, &TOKENS[..5], 5, None);
     assert!(first.state().waits());
@@ -2912,7 +2755,7 @@ fn a_fork_pairs_the_row_that_waits_with_its_own_token() {
 /// A plan that picks gives each row's best token, as the scores of one that doesn't say, for prompt chunks and decodes.
 #[test]
 fn picked_tokens_are_the_best_of_the_scores() {
-    let model = model(DType::F32);
+    let model = loaded::model::<Backend>(DType::F32);
     let backend = Backend::new();
     let picking = |shape| {
         Model::plan(
@@ -3028,7 +2871,10 @@ fn decide_mid_step(
     let queue = Backend::new().new_queue()?;
     let plan = plan(model, shape);
     let mut values = Bindings::new(&plan);
-    values.bind(plan.inputs()[0], Bound::Buffer(token_buffer(rows)))?;
+    values.bind(
+        plan.inputs()[0],
+        Bound::Buffer(load::u32s(&Backend::new(), rows)?),
+    )?;
     let (draft, input) = Model::draft_input(&plan).unwrap();
     let head = plan.stages().iter().find(|s| s.block == Block::Head);
     let logits = head.unwrap().outputs[0];
@@ -3056,7 +2902,10 @@ fn decide_mid_step(
             let mut after = sequence.state().successors(rows, kept, Some(next))?;
             after.extend(extra);
             decided = Some((kept, next));
-            values.bind(input, Bound::Buffer(token_buffer(&after)))
+            values.bind(
+                input,
+                Bound::Buffer(load::u32s(&Backend::new(), &after).unwrap()),
+            )
         },
     )?;
     let (kept, next) = decided.unwrap();
@@ -3068,7 +2917,7 @@ fn decide_mid_step(
 /// that knew it before.
 #[test]
 fn the_host_decides_what_is_kept_mid_step() {
-    let model = guessing_model();
+    let model = loaded::guessing_model::<Backend>();
     let mut checked = sequence(&model);
     guess_step(&model, &mut checked, &TOKENS[..5], 5, None);
     let rows: &[u32] = &[9, 2, 0];
@@ -3094,7 +2943,7 @@ fn the_host_decides_what_is_kept_mid_step() {
 /// The check can then be run again.
 #[test]
 fn a_failure_after_the_head_changes_nothing() {
-    let model = guessing_model();
+    let model = loaded::guessing_model::<Backend>();
     let mut checked = sequence(&model);
     guess_step(&model, &mut checked, &TOKENS[..5], 5, None);
     let rows: &[u32] = &[9, 2, 0];
@@ -3136,7 +2985,7 @@ fn rms_norm(x: &[f32], weight: &[f32]) -> Vec<f32> {
 /// its row, normed, side by side, through the product. The prompt's last row waited for the decoded token.
 #[test]
 fn the_extra_layers_input_is_its_formula() {
-    let model = guessing_model();
+    let model = loaded::guessing_model::<Backend>();
     let mut sequence = sequence(&model);
     let watch = [
         Block::ResidualMerge {
@@ -3156,8 +3005,8 @@ fn the_extra_layers_input_is_its_formula() {
             .collect::<Vec<_>>()
     };
     let (prompt_rows, decoded_rows) = (rows(&prompt[0]), rows(&decoded[0]));
-    let weights = Weights::new();
-    let get = |name: &str| floats(&weights.0[&format!("model.language_model.{name}")].1);
+    let weights = made::weights();
+    let get = |name: &str| floats(&weights.tensors[&format!("model.language_model.{name}")].1);
     let (embed, enorm, hnorm) = (
         get("embed_tokens.weight"),
         get("layers.3.enorm.weight"),
@@ -3190,7 +3039,7 @@ type Engine =
 
 /// An engine over a tiny model of `f32`, reading prompts in chunks of 4.
 fn new_engine(settings: EngineSettings) -> Engine {
-    let model = model(DType::F32);
+    let model = loaded::model::<Backend>(DType::F32);
     let (config, state) = (model.config().clone(), model.state().unwrap());
     let queue = Backend::new().new_queue().unwrap();
     rheon_sched_single::Engine::new(
@@ -3215,7 +3064,7 @@ fn settings() -> EngineSettings {
 
 /// The picks of reading `prompt`, then decoding `more` tokens one by one, by steps by hand.
 fn by_hand(prompt: &[u32], more: usize) -> Vec<u32> {
-    let model = model(DType::F32);
+    let model = loaded::model::<Backend>(DType::F32);
     let mut sequence = sequence(&model);
     let shape = StepShape::Prefill {
         tokens: prompt.len(),
@@ -3345,7 +3194,7 @@ fn sampled_picks_follow_the_seed_not_how_the_prompt_was_cut_or_resumed() {
     let (_, rest) = choose_reply(&mut engine, &resumed, &sampler(7), 3);
     assert_eq!([first, rest].concat(), want);
     // A guessing model samples as one that doesn't: no guess is checked.
-    let mut guessing = engine_of(guessing_model());
+    let mut guessing = engine_of(loaded::guessing_model::<Backend>());
     let mut plain = engine_of(not_guessing_model());
     assert_eq!(
         choose_reply(&mut guessing, &TOKENS, &sampler(3), 6).1,
@@ -3444,7 +3293,7 @@ fn a_request_at_an_accepted_guess_is_chosen_as_fresh() {
     let mut plain = engine_of(not_guessing_model());
     plain.read(prompt).unwrap();
     let [first, second] = [(); 2].map(|()| plain.decode().unwrap());
-    let mut engine = engine_of(guessing_model());
+    let mut engine = engine_of(loaded::guessing_model::<Backend>());
     engine.read(prompt).unwrap();
     engine.decode().unwrap();
     // A right draft: the state pairs the pick after it.
@@ -3455,7 +3304,7 @@ fn a_request_at_an_accepted_guess_is_chosen_as_fresh() {
         ..sampler(9)
     };
     let picks = choose_reply(&mut engine, &boundary, &chooser, 3).1;
-    let mut fresh = engine_of(guessing_model());
+    let mut fresh = engine_of(loaded::guessing_model::<Backend>());
     assert_eq!(picks, choose_reply(&mut fresh, &boundary, &chooser, 3).1);
 }
 
@@ -3476,7 +3325,7 @@ impl Observe for StopAfter {
 
 /// An engine like [`new_engine`]'s whose stop flag is set once `after` steps are published (at once, for 0).
 fn stopping_engine(settings: EngineSettings, after: usize) -> (Stopping, Arc<AtomicBool>) {
-    let model = model(DType::F32);
+    let model = loaded::model::<Backend>(DType::F32);
     let (config, state) = (model.config().clone(), model.state().unwrap());
     let flag = Arc::new(AtomicBool::new(after == 0));
     let observe = StopAfter {
@@ -3867,7 +3716,7 @@ fn choices_on_the_device_are_the_host_s() {
     }
     // A guessing model, whose rounds decide in the step: the choice is read at the landing.
     let on = Gives::default();
-    let mut guessing = engine_of(guessing_model()).choosing(on.clone());
+    let mut guessing = engine_of(loaded::guessing_model::<Backend>()).choosing(on.clone());
     let mut plain = engine_of(not_guessing_model());
     assert_eq!(
         choose_reply(&mut guessing, &TOKENS, &penalized_sampler(3), 6).1,
@@ -3932,7 +3781,8 @@ fn a_row_the_device_leaves_to_the_host_is_chosen_there_and_kept() {
     );
     assert_eq!(picks, fresh_reply(prompt, &sampler(2), 4));
     // At the landing of a round that decides in the step.
-    let mut guessing = engine_of(guessing_model()).choosing(Gives::outcome(Outcome::OnHost));
+    let mut guessing =
+        engine_of(loaded::guessing_model::<Backend>()).choosing(Gives::outcome(Outcome::OnHost));
     let mut plain = engine_of(not_guessing_model());
     assert_eq!(
         choose_reply(&mut guessing, &TOKENS, &sampler(3), 6).1,
@@ -3955,7 +3805,8 @@ fn what_the_device_s_choice_gives_is_checked() {
             "{outcome:?}"
         );
         // At a landing that decides in the step, before what follows is bound.
-        let mut guessing = engine_of(guessing_model()).choosing(Gives::outcome(outcome));
+        let mut guessing =
+            engine_of(loaded::guessing_model::<Backend>()).choosing(Gives::outcome(outcome));
         TokenEngine::read(&mut guessing, &TOKENS, &Chooser::greedy(), &Limit::None).unwrap();
         TokenEngine::decode(&mut guessing, &Chooser::greedy(), &Limit::None).unwrap();
         assert_matches!(
@@ -4217,7 +4068,7 @@ fn serving(
             let server = thread::spawn(move || {
                 let backend = Backend::new();
                 let queue = backend.new_queue().unwrap();
-                let (catalog, store) = (catalog(), experts());
+                let (catalog, store) = (catalog(), loaded::experts::<Backend>());
                 rheon_parallel_expert::serve(&serving, &backend, &queue, &catalog, &store).unwrap()
             });
             ((rank, requester), server)
@@ -4250,12 +4101,12 @@ fn engine_exchanging<L: Requests + 'static, G: Guesses + 'static, M: Exchange<Ba
 ) -> SplitEngine<L, G, M> {
     let backend = Arc::new(Backend::new());
     let config = config(DType::F32);
-    let store = Arc::new(experts());
+    let store = Arc::new(loaded::experts::<Backend>());
     let model = Glm5::load(
         Arc::clone(&backend),
         config.clone(),
         &Dense,
-        &Weights::new(),
+        &made::weights(),
         catalog_of(&config),
         Arc::clone(&store),
         &Coverage::default(),
@@ -4461,7 +4312,7 @@ fn experts_split_over_jaccl_links_give_the_single_ranks_tokens() {
         let serving = thread::spawn(move || {
             let backend = Backend::new();
             let queue = backend.new_queue().unwrap();
-            let (catalog, store) = (catalog(), experts());
+            let (catalog, store) = (catalog(), loaded::experts::<Backend>());
             rheon_parallel_expert::serve(&serves, &backend, &queue, &catalog, &store).unwrap()
         });
         let placement = placed(|key| key.expert % 2);
@@ -4483,7 +4334,7 @@ fn engine_of(model: Model) -> Engine {
 
 /// The guessing model's, without its guessing.
 fn not_guessing_model() -> Model {
-    model_of(drafting(DType::F32).with_profile(Profile::Native))
+    loaded::model_of::<Backend>(drafting(DType::F32).with_profile(Profile::Native))
 }
 
 /// The picks of a conversation, and how many of the model's own guesses were checked and how many were right.
@@ -4508,7 +4359,8 @@ fn guessed_conversation(engine: &mut Engine) -> (Vec<u32>, [usize; 2]) {
 fn an_engine_whose_model_guesses_gives_the_tokens_of_one_that_doesnt() {
     let (want, none) = guessed_conversation(&mut engine_of(not_guessing_model()));
     assert_eq!(none, [0, 0]);
-    let (got, [checked, right]) = guessed_conversation(&mut engine_of(guessing_model()));
+    let (got, [checked, right]) =
+        guessed_conversation(&mut engine_of(loaded::guessing_model::<Backend>()));
     assert_eq!(got, want);
     assert!(checked > 0, "no guess was checked");
     assert!(right <= checked);
@@ -4521,7 +4373,7 @@ fn a_point_whose_state_pairs_its_pick_goes_on_only_with_that_pick() {
     let mut plain = engine_of(not_guessing_model());
     plain.read(prompt).unwrap();
     let [first, second] = [(); 2].map(|()| plain.decode().unwrap());
-    let mut engine = engine_of(guessing_model());
+    let mut engine = engine_of(loaded::guessing_model::<Backend>());
     engine.read(prompt).unwrap();
     assert_eq!(engine.decode().unwrap(), first);
     // A right draft: the round decides in the step, and pairs the pick after it in the model's state.
@@ -4541,7 +4393,7 @@ fn a_point_whose_state_pairs_its_pick_goes_on_only_with_that_pick() {
             stopped: false,
         }
     );
-    let mut fresh = engine_of(guessing_model());
+    let mut fresh = engine_of(loaded::guessing_model::<Backend>());
     fresh.read(&changed).unwrap();
     for _ in 0..4 {
         assert_eq!(engine.guess(), fresh.guess());
@@ -4555,7 +4407,7 @@ fn lookahead(
     placement: &Placement,
     rank: u16,
 ) -> Arc<rheon_predict::Lookahead<Backend, Store>> {
-    let routers = rheon_arch_glm5::routers(&config(DType::F32), &Weights::new()).unwrap();
+    let routers = rheon_arch_glm5::routers(&config(DType::F32), &made::weights()).unwrap();
     let gates = routers
         .into_iter()
         .map(|(layer, router)| {
@@ -4593,7 +4445,7 @@ fn experts_guessed_ahead_on_both_ranks_change_no_tokens() {
     let serving = thread::spawn(move || {
         let backend = Backend::new();
         let queue = backend.new_queue().unwrap();
-        let store = Arc::new(experts());
+        let store = Arc::new(loaded::experts::<Backend>());
         let guesses = lookahead(Arc::clone(&store), &theirs, 1);
         let with = (None, &guesses);
         let catalog = catalog();
@@ -4616,7 +4468,7 @@ fn experts_guessed_ahead_on_both_ranks_change_no_tokens() {
 
 #[test]
 fn a_dropped_pick_after_a_right_guess_reads_again_only_that_round() {
-    let mut engine = engine_of(guessing_model());
+    let mut engine = engine_of(loaded::guessing_model::<Backend>());
     engine.read(&TOKENS).unwrap();
     // Until a round's guess is right: its second pick is held, and paired in the model's state.
     let mut said = vec![engine.decode().unwrap()];
@@ -4632,7 +4484,7 @@ fn a_dropped_pick_after_a_right_guess_reads_again_only_that_round() {
     let changed = [&TOKENS[..], &said, &[other]].concat();
     let read = engine.read(&changed).unwrap();
     assert_eq!(read.read, 3, "{read:?}");
-    let mut fresh = engine_of(guessing_model());
+    let mut fresh = engine_of(loaded::guessing_model::<Backend>());
     fresh.read(&changed).unwrap();
     for _ in 0..4 {
         assert_eq!(engine.decode().unwrap(), fresh.decode().unwrap());
@@ -4652,19 +4504,19 @@ fn drafting_split<L: Requests + 'static>(
     let config = drafting(DType::F32).with_profile(Profile::Native);
     // With the extra layer's experts, which run here.
     let slots = u32::from(EXPERTS) * 3 / 2;
-    let reader = SourceReader::new(catalog_of(&config), Weights::new());
+    let reader = SourceReader::new(catalog_of(&config), made::weights());
     let store = Arc::new(OnDemand::new(Arc::new(Backend::new()), slots, reader).unwrap());
     let model: SharedModel = Glm5::load(
         Arc::clone(&backend),
         config.clone(),
         &Dense,
-        &Weights::new(),
+        &made::weights(),
         catalog_of(&config),
         Arc::clone(&store),
         &Coverage::default(),
     )
     .unwrap()
-    .with_drafts(&Dense, &Weights::new(), &Coverage::default())
+    .with_drafts(&Dense, &made::weights(), &Coverage::default())
     .unwrap();
     let config = model.config().clone();
     let guesses = lookahead(Arc::clone(&store), placement, 0);
@@ -4687,7 +4539,7 @@ fn both_guesses_on_both_ranks_change_no_tokens() {
     let serving = thread::spawn(move || {
         let backend = Backend::new();
         let queue = backend.new_queue().unwrap();
-        let store = Arc::new(experts());
+        let store = Arc::new(loaded::experts::<Backend>());
         let guesses = lookahead(Arc::clone(&store), &theirs, 1);
         let catalog = catalog_of(&drafting(DType::F32).with_profile(Profile::Native));
         let with = (None, &guesses);
@@ -4761,7 +4613,7 @@ fn each_layers_gate_picks_what_its_route_picks() {
     conversation(&mut engine);
     let config = config(DType::F32);
     let top = config.router.top;
-    let routers = rheon_arch_glm5::routers(&config, &Weights::new()).unwrap();
+    let routers = rheon_arch_glm5::routers(&config, &made::weights()).unwrap();
     let pairs = heard.pairs.lock().unwrap();
     assert!(!pairs.is_empty());
     for (layer, row, picks) in pairs.iter() {
@@ -4805,7 +4657,7 @@ fn zero_copy_ranks(ranks: u16) -> (BTreeMap<u16, ZeroLink>, Vec<thread::JoinHand
             let server = thread::spawn(move || {
                 let backend = Backend::new();
                 let queue = backend.new_queue().unwrap();
-                let (catalog, store) = (catalog(), experts());
+                let (catalog, store) = (catalog(), loaded::experts::<Backend>());
                 let on = (&backend, &queue);
                 rheon_parallel_expert::serve_in_place(
                     &answering,
@@ -4865,7 +4717,7 @@ fn engine_policy(engine: &SplitEngine<ZeroLink, (), Landing>) -> u64 {
 #[test]
 fn guesses_give_way_to_what_is_needed() {
     // Room for one expert, which a guess takes.
-    let reader = SourceReader::new(catalog(), Weights::new());
+    let reader = SourceReader::new(catalog(), made::weights());
     let store = Arc::new(OnDemand::new(Arc::new(Backend::new()), 1, reader).unwrap());
     let guesses = lookahead(Arc::clone(&store), &placed(|_| 0), 0);
     // A prompt's rows at layer 1: layer 2's experts are guessed, as many as fit.
@@ -4899,21 +4751,14 @@ fn a_lead_that_lacks_experts_learns_them_from_the_helper_and_gives_one_hosts_tok
     let lacks = |name: &str| {
         name.contains("layers.1.mlp.experts.") || name.contains("layers.3.mlp.experts.2.")
     };
-    let whole = Weights::new();
-    let partial = Weights(
-        whole
-            .0
-            .iter()
-            .filter(|(name, _)| !lacks(name))
-            .map(|(n, v)| (n.clone(), v.clone()))
-            .collect(),
-    );
+    let mut partial = made::weights();
+    partial.tensors.retain(|name, _| !lacks(name));
     let (requester, server) = rheon_transport_inproc::link();
     let helper = thread::spawn(move || {
-        let (backend, catalog, store) = (Backend::new(), catalog(), experts());
+        let (backend, catalog, store) = (Backend::new(), catalog(), loaded::experts::<Backend>());
         let (names, tensors) = (
             rheon_arch_glm5::expert_names::<Routed>(&config(DType::F32)).unwrap(),
-            Weights::new(),
+            made::weights(),
         );
         let mut answers = FromCatalog {
             catalog: &*catalog,
@@ -4961,7 +4806,7 @@ fn a_lead_that_lacks_experts_learns_them_from_the_helper_and_gives_one_hosts_tok
     let placement = Placement::by_rule(0, layers, owner);
     rheon_parallel_expert::tell(&requester, &placement).unwrap();
     let backend = Arc::new(Backend::new());
-    let store = Arc::new(experts());
+    let store = Arc::new(loaded::experts::<Backend>());
     // The model's own weights come from this host's tensors alone.
     let model = Glm5::load(
         Arc::clone(&backend),
@@ -5039,7 +4884,7 @@ fn train_all(plan: &mut StepPlan<Backend>) -> BTreeSet<u32> {
 
 #[test]
 fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several() {
-    let model = model(DType::F32);
+    let model = loaded::model::<Backend>(DType::F32);
     let mut one = None;
     for ranks in [1_u16, 2, 3] {
         let mut plan = plan(&model, StepShape::Prefill { tokens: 4 });
@@ -5084,9 +4929,6 @@ fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several() {
 
 /// Terms on the products of a GLM-5 whose layer 3 guesses: at their identity, every byte of the plain model; each alone, the model
 /// with that product's matrix merged with it; and what the model refuses of them.
-#[path = "../../rheon-backend-cpu/tests/common/grown.rs"]
-mod grown;
-
 mod terms {
     use std::{env, fs, process};
 
@@ -5096,13 +4938,12 @@ mod terms {
     use rheon_experts::recording::Event;
     use rheon_layers_base::{
         Adapted, AddAt, Contribution, Linear, LowRank, LowRankRecord, Product, ProductGrads,
-        TermBack as _, TermFile, TermGrads, TermRows, TermSlot, TermUse, Version, Written, decode,
-        encode, product_back_with, product_with,
+        TermBack as _, TermGrads, TermRows, TermSlot, TermUse, Version, decode, encode,
+        product_back_with, product_with,
     };
     use rheon_weights_safetensors::{Safetensors, save};
 
     use super::*;
-    use crate::grown::Grown;
 
     const RANK: usize = 2;
     const SCALE: f32 = 1.5;
@@ -5233,14 +5074,16 @@ mod terms {
 
     #[test]
     fn at_their_identity_terms_leave_every_byte_of_the_plain_model() {
-        let plain = guessing_model();
+        let plain = loaded::guessing_model::<Backend>();
         let want = read(&plain);
         let products = products(&plain);
         assert_eq!(products.len(), 14);
         let identity = terms(&products, |k, shape| {
             Some((lora(shape, 2 * k, true), AddAt::Rounded))
         });
-        let adapted = guessing_model().with_terms::<LowRank>(identity).unwrap();
+        let adapted = loaded::guessing_model::<Backend>()
+            .with_terms::<LowRank>(identity)
+            .unwrap();
         assert_eq!(bits(&read(&adapted)), bits(&want));
     }
 
@@ -5248,7 +5091,7 @@ mod terms {
     /// order, and far from the plain model: so each term reaches its own product, the right way round.
     #[test]
     fn each_term_alone_is_the_model_with_its_matrix_merged() {
-        let plain = guessing_model();
+        let plain = loaded::guessing_model::<Backend>();
         let want = read(&plain);
         let products = products(&plain);
         for (k, (name, [outputs, inputs])) in products.iter().enumerate() {
@@ -5256,10 +5099,14 @@ mod terms {
             let only = terms(&products, |at, shape| {
                 (at == k).then(|| (lora(shape, seed, false), AddAt::Rounded))
             });
-            let got = read(&guessing_model().with_terms::<LowRank>(only).unwrap());
+            let got = read(
+                &loaded::guessing_model::<Backend>()
+                    .with_terms::<LowRank>(only)
+                    .unwrap(),
+            );
             let [down, up] = factors([*outputs, *inputs], seed, false);
-            let mut merged = Weights::new();
-            let (_, bytes) = merged.0.get_mut(name).unwrap();
+            let mut merged = made::weights();
+            let (_, bytes) = merged.tensors.get_mut(name).unwrap();
             let base = floats(bytes);
             let values = (0..outputs * inputs).map(|at| {
                 let (o, i) = (at / inputs, at % inputs);
@@ -5269,7 +5116,7 @@ mod terms {
                 base[at] + SCALE * sum
             });
             *bytes = values.flat_map(f32::to_le_bytes).collect();
-            let reference = read(&guessing_model_of(&merged));
+            let reference = read(&loaded::guessing_model_of::<Backend>(&merged));
             let (near, moved) = (off(&got, &reference), off(&got, &want));
             // Measured: at most 1.3e-6 from the merged model, at least 0.14 from the plain one.
             assert!(near <= 4e-6, "{name}: {near} from its merged model");
@@ -5279,14 +5126,17 @@ mod terms {
 
     #[test]
     fn terms_that_dont_fit_are_refused_as_the_model_is_built() {
-        let products = products(&guessing_model());
+        let products = products(&loaded::guessing_model::<Backend>());
         let identity = || {
             terms(&products, |k, shape| {
                 Some((lora(shape, 2 * k, true), AddAt::Rounded))
             })
         };
-        let refused =
-            |terms: Glm5Terms<Lora>| guessing_model().with_terms::<LowRank>(terms).map(|_| ());
+        let refused = |terms: Glm5Terms<Lora>| {
+            loaded::guessing_model::<Backend>()
+                .with_terms::<LowRank>(terms)
+                .map(|_| ())
+        };
         // A head's of a wider product.
         let mut wide = identity();
         wide.head = Some((lora([VOCAB + 1, HIDDEN], 1, true), AddAt::Rounded));
@@ -5298,7 +5148,9 @@ mod terms {
         // A join's for a model without a layer that guesses.
         let mut joined = Glm5Terms::empty(3);
         joined.join = Some((lora([HIDDEN, 2 * HIDDEN], 1, true), AddAt::Rounded));
-        let alone = model(DType::F32).with_terms::<LowRank>(joined).map(|_| ());
+        let alone = loaded::model::<Backend>(DType::F32)
+            .with_terms::<LowRank>(joined)
+            .map(|_| ());
         assert_matches!(alone, Err(Error::InvalidConfig(_)));
     }
 
@@ -5309,7 +5161,7 @@ mod terms {
         let config = serde_json::from_str::<Config>(&document)
             .unwrap()
             .with_dtype(DType::F32);
-        let without = || model_of(config.clone());
+        let without = || loaded::model_of::<Backend>(config.clone());
         assert_eq!(without().feed_forward(1), None);
         without()
             .with_terms::<LowRank>(Glm5Terms::empty(3))
@@ -5322,7 +5174,7 @@ mod terms {
 
     #[test]
     fn a_model_with_terms_refuses_sequences_of_the_model_without() {
-        let plain = guessing_model();
+        let plain = loaded::guessing_model::<Backend>();
         let mut base = sequence(&plain);
         let identity = terms(&products(&plain), |k, shape| {
             Some((lora(shape, 2 * k, true), AddAt::Rounded))
@@ -5341,34 +5193,10 @@ mod terms {
         assert!(why.contains("another model"), "{why}");
     }
 
-    /// Of no tensors: its `c` in its record's metadata, by its bits.
-    impl TermFile<Backend> for Grown {
-        const KIND: &'static str = "grown";
-        const FIELDS: &'static [&'static str] = &[];
-
-        fn write(_: &Backend, &c: &f32) -> Result<Written> {
-            let mut written = Written::default();
-            written.metadata.insert("c", format!("{:08x}", c.to_bits()));
-            Ok(written)
-        }
-
-        fn read(
-            _: &Backend,
-            _: &BTreeMap<&str, TensorView<'_>>,
-            metadata: &BTreeMap<&str, &str>,
-        ) -> Result<f32> {
-            let c = metadata
-                .get("c")
-                .and_then(|bits| u32::from_str_radix(bits, 16).ok());
-            c.map(f32::from_bits)
-                .ok_or_else(|| Error::InvalidConfig("a grown term without its c".into()))
-        }
-    }
-
     /// A term kind of no tensors, its records in metadata alone, written and read back: the same model.
     #[test]
     fn a_term_of_metadata_alone_is_written_and_read_back() {
-        let plain = guessing_model();
+        let plain = loaded::guessing_model::<Backend>();
         let products = products(&plain);
         let grown = terms(&products, |k, _| {
             Some((
@@ -5376,7 +5204,9 @@ mod terms {
                 AddAt::Rounded,
             ))
         });
-        let adapted = guessing_model().with_terms::<Grown>(grown).unwrap();
+        let adapted = loaded::guessing_model::<Backend>()
+            .with_terms::<Grown>(grown)
+            .unwrap();
         let base = Version {
             name: "made-up-glm5".into(),
             revision: "1".into(),
@@ -5394,7 +5224,7 @@ mod terms {
         assert!(file.tensors.is_empty());
         let (_, records) = decode::<Backend, Grown>(&Backend::new(), &file, &base).unwrap();
         assert_eq!(records.len(), 14);
-        let model = guessing_model();
+        let model = loaded::guessing_model::<Backend>();
         let terms = model.terms_of(records).unwrap();
         let again = model.with_terms::<Grown>(terms).unwrap();
         assert_eq!(bits(&read(&again)), bits(&read(&adapted)));
@@ -5404,24 +5234,32 @@ mod terms {
     /// product's matrix grown as the term grows its output, `(1 + c) · W`.
     #[test]
     fn a_term_from_outside_that_reads_the_base_output() {
-        let plain = guessing_model();
+        let plain = loaded::guessing_model::<Backend>();
         let want = read(&plain);
         let products = products(&plain);
         let zero = terms(&products, |_, _| Some((0.0, AddAt::Rounded)));
-        let got = read(&guessing_model().with_terms::<Grown>(zero).unwrap());
+        let got = read(
+            &loaded::guessing_model::<Backend>()
+                .with_terms::<Grown>(zero)
+                .unwrap(),
+        );
         assert_eq!(bits(&got), bits(&want));
         for (k, (name, _)) in products.iter().enumerate() {
             let only = terms(&products, |at, _| {
                 (at == k).then_some((0.5, AddAt::Rounded))
             });
-            let got = read(&guessing_model().with_terms::<Grown>(only).unwrap());
-            let mut grown = Weights::new();
-            let (_, bytes) = grown.0.get_mut(name).unwrap();
+            let got = read(
+                &loaded::guessing_model::<Backend>()
+                    .with_terms::<Grown>(only)
+                    .unwrap(),
+            );
+            let mut grown = made::weights();
+            let (_, bytes) = grown.tensors.get_mut(name).unwrap();
             *bytes = floats(bytes)
                 .into_iter()
                 .flat_map(|w| (1.5 * w).to_le_bytes())
                 .collect();
-            let reference = read(&guessing_model_of(&grown));
+            let reference = read(&loaded::guessing_model_of::<Backend>(&grown));
             let (near, moved) = (off(&got, &reference), off(&got, &want));
             // Measured: at most 7.2e-7 from the grown model, at least 0.17 from the plain one.
             assert!(near <= 2e-6, "{name}: {near} from its grown model");
@@ -5442,8 +5280,11 @@ mod terms {
     fn a_model_with_terms_streams_its_experts_as_it_holds_them() {
         let made = |slots| {
             let recording = Recording::new();
-            let model =
-                guessing_model_recorded(&Weights::new(), slots, Some(Arc::clone(&recording)));
+            let model = loaded::guessing_model_recorded::<Backend>(
+                &made::weights(),
+                slots,
+                Some(Arc::clone(&recording)),
+            );
             let terms = some(&model);
             let read = read(&model.with_terms::<LowRank>(terms).unwrap());
             let mut loads: BTreeMap<(u16, u16), usize> = BTreeMap::new();
@@ -5459,7 +5300,10 @@ mod terms {
         assert!(once.values().all(|&n| n == 1), "{once:?}");
         assert!(again.values().any(|&n| n > 1), "{again:?}");
         assert_eq!(bits(&streamed), bits(&held));
-        assert_ne!(bits(&held), bits(&read(&guessing_model())));
+        assert_ne!(
+            bits(&held),
+            bits(&read(&loaded::guessing_model::<Backend>()))
+        );
     }
 
     /// With terms on every product, experts split between 2 and 3 emulated ranks give one rank's logits and guesses, bytes and all,
@@ -5468,12 +5312,15 @@ mod terms {
     fn a_model_with_terms_splits_its_experts_as_one_rank_runs_them() {
         type Rule = fn(ExpertKey) -> u16;
         let adapted = || {
-            let model = guessing_model();
+            let model = loaded::guessing_model::<Backend>();
             let terms = some(&model);
             model.with_terms::<LowRank>(terms).unwrap()
         };
         let one = read(&adapted());
-        assert_ne!(bits(&one), bits(&read(&guessing_model())));
+        assert_ne!(
+            bits(&one),
+            bits(&read(&loaded::guessing_model::<Backend>()))
+        );
         let rules: [(u16, Rule); 2] = [
             (2, |key| key.expert % 2),
             (3, |key| (key.layer + key.expert) % 3),
@@ -5481,7 +5328,12 @@ mod terms {
         for (ranks, rule) in rules {
             let placement = placed(rule);
             let (links, servers) = serving(ranks, &placement, How::default());
-            let pass = ExpertParallel::new(Arc::new(Backend::new()), placement, links, experts());
+            let pass = ExpertParallel::new(
+                Arc::new(Backend::new()),
+                placement,
+                links,
+                loaded::experts::<Backend>(),
+            );
             let got = read_passing(&adapted(), &pass);
             assert_eq!(bits(&got), bits(&one), "{ranks} ranks");
             drop(pass);
@@ -5533,8 +5385,8 @@ mod terms {
     /// Terms written to a file and read back give the same records and the same model, at addresses of GLM-5's own.
     #[test]
     fn terms_written_to_a_file_and_read_back_are_the_same() {
-        let plain = guessing_model();
-        let adapted = guessing_model()
+        let plain = loaded::guessing_model::<Backend>();
+        let adapted = loaded::guessing_model::<Backend>()
             .with_terms::<LowRank>(some(&plain))
             .unwrap();
         let want = read(&adapted);
@@ -5565,7 +5417,7 @@ mod terms {
         let (got_name, records) =
             decode::<Backend, LowRank>(&Backend::new(), &back, &base).unwrap();
         assert_eq!(got_name, named);
-        let model = guessing_model();
+        let model = loaded::guessing_model::<Backend>();
         let terms = model.terms_of(records).unwrap();
         let again = model.with_terms::<LowRank>(terms).unwrap();
         assert_eq!(bits(&read(&again)), bits(&want));
@@ -5741,7 +5593,7 @@ mod escaped {
 
     /// A matrix of `f32` values.
     fn plain(w: &mut Weights, name: &str, rows: usize, cols: usize) {
-        w.add(&format!("{name}.weight"), &[rows, cols]);
+        made::add(w, &format!("{name}.weight"), &[rows, cols]);
     }
 
     /// A matrix's `bf16` values, some far smaller than the rest, so that some exponents escape.
@@ -5760,7 +5612,8 @@ mod escaped {
     /// A matrix of `bf16` values.
     fn bf16(w: &mut Weights, name: &str, rows: usize, cols: usize) {
         let desc = TensorDesc::new(DType::BF16, [rows, cols]);
-        w.0.insert(format!("{name}.weight"), (desc, values(name, rows, cols)));
+        w.tensors
+            .insert(format!("{name}.weight"), (desc, values(name, rows, cols)));
     }
 
     /// The same matrix, escaped.
@@ -5771,14 +5624,14 @@ mod escaped {
             .unwrap()
             .unwrap();
         for (name, desc, bytes) in named::<Dense>(name, &layout, [rows, cols], parts).unwrap() {
-            w.0.insert(name, (desc, bytes));
+            w.tensors.insert(name, (desc, bytes));
         }
     }
 
     /// The model's weights, its routed experts escaped or not.
     fn weights(escaping: bool) -> Weights {
         let expert = if escaping { escaped } else { bf16 };
-        Weights::wide(WIDTHS, true, plain, expert)
+        wide(WIDTHS, true, plain, expert)
     }
 
     fn config() -> Config {
@@ -5809,10 +5662,14 @@ mod escaped {
         weights: Weights,
         here: impl Fn(ExpertKey) -> bool,
     ) -> (Weights, Vec<(String, TensorDesc)>) {
-        let (kept, others): (HashMap<_, _>, HashMap<_, _>) =
-            (weights.0.into_iter()).partition(|(name, _)| expert_of(name).is_none_or(&here));
+        let (kept, others): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            (weights.tensors.into_iter()).partition(|(name, _)| expert_of(name).is_none_or(&here));
         let descs = others.into_iter().map(|(name, (desc, _))| (name, desc));
-        (Weights(kept), descs.collect())
+        let kept = Weights {
+            tensors: kept,
+            ..Weights::default()
+        };
+        (kept, descs.collect())
     }
 
     /// Ranks `1..` serving every expert from stores of their own: each escaped or not as `escaping` says, with `slots` slots.

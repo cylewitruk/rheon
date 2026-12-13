@@ -15,12 +15,14 @@ use rheon_layers_base::{
     TermUse,
 };
 use rheon_layers_ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights};
+use rheon_testing::{
+    device::{output, run as run_batch, shaped as upload},
+    values::{around as values, bytes, floats, near_largest as near},
+};
 
-use both::{Read, metal, output, upload, values};
-use rows::{bytes, floats, gpu::near};
+use both::{Read, metal};
 
 mod both;
-mod rows;
 
 const TYPES: [DType; 2] = [DType::F32, DType::BF16];
 
@@ -243,7 +245,7 @@ fn a_low_rank_product_is_the_cpus() {
 fn add_term<B: Families>(backend: &B, t: DType, before: &[f32], terms: &[f32]) -> Vec<u8> {
     let terms = upload(backend, DType::F32, &[terms.len()], terms);
     let mut out = upload(backend, t, &[before.len()], before);
-    both::run(backend, |batch| {
+    run_batch(backend, |batch| {
         backend.add_term(batch, t, &terms, &mut out)
     })
     .unwrap();

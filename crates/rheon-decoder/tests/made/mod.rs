@@ -3,7 +3,7 @@
 
 #![allow(dead_code, reason = "each test uses some of it")]
 
-use std::{cell::RefCell, collections::HashMap, sync::Arc};
+use std::{cell::RefCell, sync::Arc};
 
 use half::bf16;
 
@@ -11,7 +11,7 @@ use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{
     Backend as _, CacheRows, Commit, Completion as _, DType, Dense, DenseMatrix, DeviceBuffer as _,
     Drive, Error, ExpertCatalog, ExpertKey, RecordArithmetic, Result, Sequence, Set, Step,
-    TensorDesc, TensorSource, TensorView, WeightArithmetic,
+    TensorDesc, TensorFile, TensorView, WeightArithmetic,
     ir::{Bindings, Block, Bound, Effect, Passing, Stage, StepPlan, StepShape, ValueId},
     lower::Lower,
     sequence::Cut,
@@ -379,16 +379,6 @@ pub fn run<D: Drive<Backend>>(
 /// Made-up experts of layer 0, with their own kernels.
 pub type Experts = Set<Swiglu, Dense, Own>;
 
-/// Tensors in memory.
-pub struct Source(HashMap<String, (TensorDesc, Vec<u8>)>);
-
-impl TensorSource for Source {
-    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-        let (desc, bytes) = self.0.get(name)?;
-        TensorView::new(desc.clone(), bytes).ok()
-    }
-}
-
 /// `values` as bytes of `dtype`.
 pub fn typed(dtype: DType, values: &[f32]) -> Vec<u8> {
     match dtype {
@@ -401,9 +391,9 @@ pub fn typed(dtype: DType, values: &[f32]) -> Vec<u8> {
 }
 
 /// Layer 0's `count` made-up experts of `params`, as named tensors.
-pub fn expert_tensors(params: &SwigluParams, count: usize) -> Source {
+pub fn expert_tensors(params: &SwigluParams, count: usize) -> TensorFile {
     let (hidden, inner) = (params.hidden, params.intermediate);
-    let mut tensors = HashMap::new();
+    let mut tensors = TensorFile::default();
     for e in 0..count {
         let parts = [
             ("gate", [inner, hidden]),
@@ -413,10 +403,11 @@ pub fn expert_tensors(params: &SwigluParams, count: usize) -> Source {
         for (at, (part, shape)) in parts.into_iter().enumerate() {
             let desc = TensorDesc::new(params.dtype, shape);
             let bytes = typed(params.dtype, &values(inner * hidden, 40 + 3 * e + at));
-            tensors.insert(format!("0.{e}.{part}.weight"), (desc, bytes));
+            let name = format!("0.{e}.{part}.weight");
+            tensors.tensors.insert(name, (desc, bytes));
         }
     }
-    Source(tensors)
+    tensors
 }
 
 /// The catalog of layer 0's `count` made-up experts of `params`.

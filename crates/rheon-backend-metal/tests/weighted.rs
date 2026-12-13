@@ -17,9 +17,7 @@ use rheon_layers_attn::{
 };
 use rheon_layers_base::{RowBlockMax as _, load};
 use rheon_states::Place;
-use rows::bytes;
-
-mod rows;
+use rheon_testing::device::shaped as upload;
 
 trait Readable {
     fn bytes(&self) -> Vec<u8>;
@@ -35,18 +33,6 @@ impl Readable for rheon_backend_cpu::Buffer {
     fn bytes(&self) -> Vec<u8> {
         self.to_bytes()
     }
-}
-
-fn upload<B: BackendTrait>(
-    backend: &B,
-    dtype: DType,
-    shape: &[usize],
-    values: &[f32],
-) -> B::Buffer {
-    let bytes = bytes(dtype, values);
-    backend
-        .upload(&TensorView::new(TensorDesc::new(dtype, shape), &bytes).unwrap())
-        .unwrap()
 }
 
 /// The bytes of `out` after `record`, from a buffer of `0xA5` in every byte.

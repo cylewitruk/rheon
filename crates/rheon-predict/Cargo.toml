@@ -11,9 +11,5 @@ half.workspace = true
 rheon-core.workspace = true
 rheon-layers-moe.workspace = true
 
-[dev-dependencies]
-rheon-backend-cpu = { workspace = true }
-rheon-experts.workspace = true
-
 [lints]
 workspace = true

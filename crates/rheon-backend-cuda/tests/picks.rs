@@ -2,12 +2,10 @@
 
 use rheon_core::{Backend as _, Completion as _, DType, NOT_A_NUMBER, Queue as _, ReadBack};
 use rheon_layers_base::{BestTokens, DecideTokens};
-use values::{bytes, pattern};
-
-mod layers;
-mod values;
-
-use layers::{noise, read, upload, upload_bytes};
+use rheon_testing::{
+    device::{noise, read_bytes as read, upload, upload_bytes},
+    values::{bytes, pattern},
+};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;

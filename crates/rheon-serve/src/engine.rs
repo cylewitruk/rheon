@@ -489,11 +489,8 @@ impl Listen for Sink<'_> {
 mod tests {
     use std::assert_matches;
 
-    use rheon_chat::{
-        Request,
-        made::{Made, Scripted},
-        prepare,
-    };
+    use rheon_chat::testing::{Made, Scripted};
+    use rheon_chat::{Request, prepare};
 
     use super::*;
 

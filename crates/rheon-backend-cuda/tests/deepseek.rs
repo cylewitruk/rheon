@@ -5,13 +5,12 @@ use std::collections::BTreeMap;
 
 use rheon_core::{DType, Profile::Native};
 use rheon_layers_attn::Weighting;
+use rheon_testing::values::{floats, near_largest as near};
 
 use common::{HEAD, WINDOW, layers, whole};
-use values::{floats, near};
 
 #[path = "../../rheon-arch-deepseek4/tests/common/mod.rs"]
 mod common;
-mod values;
 
 type Cpu = rheon_backend_cpu::Backend;
 /// The device's backend, made only by [`device`].

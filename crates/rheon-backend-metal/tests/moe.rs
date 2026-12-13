@@ -30,8 +30,12 @@ use rheon_layers_moe::{
 use rheon_quant_mlx::{
     Affine, AffineEncoding, AffineLayout, AffineParams, AffineTensors, AffineWeight,
 };
+use rheon_testing::{
+    device::output_over as run,
+    values::{bytes, floats, repeated as pattern, rows_desc as desc, rows_view as view, same},
+};
 use rheon_weights_safetensors::Safetensors;
-use rows::{bytes, desc, floats, gpu, pattern, run, same, view};
+use rows::gpu;
 
 mod rows;
 

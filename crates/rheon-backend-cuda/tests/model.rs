@@ -9,7 +9,9 @@ use std::{
     },
 };
 
-use made::{Engine, Format, LAYERS, Made, OnDemandStore, VOCAB, config};
+use rheon_arch_glm5::testing::steps::{
+    self as made, Engine, Format, LAYERS, Made, OnDemandStore, VOCAB, config,
+};
 use rheon_core::{
     Backend as _, Commit, Completion as _, DType, Error, ExpertKey, ExpertStore as _, Priority,
     Profile::Native,
@@ -19,10 +21,7 @@ use rheon_core::{
 use rheon_experts::{Hosted, OnDemand, Reader, Resident};
 use rheon_experts_ssd::{Disks, Safetensors};
 use rheon_layers_moe::OnHost;
-use values::{floats, near};
-
-mod made;
-mod values;
+use rheon_testing::values::{floats, near_largest as near};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;

@@ -10,10 +10,8 @@ use common::{
     asking, assembled, both, config, events_of, hi, hi_message, post, serving, streamed, tools,
     with_tools,
 };
-use rheon_chat::{
-    Conversation, Format as _, Settings,
-    made::{Made, Scripted, script, tokens},
-};
+use rheon_chat::testing::{Made, Scripted, script, tokens};
+use rheon_chat::{Conversation, Format as _, Settings};
 use rheon_serve::router;
 use serde_json::{Value, json};
 

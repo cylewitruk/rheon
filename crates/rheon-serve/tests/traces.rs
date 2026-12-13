@@ -5,7 +5,7 @@ mod common;
 use std::{fmt::Write as _, sync::mpsc};
 
 use common::{CREATED, WAIT, asking, hi, open, post, post_at, post_raw, streamed, traced};
-use rheon_chat::made::{END, Made, Scripted, script};
+use rheon_chat::testing::{END, Made, Scripted, script};
 use rheon_serve::{Config, Lines, SealingKey, Stamps, router};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};

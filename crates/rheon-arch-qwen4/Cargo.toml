@@ -8,6 +8,8 @@ repository.workspace = true
 
 [features]
 chat = ["dep:regex", "dep:rheon-chat", "dep:rheon-tokens", "dep:serde_json"]
+# The made-up models of its fixtures as checkpoints' folders, for tests of what reads one.
+testing = ["dep:rheon-testing", "dep:rheon-weights-safetensors"]
 
 [dependencies]
 regex = { version = "1", optional = true }
@@ -27,9 +29,12 @@ rheon-layers-residual.workspace = true
 rheon-layers-ssm.workspace = true
 rheon-mixers.workspace = true
 rheon-states.workspace = true
+rheon-testing = { workspace = true, optional = true }
+rheon-weights-safetensors = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
+rheon-arch-qwen4 = { path = ".", features = ["testing"] }
 rheon-tokens.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "ffn", "moe", "residual", "ssm"] }
 rheon-parallel-expert.workspace = true
@@ -38,6 +43,7 @@ rheon-sample.workspace = true
 rheon-sched-single.workspace = true
 rheon-plan.workspace = true
 rheon-transport-inproc.workspace = true
+rheon-testing.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
 

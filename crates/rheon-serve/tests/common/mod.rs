@@ -11,10 +11,8 @@ use axum::{
     body::{self, Body},
     http::{Request, StatusCode},
 };
-use rheon_chat::{
-    Conversation, Format as _, Settings,
-    made::{Made, Scripted, script},
-};
+use rheon_chat::testing::{Made, Scripted, script};
+use rheon_chat::{Conversation, Format as _, Settings};
 use rheon_serve::{Config, Lines, Stamps, router};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;

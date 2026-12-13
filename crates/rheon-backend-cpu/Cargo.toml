@@ -35,6 +35,7 @@ rheon-sample = { workspace = true, optional = true }
 half.workspace = true
 rheon-experts.workspace = true
 rheon-mixers.workspace = true
+rheon-testing.workspace = true
 serde_json.workspace = true
 rheon-weights-safetensors.workspace = true
 

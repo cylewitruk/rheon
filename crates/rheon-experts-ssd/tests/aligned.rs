@@ -2,17 +2,10 @@
 
 #![cfg(unix)]
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    fs,
-    path::PathBuf,
-    process,
-    sync::Arc,
-    thread,
-};
+use std::{collections::BTreeMap, fs, path::PathBuf, process, sync::Arc, thread};
 
 use rheon_core::{
-    Activations, DType, Dense, Expert, ExpertCatalog, ExpertKey, Set, TensorDesc, TensorSource,
+    Activations, DType, Dense, Expert, ExpertCatalog, ExpertKey, Set, TensorDesc, TensorFile,
     TensorView,
 };
 use rheon_experts::Reader as _;
@@ -53,15 +46,6 @@ fn tensor(expert: u8, matrix: usize) -> (String, TensorDesc, Vec<u8>) {
     )
 }
 
-struct Source(HashMap<String, (TensorDesc, Vec<u8>)>);
-
-impl TensorSource for Source {
-    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-        let (desc, bytes) = self.0.get(name)?;
-        TensorView::new(desc.clone(), bytes).ok()
-    }
-}
-
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -92,12 +76,13 @@ impl Drop for TempDir {
 }
 
 fn disks(dir: &TempDir) -> Disks<Experts> {
-    let source = Source(
-        (0..2)
-            .flat_map(|e| (0..2).map(move |m| tensor(e, m)))
-            .map(|(name, desc, bytes)| (name, (desc, bytes)))
-            .collect(),
-    );
+    let tensors = (0..2)
+        .flat_map(|e| (0..2).map(move |m| tensor(e, m)))
+        .map(|(name, desc, bytes)| (name, (desc, bytes)));
+    let source = TensorFile {
+        tensors: tensors.collect(),
+        ..TensorFile::default()
+    };
     let names: Vec<Vec<String>> = (0..2)
         .map(|e| vec![format!("e{e}a"), format!("e{e}b")])
         .collect();

@@ -8,7 +8,7 @@ use std::{
     fs,
     io::{Read as _, Write as _},
     net::TcpStream,
-    path::Path,
+    path::{Path, PathBuf},
     sync::mpsc,
     thread,
 };
@@ -19,14 +19,12 @@ use rheon::{
     safetensors::{Safetensors, write},
     tokens::{Specials, Tokens},
 };
+use rheon_arch_glm5::testing::{TEXT_FILES, text_folder as glm5_text_folder};
+use rheon_arch_qwen4::testing::folder_of as qwen4_folder_of;
 use rheon_cli::{Failure, Io, args, family_of, main_on, tok};
+use rheon_testing::{fixtures::Fixtures, folder::Folder as Made};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
-
-#[path = "../../rheon/tests/common/mod.rs"]
-mod common;
-
-use common::{Folder as Made, TEXT_FILES, glm5_text_folder, qwen4_folder_of, text_fixture};
 
 /// What a run of the program wrote, and how it ended.
 struct Ran {
@@ -68,9 +66,14 @@ const GLM5: [&str; 6] = [
     "model.drafts=false",
 ];
 
+/// The file `name` of the facade's text fixtures.
+fn text_fixture(name: &str) -> PathBuf {
+    Fixtures::of_crate("rheon").path("text").join(name)
+}
+
 /// The made-up GLM-5 with the text files `files`, its config tagged as GLM-5's.
 fn glm5(files: &[&str]) -> Made {
-    let made = glm5_text_folder(files);
+    let made = glm5_text_folder(&Fixtures::of_crate("rheon").path("text"), files);
     retag(&made, Some("glm5_next"), Some("glm5_next_text"));
     made
 }

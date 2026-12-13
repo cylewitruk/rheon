@@ -27,14 +27,13 @@ use rheon_mixers::{Either, GatedDelta, Or};
 use rheon_parallel_expert::{ExpertParallel, Placement};
 use rheon_plan::Pass as _;
 use rheon_states::{RecurrentParams, RowTensor, RowsParams, States};
+use rheon_testing::host::HostRows;
 
-use host::HostRows;
 use made::{
     Echo, Experts, How, Probe, Ran, T, bytes, experts, matrix, ngrams, product, run, shape, store,
     values,
 };
 
-mod host;
 mod made;
 
 const HIDDEN: usize = 8;

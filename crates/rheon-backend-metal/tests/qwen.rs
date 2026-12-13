@@ -28,15 +28,14 @@ use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, palette::Palette};
 use rheon_weights_safetensors::Safetensors;
 use std::collections::BTreeMap;
 
-use both::{Read, metal, values};
-use host::HostRows;
-use rows::{floats, gpu::near};
+use both::{Read, metal};
+use rheon_testing::{
+    host::HostRows,
+    values::{around as values, bits, floats, near_largest as near},
+};
 
 mod both;
-#[path = "../../rheon-decoder/tests/host/mod.rs"]
-mod host;
 mod recorded;
-mod rows;
 
 type Source = Arc<Safetensors<Vec<u8>>>;
 
@@ -868,10 +867,6 @@ impl Drop for OnDisk {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn bits(values: &[f32]) -> Vec<u32> {
-    values.iter().map(|v| v.to_bits()).collect()
 }
 
 #[test]

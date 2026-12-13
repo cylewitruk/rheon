@@ -1,16 +1,12 @@
 //! Attention's backward with terms, against autograd in `torch` (`fixtures/generate_attention_back.py`) and numerical gradients:
 //! grouped and gated keys, two sequences with kept rows, and a layer that reads the step's rows that another writes.
 
-#[path = "../../rheon-backend-cpu/tests/common/mod.rs"]
-mod common;
-
 use std::{
     assert_matches,
     cell::{Cell, RefCell},
     sync::Arc,
 };
 
-use common::{bits, f32s, fixture, matrix, near, numerical};
 use rheon_backend_cpu::{Backend, Batch, Buffer, low_rank_counts};
 use rheon_core::{
     Backend as _, Completion as _, DType, Dense, Error, QuantFormat, Queue as _, Result,
@@ -27,6 +23,15 @@ use rheon_mixers::{
     MixerBack, NoNorms, PartialRotary, Passed, RmsHeads, RmsHeadsWeights, Rotary, StatesBack,
 };
 use rheon_states::{Access, Held, Or, Place, Rows, RowsParams, State};
+use rheon_testing::{
+    device, fixtures,
+    values::{bits, near, numerical},
+};
+
+/// Tensor `name` of fixture `file`, as `f32`s.
+fn fixture(file: &str, name: &str) -> Vec<f32> {
+    fixtures!(file, name)
+}
 
 type Plain = Attention<Grouped, All, Sink, NoNorms, Rotary>;
 type Gated = Attention<GatedGrouped, All, Softmax, RmsHeads, PartialRotary>;
@@ -68,7 +73,7 @@ fn product(
         scale: 0.5,
     };
     let product = Product {
-        matrix: matrix(rows, cols, &floats("w")),
+        matrix: device::matrix(&Backend::new(), DType::F32, [rows, cols], &floats("w")),
         bias: None,
     };
     (product, record)
@@ -827,7 +832,7 @@ fn either_runs_its_arms_backward() {
                 at,
             })
             .collect();
-        let mut out = f32s(x.len());
+        let mut out = device::f32s(&Backend::new(), x.len());
         let queue = b.new_queue()?;
         let mut batch = queue.batch();
         let states = StatesBack {
@@ -1055,7 +1060,7 @@ where
         .collect();
     let rows = steps.at.iter().map(|at| at.rows).sum();
     let terms = M::borrow(&layer.terms);
-    let mut out = f32s(rows * HIDDEN);
+    let mut out = device::f32s(&Backend::new(), rows * HIDDEN);
     let queue = b.new_queue().unwrap();
     let mut batch = queue.batch();
     let shape = StepShape::Prefill { tokens: rows };
