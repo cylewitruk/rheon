@@ -1,0 +1,5 @@
+# CI's hosted GPUs sometimes fail a launch under load ("GPU Hang Error"), so there a test that can reach Metal is tried
+# again. Elsewhere nothing is: a failed launch on real hardware is a finding.
+[[profile.ci.overrides]]
+filter = 'rdeps(rheon-backend-metal)'
+retries = { backoff = "fixed", count = 2, delay = "2s" }

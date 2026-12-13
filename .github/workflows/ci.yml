@@ -70,7 +70,7 @@ jobs:
       # Called without cargo, so the pinned toolchain isn't installed. Extracted into the checkout, so paths built into the
       # tests (fixtures, `CARGO_BIN_EXE_*`) are where the build left them.
       - run: >-
-          cargo-nextest nextest run --no-fail-fast
+          cargo-nextest nextest run --no-fail-fast --profile ci
           --archive-file nextest.tar.zst
           --workspace-remap ${{ github.workspace }}
           --extract-to ${{ github.workspace }}
