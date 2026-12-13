@@ -8,11 +8,13 @@ use rheon_core::{
     WeightArithmetic,
     ir::{Effect, Passing, StepShape},
 };
-use rheon_layers_attn::{
-    AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickedSource, RotateParams,
-    Span, UNPICKED, Unrotate, Weighting, reciprocal_root,
+use rheon_layers::{
+    attn::{
+        AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickedSource,
+        RotateParams, Span, UNPICKED, Unrotate, Weighting, reciprocal_root,
+    },
+    base::{GroupedLinear, NormParams, Product, SlotVisit, Term, load::u32s},
 };
-use rheon_layers_base::{GroupedLinear, NormParams, Product, SlotVisit, Term, load::u32s};
 use rheon_mixers::{KeysCx, Mixer, MixerLayer, MixerSlots, Or, Passed, UsedStates};
 use rheon_states::{
     Either, Held, Place, Pooled, PooledParams, Recurrent, RecurrentParams, RowTensor, Rows,

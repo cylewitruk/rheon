@@ -7,7 +7,7 @@ use rheon_core::{
     CacheRows, DType, Error, Result, TensorDesc,
     backend::{Backend as _, DeviceBuffer as _},
 };
-use rheon_layers_attn::{
+use rheon_layers::attn::{
     Attend, AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickedSource,
     Rotate, RotateParams, ScoreStep, Sources, Span, UNPICKED, Unrotate, Weighting, check_attend,
     check_attend_picked, check_rotate,
@@ -672,7 +672,7 @@ mod tests {
     use rheon_core::{
         Backend as _, CacheRows, DType, DeviceBuffer as _, Frozen, Queue as _, TensorDesc,
     };
-    use rheon_layers_attn::{Attend, AttendParams, Combining, KeyedRows, Weighting, sources::All};
+    use rheon_layers::attn::{Attend, AttendParams, Combining, KeyedRows, Weighting, sources::All};
 
     use crate::{
         Backend, Batch, Buffer,

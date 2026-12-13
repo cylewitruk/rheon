@@ -23,8 +23,10 @@ use rheon_core::{
     pass::Pass,
 };
 use rheon_experts::{Resident, SourceReader};
-use rheon_layers_base::{Embedding, Loader, OnDevice};
-use rheon_layers_moe::{Best, OnHost, Pick, Raw, Score, Softmax, Table};
+use rheon_layers::{
+    base::{Embedding, Loader, OnDevice},
+    moe::{Best, OnHost, Pick, Raw, Score, Softmax, Table},
+};
 use rheon_parallel_expert::{ExpertParallel, Placement};
 use rheon_predict::{Far, Gate, Lookahead};
 use rheon_sample::{Chooser, Limit, Mode, Penalties, Sampling, TokenEngine};
@@ -1110,10 +1112,10 @@ fn hash_buffers_kept_in_a_checkpoint_must_be_the_settings() {
 }
 
 /// The route finished as the host lands it.
-type Packed = rheon_layers_moe::Packed<
-    rheon_layers_moe::Softmax,
-    rheon_layers_moe::Best,
-    rheon_layers_moe::OfScores,
+type Packed = rheon_layers::moe::Packed<
+    rheon_layers::moe::Softmax,
+    rheon_layers::moe::Best,
+    rheon_layers::moe::OfScores,
 >;
 
 /// The catalog of the made-up model with experts, as `config` has it, and a store of it with every expert loaded.

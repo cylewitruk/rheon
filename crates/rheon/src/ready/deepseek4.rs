@@ -11,7 +11,7 @@ use rheon_core::{
 };
 use rheon_experts::Stacks;
 use rheon_experts_ssd::DiskRows;
-use rheon_layers_moe::{Best, OnHost, SqrtSoftplus};
+use rheon_layers::moe::{Best, OnHost, SqrtSoftplus};
 use rheon_predict::Gate;
 use rheon_quant_fp::{BlockFloat, ScaledRows};
 use rheon_tokens::Tokens;

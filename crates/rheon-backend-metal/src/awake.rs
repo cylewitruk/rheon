@@ -161,12 +161,12 @@ impl Spinning {
     }
 }
 
-#[cfg(all(test, feature = "base"))]
+#[cfg(test)]
 mod tests {
     use std::{thread, time::Duration};
 
     use rheon_core::{Backend as _, Completion as _, DType, Queue as _, TensorDesc, TensorView};
-    use rheon_layers_base::Add as _;
+    use rheon_layers::base::Add as _;
 
     use super::Backend;
 

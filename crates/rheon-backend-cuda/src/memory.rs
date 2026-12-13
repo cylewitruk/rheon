@@ -182,7 +182,6 @@ impl Allocation {
     }
 
     /// Whether `other` is bytes of the same memory.
-    #[cfg(feature = "attn")]
     pub fn shares_memory(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.memory, &other.memory)
     }

@@ -7,10 +7,12 @@ use rheon_core::{
     Activations, Dense, Expert, ExpertParams, Experts, QuantFormat, RecordArithmetic, Records,
     Result, Routing, TensorDesc, TensorSource, WeightArithmetic,
 };
-use rheon_layers_ffn::SwigluWeights;
-use rheon_layers_moe::{
-    Binary, ByParts, ExpertSteps, Formula, Normalize, OfScores, OfScoresParams, Parted,
-    PartedParams, PartedWeights, RouteSteps, Routes, Sigmoid, Steps, Table, Unary, Values,
+use rheon_layers::{
+    ffn::SwigluWeights,
+    moe::{
+        Binary, ByParts, ExpertSteps, Formula, Normalize, OfScores, OfScoresParams, Parted,
+        PartedParams, PartedWeights, RouteSteps, Routes, Sigmoid, Steps, Table, Unary, Values,
+    },
 };
 
 /// `down · (relu(up · x + offset)² )`: no gate, and a vector of its own.

@@ -9,7 +9,7 @@ use common::{compare::logits_within, fixture, whole};
 use rheon_arch_deepseek4::{Config, attention};
 use rheon_backend_cpu::Backend;
 use rheon_core::{DType, Profile, TensorSource as _};
-use rheon_layers_attn::Weighting;
+use rheon_layers::attn::Weighting;
 use whole::config;
 
 const PROFILES: [Profile; 2] = [Profile::Replay, Profile::Native];

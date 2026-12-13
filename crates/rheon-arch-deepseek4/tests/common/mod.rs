@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use half::bf16;
 use rheon_backend_cpu::Buffer;
 use rheon_core::{BlockEncoding, DType, Minifloat, ScaleRule, TensorSource as _};
-use rheon_layers_attn::{Frequencies, Scaling};
+use rheon_layers::attn::{Frequencies, Scaling};
 use rheon_quant_fp::{BlockFloat, INPUT_FLOOR};
 use rheon_weights_safetensors::Safetensors;
 

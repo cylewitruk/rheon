@@ -4,7 +4,7 @@
 use rheon_core::{
     Backend, Completion as _, DType, Dense, Error, Profile, Queue as _, ReadBack, TensorDesc,
 };
-use rheon_layers_ssm::{
+use rheon_layers::ssm::{
     DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, GatedDelta,
     GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights, OutputGate,
 };
@@ -17,7 +17,7 @@ type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;
 
 /// A layer of either kind, and its weights.
-enum Layer<B: Backend + rheon_layers_base::Linear<Dense>> {
+enum Layer<B: Backend + rheon_layers::base::Linear<Dense>> {
     Delta(DeltaParams, DeltaWeights<B::Matrix, B>),
     Gated(GatedDeltaParams, GatedDeltaWeights<B::Matrix, B>),
 }

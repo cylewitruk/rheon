@@ -9,15 +9,12 @@ repository.workspace = true
 [dependencies]
 rheon-core.workspace = true
 rheon-decoder.workspace = true
-rheon-layers-attn.workspace = true
-rheon-layers-base.workspace = true
-rheon-layers-ffn.workspace = true
-rheon-layers-residual.workspace = true
+rheon-layers.workspace = true
 rheon-mixers.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
-rheon-backend-cpu = { workspace = true, features = ["attn", "base", "ffn", "residual"] }
+rheon-backend-cpu.workspace = true
 rheon-sample.workspace = true
 rheon-sched-single.workspace = true
 rheon-settings.workspace = true

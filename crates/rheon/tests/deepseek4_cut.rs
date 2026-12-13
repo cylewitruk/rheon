@@ -77,11 +77,13 @@ use std::{
 
 use rheon::{
     Architecture, DType, Engine, Result, Routing, TensorDesc, TensorView,
-    attn::UNPICKED,
     deepseek4::{Config, uses},
     family::{Family as _, Folder},
     ir::{Bindings, Block, Bound, Mix, StepPlan, ValueId, ValueKind},
-    moe::{OfScores, OfScoresParams, PartedParams, SqrtSoftplus, Table, parted_rows},
+    layers::{
+        attn::UNPICKED,
+        moe::{OfScores, OfScoresParams, PartedParams, SqrtSoftplus, Table, parted_rows},
+    },
     quant_fp::BlockFloat,
     ready::{
         builder::{ReadyAlone, RoutedModel},

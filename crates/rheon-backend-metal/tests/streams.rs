@@ -9,7 +9,7 @@ use rheon_core::{
     Backend as BackendTrait, Batch as _, Completion as _, DType, Queue as _, Result, TensorDesc,
     ir::Mix,
 };
-use rheon_layers_residual::{GatedParams, GatedStreams, GatedWeights, Residual, Streams as _};
+use rheon_layers::residual::{GatedParams, GatedStreams, GatedWeights, Residual, Streams as _};
 use rheon_testing::{
     device::{run, shaped as upload},
     values::{around as values, floats, near_largest as near, same},

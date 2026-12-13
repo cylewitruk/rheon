@@ -4,9 +4,11 @@
 
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{DType, TensorDesc, TensorView};
-use rheon_layers_base::KeptTensor;
-use rheon_layers_embed::{GateParams, KeyedGate, KeyedParams, NGramHash, NGramIds, StreamGate};
-use rheon_layers_ssm::{ShortConv, ShortConvParams};
+use rheon_layers::{
+    base::KeptTensor,
+    embed::{GateParams, KeyedGate, KeyedParams, NGramHash, NGramIds, StreamGate},
+    ssm::{ShortConv, ShortConvParams},
+};
 use rheon_testing::{
     device::{output, shaped as upload},
     values::{around as values, floats, near_largest as near, same},

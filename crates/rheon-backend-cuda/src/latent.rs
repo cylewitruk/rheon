@@ -7,12 +7,14 @@ use rheon_core::{
     DType, Error, QuantFormat, Result, TensorDesc, WeightArithmetic,
     backend::{Backend as _, Batch as _},
 };
-use rheon_layers_attn::{
-    ExactLatentAttention, IndexWeights, LatentArithmetic, LatentAttention, LatentParams,
-    LatentState, LatentWeights, PoolGated, PoolParams, PooledIndex, SumFrom, check_latent,
-    check_pool_gated, check_rounding,
+use rheon_layers::{
+    attn::{
+        ExactLatentAttention, IndexWeights, LatentArithmetic, LatentAttention, LatentParams,
+        LatentState, LatentWeights, PoolGated, PoolParams, PooledIndex, SumFrom, check_latent,
+        check_pool_gated, check_rounding,
+    },
+    base::{Linear, NormParams},
 };
-use rheon_layers_base::{Linear, NormParams};
 
 use crate::{
     Backend, Batch, Buffer,

@@ -2,15 +2,15 @@ use rheon_core::{
     Error, QuantFormat, Result,
     ir::{Effect, Passing, StepShape},
 };
-use rheon_layers_ssm::{
-    self as ssm, DeltaState, GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights,
+use rheon_layers::{
+    base::{SlotVisit, Term},
+    ssm::{self as ssm, DeltaState, GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights},
 };
 use rheon_states::{Access, Recurrent, RecurrentParams};
 
 use crate::{
     Mixer, MixerLayer, MixerSlots, Passed, UsedStates, one_use, one_use_mut, passes_nothing,
 };
-use rheon_layers_base::{SlotVisit, Term};
 
 /// Gated delta attention, over a [`Recurrent`] state of its window and its state, in that order.
 #[derive(Clone, Copy, Debug)]

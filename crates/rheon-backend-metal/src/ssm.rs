@@ -1,10 +1,12 @@
 //! Delta attention.
 
 use rheon_core::{Batch as _, Dense, Profile, Result, TensorDesc, backend::Backend as _};
-use rheon_layers_base::Linear;
-use rheon_layers_ssm::{
-    DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
-    check_delta,
+use rheon_layers::{
+    base::Linear,
+    ssm::{
+        DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights,
+        ExactDeltaAttention, check_delta,
+    },
 };
 
 use crate::{

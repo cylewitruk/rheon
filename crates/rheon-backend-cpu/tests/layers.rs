@@ -10,13 +10,13 @@ use rheon_core::{
     Backend as _, Completion as _, DType, Dense, Error, Queue as _, TensorDesc, WeightArithmetic,
     ir::Mix,
 };
-use rheon_layers_base::{DecideTokens as _, Embedding, Linear, NormParams, RmsNorm as _};
-use rheon_layers_ffn::{
-    ExactFeedForward, FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights,
-};
-use rheon_layers_residual::{
-    ExactResidual, HyperArithmetic, HyperConnections, HyperParams, HyperWeights, NormRounding,
-    Plain, PlainParams, PlainWeights, Residual, Streams as _,
+use rheon_layers::{
+    base::{DecideTokens as _, Embedding, Linear, NormParams, RmsNorm as _},
+    ffn::{ExactFeedForward, FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
+    residual::{
+        ExactResidual, HyperArithmetic, HyperConnections, HyperParams, HyperWeights, NormRounding,
+        Plain, PlainParams, PlainWeights, Residual, Streams as _,
+    },
 };
 
 #[test]

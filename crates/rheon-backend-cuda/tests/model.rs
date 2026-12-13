@@ -20,7 +20,7 @@ use rheon_core::{
 };
 use rheon_experts::{Hosted, OnDemand, Reader, Resident};
 use rheon_experts_ssd::{Disks, Safetensors};
-use rheon_layers_moe::OnHost;
+use rheon_layers::moe::OnHost;
 use rheon_testing::values::{floats, near_largest as near};
 
 type Cpu = rheon_backend_cpu::Backend;

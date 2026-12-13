@@ -15,12 +15,11 @@ use std::{
 use rheon::{
     Backend as _, BlockEncoding, DType, Engine, ExpertKey, Minifloat, Result, ScaleRule,
     TensorSource, TensorView,
-    base::OnDevice,
     deepseek4::{self, Config},
     experts_ssd::{DiskRows, Reading},
     experts_store::{Resident, SourceReader},
     family::{Family as _, Folder},
-    moe::OnHost,
+    layers::{base::OnDevice, moe::OnHost},
     quant_fp::{BlockFloat, INPUT_FLOOR, ScaledRows},
     ready::{
         self,

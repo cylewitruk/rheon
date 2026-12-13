@@ -13,9 +13,11 @@ use rheon_decoder::{
     Copied, Decoder, DecoderTerms, Feed, Layout, Loaded, Model, NoTokens, Part, Table, TableParams,
     TableWeights, Work, WorkOf,
 };
-use rheon_layers_attn::{AttendParams, Frequencies, Scaling, Softmax, sources::Window};
-use rheon_layers_base::{AddAt, Keep, Linear, LowRank, LowRankRecord, Product, Term};
-use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
+use rheon_layers::{
+    attn::{AttendParams, Frequencies, Scaling, Softmax, sources::Window},
+    base::{AddAt, Keep, Linear, LowRank, LowRankRecord, Product, Term},
+    residual::{NormRounding, Plain, PlainParams, PlainWeights},
+};
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, Grouped, GroupedTerms,
     GroupedWeights, Mixer, NoNorms, NoRotation, Or, Same,

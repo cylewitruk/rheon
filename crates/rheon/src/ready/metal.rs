@@ -186,8 +186,10 @@ mod fixture {
         Activations, DType, Expert, ExpertArithmetic, ExpertCatalog, ExpertKey, Experts,
         RecordArithmetic, Set, TensorDesc, TensorSource, TensorView, WeightArithmetic,
     };
-    use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
-    use rheon_layers_moe::{Own, Swiglu};
+    use rheon_layers::{
+        ffn::{SwigluArithmetic, SwigluParams},
+        moe::{Own, Swiglu},
+    };
     use rheon_quant_mlx::{Affine, AffineParams, palette::Palette};
 
     /// The catalog's experts.

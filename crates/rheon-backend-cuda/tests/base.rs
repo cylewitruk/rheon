@@ -7,7 +7,7 @@ use rheon_core::{
     Backend, Completion as _, DType, Dense, DenseMatrix, Error, Queue as _, ReadBack, TensorDesc,
     TensorView, WeightArithmetic,
 };
-use rheon_layers_base::{
+use rheon_layers::base::{
     Add, BiasedLinear, Binary, Elementwise, Embedding, Linear, NormParams, RmsNorm, RmsNormOnce,
     Unary,
 };
@@ -338,7 +338,7 @@ fn operations_check_their_types_and_sizes() {
     queue.commit(batch).wait_host().unwrap();
 }
 
-fn rows<B: Backend + ReadBack + rheon_layers_base::CopyRows>(backend: &B) -> Vec<u8> {
+fn rows<B: Backend + ReadBack + rheon_layers::base::CopyRows>(backend: &B) -> Vec<u8> {
     let a = upload(backend, DType::F32, &pattern(12, 1));
     let b = upload(backend, DType::F32, &pattern(8, 2));
     let width = 4 * 4;

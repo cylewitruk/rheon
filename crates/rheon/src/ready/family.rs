@@ -16,7 +16,7 @@ use rheon_experts_ssd::{
     DiskRows, RowReads,
     contiguous::{Manifest, Progress},
 };
-use rheon_layers_moe::{Pick, Score};
+use rheon_layers::moe::{Pick, Score};
 use rheon_predict::Gate;
 use rheon_settings::{Layers, Read};
 use rheon_transport::Requests;

@@ -16,7 +16,7 @@ use rheon_decoder::{
     NGramsWeights, Part, StreamJoin, StreamJoinParams, StreamJoinWeights, Table, TableParams,
     TableWeights, Tables, Work,
 };
-use rheon_layers_residual::{
+use rheon_layers::residual::{
     HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixReads, MixesFrom,
     NormRounding, PreFrom, Residual, Streams as _, WriteBack,
 };

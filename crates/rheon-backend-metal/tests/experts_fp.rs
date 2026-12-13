@@ -14,8 +14,10 @@ use rheon_core::{
     WeightArithmetic,
 };
 use rheon_experts::{MemoryReader, OnDemand};
-use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
-use rheon_layers_moe::{MoeExperts, Swiglu, pick_order, request, swiglu_shapes};
+use rheon_layers::{
+    ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
+    moe::{MoeExperts, Swiglu, pick_order, request, swiglu_shapes},
+};
 use rheon_quant_fp::{BlockFloat, BlockLayout};
 use rheon_testing::{
     device::run,

@@ -15,8 +15,10 @@ use rheon_decoder::{
     Decoder, Gated, KeptOf, Layout, Loaded, Model, NGrams, NGramsWeights, Part, Table, TableParams,
     TableWeights, Tables, Work,
 };
-use rheon_layers_attn::{AttendParams, Softmax, sources::All};
-use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
+use rheon_layers::{
+    attn::{AttendParams, Softmax, sources::All},
+    residual::{NormRounding, Plain, PlainParams, PlainWeights},
+};
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Either, GatedDelta, Grouped, GroupedWeights,
     NoNorms, NoRotation, Or,

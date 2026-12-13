@@ -6,14 +6,16 @@ use rheon_core::{
     Backend, Batch as _, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result,
     TensorDesc, WeightArithmetic, ir::Effect,
 };
-use rheon_layers_attn::{
-    AttendParams, AttendPicked, Channels, Combining, ExpandBlocks, Pairs, PickBest, PickParams,
-    PickedSource, PoolKeys, PooledIndex, RectifiedParams, RectifiedScores, Rotate, RotateParams,
-    ScoredRows, Span, UNPICKED, check_rows,
-};
-use rheon_layers_base::{
-    BiasedLinear, CopyRows, NormParams, Product, RmsNormOnce, SlotVisit, Term, TermSlot,
-    borrow_slot, load,
+use rheon_layers::{
+    attn::{
+        AttendParams, AttendPicked, Channels, Combining, ExpandBlocks, Pairs, PickBest, PickParams,
+        PickedSource, PoolKeys, PooledIndex, RectifiedParams, RectifiedScores, Rotate,
+        RotateParams, ScoredRows, Span, UNPICKED, check_rows,
+    },
+    base::{
+        BiasedLinear, CopyRows, NormParams, Product, RmsNormOnce, SlotVisit, Term, TermSlot,
+        borrow_slot, load,
+    },
 };
 use rheon_states::{Access, Both, Held, Pooled, PooledParams, RowTensor, State, starts};
 

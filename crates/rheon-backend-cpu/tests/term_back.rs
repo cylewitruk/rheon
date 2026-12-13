@@ -11,7 +11,7 @@ use common::{
 };
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{DType, Dense, Error, TensorDesc, WeightArithmetic};
-use rheon_layers_base::{
+use rheon_layers::base::{
     AddAt, AddTerm as _, Contribution, LinearBack, LinearGrad, LowRank, LowRankGradient,
     LowRankProduct as _, LowRankRecord, NoTerm, ProductGrads, Running, TermBack as _, TermGrads,
     TermRows, product_back_with,

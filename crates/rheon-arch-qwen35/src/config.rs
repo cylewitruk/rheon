@@ -1,8 +1,10 @@
 //! Settings, as a checkpoint's `config.json` has them, alone or under `text_config`.
 
 use rheon_core::{DType, Error, Result};
-use rheon_layers_attn::{AttendParams, Frequencies, Scaling};
-use rheon_layers_ssm::{GatedDeltaParams, OutputGate};
+use rheon_layers::{
+    attn::{AttendParams, Frequencies, Scaling},
+    ssm::{GatedDeltaParams, OutputGate},
+};
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, de::IgnoredAny};

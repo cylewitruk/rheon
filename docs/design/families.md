@@ -12,7 +12,7 @@ The models built first make it easy to take their habits for rules. This page is
    values.
 2. **Layers are named for what they do,** not for the model that has them.
 3. **One model's finding is a finding about that model** until another family shows it, too.
-4. **A change that sets a shared contract** (in core, plans or `layers-*`) **is held against three unlike families** in its design:
+4. **A change that sets a shared contract** (in core, plans or `rheon-layers`) **is held against three unlike families** in its design:
    which would fit, which wouldn't, and why that is all right. Pick them from different rows below, for example Llama (plain), Gemma
    (unusual norms and inputs) and Mamba (no attention).
 

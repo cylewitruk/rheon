@@ -9,7 +9,7 @@ row, and is as good as the others.
    attention is one thing; which candidates it scores, how it scores them and what it picks are behaviors.
 2. **Two things share a name if they share the contract:** what is asked of a behavior, what is kept, what is read. Two that only
    share a word don't.
-3. **Where a behavior lives.** What several families use is in a `layers-*` crate (or `rheon-mixers`, `rheon-decoder`), named for
+3. **Where a behavior lives.** What several families use is in `rheon-layers` (or `rheon-mixers`, `rheon-decoder`), named for
    what it does. What one family does is in its `arch-*` crate. Both implement the same trait, and neither the architecture nor a
    backend knows which it has.
 4. **One's own uses the same contracts,** steps and recording interface as ours. Each slot is shown to be one by a replacement from
@@ -73,7 +73,7 @@ own `PoolGated`. Qwen4's index runs as parts that any backend may have (`PoolKey
 in its own mixer (`arch-deepseek4`'s `Sparse`).
 
 **Linear.** Delta (GLM-5, Kimi Linear), gated delta (Qwen3-Next, Qwen3.5, Qwen4) and lightning (MiniMax-01) each keep a memory and
-change it row by row. Delta and gated delta are separate op families in `rheon-layers-ssm`; what they share is the kind of state, a
+change it row by row. Delta and gated delta are separate op families in `rheon_layers::ssm`; what they share is the kind of state, a
 `Recurrent` one of fixed-size tensors that a step replaces.
 
 ### Positions
@@ -117,7 +117,7 @@ An activation that depends on its row (Gemma 3n subtracts a cut-off from the row
 
 ### How a part joins the stream
 
-A residual is a `ResidualKind` (`rheon-layers-residual`).
+A residual is a `ResidualKind` (`rheon_layers::residual`).
 
 | Name | What | Found in | Status |
 | ---- | ---- | ---- | ---- |

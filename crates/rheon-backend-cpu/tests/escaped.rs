@@ -14,9 +14,11 @@ use rheon_core::{
     WeightArithmetic, escape, escaped, named,
 };
 use rheon_experts::{OnDemand, SourceReader};
-use rheon_layers_base::Linear;
-use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
-use rheon_layers_moe::{MoeBlock, Own, Swiglu, request};
+use rheon_layers::{
+    base::Linear,
+    ffn::{SwigluArithmetic, SwigluParams},
+    moe::{MoeBlock, Own, Swiglu, request},
+};
 use rheon_quant_mlx::Affine;
 
 const COLS: usize = 2 * escaped::BLOCK;

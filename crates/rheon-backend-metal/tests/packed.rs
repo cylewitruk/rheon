@@ -5,7 +5,7 @@
 use both::{Read, metal};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{Backend as _, CombineOrder, DType, Queue as _, Routing};
-use rheon_layers_moe::{
+use rheon_layers::moe::{
     Normalize, OfScores, OfScoresParams, PackedRoutes, PartedParams, Softmax, packed_router,
 };
 use rheon_testing::{

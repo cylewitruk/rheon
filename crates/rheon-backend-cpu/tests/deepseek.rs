@@ -11,13 +11,15 @@ use common::{bf16_steps, buffer, empty, read, run};
 use half::bf16;
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{CacheRows, DType, DeviceBuffer as _, Profile, TensorDesc, TensorSource as _};
-use rheon_layers_attn::{
-    AttendParams, AttendPicked as _, Channels, Combining, Frequencies, IndexScores as _, KeyedRows,
-    MaskBlocks as _, Pairs, PickBest as _, PickParams, PickedSource, PoolGated as _, PoolParams,
-    Rotate as _, RotateParams, Scaling, ScoreParams, ScoredRows, Span, SumFrom, UNPICKED,
-    Unrotate as _, Weighting,
+use rheon_layers::{
+    attn::{
+        AttendParams, AttendPicked as _, Channels, Combining, Frequencies, IndexScores as _,
+        KeyedRows, MaskBlocks as _, Pairs, PickBest as _, PickParams, PickedSource, PoolGated as _,
+        PoolParams, Rotate as _, RotateParams, Scaling, ScoreParams, ScoredRows, Span, SumFrom,
+        UNPICKED, Unrotate as _, Weighting,
+    },
+    base::RowBlockMax as _,
 };
-use rheon_layers_base::RowBlockMax as _;
 use rheon_weights_safetensors::Safetensors;
 
 fn fixture() -> Safetensors<Vec<u8>> {
@@ -974,7 +976,7 @@ fn weights_in_blocks_are_refused_by_other_reads_and_of_no_slots_or_types_not_flo
             picks: (&picks, 1),
         }];
         let out = empty(&TensorDesc::new(DType::BF16, [1, 2 * blocks::D]));
-        let checked = rheon_layers_attn::check_attend_picked(
+        let checked = rheon_layers::attn::check_attend_picked(
             &blocks::params(),
             &combining,
             &queries,
@@ -1009,7 +1011,7 @@ fn a_decoded_row_whose_window_isnt_full_reads_its_entries_from_after_the_windows
 #[test]
 fn a_dense_read_and_its_backward_refuse_weights_in_blocks() {
     use rheon_core::{Backend as _, Queue as _};
-    use rheon_layers_attn::{Attend, AttendBack, AttendGradients, sources::All};
+    use rheon_layers::attn::{Attend, AttendBack, AttendGradients, sources::All};
     let b = Backend::new();
     let blocked = Weighting::Blocks {
         slots: 64,

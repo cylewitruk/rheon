@@ -9,10 +9,13 @@ use rheon_backend_metal::{Backend, Buffer};
 use rheon_core::{
     Completion as _, DType, Error, Queue as _, Result, TensorDesc, TensorView, ir::Mix,
 };
-use rheon_layers_base::Add;
-use rheon_layers_residual::{
-    ExactResidual, HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom,
-    NormRounding, Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams as _, WriteBack,
+use rheon_layers::{
+    base::Add,
+    residual::{
+        ExactResidual, HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge,
+        MixesFrom, NormRounding, Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams as _,
+        WriteBack,
+    },
 };
 use rheon_testing::values::around as values;
 use rheon_testing::values::{bytes, floats, near_largest as near, same};

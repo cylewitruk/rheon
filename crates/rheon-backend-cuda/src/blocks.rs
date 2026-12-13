@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rheon_core::{BlockEncoding, DType, Minifloat, Result, ScaleRule};
-use rheon_layers_base::{RoundBlocks, check_pack_blocks, check_round_blocks};
+use rheon_layers::base::{RoundBlocks, check_pack_blocks, check_round_blocks};
 
 use crate::{
     Backend, Batch, Buffer,

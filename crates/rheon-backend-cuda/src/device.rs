@@ -45,7 +45,6 @@ pub struct Device {
     /// Fails when the device breaks, for those who wait for something else meanwhile.
     failure: (Mutex<Option<Signal>>, Completion),
     /// The most blocks a launch's grid has.
-    #[cfg_attr(not(feature = "base"), expect(dead_code, reason = "launches read it"))]
     max_grid: u32,
     /// Bytes copied from device memory to device memory, transfers that the host waited for, and memories zeroed.
     traffic: [AtomicU64; 3],
@@ -180,7 +179,6 @@ impl Device {
     }
 
     /// The most blocks a launch's grid has.
-    #[cfg_attr(not(feature = "base"), expect(dead_code, reason = "launches read it"))]
     pub const fn max_grid(&self) -> u32 {
         self.max_grid
     }
@@ -247,10 +245,6 @@ impl Device {
     }
 
     /// The context.
-    #[cfg_attr(
-        not(feature = "base"),
-        expect(dead_code, reason = "kernels compile in it")
-    )]
     pub const fn context(&self) -> &Arc<CudaContext> {
         &self.context
     }

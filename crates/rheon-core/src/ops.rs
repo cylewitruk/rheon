@@ -1,6 +1,6 @@
 //! Values that mixture-of-experts plan stages pass to each other.
 //!
-//! The op families that use them live in `rheon-layers-moe`; these are in core because the plan's
+//! The op families that use them live in `rheon_layers::moe`; these are in core because the plan's
 //! [`Bound`](crate::ir::Bound) holds them.
 
 use std::collections::BTreeMap;

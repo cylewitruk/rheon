@@ -15,7 +15,7 @@ use rheon_core::{
     ir::{self, Bindings, Block, Bound, PlanCtx, Seeds, StepPlan, StepShape, ValueId},
     lower::{Arch, ArchBack, ArchStats, Captures},
 };
-use rheon_layers_base::{AddGradient, CopyRows, load};
+use rheon_layers::base::{AddGradient, CopyRows, load};
 
 use crate::{Example, Folds, Objective, Optimizer, Sums, add_partial};
 

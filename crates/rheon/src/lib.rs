@@ -12,15 +12,10 @@
 //! | `deepseek4` | [`deepseek4`] | `rheon-arch-deepseek4` |
 //! | `decoder` | [`decoder`] | `rheon-decoder` |
 //! | `mixers` | [`mixers`] | `rheon-mixers` |
-//! | `attn` | [`attn`] | `rheon-layers-attn` |
-//! | `base` | [`base`] | `rheon-layers-base` |
-//! | `embed` | [`embed`] | `rheon-layers-embed` |
+//! | `layers` | [`layers`] | `rheon-layers` |
 //! | `experts` | [`experts_store`] | `rheon-experts` |
-//! | `ffn` | [`ffn`] | `rheon-layers-ffn` |
-//! | `moe` | [`moe`] | `rheon-layers-moe` |
 //! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx` |
 //! | `quant-fp` | [`quant_fp`] | `rheon-quant-fp` |
-//! | `residual` | [`residual`] | `rheon-layers-residual` |
 //! | `settings` | [`settings`] | `rheon-settings` |
 //! | `safetensors` | [`safetensors`] | `rheon-weights-safetensors` |
 //! | `ready` | [`ready`], [`transport`] | Ready-made engines, over `rheon-sched-single` and `rheon-parallel-expert`; `rheon-transport`'s links, those in one process among them |
@@ -31,9 +26,6 @@
 //! | `ready-qwen4` | `ready::qwen4` (macOS) | Qwen4 on Metal, its experts and n-gram tables read from disk, alone or on two hosts |
 //! | `migrate` | `migrate` (Unix) | Migrations of a model's folder to contiguous copies, with any backend: their settings and verify |
 //! | `states` | [`states`] | `rheon-states` |
-//! | `ssm` | [`ssm`] | `rheon-layers-ssm` |
-//!
-//! A feature for a crate of op families also turns on the enabled backends' kernels for it.
 
 #![forbid(unsafe_code)]
 
@@ -80,20 +72,8 @@ pub use rheon_decoder as decoder;
 pub use rheon_experts as experts_store;
 #[cfg(feature = "migrate")]
 pub use rheon_experts_ssd as experts_ssd;
-#[cfg(feature = "attn")]
-pub use rheon_layers_attn as attn;
-#[cfg(feature = "base")]
-pub use rheon_layers_base as base;
-#[cfg(feature = "embed")]
-pub use rheon_layers_embed as embed;
-#[cfg(feature = "ffn")]
-pub use rheon_layers_ffn as ffn;
-#[cfg(feature = "moe")]
-pub use rheon_layers_moe as moe;
-#[cfg(feature = "residual")]
-pub use rheon_layers_residual as residual;
-#[cfg(feature = "ssm")]
-pub use rheon_layers_ssm as ssm;
+#[cfg(feature = "layers")]
+pub use rheon_layers as layers;
 #[cfg(feature = "mixers")]
 pub use rheon_mixers as mixers;
 #[cfg(feature = "quant-fp")]

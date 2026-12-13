@@ -16,13 +16,15 @@ use rheon_decoder::{
     TableParams, TableWeights, Work,
 };
 use rheon_experts::Resident;
-use rheon_layers_base::{Add as _, Linear};
-use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding, SwigluWeights};
-use rheon_layers_moe::{
-    Best, MoeCombine as _, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted, PartedParams,
-    PartedWeights, PickRows, RunsExperts, Softmax, Sum, pick_order, request,
+use rheon_layers::{
+    base::{Add as _, Linear},
+    ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding, SwigluWeights},
+    moe::{
+        Best, MoeCombine as _, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted,
+        PartedParams, PartedWeights, PickRows, RunsExperts, Softmax, Sum, pick_order, request,
+    },
+    residual::{NormRounding, Plain, PlainParams, PlainWeights},
 };
-use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
 use rheon_parallel_expert::{ExpertParallel, Placement};
 use rheon_states::States;
 use rheon_transport::inproc;

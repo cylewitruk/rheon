@@ -15,69 +15,44 @@
 
 #![cfg(target_os = "macos")]
 
-#[cfg(feature = "attn")]
 mod attend;
-#[cfg(feature = "attn")]
 mod attn;
-#[cfg(feature = "base")]
 #[macro_use]
 mod base;
 #[cfg(feature = "quant-mlx")]
 mod affine;
 mod awake;
-#[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod barrier;
-#[cfg(feature = "base")]
 mod blocks;
-#[cfg(feature = "base")]
 mod choose;
-#[cfg(feature = "ssm")]
 mod conv;
-#[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod dispatch;
-#[cfg(feature = "base")]
 mod elementwise;
-#[cfg(feature = "embed")]
 mod embed;
-#[cfg(feature = "base")]
 mod escaped;
-#[cfg(feature = "ffn")]
 mod ffn;
 #[cfg(feature = "quant-fp")]
 mod fp;
-#[cfg(feature = "residual")]
 mod gated;
-#[cfg(feature = "ssm")]
 mod gated_delta;
-#[cfg(feature = "attn")]
 mod gemm;
-#[cfg(all(test, feature = "attn"))]
+#[cfg(test)]
 #[path = "../tests/rows/gpu.rs"]
 mod gpu;
-#[cfg(feature = "attn")]
 mod index;
-#[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod kernels;
-#[cfg_attr(not(feature = "base"), allow(dead_code))]
 mod memory;
-#[cfg(feature = "moe")]
 mod moe;
 mod noted;
-#[cfg(feature = "matrix-products")]
 mod products;
 mod queue;
 mod ready;
-#[cfg(feature = "residual")]
 mod residual;
-#[cfg(feature = "attn")]
 mod rotate;
-#[cfg(all(feature = "moe", feature = "quant-mlx"))]
+#[cfg(feature = "quant-mlx")]
 mod routed;
-#[cfg(feature = "ssm")]
 mod ssm;
-#[cfg(feature = "moe")]
 mod steps;
-#[cfg(feature = "base")]
 mod term;
 
 use std::{path::Path, sync::Arc};
@@ -90,19 +65,16 @@ use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice};
 use queue::{Kept, Leases, Step};
 use ready::Ready;
-#[cfg(feature = "base")]
-use rheon_core::CacheRows;
-use rheon_core::{BatchId, DType, Error, Frozen, Pins, Result, TensorDesc, TensorView, backend};
+use rheon_core::{
+    BatchId, CacheRows, DType, Error, Frozen, Pins, Result, TensorDesc, TensorView, backend,
+};
 use rheon_queue::{access, freed::Freed};
 
-#[cfg(feature = "attn")]
 pub use attend::{ReadForm, attend_picked_in};
 pub use awake::Awake;
-#[cfg(feature = "base")]
 pub use base::{Format, Matrix, Stored, tiles};
 #[cfg(feature = "quant-fp")]
 pub use fp::{Form, product_in};
-#[cfg(feature = "attn")]
 pub use index::{PickForm, pick_best_in};
 pub use queue::{Queue, Ran, host_time};
 pub use rheon_core::host::{Completion, Signal};
@@ -115,17 +87,14 @@ unsafe extern "C" {}
 #[derive(Clone, Debug)]
 pub struct Backend {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
-    #[cfg_attr(not(feature = "base"), allow(dead_code))]
     kernels: Arc<Kernels>,
     freed: Arc<Freed<Raw>>,
     ready: Arc<Ready>,
     /// Whether each launch is a command buffer of its own.
-    #[cfg_attr(not(feature = "base"), allow(dead_code))]
     apart: bool,
     /// Where every queue's command buffers' times are written, if anywhere.
     gpu_times: Option<Arc<Sink>>,
     /// Rows from which a forward product decodes an escaped matrix first, rather than reading it in place; none reads it in place.
-    #[cfg_attr(not(feature = "base"), allow(dead_code))]
     decode_from: Option<usize>,
 }
 
@@ -187,7 +156,7 @@ impl Backend {
     }
 
     /// The same backend, as on a device that reads nothing by address.
-    #[cfg(all(test, feature = "moe"))]
+    #[cfg(test)]
     #[must_use]
     pub fn without_addresses(mut self) -> Self {
         self.kernels = Arc::new(self.kernels.without_addresses());
@@ -251,7 +220,7 @@ impl backend::Backend for Backend {
     }
 
     fn row_align(&self) -> Option<usize> {
-        cfg!(feature = "base").then_some(WORD)
+        Some(WORD)
     }
 
     fn alloc_with_room(&self, desc: &TensorDesc, room: usize) -> Result<Buffer> {
@@ -280,7 +249,6 @@ impl backend::Backend for Backend {
         }
     }
 
-    #[cfg(feature = "base")]
     fn move_rows(
         &self,
         batch: &mut Batch,
@@ -288,7 +256,7 @@ impl backend::Backend for Backend {
         from: &[CacheRows<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
-        rheon_layers_base::CopyRows::copy_rows(self, batch, width, from, out)
+        rheon_layers::base::CopyRows::copy_rows(self, batch, width, from, out)
     }
 }
 
@@ -305,7 +273,7 @@ pub struct Batch {
     kept: Kept,
 }
 
-#[cfg(all(test, feature = "base"))]
+#[cfg(test)]
 impl Batch {
     /// The allocations that each launch uses, and how, with how many checks come before it.
     fn launches(&self) -> Vec<(usize, Vec<(u64, access::Use)>)> {
@@ -326,7 +294,7 @@ impl Batch {
 }
 
 /// A buffer of values, for a test.
-#[cfg(all(test, feature = "base"))]
+#[cfg(test)]
 fn buffer<const N: usize>(backend: &Backend, dtype: DType, shape: [usize; N]) -> Buffer {
     backend::Backend::alloc(backend, &TensorDesc::new(dtype, shape)).unwrap()
 }
@@ -339,17 +307,12 @@ pub struct Buffer(Arc<Allocation>);
 /// A buffer of memory of its own, pinned for another device's driver: [`Pins`]' memory on Metal.
 #[derive(Clone, Debug)]
 pub struct Pinning {
-    #[cfg_attr(
-        not(feature = "moe"),
-        allow(dead_code, reason = "read whole by the placed combine")
-    )]
     buffer: Arc<Buffer>,
     pin: Pinned,
 }
 
 impl Pinning {
     /// The whole buffer, for work that reads it as another device left it.
-    #[cfg(feature = "moe")]
     fn whole(&self) -> &Buffer {
         &self.buffer
     }

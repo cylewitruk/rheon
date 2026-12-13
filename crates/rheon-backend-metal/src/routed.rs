@@ -7,10 +7,12 @@ use rheon_core::{
     RecordArithmetic, Records, Result, Routing, TensorDesc, WeightArithmetic,
     backend::Backend as _,
 };
-use rheon_layers_ffn::SwigluParams;
-use rheon_layers_moe::{
-    ExactMoeRouted, ExpertRows, MoeEarly, MoeExperts, MoeRouted, RouterParams, Sum, Swiglu,
-    check_early, check_list, check_rest, check_routed, swiglu_record,
+use rheon_layers::{
+    ffn::SwigluParams,
+    moe::{
+        ExactMoeRouted, ExpertRows, MoeEarly, MoeExperts, MoeRouted, RouterParams, Sum, Swiglu,
+        check_early, check_list, check_rest, check_routed, swiglu_record,
+    },
 };
 use rheon_quant_mlx::Affine;
 

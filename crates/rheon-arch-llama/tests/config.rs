@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use rheon_arch_llama::Config;
 use rheon_core::DType;
-use rheon_layers_attn::{Frequencies, Scaling};
+use rheon_layers::attn::{Frequencies, Scaling};
 use rheon_settings::{Read, Result, strictly};
 use serde_json::{Map, Value, json};
 

@@ -35,7 +35,7 @@ use rheon_core::{
     QuantFormat, Result,
     ir::{Effect, Passing, StateUse},
 };
-use rheon_layers_residual::{MixReads, ResidualKind};
+use rheon_layers::residual::{MixReads, ResidualKind};
 use serde::de::DeserializeOwned;
 
 /// The choices of a model.
@@ -73,7 +73,7 @@ pub trait Model: Send + Sync + 'static {
     }
 
     /// Which of its parts' mixes its residual reads once they are written back, as its residual's settings for `config` say
-    /// ([`Streams::mix_reads`](rheon_layers_residual::Streams::mix_reads)): a model is refused unless they agree. By default, none.
+    /// ([`Streams::mix_reads`](rheon_layers::residual::Streams::mix_reads)): a model is refused unless they agree. By default, none.
     fn mix_reads(config: &Self::Config) -> MixReads {
         let _ = config;
         MixReads::NONE

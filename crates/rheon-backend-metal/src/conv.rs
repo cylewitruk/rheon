@@ -1,8 +1,10 @@
 //! A short convolution of rows over their sequence, and the windows that steps keep.
 
 use rheon_core::{DType, Result};
-use rheon_layers_base::KeptTensor;
-use rheon_layers_ssm::{ShortConv, ShortConvParams, check_short_conv};
+use rheon_layers::{
+    base::KeptTensor,
+    ssm::{ShortConv, ShortConvParams, check_short_conv},
+};
 
 use crate::{
     Backend, Batch, Buffer,

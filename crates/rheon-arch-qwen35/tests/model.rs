@@ -56,11 +56,11 @@ fn model(source: &Source, layers: usize) -> Model {
 /// The model of `config`, stored in `format`, every expert loaded.
 fn model_of<Q: QuantFormat>(source: &Source, config: Config, format: &Q) -> Model<Q>
 where
-    Backend: rheon_layers_base::Embedding<Q>
-        + rheon_layers_base::BiasedLinear<Q>
-        + rheon_layers_ffn::FeedForward<Q>
-        + rheon_layers_ssm::GatedDelta<Q>
-        + rheon_layers_moe::MoeBlock<rheon_layers_moe::Swiglu, Q>,
+    Backend: rheon_layers::base::Embedding<Q>
+        + rheon_layers::base::BiasedLinear<Q>
+        + rheon_layers::ffn::FeedForward<Q>
+        + rheon_layers::ssm::GatedDelta<Q>
+        + rheon_layers::moe::MoeBlock<rheon_layers::moe::Swiglu, Q>,
 {
     let layers = config.layers.len();
     let catalog = Arc::new(catalog(&config, format, source).unwrap());

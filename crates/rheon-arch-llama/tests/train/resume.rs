@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, fs};
 
 use rheon_core::{Error, Result, TensorDesc, TensorFile};
-use rheon_layers_base::decode;
+use rheon_layers::base::decode;
 use rheon_train::{OWNER, Run, STATE, SavesState, TERMS};
 
 use super::*;

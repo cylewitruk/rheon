@@ -13,7 +13,7 @@ use rheon_core::{
     TensorSource, TensorView,
 };
 use rheon_experts::{OnDemand, SourceReader};
-use rheon_layers_moe::{
+use rheon_layers::moe::{
     Best, Binary, ByParts, Elementwise, ExpertSteps, Formula, Normalize, OfScores, OfScoresParams,
     Parted, PartedParams, PartedWeights, Pick, Raw, RoundedSoftmax, Routes, RunsExperts, Score,
     Softmax, SoftmaxOfPicks, SqrtSoftplus, Steps, Table, Unary, Values, Weigh, request,

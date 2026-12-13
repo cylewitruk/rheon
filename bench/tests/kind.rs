@@ -12,7 +12,7 @@ use rheon_bench::{
     report,
 };
 use rheon_core::{DType, Set, TensorDesc, TensorView};
-use rheon_layers_moe::{Own, Swiglu};
+use rheon_layers::moe::{Own, Swiglu};
 use rheon_quant_mlx::Affine;
 use rheon_weights_safetensors::{Safetensors, write};
 use serde_json::{Value, from_value, json};

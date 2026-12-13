@@ -25,10 +25,10 @@ use std::{
 
 use rheon::{
     Backend as _, Dense, Engine, ExpertKey, Result,
-    base::OnDevice,
     cpu::Backend,
     experts_store::{Resident, SourceReader, Stacked},
     family::{Family as _, Folder},
+    layers::base::OnDevice,
     quant_mlx::Affine,
     qwen4::{Config, FeedKind},
     ready::{
@@ -177,7 +177,7 @@ fn qwen4_by_hand(dir: &Path, tensors: &Checkpoint<Vec<u8>>) -> Vec<u8> {
         &format,
         &tensors,
         (catalog, store),
-        rheon::moe::Lists::new,
+        rheon::layers::moe::Lists::new,
         None::<&fn(&[String]) -> Result<rheon::experts_ssd::DiskRows>>,
     )
     .unwrap();

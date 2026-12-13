@@ -19,7 +19,9 @@ use rheon_core::{
     pass::{self, Pass, Takes},
     sequence::Cut,
 };
-use rheon_layers_base::{BestTokens, Choices, Choosing, ChoosingOn, OnHost, Outcome, Picker, load};
+use rheon_layers::base::{
+    BestTokens, Choices, Choosing, ChoosingOn, OnHost, Outcome, Picker, load,
+};
 pub use rheon_sample::Read;
 use rheon_sample::{
     Chooser, Limit, Logprobs, Penalties, Pick, Reading, TokenEngine, choose_counted, counts,

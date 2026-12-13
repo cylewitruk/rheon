@@ -13,7 +13,9 @@ use rheon_core::{
     lower::Arch,
 };
 use rheon_experts::{OnDemand, SourceReader};
-use rheon_layers_moe::{ByParts, MoeCombine as _, PickRows, RunsExperts, Sum, pick_order, request};
+use rheon_layers::moe::{
+    ByParts, MoeCombine as _, PickRows, RunsExperts, Sum, pick_order, request,
+};
 
 const HIDDEN: usize = 8;
 const INNER: usize = 3;

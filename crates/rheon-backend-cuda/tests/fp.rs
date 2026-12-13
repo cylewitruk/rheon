@@ -7,7 +7,7 @@ use rheon_core::{
     Backend, BlockEncoding, DType, Dense, DenseMatrix, Error, HostMatrix as _, Layout as _,
     ReadBack, Result, TensorDesc, TensorView, WeightArithmetic,
 };
-use rheon_layers_base::{BiasedLinear, Embedding, GroupedLinear, Linear};
+use rheon_layers::base::{BiasedLinear, Embedding, GroupedLinear, Linear};
 use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors};
 use rheon_testing::{
     device::{output, upload},
@@ -528,7 +528,6 @@ fn products_that_arent_computed_are_refused() {
 }
 
 /// Routed FP4 experts, from their records, gathered: near the CPU's, within two `bf16` steps, as SwiGLU's `exp` is the device's.
-#[cfg(feature = "moe")]
 mod experts {
     use std::sync::Arc;
 
@@ -537,8 +536,10 @@ mod experts {
         RecordLayout, RouteRow, Routing, TensorDesc, TensorView, WeightArithmetic,
     };
     use rheon_experts::{MemoryReader, OnDemand};
-    use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
-    use rheon_layers_moe::{MoeExperts, Swiglu, pick_order, request, swiglu_shapes};
+    use rheon_layers::{
+        ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
+        moe::{MoeExperts, Swiglu, pick_order, request, swiglu_shapes},
+    };
     use rheon_quant_fp::{BlockFloat, BlockLayout};
 
     use super::{Cpu, device, model_encodings, same};

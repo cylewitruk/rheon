@@ -5,9 +5,7 @@ use rheon_core::{
     WeightArithmetic::{self, Fused, Rounded, Stored},
     ir::StepShape,
 };
-use rheon_layers_attn::LatentArithmetic;
-use rheon_layers_ffn::SwigluWeights;
-use rheon_layers_ssm::DeltaArithmetic;
+use rheon_layers::{attn::LatentArithmetic, ffn::SwigluWeights, ssm::DeltaArithmetic};
 
 use crate::Config;
 

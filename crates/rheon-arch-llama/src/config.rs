@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, fmt, result};
 
 use rheon_core::{DType, Error, Result};
-use rheon_layers_attn::{Frequencies, Scaling};
+use rheon_layers::attn::{Frequencies, Scaling};
 use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, Visitor},

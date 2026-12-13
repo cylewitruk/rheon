@@ -17,13 +17,13 @@ use rheon_core::{
     Backend as _, BufferWriter as _, Completion as _, DType, Dense, DeviceBuffer as _, Error,
     Queue as _, Result, TensorDesc, WeightArithmetic,
 };
-use rheon_layers_attn::{
-    Attend, AttendParams, AttendPicked as _, CacheRows, Channels, Combine as _, Combining,
-    Frequencies, KeyedRows, Pairs, PickedSource, Rotate as _, RotateParams, Scaling, ScoreStep,
-    Sink, Softmax, Sources, Span, UNPICKED, Weighting, sources,
-};
-use rheon_layers_base::{
-    BiasedLinear, CopyRows as _, NormParams, RmsNorm as _, RmsNormOnce as _, Unary,
+use rheon_layers::{
+    attn::{
+        Attend, AttendParams, AttendPicked as _, CacheRows, Channels, Combine as _, Combining,
+        Frequencies, KeyedRows, Pairs, PickedSource, Rotate as _, RotateParams, Scaling, ScoreStep,
+        Sink, Softmax, Sources, Span, UNPICKED, Weighting, sources,
+    },
+    base::{BiasedLinear, CopyRows as _, NormParams, RmsNorm as _, RmsNormOnce as _, Unary},
 };
 
 /// A case of attention's steps.

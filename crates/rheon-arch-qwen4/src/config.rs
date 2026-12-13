@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 
 use rheon_core::{DType, Error, ExpertArithmetic, Experts, RecordArithmetic, Result};
 use rheon_decoder::experts_arithmetic;
-use rheon_layers_attn::{AttendParams, Frequencies, PooledIndex, Scaling};
-use rheon_layers_residual::GatedParams;
-use rheon_layers_ssm::{GatedDeltaParams, OutputGate};
+use rheon_layers::{
+    attn::{AttendParams, Frequencies, PooledIndex, Scaling},
+    residual::GatedParams,
+    ssm::{GatedDeltaParams, OutputGate},
+};
 use rheon_mixers::IndexedParams;
 use serde::{Deserialize, de::IgnoredAny};
 

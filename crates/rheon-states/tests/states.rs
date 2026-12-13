@@ -12,8 +12,10 @@ use rheon_core::{
     },
     lower::{Lower, LowerCx},
 };
-use rheon_layers_attn::{Attend, AttendParams, Combine as _, KeyedRows, Softmax, Sources, sources};
-use rheon_layers_base::{Add as _, CopyRows as _};
+use rheon_layers::{
+    attn::{Attend, AttendParams, Combine as _, KeyedRows, Softmax, Sources, sources},
+    base::{Add as _, CopyRows as _},
+};
 use rheon_states::{Access, Either, Held, Or, Place, RowTensor, Rows, RowsParams, State, States};
 
 const T: DType = DType::F32;

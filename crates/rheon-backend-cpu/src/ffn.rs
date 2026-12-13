@@ -3,10 +3,12 @@
 use rheon_core::{
     DType, QuantFormat, Result, TensorDesc, WeightArithmetic, backend::DeviceBuffer as _,
 };
-use rheon_layers_base::{Contribution, Keep, Linear, LinearBack, Term};
-use rheon_layers_ffn::{
-    ExactFeedForward, FeedForward, FeedForwardBack, SwigluActivation, SwigluBack, SwigluParams,
-    SwigluRounding, SwigluTerms, SwigluWeights, swiglu_with,
+use rheon_layers::{
+    base::{Contribution, Keep, Linear, LinearBack, Term},
+    ffn::{
+        ExactFeedForward, FeedForward, FeedForwardBack, SwigluActivation, SwigluBack, SwigluParams,
+        SwigluRounding, SwigluTerms, SwigluWeights, swiglu_with,
+    },
 };
 
 use crate::{

@@ -26,11 +26,11 @@ use rheon_queue::{
 
 use crate::{
     Backend, Batch, Buffer, Completion, Signal,
+    base::Check,
     device::{Device, Event, Stream, failed},
+    kernels::Launch,
     memory::{Allocation, Grant, Wanted},
 };
-#[cfg(feature = "base")]
-use crate::{base::Check, kernels::Launch};
 
 /// The batch's leases, pinned until it resolves.
 pub type Leases = Vec<Lease<Backend>>;
@@ -49,7 +49,6 @@ pub enum Command {
         len: usize,
     },
     /// A kernel launch.
-    #[cfg(feature = "base")]
     Launch(Launch),
     /// Holds the stream until the gate opens.
     #[cfg(test)]
@@ -67,7 +66,6 @@ impl Command {
     fn uses(&self) -> Vec<(&Arc<Allocation>, Use)> {
         match self {
             Self::Copy { from, to, .. } => vec![(from, Use::Read), (to, Use::Write)],
-            #[cfg(feature = "base")]
             Self::Launch(launch) => launch.uses().collect(),
             #[cfg(test)]
             Self::Hold(_) | Self::Fail | Self::Panic => Vec::new(),
@@ -76,13 +74,10 @@ impl Command {
 
     /// Whether it is for `device`: a launch's kernel was compiled there.
     fn is_for(&self, device: &Arc<Device>) -> bool {
-        match self {
-            #[cfg(feature = "base")]
-            Self::Launch(launch) => Arc::ptr_eq(&launch.device, device),
-            _ => {
-                let _ = device;
-                true
-            }
+        if let Self::Launch(launch) = self {
+            Arc::ptr_eq(&launch.device, device)
+        } else {
+            true
         }
     }
 
@@ -110,7 +105,6 @@ impl Command {
                 from.device().copied(*len);
                 Ok(())
             }
-            #[cfg(feature = "base")]
             Self::Launch(launch) => launch.encode(stream),
             #[cfg(test)]
             Self::Hold(gate) => gate.hold(stream),
@@ -123,11 +117,7 @@ impl Command {
 }
 
 /// A step of a batch.
-#[cfg(feature = "base")]
 pub type Step = worker::Step<Command, Check>;
-/// A step of a batch.
-#[cfg(not(feature = "base"))]
-pub type Step = worker::Step<Command>;
 
 impl Batch {
     /// Records a copy of `from` to `to`, which must have the same size.

@@ -7,7 +7,7 @@ use rheon_core::{
     DType, Error, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic,
     backend::Backend as _,
 };
-use rheon_layers_base::{Operation, Usage};
+use rheon_layers::base::{Operation, Usage};
 use rheon_quant_mlx::{AffineLayout, AffineParams, AffineTensors, palette};
 
 use crate::{
@@ -387,7 +387,7 @@ mod tests {
         Backend as _, DType, Error, QuantFormat as _, TensorDesc, TensorSource, TensorView,
         WeightArithmetic,
     };
-    use rheon_layers_base::{Embedding, Linear};
+    use rheon_layers::base::{Embedding, Linear};
     use rheon_quant_mlx::{Affine, AffineParams, palette::Palette};
 
     use crate::Backend;

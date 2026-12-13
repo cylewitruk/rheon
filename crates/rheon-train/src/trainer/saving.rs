@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rheon_core::{
     Backend, Error, ParamKey, ReadBack, Result, TensorFile, TensorView, capability::Trains,
 };
-use rheon_layers_base::{Adapted, SavesTerms, Version, adapted_of, name_adapted};
+use rheon_layers::base::{Adapted, SavesTerms, Version, adapted_of, name_adapted};
 
 use super::Trainer;
 use crate::{Run, SavesState};

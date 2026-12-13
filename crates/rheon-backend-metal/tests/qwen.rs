@@ -23,7 +23,7 @@ use rheon_core::{
 };
 use rheon_experts::{Resident, SourceReader, Stacked};
 use rheon_experts_ssd::{DiskRows, Reading};
-use rheon_layers_moe::{Lists, OnHost};
+use rheon_layers::moe::{Lists, OnHost};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, palette::Palette};
 use rheon_weights_safetensors::Safetensors;
 use std::collections::BTreeMap;
@@ -312,18 +312,18 @@ mod qwen35 {
 
     pub fn model<B>(backend: Arc<B>, config: Config, source: &Arc<Stacked<Source>>) -> Model<B>
     where
-        B: rheon_layers_ssm::GatedDelta<Dense>
-            + rheon_layers_attn::Attend<rheon_layers_attn::sources::All>
-            + rheon_layers_attn::Rotate
-            + rheon_layers_base::BiasedLinear<Dense>
-            + rheon_layers_base::CopyRows
-            + rheon_layers_base::Elementwise
-            + rheon_layers_base::RmsNormOnce
-            + rheon_layers_base::Embedding<Dense>
-            + rheon_layers_ffn::FeedForward<Dense>
-            + rheon_layers_moe::RouteSteps
-            + rheon_layers_moe::MoeBlock<rheon_layers_moe::Swiglu, Dense>
-            + rheon_layers_base::Add,
+        B: rheon_layers::ssm::GatedDelta<Dense>
+            + rheon_layers::attn::Attend<rheon_layers::attn::sources::All>
+            + rheon_layers::attn::Rotate
+            + rheon_layers::base::BiasedLinear<Dense>
+            + rheon_layers::base::CopyRows
+            + rheon_layers::base::Elementwise
+            + rheon_layers::base::RmsNormOnce
+            + rheon_layers::base::Embedding<Dense>
+            + rheon_layers::ffn::FeedForward<Dense>
+            + rheon_layers::moe::RouteSteps
+            + rheon_layers::moe::MoeBlock<rheon_layers::moe::Swiglu, Dense>
+            + rheon_layers::base::Add,
         Resident<B>: rheon_core::ExpertStore<B>,
     {
         let catalog = Arc::new(catalog(&config, &Dense, source).unwrap());
@@ -398,7 +398,7 @@ mod qwen4 {
     use rheon_arch_qwen4::{
         Config, Experts, Qwen4Ops, catalog, load, load_dense, load_routed, load_with_rows,
     };
-    use rheon_layers_moe::{OfScoresParams, PartedParams, PartedWeights, Routes, RunsRouted};
+    use rheon_layers::moe::{OfScoresParams, PartedParams, PartedWeights, Routes, RunsRouted};
 
     pub fn config(kind: &str) -> Config {
         serde_json::from_value(document("rheon-arch-qwen4", kind)).unwrap()
@@ -439,12 +439,12 @@ mod qwen4 {
     ) -> Qwen4<B, Dense, Resident<B>, D, R>
     where
         B: Qwen4Ops<Dense>
-            + rheon_layers_moe::RouteSteps
-            + rheon_layers_moe::MoeBlock<rheon_layers_moe::Swiglu, Dense>
-            + rheon_layers_base::Add
-            + rheon_layers_embed::NGramIds
-            + rheon_layers_embed::StreamGate
-            + rheon_layers_ssm::ShortConv,
+            + rheon_layers::moe::RouteSteps
+            + rheon_layers::moe::MoeBlock<rheon_layers::moe::Swiglu, Dense>
+            + rheon_layers::base::Add
+            + rheon_layers::embed::NGramIds
+            + rheon_layers::embed::StreamGate
+            + rheon_layers::ssm::ShortConv,
         Resident<B>: rheon_core::ExpertStore<B>,
         R: Routes<B, Params = PartedParams<OfScoresParams>, Weights = PartedWeights<B, Vec<f32>>>,
         D: RunsRouted<B, Experts<Dense>, R>,
@@ -456,12 +456,12 @@ mod qwen4 {
     pub fn moe<B>(backend: Arc<B>, config: &Config, source: &Source) -> Qwen4<B, Dense, Resident<B>>
     where
         B: Qwen4Ops<Dense>
-            + rheon_layers_moe::RouteSteps
-            + rheon_layers_moe::MoeBlock<rheon_layers_moe::Swiglu, Dense>
-            + rheon_layers_base::Add
-            + rheon_layers_embed::NGramIds
-            + rheon_layers_embed::StreamGate
-            + rheon_layers_ssm::ShortConv,
+            + rheon_layers::moe::RouteSteps
+            + rheon_layers::moe::MoeBlock<rheon_layers::moe::Swiglu, Dense>
+            + rheon_layers::base::Add
+            + rheon_layers::embed::NGramIds
+            + rheon_layers::embed::StreamGate
+            + rheon_layers::ssm::ShortConv,
         Resident<B>: rheon_core::ExpertStore<B>,
     {
         let (catalog, store) = store(&*backend, config, source);
@@ -480,12 +480,12 @@ mod qwen4 {
     ) -> WithRows<B, H>
     where
         B: Qwen4Ops<Dense>
-            + rheon_layers_moe::RouteSteps
-            + rheon_layers_moe::MoeBlock<rheon_layers_moe::Swiglu, Dense>
-            + rheon_layers_base::Add
-            + rheon_layers_embed::NGramIds
-            + rheon_layers_embed::StreamGate
-            + rheon_layers_ssm::ShortConv,
+            + rheon_layers::moe::RouteSteps
+            + rheon_layers::moe::MoeBlock<rheon_layers::moe::Swiglu, Dense>
+            + rheon_layers::base::Add
+            + rheon_layers::embed::NGramIds
+            + rheon_layers::embed::StreamGate
+            + rheon_layers::ssm::ShortConv,
         Resident<B>: rheon_core::ExpertStore<B>,
     {
         let held = store(&*backend, config, source);
@@ -506,12 +506,12 @@ mod qwen4 {
         B: Read
             + rheon_core::ReadBack
             + Qwen4Ops<Dense>
-            + rheon_layers_moe::RouteSteps
-            + rheon_layers_moe::MoeBlock<rheon_layers_moe::Swiglu, Dense>
-            + rheon_layers_base::Add
-            + rheon_layers_embed::NGramIds
-            + rheon_layers_embed::StreamGate
-            + rheon_layers_ssm::ShortConv,
+            + rheon_layers::moe::RouteSteps
+            + rheon_layers::moe::MoeBlock<rheon_layers::moe::Swiglu, Dense>
+            + rheon_layers::base::Add
+            + rheon_layers::embed::NGramIds
+            + rheon_layers::embed::StreamGate
+            + rheon_layers::ssm::ShortConv,
         Resident<B>: rheon_core::ExpertStore<B>,
     {
         let model = moe_with_rows(Arc::clone(backend), config, source, open);
@@ -973,10 +973,10 @@ fn steps_encoded_at_once_on_one_model_read_their_own_rows() {
 }
 
 /// The route of a Qwen4 with experts finished on the device.
-type Packed = rheon_layers_moe::Packed<
-    rheon_layers_moe::Softmax,
-    rheon_layers_moe::Best,
-    rheon_layers_moe::OfScores,
+type Packed = rheon_layers::moe::Packed<
+    rheon_layers::moe::Softmax,
+    rheon_layers::moe::Best,
+    rheon_layers::moe::OfScores,
 >;
 
 #[test]

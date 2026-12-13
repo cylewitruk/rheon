@@ -12,17 +12,19 @@ use rheon_decoder::{
     ScaledParams, ScaledWeights, Table, TableParams, TableWeights, Work,
 };
 use rheon_experts::Stacks;
-use rheon_layers_attn::{Attend, AttendParams, Rotate, sources::All};
-use rheon_layers_base::{
-    Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, Product, RmsNormOnce,
+use rheon_layers::{
+    attn::{Attend, AttendParams, Rotate, sources::All},
+    base::{
+        Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, Product, RmsNormOnce,
+    },
+    ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
+    moe::{
+        Best, MoeBlock, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted, PartedParams,
+        PartedWeights, RouteSteps, Swiglu,
+    },
+    residual::{NormRounding, Plain, PlainParams, PlainWeights},
+    ssm::{GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights},
 };
-use rheon_layers_ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights};
-use rheon_layers_moe::{
-    Best, MoeBlock, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted, PartedParams,
-    PartedWeights, RouteSteps, Swiglu,
-};
-use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
-use rheon_layers_ssm::{GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights};
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Either, GatedDelta, GatedDeltaLayer,
     GatedGrouped, GatedGroupedWeights, Grouped, GroupedWeights, Or, PartialRotary, RmsHeads,
@@ -37,13 +39,13 @@ pub struct Qwen35Model<Q>(PhantomData<fn() -> Q>);
 
 /// Attention over all rows: a gate on its output, norms of query and key heads, and heads that turn in part.
 pub type FullAttention =
-    Attention<GatedGrouped, All, rheon_layers_attn::Softmax, RmsHeads, PartialRotary>;
+    Attention<GatedGrouped, All, rheon_layers::attn::Softmax, RmsHeads, PartialRotary>;
 
 /// The routed experts of a layer, in format `Q`.
 pub type Experts<Q> = Set<Swiglu, Q, Own>;
 
 /// How rows are routed, as the authors' code does: a softmax of all logits and the best, whose weights are divided by their sum.
-pub type Route = Parted<rheon_layers_moe::Softmax, Best, OfScores>;
+pub type Route = Parted<rheon_layers::moe::Softmax, Best, OfScores>;
 
 /// A Qwen3.5 with experts on backend `B`, with weights in format `Q`, whose experts come from store `S` and run on the device by `D`.
 pub type Qwen35<B, Q, S, D = OnHost> =
@@ -234,7 +236,7 @@ pub fn load<B, Q, S>(
     store: S,
 ) -> Result<Qwen35<B, Q, S>>
 where
-    B: rheon_layers_ssm::GatedDelta<Q>
+    B: rheon_layers::ssm::GatedDelta<Q>
         + Attend<All>
         + Rotate
         + BiasedLinear<Q>
@@ -480,7 +482,7 @@ pub fn router_values<Q: QuantFormat>(
     name: &str,
 ) -> Result<Vec<f32>> {
     let matrix = format.matrix(source, name)?;
-    rheon_layers_base::load::check_matrix(name, matrix.shape(), shape)?;
+    rheon_layers::base::load::check_matrix(name, matrix.shape(), shape)?;
     let values = matrix.values()?.into_iter();
     Ok(values.map(|w| dtype.round(w)).collect())
 }

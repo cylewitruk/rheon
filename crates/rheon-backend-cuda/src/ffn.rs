@@ -6,9 +6,12 @@ use rheon_core::{
     QuantFormat, Result, WeightArithmetic,
     backend::{Backend as _, Batch as _, DeviceBuffer as _},
 };
-use rheon_layers_base::Linear;
-use rheon_layers_ffn::{
-    ExactFeedForward, FeedForward, SwigluActivation, SwigluParams, SwigluRounding, SwigluWeights,
+use rheon_layers::{
+    base::Linear,
+    ffn::{
+        ExactFeedForward, FeedForward, SwigluActivation, SwigluParams, SwigluRounding,
+        SwigluWeights,
+    },
 };
 
 use crate::{

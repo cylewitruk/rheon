@@ -8,14 +8,12 @@ repository.workspace = true
 
 [dependencies]
 rheon-core.workspace = true
-rheon-layers-attn.workspace = true
-rheon-layers-base.workspace = true
-rheon-layers-ssm.workspace = true
+rheon-layers.workspace = true
 rheon-states.workspace = true
 
 
 [dev-dependencies]
-rheon-backend-cpu = { workspace = true, features = ["attn"] }
+rheon-backend-cpu.workspace = true
 rheon-testing.workspace = true
 rheon-weights-safetensors.workspace = true
 

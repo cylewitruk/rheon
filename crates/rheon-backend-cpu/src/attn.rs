@@ -3,12 +3,14 @@
 use std::ops::Range;
 
 use rheon_core::{Profile, QuantFormat, Result};
-use rheon_layers_attn::{
-    BlockOrder, CacheRows, Chunk, ExactLatentAttention, LatentArithmetic, LatentAttention,
-    LatentParams, LatentState, LatentWeights, PoolParams, PooledIndex, Rounding, SumFrom,
-    best_blocks, check_latent, check_rounding,
+use rheon_layers::{
+    attn::{
+        BlockOrder, CacheRows, Chunk, ExactLatentAttention, LatentArithmetic, LatentAttention,
+        LatentParams, LatentState, LatentWeights, PoolParams, PooledIndex, Rounding, SumFrom,
+        best_blocks, check_latent, check_rounding,
+    },
+    base::Linear,
 };
-use rheon_layers_base::Linear;
 
 use crate::{
     Backend, Batch, Buffer, Command, attend,

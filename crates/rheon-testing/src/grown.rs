@@ -1,14 +1,14 @@
-//! A term made outside `rheon-layers-base` that reads its product's base output, for tests of every crate that takes terms.
+//! A term made outside `rheon_layers::base` that reads its product's base output, for tests of every crate that takes terms.
 
 use std::collections::BTreeMap;
 
 use rheon_core::{CacheRows, DType, Error, ReadBack, Result, TensorDesc, TensorView};
-use rheon_layers_base::{
+use rheon_layers::base::{
     Binary, CopyRows, Elementwise, ExactTerm, ExactTermBack, LinearGrad, Running, Term, TermAsked,
     TermBack, TermFile, TermGrads, TermRows, TermUse, Unary, Written, check_base,
 };
 
-/// A term made outside `rheon-layers-base` that reads its product's base output: `t = c · base`, of `c` its record, added as
+/// A term made outside `rheon_layers::base` that reads its product's base output: `t = c · base`, of `c` its record, added as
 /// `T(base + T(c · base))`. A value at a time, so each row alone.
 pub struct Grown;
 

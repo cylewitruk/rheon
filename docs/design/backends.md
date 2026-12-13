@@ -1,9 +1,9 @@
 # Backends
 
-A backend implements `rheon-core`'s backend traits ([`backend.rs`](../../crates/rheon-core/src/backend.rs)) and, behind one cargo
-feature per crate, the op-family traits of the `layers-*` crates. There are three: `backend-cpu` (the reference), `backend-metal`
-and `backend-cuda`. The two GPU backends share everything but encoding through `rheon-queue`. Dispatch is static: no `dyn` in a
-backend's traits, and a model that needs an op a backend lacks doesn't compile.
+A backend implements `rheon-core`'s backend traits ([`backend.rs`](../../crates/rheon-core/src/backend.rs)) and the op-family
+traits of `rheon-layers`; a weight format is behind a cargo feature (`quant-mlx`, `quant-fp`). There are three: `backend-cpu` (the
+reference), `backend-metal` and `backend-cuda`. The two GPU backends share everything but encoding through `rheon-queue`. Dispatch
+is static: no `dyn` in a backend's traits, and a model that needs an op a backend lacks doesn't compile.
 
 ## What every backend provides
 

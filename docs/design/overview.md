@@ -57,7 +57,7 @@
 2. **Op families are opt-in traits, checked at compile time.** If a backend lacks an op a model needs, the build fails.
    Composite families have defaults built from primitive ones (`MoeBlock` = `MoeExperts` then `MoeCombine`), so a new
    backend works on day one and gets fast by overriding blocks with fused kernels. Primitive methods are required, so a
-   backend can't claim a family it doesn't implement. Families live in `layers-*` crates, not in core
+   backend can't claim a family it doesn't implement. Families live in `rheon-layers`, not in core
    ([Crates](crates.md)).
 3. **Parallelism and offloading are plan passes, not model code.** Expert parallelism rewrites a MoE stage into local
    experts and an exchange with the owning peers, then a combine that restores pick order ([Numbers](numbers.md)).

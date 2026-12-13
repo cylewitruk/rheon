@@ -1,11 +1,13 @@
 //! The model's configuration, as in a checkpoint's `config.json`.
 
 use rheon_core::{CombineOrder, DType, Error, Profile, Result};
-use rheon_layers_attn::{LatentParams, PooledIndex};
-use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
-use rheon_layers_moe::{Normalize, RouterParams};
-use rheon_layers_residual::{HyperArithmetic, HyperParams};
-use rheon_layers_ssm::DeltaParams;
+use rheon_layers::{
+    attn::{LatentParams, PooledIndex},
+    ffn::{SwigluArithmetic, SwigluParams},
+    moe::{Normalize, RouterParams},
+    residual::{HyperArithmetic, HyperParams},
+    ssm::DeltaParams,
+};
 use serde::{Deserialize, Deserializer};
 
 use crate::ProductLimits;

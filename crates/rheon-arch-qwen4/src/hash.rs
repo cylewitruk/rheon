@@ -1,7 +1,7 @@
 //! The hash of n-gram embeddings, as the authors derive it from the settings.
 
 use rheon_core::{Error, Result};
-use rheon_layers_embed::NGramHash;
+use rheon_layers::embed::NGramHash;
 
 use crate::config::NGramSettings;
 

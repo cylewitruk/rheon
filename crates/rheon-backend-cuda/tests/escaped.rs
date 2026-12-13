@@ -9,9 +9,11 @@ use rheon_core::{
     TensorSource, TensorView, escape, named,
 };
 use rheon_experts::{OnDemand, SourceReader};
-use rheon_layers_base::{BiasedLinear, Embedding, Linear};
-use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
-use rheon_layers_moe::{MoeBlock, Own, Swiglu, request};
+use rheon_layers::{
+    base::{BiasedLinear, Embedding, Linear},
+    ffn::{SwigluArithmetic, SwigluParams},
+    moe::{MoeBlock, Own, Swiglu, request},
+};
 use rheon_testing::{
     device::upload,
     values::{bytes, pattern},
@@ -205,7 +207,7 @@ fn block<B: Families>(
 /// one escaped, none, or the odd experts' alone.
 fn experts(params: &SwigluParams) -> (Source, [Vec<[String; 3]>; 3]) {
     let mut source = Source::default();
-    let shapes = rheon_layers_moe::swiglu_shapes(params);
+    let shapes = rheon_layers::moe::swiglu_shapes(params);
     for expert in 0..4_u32 {
         for (part, shape) in ["gate", "up", "down"].into_iter().zip(shapes) {
             let values = escaping(

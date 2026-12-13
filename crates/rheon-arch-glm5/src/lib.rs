@@ -20,5 +20,5 @@ pub use model::{
     Glm5, Glm5Terms, GlmExperts, GlmRoute, HostRouter, Parts, Preset, catalog, expert_names,
     routers,
 };
-pub use rheon_layers_moe::{RouteBoundary, RoutedBlock};
+pub use rheon_layers::moe::{RouteBoundary, RoutedBlock};
 pub use state::{Decided, LatentView, LayerView, State, StateCheckpoint, WaitingView};

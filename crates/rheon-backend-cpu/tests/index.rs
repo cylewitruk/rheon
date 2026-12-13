@@ -7,11 +7,13 @@ use std::assert_matches;
 
 use rheon_backend_cpu::Buffer;
 use rheon_core::{Completion as _, DType, Error, TensorDesc};
-use rheon_layers_attn::{
-    CacheRows, Channels, ExpandBlocks as _, Pairs, PoolKeys as _, PooledIndex, RectifiedParams,
-    RectifiedScores as _, Rotate as _, RotateParams, ScoredRows, Span, UNPICKED,
+use rheon_layers::{
+    attn::{
+        CacheRows, Channels, ExpandBlocks as _, Pairs, PoolKeys as _, PooledIndex, RectifiedParams,
+        RectifiedScores as _, Rotate as _, RotateParams, ScoredRows, Span, UNPICKED,
+    },
+    base::{NormParams, RmsNormOnce as _},
 };
-use rheon_layers_base::{NormParams, RmsNormOnce as _};
 use rheon_mixers::{IndexedRows, pick_places};
 
 const ROWS: usize = 27;

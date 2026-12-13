@@ -26,8 +26,10 @@ use rheon_core::{
     lower::{Arch, Lower, LowerCx},
 };
 use rheon_experts::{Keep, OnDemand, Reader, SourceReader};
-use rheon_layers_base::{BestTokens, CopyRows, DecideTokens, Linear, Picker, load};
-use rheon_layers_moe::{Fused, MoeRouter, OnHost, RunsRouted};
+use rheon_layers::{
+    base::{BestTokens, CopyRows, DecideTokens, Linear, Picker, load},
+    moe::{Fused, MoeRouter, OnHost, RunsRouted},
+};
 use rheon_quant_mlx::{Affine, AffineParams};
 use rheon_weights_safetensors::write;
 

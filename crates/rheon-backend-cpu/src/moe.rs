@@ -8,12 +8,14 @@ use rheon_core::{
     backend::{Backend as _, Batch as _, DeviceBuffer as _},
     rank,
 };
-use rheon_layers_ffn::{PickWeight, SwigluParams, SwigluWeights};
-use rheon_layers_moe::{
-    ExactMoe, ExactMoeRouted, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced,
-    MoeEarly, MoeExperts, MoeRouted, MoeRouter, PickRows, RouterParams, RouterWeights, Sum, Swiglu,
-    check_early, check_experts, check_landed, check_list, check_rest, check_routed, check_router,
-    swiglu_record,
+use rheon_layers::{
+    ffn::{PickWeight, SwigluParams, SwigluWeights},
+    moe::{
+        ExactMoe, ExactMoeRouted, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced,
+        MoeEarly, MoeExperts, MoeRouted, MoeRouter, PickRows, RouterParams, RouterWeights, Sum,
+        Swiglu, check_early, check_experts, check_landed, check_list, check_rest, check_routed,
+        check_router, swiglu_record,
+    },
 };
 
 use crate::{

@@ -5,9 +5,11 @@ mod common;
 use common::{buffer, empty, read, run};
 use rheon_backend_cpu::{Backend, Batch, Buffer};
 use rheon_core::{DType, TensorDesc};
-use rheon_layers_base::{KeptTensor, NormParams, RmsNormOnce as _};
-use rheon_layers_embed::{GateParams, NGramHash, NGramIds as _, StreamGate as _};
-use rheon_layers_ssm::{ShortConv as _, ShortConvParams};
+use rheon_layers::{
+    base::{KeptTensor, NormParams, RmsNormOnce as _},
+    embed::{GateParams, NGramHash, NGramIds as _, StreamGate as _},
+    ssm::{ShortConv as _, ShortConvParams},
+};
 
 #[test]
 fn a_key_that_meets_no_stream_gates_by_half() {

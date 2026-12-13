@@ -3,10 +3,12 @@
 use std::array;
 
 use rheon_core::{Profile, QuantFormat, Result};
-use rheon_layers_base::Linear;
-use rheon_layers_ssm::{
-    DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
-    check_delta,
+use rheon_layers::{
+    base::Linear,
+    ssm::{
+        DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights,
+        ExactDeltaAttention, check_delta,
+    },
 };
 
 use crate::{

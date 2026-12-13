@@ -5,10 +5,13 @@ use std::assert_matches;
 use rheon_core::{
     Backend, CacheRows, Completion as _, DType, Error, Queue as _, ReadBack, TensorDesc, TensorView,
 };
-use rheon_layers_attn::{
-    AttendParams, AttendPicked, Combining, KeyedRows, PickedSource, ScoreStep, UNPICKED, Weighting,
+use rheon_layers::{
+    attn::{
+        AttendParams, AttendPicked, Combining, KeyedRows, PickedSource, ScoreStep, UNPICKED,
+        Weighting,
+    },
+    base::CopyRows,
 };
-use rheon_layers_base::CopyRows;
 use rheon_testing::values::{bytes, function_limit, pattern, within_steps as same};
 
 type Cpu = rheon_backend_cpu::Backend;

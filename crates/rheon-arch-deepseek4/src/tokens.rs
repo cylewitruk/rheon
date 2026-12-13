@@ -1,7 +1,7 @@
 //! What the n-grams hash: the compressed map of token ids, and each n-gram layer's hash of them.
 
 use rheon_core::{Error, Result};
-use rheon_layers_embed::NGramHash;
+use rheon_layers::embed::NGramHash;
 use rheon_tokens::{Normal, Normalizer, Tokens};
 
 use crate::numpy;

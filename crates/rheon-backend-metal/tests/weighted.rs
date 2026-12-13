@@ -12,10 +12,13 @@ use rheon_core::{
     Backend as BackendTrait, CacheRows, Completion as _, DType, Dense, Profile, Queue as _,
     TensorDesc, TensorView,
 };
-use rheon_layers_attn::{
-    IndexScores as _, MaskBlocks as _, PickBest as _, PickParams, ScoreParams, ScoredRows, UNPICKED,
+use rheon_layers::{
+    attn::{
+        IndexScores as _, MaskBlocks as _, PickBest as _, PickParams, ScoreParams, ScoredRows,
+        UNPICKED,
+    },
+    base::{RowBlockMax as _, load},
 };
-use rheon_layers_base::{RowBlockMax as _, load};
 use rheon_states::Place;
 use rheon_testing::device::shaped as upload;
 

@@ -3,7 +3,7 @@
 
 use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix};
 use rheon_core::{Backend as _, DType, Result, TensorDesc};
-use rheon_layers_base::LowRankRecord;
+use rheon_layers::base::LowRankRecord;
 use rheon_testing::{device, fixtures, values};
 pub use rheon_testing::{
     device::term_usage,

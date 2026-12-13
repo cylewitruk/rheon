@@ -10,8 +10,10 @@ use rheon_core::{
     lower::{Arch, Lower},
 };
 use rheon_experts::{OnDemand, Recording, SourceReader};
-use rheon_layers_base::{ExactTerm, Linear, NoTerm, Picker, load};
-use rheon_layers_moe::{MoeRouter, OnHost};
+use rheon_layers::{
+    base::{ExactTerm, Linear, NoTerm, Picker, load},
+    moe::{MoeRouter, OnHost},
+};
 
 use super::{EXPERTS, document, weights};
 

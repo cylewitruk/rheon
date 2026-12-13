@@ -6,7 +6,7 @@ use rheon_core::{
     Backend, Batch as _, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result,
     TensorDesc, WeightArithmetic,
 };
-use rheon_layers_base::{
+use rheon_layers::base::{
     AddGradient, Contribution, CopyRows, Embedding, ExactLinear, ExactLinearBack, ExactTerm,
     ExactTermBack, Linear, LinearBack, LinearGrad, NoTerm, ProductGrads, Term, TermAsked, TermBack,
     TermRows, TermSlot, TermUse, TokenStats, TokenStatsBack, product_again_with, product_back_with,
@@ -728,7 +728,7 @@ pub struct AtOnce;
 /// # use rheon_backend_cpu::Backend;
 /// # use rheon_core::{Backend as _, Dense, Result};
 /// # use rheon_decoder::{AtOnce, EndsStats, Table, Whole};
-/// # use rheon_layers_base::{Term, TermUse};
+/// # use rheon_layers::base::{Term, TermUse};
 /// struct Wide;
 ///
 /// impl Term<Backend> for Wide {
@@ -747,7 +747,7 @@ pub struct AtOnce;
 /// # use rheon_backend_cpu::Backend;
 /// # use rheon_core::{Backend as _, Dense, Result};
 /// # use rheon_decoder::{Blocks, EndsStats, Table, Whole};
-/// # use rheon_layers_base::{Term, TermUse};
+/// # use rheon_layers::base::{Term, TermUse};
 /// # struct Wide;
 /// # impl Term<Backend> for Wide {
 /// #   type Record = ();
@@ -767,7 +767,7 @@ pub struct AtOnce;
 /// # use rheon_backend_cpu::Backend;
 /// # use rheon_core::{Backend as _, Dense, Result};
 /// # use rheon_decoder::{AtOnce, Blocks, EndsBack, Table, Whole};
-/// # use rheon_layers_base::{ExactTerm, Term, TermAsked, TermBack, TermGrads, TermRows, TermUse};
+/// # use rheon_layers::base::{ExactTerm, Term, TermAsked, TermBack, TermGrads, TermRows, TermUse};
 /// # type Batch = <Backend as rheon_core::Backend>::Batch;
 /// # type Buffer = <Backend as rheon_core::Backend>::Buffer;
 /// struct Forward;
@@ -805,7 +805,7 @@ pub struct AtOnce;
 /// # use rheon_backend_cpu::Backend;
 /// # use rheon_core::{Backend as _, Dense, Result};
 /// # use rheon_decoder::{AtOnce, Blocks, EndsBack, Table, Whole};
-/// # use rheon_layers_base::{ExactTerm, Term, TermAsked, TermBack, TermGrads, TermRows, TermUse};
+/// # use rheon_layers::base::{ExactTerm, Term, TermAsked, TermBack, TermGrads, TermRows, TermUse};
 /// # type Batch = <Backend as rheon_core::Backend>::Batch;
 /// # type Buffer = <Backend as rheon_core::Backend>::Buffer;
 /// struct Forward;

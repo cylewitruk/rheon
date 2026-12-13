@@ -12,8 +12,10 @@ use rheon_core::{
     TensorSource, TensorView,
 };
 use rheon_decoder::{Tables, TokenPart};
-use rheon_layers_base::{Loader, NoTerm};
-use rheon_layers_embed::{KeyedGate as _, KeyedParams};
+use rheon_layers::{
+    base::{Loader, NoTerm},
+    embed::{KeyedGate as _, KeyedParams},
+};
 use rheon_quant_fp::{BlockFloat, ScaledRows};
 use rheon_states::{Access, Held, Place, Recurrent, State as _};
 use rheon_testing::host::HostRows;
@@ -146,7 +148,7 @@ fn tables_take_the_primes_from_the_base_on() {
 }
 
 /// The hash of n-gram layer `layer`, the `at`th, of the fixture's settings.
-fn hash_of(layer: u16, at: usize, count: u32, fill: u32) -> rheon_layers_embed::NGramHash {
+fn hash_of(layer: u16, at: usize, count: u32, fill: u32) -> rheon_layers::embed::NGramHash {
     let settings = HashSettings {
         n: 3,
         heads: 2,

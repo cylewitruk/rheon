@@ -3,7 +3,7 @@
 use rheon_core::{
     Backend, Completion as _, DType, Queue as _, ReadBack, TensorDesc, TensorView, WeightArithmetic,
 };
-use rheon_layers_base::{BiasedLinear, Embedding, GroupedLinear, Linear};
+use rheon_layers::base::{BiasedLinear, Embedding, GroupedLinear, Linear};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
 use rheon_testing::{
     device::{output, upload},

@@ -6,7 +6,7 @@ use std::assert_matches;
 
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{BlockEncoding, DType, Error, Minifloat, ScaleRule, TensorDesc};
-use rheon_layers_base::RoundBlocks;
+use rheon_layers::base::RoundBlocks;
 use rheon_testing::{
     device::{output, shaped as upload},
     values::{around as values, same},

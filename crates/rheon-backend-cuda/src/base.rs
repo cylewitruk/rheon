@@ -3,14 +3,12 @@
 use std::sync::Arc;
 
 use half::bf16;
-#[cfg(any(feature = "attn", feature = "ssm"))]
-use rheon_core::Profile;
 use rheon_core::{
-    CacheRows, DType, Dense, Error, HostMatrix as _, QuantFormat, Result, TensorDesc,
+    CacheRows, DType, Dense, Error, HostMatrix as _, Profile, QuantFormat, Result, TensorDesc,
     WeightArithmetic,
     backend::{Backend as _, Batch as _, DeviceBuffer as _},
 };
-use rheon_layers_base::{
+use rheon_layers::base::{
     Add, AddTerm, BestTokens, BiasedLinear, Binary, CopyRows, DecideTokens, Elementwise, Embedding,
     ExactLinear, GroupedLinear, Linear, LowRankProduct, NormParams, Operation, RmsNorm,
     RmsNormOnce, Unary, Usage,
@@ -109,7 +107,6 @@ pub fn record(batch: &mut Batch, launch: Launch) {
     batch.steps.push(Step::Run(Command::Launch(launch)));
 }
 
-#[cfg(any(feature = "attn", feature = "ssm"))]
 /// Fails unless `profile` is Native: `what` replays another engine's rounding, which this backend doesn't.
 pub fn native(profile: Profile, what: &'static str) -> Result<()> {
     match profile {
@@ -478,7 +475,6 @@ impl CopyRows for Backend {
 #[derive(Debug)]
 pub enum Check {
     Tokens(Tokens),
-    #[cfg(feature = "attn")]
     Picked(crate::attn::Picked),
 }
 
@@ -486,7 +482,6 @@ impl HostCheck for Check {
     fn run(&self) -> Result<()> {
         match self {
             Self::Tokens(tokens) => tokens.run(),
-            #[cfg(feature = "attn")]
             Self::Picked(picked) => picked.run(),
         }
     }
@@ -859,7 +854,6 @@ pub fn kernel(backend: &Backend, name: &'static str) -> Result<cudarc::driver::C
     backend.kernels.function(&backend.device, name)
 }
 
-#[cfg(any(feature = "attn", feature = "ssm"))]
 /// Records `T(x · matrixᵀ)` for every row of `x` into a new buffer of `rows × matrix.rows()`.
 pub fn project(
     backend: &Backend,

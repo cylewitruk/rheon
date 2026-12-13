@@ -7,7 +7,7 @@ use std::{assert_matches, path::Path};
 use common::{bits, buffer, empty, read, run};
 use rheon_backend_cpu::Buffer;
 use rheon_core::{DType, Error, TensorSource as _, ir::Mix};
-use rheon_layers_residual::{GatedParams, GatedStreams, GatedWeights, Residual, Streams as _};
+use rheon_layers::residual::{GatedParams, GatedStreams, GatedWeights, Residual, Streams as _};
 use rheon_weights_safetensors::Safetensors;
 
 const T: DType = DType::BF16;

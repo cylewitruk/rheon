@@ -4,7 +4,7 @@ use rheon_core::{
     Activations, DType, Error, PickId, QuantFormat, Records, Result, TensorDesc, WeightArithmetic,
     backend::DeviceBuffer as _,
 };
-use rheon_layers_moe::{
+use rheon_layers::moe::{
     Best, ExpertRows, ExpertSteps, OfScores, OfScoresParams, PackedRoutes, PartedParams,
     RouteSteps, Softmax, check_experts, check_packed, packed_router, parted_rows,
 };

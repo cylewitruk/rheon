@@ -15,7 +15,7 @@ use crate::{Error, Lease, Result, TensorDesc, TensorView};
 
 /// A compute backend, used as a generic parameter. There is no `dyn Backend`.
 ///
-/// Op families are separate traits with `Backend` as a supertrait, in the `rheon-layers-*` crates, so a model
+/// Op families are separate traits with `Backend` as a supertrait, in `rheon-layers`, so a model
 /// that needs an op the backend lacks fails to compile.
 pub trait Backend: Send + Sync + Sized + 'static {
     /// Handle to device memory. Contents are read and written when batches run, not when they are encoded.

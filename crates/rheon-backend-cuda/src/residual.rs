@@ -7,11 +7,13 @@ use rheon_core::{
     backend::{Backend as _, Batch as _},
     ir::Mix,
 };
-use rheon_layers_base::{Add as _, NormParams};
-use rheon_layers_residual::{
-    ExactResidual, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom, NormRounding,
-    Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams, WriteBack, check_enter,
-    check_exit, check_merge, check_start, previous_pre,
+use rheon_layers::{
+    base::{Add as _, NormParams},
+    residual::{
+        ExactResidual, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom, NormRounding,
+        Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams, WriteBack, check_enter,
+        check_exit, check_merge, check_start, previous_pre,
+    },
 };
 
 use crate::{

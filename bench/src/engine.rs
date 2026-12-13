@@ -22,9 +22,9 @@ use rheon_core::{
     WeightArithmetic,
 };
 use rheon_experts::{OnDemand, Reader, SourceReader};
-use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
-use rheon_layers_moe::{
-    MoeCombine, MoeRouter, Normalize, RouterParams, RunsExperts, Swiglu, request,
+use rheon_layers::{
+    ffn::{SwigluArithmetic, SwigluParams},
+    moe::{MoeCombine, MoeRouter, Normalize, RouterParams, RunsExperts, Swiglu, request},
 };
 use rheon_quant_mlx::{Affine, AffineParams};
 use rheon_weights_safetensors::{Safetensors, write};
@@ -429,7 +429,7 @@ mod tests {
 
     #[test]
     fn a_load_while_timing_is_an_error() {
-        type Kernels = rheon_core::Set<Swiglu, Affine, rheon_layers_moe::Own>;
+        type Kernels = rheon_core::Set<Swiglu, Affine, rheon_layers::moe::Own>;
         let folder = tempfile::tempdir().unwrap();
         let with = json!({
             "sizes": { "hidden": 32, "inner": 32, "experts": 3, "top": 2, "rows": 1 },

@@ -10,17 +10,18 @@ use rheon_core::{
     Backend as _, Completion as _, DType, Dense, Error, Queue as _, Result, WeightArithmetic,
     ir::Mix,
 };
-use rheon_layers_base::{
-    AddGradient as _, Binary, Contribution, Elementwise as _, ElementwiseBack as _, GradOrder,
-    Linear, LinearBack, LinearGrad, NormParams, RmsNorm as _, RmsNormBack as _, RmsNormOnce as _,
-    RmsNormOnceBack as _, Running, TokenStats as _, TokenStatsBack as _, Unary,
-};
-use rheon_layers_ffn::{
-    FeedForward, FeedForwardBack, SwigluActivation as _, SwigluArithmetic, SwigluBack as _,
-    SwigluParams, SwigluWeights,
-};
-use rheon_layers_residual::{
-    NormRounding, Plain, PlainParams, PlainWeights, Residual, ResidualBack as _,
+use rheon_layers::{
+    base::{
+        AddGradient as _, Binary, Contribution, Elementwise as _, ElementwiseBack as _, GradOrder,
+        Linear, LinearBack, LinearGrad, NormParams, RmsNorm as _, RmsNormBack as _,
+        RmsNormOnce as _, RmsNormOnceBack as _, Running, TokenStats as _, TokenStatsBack as _,
+        Unary,
+    },
+    ffn::{
+        FeedForward, FeedForwardBack, SwigluActivation as _, SwigluArithmetic, SwigluBack as _,
+        SwigluParams, SwigluWeights,
+    },
+    residual::{NormRounding, Plain, PlainParams, PlainWeights, Residual, ResidualBack as _},
 };
 
 const F32: DType = DType::F32;

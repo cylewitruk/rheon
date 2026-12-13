@@ -23,9 +23,9 @@ use rheon_core::{
     quant,
 };
 use rheon_experts::{MemoryReader, OnDemand, SourceReader};
-use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
-use rheon_layers_moe::{
-    ExactExperts, MoeExperts, Own, RunsExperts, Swiglu, pick_order, request, swiglu_shapes,
+use rheon_layers::{
+    ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
+    moe::{ExactExperts, MoeExperts, Own, RunsExperts, Swiglu, pick_order, request, swiglu_shapes},
 };
 use rheon_parallel_expert::{ExpertParallel, Placement, pack, unpack};
 use rheon_transport::inproc::{self, Requester};
@@ -729,7 +729,7 @@ mod unquantized {
 
     use half::f16;
     use rheon_core::{Activations, QuantFormat, Records};
-    use rheon_layers_moe::{Binary, ByParts, ExpertSteps, Formula, Steps, Unary, Values};
+    use rheon_layers::moe::{Binary, ByParts, ExpertSteps, Formula, Steps, Unary, Values};
 
     use super::*;
 

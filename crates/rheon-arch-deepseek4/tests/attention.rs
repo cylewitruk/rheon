@@ -9,7 +9,7 @@ use common::{RATIOS, bf16s, fixture, fixtures, layers, steps_apart};
 use rheon_arch_deepseek4::Config;
 use rheon_backend_cpu::Backend;
 use rheon_core::TensorSource as _;
-use rheon_layers_attn::Weighting;
+use rheon_layers::attn::Weighting;
 
 fn config() -> Config {
     serde_json::from_str(&fs::read_to_string(fixtures().join("model.json")).unwrap()).unwrap()

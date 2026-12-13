@@ -17,15 +17,17 @@ use rheon_core::{
     encode_record,
 };
 use rheon_experts::{MemoryReader, OnDemand, Resident};
-use rheon_layers_base::Linear;
-use rheon_layers_ffn::{
-    FeedForward, PickWeight, SwigluActivation as _, SwigluArithmetic, SwigluParams, SwigluRounding,
-    SwigluWeights,
-};
-use rheon_layers_moe::{
-    ExpertRows, MoeBlock, MoeCombine as _, MoeCombinePlaced as _, MoeEarly, MoeExperts, MoeRouted,
-    MoeRouter as _, Normalize, PickRows, RouterParams, RouterWeights, Sum, Swiglu, pick_order,
-    request, swiglu_shapes,
+use rheon_layers::{
+    base::Linear,
+    ffn::{
+        FeedForward, PickWeight, SwigluActivation as _, SwigluArithmetic, SwigluParams,
+        SwigluRounding, SwigluWeights,
+    },
+    moe::{
+        ExpertRows, MoeBlock, MoeCombine as _, MoeCombinePlaced as _, MoeEarly, MoeExperts,
+        MoeRouted, MoeRouter as _, Normalize, PickRows, RouterParams, RouterWeights, Sum, Swiglu,
+        pick_order, request, swiglu_shapes,
+    },
 };
 use rheon_quant_mlx::{
     Affine, AffineEncoding, AffineLayout, AffineParams, AffineTensors, AffineWeight,

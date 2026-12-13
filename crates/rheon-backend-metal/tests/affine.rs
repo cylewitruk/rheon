@@ -10,7 +10,7 @@ use rheon_core::{
     TensorView,
     WeightArithmetic::{self, Fused, Rounded, Stored},
 };
-use rheon_layers_base::Linear;
+use rheon_layers::base::Linear;
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
 use rheon_weights_safetensors::Safetensors;
 

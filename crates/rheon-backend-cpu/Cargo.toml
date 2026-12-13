@@ -7,29 +7,16 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-attn = ["base", "dep:rheon-layers-attn"]
-base = ["dep:rheon-layers-base", "dep:rheon-sample"]
-embed = ["base", "dep:rheon-layers-embed"]
-ffn = ["base", "dep:rheon-layers-ffn"]
-quant-fp = ["base", "dep:rheon-quant-fp"]
-quant-mlx = ["base", "dep:rheon-quant-mlx"]
-moe = ["ffn", "dep:rheon-layers-moe"]
-residual = ["base", "dep:rheon-layers-residual"]
-ssm = ["base", "dep:rheon-layers-ssm"]
+quant-fp = ["dep:rheon-quant-fp"]
+quant-mlx = ["dep:rheon-quant-mlx"]
 
 [dependencies]
 half.workspace = true
 rheon-core.workspace = true
-rheon-layers-attn = { workspace = true, optional = true }
-rheon-layers-base = { workspace = true, optional = true }
-rheon-layers-embed = { workspace = true, optional = true }
-rheon-layers-ffn = { workspace = true, optional = true }
-rheon-layers-moe = { workspace = true, optional = true }
-rheon-layers-residual = { workspace = true, optional = true }
-rheon-layers-ssm = { workspace = true, optional = true }
+rheon-layers.workspace = true
 rheon-quant-fp = { workspace = true, optional = true }
 rheon-quant-mlx = { workspace = true, optional = true }
-rheon-sample = { workspace = true, optional = true }
+rheon-sample.workspace = true
 
 [dev-dependencies]
 half.workspace = true
@@ -40,48 +27,8 @@ serde_json.workspace = true
 rheon-weights-safetensors.workspace = true
 
 [[test]]
-name = "parts"
-required-features = ["moe"]
-
-[[test]]
-name = "leases"
-required-features = ["moe"]
-
-[[test]]
-name = "moe"
-required-features = ["moe"]
-
-[[test]]
-name = "routed"
-required-features = ["moe"]
-
-[[test]]
-name = "attention"
-required-features = ["attn", "ssm"]
-
-[[test]]
-name = "gated"
-required-features = ["attn", "ssm"]
-
-[[test]]
-name = "steps"
-required-features = ["attn"]
-
-[[test]]
-name = "index"
-required-features = ["attn"]
-
-[[test]]
-name = "embed"
-required-features = ["embed", "ssm"]
-
-[[test]]
 name = "arithmetic"
-required-features = ["attn", "quant-mlx", "ssm"]
-
-[[test]]
-name = "streams"
-required-features = ["residual"]
+required-features = ["quant-mlx"]
 
 [[test]]
 name = "load"
@@ -92,48 +39,12 @@ name = "blocks"
 required-features = ["quant-fp"]
 
 [[test]]
-name = "deepseek"
-required-features = ["attn"]
-
-[[test]]
-name = "deepseek_values"
-required-features = ["embed", "moe", "residual"]
-
-[[test]]
 name = "affine"
-required-features = ["attn", "ffn", "moe", "quant-mlx", "ssm"]
+required-features = ["quant-mlx"]
 
 [[test]]
 name = "escaped"
-required-features = ["ffn", "moe", "quant-mlx"]
-
-[[test]]
-name = "layers"
-required-features = ["ffn", "residual"]
-
-[[test]]
-name = "backward"
-required-features = ["ffn", "residual"]
-
-[[test]]
-name = "backward_attn"
-required-features = ["attn"]
-
-[[test]]
-name = "terms"
-required-features = ["ffn"]
-
-[[test]]
-name = "stacked"
-required-features = ["ffn"]
-
-[[test]]
-name = "optim"
-required-features = ["base"]
-
-[[test]]
-name = "term_back"
-required-features = ["base"]
+required-features = ["quant-mlx"]
 
 [lints]
 workspace = true

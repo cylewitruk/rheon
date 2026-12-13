@@ -85,12 +85,15 @@ mod metal {
         Backend as _, Batch as _, CacheRows, Completion as _, DType, DeviceBuffer as _,
         HostMatrix as _, Queue as _, TensorDesc, TensorView, WeightArithmetic, ir::Mix,
     };
-    use rheon_layers_attn::{
-        AttendParams, Combining, IndexScores as _, KeyedRows, PickParams, PickedSource,
-        PoolGated as _, PoolParams, PooledIndex, ScoreParams, ScoredRows, Span, SumFrom, Weighting,
+    use rheon_layers::{
+        attn::{
+            AttendParams, Combining, IndexScores as _, KeyedRows, PickParams, PickedSource,
+            PoolGated as _, PoolParams, PooledIndex, ScoreParams, ScoredRows, Span, SumFrom,
+            Weighting,
+        },
+        base::{CopyRows as _, GroupedLinear, Linear},
+        residual::{GatedParams, GatedStreams, GatedWeights, Residual, Streams as _},
     };
-    use rheon_layers_base::{CopyRows as _, GroupedLinear, Linear};
-    use rheon_layers_residual::{GatedParams, GatedStreams, GatedWeights, Residual, Streams as _};
     use rheon_mixers::{IndexedRows, pick_places};
     use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors};
     use rheon_states::Place;

@@ -8,10 +8,10 @@ use rheon_backend_metal::Backend;
 use rheon_core::{
     Backend as BackendTrait, CacheRows, Completion as _, DType, Queue as _, TensorDesc,
 };
-use rheon_layers_attn::{
-    ExpandBlocks, PickBest, PickParams, PooledIndex, RectifiedScores, Span, UNPICKED,
+use rheon_layers::{
+    attn::{ExpandBlocks, PickBest, PickParams, PooledIndex, RectifiedScores, Span, UNPICKED},
+    base::{CopyRows, load},
 };
-use rheon_layers_base::{CopyRows, load};
 use rheon_mixers::{IndexedRows, pick_places};
 use rheon_testing::device::shaped as upload;
 

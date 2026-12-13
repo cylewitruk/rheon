@@ -4,9 +4,12 @@
 
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{DType, Dense, DenseMatrix, Profile, TensorDesc, TensorView, WeightArithmetic};
-use rheon_layers_base::Linear;
-use rheon_layers_ssm::{
-    DeltaState, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights, OutputGate,
+use rheon_layers::{
+    base::Linear,
+    ssm::{
+        DeltaState, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights,
+        OutputGate,
+    },
 };
 use rheon_testing::{
     device::{run, shaped as upload},

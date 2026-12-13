@@ -6,10 +6,13 @@ mod common;
 use common::{Case, NAMED_TYPES, bits, close, empty, read, run};
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{DType, Dense, DenseMatrix, Profile, TensorDesc, TensorView};
-use rheon_layers_attn::{Channels, Frequencies, Pairs, Rotate as _, RotateParams, Scaling, Span};
-use rheon_layers_base::Linear;
-use rheon_layers_ssm::{
-    DeltaState, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights, OutputGate,
+use rheon_layers::{
+    attn::{Channels, Frequencies, Pairs, Rotate as _, RotateParams, Scaling, Span},
+    base::Linear,
+    ssm::{
+        DeltaState, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights,
+        OutputGate,
+    },
 };
 
 const HIDDEN: usize = 64;

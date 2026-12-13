@@ -22,7 +22,7 @@ use rheon_core::{
     ir::{Block, StepShape},
 };
 use rheon_experts::Resident;
-use rheon_layers_moe::{Kept, Lists, OnHost};
+use rheon_layers::moe::{Kept, Lists, OnHost};
 use rheon_testing::values::{floats, near_largest as near};
 
 mod recorded;

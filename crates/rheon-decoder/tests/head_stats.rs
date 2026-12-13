@@ -12,7 +12,7 @@ use rheon_decoder::{
     Asked, AtOnce, Blocking, Blocks, Ends, EndsBack, EndsStats, Pass, Table, TableParams,
     TableWeights, Whole,
 };
-use rheon_layers_base::{
+use rheon_layers::base::{
     AddAt, Contribution, ExactTerm, ExactTermBack, Linear, LinearGrad, LowRank, LowRankGradient,
     LowRankRecord, NoTerm, ProductGrads, Running, Term, TermBack, TermSlot, TokenStats as _,
     TokenStatsBack as _,

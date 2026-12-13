@@ -2,8 +2,8 @@
 //!
 //! Each [`Queue`] runs its batches in commit order on a worker thread. Committing never blocks, so a batch
 //! may wait on a completion whose producer is committed or signalled later. Commands are a closed `enum`;
-//! the execution path has no trait objects. Each crate of op families is behind a cargo feature: `attn`,
-//! `base`, `ffn`, `moe`, `residual` and `ssm`. Activations are `bf16` or `f32`; buffers are little-endian.
+//! the execution path has no trait objects. A weight format is behind a cargo feature: `quant-mlx` and
+//! `quant-fp`. Activations are `bf16` or `f32`; buffers are little-endian.
 //!
 //! Buffers can't be cloned outside this crate, so a reference borrowed from a [`Lease`] can't outlive it:
 //!
@@ -25,58 +25,35 @@ use std::{
     thread,
 };
 
-#[cfg(feature = "base")]
-use rheon_core::CacheRows;
 use rheon_core::{
-    BatchId, Error, Frozen, Lease, Pins, QueueId, Result, TensorDesc, TensorView,
+    BatchId, CacheRows, Error, Frozen, Lease, Pins, QueueId, Result, TensorDesc, TensorView,
     backend::{self, DeviceBuffer as _},
     host::{Outcome, Reach},
 };
 
 pub use rheon_core::host::{Completion, Signal};
 
-#[cfg(feature = "attn")]
 mod attend;
-#[cfg(feature = "attn")]
 mod attn;
-#[cfg(feature = "base")]
 mod back;
-#[cfg(feature = "base")]
 mod base;
-#[cfg(feature = "ssm")]
 mod conv;
-#[cfg(feature = "base")]
 mod cores;
-#[cfg(feature = "base")]
 mod element;
-#[cfg(feature = "embed")]
 mod embed;
-#[cfg(feature = "ffn")]
 mod ffn;
-#[cfg(feature = "ssm")]
 mod gated;
-#[cfg(feature = "attn")]
 mod index;
-#[cfg(any(feature = "embed", feature = "ssm"))]
 mod kept;
-#[cfg(feature = "base")]
 mod math;
-#[cfg(feature = "moe")]
 mod moe;
-#[cfg(feature = "moe")]
 mod parts;
-#[cfg(feature = "residual")]
 mod residual;
-#[cfg(feature = "ssm")]
 mod ssm;
-#[cfg(feature = "base")]
 mod term;
 
-#[cfg(feature = "base")]
 pub use back::Fold;
-#[cfg(feature = "base")]
 pub use base::{Matrix, Stored};
-#[cfg(feature = "base")]
 pub use term::{LowRankCounts, low_rank_counts};
 
 /// The CPU backend.
@@ -127,7 +104,7 @@ impl backend::Backend for Backend {
     }
 
     fn row_align(&self) -> Option<usize> {
-        cfg!(feature = "base").then_some(1)
+        Some(1)
     }
 
     fn alloc_with_room(&self, desc: &TensorDesc, room: usize) -> Result<Buffer> {
@@ -187,7 +164,6 @@ impl backend::Backend for Backend {
         }))
     }
 
-    #[cfg(feature = "base")]
     fn move_rows(
         &self,
         batch: &mut Batch,
@@ -195,7 +171,7 @@ impl backend::Backend for Backend {
         from: &[CacheRows<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
-        rheon_layers_base::CopyRows::copy_rows(self, batch, width, from, out)
+        rheon_layers::base::CopyRows::copy_rows(self, batch, width, from, out)
     }
 }
 
@@ -408,13 +384,11 @@ impl Buffer {
         write_f32s(&self.0, values)
     }
 
-    #[cfg(feature = "base")]
     fn lock(&self) -> Locked<'_> {
         self.0.read()
     }
 
     /// Overwrites the contents with `bytes`, which must fill the buffer exactly.
-    #[cfg(feature = "base")]
     fn overwrite(&self, bytes: &[u8]) -> Result<()> {
         let len = self.0.range.len();
         if len != bytes.len() {
@@ -502,36 +476,24 @@ fn write_f32s(part: &Part, values: &[f32]) -> Result<()> {
 /// A command run by the queue worker.
 enum Command {
     /// Overwrites `dst`.
-    Write { dst: Buffer, values: Vec<f32> },
-    #[cfg(feature = "attn")]
+    Write {
+        dst: Buffer,
+        values: Vec<f32>,
+    },
     Attn(Box<attn::Op>),
-    #[cfg(feature = "attn")]
     Attend(attend::Op),
-    #[cfg(feature = "attn")]
     Index(index::Op),
-    #[cfg(feature = "base")]
     Back(back::Op),
-    #[cfg(feature = "base")]
     Base(base::Op),
-    #[cfg(feature = "ssm")]
     Conv(conv::Op),
-    #[cfg(feature = "embed")]
     Embed(embed::Op),
-    #[cfg(feature = "ffn")]
     Ffn(ffn::Op),
-    #[cfg(feature = "ffn")]
     FfnBack(ffn::Back),
-    #[cfg(feature = "moe")]
     Moe(Box<moe::Op>),
-    #[cfg(feature = "moe")]
     Parts(parts::Op),
-    #[cfg(feature = "residual")]
     Residual(residual::Op),
-    #[cfg(feature = "ssm")]
     Ssm(Box<ssm::Op>),
-    #[cfg(feature = "ssm")]
     GatedDelta(Box<gated::Op>),
-    #[cfg(feature = "base")]
     Term(term::Op),
     #[cfg(test)]
     Panic,
@@ -541,35 +503,20 @@ impl Command {
     fn run(self) -> Result<()> {
         match self {
             Self::Write { dst, values } => write_f32s(&dst.0, &values),
-            #[cfg(feature = "attn")]
             Self::Attn(op) => op.run(),
-            #[cfg(feature = "attn")]
             Self::Attend(op) => op.run(),
-            #[cfg(feature = "attn")]
             Self::Index(op) => op.run(),
-            #[cfg(feature = "base")]
             Self::Back(op) => op.run(),
-            #[cfg(feature = "base")]
             Self::Base(op) => op.run(),
-            #[cfg(feature = "ssm")]
             Self::Conv(op) => op.run(),
-            #[cfg(feature = "embed")]
             Self::Embed(op) => op.run(),
-            #[cfg(feature = "ffn")]
             Self::Ffn(op) => op.run(),
-            #[cfg(feature = "ffn")]
             Self::FfnBack(op) => op.run(),
-            #[cfg(feature = "moe")]
             Self::Moe(op) => op.run(),
-            #[cfg(feature = "moe")]
             Self::Parts(op) => op.run(),
-            #[cfg(feature = "residual")]
             Self::Residual(op) => op.run(),
-            #[cfg(feature = "ssm")]
             Self::Ssm(op) => op.run(),
-            #[cfg(feature = "ssm")]
             Self::GatedDelta(op) => op.run(),
-            #[cfg(feature = "base")]
             Self::Term(op) => op.run(),
             #[cfg(test)]
             Self::Panic => panic!("test command"),
@@ -608,7 +555,6 @@ impl Batch {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "base"))]
     fn run(&mut self, command: Command) {
         self.steps.push(Step::Run(Box::new(command)));
     }
@@ -668,7 +614,6 @@ impl fmt::Debug for Pinning {
 
 impl Pinning {
     /// The bytes `range`, read now, zero past the end.
-    #[cfg(feature = "moe")]
     fn read(&self, range: Range<usize>) -> Vec<u8> {
         let Bytes::Pinned(raw) = &self.0.bytes else {
             unreachable!("pinned memory");

@@ -3,8 +3,10 @@
 use std::{fmt, num::NonZeroUsize};
 
 use rheon_core::{Backend, QuantFormat, Result, ir::Effect};
-use rheon_layers_attn::{Attend, AttendParams, Combining, Sources};
-use rheon_layers_base::{SlotVisit, Term};
+use rheon_layers::{
+    attn::{Attend, AttendParams, Combining, Sources},
+    base::{SlotVisit, Term},
+};
 use rheon_states::{Held, State};
 
 use crate::{Keys, KeysCx};

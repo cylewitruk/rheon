@@ -14,12 +14,14 @@ use rheon_core::{
     lower::LowerCx,
     params::Lent,
 };
-use rheon_layers_base::{
-    Adapted, AddGradient, Contribution, CopyRows, ExactTerm, Gather, LinearGrad, ProductGrads,
-    SavesTerms, SlotVisit, TermBack, TermFile, TermRecords, TermSlot, TokenStats, TokenStatsBack,
-    Version, decode, encode, within,
+use rheon_layers::{
+    base::{
+        Adapted, AddGradient, Contribution, CopyRows, ExactTerm, Gather, LinearGrad, ProductGrads,
+        SavesTerms, SlotVisit, TermBack, TermFile, TermRecords, TermSlot, TokenStats,
+        TokenStatsBack, Version, decode, encode, within,
+    },
+    residual::{Residual, ResidualBack, Streams as _},
 };
-use rheon_layers_residual::{Residual, ResidualBack, Streams as _};
 use rheon_mixers::{Mixer, MixerBack, MixerSlots, StatesBack};
 use rheon_states::{StateBack, States};
 

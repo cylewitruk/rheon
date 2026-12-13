@@ -7,7 +7,7 @@ use std::{
 };
 
 use rheon_core::{DType, Error, TensorDesc, TensorFile};
-use rheon_layers_base::Version;
+use rheon_layers::base::Version;
 use rheon_train::{MANIFEST, Receipt, Run};
 
 fn base() -> Version {

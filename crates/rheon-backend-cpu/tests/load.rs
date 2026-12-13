@@ -10,7 +10,7 @@ use rheon_backend_cpu::Backend;
 use rheon_core::{
     DType, Dense, Error, HostMatrix as _, QuantFormat, TensorDesc, TensorFile, WeightArithmetic,
 };
-use rheon_layers_base::{Linear, Loader};
+use rheon_layers::base::{Linear, Loader};
 use rheon_quant_mlx::{Affine, AffineParams};
 
 const ROWS: usize = 4;

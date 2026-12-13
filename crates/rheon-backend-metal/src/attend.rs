@@ -3,7 +3,7 @@
 use std::{ptr, sync::Arc};
 
 use rheon_core::{CacheRows, DType, Error, Result};
-use rheon_layers_attn::{
+use rheon_layers::attn::{
     Attend, AttendParams, AttendPicked, Combining, KeyedRows, PickedSource, ScoreStep, Sources,
     Weighting, check_attend, check_attend_picked,
 };

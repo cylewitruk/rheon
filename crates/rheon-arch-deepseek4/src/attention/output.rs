@@ -1,7 +1,7 @@
 //! A layer's output from its heads' values: a product of each group of heads by its own rows of `wo_a`, then `wo_b`.
 
 use rheon_core::{Backend, CacheRows, DType, QuantFormat, Result, TensorDesc, WeightArithmetic};
-use rheon_layers_base::{BiasedLinear, CopyRows, GroupedLinear, Product};
+use rheon_layers::base::{BiasedLinear, CopyRows, GroupedLinear, Product};
 
 /// The sizes of a grouped output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

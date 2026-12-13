@@ -13,7 +13,7 @@ use rheon_core::{
 };
 use rheon_experts::Stacks;
 use rheon_experts_ssd::contiguous::{self, Manifest, Progress};
-use rheon_layers_moe::{Best, Sigmoid};
+use rheon_layers::moe::{Best, Sigmoid};
 use rheon_predict::Gate;
 use rheon_quant_mlx::Affine;
 use rheon_transport::Requests;

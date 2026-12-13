@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use rheon_layers_base::KeptTensor;
+use rheon_layers::base::KeptTensor;
 
 use crate::{Backend, Buffer};
 

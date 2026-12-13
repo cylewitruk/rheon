@@ -9,7 +9,7 @@ use common::{HIDDEN, RATIOS, T, bf16_buffer, bf16s, fixture, format, rows_of};
 use rheon_arch_deepseek4::{Groups, OutputParams, OutputWeights, output};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{Backend as _, Completion as _, Queue as _, TensorDesc, TensorSource as _};
-use rheon_layers_base::{Loader, Product};
+use rheon_layers::base::{Loader, Product};
 use rheon_quant_fp::BlockFloat;
 
 const PARAMS: OutputParams = OutputParams {

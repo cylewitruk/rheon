@@ -4,8 +4,10 @@
 
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{DType, DenseMatrix, TensorDesc, TensorView, WeightArithmetic};
-use rheon_layers_base::{BiasedLinear, Linear};
-use rheon_layers_moe::RouteSteps;
+use rheon_layers::{
+    base::{BiasedLinear, Linear},
+    moe::RouteSteps,
+};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
 use rheon_testing::{
     device::{output, shaped as upload},

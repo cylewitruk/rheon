@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use rheon_core::{
     Backend, DType, DeviceBuffer as _, Error, ReadBack, Result, TensorDesc, TensorView,
 };
-use rheon_layers_base::{AdamParams, AdamStep};
+use rheon_layers::base::{AdamParams, AdamStep};
 
 /// How an update steps each trained record, from its gradient, into new memory: the record's parameters as they are, until the
 /// update publishes them.

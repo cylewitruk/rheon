@@ -6,12 +6,14 @@ use rheon_core::{
     Batch as _, DType, Dense, Error, Profile, Result, TensorDesc, WeightArithmetic,
     backend::Backend as _,
 };
-use rheon_layers_attn::{
-    CacheRows, ExactLatentAttention, IndexState, LatentArithmetic, LatentAttention, LatentParams,
-    LatentState, LatentWeights, PoolGated, PoolParams, PooledIndex, Rounding, SumFrom,
-    check_latent, check_pool_gated, check_rounding,
+use rheon_layers::{
+    attn::{
+        CacheRows, ExactLatentAttention, IndexState, LatentArithmetic, LatentAttention,
+        LatentParams, LatentState, LatentWeights, PoolGated, PoolParams, PooledIndex, Rounding,
+        SumFrom, check_latent, check_pool_gated, check_rounding,
+    },
+    base::{Linear, NormParams, RmsNorm as _},
 };
-use rheon_layers_base::{Linear, NormParams, RmsNorm as _};
 
 use crate::{
     Backend, Batch, Buffer,
@@ -1073,7 +1075,7 @@ mod tests {
 
     use half::bf16;
     use rheon_core::{Backend as _, Completion as _, DenseMatrix, Queue as _, TensorView};
-    use rheon_layers_attn::{Chunk, IndexWeights};
+    use rheon_layers::attn::{Chunk, IndexWeights};
     use rheon_weights_safetensors::Safetensors;
 
     use crate::{buffer, gpu};

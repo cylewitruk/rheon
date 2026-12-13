@@ -8,11 +8,13 @@ use rheon_core::{
     Backend as _, Completion as _, DType, Dense, Queue as _, Result, TensorDesc, TensorSource as _,
     TensorView, WeightArithmetic, ir::StepShape,
 };
-use rheon_layers_attn::{
-    AttendParams, CacheRows, Channels, Pairs, PoolKeys as _, PooledIndex, Rotate as _,
-    RotateParams, Softmax, Span, UNPICKED,
+use rheon_layers::{
+    attn::{
+        AttendParams, CacheRows, Channels, Pairs, PoolKeys as _, PooledIndex, Rotate as _,
+        RotateParams, Softmax, Span, UNPICKED,
+    },
+    base::{Loader, NoTerm, NormParams, Product, RmsNormOnce as _},
 };
-use rheon_layers_base::{Loader, NoTerm, NormParams, Product, RmsNormOnce as _};
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, GatedGrouped,
     GatedGroupedWeights, Grouped, GroupedWeights, Indexed, IndexedParams, IndexedRows,
