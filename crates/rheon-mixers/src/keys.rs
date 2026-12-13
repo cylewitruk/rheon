@@ -3,10 +3,12 @@ use std::{cell::RefCell, num::NonZeroUsize};
 use rheon_core::{
     Backend, CacheRows, Error, QuantFormat, Result, TensorDesc, WeightArithmetic, ir::Effect,
 };
-use rheon_layers_attn::{AttendParams, KeyedRows, Span};
-use rheon_layers_base::{
-    BiasedLinear, Binary, CopyRows, Elementwise, Keep, Member, Product, SlotVisit, Term, TermSlot,
-    Unary, borrow_slot, encode_group, slot_use,
+use rheon_layers::{
+    attn::{AttendParams, KeyedRows, Span},
+    base::{
+        BiasedLinear, Binary, CopyRows, Elementwise, Keep, Member, Product, SlotVisit, Term,
+        TermSlot, Unary, borrow_slot, encode_group, slot_use,
+    },
 };
 use rheon_states::{Access, Held, RowTensor, Rows, RowsParams, State};
 

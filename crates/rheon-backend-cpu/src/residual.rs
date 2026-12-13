@@ -3,14 +3,14 @@
 use std::array;
 
 use rheon_core::{DType, DeviceBuffer as _, Error, Result, TensorDesc, ir::Mix};
-use rheon_layers_base::{
-    Add as _, Contribution, NormParams, RmsNormOnce as _, RmsNormOnceBack as _,
-};
-use rheon_layers_residual::{
-    ExactResidual, GatedParams, GatedStreams, GatedWeights, HyperConnections, HyperParams,
-    HyperWeights, Merge, MixesFrom, NormRounding, Plain, PlainParams, PlainWeights, PreFrom,
-    Residual, ResidualBack, Streams, WriteBack, check_enter, check_exit, check_gated, check_merge,
-    check_start, previous_pre,
+use rheon_layers::{
+    base::{Add as _, Contribution, NormParams, RmsNormOnce as _, RmsNormOnceBack as _},
+    residual::{
+        ExactResidual, GatedParams, GatedStreams, GatedWeights, HyperConnections, HyperParams,
+        HyperWeights, Merge, MixesFrom, NormRounding, Plain, PlainParams, PlainWeights, PreFrom,
+        Residual, ResidualBack, Streams, WriteBack, check_enter, check_exit, check_gated,
+        check_merge, check_start, previous_pre,
+    },
 };
 
 use crate::{

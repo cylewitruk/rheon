@@ -1,6 +1,6 @@
 //! Core types and traits for rheon.
 //!
-//! Dispatch is static throughout: backends, op families (in the `rheon-layers-*` crates), architectures and
+//! Dispatch is static throughout: backends, op families (in `rheon-layers`), architectures and
 //! expert stores are generic parameters, never trait objects. [`EngineApi`] is the one object-safe trait, so a
 //! `rheon-dyn` adapter can box any engine without changing this crate.
 

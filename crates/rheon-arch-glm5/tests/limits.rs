@@ -6,9 +6,7 @@ use rheon_core::{
     WeightArithmetic::{self, Fused, Rounded, Stored},
     ir::StepShape,
 };
-use rheon_layers_attn::LatentArithmetic;
-use rheon_layers_ffn::SwigluWeights;
-use rheon_layers_ssm::DeltaArithmetic;
+use rheon_layers::{attn::LatentArithmetic, ffn::SwigluWeights, ssm::DeltaArithmetic};
 
 /// Limits like those measured on one GPU.
 fn limits() -> ProductLimits {

@@ -1,11 +1,11 @@
 ---
 name: device-kernel
-description: Add or change a GPU kernel in a rheon backend (Metal, CUDA) for an op whose contract and CPU implementation exist - numerics under the arithmetic profile, launch and indexing rules, registering the source, feature gating, device tests and measuring alternative forms. Use when implementing an op on a GPU backend, porting a kernel between backends, optimizing a kernel, or debugging a device result that differs from the CPU.
+description: Add or change a GPU kernel in a rheon backend (Metal, CUDA) for an op whose contract and CPU implementation exist - numerics under the arithmetic profile, launch and indexing rules, registering the source, format gating, device tests and measuring alternative forms. Use when implementing an op on a GPU backend, porting a kernel between backends, optimizing a kernel, or debugging a device result that differs from the CPU.
 ---
 
 # A device kernel
 
-An op's contract is its trait in a `layers-*` crate. A device kernel implements that contract under the selected arithmetic profile.
+An op's contract is its trait in its family's module of `rheon-layers`. A device kernel implements that contract under the selected arithmetic profile.
 An arithmetic profile says where values round and in which order sums run; it has a version. The CPU backend is the byte reference
 for a path that claims Portable (every byte equal to the CPU's) and an accuracy reference otherwise: a kernel matches it byte for byte where the contract says
 so, and within stated bounds elsewhere. Read [`AGENTS.md`](../../../AGENTS.md) first.
@@ -26,10 +26,11 @@ so, and within stated bounds elsewhere. Read [`AGENTS.md`](../../../AGENTS.md) f
 
 ## 2. Where it goes
 
-Find a comparable kernel in the target backend and trace how its source is registered, compiled, feature-gated and launched; add the
-new one the same way, behind its op family's feature. Check the backend's compile options (contraction of multiply-adds, subnormal
+Find a comparable kernel in the target backend and trace how its source is registered, compiled and launched; add the
+new one the same way. Op families are always compiled; only what needs a weight format's crate is behind that format's feature
+(`quant-mlx`, `quant-fp`). Check the backend's compile options (contraction of multiply-adds, subnormal
 handling, math precision) against the selected arithmetic contract before relying on them. Platform details stay in the backend;
-nothing in core or `layers-*` names a device.
+nothing in core or `rheon-layers` names a device.
 
 ## 3. Numerics
 
@@ -71,7 +72,7 @@ nothing in core or `layers-*` names a device.
 
 ## 6. Done
 
-- Clippy with each backend feature alone and none; the backend builds on hosts without the device.
+- Clippy with each of the backend's format features alone and none; the backend builds on hosts without the device.
 - Measured against the forms it replaced, the losers removed.
 - Reviewed against [the review checklist](../port-model/references/review-checklist.md): numerics, overflow, gating, concurrency,
   wasted work.

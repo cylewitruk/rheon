@@ -12,10 +12,12 @@ use rheon_core::{
     Backend as _, Completion as _, DType, Dense, Error, QuantFormat, Queue as _, Result,
     ir::{Effect, StepShape},
 };
-use rheon_layers_attn::{AttendParams, Sink, Softmax, sources::All, sources::Window};
-use rheon_layers_base::{
-    AddAt, Contribution, GroupTerm, Keep, Linear, LowRank, LowRankRecord, Product, Stacked, Term,
-    TermBack, TermSlot, TermUse,
+use rheon_layers::{
+    attn::{AttendParams, Sink, Softmax, sources::All, sources::Window},
+    base::{
+        AddAt, Contribution, GroupTerm, Keep, Linear, LowRank, LowRankRecord, Product, Stacked,
+        Term, TermBack, TermSlot, TermUse,
+    },
 };
 use rheon_mixers::{
     Attention, AttentionParams, AttentionTerms, AttentionWeights, Either, GatedGrouped,

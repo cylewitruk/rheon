@@ -11,19 +11,19 @@ use rheon_decoder::{
     Decoder, Gated, GatedWeights, Layout, Loaded, Model, NoDraft, Part, Routed, Table, TableParams,
     TableWeights, Tables, Uses, Work,
 };
-use rheon_layers_attn::{Frequencies, Scaling, Weighting};
-use rheon_layers_base::{Add, Embedding, Linear, Loader, Product, load::values};
-use rheon_layers_embed::{KeyedGate, NGramIds};
-use rheon_layers_ffn::{
-    FeedForward, PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding, SwigluWeights,
-};
-use rheon_layers_moe::{
-    Best, MoeBlock, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted, PartedParams,
-    PartedWeights, RouteSteps, Routes, RunsRouted, SqrtSoftplus, Swiglu,
-};
-use rheon_layers_residual::{
-    HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixReads, MixesFrom,
-    NormRounding, PreFrom, Residual, Streams as _, WriteBack,
+use rheon_layers::{
+    attn::{Frequencies, Scaling, Weighting},
+    base::{Add, Embedding, Linear, Loader, Product, load::values},
+    embed::{KeyedGate, NGramIds},
+    ffn::{FeedForward, PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding, SwigluWeights},
+    moe::{
+        Best, MoeBlock, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted, PartedParams,
+        PartedWeights, RouteSteps, Routes, RunsRouted, SqrtSoftplus, Swiglu,
+    },
+    residual::{
+        HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixReads, MixesFrom,
+        NormRounding, PreFrom, Residual, Streams as _, WriteBack,
+    },
 };
 use rheon_mixers::Or;
 
@@ -648,7 +648,7 @@ where
     };
     let numbers = Numbers::of(c);
     let ngrams = c.ngrams.as_ref().map_or(&[][..], |n| &n.layers[..]);
-    let map_buffer = Arc::new(rheon_layers_base::load::u32s(&*backend, map)?);
+    let map_buffer = Arc::new(rheon_layers::base::load::u32s(&*backend, map)?);
     if c.ngrams.as_ref().is_some_and(|n| n.compressed != count) {
         return Err(Error::InvalidConfig(format!(
             "a token map of {count} ids for other n-grams"

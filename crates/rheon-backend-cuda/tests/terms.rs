@@ -5,11 +5,12 @@ use rheon_core::{
     Backend, Completion as _, DType, Dense, DenseMatrix, Queue as _, ReadBack, TensorDesc,
     TensorView, WeightArithmetic::Stored,
 };
-use rheon_layers_base::{
-    AddAt, AddTerm, BiasedLinear, Linear, LowRank, LowRankProduct, LowRankRecord, Product, TermUse,
-};
-use rheon_layers_ffn::{
-    FeedForward, PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding, SwigluWeights,
+use rheon_layers::{
+    base::{
+        AddAt, AddTerm, BiasedLinear, Linear, LowRank, LowRankProduct, LowRankRecord, Product,
+        TermUse,
+    },
+    ffn::{FeedForward, PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding, SwigluWeights},
 };
 use rheon_testing::{
     device::upload,

@@ -12,7 +12,7 @@ use rheon_core::{
     Backend, Completion as _, Error, ExpertStore, Guesses, PickId, Picks, Priority,
     RecordArithmetic, RequestScope, Result, WeightArithmetic,
 };
-use rheon_layers_moe::{ExpertRows, request};
+use rheon_layers::moe::{ExpertRows, request};
 
 /// Bytes before the choices: the layer, the rows, the picks, and how many choices of arithmetic follow.
 const HEAD: usize = 12;

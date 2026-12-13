@@ -9,12 +9,7 @@ repository.workspace = true
 [dependencies]
 rheon-core.workspace = true
 rheon-decoder.workspace = true
-rheon-layers-attn.workspace = true
-rheon-layers-base.workspace = true
-rheon-layers-embed.workspace = true
-rheon-layers-ffn.workspace = true
-rheon-layers-moe.workspace = true
-rheon-layers-residual.workspace = true
+rheon-layers.workspace = true
 rheon-mixers.workspace = true
 rheon-states.workspace = true
 rheon-tokens.workspace = true
@@ -22,9 +17,8 @@ serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
 half.workspace = true
-rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "ffn", "moe", "quant-fp", "residual", "ssm"] }
+rheon-backend-cpu = { workspace = true, features = ["quant-fp"] }
 rheon-experts.workspace = true
-rheon-layers-moe.workspace = true
 rheon-quant-fp.workspace = true
 rheon-tokens.workspace = true
 rheon-testing.workspace = true

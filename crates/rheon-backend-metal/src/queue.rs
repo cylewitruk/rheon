@@ -53,7 +53,6 @@ pub type Pins = (Leases, Kept);
 /// A recorded command.
 pub enum Command {
     /// A kernel launch.
-    #[cfg_attr(not(feature = "base"), allow(dead_code))]
     Dispatch(Dispatch),
     /// Copies whole words of one allocation, from a place on, to a place in another.
     Copy {
@@ -176,7 +175,6 @@ pub struct Check {
 }
 
 impl Check {
-    #[cfg_attr(not(feature = "base"), allow(dead_code))]
     /// Checks that `tokens`, which are `u32`, are below `limit`, and copies them to `checked`, which is as long.
     pub const fn new(tokens: Arc<Allocation>, checked: Arc<Allocation>, limit: usize) -> Self {
         Self {

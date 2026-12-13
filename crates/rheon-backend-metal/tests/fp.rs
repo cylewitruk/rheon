@@ -11,7 +11,7 @@ use rheon_core::{
     Backend as _, BlockEncoding, DType, HostMatrix as _, Minifloat, QuantFormat as _, TensorDesc,
     TensorSource as _, TensorView, WeightArithmetic,
 };
-use rheon_layers_base::{GroupedLinear, Linear};
+use rheon_layers::base::{GroupedLinear, Linear};
 use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors};
 use rheon_testing::{
     device::{run, shaped as upload},

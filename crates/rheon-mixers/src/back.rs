@@ -7,14 +7,16 @@ use rheon_core::{
     TensorDesc, WeightArithmetic,
     ir::{Effect, StepShape},
 };
-use rheon_layers_attn::{
-    AttendBack, AttendGradients, AttendParams, Combine, Combining, KeyedGradients, KeyedRows,
-    RotateBack, RotateParams, Sources, Span,
-};
-use rheon_layers_base::{
-    AddGradient, BiasedLinear, Binary, Contribution, CopyRows, ElementwiseBack, Keep, LinearBack,
-    LinearGrad, Product, ProductGrads, RmsNormOnceBack, Shares, TermBack, TermRows, TermSlot,
-    TrainedSlot, Unary, record_slot, trained_slot, trains,
+use rheon_layers::{
+    attn::{
+        AttendBack, AttendGradients, AttendParams, Combine, Combining, KeyedGradients, KeyedRows,
+        RotateBack, RotateParams, Sources, Span,
+    },
+    base::{
+        AddGradient, BiasedLinear, Binary, Contribution, CopyRows, ElementwiseBack, Keep,
+        LinearBack, LinearGrad, Product, ProductGrads, RmsNormOnceBack, Shares, TermBack, TermRows,
+        TermSlot, TrainedSlot, Unary, record_slot, trained_slot, trains,
+    },
 };
 use rheon_states::{Either, Held, Or, Rows, StateBack};
 
@@ -45,7 +47,7 @@ pub struct StatesBack<'a, 'h, B: Backend, S: StateBack<B>> {
 /// A layer's weights, its terms, and the gradients in progress of those that train.
 pub type LayerBack<'a, 'r, 'g, B, Q, M, T> = (
     &'a <M as Mixer<B, Q>>::Weights,
-    &'a <M as Mixer<B, Q>>::Terms<&'r <T as rheon_layers_base::Term<B>>::Record>,
+    &'a <M as Mixer<B, Q>>::Terms<&'r <T as rheon_layers::base::Term<B>>::Record>,
     &'g mut <M as Mixer<B, Q>>::Terms<<T as TermBack<B>>::Grads>,
     Option<&'a Keep<B>>,
 );
@@ -533,7 +535,7 @@ impl<B: Backend, C> Default for MadeGrads<B, C> {
 /// Keys' weights, their terms, and the gradients in progress of those that train.
 pub type KeysLayer<'a, 'r, 'g, B, Q, K, T> = (
     &'a <K as Keys<B, Q>>::Weights,
-    &'a <K as Keys<B, Q>>::Terms<&'r <T as rheon_layers_base::Term<B>>::Record>,
+    &'a <K as Keys<B, Q>>::Terms<&'r <T as rheon_layers::base::Term<B>>::Record>,
     &'g mut <K as Keys<B, Q>>::Terms<<T as TermBack<B>>::Grads>,
 );
 

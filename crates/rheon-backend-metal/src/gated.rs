@@ -5,7 +5,7 @@
 use rheon_core::{
     Batch as _, DeviceBuffer as _, Error, Result, TensorDesc, backend::Backend as _, ir::Mix,
 };
-use rheon_layers_residual::{
+use rheon_layers::residual::{
     ExactResidual, GatedParams, GatedStreams, GatedWeights, Residual, Streams as _, check_gated,
     check_start,
 };

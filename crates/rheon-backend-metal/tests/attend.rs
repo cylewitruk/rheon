@@ -6,7 +6,7 @@ use rheon_backend_cpu::Backend as Cpu;
 use std::{assert_matches, path::Path};
 
 use rheon_core::{CacheRows, DType, Error, TensorDesc, TensorSource as _};
-use rheon_layers_attn::{
+use rheon_layers::attn::{
     Attend, AttendParams, AttendPicked, Channels, Combining, KeyedRows, Pairs, PickedSource,
     PoolGated, PoolKeys, PoolParams, PooledIndex, RotateParams, ScoreStep, Span, SumFrom, UNPICKED,
     Unrotate, Weighting, sources::All,
@@ -363,7 +363,7 @@ fn attended<B: Read + Attend<All> + AttendPicked>(
 
 /// A step from scores to weights, with its values for each head.
 enum Spec {
-    Each(rheon_layers_base::Unary),
+    Each(rheon_layers::base::Unary),
     Offset(Vec<f32>),
     Distance(Vec<f32>),
 }
@@ -511,7 +511,7 @@ fn sequence(
     rows: usize,
     first: usize,
     cuts: Vec<usize>,
-    w: rheon_layers_attn::HeadWidths,
+    w: rheon_layers::attn::HeadWidths,
     seed: usize,
 ) -> Keyed {
     let held: usize = cuts.iter().sum();
@@ -824,7 +824,7 @@ fn steps_with_values_of_their_own_are_the_cpus() {
     let queries = values(7 * w.queries, 3, 2.0);
     // A function first, so that the slopes' step isn't the first; each head its own slope and offset.
     let steps = [
-        Spec::Each(rheon_layers_base::Unary::Scale(0.5)),
+        Spec::Each(rheon_layers::base::Unary::Scale(0.5)),
         Spec::Distance(vec![-0.5, -0.25, -0.125, 0.0625]),
         Spec::Offset(vec![1.0, -1.0, 2.0, -2.0]),
     ];

@@ -12,12 +12,14 @@ use std::assert_matches;
 use common::{TYPES, bits, buffer, close, dot, empty, matrix, read, round, run, sigmoid, values};
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{Backend as _, DType, Dense, Error, Profile, Queue as _, TensorDesc};
-use rheon_layers_attn::{
-    CacheRows, Chunk, ExactLatentAttention, IndexState, IndexWeights, LatentArithmetic,
-    LatentAttention, LatentParams, LatentState, LatentWeights, PooledIndex, Rounding,
-};
-use rheon_layers_ssm::{
-    DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
+use rheon_layers::{
+    attn::{
+        CacheRows, Chunk, ExactLatentAttention, IndexState, IndexWeights, LatentArithmetic,
+        LatentAttention, LatentParams, LatentState, LatentWeights, PooledIndex, Rounding,
+    },
+    ssm::{
+        DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
+    },
 };
 
 const HIDDEN: usize = 4;

@@ -7,7 +7,7 @@ use rheon_core::{
     Minifloat, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic,
     backend::{Backend as _, Batch as _},
 };
-use rheon_layers_base::{Operation, Usage};
+use rheon_layers::base::{Operation, Usage};
 use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors};
 
 use crate::{
@@ -69,7 +69,7 @@ pub enum Form {
     Mlx,
 }
 
-/// Records `out = T(x · matrixᵀ)` in `form`, `matrix` one of small floats; [`Linear`](rheon_layers_base::Linear)'s products take
+/// Records `out = T(x · matrixᵀ)` in `form`, `matrix` one of small floats; [`Linear`](rheon_layers::base::Linear)'s products take
 /// the form that is measured best.
 pub fn product_in(
     backend: &Backend,
@@ -271,7 +271,6 @@ struct Entry<'a> {
 /// # Safety
 ///
 /// `x` must hold the rows that are named, and each `out` a row for each of its product's rows.
-#[cfg(feature = "moe")]
 pub unsafe fn listed(
     backend: &Backend,
     batch: &mut Batch,
@@ -332,7 +331,6 @@ pub unsafe fn listed(
 /// # Safety
 ///
 /// `x` must hold the rows that are named, and `out` a row for each, of `size`'s outputs.
-#[cfg(feature = "moe")]
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 pub unsafe fn gathered(
     backend: &Backend,

@@ -4,7 +4,7 @@ use rheon_core::{
     Backend, Completion as _, DType, Dense, DenseMatrix, Queue as _, ReadBack, Result, TensorDesc,
     TensorView, WeightArithmetic,
 };
-use rheon_layers_base::{AddAt, Linear, LowRankRecord, TermUse};
+use rheon_layers::base::{AddAt, Linear, LowRankRecord, TermUse};
 
 use crate::values;
 

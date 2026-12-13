@@ -22,7 +22,7 @@ use rheon_core::{
     Backend, Completion as _, DType, Error, ExpertKey, ExpertStore, Guesses, Lease, Priority,
     Result, Routing,
 };
-use rheon_layers_moe::{Pick, Score};
+use rheon_layers::moe::{Pick, Score};
 
 /// How many layers ahead guesses are measured: [`Far::measure`].
 pub const MEASURED: usize = 4;
@@ -558,7 +558,7 @@ impl<B: Backend, S> Drop for Lookahead<B, S> {
 mod tests {
     use super::*;
 
-    use rheon_layers_moe::{Best, Raw, Sigmoid, Softmax, Table};
+    use rheon_layers::moe::{Best, Raw, Sigmoid, Softmax, Table};
 
     #[test]
     fn a_gate_ranks_by_its_score_and_pick() {

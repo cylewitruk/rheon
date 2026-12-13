@@ -6,8 +6,10 @@ use rheon_core::{
     lower::LowerCx,
     sequence::StepSequence,
 };
-use rheon_layers_base::ExactTerm;
-use rheon_layers_residual::{Residual, Streams as _};
+use rheon_layers::{
+    base::ExactTerm,
+    residual::{Residual, Streams as _},
+};
 use rheon_mixers::Mixer;
 use rheon_states::{Decided, Held, KeptPaired, Paired, State, States};
 

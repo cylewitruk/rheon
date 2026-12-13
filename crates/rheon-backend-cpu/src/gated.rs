@@ -1,10 +1,12 @@
 //! Gated delta attention.
 
 use rheon_core::{Profile, QuantFormat, Result};
-use rheon_layers_base::Linear;
-use rheon_layers_ssm::{
-    DeltaState, ExactGatedDelta, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams,
-    GatedDeltaWeights, OutputGate, check_gated_delta,
+use rheon_layers::{
+    base::Linear,
+    ssm::{
+        DeltaState, ExactGatedDelta, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams,
+        GatedDeltaWeights, OutputGate, check_gated_delta,
+    },
 };
 
 use crate::{

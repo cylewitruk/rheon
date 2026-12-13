@@ -14,12 +14,14 @@ use rheon_core::{
     TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
-use rheon_layers_attn::{
-    Chunk, IndexState, IndexWeights, LatentArithmetic, LatentAttention, LatentParams, LatentState,
-    LatentWeights, PooledIndex, Rounding,
+use rheon_layers::{
+    attn::{
+        Chunk, IndexState, IndexWeights, LatentArithmetic, LatentAttention, LatentParams,
+        LatentState, LatentWeights, PooledIndex, Rounding,
+    },
+    base::Linear,
+    ssm::{DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights},
 };
-use rheon_layers_base::Linear;
-use rheon_layers_ssm::{DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
 
 const T: DType = DType::BF16;

@@ -5,7 +5,7 @@ use rheon_core::{
     ir::{Block, Bound, Stage, ValueKind},
     lower::{Lower, LowerCx},
 };
-use rheon_layers_base::{AddGradient, CopyRows};
+use rheon_layers::base::{AddGradient, CopyRows};
 
 /// The trainer's lowerer, on its backend, of [`Block::GradSum`] stages of activations' gradients: the first contribution copied,
 /// each next added, in the stage's order.

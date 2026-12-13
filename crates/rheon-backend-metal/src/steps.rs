@@ -1,7 +1,7 @@
 //! A route's logits, for a route whose steps are on the host.
 
 use rheon_core::{DType, Result, TensorDesc, backend::DeviceBuffer as _};
-use rheon_layers_moe::RouteSteps;
+use rheon_layers::moe::RouteSteps;
 
 use crate::{
     Backend, Batch, Buffer,

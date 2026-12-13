@@ -9,9 +9,11 @@ use rheon_core::{
 use rheon_decoder::{
     Holds, Tables, TokenPart, TokenSlots, finish_gather, hashed_ids, start_gather, table_rows,
 };
-use rheon_layers_base::{BiasedLinear, Embedding, KeptTensor, Product, SlotVisit, Term};
-use rheon_layers_embed::{KeyedGate, KeyedParams, NGramHash, NGramIds};
-use rheon_layers_residual::Streams;
+use rheon_layers::{
+    base::{BiasedLinear, Embedding, KeptTensor, Product, SlotVisit, Term},
+    embed::{KeyedGate, KeyedParams, NGramHash, NGramIds},
+    residual::Streams,
+};
 use rheon_states::{Access, Held, Recurrent, RecurrentParams};
 
 /// The least magnitude of a gate's product whose root it takes.

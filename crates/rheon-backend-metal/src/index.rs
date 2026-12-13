@@ -3,7 +3,7 @@
 use rheon_core::{
     Batch as _, CacheRows, DType, Error, Profile, Result, TensorDesc, backend::Backend as _,
 };
-use rheon_layers_attn::{
+use rheon_layers::attn::{
     ExpandBlocks, IndexScores, MaskBlocks, PickBest, PickParams, PoolKeys, PooledIndex,
     RectifiedParams, RectifiedScores, ScoreParams, ScoredRows, Span, check_expand_blocks,
     check_index_scores, check_mask_blocks, check_pick_best, check_pool_keys,
@@ -608,7 +608,7 @@ impl PoolKeys for Backend {
 #[cfg(test)]
 mod tests {
     use rheon_core::{Backend as _, Completion as _, DType, Queue as _, TensorDesc, TensorView};
-    use rheon_layers_attn::{BlockOrder, PickParams, UNPICKED, best_blocks};
+    use rheon_layers::attn::{BlockOrder, PickParams, UNPICKED, best_blocks};
 
     use super::{Backend, select};
 

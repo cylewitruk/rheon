@@ -8,14 +8,13 @@ repository.workspace = true
 
 [dependencies]
 rheon-core.workspace = true
-rheon-layers-moe.workspace = true
+rheon-layers.workspace = true
 rheon-transport.workspace = true
 
 [dev-dependencies]
 half.workspace = true
-rheon-backend-cpu = { workspace = true, features = ["moe", "quant-mlx"] }
+rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
 rheon-experts.workspace = true
-rheon-layers-ffn.workspace = true
 rheon-quant-mlx.workspace = true
 
 [lints]

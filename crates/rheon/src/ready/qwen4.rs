@@ -16,7 +16,7 @@ use rheon_experts_ssd::{
     DiskRows,
     contiguous::{self, Manifest, Progress},
 };
-use rheon_layers_moe::{Best, Lists, OfScores, Packed, Softmax};
+use rheon_layers::moe::{Best, Lists, OfScores, Packed, Softmax};
 use rheon_predict::Gate;
 use rheon_quant_mlx::{Affine, AffineParams};
 use rheon_transport::Requests;

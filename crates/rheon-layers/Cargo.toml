@@ -1,0 +1,17 @@
+[package]
+name = "rheon-layers"
+description = "Op families for rheon: matrices and norms, embeddings, attention, recurrent layers, feed-forward layers, mixtures of experts and residuals, with their default compositions."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rheon-core.workspace = true
+rheon-sample.workspace = true
+
+[dev-dependencies]
+half.workspace = true
+
+[lints]
+workspace = true

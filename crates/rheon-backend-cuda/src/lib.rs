@@ -15,40 +15,25 @@
 
 #[cfg(feature = "quant-mlx")]
 mod affine;
-#[cfg(feature = "attn")]
 mod attn;
-#[cfg(feature = "base")]
 mod base;
-#[cfg(feature = "base")]
 mod blocks;
-#[cfg(feature = "base")]
 mod choose;
 mod device;
-#[cfg(feature = "embed")]
 mod embed;
-#[cfg(feature = "base")]
 mod escaped;
-#[cfg(feature = "ffn")]
 mod ffn;
 #[cfg(feature = "quant-fp")]
 mod fp;
-#[cfg(feature = "attn")]
 mod index;
-#[cfg(feature = "base")]
 mod kernels;
-#[cfg(feature = "attn")]
 mod latent;
-#[cfg(feature = "base")]
 mod matrix;
 mod memory;
-#[cfg(feature = "moe")]
 mod moe;
 mod queue;
-#[cfg(feature = "residual")]
 mod residual;
-#[cfg(feature = "ssm")]
 mod ssm;
-#[cfg(feature = "base")]
 mod tables;
 
 use std::sync::Arc;
@@ -56,13 +41,10 @@ use std::sync::Arc;
 use device::Device;
 use memory::{Allocation, Raw, WORD};
 use queue::{Kept, Leases, Step};
-#[cfg(feature = "base")]
-use rheon_core::CacheRows;
-use rheon_core::{BatchId, Error, Frozen, Result, TensorDesc, TensorView, backend};
+use rheon_core::{BatchId, CacheRows, Error, Frozen, Result, TensorDesc, TensorView, backend};
 use rheon_queue::freed::Freed;
 
 pub use device::Traffic;
-#[cfg(feature = "base")]
 pub use matrix::{Matrix, Stored};
 pub use queue::Queue;
 pub use rheon_core::host::{Completion, Signal};
@@ -72,7 +54,6 @@ pub use rheon_core::host::{Completion, Signal};
 pub struct Backend {
     device: Arc<Device>,
     freed: Arc<Freed<Raw>>,
-    #[cfg(feature = "base")]
     kernels: Arc<kernels::Kernels>,
 }
 
@@ -87,10 +68,8 @@ impl Backend {
         let backend = Self {
             device: Device::new(ordinal)?,
             freed: Arc::default(),
-            #[cfg(feature = "base")]
             kernels: Arc::default(),
         };
-        #[cfg(feature = "base")]
         device::contained(|| backend.kernels.prewarm(&backend.device))?;
         Ok(backend)
     }
@@ -158,7 +137,7 @@ impl backend::Backend for Backend {
     }
 
     fn row_align(&self) -> Option<usize> {
-        cfg!(feature = "base").then_some(WORD)
+        Some(WORD)
     }
 
     fn alloc_with_room(&self, desc: &TensorDesc, room: usize) -> Result<Buffer> {
@@ -186,7 +165,6 @@ impl backend::Backend for Backend {
         }
     }
 
-    #[cfg(feature = "base")]
     fn move_rows(
         &self,
         batch: &mut Batch,
@@ -194,7 +172,7 @@ impl backend::Backend for Backend {
         from: &[CacheRows<'_, Self>],
         out: &mut Buffer,
     ) -> Result<()> {
-        rheon_layers_base::CopyRows::copy_rows(self, batch, width, from, out)
+        rheon_layers::base::CopyRows::copy_rows(self, batch, width, from, out)
     }
 }
 

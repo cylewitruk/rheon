@@ -6,13 +6,15 @@ use rheon_core::{
     Backend, DType, DeviceBuffer as _, Error, GatherRows as _, QuantFormat, Result, TableRows,
     TensorDesc, TensorView, WeightArithmetic, ir::Effect,
 };
-use rheon_layers_base::{
-    BiasedLinear, Binary, Elementwise, Embedding, KeptTensor, NormParams, Product, RmsNormOnce,
-    SlotVisit, Term, TermSlot, borrow_slot,
+use rheon_layers::{
+    base::{
+        BiasedLinear, Binary, Elementwise, Embedding, KeptTensor, NormParams, Product, RmsNormOnce,
+        SlotVisit, Term, TermSlot, borrow_slot,
+    },
+    embed::{GateParams, NGramHash, NGramIds, StreamGate},
+    residual::Streams,
+    ssm::{ShortConv, ShortConvParams},
 };
-use rheon_layers_embed::{GateParams, NGramHash, NGramIds, StreamGate};
-use rheon_layers_residual::Streams;
-use rheon_layers_ssm::{ShortConv, ShortConvParams};
 use rheon_states::{Access, Either, Held, Or, Recurrent, RecurrentParams, State};
 
 /// A part that adds to the streams what it makes of the step's tokens and a state of its own, of a model whose states are `S`.

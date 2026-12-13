@@ -11,8 +11,7 @@ use rheon_core::{
     Backend, CacheRows, Completion as _, DType, Queue as _, ReadBack, TensorDesc,
     TensorSource as _, TensorView, ir::Effect,
 };
-use rheon_layers_attn::Weighting;
-use rheon_layers_base::Linear;
+use rheon_layers::{attn::Weighting, base::Linear};
 use rheon_mixers::Passed;
 use rheon_quant_fp::BlockFloat;
 use rheon_states::{Access, Held, Or, Place, RowTensor, State};

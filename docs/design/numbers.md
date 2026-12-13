@@ -49,7 +49,7 @@ For supported models and settings. What anyone plugs in has the promises its tes
   each weight rounded to `bf16` for its product with the value, as the authors' kernel does. `Native` scores the index in `f32` and
   reads `Wide`.
 - In `Native`, GLM-5's forward products are `Fused`, except those of heads' maps, and attention rounds `Once` for every row.
-  Native attention that rounds `Staged` is refused (`rheon-layers-attn`).
+  Native attention that rounds `Staged` is refused (`rheon_layers::attn`).
 - Rounded weights and product limits belong to replays. A native config with product limits is refused.
 - A backend may support one profile only: the CUDA backend answers `Unsupported` for replays.
 - *Constraint, not built:* profiles carry no version yet. Saved state and measurements that outlive a process must name the
@@ -59,7 +59,7 @@ For supported models and settings. What anyone plugs in has the promises its tes
 
 - **Exact traits** record that a family's kernels give a row the same result whatever other rows, or how many, share the
   call. `ExactOn` (`rheon-core`) is the engine-level bound; families claim `ExactLinear`, `ExactFeedForward`,
-  `ExactLatentAttention`, `ExactResidual`, `ExactMoe`, `ExactRoutes` and others in their `layers-*` crates. Fixtures prove the
+  `ExactLatentAttention`, `ExactResidual`, `ExactMoe`, `ExactRoutes` and others in their modules of `rheon-layers`. Fixtures prove the
   claim; the trait only records it.
 - **Tests decide where it is qualified:** which shapes, widths and hosts. A host is qualified for an operation if it gives
   the same bytes as the others that may do it. Two kinds of GPU may qualify for experts and not for attention; being qualified

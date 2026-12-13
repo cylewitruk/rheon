@@ -9,11 +9,11 @@ use rheon_core::{
     TableRows, TensorDesc, TensorSource as _, TensorView, WeightArithmetic, ir::Effect,
 };
 use rheon_decoder::{NGrams, NGramsParams, NGramsTerms, NGramsWeights, Tables, TokenPart};
-use rheon_layers_base::{
-    Embedding, KeptTensor, Linear, NoTerm, NormParams, Product, RmsNormOnce as _,
+use rheon_layers::{
+    base::{Embedding, KeptTensor, Linear, NoTerm, NormParams, Product, RmsNormOnce as _},
+    embed::{GateParams, NGramHash, NGramIds as _, StreamGate as _},
+    residual::Streams,
 };
-use rheon_layers_embed::{GateParams, NGramHash, NGramIds as _, StreamGate as _};
-use rheon_layers_residual::Streams;
 use rheon_states::{Access, Held, Place, Recurrent, State as _};
 use rheon_testing::host::HostRows;
 use rheon_weights_safetensors::Safetensors;

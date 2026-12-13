@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use objc2_metal::MTLComputePipelineState as _;
 use rheon_core::{DType, Error, Result, TensorDesc, TensorView, backend::DeviceBuffer as _};
-use rheon_layers_base::{ChooseTokens, Choosing, kernel_chooses, kernel_counts, kernel_settings};
+use rheon_layers::base::{ChooseTokens, Choosing, kernel_chooses, kernel_counts, kernel_settings};
 use rheon_sample::Chooser;
 
 use crate::{

@@ -19,8 +19,10 @@ use rheon_core::{
 };
 use rheon_experts::{Faded, Fading, OnDemand, Reader as _, Recording, Stacks};
 use rheon_experts_ssd::{Disks, Origin as _, Source, contiguous};
-use rheon_layers_base::Reads;
-use rheon_layers_moe::{Pick, Score, check_reads};
+use rheon_layers::{
+    base::Reads,
+    moe::{Pick, Score, check_reads},
+};
 use rheon_parallel_expert::Placement;
 use rheon_predict::{Far, Gate, Lookahead};
 use serde::de::DeserializeOwned;

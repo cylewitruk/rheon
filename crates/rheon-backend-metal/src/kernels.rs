@@ -494,10 +494,7 @@ pub enum Family {
     #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     Quantized,
     /// Quantized products of rows that each have a matrix of their own.
-    #[cfg_attr(
-        not(all(any(feature = "moe", feature = "attn"), feature = "quant-mlx")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     Picked,
     /// rheon's quantized products, for any number of rows.
     #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
@@ -506,7 +503,6 @@ pub enum Family {
     #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     Palette,
     /// The sum of a product's parts.
-    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     SplitSum,
     /// Dense products of one row.
     Vector,
@@ -517,35 +513,26 @@ pub enum Family {
     /// rheon's norms, after MLX's.
     Norm,
     /// Dense products as [`Vector`](Self::Vector) has them, of a matrix whose rows and columns are exchanged.
-    #[cfg_attr(not(feature = "moe"), allow(dead_code))]
     Exchanged,
     /// rheon's activations.
-    #[cfg_attr(not(feature = "ffn"), allow(dead_code))]
     Ffn,
     /// rheon's routes and rows of experts.
-    #[cfg_attr(not(feature = "moe"), allow(dead_code))]
     Moe,
     /// Products with a matrix that is computed.
-    #[cfg_attr(not(feature = "attn"), allow(dead_code))]
     Matrix,
     /// Softmax.
-    #[cfg_attr(not(feature = "attn"), allow(dead_code))]
     Softmax,
     /// rheon's attention.
-    #[cfg_attr(not(feature = "attn"), allow(dead_code))]
     Attn,
     /// rheon's reading of keys and values, by places or by picks.
-    #[cfg_attr(not(feature = "attn"), allow(dead_code))]
     Attend,
     /// rheon's residuals.
-    #[cfg_attr(not(feature = "residual"), allow(dead_code))]
     Residual,
     /// Work that nobody needs.
     Awake,
     /// rheon's choices of picks.
     Choose,
     /// rheon's rows in blocks of small floats.
-    #[cfg_attr(not(feature = "base"), allow(dead_code))]
     Blocks,
     /// rheon's products with matrices of small floats in blocks.
     #[cfg_attr(not(feature = "quant-fp"), allow(dead_code))]
@@ -554,7 +541,6 @@ pub enum Family {
     #[cfg_attr(not(feature = "quant-fp"), allow(dead_code))]
     FpMlx,
     /// rheon's recurrences.
-    #[cfg_attr(not(feature = "ssm"), allow(dead_code))]
     Ssm,
 }
 
@@ -806,7 +792,6 @@ pub struct Kernels {
     addresses: bool,
     compiled: Mutex<HashMap<Kernel, Pipeline>>,
     /// Whether the SIMD groups' matrices compute as tiled kernels take them to, once it's asked.
-    #[cfg(feature = "base")]
     tiles: Mutex<Option<bool>>,
     /// A template that fails.
     #[cfg(test)]
@@ -820,7 +805,6 @@ impl Kernels {
             addresses: device.argumentBuffersSupport() == MTLArgumentBuffersTier::Tier2,
             device,
             compiled: Mutex::default(),
-            #[cfg(feature = "base")]
             tiles: Mutex::default(),
             #[cfg(test)]
             broken: Mutex::default(),
@@ -829,7 +813,6 @@ impl Kernels {
 
     /// Whether the SIMD groups' matrices compute as tiled kernels take them to: `qualify`'s answer, asked once, others
     /// waiting.
-    #[cfg(feature = "base")]
     pub fn tiles(&self, qualify: impl FnOnce() -> Result<bool>) -> Result<bool> {
         let mut tiles = self.tiles.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(tiles) = *tiles {
@@ -841,14 +824,14 @@ impl Kernels {
     }
 
     /// The names of the kernels compiled so far.
-    #[cfg(all(test, feature = "moe", feature = "quant-mlx"))]
+    #[cfg(all(test, feature = "quant-mlx"))]
     pub fn names(&self) -> Vec<String> {
         let compiled = self.compiled.lock().unwrap_or_else(PoisonError::into_inner);
         compiled.keys().map(Kernel::to_string).collect()
     }
 
     /// The same device's kernels, as a device that reads nothing by address has them.
-    #[cfg(all(test, feature = "moe"))]
+    #[cfg(test)]
     pub fn without_addresses(&self) -> Self {
         Self {
             addresses: false,
@@ -857,7 +840,7 @@ impl Kernels {
     }
 
     /// Makes kernels fail from now on: one, or all of a template.
-    #[cfg(all(test, feature = "base"))]
+    #[cfg(test)]
     pub fn break_kernel(&self, name: &'static str) {
         *self.broken.lock().unwrap_or_else(PoisonError::into_inner) = Some(name);
     }

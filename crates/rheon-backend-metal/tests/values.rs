@@ -9,7 +9,7 @@ use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{
     DType, Dense, DenseMatrix, TensorDesc, TensorSource as _, TensorView, WeightArithmetic,
 };
-use rheon_layers_base::{
+use rheon_layers::base::{
     Binary, Elementwise, GroupedLinear, Linear, NormParams, RmsNormOnce, Unary,
 };
 use rheon_testing::{

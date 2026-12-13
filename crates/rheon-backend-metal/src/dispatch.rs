@@ -23,7 +23,6 @@ use crate::{
 };
 
 /// The most bytes that Metal takes with a launch.
-#[cfg_attr(not(feature = "moe"), allow(dead_code))]
 const INLINE: usize = 4096;
 
 /// The size of a launch.
@@ -66,7 +65,7 @@ impl fmt::Debug for Found {
 
 impl Found {
     /// The buffers of `leases`, which are loaded.
-    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
+    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     pub fn new(leases: Vec<Lease<Backend>>) -> Self {
         let held = leases.iter();
         let held = held.map(|lease| (Arc::clone(&lease.buffer().0), Use::Read));
@@ -153,24 +152,19 @@ impl Arguments {
     }
 
     /// Adds what the kernel reads by an address that is in another argument.
-    #[cfg_attr(
-        not(all(any(feature = "moe", feature = "attn"), feature = "quant-mlx")),
-        allow(dead_code)
-    )]
     pub fn reached(mut self, view: View) -> Self {
         self.reached.push(view);
         self
     }
 
     /// Adds what the kernel finds by itself.
-    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
+    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     pub fn found(mut self, found: Arc<Found>) -> Self {
         self.found = Some(found);
         self
     }
 
     /// Adds a word that the kernel sets if what it `means` has happened. Then its batch fails.
-    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
     pub fn flag(mut self, backend: &Backend, index: usize, means: &'static str) -> Result<Self> {
         let word = Arc::new(Allocation::new(backend, size_of::<u32>())?);
         let view = View::from(Arc::clone(&word));
@@ -179,10 +173,6 @@ impl Arguments {
     }
 
     /// Adds a table that the kernel reads, as its bytes: with the launch if Metal takes it there, else as a buffer.
-    #[cfg_attr(
-        not(any(feature = "moe", all(feature = "attn", feature = "quant-mlx"))),
-        allow(dead_code)
-    )]
     pub fn table(self, backend: &Backend, index: usize, bytes: Vec<u8>) -> Result<Self> {
         if (1..=INLINE).contains(&bytes.len()) {
             return Ok(self.bytes(index, bytes));

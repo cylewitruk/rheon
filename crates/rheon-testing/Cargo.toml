@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 half.workspace = true
 rheon-core.workspace = true
-rheon-layers-base.workspace = true
+rheon-layers.workspace = true
 rheon-weights-safetensors.workspace = true
 
 [lints]

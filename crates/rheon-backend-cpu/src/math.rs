@@ -1,11 +1,6 @@
 //! Scalar math shared by the kernels, in `f32`.
-#![allow(dead_code, reason = "each set of features uses a part of it")]
 
-#[cfg(feature = "base")]
-use rheon_layers_base::Unary;
-
-#[cfg(feature = "ffn")]
-use rheon_layers_ffn::SwigluRounding;
+use rheon_layers::{base::Unary, ffn::SwigluRounding};
 
 use crate::element::Element;
 
@@ -51,11 +46,10 @@ pub fn rms_norm_once(t: Element, x: &[f32], weight: &[f32], eps: f32) -> Vec<f32
         .collect()
 }
 
-/// [`rheon_layers_base::softmax`] of a copy.
-#[cfg(feature = "base")]
+/// [`rheon_layers::base::softmax`] of a copy.
 pub fn softmax(x: &[f32]) -> Vec<f32> {
     let mut x = x.to_vec();
-    rheon_layers_base::softmax(&mut x);
+    rheon_layers::base::softmax(&mut x);
     x
 }
 
@@ -71,7 +65,6 @@ pub fn maximum(x: f32, y: f32) -> f32 {
 
 /// SwiGLU's activation with the inputs clamped to a limit in `T`, rounded as `rounding` says, times a pick's `weight` in `f32` before
 /// its last rounding.
-#[cfg(feature = "ffn")]
 pub fn swiglu(
     t: Element,
     gate: f32,
@@ -91,7 +84,6 @@ pub fn swiglu(
 }
 
 /// `op` of `v`, not rounded. Its limits are rounded to `t`.
-#[cfg(feature = "base")]
 pub fn unary(t: Element, op: Unary, v: f32) -> f32 {
     match op {
         Unary::Copy => v,

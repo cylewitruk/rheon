@@ -3,7 +3,7 @@ use std::{fmt, marker::PhantomData, sync::Arc};
 use rheon_core::{
     Backend, CacheRows, DType, Error, QuantFormat, Result, TensorDesc, WeightArithmetic,
 };
-use rheon_layers_base::{
+use rheon_layers::base::{
     CopyRows, Embedding, SlotVisit, Term, TermSlot, TermUse, borrow_slot, check_slot, product_with,
 };
 

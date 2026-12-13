@@ -16,11 +16,13 @@ use rheon_core::{
     WeightArithmetic::{self, Fused, Rounded, Stored},
 };
 use rheon_experts::{OnDemand, Resident, SourceReader};
-use rheon_layers_base::{BiasedLinear, Embedding, Linear, Operation, Usage, reading};
-use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
-use rheon_layers_moe::{
-    MoeBlock, MoeExperts, MoeRouted, MoeRouter as _, Normalize, Own, RouterParams, RouterWeights,
-    Swiglu, pick_order, request,
+use rheon_layers::{
+    base::{BiasedLinear, Embedding, Linear, Operation, Usage, reading},
+    ffn::{SwigluArithmetic, SwigluParams},
+    moe::{
+        MoeBlock, MoeExperts, MoeRouted, MoeRouter as _, Normalize, Own, RouterParams,
+        RouterWeights, Swiglu, pick_order, request,
+    },
 };
 use rheon_quant_mlx::{
     Affine, AffineLayout, AffineParams, AffineTensors,
@@ -1191,7 +1193,6 @@ fn wide_experts_are_picked_and_routed_as_quantized_ones() {
 }
 
 /// Each matrix of experts of either kind alone, as `moe_experts` launches it, for picks in groups of four and alone.
-#[cfg(feature = "matrix-products")]
 #[test]
 fn matrix_products_of_either_kind_are_as_quantized_ones() {
     let backend = Backend::new().unwrap();

@@ -5,7 +5,7 @@ mod common;
 
 use common::{fixture, near, run};
 use rheon_backend_cpu::Buffer;
-use rheon_layers_base::{AdamParams, AdamStep as _};
+use rheon_layers::base::{AdamParams, AdamStep as _};
 
 fn reference(name: &str) -> Vec<f32> {
     fixture("reference_adam", name)

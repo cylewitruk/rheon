@@ -6,7 +6,7 @@ use rheon_core::{
     BlockEncoding, DType, DenseMatrix, DenseTensors, Error, HostMatrix as _, Layout as _,
     Minifloat, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic, backend::Backend as _,
 };
-use rheon_layers_base::{Operation, Usage};
+use rheon_layers::base::{Operation, Usage};
 use rheon_quant_fp::{BlockLayout, BlockTensors};
 
 use crate::{

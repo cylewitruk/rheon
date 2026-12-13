@@ -13,9 +13,11 @@ use rheon_core::{
     Backend, BufferId, Commit, DeviceBuffer as _, Error, Result, SequenceState, TensorDesc,
     ir::{Effect, StateUse},
 };
-use rheon_layers_attn::{CacheRows, IndexState, LatentState, PooledIndex};
-use rheon_layers_base::DecideTokens;
-use rheon_layers_ssm::DeltaState;
+use rheon_layers::{
+    attn::{CacheRows, IndexState, LatentState, PooledIndex},
+    base::DecideTokens,
+    ssm::DeltaState,
+};
 use rheon_states::{Grown, GrownStep, RowTensor};
 
 use crate::{AttentionKind, Config};

@@ -8,7 +8,7 @@ use rheon_core::{
     Backend as _, Dense, Drive as _, ParamUse, TensorSource, TensorView,
     ir::{Block, PlanCtx, Seeds, StepShape, backward},
 };
-use rheon_layers_base::OnDevice;
+use rheon_layers::base::OnDevice;
 use rheon_sample::{Chooser, Limit, Mode, Penalties, Sampling, TokenEngine};
 use rheon_sched_single::{Engine, Settings};
 use rheon_weights_safetensors::Safetensors;

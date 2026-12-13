@@ -1,5 +1,4 @@
 //! Work shared out among the host's cores.
-#![allow(dead_code, reason = "each set of features uses a part of it")]
 
 use std::{
     panic,

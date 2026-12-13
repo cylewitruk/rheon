@@ -1,7 +1,7 @@
 //! Rows rounded, or packed, in blocks of small floats.
 
 use rheon_core::{BlockEncoding, DType, Error, Minifloat, Result, ScaleRule};
-use rheon_layers_base::{RoundBlocks, check_pack_blocks, check_round_blocks};
+use rheon_layers::base::{RoundBlocks, check_pack_blocks, check_round_blocks};
 
 use crate::{
     Backend, Batch, Buffer,

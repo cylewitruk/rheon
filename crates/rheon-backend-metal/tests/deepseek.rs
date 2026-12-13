@@ -6,7 +6,7 @@
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_metal::Backend;
 use rheon_core::{DType, Profile};
-use rheon_layers_attn::Weighting;
+use rheon_layers::attn::Weighting;
 use rheon_testing::values::{floats, near_largest as near};
 use std::collections::BTreeMap;
 

@@ -21,29 +21,31 @@ use rheon_core::{
     lower::LowerCx,
     sequence::StepSequence,
 };
-use rheon_layers_attn::{
-    CacheRows, Chunk, ExactLatentAttention, IndexWeights, LatentAttention, LatentWeights, Rounding,
+use rheon_layers::{
+    attn::{
+        CacheRows, Chunk, ExactLatentAttention, IndexWeights, LatentAttention, LatentWeights,
+        Rounding,
+    },
+    base::{
+        Add, CopyRows, DecideTokens, Embedding, ExactLinear, ExactTerm, Fill, Gather, Linear,
+        NoTerm, NormParams, RmsNorm, SlotVisit, Term, TermRecords, TermSlot, borrow_slot,
+        check_slot,
+        load::{self, check_matrix, f32s, values},
+        product_with, within,
+    },
+    ffn::{ExactFeedForward, FeedForward, SwigluParams, SwigluTerms, SwigluWeights, swiglu_slots},
+    moe::{
+        Best, ExactExperts, ExactRouted, ExactRoutes, Fused, MoeCombine, MoeRouter, OfScores,
+        OfScoresParams, OnHost, Own, Parted, PartedParams, PartedWeights, RouteBoundary,
+        RouteSteps, RoutedParts, RouterParams, RouterWeights, Routes, RunsExperts, RunsRouted,
+        Sigmoid, Swiglu, boundaries,
+    },
+    residual::{
+        ExactResidual, HyperConnections, HyperWeights, NormRounding, Plain, PlainParams,
+        PlainWeights, Residual, Streams as _,
+    },
+    ssm::{DeltaAttention, DeltaWeights, ExactDeltaAttention},
 };
-use rheon_layers_base::{
-    Add, CopyRows, DecideTokens, Embedding, ExactLinear, ExactTerm, Fill, Gather, Linear, NoTerm,
-    NormParams, RmsNorm, SlotVisit, Term, TermRecords, TermSlot, borrow_slot, check_slot,
-    load::{self, check_matrix, f32s, values},
-    product_with, within,
-};
-use rheon_layers_ffn::{
-    ExactFeedForward, FeedForward, SwigluParams, SwigluTerms, SwigluWeights, swiglu_slots,
-};
-use rheon_layers_moe::{
-    Best, ExactExperts, ExactRouted, ExactRoutes, Fused, MoeCombine, MoeRouter, OfScores,
-    OfScoresParams, OnHost, Own, Parted, PartedParams, PartedWeights, RouteBoundary, RouteSteps,
-    RoutedParts, RouterParams, RouterWeights, Routes, RunsExperts, RunsRouted, Sigmoid, Swiglu,
-    boundaries,
-};
-use rheon_layers_residual::{
-    ExactResidual, HyperConnections, HyperWeights, NormRounding, Plain, PlainParams, PlainWeights,
-    Residual, Streams as _,
-};
-use rheon_layers_ssm::{DeltaAttention, DeltaWeights, ExactDeltaAttention};
 
 use crate::{
     AttentionKind, Choices, Config, Coverage, Decided, FeedForwardKind, LayerView, State,
@@ -1224,7 +1226,7 @@ where
         let mut picks = None;
         if let Some(read) = read {
             let [logits] = push(&mut plan, own, Block::Head, &[read]);
-            // Lowered by a [`Picker`](rheon_layers_base::Picker).
+            // Lowered by a [`Picker`](rheon_layers::base::Picker).
             if cx.picked() {
                 let [best] = push(&mut plan, own, Block::Best, &[logits]);
                 picks = Some(best);
@@ -2223,7 +2225,7 @@ fn push<B: Backend, const N: usize>(
 /// use rheon_arch_glm5::{Glm5, Parts, Preset};
 /// use rheon_backend_cpu::Backend;
 /// use rheon_core::{Dense, ExpertStore, Result, capability::ExactOn};
-/// use rheon_layers_moe::{OfScores, Parted, Pick, Sigmoid};
+/// use rheon_layers::moe::{OfScores, Parted, Pick, Sigmoid};
 ///
 /// struct Mine;
 ///

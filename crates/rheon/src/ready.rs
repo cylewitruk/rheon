@@ -47,8 +47,10 @@ use rheon_core::{
     lower::Lower,
     pass::{Pass, Takes},
 };
-use rheon_layers_base::{BestTokens, ChoosingOn, OnHost};
-use rheon_layers_moe::{MoeCombine, RunsExperts};
+use rheon_layers::{
+    base::{BestTokens, ChoosingOn, OnHost},
+    moe::{MoeCombine, RunsExperts},
+};
 use rheon_parallel_expert::{
     Answers, Copied, Exchange, ExpertParallel, ExpertTensors, Marks, Placement, Reads,
 };

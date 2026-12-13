@@ -10,20 +10,14 @@ use rheon_core::{
     Batch as _, DType, Error, HostMatrix as _, RecordPart, Result, TensorDesc, TensorView,
     WeightArithmetic,
 };
-#[cfg(any(feature = "moe", feature = "attn"))]
-use rheon_layers_base::Read;
-#[cfg(feature = "moe")]
-use rheon_layers_base::Reading;
-use rheon_layers_base::{CheckedCell, Operand, Operation, Usage, checked};
+use rheon_layers::base::{CheckedCell, Operand, Operation, Read, Reading, Usage, checked};
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, palette};
 
-#[cfg(feature = "moe")]
-use crate::dispatch::Found;
 use crate::{
     Backend, Batch, Buffer,
     access::Use,
     base::{self, Format, Launch, Matrix, Scalar, Size, Stored, constant},
-    dispatch::{Arguments, Grid},
+    dispatch::{Arguments, Found, Grid},
     kernels::{Family, Kernel},
     memory::{Allocation, View},
 };
@@ -75,25 +69,20 @@ enum Rounded {
 }
 
 /// Bytes of an entry of a table of places of matrices whose scales and biases aren't a palette.
-#[cfg(any(feature = "moe", feature = "attn"))]
 const PLACE: usize = 24;
 
 /// The same of those whose scales and biases are.
-#[cfg(feature = "moe")]
 const PALETTED_PLACE: usize = PLACE_BYTES;
 
 /// Bytes of the largest entry of a table of places.
-#[cfg(any(feature = "moe", feature = "attn"))]
 const PLACE_BYTES: usize = 32;
 
 /// A matrix's entry of a table of places.
-#[cfg(any(feature = "moe", feature = "attn"))]
 struct Place {
     bytes: [u8; PLACE_BYTES],
     len: usize,
 }
 
-#[cfg(any(feature = "moe", feature = "attn"))]
 impl Place {
     /// Its bytes.
     fn bytes(&self) -> &[u8] {
@@ -117,11 +106,9 @@ const DECODERS: usize = 256;
 const EACH: usize = 8;
 
 /// The same of a table of routed matrices to decode.
-#[cfg(feature = "moe")]
 const ROUTED_DECODING: usize = 32;
 
 /// The most picks of a route whose decoder compares each pick with those before it, rather than listing the experts picked first.
-#[cfg(feature = "moe")]
 const SCANNED: usize = 64;
 
 impl Quantized {
@@ -131,7 +118,6 @@ impl Quantized {
     }
 
     /// Whether one launch takes both.
-    #[cfg(any(feature = "moe", feature = "attn"))]
     pub fn is_like(&self, other: &Self) -> bool {
         self.shape == other.shape
     }
@@ -147,7 +133,6 @@ impl Quantized {
     }
 
     /// Its entry of a table of places: the addresses of its parts, and if it's paletted, the width and offset of its indices.
-    #[cfg(any(feature = "moe", feature = "attn"))]
     fn place(&self) -> Place {
         let mut place = Place {
             bytes: [0; PLACE_BYTES],
@@ -276,13 +261,11 @@ impl Shape {
     }
 
     /// `x · Wᵀ` with the stored weights, for picks of a gather.
-    #[cfg(feature = "moe")]
     fn gathered_stored(&self, rows: usize) -> Launch {
         self.picks_stored(rows, "picked_qmv", [])
     }
 
     /// `x · Wᵀ`, or `x · W` if it's `transposed`, with the stored weights of matrices that take turns. `None` if no kernel does.
-    #[cfg(feature = "attn")]
     fn turns_stored(&self, rows: usize, transposed: bool) -> Option<Launch> {
         let (alone, kernel) = if transposed {
             let kernel = self.kernel_of(Family::Picked, "turns_qvm", []);
@@ -301,7 +284,6 @@ impl Shape {
     }
 
     /// The same for picks that the kernel looks up.
-    #[cfg(feature = "moe")]
     fn routed_stored(&self, rows: usize, own: bool) -> Launch {
         self.picks_stored(rows, "routed_qmv", [&own])
     }
@@ -333,7 +315,6 @@ impl Shape {
         }
     }
 
-    #[cfg(feature = "moe")]
     fn picks_stored<const N: usize>(
         &self,
         rows: usize,
@@ -350,7 +331,6 @@ impl Shape {
     }
 
     /// `x · Wᵀ` with rounded weights, for picks of a sorted gather.
-    #[cfg(feature = "moe")]
     fn gathered_rounded(&self, rows: usize) -> Launch {
         let sizes: [&dyn fmt::Display; 6] = [&16, &32, &32, &1, &2, &true];
         let aligned = [
@@ -406,7 +386,6 @@ impl Shape {
     }
 
     /// Bytes of an entry of a table of places of such matrices.
-    #[cfg(feature = "moe")]
     const fn place(&self) -> usize {
         if self.paletted { PALETTED_PLACE } else { PLACE }
     }
@@ -477,7 +456,6 @@ const fn bits_of(scalar: Scalar) -> &'static str {
 /// Each of `matrices` as its usage's product reads it, if any is decoded: as it is, or decoded to its plain layout. Those decoded are all
 /// decoded in one launch, into scratch that the batch holds until it completes, with as many rows more as `qmv_quad` reads past them.
 /// `None`, recording and allocating nothing, if every one is read as it is. Fails, recording nothing, if one isn't read either way.
-#[cfg(any(feature = "moe", feature = "attn"))]
 pub fn read_all<'a, I>(
     backend: &Backend,
     batch: &mut Batch,
@@ -498,7 +476,7 @@ where
     let checked: Vec<_> = matrices
         .map(|(matrix, usage)| checked(backend, usage, matrix))
         .collect::<Result<_>>()?;
-    rheon_layers_base::read_all(checked, |paletted| decode(backend, batch, paletted))
+    rheon_layers::base::read_all(checked, |paletted| decode(backend, batch, paletted))
 }
 
 /// Records `product` with `matrix` as `usage`'s product reads it: as it is, or after a decode as [`read_all`] decodes it, the two
@@ -515,7 +493,7 @@ fn with_read<T>(
         return product(batch, matrix);
     }
     batch.atomically(|batch| {
-        let read = rheon_layers_base::read(checked, |matrix| {
+        let read = rheon_layers::base::read(checked, |matrix| {
             let mut decoded = decode(backend, batch, &[matrix])?;
             (decoded.pop()).ok_or_else(|| Error::Shape("a matrix decoded".into()))
         })?;
@@ -990,7 +968,6 @@ unsafe fn fused_rows(
 /// # Safety
 ///
 /// As for [`picked`].
-#[cfg(feature = "moe")]
 unsafe fn fused_picked(
     backend: &Backend,
     batch: &mut Batch,
@@ -1055,7 +1032,6 @@ unsafe fn fused_picked(
 /// # Safety
 ///
 /// `x` must hold the rows that are named, and `out` one for each. `size` must be that of `out`, and fit each matrix.
-#[cfg(feature = "moe")]
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 pub unsafe fn picked(
     backend: &Backend,
@@ -1093,7 +1069,6 @@ pub unsafe fn picked(
 /// # Safety
 ///
 /// As for [`picked`].
-#[cfg(feature = "moe")]
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 unsafe fn read_picked(
     backend: &Backend,
@@ -1146,7 +1121,6 @@ unsafe fn read_picked(
 /// # Safety
 ///
 /// `x` and `out` must hold the rows of `size`, which must fit each matrix. The matrices must not be records'.
-#[cfg(feature = "attn")]
 pub unsafe fn turns(
     backend: &Backend,
     batch: &mut Batch,
@@ -1187,7 +1161,6 @@ pub unsafe fn turns(
 /// # Safety
 ///
 /// As for [`turns`].
-#[cfg(feature = "attn")]
 unsafe fn read_turns(
     backend: &Backend,
     batch: &mut Batch,
@@ -1218,7 +1191,6 @@ unsafe fn read_turns(
 }
 
 /// Where a matrix of each of a layer's experts is: the addresses of its parts, or zeros. All are [alike](Quantized::is_like).
-#[cfg(feature = "moe")]
 #[derive(Debug)]
 pub struct Places {
     shape: Shape,
@@ -1229,7 +1201,6 @@ pub struct Places {
     table: View,
 }
 
-#[cfg(feature = "moe")]
 impl Places {
     /// Where `matrices` are. `None` if there are none, or if one isn't quantized, like the others (their scales and biases paletted or
     /// not, as the others'), and for activations of type `dtype`.
@@ -1266,7 +1237,7 @@ impl Places {
         ]
         .map(|arithmetic| {
             let usage = Usage::new(Operation::Routed, shape.scalar.dtype(), arithmetic);
-            let read = rheon_layers_base::reading(backend, usage, &layout).ok();
+            let read = rheon_layers::base::reading(backend, usage, &layout).ok();
             read.map(|read| matches!(read, Reading::Decode(_)))
         });
         Ok(Some(Self {
@@ -1310,7 +1281,6 @@ impl Places {
 }
 
 /// A route on the device, as `route` of `moe.metal` writes it.
-#[cfg(feature = "moe")]
 #[derive(Clone, Debug)]
 pub struct Picks {
     /// For each row, its picks' ids and then their weights.
@@ -1321,7 +1291,6 @@ pub struct Picks {
 
 /// The plain places of a routed matrix whose places are paletted, for the experts that a route's picks name: a table of an entry per
 /// expert, whose picked experts' scales and biases are decoded into `scratch`.
-#[cfg(feature = "moe")]
 #[derive(Clone, Debug)]
 pub struct Decoded {
     table: View,
@@ -1335,7 +1304,6 @@ pub struct Decoded {
 /// # Safety
 ///
 /// The route must hold `total` picks, and `found` all that `places` says.
-#[cfg(feature = "moe")]
 pub unsafe fn decode_routed<const N: usize>(
     backend: &Backend,
     batch: &mut Batch,
@@ -1449,7 +1417,6 @@ pub unsafe fn decode_routed<const N: usize>(
 /// # Safety
 ///
 /// `x`, `out` and the route must hold their rows, as many as `size` has picks, and `found` all that `places` says.
-#[cfg(feature = "moe")]
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 pub unsafe fn routed(
     backend: &Backend,
@@ -1503,7 +1470,6 @@ pub unsafe fn routed(
 /// # Safety
 ///
 /// `x` and `out` must hold the rows of `size`, which must fit the matrix.
-#[cfg(feature = "moe")]
 pub unsafe fn gathered(
     backend: &Backend,
     batch: &mut Batch,
@@ -1525,7 +1491,6 @@ pub unsafe fn gathered(
 /// # Safety
 ///
 /// As for [`gathered`].
-#[cfg(feature = "moe")]
 unsafe fn read_gathered(
     backend: &Backend,
     batch: &mut Batch,
@@ -1880,17 +1845,14 @@ mod tests {
 
     use crate::base::view as all_of;
 
-    #[cfg(feature = "attn")]
-    use super::turns;
     use super::{
         AffineLayout, AffineParams, AffineTensors, Allocation, Arc, Backend, Batch, Buffer, Error,
         Grid, Operation, Quantized, RecordPart, Result, Rounded, Scalar, Shape, Size, Stored,
-        Usage, Use, View, decode_with, paletted_matrix, parts, product, quantized, reads,
+        Usage, Use, View, decode_with, paletted_matrix, parts, product, quantized, reads, turns,
     };
 
     /// A call of two dense experts and a quantized one: the dense pair is one listed launch and the quantized one another; each writes
     /// its own rows, the bytes of a call per expert.
-    #[cfg(feature = "moe")]
     #[test]
     fn dense_runs_are_listed_beside_quantized_experts() {
         use rheon_core::DenseMatrix;
@@ -1990,7 +1952,6 @@ mod tests {
     }
 
     /// A matrix of made-up values, its scales and biases a palette if `paletted`.
-    #[cfg(feature = "attn")]
     fn made(
         backend: &Backend,
         dtype: DType,
@@ -2031,7 +1992,6 @@ mod tests {
         paletted_matrix(backend, tensors, 0, params, [rows, cols]).unwrap()
     }
 
-    #[cfg(feature = "attn")]
     fn encode(dtype: DType, values: impl Iterator<Item = f32>) -> Vec<u8> {
         let bytes = values.map(|v| match dtype {
             DType::F32 => v.to_le_bytes().to_vec(),
@@ -2041,7 +2001,6 @@ mod tests {
     }
 
     /// Each row as if its matrix were the only one. Where no kernel takes them together, none is recorded.
-    #[cfg(feature = "attn")]
     #[test]
     fn rows_that_take_turns_equal_products_alone() {
         // With a table that goes with the launch, and one that is a buffer.
@@ -2050,7 +2009,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "attn")]
     fn rows_take_turns(heads: usize) {
         let backend = Backend::new().unwrap();
         for (transposed, shape, bits, group, together) in [
@@ -2495,7 +2453,6 @@ mod tests {
     }
 
     /// A decode, or a product after it, that fails to record leaves nothing of either recorded.
-    #[cfg(feature = "moe")]
     #[test]
     fn a_product_that_fails_after_its_decode_records_nothing() {
         let params = AffineParams::new(4, 64).unwrap();
@@ -2768,7 +2725,6 @@ mod tests {
         f32.check(DType::BF16, Stored).unwrap_err();
     }
 
-    #[cfg(feature = "moe")]
     mod gathers {
         use crate::{
             affine::{fused_rows, gathered, picked},

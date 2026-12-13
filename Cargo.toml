@@ -32,13 +32,7 @@ rheon-backend-metal = { path = "crates/rheon-backend-metal" }
 rheon-quant-fp = { path = "crates/rheon-quant-fp" }
 rheon-quant-mlx = { path = "crates/rheon-quant-mlx" }
 rheon-experts = { path = "crates/rheon-experts" }
-rheon-layers-attn = { path = "crates/rheon-layers-attn" }
-rheon-layers-base = { path = "crates/rheon-layers-base" }
-rheon-layers-embed = { path = "crates/rheon-layers-embed" }
-rheon-layers-ffn = { path = "crates/rheon-layers-ffn" }
-rheon-layers-moe = { path = "crates/rheon-layers-moe" }
-rheon-layers-residual = { path = "crates/rheon-layers-residual" }
-rheon-layers-ssm = { path = "crates/rheon-layers-ssm" }
+rheon-layers = { path = "crates/rheon-layers" }
 rheon-settings = { path = "crates/rheon-settings" }
 rheon-states = { path = "crates/rheon-states" }
 rheon-weights-safetensors = { path = "crates/rheon-weights-safetensors" }

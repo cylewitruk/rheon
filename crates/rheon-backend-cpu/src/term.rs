@@ -3,7 +3,7 @@
 use std::cell::Cell;
 
 use rheon_core::{DType, Error, Result, TensorDesc, backend::DeviceBuffer as _};
-use rheon_layers_base::{AddTerm, LowRankBack, LowRankOuts, LowRankProduct, LowRankStacked};
+use rheon_layers::base::{AddTerm, LowRankBack, LowRankOuts, LowRankProduct, LowRankStacked};
 
 use crate::{Backend, Batch, Buffer, Command, back::Out, element::Element, math::dot};
 

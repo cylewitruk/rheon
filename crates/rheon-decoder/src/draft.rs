@@ -4,11 +4,13 @@ use rheon_core::{
     Backend, CacheRows, DType, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc,
     WeightArithmetic,
 };
-use rheon_layers_base::{
-    Binary, CopyRows, Elementwise, Linear, NormParams, RmsNormOnce, SlotVisit, Term, TermSlot,
-    borrow_slot, check_slot, product_with,
+use rheon_layers::{
+    base::{
+        Binary, CopyRows, Elementwise, Linear, NormParams, RmsNormOnce, SlotVisit, Term, TermSlot,
+        borrow_slot, check_slot, product_with,
+    },
+    residual::Streams,
 };
-use rheon_layers_residual::Streams;
 
 use crate::Layout;
 

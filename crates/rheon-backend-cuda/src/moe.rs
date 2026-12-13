@@ -8,12 +8,14 @@ use rheon_core::{
     WeightArithmetic,
     backend::{Backend as _, Batch as _, DeviceBuffer as _},
 };
-use rheon_layers_base::{Operation, Usage};
-use rheon_layers_ffn::SwigluParams;
-use rheon_layers_moe::{
-    ExactMoe, ExactRouter, ExpertRows, ExpertSteps, MoeBlock, MoeCombine, MoeExperts, MoeRouter,
-    PickRows, RouteSteps, RouterParams, RouterWeights, Sum, Swiglu, check_experts, check_router,
-    pick_order, pick_weights, served_decodes, swiglu_record,
+use rheon_layers::{
+    base::{Operation, Usage},
+    ffn::SwigluParams,
+    moe::{
+        ExactMoe, ExactRouter, ExpertRows, ExpertSteps, MoeBlock, MoeCombine, MoeExperts,
+        MoeRouter, PickRows, RouteSteps, RouterParams, RouterWeights, Sum, Swiglu, check_experts,
+        check_router, pick_order, pick_weights, served_decodes, swiglu_record,
+    },
 };
 
 use crate::{

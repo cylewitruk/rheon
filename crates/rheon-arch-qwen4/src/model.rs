@@ -17,20 +17,20 @@ use rheon_decoder::{
     StreamJoinWeights, Table, TableParams, TableWeights, Tables, Uses, Work,
 };
 use rheon_experts::{Part as StackedPart, Stacks};
-use rheon_layers_attn::{
-    AttendPicked, ExpandBlocks, PickBest, PoolKeys, RectifiedScores, Rotate, Softmax,
+use rheon_layers::{
+    attn::{AttendPicked, ExpandBlocks, PickBest, PoolKeys, RectifiedScores, Rotate, Softmax},
+    base::{
+        Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, Product, RmsNormOnce,
+    },
+    embed::{NGramHash, NGramIds, StreamGate},
+    ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
+    moe::{
+        MoeBlock, Normalize, OfScoresParams, OnHost, PartedParams, PartedWeights, RouteSteps,
+        Routes, RunsRouted, Swiglu,
+    },
+    residual::{GatedStreams, GatedWeights as StreamWeights, Residual},
+    ssm::{GatedDelta as DeltaOps, ShortConv},
 };
-use rheon_layers_base::{
-    Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, Product, RmsNormOnce,
-};
-use rheon_layers_embed::{NGramHash, NGramIds, StreamGate};
-use rheon_layers_ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights};
-use rheon_layers_moe::{
-    MoeBlock, Normalize, OfScoresParams, OnHost, PartedParams, PartedWeights, RouteSteps, Routes,
-    RunsRouted, Swiglu,
-};
-use rheon_layers_residual::{GatedStreams, GatedWeights as StreamWeights, Residual};
-use rheon_layers_ssm::{GatedDelta as DeltaOps, ShortConv};
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Either, GatedDelta, GatedGrouped, Grouped,
     Indexed, IndexedWeights, Mixer as MixerOf, Or, PartialRotary, RmsHeads, RmsHeadsWeights,

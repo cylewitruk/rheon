@@ -93,8 +93,10 @@ use rheon_core::{
 };
 use rheon_experts::Recording;
 use rheon_experts_ssd::{Reads as SourceReads, RowReads};
-use rheon_layers_base::{BestTokens, ChoosingOn, OnDevice, Reads};
-use rheon_layers_moe::{MoeCombine, RunsExperts};
+use rheon_layers::{
+    base::{BestTokens, ChoosingOn, OnDevice, Reads},
+    moe::{MoeCombine, RunsExperts},
+};
 use rheon_parallel_expert::{Copied, Exchange, FromCatalog, Marks, Placement};
 use rheon_predict::Accuracy;
 use rheon_transport::{Requests, Serves, inproc};

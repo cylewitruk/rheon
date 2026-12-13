@@ -9,9 +9,11 @@ use rheon_core::{
     TensorSource, TensorView, WeightArithmetic, escape, named,
 };
 use rheon_experts::{MemoryReader, OnDemand, SourceReader};
-use rheon_layers_base::{BiasedLinear, Embedding, Linear};
-use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
-use rheon_layers_moe::{MoeBlock, Own, Swiglu, request, swiglu_shapes};
+use rheon_layers::{
+    base::{BiasedLinear, Embedding, Linear},
+    ffn::{SwigluArithmetic, SwigluParams},
+    moe::{MoeBlock, Own, Swiglu, request, swiglu_shapes},
+};
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, AffineTensors, palette::Palette};
 use rheon_testing::{
     device::upload,

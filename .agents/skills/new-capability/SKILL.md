@@ -1,13 +1,13 @@
 ---
 name: new-capability
-description: Add a composable capability to rheon - a layer kind, op family, strategy, store, policy, predictor, transport or scheduler piece - as its own crate or module with trait-bound requirements, readable compile errors, compile-fail tests, build-time checks and composition invariance. Use when adding a new kind of layer or op, extracting a shared piece from one family for another, adding an optional feature or optimization, or changing a shared trait in core, plans or layers-* crates.
+description: Add a composable capability to rheon - a layer kind, op family, strategy, store, policy, predictor, transport or scheduler piece - as its own crate or module with trait-bound requirements, readable compile errors, compile-fail tests, build-time checks and composition invariance. Use when adding a new kind of layer or op, extracting a shared piece from one family for another, adding an optional feature or optimization, or changing a shared trait in core, plans or rheon-layers.
 ---
 
 # Add a capability
 
 Every feature, strategy or optimization is a capability whose types plug into a slot of `Engine<…>` or of a model, statically
 dispatched. A new engine-slot capability (a store, policy, predictor, transport, parallelism, scheduler) has its own crate; a variant of
-an existing op family (another norm, an activation, a residual kind) lives in that family's module and uses its existing feature. Read [`AGENTS.md`](../../../AGENTS.md)
+an existing op family (another norm, an activation, a residual kind) lives in that family's module of `rheon-layers`. Read [`AGENTS.md`](../../../AGENTS.md)
 first.
 
 ## 1. Find its place
@@ -16,11 +16,11 @@ first.
   rule). If one family has a variant, generalize it: one piece, named for what it does, that both families use, the first family's
   bytes unchanged.
 - **Name it for what it does,** never for the model that first needs it.
-- **Pick its home:** an op family's trait in a `layers-*` crate, its CPU implementation in `rheon-backend-cpu` (the reference), device
-  implementations in the backends; a mixer, residual or decoder part in `rheon-mixers`, `rheon-layers-residual`, `rheon-decoder`;
+- **Pick its home:** an op family's trait in its module of `rheon-layers`, its CPU implementation in `rheon-backend-cpu` (the reference), device
+  implementations in the backends; a mixer, residual or decoder part in `rheon-mixers`, `rheon_layers::residual`, `rheon-decoder`;
   stores, predictors, transports, parallelism and schedulers in their own crates. Model-specific constants and orders stay in the
   `arch-*` crate, passed in as values.
-- **When it changes a shared contract** (core, plans, a `layers-*` trait), hold it against three unlike families (for example a plain
+- **When it changes a shared contract** (core, plans, a `rheon-layers` trait), hold it against three unlike families (for example a plain
   one, one with unusual norms and inputs, one without attention): which would use it, which wouldn't, and why the contract still fits.
   Write that into the plan or design before building.
 - **A plan pass** names its lowerer, so composing passes composes their lowerers; the rewritten plan is validated, and every stage

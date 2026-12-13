@@ -12,9 +12,9 @@ truth; read the relevant ones before changing the design or the code.
   fixed rank numbers. Where hardware bears on a number (a timing, a rate, a budget), name its chip and memory ("an Apple M4
   Pro (48 GB)"); where it only tells platforms apart, say "Apple silicon". Never a machine's name, hostname, path or owner.
 - **Models are crates.** No model is assumed. Architecture-specific rules (such as an MoE combine order) belong to
-  that architecture's crate and its arithmetic contract. Op families live in `layers-*` crates, kernels in backends;
+  that architecture's crate and its arithmetic contract. Op families live in `rheon-layers`, a module each, kernels in backends;
   a backend never names a model.
-- **Any family is the goal,** and the first model's habits aren't rules. Hold a change to core, plans or a `layers-*` contract
+- **Any family is the goal,** and the first model's habits aren't rules. Hold a change to core, plans or a `rheon-layers` contract
   against three unlike families ([Model families](docs/design/families.md)).
 - **Platform specifics stay behind portable contracts.** Metal, macOS and RDMA details live in backend and
   transport crates; core traits don't know about them.
@@ -23,7 +23,9 @@ truth; read the relevant ones before changing the design or the code.
 
 ## Capabilities and composition
 
-- Every feature, strategy or optimization is its own crate, exporting types that plug into a slot of `Engine<…>`.
+- What a user chooses or leaves out is its own crate: a backend, a model family, a format, a store, a transport, a strategy or
+  an optimization, exporting types that plug into a slot of `Engine<…>`. Contracts that are always used together are modules
+  of one crate, as the layer families are of `rheon-layers`.
 - Structural requirements are trait bounds, with `#[diagnostic::on_unimplemented]` messages; each documented
   invalid combination gets a compile-fail test. What depends on the actual model, hardware or configuration is
   checked when the engine is built. Numerical claims are proven by fixtures, never by types alone.

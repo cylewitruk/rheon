@@ -1,10 +1,12 @@
 //! Hashed n-gram ids, and gates of a value per stream.
 
 use rheon_core::{DType, Result, TensorDesc, backend::DeviceBuffer as _};
-use rheon_layers_base::KeptTensor;
-use rheon_layers_embed::{
-    GateParams, KeyedGate, KeyedParams, NGramHash, NGramIds, StreamGate, check_keyed_gate,
-    check_ngram_ids, check_stream_gate,
+use rheon_layers::{
+    base::KeptTensor,
+    embed::{
+        GateParams, KeyedGate, KeyedParams, NGramHash, NGramIds, StreamGate, check_keyed_gate,
+        check_ngram_ids, check_stream_gate,
+    },
 };
 
 use crate::{

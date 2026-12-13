@@ -9,10 +9,12 @@ use rheon_core::{
     TensorDesc,
 };
 use rheon_decoder::{Feed, FeedBack, Gated, GatedWeights};
-use rheon_layers_base::{
-    AddAt, Contribution, LowRank, LowRankGradient, LowRankRecord, Product, TermBack, TermSlot,
+use rheon_layers::{
+    base::{
+        AddAt, Contribution, LowRank, LowRankGradient, LowRankRecord, Product, TermBack, TermSlot,
+    },
+    ffn::{FeedForwardBack, SwigluArithmetic, SwigluParams, SwigluWeights},
 };
-use rheon_layers_ffn::{FeedForwardBack, SwigluArithmetic, SwigluParams, SwigluWeights};
 use rheon_testing::{
     device, fixtures,
     values::{bits, mixed as values, near, numerical},

@@ -4,10 +4,10 @@ use rheon_core::{
     Backend, BlockEncoding, CacheRows, DType, Error, Minifloat, QuantFormat, Result, ScaleRule,
     TensorDesc, WeightArithmetic,
 };
-use rheon_layers_attn::{
-    Channels, Pairs, PoolGated, PoolParams, Rotate, RotateParams, Span, SumFrom,
+use rheon_layers::{
+    attn::{Channels, Pairs, PoolGated, PoolParams, Rotate, RotateParams, Span, SumFrom},
+    base::{BiasedLinear, CopyRows, NormParams, Product, RmsNormOnce, RoundBlocks},
 };
-use rheon_layers_base::{BiasedLinear, CopyRows, NormParams, Product, RmsNormOnce, RoundBlocks};
 use rheon_mixers::KeysCx;
 use rheon_states::{Held, Pooled, RowTensor, Rows, starts};
 

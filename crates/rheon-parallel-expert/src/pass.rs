@@ -23,7 +23,7 @@ use rheon_core::{
     lower::{Lower, LowerCx},
     pass::{Pass, Takes},
 };
-use rheon_layers_moe::{MoeCombine, PickRows, RunsExperts, Sum};
+use rheon_layers::moe::{MoeCombine, PickRows, RunsExperts, Sum};
 use rheon_transport::{Lengths, Requests};
 
 use crate::{

@@ -25,13 +25,15 @@ use rheon_decoder::{
     ScaledParams, ScaledWeights, Table, TableParams, TableWeights, Work,
 };
 use rheon_experts::{Resident, SourceReader, Stacked, Stacks};
-use rheon_layers_base::Linear;
-use rheon_layers_ffn::{SwigluArithmetic, SwigluParams, SwigluWeights};
-use rheon_layers_moe::{
-    Best, ExpertRows, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted, PartedParams,
-    PartedWeights, RunsExperts, Softmax, Swiglu,
+use rheon_layers::{
+    base::Linear,
+    ffn::{SwigluArithmetic, SwigluParams, SwigluWeights},
+    moe::{
+        Best, ExpertRows, Normalize, OfScores, OfScoresParams, OnHost, Own, Parted, PartedParams,
+        PartedWeights, RunsExperts, Softmax, Swiglu,
+    },
+    residual::{NormRounding, Plain, PlainParams, PlainWeights},
 };
-use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
 use rheon_mixers::Attention;
 use rheon_states::States;
 use rheon_weights_safetensors::Safetensors;

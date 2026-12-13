@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use rheon_core::{DType, Profile::Native};
-use rheon_layers_attn::Weighting;
+use rheon_layers::attn::Weighting;
 use rheon_testing::values::{floats, near_largest as near};
 
 use common::{HEAD, WINDOW, layers, whole};

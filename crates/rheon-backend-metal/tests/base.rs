@@ -11,7 +11,7 @@ use rheon_core::{
     Queue as _, TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
-use rheon_layers_base::{
+use rheon_layers::base::{
     Add as _, BestTokens as _, DecideTokens as _, Embedding, Linear, NormParams, RmsNorm as _,
 };
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};

@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use rheon_core::{CacheRows, DType, Profile, Result, TensorDesc, backend::Backend as _};
-use rheon_layers_attn::{
-    IndexScores, MaskBlocks, PickBest, PickParams, ScoreParams, ScoredRows, check_index_scores,
-    check_mask_blocks, check_pick_best,
+use rheon_layers::{
+    attn::{
+        IndexScores, MaskBlocks, PickBest, PickParams, ScoreParams, ScoredRows, check_index_scores,
+        check_mask_blocks, check_pick_best,
+    },
+    base::{RowBlockMax, check_row_block_max},
 };
-use rheon_layers_base::{RowBlockMax, check_row_block_max};
 
 use crate::{
     Backend, Batch, Buffer,

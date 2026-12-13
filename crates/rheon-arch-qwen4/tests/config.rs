@@ -6,7 +6,7 @@ use std::assert_matches;
 
 use rheon_arch_qwen4::{Config, FeedKind, LayerKind};
 use rheon_core::{DType, Error};
-use rheon_layers_ssm::OutputGate;
+use rheon_layers::ssm::OutputGate;
 use serde_json::{Value, json};
 
 fn read(document: Value) -> Result<Config, serde_json::Error> {

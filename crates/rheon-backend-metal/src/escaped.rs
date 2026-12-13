@@ -31,13 +31,11 @@ impl Parts {
     }
 
     /// Its parts, which kernels reach.
-    #[cfg(feature = "moe")]
     pub const fn views(&self) -> &[View; 6] {
         &self.views
     }
 
     /// Where a tile finds its escapes: the exponents' address where there are none, which a kernel then doesn't read.
-    #[cfg(feature = "moe")]
     fn escapes(&self) -> &View {
         &self.views[if self.count == 0 { 5 } else { 4 }]
     }
@@ -66,7 +64,6 @@ impl Parts {
     }
 
     /// Its part's addresses, then its escapes' count: the first and last fields of a listed tile.
-    #[cfg(feature = "moe")]
     pub fn place(&self) -> ([u8; 48], u32) {
         let mut addresses = [0; 48];
         let views = [

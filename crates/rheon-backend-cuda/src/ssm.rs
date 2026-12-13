@@ -7,11 +7,13 @@ use rheon_core::{
     Error, QuantFormat, Result, TensorDesc,
     backend::{Backend as _, Batch as _},
 };
-use rheon_layers_base::Linear;
-use rheon_layers_ssm::{
-    DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
-    ExactGatedDelta, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights,
-    check_delta, check_gated_delta,
+use rheon_layers::{
+    base::Linear,
+    ssm::{
+        DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights,
+        ExactDeltaAttention, ExactGatedDelta, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams,
+        GatedDeltaWeights, check_delta, check_gated_delta,
+    },
 };
 
 use crate::{

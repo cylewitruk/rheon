@@ -7,7 +7,7 @@ use rheon_core::{
     HostMatrix as _, Layout, QuantFormat, Result, TensorDesc, TensorView, WeightArithmetic,
     backend::DeviceBuffer as _,
 };
-use rheon_layers_base::{
+use rheon_layers::base::{
     Add, BestTokens, BiasedLinear, Binary, ChooseTokens, Choosing, CopyRows, DecideTokens,
     Elementwise, Embedding, ExactLinear, GroupedLinear, Linear, NormParams, Outcome, Reads,
     RmsNorm, RmsNormOnce, RoundBlocks, RowBlockMax, Unary, Usage, check_pack_blocks,

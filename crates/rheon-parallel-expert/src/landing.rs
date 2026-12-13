@@ -4,7 +4,7 @@
 use std::{ops::Range, time::Instant};
 
 use rheon_core::{Activations, Backend, Frozen, Landed, PickId, Pins, Result, Routing};
-use rheon_layers_moe::{MoeCombinePlaced, PickRows, Sum};
+use rheon_layers::moe::{MoeCombinePlaced, PickRows, Sum};
 use rheon_transport::{Lands, Lengths, Requests, Serves, ServesInPlace};
 
 /// Nothing: what [`Copied`] never has.

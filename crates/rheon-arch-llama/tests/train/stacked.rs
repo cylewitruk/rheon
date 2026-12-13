@@ -2,7 +2,7 @@
 //! one whose terms run one by one, bitwise; and only what a backward reads is kept.
 
 use rheon_backend_cpu::low_rank_counts;
-use rheon_layers_base::Stacked;
+use rheon_layers::base::Stacked;
 
 use super::*;
 

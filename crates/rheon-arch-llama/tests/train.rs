@@ -24,7 +24,7 @@ use rheon_core::{
     lower::{self, Arch, ArchBack, ArchStats, Lower},
 };
 use rheon_decoder::{Decoder, DecoderTerms, NoExperts};
-use rheon_layers_base::{
+use rheon_layers::base::{
     AddAt, ExactTerm, LowRank, LowRankRecord, SavesTerms, TermRecords, TokenStats as _, Version,
 };
 use rheon_testing::{

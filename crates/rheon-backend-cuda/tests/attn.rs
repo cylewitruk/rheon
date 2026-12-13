@@ -6,14 +6,16 @@ use std::ops::Range;
 use rheon_core::{
     Backend, CacheRows, Completion as _, DType, Dense, Error, Profile, Queue as _, ReadBack,
 };
-use rheon_layers_attn::{
-    Attend, AttendParams, Channels, Chunk, Combining, IndexState, IndexWeights, KeyedRows,
-    LatentArithmetic, LatentAttention, LatentParams, LatentState, LatentWeights, Pairs, PoolGated,
-    PoolParams, PooledIndex, Rotate, RotateParams, Rounding, ScoreStep, Span, SumFrom, Unrotate,
-    Weighting,
-    sources::{All, Window},
+use rheon_layers::{
+    attn::{
+        Attend, AttendParams, Channels, Chunk, Combining, IndexState, IndexWeights, KeyedRows,
+        LatentArithmetic, LatentAttention, LatentParams, LatentState, LatentWeights, Pairs,
+        PoolGated, PoolParams, PooledIndex, Rotate, RotateParams, Rounding, ScoreStep, Span,
+        SumFrom, Unrotate, Weighting,
+        sources::{All, Window},
+    },
+    base::Unary,
 };
-use rheon_layers_base::Unary;
 use rheon_testing::{
     device::{
         matrix as matrix_of, noise, read_bytes as read, seeded_matrix as matrix, upload,

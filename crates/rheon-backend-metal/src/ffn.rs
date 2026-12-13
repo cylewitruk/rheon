@@ -4,10 +4,12 @@ use rheon_core::{
     Batch as _, DeviceBuffer as _, Error, Result, TensorDesc, WeightArithmetic,
     backend::Backend as _,
 };
-use rheon_layers_base::{AddAt, Linear, NoTerm, Term, TermUse};
-use rheon_layers_ffn::{
-    FeedForward, SwigluActivation, SwigluParams, SwigluRounding, SwigluTerms, SwigluWeights,
-    check_weights,
+use rheon_layers::{
+    base::{AddAt, Linear, NoTerm, Term, TermUse},
+    ffn::{
+        FeedForward, SwigluActivation, SwigluParams, SwigluRounding, SwigluTerms, SwigluWeights,
+        check_weights,
+    },
 };
 
 use crate::{
@@ -245,8 +247,7 @@ mod tests {
         Backend as _, DType, Dense, DenseMatrix, Error, Queue as _, TensorView,
         WeightArithmetic::Stored,
     };
-    use rheon_layers_base::Linear;
-    use rheon_layers_ffn::SwigluArithmetic;
+    use rheon_layers::{base::Linear, ffn::SwigluArithmetic};
 
     use crate::buffer;
 

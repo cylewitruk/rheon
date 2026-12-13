@@ -11,10 +11,12 @@ use rheon_core::{
     WeightArithmetic,
 };
 use rheon_experts::{Keep, MemoryReader, OnDemand, Resident};
-use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
-use rheon_layers_moe::{
-    ExpertRows, MoeBlock, MoeEarly, MoeRouted, Normalize, RouterParams, Swiglu, request,
-    swiglu_shapes,
+use rheon_layers::{
+    ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
+    moe::{
+        ExpertRows, MoeBlock, MoeEarly, MoeRouted, Normalize, RouterParams, Swiglu, request,
+        swiglu_shapes,
+    },
 };
 
 const EXPERTS: usize = 5;

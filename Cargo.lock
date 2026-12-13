@@ -1745,13 +1745,7 @@ dependencies = [
  "rheon-decoder",
  "rheon-experts",
  "rheon-experts-ssd",
- "rheon-layers-attn",
- "rheon-layers-base",
- "rheon-layers-embed",
- "rheon-layers-ffn",
- "rheon-layers-moe",
- "rheon-layers-residual",
- "rheon-layers-ssm",
+ "rheon-layers",
  "rheon-mixers",
  "rheon-parallel-expert",
  "rheon-predict",
@@ -1780,12 +1774,7 @@ dependencies = [
  "rheon-decoder",
  "rheon-experts",
  "rheon-experts-ssd",
- "rheon-layers-attn",
- "rheon-layers-base",
- "rheon-layers-embed",
- "rheon-layers-ffn",
- "rheon-layers-moe",
- "rheon-layers-residual",
+ "rheon-layers",
  "rheon-mixers",
  "rheon-quant-fp",
  "rheon-states",
@@ -1807,12 +1796,7 @@ dependencies = [
  "rheon-chat",
  "rheon-core",
  "rheon-experts",
- "rheon-layers-attn",
- "rheon-layers-base",
- "rheon-layers-ffn",
- "rheon-layers-moe",
- "rheon-layers-residual",
- "rheon-layers-ssm",
+ "rheon-layers",
  "rheon-parallel-expert",
  "rheon-predict",
  "rheon-quant-mlx",
@@ -1835,10 +1819,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-decoder",
- "rheon-layers-attn",
- "rheon-layers-base",
- "rheon-layers-ffn",
- "rheon-layers-residual",
+ "rheon-layers",
  "rheon-mixers",
  "rheon-sample",
  "rheon-sched-single",
@@ -1863,12 +1844,7 @@ dependencies = [
  "rheon-core",
  "rheon-decoder",
  "rheon-experts",
- "rheon-layers-attn",
- "rheon-layers-base",
- "rheon-layers-ffn",
- "rheon-layers-moe",
- "rheon-layers-residual",
- "rheon-layers-ssm",
+ "rheon-layers",
  "rheon-mixers",
  "rheon-quant-mlx",
  "rheon-tokens",
@@ -1889,13 +1865,7 @@ dependencies = [
  "rheon-core",
  "rheon-decoder",
  "rheon-experts",
- "rheon-layers-attn",
- "rheon-layers-base",
- "rheon-layers-embed",
- "rheon-layers-ffn",
- "rheon-layers-moe",
- "rheon-layers-residual",
- "rheon-layers-ssm",
+ "rheon-layers",
  "rheon-mixers",
  "rheon-parallel-expert",
  "rheon-predict",
@@ -1917,13 +1887,7 @@ dependencies = [
  "half",
  "rheon-core",
  "rheon-experts",
- "rheon-layers-attn",
- "rheon-layers-base",
- "rheon-layers-embed",
- "rheon-layers-ffn",
- "rheon-layers-moe",
- "rheon-layers-residual",
- "rheon-layers-ssm",
+ "rheon-layers",
  "rheon-mixers",
  "rheon-quant-fp",
  "rheon-quant-mlx",
@@ -1947,13 +1911,7 @@ dependencies = [
  "rheon-core",
  "rheon-experts",
  "rheon-experts-ssd",
- "rheon-layers-attn",
- "rheon-layers-base",
- "rheon-layers-embed",
- "rheon-layers-ffn",
- "rheon-layers-moe",
- "rheon-layers-residual",
- "rheon-layers-ssm",
+ "rheon-layers",
  "rheon-mixers",
  "rheon-quant-fp",
  "rheon-quant-mlx",
@@ -1984,13 +1942,7 @@ dependencies = [
  "rheon-core",
  "rheon-experts",
  "rheon-experts-ssd",
- "rheon-layers-attn",
- "rheon-layers-base",
- "rheon-layers-embed",
- "rheon-layers-ffn",
- "rheon-layers-moe",
- "rheon-layers-residual",
- "rheon-layers-ssm",
+ "rheon-layers",
  "rheon-mixers",
  "rheon-quant-fp",
  "rheon-quant-mlx",
@@ -2061,13 +2013,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
- "rheon-layers-attn",
- "rheon-layers-base",
- "rheon-layers-embed",
- "rheon-layers-ffn",
- "rheon-layers-moe",
- "rheon-layers-residual",
- "rheon-layers-ssm",
+ "rheon-layers",
  "rheon-mixers",
  "rheon-parallel-expert",
  "rheon-states",
@@ -2106,61 +2052,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "rheon-layers-attn"
-version = "0.1.0"
-dependencies = [
- "rheon-core",
- "rheon-layers-base",
-]
-
-[[package]]
-name = "rheon-layers-base"
-version = "0.1.0"
-dependencies = [
- "rheon-core",
- "rheon-sample",
-]
-
-[[package]]
-name = "rheon-layers-embed"
-version = "0.1.0"
-dependencies = [
- "rheon-core",
- "rheon-layers-base",
-]
-
-[[package]]
-name = "rheon-layers-ffn"
-version = "0.1.0"
-dependencies = [
- "rheon-core",
- "rheon-layers-base",
-]
-
-[[package]]
-name = "rheon-layers-moe"
+name = "rheon-layers"
 version = "0.1.0"
 dependencies = [
  "half",
  "rheon-core",
- "rheon-layers-base",
- "rheon-layers-ffn",
-]
-
-[[package]]
-name = "rheon-layers-residual"
-version = "0.1.0"
-dependencies = [
- "rheon-core",
- "rheon-layers-base",
-]
-
-[[package]]
-name = "rheon-layers-ssm"
-version = "0.1.0"
-dependencies = [
- "rheon-core",
- "rheon-layers-base",
+ "rheon-sample",
 ]
 
 [[package]]
@@ -2169,9 +2066,7 @@ version = "0.1.0"
 dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
- "rheon-layers-attn",
- "rheon-layers-base",
- "rheon-layers-ssm",
+ "rheon-layers",
  "rheon-states",
  "rheon-testing",
  "rheon-weights-safetensors",
@@ -2185,8 +2080,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
- "rheon-layers-ffn",
- "rheon-layers-moe",
+ "rheon-layers",
  "rheon-quant-mlx",
  "rheon-transport",
 ]
@@ -2197,7 +2091,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "rheon-core",
- "rheon-layers-moe",
+ "rheon-layers",
 ]
 
 [[package]]
@@ -2244,7 +2138,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "rheon-core",
- "rheon-layers-base",
+ "rheon-layers",
  "rheon-sample",
 ]
 
@@ -2286,8 +2180,7 @@ version = "0.1.0"
 dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
- "rheon-layers-attn",
- "rheon-layers-base",
+ "rheon-layers",
 ]
 
 [[package]]
@@ -2296,7 +2189,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "rheon-core",
- "rheon-layers-base",
+ "rheon-layers",
  "rheon-weights-safetensors",
 ]
 
@@ -2317,7 +2210,7 @@ version = "0.1.0"
 dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
- "rheon-layers-base",
+ "rheon-layers",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",

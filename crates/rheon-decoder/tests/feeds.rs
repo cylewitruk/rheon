@@ -9,8 +9,10 @@ use rheon_core::{
     TensorDesc, TensorSource as _, TensorView,
 };
 use rheon_decoder::{Feed, Gated, GatedWeights, Scaled, ScaledParams, ScaledWeights};
-use rheon_layers_base::{AddAt, Keep, Linear, LowRank, LowRankRecord, NoTerm, Stacked};
-use rheon_layers_ffn::{SwigluArithmetic, SwigluParams, SwigluWeights};
+use rheon_layers::{
+    base::{AddAt, Keep, Linear, LowRank, LowRankRecord, NoTerm, Stacked},
+    ffn::{SwigluArithmetic, SwigluParams, SwigluWeights},
+};
 use rheon_weights_safetensors::Safetensors;
 
 const T: DType = DType::BF16;

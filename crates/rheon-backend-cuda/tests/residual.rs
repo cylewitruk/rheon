@@ -1,7 +1,7 @@
 //! Residual streams, plain and hyper-connections, against the CPU backend; and rows that don't depend on the others, on the device.
 
 use rheon_core::{Backend, Completion as _, DType, Queue as _, ReadBack, ir::Mix};
-use rheon_layers_residual::{
+use rheon_layers::residual::{
     HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom, NormRounding,
     Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams as _, WriteBack,
 };

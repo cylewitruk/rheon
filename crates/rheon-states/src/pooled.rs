@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 
 use rheon_core::{Backend, CacheRows, Error, Result};
-use rheon_layers_base::CopyRows;
+use rheon_layers::base::CopyRows;
 
 use crate::{
     Access, Held, Place, State,

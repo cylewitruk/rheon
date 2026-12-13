@@ -3,7 +3,7 @@
 use std::slice;
 
 use rheon_core::{DType, Profile, Result};
-use rheon_layers_attn::{
+use rheon_layers::attn::{
     CacheRows, ExpandBlocks, IndexScores, PoolKeys, PooledIndex, RectifiedParams, RectifiedScores,
     ScoreParams, ScoredRows, Span, UNPICKED, check_expand_blocks, check_index_scores,
     check_pool_keys, check_rectified_scores,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rheon_core::{DType, DenseLayout, Error, Layout, RecordPart, Result, TensorDesc, TensorView};
 
-use rheon_layers_base::{CheckedCell, Operand, Read, Reads, Usage};
+use rheon_layers::base::{CheckedCell, Operand, Read, Reads, Usage};
 #[cfg(feature = "quant-fp")]
 use rheon_quant_fp::BlockLayout;
 #[cfg(feature = "quant-mlx")]
@@ -301,8 +301,8 @@ pub fn read<'a>(
     usage: Usage,
     matrix: &'a Matrix,
 ) -> Result<Read<'a, Matrix>> {
-    rheon_layers_base::read(
-        rheon_layers_base::checked(backend, usage, matrix)?,
+    rheon_layers::base::read(
+        rheon_layers::base::checked(backend, usage, matrix)?,
         |matrix| {
             let mut decoded = decode(backend, batch, &[matrix])?;
             decoded
@@ -315,7 +315,6 @@ pub fn read<'a>(
 /// Each of `matrices` as its usage's product reads it, if any is decoded: as it is, or decoded to its plain layout, those decoded
 /// decoded at once, into scratch that the batch holds until it has run. `None`, recording and allocating nothing, if every one is read
 /// as it is. Fails, recording nothing, if one isn't read either way.
-#[cfg(feature = "moe")]
 pub fn read_all<'a, I>(
     backend: &Backend,
     batch: &mut Batch,
@@ -328,15 +327,15 @@ where
     let matrices = matrices.into_iter();
     let mut any = false;
     for (matrix, usage) in matrices.clone() {
-        any |= rheon_layers_base::checked(backend, usage, matrix)?.decodes();
+        any |= rheon_layers::base::checked(backend, usage, matrix)?.decodes();
     }
     if !any {
         return Ok(None);
     }
     let all: Vec<_> = matrices
-        .map(|(matrix, usage)| rheon_layers_base::checked(backend, usage, matrix))
+        .map(|(matrix, usage)| rheon_layers::base::checked(backend, usage, matrix))
         .collect::<Result<_>>()?;
-    rheon_layers_base::read_all(all, |decoded| decode(backend, batch, decoded))
+    rheon_layers::base::read_all(all, |decoded| decode(backend, batch, decoded))
 }
 
 /// `matrices`, each decoded to its plain layout, in their order: the escaped ones in one launch, the paletted ones in another.

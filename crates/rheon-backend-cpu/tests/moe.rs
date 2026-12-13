@@ -13,11 +13,13 @@ use rheon_core::{
     RecordArithmetic, RecordLayout, Result, RouteRow, Routing, Set, Signal as _, Slot, TensorDesc,
 };
 use rheon_experts::{MemoryReader, OnDemand};
-use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
-use rheon_layers_moe::{
-    ByParts, ExactMoe, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouter as _,
-    Normalize, PickRows, RouterParams, RouterWeights, RunsExperts, Sum, Swiglu, pick_order,
-    request, swiglu_shapes,
+use rheon_layers::{
+    ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
+    moe::{
+        ByParts, ExactMoe, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouter as _,
+        Normalize, PickRows, RouterParams, RouterWeights, RunsExperts, Sum, Swiglu, pick_order,
+        request, swiglu_shapes,
+    },
 };
 
 const PARAMS: SwigluParams = SwigluParams {

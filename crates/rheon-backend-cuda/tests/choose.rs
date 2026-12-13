@@ -1,7 +1,7 @@
 //! Picks chosen on the GPU, against the CPU backend's, which is the host chooser: the same picks.
 
 use rheon_core::{Completion as _, DType, Queue as _, ReadBack};
-use rheon_layers_base::{ChooseTokens, Choosing, Outcome};
+use rheon_layers::base::{ChooseTokens, Choosing, Outcome};
 use rheon_sample::{Chooser, Mode, Penalties, Sampling};
 use rheon_testing::{
     device::{noise, read_bytes as read, upload_bytes},

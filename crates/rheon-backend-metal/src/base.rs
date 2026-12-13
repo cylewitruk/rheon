@@ -9,11 +9,9 @@ use rheon_core::{
     QuantFormat, RecordPart, Result, TensorDesc, TensorView, WeightArithmetic,
     backend::{Backend as _, Batch as _, Completion as _, DeviceBuffer as _, Queue as _},
 };
-#[cfg(feature = "moe")]
-use rheon_layers_base::Read;
-use rheon_layers_base::{
-    Add, BestTokens, CopyRows, DecideTokens, ExactLinear, NormParams, Operation, Reads, RmsNorm,
-    RmsNormOnce, Usage,
+use rheon_layers::base::{
+    Add, BestTokens, CopyRows, DecideTokens, ExactLinear, NormParams, Operation, Read, Reads,
+    RmsNorm, RmsNormOnce, Usage,
 };
 
 #[cfg(feature = "quant-mlx")]
@@ -56,7 +54,6 @@ impl Matrix {
     }
 
     /// Fails unless the matrix is `shape`.
-    #[cfg_attr(not(feature = "ssm"), allow(dead_code))]
     pub fn check_shape(&self, shape: [usize; 2]) -> Result<()> {
         if self.shape() == shape {
             return Ok(());
@@ -82,7 +79,6 @@ impl Matrix {
     }
 
     /// Whether one launch takes both matrices' rows.
-    #[cfg(feature = "moe")]
     #[cfg_attr(
         not(feature = "quant-mlx"),
         expect(unused_variables, reason = "unquantized matrices have one each")
@@ -98,7 +94,6 @@ impl Matrix {
     }
 
     /// The matrix, if it's dense.
-    #[cfg(any(test, feature = "moe"))]
     #[cfg_attr(
         not(any(feature = "quant-mlx", feature = "quant-fp")),
         expect(clippy::unnecessary_wraps, reason = "every matrix is unquantized")
@@ -114,7 +109,6 @@ impl Matrix {
     }
 
     /// Whether it's one of small floats.
-    #[cfg(feature = "moe")]
     const fn is_blocks(&self) -> bool {
         match &self.0 {
             #[cfg(feature = "quant-fp")]
@@ -135,7 +129,7 @@ impl Matrix {
     }
 
     /// The matrix, if it's quantized.
-    #[cfg(all(any(feature = "moe", feature = "attn"), feature = "quant-mlx"))]
+    #[cfg(feature = "quant-mlx")]
     pub const fn quantized(&self) -> Option<&Quantized> {
         match &self.0 {
             Kind::Quantized(matrix) => Some(matrix),
@@ -205,7 +199,6 @@ impl Unquantized {
     }
 
     /// What its weights are: whether they're escaped.
-    #[cfg(feature = "moe")]
     const fn escaped(&self) -> bool {
         matches!(self.weight, Weight::Escaped(_))
     }
@@ -230,7 +223,6 @@ pub enum Scalar {
 
 impl Scalar {
     /// Its type.
-    #[cfg_attr(not(feature = "quant-mlx"), allow(dead_code))]
     pub const fn dtype(self) -> DType {
         match self {
             Self::F32 => DType::F32,
@@ -413,7 +405,6 @@ pub unsafe fn product(
 
 /// Each of `matrices` as its usage's product reads it, if any is decoded: quantized ones as [`affine::read_all`] gives them, others as
 /// they are. `None`, recording and allocating nothing, if every one is read as it is.
-#[cfg(feature = "moe")]
 #[cfg_attr(
     not(feature = "quant-mlx"),
     expect(
@@ -457,7 +448,6 @@ where
 }
 
 /// Whether [`gathered`] takes rows of `x` in any order: of quantized matrices but small floats, unless their weights are rounded.
-#[cfg(feature = "moe")]
 pub fn takes_any_rows<'a>(
     arithmetic: WeightArithmetic,
     mut matrices: impl Iterator<Item = &'a Matrix>,
@@ -468,7 +458,6 @@ pub fn takes_any_rows<'a>(
 
 /// Whether [`gathered`] lists `a` and `b` in one launch: dense matrices of one shape, or matrices of small floats alike, on a device
 /// that reads by address.
-#[cfg(feature = "moe")]
 fn listable(backend: &Backend, a: &Matrix, b: &Matrix) -> bool {
     let dense = (a.dense().zip(b.dense()))
         .is_some_and(|(a, b)| a.shape == b.shape && a.escaped() == b.escaped());
@@ -484,7 +473,6 @@ fn listable(backend: &Backend, a: &Matrix, b: &Matrix) -> bool {
 ///
 /// `x` must hold the rows that are named, and `out` one of `outputs` values for each. Unless [any rows](takes_any_rows) are taken,
 /// those of a matrix must follow each other in `x`.
-#[cfg(feature = "moe")]
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 pub unsafe fn gathered(
     backend: &Backend,
@@ -584,7 +572,6 @@ pub unsafe fn gathered(
 /// # Safety
 ///
 /// As for [`gathered`], for each.
-#[cfg(feature = "moe")]
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 pub unsafe fn gathered_both(
     backend: &Backend,
@@ -632,7 +619,6 @@ pub unsafe fn gathered_both(
 /// # Safety
 ///
 /// `x` and `out` must hold the rows of `size`, and the matrices must not be records'.
-#[cfg(feature = "attn")]
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 #[cfg_attr(
     not(any(feature = "quant-mlx", feature = "quant-fp")),
@@ -692,7 +678,6 @@ pub unsafe fn turns(
 /// # Safety
 ///
 /// `x` and `out` must hold the rows of `size`, and the matrix its values, all of whose offsets fit.
-#[cfg(any(feature = "moe", feature = "attn"))]
 pub unsafe fn by_inputs(
     backend: &Backend,
     batch: &mut Batch,
@@ -716,7 +701,6 @@ pub unsafe fn by_inputs(
 /// # Safety
 ///
 /// `x` and `out` must hold the rows of `size`, and the matrix its values, all of whose offsets fit.
-#[cfg(feature = "residual")]
 pub unsafe fn by_outputs(
     backend: &Backend,
     batch: &mut Batch,
@@ -734,7 +718,6 @@ pub unsafe fn by_outputs(
 }
 
 /// A product as [`by_inputs`] has it, of an unquantized matrix, and an ordinary one of any other.
-#[cfg(feature = "attn")]
 #[cfg_attr(
     not(any(feature = "quant-mlx", feature = "quant-fp")),
     expect(
@@ -877,7 +860,7 @@ pub fn whole_product(
     }
 }
 
-/// Products of groups that take turns, a matrix a group, as [`GroupedLinear`](rheon_layers_base::GroupedLinear) says: in one launch
+/// Products of groups that take turns, a matrix a group, as [`GroupedLinear`](rheon_layers::base::GroupedLinear) says: in one launch
 /// where a kernel does that, else a launch a group of a row's groups, and for several rows each group's rows taken out, multiplied,
 /// and put back.
 pub fn grouped(
@@ -913,7 +896,6 @@ pub fn grouped(
     {
         return Ok(());
     }
-    #[cfg(feature = "attn")]
     // SAFETY: `size` is what both hold, and matrices of records don't leave this crate.
     if unsafe {
         turns(
@@ -1269,7 +1251,6 @@ pub unsafe fn values(
 /// # Safety
 ///
 /// Both buffers must hold that many.
-#[cfg(any(feature = "moe", feature = "attn"))]
 pub unsafe fn convert(
     backend: &Backend,
     batch: &mut Batch,
@@ -1293,7 +1274,6 @@ pub unsafe fn convert(
 /// # Safety
 ///
 /// Each view must hold its rows.
-#[cfg(feature = "attn")]
 pub unsafe fn together(
     backend: &Backend,
     batch: &mut Batch,
@@ -1342,7 +1322,6 @@ pub unsafe fn together(
 /// # Safety
 ///
 /// `x` must hold `limit` values, `out` `count`, and `place` a word.
-#[cfg(feature = "moe")]
 pub unsafe fn convert_placed(
     backend: &Backend,
     batch: &mut Batch,
@@ -1368,7 +1347,6 @@ pub unsafe fn convert_placed(
 /// # Safety
 ///
 /// `sums` must hold the parts, in `f32`, and `out` the outputs.
-#[cfg(any(feature = "quant-mlx", feature = "attn"))]
 pub unsafe fn add_parts(
     backend: &Backend,
     batch: &mut Batch,
@@ -1603,7 +1581,6 @@ const SHARED_FROM: usize = 3;
 pub const ROWS_PARTIAL: usize = 360;
 
 /// The function constant of `gemv_listed` that says it writes two outputs.
-#[cfg(feature = "moe")]
 const LISTED_BOTH: usize = 361;
 
 impl Shape {
@@ -1672,12 +1649,10 @@ unsafe fn forward_rows(
 
 /// Bytes of a tile of `gemv_listed`: its matrix's address, its first row of `x` and of its output (64 bits each), then which output and
 /// its rows (32 bits each).
-#[cfg(feature = "moe")]
 const LISTED: usize = 32;
 
 /// Bytes of a tile of `gemv_listed_escaped`: its matrix's six parts' addresses, then as [`LISTED`]'s, then its escapes' count and four
 /// bytes unused.
-#[cfg(feature = "moe")]
 const LISTED_ESCAPED: usize = 80;
 
 /// Forward products with dense matrices of one shape that each take fewer than [`SHARED_FROM`] rows, in one launch of `gemv_listed`:
@@ -1689,7 +1664,6 @@ const LISTED_ESCAPED: usize = 80;
 /// # Safety
 ///
 /// `x` must hold the rows that are named, and each `out` a row for each of its product's rows.
-#[cfg(feature = "moe")]
 unsafe fn listed<'a>(
     backend: &Backend,
     batch: &mut Batch,
@@ -1801,7 +1775,7 @@ unsafe fn listed<'a>(
 /// Where a projection's dense matrices of a layer's experts are, for routes on the device: an entry an expert of `stride` 64-bit
 /// words, whose first is zero where the expert isn't there. A plain matrix's entry is its address; an escaped one's, its six parts'
 /// addresses (its exponents' for its escapes where it has none) and its escape count.
-#[cfg(all(feature = "moe", feature = "quant-mlx"))]
+#[cfg(feature = "quant-mlx")]
 #[derive(Debug)]
 pub struct DensePlaces {
     shape: Shape,
@@ -1810,7 +1784,7 @@ pub struct DensePlaces {
     table: View,
 }
 
-#[cfg(all(feature = "moe", feature = "quant-mlx"))]
+#[cfg(feature = "quant-mlx")]
 impl DensePlaces {
     /// Where `matrices` are. `None` if there are none, or one isn't dense, of the others' shape and kind, or for activations of type
     /// `dtype`.
@@ -1874,7 +1848,7 @@ impl DensePlaces {
 /// # Safety
 ///
 /// `x` and `out` must hold the rows of `size` (a row a pick), and `found` the experts the table holds.
-#[cfg(all(feature = "moe", feature = "quant-mlx"))]
+#[cfg(feature = "quant-mlx")]
 #[expect(clippy::too_many_arguments, reason = "one call's arguments")]
 pub unsafe fn dense_routed(
     backend: &Backend,
@@ -2012,7 +1986,7 @@ pub trait Format: QuantFormat {
 /// Implements the matrix families for a [`Format`], given how it makes a matrix.
 macro_rules! matrix_families {
     ($format:ty, |$backend:ident, $tensors:ident| $matrix:expr) => {
-        impl rheon_layers_base::Linear<$format> for $crate::Backend {
+        impl rheon_layers::base::Linear<$format> for $crate::Backend {
             type Matrix = $crate::base::Matrix;
 
             fn matrix(
@@ -2068,7 +2042,7 @@ macro_rules! matrix_families {
             }
         }
 
-        impl rheon_layers_base::GroupedLinear<$format> for $crate::Backend {
+        impl rheon_layers::base::GroupedLinear<$format> for $crate::Backend {
             fn matmul_grouped(
                 &self,
                 batch: &mut $crate::Batch,
@@ -2085,7 +2059,7 @@ macro_rules! matrix_families {
             }
         }
 
-        impl rheon_layers_base::BiasedLinear<$format> for $crate::Backend {
+        impl rheon_layers::base::BiasedLinear<$format> for $crate::Backend {
             fn matmul_biased(
                 &self,
                 batch: &mut $crate::Batch,
@@ -2101,7 +2075,7 @@ macro_rules! matrix_families {
             }
         }
 
-        impl rheon_layers_base::Embedding<$format> for $crate::Backend {
+        impl rheon_layers::base::Embedding<$format> for $crate::Backend {
             fn embed(
                 &self,
                 batch: &mut $crate::Batch,
@@ -2319,7 +2293,6 @@ fn norm(scalar: Scalar, width: usize, rows: usize) -> Launch {
 }
 
 /// The kernel of the norm, in `f32` and without weights, of `rows` rows of `width` values.
-#[cfg(feature = "residual")]
 pub fn flat_norm(scalar: Scalar, width: usize, rows: usize) -> Launch {
     let threads = width.div_ceil(4).next_multiple_of(32);
     Launch {
@@ -2438,7 +2411,7 @@ mod tests {
     use rheon_core::{
         Backend as _, Batch as _, Completion as _, Dense, Queue as _, WeightArithmetic::Stored,
     };
-    use rheon_layers_base::{Add as _, Embedding, Linear, NormParams, RmsNorm as _};
+    use rheon_layers::base::{Add as _, Embedding, Linear, NormParams, RmsNorm as _};
     use rheon_queue::worker::HostCheck as _;
 
     use crate::buffer;
@@ -2786,7 +2759,6 @@ mod tests {
             unsafe { super::forward_rows(backend, batch, &shape, views(out), size, inputs) }
         });
         assert_eq!(want, shared, "forward_rows, {named}");
-        #[cfg(feature = "residual")]
         {
             let projected = written(backend, out(), 0x3c, |batch, out| {
                 // SAFETY: the buffers hold the matrix and the rows of `size`, which fits it.
@@ -2794,7 +2766,6 @@ mod tests {
             });
             assert_eq!(want, projected, "by outputs, {named}");
         }
-        #[cfg(feature = "moe")]
         if together == outputs {
             let view = TensorView::new(TensorDesc::new(dtype, [outputs, inputs]), matrix).unwrap();
             let held =
@@ -3124,7 +3095,6 @@ mod tests {
             .filter(|name| name.contains(&wanted))
             .map(str::to_string)
             .collect();
-        #[cfg_attr(not(feature = "moe"), allow(unused_mut))]
         let (mut matrices, mut listed) = (0, 0);
         for name in &names {
             let tensor = checkpoint.tensor(name).unwrap();
@@ -3157,7 +3127,6 @@ mod tests {
             // A stack's matrices as the experts of one call, 64 at a time (more tiles than go inline), at 1, 2 and 16 rows each (listed
             // at 1 and 2, an expert's own launch at 16): whole, as down
             // is, and each matrix's halves as gate and up, as a stack of both is.
-            #[cfg(feature = "moe")]
             if stack > 1 {
                 let slices: Vec<&[u8]> = tensor.bytes().chunks_exact(bytes).collect();
                 for group in slices.chunks(64) {
@@ -3190,7 +3159,6 @@ mod tests {
     }
 
     /// Each matrix with its count.
-    #[cfg(feature = "moe")]
     fn listed<'m>(matrices: &'m [Matrix], counts: &[usize]) -> Vec<(&'m Matrix, usize)> {
         matrices.iter().zip(counts.iter().copied()).collect()
     }
@@ -3198,7 +3166,6 @@ mod tests {
     /// Experts' gate and up (`matrices`, each `[outputs, inputs]` of `dtype`, `counts` rows each) in one listed launch, each to its own
     /// output, and the gates alone in another: every row gets the bytes `gemv` gives it alone with its expert's matrix, outputs filled
     /// with a byte of their own first. Fails unless all are equal.
-    #[cfg(feature = "moe")]
     #[expect(clippy::too_many_lines, reason = "one oracle, its arms side by side")]
     fn listed_same_as_gemv(
         backend: &Backend,
@@ -3437,7 +3404,6 @@ mod tests {
     }
 
     /// A call of plain and escaped experts, listed or an expert's own launch: each row the bytes it has with the plain matrices.
-    #[cfg(feature = "moe")]
     #[test]
     fn plain_and_escaped_experts_in_one_call() {
         let backend = Backend::new().unwrap();
@@ -3594,7 +3560,7 @@ mod tests {
     }
 
     /// Dense experts' places for routes on the device need a GPU that reads by address; without, there are none, and the route lands.
-    #[cfg(all(feature = "moe", feature = "quant-mlx"))]
+    #[cfg(feature = "quant-mlx")]
     #[test]
     fn dense_places_need_reads_by_address() {
         let backend = Backend::new().unwrap();
@@ -3797,11 +3763,11 @@ mod tests {
             (super::Operation::Turns, false),
             (super::Operation::Picked, false),
         ] {
-            let read = rheon_layers_base::reading(&backend, usage(operation), &layout).unwrap();
+            let read = rheon_layers::base::reading(&backend, usage(operation), &layout).unwrap();
             let want = if in_place {
-                rheon_layers_base::Reading::Direct
+                rheon_layers::base::Reading::Direct
             } else {
-                rheon_layers_base::Reading::Decode(rheon_core::DenseLayout::Plain(dtype))
+                rheon_layers::base::Reading::Decode(rheon_core::DenseLayout::Plain(dtype))
             };
             assert_eq!(read, want, "{operation:?}");
         }
@@ -3839,7 +3805,6 @@ mod tests {
 
     /// [`listed_same_as_gemv`] for every template, both types: experts of 0 to 2 rows, listed, one launch a call; of 0 to 17, which
     /// launch an expert from 3 rows; and without reads by address, where the experts launch one by one.
-    #[cfg(feature = "moe")]
     #[test]
     fn listed_experts_give_gemvs_bytes() {
         let calls = [[1, 2, 0, 2, 1, 1, 2, 1], [3, 0, 5, 1, 9, 2, 17, 8]];
@@ -3895,7 +3860,6 @@ mod tests {
     /// against a launch per expert (the device read as if it couldn't by address),
     /// for Qwen4's expert shapes: a prompt chunk's picks (512 rows, 8 picks each over 256 experts, counts from a fixed draw) and a
     /// decode round's (16 experts of one or two rows). Medians of 20 rounds after 5.
-    #[cfg(feature = "moe")]
     #[test]
     #[ignore = "a measurement, in release"]
     fn listed_time_like_per_expert() {
@@ -3997,7 +3961,6 @@ mod tests {
 
     /// Listed experts whose matrix's offsets don't fit record nothing; experts whose rows only together pass 2^31 bytes of `x`, or
     /// start at row 2^31, are listed, as each tile's offsets start at its own rows. Nothing is committed: no buffer holds those rows.
-    #[cfg(feature = "moe")]
     #[test]
     fn listed_offsets_are_a_matrix_and_a_tile() {
         let backend = Backend::new().unwrap();

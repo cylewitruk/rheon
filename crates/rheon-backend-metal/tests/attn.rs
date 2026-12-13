@@ -11,12 +11,14 @@ use rheon_core::{
     Error, Frozen, Profile, QuantFormat, Queue as _, TensorDesc, TensorView,
     WeightArithmetic::{self, Rounded},
 };
-use rheon_layers_attn::{
-    CacheRows, Chunk, ExactLatentAttention, IndexState, IndexWeights, LatentArithmetic,
-    LatentAttention, LatentParams, LatentState, LatentWeights, PooledIndex,
-    Rounding::{self, Once, Staged},
+use rheon_layers::{
+    attn::{
+        CacheRows, Chunk, ExactLatentAttention, IndexState, IndexWeights, LatentArithmetic,
+        LatentAttention, LatentParams, LatentState, LatentWeights, PooledIndex,
+        Rounding::{self, Once, Staged},
+    },
+    base::Linear,
 };
-use rheon_layers_base::Linear;
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
 use rheon_testing::values::{bytes as as_bytes, floats, rows_desc as desc, rows_view as view};
 use rheon_weights_safetensors::Safetensors;

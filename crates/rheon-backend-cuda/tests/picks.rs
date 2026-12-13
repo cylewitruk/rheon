@@ -1,7 +1,7 @@
 //! Best tokens, a check's decision and the rows it picks, against the CPU backend: the same bytes.
 
 use rheon_core::{Backend as _, Completion as _, DType, NOT_A_NUMBER, Queue as _, ReadBack};
-use rheon_layers_base::{BestTokens, DecideTokens};
+use rheon_layers::base::{BestTokens, DecideTokens};
 use rheon_testing::{
     device::{noise, read_bytes as read, upload, upload_bytes},
     values::{bytes, pattern},

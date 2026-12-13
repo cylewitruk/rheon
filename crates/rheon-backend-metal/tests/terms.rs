@@ -10,11 +10,13 @@ use rheon_core::{
     Backend as _, Completion as _, DType, Dense, DenseMatrix, Error, Queue as _, TensorDesc,
     TensorView, WeightArithmetic::Stored,
 };
-use rheon_layers_base::{
-    AddAt, AddTerm, BiasedLinear, Keep, Linear, LowRank, LowRankProduct, LowRankRecord, Product,
-    TermUse,
+use rheon_layers::{
+    base::{
+        AddAt, AddTerm, BiasedLinear, Keep, Linear, LowRank, LowRankProduct, LowRankRecord,
+        Product, TermUse,
+    },
+    ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
 };
-use rheon_layers_ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights};
 use rheon_testing::{
     device::{output, run as run_batch, shaped as upload},
     values::{around as values, bytes, floats, near_largest as near},

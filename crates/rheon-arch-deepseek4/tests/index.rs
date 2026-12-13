@@ -19,11 +19,13 @@ use rheon_core::{
     Backend as _, CacheRows, Completion as _, Error, Profile, Queue as _, TensorDesc,
     TensorSource as _, WeightArithmetic,
 };
-use rheon_layers_attn::{
-    Channels, IndexScores as _, Pairs, Rotate as _, RotateParams, ScoreParams, ScoredRows, Span,
-    UNPICKED,
+use rheon_layers::{
+    attn::{
+        Channels, IndexScores as _, Pairs, Rotate as _, RotateParams, ScoreParams, ScoredRows,
+        Span, UNPICKED,
+    },
+    base::{Loader, NormParams, Product, RmsNormOnce as _, RoundBlocks as _},
 };
-use rheon_layers_base::{Loader, NormParams, Product, RmsNormOnce as _, RoundBlocks as _};
 use rheon_quant_fp::BlockFloat;
 use rheon_states::Place;
 
@@ -322,7 +324,7 @@ fn magnitudes(
     b.rotate(batch, &turn, frequencies, &spans, &projected, &mut turned)?;
     b.round_blocks(batch, T, &fp4_keys()?, &turned, &mut queries)?;
     let mut weights = b.alloc_unset(&TensorDesc::new(T, [rows, HEADS]))?;
-    rheon_layers_base::Linear::<BlockFloat>::matmul(
+    rheon_layers::base::Linear::<BlockFloat>::matmul(
         &b,
         batch,
         T,
@@ -354,7 +356,7 @@ fn magnitudes(
         dtype: T,
         heads: HEADS,
         dim: KEY,
-        scale: rheon_layers_attn::reciprocal_root(&[KEY, HEADS]),
+        scale: rheon_layers::attn::reciprocal_root(&[KEY, HEADS]),
         profile: Profile::Native,
         places: width,
     };
@@ -497,7 +499,7 @@ fn native_allowance() -> f32 {
                 dtype: T,
                 heads: HEADS,
                 dim: KEY,
-                scale: rheon_layers_attn::reciprocal_root(&[KEY, HEADS]),
+                scale: rheon_layers::attn::reciprocal_root(&[KEY, HEADS]),
                 profile,
                 places: 48,
             };

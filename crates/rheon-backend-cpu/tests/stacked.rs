@@ -12,12 +12,14 @@ use rheon_backend_cpu::{Backend, Batch, Buffer, Matrix, low_rank_counts};
 use rheon_core::{
     Backend as _, Completion as _, DType, Dense, Error, QuantFormat, Queue as _, Result, TensorDesc,
 };
-use rheon_layers_base::{
-    AddAt, Contribution, Keep, Linear, LowRank, LowRankProduct as _, LowRankRecord,
-    LowRankStacked as _, Stacked, Term, TermBack, TermSlot, TermUse,
-};
-use rheon_layers_ffn::{
-    FeedForward, FeedForwardBack, SwigluArithmetic, SwigluParams, SwigluTerms, SwigluWeights,
+use rheon_layers::{
+    base::{
+        AddAt, Contribution, Keep, Linear, LowRank, LowRankProduct as _, LowRankRecord,
+        LowRankStacked as _, Stacked, Term, TermBack, TermSlot, TermUse,
+    },
+    ffn::{
+        FeedForward, FeedForwardBack, SwigluArithmetic, SwigluParams, SwigluTerms, SwigluWeights,
+    },
 };
 
 /// `A`s, their ranks unequal, of `inputs` values a row, and their `B`s of `outputs`.

@@ -8,10 +8,12 @@ use rheon_core::{
     ReadBack, RecordArithmetic, RecordLayout, RouteRow, Routing, TensorDesc,
 };
 use rheon_experts::{MemoryReader, OnDemand};
-use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
-use rheon_layers_moe::{
-    ExpertSteps, MoeBlock, MoeCombine, MoeExperts, MoeRouter, Normalize, PickRows, RouteSteps,
-    RouterParams, RouterWeights, Sum, Swiglu, pick_order, request, swiglu_shapes,
+use rheon_layers::{
+    ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
+    moe::{
+        ExpertSteps, MoeBlock, MoeCombine, MoeExperts, MoeRouter, Normalize, PickRows, RouteSteps,
+        RouterParams, RouterWeights, Sum, Swiglu, pick_order, request, swiglu_shapes,
+    },
 };
 use rheon_testing::{
     device::{read_bytes as read, upload},

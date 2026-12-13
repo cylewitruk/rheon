@@ -16,11 +16,11 @@ use rheon_core::{
     lower::LowerCx,
     sequence::{Boundary, Cut},
 };
-use rheon_layers_base::{
-    ExactTerm, Fill, Gather, Keep, NoTerm, SlotVisit, Term, TermRecords, within,
+use rheon_layers::{
+    base::{ExactTerm, Fill, Gather, Keep, NoTerm, SlotVisit, Term, TermRecords, within},
+    moe::RouteBoundary,
+    residual::{MixReads, Residual, ResidualKind, Streams as _},
 };
-use rheon_layers_moe::RouteBoundary;
-use rheon_layers_residual::{MixReads, Residual, ResidualKind, Streams as _};
 use rheon_mixers::{Mixer, MixerSlots, Passed};
 use rheon_states::{Held, Paired, Pairing, RowTensor, State, States};
 

@@ -6,9 +6,9 @@ use rheon_core::{
     DType, Result, TensorDesc,
     backend::{Backend as _, Batch as _, DeviceBuffer as _},
 };
-use rheon_layers_base::KeptTensor;
-use rheon_layers_embed::{
-    KeyedGate, KeyedParams, NGramHash, NGramIds, check_keyed_gate, check_ngram_ids,
+use rheon_layers::{
+    base::KeptTensor,
+    embed::{KeyedGate, KeyedParams, NGramHash, NGramIds, check_keyed_gate, check_ngram_ids},
 };
 
 use crate::{

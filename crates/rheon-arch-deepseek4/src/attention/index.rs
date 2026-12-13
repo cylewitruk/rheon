@@ -4,13 +4,15 @@
 use rheon_core::{
     Backend, CacheRows, DType, Error, Profile, QuantFormat, Result, TensorDesc, WeightArithmetic,
 };
-use rheon_layers_attn::{
-    Channels, IndexScores, MaskBlocks, Pairs, PickBest, PickParams, Rotate, RotateParams,
-    ScoreParams, ScoredRows, Span, reciprocal_root,
-};
-use rheon_layers_base::{
-    BiasedLinear, CopyRows, Product, RoundBlocks, RowBlockMax,
-    load::{f32s, u32s},
+use rheon_layers::{
+    attn::{
+        Channels, IndexScores, MaskBlocks, Pairs, PickBest, PickParams, Rotate, RotateParams,
+        ScoreParams, ScoredRows, Span, reciprocal_root,
+    },
+    base::{
+        BiasedLinear, CopyRows, Product, RoundBlocks, RowBlockMax,
+        load::{f32s, u32s},
+    },
 };
 use rheon_states::Place;
 

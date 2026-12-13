@@ -31,13 +31,11 @@ use rheon_core::{
     pass::{self, Pass, Takes},
 };
 use rheon_experts::{Keep, OnDemand, Recording, Resident, SourceReader};
-use rheon_layers_attn::CacheRows;
-use rheon_layers_base::{
-    ChooseTokens, Choosing, ChoosingOn, ExactTerm, NoTerm, Outcome, Picker, load,
-};
-use rheon_layers_ffn::{SwigluParams, SwigluWeights};
-use rheon_layers_moe::{
-    Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu,
+use rheon_layers::{
+    attn::CacheRows,
+    base::{ChooseTokens, Choosing, ChoosingOn, ExactTerm, NoTerm, Outcome, Picker, load},
+    ffn::{SwigluParams, SwigluWeights},
+    moe::{Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu},
 };
 use rheon_parallel_expert::{
     Copied, Exchange, ExpertParallel, FromCatalog, Landing, Placement, hear,
@@ -4936,7 +4934,7 @@ mod terms {
     use rheon_core::DenseMatrix;
     use rheon_core::Queue as _;
     use rheon_experts::recording::Event;
-    use rheon_layers_base::{
+    use rheon_layers::base::{
         Adapted, AddAt, Contribution, Linear, LowRank, LowRankRecord, Product, ProductGrads,
         TermBack as _, TermGrads, TermRows, TermSlot, TermUse, Version, decode, encode,
         product_back_with, product_with,

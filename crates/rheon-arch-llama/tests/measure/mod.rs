@@ -8,7 +8,7 @@ use rheon_core::{
     Backend as Device, DType, Dense, ParamKey, ProductKey, TensorDesc, TensorSource, TensorView,
 };
 use rheon_decoder::{Decoder, DecoderTerms, NoExperts};
-use rheon_layers_base::{AddAt, ExactTerm, LowRank, LowRankRecord, Stacked, TermRecords};
+use rheon_layers::base::{AddAt, ExactTerm, LowRank, LowRankRecord, Stacked, TermRecords};
 use rheon_train::{Adam, CrossEntropy, Example, Trainer};
 
 /// The made-up model's sizes.

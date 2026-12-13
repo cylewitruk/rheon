@@ -22,8 +22,7 @@ dependencies = [
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
- "rheon-layers-ffn",
- "rheon-layers-moe",
+ "rheon-layers",
  "serde_json",
 ]
 
@@ -79,12 +78,7 @@ name = "rheon-arch-glm5"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
- "rheon-layers-attn",
- "rheon-layers-base",
- "rheon-layers-ffn",
- "rheon-layers-moe",
- "rheon-layers-residual",
- "rheon-layers-ssm",
+ "rheon-layers",
  "rheon-states",
  "serde",
 ]
@@ -95,12 +89,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "rheon-core",
- "rheon-layers-attn",
- "rheon-layers-base",
- "rheon-layers-ffn",
- "rheon-layers-moe",
- "rheon-layers-residual",
- "rheon-layers-ssm",
+ "rheon-layers",
  "rheon-sample",
 ]
 
@@ -122,53 +111,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "rheon-layers-attn"
-version = "0.1.0"
-dependencies = [
- "rheon-core",
- "rheon-layers-base",
-]
-
-[[package]]
-name = "rheon-layers-base"
+name = "rheon-layers"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
  "rheon-sample",
-]
-
-[[package]]
-name = "rheon-layers-ffn"
-version = "0.1.0"
-dependencies = [
- "rheon-core",
- "rheon-layers-base",
-]
-
-[[package]]
-name = "rheon-layers-moe"
-version = "0.1.0"
-dependencies = [
- "half",
- "rheon-core",
- "rheon-layers-base",
- "rheon-layers-ffn",
-]
-
-[[package]]
-name = "rheon-layers-residual"
-version = "0.1.0"
-dependencies = [
- "rheon-core",
- "rheon-layers-base",
-]
-
-[[package]]
-name = "rheon-layers-ssm"
-version = "0.1.0"
-dependencies = [
- "rheon-core",
- "rheon-layers-base",
 ]
 
 [[package]]
@@ -185,7 +132,7 @@ name = "rheon-states"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
- "rheon-layers-base",
+ "rheon-layers",
 ]
 
 [[package]]

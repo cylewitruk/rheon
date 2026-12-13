@@ -12,7 +12,7 @@ use rheon_core::{
     BlockEncoding, DType, Dense, DenseMatrix, Error, HostMatrix as _, Minifloat, QuantFormat as _,
     ScaleRule, TensorDesc, TensorSource as _, TensorView, WeightArithmetic,
 };
-use rheon_layers_base::{GroupedLinear, Linear, Loader, RoundBlocks as _};
+use rheon_layers::base::{GroupedLinear, Linear, Loader, RoundBlocks as _};
 use rheon_quant_fp::BlockFloat;
 use rheon_weights_safetensors::Safetensors;
 
@@ -450,7 +450,7 @@ fn blocks_of_inputs_and_weights_that_dont_nest_end_each_run_at_the_nearer() {
 #[test]
 fn reads_refuse_plain_weights_that_arent_floats() {
     use rheon_core::{DType, DenseLayout, WeightArithmetic};
-    use rheon_layers_base::{Operation, Reads as _, Usage};
+    use rheon_layers::base::{Operation, Reads as _, Usage};
     use rheon_quant_fp::BlockLayout;
 
     let backend = rheon_backend_cpu::Backend::new();

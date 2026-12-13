@@ -16,15 +16,15 @@ use rheon_core::{
     WeightArithmetic, ir::Mix,
 };
 use rheon_experts::{MemoryReader, OnDemand};
-use rheon_layers_base::{KeptTensor, Linear};
-use rheon_layers_embed::{NGramHash, NGramIds as _, prime_sizes};
-use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
-use rheon_layers_moe::{
-    MoeCombine as _, MoeExperts, PickRows, Sum, Swiglu, pick_order, request, swiglu_shapes,
-};
-use rheon_layers_residual::{
-    HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom, NormRounding,
-    PreFrom, Residual, WriteBack,
+use rheon_layers::{
+    base::{KeptTensor, Linear},
+    embed::{NGramHash, NGramIds as _, prime_sizes},
+    ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding},
+    moe::{MoeCombine as _, MoeExperts, PickRows, Sum, Swiglu, pick_order, request, swiglu_shapes},
+    residual::{
+        HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom,
+        NormRounding, PreFrom, Residual, WriteBack,
+    },
 };
 use rheon_weights_safetensors::Safetensors;
 

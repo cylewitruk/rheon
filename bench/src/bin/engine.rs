@@ -24,7 +24,7 @@ use bench_experts::{
 use bench_experts::{RheonExperts, RheonRows};
 use rheon_bench::{Error, Result, serve};
 use rheon_core::Set;
-use rheon_layers_moe::{ByParts, Own, Swiglu};
+use rheon_layers::moe::{ByParts, Own, Swiglu};
 use rheon_quant_mlx::Affine;
 
 type Kernels = Set<Swiglu, Affine, Own>;

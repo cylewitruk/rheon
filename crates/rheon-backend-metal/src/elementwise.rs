@@ -1,7 +1,7 @@
 //! Functions of each value.
 
 use rheon_core::{DType, Result, TensorDesc, backend::DeviceBuffer as _};
-use rheon_layers_base::{Binary, Elementwise, RowBlockMax, Unary, check_row_block_max};
+use rheon_layers::base::{Binary, Elementwise, RowBlockMax, Unary, check_row_block_max};
 
 use crate::{
     Backend, Batch, Buffer,

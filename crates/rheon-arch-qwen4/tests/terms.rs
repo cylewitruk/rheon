@@ -19,10 +19,10 @@ use rheon_core::{
 use rheon_decoder::{
     DecoderTerms, GatedWeights, NGramsTerms, ScaledWeights, StreamJoinTerms, Work,
 };
-use rheon_layers_base::{
-    Adapted, AddAt, Linear, LowRank, LowRankRecord, TermSlot, Version, decode, encode,
+use rheon_layers::{
+    base::{Adapted, AddAt, Linear, LowRank, LowRankRecord, TermSlot, Version, decode, encode},
+    ffn::SwigluWeights,
 };
-use rheon_layers_ffn::SwigluWeights;
 use rheon_mixers::{AttentionTerms, GatedGroupedTerms, GroupedTerms, IndexedTerms, Or};
 use rheon_weights_safetensors::{Safetensors, save};
 use serde_json::{Map, Value};

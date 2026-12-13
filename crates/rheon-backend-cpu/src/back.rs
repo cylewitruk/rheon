@@ -6,7 +6,7 @@ use rheon_core::{
     Backend as _, DType, Dense, Error, Result, TensorDesc, WeightArithmetic,
     backend::DeviceBuffer as _,
 };
-use rheon_layers_base::{
+use rheon_layers::base::{
     AdamParams, AdamStep, AddGradient, Binary, Contribution, ElementwiseBack, ExactLinearBack,
     LinearBack, LinearGrad, NormParams, RmsNormBack, RmsNormOnceBack, Running, TokenStats,
     TokenStatsBack, Unary,

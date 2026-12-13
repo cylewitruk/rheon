@@ -19,11 +19,14 @@ use rheon_decoder::{
     TableParams, TableWeights, Tables, Uses, Work,
 };
 use rheon_experts::Resident;
-use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
-use rheon_layers_moe::{
-    Best, Normalize, OfScores, OfScoresParams, OnHost, Parted, PartedParams, PartedWeights, Softmax,
+use rheon_layers::{
+    ffn::{SwigluArithmetic, SwigluParams},
+    moe::{
+        Best, Normalize, OfScores, OfScoresParams, OnHost, Parted, PartedParams, PartedWeights,
+        Softmax,
+    },
+    residual::{NormRounding, Plain, PlainParams, PlainWeights},
 };
-use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
 use rheon_mixers::{Either, GatedDelta, Or};
 use rheon_parallel_expert::{ExpertParallel, Placement};
 use rheon_states::{RecurrentParams, RowTensor, RowsParams, States};

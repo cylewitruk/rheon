@@ -6,7 +6,7 @@ use rheon_core::{
     Completion as _, Error, Expert as _, ExpertCatalog, ExpertStore, Experts, Frozen, Guesses,
     Pins, Queue as _, ReadBack, Result, TensorView,
 };
-use rheon_layers_moe::{MoeCombine, RunsExperts};
+use rheon_layers::moe::{MoeCombine, RunsExperts};
 use rheon_transport::{Request as _, Serves, ServesInPlace};
 
 use crate::{

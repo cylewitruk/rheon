@@ -4,13 +4,16 @@ use rheon_core::{
     Activations, Batch as _, DType, Dense, DeviceBuffer as _, Error, Landed, PickId, QuantFormat,
     RecordArithmetic, Records, Result, Routing, TensorDesc, backend::Backend as _,
 };
-use rheon_layers_base::{Operation, Usage};
-use rheon_layers_ffn::SwigluParams;
-use rheon_layers_moe::{
-    ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced, MoeExperts,
-    MoeRouter, OfScores, OfScoresParams, PackedRoutes, PartedParams, PickRows, RouterParams,
-    RouterWeights, Softmax, Sum, Swiglu, check_experts, check_landed, check_packed, check_router,
-    experts_then_combine, packed_router, pick_order, pick_weights, served_decodes, swiglu_record,
+use rheon_layers::{
+    base::{Operation, Usage},
+    ffn::SwigluParams,
+    moe::{
+        ExactMoe, ExactRouter, ExpertRows, MoeBlock, MoeCombine, MoeCombinePlaced, MoeExperts,
+        MoeRouter, OfScores, OfScoresParams, PackedRoutes, PartedParams, PickRows, RouterParams,
+        RouterWeights, Softmax, Sum, Swiglu, check_experts, check_landed, check_packed,
+        check_router, experts_then_combine, packed_router, pick_order, pick_weights,
+        served_decodes, swiglu_record,
+    },
 };
 #[cfg(feature = "quant-mlx")]
 use rheon_quant_mlx::Affine;
@@ -578,8 +581,10 @@ mod tests {
         Backend as _, Batch as _, CombineOrder, Completion as _, DenseLayout, Error, ExpertKey,
         Layout, PickId, Queue as _, RecordLayout, RouteRow, Slot, TensorView,
     };
-    use rheon_layers_ffn::SwigluArithmetic;
-    use rheon_layers_moe::{Normalize, Sum, Swiglu, swiglu_shapes};
+    use rheon_layers::{
+        ffn::SwigluArithmetic,
+        moe::{Normalize, Sum, Swiglu, swiglu_shapes},
+    };
     #[cfg(feature = "quant-mlx")]
     use rheon_quant_mlx::{AffineLayout, AffineParams};
     use rheon_weights_safetensors::Safetensors;

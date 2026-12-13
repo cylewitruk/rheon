@@ -8,10 +8,12 @@ use rheon_decoder::{
     Decoder, Gated, GatedWeights, Layout, Loaded, Model, NoTokens, Part, Table, TableParams,
     TableWeights, Work,
 };
-use rheon_layers_attn::{Attend, AttendParams, Rotate, sources::All};
-use rheon_layers_base::{BiasedLinear, CopyRows, Embedding, Linear, Loader, load::check_matrix};
-use rheon_layers_ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights};
-use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
+use rheon_layers::{
+    attn::{Attend, AttendParams, Rotate, sources::All},
+    base::{BiasedLinear, CopyRows, Embedding, Linear, Loader, load::check_matrix},
+    ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
+    residual::{NormRounding, Plain, PlainParams, PlainWeights},
+};
 use rheon_mixers::{Attention, AttentionParams, AttentionWeights, Grouped, GroupedWeights, Mixer};
 
 use crate::Config;

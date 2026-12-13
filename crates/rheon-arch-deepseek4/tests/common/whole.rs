@@ -13,7 +13,7 @@ use rheon_core::{
     lower::Arch,
 };
 use rheon_experts::{Resident, SourceReader};
-use rheon_layers_moe::{MoeBlock, OnHost, RouteSteps, Swiglu};
+use rheon_layers::moe::{MoeBlock, OnHost, RouteSteps, Swiglu};
 use rheon_quant_fp::{BlockFloat, ScaledRows};
 use rheon_states::{KeptPaired, Or, State};
 use rheon_tokens::Tokens;

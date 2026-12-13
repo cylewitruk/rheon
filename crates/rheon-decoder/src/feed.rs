@@ -4,14 +4,16 @@ use rheon_core::{
     Backend, Batch as _, DType, DeviceBuffer as _, QuantFormat, RecordArithmetic, Result,
     TensorDesc, WeightArithmetic,
 };
-use rheon_layers_base::{
-    AddGradient, BiasedLinear, Contribution, CopyRows, Elementwise, Keep, Linear, LinearBack,
-    LinearGrad, Product, ProductGrads, SlotVisit, Term, TermBack, TermRows, TermSlot, TrainedSlot,
-    Unary, borrow_slot, check_slot, product_with, within,
-};
-use rheon_layers_ffn::{
-    FeedForward, FeedForwardBack, Projection, SwigluParams, SwigluProducts, SwigluWeights,
-    swiglu_back_with, swiglu_slots, trained,
+use rheon_layers::{
+    base::{
+        AddGradient, BiasedLinear, Contribution, CopyRows, Elementwise, Keep, Linear, LinearBack,
+        LinearGrad, Product, ProductGrads, SlotVisit, Term, TermBack, TermRows, TermSlot,
+        TrainedSlot, Unary, borrow_slot, check_slot, product_with, within,
+    },
+    ffn::{
+        FeedForward, FeedForwardBack, Projection, SwigluParams, SwigluProducts, SwigluWeights,
+        swiglu_back_with, swiglu_slots, trained,
+    },
 };
 
 /// What a layer does beside reading the past, with weights in format `Q`. Rows don't depend on each other.

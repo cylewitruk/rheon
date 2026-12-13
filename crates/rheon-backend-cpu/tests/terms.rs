@@ -12,9 +12,12 @@ use rheon_backend_cpu::{Backend, Batch, Matrix};
 use rheon_core::{
     Backend as _, Completion as _, DType, Dense, Error, Queue as _, Result, TensorDesc,
 };
-use rheon_layers_base::{AddAt, AddTerm as _, LowRank, NoTerm, Product, Term};
-use rheon_layers_ffn::{
-    FeedForward, SwigluActivation as _, SwigluArithmetic, SwigluParams, SwigluTerms, SwigluWeights,
+use rheon_layers::{
+    base::{AddAt, AddTerm as _, LowRank, NoTerm, Product, Term},
+    ffn::{
+        FeedForward, SwigluActivation as _, SwigluArithmetic, SwigluParams, SwigluTerms,
+        SwigluWeights,
+    },
 };
 
 fn fixture(name: &str) -> Vec<f32> {

@@ -7,9 +7,9 @@ use rheon_core::{
     lower::LowerCx,
     sequence::{Boundary, Cut},
 };
-use rheon_layers_base::Add;
-use rheon_layers_moe::{
-    MoeCombine, OnHost, RouteBoundary, RoutedParts, Routes, RunsExperts, RunsRouted,
+use rheon_layers::{
+    base::Add,
+    moe::{MoeCombine, OnHost, RouteBoundary, RoutedParts, Routes, RunsExperts, RunsRouted},
 };
 
 /// The routed experts of a [`Decoder`](crate::Decoder), whose matrices are in format `Q`: [`NoExperts`], or [`Routed`].

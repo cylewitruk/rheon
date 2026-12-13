@@ -14,16 +14,16 @@ use rheon_core::{
     TensorSource, TensorView, WeightArithmetic,
 };
 use rheon_experts::{OnDemand, SourceReader};
-use rheon_layers_attn::{ExactLatentAttention, LatentAttention};
-use rheon_layers_base::{Contribution, Embedding, ExactLinear, Linear, LinearBack};
-use rheon_layers_ffn::{
-    ExactFeedForward, FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights,
+use rheon_layers::{
+    attn::{ExactLatentAttention, LatentAttention},
+    base::{Contribution, Embedding, ExactLinear, Linear, LinearBack},
+    ffn::{ExactFeedForward, FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
+    moe::{
+        ByParts, ExpertRows, ExpertSteps, Formula, MoeBlock, MoeExperts, Own, RunsExperts, Steps,
+        Swiglu, Values, request,
+    },
+    ssm::{DeltaAttention, ExactDeltaAttention},
 };
-use rheon_layers_moe::{
-    ByParts, ExpertRows, ExpertSteps, Formula, MoeBlock, MoeExperts, Own, RunsExperts, Steps,
-    Swiglu, Values, request,
-};
-use rheon_layers_ssm::{DeltaAttention, ExactDeltaAttention};
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight, palette::Palette};
 
 const GROUP: usize = 32;
@@ -1174,7 +1174,7 @@ fn a_products_input_gradient_uses_the_weights_its_forward_used() {
 #[test]
 fn reads_say_what_products_take() {
     use rheon_core::DenseLayout;
-    use rheon_layers_base::{Operation, Reads as _, Usage};
+    use rheon_layers::base::{Operation, Reads as _, Usage};
     use rheon_quant_mlx::{AffineLayout, AffineParams};
 
     let backend = Backend::new();

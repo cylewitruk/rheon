@@ -19,7 +19,7 @@ use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
     Backend as _, CacheRows, Completion as _, DType, Error, Queue as _, TensorSource as _,
 };
-use rheon_layers_base::Loader;
+use rheon_layers::base::Loader;
 use rheon_quant_fp::BlockFloat;
 use rheon_states::{
     Access, Held, KeptPooled, KeptRows, Place, Pooled, PooledParams, RowTensor, Rows, RowsParams,

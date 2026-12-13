@@ -56,10 +56,12 @@ mod macos {
             Resident, SourceReader,
             recording::{self, Call},
         },
-        ffn::SwigluParams,
         glm5::{Config, GlmExperts, expert_names},
+        layers::{
+            ffn::SwigluParams,
+            moe::{ExpertRows, MoeExperts, Swiglu},
+        },
         metal::{Backend, Buffer, Queue},
-        moe::{ExpertRows, MoeExperts, Swiglu},
         quant_mlx::{Affine, palette},
         ready::glm5::Experts,
         safetensors::Checkpoint,
@@ -849,7 +851,7 @@ mod macos {
 
         use rheon::{
             DType, ExpertCatalog, TensorDesc, TensorSource, TensorView,
-            ffn::{SwigluArithmetic, SwigluParams},
+            layers::ffn::{SwigluArithmetic, SwigluParams},
             quant_mlx::{Affine, AffineParams, palette::Palette},
         };
         use serde_json::json;

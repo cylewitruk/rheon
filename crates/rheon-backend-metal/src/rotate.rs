@@ -1,7 +1,7 @@
 //! Rotation of heads by their row's place.
 
 use rheon_core::Result;
-use rheon_layers_attn::{Channels, Pairs, Rotate, RotateParams, Span, Unrotate, check_rotate};
+use rheon_layers::attn::{Channels, Pairs, Rotate, RotateParams, Span, Unrotate, check_rotate};
 
 use crate::{
     Backend, Batch, Buffer,

@@ -1,8 +1,10 @@
 //! N-gram ids and keyed gates, against the CPU's.
 
 use rheon_core::{Backend, DType, ReadBack, Result};
-use rheon_layers_base::KeptTensor;
-use rheon_layers_embed::{KeyedGate, KeyedParams, NGramHash, NGramIds};
+use rheon_layers::{
+    base::KeptTensor,
+    embed::{KeyedGate, KeyedParams, NGramHash, NGramIds},
+};
 use rheon_testing::{
     device::{noise, read_bytes as read, run, upload, upload_bytes},
     values::{floats, near_largest as near, scaled as made_up},

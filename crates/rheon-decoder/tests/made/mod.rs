@@ -18,10 +18,12 @@ use rheon_core::{
 };
 use rheon_decoder::{Feed, NGramsParams};
 use rheon_experts::{Resident, SourceReader};
-use rheon_layers_base::{CopyRows, Keep, Linear, Product, Term};
-use rheon_layers_embed::NGramHash;
-use rheon_layers_ffn::SwigluParams;
-use rheon_layers_moe::{Own, Swiglu};
+use rheon_layers::{
+    base::{CopyRows, Keep, Linear, Product, Term},
+    embed::NGramHash,
+    ffn::SwigluParams,
+    moe::{Own, Swiglu},
+};
 use rheon_mixers::{Mixer, Passed, UsedStates};
 use rheon_states::{Access, Rows, RowsParams};
 

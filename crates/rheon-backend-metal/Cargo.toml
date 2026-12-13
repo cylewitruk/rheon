@@ -7,32 +7,16 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-attn = ["base", "dep:rheon-layers-attn"]
-base = ["dep:rheon-layers-base", "dep:rheon-sample"]
-embed = ["base", "dep:rheon-layers-embed"]
-ffn = ["base", "dep:rheon-layers-ffn"]
-moe = ["ffn", "dep:rheon-layers-moe"]
-residual = ["base", "dep:rheon-layers-residual"]
-ssm = ["base", "dep:rheon-layers-ssm"]
-quant-mlx = ["base", "dep:rheon-quant-mlx"]
-quant-fp = ["base", "dep:rheon-quant-fp"]
-# A diagnostic: one matrix of experts' records alone, as experts' products launch it, for tools that compare encodings. Engines
-# don't need it.
-matrix-products = ["moe"]
+quant-fp = ["dep:rheon-quant-fp"]
+quant-mlx = ["dep:rheon-quant-mlx"]
 
 [dependencies]
 rheon-core.workspace = true
 rheon-queue.workspace = true
-rheon-layers-attn = { workspace = true, optional = true }
+rheon-layers.workspace = true
 rheon-quant-fp = { workspace = true, optional = true }
-rheon-layers-base = { workspace = true, optional = true }
-rheon-layers-embed = { workspace = true, optional = true }
-rheon-layers-ffn = { workspace = true, optional = true }
-rheon-layers-moe = { workspace = true, optional = true }
-rheon-layers-residual = { workspace = true, optional = true }
-rheon-layers-ssm = { workspace = true, optional = true }
 rheon-quant-mlx = { workspace = true, optional = true }
-rheon-sample = { workspace = true, optional = true }
+rheon-sample.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true
@@ -65,7 +49,7 @@ rheon-arch-deepseek4.workspace = true
 rheon-arch-glm5 = { workspace = true, features = ["testing"] }
 rheon-arch-qwen35.workspace = true
 rheon-arch-qwen4.workspace = true
-rheon-backend-cpu = { workspace = true, features = ["attn", "embed", "moe", "quant-fp", "quant-mlx", "residual", "ssm"] }
+rheon-backend-cpu = { workspace = true, features = ["quant-fp", "quant-mlx"] }
 rheon-experts.workspace = true
 rheon-mixers.workspace = true
 rheon-quant-fp.workspace = true
@@ -83,88 +67,40 @@ name = "fp"
 required-features = ["quant-fp"]
 
 [[test]]
-name = "blocks"
-required-features = ["base"]
-
-[[test]]
 name = "experts_fp"
-required-features = ["moe", "quant-fp"]
+required-features = ["quant-fp"]
 
 [[test]]
 name = "base"
 required-features = ["quant-mlx"]
 
 [[test]]
-name = "choose"
-required-features = ["base"]
-
-[[test]]
-name = "attend"
-required-features = ["attn"]
-
-[[test]]
 name = "products"
-required-features = ["moe", "quant-mlx"]
-
-[[test]]
-name = "delta"
-required-features = ["ssm"]
-
-[[test]]
-name = "packed"
-required-features = ["moe"]
+required-features = ["quant-mlx"]
 
 [[test]]
 name = "qwen"
-required-features = ["attn", "embed", "moe", "quant-mlx", "residual", "ssm"]
-
-[[test]]
-name = "ngrams"
-required-features = ["embed", "ssm"]
-
-[[test]]
-name = "values"
-required-features = ["base"]
-
-[[test]]
-name = "residual"
-required-features = ["residual"]
-
-[[test]]
-name = "terms"
-required-features = ["ffn"]
-
-[[test]]
-name = "streams"
-required-features = ["residual"]
+required-features = ["quant-mlx"]
 
 [[test]]
 name = "ssm"
-required-features = ["ssm", "quant-mlx"]
+required-features = ["quant-mlx"]
 
 [[test]]
 name = "attn"
-required-features = ["attn", "quant-mlx"]
-
-[[test]]
-name = "index"
-required-features = ["attn"]
-
-[[test]]
-name = "weighted"
-required-features = ["attn"]
+required-features = ["quant-mlx"]
 
 [[test]]
 name = "deepseek"
-required-features = ["attn", "embed", "ffn", "moe", "quant-fp", "residual"]
+required-features = ["quant-fp"]
 
 [[test]]
 name = "model"
-required-features = ["attn", "moe", "quant-mlx", "residual", "ssm"]
+required-features = ["quant-mlx"]
 
 [[test]]
 name = "moe"
-required-features = ["moe", "quant-mlx"]
+required-features = ["quant-mlx"]
 
 [[test]]
 name = "affine"
@@ -172,7 +108,7 @@ required-features = ["quant-mlx"]
 
 [[test]]
 name = "paletted"
-required-features = ["moe", "quant-mlx"]
+required-features = ["quant-mlx"]
 
 [lints]
 workspace = true

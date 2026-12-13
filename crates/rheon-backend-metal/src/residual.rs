@@ -3,11 +3,13 @@
 use rheon_core::{
     Batch as _, DType, Error, Result, TensorDesc, TensorView, backend::Backend as _, ir::Mix,
 };
-use rheon_layers_base::{Add as _, NormParams, RmsNorm as _, RmsNormOnce as _};
-use rheon_layers_residual::{
-    ExactResidual, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom, NormRounding,
-    Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams, WriteBack, check_enter,
-    check_exit, check_merge, check_start, previous_pre,
+use rheon_layers::{
+    base::{Add as _, NormParams, RmsNorm as _, RmsNormOnce as _},
+    residual::{
+        ExactResidual, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom, NormRounding,
+        Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams, WriteBack, check_enter,
+        check_exit, check_merge, check_start, previous_pre,
+    },
 };
 
 use crate::{
@@ -429,7 +431,7 @@ mod tests {
 
     use crate::buffer;
 
-    use rheon_layers_residual::HyperArithmetic;
+    use rheon_layers::residual::HyperArithmetic;
 
     use super::{
         Backend, Batch, Buffer, DType, Error, HyperConnections, HyperParams, HyperWeights, Mix,

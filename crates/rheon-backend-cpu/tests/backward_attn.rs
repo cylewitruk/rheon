@@ -5,13 +5,15 @@ mod common;
 use common::{bits, buffer, empty, f32s, near, numerical, read, run, values, within};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{CacheRows, DType, TensorDesc};
-use rheon_layers_attn::{
-    Attend, AttendBack, AttendGradients, AttendParams, Channels, Combining, KeyedGradients,
-    KeyedRows, Pairs, Rotate as _, RotateBack as _, RotateParams, ScoreStep, Sources, Span,
-    Weighting,
-    sources::{All, Window},
+use rheon_layers::{
+    attn::{
+        Attend, AttendBack, AttendGradients, AttendParams, Channels, Combining, KeyedGradients,
+        KeyedRows, Pairs, Rotate as _, RotateBack as _, RotateParams, ScoreStep, Sources, Span,
+        Weighting,
+        sources::{All, Window},
+    },
+    base::{Contribution, Unary},
 };
-use rheon_layers_base::{Contribution, Unary};
 
 const F32: DType = DType::F32;
 

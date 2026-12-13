@@ -8,10 +8,10 @@ use rheon_core::{
     Backend, CacheRows, Completion as _, DType, Profile, Queue as _, ReadBack, TensorDesc,
     TensorView,
 };
-use rheon_layers_attn::{
-    IndexScores, MaskBlocks as _, PickBest, PickParams, ScoreParams, ScoredRows, UNPICKED,
+use rheon_layers::{
+    attn::{IndexScores, MaskBlocks as _, PickBest, PickParams, ScoreParams, ScoredRows, UNPICKED},
+    base::{RowBlockMax as _, load},
 };
-use rheon_layers_base::{RowBlockMax as _, load};
 use rheon_testing::device::shaped as upload;
 
 type Cpu = rheon_backend_cpu::Backend;

@@ -4,10 +4,12 @@ use rheon_core::{
     Backend, Batch as _, DeviceBuffer as _, Error, QuantFormat, Result, TensorDesc,
     ir::{Effect, Passing, StepShape},
 };
-use rheon_layers_attn::{
-    AttendParams, Channels, Combine, Pairs, Rotate, RotateParams, Softmax, Span, sources::All,
+use rheon_layers::{
+    attn::{
+        AttendParams, Channels, Combine, Pairs, Rotate, RotateParams, Softmax, Span, sources::All,
+    },
+    base::{NormParams, RmsNormOnce, SlotVisit, Term, within},
 };
-use rheon_layers_base::{NormParams, RmsNormOnce, SlotVisit, Term, within};
 use rheon_states::{Held, State};
 
 use crate::{
@@ -20,8 +22,8 @@ use crate::{
 /// | | Choice | Ready-made |
 /// | ---- | ---- | ---- |
 /// | `K` | [`Keys`]: how queries, keys and values are made, and what is kept | [`Grouped`] |
-/// | `A` | [`Reading`]: which rows a row reads | any [`Sources`](rheon_layers_attn::Sources): [`All`], [`Window`](rheon_layers_attn::sources::Window), [`Chunk`](rheon_layers_attn::sources::Chunk); [`Indexed`](crate::Indexed) |
-/// | `C` | [`Combine`]: how scores become weights | [`Softmax`], [`Sink`](rheon_layers_attn::Sink) |
+/// | `A` | [`Reading`]: which rows a row reads | any [`Sources`](rheon_layers::attn::Sources): [`All`], [`Window`](rheon_layers::attn::sources::Window), [`Chunk`](rheon_layers::attn::sources::Chunk); [`Indexed`](crate::Indexed) |
+/// | `C` | [`Combine`]: how scores become weights | [`Softmax`], [`Sink`](rheon_layers::attn::Sink) |
 /// | `N` | [`HeadNorms`]: norms of heads | [`NoNorms`] |
 /// | `R` | [`Rotation`]: how places get into heads | [`Rotary`], [`NoRotation`] |
 pub struct Attention<K = Grouped, A = All, C = Softmax, N = NoNorms, R = Rotary>(

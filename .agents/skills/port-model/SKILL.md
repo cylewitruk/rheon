@@ -58,7 +58,7 @@ Map the model onto what rheon has. Write it as three lists:
 | List | Holds |
 | ---- | ---- |
 | Already covered | Pieces another family uses, unchanged |
-| New capabilities | Each named for what it does, with its home crate (`layers-*`, `mixers`, `experts`, `decoder`, backends); when one changes a shared contract, checked against three unlike families |
+| New capabilities | Each named for what it does, with its home crate (`layers`, `mixers`, `experts`, `decoder`, backends); when one changes a shared contract, checked against three unlike families |
 | Small pieces | Options of existing pieces: an activation choice, a default that differs, a rounding order |
 
 Three unlike families means, for example, a plain one (Llama), one with unusual norms and inputs (Gemma) and one without attention
@@ -149,7 +149,7 @@ recompute the numbers. Check each finding against the code before acting on it.
 Ask the user when one of these becomes material, rather than deciding:
 
 - scope: which model types, optional capabilities and comparisons are in;
-- a change to a shared contract (core, plans, `layers-*`) that the review can't settle against three families;
+- a change to a shared contract (core, plans, `rheon-layers`) that the review can't settle against three families;
 - anything that changes the bytes of a model that already runs;
 - references that disagree, or a bug in the reference (which one rheon follows is the user's call);
 - downloads, deletions (old checkpoints) and machine use not already authorized;

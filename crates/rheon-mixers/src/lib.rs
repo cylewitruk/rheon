@@ -35,7 +35,7 @@ use rheon_core::{
     Backend, Error, QuantFormat, Result,
     ir::{Effect, Passing, StepShape},
 };
-use rheon_layers_base::{Keep, SlotVisit, Term};
+use rheon_layers::base::{Keep, SlotVisit, Term};
 use rheon_states::{Held, State};
 
 /// A layer as [`Mixer::encode`] takes it: its weights, its terms, and where its terms keep what their backward reads, if anywhere.

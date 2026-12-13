@@ -258,7 +258,6 @@ impl Allocation {
     }
 
     /// Where the GPU has the buffer, for launches that [reach](crate::dispatch::Arguments::reached) it.
-    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
     pub fn address(&self) -> u64 {
         self.memory.raw.0.gpuAddress() + self.start as u64
     }
@@ -390,7 +389,6 @@ impl View {
     }
 
     /// `bytes` bytes of the view, and then `more` bytes of `next`, if those are right behind.
-    #[cfg_attr(not(feature = "attn"), allow(dead_code))]
     pub fn joined(&self, bytes: usize, next: &Self, more: usize) -> Option<Self> {
         let all = self.offset + bytes == self.allocation.len();
         let follows = self.allocation.precedes(&next.allocation) && next.offset == 0;
@@ -408,7 +406,6 @@ impl View {
     /// # Panics
     ///
     /// If it has fewer.
-    #[cfg_attr(not(feature = "moe"), allow(dead_code))]
     pub fn skip(mut self, dtype: DType, values: usize) -> Self {
         self.offset += values * dtype.size_bytes();
         assert!(self.offset <= self.held(), "checked when recorded");
@@ -422,7 +419,6 @@ impl View {
     /// # Panics
     ///
     /// If it has fewer.
-    #[cfg_attr(not(feature = "moe"), allow(dead_code))]
     pub fn part(self, dtype: DType, skipped: usize, values: usize) -> Self {
         let mut part = self.skip(dtype, skipped);
         let len = values * dtype.size_bytes();
@@ -461,7 +457,6 @@ impl View {
     }
 
     /// Where the GPU has the view. See [`Allocation::address`].
-    #[cfg_attr(not(all(feature = "moe", feature = "quant-mlx")), allow(dead_code))]
     pub fn address(&self) -> u64 {
         self.allocation.address() + self.offset as u64
     }

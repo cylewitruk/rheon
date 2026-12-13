@@ -5,7 +5,7 @@
 use half::bf16;
 use rheon_backend_metal::Backend;
 use rheon_core::{Backend as _, Completion as _, DType, Queue as _, TensorDesc, TensorView};
-use rheon_layers_base::{ChooseTokens as _, Choosing, Outcome};
+use rheon_layers::base::{ChooseTokens as _, Choosing, Outcome};
 use rheon_sample::{Chooser, Limit, Mode, Penalties, Sampling, choose_counted};
 
 /// The position a test chooses at: the choice index in its low word and the seed's in its high word, so that each word of a draw's

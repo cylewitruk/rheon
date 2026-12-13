@@ -11,9 +11,11 @@ use rheon_core::{
     Queue as _, TensorDesc, TensorView,
     WeightArithmetic::{self, Rounded, Stored},
 };
-use rheon_layers_base::Linear;
-use rheon_layers_ssm::{
-    DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
+use rheon_layers::{
+    base::Linear,
+    ssm::{
+        DeltaArithmetic, DeltaAttention, DeltaParams, DeltaState, DeltaWeights, ExactDeltaAttention,
+    },
 };
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
 use rheon_testing::values::{

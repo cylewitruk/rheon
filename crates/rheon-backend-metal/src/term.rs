@@ -4,7 +4,7 @@ use rheon_core::{
     DType, Result, TensorDesc, backend::Backend as _, backend::Batch as _,
     backend::DeviceBuffer as _,
 };
-use rheon_layers_base::{AddTerm, LowRankProduct};
+use rheon_layers::base::{AddTerm, LowRankProduct};
 
 use crate::{
     Backend, Batch, Buffer,
@@ -87,7 +87,7 @@ mod tests {
     use std::assert_matches;
 
     use rheon_core::{Backend as _, Completion as _, DType, Error, Queue as _, TensorDesc};
-    use rheon_layers_base::LowRankProduct as _;
+    use rheon_layers::base::LowRankProduct as _;
 
     use crate::Backend;
 
