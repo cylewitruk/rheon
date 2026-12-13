@@ -16,6 +16,7 @@ use crate::{
     Backend, Batch, Buffer, Command,
     attn::{self, Segment},
     back::{Out, slope},
+    cores,
     element::{Element, decode},
     math::{dot, maximum, unary},
 };
@@ -169,32 +170,56 @@ impl Op {
                             .collect::<Result<Vec<_>>>()
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let mut values = Vec::new();
-                let mut normalized = norms.is_some().then(Vec::new);
+                let rounded = match weighting {
+                    Weighting::Wide => None,
+                    Weighting::Blocks { slots, rounded } => Some((slots, Element::new(rounded)?)),
+                };
+                // Multiplications of a row that reads so many keys.
+                let width = params.heads.saturating_mul(params.key + params.value);
+                let work = |keys: usize| width.saturating_mul(keys);
+                let (mut values, mut normalized) = (Vec::new(), Vec::new());
+                let mut extend = |read: Vec<(Vec<f32>, Option<Vec<f64>>)>| {
+                    for (row, own) in read {
+                        values.extend(row);
+                        normalized.extend(own.into_iter().flatten());
+                    }
+                };
                 for (i, s) in sequences.iter().enumerate() {
                     if picked.is_empty() {
                         // Every key and value, once for all rows.
                         let keys = attn::read(t, &s.keys, widths.0);
                         let held = attn::read(t, &s.values, widths.1);
-                        for ((reads, row), place) in
-                            s.reads.iter().zip(rows.by_ref()).zip(s.start..)
-                        {
-                            let at = reads.iter().cloned().flatten();
-                            let places = at.map(|at| (at, s.first + at));
-                            values.extend(attended(
-                                t,
-                                &params,
-                                &combining,
-                                row,
-                                (&keys, &held, place),
-                                &places,
-                                normalized.as_mut(),
-                            ));
-                        }
+                        let rows: Vec<_> =
+                            s.reads.iter().zip(rows.by_ref()).zip(s.start..).collect();
+                        let most = keys.len() / widths.0;
+                        extend(cores::flat_map(
+                            &rows,
+                            work(most),
+                            |((reads, row), place)| {
+                                let at = reads.iter().cloned().flatten();
+                                let places = at.map(|at| (at, s.first + at));
+                                let read = (&keys[..], &held[..], place);
+                                let mut own = norms.is_some().then(Vec::new);
+                                let row = attended(
+                                    t,
+                                    &params,
+                                    &combining,
+                                    row,
+                                    read,
+                                    &places,
+                                    own.as_mut(),
+                                );
+                                [(row, own)]
+                            },
+                        ));
                         continue;
                     }
                     // Only the keys and values that a row picks, of each source in order.
-                    for (r, (row, place)) in rows.by_ref().take(s.rows).zip(s.start..).enumerate() {
+                    let rows = rows.by_ref().take(s.rows).zip(s.start..).enumerate();
+                    let rows: Vec<_> = rows.collect();
+                    let most = (picks.iter())
+                        .fold(0, |sum: usize, source| sum.saturating_add(source.width));
+                    extend(cores::flat_map(&rows, work(most), |(r, (row, place))| {
                         let (mut keys, mut held, mut places) = (Vec::new(), Vec::new(), Vec::new());
                         // Each pick's slot: the widths of the sources before its own, and its rank there.
                         let (mut slots, mut before) = (Vec::new(), 0);
@@ -207,28 +232,18 @@ impl Op {
                             before += source.width;
                         }
                         let read = (&keys[..], &held[..], place);
-                        values.extend(match weighting {
-                            Weighting::Wide => attended(
-                                t,
-                                &params,
-                                &combining,
-                                row,
-                                read,
-                                &places.iter().copied().enumerate(),
-                                normalized.as_mut(),
-                            ),
-                            Weighting::Blocks {
-                                slots: block,
-                                rounded,
-                            } => {
-                                let rounded = Element::new(rounded)?;
-                                let at = (&places[..], &slots[..]);
-                                blocked(t, &params, &combining, row, read, at, (block, rounded))
-                            }
-                        });
-                    }
+                        let mut own = norms.is_some().then(Vec::new);
+                        let row = if let Some(weighting) = rounded {
+                            let at = (&places[..], &slots[..]);
+                            blocked(t, &params, &combining, row, read, at, weighting)
+                        } else {
+                            let places = places.iter().copied().enumerate();
+                            attended(t, &params, &combining, row, read, &places, own.as_mut())
+                        };
+                        [(row, own)]
+                    }));
                 }
-                if let (Some(norms), Some(normalized)) = (norms, normalized) {
+                if let Some(norms) = norms {
                     let bytes: Vec<u8> = normalized.iter().flat_map(|v| v.to_le_bytes()).collect();
                     norms.overwrite(&bytes)?;
                 }

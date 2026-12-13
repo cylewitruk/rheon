@@ -7,9 +7,9 @@ use rheon_arch_deepseek4::{
     Config, DeepSeek, DeepSeekOps, Experts, SparseState, attention, catalog, load, token_map, uses,
 };
 use rheon_core::{
-    Architecture as _, Completion as _, DType, Drive as _, ExpertCatalog, ExpertKey, Profile,
-    ReadBack, Sequence, Step, TensorDesc, TensorSource as _, TensorView,
-    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepShape, ValueKind},
+    Architecture, Completion as _, Cut, DType, Drive, ExpertCatalog, ExpertKey, ExpertStore,
+    Profile, ReadBack, Routing, Sequence, Step, TableRows, TensorDesc, TensorSource, TensorView,
+    ir::{Bindings, Block, Bound, PlanCtx, Scored, StepPlan, StepShape, ValueKind},
     lower::Arch,
 };
 use rheon_experts::{Resident, SourceReader};
@@ -17,6 +17,7 @@ use rheon_layers_moe::{MoeBlock, OnHost, RouteSteps, Swiglu};
 use rheon_quant_fp::{BlockFloat, ScaledRows};
 use rheon_states::{KeptPaired, Or, State};
 use rheon_tokens::Tokens;
+use rheon_weights_safetensors::Safetensors;
 
 use super::{fixture, fixtures, ints};
 
@@ -36,11 +37,16 @@ impl<B> Runs for B where
 {
 }
 
-/// The made-up model, its n-gram tables' rows gathered by the host.
-pub type Model<B> = DeepSeek<B, BlockFloat, Resident<B>, OnHost, ScaledRows<HostRows, HostRows>>;
+/// The made-up model, its experts from store `S`, its n-gram tables' rows `H` gathered by the host: by default every expert resident
+/// and the tables in memory.
+pub type Model<B, S = Resident<B>, H = ScaledRows<HostRows, HostRows>> =
+    DeepSeek<B, BlockFloat, S, OnHost, H>;
 
-/// A sequence of the model.
-pub type Seq<B> = Sequence<<Model<B> as rheon_core::Architecture<B>>::State, B>;
+/// A sequence of model `A`.
+pub type Seq<B, A = Model<B>> = Sequence<<A as Architecture<B>>::State, B>;
+
+/// The made-up model's tensors, as the checkpoint stores them.
+pub type Checkpoint = Safetensors<Vec<u8>>;
 
 /// The fixture's settings, cut to their first `layers` layers.
 pub fn config(layers: usize) -> Config {
@@ -83,34 +89,54 @@ pub fn loaded<B: Runs>(
     rows: impl Fn(Vec<u8>) -> Vec<u8>,
 ) -> rheon_core::Result<Model<B>> {
     let source = Arc::new(fixture("model.safetensors"));
-    let format = super::format();
-    let catalog = Arc::new(catalog(config, &format, &*source)?);
-    let reader = SourceReader::new(Arc::clone(&catalog), Arc::clone(&source));
-    let keys = catalog.layers().flat_map(|(layer, experts)| {
-        (0..experts.count()).map(move |e| ExpertKey {
-            layer,
-            expert: u16::try_from(e).unwrap(),
-        })
-    });
-    let store = Resident::load(b, &reader, keys)?;
-    let tokens = Tokens::from_tokenizer_json(fixtures().join("tokenizer.json"))
-        .map_err(|e| rheon_core::Error::InvalidConfig(e.to_string()))?;
-    let (ids, count) = token_map(&tokens)?;
-    let (ids, count) = map(ids, count);
+    let resident = |b: &B, catalog: &Arc<_>| {
+        let reader = SourceReader::new(Arc::clone(catalog), Arc::clone(&source));
+        let keys = catalog.layers().flat_map(|(layer, experts)| {
+            (0..experts.count()).map(move |e| ExpertKey {
+                layer,
+                expert: u16::try_from(e).unwrap(),
+            })
+        });
+        Resident::load(b, &reader, keys)
+    };
     let plane = |name: &String| -> rheon_core::Result<HostRows> {
         let view = source.require_any(name)?;
         let width = view.desc().shape[1];
         Ok(HostRows::new(DType::U8, width, rows(view.bytes().to_vec())))
     };
     let open = |names: &[String]| ScaledRows::new(plane(&names[0])?, plane(&names[1])?);
-    let routed = |_: &B, _: &ExpertCatalog<Experts<BlockFloat>>, _: &Resident<B>| Ok(OnHost);
+    loaded_with(b, (config, &source), map, resident, &open)
+}
+
+/// The made-up model of `config` on `b`, its weights from `source`, its token map and count as `map` makes them of the tokenizer's,
+/// its experts from the store that `store` makes of their catalog, its tables' rows from what `open` makes of each table's names (its
+/// values, then its scales).
+pub fn loaded_with<B: Runs, S, H>(
+    b: &B,
+    (config, source): (&Config, &Checkpoint),
+    map: impl FnOnce(Vec<u32>, u32) -> (Vec<u32>, u32),
+    store: impl FnOnce(&B, &Arc<ExpertCatalog<Experts<BlockFloat>>>) -> rheon_core::Result<S>,
+    open: &impl Fn(&[String]) -> rheon_core::Result<H>,
+) -> rheon_core::Result<Model<B, S, H>>
+where
+    S: ExpertStore<B> + Send + Sync + 'static,
+    H: TableRows,
+{
+    let format = super::format();
+    let catalog = Arc::new(catalog(config, &format, source)?);
+    let store = store(b, &catalog)?;
+    let tokens = Tokens::from_tokenizer_json(fixtures().join("tokenizer.json"))
+        .map_err(|e| rheon_core::Error::InvalidConfig(e.to_string()))?;
+    let (ids, count) = token_map(&tokens)?;
+    let (ids, count) = map(ids, count);
+    let routed = |_: &B, _: &ExpertCatalog<Experts<BlockFloat>>, _: &S| Ok(OnHost);
     load(
         Arc::new(b.clone()),
         config,
-        (&format, &*source),
+        (&format, source),
         (catalog, store),
         routed,
-        ((&ids, count), &open),
+        ((&ids, count), open),
     )
 }
 
@@ -141,19 +167,8 @@ impl Seen {
         for ((at, got), want) in self.routes.iter().zip(want.routes.values()) {
             assert_eq!(got.len(), want.len(), "{name}: route {at}'s rows");
             for (row, (got, want)) in got.iter().zip(want).enumerate() {
-                let ids =
-                    |picks: &[(u16, f32)]| picks.iter().map(|&(id, _)| id).collect::<Vec<_>>();
-                assert_eq!(
-                    ids(got),
-                    ids(want),
-                    "{name}: route {at}, row {row}'s experts"
-                );
-                for (&(id, g), &(_, w)) in got.iter().zip(want) {
-                    let close = (g - w).abs() <= part * w.abs().max(1.0);
-                    assert!(
-                        close,
-                        "{name}: route {at}, row {row}, expert {id}: {g} for {w}"
-                    );
+                if let Err(e) = chose_alike(got, want, part) {
+                    panic!("{name}: route {at}, row {row}: {e}");
                 }
             }
         }
@@ -161,17 +176,153 @@ impl Seen {
     }
 }
 
+/// Whether a row's picks `got`, its experts and their weights by expert, are `want`'s: the same experts, their weights within `part`
+/// of each other. Says how they aren't, if not.
+pub fn chose_alike(got: &[(u16, f32)], want: &[(u16, f32)], part: f32) -> Result<(), String> {
+    let ids = |picks: &[(u16, f32)]| picks.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+    if ids(got) != ids(want) {
+        return Err(format!("experts {:?} for {:?}", ids(got), ids(want)));
+    }
+    for (&(id, g), &(_, w)) in got.iter().zip(want) {
+        let close = (g - w).abs() <= part * w.abs().max(1.0);
+        if !close {
+            return Err(format!("expert {id}: {g} for {w}"));
+        }
+    }
+    Ok(())
+}
+
+/// Each row's experts of `route` and their weights, by expert.
+pub fn picks_of(route: &Routing) -> Vec<Vec<(u16, f32)>> {
+    (route.rows.iter())
+        .map(|row| {
+            let mut picks: Vec<_> = (row.ids.iter().copied())
+                .zip(row.weights.iter().copied())
+                .collect();
+            picks.sort_by_key(|&(id, _)| id);
+            picks
+        })
+        .collect()
+}
+
+/// The plan of a step of `shape` of `config`'s model `A` on `b`, which scores every row.
+pub fn plan_of<B: Runs, A: Drive<B, Config = Config>>(
+    b: &B,
+    config: &Config,
+    shape: StepShape,
+) -> StepPlan<B> {
+    A::plan(config, shape, &mut PlanCtx::new(b).scoring(Scored::Every)).unwrap()
+}
+
+/// Where a [watched step](step_watched) is when the host looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    /// Stage `0` of the plan has run, and nothing after it has landed: its outputs may be read and replaced.
+    Ran(usize),
+    /// What lands at the cut has.
+    Landed,
+}
+
+/// The scores of every row of a step of `plan`, by `model`, of `sequences` on `b`, each of its `tokens`, each keeping its first
+/// `accepted`; staged as a check stages its rows if `checked`. Cut where the model lands, and after every stage if `every`; at each
+/// cut, `watch` is told [`At::Ran`] of the stage before it if `every`, then [`At::Landed`]; and of the last stage once the step is
+/// done, if `every`.
+pub fn step_watched<B: Runs, A: Drive<B, Config = Config>>(
+    b: &B,
+    (model, plan): (&A, &StepPlan<B>),
+    sequences: &mut [&mut Seq<B, A>],
+    tokens: &[&[u32]],
+    (accepted, checked): (&[usize], bool),
+    every: bool,
+    mut watch: impl FnMut(At, &mut Bindings<B>) -> rheon_core::Result<()>,
+) -> Vec<f32> {
+    let (cuts, lands) = model.cuts(plan);
+    let count = plan.stages().len();
+    let landed = |cut: &Cut| match cut {
+        Cut::Land(stage) => Some(*stage),
+        Cut::Submit(_) => None,
+    };
+    let lands: Vec<(usize, &A::Landing)> = cuts.iter().filter_map(landed).zip(&lands).collect();
+    // Each cut the host lands at: its stage, and what lands there.
+    let (cuts, mut lands) = if every {
+        assert!(lands.iter().all(|&(stage, _)| (1..count).contains(&stage)));
+        let at = |stage: usize| {
+            let here = lands.iter().filter(|&&(at, _)| at == stage);
+            (stage, here.map(|&(_, landing)| landing).collect())
+        };
+        let cuts = (1..count).map(Cut::Land).collect();
+        (cuts, (1..count).map(at).collect::<Vec<_>>())
+    } else {
+        let each = lands.iter().map(|&(stage, landing)| (stage, vec![landing]));
+        (cuts, each.collect())
+    };
+    lands.reverse();
+    let queue = b.new_queue().unwrap();
+    let mut step = Step::new(&queue);
+    for (sequence, tokens) in sequences.iter_mut().zip(tokens) {
+        if checked {
+            step.stage_checked(sequence, tokens.len()).unwrap();
+        } else {
+            step.stage(sequence, tokens.len()).unwrap();
+        }
+    }
+    let mut values = Bindings::new(plan);
+    let bytes: Vec<u8> = tokens
+        .iter()
+        .flat_map(|t| t.iter())
+        .flat_map(|t| t.to_le_bytes())
+        .collect();
+    let desc = TensorDesc::new(DType::U32, [bytes.len() / 4]);
+    let input = b.upload(&TensorView::new(desc, &bytes).unwrap()).unwrap();
+    values.bind(plan.inputs()[0], Bound::Buffer(input)).unwrap();
+    let staged: Vec<&Seq<B, A>> = sequences.iter().map(|s| &**s).collect();
+    step.encode_segmented(
+        &queue,
+        plan,
+        &Arch(model),
+        &mut values,
+        &staged,
+        &cuts,
+        |at, values| {
+            let (stage, landings) = lands.pop().unwrap();
+            if every {
+                at.wait()?;
+                watch(At::Ran(stage - 1), values)?;
+            }
+            for landing in landings {
+                model.land(at, landing, values)?;
+            }
+            watch(At::Landed, values)
+        },
+    )
+    .unwrap();
+    let done = step.submit(&queue).unwrap();
+    done.done().wait_host().unwrap();
+    done.finish(sequences, accepted).unwrap();
+    let (t, _) = model.scores();
+    let head = (plan.stages().iter())
+        .find(|stage| stage.block == Block::Head)
+        .unwrap();
+    let bytes = b
+        .read_back(values.buffer(head.outputs[0]).unwrap())
+        .unwrap();
+    if every {
+        watch(At::Ran(count - 1), &mut values).unwrap();
+    }
+    let desc = TensorDesc::new(t, [bytes.len() / t.size_bytes()]);
+    TensorView::new(desc, &bytes).unwrap().to_f32s().unwrap()
+}
+
 /// The scores of every row of a step of `shape` of `sequences` on `b`, each of its `tokens`, each keeping its first `accepted`;
 /// staged as a check stages its rows if `checked`; and what it decided on its way.
-pub fn step_seen<B: Runs>(
+pub fn step_seen<B: Runs, A: Drive<B, Config = Config>>(
     b: &B,
-    (model, config): (&Model<B>, &Config),
-    sequences: &mut [&mut Seq<B>],
+    (model, config): (&A, &Config),
+    sequences: &mut [&mut Seq<B, A>],
     tokens: &[&[u32]],
     (shape, accepted, checked): (StepShape, &[usize], bool),
 ) -> (Vec<f32>, Seen) {
-    let plan =
-        Model::<B>::plan(config, shape, &mut PlanCtx::new(b).scoring(Scored::Every)).unwrap();
+    let plan = plan_of::<B, A>(b, config, shape);
     let outputs = || {
         plan.stages()
             .iter()
@@ -187,53 +338,18 @@ pub fn step_seen<B: Runs>(
         planned: [routes.len(), passed.len()],
         ..Seen::default()
     };
-    let (cuts, lands) = model.cuts(&plan);
-    let queue = b.new_queue().unwrap();
-    let mut step = Step::new(&queue);
-    for (sequence, tokens) in sequences.iter_mut().zip(tokens) {
-        if checked {
-            step.stage_checked(sequence, tokens.len()).unwrap();
-        } else {
-            step.stage(sequence, tokens.len()).unwrap();
-        }
-    }
-    let mut values = Bindings::new(&plan);
-    let bytes: Vec<u8> = tokens
-        .iter()
-        .flat_map(|t| t.iter())
-        .flat_map(|t| t.to_le_bytes())
-        .collect();
-    let desc = TensorDesc::new(DType::U32, [bytes.len() / 4]);
-    let input = b.upload(&TensorView::new(desc, &bytes).unwrap()).unwrap();
-    values.bind(plan.inputs()[0], Bound::Buffer(input)).unwrap();
-    let mut lands = lands.iter();
-    let staged: Vec<&Seq<B>> = sequences.iter().map(|s| &**s).collect();
-    step.encode_segmented(
-        &queue,
-        &plan,
-        &Arch(model),
-        &mut values,
-        &staged,
-        &cuts,
-        |at, values| {
-            model.land(at, lands.next().unwrap(), values)?;
+    let shape = (accepted, checked);
+    let scores = step_watched(
+        b,
+        (model, &plan),
+        sequences,
+        tokens,
+        shape,
+        false,
+        |_, values| {
             for (at, &value) in routes.iter().enumerate() {
                 if let Ok(route) = values.route(value) {
-                    let picks = || {
-                        (route.rows.iter())
-                            .map(|row| {
-                                let mut picks: Vec<_> = row
-                                    .ids
-                                    .iter()
-                                    .copied()
-                                    .zip(row.weights.iter().copied())
-                                    .collect();
-                                picks.sort_by_key(|&(id, _)| id);
-                                picks
-                            })
-                            .collect()
-                    };
-                    seen.routes.entry(at).or_insert_with(picks);
+                    seen.routes.entry(at).or_insert_with(|| picks_of(route));
                 }
             }
             // Once a route has landed, what came before it has run.
@@ -247,28 +363,15 @@ pub fn step_seen<B: Runs>(
             }
             Ok(())
         },
-    )
-    .unwrap();
-    let done = step.submit(&queue).unwrap();
-    done.done().wait_host().unwrap();
-    done.finish(sequences, accepted).unwrap();
-    let (t, _) = model.scores();
-    let head = (plan.stages().iter())
-        .find(|stage| stage.block == Block::Head)
-        .unwrap();
-    let bytes = b
-        .read_back(values.buffer(head.outputs[0]).unwrap())
-        .unwrap();
-    let desc = TensorDesc::new(t, [bytes.len() / t.size_bytes()]);
-    let scores = TensorView::new(desc, &bytes).unwrap().to_f32s().unwrap();
+    );
     (scores, seen)
 }
 
 /// The scores alone of [`step_seen`].
-pub fn step_of<B: Runs>(
+pub fn step_of<B: Runs, A: Drive<B, Config = Config>>(
     b: &B,
-    model: (&Model<B>, &Config),
-    sequences: &mut [&mut Seq<B>],
+    model: (&A, &Config),
+    sequences: &mut [&mut Seq<B, A>],
     tokens: &[&[u32]],
     shape: (StepShape, &[usize], bool),
 ) -> Vec<f32> {
@@ -285,10 +388,10 @@ pub fn shape_of(rows: usize) -> StepShape {
 }
 
 /// The scores of every row of `tokens`, a step of `sequence`, which keeps them all.
-pub fn step<B: Runs>(
+pub fn step<B: Runs, A: Drive<B, Config = Config>>(
     b: &B,
-    model: (&Model<B>, &Config),
-    sequence: &mut Seq<B>,
+    model: (&A, &Config),
+    sequence: &mut Seq<B, A>,
     tokens: &[u32],
 ) -> Vec<f32> {
     let shape = (shape_of(tokens.len()), &[tokens.len()][..], false);
@@ -309,14 +412,24 @@ pub fn tokens() -> (Vec<u32>, usize) {
 /// decided.
 pub fn logits_seen<B: Runs>(b: &B, config: &Config) -> (Vec<f32>, Vec<Seen>) {
     let model = model(b, config);
-    let mut sequence = Sequence::new(model.state().unwrap());
+    let sequence = Sequence::new(model.state().unwrap());
+    logits_seen_of(b, (&model, config), sequence)
+}
+
+/// The logits of every row of `model` on `b` over the fixture's tokens, read by `sequence`, a prompt then a token at a time, and what
+/// each step decided.
+pub fn logits_seen_of<B: Runs, A: Drive<B, Config = Config>>(
+    b: &B,
+    (model, config): (&A, &Config),
+    mut sequence: Seq<B, A>,
+) -> (Vec<f32>, Vec<Seen>) {
     let (tokens, prompt) = tokens();
     let mut steps = vec![&tokens[..prompt]];
     steps.extend(tokens[prompt..].chunks(1));
     let (mut scores, mut seen) = (Vec::new(), Vec::new());
     for rows in steps {
         let shape = (shape_of(rows.len()), &[rows.len()][..], false);
-        let (got, decided) = step_seen(b, (&model, config), &mut [&mut sequence], &[rows], shape);
+        let (got, decided) = step_seen(b, (model, config), &mut [&mut sequence], &[rows], shape);
         scores.extend(got);
         seen.push(decided);
     }
@@ -363,12 +476,20 @@ pub fn caches<B: Runs>(
         .collect()
 }
 
-/// The params of each attention state of a model of `c`, by its number.
+/// The params of each attention state of the made-up model of `c`, by its number.
 pub fn state_params<B: Runs>(b: &B, c: &Config) -> BTreeMap<u16, StateParams<B>> {
-    let f = fixture("model.safetensors");
+    state_params_of(b, c, (&super::format(), &fixture("model.safetensors")))
+}
+
+/// The same of a model of `c` whose weights `source` holds in `format`.
+pub fn state_params_of<B: Runs>(
+    b: &B,
+    c: &Config,
+    (format, source): (&BlockFloat, &impl TensorSource),
+) -> BTreeMap<u16, StateParams<B>> {
     let mut states = BTreeMap::new();
     for layer in 0..c.layers.len() {
-        let (params, _) = attention(b, c, (&super::format(), &f), layer).unwrap();
+        let (params, _) = attention(b, c, (format, source), layer).unwrap();
         let used = uses(c, layer).unwrap();
         for (u, (state, _)) in used.states.iter().zip(params.states().unwrap()) {
             states.entry(u.state).or_insert(state);

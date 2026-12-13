@@ -13,7 +13,7 @@ use rheon_core::{
 };
 use rheon_experts::{Stacked, Stacks};
 use rheon_experts_ssd::{
-    DiskRows, Reading,
+    DiskRows,
     contiguous::{self, Manifest, Progress},
 };
 use rheon_layers_moe::{Best, Lists, OfScores, Packed, Softmax};
@@ -23,12 +23,13 @@ use rheon_transport::Requests;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use super::sections::TableSettings;
 use super::{
     family::{
         Dense, ExpertParts, Family, Folder, LoadDense, LoadRouted, Loaded, Migrate, Routed, Tables,
         tagged_as,
     },
-    parts::{self, bytes, failed},
+    parts::{self, failed},
     sections::{
         EngineSettings, GuessSettings, HostSettings, LinkSettings, LoadSettings, PlacementSettings,
         StoreSettings,
@@ -108,19 +109,6 @@ pub enum Guessing {
 pub enum Auto {
     /// `"auto"`.
     Auto,
-}
-
-/// The n-gram tables.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct TableSettings {
-    /// Whether their rows are read from disk, rather than the tables joined in memory.
-    pub on_disk: bool,
-    /// KiB read around each row, aligned to its file.
-    pub window_kb: usize,
-    /// Threads that read.
-    pub threads: usize,
-    /// MiB of rows kept in memory.
-    pub cache_mib: usize,
 }
 
 impl Family for Qwen4 {
@@ -410,18 +398,8 @@ macro_rules! qwen4_on {
                 parts: ExpertParts<$b, Experts>,
             ) -> Result<Loaded<$b, Model<$b, Arc<parts::Store<$b, Experts>>>>> {
                 let settings = &prepared.tables;
-                let reading = Reading {
-                    window: bytes(settings.window_kb, 1024)?,
-                    threads: settings.threads,
-                    budget: bytes(settings.cache_mib, 1 << 20)?,
-                };
                 let tables = Tables::default();
-                let dir = prepared.folder.dir;
-                let open = |names: &[String]| {
-                    let rows = DiskRows::open(dir, names, reading)?;
-                    tables.keep(rows.clone());
-                    Ok(rows)
-                };
+                let open = |names: &[String]| settings.open(prepared.folder.dir, names, &tables);
                 let model = load_with_rows(
                     backend,
                     &prepared.config,

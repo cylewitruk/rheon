@@ -1,9 +1,13 @@
 //! The sections of the settings that every family's root shares: how its engine reads and picks, its store of experts, what is loaded
-//! before a host starts, guessed experts, the link between hosts, who runs which expert, and the host.
+//! before a host starts, guessed experts, n-gram tables, the link between hosts, who runs which expert, and the host.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use rheon_core::Result;
+use rheon_experts_ssd::{DiskRows, Reading};
 use serde::{Deserialize, Serialize};
+
+use super::{family::Tables, parts::bytes};
 
 /// How the engine reads and picks.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -88,6 +92,38 @@ pub enum GuessRows {
     Turns,
     /// Every row, in turns, each with `ahead`'s counts.
     Each,
+}
+
+/// The n-gram tables.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TableSettings {
+    /// Whether their rows are read from disk, rather than the tables joined in memory.
+    pub on_disk: bool,
+    /// KiB read around each row, aligned to its file.
+    pub window_kb: usize,
+    /// Threads that read.
+    pub threads: usize,
+    /// MiB of rows kept in memory.
+    pub cache_mib: usize,
+}
+
+impl TableSettings {
+    /// How rows are read from disk.
+    pub fn reading(&self) -> Result<Reading> {
+        Ok(Reading {
+            window: bytes(self.window_kb, 1024)?,
+            threads: self.threads,
+            budget: bytes(self.cache_mib, 1 << 20)?,
+        })
+    }
+
+    /// The rows of the table that `names` makes of the files in `dir`, read from disk as these settings say, kept in `tables` for the
+    /// run's report.
+    pub fn open(&self, dir: &Path, names: &[String], tables: &Tables) -> Result<DiskRows> {
+        let rows = DiskRows::open(dir, names, self.reading()?)?;
+        tables.keep(rows.clone());
+        Ok(rows)
+    }
 }
 
 /// The link between the hosts.

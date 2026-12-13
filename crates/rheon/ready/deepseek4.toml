@@ -1,0 +1,72 @@
+# DeepSeek-V4.1's text model on one Apple host: its experts read from the checkpoint's files as routes pick them, its n-gram tables'
+# rows read from disk. Each host may add its own `store.sources` (the folders experts are read from) and room.
+
+[engine]
+# Tokens a step of a prompt reads at most.
+chunk = 512
+# The device picks each row's best token; the host reads ids.
+picks_on_device = false
+# The device chooses sampled and penalized picks.
+choose_on_device = true
+
+[store]
+# GiB of slots, for a host of 48 GB: beside the 9.17 GiB of resident weights, the tables' rows kept in memory, caches and a prompt's
+# scratch. 16 GiB holds about 900 experts of 18.8 MB, of the 240 a decoded row may read. Not yet the largest the host's measured
+# headroom allows; a host with other room sets its own.
+gib = 16
+# Bytes a thread reads before it takes the most urgent piece.
+piece_kb = 512
+# An expert a source holds in one range is read as one, in pieces.
+whole_records = false
+# Guesses read soonest needed first, rather than oldest first.
+soonest = false
+# The most threads that read guesses at a time; 0 lets them all.
+guess_readers = 0
+readers = 12
+# Every slot kept ready, not only those in use.
+all_ready = true
+# Freed memory kept for reuse.
+keep_freed_mib = 1024
+# The faster-forgetting rule: after how many steps of a layer a use counts half, fast and slow, and how much the slow one counts.
+fading = [8.0, 32.0, 0.2]
+
+[load]
+# The experts a host runs not loaded before it starts: its store holds a small share of them.
+preload = false
+# Layers whose experts are all loaded run from the route without landing, where the store has room for every expert the host runs.
+stay = true
+
+[guesses]
+# Experts guessed for each of the next layers; none guesses nothing.
+ahead = []
+# Which rows of a step: "first"; every row in turns, sharing the counts ("turns"); or each row with the counts ("each").
+rows = "each"
+# Rows from which a step asks for all of the next layer's experts instead.
+many = 128
+# A guess that comes once its layer has asked is held until the next layer asks.
+keep_late = true
+# Each row's best experts of the next layers measured against what those layers pick (the guesser's accuracy).
+measure = false
+
+[tables]
+# Read from disk: the model's tables don't fit in memory.
+on_disk = true
+# KiB read around each row, aligned to its file.
+window_kb = 4
+threads = 16
+# Rows kept in memory.
+cache_mib = 512
+
+[link]
+# Frames of 4 KiB in each slot of the link for everything, and of the small one's, for requests and replies.
+large_frames = 33
+small_frames = [5, 9]
+
+[placement]
+# The share of all experts, spread evenly over every layer, that the helper runs; the lead runs the rest.
+helper_share = 0.5
+
+[host]
+# Keeps the GPU from sleeping between steps.
+awake = true
+# A host may set `gpu_times` to a file of its own, to write every command buffer's times to: for diagnostics.

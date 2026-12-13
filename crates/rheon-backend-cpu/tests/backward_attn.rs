@@ -385,6 +385,57 @@ fn a_training_read_gives_the_plain_reads_bytes() {
 }
 
 #[test]
+fn a_rows_read_is_the_same_alone_and_among_rows_that_cores_share() {
+    let params = AttendParams {
+        dtype: DType::BF16,
+        heads: 4,
+        key_heads: 2,
+        key: 16,
+        value: 8,
+        scale: 0.25,
+    };
+    let w = params.widths().unwrap();
+    // Two unlike sequences, each with work for several cores.
+    let lengths = [(3, 197), (40, 130)];
+    let sequence = |(at, (start, rows)): (u16, (usize, usize))| Sequence {
+        start,
+        rows,
+        first: 0,
+        keys: values(DType::BF16, (start + rows) * w.keys, 80 + at),
+        values: values(DType::BF16, (start + rows) * w.values, 90 + at),
+    };
+    let case = |sequences| Case {
+        params,
+        steps: Vec::new(),
+        sink: Some(values(F32, 4, 66)),
+        sequences,
+    };
+    let both = case((0..).zip(lengths).map(sequence).collect());
+    let rows: usize = lengths.iter().map(|&(_, rows)| rows).sum();
+    let queries = values(DType::BF16, rows * w.queries, 70);
+    let together = both.read::<All>(&(), &queries, &both.keyed(), true);
+
+    let (mut alone, mut norms) = (Vec::new(), Vec::new());
+    let mut queries = queries.chunks_exact(w.queries);
+    for s in &both.sequences {
+        for place in s.start..s.start + s.rows {
+            let row = case(vec![Sequence {
+                start: place,
+                rows: 1,
+                first: 0,
+                keys: s.keys[..(place + 1) * w.keys].to_vec(),
+                values: s.values[..(place + 1) * w.values].to_vec(),
+            }]);
+            let (read, norm) = row.read::<All>(&(), queries.next().unwrap(), &row.keyed(), true);
+            alone.extend(read);
+            norms.extend(norm);
+        }
+    }
+    assert_eq!(bits(&together.0), bits(&alone));
+    assert_eq!(together.1, norms);
+}
+
+#[test]
 fn reads_agree_with_numerical_gradients_at_several_shapes() {
     let params = |heads, key_heads, key, value| AttendParams {
         dtype: F32,

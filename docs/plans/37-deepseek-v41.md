@@ -638,6 +638,123 @@ off: a check that they compile, not NVRTC's; NVRTC's compile, loading and number
 **Not in step 7:** keys in segments a launch each, candidates pinned by copies, and a cut cache joined by a copy (step 6's not-yets,
 ranked by step 8's measurements); a layer's peak scratch, measured with the model's (step 8); caches stored packed (step 9).
 
+### The real checkpoint on one host
+
+Step 8 runs the checkpoint from its own shards on the 48 GB host's GPU (Metal), under `Replay`, the profile the reference is replayed
+from, in three parts, each its own change: the model through the builder, checked against the reference on a cut (8a); its chat
+format and serving (8b); its measurements (8c).
+
+**8a, the model through the builder.**
+
+- **A family** on plan 40's builder (`rheon::ready::deepseek4`, behind a `deepseek4` feature that turns on `quant-fp` and `embed` in
+  the CPU and Metal backends), not a `ready::deepseek_v41` module: a `Family` of routed kind tagged `deepseek_v41` and
+  `deepseek_v41_text`. `prepare` reads the settings (layers and experts counted from them), `BlockFloat` from `quantization_config`
+  and the token map from the folder's `tokenizer.json`, on bare ids too; the catalog and experts' names are the text layers'
+  (`w1`, `w3`, `w2` unstacked, one expert a name; DSpark and vision are never asked for); the router is `sqrtsoftplus` with its
+  bias, on the host; `load` takes the experts by `Places::raw` into the builder's store, with the stored arithmetic, and each n-gram
+  table as `ScaledRows<DiskRows, DiskRows>`, kept for the run's report as Qwen4's are; `LoadRouted`'s agreement, descriptor and
+  first state as the other routed families have them. `Config` gains `ExpertArithmetic`. The engine is pinned to `Replay`: the
+  index's `bf16` roundings and the read's weights in blocks of 64 rounded to `bf16`. A preset (`ready/deepseek4.toml`); Qwen4's
+  `TableSettings` moves to the shared sections, as this is its second use. 8a runs through the builder by ids; the program's
+  detection and dispatch need the text path, and come with 8b.
+- **Names checked:** an ignored test reads the real index and finds every tensor the loader and catalog ask for, of the dtype and
+  shape the plan's header table gives, and `quantization_config` as `BlockFloat` reads it.
+- **From disk on the made-up model first:** step 7a's whole-model test with its experts from disk (`OnDemand` over raw records the
+  fixture writes in the checkpoint's form) and its tables as `DiskRows`, on Metal: the same bytes as `Resident` and resident tables.
+- **The cut:** a tool beside the generator (`tests/fixtures/cut.py`) writes a smaller checkpoint of the same form from the shards:
+  layers 0 to 25, whole and at their own places, so that each keeps its number, its sources and its n-gram hash, which is seeded by
+  the layer's number (the window alone; both n-gram layers; sources of entries, keys and picks of both compressions with their
+  readers; the candidates' source, its readers, and layers that pick inside the candidates); 16 experts a layer, the first by id,
+  the router's rows and biases sliced to them, the shared expert whole; the embedding, the last norm and the head whole; the
+  settings' other values as they are (`max_position_embeddings` and YaRN's original context of 65,536 included),
+  `num_hidden_layers` 26 and `n_routed_experts` 16; vision and DSpark off. Both sides run the cut. The two shards that hold the
+  n-gram tables (with four other tensors each) are linked beside the cut whole, and its index names all six of each from them, the
+  cut's own shards holding none of them, so no name is held twice and rheon reads the tables whole from disk. The reference reads a
+  compact directory of its own (`convert.py`'s output, the tables' gathered rows). The reference computes the original hash ids, then, just before the authors' `ParallelEngramEmbedding` reads them,
+  maps each to its row in a compact table of the rows the prompts read; the tool checks every gathered row's FP8 values and E8M0
+  scales against the shards, repeated ids in order. The reference runs as step 4's generator runs it (`model.py` with the six
+  kernels' replacements, the experts through `convert.py`), but every sum the authors' code leaves to torch is added as rheon's CPU
+  adds it, in order from `+0` in `f32`, and its exponentials, logarithms and rotations are taken as rheon's CPU takes them: the
+  hyper-connections' mixes and balancing; the RMS norms, their mean of squares inverted as `1 / sqrt`; the products of unquantized
+  weights (the router, the compressors, the index's weights); the grouped output's `wo_a`, in blocks of the inputs' 32; the
+  attention's scores, exponentials and weighted values; the n-gram gate; the compressors' pooling; the router's `sqrt(softplus)`;
+  SwiGLU's `silu`, as `v · (1 / (1 + exp(-v)))`; the rotations, each angle's sine and cosine taken in `f64` and rounded to `f32`,
+  each pair turned without a fused multiply-add. The window's picks are always as wide as the window, as the authors' decoding has them:
+  their prefill of a prompt shorter than the window narrows them, which moves the entries' picks to other blocks of 64 of the read. The quantized products keep the kernels' replacements, whose block sums are exact on
+  the cut. The authors' code leaves these orders and functions to the library: torch's CPU products sum in an order that changes with
+  the matrix's shape and row count, and its vectorized `exp`, `log1p`, `silu`, `sin`, `cos` and complex product differ from the
+  system's in the last place on up to a quarter of inputs; each now and then moves a value across a `bf16` or FP8 step, and that
+  grows through the layers. On the made-up cuts, the hyper-connections and norms alone in order were enough: the reference so
+  computed is rheon's CPU bytes on every row of three prompts but those that two ties the reference records decide. On the real cut
+  they were not (the calibration prompt's logits 0.13 of the row's largest apart, departing first in layer 0's attention); with every
+  site above in order, the calibration prompt's first 128 ids are rheon's CPU bytes in every layer and row, and the made-up cuts are
+  as before. The run labelled **rheon's CPU's order of `f32` sums** is the one checked; the same tokens through the authors' code as
+  it is (**torch's CPU order and functions**) are reported beside, their logit errors and pick disagreements, with a bound of their
+  own calibrated the same way if any claim rests on them. The index's scores, the head's logits and the weighted sums over the four streams keep torch's order: the index is
+  compared by the score-error rule, the logits within `E`. Both runs use the six kernels' replacements and are provisional against
+  CUDA. The reference runs on the CPU of the 64 GB host, the cut copied there, batch one, caches
+  sized to the prompt: one prefill of the prompt, each layer's logits and captures streamed to disk as they come rather than kept
+  (all 26 layers' `f32` logits of the long prompt would take 28 GiB); rheon on the 48 GB host, on its CPU backend and on Metal one after
+  the other, each first piloted in release at the engine's chunk size, its peak memory and time projected.
+  The long prompt is piloted
+  first, its peak memory and time recorded.
+- **The prompts:** the reference set's two texts (a short one and one of about 2,300 ids), encoded by the authors' `encoding.py` with the generation prefix and
+  kept as `.deepseek.tok` beside the text, their lengths recorded; a third from the mixed set calibrates the bounds below and is not
+  checked by them. The comparisons take the long text's first 1,200 ids: the index's cutoffs begin past row 512 at ratio 1 and about
+  row 1,025 at compression 2, so some 175 rows are past every cutoff of the cut.
+- **The CPU backend shares rows over the host's cores** (`cores` in `rheon-backend-cpu`): a row's arithmetic stays on one thread, so
+  its bytes are the same alone, in a batch and on any number of cores.
+- **Checked on the cut,** three comparisons, each labelled with its bounds. *rheon's CPU against the reference*, whose arithmetic
+  it follows (on the made-up cuts, the same bytes on every row), teacher-forced, each bound frozen on the calibration prompt before
+  the two are compared: every row's logits finite and within `E` of the reference's, `E` the calibrated multiple of
+  `max_i abs(reference logit_i)`, its coefficient twice what the calibration prompt measures and at least step 4's `10^-6`; a
+  row past it is traced to the first layer and operation that differs, and fails. rheon's CPU follows the reference's recorded
+  selections in one pass, its own kept beside them: where the two differ, the score-error rule must allow rheon's own against the
+  same eligible scores and mask (a tie the reference records, say), and its own weights are checked too. An index's picks, which
+  its layer reads inside the stage, are then replayed: the reference's attention, run on the same inputs with rheon's picks, must
+  give rheon's output there. No row is allowed past `E` otherwise; the best token the same where the reference's two
+  best are more than twice that row's bound apart. *Metal against rheon's CPU, stage by stage:* the cut run with each stage (each
+  sublayer, write-back, index, route and the head) fed the CPU's inputs, its candidate blocks, entries and experts compared by step
+  7a's rules before the CPU's outputs replace them; the stages that only copy the CPU's bytes, and of
+  every other `bf16` output, and of the caches Metal keeps, how far a value is from the CPU's as a share of its row's largest bounded by
+  the kind of stage or cache: twice what the calibration prompt measures, frozen first, and at least a step of `bf16` of that largest;
+  picks and blocks by the score-error rule under an allowance frozen the same way, entries whose kept key differs from the CPU's
+  apart, as Metal scores them by another key (the rows whose pick one changed are counted, and what they need with none set apart
+  reported); a row's attention and experts' weights of other choices than the reference's against the CPU's own, where the CPU chose
+  the same before it followed the reference, and else only finite, counted; the `f32` outputs (mixes, router weights, logits) within
+  their families' bounds. (The first limit, a step of `bf16` a value, held on the made-up cuts and not on the real one: a stage rounds what the
+  device's `exp` moved again to FP8, whose steps are up to an eighth, and multiplies it, and an entry kept a step apart is read by every
+  later row.) Agreement within each stage's tolerance doesn't keep a chained run within `E`: on a made-up cut a
+  stream value on a `bf16` midpoint took Metal's `sigmoid` (1.6 · 10^-7 from the CPU's, within its bound) to the other side, and a
+  near tie in the next index turned that step into another pick, the same pick the CPU makes from Metal's input. *Metal's chained
+  run against the reference*, from the same saved runs: rows past `E` counted and each traced to its first departing value, and
+  pick disagreements counted at every cutoff, rows within `E` included; reported, not a pass. For the CPU against the reference, at each cutoff, its eligible and excluded counts
+  recorded: candidate blocks first (the pinned newest block apart), then entries under the same candidate mask on both sides, each by
+  the score-error rule with an allowance calibrated for `Replay`; experts by their biased scores at the sixth place, then the
+  selected set's normalized weights (without the bias) by id, within a calibrated bound. At the long prompt's length no candidate
+  block is excluded (that needs 16,385 visible entries); a second cut run with 128 candidate blocks on both sides, labelled apart,
+  excludes blocks and, past 1,024 visible entries, entries inside them, and asserts both cutoffs' exclusion counts positive. Provisional, as step 4's are, until the six kernels are captured on a CUDA device.
+- **The whole checkpoint:** greedy tokens from the short prompt and the calibration prompt through the builder, labelled as observations (no reference runs it here).
+
+**8b, the chat format and serving.** A `chat` feature in `rheon-arch-deepseek4` ports the authors' `encoding/encoding.py` to
+`rheon_chat::Format` (thinking on and off, `reasoning_effort`, tool calls and their reader), checked byte for byte against the
+authors' encoder over `rheon-chat`'s conversations and the cases of their `test_encoding.py` (`tests/fixtures/chat/generate.py`),
+and the saved `.deepseek.tok` ids reproduced, generation prefix included. The reply reader across streaming boundaries, tool-choice
+limits, the choosing defaults of `generation_config.json`, and the end token, through `rheon run` and an HTTP `rheon serve` request.
+The program detects `deepseek_v41` and `deepseek_v41_text` (and `--family`), and dispatches the family to `run` and `serve` by a path
+that needs no migration; a contiguous copy of its experts (`migrate`, `verify`) is step 9's. The whole checkpoint's
+conversations are labelled as observations.
+
+**8c, measured,** by the measuring skill, on the 48 GB host with nothing else on it, every built optimization at its best measured
+setting: cold time to the first token, warmed prompt throughput, decode over a fixed window, each repeated with its spread, over the
+reference and mixed sets. The expert slots' budget is the largest the host's measured headroom allows beside the resident weights
+(9.17 GiB), the four table planes' caches, caches and scratch. Peak memory measured outside the engine, as Qwen4's was; the experts'
+and the tables' bytes read and hits apart, with their units and denominators. Step 6's and 7's not-yets (keys in segments a launch
+each, candidates pinned by copies, a cut cache joined by a copy, a layer's peak scratch) are ranked by a diagnostic trace of the
+same runs (launches, copies and scratch by layer), not by the peak; any that pays is step 9's or a plan's.
+
+**Not in step 8:** a contiguous copy of the experts, caches stored packed and reads ahead (step 9); two hosts; DSpark and vision.
+
 ## Crates
 
 | Crate | What changes |
@@ -659,7 +776,7 @@ ranked by step 8's measurements); a layer's peak scratch, measured with the mode
 | `rheon-backend-cpu`, `-metal`, `-cuda` | The families above; MX products (MLX's MX headers vendored on Metal); attention of 512 |
 | `rheon-arch-deepseek4` (new) | Above |
 | `rheon-arch-glm5`, `rheon-arch-qwen4` | GLM-5's pooling onto `PoolGated` in each backend; Qwen4's picks through `RectifiedScores`, `PickBest` and `ExpandBlocks` in `rheon-mixers`' `Indexed` (`PickBlocks` gone, `Qwen4Ops` bounds); bytes unchanged |
-| `rheon` | A `deepseek4` feature; `ready::deepseek_v41` |
+| `rheon` | A `deepseek4` feature; the builder family `ready::deepseek4` |
 
 ## Order
 
@@ -672,7 +789,7 @@ ranked by step 8's measurements); a layer's peak scratch, measured with the mode
 | 5 | GLM-5 and Qwen4 onto the shared pieces | Bytes frozen first, then unchanged: GLM-5 in both profiles on the CPU and Metal, and `Native` on CUDA (which has only that; pending a device), Qwen4's picks; results with the CPU standing in for a device labelled apart from runs on it; Qwen4's index on Metal no slower |
 | 6 | Device work measured alone: MX products and the input's rounding, attention of 512 over two sources, `PoolGated`, `PickBest`, the grouped output, launches and scratch | Alternatives at named prompt and decode sizes, then one chosen |
 | 7 | Metal (7a), then CUDA on the CPU's terms (7b) | Near the CPU; step 4's invariances byte for byte on Metal; which tests ran on a device and which with the CPU in its place |
-| 8 | The real checkpoint on one host, from its shards: experts and tables from disk, the chat format, the ready-made engine, serving | Teacher-forced logits and picks against the reference on a cut (the same selected weights, table rows remapped, on both sides); greedy tokens, labelled apart; prompt and decode rates, peak memory, bytes read, hits |
+| 8 | The real checkpoint on one host, from its shards: the model through the builder, experts and tables from disk, against the reference on a cut (8a); the chat format and serving (8b); measured (8c) | Teacher-forced logits and picks against the reference on a cut (the same selected weights on both sides, table rows remapped on the reference's); greedy tokens, labelled apart; prompt and decode rates, peak memory, bytes read, hits |
 | 9 | Optional, each kept only if it pays: caches stored packed; rows read before the step is submitted (from the kept history after a partial check or fork); a contiguous copy of the text experts | Caches: decoded values, picks and continued logits byte for byte. Reads ahead: the same bytes, repeated ids and concurrent gathers included. The copy: records byte for byte against the shards. Each measured |
 
 ## Where it stands
@@ -1054,6 +1171,29 @@ Step 7b is built: the whole model on CUDA, on the CPU's terms, not yet run on a 
   every new and changed one runs and passes, but those that check refusals the CPU doesn't make. The joined kernel
   sources compile to PTX by clang's NVPTX target, NVRTC's built-ins declared. No kernel has run on a GPU.
 - **Not yet:** CUDA's runs on a device: NVRTC's compile, loading, and every number above.
+
+Step 8a is built: the real checkpoint through the builder, from its shards, against the authors' code on a cut.
+
+- **The cut** (26 layers of 16 experts, real weights), on two prompts of 15 and 1,200 ids, bounds frozen on a third of 705. **rheon's
+  CPU against the authors' code**, its `f32` sums in rheon's CPU's order: every row's logits without error, following the authors'
+  selections. rheon's own differ at 1,312 rows of the indexes' picks and 2 of the experts', each an exact tie of the authors' scores;
+  given rheon's picks, the authors' attention makes rheon's output at all 1,312.
+- **The cut with 128 candidate blocks,** the long prompt: the same, with 2,024 blocks excluded and 220,824 entries inside the
+  candidates. rheon's own selections differ at 18 rows of blocks, 1,308 of picks and 2 of experts, each an exact tie.
+- **Metal against rheon's CPU, stage by stage:** every output, cache and choice compared is within its frozen bound on both prompts. The
+  furthest: attention 0.042 of a row's largest (bound 0.120; 0.28% of its values past 1/128), the `f32` mixes 2.1 · 10^-5
+  (2 · 10^-4), logits 3.3 · 10^-6 (0.0625), an index's pick 4.3 · 10^-3 of the row's scale past its cutoff, allowed on each score
+  (8.5 · 10^-3). Metal picks otherwise than the authors on 1,348 rows of the long prompt: 1,188 as rheon's CPU itself does, their
+  attention compared with the CPU's own, and 160 as neither, their attention only finite. 182 of the rows exchange an entry whose key
+  Metal rounded otherwise (58 of 875,520 key values differ); such entries are set apart, and with none set apart the worst row needs
+  9.0 · 10^-3 (scores 1.8 · 10^-2 of the scale apart), reported. These bounds' form was changed twice after earlier ones failed on these prompts: a step of `bf16` a value;
+  then picks judged without setting such entries apart, 19 rows past an allowance of 4.6 · 10^-3 (which today's rule also keeps).
+  They describe Metal's differences more than they test a limit set beforehand.
+- **Chained, reported:** Metal's whole run is a median of 0.10 of a row's largest logit from the authors' code in rheon's order on the
+  long prompt (0.15 on the short one). The authors' code as it is, in torch's order and by its functions, is comparably far from the
+  same run: 0.10 (0.17), the best token the same in 82% of the long prompt's rows.
+- **The whole checkpoint,** observed, no reference running it here: every tensor the family asks for is stored as its form says, and on
+  the 48 GB host's GPU with 16 GiB of slots, 64 greedy tokens after each of two prompts (15 and 705 ids) are coherent and answer them.
 
 ## Design documents
 

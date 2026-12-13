@@ -10,7 +10,7 @@
     uv run generate.py                                  # the made-up tokenizer, n-grams and model
     DEEPSEEK_V41_TOKENIZER=.../tokenizer.json uv run generate.py   # and the checkpoint's own map
 
-The authors' code comes from `rheon-quant-fp`'s `reference.py`, its kernels replaced by `kernels.py`. It writes:
+The authors' code comes from `authors.py` (`rheon-quant-fp`'s `reference.py`, its kernels replaced by `kernels.py`). It writes:
 
 - `tokenizer.json`: a made-up byte-level BPE: the begin, end and pad tokens at 0, 1 and 2, every byte, and tokens that normalize
   alike (" the", "the", "THE"), a lone space, white space runs, an accented letter, and a lone byte of a longer character; " the" is
@@ -39,6 +39,7 @@ import os
 import shutil
 import sys
 import tempfile
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -46,26 +47,12 @@ import torch
 from safetensors.torch import safe_open, save_file
 
 HERE = Path(__file__).parent
-sys.path.insert(0, str(HERE.parents[1].parent / "rheon-quant-fp" / "tests" / "fixtures"))
-from reference import REPO, REVISION, folder, load  # noqa: E402
-
-model, convert = load()
-sys.path.insert(0, str(folder()))
-import engram  # noqa: E402
+sys.path.insert(0, str(HERE))
+from authors import Shim, block_ties, checkpoint_config, convert, engram, model, model_args, record, settings, ties  # noqa: E402
 from tokenizers import Tokenizer  # noqa: E402
 
 torch.set_default_dtype(torch.bfloat16)
 g = torch.Generator().manual_seed(4111)
-
-
-class Shim:
-    """What `build_compressed_token_map` reads of a tokenizer."""
-
-    def __init__(self, backend):
-        self.backend_tokenizer = backend
-
-    def __len__(self):
-        return self.backend_tokenizer.get_vocab_size(with_added_tokens=True)
 
 
 def byte_chars():
@@ -383,195 +370,18 @@ missing, unexpected = net.load_state_dict(state, strict=False)
 assert not unexpected and all("freqs_cis" in m or "cache" in m for m in missing), (missing, unexpected)
 
 
-def checkpoint_config() -> dict:
-    if path := os.environ.get("DEEPSEEK_V41_CONFIG"):
-        return json.loads(Path(path).read_text())
-    from huggingface_hub import hf_hub_download
-
-    return json.loads(Path(hf_hub_download(REPO, "config.json", revision=REVISION)).read_text())
-
-
 # The settings in the checkpoint's own form, of every key it has.
-a = margs
-text = {
-    "model_type": "deepseek_v41_text",
-    "vocab_size": a.vocab_size,
-    "hidden_size": a.dim,
-    "moe_intermediate_size": a.moe_inter_dim,
-    "num_hidden_layers": a.n_layers,
-    "num_attention_heads": a.n_heads,
-    "num_key_value_heads": 1,
-    "head_dim": a.head_dim,
-    "qk_rope_head_dim": a.rope_head_dim,
-    "q_lora_rank": a.q_lora_rank,
-    "o_lora_rank": a.o_lora_rank,
-    "o_groups": a.o_groups,
-    "hidden_act": "silu",
-    "swiglu_limit": a.swiglu_limit,
-    "rms_norm_eps": a.norm_eps,
-    "attention_bias": False,
-    "attention_dropout": 0.0,
-    "initializer_range": 0.02,
-    "use_cache": True,
-    "tie_word_embeddings": False,
-    "max_position_embeddings": a.max_seq_len,
-    "rope_theta": a.rope_theta,
-    "rope_scaling": {
-        "rope_type": "yarn",
-        "factor": a.rope_factor,
-        "beta_fast": a.beta_fast,
-        "beta_slow": a.beta_slow,
-        "original_max_position_embeddings": a.original_seq_len,
-    },
-    "n_routed_experts": a.n_routed_experts,
-    "n_shared_experts": a.n_shared_experts,
-    "num_experts_per_tok": a.n_activated_experts,
-    "scoring_func": a.score_func,
-    "topk_method": "noaux_tc",
-    "norm_topk_prob": True,
-    "routed_scaling_factor": a.route_scale,
-    "sliding_window": a.window_size,
-    "compress_ratios": list(a.compress_ratios),
-    "compress_rope_theta": a.compress_rope_theta,
-    "kv_source_layer_ids": list(a.kv_source_layers),
-    "index_source_layer_ids": list(a.index_source_layers),
-    "index_n_heads": a.index_n_heads,
-    "index_head_dim": a.index_head_dim,
-    "index_topk": a.index_topk,
-    "candidate_source_layer_id": a.candidate_source_layer,
-    "candidate_topk_blocks": a.candidate_topk_blocks,
-    "candidate_block_size": a.candidate_block_size,
-    "hc_mult": a.hc_mult,
-    "hc_sinkhorn_iters": a.hc_sinkhorn_iters,
-    "hc_eps": a.hc_eps,
-    "engram_layer_ids": list(a.engram_layer_ids),
-    "engram_num_embeddings": list(a.engram_num_embeddings),
-    "engram_max_ngram_size": a.engram_max_ngram_size,
-    "engram_vocab_size": a.engram_vocab_size,
-    "engram_n_heads": a.engram_n_heads,
-    "engram_head_dim": a.engram_head_dim,
-    "engram_pad_token_id": a.engram_pad_id,
-    "engram_compressed_vocab_size": a.engram_compressed_vocab_size,
-    "num_nextn_predict_layers": a.n_mtp_layers,
-    "dspark_block_size": a.dspark_block_size,
-    "dspark_noise_token_id": a.dspark_noise_token_id,
-    "dspark_target_layer_ids": list(a.dspark_target_layer_ids),
-    "dspark_markov_rank": a.dspark_markov_rank,
-    "dspark_n_routed_experts": a.dspark_n_routed_experts,
-    "dspark_num_experts_per_tok": a.dspark_n_activated_experts,
-}
-document = {
-    "architectures": ["DeepseekV41ForCausalLM"],
-    "model_type": "deepseek_v41",
-    "dtype": "bfloat16",
-    "bos_token_id": 0,
-    "eos_token_id": 1,
-    "pad_token_id": 2,
-    "image_token_id": a.image_token_id,
-    "quantization_config": {
-        "quant_method": "fp8",
-        "activation_scheme": "dynamic",
-        "weight_block_size": [32, 32],
-        "scale_fmt": "ue8m0",
-        "expert_dtype": a.expert_dtype,
-    },
-    "text_config": text,
-}
+document = settings(margs)
+assert model_args(document, max_batch_size=margs.max_batch_size) == margs
 real = checkpoint_config()
-assert set(text) == set(real["text_config"]), set(text) ^ set(real["text_config"])
+assert set(document["text_config"]) == set(real["text_config"]), set(document["text_config"]) ^ set(real["text_config"])
 assert set(document) - {"transformers_version"} <= set(real) - {"vision_config"}, set(document) ^ set(real)
 
 # What each step records: every row's logits; each layer's streams and the logits the head reads of them; each index's picks and
 # the candidates; each layer's window rows.
 runs = {}
-captured = {"windows": {}, "picks": {}, "scores": {}, "candidates": {}, "logits": []}
-window_kv = model.Attention._window_kv
-
-
-def recording_window(self, x, freqs, start_pos):
-    kv, idxs = window_kv(self, x, freqs, start_pos)
-    rows = kv if start_pos == 0 else self.window_kv_cache[:, start_pos % self.window_size].unsqueeze(1)
-    captured["windows"].setdefault(self.layer_id, []).append(rows[0].clone())
-    return kv, idxs
-
-
-model.Attention._window_kv = recording_window
-attention_forward = model.Attention.forward
-
-
-def recording_attention(self, x, start_pos, *args):
-    captured.setdefault("inputs", {}).setdefault(self.layer_id, []).append(x[0].clone())
-    # The heads' values the grouped output reads, before they are rounded: the only rounding of rows of groups of heads.
-    act_quant = model.act_quant
-
-    def recording_act_quant(x, *quant_args, **kwargs):
-        if x.dim() == 4:
-            captured.setdefault("heads", {}).setdefault(self.layer_id, []).append(x[0].flatten(1).clone())
-        return act_quant(x, *quant_args, **kwargs)
-
-    model.act_quant = recording_act_quant
-    try:
-        out = attention_forward(self, x, start_pos, *args)
-    finally:
-        model.act_quant = act_quant
-    captured.setdefault("outputs", {}).setdefault(self.layer_id, []).append(out[0].clone())
-    return out
-
-
-model.Attention.forward = recording_attention
-indexer_forward = model.Indexer.forward
-
-
-def recording_indexer(self, x, qr, latent, start_pos, offset):
-    # The scores the picks are the best of: the input of the forward's last `topk`.
-    topk, inputs = torch.Tensor.topk, []
-
-    def recording_topk(scores, *args, **kwargs):
-        inputs.append(scores)
-        return topk(scores, *args, **kwargs)
-
-    torch.Tensor.topk = recording_topk
-    try:
-        idxs = indexer_forward(self, x, qr, latent, start_pos, offset)
-    finally:
-        torch.Tensor.topk = topk
-    captured["scores"].setdefault(self.layer_id, []).append(inputs[-1][0].float().clone())
-    # As places among the entries: the authors' come after the window's.
-    places = torch.where(idxs >= 0, idxs - offset, -1)
-    captured["picks"].setdefault(self.layer_id, []).append(places[0].clone())
-    return idxs
-
-
-model.Indexer.forward = recording_indexer
-for at, layer in enumerate(net.layers):
-    if layer.attn.indexer is not None:
-        layer.attn.indexer.layer_id = at
-select = model.select_candidate_blocks
-
-
-def recording_select(logits, lens, top, block):
-    mask = select(logits, lens, top, block)
-    captured["candidates"].setdefault("mask", []).append(mask[0].clone())
-    return mask
-
-
-model.select_candidate_blocks = recording_select
-layer_rows = {}
-
-
-def recording_layer(at):
-    def hook(module, inputs, output):
-        h, pre = output
-        merged = net.norm(module.hc_pre(h, pre))
-        logits = model.F.linear(merged.float(), net.head.weight)
-        layer_rows.setdefault(at, []).append((h[0].clone(), logits[0].clone()))
-
-    return hook
-
-
-for at, layer in enumerate(net.layers):
-    layer.register_forward_hook(recording_layer(at))
-net.head.forward = lambda x, full_logits=True: model.F.linear(x.float(), net.head.weight)
+captured = defaultdict(lambda: defaultdict(list))
+record(net, lambda at, name, rows: captured[name][at].append(rows))
 
 mprompt = [0] + encode(" the cafe") + [2] + encode(" THE  é the cafe") + encode("the") + encode(" café") + [35, 35]
 mafter = encode(" CAFÉ the") + [2, 1]
@@ -585,42 +395,16 @@ with torch.inference_mode():
 runs["tokens"] = torch.tensor(mtokens, dtype=torch.int32)
 runs["prompt"] = torch.tensor([len(mprompt)], dtype=torch.int32)
 runs["logits"] = torch.cat(every).float()
-for at, steps in layer_rows.items():
-    runs[f"layers.{at}.streams"] = torch.cat([h for h, _ in steps])
-    runs[f"layers.{at}.logits"] = torch.cat([l for _, l in steps]).float()
-for at, steps in captured["windows"].items():
-    runs[f"layers.{at}.window"] = torch.cat(steps)
-for at, steps in captured["inputs"].items():
-    runs[f"layers.{at}.input"] = torch.cat(steps)
-for at, steps in captured["heads"].items():
-    runs[f"layers.{at}.heads"] = torch.cat(steps)
-for at, steps in captured["outputs"].items():
-    runs[f"layers.{at}.output"] = torch.cat(steps)
+for at, steps in captured["streams"].items():
+    runs[f"layers.{at}.streams"] = torch.cat(steps)
+    runs[f"layers.{at}.logits"] = torch.cat(captured["logits"][at]).float()
+for name in ["window", "input", "heads", "output"]:
+    for at, steps in captured[name].items():
+        runs[f"layers.{at}.{name}"] = torch.cat(steps)
 for at, steps in captured["scores"].items():
     width = max(s.size(-1) for s in steps)
     padded = [torch.nn.functional.pad(s, (0, width - s.size(-1)), value=-torch.inf) for s in steps]
     runs[f"layers.{at}.scores"] = torch.cat(padded)
-
-
-
-def ties(scores: torch.Tensor, picks: torch.Tensor, block: int = 1) -> list[int]:
-    """Rows whose least picked score, of entries or of blocks of `block`, is also that of one left: where `topk` may break a tie as
-    it likes. Entries scored -∞ (out of view, or out of the candidates) aren't eligible."""
-    found = []
-    for row, (score, picked) in enumerate(zip(scores, picks)):
-        if block > 1:
-            width = score.size(0)
-            padded = torch.nn.functional.pad(score, (0, -width % block), value=-torch.inf)
-            score = padded.unflatten(0, (-1, block)).amax(-1)
-        kept = [int(p) for p in picked if p >= 0]
-        if not kept:
-            continue
-        cutoff = min(float(score[p]) for p in kept)
-        left = [float(s) for at, s in enumerate(score) if at not in kept and s > -torch.inf]
-        if cutoff in left:
-            found.append(row)
-    return found
-
 
 # No exact tie at a cutoff: the authors' `topk` breaks one as it likes, which no other code need follow.
 for at, steps in captured["picks"].items():
@@ -628,22 +412,16 @@ for at, steps in captured["picks"].items():
                 torch.cat([torch.nn.functional.pad(s, (0, 8 - s.size(-1)), value=-1) for s in steps]))
     assert not rows, f"layer {at}: ties at the cutoff in rows {rows}"
 block, source = margs.candidate_block_size, margs.candidate_source_layer
-for row, (score, mask) in enumerate(zip(captured["scores"][source], captured["candidates"]["mask"])):
-    for scores, kept in zip(score, mask):
-        seen = int((scores > -torch.inf).sum())
-        blocks = [float(scores[b : min(b + block, seen)].max()) for b in range(0, seen, block)]
-        newest = len(blocks) - 1
-        held = [b for b in range(newest) if kept[b * block]]
-        left = [blocks[b] for b in range(newest) if not kept[b * block]]
-        assert not (held and min(blocks[b] for b in held) in left), f"a tie of candidate blocks in step {row}"
+for row, (score, mask) in enumerate(zip(captured["scores"][source], captured["candidates"][source])):
+    assert not block_ties(score, mask, block), f"a tie of candidate blocks in step {row}"
 for at, steps in captured["picks"].items():
     width = max(s.size(-1) for s in steps)
     padded = [torch.nn.functional.pad(s, (0, width - s.size(-1)), value=-1) for s in steps]
     runs[f"layers.{at}.picks"] = torch.cat(padded).int()
-if captured["candidates"]:
-    width = max(s.size(-1) for s in captured["candidates"]["mask"])
-    masks = [torch.nn.functional.pad(s, (0, width - s.size(-1)), value=False) for s in captured["candidates"]["mask"]]
-    runs["layers.6.candidates"] = torch.cat(masks).to(torch.uint8)
+for at, steps in captured["candidates"].items():
+    width = max(s.size(-1) for s in steps)
+    masks = [torch.nn.functional.pad(s, (0, width - s.size(-1)), value=False) for s in steps]
+    runs[f"layers.{at}.candidates"] = torch.cat(masks).to(torch.uint8)
 for at, layer in enumerate(net.layers):
     attn = layer.attn
     if attn.is_kv_source:
@@ -655,9 +433,7 @@ save_file({k: v.contiguous() for k, v in runs.items()}, HERE / "model_run.safete
 # The same run, the attention's weights kept in `f32`, as rheon's read keeps them: what the model's code makes but for that rounding.
 kernel = sys.modules["kernel"]
 kernel.WEIGHTS_BF16 = False
-layer_rows.clear()
-for kept in captured.values():
-    kept.clear()
+captured.clear()
 with torch.inference_mode():
     _, logits, _ = net(torch.tensor([mprompt]), 0)
     every = [logits[0]]
@@ -666,11 +442,11 @@ with torch.inference_mode():
         every.append(logits[0])
 kernel.WEIGHTS_BF16 = True
 exact = {"logits": torch.cat(every).float()}
-for at, steps in layer_rows.items():
-    exact[f"layers.{at}.logits"] = torch.cat([l for _, l in steps]).float()
-for name in ["inputs", "outputs"]:
+for at, steps in captured["logits"].items():
+    exact[f"layers.{at}.logits"] = torch.cat(steps).float()
+for name in ["input", "output"]:
     for at, steps in captured[name].items():
-        exact[f"layers.{at}.{name[:-1]}"] = torch.cat(steps)
+        exact[f"layers.{at}.{name}"] = torch.cat(steps)
 save_file({k: v.contiguous() for k, v in exact.items()}, HERE / "model_run_f32.safetensors")
 (HERE / "model.json").write_text(json.dumps(document, indent=1) + "\n")
 print("model written")

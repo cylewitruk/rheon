@@ -23,7 +23,7 @@ use rheon_quant_mlx::{Affine, AffineLayout, AffineTensors, AffineWeight};
 use rheon_sample::{Chooser, Limit, choose_counted};
 
 use crate::{
-    Backend, Batch, Buffer, Command,
+    Backend, Batch, Buffer, Command, cores,
     element::{Element, decode},
     math::{dot, inverse_rms, rms_norm, unary},
 };
@@ -221,6 +221,11 @@ impl Matrix {
     /// Outputs.
     pub const fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// Multiplications of a row's product.
+    pub const fn work(&self) -> usize {
+        self.rows * self.cols
     }
 
     /// Checks that the matrix is `[rows, cols]`.
@@ -422,17 +427,15 @@ impl Op {
                 out,
             } => {
                 let width = if transposed { matrix.rows } else { matrix.cols };
-                let values: Vec<f32> = t
-                    .read(&x)
-                    .chunks_exact(width)
-                    .flat_map(|x| {
-                        if transposed {
-                            matrix.transposed_product(t, arithmetic, x)
-                        } else {
-                            matrix.product(t, arithmetic, x)
-                        }
-                    })
-                    .collect();
+                let x = t.read(&x);
+                let rows: Vec<_> = x.chunks_exact(width).collect();
+                let values = cores::flat_map(&rows, matrix.work(), |x| {
+                    if transposed {
+                        matrix.transposed_product(t, arithmetic, x)
+                    } else {
+                        matrix.product(t, arithmetic, x)
+                    }
+                });
                 t.write(&out, &values)
             }
             Self::Grouped {
@@ -443,10 +446,13 @@ impl Op {
                 out,
             } => {
                 let width = matrices.first().map_or(1, |matrix| matrix.cols);
-                let values: Vec<f32> = (t.read(&x).chunks_exact(width))
+                let x = t.read(&x);
+                let rows: Vec<_> = (x.chunks_exact(width))
                     .zip(matrices.iter().cycle())
-                    .flat_map(|(x, matrix)| matrix.product(t, arithmetic, x))
                     .collect();
+                let work = matrices.first().map_or(0, Matrix::work);
+                let values =
+                    cores::flat_map(&rows, work, |(x, matrix)| matrix.product(t, arithmetic, x));
                 t.write(&out, &values)
             }
             Self::Biased {
@@ -458,14 +464,12 @@ impl Op {
                 out,
             } => {
                 let bias = bias.to_f32s();
-                let values: Vec<f32> = t
-                    .read(&x)
-                    .chunks_exact(matrix.cols)
-                    .flat_map(|x| {
-                        let sums = matrix.sums(arithmetic, x);
-                        sums.into_iter().zip(&bias).map(|(v, b)| v + b)
-                    })
-                    .collect();
+                let x = t.read(&x);
+                let rows: Vec<_> = x.chunks_exact(matrix.cols).collect();
+                let values = cores::flat_map(&rows, matrix.work(), |x| {
+                    let sums = matrix.sums(arithmetic, x);
+                    sums.into_iter().zip(&bias).map(|(v, b)| v + b)
+                });
                 t.write(&out, &values)
             }
             Self::Plus {
@@ -478,19 +482,15 @@ impl Op {
             } => {
                 let addend = addend.to_f32s();
                 let rows = t.read(&x);
-                let rows = rows
-                    .chunks_exact(matrix.cols)
-                    .zip(addend.chunks_exact(matrix.rows));
-                let values: Vec<f32> = rows
-                    .flat_map(|(x, addend)| {
-                        let sums = matrix.sums(arithmetic, x);
-                        // A zero is added as `-0.0`, which leaves every sum's bits as they are.
-                        let pairs = sums.into_iter().zip(addend);
-                        pairs
-                            .map(|(v, &a)| v + if a == 0.0 { -0.0 } else { a })
-                            .collect::<Vec<_>>()
-                    })
+                let rows: Vec<_> = (rows.chunks_exact(matrix.cols))
+                    .zip(addend.chunks_exact(matrix.rows))
                     .collect();
+                let values = cores::flat_map(&rows, matrix.work(), |(x, addend)| {
+                    let sums = matrix.sums(arithmetic, x);
+                    // A zero is added as `-0.0`, which leaves every sum's bits as they are.
+                    let pairs = sums.into_iter().zip(addend);
+                    pairs.map(|(v, &a)| v + if a == 0.0 { -0.0 } else { a })
+                });
                 t.write(&out, &values)
             }
             Self::Wide {
@@ -500,9 +500,9 @@ impl Op {
                 x,
                 out,
             } => {
-                let values: Vec<f32> = (t.read(&x).chunks_exact(matrix.cols))
-                    .flat_map(|x| matrix.sums(arithmetic, x))
-                    .collect();
+                let x = t.read(&x);
+                let rows: Vec<_> = x.chunks_exact(matrix.cols).collect();
+                let values = cores::flat_map(&rows, matrix.work(), |x| matrix.sums(arithmetic, x));
                 Element::F32.write(&out, &values)
             }
             Self::Embed {
