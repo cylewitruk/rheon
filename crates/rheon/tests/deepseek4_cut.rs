@@ -59,9 +59,8 @@
 
 #![cfg(all(
     target_os = "macos",
-    feature = "builder",
-    feature = "cpu",
-    feature = "metal",
+    feature = "backend-cpu",
+    feature = "backend-metal",
     feature = "deepseek4"
 ))]
 
@@ -77,6 +76,10 @@ use std::{
 
 use rheon::{
     Architecture, DType, Engine, Result, Routing, TensorDesc, TensorView,
+    builder::{
+        ReadyAlone, RoutedModel,
+        deepseek4::{DeepSeek4, Settings},
+    },
     deepseek4::{Config, uses},
     family::{Family as _, Folder},
     ir::{Bindings, Block, Bound, Mix, StepPlan, ValueId, ValueKind},
@@ -85,10 +88,6 @@ use rheon::{
         moe::{OfScores, OfScoresParams, PartedParams, SqrtSoftplus, Table, parted_rows},
     },
     quant_fp::BlockFloat,
-    ready::{
-        builder::{ReadyAlone, RoutedModel},
-        deepseek4::{DeepSeek4, Settings},
-    },
     safetensors::{Checkpoint, Mmap, Safetensors},
 };
 use rheon_states::{Or, RowTensor};

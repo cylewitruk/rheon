@@ -1,13 +1,19 @@
 //! The ready-made engines on made-up folders: each pick, and its log probabilities, held to the bytes recorded before the engines
 //! moved onto the builder, which builds them now. Every store's room gives a family's same bytes.
 
-#![cfg(all(target_os = "macos", feature = "ready-qwen4", feature = "ready-glm5"))]
+#![cfg(all(
+    target_os = "macos",
+    feature = "backend-metal",
+    feature = "glm5",
+    feature = "qwen4",
+    feature = "quant-mlx"
+))]
 
 use rheon::{
     Engine, Result,
+    builder::{glm5::Glm5, qwen4::Qwen4},
     family::{Family as _, Folder as ModelFolder},
     metal,
-    ready::{glm5::Glm5, qwen4::Qwen4},
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single,

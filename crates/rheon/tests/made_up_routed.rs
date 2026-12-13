@@ -1,0 +1,690 @@
+//! The builder on the CPU over the made-up family with routed experts, which is no model's: its engine gives the bytes of one made
+//! by hand, whatever its store's room, what it loads first and what it guesses; layers whose experts stay run without landing,
+//! where the backend routes on the device; two ranks over a link in one process give one rank's
+//! bytes, of uneven budgets and with the routing rank holding part of its experts; ranks that don't run the same model fail, both of
+//! them; a routing rank that fails once linked lets the other go; and conversations go through the family's chat format.
+
+#![cfg(unix)]
+
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Instant,
+};
+
+use rheon::{
+    Backend as _, Engine, ExpertKey, Result,
+    builder::{Ready, Requesting, Served},
+    chat::{
+        Choosing, Content, Conversation, Finish, Format as _, Message, Request,
+        testing::{self as made, Scripted},
+    },
+    cpu::Backend,
+    experts_ssd::contiguous::{self, Writing},
+    experts_store::{Resident, SourceReader, Stacks},
+    family::{Family as _, Folder},
+    safetensors::Checkpoint,
+    sample::{Chooser, Limit, TokenEngine, checkpoint_ends},
+    sched_single::{self, Settings as EngineSettings},
+    testing::{
+        self, Config, Lands, MadeUpRouted, MadeUpStaying, ROUTED, RoutedSettings, Routing, Stays,
+        picks,
+    },
+    transport::{Requests, inproc},
+};
+use rheon_parallel_expert::Copied;
+use rheon_testing::folder::Folder as Made;
+use serde_json::{Value, json};
+
+/// The prompt every run reads.
+const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
+/// Tokens decoded after it, at most.
+const NEW: usize = 12;
+/// Bytes of an expert's record: three matrices of `f32`.
+const RECORD: usize = 3 * 24 * 16 * 4;
+
+/// The preset with each of `changes`.
+fn settings(changes: &[&str]) -> RoutedSettings {
+    let mut layers = MadeUpRouted::layers();
+    for change in changes {
+        layers = layers.change(change).unwrap();
+    }
+    MadeUpRouted::settings(layers).unwrap().settings
+}
+
+/// The model in `dir` through the builder alone, with `settings`.
+fn alone(dir: &Path, settings: RoutedSettings) -> Vec<u8> {
+    let tensors = Checkpoint::read(dir).unwrap();
+    let mut ready = Engine::builder()
+        .with_backend(Backend::new())
+        .with_model::<MadeUpRouted, _>(Folder::new(dir, &tensors))
+        .with_settings(settings)
+        .build()
+        .unwrap();
+    let got = picks(ready.engine(), &PROMPT, NEW);
+    ready.finish(Ok(())).unwrap();
+    got
+}
+
+/// The model in `dir` made by hand, routed as `W` says: every expert loaded, on one rank with no pass.
+fn by_hand<W: Routing<Backend>>(dir: &Path) -> Vec<u8> {
+    let tensors = Checkpoint::read(dir).unwrap();
+    let config = Config::routed();
+    let backend = Arc::new(Backend::new());
+    let catalog = Arc::new(testing::catalog(&config, &tensors).unwrap());
+    let keys = (0..config.layers).flat_map(|layer| {
+        (0..config.experts).map(move |expert| ExpertKey {
+            layer: u16::try_from(layer).unwrap(),
+            expert: u16::try_from(expert).unwrap(),
+        })
+    });
+    let reader = SourceReader::new(Arc::clone(&catalog), &tensors);
+    let store = Resident::load(&*backend, &reader, keys).unwrap();
+    let parts = (catalog, store);
+    let model =
+        testing::load_routed::<W, _, _>(Arc::clone(&backend), config, &tensors, parts).unwrap();
+    let (config, state) = (model.config().clone(), model.state().unwrap());
+    let queue = backend.new_queue().unwrap();
+    let settings = EngineSettings {
+        chunk: 512,
+        picks_on_device: false,
+        points: 8,
+        ends: checkpoint_ends(dir).unwrap(),
+    };
+    let mut engine =
+        sched_single::Engine::new(backend, model, config, state, queue, (), settings, ()).unwrap();
+    picks(&mut engine, &PROMPT, NEW)
+}
+
+#[test]
+fn a_model_with_experts_through_the_builder_is_the_model_made_by_hand() {
+    let made = MadeUpRouted::folder();
+    let want = by_hand::<Lands>(&made.0);
+    assert!(want.len() > 4 * 40, "{} bytes", want.len());
+    // Room for every expert; for a layer's; loaded first; guessed ahead; read in small steps.
+    for changes in [
+        &[][..],
+        &["store.slots=6"],
+        &["load.preload=true"],
+        &["store.slots=7", "guesses.ahead=[3]"],
+        &["engine.chunk=3", "store.slots=6"],
+    ] {
+        assert_eq!(alone(&made.0, settings(changes)), want, "{changes:?}");
+    }
+}
+
+/// The picks of the model in `dir` whose layers run from the route on the device where their experts stay, alone with each of
+/// `changes`; and how often a step that decodes lands.
+fn staying(dir: &Path, changes: &[&str]) -> (Vec<u8>, usize) {
+    let tensors = Checkpoint::read(dir).unwrap();
+    let mut ready = Engine::builder()
+        .with_backend(Backend::new())
+        .with_model::<MadeUpStaying, _>(Folder::new(dir, &tensors))
+        .with_settings(settings(changes))
+        .build()
+        .unwrap();
+    let got = picks(ready.engine(), &PROMPT, NEW);
+    let [decode, _] = ready.landings().unwrap();
+    ready.finish(Ok(())).unwrap();
+    (got, decode)
+}
+
+#[test]
+fn layers_whose_experts_stay_run_without_landing() {
+    let made = MadeUpStaying::folder();
+    let want = by_hand::<Stays>(&made.0);
+    let layers = Config::routed().layers;
+    // Loaded first and held for good, with room for every one: no route lands, and no byte changes.
+    let held = ["load.preload=true", "load.stay=true"];
+    assert_eq!(staying(&made.0, &held), (want.clone(), 0));
+    // Not held for good, or not loaded when the model is made, or without the room: every layer's route lands.
+    for changes in [
+        &["load.preload=true"][..],
+        &["load.stay=true"],
+        &["load.preload=true", "load.stay=true", "store.slots=7"],
+    ] {
+        assert_eq!(
+            staying(&made.0, changes),
+            (want.clone(), layers),
+            "{changes:?}"
+        );
+    }
+}
+
+/// The model in `made` built alone with `settings`.
+macro_rules! built {
+    ($made:expr, $tensors:ident, $settings:expr) => {
+        Engine::builder()
+            .with_backend(Backend::new())
+            .with_model::<MadeUpRouted, _>(Folder::new(&$made.0, &$tensors))
+            .with_settings($settings)
+            .build()
+    };
+}
+
+#[test]
+fn the_store_is_as_its_settings_say() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let every = 12 * RECORD as u64;
+    // Its room is the slots asked for, each as large as a record; nothing is read until a route asks.
+    let mut ready = built!(made, tensors, settings(&["store.slots=7"])).unwrap();
+    assert_eq!(ready.room(), [7, RECORD]);
+    assert_eq!(ready.read(), [0]);
+    assert_eq!(ready.guessed(), None);
+    picks(ready.engine(), &PROMPT, NEW);
+    let read: u64 = ready.read().iter().sum();
+    assert!(read >= 2 * RECORD as u64, "{read} bytes");
+    ready.finish(Ok(())).unwrap();
+    // Loaded first, every expert is read before the first step.
+    let ready = built!(made, tensors, settings(&["load.preload=true"])).unwrap();
+    assert_eq!(ready.read(), [every]);
+    ready.finish(Ok(())).unwrap();
+    // Sources named are read in place of the folder: a copy that holds layer 1's experts alone doesn't hold what the rank runs.
+    let copies = Made::new("copies");
+    let copy = copies.0.join("layer-1");
+    let catalog = Arc::new(testing::catalog(&Config::routed(), &tensors).unwrap());
+    let layer_1 = (0..6).map(|expert| ExpertKey { layer: 1, expert });
+    let writing = Writing {
+        experts: Some(layer_1.collect()),
+        ..Writing::default()
+    };
+    contiguous::write(&catalog, &made.0, &Stacks::default(), &copy, &writing).unwrap();
+    let only = format!("store.sources=[{copy:?}]");
+    let refused = built!(made, tensors, settings(&[&only])).map(drop);
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("isn't on rank 0's disks"), "{refused}");
+    // With the folder after it, each is read: layer 0's experts from the folder, which alone holds them, and layer 1's from the
+    // copy, the first that holds them, one reader reading one at a time.
+    let both = format!("store.sources=[{copy:?}, {:?}]", made.0);
+    let one_reader = ["store.readers=1", "load.preload=true", &both];
+    let ready = built!(made, tensors, settings(&one_reader)).unwrap();
+    assert_eq!(ready.read(), [every / 2, every / 2]);
+    ready.finish(Ok(())).unwrap();
+    // `store.copies` is refused, naming what replaced it.
+    let copies = format!("store.copies=[{copy:?}]");
+    let refused = built!(made, tensors, settings(&[&copies])).map(drop);
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("store.sources"), "{refused}");
+    // Its recording is saved where the settings say, once it ends.
+    let out = Made::new("recording");
+    let file = out.0.join("store.jsonl");
+    let record = format!("store.record={file:?}");
+    let mut ready = built!(made, tensors, settings(&[&record])).unwrap();
+    assert!(ready.recording().is_some());
+    picks(ready.engine(), &PROMPT, NEW);
+    ready.finish(Ok(())).unwrap();
+    assert!(fs::metadata(&file).unwrap().len() > 0);
+}
+
+#[test]
+fn experts_are_guessed_only_where_they_dont_stay() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    // From every step's rows, all of the next layer's: asked of the store as the step runs, on its thread.
+    let guessing = ["guesses.ahead=[3]", "guesses.many=1"];
+    let mut ready = built!(made, tensors, settings(&guessing)).unwrap();
+    assert_eq!(ready.guessed(), Some([0, 0]));
+    picks(ready.engine(), &PROMPT, NEW);
+    let [guessed, new] = ready.guessed().expect("a guesser");
+    assert!(
+        guessed > 0 && new <= guessed,
+        "{guessed} guessed, {new} new"
+    );
+    ready.finish(Ok(())).unwrap();
+    // Held for good, with room for every one, none is guessed: there is no guesser.
+    let staying = ["load.stay=true", "guesses.ahead=[3]", "guesses.many=1"];
+    let ready = built!(made, tensors, settings(&staying)).unwrap();
+    assert_eq!(ready.guessed(), None);
+    ready.finish(Ok(())).unwrap();
+    // Without the room they don't stay, and there is one.
+    let short = ["load.stay=true", "store.slots=7", "guesses.ahead=[3]"];
+    let ready = built!(made, tensors, settings(&short)).unwrap();
+    assert_eq!(ready.guessed(), Some([0, 0]));
+    ready.finish(Ok(())).unwrap();
+}
+
+/// Runs the rank that routes over `lead`'s folder with `lead_settings` and a rank that serves over `helper`'s with
+/// `helper_settings`, in one process: the routing rank's picks, and what the serving rank did, or why each failed.
+fn two_ranks(
+    (lead, lead_settings): (&Path, RoutedSettings),
+    (helper, helper_settings): (&Path, RoutedSettings),
+) -> (Result<Vec<u8>>, Result<Served>) {
+    let (requester, server) = inproc::link();
+    let (lead_tensors, helper_tensors) = (
+        Checkpoint::read(lead).unwrap(),
+        Checkpoint::read(helper).unwrap(),
+    );
+    thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            Engine::builder()
+                .with_backend(Backend::new())
+                .with_model::<MadeUpRouted, _>(Folder::new(helper, &helper_tensors))
+                .with_settings(helper_settings)
+                .serving(move |_: &_, _: &_| Ok(server))
+                .serve_experts()
+        });
+        let routing = Engine::builder()
+            .with_backend(Backend::new())
+            .with_model::<MadeUpRouted, _>(Folder::new(lead, &lead_tensors))
+            .with_settings(lead_settings)
+            .routing(move |_: &_, _: &_| Ok(requester))
+            .build()
+            .and_then(|mut ready| {
+                let got = picks(ready.engine(), &PROMPT, NEW);
+                ready.finish(Ok(got))
+            });
+        (routing, serving.join().unwrap())
+    })
+}
+
+#[test]
+fn two_ranks_in_one_process_are_one() {
+    let made = MadeUpRouted::folder();
+    let want = alone(&made.0, settings(&[]));
+    // Even budgets; a serving rank with room for a layer's experts only; one that runs every expert, and one that runs none.
+    for (lead, helper) in [
+        (&[][..], &[][..]),
+        (&[], &["store.slots=6"]),
+        (&["placement.helper_share=1.0"], &["load.preload=true"]),
+        (&["placement.helper_share=0.0"], &[]),
+    ] {
+        let (got, served) = two_ranks((&made.0, settings(lead)), (&made.0, settings(helper)));
+        assert_eq!(got.unwrap(), want, "{lead:?} {helper:?}");
+        // It stopped once the routing rank did, having answered what it was asked.
+        let served = served.unwrap();
+        let none = lead.contains(&"placement.helper_share=0.0");
+        assert_eq!(served.answered == 0, none, "{lead:?}: {served:?}");
+    }
+}
+
+#[test]
+fn a_routing_rank_holding_part_of_its_experts_takes_the_rest_from_the_other() {
+    let made = MadeUpRouted::folder();
+    let want = alone(&made.0, settings(&[]));
+    // Layer 0's first four experts aren't on the routing rank's disks, and it would run every one it holds.
+    let lacks = |name: &str| (0..4).any(|e| name.starts_with(&format!("layers.0.experts.{e}.")));
+    let part = testing::folder_of(&Config::routed(), ROUTED, lacks);
+    let keeping = || settings(&["placement.helper_share=0.0"]);
+    let (got, served) = two_ranks((&part.0, keeping()), (&made.0, keeping()));
+    assert_eq!(got.unwrap(), want);
+    assert!(served.unwrap().answered > 0);
+    // The serving rank's folder must describe every expert: without one, it fails naming it, and so the routing rank fails.
+    let (got, served) = two_ranks((&made.0, settings(&[])), (&part.0, settings(&[])));
+    let served = served.unwrap_err().to_string();
+    assert!(served.contains("layers.0.experts.0.gate"), "{served}");
+    let got = got.unwrap_err().to_string();
+    assert!(got.contains("the peer has stopped"), "{got}");
+}
+
+#[test]
+fn ranks_that_dont_run_the_same_model_both_fail() {
+    let made = MadeUpRouted::folder();
+    // Another model: its rows pick three experts.
+    let other = Config {
+        top: 3,
+        ..Config::routed()
+    };
+    let other = testing::folder_of(&other, ROUTED, |_| false);
+    let (got, served) = two_ranks((&made.0, settings(&[])), (&other.0, settings(&[])));
+    let (got, served) = (
+        got.unwrap_err().to_string(),
+        served.unwrap_err().to_string(),
+    );
+    assert!(got.contains("model settings differ"), "{got}");
+    assert!(served.contains("model settings differ"), "{served}");
+    // The same model, run as other settings say.
+    let (got, served) = two_ranks(
+        (&made.0, settings(&[])),
+        (&made.0, settings(&["model.clamp=0.25"])),
+    );
+    let (got, served) = (
+        got.unwrap_err().to_string(),
+        served.unwrap_err().to_string(),
+    );
+    assert!(got.contains("model differ"), "{got}");
+    assert!(served.contains("model differ"), "{served}");
+    // Shared, it changes what both run, and they are one again.
+    let clamped = || settings(&["model.clamp=0.25"]);
+    let want = alone(&made.0, clamped());
+    assert_ne!(want, alone(&made.0, settings(&[])));
+    let (got, served) = two_ranks((&made.0, clamped()), (&made.0, clamped()));
+    assert_eq!(got.unwrap(), want);
+    assert!(served.unwrap().answered > 0);
+}
+
+#[test]
+fn two_ranks_guessing_ahead_are_one() {
+    let made = MadeUpRouted::folder();
+    let want = alone(&made.0, settings(&[]));
+    // The serving rank runs every expert, and guesses all of the next layer's from each request's rows, as it answers it.
+    let guessing = || {
+        settings(&[
+            "guesses.ahead=[3]",
+            "guesses.many=1",
+            "placement.helper_share=1.0",
+        ])
+    };
+    let (got, served) = two_ranks((&made.0, guessing()), (&made.0, guessing()));
+    assert_eq!(got.unwrap(), want);
+    let served = served.unwrap();
+    let [guessed, _] = served.guessed.expect("a guesser");
+    assert!(served.answered > 0 && guessed > 0, "{served:?}");
+    assert_eq!(served.room, [12, RECORD]);
+}
+
+/// What was done with a [`Watched`] link.
+#[derive(Default)]
+struct Seen {
+    made: AtomicBool,
+    stopped: AtomicBool,
+    closed: AtomicBool,
+}
+
+/// A link to a rank in the same process that tells what was done with it.
+struct Watched(inproc::Requester, Arc<Seen>);
+
+impl Requests for Watched {
+    type Ticket = <inproc::Requester as Requests>::Ticket;
+
+    fn submit(
+        &self,
+        tag: u64,
+        request: &[u8],
+        reply: usize,
+        until: Option<Instant>,
+    ) -> Result<Self::Ticket> {
+        self.0.submit(tag, request, reply, until)
+    }
+
+    fn wait(&self, ticket: Self::Ticket, into: &mut [u8], until: Option<Instant>) -> Result<usize> {
+        self.0.wait(ticket, into, until)
+    }
+
+    fn stop(&self) -> Result<()> {
+        self.1.stopped.store(true, Ordering::Relaxed);
+        self.0.stop()
+    }
+}
+
+impl Requesting<Backend> for Watched {
+    type Exchange = Copied;
+    type Counts = ();
+
+    fn counts(&self) -> Option<Arc<()>> {
+        None
+    }
+
+    fn close(self) -> Result<()> {
+        self.1.closed.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Runs a rank that serves experts from the folder `helper`, and a routing rank of `lead`, reading its text files from `text` if
+/// given, that fails: it has linked first, tells the other rank to stop, then closes the link. Why it failed.
+fn fails_after_linking(
+    helper: &Path,
+    lead: &Folder<'_, Checkpoint<Vec<u8>>>,
+    text: Option<&Path>,
+) -> String {
+    let (asks, answers) = inproc::link();
+    let seen = Arc::new(Seen::default());
+    let tensors = Checkpoint::read(helper).unwrap();
+    let (got, served) = thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            Engine::builder()
+                .with_backend(Backend::new())
+                .with_model::<MadeUpRouted, _>(Folder::new(helper, &tensors))
+                .serving(move |_: &_, _: &_| Ok(answers))
+                .serve_experts()
+        });
+        let watched = Arc::clone(&seen);
+        let connect = move |_: &_, _: &_| {
+            watched.made.store(true, Ordering::Relaxed);
+            Ok(Watched(asks, watched))
+        };
+        let builder = Engine::builder()
+            .with_backend(Backend::new())
+            .with_model::<MadeUpRouted, _>(Folder { ..*lead });
+        let routing = match text {
+            Some(text) => (builder.with_text_from(text).routing(connect).build()).map(drop),
+            None => builder.routing(connect).build().map(drop),
+        };
+        (routing, serving.join().unwrap())
+    });
+    let flags = [&seen.made, &seen.stopped, &seen.closed].map(|flag| flag.load(Ordering::Relaxed));
+    assert_eq!(flags, [true; 3]);
+    let served = served.unwrap_err().to_string();
+    assert!(served.contains("stopped first"), "{served}");
+    got.unwrap_err().to_string()
+}
+
+#[test]
+fn a_routing_rank_that_fails_once_linked_lets_the_other_go() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    // Its folder can't be read.
+    let broken = MadeUpRouted::folder();
+    fs::write(broken.0.join("config.json"), "{ not json").unwrap();
+    fails_after_linking(&made.0, &Folder::new(&broken.0, &tensors), None);
+    // It is given a folder of experts, which the family doesn't read.
+    let own = Folder {
+        experts: Some((made.0.as_path(), &tensors)),
+        ..Folder::new(&made.0, &tensors)
+    };
+    let got = fails_after_linking(&made.0, &own, None);
+    assert!(
+        got.contains("made-up-routed reads no folder of experts"),
+        "{got}"
+    );
+    // Its text files end at other ids than its engine, which it finds once its model is loaded.
+    let text = Made::new("other-ends");
+    made::write_tokens(&text.0);
+    let other = json!({"eos_token_id": [7]}).to_string();
+    fs::write(text.0.join("generation_config.json"), other).unwrap();
+    let got = fails_after_linking(&made.0, &Folder::new(&made.0, &tensors), Some(&text.0));
+    assert!(got.contains("the engine ends at"), "{got}");
+}
+
+/// A request for the most likely reply to `prompt`, of at most [`NEW`] ids.
+fn request(prompt: &str) -> Request {
+    Request {
+        conversation: Conversation {
+            messages: vec![Message::User(Content::Text(prompt.to_owned()))],
+            ..Conversation::default()
+        },
+        choosing: Choosing {
+            temperature: Some(0.0),
+            ..Choosing::default()
+        },
+        max_tokens: Some(NEW),
+        ..Request::default()
+    }
+}
+
+/// [`NEW`] greedy picks of `engine` after `prompt`.
+fn greedy(engine: &mut impl TokenEngine, prompt: &[u32]) -> Vec<u32> {
+    let chooser = Chooser::greedy();
+    engine.read(prompt, &chooser, &Limit::None).unwrap();
+    (0..NEW)
+        .map(|_| engine.decode(&chooser, &Limit::None).unwrap().token)
+        .collect()
+}
+
+#[test]
+fn a_conversation_goes_in_and_its_reply_comes_out() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let mut ready = Engine::builder()
+        .with_backend(Backend::new())
+        .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
+        .with_text()
+        .build()
+        .unwrap();
+    // The prompt is the conversation as the family's format encodes it.
+    let request = request("Say hello.");
+    let format = ready.text().format();
+    let encoded = format
+        .encode(&request.conversation, &request.settings)
+        .unwrap();
+    let mut events = 0;
+    let report = ready.run(&request, |_| events += 1).unwrap();
+    assert_eq!(report.prompt, encoded.ids);
+    assert_eq!(report.reply.len(), NEW);
+    assert_eq!(report.finish, Finish::Limit);
+    assert!(events > 0);
+    // The reply is what the engine gives for those ids, with no text files.
+    let mut ids = built!(made, tensors, settings(&[])).unwrap();
+    assert_eq!(greedy(ids.engine(), &report.prompt), report.reply);
+    // A reply with no limit ends where the model does: here at its first id, every id being an end.
+    let every: Vec<u32> = (0..=made::END).collect();
+    let ends = json!({"eos_token_id": every}).to_string();
+    fs::write(made.0.join("generation_config.json"), ends).unwrap();
+    let mut ending = Engine::builder()
+        .with_backend(Backend::new())
+        .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
+        .with_text()
+        .build()
+        .unwrap();
+    let answer = ending.reply_to("Say hello.").unwrap();
+    assert_eq!(answer.report.prompt, report.prompt);
+    assert_eq!(answer.report.reply, report.reply[..1]);
+    assert_eq!(answer.report.finish, Finish::End(report.reply[0]));
+}
+
+#[test]
+fn a_reply_comes_apart_as_the_familys_format_reads_it() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let ready = Engine::builder()
+        .with_backend(Backend::new())
+        .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
+        .with_text()
+        .build()
+        .unwrap();
+    // A model that writes its reasoning, then its reply, then ends.
+    let mut model = Scripted::new(made::script("Hmm.</think>Bonjour."));
+    let answer = (ready.text())
+        .reply_to(&mut model, "Say hello in French.")
+        .unwrap();
+    assert_eq!(answer.reply.reasoning().as_deref(), Some("Hmm."));
+    assert_eq!(answer.reply.content().as_deref(), Some("Bonjour."));
+    assert_eq!(answer.report.finish, Finish::End(made::END));
+}
+
+#[test]
+fn text_files_are_the_folders_or_another_and_must_end_as_the_engine_does() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let from = |text: &Path| {
+        Engine::builder()
+            .with_backend(Backend::new())
+            .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
+            .with_text_from(text)
+            .build()
+    };
+    // Another folder's, which name no ends: the format's own, which are the model's.
+    let text = Made::new("text");
+    made::write_tokens(&text.0);
+    let ready = from(&text.0).unwrap();
+    assert_eq!(ready.text().format().defaults().ends, [made::END]);
+    ready.finish(Ok(())).unwrap();
+    // Ends that aren't the engine's are refused, naming both.
+    let other = json!({"eos_token_id": [7]}).to_string();
+    fs::write(text.0.join("generation_config.json"), other).unwrap();
+    let refused = from(&text.0).map(drop).unwrap_err().to_string();
+    let end = made::END;
+    assert!(
+        refused.contains(&format!("the engine ends at [{end}]")) && refused.contains("at [7]"),
+        "{refused}"
+    );
+    // The model's folder ending there too, they agree: its generation settings are the engine's and the format's.
+    fs::copy(
+        text.0.join("generation_config.json"),
+        made.0.join("generation_config.json"),
+    )
+    .unwrap();
+    let mut ready = from(&text.0).unwrap();
+    assert_eq!(ready.engine().ends(), [7]);
+    ready.finish(Ok(())).unwrap();
+    // A folder without text files has no chat format: the refusal names the family, the folder and the raw path.
+    let none = Made::new("no-text");
+    let refused = from(&none.0).map(drop).unwrap_err().to_string();
+    assert!(
+        refused.contains("made-up-routed's chat format in"),
+        "{refused}"
+    );
+    assert!(refused.contains("raw path (`with_tokenizer`)"), "{refused}");
+}
+
+#[test]
+fn ranks_take_text_on_the_rank_that_routes() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let mut alone = Engine::builder()
+        .with_backend(Backend::new())
+        .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
+        .with_text()
+        .build()
+        .unwrap();
+    let want = alone.run(&request("Say hello."), |_| {}).unwrap();
+    let (asks, answers) = inproc::link();
+    let (reply, served) = thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            Engine::builder()
+                .with_backend(Backend::new())
+                .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
+                .serving(move |_: &_, _: &_| Ok(answers))
+                .serve_experts()
+        });
+        let mut ready = Engine::builder()
+            .with_backend(Backend::new())
+            .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
+            .with_text()
+            .routing(move |_: &_, _: &_| Ok(asks))
+            .build()
+            .unwrap();
+        let report = ready.run(&request("Say hello."), |_| {}).unwrap();
+        ready.finish(Ok(())).unwrap();
+        (report.reply, serving.join().unwrap())
+    });
+    assert_eq!(reply, want.reply);
+    assert!(served.unwrap().answered > 0);
+}
+
+#[test]
+fn what_a_rank_built_reports_and_ends_as_any_does() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let mut ready = built!(made, tensors, settings(&[])).unwrap();
+    picks(Ready::engine(&mut ready), &PROMPT, NEW);
+    // A step that decodes lands once for each layer's route.
+    let [decode, _] = ready.landings().unwrap();
+    assert_eq!(decode, Config::routed().layers);
+    let report = Ready::report(&mut ready).unwrap();
+    for key in [
+        "read_bytes",
+        "reads",
+        "marks_count_us",
+        "tables",
+        "accuracy",
+    ] {
+        assert!(!report[key].is_null(), "{key}: {report}");
+    }
+    assert_eq!(report["room"], json!([12, RECORD]));
+    assert_eq!(report["guessed_new"], Value::Null);
+    assert_eq!(
+        report["landings_per_decode_and_check"][0],
+        json!(Config::routed().layers)
+    );
+    // Alone, it has no link to count.
+    let (outcome, link) = Ready::finish(ready, Ok(5)).unwrap();
+    assert_eq!(outcome, 5);
+    assert_eq!(link, json!({"exchanges": {"copied_by_policy": 0}}));
+}

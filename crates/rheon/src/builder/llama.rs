@@ -3,7 +3,13 @@
 use std::{fs, sync::Arc};
 
 use rheon_arch_llama::{Config, load};
-use rheon_core::{Dense as Stored, Result, TensorSource};
+use rheon_core::{Dense as Stored, ReadBack, Result, TensorSource};
+use rheon_layers::{
+    attn::{Attend, Rotate, sources::All},
+    base::{BiasedLinear, CopyRows, Embedding},
+    ffn::FeedForward,
+    residual::{Plain, Residual},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -56,35 +62,34 @@ impl Family for Llama {
     }
 }
 
-/// [`Llama`] on a backend.
-macro_rules! llama_on {
-    ($b:ty) => {
-        impl LoadDense<$b> for Llama {
-            type Model = rheon_arch_llama::Llama<$b, Stored>;
+/// On any backend that has its layers.
+impl<B> LoadDense<B> for Llama
+where
+    B: Attend<All>
+        + Rotate
+        + BiasedLinear<Stored>
+        + CopyRows
+        + Embedding<Stored>
+        + FeedForward<Stored>
+        + Residual<Plain>
+        + ReadBack,
+{
+    type Model = rheon_arch_llama::Llama<B, Stored>;
 
-            fn load<T: TensorSource>(
-                backend: Arc<$b>,
-                folder: &Folder<'_, T>,
-                _: &Settings,
-            ) -> Result<Loaded<$b, Self::Model>> {
-                let document =
-                    fs::read_to_string(folder.dir.join("config.json")).map_err(failed)?;
-                let config: Config = serde_json::from_str(&document).map_err(failed)?;
-                let model = load(backend, config, &Stored, folder.tensors)?;
-                let (config, state) = (model.config().clone(), model.state()?);
-                Ok(Loaded::new(model, config, state))
-            }
-        }
-    };
+    fn load<T: TensorSource>(
+        backend: Arc<B>,
+        folder: &Folder<'_, T>,
+        _: &Settings,
+    ) -> Result<Loaded<B, Self::Model>> {
+        let document = fs::read_to_string(folder.dir.join("config.json")).map_err(failed)?;
+        let config: Config = serde_json::from_str(&document).map_err(failed)?;
+        let model = load(backend, config, &Stored, folder.tensors)?;
+        let (config, state) = (model.config().clone(), model.state()?);
+        Ok(Loaded::new(model, config, state))
+    }
 }
 
-#[cfg(feature = "cpu")]
-llama_on!(rheon_backend_cpu::Backend);
-#[cfg(all(feature = "metal", target_os = "macos"))]
-llama_on!(rheon_backend_metal::Backend);
-
 /// Llama's text files: its `tokenizer.json`. Its chat format isn't ported, so it takes raw text only.
-#[cfg(feature = "chat")]
 mod text_files {
     use std::path::Path;
 

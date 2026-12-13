@@ -12,8 +12,8 @@ use std::{
 };
 
 use rheon::{
+    builder::{Ready, text::ends_agree},
     chat::Format,
-    ready::{builder::Ready, text::ends_agree},
     sample::{Chooser, Limit, Pick, Read, Reading, TokenEngine},
 };
 use rheon_serve::{Config, Lines, SealingKey};

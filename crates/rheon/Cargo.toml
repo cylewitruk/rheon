@@ -1,82 +1,73 @@
 [package]
 name = "rheon"
-description = "A fast, modular LLM inference engine. Facade over the rheon-* crates."
+description = "A fast, modular LLM inference engine: the engine's pieces, and the builder that puts them together."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [features]
-cpu = ["dep:rheon-backend-cpu"]
-metal = ["dep:rheon-backend-metal"]
-glm5 = ["layers", "dep:rheon-arch-glm5"]
-llama = ["layers", "decoder", "dep:rheon-arch-llama"]
-qwen4 = ["decoder", "layers", "dep:rheon-arch-qwen4"]
-deepseek4 = ["decoder", "layers", "quant-fp", "dep:rheon-arch-deepseek4", "dep:rheon-tokens"]
-layers = ["dep:rheon-layers"]
-decoder = ["mixers", "layers", "dep:rheon-decoder"]
-mixers = ["layers", "states", "dep:rheon-mixers"]
-experts = ["dep:rheon-experts"]
-quant-mlx = ["layers", "dep:rheon-quant-mlx", "rheon-backend-cpu?/quant-mlx", "rheon-backend-metal?/quant-mlx"]
-quant-fp = ["layers", "dep:rheon-quant-fp", "rheon-backend-cpu?/quant-fp", "rheon-backend-metal?/quant-fp"]
-settings = ["dep:rheon-settings"]
-safetensors = ["dep:rheon-weights-safetensors"]
-# Ready-made engines, for any architecture, backend, store and link.
-ready = ["layers", "dep:rheon-sched-single", "dep:rheon-sample", "dep:rheon-parallel-expert", "dep:rheon-transport"]
-# The builder, and the families built in: a model from its folder, on any backend, alone or over links to other ranks. On Unix.
-builder = [
-    "ready",
-    "experts",
-    "settings",
-    "migrate",
-    "safetensors",
-    "dep:serde",
-    "dep:serde_json",
-    "dep:rheon-predict",
+# A backend, named for its crate.
+backend-cpu = ["dep:rheon-backend-cpu"]
+backend-metal = ["dep:rheon-backend-metal"]
+backend-cuda = ["dep:rheon-backend-cuda"]
+# A format of weights, on each backend that is there.
+quant-mlx = [
+    "dep:rheon-quant-mlx",
+    "rheon-backend-cpu?/quant-mlx",
+    "rheon-backend-metal?/quant-mlx",
+    "rheon-backend-cuda?/quant-mlx",
 ]
-# What the builder needs on Metal: the link between hosts over Thunderbolt.
-ready-metal = ["builder", "metal", "dep:rheon-transport-jaccl"]
-# Migrations of a model's folder to contiguous copies, with any backend: their settings and verify. On Unix.
-migrate = ["experts", "safetensors", "dep:rheon-experts-ssd", "dep:serde"]
-# The first target: GLM-5.3-Flash on Metal, alone or on two hosts over Thunderbolt.
-ready-glm5 = ["ready-metal", "glm5", "quant-mlx"]
-# Qwen4 on Metal, its experts and n-gram tables read from disk, alone or on two hosts over Thunderbolt.
-ready-qwen4 = ["ready-metal", "qwen4", "quant-mlx"]
-states = ["layers", "dep:rheon-states"]
-# Text in, text out: tokenizers, chat formats, the chooser and the conversation runner, with each enabled family's format.
-chat = ["dep:rheon-chat", "dep:rheon-sample", "dep:rheon-tokens", "rheon-arch-glm5?/chat", "rheon-arch-qwen4?/chat"]
+quant-fp = [
+    "dep:rheon-quant-fp",
+    "rheon-backend-cpu?/quant-fp",
+    "rheon-backend-metal?/quant-fp",
+    "rheon-backend-cuda?/quant-fp",
+]
+# The link between Apple hosts over Thunderbolt RDMA, for ranks on Metal: `rheon-transport-jaccl`, and the Metal backend.
+transport-apple-rdma = ["backend-metal", "dep:rheon-transport-jaccl"]
+# A family's model, and its adapter for the builder.
+glm5 = ["dep:rheon-arch-glm5"]
+llama = ["dep:rheon-arch-llama"]
+qwen4 = ["dep:rheon-arch-qwen4"]
+deepseek4 = ["quant-fp", "dep:rheon-arch-deepseek4"]
+# A made-up family that belongs to none, for tests of what builds and runs any model, on any backend.
+testing = ["dep:rheon-testing", "rheon-chat/testing"]
 
 [dependencies]
 rheon-core.workspace = true
 rheon-backend-cpu = { workspace = true, optional = true }
+rheon-backend-cuda = { workspace = true, optional = true }
 rheon-backend-metal = { workspace = true, optional = true }
 rheon-arch-glm5 = { workspace = true, optional = true }
 rheon-arch-llama = { workspace = true, optional = true }
 rheon-arch-qwen4 = { workspace = true, optional = true }
 rheon-arch-deepseek4 = { workspace = true, optional = true }
-rheon-layers = { workspace = true, optional = true }
-rheon-experts = { workspace = true, optional = true }
+rheon-layers.workspace = true
+rheon-experts.workspace = true
 rheon-quant-mlx = { workspace = true, optional = true }
 rheon-quant-fp = { workspace = true, optional = true }
-rheon-decoder = { workspace = true, optional = true }
-rheon-mixers = { workspace = true, optional = true }
-rheon-settings = { workspace = true, optional = true }
-rheon-states = { workspace = true, optional = true }
-rheon-sched-single = { workspace = true, optional = true }
-rheon-sample = { workspace = true, optional = true }
-rheon-chat = { workspace = true, optional = true }
-rheon-tokens = { workspace = true, optional = true }
-rheon-parallel-expert = { workspace = true, optional = true }
-rheon-transport = { workspace = true, optional = true }
+rheon-decoder.workspace = true
+rheon-mixers.workspace = true
+rheon-settings.workspace = true
+rheon-states.workspace = true
+rheon-sched-single.workspace = true
+rheon-sample.workspace = true
+rheon-chat.workspace = true
+rheon-tokens.workspace = true
+rheon-parallel-expert.workspace = true
+rheon-testing = { workspace = true, optional = true }
+rheon-transport.workspace = true
 rheon-transport-jaccl = { workspace = true, optional = true }
-rheon-predict = { workspace = true, optional = true }
-rheon-experts-ssd = { workspace = true, optional = true }
-rheon-weights-safetensors = { workspace = true, optional = true }
-serde = { workspace = true, optional = true, features = ["derive", "std"] }
-serde_json = { workspace = true, optional = true }
+rheon-predict.workspace = true
+rheon-experts-ssd.workspace = true
+rheon-weights-safetensors.workspace = true
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json.workspace = true
 
 [dev-dependencies]
 half.workspace = true
+rheon = { path = ".", features = ["testing"] }
 rheon-arch-glm5 = { workspace = true, features = ["testing"] }
 rheon-arch-qwen4 = { workspace = true, features = ["testing"] }
 rheon-chat = { workspace = true, features = ["testing"] }
@@ -85,6 +76,14 @@ rheon-testing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-metal = { workspace = true, features = ["MTLDevice", "MTLAllocation"] }
+
+[[test]]
+name = "made_up"
+required-features = ["testing", "backend-cpu"]
+
+[[test]]
+name = "made_up_routed"
+required-features = ["testing", "backend-cpu"]
 
 [lints]
 workspace = true

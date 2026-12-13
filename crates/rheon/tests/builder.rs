@@ -4,8 +4,7 @@
 
 #![cfg(all(
     unix,
-    feature = "builder",
-    feature = "cpu",
+    feature = "backend-cpu",
     feature = "llama",
     feature = "qwen4",
     feature = "quant-mlx"
@@ -25,17 +24,17 @@ use std::{
 
 use rheon::{
     Backend as _, Dense, Engine, ExpertKey, Result,
+    builder::{
+        Requesting, Served,
+        llama::Llama,
+        qwen4::{Qwen4, Qwen4Dense, Route, Settings},
+    },
     cpu::Backend,
     experts_store::{Resident, SourceReader, Stacked},
     family::{Family as _, Folder},
     layers::base::OnDevice,
     quant_mlx::Affine,
     qwen4::{Config, FeedKind},
-    ready::{
-        builder::Requesting,
-        llama::Llama,
-        qwen4::{Qwen4, Qwen4Dense, Route, Settings},
-    },
     safetensors::{Checkpoint, Safetensors, write},
     sample::{Chooser, Limit, TokenEngine},
     sched_single::{self, Settings as EngineSettings},
@@ -44,9 +43,9 @@ use rheon::{
 use rheon_arch_qwen4::testing::{folder as qwen4_folder, folder_of as qwen4_folder_of};
 use rheon_parallel_expert::Copied;
 use rheon_testing::{fixtures::Fixtures, folder::Folder as Made};
-#[cfg(all(feature = "glm5", feature = "chat"))]
+#[cfg(feature = "glm5")]
 use {
-    rheon::ready::glm5::Glm5,
+    rheon::builder::glm5::Glm5,
     rheon_arch_glm5::testing::{TEXT_FILES, text_folder as glm5_text_folder},
     rheon_testing::fixtures,
 };
@@ -225,7 +224,7 @@ fn a_qwen4_through_the_builder_is_the_qwen4_made_by_hand() {
 fn two_ranks(
     (lead, lead_settings): (&Path, Settings),
     (helper, helper_settings): (&Path, Settings),
-) -> (Result<Vec<u8>>, Result<rheon::ready::builder::Served>) {
+) -> (Result<Vec<u8>>, Result<Served>) {
     two_ranks_reading((lead, None, lead_settings), (helper, helper_settings))
 }
 
@@ -233,7 +232,7 @@ fn two_ranks(
 fn two_ranks_reading(
     (lead, experts, lead_settings): (&Path, Option<&Path>, Settings),
     (helper, helper_settings): (&Path, Settings),
-) -> (Result<Vec<u8>>, Result<rheon::ready::builder::Served>) {
+) -> (Result<Vec<u8>>, Result<Served>) {
     let (requester, server) = inproc::link();
     let (lead_tensors, helper_tensors) = (
         Checkpoint::read(lead).unwrap(),
@@ -530,7 +529,6 @@ fn a_routing_rank_whose_folder_fails_lets_the_other_go() {
 #[cfg(feature = "glm5")]
 #[test]
 fn a_routing_rank_refusing_its_folder_lets_the_other_go() {
-    use rheon::ready::glm5::Glm5;
     use rheon_arch_glm5::testing::folder as glm5_folder;
 
     let glm5 = glm5_folder();
@@ -549,7 +547,7 @@ fn a_routing_rank_refusing_its_folder_lets_the_other_go() {
 }
 
 /// A routing rank whose text files end at other ids than its engine fails once it has loaded its model, and lets the other go.
-#[cfg(all(feature = "glm5", feature = "chat"))]
+#[cfg(feature = "glm5")]
 #[test]
 fn a_routing_rank_whose_ends_differ_lets_the_other_go() {
     let fixtures = fixtures!().path("text");

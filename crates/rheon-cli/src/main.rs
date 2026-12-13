@@ -3,7 +3,7 @@
 use std::{env, io, process};
 
 #[cfg(not(target_os = "macos"))]
-use rheon::ready::detect::Detected;
+use rheon::builder::detect::Detected;
 use rheon_cli::{Io, args, main_on};
 
 fn main() {

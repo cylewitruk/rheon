@@ -3,12 +3,7 @@
 //! ids the checkpoint's template gives through transformers (`fixtures/prompts`, from its `generate.py`). Each needs its
 //! checkpoint's text files in the Hugging Face cache.
 
-#![cfg(all(
-    feature = "builder",
-    feature = "chat",
-    feature = "glm5",
-    feature = "qwen4"
-))]
+#![cfg(all(feature = "glm5", feature = "qwen4"))]
 
 use std::{
     fs,

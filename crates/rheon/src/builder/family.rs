@@ -23,7 +23,7 @@ use rheon_transport::Requests;
 use serde::{Deserialize as _, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
-pub use super::builder::{Dense, Routed};
+pub use super::{Dense, Routed};
 use super::{
     parts::Store,
     sections::{

@@ -1,5 +1,5 @@
 //! Facade re-exports.
-#![cfg(feature = "cpu")]
+#![cfg(feature = "backend-cpu")]
 
 use rheon::{Backend as _, DType, DeviceBuffer as _, TensorDesc, cpu};
 

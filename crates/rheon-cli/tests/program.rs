@@ -14,8 +14,9 @@ use std::{
 };
 
 use rheon::{
-    TensorDesc, TensorView, cpu,
-    ready::detect::Detected,
+    TensorDesc, TensorView,
+    builder::detect::Detected,
+    cpu,
     safetensors::{Safetensors, write},
     tokens::{Specials, Tokens},
 };
