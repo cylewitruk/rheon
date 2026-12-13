@@ -1,5 +1,7 @@
 //! Residuals.
 
+use std::array;
+
 use rheon_core::{DType, DeviceBuffer as _, Error, Result, TensorDesc, ir::Mix};
 use rheon_layers_base::{
     Add as _, Contribution, NormParams, RmsNormOnce as _, RmsNormOnceBack as _,
@@ -14,6 +16,7 @@ use rheon_layers_residual::{
 use crate::{
     Backend, Batch, Buffer, Command,
     back::contribute,
+    cores,
     element::Element,
     math::{dot, inverse_rms, rms_norm, rms_norm_once, sigmoid, silu, softmax},
 };
@@ -238,9 +241,9 @@ impl Split {
         );
         let previous = self.previous.as_ref().map(Buffer::to_f32s);
         let width = s * hidden;
-        let (mut input, mut post, mut comb, mut own) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for (r, row) in self.t.read(&self.streams).chunks_exact(width).enumerate() {
+        let streams = self.t.read(&self.streams);
+        let rows: Vec<_> = streams.chunks_exact(width).enumerate().collect();
+        let split = cores::flat_map(&rows, mix.len(), |(r, row)| {
             let inverse = inverse_rms(row, norm_eps);
             let z: Vec<f32> = row.iter().map(|x| x * inverse).collect();
             let mixes: Vec<f32> = mix
@@ -256,20 +259,22 @@ impl Split {
                 })
                 .collect();
             let pre: Vec<f32> = mixes[..s].iter().map(|&m| sigmoid(m) + eps).collect();
-            post.extend(mixes[s..2 * s].iter().map(|&m| 2.0 * sigmoid(m)));
-            comb.extend(balance(&mixes[2 * s..], s, eps, rounds));
+            let post: Vec<f32> = mixes[s..2 * s].iter().map(|&m| 2.0 * sigmoid(m)).collect();
+            let comb = balance(&mixes[2 * s..], s, eps, rounds);
             let reads = match (arithmetic.pre, &previous) {
                 (PreFrom::Own, _) => pre.clone(),
                 (PreFrom::Previous, Some(previous)) => previous[r * s..][..s].to_vec(),
                 (PreFrom::Previous, None) => first_pre(s),
             };
             let collapsed = collapsed(self.t, row, &reads, hidden);
-            input.extend(match arithmetic.norm {
+            let input = match arithmetic.norm {
                 NormRounding::Twice => rms_norm(self.t, &collapsed, &norm, norm_eps),
                 NormRounding::Once => rms_norm_once(self.t, &collapsed, &norm, norm_eps),
-            });
-            own.extend(pre);
-        }
+            };
+            [[input, post, comb, pre]]
+        });
+        let [input, post, comb, own]: [Vec<f32>; 4] =
+            array::from_fn(|at| split.iter().flat_map(|row| &row[at]).copied().collect());
         self.t.write(&self.input, &input)?;
         Element::F32.write(&self.post, &post)?;
         Element::F32.write(&self.comb, &comb)?;
@@ -371,25 +376,31 @@ impl Expand {
         let (t, hidden, s) = (self.t, self.params.hidden, self.params.streams);
         let (streams, output) = (t.read(&self.streams), t.read(&self.output));
         let (post, comb) = (self.post.to_f32s(), self.comb.to_f32s());
-        let mut next = Vec::with_capacity(streams.len());
-        for (row, old) in streams.chunks_exact(s * hidden).enumerate() {
-            let output = &output[row * hidden..][..hidden];
-            let post = &post[row * s..][..s];
-            let comb = &comb[row * s * s..][..s * s];
-            let once = self.params.arithmetic.write_back == WriteBack::Once;
-            // Rounded to `T` unless the write-back rounds once.
-            let part = |v: f32| if once { v } else { t.round(v) };
-            for stream in 0..s {
-                let weight = part(post[stream]);
-                for i in 0..hidden {
-                    let mixed = (0..s)
-                        .map(|from| part(comb[from * s + stream]) * old[from * hidden + i])
-                        .reduce(|a, b| a + b)
-                        .unwrap_or(0.0);
-                    next.push(t.round(part(weight * output[i]) + part(mixed)));
+        let rows: Vec<_> = streams.chunks_exact(s * hidden).enumerate().collect();
+        let next = cores::flat_map(
+            &rows,
+            s.saturating_mul(s).saturating_mul(hidden),
+            |(row, old)| {
+                let mut next = Vec::with_capacity(old.len());
+                let output = &output[row * hidden..][..hidden];
+                let post = &post[row * s..][..s];
+                let comb = &comb[row * s * s..][..s * s];
+                let once = self.params.arithmetic.write_back == WriteBack::Once;
+                // Rounded to `T` unless the write-back rounds once.
+                let part = |v: f32| if once { v } else { t.round(v) };
+                for stream in 0..s {
+                    let weight = part(post[stream]);
+                    for i in 0..hidden {
+                        let mixed = (0..s)
+                            .map(|from| part(comb[from * s + stream]) * old[from * hidden + i])
+                            .reduce(|a, b| a + b)
+                            .unwrap_or(0.0);
+                        next.push(t.round(part(weight * output[i]) + part(mixed)));
+                    }
                 }
-            }
-        }
+                next
+            },
+        );
         t.write(&self.next, &next)
     }
 }

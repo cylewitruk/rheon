@@ -46,6 +46,8 @@ mod base;
 #[cfg(feature = "ssm")]
 mod conv;
 #[cfg(feature = "base")]
+mod cores;
+#[cfg(feature = "base")]
 mod element;
 #[cfg(feature = "embed")]
 mod embed;

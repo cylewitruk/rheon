@@ -2,6 +2,9 @@
 
 #![allow(dead_code, reason = "each test uses some")]
 
+pub mod compare;
+#[cfg(unix)]
+pub mod disk;
 pub mod layers;
 pub mod whole;
 

@@ -13,6 +13,7 @@ metal = ["dep:rheon-backend-metal"]
 glm5 = ["attn", "ffn", "moe", "residual", "ssm", "dep:rheon-arch-glm5"]
 llama = ["attn", "decoder", "ffn", "residual", "dep:rheon-arch-llama"]
 qwen4 = ["decoder", "moe", "ssm", "embed", "dep:rheon-arch-qwen4"]
+deepseek4 = ["decoder", "moe", "embed", "quant-fp", "dep:rheon-arch-deepseek4", "dep:rheon-tokens"]
 embed = ["base", "dep:rheon-layers-embed", "rheon-backend-cpu?/embed", "rheon-backend-metal?/embed"]
 decoder = ["mixers", "ffn", "residual", "dep:rheon-decoder"]
 mixers = ["attn", "states", "dep:rheon-mixers"]
@@ -20,6 +21,7 @@ attn = ["base", "dep:rheon-layers-attn", "rheon-backend-cpu?/attn", "rheon-backe
 base = ["dep:rheon-layers-base", "rheon-backend-cpu?/base", "rheon-backend-metal?/base"]
 experts = ["dep:rheon-experts"]
 quant-mlx = ["base", "dep:rheon-quant-mlx", "rheon-backend-cpu?/quant-mlx", "rheon-backend-metal?/quant-mlx"]
+quant-fp = ["base", "dep:rheon-quant-fp", "rheon-backend-cpu?/quant-fp", "rheon-backend-metal?/quant-fp"]
 ffn = ["base", "dep:rheon-layers-ffn", "rheon-backend-cpu?/ffn", "rheon-backend-metal?/ffn"]
 moe = ["ffn", "dep:rheon-layers-moe", "rheon-backend-cpu?/moe", "rheon-backend-metal?/moe"]
 residual = ["base", "dep:rheon-layers-residual", "rheon-backend-cpu?/residual", "rheon-backend-metal?/residual"]
@@ -61,10 +63,12 @@ rheon-backend-metal = { workspace = true, optional = true }
 rheon-arch-glm5 = { workspace = true, optional = true }
 rheon-arch-llama = { workspace = true, optional = true }
 rheon-arch-qwen4 = { workspace = true, optional = true }
+rheon-arch-deepseek4 = { workspace = true, optional = true }
 rheon-layers-embed = { workspace = true, optional = true }
 rheon-experts = { workspace = true, optional = true }
 rheon-layers-attn = { workspace = true, optional = true }
 rheon-quant-mlx = { workspace = true, optional = true }
+rheon-quant-fp = { workspace = true, optional = true }
 rheon-layers-base = { workspace = true, optional = true }
 rheon-layers-ffn = { workspace = true, optional = true }
 rheon-layers-moe = { workspace = true, optional = true }
@@ -89,6 +93,7 @@ serde = { workspace = true, optional = true, features = ["derive", "std"] }
 serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
+half.workspace = true
 rheon-chat = { workspace = true, features = ["made"] }
 rheon-parallel-expert.workspace = true
 rheon-transport.workspace = true

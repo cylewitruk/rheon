@@ -9,7 +9,9 @@ use rheon_layers_moe::{
     RouteSteps, Softmax, check_experts, check_packed, packed_router, parted_rows,
 };
 
-use crate::{Backend, Batch, Buffer, Command, base, element::Element, math::dot, moe::Stored};
+use crate::{
+    Backend, Batch, Buffer, Command, base, cores, element::Element, math::dot, moe::Stored,
+};
 
 pub enum Op {
     Take {
@@ -80,9 +82,10 @@ impl Op {
                     let (own, after) = rest.split_at(rows * width);
                     rest = after;
                     let matrix = matrix.load(&record.lock())?;
-                    for x in own.chunks_exact(width) {
-                        values.extend(matrix.product(t, arithmetic, x));
-                    }
+                    let rows: Vec<_> = own.chunks_exact(width).collect();
+                    values.extend(cores::flat_map(&rows, matrix.work(), |x| {
+                        matrix.product(t, arithmetic, x)
+                    }));
                 }
                 t.write(&out, &values)
             }

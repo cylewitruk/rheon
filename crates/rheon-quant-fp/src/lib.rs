@@ -436,9 +436,10 @@ impl BlockTensors<'_> {
                     .map(|&code| Minifloat::E8M0.decode(code))
             })
             .collect();
+        let values: Vec<f32> = (0..=u8::MAX).map(|code| element.decode(code)).collect();
         let elements = (element.codes(self.parts[0].bytes()))
             .take(rows * cols)
-            .map(|code| element.decode(code))
+            .map(|code| values[usize::from(code)])
             .collect();
         Some(Split {
             elements,

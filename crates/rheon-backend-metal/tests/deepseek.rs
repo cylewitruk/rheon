@@ -10,7 +10,7 @@ use rheon_layers_attn::Weighting;
 use std::collections::BTreeMap;
 
 use both::metal;
-use common::{HEAD, WINDOW, layers, whole};
+use common::{HEAD, WINDOW, disk, layers, whole};
 use rows::{floats, gpu::near};
 
 mod both;
@@ -166,6 +166,13 @@ fn a_later_token_changes_no_earlier_row() {
 fn rows_beside_rows_of_other_lengths_decode_as_each_alone() {
     for profile in PROFILES {
         whole::rows_beside_rows_of_other_lengths_decode_as_each_alone(&metal(), profile);
+    }
+}
+
+#[test]
+fn experts_and_tables_from_disk_are_the_resident_ones() {
+    for profile in PROFILES {
+        disk::from_disk_is_resident(&metal(), profile);
     }
 }
 

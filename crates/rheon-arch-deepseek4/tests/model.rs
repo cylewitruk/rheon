@@ -5,20 +5,12 @@ mod common;
 
 use std::{assert_matches, fs};
 
-use common::{fixture, whole};
+use common::{compare::logits_within, fixture, whole};
 use rheon_arch_deepseek4::{Config, attention};
 use rheon_backend_cpu::Backend;
 use rheon_core::{DType, Profile, TensorSource as _};
 use rheon_layers_attn::Weighting;
 use whole::config;
-
-/// Each row's best token.
-fn best(scores: &[f32], vocab: usize) -> Vec<u32> {
-    scores
-        .chunks(vocab)
-        .map(|row| rheon_core::best_token(row.iter().copied()))
-        .collect()
-}
 
 const PROFILES: [Profile; 2] = [Profile::Replay, Profile::Native];
 
@@ -194,32 +186,12 @@ fn each_layers_logits_are_the_authors() {
             .unwrap();
         assert_eq!(got.len(), want.len());
         for (row, (got, want)) in got.chunks(c.vocab).zip(want.chunks(c.vocab)).enumerate() {
-            assert!(
-                got.iter().chain(want).all(|v| v.is_finite()),
-                "layer {layer}, row {row}"
-            );
             let share = EXPLAINED
                 .iter()
                 .find(|&&(l, r, _)| (l, r) == (layer, row))
                 .map_or(1e-6, |&(_, _, share)| share);
-            let allowed = share * want.iter().fold(0f32, |m, v| m.max(v.abs()));
-            let worst = got
-                .iter()
-                .zip(want)
-                .map(|(g, w)| (g - w).abs())
-                .fold(0f32, f32::max);
-            assert!(
-                worst <= allowed,
-                "layer {layer}, row {row}: {worst} past {allowed}"
-            );
-            let mut sorted = want.to_vec();
-            sorted.sort_by(|a, b| b.total_cmp(a));
-            if sorted[0] - sorted[1] > 2.0 * allowed {
-                assert_eq!(
-                    best(got, c.vocab),
-                    best(want, c.vocab),
-                    "layer {layer}, row {row}"
-                );
+            if let Err(e) = logits_within(got, want, share) {
+                panic!("layer {layer}, row {row}: {e}");
             }
         }
     }

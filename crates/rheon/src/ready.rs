@@ -6,6 +6,8 @@
 
 #[cfg(all(feature = "builder", unix))]
 pub mod builder;
+#[cfg(all(feature = "builder", unix, feature = "deepseek4"))]
+pub mod deepseek4;
 #[cfg(all(
     feature = "builder",
     unix,

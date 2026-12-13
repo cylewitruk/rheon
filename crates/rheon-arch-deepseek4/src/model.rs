@@ -12,7 +12,7 @@ use rheon_decoder::{
     TableWeights, Tables, Uses, Work,
 };
 use rheon_layers_attn::{Frequencies, Scaling, Weighting};
-use rheon_layers_base::{Add, Embedding, Linear, Loader, Product};
+use rheon_layers_base::{Add, Embedding, Linear, Loader, Product, load::values};
 use rheon_layers_embed::{KeyedGate, NGramIds};
 use rheon_layers_ffn::{
     FeedForward, PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding, SwigluWeights,
@@ -510,17 +510,11 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
 
     /// Layer `layer`'s router: its matrix in `f32`, and the bias it picks by.
     fn router(&self, layer: usize) -> Result<PartedWeights<B, Vec<f32>>> {
-        let c = self.config;
-        let name = format!("layers.{layer}.ffn.gate");
-        let matrix = self
-            .loader
-            .values(&format!("{name}.weight"), &[c.experts.routed, c.hidden])?;
+        let (matrix, pick) = router(self.config, self.loader.source, layer)?;
         Ok(PartedWeights {
             matrix: self.loader.f32s(&matrix)?,
             bias: None,
-            pick: self
-                .loader
-                .values(&format!("{name}.bias"), &[c.experts.routed])?,
+            pick,
             eligible: Vec::new(),
         })
     }
@@ -583,6 +577,25 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
         };
         Ok((params, weights))
     }
+}
+
+/// A router as the host reads it: its matrix, a row of each expert, and the bias it picks by, in `f32`.
+pub type HostRouter = (Vec<f32>, Vec<f32>);
+
+/// Layer `layer`'s router of a model of `config` in `source`.
+fn router(config: &Config, source: &impl TensorSource, layer: usize) -> Result<HostRouter> {
+    let (experts, name) = (config.experts.routed, format!("layers.{layer}.ffn.gate"));
+    Ok((
+        values(source, &format!("{name}.weight"), &[experts, config.hidden])?,
+        values(source, &format!("{name}.bias"), &[experts])?,
+    ))
+}
+
+/// Each layer's router of a model of `config` in `source`, by its number.
+pub fn routers(config: &Config, source: &impl TensorSource) -> Result<BTreeMap<u16, HostRouter>> {
+    (0..config.layers.len())
+        .map(|layer| Ok((Numbers::number(layer)?, router(config, source, layer)?)))
+        .collect()
 }
 
 /// Layer `layer`'s attention of a DeepSeek-V4.1 in `source`, whose matrices are stored in `format`: its settings and weights.

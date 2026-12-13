@@ -7,7 +7,9 @@ mod common;
 use std::{assert_matches, iter};
 
 use common::{
-    HIDDEN, KEY, RATIOS, T, authors_cuts, bf16_buffer, fixture, format, frequencies, inputs, ints,
+    HIDDEN, KEY, RATIOS, T, authors_cuts, bf16_buffer,
+    compare::{block_scores, kept_blocks, picked_alike, picked_alike_by},
+    fixture, format, frequencies, inputs, ints,
 };
 use rheon_arch_deepseek4::{
     CandidateParams, IndexParams, IndexWeights, Picked, candidates, fp4_keys, picks,
@@ -450,48 +452,6 @@ fn floats(name: &str) -> (Vec<f32>, usize) {
     (view.to_f32s().unwrap(), width)
 }
 
-/// Whether picks `got` are the authors' `want` of a row with scores `scores`, as the score-error rule has it: as many, none twice,
-/// and each pick that only one of them has scores the cutoff, the least of the authors' picks' scores, within its allowance and the
-/// cutoff's together.
-fn picked_alike_by(
-    got: &[i64],
-    want: &[i64],
-    scores: &[f32],
-    allowance: &dyn Fn(usize) -> f32,
-) -> bool {
-    let picked = |picks: &[i64]| -> Vec<usize> {
-        picks
-            .iter()
-            .filter_map(|&p| usize::try_from(p).ok())
-            .collect()
-    };
-    let (got, want) = (picked(got), picked(want));
-    let once = |picks: &[usize]| {
-        picks
-            .iter()
-            .enumerate()
-            .all(|(at, p)| !picks[..at].contains(p))
-    };
-    let Some(&cut) = want
-        .iter()
-        .min_by(|&&a, &&b| scores[a].total_cmp(&scores[b]))
-    else {
-        return got.is_empty();
-    };
-    let near = |p: &usize| (scores[*p] - scores[cut]).abs() <= allowance(*p) + allowance(cut);
-    let only = |of: &[usize], other: &[usize]| -> Vec<usize> {
-        of.iter().filter(|p| !other.contains(p)).copied().collect()
-    };
-    got.len() == want.len()
-        && once(&got)
-        && only(&got, &want).iter().chain(&only(&want, &got)).all(near)
-}
-
-/// The same, each score's allowance `allowance`, twice that between two.
-fn picked_alike(got: &[i64], want: &[i64], scores: &[f32], allowance: f32) -> bool {
-    picked_alike_by(got, want, scores, &|_| allowance / 2.0)
-}
-
 /// Values of `bf16` in `[-2, 2)`, of a draw `seed`, without a pattern.
 fn draw(n: usize, seed: u64) -> Vec<f32> {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -634,13 +594,16 @@ fn natively_scored_candidates_and_picks_are_the_authors_by_the_score_error_rule(
             let masks = rows(&steps, |s| s.candidates.as_deref().unwrap());
             for (row, (mask, magnitude)) in masks.iter().zip(&magnitudes).enumerate() {
                 let scores = &want[row * width..][..magnitude.len()];
-                let blocks = block_scores(scores);
+                let blocks = block_scores(scores, CANDIDATES.block);
                 let allowance = |block: usize| {
                     let own = &magnitude[block * CANDIDATES.block
                         ..(block * CANDIDATES.block + CANDIDATES.block).min(magnitude.len())];
                     share * own.iter().copied().fold(0f32, f32::max)
                 };
-                let (got, kept) = (kept_blocks(mask), kept_blocks(&want_candidates[row]));
+                let (got, kept) = (
+                    kept_blocks(mask, CANDIDATES.block),
+                    kept_blocks(&want_candidates[row], CANDIDATES.block),
+                );
                 assert!(
                     picked_alike_by(&got, &kept, &blocks, &allowance),
                     "row {row}: {got:?} for {kept:?}"
@@ -717,29 +680,6 @@ fn each_index_scores_as_the_authors_do_and_picks_alike_by_the_score_error_rule()
     assert_eq!(tied, 0);
 }
 
-/// The best score of each block of a row's `scores`, that of its newest +∞, as the authors pick blocks by.
-fn block_scores(scores: &[f32]) -> Vec<f32> {
-    let blocks = scores.len().div_ceil(CANDIDATES.block);
-    (0..blocks)
-        .map(|block| {
-            if block + 1 == blocks {
-                f32::INFINITY
-            } else {
-                let own = &scores[block * CANDIDATES.block..][..CANDIDATES.block];
-                own.iter().copied().fold(f32::NEG_INFINITY, f32::max)
-            }
-        })
-        .collect()
-}
-
-/// The blocks a row's candidates keep, as picks.
-fn kept_blocks(mask: &[u8]) -> Vec<i64> {
-    (mask.iter().step_by(CANDIDATES.block).enumerate())
-        .filter(|&(_, &kept)| kept == 1)
-        .map(|(block, _)| i64::try_from(block).unwrap())
-        .collect()
-}
-
 #[test]
 fn candidates_are_the_authors_by_the_score_error_rule_and_a_newest_block_is_kept_only_by_its_pin() {
     let steps = run(
@@ -756,8 +696,11 @@ fn candidates_are_the_authors_by_the_score_error_rule_and_a_newest_block_is_kept
     let (mut pinned, mut tied) = (0, 0);
     for (row, (mask, scores)) in masks.iter().zip(&scores).enumerate() {
         let scores: Vec<f32> = scores.iter().map(|&s| f32::from_bits(s)).collect();
-        let blocks = block_scores(&scores);
-        let (got, kept) = (kept_blocks(mask), kept_blocks(&want[row]));
+        let blocks = block_scores(&scores, CANDIDATES.block);
+        let (got, kept) = (
+            kept_blocks(mask, CANDIDATES.block),
+            kept_blocks(&want[row], CANDIDATES.block),
+        );
         assert!(
             picked_alike(&got, &kept, &blocks, 0.0),
             "row {row}: {got:?} for {kept:?}"
