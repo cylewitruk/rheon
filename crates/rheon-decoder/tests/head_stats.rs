@@ -18,10 +18,7 @@ use rheon_layers_base::{
     TokenStatsBack as _,
 };
 
-#[path = "../../rheon-backend-cpu/tests/common/grown.rs"]
-mod grown;
-
-use grown::Grown;
+use rheon_testing::grown::Grown;
 
 /// A head that takes blocks, and one that doesn't.
 type Blocked = Table<Whole, Blocks>;

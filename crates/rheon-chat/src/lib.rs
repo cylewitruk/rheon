@@ -9,12 +9,12 @@
 use std::{fmt, fs, path::Path};
 
 pub mod json;
-#[cfg(feature = "made")]
-pub mod made;
 mod message;
 mod reply;
 mod run;
 mod template;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod tool;
 
 pub use message::{

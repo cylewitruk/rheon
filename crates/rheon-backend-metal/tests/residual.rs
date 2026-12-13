@@ -14,19 +14,10 @@ use rheon_layers_residual::{
     ExactResidual, HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom,
     NormRounding, Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams as _, WriteBack,
 };
-use rows::{bytes, floats, gpu::near, same};
-
-mod rows;
+use rheon_testing::values::around as values;
+use rheon_testing::values::{bytes, floats, near_largest as near, same};
 
 const TYPES: [DType; 2] = [DType::F32, DType::BF16];
-
-/// Made-up values around zero, up to `most`.
-fn values(count: usize, seed: usize, most: f32) -> Vec<f32> {
-    let mixed = (0..count).map(|i| (seed * 13 + i * 37 + i * i * 7 + i / 11) % 197);
-    mixed
-        .map(|v| (f32::from(u8::try_from(v).unwrap()) - 98.0) / 98.0 * most)
-        .collect()
-}
 
 fn upload<B: rheon_core::Backend>(backend: &B, desc: &TensorDesc, values: &[f32]) -> B::Buffer {
     let bytes = bytes(desc.dtype, values);

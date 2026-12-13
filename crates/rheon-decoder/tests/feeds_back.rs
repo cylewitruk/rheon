@@ -1,12 +1,8 @@
 //! The gated feed's backward with terms: against autograd of PEFT's forward in `torch` (`fixtures/generate_feed_back.py`) and
 //! numerical gradients; without terms, `feed_forward_back`'s bytes; and what is asked of it.
 
-#[path = "../../rheon-backend-cpu/tests/common/mod.rs"]
-mod common;
-
 use std::assert_matches;
 
-use common::{bits, buffer, f32s, fixture, matrix, near, numerical, read, run, values};
 use rheon_backend_cpu::{Backend, Buffer, Matrix};
 use rheon_core::{
     Backend as _, Completion as _, DType, Dense, Error, Queue as _, RecordArithmetic, Result,
@@ -17,6 +13,10 @@ use rheon_layers_base::{
     AddAt, Contribution, LowRank, LowRankGradient, LowRankRecord, Product, TermBack, TermSlot,
 };
 use rheon_layers_ffn::{FeedForwardBack, SwigluArithmetic, SwigluParams, SwigluWeights};
+use rheon_testing::{
+    device, fixtures,
+    values::{bits, mixed as values, near, numerical},
+};
 
 /// A layer's terms' gradients in progress.
 type Grads = SwigluWeights<TermSlot<<LowRank as TermBack<Backend>>::Grads>>;
@@ -64,7 +64,7 @@ impl Layer {
         };
         let matrix = |n: usize| {
             let [rows, cols] = sizes(n);
-            matrix(rows, cols, &parts[n][0])
+            device::matrix(&Backend::new(), DType::F32, [rows, cols], &parts[n][0])
         };
         let biased = !parts[0][1].is_empty();
         let weights = if biased {
@@ -113,7 +113,8 @@ impl Layer {
             .alloc(&TensorDesc::new(t, [self.shape.rows, self.shape.hidden]))
             .unwrap();
         let terms = self.terms();
-        run(|b, batch| {
+        let b = &Backend::new();
+        device::run(b, |batch| {
             <Gated as Feed<Backend, Dense>>::encode::<LowRank>(
                 b,
                 batch,
@@ -121,11 +122,12 @@ impl Layer {
                 &self.weights,
                 &terms,
                 &RecordArithmetic::default(),
-                &buffer(t, &self.x),
+                &device::upload(&Backend::new(), t, &self.x),
                 (&mut out, None),
             )
-        });
-        read(t, &out)
+        })
+        .unwrap();
+        device::read(&Backend::new(), t, &out)
     }
 
     fn terms(&self) -> SwigluWeights<TermSlot<&LowRankRecord<Backend>>> {
@@ -172,7 +174,10 @@ impl Layer {
                 Dx::Written => Some(Contribution::written(&mut out)),
                 Dx::Added(_) => Some(Contribution::added(&mut out)),
             };
-            let (x, dy) = (buffer(t, &self.x), Buffer::from_f32s(dy));
+            let (x, dy) = (
+                device::upload(&Backend::new(), t, &self.x),
+                Buffer::from_f32s(dy),
+            );
             <Gated as FeedBack<Backend, Dense>>::encode_back::<LowRank>(
                 b,
                 batch,
@@ -226,7 +231,7 @@ struct Gradients {
 }
 
 fn reference(case: &str) -> (Layer, Vec<f32>, Gradients) {
-    let floats = |name: &str| fixture("reference_feed_back", &format!("{case}.{name}"));
+    let floats = |name: &str| fixtures!("reference_feed_back", &format!("{case}.{name}"));
     let optional = |name: &str| {
         if case == "biased" {
             floats(name)
@@ -374,14 +379,18 @@ fn without_terms_the_feeds_backward_is_feed_forward_backs() {
         let dy = values(DType::F32, shape.rows * shape.hidden, 5);
         let none = SwigluWeights::default();
         let mut grads = SwigluWeights::default();
-        let mut got = f32s(shape.rows * shape.hidden);
-        let mut want = f32s(shape.rows * shape.hidden);
+        let mut got = device::f32s(&Backend::new(), shape.rows * shape.hidden);
+        let mut want = device::f32s(&Backend::new(), shape.rows * shape.hidden);
         let GatedWeights::Plain(weights) = &layer.weights else {
             unreachable!("a plain layer");
         };
         let arithmetic = SwigluWeights::from(&RecordArithmetic::default());
-        run(|b, batch| {
-            let (x, dy) = (buffer(t, &layer.x), Buffer::from_f32s(&dy));
+        let b = &Backend::new();
+        device::run(b, |batch| {
+            let (x, dy) = (
+                device::upload(&Backend::new(), t, &layer.x),
+                Buffer::from_f32s(&dy),
+            );
             let written = Some(Contribution::written(&mut got));
             FeedForwardBack::<Dense>::feed_forward_back_with::<LowRank>(
                 b,
@@ -404,7 +413,8 @@ fn without_terms_the_feeds_backward_is_feed_forward_backs() {
                 &dy,
                 written,
             )
-        });
+        })
+        .unwrap();
         assert_eq!(got.to_bytes(), want.to_bytes(), "{t:?}");
     }
 }
@@ -484,7 +494,10 @@ fn a_gradient_for_a_product_without_a_term_is_refused() {
     let queue = backend.new_queue().unwrap();
     let mut batch = queue.batch();
     let refused = {
-        let (x, dy) = (buffer(DType::F32, &without.x), Buffer::from_f32s(&dy));
+        let (x, dy) = (
+            device::upload(&Backend::new(), DType::F32, &without.x),
+            Buffer::from_f32s(&dy),
+        );
         <Gated as FeedBack<Backend, Dense>>::encode_back::<LowRank>(
             &backend,
             &mut batch,

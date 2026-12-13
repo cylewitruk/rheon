@@ -985,7 +985,7 @@ and `Asked`; `rheon-states`: `StateBack::Written`, for `Rows` and `Either`; `rhe
 `RotationBack`, and `StatesBack`. Attention checks every term's gradient and the places of what a step wrote before encoding, reads
 back only to what is asked (a term of its output alone stops at the read, and keys and values are asked only of a writer that needs
 theirs or of a reader given a place), and changes those places only once all is encoded. The term made in GLM-5's tests that reads the base output is shared by the tests that need one
-(`rheon-backend-cpu/tests/common/grown.rs`). Checks, on the CPU, in `f32` against autograd within 1e-5 and against numerical
+(`rheon-testing/src/grown.rs`). Checks, on the CPU, in `f32` against autograd within 1e-5 and against numerical
 gradients within 1e-3 of the larger of a value and one: the feed, plain and biased, with LoRA on each product, against autograd of
 PEFT's forward (2.4e-7 measured) and numerically at two shapes (2.3e-5); its gate's term alone training without `dx`; without terms,
 `feed_forward_back`'s bytes; in `f32` and `bf16`, the terms' gradients without `dx` their bytes with it, and `dx` added to a

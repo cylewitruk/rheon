@@ -14,12 +14,16 @@ use rheon_layers_attn::{
     sources::{All, Window},
 };
 use rheon_layers_base::Unary;
-use values::{bytes, floats, function_limit, pattern, same, steps};
-
-mod layers;
-mod values;
-
-use layers::{close, matrix, matrix_of, noise, read, upload, upload_bytes, weights};
+use rheon_testing::{
+    device::{
+        matrix as matrix_of, noise, read_bytes as read, seeded_matrix as matrix, upload,
+        upload_bytes, weights,
+    },
+    values::{
+        bytes, close_to_largest as close, floats, function_limit, pattern, scaled, steps,
+        within_steps as same,
+    },
+};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;
@@ -107,14 +111,11 @@ fn gated_pools_are_near_the_cpus() {
     let (device, cpu) = (device(), Cpu::new());
     let (width, blocks) = (12, 5);
     for block in [2, 4] {
-        let mut v = layers::values(blocks * block * width, 1, 2.0);
+        let mut v = scaled(blocks * block * width, 1, 2.0);
         for row in 0..blocks * block {
             v[row * width] = -0.0;
         }
-        let (g, o) = (
-            layers::values(v.len(), 2, 4.0),
-            layers::values(block * width, 3, 1.0),
-        );
+        let (g, o) = (scaled(v.len(), 2, 4.0), scaled(block * width, 3, 1.0));
         for dtype in DTYPES {
             for inputs in [dtype, DType::F32] {
                 for from in [SumFrom::Negative, SumFrom::Positive] {
@@ -215,7 +216,7 @@ fn rotations_of_every_kind_are_the_cpus() {
                         channels,
                         pairs,
                     };
-                    let x = layers::values(9 * heads * dim, dim, 50.0);
+                    let x = scaled(9 * heads * dim, dim, 50.0);
                     let got = turned(&device, &p, &spans, &x, back);
                     let want = turned(&cpu, &p, &spans, &x, back);
                     let what = format!(

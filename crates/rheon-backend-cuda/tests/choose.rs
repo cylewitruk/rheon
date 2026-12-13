@@ -3,12 +3,10 @@
 use rheon_core::{Completion as _, DType, Queue as _, ReadBack};
 use rheon_layers_base::{ChooseTokens, Choosing, Outcome};
 use rheon_sample::{Chooser, Mode, Penalties, Sampling};
-use values::{bytes, pattern};
-
-mod layers;
-mod values;
-
-use layers::{noise, read, upload_bytes};
+use rheon_testing::{
+    device::{noise, read_bytes as read, upload_bytes},
+    values::{bytes, pattern},
+};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;

@@ -1,14 +1,15 @@
-//! Buffers of bytes.
+//! This backend, for the contract's tests; and buffers of bytes.
+#![allow(dead_code, unused_imports, reason = "each test uses some of it")]
 
-use rheon_backend_metal::{Backend, Buffer};
-use rheon_core::{Backend as _, DType, TensorDesc, TensorView};
+use rheon_backend_metal::{Backend, Batch, Buffer};
+use rheon_testing::contract::Device;
+pub use rheon_testing::device::{byte_desc as desc, upload_bytes as upload};
 
-pub fn desc(len: usize) -> TensorDesc {
-    TensorDesc::new(DType::U8, [len])
-}
-
-/// A buffer holding `bytes`.
-pub fn upload(backend: &Backend, bytes: &[u8]) -> Buffer {
-    let tensor = TensorView::new(desc(bytes.len()), bytes).unwrap();
-    backend.upload(&tensor).unwrap()
+/// This backend, as the contract's tests take it.
+pub fn device() -> Device<Backend> {
+    Device {
+        backend: Backend::new().unwrap(),
+        copy: Batch::copy,
+        overwrite: Buffer::overwrite,
+    }
 }

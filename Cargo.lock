@@ -1762,6 +1762,7 @@ dependencies = [
  "rheon-sched-single",
  "rheon-settings",
  "rheon-states",
+ "rheon-testing",
  "rheon-tokens",
  "rheon-transport",
  "rheon-transport-inproc",
@@ -1790,6 +1791,7 @@ dependencies = [
  "rheon-mixers",
  "rheon-quant-fp",
  "rheon-states",
+ "rheon-testing",
  "rheon-tokens",
  "rheon-weights-safetensors",
  "serde",
@@ -1802,6 +1804,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "jaccl-rs",
+ "rheon-arch-glm5",
  "rheon-backend-cpu",
  "rheon-chat",
  "rheon-core",
@@ -1819,6 +1822,7 @@ dependencies = [
  "rheon-sample",
  "rheon-sched-single",
  "rheon-states",
+ "rheon-testing",
  "rheon-tokens",
  "rheon-transport",
  "rheon-transport-inproc",
@@ -1832,7 +1836,6 @@ dependencies = [
 name = "rheon-arch-llama"
 version = "0.1.0"
 dependencies = [
- "half",
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-decoder",
@@ -1845,6 +1848,7 @@ dependencies = [
  "rheon-sched-single",
  "rheon-settings",
  "rheon-states",
+ "rheon-testing",
  "rheon-train",
  "rheon-weights-safetensors",
  "serde",
@@ -1883,6 +1887,7 @@ version = "0.1.0"
 dependencies = [
  "regex",
  "rheon-arch-qwen35",
+ "rheon-arch-qwen4",
  "rheon-backend-cpu",
  "rheon-chat",
  "rheon-core",
@@ -1902,6 +1907,7 @@ dependencies = [
  "rheon-sample",
  "rheon-sched-single",
  "rheon-states",
+ "rheon-testing",
  "rheon-tokens",
  "rheon-transport-inproc",
  "rheon-weights-safetensors",
@@ -1927,6 +1933,7 @@ dependencies = [
  "rheon-quant-fp",
  "rheon-quant-mlx",
  "rheon-sample",
+ "rheon-testing",
  "rheon-weights-safetensors",
  "serde_json",
 ]
@@ -1958,6 +1965,7 @@ dependencies = [
  "rheon-queue",
  "rheon-sample",
  "rheon-states",
+ "rheon-testing",
  "rheon-tokens",
  "rheon-weights-safetensors",
  "serde_json",
@@ -1994,6 +2002,7 @@ dependencies = [
  "rheon-queue",
  "rheon-sample",
  "rheon-states",
+ "rheon-testing",
  "rheon-tokens",
  "rheon-weights-safetensors",
  "serde_json",
@@ -2033,8 +2042,10 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "rheon",
- "rheon-core",
+ "rheon-arch-glm5",
+ "rheon-arch-qwen4",
  "rheon-serve",
+ "rheon-testing",
  "serde_json",
  "tokio",
 ]
@@ -2066,6 +2077,7 @@ dependencies = [
  "rheon-parallel-expert",
  "rheon-plan",
  "rheon-states",
+ "rheon-testing",
  "rheon-transport-inproc",
  "rheon-weights-safetensors",
  "serde",
@@ -2161,13 +2173,13 @@ dependencies = [
 name = "rheon-mixers"
 version = "0.1.0"
 dependencies = [
- "half",
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-layers-attn",
  "rheon-layers-base",
  "rheon-layers-ssm",
  "rheon-states",
+ "rheon-testing",
  "rheon-weights-safetensors",
 ]
 
@@ -2200,9 +2212,7 @@ name = "rheon-predict"
 version = "0.1.0"
 dependencies = [
  "half",
- "rheon-backend-cpu",
  "rheon-core",
- "rheon-experts",
  "rheon-layers-moe",
 ]
 
@@ -2295,6 +2305,16 @@ dependencies = [
  "rheon-core",
  "rheon-layers-attn",
  "rheon-layers-base",
+]
+
+[[package]]
+name = "rheon-testing"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "rheon-core",
+ "rheon-layers-base",
+ "rheon-weights-safetensors",
 ]
 
 [[package]]

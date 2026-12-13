@@ -7,7 +7,7 @@ use std::sync::mpsc;
 
 use axum::{Router, http::StatusCode};
 use common::{BOUND, CREATED, WAIT, config, events_of, post_at, serving, traced, usage};
-use rheon_chat::made::{END, Made, Scripted, THINK, script};
+use rheon_chat::testing::{END, Made, Scripted, THINK, script};
 use rheon_serve::{Config, router};
 use serde_json::{Value, json};
 

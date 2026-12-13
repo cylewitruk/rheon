@@ -19,7 +19,7 @@ use async_openai::{
     types::responses::{CreateResponse, ReasoningEffort, ResponseStreamEvent},
 };
 use futures_util::StreamExt as _;
-use rheon_chat::made::{Made, Scripted, script};
+use rheon_chat::testing::{Made, Scripted, script};
 use rheon_serve::{Config, router};
 use serde_json::json;
 use tokio::net::TcpListener;

@@ -29,7 +29,7 @@ fn recorded_with(
         OutputGate::Silu => "heads",
         OutputGate::Sigmoid => "sigmoid",
     };
-    let case = Case::new("reference_gated", &format!("{family}{value_heads}"), t);
+    let case = common::case("reference_gated", &format!("{family}{value_heads}"), t);
     let params = GatedDeltaParams {
         dtype: t.1,
         hidden: HIDDEN,
@@ -57,10 +57,10 @@ fn weights(case: &Case, p: &GatedDeltaParams) -> GatedDeltaWeights<Matrix, Backe
         b: m("b", p.value_heads, HIDDEN),
         a: m("a", p.value_heads, HIDDEN),
         o: m("o", HIDDEN, p.values()),
-        conv: case.buffer("conv"),
-        decay: case.buffer("decay"),
-        bias: case.buffer("bias"),
-        norm: case.buffer("norm"),
+        conv: case.buffer(&Backend::new(), "conv"),
+        decay: case.buffer(&Backend::new(), "decay"),
+        bias: case.buffer(&Backend::new(), "bias"),
+        norm: case.buffer(&Backend::new(), "norm"),
     }
 }
 
@@ -231,7 +231,7 @@ fn gated_delta_attention_does_not_depend_on_how_rows_are_split_or_grouped() {
 
 #[test]
 fn partial_rotation_follows_its_authors_code() {
-    let case = Case::new("reference_gated", "rotary", ("float32", DType::F32));
+    let case = common::case("reference_gated", "rotary", ("float32", DType::F32));
     let params = RotateParams {
         dtype: DType::F32,
         heads: 2,
@@ -247,7 +247,7 @@ fn partial_rotation_follows_its_authors_code() {
         scaling: Scaling::None,
     };
     let frequencies = common::buffer(DType::F32, &frequencies.table());
-    let x = case.buffer("x");
+    let x = case.buffer(&Backend::new(), "x");
     let mut out = empty(&TensorDesc::new(DType::F32, [3, 32]));
     let spans = [Span { start: 5, rows: 3 }];
     run(|b, batch| b.rotate(batch, &params, &frequencies, &spans, &x, &mut out));
@@ -256,7 +256,7 @@ fn partial_rotation_follows_its_authors_code() {
 
 #[test]
 fn gated_delta_attention_replays_mlx_at_the_models_key_width() {
-    let case = Case::new("reference_gated_mlx", "heads4", ("bfloat16", DType::BF16));
+    let case = common::case("reference_gated_mlx", "heads4", ("bfloat16", DType::BF16));
     let p = GatedDeltaParams {
         dtype: DType::BF16,
         hidden: HIDDEN,

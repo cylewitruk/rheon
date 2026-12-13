@@ -13,13 +13,15 @@ use rheon_layers_attn::{
 };
 
 use rheon_backend_metal::{Backend as Metal, ReadForm, attend_picked_in, tiles};
+use rheon_testing::{
+    device::{output, run, shaped as upload},
+    values::{around as values, floats, near_largest as near, same},
+};
 use rheon_weights_safetensors::Safetensors;
 
-use both::{Read, metal, output, run, upload, values};
-use rows::{floats, gpu::near, same};
+use both::{Read, metal};
 
 mod both;
-mod rows;
 
 const TYPES: [DType; 2] = [DType::F32, DType::BF16];
 

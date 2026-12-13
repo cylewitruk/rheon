@@ -12,9 +12,10 @@ use rheon_experts::{OnDemand, SourceReader};
 use rheon_layers_base::{BiasedLinear, Embedding, Linear};
 use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
 use rheon_layers_moe::{MoeBlock, Own, Swiglu, request};
-use values::{bytes, pattern};
-
-mod values;
+use rheon_testing::{
+    device::upload,
+    values::{bytes, pattern},
+};
 
 type Cuda = rheon_backend_cuda::Backend;
 
@@ -85,13 +86,6 @@ impl Source {
     fn tensors(&self, name: &str) -> DenseTensors<'_> {
         rheon_core::QuantFormat::matrix(&Dense, self, name).unwrap()
     }
-}
-
-fn upload<B: Backend>(backend: &B, dtype: DType, values: &[f32]) -> B::Buffer {
-    let bytes = bytes(dtype, values);
-    backend
-        .upload(&TensorView::new(TensorDesc::new(dtype, [values.len()]), &bytes).unwrap())
-        .unwrap()
 }
 
 /// A product of 3 rows with `matrix`: plain, transposed, with a bias, or embeddings of 4 rows.

@@ -22,11 +22,10 @@ use rheon_mixers::{
     NoNorms, NoRotation, Or,
 };
 use rheon_states::States;
+use rheon_testing::host::HostRows;
 
-use host::HostRows;
 use made::{T, bytes, matrix, ngrams, product, values};
 
-mod host;
 mod made;
 
 const HIDDEN: usize = 8;

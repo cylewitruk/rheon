@@ -25,7 +25,7 @@ const EXPERTS: usize = 8;
 const TOP: usize = 3;
 const VOCAB: usize = 30;
 fn recorded(case: &str, t: (&str, DType)) -> Case {
-    Case::new("reference_parts", case, t)
+    common::case("reference_parts", case, t)
 }
 
 /// What values of a case may be apart, relative to the largest of their row.
@@ -60,11 +60,11 @@ fn routed<S: Score, P: Pick, W: Weigh>(
         pick,
         eligible,
     };
-    let x = case.buffer("x");
+    let x = case.buffer(&Backend::new(), "x");
     let rows = case.tensor("x").desc().shape[0];
     let mut out = empty(&<Way<S, P, W> as Routes<Backend>>::route(&params, rows));
     run(|b, batch| Way::<S, P, W>::encode(b, batch, &params, &weights, &x, None, &mut out));
-    let tokens = P::TOKENS.then(|| case.buffer("tokens"));
+    let tokens = P::TOKENS.then(|| case.buffer(&Backend::new(), "tokens"));
     Way::<S, P, W>::land(&Backend::new(), &params, &weights, &out, tokens.as_ref()).unwrap()
 }
 
@@ -580,7 +580,7 @@ fn an_expert_with_biases_matches_the_authors_code() {
         };
         let activations = Steep::activations(&params);
         let mut out = empty(&activations.rows(picks.len()));
-        let x = case.buffer("x");
+        let x = case.buffer(&Backend::new(), "x");
         run(|b, batch| {
             let experts = request(&store, 0, &Picks::all(&route), Priority::Demand)?;
             let records = catalog.layer(0)?;

@@ -21,10 +21,7 @@ use rheon_weights_safetensors::Safetensors;
 
 use super::{fixture, fixtures, ints};
 
-#[path = "../../../rheon-decoder/tests/host/mod.rs"]
-pub mod host;
-
-use host::HostRows;
+use rheon_testing::host::HostRows;
 
 /// What a backend runs the whole model with, and reads back.
 pub trait Runs:

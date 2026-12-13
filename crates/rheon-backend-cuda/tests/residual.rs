@@ -1,16 +1,17 @@
 //! Residual streams, plain and hyper-connections, against the CPU backend; and rows that don't depend on the others, on the device.
 
-use rheon_core::{Backend, Completion as _, DType, Queue as _, ReadBack, Result, ir::Mix};
+use rheon_core::{Backend, Completion as _, DType, Queue as _, ReadBack, ir::Mix};
 use rheon_layers_residual::{
     HyperArithmetic, HyperConnections, HyperParams, HyperWeights, Merge, MixesFrom, NormRounding,
     Plain, PlainParams, PlainWeights, PreFrom, Residual, Streams as _, WriteBack,
 };
-use values::{floats, function_limit, near, pattern, same};
-
-mod layers;
-mod values;
-
-use layers::{noise, read, upload, values as made_up};
+use rheon_testing::{
+    device::{noise, read_bytes as read, run, upload},
+    values::{
+        floats, function_limit, near_largest as near, pattern, scaled as made_up,
+        within_steps as same,
+    },
+};
 
 type Cpu = rheon_backend_cpu::Backend;
 /// The device's backend, made only by [`device`].
@@ -406,15 +407,6 @@ fn round<B: Residuals>(
         second: read(backend, &second),
         merged: read(backend, &merged),
     }
-}
-
-/// Runs what `record` records.
-fn run<B: Backend, T>(backend: &B, record: impl FnOnce(&mut B::Batch) -> Result<T>) -> Result<T> {
-    let queue = backend.new_queue()?;
-    let mut batch = queue.batch();
-    let done = record(&mut batch)?;
-    queue.commit(batch).wait_host()?;
-    Ok(done)
 }
 
 /// Every part of a round near the CPU's: where `exp` enters, the mixes, and all that they weigh.

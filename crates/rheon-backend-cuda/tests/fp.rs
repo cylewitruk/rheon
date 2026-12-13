@@ -9,10 +9,12 @@ use rheon_core::{
 };
 use rheon_layers_base::{BiasedLinear, Embedding, GroupedLinear, Linear};
 use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors};
-use values::{bytes, group_of, output, pattern, same, upload};
+use rheon_testing::{
+    device::{output, upload},
+    values::{bytes, group_of, pattern, within_steps as same},
+};
 
 mod encodings;
-mod values;
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;
@@ -539,7 +541,7 @@ mod experts {
     use rheon_layers_moe::{MoeExperts, Swiglu, pick_order, request, swiglu_shapes};
     use rheon_quant_fp::{BlockFloat, BlockLayout};
 
-    use super::{Cpu, device, model_encodings, values::same};
+    use super::{Cpu, device, model_encodings, same};
 
     const EXPERTS: u16 = 8;
     const ROWS: usize = 40;

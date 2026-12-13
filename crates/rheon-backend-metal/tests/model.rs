@@ -10,7 +10,9 @@ use std::{
     },
 };
 
-use made::{Engine, Format, LAYERS, Made, OnDemandStore, Ran, VOCAB, config};
+use rheon_arch_glm5::testing::steps::{
+    self as made, Engine, Format, LAYERS, Made, OnDemandStore, Ran, VOCAB, config,
+};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_metal::Backend;
 use rheon_core::{
@@ -21,11 +23,9 @@ use rheon_core::{
 };
 use rheon_experts::Resident;
 use rheon_layers_moe::{Kept, Lists, OnHost};
-use rows::{floats, gpu::near};
+use rheon_testing::values::{floats, near_largest as near};
 
-mod made;
 mod recorded;
-mod rows;
 
 const KINDS: [(DType, Format); 4] = [
     (DType::F32, Format::Dense),

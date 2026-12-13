@@ -11,10 +11,10 @@ use rheon_layers_base::{
 use rheon_layers_ffn::{
     FeedForward, PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding, SwigluWeights,
 };
-
-mod values;
-
-use values::{bytes, function_limit, pattern, same};
+use rheon_testing::{
+    device::upload,
+    values::{bytes, function_limit, pattern, within_steps as same},
+};
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;
@@ -37,12 +37,6 @@ type Device = Cuda;
 
 fn cuda() -> Device {
     Device::new().unwrap()
-}
-
-fn upload<B: Backend>(backend: &B, dtype: DType, values: &[f32]) -> B::Buffer {
-    let bytes = bytes(dtype, values);
-    let view = TensorView::new(TensorDesc::new(dtype, [values.len()]), &bytes).unwrap();
-    backend.upload(&view).unwrap()
 }
 
 /// Records what `record` records into `out`, waits, and returns `out`'s bytes.

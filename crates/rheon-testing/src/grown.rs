@@ -1,17 +1,18 @@
 //! A term made outside `rheon-layers-base` that reads its product's base output, for tests of every crate that takes terms.
 
-use rheon_backend_cpu::{Backend, Buffer};
-use rheon_core::{Backend as _, CacheRows, DType, Error, Result, TensorDesc};
+use std::collections::BTreeMap;
+
+use rheon_core::{CacheRows, DType, Error, ReadBack, Result, TensorDesc, TensorView};
 use rheon_layers_base::{
-    Binary, CopyRows as _, Elementwise as _, ExactTerm, ExactTermBack, LinearGrad, Running, Term,
-    TermAsked, TermBack, TermGrads, TermRows, TermUse, Unary, check_base,
+    Binary, CopyRows, Elementwise, ExactTerm, ExactTermBack, LinearGrad, Running, Term, TermAsked,
+    TermBack, TermFile, TermGrads, TermRows, TermUse, Unary, Written, check_base,
 };
 
 /// A term made outside `rheon-layers-base` that reads its product's base output: `t = c · base`, of `c` its record, added as
 /// `T(base + T(c · base))`. A value at a time, so each row alone.
 pub struct Grown;
 
-impl Term<Backend> for Grown {
+impl<B: Elementwise + CopyRows> Term<B> for Grown {
     type Record = f32;
 
     const READS_BASE: bool = true;
@@ -28,14 +29,14 @@ impl Term<Backend> for Grown {
     }
 
     fn add(
-        backend: &Backend,
-        batch: &mut <Backend as rheon_core::Backend>::Batch,
+        backend: &B,
+        batch: &mut B::Batch,
         usage: TermUse,
         &c: &f32,
-        x: &Buffer,
-        out: &mut Buffer,
+        x: &B::Buffer,
+        out: &mut B::Buffer,
     ) -> Result<()> {
-        let rows = usage.rows::<Backend>(x, out)?;
+        let rows = usage.rows::<B>(x, out)?;
         let desc = TensorDesc::new(usage.dtype, [rows * usage.outputs]);
         let (mut grown, mut sum) = (backend.alloc_unset(&desc)?, backend.alloc_unset(&desc)?);
         backend.unary(batch, usage.dtype, Unary::Scale(c), out, &mut grown)?;
@@ -50,17 +51,26 @@ impl Term<Backend> for Grown {
     }
 }
 
-impl ExactTerm<Backend> for Grown {}
+impl<B: Elementwise + CopyRows> ExactTerm<B> for Grown {}
 
-impl ExactTermBack<Backend> for Grown {}
+impl<B> ExactTermBack<B> for Grown
+where
+    B: Elementwise + CopyRows + LinearGrad<Running>,
+    <B as LinearGrad<Running>>::Fold: Sync,
+{
+}
 
 /// `dbase = c · dy`; `dc = Σ dy · base`, over every value in order, as a `[1, 1]` matrix's gradient; a share of `dx` of zero, as
 /// it doesn't read `x`: written as zeros, added as nothing.
-impl TermBack<Backend> for Grown {
-    type Grads = <Backend as LinearGrad<Running>>::Fold;
-    type Gradient = Buffer;
+impl<B> TermBack<B> for Grown
+where
+    B: Elementwise + CopyRows + LinearGrad<Running>,
+    <B as LinearGrad<Running>>::Fold: Sync,
+{
+    type Grads = <B as LinearGrad<Running>>::Fold;
+    type Gradient = B::Buffer;
 
-    fn grads(backend: &Backend, _: &f32) -> Result<Self::Grads> {
+    fn grads(backend: &B, _: &f32) -> Result<Self::Grads> {
         backend.fold(1, 1)
     }
 
@@ -74,14 +84,14 @@ impl TermBack<Backend> for Grown {
     }
 
     fn back(
-        backend: &Backend,
-        batch: &mut <Backend as rheon_core::Backend>::Batch,
+        backend: &B,
+        batch: &mut B::Batch,
         usage: TermUse,
         &c: &f32,
-        rows: TermRows<'_, Backend>,
-        asked: TermGrads<'_, Backend, Self::Grads>,
+        rows: TermRows<'_, B>,
+        asked: TermGrads<'_, B, Self::Grads>,
     ) -> Result<()> {
-        check_base::<Backend, Self>(&rows, asked.dbase.is_some())?;
+        check_base::<B, Self>(&rows, asked.dbase.is_some())?;
         let base = rows
             .base
             .ok_or(Error::Unsupported("a grown term without its base"))?;
@@ -105,15 +115,15 @@ impl TermBack<Backend> for Grown {
     }
 
     /// None: its `c` is a host value, so nothing steps it.
-    fn params(_: &f32) -> Vec<&Buffer> {
+    fn params(_: &f32) -> Vec<&B::Buffer> {
         Vec::new()
     }
 
-    fn gradients(_: &Buffer) -> Vec<&Buffer> {
+    fn gradients(_: &B::Buffer) -> Vec<&B::Buffer> {
         Vec::new()
     }
 
-    fn rebuilt(&c: &f32, params: Vec<Buffer>) -> Result<f32> {
+    fn rebuilt(&c: &f32, params: Vec<B::Buffer>) -> Result<f32> {
         if params.is_empty() {
             Ok(c)
         } else {
@@ -128,11 +138,34 @@ impl TermBack<Backend> for Grown {
         Ok(())
     }
 
-    fn finish(
-        backend: &Backend,
-        batch: &mut <Backend as rheon_core::Backend>::Batch,
-        grads: Self::Grads,
-    ) -> Result<Buffer> {
+    fn finish(backend: &B, batch: &mut B::Batch, grads: Self::Grads) -> Result<B::Buffer> {
         backend.finish(batch, grads)
+    }
+}
+
+/// Of no tensors: its `c` in its record's metadata, by its bits.
+impl<B: Elementwise + CopyRows> TermFile<B> for Grown {
+    const KIND: &'static str = "grown";
+    const FIELDS: &'static [&'static str] = &[];
+
+    fn write(_: &B, &c: &f32) -> Result<Written>
+    where
+        B: ReadBack,
+    {
+        let mut written = Written::default();
+        written.metadata.insert("c", format!("{:08x}", c.to_bits()));
+        Ok(written)
+    }
+
+    fn read(
+        _: &B,
+        _: &BTreeMap<&str, TensorView<'_>>,
+        metadata: &BTreeMap<&str, &str>,
+    ) -> Result<f32> {
+        let c = metadata
+            .get("c")
+            .and_then(|bits| u32::from_str_radix(bits, 16).ok());
+        c.map(f32::from_bits)
+            .ok_or_else(|| Error::InvalidConfig("a grown term without its c".into()))
     }
 }

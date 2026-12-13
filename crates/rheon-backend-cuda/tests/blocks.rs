@@ -3,10 +3,12 @@
 use encodings::{BF16_MAX, model_encodings, other_encodings};
 use rheon_core::{Backend, BlockEncoding, DType, ReadBack, TensorDesc};
 use rheon_layers_base::RoundBlocks;
-use values::{output, pattern, same, upload};
+use rheon_testing::{
+    device::{output, upload},
+    values::{pattern, within_steps as same},
+};
 
 mod encodings;
-mod values;
 
 type Cpu = rheon_backend_cpu::Backend;
 type Cuda = rheon_backend_cuda::Backend;

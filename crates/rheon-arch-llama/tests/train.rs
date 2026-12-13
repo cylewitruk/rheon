@@ -1,8 +1,6 @@
 //! LoRA on the `plain_f32` Llama: its gradients against its authors' code differentiated by `torch` and against numerical ones, one
 //! update against `torch.optim.Adam`'s, and what an update keeps and refuses. `fixtures/generate_train.py` records the reference.
 
-#[path = "../../rheon-backend-cpu/tests/common/mod.rs"]
-mod common;
 #[path = "train/resume.rs"]
 mod resume;
 #[path = "train/stacked.rs"]
@@ -16,7 +14,6 @@ use std::{
     sync::Arc,
 };
 
-use common::{bits, fixture, near};
 use rheon_arch_llama::{Config, Llama, LlamaModel, load};
 use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
@@ -30,8 +27,17 @@ use rheon_decoder::{Decoder, DecoderTerms, NoExperts};
 use rheon_layers_base::{
     AddAt, ExactTerm, LowRank, LowRankRecord, SavesTerms, TermRecords, TokenStats as _, Version,
 };
+use rheon_testing::{
+    fixtures,
+    values::{bits, near},
+};
 use rheon_train::{Adam, CrossEntropy, Example, Folds, Optimizer, Run, SavesState, Trainer};
 use rheon_weights_safetensors::Safetensors;
+
+/// Tensor `name` of fixture `file`, as `f32`s.
+fn fixture(file: &str, name: &str) -> Vec<f32> {
+    fixtures!(file, name)
+}
 
 type Adapted = Decoder<LlamaModel<Dense>, Backend, NoExperts, LowRank>;
 type Queue = <Backend as Device>::Queue;

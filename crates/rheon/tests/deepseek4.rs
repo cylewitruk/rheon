@@ -31,13 +31,10 @@ use rheon::{
     sample::{Chooser, Limit, TokenEngine},
     sched_single::{self, Settings as EngineSettings},
 };
+use rheon_testing::{fixtures::Fixtures, folder::Folder as Made};
 use rheon_tokens::Tokens;
 use serde::Deserialize as _;
 use serde_json::Value;
-
-mod common;
-
-use common::{Folder as Made, fixture};
 
 /// The prompt every run reads: the begin token, then others of the made-up model's 277.
 const PROMPT: [u32; 10] = [0, 17, 5, 230, 41, 9, 100, 3, 77, 12];
@@ -57,8 +54,9 @@ fn made_up() -> Made {
         ("model.safetensors", "model.safetensors"),
         ("tokenizer.json", "tokenizer.json"),
     ];
+    let fixtures = Fixtures::of_crate("rheon-arch-deepseek4");
     for (from, to) in files {
-        fs::copy(fixture("rheon-arch-deepseek4", from), made.0.join(to)).unwrap();
+        fs::copy(fixtures.path(from), made.0.join(to)).unwrap();
     }
     made
 }

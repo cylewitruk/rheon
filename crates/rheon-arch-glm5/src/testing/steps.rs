@@ -1,34 +1,37 @@
-//! A GLM-5 of four small layers with made-up weights, and a fifth that guesses further ahead, and steps of it on either backend.
-
-#![allow(dead_code, reason = "each test uses some of it")]
+//! A GLM-5 of four small layers with made-up weights, dense or 4-bit, and a fifth that guesses further ahead; and steps of it on
+//! any backend.
 
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
+    fs,
     ops::Range,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use rheon_arch_glm5::{
+use crate::{
     AttentionKind, Config, Coverage, FeedForwardKind, Glm5, LayerView, Parts, Preset, State,
     catalog,
 };
 use rheon_core::{
-    Architecture, Backend, CacheRows, Commit, Cut, DType, Error, ExpertCatalog, ExpertKey,
-    ExpertStore, Priority, Result, Sequence, Step, TensorDesc, TensorSource, TensorView,
+    Architecture, Backend, CacheRows, Commit, Completion as _, Cut, DType, Decision, Error,
+    ExpertCatalog, ExpertKey, ExpertStore, Priority, ReadBack, Result, Sequence, Step, TensorDesc,
+    TensorFile, TensorView,
     ir::{Bindings, Block, Bound, PlanCtx, Stage, StateUse, StepPlan, StepShape},
     lower::{Arch, Lower, LowerCx},
 };
 use rheon_experts::{Keep, OnDemand, Reader, SourceReader};
-use rheon_layers_base::{CopyRows, Linear};
+use rheon_layers_base::{BestTokens, CopyRows, DecideTokens, Linear, Picker, load};
 use rheon_layers_moe::{Fused, MoeRouter, OnHost, RunsRouted};
 use rheon_quant_mlx::{Affine, AffineParams};
+use rheon_weights_safetensors::write;
 
-use crate::values::bytes;
+use rheon_testing::values::bytes;
 
 /// Lowers as the model does, and copies what each attention layer of each sequence holds before the step, after the moves that
 /// the step records, in the same batch.
@@ -111,7 +114,9 @@ where
     }
 }
 
+/// How many layers it has, without the one that guesses.
 pub const LAYERS: usize = 4;
+/// How many ids it has.
 pub const VOCAB: usize = 37;
 const HIDDEN: usize = 64;
 const EXPERTS: u16 = 6;
@@ -144,7 +149,9 @@ pub fn drafting(dtype: DType) -> Config {
 /// How a model's matrices are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
+    /// As they are.
     Dense,
+    /// MLX's affine quantization, to 4 bits.
     FourBit,
 }
 
@@ -190,47 +197,41 @@ impl Numbers {
 pub struct Made {
     dtype: DType,
     format: Format,
-    tensors: Arc<Tensors>,
-}
-
-pub struct Tensors(HashMap<String, (TensorDesc, Vec<u8>)>);
-
-impl TensorSource for Tensors {
-    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-        let (desc, bytes) = self.0.get(name)?;
-        TensorView::new(desc.clone(), bytes).ok()
-    }
+    tensors: Arc<TensorFile>,
 }
 
 impl Made {
+    /// The model's weights, its matrices of `dtype` and stored in `format`.
     pub fn new(dtype: DType, format: Format) -> Self {
         let mut made = Writer {
             dtype,
             format,
-            tensors: HashMap::new(),
+            tensors: TensorFile::default(),
         };
         made.all();
         Self {
             dtype,
             format,
-            tensors: Arc::new(Tensors(made.tensors)),
+            tensors: Arc::new(made.tensors),
         }
     }
 
+    /// The catalog of its routed experts, for `config`.
     pub fn catalog(&self, config: &Config) -> Arc<ExpertCatalog<Packed>> {
         assert_eq!(config.dtype, self.dtype);
         Arc::new(catalog(config, &self.format.affine(), &self.tensors).unwrap())
     }
 
     /// Writes every tensor into one checkpoint file in `dir`.
-    pub fn write_to(&self, dir: &std::path::Path) {
-        let views = self.tensors.0.iter().map(|(name, (desc, bytes))| {
+    pub fn write_to(&self, dir: &Path) {
+        let views = self.tensors.tensors.iter().map(|(name, (desc, bytes))| {
             (name.as_str(), TensorView::new(desc.clone(), bytes).unwrap())
         });
-        let file = rheon_weights_safetensors::write(views, &BTreeMap::new()).unwrap();
-        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        let file = write(views, &BTreeMap::new()).unwrap();
+        fs::write(dir.join("model.safetensors"), file).unwrap();
     }
 
+    /// What reads its routed experts, from memory.
     pub fn reader(&self, config: &Config) -> Source {
         SourceReader::new(self.catalog(config), Arc::clone(&self.tensors))
     }
@@ -259,8 +260,11 @@ impl Made {
     }
 }
 
+/// The model's routed experts.
 pub type Packed = <Preset<Affine> as Parts>::Experts;
-pub type Source = SourceReader<Packed, Arc<Tensors>>;
+/// What reads them, from memory.
+pub type Source = SourceReader<Packed, Arc<TensorFile>>;
+/// A store that loads them as they are asked for.
 pub type OnDemandStore<B> = OnDemand<B, Source>;
 
 /// Means to keep experts below a number.
@@ -304,7 +308,7 @@ impl Reader for Failing {
 struct Writer {
     dtype: DType,
     format: Format,
-    tensors: HashMap<String, (TensorDesc, Vec<u8>)>,
+    tensors: TensorFile,
 }
 
 impl Writer {
@@ -315,7 +319,7 @@ impl Writer {
             .map(|_| center + numbers.near(most))
             .collect();
         let tensor = (TensorDesc::new(dtype, shape), bytes(dtype, &values));
-        self.tensors.insert(name.into(), tensor);
+        self.tensors.tensors.insert(name.into(), tensor);
     }
 
     /// What a family keeps in `f32`.
@@ -344,7 +348,7 @@ impl Writer {
             TensorDesc::new(DType::U32, [rows, cols / 8]),
             words.collect(),
         );
-        self.tensors.insert(weight, tensor);
+        self.tensors.tensors.insert(weight, tensor);
         let groups = [rows, cols / GROUP];
         let step = Self::most(cols) / 7.5;
         for (part, middle) in [("scales", step), ("biases", -7.5 * step)] {
@@ -471,24 +475,8 @@ pub const fn shape(tokens: usize) -> StepShape {
     }
 }
 
-/// A backend whose buffers can be read.
-pub trait Readable: Backend {
-    fn read(buffer: &Self::Buffer) -> Vec<u8>;
-}
-
-impl Readable for rheon_backend_cuda::Backend {
-    fn read(buffer: &rheon_backend_cuda::Buffer) -> Vec<u8> {
-        buffer.to_bytes().unwrap()
-    }
-}
-
-impl Readable for rheon_backend_cpu::Backend {
-    fn read(buffer: &rheon_backend_cpu::Buffer) -> Vec<u8> {
-        buffer.to_bytes()
-    }
-}
-
 type Model<B, S, D> = Glm5<B, Preset<Affine>, S, D>;
+/// One of the model's sequences.
 pub type Seq<B> = Sequence<State<B>, B>;
 
 /// A model, and a queue that its steps run on.
@@ -500,9 +488,11 @@ pub struct Engine<B: Linear<Affine> + MoeRouter, S, D> {
 
 /// What a step gives.
 pub struct Ran {
+    /// The head's scores.
     pub logits: Vec<u8>,
     /// Those of the guess after the step, if one is made.
     pub guess: Option<Vec<u8>>,
+    /// What each sequence kept.
     pub commits: Vec<Commit>,
     /// Batches that it committed.
     pub segments: usize,
@@ -518,6 +508,7 @@ impl<B: Linear<Affine> + MoeRouter> Engine<B, OnDemandStore<B>, OnHost> {
 }
 
 impl<B: Linear<Affine> + MoeRouter, S, D> Engine<B, S, D> {
+    /// The model with `store`, its routed experts run as `routed` gives.
     pub fn new(
         backend: Arc<B>,
         config: Config,
@@ -542,11 +533,13 @@ impl<B: Linear<Affine> + MoeRouter, S, D> Engine<B, S, D> {
         }
     }
 
+    /// A sequence that holds nothing yet.
     pub fn start(&self) -> Seq<B> {
         Sequence::new(self.model.state().unwrap())
     }
 
     /// The same, guessing further ahead.
+    #[must_use]
     pub fn with_drafts(mut self, made: &Made) -> Self {
         let format = made.format.affine();
         self.model = self
@@ -559,7 +552,7 @@ impl<B: Linear<Affine> + MoeRouter, S, D> Engine<B, S, D> {
 
 impl<B, S, D> Engine<B, S, D>
 where
-    B: Linear<Affine> + MoeRouter + Readable,
+    B: Linear<Affine> + MoeRouter + ReadBack,
     S: ExpertStore<B>,
     D: RunsRouted<B, Packed, Fused>,
     Model<B, S, D>: Architecture<B, Config = Config, State = State<B>>,
@@ -575,6 +568,7 @@ where
         (cuts, lands.iter().map(|land| land.layer).collect())
     }
 
+    /// The blocks of a step of `shape`, in order.
     pub fn blocks(&self, shape: StepShape) -> Vec<Block> {
         let plan = self.plan(shape);
         plan.stages().iter().map(|s| s.block.clone()).collect()
@@ -606,12 +600,6 @@ where
         };
         let after = sequence.state().successors(tokens, kept, next)?;
         self.step_after(shape, &mut [sequence], &[tokens], &[kept], Some(&after))
-    }
-
-    fn upload(&self, tokens: &[u32]) -> Result<B::Buffer> {
-        let all: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
-        let desc = TensorDesc::new(DType::U32, [tokens.len()]);
-        self.backend.upload(&TensorView::new(desc, &all)?)
     }
 
     /// The same, with the tokens after the rows that the layer that guesses pairs, if there is one.
@@ -650,8 +638,9 @@ where
             held: RefCell::default(),
         };
         let ran = self.step_lowered(shape, sequences, (tokens, accepted, None), &(&copying,))?;
-        let held = copying.held.into_inner().iter().map(B::read).collect();
-        Ok((ran, held))
+        let held = copying.held.into_inner();
+        let held = held.iter().map(|copy| self.backend.read_back(copy));
+        Ok((ran, held.collect::<Result<_>>()?))
     }
 
     /// A step lowered by `lower`.
@@ -666,10 +655,10 @@ where
         let mut values = Bindings::new(&plan);
         values.bind(
             plan.inputs()[0],
-            Bound::Buffer(self.upload(&tokens.concat())?),
+            Bound::Buffer(load::u32s(&*self.backend, &tokens.concat())?),
         )?;
         if let (Some(after), Some((_, input))) = (after, Model::<B, S, D>::draft_input(&plan)) {
-            values.bind(input, Bound::Buffer(self.upload(after)?))?;
+            values.bind(input, Bound::Buffer(load::u32s(&*self.backend, after)?))?;
         }
         let mut step = Step::new(&self.queue);
         for (sequence, tokens) in sequences.iter_mut().zip(tokens) {
@@ -700,7 +689,8 @@ where
         let segments = running.completions().count();
         let commits = running.finish(sequences, accepted)?;
         let heads = plan.stages().iter().filter(|s| s.block == Block::Head);
-        let mut heads = heads.map(|s| values.buffer(s.outputs[0]).map(B::read));
+        let read = |buffer| self.backend.read_back(buffer);
+        let mut heads = heads.map(|s| values.buffer(s.outputs[0]).and_then(read));
         Ok(Ran {
             logits: heads.next().expect("the model's head")?,
             guess: heads.next().transpose()?,
@@ -714,9 +704,9 @@ where
         &self,
         sequence: &mut Seq<B>,
         tokens: &[u32],
-    ) -> Result<(rheon_core::Decision, Vec<u32>)>
+    ) -> Result<(Decision, Vec<u32>)>
     where
-        B: rheon_layers_base::BestTokens + rheon_layers_base::DecideTokens,
+        B: BestTokens + DecideTokens,
     {
         let shape = StepShape::Verify {
             draft: tokens.len() - 1,
@@ -724,13 +714,16 @@ where
         let mut cx = PlanCtx::new(&*self.backend).deciding(true);
         let plan = Model::<B, S, D>::plan(self.model.config(), shape, &mut cx)?;
         let mut values = Bindings::new(&plan);
-        values.bind(plan.inputs()[0], Bound::Buffer(self.upload(tokens)?))?;
+        values.bind(
+            plan.inputs()[0],
+            Bound::Buffer(load::u32s(&*self.backend, tokens)?),
+        )?;
         let waited = sequence.state().waits();
         let mut step = Step::new(&self.queue);
         step.stage_checked(sequence, tokens.len())?;
         let (cuts, lands) = self.model.cuts(&plan);
         let mut landed = lands.iter();
-        let picker = rheon_layers_base::Picker {
+        let picker = Picker {
             backend: &*self.backend,
             dtype: self.model.config().dtype,
             width: self.model.config().vocab,
@@ -752,7 +745,7 @@ where
         )?;
         let running = step.submit(&self.queue)?;
         for done in running.completions() {
-            rheon_core::Completion::wait_host(done)?;
+            done.wait_host()?;
         }
         let record = plan
             .stages()
@@ -767,7 +760,7 @@ where
             .filter(|s| s.block == Block::Best)
             .nth(1)
             .expect("a guess");
-        let ids = B::read(values.buffer(guess.outputs[0])?);
+        let ids = self.backend.read_back(values.buffer(guess.outputs[0])?)?;
         Ok((
             decision,
             ids.as_chunks::<4>()

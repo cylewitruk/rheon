@@ -26,6 +26,7 @@ rheon-layers-attn.workspace = true
 rheon-parallel-expert.workspace = true
 rheon-plan.workspace = true
 rheon-transport-inproc.workspace = true
+rheon-testing.workspace = true
 rheon-weights-safetensors.workspace = true
 
 [lints]

@@ -1,0 +1,17 @@
+[package]
+name = "rheon-testing"
+description = "What rheon's tests share that no family owns: values, buffers of any backend, folders and a backend's contract. Not published."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+half.workspace = true
+rheon-core.workspace = true
+rheon-layers-base.workspace = true
+rheon-weights-safetensors.workspace = true
+
+[lints]
+workspace = true

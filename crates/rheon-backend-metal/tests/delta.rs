@@ -8,12 +8,14 @@ use rheon_layers_base::Linear;
 use rheon_layers_ssm::{
     DeltaState, GatedDelta, GatedDeltaArithmetic, GatedDeltaParams, GatedDeltaWeights, OutputGate,
 };
+use rheon_testing::{
+    device::{run, shaped as upload},
+    values::{around as values, bytes, floats, near_largest as near},
+};
 
-use both::{Read, metal, run, upload, values};
-use rows::{bytes, floats, gpu::near};
+use both::{Read, metal};
 
 mod both;
-mod rows;
 
 const TYPES: [DType; 2] = [DType::F32, DType::BF16];
 

@@ -16,7 +16,7 @@ use common::{
     post, post_raw, prompt_len, serving, streamed, tools, traced, usage, with_tools,
 };
 use futures_util::StreamExt as _;
-use rheon_chat::made::{Made, Scripted, script};
+use rheon_chat::testing::{Made, Scripted, script};
 use rheon_sample::{Chooser, Limit, Pick, Read, TokenEngine};
 use rheon_serve::{Config, router};
 use serde_json::{Value, json};

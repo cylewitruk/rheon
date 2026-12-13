@@ -1,14 +1,12 @@
 //! N-gram ids and keyed gates, against the CPU's.
 
-use rheon_core::{Backend, Completion as _, DType, Queue as _, ReadBack, Result};
+use rheon_core::{Backend, DType, ReadBack, Result};
 use rheon_layers_base::KeptTensor;
 use rheon_layers_embed::{KeyedGate, KeyedParams, NGramHash, NGramIds};
-use values::{floats, near};
-
-mod layers;
-mod values;
-
-use layers::{noise, read, upload, upload_bytes, values as made_up};
+use rheon_testing::{
+    device::{noise, read_bytes as read, run, upload, upload_bytes},
+    values::{floats, near_largest as near, scaled as made_up},
+};
 
 type Cpu = rheon_backend_cpu::Backend;
 /// The device's backend, made only by [`device`].
@@ -89,14 +87,6 @@ fn hash() -> NGramHash {
 fn u32s<B: Backend>(backend: &B, values: &[u32]) -> B::Buffer {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     upload_bytes(backend, &bytes)
-}
-
-/// Runs what `record` records.
-fn run<B: Backend>(backend: &B, record: impl FnOnce(&mut B::Batch) -> Result<()>) -> Result<()> {
-    let queue = backend.new_queue()?;
-    let mut batch = queue.batch();
-    record(&mut batch)?;
-    queue.commit(batch).wait_host()
 }
 
 /// The ids of `tokens` and each part's kept tokens after them, from kept tokens of 3 slots each; the tokens mapped by `map` if given.

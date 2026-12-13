@@ -12,9 +12,7 @@ use rheon_layers_attn::{
     IndexScores, MaskBlocks as _, PickBest, PickParams, ScoreParams, ScoredRows, UNPICKED,
 };
 use rheon_layers_base::{RowBlockMax as _, load};
-use values::bytes;
-
-mod values;
+use rheon_testing::device::shaped as upload;
 
 type Cpu = rheon_backend_cpu::Backend;
 type Device = rheon_backend_cuda::Backend;
@@ -39,13 +37,6 @@ fn run<B: Backend + ReadBack>(
     record(&mut batch, &mut buffer).unwrap();
     queue.commit(batch).wait_host().unwrap();
     backend.read_back(&buffer).unwrap()
-}
-
-fn upload<B: Backend>(backend: &B, dtype: DType, shape: &[usize], values: &[f32]) -> B::Buffer {
-    let bytes = bytes(dtype, values);
-    backend
-        .upload(&TensorView::new(TensorDesc::new(dtype, shape), &bytes).unwrap())
-        .unwrap()
 }
 
 fn floats(bytes: &[u8]) -> Vec<f32> {

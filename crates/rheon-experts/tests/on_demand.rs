@@ -18,7 +18,7 @@ use rheon_backend_cpu::Backend;
 use rheon_core::{
     Activations, Completion as _, DType, Dense, DenseLayout, Error, Expert, ExpertCatalog,
     ExpertKey, ExpertStore as _, Lease, Priority, RecordLayout, Result, Set, TensorDesc,
-    TensorSource, TensorView,
+    TensorFile,
 };
 use rheon_experts::{
     Faded, Fading, Hosted, Keep, MemoryReader, Most, OnDemand, Popular, Popularity, Reader, Recent,
@@ -1022,16 +1022,6 @@ fn readers_may_read_straight_into_a_slot() {
     assert_eq!((&bytes[..6], &bytes[8..]), (&[5; 6][..], &[5; 8][..]));
 }
 
-/// Tensors in memory.
-struct Source(HashMap<String, (TensorDesc, Vec<u8>)>);
-
-impl TensorSource for Source {
-    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-        let (desc, bytes) = self.0.get(name)?;
-        TensorView::new(desc.clone(), bytes).ok()
-    }
-}
-
 /// One matrix of two rows and three columns.
 struct Wide;
 
@@ -1054,7 +1044,10 @@ impl Expert for Wide {
 fn a_tensor_that_changed_since_the_catalog_is_a_failed_read() {
     let source = |shape: [usize; 2]| {
         let desc = TensorDesc::new(DType::U8, shape);
-        Source(HashMap::from([("0.weight".into(), (desc, vec![7; 6]))]))
+        TensorFile {
+            tensors: [("0.weight".into(), (desc, vec![7; 6]))].into(),
+            ..TensorFile::default()
+        }
     };
     let mut catalog = ExpertCatalog::<Set<Wide, Dense, ()>>::default();
     catalog

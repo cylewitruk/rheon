@@ -9,6 +9,8 @@ pub mod chat;
 mod config;
 mod hash;
 mod model;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 pub use config::{Config, FeedKind, LayerKind, NGramSettings};
 pub use hash::hash;

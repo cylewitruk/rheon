@@ -2,15 +2,18 @@
 
 #![cfg(target_os = "macos")]
 
-use both::{Read, metal, run, upload, values};
+use both::{Read, metal};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{Backend as _, CombineOrder, DType, Queue as _, Routing};
 use rheon_layers_moe::{
     Normalize, OfScores, OfScoresParams, PackedRoutes, PartedParams, Softmax, packed_router,
 };
+use rheon_testing::{
+    device::{run, shaped as upload},
+    values::around as values,
+};
 
 mod both;
-mod rows;
 
 /// Experts, and those a row picks.
 const EXPERTS: usize = 256;

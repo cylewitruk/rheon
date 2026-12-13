@@ -14,7 +14,7 @@ use common::{
     traced, with_tools,
 };
 use futures_util::{StreamExt as _, stream};
-use rheon_chat::made::{Made, Scripted, script};
+use rheon_chat::testing::{Made, Scripted, script};
 use rheon_serve::{Config, LABEL, router};
 use serde_json::{Value, json};
 

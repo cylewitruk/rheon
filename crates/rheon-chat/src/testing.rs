@@ -1,7 +1,12 @@
-//! A made-up format and an engine that follows a script, for testing what runs conversations without a model (feature `made`).
+//! A made-up chat format and an engine that follows a script, for testing what runs conversations without a model.
 //!
 //! The format's tokens are every byte, then `<think>`, `</think>`, `<call>`, `</call>` and `<end>` as specials; it encodes a
 //! conversation as its debug text and ends with `<think>` as the generation prefix; a call is `name key=value …`, values JSON.
+
+#![allow(
+    clippy::missing_panics_doc,
+    reason = "a helper panics where its test would"
+)]
 
 use std::{
     env, fs,
@@ -31,10 +36,6 @@ pub const CALL_END: u32 = 259;
 pub const END: u32 = 260;
 
 /// Every byte, and the tags after them as specials.
-///
-/// # Panics
-///
-/// If the temporary ranks file can't be written.
 pub fn tokens() -> Tokens {
     let dir = env::temp_dir().join(format!(
         "rheon-chat-made-{}-{:?}",
@@ -386,10 +387,6 @@ impl TokenEngine for Scripted {
 }
 
 /// The script of `text`, its tags' spellings as their tokens.
-///
-/// # Panics
-///
-/// As [`tokens`].
 pub fn script(text: &str) -> Vec<u32> {
     tokens().encode(text, Specials::Allowed).unwrap()
 }

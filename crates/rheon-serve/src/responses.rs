@@ -1078,7 +1078,7 @@ pub fn respelled(mut error: ApiError) -> ApiError {
 
 #[cfg(test)]
 mod tests {
-    use rheon_chat::made::Made;
+    use rheon_chat::testing::Made;
     use rheon_sample::{Likely, Logprobs, Pick};
 
     use super::*;

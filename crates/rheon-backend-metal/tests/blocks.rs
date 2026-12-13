@@ -7,12 +7,14 @@ use std::assert_matches;
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_core::{BlockEncoding, DType, Error, Minifloat, ScaleRule, TensorDesc};
 use rheon_layers_base::RoundBlocks;
+use rheon_testing::{
+    device::{output, shaped as upload},
+    values::{around as values, same},
+};
 
-use both::{Read, metal, output, upload, values};
-use rows::same;
+use both::{Read, metal};
 
 mod both;
-mod rows;
 
 /// The model's encodings: products' inputs, index queries and keys, compressed entries.
 fn encodings() -> [BlockEncoding; 3] {

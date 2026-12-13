@@ -7,12 +7,14 @@ use rheon_core::{DType, DenseMatrix, TensorDesc, TensorView, WeightArithmetic};
 use rheon_layers_base::{BiasedLinear, Linear};
 use rheon_layers_moe::RouteSteps;
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors};
+use rheon_testing::{
+    device::{output, shaped as upload},
+    values::{around as values, bytes, floats, near_largest as near},
+};
 
-use both::{Read, metal, output, upload, values};
-use rows::{bytes, floats, gpu::near};
+use both::{Read, metal};
 
 mod both;
-mod rows;
 
 const TYPES: [DType; 2] = [DType::F32, DType::BF16];
 

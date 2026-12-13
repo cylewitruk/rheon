@@ -21,7 +21,7 @@ tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "syn
 
 [dev-dependencies]
 async-openai = { version = "0.43.0", default-features = false, features = ["chat-completion", "completions", "model", "responses"] }
-rheon-chat = { workspace = true, features = ["made"] }
+rheon-chat = { workspace = true, features = ["testing"] }
 rheon-core.workspace = true
 tokio = { version = "1.48", features = ["time"] }
 tower = { version = "0.5", features = ["util"] }

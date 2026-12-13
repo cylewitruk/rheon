@@ -12,7 +12,15 @@ By the maintainer, on 2026-12-12:
 - **A crate is something a user chooses or leaves out:** a backend, a model family, a format, a store, a transport, a strategy.
   Contracts that are always used together are modules of one crate.
 - **Features are a convenience of the facade.** Every crate can be depended on directly and composed through the engine's generics.
-  Elsewhere a feature exists only where it keeps a dependency out of a build.
+  Elsewhere a feature exists only where it keeps a dependency out of a build, or a crate's test fixtures out of one (`testing`).
+- **Dependencies point from a model family to the engine, never back,** tests included, so that a family could live in a
+  repository of its own. The engine is every crate but the families and the two that choose among them, the facade and the
+  program. It is meant to build and test with every family crate removed, and each family is run against the engine from the
+  family's side. Today that holds for core, the layers, the composed-model crates, the stores, the formats, the scheduler, the
+  pass, the links, the predictor, the chat runner, the server and the CPU backend. Metal's and CUDA's tests of whole models, and
+  Metal's of DeepSeek-V4.1's candidates, still dev-depend on families, as they did before this plan, until the first follow-up
+  ([After this plan](#after-this-plan)). A family's own things (its made-up model, its fixtures) stay in its crate, behind a
+  `testing` feature where tests elsewhere need them.
 - **One `rheon-layers` crate** holds every built-in layer family, and nothing of a model or a model family.
 - **Every crate has a readme:** what it is, how it is used, its state.
 - **`rheon-backend-cuda` stays,** marked as a placeholder that has never run on a GPU. It is the third backend, there so that the
@@ -97,14 +105,26 @@ with it:
 
 ## 2. Test support shared
 
-- **One tests-only crate,** not published. It holds the made-up model of each family, tensor sources over `rheon_core::TensorFile`,
-  value and temporary-folder helpers, `rheon-chat`'s test doubles (its `made` feature), the backend contract's suite generic over
-  `B: Backend`, and "a device gives the CPU's bytes, or is near it" for each layer family. The recorded-bytes helper is handed the
-  calling crate's fixture folder, which it finds today from its own manifest.
+- **What no family owns, in one tests-only crate,** `rheon-testing`, not published: values and checks, buffers and matrices of
+  any backend, fixture and temporary folders, recorded bytes (handed the calling crate's fixture folder), a host table, a term
+  from outside, and the device backends' contract as a suite generic over `B: Backend`. It depends on no backend, family or chat
+  crate.
+- **A family's or a crate's own fixtures stay with it, behind its `testing` feature:** a public `testing` module compiled for its
+  tests or with the feature. Made-up models with their owners (`rheon-arch-glm5`, `rheon-arch-qwen4`), and `rheon-chat`'s test
+  doubles. What only such a module needs is an optional dependency that the feature enables; users take
+  the feature as a dev-dependency, and the facade forwards none.
 - **Each backend's `tests/`** keeps what is its own (launch shapes, MLX's recorded bytes) and names its constructor for the rest.
   The 13 test modules included from another crate by `#[path]` go, with the dev-dependencies that exist only for them.
-- **The engine's tests leave the first model's crate.** About 1,800 lines of `rheon-arch-glm5/tests/model.rs` and 500 of Qwen4's
-  test the scheduler, the expert-parallel pass, the links and the predictor. They move to those crates, over one made-up model.
+- **The engine's tests stay where they are.** About 1,800 lines of `rheon-arch-glm5/tests/model.rs` and 500 of Qwen4's test the
+  scheduler, the expert-parallel pass, the links and the predictor over those families: they are the engine-and-family matrix,
+  and stay in the families' crates until the first follow-up ([After this plan](#after-this-plan)).
+
+**State.** Built: `rheon-testing`; the `testing` features of `rheon-arch-glm5` (the tiny model, loaded and stepped on a backend
+that `Default` makes, which is the CPU's, and the one of four layers, on any backend handed to it), `rheon-arch-qwen4` (its
+folders) and `rheon-chat` (its doubles); Metal and CUDA on one
+suite of the buffer, queue and completion contract. Left: the CPU in that suite, which needs word sizes as a value and a copy;
+one text for each layer family's device tests against the CPU; DeepSeek-V4.1's made-up model, which two backends and one
+of the facade's tests still include from its crate.
 
 ## 3. Experiments retired
 
@@ -132,8 +152,9 @@ to a step, and the kernels' copies go with it. The prototype checked it in its o
 `Bindings::take_buffer`; `rheon-arch-qwen35`'s dependency on `rheon-states`. Two stay: the free function `routing`, which the
 [composition design](../design/composition.md) names, and `decode`, `decode_with` and `decode_marked` in the facade, which a test of
 DeepSeek-V4.1's real checkpoint has called since this was read. Made private, as no code outside their
-file calls them: `feed_forward_of`, `belongs_to`, `kept_name`, `is_py_space`, `py_repr`. Still waiting: `reads_entries`, for
-DeepSeek-V4.1's work in flight, and `rheon-predict`'s dev-dependencies `rheon-backend-cpu` and `rheon-experts`, for step 2.
+file calls them: `feed_forward_of`, `belongs_to`, `kept_name`, `is_py_space`, `py_repr`. With step 2, `rheon-predict`'s
+unused dev-dependencies `rheon-backend-cpu` and `rheon-experts` went too. Still waiting: `reads_entries`, for DeepSeek-V4.1's work in
+flight.
 
 **Kept on purpose:** `store.soonest`, which its record keeps as a setting, off; the messages for `store.copies` and
 `migrate.palette`; `bench`'s three kinds without a config, which get one; a slot's second implementors, which show the slot is one
@@ -151,13 +172,15 @@ design documents and the skills that name a moved crate or a removed feature cha
 | `rheon-plan` into `rheon-core`, as a module | The first: 247 lines, and it changed with core in 15 changes of 15. The facade re-exports all of core, so its `plan` feature goes. It waits for step 3's row on the prototype in its tests |
 | `rheon-layers-base`, `-embed`, `-attn`, `-ssm`, `-ffn`, `-moe` and `-residual` into `rheon-layers`; the backends' seven layer-family features; the facade's forwarding of them | One change. About 11,000 lines, a module a family, no features, depending on core, `rheon-sample` and `half`: no cycle, and backends implement its traits for their own types, as now. A model's bounds still name the families it needs. In the backends, 61 test targets lose a required feature, `row_align` stops asking for `base`, and Metal's `matrix-products` function and its test stay, without the feature. The format features (`quant-mlx`, `quant-fp`) stay: each keeps a format's crate out of a build |
 | `rheon-transport-inproc` into `rheon-transport`, as a module | 193 lines of links for tests, their types and implementations together; the facade's `inproc` goes or only names the module |
-| Chat formats out of the model crates, into `rheon-chat` | Their three `chat` features go, with the optional `regex` two of them use; each format uses nothing of its model crate. Their tests keep reading fixtures from the model crates' folders |
-| The facade | Features are named sets of crates and nothing else: a backend, a family, a format, the builder. The aliases `ready-glm5` and `ready-qwen4` go. The builder's module is no longer named `ready`, in the program, `bench/` and its own compile-fail examples too. It re-exports every rheon crate it depends on |
+| The facade | Features are named sets of crates and nothing else: a backend, a family, a format, the builder; but `chat`, which also turns on each enabled family's own `chat`, where its format stays. The aliases `ready-glm5` and `ready-qwen4` go. The builder's module is no longer named `ready`, in the program, `bench/` and its own compile-fail examples too. It re-exports every rheon crate it depends on |
 
 **Weighed after these land, not decided here:** `rheon-mixers` with `rheon-decoder` (it has users without the decoder);
 `rheon-arch-qwen35` with `rheon-arch-qwen4` (one family or two); shared parsing of Hugging Face configs; the copy writer and
 verifier out of `rheon-experts-ssd`; one owner for staging and hashing; GPU plumbing that Metal and CUDA both write, into
-`rheon-queue`; `examples/qwen4` into the program.
+`rheon-queue`; `examples/qwen4` into the program; the parts of a chat format that recur across families into `rheon-chat`, named
+for what they do: the `<function=…>` call grammar that Qwen3.5 and Qwen4 each implement (if what they differ in, whitespace,
+repeated keys and the names they take, can be settings that change nothing either accepts), and reading argument text as typed
+values by a tool's schema. A format's type, its template's arguments and Qwen4's encoder stay with the family.
 
 ## 5. A readme for every crate
 
@@ -196,6 +219,10 @@ A first reading; the pull request that closes or cuts down each plan settles it.
 
 Put off, each for a design of its own, written against the tree this plan leaves:
 
+- **A made-up model that belongs to no family,** the first follow-up. The engine's test suites become generic over a model, which
+  each family's crate instantiates, as backends do the contract suite; then the engine's own tests run over the made-up model, and
+  the matrix of engine and family stays in the families, with Metal's and CUDA's tests that run a family's model or its pieces, so
+  that no backend dev-depends on a family.
 - **GLM-5 on the decoder.** The first model is the one family that isn't composed: about 2,200 of its 4,200 lines of source do by
   hand what `rheon-decoder` and `rheon-states` do for the others.
 - **Families and backends, registered once.** Which families a folder may be, and how the program builds each on each backend, are

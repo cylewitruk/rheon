@@ -6,17 +6,16 @@
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_metal::Backend;
 use rheon_core::{
-    Backend as BackendTrait, CacheRows, Completion as _, DType, Queue as _, TensorDesc, TensorView,
+    Backend as BackendTrait, CacheRows, Completion as _, DType, Queue as _, TensorDesc,
 };
 use rheon_layers_attn::{
     ExpandBlocks, PickBest, PickParams, PooledIndex, RectifiedScores, Span, UNPICKED,
 };
 use rheon_layers_base::{CopyRows, load};
 use rheon_mixers::{IndexedRows, pick_places};
-use rows::bytes;
+use rheon_testing::device::shaped as upload;
 
 mod recorded;
-mod rows;
 
 /// Picks as runs of consecutive places, or of [`UNPICKED`], each its first word and length, in bytes.
 fn runs(values: &[u32]) -> Vec<u8> {
@@ -44,18 +43,6 @@ fn values(count: usize, seed: usize) -> Vec<f32> {
     mixed
         .map(|v| (f32::from(u8::try_from(v).unwrap()) - 16.0) / 8.0)
         .collect()
-}
-
-fn upload<B: BackendTrait>(
-    backend: &B,
-    dtype: DType,
-    shape: &[usize],
-    values: &[f32],
-) -> B::Buffer {
-    let bytes = bytes(dtype, values);
-    backend
-        .upload(&TensorView::new(TensorDesc::new(dtype, shape), &bytes).unwrap())
-        .unwrap()
 }
 
 /// A sequence's step: its first place and rows, and how its pooled keys are cut into segments of one buffer, or two.

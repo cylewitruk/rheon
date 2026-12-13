@@ -15,10 +15,11 @@ use rheon_layers_base::{
     Add as _, BestTokens as _, DecideTokens as _, Embedding, Linear, NormParams, RmsNorm as _,
 };
 use rheon_quant_mlx::{Affine, AffineParams, AffineTensors, AffineWeight};
+use rheon_testing::{
+    device::output_over as run,
+    values::{floats, repeated as pattern, rows_desc as desc, rows_view as view, same},
+};
 use rheon_weights_safetensors::Safetensors;
-use rows::{desc, floats, pattern, run, same, view};
-
-mod rows;
 
 type File = Safetensors<&'static [u8]>;
 

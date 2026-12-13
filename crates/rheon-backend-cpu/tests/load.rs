@@ -2,27 +2,16 @@
 
 mod common;
 
-use std::{assert_matches, collections::HashMap, ops::Range, slice};
+use std::{assert_matches, ops::Range, slice};
 
 use common::{read, run};
 use half::bf16;
 use rheon_backend_cpu::Backend;
 use rheon_core::{
-    DType, Dense, Error, HostMatrix as _, QuantFormat, TensorDesc, TensorSource, TensorView,
-    WeightArithmetic,
+    DType, Dense, Error, HostMatrix as _, QuantFormat, TensorDesc, TensorFile, WeightArithmetic,
 };
 use rheon_layers_base::{Linear, Loader};
 use rheon_quant_mlx::{Affine, AffineParams};
-
-/// Tensors in memory.
-struct Source(HashMap<String, (TensorDesc, Vec<u8>)>);
-
-impl TensorSource for Source {
-    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
-        let (desc, bytes) = self.0.get(name)?;
-        TensorView::new(desc.clone(), bytes).ok()
-    }
-}
 
 const ROWS: usize = 4;
 const COLS: usize = 64;
@@ -41,7 +30,7 @@ fn bf16s(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
 }
 
 /// Matrix `w`, `[4, 64]`, in f32 and in 4 bits, each row with a scale and bias of its own.
-fn source() -> Source {
+fn source() -> TensorFile {
     let dense: Vec<f32> = (0..ROWS * COLS)
         .map(|i| f32::from(u16::try_from(i).unwrap()) / 7.0 - 9.0)
         .collect();
@@ -71,14 +60,13 @@ fn source() -> Source {
             bf16s([1.0, -3.0, 0.75, 6.0]),
         ),
     ];
-    Source(
-        tensors
-            .into_iter()
-            .map(|(name, dtype, shape, bytes)| {
-                (name.into(), (TensorDesc::new(dtype, shape), bytes))
-            })
-            .collect(),
-    )
+    let tensors = tensors
+        .into_iter()
+        .map(|(name, dtype, shape, bytes)| (name.into(), (TensorDesc::new(dtype, shape), bytes)));
+    TensorFile {
+        tensors: tensors.collect(),
+        ..TensorFile::default()
+    }
 }
 
 /// The values of a matrix on the device, by its product with the identity: `[cols, rows]`, transposed back.
@@ -156,7 +144,10 @@ fn rows_whose_count_overflows_are_refused() {
     // No bytes, so nothing is allocated before the count is checked.
     let backend = Backend::new();
     let desc = TensorDesc::new(DType::F32, [usize::MAX, 0]);
-    let source = Source([("empty.weight".to_owned(), (desc, Vec::new()))].into());
+    let source = TensorFile {
+        tensors: [("empty.weight".to_owned(), (desc, Vec::new()))].into(),
+        ..TensorFile::default()
+    };
     let loader = Loader {
         backend: &backend,
         format: &Dense,

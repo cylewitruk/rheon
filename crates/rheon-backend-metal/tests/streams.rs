@@ -2,7 +2,7 @@
 
 #![cfg(target_os = "macos")]
 
-use both::{Read, metal, run, upload, values};
+use both::{Read, metal};
 use rheon_backend_cpu::Backend as Cpu;
 use rheon_backend_metal::Backend;
 use rheon_core::{
@@ -10,10 +10,12 @@ use rheon_core::{
     ir::Mix,
 };
 use rheon_layers_residual::{GatedParams, GatedStreams, GatedWeights, Residual, Streams as _};
-use rows::{floats, gpu::near, same};
+use rheon_testing::{
+    device::{run, shaped as upload},
+    values::{around as values, floats, near_largest as near, same},
+};
 
 mod both;
-mod rows;
 
 const TYPES: [DType; 2] = [DType::F32, DType::BF16];
 

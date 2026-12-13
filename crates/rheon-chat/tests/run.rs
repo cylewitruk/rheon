@@ -2,9 +2,9 @@
 
 use std::assert_matches;
 
+use rheon_chat::testing::{CALL, END, Made, Scripted, script};
 use rheon_chat::{
     Choosing, Conversation, Defaults, Event, Finish, Listen, Raw, Reply, Request, Tool, ToolChoice,
-    made::{CALL, END, Made, Scripted, script},
     prepare, prepare_raw, run, run_prepared,
 };
 use rheon_sample::{Limit, Mode, Pick};

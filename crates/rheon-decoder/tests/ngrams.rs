@@ -15,11 +15,8 @@ use rheon_layers_base::{
 use rheon_layers_embed::{GateParams, NGramHash, NGramIds as _, StreamGate as _};
 use rheon_layers_residual::Streams;
 use rheon_states::{Access, Held, Place, Recurrent, State as _};
+use rheon_testing::host::HostRows;
 use rheon_weights_safetensors::Safetensors;
-
-use host::HostRows;
-
-mod host;
 
 const STREAMS: usize = 4;
 const HIDDEN: usize = 8;
