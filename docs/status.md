@@ -132,19 +132,16 @@ is the [full-pool replacement baseline](plans/06-loading-experts.md#choosing-vic
 ## Found in the reduce round
 
 Recorded on 2026-12-13, while [the reduce round](plans/45-reduce.md) and the change of families to depend on the engine were
-built, so that what was seen and left isn't lost. None is scheduled. "Not checked" marks what one reader reported and
-nobody confirmed.
+built, so that what was seen and left isn't lost. None is scheduled. What is a defect or a small repair is an issue; what wants a
+design stays here.
 
 | Area | Found, and left |
 | ---- | ---- |
-| Tests | Four tests assert a count that the guesser's thread increments, straight after a run, and one of them failed once on a loaded CI runner: three in `rheon-arch-glm5`'s `tests/model.rs`, one in `rheon-arch-qwen4`'s. A guesser that isn't measuring can't be waited for, so the repair is in `rheon-predict`, not in the tests alone |
-| CI | Hosted runners' GPUs fail a launch under load, and tests that reach Metal are tried again there. Running them one at a time would remove the load, at longer shards. No build for a target that isn't Unix has been run |
-| Metal | Routing on the device (`MoeRouted`) is behind `quant-mlx`, for dense experts too. The grouped product asks the block-float path twice when the first ask declines |
+| Issues | Tests that read the guesser's count without waiting ([101](https://github.com/cylewitruk/rheon/issues/101)); Metal's routing on the device behind `quant-mlx` ([102](https://github.com/cylewitruk/rheon/issues/102)) and its grouped product's second ask ([103](https://github.com/cylewitruk/rheon/issues/103)); two reports about the builder that nobody confirmed ([104](https://github.com/cylewitruk/rheon/issues/104), [105](https://github.com/cylewitruk/rheon/issues/105)); doc comments in `rheon-layers` that name a model ([106](https://github.com/cylewitruk/rheon/issues/106)); two items with no caller ([107](https://github.com/cylewitruk/rheon/issues/107)); no check of a build for a target that isn't Unix ([108](https://github.com/cylewitruk/rheon/issues/108)) |
+| CI | Hosted runners' GPUs fail a launch under load, and tests that reach Metal are tried again there. Running them one at a time would remove the load, at longer shards |
 | CUDA | No routing on the device (`MoeRouted`, `PackedRoutes`). DeepSeek-V4.1's adapter asks for an arithmetic its attention refuses, so it compiles there and would fail when run. Nothing has run on a device |
-| The builder | Three of a host's settings are Metal's alone (`host.awake`, `host.gpu_times`, `host.escaped_decoded_from`); the CPU's and CUDA's backends ignore them. Not checked: `migrate.palette` is refused only for a family with a `migrate` section, and a serving rank whose folder lacks experts fails at its catalog, not by saying what isn't on its disks |
+| The builder | Three of a host's settings are Metal's alone (`host.awake`, `host.gpu_times`, `host.escaped_decoded_from`); the CPU's and CUDA's backends ignore them |
 | Core | [Rows beyond a route's](plans/45-reduce.md#3-experiments-retired) are refused on one rank by each backend's kernel and not over ranks; the rule's home is one check where a route is bound |
-| Layers | Four doc comments in `rheon-layers` name a model: three in `ssm`, one in `residual` |
-| No caller outside tests | `Timed::new` in the facade, and `Picks::by_expert` |
 | Tests' support | DeepSeek-V4.1's made-up model is still included by path from three other crates' tests, and two helpers in its tests repeat `rheon-testing`'s; the facade's and the program's tests find other crates' fixtures by assuming sibling folders |
 
 ## Waiting for decisions
