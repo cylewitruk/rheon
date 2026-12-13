@@ -7,7 +7,6 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-chat = ["dep:rheon-chat", "dep:rheon-tokens", "dep:serde_json"]
 # Made-up models with their weights and folders, steps of one on any backend and engines of one on the CPU's, for tests of what
 # runs a model.
 testing = [
@@ -15,13 +14,12 @@ testing = [
     "dep:rheon-quant-mlx",
     "dep:rheon-testing",
     "dep:rheon-weights-safetensors",
-    "dep:serde_json",
 ]
 
 [dependencies]
-rheon-tokens = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
-rheon-chat = { workspace = true, optional = true }
+rheon-tokens.workspace = true
+serde_json.workspace = true
+rheon-chat.workspace = true
 rheon-core.workspace = true
 rheon-experts = { workspace = true, optional = true }
 rheon-layers.workspace = true
@@ -48,10 +46,6 @@ rheon-transport-jaccl = { path = "../rheon-transport-jaccl", features = ["fake"]
 rheon-testing.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
-
-[[test]]
-name = "chat"
-required-features = ["chat"]
 
 [lints]
 workspace = true

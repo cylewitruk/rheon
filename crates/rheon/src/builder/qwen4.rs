@@ -419,9 +419,9 @@ macro_rules! qwen4_on {
     };
 }
 
-#[cfg(feature = "cpu")]
+#[cfg(feature = "backend-cpu")]
 qwen4_on!(rheon_backend_cpu::Backend);
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(all(feature = "backend-metal", target_os = "macos"))]
 qwen4_on!(rheon_backend_metal::Backend);
 
 /// [`Qwen4Dense`] on a backend.
@@ -452,9 +452,9 @@ macro_rules! qwen4_dense_on {
     };
 }
 
-#[cfg(feature = "cpu")]
+#[cfg(feature = "backend-cpu")]
 qwen4_dense_on!(rheon_backend_cpu::Backend);
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(all(feature = "backend-metal", target_os = "macos"))]
 qwen4_dense_on!(rheon_backend_metal::Backend);
 
 /// How `prepared`'s matrices are stored, once its experts are cataloged.
@@ -909,7 +909,6 @@ mod tests {
 }
 
 /// Qwen4's text files, with experts or without: its authors' encoder over their tokenizer.
-#[cfg(feature = "chat")]
 mod text_files {
     use std::path::Path;
 

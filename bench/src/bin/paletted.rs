@@ -51,6 +51,7 @@ mod macos {
         Backend as _, Batch as _, Completion as _, DType, ExpertCatalog, ExpertKey,
         ExpertStore as _, Layout as _, PickId, Priority, QuantFormat as _, Queue as _,
         RecordArithmetic, TensorDesc, TensorSource, TensorView, WeightArithmetic,
+        builder::glm5::Experts,
         experts_ssd::contiguous,
         experts_store::{
             Resident, SourceReader,
@@ -63,7 +64,6 @@ mod macos {
         },
         metal::{Backend, Buffer, Queue},
         quant_mlx::{Affine, palette},
-        ready::glm5::Experts,
         safetensors::Checkpoint,
     };
     use rheon_bench::{protocol::Device, stats};

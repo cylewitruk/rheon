@@ -23,7 +23,7 @@ launch's cost) have no record to check against; the [benchmarks](benchmarks/READ
 | Two hosts: a routing rank and a serving rank, experts split by a placement | Built, over Thunderbolt, decoded rows' replies landing where the GPU reads them; more ranks emulated in tests |
 | The model's own guesses (an extra layer), checked in the step | Built, for GLM-5 and Qwen4 |
 | From text to text: prompt, choosing a token, stopping | Built ([plan 29](plans/29-text.md), steps 1 to 7): the authors' encodings and readers for GLM-5.3-Flash, Qwen3.5 and Qwen4, greedy or sampled choosing with penalties and tool-choice limits, and a conversation runner; GLM-5.3-Flash and Qwen4 run conversations on their real checkpoints (through a program that `rheon run --conversation` has since replaced). Steps 1 to 8: sampled and penalized picks chosen on the device on Metal, the host's picks (CUDA's kernel not run on a GPU yet) |
-| Composed models, memory budgets, a typestate builder | In part: composed decoders, and the builder (`rheon::Engine::builder()`, [plan 40](plans/40-text-runner.md)). Missing: memory budgets |
+| Composed models, memory budgets, a typestate builder | In part: composed decoders, and the builder (`rheon::Engine::builder()`, [plan 40](plans/40-text-runner.md)), always built on Unix as `rheon::builder` and tested over a made-up family of its own. Missing: memory budgets |
 
 ## Latest numbers
 
@@ -39,7 +39,7 @@ Greedy decoding on two Apple silicon hosts (64 and 48 GB) linked by Thunderbolt.
 On the 48 GB host alone, every expert from its disks, the same prompt, 128 tokens, its own guesser of tokens off: 271 to 295 ms a token
 guessing experts, against 315 to 321 without; the same tokens ([plan 6](plans/06-loading-experts.md#measured-guesses-on-one-host)).
 
-**Qwen4-35B-A3B** through `rheon::ready::qwen4`: a 33-token prompt, 512 tokens, timed over the last 128, three runs an arm.
+**Qwen4-35B-A3B** through `rheon::builder::qwen4`: a 33-token prompt, 512 tokens, timed over the last 128, three runs an arm.
 
 | Setup | Decode | With its layer that guesses |
 | ---- | ---- | ---- |

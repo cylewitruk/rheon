@@ -1582,6 +1582,7 @@ name = "qwen4"
 version = "0.1.0"
 dependencies = [
  "rheon",
+ "rheon-arch-qwen4",
  "serde_json",
 ]
 
@@ -1734,11 +1735,13 @@ version = "0.1.0"
 dependencies = [
  "half",
  "objc2-metal",
+ "rheon",
  "rheon-arch-deepseek4",
  "rheon-arch-glm5",
  "rheon-arch-llama",
  "rheon-arch-qwen4",
  "rheon-backend-cpu",
+ "rheon-backend-cuda",
  "rheon-backend-metal",
  "rheon-chat",
  "rheon-core",

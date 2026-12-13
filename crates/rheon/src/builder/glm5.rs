@@ -297,9 +297,9 @@ macro_rules! glm5_on {
     };
 }
 
-#[cfg(feature = "cpu")]
+#[cfg(feature = "backend-cpu")]
 glm5_on!(rheon_backend_cpu::Backend);
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(all(feature = "backend-metal", target_os = "macos"))]
 glm5_on!(rheon_backend_metal::Backend);
 
 /// The catalog of every expert `folder` holds, as it reads them alone.
@@ -438,7 +438,6 @@ mod tests {
 }
 
 /// GLM-5's text files: its checkpoint's template and `tokenizer.json`.
-#[cfg(feature = "chat")]
 mod text_files {
     use std::path::Path;
 

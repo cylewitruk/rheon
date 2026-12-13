@@ -5,7 +5,6 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "chat")]
 pub mod chat;
 mod config;
 mod limits;

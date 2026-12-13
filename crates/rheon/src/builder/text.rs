@@ -17,7 +17,7 @@ use rheon_core::{Error, Result};
 use rheon_sample::TokenEngine;
 use rheon_tokens::Tokens;
 
-use super::{builder::TextFiles, family::Family};
+use super::{TextFiles, family::Family};
 
 /// A family whose text files have a tokenizer.
 #[diagnostic::on_unimplemented(

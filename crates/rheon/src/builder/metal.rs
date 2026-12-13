@@ -1,13 +1,13 @@
 //! What is Metal's: the backend prepared as the host's settings say (GPU times, the hold that keeps it awake, the memory it keeps), and
-//! with `ready-metal`, the link between hosts over Thunderbolt RDMA.
+//! with `transport-apple-rdma`, the link between hosts over Thunderbolt RDMA.
 
 use std::sync::Arc;
 
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::Result;
 
-use super::{builder::Prepare, sections::HostSettings};
-#[cfg(feature = "ready-metal")]
+use super::{Prepare, sections::HostSettings};
+#[cfg(feature = "transport-apple-rdma")]
 pub use link::{Link, connect};
 
 impl Prepare for Backend {
@@ -26,7 +26,7 @@ impl Prepare for Backend {
 }
 
 /// The link between hosts over Thunderbolt RDMA.
-#[cfg(feature = "ready-metal")]
+#[cfg(feature = "transport-apple-rdma")]
 mod link {
     use std::{
         sync::{
@@ -42,10 +42,7 @@ mod link {
     use rheon_transport_jaccl::{Counts, RdmaLink, Slots, Zero};
     use serde_json::{Value, json};
 
-    use crate::ready::{
-        builder::{Requesting, ServingLink},
-        sections::LinkSettings,
-    };
+    use crate::builder::{Requesting, ServingLink, sections::LinkSettings};
 
     /// A link to the other host, its small channel without copies.
     pub type Link = rheon_transport_jaccl::Link<RdmaLink, Zero<Backend, RdmaLink>>;
@@ -110,7 +107,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::ready::parts::reads;
+    use crate::builder::parts::reads;
 
     /// Expert 1 of two is paletted: products read it with any weights, decoded where they don't read it in place. Both need activations
     /// of their scales' type, which Metal reads.

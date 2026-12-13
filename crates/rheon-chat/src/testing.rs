@@ -1,7 +1,8 @@
 //! A made-up chat format and an engine that follows a script, for testing what runs conversations without a model.
 //!
 //! The format's tokens are every byte, then `<think>`, `</think>`, `<call>`, `</call>` and `<end>` as specials; it encodes a
-//! conversation as its debug text and ends with `<think>` as the generation prefix; a call is `name key=value …`, values JSON.
+//! conversation as its debug text and ends with `<think>` as the generation prefix; a call is `name key=value …`, values JSON. A
+//! folder holds them as a file of ranks ([`RANKS`]).
 
 #![allow(
     clippy::missing_panics_doc,
@@ -10,6 +11,7 @@
 
 use std::{
     env, fs,
+    path::Path,
     sync::{atomic::Ordering, mpsc},
 };
 
@@ -35,6 +37,26 @@ pub const CALL_END: u32 = 259;
 /// `<end>`.
 pub const END: u32 = 260;
 
+/// The file a folder holds the made-up tokens in.
+pub const RANKS: &str = "ranks.model";
+
+/// Writes the made-up tokens' file into `dir`: every byte's rank.
+pub fn write_tokens(dir: &Path) {
+    let lines: Vec<String> = (0..=255_u8)
+        .map(|b| format!("{} {b}", STANDARD.encode([b])))
+        .collect();
+    fs::write(dir.join(RANKS), lines.join("\n")).unwrap();
+}
+
+/// The made-up tokens of the file in `dir`: every byte, and the tags after them as specials.
+pub fn tokens_in(dir: &Path) -> Result<Tokens> {
+    let specials = ["<think>", "</think>", "<call>", "</call>", "<end>"]
+        .iter()
+        .zip(256..)
+        .map(|(s, id)| ((*s).to_owned(), id));
+    Tokens::from_ranks(dir.join(RANKS), r"[^\s]+|\s+", specials).map_err(crate::Error::Tokens)
+}
+
 /// Every byte, and the tags after them as specials.
 pub fn tokens() -> Tokens {
     let dir = env::temp_dir().join(format!(
@@ -43,16 +65,8 @@ pub fn tokens() -> Tokens {
         std::thread::current().id()
     ));
     fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("ranks.model");
-    let lines: Vec<String> = (0..=255_u8)
-        .map(|b| format!("{} {b}", STANDARD.encode([b])))
-        .collect();
-    fs::write(&path, lines.join("\n")).unwrap();
-    let specials = ["<think>", "</think>", "<call>", "</call>", "<end>"]
-        .iter()
-        .zip(256..)
-        .map(|(s, id)| ((*s).to_owned(), id));
-    let tokens = Tokens::from_ranks(&path, r"[^\s]+|\s+", specials).unwrap();
+    write_tokens(&dir);
+    let tokens = tokens_in(&dir).unwrap();
     fs::remove_dir_all(&dir).unwrap();
     tokens
 }
@@ -101,12 +115,24 @@ pub const TAGS: Tags = Tags {
 impl Made {
     /// The format, ending replies with `<end>`.
     pub fn new() -> Self {
-        let tokens = tokens();
+        Self::of(tokens(), vec![END])
+    }
+
+    /// The format of the text files in `dir`: its tokens' file, ending replies where the folder's settings say, or with `<end>` if
+    /// they name no ends.
+    pub fn from_folder(dir: &Path) -> Result<Self> {
+        let ends = Defaults::from_folder(dir)?.ends;
+        let ends = if ends.is_empty() { vec![END] } else { ends };
+        Ok(Self::of(tokens_in(dir)?, ends))
+    }
+
+    /// The format over `tokens`, ending replies with `ends`.
+    fn of(tokens: Tokens, ends: Vec<u32>) -> Self {
         Self {
             whitespace: Headers::whitespace_ids(&tokens),
             tokens,
             defaults: Defaults {
-                ends: vec![END],
+                ends,
                 ..Defaults::default()
             },
         }
@@ -155,7 +181,7 @@ impl Format for Made {
     ) -> Result<Option<HeaderLimits>> {
         header_limits(
             &TAGS,
-            &[END],
+            &self.defaults.ends,
             &self.whitespace,
             &encoded.ids,
             (choice, tools, parallel),
