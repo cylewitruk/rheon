@@ -129,7 +129,29 @@ is the [full-pool replacement baseline](plans/06-loading-experts.md#choosing-vic
 | Numerics and kernels | [Long contexts on real checkpoints](plans/00-numbers-and-speed.md#real-checkpoints-over-long-contexts) and [CUDA device tests and profiling](plans/25-cuda.md#device-evidence) |
 | Serving | [Concurrent conversations](plans/31-agent-benchmarks.md#concurrent-conversations) through the existing queue before changing scheduling |
 
+## Found in the reduce round
+
+Recorded on 2026-12-13, while [the reduce round](plans/45-reduce.md) and the change of families to depend on the engine were
+built, so that what was seen and left isn't lost. None is scheduled. "Not checked" marks what one reader reported and
+nobody confirmed.
+
+| Area | Found, and left |
+| ---- | ---- |
+| Tests | Four tests assert a count that the guesser's thread increments, straight after a run, and one of them failed once on a loaded CI runner: three in `rheon-arch-glm5`'s `tests/model.rs`, one in `rheon-arch-qwen4`'s. A guesser that isn't measuring can't be waited for, so the repair is in `rheon-predict`, not in the tests alone |
+| CI | Hosted runners' GPUs fail a launch under load, and tests that reach Metal are tried again there. Running them one at a time would remove the load, at longer shards. No build for a target that isn't Unix has been run |
+| Metal | Routing on the device (`MoeRouted`) is behind `quant-mlx`, for dense experts too. The grouped product asks the block-float path twice when the first ask declines |
+| CUDA | No routing on the device (`MoeRouted`, `PackedRoutes`). DeepSeek-V4.1's adapter asks for an arithmetic its attention refuses, so it compiles there and would fail when run. Nothing has run on a device |
+| The builder | Three of a host's settings are Metal's alone (`host.awake`, `host.gpu_times`, `host.escaped_decoded_from`); the CPU's and CUDA's backends ignore them. Not checked: `migrate.palette` is refused only for a family with a `migrate` section, and a serving rank whose folder lacks experts fails at its catalog, not by saying what isn't on its disks |
+| Core | [Rows beyond a route's](plans/45-reduce.md#3-experiments-retired) are refused on one rank by each backend's kernel and not over ranks; the rule's home is one check where a route is bound |
+| Layers | Four doc comments in `rheon-layers` name a model: three in `ssm`, one in `residual` |
+| No caller outside tests | `Timed::new` in the facade, and `Picks::by_expert` |
+| Tests' support | DeepSeek-V4.1's made-up model is still included by path from three other crates' tests, and two helpers in its tests repeat `rheon-testing`'s; the facade's and the program's tests find other crates' fixtures by assuming sibling folders |
+
 ## Waiting for decisions
 
 What the main speed number is, how much quality loss is acceptable, and which tasks test it ([plan 1](plans/01-baseline.md#for-the-maintainer-to-decide)).
 Whole-model claims beyond those above wait on them.
+
+Two rows above that the reduce round left as they are, because their sources disagree: backward passes read "Step 4 started" while
+[plan 35](plans/35-backward.md) marks its pieces built one by one, and [plan 41](plans/41-kv-cache.md) sits under "In progress"
+while the roadmap lists it as planned.
