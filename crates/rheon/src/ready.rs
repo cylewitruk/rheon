@@ -292,7 +292,7 @@ impl<A: Answers, F: FnOnce(&Placement) -> Result<G>, G> Answers for Guessing<A, 
     }
 }
 
-/// What a run of [`decode`] did.
+/// What a [`Timed`] engine did.
 #[derive(Clone, Debug)]
 pub struct Decoded {
     /// Prompt tokens reused from before.
@@ -321,70 +321,6 @@ pub struct Decoded {
 
 /// Rounds that warm up before a run is timed.
 const WARM: usize = 8;
-
-/// Reads `tokens` and decodes `new` more, greedily, or until the reply ends, timing each call.
-pub fn decode<B, A, P, Q>(
-    engine: &mut Engine<B, A, P, Q, (), impl ChoosingOn<B>>,
-    tokens: &[u32],
-    new: usize,
-) -> Result<Decoded>
-where
-    B: Backend + BestTokens + ReadBack,
-    A: Drive<B>,
-    <A::State as SequenceState>::Checkpoint: Clone,
-    P: Pass<B>,
-    for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
-    Q: Queue<B>,
-{
-    decode_with(engine, tokens, new, &Chooser::greedy())
-}
-
-/// As [`decode`], choosing with `chooser`.
-pub fn decode_with<B, A, P, Q>(
-    engine: &mut Engine<B, A, P, Q, (), impl ChoosingOn<B>>,
-    tokens: &[u32],
-    new: usize,
-    chooser: &Chooser,
-) -> Result<Decoded>
-where
-    B: Backend + BestTokens + ReadBack,
-    A: Drive<B>,
-    <A::State as SequenceState>::Checkpoint: Clone,
-    P: Pass<B>,
-    for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
-    Q: Queue<B>,
-{
-    decode_marked(engine, tokens, new, chooser, || {})
-}
-
-/// The same, calling `decoding` once the prompt is read: to mark where decoding starts.
-pub fn decode_marked<B, A, P, Q>(
-    engine: &mut Engine<B, A, P, Q, (), impl ChoosingOn<B>>,
-    tokens: &[u32],
-    new: usize,
-    chooser: &Chooser,
-    decoding: impl FnOnce(),
-) -> Result<Decoded>
-where
-    B: Backend + BestTokens + ReadBack,
-    A: Drive<B>,
-    <A::State as SequenceState>::Checkpoint: Clone,
-    P: Pass<B>,
-    for<'a> P::Lower<'a, A::Experts>: Lower<B, A::State> + Takes<A::Experts>,
-    Q: Queue<B>,
-{
-    let mut timed = Timed::marked(engine, decoding);
-    timed.read(tokens, chooser, &Limit::None)?;
-    let mut ids = Vec::new();
-    for _ in 0..new {
-        let pick = timed.decode(chooser, &Limit::None)?.token;
-        ids.push(pick);
-        if timed.ends().contains(&pick) {
-            break;
-        }
-    }
-    Ok(timed.decoded(ids))
-}
 
 /// An engine whose decoding can be timed: what it holds, and the guess it checks next.
 pub trait Timing: TokenEngine {

@@ -205,7 +205,7 @@ fn py_printable(c: char) -> bool {
 }
 
 /// Whether Python's `str.isspace` holds for `c`: Unicode's white space, and the separators U+001C to U+001F.
-pub fn is_py_space(c: char) -> bool {
+fn is_py_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
@@ -234,7 +234,7 @@ pub fn py_str(value: &Value) -> String {
 }
 
 /// Python's `repr(value)` of JSON-like data.
-pub fn py_repr(value: &Value) -> String {
+fn py_repr(value: &Value) -> String {
     let mut out = String::new();
     write_repr(&mut out, value);
     out

@@ -26,7 +26,7 @@ pub struct KeysCx<'a, B: Backend> {
     pub spans: &'a [Span],
     /// Places that a row is turned past its own ([`AttentionParams::shift`](crate::AttentionParams::shift)).
     pub shift: usize,
-    /// Where a forward keeps what its terms keep for their backward, by [`kept_name`](Self::kept_name), where it wants it.
+    /// Where a forward keeps what its terms keep for their backward, each under `keys.` and its slot's name, where it wants it.
     pub keep: Option<&'a RefCell<Keep<B>>>,
     /// What the forward kept, for a backward.
     pub kept: Option<&'a Keep<B>>,
@@ -54,7 +54,7 @@ impl<B: Backend> KeysCx<'_, B> {
     }
 
     /// The name in its part of the keys' slot `name`, as [`Keep`] names it.
-    pub fn kept_name(name: &str) -> String {
+    fn kept_name(name: &str) -> String {
         format!("keys.{name}")
     }
 

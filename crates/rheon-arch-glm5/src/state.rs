@@ -438,7 +438,7 @@ impl<B: Backend> State<B> {
     }
 
     /// Whether this is the state of the model that `config`, its own copy of the settings, belongs to.
-    pub fn belongs_to(&self, config: &Arc<Config>) -> bool {
+    fn belongs_to(&self, config: &Arc<Config>) -> bool {
         Arc::ptr_eq(&self.config, config)
     }
 

@@ -1867,7 +1867,6 @@ dependencies = [
  "rheon-layers-ssm",
  "rheon-mixers",
  "rheon-quant-mlx",
- "rheon-states",
  "rheon-tokens",
  "rheon-weights-safetensors",
  "serde",
