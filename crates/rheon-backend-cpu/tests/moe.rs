@@ -10,13 +10,14 @@ use rheon_backend_cpu::{Backend, Buffer};
 use rheon_core::{
     Backend as _, Batch as _, BufferWriter as _, CombineOrder, Completion as _, DType, Dense,
     DenseLayout, Error, ExpertKey, ExpertStore, Lease, PickId, Picks, Priority, Queue as _,
-    RecordArithmetic, RecordLayout, Result, RouteRow, Routing, Signal as _, Slot, TensorDesc,
+    RecordArithmetic, RecordLayout, Result, RouteRow, Routing, Set, Signal as _, Slot, TensorDesc,
 };
 use rheon_experts::{MemoryReader, OnDemand};
-use rheon_layers_ffn::{SwigluArithmetic, SwigluParams};
+use rheon_layers_ffn::{PickWeight, SwigluArithmetic, SwigluParams, SwigluRounding};
 use rheon_layers_moe::{
-    ExactMoe, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouter as _, Normalize,
-    PickRows, RouterParams, RouterWeights, Sum, Swiglu, pick_order, request, swiglu_shapes,
+    ByParts, ExactMoe, ExpertRows, MoeBlock, MoeCombine as _, MoeExperts, MoeRouter as _,
+    Normalize, PickRows, RouterParams, RouterWeights, RunsExperts, Sum, Swiglu, pick_order,
+    request, swiglu_shapes,
 };
 
 const PARAMS: SwigluParams = SwigluParams {
@@ -214,6 +215,22 @@ fn an_expert_is_leased_once_for_all_its_rows() {
         [(3, vec![pick(0, 1), pick(1, 0)]), (5, vec![pick(0, 0)]),]
     );
     assert_eq!(pick_order(&experts), [pick(0, 1), pick(1, 0), pick(0, 0)]);
+}
+
+/// Picks without weights, one expert picked twice in a row: outputs follow the experts, as the picks sorted by expert do.
+#[test]
+fn unweighted_picks_are_served_in_the_order_of_their_experts() {
+    let weights = vec![0.5, 0.25, 1.0, 0.0, 1.0, 2.0];
+    let store = stored(4, [5, 2].map(|expert| (key(expert), weights.clone())));
+    let picks = Picks {
+        rows: 1,
+        picks: vec![(pick(0, 0), 5), (pick(0, 1), 2), (pick(0, 2), 5)],
+        weights: Vec::new(),
+    };
+    let served = pick_order(&experts(&store, &picks));
+    assert_eq!(served, [pick(0, 1), pick(0, 0), pick(0, 2)]);
+    let by_expert: Vec<PickId> = picks.by_expert().into_values().flatten().collect();
+    assert_eq!(served, by_expert);
 }
 
 #[test]
@@ -828,5 +845,41 @@ fn experts_reject_sizes_that_do_not_fit() {
         (PARAMS, &X[..], 4),
     ] {
         assert_matches!(run(params, x, out), Err(Error::Shape(_)), "{params:?}");
+    }
+}
+
+/// Steps round each to `T` and have no weight of a pick: they run the experts the kernels run, but none whose activation rounds
+/// once or weighs its pick.
+#[test]
+fn steps_refuse_experts_that_round_once_or_weigh_their_picks() {
+    type Stepped = Set<Swiglu, Dense, ByParts>;
+    let backend = Backend::new();
+    let mut batch = backend.new_queue().unwrap().batch();
+    let store = store();
+    let picks = Picks::all(&route());
+    let mut run = |rounding, weight| {
+        let arithmetic = SwigluArithmetic { rounding, weight };
+        <ByParts as RunsExperts<Backend, Stepped>>::experts(
+            &backend,
+            &mut batch,
+            &SwigluParams {
+                arithmetic,
+                ..PARAMS
+            },
+            &dense_layout(&PARAMS),
+            &RecordArithmetic::default(),
+            &Buffer::from_f32s(&X),
+            experts(&store, &picks),
+            &mut Buffer::from_f32s(&[0.0; 6]),
+        )
+    };
+    run(SwigluRounding::Twice, PickWeight::Output).unwrap();
+    for (rounding, weight) in [
+        (SwigluRounding::Once, PickWeight::Output),
+        (SwigluRounding::Twice, PickWeight::Activation),
+        (SwigluRounding::Once, PickWeight::Activation),
+    ] {
+        let case = format!("{rounding:?}, {weight:?}");
+        assert_matches!(run(rounding, weight), Err(Error::Unsupported(_)), "{case}");
     }
 }

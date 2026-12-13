@@ -216,6 +216,29 @@ fn a_mix_cannot_stand_in_for_an_activation() {
 }
 
 #[test]
+fn a_route_and_the_rows_it_routes_cannot_change_places() {
+    let (mut plan, _) = backbone();
+    let moe = Block::Moe {
+        layer: 0,
+        arithmetic: RecordArithmetic::default(),
+        shared: false,
+    };
+    let at = index(&plan, &moe);
+    plan.stages_mut()[at].inputs.reverse();
+    assert_matches!(plan.validate(), Err(Error::InvalidConfig(_)));
+}
+
+#[test]
+fn a_value_cannot_be_read_before_it_is_written() {
+    let (mut plan, row) = backbone();
+    // The head reads the merged row before the merge writes it.
+    let head = plan.stages_mut().pop().unwrap();
+    assert_eq!((&head.block, &head.inputs[..]), (&Block::Head, &[row][..]));
+    plan.stages_mut().insert(0, head);
+    assert_matches!(plan.validate(), Err(Error::InvalidConfig(_)));
+}
+
+#[test]
 fn a_mix_is_bound_as_itself() {
     let mut plan = StepPlan::<Backend>::new(StepShape::Decode { sequences: 1 });
     let mix = plan.input(ValueKind::Mix);
