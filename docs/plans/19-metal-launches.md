@@ -6,7 +6,7 @@ The first run of the [benchmark](17-benchmarks.md) showed that a call for expert
 
 ## What was measured
 
-One layer's experts for one token: 8 of 288 experts, hidden 4096, inner 2048, 4 bits, `bf16`, all of them loaded. Apple M4 Pro, nothing else running, display off. 10 paired blocks; of each, samples 160 to 319, as clocks settle until then. MLX 0.32.4, called from Python. All answers were within the limit.
+One layer's experts for one token: 8 of 288 experts, hidden 4096, inner 2048, 4 bits, `bf16`, all of them loaded. An Apple M4 Pro (48 GB), nothing else running, display off. 10 paired blocks; of each, samples 160 to 319, as clocks settle until then. MLX 0.32.4, called from Python. All answers were within the limit.
 
 | µs, median of all samples | Back to back | After a pause of 4.5 ms |
 | ---- | ---- | ---- |

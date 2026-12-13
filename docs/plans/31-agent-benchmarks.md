@@ -120,7 +120,8 @@ server's telemetry, its traces when recorded, the harness's trajectories, the of
   always-on per-token timing, then estimates host-hours, image storage, simulator and judge cost and the repetitions needed, before a
   subset is expanded. Token values stay in the opt-in traces only.
 
-Results go into [status](../status.md) with their kind, workload, hardware by class and revisions.
+Results go into [`docs/benchmarks/serving/`](../benchmarks/serving/README.md) with their kind, workload, hardware and revisions;
+[status](../status.md) links them.
 
 ## Tests
 

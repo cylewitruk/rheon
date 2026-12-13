@@ -160,22 +160,22 @@ Tested on the CPU and on Metal against the host's decision on the same picks, to
 
 **Measured on two hosts**, the trial with `--gpu-decides`, against the GPU picking and the host deciding at the cut, each twice in
 turn, all with the same text: 133.4 and 136.9 ms a token, against 127.1 and 126.4. The host's cut at the head is gone, but the
-lead's waits for its own experts grow by 6 to 10 ms a token, in bursts, with the same experts read; the helper's answers don't.
-The reads themselves took longer, and the Max swapped more in one run: the cause may be the disk and memory, not the decision.
-Without timing every stage: 148.0 and 123.9 against 127.1 and 126.3. The second is the fastest yet, and the first waited 83 ms a
-token for its own experts. So the GPU picking is steady, at 126 to 127, and the GPU deciding isn't, at 124 to 148: the same experts
-were read, but reading them took longer in the slow run: 1,015 against 761 ms a token, added up over the 12 threads that read at
-once (so about 85 against 63 ms each).
+routing rank's waits for its own experts grow by 6 to 10 ms a token, in bursts, with the same experts read; the serving rank's
+answers don't. The reads themselves took longer, and the M4 Max (64 GB) swapped more in one run: the cause may be the disk and
+memory, not the decision. Without timing every stage: 148.0 and 123.9 against 127.1 and 126.3. The second is the fastest yet, and
+the first waited 83 ms a token for its own experts. So the GPU picking is steady, at 126 to 127, and the GPU deciding isn't, at 124
+to 148: the same experts were read, but reading them took longer in the slow run: 1,015 against 761 ms a token, added up over the
+12 threads that read at once (so about 85 against 63 ms each).
 
-**When the lead asks.** The trial then noted when the lead asks for its own experts, against when it knew them and when they were
+**When the routing rank asks.** The trial then noted when the routing rank asks for its own experts, against when it knew them and when they were
 loaded. Four more runs without timing each stage, in both orders, with the same text: the GPU picking 126.1 and 125.7 ms a token, the GPU
-deciding 128.7 and 127.0. In both, the lead asks 0.6 ms a token after it knows its experts, and waits 60 to 62 ms a token after it
+deciding 128.7 and 127.0. In both, the routing rank asks 0.6 ms a token after it knows its experts, and waits 60 to 62 ms a token after it
 asks. So the request isn't later without the cut: the difference comes after it, in reserving, queueing, reading, or seeing that
 the load is done. It stays an option, off by default.
 
 ### Slow parts of the first version
 
-The first version is built to be right. Each of these parts costs time, and has a faster way. Costs are for GLM-5.3-Flash (rows of 4,096, a vocabulary of 154,880) on the Max, largest first. Each is measured, then fixed in that order.
+The first version is built to be right. Each of these parts costs time, and has a faster way. Costs are for GLM-5.3-Flash (rows of 4,096, a vocabulary of 154,880) on an Apple M4 Max (64 GB), largest first. Each is measured, then fixed in that order.
 
 | Part | Costs | Faster way |
 | ---- | ---- | ---- |
@@ -194,7 +194,7 @@ Fixed before: the head scored every row of a prompt, though only the last is rea
 
 ### Measured: the first version
 
-On both hosts (the lead with 40 GiB of experts, the helper with 33), greedy, 128 tokens after the prompt, the same text with guessing as without. The lead was short of memory: 11% free, and its swap grew by 1.4 GB, so all of these are slower than they could be.
+On both hosts (the routing rank with 40 GiB of experts, the serving rank with 33), greedy, 128 tokens after the prompt, the same text with guessing as without. The routing rank was short of memory: 11% free, and its swap grew by 1.4 GB, so all of these are slower than they could be.
 
 | Prompt | Without guessing | With guessing | Guesses right |
 | ---- | ---- | ---- | ---- |
@@ -209,7 +209,7 @@ Next, in this order: count reads and waits per token, and try the faster-forgett
 
 ### Measured: what a round spends
 
-The same recorded guesses replayed on both hosts, so every run has the same rounds and rows; each pair in both orders. Milliseconds a token after the first 8 rounds, after the 283-token prompt (the lead with 40 GiB of experts):
+The same recorded guesses replayed on both hosts, so every run has the same rounds and rows; each pair in both orders. Milliseconds a token after the first 8 rounds, after the 283-token prompt (the routing rank with 40 GiB of experts):
 
 | Run | ms a token | Experts read a token |
 | ---- | ---- | ---- |
@@ -224,7 +224,7 @@ The same recorded guesses replayed on both hosts, so every run has the same roun
 - Guessing experts from both rows of a check saves about 10.5 ms a token: the second row picks almost as many experts of its own as the first (9,528 against 9,510, and 3,644 both).
 - The faster-forgetting rule saves about 3 ms a token with guessing.
 
-Together, guessing with experts guessed from both rows and the faster-forgetting rule: 128.2 and 128.3 ms a token, against 144.2 without guessing (11% fewer). Receive slots sized for each direction, and fewer copies between the hosts, changed nothing measurable: the hosts' messages cost about 0.1 ms each, in latency, not bytes. The helper's loads of experts cost about 37 ms a token, and its products 15: that is where the time is.
+Together, guessing with experts guessed from both rows and the faster-forgetting rule: 128.2 and 128.3 ms a token, against 144.2 without guessing (11% fewer). Receive slots sized for each direction, and fewer copies between the hosts, changed nothing measurable: the hosts' messages cost about 0.1 ms each, in latency, not bytes. The serving rank's loads of experts cost about 37 ms a token, and its products 15: that is where the time is.
 
 After the 3,467-token prompt, with 36 GiB: 158 ms a token with guessing, 151 without the extra layer, against 166 without guessing. The whole prompt in one chunk took 39.6 s, against 49.1 s in chunks of 2,048 and 77.1 s in chunks of 512.
 
@@ -256,7 +256,7 @@ Today, each checked row runs its own launches in attention, about 15. Later they
 
 The [budget](02-plain-engine.md#memory) counts what is alive at once: the state before, the new one and the repaired one; projected inputs; final rows and scores; the extra layer and its cache; expert results and messages. If it doesn't fit, `k` is smaller.
 
-Only the lead decides what is kept. Helpers compute every row they are asked for, right or wrong.
+Only the routing rank decides what is kept. Serving ranks compute every row they are asked for, right or wrong.
 
 ## Does it pay?
 
@@ -290,7 +290,7 @@ Repair, as above, isn't built: keeping every row's state replaces it.
 - *Same as one by one:* text, scores, states and caches. Guesses right up to each place; generated guessers; widths 2 to 17; each place in a block of the index.
 - *The table of cases,* with a checkpoint, a cancel and a tool's output right after it. Limits of 0, 1 and 2, with scores and with a held token. Broken scores after the stop.
 - *Undoing:* each number of kept rows; fewer than the convolution's window; a failure in each layer, then the next token from the state before. A wrong guess that would have finished a block of the index.
-- *The extra layer's pairs:* a prompt, a tool's output and a fork with a waiting row; the correction after a wrong guess; an end token held unread; a helper that fails before anything is published. A waiting row that completes a block of the index in the next chunk. Finishing with another count than the step decided. A failure in the extra layer after the head.
+- *The extra layer's pairs:* a prompt, a tool's output and a fork with a waiting row; the correction after a wrong guess; an end token held unread; a serving rank that fails before anything is published. A waiting row that completes a block of the index in the next chunk. Finishing with another count than the step decided. A failure in the extra layer after the head.
 - *Copying:* against a slow, obvious search; after going back and forking.
 - *The model's own:* its fixture; a successor in the next chunk; a saved point continued in two ways; right guesses' passing entries are gone.
 - *Two hosts:* a wrong guess that used the other host's expert; a failure there, then a round that works.

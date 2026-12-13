@@ -110,7 +110,7 @@ the smallest composition that runs the same API. Qwen3.5 has a chat format but n
 | Family | Fits | Where it differs |
 | ---- | ---- | ---- |
 | Qwen4 | Routed experts, a layer that guesses, n-gram tables read from disk, an encoder ported from its authors | Two adapters, routed and dense; its tables are a section of its settings; its experts may come from a folder of their own (`--experts`) |
-| GLM-5 | An architecture of its own, not a `Decoder`; sigmoid routers; a template format | The lead may take expert descriptions from its peer before its catalog; nothing asked is about the model's insides |
+| GLM-5 | An architecture of its own, not a `Decoder`; sigmoid routers; a template format | The routing rank may take expert descriptions from its peer before its catalog; nothing asked is about the model's insides |
 | Llama | Dense: no experts, no guesser, no layer that guesses | `LoadDense` only; the hosts step doesn't exist for it |
 | DeepSeek-V4.1 | FP8 and FP4 weights; an encoder its authors publish | Its weights' format is the model's business; its `Format` is a port |
 | A base model without a chat template | | Chat fails naming the raw path below, which needs only the tokenizer |
@@ -139,7 +139,7 @@ layers stay; load the model and check that the engine's end ids (the settings' i
 are the format's, as sets; make the engine through `Engine::new`; tell the peers the placement. A failure at any step names it. Once
 a link is up, a failure lets the peers go: before they are told the placement, as `ready::give_up` does; after, as a routing rank's
 `finish` does. Tests: ends from `generation_config.json` that override the model's pass; a `--text` folder with other ends fails; a
-lead failing its end-id check with a helper connected in one process, and the helper returning.
+routing rank failing its end-id check with a serving rank connected in one process, and the serving rank returning.
 
 - **Missing steps.** `build` is defined on every state, bounded by `Given<Backend>` and `Given<Model>` on the state's markers; a
   marker for a step not taken doesn't implement it, and the trait's `#[diagnostic::on_unimplemented]` names the step to call. Steps
@@ -202,8 +202,8 @@ the settings as read, and unread paths; the chooser as resolved (seed included);
 times and the time a token after the first eight rounds; rounds, guesses checked and right; and the rank's counters (reads by source,
 room, marks, landings, table reads, guessed experts, exchanges). It joins what the examples print now with `rheon_chat`'s report.
 
-**Roles.** `alone` is the default. A helper reads no prompt and no text files, writes no reply, reports its own counters and exits
-when the routing rank stops, or fails if the link does. A dense family refuses `lead` and `helper`, naming why.
+**Roles.** `alone` is the default. A serving rank reads no prompt and no text files, writes no reply, reports its own counters and
+exits when the routing rank stops, or fails if the link does. A dense family refuses `lead` and `helper`, naming why.
 
 **Family.** Each built-in family is asked whether the folder's `config.json` carries its tags (outer and inner `model_type`), and
 the one that does parses it with its arch crate's parser, whose errors are kept. `--family` picks one instead, and its parser still
@@ -241,15 +241,15 @@ Measurements name their prompts as text, in the repository: `bench/prompts/<set>
 | | What | Shows |
 | ---- | ---- | ---- |
 | 1 | Freeze | Before anything moves (plan 37's frozen outputs where they cover the same engines): the ids and logits of every ready-made test and of the made-up folders below, alone and on emulated ranks of uneven budgets; the reference prompts as `.tok` per family, and their text where it is recovered, or a record that it isn't |
-| 2 | Families and the builder | Qwen4 (routed and dense) and GLM-5 through the builder: every frozen output equal, ids and logits. Settings: an existing host file, a typo, a wrong type, a retired key, unequal budgets. Agreement: a real disagreement, a quantization or inferred-type mismatch failing before descriptions are taken, a lead holding part of its experts. On the CPU: a made-up Llama folder and a made-up Qwen4 folder through the builder equal to their engines made by hand; two Qwen4 ranks in one process (`rheon-transport-inproc`) equal to one, and the helper's stop and failure there. Compile-fail tests for each missing step, `routing` on a dense adapter and `build` after `serving` |
+| 2 | Families and the builder | Qwen4 (routed and dense) and GLM-5 through the builder: every frozen output equal, ids and logits. Settings: an existing host file, a typo, a wrong type, a retired key, unequal budgets. Agreement: a real disagreement, a quantization or inferred-type mismatch failing before descriptions are taken, a routing rank holding part of its experts. On the CPU: a made-up Llama folder and a made-up Qwen4 folder through the builder equal to their engines made by hand; two Qwen4 ranks in one process (`rheon-transport-inproc`) equal to one, and the serving rank's stop and failure there. Compile-fail tests for each missing step, `routing` on a dense adapter and `build` after `serving` |
 | 3 | Text | On small offline fixtures (a tokenizer and template written for the test, and the arch crates' existing format fixtures): a text prompt's ids equal ids derived from the authors' code, not only the format's own `encode`; the reader's content, reasoning and calls; the raw path with the template removed; the ids path with no text files; a folder without a template refused for chat, naming the raw path |
 | 4 | `rheon` | On the CPU, in CI (the existing jobs, and one Linux run of the program on a made-up dense folder): every input and output option, `.tok` both ways, the end id in `--output-tokens`, calls with and without `--calls`; detection: flat and nested tags, a foreign tag on otherwise valid dimensions, a known tag with invalid settings, none, two, a family not built in, `--family`. `serve`'s library tests unchanged and a smoke test of the command; `migrate` then `verify` for each routed family, Qwen4 with `--experts`. On Metal, below |
 | 5 | Prompt sets | The `reference` and `mixed` sets in, read for private details; the GLM-5 comparison; the skill and its scripts on `rheon` |
 | 6 | The examples go | Nothing runs them; [crates](../design/crates.md), [composition](../design/composition.md#builder) (the builder, and the engine's six slots with the choosing one), [status](../status.md) and the [roadmap](../roadmap.md) say what replaced them |
 
-**On Metal (step 4):** Qwen4 `bf16` alone and on two hosts (a helper in its own process over jaccl), and GLM-5 on two hosts, each at
-its tuning: each family's reference `.tok` through `rheon --greedy` against the example it replaces, the same length and warm-up on
-both arms (GLM-5's example has no warm-up, so neither arm warms), the same ids; then timed as the [measuring
+**On Metal (step 4):** Qwen4 `bf16` alone and on two hosts (a serving rank in its own process over jaccl), and GLM-5 on two hosts,
+each at its tuning: each family's reference `.tok` through `rheon --greedy` against the example it replaces, the same length and
+warm-up on both arms (GLM-5's example has no warm-up, so neither arm warms), the same ids; then timed as the [measuring
 skill](../../.agents/skills/bench-protocol/SKILL.md) says, alternating, four pairs each, decode (ms a token after the first eight
 rounds) and the long prompt. The program adds nothing if each difference's 95% interval lies within ±1%; otherwise the result is
 reported as it is, inconclusive or not.
@@ -330,12 +330,12 @@ host), every conversation's ids through the builder are those its authors' code 
   family's commands are implemented for each backend by one of two macros, routed or dense, as the facade's adapters are.
 - **Running a ready engine.** `rheon::ready::builder::Ready` gives the program a built rank of either kind: its engine and text
   together, its counters for the report, and its link's once it has finished. `rheon::ready::Timed` times any path's reads and
-  decodes as `decode_marked` did, which now runs through it. The ids path's loop is `rheon_chat::generate`, which `complete` uses.
+  decodes. The ids path's loop is `rheon_chat::generate`, which `complete` uses.
 - **Before the engine.** A run reads its input and opens its outputs before it builds the engine, so that what fails there
   fails before a rank links. Outputs are opened first, and a regular file is emptied only once they are seen to be apart from
   each other and from the files of the folders the engine reads (the model's, its experts', its text files', the store's
   sources); the files the engine writes itself (the store's recording, and the GPU times a Metal backend writes), made if they
-  don't exist yet (and removed again if the check fails), are held apart from those too, on `run`, a helper and `serve`, whose
+  don't exist yet (and removed again if the check fails), are held apart from those too, on `run`, a serving rank and `serve`, whose
   traces are then made new. Their writers open them again by path: as the mapped files themselves, the paths are taken not to
   change while the program runs. Every path refuses a prompt its context can't hold.
 - **Serving** reads the format once, for the server; the engine thread maps the tensors, builds the engine and checks its ends
@@ -344,7 +344,7 @@ host), every conversation's ids through the builder are those its authors' code 
 - **Options.** Each command refuses another's options. `--thinking off` turns thinking off and any other level is the format's
   reasoning effort, over the conversation file's; template arguments the file gives still reach the template as given. GLM-5's
   format now refuses thinking off and an effort other than `low`, `high` or `max`, where its template would think at `max`.
-  The report's chooser is its fields, and each turn's ids and each call's round are in it. A helper writes its
+  The report's chooser is its fields, and each turn's ids and each call's round are in it. A serving rank writes its
   counters to `--report`, else standard error. Off macOS, the program runs `run` of a dense family alone on the CPU; the library
   runs every family on the CPU, for tests.
 - **On Metal,** the roles on two hosts and the timed comparisons [below](#step-4-measured-on-metal). The examples stay until step 6.

@@ -9,8 +9,8 @@ truth; read the relevant ones before changing the design or the code.
 - **Hardware is data.** Hosts, memory budgets, storage devices and links come from a runtime `Topology`. Never
   hard-code the number of hosts, their roles, memory or pool sizes, ownership ratios or device names.
 - **Use role-neutral terms.** Say "the routing rank", "the owning peer", "the serving rank", not machine names or
-  fixed rank numbers. When citing a measurement, describe the hardware by public class (for example "an Apple
-  silicon host"), never by a private machine's identity.
+  fixed rank numbers. Where hardware bears on a number (a timing, a rate, a budget), name its chip and memory ("an Apple M4
+  Pro (48 GB)"); where it only tells platforms apart, say "Apple silicon". Never a machine's name, hostname, path or owner.
 - **Models are crates.** No model is assumed. Architecture-specific rules (such as an MoE combine order) belong to
   that architecture's crate and its arithmetic contract. Op families live in `layers-*` crates, kernels in backends;
   a backend never names a model.
@@ -86,10 +86,18 @@ capabilities are worth building (from measured effects), outputs to replay, and 
   Without the device, check the test itself by running it once with the CPU backend in the device's place. A test has
   passed only where it ran; say where.
 - Design changes go into `docs/design/`, or a plan in `docs/plans/`, first and are reviewed until clean before implementation.
-- A plan takes the next free number on `main`. If another branch's plan lands with that number first, renumber yours, and
-  the links to it, before it lands.
 - A change that finishes, starts, drops or measures something updates [`docs/status.md`](docs/status.md), and its plan, with it.
+  What it measures is a record in [`docs/benchmarks/<subject>/`](docs/benchmarks/README.md), which both link.
 - Commits: single-line conventional commits; pull requests are squash-merged. No AI attribution lines.
+
+### A plan's life
+
+- **Open** while something designed in it isn't built.
+- **Closed** by the change that moves its contracts into `docs/design/` and its measurements into
+  [`docs/benchmarks/`](docs/benchmarks/README.md), and says where what was still open went. Links to it move in the same change.
+- **Numbered once.** A new plan takes the number after the highest ever used, closed plans included, so a number in history means
+  one plan. If another branch's plan lands with that number first, renumber yours, and the links to it, before it lands.
+- **Not cited from code.** Code and its comments don't name plans or their steps.
 
 ## Skills
 

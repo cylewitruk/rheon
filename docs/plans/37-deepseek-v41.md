@@ -355,10 +355,10 @@ in blocks; within a stated bound elsewhere). Each piece lands as Metal's impleme
 Step 7 runs the whole model on Metal on the CPU's terms, with its invariances, and CUDA.
 
 - **Measuring:** a kind in `bench/` per piece: its inputs generated, its outputs checked by an independent checker (`f64` or exact
-  bytes), the arms paired by `rheon-bench`'s driver, on an Apple silicon host with nothing else on it; results and the host class
-  recorded in the plan and `docs/status.md`. Decode is one row and four independent rows; prompts are 64 rows and 512. Caches are
-  timed contiguous and grown (segments), with scattered picks. Each piece records its launches, its copies and its peak live scratch
-  as a callable component; a whole layer's peak is step 8's.
+  bytes), the arms paired by `rheon-bench`'s driver, on an Apple silicon host with nothing else on it; results and the host's chip
+  and memory recorded in `docs/benchmarks/deepseek4/`, linked from the plan and `docs/status.md`. Decode is one row and four
+  independent rows; prompts are 64 rows and 512. Caches are timed contiguous and grown (segments), with scattered picks. Each piece
+  records its launches, its copies and its peak live scratch as a callable component; a whole layer's peak is step 8's.
 - **Choosing:** for the paired elapsed time of form B over form A, an upper end of the 95% interval at most 0.95 chooses B, a lower
   end at least `1/0.95` chooses A, an interval wholly between chooses the simpler. An interval across either bound is run again with
   24 blocks; if it still is, it is reported inconclusive and the simpler form kept. A crossover by rows (one form for decode, another

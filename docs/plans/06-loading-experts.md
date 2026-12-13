@@ -39,14 +39,14 @@ A *guess* (`Priority::Prefetch`) is read when nothing else is. One that is neede
 
 **Guesses, measured** on two hosts with the first target's checkpoint (32 and 33 GiB of slots, 64 tokens after a prompt of 283, one run each, the same answer every time). A guess is the next layer's own router, on what this layer's router saw.
 
-| Guessed, for the next layer and the one after | Per token | Reads on the lead per token |
+| Guessed, for the next layer and the one after | Per token | Reads on the routing rank per token |
 | ---- | ---- | ---- |
 | Nothing | 177 ms | 38 |
 | 8 experts | 170 ms | 56 |
 | 8, then 6 | 164 ms | 62 |
 | 12 | 179 ms | 76 |
 
-Of the experts that were guessed for the next layer, about 69% were right, among 8. But such a guess comes only about 1.5 ms before it's needed, and a read takes 2.5 ms. With 38 GiB on the lead, no guesses gave 163 to 167 ms, and 8 then 6 gave 152 to 153. The disks are busy for about 75 ms of a token, so better rules of what to keep may save more than better guesses.
+Of the experts that were guessed for the next layer, about 69% were right, among 8. But such a guess comes only about 1.5 ms before it's needed, and a read takes 2.5 ms. With 38 GiB on the routing rank, no guesses gave 163 to 167 ms, and 8 then 6 gave 152 to 153. The disks are busy for about 75 ms of a token, so better rules of what to keep may save more than better guesses.
 
 For prompts, the whole share of the next layer is read while this one runs: a prompt of 283 tokens took 13.9 s instead of 17.3.
 
@@ -64,30 +64,30 @@ one, so a needed expert no longer waits behind a whole guessed tensor. The queue
 starts. Whole parts stay the default: the best size depends on the disk. Measured on two hosts with GLM-5.3-Flash, the GPU picking,
 128 tokens after a prompt of 283, the same text in every run, in turn and reversed:
 
-| Pieces | ms a token | The lead's waits for its own experts, a token |
+| Pieces | ms a token | The routing rank's waits for its own experts, a token |
 | ---- | ---- | ---- |
 | Whole tensors | 127.2, 125.3 | 60.8, 60.2 ms |
 | 2 MB | 121.3, 122.8 | 58.0, 59.5 |
 | 1 MB | 113.4, 117.2, 116.7, 113.3 | 54.6 to 56.6 |
 | **512 KB** | **113.8, 111.5** | **54.3, 55.0** |
 | 256 KB | 136.5, 133.6 | 72.7, 72.4 |
-| 1 MB on the helper only | 128.6, 120.0 | 70.2, 60.6 |
+| 1 MB on the serving rank only | 128.6, 120.0 | 70.2, 60.6 |
 
 **Reading from disk** (`rheon-experts-ssd`). `Disks` finds each expert's tensors once, from the shards' headers alone
 (`rheon_weights_safetensors::Places`), and checks them against the catalog; an expert with only some of them is refused. It reads
 into slots, past the system's cache on macOS, in whatever pieces the store asks for, each as whole blocks on Apple silicon ([plan
 32](32-aligned-reads.md)). It can read from copies on other disks, plain mirrors of the files or contiguous copies: each read goes to
-the copy, of those holding the expert, with the fewest reads under way, the first on a tie. On the
-helper's host, the internal disk alone read 8.4 GB/s, and with a copy on an external one 11.8 GB/s (7.2 and 4.6), with 12 threads.
-On two hosts, with pieces of 512 KB, the helper reading from one disk against two, in turn and reversed, the same text in every run:
-115.5 and 116.0 ms a token on one, 109.6 and 111.8 on two. The lead waited 49.6 to 49.8 ms a token for the helper's answers instead of
-58.5 to 59.0; it read 84 GB from the internal disk and 50 from the external one.
+the copy, of those holding the expert, with the fewest reads under way, the first on a tie. On the serving rank's host, the internal
+disk alone read 8.4 GB/s, and with a copy on an external one 11.8 GB/s (7.2 and 4.6), with 12 threads. On two hosts, with pieces of
+512 KB, the serving rank reading from one disk against two, in turn and reversed, the same text in every run: 115.5 and 116.0 ms a
+token on one, 109.6 and 111.8 on two. The routing rank waited 49.6 to 49.8 ms a token for the serving rank's answers instead of 58.5
+to 59.0; it read 84 GB from the internal disk and 50 from the external one.
 
 **Open: the reader in whole runs.** Against the trial's own reader before it, on one disk, `Disks` was slower in all eight pairs of
-runs over three sessions, by 0.7 to 6.7 ms a token (about 2 in the middle), with both hosts freshly restarted and the helper's file
-cache flushed before each run. Alone, the two read at the same speed: 12 threads in pieces of 512 KB, 6.2 to 6.3 GB/s and about
-900 us a read each. The runs did the same work: the same experts owned, requests answered and experts read. No cause is known. Runs
-later that day were also 4 to 6 ms slower than earlier ones with either reader.
+runs over three sessions, by 0.7 to 6.7 ms a token (about 2 in the middle), with both hosts freshly restarted and the serving
+rank's file cache flushed before each run. Alone, the two read at the same speed: 12 threads in pieces of 512 KB, 6.2 to 6.3 GB/s
+and about 900 us a read each. The runs did the same work: the same experts owned, requests answered and experts read. No cause is
+known. Runs later that day were also 4 to 6 ms slower than earlier ones with either reader.
 
 Not built: room that guesses may not take.
 
@@ -213,7 +213,7 @@ and demand counts in the expert policy.
 
 ### Guesses on one host, for any router
 
-Today only the rank that routes on two hosts, and its helper, guess experts. One host that streams its experts misses the most
+Today only the rank that routes on two hosts, and its serving rank, guess experts. One host that streams its experts misses the most
 reads, but guesses nothing. Its guesser can also rank only by GLM-5's rule. This adds both: guesses on one host, and a guesser
 that ranks experts by each model's own rule.
 
@@ -232,9 +232,9 @@ that ranks experts by each model's own rule.
   Splitting lands every layer's route. So a host whose experts stay (Qwen4's `load.stay`) has no guesser, and keeps the landings
   it would have without one. One host and two then have the same engine type, the same settings section
   (`guesses`) and the same reports (`guessed`, `accuracy`, and the store's marks of what each layer had loaded).
-- **Settings.** The settings' types move to where both engines read them. GLM-5's one host reads `guesses` as the lead does; the
-  two hosts' tuning doesn't change. Guessing stays on by default on one host only if it measures faster there; else one host gets
-  its own default, off. Qwen4 gets the same section, off in its tuning until measured.
+- **Settings.** The settings' types move to where both engines read them. GLM-5's one host reads `guesses` as the routing rank
+  does; the two hosts' tuning doesn't change. Guessing stays on by default on one host only if it measures faster there; else one
+  host gets its own default, off. Qwen4 gets the same section, off in its tuning until measured.
 - **The same tokens.** Guesses change only what is loaded and when. Tests: a `Gate` ranks as its `Score` and `Pick` do on the same
   logits, ties made by rounding to the logits' type included. On a made-up model of each family, each layer's `Gate` on that
   layer's own rows picks what the model's route picks, where the scores are clear. An engine of one rank that guesses gives the
@@ -249,7 +249,8 @@ that ranks experts by each model's own rule.
   without guesses, earlier), and Qwen4's `bf16` experts streamed (about 26 tokens a second). For Qwen4, also how often a later
   layer's router, on an earlier layer's rows, names its experts. The disk may be busy already, so guesses could compete with what
   is needed; the store lets what is needed go first.
-- **Not in this step:** guesses on two hosts for Qwen4. It follows from this one: its lead and helper take a guesser as GLM-5's do.
+- **Not in this step:** guesses on two hosts for Qwen4. It follows from this one: its routing rank and serving rank take a guesser
+  as GLM-5's do.
 
 **Built** as designed. `Gate<S, P>` in `rheon-predict`; `routers` in `rheon-arch-qwen4` (the host's half of `rheon-arch-qwen35`'s
 `router`, `router_values`); `GuessSettings`, `guesser` and the one-rank placement where both ready-made engines read them; both
@@ -292,8 +293,8 @@ asked for, those already loaded, and those guessed but not loaded yet (`Marks::l
 vary by 1 to 2% from run to run. Times come from runs that alternate with the reference's, and the text is the same in all of
 them.
 
-- **The lead misses 13% of what it asks for, the helper 12%.** Most layers miss 8 to 14%. The first layer with experts misses 22
-  to 27%, and the extra layer 34 to 35%: nothing guesses ahead of either.
+- **The routing rank misses 13% of what it asks for, the serving rank 12%.** Most layers miss 8 to 14%. The first layer with
+  experts misses 22 to 27%, and the extra layer 34 to 35%: nothing guesses ahead of either.
 - **Early layers barely repeat their picks.** Of the experts a decoded token picks, the next token picks again:
 
   | Layer | Picked again by the next token |
@@ -305,12 +306,12 @@ them.
 
   The same token, read again later, picks the same experts no more often than chance at any of these layers. Early layers aren't
   routed by the token alone.
-- **Most misses had no guess held when sampled:** 76% of the lead's and 87% of the helper's. A check has two rows, each picking 8
-  experts. Guesses of 8 for the next layer, shared by the rows in turns, cover each row's best 4 when the rows' rankings don't
-  overlap.
+- **Most misses had no guess held when sampled:** 76% of the routing rank's and 87% of the serving rank's. A check has two rows,
+  each picking 8 experts. Guesses of 8 for the next layer, shared by the rows in turns, cover each row's best 4 when the rows'
+  rankings don't overlap.
 - **What helped: each row gets the counts (`rows = "each"`), over four layers (`ahead = [8, 6, 4, 2]`).** Now the default.
 
-  | Guesses | ms a token | Lead's misses (late) | Helper's misses |
+  | Guesses | ms a token | Routing rank's misses (late) | Serving rank's misses |
   | ---- | ---- | ---- | ---- |
   | In turns, [8, 6] (the reference) | 109.4, 109.5 (111.1 to 111.8 earlier) | 3,024 to 3,036 (24%) | 2,344 to 2,352 |
   | Each row, [8, 6] | 108.2, 109.5 | 3,206 (51%) | 2,112 |
@@ -328,10 +329,10 @@ them.
   | ---- | ---- | ---- |
   | The extra layer's experts guessed with its router from layers 43 and 44 | Its misses 35 → 32% | Neutral. Removed |
   | The cache counting layers 3 and 45 twice | Layer 3's halved; all misses the same | Neutral. Removed |
-  | 15% or 30% of the lead's experts run by the helper, from its second disk (`placement.helper_share`) | The lead's 2,930 → 1,373; the helper's 2,033 → 3,791 and 5,697 | 109.5 and 129.2 ms. Kept as a setting, at 0 |
+  | 15% or 30% of the routing rank's experts run by the serving rank, from its second disk (`placement.helper_share`) | The routing rank's 2,930 → 1,373; the serving rank's 2,033 → 3,791 and 5,697 | 109.5 and 129.2 ms. Kept as a setting, at 0 |
   | The next step's first layers guessed from the last layer's rows | None | Not measured: the guesses were let go of at once. Removed |
-  | Guesses read soonest needed first, not oldest first (`store.soonest`) | The lead's 2,845 to 2,887 → 3,043 to 3,092: far guesses wait too long | 106.5 to 108.3 → 106.1 to 107.7 ms. Kept as a setting, off |
-  | 8, 16 or 24 threads that read, or pieces of 1 MB, with the new guesses (12 and 512 KB are the default) | 24 threads: the lead's 2,814 to 2,870 → 2,655 | 113.0, 109.4, 117.5, 109.1 against 106.4 to 107.8 ms |
+  | Guesses read soonest needed first, not oldest first (`store.soonest`) | The routing rank's 2,845 to 2,887 → 3,043 to 3,092: far guesses wait too long | 106.5 to 108.3 → 106.1 to 107.7 ms. Kept as a setting, off |
+  | 8, 16 or 24 threads that read, or pieces of 1 MB, with the new guesses (12 and 512 KB are the default) | 24 threads: the routing rank's 2,814 to 2,870 → 2,655 | 113.0, 109.4, 117.5, 109.1 against 106.4 to 107.8 ms |
   | At most 10 or 12 of 16 threads reading guesses, the others free for what is needed (`store.guess_readers`) | About the same | 105.4 to 107.7 against 104.8 to 107.6 ms for 12 threads without the cap, three runs each. Kept as a setting, off |
 
   The store is full: misses move between layers, but their number stays the same, and a miss costs about the same in any layer.
@@ -348,24 +349,24 @@ rotated order. The text is the same in every run, with the model's own guesses o
 | Each row's own guesses (rows in turns, the same counts) | 109.3, 109.7 | +4 |
 | The model's own guesses of the next token | 118.2, 118.0 | +12 |
 | Reads in pieces | 110.3, 112.3 | +6 |
-| The helper's second disk | 114.5, 113.4 | +8 |
+| The serving rank's second disk | 114.5, 113.4 | +8 |
 | A GPU that is kept awake | 151.8, 150.6 | +45 |
 | All of these | 177.0, 183.2 | +74 |
 
-Without a GPU kept awake, fewer experts miss (8.6 to 8.7% of the lead's against 11.8 to 12.2%): a slower GPU leaves the disks more
-time.
+Without a GPU kept awake, fewer experts miss (8.6 to 8.7% of the routing rank's against 11.8 to 12.2%): a slower GPU leaves the
+disks more time.
 
 After a prompt of 3,467 tokens, all on against all off: 120.4 against 206.3 ms a token, and the prompt 61.8 against 86.4 s (one run
 each). After another prompt of 284 tokens, whose reply ends after 39 tokens: 99.8 and 111.4 against 192.2 and 196.0 ms a token. After
-the prompt of 283 tokens, with less room for experts, all on: 107.1 ms a token with 40 and 33 GiB on the lead and the helper, 129.1 with 32 and 26,
+the prompt of 283 tokens, with less room for experts, all on: 107.1 ms a token with 40 and 33 GiB on the routing rank and the serving rank, 129.1 with 32 and 26,
 159.1 with 24 and 20.
 
 #### Measured: how often a later layer's router names its experts
 
-With `guesses.measure`, the lead scores, for each layer of decoded steps (one or two rows), each row's 8 best experts by that layer's
-router, applied to the rows of a layer 1 to 4 layers earlier, against the 8 that the same row of that layer then picks. Of all 288
-experts, whoever runs them; the extra layer has no router here and isn't scored. One run each, on two hosts; the measuring itself
-slows guesses, so these runs' times don't count.
+With `guesses.measure`, the routing rank scores, for each layer of decoded steps (one or two rows), each row's 8 best experts by that
+layer's router, applied to the rows of a layer 1 to 4 layers earlier, against the 8 that the same row of that layer then picks. Of
+all 288 experts, whoever runs them; the extra layer has no router here and isn't scored. One run each, on two hosts; the measuring
+itself slows guesses, so these runs' times don't count.
 
 | Layers ahead | After 283 tokens | After 1,973 tokens |
 | ---- | ---- | ---- |

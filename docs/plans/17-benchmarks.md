@@ -236,7 +236,7 @@ Neither is in a build that doesn't ask for it.
 
 ## First results
 
-As the case has it, on an Apple M4 Pro, display off, 10 paired blocks. All answers were within the limit.
+As the case has it, on an Apple M4 Pro (48 GB), display off, 10 paired blocks. All answers were within the limit.
 
 | Time ÷ MLX's (`mlx-graph`) | Back to back | After a pause |
 | ---- | ---- | ---- |

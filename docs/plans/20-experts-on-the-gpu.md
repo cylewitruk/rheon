@@ -16,7 +16,7 @@ Today the GPU stops in every layer with experts. It picks them, the CPU reads th
 
 ## What was measured
 
-A chain of 8 layers: a live router, 8 of 288 experts, a sum, and the next layer, back to back. All layers share one set of experts' weights, as 8 sets don't fit. Apple M4 Pro, display off. 12 rounds, four in each of three processes, in turns; each is the median of 64 samples after 64. All of rheon's ways gave the same bytes. MLX picked the same experts in the one sample whose picks were compared.
+A chain of 8 layers: a live router, 8 of 288 experts, a sum, and the next layer, back to back. All layers share one set of experts' weights, as 8 sets don't fit. An Apple M4 Pro (48 GB), display off. 12 rounds, four in each of three processes, in turns; each is the median of 64 samples after 64. All of rheon's ways gave the same bytes. MLX picked the same experts in the one sample whose picks were compared.
 
 | | ms | Time ÷ today's | Saved per layer, µs |
 | ---- | ---- | ---- | ---- |

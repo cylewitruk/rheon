@@ -81,9 +81,9 @@ change it row by row. Delta and gated delta are separate op families in `rheon-l
 | Slot | Choices |
 | ---- | ---- |
 | **Kind** | Rotation (RoPE), none (NoPE). A penalty by distance (ALiBi) as one's own combine. A learned relative bias (T5), a learned row (GPT-2): not built. One's own `Rotation` |
-| **Frequencies** | Plain; Llama 3's (`Scaling::Smoothed`). Linear, YaRN's, LongRoPE's: not built. They are tables, from a formula, that layers may share |
+| **Frequencies** | Plain; Llama 3's (`Scaling::Smoothed`); YaRN's (`Scaling::Yarn`). Linear, LongRoPE's: not built. They are tables, from a formula, that layers may share |
 | **When they change** | Never. With the length (dynamic): not built |
-| **What is turned** | The whole head (`Rotary`), its first channels (`PartialRotary`). Several axes (vision): not built |
+| **What is turned** | The whole head (`Rotary`), its first channels (`PartialRotary`); its last channels, in adjacent pairs, and turned back (`Channels::Last`, `Pairs::Adjacent`, `Unrotate`: DeepSeek-V4.1's, in its own mixer). Several axes (vision): not built |
 
 ### The other part of a layer
 
@@ -142,7 +142,7 @@ inside GLM-5's index.
 | A head of its own, or the embedding as the head | `Table`, scoring every row (`Whole`) or some (`Copied`) | Most | Built |
 | Scaled embedding; squashed scores | | Gemma | Not built |
 | Inputs for every layer | | Gemma 3n | Not built |
-| Parts that add what they make of the step's tokens | `TokenPart`: `NGrams`, n-grams hashed into tables in memory or on disk | Qwen4 | CPU, Metal |
+| Parts that add what they make of the step's tokens | `TokenPart`: `NGrams`, n-grams hashed into tables in memory or on disk; `arch-deepseek4`'s own `NGrams`, of compressed ids, its tables with scales | Qwen4; DeepSeek-V4.1 | Qwen4's: CPU, Metal. DeepSeek-V4.1's: built |
 | A layer that guesses the next token (MTP) | `DraftJoin`: `StreamJoin`; GLM-5's own | DeepSeek-V3, GLM-5, Qwen4 | Built |
 | One's own | `Ends`, `TokenPart`, `DraftJoin` | | Built |
 
@@ -157,7 +157,7 @@ With greedy picks, and for widths and arithmetic that are proven, a guess change
 | Guesser | What | Status |
 | ---- | ---- | ---- |
 | None | One token at a time | Built |
-| The model's own layer (MTP) | Guesses in the step; the device decides what a check keeps | Built (GLM-5, Qwen4) |
+| The model's own layer (MTP) | Guesses in the step; the host or the device picks each row's token (a setting), and the plain scheduler decides what a check keeps on the host (the decision on the device is built, not enabled there) | Built (GLM-5, Qwen4) |
 | From outside | Any line of guesses, checked by `Engine::check` | Built |
 | Prompt lookup, draft model, early exit, trained heads, block drafting | | Not built |
 
@@ -170,9 +170,9 @@ With greedy picks, and for widths and arithmetic that are proven, a guess change
 
 | Slot | Choices |
 | ---- | ---- |
-| **Picking a token** | The best, on the device or the host. Temperature, top-k, top-p, min-p, penalties, grammars: not built. One's own |
+| **Picking a token** | The best, on the device or the host. Sampled, with temperature, top-k, top-p, min-p and penalties (`rheon-sample`'s `Chooser`): on the host, and on the device on Metal and CUDA (CUDA's not run on a GPU). Limits of a pick, for tool choice. Grammars: not built. One's own |
 | **Saved conversations** | Points in memory, which a read goes back to. On disk: not built (`Persist` has no implementation) |
-| **Weight encoding** | Unquantized; MLX's affine at 1, 2, 4 or 8 bits, groups of 32, 64 or 128, set per matrix. 3, 5 and 6 bits, GGUF's, GPTQ, NVFP4: not built. One's own `QuantFormat` |
+| **Weight encoding** | Unquantized; MLX's affine at 1, 2, 4 or 8 bits, groups of 32, 64 or 128, set per matrix; FP8 and FP4 in blocks with their scales (`rheon-quant-fp`). 3, 5 and 6 bits, GGUF's, GPTQ, NVFP4: not built. One's own `QuantFormat` |
 | **Files** | Safetensors, read or memory-mapped. GGUF: not built. One's own |
 | **Expert storage** | `Resident` (all loaded); `OnDemand` (slots for some, read when asked, or ahead by guesses, by threads); `Hosted` (a budget of records in host memory, between device and disk); `Disks` (reads from the sources added to it, safetensors folders or contiguous copies, past the system's cache on macOS and as whole blocks on Apple silicon). One's own `ExpertStore` |
 | **Expert keep rule** | `Recent` (least recent goes), `Faded` (least used, uses fade), `Popular` (a group used most). One's own `Keep` |
@@ -181,7 +181,7 @@ With greedy picks, and for widths and arithmetic that are proven, a guess change
 | **Transport** | None, in the process, RDMA (`jaccl`). TCP: not built |
 | **Prompts** | Whole, or in chunks of a set length. Windows over layers: not built |
 | **Many conversations** | One per engine. Batches whose members come and go: not built |
-| **Adapters** | None. Not built |
+| **Adapters** | None; LoRA, as a term beside a product (`LowRank`), with a trainer on the CPU ([Training](training.md)). Other kinds: not built |
 | **Activation type** | `bf16`, `f32`. `f16`: not built |
 | **Arithmetic** | `Replay`: CPU, Metal. `Native`: built; CUDA has only this. Which weights a product uses: stored, rounded, fused. A portable profile: not built |
 | **Exact claims** | Traits that record that a part is deterministic and independent of the batch: `ExactOn` for a model on a backend (GLM-5's), `Exact*` for op families. A mode that refuses what isn't claimed: not built |

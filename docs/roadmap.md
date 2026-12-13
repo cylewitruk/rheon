@@ -23,9 +23,9 @@ order here, and nothing in the design. So:
 | ---- | ---- | ---- | ---- |
 | 0 | **[Numbers and speed](plans/00-numbers-and-speed.md):** what is right, what stays the same, what is measured | In part: the native profile and checks against public code. Open work includes [real checkpoints over long contexts](plans/00-numbers-and-speed.md#real-checkpoints-over-long-contexts), the scoreboard, portability and accuracy limits | 26 |
 | 1 | **[Baseline and checks](plans/01-baseline.md):** the reference runs, prompts and cache states everything is compared with; how time is measured | In part: the benchmark harness and its first case. Waits for the maintainer's decisions | |
-| 1b | **[Composable models](plans/15-composable-models.md):** a model as a list of replaceable choices, with ready-made ones | In part: experts and routing as parts; shared states; composed decoders. Missing: composed kernels on Metal, adapters ([plan 35](plans/35-backward.md)), the rest of the slots | |
+| 1b | **[Composable models](plans/15-composable-models.md):** a model as a list of replaceable choices, with ready-made ones | In part: experts and routing as parts; shared states; composed decoders; adapters as terms on products (LoRA, [plan 35](plans/35-backward.md)). Missing: composed kernels on Metal, the rest of the slots | |
 | 2 | **[Plain engine and memory](plans/02-plain-engine.md):** token ids to prompt, choice, end and continuation, on one host; memory sized to a budget | In part: `rheon-sched-single` with saved points and checked drafts, and the builder ([plan 40](plans/40-text-runner.md)). Missing: memory budgets, forks in the engine | 21 |
-| 2b | **[A second model that fits in memory](plans/18-second-model.md):** a small, common, dense family (Llama) | In part: a made-up Llama on the CPU. Missing: Metal, a real checkpoint | |
+| 2b | **[A second model that fits in memory](plans/18-second-model.md):** a small, common, dense family (Llama) | In part: a made-up Llama on the CPU; on Metal the builder and `rheon` build it, shown by no test. Missing: Metal shown, a real checkpoint | |
 | 3 | **[Smallest expert parallelism](plans/03-expert-parallel.md):** two unequal hosts, one link, explicit ownership | Built on two hosts, the small channel without copies. Missing: the placement from a file, memory budgets | |
 | 4 | **[Turns, shared prefixes and forks](plans/04-turns-and-prefixes.md)** | In part: checkpoints and forks in memory; one branch with saved points. Missing: named branches, forks in the engine, budgets for points | 11, 28 |
 | 5 | **[One routed layer, from router to result](plans/05-routed-layer.md)** | In part: launches, experts found on the GPU, rows in place. Missing: the rest of the microseconds, going on before a route is known | 22, 23, 26, 27 |
@@ -37,7 +37,7 @@ order here, and nothing in the design. So:
 | 11 | **[More from several hosts](plans/11-more-hosts.md):** better shares, copies of popular experts, several links, more ranks | Not started | 15, 17, 18, 19, 20 |
 | 12 | **[Guessing ahead in batches, and other guessers](plans/12-more-guessing.md)** | Not started | 1, 5, 6, 7 |
 | 13 | **[What may change answers](plans/13-may-change-answers.md):** after the quality test, one at a time, off by default | Not started | 31, 33, 34, 35, 37 |
-| 14 | **[Training](plans/14-training.md):** adapters, one layer alone, then more | Planned: [backward passes](plans/35-backward.md) | 40 |
+| 14 | **[Training](plans/14-training.md):** adapters, one layer alone, then more | In part, in [backward passes](plans/35-backward.md): backward plans, the CPU's backwards that LoRA on a Llama needs, LoRA on the CPU and Metal (CUDA's with the CPU in the device's place), and a trainer for LoRA on a made-up Llama on the CPU | 40 |
 
 **Step 2b can be built beside step 3.** **Step 8 is tried right after step 3,** beside step 4 and before 6 and 7. Steps 4 and 5 can be
 built side by side. Steps 6 and 7 are tried side by side, and measurements order them again. Step 12 doesn't need step 11.
@@ -51,12 +51,12 @@ Beside the order, more models and backends:
 | [Qwen3.8-Flash-Next](plans/26-qwen38.md) | Planned |
 | [Every affine width](plans/27-affine-widths.md) | Planned |
 | [Qwen4](plans/28-qwen4.md) | Runs its real checkpoint; next tiled products and a comparison with llama.cpp |
-| [DeepSeek-V4.1](plans/37-deepseek-v41.md) | In progress: FP8 and FP4 weights with block scales (step 1), the shared pieces on the CPU (step 2) and the decoder's states, values of the step and carried mixes (step 3) built; next, text on the decoder with experts and n-gram tables from disk |
+| [DeepSeek-V4.1](plans/37-deepseek-v41.md) | In progress: steps 1 to 7 and 8a built: FP8 and FP4 weights with block scales, the shared pieces, the decoder's states, values of the step and carried mixes, and the whole made-up model on the CPU against the authors' code, on Metal near the CPU's, and on CUDA on the CPU's terms (not run on a GPU); the real checkpoint through the builder by token ids, a cut of it against the authors' code (8a); next, its chat format and serving (8b), then its measurements (8c) |
 | [Text in, text out](plans/29-text.md) | Done: tokenizers, chat formats, reading replies, choosing tokens, stopping |
 | [An OpenAI-compatible server](plans/30-server.md) | Done: Chat Completions, Responses, text completions, Models and every function-tool choice, and `rheon serve` with agent harnesses on Qwen4 and GLM-5.3-Flash; telemetry to each generated token; Anthropic Messages after it, in a plan of its own |
 | [From a folder, text in and out](plans/40-text-runner.md) | Done: the builder, from a model folder, over a family contract; text prompts and replies by default; one program, `rheon`, in place of the model-specific examples, which are gone |
 | [Agent benchmarks](plans/31-agent-benchmarks.md) | Planned, after 30: public agent benchmarks and trace replay |
-| [Paletted scales and biases](plans/34-paletted-scales.md) | Steps 1–4 built; two hosts decode 12.8% faster with it, the same tokens: an opt-in copy whose experts are about 8% smaller, for more slots in the same room; the mixed prompts agree (12.6% faster decode, 8.6% faster prompts); the GLM-5 preset's default |
+| [Paletted scales and biases](plans/34-paletted-scales.md) | Steps 1 to 4 and 7 to 9 built, and measured on two hosts and on Qwen4's real checkpoint (step 10); step 5, emulated ranks with paletted copies on some, is open; two hosts decode 12.8% faster with it, the same tokens: an opt-in copy whose experts are about 8% smaller, for more slots in the same room; the mixed prompts agree (12.6% faster decode, 8.6% faster prompts); the GLM-5 preset's default. Palettes in every product on the CPU, Metal and CUDA; Qwen4's real checkpoint reads a paletted copy 3.5% slower than a plain one |
 | [Composable KV caches](plans/41-kv-cache.md) | Planned. Page resident state for growth and rewinds. Decide on NVMe backing from read traces and landing costs |
 | [Loaded picks first](plans/33-loaded-picks-first.md) | Planned, after paletted scales: an experiment, off by default; on in the preset if two hosts decode faster and prompts lose nothing |
 
@@ -106,16 +106,15 @@ Open risks: the effort of Metal kernels for every attention kind, and testing on
 | Ideas | State |
 | ---- | ---- |
 | 10 rules of what to keep; 21 no interpreter between steps; 22 experts found on the GPU; 23 fewer stops | Built |
-| 26 fused kernels; 28 conversations kept in memory | In part |
+| 26 fused kernels; 28 conversations kept in memory; 40 training | In part |
 | 13 disk straight to the GPU (Metal's loading queue) | Tried, dropped: scattered reads were slower |
 | 1 batched guesses, 2 longer guesses, 4 adaptive guesses; 3 copying from the prompt; 5 trees, 6 a trained guesser, 7 a draft model | Planned (7, 12) |
-| 8 read-ahead for prompts; 9 a trained predictor; 12 more disks (built: two copies); 14 experts laid out together | Planned (6) |
+| 8 read-ahead for prompts (built: a prompt reads ahead the nearest later layer with a router); 9 a trained predictor; 12 more disks (built: two copies); 14 experts laid out together | Planned (6) |
 | 11 short follow-ups | Planned (4) |
 | 15 splitting sequences; 16 reading while writing; 17 copies; 18 moving work; 19 reading and writing apart; 20 several links | Planned (9, 11) |
 | 24 rows together in attention; 25 wider exact windows; 27 recorded commands | Planned (5, 7, 8) |
 | 29 reading while a tool runs; 30 conversations on disk | Planned (9, 10) |
 | 31 a lossy cache format; 33 deeper pruning; 34 per layer; 35 mixed bits; 37 fewer experts per token | Planned (13) |
-| 40 training | Planned (14) |
 | 36, 39 | Research |
 | 38 preferring a loaded expert when routing | Not built: answers would depend on timing |
 | 32 trimming context | Not rheon's |

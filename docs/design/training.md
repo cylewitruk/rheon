@@ -1,6 +1,11 @@
 # Pruning and training
 
-None of this is built. These are the constraints the rest of the design must leave room for.
+Built of this ([plan 35](../plans/35-backward.md#where-it-stands)): backward plans derived from forward ones; on the CPU, the
+backward operations and parts that LoRA on a Llama needs (products, norms, feed-forward layers, rotations, attention's reads, plain
+residuals, the head's statistics); LoRA terms beside products on the CPU and Metal, and on CUDA with the CPU in the device's place;
+and a trainer (`rheon-train`) for LoRA on a made-up Llama on the CPU. The rest isn't built, the backward of routed experts, recurrent
+layers and other residuals, pruned models and direct training among it: these are the constraints the rest of the design must leave
+room for.
 
 ## Pruned models
 

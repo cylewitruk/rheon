@@ -19,7 +19,7 @@ What scoring, choosing and reading of rows costs, stays: it's the model's own wo
 
 ## What was measured
 
-One layer of latent attention for one token, with made-up `bf16` weights: latents of 512, 64 heads, 2,048 keys chosen in blocks of 16. Apple M4 Pro, display off. 12 rounds, four in each of three processes, in turns; each is the median of 40 samples (16 for steps). All ways gave the same bytes.
+One layer of latent attention for one token, with made-up `bf16` weights: latents of 512, 64 heads, 2,048 keys chosen in blocks of 16. An Apple M4 Pro (48 GB), display off. 12 rounds, four in each of three processes, in turns; each is the median of 40 samples (16 for steps). All ways gave the same bytes.
 
 | Rows | Today, rows from one prompt | Today, a buffer for each row | Rows in place |
 | ---- | ---- | ---- | ---- |
