@@ -11,9 +11,9 @@ use std::{env, error::Error, fs, path::PathBuf, process};
 use qwen4::{feeds, metadata, quantized_feed, views};
 use rheon::{
     quant_mlx::AffineParams,
-    qwen4::Config,
     safetensors::{Checkpoint, write},
 };
+use rheon_arch_qwen4::Config;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let (mut model, mut out, mut bits, mut group) = (None, None, 4, 64);

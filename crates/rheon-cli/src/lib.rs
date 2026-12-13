@@ -12,11 +12,8 @@ use std::{
 
 use rheon::{
     Engine,
-    chat::{Defaults, Format as _},
-    cpu,
-    family::{Family, Folder, LoadRouted, Migrate as MigrateExperts},
-    ready::{
-        builder::Prepare,
+    builder::{
+        Prepare,
         detect::{Detected, detect},
         glm5::Glm5,
         llama::Llama,
@@ -24,6 +21,9 @@ use rheon::{
         sections::HostSettings,
         text::HasText,
     },
+    chat::{Defaults, Format as _},
+    cpu,
+    family::{Family, Folder, LoadRouted, Migrate as MigrateExperts},
     safetensors::{Checkpoint, Mmap},
 };
 use serde_json::{Value, json};
@@ -482,9 +482,9 @@ dense!(Qwen4Dense, cpu::Backend, chat);
 dense!(Llama, cpu::Backend, raw);
 
 #[cfg(target_os = "macos")]
-routed!(Glm5, rheon::metal::Backend, rheon::ready::metal::connect);
+routed!(Glm5, rheon::metal::Backend, rheon::builder::metal::connect);
 #[cfg(target_os = "macos")]
-routed!(Qwen4, rheon::metal::Backend, rheon::ready::metal::connect);
+routed!(Qwen4, rheon::metal::Backend, rheon::builder::metal::connect);
 #[cfg(target_os = "macos")]
 dense!(Qwen4Dense, rheon::metal::Backend, chat);
 #[cfg(target_os = "macos")]

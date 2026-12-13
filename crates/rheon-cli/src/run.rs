@@ -12,16 +12,16 @@ use std::{
 };
 
 use rheon::{
+    builder::{
+        Ready, Served,
+        text::{Chat, Raw},
+    },
     chat::{
         Choosing, Content, Conversation, Defaults, Error as ChatError, Event, Finish, Format,
         Message, Reply, Request, generate, prepare, run_prepared,
     },
-    ready::{
-        Decoded, Timed,
-        builder::{Ready, Served},
-        text::{Chat, Raw},
-    },
     sample::{Chooser, Limit, Mode, TokenEngine},
+    timed::{Decoded, Timed},
     tokens::{Specials, Tokens},
 };
 use serde_json::{Value, json};
@@ -691,8 +691,8 @@ mod tests {
     use rheon::chat::Call;
 
     use rheon::{
+        builder::{ReadyDense, llama::Llama},
         cpu,
-        ready::{builder::ReadyDense, llama::Llama},
     };
 
     use super::*;

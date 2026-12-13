@@ -6,8 +6,8 @@ use rheon::{
     DType, Error, Result, TensorDesc, TensorSource, TensorView,
     experts_store::Stacked,
     quant_mlx::{AffineParams, Quantized},
-    qwen4::{Config, FeedKind, names, stacks},
 };
+use rheon_arch_qwen4::{Config, FeedKind, names, stacks};
 
 /// Where the authors keep the layer that guesses' feed.
 pub const GUESSES: &str = "mtp.layers.0.mlp";

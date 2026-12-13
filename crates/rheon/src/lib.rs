@@ -1,58 +1,41 @@
 //! rheon: a modular, statically dispatched LLM inference engine.
 //!
-//! [`rheon_core`] is re-exported at the root. Other crates are behind cargo features:
+//! [`rheon_core`] is re-exported at the root, and the engine's pieces as modules: [`layers`], [`decoder`], [`mixers`], [`states`],
+//! [`experts_store`], [`experts_ssd`], [`settings`], [`safetensors`], [`sched_single`], [`sample`], [`transport`], [`tokens`] and
+//! [`chat`]. [`ranks`] puts a rank together from them, alone or over links, and [`timed`] times an engine's decoding. The builder
+//! ([`Engine`], [`builder`]) puts them together for a family, which implements its contracts ([`family`]), and `migrate` copies a
+//! model's folder; both on Unix.
+//!
+//! A feature is named for the crate it brings:
 //!
 //! | Feature | Module | Crate |
 //! | ---- | ---- | ---- |
-//! | `cpu` | [`cpu`] | `rheon-backend-cpu` |
-//! | `metal` | [`metal`] (macOS) | `rheon-backend-metal` |
-//! | `glm5` | [`glm5`] | `rheon-arch-glm5` |
-//! | `llama` | [`llama`] | `rheon-arch-llama` |
-//! | `qwen4` | [`qwen4`] | `rheon-arch-qwen4` |
-//! | `deepseek4` | [`deepseek4`] | `rheon-arch-deepseek4` |
-//! | `decoder` | [`decoder`] | `rheon-decoder` |
-//! | `mixers` | [`mixers`] | `rheon-mixers` |
-//! | `layers` | [`layers`] | `rheon-layers` |
-//! | `experts` | [`experts_store`] | `rheon-experts` |
-//! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx` |
-//! | `quant-fp` | [`quant_fp`] | `rheon-quant-fp` |
-//! | `settings` | [`settings`] | `rheon-settings` |
-//! | `safetensors` | [`safetensors`] | `rheon-weights-safetensors` |
-//! | `ready` | [`ready`], [`transport`] | Ready-made engines, over `rheon-sched-single` and `rheon-parallel-expert`; `rheon-transport`'s links, those in one process among them |
-//! | `builder` | `Engine`, `ready::{builder, family}` (Unix) | The builder, and each enabled family's adapter (`ready::{deepseek4, glm5, llama, qwen4}`) |
-//! | `builder` and `metal` | `ready::metal` (macOS) | The builder on Metal; with `ready-metal`, the link between hosts over Thunderbolt |
-//! | `builder` and `chat` | `ready::text` (Unix) | Text through the builder: each family's chat format (`with_text`) or tokenizer (`with_tokenizer`) |
-//! | `ready-glm5` | `ready::glm5` (macOS) | The first target: GLM-5.3-Flash on Metal, alone or on two hosts |
-//! | `ready-qwen4` | `ready::qwen4` (macOS) | Qwen4 on Metal, its experts and n-gram tables read from disk, alone or on two hosts |
-//! | `migrate` | `migrate` (Unix) | Migrations of a model's folder to contiguous copies, with any backend: their settings and verify |
-//! | `states` | [`states`] | `rheon-states` |
+//! | `backend-cpu` | [`cpu`] | `rheon-backend-cpu`, prepared by the builder |
+//! | `backend-metal` | [`metal`], `builder::metal` (macOS) | `rheon-backend-metal`, prepared by the builder |
+//! | `backend-cuda` | [`cuda`] | `rheon-backend-cuda`, prepared by the builder |
+//! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx`, on each backend that is there |
+//! | `quant-fp` | [`quant_fp`] | `rheon-quant-fp`, on each backend that is there |
+//! | `transport-apple-rdma` | [`transport_jaccl`], `builder::metal::connect` (macOS) | `rheon-transport-jaccl`: the link between Apple hosts over Thunderbolt RDMA, for ranks on Metal; brings `backend-metal` |
+//! | `glm5` | [`glm5`], `builder::glm5` with `quant-mlx` | `rheon-arch-glm5` and its adapter |
+//! | `llama` | [`llama`], `builder::llama` | `rheon-arch-llama` and its adapter |
+//! | `qwen4` | [`qwen4`], `builder::qwen4` with `quant-mlx` | `rheon-arch-qwen4` and its adapters |
+//! | `deepseek4` | [`deepseek4`], `builder::deepseek4` | `rheon-arch-deepseek4` and its adapter; brings `quant-fp` |
+//! | `testing` | `testing` (Unix) | A made-up family that belongs to none, for tests of what builds and runs any model, on any backend |
 
 #![forbid(unsafe_code)]
 
 pub use rheon_core::*;
 
-#[cfg(all(feature = "migrate", unix))]
+#[cfg(unix)]
+pub mod builder;
+#[cfg(unix)]
 pub mod migrate;
-#[cfg(feature = "ready")]
-pub mod ready;
-#[cfg(all(feature = "builder", unix))]
-pub use ready::builder::Engine;
-#[cfg(all(feature = "builder", unix))]
-pub use ready::family;
-#[cfg(feature = "chat")]
-pub use rheon_chat as chat;
-#[cfg(any(feature = "chat", feature = "ready"))]
-pub use rheon_sample as sample;
-#[cfg(feature = "ready")]
-pub use rheon_sched_single as sched_single;
-#[cfg(feature = "chat")]
-pub use rheon_tokens as tokens;
-#[cfg(feature = "ready")]
-pub use rheon_transport as transport;
-#[cfg(feature = "ready-metal")]
-pub use rheon_transport_jaccl as transport_jaccl;
-#[cfg(feature = "safetensors")]
-pub use rheon_weights_safetensors as safetensors;
+pub mod ranks;
+#[cfg(all(unix, any(test, feature = "testing")))]
+pub mod testing;
+pub mod timed;
+#[cfg(unix)]
+pub use builder::{Engine, family};
 
 #[cfg(feature = "deepseek4")]
 pub use rheon_arch_deepseek4 as deepseek4;
@@ -62,25 +45,28 @@ pub use rheon_arch_glm5 as glm5;
 pub use rheon_arch_llama as llama;
 #[cfg(feature = "qwen4")]
 pub use rheon_arch_qwen4 as qwen4;
-#[cfg(feature = "cpu")]
+#[cfg(feature = "backend-cpu")]
 pub use rheon_backend_cpu as cpu;
-#[cfg(all(feature = "metal", target_os = "macos"))]
+#[cfg(feature = "backend-cuda")]
+pub use rheon_backend_cuda as cuda;
+#[cfg(all(feature = "backend-metal", target_os = "macos"))]
 pub use rheon_backend_metal as metal;
-#[cfg(feature = "decoder")]
+pub use rheon_chat as chat;
 pub use rheon_decoder as decoder;
-#[cfg(feature = "experts")]
 pub use rheon_experts as experts_store;
-#[cfg(feature = "migrate")]
 pub use rheon_experts_ssd as experts_ssd;
-#[cfg(feature = "layers")]
 pub use rheon_layers as layers;
-#[cfg(feature = "mixers")]
 pub use rheon_mixers as mixers;
 #[cfg(feature = "quant-fp")]
 pub use rheon_quant_fp as quant_fp;
 #[cfg(feature = "quant-mlx")]
 pub use rheon_quant_mlx as quant_mlx;
-#[cfg(feature = "settings")]
+pub use rheon_sample as sample;
+pub use rheon_sched_single as sched_single;
 pub use rheon_settings as settings;
-#[cfg(feature = "states")]
 pub use rheon_states as states;
+pub use rheon_tokens as tokens;
+pub use rheon_transport as transport;
+#[cfg(feature = "transport-apple-rdma")]
+pub use rheon_transport_jaccl as transport_jaccl;
+pub use rheon_weights_safetensors as safetensors;

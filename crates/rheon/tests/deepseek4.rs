@@ -1,7 +1,7 @@
 //! DeepSeek-V4.1 through the builder: the made-up model's folder, by ids, gives the bytes of its engine made by hand, on the CPU and on
 //! Metal; and every tensor the family asks of a checkpoint is there, stored as the checkpoint's headers say it is.
 
-#![cfg(all(unix, feature = "builder", feature = "cpu", feature = "deepseek4"))]
+#![cfg(all(unix, feature = "backend-cpu", feature = "deepseek4"))]
 
 use std::{
     borrow::Cow,
@@ -12,20 +12,21 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+#[cfg(all(target_os = "macos", feature = "backend-metal"))]
+use rheon::timed;
 use rheon::{
     Backend as _, BlockEncoding, DType, Engine, ExpertKey, Minifloat, Result, ScaleRule,
     TensorSource, TensorView,
+    builder::{
+        ReadyAlone,
+        deepseek4::{DeepSeek4, Settings},
+    },
     deepseek4::{self, Config},
     experts_ssd::{DiskRows, Reading},
     experts_store::{Resident, SourceReader},
     family::{Family as _, Folder},
     layers::{base::OnDevice, moe::OnHost},
     quant_fp::{BlockFloat, INPUT_FLOOR, ScaledRows},
-    ready::{
-        self,
-        builder::ReadyAlone,
-        deepseek4::{DeepSeek4, Settings},
-    },
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single::{self, Settings as EngineSettings},
@@ -40,7 +41,7 @@ const PROMPT: [u32; 10] = [0, 17, 5, 230, 41, 9, 100, 3, 77, 12];
 /// Tokens decoded after it, at most.
 const NEW: usize = 12;
 /// Tokens decoded after each prompt of the real checkpoint's, at most.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "backend-metal"))]
 const OBSERVED: usize = 64;
 /// The most likely tokens reported with each pick.
 const TOP: u8 = 4;
@@ -185,7 +186,7 @@ fn the_made_up_model_through_the_builder_is_the_model_made_by_hand_on_the_cpu() 
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "backend-metal"))]
 #[test]
 fn the_made_up_model_through_the_builder_is_the_model_made_by_hand_on_metal() {
     let made = made_up();
@@ -370,7 +371,7 @@ fn every_tensor_the_family_asks_of_the_checkpoint_is_stored_as_its_form_says() {
 /// Greedy tokens of the real checkpoint, in the folder `DEEPSEEK_V41_CHECKPOINT` names, after each prompt of `DEEPSEEK_V41_PROMPTS`
 /// (`.tok` files, as `PATH` lists them), on Metal with the experts' store at `DEEPSEEK_V41_STORE_GIB`: an observation, as no reference
 /// runs the whole checkpoint here.
-#[cfg(all(target_os = "macos", feature = "metal"))]
+#[cfg(all(target_os = "macos", feature = "backend-metal"))]
 #[test]
 #[ignore = "needs DeepSeek-V4.1's checkpoint, in DEEPSEEK_V41_CHECKPOINT, and prompts, in DEEPSEEK_V41_PROMPTS"]
 fn the_checkpoints_greedy_tokens_are_printed() {
@@ -393,7 +394,7 @@ fn the_checkpoints_greedy_tokens_are_printed() {
             .collect();
         let engine = ready.engine();
         engine.reset().unwrap();
-        let tokens = ready::decode(engine, &prompt, OBSERVED).unwrap().ids;
+        let tokens = timed::decode(engine, &prompt, OBSERVED).unwrap().ids;
         let said = text.decode(&tokens);
         eprintln!(
             "{}: {} ids, then {tokens:?}\n{said:?}",

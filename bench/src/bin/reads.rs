@@ -39,24 +39,24 @@ mod macos {
     use bench_experts::reads;
     use rheon::ExpertKey;
     use rheon::{
+        builder::{
+            Prepare as _, Store,
+            glm5::{self, Glm5},
+            parts,
+        },
         experts_store::{
             Recording, SourceReader,
             recording::{self, Line},
         },
         family::{Family as _, Folder},
         metal::Backend,
-        ready::{
-            builder::Prepare as _,
-            glm5::{self, Glm5},
-            parts,
-        },
         safetensors::Checkpoint,
     };
     use rheon_bench::stats::Draws;
     use serde_json::json;
 
     /// Lets go of the store's checker when dropped.
-    struct Stopping<'a>(&'a rheon::ready::builder::Store<Backend, glm5::Experts>);
+    struct Stopping<'a>(&'a Store<Backend, glm5::Experts>);
 
     impl Drop for Stopping<'_> {
         fn drop(&mut self) {

@@ -1,5 +1,6 @@
 //! The builder: [`Engine::builder`] collects a backend, a family's folder and its settings, and a rank's role among several; `build`
-//! (or `serve_experts`, for a rank that serves) does the work, in the order it must happen.
+//! (or `serve_experts`, for a rank that serves) does the work, in the order it must happen. A family is what implements the
+//! contracts in [`family`] and [`text`]; the ranks it puts together are in [`ranks`](crate::ranks). On Unix.
 //!
 //! ```ignore
 //! let mut ready = rheon::Engine::builder()
@@ -9,28 +10,31 @@
 //!     .build()?;
 //! ```
 //!
-//! A step that's missing is named:
+//! A step that's missing is named, whatever the backend:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Engine, cpu, ready::{family::Folder, llama::Llama}, safetensors::Checkpoint};
+//! # use rheon::{Engine, family::Folder, safetensors::Checkpoint, testing::MadeUp};
 //! # fn no_backend(folder: Folder<'_, Checkpoint<Vec<u8>>>) {
-//! let ready = Engine::builder().with_model::<Llama, _>(folder).build();
+//! let ready = Engine::builder().with_model::<MadeUp, _>(folder).build();
 //! # }
 //! ```
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Engine, cpu};
-//! let ready = Engine::builder().with_backend(cpu::Backend::new()).build();
+//! # use rheon::{Engine, builder::Prepare};
+//! # fn no_model(backend: impl Prepare) {
+//! let ready = Engine::builder().with_backend(backend).build();
+//! # }
 //! ```
 //!
 //! A dense family has no other ranks to route to:
 //!
 //! ```compile_fail,E0599
-//! # use rheon::{Engine, cpu, ready::{family::Folder, llama::Llama}, safetensors::Checkpoint};
-//! # fn dense(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport::inproc::Requester) {
+//! # use rheon::{Engine, builder::Prepare, family::Folder, safetensors::Checkpoint, testing::MadeUp};
+//! # use rheon::transport::inproc::Requester;
+//! # fn dense(backend: impl Prepare, folder: Folder<'_, Checkpoint<Vec<u8>>>, link: Requester) {
 //! let ready = Engine::builder()
-//!     .with_backend(cpu::Backend::new())
-//!     .with_model::<Llama, _>(folder)
+//!     .with_backend(backend)
+//!     .with_model::<MadeUp, _>(folder)
 //!     .routing(move |_: &_, _: &_| Ok(link));
 //! # }
 //! ```
@@ -38,11 +42,11 @@
 //! A family without a chat format takes raw text only (`with_tokenizer`):
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Engine, cpu, ready::{family::Folder, llama::Llama}, safetensors::Checkpoint};
-//! # fn chat(folder: Folder<'_, Checkpoint<Vec<u8>>>) {
+//! # use rheon::{Engine, builder::Prepare, family::Folder, safetensors::Checkpoint, testing::MadeUp};
+//! # fn chat(backend: impl Prepare, folder: Folder<'_, Checkpoint<Vec<u8>>>) {
 //! let ready = Engine::builder()
-//!     .with_backend(cpu::Backend::new())
-//!     .with_model::<Llama, _>(folder)
+//!     .with_backend(backend)
+//!     .with_model::<MadeUp, _>(folder)
 //!     .with_text();
 //! # }
 //! ```
@@ -50,22 +54,24 @@
 //! A rank that serves experts reads no text files, in either order:
 //!
 //! ```compile_fail,E0599
-//! # use rheon::{Engine, cpu, ready::{family::Folder, glm5::Glm5}, safetensors::Checkpoint};
-//! # fn serving(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport::inproc::Server) {
+//! # use rheon::{Engine, builder::Prepare, family::Folder, safetensors::Checkpoint};
+//! # use rheon::{testing::{MadeUpRouted, RoutedOps}, transport::inproc::Server};
+//! # fn serving<B: Prepare + RoutedOps>(backend: B, folder: Folder<'_, Checkpoint<Vec<u8>>>, link: Server) {
 //! let served = Engine::builder()
-//!     .with_backend(cpu::Backend::new())
-//!     .with_model::<Glm5, _>(folder)
+//!     .with_backend(backend)
+//!     .with_model::<MadeUpRouted, _>(folder)
 //!     .with_text()
 //!     .serving(move |_: &_, _: &_| Ok(link));
 //! # }
 //! ```
 //!
 //! ```compile_fail,E0599
-//! # use rheon::{Engine, cpu, ready::{family::Folder, glm5::Glm5}, safetensors::Checkpoint};
-//! # fn serving(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport::inproc::Server) {
+//! # use rheon::{Engine, builder::Prepare, family::Folder, safetensors::Checkpoint};
+//! # use rheon::{testing::{MadeUpRouted, RoutedOps}, transport::inproc::Server};
+//! # fn serving<B: Prepare + RoutedOps>(backend: B, folder: Folder<'_, Checkpoint<Vec<u8>>>, link: Server) {
 //! let served = Engine::builder()
-//!     .with_backend(cpu::Backend::new())
-//!     .with_model::<Glm5, _>(folder)
+//!     .with_backend(backend)
+//!     .with_model::<MadeUpRouted, _>(folder)
 //!     .serving(move |_: &_, _: &_| Ok(link))
 //!     .with_text();
 //! # }
@@ -74,18 +80,45 @@
 //! And a rank that serves experts builds no engine:
 //!
 //! ```compile_fail,E0277
-//! # use rheon::{Engine, cpu, ready::{family::Folder, qwen4::Qwen4}, safetensors::Checkpoint};
-//! # fn serving(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport::inproc::Server) {
+//! # use rheon::{Engine, builder::Prepare, family::Folder, safetensors::Checkpoint};
+//! # use rheon::{testing::{MadeUpRouted, RoutedOps}, transport::inproc::Server};
+//! # fn serving<B: Prepare + RoutedOps>(backend: B, folder: Folder<'_, Checkpoint<Vec<u8>>>, link: Server) {
 //! let ready = Engine::builder()
-//!     .with_backend(cpu::Backend::new())
-//!     .with_model::<Qwen4, _>(folder)
+//!     .with_backend(backend)
+//!     .with_model::<MadeUpRouted, _>(folder)
 //!     .serving(move |_: &_, _: &_| Ok(link))
 //!     .build();
 //! # }
 //! ```
 
-use std::{cell::Cell, collections::BTreeMap, path::Path, sync::Arc};
+#[cfg(feature = "deepseek4")]
+pub mod deepseek4;
+#[cfg(any(
+    feature = "llama",
+    all(any(feature = "glm5", feature = "qwen4"), feature = "quant-mlx")
+))]
+pub mod detect;
+pub mod family;
+#[cfg(all(feature = "glm5", feature = "quant-mlx"))]
+pub mod glm5;
+#[cfg(feature = "llama")]
+pub mod llama;
+#[cfg(all(feature = "backend-metal", target_os = "macos"))]
+pub mod metal;
+pub mod parts;
+#[cfg(all(feature = "qwen4", feature = "quant-mlx"))]
+pub mod qwen4;
+pub mod sections;
+pub mod text;
 
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use rheon_chat::{Choosing, Completion, Event, Format, Report, Request};
 use rheon_core::{
     Architecture, Backend, Described, Drive as _, ExpertCatalog, ExpertKey, ExpertLayout, Experts,
     ReadBack, Result, SequenceState, TensorSource,
@@ -99,28 +132,19 @@ use rheon_layers::{
 };
 use rheon_parallel_expert::{Copied, Exchange, FromCatalog, Marks, Placement};
 use rheon_predict::Accuracy;
+use rheon_sample::TokenEngine;
 use rheon_transport::{Requests, Serves, inproc};
-#[cfg(feature = "chat")]
-use {
-    super::text::{Answer, Chat, FromText, FromTokenizer, HasText, HasTokenizer, Raw},
-    rheon_chat::{Choosing, Completion, Event, Format, Report, Request},
-    rheon_sample::TokenEngine,
-    std::path::PathBuf,
-};
-
 use serde_json::{Value, json};
 
-use super::{
-    Routing, Split, Timing,
-    family::{Family, Folder, LoadDense, LoadRouted, Loaded, Tables},
-    give_up,
-    parts::{self, Guesser, Saved},
-    routing_on,
-    sections::{HostSettings, LinkSettings, LoadSettings},
-    serving,
+use crate::{
+    ranks::{Routing, Split, give_up, routing_on, serving},
+    timed::Timing,
 };
-
-pub use super::parts::Store;
+use family::{Family, Folder, LoadDense, LoadRouted, Loaded, Tables};
+pub use parts::Store;
+use parts::{Guesser, Saved};
+use sections::{HostSettings, LinkSettings, LoadSettings};
+use text::{Answer, Chat, FromText, FromTokenizer, HasText, HasTokenizer, Raw};
 
 /// The engine a builder makes: [`Engine::builder`].
 pub struct Engine;
@@ -1118,7 +1142,6 @@ where
     })
 }
 
-#[cfg(feature = "chat")]
 impl<'a, Bk, F: Family, T, R: TakesText> Builder<Bk, Modeled<'a, F, T>, R, NoText> {
     /// Text in and out through the family's chat format, read from the model's folder.
     pub fn with_text(self) -> Builder<Bk, Modeled<'a, F, T>, R, FromText>
@@ -1169,7 +1192,6 @@ impl<'a, Bk, F: Family, T, R: TakesText> Builder<Bk, Modeled<'a, F, T>, R, NoTex
     }
 }
 
-#[cfg(feature = "chat")]
 impl<B, F, Fmt> ReadyDense<B, F, Chat<Fmt>>
 where
     B: Prepare,
@@ -1192,7 +1214,6 @@ where
     }
 }
 
-#[cfg(feature = "chat")]
 impl<B, F> ReadyDense<B, F, Raw>
 where
     B: Prepare,
@@ -1212,7 +1233,6 @@ where
     }
 }
 
-#[cfg(feature = "chat")]
 impl<B, F, L, Fmt> ReadyRouted<B, F, L, Chat<Fmt>>
 where
     B: Prepare,
@@ -1236,7 +1256,6 @@ where
     }
 }
 
-#[cfg(feature = "chat")]
 impl<B, F, L> ReadyRouted<B, F, L, Raw>
 where
     B: Prepare,
@@ -1378,11 +1397,22 @@ where
 }
 
 /// The CPU needs nothing prepared.
-#[cfg(feature = "cpu")]
+#[cfg(feature = "backend-cpu")]
 impl Prepare for rheon_backend_cpu::Backend {
     type Hold = ();
 
     fn prepare(self, _: &HostSettings, _: usize) -> Result<(Arc<Self>, ())> {
+        Ok((Arc::new(self), ()))
+    }
+}
+
+/// CUDA keeps the freed memory that the settings name.
+#[cfg(feature = "backend-cuda")]
+impl Prepare for rheon_backend_cuda::Backend {
+    type Hold = ();
+
+    fn prepare(self, _: &HostSettings, keep_freed: usize) -> Result<(Arc<Self>, ())> {
+        self.keep_freed(keep_freed);
         Ok((Arc::new(self), ()))
     }
 }

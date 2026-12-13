@@ -4,14 +4,14 @@
 
 use std::{collections::BTreeMap, fs, path::Path, slice, sync::Arc};
 
-use rheon_arch_deepseek4::{Config, token_map};
+use rheon_arch_deepseek4::{Config, DeepSeekOps, token_map};
 use rheon_core::{
-    DType, Described, Error, ExpertCatalog, ExpertKey, LayerNames, Layered, Profile, Result,
-    TensorSource,
+    DType, Described, Error, ExpertCatalog, ExpertKey, LayerNames, Layered, Profile, ReadBack,
+    Result, TensorSource,
 };
 use rheon_experts::Stacks;
 use rheon_experts_ssd::DiskRows;
-use rheon_layers::moe::{Best, OnHost, SqrtSoftplus};
+use rheon_layers::moe::{Best, MoeBlock, OnHost, RouteSteps, SqrtSoftplus, Swiglu};
 use rheon_predict::Gate;
 use rheon_quant_fp::{BlockFloat, ScaledRows};
 use rheon_tokens::Tokens;
@@ -129,10 +129,13 @@ fn prepared<'a, T>(folder: &Folder<'a, T>, settings: &Settings) -> Result<Prepar
     })
 }
 
-/// [`DeepSeek4`] on a backend.
+/// [`DeepSeek4`] on backend `$b`, any that has its layers.
 macro_rules! deepseek4_on {
-    ($b:ty) => {
-        impl LoadRouted<$b> for DeepSeek4 {
+    ($b:ident) => {
+        impl<$b> LoadRouted<$b> for DeepSeek4
+        where
+            $b: DeepSeekOps<BlockFloat> + RouteSteps + MoeBlock<Swiglu, BlockFloat> + ReadBack,
+        {
             type Experts = Experts;
             type Model = Model<$b, Arc<parts::Store<$b, Experts>>>;
             type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T>;
@@ -284,10 +287,7 @@ macro_rules! deepseek4_on {
     };
 }
 
-#[cfg(feature = "cpu")]
-deepseek4_on!(rheon_backend_cpu::Backend);
-#[cfg(all(feature = "metal", target_os = "macos"))]
-deepseek4_on!(rheon_backend_metal::Backend);
+deepseek4_on!(B);
 
 #[cfg(test)]
 mod tests {

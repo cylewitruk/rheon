@@ -4,14 +4,7 @@
 //! engine takes ids and replies the same; the engine's end ids must be the format's. With Qwen4's text files in the cache, its
 //! conversations' ids are those its authors' code gives.
 
-#![cfg(all(
-    unix,
-    feature = "builder",
-    feature = "chat",
-    feature = "cpu",
-    feature = "glm5",
-    feature = "quant-mlx"
-))]
+#![cfg(all(unix, feature = "backend-cpu", feature = "glm5", feature = "quant-mlx"))]
 
 use std::{
     assert_matches, fs,
@@ -20,15 +13,15 @@ use std::{
 
 use rheon::{
     Engine,
+    builder::{
+        ReadyAlone,
+        glm5::{Glm5, Settings as Glm5Settings},
+        text::Chat,
+    },
     chat::{Choosing, Conversation, Finish, Format as _, Reply, Request, Settings},
     cpu::Backend,
     family::{Family as _, Folder},
     glm5::chat,
-    ready::{
-        builder::ReadyAlone,
-        glm5::{Glm5, Settings as Glm5Settings},
-        text::Chat,
-    },
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     tokens::Specials,
@@ -406,10 +399,10 @@ mod qwen4 {
 
     use rheon::{
         Engine,
+        builder::qwen4::Qwen4Dense,
         chat::{Conversation, Format as _, Settings},
         cpu::Backend,
         family::Folder,
-        ready::qwen4::Qwen4Dense,
         safetensors::Checkpoint,
         tokens,
     };

@@ -399,7 +399,7 @@ mod tests {
         .unwrap()
     }
 
-    #[cfg(feature = "cpu")]
+    #[cfg(feature = "backend-cpu")]
     #[test]
     fn a_store_holds_what_its_budget_holds_or_exactly_its_slots() {
         let catalog = catalog();
