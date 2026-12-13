@@ -17,7 +17,7 @@ adapter can box any engine.
 | `Lower` | `rheon-core` (`lower`) | Encodes the stages it owns; lowerers compose as tuples and share one `Bindings` table |
 | `ExpertStore`, `Guesses` | `rheon-core` (`experts`) | Leases of expert slots; what a lowering tells a guesser of experts ([Experts](experts.md)) |
 | `MtpHead`, `Persist`, `ExactOn`, `Hinted` | `rheon-core` (`capability`) | Capability bounds, each with a compile-fail test |
-| `Pass` | `rheon-plan` | A plan rewrite that names the lowerer for the blocks it inserts. Plan 41 adds optional cut preparation and landing callbacks. Passes compose as tuples (`(A, B)` runs `A` then `B`, `()` is the identity) |
+| `Pass` | `rheon-core` (`pass`) | A plan rewrite that names the lowerer for the blocks it inserts. Plan 41 adds optional cut preparation and landing callbacks. Passes compose as tuples (`(A, B)` runs `A` then `B`, `()` is the identity) |
 | `MoeExperts`, `MoeCombine`, `MoeBlock`, `MoeRouted`, `MoeEarly` | `rheon-layers-moe` | MoE op families. Outputs are `&mut`, so a leased expert buffer is never an output. `MoeBlock` defaults to experts into scratch, then combine; backends override it with fused kernels |
 | `Model` | `rheon-decoder` | A decoder's choices (mixer, feed-forward, experts, residual, ends) as types; `Decoder<M>` implements `Architecture` and `Drive` for any `Model` |
 | `State` | `rheon-states` | What a layer keeps of a sequence; `States` keeps all of a model's and publishes all or nothing |

@@ -9,6 +9,7 @@ use rheon_core::{
     Error, Picks, Priority, Queue as _, Result, Sequence, TensorDesc, TensorView,
     ir::{Block, PlanCtx, StepPlan},
     lower::{Arch, Lower},
+    pass::{self, Pass as _},
 };
 use rheon_decoder::{
     Decoder, Gated, GatedWeights, KeptOf, Layout, Loaded, Model, NoTokens, Part, Routed, Table,
@@ -23,8 +24,8 @@ use rheon_layers_moe::{
 };
 use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
 use rheon_parallel_expert::{ExpertParallel, Placement};
-use rheon_plan::Pass as _;
 use rheon_states::States;
+use rheon_transport::inproc;
 
 use made::{Experts, How, Probe, Ran, experts, run, shape, store, typed, values};
 
@@ -286,7 +287,7 @@ fn experts_split_over_two_ranks_with_the_shared_term_give_one_ranks_scores() {
     let toy = toy([true, true, false, false]).unwrap();
     let single = step(&toy, &Arch(&toy), plan(&toy));
     let catalog = toy.experts().catalog.clone();
-    let (requester, link) = rheon_transport_inproc::link();
+    let (requester, link) = inproc::link();
     let serving = {
         let catalog = Arc::clone(&catalog);
         thread::spawn(move || {
@@ -311,7 +312,7 @@ fn experts_split_over_two_ranks_with_the_shared_term_give_one_ranks_scores() {
         .find(|s| matches!(s.block, Block::Combine { .. }));
     assert_matches!(combine.unwrap().block, Block::Combine { shared: true, .. });
     toy.accepts(&split).unwrap();
-    let lowerer = rheon_plan::lowerer::<Backend, Toy, _>(&pass, &toy);
+    let lowerer = pass::lowerer::<Backend, Toy, _>(&pass, &toy);
     let ran = step(&toy, &(Arch(&toy), lowerer), split);
     drop(pass);
     assert!(serving.join().unwrap() > 0);
@@ -383,7 +384,7 @@ fn miswired(mut plan: StepPlan<Backend>) -> StepPlan<Backend> {
 /// `plan` split over two ranks by the expert-parallel pass.
 fn split(toy: &Toy, mut plan: StepPlan<Backend>) -> StepPlan<Backend> {
     let catalog = toy.experts().catalog.clone();
-    let (requester, _link) = rheon_transport_inproc::link();
+    let (requester, _link) = inproc::link();
     let placement = Placement::by_rule(0, [(0, COUNT)], |key| key.expert % 2);
     let pass = ExpertParallel::<Backend, Experts, _, _>::new(
         Arc::new(Backend::new()),

@@ -1754,7 +1754,6 @@ dependencies = [
  "rheon-layers-ssm",
  "rheon-mixers",
  "rheon-parallel-expert",
- "rheon-plan",
  "rheon-predict",
  "rheon-quant-fp",
  "rheon-quant-mlx",
@@ -1765,7 +1764,6 @@ dependencies = [
  "rheon-testing",
  "rheon-tokens",
  "rheon-transport",
- "rheon-transport-inproc",
  "rheon-transport-jaccl",
  "rheon-weights-safetensors",
  "serde",
@@ -1816,7 +1814,6 @@ dependencies = [
  "rheon-layers-residual",
  "rheon-layers-ssm",
  "rheon-parallel-expert",
- "rheon-plan",
  "rheon-predict",
  "rheon-quant-mlx",
  "rheon-sample",
@@ -1825,7 +1822,6 @@ dependencies = [
  "rheon-testing",
  "rheon-tokens",
  "rheon-transport",
- "rheon-transport-inproc",
  "rheon-transport-jaccl",
  "rheon-weights-safetensors",
  "serde",
@@ -1902,14 +1898,13 @@ dependencies = [
  "rheon-layers-ssm",
  "rheon-mixers",
  "rheon-parallel-expert",
- "rheon-plan",
  "rheon-predict",
  "rheon-sample",
  "rheon-sched-single",
  "rheon-states",
  "rheon-testing",
  "rheon-tokens",
- "rheon-transport-inproc",
+ "rheon-transport",
  "rheon-weights-safetensors",
  "serde",
  "serde_json",
@@ -2075,10 +2070,9 @@ dependencies = [
  "rheon-layers-ssm",
  "rheon-mixers",
  "rheon-parallel-expert",
- "rheon-plan",
  "rheon-states",
  "rheon-testing",
- "rheon-transport-inproc",
+ "rheon-transport",
  "rheon-weights-safetensors",
  "serde",
 ]
@@ -2193,18 +2187,8 @@ dependencies = [
  "rheon-experts",
  "rheon-layers-ffn",
  "rheon-layers-moe",
- "rheon-plan",
  "rheon-quant-mlx",
  "rheon-transport",
- "rheon-transport-inproc",
-]
-
-[[package]]
-name = "rheon-plan"
-version = "0.1.0"
-dependencies = [
- "rheon-backend-cpu",
- "rheon-core",
 ]
 
 [[package]]
@@ -2261,7 +2245,6 @@ dependencies = [
  "half",
  "rheon-core",
  "rheon-layers-base",
- "rheon-plan",
  "rheon-sample",
 ]
 
@@ -2346,14 +2329,6 @@ name = "rheon-transport"
 version = "0.1.0"
 dependencies = [
  "rheon-core",
-]
-
-[[package]]
-name = "rheon-transport-inproc"
-version = "0.1.0"
-dependencies = [
- "rheon-core",
- "rheon-transport",
 ]
 
 [[package]]

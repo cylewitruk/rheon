@@ -10,7 +10,7 @@ or configuration is checked when the engine is made, and numerical promises are 
 
 | Capability | Compile time (trait bounds) | Runtime (when made, or before a step) |
 | ---- | ---- | ---- |
-| Any plan pass | `Pass<B>` names its lowerer (`Pass::Lower`), which must lower the model's state (`Lower<B, A::State>`) and take its experts (`Takes<A::Experts>`); `rheon_plan::lowerer` checks both | Before each step, `lower::check` validates the plan and confirms that some lowerer owns every stage and knows the states it uses |
+| Any plan pass | `Pass<B>` names its lowerer (`Pass::Lower`), which must lower the model's state (`Lower<B, A::State>`) and take its experts (`Takes<A::Experts>`); `rheon_core::pass::lowerer` checks both | Before each step, `lower::check` validates the plan and confirms that some lowerer owns every stage and knows the states it uses |
 | `ExpertParallel` (`rheon-parallel-expert`): experts run on the rank that owns them; activations travel | links that send requests (`L: Requests`), a store for this rank's experts (`S: ExpertStore<B>`), a backend that combines (`MoeCombine`) and runs the model's experts; its lowerer takes only the experts it was made for | the model has experts; a link to every rank the placement names |
 | `Lookahead` (`rheon-predict`): guesses later layers' experts | a store (`S: ExpertStore<B>`) | the routers of the layers it guesses |
 | Guessing ahead with the model's own layer | the model drives drafts (`Drive<B>`, its `Draft`) | |
@@ -89,4 +89,4 @@ What it keeps:
 - A missing required part is a compile error, and each `with_*` step carries the bounds of the capability it adds.
 - Checks that depend on the model, hardware or configuration (placement against the hosts, memory sized to the
   budget) run once, when it builds.
-- The same code runs on one host (no links, or in-process ones from `rheon-transport-inproc`) or many.
+- The same code runs on one host (no links, or in-process ones from `rheon_transport::inproc`) or many.

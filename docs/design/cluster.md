@@ -34,9 +34,9 @@
 deadline, then wait for the reply into a caller buffer) and `Serves` (next request, `reply`, `fail`). Every reply is
 waited for with a deadline.
 
-| Crate | Link |
+| Where | Link |
 | ---- | ---- |
-| `rheon-transport-inproc` | Both ends in one process over channels, copying bytes. Parallelism tests run on it, on the CPU backend, with any rank count. Dropping the serving end fails waiting requests |
+| `rheon-transport`'s `inproc` module | Both ends in one process over channels, copying bytes. Parallelism tests run on it, on the CPU backend, with any rank count. Dropping the serving end fails waiting requests |
 | `rheon-transport-jaccl` | Two ranks on two hosts over `jaccl-rs` channels on Thunderbolt RDMA; rheon owns no verbs code. One channel for everything and, if asked for, one with small slots for decoded rows' requests and replies. The channel for everything copies bytes once each way; the small one, connected without copies (`Link::connect_zero_copy`), sends requests from registered memory, lands replies in pinned memory where the device reads them, and reads requests where they landed; the serving rank's replies are still copied into their send slots, as is an exchange that doesn't fit a small slot. If one channel stops, the other is aborted, so a ticket fails rather than waits. Its `fake` feature runs on `jaccl-rs`'s in-process transport, for tests without RDMA |
 
 ## Not built

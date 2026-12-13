@@ -21,9 +21,9 @@ use rheon_core::{
         Signature, Stage, StepPlan, ValueId, ValueKind,
     },
     lower::{Lower, LowerCx},
+    pass::{Pass, Takes},
 };
 use rheon_layers_moe::{MoeCombine, PickRows, RunsExperts, Sum};
-use rheon_plan::{Pass, Takes};
 use rheon_transport::{Lengths, Requests};
 
 use crate::{

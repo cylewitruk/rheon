@@ -28,6 +28,7 @@ use rheon_core::{
         StepShape, backward,
     },
     lower::{Arch, Lower, LowerCx},
+    pass::{self, Pass, Takes},
 };
 use rheon_experts::{Keep, OnDemand, Recording, Resident, SourceReader};
 use rheon_layers_attn::CacheRows;
@@ -41,11 +42,12 @@ use rheon_layers_moe::{
 use rheon_parallel_expert::{
     Copied, Exchange, ExpertParallel, FromCatalog, Landing, Placement, hear,
 };
-use rheon_plan::{Pass, Takes};
 use rheon_sample::{Chooser, Limit, Mode, Penalties, Pick, Reading, Sampling, TokenEngine};
 use rheon_sched_single::{Held, Observe, Read as EngineRead, Settings as EngineSettings};
-use rheon_transport::{Requests, Serves};
-use rheon_transport_inproc::{Requester, Server};
+use rheon_transport::{
+    Requests, Serves,
+    inproc::{self, Requester, Server},
+};
 
 use rheon_testing::grown::Grown;
 
@@ -2455,7 +2457,7 @@ where
     }
     let (cuts, landings) = Drive::cuts(model, &plan);
     let mut landings = landings.iter();
-    let lowerers = (Arch(model), rheon_plan::lowerer(passes, model));
+    let lowerers = (Arch(model), pass::lowerer(passes, model));
     step.encode_segmented(
         &queue,
         &plan,
@@ -4056,7 +4058,7 @@ fn serving(
 ) -> (BTreeMap<u16, Requester>, Vec<thread::JoinHandle<usize>>) {
     (1..ranks)
         .map(|rank| {
-            let (requester, link) = rheon_transport_inproc::link();
+            let (requester, link) = inproc::link();
             let late = if how.late { ranks - rank } else { 0 };
             let serving = Serving {
                 link,
@@ -4291,7 +4293,7 @@ impl Requests for Link {
 
 #[test]
 fn stopping_tells_every_rank_after_one_fails() {
-    let (requester, server) = rheon_transport_inproc::link();
+    let (requester, server) = inproc::link();
     let links = BTreeMap::from([(1, Link::Broken), (2, Link::Working(requester))]);
     let backend = Arc::new(Backend::new());
     let pass: ExpertParallel<Backend, Routed, Link, ()> =
@@ -4440,7 +4442,7 @@ fn lookahead(
 fn experts_guessed_ahead_on_both_ranks_change_no_tokens() {
     let want = conversation(&mut new_engine(settings()));
     let placement = placed(|key| key.expert % 2);
-    let (asks, serves) = rheon_transport_inproc::link();
+    let (asks, serves) = inproc::link();
     let theirs = placement.clone();
     let serving = thread::spawn(move || {
         let backend = Backend::new();
@@ -4534,7 +4536,7 @@ fn drafting_split<L: Requests + 'static>(
 fn both_guesses_on_both_ranks_change_no_tokens() {
     let want = conversation(&mut engine_of(not_guessing_model()));
     let placement = placed(|key| key.expert % 2);
-    let (asks, serves) = rheon_transport_inproc::link();
+    let (asks, serves) = inproc::link();
     let theirs = placement.clone();
     let serving = thread::spawn(move || {
         let backend = Backend::new();
@@ -4753,7 +4755,7 @@ fn a_lead_that_lacks_experts_learns_them_from_the_helper_and_gives_one_hosts_tok
     };
     let mut partial = made::weights();
     partial.tensors.retain(|name, _| !lacks(name));
-    let (requester, server) = rheon_transport_inproc::link();
+    let (requester, server) = inproc::link();
     let helper = thread::spawn(move || {
         let (backend, catalog, store) = (Backend::new(), catalog(), loaded::experts::<Backend>());
         let (names, tensors) = (
@@ -4895,12 +4897,10 @@ fn every_trained_stage_of_a_prompt_has_a_backward_on_one_rank_and_several() {
                 _ => None,
             });
             let placement = Placement::new(0, layers.collect());
-            let links = (1..ranks)
-                .map(|rank| (rank, rheon_transport_inproc::link().0))
-                .collect();
+            let links = (1..ranks).map(|rank| (rank, inproc::link().0)).collect();
             let pass: ExpertParallel<Backend, Routed, Requester, ()> =
                 ExpertParallel::new(Arc::new(Backend::new()), placement, links, ());
-            rheon_plan::Pass::run(&pass, &mut plan).unwrap();
+            Pass::run(&pass, &mut plan).unwrap();
         }
         let heads = plan.stages().iter().filter(|s| s.block == Block::Head);
         let seeds = Seeds {
@@ -5680,7 +5680,7 @@ mod escaped {
         (1..)
             .zip(escaping.iter().zip(slots))
             .map(|(rank, (&escaping, &slots))| {
-                let (requester, link) = rheon_transport_inproc::link();
+                let (requester, link) = inproc::link();
                 let server = thread::spawn(move || {
                     let (backend, weights) = (Backend::new(), weights(escaping));
                     let queue = backend.new_queue().unwrap();

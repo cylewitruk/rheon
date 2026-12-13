@@ -20,6 +20,7 @@ use rheon_core::{
     RecordArithmetic, Routing, Sequence, Step, TensorDesc, TensorSource, TensorView, best_token,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, Seeds, StepShape, backward},
     lower::Arch,
+    pass::Pass,
 };
 use rheon_experts::{Resident, SourceReader};
 use rheon_layers_base::{Embedding, Loader, OnDevice};
@@ -29,6 +30,7 @@ use rheon_predict::{Far, Gate, Lookahead};
 use rheon_sample::{Chooser, Limit, Mode, Penalties, Sampling, TokenEngine};
 use rheon_sched_single::{Engine, Settings as EngineSettings};
 use rheon_states::{KeptPaired, Or};
+use rheon_transport::inproc::{self, Requester};
 use rheon_weights_safetensors::Safetensors;
 use serde_json::Value;
 
@@ -1153,7 +1155,7 @@ fn split_guessing<G: Guesses + 'static>(
     let placement = Placement::by_rule(0, layers, rule);
     let (links, servers): (BTreeMap<_, _>, Vec<_>) = (1..ranks)
         .map(|rank| {
-            let (requester, link) = rheon_transport_inproc::link();
+            let (requester, link) = inproc::link();
             let (catalog, store) = held_store(&config);
             let server = thread::spawn(move || {
                 let backend = Backend::new();
@@ -1529,16 +1531,10 @@ fn every_trained_trunk_stage_of_a_prompt_has_a_backward_and_the_guessing_layer_n
                 _ => None,
             });
             let placement = Placement::new(0, layers.collect());
-            let links = (1..ranks)
-                .map(|rank| (rank, rheon_transport_inproc::link().0))
-                .collect();
-            let pass: ExpertParallel<
-                Backend,
-                Experts<Dense>,
-                rheon_transport_inproc::Requester,
-                (),
-            > = ExpertParallel::new(Arc::new(Backend::new()), placement, links, ());
-            rheon_plan::Pass::run(&pass, &mut plan).unwrap();
+            let links = (1..ranks).map(|rank| (rank, inproc::link().0)).collect();
+            let pass: ExpertParallel<Backend, Experts<Dense>, Requester, ()> =
+                ExpertParallel::new(Arc::new(Backend::new()), placement, links, ());
+            Pass::run(&pass, &mut plan).unwrap();
         }
         // The trunk's head scores; the layer that guesses has no seed here.
         let head = plan

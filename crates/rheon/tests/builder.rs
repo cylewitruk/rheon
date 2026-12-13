@@ -6,7 +6,6 @@
     unix,
     feature = "builder",
     feature = "cpu",
-    feature = "inproc",
     feature = "llama",
     feature = "qwen4",
     feature = "quant-mlx"
@@ -40,12 +39,11 @@ use rheon::{
     safetensors::{Checkpoint, Safetensors, write},
     sample::{Chooser, Limit, TokenEngine},
     sched_single::{self, Settings as EngineSettings},
-    transport_inproc,
+    transport::{Requests, inproc},
 };
 use rheon_arch_qwen4::testing::{folder as qwen4_folder, folder_of as qwen4_folder_of};
 use rheon_parallel_expert::Copied;
 use rheon_testing::{fixtures::Fixtures, folder::Folder as Made};
-use rheon_transport::Requests;
 #[cfg(all(feature = "glm5", feature = "chat"))]
 use {
     rheon::ready::glm5::Glm5,
@@ -236,7 +234,7 @@ fn two_ranks_reading(
     (lead, experts, lead_settings): (&Path, Option<&Path>, Settings),
     (helper, helper_settings): (&Path, Settings),
 ) -> (Result<Vec<u8>>, Result<rheon::ready::builder::Served>) {
-    let (requester, server) = transport_inproc::link();
+    let (requester, server) = inproc::link();
     let (lead_tensors, helper_tensors) = (
         Checkpoint::read(lead).unwrap(),
         Checkpoint::read(helper).unwrap(),
@@ -426,10 +424,10 @@ struct Seen {
 }
 
 /// A link to a rank in the same process that tells what was done with it.
-struct Watched(transport_inproc::Requester, Arc<Seen>);
+struct Watched(inproc::Requester, Arc<Seen>);
 
 impl Requests for Watched {
-    type Ticket = <transport_inproc::Requester as Requests>::Ticket;
+    type Ticket = <inproc::Requester as Requests>::Ticket;
 
     fn submit(
         &self,
@@ -469,7 +467,7 @@ impl Requesting<Backend> for Watched {
 /// further steps, that fails: it has linked first, and tells the other rank to stop, then closes the link.
 macro_rules! fails_after_linking {
     ($family:ty, $settings:expr, $helper:expr, $lead:expr $(, $step:ident($($arg:expr),*))*) => {{
-        let (asks, answers) = transport_inproc::link();
+        let (asks, answers) = inproc::link();
         let seen = Arc::new(Seen::default());
         let (lead_tensors, tensors) = (
             Checkpoint::read($lead.dir).unwrap(),

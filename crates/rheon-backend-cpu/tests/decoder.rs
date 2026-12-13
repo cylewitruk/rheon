@@ -1,5 +1,5 @@
-//! The step IR can describe GLM-5's layers: hyper-connected residuals, layers without experts, shared experts and
-//! a draft that starts from the backbone's final row.
+//! The step IR can describe hyper-connected residuals, layers without experts, shared experts and a draft that starts from
+//! the backbone's final row.
 
 use std::assert_matches;
 

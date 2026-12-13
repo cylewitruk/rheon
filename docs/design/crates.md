@@ -9,14 +9,14 @@ on directly.
 
 | Layer | Crates | Notes |
 | ---- | ---- | ---- |
-| Core | `core` (dtypes, tensors, errors, the step IR and its values, backend, store, sequence, architecture and capability traits), `plan` (plan passes) | No op families and no heavy dependencies. The IR lives in core because `Architecture::plan` returns it |
+| Core | `core` (dtypes, tensors, errors, the step IR and its values, plan passes, backend, store, sequence, architecture and capability traits) | No op families and no heavy dependencies. The IR lives in core because `Architecture::plan` returns it, and plan passes beside it, as its `pass` module |
 | Backends | `backend-cpu` (reference and tests), `backend-metal` (objc2-metal, vendored MLX kernels plus rheon's own; see [Backends](backends.md)), `backend-cuda` (cudarc; not yet run on a GPU), `queue` (what GPU queues share apart from encoding) | No `backend-mlx`: MLX's runtime stays out of rheon |
 | Formats | `quant-mlx` (MLX affine quantization), `quant-fp` (FP8 and FP4 with E8M0 block scales, and tables of rows with their scales), `weights-safetensors` (read, or memory-mapped with memmap2) | |
 | Layers | `layers-base`, `layers-embed`, `layers-attn`, `layers-ssm`, `layers-ffn`, `layers-moe`, `layers-residual` | Op-family traits and their default compositions. See [Layer families](#layer-families) |
 | Composed models | `states` (what a layer keeps of a sequence), `mixers` (what reads the past), `decoder` (a model made of parts) | Parts over the op families. See [Ready-made parts](ready-made.md) |
 | Architectures | `arch-deepseek4`, `arch-glm5`, `arch-llama`, `arch-qwen35`, `arch-qwen4` | One per model family |
 | Experts | `experts` (stores, readers, keep rules, stacked records; the store trait, `Slot` and `Lease` are in core), `experts-ssd` (reads records from a checkpoint's files, past the system cache on macOS and as whole blocks on Apple silicon, from one or more copies; writes contiguous copies), `predict` (guesses of later layers' experts) | See [Experts](experts.md) |
-| Cluster | `transport` (link traits), `transport-jaccl` (over `jaccl-rs`), `transport-inproc` (both ends in one process, for tests), `parallel-expert` | Parallelism crates are plan passes. See [Cluster](cluster.md) |
+| Cluster | `transport` (link traits; its `inproc` module is a link with both ends in one process, which the builder can put ranks on and tests use), `transport-jaccl` (over `jaccl-rs`), `parallel-expert` | Parallelism crates are plan passes. See [Cluster](cluster.md) |
 | Scheduling | `sched-single` (one conversation on one host: the plain engine) | |
 | Support | `settings` (layered settings, read strictly), `bench` (times, checks and compares parts of models), `testing` (what tests share that no family owns: values, buffers of any backend, folders, recorded bytes, a device backend's contract) | `testing` isn't published and depends on no backend or family. A family's or a crate's own fixtures are its `testing` feature |
 | Text and the program | `tokens` (tokenizers), `sample` (choosing a reply's tokens: greedy or sampled, penalties, a pick's limits; and the interface a conversation runner drives an engine by), `chat` (chat formats and the conversation runner), `serve` (`OpenAI`'s HTTP APIs over one engine thread), `cli` (the `rheon` program: `run`, `serve`, `migrate`, `verify`) | The program detects a folder's family and builds it with the facade's builder; DeepSeek-V4.1's isn't detected yet |
@@ -37,12 +37,12 @@ doesn't change for it unless the model needs a new block in the plan ([Execution
 
 | Crate | Holds | Depends on |
 | ---- | ---- | ---- |
-| `core` | What every engine needs: backends, buffers and completions, the plan and its values (`Routing`, `Picks`, `CombineOrder`), leases and stores, sequence state, `Architecture` | nothing in rheon |
+| `core` | What every engine needs: backends, buffers and completions, the plan, its values (`Routing`, `Picks`, `CombineOrder`) and its passes, leases and stores, sequence state, `Architecture` | nothing in rheon |
 | `layers-*` | Op-family traits (with `Backend` as supertrait), their default compositions, and the weight, state and shape descriptions they take. No kernels, no model names | `core`, `sample` (`layers-base`, for choosing tokens), and other `layers-*` for a family that spans them, without cycles |
 | `states`, `mixers`, `decoder` | Parts a model is composed of, generic over backend and format, built from op families | `core`, `layers-*`, each other |
 | `backend-*` | Kernels: an implementation of each family it supports, for each format it supports | `core`, `queue`; each `layers-*`, `quant-mlx` and `quant-fp` behind a cargo feature |
 | `arch-*` | One model family: config, weight names, layer order, sequence state, lowering of its own blocks, and its arithmetic contract | `core`, `layers-*`, the composed-model crates, `experts` for stacked records, another `arch-*` it extends, `tokens` and (behind a `chat` feature) `chat` for its text. Without its `testing` feature, never a backend or a concrete format; with it, its made-up models take formats (`quant-mlx`, `weights-safetensors`), `experts`' stores and `testing`, and still no backend |
-| Passes (`parallel-*`) | A rewrite of the plan and the lowering of the blocks it inserts | `core`, `plan`, the `layers-*` whose families it calls, `transport` |
+| Passes (`parallel-*`) | A rewrite of the plan and the lowering of the blocks it inserts | `core`, the `layers-*` whose families it calls, `transport` |
 
 - **A backend opts in per family and format.** `backend-metal` implements `layers-moe`'s traits for `Affine` when both
   its `moe` and `quant-mlx` features are on. A model's impl names the families it needs as bounds, so a missing one is a

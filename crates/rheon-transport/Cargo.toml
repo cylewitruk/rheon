@@ -1,6 +1,6 @@
 [package]
 name = "rheon-transport"
-description = "Links between ranks for rheon: requests with replies, and the end that serves them."
+description = "Links between ranks for rheon: requests with replies, the end that serves them, and a link with both ends in one process."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

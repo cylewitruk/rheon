@@ -19,6 +19,7 @@ use rheon_core::{
     capability::ExactOn,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueKind},
     lower::{Arch, Lower, LowerCx},
+    pass::{self, Pass as _},
     quant,
 };
 use rheon_experts::{MemoryReader, OnDemand, SourceReader};
@@ -27,8 +28,7 @@ use rheon_layers_moe::{
     ExactExperts, MoeExperts, Own, RunsExperts, Swiglu, pick_order, request, swiglu_shapes,
 };
 use rheon_parallel_expert::{ExpertParallel, Placement, pack, unpack};
-use rheon_plan::Pass as _;
-use rheon_transport_inproc::Requester;
+use rheon_transport::inproc::{self, Requester};
 
 const PARAMS: SwigluParams = SwigluParams {
     dtype: DType::F32,
@@ -394,7 +394,7 @@ where
     let of = |rank: u16| stored(catalog, tensors.of(|expert| expert % ranks == rank));
     let (links, servers): (BTreeMap<_, _>, Vec<_>) = (1..ranks)
         .map(|rank| {
-            let (requester, link) = rheon_transport_inproc::link();
+            let (requester, link) = inproc::link();
             let (catalog, store) = (Arc::clone(catalog), of(rank));
             let server = thread::spawn(move || {
                 let backend = Backend::new();
@@ -418,7 +418,7 @@ where
     let passes = ((), pass);
     passes.run(&mut plan).unwrap();
     change(&mut plan);
-    let lowerers = rheon_plan::lowerer::<Backend, Model<X>, _>(&passes, &model);
+    let lowerers = pass::lowerer::<Backend, Model<X>, _>(&passes, &model);
     let split = run_on(&plan, &(Arch(&model), lowerers), rows, &routes);
     drop(passes);
     let answered = servers.into_iter().map(|server| server.join().unwrap());
@@ -661,7 +661,7 @@ fn ranks_of_plain_and_escaped_experts_give_one_plain_ranks_rows() {
             store().unwrap(),
         );
         pass.run(&mut plan).unwrap();
-        let lowerer = rheon_plan::lowerer::<Backend, Model, _>(&pass, &model);
+        let lowerer = pass::lowerer::<Backend, Model, _>(&pass, &model);
         let got = run(&plan, &(Arch(&model), lowerer), &x, &route);
         drop(pass);
         let answered: Vec<usize> = servers.into_iter().map(|s| s.join().unwrap()).collect();
@@ -678,7 +678,7 @@ fn serving(
     (1..)
         .zip(escaped.iter().zip(slots))
         .map(|(rank, (&escaped, &slots))| {
-            let (requester, link) = rheon_transport_inproc::link();
+            let (requester, link) = inproc::link();
             let server = thread::spawn(move || {
                 let tensors = all_wide(escaped);
                 let catalog = wide_catalog(&tensors);
@@ -823,7 +823,7 @@ mod unquantized {
     /// its links, and it has no store.
     fn rewriting(ranks: u16) -> ExpertParallel<Backend, Plain, Requester, ()> {
         let placement = Placement::by_rule(0, [(0, 8), (1, 8)], |key| key.expert % ranks);
-        let links = (1..ranks).map(|rank| (rank, rheon_transport_inproc::link().0));
+        let links = (1..ranks).map(|rank| (rank, inproc::link().0));
         ExpertParallel::new(Arc::new(Backend::new()), placement, links.collect(), ())
     }
 

@@ -2,9 +2,11 @@
 //!
 //! The first form copies bytes on both sides. A link with registered memory adds to it: requests sent from where they were packed,
 //! replies that land in pinned memory where the device reads them ([`Lands`]), and requests read where they landed
-//! ([`ServesInPlace`]).
+//! ([`ServesInPlace`]). [`inproc`] has a link with both ends in one process.
 
 #![forbid(unsafe_code)]
+
+pub mod inproc;
 
 use std::{ops::Range, sync::Arc, time::Instant};
 

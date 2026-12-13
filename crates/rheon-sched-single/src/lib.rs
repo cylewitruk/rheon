@@ -16,10 +16,10 @@ use rheon_core::{
     NOT_A_NUMBER, Queue, ReadBack, Result, Sequence, SequenceState, Step, Submitted, best_token,
     ir::{Bindings, Block, Bound, PlanCtx, Scored, Stage, StepPlan, StepShape, ValueId, ValueKind},
     lower::{Arch, Lower},
+    pass::{self, Pass, Takes},
     sequence::Cut,
 };
 use rheon_layers_base::{BestTokens, Choices, Choosing, ChoosingOn, OnHost, Outcome, Picker, load};
-use rheon_plan::{Pass, Takes};
 pub use rheon_sample::Read;
 use rheon_sample::{
     Chooser, Limit, Logprobs, Penalties, Pick, Reading, TokenEngine, choose_counted, counts,
@@ -760,7 +760,7 @@ where
         let mut decided_device = None;
         let lowerers = (
             Arch(model),
-            rheon_plan::lowerer::<B, A, P>(&self.passes, model),
+            pass::lowerer::<B, A, P>(&self.passes, model),
             picker,
             choices,
         );

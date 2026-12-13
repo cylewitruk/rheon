@@ -44,13 +44,11 @@ rheon-backend-cpu = { workspace = true, features = ["attn", "ffn", "moe", "quant
 rheon-experts.workspace = true
 jaccl-rs.workspace = true
 rheon-parallel-expert.workspace = true
-rheon-plan.workspace = true
 rheon-predict.workspace = true
 rheon-sample.workspace = true
 rheon-quant-mlx.workspace = true
 rheon-sched-single.workspace = true
 rheon-transport.workspace = true
-rheon-transport-inproc.workspace = true
 rheon-transport-jaccl = { path = "../rheon-transport-jaccl", features = ["fake"] }
 rheon-testing.workspace = true
 rheon-weights-safetensors.workspace = true

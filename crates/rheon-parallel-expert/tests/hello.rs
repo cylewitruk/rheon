@@ -10,7 +10,7 @@ use rheon_core::{
 use rheon_experts::{Stacked, Stacks};
 use rheon_parallel_expert::{FromCatalog, Placement, agree, described, hear, tell};
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, palette::Palette};
-use rheon_transport::Requests as _;
+use rheon_transport::{Requests as _, inproc};
 
 /// Experts of three matrices: two of `[16, 32]`, then one of `[32, 32]`.
 struct Kind;
@@ -144,7 +144,7 @@ fn placement(layers: u16, experts: usize) -> Placement {
 /// What a serving rank's hello came to, on a thread of its own: answered from `catalog` and `tensors`, agreeing to `b"same"`, ready
 /// unless `ready` says not.
 fn serving<Q: QuantFormat>(
-    server: rheon_transport_inproc::Server,
+    server: inproc::Server,
     (catalog, tensors, names): (ExpertCatalog<Experts<Q>>, Source, Vec<LayerNames>),
     ready: Result<()>,
 ) -> thread::JoinHandle<Result<Option<Placement>>>
@@ -177,7 +177,7 @@ fn catalogs_from_descriptions_are_the_whole_folders() {
     let partial = whole.without(|name| {
         name.contains("l1.") || name.contains("l0.experts.1.") || name.contains("l0.experts.33.")
     });
-    let (requester, server) = rheon_transport_inproc::link();
+    let (requester, server) = inproc::link();
     let serving = serving(
         server,
         (
@@ -220,7 +220,7 @@ fn a_layer_of_every_expert_id_is_described_to_its_last() {
             .collect(),
         optional: false,
     }];
-    let (requester, _server) = rheon_transport_inproc::link();
+    let (requester, _server) = inproc::link();
     let all = Everything(vec![0; 32 * 32 * 2]);
     assert!(
         described(&requester, &Dense, &all, &names)
@@ -234,7 +234,7 @@ fn hosts_that_disagree_or_lack_what_is_needed_both_fail() {
     let names = names(2, 4, false);
     let whole = dense(&names, &[]);
     let start = |ready| {
-        let (requester, server) = rheon_transport_inproc::link();
+        let (requester, server) = inproc::link();
         let serving = serving(
             server,
             (
@@ -358,7 +358,7 @@ fn stacked_experts_keep_their_own_quantization_when_described() {
         stacks: stacks(),
     };
     let want = catalog(&format, &whole, &names);
-    let (requester, server) = rheon_transport_inproc::link();
+    let (requester, server) = inproc::link();
     let serving = thread::spawn(move || {
         let catalog = catalog(&format, &whole, &names);
         let mut answers = FromCatalog {
@@ -484,7 +484,7 @@ fn described_by_a_peer(
     whole: Stacked<Source>,
     names: &[LayerNames],
 ) -> ExpertCatalog<Experts<Affine>> {
-    let (requester, server) = rheon_transport_inproc::link();
+    let (requester, server) = inproc::link();
     let (theirs, held) = (format.clone(), names.to_vec());
     let serving = thread::spawn(move || {
         let catalog = catalog(&theirs, &whole, &held);

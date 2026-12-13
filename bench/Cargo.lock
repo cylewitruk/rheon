@@ -1055,7 +1055,6 @@ dependencies = [
  "rheon-layers-residual",
  "rheon-layers-ssm",
  "rheon-parallel-expert",
- "rheon-plan",
  "rheon-predict",
  "rheon-quant-mlx",
  "rheon-sample",
@@ -1272,15 +1271,7 @@ version = "0.1.0"
 dependencies = [
  "rheon-core",
  "rheon-layers-moe",
- "rheon-plan",
  "rheon-transport",
-]
-
-[[package]]
-name = "rheon-plan"
-version = "0.1.0"
-dependencies = [
- "rheon-core",
 ]
 
 [[package]]
@@ -1333,7 +1324,6 @@ dependencies = [
  "half",
  "rheon-core",
  "rheon-layers-base",
- "rheon-plan",
  "rheon-sample",
 ]
 

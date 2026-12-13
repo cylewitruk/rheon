@@ -1,7 +1,5 @@
 //! Both ends of a link in one process, by channels, copying bytes. Dropping the serving end fails the requests that wait.
 
-#![forbid(unsafe_code)]
-
 use std::{
     sync::{
         Mutex, PoisonError,
@@ -11,6 +9,8 @@ use std::{
 };
 
 use rheon_core::{Error, Result};
+
+use crate::{Request, Requests, Serves};
 
 /// What a requester sends.
 enum Message {
@@ -65,7 +65,7 @@ fn late() -> Error {
     Error::Backend("a link's deadline passed".into())
 }
 
-impl rheon_transport::Requests for Requester {
+impl Requests for Requester {
     type Ticket = Ticket;
 
     fn submit(
@@ -113,7 +113,7 @@ impl rheon_transport::Requests for Requester {
     }
 }
 
-impl rheon_transport::Request for Incoming {
+impl Request for Incoming {
     fn tag(&self) -> u64 {
         self.tag
     }
@@ -123,7 +123,7 @@ impl rheon_transport::Request for Incoming {
     }
 }
 
-impl rheon_transport::Serves for Server {
+impl Serves for Server {
     type Request = Incoming;
 
     fn next(&self, until: Option<Instant>) -> Result<Option<Incoming>> {
@@ -162,8 +162,6 @@ impl rheon_transport::Serves for Server {
 #[cfg(test)]
 mod tests {
     use std::{assert_matches, thread};
-
-    use rheon_transport::{Request as _, Requests as _, Serves as _};
 
     use super::*;
 
