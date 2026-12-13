@@ -31,10 +31,13 @@
   wanted, is an adapter over the object-safe `EngineApi` ([Composition](composition.md#dispatch-boundaries)).
 - **Right, and the same every time.** Close to the model's public reference code, within published limits. On qualified
   paths, how a prompt is cut, who shares a step and which host computes a part changes no byte ([Numbers](numbers.md)).
-- **Memory safety.** `unsafe` lives only in the GPU backends and in FFI calls (such as `rheon-experts-ssd` turning off
-  the system cache for a file), each block with its invariant written down. Mapping a weights file is an `unsafe fn`
-  whose caller promises the file won't change; reading the file instead is safe. Every other crate except the CPU
-  backend has `#![forbid(unsafe_code)]`, a default to lift only if a measured optimization needs it.
+- **Memory safety.** `unsafe` lives in the backends, in FFI calls and aligned buffers (such as `rheon-experts-ssd` turning
+  off the system cache for a file), and where memory is given to a link, each block with its invariant written down. Mapping
+  a weights file is an `unsafe fn` whose caller promises the file won't change; reading the file instead is safe. Every crate
+  under `crates/` has `#![forbid(unsafe_code)]` but the three backends, `rheon-experts-ssd`, `rheon-weights-safetensors`,
+  `rheon-cli` (which maps a checkpoint), and `rheon-core` and `rheon-transport-jaccl`, which deny it outside one module each:
+  `pins` (pinned memory's `unsafe` trait, method and constructor) and the module that gives memory to `jaccl-rs`. It is a
+  default to lift only if a measured optimization needs it.
 
 ## Non-goals
 

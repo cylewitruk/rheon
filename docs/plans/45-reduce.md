@@ -62,8 +62,7 @@ Beyond that, CI passing is the bar.
 | 6 | [Numbers measured again](#6-numbers-measured-again) | Steps 3 and 4 |
 | 7 | [Plans closed](#7-plans-closed) | Step 1; a plan whose numbers are measured again, step 6 |
 
-Numbers 42 to 44 belong to plans in a pull request of their own; if they don't land first, this plan takes the next free
-number, as the agent guide says.
+Numbers 42 to 44 are plans that landed in a pull request of their own.
 
 ## 1. The documents corrected
 
@@ -71,7 +70,7 @@ Corrections only; nothing is deleted in this step.
 
 | Where | What it says | What is so |
 | ---- | ---- | ---- |
-| `README.md` | Two families, no real model run | Five families; two real checkpoints |
+| `README.md` | Two families, no real model run | Five families; two real checkpoints, and a third by token ids |
 | [Roadmap](../roadmap.md) | Training planned; DeepSeek-V4.1 at step 3; paletted scales at step 4; adapters missing | [Status](../status.md) and the plans have each further |
 | [Status](../status.md) | "Last checked" before thirteen later edits; finished work under "In progress"; Qwen4 "the same greedy picks as transformers" | The record has the prompt's picks and ten decoded tokens the same, then a difference |
 | [Training](../design/training.md) | "None of this is built" | Backward plans, LoRA on three backends, a trainer |
@@ -81,10 +80,10 @@ Corrections only; nothing is deleted in this step.
 | [Overview](../design/overview.md) | Every crate but the backends has `#![forbid(unsafe_code)]` | The program, core, the disk reader, the RDMA transport and safetensors don't |
 | [Cluster](../design/cluster.md) | The link over RDMA copies messages | Its small channel doesn't; the large one still does |
 | [Execution](../design/execution.md) | A 15% slowdown, as if rheon's | A prototype's; the roadmap says so |
-| Older plans | "Lead" and "helper"; chip models | The routing and serving ranks; a hardware class |
+| Older plans | "Lead" and "helper" | The routing and serving ranks. Chip models stay, with their memory, where they bear on a number |
 
-**Measurements.** `docs/benchmarks/<subject>/` (experts, backends, each family, text and serving) takes a plan's measured sections
-whole, each with its workload, hardware class and revision where one was recorded. The subject's `README.md` indexes them; a
+**Measurements.** `docs/benchmarks/<subject>/` (experts, backends, each family, text, serving and training) takes a plan's measured sections
+whole, each with its workload, hardware and revision where one was recorded. The subject's `README.md` indexes them; a
 design document keeps the conclusion and links the record.
 
 **A plan's life,** added to the agent guide; the port-model template and the two skills that say where results are written change

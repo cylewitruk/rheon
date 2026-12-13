@@ -70,7 +70,8 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
   `DraftInput` joins it with the next tokens' embeddings, so the draft never reruns the backbone. With `decided`, the
   device also decides what a check keeps. `Best` picks each row's token on the device.
 - **Shared experts** are a `FeedForward` stage beside the routed experts, joined by `Add` after the combine, so the
-  shared output is added once, after the ordered, rounded routed sum. Expert parallelism rewrites only `Moe`.
+  shared output is added once, after the ordered, rounded routed sum; or, where the model says so (`Moe`'s `shared`,
+  DeepSeek-V4.1's), a last term of the experts' `f32` sum, before it rounds. Expert parallelism rewrites only `Moe`.
   `MoeShared` is the fused form; the fusion pass that would produce it isn't built.
 - **Token parts.** `TokenIds` gives the ids by which a part reads its tables, the host gathers those rows, and
   `TokenRows` adds them to the streams; `TokenStreams` is the same with tables on the device. `Router { tokens }`
@@ -189,8 +190,8 @@ retirement rules.
   can add a storage landing between an exact device selection and its consumer. Count backend-internal synchronization
   separately, including host validation of device picks inside a batch.
 - **Judge by the latest branch.** Sending peer requests as soon as the route is known is measured, not a rule: staging
-  them later shortened local work but lengthened the peer branch more, and decode got 15% slower on two Apple silicon
-  hosts. A scheduling change is judged by the latest branch finish time per layer.
+  them later shortened local work but lengthened the peer branch more, and decode got 15% slower in the reference
+  prototype, on two Apple silicon hosts. A scheduling change is judged by the latest branch finish time per layer.
 - **Device-side waits only on independent producers.** A GPU-side wait is allowed only on a producer that progresses
   independently of the waiting queue: an I/O lane, or a peer reply whose producing work isn't queued behind any wait
   for it. Otherwise submission is gated on the host.

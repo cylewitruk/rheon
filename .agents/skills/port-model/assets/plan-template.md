@@ -1,7 +1,9 @@
 # <Model or family>
 
-<!-- Copy to docs/plans/NN-<name>.md, with NN the next free number on main. Delete the comments. Write in the repository's plain
-style: short sentences, tables, no narrative. -->
+<!-- Copy to docs/plans/NN-<name>.md, with NN the number after the highest ever used on main, closed plans included. Delete the
+comments. Write in the repository's plain style: short sentences, tables, no narrative. The plan is open while something designed in
+it isn't built; it closes in the change that moves its contracts into docs/design/ and its measurements into docs/benchmarks/, says
+where what was still open went, and moves the links to it. -->
 
 <What the model is, in two or three sentences, against the nearest family rheon already runs: what it keeps, what it adds. What this
 plan adds, each as a capability other families can use.>
@@ -48,7 +50,7 @@ unlike families: which would use it, which wouldn't, why that is fine. Its speed
 | 1 | | |
 
 <!-- Each step below gets "### <Step> (step N, as designed)" when its design is reviewed, and "### <Step> (step N)" with what was
-built, measured and where tests ran, when it is adopted. -->
+built and where tests ran, when it is adopted. What was measured is a record in docs/benchmarks/<subject>/, linked from the step. -->
 
 ## Not in this plan
 

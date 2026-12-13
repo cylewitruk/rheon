@@ -199,7 +199,8 @@ says. One build; three arms on both ranks:
 - **The mixed prompts** then check a win, each prompt run plain before the swap and paletted after it, paired by prompt, the same
   rule over the set's relative changes, before the preset's copies become paletted, by a migration the preset documents.
 
-The numbers go into [experts](../design/experts.md#why-measured) either way.
+The numbers go into [`docs/benchmarks/experts/`](../benchmarks/experts/README.md) either way; the design's
+[experts](../design/experts.md#why-measured) keeps the conclusion.
 
 ### Measured: two hosts' decode
 

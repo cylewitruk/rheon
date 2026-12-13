@@ -1,6 +1,6 @@
 # More from several hosts
 
-Step 11 of the [roadmap](../roadmap.md). With [expert parallelism](03-expert-parallel.md), one host leads and the others compute their own experts. This plan lists ways to get more out of the same hosts, in the order to try them.
+Step 11 of the [roadmap](../roadmap.md). With [expert parallelism](03-expert-parallel.md), one host routes and the others compute their own experts. This plan lists ways to get more out of the same hosts, in the order to try them.
 
 **Needs first:** expert parallelism running, with marks on every host.
 
@@ -22,7 +22,7 @@ Look at the whole path of a layer, and at what *ended last*:
 
 | Seen | Likely cause | What helps |
 | ---- | ---- | ---- |
-| Another host starts late | The lead sent late | [Plan 5](05-routed-layer.md) |
+| Another host starts late | The routing rank sent late | [Plan 5](05-routed-layer.md) |
 | Another host waits for its disk | Wrong experts in memory | [Plan 6](06-loading-experts.md), or other shares |
 | One host computes longest, again and again | Uneven shares | Better shares, copies |
 | Messages wait in line | The other host hasn't made room, or is busy | [Plan 3](03-expert-parallel.md)'s limits, other shares |
@@ -58,7 +58,7 @@ An expert may have several possible hosts. That is not the same as being in memo
 | **may** compute it: it has a checked copy on disk | Disk space |
 | **has** it in memory | A slot, which something else can't have |
 
-**First stage:** for each chunk or wave, an expert gets *one* host, which computes all its picks. Splitting them would load it twice and send rows twice. The choice uses what the lead knows: what each host already got in this layer, and what it probably has in memory.
+**First stage:** for each chunk or wave, an expert gets *one* host, which computes all its picks. Splitting them would load it twice and send rows twice. The choice uses what the routing rank knows: what each host already got in this layer, and what it probably has in memory.
 
 **Second stage:** the choice also uses how fast hosts have been lately, with loads, waiting and messages. It changes slowly, so that work doesn't swing back and forth. A host that gets no copies' work is fine.
 
@@ -80,7 +80,7 @@ It is worth trying only when much is sent: prompts, or many rows.
 
 ## 4. Splitting conversations: what its plan must settle
 
-Every host leads some conversations and computes experts for all. In the prototype, this paid with 8 to 16 conversations, in runs that also changed other things.
+Every host routes some conversations and computes experts for all. In the prototype, this paid with 8 to 16 conversations, in runs that also changed other things.
 
 | Question | Why |
 | ---- | ---- |
@@ -88,7 +88,7 @@ Every host leads some conversations and computes experts for all. In the prototy
 | When two hosts' work may share a launch | Same model, layer, layout and arithmetic, and only if both are ready |
 | A cancel in a shared launch | One part is thrown away, and the other goes on |
 | Memory for both roles | Weights, states and messages, on each host |
-| A host that leads but has no experts | It still needs a link to those that do. Only a host that neither asks nor answers for experts needs none |
+| A host that routes but has no experts | It still needs a link to those that do. Only a host that neither asks nor answers for experts needs none |
 
 Tested with one slot and one message each way, and with three hosts in a circle.
 

@@ -1,9 +1,10 @@
-<!-- A measured result, as it goes into a plan step and docs/status.md. Use the form that fits; delete the other and the comments.
+<!-- A measured result, as it goes into docs/benchmarks/<subject>/, linked from its plan step and docs/status.md. Use the form that
+fits; delete the other and the comments.
 Name raw results by a public-safe identifier; private run-folder names stay in the step record. -->
 
 ## A whole model
 
-Measured on <hardware by public class and topology>, source `<revision>`, checkpoint `<repository>@<revision>` (<precision, or the
+Measured on <hardware by chip, memory and topology>, source `<revision>`, checkpoint `<repository>@<revision>` (<precision, or the
 converted artifact's identity>), arithmetic profile <profile>; <prompt: length and kind>, <greedy or sampled>, <tokens out>; <runs>
 runs an arm, arms alternating, <cold or warm>; <the timing window, e.g. ms a token over the last 128>. Settings that differ from the
 defaults: <…>.
@@ -18,7 +19,7 @@ What it shows: <one or two sentences>. Not measured yet: <…>. Raw results: <id
 
 ## A component
 
-Measured on <hardware by public class>, source `<revision>`, arithmetic profile <profile>; <runs> runs a form, forms alternating;
+Measured on <hardware by chip and memory>, source `<revision>`, arithmetic profile <profile>; <runs> runs a form, forms alternating;
 <the timing unit and statistic, e.g. µs elapsed a call, p50 and p95>.
 
 | Form | Case (shape) | Dtype and layout | Elapsed time (unit, statistic) | Checker |

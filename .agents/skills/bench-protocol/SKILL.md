@@ -25,7 +25,8 @@ A number without its workload, revision and spread isn't evidence.
 - **Nothing else on the machine.** Confirm the GPU is idle; no compiling and no other GPU or disk work during timing runs. Short
   correctness tests may run beside long non-timing jobs.
 - **Pilot first.** One short run of each arm to catch a broken arm before the long ones.
-- **Hardware is data.** Describe hosts by public class (for example "an Apple silicon host with 64 GB"), never by a private name.
+- **Hardware is data.** Describe each host by its chip and memory (for example "an Apple M4 Max (64 GB)"), never by a private
+  name.
 
 ## Arms
 
@@ -88,12 +89,13 @@ details.
 
 ## Recording
 
-Write each result into the plan step and [`docs/status.md`](../../../docs/status.md) in the same change, with
-[the results template](assets/results.md) (one form for a whole model, one for a component): the workload or case, the hardware by
-class and topology, the source and checkpoint revisions, the arithmetic profile, settings that differ from the defaults, the table
-of arms with ranges, and what it shows and what isn't measured yet. In published docs, name raw results by a public-safe identifier;
-keep private run-folder names in the step record. Credit the whole
-path's gain until a control isolates the cause.
+Write each result as a record in [`docs/benchmarks/<subject>/`](../../../docs/benchmarks/README.md): a file named for what it
+measures, listed in the subject's `README.md`. Use [the results template](assets/results.md) (one form for a whole model, one for a
+component): the workload or case, the hardware by chip, memory and topology, the source and checkpoint revisions, the arithmetic
+profile, settings that differ from the defaults, the table of arms with ranges, and what it shows and what isn't measured yet. In
+the same change, the plan's step links the record and [`docs/status.md`](../../../docs/status.md) gives its number with a link to
+it. In published docs, name raw results by a public-safe identifier; keep private run-folder names in the step record. Credit the
+whole path's gain until a control isolates the cause.
 
 When rheon replaces an earlier tool for a number, update every doc that credits the old tool.
 

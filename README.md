@@ -3,12 +3,13 @@ A fast, modular LLM inference engine in Rust. Compose only what you need: backen
 
 ## Status
 
-Early development: not ready to use. Apple silicon is the first target. What exists so far is a CPU backend that runs two model families whole, most layers of one of them on Metal, and loading experts on demand, tested with small made-up models. No real model has been run yet.
+Early development: not ready to use. Apple silicon is the first target. Five model families run whole on small made-up models: all five on the CPU backend, four on Metal and four on CUDA, whose kernels haven't run on a GPU yet. Two real checkpoints run on Metal, GLM-5.3-Flash and Qwen4-35B-A3B, on one host or two, with experts read from disk on demand. A third, DeepSeek-V4.1-Flash-1017, decodes by token ids on one host, not yet through the `rheon` program.
 
 | Read | For |
 | ---- | ---- |
-| [Status](docs/status.md) | What is done, in progress, waiting and dropped |
+| [Status](docs/status.md) | What runs, the latest numbers, what is in progress and what waits |
 | [Roadmap](docs/roadmap.md) | What comes next |
+| [Benchmarks](docs/benchmarks/README.md) | What was measured, by subject |
 | [Numbers and speed](docs/plans/00-numbers-and-speed.md) | What rheon promises, and how it is checked |
 | [Design](docs/design/overview.md) | How it is built |
 | [Model families](docs/design/families.md) | What different models need, and what is there |

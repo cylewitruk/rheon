@@ -1,8 +1,8 @@
 # Model families
 
 rheon is for language models of *any* family: DeepSeek, Gemma, GLM, gpt-oss, Kimi, Llama, Mamba, MiniMax, Mistral, Nemotron, Qwen
-and those that come next. Four run today: GLM-5 and Qwen4 on real checkpoints, Qwen3.5 with experts and Llama made-up (see
-[status](../status.md)).
+and those that come next. Five run today: GLM-5 and Qwen4 on real checkpoints, DeepSeek-V4.1 on its real checkpoint by token
+ids only, Qwen3.5 with experts and Llama made-up (see [status](../status.md)).
 
 The models built first make it easy to take their habits for rules. This page is the reminder.
 
@@ -19,18 +19,18 @@ The models built first make it easy to take their habits for rules. This page is
 ## What families need
 
 [Ready-made parts](ready-made.md) lists the same by slot, with the types. Names are examples, from the public code; variants of a
-family differ. "All backends" is CPU, Metal and CUDA.
+family differ. "All backends" is CPU, Metal and CUDA; CUDA's kernels haven't run on a GPU yet.
 
 | Need | For example | In rheon |
 | ---- | ---- | ---- |
 | **Reading the past** | | |
 | Attention with shared key heads, and positions by rotation | Gemma, gpt-oss, Llama, MiniMax, Mistral, Nemotron, Qwen | Built, all backends. Llama, Qwen3.5, Qwen4 |
-| A learned score beside those of the keys (a sink) | DeepSeek-V4.1, gpt-oss | Built, all backends. DeepSeek-V4.1 (CPU) |
-| A cache that several layers share | DeepSeek-V4.1, Gemma 3n | Built: a state has one layer that writes it and any that read it. DeepSeek-V4.1 (CPU) |
+| A learned score beside those of the keys (a sink) | DeepSeek-V4.1, gpt-oss | Built, all backends. DeepSeek-V4.1 |
+| A cache that several layers share | DeepSeek-V4.1, Gemma 3n | Built: a state has one layer that writes it and any that read it. DeepSeek-V4.1 (all backends) |
 | Norms of queries and keys | Gemma 3, MiniMax-M2, Qwen3 | Built (RMS per head). Qwen3.5, Qwen4 |
-| A window that slides, in some layers | DeepSeek-V4.1, Gemma 3, gpt-oss | Built, all backends. DeepSeek-V4.1 (CPU) |
+| A window that slides, in some layers | DeepSeek-V4.1, Gemma 3, gpt-oss | Built, all backends. DeepSeek-V4.1 |
 | Latent attention | DeepSeek-V3, GLM-5, Kimi K2 | Built, without positions, all backends. GLM-5 |
-| Attention to keys that an index chooses | DeepSeek-V3.2, DeepSeek-V4.1, GLM-5, Mistral Large 4, MiniMax-M3 | Three kinds: GLM-5's pooled blocks (all backends), Qwen4's mean keys of blocks (CPU, Metal), DeepSeek-V4.1's compressed entries with candidate blocks (CPU) |
+| Attention to keys that an index chooses | DeepSeek-V3.2, DeepSeek-V4.1, GLM-5, Mistral Large 4, MiniMax-M3 | Three kinds: GLM-5's pooled blocks (all backends), Qwen4's mean keys of blocks (CPU, Metal), DeepSeek-V4.1's compressed entries with candidate blocks (all backends) |
 | Recurrent layers: selective scans | Mamba, Mamba 2, Nemotron-H | Not built |
 | Recurrent layers: others | GLM-5, Kimi Linear, Qwen3-Next, MiniMax-01 | Delta (GLM-5) and gated delta (Qwen3.5, Qwen4), all backends |
 | **Layers** | | |
@@ -39,7 +39,7 @@ family differ. "All backends" is CPU, Metal and CUDA.
 | Attention and a recurrent part side by side | Falcon-H1 | Not built: a layout has no place for parts side by side |
 | A norm before *and* after a part | Gemma 2 and 3 | Not built: a residual has one norm, before |
 | One stream | Most | Built, all backends |
-| Several streams | DeepSeek-V4, DeepSeek-V4.1, GLM-5, Qwen4 | Built: GLM-5's hyper-connections (all backends), DeepSeek-V4.1's with `pre` carried (CPU), Qwen4's gated streams (CPU, Metal) |
+| Several streams | DeepSeek-V4, DeepSeek-V4.1, GLM-5, Qwen4 | Built: GLM-5's hyper-connections (all backends), DeepSeek-V4.1's with `pre` carried (all backends), Qwen4's gated streams (CPU, Metal) |
 | **Feed-forward and experts** | | |
 | Gated, SiLU | Most | Built, all backends |
 | Gated, GELU | Gemma | Not built |
@@ -54,7 +54,7 @@ family differ. "All backends" is CPU, Metal and CUDA.
 | Embeddings that are also the head | Gemma, small Llama and Qwen | Built |
 | Scaled embeddings, squashed scores | Gemma | Not built |
 | Inputs that go to every layer | Gemma 3n, Gemma 4 | Not built |
-| Embeddings of a row's last tokens (n-grams) | DeepSeek-V4.1, Qwen4 | Built: Qwen4 (CPU, Metal), DeepSeek-V4.1 of compressed ids, tables from the host (CPU) |
+| Embeddings of a row's last tokens (n-grams) | DeepSeek-V4.1, Qwen4 | Built: Qwen4 (CPU, Metal), DeepSeek-V4.1 of compressed ids, tables from the host (all backends) |
 | An extra layer that guesses the next token | DeepSeek-V3, GLM-5, Qwen4 | Built. GLM-5, Qwen4 |
 | Biases in products | gpt-oss | Built |
 | Other norms | gpt-oss, Nemotron | Not built |
@@ -67,5 +67,4 @@ family differ. "All backends" is CPU, Metal and CUDA.
 | Metal runs only SwiGLU experts | Metal's steps for experts written in steps, as the CPU and CUDA have |
 | Latent attention has no positions, and isn't a choice of `Attention` | Latent keys as a `Keys` choice, with a rotated part |
 | A residual has one norm, before | A second, optional one, with the first model that has it |
-| Guessing experts ahead reads sigmoid routers only | Guesses through the model's own route |
 | GLM-5 is an architecture of its own, not a `Decoder` | Its latent attention and hyper-connections as decoder choices |

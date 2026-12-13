@@ -644,14 +644,14 @@ sizes alone.
   Guessing ahead with the layer that guesses is reported apart. The trial of tiled products (step 8) runs here, by prompt speed.
   Versions and commands are kept with the numbers.
 
-**As built (step 10), so far.** `rheon::ready::qwen4` (feature `ready-qwen4`) puts Qwen4 together on Metal alone, as the lead or as
-the helper, from the checkpoint's own folder: experts streamed as they're picked (`Disks::open_stacked` with `qwen4::stacks()`, which
-reads the gate's and the up's halves of `gate_up_proj`), tables on disk, the hash checked against the checkpoint's buffers. 4-bit
-experts are written once by `qwen4-quantize` (`AffineParams::quantize`, MLX's layout: `mlp.switch_mlp.*`, one file a layer, 18.6 GB)
-and read from their own folder layered over the checkpoint (`Layered`), as `Affine` overrides for exactly those matrices; everything
-else stays as stored. `load.preload` loads the experts a host runs before it starts, as many as its room holds. What it shares with
-GLM-5's engine is in `ready::metal`; `ready::decode` times a run; `examples/qwen4` is the program. The second host holds a copy of the
-checkpoint's files.
+**As built (step 10), so far.** `rheon::ready::qwen4` (feature `ready-qwen4`) puts Qwen4 together on Metal alone, as the routing
+rank or as the serving rank, from the checkpoint's own folder: experts streamed as they're picked (`Disks::open_stacked` with
+`qwen4::stacks()`, which reads the gate's and the up's halves of `gate_up_proj`), tables on disk, the hash checked against the
+checkpoint's buffers. 4-bit experts are written once by `qwen4-quantize` (`AffineParams::quantize`, MLX's layout:
+`mlp.switch_mlp.*`, one file a layer, 18.6 GB) and read from their own folder layered over the checkpoint (`Layered`), as `Affine`
+overrides for exactly those matrices; everything else stays as stored. `load.preload` loads the experts a host runs before it
+starts, as many as its room holds. What it shares with GLM-5's engine is in `ready::metal`; `ready::decode` timed a run
+(`ready::Timed` does now); `examples/qwen4` is the program. The second host holds a copy of the checkpoint's files.
 
 Measured on two Apple hosts of 64 and 48 GB over Thunderbolt RDMA, the larger the routing rank; a prompt of 33 tokens (a chat turn),
 greedy, 512 tokens, three runs each, arms alternating; milliseconds a token over the last 128, the prompt's seconds, the peak memory
@@ -667,10 +667,11 @@ precision, on one host or two, the same bytes.
 | One host, 4-bit, every route on the host, preloaded | 20 GiB (of 17) | 24.1 to 24.8 | 41.0 | 0.17 after preloading | 27.8 |
 | Two hosts, 4-bit split half and half, preloaded | 10 + 10 GiB | 24.7 | 40.4 | | 17.1 + 10.9 |
 
-On two hosts 47.5% (`bf16`) and 49.3% (4-bit) of the picks went to the helper. Without preloading, the `bf16` split still read
-experts as they were first picked and took 32.7 to 32.9 ms a token over the last 128; the 4-bit arms 23.9 to 25.0 (one run 29.6). A
-preloaded helper loads its experts once it hears the placement, while the lead reads the prompt, so those arms' prompt times aren't
-given; the long prompt below reads a token first. The other prompt times are cold (empty stores, files past the system's cache).
+On two hosts 47.5% (`bf16`) and 49.3% (4-bit) of the picks went to the serving rank. Without preloading, the `bf16` split still
+read experts as they were first picked and took 32.7 to 32.9 ms a token over the last 128; the 4-bit arms 23.9 to 25.0 (one run
+29.6). A preloaded serving rank loads its experts once it hears the placement, while the routing rank reads the prompt, so those
+arms' prompt times aren't given; the long prompt below reads a token first. The other prompt times are cold (empty stores, files
+past the system's cache).
 
 A prompt of 2,266 tokens (a document to summarize), its first token read before the clock starts, then 32 new tokens; three runs
 each, alternating. Both precisions again give one sequence each.

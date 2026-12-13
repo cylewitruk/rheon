@@ -2,8 +2,10 @@
 
 ## Crate layout
 
-All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-exports them behind cargo features (`metal`,
-`glm5`, `moe`, …), and its `ready*` features add the ready-made engines.
+All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-exports most of them behind cargo features (`metal`,
+`glm5`, `moe`, …); its `builder` feature adds the builder, on Unix, and the adapter of each family whose own feature is on
+(GLM-5's and Qwen4's need `quant-mlx` too). It has no feature for `arch-qwen35`, `backend-cuda` or `train`, which are depended
+on directly.
 
 | Layer | Crates | Notes |
 | ---- | ---- | ---- |
@@ -17,8 +19,9 @@ All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-expo
 | Cluster | `transport` (link traits), `transport-jaccl` (over `jaccl-rs`), `transport-inproc` (both ends in one process, for tests), `parallel-expert` | Parallelism crates are plan passes. See [Cluster](cluster.md) |
 | Scheduling | `sched-single` (one conversation on one host: the plain engine) | |
 | Support | `settings` (layered settings, read strictly), `bench` (times, checks and compares parts of models) | |
-| Text and the program | `tokens` (tokenizers), `chat` (chat formats and the conversation runner), `serve` (`OpenAI`'s HTTP APIs over one engine thread), `cli` (the `rheon` program: `run`, `serve`, `migrate`, `verify`) | The program detects a folder's family and builds it with the facade's builder |
-| Facade | `rheon` | Cargo features, and the ready-made engines in `rheon::ready` |
+| Text and the program | `tokens` (tokenizers), `sample` (choosing a reply's tokens: greedy or sampled, penalties, a pick's limits; and the interface a conversation runner drives an engine by), `chat` (chat formats and the conversation runner), `serve` (`OpenAI`'s HTTP APIs over one engine thread), `cli` (the `rheon` program: `run`, `serve`, `migrate`, `verify`) | The program detects a folder's family and builds it with the facade's builder; DeepSeek-V4.1's isn't detected yet |
+| Training | `train` (what an update learns from, how it steps, and the trainer that runs a model's forwards and backwards for it) | See [Training](training.md) |
+| Facade | `rheon` | Cargo features. `rheon::ready` holds the builder (`rheon::Engine::builder()`) over a family contract (`rheon::family`), the adapters of DeepSeek-V4.1, GLM-5, Llama and Qwen4, and the routing and serving ranks they are put together from |
 
 `rheon` (`cli`) replaces the programs written for each family. `examples/qwen4`, a workspace member, quantizes a Qwen4 checkpoint's experts (`qwen4-quantize`) until a migration writes them.
 `examples/foreign-expert`, outside the workspace, is a crate that brings its own expert and its own way to pick.
@@ -35,10 +38,10 @@ doesn't change for it unless the model needs a new block in the plan ([Execution
 | Crate | Holds | Depends on |
 | ---- | ---- | ---- |
 | `core` | What every engine needs: backends, buffers and completions, the plan and its values (`Routing`, `Picks`, `CombineOrder`), leases and stores, sequence state, `Architecture` | nothing in rheon |
-| `layers-*` | Op-family traits (with `Backend` as supertrait), their default compositions, and the weight, state and shape descriptions they take. No kernels, no model names | `core`, and other `layers-*` for a family that spans them, without cycles |
+| `layers-*` | Op-family traits (with `Backend` as supertrait), their default compositions, and the weight, state and shape descriptions they take. No kernels, no model names | `core`, `sample` (`layers-base`, for choosing tokens), and other `layers-*` for a family that spans them, without cycles |
 | `states`, `mixers`, `decoder` | Parts a model is composed of, generic over backend and format, built from op families | `core`, `layers-*`, each other |
 | `backend-*` | Kernels: an implementation of each family it supports, for each format it supports | `core`, `queue`; each `layers-*`, `quant-mlx` and `quant-fp` behind a cargo feature |
-| `arch-*` | One model family: config, weight names, layer order, sequence state, lowering of its own blocks, and its arithmetic contract | `core`, `layers-*`, the composed-model crates, `experts` for stacked records, another `arch-*` it extends. Never a backend or a concrete format |
+| `arch-*` | One model family: config, weight names, layer order, sequence state, lowering of its own blocks, and its arithmetic contract | `core`, `layers-*`, the composed-model crates, `experts` for stacked records, another `arch-*` it extends, `tokens` and (behind a `chat` feature) `chat` for its text. Never a backend or a concrete format |
 | Passes (`parallel-*`) | A rewrite of the plan and the lowering of the blocks it inserts | `core`, `plan`, the `layers-*` whose families it calls, `transport` |
 
 - **A backend opts in per family and format.** `backend-metal` implements `layers-moe`'s traits for `Affine` when both
@@ -80,8 +83,8 @@ and where the *Native* and *Replay* profiles differ ([Numbers](numbers.md)). Thi
 
 | Crate | Families | Notes |
 | ---- | ---- | ---- |
-| `layers-base` | `Linear<Q>`, `BiasedLinear<Q>`, `Embedding<Q>`, `RmsNorm`, `RmsNormOnce`, `Add`, `Elementwise`, `RoundBlocks`, `RowBlockMax`, `CopyRows`, `BestTokens`, `DecideTokens`, `Reads<L>` | `Linear<Q>::matrix` prepares a backend `Matrix` from a format's tensors; products take each row on its own ([Backends](backends.md)). A backend declares which layouts each product reads as stored (`Reads<L>`); `checked` binds `reading`'s decision to its matrix and the backend that made it (`Operand`), and `read` and `read_all` decode the others to their plain layout first. `matmul_wide` gives `f32` outputs of rows of the activation type |
-| `layers-embed` | `NGramIds`, `StreamGate` | Embeddings beside a token's own: hashed n-gram ids of a row's last tokens (mapped first, if a map is given; padded with `fill`, stopped at `stop`), a gate per stream |
+| `layers-base` | `Linear<Q>`, `BiasedLinear<Q>`, `Embedding<Q>`, `RmsNorm`, `RmsNormOnce`, `Add`, `Elementwise`, `RoundBlocks`, `RowBlockMax`, `CopyRows`, `BestTokens`, `DecideTokens`, `ChooseTokens`, `GroupedLinear<Q>`, `Reads<L>` | `Linear<Q>::matrix` prepares a backend `Matrix` from a format's tensors; products take each row on its own ([Backends](backends.md)). A backend declares which layouts each product reads as stored (`Reads<L>`); `checked` binds `reading`'s decision to its matrix and the backend that made it (`Operand`), and `read` and `read_all` decode the others to their plain layout first. `matmul_wide` gives `f32` outputs of rows of the activation type |
+| `layers-embed` | `NGramIds`, `StreamGate`, `KeyedGate` | Embeddings beside a token's own: hashed n-gram ids of a row's last tokens (mapped first, if a map is given; padded with `fill`, stopped at `stop`), a gate per stream, streams gated by how well each matches a key of its own |
 | `layers-attn` | `Attend<S>` over key sources (`All`, `Window`, `Chunk`) with a combine (`Softmax`, `Sink`), `AttendPicked` over several sources, `Rotate` and `Unrotate`, `LatentAttention<Q>` (MLA, dense or sparse), `PoolKeys`, `RectifiedScores` and `ExpandBlocks` (Qwen4's pooled index), `PoolGated` (`SumFrom`), `IndexScores`, `PickBest`, `MaskBlocks` | Keys are read as row ranges of a cache (`CacheRows`), oldest first |
 | `layers-ssm` | `DeltaAttention<Q>` (KDA), `GatedDelta<Q>`, `ShortConv` | Recurrent state per sequence, starting at zero |
 | `layers-ffn` | `FeedForward<Q>`, `SwigluActivation` | SwiGLU with an optional limit; dense layers and shared experts |

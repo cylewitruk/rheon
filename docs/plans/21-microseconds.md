@@ -6,7 +6,7 @@ Sizes are for one row, 42 layers with experts, 11 of latent attention and 34 of 
 
 ## A model's layers, measured
 
-An M4 Pro, 4 bits, GLM-5's sizes and made-up weights, 64 experts a layer that are all loaded and found by the GPU, *Native*. Four equal layers, one token at a time, the median of 100. A layer is a quarter of it, with its hyper-connections and shared expert. No whole checkpoint, and nothing to compare with yet.
+An Apple M4 Pro (48 GB), 4 bits, GLM-5's sizes and made-up weights, 64 experts a layer that are all loaded and found by the GPU, *Native*. Four equal layers, one token at a time, the median of 100. A layer is a quarter of it, with its hyper-connections and shared expert. No whole checkpoint, and nothing to compare with yet.
 
 | Layers | Per token | GPU at work | Host, before the first launch | Launches |
 | ---- | ---- | ---- | ---- | ---- |
@@ -64,14 +64,14 @@ Four latent layers, before that, decoding for 12 s with a pause after each token
 
 A model that waits for experts stops its GPU in every layer, and the clock falls to a third or a half of its speed. `Backend::keep_awake` gives the GPU work that nobody needs: one threadgroup, two launches of 0.5 ms under way at all times. Two hosts and the first target's checkpoint, after 283 tokens of a prompt. One run each, so small differences mean nothing.
 
-| | Per token, mean after the first 8 of 160, 32 and 33 GiB of slots | Nothing to load: the last 8 of 40 tokens again, third time | GPU clock of the lead |
+| | Per token, mean after the first 8 of 160, 32 and 33 GiB of slots | Nothing to load: the last 8 of 40 tokens again, third time | GPU clock of the routing rank |
 | ---- | ---- | ---- | ---- |
 | Left alone | 181.5 ms | 150 ms | 377 to 650 MHz |
-| Lead kept awake | | 61 ms | 1578 MHz |
-| Helper kept awake | | 123 ms | |
+| Routing rank kept awake | | 61 ms | 1578 MHz |
+| Serving rank kept awake | | 123 ms | |
 | Both kept awake | 154.6 ms by a program beside it, 155.1 ms by rheon | 61 ms | 1578 MHz |
 
-- It costs power: about 8 to 9 W on the lead's GPU instead of 0.8 W, and the share of the GPU that one threadgroup has. So it is asked for, and not on by itself.
+- It costs power: about 8 to 9 W on the routing rank's GPU instead of 0.8 W, and the share of the GPU that one threadgroup has. So it is asked for, and not on by itself.
 - It doesn't help memory to stay [kept ready](19-metal-launches.md#memory-that-is-kept-ready): that takes work of a queue that knows it.
 
 ## Rows of a prompt in latent attention, measured
@@ -96,10 +96,10 @@ A product with a quantized matrix reads its weights again for each row. MLX shar
 
 | 133 experts of 4096 by 2048, 4 bits, made up | Stored | Fused |
 | ---- | ---- | ---- |
-| M4 Max, 28 rows each | 53.6 ms | 34.9 ms |
-| M4 Pro, 28 rows each | 106.8 ms | 69.1 ms |
-| M4 Max, 1 row each | 3.9 ms | 3.8 ms |
-| M4 Pro, 1 row each | 7.4 ms | 7.5 ms |
+| M4 Max (64 GB), 28 rows each | 53.6 ms | 34.9 ms |
+| M4 Pro (48 GB), 28 rows each | 106.8 ms | 69.1 ms |
+| M4 Max (64 GB), 1 row each | 3.9 ms | 3.8 ms |
+| M4 Pro (48 GB), 1 row each | 7.4 ms | 7.5 ms |
 
 | The first target on two hosts | Stored | Fused |
 | ---- | ---- | ---- |

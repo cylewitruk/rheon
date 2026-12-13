@@ -96,7 +96,8 @@ read and the spread are recorded with the numbers.
   there.
 
 If decode is faster beyond the spread, with the same tokens, and prompts lose nothing, the preset turns it on. Otherwise it stays
-off. The numbers go into [experts](../design/experts.md#why-measured) either way.
+off. The numbers go into [`docs/benchmarks/experts/`](../benchmarks/experts/README.md) either way; the design's
+[experts](../design/experts.md#why-measured) keeps the conclusion.
 
 ## Not in this plan
 

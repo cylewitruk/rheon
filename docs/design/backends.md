@@ -48,7 +48,9 @@ don't depend on the rows, picks or experts around it.
 ## CPU backend
 
 `backend-cpu` is the reference: the byte reference for the Portable profile (an option, not built yet) and the accuracy reference for
-the others. Each queue runs its batches on a worker thread; commands are a closed `enum`. Activations are `bf16` or `f32`, rows may
+the others. Each queue runs its batches on a worker thread; commands are a closed `enum`. Products, attention's reads, experts and
+the streams' mixes share their rows (experts, their picks) over the host's cores where the work pays for the threads; a row's
+arithmetic stays on one thread, so its bytes are the same on any number of cores. Activations are `bf16` or `f32`, rows may
 start at any byte, and every family that a GPU backend has, it has too.
 
 - It fixes *weight arithmetic* (stored or rounded weights, as declared) and matches a GPU's *reduction* within per-op tolerance. It
