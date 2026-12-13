@@ -104,6 +104,23 @@ Any change that [What it tests](#what-it-tests) asks of core is reviewed before 
 - **Speed.** A rented GPU of a stated public class, the same one for every run of a comparison, with its driver and versions recorded.
 - **Development.** Anywhere: everything but the GPU tests builds and runs without a device.
 
+## Device evidence
+
+**Open.** At `8b0462a`, the CUDA backend has 141 source annotations saying `needs a CUDA device` and
+one saying `needs two CUDA devices` (`memory_of_another_device_is_refused`). Recount from the test binaries
+at the revision under test. Run the ignored tests explicitly on suitable hardware with
+`cargo nextest run -p rheon-backend-cuda --all-features --run-ignored only`; on one GPU add
+`-E 'not test(memory_of_another_device_is_refused)'`, as that test opens a second device.
+Record the GPU class, driver, toolkit and compiler versions, features, revision, passes, skips and failures.
+CPU substitutions and successful compilation leave the device result open.
+
+After correctness and the real model in step 9, profile representative prompt, decode and checked-row shapes
+from the run, including dense and routed products and attention. Record register use and spills, achieved
+occupancy, memory transactions, divergence and tile choices. Check tensor-core instructions and asynchronous
+copies where applicable. Distinguish unavailable counters and unused instructions from measured bottlenecks.
+For each suspected limit, vary one choice, recheck [numerics](00-numbers-and-speed.md#real-checkpoints-over-long-contexts)
+and time the uninstrumented workload. Report the effect on both the kernel and whole tokens.
+
 ## The comparison
 
 The first goal is the contracts; speed comes after piece 9. Then: the same model and token ids on the same GPU, greedy, three

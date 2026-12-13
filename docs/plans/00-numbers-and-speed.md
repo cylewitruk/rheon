@@ -99,12 +99,32 @@ The public checkpoint of the first model uses none of those that changed.
 - [ ] **Real sizes.** These models are tiny, with 8 to 12 keys a row where the first model has 2,048. With more keys, roundings weigh differently
 - [ ] **Compressed weights,** with their code on the same unpacked ones
 - [ ] **Long runs:** recurrent states after thousands of rows, logits of fixed texts, the quality test
-- [ ] **Metal,** which answers `Unsupported` for it now, with speed and accuracy
+- [ ] **Metal** at real sizes, with speed and accuracy. The GLM-5.3-Flash preset runs Native
 - [ ] Fresh seeds that nobody has looked at
 
 A regression that repeats in any of these reopens the choice of `Once`.
 
 Product limits belong to replays, so a native model with limits is refused. So is native attention that rounds in stages.
+
+### Real checkpoints over long contexts
+
+**Open.** Use the [arithmetic promises](../design/numbers.md#promises) to report each family, precision,
+profile, backend and placement separately. Start with real GLM-5.3-Flash and Qwen4 checkpoints. Pin the authors'
+code, checkpoint digest, unpacking, inputs, settings and engine revision. Fix the limits before looking at
+held-out texts. Record unavailable paths and the longest context actually checked.
+
+1. Feed identical token ids through long prompts and continued decode. Sample before and after chunk, kernel,
+   cache-growth and selection boundaries and far into the run. Compare full logits, intermediate activations,
+   recurrent state, cache rows, expert and block picks against the public reference on the same weights.
+   Record margins near ties. On divergence locate the first layer and row and replay that operation with
+   identical inputs. Report worst error and drift with position even when greedy ids agree.
+2. Separately test the three promises: the same run twice, byte for byte; independence, against a one-rank
+   run one token at a time; and portability, against the CPU's bytes where it is claimed. Vary cuts,
+   batches, checked guesses, residency and uneven splits on emulated ranks and supported CPU, Metal and
+   [CUDA](25-cuda.md#device-evidence) paths. Hold arithmetic fixed. Demand byte equality for claimed
+   independence and portability. Use the stated accuracy bounds for other Native comparisons.
+3. Publish the matrix of passes, differences and untested cells with fixture revisions and replay instructions.
+   Qualify only the operations, shapes and hosts that passed. Keep the quality test for any new default.
 
 ### Tests
 

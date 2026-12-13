@@ -249,6 +249,48 @@ copied for want of a credit or a part, and no part was lost. The 1,917 exchanges
 tokens, which ask for more experts) went copied on the large channel instead, unlike the trial, which kept them on the small one and
 copied them out of its slots: on the small channel every reply has a credit. Their time didn't change measurably.
 
+### When a registered range can be reused
+
+**Open qualification.** Extend the CPU and fake-link tests above across the whole lifetime. Trace
+`librdma-rs` (`mr.rs` and `queue`) through `jaccl-rs`, `rheon-transport-jaccl/src/zero.rs`,
+`rheon-core/src/pins.rs` and Metal's pinned allocations and queue. For each range record the owner,
+which device may read or write, and the event that ends each use.
+
+| Range | Evidence needed before reuse |
+| ---- | ---- |
+| Registered send part | Reclaimed after send completion, or known never posted. For a partially accepted batch return only the proven unposted suffix. Keep every possibly posted part tracked when the boundary is unknown |
+| Request read in place | Receive complete, then the last lease, buffer view and recorded or submitted reader have let go |
+| Reply in the arena | Lease installed and place written before success signals the combine. Repost only after the last hold, including a failed or rolled-back batch |
+| Backing allocation | All device uses ended and registrations released. Retain owners on uncertain queue destruction or failed deregistration until safe reclamation is demonstrated |
+
+Test ambiguous batch failures in `librdma-rs` itself. The JACCL RDMA path in 0.3.0 posts individual
+sends and receives. Use its fake link and Rheon's `tests/zero_copy.rs` to force failed posts, delayed completion,
+cancel before and after submission, an unclaimed ticket, disconnect with a held reply, failed GPU work and
+failed teardown. Vary drop order. Assert no early overwrite or release, exactly one terminal result per waiter
+and credits returned once when safe. Distinguish intentional retention from a leak on the normal path.
+Run Rust-only cases under Miri where supported. On real RDMA and Metal, repeat with held work and a lost peer.
+Record provider, device class, revisions and which ordering and visibility assumptions each run exercised.
+
+### Queue queries after a stall
+
+**Open comparison.** Rheon `8b0462a` locks `jaccl-rs` 0.3.0 and `librdma-rs` 0.1.0.
+After the 0.3.0 release, `jaccl-rs` commit `32cb707` moved the wake-up query from the poll returning
+completions to the next empty poll. Build the locked version and that commit separately. Record the resolved
+source, checksum or full revision and features on both peers. Check that the intended poll path ran.
+
+Drive short and long stalls, continuous completions after a stall, an eventual empty poll and a disconnect.
+Check query order and failure delivery on the fake link, then alternate hardware runs at fixed message sizes
+and storage load. Compare time to hand off the first completion, p95/p99 exchange latency, fault detection
+delay and time per kept token. Keep the dependency decision separate from buffer qualification.
+
+### Reply slot size
+
+**Measured, parked.** [Plan 23, step 0](23-from-the-trial.md#order) compared 9 and 31 reply frames in the
+trial. More replies landed without a copy at similar token time. [Rheon's comparison](#measured-the-split-without-copies-on-two-hosts)
+changed copying and was within run variation. The GLM-5 and Qwen4 presets at `8b0462a` still use 5 request
+and 9 reply frames. Revisit only if faster storage or a different workload exposes copy time. Count requests
+read in place and replies landed separately, with size and credit fallbacks, pinned bytes and token latency.
+
 ## Memory
 
 A limit on messages isn't a limit on memory. Each host's [budget](02-plain-engine.md#memory) counts:

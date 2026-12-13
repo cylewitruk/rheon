@@ -72,6 +72,26 @@ response ids to new ones is a separate test of stored continuations.
   lengths and where outputs part are reported.
 - **Not measured:** task success, and how a model's own replies change what comes next.
 
+### Concurrent conversations
+
+**Open after telemetry.** Measure the existing single engine queue first. Replay public request mixes at
+1, 2, 4, 8, 16 and 32 concurrent conversations. Mix short and long prompts and replies, growing follow-ups,
+slow stream readers and cancellations both queued and decoding. Keep arrival schedules and queue settings
+for each comparison. Report offered load, actual concurrency and service order, including full-queue refusals,
+cancellations and incomplete replies.
+
+At `8b0462a`, queue delay for the first run is `started_s[0] - admitted_s`, including admission overhead.
+Time from arrival to first generated token in seconds is `started_s[0] + ids_us[0][0] / 1_000_000`.
+Use subsequent gaps for inter-token p50/p95/p99, keeping simultaneous ids. Report the first visible delta,
+client delivery gaps and `blocked_s` separately. Count absent starts and empty replies separately and leave
+their missing times unset.
+
+Report sample counts and tails by request mix and concurrency, completed requests and kept tokens per wall
+second, reuse and per-rank KV bytes over time and at peak. Measure KV allocations alongside request telemetry.
+Check that cancelled work releases its resources and other requests retain their answers. If queueing or
+head-of-line blocking warrants multi-user scheduling, use the same traces to compare interleaving and
+batching under [plan 9](09-helpers.md).
+
 ## Comparisons
 
 - **Engines:** rheon, mlx-lm's server and llama.cpp's server, on the same model. Each pair is qualified before timing: the model loads,

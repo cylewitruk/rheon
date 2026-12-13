@@ -35,6 +35,20 @@ Ideas are ranked by [replay](06-loading-experts.md#replay) on recordings that we
 
 A tool makes a new ownership file from recordings: which experts were used, how long hosts took, what had to be loaded. The answer stays the same, whoever owns what.
 
+**Open.** Keep the ready builder at `8b0462a` as a control. It sends experts missing locally to the serving
+rank and uses `in_share` for the rest. Compare on the same eligible sources and [memory budgets](02-plain-engine.md#sizing-the-expert-pool).
+
+1. Replay uniform, skewed and shifting routes. Use frequencies and co-occurring picks, per-rank residency,
+   [disk service](06-loading-experts.md#choosing-a-disk), compute and communication to
+   [predict](44-decode-cost.md) the last completion at each join. Account for overlap and queueing.
+2. Choose a deterministic placement at load time first. Validate coverage, reachability and memory against
+   the supplied topology. Compare with the control on held-out routes and live runs. Record prediction error,
+   last rank, misses, traffic, prompt time and decode tails. Vary rank counts and uneven budgets in emulation.
+3. Only then compare choosing among existing copies with moving ownership during a run. Include transfer,
+   synchronization, displaced records, cold misses and how long the new mix lasts. Show the break-even time
+   and check that shifting demand cannot cause repeated moves that erase the gain. Finish outstanding work
+   against its original placement and preserve pick order and qualified output bytes.
+
 ## 2. Copies (17, 18)
 
 An expert may have several possible hosts. That is not the same as being in memory there:
