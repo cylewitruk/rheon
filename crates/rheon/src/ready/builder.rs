@@ -27,7 +27,7 @@
 //!
 //! ```compile_fail,E0599
 //! # use rheon::{Engine, cpu, ready::{family::Folder, llama::Llama}, safetensors::Checkpoint};
-//! # fn dense(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport_inproc::Requester) {
+//! # fn dense(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport::inproc::Requester) {
 //! let ready = Engine::builder()
 //!     .with_backend(cpu::Backend::new())
 //!     .with_model::<Llama, _>(folder)
@@ -51,7 +51,7 @@
 //!
 //! ```compile_fail,E0599
 //! # use rheon::{Engine, cpu, ready::{family::Folder, glm5::Glm5}, safetensors::Checkpoint};
-//! # fn serving(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport_inproc::Server) {
+//! # fn serving(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport::inproc::Server) {
 //! let served = Engine::builder()
 //!     .with_backend(cpu::Backend::new())
 //!     .with_model::<Glm5, _>(folder)
@@ -62,7 +62,7 @@
 //!
 //! ```compile_fail,E0599
 //! # use rheon::{Engine, cpu, ready::{family::Folder, glm5::Glm5}, safetensors::Checkpoint};
-//! # fn serving(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport_inproc::Server) {
+//! # fn serving(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport::inproc::Server) {
 //! let served = Engine::builder()
 //!     .with_backend(cpu::Backend::new())
 //!     .with_model::<Glm5, _>(folder)
@@ -75,7 +75,7 @@
 //!
 //! ```compile_fail,E0277
 //! # use rheon::{Engine, cpu, ready::{family::Folder, qwen4::Qwen4}, safetensors::Checkpoint};
-//! # fn serving(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport_inproc::Server) {
+//! # fn serving(folder: Folder<'_, Checkpoint<Vec<u8>>>, link: rheon::transport::inproc::Server) {
 //! let ready = Engine::builder()
 //!     .with_backend(cpu::Backend::new())
 //!     .with_model::<Qwen4, _>(folder)
@@ -97,7 +97,7 @@ use rheon_layers_base::{BestTokens, ChoosingOn, OnDevice, Reads};
 use rheon_layers_moe::{MoeCombine, RunsExperts};
 use rheon_parallel_expert::{Copied, Exchange, FromCatalog, Marks, Placement};
 use rheon_predict::Accuracy;
-use rheon_transport::{Requests, Serves};
+use rheon_transport::{Requests, Serves, inproc};
 #[cfg(feature = "chat")]
 use {
     super::text::{Answer, Chat, FromText, FromTokenizer, HasText, HasTokenizer, Raw},
@@ -1386,8 +1386,7 @@ impl Prepare for rheon_backend_cpu::Backend {
 }
 
 /// A link to a rank in the same process: replies are copied.
-#[cfg(feature = "inproc")]
-impl<B: Backend> Requesting<B> for rheon_transport_inproc::Requester {
+impl<B: Backend> Requesting<B> for inproc::Requester {
     type Exchange = Copied;
     type Counts = ();
 
@@ -1401,8 +1400,7 @@ impl<B: Backend> Requesting<B> for rheon_transport_inproc::Requester {
 }
 
 /// The serving end of a link in the same process: requests are copied.
-#[cfg(feature = "inproc")]
-impl<B: Backend> ServingLink<B> for rheon_transport_inproc::Server {
+impl<B: Backend> ServingLink<B> for inproc::Server {
     type Reads = Copied;
 
     fn in_place(&self) -> u64 {

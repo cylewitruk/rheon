@@ -1,4 +1,4 @@
-//! Plan passes over the step IR in [`rheon_core::ir`].
+//! Plan passes over the step IR in [`crate::ir`].
 //!
 //! Parallelism and offloading are passes: they rewrite a plan, so model crates know nothing about them.
 //! Passes compose statically as tuples; `(A, B)` runs `A` then `B`, and `()` is the identity. Each pass
@@ -6,15 +6,11 @@
 
 #![forbid(unsafe_code)]
 
-pub use rheon_core::ir;
-
-use rheon_core::{
-    Architecture, Backend, ExpertCatalog, Experts, Result, ir::StepPlan, lower::Lower,
-};
+use crate::{Architecture, Backend, ExpertCatalog, Experts, Result, ir::StepPlan, lower::Lower};
 
 /// A rewrite of a step plan.
 pub trait Pass<B: Backend> {
-    /// Lowers the blocks this pass inserts (a [`Lower`](rheon_core::lower::Lower) for the engine's
+    /// Lowers the blocks this pass inserts (a [`Lower`](crate::lower::Lower) for the engine's
     /// sequence state), for experts `X`; `()` for a pass that inserts none it must lower itself.
     type Lower<'a, X: Experts>
     where
@@ -51,7 +47,7 @@ impl<X: Experts, L: Takes<X> + ?Sized> Takes<X> for &L {}
 /// ```compile_fail,E0277
 /// use rheon_core::{Activations, Architecture, Backend, DType, Dense, Expert, ExpertCatalog, Experts, Result, SequenceState, Set};
 /// use rheon_core::{ir::*, lower::{Lower, LowerCx}};
-/// use rheon_plan::{Pass, Takes};
+/// use rheon_core::pass::{self, Pass, Takes};
 /// use std::marker::PhantomData;
 ///
 /// struct Mine;
@@ -80,7 +76,7 @@ impl<X: Experts, L: Takes<X> + ?Sized> Takes<X> for &L {}
 ///     fn activations(n: &usize) -> Activations { Activations { dtype: DType::F32, width: *n } }
 /// }
 /// fn register<B: Backend, A: Architecture<B, Experts = Set<Other, Dense, ()>>>(model: &A) {
-///     rheon_plan::lowerer::<B, A, _>(&OnlyMine, model);
+///     pass::lowerer::<B, A, _>(&OnlyMine, model);
 /// }
 /// ```
 ///
@@ -89,7 +85,7 @@ impl<X: Experts, L: Takes<X> + ?Sized> Takes<X> for &L {}
 /// ```
 /// # use rheon_core::{Activations, Architecture, Backend, DType, Dense, Expert, ExpertCatalog, Experts, Result, SequenceState, Set};
 /// # use rheon_core::{ir::*, lower::{Lower, LowerCx}};
-/// # use rheon_plan::{Pass, Takes};
+/// # use rheon_core::pass::{self, Pass, Takes};
 /// # use std::marker::PhantomData;
 ///
 /// # struct Mine;
@@ -112,7 +108,7 @@ impl<X: Experts, L: Takes<X> + ?Sized> Takes<X> for &L {}
 /// #     fn lowerer<'a, X: Experts>(&'a self, _: Option<&'a ExpertCatalog<X>>) -> Lowerer<MyExperts> { Lowerer(PhantomData) }
 /// # }
 /// fn register<B: Backend, A: Architecture<B, Experts = MyExperts>>(model: &A) {
-///     rheon_plan::lowerer::<B, A, _>(&OnlyMine, model);
+///     pass::lowerer::<B, A, _>(&OnlyMine, model);
 /// }
 /// ```
 pub fn lowerer<'a, B: Backend, A: Architecture<B>, P: Pass<B>>(
@@ -125,12 +121,11 @@ where
     passes.lowerer::<A::Experts>(model.experts())
 }
 
-/// A pass whose inserted blocks have backwards: it lowers the [`Block::Back`](rheon_core::ir::Block::Back) stages of the fragments it
+/// A pass whose inserted blocks have backwards: it lowers the [`Block::Back`](crate::ir::Block::Back) stages of the fragments it
 /// declares. An update that runs backward needs it of every pass; inference needs only [`Pass`].
 ///
 /// ```compile_fail
-/// use rheon_core::Backend;
-/// use rheon_plan::{Pass, TrainsPass};
+/// use rheon_core::{Backend, pass::{Pass, TrainsPass}};
 ///
 /// fn backward<B: Backend, P: TrainsPass<B>>() {}
 /// fn any_pass<B: Backend, P: Pass<B>>() {

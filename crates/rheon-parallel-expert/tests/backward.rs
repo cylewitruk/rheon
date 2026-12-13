@@ -9,10 +9,10 @@ use rheon_core::{
         Block, Effect, FragmentOutput, Lane, Seeds, StateUse, StepPlan, StepShape, ValueId,
         ValueKind, backward,
     },
+    pass::Pass as _,
 };
 use rheon_parallel_expert::{ExpertParallel, Placement};
-use rheon_plan::Pass as _;
-use rheon_transport_inproc::Requester;
+use rheon_transport::inproc::{self, Requester};
 
 struct Kind;
 impl Expert for Kind {
@@ -83,9 +83,7 @@ fn split(mut plan: StepPlan<Backend>, ranks: u16) -> StepPlan<Backend> {
 fn try_split(plan: &mut StepPlan<Backend>, ranks: u16) -> Result<()> {
     let owners = BTreeMap::from([(0, (0..8).map(|expert| expert % ranks).collect())]);
     let placement = Placement::new(0, owners);
-    let links = (1..ranks)
-        .map(|rank| (rank, rheon_transport_inproc::link().0))
-        .collect();
+    let links = (1..ranks).map(|rank| (rank, inproc::link().0)).collect();
     let pass: Split = ExpertParallel::new(Arc::new(Backend::new()), placement, links, ());
     pass.run(plan)
 }

@@ -473,6 +473,8 @@ fn decode(bytes: &[u8]) -> Result<Option<Vec<ExpertTensors>>> {
 
 #[cfg(test)]
 mod tests {
+    use rheon_transport::inproc;
+
     use super::*;
 
     #[test]
@@ -534,7 +536,7 @@ mod tests {
     #[test]
     fn fetches_read_only_the_last_answer() {
         let start = || {
-            let (requester, server) = rheon_transport_inproc::link();
+            let (requester, server) = inproc::link();
             let serving = std::thread::spawn(move || hear(&server, &mut One));
             agree(&requester, b"").unwrap();
             (requester, serving)

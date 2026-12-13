@@ -43,14 +43,15 @@ use std::{
 
 use rheon_core::{
     Architecture, Backend, Drive, Error, ExpertCatalog, ExpertStore, Experts, Guesses, Queue,
-    ReadBack, Result, SequenceState, lower::Lower,
+    ReadBack, Result, SequenceState,
+    lower::Lower,
+    pass::{Pass, Takes},
 };
 use rheon_layers_base::{BestTokens, ChoosingOn, OnHost};
 use rheon_layers_moe::{MoeCombine, RunsExperts};
 use rheon_parallel_expert::{
     Answers, Copied, Exchange, ExpertParallel, ExpertTensors, Marks, Placement, Reads,
 };
-use rheon_plan::{Pass, Takes};
 use rheon_sample::{Chooser, Limit, Pick, Reading, TokenEngine};
 use rheon_sched_single::{Engine, Held, Settings};
 use rheon_transport::{Requests, Serves};

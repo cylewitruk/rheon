@@ -23,6 +23,7 @@ pub mod ir;
 pub mod lower;
 pub mod ops;
 pub mod params;
+pub mod pass;
 #[allow(
     unsafe_code,
     reason = "declares an `unsafe` trait and an `unsafe` method; nothing here is `unsafe` code"

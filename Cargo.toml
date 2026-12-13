@@ -12,7 +12,6 @@ repository = "https://github.com/cylewitruk/rheon"
 rheon-core = { path = "crates/rheon-core" }
 rheon-decoder = { path = "crates/rheon-decoder" }
 rheon-mixers = { path = "crates/rheon-mixers" }
-rheon-plan = { path = "crates/rheon-plan" }
 rheon-queue = { path = "crates/rheon-queue" }
 rheon-sched-single = { path = "crates/rheon-sched-single" }
 rheon-sample = { path = "crates/rheon-sample" }
@@ -21,7 +20,6 @@ rheon-testing = { path = "crates/rheon-testing" }
 rheon-tokens = { path = "crates/rheon-tokens" }
 rheon-chat = { path = "crates/rheon-chat" }
 rheon-transport = { path = "crates/rheon-transport" }
-rheon-transport-inproc = { path = "crates/rheon-transport-inproc" }
 rheon-parallel-expert = { path = "crates/rheon-parallel-expert" }
 rheon-predict = { path = "crates/rheon-predict" }
 rheon-arch-deepseek4 = { path = "crates/rheon-arch-deepseek4" }

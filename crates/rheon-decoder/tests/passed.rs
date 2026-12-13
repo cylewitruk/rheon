@@ -10,6 +10,7 @@ use rheon_core::{
     Sequence,
     ir::{Block, Effect, PlanCtx, Scored, StateUse, StepPlan, StepShape},
     lower::Arch,
+    pass::{self, Pass as _},
     sequence::Cut,
 };
 use rheon_decoder::{
@@ -25,9 +26,9 @@ use rheon_layers_moe::{
 use rheon_layers_residual::{NormRounding, Plain, PlainParams, PlainWeights};
 use rheon_mixers::{Either, GatedDelta, Or};
 use rheon_parallel_expert::{ExpertParallel, Placement};
-use rheon_plan::Pass as _;
 use rheon_states::{RecurrentParams, RowTensor, RowsParams, States};
 use rheon_testing::host::HostRows;
+use rheon_transport::inproc;
 
 use made::{
     Echo, Experts, How, Probe, Ran, T, bytes, experts, matrix, ngrams, product, run, shape, store,
@@ -518,7 +519,7 @@ fn experts_between_the_writer_and_its_readers_split_over_two_ranks_give_one_rank
             .any(|cut| matches!(cut, Cut::Land(at) if (single.at(1)..single.at(4)).contains(at)))
     );
     let catalog = experts(params(), EXPERTS);
-    let (requester, link) = rheon_transport_inproc::link();
+    let (requester, link) = inproc::link();
     let serving = {
         let catalog = Arc::clone(&catalog);
         thread::spawn(move || {
@@ -549,7 +550,7 @@ fn experts_between_the_writer_and_its_readers_split_over_two_ranks_give_one_rank
             .iter()
             .any(|s| matches!(s.block, Block::Exchange { .. }))
     );
-    let lowerer = rheon_plan::lowerer::<Backend, RoutedToy, _>(&pass, &toy);
+    let lowerer = pass::lowerer::<Backend, RoutedToy, _>(&pass, &toy);
     let lowerers = (Arch(&toy), lowerer);
     let ran = run(
         &toy,

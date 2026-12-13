@@ -11,8 +11,8 @@ use rheon_core::{
     Result, Sequence, SequenceState, Set, Step,
     ir::{Bindings, Block, Bound, Lane, PlanCtx, Stage, StepPlan, StepShape, ValueKind},
     lower::{Arch, Lower, LowerCx},
+    pass::{self, Pass, Takes},
 };
-use rheon_plan::{Pass, Takes};
 
 /// Appends a router stage for `layer`.
 struct AddRouter(u16);
@@ -173,14 +173,14 @@ fn a_tuple_of_passes_gives_a_tuple_of_lowerers_each_for_its_own_blocks() {
     passes.run(&mut plan).unwrap();
     plan.validate().unwrap();
     let x = [1.0, -3.0];
-    let lowerers = rheon_plan::lowerer::<Backend, Bare, _>(&passes, &Bare);
+    let lowerers = pass::lowerer::<Backend, Bare, _>(&passes, &Bare);
     assert_eq!(run(&plan, &lowerers, &x).unwrap(), [4.0, -4.0]);
     // One pass's lowerer doesn't lower another's block, and the model's none.
     let (first, (), last) = &passes;
-    let lowerers = rheon_plan::lowerer::<Backend, Bare, _>(first, &Bare);
+    let lowerers = pass::lowerer::<Backend, Bare, _>(first, &Bare);
     let refused = run(&plan, &lowerers, &x);
     assert_matches!(refused, Err(Error::Unsupported("feed-forward")));
-    let lowerers = rheon_plan::lowerer::<Backend, Bare, _>(last, &Bare);
+    let lowerers = pass::lowerer::<Backend, Bare, _>(last, &Bare);
     assert_matches!(run(&plan, &lowerers, &x), Err(Error::Unsupported("head")));
     let refused = run(&plan, &(Arch(&Bare),), &x);
     assert_matches!(refused, Err(Error::Unsupported("head")));
