@@ -8,7 +8,20 @@
     reason = "a helper panics where its test would"
 )]
 
-use std::{collections::BTreeMap, fs, marker::PhantomData, path::Path, sync::Arc};
+#[cfg(feature = "quant-mlx")]
+pub mod paletted;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    marker::PhantomData,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 use rheon_chat::testing as made;
 use rheon_core::{
@@ -36,17 +49,18 @@ use rheon_layers::{
 use rheon_mixers::{
     Attention, AttentionParams, AttentionWeights, Grouped, GroupedWeights, NoNorms, NoRotation,
 };
+use rheon_parallel_expert::Copied;
 use rheon_predict::Gate;
 use rheon_sample::{Chooser, Limit, TokenEngine};
 use rheon_testing::{folder::Folder as Made, values};
 use rheon_tokens::Tokens;
-use rheon_transport::Requests;
+use rheon_transport::{Requests, inproc};
 use rheon_weights_safetensors::write;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::builder::{
-    Dense, Routed, Store,
+    Dense, Requesting, Routed, Store,
     family::{ExpertParts, Family, Folder, LoadDense, LoadRouted, Loaded, tagged_as},
     parts::{self, failed},
     sections::{
@@ -596,6 +610,63 @@ pub fn picks(engine: &mut impl TokenEngine, prompt: &[u32], new: usize) -> Vec<u
     }
     bytes
 }
+
+/// What was done with a [`Watched`] link.
+#[derive(Debug, Default)]
+pub struct Seen {
+    /// Whether it was made.
+    pub made: AtomicBool,
+    /// Whether the other rank was told to stop.
+    pub stopped: AtomicBool,
+    /// Whether it was closed.
+    pub closed: AtomicBool,
+}
+
+/// A link to a rank in the same process that tells what was done with it.
+pub struct Watched(pub inproc::Requester, pub Arc<Seen>);
+
+impl Requests for Watched {
+    type Ticket = <inproc::Requester as Requests>::Ticket;
+
+    fn submit(
+        &self,
+        tag: u64,
+        request: &[u8],
+        reply: usize,
+        until: Option<Instant>,
+    ) -> Result<Self::Ticket> {
+        self.0.submit(tag, request, reply, until)
+    }
+
+    fn wait(&self, ticket: Self::Ticket, into: &mut [u8], until: Option<Instant>) -> Result<usize> {
+        self.0.wait(ticket, into, until)
+    }
+
+    fn stop(&self) -> Result<()> {
+        self.1.stopped.store(true, Ordering::Relaxed);
+        self.0.stop()
+    }
+}
+
+impl<B: Backend> Requesting<B> for Watched {
+    type Exchange = Copied;
+    type Counts = ();
+
+    fn counts(&self) -> Option<Arc<()>> {
+        None
+    }
+
+    fn close(self) -> Result<()> {
+        self.1.closed.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Compiles where the dense family `F` loads on backend `B`.
+pub const fn loads_dense<B: Backend, F: LoadDense<B>>() {}
+
+/// Compiles where the family with routed experts `F` loads on backend `B`.
+pub const fn loads_routed<B: Backend, F: LoadRouted<B>>() {}
 
 /// The config of the model in `dir`, as family `F` reads it, and `config.json` as it is.
 fn config_of<F: Family<Config = Config>>(dir: &Path) -> Result<(Config, Value)> {

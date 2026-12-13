@@ -12,7 +12,8 @@ truth; read the relevant ones before changing the design or the code.
   fixed rank numbers. Where hardware bears on a number (a timing, a rate, a budget), name its chip and memory ("an Apple M4
   Pro (48 GB)"); where it only tells platforms apart, say "Apple silicon". Never a machine's name, hostname, path or owner.
 - **Models are crates.** No model is assumed. Architecture-specific rules (such as an MoE combine order) belong to
-  that architecture's crate and its arithmetic contract. Op families live in `rheon-layers`, a module each, kernels in backends;
+  that architecture's crate and its arithmetic contract. So does its adapter for the builder: a family's crate depends on `rheon`,
+  never `rheon` on a family, and it names no backend. Op families live in `rheon-layers`, a module each, kernels in backends;
   a backend never names a model.
 - **Any family is the goal,** and the first model's habits aren't rules. Hold a change to core, plans or a `rheon-layers` contract
   against three unlike families ([Model families](docs/design/families.md)).

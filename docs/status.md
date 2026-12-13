@@ -39,7 +39,7 @@ Greedy decoding on two Apple silicon hosts (64 and 48 GB) linked by Thunderbolt.
 On the 48 GB host alone, every expert from its disks, the same prompt, 128 tokens, its own guesser of tokens off: 271 to 295 ms a token
 guessing experts, against 315 to 321 without; the same tokens ([plan 6](plans/06-loading-experts.md#measured-guesses-on-one-host)).
 
-**Qwen4-35B-A3B** through `rheon::builder::qwen4`: a 33-token prompt, 512 tokens, timed over the last 128, three runs an arm.
+**Qwen4-35B-A3B** through the builder, by its adapter (`rheon_arch_qwen4::family` now): a 33-token prompt, 512 tokens, timed over the last 128, three runs an arm.
 
 | Setup | Decode | With its layer that guesses |
 | ---- | ---- | ---- |

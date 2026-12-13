@@ -14,15 +14,19 @@ use std::{
 };
 
 use rheon::{
-    TensorDesc, TensorView,
-    builder::detect::Detected,
-    cpu,
+    TensorDesc, TensorView, cpu,
     safetensors::{Safetensors, write},
     tokens::{Specials, Tokens},
 };
-use rheon_arch_glm5::testing::{TEXT_FILES, text_folder as glm5_text_folder};
-use rheon_arch_qwen4::testing::folder_of as qwen4_folder_of;
-use rheon_cli::{Failure, Io, args, family_of, main_on, tok};
+use rheon_arch_glm5::{
+    family::Glm5,
+    testing::{TEXT_FILES, text_folder as glm5_text_folder},
+};
+use rheon_arch_qwen4::{
+    family::{Qwen4, Qwen4Dense},
+    testing::folder_of as qwen4_folder_of,
+};
+use rheon_cli::{Failure, Io, Listed as _, args, family_of, main_on, tok};
 use rheon_testing::{fixtures::Fixtures, folder::Folder as Made};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -67,14 +71,16 @@ const GLM5: [&str; 6] = [
     "model.drafts=false",
 ];
 
-/// The file `name` of the facade's text fixtures.
+/// The file `name` of GLM-5's text fixtures.
 fn text_fixture(name: &str) -> PathBuf {
-    Fixtures::of_crate("rheon").path("text").join(name)
+    Fixtures::of_crate("rheon-arch-glm5")
+        .path("text")
+        .join(name)
 }
 
 /// The made-up GLM-5 with the text files `files`, its config tagged as GLM-5's.
 fn glm5(files: &[&str]) -> Made {
-    let made = glm5_text_folder(&Fixtures::of_crate("rheon").path("text"), files);
+    let made = glm5_text_folder(&Fixtures::of_crate("rheon-arch-glm5").path("text"), files);
     retag(&made, Some("glm5_next"), Some("glm5_next_text"));
     made
 }
@@ -327,21 +333,21 @@ fn a_family_is_found_by_its_tags_or_its_name() {
     };
     // Nested tags, outer and inner.
     let glm5 = glm5(&[]);
-    assert_eq!(detected(&glm5, None), Ok(Detected::Glm5));
+    assert_eq!(detected(&glm5, None), Ok(Glm5::OFFERED));
     let routed = qwen4_folder_of("moe", |_| false);
-    assert_eq!(detected(&routed, None), Ok(Detected::Qwen4));
+    assert_eq!(detected(&routed, None), Ok(Qwen4::OFFERED));
     // An outer tag alone.
     let dense = qwen4_folder_of("dense", |_| false);
     retag(&dense, Some("qwen4"), None);
-    assert_eq!(detected(&dense, None), Ok(Detected::Qwen4Dense));
+    assert_eq!(detected(&dense, None), Ok(Qwen4Dense::OFFERED));
     // A name of two adapters: the config picks one.
-    assert_eq!(detected(&dense, Some("qwen4")), Ok(Detected::Qwen4Dense));
-    assert_eq!(detected(&routed, Some("qwen4")), Ok(Detected::Qwen4));
+    assert_eq!(detected(&dense, Some("qwen4")), Ok(Qwen4Dense::OFFERED));
+    assert_eq!(detected(&routed, Some("qwen4")), Ok(Qwen4::OFFERED));
     // No tags: refused, naming `--family`; named, the family's parser reads it.
     retag(&glm5, None, None);
     let untagged = detected(&glm5, None).unwrap_err();
     assert!(untagged.contains("--family"), "{untagged}");
-    assert_eq!(detected(&glm5, Some("glm5")), Ok(Detected::Glm5));
+    assert_eq!(detected(&glm5, Some("glm5")), Ok(Glm5::OFFERED));
     // A foreign tag on a valid Qwen4: refused; named, Qwen4's parser refuses it, its error kept.
     retag(&routed, Some("mistral"), Some("mistral_text"));
     let foreign = detected(&routed, None).unwrap_err();
@@ -804,13 +810,13 @@ fn a_flat_config_is_found_by_its_text_models_tag() {
         document["model_type"] = json!("qwen4_text");
     });
     let command = args::read(["run", "--model", at(&flat.0)].map(str::to_owned)).unwrap();
-    assert_eq!(family_of(&command).unwrap(), Detected::Qwen4Dense);
+    assert_eq!(family_of(&command).unwrap(), Qwen4Dense::OFFERED);
     // A null `text_config` is none.
     let path = flat.0.join("config.json");
     let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     document["text_config"] = Value::Null;
     fs::write(&path, document.to_string()).unwrap();
-    assert_eq!(family_of(&command).unwrap(), Detected::Qwen4Dense);
+    assert_eq!(family_of(&command).unwrap(), Qwen4Dense::OFFERED);
 }
 
 #[test]

@@ -1,23 +1,29 @@
-//! Llama as a family of the builder: dense, its weights as the checkpoint stores them.
+//! Llama as a family of the builder: dense, its weights as the checkpoint stores them. Its chat format isn't ported, so it takes
+//! raw text only.
 
-use std::{fs, sync::Arc};
+use std::{fs, path::Path, sync::Arc};
 
-use rheon_arch_llama::{Config, load};
-use rheon_core::{Dense as Stored, ReadBack, Result, TensorSource};
-use rheon_layers::{
-    attn::{Attend, Rotate, sources::All},
-    base::{BiasedLinear, CopyRows, Embedding},
-    ffn::FeedForward,
-    residual::{Plain, Residual},
+use rheon::{
+    Dense as Stored, ReadBack, Result, TensorSource,
+    builder::{
+        parts::failed,
+        sections::{EngineSettings, HostSettings},
+        text::{HasTokenizer, tokenizer_json},
+    },
+    chat,
+    family::{Dense, Family, Folder, LoadDense, Loaded, tagged_as},
+    layers::{
+        attn::{Attend, Rotate, sources::All},
+        base::{BiasedLinear, CopyRows, Embedding},
+        ffn::FeedForward,
+        residual::{Plain, Residual},
+    },
+    tokens::Tokens,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{
-    family::{Dense, Family, Folder, LoadDense, Loaded, tagged_as},
-    parts::failed,
-    sections::{EngineSettings, HostSettings},
-};
+use crate::{Config, load};
 
 /// The preset, in TOML.
 pub const PRESET: &str = "
@@ -74,7 +80,7 @@ where
         + Residual<Plain>
         + ReadBack,
 {
-    type Model = rheon_arch_llama::Llama<B, Stored>;
+    type Model = crate::Llama<B, Stored>;
 
     fn load<T: TensorSource>(
         backend: Arc<B>,
@@ -89,20 +95,9 @@ where
     }
 }
 
-/// Llama's text files: its `tokenizer.json`. Its chat format isn't ported, so it takes raw text only.
-mod text_files {
-    use std::path::Path;
-
-    use rheon_tokens::Tokens;
-
-    use super::{
-        super::text::{HasTokenizer, tokenizer_json},
-        Llama,
-    };
-
-    impl HasTokenizer for Llama {
-        fn tokenizer(dir: &Path) -> rheon_chat::Result<Tokens> {
-            tokenizer_json(dir)
-        }
+/// Its text files: a `tokenizer.json`.
+impl HasTokenizer for Llama {
+    fn tokenizer(dir: &Path) -> chat::Result<Tokens> {
+        tokenizer_json(dir)
     }
 }

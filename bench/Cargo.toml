@@ -51,7 +51,8 @@ serde_json = "1"
 sha2 = "0.10.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rheon = { path = "../crates/rheon", features = ["backend-metal", "glm5", "quant-mlx"] }
+rheon = { path = "../crates/rheon", features = ["backend-metal", "quant-mlx"] }
+rheon-arch-glm5 = { path = "../crates/rheon-arch-glm5" }
 rheon-backend-metal = { path = "../crates/rheon-backend-metal", features = ["quant-fp", "quant-mlx"] }
 
 [dev-dependencies]

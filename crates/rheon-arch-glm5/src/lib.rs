@@ -1,12 +1,15 @@
 //! GLM-5: hyper-connected layers of delta or sparse latent attention, then a dense layer or a mixture of experts.
 //!
 //! Every layer has two sublayers, each with its own hyper-connection: `2 · layer` is attention, `2 · layer + 1` is the
-//! feed-forward layer or the experts. The model names no backend and no weight format.
+//! feed-forward layer or the experts. The model names no backend and no weight format; on Unix, [`family`] is the model as a family
+//! of rheon's builder, with weights in MLX's affine format.
 
 #![forbid(unsafe_code)]
 
 pub mod chat;
 mod config;
+#[cfg(unix)]
+pub mod family;
 mod limits;
 mod model;
 mod state;
