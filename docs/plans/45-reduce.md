@@ -112,17 +112,28 @@ Each row is verified before its pull request, by a reader who didn't write this 
 `examples/`, tests, features, kernel names as strings), and the record that shows it lost cited, a measurement or a written
 decision. Without that record, it stays.
 
-| What | Said to have lost | Reached from |
-| ---- | ---- | ---- |
-| `Form::Mlx` and `Family::FpMlx`: MLX's product for block floats, with the three vendored headers only it reaches | Faster, but with other arithmetic, so never chosen | `bench`'s `engine` and `single`; Metal's `tests/fp.rs`; `kernels.rs`, the checksum lists and the vendor notes |
-| `store.whole_records` | Measured slower | Both presets; `Disks::whole_records`. Tests of reads that both paths share stay |
-| `bench`'s programs `paletted`, `decoding` and `dispatch`, each on its own | Their plan used them; whether each is finished with is what verifying settles | `bench/` only |
-| The two-rank prototype of the expert-parallel pass, kept as a test | The real pass replaced it | `rheon-plan/tests/expert_parallel.rs`. First the real pass's tests cover what only it covers |
+| What | Said to have lost | Reached from | Found |
+| ---- | ---- | ---- | ---- |
+| `Form::Mlx` and `Family::FpMlx`: MLX's product for block floats, with the three vendored headers only it reaches | Faster, but with other arithmetic, so never chosen | `bench`'s `engine` and `single`; Metal's `tests/fp.rs`; `kernels.rs`, the checksum lists and the vendor notes | Kept. Its [record](37-deepseek-v41.md) times it beside the packed form, faster, and rules it out for its arithmetic: a timing diagnostic, so it didn't lose |
+| `store.whole_records` | Measured slower | Both presets; `Disks::whole_records`. Tests of reads that both paths share stay | Kept. Its [record](32-aligned-reads.md#measured-whole-records) keeps it as a setting for comparisons, off, like `store.soonest` |
+| `bench`'s programs `paletted`, `decoding` and `dispatch`, each on its own | Their plan used them; whether each is finished with is what verifying settles | `bench/` only | `paletted` kept: [plan 44](44-decode-cost.md) still asks for what its `timing` mode does. `decoding` and `dispatch` retired, and in history at `0d570a5`; what was recorded of them stays in [plan 34](34-paletted-scales.md#measured-decoding-before-the-product) |
+| The two-rank prototype of the expert-parallel pass, kept as a test | The real pass replaced it | `rheon-plan/tests/expert_parallel.rs`. First the real pass's tests cover what only it covers | Retired, once the real pass's tests asserted what only it did; one rule wasn't carried over, recorded below |
 
-**Unused, by name search,** removed once a build of every feature and of `bench/` and `examples/foreign-expert` agrees: the free
-function `routing` and `decode`, `decode_with`, `decode_marked` in the facade; `Bindings::take_buffer`; dependencies declared and
-not imported in `rheon-arch-qwen35`, and in `rheon-predict` if step 2's tests don't use them. Made private, as nothing outside
-their file names them: `feed_forward_of`, `belongs_to`, `kept_name`, `reads_entries`, `is_py_space`, `py_repr`.
+**The prototype is gone.** Each of its 13 tests is asserted by a test of the real pass, on two and three ranks
+(`rheon-parallel-expert`'s `tests/weights.rs`), or, where it tested a rule of plans or of experts' steps, by `rheon-plan`'s
+`tests/decoder.rs` and `tests/passes.rs` and `rheon-backend-cpu`'s `tests/moe.rs`.
+
+**Recorded, not scheduled: rows beyond a route's.** One rank refuses more rows than a route has, in each backend's own kernel; over
+ranks the pass computes the route's rows, and a serving rank that is asked fails in its own way. The engine makes a route from the
+rows it routes, so a run doesn't get there; a route bound by hand can. The rule's home is one check in core, where a route is bound
+to a step, and the kernels' copies go with it. The prototype checked it in its own pass, which was no better a place.
+
+**Unused, by name search,** and a build of every feature, of `bench/` and of `examples/foreign-expert` agreed. Removed:
+`Bindings::take_buffer`; `rheon-arch-qwen35`'s dependency on `rheon-states`. Two stay: the free function `routing`, which the
+[composition design](../design/composition.md) names, and `decode`, `decode_with` and `decode_marked` in the facade, which a test of
+DeepSeek-V4.1's real checkpoint has called since this was read. Made private, as no code outside their
+file calls them: `feed_forward_of`, `belongs_to`, `kept_name`, `is_py_space`, `py_repr`. Still waiting: `reads_entries`, for
+DeepSeek-V4.1's work in flight, and `rheon-predict`'s dev-dependencies `rheon-backend-cpu` and `rheon-experts`, for step 2.
 
 **Kept on purpose:** `store.soonest`, which its record keeps as a setting, off; the messages for `store.copies` and
 `migrate.palette`; `bench`'s three kinds without a config, which get one; a slot's second implementors, which show the slot is one

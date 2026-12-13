@@ -1871,7 +1871,6 @@ dependencies = [
  "rheon-layers-ssm",
  "rheon-mixers",
  "rheon-quant-mlx",
- "rheon-states",
  "rheon-tokens",
  "rheon-weights-safetensors",
  "serde",
@@ -2176,6 +2175,7 @@ dependencies = [
 name = "rheon-parallel-expert"
 version = "0.1.0"
 dependencies = [
+ "half",
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-experts",
@@ -2191,13 +2191,8 @@ dependencies = [
 name = "rheon-plan"
 version = "0.1.0"
 dependencies = [
- "half",
  "rheon-backend-cpu",
  "rheon-core",
- "rheon-experts",
- "rheon-layers-ffn",
- "rheon-layers-moe",
- "rheon-quant-mlx",
 ]
 
 [[package]]

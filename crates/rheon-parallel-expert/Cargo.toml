@@ -13,7 +13,8 @@ rheon-plan.workspace = true
 rheon-transport.workspace = true
 
 [dev-dependencies]
-rheon-backend-cpu = { workspace = true, features = ["moe"] }
+half.workspace = true
+rheon-backend-cpu = { workspace = true, features = ["moe", "quant-mlx"] }
 rheon-experts.workspace = true
 rheon-layers-ffn.workspace = true
 rheon-quant-mlx.workspace = true

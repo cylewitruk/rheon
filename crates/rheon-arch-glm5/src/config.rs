@@ -124,7 +124,7 @@ impl Config {
     }
 
     /// The same of a layer of kind `kind`.
-    pub fn feed_forward_of(&self, kind: FeedForwardKind) -> SwigluParams {
+    fn feed_forward_of(&self, kind: FeedForwardKind) -> SwigluParams {
         self.swiglu(match kind {
             FeedForwardKind::Dense => self.intermediate,
             FeedForwardKind::Experts => self.expert_intermediate * self.shared_experts,

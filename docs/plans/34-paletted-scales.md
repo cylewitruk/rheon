@@ -302,13 +302,15 @@ Each piece lives at the highest level that owns it, in dependency order; lower l
 
 ### Measured: decoding before the product
 
-**What was measured.** `bench/src/bin/decoding.rs` on one Apple silicon host, beside desktop use (the user at work on it), the GPU
-kept awake and 1 GiB of freed memory kept for reuse, as the Qwen4 preset keeps them: 256 made-up experts of Qwen4's shapes (2048 wide,
-512 inside, 4 bits in groups of 64, `bf16`), each matrix's groups drawn from 6,000 distinct (scale, bias) pairs (palettes of 13 bits) or
-from 12,000 (14 bits), all held. Each selection runs through `moe_experts` (picks read on the host, stored weights) and `moe_routed`
-(picks the device reads), plain and paletted alternating, nine times each; medians. Outputs bitwise equal in every run. Selections: one
-row of 8 picks; two rows sharing 4 experts; 4, 16 and 64 rows; a prompt of 2,048 rows, 8 random picks each. The baseline is the same
-experts plain.
+**What was measured.** `bench`'s program `decoding`, removed after this measurement (`bench/src/bin/decoding.rs` as of `0d570a5`),
+on one Apple silicon host, beside desktop use (the user at work on it), the GPU kept awake and 1 GiB of freed memory kept for
+reuse, as the Qwen4 preset keeps them: 256 made-up experts of Qwen4's shapes (2048 wide, 512 inside, 4 bits in groups of 64,
+`bf16`), each matrix's groups drawn from 6,000 distinct (scale, bias) pairs (palettes of 13 bits) or from 12,000 (14 bits), all
+held. Each selection runs through `moe_experts` (picks read on the host, stored weights) and `moe_routed` (picks the device
+reads), plain and paletted alternating, nine times each; medians. Outputs bitwise equal in every run. Selections: one row of 8
+picks; two rows sharing 4 experts; 4, 16 and 64 rows; a prompt of 2,048 rows, 8 random picks each. The baseline is the same
+experts plain. The table holds the rows recorded then: 15 of the 24 the program gives (six selections, two paths, two palette
+widths).
 
 Columns: launches plain and paletted; the scratch the paletted call's slots take; GPU time of the call (all its command buffers), plain
 and paletted; with each launch in a command buffer of its own (which adds a fixed cost to each), the products' GPU time plain and on the
@@ -351,14 +353,15 @@ host saw the call complete, plain and paletted. µs.
 | 1 | 2.6 → 3.3 | 99.8 → 100.8 |
 | 64 | 9.0 → 10.4 | 125.9 → 151.6 |
 
-**Plain products cost what they did.** Whether a product reads a matrix as stored or decoded is decided once, through `reading`, and
-kept: for a matrix, in the `CheckedCell` it carries, for the usage and device capabilities it is first used with, and handed to the
-product as a `Checked` bound to that matrix, which only `checked` makes, with the backend type that made the matrix; for routed tables,
-when they are made; for experts' records, once a call for each layout among the experts it serves, so that nothing is asked again for
-each expert. `bench/src/bin/dispatch.rs`, built at `b08906e` and on this work,
-plain experts, matrix and table only, on the same host while the user was at work on it: 48 pairs of runs, alternating which build went
-first, each run 25 rounds of each case; per pair, each build's median. Columns: the encoding's CPU time (the call that records it) and
-the GPU's, in µs, each build's median over the pairs; the mean of the pairs' differences (this work minus `b08906e`) and its 95%
+**Plain products cost what they did.** Whether a product reads a matrix as stored or decoded is decided once, through `reading`,
+and kept: for a matrix, in the `CheckedCell` it carries, for the usage and device capabilities it is first used with, and handed
+to the product as a `Checked` bound to that matrix, which only `checked` makes, with the backend type that made the matrix; for
+routed tables, when they are made; for experts' records, once a call for each layout among the experts it serves, so that nothing
+is asked again for each expert. `bench`'s program `dispatch`, removed after this measurement (`bench/src/bin/dispatch.rs` as of
+`0d570a5`), built at `b08906e` and on this work, plain experts, a quantized matrix of 4096 by 2048 and an embedding table of
+32,768 by 2048 only, on the same host while the user was at work on it: 48 pairs of runs, alternating which build went first, each
+run 25 rounds of each case; per pair, each build's median. Columns: the encoding's CPU time (the call that records it) and the
+GPU's, in µs, each build's median over the pairs; the mean of the pairs' differences (this work minus `b08906e`) and its 95%
 interval; whether every run's outputs hashed alike. The host's clock ticks every 41.7 ns.
 
 | Case | Encoding, base | Encoding, this | Difference | GPU, base | GPU, this | Difference | Same outputs |
