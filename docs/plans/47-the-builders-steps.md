@@ -8,18 +8,23 @@ the call, and a model's type says only what that model is. It builds no capabili
 
 ## Decided
 
-By the maintainer, on 2026-12-13:
+By the maintainer, on 2026-12-13 and 14:
 
-- **The builder composes.** Each part of an engine that can be another implementation is a step of the builder that takes a type.
-- **A model's type fixes what is absolute for that model** and can't be changed. It prescribes no quantization, no tensor format,
-  no reader's or cache's settings, no tuning for a host.
+- **The builder composes.** Each part of an engine that can be another implementation is a step of the builder that takes a
+  type.
+- **A model's type fixes what is absolute for that model** and can't be changed. It prescribes no quantization, no tensor
+  format, no reader's or cache's settings, no tuning for a host.
 - **A model is one type.** No model or family is two types because it has two forms.
 - **A call names its model by type and gives its tensors in a step of their own,** so that nothing at the call is inferred and
   left as `_`.
+- **Any model is read from any file layout, encoding and quantization** that rheon has, and not only from those its family was
+  first run with.
+- **Only a migration quantizes.** An engine opens what its files hold, and never converts weights to another quantization as it
+  reads them.
 
 ## What is so today
 
-At `8967880`, [plan 46](46-families-depend-up.md)'s step 2. The builder's state has four parts: a backend, a model with its folder
+At `62a7d5b`, [plan 46](46-families-depend-up.md)'s step 2. The builder's state has four parts: a backend, a model with its folder
 and settings, a role (alone, routing or serving over a link) and text. A serving rank takes no text and ends in `serve_experts()`,
 not `build()`.
 
@@ -30,7 +35,9 @@ not `build()`.
 | What it keeps | `Faded` | `Keep` | `Recent`, `Popular<K>` |
 | Guesses ahead | `Lookahead` over that store, or none | `Guesses` | Wrappers and observers; none other that guesses |
 | Who runs which expert | A `Placement` filled by a closure. Over a link: from the catalog, what this rank's disks hold and one number, `placement.helper_share`. Alone: everything here. The other rank checks what it is given against its own disks, in the link's hello | None; tests fill other placements | |
-| The stored form of weights | Pinned by each family's wiring: `Affine` for GLM-5 and Qwen4, `BlockFloat` for DeepSeek-V4.1, `Dense` for Llama and the made-up family | `QuantFormat` | The four families' model code is generic over it already |
+| The stored form of weights | Pinned by each family's wiring: `Affine` for GLM-5 and Qwen4, `BlockFloat` for DeepSeek-V4.1, `Dense` for Llama and the made-up family | `QuantFormat` | The four families' model code is generic over it already, and so are the layers a backend has |
+| A quantization's numbers | Read by the family: GLM-5 from `config.json`'s `quantization`, DeepSeek-V4.1 from its `quantization_config`. Routed Qwen4's, for experts in a folder of their own, are settings (`model.bits`, `model.group_size`); `qwen4-quantize` writes both into its files' metadata, which nothing reads | | |
+| Tensors' names | Written in each family. Qwen4 reads MLX's names for experts in a folder of their own, and its authors' otherwise | `Stacks` | |
 | Where weights are read | A `Folder` the caller opens, and for experts `store.sources`, paths the store opens again. A source's kind (safetensors, a contiguous copy) is found when it is opened; the format reads a matrix's encoding from which tensors are there; a copy is checked against the catalog | `TensorSource` | |
 | A model's form | `Family::Kind`, so Qwen4 is two types, `Qwen4` and `Qwen4Dense` | | |
 | Settings | Each section is a type already (`engine`, `store`, `load`, `guesses`, `tables`, `link`, `placement`, `host`, `migrate`), but each family has its own root that holds them, and the builder reaches a section through an accessor on the family. `model` and `tables` are read by the family alone | | |
@@ -48,32 +55,59 @@ Names are the maintainer's where they gave one, and for review otherwise.
 
 ```rust
 Engine::for_model::<Glm53Flash>()
-    .with_tensors(tensors)                   // where the weights are, and the form they are stored in
+    .with_tensors(Tensors::open(&folder)?.stored_as::<Affine>())
     .using_backend(backend)
-    .with_expert_cache(cache)                // what holds experts: its reader and what it keeps
-    .using_expert_placement(placement)       // who runs which expert
-    .with_guesses(guesses)
-    .routing(connect)                        // or .serving(connect); alone without either
+    .with_experts(|experts| {
+        experts
+            .cached_in(OnDemand::keeping(Faded))     // what holds them, with its reader and what it keeps
+            .guessed_by(Lookahead)                   // or .without_guesses()
+    })
+    .routing(connect, |ranks| ranks.placed_by(HelperShare))
     .with_text()
-    .with_settings(settings)                 // the numbers
+    .with_settings(settings)                         // the numbers
     .build()
 ```
 
+A model without experts has no such step, and a serving rank ends otherwise:
+
+```rust
+Engine::for_model::<Llama3>()
+    .with_tensors(Tensors::open(&folder)?.stored_as::<Dense>())
+    .using_backend(backend)
+    .with_tokenizer()                                // Llama has no chat format
+    .build()
+
+Engine::for_model::<Glm53Flash>()
+    .with_tensors(Tensors::open(&folder)?.stored_as::<Affine>())
+    .using_backend(backend)
+    .serving(listen)
+    .with_settings(settings)
+    .serve_experts()
+```
+
 `for_model`, `with_tensors` and `using_backend` are needed. A step that is left out takes today's implementation; what today's
-settings must say (a routed model's store's size) must still be said. The steps for experts exist only for a model that
-routes to them. A step that needs the backend or the model's loaders comes after them, as `routing` and `serving` do today; this
-plan doesn't promise any order of steps.
+settings must say (a routed model's store's size) must still be said. A step that needs the backend or the model's loaders comes
+after them, as `routing` and `serving` do today; this plan doesn't promise any order of steps.
 
 | Step | Takes | What it must promise |
 | ---- | ---- | ---- |
 | `for_model::<M>()` | A model's type | `Model` |
-| `with_tensors` | The model's tensors, opened by the caller; the folders its experts are read from; and what makes the stored form | Below |
+| `with_tensors` | The model's tensors, opened by the caller; the folders its experts are read from; and the type of the form they are stored in | Below |
 | `using_backend` | A backend, with that backend's own settings | `Prepare` |
-| `with_expert_cache` | What makes a store | Below |
-| `using_expert_placement` | What assigns experts to ranks | Below |
-| `with_guesses` | What makes a guesser over the store | Below |
-| `routing`, `serving` | A link's connector | As today |
+| `with_experts` | A closure over what can be chosen about experts on any rank: what makes the store, and what makes a guesser | Below |
+| `routing` | A link's connector, and a closure over what only the routing rank chooses: what assigns experts | Below |
+| `serving` | A link's connector | As today |
 | `with_text`, `with_tokenizer` | | As today |
+
+**Why closures.** `with_experts` is one method bounded by `M` having experts, so a model without them lacks one step, with one
+message, and not three. The model's type flows into the closure, which a value made outside it would have to name again. The
+closure takes the choices in their default state and gives them back in another, so their types are inferred from what it gives
+back, and it holds no reference to the builder. Nothing in it can fail: each choice is what makes a part. Whether a backend can
+run a choice is known once both are, so those bounds are `build()`'s and `serve_experts()`'s, with a message of their own, and
+leave `routing` and `serving`, which ask for `LoadRouted<B>` today.
+
+**Why the placement is `routing`'s.** Alone, a rank runs every expert; a serving rank hears its placement. A step for experts
+would let both choose one that is then ignored.
 
 **A step takes what makes a part, not the part,** and `build()` makes the parts in the order each path has today:
 
@@ -106,28 +140,85 @@ there, after the placement is heard and before the hello is answered.
 type is carried through the routed engine's types. A reader that borrows the caller's tensors can't be a store's in a thread: what
 makes a store says what it owns.
 
-### What makes the stored form
+### The form tensors are stored in
 
-The type `Q` is known at the call; its value is finished in `build()`. `QuantFormat` describes matrices and their encodings, and
-has no way to be made from a config or from what another rank says. What the tensors' step takes makes the format in three places
-the loaders have today: when a folder is prepared, when two ranks agree, and when the catalog is completed.
+Three things about a folder that aren't the model's:
 
-- GLM-5 reads its format's values from `config.json`'s `quantization`, and the ranks agree on them.
-- Qwen4's routing rank asks with a provisional format and catalogs with a final one: the other rank says whether experts this rank
-  lacks are quantized, and `bits` and `group_size` are local settings the ranks must agree on. A group size that would be refused
-  is fine when the other rank's experts are plain, and a test holds that. `Affine` is also the form of weights that aren't
-  quantized, dense Qwen4's among them.
-- DeepSeek-V4.1's block floats, its scaled table rows, its token map and its profile are four choices, one of them the form.
+| | For example | Known from | At the call |
+| ---- | ---- | ---- | ---- |
+| **Layout:** how tensors lie in files | Safetensors, a contiguous copy | The folder, when it is opened, as today | Nothing |
+| **Encoding:** the same values packed otherwise | Plain, paletted, escaped | Which tensors a matrix has, as today. A quantization has its own encodings: MLX's affine has all three, unquantized weights plain and escaped, block floats plain alone | Nothing |
+| **Quantization:** other values | None, MLX's affine at some bits and group size, FP8 and FP4 in blocks | Its numbers from the files; its type from the caller | `stored_as::<Q>()` |
 
-That a model is generic over `Q` doesn't say a backend runs every encoding of it: the bound that a backend reads the experts'
-layout, and the check of each owned record's arithmetic, stay.
+The compiler chooses kernels by `Q`, so a call names it. It tunes nothing: files that `Q` can't read fail to load, as today.
+
+**The program finds `Q`** before it makes a builder, since the builder's types hold it. Its list gives each model the forms it
+is built with, the one it runs in today first, and it takes the first that recognizes every matrix the folder holds. To
+recognize one is more than to parse its descriptors, since an unquantized `.weight` is any tensor of two dimensions, MLX's
+packed words too: the matrix must have the rows and columns the config gives it, its values a type the form computes in, and no
+tensor beside it that the form has no name for, such as scales. That isn't always an answer: plain matrices are recognized by
+several forms, and a routing rank may hold no expert. Then the order decides, so today's folders get today's form; a setting
+names another, as one names a model; and if the other rank's experts turn out to be in a form this one can't read, the hello
+fails and says which to name. A setting of `config.json` isn't evidence alone: a conversion may have kept it from what it
+converted.
+
+**A format is made from its files by the format,** not by a family, so that a family doesn't know which formats there are.
+`QuantFormat` describes matrices and their encodings, and has no way to be made today. It is made from what opening the folder
+read: `config.json` and the files' metadata, which `Tensors` keeps beside the tensors, as `TensorSource` has neither. `Affine`
+reads `quantization`, or the metadata of files of experts alone; `BlockFloat` reads `quantization_config`. It is made in three
+places the loaders have today, when a folder is prepared, when two ranks agree, and when the catalog is completed, and between
+them travels what the hello lacks today:
+
+- **A format's numbers,** as the rank that has the files read them: only one rank may have Qwen4's quantized experts, and then
+  only it knows their bits and group size. The ranks agree on the numbers in use: a rank that can't tell, as it holds no expert,
+  says so and takes the other's; one that holds plain experts says they are plain, and two ranks of unlike experts are refused,
+  as today. Settings that nothing uses aren't compared. Today they are: two ranks of plain experts whose `model.bits` differ are
+  refused, and won't be. That is the one behavior this step changes.
+- **Raw tensors' types,** which a matrix of block floats is told by. `Described` carries `DType`s alone; the catalog has the raw
+  types already.
+
+A migration writes the numbers it read by into the copy, also when it copies experts alone, whose metadata is dropped today.
+
+- **GLM-5:** the ranks agree on what `quantization` says.
+- **Qwen4:** the routing rank asks with a provisional format and catalogs with a final one: the other rank says whether experts
+  this rank lacks are quantized, and by which numbers. `Affine` is also the form of weights that aren't quantized, dense Qwen4's
+  among them, and a matrix may have its own. The settings `bits` and `group_size` stay for files that don't say. A group size
+  that would be refused is fine when the other rank's experts are plain, and a test holds that.
+- **DeepSeek-V4.1:** its block floats, its scaled table rows, its token map and its profile are four choices, one of them the
+  form.
+
+**Names are a checkpoint's too.** A conversion renames and stacks: MLX's Qwen4 experts are `switch_mlp.{gate,up,down}_proj`, the
+authors' `experts.{gate_up,down}_proj`, and each has prefixes of its own for the text model. A family lists the namings it
+reads. A naming is a prefix, how experts are stacked, and the family's own name for each tensor, so that the rest of the family
+knows one set of names, a format's settings for one matrix among them. Which naming a folder has is found from its tensors, for
+the experts' folder and the model's apart, as `Stacks` alone keeps the prefix it is given. Whether a matrix is there is asked of
+the form, not for `{name}.weight`, which an escaped one doesn't have: Qwen4 and Llama look for their embedding so today.
+
+**So is the type of its activations,** where the config doesn't say. Qwen4 takes it from its embedding's `.weight`, which an
+escaped one lacks and an affine one has as packed words. The form says what a matrix's values are once read: an unquantized
+one's own type, an escaped one's `bf16`, an affine one's as `Affine` reads it (its scales' type, but `f32` for `f16` scales).
+What a catalog is given of the embedding is then all its tensors, where today it is the `.weight` alone.
+
+**What a new pair of model and form claims.** That a model is generic over `Q` and a backend's layers are too says that a pair
+should compile. The bound that a backend reads the experts' layout, and the check of each owned record's arithmetic, stay. A
+pair is listed as running once a made-up folder of it has run to logits within the limits, and as running a real checkpoint once
+one has. Two things to look at:
+
+- **A form may carry arithmetic.** `BlockFloat` rounds a product's input where `quantization_config` says `dynamic`. Read as
+  `Affine`, DeepSeek-V4.1 loses that rounding and keeps those its own code makes (cached rows, entries, index keys), so its
+  answers differ by more than its weights' rounding. Right stays what [numbers](../design/numbers.md) says: the authors' code on
+  the same weights, unpacked, here with its inputs' rounding left out, which its record says.
+- **Every pair is code.** The program's list says which pairs it is built with, so that a backend's build doesn't grow by every
+  model times every form. It also turns on the formats' features: a family that reads any form names none, where GLM-5's and
+  Qwen4's crates turn on `quant-mlx` themselves today, as [plan 46](46-families-depend-up.md) left it.
 
 ### What assigns experts
 
-A trait whose first implementor is today's share. It is given the catalog, the ranks there are, and what this rank has; it knows
-nothing of another rank's disks, which that rank checks in the hello. It gives an owner for every expert of the catalog: a
-placement that leaves some out would skip their checks and their loading without a word. Today's closure can't name a rank that
-isn't there, or give this rank an expert its disks lack; a strategy can, so the builder refuses both when the engine is built.
+A trait whose first implementor is today's share, chosen in `routing`'s closure. It is given the catalog, the ranks there are,
+and what this rank has; it knows nothing of another rank's disks, which that rank checks in the hello. It gives an owner for
+every expert of the catalog: a placement that leaves some out would skip their checks and their loading without a word. Today's
+closure can't name a rank that isn't there, or give this rank an expert its disks lack; a strategy can, so the builder refuses
+both when the engine is built.
 
 ### What makes a guesser
 
@@ -142,15 +233,20 @@ fits, that it routes to experts or doesn't, and what text and arithmetic it has.
 stay the checkpoint's.
 
 - **A model's type names a loading contract the code can tell apart, and claims no more.** Nothing in a GLM-5 config says
-  "5.3-Flash": `Glm53Flash` would name the line rheon has run, and what it checks is GLM-5's tags. Qwen4's configs are of three
-  kinds by tag, two of them with experts, which differ in defaults; the name `qwen4` that a caller may give stays one for all.
-- **The form is the model's,** so it isn't a step: `for_model::<Glm53Flash>()` routes, and the steps for experts are there. What
-  today is `Qwen4` and `Qwen4Dense` are models of one family.
+  "5.3-Flash": what `Glm53Flash` checks is GLM-5's tags. Qwen4's configs are of three kinds by tag, two of them with experts,
+  which differ in defaults; the name `qwen4` that a caller may give stays one for all.
+- **Whether it has experts is the model's,** so it isn't a step: `for_model::<Glm53Flash>()` routes, and `with_experts` is
+  there. No caller can choose otherwise, so `.routed()` and `.dense()` would only repeat the model's name. What today is `Qwen4`
+  and `Qwen4Dense` are models of one family, named as the authors' settings name them: `Qwen4Moe` (`qwen4_moe`, `qwen4_exp`) and
+  `Qwen4` (`qwen4`).
+- **A release's name is an alias** of the model whose contract it has: `Qwen4_35B_A3B` of `Qwen4Moe`, `Glm53Flash` of GLM-5's.
+  The program opens sizes nobody named, so the model's type can't hold one.
 - **`detect` and its visitor are over models,** with what they do today: a name given skips the tags and still parses and asks
-  whether a config fits; a folder two models claim is reported before any is visited; a parser's error is kept only if none fits.
+  whether a config fits; a folder two models claim is reported before any is visited; a parser's error is kept only if none
+  fits.
 - **What a caller may choose about running a model** (GLM-5's rounding profile and whether its extra layer guesses, Qwen4's
-  `guessing`) is the family's options, a typed value, not part of the model's type. They reach more than loading: the ranks agree
-  on them, and Qwen4's migration writes the guessing layer's experts whether or not it is used.
+  `guessing`) is the family's options, a typed value, not part of the model's type. They reach more than loading: the ranks
+  agree on them, and Qwen4's migration writes the guessing layer's experts whether or not it is used.
 - **Whether a model's experts may be read from a folder of their own** is the model's: routed Qwen4 takes one and dense Qwen4
   refuses it, so `OWN_EXPERTS` moves from the family to the model.
 - **How a family's experts are routed and run** is fixed in each family's model code today (GLM-5's fused route, Qwen4's packed
@@ -172,7 +268,7 @@ family's root.
 | `store.sources`, `store.record`, `host.gpu_times` | Their part, and the program's count of files read and written | Their part; the program asks it |
 | `load.stay` and the store's size | What stays, what is loaded first, and whether there are guesses | What makes the store; what makes a guesser asks it |
 | GLM-5's `profile` and `drafts`; Qwen4's `guessing` | Loading, arithmetic, agreement, migration | The family's options |
-| Qwen4's `bits` and `group_size` | The format, agreement, migration | What makes the stored form |
+| Qwen4's `bits` and `group_size` | The format, agreement, migration | What makes the stored form, for files that don't say |
 | `tables.on_disk` | Opening tables, and the model's plan | The family's options |
 
 A step chooses which implementation; its numbers are its section of the settings, which the builder hands to what the step gave.
@@ -188,22 +284,24 @@ gets each part's own defaults and the family's options' defaults, and must still
 | | Llama | GLM-5 | Qwen4 | DeepSeek-V4.1 |
 | ---- | ---- | ---- | ---- | ---- |
 | Models | One, dense | One, routed | Dense, and routed in two kinds of config | One, routed |
-| Stored form today | `Dense`; it looks at a weight's name for its type and for tied weights | `Affine`, its values in `config.json` | `Affine`, quantized or not, for experts in a folder of their own, described by settings and by the other rank | `BlockFloat`, from `quantization_config` |
-| What makes the form must | Nothing more | Read the config, and agree | Be provisional, then final | Be told apart from the tables' rows and the profile |
-| Expert steps | None exist | All | All, for the routed models | All. It takes ids only today; [plan 37](37-deepseek-v41.md) gives it chat before it migrates, which the program's list can't say yet |
+| Form today, of those it should read | `Dense`; it looks at a weight's name for its type and for tied weights | `Affine`, its values in `config.json` | `Affine`, quantized or not, for experts in a folder of their own, described by settings and by the other rank | `BlockFloat`, from `quantization_config` |
+| What makes the form must | Nothing more | Read the config, and agree | Be provisional, then final, and read its numbers from the files | Be told apart from the tables' rows and the profile |
+| The first other form to try | `Affine`: nothing but products and the embedding | `Dense`, made up. Its authors' FP8 isn't a form rheon reads yet: blocks of 128 × 128 without a `scale_fmt`, which `BlockFloat` refuses, and Metal takes blocks of 32 alone | `Dense`, for `bf16` without `Affine` around it | `Affine`, without the inputs' rounding |
+| `with_experts` | Not there | There | There, for the routed models | There. It takes ids only today; [plan 37](37-deepseek-v41.md) gives it chat before it migrates, which the program's list can't say yet |
 | Its options | None | Profile, the extra layer | `guessing`, tables | Tables; its profile is fixed in code |
 
 ## Order
 
-Each step is a change that leaves every gate passing, every byte as it was and the program behaving the same.
+Each step is a change that leaves every gate passing, every byte as it was and the program behaving the same, but for the
+settings two ranks compare (step 3, above).
 
 | | What | Waits for |
 | ---- | ---- | ---- |
-| 1 | `Model`, apart from its family and holding the form; `detect` and the program's list over models; `for_model` and `with_tensors`, over today's folder and formats. Every caller moves once, here. `Qwen4Dense` as a type for a form goes | [Plan 46](46-families-depend-up.md)'s step 2 |
+| 1 | `Model`, apart from its family and saying whether it has experts; `detect` and the program's list over models; `for_model` and `with_tensors`, over today's folder and formats. Every caller moves to `for_model` here; step 3 adds `stored_as` to them, and step 5 the closure to those that route. `Qwen4Dense` as a type for a form goes | [Plan 46](46-families-depend-up.md)'s step 2 |
 | 2 | Who owns each setting: a backend's preparation and its settings, the family's options, presets chosen by what offers a model. The program's schema, its order and its reports stay | 1 |
-| 3 | What makes the stored form: loaders generic over `Q`, with agreement and migration | 2 |
-| 4 | What makes a store: the loaders and the routed engine's types generic over it, a rank's preparation and the record through it, today's guesser over any store | 3 |
-| 5 | What assigns experts, and what makes a guesser | 4 |
+| 3 | The form tensors are stored in: `stored_as`, loaders generic over `Q`, a format made from its files, its numbers and raw types in the hello and in a migration's copy; namings found from the tensors; the program's forms by model, and the formats' features with them. Each family's first other form, over a made-up folder on the CPU | 2 |
+| 4 | `with_experts` and what makes a store: the loaders and the routed engine's types generic over it, a rank's preparation and the record through it, today's guesser over any store. `ranks::serving` makes its store in the hello, beside its guesser, where it borrows one that is there today | 3 |
+| 5 | What makes a guesser, and `routing`'s closure with what assigns experts | 4 |
 | 6 | The design documents ([composition](../design/composition.md), [ready-made parts](../design/ready-made.md), [crates](../design/crates.md), [cluster](../design/cluster.md)), [status](../status.md), the agent guide, the port-model and new-capability skills, with each step | |
 
 With each step go what uses the builder: the program's `run`, `serve`, `migrate`, `verify` and reports; `bench`'s programs that
@@ -215,8 +313,9 @@ DeepSeek-V4.1's wiring changes by the lines each contract forces, until [plan 46
 
 | Question | Proposed | The other way |
 | ---- | ---- | ---- |
-| Is a model's form a step (`.routed()`) or its type's | Its type's: it is absolute for a model, dense and routed have different loaders and bounds, and no state of the builder is then without a form | A step, for building from a family when no model's type fits a checkpoint |
-| What a family's crate names as models | The loading contracts its code tells apart, named for the checkpoints rheon has run where that is one line | One type a family, and a step for the form |
+| Is having experts a step (`.routed(…)`) or the type's | Its type's, with `with_experts` there only if it has them: it is absolute for a model, dense and routed have different loaders and bounds, and `routed` reads like `routing`, which is about ranks | `.routed(\|experts\| …)`, which a dense model answers with a `.dense()` that says nothing |
+| What a release's name promises | Nothing more than its model's contract: an alias | A type of its own, which checks its sizes when the engine is built, and a type beside it for sizes nobody named |
+| What the program does when a folder can't tell its form | Takes the model's first listed form, today's; a setting names another | Always asks for one where several could read the folder |
 | Where presets are | Files in the family's crate, chosen by what offers the model | With the program |
 | A second implementor for each new slot, in this plan | Ones that exist, in tests: a store keeping by `Popular`, and one over another reader or `Resident`; a placement written out; no guesser, and one that only observes | Only the default, until an experiment brings another |
 | What a caller who gives no settings gets | Each part's defaults, and no model's tuning: a test or a program that means a preset names it. Today that caller gets the family's preset | The family's preset stays the default, as a value the family gives and not a constant of a model's type |
@@ -224,6 +323,10 @@ DeepSeek-V4.1's wiring changes by the lines each contract forces, until [plan 46
 
 ## Not in this plan
 
-- **New stores, readers, keep rules or placements.** This plan makes the place for them.
+- **New stores, readers, keep rules, placements or quantizations,** GLM-5.3-Flash's published FP8 among them. This plan makes
+  the place for them.
+- **Quantizing in `rheon migrate`.** Decided above, and a capability of its own: today a migration keeps a matrix's values and
+  changes its layout and encoding, and only `qwen4-quantize` quantizes, Qwen4's experts alone. It comes after step 3, which lets
+  every family read what it would write, and it takes that program's place.
 - **More than two ranks,** and the rest of [`Topology`](45-reduce.md#after-this-plan).
-- **Anything that could change an answer.**
+- **Anything that could change the answer of a model in a form it runs in today.**
