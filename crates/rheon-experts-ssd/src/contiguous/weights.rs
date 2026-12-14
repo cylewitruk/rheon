@@ -1,5 +1,5 @@
 //! A migration's model: every tensor of the source that isn't an expert's, written as it is into shards of its own, and the
-//! source's other files, copied ([plan 32](../../../docs/plans/32-aligned-reads.md#migrating)).
+//! source's other files, copied.
 
 use std::{
     borrow::Cow,

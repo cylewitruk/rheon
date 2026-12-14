@@ -170,7 +170,7 @@ A large chunk may use most experts of a layer. How many is measured. If it is mo
   | ---- | ---- |
   | `Recent` | The least recently used |
   | `Faded` | The least used, as uses fade. There are two counts, a fast one and a slow one, and their weighted mean counts |
-  | `Popular`, around either | As that one, but a group stays: the most used experts of all layers, chosen now and then, up to a number or bytes. A newcomer has to be clearly more popular to take a place. One of the group goes only if nothing else can. If that is set, the group's memory is [kept ready](19-metal-launches.md#memory-that-is-kept-ready) |
+  | `Popular`, around either | As that one, but a group stays: the most used experts of all layers, chosen now and then, up to a number or bytes. A newcomer has to be clearly more popular to take a place. One of the group goes only if nothing else can. If that is set, the group's memory is [kept ready](../design/backends.md#memory) |
 
   A step of a layer is a request of it that isn't a guess. A store can't tell the parts of a prompt that takes several requests of a layer, so there uses fade faster. It is told the rows of each.
 

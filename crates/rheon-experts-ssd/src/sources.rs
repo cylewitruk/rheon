@@ -1,5 +1,4 @@
-//! The sources [`Disks`] reads experts from, each opened as what it is: a folder of safetensors files, or a contiguous copy ([plan
-//! 32](../../docs/plans/32-aligned-reads.md#sources-composed)).
+//! The sources [`Disks`] reads experts from, each opened as what it is: a folder of safetensors files, or a contiguous copy.
 
 use std::{
     collections::{HashMap, HashSet},

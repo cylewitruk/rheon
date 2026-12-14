@@ -16,6 +16,7 @@
 | [Sources](sources.md) | The reference prototype, prior art and sources |
 | [Model families](families.md) | What different model families need from the engine |
 | [Ready-made parts](ready-made.md) | Models composed from ready-made parts |
+| [Text and serving](text-and-serving.md) | Conversations to ids and replies back, choosing tokens, the server and the program |
 
 ## Goals
 

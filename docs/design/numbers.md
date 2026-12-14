@@ -146,3 +146,46 @@ on every backend. A regression that repeats there reopens the choice of `Once`.
   speed somewhere, the cost is measured, shown and decided there.
 - A model that fits in memory must pay nothing for streaming: without experts, no catalog, store, slots or router stops; with
   all experts resident, no loading, slots or waits for them.
+
+## The harness
+
+`rheon-bench` compares engines on one part of a model. Its *driver* reads the settings, starts the engines, decides the order and
+compares; it knows no engine, model or GPU. An *engine* is a program of its own, in any language, that answers the driver on its
+standard input and output, a JSON document a line (`protocol`): `hello`, `prepare` a case, `run` samples, `check` the same samples,
+`bye`. In Rust it implements `Engine` and calls `serve`. `bench/`, outside the workspace, holds rheon's engines, MLX's, and the
+kinds of cases, whose settings are its `*.toml` files. Neither is in a build that doesn't ask for it.
+
+- **A case is sizes and settings,** and names no model. Everything that decides the answer is in it: formula, clamp, types, where
+  weights are rounded, the order of adding up. Its `kind` says what an engine has to do; what is under `with` is the kind's own,
+  passed on as it is. `sweep` makes a case of each combination of values. An engine that can't run a case says why, and is shown
+  as not run.
+- **Inputs are made once, by the kind's generator,** put in place whole and hashed, and every engine reads the same files. Files
+  that changed end the run.
+- **Right, or it doesn't count.** The kind's checker, a program that shares no arithmetic with an engine, compares samples kept
+  from an untimed pass over the whole trace, so that what one sample leaves behind for the next shows. Its limit is set on other
+  inputs than those it is used on. Wrong results are timed and compared with nobody. A kind without a checker is shown as not
+  checked, and its times are still compared.
+- **Elapsed time is what engines are compared by:** from when an engine starts on inputs that are in place until the host knows
+  that the result is there, made anew for every sample. Nothing is said, written or read while samples run. An engine that
+  measures more (GPU times, named pieces) is `diagnostic`, and compared with nobody. The gap between samples is recorded as it
+  really was: an idle gap, not yet what decoding does.
+- **A block is one data point:** two engines, one after the other, on the same samples, both orders equally often, by a seed. Its
+  number is the log of the ratio of their medians; the report gives the mean's 95% interval over blocks (Student's t). *Faster* or
+  *slower* is said if the whole interval is past what is worth it (`run.worth`, 5% unless set), *no difference* if none of it is,
+  and otherwise that it isn't known by how much, or at all. A lost block or an unfinished run gets no verdict, so that an engine
+  that fails on slow blocks doesn't win on the others.
+- **An engine is compared with itself first,** which shows how many blocks and how long a warm-up the host needs.
+- **The host is recorded** at the start, at the end and before each half of a block: load, memory pressure, swap, power, heat.
+  With `host.max_load` a run doesn't start on a busier one, and `host.sampler` runs a command beside it. One engine is loaded at a
+  time, every answer has a deadline, and nothing that a run started outlives it.
+- **A run is a folder,** never changed afterwards, whose report can be made again ([its
+  files](../../.agents/skills/bench-protocol/SKILL.md#results)).
+
+Formulas and orders have names with a version. `T` is the type of activations, and everything is rounded to it where it says `T`:
+
+| Name | Means |
+| ---- | ---- |
+| `swiglu-1` | `g = min(T(x · gate), T(clamp))`, `u = max(min(T(x · up), T(clamp)), -T(clamp))`, `T(T(T(silu(g)) · u) · down)`. Products are accumulated in `f32` |
+| `by-id-1` | From the lowest expert id up: `sum = T(sum + T(weight · output))`, from zero |
+
+An engine that can't do exactly that says what it does instead, and is compared with the difference in the report.

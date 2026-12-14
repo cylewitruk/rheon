@@ -1,4 +1,4 @@
-//! Traces on the made-up format: each request's line and the engine's, joined by id, as plan 31's replay reads them.
+//! Traces on the made-up format: each request's line and the engine's, joined by id, as a replay would read them.
 
 mod common;
 

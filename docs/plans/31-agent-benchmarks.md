@@ -3,7 +3,7 @@
 rheon's numbers so far come from single prompts: a fixed prompt, a fixed number of tokens, timed. Agent workloads differ: long
 conversations re-sent every turn, tool calls that must parse, prompts that grow to tens of thousands of tokens, and time spent outside
 the model. This plan measures models and rheon in those workloads, through public harnesses and benchmarks, over the
-[server](30-server.md).
+[server](../design/text-and-serving.md#the-server).
 
 ## What a result can show
 
@@ -17,7 +17,7 @@ Each result says which kind it is.
 
 ## What is measured
 
-Every request carries an opaque id per attempt, in the header plan 30's telemetry records, and the harness side keeps which task,
+Every request carries an opaque id per attempt, in the header the server's telemetry records, and the harness side keeps which task,
 trial, turn and attempt each id is. A request without one is joined by a time window only when exactly one attempt matches; otherwise it
 stays unattributed, and is counted as such.
 
@@ -38,7 +38,7 @@ digests and architecture), with task subsets chosen by a rule written down befor
 
 | Benchmark | Run through | Scored by | Notes |
 | ---- | ---- | ---- | ---- |
-| BFCL | Its native function-calling handler for Chat Completions, pointed at rheon | Its categories | Its local-model handler renders its own prompts for `/v1/completions` (plan 30's last step), a different workload; prompted tool emulation is a separate mode. Start with the AST and irrelevance categories; a schema-valid call can still be the wrong answer. Its default temperature is 0.001 |
+| BFCL | Its native function-calling handler for Chat Completions, pointed at rheon | Its categories | Its local-model handler renders its own prompts for `/v1/completions`, a different workload; prompted tool emulation is a separate mode. Start with the AST and irrelevance categories; a schema-valid call can still be the wrong answer. Its default temperature is 0.001 |
 | τ²-bench | Its runner over LiteLLM, with function-calling agents | The domain's evaluator; `pass^k` over `k` trials | Its simulated user and any judge are other models on their own endpoints, pinned, budgeted, and kept off the engine under test unless contention is what's measured |
 | SWE-bench Verified | mini-swe-agent over LiteLLM, producing patches | SWE-bench's evaluator, applying each patch and running its tests (`% resolved`) | Verified has 500 tasks. Pin the mini-swe-agent release and config (text actions or tool calls are different modes), pre-stage the images |
 | Terminal-Bench | Its harness with a named agent | Its verifier, under the release's resource and timeout rules | Some agents parse commands from text, so native tool-call telemetry can be empty |
@@ -67,8 +67,8 @@ response ids to new ones is a separate test of stored continuations.
   service order. Timed comparisons keep the measuring rules: exclusive use of the hosts and links, the live path checked first.
 - **Native generation** on the recorded requests is what checks generated ids, why each reply ended, reuse, and guessing on and off.
 - **Forced-path timing,** to time the same token inputs on every engine: a benchmark-only hook binds each recorded id where the next id
-  is bound, after the scoring work the declared settings ask for, with token drafting off. It lives in the benchmark driver, never in plan
-  29's choosers. Across servers, a fixed output cap still allows an early end, and equal lengths can route to different experts: actual
+  is bound, after the scoring work the declared settings ask for, with token drafting off. It lives in the benchmark driver, never in the
+  runner's choosers. Across servers, a fixed output cap still allows an early end, and equal lengths can route to different experts: actual
   lengths and where outputs part are reported.
 - **Not measured:** task success, and how a model's own replies change what comes next.
 
@@ -95,7 +95,7 @@ batching under [plan 9](09-helpers.md).
 ## Comparisons
 
 - **Engines:** rheon, mlx-lm's server and llama.cpp's server, on the same model. Each pair is qualified before timing: the model loads,
-  its prompt ids match the authors' encoding (plan 29), and a tool call, its result and the next reply go through. Recorded for each:
+  its prompt ids match the authors' encoding, and a tool call, its result and the next reply go through. Recorded for each:
   source and converted artifact hashes, quantization scheme, template, parser, end ids, sampler, offload and hardware. Different
   quantizations (MLX affine 4 bits against GGUF Q4_K) are different numerical workloads, and are published as such. Cells that can't
   run (mlx-lm has no loader for GLM-5.3-Flash or Qwen4 at the pinned version; rheon doesn't run Qwen3.5's real checkpoint yet) stay
@@ -103,7 +103,7 @@ batching under [plan 9](09-helpers.md).
 - **Settings in rheon:** the optional second point on and off, guessing ahead on and off, one host against two, experts held against
   read from disk; paired arms alternated from the same cache state.
 - **Choosing:** greedy for controlled comparisons of rheon's settings; the harness's or the published recipe's sampling for live quality
-  scores. Sampled, penalized and limited requests run without token drafting (plan 29), which comparisons of guessing ahead account for.
+  scores. Sampled, penalized and limited requests run without token drafting, which comparisons of guessing ahead account for.
 
 ## Runs and records
 
@@ -131,6 +131,8 @@ Results go into [`docs/benchmarks/serving/`](../benchmarks/serving/README.md) wi
 answer diverges, or whose call ids are fresh, and a stateless one resending `encrypted_content` to a server with a fresh key, still
 replay the recorded prompt digests. The forced-path hook
   consumes exactly the recorded inputs and leaves the state a native run with those ids leaves.
+- **The same request twice,** with a seed, over HTTP: the same choices and messages, tool-call ids normalized. The server's own tests
+  play scripted replies.
 - **Joins:** overlapping requests and a retry, with and without attempt ids: each attributed to its attempt, or left unattributed.
 - **Adapters:** each benchmark's route on two or three tasks before a subset: an infrastructure failure is recorded as such, a model
   timeout as the scorer counts it.

@@ -15,7 +15,8 @@ are the same workload. `02-long` pastes the first 9,000 characters of `docs/desi
 ## `mixed`
 
 The 24 prompts of other kinds: 16 short questions (26 to 72 ids) and 8 that paste a file (681 to 2,277 ids), kept as the text the
-set was made from, with the GLM-5.3-Flash ids plan 34's runs read (`.glm5.tok`). Those ids were made outside the engine, without the
+set was made from, with the GLM-5.3-Flash ids that [paletted copies](../../docs/benchmarks/experts/paletted-two-hosts.md#the-mixed-prompts) were measured
+with (`.glm5.tok`). Those ids were made outside the engine, without the
 system turn GLM-5's template now writes first (`Reasoning Effort: Max`): through GLM-5's format, each text gives the same ids with
 that turn's 7 after `[gMASK]<sop>`, and the format gives the ids transformers gives with the checkpoint's template
 (`zai-org/GLM-5.3-Flash@46a050be`). The kept ids stay those measurements' replay input; the text, run through the format, is that

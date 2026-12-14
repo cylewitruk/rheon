@@ -3,7 +3,7 @@
 A `bf16` weight's exponent carries far fewer than its 8 bits. An escaped matrix stores each weight's sign and fraction as a byte, and
 its exponent as one of the matrix's seven most frequent (a 3-bit code) or an escape, whose exponent is stored apart. Qwen4's experts' payload
 is about 72% of their bytes: more fit in the same room, each read is smaller, and products read them in place, decoding each weight in
-registers. It is opt-in, through a copy a migration writes, as [palettes](34-paletted-scales.md) are, and changes no byte of any output.
+registers. It is opt-in, through a copy a migration writes, as [palettes](../design/experts.md#palettes) are, and changes no byte of any output.
 Once a rank holds every expert it runs, the route of its `bf16` experts can stay on the device, as affine experts' does. First, plain
 and escaped alike, a call's dense experts run in one launch a projection, as affine experts' picks already do.
 
@@ -167,8 +167,8 @@ that much could hold every one.
     weighted combine adds them.
   - **When the route stays.** As for affine experts today: a rank whose slots hold every expert it runs (`load.stay`, after preloading,
     under its placement) keeps whole layers, `Lists` holds them, and the backend takes all three projections; otherwise the layer lands.
-- **Everywhere else** an escaped matrix is decoded before the product through the product contract's helper ([plan
-  34](34-paletted-scales.md#palettes-in-every-product)): transposed, biased, turns and embeddings, by a Metal decode kernel for a call's
+- **Everywhere else** an escaped matrix is decoded before the product through the product contract's helper ([how
+  a matrix is stored](../design/backends.md#what-every-backend-provides)): transposed, biased, turns and embeddings, by a Metal decode kernel for a call's
   distinct matrices at once, each decoded once into scratch released with the batch. CUDA decodes, then runs its products as today.
 
 ## Order
@@ -255,7 +255,7 @@ ids; each host's file cache purged before every run where the host allows it, el
 - **Reported.** Decode ms a token over a fixed window, launches and steps a token, prompt tokens a second warm, time to the first token cold, loads, bytes and
   straight reads per disk, the GPU's waits for experts, the rows each expert served per prompt chunk, peak memory, each rank's slots and
   largest record; residency and placement checked in each run's report.
-- **Deciding** as plan 34 decides: C wins a workload if the 95% interval of its difference from A lies below zero, beyond the drift
+- **Deciding** as for [paletted copies](../benchmarks/experts/paletted-two-hosts.md): C wins a workload if the 95% interval of its difference from A lies below zero, beyond the drift
   between A's runs, and the interval of prompts' relative change excludes a loss of more than 1%. The preset's copies become escaped for a host class, and for two hosts, only where
   C wins there.
 
@@ -358,7 +358,7 @@ Escaped records pay where their room changes what a host holds, as on either hos
 every plain expert is already held they cost: two hosts holding every expert took 9.2% more time a token and 25% more a prompt, as
 only the products differ there. At equal room, B against A is inconclusive on the 48 GB host and 6.8% slower in decode on the 64 GB
 host. Escaped copies are for a host whose room doesn't hold every plain expert (both host classes alone at their tuning); two hosts
-holding every expert stay plain. The preset is unchanged until the mixed prompts check C's wins, as plan 34 did.
+holding every expert stay plain. The preset is unchanged until the mixed prompts check C's wins, as they did for paletted copies.
 
 Not measured yet: one 64 GB host holding every
 escaped expert, and with it the pair of every expert held, landed against routed on the device (two hosts' split layers always land);

@@ -1,4 +1,4 @@
-//! Asking a store for random experts, one request at a time ([plan 32](../../../docs/plans/32-aligned-reads.md#whole-records)).
+//! Asking a store for random experts, one request at a time.
 
 use std::{collections::BTreeMap, time::Instant};
 

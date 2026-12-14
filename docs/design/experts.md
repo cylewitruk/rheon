@@ -75,20 +75,19 @@ rank holds, makes the store for what the rank runs, and tells a report its room 
 ## Expert streaming
 
 - **Records stay in the checkpoint, or in opt-in copies.** `Disks` finds each expert's tensors once from the shards' headers and
-  checks them against the catalog. An opt-in tool migrates a checkpoint beside it, still safetensors: each expert's record one range
-  on a 16 KiB boundary, laid out as a slot, with a manifest naming the checkpoint the weights came from; optionally with the model's
-  other weights and files, making a model folder (`rheon_experts_ssd::contiguous`, `rheon migrate`, [plan
-  32](../plans/32-aligned-reads.md#migrating)). Each expert's tensors are its own there, also where the checkpoint stacks them, and in a
-  model folder they are beside the others, wherever the checkpoint keeps the model. Each source tells by its own tensors where it keeps
-  the experts and how it stacks them, so a copy serves a checkpoint under another prefix, and the stacked folder it was made from. A copy may store each quantized matrix's scales and biases as a palette instead
-  (`migrate.encoding = "paletted"`, layout version 2, [plan 34](../plans/34-paletted-scales.md#copies)): its own catalog comes from its headers,
-  and verify encodes the source's records again to compare.
+  checks them against the catalog. An opt-in tool migrates a checkpoint beside it, still safetensors: each expert's record one
+  range on a 16 KiB boundary, laid out as a slot, with a manifest naming the checkpoint the weights came from; optionally with the
+  model's other weights and files, making a model folder (`rheon_experts_ssd::contiguous`, `rheon migrate`, [plan
+  32](../plans/32-aligned-reads.md#migrating)). Each expert's tensors are its own there, also where the checkpoint stacks them,
+  and in a model folder they are beside the others, wherever the checkpoint keeps the model. Each source tells by its own tensors
+  where it keeps the experts and how it stacks them, so a copy serves a checkpoint under another prefix, and the stacked folder it
+  was made from. A copy may store each quantized matrix's scales and biases as a palette instead ([below](#palettes)).
 - **Direct reads.** `pread` past the system's cache (`F_NOCACHE`, on macOS only; elsewhere reads go through the system's cache)
   from a pool of reader threads (`OnDemand::with_workers`), into slots. On Apple silicon each piece is read as whole blocks: straight
   into its slot when the slot, offset and length are aligned, otherwise through a buffer of the reading thread's. Linux's
   `O_DIRECT` reads are built and tested, and wait for a Linux host to measure them. On unified memory a slot is GPU-visible, so a
   refill needs no further copy to the GPU. Metal's I/O queue was dropped:
-  scattered reads were slower, and errors were missed.
+  scattered reads were slower, and errors were missed ([measured](../benchmarks/experts/metals-loading-queue.md)).
 - **Mapped files or direct reads.** Direct reads for streamed experts; mapping suits start-up and models that fit in
   memory. The store knows the current picks, the guesses and what should stay; the OS knows none of that. A mapped copy
   can leave a second copy in the file cache, a page that isn't in memory stalls whoever touches it, and a failed page
@@ -114,6 +113,38 @@ rank holds, makes the store for what the rank runs, and tells a report its room 
 - **Expert masks** (from pruning) aren't built. When they are, a mask removes experts from routing and storage,
   composes with any store, and outputs are compared against a reference run with the same mask.
 
+### Palettes
+
+An affine matrix has a scale and a bias for every group of its weights, and few distinct pairs occur: most of GLM-5.3-Flash's
+4-bit experts have at most 512. A copy written with `migrate.encoding = "paletted"` stores each matrix's distinct pairs once, and
+an index into them for each group (`AffineLayout::Paletted`, `rheon_quant_mlx::palette`). The weight words stay as they are, and
+every output is bitwise that of the plain matrix.
+
+- **The layout.** The weight; the palette, `2^width` pairs of the scales' type, sorted by their bits, the last repeated to fill
+  it; and the indices, `width` bits each, low bits first, with 4 bytes of padding at least. So a corrupt index reads a wrong pair,
+  never outside the palette, with no check in a kernel. `width` is at most 25, what 4 bytes read from any bit offset hold; a
+  matrix of more distinct pairs fails the migration, named.
+- **Parts end on a block.** Where a matrix's weight is whole 16 KiB blocks, its indices are padded until the palette and indices
+  end on one, so that the next matrix starts on a block and is read straight into its slot. Without it, 68% of the bytes of a
+  GLM-5.3 record would go through a reading thread's buffer.
+- **Rows share the palette,** so a matrix's shards can't be joined by rows. A slice of rows keeps the palette whole and the bit
+  offset of its first index.
+- **Copies.** The manifest has layout version 2 and lists the encodings that its records use; a reader that knows only version 1
+  refuses it. Every quantized matrix of every expert taken is paletted; dense ones, and the model's other weights, stay as they
+  are. A copy of a paletted copy keeps its palettes, whatever was asked. The copy's catalog comes from its own headers, and the
+  writer rebuilds every pair before a record is written. Verify makes each record from the source again and compares it, padding
+  included.
+- **A slot is as large as the largest record that its rank holds,** not the catalog's largest: else a peer's plain experts would
+  undo a paletted rank's room. `store.slots` sets the count exactly, to compare stores of equal room.
+- **Ranks choose apart.** One rank may read paletted copies and another plain ones; what they agree on is the arithmetic, not how
+  records are stored.
+- **Products read it as stored, or decoded first** ([backends](backends.md#what-every-backend-provides)), so a family's arithmetic
+  doesn't limit it, and no family knows of it.
+- **Whether it pays is measured for each model, never gated.** GLM-5.3-Flash's experts shrink 7%, so the same room holds 7.7%
+  more, and its preset migrates to palettes; Qwen4's 4-bit ones need palettes of 2^13 and 2^14 pairs and grow 5.6%.
+
+Dense weights and shared experts aren't paletted: they are read once and stay in memory, and room for experts is what pays.
+
 ## Why: measured
 
 GLM-5.3-Flash in 4 bits (169 GB) decoding on two Apple silicon hosts linked by Thunderbolt, each reading its experts
@@ -127,9 +158,9 @@ from its own SSD, greedy, in ms a token, unless noted.
 | Reads in pieces of 512 KB to 1 MB, the most urgent first (`with_pieces`) | 126 to 112–115; 256 KB is slower than whole tensors |
 | A copy on a serving host's second disk, read from whichever is less busy | 115.5–116.0 to 109.6–111.8 |
 | Each row of a check gets its own guesses, four layers ahead (8, 6, 4, 2 experts) | 109.4–109.5 to 106.1–108.1, the same text |
-| Starting with the experts already loaded (`MoeEarly`) | 8 layers on one GPU: 24 to 27% less time, and the same with none loaded |
+| Starting with the experts already loaded (`MoeEarly`) | 8 layers on one GPU: 24 to 27% less time, and the same with none loaded ([measured](../benchmarks/backends/chain-of-layers.md#starting-early-from-a-list-as-built)). Not with real loads, and in no ready-made engine |
 | What each piece is worth, one off at a time | All on 104.4–107.1, all off 177–183. GPU kept awake +45, router guesses +21, the model's own guesses +12, second disk +8, pieces +6, each row's guesses +4 |
-| Scales and biases stored as a palette, about 8% more experts in the same room ([plan 34](../plans/34-paletted-scales.md#measured-two-hosts-decode)) | 95.4 to 83.4 (prompts 6.9% faster), the same text; at equal room, 89.8 from smaller reads alone |
+| Scales and biases stored as a palette, 7.7% more experts in the same room ([measured](../benchmarks/experts/paletted-two-hosts.md)) | 95.4 to 83.4 (prompts 6.9% faster), the same text; at equal room, 89.8 from smaller reads alone |
 | 24 prompts of other kinds, all on against all off | 104.3 ± 6.1 against 219.3 ± 8.4 (2.12×; short prompts 2.18×), the same text in every pair; 2.71 against 2.37 J a token |
 
 How often a later layer's router, on an earlier layer's rows, names a row's 8 experts of 288: 70.6, 61.2, 55.3 and
@@ -145,5 +176,4 @@ Tried and not kept:
 
 Not built: taking a loaded expert in place of a slightly better one that isn't, as answers would depend on timing
 ([prefer loaded experts](../plans/13-may-change-answers.md#prefer-loaded-experts-38)). Running loaded picks first, with the same picks
-and bytes, is [plan 33](../plans/33-loaded-picks-first.md). Storing each projection's distinct scales and biases once (for GLM-5.3-Flash's
-experts, about 8% more in the same room) is [plan 34](../plans/34-paletted-scales.md).
+and bytes, is [plan 33](../plans/33-loaded-picks-first.md).

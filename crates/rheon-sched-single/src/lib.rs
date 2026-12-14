@@ -1,7 +1,7 @@
 //! One conversation on one host: the plain engine, and the step driver below it.
 //!
 //! [`Engine::read`] takes the whole conversation, as an agent sends it, goes back to the longest saved point that it starts with, and
-//! reads the rest. [`Engine::decode`] and [`Engine::check`] pick what comes next. See plans 2 and 4.
+//! reads the rest. [`Engine::decode`] and [`Engine::check`] pick what comes next.
 
 #![forbid(unsafe_code)]
 

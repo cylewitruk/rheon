@@ -1,6 +1,6 @@
 //! A paletted GLM-5 copy's experts against the same experts plain, through Metal's production dispatch. Each paletted matrix's plain
 //! scales and biases are rebuilt from its palette in memory, so they are the bytes the copy was made from; other tensors are read as
-//! they are ([plan 34](../../../docs/plans/34-paletted-scales.md)).
+//! they are ([design](../../../docs/design/experts.md#palettes)).
 //!
 //! `paletted sweep --model DIR [--batch EXPERTS]`
 //!

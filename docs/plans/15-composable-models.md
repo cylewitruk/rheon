@@ -57,7 +57,7 @@ Experts of one layer may be stored in different ways: 8 bits for some, 2 for oth
 | **Layout** (bits, group size, type of the scales) | Per matrix, but every expert of a layer needs the same | Per expert. The catalog holds a layout for each, and a record's check uses its own |
 | **Format** (MLX's, GGUF's, …) | One per model | A sum of formats, as a type: `OneOf<(Affine, Mine)>`. An expert says which it has |
 | **Shape** (other widths, a pruned expert) | One per layer | Per expert, if it keeps the branch's input and output |
-| **Slots of a store** | All as large as the largest record, so a 2-bit expert would take an 8-bit one's place | Classes of sizes, each with slots, or one region that is divided. Measured against each other |
+| **Slots of a store** | All as large as the largest record, so a 2-bit expert would take an 8-bit one's place | Classes of sizes, each with slots, or one region that is divided. Measured against each other. Taking the smallest slot that fits can strand a request, as a small expert may sit in the only large one: assign before pinning, or finish small ones in a wave of their own. A store of one's own can divide a region today ([blocks](../design/backends.md#what-every-backend-provides)); none of rheon's does |
 | **Rules of a cache** | Count experts | Count bytes, and the time to read them |
 | **Kernels** | Already a product per expert, but one shape, scratch size and arithmetic for a whole call | Grouped by what a launch can do: shapes, the layout of *each* matrix, arithmetic. Scratch is sized per group, and each output returns to its pick's place |
 | **Order of adding up** | The route's | The same: it doesn't depend on layouts |
@@ -67,7 +67,7 @@ Experts of one layer may be stored in different ways: 8 bits for some, 2 for oth
 
 **Several versions of one expert,** say 8 bits in memory and 2 on disk, are possible as well. A rule picks one: by its place in the route, by layer, or by what happens to be loaded. The last makes answers depend on timing, so such an engine isn't labelled *Repeatable*. A replay of it needs the recorded decisions.
 
-A version is chosen **per pick, once:** two rows may want different versions of one expert in the same step. Routing keeps the expert's id. The version that was chosen goes with the pick: through the reader, the lease, a request to another host and its retry. Today's requests are grouped by id alone. A rule that depends on what is loaded gets a view of the store, which says what is ready and what is still being read.
+A version is chosen **per pick, once:** two rows may want different versions of one expert in the same step. Routing keeps the expert's id. The version that was chosen goes with the pick: through the reader, the lease, a request to another host and its retry. Today's requests are grouped by id alone; a key would be the expert and its version, while routes, masks, ties and ownership keep the original id. A rule that depends on what is loaded gets a view of the store, which says what is ready and what is still being read.
 
 ## Presets and overrides
 
@@ -246,10 +246,10 @@ Someone with an idea nobody thought of must be able to build it on rheon *withou
 | | What | Shown by |
 | ---- | ---- | ---- |
 | 0 | [Roadmap step 1](../roadmap.md#order), the baseline, beside this | |
-| 1 | **First slice, on the CPU, end to end.** GLM-5 as a preset, bytes unchanged, with its settings read in layers. A token table that picks, with weights from activations. An expert from another crate, local and on an emulated second host. Experts of two layouts and sizes in one layer, and two versions of one expert in one step, across the split. Two hooks that don't commute, and one at experts across the split | Public code (DeepSeek-V4's table), today's tests, a crate outside the workspace in CI |
-| 2 | **Second slice: state.** A window, a cache shared by layers, shared key heads, rotation. A small Llama, which is [step 2b](../roadmap.md#order) | Llama's and Gemma 3n's ways, against public code. Guesses taken back |
+| 1 | **First slice, on the CPU, end to end.** *Built, but for two versions of one expert and the hooks.* GLM-5 as a preset, bytes unchanged, with its settings read in layers. A token table that picks, with weights from activations. An expert from another crate, local and on an emulated second host. Experts of two layouts and sizes in one layer, and two versions of one expert in one step, across the split. Two hooks that don't commute, and one at experts across the split | Public code (DeepSeek-V4's table), today's tests, a crate outside the workspace in CI |
+| 2 | **Second slice: state.** A window, a cache shared by layers, shared key heads, rotation. A small Llama, which is [step 2b](../roadmap.md#order). *Built on the CPU. Left: Llama on Metal shown by a test; a real checkpoint and its speed against MLX; a mixer with a state of its own from a crate outside the workspace* | Llama's and Gemma 3n's ways, against public code. Guesses taken back |
 | 3 | **Composed kernels, on Metal:** one template, three pieces, against the hand-written kernel | Bytes and speed, when the GPU is free. *If pieces are slower, this plan changes* |
-| 4 | **The rest of the slots,** as the slices showed: gpt-oss's and Nemotron-H's experts, Gemma's norms, parts side by side, a made-up Mamba layer | Public code |
+| 4 | **The rest of the slots,** as the slices showed: gpt-oss's and Nemotron-H's experts, Gemma's norms, parts side by side, a made-up Mamba layer; and, each with its model, the [indexes](../design/ready-made.md#reading-the-past) that aren't there: rows as candidates, blocks scored by the rows that can be seen, choices by group of heads, another layer's picks in GLM-5 (refused today) | Public code |
 | 5 | **Adapters, and the recording interface** (adapters: [plan 35](35-backward.md), step 3) | Against the separate products, added where it was declared. An adapter merged into its weights, unquantized in `f32`, is only a check within limits, as merging rounds differently |
 
 Roadmap step 2's builder isn't fixed before slice 1 is done.
@@ -271,4 +271,5 @@ Throwaway programs. Two of them, each of two crates, on the compiler alone:
 | Question | For now |
 | ---- | ---- |
 | How fine are the steps of "by parts"? | Found in slices 1 and 2 |
+| Are `Either` and `Same`, nested, enough, or a sum of any number of mixers? | Nested, until a preset has four kinds |
 | How are pieces written: the GPU's language, or a small language of ours that also makes the CPU's? | The GPU's, until two backends need the same piece |

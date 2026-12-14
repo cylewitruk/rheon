@@ -76,14 +76,55 @@ With other hosts, their parts are queued as soon as the route is known, also if 
 - *Step driver:* it opens the next piece before the router's callback, and fills in the route's part after it. Today it opens it after.
 - *Metal:* commands are prepared before their wait is over, and still go through the queue in order. Built: at a wait, the commands up to the next wait or check are encoded, with their grants set out, while what is before them and what they wait for run. They are committed, in order, once their waits have succeeded, behind what is before them, which may still run; they are dropped if a wait, or what is before them, fails first. Failures are reported in batch order: an earlier part's first, preparing's last.
 
-## Maybe later
+## What is left
 
-Both need a plan of their own, and only if measurements ask for it:
+Built: one launch a matrix for a layer's experts, launches that don't depend on each other together, an index of loaded experts by
+number, and a GPU that finds the experts itself where all of a layer's are loaded ([backends](../design/backends.md),
+[execution](../design/execution.md#cuts-and-landings)). What follows is tried alone, as a switch, and stays only if it's faster with the same
+bytes.
 
-- **"Go" from inside submitted work.** The GPU would wait for the CPU in the middle of a submission, which saves one more round trip. Memory would have to change hands at each such point, and Metal stops work that waits too long.
-- **No CPU when nothing is missing** (22), and **reusing recorded commands** (27). The GPU would look experts up itself. Other hosts still have to be told, and a miss needs a safe place to start again from.
+### What costs time in a step
+
+For one row and GLM-5's layers on Metal. What isn't linked is an estimate or a count, and they don't add up.
+
+| What costs time | Size | To try |
+| ---- | ---- | ---- |
+| The GPU stops between tokens, and its clock falls. ([Keeping it awake](../benchmarks/backends/gpu-kept-awake.md) helps, for power) | [1 to 3 ms](../benchmarks/backends/model-layers.md#the-gpus-clock) for four layers after a pause | Submitting the next token before the last one is read |
+| Latent attention ranks blocks by comparing each with all 1,024 of its tile | 34 million comparisons a layer at 128,000 tokens | Counting, or a threshold, as Metal's `PickBest` has for other indexes; the ids in order, with ties and NaN |
+| A request looks up the places in the record of experts that are loaded, too, and allocates | 0.1 to 0.3 ms a token with 288 slots, before the index by number; not timed since | At 288, 1,213 and 12,000 slots |
+| Delta attention's eight products are a launch each, though six read the same row | 24 launches in four layers | Those that don't need each other in one, with each one's arithmetic |
+| Hyper-connections: six launches a sublayer | 14 launches in four layers | `expand` with the flat norm; `collapse` with the norm. A row in one threadgroup may cost more than it saves |
+| The router widens the row in a launch of its own, and computes every score again for each of the 8 picks | 0.04 to 0.3 ms a token with the next two rows | Each alone: logits, ids and bytes |
+| Experts' gate, up and activation are three launches, with 128 KiB between them | | One launch |
+| The weighted sum, and the shared expert added after it | | One launch, with the same roundings |
+| Scratch that its launches write whole is zeroed | [1 to 2%](../benchmarks/backends/launches-on-metal.md#ideas-tried) of a call | `alloc_unset` in Metal's families |
+| The caller waits for a completion handler | [2 to 3%](../benchmarks/backends/launches-on-metal.md#ideas-tried) of a call | A shared event. The handler still tells of failure, and ends grants and leases |
+| Commands are encoded anew each step (27) | | Encoded once, as indirect commands, with new tables |
+
+To measure: the first touch of an expert just loaded into memory that is kept ready.
+
+### Starting early, and long prompts
+
+- **Starting early** ([how](../design/execution.md#cuts-and-landings)) is built, and no ready-made engine does it. It was
+  [measured](../benchmarks/backends/chain-of-layers.md#starting-early-from-a-list-as-built) with sleeps for loads. Open: real loads, with none, some and
+  all of the picks listed; long prompts; what `OnDemand::kept` costs; a whole model. An engine chooses by that. Then, whether all that is
+  loaded can be listed, and not only the group a rule keeps.
+- **Long prompts.** From a route on the device, each pick reads its expert's weights on its own. From some number of picks on, sorting them
+  by expert is faster.
+
+### Going on before it's known
+
+The GPU goes on into the next layer although a pick was missing, and what follows does nothing, by sizes of zero that the kernel wrote.
+The CPU loads what was missing, and records again from that layer. It is for models that nearly fit: several layers in a row have all
+they need [seldom on two hosts, often where nearly all fits](../benchmarks/experts/picks-already-loaded.md). Not known: what a retry costs,
+and whether a layer's state may be written twice in one step (appended rows may; others are to be shown). A plan of its own, after those
+numbers.
 
 ## Judged by
+
+Metal's launches as built ([independent ones together, freed memory used again, one launch a matrix](../benchmarks/backends/launches-on-metal.md)) were measured on one layer and one
+host. Left: each alone and all together on a second kind of host, then whole models: one sequence and several, a short and a long
+prompt, loads in flight, and the peak of memory.
 
 Time per token, and in each layer the branch that ends last: not how short one part became. GPU breaks and clock are reported. A change stays only if it is faster beyond the noise, or as fast and simpler.
 
@@ -99,9 +140,12 @@ Time per token, and in each layer the branch that ends last: not how short one p
 
 ## Order of work
 
-| | What | Needs |
-| ---- | ---- | ---- |
-| 1 | The small program of step 0 | Can be written now. Runs on a free GPU |
-| 2 | A, on the CPU | CPU only |
-| 3 | B, with its fixtures | Free GPU |
-| 4 | C on the CPU backend, with all failure tests, then on Metal | CPU, then a free GPU |
+| | What | Needs | State |
+| ---- | ---- | ---- | ---- |
+| 1 | The small program of step 0 | Can be written now. Runs on a free GPU | In part: [where a call waits](../benchmarks/backends/launches-on-metal.md#where-a-call-waits) |
+| 2 | A, on the CPU | CPU only | In part: the index. A request still allocates |
+| 3 | B, with its fixtures | Free GPU | Done |
+| 4 | C on the CPU backend, with all failure tests, then on Metal | CPU, then a free GPU | In part: Metal prepares what is behind a wait; the step driver opens the next piece only after the route |
+| 5 | [What costs time in a step](#what-costs-time-in-a-step), a row at a time | Free GPU | |
+| 6 | [Starting early](#starting-early-and-long-prompts), with real loads and long prompts | Free hosts | |
+| 7 | [Going on before it's known](#going-on-before-its-known) | Its own numbers | |

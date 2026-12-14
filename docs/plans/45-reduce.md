@@ -101,7 +101,7 @@ with it:
 - It closes in the change that moves its contracts into `docs/design/` and its measurements into `docs/benchmarks/`, and says
   where what was still open went. Links to it move in the same change.
 - A new plan takes the number after the highest ever used, so that a number in history means one plan.
-- Code and its comments don't cite plans. The 17 lines that do are reworded as their plans close.
+- Code and its comments don't cite plans.
 
 ## 2. Test support shared
 
@@ -136,7 +136,7 @@ decision. Without that record, it stays.
 | ---- | ---- | ---- | ---- |
 | `Form::Mlx` and `Family::FpMlx`: MLX's product for block floats, with the three vendored headers only it reaches | Faster, but with other arithmetic, so never chosen | `bench`'s `engine` and `single`; Metal's `tests/fp.rs`; `kernels.rs`, the checksum lists and the vendor notes | Kept. Its [record](37-deepseek-v41.md) times it beside the packed form, faster, and rules it out for its arithmetic: a timing diagnostic, so it didn't lose |
 | `store.whole_records` | Measured slower | Both presets; `Disks::whole_records`. Tests of reads that both paths share stay | Kept. Its [record](32-aligned-reads.md#measured-whole-records) keeps it as a setting for comparisons, off, like `store.soonest` |
-| `bench`'s programs `paletted`, `decoding` and `dispatch`, each on its own | Their plan used them; whether each is finished with is what verifying settles | `bench/` only | `paletted` kept: [plan 44](44-decode-cost.md) still asks for what its `timing` mode does. `decoding` and `dispatch` retired, and in history at `0d570a5`; what was recorded of them stays in [plan 34](34-paletted-scales.md#measured-decoding-before-the-product) |
+| `bench`'s programs `paletted`, `decoding` and `dispatch`, each on its own | Their plan used them; whether each is finished with is what verifying settles | `bench/` only | `paletted` kept: [plan 44](44-decode-cost.md) still asks for what its `timing` mode does. `decoding` and `dispatch` retired, and in history at `0d570a5`; what was recorded of them stays in [its record](../benchmarks/backends/palettes-decoded.md) |
 | The two-rank prototype of the expert-parallel pass, kept as a test | The real pass replaced it | `rheon-plan/tests/expert_parallel.rs`. First the real pass's tests cover what only it covers | Retired, once the real pass's tests asserted what only it did; one rule wasn't carried over, recorded below |
 
 **The prototype is gone.** Each of its 13 tests is asserted by a test of the real pass, on two and three ranks
@@ -197,7 +197,7 @@ On the tree steps 3 and 4 leave, through the `rheon` program, as the
 | Measured again | Why |
 | ---- | ---- |
 | GLM-5.3-Flash on two hosts, decode and prompt | Status gives 109, 98.3, 83.4 and 93 ms a token, each from another comparison |
-| Paletted copies against plain ones, at equal slots and at equal budgets | Their gain is quoted in four places; [plan 40](40-text-runner.md#step-4-measured-on-metal) found the earlier figure slower with the earlier binary too, and did not repeat the matched pair |
+| Paletted copies against plain ones, at equal slots and at equal budgets | Their gain is quoted in four places; [a later comparison](../benchmarks/text/rheon-against-the-examples.md) found the earlier figure slower with the earlier binary too, and did not repeat the matched pair |
 | Qwen4's table, with precision, what is held, where it routes, the timing window and cache state as before | It predates escaped experts and shared reads |
 | Where decode's time goes: launches and command buffers a token | In status, with no record of its own |
 
@@ -209,8 +209,8 @@ A first reading; the pull request that closes or cuts down each plan settles it.
 
 | Group | Plans |
 | ---- | ---- |
-| May close, once what they left unmeasured or waiting has gone somewhere | 17, 22, 23, 29, 30, 34, 36, 40 |
-| Overtaken: what is open in them moves into the plan that goes on | 12 into 07; 14 into 35; 16 and 18 into 15; 19, 20 and 21 into 05 |
+| Finished, and closed: what is open is in the [roadmap](../roadmap.md#remaining-work-by-area) | 17, 22, 23, 29, 30, 34, 36, 40 |
+| Overtaken, and closed: what was open in them is in the plan that goes on | 12 into 07; 14 into 35; 16 and 18 into 15; 19, 20 and 21 into 05 |
 | Built in part: cut down to what is open | 00, 01, 02, 03, 04, 05, 06, 15, 24, 25, 26, 28, 32, 38, 39 |
 | In progress | 07, 35, 37 |
 | Not started: kept as they are | 08, 09, 10, 11, 13, 27, 31, 33, 41 |
@@ -224,7 +224,9 @@ Put off, each for a design of its own, written against the tree this plan leaves
   alone and each family runs the matrix from its side, Metal's and CUDA's family tests with it; families listed once by the program;
   and a stand-in backend, so that core's tests of plans and passes come home from `rheon-backend-cpu`, which holds them now.
 - **GLM-5 on the decoder.** The first model is the one family that isn't composed: about 2,200 of its 4,200 lines of source do by
-  hand what `rheon-decoder` and `rheon-states` do for the others.
+  hand what `rheon-decoder` and `rheon-states` do for the others. With it, its sparse attention by parts against its own in
+  Native, where index and attention are one operation today: at `k − 1`, `k` and `k + 1` rows, where a block is completed over two steps,
+  and with another score and another selection that a test brings.
 - **A backend's own wiring out of `rheon`.** Plan 46 lists families and backends once in the program, so that `rheon run` reaches
   CUDA; `rheon` still holds how each backend is prepared, and the link between Apple hosts.
 - **`Topology` and configuration.** The guide rests "hardware is data" on a `Topology`, and no such type exists. With it: a host's
