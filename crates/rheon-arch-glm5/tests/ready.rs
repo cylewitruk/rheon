@@ -5,14 +5,19 @@
 
 use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
 use rheon::{
-    Engine, Result,
-    family::{Family as _, Folder as ModelFolder},
+    Dense, Engine, Result,
+    family::Tensors,
     metal,
+    quant_mlx::Affine,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single,
+    settings::Layers,
 };
-use rheon_arch_glm5::{family::Glm5, testing as glm5};
+use rheon_arch_glm5::{
+    family::{Glm5, REFERENCE},
+    testing as glm5,
+};
 use rheon_testing::{fixtures, recorded::Recorded};
 
 /// Checks `bytes`, which the GPU made, against those recorded as `name`, on the kind of GPU they were recorded on.
@@ -60,12 +65,14 @@ fn picks<E: TokenEngine>(engine: &mut E, reset: impl Fn(&mut E) -> Result<()>) -
     bytes
 }
 
-/// GLM-5 alone, with the reference's tuning, without its extra layer, and each of `changes`.
+/// GLM-5 alone, with the reference's tuning, without its extra layer, and each of `changes`: in affine that quantizes nothing, and the
+/// same unquantized.
 fn glm5_alone(changes: &[&str]) -> Vec<u8> {
     let folder = glm5::folder();
     let tensors = Checkpoint::read(&folder.0).unwrap();
     // Room for every expert.
-    let mut layers = Glm5::layers()
+    let mut layers = Layers::new()
+        .toml(REFERENCE)
         .change("store.gib=1")
         .unwrap()
         .change("store.slots=15")
@@ -73,16 +80,22 @@ fn glm5_alone(changes: &[&str]) -> Vec<u8> {
     for change in ["model.drafts=false"].iter().chain(changes) {
         layers = layers.change(change).unwrap();
     }
-    let settings = Glm5::settings(layers).unwrap().settings;
-    let mut ready = Engine::builder()
-        .with_backend(metal::Backend::new().unwrap())
-        .with_model::<Glm5, _>(ModelFolder::new(&folder.0, &tensors))
-        .with_settings(settings)
-        .build()
-        .unwrap();
-    let got = picks(ready.engine(), sched_single::Engine::reset);
-    ready.finish(Ok(())).unwrap();
-    got
+    macro_rules! alone {
+        ($form:ty) => {{
+            let mut ready = Engine::for_model::<Glm5>()
+                .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<$form>())
+                .using_backend(metal::Backend::new().unwrap())
+                .with_settings(layers.clone().settings().unwrap())
+                .build()
+                .unwrap();
+            let got = picks(ready.engine(), sched_single::Engine::reset);
+            ready.finish(Ok(())).unwrap();
+            got
+        }};
+    }
+    let affine = alone!(Affine);
+    assert_eq!(alone!(Dense), affine);
+    affine
 }
 
 /// Every expert, and guesses of those of the next layers.

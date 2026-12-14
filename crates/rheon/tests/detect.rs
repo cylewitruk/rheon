@@ -1,73 +1,99 @@
-//! Detection over a list of the made-up adapters: one is found by its tags, or by the name a caller gives, and its parser checks the
-//! folder either way; a folder that two claim is reported before any is visited; a parser's error is kept only if no adapter fits.
+//! Detection over a list of the made-up models: one is found by its tags, or by its family's name, and the family's parser checks the
+//! folder either way; a folder that two claim is reported before any is visited; a parser's error is kept only if no model fits.
 
 #![cfg(unix)]
 
 use std::{any, fs};
 
 use rheon::{
-    Error, Result,
-    builder::{
-        detect::{Visit, detect},
-        sections::{EngineSettings, HostSettings},
-    },
-    family::{Dense, Family},
-    testing::{Config, DENSE_PRESET, DenseSettings, MadeUp, MadeUpRouted},
+    Error, LayerNames, Result,
+    builder::detect::{Visit, detect},
+    experts_store::Home,
+    family::{Dense, Family, Model},
+    testing::{self, Config, MadeUp, MadeUpFamily, MadeUpRelease, MadeUpRouted},
 };
 use rheon_testing::folder::Folder as Made;
 use serde_json::{Value, json};
 
-/// The adapter it visits, by its type's name.
+/// The model it visits, by its type's name.
 struct Visited;
 
-impl<F: Family> Visit<F> for Visited {
+impl<M: Model> Visit<M> for Visited {
     type Output = &'static str;
 
     fn visit(self) -> &'static str {
-        any::type_name::<F>()
+        any::type_name::<M>()
     }
 }
 
-/// What [`Visited`] gives of the adapter `F`.
-fn visited<F: Family>() -> &'static str {
-    any::type_name::<F>()
+/// What [`Visited`] gives of the model `M`.
+fn visited<M: Model>() -> &'static str {
+    any::type_name::<M>()
 }
 
-/// Visits no adapter.
+/// Visits no model.
 struct Never;
 
-impl<F: Family> Visit<F> for Never {
+impl<M: Model> Visit<M> for Never {
     type Output = ();
 
     fn visit(self) {
-        panic!("{} visited", F::NAME);
+        panic!("{} visited", M::NAME);
     }
 }
 
-/// An adapter that claims the made-up dense model's folders, by its tags and its name, and whose parser refuses them.
-struct Refusing;
+/// A family of the made-up one's name, whose parser refuses every config.
+struct RefusingFamily;
 
-impl Family for Refusing {
-    const NAME: &'static str = MadeUp::NAME;
-    type Settings = DenseSettings;
-    const PRESET: &'static str = DENSE_PRESET;
+impl Family for RefusingFamily {
+    const NAME: &'static str = MadeUpFamily::NAME;
     type Config = Config;
-    type Kind = Dense;
-
-    fn tagged(document: &Value) -> bool {
-        MadeUp::tagged(document)
-    }
+    type Options = ();
 
     fn config(_: &Value) -> Result<Config> {
         Err(Error::InvalidConfig("a config it refuses".into()))
     }
 
-    fn engine(settings: &DenseSettings) -> &EngineSettings {
-        &settings.engine
+    fn experts(_: &Config, (): &(), _: Home) -> Result<Vec<LayerNames>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Its model, which claims the made-up dense model's folders.
+struct Refusing;
+
+impl Model for Refusing {
+    type Family = RefusingFamily;
+    type Kind = Dense;
+
+    fn tagged(document: &Value) -> bool {
+        MadeUp::tagged(document)
+    }
+}
+
+/// Another family, whose one model claims no folder.
+struct Another;
+
+impl Family for Another {
+    const NAME: &'static str = "another";
+    type Config = Config;
+    type Options = ();
+
+    fn experts(_: &Config, (): &(), _: Home) -> Result<Vec<LayerNames>> {
+        Ok(Vec::new())
+    }
+}
+
+impl Model for Another {
+    type Family = Self;
+    type Kind = Dense;
+
+    fn tagged(_: &Value) -> bool {
+        false
     }
 
-    fn host(settings: &DenseSettings) -> &HostSettings {
-        &settings.host
+    fn fits(_: &Config) -> bool {
+        false
     }
 }
 
@@ -83,63 +109,72 @@ fn retag(made: &Made, tag: Option<&str>) {
 }
 
 #[test]
-fn an_adapter_is_found_by_its_tags_or_its_name() {
+fn a_model_is_found_by_its_tags_or_its_familys_name() {
     let found = |made: &Made, family: Option<&str>| {
-        detect::<(MadeUp, MadeUpRouted), _>(&made.0, family, Visited).map_err(|e| e.to_string())
+        detect::<(MadeUp, MadeUpRouted, Another), _>(&made.0, family, Visited)
+            .map_err(|e| e.to_string())
     };
     let (dense, routed) = (MadeUp::folder(), MadeUpRouted::folder());
     assert_eq!(found(&dense, None), Ok(visited::<MadeUp>()));
     assert_eq!(found(&routed, None), Ok(visited::<MadeUpRouted>()));
-    // A name skips the tags, and the adapter's parser still reads the config.
-    retag(&dense, Some("another"));
+    // A name skips the tags, and the config tells which of the family's models it is.
+    retag(&dense, Some("foreign"));
     let foreign = found(&dense, None).unwrap_err();
-    assert!(foreign.contains("\"another\""), "{foreign}");
-    assert_eq!(found(&dense, Some(MadeUp::NAME)), Ok(visited::<MadeUp>()));
-    let other = found(&dense, Some(MadeUpRouted::NAME)).unwrap_err();
-    assert!(other.contains("no adapter of the family loads"), "{other}");
-    // No tags: refused, naming `--family`. A name the list lacks: refused, naming those it has.
+    assert!(foreign.contains("\"foreign\""), "{foreign}");
+    let named = Some(MadeUpFamily::NAME);
+    assert_eq!(found(&dense, named), Ok(visited::<MadeUp>()));
+    assert_eq!(found(&routed, named), Ok(visited::<MadeUpRouted>()));
+    let other = found(&dense, Some(<Another as Family>::NAME)).unwrap_err();
+    assert!(other.contains("no model of the family loads"), "{other}");
+    // No tags: refused, naming `--family`. A name the list lacks: refused, naming those it has, each once.
     retag(&dense, None);
     let untagged = found(&dense, None).unwrap_err();
     assert!(untagged.contains("--family"), "{untagged}");
+    assert!(untagged.contains("(made-up, another)"), "{untagged}");
     let unknown = found(&dense, Some("mistral")).unwrap_err();
     assert!(
-        unknown.contains("isn't built in: made-up, made-up-routed"),
+        unknown.ends_with("isn't built in: made-up, another"),
         "{unknown}"
     );
 }
 
 #[test]
-fn a_name_two_adapters_share_is_listed_once() {
-    type Apart = (MadeUp, MadeUpRouted, Refusing);
-    let dense = MadeUp::folder();
-    let unknown = detect::<Apart, _>(&dense.0, Some("mistral"), Never).unwrap_err();
-    let unknown = unknown.to_string();
+fn a_release_is_found_by_its_sizes() {
+    let found = |made: &Made| {
+        detect::<(MadeUp, MadeUpRelease), _>(&made.0, None, Visited).map_err(|e| e.to_string())
+    };
+    assert_eq!(
+        found(&MadeUpRouted::folder()),
+        Ok(visited::<MadeUpRelease>())
+    );
+    let other = Config {
+        experts: 5,
+        ..Config::routed()
+    };
+    let other = testing::folder_of(&other, testing::ROUTED, |_| false);
+    let refused = found(&other).unwrap_err();
     assert!(
-        unknown.ends_with("isn't built in: made-up, made-up-routed"),
-        "{unknown}"
+        refused.contains("no model of the family loads"),
+        "{refused}"
     );
-    retag(&dense, Some("another"));
-    let foreign = detect::<Apart, _>(&dense.0, None, Never).unwrap_err();
-    let foreign = foreign.to_string();
-    assert!(foreign.contains("(made-up, made-up-routed)"), "{foreign}");
 }
 
 #[test]
-fn a_folder_two_adapters_claim_is_reported_before_any_is_visited() {
+fn a_folder_two_models_claim_is_reported_before_any_is_visited() {
     let dense = MadeUp::folder();
-    for family in [None, Some(MadeUp::NAME)] {
+    for family in [None, Some(MadeUpFamily::NAME)] {
         let claimed = detect::<(MadeUp, MadeUpRouted, MadeUp), _>(&dense.0, family, Never)
             .unwrap_err()
             .to_string();
-        assert!(claimed.contains("more than one family"), "{claimed}");
+        assert!(claimed.contains("more than one model"), "{claimed}");
     }
 }
 
 #[test]
-fn a_parsers_error_is_kept_only_if_no_adapter_fits() {
+fn a_parsers_error_is_kept_only_if_no_model_fits() {
     let dense = MadeUp::folder();
-    for family in [None, Some(MadeUp::NAME)] {
-        // The adapter that fits wins over the other's error, whichever comes first.
+    for family in [None, Some(MadeUpFamily::NAME)] {
+        // The model that fits wins over the other's error, whichever comes first.
         let first = detect::<(Refusing, MadeUp), _>(&dense.0, family, Visited);
         let last = detect::<(MadeUp, MadeUpRouted, Refusing), _>(&dense.0, family, Visited);
         assert_eq!(first.unwrap(), visited::<MadeUp>());

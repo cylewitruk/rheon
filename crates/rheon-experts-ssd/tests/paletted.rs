@@ -20,7 +20,7 @@ use rheon_core::{
     HostMatrix as _, QuantFormat as _, Result, Set, TensorDesc, TensorView, Unchanged,
     encode_record,
 };
-use rheon_experts::Stacks;
+use rheon_experts::{Home, Ways};
 use rheon_experts_ssd::contiguous::{self, Writing};
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, Paletting};
 use rheon_weights_safetensors::{Checkpoint, Places, write};
@@ -140,7 +140,7 @@ fn paletted(dir: &TempDir, source: &Path, name: &str, writing: &Writing) -> Resu
     contiguous::write_with(
         &catalog(source),
         source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         writing,
         &Paletting,
@@ -149,13 +149,7 @@ fn paletted(dir: &TempDir, source: &Path, name: &str, writing: &Writing) -> Resu
 }
 
 fn verify(dest: &Path, source: &Path) -> Result<contiguous::Manifest> {
-    contiguous::verify_with(
-        dest,
-        &catalog(source),
-        source,
-        &Stacks::default(),
-        &Paletting,
-    )
+    contiguous::verify_with(dest, &catalog(source), source, &Ways::default(), &Paletting)
 }
 
 /// Expert `e`'s record, as `catalog` lays it out, read from `dir`'s tensors.
@@ -211,8 +205,8 @@ fn a_paletted_copy_holds_each_record_as_the_encoding_gives_it_and_verifies() {
         Checkpoint::read(&dest).unwrap(),
     );
     for name in ["e0a", "e1b", "e2a"] {
-        let plain = format().matrix(&a, name).unwrap();
-        let paletted = format().matrix(&b, name).unwrap();
+        let plain = format().matrix(&a, name, None).unwrap();
+        let paletted = format().matrix(&b, name, None).unwrap();
         let bits = |v: Vec<f32>| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         assert_eq!(
             bits(paletted.values().unwrap()),
@@ -230,13 +224,13 @@ fn a_paletted_copy_holds_each_record_as_the_encoding_gives_it_and_verifies() {
 
     verify(&dest, &source).unwrap();
     // Verified with the encoding its manifest names, as no caller chose it; kept as they are, its records aren't the source's.
-    contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog(&source), &source, &Ways::default()).unwrap();
     assert_matches!(
         contiguous::verify_with(
             &dest,
             &catalog(&source),
             &source,
-            &Stacks::default(),
+            &Ways::default(),
             &Unchanged
         ),
         Err(_)
@@ -250,13 +244,7 @@ fn named(dir: &TempDir, source: &Path, dest: &str, name: &str) -> Result<contigu
         ..Writing::default()
     };
     let dest = dir.path().join(dest);
-    contiguous::write(
-        &catalog(source),
-        source,
-        &Stacks::default(),
-        &dest,
-        &writing,
-    )
+    contiguous::write(&catalog(source), source, &Ways::default(), &dest, &writing)
 }
 
 #[test]
@@ -273,12 +261,12 @@ fn encodings_are_named_by_the_format() {
     let plain = named(&dir, &source, "plain", "plain").unwrap();
     assert_eq!((plain.version, plain.encodings.len()), (1, 0));
     let dest = dir.path().join("plain");
-    contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog(&source), &source, &Ways::default()).unwrap();
     // "paletted" is Paletting's, and the copy verifies with no choice made.
     let paletted = named(&dir, &source, "paletted", "paletted").unwrap();
     assert_eq!(paletted.encodings, ["paletted"]);
     let dest = dir.path().join("paletted");
-    contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog(&source), &source, &Ways::default()).unwrap();
     let typed = self::paletted(&dir, &source, "typed", &Writing::default()).unwrap();
     for e in 0..3 {
         let ours = catalog(&dest);
@@ -339,7 +327,7 @@ fn a_copy_of_mixed_matrices_verifies_matrix_by_matrix() {
     let written = contiguous::write_with(
         &catalog(&source),
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &mixed,
         &Writing::default(),
         &LargerOnly,
@@ -352,8 +340,8 @@ fn a_copy_of_mixed_matrices_verifies_matrix_by_matrix() {
         assert_eq!(copy.encodings, ["paletted"]);
         let dest = dir.path().join(name);
         // Against its parent, and against the original checkpoint.
-        contiguous::verify(&dest, &theirs, &mixed, &Stacks::default()).unwrap();
-        contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+        contiguous::verify(&dest, &theirs, &mixed, &Ways::default()).unwrap();
+        contiguous::verify(&dest, &catalog(&source), &source, &Ways::default()).unwrap();
     }
 }
 
@@ -378,7 +366,7 @@ fn verify_refuses_matrices_in_encodings_the_format_hasnt() {
     let dir = TempDir::new("paletted-unknown");
     let source = checkpoint(&dir);
     let dest = dir.path().join("zeroed");
-    let (theirs, stacks) = (catalog(&source), Stacks::default());
+    let (theirs, stacks) = (catalog(&source), Ways::default());
     contiguous::write_with(
         &theirs,
         &source,
@@ -443,7 +431,7 @@ fn a_manifests_version_must_match_its_encodings() {
     contiguous::write(
         &catalog(&source),
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &plain,
         &Writing::default(),
     )
@@ -501,7 +489,7 @@ fn an_expert_the_encoding_cant_store_fails_the_copy_naming_it_unless_left_out() 
         contiguous::write_with(
             &catalog(&source),
             &source,
-            &Stacks::default(),
+            &Ways::default(),
             &dir.path().join(name),
             writing,
             &NotOne,
@@ -551,7 +539,7 @@ fn a_copy_of_a_paletted_copy_keeps_its_bytes_and_version_without_paletting() {
     let manifest = contiguous::write(
         &ours,
         &first,
-        &Stacks::default(),
+        &Ways::default(),
         &second,
         &Writing::default(),
     )
@@ -564,8 +552,8 @@ fn a_copy_of_a_paletted_copy_keeps_its_bytes_and_version_without_paletting() {
         assert_eq!(record(&ours, &second, e), record(&ours, &first, e));
     }
     // Against its parent, whose matrices it keeps, and against the original, whose it holds paletted: as its headers show.
-    contiguous::verify(&second, &ours, &first, &Stacks::default()).unwrap();
-    contiguous::verify(&second, &catalog(&source), &source, &Stacks::default()).unwrap();
+    contiguous::verify(&second, &ours, &first, &Ways::default()).unwrap();
+    contiguous::verify(&second, &catalog(&source), &source, &Ways::default()).unwrap();
     // Paletting a paletted copy changes nothing.
     let third = paletted(&dir, &first, "third", &Writing::default()).unwrap();
     for e in 0..3 {
@@ -586,7 +574,7 @@ fn a_paletted_migration_with_weights_is_a_model_folder() {
         &dest,
         &catalog(&source),
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &Paletting,
     )
     .unwrap();
@@ -610,6 +598,35 @@ fn a_plain_copy_fails_a_verify_given_an_encoding() {
     let source = checkpoint(&dir);
     named(&dir, &source, "plain", "plain").unwrap();
     let dest = dir.path().join("plain");
-    contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog(&source), &source, &Ways::default()).unwrap();
     assert_matches!(verify(&dest, &source), Err(_));
+}
+
+/// Scales alone are no expert: where they are, though it is the first place, is not where the experts are.
+#[test]
+fn a_place_with_parts_of_every_matrix_is_not_where_the_experts_are() {
+    let dir = TempDir::new("scales-alone");
+    let source = checkpoint(&dir);
+    let catalog = Arc::new(catalog(&source).renamed(|name| format!("one.{name}")));
+    let homes = ["one.", "two."].map(|prefix| Home::new(prefix, "head"));
+    let ways = Ways::new(homes[0], &homes, Vec::new());
+    let both = dir.path().join("both");
+    fs::create_dir(&both).unwrap();
+    let all = (0..3).flat_map(|e| (0..2).flat_map(move |m| tensors(e, m)));
+    let all: Vec<_> = all
+        .flat_map(|(name, desc, bytes)| {
+            let scales = (name.ends_with(".scales"))
+                .then(|| (format!("one.{name}"), desc.clone(), bytes.clone()));
+            [Some((format!("two.{name}"), desc, bytes)), scales]
+        })
+        .flatten()
+        .collect();
+    let views = (all.iter()).map(|(n, d, b)| (n.as_str(), TensorView::new(d.clone(), b).unwrap()));
+    fs::write(
+        both.join("a.safetensors"),
+        write(views, &BTreeMap::new()).unwrap(),
+    )
+    .unwrap();
+    let got = contiguous::experts_of(&catalog, &both, &ways).unwrap();
+    assert_eq!(got.len(), 3);
 }

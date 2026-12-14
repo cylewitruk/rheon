@@ -1,12 +1,13 @@
 //! What backends share: completions that are resolved from the host, and memories that hold several buffers.
 
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::BTreeMap,
     mem,
+    ops::Range,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
 };
 
-use crate::{Error, Result, backend};
+use crate::{Error, Result, backend, records::RECORD_ALIGN};
 
 /// Outcome shared by a completion's handles. Failures are shared, not re-wrapped, along a chain of waits.
 pub type Outcome = std::result::Result<(), Arc<Error>>;
@@ -166,13 +167,79 @@ impl Drop for Signal {
     }
 }
 
-/// How far the live handles of one memory reach. Bytes past all of them are given out, to one at a time. Each handle counts from when it's
-/// made until its last use has ended.
+/// Ranges of bytes, each with what it stands for, as often as it was added. Those around some bytes are found without looking at the
+/// rest: at none further before them than the longest there has been since there were none.
+#[derive(Debug)]
+pub struct Ranges<T> {
+    /// By where they start, and then in the order they came: where each ends, and what it stands for.
+    held: BTreeMap<(usize, u64), (usize, T)>,
+    /// The number of the next.
+    next: u64,
+    /// The length of the longest there has been since it was last empty: none there is is longer.
+    longest: usize,
+}
+
+impl<T> Default for Ranges<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Ranges<T> {
+    /// None yet.
+    pub const fn new() -> Self {
+        Self {
+            held: BTreeMap::new(),
+            next: 0,
+            longest: 0,
+        }
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    /// Adds `range`, which stands for `what`.
+    pub fn add(&mut self, range: &Range<usize>, what: T) {
+        self.held
+            .insert((range.start, self.next), (range.end, what));
+        self.next += 1;
+        self.longest = self.longest.max(range.len());
+    }
+
+    /// Takes back one that was [added](Self::add), if there is such a one: equal ones are as good as each other.
+    pub fn remove(&mut self, range: &Range<usize>, what: &T)
+    where
+        T: PartialEq,
+    {
+        let mut equal = self.held.range((range.start, 0)..=(range.start, u64::MAX));
+        let found = equal.find(|(_, (end, held))| *end == range.end && held == what);
+        if let Some((&at, _)) = found {
+            self.held.remove(&at);
+        }
+        if self.held.is_empty() {
+            self.longest = 0;
+        }
+    }
+
+    /// Those that start before `bytes` end, and end after they start.
+    pub fn around(&self, bytes: &Range<usize>) -> impl Iterator<Item = (Range<usize>, &T)> {
+        let first = bytes.start.saturating_sub(self.longest);
+        let (start, end) = (bytes.start, bytes.end.max(first));
+        let held = self.held.range((first, 0)..(end, 0));
+        held.filter(move |(_, (end, _))| *end > start)
+            .map(|(&(start, _), (end, what))| (start..*end, what))
+    }
+}
+
+/// Which bytes of one memory its live handles have. Bytes that none has are given out, to one at a time: those past all of them
+/// ([`add_after`](Self::add_after)), or any ([`take`](Self::take)). Each handle counts from when it's made until its last use has
+/// ended.
 #[derive(Debug)]
 pub struct Reach {
     len: usize,
-    /// The ends of the handles, each with how many end there.
-    ends: Mutex<BTreeMap<usize, usize>>,
+    handles: Mutex<Ranges<()>>,
 }
 
 impl Reach {
@@ -180,54 +247,69 @@ impl Reach {
     pub const fn new(len: usize) -> Self {
         Self {
             len,
-            ends: Mutex::new(BTreeMap::new()),
+            handles: Mutex::new(Ranges::new()),
         }
     }
 
-    /// Counts a handle that ends at `end`.
-    pub fn add(&self, end: usize) {
-        *self.lock().entry(end).or_default() += 1;
+    /// Counts a handle of `bytes`, which nobody else is given meanwhile: the first of a memory, or one made of handles that live.
+    pub fn add(&self, bytes: &Range<usize>) {
+        self.lock().add(bytes, ());
     }
 
-    /// Counts a handle of `bytes` from `end` on, and returns where it ends; `None` if they don't fit, or a handle reaches further than
-    /// `end`.
-    pub fn add_after(&self, end: usize, bytes: usize) -> Option<usize> {
-        let mut ends = self.lock();
-        let last = ends.last_key_value().map_or(0, |(end, _)| *end);
-        let next = end.checked_add(bytes).filter(|next| *next <= self.len)?;
-        if last > end {
+    /// Counts a handle of `len` bytes from `end` on, and returns where it ends; `None` if they don't fit, or a handle reaches further
+    /// than `end`.
+    pub fn add_after(&self, end: usize, len: usize) -> Option<usize> {
+        let mut handles = self.lock();
+        let next = end.checked_add(len).filter(|next| *next <= self.len)?;
+        if handles.around(&(end..usize::MAX)).next().is_some() {
             return None;
         }
-        *ends.entry(next).or_default() += 1;
+        handles.add(&(end..next), ());
         Some(next)
     }
 
-    /// Takes back a handle that ends at `end`.
-    pub fn release(&self, end: usize) {
-        let mut ends = self.lock();
-        if let Entry::Occupied(mut count) = ends.entry(end) {
-            *count.get_mut() -= 1;
-            if *count.get() == 0 {
-                count.remove();
-            }
+    /// Counts a handle of `bytes`, up to the next multiple of [`RECORD_ALIGN`], where the next may start, and returns what it counts.
+    /// Fails with [`Error::Pinned`] if a handle has any of those, and with [`Error::Shape`] if `bytes` are none, don't start at such a
+    /// multiple, or aren't within the memory.
+    pub fn take(&self, bytes: &Range<usize>) -> Result<Range<usize>> {
+        let within = !bytes.is_empty() && bytes.end <= self.len;
+        let end = bytes.end.checked_next_multiple_of(RECORD_ALIGN);
+        let (Some(end), true, true) = (end, within, bytes.start.is_multiple_of(RECORD_ALIGN))
+        else {
+            return Err(Error::Shape(format!(
+                "bytes {bytes:?} of a block of {}, from a multiple of {RECORD_ALIGN} on",
+                self.len
+            )));
+        };
+        let counted = bytes.start..end;
+        let mut handles = self.lock();
+        if handles.around(&counted).any(|(held, ())| !held.is_empty()) {
+            return Err(Error::Pinned);
         }
+        handles.add(&counted, ());
+        Ok(counted)
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<usize, usize>> {
-        self.ends.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Takes back a handle of `bytes`, as they were counted.
+    pub fn release(&self, bytes: &Range<usize>) {
+        self.lock().remove(bytes, &());
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Ranges<()>> {
+        self.handles.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        slice,
+        assert_matches, slice,
         sync::Arc,
         thread,
         time::{Duration, Instant},
     };
 
-    use super::{Completion, Error, Outcome, Signal};
+    use super::{Completion, Error, Outcome, Ranges, Reach, Signal};
 
     fn failed() -> Outcome {
         Err(Arc::new(Error::Unassigned))
@@ -295,5 +377,72 @@ mod tests {
             assert!(!waiting.join().unwrap());
         }
         assert_eq!(gates(&never), 0);
+    }
+
+    /// Made-up ranges that come and go, against a list of them.
+    #[test]
+    fn ranges_around_bytes_are_those_a_list_has() {
+        let mut state = 11_u64;
+        let mut draw = move |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from((state >> 33) % below).unwrap()
+        };
+        let (mut ranges, mut list) = (Ranges::new(), Vec::new());
+        for _ in 0..2000 {
+            if draw(5) < 3 || list.is_empty() {
+                let start = draw(40);
+                let one = (start..start + draw(9), draw(2));
+                ranges.add(&one.0, one.1);
+                list.push(one);
+            } else {
+                let (range, what) = list.swap_remove(draw(list.len() as u64));
+                ranges.remove(&range, &what);
+                // One that isn't there.
+                ranges.remove(&range, &7);
+            }
+            assert_eq!(ranges.is_empty(), list.is_empty());
+            let start = draw(45);
+            let bytes = start..start + draw(9);
+            let mut got: Vec<_> = (ranges.around(&bytes))
+                .map(|(range, what)| (range.start, range.end, *what))
+                .collect();
+            let around = (list.iter()).filter(|(r, _)| r.start < bytes.end && r.end > bytes.start);
+            let mut want: Vec<_> = around.map(|(r, what)| (r.start, r.end, *what)).collect();
+            got.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(got, want, "{bytes:?}");
+        }
+    }
+
+    /// Bytes are taken once, up to where the next may start, whatever kind of handle has them; and a range that can't be isn't one
+    /// in use.
+    #[test]
+    fn bytes_are_taken_while_no_handle_has_them() {
+        let reach = Reach::new(100);
+        let one = reach.take(&(0..18)).unwrap();
+        assert_eq!(one, 0..32);
+        assert_matches!(reach.take(&(16..20)), Err(Error::Pinned));
+        let two = reach.take(&(32..48)).unwrap();
+        assert_eq!(two, 32..48);
+        // Behind all, and joined.
+        assert_eq!(reach.add_after(32, 4), None);
+        assert_eq!(reach.add_after(48, 4), Some(52));
+        assert_matches!(reach.take(&(48..49)), Err(Error::Pinned));
+        reach.add(&(32..52));
+        reach.release(&two);
+        reach.release(&(48..52));
+        assert_matches!(reach.take(&(32..33)), Err(Error::Pinned));
+        reach.release(&(32..52));
+        assert_eq!(reach.take(&(32..33)).unwrap(), 32..48);
+        // The last one may end before the next multiple.
+        assert_eq!(reach.take(&(96..100)).unwrap(), 96..112);
+        #[expect(clippy::reversed_empty_ranges, reason = "refused")]
+        for bytes in [0..0, 8..12, 96..101, 112..113, 48..32, 0..usize::MAX] {
+            assert_matches!(reach.take(&bytes), Err(Error::Shape(_)), "{bytes:?}");
+        }
+        reach.release(&one);
+        assert_eq!(reach.take(&(16..32)).unwrap(), 16..32);
     }
 }

@@ -1095,6 +1095,7 @@ dependencies = [
  "rheon",
  "rheon-chat",
  "rheon-core",
+ "rheon-experts",
  "rheon-layers",
  "rheon-states",
  "rheon-tokens",
@@ -1110,6 +1111,7 @@ dependencies = [
  "rheon-core",
  "rheon-layers",
  "rheon-quant-mlx",
+ "rheon-queue",
  "rheon-sample",
 ]
 
@@ -1174,6 +1176,7 @@ version = "0.1.0"
 dependencies = [
  "half",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1260,6 +1263,7 @@ dependencies = [
  "half",
  "rheon-core",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

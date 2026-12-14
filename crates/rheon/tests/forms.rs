@@ -1,0 +1,419 @@
+//! One made-up model read in each form the builder reads, on the CPU: a quantized folder says what the same values plain do; and what
+//! contradicts itself, the call or the format is refused, naming the matrix, as is what tells nothing.
+
+#![cfg(unix)]
+
+use std::{collections::BTreeMap, path::Path, thread};
+
+use rheon::{
+    DType, Dense, Engine, Error, FromFiles, Result, TensorFile,
+    builder::tensors::{VisitForm, find_form},
+    cpu::Backend,
+    family::{StoredAs, Tensors},
+    quant_mlx::{Affine, AffineParams},
+    safetensors::Checkpoint,
+    settings::{Layers, Settings},
+    testing::{
+        Config, DENSE, MadeUp, MadeUpRouted, Options, ROUTED, ROUTED_PRESET,
+        forms::{Said, apart, copies, folder, in_groups, paletted, said},
+        weights,
+    },
+    transport::inproc,
+};
+use rheon_testing::folder::Folder;
+use serde_json::{Value, json};
+
+/// The prompt every run reads.
+const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
+/// Tokens decoded after it, at most.
+const NEW: usize = 8;
+/// The most a log probability of a model in `f32` may differ between forms that hold the same values: chosen before any was run, as a
+/// hundred times what the sums' orders differ by in models of this width.
+const LIMIT: f32 = 1e-3;
+
+/// `config` with matrices whose rows are whole groups of 64.
+fn wide(config: Config) -> Config {
+    Config {
+        hidden: 64,
+        inner: 128,
+        ..config
+    }
+}
+
+/// `config`'s `config.json`, tagged `tag`, with `more` in it.
+fn document(config: &Config, tag: &str, more: &Value) -> String {
+    let mut document = serde_json::to_value(config).unwrap();
+    document["model_type"] = tag.into();
+    let more = more.as_object().unwrap();
+    document.as_object_mut().unwrap().extend(more.clone());
+    document.to_string()
+}
+
+fn four() -> AffineParams {
+    AffineParams::new(4, 32).unwrap()
+}
+
+/// A model of `config` quantized as `params` say, every matrix but its routers; and the same values plain.
+fn both(config: &Config, params: AffineParams) -> [TensorFile; 2] {
+    let file = weights(config);
+    copies(&file, params, DType::F32, |name| {
+        in_groups(&file, name) && !name.ends_with(".router")
+    })
+}
+
+fn settings() -> Settings {
+    Layers::new().toml(ROUTED_PRESET).settings().unwrap()
+}
+
+/// What the model `$model` in `$dir` says alone, its tensors as `$form` makes of them; or why it isn't built.
+macro_rules! says {
+    ($model:ty, $dir:expr, $form:expr, $settings:expr) => {{
+        let dir: &Path = $dir;
+        let tensors = Checkpoint::read(dir).unwrap();
+        let built = Engine::for_model::<$model>()
+            .with_tensors($form(Tensors::new(dir, &tensors)))
+            .using_backend(Backend::new())
+            .with_settings($settings)
+            .build();
+        built.and_then(|mut ready| {
+            let got = said(ready.engine(), &PROMPT, NEW);
+            ready.finish(Ok(got))
+        })
+    }};
+}
+
+/// Tensors in memory, of which no form is said.
+type Read<'a> = Tensors<'a, Checkpoint<Vec<u8>>>;
+
+fn affine(tensors: Read<'_>) -> Tensors<'_, Checkpoint<Vec<u8>>, StoredAs<Affine>> {
+    tensors.stored_as::<Affine>()
+}
+
+fn plain(tensors: Read<'_>) -> Tensors<'_, Checkpoint<Vec<u8>>, StoredAs<Dense>> {
+    tensors.stored_as::<Dense>()
+}
+
+/// What the dense model in `dir` says in affine.
+fn dense_affine(dir: &Path) -> Result<Said> {
+    says!(MadeUp, dir, affine, Settings::default())
+}
+
+/// A folder of the dense model of `file`'s tensors, with `more` in its config.
+fn dense_folder(file: &TensorFile, more: &Value) -> Folder {
+    let config = document(&wide(Config::dense()), DENSE, more);
+    folder("forms", &config, file)
+}
+
+/// Checks that `got` is refused, saying each of `parts`.
+#[track_caller]
+fn refused<T>(got: Result<T>, parts: &[&str]) {
+    let Err(Error::InvalidConfig(why) | Error::Shape(why)) = got.map(drop) else {
+        panic!("not refused: {parts:?}");
+    };
+    for part in parts {
+        assert!(why.contains(part), "{why}: {part}");
+    }
+}
+
+#[test]
+fn a_quantized_folder_says_what_its_values_say_plain() {
+    for params in [four(), AffineParams::new(8, 64).unwrap()] {
+        let [quantized, values] = both(&wide(Config::dense()), params);
+        let want = dense_folder(&values, &json!({}));
+        let want = says!(MadeUp, &want.0, plain, Settings::default()).unwrap();
+        let (bits, group) = (params.bits(), params.group_size());
+        // Its numbers by the config, by its twin too, by the files' metadata, by the call, or by its tensors' shapes alone.
+        let block = json!({"bits": bits, "group_size": group});
+        let numbers = BTreeMap::from([
+            ("bits".to_owned(), bits.to_string()),
+            ("group_size".to_owned(), group.to_string()),
+        ]);
+        let mut told = quantized.clone();
+        told.metadata = numbers;
+        let none = json!({});
+        let folders = [
+            dense_folder(&quantized, &json!({"quantization": block})),
+            dense_folder(
+                &quantized,
+                &json!({"quantization": block, "quantization_config": block}),
+            ),
+            dense_folder(&told, &none),
+            dense_folder(&quantized, &none),
+        ];
+        let first = dense_affine(&folders[0].0).unwrap();
+        let far = apart(&first, &want);
+        eprintln!("{params}: {far:e} of {LIMIT:e}");
+        assert!(far <= LIMIT, "{far}");
+        for folder in &folders[1..] {
+            assert_eq!(dense_affine(&folder.0).unwrap(), first);
+        }
+        let dir = &folders[3].0;
+        let tensors = Checkpoint::read(dir).unwrap();
+        let mut ready = Engine::for_model::<MadeUp>()
+            .with_tensors(Tensors::new(dir, &tensors).stored_with(Affine::from(params)))
+            .using_backend(Backend::new())
+            .build()
+            .unwrap();
+        assert_eq!(said(ready.engine(), &PROMPT, NEW), first);
+    }
+}
+
+#[test]
+fn a_folder_that_contradicts_its_form_is_refused_naming_the_matrix() {
+    let [quantized, values] = both(&wide(Config::dense()), four());
+    let whole = dense_folder(&quantized, &json!({}));
+    // Quantized, read as if it weren't: the first matrix by name.
+    let got = says!(MadeUp, &whole.0, plain, Settings::default());
+    refused(
+        got,
+        &[
+            "embed",
+            "biases of F32",
+            "scales of F32",
+            "weight of U32",
+            "isn't dense",
+        ],
+    );
+    // Other numbers than the tensors have: both are named.
+    let eight = json!({"quantization": {"bits": 8, "group_size": 32}});
+    let got = dense_affine(&dense_folder(&quantized, &eight).0);
+    refused(
+        got,
+        &["embed", "128 bits a group", "8 bits in groups of 32"],
+    );
+    // Two sources that differ: the config and its twin, the config and the files, the config and the call.
+    let block = json!({"bits": 4, "group_size": 32});
+    let twins =
+        json!({"quantization": block, "quantization_config": {"bits": 4, "group_size": 64}});
+    let got = dense_affine(&dense_folder(&quantized, &twins).0);
+    let both = ["4 bits in groups of 32", "4 bits in groups of 64"];
+    refused(got, &[&both[..], &["quantization_config"]].concat());
+    let mut told = quantized.clone();
+    for (name, number) in [("bits", "4"), ("group_size", "64")] {
+        told.metadata.insert(name.into(), number.into());
+    }
+    let folder = dense_folder(&told, &json!({"quantization": block}));
+    refused(
+        dense_affine(&folder.0),
+        &[&both[..], &["metadata"]].concat(),
+    );
+    let folder = dense_folder(&quantized, &json!({"quantization": block}));
+    let tensors = Checkpoint::read(&folder.0).unwrap();
+    let said = Affine::from(AffineParams::new(4, 64).unwrap());
+    let got = Engine::for_model::<MadeUp>()
+        .with_tensors(Tensors::new(&folder.0, &tensors).stored_with(said))
+        .using_backend(Backend::new())
+        .build();
+    refused(got.map(drop), &[&both[..], &["the call"]].concat());
+    // A config that describes another quantization than the tensors are in, whatever they are read as: as one left by a conversion.
+    let fp8 = json!({"quantization_config": {"quant_method": "fp8", "fmt": "e4m3"}});
+    let got = says!(
+        MadeUp,
+        &dense_folder(&values, &fp8).0,
+        plain,
+        Settings::default()
+    );
+    refused(got, &["quantization_config", "embed isn't quantized"]);
+    let got = dense_affine(&dense_folder(&quantized, &fp8).0);
+    refused(got, &["quantization_config doesn't describe MLX's affine"]);
+    let got = dense_affine(&dense_folder(&values, &json!({"quantization": block})).0);
+    refused(got, &["quantization", "embed isn't quantized"]);
+}
+
+#[test]
+fn a_matrix_left_plain_is_plain_unless_the_config_names_it() {
+    let config = wide(Config::dense());
+    let file = weights(&config);
+    let head = |name: &str| in_groups(&file, name) && name != "head";
+    let [quantized, values] = copies(&file, four(), DType::F32, head);
+    let want = dense_folder(&values, &json!({}));
+    let want = says!(MadeUp, &want.0, plain, Settings::default()).unwrap();
+    let block = |more: Value| {
+        let mut block = json!({"bits": 4, "group_size": 32});
+        block
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        json!({"quantization": block})
+    };
+    for more in [json!({}), json!({"head": false})] {
+        let got = dense_affine(&dense_folder(&quantized, &block(more)).0).unwrap();
+        assert!(apart(&got, &want) <= LIMIT);
+    }
+    let named = json!({"head": {"bits": 4, "group_size": 32}});
+    let got = dense_affine(&dense_folder(&quantized, &block(named)).0);
+    refused(got, &["head isn't quantized", "4 bits in groups of 32"]);
+    let got = dense_affine(&dense_folder(&quantized, &block(json!({"embed": false}))).0);
+    refused(got, &["embed is quantized, and said not to be"]);
+}
+
+/// A matrix that lacks a part is refused before any weight is read: here the last that is read, of a folder that lacks the first too.
+#[test]
+fn a_quantized_matrix_without_all_its_parts_is_refused_first() {
+    let [quantized, _] = both(&wide(Config::dense()), four());
+    let quantized = {
+        let mut file = quantized;
+        file.tensors.retain(|name, _| !name.starts_with("embed."));
+        file
+    };
+    let palettes = paletted(&quantized, four(), |_| true);
+    let block = json!({"quantization": {"bits": 4, "group_size": 32}});
+    for (file, first, second) in [
+        (&quantized, "scales", "biases"),
+        (&palettes, "palette", "indices"),
+    ] {
+        for (part, why) in [
+            ("weight", "isn't affine"),
+            (first, "isn't affine"),
+            (second, &*format!("head is quantized, and has no {second}")),
+        ] {
+            let mut lacking = file.clone();
+            lacking.tensors.remove(&format!("head.{part}")).unwrap();
+            let got = dense_affine(&dense_folder(&lacking, &block).0);
+            refused(got, &["head", why]);
+        }
+        // With all of them, the first is missed once weights are read.
+        refused(
+            dense_affine(&dense_folder(file, &block).0),
+            &["embed.weight"],
+        );
+    }
+}
+
+/// Numbers that give as many bits a group as a matrix's, but not for its columns: an expert's are known before a weight is read, and
+/// another matrix's where it is.
+#[test]
+fn other_numbers_of_as_many_bits_a_group_are_refused_by_a_matrixs_columns() {
+    let eight = json!({"quantization": {"bits": 8, "group_size": 32}});
+    let sides = ["4 bits in groups of 64", "8 bits in groups of 32"];
+    let wider = AffineParams::new(4, 64).unwrap();
+    let [quantized, _] = both(&wide(Config::dense()), wider);
+    let got = dense_affine(&dense_folder(&quantized, &eight).0);
+    refused(got, &[&["layers.0.attn.q"][..], &sides].concat());
+    // Only the experts are quantized, and the embedding isn't there.
+    let config = wide(Config::routed());
+    let file = weights(&config);
+    let experts = |name: &str| name.contains(".experts.");
+    let [mut quantized, _] = copies(&file, wider, DType::F32, experts);
+    quantized.tensors.remove("embed.weight").unwrap();
+    let dir = folder("forms", &document(&config, ROUTED, &eight), &quantized);
+    let got = says!(MadeUpRouted, &dir.0, affine, settings());
+    refused(got, &[&["layers.0.experts.0.gate"][..], &sides].concat());
+}
+
+/// Runs a routing rank over `lead` and a serving rank over `helper`, both in affine, in one process: what the routing rank says, or why
+/// each failed.
+fn two_ranks(lead: &Path, helper: &Path) -> (Result<Said>, Result<()>) {
+    let (asks, answers) = inproc::link();
+    let (lead_tensors, helper_tensors) = (
+        Checkpoint::read(lead).unwrap(),
+        Checkpoint::read(helper).unwrap(),
+    );
+    thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            Engine::for_model::<MadeUpRouted>()
+                .with_tensors(affine(Tensors::new(helper, &helper_tensors)))
+                .using_backend(Backend::new())
+                .with_settings(settings())
+                .serving_over(answers)
+                .serve_experts()
+                .map(drop)
+        });
+        let routing = Engine::for_model::<MadeUpRouted>()
+            .with_tensors(affine(Tensors::new(lead, &lead_tensors)))
+            .using_backend(Backend::new())
+            .with_settings(settings())
+            .routing_over(asks, |ranks| ranks)
+            .build()
+            .and_then(|mut ready| {
+                let got = said(ready.engine(), &PROMPT, NEW);
+                ready.finish(Ok(got))
+            });
+        (routing, serving.join().unwrap())
+    })
+}
+
+#[test]
+fn quantized_experts_of_one_rank_run_for_another_that_has_none() {
+    let config = wide(Config::routed());
+    let [quantized, values] = both(&config, four());
+    let of = |file: &TensorFile| folder("ranks", &document(&config, ROUTED, &json!({})), file);
+    let (whole, plain_whole) = (of(&quantized), of(&values));
+    let want = says!(MadeUpRouted, &whole.0, affine, settings()).unwrap();
+    let same = says!(MadeUpRouted, &plain_whole.0, plain, settings()).unwrap();
+    let far = apart(&want, &same);
+    eprintln!("routed: {far:e} of {LIMIT:e}");
+    assert!(far <= LIMIT, "{far}");
+    // The routing rank has everything but the experts, which it learns from the other.
+    let mut without = quantized.clone();
+    without
+        .tensors
+        .retain(|name, _| !name.contains(".experts."));
+    let (got, served) = two_ranks(&of(&without).0, &whole.0);
+    assert_eq!(got.unwrap(), want);
+    served.unwrap();
+    // Both have them, but not alike: refused by both, naming the layer.
+    let mut unlike = quantized.clone();
+    unlike.tensors.retain(|name, _| !name.contains(".experts."));
+    let experts = values
+        .tensors
+        .iter()
+        .filter(|(name, _)| name.contains(".experts."));
+    unlike
+        .tensors
+        .extend(experts.map(|(name, held)| (name.clone(), held.clone())));
+    let (got, served) = two_ranks(&of(&unlike).0, &whole.0);
+    for got in [got.map(drop), served] {
+        let why = got.unwrap_err().to_string();
+        assert!(why.contains("experts of layer 0 differ"), "{why}");
+        assert!(why.contains("affine of bits 4, group_size 32"), "{why}");
+    }
+}
+
+/// The name of the format it visits.
+struct Name;
+
+impl<Q: FromFiles> VisitForm<Q> for Name {
+    type Output = &'static str;
+
+    fn visit(self) -> &'static str {
+        Q::NAME
+    }
+}
+
+#[test]
+fn a_folders_form_is_the_first_of_a_list_that_holds_it() {
+    type DenseFirst = (Dense, Affine);
+    type AffineFirst = (Affine, Dense);
+    let (config, options) = (wide(Config::dense()), Options::default());
+    let [quantized, values] = both(&config, four());
+    let find = |file: &TensorFile, named: Option<&str>| {
+        let path = Path::new("nowhere");
+        let tensors = Tensors::new(path, file);
+        [
+            find_form::<MadeUp, DenseFirst, _, _>(&tensors, (&config, &options), named, Name),
+            find_form::<MadeUp, AffineFirst, _, _>(&tensors, (&config, &options), named, Name),
+        ]
+    };
+    assert_eq!(find(&quantized, None).map(Result::unwrap), ["affine"; 2]);
+    assert_eq!(find(&values, None).map(Result::unwrap), ["dense", "affine"]);
+    // A name given is taken, whatever the tensors say: opening them holds them against it.
+    assert_eq!(
+        find(&quantized, Some("dense")).map(Result::unwrap),
+        ["dense"; 2]
+    );
+    for got in find(&values, Some("block-float")) {
+        refused(got, &["block-float", "--stored-as", "dense", "affine"]);
+    }
+    // A matrix in no form of the list.
+    let got = find_form::<MadeUp, (Dense,), _, _>(
+        &Tensors::new(Path::new("nowhere"), &quantized),
+        (&config, &options),
+        None,
+        Name,
+    );
+    refused(
+        got,
+        &["weight of U32", "no form built in for made-up: dense"],
+    );
+}

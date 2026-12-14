@@ -16,15 +16,13 @@ mod zero;
 
 use std::{
     mem,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard},
     thread,
     time::{Duration, Instant},
 };
 
-pub use jaccl_rs::RdmaLink;
-use jaccl_rs::{
-    Backend, Channel, ChannelOptions, Config, Link as JacclLink, RdmaBackend, RequestId,
-};
+use jaccl_rs::{Backend, Channel, ChannelOptions, Link as JacclLink, RequestId};
+pub use jaccl_rs::{Config, RdmaBackend, RdmaLink};
 use rheon_core::{Error, Pins, Result};
 use rheon_transport::{Requests, Serves};
 pub use zero::{ARENA_SLOTS, Copies, Counts, InSlot, Landing, Mode, On, ReplyHold, Zero};
@@ -117,6 +115,8 @@ pub struct Link<L: JacclLink + 'static = RdmaLink, Z: Mode<L> = Copies> {
     spare: Arc<Mutex<Vec<u8>>>,
     /// Of the serving end: the channel to look at first, and those the peer has stopped.
     serving: Mutex<Serving>,
+    /// Whether it was stopped: held, shared, while a request is posted, so that each one posted goes before the peer is told.
+    stopped: RwLock<bool>,
 }
 
 #[derive(Default)]
@@ -293,6 +293,7 @@ impl<L: JacclLink + 'static, Z: Mode<L>> Link<L, Z> {
             mode: Arc::new(mode),
             spare: Arc::default(),
             serving: Mutex::default(),
+            stopped: RwLock::new(false),
         })
     }
 
@@ -305,6 +306,15 @@ impl<L: JacclLink + 'static, Z: Mode<L>> Link<L, Z> {
             small.channel.close(until).map_err(failed)?;
         }
         channels.large.close(until).map_err(failed)
+    }
+
+    /// Keeps the link from being stopped while it is held, as a request is posted. Fails once it is stopped.
+    fn open(&self) -> Result<RwLockReadGuard<'_, bool>> {
+        let stopped = self.stopped.read().unwrap_or_else(PoisonError::into_inner);
+        if *stopped {
+            return Err(Error::Lost("the link was stopped".into()));
+        }
+        Ok(stopped)
     }
 
     /// Whether a request of `request` bytes, whose reply has `reply`, goes on the small channel: if a slot holds the request and
@@ -339,6 +349,7 @@ impl<L: JacclLink + 'static, Z: Mode<L>> Requests for Link<L, Z> {
         reply: usize,
         until: Option<Instant>,
     ) -> Result<Ticket> {
+        let _open = self.open()?;
         let small = self.small(request.len(), reply);
         let channels = &self.channels;
         let ticket =
@@ -375,8 +386,15 @@ impl<L: JacclLink + 'static, Z: Mode<L>> Requests for Link<L, Z> {
         }
     }
 
-    /// Tells the peer on both channels, so that it serves what came before on either.
+    /// Tells the peer on both channels, so that it serves what came before on either. Waits for requests that are being posted.
     fn stop(&self) -> Result<()> {
+        let stopped = mem::replace(
+            &mut *self.stopped.write().unwrap_or_else(PoisonError::into_inner),
+            true,
+        );
+        if stopped {
+            return Ok(());
+        }
         let until = Some(Instant::now() + PATIENCE);
         let stopped = self
             .channels
@@ -650,10 +668,13 @@ fn pair<T: Send + 'static>(
 
 #[cfg(all(test, feature = "fake"))]
 mod tests {
-    use std::{assert_matches, sync::mpsc};
+    use std::{
+        assert_matches,
+        sync::{Barrier, mpsc},
+    };
 
     use jaccl_rs::fake::FakeLink;
-    use rheon_transport::Request as _;
+    use rheon_transport::{Lands as _, Lengths, Request as _};
 
     use super::*;
 
@@ -688,6 +709,95 @@ mod tests {
         assert_eq!(asks.wait(b, &mut into, None).unwrap(), 10_000);
         assert!(into[..10_000].iter().all(|&b| b == 2));
         drop(serving.join().unwrap());
+    }
+
+    /// A rank that gives up may stop a link that was stopped already, whose other end has gone meanwhile.
+    #[test]
+    fn stopping_again_does_nothing() {
+        let (asks, serves) = pair();
+        asks.stop().unwrap();
+        let began = Instant::now();
+        assert!(serves.next(None).unwrap().is_none());
+        asks.stop().unwrap();
+        // Nor does it take a request, on either channel.
+        for bytes in [100, 20_000] {
+            let late = asks.submit(1, &vec![0; bytes], 1, None);
+            assert_matches!(late.map(drop), Err(Error::Lost(_)));
+        }
+        // Nothing more came on either channel.
+        for small in [false, true] {
+            let Ok(Next::Nothing) = serves.channels.claim(small, &mut Vec::new(), Wait::Not) else {
+                panic!("another message came, small {small}");
+            };
+        }
+        drop(serves);
+        asks.stop().unwrap();
+        assert!(began.elapsed() < PATIENCE / 2);
+    }
+
+    /// However a stop and requests fall together, each request that was sent has its ticket and is answered, and each other is refused:
+    /// copied or landing.
+    #[test]
+    fn a_stop_loses_no_request_that_was_sent() {
+        let soon = || Some(Instant::now() + Duration::from_secs(10));
+        let pins = Arc::new(rheon_backend_cpu::Backend::new());
+        let slots = Slots {
+            large: 2,
+            small: Some([1, 1]),
+        };
+        let lengths = Lengths {
+            request: 16,
+            reply: 32,
+            value: 4,
+        };
+        for round in 0..3 {
+            let (asks, serves) =
+                in_process_zero_copy(slots, [Arc::clone(&pins), Arc::clone(&pins)]).unwrap();
+            let (asks, go) = (&asks, &Barrier::new(3));
+            let (sent, answered) = thread::scope(|scope| {
+                let serving = scope.spawn(move || {
+                    let mut answered = 0;
+                    while let Some(request) = serves.next(soon()).unwrap() {
+                        let reply = vec![1; 2 * request.bytes().len()];
+                        serves.reply(request, &reply).unwrap();
+                        answered += 1;
+                    }
+                    answered
+                });
+                let copied = scope.spawn(move || {
+                    go.wait();
+                    let mut sent = 0;
+                    while let Ok(ticket) = asks.submit(1, &[1; 16], 32, soon()) {
+                        asks.wait(ticket, &mut [0; 32], soon()).unwrap();
+                        sent += 1;
+                    }
+                    sent
+                });
+                let landing = scope.spawn(move || {
+                    go.wait();
+                    let mut sent = 0;
+                    let pack = |into: &mut [u8]| {
+                        into.fill(1);
+                        Ok(())
+                    };
+                    while let Ok(landing) = asks.submit_landing(2, lengths, pack, soon()) {
+                        let Some((landing, placed)) = landing else {
+                            continue;
+                        };
+                        asks.wait_landed(landing, soon()).unwrap();
+                        drop(placed);
+                        sent += 1;
+                    }
+                    sent
+                });
+                go.wait();
+                thread::sleep(Duration::from_micros(200 * round));
+                asks.stop().unwrap();
+                let sent: usize = copied.join().unwrap() + landing.join().unwrap();
+                (sent, serving.join().unwrap())
+            });
+            assert_eq!(sent, answered, "round {round}");
+        }
     }
 
     #[test]

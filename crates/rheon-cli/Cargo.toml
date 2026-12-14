@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
-rheon = { workspace = true, features = ["backend-cpu"] }
+rheon = { workspace = true, features = ["backend-cpu", "quant-mlx"] }
 rheon-arch-glm5.workspace = true
 rheon-arch-llama.workspace = true
 rheon-arch-qwen4.workspace = true
@@ -25,6 +25,7 @@ tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "sig
 rheon = { workspace = true, features = ["transport-apple-rdma"] }
 
 [dev-dependencies]
+rheon = { workspace = true, features = ["testing"] }
 rheon-arch-glm5 = { workspace = true, features = ["testing"] }
 rheon-arch-qwen4 = { workspace = true, features = ["testing"] }
 rheon-testing.workspace = true

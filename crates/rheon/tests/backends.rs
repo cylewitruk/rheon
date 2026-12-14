@@ -1,5 +1,5 @@
-//! Each adapter loads, and the builder builds it, on each backend there is: checked by the compiler, and run nowhere. An adapter
-//! that asks for an op a backend lacks fails to compile here, naming the op.
+//! Each model loads, and the builder builds it, on each backend there is: checked by the compiler, and run nowhere. A model that
+//! asks for an op a backend lacks fails to compile here, naming the op.
 
 #![cfg(all(
     unix,
@@ -11,60 +11,67 @@
 ))]
 
 use rheon::{
-    Engine, Result,
-    family::Folder,
+    Dense, Engine, Result,
+    builder::store::OnDemand,
+    experts_store::Recent,
+    family::Tensors,
     safetensors::Checkpoint,
     testing::{MadeUp, MadeUpRouted, loads_dense, loads_routed},
     transport::inproc,
 };
 
 /// A folder's tensors.
-type Tensors = Checkpoint<Vec<u8>>;
+type Source = Checkpoint<Vec<u8>>;
 
-/// The builder's steps over the made-up families on a backend: the dense one taking ids and raw text; the one with experts alone,
+/// The builder's steps over the made-up models on a backend: the dense one taking ids and raw text; the one with experts alone,
 /// taking ids and conversations, and as each rank of two over a link in one process. Compiled for the backend, and never run.
 macro_rules! builds_on {
-    ($backend:ty) => {
-        const _: fn($backend, Folder<'_, Tensors>) -> Result<()> = |backend, folder| {
-            loads_dense::<$backend, MadeUp>();
-            let ids = Engine::builder()
-                .with_backend(backend.clone())
-                .with_model::<MadeUp, _>(Folder { ..folder })
+    ($backend:ty, $form:ty) => {
+        const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
+            loads_dense::<$backend, MadeUp, $form>();
+            let ids = Engine::for_model::<MadeUp>()
+                .with_tensors(folder.stored_as::<$form>())
+                .using_backend(backend.clone())
                 .build()?;
             ids.finish(Ok(()))?;
-            let raw = Engine::builder()
-                .with_backend(backend)
-                .with_model::<MadeUp, _>(folder)
+            let raw = Engine::for_model::<MadeUp>()
+                .with_tensors(folder.stored_as::<$form>())
+                .using_backend(backend)
                 .with_tokenizer()
                 .build()?;
             raw.finish(Ok(()))
         };
 
-        const _: fn($backend, Folder<'_, Tensors>) -> Result<()> = |backend, folder| {
-            loads_routed::<$backend, MadeUpRouted>();
-            let ids = Engine::builder()
-                .with_backend(backend.clone())
-                .with_model::<MadeUpRouted, _>(Folder { ..folder })
+        const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
+            loads_routed::<$backend, MadeUpRouted, $form>();
+            let ids = Engine::for_model::<MadeUpRouted>()
+                .with_tensors(folder.stored_as::<$form>())
+                .using_backend(backend.clone())
                 .build()?;
             ids.finish(Ok(()))?;
-            let chat = Engine::builder()
-                .with_backend(backend.clone())
-                .with_model::<MadeUpRouted, _>(Folder { ..folder })
+            let chat = Engine::for_model::<MadeUpRouted>()
+                .with_tensors(folder.stored_as::<$form>())
+                .using_backend(backend.clone())
                 .with_text()
                 .build()?;
             chat.finish(Ok(()))?;
             let (asks, answers) = inproc::link();
-            let routing = Engine::builder()
-                .with_backend(backend.clone())
-                .with_model::<MadeUpRouted, _>(Folder { ..folder })
+            let routing = Engine::for_model::<MadeUpRouted>()
+                .with_tensors(folder.stored_as::<$form>())
+                .using_backend(backend.clone())
                 .with_text()
-                .routing(move |_: &_, _: &_| Ok(asks))
+                .routing_over(asks, |ranks| ranks)
                 .build()?;
             routing.finish(Ok(()))?;
-            Engine::builder()
-                .with_backend(backend)
-                .with_model::<MadeUpRouted, _>(folder)
-                .serving(move |_: &_, _: &_| Ok(answers))
+            Engine::for_model::<MadeUpRouted>()
+                .with_tensors(folder.stored_as::<$form>())
+                .using_backend(backend)
+                .with_experts(|experts| {
+                    experts
+                        .cached_in(OnDemand::keeping(Recent::default()))
+                        .without_guesses()
+                })
+                .serving_over(answers)
                 .serve_experts()
                 .map(drop)
         };
@@ -72,13 +79,13 @@ macro_rules! builds_on {
 }
 
 #[cfg(feature = "backend-cpu")]
-builds_on!(rheon::cpu::Backend);
+builds_on!(rheon::cpu::Backend, Dense);
 #[cfg(feature = "backend-cuda")]
-builds_on!(rheon::cuda::Backend);
+builds_on!(rheon::cuda::Backend, Dense);
 #[cfg(all(feature = "backend-metal", target_os = "macos"))]
-builds_on!(rheon::metal::Backend);
+builds_on!(rheon::metal::Backend, Dense);
 
-/// The made-up family whose layers run from the route on the device, on the backends that route there: the CPU's, and Metal's
+/// The made-up model whose layers run from the route on the device, on the backends that route there: the CPU's, and Metal's
 /// with `quant-mlx`, which its routed experts are behind whatever their format. CUDA's doesn't yet: it lacks `MoeRouted` and
 /// `PackedRoutes`.
 #[cfg(any(
@@ -87,20 +94,20 @@ builds_on!(rheon::metal::Backend);
 ))]
 mod staying {
     use rheon::{
-        Engine, Result,
-        family::Folder,
+        Dense, Engine, Result,
+        family::Tensors,
         testing::{MadeUpStaying, loads_routed},
     };
 
-    use super::Tensors;
+    use super::Source;
 
     macro_rules! stays_on {
-        ($backend:ty) => {
-            const _: fn($backend, Folder<'_, Tensors>) -> Result<()> = |backend, folder| {
-                loads_routed::<$backend, MadeUpStaying>();
-                let ids = Engine::builder()
-                    .with_backend(backend)
-                    .with_model::<MadeUpStaying, _>(folder)
+        ($backend:ty, $form:ty) => {
+            const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
+                loads_routed::<$backend, MadeUpStaying, $form>();
+                let ids = Engine::for_model::<MadeUpStaying>()
+                    .with_tensors(folder.stored_as::<$form>())
+                    .using_backend(backend)
                     .build()?;
                 ids.finish(Ok(()))
             };
@@ -108,20 +115,24 @@ mod staying {
     }
 
     #[cfg(feature = "backend-cpu")]
-    stays_on!(rheon::cpu::Backend);
+    stays_on!(rheon::cpu::Backend, Dense);
     #[cfg(all(feature = "backend-metal", feature = "quant-mlx", target_os = "macos"))]
-    stays_on!(rheon::metal::Backend);
+    stays_on!(rheon::metal::Backend, Dense);
 }
 
-/// DeepSeek-V4.1's adapter on a backend, the same way.
+/// DeepSeek-V4.1's model on a backend, the same way.
 #[cfg(feature = "deepseek4")]
 macro_rules! deepseek4_builds_on {
-    ($backend:ty) => {
-        const _: fn($backend, Folder<'_, Tensors>) -> Result<()> = |backend, folder| {
-            loads_routed::<$backend, rheon::builder::deepseek4::DeepSeek4>();
-            let ids = Engine::builder()
-                .with_backend(backend)
-                .with_model::<rheon::builder::deepseek4::DeepSeek4, _>(folder)
+    ($backend:ty, $form:ty) => {
+        const _: fn($backend, Tensors<'_, Source>) -> Result<()> = |backend, folder| {
+            loads_routed::<
+                $backend,
+                rheon::builder::deepseek4::DeepSeek4,
+                rheon::quant_fp::BlockFloat,
+            >();
+            let ids = Engine::for_model::<rheon::builder::deepseek4::DeepSeek4>()
+                .with_tensors(folder.stored_as::<rheon::quant_fp::BlockFloat>())
+                .using_backend(backend)
                 .build()?;
             ids.finish(Ok(()))
         };
@@ -129,8 +140,8 @@ macro_rules! deepseek4_builds_on {
 }
 
 #[cfg(all(feature = "deepseek4", feature = "backend-cpu"))]
-deepseek4_builds_on!(rheon::cpu::Backend);
+deepseek4_builds_on!(rheon::cpu::Backend, rheon::quant_fp::BlockFloat);
 #[cfg(all(feature = "deepseek4", feature = "backend-cuda"))]
-deepseek4_builds_on!(rheon::cuda::Backend);
+deepseek4_builds_on!(rheon::cuda::Backend, rheon::quant_fp::BlockFloat);
 #[cfg(all(feature = "deepseek4", feature = "backend-metal", target_os = "macos"))]
-deepseek4_builds_on!(rheon::metal::Backend);
+deepseek4_builds_on!(rheon::metal::Backend, rheon::quant_fp::BlockFloat);

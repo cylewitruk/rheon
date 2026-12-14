@@ -7,8 +7,8 @@ use rheon_arch_qwen35::{
     router_values, shared,
 };
 use rheon_core::{
-    Backend, DType, Error, ExpertCatalog, ExpertStore, LayerNames, QuantFormat, Result, TableRows,
-    TensorSource,
+    Backend, DType, Error, Expert as _, ExpertCatalog, ExpertStore, LayerNames, QuantFormat,
+    Result, TableRows, TensorSource,
     ir::{Effect, StateUse},
 };
 use rheon_decoder::{
@@ -16,11 +16,12 @@ use rheon_decoder::{
     NGramsParams, NGramsWeights, NoTokens, Part, Routed, Scaled, StreamJoin, StreamJoinParams,
     StreamJoinWeights, Table, TableParams, TableWeights, Tables, Uses, Work,
 };
-use rheon_experts::{Part as StackedPart, Stacks};
+use rheon_experts::{Home, Part as StackedPart, Stacks};
 use rheon_layers::{
     attn::{AttendPicked, ExpandBlocks, PickBest, PoolKeys, RectifiedScores, Rotate, Softmax},
     base::{
         Add, BiasedLinear, CopyRows, Elementwise, Embedding, Linear, Loader, Product, RmsNormOnce,
+        load::row_type,
     },
     embed::{NGramHash, NGramIds, StreamGate},
     ffn::{FeedForward, SwigluArithmetic, SwigluParams, SwigluWeights},
@@ -119,6 +120,12 @@ pub type Qwen4Plain<B, Q> = Decoder<Qwen4Dense<Q>, B>;
 
 /// Where the checkpoint keeps its layers that guess.
 const GUESSES: &str = "mtp.";
+
+/// Whether the tensor `name` is of the layer that guesses and runs, the first, or of what is beside it, as a checkpoint names them.
+pub fn of_guess(name: &str) -> bool {
+    let rest = name.strip_prefix(GUESSES);
+    rest.is_some_and(|rest| rest.starts_with("layers.0.") || !rest.starts_with("layers."))
+}
 
 /// Each layer: n-grams with a state of their own if the settings say, what reads the past with its state, then what follows it.
 fn layout(config: &Config, follows: &Work<Uses, (), StateUse>) -> Result<Layout> {
@@ -226,7 +233,7 @@ impl<Q: QuantFormat> Model for Qwen4Dense<Q> {
 struct Reader<'a, B: Backend, Q, T> {
     loader: Loader<'a, B, Q, T>,
     config: &'a Config,
-    prefix: &'static str,
+    home: Home,
     table: Arc<B::Buffer>,
 }
 
@@ -441,7 +448,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
             .as_ref()
             .ok_or_else(|| Error::InvalidConfig("no n-grams".into()))?;
         let (hash, rows) = hash::hash(n, c.vocab, at)?;
-        let name = format!("{}layers.{layer}.ple", self.prefix);
+        let name = format!("{}layers.{layer}.ple", self.home.prefix);
         self.check_hash(&format!("{name}.ple_embedding"), &hash)?;
         let width = n.embed / hash.ids();
         let params = NGramsParams {
@@ -459,7 +466,7 @@ impl<B: Linear<Q>, Q: QuantFormat, T: TensorSource> Reader<'_, B, Q, T> {
         // In shards, or whole.
         let shards: Vec<String> = (0..=u16::MAX)
             .map(|i| format!("{table}.shard_{i}"))
-            .take_while(|shard| self.loader.format.matrix(self.loader.source, shard).is_ok())
+            .take_while(|shard| Q::held(self.loader.source, shard).is_some())
             .collect();
         // Gathered by the host, not joined.
         let from_host = open
@@ -539,7 +546,7 @@ where
     U: rheon_decoder::TokenPart<B, Q, ModelState>,
 {
     let c = reader.config;
-    let (prefix, layers) = (reader.prefix, c.layers.len());
+    let (prefix, layers) = (reader.home.prefix, c.layers.len());
     let ngrams = c.ngrams.as_ref().map_or(&[][..], |n| &n.layers[..]);
     let mut parts = Vec::with_capacity(2 * layers + ngrams.len());
     let (mut states, mut later) = (Vec::with_capacity(layers + ngrams.len()), Vec::new());
@@ -587,8 +594,7 @@ where
     let head = if c.tied {
         Arc::clone(&embedding)
     } else {
-        let (_, head) = names(loader.source)?;
-        Arc::new(loader.matrix(head, c.vocab, c.hidden)?)
+        Arc::new(loader.matrix(reader.home.head, c.vocab, c.hidden)?)
     };
     Ok(Loaded {
         states,
@@ -644,13 +650,32 @@ fn written(at: usize) -> Result<StateUse> {
     })
 }
 
-/// The type a checkpoint's activations are in, if its settings don't say: its embedding's.
-pub fn stored(source: &impl TensorSource) -> Result<DType> {
-    let (prefix, _) = names(source)?;
-    Ok(source
-        .require(&format!("{prefix}embed_tokens.weight"))?
-        .desc()
-        .dtype)
+/// The type a checkpoint's activations are in, if its settings, `config`, don't say: the one that `format` reads its embedding in.
+pub fn stored<Q: QuantFormat>(
+    config: &Config,
+    format: &Q,
+    source: &impl TensorSource,
+) -> Result<DType> {
+    let Home { prefix, .. } = names::<Q>(source)?;
+    row_type(
+        format,
+        source,
+        &format!("{prefix}embed_tokens"),
+        config.hidden,
+    )
+}
+
+/// `config`, with activations as [`stored`] where it doesn't say.
+pub fn typed<Q: QuantFormat>(
+    config: &Config,
+    format: &Q,
+    source: &impl TensorSource,
+) -> Result<Config> {
+    let dtype = match config.dtype {
+        Some(dtype) => dtype,
+        None => stored(config, format, source)?,
+    };
+    Ok(config.typed(dtype))
 }
 
 /// Experts as the authors store them: each layer's `mlp.experts.gate_up_proj` holds every expert's gate and up, the gate's rows
@@ -674,44 +699,55 @@ pub fn stacks() -> Stacks {
     )
 }
 
-/// Settings of a routed expert.
-const fn expert(dtype: DType, hidden: usize, inner: usize) -> SwigluParams {
-    SwigluParams {
-        dtype,
-        hidden,
+/// Settings of a routed expert of `config`.
+fn expert(config: &Config) -> Result<SwigluParams> {
+    let FeedKind::Experts { inner, .. } = config.feed else {
+        return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
+    };
+    Ok(SwigluParams {
+        dtype: config.streams.dtype,
+        hidden: config.hidden,
         intermediate: inner,
         clamp: None,
         stacked: true,
         arithmetic: SwigluArithmetic::DEFAULT,
-    }
+    })
 }
 
-/// The routed experts of a checkpoint, as the authors name them. Reads only their descriptors.
+/// The routed experts of a checkpoint, as the authors name them, with gaps for those it lacks. Reads only their descriptors.
 pub fn catalog<Q: QuantFormat>(
     config: &Config,
     format: &Q,
     source: &impl TensorSource,
 ) -> Result<ExpertCatalog<Experts<Q>>> {
-    let c = config.typed(stored(source)?);
-    let FeedKind::Experts { inner, .. } = c.feed else {
-        return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
-    };
-    let params = expert(c.streams.dtype, c.hidden, inner);
+    let c = typed(config, format, source)?;
+    let Home { prefix, .. } = names::<Q>(source)?;
+    catalog_in(&c, format, source, prefix)
+}
+
+/// The same, of settings that say the activations' type, named after `prefix`: of a source of experts alone.
+pub fn catalog_in<Q: QuantFormat>(
+    config: &Config,
+    format: &Q,
+    source: &impl TensorSource,
+    prefix: &str,
+) -> Result<ExpertCatalog<Experts<Q>>> {
+    let params = expert(config)?;
     let mut catalog = ExpertCatalog::default();
-    for layer in expert_names(config, source)? {
-        catalog.add(format, source, layer.layer, params, &layer.experts)?;
+    for layer in expert_names(config, prefix)? {
+        catalog.add_held(format, source, params, &layer)?;
     }
     Ok(catalog)
 }
 
-/// The matrices of each layer's routed experts, as the authors name them: the layer that guesses' too, a layer of their own after the
-/// layers', if the settings ask for it. `source` says the names' prefix.
-pub fn expert_names(config: &Config, source: &impl TensorSource) -> Result<Vec<LayerNames>> {
+/// The matrices of each layer's routed experts, as the authors name them, after `prefix`: the layer that guesses' too, a layer of their
+/// own after the layers', if the settings ask for it.
+pub fn expert_names(config: &Config, prefix: &str) -> Result<Vec<LayerNames>> {
     let FeedKind::Experts { experts, .. } = config.feed else {
         return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
     };
-    let (prefix, _) = names(source)?;
-    let mut layers = expert_names_of(prefix, config.layers.len(), experts)?;
+    let params = expert(config)?;
+    let mut layers = expert_names_of(prefix, config.layers.len(), experts, &params)?;
     if config.guessing {
         let at = u16::try_from(config.layers.len())
             .map_err(|_| Error::InvalidConfig("too many layers".into()))?;
@@ -725,6 +761,7 @@ pub fn expert_names(config: &Config, source: &impl TensorSource) -> Result<Vec<L
         layers.push(LayerNames {
             layer: at,
             experts,
+            shapes: Swiglu::shapes(&params),
             optional: false,
         });
     }
@@ -738,11 +775,11 @@ pub fn routers<Q: QuantFormat>(
     format: &Q,
     source: &impl TensorSource,
 ) -> Result<(DType, BTreeMap<u16, Vec<f32>>)> {
-    let c = config.typed(stored(source)?);
+    let c = typed(config, format, source)?;
     let FeedKind::Experts { experts, .. } = c.feed else {
         return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
     };
-    let (prefix, _) = names(source)?;
+    let Home { prefix, .. } = names::<Q>(source)?;
     let dtype = c.streams.dtype;
     let layers = (0..c.layers.len()).map(|layer| {
         let at =
@@ -769,7 +806,7 @@ fn reader<'a, B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
     config: &'a Config,
 ) -> Result<Reader<'a, B, Q, T>> {
     config.validate()?;
-    let (prefix, _) = names(source)?;
+    let home = names::<Q>(source)?;
     let loader = Loader {
         backend,
         format,
@@ -779,7 +816,7 @@ fn reader<'a, B: Linear<Q>, Q: QuantFormat, T: TensorSource>(
     Ok(Reader {
         loader,
         config,
-        prefix,
+        home,
         table,
     })
 }
@@ -850,7 +887,7 @@ where
     D: RunsRouted<B, Experts<Q>, R>,
     H: TableRows,
 {
-    let mut c = config.typed(stored(source)?);
+    let mut c = typed(config, format, source)?;
     config::set_tables_from_host(&mut c, open.is_some());
     let FeedKind::Experts {
         experts,
@@ -876,7 +913,7 @@ where
     };
     let model = body::<Qwen4Moe<Q, H>, B, Q, _, _, _>(&r, tokens, follows)?;
     let mut routers = BTreeMap::new();
-    for (at, mlp) in feeds(&c, r.prefix).into_iter().enumerate() {
+    for (at, mlp) in feeds(&c, r.home.prefix).into_iter().enumerate() {
         let at = u16::try_from(at).map_err(|_| Error::InvalidConfig("too many layers".into()))?;
         let gate = format!("{mlp}.gate");
         routers.insert(at, router(&r.loader, dtype, [experts, c.hidden], &gate)?);
@@ -909,7 +946,7 @@ where
     B: Qwen4Ops<Q>,
     Q: QuantFormat,
 {
-    let c = config.typed(stored(source)?);
+    let c = typed(config, format, source)?;
     let FeedKind::Dense { inner } = c.feed else {
         return Err(Error::InvalidConfig("a Qwen4 with experts".into()));
     };

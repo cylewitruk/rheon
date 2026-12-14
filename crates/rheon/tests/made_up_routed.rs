@@ -14,22 +14,23 @@ use std::{
 };
 
 use rheon::{
-    Backend as _, Engine, ExpertKey, Result,
-    builder::{Ready, Served},
+    Backend as _, Dense, Engine, ExpertKey, Result,
+    builder::{Ready, Served, sections::RoutedSettings},
     chat::{
         Choosing, Content, Conversation, Finish, Format as _, Message, Request,
         testing::{self as made, Scripted},
     },
     cpu::Backend,
     experts_ssd::contiguous::{self, Writing},
-    experts_store::{Resident, SourceReader, Stacks},
-    family::{Family as _, Folder},
+    experts_store::{Resident, SourceReader, Ways},
+    family::Tensors,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine, checkpoint_ends},
     sched_single::{self, Settings as EngineSettings},
+    settings::{Layers, Settings},
     testing::{
-        self, Config, Lands, MadeUpRouted, MadeUpStaying, ROUTED, RoutedSettings, Routing, Seen,
-        Stays, Watched, picks,
+        self, Config, Lands, MadeUpRelease, MadeUpRouted, MadeUpStaying, ROUTED, ROUTED_PRESET,
+        Routing, Seen, Stays, Watched, picks,
     },
     transport::inproc,
 };
@@ -44,20 +45,20 @@ const NEW: usize = 12;
 const RECORD: usize = 3 * 24 * 16 * 4;
 
 /// The preset with each of `changes`.
-fn settings(changes: &[&str]) -> RoutedSettings {
-    let mut layers = MadeUpRouted::layers();
+fn settings(changes: &[&str]) -> Settings {
+    let mut layers = Layers::new().toml(ROUTED_PRESET);
     for change in changes {
         layers = layers.change(change).unwrap();
     }
-    MadeUpRouted::settings(layers).unwrap().settings
+    layers.settings().unwrap()
 }
 
 /// The model in `dir` through the builder alone, with `settings`.
-fn alone(dir: &Path, settings: RoutedSettings) -> Vec<u8> {
+fn alone(dir: &Path, settings: Settings) -> Vec<u8> {
     let tensors = Checkpoint::read(dir).unwrap();
-    let mut ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUpRouted, _>(Folder::new(dir, &tensors))
+    let mut ready = Engine::for_model::<MadeUpRouted>()
+        .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
         .with_settings(settings)
         .build()
         .unwrap();
@@ -71,7 +72,7 @@ fn by_hand<W: Routing<Backend>>(dir: &Path) -> Vec<u8> {
     let tensors = Checkpoint::read(dir).unwrap();
     let config = Config::routed();
     let backend = Arc::new(Backend::new());
-    let catalog = Arc::new(testing::catalog(&config, &tensors).unwrap());
+    let catalog = Arc::new(testing::catalog(&config, &Dense, &tensors).unwrap());
     let keys = (0..config.layers).flat_map(|layer| {
         (0..config.experts).map(move |expert| ExpertKey {
             layer: u16::try_from(layer).unwrap(),
@@ -82,7 +83,8 @@ fn by_hand<W: Routing<Backend>>(dir: &Path) -> Vec<u8> {
     let store = Resident::load(&*backend, &reader, keys).unwrap();
     let parts = (catalog, store);
     let model =
-        testing::load_routed::<W, _, _>(Arc::clone(&backend), config, &tensors, parts).unwrap();
+        testing::load_routed::<W, _, _, _>(Arc::clone(&backend), config, &Dense, &tensors, parts)
+            .unwrap();
     let (config, state) = (model.config().clone(), model.state().unwrap());
     let queue = backend.new_queue().unwrap();
     let settings = EngineSettings {
@@ -117,9 +119,9 @@ fn a_model_with_experts_through_the_builder_is_the_model_made_by_hand() {
 /// `changes`; and how often a step that decodes lands.
 fn staying(dir: &Path, changes: &[&str]) -> (Vec<u8>, usize) {
     let tensors = Checkpoint::read(dir).unwrap();
-    let mut ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUpStaying, _>(Folder::new(dir, &tensors))
+    let mut ready = Engine::for_model::<MadeUpStaying>()
+        .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
         .with_settings(settings(changes))
         .build()
         .unwrap();
@@ -154,9 +156,9 @@ fn layers_whose_experts_stay_run_without_landing() {
 /// The model in `made` built alone with `settings`.
 macro_rules! built {
     ($made:expr, $tensors:ident, $settings:expr) => {
-        Engine::builder()
-            .with_backend(Backend::new())
-            .with_model::<MadeUpRouted, _>(Folder::new(&$made.0, &$tensors))
+        Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(&$made.0, &$tensors).stored_as::<Dense>())
+            .using_backend(Backend::new())
             .with_settings($settings)
             .build()
     };
@@ -183,13 +185,13 @@ fn the_store_is_as_its_settings_say() {
     // Sources named are read in place of the folder: a copy that holds layer 1's experts alone doesn't hold what the rank runs.
     let copies = Made::new("copies");
     let copy = copies.0.join("layer-1");
-    let catalog = Arc::new(testing::catalog(&Config::routed(), &tensors).unwrap());
+    let catalog = Arc::new(testing::catalog(&Config::routed(), &Dense, &tensors).unwrap());
     let layer_1 = (0..6).map(|expert| ExpertKey { layer: 1, expert });
     let writing = Writing {
         experts: Some(layer_1.collect()),
         ..Writing::default()
     };
-    contiguous::write(&catalog, &made.0, &Stacks::default(), &copy, &writing).unwrap();
+    contiguous::write(&catalog, &made.0, &Ways::default(), &copy, &writing).unwrap();
     let only = format!("store.sources=[{copy:?}]");
     let refused = built!(made, tensors, settings(&[&only])).map(drop);
     let refused = refused.unwrap_err().to_string();
@@ -244,11 +246,107 @@ fn experts_are_guessed_only_where_they_dont_stay() {
     ready.finish(Ok(())).unwrap();
 }
 
+#[test]
+fn without_settings_for_a_part_it_has_its_defaults_but_a_store_needs_its_room() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    // None at all, or none of the room: refused before anything is read, the folder's config included.
+    let nowhere = Tensors::new(Path::new("nowhere"), &tensors);
+    let builder = || Engine::for_model::<MadeUpRouted>().with_tensors(nowhere.stored_as::<Dense>());
+    let none = builder().using_backend(Backend::new()).build().map(drop);
+    let chunk = Layers::new().change("engine.chunk=3").unwrap();
+    let roomless = (builder().with_settings(chunk.settings().unwrap()))
+        .using_backend(Backend::new())
+        .build()
+        .map(drop);
+    for refused in [none, roomless] {
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains("store") && refused.contains("`gib`"),
+            "{refused}"
+        );
+    }
+    // The room alone: everything else has its default, and the steps may come in another order.
+    let room = Layers::new().toml("[store]\ngib = 1\nslots = 12");
+    let mut ready = Engine::for_model::<MadeUpRouted>()
+        .with_settings(room.settings().unwrap())
+        .with_text()
+        .using_backend(Backend::new())
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .build()
+        .unwrap();
+    assert_eq!(ready.room(), [12, RECORD]);
+    assert_eq!(ready.guessed(), None);
+    assert_eq!(
+        picks(ready.engine(), &PROMPT, NEW),
+        alone(&made.0, settings(&[]))
+    );
+    ready.finish(Ok(())).unwrap();
+}
+
+#[test]
+fn what_a_build_reads_is_told_and_a_setting_that_is_gone_is_refused() {
+    let mut given = settings(&["store.typo=1", "model.clamp=0.5", "migrate.weights=true"]);
+    let read = RoutedSettings::<Backend, MadeUpRouted>::read(&mut given).unwrap();
+    assert_eq!(read.options.clamp, Some(0.5));
+    assert_eq!(read.backend.keep_freed_mib, 0);
+    assert_eq!(given.unread(), ["migrate", "store.typo"]);
+    // Every section, with the defaults of what wasn't given; the store's and the backend's parts of one together.
+    let told = given.as_read();
+    assert_eq!(told["store"]["slots"], 12);
+    assert_eq!(told["store"]["keep_freed_mib"], 0);
+    assert_eq!(told["load"], json!({"preload": false, "stay": false}));
+    for section in ["engine", "guesses", "host", "link", "model", "placement"] {
+        assert!(told[section].is_object(), "{section}: {told}");
+    }
+    let mut gone = settings(&["migrate.palette=true"]);
+    let gone = RoutedSettings::<Backend, MadeUpRouted>::read(&mut gone).map(drop);
+    let gone = gone.unwrap_err().to_string();
+    assert!(gone.contains("migrate.encoding"), "{gone}");
+}
+
+#[test]
+fn a_release_is_its_model_and_refuses_other_sizes() {
+    let made = MadeUpRouted::folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let mut ready = Engine::for_model::<MadeUpRelease>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_settings(settings(&[]))
+        .with_text()
+        .build()
+        .unwrap();
+    let want = alone(&made.0, settings(&[]));
+    assert_eq!(picks(ready.engine(), &PROMPT, NEW), want);
+    ready.finish(Ok(())).unwrap();
+    // Two sizes differ: the first is named. The model itself opens it.
+    let other = Config {
+        experts: 5,
+        top: 3,
+        ..Config::routed()
+    };
+    let other = testing::folder_of(&other, ROUTED, |_| false);
+    let tensors = Checkpoint::read(&other.0).unwrap();
+    let refused = Engine::for_model::<MadeUpRelease>()
+        .with_tensors(Tensors::new(&other.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_settings(settings(&[]))
+        .build()
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("not Made-Up-6x2: its experts is 6, and this config's 5"),
+        "{refused}"
+    );
+    alone(&other.0, settings(&[]));
+}
+
 /// Runs the rank that routes over `lead`'s folder with `lead_settings` and a rank that serves over `helper`'s with
 /// `helper_settings`, in one process: the routing rank's picks, and what the serving rank did, or why each failed.
 fn two_ranks(
-    (lead, lead_settings): (&Path, RoutedSettings),
-    (helper, helper_settings): (&Path, RoutedSettings),
+    (lead, lead_settings): (&Path, Settings),
+    (helper, helper_settings): (&Path, Settings),
 ) -> (Result<Vec<u8>>, Result<Served>) {
     let (requester, server) = inproc::link();
     let (lead_tensors, helper_tensors) = (
@@ -257,18 +355,18 @@ fn two_ranks(
     );
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::builder()
-                .with_backend(Backend::new())
-                .with_model::<MadeUpRouted, _>(Folder::new(helper, &helper_tensors))
+            Engine::for_model::<MadeUpRouted>()
+                .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<Dense>())
+                .using_backend(Backend::new())
                 .with_settings(helper_settings)
-                .serving(move |_: &_, _: &_| Ok(server))
+                .serving_over(server)
                 .serve_experts()
         });
-        let routing = Engine::builder()
-            .with_backend(Backend::new())
-            .with_model::<MadeUpRouted, _>(Folder::new(lead, &lead_tensors))
+        let routing = Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Dense>())
+            .using_backend(Backend::new())
             .with_settings(lead_settings)
-            .routing(move |_: &_, _: &_| Ok(requester))
+            .routing_over(requester, |ranks| ranks)
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
@@ -309,12 +407,16 @@ fn a_routing_rank_holding_part_of_its_experts_takes_the_rest_from_the_other() {
     let (got, served) = two_ranks((&part.0, keeping()), (&made.0, keeping()));
     assert_eq!(got.unwrap(), want);
     assert!(served.unwrap().answered > 0);
-    // The serving rank's folder must describe every expert: without one, it fails naming it, and so the routing rank fails.
+    // The other way round, the serving rank runs only what it holds.
     let (got, served) = two_ranks((&made.0, settings(&[])), (&part.0, settings(&[])));
-    let served = served.unwrap_err().to_string();
-    assert!(served.contains("layers.0.experts.0.gate"), "{served}");
+    assert_eq!(got.unwrap(), want);
+    assert!(served.unwrap().answered > 0);
+    // What neither holds is named, and the routing rank lets the other go.
+    let (got, served) = two_ranks((&part.0, settings(&[])), (&part.0, settings(&[])));
     let got = got.unwrap_err().to_string();
-    assert!(got.contains("the peer has stopped"), "{got}");
+    assert!(got.contains("layers.0.experts.0.gate"), "{got}");
+    let served = served.unwrap_err().to_string();
+    assert!(served.contains("stopped first"), "{served}");
 }
 
 #[test]
@@ -377,7 +479,7 @@ fn two_ranks_guessing_ahead_are_one() {
 /// given, that fails: it has linked first, tells the other rank to stop, then closes the link. Why it failed.
 fn fails_after_linking(
     helper: &Path,
-    lead: &Folder<'_, Checkpoint<Vec<u8>>>,
+    lead: &Tensors<'_, Checkpoint<Vec<u8>>>,
     text: Option<&Path>,
 ) -> String {
     let (asks, answers) = inproc::link();
@@ -385,23 +487,25 @@ fn fails_after_linking(
     let tensors = Checkpoint::read(helper).unwrap();
     let (got, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::builder()
-                .with_backend(Backend::new())
-                .with_model::<MadeUpRouted, _>(Folder::new(helper, &tensors))
-                .serving(move |_: &_, _: &_| Ok(answers))
+            Engine::for_model::<MadeUpRouted>()
+                .with_tensors(Tensors::new(helper, &tensors).stored_as::<Dense>())
+                .using_backend(Backend::new())
+                .with_settings(settings(&[]))
+                .serving_over(answers)
                 .serve_experts()
         });
-        let watched = Arc::clone(&seen);
-        let connect = move |_: &_, _: &_| {
-            watched.made.store(true, Ordering::Relaxed);
-            Ok(Watched(asks, watched))
-        };
-        let builder = Engine::builder()
-            .with_backend(Backend::new())
-            .with_model::<MadeUpRouted, _>(Folder { ..*lead });
+        let link = Watched(asks, Arc::clone(&seen));
+        let builder = Engine::for_model::<MadeUpRouted>()
+            .with_tensors(lead.stored_as::<Dense>())
+            .using_backend(Backend::new())
+            .with_settings(settings(&[]));
         let routing = match text {
-            Some(text) => (builder.with_text_from(text).routing(connect).build()).map(drop),
-            None => builder.routing(connect).build().map(drop),
+            Some(text) => (builder
+                .with_text_from(text)
+                .routing_over(link, |ranks| ranks)
+                .build())
+            .map(drop),
+            None => builder.routing_over(link, |ranks| ranks).build().map(drop),
         };
         (routing, serving.join().unwrap())
     });
@@ -419,12 +523,9 @@ fn a_routing_rank_that_fails_once_linked_lets_the_other_go() {
     // Its folder can't be read.
     let broken = MadeUpRouted::folder();
     fs::write(broken.0.join("config.json"), "{ not json").unwrap();
-    fails_after_linking(&made.0, &Folder::new(&broken.0, &tensors), None);
+    fails_after_linking(&made.0, &Tensors::new(&broken.0, &tensors), None);
     // It is given a folder of experts, which the family doesn't read.
-    let own = Folder {
-        experts: Some((made.0.as_path(), &tensors)),
-        ..Folder::new(&made.0, &tensors)
-    };
+    let own = Tensors::new(&made.0, &tensors).experts_from(&made.0, &tensors);
     let got = fails_after_linking(&made.0, &own, None);
     assert!(
         got.contains("made-up-routed reads no folder of experts"),
@@ -435,7 +536,7 @@ fn a_routing_rank_that_fails_once_linked_lets_the_other_go() {
     made::write_tokens(&text.0);
     let other = json!({"eos_token_id": [7]}).to_string();
     fs::write(text.0.join("generation_config.json"), other).unwrap();
-    let got = fails_after_linking(&made.0, &Folder::new(&made.0, &tensors), Some(&text.0));
+    let got = fails_after_linking(&made.0, &Tensors::new(&made.0, &tensors), Some(&text.0));
     assert!(got.contains("the engine ends at"), "{got}");
 }
 
@@ -468,9 +569,10 @@ fn greedy(engine: &mut impl TokenEngine, prompt: &[u32]) -> Vec<u32> {
 fn a_conversation_goes_in_and_its_reply_comes_out() {
     let made = MadeUpRouted::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
+    let mut ready = Engine::for_model::<MadeUpRouted>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_settings(settings(&[]))
         .with_text()
         .build()
         .unwrap();
@@ -493,9 +595,10 @@ fn a_conversation_goes_in_and_its_reply_comes_out() {
     let every: Vec<u32> = (0..=made::END).collect();
     let ends = json!({"eos_token_id": every}).to_string();
     fs::write(made.0.join("generation_config.json"), ends).unwrap();
-    let mut ending = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
+    let mut ending = Engine::for_model::<MadeUpRouted>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_settings(settings(&[]))
         .with_text()
         .build()
         .unwrap();
@@ -509,9 +612,10 @@ fn a_conversation_goes_in_and_its_reply_comes_out() {
 fn a_reply_comes_apart_as_the_familys_format_reads_it() {
     let made = MadeUpRouted::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
+    let ready = Engine::for_model::<MadeUpRouted>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_settings(settings(&[]))
         .with_text()
         .build()
         .unwrap();
@@ -530,9 +634,10 @@ fn text_files_are_the_folders_or_another_and_must_end_as_the_engine_does() {
     let made = MadeUpRouted::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
     let from = |text: &Path| {
-        Engine::builder()
-            .with_backend(Backend::new())
-            .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
+        Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+            .using_backend(Backend::new())
+            .with_settings(settings(&[]))
             .with_text_from(text)
             .build()
     };
@@ -574,9 +679,10 @@ fn text_files_are_the_folders_or_another_and_must_end_as_the_engine_does() {
 fn ranks_take_text_on_the_rank_that_routes() {
     let made = MadeUpRouted::folder();
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut alone = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
+    let mut alone = Engine::for_model::<MadeUpRouted>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+        .using_backend(Backend::new())
+        .with_settings(settings(&[]))
         .with_text()
         .build()
         .unwrap();
@@ -584,17 +690,19 @@ fn ranks_take_text_on_the_rank_that_routes() {
     let (asks, answers) = inproc::link();
     let (reply, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::builder()
-                .with_backend(Backend::new())
-                .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
-                .serving(move |_: &_, _: &_| Ok(answers))
+            Engine::for_model::<MadeUpRouted>()
+                .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+                .using_backend(Backend::new())
+                .with_settings(settings(&[]))
+                .serving_over(answers)
                 .serve_experts()
         });
-        let mut ready = Engine::builder()
-            .with_backend(Backend::new())
-            .with_model::<MadeUpRouted, _>(Folder::new(&made.0, &tensors))
+        let mut ready = Engine::for_model::<MadeUpRouted>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+            .using_backend(Backend::new())
+            .with_settings(settings(&[]))
             .with_text()
-            .routing(move |_: &_, _: &_| Ok(asks))
+            .routing_over(asks, |ranks| ranks)
             .build()
             .unwrap();
         let report = ready.run(&request("Say hello."), |_| {}).unwrap();

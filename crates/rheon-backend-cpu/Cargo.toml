@@ -16,6 +16,7 @@ rheon-core.workspace = true
 rheon-layers.workspace = true
 rheon-quant-fp = { workspace = true, optional = true }
 rheon-quant-mlx = { workspace = true, optional = true }
+rheon-queue.workspace = true
 rheon-sample.workspace = true
 
 [dev-dependencies]
@@ -23,6 +24,7 @@ half.workspace = true
 rheon-experts.workspace = true
 rheon-mixers.workspace = true
 rheon-testing.workspace = true
+rheon-transport.workspace = true
 serde_json.workspace = true
 rheon-weights-safetensors.workspace = true
 

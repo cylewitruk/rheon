@@ -1,306 +1,248 @@
-//! DeepSeek-V4.1 as a family of the builder: its text model, its experts read from the checkpoint's files past the system's cache as
-//! routes pick them, its n-gram tables' rows read from disk, under the arithmetic its reference is replayed from. The tuning is built in
-//! ([`TUNING`]); each host adds its own paths and room.
+//! DeepSeek-V4.1 for the builder: its text model, its matrices in any format, its experts read from the checkpoint's files past the system's cache as
+//! routes pick them, its n-gram tables' rows read from disk, under the arithmetic its reference is replayed from. The tuning for one
+//! host is [`TUNING`]; each host adds its own paths and room.
 
-use std::{collections::BTreeMap, fs, path::Path, slice, sync::Arc};
+use std::{collections::BTreeMap, slice, sync::Arc};
 
 use rheon_arch_deepseek4::{Config, DeepSeekOps, token_map};
 use rheon_core::{
-    DType, Described, Error, ExpertCatalog, ExpertKey, LayerNames, Layered, Profile, ReadBack,
-    Result, TensorSource,
+    DType, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, FromFiles, LayerNames,
+    Profile, ReadBack, Result, TensorSource,
 };
-use rheon_experts::Stacks;
+use rheon_experts::Home;
 use rheon_experts_ssd::DiskRows;
 use rheon_layers::moe::{Best, MoeBlock, OnHost, RouteSteps, SqrtSoftplus, Swiglu};
 use rheon_predict::Gate;
-use rheon_quant_fp::{BlockFloat, ScaledRows};
+use rheon_quant_fp::ScaledRows;
 use rheon_tokens::Tokens;
-use rheon_transport::Requests;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    family::{ExpertParts, Family, Folder, LoadRouted, Loaded, Routed, Tables, tagged_as},
-    parts::{self, failed},
-    sections::{
-        EngineSettings, GuessSettings, HostSettings, LinkSettings, LoadSettings, PlacementSettings,
-        StoreSettings, TableSettings,
+    family::{
+        self, ExpertParts, Family, LoadRouted, Loaded, Opened, OptionsOf, Reads, Routed, Tables,
+        tagged_as,
     },
+    parts::failed,
+    sections::TableSettings,
 };
 
-/// The tuning, in TOML.
+/// The tuning, in TOML: the first of the settings' layers.
 pub const TUNING: &str = include_str!("../../ready/deepseek4.toml");
 
-/// The model's routed experts, in the checkpoint's format.
-pub type Experts = rheon_arch_deepseek4::Experts<BlockFloat>;
+/// The model's routed experts, in format `Q`.
+pub type Experts<Q> = rheon_arch_deepseek4::Experts<Q>;
 /// An n-gram table: its values and its scales, each read from disk.
 pub type Rows = ScaledRows<DiskRows, DiskRows>;
-/// The model on backend `B` over store `S`, routed on the host.
-pub type Model<B, S> = rheon_arch_deepseek4::DeepSeek<B, BlockFloat, S, OnHost, Rows>;
+/// The model on backend `B`, its matrices in format `Q`, over store `S`, routed on the host.
+pub type Model<B, Q, S> = rheon_arch_deepseek4::DeepSeek<B, Q, S, OnHost, Rows>;
+
+/// DeepSeek-V4.1's family: its options are how its n-gram tables are read.
+pub struct DeepSeek4Family;
+
+impl Family for DeepSeek4Family {
+    const NAME: &'static str = "deepseek4";
+    type Config = Config;
+    type Options = TableSettings;
+
+    fn experts(config: &Config, _: &TableSettings, _: Home) -> Result<Vec<LayerNames>> {
+        rheon_arch_deepseek4::expert_names(config)
+    }
+
+    /// Its text model's alone: not the vision tower's, nor the layers' that guess a block of tokens. Its n-gram tables are small floats
+    /// with scales, whatever its matrices are stored in.
+    fn reads(config: &Config, _: &TableSettings) -> impl Fn(&str) -> Reads {
+        let (names, layers) = (Self::names(), config.layers.len());
+        move |name| {
+            if !names.of_text(name, 0..layers, &["embed", "norm", "head"]) {
+                Reads::Nothing
+            } else if name.contains(".engram.embed.") {
+                Reads::Table
+            } else if name.contains(".ffn.experts.") {
+                Reads::Expert
+            } else {
+                Reads::Matrix
+            }
+        }
+    }
+}
 
 /// DeepSeek-V4.1's text model.
 pub struct DeepSeek4;
 
-/// The settings, a section for each part.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Settings {
-    /// The engine.
-    pub engine: EngineSettings,
-    /// The store of experts.
-    pub store: StoreSettings,
-    /// What is loaded before a host starts.
-    pub load: LoadSettings,
-    /// Guessed experts.
-    pub guesses: GuessSettings,
-    /// The n-gram tables.
-    pub tables: TableSettings,
-    /// The link between the hosts.
-    pub link: LinkSettings,
-    /// Who runs which expert.
-    pub placement: PlacementSettings,
-    /// The host.
-    pub host: HostSettings,
-}
-
-impl Family for DeepSeek4 {
-    const NAME: &'static str = "deepseek4";
-    type Settings = Settings;
-    const PRESET: &'static str = TUNING;
-    type Config = Config;
+impl family::Model for DeepSeek4 {
+    type Family = DeepSeek4Family;
     type Kind = Routed;
 
     fn tagged(document: &Value) -> bool {
         tagged_as(document, &["deepseek_v41"], &["deepseek_v41_text"])
     }
-
-    fn engine(settings: &Settings) -> &EngineSettings {
-        &settings.engine
-    }
-
-    fn host(settings: &Settings) -> &HostSettings {
-        &settings.host
-    }
 }
 
 /// A folder of DeepSeek-V4.1, read once.
-pub struct Prepared<'a, T> {
-    folder: Folder<'a, T>,
+pub struct Prepared<'a, T, Q> {
+    folder: Opened<'a, T, Q>,
     /// Its config, as `config.json` has it, under [`Profile::Replay`].
     config: Config,
-    /// How its matrices are stored, as `quantization_config` says.
-    format: BlockFloat,
     /// Each token id's compressed id, and how many there are, of the folder's `tokenizer.json`.
     map: (Vec<u32>, u32),
     /// What both ranks must share, but the config.
     shared: Value,
-    /// `config.json` as it is.
-    whole: Value,
     tables: TableSettings,
 }
 
-/// The model in `folder`, as `settings` say: its config, pinned to the arithmetic its reference is replayed from; its format; its
-/// token map, which its n-grams hash, read whether or not the engine takes text.
-fn prepared<'a, T>(folder: &Folder<'a, T>, settings: &Settings) -> Result<Prepared<'a, T>> {
-    if !settings.tables.on_disk {
+/// The model in `folder`, whose `config.json` is `config`, as read and as it is, its tables read as `tables` say: its config, pinned
+/// to the arithmetic its reference is replayed from; its token map, which its n-grams hash, read whether or not the engine takes text.
+/// Ranks share the config's `quantization_config`, which says how products round their inputs.
+fn prepared<'a, T, Q>(
+    folder: Opened<'a, T, Q>,
+    (read, whole): (Config, &Value),
+    tables: &TableSettings,
+) -> Result<Prepared<'a, T, Q>> {
+    if !tables.on_disk {
         return Err(Error::InvalidConfig(
             "DeepSeek-V4.1's n-gram tables are read from disk: tables.on_disk can't be false"
                 .into(),
         ));
     }
-    let document = fs::read_to_string(folder.dir.join("config.json")).map_err(failed)?;
-    let whole: Value = serde_json::from_str(&document).map_err(failed)?;
     let config = Config {
         profile: Profile::Replay,
-        ..DeepSeek4::config(&whole)?
+        ..read
     };
-    let quantization = &whole["quantization_config"];
-    let format = BlockFloat::deserialize(quantization).map_err(failed)?;
     let tokens = Tokens::from_tokenizer_json(folder.dir.join("tokenizer.json")).map_err(failed)?;
     let map = token_map(&tokens)?;
-    let shared = json!({"quantization_config": quantization});
+    let shared = json!({"quantization_config": whole["quantization_config"]});
     Ok(Prepared {
-        folder: Folder { ..*folder },
+        folder,
         config,
-        format,
         map,
         shared,
-        whole,
-        tables: settings.tables.clone(),
+        tables: tables.clone(),
     })
 }
 
-/// [`DeepSeek4`] on backend `$b`, any that has its layers.
-macro_rules! deepseek4_on {
-    ($b:ident) => {
-        impl<$b> LoadRouted<$b> for DeepSeek4
-        where
-            $b: DeepSeekOps<BlockFloat> + RouteSteps + MoeBlock<Swiglu, BlockFloat> + ReadBack,
-        {
-            type Experts = Experts;
-            type Model = Model<$b, Arc<parts::Store<$b, Experts>>>;
-            type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T>;
-            type Score = SqrtSoftplus;
-            type Pick = Best;
+/// On any backend that has its layers, its matrices in any format that they read.
+impl<B, Q> LoadRouted<B, Q> for DeepSeek4
+where
+    B: DeepSeekOps<Q> + RouteSteps + MoeBlock<Swiglu, Q> + ReadBack,
+    Q: FromFiles,
+{
+    type Experts = Experts<Q>;
+    type Model<S: ExpertStore<B> + 'static> = Model<B, Q, Arc<S>>;
+    type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
+    type Score = SqrtSoftplus;
+    type Pick = Best;
 
-            fn store(settings: &Settings) -> &StoreSettings {
-                &settings.store
-            }
+    fn prepare<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
+        config: (Config, &Value),
+        options: &OptionsOf<Self>,
+    ) -> Result<Prepared<'a, T, Q>> {
+        prepared(tensors, config, options)
+    }
 
-            fn load_settings(settings: &Settings) -> LoadSettings {
-                settings.load.clone()
-            }
+    fn opened<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Prepared<'a, T, Q>,
+    ) -> &'p Opened<'a, T, Q> {
+        &prepared.folder
+    }
 
-            fn guesses(settings: &Settings) -> &GuessSettings {
-                &settings.guesses
-            }
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
+        prepared.shared.clone()
+    }
 
-            fn link(settings: &Settings) -> &LinkSettings {
-                &settings.link
-            }
+    fn catalog<'a, T: TensorSource + 'a>(
+        prepared: &Prepared<'a, T, Q>,
+        source: &impl TensorSource,
+    ) -> Result<ExpertCatalog<Experts<Q>>> {
+        let format = &prepared.folder.experts.format;
+        rheon_arch_deepseek4::catalog(&prepared.config, format, source)
+    }
 
-            fn placement(settings: &Settings) -> &PlacementSettings {
-                &settings.placement
-            }
+    fn runs<'a, T: TensorSource + 'a>(_: &Prepared<'a, T, Q>, _: ExpertKey) -> bool {
+        true
+    }
 
-            fn prepare<'a, T: TensorSource + 'a>(
-                folder: &Folder<'a, T>,
-                settings: &Settings,
-            ) -> Result<Prepared<'a, T>> {
-                prepared(folder, settings)
-            }
+    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
+        prepared: &'p Prepared<'a, T, Q>,
+    ) -> &'p impl ExpertArithmetic<Experts<Q>> {
+        &prepared.config
+    }
 
-            fn whole<'p, 'a, T: TensorSource + 'a>(prepared: &'p Prepared<'a, T>) -> &'p Value {
-                &prepared.whole
-            }
+    fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> usize {
+        prepared.config.experts.picked
+    }
 
-            fn agrees<'a, T: TensorSource + 'a>(
-                prepared: &Prepared<'a, T>,
-                theirs: &Value,
-            ) -> Result<()> {
-                parts::agrees(theirs, &prepared.config)
-            }
+    /// Its routers rank as the model's route does: the root of the softplus of `f32` logits, then the best with the bias.
+    fn routers<'a, T: TensorSource + 'a>(
+        prepared: &Prepared<'a, T, Q>,
+    ) -> Result<BTreeMap<u16, Gate<SqrtSoftplus, Best>>> {
+        let experts = prepared.config.experts.routed;
+        let routers = rheon_arch_deepseek4::routers(&prepared.config, &prepared.folder.tensors)?;
+        (routers.into_iter())
+            .map(|(layer, (weight, bias))| {
+                let gate = Gate::new(weight, experts, DType::F32, bias)?;
+                Ok((layer, gate))
+            })
+            .collect()
+    }
 
-            fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> Value {
-                prepared.shared.clone()
-            }
-
-            fn expert_names<'a, T: TensorSource + 'a>(
-                prepared: &Prepared<'a, T>,
-            ) -> Result<Vec<LayerNames>> {
-                rheon_arch_deepseek4::expert_names(&prepared.config)
-            }
-
-            fn described<'a, T: TensorSource + 'a, L: Requests>(
-                prepared: &Prepared<'a, T>,
-                link: &L,
-                names: &[LayerNames],
-            ) -> Result<Described> {
-                rheon_parallel_expert::described(
-                    link,
-                    &prepared.format,
-                    prepared.folder.tensors,
-                    names,
-                )
-            }
-
-            fn catalog<'a, T: TensorSource + 'a>(
-                prepared: &mut Prepared<'a, T>,
-                described: Described,
-            ) -> Result<Arc<ExpertCatalog<Experts>>> {
-                let source = Layered(prepared.folder.tensors, described);
-                let catalog =
-                    rheon_arch_deepseek4::catalog(&prepared.config, &prepared.format, &source);
-                Ok(Arc::new(catalog?))
-            }
-
-            /// Each matrix as the checkpoint stores it, its values and scales of types without a `DType` read as their bytes.
-            fn experts<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> (&'a Path, Stacks) {
-                (prepared.folder.dir, Stacks::default())
-            }
-
-            fn tensors<'p, 'a, T: TensorSource + 'a>(
-                prepared: &'p Prepared<'a, T>,
-            ) -> &'p (impl TensorSource + 'a) {
-                prepared.folder.tensors
-            }
-
-            fn runs<'a, T: TensorSource + 'a>(_: &Prepared<'a, T>, _: ExpertKey) -> bool {
-                true
-            }
-
-            fn arithmetic<'p, 'a, T: TensorSource + 'a>(
-                prepared: &'p Prepared<'a, T>,
-            ) -> &'p impl rheon_core::ExpertArithmetic<Experts> {
-                &prepared.config
-            }
-
-            fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> usize {
-                prepared.config.experts.picked
-            }
-
-            /// Its routers rank as the model's route does: the root of the softplus of `f32` logits, then the best with the bias.
-            fn routers<'a, T: TensorSource + 'a>(
-                prepared: &Prepared<'a, T>,
-            ) -> Result<BTreeMap<u16, Gate<SqrtSoftplus, Best>>> {
-                let experts = prepared.config.experts.routed;
-                let routers =
-                    rheon_arch_deepseek4::routers(&prepared.config, prepared.folder.tensors)?;
-                (routers.into_iter())
-                    .map(|(layer, (weight, bias))| {
-                        let gate = Gate::new(weight, experts, DType::F32, bias)?;
-                        Ok((layer, gate))
-                    })
-                    .collect()
-            }
-
-            /// Each n-gram table's values and scales read from the checkpoint's files, kept for the run's report.
-            fn load<'a, T: TensorSource + 'a>(
-                backend: Arc<$b>,
-                prepared: &Prepared<'a, T>,
-                parts: ExpertParts<$b, Experts>,
-            ) -> Result<Loaded<$b, Model<$b, Arc<parts::Store<$b, Experts>>>>> {
-                let (settings, dir) = (&prepared.tables, prepared.folder.dir);
-                let tables = Tables::default();
-                let plane = |name: &String| settings.open(dir, slice::from_ref(name), &tables);
-                let open = |names: &[String]| match names {
-                    [values, scales] => ScaledRows::new(plane(values)?, plane(scales)?),
-                    _ => Err(Error::InvalidConfig(format!(
-                        "an n-gram table of {names:?}"
-                    ))),
-                };
-                let (map, count) = &prepared.map;
-                let model = rheon_arch_deepseek4::load(
-                    backend,
-                    &prepared.config,
-                    (&prepared.format, prepared.folder.tensors),
-                    parts,
-                    |_, _, _| Ok(OnHost),
-                    ((map, *count), &open),
-                )?;
-                let (config, state) = (model.config().clone(), model.state()?);
-                Ok(Loaded {
-                    tables,
-                    ..Loaded::new(model, config, state)
-                })
-            }
-        }
-    };
+    /// Each n-gram table's values and scales read from the checkpoint's files, kept for the run's report.
+    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
+        backend: Arc<B>,
+        prepared: &Prepared<'a, T, Q>,
+        parts: ExpertParts<Experts<Q>, S>,
+    ) -> Result<Loaded<B, Self::Model<S>>> {
+        let (settings, folder) = (&prepared.tables, &prepared.folder);
+        let tables = Tables::default();
+        let plane = |name: &String| settings.open(folder.dir, slice::from_ref(name), &tables);
+        let open = |names: &[String]| match names {
+            [values, scales] => ScaledRows::new(plane(values)?, plane(scales)?),
+            _ => Err(Error::InvalidConfig(format!(
+                "an n-gram table of {names:?}"
+            ))),
+        };
+        let (map, count) = &prepared.map;
+        let model = rheon_arch_deepseek4::load(
+            backend,
+            &prepared.config,
+            (&folder.format, &folder.tensors),
+            parts,
+            |_, _, _| Ok(OnHost),
+            ((map, *count), &open),
+        )?;
+        let (config, state) = (model.config().clone(), model.state()?);
+        Ok(Loaded {
+            tables,
+            ..Loaded::new(model, config, state)
+        })
+    }
 }
-
-deepseek4_on!(B);
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches;
+    use std::{assert_matches, path::Path};
 
-    use super::*;
+    use rheon_core::TensorFile;
+    use rheon_quant_fp::BlockFloat;
 
+    use super::{
+        family::{Model as _, Tensors},
+        *,
+    };
+
+    #[cfg(feature = "backend-cpu")]
     #[test]
     fn the_tuning_reads_with_nothing_left_over() {
-        let read = DeepSeek4::settings(DeepSeek4::layers()).unwrap();
-        assert!(read.unread.is_empty(), "{:?}", read.unread);
-        assert!(read.settings.tables.on_disk);
-        assert_eq!(read.settings.guesses.ahead, Vec::<usize>::new());
+        use rheon_settings::Layers;
+
+        use crate::builder::sections::RoutedSettings;
+
+        let mut settings = Layers::new().toml(TUNING).settings().unwrap();
+        let read = RoutedSettings::<rheon_backend_cpu::Backend, DeepSeek4>::read(&mut settings);
+        let read = read.unwrap();
+        assert_eq!(settings.unread(), [""; 0]);
+        assert!(read.options.on_disk);
+        assert_eq!(read.parts.guesses.ahead, Vec::<usize>::new());
     }
 
     #[test]
@@ -315,11 +257,17 @@ mod tests {
 
     #[test]
     fn tables_joined_in_memory_are_refused() {
-        let layers = DeepSeek4::layers().change("tables.on_disk=false").unwrap();
-        let settings = DeepSeek4::settings(layers).unwrap().settings;
-        let none = Described::default();
-        let folder = Folder::new(Path::new("nowhere"), &none);
-        let got = prepared(&folder, &settings).map(|_| ());
+        let tables = TableSettings {
+            on_disk: false,
+            ..TableSettings::default()
+        };
+        let document = include_str!("../../../rheon-arch-deepseek4/tests/fixtures/model.json");
+        let whole: Value = serde_json::from_str(document).unwrap();
+        let config = DeepSeek4Family::config(&whole).unwrap();
+        let none = TensorFile::default();
+        let folder = Tensors::new(Path::new("nowhere"), &none).stored_as::<BlockFloat>();
+        let opened = Opened::of::<DeepSeek4>(&folder, (&config, &whole), &tables, true).unwrap();
+        let got = prepared(opened, (config, &whole), &tables).map(|_| ());
         assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("on_disk"));
     }
 }

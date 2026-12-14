@@ -10,11 +10,12 @@ use rheon::{
     Engine,
     chat::{Conversation, Format as _, Settings},
     cpu::Backend,
-    family::Folder,
+    family::Tensors,
+    quant_mlx::Affine,
     safetensors::Checkpoint,
     tokens,
 };
-use rheon_arch_qwen4::{family::Qwen4Dense, testing::folder_of as qwen4_folder_of};
+use rheon_arch_qwen4::{family::Qwen4, testing::folder_of as qwen4_folder_of};
 use rheon_testing::{fixtures, fixtures::Fixtures};
 use serde_json::Value;
 
@@ -61,9 +62,9 @@ fn a_conversations_ids_are_those_its_authors_code_gives() {
     )
     .unwrap();
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<Qwen4Dense, _>(Folder::new(&made.0, &tensors))
+    let ready = Engine::for_model::<Qwen4>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+        .using_backend(Backend::new())
         .with_text_from(&text)
         .build()
         .unwrap();

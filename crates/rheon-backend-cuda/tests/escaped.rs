@@ -86,7 +86,7 @@ impl Source {
     }
 
     fn tensors(&self, name: &str) -> DenseTensors<'_> {
-        rheon_core::QuantFormat::matrix(&Dense, self, name).unwrap()
+        rheon_core::QuantFormat::matrix(&Dense, self, name, None).unwrap()
     }
 }
 

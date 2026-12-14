@@ -1,7 +1,7 @@
-//! Which adapter of a list a model's folder is: by the tags of its `config.json`, or by the name a caller gives, the adapter's
-//! parser checking the folder either way. A list is a tuple of adapters, and what is done with the one found is a [`Visit`] of it.
+//! Which model of a list a folder is: by the tags of its `config.json`, or by the family's name that a caller gives, the family's
+//! parser checking the folder either way. A list is a tuple of models, and what is done with the one found is a [`Visit`] of it.
 //!
-//! A visitor visits every adapter of its list:
+//! A visitor visits every model of its list:
 //!
 //! ```compile_fail,E0277
 //! # use std::path::Path;
@@ -24,53 +24,53 @@ use std::{any, fs, path::Path};
 use rheon_core::{Error, Result};
 use serde_json::Value;
 
-use super::family::Family;
+use super::family::{Family as _, Model};
 
-/// What is done with the adapter `F`, once a folder is found to be its.
+/// What is done with the model `M`, once a folder is found to be its.
 #[diagnostic::on_unimplemented(
-    message = "`{Self}` doesn't visit the adapter `{F}`",
-    label = "a list's visitor visits each of its adapters",
-    note = "implement `Visit<{F}>` for `{Self}`, with the `Output` it has for the list's other adapters, or leave `{F}` out of the list"
+    message = "`{Self}` doesn't visit the model `{M}`",
+    label = "a list's visitor visits each of its models",
+    note = "implement `Visit<{M}>` for `{Self}`, with the `Output` it has for the list's other models, or leave `{M}` out of the list"
 )]
-pub trait Visit<F: Family> {
-    /// What it gives: the same for every adapter of a list.
+pub trait Visit<M: Model> {
+    /// What it gives: the same for every model of a list.
     type Output;
 
-    /// Visits `F`.
+    /// Visits `M`.
     fn visit(self) -> Self::Output;
 }
 
-/// A list of adapters, a tuple of them, each of which `V` visits.
-pub trait Adapters<V> {
+/// A list of models, a tuple of them, each of which `V` visits.
+pub trait Models<V> {
     /// What `V` gives.
     type Output;
 
     /// What detection asks of each, in the list's order.
     fn asked() -> Vec<Asked>;
 
-    /// What `visit` gives for the adapter at `at`.
+    /// What `visit` gives for the model at `at`.
     fn visit(at: usize, visit: V) -> Self::Output;
 }
 
-/// What detection asks of an adapter.
+/// What detection asks of a model.
 #[derive(Clone, Copy, Debug)]
 pub struct Asked {
     /// Its family's name, as a caller gives it.
     pub name: &'static str,
-    /// Its type's name, which tells it from another adapter of its family.
-    pub adapter: &'static str,
+    /// Its type's name, which tells it from another model of its family.
+    pub model: &'static str,
     tagged: fn(&Value) -> bool,
     fits: fn(&Value) -> Result<bool>,
 }
 
 impl Asked {
-    /// Of the adapter `F`.
-    pub fn of<F: Family>() -> Self {
+    /// Of the model `M`.
+    pub fn of<M: Model>() -> Self {
         Self {
-            name: F::NAME,
-            adapter: any::type_name::<F>(),
-            tagged: F::tagged,
-            fits: |document| F::config(document).map(|config| F::fits(&config)),
+            name: M::Family::NAME,
+            model: any::type_name::<M>(),
+            tagged: M::tagged,
+            fits: |document| M::Family::config(document).map(|config| M::fits(&config)),
         }
     }
 
@@ -79,16 +79,16 @@ impl Asked {
         (self.tagged)(document)
     }
 
-    /// Whether its parser reads `document` as a config it loads: `Ok(false)` for one of another adapter of its family.
+    /// Whether its parser reads `document` as its config: `Ok(false)` for one of another model of its family.
     pub fn fits(&self, document: &Value) -> Result<bool> {
         (self.fits)(document)
     }
 }
 
-/// A list of each number of adapters.
-macro_rules! impl_adapters_tuple {
+/// A list of each number of models.
+macro_rules! impl_models_tuple {
     ($first:ident $(, $rest:ident)*) => {
-        impl<V, $first: Family $(, $rest: Family)*> Adapters<V> for ($first, $($rest,)*)
+        impl<V, $first: Model $(, $rest: Model)*> Models<V> for ($first, $($rest,)*)
         where
             V: Visit<$first> $(+ Visit<$rest, Output = <V as Visit<$first>>::Output>)*,
         {
@@ -108,25 +108,25 @@ macro_rules! impl_adapters_tuple {
                         return Visit::<$rest>::visit(visit);
                     }
                 )*
-                unreachable!("adapter {at} of a list of fewer")
+                unreachable!("model {at} of a list of fewer")
             }
         }
     };
 }
 
-impl_adapters_tuple!(A);
-impl_adapters_tuple!(A, B);
-impl_adapters_tuple!(A, B, C);
-impl_adapters_tuple!(A, B, C, D);
-impl_adapters_tuple!(A, B, C, D, E);
-impl_adapters_tuple!(A, B, C, D, E, F);
-impl_adapters_tuple!(A, B, C, D, E, F, G);
-impl_adapters_tuple!(A, B, C, D, E, F, G, H);
+impl_models_tuple!(A);
+impl_models_tuple!(A, B);
+impl_models_tuple!(A, B, C);
+impl_models_tuple!(A, B, C, D);
+impl_models_tuple!(A, B, C, D, E);
+impl_models_tuple!(A, B, C, D, E, F);
+impl_models_tuple!(A, B, C, D, E, F, G);
+impl_models_tuple!(A, B, C, D, E, F, G, H);
 
-/// What `visit` gives for the adapter of the list `L` that the model in `dir` is: the one whose tags its `config.json` carries, or
-/// the one named `family`; either way, one whose parser reads that config as one it loads. None, or more than one, is refused,
+/// What `visit` gives for the model of the list `L` that the folder `dir` is: the one whose tags its `config.json` carries, or
+/// those of the family named `family`; either way, one whose family reads that config and that it fits. None, or more than one, is refused,
 /// naming what was found, before `visit` visits any.
-pub fn detect<L: Adapters<V>, V>(dir: &Path, family: Option<&str>, visit: V) -> Result<L::Output> {
+pub fn detect<L: Models<V>, V>(dir: &Path, family: Option<&str>, visit: V) -> Result<L::Output> {
     let path = dir.join("config.json");
     let failed = |what: String| Error::InvalidConfig(format!("{}: {what}", path.display()));
     let text = fs::read_to_string(&path).map_err(|error| failed(error.to_string()))?;
@@ -167,12 +167,12 @@ pub fn detect<L: Adapters<V>, V>(dir: &Path, family: Option<&str>, visit: V) -> 
         }
         tagged
     };
-    // Of those, the ones whose parser loads the config; a parser's error is kept if none does.
+    // Of those, the ones that the config fits; a parser's error is kept if none does.
     let mut fitting = Vec::new();
     let mut refused = Vec::new();
     for (at, asked) in candidates {
         match asked.fits(&document) {
-            Ok(true) => fitting.push((at, asked.adapter)),
+            Ok(true) => fitting.push((at, asked.model)),
             Ok(false) => {}
             Err(error) => refused.push(error),
         }
@@ -182,12 +182,12 @@ pub fn detect<L: Adapters<V>, V>(dir: &Path, family: Option<&str>, visit: V) -> 
         [] => Err(refused
             .into_iter()
             .next()
-            .unwrap_or_else(|| failed("no adapter of the family loads this config".into()))),
+            .unwrap_or_else(|| failed("no model of the family loads this config".into()))),
         many => {
-            let adapters: Vec<_> = many.iter().map(|(_, adapter)| *adapter).collect();
+            let models: Vec<_> = many.iter().map(|(_, model)| *model).collect();
             Err(failed(format!(
-                "more than one family: [{}]",
-                adapters.join(", ")
+                "more than one model: [{}]",
+                models.join(", ")
             )))
         }
     }

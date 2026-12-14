@@ -21,9 +21,9 @@ pub use table::{ScaledGather, ScaledRows};
 use std::ops::Range;
 
 use rheon_core::{
-    BlockEncoding, DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Error, HostMatrix, Layout,
-    Minifloat, PLAIN, QuantFormat, Result, ScaleRule, TensorDesc, TensorSource, TensorView,
-    Unchanged, unknown_encoding,
+    BlockEncoding, DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Error, Files, FromFiles,
+    HostMatrix, Layout, Minifloat, Numbers, PLAIN, QuantFormat, Result, ScaleRule, TensorDesc,
+    TensorSource, TensorView, Unchanged, part_of, unknown_encoding,
 };
 use serde::Deserialize;
 
@@ -35,11 +35,17 @@ pub const INPUT_FLOOR: f32 = 1e-4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "Settings")]
 pub struct BlockFloat {
-    /// Rows and columns of an FP8 matrix's block.
+    /// Rows and columns of an FP8 matrix's block; zeros where a checkpoint's files say nothing of either: then none of its matrices is
+    /// quantized.
     pub block: [usize; 2],
     /// How a product with a quantized matrix rounds its input; `None`, it doesn't.
     pub inputs: Option<BlockEncoding>,
+    /// What routed experts' matrices are stored in, [`Minifloat::E2M1`] or [`Minifloat::E4M3`], if files say.
+    pub experts: Option<Minifloat>,
 }
+
+/// The types that a `quantization_config` names for routed experts, and what they are.
+const EXPERT_TYPES: [(&str, Minifloat); 2] = [("fp4", Minifloat::E2M1), ("fp8", Minifloat::E4M3)];
 
 /// A checkpoint's `quantization_config`.
 #[derive(Deserialize)]
@@ -51,11 +57,13 @@ struct Settings {
     weight_block_size: [usize; 2],
     #[serde(default)]
     scale_fmt: Option<String>,
+    #[serde(default)]
+    expert_dtype: Option<String>,
 }
 
 /// Reads `quant_method` `fp8`, `fmt` `e4m3` if named, `scale_fmt` `ue8m0` and `weight_block_size`. With `activation_scheme`
 /// `dynamic`, a product rounds its input to E4M3 in blocks of the block's columns, each scale the power of two at or above the
-/// block's largest magnitude, at least [`INPUT_FLOOR`], over 448.
+/// block's largest magnitude, at least [`INPUT_FLOOR`], over 448. `expert_dtype`, if given, is `fp4` or `fp8`.
 impl TryFrom<Settings> for BlockFloat {
     type Error = Error;
 
@@ -91,12 +99,128 @@ impl TryFrom<Settings> for BlockFloat {
             )?,
             other => return refuse("activation_scheme", other),
         };
+        let mut experts = None;
+        if let Some(dtype) = settings.expert_dtype.as_deref() {
+            let known = EXPERT_TYPES.iter().find(|(name, _)| *name == dtype);
+            let Some((_, known)) = known else {
+                return refuse("expert_dtype", dtype);
+            };
+            experts = Some(*known);
+        }
         Ok(Self {
             block: [rows, cols],
             inputs: Some(inputs),
+            experts,
         })
     }
 }
+
+impl FromFiles for BlockFloat {
+    /// What the config's `quantization_config` says, which nothing else does, and the call.
+    fn from_files(files: &Files<'_>, said: Option<&Self>) -> Result<Self> {
+        let mut read = None;
+        for (name, section) in files.sections() {
+            let from = format!("config.json's {name}");
+            if name != "quantization_config" {
+                return Err(Error::InvalidConfig(format!(
+                    "{from} describes another quantization than blocks of small floats"
+                )));
+            }
+            let section = Self::deserialize(section).map_err(|error| {
+                Error::InvalidConfig(format!(
+                    "{from} doesn't describe blocks of small floats: {error}"
+                ))
+            })?;
+            read = Some((from, section));
+        }
+        match (read, said) {
+            (Some((from, read)), Some(said)) => {
+                // Either may say nothing of experts.
+                let experts = said.experts.or(read.experts);
+                let said = Self { experts, ..*said };
+                let experts = read.experts.or(experts);
+                if (Self { experts, ..read }) == said {
+                    return Ok(said);
+                }
+                Err(Error::InvalidConfig(format!(
+                    "block-scaled matrices: {read:?} by {from}, {said:?} by the call"
+                )))
+            }
+            (Some((_, read)), None) => Ok(read),
+            (None, Some(said)) => Ok(*said),
+            (None, None) => Ok(Self {
+                block: [0, 0],
+                inputs: None,
+                experts: None,
+            }),
+        }
+    }
+
+    /// A quantized one has files that say how, and an FP8 one a scale for each block they say.
+    fn agrees(&self, source: &impl TensorSource, name: &str, _: Option<usize>) -> Result<()> {
+        if Self::held(source, name) != Some(true) {
+            return Ok(());
+        }
+        let [rows, cols] = self.block;
+        if rows == 0 || cols == 0 {
+            return Err(Error::InvalidConfig(format!(
+                "{name} is in blocks of small floats, and config.json has no quantization_config, which says how its products round"
+            )));
+        }
+        let raw = |part: &str| source.raw(&format!("{name}.{part}"));
+        let (Some(("F8_E4M3", &[own, width], _)), Some((_, scales, _))) =
+            (raw("weight"), raw("scale"))
+        else {
+            return Ok(());
+        };
+        if *scales == [own.div_ceil(rows), width / cols] && width.is_multiple_of(cols) {
+            return Ok(());
+        }
+        Err(Error::InvalidConfig(format!(
+            "{name}, {own} × {width}, is stored with {scales:?} scales, and said to have one a block of {rows} × {cols}"
+        )))
+    }
+
+    /// And is of the type that they say routed experts are stored in.
+    fn expert_agrees(
+        &self,
+        source: &impl TensorSource,
+        name: &str,
+        cols: Option<usize>,
+    ) -> Result<()> {
+        self.agrees(source, name, cols)?;
+        let Some(said) = self.experts else {
+            return Ok(());
+        };
+        let stored = (source.raw(&format!("{name}.weight"))).and_then(|(dtype, ..)| element(dtype));
+        if stored == Some(said) {
+            return Ok(());
+        }
+        let stored = stored.map_or_else(|| "unquantized".to_owned(), type_name);
+        Err(Error::InvalidConfig(format!(
+            "{name} is stored as {stored}, and its expert_dtype is said to be {}",
+            type_name(said)
+        )))
+    }
+}
+
+/// What a quantized matrix holds whose weight's type is `dtype`, if one does.
+fn element(dtype: &str) -> Option<Minifloat> {
+    match dtype {
+        "F8_E4M3" => Some(Minifloat::E4M3),
+        "I8" => Some(Minifloat::E2M1),
+        _ => None,
+    }
+}
+
+/// `what`, as a config names it, or as it is if it names none.
+fn type_name(what: Minifloat) -> String {
+    let named = EXPERT_TYPES.iter().find(|(_, it)| *it == what);
+    named.map_or_else(|| format!("{what:?}"), |(name, _)| (*name).to_owned())
+}
+
+/// The tensors of a quantized matrix, after its name, in order.
+const PARTS: [&str; 2] = ["weight", "scale"];
 
 impl QuantFormat for BlockFloat {
     const NAME: &'static str = "block-float";
@@ -114,18 +238,27 @@ impl QuantFormat for BlockFloat {
     fn part_names(layout: &BlockLayout, name: &str) -> Vec<String> {
         match layout {
             BlockLayout::Dense(layout) => Dense::part_names(layout, name),
-            BlockLayout::Fp8 { .. } | BlockLayout::Fp4 { .. } => ["weight", "scale"]
-                .map(|part| format!("{name}.{part}"))
-                .into(),
+            BlockLayout::Fp8 { .. } | BlockLayout::Fp4 { .. } => {
+                PARTS.map(|part| format!("{name}.{part}")).into()
+            }
         }
+    }
+
+    fn matrix_of(tensor: &str) -> Option<&str> {
+        part_of(tensor, &PARTS).or_else(|| Dense::matrix_of(tensor))
     }
 
     /// FP8 if its weight is `F8_E4M3`, FP4 if `I8`, each with `F8_E8M0` scales; unquantized if its weight has a [`DType`]. An FP4
     /// matrix's block is its columns over its scales'.
-    fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<BlockTensors<'a>> {
-        let [weight, scale] = ["weight", "scale"].map(|part| format!("{name}.{part}"));
+    fn matrix<'a>(
+        &self,
+        source: &'a impl TensorSource,
+        name: &str,
+        cols: Option<usize>,
+    ) -> Result<BlockTensors<'a>> {
+        let [weight, scale] = PARTS.map(|part| format!("{name}.{part}"));
         let Some((dtype, shape, _)) = source.raw(&weight) else {
-            return match Dense.matrix(source, name)? {
+            return match Dense.matrix(source, name, cols)? {
                 DenseTensors::Plain(matrix) => Ok(Self::unquantized(matrix)),
                 DenseTensors::Escaped(_) => Err(escaped_refused()),
             };
@@ -174,6 +307,41 @@ impl QuantFormat for BlockFloat {
             )));
         };
         BlockTensors::new(layout, [rows, cols], &[values, scales])
+    }
+
+    /// Quantized if its weight is `F8_E4M3` or `I8`, with `F8_E8M0` scales; else unquantized if its weight is of floats.
+    fn held(source: &impl TensorSource, name: &str) -> Option<bool> {
+        let weight = format!("{name}.weight");
+        if let Some((dtype, ..)) = source.raw(&weight) {
+            let scaled = (source.raw(&format!("{name}.scale")))
+                .is_some_and(|(dtype, ..)| dtype == "F8_E8M0");
+            return (scaled && element(dtype).is_some()).then_some(true);
+        }
+        (source.tensor(&weight).is_some())
+            .then(|| Dense::held(source, name))
+            .flatten()
+    }
+
+    /// A quantized one's decode to `f32`.
+    fn row_type(layout: &BlockLayout) -> DType {
+        match layout {
+            BlockLayout::Dense(layout) => Dense::row_type(layout),
+            BlockLayout::Fp8 { .. } | BlockLayout::Fp4 { .. } => DType::F32,
+        }
+    }
+
+    /// How they round their inputs, if they do.
+    fn arithmetic(&self) -> Numbers {
+        let rounds = self.inputs.map(|inputs| {
+            let [element, scale] = [inputs.element(), inputs.scale()];
+            let (block, floor) = (inputs.block(), inputs.floor());
+            let how = format!(
+                "rounded to {element:?} in blocks of {block}, scales {scale:?} by {:?} of at least {floor:e}",
+                inputs.rule()
+            );
+            ("inputs".to_owned(), how)
+        });
+        rounds.into_iter().collect()
     }
 
     type Encoding = Unchanged;
@@ -263,6 +431,16 @@ impl Layout for BlockLayout {
 
     fn quantized(&self) -> bool {
         !matches!(self, Self::Dense(_))
+    }
+
+    /// Its values' type, as a `quantization_config` names it, and its blocks.
+    fn numbers(&self) -> Numbers {
+        let (fmt, block) = match self {
+            Self::Fp8 { block, .. } => ("e4m3", format!("{} × {}", block[0], block[1])),
+            Self::Fp4 { block, .. } => ("e2m1", block.to_string()),
+            Self::Dense(_) => return Numbers::new(),
+        };
+        Numbers::from([("fmt".into(), fmt.into()), ("block".into(), block)])
     }
 
     /// Unless an FP8 matrix's rows share scales.

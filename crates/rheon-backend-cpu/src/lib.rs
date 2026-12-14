@@ -13,10 +13,12 @@
 //! ```
 
 use std::{
+    alloc::{self, Layout},
     fmt,
     ops::{Deref, Range},
     panic::{self, AssertUnwindSafe},
     ptr::{self, NonNull},
+    slice,
     sync::{
         Arc, PoisonError, RwLock, RwLockReadGuard,
         atomic::{AtomicU64, Ordering},
@@ -26,10 +28,13 @@ use std::{
 };
 
 use rheon_core::{
-    BatchId, CacheRows, Error, Frozen, Lease, Pins, QueueId, Result, TensorDesc, TensorView,
+    BatchId, Blocks, CacheRows, Error, Frozen, Lease, Pins, QueueId, Result, TensorDesc,
+    TensorView,
     backend::{self, DeviceBuffer as _},
     host::{Outcome, Reach},
+    records::COPY_BLOCK,
 };
+use rheon_queue::access::{Access, Held, Use};
 
 pub use rheon_core::host::{Completion, Signal};
 
@@ -124,11 +129,7 @@ impl backend::Backend for Backend {
         }
         Ok(memory.reach.add_after(start, len).map(|end| {
             let memory = Arc::clone(memory);
-            Buffer::of(Part {
-                memory,
-                range: start..end,
-                _owner: None,
-            })
+            Buffer::of(Part::new(memory, start..end))
         }))
     }
 
@@ -154,14 +155,10 @@ impl backend::Backend for Backend {
         if buffer.in_use() || bytes > part.range.len() {
             return Err(buffer);
         }
-        let end = part.range.start + bytes;
+        let kept = start..part.range.start + bytes;
         // Before the buffer gives up its own.
-        part.memory.reach.add(end);
-        Frozen::new(Buffer::of(Part {
-            memory: Arc::clone(&part.memory),
-            range: start..end,
-            _owner: None,
-        }))
+        part.memory.reach.add(&kept);
+        Frozen::new(Buffer::of(Part::new(Arc::clone(&part.memory), kept)))
     }
 
     fn move_rows(
@@ -194,66 +191,75 @@ struct Memory {
 /// A memory's bytes.
 enum Bytes {
     Owned(RwLock<Vec<u8>>),
+    /// A [`Block`]'s, whose uses wait for each other only where they have bytes in common: never one slice, but a slice of what a use
+    /// has, while it has it.
+    Divided(Raw, Access),
     /// Pinned for another device, which may write some of them while the CPU reads others: read and written by range through raw
     /// pointers, never as one slice.
     Pinned(Raw),
 }
 
-/// Zeroed bytes of their own, which stay where they are until dropped.
+/// Zeroed bytes of their own, from a multiple of [`COPY_BLOCK`] on, which stay where they are until dropped.
 struct Raw {
     base: NonNull<u8>,
     len: usize,
 }
 
 impl Raw {
+    /// The allocation of `len` bytes, if there can be one that large.
+    fn layout(len: usize) -> Option<Layout> {
+        Layout::from_size_align(len.max(1), COPY_BLOCK).ok()
+    }
+
     fn zeroed(len: usize) -> Result<Self> {
-        let bytes = zeros(len)?.into_boxed_slice();
-        let base = NonNull::new(Box::into_raw(bytes).cast::<u8>())
-            .ok_or_else(|| Error::Backend("no memory".into()))?;
-        Ok(Self { base, len })
+        let failed = || Error::Backend(format!("can't allocate {len} bytes"));
+        let layout = Self::layout(len).ok_or_else(failed)?;
+        // SAFETY: it has a byte at least.
+        let base = unsafe { alloc::alloc_zeroed(layout) };
+        Ok(Self {
+            base: NonNull::new(base).ok_or_else(failed)?,
+            len,
+        })
+    }
+
+    /// Where bytes `range` start.
+    fn at(&self, range: &Range<usize>) -> *mut u8 {
+        assert!(
+            range.start <= range.end && range.end <= self.len,
+            "within the memory"
+        );
+        // SAFETY: within the allocation, or at its end.
+        unsafe { self.base.as_ptr().add(range.start) }
     }
 
     /// A copy of bytes `range`, within the memory.
     fn read(&self, range: &Range<usize>) -> Vec<u8> {
-        assert!(
-            range.end <= self.len && range.start <= range.end,
-            "within the memory"
-        );
+        let from = self.at(range);
         let mut copy = vec![0; range.len()];
         // SAFETY: the range is within the allocation, which lives as long as `self`; whoever writes these bytes meanwhile breaks
         // `Pins::part`'s contract.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                self.base.as_ptr().add(range.start),
-                copy.as_mut_ptr(),
-                copy.len(),
-            );
-        };
+        unsafe { ptr::copy_nonoverlapping(from, copy.as_mut_ptr(), copy.len()) };
         copy
     }
 
-    /// Writes `bytes` from `at`, within the memory.
-    fn write(&self, at: usize, bytes: &[u8]) {
-        assert!(
-            at.checked_add(bytes.len())
-                .is_some_and(|end| end <= self.len),
-            "within the memory"
-        );
+    /// Writes `bytes` to `range`, as long, within the memory.
+    fn write(&self, range: &Range<usize>, bytes: &[u8]) {
+        assert_eq!(range.len(), bytes.len(), "as long");
         // SAFETY: as for `read`.
-        unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), self.base.as_ptr().add(at), bytes.len());
-        };
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.at(range), bytes.len()) };
     }
 }
 
 impl Drop for Raw {
     fn drop(&mut self) {
-        // SAFETY: made from a boxed slice of `len` bytes in `zeroed`, and given back once.
-        drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(self.base.as_ptr(), self.len)) });
+        if let Some(layout) = Self::layout(self.len) {
+            // SAFETY: allocated with this layout in `zeroed`, and given back once.
+            unsafe { alloc::dealloc(self.base.as_ptr(), layout) };
+        }
     }
 }
 
-// SAFETY: it owns its allocation, and touches it only by range, as `Pins` says.
+// SAFETY: it owns its allocation, and its users touch it only by range: as `Pins` says, or while `Access` gives them the bytes.
 unsafe impl Send for Raw {}
 // SAFETY: as for `Send`.
 unsafe impl Sync for Raw {}
@@ -262,6 +268,8 @@ unsafe impl Sync for Raw {}
 struct Part {
     memory: Arc<Memory>,
     range: Range<usize>,
+    /// What the memory counts for it: its range, or for a part of a block, up to where the next may start.
+    counted: Range<usize>,
     /// Kept as long as the part: for a part of pinned memory, what keeps another device from writing it.
     _owner: Option<Arc<dyn Send + Sync>>,
 }
@@ -274,44 +282,86 @@ impl fmt::Debug for Part {
 }
 
 impl Part {
+    /// Bytes `range` of `memory`, which counts them.
+    fn new(memory: Arc<Memory>, range: Range<usize>) -> Self {
+        Self {
+            memory,
+            counted: range.clone(),
+            range,
+            _owner: None,
+        }
+    }
+
     fn read(&self) -> Locked<'_> {
         match &self.memory.bytes {
             Bytes::Owned(bytes) => Locked::Held {
                 all: bytes.read().unwrap_or_else(PoisonError::into_inner),
                 range: self.range.clone(),
             },
+            Bytes::Divided(raw, uses) => Locked::Used {
+                _held: uses.hold(self.range.clone(), Use::Read),
+                raw,
+                range: self.range.clone(),
+            },
             Bytes::Pinned(raw) => Locked::Copied(raw.read(&self.range)),
         }
     }
 
-    /// Changes the bytes.
+    /// Changes all its bytes.
     fn change<T>(&self, change: impl FnOnce(&mut [u8]) -> T) -> T {
+        self.change_at(&self.range, change)
+    }
+
+    /// Changes bytes `range` of the memory, which are its own.
+    fn change_at<T>(&self, range: &Range<usize>, change: impl FnOnce(&mut [u8]) -> T) -> T {
         match &self.memory.bytes {
             Bytes::Owned(bytes) => {
                 let mut all = bytes.write().unwrap_or_else(PoisonError::into_inner);
-                change(&mut all[self.range.clone()])
+                change(&mut all[range.clone()])
+            }
+            Bytes::Divided(raw, uses) => {
+                let _held = uses.hold(range.clone(), Use::Write);
+                // SAFETY: initialized bytes within the allocation, which nobody else uses while they are held: the slice can't leave
+                // `change`.
+                change(unsafe { slice::from_raw_parts_mut(raw.at(range), range.len()) })
             }
             Bytes::Pinned(raw) => {
-                let mut bytes = raw.read(&self.range);
+                let mut bytes = raw.read(range);
                 let changed = change(&mut bytes);
-                raw.write(self.range.start, &bytes);
+                raw.write(range, &bytes);
                 changed
             }
         }
+    }
+
+    /// Where the memory has its `len` bytes from `offset` on. Fails if it hasn't as many.
+    fn within(&self, offset: usize, len: usize) -> Result<Range<usize>> {
+        let held = self.range.len();
+        if offset.checked_add(len).is_none_or(|end| end > held) {
+            return Err(Error::Shape(format!("{len} bytes at {offset} of {held}")));
+        }
+        let start = self.range.start + offset;
+        Ok(start..start + len)
     }
 }
 
 impl Drop for Part {
     fn drop(&mut self) {
-        self.memory.reach.release(self.range.end);
+        self.memory.reach.release(&self.counted);
     }
 }
 
-/// A part's bytes, which nobody writes meanwhile: held, or a copy of pinned ones.
+/// A part's bytes, which nobody writes meanwhile: held, used, or a copy of pinned ones.
 enum Locked<'a> {
     Held {
         all: RwLockReadGuard<'a, Vec<u8>>,
         range: Range<usize>,
+    },
+    /// Of a block. Not a slice, which would have to last as long as this does, and others may write the bytes as it ends.
+    Used {
+        raw: &'a Raw,
+        range: Range<usize>,
+        _held: Held<'a>,
     },
     Copied(Vec<u8>),
 }
@@ -322,6 +372,10 @@ impl Deref for Locked<'_> {
     fn deref(&self) -> &[u8] {
         match self {
             Self::Held { all, range } => &all[range.clone()],
+            // SAFETY: initialized bytes within the allocation, which nobody writes while they are held.
+            Self::Used { raw, range, .. } => unsafe {
+                slice::from_raw_parts(raw.at(range), range.len())
+            },
             Self::Copied(bytes) => bytes,
         }
     }
@@ -347,14 +401,9 @@ impl Buffer {
     /// The bytes `range` of a memory of its own.
     fn new(bytes: Vec<u8>, range: Range<usize>) -> Self {
         let reach = Reach::new(bytes.len());
-        reach.add(range.end);
+        reach.add(&range);
         let bytes = Bytes::Owned(RwLock::new(bytes));
-        let memory = Arc::new(Memory { bytes, reach });
-        Self::of(Part {
-            memory,
-            range,
-            _owner: None,
-        })
+        Self::of(Part::new(Arc::new(Memory { bytes, reach }), range))
     }
 
     /// A handle of its own.
@@ -437,14 +486,25 @@ impl backend::BufferWriter for Writer {
     }
 
     fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
-        self.0.change(|to| {
-            let len = to.len();
-            let range = offset.checked_add(bytes.len()).map(|end| offset..end);
-            let to = range.and_then(|range| to.get_mut(range));
-            to.ok_or_else(|| Error::Shape(format!("{} bytes at {offset} of {len}", bytes.len())))?
-                .copy_from_slice(bytes);
-            Ok(())
-        })
+        let range = self.0.within(offset, bytes.len())?;
+        self.0.change_at(&range, |to| to.copy_from_slice(bytes));
+        Ok(())
+    }
+
+    /// `fill` writes the bytes of a part of a block where they are, and others beside them, which are then copied there.
+    fn write_with(
+        &self,
+        offset: usize,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        let range = self.0.within(offset, len)?;
+        if matches!(self.0.memory.bytes, Bytes::Divided(..)) {
+            return self.0.change_at(&range, fill);
+        }
+        let mut bytes = vec![0; len];
+        fill(&mut bytes)?;
+        self.write(offset, &bytes)
     }
 }
 
@@ -641,7 +701,7 @@ unsafe impl Pins for Backend {
     fn bytes(pinned: &Pinning) -> (NonNull<u8>, usize) {
         match &pinned.0.bytes {
             Bytes::Pinned(raw) => (raw.base, raw.len),
-            Bytes::Owned(_) => unreachable!("pinned memory"),
+            Bytes::Owned(_) | Bytes::Divided(..) => unreachable!("pinned memory"),
         }
     }
 
@@ -657,11 +717,47 @@ unsafe impl Pins for Backend {
                 "bytes {range:?} of a pinned memory of {len}"
             )));
         }
-        pinned.0.reach.add(range.end);
+        pinned.0.reach.add(&range);
         Ok(Buffer::of(Part {
             memory: Arc::clone(&pinned.0),
+            counted: range.clone(),
             range,
             _owner: Some(Arc::new(owner)),
+        }))
+    }
+}
+
+/// A block of host memory: [`Blocks`]' on the CPU.
+pub struct Block(Arc<Memory>);
+
+impl fmt::Debug for Block {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Block").finish_non_exhaustive()
+    }
+}
+
+impl Blocks for Backend {
+    type Block = Block;
+
+    fn largest_block(&self) -> usize {
+        isize::MAX.unsigned_abs() - COPY_BLOCK
+    }
+
+    fn block(&self, len: usize) -> Result<Block> {
+        let memory = Memory {
+            bytes: Bytes::Divided(Raw::zeroed(len)?, Access::default()),
+            reach: Reach::new(len),
+        };
+        Ok(Block(Arc::new(memory)))
+    }
+
+    fn take(block: &Block, range: Range<usize>) -> Result<Buffer> {
+        let counted = block.0.reach.take(&range)?;
+        Ok(Buffer::of(Part {
+            memory: Arc::clone(&block.0),
+            range,
+            counted,
+            _owner: None,
         }))
     }
 }

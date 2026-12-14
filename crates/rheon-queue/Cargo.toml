@@ -1,6 +1,6 @@
 [package]
 name = "rheon-queue"
-description = "What rheon's GPU queues share apart from encoding: the worker, in-order resolution and access to memory."
+description = "What rheon's GPU queues share apart from encoding: the worker, in-order resolution and access to memory, which any backend may use."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -64,7 +64,7 @@ mod macos {
         quant_mlx::{Affine, palette},
         safetensors::Checkpoint,
     };
-    use rheon_arch_glm5::{Config, GlmExperts, expert_names, family::Experts};
+    use rheon_arch_glm5::{Config, GlmExperts, expert_names, family};
     use rheon_bench::{protocol::Device, stats};
     use serde_json::{Value, json};
 
@@ -156,6 +156,9 @@ mod macos {
             n => Ok(n),
         }
     }
+
+    /// The checkpoint's experts.
+    type Experts = family::Experts<Affine>;
 
     /// A folder's experts: those it holds, by layer, in a catalog of their own.
     struct Copy<T> {
@@ -258,7 +261,11 @@ mod macos {
                 .ok_or("a layer the folder holds none of")?;
             let (mut groups, mut rebuilt) = (HashMap::new(), HashSet::new());
             for name in names.iter().flatten() {
-                let Some(decoded) = self.format.matrix(&*self.checkpoint, name)?.decoded()? else {
+                let Some(decoded) = self
+                    .format
+                    .matrix(&*self.checkpoint, name, None)?
+                    .decoded()?
+                else {
                     continue;
                 };
                 let [scales, biases] = decoded.groups()?;

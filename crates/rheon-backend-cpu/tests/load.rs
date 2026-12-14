@@ -105,7 +105,7 @@ where
         format,
         source: &source,
     };
-    let stored = format.matrix(&source, name).unwrap();
+    let stored = format.matrix(&source, name, None).unwrap();
     let row = |r: usize| stored.rows(r..r + 1).unwrap().values().unwrap();
     // Interleaved: rows 2 and 3, then 0.
     let matrix = loader.rows(name, [ROWS, COLS], &[2..4, 0..1]).unwrap();

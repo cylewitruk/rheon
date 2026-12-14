@@ -24,6 +24,8 @@ pub struct Model {
     pub family: Option<String>,
     /// A folder of the routed experts, for a family that reads one.
     pub experts: Option<PathBuf>,
+    /// The format the tensors are stored in, if not told by them.
+    pub stored_as: Option<String>,
     /// A host's settings file.
     pub settings: Option<PathBuf>,
     /// Each `--set`, in order.
@@ -152,16 +154,19 @@ pub struct Migrate {
 
 /// The usage, for errors.
 pub const USAGE: &str = "\
-rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--experts DIR] [--text DIR]
+rheon run     --model DIR [--family NAME] [--role alone|lead|helper] [--experts DIR] [--stored-as affine|dense] [--text DIR]
               [--prompt FILE | --conversation FILE.json | --input-tokens FILE.tok] [--raw]
               [--output FILE] [--reasoning FILE] [--calls FILE] [--output-tokens FILE.tok] [--report FILE.json]
               [--max-tokens N] [--greedy] [--seed N] [--top-k N] [--warm] [--thinking LEVEL]
               [--settings HOST.toml] [--set path=value]...
-rheon serve   --model DIR [--family NAME] [--role alone|lead] [--text DIR] [--experts DIR] [--id NAME] [--alias NAME]...
+rheon serve   --model DIR [--family NAME] [--role alone|lead] [--experts DIR] [--stored-as affine|dense] [--text DIR]
+              [--id NAME] [--alias NAME]...
               [--address HOST:PORT] [--context IDS] [--queue N] [--body-limit BYTES] [--buffer CHUNKS] [--send-budget-ms MS]
               [--held N] [--sealing-key FILE] [--mark-prefix true|false] [--traces FILE] [--settings HOST.toml] [--set path=value]...
-rheon migrate --model DIR --to DIR [--family NAME] [--experts DIR] [--settings HOST.toml] [--set path=value]...
-rheon verify  --model DIR --to DIR [--family NAME] [--experts DIR] [--settings HOST.toml] [--set path=value]...";
+rheon migrate --model DIR --to DIR [--family NAME] [--experts DIR] [--stored-as affine|dense] [--settings HOST.toml]
+              [--set path=value]...
+rheon verify  --model DIR --to DIR [--family NAME] [--experts DIR] [--stored-as affine|dense] [--settings HOST.toml]
+              [--set path=value]...";
 
 /// What the arguments gave, before the command is put together.
 #[derive(Default)]
@@ -179,7 +184,14 @@ struct Given {
 }
 
 /// The options every command takes.
-const MODEL: &[&str] = &["--model", "--family", "--experts", "--settings", "--set"];
+const MODEL: &[&str] = &[
+    "--model",
+    "--family",
+    "--experts",
+    "--stored-as",
+    "--settings",
+    "--set",
+];
 /// `run`'s own.
 const RUN: &[&str] = &[
     "--role",
@@ -229,6 +241,7 @@ impl Given {
             "--model" => self.model_dir = Some(path()),
             "--family" => self.model.family = Some(value),
             "--experts" => self.model.experts = Some(path()),
+            "--stored-as" => self.model.stored_as = Some(value),
             "--settings" => self.model.settings = Some(path()),
             "--set" => self.model.changes.push(value),
             "--role" => {

@@ -1,11 +1,12 @@
 //! Expert store trait, slots, fills and leases.
 //!
-//! A [`Slot`] holds one expert's buffer, which it allocates itself, so no writer to it exists outside the
-//! slot. A store keeps exactly one `Arc<Slot>` per slot. Every [`Fill`] (an in-flight load) and every
-//! [`Lease`] (a reader) holds another. [`Slot::assign`] needs the store's `Arc` to be the only one, and the
-//! buffer not to be [in use](DeviceBuffer::in_use) by any queued command. So a slot can't be reassigned
-//! while a load is still writing it or any reader (a lease, or a command that read the buffer through one)
-//! still uses it, and a late write can never land in a newer expert.
+//! A [`Slot`] holds one expert's buffer: one that it allocates, or that it is given while nothing uses it, such as a
+//! [part of a block](crate::Blocks), so that no writer to it exists outside the slot. A store keeps exactly one
+//! `Arc<Slot>` per slot. Every [`Fill`] (an in-flight load) and every [`Lease`] (a reader) holds another.
+//! [`Slot::assign`] needs the store's `Arc` to be the only one, and the buffer not to be
+//! [in use](DeviceBuffer::in_use) by any queued command. So a slot can't be reassigned while a load is still writing it
+//! or any reader (a lease, or a command that read the buffer through one) still uses it, and a late write can never land
+//! in a newer expert. A slot that its store drops keeps its buffer until the last of those has gone.
 //!
 //! Writes go only through a fill's [`Writer`](DeviceBuffer::Writer). The fill's completion is created by
 //! [`Slot::assign`] itself, so readers always wait on the load that writes the slot.
@@ -171,11 +172,13 @@ struct Assignment<B: Backend> {
     loaded: B::Completion,
 }
 
-/// One store slot: an expert-sized buffer and its current assignment.
+/// One store slot: a buffer for an expert, and its current assignment.
 #[derive(Debug)]
 pub struct Slot<B: Backend> {
     index: u32,
     assignment: Option<Assignment<B>>,
+    /// Held by each lease too.
+    leases: Arc<()>,
     buffer: B::Buffer,
 }
 
@@ -183,10 +186,23 @@ impl<B: Backend> Slot<B> {
     /// Creates an unassigned slot with storage for `desc`. The store must keep the returned `Arc` as its
     /// only reference.
     pub fn new(backend: &B, index: u32, desc: &TensorDesc) -> Result<Arc<Self>> {
+        Self::over(index, backend.alloc(desc)?)
+    }
+
+    /// Creates an unassigned slot over `buffer`, which holds anything: a [part of a block](crate::Blocks::take), say. The store must
+    /// keep the returned `Arc` as its only reference.
+    ///
+    /// Fails with [`Error::Pinned`] if the buffer is [in use](DeviceBuffer::in_use): whoever has a writer could write what a fill
+    /// has.
+    pub fn over(index: u32, buffer: B::Buffer) -> Result<Arc<Self>> {
+        if buffer.in_use() {
+            return Err(Error::Pinned);
+        }
         Ok(Arc::new(Self {
             index,
             assignment: None,
-            buffer: backend.alloc(desc)?,
+            leases: Arc::default(),
+            buffer,
         }))
     }
 
@@ -261,6 +277,7 @@ impl<B: Backend> Slot<B> {
         Ok(Lease {
             key: assignment.key,
             loaded: assignment.loaded.clone(),
+            counted: Arc::clone(&slot.leases),
             slot: Arc::clone(slot),
             tag: None,
         })
@@ -284,10 +301,11 @@ impl<B: Backend> Fill<B> {
         self.key
     }
 
-    /// Whether a lease pins the slot. One may be taken at any time through the store's reference to it.
+    /// Whether a lease pins the slot, also one that its store has let go of. One may be taken at any time through the store's
+    /// reference to it.
     pub fn is_leased(&self) -> bool {
-        // The store's reference, and this one.
-        Arc::strong_count(&self.slot) > 2
+        // Beside the slot's own.
+        Arc::strong_count(&self.slot.leases) > 1
     }
 
     /// A lease on the slot it fills, which waits for this load.
@@ -319,6 +337,8 @@ impl<B: Backend> Fill<B> {
 pub struct Lease<B: Backend> {
     key: ExpertKey,
     loaded: B::Completion,
+    /// Counts it among its slot's.
+    counted: Arc<()>,
     slot: Arc<Slot<B>>,
     tag: Option<Arc<LeaseTag>>,
 }
@@ -328,6 +348,7 @@ impl<B: Backend> Clone for Lease<B> {
         Self {
             key: self.key,
             loaded: self.loaded.clone(),
+            counted: Arc::clone(&self.counted),
             slot: Arc::clone(&self.slot),
             tag: self.tag.clone(),
         }
@@ -475,8 +496,10 @@ pub trait ExpertStore<B: Backend>: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Pins the experts of `layer` that the store means to keep, and that are loaded, by ascending number: while at least `need` of its
-    /// rooms are left that nothing pins. By default none. Others may still take those rooms before they're asked for.
+    /// Pins the experts of `layer` that the store means to keep, and that are loaded, by ascending number: only as many as leave room,
+    /// by dropping what nothing pins, for any `need` experts of the layer, whatever their sizes, each in one piece. By default none.
+    /// Others may still take that room before it's asked for: a caller that finds none asks once more without these pins, and then
+    /// fails.
     fn kept(&self, layer: u16, need: usize) -> Result<Vec<Lease<B>>> {
         let _ = (layer, need);
         Ok(Vec::new())

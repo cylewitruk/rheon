@@ -23,8 +23,10 @@ use std::{
 #[cfg(target_os = "macos")]
 use std::{io, os::fd::AsRawFd as _};
 
-use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, RecordLayout, Result, TensorDesc};
-use rheon_experts::{Reader, Stacks};
+use rheon_core::{
+    Error, ExpertCatalog, ExpertKey, Experts, QuantFormat as _, RecordLayout, Result, TensorDesc,
+};
+use rheon_experts::{Reader, Stacks, Ways};
 use rheon_weights_safetensors::{Places, value_size};
 
 mod aligned;
@@ -34,6 +36,7 @@ mod tables;
 
 pub use aligned::Reads;
 use aligned::{Counts, Shard};
+use contiguous::Manifest;
 pub use sources::{Contiguous, Origin, Safetensors, Source};
 pub use tables::{DiskRows, Gather, Reading, RowReads};
 
@@ -46,6 +49,8 @@ pub struct Disks<X: Experts> {
     whole: HashSet<ExpertKey>,
     /// Whether experts a source holds in one run are read as one.
     whole_records: bool,
+    /// Every way in which a source may keep experts.
+    ways: Ways,
     /// The sources, in the order added.
     sources: Vec<Added>,
 }
@@ -59,6 +64,8 @@ struct Part {
 /// A source added: its files, and where each expert it holds is in them.
 struct Added {
     files: Box<[Shard<File>]>,
+    /// How it has the experts.
+    stacks: Stacks,
     parts: HashMap<ExpertKey, Box<[Part]>>,
     /// The experts it holds in one run.
     in_one: HashSet<ExpertKey>,
@@ -149,11 +156,6 @@ impl<X: Experts> Disks<X> {
         chosen.ok_or_else(|| Error::InvalidConfig(format!("no {key:?} here")))
     }
 
-    /// Whether some source holds all of `key`'s tensors.
-    pub fn has(&self, key: ExpertKey) -> bool {
-        self.held.contains(&key)
-    }
-
     /// Bytes read from each source, in the order added.
     pub fn bytes(&self) -> Vec<u64> {
         let bytes = (self.sources.iter()).map(|source| source.bytes.load(Ordering::Relaxed));
@@ -182,6 +184,11 @@ impl<X: Experts> Reader for Disks<X> {
             .map(RecordLayout::size)
             .max()
             .unwrap_or(0)
+    }
+
+    /// Whether some source holds all of its tensors.
+    fn has(&self, key: ExpertKey) -> bool {
+        self.held.contains(&key)
     }
 
     fn parts(&self, key: ExpertKey) -> Result<Vec<Range<usize>>> {
@@ -339,10 +346,10 @@ const fn skip_cache(_: &File) -> Result<()> {
 
 /// Where tensor `name` is. It is a tensor of its own, or a slice of a stacked one.
 fn place<'a>(places: &'a Places, stacks: &Stacks, name: &str) -> Option<Located<'a>> {
-    if let Some(own) = located(places, name) {
+    if let Some(own) = located(places, &stacks.housed(name)) {
         return Some(own);
     }
-    let slice = stacks.resolve(name, |stacked| places.get(stacked).map(|p| p.desc.clone()))?;
+    let slice = stacks.resolve(name, |stacked| Some(places.get(stacked)?.desc.clone()))?;
     let stacked = places.get(&slice.tensor)?;
     let start = stacked.range.start + u64::try_from(slice.range.start).ok()?;
     let end = stacked.range.start + u64::try_from(slice.range.end).ok()?;
@@ -352,6 +359,57 @@ fn place<'a>(places: &'a Places, stacks: &Stacks, name: &str) -> Option<Located<
         range: start..end,
         raw: None,
     })
+}
+
+/// The names of each expert's matrices in `catalog`.
+fn matrices_of<X: Experts>(catalog: &ExpertCatalog<X>) -> Vec<&[String]> {
+    (catalog.keys())
+        .filter_map(|key| catalog.matrices(key).ok())
+        .collect()
+}
+
+/// How the folder whose tensors are `places` has the experts of `catalog`, which may be in any of `ways`: as the most are whole, each
+/// tensor that the catalog names there; else as it has parts of the most; else each on its own, as named.
+fn found<X: Experts>(catalog: &ExpertCatalog<X>, places: &Places, ways: &Ways) -> Stacks {
+    let experts: Vec<&[String]> = (catalog.keys())
+        .filter_map(|key| catalog.tensors(key).ok())
+        .collect();
+    let whole = |way: &Stacks| {
+        let there = |name: &String| place(places, way, name).is_some();
+        let whole = experts.iter().filter(|expert| expert.iter().all(there));
+        whole.count()
+    };
+    let parts = || {
+        let tensors = places.tensors().map(|(name, _)| name);
+        ways.find_parts(&matrices_of(catalog), tensors, X::Quant::matrix_of)
+    };
+    (ways.find(experts.len(), whole).or_else(parts)).unwrap_or_else(|| ways.each())
+}
+
+/// How the contiguous copy whose tensors are `places` has the experts of `catalog`, by its experts' shards alone: those `manifest` names.
+fn found_in_copy<X: Experts>(
+    catalog: &ExpertCatalog<X>,
+    (places, manifest): (&Places, &Manifest),
+    ways: &Ways,
+) -> Stacks {
+    let shards: HashSet<&str> = manifest.shards.iter().map(|s| s.name.as_str()).collect();
+    let tensors = (places.tensors())
+        .filter(|(_, file)| shards.contains(places.files()[*file].as_str()))
+        .map(|(name, _)| name);
+    ways.find_parts(&matrices_of(catalog), tensors, X::Quant::matrix_of)
+        .unwrap_or_else(|| ways.each())
+}
+
+/// `catalog` as a folder with `stacks` has its experts, each on its own.
+fn housed<'c, X: Experts>(
+    catalog: &'c Arc<ExpertCatalog<X>>,
+    stacks: &Stacks,
+) -> Cow<'c, Arc<ExpertCatalog<X>>> {
+    if stacks.home().is_none() {
+        return Cow::Borrowed(catalog);
+    }
+    let there = catalog.renamed(|name| stacks.housed(name).into_owned());
+    Cow::Owned(Arc::new(there))
 }
 
 /// Where a tensor of its own is: its file, type and shape, and bytes there; one of a type without a [`DType`](rheon_core::DType) is its
@@ -401,7 +459,7 @@ mod tests {
     };
 
     use rheon_core::{DType, Error, ExpertCatalog, Result, TensorDesc, TensorView};
-    use rheon_experts::{Reader as _, Stacks};
+    use rheon_experts::{Reader as _, Ways};
     use rheon_weights_safetensors::{Laid, header, write as safetensors_write};
 
     use super::{
@@ -440,7 +498,7 @@ mod tests {
             experts: experts.map(|e| e.iter().map(|&e| key(e)).collect()),
             ..Writing::default()
         };
-        contiguous::write(catalog, source, &Stacks::default(), &dest, &writing).unwrap();
+        contiguous::write(catalog, source, &Ways::default(), &dest, &writing).unwrap();
         dest
     }
 
@@ -563,13 +621,13 @@ mod tests {
         )
         .unwrap();
         assert_matches!(
-            contiguous::verify(&copy, &catalog, source.path(), &Stacks::default()),
+            contiguous::verify(&copy, &catalog, source.path(), &Ways::default()),
             Err(Error::InvalidConfig(m)) if m.contains("has changed")
         );
         // The same of the source's: put the copy's byte back, change the checkpoint's last.
         file.write_all_at(&record(&catalog, 0)[..1], held.start)
             .unwrap();
-        contiguous::verify(&copy, &catalog, source.path(), &Stacks::default()).unwrap();
+        contiguous::verify(&copy, &catalog, source.path(), &Ways::default()).unwrap();
         let last = source.path().join("b.safetensors");
         let source_file = OpenOptions::new()
             .read(true)
@@ -587,7 +645,7 @@ mod tests {
         )
         .unwrap();
         assert_matches!(
-            contiguous::verify(&copy, &catalog, source.path(), &Stacks::default()),
+            contiguous::verify(&copy, &catalog, source.path(), &Ways::default()),
             Err(Error::InvalidConfig(m)) if m.contains("has changed")
         );
     }
@@ -760,7 +818,7 @@ mod tests {
         // A copy of it verifies, its padding zeros.
         let beside = TempDir::new("ssd-one-run-copy");
         let copy = copied(&catalog, source.path(), &beside, Some(&[2]));
-        contiguous::verify(&copy, &catalog, source.path(), &Stacks::default()).unwrap();
+        contiguous::verify(&copy, &catalog, source.path(), &Ways::default()).unwrap();
         let held = contiguous::check(&copy, &catalog).unwrap().records[&key(2)];
         let shard = copy.join(&contiguous::manifest(&copy).unwrap().shards[held.file].name);
         let mut padding = [0xFF; 10];

@@ -1,0 +1,479 @@
+//! What another crate brings is heard as the builder's own is: a family that reads its config in a way of its own and leaves some of a
+//! folder's tensors unread, and a format that names the parts of its matrices in a way of its own.
+
+#![cfg(unix)]
+
+use std::{collections::BTreeMap, fs, path::Path, sync::Arc, thread};
+
+use rheon::{
+    Backend, DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Engine, Error, ExpertArithmetic,
+    ExpertCatalog, ExpertKey, ExpertStore, Files, FromFiles, LayerNames, Listed, QuantFormat,
+    Result, TensorDesc, TensorFile, TensorSource, Unchanged,
+    builder::tensors::{VisitForm, find_form},
+    cpu,
+    experts_ssd::contiguous::{Manifest, Progress},
+    experts_store::Home,
+    family::{
+        self, ExpertParts, Family, Form, LoadRouted, Loaded, Migrate, Opened, Reads, Release,
+        Routed, Size, Sizes, Tensors, tagged_as,
+    },
+    migrate::MigrateSettings,
+    predict::Gate,
+    quant_mlx::{Affine, AffineParams},
+    safetensors::Checkpoint,
+    settings::{self, Layers, Settings},
+    testing::{
+        self, Config, MadeUpFamily, MadeUpRouted, Options, ROUTED, ROUTED_PRESET,
+        forms::{Said, copies, folder, said},
+        weights,
+    },
+    transport::inproc,
+};
+use rheon_testing::folder::Folder;
+use serde_json::{Value, json};
+
+/// The prompt every run reads.
+const PROMPT: [u32; 10] = [1, 70, 33, 202, 8, 104, 6, 1, 33, 250];
+/// Tokens decoded after it, at most.
+const NEW: usize = 8;
+
+/// The made-up family, its config in the `text_config` of a document that says nothing else of it, its folders with a tower of images.
+struct Nested;
+
+impl Family for Nested {
+    const NAME: &'static str = "nested";
+    type Config = Config;
+    type Options = Options;
+
+    fn config(document: &Value) -> Result<Config> {
+        MadeUpFamily::config(&document["text_config"])
+    }
+
+    fn experts(config: &Config, options: &Options, home: Home) -> Result<Vec<LayerNames>> {
+        MadeUpFamily::experts(config, options, home)
+    }
+
+    fn reads(config: &Config, options: &Options) -> impl Fn(&str) -> Reads {
+        let text = MadeUpFamily::reads(config, options);
+        move |name| {
+            if name.starts_with("tower.") {
+                Reads::Nothing
+            } else {
+                text(name)
+            }
+        }
+    }
+}
+
+/// Its model, [`MadeUpRouted`]'s in all else.
+struct NestedRouted;
+
+impl family::Model for NestedRouted {
+    type Family = Nested;
+    type Kind = Routed;
+
+    fn tagged(document: &Value) -> bool {
+        tagged_as(document, &["nested"], &[ROUTED])
+    }
+}
+
+impl<B: Backend, Q: FromFiles> LoadRouted<B, Q> for NestedRouted
+where
+    MadeUpRouted: LoadRouted<B, Q>,
+{
+    type Experts = <MadeUpRouted as LoadRouted<B, Q>>::Experts;
+    type Model<S: ExpertStore<B> + 'static> = <MadeUpRouted as LoadRouted<B, Q>>::Model<S>;
+    type Prepared<'a, T: TensorSource + 'a> = <MadeUpRouted as LoadRouted<B, Q>>::Prepared<'a, T>;
+    type Score = <MadeUpRouted as LoadRouted<B, Q>>::Score;
+    type Pick = <MadeUpRouted as LoadRouted<B, Q>>::Pick;
+
+    fn prepare<'a, T: TensorSource + 'a>(
+        tensors: Opened<'a, T, Q>,
+        config: (Config, &Value),
+        options: &Options,
+    ) -> Result<Self::Prepared<'a, T>> {
+        <MadeUpRouted as LoadRouted<B, Q>>::prepare(tensors, config, options)
+    }
+
+    fn opened<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Self::Prepared<'a, T>,
+    ) -> &'p Opened<'a, T, Q> {
+        <MadeUpRouted as LoadRouted<B, Q>>::opened(prepared)
+    }
+
+    /// What the made-up model shares, by a name that a format's might have too.
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value {
+        json!({"arithmetic": <MadeUpRouted as LoadRouted<B, Q>>::shared(prepared)})
+    }
+
+    fn catalog<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+        source: &impl TensorSource,
+    ) -> Result<ExpertCatalog<Self::Experts>> {
+        <MadeUpRouted as LoadRouted<B, Q>>::catalog(prepared, source)
+    }
+
+    fn runs<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>, key: ExpertKey) -> bool {
+        <MadeUpRouted as LoadRouted<B, Q>>::runs(prepared, key)
+    }
+
+    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
+        prepared: &'p Self::Prepared<'a, T>,
+    ) -> &'p impl ExpertArithmetic<Self::Experts> {
+        <MadeUpRouted as LoadRouted<B, Q>>::arithmetic(prepared)
+    }
+
+    fn top<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> usize {
+        <MadeUpRouted as LoadRouted<B, Q>>::top(prepared)
+    }
+
+    fn routers<'a, T: TensorSource + 'a>(
+        prepared: &Self::Prepared<'a, T>,
+    ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>> {
+        <MadeUpRouted as LoadRouted<B, Q>>::routers(prepared)
+    }
+
+    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
+        backend: Arc<B>,
+        prepared: &Self::Prepared<'a, T>,
+        parts: ExpertParts<Self::Experts, S>,
+    ) -> Result<Loaded<B, Self::Model<S>>> {
+        <MadeUpRouted as LoadRouted<B, Q>>::load(backend, prepared, parts)
+    }
+}
+
+/// A folder of the nested model, of `file`'s tensors.
+fn nested(file: &TensorFile) -> Folder {
+    let mut text = serde_json::to_value(Config::routed()).unwrap();
+    text["model_type"] = ROUTED.into();
+    let document = json!({"model_type": "nested", "text_config": text});
+    folder("nested", &document.to_string(), file)
+}
+
+fn settings() -> Settings {
+    Layers::new().toml(ROUTED_PRESET).settings().unwrap()
+}
+
+/// What the nested model in `dir` says alone.
+fn alone(dir: &Path) -> Said {
+    let tensors = Checkpoint::read(dir).unwrap();
+    let mut ready = Engine::for_model::<NestedRouted>()
+        .with_tensors(Tensors::new(dir, &tensors).stored_as::<Dense>())
+        .using_backend(cpu::Backend::new())
+        .with_settings(settings())
+        .build()
+        .unwrap();
+    let got = said(ready.engine(), &PROMPT, NEW);
+    ready.finish(Ok(got)).unwrap()
+}
+
+#[test]
+fn ranks_read_each_others_config_as_their_family_reads_its_own() {
+    let made = nested(&weights(&Config::routed()));
+    let want = alone(&made.0);
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let builder = || {
+        Engine::for_model::<NestedRouted>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+            .using_backend(cpu::Backend::new())
+            .with_settings(settings())
+    };
+    let (asks, answers) = inproc::link();
+    let (got, served) = thread::scope(|scope| {
+        let serving = scope.spawn(|| builder().serving_over(answers).serve_experts());
+        let built = builder().routing_over(asks, |ranks| ranks).build();
+        let got = built.and_then(|mut ready| {
+            let got = said(ready.engine(), &PROMPT, NEW);
+            ready.finish(Ok(got))
+        });
+        (got, serving.join().unwrap())
+    });
+    assert_eq!(got.unwrap(), want);
+    assert!(served.unwrap().answered > 0);
+}
+
+/// What a family shares is its own, whatever it calls it: a format's arithmetic is told beside it.
+#[test]
+fn ranks_agree_on_what_a_family_calls_its_arithmetic() {
+    let made = nested(&weights(&Config::routed()));
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let builder = |clamp: &str| {
+        let layers = Layers::new().toml(ROUTED_PRESET).change(clamp).unwrap();
+        Engine::for_model::<NestedRouted>()
+            .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Dense>())
+            .using_backend(cpu::Backend::new())
+            .with_settings(layers.settings().unwrap())
+    };
+    let (asks, answers) = inproc::link();
+    let (routed, served) = thread::scope(|scope| {
+        let serving = scope.spawn(|| {
+            let serving = builder("model.clamp=2.5").serving_over(answers);
+            serving.serve_experts().map(drop)
+        });
+        let built = builder("model.clamp=1.5").routing_over(asks, |ranks| ranks);
+        let routed = built.build().and_then(|ready| ready.finish(Ok(())));
+        (routed, serving.join().unwrap())
+    });
+    for got in [routed, served] {
+        let why = got.unwrap_err().to_string();
+        for part in ["arithmetic differ", "1.5", "2.5"] {
+            assert!(why.contains(part), "{why}: {part}");
+        }
+    }
+}
+
+/// The name of the format it visits.
+struct Name;
+
+impl<Q: FromFiles> VisitForm<Q> for Name {
+    type Output = &'static str;
+
+    fn visit(self) -> &'static str {
+        Q::NAME
+    }
+}
+
+/// Adds tensor `name` of `shape`, of zeros.
+fn put(file: &mut TensorFile, name: &str, dtype: DType, shape: &[usize]) {
+    let desc = TensorDesc::new(dtype, shape);
+    let bytes = vec![0; desc.byte_len()];
+    file.insert(name.into(), desc, bytes).unwrap();
+}
+
+#[test]
+fn tensors_that_a_family_leaves_unread_tell_nothing_and_are_not_refused() {
+    let plain = weights(&Config::routed());
+    let want = alone(&nested(&plain).0);
+    let mut tower = TensorFile::default();
+    put(&mut tower, "tower.blocks.0.weight", DType::F32, &[2, 32]);
+    let four = AffineParams::new(4, 32).unwrap();
+    let [mut tower, _] = copies(&tower, four, DType::F32, |_| true);
+    // One in no form at all too.
+    put(&mut tower, "tower.odd.weight", DType::U8, &[2, 32]);
+    let mut file = plain;
+    file.tensors.extend(tower.tensors);
+    let made = nested(&file);
+    assert_eq!(alone(&made.0), want);
+    let tensors = Tensors::new(&made.0, &file);
+    let (config, _) = tensors.config::<NestedRouted>().unwrap();
+    let found = find_form::<NestedRouted, (Dense, Affine), _, _>(
+        &tensors,
+        (&config, &Options::default()),
+        None,
+        Name,
+    );
+    assert_eq!(found.unwrap(), "dense");
+}
+
+/// Matrices of `f32` whose one tensor is called `qweight`; others as [`Dense`] has them.
+#[derive(Clone, Debug)]
+struct Renamed;
+
+impl QuantFormat for Renamed {
+    const NAME: &'static str = "renamed";
+    type Layout = DenseLayout;
+    type Tensors<'a> = DenseTensors<'a>;
+    type Encoding = Unchanged;
+
+    fn unquantized(matrix: DenseMatrix<'_>) -> DenseTensors<'_> {
+        Dense::unquantized(matrix)
+    }
+
+    fn part_names(_: &DenseLayout, name: &str) -> Vec<String> {
+        vec![format!("{name}.qweight")]
+    }
+
+    fn matrix_of(tensor: &str) -> Option<&str> {
+        (tensor.strip_suffix(".qweight")).or_else(|| Dense::matrix_of(tensor))
+    }
+
+    fn matrix<'a>(
+        &self,
+        source: &'a impl TensorSource,
+        name: &str,
+        cols: Option<usize>,
+    ) -> Result<DenseTensors<'a>> {
+        match source.tensor(&format!("{name}.qweight")) {
+            Some(weight) => Ok(DenseTensors::Plain(DenseMatrix::new(weight)?)),
+            None => Dense.matrix(source, name, cols),
+        }
+    }
+
+    fn held(source: &impl TensorSource, name: &str) -> Option<bool> {
+        match source.tensor(&format!("{name}.qweight")) {
+            Some(weight) => (weight.desc().dtype == DType::F32).then_some(true),
+            None => Dense::held(source, name),
+        }
+    }
+
+    fn row_type(layout: &DenseLayout) -> DType {
+        Dense::row_type(layout)
+    }
+
+    fn encoding(_: &str) -> Result<Unchanged> {
+        Ok(Unchanged)
+    }
+}
+
+impl FromFiles for Renamed {
+    fn from_files(_: &Files<'_>, _: Option<&Self>) -> Result<Self> {
+        Ok(Self)
+    }
+
+    fn agrees(&self, _: &impl TensorSource, _: &str, _: Option<usize>) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_format_says_which_tensors_are_parts_of_its_matrices() {
+    let config = Config::routed();
+    let mut file = weights(&config);
+    let dir = Path::new("nowhere");
+    let find = |file: &TensorFile| {
+        let tensors = Tensors::new(dir, file);
+        find_form::<MadeUpRouted, (Dense, Renamed), _, _>(
+            &tensors,
+            (&config, &Options::default()),
+            None,
+            Name,
+        )
+    };
+    assert_eq!(find(&file).unwrap(), "dense");
+    let weight = file.tensors.remove("head.weight").unwrap();
+    file.insert("head.qweight".into(), weight.0, weight.1.clone())
+        .unwrap();
+    assert_eq!(find(&file).unwrap(), "renamed");
+    // One of another type than its is named, as it is stored.
+    let (mut desc, bytes) = file.tensors.remove("head.qweight").unwrap();
+    desc.dtype = DType::I32;
+    file.insert("head.qweight".into(), desc, bytes).unwrap();
+    let Err(Error::InvalidConfig(why)) = find(&file) else {
+        panic!("a form of nothing")
+    };
+    assert!(why.contains("head is stored as qweight of I32"), "{why}");
+}
+
+/// A model that answers everything that a trait has a default for in a way of its own.
+struct Odd;
+
+impl family::Model for Odd {
+    type Family = MadeUpFamily;
+    type Kind = Routed;
+    const NAME: &'static str = "odd";
+    const OWN_EXPERTS: bool = true;
+
+    fn tagged(document: &Value) -> bool {
+        document["odd"] == Value::Bool(true)
+    }
+
+    fn fits(config: &Config) -> bool {
+        config.experts == 6
+    }
+
+    fn check(config: &Config) -> Result<()> {
+        if config.top == 2 {
+            return Ok(());
+        }
+        Err(Error::InvalidConfig(format!("odd of top {}", config.top)))
+    }
+
+    fn options(_: &mut Settings) -> settings::Result<Options> {
+        Ok(Options { clamp: Some(1.5) })
+    }
+
+    fn migrating(config: &Config, options: &Options) -> Options {
+        let more = f32::from(u8::try_from(config.layers).unwrap());
+        Options {
+            clamp: options.clamp.map(|clamp| clamp + more),
+        }
+    }
+}
+
+impl Migrate<Dense> for Odd {
+    type Experts = testing::Experts;
+
+    fn every_expert<T: TensorSource>(
+        _: &Opened<'_, T, Dense>,
+        _: Config,
+        _: &Options,
+    ) -> Result<ExpertCatalog<testing::Experts>> {
+        Err(Error::Unsupported("odd's experts"))
+    }
+
+    fn migrate<T: Listed>(
+        _: &Tensors<'_, T, impl Form<Quant = Dense>>,
+        _: &Options,
+        _: &MigrateSettings,
+        _: &Path,
+        _: Option<fn(Progress)>,
+    ) -> Result<Manifest> {
+        Err(Error::Unsupported("odd's migration"))
+    }
+
+    fn verify<T: Listed>(
+        _: &Tensors<'_, T, impl Form<Quant = Dense>>,
+        _: &Options,
+        _: &MigrateSettings,
+        _: &Path,
+    ) -> Result<Manifest> {
+        Err(Error::Unsupported("odd's check"))
+    }
+}
+
+/// The sizes of a release of [`Odd`].
+struct OddSizes;
+
+impl Sizes for OddSizes {
+    type Model = Odd;
+    const NAME: &'static str = "Odd-2";
+
+    fn sizes(config: &Config) -> Vec<Size> {
+        vec![Size::new("layers", config.layers, Config::routed().layers)]
+    }
+}
+
+/// What model `M` answers where a trait has a default, of `config` in the folder `dir`.
+fn answers<M: Migrate<Dense> + family::Model<Family = MadeUpFamily>>(
+    config: &Config,
+    dir: &Path,
+) -> Vec<String> {
+    let file = TensorFile::default();
+    let tensors = Tensors::new(dir, &file).stored_as::<Dense>();
+    let options = M::options(&mut Settings::default()).unwrap();
+    let settings = MigrateSettings::default();
+    let said = |result: Result<Manifest>| result.unwrap_err().to_string();
+    vec![
+        format!("{}", M::OWN_EXPERTS),
+        format!("{}", M::fits(config)),
+        format!("{:?}", M::check(config).map_err(|error| error.to_string())),
+        format!("{:?}", M::migrating(config, &options).clamp),
+        format!("{:?}", options.clamp),
+        said(M::migrate(&tensors, &options, &settings, dir, None)),
+        said(M::verify(&tensors, &options, &settings, dir)),
+    ]
+}
+
+#[test]
+fn a_release_answers_as_its_model_wherever_a_trait_has_a_default() {
+    let dir = Folder::new("odd");
+    for top in [2, 3] {
+        let config = Config {
+            top,
+            ..Config::routed()
+        };
+        let document = serde_json::to_string(&config).unwrap();
+        fs::write(dir.0.join("config.json"), document).unwrap();
+        let [mut own, release] = [
+            answers::<Odd>(&config, &dir.0),
+            answers::<Release<OddSizes>>(&config, &dir.0),
+        ];
+        if top == 3 {
+            // A release checks its config first, also where its model's answers don't.
+            let refused = "invalid config: odd of top 3".to_owned();
+            own[1] = "false".into();
+            own[5..].fill(refused);
+        }
+        assert_eq!(release, own);
+    }
+}

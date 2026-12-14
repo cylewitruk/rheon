@@ -351,6 +351,7 @@ impl<L: JacclLink + 'static, B: Pins> Lands<B> for Link<L, Zero<B, L>> {
         pack: impl FnOnce(&mut [u8]) -> Result<()>,
         until: Option<Instant>,
     ) -> Result<Option<Sending<B, Self>>> {
+        let _open = self.open()?;
         let channels = &self.channels;
         let Some((zero, small)) = self.asking() else {
             return Ok(None);

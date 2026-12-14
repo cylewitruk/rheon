@@ -5,21 +5,28 @@ use std::sync::Arc;
 
 use rheon_backend_metal::{Awake, Backend};
 use rheon_core::Result;
+use rheon_settings::{self as settings, Settings};
 
-use super::{Prepare, sections::HostSettings};
+use super::{Prepare, sections::BackendSettings};
 #[cfg(feature = "transport-apple-rdma")]
-pub use link::{Link, connect};
+pub use link::{AppleRdma, Link};
 
 impl Prepare for Backend {
     type Hold = Option<Awake>;
+    type Settings = BackendSettings;
 
-    fn prepare(self, host: &HostSettings, keep_freed: usize) -> Result<(Arc<Self>, Self::Hold)> {
+    fn settings(settings: &mut Settings, experts: bool) -> settings::Result<BackendSettings> {
+        BackendSettings::read(settings, experts)
+    }
+
+    fn prepare(self, settings: &BackendSettings) -> Result<(Arc<Self>, Self::Hold)> {
+        let host = &settings.host;
         let mut backend = self.with_escaped_decoded_from(host.escaped_decoded_from);
         if let Some(path) = &host.gpu_times {
             backend = backend.with_gpu_times(path)?;
         }
         let backend = Arc::new(backend);
-        backend.keep_freed(keep_freed);
+        backend.keep_freed(settings.keep_freed()?);
         let awake = host.awake.then(|| backend.keep_awake()).transpose()?;
         Ok((backend, awake))
     }
@@ -39,10 +46,13 @@ mod link {
     use rheon_backend_metal::Backend;
     use rheon_core::Result;
     use rheon_parallel_expert::Landing;
-    use rheon_transport_jaccl::{Counts, RdmaLink, Slots, Zero};
+    use rheon_transport_jaccl::{Config, Counts, RdmaBackend, RdmaLink, Slots, Zero};
     use serde_json::{Value, json};
 
-    use crate::builder::{Requesting, ServingLink, sections::LinkSettings};
+    use crate::builder::{
+        MakeRequesting, MakeServing, Requesting, ServingLink, link::MakeLink, parts::failed,
+        sections::LinkSettings,
+    };
 
     /// A link to the other host, its small channel without copies.
     pub type Link = rheon_transport_jaccl::Link<RdmaLink, Zero<Backend, RdmaLink>>;
@@ -58,10 +68,82 @@ mod link {
         }
     }
 
-    /// What makes the link over Thunderbolt RDMA, as JACCL's environment says, its small channel without copies landing in `backend`'s
-    /// memory; `asks` says whether this end sends requests: for the builder's `routing` and `serving`.
-    pub fn connect(asks: bool) -> impl FnOnce(&Arc<Backend>, &LinkSettings) -> Result<Link> {
-        move |backend, settings| Link::connect_zero_copy(slots(settings), asks, backend)
+    /// Makes one link over Thunderbolt RDMA, at either end, its small channel without copies landing in the backend's memory.
+    ///
+    /// A rank reaches one other with it: each of a link's two channels takes a queue pair, and Apple's RDMA gives a process three.
+    #[derive(Clone, Debug)]
+    pub struct AppleRdma(Reaches);
+
+    /// How an end of a link reaches the other.
+    #[derive(Clone, Debug)]
+    enum Reaches {
+        /// As JACCL's environment says.
+        Environment,
+        /// Through this host's `device`, set up at `routing`, where the routing end listens.
+        Direct { device: String, routing: String },
+    }
+
+    impl AppleRdma {
+        /// The link that JACCL's environment says: `JACCL_RANK`, `JACCL_IBV_DEVICES` and `JACCL_COORDINATOR`, read when it connects.
+        pub const fn from_env() -> Self {
+            Self(Reaches::Environment)
+        }
+
+        /// The link through `device`, this host's RDMA device that the other is connected to, set up over the network at `routing`, the
+        /// routing end's `host:port`, and its next port.
+        pub fn direct(device: impl Into<String>, routing: impl Into<String>) -> Self {
+            Self(Reaches::Direct {
+                device: device.into(),
+                routing: routing.into(),
+            })
+        }
+
+        /// Connects the end that sends requests if `asks`, or the one that serves them.
+        fn connect(
+            self,
+            backend: &Arc<Backend>,
+            settings: &LinkSettings,
+            asks: bool,
+        ) -> Result<Link> {
+            let slots = slots(settings);
+            match self.0 {
+                Reaches::Environment => Link::connect_zero_copy(slots, asks, backend),
+                Reaches::Direct { device, routing } => {
+                    let config = pair(&device, routing, asks)?;
+                    let rdma = &mut RdmaBackend::new().map_err(failed)?;
+                    Link::connect_zero_copy_on(rdma, &config, (slots, asks), backend)
+                }
+            }
+        }
+    }
+
+    /// The two ends of a link, the routing one first, which listens at `routing`: this is that one if it `asks`. Each opens only its own
+    /// device, so either names its own both ways.
+    fn pair(device: &str, routing: String, asks: bool) -> Result<Config> {
+        let through = || vec![device.to_owned()];
+        let devices = vec![vec![vec![], through()], vec![through(), vec![]]];
+        let config = Config::new(usize::from(!asks), devices).map_err(failed)?;
+        Ok(config.with_coordinator(routing))
+    }
+
+    impl MakeLink for AppleRdma {
+        type Settings = LinkSettings;
+    }
+
+    impl MakeRequesting<Backend> for AppleRdma {
+        type Link = Link;
+
+        fn requesting(self, backend: &Arc<Backend>, settings: &LinkSettings) -> Result<Link> {
+            self.connect(backend, settings, true)
+        }
+    }
+
+    impl MakeServing<Backend> for AppleRdma {
+        type Link = Link;
+
+        fn serving(self, backend: &Arc<Backend>, settings: &LinkSettings) -> Result<Link> {
+            self.connect(backend, settings, false)
+        }
     }
 
     impl Requesting<Backend> for Link {
@@ -92,6 +174,23 @@ mod link {
 
         fn close(self) -> Result<()> {
             Self::close(self, Some(Instant::now() + CLOSING))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_direct_link_is_a_pair_whose_ends_each_name_their_own_device() {
+            for (asks, rank, device) in [(true, 0, "rdma_en3"), (false, 1, "rdma_en5")] {
+                let config = pair(device, "10.0.0.1:4000".into(), asks).unwrap();
+                assert_eq!((config.rank(), config.size()), (rank, 2));
+                assert!(config.is_valid_mesh());
+                assert_eq!(config.device(0, 1), Some(device));
+                assert_eq!(config.device(1, 0), Some(device));
+                assert_eq!(config.coordinator(), Some("10.0.0.1:4000"));
+            }
         }
     }
 }

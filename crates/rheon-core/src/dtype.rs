@@ -29,6 +29,11 @@ impl DType {
         }
     }
 
+    /// Whether its values are floats.
+    pub const fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F16 | Self::BF16)
+    }
+
     /// `value` rounded to this type, if it is `f16` or `bf16`; else as it is.
     pub fn round(self, value: f32) -> f32 {
         match self {

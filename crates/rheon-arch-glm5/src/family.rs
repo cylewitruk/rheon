@@ -1,27 +1,25 @@
-//! GLM-5 as a family of the builder: the first target, its experts read from the model's files past the system's cache, alone or split
-//! over two ranks, guessing tokens and experts ahead. The reference's tuning is built in ([`REFERENCE`]); each host adds its own paths
-//! and room.
+//! GLM-5 for the builder: its family and its model ([`Glm5`]), whose experts are read from the model's files past the system's cache,
+//! alone or split over ranks, guessing tokens and experts ahead; and GLM-5.3-Flash ([`Glm53Flash`]), with the reference's tuning
+//! for it ([`REFERENCE`]), to which each host adds its own paths and room.
 //!
 //! The routing rank's experts are those its disks hold; every other, the extra layer's included, runs on the rank that serves.
 
-use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use rheon::{
-    Backend, DType, Described, ExpertArithmetic, ExpertCatalog, ExpertKey, LayerNames, Layered,
-    Profile, Result, TensorSource,
+    Backend, DType, Dense, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, FromFiles,
+    LayerNames, Listed, Profile, Result, TensorSource,
     builder::{
-        Store,
-        parts::{self, failed},
-        sections::{
-            EngineSettings, GuessSettings, HostSettings, LinkSettings, LoadSettings,
-            PlacementSettings, StoreSettings,
-        },
+        parts::failed,
+        store::{ExpertFiles, MakeStore, Saved},
         text::{HasText, HasTokenizer, tokenizer_json},
     },
     chat::Result as ChatResult,
-    experts_ssd::contiguous::{self, Manifest, Progress},
-    experts_store::Stacks,
-    family::{ExpertParts, Family, Folder, LoadRouted, Loaded, Migrate, Routed, tagged_as},
+    experts_store::{Home, Stacks},
+    family::{
+        self, ExpertParts, Family, Form, LoadRouted, Loaded, Migrate, Names, Opened, OpenedExperts,
+        Reads, Release, Routed, Size, Sizes, Tensors, cataloged, tagged_as,
+    },
     layers::{
         attn::LatentAttention,
         base::{Add, CopyRows, DecideTokens, Embedding, RmsNorm},
@@ -30,63 +28,39 @@ use rheon::{
         residual::{HyperConnections, Plain, Residual},
         ssm::DeltaAttention,
     },
-    parallel_expert,
     predict::Gate,
-    quant_mlx::Affine,
+    settings::Section,
     tokens::Tokens,
-    transport::Requests,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use rheon::migrate::MigrateSettings;
 
-use crate::{Config, Coverage, Parts, Preset, chat};
+use crate::{Config, Coverage, FeedForwardKind, Parts, Preset, chat};
 
-/// The reference's tuning, in TOML.
+/// The reference's tuning of GLM-5.3-Flash on two Apple hosts, in TOML: the first of the settings' layers.
 pub const REFERENCE: &str = include_str!("../presets/glm5-flash.toml");
 
-/// The model's experts.
-pub type Experts = <Preset<Affine> as Parts>::Experts;
-/// The model on backend `B` over store `S`.
-pub type Model<B, S> = crate::Glm5<B, Preset<Affine>, S>;
-
-/// GLM-5.
-pub struct Glm5;
-
-/// The settings, a section for each part.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Settings {
-    /// The model.
-    pub model: ModelSettings,
-    /// The engine.
-    pub engine: EngineSettings,
-    /// The store of experts.
-    pub store: StoreSettings,
-    /// Guessed experts.
-    pub guesses: GuessSettings,
-    /// The link between the hosts.
-    pub link: LinkSettings,
-    /// Who runs which expert.
-    pub placement: PlacementSettings,
-    /// The host.
-    pub host: HostSettings,
-    /// A migration of the model's folder.
-    pub migrate: MigrateSettings,
-}
+/// The model's experts, in format `Q`.
+pub type Experts<Q> = <Preset<Q> as Parts>::Experts;
+/// The model on backend `B`, its matrices in format `Q`, over store `S`.
+pub type Model<B, Q, S> = crate::Glm5<B, Preset<Q>, S>;
 
 /// How a model's arithmetic rounds.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Rounding {
     /// rheon's own: as seldom as the model's code, or less.
+    #[default]
     Native,
     /// As the engine that runs are replayed from.
     Replay,
 }
 
-/// How the model runs.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// GLM-5's options: how a model of it runs.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct ModelSettings {
     /// How its arithmetic rounds.
     pub profile: Rounding,
@@ -94,179 +68,190 @@ pub struct ModelSettings {
     pub drafts: bool,
 }
 
-impl Family for Glm5 {
+impl Section for ModelSettings {
+    const NAME: &'static str = "model";
+}
+
+/// GLM-5's family.
+pub struct Glm5Family;
+
+impl Family for Glm5Family {
     const NAME: &'static str = "glm5";
-    type Settings = Settings;
-    const PRESET: &'static str = REFERENCE;
     type Config = Config;
+    type Options = ModelSettings;
+
+    /// Wherever a checkpoint keeps its text model, its experts each on their own or stacked as MLX stacks them.
+    fn names() -> Names {
+        Names {
+            own: Some(crate::HOME),
+            homes: Home::USUAL.to_vec(),
+            embedding: "embed_tokens",
+            stacks: vec![Stacks::new("experts", "switch_mlp")],
+        }
+    }
+
+    /// Those of the layers that guess too, whether or not they run.
+    fn experts(config: &Config, _: &ModelSettings, _: Home) -> Result<Vec<LayerNames>> {
+        crate::expert_names::<Experts<Dense>>(config)
+    }
+
+    /// Its text model's alone, the layers that guess included, not the vision tower's.
+    fn reads(config: &Config, _: &ModelSettings) -> impl Fn(&str) -> Reads {
+        let (names, layers) = (Self::names(), config.layers.len() + config.drafts.len());
+        move |name| {
+            let text = names.of_text(name, 0..layers, &["embed_tokens", "norm"]);
+            if !text && !names.of_head(name) {
+                Reads::Nothing
+            } else if name.contains(".mlp.experts.") || name.contains(".mlp.switch_mlp.") {
+                Reads::Expert
+            } else {
+                Reads::Matrix
+            }
+        }
+    }
+}
+
+/// GLM-5, of any size.
+pub struct Glm5;
+
+impl family::Model for Glm5 {
+    type Family = Glm5Family;
     type Kind = Routed;
 
     fn tagged(document: &Value) -> bool {
         tagged_as(document, &["glm5_next"], &["glm5_next_text"])
     }
+}
 
-    fn engine(settings: &Settings) -> &EngineSettings {
-        &settings.engine
-    }
+/// GLM-5.3-Flash.
+pub type Glm53Flash = Release<Glm53FlashSizes>;
 
-    fn host(settings: &Settings) -> &HostSettings {
-        &settings.host
+/// The sizes of [`Glm53Flash`].
+pub struct Glm53FlashSizes;
+
+impl Sizes for Glm53FlashSizes {
+    type Model = Glm5;
+    const NAME: &'static str = "GLM-5.3-Flash";
+
+    fn sizes(config: &Config) -> Vec<Size> {
+        let dense = |(_, feed): &&_| *feed == FeedForwardKind::Dense;
+        let layers = &config.layers;
+        vec![
+            Size::new("num_hidden_layers", layers.len(), 45),
+            Size::new("hidden_size", config.hidden, 4096),
+            Size::new("vocab_size", config.vocab, 154_880),
+            Size::new("n_routed_experts", config.router.experts, 288),
+            Size::new("num_experts_per_tok", config.router.top, 8),
+            Size::new("moe_intermediate_size", config.expert_intermediate, 2048),
+            Size::new("n_shared_experts", config.shared_experts, 1),
+            Size::new(
+                "number of dense layers",
+                layers.iter().filter(dense).count(),
+                3,
+            ),
+            Size::new(
+                "number of dense layers before the others",
+                layers.iter().take_while(dense).count(),
+                3,
+            ),
+            Size::new("intermediate_size", config.intermediate, 12_288),
+        ]
     }
 }
 
 /// A folder of GLM-5, read once.
-pub struct Prepared<'a, T> {
-    folder: Folder<'a, T>,
-    /// Its config as `config.json` has it, for comparing with the other rank's.
-    read: Config,
-    /// With the settings' rounding.
+pub struct Prepared<'a, T, Q> {
+    folder: Opened<'a, T, Q>,
+    /// Its config, with the options' rounding.
     config: Config,
-    format: Affine,
-    /// What both ranks must share, but `read`.
+    /// What both ranks must share, but the config.
     shared: Value,
-    /// `config.json` as it is.
-    whole: Value,
     /// Whether the extra layer runs.
     drafts: bool,
 }
 
-/// The model's settings in `folder`, as `settings` say.
-fn prepared<'a, T>(folder: &Folder<'a, T>, settings: &Settings) -> Result<Prepared<'a, T>> {
-    let document = fs::read_to_string(folder.dir.join("config.json")).map_err(failed)?;
-    let whole: Value = serde_json::from_str(&document).map_err(failed)?;
-    let read: Config = serde_json::from_str(&document).map_err(failed)?;
-    let config = read.clone().with_profile(match settings.model.profile {
+/// `read`, a model's config, rounding as `options` say.
+fn rounding(read: Config, options: &ModelSettings) -> Config {
+    read.with_profile(match options.profile {
         Rounding::Native => Profile::Native,
         Rounding::Replay => Profile::Replay,
-    });
-    let format: Affine = serde_json::from_value(whole["quantization"].clone()).map_err(failed)?;
-    let model = serde_json::to_value(&settings.model).map_err(failed)?;
-    let shared = serde_json::json!({"quantization": whole["quantization"], "model": model});
-    Ok(Prepared {
-        folder: Folder { ..*folder },
-        read,
-        config,
-        format,
-        shared,
-        whole,
-        drafts: settings.model.drafts,
     })
 }
 
-/// On any backend that has its layers, with weights in MLX's affine format.
-impl<B> LoadRouted<B> for Glm5
+/// On any backend that has its layers, its matrices in any format that they read.
+impl<B, Q> LoadRouted<B, Q> for Glm5
 where
     B: Add
         + CopyRows
         + DecideTokens
-        + DeltaAttention<Affine>
-        + Embedding<Affine>
-        + FeedForward<Affine>
-        + LatentAttention<Affine>
-        + MoeBlock<Swiglu, Affine>
+        + DeltaAttention<Q>
+        + Embedding<Q>
+        + FeedForward<Q>
+        + LatentAttention<Q>
+        + MoeBlock<Swiglu, Q>
         + MoeRouter
         + Residual<HyperConnections>
         + Residual<Plain>
         + RmsNorm,
+    Q: FromFiles,
 {
-    type Experts = Experts;
-    type Model = Model<B, Arc<Store<B, Experts>>>;
-    type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T>;
+    type Experts = Experts<Q>;
+    type Model<S: ExpertStore<B> + 'static> = Model<B, Q, Arc<S>>;
+    type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T, Q>;
     type Score = Sigmoid;
     type Pick = Best;
 
-    fn store(settings: &Settings) -> &StoreSettings {
-        &settings.store
-    }
-
-    fn load_settings(_: &Settings) -> LoadSettings {
-        LoadSettings::default()
-    }
-
-    fn guesses(settings: &Settings) -> &GuessSettings {
-        &settings.guesses
-    }
-
-    fn link(settings: &Settings) -> &LinkSettings {
-        &settings.link
-    }
-
-    fn placement(settings: &Settings) -> &PlacementSettings {
-        &settings.placement
-    }
-
     fn prepare<'a, T: TensorSource + 'a>(
-        folder: &Folder<'a, T>,
-        settings: &Settings,
-    ) -> Result<Prepared<'a, T>> {
-        prepared(folder, settings)
+        folder: Opened<'a, T, Q>,
+        (read, _): (Config, &Value),
+        options: &ModelSettings,
+    ) -> Result<Prepared<'a, T, Q>> {
+        let model = serde_json::to_value(options).map_err(failed)?;
+        Ok(Prepared {
+            folder,
+            config: rounding(read, options),
+            shared: serde_json::json!({"model": model}),
+            drafts: options.drafts,
+        })
     }
 
-    fn whole<'p, 'a, T: TensorSource + 'a>(prepared: &'p Prepared<'a, T>) -> &'p Value {
-        &prepared.whole
+    fn opened<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Prepared<'a, T, Q>,
+    ) -> &'p Opened<'a, T, Q> {
+        &prepared.folder
     }
 
-    fn agrees<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>, theirs: &Value) -> Result<()> {
-        parts::agrees(theirs, &prepared.read)
-    }
-
-    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> Value {
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> Value {
         prepared.shared.clone()
     }
 
-    fn expert_names<'a, T: TensorSource + 'a>(
-        prepared: &Prepared<'a, T>,
-    ) -> Result<Vec<LayerNames>> {
-        crate::expert_names::<Experts>(&prepared.config)
-    }
-
-    fn described<'a, T: TensorSource + 'a, L: Requests>(
-        prepared: &Prepared<'a, T>,
-        link: &L,
-        names: &[LayerNames],
-    ) -> Result<Described> {
-        parallel_expert::described(link, &prepared.format, prepared.folder.tensors, names)
-    }
-
     fn catalog<'a, T: TensorSource + 'a>(
-        prepared: &mut Prepared<'a, T>,
-        described: Described,
-    ) -> Result<Arc<ExpertCatalog<Experts>>> {
-        let source = Layered(prepared.folder.tensors, described);
-        let catalog = crate::catalog::<Experts>(&prepared.config, &prepared.format, &source);
-        Ok(Arc::new(catalog?))
-    }
-
-    fn experts<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> (&'a Path, Stacks) {
-        (prepared.folder.dir, Stacks::default())
-    }
-
-    fn tensors<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p Prepared<'a, T>,
-    ) -> &'p (impl TensorSource + 'a) {
-        prepared.folder.tensors
+        prepared: &Prepared<'a, T, Q>,
+        source: &impl TensorSource,
+    ) -> Result<ExpertCatalog<Experts<Q>>> {
+        crate::catalog(&prepared.config, &prepared.folder.experts.format, source)
     }
 
     /// The extra layer's only if it guesses.
-    fn runs<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>, key: ExpertKey) -> bool {
+    fn runs<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>, key: ExpertKey) -> bool {
         usize::from(key.layer) < prepared.config.layers.len() || prepared.drafts
     }
 
-    fn arithmetic<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p Prepared<'a, T>,
-    ) -> &'p impl ExpertArithmetic<Experts> {
+    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
+        prepared: &'p Prepared<'a, T, Q>,
+    ) -> &'p impl ExpertArithmetic<Experts<Q>> {
         &prepared.config
     }
 
-    fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> usize {
+    fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T, Q>) -> usize {
         prepared.config.router.top
     }
 
     /// Its routers rank as the model's route does: a sigmoid of `f32` logits, then the best with the correction bias.
     fn routers<'a, T: TensorSource + 'a>(
-        prepared: &Prepared<'a, T>,
+        prepared: &Prepared<'a, T, Q>,
     ) -> Result<BTreeMap<u16, Gate<Sigmoid, Best>>> {
-        let routers = crate::routers(&prepared.config, prepared.folder.tensors)?;
+        let routers = crate::routers(&prepared.config, &prepared.folder.tensors)?;
         (routers.into_iter())
             .map(|(layer, router)| {
                 let experts = router.bias.len();
@@ -277,25 +262,18 @@ where
             .collect()
     }
 
-    /// With its extra layer if the settings say.
-    fn load<'a, T: TensorSource + 'a>(
+    /// With its extra layer if the options say.
+    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
-        prepared: &Prepared<'a, T>,
-        (catalog, store): ExpertParts<B, Experts>,
-    ) -> Result<Loaded<B, Model<B, Arc<Store<B, Experts>>>>> {
+        prepared: &Prepared<'a, T, Q>,
+        (catalog, store): ExpertParts<Experts<Q>, S>,
+    ) -> Result<Loaded<B, Self::Model<S>>> {
         let coverage = Coverage::default();
-        let tensors = prepared.folder.tensors;
-        let model = Model::load(
-            backend,
-            prepared.config.clone(),
-            &prepared.format,
-            tensors,
-            catalog,
-            store,
-            &coverage,
-        )?;
+        let (format, tensors) = (&prepared.folder.format, &prepared.folder.tensors);
+        let config = prepared.config.clone();
+        let model = Model::load(backend, config, format, tensors, catalog, store, &coverage)?;
         let model = if prepared.drafts {
-            model.with_drafts(&prepared.format, tensors, &coverage)?
+            model.with_drafts(format, tensors, &coverage)?
         } else {
             model
         };
@@ -304,101 +282,61 @@ where
     }
 }
 
-/// The catalog of every expert `folder` holds, as it reads them alone.
-fn local_catalog<T: TensorSource>(
-    folder: &Folder<'_, T>,
-    prepared: &Prepared<'_, T>,
-) -> Result<Arc<ExpertCatalog<Experts>>> {
-    let catalog = crate::catalog::<Experts>(&prepared.config, &prepared.format, folder.tensors);
-    Ok(Arc::new(catalog?))
-}
+/// Its experts laid out contiguously, and with `weights`, its other weights and files too.
+impl<Q: FromFiles> Migrate<Q> for Glm5 {
+    type Experts = Experts<Q>;
 
-/// Migrates `folder`'s model to `dest` as `settings.migrate` says: its experts laid out contiguously, and with `weights`, its other
-/// weights and files too. `progress` hears where it is.
-///
-/// The catalog is built from this folder alone, so the folder must describe every expert, as a whole checkpoint does; a folder
-/// holding only some, as a routing rank's may, would need the other rank's descriptions, which only come over the link.
-pub fn migrate<T: TensorSource>(
-    folder: &Folder<'_, T>,
-    settings: &Settings,
-    dest: &Path,
-    progress: Option<fn(Progress)>,
-) -> Result<Manifest> {
-    let catalog = local_catalog(folder, &prepared(folder, settings)?)?;
-    let stacks = Stacks::default();
-    let writing = settings.migrate.writing(&catalog, &stacks, progress)?;
-    contiguous::write(&catalog, folder.dir, &stacks, dest, &writing)
-}
-
-/// Reads everything of the contiguous copy at `dest` of `folder`'s experts, and the checkpoint's files, against its manifest.
-pub fn verify_experts<T: TensorSource>(
-    folder: &Folder<'_, T>,
-    settings: &Settings,
-    dest: &Path,
-) -> Result<Manifest> {
-    let catalog = local_catalog(folder, &prepared(folder, settings)?)?;
-    (settings.migrate).verify(dest, &catalog, folder.dir, &Stacks::default())
-}
-
-impl Migrate for Glm5 {
-    fn migrate<T: TensorSource>(
-        folder: &Folder<'_, T>,
-        settings: &Settings,
-        dest: &Path,
-        progress: Option<fn(Progress)>,
-    ) -> Result<Manifest> {
-        folder.read_by::<Self>()?;
-        migrate(folder, settings, dest, progress)
-    }
-
-    fn verify<T: TensorSource>(
-        folder: &Folder<'_, T>,
-        settings: &Settings,
-        dest: &Path,
-    ) -> Result<Manifest> {
-        folder.read_by::<Self>()?;
-        verify_experts(folder, settings, dest)
+    /// The extra layer's too, where the folder has it.
+    fn every_expert<T: TensorSource>(
+        tensors: &Opened<'_, T, Q>,
+        config: Config,
+        options: &ModelSettings,
+    ) -> Result<ExpertCatalog<Experts<Q>>> {
+        let OpenedExperts {
+            format, tensors, ..
+        } = &tensors.experts;
+        crate::catalog(&rounding(config, options), format, tensors)
     }
 }
 
-/// The experts of a model's folder, as an engine holds them: the backend, their catalog and their store, which records only if
-/// `settings.store.record` names a file, saved there when this is dropped. For a program that drives the store alone, such as a replay
-/// of a recording.
-pub struct Stored<B: Backend> {
+/// The experts of a model's folder, as an engine holds them: the backend, their catalog and their store `S`, whose recording, if it
+/// records, is saved when this is dropped. For a program that drives the store alone, such as a replay of a recording.
+pub struct Stored<B: Backend, Q: FromFiles, S> {
     /// The backend.
     pub backend: Arc<B>,
     /// The experts' catalog.
-    pub catalog: Arc<ExpertCatalog<Experts>>,
+    pub catalog: Arc<ExpertCatalog<Experts<Q>>>,
     /// Their store.
-    pub store: Arc<Store<B, Experts>>,
+    pub store: Arc<S>,
     /// Experts each token uses.
     pub per_token: usize,
     /// Last, so that it saves what the rest let go of.
-    _saved: Option<parts::Saved>,
+    _saved: Option<Saved>,
 }
 
-/// Builds the experts of `folder`'s model on `backend` as the engines do, with `settings`.
-pub fn stored<B: Backend, T: TensorSource>(
+/// Builds the experts of the model of `tensors` on `backend` as the engines do, run as `options` say, in the store that `store` makes as
+/// `settings` say, for a rank that runs every one of them.
+pub fn stored<B: Backend, Q: FromFiles, T: Listed, S: MakeStore<B, Experts<Q>>>(
     backend: Arc<B>,
-    folder: &Folder<'_, T>,
-    settings: &Settings,
-) -> Result<Stored<B>> {
-    let prepared = prepared(folder, settings)?;
-    let catalog = local_catalog(folder, &prepared)?;
-    let disks = parts::disks(
-        Arc::clone(&catalog),
-        folder.dir,
-        &Stacks::default(),
-        &settings.store,
-    )?;
-    let store = parts::store(&backend, disks, &settings.store)?;
-    let saved = parts::saved(&store, &settings.store);
+    tensors: &Tensors<'_, T, impl Form<Quant = Q>>,
+    options: &ModelSettings,
+    (store, settings): (S, &S::Settings),
+) -> Result<Stored<B, Q, S::Store>> {
+    let (config, _) = tensors.config::<Glm5>()?;
+    let (opened, catalog) = cataloged::<Glm5, Q, T>(tensors, options)?;
+    let files = ExpertFiles {
+        catalog: Arc::clone(&catalog),
+        dir: opened.experts.dir,
+        ways: &opened.experts.ways,
+    };
+    let every: Vec<ExpertKey> = catalog.keys().collect();
+    let made = S::make(store.open(files, settings)?, &backend, &every, settings)?;
     Ok(Stored {
         backend,
         catalog,
-        store: Arc::new(store),
-        per_token: prepared.config.router.top,
-        _saved: saved,
+        store: made.store,
+        per_token: config.router.top,
+        _saved: made.saved,
     })
 }
 
@@ -417,39 +355,142 @@ impl HasText for Glm5 {
         chat::format(dir)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
 
-    use rheon::Error;
+    use rheon::{
+        Error, builder::sections::RoutedSettings, cpu, family::Model as _, settings::Layers,
+    };
 
     use super::*;
 
+    /// What a build and a migration read of `layers`, and what they leave unread.
+    type Read = (
+        RoutedSettings<cpu::Backend, Glm5>,
+        MigrateSettings,
+        Vec<String>,
+    );
+
+    fn read(layers: Layers) -> Result<Read> {
+        let mut settings = layers.settings().map_err(failed)?;
+        let build = RoutedSettings::read(&mut settings)?;
+        let migrate = settings.section().map_err(failed)?;
+        Ok((build, migrate, settings.unread()))
+    }
+
     #[test]
     fn the_reference_reads_with_a_hosts_room_and_nothing_left_over() {
-        let with_room = || Glm5::layers().set("store.gib", 40.into()).unwrap();
-        let read = Glm5::settings(with_room()).unwrap();
-        assert!(read.unread.is_empty(), "{:?}", read.unread);
-        assert_eq!(read.settings.guesses.ahead, [8, 6, 4, 2]);
-        assert_eq!(read.settings.link.small_frames, Some([5, 9]));
-        assert_eq!(read.settings.model.profile, Rounding::Native);
+        let reference = || Layers::new().toml(REFERENCE);
+        let with_room = || reference().set("store.gib", 40.into()).unwrap();
+        let (build, migrate, unread) = read(with_room()).unwrap();
+        assert_eq!(unread, [""; 0]);
+        assert_eq!(build.parts.guesses.ahead, [8, 6, 4, 2]);
+        assert_eq!(build.parts.link.small_frames, Some([5, 9]));
+        assert_eq!(build.options.profile, Rounding::Native);
+        assert!(build.options.drafts);
         // A host's room is its own: without it, nothing is read. A rounding that doesn't exist isn't either.
-        assert!(Glm5::settings(Glm5::layers()).is_err());
-        assert!(Glm5::settings(with_room().change("model.profile=fast").unwrap()).is_err());
+        assert!(read(reference()).is_err());
+        assert!(read(with_room().change("model.profile=fast").unwrap()).is_err());
         // Copies are paletted unless the source's matrices are kept.
-        assert_eq!(read.settings.migrate.encoding.as_deref(), Some("paletted"));
-        let kept = Glm5::settings(with_room().change("migrate.encoding=plain").unwrap()).unwrap();
-        assert_eq!(kept.settings.migrate.encoding.as_deref(), Some("plain"));
+        assert_eq!(migrate.encoding.as_deref(), Some("paletted"));
+        let (_, kept, _) = read(with_room().change("migrate.encoding=plain").unwrap()).unwrap();
+        assert_eq!(kept.encoding.as_deref(), Some("plain"));
         // The setting that `encoding` replaced is refused, naming it.
-        let got = Glm5::settings(with_room().change("migrate.palette=false").unwrap());
+        let got = read(with_room().change("migrate.palette=false").unwrap()).map(drop);
         assert_matches!(&got, Err(Error::InvalidConfig(m)) if m.contains("migrate.encoding"));
         // GPU times are written only where a host says.
-        assert_eq!(read.settings.host.gpu_times, None);
-        let timed = Glm5::settings(with_room().set("host.gpu_times", "/a/file".into()).unwrap());
-        assert_eq!(
-            timed.unwrap().settings.host.gpu_times,
-            Some("/a/file".into())
-        );
+        assert_eq!(build.backend.host.gpu_times, None);
+        let timed = with_room().set("host.gpu_times", "/a/file".into()).unwrap();
+        let (timed, ..) = read(timed).unwrap();
+        assert_eq!(timed.backend.host.gpu_times, Some("/a/file".into()));
+    }
+
+    #[test]
+    fn without_a_preset_it_rounds_natively_and_its_extra_layer_doesnt_guess() {
+        let (build, ..) = read(Layers::new().set("store.gib", 1.into()).unwrap()).unwrap();
+        assert_eq!(build.options.profile, Rounding::Native);
+        assert!(!build.options.drafts);
+        assert_eq!(build.parts.guesses.ahead, [0; 0]);
+    }
+
+    #[test]
+    fn it_reads_what_its_models_load_and_nothing_else() {
+        let mut document: Value = serde_json::from_str(&crate::testing::document()).unwrap();
+        document["text_config"]["num_nextn_predict_layers"] = 1.into();
+        let config = Glm5Family::config(&document).unwrap();
+        let options = ModelSettings::default();
+        let reads = Glm5Family::reads(&config, &options);
+        for (name, want) in [
+            ("model.language_model.norm.weight", Reads::Matrix),
+            ("model.layers.2.mlp.gate.weight", Reads::Matrix),
+            // The layer that guesses, after its three.
+            ("model.layers.3.mlp.experts.0.up_proj.weight", Reads::Expert),
+            (
+                "language_model.model.layers.1.mlp.switch_mlp.up_proj.weight",
+                Reads::Expert,
+            ),
+            ("language_model.lm_head.weight", Reads::Matrix),
+            (
+                "model.layers.4.mlp.experts.0.up_proj.weight",
+                Reads::Nothing,
+            ),
+            ("visual.blocks.0.attn.proj.weight", Reads::Nothing),
+            ("model.visual.merger.proj.weight", Reads::Nothing),
+        ] {
+            assert_eq!(reads(name), want, "{name}");
+        }
+    }
+
+    /// The made-up model's `config.json` in GLM-5.3-Flash's sizes.
+    fn flash() -> Value {
+        let mut document: Value = serde_json::from_str(&crate::testing::document()).unwrap();
+        let text = &mut document["text_config"];
+        for (name, size) in [
+            ("num_hidden_layers", 45),
+            ("hidden_size", 4096),
+            ("vocab_size", 154_880),
+            ("n_routed_experts", 288),
+            ("num_experts_per_tok", 8),
+            ("moe_intermediate_size", 2048),
+            ("n_shared_experts", 1),
+            ("intermediate_size", 12_288),
+        ] {
+            text[name] = size.into();
+        }
+        text["layer_types"] = vec!["linear_attention"; 45].into();
+        text["mlp_layer_types"] = (0..45)
+            .map(|layer| if layer < 3 { "dense" } else { "sparse" })
+            .collect();
+        document
+    }
+
+    #[test]
+    fn glm_5_3_flash_is_of_its_sizes_alone() {
+        let config = |document: &Value| Glm5Family::config(document).unwrap();
+        let flash = flash();
+        assert!(Glm53Flash::fits(&config(&flash)));
+        Glm53Flash::check(&config(&flash)).unwrap();
+        // Another size is refused, naming the release and the first that differs; the model itself is of any.
+        let refused = |change: &dyn Fn(&mut Value)| {
+            let mut other = flash.clone();
+            change(&mut other["text_config"]);
+            let other = config(&other);
+            assert!(Glm5::fits(&other) && !Glm53Flash::fits(&other));
+            Glm5::check(&other).unwrap();
+            Glm53Flash::check(&other).unwrap_err().to_string()
+        };
+        let error = refused(&|text| {
+            text["n_routed_experts"] = 256.into();
+            text["intermediate_size"] = 8192.into();
+        });
+        let named = "not GLM-5.3-Flash: its n_routed_experts is 288, and this config's 256";
+        assert!(error.contains(named), "{error}");
+        // So are as many dense layers elsewhere.
+        let error = refused(&|text| {
+            text["mlp_layer_types"][2] = "sparse".into();
+            text["mlp_layer_types"][9] = "dense".into();
+        });
+        assert!(error.contains("dense layers before the others"), "{error}");
     }
 }

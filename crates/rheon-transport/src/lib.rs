@@ -2,14 +2,18 @@
 //!
 //! The first form copies bytes on both sides. A link with registered memory adds to it: requests sent from where they were packed,
 //! replies that land in pinned memory where the device reads them ([`Lands`]), and requests read where they landed
-//! ([`ServesInPlace`]). [`inproc`] has a link with both ends in one process.
+//! ([`ServesInPlace`]).
+//!
+//! Ranks that all take part in the same operation are a [`Group`] instead. [`inproc`] has a link, and a group, in one process.
 
 #![forbid(unsafe_code)]
 
+mod group;
 pub mod inproc;
 
 use std::{ops::Range, sync::Arc, time::Instant};
 
+pub use group::Group;
 use rheon_core::{DeviceBuffer, Frozen, Landed, Pins, Result};
 
 /// The end of a link that sends requests.
@@ -30,7 +34,8 @@ pub trait Requests: Send + Sync {
     /// does a request that the peer couldn't answer, and one on a link that failed or stopped.
     fn wait(&self, ticket: Self::Ticket, into: &mut [u8], until: Option<Instant>) -> Result<usize>;
 
-    /// Tells the peer that no more requests come.
+    /// Tells the peer that no more requests come: those sent before are still served, and one submitted after fails at once, as a link
+    /// that is [lost](rheon_core::Error::Lost). Stopping again does nothing.
     fn stop(&self) -> Result<()>;
 }
 

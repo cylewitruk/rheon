@@ -26,6 +26,10 @@ first.
 - **A plan pass** names its lowerer, so composing passes composes their lowerers; the rewritten plan is validated, and every stage
   checked to be owned by some lowerer, before anything is encoded.
 
+- **A part the builder takes** (a store, reader or keep rule, a guesser, a link, what assigns experts) also has what makes it:
+  implement the contract in `rheon::builder::{store, guesser, link, placement}`, with a settings section of its own. Nothing in the
+  builder changes for it, and `crates/rheon/tests/choices.rs` shows one of each from outside.
+
 ## 2. Requirements as bounds
 
 - **Structural requirements are trait bounds** on the other slots (a transport, a store that accepts hints, a state that can roll

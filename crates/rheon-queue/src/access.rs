@@ -2,11 +2,14 @@
 
 use std::{
     ops::Range,
+    slice,
     sync::{
         Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
 };
+
+use rheon_core::host::Ranges;
 
 /// A number that no other memory, allocation or queue of this process has.
 pub fn unique_id() -> u64 {
@@ -56,7 +59,7 @@ impl Claim {
 /// The current uses of one memory.
 #[derive(Debug, Default)]
 pub struct Access {
-    uses: Mutex<Vec<Claim>>,
+    uses: Mutex<Ranges<(User, Use)>>,
     ended: Condvar,
 }
 
@@ -64,38 +67,66 @@ impl Access {
     /// Waits until all of `claims`, which don't wait for each other, can be used, and records that they are. All at once: who holds some
     /// of a memory never waits for more of it here.
     pub fn begin(&self, claims: &[Claim]) {
-        let conflicts = |uses: &mut Vec<Claim>| {
-            let mut uses = uses.iter();
-            uses.any(|held| claims.iter().any(|claim| claim.conflicts(held)))
+        let conflicts = |uses: &mut Ranges<_>| {
+            claims.iter().any(|claim| {
+                let mut around = uses.around(&claim.bytes);
+                around.any(|(bytes, &(user, mode))| claim.conflicts(&Claim { user, mode, bytes }))
+            })
         };
         let mut held = self
             .ended
             .wait_while(self.lock(), conflicts)
             .unwrap_or_else(PoisonError::into_inner);
-        held.extend_from_slice(claims);
+        for claim in claims {
+            held.add(&claim.bytes, (claim.user, claim.mode));
+        }
     }
 
     /// Ends a use that [`begin`](Self::begin) recorded, and no other: equal ones are as good as each other.
     pub fn end(&self, claim: &Claim) {
-        let mut held = self.lock();
-        if let Some(at) = held.iter().position(|held| held == claim) {
-            held.swap_remove(at);
-        }
+        self.lock().remove(&claim.bytes, &(claim.user, claim.mode));
         self.ended.notify_all();
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<Claim>> {
+    /// Waits until the host can use `bytes` with `mode`, and records that it does until what this returns is dropped.
+    pub fn hold(&self, bytes: Range<usize>, mode: Use) -> Held<'_> {
+        let user = User::Host;
+        let claim = Claim { user, mode, bytes };
+        self.begin(slice::from_ref(&claim));
+        Held {
+            access: self,
+            claim,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Ranges<(User, Use)>> {
         self.uses.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A host thread's use of some bytes of a memory, until it is dropped.
+#[derive(Debug)]
+#[must_use = "a use ends when it is dropped"]
+pub struct Held<'a> {
+    access: &'a Access,
+    claim: Claim,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.access.end(&self.claim);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
+        hint,
+        ops::Range,
         slice,
         sync::{Arc, mpsc},
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use super::{
@@ -219,6 +250,57 @@ mod tests {
         access.begin(slice::from_ref(&one));
         access.begin(slice::from_ref(&two));
         access.end(&one);
-        assert_eq!(*access.lock(), [two]);
+        let held = access.lock();
+        let left: Vec<_> = held.around(&(0..8)).collect();
+        assert_eq!(left, [(two.bytes, &(queue, Write))]);
+    }
+
+    /// What a memory's uses take while a host's tables of a large store's experts, all in that memory, hold a read each.
+    #[test]
+    #[ignore = "a measurement, in release"]
+    fn uses_beside_a_large_stores() {
+        const EXPERT: usize = 1 << 20;
+        const LAYER: usize = 256;
+        let reads = |user, experts: Range<usize>| -> Vec<Claim> {
+            experts
+                .map(|e| claim(user, Read, e * EXPERT, (e + 1) * EXPERT))
+                .collect()
+        };
+        let queue = User::Queue(unique_id());
+        for layers in [0, 1, 8, 60] {
+            let access = Access::default();
+            let standing = layers * LAYER;
+            for layer in 0..layers {
+                access.begin(&reads(User::Host, layer * LAYER..(layer + 1) * LAYER));
+            }
+            let piece = (standing + LAYER) * EXPERT;
+            for (what, claims) in [
+                (
+                    "a piece is loaded",
+                    vec![claim(User::Host, Write, piece, piece + (1 << 19))],
+                ),
+                ("a launch reads 24 experts", reads(queue, 0..24)),
+                (
+                    "a table of a layer is made and dropped",
+                    reads(User::Host, 0..LAYER),
+                ),
+            ] {
+                let mut took: Vec<_> = (0..101)
+                    .map(|_| {
+                        let start = Instant::now();
+                        access.begin(hint::black_box(&claims));
+                        for claim in &claims {
+                            access.end(claim);
+                        }
+                        start.elapsed()
+                    })
+                    .collect();
+                took.sort_unstable();
+                println!(
+                    "{standing} standing, {what}: {:?} (median of 101)",
+                    took[50]
+                );
+            }
+        }
     }
 }

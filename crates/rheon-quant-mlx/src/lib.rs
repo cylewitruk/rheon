@@ -14,27 +14,40 @@
 
 pub mod palette;
 
-use std::{borrow::Cow, collections::BTreeMap, iter, ops::Range};
+use std::{borrow::Cow, collections::BTreeMap, fmt, iter, ops::Range};
 
 use half::bf16;
 
 use rheon_core::{
-    DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Encoded, Encoding, Error, HostMatrix,
-    Layout, PLAIN, QuantFormat, Result, TensorDesc, TensorSource, TensorView, escape, escaped,
-    unknown_encoding,
+    DType, Dense, DenseLayout, DenseMatrix, DenseTensors, Encoded, Encoding, Error, Files,
+    FromFiles, HostMatrix, Layout, Numbers, PLAIN, QuantFormat, Result, TensorDesc, TensorSource,
+    TensorView, escape, escaped, has_parts, part_of, unknown_encoding,
 };
 
 use crate::palette::Palette;
 use serde::Deserialize;
+use serde_json::{Map, Value, json};
 
-/// The MLX affine format, as an op-family parameter: how one checkpoint quantizes its matrices.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+/// The MLX affine format, as an op-family parameter: what a checkpoint's files say of its matrices. Which are quantized, and how they
+/// are encoded, their tensors say; and where nothing says a quantized one's parameters, they follow from its tensors' shapes and its
+/// columns, but for a [paletted](palette) one's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "BTreeMap<String, Entry>")]
 pub struct Affine {
-    /// Parameters of the matrices without an entry of their own. `None` leaves them unquantized.
+    /// Parameters of the quantized matrices without an entry of their own, if said.
     pub default: Option<AffineParams>,
-    /// Parameters of individual matrices, by name.
+    /// Parameters of individual matrices, by name: `None` for one said not to be quantized.
     pub overrides: BTreeMap<String, Option<AffineParams>>,
+}
+
+/// Every quantized matrix of one kind.
+impl From<AffineParams> for Affine {
+    fn from(params: AffineParams) -> Self {
+        Self {
+            default: Some(params),
+            overrides: BTreeMap::new(),
+        }
+    }
 }
 
 /// One entry of a config's quantization block.
@@ -54,7 +67,8 @@ enum Entry {
 }
 
 /// Reads a config's quantization block: `bits`, `group_size` and `mode`, then entries for individual matrices, by the
-/// name of their tensors without the last part: their own parameters, or `false` if they aren't quantized.
+/// name of their tensors without the last part: their own parameters, or `false` if they aren't quantized. One of entries alone says
+/// nothing of other matrices.
 impl TryFrom<BTreeMap<String, Entry>> for Affine {
     type Error = Error;
 
@@ -103,33 +117,341 @@ impl TryFrom<BTreeMap<String, Entry>> for Affine {
             }
         }
         let default = match (bits, group) {
-            (Some(bits), Some(group)) => params("the default", bits, group)?,
+            (Some(bits), Some(group)) => Some(params("the default", bits, group)?),
+            (None, None) if !overrides.is_empty() => None,
             _ => {
                 return Err(Error::InvalidConfig(
                     "quantization without bits and group_size".into(),
                 ));
             }
         };
-        Ok(Self {
-            default: Some(default),
-            overrides,
-        })
+        Ok(Self { default, overrides })
+    }
+}
+
+/// Bits and a group size, as messages say them.
+impl fmt::Display for AffineParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} bits in groups of {}", self.bits, self.group_size)
+    }
+}
+
+/// The names of the numbers in a config's block and in files' metadata, and of the block in the latter.
+const BITS: &str = "bits";
+const GROUP_SIZE: &str = "group_size";
+const BLOCK: &str = "quantization";
+
+/// The parameters that `numbers` say, if they say any.
+fn read_numbers(numbers: &Numbers) -> Result<Option<AffineParams>> {
+    let (bits, group) = match (numbers.get(BITS), numbers.get(GROUP_SIZE)) {
+        (None, None) => return Ok(None),
+        (bits, group) => (bits, group),
+    };
+    let params = (bits.and_then(|bits| bits.parse().ok()))
+        .zip(group.and_then(|group| group.parse().ok()))
+        .ok_or_else(|| {
+            Error::InvalidConfig(format!(
+                "affine numbers that can't be read: {BITS} {bits:?}, {GROUP_SIZE} {group:?}"
+            ))
+        })?;
+    AffineParams::new(params.0, params.1).map(Some)
+}
+
+impl Affine {
+    /// What it says of the matrix `name` of `source`: the first entry there is (`None` included) under a name it may be
+    /// [called](TensorSource::called) by.
+    fn named(&self, source: &impl TensorSource, name: &str) -> Option<&Option<AffineParams>> {
+        if self.overrides.is_empty() {
+            return None;
+        }
+        let called = source.called(name);
+        called.iter().find_map(|name| self.overrides.get(&**name))
+    }
+
+    /// The parameters it says the quantized matrix `name` of `source`, of `cols` columns if known, has, if it says any: those of its
+    /// entry, else the default. Fails if its entry says it isn't quantized, or if it is stored with others, naming both: as `source`
+    /// [knows](TensorSource::numbers), or, an [`Error::Shape`], as its tensors and its columns tell.
+    fn said(
+        &self,
+        source: &impl TensorSource,
+        name: &str,
+        cols: Option<usize>,
+    ) -> Result<Option<AffineParams>> {
+        let stored = stored_params(source, name, cols)?;
+        let said = match self.named(source, name) {
+            Some(None) => {
+                let with = stored.map_or_default(|params| format!(", with {params}"));
+                return Err(Error::InvalidConfig(format!(
+                    "{name} is quantized, and said not to be{with}"
+                )));
+            }
+            Some(params) => *params,
+            None => self.default,
+        };
+        let Some(said) = said else { return Ok(None) };
+        if let Some(stored) = stored {
+            if stored == said {
+                return Ok(Some(said));
+            }
+            let why = format!("{name} is stored with {stored}, and said to have {said}");
+            return Err(match known(source, name)? {
+                Some(_) => Error::InvalidConfig(why),
+                None => Error::Shape(why),
+            });
+        }
+        let of_said = usize::from(said.bits) * said.group_size;
+        if let Some(got) = bits_per_group(source, name)?.filter(|got| *got != of_said) {
+            return Err(Error::InvalidConfig(format!(
+                "{name} is stored with {got} bits a group, and said to have {said}, {of_said} a group"
+            )));
+        }
+        let bits = cols.and_then(|cols| bits_of(source, name, cols));
+        if let Some(bits) = bits.filter(|bits| *bits != usize::from(said.bits)) {
+            return Err(Error::Shape(format!(
+                "{name} is stored with {bits} bits a value, and said to have {said}"
+            )));
+        }
+        Ok(Some(said))
+    }
+
+    /// Adds what `from` says, `other`, to what `sources` said before. Fails if they differ.
+    fn and(&mut self, sources: &str, from: &str, other: Self) -> Result<()> {
+        let differ = |what: &str, a: &str, b: &str| {
+            Err(Error::InvalidConfig(format!(
+                "{what}: {a} by {sources}, {b} by {from}"
+            )))
+        };
+        let said = |params: Option<AffineParams>| {
+            params.map_or_else(|| "not quantized".to_owned(), |params| params.to_string())
+        };
+        match (self.default, other.default) {
+            (Some(a), Some(b)) if a != b => {
+                return differ("quantized matrices", &a.to_string(), &b.to_string());
+            }
+            (a, b) => self.default = a.or(b),
+        }
+        for (name, params) in other.overrides {
+            match self.overrides.insert(name.clone(), params) {
+                Some(before) if before != params => {
+                    return differ(&name, &said(before), &said(params));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The parameters of the quantized matrix `name` of `source`, of `cols` columns if known: what `source` knows of it, else what this
+    /// says, else what its tensors' shapes do.
+    fn params(
+        &self,
+        source: &impl TensorSource,
+        name: &str,
+        cols: Option<usize>,
+    ) -> Result<AffineParams> {
+        if let Some(params) = known(source, name)? {
+            return Ok(params);
+        }
+        if let Some(params) = self.said(source, name, cols)? {
+            return Ok(params);
+        }
+        let Some(per_group) = bits_per_group(source, name)? else {
+            return Err(Error::InvalidConfig(format!(
+                "{name} has a palette, and nothing says its bits and group size: not config.json, its files' metadata or the call"
+            )));
+        };
+        let fits = |params: &AffineParams| {
+            let words = source.tensor(&format!("{name}.weight"));
+            let words = words.and_then(|words| words.desc().shape.last().copied());
+            usize::from(params.bits) * params.group_size == per_group
+                && cols.is_none_or(|cols| words.map(|n| n * params.per_word()) == Some(cols))
+        };
+        let mut fitting = AffineParams::every().filter(fits);
+        match (fitting.next(), fitting.next()) {
+            (Some(params), None) => Ok(params),
+            _ => Err(Error::InvalidConfig(format!(
+                "{name}'s tensors don't tell its bits and group size: {per_group} bits a group{}",
+                cols.map_or_default(|cols| format!(", of {cols} columns"))
+            ))),
+        }
+    }
+}
+
+/// The parameters that `source` [knows](TensorSource::numbers) matrix `name` to have, apart from its tensors, if it does.
+fn known(source: &impl TensorSource, name: &str) -> Result<Option<AffineParams>> {
+    let known = source.numbers(name).map(read_numbers).transpose()?;
+    Ok(known.flatten())
+}
+
+/// The parameters that the quantized matrix `name` of `source` is stored with, if `source` knows them or its scales and its columns,
+/// `cols`, tell.
+fn stored_params(
+    source: &impl TensorSource,
+    name: &str,
+    cols: Option<usize>,
+) -> Result<Option<AffineParams>> {
+    if let Some(params) = known(source, name)? {
+        return Ok(Some(params));
+    }
+    let Some((cols, per_group)) = cols.zip(bits_per_group(source, name)?) else {
+        return Ok(None);
+    };
+    let bits = bits_of(source, name, cols);
+    Ok(bits.and_then(|bits| {
+        let group = per_group.checked_div(bits)?;
+        AffineParams::new(u8::try_from(bits).ok()?, group).ok()
+    }))
+}
+
+/// The bits of a value of the matrix `name` of `source`, of `cols` columns, by its packed words, if they are whole.
+fn bits_of(source: &impl TensorSource, name: &str, cols: usize) -> Option<usize> {
+    let weight = source.tensor(&format!("{name}.weight"))?;
+    let bits = weight.desc().shape.last()?.checked_mul(32)?;
+    (cols > 0 && bits.is_multiple_of(cols)).then(|| bits / cols)
+}
+
+/// Whether the matrix `name` of `source` has a palette, or else scales; `None` if it has neither.
+fn paletted(source: &impl TensorSource, name: &str) -> Option<bool> {
+    let has = |part: &str| source.tensor(&format!("{name}.{part}")).is_some();
+    if has("palette") {
+        return Some(true);
+    }
+    has("scales").then_some(false)
+}
+
+/// Whether the weight of the matrix `name` of `source` is packed words.
+fn packed(source: &impl TensorSource, name: &str) -> bool {
+    let weight = source.tensor(&format!("{name}.weight"));
+    weight.is_some_and(|weight| weight.desc().dtype == DType::U32)
+}
+
+/// The bits of a group's values of the matrix that `source` stores as `name`, one or a stack of them, by its packed words and its
+/// scales; `None` if it has no scales, but a palette.
+fn bits_per_group(source: &impl TensorSource, name: &str) -> Result<Option<usize>> {
+    let last = |part: &str| {
+        let view = source.tensor(&format!("{name}.{part}"));
+        view.map(|view| view.desc().shape.last().copied().unwrap_or(0))
+    };
+    let Some(groups) = last("scales") else {
+        return Ok(None);
+    };
+    let words = last("weight").unwrap_or(0);
+    let bits = (words.checked_mul(32))
+        .filter(|bits| groups > 0 && bits.is_multiple_of(groups))
+        .ok_or_else(|| {
+            Error::Shape(format!(
+                "{name} has {words} packed words a row for {groups} groups"
+            ))
+        })?;
+    Ok(Some(bits / groups))
+}
+
+impl FromFiles for Affine {
+    /// What the config's `quantization` says, and `quantization_config`, which MLX writes as its twin; `bits` and `group_size` of the
+    /// files' metadata, or a block of the config's kind there as `quantization`; and the call.
+    fn from_files(files: &Files<'_>, said: Option<&Self>) -> Result<Self> {
+        let block = |from: &str, block: &Value| {
+            Self::deserialize(block).map_err(|error| {
+                Error::InvalidConfig(format!("{from} doesn't describe MLX's affine: {error}"))
+            })
+        };
+        let mut all: Vec<(String, Self)> = Vec::new();
+        all.extend(said.map(|said| ("the call".to_owned(), said.clone())));
+        for (name, section) in files.sections() {
+            let from = format!("config.json's {name}");
+            let read = block(&from, section)?;
+            all.push((from, read));
+        }
+        for metadata in &files.metadata {
+            let from = "the files' metadata".to_owned();
+            if let Some(params) = read_numbers(metadata)? {
+                all.push((from.clone(), params.into()));
+            }
+            if let Some(text) = metadata.get(BLOCK) {
+                let value = serde_json::from_str(text)
+                    .map_err(|error| Error::InvalidConfig(format!("{from}: {error}")))?;
+                all.push((from.clone(), block(&from, &value)?));
+            }
+        }
+        let (mut made, mut sources) = (Self::default(), Vec::new());
+        for (from, says) in all {
+            made.and(&sources.join(" and "), &from, says)?;
+            if !sources.contains(&from) {
+                sources.push(from);
+            }
+        }
+        Ok(made)
+    }
+
+    /// Its bits and its group size are those said, or their product is where its columns aren't known; a matrix with an entry of its own is
+    /// quantized as that says, or isn't.
+    fn agrees(&self, source: &impl TensorSource, name: &str, cols: Option<usize>) -> Result<()> {
+        if Self::held(source, name) != Some(true) {
+            if let Some(Some(params)) = self.named(source, name) {
+                return Err(Error::InvalidConfig(format!(
+                    "{name} isn't quantized, and is said to have {params}"
+                )));
+            }
+            return match paletted(source, name) {
+                None => Dense.agrees(source, name, cols),
+                Some(_) => Ok(()),
+            };
+        }
+        let parts = match paletted(source, name) {
+            Some(true) => PALETTED_PARTS,
+            _ => QUANTIZED_PARTS,
+        };
+        has_parts(source, name, "quantized", &parts)?;
+        self.said(source, name, cols).map(drop)
+    }
+
+    /// A block of entries, with what this says: for each quantized one whose numbers this doesn't say, unless its tensors tell them, as
+    /// all but a [palette]'s do.
+    fn unsaid<'a>(
+        &self,
+        source: &impl TensorSource,
+        matrices: impl IntoIterator<Item = (&'a str, &'a AffineLayout)>,
+    ) -> BTreeMap<String, String> {
+        let mut all = self.clone();
+        for (name, layout) in matrices {
+            let said = (self.named(source, name).copied()).unwrap_or(self.default);
+            let tells = said.is_none() && matches!(layout, AffineLayout::Quantized { .. });
+            if layout
+                .params()
+                .is_some_and(|params| !tells && said != Some(params))
+            {
+                all.overrides.insert(name.to_owned(), layout.params());
+            }
+        }
+        if all == *self {
+            return BTreeMap::new();
+        }
+        all.metadata_block()
     }
 }
 
 impl Affine {
-    /// The parameters of the matrix `name`, stored under `stored`: its own override, if it has one (`None` included), else that of
-    /// `stored`, else the default.
-    pub fn params(&self, name: &str, stored: &str) -> Option<AffineParams> {
-        (self.overrides.get(name))
-            .or_else(|| self.overrides.get(stored))
-            .copied()
-            .unwrap_or(self.default)
+    /// Files' metadata that says what this does, as a config's block.
+    fn metadata_block(&self) -> BTreeMap<String, String> {
+        let entries = self.overrides.iter().map(|(name, params)| {
+            let entry = params.map_or(Value::Bool(false), AffineParams::entry);
+            (name.clone(), entry)
+        });
+        let mut block = Map::from_iter(entries);
+        if let Some(params) = self.default {
+            block.insert(BITS.to_owned(), params.bits.into());
+            block.insert(GROUP_SIZE.to_owned(), params.group_size.into());
+        }
+        BTreeMap::from([(BLOCK.to_owned(), Value::Object(block).to_string())])
     }
 }
 
+/// The tensors of a quantized matrix, after its name, in order; and of one with a palette.
+const QUANTIZED_PARTS: [&str; 3] = ["weight", "scales", "biases"];
+const PALETTED_PARTS: [&str; 3] = ["weight", "palette", "indices"];
+
 impl QuantFormat for Affine {
-    const NAME: &'static str = "mlx-affine";
+    const NAME: &'static str = "affine";
     type Layout = AffineLayout;
     type Tensors<'a> = AffineTensors<'a>;
 
@@ -140,44 +462,111 @@ impl QuantFormat for Affine {
     fn part_names(layout: &AffineLayout, name: &str) -> Vec<String> {
         match layout {
             AffineLayout::Dense(layout) => Dense::part_names(layout, name),
-            AffineLayout::Quantized { .. } => ["weight", "scales", "biases"]
-                .map(|part| format!("{name}.{part}"))
-                .into(),
-            AffineLayout::Paletted { .. } => ["weight", "palette", "indices"]
-                .map(|part| format!("{name}.{part}"))
-                .into(),
+            AffineLayout::Quantized { .. } => {
+                QUANTIZED_PARTS.map(|part| format!("{name}.{part}")).into()
+            }
+            AffineLayout::Paletted { .. } => {
+                PALETTED_PARTS.map(|part| format!("{name}.{part}")).into()
+            }
         }
     }
 
-    /// Its parameters are the override for `name`, else that for the name the source stores it under, else the default.
-    fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<AffineTensors<'a>> {
-        match self.params(name, &source.stored(name)) {
-            None => Ok(AffineTensors::Dense(Dense.matrix(source, name)?)),
-            Some(params) if source.tensor(&format!("{name}.palette")).is_some() => {
-                let part = |part| source.require(&format!("{name}.{part}"));
-                let (weight, palette, indices) =
-                    (part("weight")?, part("palette")?, part("indices")?);
-                let shape = params.shape_paletted(weight.desc(), palette.desc(), indices.desc())?;
-                Ok(AffineTensors::Paletted {
-                    shape,
-                    weight,
-                    palette,
-                    indices,
-                    offset: 0,
-                    params,
-                })
+    fn matrix_of(tensor: &str) -> Option<&str> {
+        (part_of(tensor, &QUANTIZED_PARTS))
+            .or_else(|| part_of(tensor, &PALETTED_PARTS))
+            .or_else(|| Dense::matrix_of(tensor))
+    }
+
+    /// Quantized if its tensors are, with the parameters that `source` knows, else those this says, for `name` or for the name the source
+    /// stores it under, else those that its tensors' shapes and `cols` give.
+    fn matrix<'a>(
+        &self,
+        source: &'a impl TensorSource,
+        name: &str,
+        cols: Option<usize>,
+    ) -> Result<AffineTensors<'a>> {
+        let part = |part| source.require(&format!("{name}.{part}"));
+        // Said not to be quantized, a matrix is its weight, whatever is beside it, unless that is quantized all the same.
+        let plain = self.named(source, name) == Some(&None);
+        let packed = packed(source, name);
+        let paletted = match paletted(source, name) {
+            Some(paletted) if packed || !plain => paletted,
+            _ => {
+                if packed && !plain {
+                    part("scales")?;
+                }
+                return Dense.matrix(source, name, cols).map(AffineTensors::Dense);
             }
-            Some(params) => {
-                let part = |part| source.require(&format!("{name}.{part}"));
-                let (weight, scales, biases) = (part("weight")?, part("scales")?, part("biases")?);
-                let shape = params.shape(weight.desc(), scales.desc(), biases.desc())?;
-                Ok(AffineTensors::Quantized {
-                    shape,
-                    weight,
-                    scales,
-                    biases,
-                    params,
-                })
+        };
+        let weight = part("weight")?;
+        let params = self.params(source, name, cols)?;
+        if paletted {
+            let (palette, indices) = (part("palette")?, part("indices")?);
+            let shape = params.shape_paletted(weight.desc(), palette.desc(), indices.desc())?;
+            return Ok(AffineTensors::Paletted {
+                shape,
+                weight,
+                palette,
+                indices,
+                offset: 0,
+                params,
+            });
+        }
+        let (scales, biases) = (part("scales")?, part("biases")?);
+        let shape = params.shape(weight.desc(), scales.desc(), biases.desc())?;
+        Ok(AffineTensors::Quantized {
+            shape,
+            weight,
+            scales,
+            biases,
+            params,
+        })
+    }
+
+    /// Quantized if it has packed words, with scales or a palette; else as an unquantized one is held.
+    fn held(source: &impl TensorSource, name: &str) -> Option<bool> {
+        match paletted(source, name) {
+            Some(_) => packed(source, name).then_some(true),
+            None => Dense::held(source, name),
+        }
+    }
+
+    /// A quantized one's scales', but `f32` for `f16` ones ([`AffineWeight::embedding`]).
+    fn row_type(layout: &AffineLayout) -> DType {
+        match layout {
+            AffineLayout::Quantized { scales, .. } | AffineLayout::Paletted { scales, .. } => {
+                match scales {
+                    DType::BF16 => DType::BF16,
+                    _ => DType::F32,
+                }
+            }
+            AffineLayout::Dense(layout) => Dense::row_type(layout),
+        }
+    }
+
+    /// `bits` and `group_size` if all the quantized ones are alike; else a block as a config's, as `quantization`: the parameters of the
+    /// most, then each other's by its name.
+    fn metadata<'a>(
+        matrices: impl IntoIterator<Item = (&'a str, &'a AffineLayout)>,
+    ) -> BTreeMap<String, String> {
+        let quantized: Vec<(&str, AffineParams)> = (matrices.into_iter())
+            .filter_map(|(name, layout)| Some((name, layout.params()?)))
+            .collect();
+        let count = |of: AffineParams| quantized.iter().filter(|(_, params)| *params == of).count();
+        let Some(most) = AffineParams::every().max_by_key(|params| count(*params)) else {
+            return BTreeMap::new();
+        };
+        match count(most) {
+            0 => BTreeMap::new(),
+            n if n == quantized.len() => most.numbers(),
+            _ => {
+                let others = quantized.iter().filter(|(_, params)| *params != most);
+                let entries = others.map(|(name, params)| ((*name).to_owned(), Some(*params)));
+                let all = Self {
+                    default: Some(most),
+                    overrides: entries.collect(),
+                };
+                all.metadata_block()
             }
         }
     }
@@ -283,6 +672,21 @@ impl Layout for AffineLayout {
             Self::Paletted { params, scales, .. } => Some(Self::Quantized { params, scales }),
             Self::Quantized { .. } => None,
             Self::Dense(layout) => layout.decoded().map(Self::Dense),
+        }
+    }
+
+    /// Its `bits` and `group_size`.
+    fn numbers(&self) -> Numbers {
+        self.params().map_or_default(AffineParams::numbers)
+    }
+}
+
+impl AffineLayout {
+    /// Its parameters, if it is quantized.
+    pub const fn params(&self) -> Option<AffineParams> {
+        match self {
+            Self::Quantized { params, .. } | Self::Paletted { params, .. } => Some(*params),
+            Self::Dense(_) => None,
         }
     }
 }
@@ -547,15 +951,38 @@ pub struct AffineParams {
 }
 
 impl AffineParams {
+    /// The bits and the group sizes this crate reads.
+    const BITS: [u8; 4] = [1, 2, 4, 8];
+    const GROUPS: [usize; 3] = [32, 64, 128];
+
+    /// Every one this crate reads.
+    fn every() -> impl Iterator<Item = Self> {
+        (Self::BITS.into_iter())
+            .flat_map(|bits| Self::GROUPS.map(|group_size| Self { bits, group_size }))
+    }
+
+    /// The same as a config's entry for one matrix has them.
+    fn entry(self) -> Value {
+        json!({BITS: self.bits, GROUP_SIZE: self.group_size})
+    }
+
+    /// Its `bits` and `group_size`, as files' metadata has them.
+    fn numbers(self) -> Numbers {
+        Numbers::from([
+            (BITS.to_owned(), self.bits.to_string()),
+            (GROUP_SIZE.to_owned(), self.group_size.to_string()),
+        ])
+    }
+
     /// `bits` must be 1, 2, 4 or 8, and `group_size` 32, 64 or 128. MLX also has 3, 5 and 6 bits, whose values
     /// straddle words; they aren't supported yet.
     pub fn new(bits: u8, group_size: usize) -> Result<Self> {
-        if !matches!(bits, 1 | 2 | 4 | 8) {
+        if !Self::BITS.contains(&bits) {
             return Err(Error::Unsupported(
                 "MLX affine quantization with other than 1, 2, 4 or 8 bits",
             ));
         }
-        if !matches!(group_size, 32 | 64 | 128) {
+        if !Self::GROUPS.contains(&group_size) {
             return Err(Error::Unsupported(
                 "MLX affine quantization with group size other than 32, 64 or 128",
             ));

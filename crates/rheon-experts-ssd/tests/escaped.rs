@@ -20,7 +20,7 @@ use rheon_core::{
     QuantFormat as _, Result, Set, TensorDesc, TensorSource as _, TensorView, encode_record,
     escaped,
 };
-use rheon_experts::{Reader as _, Stacks};
+use rheon_experts::{Reader as _, Ways};
 use rheon_experts_ssd::{
     Disks, Safetensors,
     contiguous::{self, Writing},
@@ -153,14 +153,8 @@ fn named(
         encoding: encoding.map(Into::into),
         ..Writing::default()
     };
-    contiguous::write(
-        &catalog(source),
-        source,
-        &Stacks::default(),
-        &dest,
-        &writing,
-    )
-    .map(|manifest| (dest, manifest))
+    contiguous::write(&catalog(source), source, &Ways::default(), &dest, &writing)
+        .map(|manifest| (dest, manifest))
 }
 
 /// Expert `e`'s record, as `catalog` lays it out, read from `dir`'s tensors.
@@ -233,8 +227,8 @@ fn an_escaped_copy_holds_each_record_as_the_encoding_gives_it_and_verifies() {
         Checkpoint::read(&dest).unwrap(),
     );
     for name in ["e0a", "e1b", "e2a"] {
-        let plain = format().matrix(&a, name).unwrap().values().unwrap();
-        let copied = format().matrix(&b, name).unwrap().values().unwrap();
+        let plain = format().matrix(&a, name, None).unwrap().values().unwrap();
+        let copied = format().matrix(&b, name, None).unwrap().values().unwrap();
         assert_eq!(
             copied.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             plain.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
@@ -262,12 +256,12 @@ fn an_escaped_copy_holds_each_record_as_the_encoding_gives_it_and_verifies() {
         }
     }
 
-    contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog(&source), &source, &Ways::default()).unwrap();
     contiguous::verify_with(
         &dest,
         &catalog(&source),
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &AffineEncoding::Escaped,
     )
     .unwrap();
@@ -287,7 +281,7 @@ fn an_escaped_layout_follows_from_descriptors_alone() {
             let descriptor = held.get(&name).unwrap().desc().clone();
             (name, descriptor)
         });
-    let described = Described::new(descs.collect::<Vec<_>>(), Vec::new());
+    let described = Described::new(descs);
     let mut from_descriptors = ExpertCatalog::<Experts>::default();
     from_descriptors
         .add(&format(), &described, 0, (), &names())
@@ -344,7 +338,7 @@ fn verify_finds_a_changed_code_count_start_fraction_escape_or_padding() {
         let (path, offset) = place(&dest, &format!("e1a.{part}"));
         flip(&path, offset + u64::try_from(at).unwrap());
         assert_matches!(
-            contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()),
+            contiguous::verify(&dest, &catalog(&source), &source, &Ways::default()),
             Err(_),
             "{part}"
         );
@@ -377,7 +371,7 @@ fn a_copy_with_nothing_to_escape_is_version_1() {
     .unwrap();
     let (dest, manifest) = named(&dir, &source, "copy", Some(escaped::ENCODING)).unwrap();
     assert_eq!((manifest.version, manifest.encodings.len()), (1, 0));
-    contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog(&source), &source, &Ways::default()).unwrap();
 }
 
 /// A copy of an escaped copy keeps its layouts; paletting it gives a copy of both encodings, which verifies against the original.
@@ -392,13 +386,13 @@ fn escaped_and_paletted_records_in_one_copy() {
     for e in 0..3 {
         assert_eq!(record(&ours, &second, e), record(&ours, &first, e));
     }
-    contiguous::verify(&second, &catalog(&source), &source, &Stacks::default()).unwrap();
-    contiguous::verify(&second, &catalog(&first), &first, &Stacks::default()).unwrap();
+    contiguous::verify(&second, &catalog(&source), &source, &Ways::default()).unwrap();
+    contiguous::verify(&second, &catalog(&first), &first, &Ways::default()).unwrap();
     let dest = dir.path().join("both");
     let mixed = contiguous::write_with(
         &catalog(&first),
         &first,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
         &Paletting,
@@ -422,7 +416,7 @@ fn escaped_and_paletted_records_in_one_copy() {
             AffineLayout::Paletted { .. }
         ]
     );
-    contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog(&source), &source, &Ways::default()).unwrap();
 }
 
 /// An encoding name the format doesn't have is refused where it resolves.
@@ -476,13 +470,13 @@ fn an_escaped_copy_of_some_experts_with_checksums_verifies() {
         contiguous::write(
             &catalog(&source),
             &source,
-            &Stacks::default(),
+            &Ways::default(),
             &dest,
             &writing,
         )
         .unwrap();
         let manifest =
-            contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).unwrap();
+            contiguous::verify(&dest, &catalog(&source), &source, &Ways::default()).unwrap();
         assert_eq!(
             (manifest.experts.as_slice(), manifest.checksummed()),
             ([[0, 0], [0, 2]].as_slice(), checksums)
@@ -503,7 +497,7 @@ fn an_escaped_migration_with_weights_is_a_model_folder() {
     contiguous::write(
         &catalog(&source),
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &writing,
     )
@@ -512,7 +506,7 @@ fn an_escaped_migration_with_weights_is_a_model_folder() {
         &dest,
         &catalog(&source),
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &AffineEncoding::Escaped,
     )
     .unwrap();
@@ -530,7 +524,7 @@ fn a_manifest_of_an_unknown_encoding_is_refused_where_it_resolves() {
     json["encodings"] = serde_json::json!(["escaped-later"]);
     fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
     assert!(contiguous::manifest(&dest).is_ok());
-    assert!(contiguous::verify(&dest, &catalog(&source), &source, &Stacks::default()).is_err());
+    assert!(contiguous::verify(&dest, &catalog(&source), &source, &Ways::default()).is_err());
     assert!(contiguous::check(&dest, &catalog(&dest)).is_err());
 }
 

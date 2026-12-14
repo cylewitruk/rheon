@@ -1210,7 +1210,7 @@ fn paletted_qwen4(
                     scales,
                     biases,
                     ..
-                } = QuantFormat::matrix(format, source, &name).unwrap()
+                } = QuantFormat::matrix(format, source, &name, None).unwrap()
                 else {
                     panic!("{name}")
                 };

@@ -127,7 +127,7 @@ impl Source {
             default: Some(params),
             overrides: BTreeMap::new(),
         };
-        rheon_core::QuantFormat::matrix(&affine, self, name).unwrap()
+        rheon_core::QuantFormat::matrix(&affine, self, name, None).unwrap()
     }
 }
 

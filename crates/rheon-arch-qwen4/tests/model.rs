@@ -447,7 +447,7 @@ fn an_opener_is_asked_for_each_layers_tables_in_order_and_only_then_are_rows_the
         &mut sequence,
         &tokens(&source),
     ));
-    let (prefix, _) = rheon_arch_qwen4::names(&*source).unwrap();
+    let prefix = rheon_arch_qwen4::names::<Dense>(&*source).unwrap().prefix;
     let layers = &config.ngrams.as_ref().unwrap().layers;
     assert_ne!(layers.len(), 0);
     let table = |layer: usize| format!("{prefix}layers.{layer}.ple.ple_embedding.ngram_embedding");

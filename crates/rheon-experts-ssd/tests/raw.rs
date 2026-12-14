@@ -52,6 +52,7 @@ fn expert_records_of_small_floats_from_disk_are_the_resident_ones() {
     let format = BlockFloat {
         block: [32, 32],
         inputs: None,
+        experts: None,
     };
     let names: Vec<Vec<String>> = (0..3)
         .map(|e| {
@@ -166,6 +167,7 @@ fn a_mirror_whose_raw_types_differ_from_the_catalogs_is_refused() {
     let format = BlockFloat {
         block: [32, 32],
         inputs: None,
+        experts: None,
     };
     let names: Vec<Vec<String>> = vec![
         ["w1", "w2", "w3"]

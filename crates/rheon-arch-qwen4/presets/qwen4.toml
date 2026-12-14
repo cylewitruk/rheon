@@ -6,9 +6,6 @@
 # The layer that guesses the token after each step's last, where the checkpoint has one ("auto"; true insists): 58 to 70 tokens a
 # second on one host with 4 bits held, 35 to 45 on two hosts with `bf16` held, choosing greedily. Its guesses are checked only then.
 guessing = "auto"
-# The routed experts' bits and group size, where they're read quantized from a folder of their own.
-bits = 4
-group_size = 64
 
 [engine]
 # Tokens a step of a prompt reads at most.

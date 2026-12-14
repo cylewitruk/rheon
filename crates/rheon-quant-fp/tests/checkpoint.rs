@@ -4,11 +4,12 @@ use std::{assert_matches, path::Path};
 
 use half::bf16;
 use rheon_core::{
-    BlockEncoding, DType, Dense, DenseLayout, Error, HostMatrix as _, Minifloat, QuantFormat as _,
-    ScaleRule, TensorDesc, TensorSource, TensorView, escape, named,
+    BlockEncoding, DType, Dense, DenseLayout, Error, Files, FromFiles as _, HostMatrix as _,
+    Minifloat, QuantFormat as _, ScaleRule, TensorDesc, TensorSource, TensorView, escape, named,
 };
 use rheon_quant_fp::{BlockFloat, BlockLayout, BlockTensors, INPUT_FLOOR};
 use rheon_weights_safetensors::Safetensors;
+use serde_json::{Value, json};
 
 fn fixture() -> Safetensors<Vec<u8>> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -50,6 +51,7 @@ fn the_settings_say_how_inputs_round() {
         BlockFloat {
             block: [32, 32],
             inputs: Some(inputs.unwrap()),
+            experts: Some(Minifloat::E2M1),
         }
     );
     for refused in [
@@ -65,12 +67,70 @@ fn the_settings_say_how_inputs_round() {
     }
 }
 
+/// The format is what the config's `quantization_config` says: a block-scaled matrix needs one, and its scales must be a block's each.
+#[test]
+fn files_say_how_matrices_are_scaled_or_one_is_named() {
+    let file = fixture();
+    let section: Value = serde_json::from_str(&file.metadata()["quantization_config"]).unwrap();
+    let made = |config: Value, said: Option<&BlockFloat>| {
+        let files = Files {
+            config,
+            metadata: Vec::new(),
+        };
+        BlockFloat::from_files(&files, said).map_err(|error| error.to_string())
+    };
+    let config = json!({"quantization_config": section});
+    let read = made(config.clone(), None).unwrap();
+    assert_eq!(read, format(&file));
+    assert_eq!(made(config.clone(), Some(&read)).unwrap(), read);
+    assert_eq!(made(Value::Null, Some(&read)).unwrap(), read);
+    for name in &MATRICES[..3] {
+        read.agrees(&file, name, None).unwrap();
+        assert_eq!(BlockFloat::held(&file, name), Some(true), "{name}");
+        assert_eq!(Dense::held(&file, name), None, "{name}");
+    }
+    assert_eq!(BlockFloat::held(&file, "head"), Some(false));
+    assert_eq!(BlockFloat::held(&file, "layers.0.missing"), None);
+    // Without the config's section, a block-scaled matrix is refused, and an unquantized one isn't.
+    let unsaid = made(Value::Null, None).unwrap();
+    let error = unsaid
+        .agrees(&file, MATRICES[1], None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(MATRICES[1]) && error.contains("quantization_config"),
+        "{error}"
+    );
+    unsaid.agrees(&file, "head", None).unwrap();
+    // Blocks that its scales don't fit.
+    let other = BlockFloat {
+        block: [64, 32],
+        ..read
+    };
+    let error = other
+        .agrees(&file, MATRICES[0], None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(MATRICES[0]) && error.contains("64 × 32"),
+        "{error}"
+    );
+    let error = made(config, Some(&other)).unwrap_err();
+    assert!(error.contains("by the call"), "{error}");
+    // Another quantization's description.
+    let affine = json!({"bits": 4, "group_size": 64});
+    for name in ["quantization", "quantization_config"] {
+        let error = made(json!({name: affine}), None).unwrap_err();
+        assert!(error.contains(name), "{error}");
+    }
+}
+
 #[test]
 fn matrices_read_as_they_are_stored() {
     let file = fixture();
     let format = format(&file);
     for name in MATRICES.iter().take(3) {
-        let matrix = format.matrix(&file, name).unwrap();
+        let matrix = format.matrix(&file, name, None).unwrap();
         let want = floats(&file, &format!("decoded.{name}"));
         // The authors' table of E2M1 values has +0 for code 8, -0; zeros match either way.
         let zeros = |values: &[f32]| -> Vec<u32> {
@@ -101,10 +161,10 @@ fn matrices_read_as_they_are_stored() {
         assert_eq!(matrix.inputs(), format.inputs);
     }
     assert_matches!(
-        format.matrix(&file, "head").unwrap().layout(),
+        format.matrix(&file, "head", None).unwrap().layout(),
         BlockLayout::Dense(_)
     );
-    assert!(format.matrix(&file, "layers.0.missing").is_err());
+    assert!(format.matrix(&file, "layers.0.missing", None).is_err());
 }
 
 #[test]
@@ -112,7 +172,7 @@ fn rows_of_a_matrix_are_the_matrix_of_those_rows() {
     let file = fixture();
     let format = format(&file);
     for name in ["layers.0.attn.wq_a", "layers.0.ffn.experts.0.w1"] {
-        let matrix = format.matrix(&file, name).unwrap();
+        let matrix = format.matrix(&file, name, None).unwrap();
         let [rows, cols] = matrix.shape();
         let all = matrix.values().unwrap();
         // Inside a block, across blocks and to the last row, which isn't a whole block.
@@ -243,9 +303,9 @@ fn escaped_matrices_are_refused() {
         .unwrap()
         .unwrap();
     let tensors = Tensors(named::<Dense>("m", &layout, [1, 128], parts).unwrap());
-    assert!(Dense.matrix(&tensors, "m").is_ok());
+    assert!(Dense.matrix(&tensors, "m", None).is_ok());
     assert_matches!(
-        format(&fixture()).matrix(&tensors, "m"),
+        format(&fixture()).matrix(&tensors, "m", None),
         Err(Error::Unsupported(_))
     );
     // Nor is its layout one of this format's.

@@ -4,7 +4,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -22,6 +22,18 @@ const AGAIN: Duration = Duration::from_millis(500);
 /// Buffers that Metal keeps ready for the queues they are [told](Ready::tell) to. The system may still put them off. Where there is no
 /// such set, none are.
 pub struct Ready(Option<Arc<Mutex<Set>>>);
+
+/// A wish that a buffer be kept ready, or no longer: of one of those that use it, each of whom may have one.
+pub struct Wish<'a> {
+    /// The buffer.
+    pub buffer: &'a ProtocolObject<dyn MTLBuffer>,
+    /// How many wish it ready: only changed while the set is locked.
+    pub all: &'a AtomicUsize,
+    /// Whether whose wish this is does: only changed while the set is locked.
+    pub own: &'a AtomicBool,
+    /// Whether it does from now on.
+    pub ready: bool,
+}
 
 struct Set {
     metal: Retained<ProtocolObject<dyn MTLResidencySet>>,
@@ -68,28 +80,38 @@ impl Ready {
         }
     }
 
-    /// Keeps buffers ready from now on, or lets them go, one after another: each with whether it was, and whether it should be.
-    pub fn change<'a>(
-        &self,
-        changes: impl Iterator<Item = (&'a ProtocolObject<dyn MTLBuffer>, &'a AtomicBool, bool)>,
-    ) {
+    /// Takes wishes, one after another: a buffer is kept ready from the first that wishes it until none does.
+    pub fn change<'a>(&self, wishes: impl Iterator<Item = Wish<'a>>) {
         let Some(mut set) = self.set() else {
             return;
         };
         let (mut any, mut added) = (false, false);
-        for (buffer, is, wanted) in changes {
-            // Only changed while the set is locked.
-            if is.swap(wanted, Ordering::Relaxed) == wanted {
+        for wish in wishes {
+            let Wish {
+                buffer,
+                all,
+                own,
+                ready,
+            } = wish;
+            if own.swap(ready, Ordering::Relaxed) == ready {
                 continue;
             }
             let buffer = ProtocolObject::from_ref(buffer);
-            if wanted {
+            let others = if ready {
+                all.fetch_add(1, Ordering::Relaxed)
+            } else {
+                all.fetch_sub(1, Ordering::Relaxed) - 1
+            };
+            if others > 0 {
+                continue;
+            }
+            if ready {
                 set.metal.addAllocation(buffer);
             } else {
                 set.metal.removeAllocation(buffer);
             }
             any = true;
-            added |= wanted;
+            added |= ready;
         }
         if any {
             set.metal.commit();

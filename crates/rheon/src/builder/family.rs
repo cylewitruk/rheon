@@ -1,5 +1,6 @@
-//! A family: what turns a model's folder into a model. [`Family`] is what every family is, apart from any backend; [`LoadDense`] and
-//! [`LoadRouted`] are how it loads on one, for a dense model and for a model with routed experts.
+//! A family and its models: what turns a model's folder into a model. [`Family`] is an architecture, and [`Model`] a model of one,
+//! both apart from any backend and any format of weights; [`LoadDense`] and [`LoadRouted`] are how a model loads on a backend from
+//! tensors in a format, without experts and with them. A [`Release`] is a model of the sizes it was released in.
 
 use std::{
     collections::BTreeMap,
@@ -8,81 +9,35 @@ use std::{
 };
 
 use rheon_core::{
-    Backend, Described, Drive, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, Experts,
-    LayerNames, Result, TensorSource,
+    Backend, Drive, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, ExpertStore, Experts,
+    FromFiles, LayerNames, Listed, Result, TensorSource,
 };
-use rheon_experts::Stacks;
+use rheon_experts::Home;
 use rheon_experts_ssd::{
     DiskRows, RowReads,
-    contiguous::{Manifest, Progress},
+    contiguous::{self, Manifest, Progress},
 };
 use rheon_layers::moe::{Pick, Score};
 use rheon_predict::Gate;
-use rheon_settings::{Layers, Read};
-use rheon_transport::Requests;
-use serde::{Deserialize as _, Serialize, de::DeserializeOwned};
+use rheon_settings::{self as settings, Sections, Settings};
+use serde::{Deserialize as _, de::DeserializeOwned};
 use serde_json::Value;
 
-pub use super::{Dense, Routed};
-use super::{
-    parts::Store,
-    sections::{
-        EngineSettings, GuessSettings, HostSettings, LinkSettings, LoadSettings, PlacementSettings,
-        StoreSettings,
-    },
+pub use super::{
+    Dense, Routed,
+    release::{Release, Size, Sizes},
+    tensors::{Form, Names, Opened, OpenedExperts, Reads, StoredAs, Tensors, Unsaid},
 };
-use crate::migrate;
+use crate::migrate::MigrateSettings;
 
-/// A model's folder, whose tensors the caller has opened: mapping them is a promise that they don't change, which only the caller
-/// can make.
-pub struct Folder<'a, T> {
-    /// The folder, with `config.json` and the checkpoint's files.
-    pub dir: &'a Path,
-    /// Its tensors, as stored. A routing rank's may lack the experts that another rank runs: that rank describes them.
-    pub tensors: &'a T,
-    /// A folder of the routed experts, read in place of the checkpoint's, and its tensors, for a family that reads one.
-    pub experts: Option<(&'a Path, &'a T)>,
-}
-
-impl<'a, T> Folder<'a, T> {
-    /// The folder `dir`, with tensors `tensors`, its experts among them.
-    pub const fn new(dir: &'a Path, tensors: &'a T) -> Self {
-        Self {
-            dir,
-            tensors,
-            experts: None,
-        }
-    }
-
-    /// Fails for a folder of experts given to family `F`, if it reads none.
-    pub fn read_by<F: Family>(&self) -> Result<()> {
-        if self.experts.is_some() && !F::OWN_EXPERTS {
-            return Err(Error::InvalidConfig(format!(
-                "{} reads no folder of experts of their own",
-                F::NAME
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// What every family is, apart from any backend.
+/// An architecture, apart from any backend: what its models share.
 pub trait Family {
-    /// Its name, for reports.
+    /// Its name, for reports, and as a caller names it.
     const NAME: &'static str;
-    /// The whole typed root of its settings.
-    type Settings: DeserializeOwned + Serialize + Clone;
-    /// Its preset, in TOML: a host's file and the caller's changes go after it.
-    const PRESET: &'static str;
-    /// Its config, as its architecture's crate parses it.
-    type Config: Clone + DeserializeOwned;
-    /// Whether it reads routed experts from a folder of their own ([`Folder::experts`]).
-    const OWN_EXPERTS: bool = false;
-    /// Whether it is dense ([`Dense`]) or routes to experts ([`Routed`]), which says how it builds.
-    type Kind;
-
-    /// Whether `config.json`, `document`, carries its tags: its outer and inner `model_type`.
-    fn tagged(document: &Value) -> bool;
+    /// Its config, as its crate parses it.
+    type Config: Clone + DeserializeOwned + PartialEq;
+    /// What a caller may choose about running a model of it, read of the settings.
+    type Options: Sections + Clone;
 
     /// `config.json`, `document`, read by its architecture's crate.
     fn config(document: &Value) -> Result<Self::Config> {
@@ -90,32 +45,75 @@ pub trait Family {
             .map_err(|error| Error::InvalidConfig(format!("{}'s config: {error}", Self::NAME)))
     }
 
-    /// Whether it loads a model of `config`: of a family's adapters, the one that does.
-    fn fits(config: &Self::Config) -> bool {
+    /// The names that a folder may keep its tensors under. By default, after nothing, an embedding `embed` and a head `head`.
+    fn names() -> Names {
+        Names::only(Home::new("", "head"), "embed")
+    }
+
+    /// The names of the matrices of the routed experts, by layer, that its models of `config`, run as `options` say, load, where the
+    /// family's own names are in `home`; none for models without them. A folder's way of keeping experts is found by them.
+    fn experts(
+        config: &Self::Config,
+        options: &Self::Options,
+        home: Home,
+    ) -> Result<Vec<LayerNames>>;
+
+    /// What its models of `config`, run as `options` say, read each tensor as, by the name a folder stores it under: those they never load, such as a vision
+    /// tower's, as [`Reads::Nothing`], which then tell nothing of how the folder is stored. By default, each is part of a matrix.
+    fn reads(config: &Self::Config, options: &Self::Options) -> impl Fn(&str) -> Reads {
+        let _ = (config, options);
+        |_: &str| Reads::Matrix
+    }
+}
+
+/// A model of a family, apart from any backend: what a checkpoint of it can't be without.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a model",
+    note = "a family's crate has the types of its models: `Engine::for_model::<M>()` takes one"
+)]
+pub trait Model: 'static {
+    /// Its family.
+    type Family: Family;
+    /// Whether it is dense ([`Dense`]) or routes to experts ([`Routed`]), which says how it builds.
+    type Kind;
+    /// Its name in messages: its family's, unless it has one of its own.
+    const NAME: &'static str = <Self::Family as Family>::NAME;
+    /// Whether it reads routed experts from a folder of their own ([`Tensors::experts_from`]).
+    const OWN_EXPERTS: bool = false;
+
+    /// Whether `config.json`, `document`, carries its tags: its outer and inner `model_type`.
+    fn tagged(document: &Value) -> bool;
+
+    /// Whether it is the model of `config`: of a family's models, the one that is.
+    fn fits(config: &ConfigOf<Self>) -> bool {
         let _ = config;
         true
     }
 
-    /// The settings' layers, beginning with the preset.
-    fn layers() -> Layers {
-        Layers::new().toml(Self::PRESET)
+    /// Fails, saying why, if `config` isn't of the sizes the model is released in, where its type names a release.
+    fn check(config: &ConfigOf<Self>) -> Result<()> {
+        let _ = config;
+        Ok(())
     }
 
-    /// Reads `layers`, refusing settings that are gone, naming what replaced them.
-    fn settings(layers: Layers) -> Result<Read<Self::Settings>> {
-        let read = layers
-            .read()
-            .map_err(|e| Error::InvalidConfig(e.to_string()))?;
-        migrate::check_replaced(&read.unread)?;
-        Ok(read)
+    /// Its family's options, of the settings it reads: a model that has no use for some leaves them unread.
+    fn options(settings: &mut Settings) -> settings::Result<OptionsOf<Self>> {
+        Sections::read(settings)
     }
 
-    /// How its engine reads and picks.
-    fn engine(settings: &Self::Settings) -> &EngineSettings;
-
-    /// The host.
-    fn host(settings: &Self::Settings) -> &HostSettings;
+    /// `options` of a model of `config` as a migration reads it: with every expert that it takes, also one that the model doesn't run as
+    /// they say. By default, the same.
+    fn migrating(config: &ConfigOf<Self>, options: &OptionsOf<Self>) -> OptionsOf<Self> {
+        let _ = config;
+        options.clone()
+    }
 }
+
+/// The config of model `M`'s family.
+pub type ConfigOf<M> = <<M as Model>::Family as Family>::Config;
+
+/// The options of model `M`'s family.
+pub type OptionsOf<M> = <<M as Model>::Family as Family>::Options;
 
 /// Whether `document`, a `config.json`, is tagged as one of `outer` and, if it says, one of `inner` (its `text_config`'s); or, with no
 /// outer tag, as one of `inner`; or, a flat config with no `text_config` (or a null one), as one of either.
@@ -135,22 +133,70 @@ pub fn tagged_as(document: &Value, outer: &[&str], inner: &[&str]) -> bool {
     }
 }
 
-/// A family that migrates its routed experts to contiguous copies, as its `migrate` settings say, and verifies them.
-pub trait Migrate: Family {
-    /// Migrates the experts of `folder`, which must describe every expert, to `dest`, telling `progress` how it goes.
-    fn migrate<T: TensorSource>(
-        folder: &Folder<'_, T>,
-        settings: &Self::Settings,
+/// A model that migrates its routed experts, stored in format `Q`, to contiguous copies, and verifies them.
+pub trait Migrate<Q: FromFiles>: Model + Sized {
+    /// Its routed experts.
+    type Experts: Experts<Quant = Q>;
+
+    /// The catalog of every expert that `tensors` hold, whose folder's `config.json` is `config`, those it runs or not as `options` say;
+    /// with no other rank's descriptions.
+    fn every_expert<T: TensorSource>(
+        tensors: &Opened<'_, T, Q>,
+        config: ConfigOf<Self>,
+        options: &OptionsOf<Self>,
+    ) -> Result<ExpertCatalog<Self::Experts>>;
+
+    /// Migrates the experts of `tensors`, which must hold every expert, to `dest` as `settings` say, telling `progress` how it
+    /// goes. With `settings.weights`, refused for experts in a folder of their own.
+    fn migrate<T: Listed>(
+        tensors: &Tensors<'_, T, impl Form<Quant = Q>>,
+        options: &OptionsOf<Self>,
+        settings: &MigrateSettings,
         dest: &Path,
         progress: Option<fn(Progress)>,
-    ) -> Result<Manifest>;
+    ) -> Result<Manifest> {
+        if settings.weights && tensors.experts.is_some() {
+            return Err(Error::InvalidConfig(
+                "experts in a folder of their own can't yet be migrated with the model's other weights"
+                    .into(),
+            ));
+        }
+        let (opened, catalog) = cataloged::<Self, Q, T>(tensors, options)?;
+        let (dir, ways) = (opened.experts.dir, &opened.experts.ways);
+        let writing = settings.writing(&catalog, ways, progress)?;
+        contiguous::write(&catalog, dir, ways, dest, &writing)
+    }
 
-    /// Reads a migration in `dest` against its manifest and `folder`'s experts.
-    fn verify<T: TensorSource>(
-        folder: &Folder<'_, T>,
-        settings: &Self::Settings,
+    /// Reads a migration in `dest` against its manifest and the experts of `tensors`.
+    fn verify<T: Listed>(
+        tensors: &Tensors<'_, T, impl Form<Quant = Q>>,
+        options: &OptionsOf<Self>,
+        settings: &MigrateSettings,
         dest: &Path,
-    ) -> Result<Manifest>;
+    ) -> Result<Manifest> {
+        let (opened, catalog) = cataloged::<Self, Q, T>(tensors, options)?;
+        settings.verify(dest, &catalog, opened.experts.dir, &opened.experts.ways)
+    }
+}
+
+/// Tensors of model `M`, opened, and the catalog of every expert they hold.
+pub type Cataloged<'a, M, T, Q> = (
+    Opened<'a, T, Q>,
+    Arc<ExpertCatalog<<M as Migrate<Q>>::Experts>>,
+);
+
+/// `tensors` of model `M`, opened, and the catalog of every expert they hold, run as `options` say.
+pub fn cataloged<'a, M: Migrate<Q>, Q: FromFiles, T: Listed>(
+    tensors: &Tensors<'a, T, impl Form<Quant = Q>>,
+    options: &OptionsOf<M>,
+) -> Result<Cataloged<'a, M, T, Q>> {
+    tensors.read_by::<M>()?;
+    let (config, whole) = tensors.config::<M>()?;
+    let reading = M::migrating(&config, options);
+    let opened = Opened::of::<M>(tensors, (&config, &whole), &reading, true)?;
+    let catalog = M::every_expert(&opened, config, options)?;
+    catalog.whole()?;
+    Ok((opened, Arc::new(catalog)))
 }
 
 /// A model, its config, and its first state; and the n-gram tables it reads from disk, if it does.
@@ -203,97 +249,64 @@ impl Tables {
     }
 }
 
-/// What a model with experts runs over: their catalog, and the builder's store of them.
-pub type ExpertParts<B, X> = (Arc<ExpertCatalog<X>>, Arc<Store<B, X>>);
+/// What a model with experts `X` runs over: their catalog, and the store `S` of them.
+pub type ExpertParts<X, S> = (Arc<ExpertCatalog<X>>, Arc<S>);
 
-/// A dense family: its model from the folder alone.
-pub trait LoadDense<B: Backend>: Family {
-    /// The model.
-    type Model: Drive<B, Config = Self::Config>;
+/// How a dense model, its matrices stored in format `Q`, loads on backend `B`: from its tensors alone.
+pub trait LoadDense<B: Backend, Q: FromFiles>: Model {
+    /// The model, on `B`.
+    type Model: Drive<B, Config = ConfigOf<Self>>;
 
-    /// Loads it from `folder` on `backend`, as `settings` say.
+    /// Loads it from `tensors`, whose folder's config is `config`, on `backend`, as `options` say.
     fn load<T: TensorSource>(
         backend: Arc<B>,
-        folder: &Folder<'_, T>,
-        settings: &Self::Settings,
+        tensors: &Opened<'_, T, Q>,
+        config: ConfigOf<Self>,
+        options: &OptionsOf<Self>,
     ) -> Result<Loaded<B, Self::Model>>;
 }
 
-/// A family with routed experts: what it takes to make their catalog and store, then its model over them.
-pub trait LoadRouted<B: Backend>: Family {
+/// How a model with routed experts, its matrices stored in format `Q`, loads on backend `B`: what it takes to make their catalog, then
+/// the model over any store of them.
+pub trait LoadRouted<B: Backend, Q: FromFiles>: Model {
     /// Its routed experts.
-    type Experts: Experts;
-    /// Its model, over the builder's store of them.
-    type Model: Drive<B, Config = Self::Config, Experts = Self::Experts>;
-    /// The folder read once.
+    type Experts: Experts<Quant = Q>;
+    /// The model, on `B`, over the store `S` of them.
+    type Model<S: ExpertStore<B> + 'static>: Drive<B, Config = ConfigOf<Self>, Experts = Self::Experts>;
+    /// Its folder read once.
     type Prepared<'a, T: TensorSource + 'a>;
     /// How its routers score, for a guesser.
     type Score: Score;
     /// How they pick.
     type Pick: Pick;
-    /// The values of [`LoadRouted::shared`] that a rank which can't tell sends as `null`, agreeing with either.
-    const WAIVED: &'static [&'static str] = &[];
 
-    /// The store of experts.
-    fn store(settings: &Self::Settings) -> &StoreSettings;
-    /// What is loaded before a host starts; none for a family that has no such section.
-    fn load_settings(settings: &Self::Settings) -> LoadSettings;
-    /// Guessed experts.
-    fn guesses(settings: &Self::Settings) -> &GuessSettings;
-    /// The link between the hosts.
-    fn link(settings: &Self::Settings) -> &LinkSettings;
-    /// Who runs which expert.
-    fn placement(settings: &Self::Settings) -> &PlacementSettings;
-
-    /// Reads `folder` once: its config as read and as `settings` change it, its weights' format, where its experts are read from.
+    /// Reads `tensors` once, whose folder's `config.json` is `config`, as read and as it is: its config as `options` change it.
     fn prepare<'a, T: TensorSource + 'a>(
-        folder: &Folder<'a, T>,
-        settings: &Self::Settings,
+        tensors: Opened<'a, T, Q>,
+        config: (ConfigOf<Self>, &Value),
+        options: &OptionsOf<Self>,
     ) -> Result<Self::Prepared<'a, T>>;
 
-    /// `config.json` as it is, which two ranks must share.
-    fn whole<'p, 'a, T: TensorSource + 'a>(prepared: &'p Self::Prepared<'a, T>) -> &'p Value;
+    /// The tensors it was prepared of.
+    fn opened<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Self::Prepared<'a, T>,
+    ) -> &'p Opened<'a, T, Q>;
 
-    /// Fails unless `theirs`, another rank's `config.json` as it is, means this rank's config as read.
-    fn agrees<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
-        theirs: &Value,
-    ) -> Result<()>;
-
-    /// The values two ranks must share beside the config.
+    /// The values that ranks must share beside the config and how their experts are quantized.
     fn shared<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> Value;
 
-    /// The expert records' names.
-    fn expert_names<'a, T: TensorSource + 'a>(
-        prepared: &Self::Prepared<'a, T>,
-    ) -> Result<Vec<LayerNames>>;
-
-    /// The descriptions of the experts named `names` that this rank's folder lacks, from the rank at the other end of `link`.
-    fn described<'a, T: TensorSource + 'a, L: Requests>(
-        prepared: &Self::Prepared<'a, T>,
-        link: &L,
-        names: &[LayerNames],
-    ) -> Result<Described>;
-
-    /// The catalog of the experts its folder holds, and those `described`; the weights' format follows what they say.
+    /// The catalog of the experts that `source` holds or describes, with gaps for the others
+    /// ([`ExpertCatalog::add_held`]).
     fn catalog<'a, T: TensorSource + 'a>(
-        prepared: &mut Self::Prepared<'a, T>,
-        described: Described,
-    ) -> Result<Arc<ExpertCatalog<Self::Experts>>>;
-
-    /// Where the store reads its experts, and the stacks their names resolve through.
-    fn experts<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>) -> (&'a Path, Stacks);
-
-    /// What a serving rank answers descriptions and requests from.
-    fn tensors<'p, 'a, T: TensorSource + 'a>(
-        prepared: &'p Self::Prepared<'a, T>,
-    ) -> &'p (impl TensorSource + 'a);
+        prepared: &Self::Prepared<'a, T>,
+        source: &impl TensorSource,
+    ) -> Result<ExpertCatalog<Self::Experts>>;
 
     /// Whether the model runs the expert `key`.
     fn runs<'a, T: TensorSource + 'a>(prepared: &Self::Prepared<'a, T>, key: ExpertKey) -> bool;
 
     /// The weights its experts may run with, a record's for each layer.
-    fn arithmetic<'p, 'a, T: TensorSource + 'a>(
+    fn arithmetic<'p, 'a: 'p, T: TensorSource + 'a>(
         prepared: &'p Self::Prepared<'a, T>,
     ) -> &'p impl ExpertArithmetic<Self::Experts>;
 
@@ -310,9 +323,9 @@ pub trait LoadRouted<B: Backend>: Family {
     ) -> Result<BTreeMap<u16, Gate<Self::Score, Self::Pick>>>;
 
     /// Its model over `parts`, a catalog and the store of its experts.
-    fn load<'a, T: TensorSource + 'a>(
+    fn load<'a, T: TensorSource + 'a, S: ExpertStore<B> + 'static>(
         backend: Arc<B>,
         prepared: &Self::Prepared<'a, T>,
-        parts: ExpertParts<B, Self::Experts>,
-    ) -> Result<Loaded<B, Self::Model>>;
+        parts: ExpertParts<Self::Experts, S>,
+    ) -> Result<Loaded<B, Self::Model<S>>>;
 }

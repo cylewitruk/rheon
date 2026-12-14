@@ -1,14 +1,17 @@
 //! The hello over a link in one process: what both must share, the tensors of the experts the rank that routes lacks, and the
 //! placement; and catalogs built from those descriptions, which are those of the whole folder.
 
-use std::{collections::BTreeMap, thread};
+use std::{collections::BTreeMap, sync::Arc, thread};
 
 use rheon_core::{
-    Activations, DType, Dense, Error, Expert, ExpertCatalog, ExpertKey, LayerNames, Layered,
-    QuantFormat, Result, Set, TensorDesc, TensorSource, TensorView,
+    Activations, DType, Dense, Described, Error, Expert, ExpertCatalog, ExpertKey, LayerNames,
+    Layered, QuantFormat, Result, Set, TensorDesc, TensorSource, TensorView,
 };
 use rheon_experts::{Stacked, Stacks};
-use rheon_parallel_expert::{FromCatalog, Placement, agree, described, hear, tell};
+use rheon_parallel_expert::{
+    FromCatalog, Has, Placement, Told, agree, described, has, hear, quantized, tell,
+};
+use rheon_quant_fp::BlockFloat;
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, palette::Palette};
 use rheon_transport::{Requests as _, inproc};
 
@@ -33,7 +36,7 @@ impl Expert for Kind {
 type Experts<Q> = Set<Kind, Q, ()>;
 
 /// Tensors by name, of zeros.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Source(BTreeMap<String, (TensorDesc, Vec<u8>)>);
 
 impl Source {
@@ -73,6 +76,7 @@ fn names(layers: u16, experts: u16, optional: bool) -> Vec<LayerNames> {
                 })
                 .collect(),
             optional: optional && layer == layers - 1,
+            shapes: Kind::shapes(&()),
         })
         .collect()
 }
@@ -93,7 +97,7 @@ fn dense(names: &[LayerNames], skip: &[u16]) -> Source {
     source
 }
 
-/// The catalog of `names`' layers that `source` has, in `format`.
+/// The catalog of `names`' layers that `source` has, in `format`, with gaps for the experts it lacks.
 fn catalog<Q: QuantFormat>(
     format: &Q,
     source: &impl TensorSource,
@@ -101,16 +105,32 @@ fn catalog<Q: QuantFormat>(
 ) -> ExpertCatalog<Experts<Q>> {
     let mut catalog = ExpertCatalog::default();
     for layer in names {
-        if layer.experts[0]
-            .iter()
-            .all(|name| format.matrix(source, name).is_ok())
-        {
-            catalog
-                .add(format, source, layer.layer, (), &layer.experts)
-                .unwrap();
-        }
+        catalog.add_held(format, source, (), layer).unwrap();
     }
     catalog
+}
+
+/// The link to the only other rank, which is rank 1.
+fn to_one(link: &Arc<inproc::Requester>) -> BTreeMap<u16, Arc<inproc::Requester>> {
+    BTreeMap::from([(1, Arc::clone(link))])
+}
+
+/// What the rank at the other end of `link` describes of the experts of `names` that `tensors` lacks, for a rank that reads them in
+/// `format`.
+fn learned<Q: QuantFormat>(
+    link: &Arc<inproc::Requester>,
+    (format, tensors): (&Q, &impl TensorSource),
+    names: &[LayerNames],
+) -> Result<Described> {
+    let own = quantized(&catalog(format, tensors, names))?;
+    let others = BTreeMap::from([(1, has(link)?)]);
+    let (described, _) = described(&to_one(link), &own, &others, names)?;
+    Ok(described)
+}
+
+/// What rank 1 is told of `placement`.
+const fn told(placement: Placement) -> Told {
+    Told { rank: 1, placement }
 }
 
 /// Whether two catalogs have the same layers, layouts and tensors' names.
@@ -141,13 +161,13 @@ fn placement(layers: u16, experts: usize) -> Placement {
     )
 }
 
-/// What a serving rank's hello came to, on a thread of its own: answered from `catalog` and `tensors`, agreeing to `b"same"`, ready
-/// unless `ready` says not.
+/// What a serving rank's hello came to, on a thread of its own: answered from `catalog`, all of it on its disks,
+/// agreeing to `b"same"`, ready unless `ready` says not.
 fn serving<Q: QuantFormat>(
     server: inproc::Server,
-    (catalog, tensors, names): (ExpertCatalog<Experts<Q>>, Source, Vec<LayerNames>),
+    catalog: ExpertCatalog<Experts<Q>>,
     ready: Result<()>,
-) -> thread::JoinHandle<Result<Option<Placement>>>
+) -> thread::JoinHandle<Result<Option<Told>>>
 where
     Source: Send,
 {
@@ -155,13 +175,12 @@ where
         let mut ready = Some(ready);
         let mut answers = FromCatalog {
             catalog: &catalog,
-            names: &names,
-            tensors: &tensors,
+            has: &Has::of(&catalog, |_| true)?,
             agree: |theirs: &[u8]| match theirs {
                 b"same" => Ok(()),
                 _ => Err(Error::InvalidConfig("the model's settings differ".into())),
             },
-            ready: |_: &Placement| ready.take().unwrap_or(Ok(())),
+            ready: |_: &Told| ready.take().unwrap_or(Ok(())),
         };
         hear(&server, &mut answers)
     })
@@ -178,21 +197,18 @@ fn catalogs_from_descriptions_are_the_whole_folders() {
         name.contains("l1.") || name.contains("l0.experts.1.") || name.contains("l0.experts.33.")
     });
     let (requester, server) = inproc::link();
-    let serving = serving(
-        server,
-        (
-            catalog(&Dense, &whole, &names),
-            dense(&names, &[2]),
-            names.clone(),
-        ),
-        Ok(()),
-    );
+    let requester = Arc::new(requester);
+    let serving = serving(server, catalog(&Dense, &whole, &names), Ok(()));
     agree(&requester, b"same").unwrap();
-    let described = described(&requester, &Dense, &partial, &names).unwrap();
+    let described = learned(&requester, (&Dense, &partial), &names).unwrap();
     let got = catalog(&Dense, &Layered(&partial, described), &names);
     assert!(same(&got, &want));
-    tell(&requester, &placement(2, 64)).unwrap();
-    assert_eq!(serving.join().unwrap().unwrap(), Some(placement(2, 64)));
+    got.whole().unwrap();
+    tell(&to_one(&requester), &placement(2, 64)).unwrap();
+    assert_eq!(
+        serving.join().unwrap().unwrap(),
+        Some(told(placement(2, 64)))
+    );
 }
 
 /// Every tensor that `Kind`'s experts may name, of zeros, without holding one per name.
@@ -212,21 +228,26 @@ impl TensorSource for Everything {
 
 #[test]
 fn a_layer_of_every_expert_id_is_described_to_its_last() {
-    // 65,536 experts, all held here: nothing to ask, and the last id is still one.
+    // 65,536 experts, all held here: nothing to ask, and the last id is still one, also as it is told.
     let names = vec![LayerNames {
         layer: 0,
         experts: (0..=u16::MAX)
             .map(|e| ["gate", "up", "down"].map(|m| format!("{e}.{m}")).into())
             .collect(),
         optional: false,
+        shapes: Kind::shapes(&()),
     }];
-    let (requester, _server) = inproc::link();
     let all = Everything(vec![0; 32 * 32 * 2]);
-    assert!(
-        described(&requester, &Dense, &all, &names)
-            .unwrap()
-            .is_empty()
-    );
+    let catalog = catalog(&Dense, &all, &names);
+    assert_eq!(catalog.keys().count(), 1 << 16);
+    let has = Has::of(&catalog, |key| key.expert == u16::MAX).unwrap();
+    let held: Vec<_> = has.held().map(|key| key.expert).collect();
+    assert_eq!(held, [u16::MAX]);
+    let (requester, _server) = inproc::link();
+    let links = to_one(&Arc::new(requester));
+    let own = quantized(&catalog).unwrap();
+    let (got, by) = described(&links, &own, &[(1, has)].into(), &names).unwrap();
+    assert!(got.is_empty() && by.is_empty());
 }
 
 #[test]
@@ -235,44 +256,44 @@ fn hosts_that_disagree_or_lack_what_is_needed_both_fail() {
     let whole = dense(&names, &[]);
     let start = |ready| {
         let (requester, server) = inproc::link();
-        let serving = serving(
-            server,
-            (
-                catalog(&Dense, &whole, &names),
-                dense(&names, &[]),
-                names.clone(),
-            ),
-            ready,
-        );
-        (requester, serving)
+        let held = catalog(&Dense, &whole, &names);
+        (Arc::new(requester), serving(server, held, ready))
     };
     // Other settings: the rank that routes fails with the serving rank's reason.
     let (requester, serving) = start(Ok(()));
     let error = agree(&requester, b"other").unwrap_err();
     assert!(error.to_string().contains("settings differ"), "{error}");
     assert!(serving.join().unwrap().is_err());
+    // The catalog of all that both have of `names`, whose own rank has `tensors`; the serving rank returns once that rank stops.
+    let merged = |tensors: &Source, names: &[LayerNames]| {
+        let (requester, serving) = start(Ok(()));
+        agree(&requester, b"same").unwrap();
+        let described = learned(&requester, (&Dense, tensors), names).unwrap();
+        let learned = described.len();
+        requester.stop().unwrap();
+        assert_eq!(serving.join().unwrap().unwrap(), None);
+        (
+            learned,
+            catalog(&Dense, &Layered(tensors, described), names),
+        )
+    };
     // An expert that neither has: one more than the serving rank's catalog.
-    let (requester, serving) = start(Ok(()));
-    agree(&requester, b"same").unwrap();
     let mut more = names.clone();
     more[1].experts.push(
         ["gate", "up", "down"]
             .map(|m| format!("l1.experts.4.{m}"))
             .into(),
     );
-    assert!(described(&requester, &Dense, &whole, &more).is_err());
-    assert!(serving.join().unwrap().is_err());
+    let (learned, got) = merged(&whole, &more);
+    let error = got.whole().unwrap_err().to_string();
+    assert_eq!(learned, 0);
+    assert!(error.contains("layer 1's expert 4, l1"), "{error}");
     // The last expert of the last layer, which the serving rank has.
-    let (requester, serving) = start(Ok(()));
-    agree(&requester, b"same").unwrap();
     let partial = whole.without(|name| name.contains("l1.experts.3."));
-    let got = described(&requester, &Dense, &partial, &names).unwrap();
-    assert_eq!(got.len(), 3);
-    requester.stop().unwrap();
-    assert_eq!(serving.join().unwrap().unwrap(), None);
-    // A layer that neither has: fine if optional, else a failure; the serving rank returns once the rank that routes stops.
-    let (requester, serving) = start(Ok(()));
-    agree(&requester, b"same").unwrap();
+    let (learned, got) = merged(&partial, &names);
+    assert_eq!(learned, 3);
+    got.whole().unwrap();
+    // A layer that neither has: fine if optional, else its first expert is missing.
     let mut extra = names.clone();
     extra.push(LayerNames {
         layer: 7,
@@ -282,25 +303,28 @@ fn hosts_that_disagree_or_lack_what_is_needed_both_fail() {
                 .into(),
         ],
         optional: true,
+        shapes: Kind::shapes(&()),
     });
-    assert_eq!(
-        described(&requester, &Dense, &whole, &extra).unwrap().len(),
-        0
-    );
+    let (learned, got) = merged(&whole, &extra);
+    assert_eq!((learned, got.layers().count()), (0, 2));
+    got.whole().unwrap();
     extra[2].optional = false;
-    let error = described(&requester, &Dense, &whole, &extra).unwrap_err();
-    assert!(error.to_string().contains("neither host"), "{error}");
-    requester.stop().unwrap();
-    assert_eq!(serving.join().unwrap().unwrap(), None);
+    let (_, got) = merged(&whole, &extra);
+    let error = got.whole().unwrap_err().to_string();
+    assert!(error.contains("layer 7's expert 0"), "{error}");
     // A placement that the serving rank can't serve.
     let (requester, serving) = start(Err(Error::InvalidConfig("not on its disks".into())));
     agree(&requester, b"same").unwrap();
-    let error = tell(&requester, &placement(2, 4)).unwrap_err();
-    assert!(error.to_string().contains("not on its disks"), "{error}");
+    let error = tell(&to_one(&requester), &placement(2, 4)).unwrap_err();
+    let error = error.to_string();
+    assert!(
+        error.contains("rank 1: ") && error.contains("not on its disks"),
+        "{error}"
+    );
     assert!(serving.join().unwrap().is_err());
     // A placement before agreeing is out of order.
     let (requester, serving) = start(Ok(()));
-    assert!(tell(&requester, &placement(2, 4)).is_err());
+    assert!(tell(&to_one(&requester), &placement(2, 4)).is_err());
     assert!(serving.join().unwrap().is_err());
 }
 
@@ -318,6 +342,7 @@ fn stacked_experts_keep_their_own_quantization_when_described() {
                 })
                 .collect(),
             optional: false,
+            shapes: Kind::shapes(&()),
         })
         .collect();
     let (four, eight) = (
@@ -363,10 +388,9 @@ fn stacked_experts_keep_their_own_quantization_when_described() {
         let catalog = catalog(&format, &whole, &names);
         let mut answers = FromCatalog {
             catalog: &catalog,
-            names: &names,
-            tensors: &whole,
+            has: &Has::of(&catalog, |_| true)?,
             agree: |_: &[u8]| Ok(()),
-            ready: |_: &Placement| Ok(()),
+            ready: |_: &Told| Ok(()),
         };
         hear(&server, &mut answers)
     });
@@ -389,6 +413,7 @@ fn stacked_experts_keep_their_own_quantization_when_described() {
                     })
                     .collect(),
                 optional: false,
+                shapes: Kind::shapes(&()),
             })
             .collect::<Vec<_>>(),
     );
@@ -396,8 +421,9 @@ fn stacked_experts_keep_their_own_quantization_when_described() {
         source: Source::default(),
         stacks: stacks(),
     };
+    let requester = Arc::new(requester);
     agree(&requester, b"").unwrap();
-    let described = described(&requester, &format, &empty, &names).unwrap();
+    let described = learned(&requester, (&format, &empty), &names).unwrap();
     let got = catalog(&format, &Layered(&empty, described), &names);
     assert!(same(&got, &want));
     requester.stop().unwrap();
@@ -425,6 +451,7 @@ fn migrated_experts_take_their_own_overrides_then_their_stacks() {
                 })
                 .collect(),
             optional: false,
+            shapes: Kind::shapes(&()),
         })
         .collect();
     // Every down matrix 8 bits by its stack; one expert's gate dense by its own name, another's down 4 bits by its own.
@@ -473,27 +500,85 @@ fn migrated_experts_take_their_own_overrides_then_their_stacks() {
             }
         }
     }
-    let got = described_by_a_peer(&format, whole, &names);
-    assert!(same(&got, &want));
+    // The rank that has none needn't know the parameters, a paletted matrix's among them: the descriptions carry them.
+    for theirs in [&format, &Affine::default()] {
+        let got = described_by_a_peer((&format, theirs), whole.clone(), &names);
+        assert!(same(&got, &want));
+    }
 }
 
-/// The catalog of `names` that a rank with none of their tensors builds from what a serving rank with `whole` describes, both reading
-/// `format`.
+/// A matrix in small floats is described with its tensors' types, so that a rank that has none reads it as the folder stores it.
+#[test]
+fn raw_tensors_are_described_with_their_types() {
+    struct Blocks(Vec<u8>);
+    impl TensorSource for Blocks {
+        fn tensor(&self, _: &str) -> Option<TensorView<'_>> {
+            None
+        }
+
+        fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+            let (dtype, shape): (_, &[usize]) = match name.rsplit_once('.')? {
+                (matrix, "weight") if matrix.ends_with("down") => ("I8", &[32, 16]),
+                (_, "weight") => ("I8", &[16, 16]),
+                (matrix, "scale") if matrix.ends_with("down") => ("F8_E8M0", &[32, 1]),
+                (_, "scale") => ("F8_E8M0", &[16, 1]),
+                _ => return None,
+            };
+            Some((dtype, shape, &self.0[..shape[0] * shape[1]]))
+        }
+    }
+    let format = BlockFloat {
+        block: [32, 32],
+        inputs: None,
+        experts: None,
+    };
+    let names = names(1, 2, false);
+    let whole = || Blocks(vec![0; 32 * 16]);
+    let want = catalog(&format, &whole(), &names);
+    let (requester, server) = inproc::link();
+    let held = names.clone();
+    let serving = thread::spawn(move || {
+        let whole = whole();
+        let catalog = catalog(&format, &whole, &held);
+        let mut answers = FromCatalog {
+            catalog: &catalog,
+            has: &Has::of(&catalog, |_| true)?,
+            agree: |_: &[u8]| Ok(()),
+            ready: |_: &Told| Ok(()),
+        };
+        hear(&server, &mut answers)
+    });
+    let requester = Arc::new(requester);
+    agree(&requester, b"").unwrap();
+    let described = learned(&requester, (&format, &Source::default()), &names).unwrap();
+    let got = catalog(&format, &described, &names);
+    assert_eq!(got.layers().count(), 1);
+    assert!(same(&got, &want));
+    let key = ExpertKey {
+        layer: 0,
+        expert: 1,
+    };
+    assert_eq!(got.raw_types(key).unwrap(), want.raw_types(key).unwrap());
+    requester.stop().unwrap();
+    assert_eq!(serving.join().unwrap().unwrap(), None);
+}
+
+/// The catalog of `names` that a rank with none of their tensors builds from what a serving rank with `whole` describes, each reading
+/// its format of the two, the serving rank's first.
 fn described_by_a_peer(
-    format: &Affine,
+    (theirs, format): (&Affine, &Affine),
     whole: Stacked<Source>,
     names: &[LayerNames],
 ) -> ExpertCatalog<Experts<Affine>> {
     let (requester, server) = inproc::link();
-    let (theirs, held) = (format.clone(), names.to_vec());
+    let (theirs, held) = (theirs.clone(), names.to_vec());
     let serving = thread::spawn(move || {
         let catalog = catalog(&theirs, &whole, &held);
         let mut answers = FromCatalog {
             catalog: &catalog,
-            names: &held,
-            tensors: &whole,
+            has: &Has::of(&catalog, |_| true)?,
             agree: |_: &[u8]| Ok(()),
-            ready: |_: &Placement| Ok(()),
+            ready: |_: &Told| Ok(()),
         };
         hear(&server, &mut answers)
     });
@@ -501,8 +586,9 @@ fn described_by_a_peer(
         source: Source::default(),
         stacks: whole_stacks(),
     };
+    let requester = Arc::new(requester);
     agree(&requester, b"").unwrap();
-    let described = described(&requester, format, &empty, names).unwrap();
+    let described = learned(&requester, (format, &empty), names).unwrap();
     let got = catalog(format, &Layered(&empty, described), names);
     requester.stop().unwrap();
     assert_eq!(serving.join().unwrap().unwrap(), None);

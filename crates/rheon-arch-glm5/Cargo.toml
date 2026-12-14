@@ -1,6 +1,6 @@
 [package]
 name = "rheon-arch-glm5"
-description = "GLM-5 for rheon: config, weights, sequence state, step plans and their lowering; and its adapter for the builder."
+description = "GLM-5 for rheon: config, weights, sequence state, step plans and their lowering; and its family and model for the builder."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,19 +10,18 @@ repository.workspace = true
 # Made-up models with their weights and folders, steps of one on any backend and engines of one on the CPU's, for tests of what
 # runs a model.
 testing = [
-    "dep:rheon-experts",
     "dep:rheon-quant-mlx",
     "dep:rheon-testing",
     "dep:rheon-weights-safetensors",
 ]
 
 [dependencies]
-rheon = { workspace = true, features = ["quant-mlx"] }
+rheon.workspace = true
 rheon-tokens.workspace = true
 serde_json.workspace = true
 rheon-chat.workspace = true
 rheon-core.workspace = true
-rheon-experts = { workspace = true, optional = true }
+rheon-experts.workspace = true
 rheon-layers.workspace = true
 rheon-quant-mlx = { workspace = true, optional = true }
 rheon-states.workspace = true
@@ -31,12 +30,11 @@ rheon-weights-safetensors = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
-rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "testing"] }
+rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "quant-mlx", "testing"] }
 rheon-arch-glm5 = { path = ".", features = ["testing"] }
 rheon-tokens.workspace = true
 half.workspace = true
 rheon-backend-cpu = { workspace = true, features = ["quant-mlx"] }
-rheon-experts.workspace = true
 jaccl-rs.workspace = true
 rheon-parallel-expert.workspace = true
 rheon-predict.workspace = true

@@ -16,7 +16,7 @@ use std::{
 };
 
 use rheon_core::{DType, Dense, Error, ExpertCatalog, ExpertKey, TensorDesc, TensorView};
-use rheon_experts::{Stacked, Stacks};
+use rheon_experts::{Home, Stacked, Stacks, Ways};
 use rheon_experts_ssd::{
     Contiguous, Safetensors, Source as Opened,
     contiguous::{self, ALIGNMENT, MANIFEST, Progress, Writing},
@@ -54,7 +54,7 @@ fn a_copy_holds_each_record_at_an_aligned_start_and_reads_back_as_safetensors() 
     let manifest = contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
     )
@@ -101,7 +101,7 @@ fn a_copy_holds_each_record_at_an_aligned_start_and_reads_back_as_safetensors() 
         file.read_exact_at(&mut got, held.start).unwrap();
         assert_eq!(got, want);
     }
-    contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
 }
 
 #[test]
@@ -114,15 +114,14 @@ fn records_of_a_small_shard_size_go_to_shards_of_their_own() {
         ..Writing::default()
     };
     let dest = dest(&dir);
-    let manifest =
-        contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing).unwrap();
+    let manifest = contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing).unwrap();
     assert_eq!(manifest.shards.len(), 2);
     assert_eq!(manifest.experts, [[0, 0], [0, 1]]);
-    contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
 }
 
-/// A checkpoint in `dir/name` whose experts' tensors are slices of two stacked ones: its catalog, its folder and its stack rules.
-fn stacked(dir: &TempDir) -> (Arc<ExpertCatalog<Experts>>, PathBuf, Stacks) {
+/// A checkpoint in `dir/name` whose experts' tensors are slices of two stacked ones: its catalog, its folder and how it may keep them.
+fn stacked(dir: &TempDir) -> (Arc<ExpertCatalog<Experts>>, PathBuf, Ways) {
     let stacks = Stacks::new("experts", "switch");
     let stacked = |m: usize| {
         let bytes: Vec<u8> = (0..3).flat_map(|e| tensor(e, m).2).collect();
@@ -155,7 +154,7 @@ fn stacked(dir: &TempDir) -> (Arc<ExpertCatalog<Experts>>, PathBuf, Stacks) {
         write(views, &BTreeMap::new()).unwrap(),
     )
     .unwrap();
-    (catalog, from, stacks)
+    (catalog, from, stacks.into())
 }
 
 #[test]
@@ -176,7 +175,7 @@ fn a_stacked_checkpoint_is_copied_under_each_experts_own_names() {
     contiguous::check(&dest, &catalog).unwrap();
     // Verified through the stacks; not without them.
     contiguous::verify(&dest, &catalog, &from, &stacks).unwrap();
-    assert!(contiguous::verify(&dest, &catalog, &from, &Stacks::default()).is_err());
+    assert!(contiguous::verify(&dest, &catalog, &from, &Ways::default()).is_err());
 }
 
 #[test]
@@ -211,7 +210,7 @@ fn a_tensor_named_like_padding_is_refused() {
     let got = contiguous::write(
         &catalog,
         &from,
-        &Stacks::default(),
+        &Ways::default(),
         &dest(&dir),
         &Writing::default(),
     );
@@ -236,7 +235,7 @@ fn a_manifest_unlike_its_copy_is_refused() {
     contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
     )
@@ -286,7 +285,7 @@ fn a_payload_changed_in_place_passes_check_and_fails_verify() {
     contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
     )
@@ -307,14 +306,14 @@ fn a_payload_changed_in_place_passes_check_and_fails_verify() {
     let shard = dest.join(&Places::read(&dest).unwrap().files()[held.file]);
     flip(&shard, held.start + 1);
     contiguous::check(&dest, &catalog).unwrap();
-    assert_matches!(contiguous::verify(&dest, &catalog, &source, &Stacks::default()), Err(Error::InvalidConfig(m)) if m.contains("has changed"));
+    assert_matches!(contiguous::verify(&dest, &catalog, &source, &Ways::default()), Err(Error::InvalidConfig(m)) if m.contains("has changed"));
     flip(&shard, held.start + 1);
-    contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
     // In the source: its last byte.
     let last = source.join("b.safetensors");
     flip(&last, fs::metadata(&last).unwrap().len() - 1);
     contiguous::check(&dest, &catalog).unwrap();
-    assert_matches!(contiguous::verify(&dest, &catalog, &source, &Stacks::default()), Err(Error::InvalidConfig(m)) if m.contains("has changed"));
+    assert_matches!(contiguous::verify(&dest, &catalog, &source, &Ways::default()), Err(Error::InvalidConfig(m)) if m.contains("has changed"));
 }
 
 #[test]
@@ -325,7 +324,7 @@ fn an_existing_destination_is_refused_and_left_alone() {
     contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
     )
@@ -335,7 +334,7 @@ fn an_existing_destination_is_refused_and_left_alone() {
     let got = contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
     );
@@ -362,14 +361,14 @@ fn a_staging_folder_left_behind_is_removed_by_the_next_run() {
     contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
     )
     .unwrap();
     assert!(!staging.exists());
     assert_eq!(staged(&dir), Vec::<String>::new());
-    contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
 }
 
 /// The staging folders beside the copy in `dir`.
@@ -390,7 +389,7 @@ fn a_failed_run_removes_its_staging_folder() {
         experts: Some(vec![key(2)]),
         ..Writing::default()
     };
-    let got = contiguous::write(&catalog, &source, &Stacks::default(), &dest(&dir), &writing);
+    let got = contiguous::write(&catalog, &source, &Ways::default(), &dest(&dir), &writing);
     assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("doesn't hold all of"));
     assert!(!dest(&dir).exists());
     assert_eq!(staged(&dir), Vec::<String>::new());
@@ -410,7 +409,7 @@ fn a_second_run_for_one_destination_waits_for_the_first() {
             contiguous::write(
                 &catalog,
                 &source,
-                &Stacks::default(),
+                &Ways::default(),
                 &dest,
                 &Writing::default(),
             )
@@ -422,7 +421,7 @@ fn a_second_run_for_one_destination_waits_for_the_first() {
     assert_eq!(staged(&dir), Vec::<String>::new());
     drop(lock);
     second.join().unwrap().unwrap();
-    contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
 }
 
 #[test]
@@ -434,8 +433,7 @@ fn a_copy_of_some_experts_holds_those_alone() {
         ..Writing::default()
     };
     let dest = dest(&dir);
-    let manifest =
-        contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing).unwrap();
+    let manifest = contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing).unwrap();
     assert_eq!(manifest.experts, [[0, 1]]);
     let checked = contiguous::check(&dest, &catalog).unwrap();
     assert_eq!(
@@ -458,7 +456,7 @@ fn folders_this_tool_did_not_make_are_kept() {
     contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest(&dir),
         &Writing::default(),
     )
@@ -472,7 +470,7 @@ fn folders_this_tool_did_not_make_are_kept() {
     let got = contiguous::write(
         &catalog,
         &staged_source,
-        &Stacks::default(),
+        &Ways::default(),
         &inside.path().join("copy"),
         &Writing::default(),
     );
@@ -489,7 +487,7 @@ fn a_shard_left_out_of_the_manifest_and_index_is_refused() {
         shard_bytes: 1,
         ..Writing::default()
     };
-    contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing).unwrap();
+    contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing).unwrap();
     // The second shard, expert 1's, is dropped from both, but stays on disk.
     let dropped = contiguous::manifest(&dest).unwrap().shards[1].name.clone();
     change_manifest(&dest, |json| {
@@ -545,7 +543,7 @@ fn an_experts_tensors_out_of_their_layouts_order_are_refused_not_a_panic() {
         experts: Some(vec![key(0)]),
         ..Writing::default()
     };
-    contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing).unwrap();
+    contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing).unwrap();
     // Expert 0's second tensor first, then its first: each where the other belongs.
     let ([a, b], [ra, rb]) = ([0, 1].map(|m| tensor(0, m)), [0, 1].map(|m| tensor(0, m).2));
     let laid = [
@@ -580,8 +578,8 @@ fn a_tensor_named_for_an_expert_left_out_is_refused() {
         experts: Some(vec![key(1)]),
         ..Writing::default()
     };
-    contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing).unwrap();
-    contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+    contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing).unwrap();
+    contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
     let name = contiguous::manifest(&dest).unwrap().shards[0].name.clone();
     let bytes = fs::read(dest.join(&name)).unwrap();
     let start = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap());
@@ -613,7 +611,7 @@ fn a_tensor_named_for_an_expert_left_out_is_refused() {
         json["weight_map"][&left_out] = name.clone().into();
     });
     contiguous::check(&dest, &catalog).unwrap();
-    let got = contiguous::verify(&dest, &catalog, &source, &Stacks::default());
+    let got = contiguous::verify(&dest, &catalog, &source, &Ways::default());
     assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("no record's part"));
 }
 
@@ -625,7 +623,7 @@ fn a_repeated_shard_or_an_index_unlike_the_headers_is_refused() {
     contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
     )
@@ -671,7 +669,7 @@ fn a_rename_that_fails_leaves_no_staging_folder_and_what_is_there_untouched() {
         }),
         ..Writing::default()
     };
-    let got = contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing);
+    let got = contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing);
     assert_matches!(got, Err(Error::Io(_)));
     assert_eq!(staged(&dir), Vec::<String>::new());
     assert_eq!(fs::read(dest.join("theirs")).unwrap(), [9]);
@@ -718,7 +716,7 @@ fn a_writer() {
         progress: Some(progress),
         ..Writing::default()
     };
-    match contiguous::write(&catalog(), &source, &Stacks::default(), &dest, &writing) {
+    match contiguous::write(&catalog(), &source, &Ways::default(), &dest, &writing) {
         Ok(_) => {}
         Err(Error::InvalidConfig(m)) if m.contains("exists already") => process::exit(3),
         Err(error) => panic!("{error}"),
@@ -753,7 +751,7 @@ fn a_writer_killed_before_publishing_leaves_no_destination_and_the_next_run_copi
         let status = writer(dir.path(), None).wait().unwrap();
         assert!(status.success());
         assert_eq!(staged(&dir), Vec::<String>::new());
-        contiguous::verify(&dest, &catalog(), &source, &Stacks::default()).unwrap();
+        contiguous::verify(&dest, &catalog(), &source, &Ways::default()).unwrap();
     }
 }
 
@@ -763,7 +761,7 @@ fn a_writer_killed_after_publishing_leaves_the_copy_whole_and_the_next_run_refus
     let status = writer(dir.path(), Some("published")).wait().unwrap();
     assert!(!status.success());
     let dest = dest(&dir);
-    contiguous::verify(&dest, &catalog(), &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog(), &source, &Ways::default()).unwrap();
     assert_eq!(staged(&dir), Vec::<String>::new());
     assert_eq!(writer(dir.path(), None).wait().unwrap().code(), Some(3));
 }
@@ -775,7 +773,7 @@ fn two_writers_at_once_for_one_destination_make_one_copy() {
     let mut codes = [one, other].map(|mut child| child.wait().unwrap().code());
     codes.sort_unstable();
     assert_eq!(codes, [Some(0), Some(3)]);
-    contiguous::verify(&dest(&dir), &catalog(), &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest(&dir), &catalog(), &source, &Ways::default()).unwrap();
 }
 
 #[test]
@@ -789,7 +787,7 @@ fn what_the_lock_file_names_is_kept_unless_this_tool_made_it() {
     contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
     )
@@ -799,7 +797,7 @@ fn what_the_lock_file_names_is_kept_unless_this_tool_made_it() {
     contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
     )
@@ -812,7 +810,7 @@ fn what_the_lock_file_names_is_kept_unless_this_tool_made_it() {
     contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
     )
@@ -825,7 +823,7 @@ fn what_the_lock_file_names_is_kept_unless_this_tool_made_it() {
     contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
     )
@@ -847,7 +845,7 @@ fn a_lock_file_this_tool_did_not_write_is_refused_and_kept() {
     let got = contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest(&dir),
         &Writing::default(),
     );
@@ -861,7 +859,7 @@ fn a_lock_file_this_tool_did_not_write_is_refused_and_kept() {
     let got = contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest(&dir),
         &Writing::default(),
     );
@@ -876,7 +874,7 @@ fn a_writer_killed_once_it_named_its_folder_leaves_nothing_and_the_next_run_copi
     assert!(!status.success());
     assert_eq!(staged(&dir), Vec::<String>::new());
     assert!(writer(dir.path(), None).wait().unwrap().success());
-    contiguous::verify(&dest(&dir), &catalog(), &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest(&dir), &catalog(), &source, &Ways::default()).unwrap();
 }
 
 #[test]
@@ -887,7 +885,7 @@ fn checksums_are_written_only_when_asked_for_and_all_or_none() {
     let without = contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &plain,
         &Writing::default(),
     )
@@ -904,7 +902,7 @@ fn checksums_are_written_only_when_asked_for_and_all_or_none() {
         checksums: true,
         ..Writing::default()
     };
-    let with = contiguous::write(&catalog, &source, &Stacks::default(), &summed, &writing).unwrap();
+    let with = contiguous::write(&catalog, &source, &Ways::default(), &summed, &writing).unwrap();
     assert!(with.checksummed());
     assert!(
         with.shards
@@ -914,7 +912,7 @@ fn checksums_are_written_only_when_asked_for_and_all_or_none() {
     );
     assert_eq!(with.records.len(), with.experts.len());
     for dest in [&plain, &summed] {
-        contiguous::verify(dest, &catalog, &source, &Stacks::default()).unwrap();
+        contiguous::verify(dest, &catalog, &source, &Ways::default()).unwrap();
     }
     // A manifest holding some of them is refused.
     change_manifest(&summed, |json| {
@@ -933,7 +931,7 @@ fn verify_without_checksums_compares_records_and_padding_with_the_source() {
     contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
     )
@@ -950,7 +948,7 @@ fn verify_without_checksums_compares_records_and_padding_with_the_source() {
         file.read_exact_at(&mut byte, at).unwrap();
         file.write_all_at(&[byte[0] ^ 0xFF], at).unwrap();
     };
-    let verify = || contiguous::verify(&dest, &catalog, &source, &Stacks::default());
+    let verify = || contiguous::verify(&dest, &catalog, &source, &Ways::default());
     // A record's byte, a byte of the gap inside it, one of the padding after it, and the next record's last: each fails, and
     // passes once put back.
     let size = catalog.layout(key(0)).unwrap().size() as u64;
@@ -972,7 +970,7 @@ fn without_checksums_a_change_to_a_tensor_that_was_not_copied_is_not_seen() {
         experts: Some(vec![key(0)]),
         ..Writing::default()
     };
-    contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing).unwrap();
+    contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing).unwrap();
     // Expert 1's second tensor, the only one in the second file: its last byte.
     let last = source.join("b.safetensors");
     let file = OpenOptions::new()
@@ -984,7 +982,7 @@ fn without_checksums_a_change_to_a_tensor_that_was_not_copied_is_not_seen() {
     let mut byte = [0];
     file.read_exact_at(&mut byte, end).unwrap();
     file.write_all_at(&[byte[0] ^ 0xFF], end).unwrap();
-    contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
 }
 
 #[test]
@@ -1008,7 +1006,7 @@ fn any_number_of_threads_writes_the_same_copy() {
             ..Writing::default()
         };
         let manifest =
-            contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing).unwrap();
+            contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing).unwrap();
         assert_eq!(manifest.shards.len(), 2);
         let files: Vec<_> = (manifest.shards.iter().map(|shard| shard.name.clone()))
             .chain(["model.safetensors.index.json".into(), MANIFEST.into()])
@@ -1052,7 +1050,7 @@ fn a_failure_in_a_writing_thread_fails_the_run_and_leaves_no_staging_folder() {
         ..Writing::default()
     };
     let dest = dest(&dir);
-    let got = contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing);
+    let got = contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing);
     assert_matches!(got, Err(Error::Io(_)));
     assert!(!dest.exists());
     assert_eq!(staged(&dir), Vec::<String>::new());
@@ -1070,9 +1068,9 @@ fn an_empty_copy_verifies_with_checksums_or_without() {
             ..Writing::default()
         };
         let manifest =
-            contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing).unwrap();
+            contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing).unwrap();
         assert_eq!(manifest.checksummed(), checksums);
-        contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+        contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
         // A copy of no experts names no encodings they are stored in.
         let path = dest.join(MANIFEST);
         let mut json: serde_json::Value =
@@ -1080,7 +1078,7 @@ fn an_empty_copy_verifies_with_checksums_or_without() {
         json["version"] = 2.into();
         json["encodings"] = serde_json::json!(["bogus"]);
         fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-        let got = contiguous::verify(&dest, &catalog, &source, &Stacks::default());
+        let got = contiguous::verify(&dest, &catalog, &source, &Ways::default());
         assert_matches!(got, Err(Error::InvalidConfig(_)));
     }
 }
@@ -1094,7 +1092,7 @@ fn a_checksummed_manifest_must_sum_each_declared_record_once_and_match_it() {
         checksums: true,
         ..Writing::default()
     };
-    contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing).unwrap();
+    contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing).unwrap();
     // The shape a copy had before checksums became optional: every file's and record's sum, which this reads as it did.
     let json: serde_json::Value =
         serde_json::from_slice(&fs::read(dest.join(MANIFEST)).unwrap()).unwrap();
@@ -1113,12 +1111,12 @@ fn a_checksummed_manifest_must_sum_each_declared_record_once_and_match_it() {
             .iter()
             .all(|s| s["sha256"].is_string())
     );
-    contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
     // Only one record's stored sum changed: verify fails.
     let saved = fs::read(dest.join(MANIFEST)).unwrap();
     change_manifest(&dest, |json| json["records"][0]["sha256"] = "00".into());
     assert_matches!(
-        contiguous::verify(&dest, &catalog, &source, &Stacks::default()),
+        contiguous::verify(&dest, &catalog, &source, &Ways::default()),
         Err(Error::InvalidConfig(m)) if m.contains("has changed")
     );
     // One expert's sum twice, the other's left out: as many, not the same.
@@ -1130,7 +1128,7 @@ fn a_checksummed_manifest_must_sum_each_declared_record_once_and_match_it() {
         Err(Error::InvalidConfig(m)) if m.contains("some checksums")
     );
     fs::write(dest.join(MANIFEST), saved).unwrap();
-    contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
 }
 
 #[test]
@@ -1142,7 +1140,7 @@ fn a_manifest_declaring_an_expert_twice_is_refused() {
         checksums: true,
         ..Writing::default()
     };
-    contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing).unwrap();
+    contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing).unwrap();
     change_manifest(&dest, |json| {
         json["experts"][1] = json["experts"][0].clone();
         json["records"][1] = json["records"][0].clone();
@@ -1158,7 +1156,7 @@ fn a_manifest_of_the_shape_written_before_checksums_were_optional_opens_and_veri
     contiguous::write(
         &catalog,
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
     )
@@ -1181,7 +1179,7 @@ fn a_manifest_of_the_shape_written_before_checksums_were_optional_opens_and_veri
         json["records"] = records.into();
     });
     assert!(contiguous::manifest(&dest).unwrap().checksummed());
-    contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+    contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
 }
 
 /// A copy of `from` in `dir/name`, of `experts` if given, with checksums or without.
@@ -1198,7 +1196,7 @@ fn copy_of(
         checksums,
         ..Writing::default()
     };
-    contiguous::write(&catalog(), from, &Stacks::default(), &dest, &writing).map(|_| dest)
+    contiguous::write(&catalog(), from, &Ways::default(), &dest, &writing).map(|_| dest)
 }
 
 #[test]
@@ -1243,7 +1241,7 @@ fn a_copy_of_a_copy_names_the_first_ones_origin_and_verifies_against_either() {
         let model = Safetensors::open(&source).unwrap();
         Contiguous::open(&child).unwrap().of(&model).unwrap();
         for against in [&source, &parent] {
-            contiguous::verify(&child, &catalog, against, &Stacks::default()).unwrap();
+            contiguous::verify(&child, &catalog, against, &Ways::default()).unwrap();
         }
     }
 }
@@ -1257,7 +1255,7 @@ fn a_copy_of_a_copy_needs_the_parent_to_hold_its_experts_and_a_sound_manifest() 
     assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("doesn't hold all of"));
     // A child of the whole verified against a parent lacking one of its experts fails.
     let whole = copy_of(&dir, &source, "whole", None, false).unwrap();
-    assert!(contiguous::verify(&whole, &catalog, &parent, &Stacks::default()).is_err());
+    assert!(contiguous::verify(&whole, &catalog, &parent, &Ways::default()).is_err());
     change_manifest(&parent, |json| json["codec"] = "zstd".into());
     assert!(copy_of(&dir, &parent, "after", None, false).is_err());
 }
@@ -1270,14 +1268,14 @@ fn verify_holds_a_checksummed_copy_to_its_origins_checksums() {
     // A copy of the same checkpoint without checksums: the same headers and bytes, but it can't vouch for the child's sums.
     let plain = copy_of(&dir, &source, "plain", None, false).unwrap();
     assert_matches!(
-        contiguous::verify(&child, &catalog, &plain, &Stacks::default()),
+        contiguous::verify(&child, &catalog, &plain, &Ways::default()),
         Err(Error::InvalidConfig(m)) if m.contains("has changed")
     );
     // One that names other sums for the same headers fails too.
     let summed = copy_of(&dir, &source, "summed", None, true).unwrap();
-    contiguous::verify(&child, &catalog, &summed, &Stacks::default()).unwrap();
+    contiguous::verify(&child, &catalog, &summed, &Ways::default()).unwrap();
     change_manifest(&summed, |json| json["source"][0]["sha256"] = "00".into());
-    assert!(contiguous::verify(&child, &catalog, &summed, &Stacks::default()).is_err());
+    assert!(contiguous::verify(&child, &catalog, &summed, &Ways::default()).is_err());
 }
 
 /// The checkpoint of [`checkpoint`] as a model folder: a shard of other weights (an `I64` one among them, with metadata), a config,
@@ -1321,7 +1319,7 @@ fn migrated(dir: &TempDir, source: &Path, name: &str, checksums: bool) -> PathBu
         checksums,
         ..Writing::default()
     };
-    contiguous::write(&catalog(), source, &Stacks::default(), &dest, &writing).unwrap();
+    contiguous::write(&catalog(), source, &Ways::default(), &dest, &writing).unwrap();
     dest
 }
 
@@ -1372,7 +1370,7 @@ fn a_migration_with_weights_is_a_model_folder() {
         assert!(index["weight_map"]["steps"].is_string());
         // Opened as a contiguous source, it holds the experts; and it verifies against its source.
         assert_matches!(Opened::open(&dest).unwrap(), Opened::Contiguous(_));
-        contiguous::verify(&dest, &catalog, &source, &Stacks::default()).unwrap();
+        contiguous::verify(&dest, &catalog, &source, &Ways::default()).unwrap();
     }
 }
 
@@ -1380,7 +1378,7 @@ fn a_migration_with_weights_is_a_model_folder() {
 fn verify_finds_a_migrations_changed_or_missing_weights_and_files() {
     let (dir, source) = model("migrate-changes");
     let catalog = catalog();
-    let verify = |dest: &Path| contiguous::verify(dest, &catalog, &source, &Stacks::default());
+    let verify = |dest: &Path| contiguous::verify(dest, &catalog, &source, &Ways::default());
     // An other weight's byte.
     let dest = migrated(&dir, &source, "tensor", false);
     let weights = dest.join(&contiguous::manifest(&dest).unwrap().model.unwrap().weights[0].name);
@@ -1431,7 +1429,7 @@ fn verify_finds_a_migrations_changed_or_missing_weights_and_files() {
     map.remove("steps");
     fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
     verify(&dest).unwrap();
-    let whole = contiguous::verify_model(&dest, &catalog, &source, &Stacks::default());
+    let whole = contiguous::verify_model(&dest, &catalog, &source, &Ways::default());
     assert_matches!(whole, Err(Error::InvalidConfig(m)) if m.contains("experts alone"));
     // An expert shard relabelled as one of the model's, the index and files untouched.
     let dest = migrated(&dir, &source, "relabel", false);
@@ -1463,15 +1461,15 @@ fn a_migrated_folder_migrates_again_keeping_its_own_owner_file() {
     let files = manifest.model.unwrap().files;
     assert!(!files.iter().any(|file| file.name.contains("rheon")));
     for against in [&source, &first] {
-        contiguous::verify(&second, &catalog, against, &Stacks::default()).unwrap();
+        contiguous::verify(&second, &catalog, against, &Ways::default()).unwrap();
     }
     // As a model folder, it verifies against the folder it was migrated from, and not another.
-    contiguous::verify_model(&second, &catalog, &first, &Stacks::default()).unwrap();
-    let other = contiguous::verify_model(&second, &catalog, &source, &Stacks::default());
+    contiguous::verify_model(&second, &catalog, &first, &Ways::default()).unwrap();
+    let other = contiguous::verify_model(&second, &catalog, &source, &Ways::default());
     assert_matches!(other, Err(Error::InvalidConfig(m)) if m.contains("migrated from"));
     // Nor against its own source once its record of it is changed.
     change_manifest(&second, |json| json["model"]["input"][0]["len"] = 1.into());
-    let tampered = contiguous::verify_model(&second, &catalog, &first, &Stacks::default());
+    let tampered = contiguous::verify_model(&second, &catalog, &first, &Ways::default());
     assert_matches!(tampered, Err(Error::InvalidConfig(m)) if m.contains("migrated from"));
 }
 
@@ -1484,30 +1482,57 @@ fn experts_are_chosen_by_list_by_another_folder_and_left_out_by_exclude() {
         ..Writing::default()
     };
     let dest = dir.path().join("excluded");
-    let manifest =
-        contiguous::write(&catalog, &source, &Stacks::default(), &dest, &writing).unwrap();
+    let manifest = contiguous::write(&catalog, &source, &Ways::default(), &dest, &writing).unwrap();
     assert_eq!(manifest.experts, [[0, 0]]);
     // The experts a rank's folder holds: here the copy just made.
     assert_eq!(
-        contiguous::experts_of(&catalog, &dest, &Stacks::default()).unwrap(),
+        contiguous::experts_of(&catalog, &dest, &Ways::default()).unwrap(),
         [key(0)]
     );
     assert_eq!(
-        contiguous::experts_of(&catalog, &source, &Stacks::default()).unwrap(),
+        contiguous::experts_of(&catalog, &source, &Ways::default()).unwrap(),
         [key(0), key(1)]
     );
 }
 
+/// A stacked source is migrated with its other weights, each expert's tensors its own, whichever are chosen: no stack is another weight.
 #[test]
-fn a_stacked_source_is_not_migrated_with_its_weights() {
+fn a_stacked_source_is_migrated_with_its_weights() {
     let dir = TempDir::new("stacked-weights");
     let (catalog, from, stacks) = stacked(&dir);
-    let writing = Writing {
-        weights: true,
-        ..Writing::default()
-    };
-    let got = contiguous::write(&catalog, &from, &stacks, &dir.path().join("copy"), &writing);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("stacked"));
+    let other = Laid::new("norm", &TensorDesc::new(DType::U8, [4]), 0..4);
+    let mut file = Streaming::new(Vec::new(), &[other], &BTreeMap::new(), 8).unwrap();
+    file.write(&[1, 2, 3, 4]).unwrap();
+    fs::write(from.join("z.safetensors"), file.finish().unwrap()).unwrap();
+    for (name, experts, held) in [("all", None, 3_u8), ("none", Some(Vec::new()), 0)] {
+        let writing = Writing {
+            experts,
+            weights: true,
+            ..Writing::default()
+        };
+        let to = dir.path().join(name);
+        let manifest = contiguous::write(&catalog, &from, &stacks, &to, &writing).unwrap();
+        assert_eq!(manifest.experts.len(), usize::from(held));
+        contiguous::verify_model(&to, &catalog, &from, &stacks).unwrap();
+        let copy = Checkpoint::read(&to).unwrap();
+        let mut names: Vec<&str> = copy
+            .names()
+            .filter(|name| !name.starts_with("__"))
+            .collect();
+        names.sort_unstable();
+        let each = (0..held).flat_map(|e| ["a", "b"].map(|m| format!("experts.{e}.{m}.weight")));
+        let want: Vec<String> = each.chain(["norm".to_owned()]).collect();
+        assert_eq!(names, want);
+        assert_eq!(copy.get("norm").unwrap().bytes(), [1, 2, 3, 4]);
+        for e in 0..held {
+            for m in 0..2 {
+                let (_, desc, bytes) = tensor(e, m);
+                let name = format!("experts.{e}.{}.weight", ["a", "b"][m]);
+                let view = copy.get(&name).unwrap();
+                assert_eq!((view.desc(), view.bytes()), (&desc, &bytes[..]), "{name}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1529,7 +1554,7 @@ fn a_tensor_named_like_padding_in_a_plain_source_is_refused_and_an_unheld_exclus
     let got = contiguous::write(
         &catalog(),
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dir.path().join("copy"),
         &writing,
     );
@@ -1542,7 +1567,7 @@ fn a_tensor_named_like_padding_in_a_plain_source_is_refused_and_an_unheld_exclus
     let got = contiguous::write(
         &catalog(),
         &source,
-        &Stacks::default(),
+        &Ways::default(),
         &dir.path().join("copy"),
         &writing,
     );
@@ -1556,7 +1581,7 @@ fn stack_rules_alone_dont_refuse_a_migration_of_experts_named_each_their_own() {
         weights: true,
         ..Writing::default()
     };
-    let stacks = Stacks::new("experts", "switch");
+    let stacks = Stacks::new("experts", "switch").into();
     contiguous::write(
         &catalog(),
         &source,
@@ -1565,19 +1590,6 @@ fn stack_rules_alone_dont_refuse_a_migration_of_experts_named_each_their_own() {
         &writing,
     )
     .unwrap();
-}
-
-#[test]
-fn a_stacked_source_is_refused_with_weights_whatever_experts_are_chosen() {
-    let dir = TempDir::new("stacked-none");
-    let (catalog, from, stacks) = stacked(&dir);
-    let writing = Writing {
-        experts: Some(Vec::new()),
-        weights: true,
-        ..Writing::default()
-    };
-    let got = contiguous::write(&catalog, &from, &stacks, &dir.path().join("copy"), &writing);
-    assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("stacked"));
 }
 
 #[test]
@@ -1631,9 +1643,9 @@ fn a_copy_declaring_experts_a_catalog_doesnt_name_opens_with_those_it_does_but_d
             checked.records.keys().copied().collect::<Vec<_>>(),
             [key(0)]
         );
-        contiguous::verify(&dest, &catalog(), &source, &Stacks::default()).unwrap();
+        contiguous::verify(&dest, &catalog(), &source, &Ways::default()).unwrap();
         // With the smaller catalog, verify can't read expert 1 the copy declares.
-        assert!(contiguous::verify(&dest, &fewer, &source, &Stacks::default()).is_err());
+        assert!(contiguous::verify(&dest, &fewer, &source, &Ways::default()).is_err());
     }
     // An expert added to the declaration alone: open passes over it, verify refuses it.
     let dest = copy_of(&dir, &source, "added", None, false).unwrap();
@@ -1644,6 +1656,98 @@ fn a_copy_declaring_experts_a_catalog_doesnt_name_opens_with_those_it_does_but_d
             .push(serde_json::json!([0, 9]));
     });
     contiguous::check(&dest, &catalog()).unwrap();
-    let got = contiguous::verify(&dest, &catalog(), &source, &Stacks::default());
+    let got = contiguous::verify(&dest, &catalog(), &source, &Ways::default());
     assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("doesn't hold"));
+}
+
+/// A folder `name` in `dir` of the first `slices` of [`stacked`]'s experts, its stacks' names after `prefix`.
+fn stacked_at(dir: &TempDir, name: &str, held: &[(&str, u8)]) -> PathBuf {
+    let from = dir.path().join(name);
+    fs::create_dir(&from).unwrap();
+    let mut tensors = Vec::new();
+    for &(prefix, slices) in held {
+        for m in 0..2 {
+            let bytes: Vec<u8> = (0..slices).flat_map(|e| tensor(e, m).2).collect();
+            let [rows, cols] = SHAPES[m];
+            let name = format!("{prefix}switch.{}.weight", ["a", "b"][m]);
+            let desc = TensorDesc::new(DType::U8, [usize::from(slices), rows, cols]);
+            tensors.push((name, desc, bytes));
+        }
+    }
+    let views = (tensors.iter())
+        .map(|(name, desc, bytes)| (name.as_str(), TensorView::new(desc.clone(), bytes).unwrap()));
+    let file = write(views, &BTreeMap::new()).unwrap();
+    fs::write(from.join("s.safetensors"), file).unwrap();
+    from
+}
+
+/// What finds a folder's experts is what leaves them out of its other weights, whichever way it was found in, and whatever experts are
+/// chosen: no stack goes along as another weight.
+#[test]
+fn stacks_found_in_another_way_than_the_first_are_no_other_weights() {
+    let dir = TempDir::new("another-way");
+    let (catalog, from, _) = stacked(&dir);
+    let ways = Ways::new(
+        Home::new("", "head"),
+        &[Home::new("", "head")],
+        vec![
+            Stacks::new("experts", "none"),
+            Stacks::new("experts", "switch"),
+        ],
+    );
+    for (name, experts) in [("none", Some(Vec::new())), ("all", None)] {
+        let writing = Writing {
+            experts,
+            weights: true,
+            ..Writing::default()
+        };
+        let to = dir.path().join(name);
+        let wrote = contiguous::write(&catalog, &from, &ways, &to, &writing).unwrap();
+        assert_eq!(wrote.model.unwrap().weights.len(), 0, "{name}");
+        contiguous::verify_model(&to, &catalog, &from, &ways).unwrap();
+    }
+}
+
+/// A folder's experts are where most of them can be read whole, and not where a stack of some has the name of one.
+#[test]
+fn experts_are_found_where_most_of_them_are_whole() {
+    let dir = TempDir::new("most");
+    let (first, ..) = stacked(&dir);
+    let catalog = Arc::new(first.renamed(|name| format!("one.{name}")));
+    let homes = ["one.", "two."].map(|prefix| Home::new(prefix, "head"));
+    let ways = Ways::new(homes[0], &homes, vec![Stacks::new("experts", "switch")]);
+    for (name, held, want) in [
+        ("few-first", &[("one.", 1), ("two.", 3)][..], 3),
+        ("few-last", &[("one.", 3), ("two.", 1)], 3),
+        ("elsewhere", &[("two.", 2)], 2),
+    ] {
+        let from = stacked_at(&dir, name, held);
+        let got = contiguous::experts_of(&catalog, &from, &ways).unwrap();
+        assert_eq!(got.len(), want, "{name}");
+    }
+}
+
+/// A folder that keeps experts in two places has none of them among its other weights, and its copy's are those in the experts' shards,
+/// whichever are chosen: here one that the place with fewer, the first, doesn't hold.
+#[test]
+fn experts_kept_in_another_place_too_are_no_other_weights() {
+    let dir = TempDir::new("two-places");
+    let (first, ..) = stacked(&dir);
+    let catalog = Arc::new(first.renamed(|name| format!("one.{name}")));
+    let homes = ["one.", "two."].map(|prefix| Home::new(prefix, "head"));
+    let ways = Ways::new(homes[0], &homes, vec![Stacks::new("experts", "switch")]);
+    let from = stacked_at(&dir, "two", &[("one.", 1), ("two.", 3)]);
+    let writing = Writing {
+        experts: Some(vec![key(2)]),
+        weights: true,
+        ..Writing::default()
+    };
+    let to = dir.path().join("two-copy");
+    let wrote = contiguous::write(&catalog, &from, &ways, &to, &writing).unwrap();
+    assert_eq!(wrote.model.unwrap().weights.len(), 0);
+    contiguous::verify_model(&to, &catalog, &from, &ways).unwrap();
+    assert_eq!(
+        contiguous::experts_of(&catalog, &to, &ways).unwrap(),
+        [key(2)]
+    );
 }

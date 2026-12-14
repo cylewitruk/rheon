@@ -8,6 +8,10 @@ use crate::counts::{Counts, Fading};
 
 /// A rule for which experts a store keeps. It changes how often experts are read, and never an answer. The same calls give the same
 /// answers. The store asks it under its lock.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a rule of which experts a store keeps",
+    label = "a rule implements `Keep`"
+)]
 pub trait Keep: Send {
     /// Comes first: how many experts the store has room for, and the bytes of each room.
     fn begin(&mut self, _rooms: usize, _bytes: usize) {}

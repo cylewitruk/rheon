@@ -1,6 +1,6 @@
 //! Qwen4 through the builder on the CPU: a made-up folder through it gives the bytes of its engine made by hand; two Qwen4 ranks in one
 //! process, of uneven budgets and with the routing rank holding part of its experts, give one rank's; ranks that don't run the same
-//! model fail, both of them, before descriptions are taken; settings read as the family's root says.
+//! model fail, both of them, before descriptions are taken; one without experts builds from its preset.
 
 #![cfg(unix)]
 
@@ -18,18 +18,19 @@ use rheon::{
     cpu::Backend,
     experts_ssd::DiskRows,
     experts_store::{Resident, SourceReader, Stacked},
-    family::{Family as _, Folder},
+    family::Tensors,
     layers::{base::OnDevice, moe::Lists},
     quant_mlx::Affine,
     safetensors::{Checkpoint, Safetensors, write},
     sample::checkpoint_ends,
     sched_single::{self, Settings as EngineSettings},
+    settings::{Layers, Settings},
     testing::{Seen, Watched, picks},
     transport::inproc,
 };
 use rheon_arch_qwen4::{
     Config, FeedKind, catalog,
-    family::{Qwen4, Qwen4Dense, Route, Settings},
+    family::{DENSE, Qwen4, Qwen4Moe, Route, TUNING},
     load_dense, load_with_rows, stacks,
     testing::{folder as qwen4_folder, folder_of as qwen4_folder_of},
 };
@@ -42,7 +43,8 @@ const NEW: usize = 12;
 
 /// Qwen4's tuning with each of `changes`: room for every expert unless they say.
 fn qwen4_settings(changes: &[&str]) -> Settings {
-    let mut layers = Qwen4::layers()
+    let mut layers = Layers::new()
+        .toml(TUNING)
         .change("store.gib=1")
         .unwrap()
         .change("store.slots=40")
@@ -50,7 +52,7 @@ fn qwen4_settings(changes: &[&str]) -> Settings {
     for change in changes {
         layers = layers.change(change).unwrap();
     }
-    Qwen4::settings(layers).unwrap().settings
+    layers.settings().unwrap()
 }
 
 /// The engine's settings as the builder makes them of a family's `engine` section, with the ends of the checkpoint in `dir`.
@@ -112,9 +114,9 @@ fn qwen4_by_hand(dir: &Path, tensors: &Checkpoint<Vec<u8>>) -> Vec<u8> {
 
 /// Qwen4 through the builder alone, with `settings`.
 fn qwen4_alone(dir: &Path, tensors: &Checkpoint<Vec<u8>>, settings: Settings) -> Vec<u8> {
-    let mut ready = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<Qwen4, _>(Folder::new(dir, tensors))
+    let mut ready = Engine::for_model::<Qwen4Moe>()
+        .with_tensors(Tensors::new(dir, tensors).stored_as::<Affine>())
+        .using_backend(Backend::new())
         .with_settings(settings)
         .build()
         .unwrap();
@@ -159,24 +161,24 @@ fn two_ranks_reading(
         Checkpoint::read(helper).unwrap(),
     );
     let experts = experts.map(|dir| (dir, Checkpoint::read(dir).unwrap()));
-    let lead_folder = Folder {
+    let lead_folder = Tensors {
         experts: experts.as_ref().map(|(dir, tensors)| (*dir, tensors)),
-        ..Folder::new(lead, &lead_tensors)
+        ..Tensors::new(lead, &lead_tensors)
     };
     thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::builder()
-                .with_backend(Backend::new())
-                .with_model::<Qwen4, _>(Folder::new(helper, &helper_tensors))
+            Engine::for_model::<Qwen4Moe>()
+                .with_tensors(Tensors::new(helper, &helper_tensors).stored_as::<Affine>())
+                .using_backend(Backend::new())
                 .with_settings(helper_settings)
-                .serving(move |_: &_, _: &_| Ok(server))
+                .serving_over(server)
                 .serve_experts()
         });
-        let routing = Engine::builder()
-            .with_backend(Backend::new())
-            .with_model::<Qwen4, _>(lead_folder)
+        let routing = Engine::for_model::<Qwen4Moe>()
+            .with_tensors(lead_folder.stored_as::<Affine>())
+            .using_backend(Backend::new())
             .with_settings(lead_settings)
-            .routing(move |_: &_, _: &_| Ok(requester))
+            .routing_over(requester, |ranks| ranks)
             .build()
             .and_then(|mut ready| {
                 let got = picks(ready.engine(), &PROMPT, NEW);
@@ -238,55 +240,16 @@ fn ranks_that_dont_run_the_same_model_both_fail() {
     );
     assert!(got.contains("model settings differ"), "{got}");
     assert!(served.contains("model settings differ"), "{served}");
-    // The same model, its routed experts read in another quantization: refused at the hello, before descriptions are taken.
-    let (got, served) = two_ranks(
-        (&made.0, qwen4_settings(&[])),
-        (&made.0, qwen4_settings(&["model.bits=8"])),
-    );
-    let (got, served) = (
-        got.unwrap_err().to_string(),
-        served.unwrap_err().to_string(),
-    );
-    assert!(got.contains("model differ"), "{got}");
-    assert!(served.contains("model differ"), "{served}");
-}
-
-#[test]
-fn settings_read_as_the_familys_root_says() {
-    let made = Made::new("settings");
-    let host = made.0.join("host.toml");
-    fs::write(&host, "[store]\ngib = 24\nslots = 12\n").unwrap();
-    let read = Qwen4::settings(Qwen4::layers().file(&host)).unwrap();
-    assert_eq!(
-        (read.settings.store.gib, read.settings.store.slots),
-        (24, Some(12))
-    );
-    assert!(read.unread.is_empty(), "{:?}", read.unread);
-    // A typo is read as nothing, and named.
-    let typo =
-        Qwen4::settings(Qwen4::layers().file(&host).change("store.slotz=3").unwrap()).unwrap();
-    assert_eq!(typo.unread, ["store.slotz"]);
-    // A wrong type, and a setting that is gone, fail.
-    let wrong = Qwen4::layers()
-        .file(&host)
-        .change("store.slots=\"many\"")
-        .unwrap();
-    assert!(Qwen4::settings(wrong).is_err());
-    let gone = Qwen4::layers()
-        .file(&host)
-        .change("migrate.palette=true")
-        .unwrap();
-    let error = Qwen4::settings(gone).unwrap_err().to_string();
-    assert!(error.contains("migrate.encoding"), "{error}");
 }
 
 #[test]
 fn a_qwen4_without_experts_builds_from_its_preset() {
     let made = qwen4_folder_of("dense", |_| false);
     let tensors = Checkpoint::read(&made.0).unwrap();
-    let mut built = Engine::builder()
-        .with_backend(Backend::new())
-        .with_model::<Qwen4Dense, _>(Folder::new(&made.0, &tensors))
+    let mut built = Engine::for_model::<Qwen4>()
+        .with_tensors(Tensors::new(&made.0, &tensors).stored_as::<Affine>())
+        .using_backend(Backend::new())
+        .with_settings(Layers::new().toml(DENSE).settings().unwrap())
         .build()
         .unwrap();
     let config: Config =
@@ -324,22 +287,18 @@ fn fails_after_linking(helper: &Path, lead: &Path) {
     );
     let (got, served) = thread::scope(|scope| {
         let serving = scope.spawn(|| {
-            Engine::builder()
-                .with_backend(Backend::new())
-                .with_model::<Qwen4, _>(Folder::new(helper, &tensors))
+            Engine::for_model::<Qwen4Moe>()
+                .with_tensors(Tensors::new(helper, &tensors).stored_as::<Affine>())
+                .using_backend(Backend::new())
                 .with_settings(qwen4_settings(&[]))
-                .serving(move |_: &_, _: &_| Ok(answers))
+                .serving_over(answers)
                 .serve_experts()
         });
-        let watched = Arc::clone(&seen);
-        let routing = Engine::builder()
-            .with_backend(Backend::new())
-            .with_model::<Qwen4, _>(Folder::new(lead, &lead_tensors))
+        let routing = Engine::for_model::<Qwen4Moe>()
+            .with_tensors(Tensors::new(lead, &lead_tensors).stored_as::<Affine>())
+            .using_backend(Backend::new())
             .with_settings(qwen4_settings(&[]))
-            .routing(move |_: &_, _: &_| {
-                watched.made.store(true, Ordering::Relaxed);
-                Ok(Watched(asks, watched))
-            })
+            .routing_over(Watched(asks, Arc::clone(&seen)), |ranks| ranks)
             .build();
         (routing.map(drop), serving.join().unwrap())
     });
@@ -407,8 +366,8 @@ fn ranks_whose_activations_differ_fail_before_descriptions() {
     assert!(served.contains("activations differ"), "{served}");
 }
 
-/// A routing rank whose folder of experts holds none of them takes how they are stored from the other's descriptions: plain, so a
-/// quantization its settings can't make is never made.
+/// A routing rank whose folder of experts holds none of them takes how they are stored from the other's descriptions: plain, so that no
+/// quantization is ever looked for.
 #[test]
 fn a_routing_rank_holding_no_expert_quantizes_none_it_cant() {
     let made = qwen4_folder();
@@ -421,8 +380,7 @@ fn a_routing_rank_holding_no_expert_quantizes_none_it_cant() {
         write([], &BTreeMap::new()).unwrap(),
     )
     .unwrap();
-    // A group size that quantizes nothing; both ranks share their model settings.
-    let settings = || qwen4_settings(&["model.group_size=7"]);
+    let settings = || qwen4_settings(&[]);
     let (got, served) =
         two_ranks_reading((&lead.0, Some(&none.0), settings()), (&made.0, settings()));
     assert_eq!(got.unwrap(), want);
@@ -445,4 +403,63 @@ fn two_qwen4_ranks_guessing_ahead_are_one() {
         served.answered > 0 && served.guessed.is_some(),
         "{served:?}"
     );
+}
+
+/// Three ranks, of uneven budgets and each guessing ahead, none of which has every expert, give one rank's bytes.
+#[test]
+fn three_qwen4_ranks_that_hold_parts_are_one() {
+    let made = qwen4_folder();
+    let tensors = Checkpoint::read(&made.0).unwrap();
+    let want = qwen4_alone(&made.0, &tensors, qwen4_settings(&[]));
+    // Of each layer's experts, by number, those that a rank lacks: each of them is on one or two others.
+    let lacking = |lacked: &'static [usize]| {
+        qwen4_folder_of("moe", move |name| {
+            let expert = name.split_once(".mlp.experts.");
+            let expert = expert.and_then(|(_, rest)| rest.split_once('.'));
+            expert.is_some_and(|(expert, _)| lacked.contains(&expert.parse().unwrap()))
+        })
+    };
+    let lead = lacking(&[0, 3, 4, 5, 6, 7]);
+    let helpers = [lacking(&[1, 2, 5, 6]), lacking(&[0, 1, 4, 7])];
+    let changes = [
+        &["store.slots=12", "load.stay=false", "guesses.ahead=[4, 2]"][..],
+        &["store.slots=16", "load.stay=false", "guesses.ahead=[4, 2]"],
+    ];
+    let (asks, answers): (Vec<_>, Vec<_>) = helpers.iter().map(|_| inproc::link()).unzip();
+    let (got, served) = thread::scope(|scope| {
+        let serving: Vec<_> = (helpers.iter().zip(answers).zip(changes))
+            .map(|((folder, link), changes)| {
+                scope.spawn(move || {
+                    let tensors = Checkpoint::read(&folder.0).unwrap();
+                    Engine::for_model::<Qwen4Moe>()
+                        .with_tensors(Tensors::new(&folder.0, &tensors).stored_as::<Affine>())
+                        .using_backend(Backend::new())
+                        .with_settings(qwen4_settings(changes))
+                        .serving_over(link)
+                        .serve_experts()
+                })
+            })
+            .collect();
+        let tensors = Checkpoint::read(&lead.0).unwrap();
+        let routing = Engine::for_model::<Qwen4Moe>()
+            .with_tensors(Tensors::new(&lead.0, &tensors).stored_as::<Affine>())
+            .using_backend(Backend::new())
+            .with_settings(qwen4_settings(&["placement.helper_share=0.0"]))
+            .routing_over(asks, |ranks| ranks)
+            .build()
+            .and_then(|mut ready| {
+                let got = picks(ready.engine(), &PROMPT, NEW);
+                ready.finish(Ok(got))
+            });
+        let served = serving.into_iter().map(|rank| rank.join().unwrap());
+        (routing, served.collect::<Vec<_>>())
+    });
+    assert_eq!(got.unwrap(), want);
+    for served in served {
+        let served = served.unwrap();
+        assert!(
+            served.answered > 0 && served.guessed.is_some(),
+            "{served:?}"
+        );
+    }
 }

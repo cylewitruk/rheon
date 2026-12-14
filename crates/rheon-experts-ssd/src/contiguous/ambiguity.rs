@@ -14,11 +14,11 @@ use std::{
 };
 
 use rheon_core::{
-    Activations, DType, DenseMatrix, Encoded, Encoding, Error, Expert, ExpertCatalog, HostMatrix,
-    Layout, PLAIN, QuantFormat, Result, Set, TensorDesc, TensorSource, TensorView,
-    unknown_encoding,
+    Activations, DType, DenseMatrix, Encoded, Encoding, Error, Expert, ExpertCatalog, Files,
+    FromFiles, HostMatrix, Layout, PLAIN, QuantFormat, Result, Set, TensorDesc, TensorSource,
+    TensorView, part_of, unknown_encoding,
 };
-use rheon_experts::Stacks;
+use rheon_experts::Ways;
 use rheon_quant_mlx::{Affine, AffineLayout, AffineParams, Paletting, palette};
 use rheon_weights_safetensors::{Checkpoint, Places, write};
 
@@ -173,7 +173,7 @@ fn encodings_of_the_same_headers_are_told_apart_by_their_bytes() {
         default: Some(AffineParams::new(4, 32).unwrap()),
         overrides: BTreeMap::new(),
     };
-    let (theirs, stacks) = (catalog::<One, _>(&format, &source), Stacks::default());
+    let (theirs, ways) = (catalog::<One, _>(&format, &source), Ways::default());
     for (name, palettes, other) in [
         ("sorted", Palettes::Sorted, Palettes::Reversed),
         ("reversed", Palettes::Reversed, Palettes::Sorted),
@@ -182,7 +182,7 @@ fn encodings_of_the_same_headers_are_told_apart_by_their_bytes() {
         write_with(
             &theirs,
             &source,
-            &stacks,
+            &ways,
             &dest,
             &Writing::default(),
             &palettes,
@@ -192,10 +192,10 @@ fn encodings_of_the_same_headers_are_told_apart_by_their_bytes() {
             [Palettes::Sorted, Palettes::Reversed],
             [Palettes::Reversed, Palettes::Sorted],
         ] {
-            let got = verify_among(&dest, &theirs, &source, &stacks, &order);
+            let got = verify_among(&dest, &theirs, &source, &ways, &order);
             got.unwrap_or_else(|e| panic!("{name}, {order:?}: {e}"));
         }
-        let got = verify_among(&dest, &theirs, &source, &stacks, &[other]);
+        let got = verify_among(&dest, &theirs, &source, &ways, &[other]);
         assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("has changed"), "{name}");
     }
 }
@@ -282,7 +282,24 @@ impl QuantFormat for Halves {
         parts.iter().map(|part| format!("{name}.{part}")).collect()
     }
 
-    fn matrix<'a>(&self, source: &'a impl TensorSource, name: &str) -> Result<Pair<'a>> {
+    fn matrix_of(tensor: &str) -> Option<&str> {
+        part_of(tensor, &["a", "b", "c"])
+    }
+
+    fn held(source: &impl TensorSource, name: &str) -> Option<bool> {
+        source.tensor(&format!("{name}.a")).map(|_| false)
+    }
+
+    fn row_type(_: &Order) -> DType {
+        DType::F32
+    }
+
+    fn matrix<'a>(
+        &self,
+        source: &'a impl TensorSource,
+        name: &str,
+        _: Option<usize>,
+    ) -> Result<Pair<'a>> {
         Ok(Pair([
             source.require(&format!("{name}.a"))?,
             source.require(&format!("{name}.b"))?,
@@ -296,6 +313,16 @@ impl QuantFormat for Halves {
             APPENDED => Ok(Halving::Appended),
             _ => Err(unknown_encoding::<Self>(name)),
         }
+    }
+}
+
+impl FromFiles for Halves {
+    fn from_files(_: &Files<'_>, _: Option<&Self>) -> Result<Self> {
+        Ok(Self)
+    }
+
+    fn agrees(&self, _: &impl TensorSource, _: &str, _: Option<usize>) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -367,7 +394,7 @@ fn halved<E: Expert<Params = ()>>(
     write_with(
         theirs,
         source,
-        &Stacks::default(),
+        &Ways::default(),
         &dest,
         &Writing::default(),
         &encoding,
@@ -382,17 +409,17 @@ fn encodings_that_reorder_parts_are_told_apart_by_their_layout() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = TempDir::new("order");
     let source = halves(&dir, 2);
-    let (theirs, stacks) = (catalog::<One, _>(&Halves, &source), Stacks::default());
+    let (theirs, ways) = (catalog::<One, _>(&Halves, &source), Ways::default());
     let kept = halved(&dir, &theirs, &source, "kept", Halving::Kept);
     let swapped = halved(&dir, &theirs, &source, "swapped", Halving::Swapped);
     let both = [Halving::Kept, Halving::Swapped];
-    verify_among(&kept, &theirs, &source, &stacks, &both).unwrap();
-    verify_among(&swapped, &theirs, &source, &stacks, &both).unwrap();
+    verify_among(&kept, &theirs, &source, &ways, &both).unwrap();
+    verify_among(&swapped, &theirs, &source, &ways, &both).unwrap();
     // Kept alone, the swapped copy's parts aren't where a kept matrix's are.
-    let got = verify_among(&swapped, &theirs, &source, &stacks, &[Halving::Kept]);
+    let got = verify_among(&swapped, &theirs, &source, &ways, &[Halving::Kept]);
     assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("has changed"));
     // By the encodings its manifest lists.
-    verify(&swapped, &theirs, &source, &stacks).unwrap();
+    verify(&swapped, &theirs, &source, &ways).unwrap();
 }
 
 /// A copy whose matrices are the source's parts with a third after them: keeping them matches their first two, but leaves the third
@@ -403,16 +430,16 @@ fn the_way_that_accounts_for_every_tensor_is_chosen() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = TempDir::new("appended");
     let source = halves(&dir, 2);
-    let (theirs, stacks) = (catalog::<One, _>(&Halves, &source), Stacks::default());
+    let (theirs, ways) = (catalog::<One, _>(&Halves, &source), Ways::default());
     let appended = halved(&dir, &theirs, &source, "appended", Halving::Appended);
     for order in [
         [Halving::Kept, Halving::Appended],
         [Halving::Appended, Halving::Kept],
     ] {
-        verify_among(&appended, &theirs, &source, &stacks, &order)
+        verify_among(&appended, &theirs, &source, &ways, &order)
             .unwrap_or_else(|e| panic!("{order:?}: {e}"));
     }
-    verify(&appended, &theirs, &source, &stacks).unwrap();
+    verify(&appended, &theirs, &source, &ways).unwrap();
     let places = Places::read(&appended).unwrap();
     let third = places.get("e0.c").unwrap();
     let path = appended.join(&places.files()[third.file]);
@@ -420,7 +447,7 @@ fn the_way_that_accounts_for_every_tensor_is_chosen() {
     bytes[usize::try_from(third.range.start).unwrap()..usize::try_from(third.range.end).unwrap()]
         .fill(0);
     fs::write(&path, bytes).unwrap();
-    let got = verify(&appended, &theirs, &source, &stacks);
+    let got = verify(&appended, &theirs, &source, &ways);
     assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("e0.c, no record's part"));
 }
 
@@ -431,9 +458,9 @@ fn an_empty_part_appended_after_empty_ones_is_accounted_for() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = TempDir::new("empty");
     let source = halves(&dir, 0);
-    let (theirs, stacks) = (catalog::<Rows<0>, _>(&Halves, &source), Stacks::default());
+    let (theirs, ways) = (catalog::<Rows<0>, _>(&Halves, &source), Ways::default());
     let appended = halved(&dir, &theirs, &source, "appended", Halving::Appended);
-    verify(&appended, &theirs, &source, &stacks).unwrap();
+    verify(&appended, &theirs, &source, &ways).unwrap();
 }
 
 /// A copy whose manifest lists no encodings is checked as kept: no encoding is tried, and its records aren't read to find out.
@@ -442,10 +469,10 @@ fn a_copy_that_lists_no_encodings_is_checked_as_kept_without_encoding() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let dir = TempDir::new("kept");
     let source = halves(&dir, 2);
-    let (theirs, stacks) = (catalog::<One, _>(&Halves, &source), Stacks::default());
+    let (theirs, ways) = (catalog::<One, _>(&Halves, &source), Ways::default());
     let kept = halved(&dir, &theirs, &source, "kept", Halving::Kept);
     ENCODED.store(0, Ordering::Relaxed);
-    let manifest = verify(&kept, &theirs, &source, &stacks).unwrap();
+    let manifest = verify(&kept, &theirs, &source, &ways).unwrap();
     assert_eq!(manifest.encodings, Vec::<String>::new());
     assert_eq!(ENCODED.load(Ordering::Relaxed), 0);
 }

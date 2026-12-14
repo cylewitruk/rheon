@@ -1,0 +1,17 @@
+# Qwen4 without experts on an Apple host: `qwen4.toml`'s sections that it reads.
+
+[model]
+# The layer that guesses the token after each step's last, where the checkpoint has one ("auto"; true insists).
+guessing = "auto"
+
+[engine]
+# Tokens a step of a prompt reads at most.
+chunk = 512
+# The device picks each row's best token; the host reads ids.
+picks_on_device = false
+# The device chooses sampled and penalized picks.
+choose_on_device = true
+
+[host]
+# Keeps the GPU from sleeping between steps.
+awake = true

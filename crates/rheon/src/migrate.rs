@@ -7,41 +7,59 @@ use std::{
 };
 
 use rheon_core::{Error, ExpertCatalog, ExpertKey, Experts, Result};
-use rheon_experts::Stacks;
+use rheon_experts::Ways;
 use rheon_experts_ssd::contiguous::{self, Manifest, Progress, Writing};
+use rheon_settings::{Section, Settings};
 use serde::{Deserialize, Serialize};
 
 /// A migration of the model's folder ([plan 32](../../../docs/plans/32-aligned-reads.md#migrating)).
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
 pub struct MigrateSettings {
     /// The experts migrated, each `[layer, expert]`; none names every one the folder holds.
-    #[serde(default)]
     pub experts: Option<Vec<[u16; 2]>>,
     /// Instead, the experts another folder holds, such as a rank's current one.
-    #[serde(default)]
     pub experts_of: Option<PathBuf>,
     /// Experts left out.
-    #[serde(default)]
     pub exclude: Vec<[u16; 2]>,
     /// Whether the model's other weights and files go too.
     pub weights: bool,
     /// Whether the manifest holds checksums of every file and record.
     pub checksums: bool,
     /// Shards written at once; none for the machine's available parallelism.
-    #[serde(default)]
     pub threads: Option<usize>,
     /// GiB of records a shard holds, unless one record is larger.
     pub shard_gib: u64,
     /// The encoding the copy's records are stored in, by the name the experts' format gives it, such as `paletted` for affine
     /// matrices whose scales and biases are a palette ([plan 34](../../../docs/plans/34-paletted-scales.md#copies)); none keeps
     /// every matrix as the folder has it.
-    #[serde(default)]
     pub encoding: Option<String>,
 }
 
-/// Fails if `unread`, the paths of settings that nobody read, holds one that a migration no longer reads, naming what replaced it.
-pub fn check_replaced(unread: &[String]) -> Result<()> {
-    if unread.iter().any(|path| path == "migrate.palette") {
+impl Section for MigrateSettings {
+    const NAME: &'static str = "migrate";
+}
+
+/// [`Writing`]'s.
+impl Default for MigrateSettings {
+    fn default() -> Self {
+        let writing = Writing::default();
+        Self {
+            experts: None,
+            experts_of: None,
+            exclude: Vec::new(),
+            weights: writing.weights,
+            checksums: writing.checksums,
+            threads: None,
+            shard_gib: writing.shard_bytes >> 30,
+            encoding: writing.encoding,
+        }
+    }
+}
+
+/// Fails if `settings` hold one that a migration no longer reads, naming what replaced it.
+pub fn check_replaced(settings: &Settings) -> Result<()> {
+    if settings.has("migrate.palette") {
         return Err(Error::InvalidConfig(
             "migrate.palette is gone: migrate.encoding names the copy's encoding, such as \"paletted\", or \"plain\" to keep the \
              source's"
@@ -52,12 +70,12 @@ pub fn check_replaced(unread: &[String]) -> Result<()> {
 }
 
 impl MigrateSettings {
-    /// How to write the migration of the experts of `catalog`, whose tensors `stacks` names may be slices of stacked ones, telling
+    /// How to write the migration of the experts of `catalog`, which a folder may keep in any of `ways`, telling
     /// `progress` where it is.
     pub fn writing<X: Experts>(
         &self,
         catalog: &Arc<ExpertCatalog<X>>,
-        stacks: &Stacks,
+        ways: &Ways,
         progress: Option<fn(Progress)>,
     ) -> Result<Writing> {
         let key = |&[layer, expert]: &[u16; 2]| ExpertKey { layer, expert };
@@ -68,7 +86,7 @@ impl MigrateSettings {
                 ));
             }
             (Some(listed), None) => Some(listed.iter().map(key).collect()),
-            (None, Some(dir)) => Some(contiguous::experts_of(catalog, dir, stacks)?),
+            (None, Some(dir)) => Some(contiguous::experts_of(catalog, dir, ways)?),
             (None, None) => None,
         };
         let defaults = Writing::default();
@@ -91,12 +109,12 @@ impl MigrateSettings {
         dest: &Path,
         catalog: &Arc<ExpertCatalog<X>>,
         dir: &Path,
-        stacks: &Stacks,
+        ways: &Ways,
     ) -> Result<Manifest> {
         if self.weights {
-            contiguous::verify_model(dest, catalog, dir, stacks)
+            contiguous::verify_model(dest, catalog, dir, ways)
         } else {
-            contiguous::verify(dest, catalog, dir, stacks)
+            contiguous::verify(dest, catalog, dir, ways)
         }
     }
 }
@@ -201,26 +219,13 @@ mod tests {
     use std::assert_matches;
 
     use rheon_core::{Error, ExpertKey};
-    use rheon_experts::Stacks;
+    use rheon_experts::Ways;
+    use rheon_settings::{Layers, Settings};
 
     use super::{
         MigrateSettings, check_replaced,
         fixture::{Folder, catalog},
     };
-
-    /// A migration of every expert, without weights or checksums, in shards of 4 GiB.
-    fn settings() -> MigrateSettings {
-        MigrateSettings {
-            experts: None,
-            experts_of: None,
-            exclude: Vec::new(),
-            weights: false,
-            checksums: false,
-            threads: None,
-            shard_gib: 4,
-            encoding: None,
-        }
-    }
 
     #[test]
     fn a_migrations_experts_are_listed_or_those_another_folder_holds_but_not_both() {
@@ -230,9 +235,9 @@ mod tests {
         let listed = MigrateSettings {
             experts: Some(vec![[0, 1]]),
             exclude: vec![[0, 0]],
-            ..settings()
+            ..MigrateSettings::default()
         };
-        let writing = listed.writing(&catalog, &Stacks::default(), None).unwrap();
+        let writing = listed.writing(&catalog, &Ways::default(), None).unwrap();
         assert_eq!(
             (writing.experts, writing.exclude),
             (Some(vec![key(1)]), vec![key(0)])
@@ -240,15 +245,15 @@ mod tests {
         assert_eq!(writing.shard_bytes, 4 << 30);
         let of = MigrateSettings {
             experts_of: Some(experts.0.clone()),
-            ..settings()
+            ..MigrateSettings::default()
         };
-        let writing = of.writing(&catalog, &Stacks::default(), None).unwrap();
+        let writing = of.writing(&catalog, &Ways::default(), None).unwrap();
         assert_eq!(writing.experts, Some(vec![key(0), key(1)]));
         let both = MigrateSettings {
             experts: Some(vec![[0, 1]]),
             ..of
         };
-        let got = both.writing(&catalog, &Stacks::default(), None);
+        let got = both.writing(&catalog, &Ways::default(), None);
         assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("both"));
     }
 
@@ -257,20 +262,24 @@ mod tests {
         let catalog = catalog();
         let named = MigrateSettings {
             encoding: Some("paletted".into()),
-            ..settings()
+            ..MigrateSettings::default()
         };
-        let writing = named.writing(&catalog, &Stacks::default(), None).unwrap();
+        let writing = named.writing(&catalog, &Ways::default(), None).unwrap();
         assert_eq!(writing.encoding.as_deref(), Some("paletted"));
-        let kept = settings().writing(&catalog, &Stacks::default(), None);
+        let kept = MigrateSettings::default().writing(&catalog, &Ways::default(), None);
         assert_eq!(kept.unwrap().encoding, None);
     }
 
     /// `migrate.palette` is refused, naming `migrate.encoding`; other unread settings are the caller's to report.
     #[test]
     fn a_replaced_setting_is_refused_naming_its_replacement() {
-        let got = check_replaced(&["migrate.palette".into()]);
+        let given = |change| {
+            let layers = Layers::new().change(change).unwrap();
+            layers.settings().unwrap()
+        };
+        let got = check_replaced(&given("migrate.palette=true"));
         assert_matches!(got, Err(Error::InvalidConfig(m)) if m.contains("migrate.encoding"));
-        check_replaced(&["store.unknown".into()]).unwrap();
-        check_replaced(&[]).unwrap();
+        check_replaced(&given("store.unknown=1")).unwrap();
+        check_replaced(&Settings::default()).unwrap();
     }
 }

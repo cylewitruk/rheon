@@ -1,6 +1,6 @@
 [package]
 name = "rheon-arch-llama"
-description = "Llama for rheon: its settings, the names of its tensors, and its choices; and its adapter for the builder."
+description = "Llama for rheon: its settings, the names of its tensors, and its choices; and its family and model for the builder."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -16,7 +16,7 @@ serde = { workspace = true, features = ["derive", "std"] }
 serde_json.workspace = true
 
 [dev-dependencies]
-rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "testing"] }
+rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "quant-mlx", "testing"] }
 rheon-backend-cpu.workspace = true
 rheon-sample.workspace = true
 rheon-sched-single.workspace = true

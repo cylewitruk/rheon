@@ -3,9 +3,9 @@
 //! [`rheon_core`] is re-exported at the root, and the engine's pieces as modules: [`layers`], [`decoder`], [`mixers`], [`states`],
 //! [`experts_store`], [`experts_ssd`], [`predict`], [`parallel_expert`], [`settings`], [`safetensors`], [`sched_single`],
 //! [`sample`], [`transport`], [`tokens`] and [`chat`]. [`ranks`] puts a rank together from them, alone or over links, and [`timed`]
-//! times an engine's decoding. The builder ([`Engine`], [`builder`]) puts them together for a family, and `migrate` copies a
-//! model's folder; both on Unix. A family is a crate of its own that depends on this one and implements the builder's contracts
-//! ([`family`]); `builder::detect` tells which of a list of them a folder is.
+//! times an engine's decoding. The builder ([`Engine`], [`builder`]) puts them together for a model, and `migrate` copies a model's
+//! folder; both on Unix. A family is a crate of its own that depends on this one and implements the builder's contracts for its
+//! models ([`family`]); `builder::detect` tells which of a list of models a folder is.
 //!
 //! A feature is named for the crate it brings:
 //!
@@ -16,8 +16,8 @@
 //! | `backend-cuda` | [`cuda`] | `rheon-backend-cuda`, prepared by the builder |
 //! | `quant-mlx` | [`quant_mlx`] | `rheon-quant-mlx`, on each backend that is there |
 //! | `quant-fp` | [`quant_fp`] | `rheon-quant-fp`, on each backend that is there |
-//! | `transport-apple-rdma` | [`transport_jaccl`], `builder::metal::connect` (macOS) | `rheon-transport-jaccl`: the link between Apple hosts over Thunderbolt RDMA, for ranks on Metal; brings `backend-metal` |
-//! | `deepseek4` | [`deepseek4`], `builder::deepseek4` | `rheon-arch-deepseek4` and its adapter; brings `quant-fp` |
+//! | `transport-apple-rdma` | [`transport_jaccl`], `builder::metal::AppleRdma` (macOS) | `rheon-transport-jaccl`: the link between Apple hosts over Thunderbolt RDMA, for ranks on Metal; brings `backend-metal` |
+//! | `deepseek4` | [`deepseek4`], `builder::deepseek4` | `rheon-arch-deepseek4` and its model for the builder; brings `quant-fp` |
 //! | `testing` | `testing` (Unix) | A made-up family that belongs to none, for tests of what builds and runs any model, on any backend |
 
 #![forbid(unsafe_code)]

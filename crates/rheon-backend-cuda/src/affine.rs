@@ -453,7 +453,7 @@ mod tests {
         for broken in ["affine_matmul_bf16", "affine_embed_bf16"] {
             let backend = Backend::new().unwrap();
             let [plain, paletted] = ["q", "p"].map(|name| {
-                let tensors = format.matrix(&source, name).unwrap();
+                let tensors = format.matrix(&source, name, None).unwrap();
                 Linear::<Affine>::matrix(&backend, &tensors).unwrap()
             });
             let x = backend

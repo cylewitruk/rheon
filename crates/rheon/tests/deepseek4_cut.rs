@@ -78,10 +78,11 @@ use rheon::{
     Architecture, DType, Engine, Result, Routing, TensorDesc, TensorView,
     builder::{
         ReadyAlone, RoutedModel,
-        deepseek4::{DeepSeek4, Settings},
+        deepseek4::{DeepSeek4, DeepSeek4Family, TUNING},
+        sections::EngineSettings,
     },
     deepseek4::{Config, uses},
-    family::{Family as _, Folder},
+    family::{Family as _, Tensors},
     ir::{Bindings, Block, Bound, Mix, StepPlan, ValueId, ValueKind},
     layers::{
         attn::UNPICKED,
@@ -89,6 +90,7 @@ use rheon::{
     },
     quant_fp::BlockFloat,
     safetensors::{Checkpoint, Mmap, Safetensors},
+    settings::{Layers, Settings},
 };
 use rheon_states::{Or, RowTensor};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -289,7 +291,7 @@ trait CutModel<B: Runs>:
 
 macro_rules! cut_model {
     ($($backend:ty),*) => {$(
-        impl CutModel<$backend> for RoutedModel<$backend, DeepSeek4> {
+        impl CutModel<$backend> for RoutedModel<$backend, DeepSeek4, BlockFloat> {
             fn model_config(&self) -> &Config {
                 self.config()
             }
@@ -311,14 +313,14 @@ cut_model!(rheon::cpu::Backend, rheon::metal::Backend);
 /// with the backend as `$b`, the model as `$model` and the chunk the engine reads a prompt in as `$chunk`; then let go.
 macro_rules! on_cut {
     ($backend:expr, |$b:ident, $model:ident, $chunk:ident| $body:expr) => {{
-        let (dir, settings) = cut_settings();
-        let $chunk = settings.engine.chunk;
+        let (dir, mut settings) = cut_settings();
+        let $chunk = settings.section::<EngineSettings>().unwrap().chunk;
         // SAFETY: nothing changes the cut's files while the test runs.
         let tensors = unsafe { Checkpoint::map(&dir) }.unwrap();
         let $b = $backend;
-        let mut ready: ReadyAlone<_, DeepSeek4> = Engine::builder()
-            .with_backend($b.clone())
-            .with_model::<DeepSeek4, _>(Folder::new(&dir, &tensors))
+        let mut ready: ReadyAlone<_, DeepSeek4, BlockFloat> = Engine::for_model::<DeepSeek4>()
+            .with_tensors(Tensors::new(&dir, &tensors).stored_as::<BlockFloat>())
+            .using_backend($b.clone())
             .with_settings(settings)
             .build()
             .unwrap();
@@ -338,17 +340,17 @@ fn cut_document() -> Json {
 /// The cut's folder, and the settings it's built with: every expert held, none staying.
 fn cut_settings() -> (PathBuf, Settings) {
     let dir = path("DEEPSEEK_V41_CUT");
-    let counted = DeepSeek4::config(&cut_document()).unwrap();
+    let counted = DeepSeek4Family::config(&cut_document()).unwrap();
     let experts = counted.layers.len() * counted.experts.routed;
     let changes = [
         format!("store.slots={experts}"),
         "load.stay=false".to_owned(),
     ];
-    let mut layers = DeepSeek4::layers();
+    let mut layers = Layers::new().toml(TUNING);
     for change in &changes {
         layers = layers.change(change).unwrap();
     }
-    (dir, DeepSeek4::settings(layers).unwrap().settings)
+    (dir, layers.settings().unwrap())
 }
 
 fn cpu() -> rheon::cpu::Backend {
@@ -1981,7 +1983,7 @@ impl<B: Runs> Watch<B> for Followed<'_, '_, '_> {
 fn states() -> (Config, States) {
     let (dir, _) = cut_settings();
     let document = cut_document();
-    let c = DeepSeek4::config(&document).unwrap();
+    let c = DeepSeek4Family::config(&document).unwrap();
     let format = BlockFloat::deserialize(&document["quantization_config"]).unwrap();
     // SAFETY: nothing changes the cut's files while the test runs.
     let tensors = unsafe { Checkpoint::map(&dir) }.unwrap();

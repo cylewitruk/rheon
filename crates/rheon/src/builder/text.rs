@@ -1,6 +1,6 @@
-//! Text in and out of a built engine: a family's chat format or tokenizer, read from its text files, and the paths over them.
+//! Text in and out of a built engine: a model's chat format or tokenizer, read from its text files, and the paths over them.
 //!
-//! The chat path (`with_text`) encodes a conversation through the family's format and reads the reply back as content, reasoning and
+//! The chat path (`with_text`) encodes a conversation through the model's format and reads the reply back as content, reasoning and
 //! calls; the raw path (`with_tokenizer`) reads text through the tokenizer alone, with no template. Without either, the engine takes
 //! ids.
 
@@ -17,23 +17,23 @@ use rheon_core::{Error, Result};
 use rheon_sample::TokenEngine;
 use rheon_tokens::Tokens;
 
-use super::{TextFiles, family::Family};
+use super::{TextFiles, family::Model};
 
-/// A family whose text files have a tokenizer.
+/// A model whose text files have a tokenizer.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` reads no tokenizer from its text files",
-    label = "a family without a tokenizer takes ids only"
+    label = "a model without a tokenizer takes ids only"
 )]
-pub trait HasTokenizer: Family {
+pub trait HasTokenizer: Model {
     /// The tokenizer of the text files in `dir`.
     fn tokenizer(dir: &Path) -> rheon_chat::Result<Tokens>;
 }
 
-/// A family whose text files have a chat format.
+/// A model whose text files have a chat format.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no chat format",
-    label = "the chat path needs a family's chat format",
-    note = "raw text takes `with_tokenizer`, for a family with a tokenizer"
+    label = "the chat path needs a model's chat format",
+    note = "raw text takes `with_tokenizer`, for a model with a tokenizer"
 )]
 pub trait HasText: HasTokenizer {
     /// The format.
@@ -48,22 +48,22 @@ pub fn tokenizer_json(dir: &Path) -> rheon_chat::Result<Tokens> {
     Tokens::from_tokenizer_json(dir.join("tokenizer.json")).map_err(ChatError::Tokens)
 }
 
-/// The chat path's step: the family's format, from the model's folder or `dir`.
+/// The chat path's step: the model's format, from the model's folder or `dir`.
 pub struct FromText(pub Option<PathBuf>);
 
-/// The raw path's step: the family's tokenizer, from the model's folder or `dir`.
+/// The raw path's step: the model's tokenizer, from the model's folder or `dir`.
 pub struct FromTokenizer(pub Option<PathBuf>);
 
-impl<F: HasText> TextFiles<F> for FromText {
-    type Text = Chat<F::Format>;
+impl<M: HasText> TextFiles<M> for FromText {
+    type Text = Chat<M::Format>;
 
-    fn read(self, model: &Path) -> Result<Chat<F::Format>> {
+    fn read(self, model: &Path) -> Result<Chat<M::Format>> {
         let dir = self.0.as_deref().unwrap_or(model);
-        let format = F::format(dir).map_err(|error| {
+        let format = M::format(dir).map_err(|error| {
             Error::InvalidConfig(format!(
                 "{}'s chat format in {}: {error}; text without a template takes the raw path (`with_tokenizer`), which needs \
                  only the tokenizer",
-                F::NAME,
+                M::NAME,
                 dir.display()
             ))
         })?;
@@ -73,12 +73,12 @@ impl<F: HasText> TextFiles<F> for FromText {
         })
     }
 
-    fn agrees(text: &Chat<F::Format>, ends: &[u32]) -> Result<()> {
+    fn agrees(text: &Chat<M::Format>, ends: &[u32]) -> Result<()> {
         ends_agree(ends, &text.format.defaults().ends, &text.dir)
     }
 }
 
-impl<F: HasTokenizer> TextFiles<F> for FromTokenizer {
+impl<M: HasTokenizer> TextFiles<M> for FromTokenizer {
     type Text = Raw;
 
     fn read(self, model: &Path) -> Result<Raw> {
@@ -86,12 +86,12 @@ impl<F: HasTokenizer> TextFiles<F> for FromTokenizer {
         let failed = |error: ChatError| {
             Error::InvalidConfig(format!(
                 "{}'s tokenizer in {}: {error}",
-                F::NAME,
+                M::NAME,
                 dir.display()
             ))
         };
         Ok(Raw {
-            tokens: F::tokenizer(dir).map_err(failed)?,
+            tokens: M::tokenizer(dir).map_err(failed)?,
             defaults: Defaults::from_folder(dir).map_err(failed)?,
         })
     }
@@ -113,7 +113,7 @@ pub fn ends_agree(ends: &[u32], theirs: &[u32], dir: &Path) -> Result<()> {
     )))
 }
 
-/// The chat path: a family's format, read from its text files.
+/// The chat path: a model's format, read from its text files.
 #[derive(Debug)]
 pub struct Chat<F> {
     format: F,
@@ -123,7 +123,7 @@ pub struct Chat<F> {
 /// A reply, and what its run did.
 #[derive(Clone, Debug)]
 pub struct Answer {
-    /// The reply: its content, reasoning and calls, as the family's reader gives them.
+    /// The reply: its content, reasoning and calls, as the format's reader gives them.
     pub reply: Reply,
     /// What the run did.
     pub report: Report,
@@ -167,7 +167,7 @@ impl<F: Format> Chat<F> {
     }
 }
 
-/// The raw path: a family's tokenizer and its checkpoint's choosing defaults, read from its text files.
+/// The raw path: a model's tokenizer and its checkpoint's choosing defaults, read from its text files.
 #[derive(Debug)]
 pub struct Raw {
     tokens: Tokens,

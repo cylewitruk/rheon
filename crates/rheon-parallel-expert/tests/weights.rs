@@ -533,7 +533,7 @@ fn wide(escaped: impl Fn(u16) -> bool, held: impl Fn(u16) -> bool) -> (Tensors, 
             }
         }
     }
-    (Tensors(tensors), Described::new(described, Vec::new()))
+    (Tensors(tensors), Described::new(described))
 }
 
 /// Every expert of `wide`, plain or escaped.

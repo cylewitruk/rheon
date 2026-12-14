@@ -1,6 +1,6 @@
 //! Tensor descriptors and host views.
 
-use std::{borrow::Cow, collections::BTreeMap, ops::Range, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, iter, ops::Range, sync::Arc};
 
 use half::{bf16, f16};
 
@@ -180,6 +180,9 @@ impl TensorSource for TensorFile {
     }
 }
 
+/// Numbers of a matrix's quantization, by the names that files' metadata gives them.
+pub type Numbers = BTreeMap<String, String>;
+
 /// Host tensors by name: a checkpoint, or tensors made up in memory.
 pub trait TensorSource {
     /// The tensor named `name`, if there is one.
@@ -194,6 +197,12 @@ pub trait TensorSource {
     /// The name that `name`, of a tensor or a matrix, is stored under, as a checkpoint's settings name it. By default, itself.
     fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
         Cow::Borrowed(name)
+    }
+
+    /// The names that a checkpoint's settings may call the matrix `name` by, the one that counts first: its own, then those it is
+    /// [stored](Self::stored) under.
+    fn called<'n>(&self, name: &'n str) -> Vec<Cow<'n, str>> {
+        vec![Cow::Borrowed(name), self.stored(name)]
     }
 
     /// The tensor named `name`, typed as [`tensor`](Self::tensor) gives it, or else one of a type without a [`DType`], as its bytes
@@ -219,6 +228,33 @@ pub trait TensorSource {
         let _ = name;
         None
     }
+
+    /// The numbers of the quantization of matrix `name`, where the source knows them apart from its tensors, as a description of another
+    /// rank's does. By default, it knows none.
+    fn numbers(&self, name: &str) -> Option<&Numbers> {
+        let _ = name;
+        None
+    }
+}
+
+/// A checkpoint's tensors, which it can list.
+pub trait Listed: TensorSource {
+    /// Every tensor's name, of any type, in no particular order.
+    fn names(&self) -> impl Iterator<Item = &str>;
+
+    /// Each of its files' metadata.
+    fn metadata(&self) -> impl Iterator<Item = &BTreeMap<String, String>>;
+}
+
+/// One file.
+impl Listed for TensorFile {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    fn metadata(&self) -> impl Iterator<Item = &BTreeMap<String, String>> {
+        iter::once(&self.metadata)
+    }
 }
 
 /// A source that another holds: shared, e.g. one mapped checkpoint that both a model and an expert reader use, or borrowed.
@@ -233,8 +269,16 @@ macro_rules! forward {
                 (**self).stored(name)
             }
 
+            fn called<'n>(&self, name: &'n str) -> Vec<Cow<'n, str>> {
+                (**self).called(name)
+            }
+
             fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
                 (**self).raw(name)
+            }
+
+            fn numbers(&self, name: &str) -> Option<&Numbers> {
+                (**self).numbers(name)
             }
         }
     };
@@ -256,6 +300,10 @@ impl<T: TensorSource> TensorSource for Option<T> {
 
     fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
         self.as_ref()?.raw(name)
+    }
+
+    fn numbers(&self, name: &str) -> Option<&Numbers> {
+        self.as_ref()?.numbers(name)
     }
 }
 
@@ -292,6 +340,13 @@ impl<A: TensorSource, B: TensorSource> TensorSource for Layered<A, B> {
         }
     }
 
+    /// As `0` may, then as `1`.
+    fn called<'n>(&self, name: &'n str) -> Vec<Cow<'n, str>> {
+        let mut called = self.0.called(name);
+        called.extend(self.1.called(name));
+        called
+    }
+
     fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
         match self.0.raw(name) {
             Some(raw) => Some(raw),
@@ -299,25 +354,32 @@ impl<A: TensorSource, B: TensorSource> TensorSource for Layered<A, B> {
             None => self.1.raw(name),
         }
     }
+
+    fn numbers(&self, name: &str) -> Option<&Numbers> {
+        if self.first_has(name) {
+            self.0.numbers(name)
+        } else {
+            self.1.numbers(name)
+        }
+    }
 }
 
-/// Tensors known by their descriptors alone, as another host's checkpoint has them, and the names their matrices are stored under: for
-/// building catalogs, which read no values. Their bytes read as zeros.
+/// Tensors known by their descriptors alone, as another host's checkpoint has them, and their quantization's numbers: for building
+/// catalogs, which read no values. Their bytes read as zeros.
 #[derive(Debug, Default)]
 pub struct Described {
     descs: BTreeMap<String, TensorDesc>,
-    stored: BTreeMap<String, String>,
+    /// Of those of a type without a [`DType`], its name.
+    raw: BTreeMap<String, String>,
+    /// By matrix.
+    numbers: BTreeMap<String, Numbers>,
     /// As many zeros as the largest tensor has bytes.
     zeros: Vec<u8>,
 }
 
 impl Described {
-    /// Tensors with these names and descriptors, of matrices stored under these names (each matrix's, by its own); a matrix not named
-    /// is stored under its own.
-    pub fn new(
-        descs: impl IntoIterator<Item = (String, TensorDesc)>,
-        stored: impl IntoIterator<Item = (String, String)>,
-    ) -> Self {
+    /// Tensors with these names and descriptors.
+    pub fn new(descs: impl IntoIterator<Item = (String, TensorDesc)>) -> Self {
         let descs: BTreeMap<_, _> = descs.into_iter().collect();
         let most = descs
             .values()
@@ -325,9 +387,28 @@ impl Described {
             .max();
         Self {
             zeros: vec![0; most.unwrap_or(0)],
-            stored: stored.into_iter().collect(),
             descs,
+            ..Self::default()
         }
+    }
+
+    /// The same, where each tensor named is of the type named beside it, which has no [`DType`] and whose values take a byte each.
+    #[must_use]
+    pub fn with_raw(mut self, types: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.raw.extend(types);
+        self
+    }
+
+    /// The same, where each matrix named has the numbers beside it ([`TensorSource::numbers`]).
+    #[must_use]
+    pub fn with_numbers(mut self, numbers: impl IntoIterator<Item = (String, Numbers)>) -> Self {
+        self.numbers.extend(numbers);
+        self
+    }
+
+    /// The zeros that a tensor of `desc` reads as.
+    fn zeros(&self, desc: &TensorDesc) -> Option<&[u8]> {
+        self.zeros.get(..desc.checked_byte_len()?)
     }
 
     /// How many there are.
@@ -343,15 +424,20 @@ impl Described {
 
 impl TensorSource for Described {
     fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+        if self.raw.contains_key(name) {
+            return None;
+        }
         let desc = self.descs.get(name)?;
-        let bytes = self.zeros.get(..desc.checked_byte_len()?)?;
-        TensorView::new(desc.clone(), bytes).ok()
+        TensorView::new(desc.clone(), self.zeros(desc)?).ok()
     }
 
-    fn stored<'n>(&self, name: &'n str) -> Cow<'n, str> {
-        self.stored
-            .get(name)
-            .map_or(Cow::Borrowed(name), |stored| Cow::Owned(stored.clone()))
+    fn raw(&self, name: &str) -> Option<(&str, &[usize], &[u8])> {
+        let (dtype, desc) = (self.raw.get(name)?, self.descs.get(name)?);
+        Some((dtype, &desc.shape, self.zeros(desc)?))
+    }
+
+    fn numbers(&self, name: &str) -> Option<&Numbers> {
+        self.numbers.get(name)
     }
 }
 
@@ -505,20 +591,27 @@ mod tests {
 
     #[test]
     fn described_tensors_have_their_descriptors_and_zeros() {
-        let described = Described::new(
-            [
-                ("a".to_owned(), TensorDesc::new(DType::U32, [2, 3])),
-                ("b".to_owned(), TensorDesc::new(DType::BF16, [5])),
-            ],
-            [("m".to_owned(), "stack.m".to_owned())],
-        );
-        assert_eq!(described.stored("m"), "stack.m");
-        assert_eq!(described.stored("n"), "n");
+        let described = Described::new([
+            ("a".to_owned(), TensorDesc::new(DType::U32, [2, 3])),
+            ("b".to_owned(), TensorDesc::new(DType::BF16, [5])),
+        ]);
         let a = described.tensor("a").unwrap();
         assert_eq!(a.desc(), &TensorDesc::new(DType::U32, [2, 3]));
         assert_eq!(a.bytes(), &[0; 24]);
         assert_eq!(described.tensor("b").unwrap().bytes().len(), 10);
         assert!(described.tensor("c").is_none());
         assert_eq!(described.len(), 2);
+        // One of a type without a `DType`, and a matrix's numbers.
+        let numbers = Numbers::from([("bits".to_owned(), "4".to_owned())]);
+        let described = Described::new([("r".to_owned(), TensorDesc::new(DType::U8, [2, 3]))])
+            .with_raw([("r".to_owned(), "F8_E4M3".to_owned())])
+            .with_numbers([("m".to_owned(), numbers.clone())]);
+        assert!(described.tensor("r").is_none());
+        assert_eq!(
+            described.raw("r"),
+            Some(("F8_E4M3", &[2, 3][..], &[0; 6][..]))
+        );
+        assert_eq!(described.numbers("m"), Some(&numbers));
+        assert_eq!(described.numbers("r"), None);
     }
 }

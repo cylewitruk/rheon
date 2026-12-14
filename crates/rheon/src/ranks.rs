@@ -1,5 +1,6 @@
 //! Ranks, for any architecture, backend, store and link: [`routing`] is the rank that runs the conversation, which splits the experts
 //! with [`ExpertParallel`] over links to the other ranks and tells them the placement; [`serving`] is a rank that runs experts for it.
+//! There may be any number of these.
 
 use std::{
     collections::BTreeMap,
@@ -17,7 +18,7 @@ use rheon_layers::{
     moe::{MoeCombine, RunsExperts},
 };
 use rheon_parallel_expert::{
-    Answers, Copied, Exchange, ExpertParallel, ExpertTensors, Marks, Placement, Reads,
+    Answers, Copied, Exchange, ExpertParallel, ExpertTensors, Has, Marks, Placement, Reads, Told,
 };
 use rheon_sched_single::{Engine, Settings};
 use rheon_transport::{Requests, Serves};
@@ -50,8 +51,8 @@ where
 }
 
 /// Puts the rank that routes together: splits `model`'s experts by `placement` over `links`, this rank's from `store`, telling
-/// `guesses` what each layer asked for and saw; makes the engine, choosing on the host; then tells each other rank the placement. If
-/// one can't be told, the caller stops them all ([`give_up`]).
+/// `guesses` what each layer asked for and saw; makes the engine, choosing on the host; then tells each other rank its number, that of
+/// its link, and the placement. If it fails, the caller gives every link up ([`give_up`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the parts of a rank, until the builder"
@@ -109,26 +110,16 @@ where
     )
     .guessing(guesses);
     let marks = pass.marks();
-    let engine = Engine::new(backend, model, config, state, queue, pass, settings, ())
-        .map(|engine| engine.choosing(on));
-    let tell = engine.and_then(|engine| {
-        let told = links
-            .values()
-            .map(|link| rheon_parallel_expert::tell(&**link, &told));
-        told.collect::<Result<()>>().map(|()| engine)
-    });
-    match tell {
-        Ok(engine) => Ok(Routing {
-            engine,
-            links,
-            marks,
-        }),
-        // The caller stops the links, those told already and those not yet ([`give_up`]).
-        Err(error) => Err(error),
-    }
+    let engine = Engine::new(backend, model, config, state, queue, pass, settings, ())?;
+    rheon_parallel_expert::tell(&links, &told)?;
+    Ok(Routing {
+        engine: engine.choosing(on),
+        links,
+        marks,
+    })
 }
 
-/// Stops every link of `links`, so that the ranks at their other ends return, and closes each with `close` once nothing else holds it,
+/// Stops every link of `links` that isn't stopped yet, so that the ranks at their other ends return, and closes each with `close` once nothing else holds it,
 /// for a rank that routes that failed before it ran. Whatever stopping and closing come to, `error` is returned.
 pub fn give_up<L: Requests, T>(
     links: impl IntoIterator<Item = Arc<L>>,
@@ -198,15 +189,15 @@ where
     }
 }
 
-/// A rank that serves: answers the hello on `link` with `answers`, making its guesser with `guesses` before it acknowledges the
-/// placement, then answers requests with `store`'s experts of `catalog` until the rank that routes stops. Returns how many it
-/// answered, and the guesser.
+/// A rank that serves: answers the hello on `link` with `answers`, making its store and its guesser with `make` once it is told its number
+/// and the placement and before it acknowledges them, then answers requests with the store's experts of `catalog` until the rank that routes stops.
+/// Returns how many it answered, and the guesser.
 pub fn serving<R, B, X, S, V, G>(
     link: &V,
     (backend, queue): (&B, &B::Queue),
-    (catalog, store): (&ExpertCatalog<X>, &S),
+    catalog: &ExpertCatalog<X>,
     answers: impl Answers,
-    guesses: impl FnOnce(&Placement) -> Result<G>,
+    make: impl FnOnce(&Told) -> Result<(S, G)>,
     marks: Option<&Marks>,
 ) -> Result<(usize, G)>
 where
@@ -218,45 +209,48 @@ where
     G: Guesses,
     R: Reads<B, V>,
 {
-    let mut ready = Guessing {
+    let mut ready = Making {
         answers,
-        guesses: Some(guesses),
+        make: Some(make),
         made: None,
     };
     rheon_parallel_expert::hear(link, &mut ready)?
         .ok_or_else(|| Error::InvalidConfig("the rank that routes stopped first".into()))?;
-    let guesses = (ready.made).ok_or_else(|| Error::InvalidConfig("no guesser".into()))?;
+    let (store, guesses) = (ready.made).ok_or_else(|| Error::InvalidConfig("no store".into()))?;
     let served = rheon_parallel_expert::serve_by::<R, _, _, _, _, _>(
         link,
         (backend, queue),
         catalog,
-        store,
+        &store,
         (marks, &guesses),
     )?;
     Ok((served, guesses))
 }
 
-/// `answers`, which makes its guesser with `guesses` once ready for a placement.
-struct Guessing<A, F, G> {
+/// `answers`, which makes what the rank runs experts with, `T`, with `make` once ready for what it is told.
+struct Making<A, F, T> {
     answers: A,
-    guesses: Option<F>,
-    made: Option<G>,
+    make: Option<F>,
+    made: Option<T>,
 }
 
-impl<A: Answers, F: FnOnce(&Placement) -> Result<G>, G> Answers for Guessing<A, F, G> {
+impl<A: Answers, F: FnOnce(&Told) -> Result<T>, T> Answers for Making<A, F, T> {
     fn agree(&self, agreed: &[u8]) -> Result<()> {
         self.answers.agree(agreed)
     }
 
-    fn ask(&self, layer: u16, experts: &[u16]) -> Result<Option<Vec<ExpertTensors>>> {
+    fn has(&self) -> Result<Has> {
+        self.answers.has()
+    }
+
+    fn ask(&self, layer: u16, experts: &[u16]) -> Result<Vec<ExpertTensors>> {
         self.answers.ask(layer, experts)
     }
 
-    fn ready(&mut self, placement: &Placement) -> Result<()> {
-        self.answers.ready(placement)?;
-        let guesses =
-            (self.guesses.take()).ok_or_else(|| Error::InvalidConfig("told twice".into()))?;
-        self.made = Some(guesses(placement)?);
+    fn ready(&mut self, told: &Told) -> Result<()> {
+        self.answers.ready(told)?;
+        let make = (self.make.take()).ok_or_else(|| Error::InvalidConfig("told twice".into()))?;
+        self.made = Some(make(told)?);
         Ok(())
     }
 }

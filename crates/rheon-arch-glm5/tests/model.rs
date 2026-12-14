@@ -38,7 +38,7 @@ use rheon_layers::{
     moe::{Best, ByParts, Fused, Kept, Lists, Normalize, OfScores, Own, Parted, Sigmoid, Swiglu},
 };
 use rheon_parallel_expert::{
-    Copied, Exchange, ExpertParallel, FromCatalog, Landing, Placement, hear,
+    Copied, Exchange, ExpertParallel, FromCatalog, Has, Landing, Placement, hear,
 };
 use rheon_sample::{Chooser, Limit, Mode, Penalties, Pick, Reading, Sampling, TokenEngine};
 use rheon_sched_single::{Held, Observe, Read as EngineRead, Settings as EngineSettings};
@@ -4756,26 +4756,26 @@ fn a_lead_that_lacks_experts_learns_them_from_the_helper_and_gives_one_hosts_tok
     let (requester, server) = inproc::link();
     let helper = thread::spawn(move || {
         let (backend, catalog, store) = (Backend::new(), catalog(), loaded::experts::<Backend>());
-        let (names, tensors) = (
-            rheon_arch_glm5::expert_names::<Routed>(&config(DType::F32)).unwrap(),
-            made::weights(),
-        );
         let mut answers = FromCatalog {
             catalog: &*catalog,
-            names: &names,
-            tensors: &tensors,
+            has: &Has::of(&catalog, |_| true).unwrap(),
             agree: |theirs: &[u8]| match theirs {
                 b"glm" => Ok(()),
                 _ => Err(Error::InvalidConfig("other settings".into())),
             },
-            ready: |_: &Placement| Ok(()),
+            ready: |_: &rheon_parallel_expert::Told| Ok(()),
         };
         hear(&server, &mut answers).unwrap().unwrap();
         let queue = backend.new_queue().unwrap();
         rheon_parallel_expert::serve(&server, &backend, &queue, &catalog, &store).unwrap()
     });
     rheon_parallel_expert::agree(&requester, b"glm").unwrap();
-    let described = rheon_parallel_expert::described(&requester, &Dense, &partial, &names).unwrap();
+    let own = rheon_arch_glm5::catalog::<Routed>(&glm, &Dense, &partial).unwrap();
+    let own = rheon_parallel_expert::quantized(&own).unwrap();
+    let has = rheon_parallel_expert::has(&requester).unwrap();
+    let links = BTreeMap::from([(1, requester)]);
+    let (described, _) =
+        rheon_parallel_expert::described(&links, &own, &[(1, has)].into(), &names).unwrap();
     let learned =
         rheon_arch_glm5::catalog::<Routed>(&glm, &Dense, &Layered(&partial, described)).unwrap();
     let full = catalog();
@@ -4804,7 +4804,7 @@ fn a_lead_that_lacks_experts_learns_them_from_the_helper_and_gives_one_hosts_tok
         u16::from(key.layer == 1 || (key.layer == 3 && key.expert == 2) || key.expert % 2 == 1)
     };
     let placement = Placement::by_rule(0, layers, owner);
-    rheon_parallel_expert::tell(&requester, &placement).unwrap();
+    rheon_parallel_expert::tell(&links, &placement).unwrap();
     let backend = Arc::new(Backend::new());
     let store = Arc::new(loaded::experts::<Backend>());
     // The model's own weights come from this host's tensors alone.
@@ -4818,12 +4818,7 @@ fn a_lead_that_lacks_experts_learns_them_from_the_helper_and_gives_one_hosts_tok
         &Coverage::default(),
     )
     .unwrap();
-    let pass = ExpertParallel::new(
-        Arc::clone(&backend),
-        placement,
-        BTreeMap::from([(1, requester)]),
-        store,
-    );
+    let pass = ExpertParallel::new(Arc::clone(&backend), placement, links, store);
     let state = model.state().unwrap();
     let queue = backend.new_queue().unwrap();
     let mut engine: SplitEngine =
@@ -5715,7 +5710,7 @@ mod escaped {
                 let escaping = peers[usize::from(rank) - 1];
                 split(weights(escaping), |key| owner(key) != rank).1
             });
-            let described = Described::new(descs, Vec::new());
+            let described = Described::new(descs);
             let catalog = catalog(&Layered(&own, &described));
             let layers = (catalog.layers()).map(|(layer, experts)| (layer, experts.count()));
             let placement = Placement::by_rule(0, layers, owner);

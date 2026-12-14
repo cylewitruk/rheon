@@ -10,7 +10,7 @@ row, and is as good as the others.
 2. **Two things share a name if they share the contract:** what is asked of a behavior, what is kept, what is read. Two that only
    share a word don't.
 3. **Where a behavior lives.** What several families use is in `rheon-layers` (or `rheon-mixers`, `rheon-decoder`), named for
-   what it does. What one family does is in its `arch-*` crate, its adapter for the builder and its preset too. Both implement
+   what it does. What one family does is in its `arch-*` crate, its models for the builder and its presets too. Both implement
    the same trait, and neither the architecture nor a backend knows which it has.
 4. **One's own uses the same contracts,** steps and recording interface as ours. Each slot is shown to be one by a replacement from
    outside the crate that defines it.
@@ -174,11 +174,11 @@ With greedy picks, and for widths and arithmetic that are proven, a guess change
 | **Saved conversations** | Points in memory, which a read goes back to. On disk: not built (`Persist` has no implementation) |
 | **Weight encoding** | Unquantized; MLX's affine at 1, 2, 4 or 8 bits, groups of 32, 64 or 128, set per matrix; FP8 and FP4 in blocks with their scales (`rheon-quant-fp`). 3, 5 and 6 bits, GGUF's, GPTQ, NVFP4: not built. One's own `QuantFormat` |
 | **Files** | Safetensors, read or memory-mapped. GGUF: not built. One's own |
-| **Expert storage** | `Resident` (all loaded); `OnDemand` (slots for some, read when asked, or ahead by guesses, by threads); `Hosted` (a budget of records in host memory, between device and disk); `Disks` (reads from the sources added to it, safetensors folders or contiguous copies, past the system's cache on macOS and as whole blocks on Apple silicon). One's own `ExpertStore` |
-| **Expert keep rule** | `Recent` (least recent goes), `Faded` (least used, uses fade), `Popular` (a group used most). One's own `Keep` |
-| **Expert predictor** | None; `Lookahead` (later layers' experts from their routers, on an earlier layer's rows) |
-| **Several hosts** | One; experts on the ranks a `Placement` gives (`ExpertParallel`). Splitting conversations or layers: not built |
-| **Transport** | None, in the process, RDMA (`jaccl`). TCP: not built |
+| **Expert storage** | `Resident` (all loaded); `OnDemand` (slots for some, read when asked, or ahead by guesses, by threads); `Hosted` (a budget of records in host memory, between device and disk); `Disks` (reads from the sources added to it, safetensors folders or contiguous copies, past the system's cache on macOS and as whole blocks on Apple silicon). One's own `ExpertStore`, which may lay out its own memory (`Blocks`), or a `Reader` under `OnDemand`. Through the builder, what makes it: `MakeStore`, `MakeReader` |
+| **Expert keep rule** | `Recent` (least recent goes), `Faded` (least used, uses fade), `Popular` (a group used most). One's own `Keep`, given to the builder as it is |
+| **Expert predictor** | None; `Lookahead` (later layers' experts from their routers, on an earlier layer's rows). One's own `Guesses`; through the builder, `MakeGuesser` |
+| **Several hosts** | One; experts on the ranks a `Placement` gives (`ExpertParallel`), assigned through the builder, over any number of ranks, by `HelperShare` or one's own `AssignExperts`. Splitting conversations or layers: not built |
+| **Transport** | None, in the process, RDMA (`jaccl`). TCP: not built. One's own; through the builder, `MakeRequesting` and `MakeServing` |
 | **Prompts** | Whole, or in chunks of a set length. Windows over layers: not built |
 | **Many conversations** | One per engine. Batches whose members come and go: not built |
 | **Adapters** | None; LoRA, as a term beside a product (`LowRank`), with a trainer on the CPU ([Training](training.md)). Other kinds: not built |
