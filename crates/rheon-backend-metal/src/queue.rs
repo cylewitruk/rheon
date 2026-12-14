@@ -641,7 +641,8 @@ pub fn ran(commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<[f64; 2]> 
     (start > 0.0 && end >= start).then_some([start, end])
 }
 
-fn outcome(commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Outcome {
+/// How `commands`, which have completed, ended: the GPU's reason if they failed.
+pub fn outcome(commands: &ProtocolObject<dyn MTLCommandBuffer>) -> Outcome {
     if commands.status() == MTLCommandBufferStatus::Completed {
         return Ok(());
     }

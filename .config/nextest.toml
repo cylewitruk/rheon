@@ -3,3 +3,8 @@
 [[profile.ci.overrides]]
 filter = 'rdeps(rheon-backend-metal)'
 retries = { backoff = "fixed", count = 2, delay = "2s" }
+
+# It keeps the GPU busy while other work runs, so there it has the GPU to itself.
+[[profile.ci.overrides]]
+filter = 'package(rheon-backend-metal) & test(=awake::tests::a_gpu_that_is_kept_awake_computes_the_same)'
+threads-required = "num-test-threads"
