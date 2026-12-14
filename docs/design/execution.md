@@ -22,7 +22,7 @@ adapter can box any engine.
 | `Model` | `rheon-decoder` | A decoder's choices (mixer, feed-forward, experts, residual, ends) as types; `Decoder<M>` implements `Architecture` and `Drive` for any `Model` |
 | `State` | `rheon-states` | What a layer keeps of a sequence; `States` keeps all of a model's and publishes all or nothing |
 
-`rheon-sched-single` is the plain engine: one conversation on one host, over any `Drive` model and `Pass`.
+`rheon-sched-single` is [the plain engine](#the-plain-engine): one conversation on one host, over any `Drive` model and `Pass`.
 
 **Combine order is the architecture's.** `MoeCombine` rounds each weighted output to `T` and adds in `T`, in the order
 the route carries: `Routing`'s `CombineOrder` (expert-id order, the default and GLM-5's, or pick order), set by the
@@ -200,6 +200,39 @@ retirement rules.
   5.55 to 1.83 ms on an Apple silicon GPU. It replaced a tail of free rows that one state owned.
 - **Shapes.** A prompt is read in chunks of at most `Settings::chunk` tokens, one step each. Where an architecture's
   exact contract fixes kernel shapes (GLM-5's does), the shapes kernels see stay fixed as occupancy changes.
+
+## The plain engine
+
+`rheon_sched_single::Engine` is one conversation on one host (its experts may be split over several), over any `Drive` model,
+pass and queue. It reads, picks and goes back; text, requests and limits are [above it](text-and-serving.md).
+
+**What it holds.** A token that was picked hasn't been *read* yet. So after the tokens it has read, the engine holds one of these
+(`Held`):
+
+| Held | `decode` | `read` of tokens that go on |
+| ---- | ---- | ---- |
+| **Nothing**: nothing was read yet, or a read stopped part of the way | Error: read first | Reads them |
+| **A ready pick**: it ended a prompt, or is the second of a right guess, and wasn't returned | Returns it, reading nothing | Drops it; the same prompt again keeps it |
+| **A returned pick** | Reads it and returns the next; an error if it is an end token | Reads it once, with them, if they go on with it; else it is dropped, and `read` may go back to an earlier point |
+
+| Call | What it does |
+| ---- | ---- |
+| `read(tokens)` | Brings the conversation to `tokens`, which are the whole conversation, as an agent sends it: goes on from the longest saved point they start with, and reads the rest in chunks, one token too. Only the last chunk is scored. `Read` says how many tokens were reused and read |
+| `decode()` | One token. An end token is returned once and stays unread, so that a tool's output after it is read as any follow-up |
+| `check(draft)` | Reads the held pick and a given draft in one step; returns the part the model agrees with and its pick after that, or up to an end token; first a pick that wasn't returned |
+| `checkpoint()`, `restore()`, `reset()`, `mark()` | A point of the conversation, going back to one or to the start, and saving the current one |
+
+- **A step is all or nothing:** a chunk, a decoded token or a check is published with what the engine then holds, after its picks were
+  read and found valid (a score that isn't a number fails it). If a read fails or is stopped between chunks, the chunks before stay
+  read, `tokens()` says which, and nothing is held; if no chunk finished, it holds what
+  the point it went on from held. A check whose state can't keep a
+  part (`Commit::Replay`) reads that part again before anything is returned, and goes back to before the check if that fails.
+- **A point** (`Point`) is the sequence's checkpoint and, at the same place, the tokens read, what is held, how it was chosen with
+  its scores if the host has them, and the model's guess. The engine saves one at the end of each prompt and where the caller marks,
+  and drops the least recently used past `Settings::points` (8). It shares its rows with the conversation, and
+  its recurrent states with points at the same place.
+- **Choosing** is greedy here; a runner gives each call a [chooser and a limit](text-and-serving.md#choosing-tokens).
+- **`Observe`**, a type parameter that is `()` by default, is told when a step begins, is submitted and is published.
 
 ## Execution model
 

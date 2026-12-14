@@ -1,26 +1,23 @@
 # Baseline and checks
 
-Step 1 of the [roadmap](../roadmap.md). Before we make anything faster, we need three answers that we can repeat:
+Step 1 of the [roadmap](../roadmap.md): answers that can be repeated to three questions. Is it right, how fast is it and where does the
+time go, and is the model still as good?
 
-| Question | How it is answered |
-| ---- | ---- |
-| **Is it right?** | Three comparisons, [below](#three-comparisons) |
-| **How fast is it, and where does the time go?** | [Workloads](#workloads) and [marks](#where-the-time-goes) |
-| **Is the model still as good?** | A [quality test](#quality-test), for changes that may alter answers |
+**Built.** What each promise is compared with, and the [harness](../design/numbers.md#the-harness) (`rheon-bench`), which times one
+part of a model on one host, in paired blocks, and gives a verdict with its interval
+([first case](../benchmarks/backends/experts-against-mlx.md)). The [measuring skill](../../.agents/skills/bench-protocol/SKILL.md)
+says how whole models are measured by hand, over the prompt sets in [`bench/prompts`](../../bench/prompts/README.md). Exchanges
+between ranks have [marks](../design/cluster.md#expert-parallelism) that add up times, and Metal can write every command buffer's GPU
+times (`host.gpu_times`). Made-up models have recorded bytes and the authors' fixtures beside their tests.
 
-## Three comparisons
-
-| | With | How closely | For |
-| ---- | ---- | ---- | ---- |
-| **Right** | The model's public code, at a fixed version and path | Within [published limits](00-numbers-and-speed.md#checking-right) | Everyone, in public CI |
-| **Independent** | rheon itself, reading the same conversation one token at a time | Every byte | Each way of scheduling work |
-| **Replay** | A recorded run of another engine | Every byte, on the GPU it was recorded on | Finding the first difference |
-
-The first uses small made-up models and scripts, and needs no private files. The second needs only rheon. The rest of this section is about recorded runs. They serve both: a recorded run of *rheon* is what a new schedule is compared with.
+What follows is open. The [maintainer's decisions](#for-the-maintainer-to-decide) come before the quality test and any claim about
+whole models; reference runs and marks don't wait for them.
 
 ## Reference runs
 
-A **case** is the input. A **capture** is what the engine that is compared with made of it. Both are files.
+Two comparisons need recorded runs of whole models: *independent* (a new schedule against a recorded run of rheon itself) and *replay*
+(against a run of another engine). A **case** is the input. A **capture** is what the engine that is compared with made of it. Both
+are files.
 
 ### What a case says
 
@@ -54,7 +51,9 @@ Tensors go in a safetensors file, with a JSON list beside it.
 
 ### Looking without changing
 
-The engine has an observer, a type parameter that does nothing by default. It is offered named buffers once they are bound, and copies what it wants. A copy is extra work and keeps a buffer alive longer, so it can't be shown to change nothing by argument. Instead:
+The engine's observer is [told when a step begins, is submitted and is published](../design/execution.md#the-plain-engine), not yet when
+it lands, nor what it read. Captures need more: it is offered named buffers once they are bound, and copies what it wants. A copy is
+extra work and keeps a buffer alive longer, so it can't be shown to change nothing by argument. Instead:
 
 - Only values that the run computes anyway are captured.
 - Copies are kept until the batch has succeeded. Committed state is read after it is published, or replayed.
@@ -63,7 +62,9 @@ The engine has an observer, a type parameter that does nothing by default. It is
 
 ### Who runs a case
 
-The outward API has no checkpoints, verified drafts or chunk sizes, so cases run on the step driver below it, which belongs to the engine of [step 2](02-plain-engine.md). Production builds have the driver and not conformance. On the CPU, with made-up weights, it exists first.
+The outward API has no checkpoints, verified drafts or chunk sizes, so cases run on the [step driver](../design/execution.md#sequence-state)
+or on the plain engine, which has all but recorded cuts ([plan 2](02-plain-engine.md#recorded-cuts)). Production builds don't have
+conformance. On the CPU, with made-up weights, it exists first.
 
 ### Cases, smallest first
 
@@ -76,6 +77,8 @@ The outward API has no checkpoints, verified drafts or chunk sizes, so cases run
 | A restore, a fork, and both continued | Checkpoints |
 | Several thousand tokens in the reference's own chunks | Growth, many blocks |
 | 100,000 tokens | Long context. Its prefix is read in the recorded chunks, until saved states can be loaded |
+
+Before them, on the real model: one layer of each kind with captured inputs.
 
 ## Workloads
 
@@ -101,6 +104,8 @@ A text that ends early is written again from a point where it doesn't, so that e
 
 ### Comparing A and B
 
+The harness compares parts of models so. For whole workloads the same rules are to be built:
+
 1. **Decide before running,** in writing: the one main number, the gain worth having, the loss allowed elsewhere, how many blocks, and when to stop.
 2. **Run A against A first.** That shows how much runs differ by themselves, and so how many blocks are needed.
 3. **Run blocks of AB and BA in random order.** Before each run, the same starting state is put back: expert cache, conversation, file cache, and time to cool down.
@@ -110,20 +115,24 @@ A text that ends early is written again from a point where it doesn't, so that e
 
 ### Hosts
 
-Every run records CPU, GPU clock and power, disk, memory pressure, swap and file cache of every host. It doesn't start while something else uses them, unless told to. Early on, it checks that the path it means to measure is the one that runs, and when the first token is out, that it is the recorded one (only between runs with the same arithmetic). If not, it stops. (A cold prompt of 100,000 tokens may take minutes, so the first check can't wait for a token.)
+Every run records CPU, GPU clock and power, disk, memory pressure, swap and file cache of every host (the harness records load, memory
+pressure, swap, power and heat of its own). It doesn't start while something else uses them, unless told to. Early on, it checks that the
+path it means to measure is the one that runs, and when the first token is out, that it is the recorded one (only between runs with the
+same arithmetic). If not, it stops. (A cold prompt of 100,000 tokens may take minutes, so the first check can't wait for a token.)
 
 ## Where the time goes
 
-`rheon-observe` records **marks**: what happened, when, on which thread or GPU queue, and for which step, layer and batch. They go into a ring per thread. When it is full, marks are dropped and counted.
+**Marks** say what happened, when, on which thread or GPU queue, and for which step, layer and batch. They go into a ring per thread. When it is full, marks are dropped and counted.
 
 - **Marks know what they waited for.** Each wait names the batch or signal that ended it, and each queue its order. Times alone can't show which of two things released a join.
-- **One clock.** Metal gives GPU times on the system's clock; that they match the host's is checked at the start of each run, and the error is printed.
+- **One clock.** Metal gives GPU times on the system's clock; that they match the host's is checked at the start of each run, and the error is printed. Each link estimates how far its hosts' clocks are apart, with the uncertainty.
+- **Across hosts,** an exchange is queued, sent, arrived, its loads done, its compute begun and ended, its reply sent and claimed.
 - **The critical path** is found from the end of a step backwards: what did this wait for? Intervals don't overlap, so they add up. At least 90% of the median step has to have a name. What has no edge is "unknown", and isn't spread over the rest.
 - **Two branches in parallel** are reported per layer, with which was last.
 - **Cost:** marks on against marks off is a comparison like any other. If they cost more than 1% of a token, fewer are sampled.
-- **Time per kernel** comes from a diagnostic mode: GPU counters where the GPU has them, or a command buffer per kernel. It changes totals, so it is never used for them.
+- **Time per kernel** comes from a diagnostic mode: GPU counters where the GPU has them, or a command buffer per kernel (Metal's timed queue can do that for a benchmark; no engine does). It changes totals, so it is never used for them.
 
-Marks for several hosts come with [step 3](../roadmap.md#order). The reference's own profile is taken with its own tools, as Phase 1 asks, and uses the same names.
+The reference's own profile is taken with its own tools, and uses the same names.
 
 Use these measurements to [predict changes in decode time](44-decode-cost.md) and check them on held-out runs.
 
@@ -142,23 +151,15 @@ For steps 13 and 14 of the roadmap, and for a new arithmetic before it becomes t
 - **Also reported:** answers that don't end, tool calls that can't be read, length.
 - **Sandbox:** generated code runs without network, as another user, with limits.
 
-## Crates
-
-| Crate | Holds |
-| ---- | ---- |
-| `rheon-conformance` | Cases, captures, comparing |
-| `rheon-observe` | Marks, critical paths, host samples |
-| `rheon-bench` | Workloads, comparisons, decision records |
-
-None of it is in a build that doesn't ask for it.
-
 ## Tests
+
+Cases and captures, marks, workloads and the quality test are each a piece that a build has only if it asks for it, as the harness is.
 
 - *Comparing:* a difference planted in each tensor at each layer is reported there and nowhere earlier; missing tensors, other shapes and types, NaN; another checkpoint, revision, limits or GPU; a cache in one piece against several.
 - *Cases:* a verifier that accepts too much, too little, or forgets the correction token is found out; expected results are never read by the engine.
 - *Looking:* with and without, on both backends.
 - *Paths:* invented marks with known paths, two branches, gaps, missing edges, dropped marks; a clock that is off.
-- *Comparisons:* invented runs with known gains, noise and drift: found, not found and "not known yet" as often as they should be.
+- *Comparisons* of whole workloads, as the harness's are: invented runs with known gains, noise and drift are found, not found and "not known yet" as often as they should be.
 - *Workloads:* wrong ids, an early end, arrivals on a fake clock, a busy host.
 - *Quality:* invented candidates with known losses, with and without tasks that depend on each other; code that escapes, loops or connects.
 
@@ -166,9 +167,9 @@ None of it is in a build that doesn't ask for it.
 
 | | What | Needs |
 | ---- | ---- | ---- |
-| 1 | Cases, captures, comparing and the driver, with made-up weights | CPU only |
+| 1 | Cases, captures and comparing, with made-up weights | CPU only |
 | 2 | Marks and critical paths, on invented marks | CPU only |
-| 3 | The observer in the engine | Step 2 of the roadmap |
+| 3 | The observer of named buffers in the engine | 1 |
 | 4 | Captures and the reference's profile | Free hosts |
 | 5 | Quality tasks and their baseline | Free hosts, and the decisions below |
 

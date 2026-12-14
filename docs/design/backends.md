@@ -64,6 +64,10 @@ every device's.
   decodes each paletted matrix it reads once, however many rows pick its expert, all in one launch, into scratch that the layer's
   experts bound; a route on the device of more than 64 picks takes one launch more, which lists the experts picked. A launch mixes
   widths, not plain with paletted matrices, so a layer whose experts mix them has its picks read by the host.
+- **Metal** reads [escaped matrices](experts.md#escaped-matrices) in place in dense forward products, decoding each weight in
+  registers, and decodes them first for the rest (transposed, biased, turns, embeddings). An expert's own launch of many rows
+  decodes first too, from `host.escaped_decoded_from` rows: 32 in Qwen4's preset, where it became faster on both Apple host
+  classes ([measured](../benchmarks/backends/escaped-products.md)). A layer that mixes plain and escaped experts lands.
 - **CUDA** decodes before every product.
 
 **Exact traits.** `ExactLinear`, `ExactMoe` and the like are claimed per backend and format only once tests show that a row's bytes
@@ -140,8 +144,9 @@ encoders don't, and stay on the queue's worker.
 
 - Each queue is a Metal command queue and a `rheon-queue` worker. A part is one command buffer; its completion handler ends its
   access and resolves it. A timed queue reports when the GPU ran each command buffer; `host.gpu_times` names a file that gets a
-  line for every command buffer of every queue (when it was committed, ran, what it waited for, its launches), with a header that
-  joins it to a store's recording; `with_launches_apart` commits each launch alone, for diagnostics.
+  line for every command buffer of every queue (when it was committed, ran, what it waited for, its launches, and its steps: the
+  launches that wait for earlier ones), with a header that joins it to a store's recording; `with_launches_apart` commits each
+  launch alone, for diagnostics.
 - Consecutive launches share one compute encoder over tracked resources. Where launches use parts of a memory, the encoder is concurrent,
   with a barrier only before a launch whose byte ranges conflict with one still running. Copies are blits.
 - Metal reports an error for a whole command buffer, and what it wrote stays written. A batch with a failed part fails, and later parts
@@ -159,8 +164,8 @@ encoders don't, and stay on the queue's worker.
 ### Kernels
 
 - **Compiled at run time,** when first used, and cached for the backend's lifetime: Metal 3.2, safe math mode, precise math functions.
-  Fast math gained nothing on dense expert products, plain or escaped, at 1 to 16 rows (0.998 to 1.003 times the time), nor relaxed or
-  fast math on quantized ones.
+  Fast math gained nothing on dense expert products, plain or escaped, at 1 to 16 rows (0.998 to 1.003 times the time,
+  [measured](../benchmarks/backends/shared-reads.md#before-building)), nor relaxed or fast math on quantized ones.
   Kernels need macOS 15 and SIMD groups of 32; kernels that read matrices by address need tier-2 argument buffers. Otherwise they are
   unsupported. A kernel's identity includes its template arguments and function constants.
 - **Contraction is written out.** rheon's kernels say where a product and a sum join (`fma`) and turn contraction off elsewhere
@@ -189,11 +194,12 @@ same arithmetic, which give each row the same bytes.
 | Quantized, forward, `Rounded` | `qmm_t_splitk` with MLX's parts for the call's size, summed by MLX's kernel; `qmm_t` for one part |
 | Quantized, forward, `Fused` | rheon's kernel: one order for any number of rows, which share each read of the weights |
 | Quantized, transposed | `qvm` for stored or fused weights, `qmm_n` for rounded ones |
-| Dense, forward, a matrix stored by outputs | From three rows, rheon's `gemv_rows`, a port of MLX's `gemv` with the one-row arithmetic its logical shape picks; rows share a read of the weights, in tiles of up to 8. One and two rows: `gemv` itself, a batch for each row, as fast there. One output keeps `gemv`'s arithmetic, not MLX's `dot` |
+| Dense, forward, a matrix stored by outputs | From three rows, rheon's `gemv_rows`, a port of MLX's `gemv` with the one-row arithmetic its logical shape picks; rows share a read of the weights, in tiles of up to 8. One and two rows: `gemv` itself, a batch for each row, as fast there. One output keeps `gemv`'s arithmetic, not MLX's `dot` ([measured](../benchmarks/backends/shared-reads.md)) |
 | Dense, transposed | MLX's `gemv_t`, chosen as for one row; several rows are the kernel's batch |
 | A matrix that is computed (attention) | MLX's selector for the measured GPU class: `gemv`, `steel_gemm_splitk` or `steel_gemm_fused` |
 | Per-head maps | One launch for all heads, each with its own matrix |
 | Quantized experts | One launch per matrix for all picks, which reads each record by address, so there is no stack to gather. Stored weights run MLX's `qmv_fast` or `qmv` per pick, never `qmv_quad`, which reads past a record; rounded ones its sorted gather's kernel as a stack of one |
+| Dense experts | Where each takes one or two rows, one launch for all that are alike in shape and storage, gate and up together, which finds each by address; from three rows, or on a GPU that reads nothing by address, a launch each, whose rows share reads ([measured](../benchmarks/backends/dense-experts-together.md)). On a route on the device, each pick is a `gemv` of one row. The same bytes each way |
 
 - `Fused` products of several rows took a prompt of 1,973 tokens on two Apple silicon hosts from 24.5 to 20.6 s; experts alone ran
   1.5 times as fast with 28 rows each ([measured](../benchmarks/backends/fused-products.md)).
@@ -201,6 +207,12 @@ same arithmetic, which give each row the same bytes.
   ([measured](../benchmarks/backends/model-layers.md#maps-of-heads-in-one-launch)).
 - In *Native*, the rows of a prompt chunk are ranked and attended together in latent attention: the same prompt went from 34.5 to
   24.5 s ([measured](../benchmarks/backends/prompt-rows-together.md)).
+- Attention that reads keys where they lie (`Attend`, `AttendPicked`, read `Wide`) sums leaves of 32 places, merged in pairs as a
+  tree that the row's reads alone shape, so a prompt, a decoded row and any cut of the keys' buffers give a row the same bytes.
+- An index's best places are found by counting where there are few and by a threshold past 768 (past 1,024 for a call of
+  up to 16 rows), the same picks: over a million
+  rows' blocks the whole scan took 0.48 ms of GPU time with a threshold and 1.11 by counting
+  ([measured](../benchmarks/qwen4/parts-on-metal.md#the-scan)).
 - With GLM-5's sizes and made-up weights, a layer takes 1.4 ms with delta attention and 1.9 to 2.2 ms with latent attention, before
   what follows. Nothing to compare with yet.
 - `ExactLinear<Dense>` and `ExactMoe` for `Dense` and `Affine` are claimed. `ExactLinear<Affine>` isn't: a rounded product's parts
@@ -243,7 +255,8 @@ same arithmetic, which give each row the same bytes.
   each event, ends the part's memory uses and resolves it. If waiting for the device fails, the device is marked broken, nothing more
   is put on it, and the part's memory is never freed or reused.
 - **Experts.** A device miss is served from a cache of records in host memory (`rheon_experts::Hosted`) behind the store's reader;
-  `ExpertStore` still hands out device leases.
+  `ExpertStore` still hands out device leases. Tests put it there; the builder has no reader that does.
+- **Copies to the device are synchronous:** an upload or a fill has run when the call returns, so a slot's load resolves after it.
 
 None of its device tests has run on a GPU yet ([status](../status.md)).
 

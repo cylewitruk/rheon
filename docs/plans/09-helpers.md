@@ -58,7 +58,7 @@ Built and measured by itself. The engine reads the first parts while the tool st
 
 | Problem | Rule |
 | ---- | ---- |
-| Cuts in other places | Change nothing, with [independence](00-numbers-and-speed.md#promises). Without it, nothing is read early |
+| Cuts in other places | Change nothing, with [independence](../design/numbers.md#promises). Without it, nothing is read early |
 | Words may change when more text comes | The caller adds only tokens that are final |
 | The last token needs scores | One token is always kept back until the end is known |
 | The tool may be cancelled | Early reading happens on a private fork. It becomes the branch when the output is complete and the branch hasn't changed since. Otherwise it is dropped, after its running work has ended |

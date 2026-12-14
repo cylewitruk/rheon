@@ -10,7 +10,7 @@ Early development: not ready to use. Apple silicon is the first target. Five mod
 | [Status](docs/status.md) | What runs, the latest numbers, what is in progress and what waits |
 | [Roadmap](docs/roadmap.md) | What comes next |
 | [Benchmarks](docs/benchmarks/README.md) | What was measured, by subject |
-| [Numbers and speed](docs/plans/00-numbers-and-speed.md) | What rheon promises, and how it is checked |
+| [Numbers](docs/design/numbers.md) | What rheon promises, and how it is checked |
 | [Design](docs/design/overview.md) | How it is built |
 | [Model families](docs/design/families.md) | What different models need, and what is there |
 

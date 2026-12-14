@@ -135,7 +135,7 @@ decision. Without that record, it stays.
 | What | Said to have lost | Reached from | Found |
 | ---- | ---- | ---- | ---- |
 | `Form::Mlx` and `Family::FpMlx`: MLX's product for block floats, with the three vendored headers only it reaches | Faster, but with other arithmetic, so never chosen | `bench`'s `engine` and `single`; Metal's `tests/fp.rs`; `kernels.rs`, the checksum lists and the vendor notes | Kept. Its [record](37-deepseek-v41.md) times it beside the packed form, faster, and rules it out for its arithmetic: a timing diagnostic, so it didn't lose |
-| `store.whole_records` | Measured slower | Both presets; `Disks::whole_records`. Tests of reads that both paths share stay | Kept. Its [record](32-aligned-reads.md#measured-whole-records) keeps it as a setting for comparisons, off, like `store.soonest` |
+| `store.whole_records` | Measured slower | Both presets; `Disks::whole_records`. Tests of reads that both paths share stay | Kept. Its [record](../benchmarks/experts/whole-records.md) keeps it as a setting for comparisons, off, like `store.soonest` |
 | `bench`'s programs `paletted`, `decoding` and `dispatch`, each on its own | Their plan used them; whether each is finished with is what verifying settles | `bench/` only | `paletted` kept: [plan 44](44-decode-cost.md) still asks for what its `timing` mode does. `decoding` and `dispatch` retired, and in history at `0d570a5`; what was recorded of them stays in [its record](../benchmarks/backends/palettes-decoded.md) |
 | The two-rank prototype of the expert-parallel pass, kept as a test | The real pass replaced it | `rheon-plan/tests/expert_parallel.rs`. First the real pass's tests cover what only it covers | Retired, once the real pass's tests asserted what only it did; one rule wasn't carried over, recorded below |
 
@@ -205,13 +205,13 @@ Status then gives each current number once, with a link to its record.
 
 ## 7. Plans closed
 
-A first reading; the pull request that closes or cuts down each plan settles it.
+Done: 16 plans are closed, and those built in part hold only what is open.
 
 | Group | Plans |
 | ---- | ---- |
-| Finished, and closed: what is open is in the [roadmap](../roadmap.md#remaining-work-by-area) | 17, 22, 23, 29, 30, 34, 36, 40 |
+| Finished, and closed: what is open is in the [roadmap](../roadmap.md#remaining-work-by-area) | 17, 22, 23, 29, 30, 34, 36, 38, 40 |
 | Overtaken, and closed: what was open in them is in the plan that goes on | 12 into 07; 14 into 35; 16 and 18 into 15; 19, 20 and 21 into 05 |
-| Built in part: cut down to what is open | 00, 01, 02, 03, 04, 05, 06, 15, 24, 25, 26, 28, 32, 38, 39 |
+| Built in part, and cut down to what is open | 00, 01, 02, 03, 04, 05, 06, 15, 24, 25, 26, 28, 32, 39 |
 | In progress | 07, 35, 37 |
 | Not started: kept as they are | 08, 09, 10, 11, 13, 27, 31, 33, 41 |
 
