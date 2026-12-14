@@ -1,5 +1,4 @@
-//! Replaying a recording of a store's calls on a real store, and checking what it read ([plan
-//! 32](../../../docs/plans/32-aligned-reads.md#the-replay)).
+//! Replaying a recording of a store's calls on a real store, and checking what it read.
 //!
 //! A recording comes from a store that recorded (`rheon_experts::Recording`, the ready-made engines' `store.record`). The replay asks
 //! another store the same, at the same times ([`replay`]); that store records too, in memory, so both are read by the same

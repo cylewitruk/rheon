@@ -1,4 +1,4 @@
-//! What a store was asked, and what came of it, kept for replay ([plan 32](../../docs/plans/32-aligned-reads.md#the-replay)).
+//! What a store was asked, and what came of it, kept for replay.
 //!
 //! A [`Recording`] notes, by one clock and in order: every call that pins (with its thread and request scope), the leases each
 //! returned (each bound to its load, and tagged so its release is noted), each load's issue, commitment and end, and marks. It

@@ -54,7 +54,7 @@ alignment are independent inputs here. [MFlashKV paper, §§5–7](https://arxiv
 The single-sequence scheduler keeps up to eight saved points by default at `8b0462a`. Restoring one shares its
 buffers. On the next append, if a later live handle still reaches into the space needed on Metal, `alloc_after`
 fails and [`Grown`](../../crates/rheon-states/src/grown.rs) moves the retained rows. Growing past the end of a slab
-also needs both allocations during the copy. [Plan 22](22-rows-in-place.md) describes the fast path when room is free.
+also needs both allocations during the copy. [Rows in place](../design/backends.md#what-every-backend-provides) describes the fast path when room is free.
 Pages avoid moving the whole prefix in both cases, even without explicit forks. Measure copy bytes, peak memory and
 the cost of indirection on an uninterrupted decode and on continuations from earlier points.
 

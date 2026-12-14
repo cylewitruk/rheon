@@ -1,4 +1,4 @@
-//! Contiguous copies of a checkpoint's experts ([plan 32](../../docs/plans/32-aligned-reads.md#contiguous-copies)): still
+//! Contiguous copies of a checkpoint's experts: still
 //! safetensors, each expert's record one range starting on an [`ALIGNMENT`] boundary, laid out as a slot, beside a [`Manifest`].
 //!
 //! [`write`] makes one beside the checkpoint, never in place, and publishes it whole or not at all; [`check`] checks one's
@@ -170,8 +170,7 @@ pub struct Writing {
     pub threads: usize,
     /// Experts left out of those `experts` names, or of all the source holds.
     pub exclude: Vec<ExpertKey>,
-    /// Whether the model's other weights and files go too, making the copy a model folder ([plan
-    /// 32](../../docs/plans/32-aligned-reads.md#migrating)).
+    /// Whether the model's other weights and files go too, making the copy a model folder.
     pub weights: bool,
     /// The encoding that [`write`] stores records in, by the name the format gives it ([`QuantFormat::encoding`]); none keeps every
     /// matrix as the source has it. [`write_with`] takes its own.

@@ -314,9 +314,9 @@ from what its right guesses save.
 
 Three parts are timed alone, at the open checkpoint's sizes, before step 8 wires Metal and step 9 reads tables: the mixer of
 hyper-connections and the index's scan on Metal, and table rows read from shards. The two Metal parts are built as the backend's own
-ops, which step 8 uses. Each part is a small kind of the [benchmark harness](17-benchmarks.md) in `bench/`, the three in one
+ops, which step 8 uses. Each part is a small kind of the [benchmark harness](../design/numbers.md#the-harness) in `bench/`, the three in one
 executable, each with a generator, a checker of its own (exact answers in `f64`, or the rows' bytes from their formula) and rheon's
-engine; cases name sizes, not a model. Plan 17's rules hold: a result counts only once checked, runs are paired, and the device's
+engine; cases name sizes, not a model. Its rules hold: a result counts only once checked, runs are paired, and the device's
 times per phase come from a diagnostic run of their own (a command buffer's times cover all of it). The report says what else was
 running.
 
@@ -499,10 +499,10 @@ row's places alone; the CPU keeps `f64`. The authors' code sums in `f32` too, an
   largest, and scores 0 and −17 with values `f32`'s largest; byte for byte against
   itself in pieces, in other calls, and with keys in other buffers.
 
-**Rows in place.** After attention reads `Rows` as they are, `Rows` move onto `Grown` (plan 22's step 5): keys, values and the
+**Rows in place.** After attention reads `Rows` as they are, `Rows` move onto `Grown`: keys, values and the
 index's pooled keys grow in place, so a sequence's keys are one view and the scan has one segment however the context came.
 `State::kept` takes the backend, as `stage` does; `States` passes its own. Moves are recorded by the step that writes the state, as
-plan 22 says, before it is published. Tests run on both layouts: plan 22's, and a fork after a check kept in part across a pooled block's
+[rows in place](../design/backends.md#what-every-backend-provides) are, before it is published. Tests run on both layouts: those of rows in place, and a fork after a check kept in part across a pooled block's
 end, where plain rows keep the accepted rows, `Paired` the decided pairs, pooled rows the complete blocks, and windows their last
 `window − 1`.
 
@@ -594,7 +594,7 @@ read from disk gives the bytes of tables in memory, on the CPU and on Metal, who
 kept in part and a fork go on as never checked, and steps encoded at once on two threads read their own rows. Tables on disk are
 the decoder's feature `tables-on-disk`, on Unix. `Safetensors` keeps tensors of other types as raw bytes (`raw`, also on
 `TensorSource`), and Qwen4's loader checks the hash's buffers against its derivation where a checkpoint keeps them. The waits are
-measured at step 10. [Plan 36](36-table-rows.md) has since put the rows behind core's `TableRows`: `rheon-experts-ssd`'s `DiskRows`
+measured at step 10. The rows have since gone behind core's [`TableRows`](../design/execution.md#step-ir): `rheon-experts-ssd`'s `DiskRows`
 reads them, `Tables::FromHost` holds them, and Qwen4's loader is handed their opener in place of `Config::tables`.
 
 ### The checkpoint on one host, then two (step 10)
@@ -612,7 +612,7 @@ sizes alone.
   `[256, 2048, 512]`, the guessing layer's too: not three named matrices per expert. One resolver says, for expert `e`, where its gate,
   up and down are (expert `e`'s slice, then the gate's or the up's half of it), for the catalog's descriptors, disk ranges and
   quantizing alike. `OnDemand`, the decoder's catalog, plan 3's pass and the serving loop are used as they are after that.
-- **One host, experts read from disk.** The `bf16` experts stream as GLM-5's do: the on-demand store (`rheon-experts`, plan 20) keeps as
+- **One host, experts read from disk.** The `bf16` experts stream as GLM-5's do: the on-demand store (`rheon-experts`) keeps as
   many as its budget holds, reads the rest from the checkpoint's own files when a route picks them (`rheon-experts-ssd`), and keeps the
   recently used. A token picks 8 of 256 experts in each of 40 layers, so a token that finds none in memory reads about 2.01 GB; the hit
   rate decides the speed, and is measured with the disk bytes. Experts and table rows share the disk.

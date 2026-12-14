@@ -87,7 +87,8 @@ writeback buffers. Keep per-read admission in plan 41 and helper admission in [p
 Size the remainder in whole local slots. A rank with no local records needs none. Report any shortfall
 against the minimum above, even if a single required slot exceeds the remainder.
 
-Revisit the pressure seen in plan 40's Metal comparison. Sweep budgets and context lengths on each rank,
+Revisit the pressure seen when
+[`rheon` was measured against the examples](../benchmarks/text/rheon-against-the-examples.md). Sweep budgets and context lengths on each rank,
 varying one budget at a time and then both together. Compare cold prompts, growth across a cache allocation
 and sustained decode. Record compression, swap and pressure where available alongside GPU start delays,
 read waits, misses, bytes and token latency over the same intervals. A smaller pool can remove compression
@@ -136,11 +137,11 @@ The step driver (stage, encode, waves, submit, publish) is below the engine, so 
 
 Text in and out is the caller's. An example reads ids from a file and prints ids.
 
-## As built first ([plan 23](23-from-the-trial.md), step 1)
+## As built first
 
 The first engine does what the trial's step loop does, in rheon's crates, for any architecture. One host, one branch; experts loaded
 when asked for, through a store that the caller makes; fixed chunks; greedy picks; given drafts. The builder above, forks, the model's
-own guesses (plan 23, step 4) and the device's decision come after. At first, a constructor takes the parts: the backend, the model,
+own guesses and the device's decision come after. At first, a constructor takes the parts: the backend, the model,
 its config, a first sequence state, the queue, the passes and the settings.
 
 ### What the engine asks of a model
@@ -162,7 +163,7 @@ the step is submitted.
 
 | Call | What it does |
 | ---- | ---- |
-| `read(tokens)` | Brings the conversation to `tokens` (the whole conversation, as an agent sends it): goes back to the longest saved point that matches ([plan 4](04-turns-and-prefixes.md#as-built-first-plan-23-step-1)), and reads the rest as `Prefill` chunks, also one token alone; only the last chunk is scored. A pick that ended a prompt and wasn't returned is dropped if the tokens go on otherwise (`read(P)` again reads nothing; `read(P + output)` reads only the output). A pick that was returned is read once, with the new ones (`read(P + x + output)` reads `x`, then the output) |
+| `read(tokens)` | Brings the conversation to `tokens` (the whole conversation, as an agent sends it): goes back to the longest saved point that matches ([plan 4](04-turns-and-prefixes.md#as-built-first)), and reads the rest as `Prefill` chunks, also one token alone; only the last chunk is scored. A pick that ended a prompt and wasn't returned is dropped if the tokens go on otherwise (`read(P)` again reads nothing; `read(P + output)` reads only the output). A pick that was returned is read once, with the new ones (`read(P + x + output)` reads `x`, then the output) |
 | `decode()` | One token, as `EngineApi` says. After a prompt it returns the pick that ended it, which is held, not read; also an end token, once, which then stays unread. After that, a `Decode` step reads the held token and returns the next pick, which it holds |
 | `decode_many(limit)` | A round ([plan 7](07-guessing-ahead.md)): with held `t` and a guess `a`, a `Verify { draft: 1 }` step reads `t a` (`stage_checked`); if the model picks `a`, it returns `a b` and holds `b` unread, else it returns its own pick and holds it. Never more than `limit`, nor past an end token |
 | `check(draft)` | The same with a given draft of `k` tokens (`Verify { draft: k }`, `k + 1` rows): returns the part the model agrees with and the model's pick after it, by the same rule |

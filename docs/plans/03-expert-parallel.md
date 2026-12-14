@@ -99,10 +99,10 @@ GLM-5.3-Flash on an Apple M4 Max (64 GB) and an Apple M4 Pro (48 GB), after the 
 - **One interface for all three.** An exchange carries its channel, ticket, the checked range of its payload and an owned lease of its slot, kept until the network card and the GPU are done. Registered slots then replace staging buffers without changing the rest.
 - **What it doesn't change.** The host still splits the picks and asks for missing experts. That moves to the GPU only where the experts are in memory.
 
-## As built first, in one process ([plan 23](23-from-the-trial.md), step 2)
+## As built first, in one process
 
 The split, its messages and a serving rank, with ranks in one process on the CPU and replies copied. The trial's two-host code is the
-reference for each part; registered memory and zero copies come with the Thunderbolt link (plan 23, step 3).
+reference for each part; registered memory and zero copies come with the Thunderbolt link.
 
 | Crate | Holds |
 | ---- | ---- |
@@ -143,7 +143,7 @@ single rank's tokens. Reversing the order of one part's picks, or sending picks 
 **Left for step 3:** registered memory and zero copies; one read-back of the experts' input per layer, or each peer's rows packed
 straight into its send buffer (to measure); the placement read from a file; requests that don't fit one message.
 
-## On two hosts ([plan 23](23-from-the-trial.md), step 3)
+## On two hosts
 
 The split of step 2 on the Thunderbolt link, in two parts: first with a copy where one costs microseconds, then without copies. The
 trial's runs with guessing put both within noise of each other (127.3 and 127.6 ms a token copied, 128.1 and 126.0 without copies),
@@ -195,8 +195,8 @@ step go on, 0.9 us; the serving rank's taking a request up to its work committed
 that waits for the reply. The marks now keep decoded rows (two at most) apart from longer ones, and serving takes them only when
 asked.
 
-What removing copies can save is a few tens of microseconds an exchange; loading experts is most of every token. So plan 23's step 4
-(the model's own guesses and guessed experts) comes before part two, which is measured again afterwards: step 4 changes what is sent
+What removing copies can save is a few tens of microseconds an exchange; loading experts is most of every token. So the
+model's own guesses and guessed experts come before part two, which is measured again afterwards: they change what is sent
 (checks of two rows, hints of experts to come). The trial's control has no copies; part two
 measures whether they are the difference, with the exchanges on each channel and the time from a reply to the work after it.
 
@@ -287,7 +287,7 @@ delay and time per kept token. Keep the dependency decision separate from buffer
 
 ### Reply slot size
 
-**Measured, parked.** [Plan 23, step 0](23-from-the-trial.md#order) compared 9 and 31 reply frames in the
+**Measured, parked.** [The trial's baseline](../benchmarks/glm5/from-the-trial.md#the-baseline) compared 9 and 31 reply frames in the
 trial. More replies landed without a copy at similar token time. [Rheon's comparison](#measured-the-split-without-copies-on-two-hosts)
 changed copying and was within run variation. The GLM-5 and Qwen4 presets at `8b0462a` still use 5 request
 and 9 reply frames. Revisit only if faster storage or a different workload exposes copy time. Count requests

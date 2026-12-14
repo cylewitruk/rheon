@@ -5,4 +5,4 @@
 
 | Record | What was measured |
 | ---- | ---- |
-| [Agent harnesses on real checkpoints](../../plans/30-server.md#where-it-stands) | Codex CLI over Responses, and Pi and mini-swe-agent over Chat Completions, each completing a task with tool calls on Qwen4 and GLM-5.3-Flash, on one host and two: requests answered, prompts reused across turns, and what a lost serving rank does (step 5) |
+| [Agent harnesses on real checkpoints](agent-harnesses.md) | Codex CLI over Responses, and Pi and mini-swe-agent over Chat Completions, each completing a task with tool calls on Qwen4 and GLM-5.3-Flash, on one host and two: requests answered, prompts reused across turns, and what a lost serving rank does |

@@ -85,7 +85,7 @@ A follow-up of a few hundred tokens may use many experts of each layer once. It 
 - It is apart from priority (needed now, or only a guess), and goes along to other hosts.
 - **Off by default**, until measurements of the follow-up *and* of the misses right after it say otherwise.
 
-## As built first ([plan 23](23-from-the-trial.md), step 1)
+## As built first
 
 One branch, in the engine itself; named branches and forks come after. The engine keeps its conversation's tokens and a short list of
 saved points: its current state, the end of each prompt with its pick, and starts that the caller marks; each holds the
@@ -119,3 +119,10 @@ Branches take turns. Running helpers at the same time is step 9, and saving to d
 ## Measured
 
 Follow-up time by length. What forks and going back cost. On recorded sessions, if their owner allows: how much is reused, and what more points would have saved.
+
+One more point is built and unmeasured: where the generation prefix starts (`mark_prefix` of `rheon-chat`'s runner, off), for a
+history that comes back with its last reply changed. On against off: prompt time, bytes kept, points evicted (the ready-made engines
+keep eight) and ids reused. It helps only where the difference starts after that point.
+Its test, through each family's template on a made-up model: a tool follow-up, a new user turn, and several tool turns then a user's,
+with reasoning kept, dropped or its whitespace changed and tool results reordered, marks on and off; replies equal a fresh run's, and
+the reused counts are reported.

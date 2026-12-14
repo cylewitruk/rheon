@@ -2,7 +2,7 @@
 //!
 //! `reads --model DIR --recording FILE [--settings HOST.toml] [--set path=value]... [--check true] [--save FILE]`
 //!
-//! or asks it for random experts instead ([plan 32](../../../docs/plans/32-aligned-reads.md#whole-records)):
+//! or asks it for random experts instead:
 //!
 //! `reads --model DIR --random SEED [--warm REQUESTS] [--timed REQUESTS] [--settings HOST.toml] [--set path=value]...`
 //!

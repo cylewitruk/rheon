@@ -24,13 +24,13 @@ this is the clock that reacts, which [plan 6](06-loading-experts.md#replay) asks
 
 ## First use
 
-Repeat [plan 34's comparison](34-paletted-scales.md#measured-two-hosts-decode) on fixed routes. Keep plain and
+Repeat [the comparison of paletted copies](../benchmarks/experts/paletted-two-hosts.md) on fixed routes. Keep plain and
 paletted at equal slots, then allow the smaller records more slots at equal bytes. For the equal-slot pair,
 time resident products on identical picks and replay identical misses without compute. In the model swap one
 measured service curve at a time, then both. Check against the live pair and report the interaction and unexplained
 time. Isolated GPU and disk savings can overlap.
 
-Alternate arms from matched starting states. Where the layouts cannot coexist, bracket runs as in plan 34
+Alternate arms from matched starting states. Where the layouts cannot coexist, bracket runs as it did
 and report drift separately. Include sustained runs, logging clocks, thermal throttling and energy
 over the same window on every participating host where available. Report joules per kept token, measurement scope,
 workload, hardware class, settings and revisions. Use the validated range to inform [placement](11-more-hosts.md#1-better-shares).

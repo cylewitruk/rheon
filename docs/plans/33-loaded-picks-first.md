@@ -15,7 +15,7 @@ decode faster with it.
 The split can win at most the loaded group's GPU time, and only for requests that have both kinds of pick.
 
 **Measured, then modelled.** On the two-host engine with the reference workload (a 283-token prompt, 128 greedy tokens, drafts and guesses on;
-main at `d3c7044`, with [plan 34](34-paletted-scales.md)'s command-buffer times), two diagnostic runs joined each decoded layer's GPU
+main at `d3c7044`, with every command buffer's times, `host.gpu_times`), two diagnostic runs joined each decoded layer's GPU
 work on the routing rank with its store calls and the serving rank's request for it:
 
 - 57% of the routing rank's decoded requests and 41% of the serving rank's had both kinds of pick: about 14 and 10 a token, with a
@@ -27,7 +27,7 @@ work on the routing rank with its store calls and the serving rank's request for
   split would save about 4.0 ms a token, about 4% of 95.5. Half the spread of nine unchanged runs is 1.2 ms. The model assumes the
   split's launches and copy cost nothing, and is an estimate for step 4 to test, not a bound.
 
-[Paletted scales and biases](34-paletted-scales.md) attack the same waits with more slots, and a prototype's estimate puts their saving a little
+[Paletted scales and biases](../design/experts.md#palettes) attack the same waits with more slots, and a prototype's estimate puts their saving a little
 higher.
 Running them first is a choice of experiment order; this plan's estimate is made again on top of their outcome before step 1.
 
@@ -74,9 +74,9 @@ the serving loop. It covers decode and prompts alike.
 
 | | What | Shows |
 | ---- | ---- | ---- |
-| 1 | The split test, extending `picks_are_independent` and its CPU counterpart | Splits of whole experts, then put back with `copy_rows`, give each pick's raw bytes of one call, before the combine. Cases: interleaved unlike layouts, where taking out the middle expert joins two runs of alike matrices, or switches the inputs between taken and direct rows; 3, 4 and 5 picks per expert, across the fused kernel's lanes; repeated source rows; dense, stored, rounded and fused weights where each is supported, and [paletted](34-paletted-scales.md) ones if they have landed, in `f32` and `bf16`. CPU and Metal; CUDA stays unqualified until it runs on a device. If `Fused` fails on Metal, the plan stops here |
+| 1 | The split test, extending `picks_are_independent` and its CPU counterpart | Splits of whole experts, then put back with `copy_rows`, give each pick's raw bytes of one call, before the combine. Cases: interleaved unlike layouts, where taking out the middle expert joins two runs of alike matrices, or switches the inputs between taken and direct rows; 3, 4 and 5 picks per expert, across the fused kernel's lanes; repeated source rows; dense, stored, rounded and fused weights where each is supported, and [paletted](../design/experts.md#palettes) ones if they have landed, in `f32` and `bf16`. CPU and Metal; CUDA stays unqualified until it runs on a device. If `Fused` fails on Metal, the plan stops here |
 | 2 | `LoadedFirst`, the setting, and the failure tests | Unit tests: a waiting lease that has already failed, and one that fails later; a failure in the ready group's work; the call's output untouched after a failed load; one failed reply on a serving rank; slots reused afterwards. The compile-fail test. Then a made-up GLM-5 on 2 and 3 emulated ranks with uneven budgets, reading through the store's worker threads: chosen experts loaded beforehand, the misses held until the classification is seen, the groups asserted on each rank, and logits bitwise equal with the setting on and off |
-| 3 | What the marks count | Requests that split, and picks in each group, from the classification. For diagnostic runs, [plan 34](34-paletted-scales.md)'s command-buffer times: each batch's wait indices and GPU intervals against the last load's end, on the same host clock |
+| 3 | What the marks count | Requests that split, and picks in each group, from the classification. For diagnostic runs, every command buffer's times (`host.gpu_times`): each batch's wait indices and GPU intervals against the last load's end, on the same host clock |
 | 4 | Measured on two hosts | See below |
 
 ## Measuring

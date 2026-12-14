@@ -1,4 +1,4 @@
-//! The migration of a model's folder to a contiguous copy ([plan 32](../../../docs/plans/32-aligned-reads.md#migrating)), with any
+//! The migration of a model's folder to a contiguous copy, with any
 //! backend: its settings, and the copy's verify. On Unix, as the copies are.
 
 use std::{
@@ -12,7 +12,7 @@ use rheon_experts_ssd::contiguous::{self, Manifest, Progress, Writing};
 use rheon_settings::{Section, Settings};
 use serde::{Deserialize, Serialize};
 
-/// A migration of the model's folder ([plan 32](../../../docs/plans/32-aligned-reads.md#migrating)).
+/// A migration of the model's folder.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct MigrateSettings {
@@ -31,8 +31,8 @@ pub struct MigrateSettings {
     /// GiB of records a shard holds, unless one record is larger.
     pub shard_gib: u64,
     /// The encoding the copy's records are stored in, by the name the experts' format gives it, such as `paletted` for affine
-    /// matrices whose scales and biases are a palette ([plan 34](../../../docs/plans/34-paletted-scales.md#copies)); none keeps
-    /// every matrix as the folder has it.
+    /// matrices whose scales and biases are a palette ([design](../../../docs/design/experts.md#palettes)); none keeps every
+    /// matrix as the folder has it.
     pub encoding: Option<String>,
 }
 

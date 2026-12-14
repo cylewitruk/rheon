@@ -646,7 +646,7 @@ format and serving (8b); its measurements (8c).
 
 **8a, the model through the builder.**
 
-- **A family** on plan 40's builder (`rheon::ready::deepseek4`, behind a `deepseek4` feature that turns on `quant-fp` and `embed` in
+- **A family** on the [builder](../design/composition.md#builder) (`rheon::ready::deepseek4`, behind a `deepseek4` feature that turns on `quant-fp` and `embed` in
   the CPU and Metal backends), not a `ready::deepseek_v41` module: a `Family` of routed kind tagged `deepseek_v41` and
   `deepseek_v41_text`. `prepare` reads the settings (layers and experts counted from them), `BlockFloat` from `quantization_config`
   and the token map from the folder's `tokenizer.json`, on bare ids too; the catalog and experts' names are the text layers'

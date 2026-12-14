@@ -73,9 +73,17 @@ writes, reads the step, reads what is kept). Dependencies follow from def-use.
   shared output is added once, after the ordered, rounded routed sum; or, where the model says so (`Moe`'s `shared`,
   DeepSeek-V4.1's), a last term of the experts' `f32` sum, before it rounds. Expert parallelism rewrites only `Moe`.
   `MoeShared` is the fused form; the fusion pass that would produce it isn't built.
+- **States.** One stage writes a state in a step, and any number read it: what the step writes (`ReadsStep`, only after the
+  writer) or only what was kept (`ReadsKept`). A plan writes all of a sequence's states or none, and then advances nothing.
+  So a rewrite gives each effect to one stage. The whole plan is checked before anything is encoded, and a lowerer gets
+  a state only as its stage declared it.
 - **Token parts.** `TokenIds` gives the ids by which a part reads its tables, the host gathers those rows, and
   `TokenRows` adds them to the streams; `TokenStreams` is the same with tables on the device. `Router { tokens }`
   routes on tokens as well.
+- **Rows from the host** come through core's `TableRows`: a gather owns its request, and writes one raw row for each id, in order.
+  `rheon-experts-ssd`'s `DiskRows` reads them from disk. The decoder's `NGrams<R>` and a model take any, and neither knows a
+  platform: a loader is handed an opener, called once for each layer of n-grams with its tables' names, and the plan takes rows
+  from the host only if one is given. `Infallible`, the default, is no such table.
 - **Lowering.** `lower::check` validates the plan and confirms a lowerer owns every stage; `lower::encode` hands each
   stage to the first owner in a tuple of `Lower`s, the architecture first, then each pass's lowerer.
 - **Values go after their last reader.** `Bindings` drops a value once the stage after its last reader is lowered,
@@ -123,10 +131,23 @@ A router's route is produced on the device during the step. `Drive::cuts` says w
 - **`Cut::Submit`**: the next segment follows at once in queue order and runs even if this one fails, so it may write
   only the step's own buffers. At most three such segments run ahead of the host by default (`Step::run_ahead`).
 - **Routes that stay on the device.** `Bound::DeviceRoute` and `MoeRouted` run a layer's experts from a route the host
-  never reads, when every pick's expert is listed (loaded); then the router needs no landing. `MoeEarly` starts the
-  listed experts before the route reaches the host and finishes the rest after it, with the same bytes.
+  never reads; then the router needs no landing. A layer does so when all of its experts are loaded and stay (`Lists`), as
+  it is decided before the picks are known, and the backend's kernels compute their arithmetic (`MoeRouted::takes`). A list holds the experts' leases and a table of their addresses; a pick that
+  isn't on it reads nothing and fails the batch.
+- **Starting early.** `MoeEarly` starts the listed experts before the route reaches the host and finishes the rest after it,
+  with the same bytes. Its list is what the store's rule means to keep (`ExpertStore::kept`), pinned for the layer's
+  work alone and only as far as that leaves room for the experts it may ask for. The host still asks for every pick, so a rule counts
+  each once. With nothing listed, nothing is submitted. Tests run it; no ready-made engine does
+  ([open](../plans/05-routed-layer.md#what-is-left)).
 
 Plan, lowerers and bindings are the same across segments, and publication waits for every segment.
+
+**The model's own guess** of the token after a step's last is made in the step. `Drive::draft` says how: in a prompt chunk the
+tokens after its rows are known before (`Draft::Known`), and nothing is guessed. Otherwise (`Draft::Decided`) the step is cut
+after the head: the engine reads the picks, keeps the rows that the model agrees with, binds the tokens after them, and the step
+goes on to the layer that guesses. A right guess gives two picks, the first returned and the second held for the next call. A
+saved point remembers its guess, and whether the model's state pairs the held pick with what it read: such a point is gone on from
+only by tokens that go on with that pick.
 
 **Planned pass landings (plan 41).** Extend `Pass` with optional preparation of cuts on the final rewritten plan
 and a typed landing handler. The defaults contribute no cuts and do no work. After staging, preparation declares
@@ -198,10 +219,11 @@ retirement rules.
 - **Dependencies come from the architecture.** Each architecture declares what its router depends on (GLM-5's picks
   depend on the layer's own attention output, so nothing routes early) and its reduction order. Lookahead from an
   earlier hidden state is a guess and drives prefetch only. Going on into the next layer before its route is known is
-  put off: it needs its own numbers.
+  [put off](../plans/05-routed-layer.md#going-on-before-its-known): it needs its own numbers.
 - **Keep the device busy.** An Apple silicon GPU lowers its clock on short kernels and gaps of about 2 ms. The host
   encodes ahead wherever the plan's dependencies and the one-outstanding-step rule allow, and the Metal backend can keep
-  the GPU awake (`keep_awake`): GLM-5.3-Flash on two hosts, 181.5 to 155 ms a token.
+  the GPU awake (`keep_awake`): GLM-5.3-Flash on two hosts, 181.5 to 155 ms a token
+  ([measured](../benchmarks/backends/gpu-kept-awake.md)).
 - **The expert call is the main cost.** Each expert-running rank's call (lookup, host–device handoff, kernels) costs
   far more than its weight traffic. On Apple silicon, one launch for all of a layer's experts brought a layer's experts
   from 1.33 to 1.06 times MLX's time, and experts found on the GPU brought 8 resident layers from 1.41 to 1.02 times.

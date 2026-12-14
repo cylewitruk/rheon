@@ -8,10 +8,9 @@ distillation, preference pairs, policy objectives, a router's balance, a draft h
 forwards only) are each a slot that this plan fills with more than one choice, so its shapes are tried. What it leaves out is kept
 possible, and tried by [shape tests](#what-stays-open).
 
-It builds [plan 14](14-training.md)'s parts 1 to 4, part 5's first layer taught alone, and part 6's Metal, whole-model and `Dense`
-base-weight training, to the constraints of [training](../design/training.md). Steps 1 to 10 and 13 to 19 need nothing that isn't
-built; step 11's order of work by layer needs [plan 8](08-prompt-windows.md)'s windows. Whether training is *good*, in step 12, waits
-on the [quality test](01-baseline.md#quality-test), as plan 14 does.
+It is step 14 of the [roadmap](../roadmap.md), to the constraints of [training](../design/training.md). Steps 1 to 10 and 13 to 19 need
+nothing that isn't built; step 11's order of work by layer needs [plan 8](08-prompt-windows.md)'s windows. Whether training is *good*,
+in step 12, waits on the [quality test](01-baseline.md#quality-test).
 
 ## What is right
 
@@ -23,7 +22,7 @@ on the [quality test](01-baseline.md#quality-test), as plan 14 does.
 | **Forward unchanged** | An engine that trains, with no trainable terms or with each at its identity (LoRA's `B` zero), gives the plain engine's bytes; for a term that reads the base output, and for a zero bias given to a product that had none, where a test shows it, per layout and profile ([trainable terms](#trainable-terms), [biases](#trainable-base-weights)) |
 
 Gradients don't pass through choices: which experts a router picks, which blocks an index picks, token ids. Rounding is passed through
-as if it weren't there ([plan 14](14-training.md#4-more-kinds-of-layer)). A route's *weights* do have gradients, which flow through how
+as if it weren't there. A route's *weights* do have gradients, which flow through how
 the model routes back to the router's input, also when the router isn't trained. *Native* and *Replay* are qualified apart, per
 backend; a forward `Exact` claim says nothing of a backward's sums, which claim their own.
 
@@ -178,7 +177,7 @@ buffers.
 
 - **Layer boundaries are streams.** A training forward is planned with each layer's exit and the next one's entry as two stages
   (`ResidualExit`, `ResidualEnter`), not the fused `ResidualStep`, which gives the same bits. So a layer begins and ends with streams,
-  as [plan 14](14-training.md#2-one-layer-alone) asks.
+  and a model far larger than memory can be handled one layer at a time.
 - **Replaying a layer.** A recomputed layer, and a layer run alone, runs through `Replays` (`rheon_core::capability`, a bound of
   `Recomputed` and `Spilled`, so a state without it doesn't compile with them; `States` implements it for composed models, GLM-5's
   state for itself). It holds what the forward left, without a step that could publish. The forward captures each cache's rows of the
@@ -267,8 +266,8 @@ A slot of the trainer, `Order`:
 - **Through a frozen product, `dX = dY · W`** with the forward's effective weights: as stored, or, for `Rounded`, each weight rounded
   to the forward's activation type, while `dY` and `dX` are `f32`. Today's `matmul_transposed` has one type for both, so it can't say
   that. `LinearBack<Q>` takes the two apart (the forward's type and arithmetic, and `f32` rows) and reuses `matmul_transposed`'s
-  kernels where they mean the same. A paletted matrix goes through the product contract's one read decision ([plan
-  34](34-paletted-scales.md#palettes-in-every-product)), which gains `LinearBack` as an operation: read in place, or decoded to its
+  kernels where they mean the same. A paletted matrix goes through the product contract's one read decision ([how
+  a matrix is stored](../design/backends.md#what-every-backend-provides)), which gains `LinearBack` as an operation: read in place, or decoded to its
   plain layout first, as every product is. Metal ties a product's activation type to its scales', so Metal and CUDA need kernels for
   `LinearBack` on their plain affine layouts. It is qualified per backend, layout, arithmetic and type, for leased expert records too.
   A frozen product computes no weight gradient.
@@ -442,7 +441,7 @@ record is leased anyway, so no update reads every expert for it. A `Perturbed` f
 makes a private one for its sign and probe. Biases (BitFit) aren't a term: they are base tensors that train ([trainable base
 weights](#trainable-base-weights)). Terms are another model version ([model identity](../design/training.md#model-identity)).
 
-QLoRA is a quantized base with `LowRank` terms, LoRA a `Dense` one. Plan 14's first part, running with an adapter made elsewhere, is
+QLoRA is a quantized base with `LowRank` terms, LoRA a `Dense` one. Running with an adapter made elsewhere is
 this section with frozen terms.
 
 ## Trainable rows
@@ -623,8 +622,8 @@ this section with frozen terms.
 `rheon-train`'s `Trainer` has the plain engine's slots (backend, model, passes, queue, observer) and its own: parameter stores,
 `Order`, `Saving`, objectives, `Optimizer`. `update` takes sequences and their targets, and runs one `Update`: `Backward` runs their
 forwards, the objectives' seeds and their backwards, then steps, and needs `Trains<B>`; `Perturbed` runs forwards only. One fixed
-version of the model and its parameters holds from an update's first forward to its step. The caller supplies data; plan 14's [rules
-for data](14-training.md#data) hold.
+version of the model and its parameters holds from an update's first forward to its step. The caller supplies data, by the
+[rules for data](#data).
 
 **The reference** an objective compares against is a version pinned for the run: by default the one it started from. Its identity is
 saved with the run, so going on keeps it. Its forwards run on sequence states of their own, and their statistics take no gradient.
@@ -636,13 +635,28 @@ version, the statistic, the mask where they are summed over it, and the arithmet
 forward branches from the training forward's ([shared lower layers](#order-of-work)), and shares an expert's read only where both read
 the same view: a directly trained expert and its pinned predecessor are two reads.
 
-**One layer taught alone** (plan 14's part 5, way A): a range of layers runs forward, fresh, from given streams, a given starting state
+**One layer taught alone:** a range of layers runs forward, fresh, from given streams, a given starting state
 and any state it reads of layers outside the range, on private state that `Replays` provides, and is captured; its backward reads that
-capture, against target rows given with the data (a teacher's, written by the spill writer under plan 14's rules for data, and read
+capture, against target rows given with the data (a teacher's, written by the spill writer under the rules for data, and read
 back as every target of `RowStats`, scores too, is: ahead of need, with a bound, from a place given as data, and kept until its last
-reader, or read again for backward, which the measurements count), with `Distill` on `RowStats`. Plan 14's part 2 asks for a layer's
-next state too: a layer run alone may keep its private scratch as a next state, a handle that its next chunk continues from, and is
-never published. A student with fewer layers, and inputs from the student's own earlier layers (way B), stay a plan of their own.
+reader, or read again for backward, which the measurements count), with `Distill` on `RowStats`. A layer has a
+next state too: one run alone may keep its private scratch as a next state, a handle that its next chunk continues from, and is
+never published.
+
+**A student taught layer by layer** (40) is the same kind of model, with fewer experts, say, or fewer layers by a list that says which of
+the teacher's each stands for. It stays a plan of its own. A layer's inputs are the teacher's (A), so that later layers meet inputs they
+weren't taught with, or the student's own, from its layers that are done (B), so that each waits for the one before; both are tried on a
+few layers, with the teacher's rows at the same place as targets. A layer is kept if it does better than untaught on text it wasn't
+taught with; then the whole student is compared with the untaught whole, and only the quality test says whether it is good. Streams are
+32 KB a token and layer, so 33 GB for a million tokens' inputs of *one* layer and as much for its targets: text is taken in portions,
+made again when needed. Tested on a small made-up model, both ways, with a list of layers that doesn't fit refused.
+
+### Data
+
+- Text is split by repository *before* anything is captured: teaching, choosing and the quality test never share one.
+- Each record names the teacher, the tokenizer, the cuts and the sources.
+- Captured rows stay on the user's machines, in one folder that can be deleted.
+- The maintainer checks the licenses of the text and the teacher.
 
 ## What stays open
 
@@ -695,7 +709,7 @@ And routers that differ (Qwen3.5's softmax, parted; Qwen4's, packed on the devic
 | 16 | Training the layer that guesses: its head in a training prompt chunk, its root, `DraftJoin`'s backward, the draft layer's states | Against numerical gradients and the authors' framework, for `StreamJoin` and GLM-5's join, with rows `t`, `t + 1`, `t + 2` across a chunk boundary and a trainable embedding; trunk-only training still leaves the draft out |
 | 17 | Updates: `ClipGlobal`, `Adam8`, `Adam`'s catch-up, `Perturbed` | `ClipGlobal`'s factor the same on 1, 2 and 3 emulated ranks, with a tied record; `Adam8` against its public reference code, small tensors included, through eviction and resume; `Adam`'s catch-up against stepping each update, bitwise, through eviction, save and resume, under a schedule of rates, from nonzero moments, with a versioned read during the interval; `Perturbed`'s estimate and step against its reference's formula for the same `z` on a made-up model, two distinct probes against the explicit vector sum, one window of all signs and probes against them one by one, with waves forced and a `bf16` view perturbed from its `f32` master, branching at the first changed layer against running each whole, and a perturbation made in a kernel against a copy: losses and resulting parameters the same on any placement, routes chosen per sign, records untouched until the step, and a model without `Trains<B>` running it |
 | 18 | Trainable base weights: `Trainable`, views, biases, experts' base matrices, `Checkpoint::save` | Unquantized matrices and biases against numerical gradients, also unquantized matrices of an affine model; a quantized one refused when the model is built; a zero bias's bytes where claimed, and its gradient; an expert with a trainable base and no term gives `dW`, also on a peer and through eviction; a view no update changed isn't written again; the reference unchanged while base tensors train; a trained expert streamed and written back, bitwise as resident; a step smaller than `bf16`'s rounding survives save and resume; a failed update publishes no view on any owner; a save that stops at each point leaves no checkpoint or a whole one; replacing the source fails to compile without `.enable_base_weight_modification()`; an interrupted staging folder is refused and a published copy that keeps its mark opens |
-| 19 | One layer taught alone, against given rows (after step 15's `Distill`) | Its gradients equal the same layer's in a full run with `Distill` on the same rows, also after a nonzero update of it; a layer that reads another layer's state; a second chunk continued from a layer's next state equals the full run's; a layer of a made-up model learns a known target; plan 14's data rules for the target rows |
+| 19 | One layer taught alone, against given rows (after step 15's `Distill`) | Its gradients equal the same layer's in a full run with `Distill` on the same rows, also after a nonzero update of it; a layer that reads another layer's state; a second chunk continued from a layer's next state equals the full run's; a layer of a made-up model learns a known target; the [rules for data](#data) for the target rows |
 
 Steps 2 and 3 can be built side by side; so can 6 and 9's families after 5. Step 9's whole routed models wait for step 6. Steps 13 to
 19 each wait for step 4; step 13's check of an expert's refreshed denominator for step 6; step 14's prefix rows and step 19 for step

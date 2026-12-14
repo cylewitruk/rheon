@@ -1,6 +1,6 @@
 # Guessing ahead, one conversation
 
-Step 7 of the [roadmap](../roadmap.md). The engine guesses a few next tokens, checks them all in one step, and keeps the ones that are right. The text stays the same. It only gets there in fewer steps.
+Step 7 of the [roadmap](../roadmap.md), and step 12 in [what comes after](#after-one-conversation). The engine guesses a few next tokens, checks them all in one step, and keeps the ones that are right. The text stays the same. It only gets there in fewer steps.
 
 Whether that is faster isn't known, because each checked token may need other experts. So the first version is as simple as possible, and is measured before anything clever is added.
 
@@ -91,7 +91,7 @@ The best of those scores is the guess for the token after next. Another engine m
 - **Undo without work.** A checking step asks, when it is staged, for delta attention's state and window after *every* row. The recurrence writes them as it goes. Keeping `n` rows keeps the state after row `n`, and only that. No reading again and no repair. With one guess that is one more state: 136 MiB of `f32` over 34 layers, and 4.8 MiB of windows. Other steps keep today's cost. The kept state stays in the step's buffers, with the others, until a later step replaces it, also in checkpoints and forks: about 282 MiB after a check of two rows. Memory budgets count it. For longer chains, it is measured against repairing on a wrong guess.
 - **Filling the extra layer's cache is cheap.** Its cache holds what attention's *inputs* give: latent, index key and gate. So a row that is only remembered needs those products, not attention's output, the experts or the head. A guess is computed for one row only: the last that is kept.
 - **Pairs are of real tokens.** The cache's entry for row `p` uses the token that really followed it: in prompts, tool output and given text, the next one; after a check, each kept guess, and for the last kept row the model's own correction. The last row waits for its token, also across chunks, checkpoints and forks. Its cache, its unfinished block of the index, the waiting row and the held token are published together.
-- **The host decides first; then the GPU.** At first the host reads the picks mid-step and decides what is kept ([below](#how-a-step-runs-it)). Then the GPU compares the picks with the guesses and goes on without the host. Work that stays on the GPU keeps its clock up: a pause lowers it, and the work after the pause is slower ([plan 21](21-microseconds.md)). The host's version is what the GPU's is measured against. (Greedy, with the serial picker's ties and NaN. Sampling comes later. Then it is decided whether the promise is the same odds, or the same text for the same seed.)
+- **The host decides first; then the GPU.** At first the host reads the picks mid-step and decides what is kept ([below](#how-a-step-runs-it)). Then the GPU compares the picks with the guesses and goes on without the host. Work that stays on the GPU keeps its clock up: a pause lowers it, and the work after the pause is slower ([measured](../benchmarks/backends/model-layers.md#the-gpus-clock)). The host's version is what the GPU's is measured against. (Greedy, with the serial picker's ties and NaN. Sampling comes later. Then it is decided whether the promise is the same odds, or the same text for the same seed.)
 - **One guess first, then more.** The layer was trained to guess one token ahead. Longer chains run it on its own output, which is right less often. How far to guess is chosen by the [rule below](#how-far-to-guess), with no fixed limit.
 - **The same text.** A checked row should have the bits of a row decoded alone, in every product, the head too. Tests feed given guesses through the real driver, and compare every score, the kept states, and the next step with decoding one by one, and report any difference. A broken score after the stop doesn't fail what was kept.
 - **Experts.** A checking step reads what its rows need together: 1.7 times one row's experts, and 1.9 times its reads. The guesses for the next layers cover all rows, within a limit of bytes. The extra layer is a layer of the catalog and of who owns what, beside the model's 45; its 288 experts are 4.1 GB. What it pushes out of memory is measured on both hosts.
@@ -252,6 +252,41 @@ The choice depends on timing, so it may differ between runs. The text can't.
 
 Today, each checked row runs its own launches in attention, about 15. Later they become launches over all rows, each still with its own keys and the bits of a row alone.
 
+## After one conversation
+
+### Several conversations in one step (1)
+
+After [helpers](09-helpers.md), with the guessers above and a fixed number of guesses each. It is compared with writing together *without*
+guessing, and with guessing one at a time.
+
+| Part | Rule |
+| ---- | ---- |
+| **Members** | Fixed when the step starts: each conversation's version, start and rows |
+| **Rows** | One for the held token, plus one per guess. Each caller's limit on words holds. If they are too many, whole rounds move to a later step: a round is never cut in two |
+| **Who may guess** | First [plan 9's](09-helpers.md#the-main-conversation-comes-first) rules: the main conversation, then fair turns. Rows that are left go to guesses, each if it is expected to bring more words for its time, with guessing, loading and undoing counted. A slow guesser of a helper never holds up the main conversation |
+| **Keeping** | Each conversation decides for itself, and keeps none, some (also up to a guessed end) or all of its rows. One that is cancelled keeps nothing, and the others go on |
+| **Publishing** | Nothing is shown to anyone until every conversation's state is ready. If one fails, all keep what they had and try again |
+| **Widths** | A mix of conversations has its own test; a width tested in one conversation isn't enough |
+
+### Other guessers, each an experiment
+
+A recording of the words shows how often copying is right, and a draft model if it runs with proven
+[independence](00-numbers-and-speed.md#promises); otherwise the draft has to read the text in the same cuts and turns. The model's own guesser and
+a trained one also need the big model's inner rows. For trees a recording shows which path would have been right, and not what the others
+would have cost. Time is measured in live runs.
+
+- **A small draft model (7).** Its list of tokens must match, special ones too, checked when it is loaded. It keeps track of what *it* has
+  read: after a round it goes back before any wrong word that it read, then reads each kept word it hasn't read yet, once. It follows the
+  conversation back and into forks; if it fails, its state is built again, with no guesses meanwhile. Its weights, states and reading of
+  prompts take room from experts, and that cost counts.
+- **A trained guesser (6).** A small layer that reads the big model's inner rows. One trained elsewhere can be tried if it says exactly which
+  rows and tokens it expects, and for which model. Training one needs [a trainer](35-backward.md) for its own layer only.
+- **Trees (5).** Several choices a place, of which one path can be right. Each row knows its parent. Walking follows the model's picks until
+  one isn't in the tree. A recurrent layer's row starts from its *parent's* state and window, so each open path needs its own: the matrices
+  alone are 143 MB a state in the first target. Attention's rows see only their ancestors, also in the search for the best blocks: hiding
+  the others afterwards is too late. First as forks that run one after another, slow and only there to be right; whether a faster way is
+  built depends on how often paths are right.
+
 ## Memory and hosts
 
 The [budget](02-plain-engine.md#memory) counts what is alive at once: the state before, the new one and the repaired one; projected inputs; final rows and scores; the extra layer and its cache; expert results and messages. If it doesn't fit, `k` is smaller.
@@ -276,6 +311,8 @@ Two older measurements, of different work: checking two tokens cost 1.65 times a
 | 3b | `decode_many` with the host's decision. Then picks against guesses on the GPU, without the host | CPU, then GPU |
 | 4 | The real model, one guess: **measured** per kept token against no guessing | Free hosts |
 | 5 | Longer chains, choosing `k`, copying, sampling | Free hosts |
+| 6 | [Several conversations in one step](#several-conversations-in-one-step-1) | [Helpers](09-helpers.md) |
+| 7 | [Other guessers](#other-guessers-each-an-experiment), one at a time | Free hosts |
 
 Repair, as above, isn't built: keeping every row's state replaces it.
 
@@ -295,4 +332,9 @@ Repair, as above, isn't built: keeping every row's state replaces it.
 - *The model's own:* its fixture; a successor in the next chunk; a saved point continued in two ways; right guesses' passing entries are gone.
 - *Two hosts:* a wrong guess that used the other host's expert; a failure there, then a round that works.
 - *Memory:* one byte below and at the peak, on each host.
+- *Several conversations:* text, scores, states and caches as alone, with different numbers of guesses, none too, and members that change;
+  a guessed end in one while another keeps all; the last one fails beside one that kept everything; fairness on a fake clock, with slow
+  guessers.
+- *Other guessers:* a draft whose guesses are all right, none, or wrong past what it has read; other tokens; a failure; back and forks.
+  Trees: each path, none, and an end inside, against separate forks.
 - *Wrong on purpose:* keeping one row too many or too few, or forgetting the extra pick, is caught.

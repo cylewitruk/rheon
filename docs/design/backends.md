@@ -29,12 +29,21 @@ for. The backend provides the means, and `rheon-states` (`Grown`) uses them:
 
 - `row_align`: what a row's bytes must be a multiple of to put rows behind each other (CPU: any byte; Metal and CUDA: whole words).
   `None` means a buffer per step.
-- `alloc_with_room`, `alloc_after`: a buffer with room behind it, and the next buffer right behind another in the same memory.
+- `alloc_with_room`, `alloc_after`: a buffer with room behind it, and the next buffer right behind another in the same memory, or
+  nothing if a live handle reaches further. So the same bytes are never given out twice, and nobody owns the room: of two branches
+  that ask for it, the first gets it and the other moves once.
 - `freeze`: gives up writing a buffer for good and joins it to the frozen rows before it (`Frozen<B::Buffer>`, read-only).
 - `move_rows`: copies rows into a new memory when the old one is full or shared.
 
+A new memory has room for five quarters of the rows it needs, in steps of 256, so appending alone copies fewer than 5 rows a row.
+Rows before a window keep their bytes until the memory is full; then only what is needed moves. A memory more than twice as large
+as a new one would be is given up at the next step. The stage that writes the state records the move, and the old memory stays
+until the step is published. Where rows can lie end to end at the backend's
+alignment (`row_align`), reading the history takes as many launches, and copies as many bytes, however long it is; other rows stay
+in a memory for each step, which are joined to be read.
+
 Reason: one attention layer after 128,000 rows went from 5.55 to 1.83 ms once rows stayed where they were instead of being copied
-together every step.
+together every step ([measured](../benchmarks/backends/rows-in-place.md)).
 
 **Arithmetic.** `core::Profile` says where layers round where the model's code leaves a choice: *Replay* (another engine's, for
 replaying its runs) or *Native* (rheon's; a row rounds by what it reads, never by the rows beside it). `WeightArithmetic` says which
@@ -42,6 +51,20 @@ weights a quantized product uses: `Stored`, `Rounded` (each weight rounded to th
 an order the backend chooses by the matrix alone, so rows that run together share each read of the weights and get the bytes each would
 get alone). A backend that can't do what is asked fails when the command is recorded, never by substituting another kernel.
 [Numbers](numbers.md) has the promises; [Product arithmetic](#product-arithmetic) has Replay's rules.
+
+**How a matrix is stored** (plain, with a [palette](experts.md#palettes), escaped) is a choice of layout, not of arithmetic: every
+product gives the plain matrix's bytes. A backend declares which layouts each product reads as stored (`Reads<L>`). Any other is
+decoded to its plain layout first, if the backend's product reads that, and the product is refused otherwise. The decision is made
+once and kept with the matrix (`checked`), so plain products pay nothing for it
+([measured](../benchmarks/backends/palettes-decoded.md#plain-products)). The format's decode on the host is the reference for
+every device's.
+
+- **The CPU** decodes a matrix when it loads it.
+- **Metal** reads palettes in place in fused products (forward, and of picks) and in embeddings. For every other product a call
+  decodes each paletted matrix it reads once, however many rows pick its expert, all in one launch, into scratch that the layer's
+  experts bound; a route on the device of more than 64 picks takes one launch more, which lists the experts picked. A launch mixes
+  widths, not plain with paletted matrices, so a layer whose experts mix them has its picks read by the host.
+- **CUDA** decodes before every product.
 
 **Exact traits.** `ExactLinear`, `ExactMoe` and the like are claimed per backend and format only once tests show that a row's bytes
 don't depend on the rows, picks or experts around it.
@@ -103,27 +126,32 @@ encoders don't, and stay on the queue's worker.
 - **Another device's memory.** `Buffer::pin` keeps a memory in place for another driver (a network card's), and `Writer::reserve` holds
   write access for a writer the host can't call back into. rheon doesn't order its work against what the other device does.
 - **Residency.** `keep_ready` puts buffers in a Metal residency set (macOS 15), asked again every 500 ms. Asking again, rather than once,
-  took a prompt of 1,973 tokens from 51 to 38 s on two Apple silicon hosts, as a 10 s stall went away. Keeping all weights, or all
+  took a prompt of 1,973 tokens from 51 to 38 s on two Apple silicon hosts, as a 10 s stall went away: a set that no work has used for
+  about a second isn't kept ([measured](../benchmarks/experts/memory-kept-ready.md)). Keeping all weights, or all
   memory, ready showed no gain in a model whose experts are all loaded; popular experts stay ready if that is set.
-- **Reuse.** Freed memory is reused as a setting. With it, and next states that aren't cleared, four delta layers went from 5.80 to
-  4.81 ms (5.19 without the setting).
+- **Reuse.** Freed memory is reused as a setting (`store.keep_freed_mib`: the builder keeps 1 GiB beside a store of experts, none
+  without one). With it, and next states that aren't cleared, four delta layers went from 5.80 to
+  4.81 ms (5.19 without the setting; [measured](../benchmarks/backends/model-layers.md#memory-for-the-next-states)).
 - **Experts as separate buffers.** In rheon's stores, each expert's record is a buffer of its own. Slots in a few large buffers were
   dropped: a table of addresses costs nothing that shows. A store that wants them, as for records of unlike sizes, divides `Blocks`;
   keeping one part ready keeps its whole block.
 
 ### Queues and submission
 
-- Each queue is a Metal command queue and a `rheon-queue` worker. A part is one command buffer; its completion handler ends its access
-  and resolves it. A timed queue reports when the GPU ran each command buffer; `with_launches_apart` commits each launch alone, for
-  diagnostics.
+- Each queue is a Metal command queue and a `rheon-queue` worker. A part is one command buffer; its completion handler ends its
+  access and resolves it. A timed queue reports when the GPU ran each command buffer; `host.gpu_times` names a file that gets a
+  line for every command buffer of every queue (when it was committed, ran, what it waited for, its launches), with a header that
+  joins it to a store's recording; `with_launches_apart` commits each launch alone, for diagnostics.
 - Consecutive launches share one compute encoder over tracked resources. Where launches use parts of a memory, the encoder is concurrent,
   with a barrier only before a launch whose byte ranges conflict with one still running. Copies are blits.
 - Metal reports an error for a whole command buffer, and what it wrote stays written. A batch with a failed part fails, and later parts
   aren't committed.
 - One layer per submission. Several layers in one submission were slower.
 - Launches together, memory used again and one launch for all of a layer's experts took a layer's experts from 1.33 to 1.06 times MLX's
-  time. Batches that don't wait for what is done, and the GPU finding its experts by address, took 8 layers, all loaded, from 1.41 to
-  1.02 times MLX's time. Spinning, threads of the highest class, relaxed math and untracked memory gave no gain, or were worse.
+  time ([measured](../benchmarks/backends/launches-on-metal.md)). Batches that don't wait for what is done, and the GPU finding its
+  experts by address, took 8 layers, all loaded, from 1.41 to 1.02 times MLX's time
+  ([measured](../benchmarks/backends/chain-of-layers.md)). Spinning, threads of the highest class, relaxed math and untracked memory
+  gave no gain, or were worse.
 - **Keeping the GPU awake.** A GPU that often waits for the host lowers its clock. `Backend::keep_awake` spins one threadgroup on a
   queue of its own until dropped. GLM-5.3-Flash on two Apple silicon hosts went from 181.5 to 155 ms a token. It costs power and one
   threadgroup's share of the GPU.
@@ -168,10 +196,11 @@ same arithmetic, which give each row the same bytes.
 | Quantized experts | One launch per matrix for all picks, which reads each record by address, so there is no stack to gather. Stored weights run MLX's `qmv_fast` or `qmv` per pick, never `qmv_quad`, which reads past a record; rounded ones its sorted gather's kernel as a stack of one |
 
 - `Fused` products of several rows took a prompt of 1,973 tokens on two Apple silicon hosts from 24.5 to 20.6 s; experts alone ran
-  1.5 times as fast with 28 rows each.
-- Per-head maps in one launch took four latent-attention layers from 7.5 to 4.9 ms after 64 rows, and from 8.6 to 6.0 ms after 2,100.
+  1.5 times as fast with 28 rows each ([measured](../benchmarks/backends/fused-products.md)).
+- Per-head maps in one launch took four latent-attention layers from 7.5 to 4.9 ms after 64 rows, and from 8.6 to 6.0 ms after 2,100
+  ([measured](../benchmarks/backends/model-layers.md#maps-of-heads-in-one-launch)).
 - In *Native*, the rows of a prompt chunk are ranked and attended together in latent attention: the same prompt went from 34.5 to
-  24.5 s.
+  24.5 s ([measured](../benchmarks/backends/prompt-rows-together.md)).
 - With GLM-5's sizes and made-up weights, a layer takes 1.4 ms with delta attention and 1.9 to 2.2 ms with latent attention, before
   what follows. Nothing to compare with yet.
 - `ExactLinear<Dense>` and `ExactMoe` for `Dense` and `Affine` are claimed. `ExactLinear<Affine>` isn't: a rounded product's parts

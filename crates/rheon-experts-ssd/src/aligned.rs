@@ -1,4 +1,4 @@
-//! Reading a piece of a shard as whole blocks ([plan 32](../../docs/plans/32-aligned-reads.md#aligned-reads)): straight into its
+//! Reading a piece of a shard as whole blocks: straight into its
 //! place when that place, offset and length are aligned, otherwise the enclosing blocks through a buffer of the reading thread's.
 //! A shard whose alignments are unknown, or that refuses such reads, is read as asked.
 
@@ -17,7 +17,7 @@ use std::{
 
 use serde::Serialize;
 
-/// Whether `Disks` reads whole blocks: where the engine measured them faster ([plan 32](../../docs/plans/32-aligned-reads.md)),
+/// Whether `Disks` reads whole blocks: where the engine measured them faster,
 /// on Apple silicon. Elsewhere, Linux's direct reads included, shards are read as asked until a host there measures them.
 pub const ON: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
