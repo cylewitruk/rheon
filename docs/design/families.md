@@ -8,8 +8,8 @@ The models built first make it easy to take their habits for rules. This page is
 
 ## Rules
 
-1. **Core, plans and backends know no family.** Names, constants, orders and roundings of a model come from its `arch-*` crate, as
-   values.
+1. **Core, plans, backends and the builder know no family.** Names, constants, orders and roundings of a model come from its
+   `arch-*` crate, as values; so does its adapter for the builder, and that crate depends on the engine, never the engine on it.
 2. **Layers are named for what they do,** not for the model that has them.
 3. **One model's finding is a finding about that model** until another family shows it, too.
 4. **A change that sets a shared contract** (in core, plans or `rheon-layers`) **is held against three unlike families** in its design:

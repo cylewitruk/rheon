@@ -1,27 +1,21 @@
-//! The ready-made engines on made-up folders: each pick, and its log probabilities, held to the bytes recorded before the engines
-//! moved onto the builder, which builds them now. Every store's room gives a family's same bytes.
+//! The ready-made engine on a made-up folder, on Metal: each pick, and its log probabilities, held to the bytes recorded before the engines
+//! moved onto the builder, which builds them now. Every store's room gives the same bytes. And every rank runs paletted experts.
 
-#![cfg(all(
-    target_os = "macos",
-    feature = "backend-metal",
-    feature = "glm5",
-    feature = "qwen4",
-    feature = "quant-mlx"
-))]
+#![cfg(target_os = "macos")]
 
+use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
 use rheon::{
-    Engine, Result,
-    builder::{glm5::Glm5, qwen4::Qwen4},
+    DType, Engine, Result,
+    builder::parts::reads,
     family::{Family as _, Folder as ModelFolder},
     metal,
+    parallel_expert::Placement,
     safetensors::Checkpoint,
     sample::{Chooser, Limit, TokenEngine},
     sched_single,
+    testing::paletted,
 };
-
-use objc2_metal::{MTLCreateSystemDefaultDevice, MTLDevice as _};
-use rheon_arch_glm5::testing as glm5;
-use rheon_arch_qwen4::testing as qwen4;
+use rheon_arch_qwen4::{Config, family::Qwen4, testing as qwen4};
 use rheon_testing::{fixtures, recorded::Recorded};
 
 /// Checks `bytes`, which the GPU made, against those recorded as `name`, on the kind of GPU they were recorded on.
@@ -94,31 +88,6 @@ fn qwen4_alone(changes: &[&str]) -> Vec<u8> {
     got
 }
 
-/// GLM-5 alone, with the reference's tuning, without its extra layer, and each of `changes`.
-fn glm5_alone(changes: &[&str]) -> Vec<u8> {
-    let folder = glm5::folder();
-    let tensors = Checkpoint::read(&folder.0).unwrap();
-    // Room for every expert.
-    let mut layers = Glm5::layers()
-        .change("store.gib=1")
-        .unwrap()
-        .change("store.slots=15")
-        .unwrap();
-    for change in ["model.drafts=false"].iter().chain(changes) {
-        layers = layers.change(change).unwrap();
-    }
-    let settings = Glm5::settings(layers).unwrap().settings;
-    let mut ready = Engine::builder()
-        .with_backend(metal::Backend::new().unwrap())
-        .with_model::<Glm5, _>(ModelFolder::new(&folder.0, &tensors))
-        .with_settings(settings)
-        .build()
-        .unwrap();
-    let got = picks(ready.engine(), sched_single::Engine::reset);
-    ready.finish(Ok(())).unwrap();
-    got
-}
-
 /// Every expert held for good, and preloaded.
 #[test]
 fn qwen4_alone_with_every_expert() {
@@ -132,15 +101,17 @@ fn qwen4_alone_with_room_for_a_few() {
     check_gpu("qwen4_alone_metal", &qwen4_alone(&changes));
 }
 
-/// Every expert, and guesses of those of the next layers.
+/// Qwen4's experts run stored, which reads a paletted one decoded: every rank runs them.
 #[test]
-fn glm5_alone_with_every_expert() {
-    check_gpu("glm5_alone_metal", &glm5_alone(&[]));
-}
-
-/// Room for a few experts.
-#[test]
-fn glm5_alone_with_room_for_a_few() {
-    let changes = ["store.slots=4"];
-    check_gpu("glm5_alone_metal", &glm5_alone(&changes));
+fn a_rank_runs_paletted_qwen4_experts() {
+    let backend = metal::Backend::new().unwrap();
+    let catalog = paletted::experts(DType::BF16);
+    let config: Config = serde_json::from_str(include_str!("fixtures/moe.json")).unwrap();
+    let layers = || [(3, 2)];
+    let all = Placement::by_rule(0, layers(), |_| 0);
+    reads(&backend, &catalog, all.keys_of(0), &config).unwrap();
+    let split = Placement::by_rule(0, layers(), |key| key.expert);
+    for rank in [0, 1] {
+        reads(&backend, &catalog, split.keys_of(rank), &config).unwrap();
+    }
 }

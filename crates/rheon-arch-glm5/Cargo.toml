@@ -1,6 +1,6 @@
 [package]
 name = "rheon-arch-glm5"
-description = "GLM-5 for rheon: config, weights, sequence state, step plans and their lowering."
+description = "GLM-5 for rheon: config, weights, sequence state, step plans and their lowering; and its adapter for the builder."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,6 +17,7 @@ testing = [
 ]
 
 [dependencies]
+rheon = { workspace = true, features = ["quant-mlx"] }
 rheon-tokens.workspace = true
 serde_json.workspace = true
 rheon-chat.workspace = true
@@ -30,6 +31,7 @@ rheon-weights-safetensors = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
+rheon = { workspace = true, features = ["backend-cpu", "backend-cuda", "testing"] }
 rheon-arch-glm5 = { path = ".", features = ["testing"] }
 rheon-tokens.workspace = true
 half.workspace = true
@@ -46,6 +48,10 @@ rheon-transport-jaccl = { path = "../rheon-transport-jaccl", features = ["fake"]
 rheon-testing.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-metal = { workspace = true, features = ["MTLDevice", "MTLAllocation"] }
+rheon = { workspace = true, features = ["backend-metal"] }
 
 [lints]
 workspace = true

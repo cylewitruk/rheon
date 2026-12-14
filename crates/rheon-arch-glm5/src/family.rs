@@ -6,37 +6,50 @@
 
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
-use rheon_arch_glm5::{Config, Coverage, Parts, Preset};
-use rheon_core::{
-    Backend, DType, Described, ExpertCatalog, ExpertKey, LayerNames, Layered, Profile, Result,
-    TensorSource,
+use rheon::{
+    Backend, DType, Described, ExpertArithmetic, ExpertCatalog, ExpertKey, LayerNames, Layered,
+    Profile, Result, TensorSource,
+    builder::{
+        Store,
+        parts::{self, failed},
+        sections::{
+            EngineSettings, GuessSettings, HostSettings, LinkSettings, LoadSettings,
+            PlacementSettings, StoreSettings,
+        },
+        text::{HasText, HasTokenizer, tokenizer_json},
+    },
+    chat::Result as ChatResult,
+    experts_ssd::contiguous::{self, Manifest, Progress},
+    experts_store::Stacks,
+    family::{ExpertParts, Family, Folder, LoadRouted, Loaded, Migrate, Routed, tagged_as},
+    layers::{
+        attn::LatentAttention,
+        base::{Add, CopyRows, DecideTokens, Embedding, RmsNorm},
+        ffn::FeedForward,
+        moe::{Best, MoeBlock, MoeRouter, Sigmoid, Swiglu},
+        residual::{HyperConnections, Plain, Residual},
+        ssm::DeltaAttention,
+    },
+    parallel_expert,
+    predict::Gate,
+    quant_mlx::Affine,
+    tokens::Tokens,
+    transport::Requests,
 };
-use rheon_experts::Stacks;
-use rheon_experts_ssd::contiguous::{self, Manifest, Progress};
-use rheon_layers::moe::{Best, Sigmoid};
-use rheon_predict::Gate;
-use rheon_quant_mlx::Affine;
-use rheon_transport::Requests;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{
-    family::{ExpertParts, Family, Folder, LoadRouted, Loaded, Migrate, Routed, tagged_as},
-    parts::{self, failed},
-    sections::{
-        EngineSettings, GuessSettings, HostSettings, LinkSettings, LoadSettings, PlacementSettings,
-        StoreSettings,
-    },
-};
-pub use crate::migrate::MigrateSettings;
+pub use rheon::migrate::MigrateSettings;
+
+use crate::{Config, Coverage, Parts, Preset, chat};
 
 /// The reference's tuning, in TOML.
-pub const REFERENCE: &str = include_str!("../../ready/glm5-flash.toml");
+pub const REFERENCE: &str = include_str!("../presets/glm5-flash.toml");
 
 /// The model's experts.
 pub type Experts = <Preset<Affine> as Parts>::Experts;
 /// The model on backend `B` over store `S`.
-pub type Model<B, S> = rheon_arch_glm5::Glm5<B, Preset<Affine>, S>;
+pub type Model<B, S> = crate::Glm5<B, Preset<Affine>, S>;
 
 /// GLM-5.
 pub struct Glm5;
@@ -140,175 +153,163 @@ fn prepared<'a, T>(folder: &Folder<'a, T>, settings: &Settings) -> Result<Prepar
     })
 }
 
-/// [`Glm5`] on a backend.
-macro_rules! glm5_on {
-    ($b:ty) => {
-        impl LoadRouted<$b> for Glm5 {
-            type Experts = Experts;
-            type Model = Model<$b, Arc<parts::Store<$b, Experts>>>;
-            type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T>;
-            type Score = Sigmoid;
-            type Pick = Best;
+/// On any backend that has its layers, with weights in MLX's affine format.
+impl<B> LoadRouted<B> for Glm5
+where
+    B: Add
+        + CopyRows
+        + DecideTokens
+        + DeltaAttention<Affine>
+        + Embedding<Affine>
+        + FeedForward<Affine>
+        + LatentAttention<Affine>
+        + MoeBlock<Swiglu, Affine>
+        + MoeRouter
+        + Residual<HyperConnections>
+        + Residual<Plain>
+        + RmsNorm,
+{
+    type Experts = Experts;
+    type Model = Model<B, Arc<Store<B, Experts>>>;
+    type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T>;
+    type Score = Sigmoid;
+    type Pick = Best;
 
-            fn store(settings: &Settings) -> &StoreSettings {
-                &settings.store
-            }
+    fn store(settings: &Settings) -> &StoreSettings {
+        &settings.store
+    }
 
-            fn load_settings(_: &Settings) -> LoadSettings {
-                LoadSettings::default()
-            }
+    fn load_settings(_: &Settings) -> LoadSettings {
+        LoadSettings::default()
+    }
 
-            fn guesses(settings: &Settings) -> &GuessSettings {
-                &settings.guesses
-            }
+    fn guesses(settings: &Settings) -> &GuessSettings {
+        &settings.guesses
+    }
 
-            fn link(settings: &Settings) -> &LinkSettings {
-                &settings.link
-            }
+    fn link(settings: &Settings) -> &LinkSettings {
+        &settings.link
+    }
 
-            fn placement(settings: &Settings) -> &PlacementSettings {
-                &settings.placement
-            }
+    fn placement(settings: &Settings) -> &PlacementSettings {
+        &settings.placement
+    }
 
-            fn prepare<'a, T: TensorSource + 'a>(
-                folder: &Folder<'a, T>,
-                settings: &Settings,
-            ) -> Result<Prepared<'a, T>> {
-                prepared(folder, settings)
-            }
+    fn prepare<'a, T: TensorSource + 'a>(
+        folder: &Folder<'a, T>,
+        settings: &Settings,
+    ) -> Result<Prepared<'a, T>> {
+        prepared(folder, settings)
+    }
 
-            fn whole<'p, 'a, T: TensorSource + 'a>(prepared: &'p Prepared<'a, T>) -> &'p Value {
-                &prepared.whole
-            }
+    fn whole<'p, 'a, T: TensorSource + 'a>(prepared: &'p Prepared<'a, T>) -> &'p Value {
+        &prepared.whole
+    }
 
-            fn agrees<'a, T: TensorSource + 'a>(
-                prepared: &Prepared<'a, T>,
-                theirs: &Value,
-            ) -> Result<()> {
-                parts::agrees(theirs, &prepared.read)
-            }
+    fn agrees<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>, theirs: &Value) -> Result<()> {
+        parts::agrees(theirs, &prepared.read)
+    }
 
-            fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> Value {
-                prepared.shared.clone()
-            }
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> Value {
+        prepared.shared.clone()
+    }
 
-            fn expert_names<'a, T: TensorSource + 'a>(
-                prepared: &Prepared<'a, T>,
-            ) -> Result<Vec<LayerNames>> {
-                rheon_arch_glm5::expert_names::<Experts>(&prepared.config)
-            }
+    fn expert_names<'a, T: TensorSource + 'a>(
+        prepared: &Prepared<'a, T>,
+    ) -> Result<Vec<LayerNames>> {
+        crate::expert_names::<Experts>(&prepared.config)
+    }
 
-            fn described<'a, T: TensorSource + 'a, L: Requests>(
-                prepared: &Prepared<'a, T>,
-                link: &L,
-                names: &[LayerNames],
-            ) -> Result<Described> {
-                rheon_parallel_expert::described(
-                    link,
-                    &prepared.format,
-                    prepared.folder.tensors,
-                    names,
-                )
-            }
+    fn described<'a, T: TensorSource + 'a, L: Requests>(
+        prepared: &Prepared<'a, T>,
+        link: &L,
+        names: &[LayerNames],
+    ) -> Result<Described> {
+        parallel_expert::described(link, &prepared.format, prepared.folder.tensors, names)
+    }
 
-            fn catalog<'a, T: TensorSource + 'a>(
-                prepared: &mut Prepared<'a, T>,
-                described: Described,
-            ) -> Result<Arc<ExpertCatalog<Experts>>> {
-                let source = Layered(prepared.folder.tensors, described);
-                let catalog = rheon_arch_glm5::catalog::<Experts>(
-                    &prepared.config,
-                    &prepared.format,
-                    &source,
-                );
-                Ok(Arc::new(catalog?))
-            }
+    fn catalog<'a, T: TensorSource + 'a>(
+        prepared: &mut Prepared<'a, T>,
+        described: Described,
+    ) -> Result<Arc<ExpertCatalog<Experts>>> {
+        let source = Layered(prepared.folder.tensors, described);
+        let catalog = crate::catalog::<Experts>(&prepared.config, &prepared.format, &source);
+        Ok(Arc::new(catalog?))
+    }
 
-            fn experts<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> (&'a Path, Stacks) {
-                (prepared.folder.dir, Stacks::default())
-            }
+    fn experts<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> (&'a Path, Stacks) {
+        (prepared.folder.dir, Stacks::default())
+    }
 
-            fn tensors<'p, 'a, T: TensorSource + 'a>(
-                prepared: &'p Prepared<'a, T>,
-            ) -> &'p (impl TensorSource + 'a) {
-                prepared.folder.tensors
-            }
+    fn tensors<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Prepared<'a, T>,
+    ) -> &'p (impl TensorSource + 'a) {
+        prepared.folder.tensors
+    }
 
-            /// The extra layer's only if it guesses.
-            fn runs<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>, key: ExpertKey) -> bool {
-                usize::from(key.layer) < prepared.config.layers.len() || prepared.drafts
-            }
+    /// The extra layer's only if it guesses.
+    fn runs<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>, key: ExpertKey) -> bool {
+        usize::from(key.layer) < prepared.config.layers.len() || prepared.drafts
+    }
 
-            fn arithmetic<'p, 'a, T: TensorSource + 'a>(
-                prepared: &'p Prepared<'a, T>,
-            ) -> &'p impl rheon_core::ExpertArithmetic<Experts> {
-                &prepared.config
-            }
+    fn arithmetic<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Prepared<'a, T>,
+    ) -> &'p impl ExpertArithmetic<Experts> {
+        &prepared.config
+    }
 
-            fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> usize {
-                prepared.config.router.top
-            }
+    fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> usize {
+        prepared.config.router.top
+    }
 
-            /// Its routers rank as the model's route does: a sigmoid of `f32` logits, then the best with the correction bias.
-            fn routers<'a, T: TensorSource + 'a>(
-                prepared: &Prepared<'a, T>,
-            ) -> Result<BTreeMap<u16, Gate<Sigmoid, Best>>> {
-                let routers = rheon_arch_glm5::routers(&prepared.config, prepared.folder.tensors)?;
-                (routers.into_iter())
-                    .map(|(layer, router)| {
-                        let experts = router.bias.len();
-                        let gate = Gate::<Sigmoid, Best>::new(
-                            router.weight,
-                            experts,
-                            DType::F32,
-                            router.bias,
-                        )?;
-                        Ok((layer, gate))
-                    })
-                    .collect()
-            }
+    /// Its routers rank as the model's route does: a sigmoid of `f32` logits, then the best with the correction bias.
+    fn routers<'a, T: TensorSource + 'a>(
+        prepared: &Prepared<'a, T>,
+    ) -> Result<BTreeMap<u16, Gate<Sigmoid, Best>>> {
+        let routers = crate::routers(&prepared.config, prepared.folder.tensors)?;
+        (routers.into_iter())
+            .map(|(layer, router)| {
+                let experts = router.bias.len();
+                let gate =
+                    Gate::<Sigmoid, Best>::new(router.weight, experts, DType::F32, router.bias)?;
+                Ok((layer, gate))
+            })
+            .collect()
+    }
 
-            /// With its extra layer if the settings say.
-            fn load<'a, T: TensorSource + 'a>(
-                backend: Arc<$b>,
-                prepared: &Prepared<'a, T>,
-                (catalog, store): ExpertParts<$b, Experts>,
-            ) -> Result<Loaded<$b, Model<$b, Arc<parts::Store<$b, Experts>>>>> {
-                let coverage = Coverage::default();
-                let tensors = prepared.folder.tensors;
-                let model = Model::load(
-                    backend,
-                    prepared.config.clone(),
-                    &prepared.format,
-                    tensors,
-                    catalog,
-                    store,
-                    &coverage,
-                )?;
-                let model = if prepared.drafts {
-                    model.with_drafts(&prepared.format, tensors, &coverage)?
-                } else {
-                    model
-                };
-                let (config, state) = (model.config().clone(), model.state()?);
-                Ok(Loaded::new(model, config, state))
-            }
-        }
-    };
+    /// With its extra layer if the settings say.
+    fn load<'a, T: TensorSource + 'a>(
+        backend: Arc<B>,
+        prepared: &Prepared<'a, T>,
+        (catalog, store): ExpertParts<B, Experts>,
+    ) -> Result<Loaded<B, Model<B, Arc<Store<B, Experts>>>>> {
+        let coverage = Coverage::default();
+        let tensors = prepared.folder.tensors;
+        let model = Model::load(
+            backend,
+            prepared.config.clone(),
+            &prepared.format,
+            tensors,
+            catalog,
+            store,
+            &coverage,
+        )?;
+        let model = if prepared.drafts {
+            model.with_drafts(&prepared.format, tensors, &coverage)?
+        } else {
+            model
+        };
+        let (config, state) = (model.config().clone(), model.state()?);
+        Ok(Loaded::new(model, config, state))
+    }
 }
-
-#[cfg(feature = "backend-cpu")]
-glm5_on!(rheon_backend_cpu::Backend);
-#[cfg(all(feature = "backend-metal", target_os = "macos"))]
-glm5_on!(rheon_backend_metal::Backend);
 
 /// The catalog of every expert `folder` holds, as it reads them alone.
 fn local_catalog<T: TensorSource>(
     folder: &Folder<'_, T>,
     prepared: &Prepared<'_, T>,
 ) -> Result<Arc<ExpertCatalog<Experts>>> {
-    let catalog =
-        rheon_arch_glm5::catalog::<Experts>(&prepared.config, &prepared.format, folder.tensors);
+    let catalog = crate::catalog::<Experts>(&prepared.config, &prepared.format, folder.tensors);
     Ok(Arc::new(catalog?))
 }
 
@@ -369,7 +370,7 @@ pub struct Stored<B: Backend> {
     /// The experts' catalog.
     pub catalog: Arc<ExpertCatalog<Experts>>,
     /// Their store.
-    pub store: Arc<parts::Store<B, Experts>>,
+    pub store: Arc<Store<B, Experts>>,
     /// Experts each token uses.
     pub per_token: usize,
     /// Last, so that it saves what the rest let go of.
@@ -401,11 +402,27 @@ pub fn stored<B: Backend, T: TensorSource>(
     })
 }
 
+/// Its text files: a `tokenizer.json`.
+impl HasTokenizer for Glm5 {
+    fn tokenizer(dir: &Path) -> ChatResult<Tokens> {
+        tokenizer_json(dir)
+    }
+}
+
+/// Its text files: its checkpoint's template.
+impl HasText for Glm5 {
+    type Format = chat::Glm5;
+
+    fn format(dir: &Path) -> ChatResult<chat::Glm5> {
+        chat::format(dir)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
 
-    use rheon_core::Error;
+    use rheon::Error;
 
     use super::*;
 
@@ -434,32 +451,5 @@ mod tests {
             timed.unwrap().settings.host.gpu_times,
             Some("/a/file".into())
         );
-    }
-}
-
-/// GLM-5's text files: its checkpoint's template and `tokenizer.json`.
-mod text_files {
-    use std::path::Path;
-
-    use rheon_arch_glm5::chat;
-    use rheon_tokens::Tokens;
-
-    use super::{
-        super::text::{HasText, HasTokenizer, tokenizer_json},
-        Glm5,
-    };
-
-    impl HasTokenizer for Glm5 {
-        fn tokenizer(dir: &Path) -> rheon_chat::Result<Tokens> {
-            tokenizer_json(dir)
-        }
-    }
-
-    impl HasText for Glm5 {
-        type Format = chat::Glm5;
-
-        fn format(dir: &Path) -> rheon_chat::Result<chat::Glm5> {
-            chat::format(dir)
-        }
     }
 }

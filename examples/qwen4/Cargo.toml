@@ -8,7 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-rheon = { path = "../../crates/rheon", features = ["quant-mlx"] }
+rheon = { workspace = true, features = ["quant-mlx"] }
 rheon-arch-qwen4.workspace = true
 serde_json.workspace = true
 

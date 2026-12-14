@@ -1734,12 +1734,8 @@ name = "rheon"
 version = "0.1.0"
 dependencies = [
  "half",
- "objc2-metal",
  "rheon",
  "rheon-arch-deepseek4",
- "rheon-arch-glm5",
- "rheon-arch-llama",
- "rheon-arch-qwen4",
  "rheon-backend-cpu",
  "rheon-backend-cuda",
  "rheon-backend-metal",
@@ -1794,6 +1790,8 @@ version = "0.1.0"
 dependencies = [
  "half",
  "jaccl-rs",
+ "objc2-metal",
+ "rheon",
  "rheon-arch-glm5",
  "rheon-backend-cpu",
  "rheon-chat",
@@ -1819,6 +1817,7 @@ dependencies = [
 name = "rheon-arch-llama"
 version = "0.1.0"
 dependencies = [
+ "rheon",
  "rheon-backend-cpu",
  "rheon-core",
  "rheon-decoder",
@@ -1860,7 +1859,9 @@ dependencies = [
 name = "rheon-arch-qwen4"
 version = "0.1.0"
 dependencies = [
+ "objc2-metal",
  "regex",
+ "rheon",
  "rheon-arch-qwen35",
  "rheon-arch-qwen4",
  "rheon-backend-cpu",
@@ -1993,6 +1994,7 @@ dependencies = [
  "axum",
  "rheon",
  "rheon-arch-glm5",
+ "rheon-arch-llama",
  "rheon-arch-qwen4",
  "rheon-serve",
  "rheon-testing",

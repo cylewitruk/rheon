@@ -16,5 +16,6 @@ pub mod fixtures;
 pub mod folder;
 pub mod grown;
 pub mod host;
+pub mod prompts;
 pub mod recorded;
 pub mod values;

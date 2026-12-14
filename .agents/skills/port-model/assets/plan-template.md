@@ -39,6 +39,9 @@ unlike families: which would use it, which wouldn't, why that is fine. Its speed
 
 ## Crates
 
+<The family's `arch-*` crate holds its model and, in its `family` module, its adapter for the builder with its preset; it depends
+on `rheon`, and names no backend. The program's list of adapters gets its entry.>
+
 | Crate | What changes |
 | ---- | ---- |
 | | |

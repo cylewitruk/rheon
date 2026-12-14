@@ -51,13 +51,11 @@ mod macos {
         Backend as _, Batch as _, Completion as _, DType, ExpertCatalog, ExpertKey,
         ExpertStore as _, Layout as _, PickId, Priority, QuantFormat as _, Queue as _,
         RecordArithmetic, TensorDesc, TensorSource, TensorView, WeightArithmetic,
-        builder::glm5::Experts,
         experts_ssd::contiguous,
         experts_store::{
             Resident, SourceReader,
             recording::{self, Call},
         },
-        glm5::{Config, GlmExperts, expert_names},
         layers::{
             ffn::SwigluParams,
             moe::{ExpertRows, MoeExperts, Swiglu},
@@ -66,6 +64,7 @@ mod macos {
         quant_mlx::{Affine, palette},
         safetensors::Checkpoint,
     };
+    use rheon_arch_glm5::{Config, GlmExperts, expert_names, family::Experts};
     use rheon_bench::{protocol::Device, stats};
     use serde_json::{Value, json};
 

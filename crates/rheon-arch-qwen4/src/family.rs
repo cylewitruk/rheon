@@ -6,50 +6,60 @@
 
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
-use rheon_arch_qwen4::{Config, FeedKind, load_with_rows, mlx_stacks, names, stacks};
-use rheon_core::{
-    DType, Described, Error, ExpertCatalog, ExpertKey, LayerNames, Layered, Result, TensorSource,
-    TensorView,
-};
-use rheon_experts::{Stacked, Stacks};
-use rheon_experts_ssd::{
-    DiskRows,
-    contiguous::{self, Manifest, Progress},
-};
-use rheon_layers::moe::{Best, Lists, OfScores, Packed, Softmax};
-use rheon_predict::Gate;
-use rheon_quant_mlx::{Affine, AffineParams};
-use rheon_transport::Requests;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-pub use super::sections::TableSettings;
-use super::{
+use rheon::{
+    DType, Described, Error, ExpertArithmetic, ExpertCatalog, ExpertKey, LayerNames, Layered,
+    ReadBack, Result, TensorSource, TensorView,
+    builder::{
+        Store,
+        parts::{self, failed},
+        sections::{
+            EngineSettings, GuessSettings, HostSettings, LinkSettings, LoadSettings,
+            PlacementSettings, StoreSettings,
+        },
+        text::{HasText, HasTokenizer},
+    },
+    chat::Result as ChatResult,
+    experts_ssd::{
+        DiskRows,
+        contiguous::{self, Manifest, Progress},
+    },
+    experts_store::{Stacked, Stacks},
     family::{
         Dense, ExpertParts, Family, Folder, LoadDense, LoadRouted, Loaded, Migrate, Routed, Tables,
         tagged_as,
     },
-    parts::{self, failed},
-    sections::{
-        EngineSettings, GuessSettings, HostSettings, LinkSettings, LoadSettings, PlacementSettings,
-        StoreSettings,
+    layers::{
+        base::Add,
+        embed::{NGramIds, StreamGate},
+        moe::{Best, Lists, MoeBlock, MoeRouted, OfScores, Packed, PackedRoutes, Softmax, Swiglu},
+        ssm::ShortConv,
     },
+    parallel_expert,
+    predict::Gate,
+    quant_mlx::{Affine, AffineParams},
+    tokens::Tokens,
+    transport::Requests,
 };
-pub use crate::migrate::MigrateSettings;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub use rheon::{builder::sections::TableSettings, migrate::MigrateSettings};
+
+use crate::{Config, FeedKind, Qwen4Ops, chat, load_with_rows, mlx_stacks, names, stacks};
 
 /// The tuning, in TOML.
-pub const TUNING: &str = include_str!("../../ready/qwen4.toml");
+pub const TUNING: &str = include_str!("../presets/qwen4.toml");
 
 /// Where the layer that guesses keeps its experts, as the authors name them.
 const GUESSES: &str = "mtp.layers.0.mlp";
 
 /// The model's experts: in `bf16` as the checkpoint stores them, or quantized.
-pub type Experts = rheon_arch_qwen4::Experts<Affine>;
+pub type Experts = crate::Experts<Affine>;
 /// Its route: finished on the device, which every layer that lands reads, so that every arm reads the same picks.
 pub type Route = Packed<Softmax, Best, OfScores>;
 /// The model on backend `B` over store `S`: layers whose experts all stay run from the route on the device; its n-gram tables' rows
 /// read from disk, if asked for.
-pub type Model<B, S> = rheon_arch_qwen4::Qwen4<B, Affine, S, Lists<B, Experts>, Route, DiskRows>;
+pub type Model<B, S> = crate::Qwen4<B, Affine, S, Lists<B, Experts>, Route, DiskRows>;
 
 /// Qwen4 with experts.
 pub struct Qwen4;
@@ -221,241 +231,227 @@ pub struct Prepared<'a, T> {
 /// A folder's tensors: its quantized experts, if any, then the checkpoint's.
 type Tensors<'a, T> = Layered<Stacked<Option<&'a T>>, Stacked<&'a T>>;
 
-/// [`Qwen4`] on a backend.
-macro_rules! qwen4_on {
-    ($b:ty) => {
-        impl LoadRouted<$b> for Qwen4 {
-            type Experts = Experts;
-            type Model = Model<$b, Arc<parts::Store<$b, Experts>>>;
-            type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T>;
-            type Score = Softmax;
-            type Pick = Best;
-            const WAIVED: &'static [&'static str] = &[QUANTIZED];
+/// On any backend that has its layers, routes on the device and runs a layer's experts from the route there, with weights in
+/// MLX's affine format.
+impl<B> LoadRouted<B> for Qwen4
+where
+    B: Qwen4Ops<Affine>
+        + Add
+        + MoeBlock<Swiglu, Affine>
+        + MoeRouted<Swiglu, Affine>
+        + NGramIds
+        + PackedRoutes<Softmax, OfScores>
+        + ReadBack
+        + ShortConv
+        + StreamGate,
+{
+    type Experts = Experts;
+    type Model = Model<B, Arc<Store<B, Experts>>>;
+    type Prepared<'a, T: TensorSource + 'a> = Prepared<'a, T>;
+    type Score = Softmax;
+    type Pick = Best;
+    const WAIVED: &'static [&'static str] = &[QUANTIZED];
 
-            fn store(settings: &Settings) -> &StoreSettings {
-                &settings.store
-            }
+    fn store(settings: &Settings) -> &StoreSettings {
+        &settings.store
+    }
 
-            fn load_settings(settings: &Settings) -> LoadSettings {
-                settings.load.clone()
-            }
+    fn load_settings(settings: &Settings) -> LoadSettings {
+        settings.load.clone()
+    }
 
-            fn guesses(settings: &Settings) -> &GuessSettings {
-                &settings.guesses
-            }
+    fn guesses(settings: &Settings) -> &GuessSettings {
+        &settings.guesses
+    }
 
-            fn link(settings: &Settings) -> &LinkSettings {
-                &settings.link
-            }
+    fn link(settings: &Settings) -> &LinkSettings {
+        &settings.link
+    }
 
-            fn placement(settings: &Settings) -> &PlacementSettings {
-                &settings.placement
-            }
+    fn placement(settings: &Settings) -> &PlacementSettings {
+        &settings.placement
+    }
 
-            fn prepare<'a, T: TensorSource + 'a>(
-                folder: &Folder<'a, T>,
-                settings: &Settings,
-            ) -> Result<Prepared<'a, T>> {
-                let (read, config, whole) = config(folder.dir, settings.model.guessing)?;
-                let activations =
-                    (read.dtype).map_or_else(|| rheon_arch_qwen4::stored(folder.tensors), Ok)?;
-                let quantized = quantized(folder, &config)?;
-                let shared = shared(settings, quantized, activations)?;
-                let tensors = tensors_of(folder);
-                let format = (quantized)
-                    .map(|quantized| format(&config, &tensors, &settings.model, quantized))
-                    .transpose()?;
-                Ok(Prepared {
-                    folder: Folder { ..*folder },
-                    read,
-                    config,
-                    shared,
-                    quantized,
-                    whole,
-                    format,
-                    tensors,
-                    model: settings.model.clone(),
-                    tables: settings.tables.clone(),
-                })
-            }
+    fn prepare<'a, T: TensorSource + 'a>(
+        folder: &Folder<'a, T>,
+        settings: &Settings,
+    ) -> Result<Prepared<'a, T>> {
+        let (read, config, whole) = config(folder.dir, settings.model.guessing)?;
+        let activations = (read.dtype).map_or_else(|| crate::stored(folder.tensors), Ok)?;
+        let quantized = quantized(folder, &config)?;
+        let shared = shared(settings, quantized, activations)?;
+        let tensors = tensors_of(folder);
+        let format = (quantized)
+            .map(|quantized| format(&config, &tensors, &settings.model, quantized))
+            .transpose()?;
+        Ok(Prepared {
+            folder: Folder { ..*folder },
+            read,
+            config,
+            shared,
+            quantized,
+            whole,
+            format,
+            tensors,
+            model: settings.model.clone(),
+            tables: settings.tables.clone(),
+        })
+    }
 
-            fn whole<'p, 'a, T: TensorSource + 'a>(prepared: &'p Prepared<'a, T>) -> &'p Value {
-                &prepared.whole
-            }
+    fn whole<'p, 'a, T: TensorSource + 'a>(prepared: &'p Prepared<'a, T>) -> &'p Value {
+        &prepared.whole
+    }
 
-            fn agrees<'a, T: TensorSource + 'a>(
-                prepared: &Prepared<'a, T>,
-                theirs: &Value,
-            ) -> Result<()> {
-                parts::agrees(theirs, &prepared.read)
-            }
+    fn agrees<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>, theirs: &Value) -> Result<()> {
+        parts::agrees(theirs, &prepared.read)
+    }
 
-            fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> Value {
-                prepared.shared.clone()
-            }
+    fn shared<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> Value {
+        prepared.shared.clone()
+    }
 
-            fn expert_names<'a, T: TensorSource + 'a>(
-                prepared: &Prepared<'a, T>,
-            ) -> Result<Vec<LayerNames>> {
-                rheon_arch_qwen4::expert_names(&prepared.config, &prepared.tensors)
-            }
+    fn expert_names<'a, T: TensorSource + 'a>(
+        prepared: &Prepared<'a, T>,
+    ) -> Result<Vec<LayerNames>> {
+        crate::expert_names(&prepared.config, &prepared.tensors)
+    }
 
-            fn described<'a, T: TensorSource + 'a, L: Requests>(
-                prepared: &Prepared<'a, T>,
-                link: &L,
-                names: &[LayerNames],
-            ) -> Result<Described> {
-                // A folder holding no expert reads none, either way; the serving rank's descriptions then tell.
-                let held = format(
-                    &prepared.config,
-                    &prepared.tensors,
-                    &prepared.model,
-                    prepared.quantized.unwrap_or(false),
-                )?;
-                let (_, experts) = experts_of(&prepared.folder);
-                rheon_parallel_expert::described(link, &held, &experts, names)
-            }
+    fn described<'a, T: TensorSource + 'a, L: Requests>(
+        prepared: &Prepared<'a, T>,
+        link: &L,
+        names: &[LayerNames],
+    ) -> Result<Described> {
+        // A folder holding no expert reads none, either way; the serving rank's descriptions then tell.
+        let held = format(
+            &prepared.config,
+            &prepared.tensors,
+            &prepared.model,
+            prepared.quantized.unwrap_or(false),
+        )?;
+        let (_, experts) = experts_of(&prepared.folder);
+        parallel_expert::described(link, &held, &experts, names)
+    }
 
-            fn catalog<'a, T: TensorSource + 'a>(
-                prepared: &mut Prepared<'a, T>,
-                described: Described,
-            ) -> Result<Arc<ExpertCatalog<Experts>>> {
-                if prepared.format.is_none() {
-                    let names =
-                        rheon_arch_qwen4::expert_names(&prepared.config, &prepared.tensors)?;
-                    let quantized = packed(&described, &names).unwrap_or(true);
-                    let format = format(
-                        &prepared.config,
-                        &prepared.tensors,
-                        &prepared.model,
-                        quantized,
-                    )?;
-                    prepared.format = Some(format);
-                }
-                // Experts are described as the store reads them: from where `experts_of` says, never the checkpoint's in place of the
-                // quantized folder's.
-                let (_, experts) = experts_of(&prepared.folder);
-                let source = cataloged(&experts, described, &prepared.tensors);
-                Ok(Arc::new(rheon_arch_qwen4::catalog(
-                    &prepared.config,
-                    format_of(prepared)?,
-                    &source,
-                )?))
-            }
-
-            fn experts<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> (&'a Path, Stacks) {
-                let (dir, experts) = experts_of(&prepared.folder);
-                (dir, experts.stacks)
-            }
-
-            fn tensors<'p, 'a, T: TensorSource + 'a>(
-                prepared: &'p Prepared<'a, T>,
-            ) -> &'p (impl TensorSource + 'a) {
-                &prepared.tensors
-            }
-
-            fn runs<'a, T: TensorSource + 'a>(_: &Prepared<'a, T>, _: ExpertKey) -> bool {
-                true
-            }
-
-            fn arithmetic<'p, 'a, T: TensorSource + 'a>(
-                prepared: &'p Prepared<'a, T>,
-            ) -> &'p impl rheon_core::ExpertArithmetic<Experts> {
-                &prepared.config
-            }
-
-            fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> usize {
-                match prepared.config.feed {
-                    FeedKind::Experts { top, .. } => top,
-                    FeedKind::Dense { .. } => 0,
-                }
-            }
-
-            /// Its routers rank as the model's route does: a softmax of logits of the activations' type, then the best, with no bias.
-            fn routers<'a, T: TensorSource + 'a>(
-                prepared: &Prepared<'a, T>,
-            ) -> Result<BTreeMap<u16, Gate<Softmax, Best>>> {
-                let FeedKind::Experts { experts, .. } = prepared.config.feed else {
-                    return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
-                };
-                let (dtype, routers) = rheon_arch_qwen4::routers(
-                    &prepared.config,
-                    format_of(prepared)?,
-                    &prepared.tensors,
-                )?;
-                (routers.into_iter())
-                    .map(|(layer, weight)| {
-                        let gate = Gate::<Softmax, Best>::new(weight, experts, dtype, Vec::new())?;
-                        Ok((layer, gate))
-                    })
-                    .collect()
-            }
-
-            /// Its n-gram tables' rows read from the checkpoint's files if the settings say so.
-            fn load<'a, T: TensorSource + 'a>(
-                backend: Arc<$b>,
-                prepared: &Prepared<'a, T>,
-                parts: ExpertParts<$b, Experts>,
-            ) -> Result<Loaded<$b, Model<$b, Arc<parts::Store<$b, Experts>>>>> {
-                let settings = &prepared.tables;
-                let tables = Tables::default();
-                let open = |names: &[String]| settings.open(prepared.folder.dir, names, &tables);
-                let model = load_with_rows(
-                    backend,
-                    &prepared.config,
-                    format_of(prepared)?,
-                    &prepared.tensors,
-                    parts,
-                    Lists::new,
-                    settings.on_disk.then_some(&open),
-                )?;
-                let (config, state) = (model.config().clone(), model.state()?);
-                Ok(Loaded {
-                    tables,
-                    ..Loaded::new(model, config, state)
-                })
-            }
+    fn catalog<'a, T: TensorSource + 'a>(
+        prepared: &mut Prepared<'a, T>,
+        described: Described,
+    ) -> Result<Arc<ExpertCatalog<Experts>>> {
+        if prepared.format.is_none() {
+            let names = crate::expert_names(&prepared.config, &prepared.tensors)?;
+            let quantized = packed(&described, &names).unwrap_or(true);
+            let format = format(
+                &prepared.config,
+                &prepared.tensors,
+                &prepared.model,
+                quantized,
+            )?;
+            prepared.format = Some(format);
         }
-    };
+        // Experts are described as the store reads them: from where `experts_of` says, never the checkpoint's in place of the
+        // quantized folder's.
+        let (_, experts) = experts_of(&prepared.folder);
+        let source = cataloged(&experts, described, &prepared.tensors);
+        Ok(Arc::new(crate::catalog(
+            &prepared.config,
+            format_of(prepared)?,
+            &source,
+        )?))
+    }
+
+    fn experts<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> (&'a Path, Stacks) {
+        let (dir, experts) = experts_of(&prepared.folder);
+        (dir, experts.stacks)
+    }
+
+    fn tensors<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Prepared<'a, T>,
+    ) -> &'p (impl TensorSource + 'a) {
+        &prepared.tensors
+    }
+
+    fn runs<'a, T: TensorSource + 'a>(_: &Prepared<'a, T>, _: ExpertKey) -> bool {
+        true
+    }
+
+    fn arithmetic<'p, 'a, T: TensorSource + 'a>(
+        prepared: &'p Prepared<'a, T>,
+    ) -> &'p impl ExpertArithmetic<Experts> {
+        &prepared.config
+    }
+
+    fn top<'a, T: TensorSource + 'a>(prepared: &Prepared<'a, T>) -> usize {
+        match prepared.config.feed {
+            FeedKind::Experts { top, .. } => top,
+            FeedKind::Dense { .. } => 0,
+        }
+    }
+
+    /// Its routers rank as the model's route does: a softmax of logits of the activations' type, then the best, with no bias.
+    fn routers<'a, T: TensorSource + 'a>(
+        prepared: &Prepared<'a, T>,
+    ) -> Result<BTreeMap<u16, Gate<Softmax, Best>>> {
+        let FeedKind::Experts { experts, .. } = prepared.config.feed else {
+            return Err(Error::InvalidConfig("a Qwen4 without experts".into()));
+        };
+        let (dtype, routers) =
+            crate::routers(&prepared.config, format_of(prepared)?, &prepared.tensors)?;
+        (routers.into_iter())
+            .map(|(layer, weight)| {
+                let gate = Gate::<Softmax, Best>::new(weight, experts, dtype, Vec::new())?;
+                Ok((layer, gate))
+            })
+            .collect()
+    }
+
+    /// Its n-gram tables' rows read from the checkpoint's files if the settings say so.
+    fn load<'a, T: TensorSource + 'a>(
+        backend: Arc<B>,
+        prepared: &Prepared<'a, T>,
+        parts: ExpertParts<B, Experts>,
+    ) -> Result<Loaded<B, Model<B, Arc<Store<B, Experts>>>>> {
+        let settings = &prepared.tables;
+        let tables = Tables::default();
+        let open = |names: &[String]| settings.open(prepared.folder.dir, names, &tables);
+        let model = load_with_rows(
+            backend,
+            &prepared.config,
+            format_of(prepared)?,
+            &prepared.tensors,
+            parts,
+            Lists::new,
+            settings.on_disk.then_some(&open),
+        )?;
+        let (config, state) = (model.config().clone(), model.state()?);
+        Ok(Loaded {
+            tables,
+            ..Loaded::new(model, config, state)
+        })
+    }
 }
 
-#[cfg(feature = "backend-cpu")]
-qwen4_on!(rheon_backend_cpu::Backend);
-#[cfg(all(feature = "backend-metal", target_os = "macos"))]
-qwen4_on!(rheon_backend_metal::Backend);
+/// On any backend that has its layers.
+impl<B: Qwen4Ops<Affine> + ReadBack> LoadDense<B> for Qwen4Dense {
+    type Model = crate::Qwen4Plain<B, Affine>;
 
-/// [`Qwen4Dense`] on a backend.
-macro_rules! qwen4_dense_on {
-    ($b:ty) => {
-        impl LoadDense<$b> for Qwen4Dense {
-            type Model = rheon_arch_qwen4::Qwen4Plain<$b, Affine>;
-
-            fn load<T: TensorSource>(
-                backend: Arc<$b>,
-                folder: &Folder<'_, T>,
-                settings: &DenseSettings,
-            ) -> Result<Loaded<$b, Self::Model>> {
-                let (_, config, _) = config(folder.dir, settings.model.guessing)?;
-                let tensors = Stacked {
-                    source: folder.tensors,
-                    stacks: stacks(),
-                };
-                let format = Affine {
-                    default: None,
-                    overrides: BTreeMap::new(),
-                };
-                let model = rheon_arch_qwen4::load_dense(backend, &config, &format, &tensors)?;
-                let (config, state) = (model.config().clone(), model.state()?);
-                Ok(Loaded::new(model, config, state))
-            }
-        }
-    };
+    fn load<T: TensorSource>(
+        backend: Arc<B>,
+        folder: &Folder<'_, T>,
+        settings: &DenseSettings,
+    ) -> Result<Loaded<B, Self::Model>> {
+        let (_, config, _) = config(folder.dir, settings.model.guessing)?;
+        let tensors = Stacked {
+            source: folder.tensors,
+            stacks: stacks(),
+        };
+        let format = Affine {
+            default: None,
+            overrides: BTreeMap::new(),
+        };
+        let model = crate::load_dense(backend, &config, &format, &tensors)?;
+        let (config, state) = (model.config().clone(), model.state()?);
+        Ok(Loaded::new(model, config, state))
+    }
 }
-
-#[cfg(feature = "backend-cpu")]
-qwen4_dense_on!(rheon_backend_cpu::Backend);
-#[cfg(all(feature = "backend-metal", target_os = "macos"))]
-qwen4_dense_on!(rheon_backend_metal::Backend);
 
 /// How `prepared`'s matrices are stored, once its experts are cataloged.
 fn format_of<'p, T>(prepared: &'p Prepared<'_, T>) -> Result<&'p Affine> {
@@ -492,7 +488,7 @@ fn quantized<T: TensorSource>(folder: &Folder<'_, T>, config: &Config) -> Result
     if folder.experts.is_none() {
         return Ok(Some(false));
     }
-    let names = rheon_arch_qwen4::expert_names(config, &tensors_of(folder))?;
+    let names = crate::expert_names(config, &tensors_of(folder))?;
     Ok(packed(&experts_of(folder).1, &names))
 }
 
@@ -687,21 +683,42 @@ fn local_catalog<'a, T: TensorSource>(
     )?;
     let (dir, experts) = experts_of(folder);
     let source = cataloged(&experts, Described::default(), &tensors);
-    let catalog = rheon_arch_qwen4::catalog(&config, &format, &source)?;
+    let catalog = crate::catalog(&config, &format, &source)?;
     drop(source);
     Ok((catalog, dir, experts.stacks))
 }
+
+/// Qwen4's text files, for each of its adapters: its authors' encoder over their tokenizer.
+macro_rules! qwen4_text {
+    ($($family:ty),*) => {$(
+        impl HasTokenizer for $family {
+            fn tokenizer(dir: &Path) -> ChatResult<Tokens> {
+                chat::tokens(dir)
+            }
+        }
+
+        impl HasText for $family {
+            type Format = chat::Qwen4;
+
+            fn format(dir: &Path) -> ChatResult<chat::Qwen4> {
+                chat::Qwen4::from_folder(dir)
+            }
+        }
+    )*};
+}
+
+qwen4_text!(Qwen4, Qwen4Dense);
 
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
 
-    use rheon_core::TensorDesc;
+    use rheon::{TensorDesc, settings};
 
     use super::*;
 
-    fn settings(changes: &[&str]) -> Result<rheon_settings::Read<Settings>> {
-        let failed = |e: rheon_settings::Error| Error::InvalidConfig(e.to_string());
+    fn settings(changes: &[&str]) -> Result<settings::Read<Settings>> {
+        let failed = |e: settings::Error| Error::InvalidConfig(e.to_string());
         let mut layers = Qwen4::layers()
             .set("store.gib", 24.into())
             .map_err(failed)?;
@@ -728,10 +745,7 @@ mod tests {
     fn guessing_is_auto_and_runs_where_the_checkpoint_has_a_layer_that_guesses() {
         let read = settings(&[]).unwrap();
         assert_eq!(read.settings.model.guessing, Guessing::Auto(Auto::Auto));
-        let fixture = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../rheon-arch-qwen4/tests/fixtures/moe.json"
-        );
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/moe.json");
         let with: Config = serde_json::from_str(&fs::read_to_string(fixture).unwrap()).unwrap();
         let mut without = with.clone();
         without.guesses = Vec::new();
@@ -786,7 +800,7 @@ mod tests {
         // A catalog sees no expert of the checkpoint's in place of the quantized folder's, only its embedding.
         let source = cataloged(&experts, Described::default(), &checkpoint);
         assert!(source.tensor("dense").is_none());
-        assert_eq!(rheon_arch_qwen4::stored(&source).unwrap(), DType::BF16);
+        assert_eq!(crate::stored(&source).unwrap(), DType::BF16);
         folder.experts = None;
         let (at, experts) = experts_of(&folder);
         assert_eq!(at, dir);
@@ -797,10 +811,8 @@ mod tests {
     /// reading one agrees with a rank reading the checkpoint's.
     #[test]
     fn a_folder_of_bf16_experts_is_not_quantized() {
-        let config: Config = serde_json::from_str(include_str!(
-            "../../../rheon-arch-qwen4/tests/fixtures/moe.json"
-        ))
-        .unwrap();
+        let config: Config =
+            serde_json::from_str(include_str!("../tests/fixtures/moe.json")).unwrap();
         let of = |names: &[(&str, DType, &[usize])]| {
             let desc = |(name, dtype, shape): &(&str, DType, &[usize])| {
                 ((*name).to_owned(), TensorDesc::new(*dtype, shape.to_vec()))
@@ -852,10 +864,8 @@ mod tests {
     /// stacked folder stores, escaped ones, or packed ones; and catalogs plain ones as dense matrices.
     #[test]
     fn a_rank_holding_no_expert_reads_them_as_its_peer_describes() {
-        let mut config: Config = serde_json::from_str(include_str!(
-            "../../../rheon-arch-qwen4/tests/fixtures/moe.json"
-        ))
-        .unwrap();
+        let mut config: Config =
+            serde_json::from_str(include_str!("../tests/fixtures/moe.json")).unwrap();
         config.guessing = false;
         let checkpoint = Described::new(
             [(
@@ -864,7 +874,7 @@ mod tests {
             )],
             [],
         );
-        let names = rheon_arch_qwen4::expert_names(&config, &checkpoint).unwrap();
+        let names = crate::expert_names(&config, &checkpoint).unwrap();
         let described = |parts: &[&str]| {
             let mut descs = Vec::new();
             let mut stored = Vec::new();
@@ -901,43 +911,9 @@ mod tests {
         let catalog = |quantized| {
             let format = format(&config, &checkpoint, &read.settings.model, quantized).unwrap();
             let source = Layered(&empty, Layered(&plain, &checkpoint));
-            rheon_arch_qwen4::catalog(&config, &format, &source)
+            crate::catalog(&config, &format, &source)
         };
         catalog(false).unwrap();
         assert!(catalog(true).is_err());
     }
-}
-
-/// Qwen4's text files, with experts or without: its authors' encoder over their tokenizer.
-mod text_files {
-    use std::path::Path;
-
-    use rheon_arch_qwen4::chat;
-    use rheon_tokens::Tokens;
-
-    use super::{
-        super::text::{HasText, HasTokenizer},
-        Qwen4, Qwen4Dense,
-    };
-
-    /// Qwen4's text files for each of its families.
-    macro_rules! qwen4_text {
-        ($($family:ty),*) => {$(
-            impl HasTokenizer for $family {
-                fn tokenizer(dir: &Path) -> rheon_chat::Result<Tokens> {
-                    chat::tokens(dir)
-                }
-            }
-
-            impl HasText for $family {
-                type Format = chat::Qwen4;
-
-                fn format(dir: &Path) -> rheon_chat::Result<chat::Qwen4> {
-                    chat::Qwen4::from_folder(dir)
-                }
-            }
-        )*};
-    }
-
-    qwen4_text!(Qwen4, Qwen4Dense);
 }

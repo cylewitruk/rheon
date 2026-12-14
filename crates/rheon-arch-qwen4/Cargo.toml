@@ -1,6 +1,6 @@
 [package]
 name = "rheon-arch-qwen4"
-description = "Qwen4 for rheon: its settings, the names of its tensors, and its choices, with experts or dense."
+description = "Qwen4 for rheon: its settings, the names of its tensors, and its choices, with experts or dense; and its adapters for the builder."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,7 @@ testing = ["dep:rheon-testing", "dep:rheon-weights-safetensors"]
 
 [dependencies]
 regex = "1"
+rheon = { workspace = true, features = ["quant-mlx"] }
 serde_json.workspace = true
 rheon-chat.workspace = true
 rheon-tokens.workspace = true
@@ -27,6 +28,7 @@ rheon-weights-safetensors = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "std"] }
 
 [dev-dependencies]
+rheon = { workspace = true, features = ["backend-cpu", "testing"] }
 rheon-arch-qwen4 = { path = ".", features = ["testing"] }
 rheon-tokens.workspace = true
 rheon-backend-cpu.workspace = true
@@ -38,6 +40,10 @@ rheon-transport.workspace = true
 rheon-testing.workspace = true
 rheon-weights-safetensors.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-metal = { workspace = true, features = ["MTLDevice", "MTLAllocation"] }
+rheon = { workspace = true, features = ["backend-metal"] }
 
 [lints]
 workspace = true

@@ -4,10 +4,12 @@
 
 All crates are named `rheon-*` and live in `crates/`. The `rheon` facade re-exports the engine's pieces and holds the builder, on
 Unix. A cargo feature of it is named for the crate it brings: a backend (`backend-cpu`, `backend-metal`, `backend-cuda`), a
-weight format (`quant-mlx`, `quant-fp`), the link between Apple hosts over Thunderbolt (`transport-apple-rdma`), or a family
-with its adapter (`glm5`, `llama`, `qwen4`, `deepseek4`; GLM-5's and Qwen4's adapters need `quant-mlx` too). Its `testing`
-feature brings a made-up family that belongs to none (`rheon::testing`), generic over the backend, which the builder's own tests
-run over on the CPU. It has no feature for `arch-qwen35` or `train`, which are depended on directly.
+weight format (`quant-mlx`, `quant-fp`), or the link between Apple hosts over Thunderbolt (`transport-apple-rdma`). No feature
+turns a family on: a family's crate depends on `rheon`, and a user adds it beside `rheon` (`rheon-arch-glm5`, `rheon-arch-llama`,
+`rheon-arch-qwen4`; GLM-5's and Qwen4's turn on `quant-mlx`). DeepSeek-V4.1's adapter is the one still in the facade, behind
+`deepseek4`, until it moves the same way. Its `testing` feature brings a made-up family that belongs to none (`rheon::testing`),
+generic over the backend, which the builder's own tests run over on the CPU. It has no feature for `train`, which is depended on
+directly.
 
 | Layer | Crates | Notes |
 | ---- | ---- | ---- |
@@ -16,14 +18,14 @@ run over on the CPU. It has no feature for `arch-qwen35` or `train`, which are d
 | Formats | `quant-mlx` (MLX affine quantization), `quant-fp` (FP8 and FP4 with E8M0 block scales, and tables of rows with their scales), `weights-safetensors` (read, or memory-mapped with memmap2) | |
 | Layers | `layers` (a module a family: `base`, `embed`, `attn`, `ssm`, `ffn`, `moe`, `residual`) | Op-family traits and their default compositions, without cargo features. See [Layer families](#layer-families) |
 | Composed models | `states` (what a layer keeps of a sequence), `mixers` (what reads the past), `decoder` (a model made of parts) | Parts over the op families. See [Ready-made parts](ready-made.md) |
-| Architectures | `arch-deepseek4`, `arch-glm5`, `arch-llama`, `arch-qwen35`, `arch-qwen4` | One per model family |
+| Architectures | `arch-deepseek4`, `arch-glm5`, `arch-llama`, `arch-qwen35`, `arch-qwen4` | One per model family: its model, and in its `family` module, on Unix, its adapters for the builder with their presets (GLM-5's, Llama's and Qwen4's) |
 | Experts | `experts` (stores, readers, keep rules, stacked records; the store trait, `Slot` and `Lease` are in core), `experts-ssd` (reads records from a checkpoint's files, past the system cache on macOS and as whole blocks on Apple silicon, from one or more copies; writes contiguous copies), `predict` (guesses of later layers' experts) | See [Experts](experts.md) |
 | Cluster | `transport` (link traits; its `inproc` module is a link with both ends in one process, which the builder can put ranks on and tests use), `transport-jaccl` (over `jaccl-rs`), `parallel-expert` | Parallelism crates are plan passes. See [Cluster](cluster.md) |
 | Scheduling | `sched-single` (one conversation on one host: the plain engine) | |
 | Support | `settings` (layered settings, read strictly), `bench` (times, checks and compares parts of models), `testing` (what tests share that no family owns: values, buffers of any backend, folders, recorded bytes, a device backend's contract) | `testing` isn't published and depends on no backend or family. A family's or a crate's own fixtures are its `testing` feature |
-| Text and the program | `tokens` (tokenizers), `sample` (choosing a reply's tokens: greedy or sampled, penalties, a pick's limits; and the interface a conversation runner drives an engine by), `chat` (chat formats and the conversation runner), `serve` (`OpenAI`'s HTTP APIs over one engine thread), `cli` (the `rheon` program: `run`, `serve`, `migrate`, `verify`) | The program detects a folder's family and builds it with the facade's builder; DeepSeek-V4.1's isn't detected yet |
+| Text and the program | `tokens` (tokenizers), `sample` (choosing a reply's tokens: greedy or sampled, penalties, a pick's limits; and the interface a conversation runner drives an engine by), `chat` (chat formats and the conversation runner), `serve` (`OpenAI`'s HTTP APIs over one engine thread), `cli` (the `rheon` program: `run`, `serve`, `migrate`, `verify`) | The program names its adapters once, in a list that says what each has (how it loads, its text, whether it migrates), detects which of them a folder is and builds it with the facade's builder. The list is one for every backend, so the program runs on a backend that has every listed adapter's ops; offering one that has only some needs a list a backend. DeepSeek-V4.1's isn't in the list yet |
 | Training | `train` (what an update learns from, how it steps, and the trainer that runs a model's forwards and backwards for it) | See [Training](training.md) |
-| Facade | `rheon` | The engine's pieces, re-exported. `rheon::builder` holds the builder (`rheon::Engine::builder()`) over a family contract (`rheon::family`), the adapters of DeepSeek-V4.1, GLM-5, Llama and Qwen4, and the routing and serving ranks they are put together from (`rheon::ranks`, on every target). Cargo features for backends, formats, the link between Apple hosts, and families |
+| Facade | `rheon` | The engine's pieces, re-exported. `rheon::builder` holds the builder (`rheon::Engine::builder()`) over a family contract (`rheon::family`), which a family's crate implements; detection over a list of adapters (`rheon::builder::detect`); and the routing and serving ranks they are put together from (`rheon::ranks`, on every target). It depends on no family but DeepSeek-V4.1, whose adapter it still holds. Cargo features for backends, formats and the link between Apple hosts |
 
 `rheon` (`cli`) replaces the programs written for each family. `examples/qwen4`, a workspace member, quantizes a Qwen4 checkpoint's experts (`qwen4-quantize`) until a migration writes them.
 `examples/foreign-expert`, outside the workspace, is a crate that brings its own expert and its own way to pick.
@@ -43,7 +45,7 @@ doesn't change for it unless the model needs a new block in the plan ([Execution
 | `layers` | Op-family traits (with `Backend` as supertrait), their default compositions, and the weight, state and shape descriptions they take, a module a family. No kernels, no model names | `core`, `sample` (its `base` module, for choosing tokens) |
 | `states`, `mixers`, `decoder` | Parts a model is composed of, generic over backend and format, built from op families | `core`, `layers`, each other |
 | `backend-*` | Kernels: an implementation of each family it supports, for each format it supports | `core`, `queue`, `layers`, `sample`; `quant-mlx` and `quant-fp`, each behind a cargo feature |
-| `arch-*` | One model family: config, weight names, layer order, sequence state, lowering of its own blocks, and its arithmetic contract | `core`, `layers`, the composed-model crates, `experts` for stacked records, another `arch-*` it extends, `tokens` and `chat` for its text. Without its `testing` feature, never a backend or a concrete format; with it, its made-up models take formats (`quant-mlx`, `weights-safetensors`), `experts`' stores and `testing`, and still no backend |
+| `arch-*` | One model family: config, weight names, layer order, sequence state, lowering of its own blocks, and its arithmetic contract | `core`, `layers`, the composed-model crates, `experts` for stacked records, another `arch-*` it extends, `tokens` and `chat` for its text; and `rheon`, for its adapters, with the formats its checkpoints are in. Never a backend: an adapter loads on any that has the ops its model is bounded by, and the crate's tests check by compiling which do. Its `testing` feature adds its made-up models, with `experts`' stores and `testing` |
 | Passes (`parallel-*`) | A rewrite of the plan and the lowering of the blocks it inserts | `core`, `layers` for the families it calls, `transport` |
 
 - **A backend opts in per format.** Its families are always compiled; `backend-metal` implements `rheon_layers::moe`'s traits

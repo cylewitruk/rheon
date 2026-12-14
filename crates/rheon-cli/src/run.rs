@@ -690,10 +690,8 @@ mod tests {
 
     use rheon::chat::Call;
 
-    use rheon::{
-        builder::{ReadyDense, llama::Llama},
-        cpu,
-    };
+    use rheon::{builder::ReadyDense, cpu};
+    use rheon_arch_llama::family::Llama;
 
     use super::*;
     use crate::args::{Model, Role};

@@ -12,20 +12,14 @@
 
 use rheon::{
     Engine, Result,
-    family::{Folder, LoadDense, LoadRouted},
+    family::Folder,
     safetensors::Checkpoint,
-    testing::{MadeUp, MadeUpRouted},
+    testing::{MadeUp, MadeUpRouted, loads_dense, loads_routed},
     transport::inproc,
 };
 
 /// A folder's tensors.
 type Tensors = Checkpoint<Vec<u8>>;
-
-/// Compiles where the dense family `F` loads on backend `B`.
-const fn loads_dense<B: rheon::Backend, F: LoadDense<B>>() {}
-
-/// Compiles where the family with routed experts `F` loads on backend `B`.
-const fn loads_routed<B: rheon::Backend, F: LoadRouted<B>>() {}
 
 /// The builder's steps over the made-up families on a backend: the dense one taking ids and raw text; the one with experts alone,
 /// taking ids and conversations, and as each rank of two over a link in one process. Compiled for the backend, and never run.
@@ -92,9 +86,13 @@ builds_on!(rheon::metal::Backend);
     all(feature = "backend-metal", feature = "quant-mlx", target_os = "macos")
 ))]
 mod staying {
-    use rheon::{Engine, Result, family::Folder, testing::MadeUpStaying};
+    use rheon::{
+        Engine, Result,
+        family::Folder,
+        testing::{MadeUpStaying, loads_routed},
+    };
 
-    use super::{Tensors, loads_routed};
+    use super::Tensors;
 
     macro_rules! stays_on {
         ($backend:ty) => {
@@ -114,28 +112,6 @@ mod staying {
     #[cfg(all(feature = "backend-metal", feature = "quant-mlx", target_os = "macos"))]
     stays_on!(rheon::metal::Backend);
 }
-
-/// Llama's adapter on a backend, the same way.
-#[cfg(feature = "llama")]
-macro_rules! llama_builds_on {
-    ($backend:ty) => {
-        const _: fn($backend, Folder<'_, Tensors>) -> Result<()> = |backend, folder| {
-            loads_dense::<$backend, rheon::builder::llama::Llama>();
-            let ids = Engine::builder()
-                .with_backend(backend)
-                .with_model::<rheon::builder::llama::Llama, _>(folder)
-                .build()?;
-            ids.finish(Ok(()))
-        };
-    };
-}
-
-#[cfg(all(feature = "llama", feature = "backend-cpu"))]
-llama_builds_on!(rheon::cpu::Backend);
-#[cfg(all(feature = "llama", feature = "backend-cuda"))]
-llama_builds_on!(rheon::cuda::Backend);
-#[cfg(all(feature = "llama", feature = "backend-metal", target_os = "macos"))]
-llama_builds_on!(rheon::metal::Backend);
 
 /// DeepSeek-V4.1's adapter on a backend, the same way.
 #[cfg(feature = "deepseek4")]

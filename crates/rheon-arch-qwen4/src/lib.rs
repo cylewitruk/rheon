@@ -1,11 +1,14 @@
 //! Qwen4: layers of gated delta attention, and every fourth of attention over the rows an index picks, between four streams mixed by
 //! weights of their own; n-gram embeddings before some layers; routed experts and a shared one (`qwen4_moe`, `qwen4_exp`), or a dense
-//! feed-forward layer (`qwen4`). A `Decoder` of `rheon-decoder`. The model names no backend and no weight format.
+//! feed-forward layer (`qwen4`). A `Decoder` of `rheon-decoder`. The model names no backend and no weight format; on Unix,
+//! [`family`] is the model, with experts and dense, as families of rheon's builder, with weights in MLX's affine format.
 
 #![forbid(unsafe_code)]
 
 pub mod chat;
 mod config;
+#[cfg(unix)]
+pub mod family;
 mod hash;
 mod model;
 #[cfg(any(test, feature = "testing"))]

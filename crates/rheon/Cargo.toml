@@ -27,9 +27,6 @@ quant-fp = [
 # The link between Apple hosts over Thunderbolt RDMA, for ranks on Metal: `rheon-transport-jaccl`, and the Metal backend.
 transport-apple-rdma = ["backend-metal", "dep:rheon-transport-jaccl"]
 # A family's model, and its adapter for the builder.
-glm5 = ["dep:rheon-arch-glm5"]
-llama = ["dep:rheon-arch-llama"]
-qwen4 = ["dep:rheon-arch-qwen4"]
 deepseek4 = ["quant-fp", "dep:rheon-arch-deepseek4"]
 # A made-up family that belongs to none, for tests of what builds and runs any model, on any backend.
 testing = ["dep:rheon-testing", "rheon-chat/testing"]
@@ -39,9 +36,6 @@ rheon-core.workspace = true
 rheon-backend-cpu = { workspace = true, optional = true }
 rheon-backend-cuda = { workspace = true, optional = true }
 rheon-backend-metal = { workspace = true, optional = true }
-rheon-arch-glm5 = { workspace = true, optional = true }
-rheon-arch-llama = { workspace = true, optional = true }
-rheon-arch-qwen4 = { workspace = true, optional = true }
 rheon-arch-deepseek4 = { workspace = true, optional = true }
 rheon-layers.workspace = true
 rheon-experts.workspace = true
@@ -68,14 +62,12 @@ serde_json.workspace = true
 [dev-dependencies]
 half.workspace = true
 rheon = { path = ".", features = ["testing"] }
-rheon-arch-glm5 = { workspace = true, features = ["testing"] }
-rheon-arch-qwen4 = { workspace = true, features = ["testing"] }
 rheon-chat = { workspace = true, features = ["testing"] }
-rheon-parallel-expert.workspace = true
 rheon-testing.workspace = true
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-objc2-metal = { workspace = true, features = ["MTLDevice", "MTLAllocation"] }
+[[test]]
+name = "detect"
+required-features = ["testing"]
 
 [[test]]
 name = "made_up"
