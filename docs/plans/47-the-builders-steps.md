@@ -182,10 +182,11 @@ tensors, the config, the metadata nor the call gives is an error, and one that t
   and so is a form the program isn't built with for that model.
 - **A contradiction is an error,** found before a weight is read: a call or a setting against the tensors, two matrices that a
   form can't both hold, or `config.json` against the tensors, where it describes a quantization that they aren't in. Step 3
-  begins by holding the folders rheon runs against this rule, as a conversion may have kept a setting of what it converted.
-  MLX's community conversion of GLM-5.3-Flash has one quantization in both its sections; its tensors are to be held against it.
-  rheon can't read it yet for other reasons: its experts are stacked under MLX's names, which this step's namings are for, and
-  its config gives 175 modules 5 or 6 bits, which [plan 27](27-affine-widths.md) adds.
+  begins by holding the folders rheon runs against this rule, as a conversion may have kept a setting of what it converted. The
+  conversion of GLM-5.3-Flash that rheon runs has one quantization in both its sections, 4 bits in groups of 64 for every
+  quantized matrix; its tensors are to be held against it. Another public one, the MLX community's, rheon can't read yet: its
+  experts are stacked under MLX's names, which this step's namings are for, and its config gives 175 modules 5 or 6 bits, which
+  [plan 27](27-affine-widths.md) adds.
 - **Qwen4's `bf16` becomes `Dense`,** where the program reads it as `Affine` with nothing quantized today. Its bytes must stay,
   which a test shows on each backend before the program changes.
 
