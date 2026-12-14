@@ -155,7 +155,7 @@ on the 64 GB host. Escaped copies are for a host whose room doesn't hold every p
 tuning); two hosts holding every expert stay plain. The preset is unchanged until the mixed prompts check C's wins, as they did
 for paletted copies.
 
-Not measured: what is [still open](../../plans/39-escaped-experts.md#what-is-open).
+Not measured: what is [still open](https://github.com/cylewitruk/rheon/issues/128).
 
 ## Encodings tried and not kept
 

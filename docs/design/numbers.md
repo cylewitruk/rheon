@@ -65,6 +65,12 @@ For supported models and settings. What anyone plugs in has the promises its tes
   the same bytes as the others that may do it. Two kinds of GPU may qualify for experts and not for attention; being qualified
   for experts doesn't allow moving a whole conversation there. Work goes where it is placed either way; qualification is
   measured and reported.
+- **A model in a format new to it** compiles where a backend has the layers. It counts as running once a made-up folder of it has
+  run to logits within the limits, and as running a real checkpoint once one has. Today's tests of such pairs compare the tokens
+  picked and the log probabilities of some of the likeliest, not yet all logits.
+- **A format may carry arithmetic.** `BlockFloat` rounds a product's input where `quantization_config` says `dynamic`. DeepSeek-V4.1
+  read as `Affine` leaves that rounding out and keeps those of its own code, so right is there the authors' code on the same
+  weights, unpacked, without that rounding.
 
 ### What independence needs
 

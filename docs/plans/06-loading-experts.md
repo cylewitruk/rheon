@@ -15,7 +15,7 @@ What follows is open, the first look first: the [baseline of a full pool](#choos
 
 ## Choosing victims in a full pool
 
-**Open.** At `8b0462a`, `Shared::reserve` locks the pool for `place`. For each distinct miss,
+**Open** ([#119](https://github.com/cylewitruk/rheon/issues/119)). At `8b0462a`, `Shared::reserve` locks the pool for `place`. For each distinct miss,
 `Pool::next_free` walks the slots, collecting eligible positions and keys. On a full pool `Faded` then
 scans the keys again. With M misses and S slots that can take O(M × S) work under the lock.
 
@@ -49,7 +49,7 @@ Several workers can see the same minimum. One piece counts once even when it tak
 3. Replay the same loads on asymmetric disks, then alternate live runs. Sweep pieces below and above the
    presets' 512 KiB, with guesses off and on. Report bytes requested and read per source, queue depth,
    demand p50/p95/p99 wait, wasted guesses, throughput and time per kept token. Check slot bytes and qualified
-   outputs. Keep the simpler rule if gains disappear in whole runs. [Read failures](43-mirror-failover.md)
+   outputs. Keep the simpler rule if gains disappear in whole runs. [Read failures](https://github.com/cylewitruk/rheon/issues/124)
    have their own tests.
 
 If plan 41's KV backing shares a device with experts, include both clients in the device's outstanding
@@ -66,7 +66,7 @@ reference run with the same mask, and hidden experts are never read, both tested
 What decides between rules and guesses. Today's [replay](../design/experts.md#recording-and-replay) asks what was asked at the
 recorded times.
 
-**Its clock has to react** ([plan 44](44-decode-cost.md) builds it). If a rule saves a millisecond, the next layer asks a
+**Its clock has to react** ([#125](https://github.com/cylewitruk/rheon/issues/125) builds it). If a rule saves a millisecond, the next layer asks a
 millisecond earlier. So times are worked out again from what depends on what: which experts were needed, which were guessed and
 when that guess could first be made, how long computing took, when slots were free again, and what other hosts did. A pretend disk
 gets its speed, and how that changes with many reads at once and while memory is short, from measurements of the real one.
