@@ -18,7 +18,28 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  # Whether a pull request changes more than Markdown, which no build or test reads. If not, the jobs below are skipped. `main`
+  # always runs them.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.changed.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
+        with:
+          # The pull request merged, and the base it is merged into.
+          fetch-depth: 2
+      - id: changed
+        run: |
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && git diff --quiet --no-renames HEAD^1 HEAD -- ':(exclude)*.md'; then
+            code=false
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   lint:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
@@ -32,6 +53,8 @@ jobs:
 
   # Builds the workspace's tests once; the shards below run them.
   build:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
@@ -78,6 +101,8 @@ jobs:
 
   # Crates outside the workspace: a foreign expert, and the benchmark's programs on the CPU.
   outside:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
@@ -107,6 +132,8 @@ jobs:
   # Clippy on each feature of each crate alone, and on none: code that only one feature uses is dead without it, which
   # `--all-features` hides. One run per feature, never their combinations.
   features:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
@@ -121,6 +148,8 @@ jobs:
 
   # Reading experts past the cache on Linux: direct reads on the runner's own file system, which takes them.
   linux-reads:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
@@ -141,6 +170,8 @@ jobs:
 
   # The program on Linux: `run` of a made-up dense folder alone on the CPU, and the program's other tests there.
   linux-program:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
@@ -154,12 +185,16 @@ jobs:
       - run: cargo clippy -p rheon-cli --all-targets -- -D warnings
       - run: cargo nextest run -p rheon-cli --no-fail-fast
 
-  # The check that `main` requires: passes only if every job above did.
+  # The check that `main` requires: passes only if every job above did, or all were skipped as only Markdown changed.
   ci:
     if: always()
-    needs: [lint, build, test, outside, features, linux-reads, linux-program]
+    needs: [changes, lint, build, test, outside, features, linux-reads, linux-program]
     runs-on: ubuntu-latest
     steps:
-      - run: '[ "$(jq -r ''[.[].result] | all(. == "success")'' <<< "$NEEDS")" = true ]'
+      - run: |
+          jq -e '
+            (if .changes.outputs.code == "false" then "skipped" else "success" end) as $want
+            | .changes.result == "success" and (del(.changes) | all(.[]; .result == $want))
+          ' <<< "$NEEDS"
         env:
           NEEDS: ${{ toJSON(needs) }}
