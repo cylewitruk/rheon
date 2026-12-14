@@ -104,7 +104,7 @@ A result counts [only at real sizes](../design/numbers.md#measure-first).
 | F | **Reading the weights early enough** that loads are hidden | Open |
 | G | **What the GPU waits for** between kernels | [Around a call](../benchmarks/backends/launches-on-metal.md#where-a-call-waits). Between kernels: open |
 | H | **Newer GPUs' matrix hardware,** when there is one | Open |
-| I | **Relaxed math,** per kernel: Metal may join and reorder sums there. Strict and relaxed builds of the same kernels, with their other choices kept (`fast::exp`, contraction), for speed and for how far they are from the exact answer. A relaxed kernel is another arithmetic, with its own checks, for backward passes too | [No faster](../design/backends.md#kernels) for products of experts. Other kernels, accuracy and backward passes: open |
+| I | **Relaxed math,** per kernel: Metal may join and reorder sums there. Strict and relaxed builds of the same kernels, with their other choices kept (`fast::exp`, contraction), for speed and for how far they are from the exact answer. A relaxed kernel is another arithmetic, with its own checks, for backward passes too | [No faster](../design/backends.md#kernels) for products of experts, and settled there. Other kernels, accuracy and backward passes: open |
 | J | **Keeping memory in place:** residency sets, `mlock` of the slots, and neither, with the same slots, budget and recorded accesses, larger than memory and under pressure. What was really locked, page-ins and p95 gaps are recorded, as the system may put residency off. The system's limit on wired memory stays as the user set it | [Residency sets](../benchmarks/experts/memory-kept-ready.md), with every expert loaded. `mlock`, and all of it under pressure: open |
 
 ## Order

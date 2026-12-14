@@ -116,12 +116,9 @@ together; ordering experts by use goes further.
 ## Not measured, or not explained
 
 - What steps of 3 to 127 rows, such as short follow-ups, pay for guessing up to 8 experts a row.
-- Why `Disks` was [slower in whole runs](../benchmarks/experts/reading.md#disks-against-the-trials-reader) than the trial's
-  reader, by about 2 ms a token, and whether it still is since reads are of whole blocks.
 - How long a needed read waits while the disk is busy: reads that the disk already has still come first.
 - Guesses of Qwen4's experts on two hosts whose stores don't hold them all. On one host they [gain
   little](../benchmarks/experts/guesses-on-one-host.md).
-- Why layers 26 to 28 are [hard to guess](../benchmarks/experts/later-layers-routers.md) from far.
 
 ## Tests
 

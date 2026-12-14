@@ -63,8 +63,6 @@ and time the uninstrumented workload. Report the effect on both the kernel and w
   self-hosted runner on a rented GPU, which in a public repository must only run trusted pushes, never pull requests from forks.
 - **Speed.** A rented GPU of a stated public class, the same one for every run of a comparison, with its driver and versions recorded.
 - **Development.** Anywhere: everything but the GPU tests builds and runs without a device.
-- **Jobs.** A job without a device shows GPU tests as skipped; a GPU job fails on any error starting the device or compiling a
-  kernel. CI has no GPU job yet.
 
 ## What memory of its own changes
 

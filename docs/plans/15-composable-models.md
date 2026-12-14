@@ -169,13 +169,11 @@ as much as speed is. What still needs a fork:
 - **Promises are labels, not locks.** Something that changes answers, depends on timing or has no tests *runs*. It loses the
   [promises](../design/numbers.md#promises) it can't keep, and the engine can say which and why. An `Exact` mode is the one that
   refuses, and it is asked for. Neither is built.
-- **Unstable is better than closed.** What isn't settled is behind a feature named `unstable`, not private.
 
 ## What it costs
 
 | Cost | To do |
 | ---- | ---- |
-| Compile time, size of the program | Measured: two presets, before and after each step. Not done for any step yet |
 | Compiling kernels when loading | Kept on disk. Measured |
 | Combinations nobody tests | Presets are tested. Each choice is tested alone against public code |
 | Too general, too early | Macros for wrappers come when the families show what repeats |

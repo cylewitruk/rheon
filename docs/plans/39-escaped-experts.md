@@ -25,9 +25,7 @@ What follows is open.
 **Not yet reported** for the [runs there are](../benchmarks/experts/escaped-experts.md#through-the-engine), and wanted in the
 next: two hosts' launches and steps a token; loads, and reads straight into slots, per disk; the GPU's waits for experts; the rows
 each expert served per prompt chunk; the routing host's cached pages; time to the first token cold; the peak of a call's own
-scratch when it decodes first. Not looked into: why escaped products of 12 rows an expert [take longer in place than
-16](../benchmarks/backends/escaped-products.md#in-place-against-decoded-first-as-built), and the replay of the store's recordings
-at the slots that records as built give (5,617 and 8,894, where it was run for 5,657 and 8,958).
+scratch when it decodes first.
 
 **Tests not written yet.** Both work in parts today:
 

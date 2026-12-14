@@ -42,8 +42,4 @@ The manifest's version and codec are there so that later layouts need no new mec
   unmigrated peer [gave them](../benchmarks/experts/contiguous-copies.md#on-every-disk-and-on-both-ranks).
 - **Where decoding starts on a serving rank,** exactly: the routing rank's mark, matched to the first decoded exchange that the
   serving rank answers. Today it is inferred.
-- **Why a new copy reads so much faster** than the checkpoint's old shards on one external disk, also with aligned reads
-  ([6.2 against 3.2 to 3.5 GB/s](../benchmarks/experts/aligned-reads.md#before-building)): its age, allocation or order.
 - **Why whole records are [slower](../benchmarks/experts/whole-records.md).**
-- **The tool with checksums on one thread,** timed to the disk of its [other three
-  timings](../benchmarks/experts/contiguous-copies.md#on-every-disk-and-on-both-ranks).

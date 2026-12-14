@@ -132,8 +132,6 @@ same arithmetic). If not, it stops. (A cold prompt of 100,000 tokens may take mi
 - **Cost:** marks on against marks off is a comparison like any other. If they cost more than 1% of a token, fewer are sampled.
 - **Time per kernel** comes from a diagnostic mode: GPU counters where the GPU has them, or a command buffer per kernel (Metal's timed queue can do that for a benchmark; no engine does). It changes totals, so it is never used for them.
 
-The reference's own profile is taken with its own tools, and uses the same names.
-
 Use these measurements to [predict changes in decode time](44-decode-cost.md) and check them on held-out runs.
 
 ## Quality test
@@ -170,7 +168,7 @@ Cases and captures, marks, workloads and the quality test are each a piece that 
 | 1 | Cases, captures and comparing, with made-up weights | CPU only |
 | 2 | Marks and critical paths, on invented marks | CPU only |
 | 3 | The observer of named buffers in the engine | 1 |
-| 4 | Captures and the reference's profile | Free hosts |
+| 4 | Captures | Free hosts |
 | 5 | Quality tasks and their baseline | Free hosts, and the decisions below |
 
 ## For the maintainer to decide

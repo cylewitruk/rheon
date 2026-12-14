@@ -54,8 +54,6 @@ next to loading experts:
   part.
 - **One read-back of the experts' input** per layer, or each peer's rows packed straight into its send buffer. Today each exchange
   reads the rows back. To measure with more than one peer.
-- **A combine committed ahead,** which waits on the GPU and checks a status before it reads the reply, if that pays. An event alone
-  can't skip work: setting it lets everything after it run.
 - **Splitting the picks on the GPU,** only where a layer's experts are in memory.
 
 ### Reply slot size
@@ -108,9 +106,7 @@ delay and time per kept token. Keep the dependency decision separate from buffer
 
 Two hosts gave one host's tokens on GLM-5.3-Flash and Qwen4. Whether they give the *same bytes* for experts' results, at the
 layouts and sizes that are used, isn't compared directly: run the expert fixtures on each host. Where results differ, the report
-says so, and the run goes on ([qualification](../design/numbers.md#qualification)). For the report, the ranks' check of each other
-before the first step would also tell the kind of GPU. It was to agree on the largest message and how many may be on the way, too; nothing
-has needed that so far.
+says so, and the run goes on ([qualification](../design/numbers.md#qualification)).
 
 ## Tests not written yet
 

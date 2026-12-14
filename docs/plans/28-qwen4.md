@@ -83,8 +83,6 @@ out for such calls, while still keeping its raw and pooled keys. The bytes must 
   and so Qwen4, has the host's decision only. [Guessing ahead](07-guessing-ahead.md) has the scheduler's side.
 - **GLM-5's pairs.** GLM-5 keeps its waiting row and its count of pairs in a state of its own; `Paired` in `rheon-states` is the shared
   form, for when [GLM-5 is on the decoder](45-reduce.md#after-this-plan).
-- **The index on the CPU** projects its raw keys, and turns its pooled keys, into buffers of its own and copies them into its state; a
-  decode of one sequence could write them in place.
 - **A failing read of table rows** is tested in the store (`rheon-experts-ssd`'s `tests/tables.rs`). No test shows that the
   model's step then publishes nothing.
 - **The streams' gates and mixes with `f32` activations** aren't held against the authors' code: their fixtures have `bf16` ones only.
