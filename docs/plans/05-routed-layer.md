@@ -100,10 +100,8 @@ For one row and GLM-5's layers on Metal. What isn't linked is an estimate or a c
 | Scratch that its launches write whole is zeroed | [1 to 2%](../benchmarks/backends/launches-on-metal.md#ideas-tried) of a call | `alloc_unset` in Metal's families |
 | The caller waits for a completion handler | [2 to 3%](../benchmarks/backends/launches-on-metal.md#ideas-tried) of a call | A shared event. The handler still tells of failure, and ends grants and leases |
 | Commands are encoded anew each step (27) | | Encoded once, as indirect commands, with new tables |
-| Small things: names of kernels joined and looked up under a lock, grids checked, and tables and views made at each launch; barriers for views that don't say their part; an encoder for every copy; waking everybody at each release; a signal for a part whose completion nobody waits for; residency and freed memory handled while completions are | 1 to 5 µs a layer for the first three; the others to count | |
 
-After these, as it may change an answer: an expert's packed rows interleaved, so that a tile reads memory in order. And to measure: the
-first touch of an expert just loaded into memory that is kept ready.
+To measure: the first touch of an expert just loaded into memory that is kept ready.
 
 ### Starting early, and long prompts
 
@@ -120,8 +118,7 @@ The GPU goes on into the next layer although a pick was missing, and what follow
 The CPU loads what was missing, and records again from that layer. It is for models that nearly fit: several layers in a row have all
 they need [seldom on two hosts, often where nearly all fits](../benchmarks/experts/picks-already-loaded.md). Not known: what a retry costs,
 and whether a layer's state may be written twice in one step (appended rows may; others are to be shown). A plan of its own, after those
-numbers. So is **"go" from inside submitted work:** the GPU would wait for the CPU in the middle of a submission, which saves one more
-round trip, but memory would have to change hands at each such point, and Metal stops work that waits too long.
+numbers.
 
 ## Judged by
 

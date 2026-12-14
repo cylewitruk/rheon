@@ -95,5 +95,5 @@ The first token comes from the prompt; the first call only hands it over (0 ms).
 the next: a cold start, with nothing guessed or loaded before it. Building kernels isn't the cause: 33 built during the prompt took
 11 to 21 ms in all. Qwen4 shows no such step. The time to the first token is the prompt's, about 14 s for 283 tokens.
 
-Asking for the routing rank's own experts as soon as a layer's picks are split between the ranks, instead of at their own block, can
-save at most what passes between the two: 0.6 ms a token, measured in the trial. Not tried.
+From the split of a layer's picks between the ranks until the routing rank's own block asks for its experts, 0.6 ms a token pass,
+measured in the trial.
