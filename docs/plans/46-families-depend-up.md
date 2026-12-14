@@ -91,6 +91,9 @@ and a crate of its own, which depends on the one it grew from, if its blocks or 
 `rheon-arch-qwen35`. Which of these a release is, is found when it is ported, against its public code. Nothing here says that
 `rheon-arch-glm5` runs every GLM-5; it says where each would go.
 
+[Plan 47](47-the-builders-steps.md) takes this further: a model's type apart from its family's, and an adapter no longer a type
+for each form.
+
 ## Families listed once
 
 `detect` is generic over a list of adapters, a tuple, as passes are. It keeps what it does today: a name given by the caller skips
