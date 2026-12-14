@@ -35,7 +35,7 @@ No other crate changes: a format's width is a value of its parameters, read from
 | 3 | MLX's kernels on Metal at 3, 5 and 6 bits | Raw output bytes equal MLX's on the same GPU (*Replay*), at a pinned MLX revision, dispatch and device |
 | 4 | rheon's own kernels, alone and through the picked and routed wrappers | Equal to MLX's kernels or the CPU, as each kernel already promises at the other widths; split and fused routes agree bitwise |
 | 5 | A made-up model at 3 and at 6 bits | Runs to logits within the limits |
-| 6 | The mixed Qwen3.8 checkpoint ([plan 26](26-qwen38.md), step 8) | Its first layer against the authors' code on the dequantized weights |
+| 6 | The mixed Qwen3.8 checkpoint ([plan 26](26-qwen38.md), step 6) | Its first layer against the authors' code on the dequantized weights |
 
 ## Speed
 

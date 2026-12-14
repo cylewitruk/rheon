@@ -7,8 +7,8 @@ greedy settings, through both, on Metal.
 same binaries on both hosts (sha256 `f5411850…`, `a7a4967a…`, `0865c4a7…`), as `lead` and `helper` on two. Hosts: an Apple silicon
 host with 48 GB alone; on two, a 64 GB host routes (its desktop in use, its file cache not purged) and the 48 GB host serves over
 Thunderbolt RDMA, its file cache purged before every run. Each setup at its tuning: Qwen4-35B-A3B `bf16`
-(`Qwen/Qwen4-35B-A3B@849378c8`) alone at 24 GiB, escaped copies on both disks ([plan
-39](../../plans/39-escaped-experts.md#the-48-gb-host-alone)'s C), and on two hosts at 33 and 31 GiB, plain copies, split 52/48,
+(`Qwen/Qwen4-35B-A3B@849378c8`) alone at 24 GiB, escaped copies on both disks ([their
+record](../experts/escaped-experts.md#the-48-gb-host-alone)'s C), and on two hosts at 33 and 31 GiB, plain copies, split 52/48,
 every expert preloaded (its A), its layer that guesses on; GLM-5.3-Flash, 4 bits, paletted copies at 40 and 33 GiB, drafts on
 ([paletted copies](../experts/paletted-two-hosts.md), arm C). Each family's reference ids: Qwen4's `01-short` (33
 ids, 512 tokens, no warm-up) for decode and `02-long` (2,266 ids after a one-token warm-up, 32 tokens) for the prompt; GLM-5's

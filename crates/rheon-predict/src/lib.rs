@@ -1,8 +1,7 @@
 //! Guesses of what a model will ask for next.
 //!
 //! [`Lookahead`] guesses later layers' experts with their own routers, on the rows an earlier layer's router saw, and asks a store
-//! for them as guesses, held until their layer asks for its own. Each router ranks as the model's route does ([`Gate`]). See plans
-//! 6 and 7.
+//! for them as guesses, held until their layer asks for its own. Each router ranks as the model's route does ([`Gate`]).
 
 #![forbid(unsafe_code)]
 

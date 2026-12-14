@@ -11,7 +11,7 @@ can load again. This plan asks when the same load can finish from another source
 1. Keep short reads that make progress and retries of `Interrupted` in the file reader. Exercise its existing
    aligned-to-buffered fallback separately. Classify the remaining errors before retrying. Start with a
    recoverable device I/O error. Never retry an unexpected end, bad range, layout or identity mismatch.
-2. Follow [plan 6's failure rule](06-loading-experts.md#requests). Retain the fill and its pending completion.
+2. Follow [the store's failure rule](../design/experts.md#expert-slots-and-leases). Retain the fill and its pending completion.
    Drain every piece of the first attempt and release its busy reservations before retrying. Make the decision
    at the load boundary, before `Whole::finish` publishes the result, and likewise for synchronous loads.
    A worker holding a piece must never wait for the other pieces to finish. Today's workers retain only
@@ -22,7 +22,7 @@ can load again. This plan asks when the same load can finish from another source
    caller cancels. An abandoned load never retries.
 4. Reread the entire record from the chosen source, recomputing its file ranges and bypassing normal
    per-piece source selection. Overwrite every tensor byte. For a canonical record hash, zero the gaps as
-   in [plan 32](32-aligned-reads.md#contiguous-copies). A reused slot's padding can contain arbitrary bytes.
+   in [a copy's](../design/experts.md#contiguous-copies). A reused slot's padding can contain arbitrary bytes.
 5. Finish the fill once, after all writers have stopped and the result has been checked. On failure every
    waiter sees the original source, range and cause, plus the retry's failure if attempted. Count both
    attempts, their bytes and time by source, including recoveries.

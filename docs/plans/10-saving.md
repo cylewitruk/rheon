@@ -21,7 +21,7 @@ covers temporary backing for live caches. Those files cannot restore a conversat
 | ---- | ---- |
 | **Model** | Its [lasting identity](../design/training.md#model-identity): weights, config, expert map, mask, adapters, limits |
 | **Arithmetic** | Its name and version, the activation type and the hardware profile |
-| **Branch** | Name and version; its tokens; tokens read. Also, unless its [independence](00-numbers-and-speed.md#promises) is proven: the kinds of steps, cuts, drafts and accepted counts, as [plan 4](04-turns-and-prefixes.md#what-a-branch-remembers) keeps them |
+| **Branch** | Name and version; its tokens; tokens read. Also, unless its [independence](../design/numbers.md#promises) is proven: the kinds of steps, cuts, drafts and accepted counts, as [plan 4](04-turns-and-prefixes.md#what-a-branch-remembers) keeps them |
 | **What is held** | Nothing, scores, a picked token, or the end |
 | **Recurrent layers** | State and window |
 | **Attention layers** | Keys, finished blocks, and the unfinished block's parts |
@@ -38,7 +38,7 @@ Only rows in use are saved, so a file can be loaded into another kind of cache.
 
 | The file | Result |
 | ---- | ---- |
-| Same model, and the same arithmetic on hardware that is [qualified](00-numbers-and-speed.md#promises) for it (portable arithmetic: any qualified hardware) | Goes on exactly |
+| Same model, and the same arithmetic on hardware that is [qualified](../design/numbers.md#promises) for it (portable arithmetic: any qualified hardware) | Goes on exactly |
 | Same model, other arithmetic | Not loaded. `rebuild(file)` reads the recorded words again instead, also where this arithmetic would have picked another, and works out new scores. The caller has to ask for it, because later words may differ |
 | Other model | Refused |
 | Newer format | Refused, with its version in the error |

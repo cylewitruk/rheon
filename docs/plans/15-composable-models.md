@@ -1,133 +1,74 @@
 # Composable models
 
-The engine is already composed: stores, policies, parallelism, guessing. A *model* isn't. GLM-5 is one crate that wires its own attention, router and experts together, and the layer families have its shapes. This plan takes models apart, before more is built on them.
+A model is a list of choices, and a ready-made model is a named list. What goes together is checked by types. Anyone can replace one
+choice, or add their own, from their own crate. What isn't chosen costs nothing, and a new choice is fast without a kernel of its own
+wherever that is possible.
 
-**Goal:** a model is a list of choices. A ready-made model is a named list. Every slot has [ready-made choices](../design/ready-made.md), and what goes together is checked by types. Anyone can replace one choice, or add their own, from their own crate. What isn't chosen costs nothing, and a new choice is fast without a kernel of its own wherever that is possible.
+**Built:**
 
-## Two kinds of choices
-
-| | Decided by | Replacing it | Examples |
-| ---- | ---- | ---- | ---- |
-| **What the model is** | The weights | Makes another model, with another identity, even if the shapes fit (another activation, say). Shapes that don't fit can't be loaded | Attention, word order, experts, shortcuts |
-| **How it is run** | The user | Keeps the answers, or says that it doesn't | Weight format, activation type, where sums are kept, caches, guessing, hosts, kernels |
-
-They are separate lists, so that nobody changes a model by tuning its speed.
-
-## What a model is
-
-| Slot | Choices |
+| | Described in |
 | ---- | ---- |
-| **Mixer** | See below |
-| **Feed-forward** | Dense, or a routed branch with or without a shared one beside it |
-| **Shortcut** | One stream, several; norms before, after or both |
-| **Ends** | Embedding, its scale; head, tied or not; squashed scores |
-| **Layers** | Which kinds there are: an enum, checked when the model is loaded. *Which layer has which* is data from the config |
+| The slots, their rules and the ready-made choices of each | [Ready-made parts](../design/ready-made.md) |
+| A decoder made of parts, any list of them a layer; states that one part writes and others read; a replaced expert or route kept through a split over hosts; experts of one layer stored in different layouts | [Crates](../design/crates.md), [execution](../design/execution.md#step-ir), [experts](../design/experts.md#catalog-and-records) |
+| Settings in layers, taken strictly, with what nobody read listed; which model a folder is; the builder | [Composition](../design/composition.md#builder) |
+| Trained adapters, as terms beside a logical product | [Training](../design/training.md) |
 
-**A type or a number?** A type if it needs other code or other state. A number if only a size changes: heads, widths, epsilons, thresholds, a window's length.
+What follows is open. Each part can be taken alone; the [order](#order) is at the end.
 
-### Mixers
+## Experts of one model, stored differently
 
-Three contracts, as "what is read" alone isn't enough: a window may have dropped rows, some entries exist only once a group is complete, and a layer may read what another one keeps.
-
-| Contract | Says | Examples |
-| ---- | ---- | ---- |
-| **State** | What a step adds, and when it becomes visible. One writer and one commit per step; other layers are named as readers. Whether it can be cut, or must be replayed | Keys and values, shared by heads, latent; a window; compressed groups; a recurrent state |
-| **Sources** | Which rows of which state a row may read | All, a window, blocks, the choice of an index, recent rows *and* compressed ones |
-| **Combine** | Scores, how they become weights, the sum | Softmax, with a learned sink or not; norms of queries and keys; rotation, on the projections that have positions |
-
-Recurrent mixers (delta, gated, selective scan) are a state transition, without sources.
-
-### Routed branches
-
-| Part | Choices |
-| ---- | ---- |
-| Around the branch | Nothing, or one projection into a smaller space before and one back *after* combining. Routing and the shared branch keep the original input |
-| `Score`, `Pick`, `Weigh` | Sigmoid, softmax; best few, in groups, by a table of tokens; normalized over the picks or not. A hook may mask experts *before* they are ranked |
-| `Expert` | Its matrices, biases and packing, and its formula |
-| `Combine` | The order and the roundings |
-
-**The `Expert` type goes everywhere an expert goes:** into the catalog, the check of its record, local runs, and the host that serves it to another. A pass gets it with the catalog, so a replaced expert can't turn back into the preset's when experts are split over hosts.
-
-### Mixed experts
-
-Experts of one layer may be stored in different ways: 8 bits for some, 2 for others, unquantized, or in a format of somebody's own.
+An expert of a layer may have a layout of its own (bits, group size), and Metal runs a layer's unlike layouts. Not built:
 
 | | Today | Then |
 | ---- | ---- | ---- |
-| **Layout** (bits, group size, type of the scales) | Per matrix, but every expert of a layer needs the same | Per expert. The catalog holds a layout for each, and a record's check uses its own |
 | **Format** (MLX's, GGUF's, …) | One per model | A sum of formats, as a type: `OneOf<(Affine, Mine)>`. An expert says which it has |
-| **Shape** (other widths, a pruned expert) | One per layer | Per expert, if it keeps the branch's input and output |
-| **Slots of a store** | All as large as the largest record, so a 2-bit expert would take an 8-bit one's place | Classes of sizes, each with slots, or one region that is divided. Measured against each other. Taking the smallest slot that fits can strand a request, as a small expert may sit in the only large one: assign before pinning, or finish small ones in a wave of their own. A store of one's own can divide a region today ([blocks](../design/backends.md#what-every-backend-provides)); none of rheon's does |
+| **Shape** (other widths, a pruned expert) | One per layer | Per expert, if it keeps the branch's input and output. A launch takes experts of one shape, scratch is sized per group, and each output returns to its pick's place |
+| **Slots of a store** | All as large as the largest record that the rank holds, so a 2-bit expert takes an 8-bit one's place | Classes of sizes, each with slots, or one region that is divided ([blocks](../design/backends.md#what-every-backend-provides); an arena in the tests does it, rheon's stores don't). Measured against each other. Taking the smallest slot that fits can strand a request, as a small expert may sit in the only large one: assign before pinning, or finish small ones in a wave of their own |
 | **Rules of a cache** | Count experts | Count bytes, and the time to read them |
-| **Kernels** | Already a product per expert, but one shape, scratch size and arithmetic for a whole call | Grouped by what a launch can do: shapes, the layout of *each* matrix, arithmetic. Scratch is sized per group, and each output returns to its pick's place |
-| **Order of adding up** | The route's | The same: it doesn't depend on layouts |
-| **Room** | Any free slot fits | The next record must fit on the host that owns it. Enough free bytes in all isn't enough |
+| **Who has which layout** | What a checkpoint or a copy stores | Also a list that a converter writes |
 
-**Which expert has which layout** is data: a checkpoint's own, or a list that a converter writes. It is part of the model's identity.
+**Several versions of one expert,** say 8 bits in memory and 2 on disk. A rule picks one: by its place in the route, by layer, or
+by what happens to be loaded. The last makes answers depend on timing, so such an engine isn't labelled
+[*Repeatable*](../design/numbers.md#promises), and a replay of it needs the recorded decisions.
 
-**Several versions of one expert,** say 8 bits in memory and 2 on disk, are possible as well. A rule picks one: by its place in the route, by layer, or by what happens to be loaded. The last makes answers depend on timing, so such an engine isn't labelled *Repeatable*. A replay of it needs the recorded decisions.
-
-A version is chosen **per pick, once:** two rows may want different versions of one expert in the same step. Routing keeps the expert's id. The version that was chosen goes with the pick: through the reader, the lease, a request to another host and its retry. Today's requests are grouped by id alone; a key would be the expert and its version, while routes, masks, ties and ownership keep the original id. A rule that depends on what is loaded gets a view of the store, which says what is ready and what is still being read.
+A version is chosen **per pick, once:** two rows may want different versions of one expert in the same step. Routing keeps the expert's
+id. The chosen version goes with the pick: through the reader, the lease, a request to another host and its retry. Today's requests are
+grouped by id alone; a key would be the expert and its version, while routes, masks, ties and ownership keep the original id. A rule
+that depends on what is loaded gets a view of the store, which says what is ready and what is still being read.
 
 ## Presets and overrides
 
 ```rust
-/// A model's choices.
-pub trait Model<B: Backend> {
-    type Layers;   // an enum of layer kinds
-    type Shortcut;
-    type Ends;
-    // …
-}
-
-/// Ready-made, and a way to run it. `Bits` is checked when weights are loaded: every quantized matrix has them, or is listed.
-pub struct Glm53Flash;
-pub type Glm53Flash4Bit = Run<Glm53Flash, Affine<Bits<4>>, Bf16>;
-
 /// Somebody else's: one choice inside one of its choices is another, the rest is the preset's.
 type Mine = WithExpert<Glm53Flash, MyExpert>;
 
-let engine = Engine::builder()
-    .with_backend(metal::Backend::new()?)
-    .with_model::<Glm53Flash4Bit>()
+let engine = Engine::for_model::<Glm53Flash>()
+    // …
     .expert::<MyExpert>()                     // as `WithExpert`
+    .config(|c| …)                            // the last word over what the file says
     .hook(AfterMixer, Steering::new(/* … */))
     .adapter(Lora::load(&path)?)
-    .load(&dir)?                              // everything is decided before weights are read
     .build()?;
 ```
 
-- **One trait with a named type per slot,** because an alias with a dozen parameters can't be read. A wrapper replaces one slot and forwards the others, so a model with several kinds of layers keeps them.
-- **One public type runs all of them,** `Composed<M>`. A model crate is a config, names of tensors and a preset.
-- **Config.** Each choice reads its own part. If a config asks for something else than the type has, loading says so, with both named, and stops, unless the caller overrides the value.
-- **Model identity** covers every choice, adapter (its contents, targets and order) and hook that can change answers. Saved states and caches of another are refused.
-- **A program that doesn't know its model in advance** picks among the presets that were compiled in. That is a `match` on the config, in one place, or the later `rheon-dyn`.
-
-## Settings
-
-All settings are read in one way, with the `config` crate: a model's `config.json`, and rheon's own.
-
-| Step | What happens |
-| ---- | ---- |
-| 1 | **Layers:** defaults, files (JSON, TOML), the environment, code. A later one wins |
-| 2 | **Nothing is converted.** The result is taken as it is, as a `serde_json::Value`. `config` by itself would turn 2.7 experts into 3 |
-| 3 | **Strictly into structs,** with `serde`. A wrong value is an error that names the setting (`serde_path_to_error`) |
-| 4 | **What nobody read** is listed (`serde_ignored`). It isn't refused: a model's file has many settings that don't matter here |
-
-| Rule | Why |
-| ---- | ---- |
-| A model's crate has only structs. Reading is the facade's, behind a feature | Anyone can bring settings from elsewhere, and a program without files needs no `config` |
-| Layers for a model are given on purpose: `.config_layer(…)`. The environment is read only if the program asks for it, under a prefix of its own | A stray variable shouldn't change a model |
-| Names in the environment are in lower case, so a setting with a capital letter can't be set there. It shows in the list of what nobody read | That is how `config` reads them |
-| Changed settings are part of the model's identity | They make another model |
-| A setting that is there twice in one file: the last one counts | As in Python, which wrote most of these files |
-| No `untagged` enum around a whole document, as GLM-5's has today | It hides which setting was wrong, and what nobody read |
-
-**Names and defaults of a model's settings** come from the authors' code, as there is no official schema that we found. `generate.py` writes theirs down, with the default values, and a test compares them with ours. Each is on one of three lists: read, refused, or doesn't matter here. So a new one is noticed when the version of their code changes.
+- **A wrapper replaces one slot and forwards the others,** so a model with several kinds of layers keeps them. `Model` names a type per
+  slot, and GLM-5's `Parts` can be replaced from outside; no wrapper is built, nor any of these steps of the builder.
+- **A model's config can be overridden,** by layers given on purpose and by code. If a config asks for something else than the
+  type has, loading says so and stops today; the caller's value then counts. What is merely unusual isn't refused.
+- **Model identity** covers every choice, changed setting, adapter (its contents, targets and order) and hook that can change answers.
+  Saved states and caches of another are refused. Today ranks compare configs, and a sequence of another model is refused.
+- **GLM-5 is an architecture of its own,** not a list of these choices ([reduce](45-reduce.md#after-this-plan)). Its bytes don't change
+  when it becomes one: today's tests, with Replay, decide.
+- **Every setting of the authors is on one of three lists:** read, refused, or doesn't matter here. `generate.py` writes theirs
+  down, with the default values, and a test compares them with ours, so that a new one is noticed when the version of their code
+  changes. Llama has that test; the other families don't.
+- **No `untagged` enum around a whole document,** as it hides which setting was wrong, and what nobody read. GLM-5's and Qwen3.5's
+  configs have one.
 
 ## Kernels: composed, too
 
-A GPU is fast when several steps happen in one kernel, with no waiting and no scratch memory in between. Composing only in Rust would lose that. So kernels are composed as well.
+A GPU is fast when several steps happen in one kernel, with no waiting and no scratch memory in between. Composing only in Rust loses
+that. So kernels are composed as well.
 
 | | What a new choice is | What its author writes | Speed |
 | ---- | ---- | ---- | ---- |
@@ -136,22 +77,27 @@ A GPU is fast when several steps happen in one kernel, with no waiting and no sc
 | **3** | Another loop, or other memory: a new scan, a new cache | A kernel, with the recording interface | What they make of it |
 | **4** | Anything, for now | Nothing but the steps' order | More launches and scratch. Good enough to be right, and to compare with |
 
+Built: row 1; row 4 for experts (`ByParts`) on the CPU and CUDA, not on Metal; and steps from scores to weights, which Metal's
+attention interprets from a list of its own. The CPU does all of it with generic Rust.
+
 - **Where the line is:**
 
   | Choice | Row |
   | ---- | ---- |
   | Gemma's GELU in a gated expert | 2: the end of an existing kernel |
-  | Llama's rotation | 2, if the template has both channels of a pair |
-  | gpt-oss's sink | 2, if it enters the softmax's maximum and sum exactly once, also when keys are cut into tiles |
-  | Gemma 3n's shared cache | 1 for the kernel. The plan binds another state |
+  | Llama's rotation | 2, if the template has both channels of a pair (built as a launch of its own) |
+  | gpt-oss's sink | 2, if it enters the softmax's maximum and sum exactly once, also when keys are cut into tiles (built in the kernel) |
   | DeepSeek-V4's compression, Mamba's scan | 3 |
 
-- **How.** New formulas are put into the *text* of a template, with named holes. Choices that the text already has are *function constants*. Function tables aren't used: they call indirectly. rheon compiles its kernels from text on first use already.
-- **A piece is trusted code,** as a kernel is. Types say nothing about its effects, so it declares what it reads, writes and waits for, and is compiled with the same rules for roundings and joined operations. Anyone can run one. It gets labels once it was compared with "by parts".
-- **What is cached.** Today pipelines are kept in memory, per device. Then also on disk, in the GPU's own archive, and made anew if it doesn't fit. The key is what changes code: the text and its headers, options, entry point, constants, pipeline settings. Sizes and weights aren't in it. Reported: how many pipelines, and the start, cold and warm.
+- **How.** New formulas are put into the *text* of a template, with named holes. Choices that the text already has are *function
+  constants*. Function tables aren't used: they call indirectly.
+- **A piece is trusted code,** as a kernel is. Types say nothing about its effects, so it declares what it reads, writes and waits
+  for, and is compiled with the same rules for roundings and joined operations. Anyone can run one. It gets labels once it was
+  compared with "by parts". It is part of the arithmetic profile, as the order of operations can change with it.
+- **What is cached.** Pipelines are kept in memory, per backend. Then also on disk, in the GPU's own archive, and made anew if it
+  doesn't fit. The key is what changes code: the text and its headers, options, entry point, constants, pipeline settings. Sizes
+  and weights aren't in it. Reported: how many pipelines, and the start, cold and warm.
 - **Measured** against a hand-written kernel of the *same* formula, for decoding and prompts apart.
-- **The CPU** does the same with generic Rust, inlined.
-- **A piece is part of the arithmetic profile,** as the order of operations can change with it.
 
 ```rust
 /// A way to run part `P` on backend `B`. A type of its own, so that anyone can write one.
@@ -164,19 +110,25 @@ pub trait Runs<B: Backend, P: Part> { /* … */ }
 | `By<ByParts, P>` | Built of small steps that every backend has |
 | `By<MyKernels, P>` | Somebody's own |
 
-- The way is named in the type, never picked silently.
+- The way is named in the type, never picked silently. Experts have this today (`RunsExperts`: `Own`, `ByParts`), and nothing else.
 - A kernel is `Self`, because Rust refuses `impl Fused<Part<Mine>> for Metal` in a third crate.
-- **Somebody's own kernel on Metal needs a public way to record.** It names each buffer and whether it is read or written, as ours do. A kernel could still write where it said it reads, or past the end, so recording one is `unsafe` in the backend's crate: its author promises what it does. Ours stay behind safe calls, and core and the layers stay without `unsafe`. That interface is private today.
+- **Somebody's own kernel on Metal needs a public way to record.** It names each buffer and whether it is read or written, as ours
+  do. A kernel could still write where it said it reads, or past the end, so recording one is `unsafe` in the backend's crate: its
+  author promises what it does. Ours stay behind safe calls, and core and the layers stay without `unsafe`. That interface is
+  private today.
 
 ## Plans
 
-1. **One open role,** `Part`. Its owner is resolved once, when the plan is made, and not by asking lowerers in turn. It declares operand kinds and types, the states it reads and writes, and where it may run.
-2. **Reads beyond activations.** A step's inputs are tokens, positions and what the model adds (inputs for every layer). A role names which of them it reads as well, so a route may depend on a token.
-3. **No fixed pair of sublayers.** A layer is a list of parts, one after another or side by side.
+1. **One open role,** `Part`. Its owner is resolved once, when the plan is made, and not by asking lowerers in turn. It declares
+   operand kinds and types, the states it reads and writes, and where it may run. Today a role is a block of core's enum.
+2. **Reads beyond activations.** A route and a token part read tokens today. Open: positions, and what the model adds (inputs for every
+   layer). A role names which of them it reads.
+3. **Parts side by side.** A layer is a list of parts, one after another; a layout has no place for two on the same row, with a join.
 
 ## Hooks
 
-A hook sits at a *logical* point, before stages are fused or split over hosts, and those rewrites keep it.
+A hook sits at a *logical* point, before stages are fused or split over hosts, and those rewrites keep it. None is built but `Observe`,
+which is told of whole steps.
 
 | Kind | What it may do | Example | Changes answers? |
 | ---- | ---- | ---- | ---- |
@@ -192,84 +144,53 @@ A hook sits at a *logical* point, before stages are fused or split over hosts, a
 | Rows that join a state | Rows |
 | Before a token is chosen | Scores |
 
-- **Order** at one point is the order in which hooks were added.
+- **Order** at one point is the order in which hooks were added. (Tried in a throwaway program, on the compiler alone; not in
+  plans, nor with composed kernels.)
 - **No hook, no code,** and the same plan, launches and scratch as without hooks: that is a test.
-- **A hook needs its value to exist,** also one that only watches: it may have to be written out, and kept longer. So a kernel can't go across it, unless the hook is itself a piece (row 2). Others still fuse. The engine lists what isn't fused, and why.
+- **A hook needs its value to exist,** also one that only watches: it may have to be written out, and kept longer. So a kernel can't go
+  across it, unless the hook is itself a piece (row 2). Others still fuse. The engine lists what isn't fused, and why.
 - **Several hosts:** a hook says whether it runs where the value is, or on each part of it.
-
-**Trained adapters aren't hooks, and not a weight format.** The base weights stay in their format. An adapter belongs to a *logical product*, named by its matrix: which inputs and outputs, transposed or not, where its term is added and rounded. It is there as a composed form, and as a piece of the product's kernel. Experts' products take theirs when split over hosts, too.
 
 ## An interface for odd ideas
 
-Someone with an idea nobody thought of must be able to build it on rheon *without forking it*. That is a requirement of the interface, as much as speed is.
+Someone with an idea nobody thought of must be able to build it on rheon *without forking it*. That is a requirement of the interface,
+as much as speed is. What still needs a fork:
 
 | To change | Without a fork |
 | ---- | ---- |
-| Numbers and lists | Data: layouts per expert, masks, windows, thresholds, who owns what. Given as values, or as a function of layer, expert, tensor name or step |
-| A part, or a part of a part | A type of one's own in its slot |
-| How something is calculated | A piece, or a kernel of one's own, with the same recording interface as ours |
-| Where weights come from and live | A reader, a format, a store, a tier, a policy of one's own |
-| What is kept of the past | A state of one's own |
-| A step's order and lanes | A pass over the plan, also one that replaces stages |
-| What happens between steps | Drive the engine oneself: plan, stage, run one step or a range of layers, look at states and values, accept or take back, choose the token. A range of layers keeps its pending step and its leases until it ends or is cancelled |
-| What stages hand to each other, and what the CPU runs | A model's own enum of extra values and commands, beside the built-in ones. Both are closed today |
-| All of it | The crates below the builder are public, documented, and used by our own presets in the same way |
+| How something is calculated, on a GPU | A piece, or a kernel of one's own, with the same recording interface as ours |
+| What happens between steps | Drive the engine oneself: run a range of layers, look at states and values, accept or take back, choose the token. A range of layers keeps its pending step and its leases until it ends or is cancelled |
+| What stages hand to each other, and what the CPU runs | A model's own enum of extra values and commands, beside the built-in ones. A part can pass buffers on to later parts; core's kinds of values and the CPU's commands are closed |
+| Numbers and lists | Some are data already; also a function of layer, expert, tensor name or step |
 
-**Rules for our own code, so that this stays true:**
-
-0. **Ready-made first.** [Every slot has the common choices](../design/ready-made.md), under names. One's own is the last of them, not the first. A name is an architecture. What differs between families is a behavior it asks for, and a family's own behaviors are in its crate.
-1. **No private shortcuts.** A preset uses only what anyone can use. A crate outside the workspace replaces each slot in CI, so a slot that closes is noticed.
-2. **Promises are labels, not locks.** Something that changes answers, depends on timing or has no tests *runs*. It loses the [labels](00-numbers-and-speed.md#promises) it can't keep (Right, Repeatable, Independent, …), and the engine can say which and why. `Exact` mode is the one that refuses, and it is asked for.
-3. **Refused is only what can't be calculated:** shapes that don't fit, a missing kernel, memory that isn't there. A config's value that is merely unusual can be overridden: `.config(|c| …)` is the last word.
-4. **Defaults, never limits.** Counts, sizes and widths come from data. A limit of ours is a type's or a device's, and says so.
-5. **Data before types, where it can be.** New lists and numbers need no new build. A new function does.
-6. **Unstable is better than closed.** What isn't settled is behind a feature named `unstable`, not private.
-
-## What stays promised
-
-- A preset's bytes don't change when GLM-5 becomes one: today's tests, with Replay, decide.
-- Promises are made per composition. A new one has none until its tests pass. "By parts" on the CPU is the slow, simple version to compare with.
-- What can't work (cutting a state that has to be replayed, an index without keys) doesn't compile where types show it, and is refused at load where only data does.
+- **No private shortcuts.** A crate outside the workspace replaces each slot in CI, so a slot that closes is noticed. Today it
+  ([`examples/foreign-expert`](../../examples/foreign-expert)) brings an expert and a way to pick. Left: a mixer with a state of
+  its own, and the other slots. `rheon`'s own tests bring a store, a reader, a guesser, a placement and a format.
+- **Promises are labels, not locks.** Something that changes answers, depends on timing or has no tests *runs*. It loses the
+  [promises](../design/numbers.md#promises) it can't keep, and the engine can say which and why. An `Exact` mode is the one that
+  refuses, and it is asked for. Neither is built.
 
 ## What it costs
 
-| Cost | What is done |
+| Cost | To do |
 | ---- | ---- |
-| Compile time, size of the program | Thin generic shells, shallow named compositions. Measured: two presets, before and after each step |
 | Compiling kernels when loading | Kept on disk. Measured |
-| Long types in messages | Named presets and slots, own messages for what is missing |
 | Combinations nobody tests | Presets are tested. Each choice is tested alone against public code |
-| Too general, too early | Two slices first, below. The full list of slots, and macros for wrappers, come when the slices show what repeats |
+| Too general, too early | Macros for wrappers come when the families show what repeats |
 
 ## Order
 
 | | What | Shown by |
 | ---- | ---- | ---- |
-| 0 | [Roadmap step 1](../roadmap.md#order), the baseline, beside this | |
-| 1 | **First slice, on the CPU, end to end.** *Built, but for two versions of one expert and the hooks.* GLM-5 as a preset, bytes unchanged, with its settings read in layers. A token table that picks, with weights from activations. An expert from another crate, local and on an emulated second host. Experts of two layouts and sizes in one layer, and two versions of one expert in one step, across the split. Two hooks that don't commute, and one at experts across the split | Public code (DeepSeek-V4's table), today's tests, a crate outside the workspace in CI |
-| 2 | **Second slice: state.** A window, a cache shared by layers, shared key heads, rotation. A small Llama, which is [step 2b](../roadmap.md#order). *Built on the CPU. Left: Llama on Metal shown by a test; a real checkpoint and its speed against MLX; a mixer with a state of its own from a crate outside the workspace* | Llama's and Gemma 3n's ways, against public code. Guesses taken back |
+| 1 | **What the first slice left, on the CPU:** two versions of one expert in one step, across a split. Two hooks that don't commute, and one at experts across the split | Today's tests, a crate outside the workspace in CI |
+| 2 | **What the second slice left:** Llama on Metal; a real Llama checkpoint and its speed ([step 2b](../roadmap.md#order)); a mixer with a state of its own from a crate outside the workspace | A test on Metal against public code; the checkpoint against MLX on the same files |
 | 3 | **Composed kernels, on Metal:** one template, three pieces, against the hand-written kernel | Bytes and speed, when the GPU is free. *If pieces are slower, this plan changes* |
-| 4 | **The rest of the slots,** as the slices showed: gpt-oss's and Nemotron-H's experts, Gemma's norms, parts side by side, a made-up Mamba layer; and, each with its model, the [indexes](../design/ready-made.md#reading-the-past) that aren't there: rows as candidates, blocks scored by the rows that can be seen, choices by group of heads, another layer's picks in GLM-5 (refused today) | Public code |
-| 5 | **Adapters, and the recording interface** (adapters: [plan 35](35-backward.md), step 3) | Against the separate products, added where it was declared. An adapter merged into its weights, unquantized in `f32`, is only a check within limits, as merging rounds differently |
-
-Roadmap step 2's builder isn't fixed before slice 1 is done.
-
-## Tried out
-
-Throwaway programs. Two of them, each of two crates, on the compiler alone:
-
-| Works | Not tried |
-| ---- | ---- |
-| Presets, overrides, a foreign strategy and kernel, a readable error for a missing one | Real weights, plans, devices |
-| A foreign kernel that borrows a layer's state for one call; a step that is taken back | Views of several sequences |
-| A foreign expert that keeps its type when experts are split over emulated hosts, with the same results; wrong records are refused | A real pass, leases, packed weights |
-| Hooks that run in the order they were added | Hooks in plans; composed kernels |
-| Settings in layers (`config` 0.15.27), taken strictly: wrong values are refused and named, unread ones listed, a file and the environment change one | A whole model's file |
+| 4 | **The rest of the slots:** Nemotron-H's experts, Gemma's norms, parts side by side, a made-up Mamba layer; and, each with its model, the [indexes](../design/ready-made.md#reading-the-past) that aren't there: rows as candidates, blocks scored by the rows that can be seen, choices by group of heads, another layer's picks in GLM-5 (refused today). Others are in [Model families](../design/families.md#what-families-need) | Public code |
+| 5 | **The recording interface,** and adapters as a piece of the product's kernel, experts' products split over hosts too | The same bytes as the separate products, added where it was declared |
 
 ## Not decided
 
 | Question | For now |
 | ---- | ---- |
-| How fine are the steps of "by parts"? | Found in slices 1 and 2 |
 | Are `Either` and `Same`, nested, enough, or a sum of any number of mixers? | Nested, until a preset has four kinds |
 | How are pieces written: the GPU's language, or a small language of ours that also makes the CPU's? | The GPU's, until two backends need the same piece |

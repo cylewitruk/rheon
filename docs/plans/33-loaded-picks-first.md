@@ -9,7 +9,7 @@ decode faster with it.
 
 | Rank | What runs while a layer's reads are outstanding |
 | ---- | ---- |
-| The routing rank | The shared expert, placed before `MoeLocal` ([plan 3](03-expert-parallel.md)), and the peers' requests |
+| The routing rank | The shared expert, placed before `MoeLocal` ([order](../design/cluster.md#expert-parallelism)), and the peers' requests |
 | A serving rank | No expert product: `answer` commits one batch whose products wait for all of its request's leases |
 
 The split can win at most the loaded group's GPU time, and only for requests that have both kinds of pick.
